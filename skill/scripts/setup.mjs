@@ -7,17 +7,17 @@
  */
 
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
-import { agentHookCommand, installAgentHook } from "./dsaf-hook.mjs";
+import { agentHookCommand, decodeSourceBytes, installAgentHook, isDsafHookCmd } from "./dsaf-hook.mjs";
 import { generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
-import { installMcpConfig } from "./mcp-server.mjs";
+import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const SETUP_VERSION = DSAF_VERSION;
@@ -29,6 +29,7 @@ function matchesHookSlot(entries, expectedCmd, expectedMsg, isDsafCmd) {
     ? entries.filter((entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafCmd(h?.command)))
     : [];
   if (matchingEntries.length === 0) return { present: false, valid: false };
+  if (matchingEntries.length !== 1) return { present: true, valid: false };
   const firstEntry = matchingEntries[0];
   const dsafHooks = firstEntry.hooks.filter((h) => isDsafCmd(h?.command));
   if (dsafHooks.length !== 1) return { present: true, valid: false };
@@ -47,7 +48,9 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size > 2_000_000) return { configured: false, hasPre: false, hasPost: false };
-    rawCfg = readFileSync(filePath, "utf8").trim();
+    const decoded = decodeSourceBytes(readFileSync(filePath));
+    if (decoded === null) return { configured: false, hasPre: false, hasPost: false };
+    rawCfg = decoded.trim();
   } catch {
     return { configured: false, hasPre: false, hasPost: false };
   }
@@ -59,28 +62,39 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
     return { configured: false, hasPre: false, hasPost: false };
   }
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return { configured: false, hasPre: false, hasPost: false };
-  const isDsafCmd = (s) => typeof s === "string" && (s.includes("dsaf-hook.mjs") || /@cyberskill\/dsaf(?:@[^\s"']+)? hook/.test(s));
   if (agent === "cursor") {
-    const hasLegacyPostToolUse =
-      Array.isArray(cfg?.hooks?.PostToolUse) &&
-      cfg.hooks.PostToolUse.some((entry) => Array.isArray(entry?.hooks) && entry.hooks.every((h) => isDsafCmd(h?.command)));
-    if (hasLegacyPostToolUse) return { configured: false, hasPre: false, hasPost: false };
-    const valid =
+    const hasLegacyMatch = (slotKey) =>
+      Array.isArray(cfg?.hooks?.[slotKey]) &&
+      cfg.hooks[slotKey].some((entry) => Array.isArray(entry?.hooks) && entry.hooks.length > 0 && entry.hooks.every((h) => isDsafHookCmd(h?.command)));
+    const hasLegacyPost = hasLegacyMatch("PostToolUse");
+    const hasLegacyPre = hasLegacyMatch("PreToolUse");
+    const postCmd = agentHookCommand("cursor", { trackLatest });
+    const preCmd = `${postCmd} --gate pre-edit`;
+    const inspectCursorSlot = (entries, expectedCmd) => {
+      const dsafEntries = Array.isArray(entries) ? entries.filter((entry) => isDsafHookCmd(entry?.command)) : [];
+      if (dsafEntries.length === 0) return { present: false, valid: false };
+      if (dsafEntries.length !== 1) return { present: true, valid: false };
+      const entry = dsafEntries[0];
+      const valid =
+        entry?.type === "command" &&
+        entry?.command === expectedCmd &&
+        entry?.matcher === "Write" &&
+        entry?.timeout === 5;
+      return { present: true, valid };
+    };
+    const post = inspectCursorSlot(cfg?.hooks?.postToolUse, postCmd);
+    const pre = inspectCursorSlot(cfg?.hooks?.preToolUse, preCmd);
+    const configured =
+      !hasLegacyPost &&
+      !hasLegacyPre &&
       typeof cfg.version === "number" &&
-      Array.isArray(cfg?.hooks?.postToolUse) &&
-      cfg.hooks.postToolUse.some(
-        (entry) =>
-          entry?.type === "command" &&
-          entry?.command === agentHookCommand("cursor", { trackLatest }) &&
-          entry?.matcher === "Write" &&
-          entry?.timeout === 5
-      );
-    return { configured: valid, hasPre: false, hasPost: valid };
+      (pre.present ? pre.valid && (!post.present || post.valid) : post.valid);
+    return { configured, hasPre: pre.present || hasLegacyPre, hasPost: post.present || hasLegacyPost };
   }
   const postCmd = agentHookCommand(agent, { trackLatest });
   const preCmd = `${postCmd} --gate pre-edit`;
-  const post = matchesHookSlot(cfg?.hooks?.PostToolUse, postCmd, "DSAF edit-time Floor check", isDsafCmd);
-  const pre = matchesHookSlot(cfg?.hooks?.PreToolUse, preCmd, "DSAF pre-edit Floor blocking gate", isDsafCmd);
+  const post = matchesHookSlot(cfg?.hooks?.PostToolUse, postCmd, "DSAF edit-time Floor check", isDsafHookCmd);
+  const pre = matchesHookSlot(cfg?.hooks?.PreToolUse, preCmd, "DSAF pre-edit Floor blocking gate", isDsafHookCmd);
   const configured = pre.present ? pre.valid && (!post.present || post.valid) : post.valid;
   return { configured, hasPre: pre.present, hasPost: post.present };
 }
@@ -117,10 +131,16 @@ function validateHookConfigFiles(absTarget, agents = []) {
     if (!cfgSt.isFile()) {
       throw new Error(`Existing hook config '${rel}' is not a regular file: ${cfgPath}`);
     }
+    if (lst.isFile() && lst.nlink > 1) {
+      throw new Error(`Refusing hardlinked hook config '${rel}': ${cfgPath}`);
+    }
     if (cfgSt.size > 2_000_000) {
       throw new Error(`Existing hook config '${rel}' exceeds 2 MB safety limit: ${cfgPath}`);
     }
-    const raw = readFileSync(cfgPath, "utf8");
+    const raw = decodeSourceBytes(readFileSync(cfgPath));
+    if (raw === null) {
+      throw new Error(`Invalid JSON in existing ${rel}: binary or unsupported encoding`);
+    }
     if (!raw.trim()) continue;
     let parsed;
     try {
@@ -194,6 +214,9 @@ function assertPathAvailable(absPath, expectDir, label, stopDir) {
     }
     if (!expectDir && !st.isFile()) {
       throw new Error(`Destination file '${label}' is not a regular file: ${absPath}`);
+    }
+    if (!expectDir && targetLst.isFile() && targetLst.nlink > 1) {
+      throw new Error(`Refusing hardlinked output path '${label}': ${absPath}`);
     }
   }
 }
@@ -302,12 +325,12 @@ export function runSetup(options = {}) {
     throw new Error(`Unsupported --scope '${rawScope}'. Expected 'user' or 'project'.`);
   }
   const cwd = resolve(options.targetDir ?? process.cwd());
-  const rawHome = options.home !== undefined ? options.home : homedir();
+  const rawHome = options.home !== undefined ? options.home : scope === "user" ? safeHomedir() : null;
   const hasHome = typeof rawHome === "string" && rawHome.trim().length > 0;
   if (scope === "user" && !hasHome) {
     throw new Error("User home directory could not be resolved (HOME is empty).");
   }
-  const home = hasHome ? resolve(rawHome) : undefined;
+  const home = hasHome ? resolve(rawHome) : null;
   const agent = options.agent === undefined ? "claude" : options.agent;
   if (typeof agent !== "string" || agent.trim().length === 0) {
     throw new Error(`Unsupported --agent '${agent}'. Expected claude|cursor|codex|antigravity|agents|all.`);
@@ -426,7 +449,7 @@ export function runSetup(options = {}) {
         } else if (alreadyConfigured) {
           skipped.push(previewPath);
         } else {
-          const gate = ha !== "cursor" && hookState?.hasPre ? (hookState.hasPost ? "both" : "pre-edit") : "post-edit";
+          const gate = hookState?.hasPre ? (hookState.hasPost ? "both" : "pre-edit") : "post-edit";
           const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest, gate });
           const relHook = relative(cwd, hr.file).replace(/\\/g, "/");
           (!existedBefore ? created : updated).push(relHook);
@@ -611,10 +634,10 @@ async function runCli() {
       process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     } else {
       console.log(`DSAF Setup v${res.version}${res.dryRun ? " (DRY RUN)" : ""}`);
-      for (const s of res.skills) console.log(`  Skill (${s.agent}/${s.scope}): ${s.path}`);
+      for (const s of res.skills) console.log(`  Skill (${s.agent}/${s.scope}): ${escCtl(s.path)}`);
       for (const m of res.mcp) {
-        console.log(`  MCP (${m.agent}/${m.scope}): ${m.path}${m.unchanged ? " (already up to date)" : ""}`);
-        for (const st of m.stale || []) console.log(`  MCP note: stale entry in ${st.path}. ${st.fix}`);
+        console.log(`  MCP (${m.agent}/${m.scope}): ${escCtl(m.path)}${m.unchanged ? " (already up to date)" : ""}`);
+        for (const st of m.stale || []) console.log(`  MCP note: stale entry in ${escCtl(st.path)}. ${escCtl(st.fix)}`);
       }
       if (res.mcp.some((m) => m.launch === "npx-prefix")) {
         console.log("  MCP note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run `dsaf setup` to get an entry that starts the installed copy by path.");
@@ -625,7 +648,7 @@ async function runCli() {
           : "";
         const skipNote = res.ci.skipped.length > 0 ? `, ${res.ci.skipped.length} skipped` : "";
         console.log(`  CI & hooks: Mode ${res.ci.mode} (${res.ci.created.length} files ${res.dryRun ? "would be created" : "created"}${updateNote}${skipNote})`);
-        for (const n of res.ci.notes || []) console.log(`  ${n}`);
+        for (const n of res.ci.notes || []) console.log(`  ${escCtl(n)}`);
       }
       console.log("Next: run `npx @cyberskill/dsaf check` inside your project directory.");
     }

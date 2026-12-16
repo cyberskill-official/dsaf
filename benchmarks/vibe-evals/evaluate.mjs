@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -18,6 +19,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,12 +31,15 @@ import { auditDesignMd, generateContrastVerifiedDesignMd } from "../../skill/scr
 import { scanTarget } from "../../skill/scripts/audit-tokens.mjs";
 import {
   assertWritableOutputFile,
+  errorExitCode,
   escMdCell,
   escMdInline,
   exitAfterStdoutFlush,
   isDirectCliEntry,
+  writeValidatedOutputFile,
 } from "../../skill/scripts/ci-report.mjs";
-import { checkTarget, scanUiContent } from "../../skill/scripts/dsaf-hook.mjs";
+import { checkTarget, decodeSourceBytes, scanUiContent } from "../../skill/scripts/dsaf-hook.mjs";
+import { escCtl, safeErr } from "../../skill/scripts/term-safe.mjs";
 import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
 
 export const VIBE_EVALS_VERSION = DSAF_VERSION;
@@ -85,6 +90,18 @@ function isWithinRoot(rootDir, candidatePath) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function readContainedJsonIfRegularFile(rootDir, filePath, label) {
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) return null;
+  if (!isWithinRoot(rootDir, filePath)) {
+    throw new Error(`Refusing ${label} symlink escaping root: ${filePath}`);
+  }
+  const decoded = decodeSourceBytes(readFileSync(filePath));
+  if (decoded === null) {
+    throw new Error(`Invalid or binary ${label} file: ${filePath}`);
+  }
+  return JSON.parse(decoded.replace(/^\uFEFF/, ""));
+}
+
 function roundTo(n, decimals = 1) {
   if (!Number.isFinite(n)) return null;
   const factor = 10 ** decimals;
@@ -105,7 +122,11 @@ export function loadVibePrompts(promptsPath = DEFAULT_PROMPTS_PATH) {
   if (!existsSync(abs)) {
     throw new Error(`Prompts file not found: ${abs}`);
   }
-  const parsed = JSON.parse(readFileSync(abs, "utf8"));
+  const rawPrompts = decodeSourceBytes(readFileSync(abs));
+  if (rawPrompts === null) {
+    throw new Error(`Invalid or binary prompts file: ${abs}`);
+  }
+  const parsed = JSON.parse(rawPrompts.replace(/^\uFEFF/, ""));
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.prompts) ? parsed.prompts : null;
   if (!list || list.length === 0) {
     throw new Error(`Invalid prompts format in ${abs}: expected non-empty array or { prompts: [] }.`);
@@ -865,7 +886,9 @@ function deriveStaticCraftSnapshot(evalDir) {
   let combined = "";
   let copyText = "";
   for (const fp of files) {
-    const raw = readFileSync(fp, "utf8");
+    const decoded = decodeSourceBytes(readFileSync(fp));
+    if (typeof decoded !== "string") continue;
+    const raw = decoded.replace(/^\uFEFF/, "");
     combined += `\n${raw}`;
     for (const m of raw.matchAll(/>([^<>]{8,})</g)) {
       copyText += ` ${m[1].trim()}`;
@@ -941,8 +964,9 @@ function resolveCraftSnapshotForDir(variant, evalDir) {
   }
   for (const name of ["craft-snapshot.json", "snapshot.json"]) {
     const cand = join(evalDir, name);
-    if (existsSync(cand) && statSync(cand).isFile()) {
-      return { snapshot: JSON.parse(readFileSync(cand, "utf8")), source: "file" };
+    const snap = readContainedJsonIfRegularFile(evalDir, cand, "craft snapshot");
+    if (snap !== null) {
+      return { snapshot: snap, source: "file" };
     }
   }
   return { snapshot: deriveStaticCraftSnapshot(evalDir), source: "static-derived" };
@@ -1224,8 +1248,8 @@ function loadSuiteFromDir(suiteDir, promptsMap) {
   }
   for (const manifestName of ["suite.json", "pairs.json"]) {
     const mPath = join(absSuite, manifestName);
-    if (existsSync(mPath) && statSync(mPath).isFile()) {
-      const raw = JSON.parse(readFileSync(mPath, "utf8"));
+    const raw = readContainedJsonIfRegularFile(absSuite, mPath, "suite manifest");
+    if (raw !== null) {
       const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.pairs) ? raw.pairs : null;
       if (!arr || arr.length === 0) {
         throw new Error(`Invalid suite manifest in ${mPath}: expected non-empty array or { pairs: [] }.`);
@@ -1265,7 +1289,7 @@ function loadSuiteFromDir(suiteDir, promptsMap) {
       throw new Error(`Suite case symlink escapes suite root: ${ent.name}`);
     }
     const metaPath = join(caseDir, "meta.json");
-    const caseMeta = existsSync(metaPath) && statSync(metaPath).isFile() ? JSON.parse(readFileSync(metaPath, "utf8")) : {};
+    const caseMeta = readContainedJsonIfRegularFile(absSuite, metaPath, "suite metadata") || {};
     const promptMeta = promptsMap.get(ent.name) || {};
     pairs.push({
       id: ent.name,
@@ -1615,6 +1639,188 @@ function runSelfTest() {
     assert.equal(parsedOut.summary.totalPairs, 1);
     assert.equal(parsedOut.summary.passed, true);
 
+    // 6. S-22: --out refuses hardlinked targets (nlink > 1) while permitting clean unlinked overwrites
+    const secretFile = join(scratch, "s22-secret.txt");
+    const hardlinkOut = join(scratch, "s22-hardlink-out.json");
+    writeFileSync(secretFile, "keep-secret\n", "utf8");
+    let hardlinkMade = false;
+    try {
+      linkSync(secretFile, hardlinkOut);
+      hardlinkMade = lstatSync(hardlinkOut).nlink > 1;
+    } catch {}
+    if (hardlinkMade) {
+      const hlRes = spawnSync(
+        process.execPath,
+        [selfScript, "--suite", extSuiteDir, "--json", "--out", hardlinkOut],
+        { encoding: "utf8" }
+      );
+      assert.equal(hlRes.status, 2, `S-22: hardlinked --out must exit 2, got ${hlRes.status}`);
+      assert.match(hlRes.stderr, /hardlink/i);
+      assert.equal(readFileSync(secretFile, "utf8"), "keep-secret\n", "S-22: hardlinked target file must stay untouched");
+    }
+    const cliOverwriteClean = spawnSync(
+      process.execPath,
+      [selfScript, "--suite", extSuiteDir, "--json", "--out", outFile],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliOverwriteClean.status, 0, `S-22: clean overwrite of unlinked --out must pass: ${cliOverwriteClean.stderr}`);
+
+    // 7. S-98: CLI stderr escapes ANSI/control sequences via safeErr/escCtl
+    const s98BadFlag = spawnSync(process.execPath, [selfScript, "--bad\x1b[31mflag"], { encoding: "utf8" });
+    assert.equal(s98BadFlag.status, 2);
+    assert.equal(s98BadFlag.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in unknown flag");
+    assert.match(s98BadFlag.stderr, /\\x1b\[31m/);
+
+    const s98BadPos = spawnSync(process.execPath, [selfScript, "pos\x1b[31marg"], { encoding: "utf8" });
+    assert.equal(s98BadPos.status, 2);
+    assert.equal(s98BadPos.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in positional arg");
+
+    const s98BadSuite = spawnSync(process.execPath, [selfScript, "--suite", join(scratch, "no\x1b[31msuite")], { encoding: "utf8" });
+    assert.equal(s98BadSuite.status, 2);
+    assert.equal(s98BadSuite.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in --suite error");
+    assert.match(s98BadSuite.stderr, /\\x1b\[31m/);
+
+    // 8. S2-22: --suite must refuse symlinks escaping suite/variant root for suite.json, meta.json, and craft-snapshot.json
+    const s222Root = join(scratch, "s222-symlinks");
+    const s222Outside = join(s222Root, "outside");
+    mkdirSync(s222Outside, { recursive: true });
+    writeFileSync(
+      join(s222Outside, "leak-suite.json"),
+      JSON.stringify({ pairs: [{ id: "c-ext", baseline: { dir: "c1/baseline" }, hardened: { dir: "c1/hardened" } }] }),
+      "utf8"
+    );
+    writeFileSync(join(s222Outside, "leak-meta.json"), JSON.stringify({ rtl: true }), "utf8");
+    writeFileSync(
+      join(s222Outside, "leak-snap.json"),
+      JSON.stringify({ colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }] }),
+      "utf8"
+    );
+    const makePairDir = (suitePath) => {
+      mkdirSync(join(suitePath, "c1/baseline/src"), { recursive: true });
+      mkdirSync(join(suitePath, "c1/hardened/src"), { recursive: true });
+      writeFileSync(join(suitePath, "c1/baseline/src/card.css"), ".card { width: 100vw; color: #334155; }\n.card:focus { outline: none; }\n", "utf8");
+      writeFileSync(join(suitePath, "c1/hardened/tokens.css"), buildSemanticTokensCss(), "utf8");
+      writeFileSync(
+        join(suitePath, "c1/hardened/src/card.css"),
+        ".card { width: 100%; background: var(--color-canvas); color: var(--color-ink); border: 1px solid var(--color-border); padding: var(--space-md); }\n.card-sub { background: var(--color-surface); color: var(--color-ink-muted); }\n.card-btn { background: var(--color-primary); color: var(--color-on-primary); }\n.card-btn:not(:disabled):hover { background: var(--color-primary-hover); }\n.card-btn:disabled { background: var(--color-primary-disabled); }\n.card-btn:focus-visible { outline: 2px solid var(--color-focus-ring); }\n.card-err { color: var(--color-error); }\n",
+        "utf8"
+      );
+    };
+    let s222SymMade = false;
+    const s222ManifestSuite = join(s222Root, "suite-manifest-link");
+    const s222MetaSuite = join(s222Root, "suite-meta-link");
+    const s222SnapSuite = join(s222Root, "suite-snap-link");
+    makePairDir(s222ManifestSuite);
+    makePairDir(s222MetaSuite);
+    makePairDir(s222SnapSuite);
+    try {
+      symlinkSync(join(s222Outside, "leak-suite.json"), join(s222ManifestSuite, "suite.json"));
+      symlinkSync(join(s222Outside, "leak-meta.json"), join(s222MetaSuite, "c1/meta.json"));
+      symlinkSync(join(s222Outside, "leak-snap.json"), join(s222SnapSuite, "c1/baseline/craft-snapshot.json"));
+      s222SymMade = true;
+    } catch {}
+    if (s222SymMade) {
+      for (const badSuite of [s222ManifestSuite, s222MetaSuite, s222SnapSuite]) {
+        const res = spawnSync(process.execPath, [selfScript, "--suite", badSuite, "--json"], { encoding: "utf8" });
+        assert.equal(res.status, 2, `S2-22: escaping symlink in ${badSuite} must exit 2, got ${res.status}`);
+        assert.match(res.stderr, /Refusing .* symlink escaping/i);
+      }
+
+      const s222CleanSuite = join(s222Root, "suite-clean-inroot");
+      makePairDir(s222CleanSuite);
+      mkdirSync(join(s222CleanSuite, "shared"), { recursive: true });
+      mkdirSync(join(s222CleanSuite, "c1/baseline/snaps"), { recursive: true });
+      writeFileSync(join(s222CleanSuite, "shared/meta.json"), JSON.stringify({ surfaceMode: "Operate" }), "utf8");
+      writeFileSync(join(s222CleanSuite, "c1/baseline/snaps/snap.json"), JSON.stringify({ colors: [] }), "utf8");
+      symlinkSync(join(s222CleanSuite, "shared/meta.json"), join(s222CleanSuite, "c1/meta.json"));
+      symlinkSync(join(s222CleanSuite, "c1/baseline/snaps/snap.json"), join(s222CleanSuite, "c1/baseline/craft-snapshot.json"));
+      const cleanRes = spawnSync(process.execPath, [selfScript, "--suite", s222CleanSuite, "--json"], { encoding: "utf8" });
+      assert.equal(cleanRes.status, 0, `S2-22 control: in-suite symlinks must succeed: ${cleanRes.stderr}`);
+      const cleanParsed = JSON.parse(cleanRes.stdout);
+      assert.equal(cleanParsed.pairs[0].baseline.craft.snapshotSource, "file");
+    }
+
+    // 9. S6-21: loadVibePrompts strips BOM and deriveStaticCraftSnapshot decodes UTF-16 LE/BE while skipping binary files
+    {
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const s621PromptsDir = join(scratch, "s621-prompts");
+      mkdirSync(s621PromptsDir, { recursive: true });
+      const s621PromptsBom = join(s621PromptsDir, "prompts-bom.json");
+      writeFileSync(
+        s621PromptsBom,
+        `\uFEFF${JSON.stringify([{ id: "p1", surfaceMode: "Operate", prompt: "Build a crisp settings panel." }])}`,
+        "utf8"
+      );
+      const loadedBom = loadVibePrompts(s621PromptsBom);
+      assert.equal(loadedBom.length, 1, "S6-21: loadVibePrompts must strip UTF-8 BOM before JSON.parse");
+      assert.equal(loadedBom[0].id, "p1");
+
+      const s621PromptsUtf16 = join(s621PromptsDir, "prompts-utf16.json");
+      writeFileSync(
+        s621PromptsUtf16,
+        toUtf16LeBom(JSON.stringify([{ id: "p2", surfaceMode: "Read", prompt: "Build a clean article reader." }]))
+      );
+      assert.equal(loadVibePrompts(s621PromptsUtf16)[0].id, "p2", "S6-21: loadVibePrompts must decode UTF-16 LE BOM");
+
+      const s621SnapDir = join(scratch, "s621-snap");
+      mkdirSync(join(s621SnapDir, "src"), { recursive: true });
+      writeFileSync(
+        join(s621SnapDir, "src/Hero.tsx"),
+        toUtf16LeBom('export const Hero = () => <section className="eyebrow">Hello World Copy</section>;\n')
+      );
+      writeFileSync(
+        join(s621SnapDir, "src/styles.css"),
+        toUtf16BeBom(".card { border-left: 4px solid #1d4ed8; border-radius: 8px; }\n")
+      );
+      writeFileSync(
+        join(s621SnapDir, "src/binary.css"),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01])
+      );
+      const snap = deriveStaticCraftSnapshot(s621SnapDir);
+      assert.equal(snap.heroEyebrowChip, 1, "S6-21: deriveStaticCraftSnapshot must decode UTF-16 LE TSX");
+      assert.equal(snap.borderAccentOnRounded, 1, "S6-21: deriveStaticCraftSnapshot must decode UTF-16 BE CSS");
+      assert.match(snap.copyText, /Hello World Copy/);
+      assert.equal(snap.copyText.includes("\u0000"), false, "S6-21: binary files must be skipped cleanly");
+
+      // S7-12: readContainedJsonIfRegularFile decodes UTF-16 LE/BE suite.json, meta.json, craft-snapshot.json & rejects binary JSON cleanly
+      const s712SuiteDir = join(scratch, "s712-utf16-suite");
+      makePairDir(s712SuiteDir);
+      writeFileSync(
+        join(s712SuiteDir, "suite.json"),
+        toUtf16LeBom(JSON.stringify({ pairs: [{ id: "c1", baseline: { dir: "c1/baseline" }, hardened: { dir: "c1/hardened" } }] }))
+      );
+      writeFileSync(join(s712SuiteDir, "c1/baseline/craft-snapshot.json"), toUtf16LeBom(JSON.stringify({ colors: [] })));
+      const s712Ok = spawnSync(process.execPath, [selfScript, "--suite", s712SuiteDir, "--json"], { encoding: "utf8" });
+      assert.equal(s712Ok.status, 0, `S7-12: UTF-16LE suite.json must succeed: ${s712Ok.stderr}`);
+      const s712Out = JSON.parse(s712Ok.stdout);
+      assert.equal(s712Out.summary.totalPairs, 1);
+      assert.equal(s712Out.pairs[0].id, "c1");
+      assert.equal(s712Out.pairs[0].baseline.craft.snapshotSource, "file", "S7-12: UTF-16LE craft-snapshot.json must decode");
+
+      const s712MetaDir = join(scratch, "s712-utf16-meta");
+      makePairDir(s712MetaDir);
+      writeFileSync(join(s712MetaDir, "c1/meta.json"), toUtf16BeBom(JSON.stringify({ surfaceMode: "Operate", rtl: true })));
+      const s712MetaOk = spawnSync(process.execPath, [selfScript, "--suite", s712MetaDir, "--json"], { encoding: "utf8" });
+      assert.equal(s712MetaOk.status, 0, `S7-12: UTF-16BE meta.json must succeed: ${s712MetaOk.stderr}`);
+      const s712MetaOut = JSON.parse(s712MetaOk.stdout);
+      assert.equal(s712MetaOut.pairs[0].rtl, true, "S7-12: UTF-16BE meta.json must decode");
+
+      const s712BinSuiteDir = join(scratch, "s712-binary-suite");
+      makePairDir(s712BinSuiteDir);
+      writeFileSync(
+        join(s712BinSuiteDir, "suite.json"),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01])
+      );
+      const s712Bin = spawnSync(process.execPath, [selfScript, "--suite", s712BinSuiteDir, "--json"], { encoding: "utf8" });
+      assert.equal(s712Bin.status, 2, `S7-12 control: binary suite.json must exit 2, got ${s712Bin.status}`);
+      assert.match(s712Bin.stderr, /Invalid or binary suite manifest file/);
+    }
+
     console.log(
       `VIBE_EVALS_SELF_TEST_PASSED (v${VIBE_EVALS_VERSION}: ${report.summary.totalPairs} pairs, hardenedFloor=0, baselineFloor=${report.summary.baseline.floor}, baselineReflex=${report.summary.baseline.reflex}, slopDelta=-${report.summary.deltas.slopScoreReduction})`
     );
@@ -1649,7 +1855,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1673,7 +1879,7 @@ function main() {
   }
 
   if (positionals.length > 0) {
-    console.error(`ERROR: unexpected positional argument '${positionals[0]}'.`);
+    console.error(`ERROR: unexpected positional argument '${escCtl(positionals[0])}'.`);
     process.exit(2);
   }
 
@@ -1688,9 +1894,16 @@ function main() {
     if (values.out !== undefined) {
       assertFlagValue(values.out, "--out");
       outPath = assertWritableOutputFile(values.out, "--out");
+      try {
+        if (lstatSync(outPath).nlink > 1) {
+          throw new Error(`Refusing hardlinked output path '--out': ${outPath}`);
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
     }
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1698,14 +1911,18 @@ function main() {
   try {
     report = runVibeEvals({ suiteDir });
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
   const output = values.json ? JSON.stringify(report, null, 2) + "\n" : renderVibeMarkdown(report);
   if (outPath) {
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, output, "utf8");
+    try {
+      writeValidatedOutputFile(outPath, output, { label: "--out" });
+    } catch (err) {
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(output);
   return exitAfterStdoutFlush(report.summary.passed ? 0 : 1);

@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   RECON_MODULE_URL,
@@ -24,6 +25,17 @@ export function runSelfTest({
   safeReadText,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-recon-test-"));
+  const dirSymType = process.platform === "win32" ? "junction" : "dir";
+  const isWinSymPerm = (err) => process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
+  const trySym = (target, link, type) => {
+    try {
+      symlinkSync(target, link, type);
+      return true;
+    } catch (err) {
+      if (isWinSymPerm(err)) return false;
+      throw err;
+    }
+  };
   try {
     // 1. Mode S — Design System Core fixture
     const dirS = join(scratch, "ds-core");
@@ -397,13 +409,15 @@ export function runSelfTest({
     writeFileSync(join(r14SymApp, "package.json"), JSON.stringify({ name: "mono-ds", private: true, exports: "./dist/index.js" }));
     writeFileSync(join(r14Shared, "tokens.tokens.json"), JSON.stringify({ color: { primary: { $type: "color", $value: "#1d4ed8" } } }));
     for (const c of ["Button", "Card", "Badge"]) writeFileSync(join(r14Shared, `components/${c}.tsx`), "export const X = () => null;\n");
-    symlinkSync(r14Shared, join(r14SymApp, "packages/design"));
-    symlinkSync(r14SymApp, join(r14Shared, "loop-back"));
-    symlinkSync(join(r14SymApp, "missing.css"), join(r14SymApp, "broken.css"));
-    const r14SymRes = analyzeDirectory(r14SymApp);
-    assert.equal(r14SymRes.counts.tokenJsonFiles, 1, "Symlinked packages/design tokens must be discovered");
-    assert.equal(r14SymRes.counts.components, 3, "Symlinked packages/design components must be discovered");
-    assert.equal(r14SymRes.recommendedMode, "S");
+    let r14SymOk = trySym(r14Shared, join(r14SymApp, "packages/design"), dirSymType);
+    r14SymOk = trySym(r14SymApp, join(r14Shared, "loop-back"), dirSymType) && r14SymOk;
+    trySym(join(r14SymApp, "missing.css"), join(r14SymApp, "broken.css"), "file");
+    if (r14SymOk) {
+      const r14SymRes = analyzeDirectory(r14SymApp);
+      assert.equal(r14SymRes.counts.tokenJsonFiles, 1, "Symlinked packages/design tokens must be discovered");
+      assert.equal(r14SymRes.counts.components, 3, "Symlinked packages/design components must be discovered");
+      assert.equal(r14SymRes.recommendedMode, "S");
+    }
 
     // Round 16 regressions (R16-A2-18): fixtures/components.json and *-components.json must not flip Mode P to Mode C; acronym components must detect operate
     const r16ModeP = join(scratch, "r16-modep");
@@ -499,24 +513,27 @@ export function runSelfTest({
     const reconSymOut = join(scratch, "recon-sym.json");
     const reconSecret = join(scratch, "secret.json");
     writeFileSync(reconSecret, "{}");
-    symlinkSync(reconSecret, reconSymOut);
-    assert.equal(spawnSync(process.execPath, [reconSelfPath, r17TokCfg, "--out", reconSymOut], { encoding: "utf8" }).status, 2);
+    if (trySym(reconSecret, reconSymOut, "file")) {
+      assert.equal(spawnSync(process.execPath, [reconSelfPath, r17TokCfg, "--out", reconSymOut], { encoding: "utf8" }).status, 2);
+    }
     const reconCliSym = join(scratch, "recon-cli-sym.mjs");
-    symlinkSync(reconSelfPath, reconCliSym);
-    assert.equal(spawnSync(process.execPath, [reconCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySym(reconSelfPath, reconCliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [reconCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 28 (A2-M2): --out must reject symlink dir escape out of local target directory
     const r28ReconProj = join(scratch, "r28-recon-proj");
     const r28ReconOut = join(scratch, "r28-recon-outside");
     mkdirSync(join(r28ReconProj, "out"), { recursive: true });
     mkdirSync(r28ReconOut, { recursive: true });
-    symlinkSync(r28ReconOut, join(r28ReconProj, "out/sym"));
-    assert.equal(
-      spawnSync(process.execPath, [reconSelfPath, r28ReconProj, "--out", join(r28ReconProj, "out/sym/evil.json")], { encoding: "utf8" }).status,
-      2,
-      "R28 A2-M2: recon --out must reject symlink escape out of target directory"
-    );
-    assert.equal(existsSync(join(r28ReconOut, "evil.json")), false);
+    if (trySym(r28ReconOut, join(r28ReconProj, "out/sym"), dirSymType)) {
+      assert.equal(
+        spawnSync(process.execPath, [reconSelfPath, r28ReconProj, "--out", join(r28ReconProj, "out/sym/evil.json")], { encoding: "utf8" }).status,
+        2,
+        "R28 A2-M2: recon --out must reject symlink escape out of target directory"
+      );
+      assert.equal(existsSync(join(r28ReconOut, "evil.json")), false);
+    }
 
     // Round 29 (A2-L11): !negated workspace globs must exclude matching packages even under packages/*
     const r29WsProj = join(scratch, "r29-ws-proj");
@@ -562,8 +579,8 @@ export function runSelfTest({
     writeFileSync(join(r43Ext, ".env.local"), "SUPABASE_URL=https://x.supabase.co\n");
     writeFileSync(join(r43Ext, "package.json"), JSON.stringify({ dependencies: { "@mui/material": "^5.0.0" } }));
     writeFileSync(join(r43Repo, "index.html"), "<main><h1>Clean</h1></main>\n");
-    symlinkSync(join(r43Ext, ".env.local"), join(r43Repo, ".env.local"));
-    symlinkSync(r43Ext, join(r43Repo, "ext-dir"));
+    trySym(join(r43Ext, ".env.local"), join(r43Repo, ".env.local"), "file");
+    trySym(r43Ext, join(r43Repo, "ext-dir"), dirSymType);
     const r43Res = analyzeDirectory(r43Repo);
     assert.deepEqual(r43Res.cloudEnvKeysDetected, [], "R43 A1-M1: external symlinked .env.local must not leak keys");
     assert.equal(r43Res.counts.packages, 0, "R43 A1-M1: external symlinked dir must not traverse external package.json");
@@ -830,20 +847,23 @@ export function runSelfTest({
       writeFileSync(join(r96SymDir, ".storybook/main.ts"), "export default {};\n");
       writeFileSync(join(r96SymDir, ".env.local"), "STRIPE_KEY=test\n");
       writeFileSync(join(r96SymDir, "src/App.tsx"), "export function App() { return <main />; }\n");
-      symlinkSync(join(r96SymDir, "node_modules"), join(r96SymDir, "vendor-nm"), "dir");
-      symlinkSync(join(r96SymDir, "node_modules/fake-pkg/tokens.json"), join(r96SymDir, "src/leak.json"), "file");
-      symlinkSync(join(r96SymDir, ".git"), join(r96SymDir, "git-alias"), "dir");
-      symlinkSync(join(r96SymDir, ".secret-dir"), join(r96SymDir, "hidden-alias"), "dir");
-      symlinkSync(join(r96SymDir, ".secret-dir/hidden.css"), join(r96SymDir, "src/hidden-file.css"), "file");
-      symlinkSync(join(r96SymDir, "ios/App/App/public"), join(r96SymDir, "mob-alias"), "dir");
-      symlinkSync(join(r96SymDir, ".storybook"), join(r96SymDir, "sb-alias"), "dir");
+      const r96DirsOk =
+        trySym(join(r96SymDir, "node_modules"), join(r96SymDir, "vendor-nm"), dirSymType) &&
+        trySym(join(r96SymDir, ".git"), join(r96SymDir, "git-alias"), dirSymType) &&
+        trySym(join(r96SymDir, ".secret-dir"), join(r96SymDir, "hidden-alias"), dirSymType) &&
+        trySym(join(r96SymDir, "ios/App/App/public"), join(r96SymDir, "mob-alias"), dirSymType) &&
+        trySym(join(r96SymDir, ".storybook"), join(r96SymDir, "sb-alias"), dirSymType);
+      trySym(join(r96SymDir, "node_modules/fake-pkg/tokens.json"), join(r96SymDir, "src/leak.json"), "file");
+      trySym(join(r96SymDir, ".secret-dir/hidden.css"), join(r96SymDir, "src/hidden-file.css"), "file");
 
-      const r96Res = analyzeDirectory(r96SymDir);
-      assert.equal(r96Res.counts.tokenJsonFiles, 0, `R96 A3-L1: symlinked node_modules/.git tokens must be excluded: ${JSON.stringify(r96Res)}`);
-      assert.equal(r96Res.counts.styleFiles, 0, `R96 A3-L1: symlinked hidden/mobile css must be excluded: ${JSON.stringify(r96Res)}`);
-      assert.ok(r96Res.counts.stories >= 1 && r96Res.samples.stories.some((f) => f.includes(".storybook/main.ts")), `R96 A3-L1: .storybook must remain included: ${JSON.stringify(r96Res)}`);
-      assert.ok(r96Res.samples.envFiles.includes(".env.local"), `R96 A3-L1: root .env.local must remain discovered: ${JSON.stringify(r96Res.samples.envFiles)}`);
-      assert.ok(!r96Res.samples.tokenFiles.some((f) => f.includes("leak") || f.includes("hidden")), `R96 A3-L1 sample leaks: ${JSON.stringify(r96Res.samples.tokenFiles)}`);
+      if (r96DirsOk) {
+        const r96Res = analyzeDirectory(r96SymDir);
+        assert.equal(r96Res.counts.tokenJsonFiles, 0, `R96 A3-L1: symlinked node_modules/.git tokens must be excluded: ${JSON.stringify(r96Res)}`);
+        assert.equal(r96Res.counts.styleFiles, 0, `R96 A3-L1: symlinked hidden/mobile css must be excluded: ${JSON.stringify(r96Res)}`);
+        assert.ok(r96Res.counts.stories >= 1 && r96Res.samples.stories.some((f) => f.includes(".storybook/main.ts")), `R96 A3-L1: .storybook must remain included: ${JSON.stringify(r96Res)}`);
+        assert.ok(r96Res.samples.envFiles.includes(".env.local"), `R96 A3-L1: root .env.local must remain discovered: ${JSON.stringify(r96Res.samples.envFiles)}`);
+        assert.ok(!r96Res.samples.tokenFiles.some((f) => f.includes("leak") || f.includes("hidden")), `R96 A3-L1 sample leaks: ${JSON.stringify(r96Res.samples.tokenFiles)}`);
+      }
     }
 
     // R97 A3-M1: canonical directories and files must win over alphabetically earlier symlink aliases
@@ -865,17 +885,20 @@ export function runSelfTest({
         join(r97AliasDir, "packages/ds/tokens.json"),
         JSON.stringify({ color: { primary: { $value: "#112233", $type: "color" } } })
       );
-      symlinkSync(join(r97AliasDir, "packages/ds"), join(r97AliasDir, "a-alias"), "dir");
-      symlinkSync(join(r97AliasDir, "packages/ds/src/components"), join(r97AliasDir, "a-comp-alias"), "dir");
-      symlinkSync(join(r97AliasDir, "packages/ds/tokens.json"), join(r97AliasDir, "a-tokens.json"), "file");
+      const r97DirsOk =
+        trySym(join(r97AliasDir, "packages/ds"), join(r97AliasDir, "a-alias"), dirSymType) &&
+        trySym(join(r97AliasDir, "packages/ds/src/components"), join(r97AliasDir, "a-comp-alias"), dirSymType);
+      trySym(join(r97AliasDir, "packages/ds/tokens.json"), join(r97AliasDir, "a-tokens.json"), "file");
 
-      const r97Res = analyzeDirectory(r97AliasDir);
-      assert.equal(r97Res.counts.packages, 2, `R97 A3-M1 expected 2 packages: ${JSON.stringify(r97Res)}`);
-      assert.equal(r97Res.counts.components, 3, `R97 A3-M1 expected 3 components: ${JSON.stringify(r97Res)}`);
-      assert.equal(r97Res.counts.tokenJsonFiles, 1, `R97 A3-M1 expected 1 canonical token file: ${JSON.stringify(r97Res)}`);
-      assert.equal(r97Res.recommendedMode, "S", `R97 A3-M1 expected Mode S: ${JSON.stringify(r97Res)}`);
-      assert.ok(r97Res.samples.tokenFiles.includes("packages/ds/tokens.json"), `R97 A3-M1 expected canonical token path: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
-      assert.ok(!r97Res.samples.tokenFiles.some((f) => f.startsWith("a-")), `R97 A3-M1 alias path leaked: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+      if (r97DirsOk) {
+        const r97Res = analyzeDirectory(r97AliasDir);
+        assert.equal(r97Res.counts.packages, 2, `R97 A3-M1 expected 2 packages: ${JSON.stringify(r97Res)}`);
+        assert.equal(r97Res.counts.components, 3, `R97 A3-M1 expected 3 components: ${JSON.stringify(r97Res)}`);
+        assert.equal(r97Res.counts.tokenJsonFiles, 1, `R97 A3-M1 expected 1 canonical token file: ${JSON.stringify(r97Res)}`);
+        assert.equal(r97Res.recommendedMode, "S", `R97 A3-M1 expected Mode S: ${JSON.stringify(r97Res)}`);
+        assert.ok(r97Res.samples.tokenFiles.includes("packages/ds/tokens.json"), `R97 A3-M1 expected canonical token path: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+        assert.ok(!r97Res.samples.tokenFiles.some((f) => f.startsWith("a-")), `R97 A3-M1 alias path leaked: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+      }
     }
 
     // R100 A3-M1: malformed URLs with userinfo, ?query, or #hash must be sanitized in error messages
@@ -1316,6 +1339,447 @@ export function runSelfTest({
       const tImp0 = performance.now();
       analyzeDirectory(redosImp);
       assert.ok(performance.now() - tImp0 < 2500, "R12-SEC-M8: adversarial import clause must finish in <2500ms");
+
+      // Round 1 regressions (C-22, C-34, C-35)
+      // C-22 / #23-7: type-only specifiers and TS generic type-arg syntax must not trigger Mode C
+      const typeOnlyGeneric = mk("r1-type-generic", {
+        "package.json": JSON.stringify({ name: "type-gen", dependencies: { "@test/ui": "1.0.0", react: "^19.0.0" } }),
+        "src/App.tsx": 'import { type ButtonProps } from "@test/ui";\nexport const App = () => { const [x] = useState<ButtonProps | null>(null); return <div>{String(x)}</div>; };\n',
+      });
+      assert.equal(typeOnlyGeneric.recommendedMode, "P", "C-22: import { type ButtonProps } + useState<ButtonProps> must stay Mode P");
+      const valGeneric = mk("r1-val-generic", {
+        "package.json": JSON.stringify({ name: "val-gen", dependencies: { "@test/ui": "1.0.0", react: "^19.0.0" } }),
+        "src/App.tsx": 'import { Button } from "@test/ui";\nexport const App = () => { const [x] = useState<Button | null>(null); return <div>{String(x)}</div>; };\n',
+      });
+      assert.equal(valGeneric.recommendedMode, "P", "C-22: generic type-arg syntax useState<Button> must not trigger Mode C");
+
+      // C-34 / #23-11: WELL_KNOWN_DS_PACKAGE_RE in externalDsDeps while SCOPED_DS_PACKAGE_RE stays excluded
+      const herouiRes = mk("r1-heroui", {
+        "package.json": JSON.stringify({ name: "heroui-app", dependencies: { react: "^19.0.0", "@heroui/react": "^2.7.0" } }),
+      });
+      assert.equal(herouiRes.recommendedMode, "C", "C-34: @heroui/react dependency must trigger Mode C");
+      assert.ok(herouiRes.stack.designSystemPackages.includes("@heroui/react"), "C-34: @heroui/react must appear in designSystemPackages");
+      const vitestUiRes = mk("r1-vitest-ui", {
+        "package.json": JSON.stringify({ name: "vitest-app", devDependencies: { "@vitest/ui": "^1.0.0" } }),
+      });
+      assert.equal(vitestUiRes.recommendedMode, "P", "C-34: @vitest/ui must remain excluded from externalDsDeps");
+
+      // C-35 / #23-12: recon CLI escapes control characters in error output
+      const reconCli = fileURLToPath(RECON_MODULE_URL);
+      const reconEscRun = spawnSync(process.execPath, [reconCli, join(scratch, `missing\x1b[31mdir`)], { encoding: "utf8" });
+      assert.equal(reconEscRun.status, 2);
+      assert.equal(reconEscRun.stderr.includes("\x1b"), false, "C-35: recon CLI error must escape control characters");
+
+      // C2-18: @radix-ui/themes product app classifies as Mode C (not Mode S), while @radix-ui/react-dialog stays headless
+      const radixThemesApp = mk("r2-radix-themes", {
+        "package.json": JSON.stringify({ name: "themes-app", exports: "./src/index.ts", dependencies: { "@radix-ui/themes": "^3.0.0", react: "^19.0.0" } }),
+        "tokens/colors.tokens.json": JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }),
+        "src/components/Btn.tsx": "export const Btn = () => <button>Ok</button>;\n",
+      });
+      assert.equal(radixThemesApp.recommendedMode, "C", "C2-18: @radix-ui/themes must classify product app with exports/tokens as Mode C");
+      const radixHeadlessLib = mk("r2-radix-headless", {
+        "package.json": JSON.stringify({ name: "ds-lib", exports: "./src/index.ts", dependencies: { "@radix-ui/react-dialog": "^1.0.0", react: "^19.0.0" } }),
+        "tokens/colors.tokens.json": JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }),
+        "src/components/Btn.tsx": "export const Btn = () => <button>Ok</button>;\n",
+      });
+      assert.equal(radixHeadlessLib.recommendedMode, "S", "C2-18 clean control: @radix-ui/react-dialog remains headless so DS library stays Mode S");
+
+      // C2-26: recon parseArgs catch escapes ANSI/control sequences
+      const reconBadFlag = spawnSync(process.execPath, [reconCli, `--bad\x1b[31mflag`], { encoding: "utf8" });
+      assert.equal(reconBadFlag.status, 2);
+      assert.equal(reconBadFlag.stderr.includes("\x1b"), false, "C2-26: recon parseArgs error must escape ANSI");
+
+      // C4-05: UTF-8 BOM-prefixed JSON files (package.json, workspace package.json, DTCG tokens) parse cleanly
+      assert.equal(
+        hasDesignTokenEvidence(`\uFEFF${JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })}`).valid,
+        true,
+        "C4-05: hasDesignTokenEvidence must accept UTF-8 BOM DTCG JSON"
+      );
+      assert.equal(
+        hasDesignTokenEvidence("\uFEFF{bad").valid,
+        false,
+        "C4-05 control: malformed BOM JSON must remain invalid"
+      );
+      const bomReconRes = mk("r4-c405-bom", {
+        "package.json": `\uFEFF${JSON.stringify({
+          name: "@acme/ui",
+          exports: "./index.js",
+          workspaces: ["packages/*"],
+          dependencies: { "@supabase/supabase-js": "^2.0.0" },
+        })}`,
+        "packages/btn/package.json": `\uFEFF${JSON.stringify({ name: "@acme/btn", exports: "./index.js" })}`,
+        "tokens/c.tokens.json": `\uFEFF${JSON.stringify({ c: { $type: "color", $value: "#1d4ed8" } })}`,
+      });
+      assert.equal(bomReconRes.recommendedMode, "S", "C4-05: BOM package.json + tokens must classify Mode S");
+      assert.equal(bomReconRes.counts.tokenJsonFiles, 1, "C4-05: BOM token JSON must be counted");
+      assert.equal(bomReconRes.counts.packages, 2, "C4-05: BOM workspaces package.json must resolve workspace packages");
+      assert.equal(bomReconRes.t2MockRequired, true, "C4-05: BOM package.json cloud SDK deps must enable t2MockRequired");
+      const bomBadRes = mk("r4-c405-bom-bad", {
+        "package.json": "\uFEFF{not-json",
+        "tokens/bad.tokens.json": "\uFEFF{not-json",
+      });
+      assert.equal(bomBadRes.recommendedMode, "P", "C4-05 control: malformed BOM JSON falls back safely to Mode P");
+      assert.equal(bomBadRes.counts.tokenJsonFiles, 0, "C4-05 control: malformed BOM token JSON is not counted");
+
+      // C5-06: filterPrecollectedFiles handles canonical paths when rootDir is a symlink
+      {
+        const c506Real = join(scratch, "c506-real");
+        const c506Sym = join(scratch, "c506-sym");
+        const c506Out = join(scratch, "c506-outside");
+        mkdirSync(join(c506Real, "tokens"), { recursive: true });
+        mkdirSync(join(c506Real, "src"), { recursive: true });
+        mkdirSync(join(c506Real, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(c506Real, ".hidden"), { recursive: true });
+        mkdirSync(c506Out, { recursive: true });
+        writeFileSync(join(c506Real, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+        writeFileSync(join(c506Real, "tokens/c.tokens.json"), JSON.stringify({ c: { $type: "color", $value: "#1d4ed8" } }));
+        writeFileSync(join(c506Real, "src/Btn.tsx"), "export const Btn = () => <button />;\n");
+        writeFileSync(join(c506Real, "node_modules/pkg/package.json"), JSON.stringify({ name: "dep" }));
+        writeFileSync(join(c506Real, ".hidden/package.json"), JSON.stringify({ name: "hidden" }));
+        writeFileSync(join(c506Out, "package.json"), JSON.stringify({ name: "outside" }));
+
+        const c506SymOk = trySym(c506Real, c506Sym, dirSymType);
+        if (c506SymOk) {
+          const c506RealCanon = (realpathSync.native || realpathSync)(c506Real);
+          const pre = [
+            join(c506RealCanon, "package.json"),
+            join(c506RealCanon, "tokens/c.tokens.json"),
+            join(c506RealCanon, "src/Btn.tsx"),
+            join(c506RealCanon, "node_modules/pkg/package.json"),
+            join(c506RealCanon, ".hidden/package.json"),
+            join(c506Out, "package.json"),
+          ];
+          const symRecon = analyzeDirectory(c506Sym, { precollectedFiles: pre });
+          assert.equal(symRecon.filesScanned, 3, "C5-06: canonical precollectedFiles under symlinked rootDir must keep in-root files and drop excluded/outside files");
+          assert.equal(symRecon.counts.packages, 1, "C5-06: canonical package.json must be detected under symlinked rootDir");
+          assert.equal(symRecon.counts.tokenJsonFiles, 1, "C5-06: canonical token JSON must be counted under symlinked rootDir");
+          assert.equal(symRecon.recommendedMode, "S");
+
+          const outOnly = analyzeDirectory(c506Sym, { precollectedFiles: [join(c506Out, "package.json")] });
+          assert.equal(outOnly.filesScanned, 0, "C5-06 control: escaping precollectedFiles path remains rejected");
+          assert.equal(outOnly.counts.packages, 0);
+        }
+      }
+
+      // C6-16: filterPrecollectedFiles skips DSAF-generated files and non-regular files (directories) matching collectFiles
+      {
+        const c616Dir = join(scratch, "c616-precollect-gen");
+        mkdirSync(join(c616Dir, "src"), { recursive: true });
+        mkdirSync(join(c616Dir, "reports"), { recursive: true });
+        mkdirSync(join(c616Dir, "tokens"), { recursive: true });
+        writeFileSync(join(c616Dir, "src/App.tsx"), "export const App = () => <main />;\n");
+        writeFileSync(join(c616Dir, "tokens/design.tokens.json"), JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }));
+        const baseRecon = analyzeDirectory(c616Dir);
+        writeFileSync(join(c616Dir, "reports/recon.json"), JSON.stringify(baseRecon));
+        writeFileSync(
+          join(c616Dir, "reports/tokens.json"),
+          JSON.stringify({
+            schema: "dsaf-tokens/2",
+            generated: "2026-01-01T00:00:00.000Z",
+            target: ".",
+            filesScanned: 1,
+            invalidTokenFiles: 0,
+            coverageStatus: "full",
+            dtcg: { value: { color: { brand: { $value: "#1d4ed8" } } } },
+            dtcgModes: [],
+            dtcgFiles: 1,
+            drift: {},
+            ciFindings: [],
+          })
+        );
+        const collectedRes = analyzeDirectory(c616Dir);
+        const preRes = analyzeDirectory(c616Dir, {
+          precollectedFiles: [
+            join(c616Dir, "src"),
+            join(c616Dir, "src/App.tsx"),
+            join(c616Dir, "tokens/design.tokens.json"),
+            join(c616Dir, "reports/recon.json"),
+            join(c616Dir, "reports/tokens.json"),
+          ],
+        });
+        assert.equal(collectedRes.filesScanned, 2, "C6-16: collectFiles skips DSAF artifacts and counts only src/App.tsx + tokens/design.tokens.json");
+        assert.equal(preRes.filesScanned, collectedRes.filesScanned, "C6-16: filterPrecollectedFiles must skip DSAF artifacts and directory entries like collectFiles");
+        assert.equal(preRes.counts.tokenJsonFiles, 1, "C6-16 clean control: project tokens/design.tokens.json remains scanned");
+
+        // C7-14: collectFiles must skip symlinks whose realpath target is a DSAF-generated artifact (matching filterPrecollectedFiles)
+        const symGenAlias = join(c616Dir, "src/design-tokens.json");
+        if (trySym(join(c616Dir, "reports/tokens.json"), symGenAlias, "file")) {
+          const symColRes = analyzeDirectory(c616Dir);
+          const symPreRes = analyzeDirectory(c616Dir, {
+            precollectedFiles: [
+              join(c616Dir, "src/App.tsx"),
+              join(c616Dir, "tokens/design.tokens.json"),
+              symGenAlias,
+            ],
+          });
+          assert.equal(symColRes.filesScanned, 2, "C7-14: collectFiles must skip symlink to reports/tokens.json even via non-generated symlink name");
+          assert.equal(symColRes.counts.tokenJsonFiles, 1, "C7-14: symlinked generated tokens.json must not inflate tokenJsonFiles");
+          assert.equal(symPreRes.filesScanned, symColRes.filesScanned, "C7-14: collectFiles and filterPrecollectedFiles must agree on symlinked DSAF artifact");
+        }
+      }
+
+      // C8-07: UTF-16LE/BE BOM package.json, tokens/*.json, @theme CSS, and .env decode cleanly; binary returns null
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        const c807Dir = join(scratch, "c807-utf16-recon");
+        mkdirSync(join(c807Dir, "tokens"), { recursive: true });
+        mkdirSync(join(c807Dir, "src"), { recursive: true });
+        writeFileSync(
+          join(c807Dir, "package.json"),
+          toLe(JSON.stringify({ name: "@acme/ui", exports: "./index.js", dependencies: { "@supabase/supabase-js": "^2.0.0" } }))
+        );
+        writeFileSync(
+          join(c807Dir, "tokens/colors.tokens.json"),
+          toBe(JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }))
+        );
+        writeFileSync(join(c807Dir, "src/theme.css"), toLe("@theme {\n  --color-brand: #1d4ed8;\n}\n"));
+        writeFileSync(join(c807Dir, ".env"), toBe("SUPABASE_URL=https://example.supabase.co\n"));
+        const binTok = join(c807Dir, "tokens/bin.tokens.json");
+        writeFileSync(binTok, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        assert.equal(safeReadText(binTok), null, "C8-07 control: binary file must return null from safeReadText");
+        const c807Res = analyzeDirectory(c807Dir);
+        assert.equal(c807Res.recommendedMode, "S", "C8-07: UTF-16LE package.json + UTF-16BE tokens must classify Mode S");
+        assert.equal(c807Res.counts.tokenJsonFiles, 1, "C8-07: UTF-16BE token file counted while binary token file is ignored");
+        assert.equal(c807Res.stack.hasDtcgTokens, true);
+        assert.equal(c807Res.stack.hasTailwindTheme, true, "C8-07: UTF-16LE @theme CSS must set hasTailwindTheme");
+        assert.equal(c807Res.t2MockRequired, true, "C8-07: UTF-16LE package.json & UTF-16BE .env must trigger t2MockRequired");
+        assert.ok(c807Res.cloudEnvKeysDetected.includes("SUPABASE_URL"), "C8-07: UTF-16BE .env key must be detected");
+        assert.ok(c807Res.samples.envFiles.includes(".env"));
+      }
+
+      // C9-18: filterPrecollectedFiles detects symlinked ancestor dirs (alias-dir -> src/components) with O(1) memoization
+      {
+        const c918Dir = join(scratch, "c9-18-sym-ancestor");
+        mkdirSync(join(c918Dir, "src/components"), { recursive: true });
+        mkdirSync(join(c918Dir, ".pnpm-store/shared/components"), { recursive: true });
+        mkdirSync(join(c918Dir, "z-store"), { recursive: true });
+        writeFileSync(join(c918Dir, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+        writeFileSync(join(c918Dir, "src/components/Button.tsx"), "export const Button = () => null;\n");
+        writeFileSync(join(c918Dir, "src/components/Input.tsx"), "export const Input = () => null;\n");
+        writeFileSync(join(c918Dir, ".pnpm-store/shared/components/Badge.tsx"), "export const Badge = () => null;\n");
+        const symAliasOk = trySymlink(join(c918Dir, "src/components"), join(c918Dir, "alias-dir"), "dir");
+        const symStoreOk = trySymlink(join(c918Dir, ".pnpm-store/shared/components"), join(c918Dir, "z-store/components"), "dir");
+        if (symAliasOk && symStoreOk) {
+          const normalRes = analyzeDirectory(c918Dir);
+          assert.equal(normalRes.counts.components, 3, "C9-18 baseline: normal traversal counts 2 canonical + 1 store-symlink component");
+          const preRaw = [
+            join(c918Dir, "package.json"),
+            join(c918Dir, "alias-dir/Button.tsx"),
+            join(c918Dir, "alias-dir/Input.tsx"),
+            join(c918Dir, "src/components/Button.tsx"),
+            join(c918Dir, "src/components/Input.tsx"),
+            join(c918Dir, "z-store/components/Badge.tsx"),
+          ];
+          const preObj = preRaw.map((p) => ({ full: p, isSym: false }));
+          for (const [label, preList] of [["strings", preRaw], ["objects-isSym-false", preObj]]) {
+            const preRes = analyzeDirectory(c918Dir, { precollectedFiles: preList });
+            assert.equal(
+              preRes.counts.components,
+              normalRes.counts.components,
+              `C9-18 (${label}): precollectedFiles must match collectFiles counts.components (got ${preRes.counts.components} vs ${normalRes.counts.components})`
+            );
+            assert.equal(preRes.filesScanned, normalRes.filesScanned, `C9-18 (${label}): filesScanned parity`);
+            assert.equal(preRes.recommendedMode, normalRes.recommendedMode, `C9-18 (${label}): recommendedMode parity`);
+          }
+          const storeOnlyRes = analyzeDirectory(c918Dir, {
+            precollectedFiles: [join(c918Dir, "package.json"), join(c918Dir, "z-store/components/Badge.tsx")],
+          });
+          assert.equal(storeOnlyRes.counts.components, 1, "C9-18 clean control: symlinked .pnpm-store dir without canonical sibling still counts via symFiles");
+        }
+      }
+
+      // C10-12: filterPrecollectedFiles resolves case-mismatched / symlinked rootDir prefix BEFORE falling back to rootReal
+      {
+        const c1012Real = join(scratch, "C10-12-CaseRoot");
+        const c1012Sym = join(scratch, "c10-12-sym-root");
+        const c1012Outside = join(scratch, "c10-12-outside");
+        mkdirSync(join(c1012Real, ".pnpm-store/shared/components"), { recursive: true });
+        mkdirSync(join(c1012Real, "z-store"), { recursive: true });
+        mkdirSync(join(c1012Real, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(c1012Outside, "components"), { recursive: true });
+        writeFileSync(join(c1012Real, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+        writeFileSync(join(c1012Real, ".pnpm-store/shared/components/Badge.tsx"), "export const Badge = () => null;\n");
+        writeFileSync(join(c1012Outside, "components/Evil.tsx"), "export const Evil = () => null;\n");
+        const storeSymOk = trySymlink("../.pnpm-store/shared/components", join(c1012Real, "z-store/components"), "dir");
+        const nmSymOk = trySymlink("../../.pnpm-store/shared/components", join(c1012Real, "node_modules/pkg/components"), "dir");
+        const rootSymOk = trySymlink(c1012Real, c1012Sym, "dir");
+        if (storeSymOk) {
+          const baseRes = analyzeDirectory(c1012Real);
+          assert.equal(baseRes.counts.components, 1, "C10-12 baseline: analyzeDirectory counts z-store/components/Badge.tsx");
+          if (rootSymOk) {
+            const preRealOnSym = analyzeDirectory(c1012Sym, {
+              precollectedFiles: [join(c1012Real, "package.json"), join(c1012Real, "z-store/components/Badge.tsx")],
+            });
+            assert.equal(preRealOnSym.counts.components, 1, "C10-12: symlinked rootDir with canonical prefix must keep z-store/components");
+            assert.equal(preRealOnSym.filesScanned, baseRes.filesScanned);
+            const preSymOnReal = analyzeDirectory(c1012Real, {
+              precollectedFiles: [join(c1012Sym, "package.json"), join(c1012Sym, "z-store/components/Badge.tsx")],
+            });
+            assert.equal(preSymOnReal.counts.components, 1, "C10-12: canonical rootDir with symlinked prefix must keep z-store/components");
+            assert.equal(preSymOnReal.filesScanned, baseRes.filesScanned);
+            if (nmSymOk) {
+              const excludedRes = analyzeDirectory(c1012Real, {
+                precollectedFiles: [join(c1012Sym, "node_modules/pkg/components/Badge.tsx"), join(c1012Outside, "components/Evil.tsx")],
+              });
+              assert.equal(excludedRes.counts.components, 0, "C10-12 clean control: excluded node_modules symlink and outside path remain rejected");
+              assert.equal(excludedRes.filesScanned, 0);
+            }
+          }
+          if (process.platform === "darwin" || process.platform === "win32") {
+            const caseLowerDir = c1012Real.toLowerCase();
+            const preCaseFiles = [join(caseLowerDir, "package.json"), join(caseLowerDir, "z-store/components/Badge.tsx")];
+            const caseRes = analyzeDirectory(c1012Real, { precollectedFiles: preCaseFiles });
+            assert.equal(caseRes.counts.components, 1, "C10-12: case-mismatched rootDir prefix must keep z-store/components");
+            assert.equal(caseRes.filesScanned, baseRes.filesScanned);
+            const canonRealRoot = (realpathSync.native || realpathSync)(c1012Real);
+            const canonCaseRes = analyzeDirectory(canonRealRoot, { precollectedFiles: preCaseFiles });
+            assert.equal(canonCaseRes.counts.components, 1, "C10-12: case-mismatched + symlinked ancestor prefix against realpath rootDir must keep z-store/components");
+            assert.equal(canonCaseRes.filesScanned, baseRes.filesScanned);
+          }
+        }
+      }
+
+      // C10-13: collectFiles has no dead dirSymCache / isDirSym / hasSymAncestor declarations
+      {
+        const reconSrc = readFileSync(fileURLToPath(RECON_MODULE_URL), "utf8");
+        const filterStart = reconSrc.indexOf("function filterPrecollectedFiles(");
+        const collectStart = reconSrc.indexOf("function collectFiles(");
+        const collectEnd = reconSrc.indexOf("function inspectEnvKeysOnly(");
+        assert.ok(filterStart > 0 && collectStart > filterStart && collectEnd > collectStart);
+        const collectSrc = reconSrc.slice(collectStart, collectEnd);
+        const filterSrc = reconSrc.slice(filterStart, collectStart);
+        assert.equal(
+          /\b(?:dirSymCache|isDirSym|hasSymAncestor)\b/.test(collectSrc),
+          false,
+          "C10-13: collectFiles must not contain dead dirSymCache/isDirSym/hasSymAncestor declarations"
+        );
+        assert.equal(
+          /\bhasSymAncestor\b/.test(filterSrc),
+          true,
+          "C10-13 clean control: filterPrecollectedFiles retains active hasSymAncestor helper"
+        );
+      }
+
+      // C11-06: filterPrecollectedFiles must NOT lowercase non-symlink realRel into SKIP_DIRS on darwin/win32
+      {
+        const c1106Dir = join(scratch, "c11-06-build-case");
+        mkdirSync(join(c1106Dir, "Build/components"), { recursive: true });
+        mkdirSync(join(c1106Dir, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(c1106Dir, "src"), { recursive: true });
+        writeFileSync(join(c1106Dir, "Build/components/Btn.tsx"), "export const Btn = () => null;\n");
+        writeFileSync(join(c1106Dir, "node_modules/pkg/Hidden.tsx"), "export const Hidden = () => null;\n");
+        const symLeakFile = join(c1106Dir, "src/leak-link.tsx");
+        const symLeakDir = join(c1106Dir, "sym-nm");
+        const symFileOk = trySymlink(join(c1106Dir, "node_modules/pkg/Hidden.tsx"), symLeakFile, "file");
+        const symDirOk = trySymlink(join(c1106Dir, "node_modules/pkg"), symLeakDir, dirSymType);
+
+        const walkRes = analyzeDirectory(c1106Dir);
+        assert.equal(walkRes.counts.components, 1, "C11-06 baseline: collectFiles must include Build/components/Btn.tsx");
+        assert.equal(walkRes.filesScanned, 1);
+
+        const preList = [
+          join(c1106Dir, "Build/components/Btn.tsx"),
+          ...(symFileOk ? [symLeakFile] : []),
+          ...(symDirOk ? [join(symLeakDir, "Hidden.tsx")] : []),
+        ];
+        const preRes = analyzeDirectory(c1106Dir, { precollectedFiles: preList });
+        assert.equal(
+          preRes.counts.components,
+          walkRes.counts.components,
+          `C11-06: non-symlink Build/components/Btn.tsx must stay included in precollectedFiles (walk=${walkRes.counts.components}, pre=${preRes.counts.components})`
+        );
+        assert.equal(preRes.filesScanned, 1, "C11-06 control: symlinks into node_modules must remain excluded");
+
+        const preObjRes = analyzeDirectory(c1106Dir, {
+          precollectedFiles: preList.map((p) => ({ full: p, isSym: false })),
+        });
+        assert.equal(preObjRes.counts.components, 1, "C11-06: explicit isSym:false Build/components/Btn.tsx must stay included");
+        assert.equal(preObjRes.filesScanned, 1, "C11-06 control: symlink target into node_modules remains excluded even with isSym:false");
+      }
+
+      // C12-13: collectFiles & filterPrecollectedFiles preserve realRel casing (Build/ vs build/) and always check realRel
+      {
+        const c1213Dir = join(scratch, "C12-13-CaseRoot");
+        mkdirSync(join(c1213Dir, "Build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, "sub/build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, ".pnpm-store/Build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, ".pnpm-store/sub/build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, "src/components"), { recursive: true });
+        writeFileSync(join(c1213Dir, "Build/components/Btn.tsx"), "export const Btn = () => null;\n");
+        writeFileSync(join(c1213Dir, "sub/build/components/LowerSkip.tsx"), "export const LowerSkip = () => null;\n");
+        writeFileSync(join(c1213Dir, ".pnpm-store/Build/components/SymBtn.tsx"), "export const SymBtn = () => null;\n");
+        writeFileSync(join(c1213Dir, ".pnpm-store/sub/build/components/SymSkip.tsx"), "export const SymSkip = () => null;\n");
+
+        const symPnpmBuildFile = join(c1213Dir, "src/components/sym-build.tsx");
+        const symPnpmLowerFile = join(c1213Dir, "src/components/sym-lower-build.tsx");
+        const symDirectBuildFile = join(c1213Dir, "src/components/sym-direct-build.tsx");
+        const okPnpmBuild = trySymlink(join(c1213Dir, ".pnpm-store/Build/components/SymBtn.tsx"), symPnpmBuildFile, "file");
+        const okPnpmLower = trySymlink(join(c1213Dir, ".pnpm-store/sub/build/components/SymSkip.tsx"), symPnpmLowerFile, "file");
+        const okDirectBuild = trySymlink(join(c1213Dir, "Build/components/Btn.tsx"), symDirectBuildFile, "file");
+
+        const walkRes = analyzeDirectory(c1213Dir);
+        const expectedWalkComponents = okPnpmBuild ? 2 : 1;
+        assert.equal(
+          walkRes.counts.components,
+          expectedWalkComponents,
+          `C12-13: collectFiles must keep Build/ and symlink to .pnpm-store/Build/ while excluding build/ (got ${walkRes.counts.components})`
+        );
+        assert.equal(walkRes.filesScanned, expectedWalkComponents);
+
+        const preAll = [
+          join(c1213Dir, "Build/components/Btn.tsx"),
+          join(c1213Dir, "sub/build/components/LowerSkip.tsx"),
+          ...(okPnpmBuild ? [symPnpmBuildFile] : []),
+          ...(okPnpmLower ? [symPnpmLowerFile] : []),
+        ];
+        const preAllRes = analyzeDirectory(c1213Dir, { precollectedFiles: preAll });
+        assert.equal(
+          preAllRes.counts.components,
+          expectedWalkComponents,
+          "C12-13: filterPrecollectedFiles must match collectFiles on Build/ and symlinked .pnpm-store/Build/"
+        );
+        assert.equal(preAllRes.filesScanned, expectedWalkComponents);
+
+        if (okDirectBuild) {
+          const preSymOnly = analyzeDirectory(c1213Dir, { precollectedFiles: [symDirectBuildFile] });
+          assert.equal(
+            preSymOnly.counts.components,
+            1,
+            "C12-13: symlink targeting Build/components/Btn.tsx must NOT be lowercased to build/ and excluded"
+          );
+          assert.equal(preSymOnly.filesScanned, 1);
+        }
+
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const c1213LowerDisk = join(scratch, "c12-13-lower-disk");
+          mkdirSync(join(c1213LowerDisk, "sub/build/components"), { recursive: true });
+          writeFileSync(join(c1213LowerDisk, "sub/build/components/DiskLower.tsx"), "export const DiskLower = () => null;\n");
+          const bypassProbe = analyzeDirectory(c1213LowerDisk, {
+            precollectedFiles: [join(c1213LowerDisk, "sub/Build/components/DiskLower.tsx")],
+          });
+          assert.equal(
+            bypassProbe.filesScanned,
+            0,
+            "C12-13: case-mismatched rel Build/ pointing to lowercase disk build/ must NOT bypass realRel SKIP_DIRS check"
+          );
+          assert.equal(bypassProbe.counts.components, 0);
+
+          const c1213LowerRoot = c1213Dir.toLowerCase();
+          const walkCaseRoot = analyzeDirectory(c1213LowerRoot);
+          assert.equal(
+            walkCaseRoot.counts.components,
+            expectedWalkComponents,
+            "C12-13: case-mismatched rootDir in collectFiles must still preserve Build/ realRel casing"
+          );
+          const preCaseRoot = analyzeDirectory(c1213LowerRoot, { precollectedFiles: preAll });
+          assert.equal(
+            preCaseRoot.counts.components,
+            expectedWalkComponents,
+            "C12-13: case-mismatched rootDir in filterPrecollectedFiles must still preserve Build/ realRel casing"
+          );
+        }
+      }
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

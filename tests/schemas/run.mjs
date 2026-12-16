@@ -127,6 +127,36 @@ test("validator rejects what the schemas forbid", () => {
     assert.equal(actFn(actBadEmptySteps), false, "ajv must reject empty steps[]");
     assert.equal(actFn(actBadTimeout), false, "ajv must reject timeout > 30000");
   }
+
+  // I-03: dsaf-recon-1 must distinguish kind:"url" (requiring hostname+note) from kind:"directory" (requiring filesScanned/stack/counts/samples)
+  const reconSchema = schemas["dsaf-recon-1"];
+  const reconBase = {
+    schema: "dsaf-recon/1",
+    generated: "2026-01-01T00:00:00.000Z",
+    target: "https://example.com/dashboard",
+    kind: "url",
+    recommendedMode: "P",
+    topologyLabel: "Live URL",
+    surfaceMode: "operate",
+    surfaceModeRationale: "Preliminary hint",
+    recommendedDataTier: "T0",
+    t2MockRequired: false,
+  };
+  const reconUrlOk = { ...reconBase, hostname: "example.com", note: "Pair with browser inspection." };
+  const reconUrlMissingNote = { ...reconBase, hostname: "example.com" };
+  const reconDirMissingFields = { ...reconBase, target: ".", kind: "directory" };
+  const reconBadKind = { ...reconUrlOk, kind: "git" };
+  assert.deepEqual(validate(reconUrlOk, reconSchema), []);
+  assert.ok(validate(reconUrlMissingNote, reconSchema).length > 0, "url recon missing note must be rejected");
+  assert.ok(validate(reconDirMissingFields, reconSchema).length > 0, "directory recon missing directory fields must be rejected");
+  assert.ok(validate(reconBadKind, reconSchema).length > 0, "unknown recon kind must be rejected");
+  if (ajv) {
+    const reconFn = ajv.getSchema(reconSchema.$id) || ajv.compile(reconSchema);
+    assert.equal(reconFn(reconUrlOk), true);
+    assert.equal(reconFn(reconUrlMissingNote), false);
+    assert.equal(reconFn(reconDirMissingFields), false);
+    assert.equal(reconFn(reconBadKind), false);
+  }
 });
 
 test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
@@ -137,6 +167,12 @@ test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
     assert.equal(tokensRes.json.dtcgModes, null);
     assert.equal(tokensRes.json.drift.tokenCompliancePct, null);
     check("dsaf-tokens-2", tokensRes.json);
+
+    // I-02: dtcg.valueIssues emits invalid_font_weight and invalid_composite
+    const tokensIssuesRes = runCase({ name: "min-tokens-value-issues", schema: "dsaf-tokens-2", args: ["tokens", "@/repo-dtcg-invalid", "--json"], exit: [0, 1] }, minWs);
+    assert.ok(tokensIssuesRes.json.dtcg?.valueIssues?.some((i) => i.type === "invalid_font_weight"));
+    assert.ok(tokensIssuesRes.json.dtcg?.valueIssues?.some((i) => i.type === "invalid_composite"));
+    check("dsaf-tokens-2", tokensIssuesRes.json);
 
     const adoptionRes = runCase({ name: "min-adoption", schema: "dsaf-adoption-1", args: ["adoption", "@/repo", "--json"], exit: [0, 1] }, minWs);
     assert.ok(adoptionRes.json.findings.some((f) => f.ruleId === "dsaf/adoption-low"));
@@ -275,6 +311,67 @@ test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
       annotatedScreenshots: [],
       findings: [],
       allPassed: true,
+      needsReview: [],
+      profile: "wcag22-aa",
+      failOn: "floor",
+    });
+
+    // R-14: dsaf-runtime/2 with cdpViolated: true leaves the 13 probe objects as null
+    check("dsaf-runtime-2", {
+      schema: "dsaf-runtime/2",
+      browser: "chromium",
+      axeLoaded: false,
+      cdpAttached: true,
+      files: [{
+        file: "http://127.0.0.1:4173/",
+        sourcePath: null,
+        pageErrors: ["dsaf navigation policy: disallowed CDP navigation; probing and screenshots skipped."],
+        consoleErrors: [],
+        hiddenOverlaysCount: 0,
+        storyReadiness: null,
+        webVitals: null,
+        computedVars: null,
+        shell: null,
+        interactions: null,
+        screenshot: null,
+        reducedMotion: null,
+        pixelBehind: [],
+        disabledAudit: null,
+        forcedColors: null,
+        wcag22Probes: null,
+        modalEscapeStack: null,
+        focusPixelDiff: null,
+        textSpacingTorture: null,
+        zoom200Resilience: null,
+        darkLightPatches: null,
+        diacriticsAndStates: null,
+        zeroJsResilience: null,
+        accentArea: null,
+        annotatedScreenshot: null,
+        craftQuality: null,
+        slopScore: null,
+        brandDrift: null,
+        findings: [],
+        checks: [],
+        passed: false,
+        needsReview: [],
+        probeCoverage: [],
+      }],
+      wiringDiff: null,
+      screenshotDiff: null,
+      lighthouse: null,
+      multiPageConsistency: null,
+      brandDrift: null,
+      craftQuality: null,
+      slopScore: null,
+      disabledAudit: null,
+      forcedColors: null,
+      wcag22Probes: null,
+      modalEscapeStack: null,
+      forensicResilience: null,
+      annotatedScreenshots: [],
+      findings: [],
+      allPassed: false,
       needsReview: [],
       profile: "wcag22-aa",
       failOn: "floor",

@@ -7,13 +7,13 @@
  */
 
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -44,7 +44,7 @@ function safeReadText(filePath, maxBytes = 250_000) {
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(filePath, "utf8");
+    return decodeSourceBytes(readFileSync(filePath));
   } catch {
     return null;
   }
@@ -54,7 +54,7 @@ function safeReadJson(filePath) {
   const txt = safeReadText(filePath);
   if (!txt) return null;
   try {
-    return JSON.parse(txt);
+    return JSON.parse(txt.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
@@ -64,7 +64,7 @@ export function hasDesignTokenEvidence(raw) {
   if (!raw || typeof raw !== "string") return { dtcg: false, valid: false };
   let parsed;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch {
     return { dtcg: false, valid: false };
   }
@@ -169,6 +169,17 @@ export function hasDesignTokenEvidence(raw) {
   return { dtcg: false, valid: walk(parsed, false) };
 }
 
+function relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp) {
+  let out = relative(rootReal, real).replace(/\\/g, "/");
+  if (ciFs && (out === ".." || out.startsWith("../") || isAbsolute(out))) {
+    if (normCmp(real) === normCmp(rootReal)) return "";
+    if (normCmp(real).startsWith(normCmp(rootRealPref))) {
+      out = real.slice(rootRealPref.length).replace(/\\/g, "/");
+    }
+  }
+  return out;
+}
+
 function isExcludedReconRelPath(relPosix, targetIsDir, { isSymlinkTarget = false } = {}) {
   if (!relPosix) return false;
   if (/(^|\/)(ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(\/|$)/i.test(relPosix)) return true;
@@ -200,33 +211,118 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
   };
   const visitedFiles = new Set();
   const symFiles = [];
+  const dirSymCache = new Map();
+  const dirRealCache = new Map();
+  const cachedReal = (dirPath) => {
+    const key = normCmp(dirPath);
+    if (dirRealCache.has(key)) return dirRealCache.get(key);
+    let resolvedReal = null;
+    try {
+      resolvedReal = safeReal(dirPath);
+    } catch {
+      resolvedReal = null;
+    }
+    dirRealCache.set(key, resolvedReal);
+    return resolvedReal;
+  };
+  const rootDirAbs = resolve(rootDir);
+  const rootDirPref = rootDirAbs.endsWith(sep) ? rootDirAbs : rootDirAbs + sep;
+  const rootRealPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+  const rootRealCmp = normCmp(rootReal);
+  const isDirSym = (dirPath) => {
+    const key = normCmp(dirPath);
+    if (dirSymCache.has(key)) return dirSymCache.get(key);
+    let sym = false;
+    try {
+      sym = lstatSync(dirPath).isSymbolicLink();
+    } catch {
+      sym = false;
+    }
+    dirSymCache.set(key, sym);
+    return sym;
+  };
+  const hasSymAncestor = (relPosix) => {
+    const segs = relPosix.split("/").filter(Boolean);
+    let cur = rootDir;
+    for (let i = 0; i < segs.length - 1; i++) {
+      cur = join(cur, segs[i]);
+      if (isDirSym(cur)) return true;
+    }
+    return false;
+  };
   for (const entry of precollectedFiles) {
     if (files.length >= maxFiles) break;
     const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
     if (!rawPath) continue;
-    const full = isAbsolute(rawPath) ? rawPath : resolve(rootDir, rawPath);
-    const rel = relative(rootDir, full).replace(/\\/g, "/");
-    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
-    if (isExcludedReconRelPath(rel, false)) continue;
+    let full = isAbsolute(rawPath) ? resolve(rawPath) : resolve(rootDir, rawPath);
+    let rel = relative(rootDir, full).replace(/\\/g, "/");
     let real = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : null;
-    if (!real) {
+    const ensureReal = () => {
+      if (real) return real;
       try {
         real = safeReal(full);
       } catch {
-        continue;
+        real = null;
+      }
+      return real;
+    };
+    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+      if (!ensureReal() || !isWithinRoot(real)) continue;
+      let fbRel = null;
+      if (ciFs && normCmp(full).startsWith(normCmp(rootDirPref))) {
+        fbRel = full.slice(rootDirPref.length).replace(/\\/g, "/");
+      } else if (normCmp(full).startsWith(normCmp(rootRealPref))) {
+        fbRel = full.slice(rootRealPref.length).replace(/\\/g, "/");
+      } else {
+        const parsedFull = parse(full);
+        const segs = full.slice(parsedFull.root.length).split(sep).filter(Boolean);
+        let cur = parsedFull.root;
+        if (normCmp(cachedReal(cur) || "") === rootRealCmp) {
+          fbRel = segs.join("/");
+        } else {
+          for (let i = 0; i < segs.length - 1; i++) {
+            cur = join(cur, segs[i]);
+            if (normCmp(cachedReal(cur) || "") === rootRealCmp) {
+              fbRel = segs.slice(i + 1).join("/");
+              break;
+            }
+          }
+        }
+      }
+      if (!fbRel) {
+        fbRel = relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp);
+      }
+      if (!fbRel || fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel)) continue;
+      rel = fbRel;
+      full = join(rootDir, rel);
+    }
+    if (isExcludedReconRelPath(rel, false)) continue;
+    if (!ensureReal() || !isWithinRoot(real)) continue;
+    let isFile = false;
+    try {
+      isFile = statSync(full).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (!isFile) continue;
+    if (isDsafGeneratedFile(full) || (real !== full && isDsafGeneratedFile(real))) continue;
+    const realKey = normCmp(real);
+    const explicitSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
+    let isSym = explicitSym === true;
+    if (!isSym) {
+      if (hasSymAncestor(rel)) {
+        isSym = true;
+      } else if (explicitSym === null) {
+        try {
+          isSym = lstatSync(full).isSymbolicLink();
+        } catch {
+          isSym = false;
+        }
       }
     }
-    if (!isWithinRoot(real)) continue;
-    const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
-    if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) continue;
-    const realKey = normCmp(real);
-    let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
-    if (isSym === null) {
-      try {
-        isSym = lstatSync(full).isSymbolicLink();
-      } catch {
-        isSym = false;
-      }
+    const realRel = relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp);
+    if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: isSym || normCmp(rel) !== normCmp(realRel) })) {
+      continue;
     }
     if (isSym) {
       symFiles.push({ full, realKey });
@@ -256,6 +352,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
   try {
     rootReal = safeReal(rootDir);
   } catch {}
+  const rootRealPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
   const queue = [{ full: rootDir, real: rootReal }];
   const symQueue = [];
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
@@ -302,7 +399,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
           const st = statSync(full);
           isFile = st.isFile();
           isDir = st.isDirectory();
-          const realRel = relative(normCmp(rootReal), normCmp(symReal)).replace(/\\/g, "/");
+          const realRel = relPreservingRealCase(rootReal, rootRealPref, symReal, ciFs, normCmp);
           if (isExcludedRelPath(realRel, isDir, { isSymlinkTarget: true })) continue;
         } catch {
           continue;
@@ -312,7 +409,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
       const rel = relative(rootDir, full).replace(/\\/g, "/");
       if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
-        if (isDsafGeneratedFile(full)) continue; // DSAF's own report or artifact is not project content
+        if (isDsafGeneratedFile(full) || (symReal && symReal !== full && isDsafGeneratedFile(symReal))) continue; // DSAF's own report or artifact is not project content
         if (isSym) {
           symFiles.push({ full, realKey: normCmp(symReal) });
         } else {
@@ -786,7 +883,7 @@ export function extractWorkspaceGlobsFromRoot(readFn) {
   let rootPkg = null;
   if (pkgRaw) {
     try {
-      rootPkg = JSON.parse(pkgRaw);
+      rootPkg = JSON.parse(pkgRaw.replace(/^\uFEFF/, ""));
     } catch {}
   }
   const pkgWsGlobs = Array.isArray(rootPkg?.workspaces)
@@ -812,7 +909,7 @@ export function analyzeDirectory(inputDir, options = {}) {
     const txt = readText(filePath, 250_000);
     if (!txt) return null;
     try {
-      return JSON.parse(txt);
+      return JSON.parse(txt.replace(/^\uFEFF/, ""));
     } catch {
       return null;
     }
@@ -994,10 +1091,10 @@ export function analyzeDirectory(inputDir, options = {}) {
     if (varDefs) cssCustomPropCount += varDefs.length;
   }
 
-  const externalDsDeps = [...deps].filter((d) => DS_DEPENDENCY_RE.test(d));
+  const externalDsDeps = [...deps].filter((d) => DS_DEPENDENCY_RE.test(d) || WELL_KNOWN_DS_PACKAGE_RE.test(d));
   const nonHeadlessDsDeps = externalDsDeps.filter(
     (d) =>
-      !/^(?:radix-ui|radix-vue|reka-ui|bits-ui|react-aria-components|react-aria|ariakit|@(?:ariakit|base-ui(?:-components)?|radix-ui|headlessui|react-aria|ark-ui|floating-ui)\/)/i.test(
+      !/^(?:radix-ui|radix-vue|reka-ui|bits-ui|react-aria-components|react-aria|ariakit|@(?:ariakit|base-ui(?:-components)?|radix-ui(?!\/themes(?:\/|$))|headlessui|react-aria|ark-ui|floating-ui)\/)/i.test(
         d
       )
   );
@@ -1020,12 +1117,27 @@ export function analyzeDirectory(inputDir, options = {}) {
         const names = hit.clause
           .replace(/[{}*]/g, " ")
           .split(",")
-          .map((part) => part.trim().split(/\s+as\s+/).pop().replace(/^type\s+/, "").trim())
+          .map((part) => part.trim())
+          .filter((part) => part && !/^type\s+/i.test(part))
+          .map((part) => part.split(/\s+as\s+/).pop().trim())
           .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
         const tags = names.flatMap((n) => [n, n.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase()]).filter((t) => /[A-Z-]/.test(t)); // not a native tag
-        if (tags.length > 0 && new RegExp(`<(?:${tags.map((t) => t.replace(/\$/g, "\\$")).join("|")})[\\s/>.]`).test(clean)) {
-          importsDsPackage = true;
-          break;
+        if (tags.length > 0) {
+          const tagRe = new RegExp(`<(?:${tags.map((t) => t.replace(/\$/g, "\\$")).join("|")})[\\s/>.]`, "g");
+          let tm;
+          while ((tm = tagRe.exec(clean)) !== null) {
+            const idx = tm.index;
+            const prev = idx > 0 ? clean[idx - 1] : "";
+            if (/[\w$)\]]/.test(prev)) {
+              const before = clean.slice(Math.max(0, idx - 32), idx);
+              if (!/(?:^|[^\w$])(?:return|yield|await|else|case|default|throw)$/.test(before)) {
+                continue;
+              }
+            }
+            importsDsPackage = true;
+            break;
+          }
+          if (importsDsPackage) break;
         }
       }
       if (importsDsPackage) break;
@@ -1264,7 +1376,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1278,7 +1390,7 @@ function main() {
     return;
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <repo-dir-or-url>.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <repo-dir-or-url>.`);
     process.exit(2);
   }
   const rawTarget = positionals[0];
@@ -1294,21 +1406,21 @@ function main() {
     try {
       parsedUrl = new URL(target);
     } catch {
-      console.error(`Error: Invalid URL target: ${sanitizeUrlForError(target)}`);
+      console.error(`Error: Invalid URL target: ${escCtl(sanitizeUrlForError(target))}`);
       process.exit(2);
     }
     if (!parsedUrl.hostname) {
-      console.error(`Error: URL target must include a hostname: ${sanitizeUrlForError(target)}`);
+      console.error(`Error: URL target must include a hostname: ${escCtl(sanitizeUrlForError(target))}`);
       process.exit(2);
     }
   } else {
     const absTarget = resolve(target);
     if (!existsSync(absTarget)) {
-      console.error(`Error: Target directory not found: ${absTarget}`);
+      console.error(`Error: Target directory not found: ${escCtl(absTarget)}`);
       process.exit(2);
     }
     if (!statSync(absTarget).isDirectory()) {
-      console.error(`Error: Target path must be a directory or http(s) URL (got non-directory): ${absTarget}`);
+      console.error(`Error: Target path must be a directory or http(s) URL (got non-directory): ${escCtl(absTarget)}`);
       process.exit(2);
     }
   }

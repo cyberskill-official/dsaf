@@ -142,7 +142,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/important-override`](#important-override) | `warning` | `css`, `jsx`, `html` | `always` | !important specificity override detected. **Fix:** Resolve specificity via layers/tokens or document concrete waiver reason. |
 | [`dsaf/motion-raw-timing`](#motion-raw-timing) | `warning` | `css`, `jsx` | `always` | Raw transition/animation duration or cubic-bezier timing literal used where motion tokens exist. **Fix:** Replace hardcoded transition/animation durations and easings with semantic var(--motion-*) / var(--duration-*) tokens. |
 | [`dsaf/multipage-inconsistency`](#multipage-inconsistency) | `warning` | `jsx`, `html` | `always` | Color palette, typography scale, radius, or spacing diverges across audited routes. **Fix:** Share canonical semantic tokens and typography/spacing scales uniformly across routes. |
-| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, &lt;style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
+| [`dsaf/named-color`](#named-color) | `warning` | `css`, `jsx`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, &lt;style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
 | [`dsaf/new-drift-finding`](#new-drift-finding) | `warning` | `config` | `always` | New unbaselined design system or UI drift finding introduced relative to baseline. **Fix:** Resolve the newly introduced drift finding or review and update the finding baseline. |
 | [`dsaf/no-classname-clobber`](#no-classname-clobber) | `warning` | `jsx` | `always` | Component accepts className prop but renders static className. **Fix:** Merge incoming className with component defaults instead of overwriting caller classes. |
 | [`dsaf/no-component-color-override`](#no-component-color-override) | `warning` | `jsx` | `dsComponents` | Direct color class or inline style overrides imported DS component. **Fix:** Use documented DS component variants/props rather than overriding colors externally. |
@@ -152,10 +152,10 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/no-unguarded-ime-keydown`](#no-unguarded-ime-keydown) | `warning` | `jsx`, `html` | `always` | Keydown handler for Enter/Escape/Tab lacks IME composition guard. **Fix:** Check event.isComposing or event.keyCode === 229 before acting on Enter, Escape, or Tab. |
 | [`dsaf/no-useless-hover`](#no-useless-hover) | `warning` | `jsx`, `html` | `always` | hover:* utility applied to non-interactive element. **Fix:** Remove hover:* from static elements or use an interactive element/group trigger. |
 | [`dsaf/off-grid-spacing`](#off-grid-spacing) | `warning` | `css`, `jsx`, `html` | `always` | Off-grid px spacing outside 4px/8px rhythm. **Fix:** Use spacing scale tokens or add explicit reflex optical-nudge reason. |
-| [`dsaf/off-scale-font-size`](#off-scale-font-size) | `warning` | `css`, `html` | `always` | Raw font-size literal that is not on the project's type scale. **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported. |
-| [`dsaf/off-scale-radius`](#off-scale-radius) | `warning` | `css`, `html` | `always` | Border radius literal that is not on the project's radius scale. **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, a radius of at least half the smaller literal width or height set in the same rule (a circle or pill), radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step. |
-| [`dsaf/off-scale-spacing`](#off-scale-spacing) | `warning` | `css`, `html` | `always` | Spacing literal that is on the 4px grid but not on the project's own spacing scale. **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports. |
-| [`dsaf/off-scale-z-index`](#off-scale-z-index) | `warning` | `css`, `html` | `always` | Raw z-index literal that is not on the project's z-index scale. **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them. Integers whose absolute value is below 100 (and auto) order elements inside one component's stacking context and are not reported; 100 and above off the scale are. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains. |
+| [`dsaf/off-scale-font-size`](#off-scale-font-size) | `warning` | `css`, `jsx`, `html` | `always` | Raw font-size literal that is not on the project's type scale. **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported. |
+| [`dsaf/off-scale-radius`](#off-scale-radius) | `warning` | `css`, `jsx`, `html` | `always` | Border radius literal that is not on the project's radius scale. **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, a radius of at least half the smaller literal width or height set in the same rule (a circle or pill), radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step. |
+| [`dsaf/off-scale-spacing`](#off-scale-spacing) | `warning` | `css`, `jsx`, `html` | `always` | Spacing literal that is on the 4px grid but not on the project's own spacing scale. **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports. |
+| [`dsaf/off-scale-z-index`](#off-scale-z-index) | `warning` | `css`, `jsx`, `html` | `always` | Raw z-index literal that is not on the project's z-index scale. **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them. Integers whose absolute value is below 100 (and auto) order elements inside one component's stacking context and are not reported; 100 and above off the scale are. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains. |
 | [`dsaf/optional-peer-leak`](#optional-peer-leak) | `warning` | `jsx` | `modeS` | Core DS entrypoint statically imports a peerDependenciesMeta optional package without isolation. **Fix:** Lazy-import or isolate optional peer dependencies in dedicated sub-path adapters so core consumers never bundle unused peers. |
 | [`dsaf/provenance-stale`](#provenance-stale) | `warning` | `tokens`, `config` | `always` | Compiled token/CSS/JS bundle SHA-256 provenance does not match current source tokens. **Fix:** Rebuild design token outputs and refresh provenance hashes before release. |
 | [`dsaf/runtime-dark-light-patch`](#runtime-dark-light-patch) | `warning` | `css`, `jsx`, `html`, `tokens` | `always` | Bright un-themed light patch detected on dark-mode page surface. **Fix:** Bind container and widget backgrounds to semantic dark-mode surface tokens rather than inheriting white defaults. |
@@ -669,18 +669,19 @@ Invalid (`tests/rules/a11y-heading-has-content/invalid/decorative-image.vue`):
 </template>
 ```
 
-Valid (`tests/rules/a11y-heading-has-content/valid/aria-label-and-raw-html.jsx`):
+Valid (`tests/rules/a11y-heading-has-content/valid/aria-hidden-ancestor.html`):
 
-```jsx
-export function Headings({ html, props }) {
-  return (
-    <>
-      <h2 aria-label="Account settings" />
-      <h3 dangerouslySetInnerHTML={{ __html: html }} />
-      <h4 {...props} />
-    </>
-  );
-}
+```html
+<!doctype html>
+<html lang="en">
+  <head><title>Hidden Ancestor</title></head>
+  <body>
+    <main>
+      <h1>Page</h1>
+      <div aria-hidden="true"><h2></h2></div>
+    </main>
+  </body>
+</html>
 ```
 
 <a id="a11y-heading-order"></a>
@@ -1080,28 +1081,20 @@ Valid (`tests/rules/a11y-media-has-caption/valid/captions.html`):
 - **Configure:** `"rules": { "dsaf/a11y-meta-refresh": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/a11y-meta-refresh/invalid/jsx-http-equiv.tsx`):
+Invalid (`tests/rules/a11y-meta-refresh/invalid/conditional-branch.tsx`):
 
 ```tsx
-export function Redirecting() {
-  return (
-    <head>
-      <meta httpEquiv="refresh" content="10;url=https://example.com/new" />
-    </head>
-  );
+// expect: 1
+export function Head({ c }: { c: boolean }) {
+  return <head>{c ? <meta httpEquiv="refresh" content="0;url=/" /> : <meta httpEquiv="refresh" content="5" />}</head>;
 }
 ```
 
-Valid (`tests/rules/a11y-meta-refresh/valid/content-security-policy.tsx`):
+Valid (`tests/rules/a11y-meta-refresh/valid/conditional-instant.tsx`):
 
 ```tsx
-export function Head() {
-  return (
-    <head>
-      <meta httpEquiv="content-security-policy" content="default-src 'self'" />
-      <meta httpEquiv="refresh" content="foo; url=/x" />
-    </head>
-  );
+export function Head({ c }: { c: boolean }) {
+  return <head>{c ? <meta httpEquiv="refresh" content="0;url=/a" /> : <meta httpEquiv="refresh" content="0;url=/b" />}</head>;
 }
 ```
 
@@ -1121,12 +1114,11 @@ Viewport &lt;meta> disables zoom (user-scalable=no or maximum-scale below 2).
 - **Configure:** `"rules": { "dsaf/a11y-meta-viewport": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/a11y-meta-viewport/invalid/maximum-scale-1-5.vue`):
+Invalid (`tests/rules/a11y-meta-viewport/invalid/empty-user-scalable.html`):
 
-```vue
-<template>
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1.5">
-</template>
+```html
+<!doctype html>
+<html lang="en"><head><title>Viewport</title><meta name="viewport" content="width=device-width, user-scalable="></head><body><main><p>Hi</p></main></body></html>
 ```
 
 Valid (`tests/rules/a11y-meta-viewport/valid/device-width.html`):

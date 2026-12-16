@@ -11,10 +11,10 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isBoilerplateReason, isDirectCliEntry, RULE_CATALOG } from "./ci-report.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const ENGINE_VERSION = DSAF_VERSION;
 
@@ -966,7 +966,7 @@ async function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
   if (values.help) {
@@ -980,26 +980,30 @@ async function main() {
   }
   const rawFmt = String(values.format || "").toLowerCase();
   if (rawFmt !== "markdown" && rawFmt !== "json") {
-    console.error(`Error: invalid --format '${values.format}'. Expected markdown|json.`);
+    console.error(`Error: invalid --format '${escCtl(values.format)}'. Expected markdown|json.`);
     process.exit(2);
   }
   const cleanFmt = values.json ? "json" : rawFmt;
   const absInput = resolve(values.input);
   if (!existsSync(absInput)) {
-    console.error(`Error: --input file not found: ${absInput}`);
+    console.error(`Error: --input file not found: ${escCtl(absInput)}`);
     process.exit(2);
   }
   const inputSt = statSync(absInput);
   if (!inputSt.isFile()) {
-    console.error(`Error: --input is not a regular file: ${absInput}`);
+    console.error(`Error: --input is not a regular file: ${escCtl(absInput)}`);
     process.exit(2);
   }
   if (inputSt.size > 20_000_000) {
-    console.error(`Error: --input exceeds 20 MB safety limit (${inputSt.size} bytes): ${absInput}`);
+    console.error(`Error: --input exceeds 20 MB safety limit (${inputSt.size} bytes): ${escCtl(absInput)}`);
     process.exit(2);
   }
   try {
-    const payload = JSON.parse(readFileSync(absInput, "utf8"));
+    const rawInput = decodeSourceBytes(readFileSync(absInput));
+    if (rawInput === null) {
+      throw new ScorecardError(`--input contains binary or undecodable bytes: ${absInput}`);
+    }
+    const payload = JSON.parse(rawInput.replace(/^\uFEFF/, ""));
     const result = compute(payload, { strictNa: Boolean(values["strict-na"]) });
     process.stdout.write(cleanFmt === "json" ? JSON.stringify(result, null, 2) + "\n" : renderMarkdown(result));
   } catch (err) {

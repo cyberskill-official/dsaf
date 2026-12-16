@@ -6,7 +6,7 @@
  * audit-runtime.mjs's own `import.meta.url`, so every re-spawn below still runs audit-runtime.mjs, not this file.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +19,9 @@ import { RULE_CATALOG } from "./ci-report.mjs";
 export async function runSelfTest({
   RUNTIME_MODULE_URL,
   auditDisabledHoverViaCdp,
+  auditReflow400,
+  auditTextSpacingTorture,
+  auditZoom200Resilience,
   buildInspectReport,
   buildInteractiveInspectOverlaySource,
   buildProbeCoverage,
@@ -35,6 +38,8 @@ export async function runSelfTest({
   computeReducedMotionMaxDuration,
   decodePngRgba,
   diffWiring,
+  discoverChromeFallbackPaths,
+  discoverWebkitFallbackPaths,
   evaluateCvdPaletteDistinctness,
   evaluateDarkLightPatches,
   evaluateDiacriticAndInputHealth,
@@ -58,6 +63,8 @@ export async function runSelfTest({
   findCdpPage,
   formatInspectTextLine,
   formatRuntimeTextLines,
+  installNavPolicy,
+  launchChromium,
   formatRuntimeTargetLabel,
   isConsentOverlayElement,
   isDisallowedPrivateHost,
@@ -85,6 +92,7 @@ export async function runSelfTest({
   resolvePixelBehindFg,
   resolveStorybookUrls,
   runOptionalLighthouse,
+  safeHomedir,
   SHADOW_DOM_HELPER_SOURCE,
   sourceOverRgba,
   splitMaskSelectors,
@@ -1438,6 +1446,147 @@ export async function runSelfTest({
     assert.equal(r42SbFileUrls.length, 1);
     assert.match(r42SbFileUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
 
+    // R5-18: UTF-8 BOM local Storybook index.json & --actions JSON
+    {
+      const r518SbDir = join(scratch, "r518-sb-bom");
+      mkdirSync(r518SbDir, { recursive: true });
+      writeFileSync(
+        join(r518SbDir, "index.json"),
+        `\uFEFF${JSON.stringify({ entries: { "btn--primary": { id: "btn--primary", type: "story" } } })}`
+      );
+      writeFileSync(join(r518SbDir, "iframe.html"), "<html><body></body></html>\n");
+      const sbBomUrls = await resolveStorybookUrls(join(r518SbDir, "index.json"), 4);
+      assert.equal(sbBomUrls.length, 1, "R5-18: local --storybook index.json with UTF-8 BOM must parse");
+      assert.match(sbBomUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
+
+      const r518ActValid = join(scratch, "r518-actions-bom.json");
+      writeFileSync(
+        r518ActValid,
+        `\uFEFF${JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] })}`
+      );
+      const actBomRes = spawnSync(
+        process.execPath,
+        [r42RtSelfPath, "--actions", r518ActValid, "--cdp", "9222"],
+        { encoding: "utf8" }
+      );
+      assert.equal(actBomRes.status, 2);
+      assert.match(actBomRes.stderr, /Cannot combine '--cdp' with '--actions'/, "R5-18: valid BOM --actions JSON must parse before downstream validation");
+
+      const r518ActBad = join(scratch, "r518-actions-bom-bad.json");
+      writeFileSync(r518ActBad, "\uFEFF{bad");
+      const actBadRes = spawnSync(
+        process.execPath,
+        [r42RtSelfPath, "--actions", r518ActBad, "--cdp", "9222"],
+        { encoding: "utf8" }
+      );
+      assert.equal(actBadRes.status, 2);
+      assert.match(actBadRes.stderr, /could not be loaded as valid JSON/, "R5-18 control: malformed BOM --actions JSON must still fail JSON validation");
+    }
+
+    // R10-11: decodeSourceBytes handles UTF-16LE/BE BOM and rejects binary/NUL bytes for --storybook index.json & --actions JSON
+    {
+      const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+      const toUtf16BeBom = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+
+      for (const [label, encodeFn] of [["utf16le", toUtf16LeBom], ["utf16be", toUtf16BeBom]]) {
+        const sbDir = join(scratch, `r10-11-sb-${label}`);
+        mkdirSync(sbDir, { recursive: true });
+        writeFileSync(
+          join(sbDir, "index.json"),
+          encodeFn(JSON.stringify({
+            entries: {
+              "btn--primary": { id: "btn--primary", type: "story" },
+              "btn--secondary": { id: "btn--secondary", type: "story" },
+            },
+          }))
+        );
+        writeFileSync(join(sbDir, "iframe.html"), "<html><body></body></html>\n");
+        const sbUrls = await resolveStorybookUrls(join(sbDir, "index.json"), 4);
+        assert.equal(sbUrls.length, 2, `R10-11 (${label}): local --storybook index.json with BOM must decode cleanly`);
+        assert.match(sbUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
+
+        const sbCliRes = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--storybook", join(sbDir, "index.json"), "--screenshot", join(scratch, `r10-11-sb-${label}.png`)],
+          { encoding: "utf8" }
+        );
+        assert.equal(sbCliRes.status, 2);
+        assert.match(
+          sbCliRes.stderr,
+          /require a single resolved target/,
+          `R10-11 (${label}): CLI --storybook must decode BOM index.json cleanly before target count check (stderr=${sbCliRes.stderr})`
+        );
+
+        const actPath = join(scratch, `r10-11-actions-${label}.json`);
+        writeFileSync(
+          actPath,
+          encodeFn(JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] }))
+        );
+        const actCliRes = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--actions", actPath, "--cdp", "9222"],
+          { encoding: "utf8" }
+        );
+        assert.equal(actCliRes.status, 2);
+        assert.match(
+          actCliRes.stderr,
+          /Cannot combine '--cdp' with '--actions'/,
+          `R10-11 (${label}): CLI --actions must decode BOM JSON cleanly before --cdp conflict check (stderr=${actCliRes.stderr})`
+        );
+      }
+
+      const nulPayloads = [
+        ["trailing-nul", Buffer.from(`${JSON.stringify({ entries: { "a--b": { id: "a--b", type: "story" } } })}\0`, "utf8")],
+        ["png-binary-nul", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03])],
+      ];
+      for (const [kind, buf] of nulPayloads) {
+        const sbNulDir = join(scratch, `r10-11-sb-nul-${kind}`);
+        mkdirSync(sbNulDir, { recursive: true });
+        writeFileSync(join(sbNulDir, "index.json"), buf);
+        writeFileSync(join(sbNulDir, "iframe.html"), "<html><body></body></html>\n");
+        await assert.rejects(
+          () => resolveStorybookUrls(join(sbNulDir, "index.json"), 4),
+          /binary.*NUL/i,
+          `R10-11 (${kind}): resolveStorybookUrls must reject binary/NUL bytes explicitly`
+        );
+        const sbNulCli = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--storybook", join(sbNulDir, "index.json")],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(sbNulCli.status, 0, `R10-11 (${kind}): CLI --storybook binary-NUL index.json must exit non-zero`);
+        assert.match(sbNulCli.stderr, /binary.*NUL/i, `R10-11 (${kind}): CLI --storybook must emit explicit binary-NUL error`);
+
+        const actNulPath = join(scratch, `r10-11-actions-nul-${kind}.json`);
+        writeFileSync(
+          actNulPath,
+          kind === "trailing-nul"
+            ? Buffer.from(`${JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] })}\0`, "utf8")
+            : buf
+        );
+        const actNulCli = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--actions", actNulPath, "--cdp", "9222"],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(actNulCli.status, 0, `R10-11 (${kind}): CLI --actions binary-NUL JSON must exit non-zero`);
+        assert.match(actNulCli.stderr, /--actions.*binary.*NUL/i, `R10-11 (${kind}): CLI --actions must emit explicit binary-NUL error`);
+      }
+
+      // Clean control: valid plain UTF-8 local Storybook index.json and --actions JSON continue to succeed
+      const ctrlSbDir = join(scratch, "r10-11-sb-ctrl");
+      mkdirSync(ctrlSbDir, { recursive: true });
+      writeFileSync(join(ctrlSbDir, "index.json"), JSON.stringify({ entries: { "btn--ctrl": { id: "btn--ctrl", type: "story" } } }));
+      writeFileSync(join(ctrlSbDir, "iframe.html"), "<html><body></body></html>\n");
+      const ctrlSbUrls = await resolveStorybookUrls(join(ctrlSbDir, "index.json"), 4);
+      assert.equal(ctrlSbUrls.length, 1, "R10-11 clean control: UTF-8 index.json resolves cleanly");
+      const ctrlActPath = join(scratch, "r10-11-actions-ctrl.json");
+      writeFileSync(ctrlActPath, JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] }));
+      const ctrlActRes = spawnSync(process.execPath, [r42RtSelfPath, "--actions", ctrlActPath, "--cdp", "9222"], { encoding: "utf8" });
+      assert.equal(ctrlActRes.status, 2);
+      assert.match(ctrlActRes.stderr, /Cannot combine '--cdp' with '--actions'/, "R10-11 clean control: UTF-8 --actions JSON parses cleanly");
+    }
+
     // Issue 6: every runtime output file (--out, --screenshot, --annotate-failures, --inspect) is written by
     // writeValidatedBinaryFile: never through a symlink at the final name, never out of a guard root through a
     // symlinked parent directory, and never into the inode behind a hard link (temp file + rename).
@@ -1971,6 +2120,73 @@ export async function runSelfTest({
         assert.equal(parseArgs(["x.html", "--no-sandbox"]).noSandbox, true, "--no-sandbox must opt out of the Chromium sandbox");
         assert.match(withSandboxHint(new Error("browserType.launch: No usable sandbox!")).message, /--no-sandbox or set DSAF_NO_SANDBOX=1/);
         assert.doesNotMatch(withSandboxHint(new Error("Executable doesn't exist")).message, /DSAF_NO_SANDBOX/);
+        // R12-10: safeHomedir() prevents homedir() failures from masking primaryErr/withSandboxHint or probing relative paths
+        {
+          assert.equal(safeHomedir(() => { throw new Error("uv_os_homedir ENOENT"); }), "");
+          assert.equal(safeHomedir(() => "  \n "), "");
+          assert.equal(safeHomedir(() => null), "");
+          const fakeHome = join(scratch, "r12-10-home");
+          assert.equal(safeHomedir(() => fakeHome), fakeHome);
+          const throwHome = () => {
+            throw new Error("uv_os_homedir ENOENT");
+          };
+          assert.ok(Array.isArray(discoverChromeFallbackPaths(throwHome)));
+          assert.ok(Array.isArray(discoverWebkitFallbackPaths(throwHome)));
+          const prevPbPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+          const prevLocalAppData = process.env.LOCALAPPDATA;
+          const fakeBrowsers = join(scratch, "r12-10-pw");
+          const fakeWebkitRun = join(fakeBrowsers, "webkit-9999", "pw_run.sh");
+          const fakeChromeBin = join(fakeBrowsers, "chromium-9999", "chrome-linux", "chrome");
+          mkdirSync(join(fakeBrowsers, "webkit-9999"), { recursive: true });
+          mkdirSync(join(fakeBrowsers, "chromium-9999", "chrome-linux"), { recursive: true });
+          writeFileSync(fakeWebkitRun, "#!/bin/sh\n");
+          writeFileSync(fakeChromeBin, "");
+          const relCacheCwd = join(scratch, "r12-10-relcwd");
+          const relWebkitRun = join(relCacheCwd, ".cache", "ms-playwright", "webkit-8888", "pw_run.sh");
+          mkdirSync(join(relCacheCwd, ".cache", "ms-playwright", "webkit-8888"), { recursive: true });
+          writeFileSync(relWebkitRun, "#!/bin/sh\n");
+          const origCwd = process.cwd();
+          try {
+            process.env.PLAYWRIGHT_BROWSERS_PATH = fakeBrowsers;
+            delete process.env.LOCALAPPDATA;
+            assert.ok(
+              discoverWebkitFallbackPaths(throwHome).includes(fakeWebkitRun),
+              "R12-10: discoverWebkitFallbackPaths must still use PLAYWRIGHT_BROWSERS_PATH when homedir() throws"
+            );
+            assert.ok(
+              discoverChromeFallbackPaths(throwHome).includes(fakeChromeBin),
+              "R12-10: discoverChromeFallbackPaths must still use PLAYWRIGHT_BROWSERS_PATH when homedir() throws"
+            );
+            delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+            process.chdir(relCacheCwd);
+            assert.deepEqual(
+              discoverWebkitFallbackPaths(() => ""),
+              [],
+              "R12-10: empty homedir() must not probe relative .cache/ms-playwright in cwd"
+            );
+            assert.deepEqual(
+              discoverWebkitFallbackPaths(throwHome),
+              [],
+              "R12-10: throwing homedir() must not probe relative .cache/ms-playwright in cwd"
+            );
+          } finally {
+            process.chdir(origCwd);
+            if (prevPbPath === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+            else process.env.PLAYWRIGHT_BROWSERS_PATH = prevPbPath;
+            if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+            else process.env.LOCALAPPDATA = prevLocalAppData;
+          }
+          const mockChromiumSandboxFail = {
+            launch: async () => {
+              throw new Error("browserType.launch: No usable sandbox!");
+            },
+          };
+          await assert.rejects(
+            () => launchChromium(mockChromiumSandboxFail, null, false, {}, throwHome),
+            /No usable sandbox[\s\S]*DSAF_NO_SANDBOX=1/,
+            "R12-10: homedir() failure must not mask primaryErr/withSandboxHint in launchChromium"
+          );
+        }
         assert.equal(parseArgs(["x.html", "--same-origin-only"]).sameOriginOnly, true);
         assert.equal(navBlockReason("https://a.test/app", "https://sso.test/login"), null, "cross-origin http(s) stays allowed by default");
         assert.match(navBlockReason("https://a.test/app", "https://sso.test/login", true), /same-origin-only/, "--same-origin-only must block leaving the starting origin");
@@ -2019,6 +2235,104 @@ export async function runSelfTest({
         assert.equal(await resolveHostDisallowed("localhost.", { blockLoopback: true }), true, "R12-SEC-H2: resolveHostDisallowed must block localhost.");
         assert.equal(await resolveHostDisallowed("sub.localhost", { blockLoopback: true }), true, "R12-SEC-H2: resolveHostDisallowed must block *.localhost");
         assert.equal(isDisallowedPrivateHost("127.0.0.1", { blockLoopback: true }), true);
+        // R7-18: canonicalize octal/hex/integer non-IPv6 IPv4 literals and reject non-canonical loopback/private forms directly
+        for (const h of [
+          "012.0.0.1",
+          "0177.0.0.1",
+          "2130706433",
+          "0x7f.0.0.1",
+          "0x7f000001",
+          "0xa9fea9fe",
+          "0251.0376.0251.0376",
+          "127.1",
+          "0",
+          "999.999.999.999",
+          "1.2.3.4/evil",
+        ]) {
+          assert.equal(isDisallowedPrivateHost(h), true, `R7-18: must flag non-canonical/private/malformed host ${h}`);
+        }
+        assert.equal(isDisallowedPrivateHost("0177.0.0.1", { blockLoopback: true }), true);
+        assert.equal(isDisallowedPrivateHost("2130706433", { blockLoopback: true }), true);
+        assert.equal(isDisallowedPrivateHost("127.0.0.1"), false, "R7-18 control: canonical 127.0.0.1 remains allowed when blockLoopback=false");
+        assert.equal(isDisallowedPrivateHost("8.8.8.8"), false, "R7-18 control: public IPv4 remains allowed");
+        assert.equal(isDisallowedPrivateHost("example.com"), false, "R7-18 control: public hostname remains allowed");
+
+        // R8-19: reject leading-zero octets in IPv4-mapped IPv6 tails
+        for (const h of [
+          "[::ffff:0177.0.0.1]",
+          "[::ffff:012.0.0.1]",
+          "[::ffff:0251.0376.0251.0376]",
+          "[::ffff:08.08.08.08]",
+          "[64:ff9b::08.08.08.08]",
+          "[::00.0.0.1]",
+        ]) {
+          assert.equal(isDisallowedPrivateHost(h), true, `R8-19: must reject leading-zero IPv4-mapped IPv6 tail ${h}`);
+        }
+        assert.equal(isDisallowedPrivateHost("[::ffff:8.8.8.8]"), false, "R8-19 control: public IPv4-mapped IPv6 remains allowed");
+        assert.equal(isDisallowedPrivateHost("[::ffff:127.0.0.1]"), false, "R8-19 control: loopback IPv4-mapped IPv6 remains allowed when blockLoopback=false");
+
+        // R8-18: auditReflow400 skips cleanly without mutating viewport when readOnly=true
+        {
+          let vpChanged = false;
+          const mockPage = {
+            viewportSize: () => ({ width: 1280, height: 800 }),
+            setViewportSize: async () => { vpChanged = true; },
+          };
+          const roReflow = await auditReflow400(mockPage, { file: "ro.html", readOnly: true });
+          assert.equal(roReflow.checked, true);
+          assert.equal(roReflow.readOnlySkipped, true, "R8-18: auditReflow400 must set readOnlySkipped=true when readOnly=true");
+          assert.equal(roReflow.passed, true);
+          assert.equal(vpChanged, false, "R8-18: auditReflow400 must not call setViewportSize when readOnly=true");
+        }
+
+        // R8-13: installNavPolicy joins Set-Cookie array headers with "\n" for route.fulfill under blockPrivateHosts=1
+        {
+          const cookieSrv = http.createServer((_req, res) => {
+            res.setHeader("Set-Cookie", ["sid=abc123; Path=/; HttpOnly", "theme=dark; Path=/"]);
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end("<!doctype html><title>Cookies</title><body>ok</body>");
+          });
+          await new Promise((r) => cookieSrv.listen(0, "127.0.0.1", r));
+          try {
+            const port = cookieSrv.address().port;
+            let routeHandler = null;
+            let fulfilled = null;
+            const fakePage = {
+              route: async (_pat, fn) => { routeHandler = fn; },
+              unroute: async () => {},
+              on: () => {},
+              off: () => {},
+            };
+            const baseUrl = `http://127.0.0.1:${port}/`;
+            const nav = await installNavPolicy(fakePage, baseUrl, { blockPrivateHosts: true, notes: [] });
+            try {
+              assert.ok(typeof routeHandler === "function");
+              await routeHandler({
+                request: () => ({
+                  url: () => baseUrl,
+                  method: () => "GET",
+                  allHeaders: async () => ({}),
+                  headers: () => ({}),
+                  isNavigationRequest: () => true,
+                  frame: () => ({ parentFrame: () => null, page: () => fakePage }),
+                }),
+                fulfill: async (opts) => { fulfilled = opts; },
+                abort: async () => {},
+                fallback: async () => {},
+              });
+              assert.equal(fulfilled?.status, 200);
+              assert.equal(
+                fulfilled?.headers?.["set-cookie"],
+                "sid=abc123; Path=/; HttpOnly\ntheme=dark; Path=/",
+                "R8-13: route.fulfill must receive newline-joined multi-cookie set-cookie header"
+              );
+            } finally {
+              await nav.dispose();
+            }
+          } finally {
+            await new Promise((r) => cookieSrv.close(r));
+          }
+        }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
         // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
@@ -2713,6 +3027,14 @@ export async function runSelfTest({
       assert.ok(apgFail.testedPatterns.length >= 14);
       assert.ok(apgFail.findings.every((f) => f.ruleId === "dsaf/runtime-wai-aria-fail"));
 
+      const apgAlertDlgCtrl = evaluateWaiAriaApgSnapshot({
+        dialogs: [{ label: "Alert Settings", hasAccessibleName: true, ariaModal: true, isModal: true, backgroundIsolated: true }],
+        alertdialog: [],
+      });
+      assert.equal(apgAlertDlgCtrl.apgCounts.dialog, 1);
+      assert.equal(apgAlertDlgCtrl.apgCounts.alertdialog, 0);
+      assert.equal(apgAlertDlgCtrl.passed, true);
+
       const inspParsed = parseArgs(["--inspect", "--selector", "#cta", "https://example.com"]);
       assert.equal(inspParsed.inspect, true);
       assert.equal(inspParsed.selector, "#cta");
@@ -3349,6 +3671,48 @@ export async function runSelfTest({
       assert.equal(actCli.status, 2, "R21-SEC-L1: >10 MB --actions file must exit 2 before reading");
     }
 
+    // R3-04: fetchStorybookJson blocks IPv4-mapped/embedded IPv6 metadata and link-local/0.0.0.0 URLs even when blockPrivateHosts=false
+    {
+      for (const badMetaUrl of [
+        "http://[::ffff:169.254.169.254]/index.json",
+        "http://[::ffff:a9fe:a9fe]/index.json",
+        "http://[64:ff9b::169.254.169.254]/index.json",
+        "http://[fe90::1]/index.json",
+        "http://[fd00:0ec2::254]/index.json",
+        "http://0.0.0.0/index.json",
+        "http://[::ffff:0.0.0.0]/index.json",
+      ]) {
+        await assert.rejects(
+          () => fetchStorybookJson(badMetaUrl, { blockPrivateHosts: false }),
+          /Disallowed private or metadata host/,
+          `R3-04: must reject ${badMetaUrl} even with blockPrivateHosts=false`
+        );
+      }
+
+      const sbSrv = http.createServer((req, res) => {
+        if (req.url === "/redir-mapped") {
+          res.writeHead(302, { Location: "http://[::ffff:169.254.169.254]/latest/meta-data/" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ v: 5, entries: {} }));
+      });
+      await new Promise((r) => sbSrv.listen(0, "127.0.0.1", r));
+      try {
+        const port = sbSrv.address().port;
+        await assert.rejects(
+          () => fetchStorybookJson(`http://127.0.0.1:${port}/redir-mapped`, { blockPrivateHosts: false }),
+          /Disallowed private or metadata host/,
+          "R3-04: redirect to IPv4-mapped IPv6 metadata address must be rejected"
+        );
+        const okSb = await fetchStorybookJson(`http://127.0.0.1:${port}/index.json`, { blockPrivateHosts: false });
+        assert.deepEqual(okSb, { v: 5, entries: {} }, "R3-04 control: loopback Storybook JSON must succeed");
+      } finally {
+        await new Promise((r) => sbSrv.close(r));
+      }
+    }
+
     // Read-only flag, hardened CSS --patch validation, and valid buildInspectReport hint rule IDs
     {
       const roParsed = parseArgs(["--read-only", "https://example.com"]);
@@ -3370,6 +3734,1191 @@ export async function runSelfTest({
       }, { selector: "#x", url: "https://example.com" });
       assert.ok(!unnamedInsp.hints.some((h) => h.includes("dsaf/unnamed-control")), "must not emit non-existent dsaf/unnamed-control rule ID");
       assert.ok(unnamedInsp.hints.some((h) => h.includes("dsaf/a11y-button-name")), "must cite catalogued a11y name rule IDs");
+
+      // R-02: --patch space-separated custom properties (--color: #111) are accepted while bare flags still throw
+      {
+        const patchDash = parseArgs(["--inspect", "button", "--patch", "--color: #111", "https://example.com"]);
+        assert.equal(patchDash.patch, "--color: #111", "R-02: custom property CSS declaration starting with -- must be accepted for --patch");
+        const patchEq = parseArgs(["--inspect", "button", "--patch=--accent: #222", "https://example.com"]);
+        assert.equal(patchEq.patch, "--accent: #222");
+        assert.throws(() => parseArgs(["--inspect", "button", "--patch", "--url"]), /ambiguous|Missing value/i, "R-02: flag token without colon must still reject");
+      }
+
+      // R-01, R-03..R-06, R-11..R-13, R-29 live runtime browser regressions
+      if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        const r1ProbeRes = spawnSync(process.execPath, [rtSelfPath, "http://169.254.169.254/", "--skip-shell-check", "--json", "--no-timestamp"], {
+          encoding: "utf8",
+          env: { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" },
+          maxBuffer: 1 << 26,
+        });
+        const r1MissingBrowser = /Executable doesn't exist|Playwright not found|browserType\.launch/i.test(r1ProbeRes.stderr || "");
+        if (!r1MissingBrowser) {
+          assert.equal(r1ProbeRes.status, 1, `R-01: blocked initial nav must exit 1: ${r1ProbeRes.stderr}`);
+          const r1Json = JSON.parse(r1ProbeRes.stdout);
+          assert.ok(r1Json.files[0].pageErrors.length > 0, "R-01: blocked initial nav must record pageErrors");
+          assert.equal(r1Json.files[0].webVitals, null, "R-01: blocked initial nav must skip webVitals");
+          assert.ok(!r1Json.findings.some((f) => String(f.ruleId || "").startsWith("axe/")), "R-01: blocked initial nav must skip axe probes");
+          assert.ok(r1Json.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed"), "R-01: blocked initial nav must attribute failure cleanly");
+
+          const rtPageWrap = (body, head = "") =>
+            `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>R1 Runtime Regressions</title><style>body{margin:0;font:16px/1.5 system-ui,sans-serif;background:#fff;color:#111}main{padding:24px}</style>${head}</head><body><main>${body}</main></body></html>`;
+          const runRtJson = (htmlPath, extraArgs = [], cwdOverride = undefined) => {
+            const res = spawnSync(
+              process.execPath,
+              [rtSelfPath, htmlPath, "--skip-shell-check", "--json", "--no-timestamp", "--profile", "strict", ...extraArgs],
+              { encoding: "utf8", cwd: cwdOverride, maxBuffer: 1 << 26 }
+            );
+            let parsed;
+            try {
+              parsed = JSON.parse(res.stdout);
+            } catch {
+              assert.fail(`expected JSON report (exit ${res.status}): ${res.stderr}`);
+            }
+            return { res, json: parsed };
+          };
+
+          // R-03: inert light-DOM ancestor suppresses shadow-DOM focus-leak & spacing/target-size false positives
+          const r03Html = join(scratch, "r03-inert-shadow.html");
+          writeFileSync(
+            r03Html,
+            rtPageWrap(
+              `<h1>Inert Shadow</h1><div inert><x-inert-host></x-inert-host></div><a href="#ok" style="display:inline-block;padding:12px 16px">Visible Link</a>` +
+                `<script>class XInert extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<a href="#g1" style="font-size:10px;padding:1px">G1</a><a href="#g2" style="font-size:10px;padding:1px">G2</a>';}}customElements.define("x-inert-host",XInert);</script>`
+            )
+          );
+          const { json: r03Json } = runRtJson(r03Html);
+          assert.equal(r03Json.files[0].checks[0].focusLeaks.length, 0, "R-03: shadow links inside inert light ancestor must not be flagged as focusLeaks");
+          assert.ok(!r03Json.findings.some((f) => f.ruleId === "dsaf/runtime-target-spacing" || f.ruleId === "dsaf/runtime-focus-leak"), "R-03: inert light ancestor suppresses shadow spacing/focus-leak findings");
+
+          // R-04: Shadow DOM toolbar and menubar APG Phase 2 navigation
+          const r04Html = join(scratch, "r04-shadow-apg.html");
+          writeFileSync(
+            r04Html,
+            rtPageWrap(
+              `<h1>Shadow APG</h1><x-shadow-tb></x-shadow-tb><x-shadow-mb></x-shadow-mb>` +
+                `<script>
+                function wireRoving(root, sel) {
+                  const items = () => Array.from(root.querySelectorAll(sel));
+                  root.addEventListener("keydown", (e) => {
+                    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                    const list = items();
+                    const cur = list.indexOf(root.getRootNode().activeElement);
+                    if (cur < 0) return;
+                    const next = (cur + (e.key === "ArrowRight" ? 1 : -1) + list.length) % list.length;
+                    list.forEach((b, i) => b.setAttribute("tabindex", i === next ? "0" : "-1"));
+                    list[next].focus();
+                    e.preventDefault();
+                  });
+                }
+                customElements.define("x-shadow-tb", class extends HTMLElement {
+                  connectedCallback() {
+                    const s = this.attachShadow({ mode: "open" });
+                    s.innerHTML = '<div role="toolbar" aria-label="Edit Tools" style="display:flex;gap:12px"><button style="padding:12px 16px" tabindex="0">Cut</button><button style="padding:12px 16px" tabindex="-1">Copy</button></div>';
+                    wireRoving(s.firstElementChild, "button");
+                  }
+                });
+                customElements.define("x-shadow-mb", class extends HTMLElement {
+                  connectedCallback() {
+                    const s = this.attachShadow({ mode: "open" });
+                    s.innerHTML = '<div role="menubar" aria-label="Main Menu" style="display:flex;gap:12px"><button role="menuitem" style="padding:12px 16px" tabindex="0">File</button><button role="menuitem" style="padding:12px 16px" tabindex="-1">Edit</button></div>';
+                    wireRoving(s.firstElementChild, "[role=menuitem]");
+                  }
+                });
+                </script>`
+            )
+          );
+          const { json: r04Json } = runRtJson(r04Html);
+          assert.ok(!r04Json.findings.some((f) => f.ruleId === "dsaf/runtime-wai-aria-fail"), `R-04: Shadow DOM toolbar/menubar APG must pass: ${JSON.stringify(r04Json.findings)}`);
+
+          // R-05: label-in-name handles <slot> content inside Shadow DOM buttons (match passes, mismatch fails)
+          const r05PassHtml = join(scratch, "r05-slot-pass.html");
+          writeFileSync(
+            r05PassHtml,
+            rtPageWrap(
+              `<h1>Slot Label Match</h1><x-slot-btn>Discard Draft</x-slot-btn>` +
+                `<script>customElements.define("x-slot-btn", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<button aria-label="Discard Draft Permanently" style="padding:12px 16px"><slot></slot></button>';}});</script>`
+            )
+          );
+          const { json: r05PassJson } = runRtJson(r05PassHtml);
+          assert.ok(!r05PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "R-05: matching slotted label must pass");
+          const r05FailHtml = join(scratch, "r05-slot-fail.html");
+          writeFileSync(
+            r05FailHtml,
+            rtPageWrap(
+              `<h1>Slot Label Mismatch</h1><x-slot-bad>Discard Draft</x-slot-bad>` +
+                `<script>customElements.define("x-slot-bad", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<button aria-label="Submit Order" style="padding:12px 16px"><slot></slot></button>';}});</script>`
+            )
+          );
+          const { json: r05FailJson } = runRtJson(r05FailHtml);
+          assert.ok(r05FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "R-05: mismatched slotted label must be detected");
+
+          // R-06: un-ID'd sibling dialogs sharing aria-label target exact DOM index top dialog
+          const r06Html = join(scratch, "r06-dialog-stack.html");
+          writeFileSync(
+            r06Html,
+            rtPageWrap(
+              `<h1>Dialog Stack</h1>` +
+                `<div id="d1" role="dialog" aria-label="Shared Dialog" style="padding:16px;border:1px solid #111">First dialog content</div>` +
+                `<div id="d2" role="dialog" aria-label="Shared Dialog" aria-modal="true" style="position:fixed;inset:40px;background:#fff;border:2px solid #111;padding:16px"><button id="d2close" style="padding:12px 16px">Close Top</button></div>` +
+                `<script>document.getElementById("d2").addEventListener("keydown",(e)=>{if(e.key==="Escape")document.getElementById("d2").style.display="none";});</script>`
+            )
+          );
+          const { json: r06Json } = runRtJson(r06Html);
+          assert.ok(!r06Json.findings.some((f) => f.ruleId === "dsaf/runtime-escape-stack" || /does not move focus inside itself/i.test(f.message || "")), `R-06: second un-ID'd dialog must be probed by DOM index: ${JSON.stringify(r06Json.findings)}`);
+
+          // R-11: scroll-behavior: smooth must not corrupt coveredText with instant scroll overrides
+          const r11Html = join(scratch, "r11-smooth-scroll.html");
+          writeFileSync(
+            r11Html,
+            rtPageWrap(
+              `<header style="position:fixed;top:0;left:0;right:0;height:80px;background:#111;color:#fff;padding:16px">Fixed Header</header>` +
+                `<div style="padding-top:120px"><h1>Smooth Scroll</h1><p style="margin-top:1800px;background:#fff;color:#111;padding:16px">Lower body paragraph</p></div>`,
+              `<style>html{scroll-behavior:smooth}</style>`
+            )
+          );
+          const { json: r11Json } = runRtJson(r11Html);
+          assert.equal(r11Json.files[0].checks[0].coveredText.length, 0, "R-11: coveredText must use instant scroll under scroll-behavior:smooth");
+
+          // R-12: translucent pointer-events:none scrim must not trigger dsaf/runtime-focus-obscured
+          const r12Html = join(scratch, "r12-translucent-overlay.html");
+          writeFileSync(
+            r12Html,
+            rtPageWrap(
+              `<div style="position:fixed;inset:0;pointer-events:none;background:rgba(0,0,0,0.04);z-index:50"></div>` +
+                `<h1>Focus Visible Under Scrim</h1><button style="padding:12px 16px;background:#111;color:#fff">Primary Action</button>`
+            )
+          );
+          const { json: r12Json } = runRtJson(r12Html);
+          assert.ok(!r12Json.findings.some((f) => f.ruleId === "dsaf/runtime-focus-obscured"), "R-12: translucent overlay must not fail focus-not-obscured");
+
+          // R-13: intentional modal focus trap inside Shadow DOM must not emit dsaf/runtime-keyboard-trap
+          const r13Html = join(scratch, "r13-shadow-modal-trap.html");
+          writeFileSync(
+            r13Html,
+            rtPageWrap(
+              `<h1>Shadow Modal Trap</h1><button style="padding:12px 16px">Outside</button><x-shadow-modal></x-shadow-modal>` +
+                `<script>customElements.define("x-shadow-modal", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<div role="dialog" aria-modal="true" aria-label="Shadow Confirm" style="position:fixed;inset:40px;background:#fff;border:2px solid #111;padding:24px"><button id="m1" style="padding:12px 16px">Confirm</button><button id="m2" style="padding:12px 16px">Cancel</button></div>';const [b1,b2]=s.querySelectorAll("button");s.firstElementChild.addEventListener("keydown",(e)=>{if(e.key==="Tab"){e.preventDefault();(s.activeElement===b1?b2:b1).focus();}});}});</script>`
+            )
+          );
+          const { json: r13Json } = runRtJson(r13Html);
+          assert.ok(!r13Json.findings.some((f) => f.ruleId === "dsaf/runtime-keyboard-trap"), `R-13: cycling inside Shadow DOM aria-modal=true must not fail keyboard-trap: ${JSON.stringify(r13Json.findings)}`);
+
+          // R-29: screenshot, screenshotDiff.baseline, and annotatedScreenshot paths in JSON output must be relative (portable)
+          const r29Raw = join(scratch, "r29-paths");
+          mkdirSync(join(r29Raw, "sub"), { recursive: true });
+          const r29Dir = realpathSync(r29Raw);
+          const r29Html = join(r29Dir, "defect.html");
+          writeFileSync(
+            r29Html,
+            rtPageWrap(`<h1>Clipped Box</h1><div style="width:60px;overflow:hidden;white-space:nowrap">This text overflows horizontally far beyond sixty pixels</div>`)
+          );
+          const { json: r29ShotJson } = runRtJson("defect.html", ["--screenshot", "shot.png", "--out", "sub/shot-out.json"], r29Dir);
+          assert.equal(r29ShotJson.files[0].sourcePath, "defect.html", "R-29: sourcePath must be relative");
+          assert.equal(r29ShotJson.files[0].screenshot, "shot.png", "R-29: screenshot path must be relative");
+          assert.ok(!JSON.stringify(r29ShotJson).includes(r29Dir), "R-29: shot report JSON must not contain absolute directory paths");
+
+          const { json: r29AnnJson } = runRtJson("defect.html", ["--annotate-failures", "--out", "sub/out.json"], r29Dir);
+          const outAnnDisk = JSON.parse(readFileSync(join(r29Dir, "sub/out.json"), "utf8"));
+          assert.equal(outAnnDisk.files[0].annotatedScreenshot, "annotated-1.png", "R-29: annotatedScreenshot must be relative to outDir for HTML inlining");
+          assert.equal(outAnnDisk.annotatedScreenshots?.[0]?.path, "annotated-1.png", "R-29: report.annotatedScreenshots[].path must be relative to outDir");
+          assert.ok(existsSync(join(r29Dir, "sub", outAnnDisk.files[0].annotatedScreenshot)), "R-29: annotatedScreenshot must resolve cleanly against outDir");
+          assert.ok(!JSON.stringify(r29AnnJson).includes(r29Dir), "R-29: annotated report JSON must not contain absolute directory paths");
+
+          const { json: r29DiffJson } = runRtJson("defect.html", ["--screenshot-diff", "shot.png", "--out", "sub/diff-out.json"], r29Dir);
+          assert.equal(r29DiffJson.screenshotDiff?.baseline, "shot.png", "R-29: screenshotDiff.baseline must be relative");
+          assert.equal(r29DiffJson.screenshotDiff?.passed, true);
+          assert.ok(!JSON.stringify(r29DiffJson).includes(r29Dir), "R-29: diff report JSON must not contain absolute directory paths");
+
+          // R2-07: collectAncestorDirs([]) must not walk process.cwd() unless explicitly requested
+          assert.deepEqual(collectAncestorDirs([]), [], "R2-07: collectAncestorDirs([]) must not walk process.cwd()");
+          assert.ok(
+            collectAncestorDirs([], { includeCwd: true }).includes(resolve(process.cwd())),
+            "R2-07: collectAncestorDirs([], { includeCwd: true }) must walk process.cwd()"
+          );
+
+          // R2-01 & R2-08: live HTTP server tests for --read-only zero UI clicks and --zero-js blocked redirect
+          {
+            const mutHits = [];
+            let zjsReqCount = 0;
+            const r2Srv = http.createServer((req, res) => {
+              const reqUrl = String(req.url || "/");
+              if (reqUrl.startsWith("/mut")) {
+                mutHits.push(`${req.method} ${reqUrl}`);
+                res.writeHead(204);
+                res.end();
+                return;
+              }
+              if (reqUrl.startsWith("/zjs-redir")) {
+                zjsReqCount++;
+                if (zjsReqCount >= 2) {
+                  res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                  res.end();
+                  return;
+                }
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+                res.end(
+                  rtPageWrap(`<h1>Initial Ok</h1><p>This initial page loads normally before zero-JS redirect test.</p><button type="button" style="padding:12px 16px">Ok</button>`)
+                );
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                rtPageWrap(
+                  `<div data-ux-shell-toolbar>` +
+                    `<div data-uxs-group="view"><button data-view="before">B</button><button data-view="track-a">A</button><button data-view="track-b">B2</button><button data-view="compare">C</button></div>` +
+                    `<div data-uxs-group="viewport"><button data-vp-btn="desktop">D</button><button data-vp-btn="tablet">T</button><button data-vp-btn="mobile">M</button></div>` +
+                    `<div data-uxs-group="theme"><button data-theme="light">L</button><button data-theme="dark">Dk</button></div>` +
+                    `<div data-uxs-group="state"><select id="uxs-state-select"><option value="default">default</option><option value="empty">empty</option><option value="stress">stress</option><option value="error">error</option></select></div>` +
+                    `<div data-uxs-group="pins"><button id="uxs-pins-btn">Pins</button></div>` +
+                  `</div>` +
+                  `<div data-pane="before"></div><div data-pane="track-a"></div><div data-pane="track-b"></div>` +
+                  `<h1>Read Only Probe</h1><button id="theme-toggle-btn" type="button" style="padding:12px 16px">Theme</button><button id="ro-act-btn" type="button" style="padding:12px 16px">Act</button>` +
+                  `<script>
+                    for (const [sel, src] of [["#uxs-pins-btn","pins"],["[data-theme='dark']","theme-btn"],["#theme-toggle-btn","theme-toggle"],["#ro-act-btn","act"]]) {
+                      const el = document.querySelector(sel);
+                      if (el) el.addEventListener("click", () => fetch("/mut?src=" + src, { method: "POST" }).catch(() => {}));
+                    }
+                  </script>`
+                )
+              );
+            });
+            await new Promise((resListen) => r2Srv.listen(0, "127.0.0.1", resListen));
+            try {
+              const port = r2Srv.address().port;
+              const roActionsPath = join(scratch, "r2-01-actions.json");
+              writeFileSync(roActionsPath, JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "click-act", steps: [{ click: "#ro-act-btn" }] }] }));
+              const runChildAsync = (cmdArgs, envOverride = process.env) =>
+                new Promise((resolveRun, rejectRun) => {
+                  const child = spawn(process.execPath, cmdArgs, { encoding: "utf8", env: envOverride, stdio: ["ignore", "pipe", "pipe"] });
+                  let stdout = "";
+                  let stderr = "";
+                  child.stdout.on("data", (d) => { stdout += d; });
+                  child.stderr.on("data", (d) => { stderr += d; });
+                  child.on("error", rejectRun);
+                  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+                });
+              const roRes = await runChildAsync([
+                rtSelfPath,
+                `http://127.0.0.1:${port}/`,
+                "--read-only",
+                "--actions",
+                roActionsPath,
+                "--theme-toggle",
+                "#theme-toggle-btn",
+                "--pins",
+                "--screenshot",
+                join(scratch, "r2-01-shot.png"),
+                "--json",
+                "--no-timestamp",
+              ]);
+              assert.equal(roRes.status === 0 || roRes.status === 1, true, `R2-01: read-only run crashed: ${roRes.stderr}`);
+              assert.deepEqual(mutHits, [], `R2-01: --read-only must not trigger UI click mutations (got ${JSON.stringify(mutHits)})`);
+
+              // Clean control: without --read-only, interactive triggers fire
+              const rwRes = await runChildAsync([
+                rtSelfPath,
+                `http://127.0.0.1:${port}/`,
+                "--skip-shell-check",
+                "--actions",
+                roActionsPath,
+                "--theme-toggle",
+                "#theme-toggle-btn",
+                "--pins",
+                "--screenshot",
+                join(scratch, "r2-01-rw-shot.png"),
+                "--json",
+                "--no-timestamp",
+              ]);
+              assert.equal(rwRes.status === 0 || rwRes.status === 1, true, `R2-01 control crashed: ${rwRes.stderr}`);
+              assert.ok(mutHits.some((h) => h.includes("src=act")) && mutHits.some((h) => h.includes("src=pins")), `R2-01 control: expected interactive hits, got ${JSON.stringify(mutHits)}`);
+
+              const zjsRes = await runChildAsync(
+                [rtSelfPath, `http://127.0.0.1:${port}/zjs-redir`, "--skip-shell-check", "--zero-js", "--json", "--no-timestamp"],
+                { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" }
+              );
+              assert.equal(zjsRes.status, 1, `R2-08: blocked zero-JS redirect must exit 1: ${zjsRes.stderr}`);
+              const zjsJson = JSON.parse(zjsRes.stdout);
+              assert.equal(zjsJson.files[0].zeroJsResilience?.checked, false, "R2-08: blocked zero-JS redirect must report checked=false");
+              assert.equal(zjsJson.files[0].zeroJsResilience?.passed, false);
+              assert.ok(zjsJson.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed"), "R2-08: must attribute blocked zero-JS redirect to dsaf/runtime-check-failed");
+              assert.ok(!zjsJson.findings.some((f) => f.ruleId === "dsaf/runtime-zero-js-fail"), "R2-08: must not misattribute blocked redirect to dsaf/runtime-zero-js-fail");
+            } finally {
+              await new Promise((resClose) => r2Srv.close(resClose));
+            }
+          }
+
+          // R2-04: unslotted light DOM inside shadow host button must not pollute label-in-name
+          {
+            const r204Pass = join(scratch, "r2-04-pass.html");
+            writeFileSync(
+              r204Pass,
+              rtPageWrap(
+                `<h1>Unslotted Light Fallback</h1><button type="button" aria-label="Save" style="padding:12px 16px"><x-badge-ok>HiddenLightFallback</x-badge-ok></button>` +
+                  `<script>customElements.define("x-badge-ok", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML="<span>Save</span>";}});</script>`
+              )
+            );
+            const { json: r204PassJson } = runRtJson(r204Pass);
+            assert.ok(!r204PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), `R2-04: unslotted light DOM must not cause label-in-name mismatch: ${JSON.stringify(r204PassJson.findings)}`);
+
+            const r204Fail = join(scratch, "r2-04-fail.html");
+            writeFileSync(
+              r204Fail,
+              rtPageWrap(
+                `<h1>Shadow Mismatch</h1><button type="button" aria-label="Save" style="padding:12px 16px"><x-badge-bad>Save</x-badge-bad></button>` +
+                  `<script>customElements.define("x-badge-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML="<span>Discard</span>";}});</script>`
+              )
+            );
+            const { json: r204FailJson } = runRtJson(r204Fail);
+            assert.ok(r204FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "R2-04: visible shadow text mismatch must still trigger label-in-name");
+          }
+
+          // R2-05: assignedSlot checked before parentElement for inert shadow wrappers
+          {
+            const r205Pass = join(scratch, "r2-05-inert-slot.html");
+            writeFileSync(
+              r205Pass,
+              rtPageWrap(
+                `<h1>Inert Slot</h1><x-inert-slot><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">1</button><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">2</button></x-inert-slot><a href="#ok" style="display:inline-block;padding:12px 16px">Ok</a>` +
+                  `<script>customElements.define("x-inert-slot", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div inert><slot></slot></div>';}});</script>`
+              )
+            );
+            const { json: r205PassJson } = runRtJson(r205Pass);
+            assert.ok(!r205PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-target-size" || f.ruleId === "dsaf/runtime-target-spacing"), `R2-05: slotted controls inside shadow [inert] must be skipped: ${JSON.stringify(r205PassJson.findings)}`);
+
+            const r205Fail = join(scratch, "r2-05-active-slot.html");
+            writeFileSync(
+              r205Fail,
+              rtPageWrap(
+                `<h1>Active Slot</h1><x-active-slot><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">1</button><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">2</button></x-active-slot>` +
+                  `<script>customElements.define("x-active-slot", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div><slot></slot></div>';}});</script>`
+              )
+            );
+            const { json: r205FailJson } = runRtJson(r205Fail);
+            assert.ok(r205FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-target-size"), "R2-05 control: non-inert slotted tiny buttons must still trigger runtime-target-size");
+          }
+
+          // R2-06: Shadow DOM disabled hover/cursor & forced-colors checks
+          {
+            const r206Fail = join(scratch, "r2-06-shadow-fail.html");
+            writeFileSync(
+              r206Fail,
+              rtPageWrap(
+                `<h1>Shadow Probes</h1><x-shadow-probes></x-shadow-probes>` +
+                  `<script>customElements.define("x-shadow-probes", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML=` +
+                  `'<style>button{padding:12px 16px} #dis:disabled{background:#eee;color:#111;border:1px solid #111;cursor:pointer} #dis:disabled:hover{background:#ff0000} #fc{background:#1d4ed8;color:#fff;border:0;outline:0}</style>' + ` +
+                  `'<button id="dis" disabled>Shadow Disabled</button><button id="fc" type="button">Shadow FC</button>';}});</script>`
+              )
+            );
+            const { json: r206FailJson } = runRtJson(r206Fail);
+            assert.ok(r206FailJson.files[0].disabledAudit?.hoverViaCdp?.testedCount >= 1, "R2-06: shadow disabled button must be tested by CDP hover probe");
+            assert.ok(r206FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-disabled-hover"), "R2-06: shadow disabled hover paint change must be caught");
+            assert.ok(r206FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-disabled-cursor"), "R2-06: shadow disabled cursor:pointer must be caught");
+            assert.ok(r206FailJson.files[0].forcedColors?.controlsChecked >= 1 && r206FailJson.files[0].forcedColors?.focusChecked >= 1, "R2-06: shadow button must be checked by forced-colors probe");
+            assert.ok(r206FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-forced-colors"), "R2-06: shadow button lacking border/outline under forced-colors must be caught");
+
+            const r206Pass = join(scratch, "r2-06-shadow-pass.html");
+            writeFileSync(
+              r206Pass,
+              rtPageWrap(
+                `<h1>Shadow Probes Pass</h1><x-shadow-ok></x-shadow-ok>` +
+                  `<script>customElements.define("x-shadow-ok", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML=` +
+                  `'<style>button{padding:12px 16px} #dis:disabled{background:#e5e7eb;color:#111827;border:1px solid #6b7280;cursor:default} #fc{background:#1d4ed8;color:#fff;border:1px solid transparent} #fc:focus-visible{outline:2px solid #111827;outline-offset:2px}</style>' + ` +
+                  `'<button id="dis" disabled>Shadow Disabled Ok</button><button id="fc" type="button">Shadow FC Ok</button>';}});</script>`
+              )
+            );
+            const { json: r206PassJson } = runRtJson(r206Pass);
+            assert.ok(r206PassJson.files[0].disabledAudit?.hoverViaCdp?.testedCount >= 1);
+            assert.ok(r206PassJson.files[0].forcedColors?.controlsChecked >= 1);
+            assert.ok(
+              !r206PassJson.findings.some((f) => ["dsaf/runtime-disabled-hover", "dsaf/runtime-disabled-cursor", "dsaf/runtime-forced-colors"].includes(f.ruleId)),
+              `R2-06 control: compliant shadow controls must pass: ${JSON.stringify(r206PassJson.findings)}`
+            );
+          }
+
+          // R3-01: checkBgIsolated pierces Shadow DOM for dialog containment and [inert]/[aria-hidden="true"] isolation
+          {
+            const r301Pass = join(scratch, "r3-01-pass.html");
+            writeFileSync(
+              r301Pass,
+              rtPageWrap(
+                `<h1>R3-01 Pass</h1><main aria-hidden="true"><x-r301-bg></x-r301-bg></main><x-r301-dlg role="dialog" aria-modal="true" aria-label="Shadow Modal"></x-r301-dlg>` +
+                  `<script>customElements.define("x-r301-bg", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Bg</button>';}});customElements.define("x-r301-dlg", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Close</button>';}});</script>`
+              )
+            );
+            const { json: r301PassJson } = runRtJson(r301Pass, ["--live"]);
+            assert.ok(
+              !r301PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-wai-aria-fail" && /background interactive controls exposed/i.test(f.message || "")),
+              `R3-01 control: shadow bg under aria-hidden and shadow dialog button must isolate cleanly: ${JSON.stringify(r301PassJson.findings)}`
+            );
+
+            const r301Fail = join(scratch, "r3-01-fail.html");
+            writeFileSync(
+              r301Fail,
+              rtPageWrap(
+                `<h1>R3-01 Fail</h1><section><x-r301-bg-exposed></x-r301-bg-exposed></section><x-r301-dlg-exposed role="dialog" aria-modal="true" aria-label="Shadow Modal Exposed"></x-r301-dlg-exposed>` +
+                  `<script>customElements.define("x-r301-bg-exposed", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Exposed Bg</button>';}});customElements.define("x-r301-dlg-exposed", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Close</button>';}});</script>`
+              )
+            );
+            const { json: r301FailJson } = runRtJson(r301Fail, ["--live"]);
+            assert.ok(
+              r301FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-wai-aria-fail" && /background interactive controls exposed/i.test(f.message || "")),
+              "R3-01: unhidden shadow bg control behind aria-modal shadow dialog must fail wai-aria"
+            );
+          }
+
+          // R3-02: captureWiringInventoryOf aborts and emits Floor dsaf/runtime-check-failed when initial navigation is blocked
+          {
+            const wSrv = http.createServer((req, res) => {
+              if (req.url === "/redir-meta") {
+                res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                res.end();
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(`<!doctype html><title>Ok</title><a href="/home" id="nav-home" data-testid="home">Home</a>`);
+            });
+            await new Promise((r) => wSrv.listen(0, "127.0.0.1", r));
+            try {
+              const port = wSrv.address().port;
+              const runWiring = (beforePath, afterPath) =>
+                new Promise((resolveRun, rejectRun) => {
+                  const child = spawn(
+                    process.execPath,
+                    [rtSelfPath, "--wiring-before", `http://127.0.0.1:${port}${beforePath}`, "--wiring-after", `http://127.0.0.1:${port}${afterPath}`, "--json", "--no-timestamp"],
+                    { encoding: "utf8", env: { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" }, stdio: ["ignore", "pipe", "pipe"] }
+                  );
+                  let stdout = "";
+                  let stderr = "";
+                  child.stdout.on("data", (d) => { stdout += d; });
+                  child.stderr.on("data", (d) => { stderr += d; });
+                  child.on("error", rejectRun);
+                  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+                });
+
+              const bothBlocked = await runWiring("/redir-meta", "/redir-meta");
+              assert.equal(bothBlocked.status, 1, `R3-02: blocked wiring-before & wiring-after must exit 1: ${bothBlocked.stderr}`);
+              const bothJson = JSON.parse(bothBlocked.stdout);
+              assert.equal(bothJson.allPassed, false);
+              assert.equal(bothJson.wiringDiff, null);
+              assert.ok(bothJson.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed" && f.tier === "floor"), "R3-02: must emit Floor dsaf/runtime-check-failed");
+              assert.ok(!bothJson.findings.some((f) => f.ruleId === "dsaf/runtime-wiring-diff"));
+
+              const afterBlocked = await runWiring("/ok", "/redir-meta");
+              assert.equal(afterBlocked.status, 1, `R3-02: blocked wiring-after must exit 1: ${afterBlocked.stderr}`);
+              const afterJson = JSON.parse(afterBlocked.stdout);
+              assert.equal(afterJson.allPassed, false);
+              assert.equal(afterJson.wiringDiff, null);
+              assert.ok(afterJson.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed" && f.tier === "floor"));
+              assert.ok(!afterJson.findings.some((f) => f.ruleId === "dsaf/runtime-wiring-diff"), "R3-02: blocked wiring-after must not misattribute to wiring-diff");
+
+              const cleanWiring = await runWiring("/ok", "/ok");
+              assert.equal(cleanWiring.status, 0, `R3-02 control: clean wiring diff must exit 0: ${cleanWiring.stderr}`);
+              const cleanJson = JSON.parse(cleanWiring.stdout);
+              assert.equal(cleanJson.allPassed, true);
+              assert.equal(cleanJson.wiringDiff?.passed, true);
+              assert.deepEqual(cleanJson.findings, []);
+            } finally {
+              await new Promise((r) => wSrv.close(r));
+            }
+          }
+
+          // R3-03: auditFocusPixelAppearance checks deep [inert]/fieldset[disabled] and blurs deep shadow activeElement
+          {
+            const r303Pass = join(scratch, "r3-03-pass.html");
+            writeFileSync(
+              r303Pass,
+              rtPageWrap(
+                `<h1>R3-03 Pass</h1><div inert><x-r303-skip></x-r303-skip></div><fieldset disabled><x-r303-skip></x-r303-skip></fieldset>` +
+                  `<button id="ok-fp" type="button" style="padding:12px 16px;background:#fff;color:#111;border:1px solid #111">Ok</button>` +
+                  `<style>#ok-fp:focus{outline:3px solid #1d4ed8;outline-offset:2px}</style>` +
+                  `<script>customElements.define("x-r303-skip", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="outline:none;padding:12px 16px">Skip</button>';}});</script>`
+              )
+            );
+            const { json: r303PassJson } = runRtJson(r303Pass);
+            assert.equal(r303PassJson.files[0].focusPixelDiff?.eligibleCount, 1, "R3-03 control: shadow controls under inert/disabled fieldset must be excluded");
+            assert.equal(r303PassJson.files[0].focusPixelDiff?.passed, true);
+            assert.ok(!r303PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-focus-pixel-fail"));
+
+            const r303Fail = join(scratch, "r3-03-fail.html");
+            writeFileSync(
+              r303Fail,
+              rtPageWrap(
+                `<h1>R3-03 Fail</h1><x-r303-bad></x-r303-bad><x-r303-bad></x-r303-bad>` +
+                  `<script>customElements.define("x-r303-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="outline:none;background:#fff;color:#111;border:1px solid #111;padding:12px 16px">NoRing</button>';}});</script>`
+              )
+            );
+            const { json: r303FailJson } = runRtJson(r303Fail);
+            assert.equal(r303FailJson.files[0].focusPixelDiff?.eligibleCount, 2);
+            assert.equal(r303FailJson.files[0].focusPixelDiff?.testedCount, 2);
+            assert.ok(r303FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-focus-pixel-fail"), "R3-03: active shadow button lacking focus indicator must fail");
+          }
+
+          // R3-18: auditModalEscapeStack & auditPointerCancellation pierce Shadow DOM
+          {
+            const r318FailModal = join(scratch, "r3-18-fail-modal.html");
+            writeFileSync(
+              r318FailModal,
+              rtPageWrap(
+                `<h1>R3-18 Modal Fail</h1><x-r318-modal-bad></x-r318-modal-bad>` +
+                  `<script>customElements.define("x-r318-modal-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div role="dialog" aria-modal="true" aria-label="Stuck Shadow Modal" style="position:fixed;inset:40px;background:#fff;border:2px solid #111;padding:24px"><button type="button" style="padding:12px 16px">Inside</button></div>';}});</script>`
+              )
+            );
+            const { json: r318ModalFailJson } = runRtJson(r318FailModal, ["--live"]);
+            assert.ok((r318ModalFailJson.files[0].modalEscapeStack?.dialogsTested || 0) >= 1, "R3-18: shadow open dialog must be discovered");
+            assert.ok(r318ModalFailJson.findings.some((f) => f.ruleId === "dsaf/runtime-modal-stack"), "R3-18: stuck shadow dialog must fail runtime-modal-stack");
+
+            const r318FailPc = join(scratch, "r3-18-fail-pc.html");
+            writeFileSync(
+              r318FailPc,
+              rtPageWrap(
+                `<h1>R3-18 PC Fail</h1><x-r318-pc-bad></x-r318-pc-bad>` +
+                  `<script>customElements.define("x-r318-pc-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px" onmousedown="this.textContent=\\'FiredDown\\'">Press</button>';}});</script>`
+              )
+            );
+            const { json: r318PcFailJson } = runRtJson(r318FailPc, ["--live"]);
+            assert.ok((r318PcFailJson.files[0].wcag22Probes?.pointerCancellation?.eligibleCount || 0) >= 1, "R3-18: shadow control must be eligible for pointer cancellation");
+            assert.ok(r318PcFailJson.findings.some((f) => f.ruleId === "dsaf/runtime-pointer-cancellation"), "R3-18: shadow down-event mutation must fail pointer cancellation");
+
+            const r318Pass = join(scratch, "r3-18-pass.html");
+            writeFileSync(
+              r318Pass,
+              rtPageWrap(
+                `<h1>R3-18 Pass</h1><x-r318-ok></x-r318-ok>` +
+                  `<script>customElements.define("x-r318-ok", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<button id="open-d" type="button" data-modal-trigger style="padding:12px 16px">Open</button><button id="safe-pc" type="button" style="padding:12px 16px" onclick="this.dataset.ok=1">Safe Click</button><dialog aria-label="Shadow Confirm"><button id="cls-d" type="button" style="padding:12px 16px">Close</button></dialog>';const openBtn=s.getElementById("open-d");const dlg=s.querySelector("dialog");const clsBtn=s.getElementById("cls-d");openBtn.addEventListener("click",()=>{dlg.showModal();clsBtn.focus();});clsBtn.addEventListener("click",()=>{dlg.close();openBtn.focus();});dlg.addEventListener("close",()=>{openBtn.focus();});}});</script>`
+              )
+            );
+            const { json: r318PassJson } = runRtJson(r318Pass, ["--live"]);
+            assert.ok((r318PassJson.files[0].modalEscapeStack?.dialogsTested || 0) >= 1 && r318PassJson.files[0].modalEscapeStack?.passed === true, `R3-18 control: compliant shadow dialog must pass: ${JSON.stringify(r318PassJson.files[0].modalEscapeStack)}`);
+            assert.ok((r318PassJson.files[0].wcag22Probes?.pointerCancellation?.eligibleCount || 0) >= 2 && r318PassJson.files[0].wcag22Probes?.pointerCancellation?.passed === true, `R3-18 control: compliant shadow pointer controls must pass: ${JSON.stringify(r318PassJson.files[0].wcag22Probes?.pointerCancellation)}`);
+          }
+
+          // R3-19: inspectElement --interactive omits interactiveOverlayInjected (does not report true) when strict CSP blocks eval(src)
+          {
+            const r319Csp = join(scratch, "r3-19-csp.html");
+            writeFileSync(
+              r319Csp,
+              `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'"><title>CSP Inspect</title></head><body><button id="csp-btn" type="button" style="padding:12px 16px;color:#111;background:#fff">Inspect</button></body></html>`
+            );
+            const cspRes = spawnSync(
+              process.execPath,
+              [rtSelfPath, "--inspect", "--selector", "#csp-btn", "--interactive", "--json", r319Csp],
+              { encoding: "utf8", maxBuffer: 1 << 26 }
+            );
+            assert.equal(cspRes.status, 0, `R3-19: inspect under strict CSP failed: ${cspRes.stderr}`);
+            const cspJson = JSON.parse(cspRes.stdout);
+            assert.equal(cspJson.interactiveOverlayInjected, undefined, "R3-19: strict CSP blocking eval(src) must not report interactiveOverlayInjected=true");
+
+            const r319Ok = join(scratch, "r3-19-ok.html");
+            writeFileSync(
+              r319Ok,
+              `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Open Inspect</title></head><body><button id="ok-btn" type="button" style="padding:12px 16px;color:#111;background:#fff">Inspect</button></body></html>`
+            );
+            const okRes = spawnSync(
+              process.execPath,
+              [rtSelfPath, "--inspect", "--selector", "#ok-btn", "--interactive", "--json", r319Ok],
+              { encoding: "utf8", maxBuffer: 1 << 26 }
+            );
+            assert.equal(okRes.status, 0, `R3-19 control: inspect without CSP failed: ${okRes.stderr}`);
+            const okJson = JSON.parse(okRes.stdout);
+            assert.equal(okJson.interactiveOverlayInjected, true, "R3-19 control: inspect without CSP must report interactiveOverlayInjected=true");
+          }
+
+          // L5: hasIconFontDeep BFS cursor traverses nested shadow/child icon-font span cleanly
+          {
+            const l5IconHtml = join(scratch, "l5-icon-font-deep.html");
+            writeFileSync(
+              l5IconHtml,
+              rtPageWrap(
+                `<h1>Icon Font Deep</h1><button type="button" aria-label="Save" style="padding:12px 16px"><span><span><span style="font-family:Material Icons">save_alt</span></span></span></button>`
+              )
+            );
+            const { json: l5IconJson } = runRtJson(l5IconHtml);
+            assert.ok(!l5IconJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "L5: deeply nested icon font must still qualify for manual review instead of label-in-name fail");
+            assert.ok((l5IconJson.files[0].wcag22Probes?.labelInName?.needsReview?.length || 0) >= 1, "L5: deeply nested icon font must emit needsReview entry");
+          }
+
+          // R8-18 browser e2e: --reflow-400 --read-only marks reflow400.readOnlySkipped=true
+          {
+            const r818Html = join(scratch, "r818-reflow-ro.html");
+            writeFileSync(r818Html, rtPageWrap("<h1>R8-18 Read-Only Reflow</h1>"));
+            const r818RoRes = spawnSync(
+              process.execPath,
+              [rtSelfPath, r818Html, "--skip-shell-check", "--reflow-400", "--read-only", "--json"],
+              { encoding: "utf8" }
+            );
+            assert.equal(r818RoRes.status, 0, `R8-18: --reflow-400 --read-only failed: ${r818RoRes.stderr}`);
+            const r818RoJson = JSON.parse(r818RoRes.stdout);
+            assert.equal(r818RoJson.files?.[0]?.reflow400?.readOnlySkipped, true, "R8-18: --read-only must skip reflow400 viewport resize");
+            const r818Cov = r818RoJson.files?.[0]?.probeCoverage?.find((p) => p.probe === "reflow400");
+            assert.ok((r818Cov?.skipped?.length || 0) >= 1, `R8-18: probeCoverage.reflow400 must record read-only skip: ${JSON.stringify(r818Cov)}`);
+          }
+
+          // R9-16: alertdialog vs dialog separation in auditWaiAriaBehaviors (no double-counting, no label.includes("alert") heuristic)
+          {
+            const r916AlertHtml = join(scratch, "r916-alertdialog.html");
+            writeFileSync(
+              r916AlertHtml,
+              rtPageWrap('<div role="alertdialog" aria-label="Confirm delete" style="padding:16px">Confirm delete?</div>')
+            );
+            const { json: r916AlertJson } = runRtJson(r916AlertHtml, ["--live"]);
+            const r916AlertApg = r916AlertJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.apgCounts;
+            assert.equal(r916AlertApg?.dialog, 0, `R9-16: [role="alertdialog"] must not count as dialog: ${JSON.stringify(r916AlertApg)}`);
+            assert.equal(r916AlertApg?.alertdialog, 1, `R9-16: [role="alertdialog"] must count as alertdialog: ${JSON.stringify(r916AlertApg)}`);
+            const r916AlertFails = (r916AlertJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings || []).filter(
+              (f) => f.ruleId === "dsaf/runtime-wai-aria-fail"
+            );
+            assert.equal(r916AlertFails.length, 1, `R9-16: non-modal alertdialog must emit exactly 1 dsaf/runtime-wai-aria-fail: ${JSON.stringify(r916AlertFails)}`);
+            assert.equal(r916AlertFails[0].pattern, "alertdialog");
+
+            const r916DlgHtml = join(scratch, "r916-dialog-alert-label.html");
+            writeFileSync(
+              r916DlgHtml,
+              rtPageWrap('<div role="dialog" aria-label="Alert Settings" aria-modal="true" style="padding:16px"><button type="button" style="padding:12px 16px">Close</button></div>')
+            );
+            const { json: r916DlgJson } = runRtJson(r916DlgHtml, ["--live"]);
+            const r916DlgApg = r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.apgCounts;
+            assert.equal(r916DlgApg?.dialog, 1, `R9-16 control: [role="dialog"] with Alert label must count as dialog: ${JSON.stringify(r916DlgApg)}`);
+            assert.equal(r916DlgApg?.alertdialog, 0, `R9-16: [role="dialog"] with Alert label must not be misclassified as alertdialog: ${JSON.stringify(r916DlgApg)}`);
+            assert.equal(
+              (r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings || []).filter((f) => f.ruleId === "dsaf/runtime-wai-aria-fail").length,
+              0,
+              `R9-16 control: valid modal dialog must emit 0 wai-aria failures: ${JSON.stringify(r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings)}`
+            );
+          }
+
+          // R11-12: Shadow DOM piercing in auditTextSpacingTorture, auditZoom200Resilience, and auditReflow400 + #dsaf-wcag1412-style injection/cleanup
+          {
+            const r1112BadHtml = join(scratch, "r11-12-shadow-bad.html");
+            writeFileSync(
+              r1112BadHtml,
+              rtPageWrap(
+                `<h1>R11-12 Shadow Bad</h1><x-r1112-bad></x-r1112-bad>` +
+                  `<script>customElements.define("x-r1112-bad", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<style>.ts-pill{width:300px;height:26px;overflow:hidden;border:1px solid #475569;margin:0 0 12px 0;font:16px/1.5 system-ui,sans-serif}.z2-box{font:16px/1.25 system-ui,sans-serif;height:26px;width:280px;overflow:hidden;margin:0 0 12px 0}.reflow-wrap{width:240px;overflow:hidden}.reflow-btn{width:420px;padding:12px 16px}</style><p class="ts-pill">Governance configuration summary</p><p class="z2-box">Zoom shadow clip</p><div class="reflow-wrap"><button type="button" class="reflow-btn">Wide Shadow Reflow Button</button></div>';}});</script>`
+              )
+            );
+            const { json: r1112BadJson } = runRtJson(r1112BadHtml, ["--reflow-400"]);
+            const r1112BadFile = r1112BadJson.files?.[0] || {};
+            assert.ok(
+              (r1112BadFile.textSpacingTorture?.violations || []).some((v) => /Governance configuration/i.test(v.label || "")),
+              `R11-12: auditTextSpacingTorture must detect shadow DOM text-spacing clip: ${JSON.stringify(r1112BadFile.textSpacingTorture)}`
+            );
+            assert.ok(
+              r1112BadJson.findings.some((f) => f.ruleId === "dsaf/runtime-text-spacing-clip"),
+              "R11-12: shadow DOM text-spacing clip must emit dsaf/runtime-text-spacing-clip"
+            );
+            assert.ok(
+              (r1112BadFile.zoom200Resilience?.violations || []).some((v) => /Zoom shadow clip/i.test(v.label || "")),
+              `R11-12: auditZoom200Resilience must detect shadow DOM zoom clip: ${JSON.stringify(r1112BadFile.zoom200Resilience)}`
+            );
+            assert.ok(
+              r1112BadJson.findings.some((f) => f.ruleId === "dsaf/runtime-zoom-200-clip"),
+              "R11-12: shadow DOM zoom clip must emit dsaf/runtime-zoom-200-clip"
+            );
+            assert.ok(
+              (r1112BadFile.reflow400?.violations || []).some((v) => v.kind === "control-overflow-right" && /Wide Shadow Reflow Button/i.test(v.label || "")),
+              `R11-12: auditReflow400 must detect shadow DOM control overflow: ${JSON.stringify(r1112BadFile.reflow400)}`
+            );
+            assert.ok(
+              r1112BadJson.findings.some((f) => f.ruleId === "dsaf/runtime-reflow-400-overflow"),
+              "R11-12: shadow DOM reflow overflow must emit dsaf/runtime-reflow-400-overflow"
+            );
+
+            const r1112OkHtml = join(scratch, "r11-12-shadow-ok.html");
+            writeFileSync(
+              r1112OkHtml,
+              rtPageWrap(
+                `<h1>R11-12 Shadow Ok</h1><x-r1112-ok></x-r1112-ok>` +
+                  `<script>customElements.define("x-r1112-ok", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<style>.ok-p{max-width:100%;line-height:1.5;margin:0 0 12px 0}.ok-btn{max-width:100%;white-space:normal;padding:12px 16px}</style><p class="ok-p">Compliant shadow paragraph</p><button type="button" class="ok-btn">Compliant Shadow Button</button>';}});</script>`
+              )
+            );
+            const { json: r1112OkJson } = runRtJson(r1112OkHtml, ["--reflow-400"]);
+            const r1112OkFile = r1112OkJson.files?.[0] || {};
+            assert.equal(r1112OkFile.textSpacingTorture?.passed, true, `R11-12 control: compliant shadow text spacing must pass: ${JSON.stringify(r1112OkFile.textSpacingTorture)}`);
+            assert.ok((r1112OkFile.textSpacingTorture?.testedCount || 0) >= 2, "R11-12 control: shadow elements must be measured in testedCount");
+            assert.equal(r1112OkFile.zoom200Resilience?.passed, true, `R11-12 control: compliant shadow zoom200 must pass: ${JSON.stringify(r1112OkFile.zoom200Resilience)}`);
+            assert.equal(r1112OkFile.reflow400?.passed, true, `R11-12 control: compliant shadow reflow400 must pass: ${JSON.stringify(r1112OkFile.reflow400)}`);
+            assert.ok(
+              !r1112OkJson.findings.some((f) => ["dsaf/runtime-text-spacing-clip", "dsaf/runtime-zoom-200-clip", "dsaf/runtime-reflow-400-overflow"].includes(f.ruleId)),
+              `R11-12 control: compliant shadow page must emit zero spacing/zoom/reflow findings: ${JSON.stringify(r1112OkJson.findings)}`
+            );
+
+            // Verify #dsaf-wcag1412-style is injected into AND cleaned up from open ShadowRoots
+            const { mod: r1112Pw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+            if (r1112Pw?.chromium) {
+              const r1112Browser = await launchChromium(r1112Pw.chromium, null, process.env.DSAF_NO_SANDBOX === "1");
+              try {
+                const r1112Page = await r1112Browser.newPage({ viewport: { width: 1280, height: 800 } });
+                await r1112Page.goto(pathToFileURL(r1112BadHtml).href, { waitUntil: "load" });
+                await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1112-bad").shadowRoot;
+                  window.__dsafShadowStyleEvents = [];
+                  new MutationObserver((muts) => {
+                    for (const mut of muts) {
+                      for (const n of mut.addedNodes) if (n.id === "dsaf-wcag1412-style") window.__dsafShadowStyleEvents.push("added");
+                      for (const n of mut.removedNodes) if (n.id === "dsaf-wcag1412-style") window.__dsafShadowStyleEvents.push("removed");
+                    }
+                  }).observe(sr, { childList: true });
+                });
+                const tsRes = await auditTextSpacingTorture(r1112Page, { file: "r11-12-shadow-bad.html" });
+                assert.equal(tsRes.passed, false);
+                const z2Res = await auditZoom200Resilience(r1112Page, { file: "r11-12-shadow-bad.html" });
+                assert.equal(z2Res.passed, false);
+                const rfRes = await auditReflow400(r1112Page, { file: "r11-12-shadow-bad.html" });
+                assert.equal(rfRes.passed, false);
+                const cleanupState = await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1112-bad").shadowRoot;
+                  return {
+                    events: window.__dsafShadowStyleEvents,
+                    docStyleLeft: Boolean(document.getElementById("dsaf-wcag1412-style")),
+                    shadowStyleLeft: Boolean(sr.querySelector("#dsaf-wcag1412-style")),
+                    shadowTsLeft: sr.querySelectorAll("[data-dsaf-ts]").length,
+                    shadowZ2Left: sr.querySelectorAll("[data-dsaf-z2], [data-dsaf-z2-anc], [data-dsaf-z2-patched]").length,
+                  };
+                });
+                assert.deepEqual(cleanupState.events, ["added", "removed"], "R11-12: #dsaf-wcag1412-style must be injected into and removed from ShadowRoot");
+                assert.equal(cleanupState.docStyleLeft, false);
+                assert.equal(cleanupState.shadowStyleLeft, false);
+                assert.equal(cleanupState.shadowTsLeft, 0);
+                assert.equal(cleanupState.shadowZ2Left, 0);
+
+                // R12-09: Shadow DOM <slot> projected text for ancestor-nowrap-clip & adoptedStyleSheets in auditTextSpacingTorture
+                const r1209SlotBadHtml = join(scratch, "r12-09-slot-bad.html");
+                writeFileSync(
+                  r1209SlotBadHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Slot Clip</h1><x-r1209-slot-bad><span class="slot-nowrap" style="white-space:nowrap;font:16px/1.25 system-ui,sans-serif">Slotted nowrap label</span></x-r1209-slot-bad>` +
+                      `<script>customElements.define("x-r1209-slot-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div style="width:200px;overflow:hidden"><slot></slot></div>';}});</script>`
+                  )
+                );
+                const { json: r1209SlotBadJson } = runRtJson(r1209SlotBadHtml);
+                const r1209SlotBadFile = r1209SlotBadJson.files?.[0] || {};
+                assert.ok(
+                  (r1209SlotBadFile.zoom200Resilience?.violations || []).some(
+                    (v) => v.kind === "ancestor-nowrap-clip" && /Slotted nowrap label/i.test(v.label || "")
+                  ),
+                  `R12-09: slotted text inside shadow overflow:hidden must trigger ancestor-nowrap-clip: ${JSON.stringify(r1209SlotBadFile.zoom200Resilience)}`
+                );
+                assert.ok(
+                  r1209SlotBadJson.findings.some((f) => f.ruleId === "dsaf/runtime-zoom-200-clip"),
+                  "R12-09: slotted ancestor-nowrap-clip must emit dsaf/runtime-zoom-200-clip"
+                );
+
+                const r1209SlotOkHtml = join(scratch, "r12-09-slot-ok.html");
+                writeFileSync(
+                  r1209SlotOkHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Slot Ok</h1><x-r1209-slot-ok><span class="slot-ok" style="white-space:nowrap;font:16px/1.25 system-ui,sans-serif">Short</span></x-r1209-slot-ok>` +
+                      `<script>customElements.define("x-r1209-slot-ok", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div style="width:240px;overflow:hidden"><slot></slot></div>';}});</script>`
+                  )
+                );
+                const { json: r1209SlotOkJson } = runRtJson(r1209SlotOkHtml);
+                assert.equal(
+                  r1209SlotOkJson.files?.[0]?.zoom200Resilience?.passed,
+                  true,
+                  `R12-09 control: short slotted text inside shadow overflow:hidden must pass: ${JSON.stringify(r1209SlotOkJson.files?.[0]?.zoom200Resilience)}`
+                );
+
+                const r1209AdoptedBadHtml = join(scratch, "r12-09-adopted-bad.html");
+                writeFileSync(
+                  r1209AdoptedBadHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Adopted Bad</h1><x-r1209-adopted-bad></x-r1209-adopted-bad>` +
+                      `<script>customElements.define("x-r1209-adopted-bad", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});const sheet=new CSSStyleSheet();sheet.replaceSync("* { line-height: 1.5 !important; letter-spacing: 0 !important; word-spacing: 0 !important; } .ts-adopted { width: 300px; height: 26px; overflow: hidden; border: 1px solid #475569; margin: 0 0 12px 0; font: 16px/1.5 system-ui, sans-serif; }");window.__r1209OrigSheet=sheet;s.adoptedStyleSheets=[sheet];s.innerHTML='<p class="ts-adopted">Governance configuration summary</p>';}});</script>`
+                  )
+                );
+                const { json: r1209AdoptedBadJson } = runRtJson(r1209AdoptedBadHtml);
+                assert.ok(
+                  (r1209AdoptedBadJson.files?.[0]?.textSpacingTorture?.violations || []).some((v) => /Governance configuration/i.test(v.label || "")),
+                  `R12-09: adoptedStyleSheets shadow text-spacing clip must be detected: ${JSON.stringify(r1209AdoptedBadJson.files?.[0]?.textSpacingTorture)}`
+                );
+                assert.ok(
+                  r1209AdoptedBadJson.findings.some((f) => f.ruleId === "dsaf/runtime-text-spacing-clip"),
+                  "R12-09: adoptedStyleSheets shadow clip must emit dsaf/runtime-text-spacing-clip"
+                );
+                await r1112Page.goto(pathToFileURL(r1209AdoptedBadHtml).href, { waitUntil: "load" });
+                const r1209AdoptedDirect = await auditTextSpacingTorture(r1112Page, { file: "r12-09-adopted-bad.html" });
+                assert.equal(r1209AdoptedDirect.passed, false);
+                const r1209AdoptedCleanup = await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1209-adopted-bad").shadowRoot;
+                  return {
+                    count: sr.adoptedStyleSheets.length,
+                    sameSheet: sr.adoptedStyleSheets[0] === window.__r1209OrigSheet,
+                    hasSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafTsAdoptedSheets"))),
+                    styleLeft: Boolean(sr.querySelector("#dsaf-wcag1412-style")),
+                  };
+                });
+                assert.equal(r1209AdoptedCleanup.count, 1, "R12-09: temporary adoptedStyleSheet must be removed in finally");
+                assert.equal(r1209AdoptedCleanup.sameSheet, true, "R12-09: original host adoptedStyleSheet must be preserved");
+                assert.equal(r1209AdoptedCleanup.hasSym, false, "R12-09: temporary __dsafTsAdoptedSheets symbol must be cleaned up");
+                assert.equal(r1209AdoptedCleanup.styleLeft, false);
+
+                const r1209AdoptedOkHtml = join(scratch, "r12-09-adopted-ok.html");
+                writeFileSync(
+                  r1209AdoptedOkHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Adopted Ok</h1><x-r1209-adopted-ok></x-r1209-adopted-ok><x-r1209-adopted-frozen></x-r1209-adopted-frozen>` +
+                      `<script>customElements.define("x-r1209-adopted-ok", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});const sheet=new CSSStyleSheet();sheet.replaceSync(".ok-adopted { max-width: 100%; line-height: 1.5; margin: 0 0 12px 0; }");window.__r1209OkSheet=sheet;s.adoptedStyleSheets=[sheet];s.innerHTML='<p class="ok-adopted">Compliant adopted paragraph</p>';}});customElements.define("x-r1209-adopted-frozen", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});const sheet=new CSSStyleSheet();sheet.replaceSync(".frz-adopted { max-width: 100%; line-height: 1.5; margin: 0 0 12px 0; }");Object.defineProperty(s,"adoptedStyleSheets",{value:Object.freeze([sheet]),writable:false,configurable:true});s.innerHTML='<p class="frz-adopted">Frozen adopted paragraph</p>';}});</script>`
+                  )
+                );
+                await r1112Page.goto(pathToFileURL(r1209AdoptedOkHtml).href, { waitUntil: "load" });
+                const r1209AdoptedOkRes = await auditTextSpacingTorture(r1112Page, { file: "r12-09-adopted-ok.html" });
+                assert.equal(
+                  r1209AdoptedOkRes.passed,
+                  true,
+                  `R12-09 control: compliant & frozen adoptedStyleSheets shadowRoots must pass without error: ${JSON.stringify(r1209AdoptedOkRes)}`
+                );
+                const r1209OkState = await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1209-adopted-ok").shadowRoot;
+                  return { count: sr.adoptedStyleSheets.length, sameSheet: sr.adoptedStyleSheets[0] === window.__r1209OkSheet };
+                });
+                assert.equal(r1209OkState.count, 1);
+                assert.equal(r1209OkState.sameSheet, true);
+              } finally {
+                await r1112Browser.close().catch(() => {});
+              }
+            }
+          }
+
+          // R11-11: --cdp preserves pre-existing window.axe descriptor and only deletes window.axe when absent before injection
+          {
+            const { mod: r1111Pw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+            if (r1111Pw?.chromium) {
+              const realAxePath = findAxe(null, [scratch]);
+              const stubAxePath = join(scratch, "r11-11-stub-axe.js");
+              if (!realAxePath) {
+                writeFileSync(
+                  stubAxePath,
+                  `window.axe = { run: async () => ({ violations: [{ id: "stub-axe-ran", impact: "serious", help: "stub", helpUrl: "", tags: ["wcag2a"], nodes: [{ target: [["html"]] }] }], incomplete: [] }) };\n`,
+                  "utf8"
+                );
+              }
+              const axeArgPath = realAxePath || stubAxePath;
+              const expectedAxeRuleId = realAxePath ? "axe/image-alt" : "axe/stub-axe-ran";
+
+              const r1111Srv = http.createServer((req, res) => {
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+                if (req.url === "/with-axe") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Preexisting Axe</h1><img src="x.png">` +
+                        `<script>Object.defineProperty(window, "axe", { value: { marker: "host-preexisting-axe", run: async () => ({ violations: [], incomplete: [] }) }, writable: true, enumerable: false, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-getter-only") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Getter Only Axe</h1><img src="x.png">` +
+                        `<script>Object.defineProperty(window, "axe", { get: () => ({ marker: "host-getter-only", run: async () => ({ violations: [], incomplete: [] }) }), enumerable: true, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-readonly") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Writable False Axe</h1><img src="x.png">` +
+                        `<script>Object.defineProperty(window, "axe", { value: { marker: "host-writable-false", run: async () => ({ violations: [], incomplete: [] }) }, writable: false, enumerable: true, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-getter-setter") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Getter Setter Axe</h1><img src="x.png">` +
+                        `<script>window.__dsafBackingAxe={marker:"host-getter-setter",run:async()=>({violations:[],incomplete:[]})};window.__dsafAxeSetterCalls=0;Object.defineProperty(window,"axe",{get:()=>window.__dsafBackingAxe,set:(v)=>{window.__dsafAxeSetterCalls++;window.__dsafBackingAxe=v;},enumerable:false,configurable:true});</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-nonconfigurable") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Non-Configurable Axe</h1><img src="x.png">` +
+                        `<script>window.__dsafNcSetterCalls=0;window.__dsafNcRunCalls=0;window.__dsafNcBacking={marker:"host-nc",run:async()=>{window.__dsafNcRunCalls++;return{violations:[],incomplete:[]};}};Object.defineProperty(window,"axe",{get:()=>window.__dsafNcBacking,set:(v)=>{window.__dsafNcSetterCalls++;window.__dsafNcBacking=v;},enumerable:true,configurable:false});</script>`
+                    )
+                  );
+                  return;
+                }
+                res.end(rtPageWrap(`<h1>No Preexisting Axe</h1><img src="x.png">`));
+              });
+              await new Promise((r) => r1111Srv.listen(0, "127.0.0.1", r));
+              const httpPort = r1111Srv.address().port;
+
+              const portProbe = http.createServer();
+              await new Promise((r) => portProbe.listen(0, "127.0.0.1", r));
+              const cdpPort = portProbe.address().port;
+              await new Promise((r) => portProbe.close(r));
+
+              const cdpBrowser = await launchChromium(r1111Pw.chromium, null, process.env.DSAF_NO_SANDBOX === "1", {
+                args: [`--remote-debugging-port=${cdpPort}`, "--remote-debugging-address=127.0.0.1"],
+              });
+              const runChildAsync = (cmdArgs) =>
+                new Promise((resolveRun, rejectRun) => {
+                  const child = spawn(process.execPath, cmdArgs, { encoding: "utf8", env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+                  let stdout = "";
+                  let stderr = "";
+                  child.stdout.on("data", (d) => { stdout += d; });
+                  child.stderr.on("data", (d) => { stderr += d; });
+                  child.on("error", rejectRun);
+                  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+                });
+              try {
+                const cdpCtx = cdpBrowser.contexts()[0] || (await cdpBrowser.newContext());
+                const cdpPage = cdpCtx.pages()[0] || (await cdpCtx.newPage());
+
+                const withAxeUrl = `http://127.0.0.1:${httpPort}/with-axe`;
+                await cdpPage.goto(withAxeUrl, { waitUntil: "load" });
+                const preWithAxe = await cdpPage.evaluate(() => ({
+                  marker: window.axe?.marker,
+                  enumerable: Object.getOwnPropertyDescriptor(window, "axe")?.enumerable,
+                }));
+                assert.equal(preWithAxe.marker, "host-preexisting-axe");
+                assert.equal(preWithAxe.enumerable, false);
+
+                const withAxeRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  withAxeUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(withAxeRun.status === 0 || withAxeRun.status === 1, true, `R11-11 CDP run failed: ${withAxeRun.stderr}`);
+                const withAxeJson = JSON.parse(withAxeRun.stdout);
+                assert.ok(
+                  (withAxeJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R11-11: injected axe must execute under --cdp (${expectedAxeRuleId}): ${JSON.stringify(withAxeJson.findings)}`
+                );
+
+                const postWithAxe = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    hasOwnAxe: Object.prototype.hasOwnProperty.call(window, "axe"),
+                    marker: window.axe?.marker,
+                    writable: desc?.writable,
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postWithAxe.hasOwnAxe, true, "R11-11: pre-existing window.axe must not be deleted after --cdp audit");
+                assert.equal(postWithAxe.marker, "host-preexisting-axe", "R11-11: pre-existing window.axe value must be restored");
+                assert.equal(postWithAxe.enumerable, false, "R11-11: pre-existing window.axe descriptor attributes must be restored");
+                assert.equal(postWithAxe.writable, true);
+                assert.equal(postWithAxe.configurable, true);
+                assert.equal(postWithAxe.hasSavedSym, false, "R11-11: temporary __dsafPrevAxe symbol must be cleaned up");
+                assert.equal(postWithAxe.injectedTags, 0, "R11-11: injected axe script tag must be removed");
+
+                // Clean control: when window.axe did NOT exist before --cdp, delete window.axe on cleanup
+                const noAxeUrl = `http://127.0.0.1:${httpPort}/no-axe`;
+                await cdpPage.goto(noAxeUrl, { waitUntil: "load" });
+                assert.equal(await cdpPage.evaluate(() => "axe" in window), false);
+
+                const noAxeRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  noAxeUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(noAxeRun.status === 0 || noAxeRun.status === 1, true, `R11-11 control CDP run failed: ${noAxeRun.stderr}`);
+                const noAxeJson = JSON.parse(noAxeRun.stdout);
+                assert.ok((noAxeJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId));
+
+                const postNoAxe = await cdpPage.evaluate(() => ({
+                  inWindow: "axe" in window,
+                  hasDesc: Boolean(Object.getOwnPropertyDescriptor(window, "axe")),
+                  hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                  injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                }));
+                assert.equal(postNoAxe.inWindow, false, "R11-11 control: injected window.axe must be deleted when absent prior to --cdp");
+                assert.equal(postNoAxe.hasDesc, false);
+                assert.equal(postNoAxe.hasSavedSym, false);
+                assert.equal(postNoAxe.injectedTags, 0);
+
+                // R12-07: configurable getter-only, writable:false, getter+setter restoration, and non-configurable skip
+                const getterOnlyUrl = `http://127.0.0.1:${httpPort}/with-axe-getter-only`;
+                await cdpPage.goto(getterOnlyUrl, { waitUntil: "load" });
+                const getterOnlyRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  getterOnlyUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(getterOnlyRun.status === 0 || getterOnlyRun.status === 1, true, `R12-07 getter-only CDP run failed: ${getterOnlyRun.stderr}`);
+                const getterOnlyJson = JSON.parse(getterOnlyRun.stdout);
+                assert.ok(
+                  (getterOnlyJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R12-07: real axe must execute when pre-existing window.axe is configurable getter-only: ${JSON.stringify(getterOnlyJson.findings)}`
+                );
+                const postGetterOnly = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    hasGet: typeof desc?.get === "function",
+                    hasSet: typeof desc?.set === "function",
+                    hasValue: Boolean(desc && "value" in desc),
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    marker: window.axe?.marker,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postGetterOnly.hasGet, true, "R12-07: getter-only window.axe getter must be restored");
+                assert.equal(postGetterOnly.hasSet, false);
+                assert.equal(postGetterOnly.hasValue, false);
+                assert.equal(postGetterOnly.enumerable, true);
+                assert.equal(postGetterOnly.configurable, true);
+                assert.equal(postGetterOnly.marker, "host-getter-only");
+                assert.equal(postGetterOnly.hasSavedSym, false);
+                assert.equal(postGetterOnly.injectedTags, 0);
+
+                const readonlyUrl = `http://127.0.0.1:${httpPort}/with-axe-readonly`;
+                await cdpPage.goto(readonlyUrl, { waitUntil: "load" });
+                const readonlyRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  readonlyUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(readonlyRun.status === 0 || readonlyRun.status === 1, true, `R12-07 writable:false CDP run failed: ${readonlyRun.stderr}`);
+                const readonlyJson = JSON.parse(readonlyRun.stdout);
+                assert.ok(
+                  (readonlyJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R12-07: real axe must execute when pre-existing window.axe is configurable writable:false: ${JSON.stringify(readonlyJson.findings)}`
+                );
+                const postReadonly = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    marker: desc?.value?.marker,
+                    writable: desc?.writable,
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postReadonly.marker, "host-writable-false", "R12-07: writable:false window.axe value must be restored");
+                assert.equal(postReadonly.writable, false, "R12-07: writable:false descriptor attribute must be restored");
+                assert.equal(postReadonly.enumerable, true);
+                assert.equal(postReadonly.configurable, true);
+                assert.equal(postReadonly.hasSavedSym, false);
+                assert.equal(postReadonly.injectedTags, 0);
+
+                const getterSetterUrl = `http://127.0.0.1:${httpPort}/with-axe-getter-setter`;
+                await cdpPage.goto(getterSetterUrl, { waitUntil: "load" });
+                const getterSetterRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  getterSetterUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(getterSetterRun.status === 0 || getterSetterRun.status === 1, true, `R12-07 getter+setter CDP run failed: ${getterSetterRun.stderr}`);
+                const getterSetterJson = JSON.parse(getterSetterRun.stdout);
+                assert.ok(
+                  (getterSetterJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R12-07: real axe must execute when pre-existing window.axe has getter+setter: ${JSON.stringify(getterSetterJson.findings)}`
+                );
+                const postGetterSetter = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    setterCalls: window.__dsafAxeSetterCalls,
+                    backingMarker: window.__dsafBackingAxe?.marker,
+                    axeMarker: window.axe?.marker,
+                    hasGet: typeof desc?.get === "function",
+                    hasSet: typeof desc?.set === "function",
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postGetterSetter.setterCalls, 0, "R12-07: configurable window.axe setter must never be invoked");
+                assert.equal(postGetterSetter.backingMarker, "host-getter-setter", "R12-07: backing state must not be mutated");
+                assert.equal(postGetterSetter.axeMarker, "host-getter-setter");
+                assert.equal(postGetterSetter.hasGet, true);
+                assert.equal(postGetterSetter.hasSet, true);
+                assert.equal(postGetterSetter.enumerable, false);
+                assert.equal(postGetterSetter.configurable, true);
+                assert.equal(postGetterSetter.hasSavedSym, false);
+                assert.equal(postGetterSetter.injectedTags, 0);
+
+                const ncUrl = `http://127.0.0.1:${httpPort}/with-axe-nonconfigurable`;
+                await cdpPage.goto(ncUrl, { waitUntil: "load" });
+                const ncRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  ncUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(ncRun.status === 0 || ncRun.status === 1, true, `R12-07 non-configurable CDP run failed: ${ncRun.stderr}`);
+                const ncJson = JSON.parse(ncRun.stdout);
+                assert.ok(
+                  !(ncJson.findings || []).some((f) => f.ruleId === "axe/axe-execution-error"),
+                  `R12-07: non-configurable window.axe must skip cleanly without axe-execution-error: ${JSON.stringify(ncJson.findings)}`
+                );
+                const postNc = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    setterCalls: window.__dsafNcSetterCalls,
+                    runCalls: window.__dsafNcRunCalls,
+                    backingMarker: window.__dsafNcBacking?.marker,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postNc.setterCalls, 0, "R12-07: non-configurable window.axe setter must not be invoked");
+                assert.equal(postNc.runCalls, 0, "R12-07: non-configurable window.axe must skip axe.run");
+                assert.equal(postNc.backingMarker, "host-nc");
+                assert.equal(postNc.configurable, false);
+                assert.equal(postNc.hasSavedSym, false);
+                assert.equal(postNc.injectedTags, 0);
+              } finally {
+                await cdpBrowser.close().catch(() => {});
+                await new Promise((r) => r1111Srv.close(r));
+              }
+            }
+          }
+        }
+      }
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });

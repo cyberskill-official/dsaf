@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   scope:
-    description: "Optional monorepo sub-directory scope relative to target (e.g. apps/web)"
+    description: "Optional monorepo sub-directory scope relative to target (e.g. apps/web), or 'new' to scope to unbaselined findings"
     required: false
     default: ""
   out-dir:
@@ -51,6 +51,10 @@ inputs:
     default: ""
   fail-on-new:
     description: "Fail only on unbaselined findings when finding-baseline is set (--fail-on-new)"
+    required: false
+    default: "false"
+  scope-new:
+    description: "Drop baselined findings from report outputs and Floor gate counts when finding-baseline is set (--scope-new)"
     required: false
     default: "false"
   fail-on-unanalysed:
@@ -139,11 +143,24 @@ runs:
         DSAF_CONFIG: ${{ inputs.config }}
         DSAF_FINDING_BASELINE: ${{ inputs.finding-baseline }}
         DSAF_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        DSAF_SCOPE_NEW: ${{ inputs.scope-new }}
         DSAF_FAIL_ON_UNANALYSED: ${{ inputs.fail-on-unanalysed }}
         DSAF_JOBS: ${{ inputs.jobs }}
         DSAF_EXTRA_REPORTS: ${{ inputs.extra-reports }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
+        norm_bool() {
+          printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+        }
+        FAIL_ON_NEW_NORM=$(norm_bool "${DSAF_FAIL_ON_NEW:-}")
+        SCOPE_NEW_NORM=$(norm_bool "${DSAF_SCOPE_NEW:-}")
+        SCOPE_LOWER=$(norm_bool "${DSAF_SCOPE:-}")
+        FAIL_ON_UNANALYSED_NORM=$(norm_bool "${DSAF_FAIL_ON_UNANALYSED:-}")
+        EXTRA_REPORTS_NORM=$(norm_bool "${DSAF_EXTRA_REPORTS:-}")
+        GATE_VENDORED_NORM=$(norm_bool "${DSAF_GATE_VENDORED:-}")
+        RUN_DOCTOR_NORM=$(norm_bool "${DSAF_RUN_DOCTOR:-}")
+        NO_UPDATE_CHECK_NORM=$(norm_bool "${DSAF_NO_UPDATE_CHECK:-}")
+        OFFLINE_NORM=$(norm_bool "${DSAF_OFFLINE:-}")
         set +e
         PREP_JSON=$(node "${DSAF_ACTION_PATH}/scripts/action-validate-paths.mjs" audit)
         PREP_EXIT=$?
@@ -160,7 +177,7 @@ runs:
           if [ -n "$EFFECTIVE_SARIF" ]; then
             ARGS+=(--sarif "$EFFECTIVE_SARIF")
           fi
-          if [ -n "$EFFECTIVE_SCOPE" ]; then
+          if [ -n "$EFFECTIVE_SCOPE" ] && [ "$EFFECTIVE_SCOPE" != "new" ]; then
             ARGS+=(--scope "$EFFECTIVE_SCOPE")
           fi
           if [ -n "$EFFECTIVE_CONFIG" ]; then
@@ -181,16 +198,16 @@ runs:
           if [ -n "${DSAF_FAIL_ON:-}" ]; then
             ARGS+=(--fail-on "$DSAF_FAIL_ON")
           fi
-          if [ "${DSAF_FAIL_ON_NEW:-}" = "true" ]; then
+          if [ "$FAIL_ON_NEW_NORM" = "true" ]; then
             ARGS+=(--fail-on-new)
           fi
-          if [ "${DSAF_FAIL_ON_UNANALYSED:-}" = "true" ]; then
+          if [ "$FAIL_ON_UNANALYSED_NORM" = "true" ]; then
             ARGS+=(--fail-on-unanalysed)
           fi
           if [ -n "${DSAF_JOBS:-}" ]; then
             ARGS+=(--jobs "$DSAF_JOBS")
           fi
-          if [ "${DSAF_EXTRA_REPORTS:-}" = "true" ]; then
+          if [ "$EXTRA_REPORTS_NORM" = "true" ]; then
             ARGS+=(--junit "${EFFECTIVE_OUT_DIR}/junit.xml" --gitlab-codequality "${EFFECTIVE_OUT_DIR}/gl-code-quality-report.json" --metrics "${EFFECTIVE_OUT_DIR}/metrics.json" --wcag-summary "${EFFECTIVE_OUT_DIR}/wcag-summary.md")
           fi
           DSAF_VER_TRIMMED=$(printf '%s' "$DSAF_VERSION" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
@@ -223,23 +240,44 @@ runs:
               fi
             fi
           fi
-          if [ "$CLI_READY" -eq 1 ] && [ "${DSAF_GATE_VENDORED:-}" = "true" ]; then
-            if node "$CLI_BIN" audit --help 2>/dev/null | grep -q -- "--gate-vendored"; then
+          AUDIT_HELP=""
+          if [ "$CLI_READY" -eq 1 ]; then
+            if [ "$GATE_VENDORED_NORM" = "true" ] || [ "$FAIL_ON_NEW_NORM" = "true" ] || [ "$SCOPE_NEW_NORM" = "true" ] || [ "$SCOPE_LOWER" = "new" ] || [ -n "${DSAF_CHANGED_LINES:-}" ]; then
+              AUDIT_HELP=$(node "$CLI_BIN" audit --help 2>/dev/null || true)
+            fi
+          fi
+          if [ "$CLI_READY" -eq 1 ] && [ "$GATE_VENDORED_NORM" = "true" ]; then
+            if printf '%s' "$AUDIT_HELP" | grep -q -- "--gate-vendored"; then
               ARGS+=(--gate-vendored)
             else
               echo "::notice::The gate-vendored input is available since 2026.12.7; ignoring --gate-vendored on this dsaf-version."
             fi
           fi
+          if [ "$CLI_READY" -eq 1 ] && { [ "$FAIL_ON_NEW_NORM" = "true" ] || [ "$SCOPE_NEW_NORM" = "true" ] || [ "$SCOPE_LOWER" = "new" ]; }; then
+            if printf '%s' "$AUDIT_HELP" | grep -q -- "--scope-new"; then
+              ARGS+=(--scope-new)
+            elif { [ "$SCOPE_LOWER" = "new" ] || [ "$SCOPE_NEW_NORM" = "true" ]; } && { [ -z "$EFFECTIVE_SCOPE" ] || [ "$EFFECTIVE_SCOPE" = "new" ]; }; then
+              if printf '%s' "$AUDIT_HELP" | grep -q -- "--scope new"; then
+                ARGS+=(--scope new)
+              else
+                echo "::notice::The scope-new / scope=new option is not supported by this dsaf-version; ignoring."
+              fi
+            elif [ "$SCOPE_LOWER" = "new" ] || [ "$SCOPE_NEW_NORM" = "true" ]; then
+              echo "::warning::The scope-new / scope=new option is not supported alongside a subdirectory target/scope on this dsaf-version; keeping subdirectory scope and ignoring unbaselined-only scoping."
+            elif [ "$FAIL_ON_NEW_NORM" = "true" ] && [ -z "$EFFECTIVE_SCOPE" ] && printf '%s' "$AUDIT_HELP" | grep -q -- "--scope new"; then
+              ARGS+=(--scope new)
+            fi
+          fi
           if [ "$CLI_READY" -eq 1 ] && [ -n "${DSAF_CHANGED_LINES:-}" ]; then
             # An older pinned dsaf-version rejects --changed-lines with a message that does not name this input.
-            if ! node "$CLI_BIN" audit --help 2>/dev/null | grep -q -- "--changed-lines"; then
+            if ! printf '%s' "$AUDIT_HELP" | grep -q -- "--changed-lines"; then
               echo "::error::The changed-lines input is available since 2026.12.6; the dsaf-version in use does not support --changed-lines. Raise dsaf-version or clear changed-lines."
               CLI_READY=0
               AUDIT_EXIT=2
             fi
           fi
           if [ "$CLI_READY" -eq 1 ]; then
-            CLEAN_OUT_DIR="$EFFECTIVE_OUT_DIR" CLEAN_SARIF="$EFFECTIVE_SARIF" CLEAN_DOCTOR="$DSAF_RUN_DOCTOR" CLEAN_EXTRA="$DSAF_EXTRA_REPORTS" node -e '
+            CLEAN_OUT_DIR="$EFFECTIVE_OUT_DIR" CLEAN_SARIF="$EFFECTIVE_SARIF" CLEAN_DOCTOR="$RUN_DOCTOR_NORM" CLEAN_EXTRA="$EXTRA_REPORTS_NORM" node -e '
               const fs = require("node:fs");
               const path = require("node:path");
               const outDir = process.env.CLEAN_OUT_DIR || "";
@@ -288,7 +326,7 @@ runs:
         fi
 
         UPDATE_NOTICE=""
-        if [ "${DSAF_NO_UPDATE_CHECK:-}" != "1" ] && [ "${DSAF_NO_UPDATE_CHECK:-}" != "true" ] && [ "${DSAF_OFFLINE:-}" != "1" ] && [ "${DSAF_OFFLINE:-}" != "true" ] && [ -f "${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" ]; then
+        if [ "${NO_UPDATE_CHECK_NORM}" != "1" ] && [ "${NO_UPDATE_CHECK_NORM}" != "true" ] && [ "${OFFLINE_NORM}" != "1" ] && [ "${OFFLINE_NORM}" != "true" ] && [ -f "${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" ]; then
           RUNNING_VER=$(node -e 'try{const fs=require("node:fs");const s=process.argv[1];const p=process.argv[2];let v="";if(s&&fs.existsSync(s)){try{v=String(JSON.parse(fs.readFileSync(s,"utf8")).engine_version||"")}catch{}}if(!v&&p&&fs.existsSync(p)){try{v=String(JSON.parse(fs.readFileSync(p,"utf8")).version||"")}catch{}}console.log(v)}catch{}' "$SUMMARY_JSON" "${DSAF_ACTION_PATH}/package.json")
           UPD_JSON=$(node "${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" --json 2>/dev/null || true)
           UPDATE_NOTICE=$(DSAF_UPD_JSON="$UPD_JSON" DSAF_RUNNING_VER="$RUNNING_VER" DSAF_UPD_MOD="${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" node --input-type=module -e '
@@ -383,7 +421,7 @@ runs:
           } catch {}
         }
         EOF
-        if [ -n "${DSAF_PREFIX:-}" ] && { [ "${DSAF_RUN_DOCTOR:-false}" != "true" ] || [ "$AUDIT_EXIT" -ge 2 ] || { [ "$AUDIT_EXIT" -ne 0 ] && [ ! -f "$SUMMARY_JSON" ]; }; }; then
+        if [ -n "${DSAF_PREFIX:-}" ] && { [ "$RUN_DOCTOR_NORM" != "true" ] || [ "$AUDIT_EXIT" -ge 2 ] || { [ "$AUDIT_EXIT" -ne 0 ] && [ ! -f "$SUMMARY_JSON" ]; }; }; then
           rm -rf "$DSAF_PREFIX" 2>/dev/null || true
         fi
         if [ "$AUDIT_EXIT" -ge 2 ] || { [ "$AUDIT_EXIT" -ne 0 ] && [ ! -f "$SUMMARY_JSON" ]; }; then
@@ -573,24 +611,79 @@ runs:
           }
 
     - name: Enforce Floor Gate
-      if: inputs.fail-on-floor == 'true' || inputs.fail-on-doctor == 'true'
+      if: inputs.fail-on-floor == 'true' || inputs.fail-on-doctor == 'true' || inputs.fail-on-new == 'true'
       shell: bash
       env:
         FAIL_ON_FLOOR: ${{ inputs.fail-on-floor }}
         FAIL_ON_DOCTOR: ${{ inputs.fail-on-doctor }}
         DSAF_FAIL_ON: ${{ inputs.fail-on }}
+        DSAF_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
         AUDIT_EXIT: ${{ steps.audit.outputs.audit-exit }}
         FLOOR_COUNT: ${{ steps.audit.outputs.floor-count }}
+        SUMMARY_JSON: ${{ steps.audit.outputs.summary-json }}
         DOCTOR_EXIT: ${{ steps.doctor.outputs.doctor-exit }}
       run: |
-        FAIL_ON_LOWER=$(printf '%s' "${DSAF_FAIL_ON:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        if [ "${FAIL_ON_FLOOR:-true}" = "true" ]; then
-          if [ "${AUDIT_EXIT:-0}" -ne 0 ] || { [ "$FAIL_ON_LOWER" != "none" ] && [ "${FLOOR_COUNT:-0}" -gt 0 ]; }; then
+        norm_bool() {
+          printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+        }
+        FAIL_ON_LOWER=$(norm_bool "${DSAF_FAIL_ON:-}")
+        FAIL_ON_FLOOR_NORM=$(norm_bool "${FAIL_ON_FLOOR:-true}")
+        if [ -z "$FAIL_ON_FLOOR_NORM" ]; then
+          FAIL_ON_FLOOR_NORM="true"
+        fi
+        FAIL_ON_DOCTOR_NORM=$(norm_bool "${FAIL_ON_DOCTOR:-false}")
+        FAIL_ON_NEW_NORM=$(norm_bool "${DSAF_FAIL_ON_NEW:-false}")
+        export FAIL_ON_LOWER FAIL_ON_FLOOR_NORM FAIL_ON_NEW_NORM
+        if [ "$FAIL_ON_FLOOR_NORM" = "true" ] || [ "$FAIL_ON_NEW_NORM" = "true" ]; then
+          if ! node -e '
+            const fs = require("node:fs");
+            const summaryPath = process.env.SUMMARY_JSON || "";
+            const auditExit = Number(process.env.AUDIT_EXIT || 0);
+            const failOnFloor = process.env.FAIL_ON_FLOOR_NORM === "true";
+            const failOnNew = process.env.FAIL_ON_NEW_NORM === "true";
+            const failOnLower = process.env.FAIL_ON_LOWER || "";
+            const floorCount = Number(process.env.FLOOR_COUNT || 0);
+            if (auditExit >= 2) process.exit(1);
+            let handledByBaseline = false;
+            if (failOnNew && summaryPath && fs.existsSync(summaryPath)) {
+              try {
+                const data = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+                const fb = data.findingBaselineDiff;
+                if (fb && typeof fb === "object") {
+                  handledByBaseline = true;
+                  const fbPassed = fb.passed === true;
+                  const newFindings = Array.isArray(fb.newFindings) ? fb.newFindings : [];
+                  const gatingNew = data.changedLines ? newFindings.filter((f) => f && f.scope !== "pre-existing") : newFindings;
+                  const unbaselinedFloor = gatingNew.filter((f) => String(f?.tier || "").toLowerCase() === "floor").length;
+                  const verdict = data.ciVerdict && typeof data.ciVerdict === "object" ? data.ciVerdict : null;
+                  const gateFailures = Array.isArray(verdict?.gateFailures) ? verdict.gateFailures.filter(Boolean) : [];
+                  const otherGateFailures = gateFailures.filter((g) => g !== "fail-on-new");
+                  const softSkipFail = Boolean(verdict?.softSkipOnProtected);
+                  const coverageFail = (verdict?.status === "no_files" || verdict?.status === "partial") && Number(verdict?.exitCode || 0) !== 0;
+                  if (!fbPassed) process.exit(1);
+                  if (failOnFloor && failOnLower !== "none" && unbaselinedFloor > 0) process.exit(1);
+                  if (failOnFloor && (otherGateFailures.length > 0 || softSkipFail || coverageFail)) process.exit(1);
+                  if (failOnFloor && !verdict && auditExit !== 0) {
+                    const ciFloor = Number(data.ciGate?.floor ?? floorCount);
+                    const baseFloor = Number(data.ciGate?.baselined?.floor ?? 0);
+                    if (ciFloor > baseFloor) process.exit(1);
+                  }
+                }
+              } catch {
+                handledByBaseline = false;
+              }
+            }
+            if (!handledByBaseline && failOnFloor) {
+              if (auditExit !== 0 || (failOnLower !== "none" && floorCount > 0)) {
+                process.exit(1);
+              }
+            }
+          '; then
             echo "::error::DSAF Floor gate failed (audit-exit=${AUDIT_EXIT}, floor=${FLOOR_COUNT}, doctor-exit=${DOCTOR_EXIT:-0})."
             exit 1
           fi
         fi
-        if [ "${FAIL_ON_DOCTOR:-false}" = "true" ] && [ "${DOCTOR_EXIT:-0}" -ne 0 ]; then
+        if [ "$FAIL_ON_DOCTOR_NORM" = "true" ] && [ "${DOCTOR_EXIT:-0}" -ne 0 ]; then
           echo "::error::DSAF Doctor gate failed (doctor-exit=${DOCTOR_EXIT:-0})."
           exit 1
         fi

@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_CONTEXT_FLAGS, RULE_DOMAINS } from "./rule-api.mjs";
 
 export function runSelfTest({
@@ -20,6 +21,7 @@ export function runSelfTest({
   auditComponentParity,
   buildDsManifest,
   checkLlmsTxt,
+  classifyFilePath,
   collectSafeRepoFiles,
   DS_MANIFEST_VERSION,
   formatOutputPayload,
@@ -175,9 +177,10 @@ export function runSelfTest({
     const outsideFile = join(scratch, "outside.css");
     writeFileSync(outsideFile, ".x { color: red; }\n");
     const symLeak = join(repo, "src/leak.css");
-    symlinkSync(outsideFile, symLeak);
-    assert.throws(() => getRulesForPaths(repo, { paths: ["src/leak.css"] }), /escapes repository root/i);
-    rmSync(symLeak);
+    if (trySymlink(outsideFile, symLeak, "file")) {
+      assert.throws(() => getRulesForPaths(repo, { paths: ["src/leak.css"] }), /escapes repository root/i);
+      rmSync(symLeak);
+    }
 
     // 3. --diff parsing fallback + real git repo + flag injection guard
     assert.throws(() => getRulesForPaths(repo, { diffBase: "--upload-pack=evil" }), /Invalid git base ref/i);
@@ -367,13 +370,7 @@ export function runSelfTest({
       writeFileSync(join(symParityRepo, "package.json"), JSON.stringify({ name: "@ds/sym-test" }));
       writeFileSync(join(symParityRepo, "src/components/SecretButton.tsx"), "export function SecretButton() { return <button />; }\n");
       writeFileSync(symParityOutside, "# SecretButton\nExternal symlink content\n");
-      let symParityOk = true;
-      try {
-        symlinkSync(symParityOutside, join(symParityRepo, "DESIGN.md"));
-      } catch {
-        symParityOk = false;
-      }
-      if (symParityOk) {
+      if (trySymlink(symParityOutside, join(symParityRepo, "DESIGN.md"), "file")) {
         let extReads = 0;
         const uncontainedReadText = (absP) => {
           if (/DESIGN\.md|r9-sym-parity-ext/i.test(String(absP))) extReads++;
@@ -415,6 +412,437 @@ export function runSelfTest({
       );
       assert.equal(rulesDenseCli.status, 0, `R15-ENG-M3: ds-manifest --for --format dense failed: ${rulesDenseCli.stderr}`);
       assert.equal(rulesDenseCli.stdout.includes(pRepo), false, "R15-ENG-M3: rules-for CLI dense output must not leak machine path");
+    }
+
+    // 7. S-21: checkLlmsTxt, findLlmsRoute & manifest check reject directories and escaping symlinks
+    {
+      const outsideLlms = join(scratch, "s21-outside-llms.txt");
+      const outsideJson = join(scratch, "s21-outside-manifest.json");
+      const outsideRoute = join(scratch, "s21-outside-route.ts");
+      writeFileSync(outsideLlms, "# Outside\n");
+      writeFileSync(outsideJson, "{}\n");
+      writeFileSync(outsideRoute, "export function GET() { return new Response('ok'); }\n");
+
+      const dirTrapRepo = join(scratch, "s21-dir-trap");
+      mkdirSync(join(dirTrapRepo, "llms.txt"), { recursive: true });
+      mkdirSync(join(dirTrapRepo, ".dsaf/ds-manifest.json"), { recursive: true });
+      mkdirSync(join(dirTrapRepo, "src/components"), { recursive: true });
+      writeFileSync(join(dirTrapRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
+
+      const dirLlms = checkLlmsTxt(dirTrapRepo, { mode: "S" });
+      assert.equal(dirLlms.present, false, "S-21: directory named llms.txt must NOT satisfy checkLlmsTxt");
+      assert.equal(dirLlms.allPassed, false);
+      assert.equal(dirLlms.findings[0]?.ruleId, "dsaf/llms-txt-missing");
+
+      const dirManifestParity = auditComponentParity(dirTrapRepo, { mode: "S" });
+      assert.equal(
+        dirManifestParity.components[0]?.parity?.aiManifest,
+        false,
+        "S-21: directory named .dsaf/ds-manifest.json must NOT satisfy aiManifest"
+      );
+
+      const symTrapRepo = join(scratch, "s21-sym-trap");
+      mkdirSync(join(symTrapRepo, "app/llms.txt"), { recursive: true });
+      mkdirSync(join(symTrapRepo, ".dsaf"), { recursive: true });
+      mkdirSync(join(symTrapRepo, "src/components"), { recursive: true });
+      writeFileSync(join(symTrapRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
+      const symMade =
+        trySymlink(outsideLlms, join(symTrapRepo, "llms.txt"), "file") &&
+        trySymlink(outsideRoute, join(symTrapRepo, "app/llms.txt/route.ts"), "file") &&
+        trySymlink(outsideJson, join(symTrapRepo, ".dsaf/ds-manifest.json"), "file");
+      if (symMade) {
+        const symLlms = checkLlmsTxt(symTrapRepo, { mode: "S" });
+        assert.equal(symLlms.present, false, "S-21: escaping symlink llms.txt and route.ts must be rejected");
+        assert.equal(symLlms.allPassed, false);
+        const symManifestParity = auditComponentParity(symTrapRepo, { mode: "S" });
+        assert.equal(
+          symManifestParity.components[0]?.parity?.aiManifest,
+          false,
+          "S-21: escaping symlink .dsaf/ds-manifest.json must be rejected"
+        );
+      }
+
+      // Clean control: valid app/(llms)/llms.txt/route.ts and regular .dsaf/ds-manifest.json succeed
+      const validRouteRepo = join(scratch, "s21-valid-route");
+      mkdirSync(join(validRouteRepo, "app/(llms)/llms.txt"), { recursive: true });
+      mkdirSync(join(validRouteRepo, ".dsaf"), { recursive: true });
+      mkdirSync(join(validRouteRepo, "src/components"), { recursive: true });
+      writeFileSync(join(validRouteRepo, "app/(llms)/llms.txt/route.ts"), "export function GET() { return new Response('ok'); }\n");
+      writeFileSync(join(validRouteRepo, ".dsaf/ds-manifest.json"), "{}\n");
+      writeFileSync(join(validRouteRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
+      const validLlms = checkLlmsTxt(validRouteRepo, { mode: "S" });
+      assert.equal(validLlms.present, true);
+      assert.equal(validLlms.allPassed, true);
+      assert.equal(auditComponentParity(validRouteRepo, { mode: "S" }).components[0]?.parity?.aiManifest, true);
+    }
+
+    // 8. S-79: auditComponentParity must not double-count compound component families across subfolders
+    {
+      const compRepo = join(scratch, "s79-compound");
+      mkdirSync(join(compRepo, "src/components/ActionList"), { recursive: true });
+      mkdirSync(join(compRepo, "src/components/KeybindingHint/components"), { recursive: true });
+      writeFileSync(join(compRepo, "package.json"), JSON.stringify({ name: "@acme/compound-ds" }));
+      writeFileSync(join(compRepo, "src/components/ActionList.tsx"), "export function ActionList() { return <ul />; }\n");
+      writeFileSync(join(compRepo, "src/components/ActionList/Divider.tsx"), "export function Divider() { return <li />; }\n");
+      writeFileSync(join(compRepo, "src/components/ActionList/Header.tsx"), "export function Header() { return <li />; }\n");
+      writeFileSync(join(compRepo, "src/components/KeybindingHint/KeybindingHint.tsx"), "export function KeybindingHint() { return <kbd />; }\n");
+      writeFileSync(join(compRepo, "src/components/KeybindingHint/components/Key.tsx"), "export function Key() { return <span />; }\n");
+
+      const res = auditComponentParity(compRepo, { mode: "S" });
+      assert.equal(res.totalComponents, 2, `S-79: expected 2 component families, got ${JSON.stringify(res.components)}`);
+      assert.equal(res.findings.length, 2);
+      const al = res.components.find((c) => c.name === "ActionList");
+      const kh = res.components.find((c) => c.name === "KeybindingHint");
+      assert.equal(al?.file, "src/components/ActionList.tsx");
+      assert.equal(kh?.file, "src/components/KeybindingHint/KeybindingHint.tsx");
+
+      // Clean control: same component name in two distinct packages remains 2 distinct components
+      const multiPkgRepo = join(scratch, "s79-multipkg");
+      mkdirSync(join(multiPkgRepo, "packages/web/src/components"), { recursive: true });
+      mkdirSync(join(multiPkgRepo, "packages/mobile/src/components"), { recursive: true });
+      writeFileSync(join(multiPkgRepo, "packages/web/src/components/Badge.tsx"), "export const Badge = () => <span />;\n");
+      writeFileSync(join(multiPkgRepo, "packages/mobile/src/components/Badge.tsx"), "export const Badge = () => <span />;\n");
+      assert.equal(auditComponentParity(multiPkgRepo, { mode: "S" }).totalComponents, 2);
+    }
+
+    // 9. S-80: customRules from repoA must not leak into buildDsManifest(repoB) or mutate shared RULE_CATALOG
+    {
+      const repoA = join(scratch, "s80-repo-a");
+      const repoB = join(scratch, "s80-repo-b");
+      mkdirSync(join(repoA, "src"), { recursive: true });
+      mkdirSync(join(repoB, "src"), { recursive: true });
+      writeFileSync(
+        join(repoA, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            {
+              id: "custom/no-blink",
+              message: "Disallow blink animation.",
+              level: "error",
+              declaration: { property: "animation-name", value: "blink" },
+            },
+          ],
+        })
+      );
+      writeFileSync(join(repoA, "src/a.css"), ".a { animation-name: blink; }\n");
+      writeFileSync(join(repoB, "src/b.css"), ".b { color: #111111; }\n");
+
+      const rulesA = getRulesForPaths(repoA, { paths: ["src/a.css"] });
+      assert.ok(
+        rulesA.applicableRules.some((r) => r.id === "custom/no-blink"),
+        "S-80: getRulesForPaths(repoA) must include repoA custom rule"
+      );
+      const manB = buildDsManifest(repoB);
+      assert.equal(
+        manB.activeRulesSummary.floorRuleIds.includes("custom/no-blink"),
+        false,
+        "S-80: repoA custom rule must NOT leak into buildDsManifest(repoB)"
+      );
+      const rulesB = getRulesForPaths(repoB, { paths: ["src/b.css"] });
+      assert.equal(
+        rulesB.applicableRules.some((r) => r.id === "custom/no-blink"),
+        false,
+        "S-80: repoA custom rule must NOT leak into getRulesForPaths(repoB)"
+      );
+      assert.equal(Object.hasOwn(RULE_CATALOG, "custom/no-blink"), false, "S-80: shared RULE_CATALOG must remain unpolluted");
+      assert.equal(Object.hasOwn(RULE_DOMAIN_META, "custom/no-blink"), false, "S-80: shared RULE_DOMAIN_META must remain unpolluted");
+
+      // Clean control: buildDsManifest(repoA) reflects repoA custom rule without leaking into subsequent repoB call
+      const manA = buildDsManifest(repoA);
+      assert.ok(manA.activeRulesSummary.floorRuleIds.includes("custom/no-blink"));
+      assert.equal(buildDsManifest(repoB).activeRulesSummary.floorRuleIds.includes("custom/no-blink"), false);
+    }
+
+    // 10. S-97: isDedicatedTokenSheet / cssTokenFiles accept .pcss and .postcss stylesheets
+    {
+      const pcssRepo = join(scratch, "s97-pcss");
+      mkdirSync(join(pcssRepo, "src/styles"), { recursive: true });
+      mkdirSync(join(pcssRepo, "themes"), { recursive: true });
+      writeFileSync(join(pcssRepo, "src/styles/tokens.pcss"), ":root { --ds-accent: #1d4ed8; }\n");
+      writeFileSync(join(pcssRepo, "themes/dark.postcss"), ":root { --ds-dark-bg: #0b1120; }\n");
+      writeFileSync(join(pcssRepo, "src/styles/button.pcss"), ".btn { color: var(--ds-accent); }\n");
+
+      const pcssManifest = buildDsManifest(pcssRepo);
+      assert.ok(pcssManifest.tokens.cssTokenFiles.includes("src/styles/tokens.pcss"), "S-97: must include tokens.pcss");
+      assert.ok(pcssManifest.tokens.cssTokenFiles.includes("themes/dark.postcss"), "S-97: must include themes/dark.postcss");
+      assert.equal(pcssManifest.tokens.cssTokenFiles.includes("src/styles/button.pcss"), false, "S-97: component pcss stays non-token");
+      assert.ok(pcssManifest.tokens.cssVarCount >= 2);
+
+      assert.deepEqual(classifyFilePath("src/styles/tokens.pcss"), { path: "src/styles/tokens.pcss", domain: "tokens", subKind: "css-tokens" });
+      assert.deepEqual(classifyFilePath("themes/dark.postcss"), { path: "themes/dark.postcss", domain: "tokens", subKind: "css-tokens" });
+      assert.deepEqual(classifyFilePath("src/styles/button.pcss"), { path: "src/styles/button.pcss", domain: "css", subKind: "pcss" });
+    }
+
+    // 11. S2-27: auditBilingualParity must strip UTF-8 BOM from locale JSON files
+    {
+      const bomRepo = join(scratch, "s227-bom-locales");
+      mkdirSync(join(bomRepo, "locales/en"), { recursive: true });
+      mkdirSync(join(bomRepo, "locales/zh"), { recursive: true });
+      writeFileSync(join(bomRepo, "locales/en/common.json"), "\uFEFF" + JSON.stringify({ a: "One", b: "Two" }));
+      writeFileSync(join(bomRepo, "locales/zh/common.json"), JSON.stringify({ a: "一" }));
+      const bomFail = auditBilingualParity(bomRepo);
+      assert.equal(bomFail.applicable, true, "S2-27: BOM-prefixed en locale must not be silently dropped");
+      assert.deepEqual(bomFail.locales.sort(), ["en", "zh"]);
+      assert.deepEqual(bomFail.missingKeys.zh, ["common.b"]);
+      assert.equal(bomFail.findings.some((f) => f.ruleId === "dsaf/bilingual-parity-gap"), true);
+
+      writeFileSync(join(bomRepo, "locales/zh/common.json"), "\uFEFF" + JSON.stringify({ a: "一", b: "二" }));
+      const bomClean = auditBilingualParity(bomRepo);
+      assert.equal(bomClean.applicable, true, "S2-27 control: matching BOM-prefixed locales must pass");
+      assert.equal(bomClean.passed, true);
+      assert.equal(bomClean.findings.length, 0);
+    }
+
+    // 12. Round 4 Audit Fixes: S4-12 (symlinked rootDir + canonical precollectedFiles), S4-19 (UTF-16 LE/BE)
+    {
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+      // S4-12
+      const s412Real = join(scratch, "s412-real");
+      const s412Sym = join(scratch, "s412-sym");
+      const s412Out = join(scratch, "s412-outside");
+      mkdirSync(join(s412Real, "src/components"), { recursive: true });
+      mkdirSync(join(s412Real, "app/llms.txt"), { recursive: true });
+      mkdirSync(join(s412Out, "src/components"), { recursive: true });
+      mkdirSync(join(s412Out, "app/llms.txt"), { recursive: true });
+      const btnAbs = join(s412Real, "src/components/Button.tsx");
+      const routeAbs = join(s412Real, "app/llms.txt/route.ts");
+      writeFileSync(btnAbs, "export const Button = () => <button />;\n");
+      writeFileSync(routeAbs, "export function GET() { return new Response('ok'); }\n");
+      writeFileSync(join(s412Out, "src/components/Evil.tsx"), "export const Evil = () => <div />;\n");
+      writeFileSync(join(s412Out, "app/llms.txt/route.ts"), "export function GET() { return new Response('evil'); }\n");
+
+      if (trySymlink(resolve(s412Real), s412Sym, "dir")) {
+        const s412RealCanon = safeReal(s412Real);
+        const btnReal = join(s412RealCanon, "src/components/Button.tsx");
+        const routeReal = join(s412RealCanon, "app/llms.txt/route.ts");
+        const canonPre = [
+          { abs: btnReal, real: btnReal },
+          { abs: routeReal, real: routeReal },
+        ];
+        const parityRes = auditComponentParity(s412Sym, { mode: "S", precollectedFiles: canonPre });
+        assert.equal(parityRes.totalComponents, 1, "S4-12: symlinked rootDir with canonical precollectedFiles must keep Button.tsx");
+        assert.equal(parityRes.components[0]?.parity?.aiManifest, true);
+        const llmsRes = checkLlmsTxt(s412Sym, { mode: "S", precollectedFiles: canonPre });
+        assert.equal(llmsRes.present, true, "S4-12: symlinked rootDir with canonical precollectedFiles must detect llms route");
+        assert.equal(auditComponentParity(s412Sym, { mode: "S", precollectedFiles: [btnReal, routeReal] }).totalComponents, 1);
+        assert.equal(checkLlmsTxt(s412Sym, { mode: "S", precollectedFiles: [btnReal, routeReal] }).present, true);
+
+        // Clean negative control: escaping outside files in precollectedFiles remain rejected
+        const escPre = [
+          { abs: join(s412Out, "src/components/Evil.tsx"), real: join(s412Out, "src/components/Evil.tsx") },
+          { abs: join(s412Out, "app/llms.txt/route.ts"), real: join(s412Out, "app/llms.txt/route.ts") },
+        ];
+        assert.equal(auditComponentParity(s412Sym, { mode: "S", precollectedFiles: escPre }).totalComponents, 0, "S4-12 control: escaping component rejected");
+        assert.equal(checkLlmsTxt(s412Sym, { mode: "S", precollectedFiles: escPre }).present, false, "S4-12 control: escaping llms route rejected");
+      }
+
+      // S4-19: UTF-16 LE/BE BOM DESIGN.md + locales in buildDsManifest, auditComponentParity, auditBilingualParity
+      const s419Repo = join(scratch, "s419-utf16");
+      mkdirSync(join(s419Repo, "src/components"), { recursive: true });
+      mkdirSync(join(s419Repo, "locales/en"), { recursive: true });
+      mkdirSync(join(s419Repo, "locales/zh"), { recursive: true });
+      writeFileSync(join(s419Repo, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(
+        join(s419Repo, "DESIGN.md"),
+        toUtf16LeBom("# Design System\n\n## Colors\n- primary: #1d4ed8\n\n## Components\n- Button\n")
+      );
+      writeFileSync(join(s419Repo, "locales/en/common.json"), toUtf16BeBom(JSON.stringify({ ok: "OK", extra: "Extra" })));
+      writeFileSync(join(s419Repo, "locales/zh/common.json"), toUtf16LeBom(JSON.stringify({ ok: "好" })));
+
+      const manUtf16 = buildDsManifest(s419Repo);
+      assert.equal(manUtf16.designMd.colors.count, 1, "S4-19: UTF-16 LE BOM DESIGN.md colors must be parsed in buildDsManifest");
+      const parityUtf16 = auditComponentParity(s419Repo, { mode: "S" });
+      assert.equal(parityUtf16.components[0]?.parity?.docs, true, "S4-19: UTF-16 LE BOM DESIGN.md Button docs must match");
+      const biUtf16 = auditBilingualParity(s419Repo);
+      assert.equal(biUtf16.applicable, true, "S4-19: UTF-16 BE/LE locale JSONs must decode in auditBilingualParity");
+      assert.deepEqual(biUtf16.missingKeys.zh, ["common.extra"]);
+
+      // Clean control: binary DESIGN.md / locale does not crash
+      writeFileSync(join(s419Repo, "DESIGN.md"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
+      const manBin = buildDsManifest(s419Repo);
+      assert.equal(manBin.designMd.colors.count, 0, "S4-19 control: binary DESIGN.md ignored cleanly");
+
+      // S5-07: UTF-16 LE/BE BOM DESIGN.md works in auditComponentParity even when opts.readText reads UTF-8
+      const utf8CacheRead = (absPath) => readFileSync(absPath, "utf8");
+      const s507Repo = join(scratch, "s507-utf16-parity");
+      mkdirSync(join(s507Repo, "src/components"), { recursive: true });
+      mkdirSync(join(s507Repo, "src/components/__tests__"), { recursive: true });
+      writeFileSync(join(s507Repo, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s507Repo, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s507Repo, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      writeFileSync(
+        join(s507Repo, "DESIGN.md"),
+        toUtf16LeBom("# Design System\n\n## Components\n- Button\n")
+      );
+      const s507LeParity = auditComponentParity(s507Repo, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s507LeParity.allPassed, true, "S5-07: UTF-16 LE BOM DESIGN.md must pass parity under UTF-8 readText cache");
+      assert.equal(s507LeParity.fullParityCount, 1);
+      assert.equal(s507LeParity.components[0]?.parity?.docs, true);
+      assert.equal(s507LeParity.components[0]?.parity?.aiManifest, true);
+
+      writeFileSync(
+        join(s507Repo, "DESIGN.md"),
+        toUtf16BeBom("# Design System\n\n## Components\n- Button\n")
+      );
+      const s507BeParity = auditComponentParity(s507Repo, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s507BeParity.allPassed, true, "S5-07: UTF-16 BE BOM DESIGN.md must pass parity under UTF-8 readText cache");
+      assert.equal(s507BeParity.fullParityCount, 1);
+
+      // Clean negative control: UTF-16 LE BOM DESIGN.md missing Button still reports parity gap
+      writeFileSync(
+        join(s507Repo, "DESIGN.md"),
+        toUtf16LeBom("# Design System\n\n## Colors\n- primary: #1d4ed8\n")
+      );
+      const s507CtrlParity = auditComponentParity(s507Repo, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s507CtrlParity.allPassed, false, "S5-07 control: UTF-16 DESIGN.md omitting Button must still fail parity");
+      assert.equal(s507CtrlParity.fullParityCount, 0);
+      assert.equal(s507CtrlParity.components[0]?.parity?.docs, false);
+      assert.equal(s507CtrlParity.components[0]?.parity?.aiManifest, false);
+
+      // S6-19: auditComponentParity guards DESIGN.md with isFile(), treats readText===null as missing/unreadable, and falls back to design.md
+      const s619DirCase = join(scratch, "s619-dir-design");
+      mkdirSync(join(s619DirCase, "src/components"), { recursive: true });
+      mkdirSync(join(s619DirCase, "DESIGN.md"), { recursive: true });
+      writeFileSync(join(s619DirCase, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s619DirCase, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s619DirCase, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      const s619DirRes = auditComponentParity(s619DirCase, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s619DirRes.components[0]?.parity?.docs, false, "S6-19: DESIGN.md directory must not throw EISDIR under readText");
+      assert.equal(s619DirRes.components[0]?.parity?.aiManifest, false);
+
+      const s619NullCase = join(scratch, "s619-null-readtext");
+      mkdirSync(join(s619NullCase, "src/components"), { recursive: true });
+      writeFileSync(join(s619NullCase, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s619NullCase, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s619NullCase, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      writeFileSync(join(s619NullCase, "DESIGN.md"), "# Design System\n\n## Components\n- Button\n");
+      const s619NullRes = auditComponentParity(s619NullCase, { mode: "S", readText: () => null });
+      assert.equal(s619NullRes.components[0]?.parity?.docs, false, "S6-19: opts.readText returning null must treat DESIGN.md as unreadable/missing");
+      assert.equal(s619NullRes.components[0]?.parity?.aiManifest, false);
+
+      const s619LowerCase = join(scratch, "s619-lower-design");
+      mkdirSync(join(s619LowerCase, "src/components"), { recursive: true });
+      writeFileSync(join(s619LowerCase, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s619LowerCase, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s619LowerCase, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      writeFileSync(join(s619LowerCase, "design.md"), "# Design System\n\n## Components\n- Button\n");
+      const s619LowerRes = auditComponentParity(s619LowerCase, { mode: "S" });
+      assert.equal(s619LowerRes.allPassed, true, "S6-19: lowercase design.md must satisfy parity");
+      assert.equal(s619LowerRes.components[0]?.parity?.docs, true);
+      assert.equal(s619LowerRes.components[0]?.parity?.aiManifest, true);
+
+      // S8-30: empty positional "" under --mode rules must exit 2 (not fall back to cwd)
+      const dsCliPath = fileURLToPath(DS_MANIFEST_MODULE_URL);
+      const emptyRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", "", "--json"], { encoding: "utf8" });
+      assert.equal(emptyRulesPos.status, 2, `S8-30: --mode rules "" must exit 2 (got ${emptyRulesPos.status}, stdout=${emptyRulesPos.stdout})`);
+      const blankRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", "   ", "--json"], { encoding: "utf8" });
+      assert.equal(blankRulesPos.status, 2, "S8-30: whitespace positional under --mode rules must exit 2");
+      const emptyManifestPos = spawnSync(process.execPath, [dsCliPath, "", "--json"], { encoding: "utf8" });
+      assert.equal(emptyManifestPos.status, 2, "S8-30: empty positional in manifest mode must exit 2");
+      const validRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", repo, "--json"], { encoding: "utf8" });
+      assert.equal(validRulesPos.status, 0, `S8-30 control: valid directory positional under --mode rules must exit 0: ${validRulesPos.stderr}`);
+
+      // S12-15: precollectedFiles ciFs/canonParent fallback in auditComponentParity + findLlmsRoute & symlink exclusion parity
+      const s1215SymCase = join(scratch, "s1215-sym-parity");
+      mkdirSync(join(s1215SymCase, "other"), { recursive: true });
+      mkdirSync(join(s1215SymCase, "src/components/Card"), { recursive: true });
+      writeFileSync(join(s1215SymCase, "other/Card.tsx"), "export const Card = () => <div />;\n");
+      if (trySymlink("../../../other/Card.tsx", join(s1215SymCase, "src/components/Card/Card.tsx"), "file")) {
+        const s1215Canon = safeReal(s1215SymCase) || s1215SymCase;
+        const symCardAbs = join(s1215Canon, "src/components/Card/Card.tsx");
+        const walkSymParity = auditComponentParity(s1215SymCase, { mode: "S" });
+        assert.equal(walkSymParity.totalComponents, 0, "S12-15(b) baseline: walk skips symlinked component");
+        const preSymFlag = auditComponentParity(s1215SymCase, {
+          mode: "S",
+          precollectedFiles: [{ abs: symCardAbs, isSymlink: true }],
+        });
+        assert.equal(preSymFlag.totalComponents, 0, "S12-15(b): isSymlink:true precollectedFile must match walk (0 components)");
+        const preSymPath = auditComponentParity(s1215SymCase, {
+          mode: "S",
+          precollectedFiles: [{ abs: symCardAbs, isSymlink: false }],
+        });
+        assert.equal(preSymPath.totalComponents, 0, "S12-15(b): symlinked file with isSymlink:false must still be excluded");
+      }
+      writeFileSync(join(s1215SymCase, "src/components/RealBtn.tsx"), "export const RealBtn = () => <button />;\n");
+      const s1215CanonCtrl = safeReal(s1215SymCase) || s1215SymCase;
+      assert.equal(
+        auditComponentParity(s1215SymCase, {
+          mode: "S",
+          precollectedFiles: [join(s1215CanonCtrl, "src/components/RealBtn.tsx")],
+        }).totalComponents,
+        1,
+        "S12-15(b) control: regular component file matches walk"
+      );
+
+      // S12-15(a): canonParent + case-insensitive FS (darwin/win32) fallback in auditComponentParity & findLlmsRoute
+      const s1215Host = join(scratch, "s1215-host");
+      const s1215Repo = join(s1215Host, "myrepo");
+      const s1215LinkHost = join(scratch, "s1215-link-host");
+      const s1215Escape = join(s1215Host, "myrepo2");
+      mkdirSync(join(s1215Repo, "src/components"), { recursive: true });
+      mkdirSync(join(s1215Repo, "src/app/llms.txt"), { recursive: true });
+      mkdirSync(join(s1215Escape, "src/components"), { recursive: true });
+      mkdirSync(join(s1215Escape, "src/app/llms.txt"), { recursive: true });
+      writeFileSync(join(s1215Repo, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s1215Repo, "src/app/llms.txt/route.ts"), "export function GET() { return new Response('ok'); }\n");
+      writeFileSync(join(s1215Escape, "src/components/Evil.tsx"), "export const Evil = () => <div />;\n");
+      writeFileSync(join(s1215Escape, "src/app/llms.txt/route.ts"), "export function GET() { return new Response('evil'); }\n");
+      const s1215RepoCanon = safeReal(s1215Repo) || s1215Repo;
+      if (trySymlink(resolve(s1215Host), s1215LinkHost, "dir")) {
+        const parentLinkFiles = [
+          join(s1215LinkHost, "myrepo/src/components/Button.tsx"),
+          join(s1215LinkHost, "myrepo/src/app/llms.txt/route.ts"),
+        ];
+        assert.equal(
+          auditComponentParity(s1215RepoCanon, { mode: "S", precollectedFiles: parentLinkFiles }).totalComponents,
+          1,
+          "S12-15(a): canonParent fallback resolves symlinked ancestor path in auditComponentParity"
+        );
+        assert.equal(
+          checkLlmsTxt(s1215RepoCanon, { mode: "S", precollectedFiles: parentLinkFiles }).present,
+          true,
+          "S12-15(a): canonParent fallback detects llms.txt route via findLlmsRoute"
+        );
+      }
+      if (process.platform === "darwin" || process.platform === "win32") {
+        const s1215HostCanon = safeReal(s1215Host) || s1215Host;
+        const upperPre = [
+          {
+            abs: join(s1215HostCanon, "MYREPO/src/components/Button.tsx"),
+            real: join(s1215HostCanon, "MYREPO/src/components/Button.tsx"),
+          },
+          {
+            abs: join(s1215HostCanon, "MYREPO/src/app/llms.txt/route.ts"),
+            real: join(s1215HostCanon, "MYREPO/src/app/llms.txt/route.ts"),
+          },
+        ];
+        const ciParity = auditComponentParity(s1215RepoCanon, { mode: "S", precollectedFiles: upperPre });
+        assert.equal(ciParity.totalComponents, 1, "S12-15(a): case-variant repo dirname in precollectedFiles must retain Button.tsx");
+        assert.equal(ciParity.components[0]?.parity?.aiManifest, true);
+        assert.equal(
+          checkLlmsTxt(s1215RepoCanon, { mode: "S", precollectedFiles: upperPre }).present,
+          true,
+          "S12-15(a): case-variant repo dirname in precollectedFiles must detect llms.txt route"
+        );
+        const escCasePre = [
+          {
+            abs: join(s1215HostCanon, "MYREPO2/src/components/Evil.tsx"),
+            real: join(s1215HostCanon, "MYREPO2/src/components/Evil.tsx"),
+          },
+          {
+            abs: join(s1215HostCanon, "MYREPO2/src/app/llms.txt/route.ts"),
+            real: join(s1215HostCanon, "MYREPO2/src/app/llms.txt/route.ts"),
+          },
+        ];
+        assert.equal(auditComponentParity(s1215RepoCanon, { mode: "S", precollectedFiles: escCasePre }).totalComponents, 0, "S12-15(a) control: sibling MYREPO2 stays rejected");
+        assert.equal(checkLlmsTxt(s1215RepoCanon, { mode: "S", precollectedFiles: escCasePre }).present, false, "S12-15(a) control: sibling MYREPO2 route stays rejected");
+      }
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);

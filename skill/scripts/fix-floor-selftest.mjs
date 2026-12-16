@@ -7,13 +7,14 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers } from "./ci-report.mjs";
 import { checkTarget, scanUiContent, splitTailwindVariants } from "./dsaf-hook.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { findingFixPlannable, isTokenFixPlannable } from "./token-fix.mjs";
 
 export function runSelfTest({
@@ -21,6 +22,7 @@ export function runSelfTest({
   applyFloorFixes,
   buildOrderedFocusRingPrefix,
   hasSymlinkSegmentWithinRoot,
+  isWithinRootDir,
   planFloorFixes,
   stripRawCondFromFocusArbitrary,
 }) {
@@ -684,10 +686,20 @@ export function runSelfTest({
       true,
       "R25 A2-H3: bind:muted={false} must be skipped cleanly instead of duplicating muted attr"
     );
+    const dirSymType = process.platform === "win32" ? "junction" : "dir";
+    const isWinSymPerm = (err) => process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
     const r25FixSelfPath = fileURLToPath(FIX_MODULE_URL);
     const fixSymCli = join(scratch, "fix-sym.mjs");
-    symlinkSync(r25FixSelfPath, fixSymCli);
-    assert.equal(spawnSync(process.execPath, [fixSymCli, "--help"], { encoding: "utf8" }).status, 0);
+    let fixCliSymOk = true;
+    try {
+      symlinkSync(r25FixSelfPath, fixSymCli);
+    } catch (err) {
+      if (isWinSymPerm(err)) fixCliSymOk = false;
+      else throw err;
+    }
+    if (fixCliSymOk) {
+      assert.equal(spawnSync(process.execPath, [fixSymCli, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H4 TW v4 functional/uppercase variants, A2-M5 cva/cn outline-none, A2-L16 inline-size: 100vw)
     const r26FixDir = join(scratch, "r26-fix");
@@ -713,9 +725,18 @@ export function runSelfTest({
     writeFileSync(join(r27SymProj, "protected-dir/tokens.css"), ".t { outline: none; }\n");
     writeFileSync(join(r27SymProj, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["protected-dir/**"] }));
     writeFileSync(join(r27SymProj, "src/ok.css"), ".ok { transition: all 200ms; }\n");
-    symlinkSync(r27DanglingBakTarget, join(r27SymProj, "src/ok.css.dsaf.bak"));
-    symlinkSync(r27OutVictim, join(r27SymProj, "src/leak.css"));
-    symlinkSync(join(r27SymProj, "protected-dir/tokens.css"), join(r27SymProj, "src/bypass.css"));
+    const trySymFile = (target, link) => {
+      try {
+        symlinkSync(target, link, "file");
+        return true;
+      } catch (err) {
+        if (isWinSymPerm(err)) return false;
+        throw err;
+      }
+    };
+    trySymFile(r27DanglingBakTarget, join(r27SymProj, "src/ok.css.dsaf.bak"));
+    trySymFile(r27OutVictim, join(r27SymProj, "src/leak.css"));
+    trySymFile(join(r27SymProj, "protected-dir/tokens.css"), join(r27SymProj, "src/bypass.css"));
     const r27FixRes = applyFloorFixes(r27SymProj, { dryRun: false, backup: true });
     assert.equal(r27FixRes.filesModified, 1, "Only regular src/ok.css must be modified");
     assert.equal(readFileSync(r27OutVictim, "utf8"), ".v { outline: none; }\n", "External symlink target must not be overwritten");
@@ -1545,33 +1566,50 @@ export function runSelfTest({
       const srcOkCss = join(r68VendorSymDir, "src/ok.css");
       writeFileSync(vendorUiCss, ".a { transition: all 0.2s; }\n");
       writeFileSync(srcOkCss, ".b { transition: all 0.2s; }\n");
-      symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"));
-      const r68VendorRes = applyFloorFixes(r68VendorSymDir, { dryRun: false });
-      assert.equal(r68VendorRes.filesModified, 1, "R68 #3: applyFloorFixes must patch only src/ok.css and skip symlinked node_modules");
-      assert.equal(readFileSync(vendorUiCss, "utf8"), ".a { transition: all 0.2s; }\n", "R68 #3: node_modules target must stay untouched");
+      let r68VendorSymOk = true;
+      try {
+        symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"), dirSymType);
+      } catch (err) {
+        if (isWinSymPerm(err)) r68VendorSymOk = false;
+        else throw err;
+      }
+      if (r68VendorSymOk) {
+        const r68VendorRes = applyFloorFixes(r68VendorSymDir, { dryRun: false });
+        assert.equal(r68VendorRes.filesModified, 1, "R68 #3: applyFloorFixes must patch only src/ok.css and skip symlinked node_modules");
+        assert.equal(readFileSync(vendorUiCss, "utf8"), ".a { transition: all 0.2s; }\n", "R68 #3: node_modules target must stay untouched");
+      }
 
       const r68AliasDir = join(r67Dir, "alias-sym");
       mkdirSync(join(r68AliasDir, "src/real"), { recursive: true });
       const aliasTargetCss = join(r68AliasDir, "src/real/sub.css");
       writeFileSync(aliasTargetCss, ".r { transition: all 0.2s; }\n");
-      symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"));
-      assert.equal(
-        hasSymlinkSegmentWithinRoot(r68AliasDir, join(r68AliasDir, "src/a-alias/sub.css")),
-        true,
-        "R68 #3: ancestor symlink traversal inside target root must be detected"
-      );
+      let r68AliasSymOk = true;
+      try {
+        symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"), dirSymType);
+      } catch (err) {
+        if (isWinSymPerm(err)) r68AliasSymOk = false;
+        else throw err;
+      }
+      if (r68AliasSymOk) {
+        assert.equal(
+          hasSymlinkSegmentWithinRoot(r68AliasDir, join(r68AliasDir, "src/a-alias/sub.css")),
+          true,
+          "R68 #3: ancestor symlink traversal inside target root must be detected"
+        );
+      }
 
       const r68DirectSymDir = join(r67Dir, "direct-sym");
       mkdirSync(join(r68DirectSymDir, "src"), { recursive: true });
       const directSymCss = join(r68DirectSymDir, "src/sym.css");
-      symlinkSync(aliasTargetCss, directSymCss);
-      const r68DirectDirRes = applyFloorFixes(r68DirectSymDir, { dryRun: false });
-      assert.equal(r68DirectDirRes.filesModified, 0, "R68 #3: escaping symlink inside target root must be refused");
-      const r68DirectFileRes = applyFloorFixes(directSymCss, { dryRun: false });
-      assert.equal(r68DirectFileRes.filesModified, 0, "R68 #3: direct file symlink target must be refused");
-      assert.equal(r68DirectFileRes.protectedSkipped.length, 1);
-      assert.match(r68DirectFileRes.protectedSkipped[0].reason, /symlink/i);
-      assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
+      if (trySymFile(aliasTargetCss, directSymCss)) {
+        const r68DirectDirRes = applyFloorFixes(r68DirectSymDir, { dryRun: false });
+        assert.equal(r68DirectDirRes.filesModified, 0, "R68 #3: escaping symlink inside target root must be refused");
+        const r68DirectFileRes = applyFloorFixes(directSymCss, { dryRun: false });
+        assert.equal(r68DirectFileRes.filesModified, 0, "R68 #3: direct file symlink target must be refused");
+        assert.equal(r68DirectFileRes.protectedSkipped.length, 1);
+        assert.match(r68DirectFileRes.protectedSkipped[0].reason, /symlink/i);
+        assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
+      }
 
       const r68AliasRes = applyFloorFixes(r68AliasDir, { dryRun: false });
       assert.equal(r68AliasRes.filesModified, 1, "R68 #3: canonical src/real/sub.css must be patched without shadowing by src/a-alias");
@@ -2750,20 +2788,32 @@ export function runSelfTest({
       mkdirSync(join(r145Dir, "dir-alias/src"), { recursive: true });
       const daCss = join(r145Dir, "dir-alias/src/bad.css");
       writeFileSync(daCss, "button:focus { outline: none; }\n");
-      let symOk = true;
+      let fileSymOk = true;
       try {
-        symlinkSync("bad.css", join(r145Dir, "file-alias/src/a-alias.css"));
-        symlinkSync("src", join(r145Dir, "dir-alias/a-link"));
-      } catch {
-        symOk = false;
+        symlinkSync("bad.css", join(r145Dir, "file-alias/src/a-alias.css"), "file");
+      } catch (err) {
+        if (isWinSymPerm(err)) fileSymOk = false;
+        else throw err;
       }
-      if (symOk) {
+      let dirSymOk = true;
+      try {
+        symlinkSync(
+          process.platform === "win32" ? join(r145Dir, "dir-alias/src") : "src",
+          join(r145Dir, "dir-alias/a-link"),
+          dirSymType
+        );
+      } catch (err) {
+        if (isWinSymPerm(err)) dirSymOk = false;
+        else throw err;
+      }
+      if (fileSymOk) {
         const faRes = applyFloorFixes(join(r145Dir, "file-alias"), { dryRun: false, dsCss: false });
         assert.equal(faRes.beforeFloor, 1, `R145 file-alias expected beforeFloor=1: ${JSON.stringify(faRes)}`);
         assert.equal(faRes.afterFloor, 0, `R145 file-alias expected afterFloor=0: ${JSON.stringify(faRes)}`);
         assert.equal(faRes.filesModified, 1);
         assert.equal(faRes.protectedSkipped.length, 0);
-
+      }
+      if (dirSymOk) {
         const daRes = applyFloorFixes(join(r145Dir, "dir-alias"), { dryRun: false, dsCss: false });
         assert.equal(daRes.beforeFloor, 1, `R145 dir-alias expected beforeFloor=1: ${JSON.stringify(daRes)}`);
         assert.equal(daRes.afterFloor, 0, `R145 dir-alias expected afterFloor=0: ${JSON.stringify(daRes)}`);
@@ -3638,6 +3688,858 @@ export function runSelfTest({
       assert.equal(conflictCli.status, 2, "--apply --dry-run must exit 2");
       const ruleCli = spawnSync(process.execPath, [fixCliPath, mixCli, "--apply", "--rule", "hardcoded-color"], { encoding: "utf8" });
       assert.equal(ruleCli.status, 0, "--rule hardcoded-color exits 0 when hardcoded-color fixes cleanly despite unrelated Floor finding");
+
+      // Round 1 regressions (C-18..C-21, C-31..C-33, C-35, C-37)
+      // C-18 / #23-2: Vue :lang="''" preserves outer delimiter
+      const r1VueDir = join(scratch, "r1-vue-lang");
+      mkdirSync(join(r1VueDir, ".git"), { recursive: true });
+      writeFileSync(join(r1VueDir, "App.vue"), '<template><html :lang="\'\'"><head><title>T</title></head><body><main>hi</main></body></html></template>\n');
+      const r1VueRes = applyFloorFixes(r1VueDir, { dryRun: false, dsCss: false });
+      assert.equal(r1VueRes.afterFloor, 0, "C-18: Vue :lang=\"''\" fix must yield afterFloor=0");
+      assert.equal(readFileSync(join(r1VueDir, "App.vue"), "utf8"), '<template><html :lang="\'en\'"><head><title>T</title></head><body><main>hi</main></body></html></template>\n');
+
+      // C-19 / #23-3: <style jsx>{"..."} :hover escapes inner double quotes
+      const r1JsxHover = join(scratch, "r1-jsx-hover");
+      mkdirSync(join(r1JsxHover, ".git"), { recursive: true });
+      writeFileSync(
+        join(r1JsxHover, "Btn.tsx"),
+        'export const Btn = () => <style jsx>{".btn:hover { color: red; } .btn:disabled { opacity: 0.5; }"}</style>;\n'
+      );
+      const r1HoverRes = applyFloorFixes(r1JsxHover, { dryRun: false, dsCss: false });
+      const fixedJsxHover = readFileSync(join(r1JsxHover, "Btn.tsx"), "utf8");
+      assert.ok(fixedJsxHover.includes('[aria-disabled=\\"true\\"]'), `C-19: double-quoted style jsx literal must escape quotes: ${fixedJsxHover}`);
+      assert.equal(r1HoverRes.afterFloor, 0, "C-19: fixed <style jsx> must have afterFloor=0");
+
+      // C-20 / #23-4: maxFileBytes=0 disables size cap (>10MB CSS fixes cleanly without 1M-line CPU timeout)
+      const r1ZeroCap = join(scratch, "r1-zero-cap");
+      mkdirSync(join(r1ZeroCap, ".git"), { recursive: true });
+      const bigPadLine = `/* ${"x".repeat(1_000_100)} */\n`;
+      writeFileSync(join(r1ZeroCap, "big.css"), `.hero { width: 100vw; }\n${bigPadLine.repeat(10)}`);
+      const r1ZeroPlan = planFloorFixes(r1ZeroCap, { dsCss: false, maxFileBytes: 0, fileTimeoutMs: 60_000 });
+      assert.equal(r1ZeroPlan.filesPlanned, 1, "C-20: maxFileBytes=0 must disable size cap in planFloorFixes");
+      const r1ZeroApplied = applyFloorFixes(r1ZeroCap, { dryRun: false, dsCss: false, maxFileBytes: 0, fileTimeoutMs: 60_000 });
+      assert.equal(r1ZeroApplied.filesModified, 1, "CI-2: applyFloorFixes must forward fileTimeoutMs and fix >10MB file");
+      assert.equal(r1ZeroApplied.afterFloor, 0, "CI-2: fixed >10MB file must yield afterFloor=0");
+
+      // C-21 / #23-5: hardlinked second file aborts preflight before modifying first file
+      const r1HlDir = join(scratch, "r1-hardlink-atomic");
+      mkdirSync(join(r1HlDir, ".git"), { recursive: true });
+      writeFileSync(join(r1HlDir, "a.css"), ".a { width: 100vw; }\n");
+      const r1HlOutside = join(scratch, "r1-hl-outside.css");
+      writeFileSync(r1HlOutside, ".b { width: 100vw; }\n");
+      linkSync(r1HlOutside, join(r1HlDir, "b.css"));
+      assert.throws(() => applyFloorFixes(r1HlDir, { dryRun: false, dsCss: false }), /hardlinked file/i);
+      assert.equal(readFileSync(join(r1HlDir, "a.css"), "utf8"), ".a { width: 100vw; }\n", "C-21: a.css must remain unmodified when b.css fails hardlink preflight");
+
+      // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset
+      const r1LockMaxDir = join(scratch, "r1-lock-maxsize");
+      mkdirSync(join(r1LockMaxDir, ".git"), { recursive: true });
+      writeFileSync(join(r1LockMaxDir, "dsaf.config.json"), JSON.stringify({ locked: ["maxFileSize"] }));
+      writeFileSync(join(r1LockMaxDir, "ok.css"), ".a { color: inherit; }\n");
+      const r1LockCli = spawnSync(process.execPath, [fixCliPath, r1LockMaxDir, "--dry-run"], {
+        encoding: "utf8",
+        env: { ...process.env, DSAF_MAX_FILE_BYTES: "50000" },
+      });
+      assert.equal(r1LockCli.status, 0, `C-31: DSAF_MAX_FILE_BYTES must not fail locked unset maxFileSize: ${r1LockCli.stderr}`);
+
+      // C-32 / #23-9: requestedRemaining does not double-count manual token skips
+      const r1TokRem = join(scratch, "r1-tok-rem");
+      mkdirSync(join(r1TokRem, ".git"), { recursive: true });
+      writeFileSync(join(r1TokRem, "Inline.tsx"), 'export const C = () => <div style={{ color: "#1d4ed8" }} />;\n');
+      const r1RemRes = applyFloorFixes(r1TokRem, { dryRun: false, dsCss: false, rules: ["hardcoded-color"] });
+      assert.equal(r1RemRes.requestedRemaining, 1, "C-32: 1 unfixed hardcoded-color finding must report requestedRemaining=1");
+
+      // C-33 / #23-10: --backup preserves restrictive source permissions
+      if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+        const r1BakMode = join(scratch, "r1-bak-mode");
+        mkdirSync(join(r1BakMode, ".git"), { recursive: true });
+        const fSecret = join(r1BakMode, "secret.css");
+        writeFileSync(fSecret, ".s { width: 100vw; }\n");
+        chmodSync(fSecret, 0o600);
+        const r1BakRes = applyFloorFixes(r1BakMode, { dryRun: false, backup: true, dsCss: false });
+        assert.equal(r1BakRes.backups.length, 1);
+        assert.equal(statSync(r1BakRes.backups[0]).mode & 0o777, 0o600, "C-33: .dsaf.bak must preserve restrictive source mode 0o600");
+      }
+
+      // C2-03, C2-11, C2-12, C2-26 regressions
+      {
+        // C2-03: runCli supports central waivers for custom/* rules defined in dsaf.config.json
+        const r2CustomWaiver = join(scratch, "r2-custom-waiver");
+        mkdirSync(join(r2CustomWaiver, ".dsaf"), { recursive: true });
+        writeFileSync(
+          join(r2CustomWaiver, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+        );
+        writeFileSync(
+          join(r2CustomWaiver, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["app.css"], owner: "ui", reason: "Allowed in legacy stylesheet until migration" }] })
+        );
+        writeFileSync(join(r2CustomWaiver, "app.css"), ".a { margin-left: 8px; }\n");
+        const c2CustomCli = spawnSync(process.execPath, [fixCliPath, r2CustomWaiver, "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(c2CustomCli.status, 0, `C2-03: CLI with custom/* waiver must exit 0: ${c2CustomCli.stderr}`);
+
+        // C2-11: requestedRemaining counts all unfixed same-line token findings without collapsing
+        const r2MultiTokCss = join(scratch, "r2-multi-tok-css");
+        mkdirSync(join(r2MultiTokCss, ".git"), { recursive: true });
+        writeFileSync(join(r2MultiTokCss, "a.css"), ".a { color: red; background-color: blue; }\n");
+        const c2CssRem = applyFloorFixes(r2MultiTokCss, { dryRun: false, dsCss: false, rules: ["named-color"] });
+        assert.equal(c2CssRem.manualSkipped.length, 2, "C2-11: expected 2 manual skips on same CSS line");
+        assert.equal(c2CssRem.requestedRemaining, 2, "C2-11: requestedRemaining must count both same-line named-color findings");
+
+        const r2MultiTokJsx = join(scratch, "r2-multi-tok-jsx");
+        mkdirSync(join(r2MultiTokJsx, ".git"), { recursive: true });
+        writeFileSync(join(r2MultiTokJsx, "Inline.tsx"), 'export const C = () => <div style={{ color: "#1d4ed8", borderColor: "#e11d48" }} />;\n');
+        const c2JsxRem = applyFloorFixes(r2MultiTokJsx, {
+          dryRun: false,
+          dsCss: false,
+          config: { rules: { "dsaf/hardcoded-color": "warn" } },
+          rules: ["hardcoded-color"],
+        });
+        assert.equal(c2JsxRem.manualSkipped.length, 2, "C2-11: expected 2 manual skips on same JSX line");
+        assert.equal(c2JsxRem.requestedRemaining, 2, "C2-11: requestedRemaining must count both same-line JSX hardcoded-color findings");
+
+        const r2TokClean = join(scratch, "r2-tok-clean");
+        mkdirSync(join(r2TokClean, ".git"), { recursive: true });
+        writeFileSync(join(r2TokClean, "tokens.css"), ":root { --fg: #1d4ed8; --bd: #e11d48; }\n");
+        writeFileSync(join(r2TokClean, "a.css"), ".a { color: #1d4ed8; border-color: #e11d48; }\n");
+        const c2TokCleanRes = applyFloorFixes(r2TokClean, { dryRun: false, dsCss: false, rules: ["hardcoded-color"] });
+        assert.equal(c2TokCleanRes.requestedRemaining, 0, "C2-11 clean control: fixed same-line tokens report requestedRemaining=0");
+
+        // C2-12: protected/promoted-Floor DESIGN.md counts in beforeFloor, afterFloor, requestedRemaining, and CLI exit status
+        const r2DmProt = join(scratch, "r2-dm-prot-floor");
+        mkdirSync(join(r2DmProt, ".dsaf"), { recursive: true });
+        writeFileSync(join(r2DmProt, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/design-md-section-order": "error" } }));
+        writeFileSync(join(r2DmProt, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["DESIGN.md"] }));
+        writeFileSync(join(r2DmProt, "DESIGN.md"), "# Spec\n\n## Known Gaps\nPending.\n\n## Colors\n- **Canvas**: #ffffff\n- **Ink**: #111827\n\n");
+        const c2DmCli = spawnSync(process.execPath, [fixCliPath, r2DmProt, "--apply", "--rule", "design-md-section-order", "--json"], { encoding: "utf8" });
+        assert.equal(c2DmCli.status, 1, `C2-12: protected Floor DESIGN.md must exit 1: ${c2DmCli.stdout}\n${c2DmCli.stderr}`);
+        const c2DmDoc = JSON.parse(c2DmCli.stdout);
+        assert.equal(c2DmDoc.beforeFloor, 1, "C2-12: beforeFloor must include promoted Floor DESIGN.md finding");
+        assert.equal(c2DmDoc.afterFloor, 1, "C2-12: afterFloor must include remaining protected Floor DESIGN.md finding");
+        assert.equal(c2DmDoc.protectedSkipped.length, 1);
+
+        const r2DmUnprot = join(scratch, "r2-dm-unprot-floor");
+        mkdirSync(r2DmUnprot, { recursive: true });
+        writeFileSync(join(r2DmUnprot, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/design-md-section-order": "error" } }));
+        writeFileSync(join(r2DmUnprot, "DESIGN.md"), "# Spec\n\n## Known Gaps\nPending.\n\n## Colors\n- **Canvas**: #ffffff\n- **Ink**: #111827\n\n");
+        const c2DmOkCli = spawnSync(process.execPath, [fixCliPath, r2DmUnprot, "--apply", "--rule", "design-md-section-order", "--json"], { encoding: "utf8" });
+        assert.equal(c2DmOkCli.status, 0, `C2-12 clean control: fixed unprotected Floor DESIGN.md must exit 0: ${c2DmOkCli.stderr}`);
+        const c2DmOkDoc = JSON.parse(c2DmOkCli.stdout);
+        assert.equal(c2DmOkDoc.beforeFloor, 1);
+        assert.equal(c2DmOkDoc.afterFloor, 0);
+
+        // C2-26: parseArgs catch escapes ANSI/control sequences
+        const badFlagRun = spawnSync(process.execPath, [fixCliPath, `--bad\x1b[31mflag`], { encoding: "utf8" });
+        assert.equal(badFlagRun.status, 2);
+        assert.equal(badFlagRun.stderr.includes("\x1b"), false, "C2-26: fix-floor parseArgs error must escape ANSI");
+      }
+
+      // C-35 / #23-12 & C-37 / #23-14: escCtl on CLI error messages & --ds-css flag-like rejection
+      const escRuleRun = spawnSync(process.execPath, [fixCliPath, mixCli, "--rule", `bad\x1b[31mrule`], { encoding: "utf8" });
+      assert.equal(escRuleRun.status, 2);
+      assert.equal(escRuleRun.stderr.includes("\x1b"), false, "C-35: invalid --rule error must escape ANSI");
+      const fixDsCssFlag = spawnSync(process.execPath, [fixCliPath, mixCli, "--ds-css=--json"], { encoding: "utf8" });
+      assert.equal(fixDsCssFlag.status, 2, "C-37: --ds-css=--json must exit 2");
+      assert.match(fixDsCssFlag.stderr, /looks like a CLI flag/i);
+      const fixDsCssSpaceFlag = spawnSync(process.execPath, [fixCliPath, mixCli, "--ds-css", "--json"], { encoding: "utf8" });
+      assert.equal(fixDsCssSpaceFlag.status, 2, "C-37: --ds-css --json must exit 2");
+
+      // C3-04: scanTarget-only Floor-promoted findings (e.g. dsaf/named-color at "error") count in beforeFloor, filesWithFloor, afterFloor, and --apply exit status
+      {
+        const c304NoTok = join(scratch, "c3-04-named-floor-notok");
+        mkdirSync(join(c304NoTok, ".git"), { recursive: true });
+        const c304Cfg = { rules: { "dsaf/named-color": "error" } };
+        writeFileSync(join(c304NoTok, "dsaf.config.json"), JSON.stringify(c304Cfg));
+        writeFileSync(join(c304NoTok, "a.css"), ".a { color: red; }\n");
+        const c304PlanNoTok = planFloorFixes(c304NoTok, { dsCss: false, config: c304Cfg });
+        assert.equal(c304PlanNoTok.beforeFloor, 1, "C3-04: beforeFloor must include Floor-promoted dsaf/named-color without tokens");
+        assert.equal(c304PlanNoTok.filesWithFloor, 1, "C3-04: filesWithFloor must include file with Floor-promoted dsaf/named-color");
+        assert.equal(c304PlanNoTok.filesPlanned, 0);
+        const c304CliNoTok = spawnSync(process.execPath, [fixCliPath, c304NoTok, "--apply", "--json"], { encoding: "utf8" });
+        assert.equal(c304CliNoTok.status, 1, `C3-04: --apply must exit 1 when Floor-promoted dsaf/named-color remains: ${c304CliNoTok.stdout}`);
+        const c304CliNoTokDoc = JSON.parse(c304CliNoTok.stdout);
+        assert.equal(c304CliNoTokDoc.beforeFloor, 1);
+        assert.equal(c304CliNoTokDoc.afterFloor, 1, "C3-04: afterFloor must include remaining Floor-promoted dsaf/named-color");
+
+        const c304Tok = join(scratch, "c3-04-named-floor-tok");
+        mkdirSync(join(c304Tok, ".git"), { recursive: true });
+        writeFileSync(join(c304Tok, "dsaf.config.json"), JSON.stringify(c304Cfg));
+        writeFileSync(join(c304Tok, "tokens.css"), ":root { --danger: #ff0000; }\n");
+        writeFileSync(join(c304Tok, "a.css"), ".a { color: red; }\n");
+        const c304PlanTok = planFloorFixes(c304Tok, { dsCss: false, config: c304Cfg });
+        assert.equal(c304PlanTok.beforeFloor, 1, "C3-04: beforeFloor must include Floor-promoted dsaf/named-color when fixable");
+        assert.equal(c304PlanTok.filesWithFloor, 1);
+        assert.equal(c304PlanTok.filesPlanned, 1);
+        const c304CliTok = spawnSync(process.execPath, [fixCliPath, c304Tok, "--apply", "--json"], { encoding: "utf8" });
+        assert.equal(c304CliTok.status, 0, `C3-04 clean control: fixed Floor-promoted dsaf/named-color exits 0: ${c304CliTok.stdout}\n${c304CliTok.stderr}`);
+        const c304CliTokDoc = JSON.parse(c304CliTok.stdout);
+        assert.equal(c304CliTokDoc.beforeFloor, 1);
+        assert.equal(c304CliTokDoc.afterFloor, 0);
+        assert.match(readFileSync(join(c304Tok, "a.css"), "utf8"), /var\(--danger\)/);
+
+        const c304Dedup = join(scratch, "c3-04-named-floor-dedup");
+        mkdirSync(join(c304Dedup, ".git"), { recursive: true });
+        const c304DedupCfg = { rules: { "dsaf/named-color": "error", "dsaf/hardcoded-color": "error" } };
+        writeFileSync(join(c304Dedup, "dsaf.config.json"), JSON.stringify(c304DedupCfg));
+        writeFileSync(join(c304Dedup, "tokens.css"), ":root { --danger: #ff0000; }\n");
+        writeFileSync(join(c304Dedup, "a.css"), ".a { color: red; border-color: #123456; }\n");
+        const c304DedupPlan = planFloorFixes(c304Dedup, { dsCss: false, config: c304DedupCfg });
+        assert.equal(c304DedupPlan.beforeFloor, 2, "C3-04 dedup: checkTarget + scanTarget hardcoded-color must not double-count");
+        assert.equal(c304DedupPlan.filesWithFloor, 1);
+        const c304DedupApplied = applyFloorFixes(c304Dedup, { dryRun: false, dsCss: false, config: c304DedupCfg });
+        assert.equal(c304DedupApplied.beforeFloor, 2);
+        assert.equal(c304DedupApplied.afterFloor, 1, "C3-04 dedup: only unfixed #123456 remains after fixing red");
+      }
+
+      // C3-05: column-matched Tailwind dsaf/no-outline-none-naked does not mutate already-safe same-line siblings
+      {
+        const c305Dir = join(scratch, "c3-05-same-line-tw-outline");
+        mkdirSync(join(c305Dir, ".git"), { recursive: true });
+        writeFileSync(join(c305Dir, "styles.css"), ".custom-ring { @apply focus-visible:ring-2; }\n");
+        writeFileSync(
+          join(c305Dir, "App.tsx"),
+          [
+            'export const Row1 = () => <><button type="button" className="outline-none">bad</button><a href="/x" className="outline-none custom-ring">ok</a></>;',
+            'export const Row2 = () => <><div className="focus-within:ring-2"><button type="button" className="outline-none">ok</button></div><button type="button" className="outline-none">bad2</button></>;',
+            'export const Row3 = () => <><button type="button" className="group outline-none"><span className="group-focus-visible:ring-2">ok</span></button><button type="button" className="outline-none">bad3</button></>;',
+            'export const Row4 = () => <><div><input type="checkbox" aria-label="agree" className="peer outline-none" /><span className="peer-focus-visible:ring-2">ok</span></div><button type="button" className="outline-none">bad4</button></>;',
+            'export const Row5 = () => <><button type="button" className="outline-none">both1</button><button type="button" className="outline-none">both2</button></>;',
+            "",
+          ].join("\n")
+        );
+        const c305Plan = planFloorFixes(c305Dir, { dsCss: false });
+        assert.equal(c305Plan.beforeFloor, 6, `C3-05: expected 6 Floor findings across 5 rows, got ${c305Plan.beforeFloor}`);
+        assert.equal(c305Plan.patchesPlanned, 6, `C3-05: expected 6 patches (skipping 4 safe siblings), got ${c305Plan.patchesPlanned}`);
+        const c305Applied = applyFloorFixes(c305Dir, { dryRun: false, dsCss: false });
+        assert.equal(c305Applied.afterFloor, 0);
+        const appAfter = readFileSync(join(c305Dir, "App.tsx"), "utf8").split("\n");
+        assert.equal(
+          appAfter[0],
+          'export const Row1 = () => <><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad</button><a href="/x" className="outline-none custom-ring">ok</a></>;',
+          "C3-05: companion-covered <a> on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[1],
+          'export const Row2 = () => <><div className="focus-within:ring-2"><button type="button" className="outline-none">ok</button></div><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad2</button></>;',
+          "C3-05: focus-within-covered button on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[2],
+          'export const Row3 = () => <><button type="button" className="group outline-none"><span className="group-focus-visible:ring-2">ok</span></button><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad3</button></>;',
+          "C3-05: group-focus-visible-covered button on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[3],
+          'export const Row4 = () => <><div><input type="checkbox" aria-label="agree" className="peer outline-none" /><span className="peer-focus-visible:ring-2">ok</span></div><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad4</button></>;',
+          "C3-05: peer-focus-visible-covered input on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[4],
+          'export const Row5 = () => <><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">both1</button><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">both2</button></>;',
+          "C3-05 clean control: two naked buttons on same line are both fixed"
+        );
+      }
+
+      // C4-05: UTF-8 BOM-prefixed .dsaf/rules.json parses cleanly in findRulesContexts
+      {
+        const c405Dir = join(scratch, "c4-05-bom-rules");
+        mkdirSync(join(c405Dir, ".git"), { recursive: true });
+        mkdirSync(join(c405Dir, ".dsaf"), { recursive: true });
+        writeFileSync(join(c405Dir, ".dsaf/rules.json"), `\uFEFF${JSON.stringify({ protectedFiles: ["protected.css"] })}`);
+        writeFileSync(join(c405Dir, "protected.css"), ".p { width: 100vw; }\n");
+        writeFileSync(join(c405Dir, "app.css"), ".a { width: 100vw; }\n");
+        const c405Plan = planFloorFixes(c405Dir, { dsCss: false });
+        assert.equal(c405Plan.protectedSkipped.length, 1, "C4-05: BOM .dsaf/rules.json must protect protected.css");
+        assert.equal(c405Plan.filesPlanned, 1, "C4-05: BOM .dsaf/rules.json must allow planning app.css");
+        const c405Applied = applyFloorFixes(c405Dir, { dryRun: false, dsCss: false });
+        assert.equal(c405Applied.filesModified, 1);
+        assert.equal(readFileSync(join(c405Dir, "protected.css"), "utf8"), ".p { width: 100vw; }\n");
+        writeFileSync(join(c405Dir, ".dsaf/rules.json"), "\uFEFF{broken");
+        assert.throws(() => planFloorFixes(c405Dir, { dsCss: false }), /Invalid JSON/, "C4-05 control: malformed BOM rules.json must still error");
+      }
+
+      // C5-03: fix-floor CLI merges ancestor/local customRules into loadWaivers under sub-package targeting and --config
+      {
+        const fixCli = fileURLToPath(FIX_MODULE_URL);
+        const c503Mono = join(scratch, "c503-mono");
+        const c503Sub = join(c503Mono, "packages/web");
+        mkdirSync(join(c503Mono, ".git"), { recursive: true });
+        mkdirSync(join(c503Mono, ".dsaf"), { recursive: true });
+        mkdirSync(c503Sub, { recursive: true });
+        writeFileSync(
+          join(c503Mono, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(c503Sub, "dsaf.config.json"), JSON.stringify({ ignores: ["x.css"] }));
+        writeFileSync(join(c503Mono, "alt.config.json"), JSON.stringify({ ignores: ["x.css"] }));
+        writeFileSync(
+          join(c503Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["packages/web/**"], owner: "ui", reason: "Legacy margin-left waiver in web package" }] })
+        );
+        writeFileSync(join(c503Sub, "app.css"), ".a { margin-left: 4px; }\n");
+
+        const subCli = spawnSync(process.execPath, [fixCli, c503Sub, "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(subCli.status, 0, `C5-03: sub-package target must inherit root customRules for waivers: ${subCli.stderr}`);
+        const cfgCli = spawnSync(process.execPath, [fixCli, c503Mono, "--config", join(c503Mono, "alt.config.json"), "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(cfgCli.status, 0, `C5-03: --config without customRules must inherit local/root customRules for waivers: ${cfgCli.stderr}`);
+
+        const c503NoGit = join(scratch, "c503-nogit");
+        mkdirSync(join(c503NoGit, ".dsaf"), { recursive: true });
+        writeFileSync(
+          join(c503NoGit, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(c503NoGit, "alt.config.json"), JSON.stringify({ ignores: ["x.css"] }));
+        writeFileSync(
+          join(c503NoGit, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["app.css"], owner: "ui", reason: "Non-git local config custom rule waiver" }] })
+        );
+        writeFileSync(join(c503NoGit, "app.css"), ".a { margin-left: 4px; }\n");
+        const noGitCfgCli = spawnSync(process.execPath, [fixCli, c503NoGit, "--config", join(c503NoGit, "alt.config.json"), "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(noGitCfgCli.status, 0, `C5-03: non-git --config must merge local dsaf.config.json customRules: ${noGitCfgCli.stderr}`);
+
+        writeFileSync(
+          join(c503Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/unknown-c503", files: ["packages/web/**"], owner: "ui", reason: "Unknown custom rule control" }] })
+        );
+        const badWaiverCli = spawnSync(process.execPath, [fixCli, c503Sub, "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(badWaiverCli.status, 2, "C5-03 control: unknown rule id in waivers.json still exits 2");
+      }
+
+      // C5-04: evaluateDesignMdOrderState canonicalizes dmCfgDir and dmAbs before matching config.ignores
+      {
+        const fixCli = fileURLToPath(FIX_MODULE_URL);
+        const c504Real = join(scratch, "c504-real");
+        const c504Sym = join(scratch, "c504-sym");
+        mkdirSync(c504Real, { recursive: true });
+        const outOfOrderDm = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+        writeFileSync(join(c504Real, "DESIGN.md"), outOfOrderDm);
+        writeFileSync(join(c504Real, "dsaf.config.json"), JSON.stringify({ ignores: ["DESIGN.md"] }));
+        let c504SymOk = true;
+        try {
+          symlinkSync(c504Real, c504Sym, dirSymType);
+        } catch (err) {
+          if (isWinSymPerm(err)) c504SymOk = false;
+          else throw err;
+        }
+        if (c504SymOk) {
+          const c504RealCanon = realpathSync(c504Real);
+          const ignRun = spawnSync(
+            process.execPath,
+            [fixCli, c504Sym, "--config", join(c504RealCanon, "dsaf.config.json"), "--rule", "design-md-section-order", "--dry-run", "--json"],
+            { encoding: "utf8" }
+          );
+          assert.equal(ignRun.status, 0, ignRun.stderr);
+          assert.equal(JSON.parse(ignRun.stdout).filesPlanned, 0, "C5-04: ignores:['DESIGN.md'] must apply across symlinked root and canonical config");
+
+          writeFileSync(join(c504Real, "dsaf.config.json"), JSON.stringify({ ignores: ["OTHER.md"] }));
+          const ctlRun = spawnSync(
+            process.execPath,
+            [fixCli, c504Sym, "--config", join(c504RealCanon, "dsaf.config.json"), "--rule", "design-md-section-order", "--dry-run", "--json"],
+            { encoding: "utf8" }
+          );
+          assert.equal(ctlRun.status, 0, ctlRun.stderr);
+          assert.equal(JSON.parse(ctlRun.stdout).filesPlanned, 1, "C5-04 clean control: non-matching ignores still plans DESIGN.md");
+        }
+      }
+
+      // C5-16: applyFloorFixes preserves leading UTF-8 BOM on rewritten DESIGN.md
+      {
+        const c516Dir = join(scratch, "c516-dm-bom");
+        mkdirSync(c516Dir, { recursive: true });
+        const dmContent = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+        const dmPath = join(c516Dir, "DESIGN.md");
+        writeFileSync(dmPath, `\uFEFF${dmContent}`, "utf8");
+        const c516Applied = applyFloorFixes(c516Dir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(c516Applied.filesModified, 1);
+        assert.equal(c516Applied.afterFloor, 0);
+        const afterBom = readFileSync(dmPath, "utf8");
+        assert.equal(afterBom.startsWith("\uFEFF"), true, "C5-16: rewritten BOM DESIGN.md must preserve leading \\uFEFF");
+        assert.ok(afterBom.indexOf("## Colors") < afterBom.indexOf("## Known Gaps"));
+
+        const c516NoBomDir = join(scratch, "c516-dm-nobom");
+        mkdirSync(c516NoBomDir, { recursive: true });
+        const dmNoBomPath = join(c516NoBomDir, "DESIGN.md");
+        writeFileSync(dmNoBomPath, dmContent, "utf8");
+        applyFloorFixes(c516NoBomDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(readFileSync(dmNoBomPath, "utf8").startsWith("\uFEFF"), false, "C5-16 clean control: non-BOM DESIGN.md remains without \\uFEFF");
+      }
+
+      // C6-01: UTF-16LE/BE, non-UTF-8, and binary DESIGN.md must never be overwritten with mojibake
+      {
+        const dmBadOrder = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+
+        const dmLeDir = join(scratch, "c601-dm-u16le");
+        mkdirSync(dmLeDir, { recursive: true });
+        const dmLePath = join(dmLeDir, "DESIGN.md");
+        const dmLeRaw = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dmBadOrder, "utf16le")]);
+        writeFileSync(dmLePath, dmLeRaw);
+        const dmLeRes = applyFloorFixes(dmLeDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmLeRes.filesModified, 0, "C6-01: UTF-16LE DESIGN.md must not be rewritten");
+        assert.equal(dmLeRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /UTF-16/i.test(m.reason)), true, "C6-01: UTF-16LE DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmLePath), dmLeRaw), 0, "C6-01: UTF-16LE DESIGN.md bytes must stay identical");
+
+        const dmBeDir = join(scratch, "c601-dm-u16be");
+        mkdirSync(dmBeDir, { recursive: true });
+        const dmBePath = join(dmBeDir, "DESIGN.md");
+        const dmBeRaw = Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(dmBadOrder, "utf16le").swap16()]);
+        writeFileSync(dmBePath, dmBeRaw);
+        const dmBeRes = applyFloorFixes(dmBeDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmBeRes.filesModified, 0, "C6-01: UTF-16BE DESIGN.md must not be rewritten");
+        assert.equal(dmBeRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /UTF-16/i.test(m.reason)), true, "C6-01: UTF-16BE DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmBePath), dmBeRaw), 0, "C6-01: UTF-16BE DESIGN.md bytes must stay identical");
+
+        const dmLatDir = join(scratch, "c601-dm-nonutf8");
+        mkdirSync(dmLatDir, { recursive: true });
+        const dmLatPath = join(dmLatDir, "DESIGN.md");
+        const dmLatRaw = Buffer.concat([Buffer.from("# Spec ", "utf8"), Buffer.from([0xe9]), Buffer.from(`\n${dmBadOrder}`, "utf8")]);
+        writeFileSync(dmLatPath, dmLatRaw);
+        const dmLatRes = applyFloorFixes(dmLatDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmLatRes.filesModified, 0, "C6-01: non-UTF-8 DESIGN.md must not be rewritten");
+        assert.equal(dmLatRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /non-UTF-8/i.test(m.reason)), true, "C6-01: non-UTF-8 DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmLatPath), dmLatRaw), 0, "C6-01: non-UTF-8 DESIGN.md bytes must stay identical");
+
+        const dmBinDir = join(scratch, "c601-dm-binary");
+        mkdirSync(dmBinDir, { recursive: true });
+        const dmBinPath = join(dmBinDir, "DESIGN.md");
+        const dmBinRaw = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+        writeFileSync(dmBinPath, dmBinRaw);
+        const dmBinRes = applyFloorFixes(dmBinDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmBinRes.filesModified, 0, "C6-01: binary DESIGN.md must not be rewritten");
+        assert.equal(dmBinRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /binary/i.test(m.reason)), true, "C6-01: binary DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmBinPath), dmBinRaw), 0, "C6-01: binary DESIGN.md bytes must stay identical");
+
+        const dmCleanDir = join(scratch, "c601-dm-utf8-control");
+        mkdirSync(dmCleanDir, { recursive: true });
+        writeFileSync(join(dmCleanDir, "DESIGN.md"), dmBadOrder, "utf8");
+        const dmCleanRes = applyFloorFixes(dmCleanDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmCleanRes.filesModified, 1, "C6-01 clean control: UTF-8 DESIGN.md still fixes");
+        assert.equal(dmCleanRes.afterFloor, 0);
+      }
+
+      // C7-06, C7-13, L3: programmatic config/waivers auto-loading (respecting explicit null), 5MB DESIGN.md cap,
+      // binary/unreadable DESIGN.md suppression under warn/off, and case-safe isWithinRootDir
+      {
+        const dmBadOrder7 = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+
+        // C7-06 (config auto-load + explicit config: null)
+        const c706CfgDir = join(scratch, "c706-auto-cfg");
+        mkdirSync(c706CfgDir, { recursive: true });
+        writeFileSync(join(c706CfgDir, "DESIGN.md"), dmBadOrder7, "utf8");
+        writeFileSync(
+          join(c706CfgDir, "dsaf.config.json"),
+          JSON.stringify({ rules: { "dsaf/design-md-section-order": "warn" } })
+        );
+        const autoWarnPlan = planFloorFixes(c706CfgDir, { dsCss: false });
+        assert.equal(autoWarnPlan.filesPlanned, 0, "C7-06: programmatic planFloorFixes must auto-load dsaf.config.json warn demotion");
+        const autoWarnApply = applyFloorFixes(c706CfgDir, { dryRun: false, dsCss: false });
+        assert.equal(autoWarnApply.filesModified, 0, "C7-06: programmatic applyFloorFixes must respect auto-loaded dsaf.config.json");
+        const explicitNullCfgPlan = planFloorFixes(c706CfgDir, { dsCss: false, config: null });
+        assert.equal(explicitNullCfgPlan.filesPlanned, 1, "C7-06 control: explicit config: null must skip auto-loading dsaf.config.json");
+
+        writeFileSync(
+          join(c706CfgDir, "dsaf.config.json"),
+          JSON.stringify({ rules: { "dsaf/design-md-section-order": "off" } })
+        );
+        assert.equal(planFloorFixes(c706CfgDir, { dsCss: false }).filesPlanned, 0, "C7-06: auto-loaded off rule skips DESIGN.md");
+
+        // C7-06 (waivers auto-load with collectWaiverCustomRules + explicit waivers: null)
+        const c706WDir = join(scratch, "c706-auto-waivers");
+        mkdirSync(join(c706WDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(c706WDir, "DESIGN.md"), dmBadOrder7, "utf8");
+        writeFileSync(
+          join(c706WDir, "dsaf.config.json"),
+          JSON.stringify({
+            customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }],
+          })
+        );
+        writeFileSync(
+          join(c706WDir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/design-md-section-order",
+                files: ["DESIGN.md"],
+                owner: "docs-team",
+                reason: "Intentional narrative section order for C7-06 programmatic auto-load test",
+              },
+              {
+                rule: "custom/no-ml",
+                files: ["src/a.css"],
+                owner: "ui-team",
+                reason: "Legacy custom rule waiver validated via collectWaiverCustomRules",
+              },
+            ],
+          })
+        );
+        writeFileSync(join(c706WDir, "src.css"), ".ok { color: inherit; }\n");
+        const autoWaivedPlan = planFloorFixes(c706WDir, { dsCss: false });
+        assert.equal(autoWaivedPlan.filesPlanned, 0, "C7-06: programmatic planFloorFixes must auto-load waivers & collectWaiverCustomRules");
+        const autoWaivedApply = applyFloorFixes(c706WDir, { dryRun: false, dsCss: false });
+        assert.equal(autoWaivedApply.filesModified, 0, "C7-06: programmatic applyFloorFixes must respect auto-loaded waivers");
+        const explicitNullWaiverPlan = planFloorFixes(c706WDir, { dsCss: false, waivers: null });
+        assert.equal(explicitNullWaiverPlan.filesPlanned, 1, "C7-06 control: explicit waivers: null must skip auto-loading waivers");
+
+        // C7-13: >5 MB DESIGN.md reports oversized (manualSkipped) instead of silent catch {}
+        const c713HugeDir = join(scratch, "c713-huge-dm");
+        mkdirSync(c713HugeDir, { recursive: true });
+        writeFileSync(join(c713HugeDir, "DESIGN.md"), `# Huge\n${"x".repeat(5_100_000)}\n`, "utf8");
+        const c713HugePlan = planFloorFixes(c713HugeDir, { dsCss: false });
+        assert.equal(c713HugePlan.filesPlanned, 0);
+        assert.equal(
+          c713HugePlan.manualSkipped.some((m) => m.file === "DESIGN.md" && m.ruleId === "size" && /5000000/.test(m.reason)),
+          true,
+          `C7-13: >5 MB DESIGN.md must report oversized manualSkipped with 5000000 cap, got ${JSON.stringify(c713HugePlan.manualSkipped)}`
+        );
+
+        // C7-13: suppress manualSkipped for binary/unreadable DESIGN.md when dsaf/design-md-section-order is "warn" or "off"
+        const c713BinDir = join(scratch, "c713-bin-dm");
+        mkdirSync(c713BinDir, { recursive: true });
+        writeFileSync(join(c713BinDir, "DESIGN.md"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        const binWarnPlan = planFloorFixes(c713BinDir, {
+          dsCss: false,
+          config: { rules: { "dsaf/design-md-section-order": "warn" } },
+        });
+        assert.equal(binWarnPlan.manualSkipped.length, 0, "C7-13: binary DESIGN.md under warn rule must suppress manualSkipped");
+        const binOffPlan = planFloorFixes(c713BinDir, {
+          dsCss: false,
+          config: { rules: { "dsaf/design-md-section-order": "off" } },
+        });
+        assert.equal(binOffPlan.manualSkipped.length, 0, "C7-13: binary DESIGN.md under off rule must suppress manualSkipped");
+        const binDefaultPlan = planFloorFixes(c713BinDir, { dsCss: false });
+        assert.equal(
+          binDefaultPlan.manualSkipped.some((m) => m.file === "DESIGN.md" && /binary/i.test(m.reason)),
+          true,
+          "C7-13 clean control: binary DESIGN.md with active rule still reports manualSkipped"
+        );
+
+        // C8-11: lowercase design.md preserves exact directory entry casing in report and .dsaf.bak on macOS/Windows & Linux
+        {
+          const c811Dir = join(scratch, "c811-lower-dm");
+          mkdirSync(c811Dir, { recursive: true });
+          const c811BadOrder = [
+            "# Spec",
+            "",
+            "## Known Gaps",
+            "Pending dark tokens.",
+            "",
+            "## Colors",
+            "- **Canvas**: #ffffff",
+            "- **Ink**: #111827",
+            "",
+          ].join("\n");
+          writeFileSync(join(c811Dir, "design.md"), c811BadOrder, "utf8");
+          const c811Plan = planFloorFixes(c811Dir, { dsCss: false });
+          assert.equal(c811Plan.filesPlanned, 1);
+          assert.equal(c811Plan.files[0].rel, "design.md", "C8-11: lowercase design.md must report rel === 'design.md'");
+          const c811Apply = applyFloorFixes(c811Dir, { dryRun: false, backup: true, dsCss: false });
+          assert.equal(c811Apply.filesModified, 1);
+          assert.equal(c811Apply.files[0].file, "design.md", "C8-11: modified file must preserve lowercase 'design.md'");
+          assert.equal(c811Apply.backups[0].endsWith("design.md.dsaf.bak"), true, `C8-11: backup path must end with design.md.dsaf.bak, got ${c811Apply.backups[0]}`);
+          const c811Entries = readdirSync(c811Dir);
+          assert.equal(c811Entries.includes("design.md.dsaf.bak"), true, `C8-11: backup must preserve lowercase design.md.dsaf.bak, got ${JSON.stringify(c811Entries)}`);
+          assert.equal(c811Entries.includes("DESIGN.md.dsaf.bak"), false, "C8-11: backup must not uppercase to DESIGN.md.dsaf.bak");
+        }
+
+        // L3: isWithinRootDir folds case on darwin/win32 when falling back to resolve()
+        const l3RootRaw = join(scratch, "L3CaseRoot");
+        mkdirSync(l3RootRaw, { recursive: true });
+        const l3Root = realpathSync(l3RootRaw);
+        const l3MissingChild = join(l3Root.toLowerCase(), "missing-sub", "file.css");
+        const l3GhostRoot = join(scratch, "L3GhostRoot");
+        const l3GhostChild = join(l3GhostRoot.toLowerCase(), "missing-sub", "file.css");
+        const expectedCaseContain = process.platform === "darwin" || process.platform === "win32";
+        assert.equal(
+          isWithinRootDir(l3Root, l3MissingChild),
+          expectedCaseContain,
+          "L3: isWithinRootDir must fold case on darwin/win32 resolve fallback for canonical root"
+        );
+        assert.equal(
+          isWithinRootDir(l3GhostRoot, l3GhostChild),
+          expectedCaseContain,
+          "L3: isWithinRootDir must fold case on darwin/win32 when both paths fall back to resolve()"
+        );
+        const l3SymRoot = join(scratch, "L3SymRoot");
+        if (trySymlink(l3Root, l3SymRoot, "dir")) {
+          assert.equal(
+            isWithinRootDir(l3Root, join(l3SymRoot, "missing-sub", "file.css")),
+            true,
+            "S8-05: isWithinRootDir must resolve missing child under symlinked/junctioned root"
+          );
+          assert.equal(
+            isWithinRootDir(l3SymRoot, join(l3Root, "missing-sub", "file.css")),
+            true,
+            "S8-05: isWithinRootDir must accept canonical child against symlinked/junctioned root"
+          );
+          assert.equal(
+            isWithinRootDir(l3SymRoot, join(scratch, "L3OutsideMissing", "file.css")),
+            false,
+            "S8-05 control: missing child outside symlinked root remains rejected"
+          );
+        }
+        const l3RelSymRoot = join(scratch, "L3RelSymRoot");
+        if (trySymlink("L3CaseRoot", l3RelSymRoot, "dir")) {
+          assert.equal(
+            isWithinRootDir(l3Root, join(l3RelSymRoot, "missing-sub", "file.css")),
+            true,
+            "S8-05/C8-09: relative dir link/junction resolves missing child cleanly"
+          );
+        }
+        assert.equal(isWithinRootDir(l3Root, join(l3Root, "..", "outside.css")), false, "L3 control: parent escape still rejected");
+      }
+
+      // C9-13: UTF-16LE/BE BOM .dsaf/rules.json works in planFloorFixes identically to checkTarget; binary rejects
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        for (const [label, encFn] of [["utf16le", toLe], ["utf16be", toBe]]) {
+          const c913Dir = join(scratch, `c9-13-${label}`);
+          mkdirSync(join(c913Dir, ".git"), { recursive: true });
+          mkdirSync(join(c913Dir, ".dsaf"), { recursive: true });
+          writeFileSync(
+            join(c913Dir, ".dsaf/rules.json"),
+            encFn(JSON.stringify({ rtl: true, protectedFiles: ["protected.css"] }))
+          );
+          writeFileSync(join(c913Dir, "protected.css"), ".p { width: 100vw; }\n", "utf8");
+          writeFileSync(join(c913Dir, "app.css"), ".a { width: 100vw; margin-left: 4px; }\n", "utf8");
+          const checkRes = checkTarget(c913Dir, { tier: "all" });
+          assert.equal(
+            checkRes.active.some((f) => f.ruleId === "dsaf/no-physical-properties"),
+            true,
+            `C9-13 (${label}): checkTarget reads rtl:true from BOM rules.json`
+          );
+          const c913Plan = planFloorFixes(c913Dir, { dsCss: false });
+          assert.equal(c913Plan.protectedSkipped.length, 1, `C9-13 (${label}): planFloorFixes must protect protected.css`);
+          assert.equal(c913Plan.filesPlanned, 1, `C9-13 (${label}): planFloorFixes must plan app.css`);
+          const c913Applied = applyFloorFixes(c913Dir, { dryRun: false, dsCss: false });
+          assert.equal(c913Applied.filesModified, 1);
+          assert.equal(readFileSync(join(c913Dir, "protected.css"), "utf8"), ".p { width: 100vw; }\n");
+        }
+        const c913BinDir = join(scratch, "c9-13-binary");
+        mkdirSync(join(c913BinDir, ".git"), { recursive: true });
+        mkdirSync(join(c913BinDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(c913BinDir, ".dsaf/rules.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        writeFileSync(join(c913BinDir, "app.css"), ".a { width: 100vw; }\n", "utf8");
+        assert.throws(
+          () => planFloorFixes(c913BinDir, { dsCss: false }),
+          /Invalid JSON[\s\S]*binary/i,
+          "C9-13 control: binary .dsaf/rules.json must throw invalid JSON/binary error"
+        );
+      }
+
+      // C9-16: explicit file target DESIGN.md when disk holds design.md on darwin/win32 uses real disk casing
+      {
+        const c916BadOrder = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+        const c916CleanDir = join(scratch, "c9-16-clean");
+        mkdirSync(c916CleanDir, { recursive: true });
+        writeFileSync(join(c916CleanDir, "design.md"), c916BadOrder, "utf8");
+        const c916CleanApply = applyFloorFixes(join(c916CleanDir, "design.md"), { dryRun: false, backup: true, dsCss: false });
+        assert.equal(c916CleanApply.files[0].file, "design.md", "C9-16 clean control: exact casing preserves design.md");
+        assert.equal(readdirSync(c916CleanDir).includes("design.md.dsaf.bak"), true);
+
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const c916Dir = join(scratch, "c9-16-case-target");
+          mkdirSync(c916Dir, { recursive: true });
+          writeFileSync(join(c916Dir, "design.md"), c916BadOrder, "utf8");
+          const explicitUpperTarget = join(c916Dir, "DESIGN.md");
+          const c916Plan = planFloorFixes(explicitUpperTarget, { dsCss: false });
+          assert.equal(c916Plan.filesPlanned, 1);
+          assert.equal(c916Plan.files[0].rel, "design.md", "C9-16: planFloorFixes must report real disk casing 'design.md'");
+          const c916Apply = applyFloorFixes(explicitUpperTarget, { dryRun: false, backup: true, dsCss: false });
+          assert.equal(c916Apply.filesModified, 1);
+          assert.equal(c916Apply.files[0].file, "design.md", "C9-16: applyFloorFixes must report real disk casing 'design.md'");
+          assert.equal(c916Apply.backups[0].endsWith("design.md.dsaf.bak"), true, `C9-16: backup must end with design.md.dsaf.bak, got ${c916Apply.backups[0]}`);
+          const c916Entries = readdirSync(c916Dir);
+          assert.equal(c916Entries.includes("design.md.dsaf.bak"), true, `C9-16: disk must contain design.md.dsaf.bak, got ${JSON.stringify(c916Entries)}`);
+          assert.equal(c916Entries.includes("DESIGN.md.dsaf.bak"), false, "C9-16: disk must not contain DESIGN.md.dsaf.bak");
+        }
+      }
+
+      // C9-17: hasSymlinkSegmentWithinRoot folds absRoot/absCand case on darwin/win32 while preserving segments
+      {
+        const c917Raw = join(scratch, "C917CaseRoot");
+        mkdirSync(join(c917Raw, "SubDir"), { recursive: true });
+        const c917Root = realpathSync(c917Raw);
+        const c917RealCss = join(c917Root, "SubDir", "Real.css");
+        writeFileSync(c917RealCss, ".a { width: 100vw; }\n", "utf8");
+        const c917Out = join(scratch, "c917-outside.css");
+        writeFileSync(c917Out, ".b { width: 100vw; }\n", "utf8");
+        const c917SymCss = join(c917Root, "SubDir", "SymFile.css");
+        if (trySymlink(c917Out, c917SymCss, "file")) {
+          const expectedSym = process.platform === "darwin" || process.platform === "win32";
+          assert.equal(
+            hasSymlinkSegmentWithinRoot(c917Root, join(c917Root.toLowerCase(), "SubDir", "SymFile.css")),
+            expectedSym,
+            "C9-17: hasSymlinkSegmentWithinRoot must fold case on darwin/win32 when root/candidate casing differs"
+          );
+          assert.equal(
+            hasSymlinkSegmentWithinRoot(c917Root.toLowerCase(), join(c917Root, "SubDir", "SymFile.css")),
+            expectedSym,
+            "C9-17: hasSymlinkSegmentWithinRoot must fold lowercased root vs actual candidate on darwin/win32"
+          );
+          assert.equal(
+            hasSymlinkSegmentWithinRoot(c917Root, join(c917Root.toLowerCase(), "SubDir", "Real.css")),
+            false,
+            "C9-17 clean control: case-mismatched regular file without symlink segments returns false"
+          );
+        }
+      }
+
+      // C10-14: single-file UI target BUTTON.CSS when disk holds button.css on darwin/win32 canonicalizes leaf casing
+      {
+        const c1014CleanDir = join(scratch, "c10-14-clean");
+        mkdirSync(c1014CleanDir, { recursive: true });
+        writeFileSync(join(c1014CleanDir, "button.css"), ".btn:focus { outline: none; }\n", "utf8");
+        const c1014CleanApply = applyFloorFixes(join(c1014CleanDir, "button.css"), { dryRun: false, backup: true, dsCss: false });
+        assert.equal(c1014CleanApply.filesModified, 1);
+        assert.equal(c1014CleanApply.afterFloor, 0);
+        assert.equal(c1014CleanApply.files[0].file, "button.css", "C10-14 clean control: exact casing preserves button.css");
+        assert.equal(c1014CleanApply.backups[0].endsWith("button.css.dsaf.bak"), true);
+        assert.equal(readdirSync(c1014CleanDir).includes("button.css.dsaf.bak"), true);
+
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const c1014Dir = join(scratch, "c10-14-case-css");
+          mkdirSync(c1014Dir, { recursive: true });
+          writeFileSync(join(c1014Dir, "button.css"), ".btn:focus { outline: none; }\n", "utf8");
+          const upperBtnTarget = join(c1014Dir, "BUTTON.CSS");
+          const c1014Plan = planFloorFixes(upperBtnTarget, { dsCss: false });
+          assert.equal(c1014Plan.filesPlanned, 1);
+          assert.equal(c1014Plan.files[0].rel, "button.css", "C10-14: planFloorFixes must report real disk casing 'button.css'");
+          const c1014Apply = applyFloorFixes(upperBtnTarget, { dryRun: false, backup: true, dsCss: false });
+          assert.equal(c1014Apply.filesModified, 1);
+          assert.equal(c1014Apply.afterFloor, 0);
+          assert.equal(c1014Apply.files[0].file, "button.css", "C10-14: applyFloorFixes must report real disk casing 'button.css'");
+          assert.equal(c1014Apply.backups[0].endsWith("button.css.dsaf.bak"), true, `C10-14: backup must end with button.css.dsaf.bak, got ${c1014Apply.backups[0]}`);
+          const c1014Entries = readdirSync(c1014Dir);
+          assert.equal(c1014Entries.includes("button.css.dsaf.bak"), true, `C10-14: disk must contain button.css.dsaf.bak, got ${JSON.stringify(c1014Entries)}`);
+          assert.equal(c1014Entries.includes("BUTTON.CSS.dsaf.bak"), false, "C10-14: disk must not contain BUTTON.CSS.dsaf.bak");
+
+          writeFileSync(join(c1014Dir, "card.css"), ".card { outline: none !important; }\n", "utf8");
+          const c1014SkipPlan = planFloorFixes(join(c1014Dir, "CARD.CSS"), { dsCss: false });
+          assert.equal(c1014SkipPlan.manualSkipped[0]?.file, "card.css", "C10-14: manualSkipped must also preserve real disk casing 'card.css'");
+        }
+      }
+
+      // C12-03: O(B) precomputed persistentOverrideSet & selector-indexed getSynthOverrideChecker gating in buildFocusReplacementEdits
+      {
+        const c1203Dir = join(scratch, "c12-03-perf");
+        mkdirSync(c1203Dir, { recursive: true });
+        const mkFocusBlocks = (n) =>
+          Array.from({ length: n }, (_, i) => `.c1203-b${i}:focus { color: red; outline: none; }`).join("\n") + "\n";
+        const c1203Suffix =
+          ".c1203-safe:focus-visible { outline: none; box-shadow: 0 0 0 2px blue; }\n" +
+          ".c1203-unfix:focus-visible { @apply outline-none ring-0; }\n";
+
+        // Warm up JIT on the full code path before timing t100/t400 so cold startup does not skew t100.
+        const fWarm = join(c1203Dir, "warm10.css");
+        writeFileSync(fWarm, mkFocusBlocks(10) + c1203Suffix);
+        planFloorFixes(fWarm, { dsCss: false });
+
+        const f100 = join(c1203Dir, "b100.css");
+        writeFileSync(f100, mkFocusBlocks(100) + c1203Suffix);
+        const t100_0 = performance.now();
+        const r100 = planFloorFixes(f100, { dsCss: false });
+        const t100 = performance.now() - t100_0;
+        assert.equal(r100.patchesPlanned, 100, "C12-03: all 100 fixable blocks must be planned alongside unrelated safe/unfixable blocks");
+        assert.equal(r100.manualSkipped.length, 1, "C12-03: only the unrelated unfixable @apply block is skipped in 100-block fixture");
+
+        const f400 = join(c1203Dir, "b400.css");
+        writeFileSync(f400, mkFocusBlocks(400) + c1203Suffix);
+        const t400_0 = performance.now();
+        const r400 = planFloorFixes(f400, { dsCss: false });
+        const t400 = performance.now() - t400_0;
+        assert.equal(r400.patchesPlanned, 400, "C12-03: all 400 fixable blocks must be planned alongside unrelated safe/unfixable blocks");
+        assert.equal(r400.manualSkipped.length, 1, "C12-03: only the unrelated unfixable @apply block is skipped");
+        assert.ok(t400 < 10000, `C12-03: 400-block focus remediation must finish in <10000ms, got ${t400.toFixed(1)}ms`);
+        assert.ok(
+          t400 < 25 * Math.max(t100, 15),
+          `C12-03 scaling: 400 blocks (${t400.toFixed(1)}ms) vs 100 blocks (${t100.toFixed(1)}ms) must not blow up cubically`
+        );
+
+        // Regression & clean controls: universal *, :is(...) wrapper, broader shared-atom base, and unfixedAtApplyBlocks still block via getSynthOverrideChecker
+        for (const [name, css] of [
+          ["univ-imp", ".btn:focus { color: red; outline: none; }\n*:focus-visible { @apply !outline-none !ring-0; }\n"],
+          ["is-wrapper", ".btn:focus { color: red; outline: none; }\n:is(.btn, .x):focus-visible { @apply outline-none ring-0; }\n"],
+          ["shared-atom", ".btn.primary:focus { color: red; outline: none; }\n.btn:focus-visible { @apply !outline-none !ring-0; }\n"],
+          ["unfixed-apply", ".btn:focus { color: red; outline: none; }\n.btn:focus-visible { @apply outline-none ring-0; }\n"],
+        ]) {
+          const fp = join(c1203Dir, `${name}.css`);
+          writeFileSync(fp, css);
+          const plan = planFloorFixes(fp, { dsCss: false });
+          assert.equal(plan.patchesPlanned, 0, `C12-03 (${name}): overriding unfixable rule must block fallback insertion`);
+          assert.ok(
+            plan.manualSkipped.some((s) => /overridden by later unfixable focus outline reset/.test(s.reason)),
+            `C12-03 (${name}): must report overridden by later unfixable focus outline reset, got ${JSON.stringify(plan.manualSkipped)}`
+          );
+        }
+
+        const c1203MultiHtml = join(c1203Dir, "multi-slice.html");
+        writeFileSync(
+          c1203MultiHtml,
+          "<style>\n.btn:focus { color: red; outline: none; }\n</style>\n<style>\n.btn:focus-visible { @apply outline-none ring-0; }\n</style>\n"
+        );
+        const c1203MultiPlan = planFloorFixes(c1203MultiHtml, { dsCss: false });
+        assert.equal(c1203MultiPlan.patchesPlanned, 0, "C12-03: multi-slice unfixable @apply override must still block earlier slice");
+        assert.ok(
+          c1203MultiPlan.manualSkipped.some((s) => /overridden by later unfixable focus outline reset/.test(s.reason)),
+          "C12-03: multi-slice must report overridden by later unfixable focus outline reset"
+        );
+
+        const c1203CleanCtrl = join(c1203Dir, "unrelated-ctrl.css");
+        writeFileSync(c1203CleanCtrl, ".btn:focus { color: red; outline: none; }\n.other:focus-visible { @apply !outline-none !ring-0; }\n");
+        const ctrlPlan = planFloorFixes(c1203CleanCtrl, { dsCss: false });
+        assert.equal(ctrlPlan.patchesPlanned, 1, "C12-03 clean control: unrelated unfixable .other must not block .btn");
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

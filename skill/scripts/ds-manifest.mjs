@@ -19,11 +19,11 @@ import { parseArgs } from "node:util";
 import { parseDesignMd } from "./audit-design-md.mjs";
 import * as ciReport from "./ci-report.mjs";
 import { extractChangedFiles } from "./classify-visual-diff.mjs";
-import { discoverRepoHookContext } from "./dsaf-hook.mjs";
+import { decodeSourceBytes, discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
-import { MODULE_RULES, attachCustomCatalog, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
+import { MODULE_RULES, activeCustomCatalogRules, attachCustomCatalog, catalogEntryOf, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
 import { loadConfig } from "./config.mjs";
-import { syncCustomRules } from "./custom-rules.mjs";
+import { compileCustomRule, validateCustomRules } from "./custom-rules.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -252,6 +252,14 @@ function safeReal(p) {
   }
 }
 
+function safeRealStrict(p) {
+  try {
+    return (realpathSync.native || realpathSync)(p);
+  } catch {
+    return null;
+  }
+}
+
 function normCmp(p) {
   return process.platform === "darwin" || process.platform === "win32" ? String(p).toLowerCase() : String(p);
 }
@@ -259,6 +267,62 @@ function normCmp(p) {
 function isWithinRootDir(rootReal, candReal) {
   const rel = relative(normCmp(rootReal), normCmp(candReal));
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function canonParent(p) {
+  const abs = resolve(p);
+  const d = safeRealStrict(dirname(abs));
+  return d ? join(d, basename(abs)) : abs;
+}
+
+function relFromRootPreservingCase(rootPath, targetPath) {
+  let rel = relative(rootPath, targetPath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    if (process.platform === "darwin" || process.platform === "win32") {
+      const normRoot = resolve(rootPath);
+      const normTarget = resolve(targetPath);
+      const cmpRel = relative(normCmp(normRoot), normCmp(normTarget));
+      if (cmpRel && cmpRel !== "." && cmpRel !== ".." && !cmpRel.startsWith(`..${sep}`) && !isAbsolute(cmpRel)) {
+        const rootWithSep = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+        if (normCmp(normTarget).startsWith(normCmp(rootWithSep))) {
+          rel = normTarget.slice(rootWithSep.length);
+        } else {
+          rel = cmpRel;
+        }
+      }
+    }
+  }
+  return rel;
+}
+
+function resolvePrecollectedRel(absRoot, rootReal, rawAbs, real) {
+  const isValidRel = (r) => Boolean(r && r !== "." && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
+  let abs = resolve(rawAbs);
+  let relRaw = relFromRootPreservingCase(absRoot, abs);
+  if (!isValidRel(relRaw)) {
+    abs = canonParent(rawAbs);
+    relRaw = relFromRootPreservingCase(absRoot, abs);
+  }
+  if (!isValidRel(relRaw)) {
+    relRaw = relFromRootPreservingCase(rootReal, abs);
+  }
+  if (!isValidRel(relRaw)) {
+    relRaw = relFromRootPreservingCase(rootReal, real);
+  }
+  return isValidRel(relRaw) ? relRaw : null;
+}
+
+function isSafeRegularFileWithinRoot(absRoot, rootReal, relOrAbs) {
+  try {
+    const abs = isAbsolute(relOrAbs) ? resolve(relOrAbs) : resolve(absRoot, relOrAbs);
+    const rel = relative(absRoot, abs);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+    const real = safeRealStrict(abs);
+    if (!real || !isWithinRootDir(rootReal, real)) return false;
+    return statSync(real).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function safeReadTextWithinRoot(rootAbs, rootReal, relOrAbs, maxBytes = 250_000) {
@@ -269,7 +333,8 @@ function safeReadTextWithinRoot(rootAbs, rootReal, relOrAbs, maxBytes = 250_000)
     if (!isWithinRootDir(rootReal, real)) return null;
     const st = statSync(real);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(real, "utf8");
+    const decoded = decodeSourceBytes(readFileSync(real));
+    return typeof decoded === "string" ? decoded.replace(/^\uFEFF/, "") : null;
   } catch {
     return null;
   }
@@ -279,7 +344,7 @@ function safeReadJsonWithinRoot(rootAbs, rootReal, relOrAbs) {
   const txt = safeReadTextWithinRoot(rootAbs, rootReal, relOrAbs);
   if (!txt) return null;
   try {
-    return JSON.parse(txt);
+    return JSON.parse(txt.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
@@ -383,13 +448,13 @@ function discoverTokenFiles(absRoot, rootReal, relFiles) {
   const cssTokenFiles = relFiles.filter((r) => {
     if (TEST_OR_FIXTURE_RE.test(r)) return false;
     return (
-      /(^|\/)(?:design[-_]?)?(?:tokens?|themes?|variables|palette)[^/]*\.(?:css|scss|sass|less)$/i.test(r) ||
-      (isThemeOrTokenRootDir && /^[^/]+\.(?:css|scss|sass|less)$/i.test(r)) ||
-      /(^|\/)(?:theme|themes|tokens|design-tokens)\/[^/]+\.(?:css|scss|sass|less)$/i.test(r)
+      /(^|\/)(?:design[-_]?)?(?:tokens?|themes?|variables|palette)[^/]*\.(?:css|scss|sass|less|pcss|postcss)$/i.test(r) ||
+      (isThemeOrTokenRootDir && /^[^/]+\.(?:css|scss|sass|less|pcss|postcss)$/i.test(r)) ||
+      /(^|\/)(?:theme|themes|tokens|design-tokens)\/[^/]+\.(?:css|scss|sass|less|pcss|postcss)$/i.test(r)
     );
   });
 
-  const styleFiles = relFiles.filter((r) => !TEST_OR_FIXTURE_RE.test(r) && /\.(?:css|scss|sass|less)$/i.test(r));
+  const styleFiles = relFiles.filter((r) => !TEST_OR_FIXTURE_RE.test(r) && /\.(?:css|scss|sass|less|pcss|postcss)$/i.test(r));
   const files = [...new Set([...dtcgFiles, ...otherTokenJsonFiles, ...cssTokenFiles])].sort();
 
   return { files, dtcgFiles, otherTokenJsonFiles, cssTokenFiles, styleFiles };
@@ -398,7 +463,7 @@ function discoverTokenFiles(absRoot, rootReal, relFiles) {
 function extractCssCustomProperties(absRoot, rootReal, cssTokenFiles, styleFiles) {
   const ordered = [
     ...cssTokenFiles,
-    ...styleFiles.filter((r) => /(^|\/)(?:index|globals|app|main|styles|tokens?)\.(?:css|scss|sass|less)$/i.test(r)),
+    ...styleFiles.filter((r) => /(^|\/)(?:index|globals|app|main|styles|tokens?)\.(?:css|scss|sass|less|pcss|postcss)$/i.test(r)),
     ...styleFiles,
   ];
   const seenFiles = new Set();
@@ -738,8 +803,8 @@ export function classifyFilePath(relPath) {
 
   if (ext === ".css" || ext === ".scss" || ext === ".sass" || ext === ".less" || ext === ".pcss" || ext === ".postcss") {
     const isDedicatedTokenSheet =
-      /(^|\/)(?:design[-_]?)?(?:tokens?|themes?|variables|palette)[^/]*\.(?:css|scss|sass|less)$/i.test(lowerNorm) ||
-      /(^|\/)(?:tokens|design-tokens|theme|themes)\/[^/]+\.(?:css|scss|sass|less)$/i.test(lowerNorm);
+      /(^|\/)(?:design[-_]?)?(?:tokens?|themes?|variables|palette)[^/]*\.(?:css|scss|sass|less|pcss|postcss)$/i.test(lowerNorm) ||
+      /(^|\/)(?:tokens|design-tokens|theme|themes)\/[^/]+\.(?:css|scss|sass|less|pcss|postcss)$/i.test(lowerNorm);
     if (isDedicatedTokenSheet) {
       return { path: norm, domain: "tokens", subKind: "css-tokens" };
     }
@@ -774,15 +839,54 @@ function summarizeRulesByTier(rules) {
   return byTier;
 }
 
+function resolveTargetRuleSet(absRoot, opts = {}) {
+  // Project custom rules (dsaf.config.json customRules) are resolved per-target without mutating shared global catalogs.
+  let customCfg = opts.config;
+  if (customCfg === undefined) {
+    try {
+      customCfg = loadConfig(absRoot);
+    } catch {
+      customCfg = null;
+    }
+  }
+  const activeCustomIds = new Set(activeCustomCatalogRules().map((r) => r.meta.id));
+  const builtinEntries = [];
+  for (const rule of Object.values(RULE_CATALOG)) {
+    if (activeCustomIds.has(rule.id)) continue;
+    builtinEntries.push({
+      rule,
+      meta: Object.hasOwn(RULE_DOMAIN_META, rule.id) ? RULE_DOMAIN_META[rule.id] : null,
+    });
+  }
+  const raw = customCfg && Array.isArray(customCfg.customRules) ? customCfg.customRules : [];
+  if (raw.length === 0) return builtinEntries;
+  const baseDir = customCfg && typeof customCfg.path === "string" && customCfg.path ? dirname(customCfg.path) : null;
+  const defs = validateCustomRules(raw, (msg) => {
+    throw new Error(`${customCfg.path || "config"}: ${msg}`);
+  });
+  const builtinIds = new Set(builtinEntries.map((e) => e.rule.id));
+  const customEntries = defs.map((d) => {
+    const compiled = compileCustomRule(d, { baseDir });
+    if (builtinIds.has(compiled.meta.id)) {
+      throw new Error(`custom rule ${compiled.meta.id} collides with a built-in rule id`);
+    }
+    return {
+      rule: catalogEntryOf(compiled),
+      meta: domainEntryOf(compiled),
+    };
+  });
+  return [...builtinEntries, ...customEntries];
+}
+
 /**
  * Build a fast, strictly Tier 0 Read-Only, non-scoring machine manifest (`dsaf-ds-manifest/1`)
  * summarizing a target repository's topology, tokens, DESIGN.md, components, guardrails, and rules.
  */
-export function buildDsManifest(targetPath = ".", _opts = {}) {
+export function buildDsManifest(targetPath = ".", opts = {}) {
   const snap = gatherRepoSnapshot(targetPath);
   const { absRoot, recon, tokenDiscovery, cssProps, designMd, components, guardrails, contextSignals } = snap;
 
-  const catalogEntries = Object.values(RULE_CATALOG);
+  const catalogEntries = resolveTargetRuleSet(absRoot, opts).map((e) => e.rule);
   const catalogByTier = summarizeRulesByTier(catalogEntries);
   const floorRuleIds = catalogEntries.filter((r) => r.tier === "floor").map((r) => r.id).sort();
   const contextRuleIds = [];
@@ -981,15 +1085,7 @@ export function getRulesForPaths(targetPath = ".", opts = {}) {
   const { absRoot, rootReal, recon, tokenDiscovery, cssProps, designMd, components, contextSignals } = snap;
   // Project custom rules (dsaf.config.json customRules) are listed like built-in rules. An unreadable config lists none:
   // `dsaf check` reports it with exit 2.
-  let customCfg = opts.config;
-  if (customCfg === undefined) {
-    try {
-      customCfg = loadConfig(absRoot);
-    } catch {
-      customCfg = null;
-    }
-  }
-  syncCustomRules(customCfg);
+  const targetRules = resolveTargetRuleSet(absRoot, opts);
 
   const inputPaths = Array.isArray(opts.paths)
     ? opts.paths
@@ -1031,8 +1127,7 @@ export function getRulesForPaths(targetPath = ".", opts = {}) {
   };
 
   const applicableRules = [];
-  for (const rule of Object.values(RULE_CATALOG)) {
-    const meta = Object.hasOwn(RULE_DOMAIN_META, rule.id) ? RULE_DOMAIN_META[rule.id] : null;
+  for (const { rule, meta } of targetRules) {
     if (!meta) continue;
     const entry = checkRuleApplicable(rule, meta, activeDomains, effectiveCtx);
     if (entry) applicableRules.push(entry);
@@ -1088,7 +1183,7 @@ export function getRulesForPaths(targetPath = ".", opts = {}) {
   };
 
   const byTier = summarizeRulesByTier(applicableRules);
-  const totalCatalog = Object.keys(RULE_CATALOG).length;
+  const totalCatalog = targetRules.length;
 
   return {
     schema: "dsaf-rules-for/1",
@@ -1200,17 +1295,26 @@ export function auditComponentParity(rootDir, opts = {}) {
   const allFiles = [];
   if (Array.isArray(opts.precollectedFiles)) {
     for (const item of opts.precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const relRaw = relative(absRoot, abs);
-      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
+      const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      if (typeof item === "object" && item !== null && (item.isSymlink || item.isSym)) continue;
+      const real = (typeof item === "object" && item?.real) || safeRealStrict(rawAbs);
+      if (!real || !isWithinRootDir(rootReal, real)) continue;
+      const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
+      if (!relRaw) continue;
       const rel = relRaw.replace(/\\/g, "/");
       const segs = rel.split("/");
       if (segs.length > 9) continue;
       if (segs.slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
-      const real = (typeof item === "object" && item?.real) || safeReal(abs);
-      if (!isWithinRootDir(rootReal, real)) continue;
-      const realRel = relative(rootReal, real).replace(/\\/g, "/");
+      try {
+        if (!statSync(real).isFile()) continue;
+      } catch {
+        continue;
+      }
+      const realRelRaw = relFromRootPreservingCase(rootReal, real);
+      if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
+      const realRel = realRelRaw.replace(/\\/g, "/");
+      if (normCmp(rel) !== normCmp(realRel)) continue;
       if (realRel.split("/").slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
       allFiles.push(rel);
     }
@@ -1219,7 +1323,7 @@ export function auditComponentParity(rootDir, opts = {}) {
       if (depth > 8) return;
       let entries = [];
       try {
-        entries = readdirSync(dirAbs, { withFileTypes: true });
+        entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
       } catch {
         return;
       }
@@ -1261,18 +1365,37 @@ export function auditComponentParity(rootDir, opts = {}) {
   // Docs: a docs/ tree, MDX, DESIGN.md, or a per-component docs source (`X.docs.json`, Primer's components.json input).
   const docFiles = allFiles.filter((rel) => /(?:^docs\/|\.mdx$|DESIGN\.md$|\.docs\.json$)/i.test(rel));
   const hasLlms = allFiles.some((rel) => LLMS_FILE_OR_ROUTE_RE.test(rel));
-  const hasManifest = existsSync(join(absRoot, ".dsaf/ds-manifest.json")) || existsSync(join(absRoot, "_ds_manifest.json"));
-  const designMdAbs = join(absRoot, "DESIGN.md");
+  const hasManifest =
+    isSafeRegularFileWithinRoot(absRoot, rootReal, ".dsaf/ds-manifest.json") ||
+    isSafeRegularFileWithinRoot(absRoot, rootReal, "_ds_manifest.json");
   const designMdText = (() => {
-    if (!existsSync(designMdAbs)) return "";
     const rootReal = safeReal(absRoot);
-    const designReal = safeReal(designMdAbs);
-    if (!isWithinRootDir(rootReal, designReal)) return "";
-    if (typeof opts.readText === "function") {
-      const cached = opts.readText(designReal, 2_000_000);
-      if (cached !== undefined) return cached ?? "";
+    for (const cand of ["DESIGN.md", "design.md"]) {
+      const designMdAbs = join(absRoot, cand);
+      if (!existsSync(designMdAbs)) continue;
+      let designReal;
+      try {
+        designReal = safeReal(designMdAbs);
+        if (!isWithinRootDir(rootReal, designReal) || !statSync(designReal).isFile()) continue;
+      } catch {
+        continue;
+      }
+      if (typeof opts.readText === "function") {
+        const cached = opts.readText(designReal, 2_000_000);
+        if (cached === null) continue;
+        if (cached !== undefined) {
+          if (typeof cached === "string" && (cached.includes("\u0000") || cached.charCodeAt(0) === 0xfffd)) {
+            const raw = safeReadTextWithinRoot(absRoot, rootReal, cand, 2_000_000);
+            if (raw === null) continue;
+            return raw;
+          }
+          return typeof cached === "string" ? cached.replace(/^\uFEFF/, "") : "";
+        }
+      }
+      const raw = safeReadTextWithinRoot(absRoot, rootReal, cand, 2_000_000);
+      if (raw !== null) return raw;
     }
-    return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
+    return "";
   })();
 
   const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1311,26 +1434,31 @@ export function auditComponentParity(rootDir, opts = {}) {
     if (!filesByDir.has(d)) filesByDir.set(d, []);
     filesByDir.get(d).push(basename(rel).replace(/\.[^.]+$/, ""));
   }
-  const familyOf = (rel) => {
+  const resolveFamily = (rel) => {
     const own = basename(rel).replace(/\.[^.]+$/, "");
     const dir = dirname(rel);
     const siblings = filesByDir.get(dir) || [];
     const ev = evidenceFor(own);
-    if (ev.story || ev.ownDocsJson) return own;
+    if (ev.story || ev.ownDocsJson) return { name: own, familyDir: dir };
     // `KeybindingHint/components/Key.tsx`: the family folder is the one above a nested `components/` or `parts/`
-    const dirName = /^(?:components|parts)$/i.test(basename(dir)) && !/(?:^|\/)src$/.test(dirname(dir)) ? basename(dirname(dir)) : basename(dir);
+    const isNestedSubdir = /^(?:components|parts)$/i.test(basename(dir)) && !/(?:^|\/)src$/.test(dirname(dir));
+    const familyFolderDir = isNestedSubdir ? dirname(dir) : dir;
+    const dirName = basename(familyFolderDir);
     if (dirName && dirName !== "." && dirName.toLowerCase() !== own.toLowerCase()) {
       // the folder is a component family: it holds `<Folder>.tsx`, or a story / docs source named after the folder
-      const sib = [...siblings, ...(filesByDir.get(dirname(dir)) || [])].find((n) => n.toLowerCase() === dirName.toLowerCase());
-      if (sib) return sib;
+      const inFolder = (filesByDir.get(familyFolderDir) || []).find((n) => n.toLowerCase() === dirName.toLowerCase());
+      if (inFolder) return { name: inFolder, familyDir: familyFolderDir };
+      const parentDir = dirname(familyFolderDir);
+      const inParent = (filesByDir.get(parentDir) || []).find((n) => n.toLowerCase() === dirName.toLowerCase());
+      if (inParent) return { name: inParent, familyDir: parentDir };
       const dirEv = evidenceFor(dirName);
-      if (dirEv.ownDocsJson || dirEv.story) return dirName;
+      if (dirEv.ownDocsJson || dirEv.story) return { name: dirName, familyDir: familyFolderDir };
     }
     const low = own.toLowerCase();
     const parent = siblings
       .filter((n) => n.length < own.length && (low.startsWith(`${n.toLowerCase()}-`) || (/^[A-Z]/.test(n) && own.startsWith(n) && /^[A-Z]/.test(own.slice(n.length)))))
       .sort((a, b) => b.length - a.length)[0];
-    return parent || own;
+    return { name: parent || own, familyDir: dir };
   };
 
   const components = [];
@@ -1338,9 +1466,9 @@ export function auditComponentParity(rootDir, opts = {}) {
   const seenFamilies = new Set();
   for (const cf of compFiles) {
     if (components.length >= PARITY_MAX_COMPONENTS) break;
-    const compName = familyOf(cf);
+    const { name: compName, familyDir } = resolveFamily(cf);
     if (!compName || compName.toLowerCase() === "index") continue;
-    const familyKey = `${dirname(cf)}\0${compName.toLowerCase()}`;
+    const familyKey = `${normCmp(familyDir)}\0${compName.toLowerCase()}`;
     if (seenFamilies.has(familyKey)) continue;
     seenFamilies.add(familyKey);
     const ev = evidenceFor(compName);
@@ -1354,7 +1482,10 @@ export function auditComponentParity(rootDir, opts = {}) {
     if (!hasTest) missing.push("test");
     if (!hasDocs) missing.push("docs");
     if (!hasAi) missing.push("ai-manifest");
-    const mainFile = compFiles.find((f) => dirname(f) === dirname(cf) && basename(f).replace(/\.[^.]+$/, "").toLowerCase() === compName.toLowerCase()) || cf;
+    const mainFile =
+      compFiles.find(
+        (f) => dirname(f) === familyDir && basename(f).replace(/\.[^.]+$/, "").toLowerCase() === compName.toLowerCase()
+      ) || cf;
     components.push({
       name: compName,
       file: mainFile,
@@ -1421,7 +1552,9 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 5_000_000) return null;
           const fpReal = (realpathSync.native || realpathSync)(fp);
           if (!isWithinRootDir(rootReal, fpReal)) return null;
-          return JSON.parse(readFileSync(fpReal, "utf8"));
+          const decoded = decodeSourceBytes(readFileSync(fpReal));
+          if (typeof decoded !== "string") return null;
+          return JSON.parse(decoded.replace(/^\uFEFF/, ""));
         } catch {
           return null;
         }
@@ -1500,23 +1633,42 @@ export function auditBilingualParity(rootDir, _opts = {}) {
  * An `llms.txt` served by a framework route handler (Next.js `app/(llms)/llms.txt/route.ts`): a directory named
  * `llms.txt` holding `route.{ts,js}`. Bounded walk (depth 8), skipping dependency and build folders.
  */
-function findLlmsRoute(absRoot, precollectedFiles) {
+function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
   const routeRe = /(?:^|\/)llms(?:-full)?\.txt\/route\.[cm]?[jt]sx?$/i;
   if (Array.isArray(precollectedFiles)) {
     for (const item of precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const rel = relative(absRoot, abs).replace(/\\/g, "/");
-      if (rel && !rel.startsWith("../") && !isAbsolute(rel) && !/(?:^|\/)node_modules\//.test(rel) && routeRe.test(rel)) return rel;
+      const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      const real = (typeof item === "object" && item?.real) || safeRealStrict(rawAbs);
+      if (!real || !isWithinRootDir(rootReal, real)) continue;
+      const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
+      const rel = relRaw ? relRaw.replace(/\\/g, "/") : "";
+      const realRelRaw = relFromRootPreservingCase(rootReal, real);
+      const realRel = realRelRaw ? realRelRaw.replace(/\\/g, "/") : "";
+      if (
+        rel &&
+        rel !== "." &&
+        rel !== ".." &&
+        !rel.startsWith("../") &&
+        !isAbsolute(rel) &&
+        !/(?:^|\/)node_modules\//.test(rel) &&
+        !/(?:^|\/)node_modules\//.test(realRel) &&
+        routeRe.test(rel) &&
+        isSafeRegularFileWithinRoot(absRoot, rootReal, rel)
+      ) {
+        return rel;
+      }
     }
     return null;
   }
   const skip = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", "out"]);
   const walk = (dirAbs, depth) => {
     if (depth > 8) return null;
+    const dirReal = safeRealStrict(dirAbs);
+    if (!dirReal || !isWithinRootDir(rootReal, dirReal)) return null;
     let entries = [];
     try {
-      entries = readdirSync(dirAbs, { withFileTypes: true });
+      entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
     } catch {
       return null;
     }
@@ -1524,7 +1676,9 @@ function findLlmsRoute(absRoot, precollectedFiles) {
       if (!ent.isDirectory() || ent.isSymbolicLink() || skip.has(ent.name)) continue;
       const full = join(dirAbs, ent.name);
       if (/^llms(?:-full)?\.txt$/i.test(ent.name)) {
-        const route = ["route.ts", "route.js", "route.mts", "route.mjs", "route.tsx", "route.jsx"].find((f) => existsSync(join(full, f)));
+        const route = ["route.ts", "route.js", "route.mts", "route.mjs", "route.tsx", "route.jsx"].find((f) =>
+          isSafeRegularFileWithinRoot(absRoot, rootReal, join(full, f))
+        );
         if (route) return relative(absRoot, join(full, route)).replace(/\\/g, "/");
       }
       const hit = walk(full, depth + 1);
@@ -1540,6 +1694,7 @@ function findLlmsRoute(absRoot, precollectedFiles) {
  */
 export function checkLlmsTxt(rootDir, opts = {}) {
   const absRoot = resolve(rootDir || ".");
+  const rootReal = safeRealStrict(absRoot) || absRoot;
   const reconRes =
     opts.mode || opts.recon
       ? opts.recon || null
@@ -1551,12 +1706,12 @@ export function checkLlmsTxt(rootDir, opts = {}) {
         );
   const mode = opts.mode || reconRes?.recommendedMode || "P";
   const candidates = ["llms.txt", "public/llms.txt", "docs/llms.txt"];
-  const fileHit = candidates.find((rel) => existsSync(join(absRoot, rel))) || null;
+  const fileHit = candidates.find((rel) => isSafeRegularFileWithinRoot(absRoot, rootReal, rel)) || null;
 
   if (mode !== "S" && opts.force !== true) {
     return { applicable: false, mode, present: Boolean(fileHit), path: fileHit, findings: [], passed: true };
   }
-  const foundPath = fileHit || findLlmsRoute(absRoot, opts.precollectedFiles);
+  const foundPath = fileHit || findLlmsRoute(absRoot, rootReal, opts.precollectedFiles);
   const findings = [];
   if (!foundPath) {
     findings.push({
@@ -1726,6 +1881,7 @@ async function runSelfTest() {
     auditComponentParity,
     buildDsManifest,
     checkLlmsTxt,
+    classifyFilePath,
     collectSafeRepoFiles,
     DS_MANIFEST_VERSION,
     formatOutputPayload,
@@ -1819,13 +1975,13 @@ function main() {
     let targetDir = explicitTarget || ".";
     if (positionals.length > 0) {
       if (isRulesMode && forPaths.length === 0 && diffBase === null) {
-        if (
-          positionals.length === 1 &&
-          !explicitTarget &&
-          existsSync(resolve(positionals[0])) &&
-          statSync(resolve(positionals[0])).isDirectory()
-        ) {
-          targetDir = positionals[0];
+        if (positionals.length === 1 && !explicitTarget) {
+          const singlePos = assertStringOption(positionals[0], "<path>");
+          if (existsSync(resolve(singlePos)) && statSync(resolve(singlePos)).isDirectory()) {
+            targetDir = singlePos;
+          } else {
+            forPaths.push(singlePos);
+          }
         } else {
           for (const p of positionals) {
             forPaths.push(assertStringOption(p, "<path>"));

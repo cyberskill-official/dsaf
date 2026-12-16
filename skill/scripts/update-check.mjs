@@ -33,6 +33,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export { shouldSuppressUpdateCheck };
@@ -86,17 +88,21 @@ export function compareSemver(a, b) {
   return 0;
 }
 
+/** Safely resolve the current user's home directory, returning `""` when unset or unavailable (e.g. empty USERPROFILE on Windows). */
+export function safeHomedir() {
+  try {
+    return String(homedir() || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 export function getDefaultCachePath() {
   const explicitFile = String(process.env.DSAF_UPDATE_CACHE || "").trim();
   if (explicitFile) return resolve(explicitFile);
   const explicitDir = String(process.env.DSAF_UPDATE_CACHE_DIR || "").trim();
   if (explicitDir) return join(resolve(explicitDir), "update-check.json");
-  let homeDir = "";
-  try {
-    homeDir = String(homedir() || "").trim();
-  } catch {
-    // Windows throws when USERPROFILE is empty; treat it as "no home", same as an empty HOME on POSIX.
-  }
+  const homeDir = safeHomedir();
   if (!homeDir) return null;
   return join(resolve(homeDir), ".dsaf", "update-check.json");
 }
@@ -121,15 +127,58 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
     return false;
   }
   const pick = (...names) => names.map((n) => String(env[n] || "").trim()).find(Boolean) || "";
-  const proxy =
-    u.protocol === "https:" ? pick("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") : pick("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy");
-  if (!proxy) return false;
-  const host = u.hostname.toLowerCase();
+  const envProxy =
+    u.protocol === "https:"
+      ? pick("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+      : pick("HTTP_PROXY", "http_proxy");
+  const allProxy = pick("ALL_PROXY", "all_proxy");
+  if (!envProxy && !allProxy) return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const reqPort = u.port || (u.protocol === "https:" ? "443" : "80");
+  const parseNoProxyEntry = (raw) => {
+    let s = raw.trim().toLowerCase();
+    if (!s) return null;
+    let port = "";
+    let subdomainOnly = false;
+    const br = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (br) {
+      s = br[1];
+      port = br[2] ? String(Number(br[2])) : "";
+    } else if (s.includes(":")) {
+      const colonCount = (s.match(/:/g) || []).length;
+      if (colonCount === 1) {
+        const pm = s.match(/^([^:]+):(\d+)$/);
+        if (!pm) return null;
+        s = pm[1];
+        port = String(Number(pm[2]));
+      }
+    }
+    if (s.includes(":")) {
+      try {
+        s = new URL("http://[" + s + "]").hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      } catch {
+        return null;
+      }
+    } else if (s.startsWith("*.")) {
+      subdomainOnly = true;
+      s = s.slice(2).replace(/\.+$/, "");
+    } else {
+      s = s.replace(/^\./, "").replace(/\.+$/, "");
+    }
+    return s ? { host: s, port, subdomainOnly } : null;
+  };
   const exempt = pick("NO_PROXY", "no_proxy")
     .split(",")
-    .map((e) => e.trim().toLowerCase().replace(/^\*?\./, "").replace(/:\d+$/, ""))
-    .some((e) => e && (e === "*" || host === e || host.endsWith(`.${e}`)));
+    .map(parseNoProxyEntry)
+    .some((e) => {
+      if (!e) return false;
+      if (e.port && e.port !== reqPort) return false;
+      if (e.host === "*") return true;
+      if (!e.subdomainOnly && host === e.host) return true;
+      return !e.host.includes(":") && !host.includes(":") && host.endsWith(`.${e.host}`);
+    });
   if (exempt) return false;
+  if (!envProxy) return true;
   const [maj, min] = process.versions.node.split(".").map(Number);
   const nodeSupportsEnvProxy = maj > 24 || maj === 24 || (maj === 22 && min >= 21);
   const enabled = env.NODE_USE_ENV_PROXY === "1" || execArgv.includes("--use-env-proxy") || /(^|\s)--use-env-proxy(\s|$)/.test(String(env.NODE_OPTIONS || ""));
@@ -168,10 +217,28 @@ export function readCachedUpdate(
         reason: !cacheSt.isFile() ? "cache_invalid" : "cache_too_large",
       };
     }
-    const raw = JSON.parse(readFileSync(cachePath, "utf8"));
-    const latestVersion = typeof raw?.latestVersion === "string" && parseSemver(raw.latestVersion) ? raw.latestVersion : null;
-    const checkedMs = raw?.checkedAt ? Date.parse(raw.checkedAt) : 0;
-    if (!latestVersion || !Number.isFinite(checkedMs) || checkedMs <= 0) {
+    const decoded = decodeSourceBytes(readFileSync(cachePath));
+    if (decoded === null) {
+      return {
+        ok: false,
+        currentVersion,
+        latestVersion: null,
+        outdated: false,
+        fromCache: false,
+        stale: false,
+        checkedAt: null,
+        reason: "cache_invalid",
+      };
+    }
+    const raw = JSON.parse(decoded.replace(/^\uFEFF/, ""));
+    const rawLatest = typeof raw?.latestVersion === "string" ? raw.latestVersion : null;
+    const latestVersion =
+      rawLatest && rawLatest === rawLatest.trim() && !/[\r\n\t\u0000-\u001f\u007f-\u009f]/.test(rawLatest) && parseSemver(rawLatest)
+        ? rawLatest
+        : null;
+    const checkedAt = typeof raw?.checkedAt === "string" ? raw.checkedAt : null;
+    const checkedMs = checkedAt ? Date.parse(checkedAt) : 0;
+    if (!latestVersion || !checkedAt || !Number.isFinite(checkedMs) || checkedMs <= 0) {
       return {
         ok: false,
         currentVersion,
@@ -193,7 +260,7 @@ export function readCachedUpdate(
       outdated,
       fromCache: true,
       stale,
-      checkedAt: raw.checkedAt,
+      checkedAt,
     };
   } catch (err) {
     return {
@@ -290,10 +357,12 @@ export async function checkLatestVersion(opts = {}) {
       signal: controller.signal,
     });
     if (!res || !res.ok) {
+      await res?.body?.cancel?.().catch(() => {});
       throw new Error(`HTTP ${res?.status ?? "error"}`);
     }
     const clHeader = typeof res.headers?.get === "function" ? res.headers.get("content-length") : null;
     if (clHeader !== null && Number.isFinite(Number(clHeader)) && Number(clHeader) > MAX_REGISTRY_BYTES) {
+      await res?.body?.cancel?.().catch(() => {});
       throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
     }
     let payload;
@@ -319,13 +388,13 @@ export async function checkLatestVersion(opts = {}) {
           reader.releaseLock();
         } catch {}
       }
-      payload = JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+      payload = JSON.parse(Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, ""));
     } else if (typeof res.text === "function") {
       const rawText = await res.text();
       if (Buffer.byteLength(rawText, "utf8") > MAX_REGISTRY_BYTES) {
         throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
       }
-      payload = JSON.parse(rawText);
+      payload = JSON.parse(rawText.replace(/^\uFEFF/, ""));
     } else {
       payload = await res.json();
     }
@@ -409,7 +478,7 @@ export async function maybeNotifyUpdate(opts = {}) {
     if (res.outdated && res.latestVersion) {
       const stderr = opts.stderr || process.stderr;
       stderr.write(
-        `[dsaf] Update available: v${res.currentVersion} -> v${res.latestVersion} — run \`npx @cyberskill/dsaf@latest update\` (silence: DSAF_NO_UPDATE_CHECK=1)\n`
+        `[dsaf] Update available: v${escCtl(res.currentVersion)} -> v${escCtl(res.latestVersion)} — run \`npx @cyberskill/dsaf@latest update\` (silence: DSAF_NO_UPDATE_CHECK=1)\n`
       );
     }
     return res;
@@ -574,8 +643,34 @@ async function runSelfTest() {
     const proxyUrl = "https://registry.npmjs.org/x";
     assert.equal(proxyWouldBeBypassed(proxyUrl, {}, []), false);
     assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTPS_PROXY: "http://proxy.corp.example:8080" }, []), true);
-    assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTP_PROXY: "http://proxy.corp.example:8080" }, []), false, "HTTP_PROXY does not apply to an https URL");
+    assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTP_PROXY: "http://proxy.corp.example:8080" }, []), true, "R9-11: HTTP_PROXY falls back for https URLs when HTTPS_PROXY is unset");
+    assert.equal(proxyWouldBeBypassed(proxyUrl, { http_proxy: "http://proxy.corp.example:8080" }, []), true, "R9-11: lowercase http_proxy falls back for https URLs");
+    assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTP_PROXY: "http://proxy.corp.example:8080", NODE_USE_ENV_PROXY: "1" }, []), !/^(22\.(2[1-9]|[3-9]\d)|2[4-9]|[3-9]\d)\./.test(process.versions.node), "R9-11 control: HTTP_PROXY on https with NODE_USE_ENV_PROXY=1 is honored on supported Node");
     assert.equal(proxyWouldBeBypassed(proxyUrl, { https_proxy: "http://p:1", NO_PROXY: "localhost,.npmjs.org" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org" }, []), true, "R9-11: NO_PROXY=*.domain must not exempt bare apex");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org" }, []), false, "R9-11 control: NO_PROXY=*.domain exempts subdomains");
+    assert.equal(proxyWouldBeBypassed("https://npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: ".npmjs.org" }, []), false, "R9-11 control: NO_PROXY=.domain still exempts bare apex");
+    assert.equal(proxyWouldBeBypassed("https://npmjs.org:8443/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org:8443" }, []), true, "R9-11: NO_PROXY=*.domain:port must not exempt bare apex");
+    assert.equal(proxyWouldBeBypassed("https://sub.npmjs.org:8443/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org:8443" }, []), false, "R9-11 control: NO_PROXY=*.domain:port exempts matching subdomain port");
+    // R7-14: IPv6 NO_PROXY entries & bracketed hosts must not strip address colons as :port
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "::1" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "2001:db8::8080" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:8443" }, []), true, "R8-12: mismatched NO_PROXY port must not exempt default 443");
+    assert.equal(proxyWouldBeBypassed("https://[::1]:8443/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:8443" }, []), false, "R8-12: matching explicit NO_PROXY port must exempt");
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:443" }, []), false, "R8-12: explicit :443 in NO_PROXY matches default https port");
+    assert.equal(proxyWouldBeBypassed("http://example.com/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "example.com:80" }, []), false, "R8-12: explicit :80 in NO_PROXY matches default http port");
+    assert.equal(proxyWouldBeBypassed("http://example.com:8080/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "example.com:80" }, []), true, "R8-12: NO_PROXY :80 must not exempt :8080");
+    assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[2001:db8::8080]:443" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[2001:0db8:0:0:0:0:0:8080]:443" }, []), false, "R8-12: expanded IPv6 in NO_PROXY canonicalizes cleanly");
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "0:0:0:0:0:0:0:1" }, []), false, "R8-12: unbracketed expanded IPv6 in NO_PROXY canonicalizes cleanly");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org./x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "registry.npmjs.org." }, []), false, "R8-12: trailing dots on host and NO_PROXY are stripped");
+    assert.equal(proxyWouldBeBypassed("https://sub.npmjs.org./x", { HTTPS_PROXY: "http://p:1", NO_PROXY: ".npmjs.org." }, []), false, "R8-12: trailing dots on suffix NO_PROXY are stripped");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { ALL_PROXY: "http://p:1", NODE_USE_ENV_PROXY: "1" }, []), true, "R8-12: ALL_PROXY alone is not honored by EnvHttpProxyAgent even with NODE_USE_ENV_PROXY=1");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { all_proxy: "http://p:1", NODE_USE_ENV_PROXY: "1" }, []), true, "R8-12: lowercase all_proxy alone is not honored with NODE_USE_ENV_PROXY=1");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { ALL_PROXY: "http://p:1", NO_PROXY: "registry.npmjs.org" }, []), false, "R8-12 control: NO_PROXY exemption still applies when ALL_PROXY is set");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "registry.npmjs.org:443" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://[2001:db8::]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "2001:db8::8080" }, []), true, "R7-14 control: non-matching IPv6 must not be exempted");
+    assert.equal(proxyWouldBeBypassed("https://[::2]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "::1" }, []), true, "R7-14 control: ::1 must not exempt ::2");
     assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTPS_PROXY: "http://p:1", NODE_USE_ENV_PROXY: "1" }, []), !/^(22\.(2[1-9]|[3-9]\d)|2[4-9]|[3-9]\d)\./.test(process.versions.node));
     const proxyRes = await checkLatestVersion({ currentVersion: UPDATE_CHECK_VERSION, cachePath: null, env: { HTTPS_PROXY: "http://127.0.0.1:9" } });
     assert.match(proxyRes.reason, /^proxy_set_but_node_env_proxy_off/);
@@ -591,6 +686,156 @@ async function runSelfTest() {
       env: { DSAF_OFFLINE: "1" },
     });
     assert.equal(hugeCacheRes.reason, "offline_cache_miss", "R21-SEC-L1: >1 MB update cache file must fail open without reading");
+
+    // R-38: reject untrimmed latestVersion and non-string checkedAt; cancel res.body on !res.ok / oversized content-length
+    const badTrimCache = join(scratch, "bad-trim-cache.json");
+    writeFileSync(badTrimCache, JSON.stringify({ latestVersion: "\n9999.9.9\r\n", checkedAt: new Date().toISOString() }));
+    assert.equal(readCachedUpdate(UPDATE_CHECK_VERSION, badTrimCache).reason, "cache_invalid", "R-38: untrimmed latestVersion must be rejected");
+    const badArrCache = join(scratch, "bad-arr-cache.json");
+    writeFileSync(badArrCache, JSON.stringify({ latestVersion: "9999.9.9", checkedAt: [new Date().toISOString()] }));
+    assert.equal(readCachedUpdate(UPDATE_CHECK_VERSION, badArrCache).reason, "cache_invalid", "R-38: array checkedAt must be rejected");
+
+    let cancelled429 = false;
+    const res429 = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        body: { cancel: async () => { cancelled429 = true; } },
+      }),
+    });
+    assert.equal(res429.ok, false);
+    assert.equal(res429.reason, "HTTP 429");
+    assert.equal(cancelled429, true, "R-38: !res.ok must cancel res.body");
+
+    // R-39: streaming body reader, MAX_REGISTRY_BYTES truncation, oversized content-length, and AbortController timeout
+    const streamRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => {
+        const parts = [Buffer.from('{"version":'), Buffer.from('"9999.9.9"}')];
+        let idx = 0;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader: () => ({
+              read: async () => (idx < parts.length ? { done: false, value: parts[idx++] } : { done: true, value: undefined }),
+              cancel: async () => {},
+              releaseLock: () => {},
+            }),
+          },
+        };
+      },
+    });
+    assert.equal(streamRes.ok, true, "R-39: streaming body reader must parse multi-chunk JSON");
+    assert.equal(streamRes.latestVersion, "9999.9.9");
+
+    let streamReaderCancelled = false;
+    const hugeStreamRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: async () => ({ done: false, value: Buffer.alloc(300_000, 120) }),
+            cancel: async () => { streamReaderCancelled = true; },
+            releaseLock: () => {},
+          }),
+        },
+      }),
+    });
+    assert.equal(hugeStreamRes.ok, false);
+    assert.match(hugeStreamRes.reason, /exceeded/i);
+    assert.equal(streamReaderCancelled, true, "R-39: oversized stream must cancel reader");
+
+    let clCancelled = false;
+    const clHugeRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map([["content-length", "300000"]]),
+        body: { cancel: async () => { clCancelled = true; } },
+      }),
+    });
+    assert.equal(clHugeRes.ok, false);
+    assert.match(clHugeRes.reason, /exceeded/i);
+    assert.equal(clCancelled, true, "R-38: oversized content-length must cancel res.body");
+
+    const timeoutRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      timeoutMs: 15,
+      fetchImpl: (_url, init) =>
+        new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        }),
+    });
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.reason, "timeout", "R-39: AbortController timeout must yield reason='timeout'");
+
+    // R5-18: UTF-8 BOM in update-check cache & registry JSON
+    const bomCache = join(scratch, "r518-bom-cache.json");
+    writeFileSync(bomCache, `\uFEFF${JSON.stringify({ latestVersion: "9999.9.9", checkedAt: new Date().toISOString() })}`);
+    const bomCacheRes = readCachedUpdate(UPDATE_CHECK_VERSION, bomCache);
+    assert.equal(bomCacheRes.ok, true, "R5-18: readCachedUpdate must accept UTF-8 BOM cache JSON");
+    assert.equal(bomCacheRes.latestVersion, "9999.9.9");
+    assert.equal(bomCacheRes.outdated, true);
+
+    const bomBadCache = join(scratch, "r518-bom-bad-cache.json");
+    writeFileSync(bomBadCache, "\uFEFF{bad");
+    const bomBadRes = readCachedUpdate(UPDATE_CHECK_VERSION, bomBadCache);
+    assert.equal(bomBadRes.ok, false, "R5-18 control: malformed BOM cache JSON returns ok=false");
+    assert.match(bomBadRes.reason, /JSON/i, "R5-18 control: malformed BOM cache JSON surfaces JSON parse error");
+
+    const bomFetchRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => '\uFEFF{"version":"9999.9.9"}',
+      }),
+    });
+    assert.equal(bomFetchRes.ok, true, "R5-18 control: registry response with UTF-8 BOM parses cleanly");
+    assert.equal(bomFetchRes.latestVersion, "9999.9.9");
+
+    // R9-12: UTF-16LE/BE BOM cache JSON and binary NUL-byte rejection in readCachedUpdate
+    const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+    const toUtf16BeBom = (s) => {
+      const le = Buffer.from(s, "utf16le");
+      le.swap16();
+      return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+    };
+    const cachePayload = JSON.stringify({ latestVersion: "9999.9.9", checkedAt: new Date().toISOString() });
+    const u16LeCache = join(scratch, "r912-u16le-cache.json");
+    writeFileSync(u16LeCache, toUtf16LeBom(cachePayload));
+    const u16LeRes = readCachedUpdate(UPDATE_CHECK_VERSION, u16LeCache);
+    assert.equal(u16LeRes.ok, true, "R9-12: UTF-16LE BOM cache file must decode cleanly");
+    assert.equal(u16LeRes.latestVersion, "9999.9.9");
+    assert.equal(u16LeRes.outdated, true);
+
+    const u16BeCache = join(scratch, "r912-u16be-cache.json");
+    writeFileSync(u16BeCache, toUtf16BeBom(cachePayload));
+    const u16BeRes = readCachedUpdate(UPDATE_CHECK_VERSION, u16BeCache);
+    assert.equal(u16BeRes.ok, true, "R9-12: UTF-16BE BOM cache file must decode cleanly");
+    assert.equal(u16BeRes.latestVersion, "9999.9.9");
+    assert.equal(u16BeRes.outdated, true);
+
+    const binCache = join(scratch, "r912-bin-cache.json");
+    writeFileSync(binCache, Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+    const binCacheRes = readCachedUpdate(UPDATE_CHECK_VERSION, binCache);
+    assert.equal(binCacheRes.ok, false, "R9-12 control: binary cache file with NUL bytes must fail cleanly");
+    assert.equal(binCacheRes.reason, "cache_invalid");
 
     console.log("UPDATE_CHECK_SELF_TEST_PASSED (semver + suppression + 24h cache + offline fail-open + stderr notice)");
     return 0;
@@ -633,11 +878,11 @@ if (isEntry) {
     if (values.json) {
       process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     } else if (res.outdated) {
-      console.log(`Update available: v${res.currentVersion} -> v${res.latestVersion} (cached=${res.fromCache})`);
+      console.log(`Update available: v${escCtl(res.currentVersion)} -> v${escCtl(res.latestVersion)} (cached=${res.fromCache})`);
     } else if (res.ok) {
-      console.log(`Up to date: v${res.currentVersion} (latest=v${res.latestVersion}, cached=${res.fromCache})`);
+      console.log(`Up to date: v${escCtl(res.currentVersion)} (latest=v${escCtl(res.latestVersion)}, cached=${res.fromCache})`);
     } else {
-      console.log(`Update check skipped/unavailable: ${res.reason || "offline"} (installed=v${res.currentVersion})`);
+      console.log(`Update check skipped/unavailable: ${escCtl(res.reason || "offline")} (installed=v${escCtl(res.currentVersion)})`);
     }
   } catch (err) {
     const code =

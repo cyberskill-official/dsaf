@@ -81,26 +81,89 @@ function optNonNegInt(args, key) {
   return args[key];
 }
 
+export function safeHomedir() {
+  try {
+    return String(homedir() || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 function assertNoSymlinkSegments(rootDir, targetPath, label) {
   const absRoot = resolve(rootDir);
+  const realRoot = canonPathSimple(rootDir);
   const absTarget = resolve(targetPath);
   const ci = process.platform === "darwin" || process.platform === "win32";
-  const rel = relative(ci ? absRoot.toLowerCase() : absRoot, ci ? absTarget.toLowerCase() : absTarget);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
-  const parts = relative(absRoot, absTarget).split(sep).filter(Boolean);
-  let cur = absRoot;
-  for (const seg of parts) {
-    cur = join(cur, seg);
-    let lst;
-    try {
-      lst = lstatSync(cur);
-    } catch {
-      continue;
+  const checkFromBase = (baseDir) => {
+    const rel = relative(ci ? baseDir.toLowerCase() : baseDir, ci ? absTarget.toLowerCase() : absTarget);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+    const parts = relative(baseDir, absTarget).split(sep).filter(Boolean);
+    let cur = baseDir;
+    for (const seg of parts) {
+      cur = join(cur, seg);
+      let lst;
+      try {
+        lst = lstatSync(cur);
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Refusing symlink in ${label} path: ${cur}`);
+      }
     }
-    if (lst.isSymbolicLink()) {
-      throw new Error(`Refusing symlink in ${label} path: ${cur}`);
+    return true;
+  };
+  const checkedLex = checkFromBase(absRoot);
+  const checkedReal = checkFromBase(realRoot);
+  if (!checkedLex && !checkedReal) {
+    let cur = absTarget;
+    const normRealRoot = ci ? realRoot.toLowerCase() : realRoot;
+    while (true) {
+      const curCanon = ci ? canonPathSimple(cur).toLowerCase() : canonPathSimple(cur);
+      if (curCanon === normRealRoot) break;
+      try {
+        if (lstatSync(cur).isSymbolicLink()) {
+          throw new Error(`Refusing symlink in ${label} path: ${cur}`);
+        }
+      } catch (err) {
+        if (err?.message?.startsWith("Refusing symlink")) throw err;
+      }
+      const par = dirname(cur);
+      if (par === cur) break;
+      cur = par;
     }
   }
+}
+
+function decodeTextBytes(buf) {
+  if (!buf) return null;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) {
+    return b.indexOf(0, 3) !== -1 ? null : b.subarray(3).toString("utf8");
+  }
+  const decodeUtf16Be = (s) => Buffer.from(s).swap16().toString("utf16le");
+  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) {
+    return b.subarray(2, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) {
+    return decodeUtf16Be(b.subarray(2, b.length - (b.length % 2)));
+  }
+  const head = b.subarray(0, 8192);
+  if (!head.includes(0)) {
+    return b.indexOf(0, head.length) !== -1 ? null : b.toString("utf8");
+  }
+  if (head.length < 4) return null;
+  let evenNul = 0;
+  let oddNul = 0;
+  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+  const half = head.length / 2;
+  if (oddNul >= 2 && oddNul > half * 0.6 && evenNul < half * 0.1) {
+    return b.subarray(0, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (evenNul >= 2 && evenNul > half * 0.6 && oddNul < half * 0.1) {
+    return decodeUtf16Be(b.subarray(0, b.length - (b.length % 2)));
+  }
+  return null;
 }
 
 function validateJsonObjectFile(filePath, label, { rootDirs = null } = {}) {
@@ -140,7 +203,11 @@ function validateJsonObjectFile(filePath, label, { rootDirs = null } = {}) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(abs, "utf8"));
+    const decoded = decodeTextBytes(readFileSync(abs));
+    if (decoded === null) {
+      throw new Error("binary content contains NUL bytes");
+    }
+    parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new Error(`Invalid JSON in ${label} file ${abs}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -155,9 +222,13 @@ async function assertMcpAuxPathsContained(absTarget, paths, label, { splitCommas
   const entries = [];
   for (const raw of list) {
     if (!raw || typeof raw !== "string") continue;
-    for (const part of splitCommas ? raw.split(",") : [raw]) {
+    const parts = splitCommas ? raw.split(",") : [raw];
+    for (const part of parts) {
       const p = part.trim();
-      if (p) entries.push(p);
+      if (!p) {
+        throw new Error(`Parameter '${label}' must not contain empty file paths.`);
+      }
+      entries.push(p);
     }
   }
   if (entries.length === 0) return [];
@@ -200,16 +271,25 @@ function isDisallowedInspectHost(rawHost) {
   if (!host || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host === "instance-data") {
     return true;
   }
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    const [a, b, c, d] = host.split(".").map(Number);
-    return isDisallowedIpv4(a, b, c, d);
+  if (!host.includes(":")) {
+    if (/[\s/?#@\\]/.test(host)) return true;
+    let canon;
+    try {
+      canon = new URL(`http://${host}`).hostname;
+    } catch {
+      return true;
+    }
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(canon)) {
+      const [a, b, c, d] = canon.split(".").map(Number);
+      return isDisallowedIpv4(a, b, c, d);
+    }
+    return false;
   }
-  if (!host.includes(":")) return false;
   let ipv6 = host;
   const lastColon = host.lastIndexOf(":");
   const tail = host.slice(lastColon + 1);
   if (tail.includes(".")) {
-    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return true;
+    if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(tail)) return true;
     const [a, b, c, d] = tail.split(".").map(Number);
     if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
     ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
@@ -320,16 +400,17 @@ function resolveMcpDesignMdRoot(absTarget, rawRootDir, findGitRoot) {
   return reqRoot;
 }
 
-async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scope = undefined, allowScopeNew = false } = {}) {
+async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scope = undefined, allowScopeNew = false, allowWaiverError = false } = {}) {
   const rawProfile = optString(args, "profile");
   const rawRuleSet = optString(args, "ruleSet");
   const rawConfigPath = optString(args, "configPath");
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
   const reqGateVendored = optBoolOptional(args, "gateVendored");
-  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { loadEffectiveConfig }] = await Promise.all([
+  const [{ assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
+    import("./custom-rules.mjs"),
   ]);
   if (rawProfile !== undefined) assertGateProfile(rawProfile);
   let cfg = null;
@@ -344,12 +425,35 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
     }
     const resolvedCfgPath =
       rawConfigPath !== undefined ? (isAbsolute(rawConfigPath) ? resolve(rawConfigPath) : resolve(cfgDir, rawConfigPath)) : null;
-    cfg = loadEffectiveConfig(lookupDir, {
-      configPath: resolvedCfgPath,
-      containInRepo: true,
-      fallbackDir: cfgDir,
-    });
-    waivers = loadWaivers(lookupDir) || (lookupDir !== cfgDir ? loadWaivers(cfgDir) : null);
+    if (resolvedCfgPath !== null && lookupDir !== cfgDir) {
+      const workspaceCfg = loadEffectiveConfig(lookupDir, { fallbackDir: cfgDir });
+      const explicitCfg = loadConfig(cfgDir, { configPath: resolvedCfgPath, containInRepo: true });
+      if (workspaceCfg) {
+        assertConfigRespectsLocks(explicitCfg, workspaceCfg, String(resolvedCfgPath));
+        const mergedLocked = [...new Set([...(explicitCfg.locked || []), ...(workspaceCfg.locked || [])])].sort();
+        const eff = mergedLocked.length > (explicitCfg.locked?.length || 0) ? { ...explicitCfg, locked: mergedLocked } : explicitCfg;
+        cfg = withLockSources(eff, explicitCfg, workspaceCfg);
+      } else {
+        cfg = explicitCfg;
+      }
+    } else {
+      cfg = loadEffectiveConfig(lookupDir, {
+        configPath: resolvedCfgPath,
+        containInRepo: true,
+        fallbackDir: cfgDir,
+      });
+    }
+    syncCustomRules(cfg ?? null);
+    const waiverCustomRules = collectWaiverCustomRules([lookupDir, cfgDir], cfg?.customRules);
+    const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : cfg ? { config: cfg } : undefined;
+    try {
+      waivers = loadWaivers(lookupDir, waiverOpts) || (lookupDir !== cfgDir ? loadWaivers(cfgDir, waiverOpts) : null);
+    } catch (err) {
+      if (!allowWaiverError) throw err;
+      waivers = undefined;
+    }
+  } else {
+    syncCustomRules(null);
   }
   if (cfg?.locked?.includes("profile") && rawProfile !== undefined && rawProfile !== cfg.profile) {
     throw new Error(`'profile' is locked to '${cfg.profile ?? "unset"}' by ${cfg.path || "config"}`);
@@ -395,17 +499,14 @@ async function executeTool(name, args = {}) {
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores");
       const { cfg, waivers, profile, ruleSet, maxFileSize, reqGateVendored } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope: rawScope });
       let normScope;
-      let scopedTarget = absTarget;
       if (rawScope !== undefined) {
         if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
           throw new Error(`Target must be a directory when 'scope' is specified: ${absTarget}`);
         }
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
-        const scRes = resolveScopedDir(absTarget, rawScope);
-        normScope = scRes.normScope;
-        scopedTarget = scRes.scopedDir;
+        normScope = resolveScopedDir(absTarget, rawScope).normScope;
       }
-      const [{ scanTarget }, { applyVendoredDemotion, portableTargetPath }] = await Promise.all([
+      const [{ scanTarget }, { portableTargetPath }] = await Promise.all([
         import("./audit-tokens.mjs"),
         import("./ci-report.mjs"),
       ]);
@@ -418,37 +519,9 @@ async function executeTool(name, args = {}) {
         waivers,
         profile,
         ruleSet,
+        ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
-      const gateVendored = reqGateVendored !== undefined ? reqGateVendored : cfg?.gateVendored === true;
-      if (!gateVendored && tokRes?.ciFindings?.active?.length > 0 && existsSync(scopedTarget)) {
-        const { checkTarget } = await import("./dsaf-hook.mjs");
-        const vendDetect = checkTarget(scopedTarget, {
-          tier: "all",
-          vendoredDetectOnly: true,
-          gateVendored: false,
-          config: cfg,
-          configBaseDir: absTarget,
-          ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
-        });
-        if (vendDetect?.vendoredFiles?.size > 0) {
-          const vendMap = new Map();
-          for (const [k, v] of vendDetect.vendoredFiles) {
-            const mappedKey = normScope ? `${normScope}/${k}` : k;
-            vendMap.set(mappedKey, { ...v, path: mappedKey });
-          }
-          const demoted = applyVendoredDemotion(tokRes.ciFindings.active, vendMap, { config: cfg }).findings;
-          tokRes.ciFindings.active = demoted;
-          if (tokRes.ciFindings.summary) {
-            tokRes.ciFindings.summary = {
-              ...tokRes.ciFindings.summary,
-              floor: demoted.filter((f) => f.tier === "floor").length,
-              reflex: demoted.filter((f) => f.tier === "reflex").length,
-              finish: demoted.filter((f) => f.tier === "finish").length,
-            };
-          }
-        }
-      }
       return { ...tokRes, target: portableTargetPath(tokRes.target) };
     }
     case "dsaf_doctor": {
@@ -470,7 +543,7 @@ async function executeTool(name, args = {}) {
         throw new Error(`Target directory not found: ${absTarget}`);
       }
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const { cfg, waivers, rawProfile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { scope });
+      const { cfg, waivers, rawProfile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { scope, allowWaiverError: true });
       let scopedDir = absTarget;
       if (scope !== undefined) {
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
@@ -514,13 +587,7 @@ async function executeTool(name, args = {}) {
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         version: MCP_SERVER_VERSION,
         ...(updateStatus ? { updateStatus } : {}),
-        home: (() => {
-          try {
-            return homedir();
-          } catch {
-            return "";
-          }
-        })(),
+        home: safeHomedir(),
       });
     }
     case "dsaf_hook_check": {
@@ -782,7 +849,8 @@ async function executeTool(name, args = {}) {
               }
               let parsed = null;
               try {
-                parsed = JSON.parse(readFileSync(entryPath, "utf8"));
+                const decoded = decodeTextBytes(readFileSync(entryPath));
+                if (decoded !== null) parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
               } catch {}
               if (!parsed || typeof parsed !== "object" || typeof parsed.schema !== "string" || !parsed.schema.startsWith("dsaf-")) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
@@ -793,7 +861,8 @@ async function executeTool(name, args = {}) {
               }
               // Every Markdown report DSAF writes opens with a "# DSAF ..." heading on its first line; a file that does not
               // (wherever "DSAF" appears later in it) was written by someone else and is kept.
-              const head = readFileSync(entryPath, "utf8").slice(0, 512);
+              const decoded = decodeTextBytes(readFileSync(entryPath));
+              const head = decoded !== null ? decoded.slice(0, 512) : "";
               if (!/^\uFEFF?# DSAF\b/.test(head)) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
               }
@@ -986,20 +1055,39 @@ async function executeTool(name, args = {}) {
         }
         return diffDesignMd(absBase, absHead, { rootDir: reqRoot });
       }
-      return diffDesignMd(absBase, absHead, canonPathSimple(rootA) === canonPathSimple(rootB) ? { rootDir: rootA } : {});
+      if (canonPathSimple(rootA) === canonPathSimple(rootB)) {
+        return diffDesignMd(absBase, absHead, { rootDir: rootA });
+      }
+      const diffRes = diffDesignMd(absBase, absHead, { baseContainmentRoot: rootA, headContainmentRoot: rootB });
+      const relDisplay = (root, fileAbs) => {
+        const r = relative(resolve(root), resolve(fileAbs)).replace(/\\/g, "/");
+        return r && !r.startsWith("..") && !isAbsolute(r) ? r : basename(fileAbs);
+      };
+      return {
+        ...diffRes,
+        baseFile: relDisplay(rootA, diffRes.baseFile),
+        headFile: relDisplay(rootB, diffRes.headFile),
+      };
     }
     case "dsaf_inspect": {
       const selector = optString(args, "selector");
       const patch = optString(args, "patch");
-      const patchSample =
-        args.patchSample && typeof args.patchSample === "object" && !Array.isArray(args.patchSample)
-          ? args.patchSample
-          : null;
-      if (args.sample && typeof args.sample === "object" && !Array.isArray(args.sample)) {
+      const url = optString(args, "url");
+      let patchSample = null;
+      if (args.patchSample !== undefined && args.patchSample !== null) {
+        if (typeof args.patchSample !== "object" || Array.isArray(args.patchSample)) {
+          throw new Error("Parameter 'patchSample' must be an object.");
+        }
+        patchSample = args.patchSample;
+      }
+      if (args.sample !== undefined && args.sample !== null) {
+        if (typeof args.sample !== "object" || Array.isArray(args.sample)) {
+          throw new Error("Parameter 'sample' must be an object.");
+        }
         const { buildInspectReport } = await import("./audit-runtime.mjs");
         return buildInspectReport(args.sample, {
           selector: selector || args.sample.selector || "auto",
-          url: optString(args, "url") || args.sample.url || "",
+          url: url || args.sample.url || "",
           patch,
           patchSample,
         });
@@ -1019,7 +1107,7 @@ async function executeTool(name, args = {}) {
         rtArgs.push("--cdp", cdp, "--target", cdpTarget, "--same-origin-only");
       } else {
         const t = requireTarget(args);
-        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t) && !/^[a-zA-Z]:[\\/]/.test(t)) {
           let u;
           try {
             u = new URL(t);
@@ -1044,6 +1132,14 @@ async function executeTool(name, args = {}) {
           if (lst.isSymbolicLink() || !lst.isFile() || !/\.html?$/i.test(absHtml)) {
             throw new Error(`dsaf_inspect requires a regular .html/.htm file: ${absHtml}`);
           }
+          if (findNonSymlinkAncestorRoot(dirname(absHtml))) {
+            throw new Error(`dsaf_inspect refuses symlinked directory in HTML path: ${absHtml}`);
+          }
+          const { findGitRoot } = await import("./ci-report.mjs");
+          const gitRoot = findGitRoot(dirname(absHtml));
+          if (gitRoot) {
+            assertPathWithinRoot(gitRoot, absHtml, absHtml, { allowEqual: false });
+          }
           rtArgs.push(absHtml, "--same-origin-only");
         }
       }
@@ -1058,6 +1154,9 @@ async function executeTool(name, args = {}) {
       });
       if (res.error?.code === "ETIMEDOUT") {
         throw new Error("dsaf_inspect timed out after 60000ms.");
+      }
+      if (res.error) {
+        throw new Error(`dsaf_inspect failed: ${res.error.message || res.error.code || "spawn error"}`);
       }
       const sanitizeInspectErr = (m) => String(m || "").replace(/\s*Open pages:[\s\S]*$/i, "").trim();
       let parsed = null;
@@ -1330,6 +1429,10 @@ function isValidCompleteHeaderBlock(headerSlice) {
 
 export function createFrameReader(onMessage, onError) {
   let buf = Buffer.alloc(0);
+  let tailChunks = [];
+  let tailLen = 0;
+  let pendingBodyNeed = 0;
+  let pendingNdjsonLine = false;
   let detectedMode = null;
   let awaitingHeaderResync = false;
   let resyncAtBoundary = true;
@@ -1350,6 +1453,15 @@ export function createFrameReader(onMessage, onError) {
   let discardLineMayBeCoreHeader = false;
 
   const isBoundaryByte = (b) => b === 0x0d || b === 0x0a || b === 0x7d || b === 0x5d;
+  const peekJsonStart = (b) => {
+    let idx = 0;
+    while (idx < b.length && (b[idx] === 0x20 || b[idx] === 0x09)) idx++;
+    if (idx + 2 < b.length && b[idx] === 0xef && b[idx + 1] === 0xbb && b[idx + 2] === 0xbf) {
+      idx += 3;
+      while (idx < b.length && (b[idx] === 0x20 || b[idx] === 0x09)) idx++;
+    }
+    return { idx, byte: idx < b.length ? b[idx] : null };
+  };
   const resetArrayDiscard = () => {
     discardingOversizedArray = false;
     arrayStack = [];
@@ -1610,7 +1722,7 @@ export function createFrameReader(onMessage, onError) {
       const lineEnd = isCompleteLine ? nlIdx : bound;
       const lineSlice = buffer.subarray(pos, lineEnd);
       const lineStr = lineSlice.toString("latin1").replace(/\r$/, "");
-      const trimmedStart = lineStr.replace(/^[ \t]+/, "");
+      const trimmedStart = lineStr.replace(/^(?:[ \t]|\xef\xbb\xbf)+/, "");
       if (pos > 0 && (trimmedStart[0] === "{" || trimmedStart[0] === "[")) {
         return { stopped: true, nextOffset: pos, reason: "json" };
       }
@@ -1649,9 +1761,40 @@ export function createFrameReader(onMessage, onError) {
     return false;
   };
 
-  return function pushChunk(chunk) {
-    buf = Buffer.concat([buf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8")]);
+  const coalescePending = (extra = null) => {
+    if (tailChunks.length === 0 && (!extra || extra.length === 0)) return;
+    const parts = [];
+    if (buf.length > 0) parts.push(buf);
+    for (const c of tailChunks) parts.push(c);
+    if (extra && extra.length > 0) parts.push(extra);
+    tailChunks = [];
+    tailLen = 0;
+    buf = parts.length === 0 ? Buffer.alloc(0) : parts.length === 1 ? parts[0] : Buffer.concat(parts);
+  };
+
+  function pushChunk(chunk) {
+    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    if (b.length === 0) return;
+    if (pendingBodyNeed > 0) {
+      tailChunks.push(b);
+      tailLen += b.length;
+      if (buf.length + tailLen < pendingBodyNeed) return;
+      pendingBodyNeed = 0;
+      coalescePending();
+    } else if (pendingNdjsonLine) {
+      if (!b.includes(0x0a) && buf.length + tailLen + b.length <= MAX_FRAME_BYTES) {
+        tailChunks.push(b);
+        tailLen += b.length;
+        return;
+      }
+      pendingNdjsonLine = false;
+      coalescePending(b);
+    } else {
+      coalescePending(b);
+    }
     while (buf.length > 0) {
+      pendingBodyNeed = 0;
+      pendingNdjsonLine = false;
       if (discardingOversizedLine) {
         const nlIdx = buf.indexOf(0x0a);
         if (nlIdx === -1) {
@@ -1760,12 +1903,12 @@ export function createFrameReader(onMessage, onError) {
           const lineSlice = buf.subarray(pos, nlIdx === -1 ? buf.length : nlIdx);
           const rawLineNoNl = lineSlice.toString("latin1");
           const lineStr = rawLineNoNl.replace(/\r$/, "");
-          const trimmedStart = lineStr.trimStart();
+          const trimmedStart = lineStr.replace(/^(?:[ \t]|\xef\xbb\xbf)+/, "");
           if (
             tentativeNdjsonHeaderDiscard &&
             !discardLineHasColon &&
             ((discardLineMayBeCoreHeader && /^[ \t]*:/.test(rawLineNoNl)) ||
-              (!discardLinePrefixNonEmpty && /^Content-(?:Length|Type)[ \t]*:/i.test(lineStr)))
+              (!discardLinePrefixNonEmpty && /^Content-(?:Length|Type)[ \t]*:/i.test(lineStr.replace(/^\xef\xbb\xbf/, ""))))
           ) {
             tentativeNdjsonHeaderDiscard = false;
           }
@@ -1864,25 +2007,39 @@ export function createFrameReader(onMessage, onError) {
         continue;
       }
 
-      let lead = 0;
-      while (lead < buf.length) {
-        if (buf[lead] === 0x0d || buf[lead] === 0x0a) {
-          lead++;
-          continue;
-        }
-        if (buf[lead] === 0x20 || buf[lead] === 0x09) {
-          let j = lead;
-          while (j < buf.length && (buf[j] === 0x20 || buf[j] === 0x09)) j++;
-          if (j < buf.length && (buf[j] === 0x0a || buf[j] === 0x0d)) {
-            lead = buf[j] === 0x0d && j + 1 < buf.length && buf[j + 1] === 0x0a ? j + 2 : j + 1;
+      const stripLeadingBlankLines = () => {
+        let lead = 0;
+        while (lead < buf.length) {
+          if (buf[lead] === 0x0d || buf[lead] === 0x0a) {
+            lead++;
             continue;
           }
+          if (buf[lead] === 0x20 || buf[lead] === 0x09) {
+            let j = lead;
+            while (j < buf.length && (buf[j] === 0x20 || buf[j] === 0x09)) j++;
+            if (j < buf.length && (buf[j] === 0x0a || buf[j] === 0x0d)) {
+              lead = buf[j] === 0x0d && j + 1 < buf.length && buf[j + 1] === 0x0a ? j + 2 : j + 1;
+              continue;
+            }
+          }
+          break;
         }
-        break;
-      }
-      if (lead > 0) {
-        buf = buf.subarray(lead);
-        resyncAtBoundary = true;
+        if (lead > 0) {
+          buf = buf.subarray(lead);
+          resyncAtBoundary = true;
+        }
+      };
+      stripLeadingBlankLines();
+      if (buf.length === 0) break;
+      if (
+        (!awaitingHeaderResync || resyncAtBoundary) &&
+        buf.length >= 3 &&
+        buf[0] === 0xef &&
+        buf[1] === 0xbb &&
+        buf[2] === 0xbf
+      ) {
+        buf = buf.subarray(3);
+        stripLeadingBlankLines();
         if (buf.length === 0) break;
       }
 
@@ -1892,7 +2049,9 @@ export function createFrameReader(onMessage, onError) {
         let hdrMatch = null;
         let rm;
         while ((rm = resyncHdrRe.exec(latin)) !== null) {
-          const atBound = rm.index === 0 ? resyncAtBoundary : /[\r\n}\]]/.test(latin[rm.index - 1]);
+          const hasBomBefore = rm.index >= 3 && latin.slice(rm.index - 3, rm.index) === "\xef\xbb\xbf";
+          const boundIdx = hasBomBefore ? rm.index - 3 : rm.index;
+          const atBound = boundIdx === 0 ? resyncAtBoundary : /[\r\n}\]]/.test(latin[boundIdx - 1]);
           if (atBound) {
             hdrMatch = rm;
             break;
@@ -1938,9 +2097,7 @@ export function createFrameReader(onMessage, onError) {
         }
       }
 
-      let peek = 0;
-      while (peek < buf.length && (buf[peek] === 0x20 || buf[peek] === 0x09)) peek++;
-      const firstByte = peek < buf.length ? buf[peek] : null;
+      const { idx: peek, byte: firstByte } = peekJsonStart(buf);
       if (firstByte === 0x7b || firstByte === 0x5b) {
         const firstNl = buf.indexOf("\n");
         if (firstNl === -1) {
@@ -1959,6 +2116,8 @@ export function createFrameReader(onMessage, onError) {
             const err = new Error("NDJSON frame exceeded 10MB limit");
             if (onError) onError(err, detectedMode || "ndjson");
             else throw err;
+          } else {
+            pendingNdjsonLine = true;
           }
           break;
         }
@@ -1981,7 +2140,7 @@ export function createFrameReader(onMessage, onError) {
           else throw err;
           continue;
         }
-        const line = buf.subarray(0, firstNl).toString("utf8").trim();
+        const line = buf.subarray(0, firstNl).toString("utf8").trim().replace(/^\uFEFF/, "");
         buf = buf.subarray(firstNl + 1);
         resyncAtBoundary = true;
         if (awaitingHeaderResync || !line) continue;
@@ -2009,7 +2168,7 @@ export function createFrameReader(onMessage, onError) {
         const headerPreview = buf.subarray(0, MAX_HEADER_BYTES + 1).toString("utf8");
         const blockText = buf.subarray(0, Math.min(hdrEnd, MAX_FRAME_BYTES)).toString("utf8").replace(/\r/g, "");
         const hasCoreHeaderInBlock = /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(blockText);
-        const hasJsonLineInBlock = /(?:^|\n)[ \t]*[\[{]/.test(blockText);
+        const hasJsonLineInBlock = /(?:^|\n)[ \t]*\uFEFF?[ \t]*[\[{]/.test(blockText);
         const firstNlOversize = buf.indexOf(0x0a);
         const hasOversizedFirstHeaderLine =
           firstNlOversize > MAX_HEADER_BYTES &&
@@ -2050,7 +2209,7 @@ export function createFrameReader(onMessage, onError) {
       if (!hasSep && buf.length > MAX_HEADER_BYTES) {
         const oversizePreview = buf.subarray(0, MAX_HEADER_BYTES + 1).toString("utf8");
         const bufTextForJson = buf.subarray(0, Math.min(buf.length, MAX_FRAME_BYTES)).toString("utf8").replace(/\r/g, "");
-        const hasJsonLine = /(?:^|\n)[ \t]*[\[{]/.test(bufTextForJson);
+        const hasJsonLine = /(?:^|\n)[ \t]*\uFEFF?[ \t]*[\[{]/.test(bufTextForJson);
         const startsWithCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(head);
         const hasCoreHeader = startsWithCoreHeader || /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(bufTextForJson);
         const firstNlPreview = buf.indexOf(0x0a);
@@ -2081,7 +2240,7 @@ export function createFrameReader(onMessage, onError) {
           ? buf.subarray(0, Math.min(buf.length, MAX_HEADER_BYTES)).toString("utf8")
           : "";
       const headerSliceNorm = headerSlice.replace(/\r/g, "");
-      const hasPartialJsonLine = !hasSep && /(?:^|\n)[ \t]*[\[{]/.test(headerSliceNorm);
+      const hasPartialJsonLine = !hasSep && /(?:^|\n)[ \t]*\uFEFF?[ \t]*[\[{]/.test(headerSliceNorm);
       const startsWithCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(head);
       const hasPartialCoreHeader = !hasSep && /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(headerSliceNorm);
       const hasPartialHeader =
@@ -2096,7 +2255,7 @@ export function createFrameReader(onMessage, onError) {
       let isHeaderBlockWithSep = false;
       if (hasSep && hdrEnd <= MAX_HEADER_BYTES) {
         const hdrLines = headerSlice.split("\n").map((l) => l.replace(/\r$/, ""));
-        const hasJsonBodyLine = hdrLines.some((l) => /^[ \t]*[\[{]/.test(l));
+        const hasJsonBodyLine = hdrLines.some((l) => /^[ \t]*\uFEFF?[ \t]*[\[{]/.test(l));
         if (!hasJsonBodyLine) {
           if (detectedMode === "content-length") {
             isHeaderBlockWithSep = true;
@@ -2146,7 +2305,7 @@ export function createFrameReader(onMessage, onError) {
           else throw err;
           continue;
         }
-        const badLine = buf.subarray(0, firstNl).toString("utf8").trim();
+        const badLine = buf.subarray(0, firstNl).toString("utf8").trim().replace(/^\uFEFF/, "");
         buf = buf.subarray(firstNl + 1);
         resyncAtBoundary = true;
         if (awaitingHeaderResync || !badLine) continue;
@@ -2207,8 +2366,11 @@ export function createFrameReader(onMessage, onError) {
       resyncOversizeEmitted = false;
       resyncAtBoundary = true;
       const totalNeed = hdrEnd + sepLen + bodyLen;
-      if (buf.length < totalNeed) break;
-      const bodyStr = buf.subarray(hdrEnd + sepLen, totalNeed).toString("utf8");
+      if (buf.length < totalNeed) {
+        pendingBodyNeed = totalNeed;
+        break;
+      }
+      const bodyStr = buf.subarray(hdrEnd + sepLen, totalNeed).toString("utf8").trimStart().replace(/^\uFEFF/, "");
       buf = buf.subarray(totalNeed);
       let parsedBody;
       try {
@@ -2220,7 +2382,54 @@ export function createFrameReader(onMessage, onError) {
       }
       onMessage(parsedBody, "content-length");
     }
+  }
+
+  pushChunk.flush = () => {
+    pendingBodyNeed = 0;
+    pendingNdjsonLine = false;
+    coalescePending();
+    if (buf.length === 0) return;
+    let lead = 0;
+    while (lead < buf.length && (buf[lead] === 0x0d || buf[lead] === 0x0a || buf[lead] === 0x20 || buf[lead] === 0x09)) {
+      lead++;
+    }
+    if (lead > 0) buf = buf.subarray(lead);
+    if (buf.length === 0) return;
+    if (awaitingHeaderResync || discardingOversizedHeader || discardingOversizedLine || discardingOversizedArray) {
+      buf = Buffer.alloc(0);
+      return;
+    }
+    const { byte: firstByte } = peekJsonStart(buf);
+    if (detectedMode !== "content-length" && (firstByte === 0x7b || firstByte === 0x5b) && !buf.includes(0x0a)) {
+      if (buf.length > MAX_FRAME_BYTES) {
+        buf = Buffer.alloc(0);
+        const err = new Error("NDJSON frame exceeded 10MB limit");
+        if (onError) onError(err, detectedMode || "ndjson");
+        else throw err;
+        return;
+      }
+      const line = buf.toString("utf8").trim().replace(/^\uFEFF/, "");
+      buf = Buffer.alloc(0);
+      if (!line) return;
+      if (!detectedMode) detectedMode = "ndjson";
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch (err) {
+        if (onError) onError(err, detectedMode);
+        else throw err;
+        return;
+      }
+      onMessage(parsed, "ndjson");
+      return;
+    }
+    buf = Buffer.alloc(0);
+    const err = new Error("Unexpected EOF: truncated MCP frame");
+    if (onError) onError(err, detectedMode || "content-length");
+    else throw err;
   };
+
+  return pushChunk;
 }
 
 export function formatMcpResponse(payload, mode = "ndjson") {
@@ -2397,7 +2606,10 @@ function parseKey(src, i) {
   }
 }
 
-function parseValue(src, i) {
+const MAX_TOML_DEPTH = 64;
+
+function parseValue(src, i, depth = 0) {
+  if (depth > MAX_TOML_DEPTH) fail(src, i, "Maximum TOML nesting depth exceeded.");
   if (src.startsWith('"""', i)) return { kind: "string", ...parseMultilineString(src, i, '"') };
   if (src.startsWith("'''", i)) return { kind: "string", ...parseMultilineString(src, i, "'") };
   if (src[i] === '"') return { kind: "string", ...parseBasicString(src, i) };
@@ -2409,7 +2621,7 @@ function parseValue(src, i) {
       j = skipWsNlComments(src, j);
       if (src[j] === "]") return { kind: "array", value: items, end: j + 1 };
       if (j >= src.length) fail(src, i, "unterminated array");
-      const v = parseValue(src, j);
+      const v = parseValue(src, j, depth + 1);
       items.push(v.kind === "string" ? v.value : undefined);
       j = skipWsNlComments(src, v.end);
       if (src[j] === ",") j++;
@@ -2427,7 +2639,7 @@ function parseValue(src, i) {
       keys.push(k.path);
       j = skipWs(src, k.end);
       if (src[j] !== "=") fail(src, j, "expected '=' in an inline table");
-      const v = parseValue(src, skipWsNlComments(src, j + 1));
+      const v = parseValue(src, skipWsNlComments(src, j + 1), depth + 1);
       j = skipWsNlComments(src, v.end);
       if (src[j] === ",") j++;
       else if (src[j] !== "}") fail(src, j, "expected ',' or '}' in an inline table");
@@ -2650,7 +2862,7 @@ const MCP_PROJECT_ROOTS = {
   antigravity: [".agents", "mcp_config.json"],
 };
 
-export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cwd = process.cwd(), home = homedir() }) {
+export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cwd = process.cwd(), home } = {}) {
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : scope;
   if (normScope !== "user" && normScope !== "project") {
     throw new Error(`Unsupported --scope '${scope}'. Expected 'user' or 'project'.`);
@@ -2688,10 +2900,11 @@ export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cw
   if (cwd !== undefined && (cwd.trim().startsWith("--") || cwd.trim() === "-h")) {
     throw new Error(`Invalid value '${cwd}' for '--cwd' (looks like a CLI flag; provide an explicit path instead).`);
   }
-  if (normScope === "user" && (typeof home !== "string" || home.trim().length === 0)) {
+  const resolvedHome = normScope === "user" ? (home !== undefined ? home : safeHomedir()) : null;
+  if (normScope === "user" && (typeof resolvedHome !== "string" || resolvedHome.trim().length === 0)) {
     throw new Error("User home directory could not be resolved (HOME is empty).");
   }
-  const base = normScope === "user" ? resolve(home) : resolve(cwd);
+  const base = normScope === "user" ? resolve(resolvedHome) : resolve(cwd);
   const seen = new Set();
   const out = [];
   for (const key of requested) {
@@ -2723,11 +2936,19 @@ export const MCP_LEGACY_ROOTS = {
  * Finds `mcpServers.dsaf` entries in legacy locations (see MCP_LEGACY_ROOTS). Read-only, never throws: an unreadable,
  * oversized, symlinked or malformed file is skipped. Returns `[{ agent, scope, path, replacement, fix }]`.
  */
-export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = process.cwd(), home = homedir() } = {}) {
+export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = process.cwd(), home } = {}) {
   const sc = typeof scope === "string" ? scope.trim().toLowerCase() : scope;
   const legacy = MCP_LEGACY_ROOTS[sc];
   if (!legacy) return [];
-  const base = sc === "user" ? (typeof home === "string" && home.trim() ? resolve(home) : null) : typeof cwd === "string" && cwd.trim() ? resolve(cwd) : null;
+  const resolvedHome = sc === "user" ? (home !== undefined ? home : safeHomedir()) : null;
+  const base =
+    sc === "user"
+      ? typeof resolvedHome === "string" && resolvedHome.trim()
+        ? resolve(resolvedHome)
+        : null
+      : typeof cwd === "string" && cwd.trim()
+      ? resolve(cwd)
+      : null;
   if (!base) return [];
   const wanted = String(agent || "")
     .split(",")
@@ -2743,7 +2964,9 @@ export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = pr
       if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue; // a symlinked parent leads outside the scope root
       const lst = lstatSync(path);
       if (!lst.isFile() || lst.size > 2_000_000) continue;
-      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      const decoded = decodeTextBytes(readFileSync(path));
+      if (decoded === null) continue;
+      const parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
       const servers = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.mcpServers : null;
       if (!servers || typeof servers !== "object" || Array.isArray(servers) || !Object.hasOwn(servers, "dsaf")) continue;
     } catch {
@@ -2959,7 +3182,12 @@ export function installMcpConfig(opts = {}) {
   // Pinned user-scope entries only: project scope (committed, shared) and unpinned specs (--track-latest, dist-tags) keep the form above.
   const binPath = opts.dsafBin || DSAF_BIN;
   const userLaunch = !/^@cyberskill\/dsaf@v?\d/.test(pkgSpec) ? null : isStableInstallPath(binPath, opts.tmpRoots) ? "path" : "npx-prefix";
-  const prefixDir = userLaunch === "npx-prefix" && targets.some((t) => t.scope === "user") ? join(resolve(opts.home || homedir()), ".dsaf", "npx") : null;
+  const hasUserTarget = targets.some((t) => t.scope === "user");
+  const userHome = hasUserTarget ? (opts.home !== undefined ? opts.home : safeHomedir()) : null;
+  const prefixDir =
+    userLaunch === "npx-prefix" && hasUserTarget && typeof userHome === "string" && userHome.trim()
+      ? join(resolve(userHome), ".dsaf", "npx")
+      : null;
   const userEntry =
     userLaunch === "path"
       ? { command: "node", args: [binPath, "mcp"] }
@@ -2991,7 +3219,11 @@ export function installMcpConfig(opts = {}) {
       if (cfgStat.size > 2_000_000) {
         throw new Error(`Existing MCP config exceeds 2 MB safety limit (${cfgStat.size} bytes): ${t.path}`);
       }
-      existingRaw = readFileSync(t.path, "utf8");
+      const decoded = decodeTextBytes(readFileSync(t.path));
+      if (decoded === null) {
+        throw new Error(`Existing MCP config is not valid text (binary NUL bytes): ${t.path}`);
+      }
+      existingRaw = decoded;
     }
     if (t.format === "toml") {
       const entry = t.scope === "user" ? userEntry : serverEntry;
@@ -3010,7 +3242,7 @@ export function installMcpConfig(opts = {}) {
       continue;
     }
     if (existingRaw !== null) {
-      const raw = existingRaw.trim();
+      const raw = existingRaw.replace(/^\uFEFF/, "").trim();
       if (raw) {
         let parsed;
         try {
@@ -3040,40 +3272,54 @@ export function installMcpConfig(opts = {}) {
     planned.push({ t, merged });
   }
   const results = [];
-  const ensureSafePrefixDir = (dirPath) => {
+  const ensureSafePrefixDir = (dirPath, create = true) => {
+    const parent = dirname(dirPath);
+    if (parent !== dirPath) {
+      try {
+        const pSt = lstatSync(parent);
+        if (pSt.isSymbolicLink()) throw new Error(`Refusing symlinked parent for npx --prefix directory: ${parent}`);
+        if (!pSt.isDirectory()) throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
+      } catch (pErr) {
+        if (pErr?.code === "ENOTDIR") throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
+        if (pErr?.code !== "ENOENT") throw pErr;
+      }
+    }
     try {
       const st = lstatSync(dirPath);
       if (st.isSymbolicLink() || !st.isDirectory()) {
         throw new Error(`Refusing unsafe npx --prefix directory: ${dirPath}`);
       }
     } catch (err) {
-      if (err?.code !== "ENOENT") throw err;
-      const parent = dirname(dirPath);
-      if (parent !== dirPath) {
-        try {
-          const pSt = lstatSync(parent);
-          if (pSt.isSymbolicLink()) throw new Error(`Refusing symlinked parent for npx --prefix directory: ${parent}`);
-        } catch (pErr) {
-          if (pErr?.code !== "ENOENT") throw pErr;
-        }
+      if (err?.code === "ENOTDIR") {
+        throw new Error(`Refusing unsafe npx --prefix directory: ${dirPath}`);
       }
+      if (err?.code !== "ENOENT") throw err;
     }
-    mkdirSync(dirPath, { recursive: true });
+    if (create) mkdirSync(dirPath, { recursive: true });
   };
+  if (prefixDir && planned.some(({ t }) => t.scope === "user" && userLaunch === "npx-prefix")) {
+    ensureSafePrefixDir(prefixDir, !opts.dryRun);
+  }
   for (const { t, merged, toml } of planned) {
     const launch = t.scope === "user" ? userLaunch : null;
     if (!opts.dryRun && toml) {
-      if (launch === "npx-prefix") ensureSafePrefixDir(prefixDir);
       if (toml.changed) {
         mkdirSync(dirname(t.path), { recursive: true });
         writeConfigTextAtomic(t.path, toml.text, t.scope === "project" ? projectRoot : null);
       }
     } else if (!opts.dryRun) {
-      if (launch === "npx-prefix") ensureSafePrefixDir(prefixDir); // npx fails with ENOENT when the --prefix directory is missing
       mkdirSync(dirname(t.path), { recursive: true });
       writeConfigTextAtomic(t.path, JSON.stringify(merged, null, 2) + "\n", t.scope === "project" ? projectRoot : null, 0o666);
     }
-    const stale = t.scope === "custom" ? [] : findStaleMcpConfigs({ agent: t.agent, scope: t.scope, cwd: projectRoot || opts.cwd, home: opts.home || homedir() });
+    const stale =
+      t.scope === "custom"
+        ? []
+        : findStaleMcpConfigs({
+            agent: t.agent,
+            scope: t.scope,
+            cwd: projectRoot || opts.cwd,
+            home: t.scope === "user" ? (opts.home !== undefined ? opts.home : safeHomedir()) : null,
+          });
     results.push({
       agent: t.agent,
       scope: t.scope,
@@ -3135,16 +3381,21 @@ function writeConfigTextAtomic(targetPath, text, projectRoot = null, defaultMode
 
 function writeStdout(chunk) {
   return new Promise((resolveWrite) => {
-    if (!process.stdout || process.stdout.destroyed || !process.stdout.writable) {
+    if (!process.stdout || process.stdout.destroyed || process.stdout.writableEnded || !process.stdout.writable) {
       resolveWrite();
       return;
     }
     const done = () => {
-      process.stdout.off("error", done);
+      process.stdout.off("error", onWriteError);
       resolveWrite();
     };
-    process.stdout.once("error", done);
-    process.stdout.write(chunk, done);
+    const onWriteError = () => done();
+    process.stdout.once("error", onWriteError);
+    try {
+      process.stdout.write(chunk, done);
+    } catch {
+      done();
+    }
   });
 }
 
@@ -3153,6 +3404,15 @@ function runStdioServer() {
   let queue = Promise.resolve();
   let pendingCount = 0;
   let stdinEnded = false;
+  process.stdout.on("error", (err) => {
+    if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
+      process.exit(0);
+    }
+  });
+  process.stdin.on("error", () => {
+    stdinEnded = true;
+    queue.then(() => process.exit(0));
+  });
   const enqueue = (task) => {
     pendingCount++;
     if (pendingCount >= 16) process.stdin.pause();
@@ -3207,6 +3467,7 @@ function runStdioServer() {
   process.stdin.on("data", (chunk) => push(chunk));
   process.stdin.on("end", () => {
     stdinEnded = true;
+    if (typeof push.flush === "function") push.flush();
     queue.then(() => writeStdout("")).then(() => process.exit(0));
   });
 }
@@ -3260,6 +3521,7 @@ if (isEntrypoint) {
             createMcpDispatcher,
             formatMcpResponse,
             installMcpConfig,
+            isDisallowedInspectHost,
             isStableInstallPath,
             MAX_FRAME_BYTES,
             MCP_SERVER_VERSION,
@@ -3293,9 +3555,10 @@ if (isEntrypoint) {
         if (values.json) {
           process.stdout.write(JSON.stringify({ schema: "dsaf-mcp-install/1", results }, null, 2) + "\n");
         } else {
+          const { escCtl } = await import("./term-safe.mjs");
           for (const r of results) {
-            console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${r.agent}/${r.scope}) -> ${r.path}${r.unchanged ? " (already up to date)" : ""}`);
-            for (const st of r.stale || []) console.log(`Note: stale DSAF MCP entry in ${st.path}. ${st.fix}`);
+            console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${escCtl(r.agent)}/${escCtl(r.scope)}) -> ${escCtl(r.path)}${r.unchanged ? " (already up to date)" : ""}`);
+            for (const st of r.stale || []) console.log(`Note: stale DSAF MCP entry in ${escCtl(st.path)}. ${escCtl(st.fix)}`);
           }
           if (results.some((r) => r.launch === "npx-prefix")) {
             console.log("Note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run this command to get an entry that starts the installed copy by path.");

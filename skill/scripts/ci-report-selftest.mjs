@@ -7,12 +7,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { AGENT_CONFIG_DIRS, agentConfigDirIn, findGitRoot, runSafeGit } from "./ci-report.mjs";
+import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -882,30 +883,37 @@ export function runSelfTest({
     mkdirSync(r25Outside, { recursive: true });
     const r25OutTarget = join(r25Outside, "secret.json");
     writeFileSync(r25OutTarget, "{}", "utf8");
-    symlinkSync(r25OutTarget, join(r25Repo, "live-leaf.json"));
-    symlinkSync(join(r25Outside, "missing.json"), join(r25Repo, "broken-leaf.json"));
-    symlinkSync(r25Outside, join(r25Repo, "esc-dir"));
-    assert.throws(() => assertWritableOutputFile(join(r25Repo, "live-leaf.json"), "--out"), /Refusing symlinked output path/);
-    assert.throws(() => assertWritableOutputFile(join(r25Repo, "broken-leaf.json"), "--out"), /Refusing symlinked output path/);
-    assert.throws(() => assertWritableOutputFile(join(r25Repo, "esc-dir/out.json"), "--out", { rootDir: r25Repo }), /escapes repository root/);
-    assert.throws(() => assertWritableOutputDir(join(r25Repo, "esc-dir"), "--out"), /Refusing symlinked output path/);
+    if (trySymlink(r25OutTarget, join(r25Repo, "live-leaf.json"), "file")) {
+      assert.throws(() => assertWritableOutputFile(join(r25Repo, "live-leaf.json"), "--out"), /Refusing symlinked output path/);
+    }
+    if (trySymlink(join(r25Outside, "missing.json"), join(r25Repo, "broken-leaf.json"), "file", true)) {
+      assert.throws(() => assertWritableOutputFile(join(r25Repo, "broken-leaf.json"), "--out"), /Refusing symlinked output path/);
+    }
+    const r25EscDirOk = trySymlink(r25Outside, join(r25Repo, "esc-dir"), "dir");
+    if (r25EscDirOk) {
+      assert.throws(() => assertWritableOutputFile(join(r25Repo, "esc-dir/out.json"), "--out", { rootDir: r25Repo }), /escapes repository root/);
+      assert.throws(() => assertWritableOutputDir(join(r25Repo, "esc-dir"), "--out"), /Refusing symlinked output path/);
+    }
     assert.equal(isDirectCliEntry(CI_REPORT_MODULE_URL, resolve(fileURLToPath(CI_REPORT_MODULE_URL))), true);
     const r25SelfSym = join(r25Repo, "ci-report-sym.mjs");
-    symlinkSync(fileURLToPath(CI_REPORT_MODULE_URL), r25SelfSym);
-    assert.equal(isDirectCliEntry(CI_REPORT_MODULE_URL, r25SelfSym), true);
+    if (trySymlink(fileURLToPath(CI_REPORT_MODULE_URL), r25SelfSym, "file")) {
+      assert.equal(isDirectCliEntry(CI_REPORT_MODULE_URL, r25SelfSym), true);
+    }
 
     // Round 26 regressions (A2-H1 symlinked rootDir containment + A2-M9 '24 contraction waiver)
     const r26SymRoot = join(r25SecDir, "sym-repo");
-    symlinkSync(r25Repo, r26SymRoot);
     const realRepo = realpathSync(r25Repo);
-    assert.throws(
-      () => assertWritableOutputFile(join(realRepo, "esc-dir/pwn.json"), "--out", { rootDir: r26SymRoot }),
-      /escapes repository root/
-    );
-    assert.throws(
-      () => assertWritableOutputDir(join(realRepo, "esc-dir/sub"), "--out-dir", { rootDir: r26SymRoot }),
-      /escapes repository root/
-    );
+    const r26SymRootOk = trySymlink(r25Repo, r26SymRoot, "dir");
+    if (r25EscDirOk && r26SymRootOk) {
+      assert.throws(
+        () => assertWritableOutputFile(join(realRepo, "esc-dir/pwn.json"), "--out", { rootDir: r26SymRoot }),
+        /escapes repository root/
+      );
+      assert.throws(
+        () => assertWritableOutputDir(join(realRepo, "esc-dir/sub"), "--out-dir", { rootDir: r26SymRoot }),
+        /escapes repository root/
+      );
+    }
     const r26YearProse = '<p>Class of \'24</p> <!-- hidden comment --> {/* dsaf-ignore dsaf/important-override -- intentional override */}';
     assert.doesNotMatch(stripCommentsPreservingLines(r26YearProse), /hidden comment/);
     assert.equal(parseInlineIgnores(r26YearProse).length, 1);
@@ -923,16 +931,18 @@ export function runSelfTest({
     assert.equal(parseInlineIgnores(r27CssInJs).length, 1);
     const r27ImpCssInJs = extractImportantStyleSurfacePreservingLines('const Box = styled.div`/* color: #111 !important; */ color: var(--fg);`;', false);
     assert.doesNotMatch(r27ImpCssInJs, /!important/);
-    const r27SarifSym = formatSarif(
-      [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
-      { repoRoot: r26SymRoot }
-    );
-    assert.equal(r27SarifSym.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "page.html");
-    const r27GhSym = formatGithubAnnotations(
-      [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
-      { repoRoot: r26SymRoot }
-    );
-    assert.match(r27GhSym, /^::error file=page\.html,/);
+    if (r26SymRootOk) {
+      const r27SarifSym = formatSarif(
+        [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
+        { repoRoot: r26SymRoot }
+      );
+      assert.equal(r27SarifSym.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "page.html");
+      const r27GhSym = formatGithubAnnotations(
+        [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
+        { repoRoot: r26SymRoot }
+      );
+      assert.match(r27GhSym, /^::error file=page\.html,/);
+    }
 
     // Round 28 regressions (A2-H1 open-markup /* and // with balanced children and >8KB prose; A2-L1 <style> /* comment */ consistency)
     const r28BalancedSlashStar = 'export const Card = () => (\n  <div>\n    Pattern: foo/*\n    <span className="transition-all outline-none">Danger</span>\n    Pattern: bar*/\n  </div>\n);';
@@ -1326,6 +1336,36 @@ export function runSelfTest({
       assert.match(r.active[1].message, why);
     }
 
+    // C-02 / C-03 / C-04 / C-29: normalized tiers & ruleIds, waivers.dir containment, locked floor-waiver-rejected, custom/* waivers, ././ normalization
+    {
+      const upperFloor = { file: "src/legacy/a.css", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "floor" };
+      const c03UpperFloorRej = d5Run([d5FloorEntry], [upperFloor], { allowFloorWaivers: false });
+      assert.equal(c03UpperFloorRej.waived.length, 0, "C-03: uppercase tier FLOOR must still trigger Floor gate");
+      assert.deepEqual(c03UpperFloorRej.active.map((f) => f.ruleId), ["DSAF/NO-TRANSITION-ALL", "dsaf/floor-waiver-rejected"]);
+
+      const upperReflex = { file: "src/legacy/a.css", line: 2, ruleId: "DSAF/HARDCODED-COLOR", tier: "REFLEX", severity: "warning", message: "hex" };
+      const c03UpperMatch = d5Run([{ ...d5Ok, expires: "2026-07-01" }], [upperReflex]);
+      assert.equal(c03UpperMatch.waived.length, 1, "C-03: uppercase ruleId must normalize and match waiver");
+
+      const outsideFinding = { file: "../outside.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "hex" };
+      const c03Outside = d5Run([{ ...d5Ok, files: ["**"] }], [outsideFinding]);
+      assert.equal(c03Outside.waived.length, 0, "C-03: findings escaping waivers.dir must never be waived");
+
+      const c02Locked = d5Run([d5FloorEntry], [d5Floor], {
+        allowFloorWaivers: false,
+        config: { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } },
+      });
+      assert.ok(c02Locked.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"), "C-02: locked allowFloorWaivers blocks rules['dsaf/floor-waiver-rejected']: 'off'");
+
+      const c04CustomEntry = { rule: "custom/no-ml", files: ["src/**"], reason: "migrating spacing utilities cleanly", owner: "ui-team" };
+      assert.equal(parseWaivers({ waivers: [c04CustomEntry] }, ".dsaf/waivers.json", { customRules: [{ id: "custom/no-ml", level: "warn" }] }).length, 1, "C-04: parseWaivers accepts custom/* via opts.customRules");
+      d5Write([c04CustomEntry]);
+      assert.equal(loadWaivers(join(d5Root, "src"), { customRules: [{ id: "custom/no-ml", level: "warn" }] }).entries.length, 1, "C-04: loadWaivers accepts custom/* via opts.customRules");
+
+      const c29MultiDot = parseWaivers({ waivers: [{ rule: "dsaf/hardcoded-color", file: "././src/legacy/a.css", snippetHash: waiverSnippetHash("  color: #ff00aa;"), reason: d5Ok.reason, owner: d5Ok.owner }] });
+      assert.equal(c29MultiDot[0].file, "src/legacy/a.css", "C-29: strip all leading ./ prefixes");
+    }
+
     const d5Hash = waiverSnippetHash("  color: #ff00aa;");
     const d5Snip = [{ rule: "dsaf/hardcoded-color", file: "src/legacy/a.css", snippetHash: `sha256:${d5Hash}`, reason: d5Ok.reason, owner: d5Ok.owner }];
     assert.equal(d5Run(d5Snip, [d5Reflex]).waived.length, 1, "D5: file + snippetHash waives the matching line");
@@ -1347,8 +1387,9 @@ export function runSelfTest({
     assert.throws(() => loadWaivers(d5Root), /cannot be read as JSON/);
     rmSync(join(d5Root, ".dsaf", "waivers.json"));
     writeFileSync(join(scratch, "d5-outside.json"), JSON.stringify({ waivers: [d5Ok] }));
-    symlinkSync(join(scratch, "d5-outside.json"), join(d5Root, ".dsaf", "waivers.json"));
-    assert.throws(() => loadWaivers(d5Root), /not a link/);
+    if (trySymlink(join(scratch, "d5-outside.json"), join(d5Root, ".dsaf", "waivers.json"), "file")) {
+      assert.throws(() => loadWaivers(d5Root), /not a link/);
+    }
 
     // Round 39 (R38-A2-M1 Svelte bracketed directive in open markup cursor + R38-A2-L3 nested &:root vars-only masking):
     const r39Svelte = [
@@ -1379,12 +1420,14 @@ export function runSelfTest({
     mkdirSync(join(r41Out, "sub"), { recursive: true });
     mkdirSync(r41Root, { recursive: true });
     writeFileSync(join(r41Out, "secret.txt"), "secret");
-    symlinkSync(join(r41Out, "sub"), join(r41Root, "sym"));
-    assert.throws(
-      () => assertPathWithinRoot(r41Root, `${r41Root}/sym/../secret.txt`),
-      /escapes repository root/i,
-      "R41 A2-M6: sym/.. must resolve symlink before collapsing .. and throw escape error"
-    );
+    const r41SymOk = trySymlink(join(r41Out, "sub"), join(r41Root, "sym"), "dir");
+    if (r41SymOk) {
+      assert.throws(
+        () => assertPathWithinRoot(r41Root, `${r41Root}/sym/../secret.txt`),
+        /escapes repository root/i,
+        "R41 A2-M6: sym/.. must resolve symlink before collapsing .. and throw escape error"
+      );
+    }
     const r41Sarif = formatSarif(
       [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: r41Root, line: 1, message: "msg" }],
       { repoRoot: r41Root }
@@ -1410,12 +1453,13 @@ export function runSelfTest({
 
     // Round 43 (R42-A4-M1 alias/canonical ancestor check in assertWritableOutputTarget, R42-A4-M2 hasOwnProperty RULE_CATALOG, R42-A4-M3 finite integer lines, R42-A4-L4 ././ and file: URI):
     const r43AliasToRoot = join(scratch, "r43-alias-to-root");
-    symlinkSync(r41Root, r43AliasToRoot);
-    assert.throws(
-      () => assertWritableOutputFile(join(r43AliasToRoot, "sym", "secret.txt"), "--sarif", { rootDir: r41Root }),
-      /escapes repository root/i,
-      "R43 A4-M1: symlink alias pointing into rootDir then escaping via internal symlink must throw"
-    );
+    if (r41SymOk && trySymlink(r41Root, r43AliasToRoot, "dir")) {
+      assert.throws(
+        () => assertWritableOutputFile(join(r43AliasToRoot, "sym", "secret.txt"), "--sarif", { rootDir: r41Root }),
+        /escapes repository root/i,
+        "R43 A4-M1: symlink alias pointing into rootDir then escaping via internal symlink must throw"
+      );
+    }
     const r43ExtOut = assertWritableOutputFile(join(r41Out, "legit-ext.sarif"), "--sarif", { rootDir: r41Root });
     assert.ok(r43ExtOut.endsWith("legit-ext.sarif"));
 
@@ -7620,14 +7664,14 @@ export function runSelfTest({
       mkdirSync(join(secDir, ".git"), { recursive: true });
       mkdirSync(join(secDir, "apps", "web"), { recursive: true });
       mkdirSync(outEscape, { recursive: true });
-      symlinkSync(outEscape, join(secDir, "evil-rel"));
-      assert.throws(
-        () => assertWritableOutputFile(join(secDir, "apps", "web", "..", "..", "evil-rel", "leak.sarif"), "--sarif", { rootDir: join(secDir, "apps", "web") }),
-        /escapes repository root/,
-        "subdirectory audit must enforce enclosing git root against ../symlink escape"
-      );
-      if (process.platform !== "win32") {
-        symlinkSync(outEscape, join(secDir, "out\\dir"));
+      if (trySymlink(outEscape, join(secDir, "evil-rel"), "dir")) {
+        assert.throws(
+          () => assertWritableOutputFile(join(secDir, "apps", "web", "..", "..", "evil-rel", "leak.sarif"), "--sarif", { rootDir: join(secDir, "apps", "web") }),
+          /escapes repository root/,
+          "subdirectory audit must enforce enclosing git root against ../symlink escape"
+        );
+      }
+      if (process.platform !== "win32" && trySymlink(outEscape, join(secDir, "out\\dir"), "dir")) {
         assert.throws(
           () => assertWritableOutputFile(join(secDir, "out\\dir", "leak.sarif"), "--sarif", { rootDir: secDir }),
           /escapes repository root/,
@@ -7638,8 +7682,9 @@ export function runSelfTest({
       writeValidatedOutputFile(regTarget, "hello\n", { rootDir: join(secDir, "apps", "web") });
       assert.equal(readFileSync(regTarget, "utf8"), "hello\n");
       const symTarget = join(secDir, "apps", "web", "sym.txt");
-      symlinkSync(regTarget, symTarget);
-      assert.throws(() => writeValidatedOutputFile(symTarget, "nope", { rootDir: join(secDir, "apps", "web") }), /Refusing symlinked/);
+      if (trySymlink(regTarget, symTarget, "file")) {
+        assert.throws(() => writeValidatedOutputFile(symTarget, "nope", { rootDir: join(secDir, "apps", "web") }), /Refusing symlinked/);
+      }
 
       // Round 5 dense format checks: catalog-only schemas keep floor=0 and expose CATALOG_RULES; export/diff/inspect preserve payloads
       const manDense = formatDenseOutput({
@@ -7781,46 +7826,49 @@ export function runSelfTest({
       const shallowRealDir = join(sarifGitRoot, "packages/real-ui");
       mkdirSync(shallowRealDir, { recursive: true });
       const shallowLink = join(sarifGitRoot, "alias-ui");
-      symlinkSync(shallowRealDir, shallowLink);
-      const shallowApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
-        reportRoot: shallowLink,
-        absPath: (f) => resolve(shallowLink, f.file),
-      });
-      const shallowSarif = formatSarif(shallowApplied.active, { repoRoot: shallowLink });
-      assert.deepEqual(
-        shallowSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
-        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
-        "R14-ENG-M5: shallow symlink to deeper real dir must map central waiver into %SRCROOT%"
-      );
-      assert.match(formatGithubAnnotations(shallowApplied.active, { repoRoot: shallowLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      if (trySymlink(shallowRealDir, shallowLink, "dir")) {
+        const shallowApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
+          reportRoot: shallowLink,
+          absPath: (f) => resolve(shallowLink, f.file),
+        });
+        const shallowSarif = formatSarif(shallowApplied.active, { repoRoot: shallowLink });
+        assert.deepEqual(
+          shallowSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
+          { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+          "R14-ENG-M5: shallow symlink to deeper real dir must map central waiver into %SRCROOT%"
+        );
+        assert.match(formatGithubAnnotations(shallowApplied.active, { repoRoot: shallowLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      }
 
       const deepRealUi = join(sarifGitRoot, "ui");
       mkdirSync(deepRealUi, { recursive: true });
       mkdirSync(join(sarifGitRoot, "deep/alias"), { recursive: true });
       const deepLink = join(sarifGitRoot, "deep/alias/ui");
-      symlinkSync(deepRealUi, deepLink);
-      const deepApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
-        reportRoot: deepLink,
-        absPath: (f) => resolve(deepLink, f.file),
-      });
-      const deepSarif = formatSarif(deepApplied.active, { repoRoot: deepLink });
-      assert.deepEqual(
-        deepSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
-        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
-        "R14-ENG-M5: deep symlink to shallower real dir must map central waiver into %SRCROOT%"
-      );
-      assert.match(formatGithubAnnotations(deepApplied.active, { repoRoot: deepLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      if (trySymlink(deepRealUi, deepLink, "dir")) {
+        const deepApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
+          reportRoot: deepLink,
+          absPath: (f) => resolve(deepLink, f.file),
+        });
+        const deepSarif = formatSarif(deepApplied.active, { repoRoot: deepLink });
+        assert.deepEqual(
+          deepSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
+          { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+          "R14-ENG-M5: deep symlink to shallower real dir must map central waiver into %SRCROOT%"
+        );
+        assert.match(formatGithubAnnotations(deepApplied.active, { repoRoot: deepLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      }
 
       // R15-ENG-L2: waivers: null and broken .dsaf/waivers.json symlink reject instead of falling back
       assert.throws(() => parseWaivers({ waivers: null }), /must be \{ "waivers":/);
       const brokenWSub = join(sarifSub, "broken-waiver-pkg");
       mkdirSync(join(brokenWSub, ".dsaf"), { recursive: true });
-      symlinkSync(join(scratch, "nonexistent-waivers.json"), join(brokenWSub, ".dsaf", "waivers.json"));
-      assert.throws(
-        () => loadWaivers(brokenWSub),
-        (err) => Boolean(err && String(err.waiverFile || "").includes(".dsaf")),
-        "R15-ENG-L2: broken .dsaf/waivers.json symlink must throw rather than fall back to ancestor waiver"
-      );
+      if (trySymlink(join(scratch, "nonexistent-waivers.json"), join(brokenWSub, ".dsaf", "waivers.json"), "file", true)) {
+        assert.throws(
+          () => loadWaivers(brokenWSub),
+          (err) => Boolean(err && String(err.waiverFile || "").includes(".dsaf")),
+          "R15-ENG-L2: broken .dsaf/waivers.json symlink must throw rather than fall back to ancestor waiver"
+        );
+      }
 
       // R15-ENG-M2: applyIgnores honors dsaf/unused-ignore: "off" while keeping dsaf/waiver-malformed
       const offUnusedBoth = applyIgnores(
@@ -8024,6 +8072,16 @@ export function runSelfTest({
         ["dsaf/no-transition-all", "dsaf/hardcoded-color"],
         "R20-ENG-L1: off config rules for waiver-reason-weak and floor-waiver-rejected must suppress meta-findings"
       );
+      const c02InlineLocked = applyIgnores(
+        [{ file: "c.css", line: 2, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" }],
+        "/* dsaf-ignore dsaf/no-transition-all -- ok */\n.c1 { transition: all 0.2s; }\n",
+        "c.css",
+        { profile: "strict", config: { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } } }
+      );
+      assert.ok(
+        c02InlineLocked.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        "C-02: inline applyIgnores with locked allowFloorWaivers must retain dsaf/floor-waiver-rejected"
+      );
 
       // R21-SEC-M1 / M2: parseInlineIgnores linear scaling on 2.5k JSX comment expressions + bounded nested template style recursion
       const jsx2500 = `${"{/* ok */}\n<div />\n".repeat(2500)}/* dsaf-ignore dsaf/off-grid-spacing -- spacing token pending */\n`;
@@ -8156,8 +8214,11 @@ export function runSelfTest({
         assert.match(ok(runSafeGit(fx.normal, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]), "ls-files"), /src\/new\.html/);
         ok(runSafeGit(fx.normal, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--", "."]), "diff-tree");
         ok(runSafeGit(fx.normal, ["merge-base", "main", "HEAD"]), "merge-base");
-        assert.equal(ok(runSafeGit(fx.normal, ["-c", "core.quotePath=false", "show", "--no-textconv", "main:./src/a.css"]), "show"), ".a { color: red; }\n");
-        ok(runSafeGit(fx.normal, ["show", "--stat", "HEAD"]), "show commit");
+        assert.equal(ok(runSafeGit(fx.normal, ["-c", "core.quotePath=false", "show", "main:./src/a.css"]), "show"), ".a { color: red; }\n");
+        ok(runSafeGit(fx.normal, ["show", "HEAD"]), "show commit");
+        ok(runSafeGit(fx.normal, ["show", "--textconv", "HEAD:src/a.css"]), "show --textconv ignored");
+        ok(runSafeGit(fx.normal, ["show", "--ext-diff", "HEAD"]), "show --ext-diff ignored");
+        ok(runSafeGit(fx.unborn, ["status", "--porcelain", "-uall", "--", "."]), "status (unborn)");
         ok(runSafeGit(fx.unborn, ["status", "--porcelain", "-uall", "--", "."]), "status (unborn)");
         ok(runSafeGit(fx.superproject, ["diff", "--name-only", "HEAD"]), "diff (superproject)");
         assert.equal(ok(runSafeGit(fx.superproject, ["status", "--porcelain"]), "status (superproject)"), "", "a submodule is not looked into");
@@ -8231,6 +8292,532 @@ export function runSelfTest({
       mkdirSync(join(ad, "repo/.github/.git"), { recursive: true });
       assert.equal(agentConfigDirIn(join(ad, "repo/.github/reports")), ".github", "a .github inside another repository stays configuration");
       if (process.platform === "win32") assert.equal(agentConfigDirIn(join(ad, "repo/.claude. /rules")), ".claude. ", "Windows drops trailing dots and spaces");
+    }
+
+    // C-12 / C-13 / C-14 / C-29: lock propagation, uppercase ruleIds, data: URI encoding, col/empty-code/ERR_INVALID_ARG_VALUE
+    {
+      // C-12: locked customRules holds custom/* findings in vendored and story/example files
+      assert.equal(
+        vendoredHeldByLock({ ruleId: "custom/no-ml", tier: "reflex" }, { marker: "marker" }, { locked: ["customRules"] }),
+        true,
+        "C-12: vendoredHeldByLock must enforce locked: ['customRules']"
+      );
+      const fkCustomRes = applyFileKindDemotion(
+        [{ ruleId: "custom/no-ml", tier: "reflex", severity: "warning", file: "Button.stories.tsx", line: 1 }],
+        { config: { locked: ["customRules"] } }
+      );
+      assert.equal(fkCustomRes.heldByLock, 1, "C-12: fileKindHeldByLock must enforce locked: ['customRules']");
+      assert.equal(fkCustomRes.findings[0].tier, "reflex");
+      const fkEslintRej = applyFileKindDemotion(
+        [
+          {
+            ruleId: "dsaf/floor-waiver-rejected",
+            tier: "floor",
+            severity: "error",
+            waiverSource: "eslint-disable",
+            targetRuleId: "dsaf/a11y-click-events-have-key-events",
+            file: "Card.stories.tsx",
+            line: 2,
+          },
+        ],
+        { config: { lowerStoryFloor: true, locked: ["dsaf/floor-waiver-rejected"] } }
+      );
+      assert.equal(fkEslintRej.heldByLock, 1, "C-12: eslint-disable rejection must remain held when dsaf/floor-waiver-rejected is locked");
+      assert.equal(fkEslintRej.findings[0].tier, "floor");
+
+      // C-13: ruleGatesInProfile, ruleIsNewerThan, applyGateProfile normalize uppercase ruleIds
+      assert.equal(ruleGatesInProfile("DSAF/NO-TRANSITION-ALL", "wcag22-aa"), false, "C-13: uppercase engineering rule must not gate under wcag22-aa");
+      assert.equal(ruleIsNewerThan("DSAF/HARDCODED-COLOR", [2020, 1]), true, "C-13: ruleIsNewerThan normalizes uppercase ruleId");
+      const profUpper = applyGateProfile([{ ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error" }], "wcag22-aa");
+      assert.equal(profUpper[0].tier, "reflex", "C-13: applyGateProfile demotes uppercase Floor ruleId/tier");
+
+      // C-14: formatSarif percent-encodes disallowed RFC 3986 chars on data: URIs while keeping valid %XX
+      const dataSarif = formatSarif([{ ruleId: "dsaf/a11y-image-alt", file: "data:text/html,<button>Click %20</button>", line: 1 }]);
+      const dataUri = dataSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri;
+      assert.equal(dataUri, "data:text/html,%3Cbutton%3EClick%20%20%3C/button%3E", "C-14: data: URI encodes <, >, space and preserves %20");
+
+      // C-29: formatMdCodeSpan empty fallback, f.col annotation fallback, ERR_INVALID_ARG_VALUE -> exit 2
+      assert.notEqual(formatMdCodeSpan("", true), "``", "C-29: empty formatMdCodeSpan must not emit bare ``");
+      assert.equal(formatMdCodeSpan("", true), "—");
+      const ghCol = formatGithubAnnotations([{ ruleId: "dsaf/no-transition-all", tier: "floor", file: "a.css", line: 2, col: 7, message: "m" }]);
+      assert.match(ghCol, /,line=2,col=7,title=/, "C-29: formatGithubAnnotations reads f.col when f.column is absent");
+      const nulErr = Object.assign(new TypeError("The argument 'path' must be a string or Uint8Array without null bytes"), { code: "ERR_INVALID_ARG_VALUE" });
+      assert.equal(errorExitCode(nulErr), 2, "C-29: ERR_INVALID_ARG_VALUE maps to exit 2");
+    }
+
+    // Round 2 regressions (C2-06, C2-07, C2-08, C2-21, S2-02, #97 maskCssUrlsPreservingLines)
+    {
+      // C2-06: runSafeGit strips --textconv/--ext-diff and submodule filters on diff-files and diff-index
+      const gitFxRoot = join(scratch, "c2-06-hostile-git");
+      mkdirSync(gitFxRoot, { recursive: true });
+      const fx = buildHostileGitFixtures(gitFxRoot);
+      if (fx) {
+        fx.reset();
+        runSafeGit(fx.normal, ["diff-files", "--textconv", "-p", "--", "src/a.css"]);
+        runSafeGit(fx.normal, ["diff-index", "--ext-diff", "-p", "HEAD", "--", "src/a.css"]);
+        runSafeGit(fx.superproject, ["diff-files", "-p"]);
+        runSafeGit(fx.superproject, ["diff-index", "-p", "HEAD"]);
+        assert.deepEqual(fx.markers(), [], "C2-06: diff-files and diff-index must never invoke repo textconv/ext-diff/submodule filters");
+        const cleanDiffIdx = runSafeGit(fx.normal, ["diff-index", "--name-only", "HEAD"]);
+        assert.equal(cleanDiffIdx.status, 0, `C2-06 clean control: diff-index --name-only HEAD failed: ${cleanDiffIdx.stderr}`);
+      }
+
+      // S2-02: readVendoredHead & detectVendoredFiles decode UTF-16 LE/BE BOM vendored headers
+      const utf16Dir = join(scratch, "s2-02-utf16-vendored");
+      mkdirSync(utf16Dir, { recursive: true });
+      const lePath = join(utf16Dir, "le.tsx");
+      const bePath = join(utf16Dir, "be.css");
+      const plainUtf16Path = join(utf16Dir, "plain.tsx");
+      const genText = '/* @generated */\nexport const U = () => <img src="/a.png" />;\n';
+      const leBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(genText, "utf16le")]);
+      const beBody = Buffer.from("/* @generated */\n.a { color: #ff00aa; }\n", "utf16le").swap16();
+      const beBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+      const plainLeBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("export const Ok = () => <main />;\n", "utf16le")]);
+      writeFileSync(lePath, leBuf);
+      writeFileSync(bePath, beBuf);
+      writeFileSync(plainUtf16Path, plainLeBuf);
+      assert.match(readVendoredHead(lePath) || "", /@generated/, "S2-02: readVendoredHead must decode UTF-16 LE BOM");
+      assert.match(readVendoredHead(bePath) || "", /@generated/, "S2-02: readVendoredHead must decode UTF-16 BE BOM");
+      const vendUtf16 = detectVendoredFiles([
+        { rel: "le.tsx", full: lePath },
+        { rel: "be.css", full: bePath },
+        { rel: "plain.tsx", full: plainUtf16Path },
+      ]);
+      assert.equal(vendUtf16.get("le.tsx")?.marker, "@generated", "S2-02: UTF-16 LE BOM @generated file detected");
+      assert.equal(vendUtf16.get("be.css")?.marker, "@generated", "S2-02: UTF-16 BE BOM @generated file detected");
+      assert.equal(vendUtf16.has("plain.tsx"), false, "S2-02 clean control: non-vendored UTF-16 LE BOM file not marked vendored");
+
+      // C2-07: case-insensitive tier/ruleId normalization in vendored & file-kind demotion and lock checks
+      const vUpperMap = new Map([["vendor/a.css", { path: "vendor/a.css", marker: "do-not-edit" }]]);
+      const vUpperRes = applyVendoredDemotion(
+        [{ file: "vendor/a.css", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "m" }],
+        vUpperMap,
+        { config: { trustVendoredMarkers: false } }
+      );
+      assert.equal(vUpperRes.moved, 0, "C2-07: uppercase FLOOR must not demote without trustVendoredMarkers");
+      assert.equal(vUpperMap.get("vendor/a.css").floorKept, 1);
+
+      const fkUpperKept = applyFileKindDemotion(
+        [{ file: "Button.stories.tsx", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "m" }],
+        { config: { lowerStoryFloor: false } }
+      );
+      assert.equal(fkUpperKept.floorKept, 1, "C2-07: uppercase FLOOR in story must count floorKept when lowerStoryFloor=false");
+      assert.equal(
+        fileKindHeldByLock(
+          { file: "Button.stories.tsx", ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR" },
+          { lowerStoryFloor: false, locked: ["dsaf/no-transition-all", "lowerStoryFloor"] }
+        ),
+        false,
+        "C2-07: fileKindHeldByLock must normalize FLOOR and DSAF/* when lowerStoryFloor is locked alongside rule"
+      );
+      const fkUpperLowered = applyFileKindDemotion(
+        [{ file: "Button.stories.tsx", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "m" }],
+        { config: { lowerStoryFloor: true } }
+      );
+      assert.equal(fkUpperLowered.moved, 1, "C2-07 clean control: uppercase FLOOR lowers to reflex when lowerStoryFloor=true");
+      assert.equal(fkUpperLowered.findings[0].tier, "reflex");
+
+      // C2-08: locked allowFloorWaivers keeps dsaf/floor-waiver-rejected at Floor across ruleSet and inline ignores; meta rules refuse inline waivers
+      const c208Dir = join(scratch, "c2-08-locked-waiver");
+      mkdirSync(join(c208Dir, ".dsaf"), { recursive: true });
+      writeFileSync(join(c208Dir, "a.css"), ".a { transition: all 0.2s; }\n");
+      const c208Waivers = {
+        dir: c208Dir,
+        entries: [{ rule: "dsaf/no-transition-all", files: ["a.css"], owner: "ui", reason: "Attempt floor waiver under ruleSet" }],
+      };
+      const c208Central = applyCentralWaivers(
+        [{ file: "a.css", line: 1, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" }],
+        c208Waivers,
+        {
+          reportRoot: c208Dir,
+          absPath: (f) => join(c208Dir, f.file),
+          allowFloorWaivers: false,
+          ruleSet: "2020.1",
+          config: { allowFloorWaivers: false, locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } },
+        }
+      );
+      const c208Rej = c208Central.active.find((f) => f.ruleId === "dsaf/floor-waiver-rejected");
+      assert.equal(c208Rej?.tier, "floor", "C2-08: locked allowFloorWaivers must keep dsaf/floor-waiver-rejected at floor even under ruleSet 2020.1");
+
+      const c208InlineRej = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/floor-waiver-rejected", tier: "floor", severity: "error" }],
+        "/* dsaf-ignore dsaf/floor-waiver-rejected -- attempt to silence locked rejection */\n.a {}\n",
+        "a.css",
+        { config: { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } } }
+      );
+      assert.equal(c208InlineRej.waived.length, 0, "C2-08: inline dsaf-ignore must not waive locked dsaf/floor-waiver-rejected");
+      assert.equal(c208InlineRej.active.find((f) => f.ruleId === "dsaf/floor-waiver-rejected")?.tier, "floor");
+
+      const c208MetaInline = applyIgnores(
+        [{ file: ".dsaf/waivers.json", line: 2, ruleId: "dsaf/waiver-expired", tier: "reflex", severity: "warning" }],
+        "/* dsaf-ignore dsaf/waiver-expired -- attempt to hide expired waiver notice */\n{}\n",
+        ".dsaf/waivers.json",
+        {}
+      );
+      assert.equal(c208MetaInline.waived.length, 0, "C2-08: basis=meta rules must never be inline-waived");
+      assert.equal(c208MetaInline.active.length, 1);
+
+      // C2-21: astral UTF-8 chars in data: URIs encode cleanly without lone-surrogate %EF%BF%BD corruption
+      const astralSarif = formatSarif([{ ruleId: "dsaf/a11y-image-alt", file: "data:text/html,😀", line: 1 }]);
+      assert.equal(
+        astralSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+        "data:text/html,%F0%9F%98%80",
+        "C2-21: astral emoji in data: URI must percent-encode cleanly"
+      );
+
+      // #97: maskCssUrlsPreservingLines stays O(N) linear on repeated unclosed url(
+      const tUrl0 = performance.now();
+      maskCssUrlsPreservingLines("url(".repeat(15_000));
+      assert.ok(performance.now() - tUrl0 < 1000, "#97: unclosed url( must scan in linear time (<1000ms)");
+
+      // C3-01: scanCommentsPreservingLinesCore stays O(N) on unclosed url( / unclosed ${ interpolation
+      const tC301a = performance.now();
+      assert.deepEqual(parseInlineIgnores("url(".repeat(10_000), { filePath: "a.css" }), [], "C3-01: repeated unclosed url( emits no waivers");
+      assert.ok(performance.now() - tC301a < 5000, "C3-01: 10k unclosed url( must scan in linear time (<5000ms)");
+
+      const tC301b = performance.now();
+      assert.deepEqual(parseInlineIgnores("(url(${".repeat(5_000), { filePath: "a.scss" }), [], "C3-01: repeated unclosed url(${ emits no waivers");
+      assert.ok(performance.now() - tC301b < 5000, "C3-01: 5k unclosed url(${ must scan in linear time (<5000ms)");
+
+      const tC301c = performance.now();
+      assert.deepEqual(
+        parseInlineIgnores("url(${".repeat(5_000) + "}".repeat(5_000), { filePath: "a.scss" }),
+        [],
+        "C3-01: nested balanced ${} without closing ) must scan in linear time"
+      );
+      assert.ok(performance.now() - tC301c < 5000, "C3-01: 5k balanced url(${...} without ) must scan in linear time (<5000ms)");
+
+      assert.equal(
+        parseInlineIgnores(
+          "url(${ x ? url(https://a.example/path) : 1 /* dsaf-ignore dsaf/important-override -- valid waiver after closed inner url */\n",
+          { filePath: "a.js" }
+        ).length,
+        1,
+        "C3-01 clean control: closed inner url(https://...) inside unclosed outer ${ must not turn // into line comment"
+      );
+
+      // S3-06 (ci-report.mjs): detectVendoredFiles canonicalizes cfgDir and f.full across symlinked roots
+      {
+        const s306Real = join(scratch, "s306-sym-real");
+        const s306Link = join(scratch, "s306-sym-link");
+        mkdirSync(join(s306Real, "third_party"), { recursive: true });
+        mkdirSync(join(s306Real, "src"), { recursive: true });
+        writeFileSync(join(s306Real, "dsaf.config.json"), JSON.stringify({ vendored: ["third_party/**"] }));
+        writeFileSync(join(s306Real, "third_party/v.jsx"), "export const V = () => <div />;\n");
+        writeFileSync(join(s306Real, "src/app.jsx"), "export const A = () => <div />;\n");
+        if (trySymlink(s306Real, s306Link, "dir")) {
+          const s306CfgReal = { path: join(realpathSync(s306Real), "dsaf.config.json"), vendored: ["third_party/**"] };
+          const s306Map = detectVendoredFiles(
+            [
+              { rel: "third_party/v.jsx", full: join(s306Link, "third_party/v.jsx") },
+              { rel: "third_party/future/missing.jsx", full: join(s306Link, "third_party/future/missing.jsx") },
+              { rel: "src/app.jsx", full: join(s306Link, "src/app.jsx") },
+            ],
+            { config: s306CfgReal, readHead: () => "" }
+          );
+          assert.equal(s306Map.get("third_party/v.jsx")?.marker, "config", "S3-06: symlinked target must still match config.vendored");
+          assert.equal(s306Map.get("third_party/future/missing.jsx")?.marker, "config", "S3-06: non-existent child under symlinked dir still canonicalizes via ancestor");
+          assert.equal(s306Map.has("src/app.jsx"), false, "S3-06 clean control: non-vendored file under symlinked dir is not marked vendored");
+
+          const s306CfgSym = { path: join(s306Link, "dsaf.config.json"), vendored: ["third_party/**"] };
+          const s306Map2 = detectVendoredFiles(
+            [
+              { rel: "third_party/v.jsx", full: join(realpathSync(s306Real), "third_party/v.jsx") },
+              { rel: "src/app.jsx", full: join(realpathSync(s306Real), "src/app.jsx") },
+            ],
+            { config: s306CfgSym, readHead: () => "" }
+          );
+          assert.equal(s306Map2.get("third_party/v.jsx")?.marker, "config", "S3-06: symlinked config.path must match canonical target file");
+          assert.equal(s306Map2.has("src/app.jsx"), false, "S3-06 clean control: non-vendored canonical file is not marked vendored");
+        }
+      }
+
+      // S5-08 / C5-01: loadWaivers strips UTF-8 BOM before JSON.parse
+      {
+        const s508Dir = join(scratch, "s508-bom-waivers");
+        mkdirSync(join(s508Dir, ".dsaf"), { recursive: true });
+        writeFileSync(join(s508Dir, "a.css"), ".a { color: #ff00aa; }\n");
+        writeFileSync(
+          join(s508Dir, ".dsaf/waivers.json"),
+          `\uFEFF${JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/hardcoded-color",
+                files: ["a.css"],
+                owner: "ui",
+                reason: "Legacy gradient canvas color exception pending migration",
+              },
+            ],
+          })}`
+        );
+        const s508Loaded = loadWaivers(s508Dir);
+        assert.equal(s508Loaded?.entries?.length, 1, "S5-08: UTF-8 BOM .dsaf/waivers.json must parse cleanly");
+        const s508Applied = applyCentralWaivers(
+          [{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" }],
+          s508Loaded,
+          { reportRoot: s508Dir }
+        );
+        assert.equal(s508Applied.active.length, 0, "S5-08: BOM waiver must waive matching finding");
+        assert.equal(s508Applied.waived.length, 1);
+
+        writeFileSync(join(s508Dir, ".dsaf/waivers.json"), "\uFEFF{broken");
+        assert.throws(() => loadWaivers(s508Dir), /cannot be read as JSON/, "S5-08 control: malformed BOM waivers.json still throws");
+      }
+
+      // S5-10: applyCentralWaivers decodes UTF-16 LE/BE BOM snippet targets when opts.readText is absent
+      {
+        const s510Dir = join(scratch, "s510-utf16-waivers");
+        mkdirSync(join(s510Dir, ".dsaf"), { recursive: true });
+        const snippetLine = ".a { color: #ff00aa; }";
+        const snippetHash = waiverSnippetHash(snippetLine);
+        const leBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`${snippetLine}\n`, "utf16le")]);
+        const beBody = Buffer.from(`${snippetLine}\n`, "utf16le").swap16();
+        const beBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+        writeFileSync(join(s510Dir, "le.css"), leBuf);
+        writeFileSync(join(s510Dir, "be.css"), beBuf);
+        writeFileSync(join(s510Dir, "miss.css"), leBuf);
+        writeFileSync(
+          join(s510Dir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              { rule: "dsaf/hardcoded-color", file: "le.css", snippetHash, owner: "ui", reason: "UTF-16 LE brand color migration exception" },
+              { rule: "dsaf/hardcoded-color", file: "be.css", snippetHash, owner: "ui", reason: "UTF-16 BE brand color migration exception" },
+              { rule: "dsaf/hardcoded-color", file: "miss.css", snippetHash: "0".repeat(64), owner: "ui", reason: "Mismatched hash must stay active control" },
+            ],
+          })
+        );
+        const s510Loaded = loadWaivers(s510Dir);
+        const s510Res = applyCentralWaivers(
+          [
+            { file: "le.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+            { file: "be.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+            { file: "miss.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+          ],
+          s510Loaded,
+          { reportRoot: s510Dir }
+        );
+        assert.equal(s510Res.waived.length, 2, "S5-10: UTF-16 LE/BE BOM snippetHash waivers must match without opts.readText");
+        assert.deepEqual(s510Res.active.map((f) => f.file), ["miss.css"], "S5-10 control: mismatched snippetHash stays active");
+      }
+
+      // S5-03 / C5-02 helper: collectWaiverCustomRules walks ancestor configs up to git root
+      {
+        const s503Mono = join(scratch, "s503-mono");
+        const s503Sub = join(s503Mono, "apps/web");
+        mkdirSync(join(s503Mono, ".git"), { recursive: true });
+        mkdirSync(join(s503Mono, ".dsaf"), { recursive: true });
+        mkdirSync(s503Sub, { recursive: true });
+        writeFileSync(
+          join(s503Mono, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(s503Sub, "dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(
+          join(s503Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], owner: "ui", reason: "Inherited custom rule waiver in monorepo" }] })
+        );
+        const collected = collectWaiverCustomRules([s503Sub]);
+        assert.equal(collected.some((r) => r.id === "custom/no-ml"), true, "collectWaiverCustomRules must find ancestor customRules up to .git");
+        const wSub = loadWaivers(s503Sub, { customRules: collected });
+        assert.equal(wSub?.entries?.length, 1);
+      }
+
+      // C6-04 / S6-04: shared decodeSourceBytes parity (UTF-8 BOM NUL check, >8KB NUL check, UTF-16 odd-byte trimming)
+      {
+        assert.equal(decodeSourceBytes(Buffer.from("\uFEFF.a { color: red; }\n", "utf8")), ".a { color: red; }\n");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("ok\x00bad", "utf8")])), null, "S6-04: UTF-8 BOM with NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00, 0x62])])), null, "S6-04: non-BOM file with NUL after 8192 bytes must return null");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("ab", "utf16le"), Buffer.from([0x99])])), "ab", "S6-04: UTF-16LE BOM trims trailing odd byte");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from("ab", "utf16le").swap16(), Buffer.from([0x99])])), "ab", "S6-04: UTF-16BE BOM trims trailing odd byte");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "S6-04: BOM-less UTF-16LE decodes cleanly");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "S6-04: BOM-less UTF-16BE decodes cleanly");
+      }
+
+      // C6-02 / S6-01 / S6-02: O(N) balanced-delim caching across nested ${} / styled(...) + unclosed <!-- )
+      {
+        const perfHtmlCmtInput = "styled(`${".repeat(4000) + "<!--\n";
+        const t0 = Date.now();
+        const strippedPerf = stripCssCommentsInTemplatePreservingLines(perfHtmlCmtInput);
+        const blankedPerf1 = blankStyledTemplateCustomPropsPreservingLines(perfHtmlCmtInput);
+        const elapsed1 = Date.now() - t0;
+        assert.equal(elapsed1 <= 5000, true, `C6-02/S6-01: nested styled(\`\${ + unclosed <!-- took ${elapsed1}ms (> 5000ms)`);
+        assert.equal(strippedPerf, perfHtmlCmtInput);
+        assert.equal(blankedPerf1, perfHtmlCmtInput);
+
+        const perfDivInput = 'const a = "--";\n' + "styled(`${".repeat(4000) + "<div>\n";
+        const t1 = Date.now();
+        const blankedPerf2 = blankStyledTemplateCustomPropsPreservingLines(perfDivInput);
+        const strippedPerf2 = stripCssCommentsInTemplatePreservingLines(perfDivInput);
+        const elapsed2 = Date.now() - t1;
+        assert.equal(elapsed2 <= 5000, true, `C6-02/S6-02: nested styled(\`\${ + unclosed <div> took ${elapsed2}ms (> 5000ms)`);
+        assert.equal(blankedPerf2, perfDivInput);
+        assert.equal(strippedPerf2, perfDivInput);
+
+        assert.equal(findBalancedDelimEndSimple("styled(<!-- )", 6, "(", ")", true), -1, "C6-02: unclosed <!-- ) cannot close styled(...) early");
+        assert.equal(findBalancedDelimEndSimple("{ <!-- } )", 0, "{", "}", true), -1, "C6-02: unclosed <!-- } cannot close {...} early");
+        assert.equal(findBalancedDelimEndSimple("styled(<!-- ) -->)", 6, "(", ")", true), 17, "C6-02 control: closed <!-- ) --> still balances styled(...)");
+      }
+
+      // C7-01: extractImportantStyleSurfacePreservingLines O(N) on repeated unclosed styled.div`${ + nested closed styled.div`!important`
+      {
+        const perfImpInput = "// !important\n" + "styled.div`${".repeat(8000);
+        const tImp0 = Date.now();
+        const perfImpOut = extractImportantStyleSurfacePreservingLines(perfImpInput, false, { filePath: "a.tsx" });
+        const elapsedImp = Date.now() - tImp0;
+        assert.equal(elapsedImp < 5000, true, `C7-01: 8000x unclosed styled.div\`\${ took ${elapsedImp}ms (>= 5000ms)`);
+        assert.doesNotMatch(perfImpOut, /!important/, "C7-01: comment // !important before 8000x unclosed styled.div`${ must remain stripped");
+
+        const nestedAfterUnclosed = 'const A = styled.div`${unclosed;\nconst B = styled.div`color: red !important;`;';
+        assert.match(
+          extractImportantStyleSurfacePreservingLines(nestedAfterUnclosed, false, { filePath: "a.tsx" }),
+          /color:\s*red\s*!important;/,
+          "C7-01: nested closed styled.div`color: red !important;` after unclosed ${ must still detect !important"
+        );
+        const nestedTernaryAfterUnclosed = 'const A = styled.div`${cond ? styled.div`color: red !important;` : ""';
+        assert.match(
+          extractImportantStyleSurfacePreservingLines(nestedTernaryAfterUnclosed, false, { filePath: "a.tsx" }),
+          /color:\s*red\s*!important;/,
+          "C7-01: closed styled.div inside unclosed ${ interpolation must still detect !important"
+        );
+        const beforeUnclosed = "const A = styled.div`color: red !important; ${unclosed";
+        assert.match(
+          extractImportantStyleSurfacePreservingLines(beforeUnclosed, false, { filePath: "a.tsx" }),
+          /color:\s*red\s*!important;/,
+          "C7-01 clean control: !important before unclosed ${ must still be detected"
+        );
+      }
+
+      // C7-11 / S7-15: BOM-less UTF-16 heuristic requires head.length >= 4 and >= 2 NULs
+      {
+        assert.equal(decodeSourceBytes(Buffer.from([0x00])), null, "C7-11/S7-15: 1-byte NUL buffer must return null");
+        assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x01, 0x02])), null, "C7-11/S7-15: 3-byte buffer with single NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x41])), null, "C7-11/S7-15: 2-byte buffer with single NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.from([0x41, 0x00, 0x42, 0x43])), null, "C7-11/S7-15: 4-byte buffer with only 1 NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "C7-11 clean control: 4-byte BOM-less UTF-16LE decodes");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "C7-11 clean control: 4-byte BOM-less UTF-16BE decodes");
+      }
+
+      // C7-10: trySymlink helper creates links, rethrows EEXIST, and gracefully returns false on EACCES/EPERM
+      {
+        const symTestDir = join(scratch, "c7-10-trysymlink");
+        const symSrc = join(symTestDir, "target.txt");
+        const symDst = join(symTestDir, "link.txt");
+        mkdirSync(symTestDir, { recursive: true });
+        writeFileSync(symSrc, "ok");
+        const created = trySymlink(symSrc, symDst, "file");
+        if (created) {
+          assert.equal(readFileSync(symDst, "utf8"), "ok", "C7-10: trySymlink creates working file symlink");
+          assert.throws(() => trySymlink(symSrc, symDst, "file"), (err) => err?.code === "EEXIST", "C7-10: EEXIST must still throw");
+        }
+        if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+          const roDir = join(symTestDir, "ro-dir");
+          mkdirSync(roDir, { recursive: true });
+          chmodSync(roDir, 0o555);
+          try {
+            assert.equal(trySymlink(symSrc, join(roDir, "denied.txt"), "file"), false, "C7-10: EACCES in read-only dir returns false");
+          } finally {
+            chmodSync(roDir, 0o755);
+          }
+        }
+      }
+
+      // S8-05: canonPathSimple walks up existing ancestors & trySymlink resolves relative dir targets on win32 junctions
+      {
+        const s805Root = join(scratch, "s805-canon");
+        const s805Real = join(s805Root, "real-dir");
+        const s805RelSym = join(s805Root, "rel-sym");
+        mkdirSync(s805Real, { recursive: true });
+        const expectedReal = (realpathSync.native || realpathSync)(s805Real);
+        assert.equal(
+          canonPathSimple(join(s805Real, "missing-a", "missing-b.css")),
+          join(expectedReal, "missing-a", "missing-b.css"),
+          "S8-05: canonPathSimple must resolve deepest existing ancestor for nested missing children"
+        );
+        if (trySymlink("real-dir", s805RelSym, "dir")) {
+          assert.equal(
+            canonPathSimple(join(s805RelSym, "missing-sub", "file.css")),
+            join(expectedReal, "missing-sub", "file.css"),
+            "S8-05: canonPathSimple must resolve symlinked/junctioned ancestor for missing children"
+          );
+        }
+      }
+
+      // C8-08: loadWaivers decodes UTF-16LE/BE BOM .dsaf/waivers.json and rejects binary files cleanly
+      {
+        const c808WDir = join(scratch, "c808-waivers-u16");
+        mkdirSync(join(c808WDir, ".dsaf"), { recursive: true });
+        const wText = JSON.stringify({
+          waivers: [{ rule: "dsaf/important-override", files: ["src/**"], owner: "ui", reason: "UTF-16 waiver migration test" }],
+        });
+        writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(wText, "utf16le")]));
+        assert.equal(loadWaivers(c808WDir)?.entries?.length, 1, "C8-08: UTF-16LE BOM .dsaf/waivers.json must load");
+        writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(wText, "utf16le").swap16()]));
+        assert.equal(loadWaivers(c808WDir)?.entries?.length, 1, "C8-08: UTF-16BE BOM .dsaf/waivers.json must load");
+        writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        assert.throws(() => loadWaivers(c808WDir), (err) => /binary or undecodable/i.test(err.message) && Boolean(err.waiverFile), "C8-08 control: binary waivers.json must fail cleanly with waiverFile");
+      }
+
+      // C12-01: O(N) memoized regex body scan across skipJsRegexInExpr, scanCommentsPreservingLinesCore, extractRealStyleBlocks, and findBalancedDelimEndSimple
+      {
+        const c1201Plain4k = "a = /[ ".repeat(4000);
+        const c1201Plain16k = "a = /[ ".repeat(16000);
+        const c1201Style8k = `<style data-x={${"a = /[ ".repeat(8000)}}></style>\n`;
+        const c1201UnclosedStyle8k = `<style data-x={${"a = /[ ".repeat(8000)}`;
+
+        const tPlain4k0 = performance.now();
+        assert.equal(stripCommentsPreservingLines(c1201Plain4k, { filePath: "c1201.js" }), c1201Plain4k);
+        const tPlain4k = performance.now() - tPlain4k0;
+
+        const tPlain16k0 = performance.now();
+        assert.equal(stripCommentsPreservingLines(c1201Plain16k, { filePath: "c1201.js" }), c1201Plain16k);
+        const tPlain16k = performance.now() - tPlain16k0;
+        assert.ok(tPlain16k < 2500, `C12-01: 16k plain .js unclosed /[ must finish in <2500ms, got ${tPlain16k.toFixed(1)}ms`);
+        assert.ok(
+          tPlain16k < 8 * Math.max(tPlain4k, 10),
+          `C12-01 linear scaling (plain .js): 16k (${tPlain16k.toFixed(1)}ms) vs 4k (${tPlain4k.toFixed(1)}ms)`
+        );
+
+        const tStyle0 = performance.now();
+        assert.equal(stripCommentsPreservingLines(c1201Style8k, { filePath: "C1201.tsx" }), c1201Style8k);
+        const styleBlocks = extractRealStyleBlocks(c1201Style8k, null, { filePath: "C1201.tsx" });
+        assert.equal(styleBlocks.length, 1, "C12-01: extractRealStyleBlocks must still extract <style data-x={...}> with repeated /[");
+        assert.equal(
+          findBalancedDelimEndSimple(c1201UnclosedStyle8k, c1201UnclosedStyle8k.indexOf("{"), "{", "}", true),
+          -1,
+          "C12-01: unclosed <style data-x={a = /[...> must return -1 cleanly"
+        );
+        const tStyle = performance.now() - tStyle0;
+        assert.ok(tStyle < 2500, `C12-01: 8k <style data-x={a = /[}> scans must finish in <2500ms, got ${tStyle.toFixed(1)}ms`);
+
+        // Clean control: failed inClass scan across line must NOT poison valid /ok/ regexes at !inClass on the same line,
+        // and allowJsx cache partitions + exported isCtrlParenAt signature remain intact.
+        const c1201Ctrl = "a = /[ ; b = /ok/ ; c = /[ \n// strip-me\n";
+        const c1201Stripped = stripCommentsPreservingLines(c1201Ctrl, { filePath: "ctrl.js" });
+        assert.match(c1201Stripped, /^a = \/\[ ; b = \/ok\/ ; c = \/\[ /, "C12-01 control: line 1 regexes preserved");
+        assert.doesNotMatch(c1201Stripped, /strip-me/, "C12-01 control: trailing line comment stripped after unclosed /[");
+        const c1201Direct = `${"a = /[ ".repeat(200)}; b = /ok/; c = /[`;
+        assert.equal(skipJsRegexInExpr(c1201Direct, c1201Direct.indexOf("/["), "=", 0, true, true), -1);
+        assert.equal(
+          skipJsRegexInExpr(c1201Direct, c1201Direct.indexOf("/ok/"), "=", 0, true, true),
+          c1201Direct.indexOf("/ok/") + 4,
+          "C12-01 control: valid /ok/ after unclosed /[ must still parse cleanly"
+        );
+        assert.equal(skipJsRegexInExpr(c1201Direct, c1201Direct.lastIndexOf("/["), "=", 0, true, false), -1);
+        assert.equal(isCtrlParenAt("if (x) {}", 3, 0, true, true, false), true, "C12-01 control: isCtrlParenAt signature preserved");
+
+        const c1201HtmlCtx = '<script>; /<!-- ; b = /ok/ -->\n// strip-after-ctx\n</script>';
+        assert.doesNotMatch(
+          stripCommentsPreservingLines(c1201HtmlCtx, { filePath: "C1201.html" }),
+          /strip-after-ctx/,
+          "C12-01 control: HTML comment context rejection in scanCommentsPreservingLinesCore preserved"
+        );
+        const c1201JsHtmlCtx = '; /<!-- ; b = /ok/ -->\n// strip-after-ctx\n';
+        assert.doesNotMatch(
+          stripCommentsPreservingLines(c1201JsHtmlCtx, { filePath: "C1201Ctx.js" }),
+          /strip-after-ctx/,
+          "C12-01 control: HTML comment context rejection in JS scanCommentsPreservingLinesCore preserved"
+        );
+      }
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

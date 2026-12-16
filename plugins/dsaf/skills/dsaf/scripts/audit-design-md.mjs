@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parseArgs } from "node:util";
 import { cvdIndistinctMessage, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -27,6 +28,22 @@ const MAX_IGNORED_VAL_LEN = 64;
 
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+function safeToString(v, depth = 0) {
+  if (typeof v === "string") return v;
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+  if (typeof v === "symbol") return v.toString();
+  if (depth > 8) return "[...]";
+  if (Array.isArray(v)) return v.map((item) => safeToString(item, depth + 1)).join(",");
+  try {
+    const s = JSON.stringify(v);
+    return s === undefined ? "[object]" : s;
+  } catch {
+    return "[object]";
+  }
+}
 
 const HEX_LITERAL_RE = /^#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})$/;
 const INLINE_HEX_RE = /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
@@ -56,9 +73,31 @@ function compositeOver(fgRgba, bgRgba) {
   ];
 }
 
-function stripYamlTrailingComment(raw) {
+function isYamlQuoteStart(str, idx, opts = {}) {
+  const allowLineStart = opts.allowLineStart !== false;
+  const inFlow = Boolean(opts.inFlow);
+  const mapColonIdx = typeof opts.mapColonIdx === "number" ? opts.mapColonIdx : -1;
+  let p = idx - 1;
+  while (p >= 0 && (str[p] === " " || str[p] === "\t")) p--;
+  if (p < 0) return allowLineStart;
+  const prev = str[p];
+  if (prev === ":") {
+    if (inFlow) return true;
+    return p === mapColonIdx && (p + 1 < idx || (p > 0 && (str[p - 1] === '"' || str[p - 1] === "'")));
+  }
+  if (prev === "-") {
+    if (inFlow || p + 1 >= idx) return false;
+    return /^(?:[ \t]*-[ \t]+)*[ \t]*$/.test(str.slice(0, p));
+  }
+  if (inFlow && (prev === "," || prev === "[" || prev === "{")) return true;
+  return false;
+}
+
+function stripYamlTrailingComment(raw, initialQuote = null, initialCanStartQuote = true, initialFlowDepth = 0) {
   const s = String(raw || "");
-  let quote = null;
+  let quote = initialQuote;
+  let flowDepth = initialFlowDepth;
+  let mapColonIdx = -1;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
@@ -73,8 +112,28 @@ function stripYamlTrailingComment(raw) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(s, i, { allowLineStart: initialCanStartQuote, inFlow: flowDepth > 0, mapColonIdx })) {
       quote = ch;
+      continue;
+    }
+    if (
+      (ch === "[" || ch === "{") &&
+      (flowDepth > 0 || isYamlQuoteStart(s, i, { allowLineStart: initialCanStartQuote, inFlow: false, mapColonIdx }))
+    ) {
+      flowDepth++;
+      continue;
+    }
+    if ((ch === "]" || ch === "}") && flowDepth > 0) {
+      flowDepth--;
+      continue;
+    }
+    if (
+      ch === ":" &&
+      flowDepth === 0 &&
+      mapColonIdx === -1 &&
+      (i + 1 === s.length || /\s/.test(s[i + 1]) || (i > 0 && (s[i - 1] === '"' || s[i - 1] === "'")))
+    ) {
+      mapColonIdx = i;
       continue;
     }
     if (ch === "#") {
@@ -128,7 +187,7 @@ function splitYamlTopLevel(str, sepChar = ",") {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, i, { allowLineStart: true, inFlow: true })) {
       quote = ch;
       cur += ch;
     } else if (ch === "{" || ch === "[") {
@@ -165,7 +224,7 @@ function findYamlColonIndex(line) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(line, i, { allowLineStart: true, inFlow: depth > 0 })) {
       quote = ch;
     } else if (ch === "{" || ch === "[") {
       depth++;
@@ -237,18 +296,87 @@ function parseYamlScalar(rawVal, depth = 0, dup = null) {
 }
 
 function parseYamlLines(lines, startLineOffset = 2) {
+  const BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d+|\d*[+-]?)$/;
+  function advanceFlowState(str, state) {
+    for (let k = 0; k < str.length; k++) {
+      const ch = str[k];
+      if (state.q) {
+        if (state.q === '"' && ch === "\\" && k + 1 < str.length) {
+          k++;
+          continue;
+        }
+        if (state.q === "'" && ch === "'" && str[k + 1] === "'") {
+          k++;
+          continue;
+        }
+        if (ch === state.q) state.q = null;
+        continue;
+      }
+      if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, k, { allowLineStart: state.canStartQuote, inFlow: state.depth > 0 })) state.q = ch;
+      else if (ch === "[" || ch === "{") state.depth++;
+      else if (ch === "]" || ch === "}") state.depth--;
+    }
+    if (!state.q) {
+      const t = str.trimEnd();
+      const last = t.length > 0 ? t[t.length - 1] : "";
+      state.canStartQuote = last === "," || last === "[" || last === "{" || last === ":";
+    }
+  }
+
   const entries = [];
+  const flowState = { q: null, depth: 0, canStartQuote: true };
+  let blockParentIndent = null;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
-    const clean = stripYamlTrailingComment(raw);
-    if (!clean.trim()) continue;
     const indent = raw.length - raw.trimStart().length;
-    entries.push({
-      indent,
-      text: clean.trim(),
-      rawLine: raw,
-      lineNo: startLineOffset + i,
-    });
+    if (blockParentIndent !== null) {
+      if (!raw.trim() || indent > blockParentIndent) {
+        const cleanBlock = stripYamlTrailingComment(raw);
+        if (cleanBlock.trim()) {
+          entries.push({ indent, text: cleanBlock.trim(), rawLine: raw, lineNo: startLineOffset + i });
+        }
+        continue;
+      }
+      blockParentIndent = null;
+    }
+    const clean = stripYamlTrailingComment(raw, flowState.depth > 0 ? flowState.q : null, flowState.depth > 0 ? flowState.canStartQuote : true, flowState.depth);
+    const trimmed = clean.trim();
+    if (flowState.depth > 0) {
+      if (!trimmed) continue;
+      entries.push({ indent, text: trimmed, rawLine: raw, lineNo: startLineOffset + i });
+      advanceFlowState(trimmed, flowState);
+      if (flowState.depth <= 0) {
+        flowState.q = null;
+        flowState.depth = 0;
+        flowState.canStartQuote = true;
+      }
+      continue;
+    }
+    if (!trimmed) continue;
+    entries.push({ indent, text: trimmed, rawLine: raw, lineNo: startLineOffset + i });
+    let valPart = trimmed;
+    if (valPart === "-") valPart = "";
+    else if (valPart.startsWith("- ")) valPart = valPart.slice(2).trim();
+    const cIdx = findYamlColonIndex(valPart);
+    const afterVal = cIdx !== -1 ? valPart.slice(cIdx + 1).trim() : valPart;
+    if (BLOCK_SCALAR_RE.test(afterVal)) {
+      if (cIdx !== -1 && trimmed.startsWith("- ")) {
+        const dashRest = raw.slice(indent + 1);
+        blockParentIndent = indent + 1 + (dashRest.length - dashRest.trimStart().length);
+      } else {
+        blockParentIndent = indent;
+      }
+    } else if (afterVal.startsWith("[") || afterVal.startsWith("{")) {
+      flowState.q = null;
+      flowState.depth = 0;
+      flowState.canStartQuote = true;
+      advanceFlowState(afterVal, flowState);
+      if (flowState.depth <= 0) {
+        flowState.q = null;
+        flowState.depth = 0;
+        flowState.canStartQuote = true;
+      }
+    }
   }
 
   const keyLineMap = new Map();
@@ -259,40 +387,25 @@ function parseYamlLines(lines, startLineOffset = 2) {
   // empty; the value stays empty here and parseDesignMd reads it as the color where a color is expected.
   const unquotedHex = [];
 
-  const BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d+|\d*[+-]?)$/;
-  function isUnclosedFlow(str) {
-    const t = String(str || "").trimStart();
-    if (!t.startsWith("[") && !t.startsWith("{")) return false;
-    let q = null;
-    let depth = 0;
-    for (let k = 0; k < t.length; k++) {
-      const ch = t[k];
-      if (q) {
-        if (q === '"' && ch === "\\" && k + 1 < t.length) {
-          k++;
-          continue;
-        }
-        if (q === "'" && ch === "'" && t[k + 1] === "'") {
-          k++;
-          continue;
-        }
-        if (ch === q) q = null;
-        continue;
-      }
-      if (ch === '"' || ch === "'") q = ch;
-      else if (ch === "[" || ch === "{") depth++;
-      else if (ch === "]" || ch === "}") depth--;
-    }
-    return depth > 0;
-  }
   function collectMultilineFlow(idx, valRaw) {
-    let combined = valRaw;
+    const firstTrimmed = String(valRaw || "").trimStart();
+    if (!firstTrimmed.startsWith("[") && !firstTrimmed.startsWith("{")) {
+      return { val: valRaw, nextIdx: idx + 1 };
+    }
+    const state = { q: null, depth: 0, canStartQuote: true };
+    advanceFlowState(firstTrimmed, state);
+    if (state.depth <= 0) {
+      return { val: valRaw, nextIdx: idx + 1 };
+    }
+    const parts = [valRaw];
     let nextIdx = idx + 1;
-    while (isUnclosedFlow(combined) && nextIdx < entries.length) {
-      combined += " " + entries[nextIdx].text;
+    while (state.depth > 0 && nextIdx < entries.length) {
+      const seg = entries[nextIdx].text;
+      parts.push(seg);
+      advanceFlowState(seg, state);
       nextIdx++;
     }
-    return { val: combined, nextIdx };
+    return { val: parts.join(" "), nextIdx };
   }
   function parseBlockScalar(idx, parentIndent, style) {
     const startRawLine = entries[idx]?.rawLine || "";
@@ -313,7 +426,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
         continue;
       }
       const lIndent = l.length - l.trimStart().length;
-      if (lIndent <= parentIndent) break;
+      if (lIndent <= parentIndent || (blockIndent !== null && lIndent < blockIndent)) break;
       if (blockIndent === null) blockIndent = lIndent;
       blockLines.push(l.slice(Math.min(blockIndent, l.length)));
       lastOrigUsed = li;
@@ -397,6 +510,8 @@ function parseYamlLines(lines, startLineOffset = 2) {
         const obj = {};
         const k = unquoteYamlKey(afterDash.slice(0, cIdx));
         const valRaw = afterDash.slice(cIdx + 1).trim();
+        const dashRest = ent.rawLine.slice(ent.indent + 1);
+        const keyIndent = ent.indent + 1 + (dashRest.length - dashRest.trimStart().length);
         const itemPath = `${pathPrefix}[${arr.length}]`;
         const itemSeen = new Map();
         if (k && !DANGEROUS_KEYS.has(k)) {
@@ -404,8 +519,12 @@ function parseYamlLines(lines, startLineOffset = 2) {
           itemSeen.set(k, ent.lineNo);
         }
         if (!valRaw) {
-          if (i + 1 < entries.length && entries[i + 1].indent > seqIndent + 1) {
-            const child = parseNode(i + 1, seqIndent + 2, `${itemPath}.${k}`, depth + 1);
+          const nextEnt = i + 1 < entries.length ? entries[i + 1] : null;
+          const nextIsSeq = Boolean(nextEnt && (nextEnt.text.startsWith("- ") || nextEnt.text === "-"));
+          if (nextEnt && (nextEnt.indent > keyIndent || (nextIsSeq && nextEnt.indent >= keyIndent))) {
+            const child = nextIsSeq
+              ? parseSequence(i + 1, nextEnt.indent, `${itemPath}.${k}`, depth + 1)
+              : parseNode(i + 1, keyIndent + 1, `${itemPath}.${k}`, depth + 1);
             if (k && !DANGEROUS_KEYS.has(k)) obj[k] = child.value;
             i = child.nextIdx;
           } else {
@@ -413,7 +532,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
             i++;
           }
         } else if (BLOCK_SCALAR_RE.test(valRaw)) {
-          const bs = parseBlockScalar(i, ent.indent, valRaw);
+          const bs = parseBlockScalar(i, keyIndent, valRaw);
           if (k && !DANGEROUS_KEYS.has(k)) obj[k] = bs.value;
           i = bs.nextIdx;
         } else {
@@ -425,7 +544,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
           }
           i = flow.nextIdx;
         }
-        if (i < entries.length && entries[i].indent >= seqIndent + 2 && !entries[i].text.startsWith("- ")) {
+        if (i < entries.length && entries[i].indent >= seqIndent + 2 && !(entries[i].text.startsWith("- ") || entries[i].text === "-")) {
           const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1, itemSeen);
           if (restMap.value && typeof restMap.value === "object" && !Array.isArray(restMap.value)) {
             for (const [rk, rv] of Object.entries(restMap.value)) {
@@ -482,12 +601,12 @@ function parseYamlLines(lines, startLineOffset = 2) {
         if (key && !DANGEROUS_KEYS.has(key)) obj[key] = bs.value;
         i = bs.nextIdx;
       } else if (!valRaw) {
-        if (i + 1 < entries.length && entries[i + 1].indent > ent.indent) {
-          const nextEnt = entries[i + 1];
-          const child =
-            nextEnt.text.startsWith("- ") || nextEnt.text === "-"
-              ? parseNode(i + 1, ent.indent + 1, childPath, depth + 1)
-              : parseMapping(i + 1, nextEnt.indent, childPath, depth + 1, null, childParts);
+        const nextEnt = i + 1 < entries.length ? entries[i + 1] : null;
+        const nextIsSeq = Boolean(nextEnt && (nextEnt.text.startsWith("- ") || nextEnt.text === "-"));
+        if (nextEnt && (nextEnt.indent > ent.indent || (nextIsSeq && nextEnt.indent >= ent.indent))) {
+          const child = nextIsSeq
+            ? parseSequence(i + 1, nextEnt.indent, childPath, depth + 1)
+            : parseMapping(i + 1, nextEnt.indent, childPath, depth + 1, null, childParts);
           if (key && !DANGEROUS_KEYS.has(key)) obj[key] = child.value;
           i = child.nextIdx;
         } else {
@@ -589,7 +708,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
     if (resolvedAliases.length < MAX_RESOLVED_ALIASES) resolvedAliases.push(entry);
   };
 
-  const resolveMemoized = (refPath, hitValue, stack) => {
+  const resolveMemoized = (refPath, hitValue, refStack) => {
     if (memo.has(refPath)) {
       const cached = memo.get(refPath);
       for (const entry of cached.deltaAliases) {
@@ -601,7 +720,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
     const prevTaint = cycleOrCapHit;
     const startIdx = resolvedAliases.length;
     cycleOrCapHit = false;
-    const out = resolveValue(hitValue, refPath, [...stack, refPath]);
+    const out = resolveValue(hitValue, refPath, [...refStack, refPath], 0);
     const ownTaint = cycleOrCapHit;
     cycleOrCapHit = prevTaint || ownTaint;
     if (!ownTaint && (typeof out !== "string" || out.length <= MAX_EXPANDED_STR_LEN)) {
@@ -611,7 +730,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
     return out;
   };
 
-  const resolveValue = (val, currentPath, stack) => {
+  const resolveValue = (val, currentPath, refStack, depth = 0) => {
     if (++totalSteps > MAX_ALIAS_STEPS) {
       cycleOrCapHit = true;
       return val;
@@ -624,7 +743,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
       const exactM = ALIAS_EXACT_RE.exec(val.trim());
       if (exactM) {
         const refPath = exactM[1];
-        if (stack.includes(refPath) || stack.length >= MAX_REFERENCE_DEPTH) {
+        if (refStack.includes(refPath) || refStack.length >= MAX_REFERENCE_DEPTH) {
           cycleOrCapHit = true;
           const sig = `${currentPath}->${refPath}`;
           if (!seenCircular.has(sig)) {
@@ -632,7 +751,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
             circularAliases.push({
               path: currentPath,
               ref: refPath,
-              cycle: [...stack, refPath],
+              cycle: [...refStack, refPath],
               line: keyLineMap.get(currentPath) || 1,
             });
           }
@@ -651,7 +770,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
           }
           return val;
         }
-        const resolved = resolveMemoized(refPath, hit.value, stack);
+        const resolved = resolveMemoized(refPath, hit.value, refStack);
         pushResolvedAlias({ path: currentPath, ref: refPath, value: resolved });
         return resolved;
       }
@@ -665,7 +784,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
             cycleOrCapHit = true;
             return full;
           }
-          if (stack.includes(refPath) || stack.length >= MAX_REFERENCE_DEPTH) {
+          if (refStack.includes(refPath) || refStack.length >= MAX_REFERENCE_DEPTH) {
             cycleOrCapHit = true;
             const sig = `${currentPath}->${refPath}`;
             if (!seenCircular.has(sig)) {
@@ -673,7 +792,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
               circularAliases.push({
                 path: currentPath,
                 ref: refPath,
-                cycle: [...stack, refPath],
+                cycle: [...refStack, refPath],
                 line: keyLineMap.get(currentPath) || 1,
               });
             }
@@ -692,9 +811,9 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
             }
             return full;
           }
-          const resolved = resolveMemoized(refPath, hit.value, stack);
+          const resolved = resolveMemoized(refPath, hit.value, refStack);
           if (typeof resolved === "object" && resolved !== null) return full;
-          const strVal = String(resolved);
+          const strVal = safeToString(resolved);
           outLen += strVal.length - full.length;
           if (outLen > MAX_EXPANDED_STR_LEN) {
             aborted = true;
@@ -709,25 +828,23 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
       return val;
     }
     if (Array.isArray(val)) {
-      return val.map((item, idx) => resolveValue(item, `${currentPath}[${idx}]`, stack));
+      if (depth > MAX_TOKEN_NESTING_DEPTH) return val;
+      return val.map((item, idx) => resolveValue(item, `${currentPath}[${idx}]`, refStack, depth + 1));
     }
     if (val && typeof val === "object") {
-      if (stack.length >= MAX_REFERENCE_DEPTH) {
-        cycleOrCapHit = true;
-        return val;
-      }
+      if (depth > MAX_TOKEN_NESTING_DEPTH) return val;
       const out = {};
       for (const [k, v] of Object.entries(val)) {
         if (DANGEROUS_KEYS.has(k)) continue;
         const nextPath = currentPath ? `${currentPath}.${k}` : k;
-        out[k] = resolveValue(v, nextPath, stack.length > 0 ? [...stack, nextPath] : [nextPath]);
+        out[k] = resolveValue(v, nextPath, refStack, depth + 1);
       }
       return out;
     }
     return val;
   };
 
-  const resolved = resolveValue(rootObj, "", []);
+  const resolved = resolveValue(rootObj, "", [], 0);
   return { resolved, resolvedAliases, unresolvedAliases, circularAliases };
 }
 
@@ -850,7 +967,7 @@ const KNOWN_FM_SCHEMA_KEYS = new Set([
 function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
   const lines = String(bodyText || "").split("\n");
   const blocks = [];
-  let inYamlFence = false;
+  let fenceMode = null; // null | "yaml" | "other"
   let fenceChar = "";
   let fenceLen = 0;
   let blockStartIdx = -1;
@@ -858,29 +975,46 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
-    if (!inYamlFence) {
-      const m = /^(`{3,}|~{3,})\s*(ya?ml)\b/i.exec(trimmed);
-      if (m) {
-        inYamlFence = true;
-        fenceChar = m[1][0];
-        fenceLen = m[1].length;
-        blockStartIdx = i + 1;
-        buf = [];
+    if (!fenceMode) {
+      const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (fenceM) {
+        const candChar = fenceM[1][0];
+        const candLen = fenceM[1].length;
+        const info = trimmed.slice(candLen).trim();
+        // CommonMark: info strings for backtick code blocks cannot contain backticks.
+        if (candChar === "`" && info.includes("`")) continue;
+        fenceChar = candChar;
+        fenceLen = candLen;
+        if (/^(?:ya?ml)(?=$|\s)/i.test(info)) {
+          fenceMode = "yaml";
+          blockStartIdx = i + 1;
+          buf = [];
+        } else {
+          fenceMode = "other";
+        }
       }
       continue;
     }
-    const closeM = new RegExp(`^${fenceChar === "`" ? "`" : "~"}{${fenceLen},}[ \\t]*$`).test(trimmed);
-    if (closeM) {
-      blocks.push({
-        startLine: bodyStartLine + blockStartIdx,
-        startIdx: blockStartIdx,
-        lines: buf,
-      });
-      inYamlFence = false;
+    const closeM = /^(`{3,}|~{3,})/.exec(trimmed);
+    const isClose = Boolean(
+      closeM &&
+        closeM[1][0] === fenceChar &&
+        closeM[1].length >= fenceLen &&
+        trimmed.slice(closeM[1].length).trim() === ""
+    );
+    if (isClose) {
+      if (fenceMode === "yaml") {
+        blocks.push({
+          startLine: bodyStartLine + blockStartIdx,
+          startIdx: blockStartIdx,
+          lines: buf,
+        });
+      }
+      fenceMode = null;
       fenceChar = "";
       fenceLen = 0;
       buf = [];
-    } else {
+    } else if (fenceMode === "yaml") {
       buf.push(lines[i]);
     }
   }
@@ -917,7 +1051,13 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
         if (!mergedLines.has(prefixed)) mergedLines.set(prefixed, ln);
       }
       for (const d of parsed.duplicateKeys) duplicateKeys.push({ ...d, path: `${targetCat}.${d.path}` });
-      for (const u of parsed.unquotedHex) unquotedHex.push({ ...u, path: `${targetCat}.${u.path}` });
+      for (const u of parsed.unquotedHex) {
+        unquotedHex.push({
+          ...u,
+          path: `${targetCat}.${u.path}`,
+          pathParts: u.pathParts ? [targetCat, ...u.pathParts] : undefined,
+        });
+      }
     }
   }
   return { mergedData, mergedLines, blockCount, duplicateKeys, unquotedHex, guessedColorRanges };
@@ -945,15 +1085,20 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
     const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
     if (fenceM) {
       if (!inFence) {
-        inFence = true;
-        fenceMarker = fenceM[1][0];
-        fenceLen = fenceM[1].length;
+        if (!(fenceM[1][0] === "`" && trimmed.slice(fenceM[1].length).includes("`"))) {
+          inFence = true;
+          fenceMarker = fenceM[1][0];
+          fenceLen = fenceM[1].length;
+          continue;
+        }
       } else if (fenceM[1][0] === fenceMarker && fenceM[1].length >= fenceLen && trimmed.slice(fenceM[1].length).trim() === "") {
         inFence = false;
         fenceMarker = "";
         fenceLen = 0;
+        continue;
+      } else {
+        continue;
       }
-      continue;
     }
     if (inFence) continue;
     const hm = /^(#{1,6})\s+(.+)$/.exec(trimmed);
@@ -990,15 +1135,28 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
   return { headings, numberedSections, bodyLines: lines };
 }
 
+function cleanMarkdownLabel(raw) {
+  return String(raw || "")
+    .replace(/[`*]/g, "")
+    .replace(/(?:^|\s)_+|_+(?=\s|$)/g, " ")
+    .trim();
+}
+
 function classifySemanticColorRole(rawLabel) {
   const clean = String(rawLabel || "")
-    .replace(/[`*_~]/g, " ")
+    .replace(/[`*~]/g, " ")
+    .replace(/(?:^|\s)_+|_+(?=\s|$)/g, " ")
+    .replace(/_/g, "-")
     .replace(/\s+/g, " ")
     .trim();
   if (!clean) return null;
   const low = clean.toLowerCase();
   const isDark = /(?:^|[\s/_-])dark(?:$|[\s/_-])/.test(low) && !/on[-_\s]?dark/.test(low);
-  const baseLow = low.replace(/\bdark\b/g, " ").replace(/\s+/g, " ").trim();
+  const baseLow = low
+    .replace(/(?:^|[\s/_-])dark(?:$|[\s/_-])/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const isPrimaryVariantSubrole = /primary[-_\s]?(?:container|border|bg|background|surface)\b/.test(baseLow);
 
   let role = null;
   if (/(?:on[-_\s]?primary|primary[-_\s]?foreground|primary[-_\s]?ink|text[-_\s]?on[-_\s]?primary|on[-_\s]?brand)/.test(baseLow)) {
@@ -1021,15 +1179,15 @@ function classifySemanticColorRole(rawLabel) {
     role = "error";
   } else if (/(?:^|\b)(?:success|positive)(?:\b|$)/.test(baseLow)) {
     role = "success";
-  } else if (/(?:^|\b)(?:canvas|page\s*bg|background|bg)(?:\b|$)/.test(baseLow)) {
+  } else if (!isPrimaryVariantSubrole && /(?:^|\b)(?:canvas|page\s*bg|background|bg)(?:\b|$)/.test(baseLow)) {
     role = "canvas";
-  } else if (/(?:^|\b)surface(?:\s+default|\s+canvas|\s+primary)?(?:\b|$)/.test(baseLow)) {
+  } else if (!isPrimaryVariantSubrole && /(?:^|\b)surface(?:\s+default|\s+canvas|\s+primary)?(?:\b|$)/.test(baseLow)) {
     role = "surface";
   } else if (/(?:^|\b)(?:ink|foreground|body\s+text|primary\s+text|primary\s+ink|text(?:\s+primary)?)(?:\b|$)/.test(baseLow)) {
     role = "ink";
-  } else if (/(?:^|\b)(?:primary|brand(?:\s+primary)?|primary\s+(?:cta|accent|blue|indigo|color)|accent)(?:\b|$)/.test(baseLow)) {
+  } else if (!isPrimaryVariantSubrole && /(?:^|\b)(?:primary|brand(?:\s+primary)?|primary\s+(?:cta|accent|blue|indigo|color)|accent)(?:\b|$)/.test(baseLow)) {
     role = "primary";
-  } else if (/(?:^|\b)border(?:\b|$)/.test(baseLow)) {
+  } else if (!isPrimaryVariantSubrole && /(?:^|\b)border(?:\b|$)/.test(baseLow)) {
     role = "border";
   }
 
@@ -1116,7 +1274,7 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     if (tableM && INLINE_HEX_RE.test(tableM[2])) {
       INLINE_HEX_RE.lastIndex = 0;
       const hex = tableM[2].match(INLINE_HEX_RE)[0];
-      const label = tableM[1].replace(/[`*_]/g, "").trim();
+      const label = cleanMarkdownLabel(tableM[1]);
       const role = classifySemanticColorRole(label);
       const item = { label, role, hex, line: lineNo, section: inApg ? "Agent Prompt Guide" : "markdown" };
       extractedColors.push(item);
@@ -1152,7 +1310,7 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     const trimmedLine = rawLine.trimStart();
     const kvM = /^(?:[-*][ \t]+)?(?:\*{1,2}|`)?([^:*#\n|`\s][^:*#\n|`]{0,80}?)(?:\*{1,2}|`)?[ \t]*[:—–-][ \t]*`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?/.exec(trimmedLine);
     if (kvM && kvM[1].trim().length <= 60) {
-      const label = kvM[1].replace(/[`*_]/g, "").trim();
+      const label = cleanMarkdownLabel(kvM[1]);
       const hex = kvM[2];
       const role = classifySemanticColorRole(label);
       const item = { label, role, hex, line: lineNo, section: inApg ? "Agent Prompt Guide" : "markdown" };
@@ -1268,7 +1426,9 @@ export function parseDesignMd(markdownText) {
   const spacing = isPlainMap(fm.spacing) && Object.keys(fm.spacing).length > 0 ? fm.spacing : inferredSpacingObj;
   const components = isPlainMap(fm.components) ? fm.components : {};
   const omitted = Array.isArray(fm.omitted)
-    ? fm.omitted.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean)
+    ? fm.omitted
+        .map((x) => (typeof x === "string" || typeof x === "number" ? String(x).trim().toLowerCase() : ""))
+        .filter(Boolean)
     : [];
 
   const flatTokens = {
@@ -1299,7 +1459,7 @@ export function parseDesignMd(markdownText) {
 
   const h1Title = headings.find((h) => h.level === 1)?.title || null;
   const name = typeof fm.name === "string" && fm.name.trim() ? fm.name.trim() : h1Title;
-  const version = fm.version !== undefined && fm.version !== null ? String(fm.version) : null;
+  const version = typeof fm.version === "string" || typeof fm.version === "number" ? String(fm.version) : null;
   const description = typeof fm.description === "string" && fm.description.trim() ? fm.description.trim() : null;
 
   return {
@@ -1337,19 +1497,160 @@ export function parseDesignMd(markdownText) {
   };
 }
 
+export function isDtcgDimensionObject(val) {
+  return Boolean(
+    val &&
+      typeof val === "object" &&
+      !Array.isArray(val) &&
+      !hasOwn(val, "$value") &&
+      typeof val.value === "number" &&
+      Number.isFinite(val.value) &&
+      typeof val.unit === "string" &&
+      val.unit.trim() !== ""
+  );
+}
+
+// Keys that describe a token rather than hold its value (`primary: { value: "#...", title: "..." }`).
+const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|alias(?:es)?)$/i;
+
+function isUnprefixedDtcgLeafCandidate(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || hasOwn(obj, "$value") || !hasOwn(obj, "value")) {
+    return false;
+  }
+  if (isDtcgDimensionObject(obj)) return true;
+  for (const k of Object.keys(obj)) {
+    if (k !== "value" && !COLOR_META_KEY_RE.test(k)) return false;
+  }
+  return true;
+}
+
+export function isDtcgLeaf(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  if (isDtcgColorObject(val) || isDtcgDimensionObject(val)) return true;
+  if (hasOwn(val, "$value")) return true;
+  if (isUnprefixedDtcgLeafCandidate(val)) {
+    const cand = val.value;
+    if (
+      cand === null ||
+      typeof cand !== "object" ||
+      isDtcgColorObject(cand) ||
+      isDtcgDimensionObject(cand) ||
+      hasOwn(cand, "$value") ||
+      isUnprefixedDtcgLeafCandidate(cand)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function unwrapDtcgLeaf(val) {
+  let cur = val;
+  let suffix = "";
+  for (let i = 0; i < 8; i++) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur)) break;
+    if (hasOwn(cur, "$value")) {
+      suffix += ".$value";
+      cur = cur.$value;
+      continue;
+    }
+    if (isDtcgDimensionObject(cur)) break;
+    if (isUnprefixedDtcgLeafCandidate(cur)) {
+      const cand = cur.value;
+      if (
+        cand === null ||
+        typeof cand !== "object" ||
+        isDtcgColorObject(cand) ||
+        isDtcgDimensionObject(cand) ||
+        hasOwn(cand, "$value") ||
+        isUnprefixedDtcgLeafCandidate(cand)
+      ) {
+        suffix += ".value";
+        cur = cand;
+        continue;
+      }
+    }
+    break;
+  }
+  return { value: cur, suffix };
+}
+
+export function dtcgColorObjectToCssString(val) {
+  if (!isDtcgColorObject(val)) return null;
+  if (dtcgColorValueProblem(val)) return null;
+  const alpha = hasOwn(val, "alpha") && typeof val.alpha === "number" ? val.alpha : 1;
+  if (typeof val.hex === "string") {
+    const hexTrim = val.hex.trim();
+    const hexHasAlpha = /^#(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{8})$/.test(hexTrim);
+    if (HEX_LITERAL_RE.test(hexTrim) && (alpha >= 0.999999 || (hexHasAlpha && !hasOwn(val, "alpha")))) {
+      return hexTrim;
+    }
+  }
+  const cs = String(val.colorSpace || "").trim().toLowerCase();
+  const comps = Array.isArray(val.components) ? val.components : [];
+  if (comps.length !== 3) return null;
+  const fmtComp = (c) => (c === "none" ? "none" : String(c));
+  const fmtPct = (c) => (c === "none" ? "none" : `${c}%`);
+  const alphaSuffix = alpha < 0.999999 ? ` / ${alpha}` : "";
+  if (cs === "oklch" || cs === "oklab" || cs === "lab" || cs === "lch") {
+    return `${cs}(${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
+  }
+  if (cs === "hsl" || cs === "hwb") {
+    return `${cs}(${fmtComp(comps[0])} ${fmtPct(comps[1])} ${fmtPct(comps[2])}${alphaSuffix})`;
+  }
+  const cssSpace =
+    cs === "srgb-linear" ||
+    cs === "display-p3" ||
+    cs === "a98-rgb" ||
+    cs === "prophoto-rgb" ||
+    cs === "rec2020" ||
+    cs === "xyz-d65" ||
+    cs === "xyz-d50" ||
+    cs === "srgb"
+      ? cs
+      : cs === "xyz"
+      ? "xyz-d65"
+      : null;
+  if (!cssSpace) return null;
+  return `color(${cssSpace} ${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
+}
+
+export function flattenTokenLeaves(obj, opts = {}, prefix = "", out = [], depth = 0) {
+  const stopOnDtcgColor = opts.stopOnDtcgColor !== false;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || depth > MAX_TOKEN_NESTING_DEPTH) return out;
+  for (const [k, rawV] of Object.entries(obj)) {
+    if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
+    const path = prefix ? `${prefix}.${k}` : k;
+    const { value: v, suffix } = unwrapDtcgLeaf(rawV);
+    if (
+      v !== null &&
+      typeof v === "object" &&
+      !Array.isArray(v) &&
+      !(stopOnDtcgColor && isDtcgColorObject(v)) &&
+      !isDtcgDimensionObject(v)
+    ) {
+      flattenTokenLeaves(v, opts, path, out, depth + 1);
+    } else {
+      out.push({ key: path, value: v, lineSuffix: suffix });
+    }
+  }
+  return out;
+}
+
 function buildModeColorEntries(colorsObj, keyLineMap) {
-  const flat = flattenCategory(colorsObj, "");
+  const flatEntries = flattenTokenLeaves(colorsObj, { stopOnDtcgColor: true });
   const lightEntries = new Map();
   const darkEntries = new Map();
   const defaultEntries = new Map();
 
   let hasLightOrDark = false;
-  for (const [k, rawVal] of Object.entries(flat)) {
+  for (const { key: k, value: rawItem, lineSuffix } of flatEntries) {
+    const rawVal = isDtcgColorObject(rawItem) ? dtcgColorObjectToCssString(rawItem) : rawItem;
     if (typeof rawVal !== "string") continue;
     const val = rawVal.trim();
     if (!val) continue;
     const lowK = k.toLowerCase();
-    const line = keyLineMap.get(`colors.${k}`) || 1;
+    const line = keyLineMap.get(`colors.${k}${lineSuffix}`) || keyLineMap.get(`colors.${k}`) || 1;
 
     if (/\blight-dark\s*\(/i.test(val)) {
       hasLightOrDark = true;
@@ -1534,11 +1835,17 @@ function evaluateComponentContrastPairs(parsed) {
   const rawComps = parsed.rawFrontmatter?.components && typeof parsed.rawFrontmatter.components === "object" ? parsed.rawFrontmatter.components : {};
   for (const [name, props] of Object.entries(comps)) {
     if (!props || typeof props !== "object" || Array.isArray(props)) continue;
-    const fgProp = COMPONENT_FG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
-    const bgProp = COMPONENT_BG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
+    const unwrapPropColor = (p) => {
+      if (!hasOwn(props, p)) return "";
+      const unwrapped = unwrapDtcgLeaf(props[p]).value;
+      const str = isDtcgColorObject(unwrapped) ? dtcgColorObjectToCssString(unwrapped) : unwrapped;
+      return typeof str === "string" ? str.trim() : "";
+    };
+    const fgProp = COMPONENT_FG_PROPS.find((p) => Boolean(unwrapPropColor(p)));
+    const bgProp = COMPONENT_BG_PROPS.find((p) => Boolean(unwrapPropColor(p)));
     if (!fgProp || !bgProp) continue;
-    const fgRaw = props[fgProp].trim();
-    const bgRaw = props[bgProp].trim();
+    const fgRaw = unwrapPropColor(fgProp);
+    const bgRaw = unwrapPropColor(bgProp);
     // Values are already alias-resolved, so this also skips a component whose {colors.x} points at an invalid color.
     if (designMdColorProblem(fgRaw) || designMdColorProblem(bgRaw)) continue;
     const rawProps = rawComps && hasOwn(rawComps, name) && rawComps[name] && typeof rawComps[name] === "object" ? rawComps[name] : {};
@@ -1586,9 +1893,14 @@ const CSS_COLOR_KEYWORDS_OK = new Set(["currentcolor", "inherit", "initial", "un
  * string validator of dsaf/dtcg-invalid-color (hex of 3/4/6/8 digits, CSS color functions, named colors; values that
  * embed a `{ref}` or var() are left to the alias rules). Non-string, non-number values are the caller's business.
  */
+export function isDtcgColorObject(val) {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val) && (hasOwn(val, "colorSpace") || hasOwn(val, "components")));
+}
+
 function designMdColorProblem(val) {
   if (typeof val === "number") return `the number ${val} is not a color; quote a hex value and give it a leading #`;
   if (typeof val === "boolean") return `${val} is not a color`;
+  if (isDtcgColorObject(val)) return dtcgColorValueProblem(val);
   if (typeof val !== "string") return null;
   const s = val.trim();
   if (CSS_COLOR_KEYWORDS_OK.has(s.toLowerCase())) return null;
@@ -1597,8 +1909,6 @@ function designMdColorProblem(val) {
 
 // Color-typed component properties: the contrast pair props plus border colors.
 const COMPONENT_COLOR_PROPS = new Set([...COMPONENT_FG_PROPS, ...COMPONENT_BG_PROPS, "borderColor", "border-color"]);
-// Keys that describe a color token rather than hold its value (`primary: { value: "#...", description: "..." }`).
-const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
 // `background` / `bg` are shorthands: an image, a gradient or several layers are valid CSS but not a single color.
 const BG_SHORTHAND_PROPS = new Set(["background", "bg"]);
 const NON_COLOR_BG_RE = /\b(?:url|image|image-set|cross-fade|element|(?:repeating-)?(?:linear|radial|conic)-gradient)\s*\(/i;
@@ -1624,11 +1934,23 @@ function detectInvalidColors(parsed, allLines) {
   const raw = parsed.rawFrontmatter || {};
   const resolvedRoot = parsed.frontmatter || {};
   const isMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
-  const lineOf = (path) => parsed.keyLineMap.get(path) || 1;
-  const check = (path, rawVal, resolvedVal, prop) => {
+  const lookupLine = (p) => {
+    let cur = p;
+    while (cur) {
+      const hit = parsed.keyLineMap.get(cur);
+      if (hit) return hit;
+      const dot = cur.lastIndexOf(".");
+      if (dot <= 0) break;
+      cur = cur.slice(0, dot);
+    }
+    return null;
+  };
+  const lineOf = (path, altPath = null) =>
+    parsed.keyLineMap.get(path) || (altPath && parsed.keyLineMap.get(altPath)) || lookupLine(path) || (altPath && lookupLine(altPath)) || 1;
+  const check = (path, rawVal, resolvedVal, prop, linePath = path) => {
     if (isMap(rawVal) && Object.keys(rawVal).length === 0) {
       // `key: #f7f9fag` unquoted: the parser (like YAML) read the value as a comment.
-      const ln = parsed.keyLineMap.get(path);
+      const ln = parsed.keyLineMap.get(linePath) || parsed.keyLineMap.get(path);
       const src = ln ? String(allLines[ln - 1] || "") : "";
       const m = /:\s+(#[0-9a-z_-]+)(?:\s+#.*)?\s*$/i.exec(src);
       if (m && !UNQUOTED_HEX_VALUE_RE.test(m[1]) && m[1].length <= 24) {
@@ -1640,22 +1962,29 @@ function detectInvalidColors(parsed, allLines) {
       const s = rawVal.trim();
       if (!s) {
         // An unquoted valid hex (`ink: #0f172a`) reaches here as "" (the scalar parser drops it as a comment): not ours.
-        const ln = parsed.keyLineMap.get(path);
+        const ln = parsed.keyLineMap.get(linePath) || parsed.keyLineMap.get(path);
         if (ln && /:\s+#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})(?:\s+#.*)?\s*$/i.test(String(allLines[ln - 1] || ""))) return;
       }
       const exact = ALIAS_EXACT_RE.exec(s);
       if (exact) {
         if (/^colors\./.test(exact[1])) return;
         if (typeof resolvedVal === "string" && resolvedVal.trim() === s) return; // unresolved: dsaf/dtcg-unresolved-ref
-        const reason = typeof resolvedVal === "string" || typeof resolvedVal === "number" ? designMdColorProblem(resolvedVal) : null;
-        if (reason) out.push({ path, line: lineOf(path), value: s, resolved: resolvedVal, reason });
+        const unwrappedResolved = unwrapDtcgLeaf(resolvedVal).value;
+        const reason =
+          typeof unwrappedResolved === "string" ||
+          typeof unwrappedResolved === "number" ||
+          typeof unwrappedResolved === "boolean" ||
+          isDtcgColorObject(unwrappedResolved)
+            ? designMdColorProblem(unwrappedResolved)
+            : null;
+        if (reason) out.push({ path, line: lineOf(linePath, path), value: s, resolved: unwrappedResolved, reason });
         return;
       }
       if (/\{[^{}]+\}/.test(s)) return;
       if (prop && BG_SHORTHAND_PROPS.has(prop) && (NON_COLOR_BG_RE.test(s) || hasTopLevelSpace(s))) return;
     }
     const reason = designMdColorProblem(rawVal);
-    if (reason) out.push({ path, line: lineOf(path), value: rawVal, reason });
+    if (reason) out.push({ path, line: lineOf(linePath, path), value: rawVal, reason });
   };
 
   const walkColors = (rawNode, resNode, prefix, depth) => {
@@ -1664,7 +1993,7 @@ function detectInvalidColors(parsed, allLines) {
       if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k) || Array.isArray(v) || v === null) continue;
       const path = `${prefix}.${k}`;
       const resV = isMap(resNode) ? resNode[k] : undefined;
-      if (isMap(v) && Object.keys(v).length > 0) walkColors(v, resV, path, depth + 1);
+      if (isMap(v) && Object.keys(v).length > 0 && !isDtcgColorObject(v)) walkColors(v, resV, path, depth + 1);
       else check(path, v, resV, null);
     }
   };
@@ -1676,8 +2005,13 @@ function detectInvalidColors(parsed, allLines) {
       if (DANGEROUS_KEYS.has(k) || v === null || Array.isArray(v)) continue;
       const path = `${prefix}.${k}`;
       const resV = isMap(resNode) ? resNode[k] : undefined;
-      if (COMPONENT_COLOR_PROPS.has(k)) check(path, v, resV, k);
-      else if (isMap(v)) walkComponent(v, resV, path, depth + 1);
+      if (COMPONENT_COLOR_PROPS.has(k)) {
+        const { value: unwrappedRaw, suffix: rawSuffix } = unwrapDtcgLeaf(v);
+        const { value: unwrappedRes } = unwrapDtcgLeaf(resV);
+        check(path, unwrappedRaw, unwrappedRes, k, rawSuffix ? `${path}${rawSuffix}` : path);
+      } else if (isMap(v)) {
+        walkComponent(v, resV, path, depth + 1);
+      }
     }
   };
   if (isMap(raw.components)) {
@@ -1693,7 +2027,7 @@ function detectInvalidColors(parsed, allLines) {
 function detectMissingPrimaryColor(parsed) {
   const fmColors = parsed.frontmatter?.colors;
   if (!fmColors || typeof fmColors !== "object" || Array.isArray(fmColors)) return null;
-  const keys = Object.keys(flattenCategory(fmColors, ""));
+  const keys = flattenTokenLeaves(fmColors, { stopOnDtcgColor: true }).map((e) => e.key);
   if (keys.length === 0) return null;
   if (keys.some((k) => k.split(".").pop().trim().toLowerCase() === "primary")) return null;
   return { line: parsed.keyLineMap.get("colors") || 1, keys };
@@ -1709,9 +2043,34 @@ const DESIGN_INTENT_SECTIONS = [
   { id: "iteration-or-agent-guide", label: "Iteration Guide / Agent Prompt Guide", pattern: /(?:iteration\s+guide|agent\s+prompt\s+guide)/i },
 ];
 
+const normOmitToken = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+const OMITTED_ALIASES = {
+  "light-dark-parity": ["light-dark-parity", "light-dark", "dark-mode", "light-dark-mode"],
+  "state-tokens": ["state-tokens", "interactive-state-tokens", "states"],
+  "prefers-reduced-motion": ["prefers-reduced-motion", "prefers-reduced-motion-contract", "reduced-motion", "motion"],
+  "rtl-support": ["rtl-support", "rtl", "rtl-logical-property-support"],
+  "focus-ring": ["focus-ring", "focus-ring-focus-visible-contract", "focus-visible"],
+  "font-substitutes": ["font-substitutes", "note-on-font-substitutes"],
+  "photography-geometry": ["photography-geometry"],
+  "whitespace-philosophy": ["whitespace-philosophy"],
+  "collapsing-strategy": ["collapsing-strategy"],
+  "signature-components": ["signature-components"],
+  "known-gaps": ["known-gaps"],
+  "iteration-or-agent-guide": ["iteration-or-agent-guide", "iteration-guide", "agent-prompt-guide", "iteration-guide-agent-prompt-guide"],
+};
+
 function evaluateCompleteness(parsed, rawText) {
-  const flatColorKeys = Object.keys(flattenCategory(parsed.colors, "")).map((k) => k.toLowerCase());
-  const flatColorVals = Object.values(flattenCategory(parsed.colors, "")).map((v) => String(v ?? ""));
+  const flatColorEntries = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true });
+  const flatColorKeys = flatColorEntries.map((e) => e.key.toLowerCase());
+  const flatColorVals = flatColorEntries.map((e) => {
+    const v = isDtcgColorObject(e.value) ? dtcgColorObjectToCssString(e.value) : e.value;
+    return v == null ? "" : safeToString(v);
+  });
   const flatComponentKeys = Object.keys(flattenCategory(parsed.components, "")).map((k) => k.toLowerCase());
   const allTokenKeys = [...flatColorKeys, ...flatComponentKeys];
   const headingTitles = parsed.headings.map((h) => h.title);
@@ -1725,26 +2084,37 @@ function evaluateCompleteness(parsed, rawText) {
     /\bdark\s+(?:mode|theme|palette|surface|canvas)\b/i.test(parsed.bodyText);
   let parityBalanced = true;
   const missingDarkKeys = [];
-  if (parsed.colors && typeof parsed.colors === "object") {
+  if (parsed.colors && typeof parsed.colors === "object" && !Array.isArray(parsed.colors)) {
     const isPrimKey = (k) => /(?:^|[._-])(?:primitives?|palettes?|scales?|raw)(?:$|[._-])/i.test(k);
-    const lightFlat =
-      parsed.colors.light && typeof parsed.colors.light === "object"
-        ? Object.fromEntries(Object.entries(flattenCategory(parsed.colors.light, "")).filter(([k]) => !isPrimKey(k)))
-        : Object.fromEntries(
-            Object.entries(flattenCategory(parsed.colors, "")).filter(
-              ([k]) => !/^dark(?:[._-]|$)/i.test(k) && !/^light(?:[._-]|$)/i.test(k) && !isPrimKey(k)
-            )
-          );
-    const darkFlat =
-      parsed.colors.dark && typeof parsed.colors.dark === "object"
-        ? Object.fromEntries(Object.entries(flattenCategory(parsed.colors.dark, "")).filter(([k]) => !isPrimKey(k)))
-        : Object.fromEntries(
-            Object.entries(flattenCategory(parsed.colors, ""))
-              .filter(([k]) => /^dark[._-]/i.test(k) && !isPrimKey(k.replace(/^dark[._-]/i, "")))
-              .map(([k, v]) => [k.replace(/^dark[._-]/i, ""), v])
-          );
+    const hasLightObj = Boolean(
+      parsed.colors.light &&
+        typeof parsed.colors.light === "object" &&
+        !Array.isArray(parsed.colors.light) &&
+        !isDtcgLeaf(parsed.colors.light)
+    );
+    const hasDarkObj = Boolean(
+      parsed.colors.dark &&
+        typeof parsed.colors.dark === "object" &&
+        !Array.isArray(parsed.colors.dark) &&
+        !isDtcgLeaf(parsed.colors.dark)
+    );
+    const lightFlat = hasLightObj
+      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.light, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
+      : Object.fromEntries(
+          flatColorEntries
+            .filter((e) => !/^dark(?:[._-]|$)/i.test(e.key) && !/^light(?:[._-]|$)/i.test(e.key) && !isPrimKey(e.key))
+            .map((e) => [e.key, e.value])
+        );
+    const darkFlat = hasDarkObj
+      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.dark, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
+      : Object.fromEntries(
+          flatColorEntries
+            .filter((e) => /^dark[._-]/i.test(e.key) && !isPrimKey(e.key.replace(/^dark[._-]/i, "")))
+            .map((e) => [e.key.replace(/^dark[._-]/i, ""), e.value])
+        );
     if (Object.keys(darkFlat).length > 0 && Object.keys(lightFlat).length > 0) {
-      for (const lk of Object.keys(lightFlat)) {
+      for (const [lk, lv] of Object.entries(lightFlat)) {
+        if (typeof lv === "string" && /\blight-dark\s*\(/i.test(lv)) continue;
         if (!hasOwn(darkFlat, lk)) missingDarkKeys.push(lk);
       }
       if (missingDarkKeys.length > 0) parityBalanced = false;
@@ -1805,11 +2175,17 @@ function evaluateCompleteness(parsed, rawText) {
   const missing = [];
   const present = [];
   const omittedList = [];
-  const omittedSet = new Set(Array.isArray(parsed.omitted) ? parsed.omitted.map((x) => x.toLowerCase()) : []);
+  const omittedExact = new Set(Array.isArray(parsed.omitted) ? parsed.omitted.map((x) => safeToString(x).toLowerCase()) : []);
+  const omittedNorm = new Set(Array.isArray(parsed.omitted) ? parsed.omitted.map(normOmitToken).filter(Boolean) : []);
   const isOmitted = (id, label) => {
     const lowId = id.toLowerCase();
     const lowLbl = label.toLowerCase();
-    return omittedSet.has(lowId) || omittedSet.has(lowLbl) || [...omittedSet].some((o) => lowLbl.includes(o) || lowId.includes(o));
+    if (omittedExact.has(lowId) || omittedExact.has(lowLbl)) return true;
+    const normId = normOmitToken(id);
+    const normLbl = normOmitToken(label);
+    if (omittedNorm.has(normId) || omittedNorm.has(normLbl)) return true;
+    const aliases = OMITTED_ALIASES[lowId];
+    return Array.isArray(aliases) && aliases.some((a) => omittedNorm.has(a));
   };
   const pushItem = (id, label, passed, detail) => {
     if (passed) present.push({ id, label });
@@ -1877,15 +2253,20 @@ function collectAnchorsFromText(fileText, isHtml = false) {
       const fm = /^(`{3,}|~{3,})/.exec(tr);
       if (fm) {
         if (!inFence) {
-          inFence = true;
-          fenceCh = fm[1][0];
-          fenceLen = fm[1].length;
+          if (!(fm[1][0] === "`" && tr.slice(fm[1].length).includes("`"))) {
+            inFence = true;
+            fenceCh = fm[1][0];
+            fenceLen = fm[1].length;
+            continue;
+          }
         } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
           inFence = false;
           fenceCh = "";
           fenceLen = 0;
+          continue;
+        } else {
+          continue;
         }
-        continue;
       }
       if (inFence) continue;
       const hm = /^#{1,6}\s+(.+)$/.exec(tr);
@@ -1898,24 +2279,151 @@ function collectAnchorsFromText(fileText, isHtml = false) {
   return anchors;
 }
 
+function stripInlineCodeSpans(line) {
+  if (!line.includes("`")) return line;
+  const runs = [];
+  const byLen = new Map();
+  for (let i = 0; i < line.length; ) {
+    if (line[i] === "`") {
+      let j = i + 1;
+      while (j < line.length && line[j] === "`") j++;
+      const len = j - i;
+      const idx = runs.length;
+      runs.push({ start: i, len });
+      if (!byLen.has(len)) byLen.set(len, []);
+      byLen.get(len).push(idx);
+      i = j;
+    } else {
+      i++;
+    }
+  }
+  if (runs.length < 2) return line;
+  const ptr = new Map();
+  let out = "";
+  let cursor = 0;
+  for (let r = 0; r < runs.length; r++) {
+    const open = runs[r];
+    if (open.start < cursor) continue;
+    const list = byLen.get(open.len);
+    let p = ptr.get(open.len) || 0;
+    while (p < list.length && list[p] <= r) p++;
+    ptr.set(open.len, p);
+    if (p < list.length) {
+      const closeIdx = list[p];
+      const close = runs[closeIdx];
+      ptr.set(open.len, p + 1);
+      out += line.slice(cursor, open.start) + " ";
+      cursor = close.start + close.len;
+      r = closeIdx;
+    }
+  }
+  return cursor === 0 ? line : out + line.slice(cursor);
+}
+
+function extractMarkdownLinksFromLine(cleanLine) {
+  const links = [];
+  if (!cleanLine.includes("](") || !cleanLine.includes(")")) return links;
+  const len = cleanLine.length;
+  const nextWs = new Int32Array(len + 1);
+  nextWs[len] = len;
+  for (let k = len - 1; k >= 0; k--) {
+    nextWs[k] = /\s/.test(cleanLine[k]) ? k : nextWs[k + 1];
+  }
+  const closeOfOpen = new Int32Array(len);
+  closeOfOpen.fill(-1);
+  const depthArr = new Int32Array(len + 1);
+  const openStack = [];
+  let depth = 0;
+  for (let k = 0; k < len; k++) {
+    depthArr[k] = depth;
+    const ch = cleanLine[k];
+    if (ch === "(") {
+      openStack.push(k);
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (openStack.length > 0) {
+        closeOfOpen[openStack.pop()] = k;
+      }
+    }
+  }
+  depthArr[len] = depth;
+
+  let lastOpen = -1;
+  let lastClose = -1;
+  let cachedTitleP = -1;
+  let cachedTitleClose = -1;
+  for (let ci = 0; ci < len; ci++) {
+    const ch = cleanLine[ci];
+    if (ch === "[") {
+      lastOpen = ci;
+    } else if (ch === "]") {
+      if (cleanLine[ci + 1] === "(" && lastOpen !== -1 && lastOpen > lastClose && ci - lastOpen > 1) {
+        const openPos = ci + 1;
+        const ws = nextWs[ci + 2];
+        const directClose = closeOfOpen[openPos];
+        let href = "";
+        let closeParen = -1;
+        if (directClose !== -1 && directClose < ws) {
+          href = cleanLine.slice(ci + 2, directClose);
+          closeParen = directClose;
+        } else if (ws < len && depthArr[ws] === depthArr[openPos] + 1) {
+          href = cleanLine.slice(ci + 2, ws);
+          if (ws === cachedTitleP) {
+            closeParen = cachedTitleClose;
+          } else {
+            let q = ws;
+            while (q < len && /\s/.test(cleanLine[q])) q++;
+            if (q > ws && (cleanLine[q] === '"' || cleanLine[q] === "'")) {
+              const quote = cleanLine[q++];
+              const endQuote = cleanLine.indexOf(quote, q);
+              q = endQuote === -1 ? len : endQuote + 1;
+            }
+            closeParen = q < len && cleanLine[q] === ")" ? q : -1;
+            cachedTitleP = ws;
+            cachedTitleClose = closeParen;
+          }
+        }
+        if (href && closeParen !== -1) {
+          links.push({ href: href.trim(), closeParen });
+          lastClose = closeParen;
+          ci = closeParen;
+          continue;
+        }
+      }
+      lastClose = ci;
+    }
+  }
+  return links;
+}
+
 function validateExternalRefs(fileAbs, rawText, opts = {}) {
   const errors = [];
+  const realFn = realpathSync.native || realpathSync;
   const rootAbs = resolve(opts.rootDir || opts.containmentRoot || dirname(fileAbs));
-  const rootReal = (realpathSync.native || realpathSync)(rootAbs);
+  const rootReal = realFn(rootAbs);
+  let fileReal = fileAbs;
+  try {
+    fileReal = realFn(fileAbs);
+  } catch {
+    fileReal = resolve(fileAbs);
+  }
   const ci = process.platform === "darwin" || process.platform === "win32";
+  const visitKey = (p) => (ci ? p.toLowerCase() : p);
   const isContained = (candReal) => {
     const rel = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? candReal.toLowerCase() : candReal);
     return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
   };
 
-  const queue = [{ abs: fileAbs, text: rawText }];
-  const visitedFiles = new Set([fileAbs]);
+  const queue = [{ abs: fileReal, text: rawText }];
+  const visitedFiles = new Set([visitKey(fileReal)]);
   const anchorCache = new Map();
   const getAnchors = (targetAbs, text) => {
-    if (!anchorCache.has(targetAbs)) {
-      anchorCache.set(targetAbs, collectAnchorsFromText(text, /\.html?$/i.test(targetAbs)));
+    const key = visitKey(targetAbs);
+    if (!anchorCache.has(key)) {
+      anchorCache.set(key, collectAnchorsFromText(text, /\.html?$/i.test(targetAbs)));
     }
-    return anchorCache.get(targetAbs);
+    return anchorCache.get(key);
   };
 
   const extractLinksOutsideFences = (text) => {
@@ -1930,64 +2438,25 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
       const fm = /^(`{3,}|~{3,})/.exec(tr);
       if (fm) {
         if (!inFence) {
-          inFence = true;
-          fenceCh = fm[1][0];
-          fenceLen = fm[1].length;
+          if (!(fm[1][0] === "`" && tr.slice(fm[1].length).includes("`"))) {
+            inFence = true;
+            fenceCh = fm[1][0];
+            fenceLen = fm[1].length;
+            continue;
+          }
         } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
           inFence = false;
           fenceCh = "";
           fenceLen = 0;
+          continue;
+        } else {
+          continue;
         }
-        continue;
       }
       if (inFence) continue;
-      const cleanLine = line.replace(/`[^`]*`/g, " ");
-      if (cleanLine.includes("](") && cleanLine.includes(")")) {
-        let lastOpen = -1;
-        let lastClose = -1;
-        let nextStop = -1;
-        let cachedTitleP = -1;
-        let cachedTitleClose = -1;
-        for (let ci = 0; ci < cleanLine.length; ci++) {
-          const ch = cleanLine[ci];
-          if (ch === "[") {
-            lastOpen = ci;
-          } else if (ch === "]") {
-            if (cleanLine[ci + 1] === "(" && lastOpen !== -1 && lastOpen > lastClose && ci - lastOpen > 1) {
-              if (ci + 2 > nextStop) {
-                nextStop = ci + 2;
-                while (nextStop < cleanLine.length && !/[\s)]/.test(cleanLine[nextStop])) nextStop++;
-              }
-              const p = nextStop;
-              if (p >= cleanLine.length) break;
-              const href = cleanLine.slice(ci + 2, p);
-              let closeParen = -1;
-              if (cleanLine[p] === ")") {
-                closeParen = p;
-              } else if (p === cachedTitleP) {
-                closeParen = cachedTitleClose;
-              } else {
-                let q = p;
-                while (q < cleanLine.length && /\s/.test(cleanLine[q])) q++;
-                if (q > p && (cleanLine[q] === '"' || cleanLine[q] === "'")) {
-                  const quote = cleanLine[q++];
-                  const endQuote = cleanLine.indexOf(quote, q);
-                  q = endQuote === -1 ? cleanLine.length : endQuote + 1;
-                }
-                closeParen = q < cleanLine.length && cleanLine[q] === ")" ? q : -1;
-                cachedTitleP = p;
-                cachedTitleClose = closeParen;
-              }
-              if (href && closeParen !== -1) {
-                links.push({ href: href.trim(), line: li + 1 });
-                lastClose = closeParen;
-                ci = closeParen;
-                continue;
-              }
-            }
-            lastClose = ci;
-          }
-        }
+      const cleanLine = stripInlineCodeSpans(line);
+      for (const lnk of extractMarkdownLinksFromLine(cleanLine)) {
+        links.push({ href: lnk.href, line: li + 1 });
       }
     }
     return links;
@@ -1997,7 +2466,7 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
   while (queue.length > 0 && inspectedCount < MAX_EXTERNAL_FILES) {
     const cur = queue.shift();
     inspectedCount++;
-    const curRel = relative(rootAbs, cur.abs).replace(/\\/g, "/") || basename(cur.abs);
+    const curRel = relative(rootReal, cur.abs).replace(/\\/g, "/") || basename(cur.abs);
     for (const lnk of extractLinksOutsideFences(cur.text)) {
       const href = lnk.href;
       if (!href || /^(?:https?:|mailto:|tel:|data:|javascript:|\/\/)/i.test(href)) continue;
@@ -2040,14 +2509,19 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot stat referenced file '${rawTarget}'.` });
         continue;
       }
-      if (targetStat.isFile() && /\.(?:md|mdx|markdown|html?)$/i.test(targetReal)) {
+      if (targetStat.isFile() && /\.(?:md|mdx|mdown|markdown|html?)$/i.test(targetReal)) {
         if (targetStat.size > 5_000_000) {
           errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' exceeds 5 MB limit.` });
           continue;
         }
         let targetText;
         try {
-          targetText = readFileSync(targetReal, "utf8");
+          const decoded = decodeSourceBytes(readFileSync(targetReal));
+          if (typeof decoded !== "string") {
+            errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot read referenced file '${rawTarget}'.` });
+            continue;
+          }
+          targetText = decoded.replace(/^\uFEFF/, "");
         } catch {
           errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot read referenced file '${rawTarget}'.` });
           continue;
@@ -2063,8 +2537,9 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
             });
           }
         }
-        if (/\.md(?:x|own)?$/i.test(targetReal) && !visitedFiles.has(targetReal) && visitedFiles.size < MAX_EXTERNAL_FILES) {
-          visitedFiles.add(targetReal);
+        const targetVisitKey = visitKey(targetReal);
+        if (/\.(?:md|mdx|mdown|markdown)$/i.test(targetReal) && !visitedFiles.has(targetVisitKey) && visitedFiles.size < MAX_EXTERNAL_FILES) {
+          visitedFiles.add(targetVisitKey);
           queue.push({ abs: targetReal, text: targetText });
         }
       }
@@ -2106,7 +2581,7 @@ const CORE_SEMANTIC_ROLES = new Set([
 
 function detectOrphanedTokens(parsed, rawText) {
   if (!parsed.colors || typeof parsed.colors !== "object" || Object.keys(parsed.colors).length === 0) return [];
-  const flatColors = flattenCategory(parsed.colors, "");
+  const flatColors = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true });
   const isPrimKey = (k) => /(?:^|[._-])(?:primitives?|palettes?|scales?|raw)(?:$|[._-])/i.test(k);
 
   const referencedFams = new Set(CORE_SEMANTIC_ROLES);
@@ -2133,8 +2608,9 @@ function detectOrphanedTokens(parsed, rawText) {
   const orphans = [];
   const seenKeys = new Set();
 
-  for (const [k, rawVal] of Object.entries(flatColors)) {
-    if (typeof rawVal !== "string" || isPrimKey(k)) continue;
+  for (const { key: k, value: rawVal, lineSuffix } of flatColors) {
+    const isColorLeaf = typeof rawVal === "string" || (isDtcgColorObject(rawVal) && !dtcgColorValueProblem(rawVal));
+    if (!isColorLeaf || isPrimKey(k)) continue;
     const stripped = k.replace(/^(?:dark|light)\./i, "");
     const fam = normalizeMd3Family(stripped);
     if (seenKeys.has(stripped.toLowerCase())) continue;
@@ -2147,7 +2623,7 @@ function detectOrphanedTokens(parsed, rawText) {
     ) {
       continue;
     }
-    const line = parsed.keyLineMap.get(`colors.${k}`) || 1;
+    const line = parsed.keyLineMap.get(`colors.${k}${lineSuffix}`) || parsed.keyLineMap.get(`colors.${k}`) || 1;
     orphans.push({ key: k, family: fam, line });
   }
   return orphans;
@@ -2239,9 +2715,11 @@ export function fixSectionOrder(markdownText) {
     const fm = /^(`{3,}|~{3,})/.exec(tr);
     if (fm) {
       if (!inFence) {
-        inFence = true;
-        fenceCh = fm[1][0];
-        fenceLen = fm[1].length;
+        if (!fm[1].startsWith("`") || !tr.slice(fm[1].length).includes("`")) {
+          inFence = true;
+          fenceCh = fm[1][0];
+          fenceLen = fm[1].length;
+        }
       } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
         inFence = false;
         fenceCh = "";
@@ -2319,7 +2797,11 @@ export function readDesignMdBounded(fileAbs, maxBytes = 5_000_000) {
   if (fileStat.size > maxBytes) {
     throw new Error(`DESIGN.md exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${fileStat.size} bytes): ${fileAbs}`);
   }
-  return readFileSync(fileAbs, "utf8");
+  const decoded = decodeSourceBytes(readFileSync(fileAbs));
+  if (typeof decoded !== "string") {
+    throw new Error(`DESIGN.md contains binary or unreadable content: ${fileAbs}`);
+  }
+  return decoded.replace(/^\uFEFF/, "");
 }
 
 export function auditDesignMd(targetPath, opts = {}) {
@@ -2349,8 +2831,16 @@ export function auditDesignMd(targetPath, opts = {}) {
   }
   const cvdCheck = evaluateCvdPaletteDistinctness(cvdInputs);
 
+  const canonForDisplay = (p) => {
+    const absP = resolve(p);
+    try {
+      return (realpathSync.native || realpathSync)(absP);
+    } catch {
+      return absP;
+    }
+  };
   const displayFile = opts.rootDir
-    ? relative(resolve(opts.rootDir), fileAbs).replace(/\\/g, "/") || basename(fileAbs)
+    ? relative(canonForDisplay(opts.rootDir), canonForDisplay(fileAbs)).replace(/\\/g, "/") || basename(fileAbs)
     : fileAbs;
 
   const findings = [];
@@ -2376,7 +2866,11 @@ export function auditDesignMd(targetPath, opts = {}) {
       message: `Circular DESIGN.md alias cycle at '${ca.path}': ${ca.cycle.join(" -> ")}.`,
     });
   }
-  const showVal = (v) => (typeof v === "string" ? JSON.stringify(v.length > 80 ? `${v.slice(0, 77)}...` : v) : String(v));
+  const showVal = (v) => {
+    if (typeof v === "string") return JSON.stringify(v.length > 80 ? `${v.slice(0, 77)}...` : v);
+    const s = safeToString(v);
+    return s.length > 80 ? `${s.slice(0, 77)}...` : s;
+  };
   for (const ic of invalidColors) {
     const via = ic.resolved !== undefined ? `, which resolves to ${showVal(ic.resolved)}` : "";
     findings.push({
@@ -2647,18 +3141,22 @@ export function renderDesignMdMarkdown(report) {
 }
 
 function yamlStr(val) {
-  return JSON.stringify(String(val));
+  return JSON.stringify(safeToString(val));
 }
 
 export function generateContrastVerifiedDesignMd(opts = {}) {
-  const name = String(opts.name || "DSAF Reference Design System").trim();
-  const version = String(opts.version || DESIGN_MD_VERSION).trim();
-  const stack = String(opts.stack || "tailwind").trim();
-  const mode = String(opts.mode || "C").trim().toUpperCase();
-  const description = String(
-    opts.description ||
-      `Contrast-verified design contract (${stack}, Mode ${mode}) governing semantic tokens, interactive states, motion/RTL/focus invariants, and 7 design-intent specifications.`
-  ).trim();
+  const optStr = (v, fallback) => {
+    const s = (v == null ? "" : safeToString(v)).trim();
+    return s || fallback;
+  };
+  const name = optStr(opts.name, "DSAF Reference Design System");
+  const version = optStr(opts.version, DESIGN_MD_VERSION);
+  const stack = optStr(opts.stack, "tailwind");
+  const mode = optStr(opts.mode, "C").toUpperCase();
+  const description = optStr(
+    opts.description,
+    `Contrast-verified design contract (${stack}, Mode ${mode}) governing semantic tokens, interactive states, motion/RTL/focus invariants, and 7 design-intent specifications.`
+  );
 
   const lightDefaults = {
     canvas: "#ffffff",
@@ -2761,7 +3259,7 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     }
   }
 
-  const safeYamlKey = (k) => (/^[A-Za-z0-9_.-]+$/.test(String(k)) ? String(k) : yamlStr(String(k)));
+  const safeYamlKey = (k) => (/^[A-Za-z0-9_.-]+$/.test(safeToString(k)) ? safeToString(k) : yamlStr(k));
   const flatPrim = (obj) =>
     Object.entries(flattenCategory(obj, ""))
       .filter(([, v]) => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean");
@@ -2875,15 +3373,15 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     "",
     "## 10. Agent Prompt Guide",
     "",
-    `- **Canvas**: \`${lightColors.canvas}\` (dark \`${darkColors.canvas}\`)`,
-    `- **Surface**: \`${lightColors.surface}\` (dark \`${darkColors.surface}\`)`,
-    `- **Ink**: \`${lightColors.ink}\` (dark \`${darkColors.ink}\`)`,
-    `- **Ink Muted**: \`${lightColors["ink-muted"]}\` (dark \`${darkColors["ink-muted"]}\`)`,
-    `- **Ink Subtle**: \`${lightColors["ink-subtle"]}\` (dark \`${darkColors["ink-subtle"]}\`)`,
-    `- **Primary**: \`${lightColors.primary}\` (dark \`${darkColors.primary}\`)`,
-    `- **On Primary**: \`${lightColors["on-primary"]}\` (dark \`${darkColors["on-primary"]}\`)`,
-    `- **Error**: \`${lightColors.error}\` (dark \`${darkColors.error}\`)`,
-    `- **Success**: \`${lightColors.success}\` (dark \`${darkColors.success}\`)`,
+    `- **Canvas**: \`${safeToString(lightColors.canvas)}\` (dark \`${safeToString(darkColors.canvas)}\`)`,
+    `- **Surface**: \`${safeToString(lightColors.surface)}\` (dark \`${safeToString(darkColors.surface)}\`)`,
+    `- **Ink**: \`${safeToString(lightColors.ink)}\` (dark \`${safeToString(darkColors.ink)}\`)`,
+    `- **Ink Muted**: \`${safeToString(lightColors["ink-muted"])}\` (dark \`${safeToString(darkColors["ink-muted"])}\`)`,
+    `- **Ink Subtle**: \`${safeToString(lightColors["ink-subtle"])}\` (dark \`${safeToString(darkColors["ink-subtle"])}\`)`,
+    `- **Primary**: \`${safeToString(lightColors.primary)}\` (dark \`${safeToString(darkColors.primary)}\`)`,
+    `- **On Primary**: \`${safeToString(lightColors["on-primary"])}\` (dark \`${safeToString(darkColors["on-primary"])}\`)`,
+    `- **Error**: \`${safeToString(lightColors.error)}\` (dark \`${safeToString(darkColors.error)}\`)`,
+    `- **Success**: \`${safeToString(lightColors.success)}\` (dark \`${safeToString(darkColors.success)}\`)`,
     "- Use semantic token bindings exclusively; honor `-hover`, `-focus`, `-pressed`, `-disabled` states, `prefers-reduced-motion`, RTL logical properties, and `:focus-visible` focus rings.",
     "",
   ];
@@ -2920,25 +3418,44 @@ function buildDesignMdExportObj(parsed) {
       const darkEntry = darkBucket?.map?.get(lowK);
       const tokenObj = {
         $type: "color",
-        $value: String(entry.raw),
-        ...(darkEntry ? { $extensions: { mode: { dark: String(darkEntry.raw) } } } : {}),
+        $value: safeToString(entry.raw),
+        ...(darkEntry ? { $extensions: { mode: { dark: safeToString(darkEntry.raw) } } } : {}),
       };
       setNested(colorGroup, normalizeKeySegs(lowK), tokenObj);
     }
   }
+  if (darkBucket) {
+    for (const [lowK, darkEntry] of darkBucket.map.entries()) {
+      if (lightBucket?.map?.has(lowK)) continue;
+      setNested(colorGroup, normalizeKeySegs(lowK), {
+        $type: "color",
+        $value: safeToString(darkEntry.raw),
+        $extensions: { mode: { dark: safeToString(darkEntry.raw) } },
+      });
+    }
+  }
   const spacingGroup = {};
-  for (const [k, v] of Object.entries(flattenCategory(parsed.spacing, ""))) {
-    setNested(spacingGroup, normalizeKeySegs(k), { $type: "dimension", $value: String(v) });
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })) {
+    setNested(spacingGroup, normalizeKeySegs(k), {
+      $type: "dimension",
+      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
+    });
   }
   const roundedGroup = {};
-  for (const [k, v] of Object.entries(flattenCategory(parsed.rounded, ""))) {
-    setNested(roundedGroup, normalizeKeySegs(k), { $type: "dimension", $value: String(v) });
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })) {
+    setNested(roundedGroup, normalizeKeySegs(k), {
+      $type: "dimension",
+      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
+    });
   }
   const typoGroup = {};
-  for (const [k, v] of Object.entries(flattenCategory(parsed.typography, ""))) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })) {
     const low = k.toLowerCase();
     const $type = low.includes("weight") ? "fontWeight" : low.includes("font") ? "fontFamily" : "dimension";
-    setNested(typoGroup, normalizeKeySegs(k), { $type, $value: v });
+    setNested(typoGroup, normalizeKeySegs(k), {
+      $type,
+      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : v,
+    });
   }
 
   return {
@@ -2954,7 +3471,8 @@ function buildDesignMdExportObj(parsed) {
  * or Tailwind CSS v4 `@theme` (`tailwind-v4`).
  */
 export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {}) {
-  const cleanFmt = String(format || "dtcg").trim().toLowerCase();
+  const effFormat = format === undefined || format === null ? "dtcg" : format;
+  const cleanFmt = String(effFormat).trim().toLowerCase();
   if (!["dtcg", "css", "tailwind-v4"].includes(cleanFmt)) {
     throw new Error(`Unsupported DESIGN.md export format '${format}'. Expected dtcg|css|tailwind-v4.`);
   }
@@ -2977,9 +3495,16 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
       .replace(/^-+|-+$/g, "")
       .toLowerCase();
 
+  const formatCssExportScalar = (v) => (isDtcgDimensionObject(v) ? `${v.value}${v.unit.trim()}` : v);
+  const isCssExportScalar = (v) =>
+    v == null ||
+    typeof v !== "object" ||
+    isDtcgDimensionObject(v) ||
+    (Array.isArray(v) && v.every((item) => item == null || typeof item !== "object"));
   // DESIGN.md values are repo-controlled and may decode to newlines / ESC: reject unsafe CSS delimiters and emit control chars as CSS escapes.
   const cssVal = (v) => {
-    const rawStr = String(v ?? "");
+    const formatted = formatCssExportScalar(v);
+    const rawStr = formatted == null ? "" : safeToString(formatted);
     if (/[;{}\\]|\/\*|\*\//.test(rawStr)) {
       throw new Error(`Cannot export DESIGN.md CSS value containing unsafe CSS delimiters (${rawStr.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 60)}).`);
     }
@@ -2991,17 +3516,19 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
   const darkColorLines = darkBucket
     ? [...darkBucket.map.entries()].map(([lowK, e]) => `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`)
     : [];
-  const spacingLines = Object.entries(flattenCategory(parsed.spacing, "")).map(
-    ([k, v]) => `  --spacing-${toSlug(k)}: ${cssVal(v)};`
-  );
-  const radiusLines = Object.entries(flattenCategory(parsed.rounded, "")).map(
-    ([k, v]) => `  --radius-${toSlug(k)}: ${cssVal(v)};`
-  );
-  const typoLines = Object.entries(flattenCategory(parsed.typography, "")).map(([k, v]) => {
-    const slug = toSlug(k);
-    const varName = slug.startsWith("font-") ? `--${slug}` : `--typography-${slug}`;
-    return `  ${varName}: ${cssVal(v)};`;
-  });
+  const spacingLines = flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })
+    .filter((e) => isCssExportScalar(e.value))
+    .map((e) => `  --spacing-${toSlug(e.key)}: ${cssVal(e.value)};`);
+  const radiusLines = flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })
+    .filter((e) => isCssExportScalar(e.value))
+    .map((e) => `  --radius-${toSlug(e.key)}: ${cssVal(e.value)};`);
+  const typoLines = flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })
+    .filter((e) => isCssExportScalar(e.value))
+    .map((e) => {
+      const slug = toSlug(e.key);
+      const varName = slug.startsWith("font-") ? `--${slug}` : `--typography-${slug}`;
+      return `  ${varName}: ${cssVal(e.value)};`;
+    });
 
   if (cleanFmt === "css") {
     const out = [
@@ -3047,21 +3574,37 @@ export function diffDesignMd(baseTarget, headTarget, opts = {}) {
   const baseFlat = baseAudit.tokens?.flat || {};
   const headFlat = headAudit.tokens?.flat || {};
 
+  const sameDiffVal = (a, b) => {
+    if (a === b) return true;
+    if ((a !== null && typeof a === "object") || (b !== null && typeof b === "object")) {
+      try {
+        return JSON.stringify(a) === JSON.stringify(b);
+      } catch {
+        return false;
+      }
+    }
+    return String(a) === String(b);
+  };
   const added = [];
   const removed = [];
   const modified = [];
   for (const [k, v] of Object.entries(headFlat)) {
     if (!hasOwn(baseFlat, k)) added.push({ token: k, value: v });
-    else if (String(baseFlat[k]) !== String(v)) modified.push({ token: k, before: baseFlat[k], after: v });
+    else if (!sameDiffVal(baseFlat[k], v)) modified.push({ token: k, before: baseFlat[k], after: v });
   }
   for (const [k, v] of Object.entries(baseFlat)) {
     if (!hasOwn(headFlat, k)) removed.push({ token: k, value: v });
   }
 
+  const countBlockingFloor = (audit) =>
+    Array.isArray(audit.findings)
+      ? audit.findings.filter((f) => f.tier === "floor" && RULE_METADATA[f.ruleId]?.maturity !== "experimental").length
+      : audit.summary?.floorFindings || 0;
+  const blockingFloorDelta = countBlockingFloor(headAudit) - countBlockingFloor(baseAudit);
   const floorDelta = (headAudit.summary.floorFindings || 0) - (baseAudit.summary.floorFindings || 0);
   const reflexDelta = (headAudit.summary.reflexFindings || 0) - (baseAudit.summary.reflexFindings || 0);
   const contrastFailureDelta = (headAudit.summary.contrastFailures || 0) - (baseAudit.summary.contrastFailures || 0);
-  const regression = floorDelta > 0 || contrastFailureDelta > 0;
+  const regression = blockingFloorDelta > 0 || contrastFailureDelta > 0 || (Boolean(baseAudit.passed) && !headAudit.passed);
 
   return {
     schema: "dsaf-design-md-diff/1",
@@ -3102,9 +3645,11 @@ async function runSelfTest() {
     checkSectionOrder,
     DESIGN_MD_VERSION,
     diffDesignMd,
+    dtcgColorObjectToCssString,
     exportDesignMd,
     fixSectionOrder,
     generateContrastVerifiedDesignMd,
+    isDtcgLeaf,
     parseDesignMd,
     readDesignMdBounded,
     renderDesignMdMarkdown,
@@ -3241,13 +3786,13 @@ function main() {
     process.exit(2);
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <file-or-dir>.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <file-or-dir>.`);
     process.exit(2);
   }
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName}.`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${escCtl(flagName)}.`);
       process.exit(2);
     }
   };
@@ -3258,7 +3803,7 @@ function main() {
 
   const targetAbs = resolve(positionals[0]);
   if (!existsSync(targetAbs)) {
-    console.error(`Error: Target not found: ${targetAbs}`);
+    console.error(`Error: Target not found: ${escCtl(targetAbs)}`);
     process.exit(2);
   }
   const rootDir = statSync(targetAbs).isDirectory() ? targetAbs : dirname(targetAbs);

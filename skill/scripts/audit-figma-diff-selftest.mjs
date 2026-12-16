@@ -7,10 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { splitTopLevelCommas } from "./lib/css-core.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   FIGMA_DIFF_MODULE_URL,
@@ -568,7 +570,7 @@ export function runSelfTest({
     );
 
     writeFileSync(join(r12Dir, "tokens/theme.scss"), ":root {\n  --shadow-a: 0 2px #{$blur};\n  --brand-primary: #1d4ed8;\n}\n");
-    symlinkSync(join(r12Dir, "tokens/nonexistent.css"), join(r12Dir, "tokens/broken.css"));
+    trySymlink(join(r12Dir, "tokens/nonexistent.css"), join(r12Dir, "tokens/broken.css"), "file", true);
     const r12Toks = loadDefinedTokens(join(r12Dir, "tokens"));
     assert.equal(r12Toks.get("shadow.a"), "0 2px #{$blur}", "SCSS #{...} interpolation inside :root must stay intact");
     assert.equal(r12Toks.get("brand.primary"), "#1d4ed8");
@@ -586,11 +588,13 @@ export function runSelfTest({
     mkdirSync(r13CcDir, { recursive: true });
     mkdirSync(r13CcReal, { recursive: true });
     writeFileSync(join(r13CcReal, "Badge.figma.tsx"), 'figma.connect(Badge, "https://figma.com/file/abc", {});\n');
-    symlinkSync(join(r13CcDir, "missing.figma.tsx"), join(r13CcDir, "Broken.figma.tsx"));
-    symlinkSync(r13CcReal, join(r13CcDir, "shared-ui"));
-    symlinkSync(r13CcDir, join(r13CcReal, "loop"));
-    const r13Cc = scanCodeConnect(r13CcDir);
-    assert.deepEqual(r13Cc.mappedComponents, ["Badge"], "scanCodeConnect must skip broken symlinks, follow shared dir symlinks, and avoid infinite cycles");
+    trySymlink(join(r13CcDir, "missing.figma.tsx"), join(r13CcDir, "Broken.figma.tsx"), "file", true);
+    const r13SharedOk = trySymlink(resolve(r13CcReal), join(r13CcDir, "shared-ui"), "dir");
+    trySymlink(resolve(r13CcDir), join(r13CcReal, "loop"), "dir");
+    if (r13SharedOk) {
+      const r13Cc = scanCodeConnect(r13CcDir);
+      assert.deepEqual(r13Cc.mappedComponents, ["Badge"], "scanCodeConnect must skip broken symlinks, follow shared dir symlinks, and avoid infinite cycles");
+    }
 
     // Round 14 regressions (R14-A2-12, R14-A2-15): shipped prefix auto-detection & quoted CSS --var ignore
     const r14Dir = join(scratch, "r14-diff");
@@ -881,14 +885,16 @@ export function runSelfTest({
     const r25Secret = join(scratch, "fd-secret.json");
     const r25SymOut = join(scratch, "fd-live-sym.json");
     writeFileSync(r25Secret, "{}");
-    symlinkSync(r25Secret, r25SymOut);
-    assert.equal(
-      spawnSync(process.execPath, [fdSelfPath, "--tokens", r25FdDir, "--figma", r21EmptyJson, "--out", r25SymOut], { encoding: "utf8" }).status,
-      2
-    );
+    if (trySymlink(r25Secret, r25SymOut, "file")) {
+      assert.equal(
+        spawnSync(process.execPath, [fdSelfPath, "--tokens", r25FdDir, "--figma", r21EmptyJson, "--out", r25SymOut], { encoding: "utf8" }).status,
+        2
+      );
+    }
     const r25CliSym = join(scratch, "fd-cli-sym.mjs");
-    symlinkSync(fdSelfPath, r25CliSym);
-    assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(fdSelfPath, r25CliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H2 CSS dark-mode drift, A2-M14 camelCase matching, A2-L15 % rgba + hsl/hsla color normalization)
     assert.equal(valuesMatch("rgba(100%, 0%, 0%, 1)", "#ff0000"), true);
@@ -1008,13 +1014,14 @@ export function runSelfTest({
     );
     const r29Diff = compareVertices({ figmaPath: r29Figma, tokensArg: r29Dir });
     assert.deepEqual(r29Diff.valueDrift, [], `R29 A2-M8/M9: expected 0 valueDrift, got ${JSON.stringify(r29Diff.valueDrift)}`);
-    symlinkSync(r29Outside, join(r29Dir, "sym"));
-    assert.equal(
-      spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--figma", r29Figma, "--tokens", r29Dir, "--out", join(r29Dir, "sym/evil.json")], { encoding: "utf8" }).status,
-      2,
-      "R29 A2-M10: audit-figma-diff --out must reject symlink escape inside --tokens"
-    );
-    assert.equal(existsSync(join(r29Outside, "evil.json")), false);
+    if (trySymlink(resolve(r29Outside), join(r29Dir, "sym"), "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--figma", r29Figma, "--tokens", r29Dir, "--out", join(r29Dir, "sym/evil.json")], { encoding: "utf8" }).status,
+        2,
+        "R29 A2-M10: audit-figma-diff --out must reject symlink escape inside --tokens"
+      );
+      assert.equal(existsSync(join(r29Outside, "evil.json")), false);
+    }
 
     // Round 30 regressions (A2-M4 .dark recomputed :root aliases, A2-M5 prefix dedup/undotted total, A2-L7 out-of-gamut oklch canonicalization)
     const r30Dir = join(scratch, "r30-figma");
@@ -1209,18 +1216,22 @@ export function runSelfTest({
       })
     );
     const r34FigmaSymLink = join(scratch, "r34-figma-link.json");
-    symlinkSync(r34FigmaSymTarget, r34FigmaSymLink);
-    const r34LightAndSymRes = compareVertices({
-      figmaPath: r34FigmaSymLink,
-      tokensArg: r34SymRepo,
-    });
-    assert.ok(
-      r34LightAndSymRes.matchedTokens.some((m) => m.key === "tokens.color.bg" && m.value === "#ffffff"),
-      "R34 A2-M17 & A2-L19: unprefixed/prefixed Figma key must match tokens/light.json while symlinked figma target inside --tokens is excluded"
-    );
-    const r34TokLoaded = loadDefinedTokens(r34SymRepo, new Set([canonFsPath(r34FigmaSymLink)]));
-    assert.equal(r34TokLoaded.get("compact.spacing.card"), "4px", "R34 A2-M17: non-light/dark $extensions.mode sibling alias must resolve to compact value 4px");
-    assert.equal(r34TokLoaded.has("tokens.spacing.md"), false, "R34 A2-L19: symlinked --figma target inside --tokens must be excluded");
+    if (trySymlink(r34FigmaSymTarget, r34FigmaSymLink, "file")) {
+      const r34LightAndSymRes = compareVertices({
+        figmaPath: r34FigmaSymLink,
+        tokensArg: r34SymRepo,
+      });
+      assert.ok(
+        r34LightAndSymRes.matchedTokens.some((m) => m.key === "tokens.color.bg" && m.value === "#ffffff"),
+        "R34 A2-M17 & A2-L19: unprefixed/prefixed Figma key must match tokens/light.json while symlinked figma target inside --tokens is excluded"
+      );
+      const r34TokLoaded = loadDefinedTokens(r34SymRepo, new Set([canonFsPath(r34FigmaSymLink)]));
+      assert.equal(r34TokLoaded.get("compact.spacing.card"), "4px", "R34 A2-M17: non-light/dark $extensions.mode sibling alias must resolve to compact value 4px");
+      assert.equal(r34TokLoaded.has("tokens.spacing.md"), false, "R34 A2-L19: symlinked --figma target inside --tokens must be excluded");
+    } else {
+      const r34TokLoaded = loadDefinedTokens(r34SymRepo, new Set([canonFsPath(r34FigmaSymTarget)]));
+      assert.equal(r34TokLoaded.get("compact.spacing.card"), "4px", "R34 A2-M17: non-light/dark $extensions.mode sibling alias must resolve to compact value 4px");
+    }
 
     const r34CcDir = join(scratch, "r34-cc");
     mkdirSync(r34CcDir, { recursive: true });
@@ -1603,14 +1614,14 @@ export function runSelfTest({
     writeFileSync(join(r49Out, "sub/dir-leak.tokens.json"), JSON.stringify({ $type: "color", secret: { dirleak: { $value: "#112233" } } }));
     writeFileSync(join(r49Out, "leak.css"), ":root { --ext-leak: #abcdef; }\n");
     writeFileSync(join(r49Repo, "tokens/ok.tokens.json"), JSON.stringify({ $type: "color", brand: { primary: { $value: "#1d4ed8" } } }));
-    symlinkSync(join(r49Out, "leak.tokens.json"), join(r49Repo, "tokens/leak.tokens.json"));
-    symlinkSync(join(r49Out, "sub"), join(r49Repo, "tokens/ext-dir"));
-    symlinkSync(join(r49Out, "leak.css"), join(r49Repo, "styles/leak.css"));
+    const r49FileSymOk = trySymlink(join(r49Out, "leak.tokens.json"), join(r49Repo, "tokens/leak.tokens.json"), "file");
+    const r49DirSymOk = trySymlink(resolve(join(r49Out, "sub")), join(r49Repo, "tokens/ext-dir"), "dir");
+    const r49CssSymOk = trySymlink(join(r49Out, "leak.css"), join(r49Repo, "styles/leak.css"), "file");
     const r49Loaded = loadDefinedTokens(r49Repo);
     assert.equal(r49Loaded.has("brand.primary"), true, "R49 A2-H1: in-root token must load");
-    assert.equal(r49Loaded.has("secret.external"), false, "R49 A2-H1: escaping file symlink token must be ignored");
-    assert.equal(r49Loaded.has("secret.dirleak"), false, "R49 A2-H1: escaping dir symlink token must be ignored");
-    assert.equal(r49Loaded.has("ext.leak"), false, "R49 A2-H1: escaping CSS symlink token must be ignored");
+    if (r49FileSymOk) assert.equal(r49Loaded.has("secret.external"), false, "R49 A2-H1: escaping file symlink token must be ignored");
+    if (r49DirSymOk) assert.equal(r49Loaded.has("secret.dirleak"), false, "R49 A2-H1: escaping dir symlink token must be ignored");
+    if (r49CssSymOk) assert.equal(r49Loaded.has("ext.leak"), false, "R49 A2-H1: escaping CSS symlink token must be ignored");
     const r49ManifestPath = join(r49Repo, "dsaf-tokens.json");
     writeFileSync(
       r49ManifestPath,
@@ -1653,9 +1664,9 @@ export function runSelfTest({
     writeFileSync(join(r50CcOutside, "EscapeFile.figma.tsx"), 'figma.connect(EscapeFile, "https://figma.com/file/abc", {});\n');
     writeFileSync(join(r50CcOutside, "SecretBatch.json"), JSON.stringify(["SecretComp"]));
     writeFileSync(join(r50CcDir, "Batch.figma.batch.tsx"), 'figma.connect(RealBatch, "https://figma.com/file/abc", {});\n');
-    symlinkSync(r50CcOutside, join(r50CcDir, "ext-dir"));
-    symlinkSync(join(r50CcOutside, "EscapeFile.figma.tsx"), join(r50CcDir, "ExtFile.figma.tsx"));
-    symlinkSync(join(r50CcOutside, "SecretBatch.json"), join(r50CcDir, "Batch.figma.batch.json"));
+    trySymlink(resolve(r50CcOutside), join(r50CcDir, "ext-dir"), "dir");
+    trySymlink(join(r50CcOutside, "EscapeFile.figma.tsx"), join(r50CcDir, "ExtFile.figma.tsx"), "file");
+    trySymlink(join(r50CcOutside, "SecretBatch.json"), join(r50CcDir, "Batch.figma.batch.json"), "file");
     const r50CcDirRes = scanCodeConnect(r50CcDir);
     assert.deepEqual(r50CcDirRes.mappedComponents, ["RealBatch"], "R50 A2-M1: scanCodeConnect must block escaping dir/file/batch symlinks");
     assert.equal(r50CcDirRes.batchEntriesCount, 0);
@@ -2220,6 +2231,8 @@ export function runSelfTest({
       const r65PtrCmp = compareVertices({ figmaPath: r65PtrFig, tokensArg: r65PtrTok });
       assert.equal(r65PtrCmp.summary.matchedCount, 2, "R65 #10: JSON pointers with ~1 escape, $extensions/modes, and array sub-path must match");
       assert.equal(r65PtrCmp.summary.valueDriftCount, 0);
+      assert.equal(r65PtrCmp.summary.codeOnlyCount, 3, "R65 #10: mode-pinned $ref semantic.brand must not synthesize spurious dark.semantic.brand");
+      assert.equal(r65PtrCmp.codeOnlyTokens.some((t) => t.key === "dark.semantic.brand"), false, "R65 #10: dark.semantic.brand must not be synthesized");
 
       const r65PtrNegTok = join(r65Dir, "ptr-neg.tokens.json");
       writeFileSync(
@@ -2533,10 +2546,10 @@ export function runSelfTest({
       writeFileSync(join(r69SymDir, "tests/fixtures/bad.tokens.json"), JSON.stringify({ bad: { fixture: { $type: "color", $value: "#ff00aa" } } }));
       writeFileSync(join(r69SymDir, "dist/bundle.min.css"), ":root { --dist-bad: #ff00aa; }\n");
       writeFileSync(join(r69SymDir, "src/ok.tokens.json"), JSON.stringify({ brand: { ok: { $type: "color", $value: "#112233" } } }));
-      symlinkSync(join(r69SymDir, "node_modules/pkg"), join(r69SymDir, "src/vendor-link"));
-      symlinkSync(join(r69SymDir, "tests/fixtures/bad.tokens.json"), join(r69SymDir, "src/fixture.tokens.json"));
-      symlinkSync(join(r69SymDir, "dist/bundle.min.css"), join(r69SymDir, "src/app.css"));
-      symlinkSync(join(r69SymDir, "node_modules/pkg/Btn.figma.tsx"), join(r69SymDir, "src/Btn.figma.tsx"));
+      trySymlink(resolve(join(r69SymDir, "node_modules/pkg")), join(r69SymDir, "src/vendor-link"), "dir");
+      trySymlink(join(r69SymDir, "tests/fixtures/bad.tokens.json"), join(r69SymDir, "src/fixture.tokens.json"), "file");
+      trySymlink(join(r69SymDir, "dist/bundle.min.css"), join(r69SymDir, "src/app.css"), "file");
+      trySymlink(join(r69SymDir, "node_modules/pkg/Btn.figma.tsx"), join(r69SymDir, "src/Btn.figma.tsx"), "file");
       const r69Loaded = loadDefinedTokens(r69SymDir);
       assert.equal(r69Loaded.size, 1, "R69 #5: loadDefinedTokens must ignore symlinks resolving to excluded dirs/files");
       assert.equal(r69Loaded.get("brand.ok"), "#112233");
@@ -5299,24 +5312,27 @@ spacing:
       const r12ValidRt = join(bombDir, "r12-valid-rt.json");
       writeFileSync(r12ValidRt, JSON.stringify({ files: [{ computedVars: { "--bg": "#f8fafc" }, checks: [] }] }));
       const figSym = join(bombDir, "sym-figma.json");
-      symlinkSync(r12ValidFig, figSym);
-      const figSymCli = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", r12CssDir, "--figma", figSym], { encoding: "utf8" });
-      assert.equal(figSymCli.status, 2, "R12-ENG-L13: CLI --figma must reject symlink with exit 2");
-      assert.match(figSymCli.stderr, /Refusing symlink or non-regular Figma variables file/, "R12-ENG-L13: CLI --figma symlink error");
-      assert.throws(() => loadFigmaVariables(figSym, { allowSymlink: false }), /Refusing symlink or non-regular Figma variables file/);
+      if (trySymlink(r12ValidFig, figSym, "file")) {
+        const figSymCli = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", r12CssDir, "--figma", figSym], { encoding: "utf8" });
+        assert.equal(figSymCli.status, 2, "R12-ENG-L13: CLI --figma must reject symlink with exit 2");
+        assert.match(figSymCli.stderr, /Refusing symlink or non-regular Figma variables file/, "R12-ENG-L13: CLI --figma symlink error");
+        assert.throws(() => loadFigmaVariables(figSym, { allowSymlink: false }), /Refusing symlink or non-regular Figma variables file/);
+      }
       const rtSym = join(bombDir, "sym-runtime.json");
-      symlinkSync(r12ValidRt, rtSym);
-      assert.throws(() => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: rtSym }), /Refusing symlink or non-regular Runtime audit file/, "R12-SEC-M9: symlinked runtime report must be rejected");
+      if (trySymlink(r12ValidRt, rtSym, "file")) {
+        assert.throws(() => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: rtSym }), /Refusing symlink or non-regular Runtime audit file/, "R12-SEC-M9: symlinked runtime report must be rejected");
+      }
       const outDm = join(scratch, "r12-out-DESIGN.md");
       writeFileSync(outDm, "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# Out\n");
       const inDmDir = join(bombDir, "dm-sym-dir");
       mkdirSync(inDmDir, { recursive: true });
-      symlinkSync(outDm, join(inDmDir, "DESIGN.md"));
-      assert.throws(
-        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(inDmDir, "DESIGN.md") }),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R12-SEC-M9: symlinked DESIGN.md escaping dir must be rejected"
-      );
+      if (trySymlink(outDm, join(inDmDir, "DESIGN.md"), "file")) {
+        assert.throws(
+          () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(inDmDir, "DESIGN.md") }),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R12-SEC-M9: symlinked DESIGN.md escaping dir must be rejected"
+        );
+      }
       const bigFig = join(bombDir, "big-figma.json");
       writeFileSync(bigFig, `{"variables":{},"pad":"${"x".repeat(10_050_000)}"}`);
       assert.throws(() => loadFigmaVariables(bigFig), /exceeds 10 MB limit/, "R12-SEC-M9: >10 MB figma JSON must be rejected");
@@ -5337,17 +5353,18 @@ spacing:
       mkdirSync(outDirDm, { recursive: true });
       writeFileSync(join(outDirDm, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# Out\n");
       const symParentDir = join(bombDir, "dm-sym-parent");
-      symlinkSync(outDirDm, symParentDir);
-      assert.throws(
-        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: symParentDir }),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R14-SEC-M3: symlinked dir --design-md escaping workspace must be rejected"
-      );
-      assert.throws(
-        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(symParentDir, "DESIGN.md") }),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R14-SEC-M3: regular DESIGN.md under symlinked dir escaping workspace must be rejected"
-      );
+      if (trySymlink(resolve(outDirDm), symParentDir, "dir")) {
+        assert.throws(
+          () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: symParentDir }),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R14-SEC-M3: symlinked dir --design-md escaping workspace must be rejected"
+        );
+        assert.throws(
+          () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(symParentDir, "DESIGN.md") }),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R14-SEC-M3: regular DESIGN.md under symlinked dir escaping workspace must be rejected"
+        );
+      }
 
       // R15-SEC-M1: 15k REST alias chain feeding a 2-node cycle stays O(N) (<1000ms)
       const cycVars = {};
@@ -5388,12 +5405,13 @@ spacing:
       mkdirSync(join(extGitRepo, ".git"), { recursive: true });
       writeFileSync(join(extGitRepo, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# ExtGit\n");
       const extGitLink = join(bombDir, "ext-git-link");
-      symlinkSync(extGitRepo, extGitLink);
-      assert.throws(
-        () => resolveDesignMdVertexPath(r12CssDir, extGitLink, false),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R15-SEC-L2: external dir with its own .git behind symlink must be rejected"
-      );
+      if (trySymlink(resolve(extGitRepo), extGitLink, "dir")) {
+        assert.throws(
+          () => resolveDesignMdVertexPath(r12CssDir, extGitLink, false),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R15-SEC-L2: external dir with its own .git behind symlink must be rejected"
+        );
+      }
 
       // R15-SEC-H2: 5,600-mode colA aliasing 3,000-hop single-mode colB chain completes in <1s without OOM; 2-mode colB preserves light/dark branching
       const mmModesA = [];
@@ -5501,17 +5519,1044 @@ spacing:
       );
       const r17SymTok = join(r17CompDir, "link.tokens.json");
       writeFileSync(join(r17CompDir, "real.tokens.json"), '{"color":{"brand":{"$value":"#112233","$type":"color"}}}');
-      let tokSymMade = false;
-      try {
-        symlinkSync(join(r17CompDir, "real.tokens.json"), r17SymTok);
-        tokSymMade = true;
-      } catch {}
+      const tokSymMade = trySymlink(join(r17CompDir, "real.tokens.json"), r17SymTok, "file");
       if (tokSymMade) {
         assert.throws(
           () => loadDefinedTokens(r17SymTok),
           /Refusing symlink tokens target/i,
           "R17-SEC-L5: single-file symlink --tokens must be refused"
         );
+      }
+
+      // Round 1 Audit Fixes: S-12, S-57, S-58, S-59, S-60, S-61, S-62, S-63, S-94
+      // S-12: ancestor symlink containment in loadDefinedTokens + clean in-repo symlink control
+      {
+        const s12Root = join(scratch, "s12-sym");
+        const s12Outside = join(s12Root, "outside");
+        const s12Repo = join(s12Root, "repo");
+        const s12ExtGit = join(s12Root, "ext-git");
+        mkdirSync(join(s12Outside, "sub"), { recursive: true });
+        mkdirSync(join(s12Repo, ".git"), { recursive: true });
+        mkdirSync(join(s12Repo, "real/sub"), { recursive: true });
+        mkdirSync(join(s12ExtGit, ".git"), { recursive: true });
+        writeFileSync(join(s12Outside, "sub/design.tokens.json"), JSON.stringify({ ext: { tok: { $type: "color", $value: "#ff0000" } } }));
+        writeFileSync(join(s12ExtGit, "design.tokens.json"), JSON.stringify({ ext: { git: { $type: "color", $value: "#00ff00" } } }));
+        writeFileSync(join(s12Repo, "real/sub/ok.tokens.json"), JSON.stringify({ ok: { tok: { $type: "color", $value: "#1d4ed8" } } }));
+        const s12SymMade =
+          trySymlink(resolve(s12Outside), join(s12Repo, "sym"), "dir") &&
+          trySymlink(resolve(s12ExtGit), join(s12Repo, "ext-sym"), "dir") &&
+          trySymlink(resolve(join(s12Repo, "real")), join(s12Repo, "inrepo-sym"), "dir");
+        if (s12SymMade) {
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "sym")), /Refusing symlink tokens target/, "S-12: escaping dir symlink must be refused");
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "sym/sub")), /Refusing symlink tokens target/, "S-12: child dir under escaping symlink must be refused");
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "sym/sub/design.tokens.json")), /Refusing symlink tokens target/, "S-12: file under escaping ancestor symlink must be refused");
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "ext-sym/design.tokens.json")), /Refusing symlink tokens target/, "S-12: external git repo behind ancestor symlink must be refused");
+          const s12Clean = loadDefinedTokens(join(s12Repo, "inrepo-sym/sub/ok.tokens.json"));
+          assert.equal(s12Clean.get("ok.tok"), "#1d4ed8", "S-12 control: in-repo symlink inside git root must still load");
+        }
+      }
+
+      // S-57: mode-pinned $ref JSON pointers must not receive propagated modes; unpinned pointers still propagate
+      {
+        const s57Dir = join(scratch, "s57-ptr");
+        mkdirSync(s57Dir, { recursive: true });
+        const s57Tok = join(s57Dir, "tokens.json");
+        const s57Fig = join(s57Dir, "figma.json");
+        writeFileSync(
+          s57Tok,
+          JSON.stringify({
+            palette: {
+              "brand/primary": { $type: "color", $value: "#1d4ed8", $extensions: { modes: { light: "#1d4ed8", dark: "#60a5fa" } } },
+              swatches: { $type: "color", $value: ["#111827", "#f8fafc"], $extensions: { modes: { dark: ["#e2e8f0", "#0f172a"] } } },
+            },
+            semantic: {
+              brandLight: { $type: "color", $ref: "#/palette/brand~1primary/$extensions/modes/light" },
+              brandDark: { $type: "color", $ref: "#/palette/brand~1primary/$extensions/modes/dark" },
+              cardPinned: {
+                $type: "shadow",
+                $value: { offsetX: "0px", offsetY: "2px", blur: "4px", color: { $ref: "#/palette/brand~1primary/$extensions/modes/dark" } },
+              },
+              unpinned: { $type: "color", $ref: "#/palette/brand~1primary" },
+              unpinnedIdx: { $type: "color", $ref: "#/palette/swatches/$value/0" },
+            },
+          })
+        );
+        const s57Loaded = loadDefinedTokens(s57Tok);
+        assert.equal(s57Loaded.has("dark.semantic.brand.light"), false, "S-57: mode-pinned light $ref must not synthesize dark variant");
+        assert.equal(s57Loaded.has("light.semantic.brand.dark"), false, "S-57: mode-pinned dark $ref must not synthesize light variant");
+        assert.equal(s57Loaded.has("dark.semantic.card.pinned"), false, "S-57: composite with mode-pinned $ref must not synthesize dark variant");
+        assert.equal(s57Loaded.has("light.semantic.card.pinned"), false, "S-57: composite with mode-pinned $ref must not synthesize light variant");
+        assert.equal(s57Loaded.get("dark.semantic.unpinned"), "#60a5fa", "S-57 control: unpinned $ref must still propagate dark mode");
+        assert.equal(s57Loaded.get("dark.semantic.unpinned.idx"), "#e2e8f0", "S-57 control: unpinned array-subpath $ref must still propagate dark mode");
+
+        writeFileSync(
+          s57Fig,
+          JSON.stringify({
+            "palette.brand.primary": "#1d4ed8",
+            "dark.palette.brand.primary": "#60a5fa",
+            "palette.swatches": "#111827, #f8fafc",
+            "dark.palette.swatches": "#e2e8f0, #0f172a",
+            "semantic.brand.light": "#1d4ed8",
+            "semantic.brand.dark": "#60a5fa",
+            "semantic.card.pinned": "0 2px 4px #60a5fa",
+            "semantic.unpinned": "#1d4ed8",
+            "dark.semantic.unpinned": "#60a5fa",
+            "semantic.unpinned.idx": "#111827",
+            "dark.semantic.unpinned.idx": "#e2e8f0",
+          })
+        );
+        const s57Cmp = compareVertices({ figmaPath: s57Fig, tokensArg: s57Tok });
+        assert.equal(s57Cmp.summary.matchedCount, 11);
+        assert.equal(s57Cmp.summary.codeOnlyCount, 0, `S-57: expected 0 codeOnlyTokens, got ${JSON.stringify(s57Cmp.codeOnlyTokens)}`);
+        assert.equal(s57Cmp.summary.valueDriftCount, 0);
+      }
+
+      // S-58: computeDesignMdDrift prefix-twin dedup & Schema A { value / $value } unwrapping + COLOR_META_KEY_RE filtering
+      {
+        const s58Dir = join(scratch, "s58-dm");
+        mkdirSync(join(s58Dir, "tokens"), { recursive: true });
+        writeFileSync(
+          join(s58Dir, "tokens/base.tokens.json"),
+          JSON.stringify({
+            color: {
+              primary: { $type: "color", $value: "#1d4ed8" },
+              canvas: { $type: "color", $value: "#ffffff" },
+              accent: { $type: "color", $value: "#0ea5e9" },
+              danger: { $type: "color", $value: "#dc2626" },
+            },
+            rounded: { md: { $type: "dimension", $value: "8px" } },
+            spacing: { md: { $type: "dimension", $value: "16px" } },
+          })
+        );
+        writeFileSync(
+          join(s58Dir, "tokens/vars.css"),
+          ":root { --ds-color-primary: #1d4ed8; --ds-color-canvas: #ffffff; --ds-color-accent: #0ea5e9; --ds-color-danger: #dc2626; }\n"
+        );
+        const s58Fig = join(s58Dir, "figma.json");
+        writeFileSync(
+          s58Fig,
+          JSON.stringify({
+            "color.primary": "#1d4ed8",
+            "color.canvas": "#ffffff",
+            "color.accent": "#0ea5e9",
+            "rounded.md": "8px",
+            "spacing.md": "16px",
+          })
+        );
+        const s58Dm = join(s58Dir, "DESIGN.md");
+        writeFileSync(
+          s58Dm,
+          `---
+colors:
+  primary:
+    value: "#1d4ed8"
+    role: "Brand action"
+    description: "Primary button"
+  canvas:
+    $value: "#ffffff"
+    $type: "color"
+    $description: "Canvas background"
+  accent:
+    value: "#0284c7"
+    usage: "Links"
+  ghost:
+    value: "#64748b"
+    notes: "Unmatched token"
+rounded:
+  md:
+    value: "8px"
+    label: "Medium radius"
+spacing:
+  md:
+    $value:
+      value: 16
+      unit: "px"
+    title: "Medium space"
+---
+# S58 Spec
+`
+        );
+        const s58Cmp = compareVertices({ figmaPath: s58Fig, tokensArg: join(s58Dir, "tokens"), designMdPath: s58Dm });
+        assert.equal(s58Cmp.designMdDrift.checkedCount, 6, `S-58: Schema A objects must unwrap to 6 entries, got ${JSON.stringify(s58Cmp.designMdDrift)}`);
+        assert.equal(s58Cmp.designMdDrift.matchedCount, 4);
+        assert.deepEqual(
+          s58Cmp.designMdDrift.missingInCode.map((x) => x.key),
+          ["colors.ghost"],
+          "S-58: Schema A metadata keys must not leak into missingInCode"
+        );
+        assert.equal(s58Cmp.designMdDrift.valueMismatches.length, 1, "S-58 control: mismatched Schema A value must still report");
+        assert.equal(s58Cmp.designMdDrift.valueMismatches[0].key, "colors.accent");
+        assert.equal(
+          s58Cmp.designMdDrift.missingInDesignMd.some((x) => /color\.(?:primary|canvas|accent)$/.test(x.key)),
+          false,
+          `S-58: matched prefix twins must not appear in missingInDesignMd: ${JSON.stringify(s58Cmp.designMdDrift.missingInDesignMd)}`
+        );
+        const s58DangerMissing = s58Cmp.designMdDrift.missingInDesignMd.filter((x) => /color\.danger$/.test(x.key));
+        assert.equal(s58DangerMissing.length, 1, "S-58 control: truly missing color.danger must be reported once");
+      }
+
+      // S-59: wrapper prefix (semantic/theme/primitive) on Defined vs unprefixed Figma & Shipped
+      {
+        const s59Dir = join(scratch, "s59-wrap");
+        mkdirSync(s59Dir, { recursive: true });
+        const s59Def = join(s59Dir, "def.tokens.json");
+        const s59Fig = join(s59Dir, "figma.json");
+        const s59Rt = join(s59Dir, "runtime.json");
+        writeFileSync(
+          s59Def,
+          JSON.stringify({
+            semantic: {
+              color: {
+                bg: { $type: "color", $value: "#ffffff" },
+                fg: { $type: "color", $value: "#111827" },
+                accent: { $type: "color", $value: "#1d4ed8" },
+              },
+            },
+          })
+        );
+        writeFileSync(s59Fig, JSON.stringify({ "color/bg": "#ffffff", "color/fg": "#111827", "color/accent": "#1d4ed8" }));
+        writeFileSync(
+          s59Rt,
+          JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff", "--color-fg": "#111827", "--color-accent": "#1d4ed8" }, checks: [] }] })
+        );
+        const s59Vert = compareVertices({ figmaPath: s59Fig, tokensArg: s59Def, runtimePath: s59Rt });
+        assert.equal(s59Vert.summary.detectedPrefix, "semantic", "S-59: compareVertices must detect wrapper definedPrefix semantic");
+        assert.equal(s59Vert.summary.matchedCount, 3);
+        assert.equal(s59Vert.summary.designOnlyCount, 0);
+        assert.equal(s59Vert.summary.codeOnlyCount, 0);
+        assert.equal(s59Vert.shippedSummary.shippedMatchedCount, 3);
+        assert.equal(s59Vert.shippedSummary.definedNotShippedCount, 0);
+
+        const s59Ship = compareDefinedToShipped({ tokensArg: s59Def, runtimePath: s59Rt });
+        assert.equal(s59Ship.summary.detectedPrefix, "semantic", "S-59: compareDefinedToShipped must detect wrapper definedPrefix semantic");
+        assert.equal(s59Ship.summary.matchedCount, 3);
+        assert.equal(s59Ship.summary.definedNotShippedCount, 0);
+        assert.equal(s59Ship.summary.codeOnlyCount, 0);
+
+        const s59NegDef = join(s59Dir, "neg.tokens.json");
+        const s59NegFig = join(s59Dir, "neg-fig.json");
+        writeFileSync(
+          s59NegDef,
+          JSON.stringify({
+            color: {
+              bg: { $type: "color", $value: "#ffffff" },
+              fg: { $type: "color", $value: "#111827" },
+              accent: { $type: "color", $value: "#1d4ed8" },
+            },
+          })
+        );
+        writeFileSync(s59NegFig, JSON.stringify({ bg: "#ffffff", fg: "#111827", accent: "#1d4ed8" }));
+        const s59Neg = compareVertices({ figmaPath: s59NegFig, tokensArg: s59NegDef });
+        assert.equal(s59Neg.summary.detectedPrefix, null, "S-59 control: standard category 'color' must not be stripped as wrapper prefix");
+        assert.equal(s59Neg.summary.matchedCount, 0);
+      }
+
+      // S-60: multi-layer shadow arrays containing {alias} and $ref layers + font-stack control
+      {
+        const s60Dir = join(scratch, "s60-shadow");
+        mkdirSync(s60Dir, { recursive: true });
+        const s60Tok = join(s60Dir, "tokens.json");
+        const s60Fig = join(s60Dir, "figma.json");
+        writeFileSync(
+          s60Tok,
+          JSON.stringify({
+            shadow: {
+              sm: { $type: "shadow", $value: { offsetX: "0px", offsetY: "1px", blur: "2px", color: "#000000" } },
+              md: { $type: "shadow", $value: { offsetX: "0px", offsetY: "4px", blur: "8px", color: "#111111" } },
+              allAlias: { $type: "shadow", $value: ["{shadow.sm}", "{shadow.md}"] },
+              mixedAliasObj: { $type: "shadow", $value: ["{shadow.sm}", { offsetX: "0px", offsetY: "4px", blur: "8px", color: "#111111" }] },
+              mixedRefObj: { $type: "shadow", $value: [{ $ref: "#/shadow/sm" }, { offsetX: "0px", offsetY: "4px", blur: "8px", color: "#111111" }] },
+            },
+          })
+        );
+        writeFileSync(
+          s60Fig,
+          JSON.stringify({
+            "shadow.sm": "0 1px 2px #000000",
+            "shadow.md": "0 4px 8px #111111",
+            "shadow.allAlias": "0 1px 2px #000000, 0 4px 8px #111111",
+            "shadow.mixedAliasObj": "0 1px 2px #000000, 0 4px 8px #111111",
+            "shadow.mixedRefObj": "0 1px 2px #000000, 0 4px 8px #111111",
+          })
+        );
+        const s60Cmp = compareVertices({ figmaPath: s60Fig, tokensArg: s60Tok });
+        assert.equal(s60Cmp.summary.matchedCount, 5, `S-60: expected 5 matched shadow tokens, got drift ${JSON.stringify(s60Cmp.valueDrift)}`);
+        assert.equal(s60Cmp.summary.valueDriftCount, 0);
+        assert.equal(normalizeValue(["Inter", "Helvetica Neue", "sans-serif"]), 'inter, "helvetica neue", sans-serif', "S-60 control: font-stack array must still quote multi-word font names");
+      }
+
+      // S-61: UTF-8 BOM across JSON loaders + .figma.batch.mjs/.cjs companion JSON
+      {
+        const s61Dir = join(scratch, "s61-bom");
+        mkdirSync(join(s61Dir, "tokens"), { recursive: true });
+        mkdirSync(join(s61Dir, "cc"), { recursive: true });
+        const s61Fig = join(s61Dir, "fig.json");
+        const s61SingleTok = join(s61Dir, "single.tokens.json");
+        const s61DirTok = join(s61Dir, "tokens/design.tokens.json");
+        const s61Manifest = join(s61Dir, "dsaf-tokens.json");
+        const s61Rt = join(s61Dir, "rt.json");
+        const s61BadBom = join(s61Dir, "bad-bom.json");
+        writeFileSync(s61Fig, "\uFEFF" + JSON.stringify({ "color.bg": "#ffffff" }));
+        writeFileSync(s61SingleTok, "\uFEFF" + JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(s61DirTok, "\uFEFF" + JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(s61Manifest, "\uFEFF" + JSON.stringify({ schema: "dsaf-tokens/2", dtcgFiles: [{ file: "tokens/design.tokens.json" }] }));
+        writeFileSync(s61Rt, "\uFEFF" + JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff" }, checks: [] }] }));
+        writeFileSync(s61BadBom, "\uFEFF{not-json");
+        writeFileSync(join(s61Dir, "cc/Icons.figma.batch.mjs"), "\uFEFF// batch mjs\n");
+        writeFileSync(join(s61Dir, "cc/Icons.figma.batch.json"), "\uFEFF" + JSON.stringify(["ArrowIcon", { component: "CheckIcon" }]));
+        writeFileSync(join(s61Dir, "cc/Cards.figma.batch.cjs"), "// batch cjs\n");
+        writeFileSync(join(s61Dir, "cc/Cards.figma.batch.json"), "\uFEFF" + JSON.stringify([{ name: "StatCard" }]));
+
+        const s61CmpSingle = compareVertices({ figmaPath: s61Fig, tokensArg: s61SingleTok, runtimePath: s61Rt, codeConnectDir: join(s61Dir, "cc") });
+        assert.equal(s61CmpSingle.summary.matchedCount, 1, "S-61: BOM-prefixed figma & single tokens JSON must load");
+        assert.equal(s61CmpSingle.shippedSummary.shippedMatchedCount, 1, "S-61: BOM-prefixed runtime JSON must load");
+        assert.equal(s61CmpSingle.codeConnect.batchEntriesCount, 3, "S-61: .figma.batch.mjs/.cjs must read .batch.json");
+        assert.deepEqual(s61CmpSingle.codeConnect.mappedComponents, ["ArrowIcon", "CheckIcon", "StatCard"]);
+        assert.equal(loadDefinedTokens(join(s61Dir, "tokens")).get("color.bg"), "#ffffff", "S-61: BOM-prefixed JSON in scanDir must load");
+        assert.equal(loadDefinedTokens(s61Manifest).get("color.bg"), "#ffffff", "S-61: BOM-prefixed dsaf-tokens manifest must load");
+        assert.throws(() => loadFigmaVariables(s61BadBom), SyntaxError, "S-61 control: invalid JSON with BOM must still throw SyntaxError");
+      }
+
+      // S-62: light-dark(...) with embedded \u0001LD:<n>\u0001 must not throw or corrupt sentinel strings
+      {
+        const s62Dir = join(scratch, "s62-ld");
+        mkdirSync(s62Dir, { recursive: true });
+        const s62Tok = join(s62Dir, "tokens.json");
+        const s62Css = join(s62Dir, "tokens.css");
+        writeFileSync(
+          s62Tok,
+          JSON.stringify({
+            a: { $type: "color", $value: "#ffffff" },
+            b: { $type: "color", $value: "light-dark({a}, #000000) \u0001LD:99\u0001 \u0001LD:0\u0001" },
+            clean: { $type: "color", $value: "light-dark({a}, #000000)" },
+          })
+        );
+        const s62Loaded = loadDefinedTokens(s62Tok);
+        assert.equal(s62Loaded.get("b"), "light-dark(#ffffff, #000000) \u0001ld:99\u0001 \u0001ld:0\u0001", "S-62: literal LD sentinels must survive intact without TypeError");
+        assert.equal(s62Loaded.get("light.clean"), "#ffffff", "S-62 control: normal light-dark light branch");
+        assert.equal(s62Loaded.get("dark.clean"), "#000000", "S-62 control: normal light-dark dark branch");
+        writeFileSync(s62Css, ":root { --a: #ffffff; --b: light-dark(var(--a), #000000) \u0001LD:99\u0001 \u0001LD:0\u0001; }\n");
+        const s62CssLoaded = loadDefinedTokens(s62Css);
+        assert.equal(s62CssLoaded.get("b"), "light-dark(#ffffff, #000000) \u0001ld:99\u0001 \u0001ld:0\u0001", "S-62: CSS composite light-dark with literal LD sentinels must survive intact");
+      }
+
+      // S-63: CSS Color 5 relative color syntax (`from ...`) across oklch/oklab/lab/lch/hwb/color()
+      {
+        assert.equal(valuesMatch("oklch(from #ff0000 l c h / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: oklch(from ...)");
+        assert.equal(valuesMatch("oklab(from #ff0000 l a b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: oklab(from ...)");
+        assert.equal(valuesMatch("lab(from #ff0000 l a b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: lab(from ...)");
+        assert.equal(valuesMatch("lch(from #ff0000 l c h / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: lch(from ...)");
+        assert.equal(valuesMatch("hwb(from #ff0000 h w b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: hwb(from ...)");
+        assert.equal(valuesMatch("color(from #ff0000 display-p3 r g b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: color(from ... display-p3)");
+        assert.equal(valuesMatch("color(from #ff0000 srgb r g b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: color(from ... srgb)");
+        assert.equal(valuesMatch("color(from #ff0000 xyz-d65 x y z)", "#ff0000"), true, "S-63: color(from ... xyz-d65)");
+        assert.equal(valuesMatch("oklch(from oklch(0.8 0.35 145) l c h)", "oklch(0.8 0.35 145)"), true, "S-63: out-of-gamut oklch(from ...)");
+        assert.equal(valuesMatch("color(from color(display-p3 1 0 0) display-p3 r g b)", "color(display-p3 1 0 0)"), true, "S-63: out-of-gamut color(from ...)");
+        assert.equal(valuesMatch("oklch(from #notacolor l c h)", "#ff0000"), false, "S-63 control: malformed relative color must not match");
+        assert.equal(valuesMatch("oklch(from #00ff00 l c h)", "#ff0000"), false, "S-63 control: distinct relative color must not match");
+      }
+
+      // S-94: CLI validation errors must escape control chars via escCtl / safeErr
+      {
+        const s94Self = fileURLToPath(FIGMA_DIFF_MODULE_URL);
+        const s94Dir = join(scratch, "s94-cli");
+        mkdirSync(s94Dir, { recursive: true });
+        const s94Tok = join(s94Dir, "tokens.json");
+        const s94Fig = join(s94Dir, "figma.json");
+        writeFileSync(s94Tok, JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(s94Fig, JSON.stringify({ "color.bg": "#ffffff" }));
+        const inj = "x\n::error::pwn\u001b[31m";
+        const cases = [
+          ["--bogus" + inj],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--format", inj, "--json"],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--format", inj],
+          ["--tokens", s94Tok, "--figma", "--" + inj],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--prefix", "--help"],
+          ["--tokens", join(s94Dir, inj), "--figma", s94Fig],
+          ["--tokens", s94Tok, "--figma", join(s94Dir, inj)],
+          ["--tokens", s94Tok, "--runtime", join(s94Dir, inj)],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--code-connect", join(s94Dir, inj)],
+        ];
+        for (const cliArgs of cases) {
+          const r = spawnSync(process.execPath, [s94Self, ...cliArgs], { encoding: "utf8" });
+          assert.equal(r.status, 2, `S-94: expected exit 2 for ${JSON.stringify(cliArgs)}, got ${r.status}`);
+          assert.equal(r.stderr.includes("\n::error::"), false, `S-94: raw newline log injection in stderr for ${JSON.stringify(cliArgs)}: ${r.stderr}`);
+          assert.equal(r.stderr.includes("\u001b"), false, `S-94: raw ESC control byte in stderr for ${JSON.stringify(cliArgs)}`);
+        }
+        const s94Ok = spawnSync(process.execPath, [s94Self, "--tokens", s94Tok, "--figma", s94Fig, "--json"], { encoding: "utf8" });
+        assert.equal(s94Ok.status, 0, `S-94 control: valid CLI invocation must succeed, stderr=${s94Ok.stderr}`);
+        assert.equal(JSON.parse(s94Ok.stdout).summary.matchedCount, 1);
+      }
+
+      // Round 2 Audit Fix S2-21: scanCodeConnect, CLI --code-connect, and fallbackTokenRoot symlink containment
+      {
+        const s221Self = fileURLToPath(FIGMA_DIFF_MODULE_URL);
+        const s221Root = join(scratch, "s221-symlinks");
+        const s221Out = join(s221Root, "outside");
+        const s221Proj = join(s221Root, "proj");
+        const s221Repo = join(s221Root, "repo");
+        mkdirSync(s221Out, { recursive: true });
+        mkdirSync(s221Proj, { recursive: true });
+        mkdirSync(join(s221Repo, ".git"), { recursive: true });
+        mkdirSync(join(s221Repo, "sub"), { recursive: true });
+        mkdirSync(join(s221Repo, "shared-cc"), { recursive: true });
+        mkdirSync(join(s221Repo, "tok-sub"), { recursive: true });
+
+        writeFileSync(join(s221Out, "Secret.figma.tsx"), 'figma.connect(SecretComp, "https://figma.com/file/abc", {});\n');
+        writeFileSync(join(s221Out, "leak.tokens.json"), JSON.stringify({ color: { leak: { $type: "color", $value: "#ff0000" } } }));
+        writeFileSync(join(s221Repo, "shared-cc/InRepo.figma.tsx"), 'figma.connect(InRepoComp, "https://figma.com/file/abc", {});\n');
+        writeFileSync(join(s221Repo, "tokens.json"), JSON.stringify({ color: { ok: { $type: "color", $value: "#1d4ed8" } } }));
+        writeFileSync(join(s221Repo, "figma.json"), JSON.stringify({ "color.ok": "#1d4ed8" }));
+
+        const s221SymMade =
+          trySymlink(resolve(s221Out), join(s221Proj, "cc-link"), "dir") &&
+          trySymlink(resolve(s221Out), join(s221Repo, "sub/cc-out"), "dir") &&
+          trySymlink(join(s221Out, "Secret.figma.tsx"), join(s221Repo, "sub/Alias.figma.tsx"), "file") &&
+          trySymlink(resolve(join(s221Repo, "shared-cc")), join(s221Repo, "sub/cc-in"), "dir") &&
+          trySymlink(resolve(s221Out), join(s221Proj, "fb-link"), "dir");
+        if (s221SymMade) {
+          assert.throws(() => scanCodeConnect(join(s221Proj, "cc-link")), /Refusing symlink Code Connect target/, "S2-21: escaping dir symlink outside proj must be refused");
+          assert.throws(() => scanCodeConnect(join(s221Repo, "sub/cc-out")), /Refusing symlink Code Connect target/, "S2-21: escaping dir symlink outside git root must be refused");
+          assert.throws(() => scanCodeConnect(join(s221Repo, "sub/Alias.figma.tsx")), /Refusing symlink Code Connect target/, "S2-21: single-file symlink must be refused");
+          assert.throws(() => scanCodeConnect(join(s221Repo, "sub/cc-out/Secret.figma.tsx")), /Refusing symlink Code Connect target/, "S2-21: nested ancestor symlink outside git root must be refused");
+
+          const cliEsc = spawnSync(
+            process.execPath,
+            [s221Self, "--tokens", join(s221Repo, "tokens.json"), "--figma", join(s221Repo, "figma.json"), "--code-connect", join(s221Proj, "cc-link"), "--json"],
+            { encoding: "utf8" }
+          );
+          assert.equal(cliEsc.status, 2, `S2-21: CLI --code-connect escaping symlink must exit 2: ${cliEsc.stderr}`);
+
+          const inRepoRes = scanCodeConnect(join(s221Repo, "sub/cc-in"));
+          assert.deepEqual(inRepoRes.mappedComponents, ["InRepoComp"], "S2-21 control: in-repo symlink inside git root must succeed");
+
+          const fbEsc = loadDefinedTokens(join(s221Repo, "tok-sub"), new Set(), { fallbackTokenRoot: join(s221Proj, "fb-link") });
+          assert.equal(fbEsc.has("color.leak"), false, "S2-21: escaping fallbackTokenRoot symlink must not leak out-of-root tokens");
+
+          const fbClean = loadDefinedTokens(join(s221Repo, "tok-sub"), new Set(), { fallbackTokenRoot: s221Repo });
+          assert.equal(fbClean.get("color.ok"), "#1d4ed8", "S2-21 control: real fallbackTokenRoot must still load tokens");
+        }
+      }
+
+      // Round 4 Audit Fixes: S4-11, S4-19
+      {
+        const r4Dir = join(scratch, "r4-figma-fixes");
+        mkdirSync(r4Dir, { recursive: true });
+        const figCli = fileURLToPath(FIGMA_DIFF_MODULE_URL);
+        const toUtf16BeBom = (str) => {
+          const le = Buffer.from(str, "utf16le");
+          le.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+        };
+        const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+        // S4-11: O(N) stripBalancedPseudo & containsNegatedLightPseudo on unclosed :not( / :where( / :is(
+        const s411Css = join(r4Dir, "unclosed-not.css");
+        writeFileSync(s411Css, `${":not(".repeat(8000)}{ --a: #112233; }\n@media (prefers-color-scheme: dark) {\n  :root:not(.light) { --fg: #f8fafc; }\n  .light { --fg: #0f172a; }\n}\n`);
+        const tS411 = performance.now();
+        const s411Def = loadDefinedTokens(s411Css);
+        assert.ok(performance.now() - tS411 < 5000, "S4-11: loadDefinedTokens must stay linear on 8k unclosed :not(");
+        assert.equal(s411Def.get("a"), "#112233");
+        assert.equal(s411Def.__darkCssTokens.get("fg"), "#f8fafc", "S4-11 control: :not(.light) inside dark @media preserved while .light ignored");
+
+        // S4-19: UTF-16 LE/BE BOM decoding across Figma JSON, defined tokens JSON/CSS/manifest, Code Connect, and runtime JSON
+        const s419Dir = join(r4Dir, "s419-utf16");
+        mkdirSync(join(s419Dir, "tokens"), { recursive: true });
+        mkdirSync(join(s419Dir, "cc"), { recursive: true });
+        const s419Fig = join(s419Dir, "figma.json");
+        const s419Tok = join(s419Dir, "tokens/design.tokens.json");
+        const s419Css = join(s419Dir, "tokens/extra.css");
+        const s419Manifest = join(s419Dir, "dsaf-tokens.json");
+        const s419Rt = join(s419Dir, "runtime.json");
+        writeFileSync(s419Fig, toUtf16LeBom(JSON.stringify({ "color/bg": "#ffffff", "color/accent": "#1d4ed8" })));
+        writeFileSync(s419Tok, toUtf16BeBom(JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } })));
+        writeFileSync(s419Css, toUtf16LeBom(":root { --color-accent: #1d4ed8; }\n"));
+        writeFileSync(s419Manifest, toUtf16LeBom(JSON.stringify({ schema: "dsaf-tokens/2", dtcgFiles: [{ file: "tokens/design.tokens.json" }] })));
+        writeFileSync(s419Rt, toUtf16BeBom(JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff", "--color-accent": "#1d4ed8" }, checks: [] }] })));
+        writeFileSync(join(s419Dir, "cc/Btn.figma.tsx"), toUtf16LeBom('figma.connect(Btn, "https://figma.com/file/x", {});\n'));
+        writeFileSync(join(s419Dir, "cc/Batch.figma.batch.mjs"), toUtf16LeBom("// batch\n"));
+        writeFileSync(join(s419Dir, "cc/Batch.figma.batch.json"), toUtf16BeBom(JSON.stringify(["Badge"])));
+
+        const s419Cli = spawnSync(process.execPath, [figCli, "--figma", s419Fig, "--tokens", join(s419Dir, "tokens"), "--runtime", s419Rt, "--code-connect", join(s419Dir, "cc"), "--json"], { encoding: "utf8" });
+        assert.equal(s419Cli.status, 0, `S4-19: CLI must decode UTF-16 LE/BE files: ${s419Cli.stderr}`);
+        const s419Out = JSON.parse(s419Cli.stdout);
+        assert.equal(s419Out.summary.matchedCount, 2);
+        assert.equal(s419Out.shippedSummary.shippedMatchedCount, 2);
+        assert.deepEqual(s419Out.codeConnect.mappedComponents, ["Badge", "Btn"]);
+        assert.equal(loadDefinedTokens(s419Manifest).get("color.bg"), "#ffffff", "S4-19: UTF-16 manifest + dtcgFiles must decode");
+
+        // Clean negative control: binary file still fails cleanly with exit 2
+        const s419Bin = join(s419Dir, "binary.json");
+        writeFileSync(s419Bin, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
+        const s419BadCli = spawnSync(process.execPath, [figCli, "--figma", s419Bin, "--tokens", s419Tok, "--json"], { encoding: "utf8" });
+        assert.equal(s419BadCli.status, 2, "S4-19 control: binary file passed as --figma must still exit 2");
+
+        // S5-06: stripBalancedPseudo tracks quoted strings and escapes in its outer loop
+        const s506Css = join(r4Dir, "s506-quoted-pseudo.css");
+        writeFileSync(
+          s506Css,
+          [
+            ':root { --color-surface: #eeeeee; }',
+            '[data-a=":not("]:not(.dark) { --color-light-only: #123456; }',
+            '[data-x=":not("] [data-theme="dark"][data-y=")"] { --color-dark-quoted: #222222; }',
+            '@media (prefers-color-scheme: dark) {',
+            '  :root { --color-surface: #111111; }',
+            '  [data-x=":not("].light[data-y=")"] { --color-surface: #fafafa; }',
+            '}',
+            '[data-q="\\":not(\\""]:not(.dark) { --color-escaped: #654321; }',
+            '[data-s=\'\\\':not(\\\'\']:not(.dark) { --color-single-escaped: #765432; }',
+            '.dark[data-a="ok"] { --color-dark-only: #abcdef; }',
+            '[data-a="ok"]:not(.light) { --color-neg-light: #111111; }',
+            '',
+          ].join("\n")
+        );
+        const s506Def = loadDefinedTokens(s506Css);
+        assert.equal(s506Def.get("color.light.only"), "#123456", "S5-06: :not( inside double quotes must not block stripping :not(.dark)");
+        assert.equal(s506Def.get("color.dark.quoted"), undefined, "S5-06: :not( / ) inside attr values must not strip [data-theme=dark]");
+        assert.equal(s506Def.__darkCssTokens.get("color.dark.quoted"), "#222222", "S5-06: quoted dark selector routed to dark tokens");
+        assert.equal(s506Def.__darkCssTokens.get("color.surface"), "#111111", "S5-06: .light between quoted :not( and ) in dark @media must still be skipped");
+        assert.equal(s506Def.get("color.escaped"), "#654321", "S5-06: backslash-escaped double quotes around :not( must stay in quote mode");
+        assert.equal(s506Def.get("color.single.escaped"), "#765432", "S5-06: backslash-escaped single quotes around :not( must stay in quote mode");
+        assert.equal(s506Def.get("color.dark.only"), undefined, "S5-06 control: dark selector still excluded");
+        assert.equal(s506Def.get("color.neg.light"), undefined, "S5-06 control: :not(.light) dark selector still excluded");
+        const s506Split = extractSplitCssText('@media (prefers-color-scheme: dark) { [data-x=":not("].light[data-y=")"] { --color-surface: #fafafa; } }');
+        assert.equal(s506Split.darkScopedCss.includes("#fafafa"), false, "S5-06: isExplicitLightSelectorHeader recognizes .light outside quoted :not( / )");
+
+        // Round 6 Audit Fixes: S6-13, S6-14, S6-19
+        // S6-13: CSS backslash escapes (\x and \r\n) in unquoted branches of stripBalancedPseudo and containsNegatedLightPseudo
+        const s613Css = join(r4Dir, "s613-escaped-pseudo.css");
+        writeFileSync(
+          s613Css,
+          [
+            ':root { --color-base: #eeeeee; }',
+            ':not(.foo\\) .light) { --color-escaped-neg-light: #101010; }',
+            '.foo\\"bar:not(.light) { --color-outer-escaped-quote: #202020; }',
+            '.foo\\:not(.light) { --color-escaped-colon: #303030; }',
+            ':not(.foo\\") .light { --color-escaped-quote-in-not: #404040; }',
+            ':not("a\\\r\n)"):not(.dark) { --color-crlf-cont: #505050; }',
+            ':not(.foo\\\r\n) .dark { --color-crlf-unquoted: #606060; }',
+            '',
+          ].join("\n")
+        );
+        const s613Def = loadDefinedTokens(s613Css);
+        assert.equal(s613Def.get("color.escaped.neg.light"), undefined, "S6-13: :not(.foo\\) .light) must keep .light inside :not()");
+        assert.equal(s613Def.get("color.outer.escaped.quote"), undefined, "S6-13: .foo\\\"bar:not(.light) outer \\\" must not swallow :not(.light)");
+        assert.equal(s613Def.get("color.escaped.colon"), "#303030", "S6-13: .foo\\:not(.light) escaped colon is not :not()");
+        assert.equal(s613Def.get("color.escaped.quote.in.not"), "#404040", "S6-13: :not(.foo\\\") .light must not swallow .light into :not()");
+        assert.equal(s613Def.get("color.crlf.cont"), "#505050", "S6-13: CRLF continuation inside quoted :not() must strip :not(.dark)");
+        assert.equal(s613Def.get("color.crlf.unquoted"), undefined, "S6-13: CRLF backslash escape in unquoted :not() preserves .dark");
+        const s613Split = extractSplitCssText('@media (prefers-color-scheme: dark) { :not(.foo\\") .light { --color-x: #fafafa; } }');
+        assert.equal(s613Split.darkScopedCss.includes("#fafafa"), false, "S6-13: .light after :not(.foo\\\") is explicit light");
+
+        // S6-14: mask quoted string contents inside selectors before testing .dark/.light/theme regexes
+        const s614Css = join(r4Dir, "s614-quoted-theme-tokens.css");
+        writeFileSync(
+          s614Css,
+          [
+            '[data-x=" .dark"] { --color-fake-dark: #111111; }',
+            '[data-x=\'[data-theme="dark"]\'] { --color-fake-dark-attr: #222222; }',
+            '[data-x=\'[data-theme="sepia"]\'] { --color-fake-sepia-attr: #333333; }',
+            ':not([data-x=".light"]) { --color-fake-not-light: #444444; }',
+            '[data-x=".light"] { --color-fake-light: #555555; }',
+            '[data-theme="dark"] { --color-real-dark: #010101; }',
+            '[data-theme="sepia"] { --color-real-sepia: #020202; }',
+            ':not([data-theme="light"]) { --color-real-not-light: #030303; }',
+            '',
+          ].join("\n")
+        );
+        const s614Def = loadDefinedTokens(s614Css);
+        assert.equal(s614Def.get("color.fake.dark"), "#111111", "S6-14: [data-x=\" .dark\"] must not classify as dark");
+        assert.equal(s614Def.get("color.fake.dark.attr"), "#222222", "S6-14: quoted [data-theme=\"dark\"] inside data-x must not classify as dark");
+        assert.equal(s614Def.get("color.fake.sepia.attr"), "#333333", "S6-14: quoted [data-theme=\"sepia\"] inside data-x must not classify as alt theme");
+        assert.equal(s614Def.get("color.fake.not.light"), "#444444", "S6-14: :not([data-x=\".light\"]) must not classify as dark");
+        assert.equal(s614Def.get("color.real.dark"), undefined, "S6-14 control: real [data-theme=\"dark\"] still dark");
+        assert.equal(s614Def.get("color.real.sepia"), undefined, "S6-14 control: real [data-theme=\"sepia\"] still alt theme");
+        assert.equal(s614Def.get("color.real.not.light"), undefined, "S6-14 control: real :not([data-theme=\"light\"]) still dark");
+        const s614Split = extractSplitCssText('@media (prefers-color-scheme: dark) { [data-x=".light"] { --color-keep-dark: #fafafa; } [data-theme="light"] { --color-skip-light: #fefefe; } }');
+        assert.equal(s614Split.darkScopedCss.includes("#fafafa"), true, "S6-14: [data-x=\".light\"] in dark @media is not explicit light");
+        assert.equal(s614Split.darkScopedCss.includes("#fefefe"), false, "S6-14 control: real [data-theme=\"light\"] in dark @media is skipped");
+
+        // S6-19: resolveDesignMdVertexPath falls back to lowercase design.md and ignores DESIGN.md directories cleanly
+        const s619Dir = join(r4Dir, "s619-lower-design-md");
+        const s619DirAsDir = join(r4Dir, "s619-dir-design-md");
+        mkdirSync(join(s619Dir, "tokens"), { recursive: true });
+        mkdirSync(join(s619DirAsDir, "DESIGN.md"), { recursive: true });
+        writeFileSync(join(s619Dir, "design.md"), "# Design\n\n## Colors\n- primary: #1d4ed8\n");
+        writeFileSync(join(s619Dir, "tokens/tokens.json"), "{}");
+        writeFileSync(join(s619DirAsDir, "tokens.json"), "{}");
+        const s619CiFs = process.platform === "darwin" || process.platform === "win32";
+        const s619Norm = (p) => (s619CiFs ? String(p).toLowerCase() : String(p));
+        assert.equal(s619Norm(resolveDesignMdVertexPath(null, s619Dir, false)), s619Norm(join(s619Dir, "design.md")), "S6-19: --design-md <dir> falls back to lowercase design.md");
+        assert.equal(s619Norm(resolveDesignMdVertexPath(join(s619Dir, "tokens"), null, true)), s619Norm(join(s619Dir, "design.md")), "S6-19: autoDesignMd falls back to lowercase design.md");
+        assert.throws(() => resolveDesignMdVertexPath(null, s619DirAsDir, false), /No DESIGN\.md found in directory/, "S6-19: DESIGN.md directory throws clean not-found error instead of EISDIR");
+        assert.equal(resolveDesignMdVertexPath(s619DirAsDir, null, true), null, "S6-19: autoDesignMd skips DESIGN.md directory cleanly");
+
+        // Round 7 Audit Fixes: S7-01, S7-02, S7-03, S7-11
+        // S7-03: splitTopLevelCommas handles backslash escapes (\\\r\n = 3, \x = 2) inside quotes and unquoted
+        assert.deepEqual(splitTopLevelCommas(".foo\\, .dark"), [".foo\\, .dark"], "S7-03: unquoted escaped comma must not split selector");
+        assert.deepEqual(splitTopLevelCommas(".foo\\(bar, :root"), [".foo\\(bar", ":root"], "S7-03: unquoted escaped '(' must not block comma split");
+        assert.deepEqual(splitTopLevelCommas(".foo\\\\, :root"), [".foo\\\\", ":root"], "S7-03: escaped backslash before comma still splits");
+        assert.deepEqual(splitTopLevelCommas('"a\\\r\n\\"b", :root'), ['"a\\\r\n\\"b"', ":root"], "S7-03: CRLF continuation before escaped quote stays inside string");
+        assert.deepEqual(splitTopLevelCommas(".foo\\\r\n, :root"), [".foo\\", ":root"], "S7-03: unquoted CRLF escape splits cleanly at comma");
+        assert.deepEqual(splitTopLevelCommas('.foo\\\r\n"a,b", :root'), ['.foo\\\r\n"a,b"', ":root"], "S7-03: unquoted CRLF escape preserves following quote state");
+
+        const r7CssDir = join(r4Dir, "s7-selectors");
+        mkdirSync(r7CssDir, { recursive: true });
+        writeFileSync(
+          join(r7CssDir, "a-override.css"),
+          [
+            ".card { --s7-root-a: #222222; --s7-root-b: #222222; --s7-root-c: #222222; --s7-root-d: #222222; --s7-root-e: #222222; --s7-esc-dot: #222222; --s7-esc-dash: #222222; }",
+            ".dark .card { --s7-dark-a: #bbbbbb; --s7-dark-b: #bbbbbb; }",
+            ".foo\\, .dark { --s7-dark-leak: #010203; }",
+            ".foo\\(bar, .dark { --s7-mixed-paren: #040506; }",
+            ".dark[data-x=\\(], :root { --s7-root-split: #040506; }",
+            ".card { --s7-root-split: #999999; }",
+          ].join("\n") + "\n"
+        );
+        writeFileSync(
+          join(r7CssDir, "b-tokens.css"),
+          [
+            // S7-01: escaped parens/quotes/CRLF in :where/:is/:not headers of root & dark-root rules
+            ":root:not(.foo\\()) { --s7-root-a: #111111; }",
+            ":root:not(.foo\\)) { --s7-root-b: #111111; }",
+            ':root:not(.foo\\"bar) { --s7-root-c: #111111; }',
+            ":where(:root, :root:not(.a\\))) { --s7-root-d: #111111; }",
+            ':root:not("a\\\r\n)") { --s7-root-e: #111111; }',
+            '[data-theme="dark"]:not(.a\\()) { --s7-dark-a: #aaaaaa; }',
+            '[data-theme="dark"]:not("a\\\r\n)") { --s7-dark-b: #aaaaaa; }',
+            // S7-02: mixed vs uniform :where(...) / :is(...)
+            ":where(.card, .dark) { --s7-mix-card-dark: #121212; }",
+            ":where(.dark, .light) { --s7-mix-dark-light: #232323; }",
+            ':is(.card, [data-theme="dark"]) { --s7-mix-is-dark: #343434; }',
+            ':where(.card, [data-theme="sepia"]) { --s7-mix-card-sepia: #454545; }',
+            ':where(.dark, [data-theme="dark"]) { --s7-all-dark: #565656; }',
+            ":is(:root, html):where(.dark, .uxs-dark) { --s7-nested-all-dark: #676767; }",
+            ".card:where(.dark) { --s7-card-where-dark: #787878; }",
+            ':where(.dark, :is([data-theme="dark"], [data-mode="dark"])) { --s7-deep-all-dark: #898989; }',
+            ':where(.dark, [data-theme="sepia"]) { --s7-all-nondef: #9a9a9a; }',
+            "@media (prefers-color-scheme: dark) {",
+            "  :where(.card, .light) { --s7-media-mix-light: #ababab; }",
+            '  :where(.light, [data-theme="light"]) { --s7-media-all-light: #bcbcbc; }',
+            "  .foo\\.light { --s7-media-esc-dot: #cdcdcd; }",
+            "  .light\\-bar { --s7-media-esc-dash: #dedede; }",
+            "}",
+            // S7-11: unescaped-dot guard before .light/.uxs-light and identifier escape lookahead
+            ":root:not(.foo\\.light) { --s7-esc-dot: #131313; }",
+            ":root:not(.light\\-bar) { --s7-esc-dash: #141414; }",
+            ":root:not(.foo\\\\.light) { --s7-esc-bs-light: #151515; }",
+          ].join("\n") + "\n"
+        );
+        const r7Def = loadDefinedTokens(r7CssDir);
+        // S7-03 assertions
+        assert.equal(r7Def.get("s7.dark.leak"), undefined, "S7-03: .foo\\, .dark must not leak dark token into light mode");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.dark.leak"), "#010203", "S7-03: .foo\\, .dark routes to dark tokens");
+        assert.equal(r7Def.get("s7.mixed.paren"), "#040506", "S7-03: .foo\\(bar, .dark splits into 2 branches so light token is preserved");
+        assert.equal(r7Def.get("s7.root.split"), "#040506", "S7-03: .dark[data-x=\\(], :root splits into 2 branches so :root wins over .card");
+        // S7-01 assertions
+        assert.equal(r7Def.get("s7.root.a"), "#111111", "S7-01: :root:not(.foo\\()) keeps root priority");
+        assert.equal(r7Def.get("s7.root.b"), "#111111", "S7-01: :root:not(.foo\\)) keeps root priority");
+        assert.equal(r7Def.get("s7.root.c"), "#111111", 'S7-01: :root:not(.foo\\"bar) keeps root priority');
+        assert.equal(r7Def.get("s7.root.d"), "#111111", "S7-01: :where(:root, :root:not(.a\\))) keeps root priority");
+        assert.equal(r7Def.get("s7.root.e"), "#111111", "S7-01: :root:not(\"a\\\\\\r\\n)\") keeps root priority");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.dark.a"), "#aaaaaa", 'S7-01: [data-theme="dark"]:not(.a\\()) keeps dark root priority');
+        assert.equal(r7Def.__darkCssTokens?.get("s7.dark.b"), "#aaaaaa", 'S7-01: [data-theme="dark"]:not("a\\\\\\r\\n)") keeps dark root priority');
+        // S7-02 assertions
+        assert.equal(r7Def.get("s7.mix.card.dark"), "#121212", "S7-02: :where(.card, .dark) preserves light token");
+        assert.equal(r7Def.get("s7.mix.dark.light"), "#232323", "S7-02: :where(.dark, .light) preserves light token");
+        assert.equal(r7Def.get("s7.mix.is.dark"), "#343434", 'S7-02: :is(.card, [data-theme="dark"]) preserves light token');
+        assert.equal(r7Def.get("s7.mix.card.sepia"), "#454545", 'S7-02: :where(.card, [data-theme="sepia"]) preserves light token');
+        assert.equal(r7Def.get("s7.all.dark"), undefined, 'S7-02 control: :where(.dark, [data-theme="dark"]) stays dark-only');
+        assert.equal(r7Def.__darkCssTokens?.get("s7.all.dark"), "#565656");
+        assert.equal(r7Def.get("s7.nested.all.dark"), undefined, "S7-02 control: :is(:root, html):where(.dark, .uxs-dark) stays dark-only");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.nested.all.dark"), "#676767");
+        assert.equal(r7Def.get("s7.card.where.dark"), undefined, "S7-02 control: .card:where(.dark) stays dark-only");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.card.where.dark"), "#787878");
+        assert.equal(r7Def.get("s7.deep.all.dark"), undefined, "S7-02 control: nested :where/:is all-dark stays dark-only");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.deep.all.dark"), "#898989");
+        assert.equal(r7Def.get("s7.all.nondef"), undefined, 'S7-02 control: :where(.dark, [data-theme="sepia"]) excluded as non-default');
+        assert.equal(r7Def.__darkCssTokens?.get("s7.all.nondef"), undefined);
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.mix.light"), "#ababab", "S7-02: @media dark :where(.card, .light) preserves dark token");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.all.light"), undefined, 'S7-02 control: @media dark :where(.light, [data-theme="light"]) skipped');
+        // S7-11 assertions
+        assert.equal(r7Def.get("s7.esc.dot"), "#131313", "S7-11: :root:not(.foo\\.light) stays light root");
+        assert.equal(r7Def.get("s7.esc.dash"), "#141414", "S7-11: :root:not(.light\\-bar) stays light root");
+        assert.equal(r7Def.get("s7.esc.bs.light"), undefined, "S7-11 control: :root:not(.foo\\\\.light) treats unescaped .light after \\\\ as negated light");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.esc.dot"), "#cdcdcd", "S7-11: @media dark .foo\\.light is not skipped as .light");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.esc.dash"), "#dedede", "S7-11: @media dark .light\\-bar is not skipped as .light");
+
+        // S7-02 DoS / combinatorial guard: unclosed, wide-product, and deeply nested :where() stay linear (< 5000ms)
+        const s7DosCss = join(r4Dir, "s7-where-dos.css");
+        writeFileSync(
+          s7DosCss,
+          [
+            `${":where(".repeat(8000)} { --dos-a: #112233; }`,
+            `${":where(.a, .b)".repeat(40)} { --dos-b: #223344; }`,
+            `${":where(".repeat(50)}.a${")".repeat(50)} { --dos-c: #334455; }`,
+          ].join("\n") + "\n"
+        );
+        const tS7Dos = performance.now();
+        const s7DosDef = loadDefinedTokens(s7DosCss);
+        assert.ok(performance.now() - tS7Dos < 5000, "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
+        assert.equal(s7DosDef.get("dos.b"), "#223344");
+
+        // Round 8 Audit Fixes: S8-01 & S8-03
+        // S8-01: O(N) bounded :where()/:is() nesting + dark/non-default fallback past maxDepth/maxBranches
+        const s801Css = join(r4Dir, "s801-deep-where.css");
+        const wideWhere = `:where(${Array.from({ length: 1025 }, (_, k) => `.c${k}`).join(", ")})`;
+        writeFileSync(
+          s801Css,
+          [
+            `${":where(".repeat(4000)}:root${")".repeat(4000)} { --s8-deep-root: #112233; }`,
+            `${":where(".repeat(33)}:root.dark${")".repeat(33)} { --s8-d33-dark: #abcdef; }`,
+            `${":where(".repeat(33)}:root[data-theme="high-contrast"]${")".repeat(33)} { --s8-d33-hc: #fedcba; }`,
+            `${wideWhere}:where(.dark) { --s8-wide-dark: #123123; }`,
+            `:where(:root, :root:where(.dark)) { --s8-mix-inner-dark: #321321; }`,
+            `:root { --s8-light-ok: #ffffff; }`,
+          ].join("\n") + "\n"
+        );
+        const tS801 = performance.now();
+        const s801Def = loadDefinedTokens(s801Css);
+        assert.ok(performance.now() - tS801 < 5000, "S8-01 perf: 4000-deep nested :where(:root) must stay linear without RangeError (<5000ms)");
+        assert.equal(s801Def.get("s8.light.ok"), "#ffffff");
+        assert.equal(s801Def.get("s8.d33.dark"), undefined, "S8-01: depth-33 :where(...:root.dark) must never leak into light root CSS");
+        assert.equal(s801Def.__darkCssTokens?.get("s8.d33.dark"), "#abcdef", "S8-01: depth-33 :where(...:root.dark) routes to dark tokens");
+        assert.equal(s801Def.get("s8.d33.hc"), undefined, "S8-01: depth-33 non-default theme must never leak into light root CSS");
+        assert.equal(s801Def.__darkCssTokens?.get("s8.d33.hc"), undefined);
+        assert.equal(s801Def.get("s8.wide.dark"), undefined, "S8-01: >1024 branch :where(...):where(.dark) must never leak into light root CSS");
+        assert.equal(s801Def.__darkCssTokens?.get("s8.wide.dark"), "#123123");
+        assert.equal(s801Def.get("s8.mix.inner.dark"), "#321321", "S8-01: :where(:root, :root:where(.dark)) keeps scoped light without root leak");
+
+        // S8-03: leading :is()/:where() root wrappers with verified outer darkness keep dark root priority while rejecting non-root branches
+        const s803Css = join(r4Dir, "s803-dark-root-wrappers.css");
+        writeFileSync(
+          s803Css,
+          [
+            ":is(:root, html):where(.dark, .uxs-dark) { --s8-tok-a: #111111; }",
+            ":where(:root).dark { --s8-tok-b: #333333; }",
+            ":where(:root):where(.dark) { --s8-tok-c: #555555; }",
+            ":is(:root, html):not(.light):where(.dark) { --s8-tok-d: #777777; }",
+            ":is(:where(:root), html):where(.dark) { --s8-tok-e: #999999; }",
+            ":is(.card, :root).dark { --s8-tok-neg: #010101; }",
+            ".dark .card { --s8-tok-a: #222222; --s8-tok-b: #444444; --s8-tok-c: #666666; --s8-tok-d: #888888; --s8-tok-e: #aaaaaa; --s8-tok-neg: #020202; }",
+          ].join("\n") + "\n"
+        );
+        const s803Def = loadDefinedTokens(s803Css);
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.a"), "#111111", "S8-03: :is(:root, html):where(.dark, .uxs-dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.b"), "#333333", "S8-03: :where(:root).dark keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.c"), "#555555", "S8-03: :where(:root):where(.dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.d"), "#777777", "S8-03: :is(:root, html):not(.light):where(.dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.e"), "#999999", "S8-03: nested leading :is(:where(:root), html):where(.dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.neg"), "#020202", "S8-03 control: :is(.card, :root).dark stays scoped so .dark .card overwrites it");
+
+        // Round 9 Audit Fixes: S9-07 & S9-08
+        // S9-07: onLimitFallback must not misclassify mixed :where(:root, ...deep .dark/theme...) as dark-only or drop it
+        const s907Css = join(r4Dir, "s907-limit-fallback.css");
+        const deepDark34 = `${":where(".repeat(34)}.dark${")".repeat(34)}`;
+        const deepSepia34 = `${":where(".repeat(34)}[data-theme="sepia"]${")".repeat(34)}`;
+        const deepDarkAttr34 = `${":where(".repeat(34)}[data-theme="dark"]${")".repeat(34)}`;
+        writeFileSync(
+          s907Css,
+          [
+            `:where(:root, ${deepDark34}) { --s9-mix-deep-dark: #111111; }`,
+            `:where(:root, ${deepSepia34}) { --s9-mix-deep-sepia: #222222; }`,
+            `:where(:root, ${wideWhere}, .dark) { --s9-mix-wide-dark: #333333; }`,
+            `:where(:root, ${wideWhere}, [data-theme="sepia"]) { --s9-mix-wide-sepia: #444444; }`,
+            `${wideWhere}:where(.dark) { --s9-outer-dark: #555555; }`,
+            `:where(.dark, ${deepDarkAttr34}) { --s9-all-deep-dark: #666666; }`,
+            `:where([data-theme="sepia"], ${deepDark34}) { --s9-all-nondef: #777777; }`,
+          ].join("\n") + "\n"
+        );
+        const s907Def = loadDefinedTokens(s907Css);
+        assert.equal(s907Def.get("s9.mix.deep.dark"), "#111111", "S9-07: mixed :where(:root, ...deep .dark...) must stay mixed/light");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.mix.deep.dark"), undefined, "S9-07: mixed deep dark must not be dark-only");
+        assert.equal(s907Def.get("s9.mix.deep.sepia"), "#222222", "S9-07: mixed :where(:root, ...deep sepia...) must not be dropped");
+        assert.equal(s907Def.get("s9.mix.wide.dark"), "#333333", "S9-07: wide mixed :where(:root, ..., .dark) must stay mixed/light");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.mix.wide.dark"), undefined);
+        assert.equal(s907Def.get("s9.mix.wide.sepia"), "#444444", "S9-07: wide mixed :where(:root, ..., sepia) must not be dropped");
+        assert.equal(s907Def.get("s9.outer.dark"), undefined, "S9-07 control: unconditional outer :where(.dark) stays dark-only");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.outer.dark"), "#555555");
+        assert.equal(s907Def.get("s9.all.deep.dark"), undefined, "S9-07 control: all-dark branches across deep nesting stay dark-only");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.all.deep.dark"), "#666666");
+        assert.equal(s907Def.get("s9.all.nondef"), undefined, "S9-07 control: all-non-default branches stay dropped from both");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.all.nondef"), undefined);
+
+        // S9-08: validate trailing :where/:is/:not inner selectors & leading :not(.light) root base
+        const s908Css = join(r4Dir, "s908-dark-root-validation.css");
+        writeFileSync(
+          s908Css,
+          [
+            ".dark:where(.card) { --s9-tok-a: #111111; }",
+            ":is(:root, html):where(.dark):where(.card) { --s9-tok-b: #111111; }",
+            ":not(.light):where(.card) { --s9-tok-c: #111111; }",
+            ":not(.light) { --s9-tok-d: #111111; }",
+            ":is(:root, html):where(.dark):not(.light) { --s9-tok-ctrl: #333333; }",
+            ".dark .card { --s9-tok-a: #222222; --s9-tok-b: #222222; --s9-tok-c: #222222; --s9-tok-d: #222222; --s9-tok-ctrl: #444444; }",
+            ":root:where(.card) { --s9-light-a: #111111; }",
+            ":root:where(.light, [data-theme=\"light\"]) { --s9-light-ctrl: #333333; }",
+            ".card { --s9-light-a: #222222; --s9-light-ctrl: #444444; }",
+          ].join("\n") + "\n"
+        );
+        const s908Def = loadDefinedTokens(s908Css);
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.a"), "#222222", "S9-08: .dark:where(.card) must not stick as root dark over .dark .card");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.b"), "#222222", "S9-08: :is(:root, html):where(.dark):where(.card) must not stick as root dark");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.c"), "#222222", "S9-08: :not(.light):where(.card) must not misclassify as root dark");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.d"), "#222222", "S9-08: bare :not(.light) must not misclassify as root dark");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.ctrl"), "#333333", "S9-08 control: valid dark root :is(:root, html):where(.dark):not(.light) keeps root priority");
+        assert.equal(s908Def.get("s9.light.a"), "#222222", "S9-08: :root:where(.card) must not stick as light root over .card");
+        assert.equal(s908Def.get("s9.light.ctrl"), "#333333", "S9-08 control: valid light root :root:where(.light, ...) keeps root priority");
+
+        // Round 10 Audit Fixes: S10-16 & S10-17
+        // S10-16: reject trailing :not(:root|html|body|:host) when branch relies on theme class/attr/& without explicit root element
+        const s1016Css = join(r4Dir, "s1016-root-not-root.css");
+        writeFileSync(
+          s1016Css,
+          [
+            ".dark:not(:root) { --s10-dark-a: #111111; }",
+            ".dark:not(html) { --s10-dark-b: #111111; }",
+            '[data-theme="dark"]:not(:root) { --s10-dark-c: #111111; }',
+            ".dark { &:not(:root) { --s10-dark-d: #111111; } }",
+            ":is(:root, .dark):not(:root) { --s10-dark-e: #111111; }",
+            ":root.dark:not(:host) { --s10-dark-ctrl: #333333; }",
+            ".dark .card { --s10-dark-a: #222222; --s10-dark-b: #222222; --s10-dark-c: #222222; --s10-dark-d: #222222; --s10-dark-e: #222222; --s10-dark-ctrl: #444444; }",
+            ".light:not(:root) { --s10-light-a: #111111; }",
+            '[data-theme="light"]:not(body) { --s10-light-b: #111111; }',
+            ".light { &:not(:root) { --s10-light-c: #111111; } }",
+            ":root:not(:host) { --s10-light-ctrl: #333333; }",
+            ".card { --s10-light-a: #222222; --s10-light-b: #222222; --s10-light-c: #222222; --s10-light-ctrl: #444444; }",
+          ].join("\n") + "\n"
+        );
+        const s1016Def = loadDefinedTokens(s1016Css);
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.a"), "#222222", "S10-16: .dark:not(:root) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.b"), "#222222", "S10-16: .dark:not(html) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.c"), "#222222", "S10-16: [data-theme=\"dark\"]:not(:root) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.d"), "#222222", "S10-16: .dark { &:not(:root) } must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.e"), "#222222", "S10-16: :is(:root, .dark):not(:root) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.ctrl"), "#333333", "S10-16 control: :root.dark:not(:host) preserves root priority");
+        assert.equal(s1016Def.get("s10.light.a"), "#222222", "S10-16: .light:not(:root) must not get root lockedKeys priority over .card");
+        assert.equal(s1016Def.get("s10.light.b"), "#222222", "S10-16: [data-theme=\"light\"]:not(body) must not get root lockedKeys priority over .card");
+        assert.equal(s1016Def.get("s10.light.c"), "#222222", "S10-16: .light { &:not(:root) } must not get root lockedKeys priority over .card");
+        assert.equal(s1016Def.get("s10.light.ctrl"), "#333333", "S10-16 control: :root:not(:host) preserves root priority");
+
+        // S10-17: skip CSS blocks whose selector branches all expand to [] (empty :where()/:is() matches 0 elements)
+        const s1017Css = join(r4Dir, "s1017-empty-where-is.css");
+        writeFileSync(
+          s1017Css,
+          [
+            ".dark:where():where(.a, .b):where(.dark) { --s10-empty-a: #111111; }",
+            ".dark:where() { --s10-empty-b: #111111; }",
+            ":is() { --s10-empty-c: #111111; }",
+            `.dark:where(:is()):where(${Array.from({ length: 1025 }, (_, i) => `.k${i}`).join(", ")}):where(.dark) { --s10-empty-d: #111111; }`,
+            ":where(), :is() { --s10-empty-e: #111111; }",
+            ".dark:where(), .dark .card { --s10-mixed-dark: #222222; }",
+            ".dark:where(.card):where(.dark) { --s10-ctrl-dark: #333333; }",
+            ":root:where(.card) { --s10-ctrl-light: #444444; }",
+          ].join("\n") + "\n"
+        );
+        const s1017Def = loadDefinedTokens(s1017Css);
+        for (const key of ["s10.empty.a", "s10.empty.b", "s10.empty.c", "s10.empty.d", "s10.empty.e"]) {
+          assert.equal(s1017Def.get(key), undefined, `S10-17: empty :where()/:is() block (${key}) must never leak into light def`);
+          assert.equal(s1017Def.__darkCssTokens?.get(key), undefined, `S10-17: empty :where()/:is() block (${key}) must never leak into dark tokens`);
+        }
+        assert.equal(s1017Def.get("s10.mixed.dark"), undefined, "S10-17: .dark:where(), .dark .card must not leak into light def");
+        assert.equal(s1017Def.__darkCssTokens?.get("s10.mixed.dark"), "#222222", "S10-17: .dark:where(), .dark .card routes remaining dark branch to dark tokens");
+        assert.equal(s1017Def.get("s10.ctrl.dark"), undefined, "S10-17 control: non-empty .dark:where(.card):where(.dark) routes to dark only");
+        assert.equal(s1017Def.__darkCssTokens?.get("s10.ctrl.dark"), "#333333");
+        assert.equal(s1017Def.get("s10.ctrl.light"), "#444444", "S10-17 control: non-empty :root:where(.card) stays in light def");
+
+        // Round 11 Audit Fixes: S11-10, S11-11, S11-14
+        // S11-10: inner forgiving :where()/:is() lists drop empty :where()/:is() branches in root & dark-root classification
+        const s1110Css = join(r4Dir, "s1110-inner-forgiving.css");
+        writeFileSync(
+          s1110Css,
+          [
+            ":where(:root, :where()) { --s11-10-light: #111111; }",
+            ":root:where(.light, :where()) { --s11-10-trail: #121212; }",
+            ":where(:root.dark, :where()) { --s11-10-dark: #333333; }",
+            ":is(:root.dark, :where(:is())) { --s11-10-dark2: #555555; }",
+            ".card { --s11-10-light: #222222; --s11-10-trail: #343434; --s11-10-ctrl-l: #bbbbbb; }",
+            ".dark .card { --s11-10-dark: #444444; --s11-10-dark2: #666666; --s11-10-ctrl-d: #dddddd; }",
+            ":where(:root) { --s11-10-ctrl-l: #aaaaaa; }",
+            ":where(:root.dark) { --s11-10-ctrl-d: #cccccc; }",
+            ":root:where(:is()) { --s11-10-empty: #eeeeee; }",
+          ].join("\n") + "\n"
+        );
+        const s1110Def = loadDefinedTokens(s1110Css);
+        assert.equal(s1110Def.get("s11.10.light"), "#111111", "S11-10: :where(:root, :where()) keeps root priority over .card");
+        assert.equal(s1110Def.get("s11.10.trail"), "#121212", "S11-10: :root:where(.light, :where()) keeps root priority over .card");
+        assert.equal(s1110Def.__darkCssTokens?.get("s11.10.dark"), "#333333", "S11-10: :where(:root.dark, :where()) keeps dark root priority over .dark .card");
+        assert.equal(s1110Def.__darkCssTokens?.get("s11.10.dark2"), "#555555", "S11-10: :is(:root.dark, :where(:is())) keeps dark root priority over .dark .card");
+        assert.equal(s1110Def.get("s11.10.ctrl.l"), "#aaaaaa", "S11-10 control: :where(:root) keeps root priority");
+        assert.equal(s1110Def.__darkCssTokens?.get("s11.10.ctrl.d"), "#cccccc", "S11-10 control: :where(:root.dark) keeps dark root priority");
+        assert.equal(s1110Def.get("s11.10.empty"), undefined, "S11-10 control: :root:where(:is()) stays excluded");
+
+        // S11-11: track matched base target kinds (:root/html, body, :host) for :not() contradictions & prune impossible branches in selectorMatchesAllBranches
+        const s1111Css = join(r4Dir, "s1111-target-contradictions.css");
+        writeFileSync(
+          s1111Css,
+          [
+            ":root:not(:root) { --s11-11-a: #111111; --s11-11-dead: #999999; }",
+            ".card { --s11-11-a: #222222; --s11-11-a2: #222222; --s11-11-ctrl-rh: #654321; --s11-11-ctrl-rhd: #876543; }",
+            ":root:not(:root) { --s11-11-a2: #111111; }",
+            "html:is(.dark):not(html) { --s11-11-b: #111111; --s11-11-dead-d: #999999; }",
+            "body:not(body) { --s11-11-body: #111111; }",
+            ":host:not(:host) { --s11-11-host: #111111; }",
+            ":root:not(html) { --s11-11-rh: #111111; }",
+            "html:not(:root) { --s11-11-hr: #111111; }",
+            ":is(:root, .dark):not(:root) { --s11-11-kept: #777777; --s11-11-kept2: #777777; }",
+            ".dark .card { --s11-11-b: #222222; --s11-11-kept2: #888888; --s11-11-ctrl-bdr: #765432; }",
+            ":root:not(:host) { --s11-11-ctrl-rh: #123456; }",
+            "body.dark:not(:root) { --s11-11-ctrl-bdr: #234567; }",
+            ":root:not(html.dark) { --s11-11-ctrl-rhd: #345678; }",
+            ":root .dark:not(:root) { --s11-11-ctrl-desc: #456789; }",
+          ].join("\n") + "\n"
+        );
+        const s1111Def = loadDefinedTokens(s1111Css);
+        assert.equal(s1111Def.get("s11.11.a"), "#222222", "S11-11: :root:not(:root) must not override .card");
+        assert.equal(s1111Def.get("s11.11.a2"), "#222222", "S11-11: trailing :root:not(:root) must not overwrite .card");
+        assert.equal(s1111Def.get("s11.11.dead"), undefined, "S11-11: impossible :root:not(:root) must not leak into light def");
+        assert.equal(s1111Def.get("s11.11.b"), undefined, "S11-11: impossible html:is(.dark):not(html) must not leak into light def");
+        assert.equal(s1111Def.get("s11.11.dead.d"), undefined, "S11-11: impossible html:is(.dark):not(html) must not leak into light def");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.dead.d"), undefined, "S11-11: impossible html:is(.dark):not(html) must not leak into dark tokens");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.b"), "#222222", "S11-11: .dark .card provides dark value without interference");
+        for (const k of ["s11.11.body", "s11.11.host", "s11.11.rh", "s11.11.hr"]) {
+          assert.equal(s1111Def.get(k), undefined, `S11-11: impossible same-target selector (${k}) must not leak`);
+        }
+        assert.equal(s1111Def.get("s11.11.kept"), undefined, "S11-11: :is(:root, .dark):not(:root) keeps .dark:not(:root) out of light def");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.kept"), "#777777", "S11-11: :is(:root, .dark):not(:root) keeps .dark:not(:root) in __darkCssTokens");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.kept2"), "#888888", "S11-11: :is(:root, .dark):not(:root) remains non-root dark so .dark .card wins");
+        assert.equal(s1111Def.get("s11.11.ctrl.rh"), "#123456", "S11-11 control: :root:not(:host) preserves root priority");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.ctrl.bdr"), "#234567", "S11-11 control: body.dark:not(:root) preserves dark root priority");
+        assert.equal(s1111Def.get("s11.11.ctrl.rhd"), "#345678", "S11-11 control: :root:not(html.dark) preserves light root priority");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.ctrl.desc"), "#456789", "S11-11 control: :root .dark:not(:root) across combinator stays valid dark scoped");
+
+        // S11-14: CSS comment handling & splitCssTopLevel across shadow, outer fn, light-dark, and embedded color helpers
+        assert.equal(
+          normalizeShadowString("0px 4px /* ( */ 8px /* , */ rgb(0 /* ) */ 0 0), 0px 8px /* ) */ 16px #ffffff"),
+          "0 4px 8px #000000, 0 8px 16px #ffffff",
+          "S11-14: normalizeShadowString skips comments in shadow tokens and layer commas"
+        );
+        assert.equal(
+          valuesMatch("0 4px 8px #000000", "0px 4px /* , */ 8px rgb(0 /* ) */ 0 0)"),
+          true,
+          "S11-14: looksLikeShadow + valuesMatch accept shadow string with comments"
+        );
+        assert.equal(
+          normalizeValue("light-dark(/* ) */ #ff0000, /* , */ #00ff00)"),
+          "light-dark(#ff0000, #00ff00)",
+          "S11-14: normalizeValue + parseOuterCssFunction handle comments in light-dark()"
+        );
+        assert.equal(
+          resolveEmbeddedLightDark("1px solid light-dark(/* ) */ #ff0000, /* , */ #00ff00)", "dark"),
+          "1px solid #00ff00",
+          "S11-14: resolveEmbeddedLightDark handles ) and , inside comments"
+        );
+        assert.equal(
+          normalizeValue("linear-gradient(to right, rgb(255 /* ) */, 0, 0), #0000ff)"),
+          "linear-gradient(to right, #ff0000, #0000ff)",
+          "S11-14: normalizeEmbeddedCssColors skips ) inside comment"
+        );
+        const s1114Dir = join(r4Dir, "s1114-dtcg");
+        mkdirSync(s1114Dir, { recursive: true });
+        writeFileSync(
+          join(s1114Dir, "tokens.tokens.json"),
+          JSON.stringify({
+            light: { c: { $type: "color", $value: "#ff0000" } },
+            dark: { c: { $type: "color", $value: "#00ff00" } },
+            border: {
+              accent: { $type: "string", $value: "1px solid light-dark(/* ) */ {c}, /* , */ {c})" },
+            },
+            shadow: {
+              card: { $type: "shadow", $value: "0px 4px /* ( */ 8px /* , */ rgb(0 /* ) */ 0 0)" },
+            },
+          })
+        );
+        const s1114Def = loadDefinedTokens(s1114Dir);
+        assert.equal(
+          s1114Def.get("border.accent"),
+          "1px solid light-dark(#ff0000, #00ff00)",
+          "S11-14: mapEmbeddedLightDark handles comments in DTCG light-dark()"
+        );
+        assert.equal(
+          normalizeValue("0px 4px 8px rgb(0, 0, 0)"),
+          "0px 4px 8px rgb(0, 0, 0)",
+          "S11-14 control: clean shadow string preserves clean normalization path"
+        );
+        assert.equal(
+          normalizeShadowString("0px 4px 8px rgb(0, 0, 0)"),
+          "0 4px 8px #000000",
+          "S11-14 control: clean shadow normalization succeeds"
+        );
+        assert.equal(
+          resolveEmbeddedLightDark("1px solid light-dark(#ff0000, #00ff00)", "light"),
+          "1px solid #ff0000",
+          "S11-14 control: clean resolveEmbeddedLightDark succeeds"
+        );
+
+        // Round 12 Audit Fixes: S12-07
+        // S12-07: :is()/:where() :not(...) branches evaluate locally against (hasRoot, targets) without mutating outer deferredNotInners
+        const s1207Css = join(r4Dir, "s1207-is-where-not.css");
+        writeFileSync(
+          s1207Css,
+          [
+            ":root:is(.light, :not(:root)) { --s12-07-a: #111111; }",
+            ":root:where(.light, :not(html)) { --s12-07-b: #111111; }",
+            ":root:is(:where(.light, :not(:root))) { --s12-07-c: #111111; }",
+            ":root:is(.light, :where(:not(:root))) { --s12-07-d: #111111; }",
+            ":is(:root, html):is(.light, :not(:root)) { --s12-07-e: #111111; }",
+            ":root:is(.light, :not(:host)) { --s12-07-f: #111111; }",
+            ":root:is(:not(:root)) { --s12-07-dead-a: #999999; }",
+            ":root:is(:not(:root), :not(html)) { --s12-07-dead-b: #999999; }",
+            ".light:is(.light, :not(:root)) { --s12-07-g: #111111; }",
+            ".light:is(:root, :not(:root)) { --s12-07-h: #111111; }",
+            ":root:is(.light, :not(:root)):not(:root) { --s12-07-dead-c: #999999; }",
+            ":root:is(.light, :not(.dark)) { --s12-07-ctrl-l: #111111; }",
+            ".card { --s12-07-a: #222222; --s12-07-b: #222222; --s12-07-c: #222222; --s12-07-d: #222222; --s12-07-e: #222222; --s12-07-f: #222222; --s12-07-g: #222222; --s12-07-h: #222222; --s12-07-ctrl-l: #222222; }",
+            ":root:is(.dark, :not(:root)) { --s12-07-da: #111111; }",
+            ":root.dark:is(.dark, :not(:root)) { --s12-07-db: #111111; }",
+            ":is(:root, html):is(.dark, :not(:root)) { --s12-07-dc: #111111; }",
+            ".dark:is(.dark, :not(:root)) { --s12-07-dd: #111111; }",
+            ":root.dark:is(:not(:root)) { --s12-07-dead-d: #999999; }",
+            ":root:is(.dark, :not(.light)) { --s12-07-ctrl-d: #111111; }",
+            ".dark .card { --s12-07-da: #222222; --s12-07-db: #222222; --s12-07-dc: #222222; --s12-07-dd: #222222; --s12-07-ctrl-d: #222222; }",
+          ].join("\n") + "\n"
+        );
+        const s1207Def = loadDefinedTokens(s1207Css);
+        for (const [k, msg] of [
+          ["s12.07.a", ":root:is(.light, :not(:root)) keeps light root priority over .card"],
+          ["s12.07.b", ":root:where(.light, :not(html)) keeps light root priority over .card"],
+          ["s12.07.c", ":root:is(:where(.light, :not(:root))) keeps light root priority over .card"],
+          ["s12.07.d", ":root:is(.light, :where(:not(:root))) keeps light root priority over .card"],
+          ["s12.07.e", ":is(:root, html):is(.light, :not(:root)) keeps light root priority over .card"],
+          ["s12.07.f", ":root:is(.light, :not(:host)) keeps light root priority over .card"],
+          ["s12.07.ctrl.l", "control: :root:is(.light, :not(.dark)) keeps light root priority"],
+        ]) {
+          assert.equal(s1207Def.get(k), "#111111", `S12-07: ${msg}`);
+        }
+        assert.equal(s1207Def.get("s12.07.g"), "#222222", "S12-07: .light:is(.light, :not(:root)) rejects root priority so .card wins");
+        assert.equal(s1207Def.get("s12.07.h"), "#222222", "S12-07: .light:is(:root, :not(:root)) rejects root priority so .card wins");
+        for (const dead of ["s12.07.dead.a", "s12.07.dead.b", "s12.07.dead.c"]) {
+          assert.equal(s1207Def.get(dead), undefined, `S12-07: impossible light selector (${dead}) must not leak`);
+        }
+        for (const [k, msg] of [
+          ["s12.07.da", ":root:is(.dark, :not(:root)) keeps dark root priority over .dark .card"],
+          ["s12.07.db", ":root.dark:is(.dark, :not(:root)) keeps dark root priority over .dark .card"],
+          ["s12.07.dc", ":is(:root, html):is(.dark, :not(:root)) keeps dark root priority over .dark .card"],
+          ["s12.07.ctrl.d", "control: :root:is(.dark, :not(.light)) keeps dark root priority"],
+        ]) {
+          assert.equal(s1207Def.__darkCssTokens?.get(k), "#111111", `S12-07: ${msg}`);
+        }
+        assert.equal(s1207Def.__darkCssTokens?.get("s12.07.dd"), "#222222", "S12-07: .dark:is(.dark, :not(:root)) rejects dark root priority so .dark .card wins");
+        assert.equal(s1207Def.__darkCssTokens?.get("s12.07.dead.d"), undefined, "S12-07: impossible :root.dark:is(:not(:root)) must not leak");
+
+        const s1207SplitOk = extractSplitCssText(":root:is(.light, :not(:root)) { --a: #111111; }");
+        assert.match(s1207SplitOk.rootCss, /--a:\s*#111111/, "S12-07: extractSplitCssText routes :root:is(.light, :not(:root)) to rootCss");
+        assert.equal(s1207SplitOk.scopedCss.trim(), "", "S12-07: :root:is(.light, :not(:root)) must not route to scopedCss");
+
+        const manyImpossibleNot = Array.from({ length: 1025 }, () => ":not(:root)").join(", ");
+        const s1207SplitAllImpLight = extractSplitCssText(`:root:is(${manyImpossibleNot}) { --a: #111111; }`);
+        assert.equal(s1207SplitAllImpLight.rootCss.trim(), "", "S12-07: all-impossible :root:is(:not(:root), ...) must not route to rootCss");
+        const s1207SplitAllImpDark = extractSplitCssText(`:root.dark:is(${manyImpossibleNot}) { --a: #111111; }`);
+        assert.equal(s1207SplitAllImpDark.darkRootCss.trim(), "", "S12-07: all-impossible :root.dark:is(:not(:root), ...) must not route to darkRootCss");
       }
     }
 

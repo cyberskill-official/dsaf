@@ -220,57 +220,57 @@ export interface Waivers {
 
 export interface AuditOptions {
   /** Default: config profile, else `DSAF_PROFILE`, else "wcag22-aa". */
-  profile?: GateProfile;
+  profile?: GateProfile | null;
   /** Lowest tier that fails the gate. Default "floor". */
-  failOn?: FailOn;
-  failOnUnanalysed?: boolean;
+  failOn?: FailOn | null;
+  failOnUnanalysed?: boolean | null;
   /**
    * Gate findings in files that declare themselves vendored or generated like authored code. Default (false or unset,
    * unless the config sets `gateVendored`): they are reported at Finish and the files are listed in `files.vendored`.
    */
-  gateVendored?: boolean;
+  gateVendored?: boolean | null;
   /** Path to a dsaf.config.json; default is discovery upward from the target. */
-  configPath?: string;
+  configPath?: string | null;
   /** A loaded config (or inline Partial<Config>), or null to run without one. */
   config?: Config | InlineConfig | null;
   /** Loaded waivers, or null to run without the central waiver file. */
   waivers?: Waivers | null;
   /** Only rules that existed in this DSAF version gate. */
-  ruleSet?: string | [number, number] | [number, number, number];
+  ruleSet?: string | [number, number] | [number, number, number] | null;
   /** Sub-directory of the target to audit. */
-  scope?: string;
+  scope?: string | null;
   scopeNew?: boolean;
-  dsCss?: string | string[];
+  dsCss?: string | string[] | null;
   includeDemos?: boolean;
   reportUnusedIgnores?: boolean;
   rtl?: boolean;
   /** Files or cache directories to write/use (`outDir`, report files, `findingsNdjsonPath`, `cacheDir`). Nothing is written unless set. */
-  outDir?: string;
-  sarifPath?: string;
-  junitPath?: string;
-  gitlabCodeQualityPath?: string;
-  metricsPath?: string;
-  wcagSummaryPath?: string;
-  htmlPath?: string;
-  previewHref?: string;
-  findingsNdjsonPath?: string;
-  cacheDir?: string;
-  sarifMaxResults?: number;
-  maxFindingsInSummary?: number;
-  designMdPath?: string;
-  figmaPath?: string;
-  codeConnectDir?: string;
-  prefix?: string;
+  outDir?: string | null;
+  sarifPath?: string | null;
+  junitPath?: string | null;
+  gitlabCodeQualityPath?: string | null;
+  metricsPath?: string | null;
+  wcagSummaryPath?: string | null;
+  htmlPath?: string | null;
+  previewHref?: string | null;
+  findingsNdjsonPath?: string | null;
+  cacheDir?: string | null;
+  sarifMaxResults?: number | null;
+  maxFindingsInSummary?: number | null;
+  designMdPath?: string | null;
+  figmaPath?: string | null;
+  codeConnectDir?: string | null;
+  prefix?: string | null;
   /** Runtime (browser) checks; needs Playwright installed by the caller. */
-  url?: string;
-  routes?: string;
-  cdp?: string;
-  cdpTarget?: string;
-  storybook?: string;
-  browser?: "chromium" | "firefox" | "webkit" | (string & {});
-  brandPath?: string;
-  mask?: string;
-  maxAccentArea?: number | string;
+  url?: string | null;
+  routes?: string | null;
+  cdp?: string | null;
+  cdpTarget?: string | null;
+  storybook?: string | null;
+  browser?: "chromium" | "firefox" | "webkit" | (string & {}) | null;
+  brandPath?: string | null;
+  mask?: string | null;
+  maxAccentArea?: number | string | null;
   lighthouse?: boolean;
   zeroJs?: boolean;
   focusAaa?: boolean;
@@ -279,24 +279,24 @@ export interface AuditOptions {
   inlineScreenshots?: boolean;
   extendedViewports?: boolean;
   noHideOverlays?: boolean;
-  axePath?: string;
-  executablePath?: string;
-  themeToggle?: string;
-  baselinePath?: string;
-  currentPath?: string;
-  jobs?: number | "auto";
-  maxFileSize?: number;
-  maxFileBytes?: number;
+  axePath?: string | null;
+  executablePath?: string | null;
+  themeToggle?: string | null;
+  baselinePath?: string | null;
+  currentPath?: string | null;
+  jobs?: number | "auto" | null;
+  maxFileSize?: number | null;
+  maxFileBytes?: number | null;
   isProtectedBranch?: boolean;
   allowSoftSkip?: boolean;
   failOnNew?: boolean;
   failOnSoftSkip?: boolean;
   failOnUnusedIgnores?: boolean;
-  findingBaselinePath?: string;
-  changed?: string;
+  findingBaselinePath?: string | null;
+  changed?: string | null;
   /** Git ref: gate only findings on lines added or modified since the merge base of this ref and HEAD (`--changed-lines`). */
-  changedLines?: string;
-  ratchetTolerance?: number;
+  changedLines?: string | null;
+  ratchetTolerance?: number | null;
   crossOsRatchet?: boolean;
   /** Other `dsaf audit` flags in camelCase; accepted, not yet part of the promise. */
   [key: string]: unknown;
@@ -364,22 +364,25 @@ export interface AuditResult {
 }
 
 /** Engine behind `dsaf audit <dir>`, with the CLI defaults. Synchronous. Throws on a bad target, config or option. */
-export function audit(target?: string, options?: AuditOptions): AuditResult;
+export function audit(target?: string, options?: AuditOptions | null): AuditResult;
 /** Same engine and result as `audit` (`dsaf check` is `dsaf audit --compact`). */
-export function check(target?: string, options?: AuditOptions): AuditResult;
+export function check(target?: string, options?: AuditOptions | null): AuditResult;
 
 export interface SarifOptions {
   toolVersion?: string;
   /** The audit target; makes result URIs relative to its git root. */
   repoRoot?: string | null;
   /** Default 5000; 0 disables the cap. */
-  maxResults?: number;
+  maxResults?: number | null;
 }
 /** SARIF 2.1.0 log for a list of findings. */
-export function formatSarif(findings: Finding[], options?: SarifOptions): { version: "2.1.0"; runs: unknown[]; [key: string]: unknown };
+export function formatSarif(
+  findings: readonly Finding[] | null | undefined,
+  options?: SarifOptions | null
+): { version: "2.1.0"; runs: unknown[]; [key: string]: unknown };
 
 /** Effective config for a target directory (or file), or null when there is none. Throws on an invalid config. */
-export function loadConfig(startDir: string, options?: { configPath?: string | null; containInRepo?: boolean }): Config | null;
+export function loadConfig(startDir: string, options?: { configPath?: string | null; containInRepo?: boolean } | null): Config | null;
 
 export const RULE_CATALOG: Readonly<Record<string, RuleCatalogEntry>>;
 export const RULE_METADATA: Readonly<Record<string, RuleMetadata>>;

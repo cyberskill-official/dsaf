@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { compareVertices } from "./audit-figma-diff.mjs";
@@ -292,12 +293,13 @@ export function runSelfTest({
       mkdirSync(symOutside, { recursive: true });
       writeFileSync(join(symRepo, "packages/web/src/a.css"), ".a { color: red; }\n");
       writeFileSync(join(symOutside, "KEEP"), "keep");
-      symlinkSync(symOutside, join(symRepo, "reports"), "dir");
       const symTarget = join(symRepo, "packages/web");
-      assert.throws(() => runAuditPipeline({ target: symTarget, outDir: join(symRepo, "reports/dsaf") }), /escapes repository root/);
-      assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/x.sarif") }), /escapes repository root/);
-      assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/KEEP") }), /escapes repository root/);
-      assert.deepEqual([readdirSync(symOutside), readFileSync(join(symOutside, "KEEP"), "utf8")], [["KEEP"], "keep"], "nothing was written through the symlink");
+      if (trySymlink(symOutside, join(symRepo, "reports"), "dir")) {
+        assert.throws(() => runAuditPipeline({ target: symTarget, outDir: join(symRepo, "reports/dsaf") }), /escapes repository root/);
+        assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/x.sarif") }), /escapes repository root/);
+        assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/KEEP") }), /escapes repository root/);
+        assert.deepEqual([readdirSync(symOutside), readFileSync(join(symOutside, "KEEP"), "utf8")], [["KEEP"], "keep"], "nothing was written through the symlink");
+      }
       runAuditPipeline({ target: symTarget, outDir: join(symRepo, "out/dsaf"), sarifPath: join(symRepo, "out/x.sarif") });
       assert.ok(existsSync(join(symRepo, "out/dsaf/audit-summary.json")) && existsSync(join(symRepo, "out/x.sarif")), "a plain repository directory outside the target is still a valid output place");
     }
@@ -449,16 +451,18 @@ export function runSelfTest({
     // Round 10 regression (R10-A1-03): --scope must reject parent traversal, escaping symlinks, and regular files before creating outDir
     const r10Outside = join(scratch, "r10-outside");
     mkdirSync(r10Outside, { recursive: true });
-    symlinkSync(r10Outside, join(sameLineDir, "escape-link"));
+    const r10SymOk = trySymlink(r10Outside, join(sameLineDir, "escape-link"), "dir");
     const r10EscOut = join(scratch, "r10-esc-out");
     assert.throws(
       () => runAuditPipeline({ target: join(sameLineDir, "src"), scope: "..", outDir: r10EscOut }),
       /escapes target root/
     );
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, scope: "escape-link", outDir: r10EscOut }),
-      /escapes target root/
-    );
+    if (r10SymOk) {
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, scope: "escape-link", outDir: r10EscOut }),
+        /escapes target root/
+      );
+    }
     assert.throws(
       () => runAuditPipeline({ target: sameLineDir, scope: "src/dual.css", outDir: r10EscOut }),
       /not a directory/
@@ -478,20 +482,21 @@ export function runSelfTest({
 
     // Round 12 regression (R12-A1-01 & R12-A1-05): symlinked target + canonical realpath --scope must not emit ../ URIs; file target must throw clean directory error
     const r12RepoLink = join(scratch, "r12-repo-link");
-    symlinkSync(scopedRepo, r12RepoLink);
-    const r12RealWeb = realpathSync(join(scopedRepo, "packages/web"));
-    const r12Out = join(scratch, "r12-out");
-    const r12Sarif = join(r12Out, "r12.sarif");
-    const r12Sum = runAuditPipeline({ target: r12RepoLink, scope: r12RealWeb, outDir: r12Out, sarifPath: r12Sarif });
-    assert.equal(r12Sum.ciFindings[0].file, "packages/web/src/app.css");
-    const r12SarifJson = JSON.parse(readFileSync(r12Sarif, "utf8"));
-    assert.equal(
-      r12SarifJson.runs[0].results.every((r) => !r.locations[0].physicalLocation.artifactLocation.uri.startsWith("../")),
-      true,
-      "SARIF artifact URIs must not contain ../ traversal under symlinked target + canonical scope"
-    );
-    const r12RootSum = runAuditPipeline({ target: r12RepoLink, scope: realpathSync(scopedRepo) });
-    assert.equal(r12RootSum.ciFindings.every((f) => !f.file.startsWith("../")), true);
+    if (trySymlink(scopedRepo, r12RepoLink, "dir")) {
+      const r12RealWeb = realpathSync(join(scopedRepo, "packages/web"));
+      const r12Out = join(scratch, "r12-out");
+      const r12Sarif = join(r12Out, "r12.sarif");
+      const r12Sum = runAuditPipeline({ target: r12RepoLink, scope: r12RealWeb, outDir: r12Out, sarifPath: r12Sarif });
+      assert.equal(r12Sum.ciFindings[0].file, "packages/web/src/app.css");
+      const r12SarifJson = JSON.parse(readFileSync(r12Sarif, "utf8"));
+      assert.equal(
+        r12SarifJson.runs[0].results.every((r) => !r.locations[0].physicalLocation.artifactLocation.uri.startsWith("../")),
+        true,
+        "SARIF artifact URIs must not contain ../ traversal under symlinked target + canonical scope"
+      );
+      const r12RootSum = runAuditPipeline({ target: r12RepoLink, scope: realpathSync(scopedRepo) });
+      assert.equal(r12RootSum.ciFindings.every((f) => !f.file.startsWith("../")), true);
+    }
     assert.throws(() => runAuditPipeline({ target: join(scopedRepo, "packages/web/src/app.css") }), /not a directory/);
 
     // Round 15 regression (R15-A1-05): directory passed to --figma must fail before creating outDir
@@ -588,20 +593,21 @@ export function runSelfTest({
     const r20Real = join(scratch, "r20-real");
     const r20Link = join(scratch, "r20-link");
     mkdirSync(r20Real, { recursive: true });
-    symlinkSync(r20Real, r20Link);
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, outDir: r20Link, sarifPath: join(r20Real, "audit-summary.json") }),
-      /Output path collision/
-    );
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, sarifPath: join(r20Link, "rep.out"), htmlPath: join(r20Real, "rep.out") }),
-      /Output path collision/
-    );
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, outDir: join(r20Link, "sub"), sarifPath: join(r20Real, "sub") }),
-      /Output path collision/
-    );
-    assert.equal(existsSync(join(r20Real, "sub")), false, "Symlink parent collision with non-existent child must abort before creating sub");
+    if (trySymlink(r20Real, r20Link, "dir")) {
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, outDir: r20Link, sarifPath: join(r20Real, "audit-summary.json") }),
+        /Output path collision/
+      );
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, sarifPath: join(r20Link, "rep.out"), htmlPath: join(r20Real, "rep.out") }),
+        /Output path collision/
+      );
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, outDir: join(r20Link, "sub"), sarifPath: join(r20Real, "sub") }),
+        /Output path collision/
+      );
+      assert.equal(existsSync(join(r20Real, "sub")), false, "Symlink parent collision with non-existent child must abort before creating sub");
+    }
     assert.doesNotMatch(
       renderCheckSummary({
         passed: true,
@@ -664,30 +670,34 @@ export function runSelfTest({
     const r24Secret = join(r24OutsideDir, "secret.txt");
     writeFileSync(r24Secret, "KEEP_ME\n");
     const r24OutLink = join(r23App, "out-sym");
-    symlinkSync(r24OutsideDir, r24OutLink);
-    assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutLink }), /symlinked output path/i);
-    assert.equal(existsSync(join(r24OutsideDir, "recon.json")), false);
+    if (trySymlink(r24OutsideDir, r24OutLink, "dir")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutLink }), /symlinked output path/i);
+      assert.equal(existsSync(join(r24OutsideDir, "recon.json")), false);
+    }
 
     const r24SarifLink = join(r23App, "sym.sarif");
-    symlinkSync(r24Secret, r24SarifLink);
-    assert.throws(() => runAuditPipeline({ target: r23App, sarifPath: r24SarifLink }), /symlinked output path/i);
-    assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    if (trySymlink(r24Secret, r24SarifLink, "file")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, sarifPath: r24SarifLink }), /symlinked output path/i);
+      assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    }
 
     const r24OutWithSymFile = join(scratch, "r24-out-res-sym");
     mkdirSync(r24OutWithSymFile, { recursive: true });
-    symlinkSync(r24Secret, join(r24OutWithSymFile, "recon.json"));
-    assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutWithSymFile }), /symlinked output path/i);
-    assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    if (trySymlink(r24Secret, join(r24OutWithSymFile, "recon.json"), "file")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutWithSymFile }), /symlinked output path/i);
+      assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    }
 
     const r24ColDir = join(scratch, "r24-res-col");
     mkdirSync(r24ColDir, { recursive: true });
     const r24TargetSarif = join(scratch, "r24-col.sarif");
     writeFileSync(r24TargetSarif, "sarif\n");
-    symlinkSync(r24TargetSarif, join(r24ColDir, "audit-summary.json"));
-    assert.throws(
-      () => runAuditPipeline({ target: r23App, outDir: r24ColDir, sarifPath: r24TargetSarif }),
-      /Output path collision/
-    );
+    if (trySymlink(r24TargetSarif, join(r24ColDir, "audit-summary.json"), "file")) {
+      assert.throws(
+        () => runAuditPipeline({ target: r23App, outDir: r24ColDir, sarifPath: r24TargetSarif }),
+        /Output path collision/
+      );
+    }
 
     const r24SbDir = join(scratch, "r24-sb-dir");
     const r24EmptyUrlDir = join(scratch, "r24-empty-url-dir");
@@ -753,13 +763,15 @@ export function runSelfTest({
     assert.equal(existsSync(r24AbortOut), false, "R25 invalid upfront params must exit 2 without creating --out");
 
     const r25HtmlLink = join(r23App, "sym.html");
-    symlinkSync(r24Secret, r25HtmlLink);
-    assert.throws(() => runAuditPipeline({ target: r23App, htmlPath: r25HtmlLink }), /symlinked output path/i);
-    assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    if (trySymlink(r24Secret, r25HtmlLink, "file")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, htmlPath: r25HtmlLink }), /symlinked output path/i);
+      assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    }
 
     const r25PipeCliSym = join(scratch, "r25-pipe-cli-sym.mjs");
-    symlinkSync(r25PipeSelf, r25PipeCliSym);
-    assert.equal(spawnSync(process.execPath, [r25PipeCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(r25PipeSelf, r25PipeCliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25PipeCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 27 (A1-M1): --url <dir> accepts only top-level regular .html/.htm files (matching audit-runtime) and aborts before creating --out
     const r27SubHtml = join(scratch, "r27-sub-html");
@@ -771,8 +783,8 @@ export function runSelfTest({
     mkdirSync(r27BrokenUrlDir, { recursive: true });
     writeFileSync(join(r27SubHtml, "sub/index.html"), "<html><body>sub</body></html>");
     writeFileSync(join(r27TxtOnly, "notes.txt"), "not html");
-    symlinkSync(join(scratch, "missing-r27.html"), join(r27BrokenUrlDir, "broken.html"));
-    for (const badUrlDir of [r27SubHtml, r27TxtOnly, r27BrokenUrlDir]) {
+    const r27BrokenOk = trySymlink(join(scratch, "missing-r27.html"), join(r27BrokenUrlDir, "broken.html"), "file", true);
+    for (const badUrlDir of [r27SubHtml, r27TxtOnly, ...(r27BrokenOk ? [r27BrokenUrlDir] : [])]) {
       const r27Run = spawnSync(
         process.execPath,
         [r25PipeSelf, r23App, "--url", badUrlDir, "--out", r27AbortOut],
@@ -864,24 +876,26 @@ export function runSelfTest({
       const r33SymFileRepo = join(scratch, "r33-sym-personas-file");
       mkdirSync(join(r33SymFileRepo, ".dsaf"), { recursive: true });
       writeFileSync(join(r33SymFileRepo, "index.html"), "<main><h1>Ok</h1></main>\n");
-      symlinkSync(r33ExtJson, join(r33SymFileRepo, ".dsaf/personas.json"));
-      assert.throws(
-        () => runAuditPipeline({ target: r33SymFileRepo }),
-        /symlinks are not allowed|outside target root/i,
-        "R33 A1-M2: escaping .dsaf/personas.json symlink must be rejected"
-      );
+      if (trySymlink(r33ExtJson, join(r33SymFileRepo, ".dsaf/personas.json"), "file")) {
+        assert.throws(
+          () => runAuditPipeline({ target: r33SymFileRepo }),
+          /symlinks are not allowed|outside target root/i,
+          "R33 A1-M2: escaping .dsaf/personas.json symlink must be rejected"
+        );
+      }
       const r33ExtDir = join(scratch, "r33-ext-dsaf-dir");
       mkdirSync(r33ExtDir, { recursive: true });
       writeFileSync(join(r33ExtDir, "personas.json"), JSON.stringify({ personas: [{ id: "P01", name: "LeakedDir" }] }));
       const r33SymDirRepo = join(scratch, "r33-sym-personas-dir");
       mkdirSync(r33SymDirRepo, { recursive: true });
       writeFileSync(join(r33SymDirRepo, "index.html"), "<main><h1>Ok</h1></main>\n");
-      symlinkSync(r33ExtDir, join(r33SymDirRepo, ".dsaf"));
-      assert.throws(
-        () => runAuditPipeline({ target: r33SymDirRepo }),
-        /symlinks are not allowed|outside target root/i,
-        "R33 A1-M2: symlinked .dsaf directory must be rejected"
-      );
+      if (trySymlink(r33ExtDir, join(r33SymDirRepo, ".dsaf"), "dir")) {
+        assert.throws(
+          () => runAuditPipeline({ target: r33SymDirRepo }),
+          /symlinks are not allowed|outside target root/i,
+          "R33 A1-M2: symlinked .dsaf directory must be rejected"
+        );
+      }
 
       // R37 (R36-A1-L1): invalid scorecard type or weight mismatch must fail upfront with exit 2 before mkdirSync
       const r37AbortOut = join(scratch, "r37-abort-out");
@@ -1206,13 +1220,7 @@ export function runSelfTest({
       writeFileSync(join(repoDir, "package.json"), JSON.stringify({ name: "r155-app" }));
       const outsideHtml = join(outDir, "secret.html");
       writeFileSync(outsideHtml, "<!doctype html><html><body>secret</body></html>\n");
-      let linked = true;
-      try {
-        symlinkSync(outsideHtml, join(distDir, "escape.html"));
-      } catch {
-        linked = false;
-      }
-      if (linked) {
+      if (trySymlink(outsideHtml, join(distDir, "escape.html"), "file")) {
         assert.throws(
           () => runAuditPipeline({ target: repoDir, url: distDir }),
           /Runtime --url directory contains no HTML files/,
@@ -2009,12 +2017,13 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         mkdirSync(r14OutDmDir, { recursive: true });
         writeFileSync(join(r14OutDmDir, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n  ink: \"#0f172a\"\n---\n# Escaped\n");
         const r14SymDmDir = join(r10PipeRoot, "sym-dm-dir");
-        symlinkSync(r14OutDmDir, r14SymDmDir);
-        assert.throws(
-          () => runAuditPipeline({ target: r10PipeRoot, designMdPath: join(r14SymDmDir, "DESIGN.md") }),
-          /Refusing DESIGN\.md outside workspace root/,
-          "R14-SEC-M3: runAuditPipeline must reject regular DESIGN.md inside symlinked subdir escaping repo"
-        );
+        if (trySymlink(r14OutDmDir, r14SymDmDir, "dir")) {
+          assert.throws(
+            () => runAuditPipeline({ target: r10PipeRoot, designMdPath: join(r14SymDmDir, "DESIGN.md") }),
+            /Refusing DESIGN\.md outside workspace root/,
+            "R14-SEC-M3: runAuditPipeline must reject regular DESIGN.md inside symlinked subdir escaping repo"
+          );
+        }
 
         // R15-SEC-L2: symlinked external dir containing its own .git must also be rejected
         const r15ExtGitDm = join(scratch, "r15-ext-git-dm");
@@ -2022,12 +2031,13 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(r15ExtGitDm, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n  ink: \"#0f172a\"\n---\n# ExtGit\n");
         const r15ExtGitLink = join(scratch, "r15-host", "sym-ext-git");
         mkdirSync(join(scratch, "r15-host"), { recursive: true });
-        symlinkSync(r15ExtGitDm, r15ExtGitLink);
-        assert.throws(
-          () => runAuditPipeline({ target: r10PipeRoot, designMdPath: r15ExtGitLink }),
-          /Refusing DESIGN\.md outside workspace root/,
-          "R15-SEC-L2: symlinked dir with own .git must be rejected when escaping non-symlink ancestor"
-        );
+        if (trySymlink(r15ExtGitDm, r15ExtGitLink, "dir")) {
+          assert.throws(
+            () => runAuditPipeline({ target: r10PipeRoot, designMdPath: r15ExtGitLink }),
+            /Refusing DESIGN\.md outside workspace root/,
+            "R15-SEC-L2: symlinked dir with own .git must be rejected when escaping non-symlink ancestor"
+          );
+        }
 
         // R15-ENG-M2: locking "profile" with profile unset allows default audit CLI while rejecting explicit --profile
         const r15PipeLockDir = join(scratch, "r15-pipe-lock-unset");
@@ -2097,12 +2107,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r16BrandOutside = join(r16BrandOutDir, "secret-brand.md");
       writeFileSync(r16BrandOutside, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Brand\n");
       const r16BrandSym = join(r16RegDir, "brand-link.md");
-      let r16BrandSymMade = false;
-      try {
-        symlinkSync(r16BrandOutside, r16BrandSym);
-        r16BrandSymMade = true;
-      } catch {}
-      if (r16BrandSymMade) {
+      if (trySymlink(r16BrandOutside, r16BrandSym, "file")) {
         assert.throws(
           () => runAuditPipeline({ target: r16RegDir, brandPath: r16BrandSym }),
           /outside|Refusing DESIGN\.md/i,
@@ -2181,6 +2186,39 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         (err) => err?.exitCode === 3,
         "R18-ENG-L1: truncated runtime JSON with status 3 must preserve exitCode 3"
       );
+
+      // C-16: --html --inline-screenshots without --out inlines annotated-failures*.png written to process.cwd()
+      {
+        const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000002010186259e2e0000000049454e44ae426082", "hex");
+        const c16PngName = `annotated-failures-c16-${process.pid}.png`;
+        const c16PngPath = join(process.cwd(), c16PngName);
+        const c16HtmlOut = join(scratch, "c16-cwd-report.html");
+        writeFileSync(c16PngPath, pngBytes);
+        try {
+          runAuditPipeline({
+            target: r17TypoDir,
+            url: "http://127.0.0.1:9",
+            annotateFailures: true,
+            inlineScreenshots: true,
+            htmlPath: c16HtmlOut,
+            _runSubScriptForTest: () => ({
+              status: 0,
+              stdout: JSON.stringify({
+                schema: "dsaf-runtime/2",
+                allPassed: true,
+                findings: [],
+                annotatedScreenshots: [{ file: "index.html", path: c16PngName, count: 1 }],
+              }),
+              stderr: "",
+              error: null,
+            }),
+          });
+          const c16Html = readFileSync(c16HtmlOut, "utf8");
+          assert.match(c16Html, /src="data:image\/png;base64,iVBORw0KGgo/, "C-16: HTML report without --out must inline cwd annotated screenshot");
+        } finally {
+          rmSync(c16PngPath, { force: true });
+        }
+      }
 
       // R18-ENG-M2: malformed waiver reported by both hook & adoption on the same file/line is deduplicated once
       const r18AdpDedupDir = join(scratch, "r18-adoption-malformed-dedup");
@@ -2264,6 +2302,265 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         false,
         "R21-ENG-M1: pipeline config rules 'off' must suppress central waiver meta-findings"
       );
+      // C-02: when allowFloorWaivers is locked, rules['dsaf/floor-waiver-rejected']: 'off' cannot silence rejection
+      writeFileSync(
+        join(r21PipeDir, "dsaf.config.json"),
+        JSON.stringify({ allowFloorWaivers: false, locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } })
+      );
+      const c02PipeLocked = runAuditPipeline({ target: r21PipeDir, waivers: r21LoadedWaivers, config: loadEffectiveConfig(r21PipeDir) });
+      assert.equal(
+        c02PipeLocked.ciFindings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "C-02: locked allowFloorWaivers must keep dsaf/floor-waiver-rejected active even when config sets it off"
+      );
+
+      // C-04: CLI supports central waivers on custom/* rules defined in dsaf.config.json
+      const c04Dir = join(scratch, "c04-custom-waiver-cli");
+      mkdirSync(join(c04Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(c04Dir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+      );
+      writeFileSync(
+        join(c04Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["app.css"], reason: "migrating directional margin properties next sprint", owner: "ui" }] })
+      );
+      writeFileSync(join(c04Dir, "app.css"), ".a { margin-left: 4px; }\n");
+      const c04Cli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c04Dir, "--json"], { encoding: "utf8" });
+      assert.equal(c04Cli.status, 0, `C-04: CLI must exit 0 on waived custom/* rule, got ${c04Cli.status}: ${c04Cli.stderr}`);
+      const c04Doc = JSON.parse(c04Cli.stdout);
+      assert.equal(c04Doc.ciGate.waived, 1, "C-04: custom/* central waiver must waive the finding");
+
+      // C3-02: CLI --scope merges root customRules for waiver validation while keeping syncCustomRules scoped
+      const c302Dir = join(scratch, "c3-02-scoped-custom-waiver");
+      mkdirSync(join(c302Dir, ".dsaf"), { recursive: true });
+      mkdirSync(join(c302Dir, "sub"), { recursive: true });
+      writeFileSync(
+        join(c302Dir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-opacity", message: "Avoid opacity.", level: "warn", declaration: { property: "opacity" } }] })
+      );
+      writeFileSync(join(c302Dir, "sub/dsaf.config.json"), JSON.stringify({}));
+      writeFileSync(
+        join(c302Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-opacity", files: ["sub/app.css"], reason: "Scoped migration pending for opacity tokens", owner: "ui" }] })
+      );
+      writeFileSync(join(c302Dir, "sub/app.css"), ".a { opacity: 0.5; }\n");
+      const c302Cli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c302Dir, "--scope", "sub", "--json"], { encoding: "utf8" });
+      assert.equal(c302Cli.status, 0, `C3-02: CLI --scope must validate waivers against root customRules: ${c302Cli.stderr}`);
+      const c302Doc = JSON.parse(c302Cli.stdout);
+      assert.equal(c302Doc.passed, true);
+      assert.equal(c302Doc.ciFindings.some((f) => f.ruleId === "custom/no-opacity"), false, "C3-02: syncCustomRules stays scoped to sub");
+
+      // C3-02 negative control: genuinely unknown rule in waiver still fails with exit 2
+      writeFileSync(
+        join(c302Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/unknown-rule", files: ["sub/app.css"], reason: "Should reject unknown rule id", owner: "ui" }] })
+      );
+      const c302Bad = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c302Dir, "--scope", "sub", "--json"], { encoding: "utf8" });
+      assert.equal(c302Bad.status, 2, "C3-02 clean control: unknown rule id in waiver under --scope still exits 2");
+
+      // C3-10: CLI flag / parseArgs errors escape ANSI and control characters on stderr
+      for (const args of [
+        [c04Dir, "--format", "bad\x1b[31mfmt\n::error::inj"],
+        [c04Dir, "extra\x1b[31mpos"],
+        [c04Dir, "--scope", "--help\x1b[31m"],
+        [c04Dir, "--ratchet-tolerance", "bad\x1b[31m"],
+        [c04Dir, "--max-accent-area", "bad\x1b[31m"],
+        [c04Dir, "--prefix", "--json\x1b[31m"],
+        [`--bad\x1b[31mflag`],
+      ]) {
+        const res = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), ...args], { encoding: "utf8" });
+        assert.equal(res.status, 2, `C3-10: expected exit 2 for ${JSON.stringify(args)}`);
+        assert.equal(res.stderr.includes("\x1b"), false, `C3-10: stderr must escape ESC for ${JSON.stringify(args)}: ${res.stderr}`);
+        assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: stderr must escape newlines");
+      }
+
+      // C5-01: UTF-8 BOM-prefixed .dsaf/personas.json, --finding-baseline, --baseline/--current, and --figma parse cleanly
+      {
+        const c501PipeDir = join(scratch, "c501-pipe-bom");
+        mkdirSync(join(c501PipeDir, ".dsaf"), { recursive: true });
+        mkdirSync(join(c501PipeDir, "src"), { recursive: true });
+        writeFileSync(join(c501PipeDir, "src/app.css"), ".a { color: var(--brand); }\n");
+        writeFileSync(
+          join(c501PipeDir, ".dsaf/personas.json"),
+          `\uFEFF${JSON.stringify({ personas: [{ id: "P99", name: "BOM Reviewer", axis: "Focus", viewport: "1280x800" }] })}`
+        );
+        const bomFb = join(scratch, "c501-fb.json");
+        writeFileSync(bomFb, `\uFEFF${JSON.stringify({ schema: "dsaf-finding-baseline/2", version: 2, entries: [] })}`);
+        const mkBomScore = (s) => ({
+          schema: "dsaf-scores/2",
+          type: "visual",
+          criteria: { before: Object.fromEntries(Array.from({ length: 14 }, (_, k) => [`V${String(k + 1).padStart(2, "0")}`, { score: s, findings: s < 2 ? ["F-1"] : [] }])) },
+          phases: { before: { total: s === 2 ? 100 : 0 } },
+        });
+        const bomScA = join(scratch, "c501-sc-a.json");
+        const bomScB = join(scratch, "c501-sc-b.json");
+        writeFileSync(bomScA, `\uFEFF${JSON.stringify(mkBomScore(2))}`);
+        writeFileSync(bomScB, `\uFEFF${JSON.stringify(mkBomScore(2))}`);
+        const bomFigma = join(scratch, "c501-figma.json");
+        writeFileSync(bomFigma, `\uFEFF${JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })}`);
+
+        const c501Res = runAuditPipeline({
+          target: c501PipeDir,
+          findingBaselinePath: bomFb,
+          baselinePath: bomScA,
+          currentPath: bomScB,
+          figmaPath: bomFigma,
+        });
+        assert.equal(c501Res.personas?.source, ".dsaf/personas.json", "C5-01: BOM .dsaf/personas.json must load cleanly");
+        assert.equal(c501Res.personas?.items?.[0]?.id, "P99");
+
+        writeFileSync(bomFigma, "\uFEFF{broken");
+        assert.throws(
+          () => runAuditPipeline({ target: c501PipeDir, figmaPath: bomFigma }),
+          /Invalid Figma variables JSON/i,
+          "C5-01 control: malformed BOM --figma JSON still fails"
+        );
+      }
+
+      // S5-07: UTF-16 LE/BE BOM DESIGN.md under Mode S parity (via pipeline createBoundedReadTextCache)
+      {
+        const s507Dir = join(scratch, "s507-utf16-parity");
+        mkdirSync(join(s507Dir, "src/components"), { recursive: true });
+        mkdirSync(join(s507Dir, "tokens"), { recursive: true });
+        writeFileSync(
+          join(s507Dir, "package.json"),
+          JSON.stringify({ name: "@acme/ds", exports: { ".": "./src/index.ts" }, scripts: { build: "tsc" } })
+        );
+        writeFileSync(join(s507Dir, "src/index.ts"), 'export { Button } from "./components/Button";\n');
+        writeFileSync(join(s507Dir, "src/components/Button.tsx"), "export const Button = () => <button>Go</button>;\n");
+        writeFileSync(join(s507Dir, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+        writeFileSync(join(s507Dir, "src/components/Button.test.tsx"), "export const testButton = () => true;\n");
+        writeFileSync(join(s507Dir, "tokens/colors.tokens.json"), JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(join(s507Dir, "llms.txt"), "# DS\n\n## Components\n- Button (/components/button)\n");
+        const dmDoc = "# Design System\n\n## Colors\n- primary: #1d4ed8\n\n## Components\n- Button: primary action\n";
+        writeFileSync(join(s507Dir, "DESIGN.md"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dmDoc, "utf16le")]));
+        const s507Le = runAuditPipeline({ target: s507Dir });
+        assert.equal(s507Le.parity?.componentParity?.totalComponents, 1);
+        assert.equal(s507Le.parity?.componentParity?.fullParityCount, 1, "S5-07: UTF-16 LE BOM DESIGN.md must preserve full component parity under pipeline cache");
+        assert.equal(s507Le.parity?.componentParity?.passed, true);
+
+        const dmBeBody = Buffer.from(dmDoc, "utf16le").swap16();
+        writeFileSync(join(s507Dir, "DESIGN.md"), Buffer.concat([Buffer.from([0xfe, 0xff]), dmBeBody]));
+        const s507Be = runAuditPipeline({ target: s507Dir });
+        assert.equal(s507Be.parity?.componentParity?.fullParityCount, 1, "S5-07: UTF-16 BE BOM DESIGN.md must preserve full component parity");
+
+        // Control: UTF-16 LE BOM DESIGN.md omitting Button still fails parity
+        writeFileSync(
+          join(s507Dir, "DESIGN.md"),
+          Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("# Design System\n\n## Colors\n- primary: #1d4ed8\n", "utf16le")])
+        );
+        const s507Miss = runAuditPipeline({ target: s507Dir });
+        assert.equal(s507Miss.parity?.componentParity?.fullParityCount, 0, "S5-07 control: missing component in UTF-16 DESIGN.md still fails parity");
+        assert.equal(s507Miss.parity?.componentParity?.passed, false);
+      }
+
+      // C5-02 / S5-03: monorepo sub-target and explicit --config inherit ancestor customRules for central waivers while keeping syncCustomRules scoped
+      {
+        const c502Mono = join(scratch, "c502-mono");
+        const c502Sub = join(c502Mono, "apps/web");
+        mkdirSync(join(c502Mono, ".git"), { recursive: true });
+        mkdirSync(join(c502Mono, ".dsaf"), { recursive: true });
+        mkdirSync(join(c502Sub, "src"), { recursive: true });
+        writeFileSync(
+          join(c502Mono, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+        );
+        writeFileSync(join(c502Sub, "dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(join(c502Mono, "alt.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(
+          join(c502Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], reason: "Inherited monorepo custom rule waiver migration", owner: "ui" }] })
+        );
+        writeFileSync(join(c502Sub, "src/a.css"), ".a { margin-left: 4px; }\n");
+
+        const c502SubCli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c502Sub, "--json"], { encoding: "utf8" });
+        assert.equal(c502SubCli.status, 0, `C5-02: targeting sub-package directly must inherit root customRules for waivers: ${c502SubCli.stderr}`);
+        const c502SubDoc = JSON.parse(c502SubCli.stdout);
+        assert.equal(c502SubDoc.ciFindings.some((f) => f.ruleId === "custom/no-ml"), false, "C5-02: syncCustomRules stays scoped to sub-package config");
+
+        const c502CfgCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(PIPELINE_MODULE_URL), c502Mono, "--config", join(c502Mono, "alt.config.json"), "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(c502CfgCli.status, 0, `C5-02: explicit --config without customRules must still validate root waiver: ${c502CfgCli.stderr}`);
+
+        writeFileSync(
+          join(c502Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/unknown-c502", files: ["apps/web/**"], reason: "Should reject unknown rule id control", owner: "ui" }] })
+        );
+        const c502BadCli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c502Sub, "--json"], { encoding: "utf8" });
+        assert.equal(c502BadCli.status, 2, "C5-02 control: genuinely unknown rule id still exits 2");
+      }
+
+      // C8-08: UTF-16LE/BE BOM inputs (.dsaf/personas.json, --finding-baseline, --baseline/--current, --storybook, runtime.json, --figma) & binary rejections
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        const c808Dir = join(scratch, "c808-pipe-u16");
+        const c808SbDir = join(scratch, "c808-sb");
+        const c808OutDir = join(scratch, "c808-out");
+        mkdirSync(join(c808Dir, ".dsaf"), { recursive: true });
+        mkdirSync(join(c808Dir, "src"), { recursive: true });
+        mkdirSync(c808SbDir, { recursive: true });
+        writeFileSync(join(c808Dir, "src/app.css"), ".a { color: var(--brand); }\n");
+        writeFileSync(
+          join(c808Dir, ".dsaf/personas.json"),
+          toLe(JSON.stringify({ personas: [{ id: "P88", name: "UTF16 Persona", axis: "Focus", viewport: "1280x800" }] }))
+        );
+        const u16Fb = join(scratch, "c808-fb.json");
+        writeFileSync(u16Fb, toBe(JSON.stringify({ schema: "dsaf-finding-baseline/2", version: 2, entries: [] })));
+        const mkU16Score = (s) => ({
+          schema: "dsaf-scores/2",
+          type: "visual",
+          criteria: { before: Object.fromEntries(Array.from({ length: 11 }, (_, k) => [`V${String(k + 1).padStart(2, "0")}`, { score: s, findings: s < 2 ? ["F-1"] : [] }])) },
+          phases: { before: { total: s === 2 ? 100 : 0 } },
+        });
+        const u16ScA = join(scratch, "c808-sc-a.json");
+        const u16ScB = join(scratch, "c808-sc-b.json");
+        writeFileSync(u16ScA, toLe(JSON.stringify(mkU16Score(2))));
+        writeFileSync(u16ScB, toBe(JSON.stringify(mkU16Score(2))));
+        const u16SbIdx = join(c808SbDir, "index.json");
+        writeFileSync(u16SbIdx, toLe(JSON.stringify({ v: 5, entries: { "btn--primary": { id: "btn--primary", type: "story" } } })));
+        writeFileSync(join(c808SbDir, "iframe.html"), "<!doctype html><html><body></body></html>");
+        const u16Figma = join(scratch, "c808-figma.json");
+        writeFileSync(u16Figma, toBe(JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })));
+
+        const c808Res = runAuditPipeline({
+          target: c808Dir,
+          outDir: c808OutDir,
+          findingBaselinePath: u16Fb,
+          baselinePath: u16ScA,
+          currentPath: u16ScB,
+          storybook: u16SbIdx,
+          figmaPath: u16Figma,
+          _runSubScriptForTest: (scriptName, args) => {
+            if (scriptName === "audit-runtime.mjs") {
+              const outIdx = args.indexOf("--out");
+              if (outIdx !== -1 && args[outIdx + 1]) {
+                writeFileSync(args[outIdx + 1], toLe(JSON.stringify({ schema: "dsaf-runtime/2", allPassed: true, files: [], findings: [] })));
+              }
+              return { status: 0, stdout: "", stderr: "", error: null };
+            }
+            return { status: 0, stdout: "", stderr: "", error: null };
+          },
+        });
+        assert.equal(c808Res.personas?.source, ".dsaf/personas.json", "C8-08: UTF-16LE .dsaf/personas.json must load cleanly");
+        assert.equal(c808Res.personas?.items?.[0]?.id, "P88");
+        assert.equal(c808Res.runtime?.allPassed, true, "C8-08: UTF-16LE runtime.json output must decode cleanly");
+        assert.ok(c808Res.figmaDiff, "C8-08: UTF-16BE --figma variables JSON must load cleanly");
+
+        const binBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+        const binFigma = join(scratch, "c808-bin-figma.json");
+        writeFileSync(binFigma, binBytes);
+        assert.throws(() => runAuditPipeline({ target: c808Dir, figmaPath: binFigma }), /Invalid Figma variables JSON/i, "C8-08 control: binary --figma must fail");
+        const binFb = join(scratch, "c808-bin-fb.json");
+        writeFileSync(binFb, binBytes);
+        assert.throws(() => runAuditPipeline({ target: c808Dir, findingBaselinePath: binFb }), /--finding-baseline invalid JSON/i, "C8-08 control: binary --finding-baseline must fail");
+        writeFileSync(join(c808Dir, ".dsaf/personas.json"), binBytes);
+        assert.throws(() => runAuditPipeline({ target: c808Dir }), /Invalid \.dsaf\/personas\.json/i, "C8-08 control: binary .dsaf/personas.json must fail");
+      }
     }
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });

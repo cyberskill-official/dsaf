@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export function runSelfTest({
@@ -361,11 +362,7 @@ rounded:
       const r16BrandExtFile = join(r16BrandOut, "ext.md");
       writeFileSync(r16BrandExtFile, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Ext\n");
       const r16BrandSymFile = join(r16BrandHost, "sym-brand.md");
-      let r16MadeSym = false;
-      try {
-        symlinkSync(r16BrandExtFile, r16BrandSymFile);
-        r16MadeSym = true;
-      } catch {}
+      const r16MadeSym = trySymlink(r16BrandExtFile, r16BrandSymFile);
       if (r16MadeSym) {
         assert.throws(
           () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandSymFile),
@@ -387,16 +384,612 @@ rounded:
       const r22HugeCli = spawnSync(process.execPath, [fileURLToPath(CRAFT_SLOP_MODULE_URL), r22HugeSnap], { encoding: "utf8" });
       assert.equal(r22HugeCli.status, 2, "R22-SEC-L2: >50 MB snapshot JSON must exit 2 without reading");
       const r22BrokenSnap = join(scratch, "broken-snap.json");
-      let r22BrokenMade = false;
-      try {
-        symlinkSync(join(scratch, "missing-snap-target.json"), r22BrokenSnap);
-        r22BrokenMade = true;
-      } catch {}
+      const r22BrokenMade = trySymlink(join(scratch, "missing-snap-target.json"), r22BrokenSnap, "file", true);
       if (r22BrokenMade) {
         const r22BrokenCli = spawnSync(process.execPath, [fileURLToPath(CRAFT_SLOP_MODULE_URL), r22BrokenSnap], { encoding: "utf8" });
         assert.equal(r22BrokenCli.status, 2, "R22-SEC-L2: broken symlink snapshot JSON must exit 2");
         assert.match(r22BrokenCli.stderr, /broken symlink/i);
       }
+
+      // S-19: evaluateMultiPageConsistency guards object-shaped route fields without throwing TypeError
+      const objRouteRes = evaluateMultiPageConsistency([
+        {
+          route: "/obj-a",
+          colors: { primary: "#ffffff" },
+          palette: { bg: "#000000" },
+          fontFamilies: { sans: "Inter" },
+          fontSizes: { base: 16 },
+          borderRadii: { md: 8 },
+          radii: { sm: 4 },
+          spacing: { md: 16 },
+          spacings: { sm: 8 },
+          typographyScale: { fontFamilies: { sans: "Inter" }, fontSizes: { body: 16 } },
+        },
+        {
+          route: "/obj-b",
+          colors: ["#ffffff"],
+          fontFamilies: ["Inter"],
+          fontSizes: [16],
+          borderRadii: [8],
+          spacing: [16],
+        },
+      ]);
+      assert.equal(objRouteRes.passed, true, "S-19: object-shaped route fields must not crash evaluateMultiPageConsistency");
+      const objRouteSnap = join(scratch, "s19-obj-routes.json");
+      writeFileSync(
+        objRouteSnap,
+        JSON.stringify({
+          routeSnapshots: [
+            { route: "/a", colors: { primary: "#ffffff" }, fontFamilies: { body: "Inter" } },
+            { route: "/b", colors: ["#ffffff"], fontFamilies: ["Inter"] },
+          ],
+        })
+      );
+      const s19Cli = spawnSync(process.execPath, [selfScript, objRouteSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s19Cli.status, 0, `S-19: CLI with object-shaped routeSnapshots must not crash: ${s19Cli.stderr}`);
+      assert.equal(JSON.parse(s19Cli.stdout).multiPageConsistency?.passed, true);
+
+      // S-20: CLI --brand resolves non-.md paths unconditionally via resolveSafeBrandDesignMd while keeping API inline support
+      const cleanSnapForBrand = join(scratch, "s20-clean-snap.json");
+      writeFileSync(cleanSnapForBrand, JSON.stringify({ colors: ["#ffffff"], renderedColors: ["#ffffff"] }));
+      const missingTxtBrand = join(scratch, "nonexistent-brand.txt");
+      const s20MissingCli = spawnSync(
+        process.execPath,
+        [selfScript, cleanSnapForBrand, "--brand", missingTxtBrand, "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s20MissingCli.status, 2, `S-20: missing non-.md --brand must exit 2, got ${s20MissingCli.status}: ${s20MissingCli.stdout}`);
+      assert.equal(JSON.parse(s20MissingCli.stdout).error?.code, "usage_or_input_error");
+      assert.throws(
+        () => evaluateBrandAgainstDesignMd({ colors: ["#ffffff"] }, missingTxtBrand),
+        /DESIGN\.md file not found/i,
+        "S-20: API call with missing non-.md file path must throw"
+      );
+      const validTxtBrand = join(scratch, "valid-brand.txt");
+      writeFileSync(validTxtBrand, "---\ncolors:\n  canvas: '#ffffff'\n  ink: '#0f172a'\n---\n# Valid Txt Brand\n");
+      const s20ValidCli = spawnSync(
+        process.execPath,
+        [selfScript, cleanSnapForBrand, "--brand", validTxtBrand, "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s20ValidCli.status, 0, `S-20: existing valid .txt --brand must pass: ${s20ValidCli.stderr}`);
+      assert.equal(JSON.parse(s20ValidCli.stdout).brandDrift?.passed, true);
+      const s20InlineSingleLine = evaluateBrandAgainstDesignMd({ colors: ["#ffffff"] }, "# Inline Single Line Brand");
+      assert.equal(s20InlineSingleLine.passed, true, "S-20: API single-line inline markdown must stay supported");
+
+      // S-77: mode: "dark" filters out light defaults whose baseRole is overridden in dark.*
+      const darkOverrideMd = `---
+version: "1.0.0"
+name: "Dark Override Brand"
+colors:
+  canvas: "#ffffff"
+  ink: "#0f172a"
+  primary: "#1d4ed8"
+  accent: "#f43f5e"
+  dark:
+    canvas: "#0b1120"
+    ink: "#e2e8f0"
+    primary: "#60a5fa"
+---
+# Dark Override Brand
+`;
+      const s77Fail = evaluateBrandAgainstDesignMd({ mode: "dark", colors: ["#ffffff", "#1d4ed8"] }, darkOverrideMd);
+      assert.equal(s77Fail.passed, false, "S-77: light colors overridden by dark.* must fail in dark mode");
+      assert.ok(s77Fail.brandScore < 100 && s77Fail.drifts.length === 2, "S-77: dark mode must report drift on overridden light canvas and primary");
+      const s77Pass = evaluateBrandAgainstDesignMd(
+        { mode: "dark", colors: ["#0b1120", "#e2e8f0", "#60a5fa", "#f43f5e"] },
+        darkOverrideMd
+      );
+      assert.equal(s77Pass.passed, true, `S-77: matching dark.* palette + non-overridden accent must pass: ${JSON.stringify(s77Pass.drifts)}`);
+      assert.equal(s77Pass.brandScore, 100);
+
+      // S-78: CLI gray-on-color must not skip snap.colors when empty or non-color textSamples is present
+      const s78FailSnap = join(scratch, "s78-empty-textsamples.json");
+      writeFileSync(
+        s78FailSnap,
+        JSON.stringify({
+          textSamples: [],
+          colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }],
+        })
+      );
+      const s78FailCli = spawnSync(process.execPath, [selfScript, s78FailSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s78FailCli.status, 0);
+      const s78FailReport = JSON.parse(s78FailCli.stdout);
+      assert.equal(s78FailReport.grayOnColor.checkedCount, 1, "S-78: empty textSamples must not skip snap.colors");
+      assert.equal(s78FailReport.grayOnColor.violations.length, 1);
+
+      const s78MixedSnap = join(scratch, "s78-mixed-textsamples.json");
+      writeFileSync(
+        s78MixedSnap,
+        JSON.stringify({
+          textSamples: [{ tag: "span", fontSize: 16, text: "Normal text" }],
+          colors: [{ label: "ok-btn", fg: "#ffffff", bg: "#2563eb" }],
+        })
+      );
+      const s78CleanCli = spawnSync(process.execPath, [selfScript, s78MixedSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s78CleanCli.status, 0);
+      const s78CleanReport = JSON.parse(s78CleanCli.stdout);
+      assert.equal(s78CleanReport.grayOnColor.checkedCount, 1, "S-78: typography textSamples must not skip snap.colors");
+      assert.equal(s78CleanReport.grayOnColor.violations.length, 0);
+
+      // S-96: CLI stderr escapes ANSI/control sequences and flushes stdout cleanly via exitAfterStdoutFlush
+      const s96BadFlag = spawnSync(process.execPath, [selfScript, "--bad\x1b[31mflag"], { encoding: "utf8" });
+      assert.equal(s96BadFlag.status, 2);
+      assert.equal(s96BadFlag.stderr.includes("\x1b"), false, "S-96: CLI stderr must escape ANSI ESC from unknown flags");
+      assert.match(s96BadFlag.stderr, /\\x1b\[31m/);
+
+      const s96BadPos = spawnSync(process.execPath, [selfScript, cleanSnapForBrand, "extra\x1b[31mpos"], { encoding: "utf8" });
+      assert.equal(s96BadPos.status, 2);
+      assert.equal(s96BadPos.stderr.includes("\x1b"), false, "S-96: CLI stderr must escape ANSI ESC from positional args");
+
+      const s96LargeSnap = join(scratch, "s96-large-snap.json");
+      writeFileSync(
+        s96LargeSnap,
+        JSON.stringify({
+          proseBlocks: Array.from({ length: 450 }, (_, idx) => ({
+            tag: "p",
+            fontSize: 16,
+            lineHeight: 19,
+            lineCount: 3,
+            charsPerLine: 60,
+            label: `para-${idx}`,
+          })),
+        })
+      );
+      const s96LargeCli = spawnSync(process.execPath, [selfScript, s96LargeSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s96LargeCli.status, 0);
+      assert.ok(s96LargeCli.stdout.length > 65536, "S-96: large JSON output fixture must exceed pipe buffer");
+      assert.equal(JSON.parse(s96LargeCli.stdout).typographyCraft?.counts?.tightLeading, 450, "S-96: stdout must flush completely");
+
+      // S2-27: CLI accepts UTF-8 BOM-prefixed snapshot JSON
+      const s227BomFailSnap = join(scratch, "s227-bom-fail.json");
+      writeFileSync(
+        s227BomFailSnap,
+        "\uFEFF" + JSON.stringify({ colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }] }),
+        "utf8"
+      );
+      const s227FailCli = spawnSync(process.execPath, [selfScript, s227BomFailSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s227FailCli.status, 0, `S2-27: BOM snapshot CLI must succeed: ${s227FailCli.stderr}`);
+      assert.equal(JSON.parse(s227FailCli.stdout).grayOnColor.violations.length, 1, "S2-27: BOM snapshot must still detect gray-on-color violation");
+
+      const s227BomCleanSnap = join(scratch, "s227-bom-clean.json");
+      writeFileSync(
+        s227BomCleanSnap,
+        "\uFEFF" + JSON.stringify({ colors: [{ label: "ok", fg: "#ffffff", bg: "#1d4ed8" }] }),
+        "utf8"
+      );
+      const s227CleanCli = spawnSync(process.execPath, [selfScript, s227BomCleanSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s227CleanCli.status, 0, `S2-27 control: clean BOM snapshot CLI must succeed: ${s227CleanCli.stderr}`);
+      assert.equal(JSON.parse(s227CleanCli.stdout).grayOnColor.violations.length, 0);
+
+      // S5-11: CLI decodes UTF-16 LE/BE BOM snapshot JSON via decodeSourceBytes
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const s511FailLe = join(scratch, "s511-utf16le-fail.json");
+      writeFileSync(s511FailLe, toUtf16LeBom(JSON.stringify({ colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }] })));
+      const s511LeCli = spawnSync(process.execPath, [selfScript, s511FailLe, "--json"], { encoding: "utf8" });
+      assert.equal(s511LeCli.status, 0, `S5-11: UTF-16 LE BOM snapshot must decode cleanly: ${s511LeCli.stderr}`);
+      assert.equal(JSON.parse(s511LeCli.stdout).grayOnColor.violations.length, 1);
+
+      const s511CleanBe = join(scratch, "s511-utf16be-clean.json");
+      writeFileSync(s511CleanBe, toUtf16BeBom(JSON.stringify({ colors: [{ label: "ok", fg: "#ffffff", bg: "#1d4ed8" }] })));
+      const s511BeCli = spawnSync(process.execPath, [selfScript, s511CleanBe, "--json"], { encoding: "utf8" });
+      assert.equal(s511BeCli.status, 0, `S5-11 control: UTF-16 BE BOM clean snapshot must decode cleanly: ${s511BeCli.stderr}`);
+      assert.equal(JSON.parse(s511BeCli.stdout).grayOnColor.violations.length, 0);
+
+      const s511Bin = join(scratch, "s511-bin.json");
+      writeFileSync(s511Bin, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1]));
+      const s511BinCli = spawnSync(process.execPath, [selfScript, s511Bin, "--json"], { encoding: "utf8" });
+      assert.equal(s511BinCli.status, 2, "S5-11 control: binary snapshot must still exit 2");
+
+      // Round 8 Audit Fixes: S8-18 (trim before quote strip), S8-28 (single-axis button padding), S8-29 (exclude scale-*/size-* from expectedFonts)
+      // S8-18: leading space before quoted font family normalizes cleanly in both multipage and brand checks
+      const s818Multi = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: ['"Inter", sans-serif'], fontSizes: [16] },
+        { route: "/next", fontFamilies: [' "Inter", sans-serif'], fontSizes: [16] },
+      ]);
+      assert.equal(s818Multi.passed, true, `S8-18: ' "Inter", sans-serif' must match '"Inter", sans-serif' in multipage: ${JSON.stringify(s818Multi)}`);
+
+      const s818MultiDrift = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: [' "Inter", sans-serif'], fontSizes: [16] },
+        { route: "/next", fontFamilies: [' "Georgia", serif'], fontSizes: [16] },
+      ]);
+      assert.equal(s818MultiDrift.passed, false, "S8-18 control: distinct trimmed/unquoted fonts still trigger multipage drift");
+
+      // S8-18 + S8-29: system-ui + quoted Inter and typography.scale-display: "2rem"
+      const s829Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: "system-ui, \\"Inter\\", sans-serif"',
+        '  scale-display: "2rem"',
+        '  size-body: "1rem"',
+        '  font-size: "16px"',
+        "---",
+        "# Brand Typography",
+        "",
+      ].join("\n");
+      const s829Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: [' "Inter", sans-serif', 'system-ui, "Inter", sans-serif'] },
+        s829Md
+      );
+      assert.equal(s829Pass.passed, true, `S8-18/S8-29: quoted Inter with leading space and scale-display must pass: ${JSON.stringify(s829Pass)}`);
+
+      const s829Fail = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s829Md
+      );
+      assert.equal(s829Fail.passed, false, "S8-29 control: undeclared Comic Sans MS must fail brand font check");
+      assert.equal(s829Fail.drifts[0]?.expected, "inter", `S8-29 control: expectedFonts must exclude 2rem/1rem/16px: ${JSON.stringify(s829Fail.drifts)}`);
+
+      // S8-28: omitted orthogonal padding axis on button does not zero-fill to 0px
+      const s828Clean = evaluateTypographyCraft({
+        containers: [
+          { kind: "button", label: "save-btn", paddingY: 8 },
+          { kind: "button", label: "wide-btn", paddingX: 12 },
+        ],
+      });
+      assert.equal(s828Clean.counts.crampedPadding, 0, `S8-28: single-axis button padding must not zero-fill omitted axis: ${JSON.stringify(s828Clean.findings)}`);
+
+      const s828Fail = evaluateTypographyCraft({
+        containers: [
+          { kind: "button", label: "tight-y-btn", paddingY: 2 },
+          { kind: "button", label: "tight-x-btn", paddingX: 4 },
+        ],
+      });
+      assert.equal(s828Fail.counts.crampedPadding, 2, "S8-28 control: genuinely cramped single-axis button padding still triggers");
+
+      // Round 9 Audit Fixes: S9-02 (DTCG wrapped colors & color objects), S9-13 (array fontFamily + CSS font descriptors)
+      // S9-02: DTCG { $type, $value } string & DTCG color object in DESIGN.md
+      const s902ObjMd = [
+        "---",
+        "colors:",
+        "  canvas:",
+        '    $type: "color"',
+        '    $value: "#ffffff"',
+        "  ink:",
+        '    value: "#0f172a"',
+        "  primary:",
+        '    $type: "color"',
+        "    $value:",
+        '      colorSpace: "srgb"',
+        "      components: [0.11, 0.3, 0.85]",
+        "---",
+        "# S9-02 DTCG Color Object",
+        "",
+      ].join("\n");
+      const s902ObjDrift = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#ef4444", colors: ["#ffffff", "#0f172a", "#ef4444"] },
+        s902ObjMd
+      );
+      assert.equal(s902ObjDrift.passed, false, "S9-02: drifted primaryColor against DTCG colorSpace object must fail");
+      assert.ok(
+        s902ObjDrift.findings.some((f) => f.ruleId === "dsaf/brand-drift-fail") &&
+          s902ObjDrift.drifts.some((d) => d.category === "color" && d.token === "primary"),
+        `S9-02: expected primary dsaf/brand-drift-fail on DTCG colorSpace object: ${JSON.stringify(s902ObjDrift)}`
+      );
+      const s902ObjPass = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#1c4dd9", colors: ["#ffffff", "#0f172a", "#1c4dd9"] },
+        s902ObjMd
+      );
+      assert.equal(s902ObjPass.passed, true, `S9-02 control: matching DTCG colorSpace object must pass: ${JSON.stringify(s902ObjPass.drifts)}`);
+
+      const s902StrMd = [
+        "---",
+        "colors:",
+        "  canvas:",
+        '    $type: "color"',
+        '    $value: "#ffffff"',
+        "  ink:",
+        '    value: "#0f172a"',
+        "  primary:",
+        '    $type: "color"',
+        '    $value: "#1d4ed8"',
+        "---",
+        "# S9-02 DTCG String",
+        "",
+      ].join("\n");
+      const s902StrDrift = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#ef4444", colors: ["#ffffff", "#0f172a", "#ef4444"] },
+        s902StrMd
+      );
+      assert.equal(s902StrDrift.passed, false, "S9-02: drifted primaryColor against DTCG $value hex must fail");
+      assert.ok(
+        s902StrDrift.findings.some((f) => f.ruleId === "dsaf/brand-drift-fail") &&
+          s902StrDrift.drifts.some((d) => d.category === "color" && d.token === "primary"),
+        `S9-02: expected clean token key 'primary' (not 'primary.$value'): ${JSON.stringify(s902StrDrift)}`
+      );
+      const s902StrPass = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#1d4ed8", canvasColor: "#ffffff", inkColor: "#0f172a", colors: ["#ffffff", "#0f172a", "#1d4ed8"] },
+        s902StrMd
+      );
+      assert.equal(s902StrPass.passed, true, `S9-02 control: matching DTCG $value hex must pass: ${JSON.stringify(s902StrPass.drifts)}`);
+
+      // S9-13: array-valued fontFamily (raw & DTCG-wrapped) + CSS font descriptor exclusions
+      const s913Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: ["Inter", "sans-serif"]',
+        "  font-mono:",
+        '    $type: "fontFamily"',
+        '    $value: ["JetBrains Mono", "monospace"]',
+        '  font-display: "swap"',
+        '  font-feature-settings: "cv02"',
+        '  font-variation-settings: "wght 500"',
+        '  font-optical-sizing: "auto"',
+        '  font-synthesis: "none"',
+        '  font-kerning: "normal"',
+        '  font-variant: "tabular-nums"',
+        '  font-stretch: "condensed"',
+        '  font-style: "italic"',
+        '  font-weight: "600"',
+        '  font-size: "16px"',
+        "---",
+        "# S9-13 Font Array & Descriptors",
+        "",
+      ].join("\n");
+      const s913Match = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif', '"JetBrains Mono", monospace'] },
+        s913Md
+      );
+      assert.equal(s913Match.passed, true, `S9-13: array-valued fontFamily (raw + DTCG) must pass: ${JSON.stringify(s913Match.drifts)}`);
+
+      const s913DescriptorDrift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["swap"] },
+        s913Md
+      );
+      assert.equal(s913DescriptorDrift.passed, false, "S9-13: CSS font-display value 'swap' must NOT count as an expected font");
+      assert.equal(
+        s913DescriptorDrift.drifts[0]?.expected,
+        "inter, jetbrains mono",
+        `S9-13: expectedFonts must exclude CSS font descriptors and keep only real families: ${JSON.stringify(s913DescriptorDrift.drifts)}`
+      );
+
+      // Round 10 Audit Fix: S10-04 (non-family nested typography leaves, CSS math/var functions, CSS font descriptor keywords)
+      const s1004Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        "  sans:",
+        '    fontFamily: ["Inter", "sans-serif"]',
+        '    display: "swap"',
+        '    style: "italic"',
+        '    variant: "small-caps"',
+        '    stretch: "condensed"',
+        '    kerning: "normal"',
+        '    optical-sizing: "auto"',
+        '    synthesis: "none"',
+        '    feature-settings: "cv02"',
+        '    variation-settings: "wght 500"',
+        '  display: "clamp(2rem, 4vw, 3.5rem)"',
+        '  font-fluid: "var(--font-sans, 1rem)"',
+        "---",
+        "# S10-04 Nested Typography Descriptors",
+        "",
+      ].join("\n");
+      const s1004Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif'] },
+        s1004Md
+      );
+      assert.equal(s1004Pass.passed, true, `S10-04 control: declared Inter must pass: ${JSON.stringify(s1004Pass.drifts)}`);
+
+      for (const badTok of ["swap", "italic", "small-caps", "4vw", "Comic Sans MS"]) {
+        const s1004Fail = evaluateBrandAgainstDesignMd(
+          { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: [badTok] },
+          s1004Md
+        );
+        assert.equal(s1004Fail.passed, false, `S10-04: '${badTok}' must NOT match expectedFonts`);
+        assert.equal(
+          s1004Fail.drifts[0]?.expected,
+          "inter",
+          `S10-04: expectedFonts must exclude nested descriptors & clamp/var (got ${JSON.stringify(s1004Fail.drifts)})`
+        );
+      }
+
+      const s1004DisplayFamilyMd = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        "  sans:",
+        '    fontFamily: ["Inter", "sans-serif"]',
+        "  display:",
+        '    fontFamily: ["Fraunces", "serif"]',
+        "---",
+        "# S10-04 Display FontFamily Control",
+        "",
+      ].join("\n");
+      const s1004DisplayMatch = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Fraunces, serif"] },
+        s1004DisplayFamilyMd
+      );
+      assert.equal(s1004DisplayMatch.passed, true, `S10-04 control: typography.display.fontFamily must still be extracted: ${JSON.stringify(s1004DisplayMatch.drifts)}`);
+      const s1004DisplayDrift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s1004DisplayFamilyMd
+      );
+      assert.equal(s1004DisplayDrift.drifts[0]?.expected, "inter, fraunces");
+
+      const s1004KwMd = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: ["Inter", "block", "fallback", "optional", "auto", "oblique", "normal", "all-small-caps", "petite-caps", "unicase", "titling-caps", "calc(1rem + 1vw)"]',
+        "---",
+        "# S10-04 Keyword Filter",
+        "",
+      ].join("\n");
+      const s1004KwDrift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["oblique"] },
+        s1004KwMd
+      );
+      assert.equal(s1004KwDrift.passed, false);
+      assert.equal(s1004KwDrift.drifts[0]?.expected, "inter");
+
+      // Round 11 Audit Fix: S11-08 (top-level comma split respecting (...) before var/math/descriptor filter + bare typography.display)
+      const s1108Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: "var(--font-inter), Inter, sans-serif"',
+        '  font-alt: "Inter, var(--font-fallback)"',
+        '  font-nested: "var(--font-inter, \'Inter Fallback\'), Inter, sans-serif"',
+        '  display: "Fraunces, serif"',
+        '  font-display: "Comic Sans MS"',
+        "  hero:",
+        '    display: "swap"',
+        '  card:',
+        '    display: "clamp(2rem, 4vw, 3.5rem)"',
+        "---",
+        "# S11-08 Var & Display Font Extraction",
+        "",
+      ].join("\n");
+      const s1108Match = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif', "Fraunces, serif"] },
+        s1108Md
+      );
+      assert.equal(s1108Match.passed, true, `S11-08 control: matching Inter + Fraunces must pass: ${JSON.stringify(s1108Match.drifts)}`);
+      for (const badFont of ["var(--font-fallback)", "swap", "clamp(2rem, 4vw, 3.5rem)", "Comic Sans MS"]) {
+        const s1108Drift = evaluateBrandAgainstDesignMd(
+          { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: [badFont] },
+          s1108Md
+        );
+        assert.equal(s1108Drift.passed, false, `S11-08: '${badFont}' must not match expectedFonts`);
+        assert.equal(
+          s1108Drift.drifts[0]?.expected,
+          "inter, fraunces",
+          `S11-08: expectedFonts must keep inter + fraunces and drop var/clamp/swap/font-display (got ${JSON.stringify(s1108Drift.drifts)})`
+        );
+      }
+
+      // Round 12 Audit Fixes: S12-11 (bare display restriction + CSS display keywords), S12-12 (comments in splitFontStackTokens), S12-18 (extractPrimaryFontName quoted commas)
+      const s1211Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: "Inter, sans-serif"',
+        "  display:",
+        '    textTransform: "uppercase"',
+        '    color: "#0f172a"',
+        "  hero:",
+        '    display: "inline-flex"',
+        "  gridSection:",
+        '    display: "grid"',
+        "  hiddenSlot:",
+        '    display: "none"',
+        "components:",
+        "  button:",
+        '    display: "inline-flex"',
+        "  card:",
+        '    display: "Fraunces"',
+        "---",
+        "# S12-11 Display Font Restriction",
+        "",
+      ].join("\n");
+      const s1211Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Inter, sans-serif"] },
+        s1211Md
+      );
+      assert.equal(s1211Pass.passed, true, `S12-11: component/non-font display entries must not fail Inter: ${JSON.stringify(s1211Pass.drifts)}`);
+      const s1211Drift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s1211Md
+      );
+      assert.equal(s1211Drift.passed, false);
+      assert.equal(s1211Drift.drifts[0]?.expected, "inter", `S12-11: expectedFonts must exclude components.*.display, nested typography.display.<nonFont>, and CSS display keywords: ${JSON.stringify(s1211Drift.drifts)}`);
+
+      const s1211CtrlMd = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  display: "Fraunces, serif"',
+        "components:",
+        "  button:",
+        '    display: "inline-flex"',
+        "---",
+        "# S12-11 Bare Display Control",
+        "",
+      ].join("\n");
+      const s1211Ctrl = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Fraunces, serif"] },
+        s1211CtrlMd
+      );
+      assert.equal(s1211Ctrl.passed, true, `S12-11 control: bare typography.display must still match: ${JSON.stringify(s1211Ctrl.drifts)}`);
+      assert.equal(s1211Ctrl.brandScore, 100);
+
+      // S12-12: CSS /* ... */ comments outside quotes in splitFontStackTokens
+      const s1212Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: \'/* primary, font */ "Inter", var(--x, /* ) fallback */ "Space Grotesk"), sans-serif\'',
+        '  font-quote: \'"Font /* literal */", sans-serif\'',
+        '  font-space: "Space /* mid */ Grotesk, sans-serif"',
+        "---",
+        "# S12-12 Font Stack Comments",
+        "",
+      ].join("\n");
+      const s1212Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Inter, sans-serif", "Space Grotesk"] },
+        s1212Md
+      );
+      assert.equal(s1212Pass.passed, true, `S12-12: CSS comments in font stack must be stripped outside quotes: ${JSON.stringify(s1212Pass.drifts)}`);
+      assert.equal(s1212Pass.brandScore, 100);
+      const s1212QuoteCtrl = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Font /* literal */", sans-serif'] },
+        s1212Md
+      );
+      assert.equal(s1212QuoteCtrl.passed, true, `S12-12 control: comment syntax inside quotes must stay literal: ${JSON.stringify(s1212QuoteCtrl.drifts)}`);
+      const s1212Drift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s1212Md
+      );
+      assert.equal(s1212Drift.drifts[0]?.expected, "inter, font /* literal */, space grotesk");
+
+      // S12-18: extractPrimaryFontName preserves quoted commas and ignores leading CSS comments
+      const s1218Drift = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: ['"Foo, Inc", sans-serif'] },
+        { route: "/next", fontFamilies: ['"Foo, Bar", sans-serif'] },
+      ]);
+      assert.equal(s1218Drift.passed, false, "S12-18: distinct quoted comma-containing font families must trigger multipage drift");
+      assert.equal(s1218Drift.consistencyScore, 0);
+      const s1218Match = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: ['"Foo, Inc", sans-serif'] },
+        { route: "/next", fontFamilies: ['/* lead, comment */ "Foo, Inc", Georgia'] },
+      ]);
+      assert.equal(s1218Match.passed, true, `S12-18 control: identical quoted comma font with comment must match: ${JSON.stringify(s1218Match)}`);
+      assert.equal(s1218Match.consistencyScore, 100);
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

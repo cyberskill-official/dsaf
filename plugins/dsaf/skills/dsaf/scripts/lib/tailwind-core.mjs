@@ -13,11 +13,11 @@ export function extractTwArbitraryBracket(tok) {
   let lastColon = -1;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
     if (q) {
-      if (ch === "\\" && i + 1 < s.length) {
-        i++;
-        continue;
-      }
       if (ch === q) q = null;
       continue;
     }
@@ -38,11 +38,11 @@ export function extractTwArbitraryBracket(tok) {
   let bq = null;
   for (let i = openIdx; i < base.length; i++) {
     const ch = base[i];
+    if (ch === "\\" && i + 1 < base.length) {
+      i++;
+      continue;
+    }
     if (bq) {
-      if (ch === "\\" && i + 1 < base.length) {
-        i++;
-        continue;
-      }
       if (ch === bq) bq = null;
       continue;
     }
@@ -68,69 +68,87 @@ export function scanTwHashVariantSpans(src) {
   const str = String(src || "");
   if (!str.includes("#") || !str.includes("[")) return spans;
   const BT_CH = "`";
-  let lastFailedScanEnd = -1;
+  const memoEnd = new Int32Array(str.length);
+  const memoHash = new Uint8Array(str.length);
   for (let i = 0; i < str.length; i++) {
     if (i > 0 && str[i - 1] !== BT_CH && !/[\s"'`:!]/.test(str[i - 1])) continue;
     let p = i;
     if (str[p] === "@") p++;
     while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
     if (p >= str.length || str[p] !== "[") continue;
-    // An unclosed bracket scan reaching a terminator (` `, `\t`, `\n`, `` ` ``, EOF) fails for every nested start before that point.
-    if (p < lastFailedScanEnd) continue;
-    let depth = 1;
-    let k = p + 1;
-    let q = null;
-    let hasHash = false;
-    let valid = true;
-    let sawCloseOrQuote = false;
-    while (k < str.length && depth > 0) {
-      const ch = str[k];
-      if (ch === "\n" || ch === "\r" || ch === BT_CH) {
-        valid = false;
-        break;
-      }
-      if (ch === "#") hasHash = true;
-      if (q) {
-        if (ch === "\\" && k + 1 < str.length) {
-          k += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        k++;
-        continue;
-      }
-      if (ch === "\\" && k + 1 < str.length) {
-        if (str[k + 1] === "\n" || str[k + 1] === "\r") {
+    if (memoEnd[p] === -1) continue;
+    let closeK = memoEnd[p] > 0 ? memoEnd[p] : -1;
+    let hasHash = closeK !== -1 ? Boolean(memoHash[p]) : false;
+    if (closeK === -1) {
+      const stack = [p];
+      let k = p + 1;
+      let q = null;
+      let valid = true;
+      let lastHash = -1;
+      while (k < str.length && stack.length > 0) {
+        const ch = str[k];
+        if (ch === "\n" || ch === "\r" || ch === BT_CH) {
           valid = false;
           break;
         }
-        k += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        sawCloseOrQuote = true;
-        q = ch;
+        if (ch === "#") lastHash = k;
+        if (q) {
+          if (ch === "\\" && k + 1 < str.length) {
+            k += 2;
+            continue;
+          }
+          if (ch === q) q = null;
+          k++;
+          continue;
+        }
+        if (ch === "\\" && k + 1 < str.length) {
+          if (str[k + 1] === "\n" || str[k + 1] === "\r") {
+            valid = false;
+            break;
+          }
+          k += 2;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          q = ch;
+          k++;
+          continue;
+        }
+        if (ch === " " || ch === "\t") {
+          valid = false;
+          break;
+        }
+        if (ch === "[") {
+          const mEnd = memoEnd[k];
+          if (mEnd === -1) {
+            valid = false;
+            break;
+          }
+          if (mEnd > 0) {
+            if (memoHash[k]) lastHash = mEnd;
+            k = mEnd + 1;
+            continue;
+          }
+          stack.push(k);
+        } else if (ch === "]") {
+          const openPos = stack.pop();
+          memoEnd[openPos] = k;
+          if (lastHash > openPos) memoHash[openPos] = 1;
+          if (stack.length === 0) {
+            closeK = k;
+            hasHash = lastHash > openPos;
+            break;
+          }
+        }
         k++;
+      }
+      if (!valid || stack.length > 0) {
+        for (let sIdx = 0; sIdx < stack.length; sIdx++) memoEnd[stack[sIdx]] = -1;
         continue;
       }
-      if (ch === " " || ch === "\t") {
-        valid = false;
-        break;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        sawCloseOrQuote = true;
-        depth--;
-        if (depth === 0) break;
-      }
-      k++;
-    }
-    if (!valid || depth !== 0) {
-      if (!sawCloseOrQuote && k > lastFailedScanEnd) lastFailedScanEnd = k;
-      continue;
     }
     if (!hasHash) continue;
-    let end = k + 1;
+    let end = closeK + 1;
     if (end < str.length && str[end] === "/") {
       end++;
       while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;

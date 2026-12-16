@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDirectCliEntry, runSafeGit } from "./ci-report.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -193,10 +194,10 @@ export function gitChangedLines(dir, baseRef) {
     value: (relPath, maxBytes = 2048) => {
       const rel = String(relPath || "");
       if (!rel || rel.includes("\0")) return null;
-      const res = runSafeGit(rootAbs, ["-c", "core.quotePath=false", "show", "--no-textconv", `${mergeBase}:./${rel}`], { maxBuffer: 64 * 1024 * 1024 });
+      const res = runSafeGit(rootAbs, ["-c", "core.quotePath=false", "show", "--no-textconv", `${mergeBase}:./${rel}`], { encoding: null, maxBuffer: 64 * 1024 * 1024 });
       if (res.error || res.status !== 0 || res.stdout == null) return null;
       const buf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(String(res.stdout), "utf8");
-      return buf.subarray(0, maxBytes).toString("utf8");
+      return decodeSourceBytes(buf.subarray(0, maxBytes));
     },
   });
   return result;
@@ -259,10 +260,7 @@ export function findingLineSpan(src, line, { column, stylesheet = false } = {}) 
     // No tag start on the line: inside a multi-line opening tag that starts above?
     for (let k = idx - 1; k >= Math.max(0, idx - SPAN_MAX_LINES + 1); k--) {
       const ks = [...src[k].matchAll(/<[A-Za-z]/g)].map((m) => m.index);
-      if (ks.length === 0) {
-        if (src[k].includes(">")) break;
-        continue;
-      }
+      if (ks.length === 0) continue;
       const end = tagEndIdx(src, k, ks[ks.length - 1] + 1, Math.min(src.length - 1, k + SPAN_MAX_LINES - 1));
       if (end >= idx) return [k + 1, end + 1];
       break;
@@ -332,7 +330,10 @@ export function classifyFindingsByChangedLines(findings, changed, baseDir, { isP
     if (!srcCache.has(abs)) {
       let lines = null;
       try {
-        if (statSync(abs).size <= 4 * 1024 * 1024) lines = readFileSync(abs, "utf8").split(/\r?\n/);
+        if (statSync(abs).size <= 4 * 1024 * 1024) {
+          const decoded = decodeSourceBytes(readFileSync(abs));
+          if (typeof decoded === "string") lines = decoded.split(/\r?\n/);
+        }
       } catch {}
       srcCache.set(abs, lines);
     }
@@ -535,6 +536,7 @@ export function runSelfTest() {
   ];
   assert.deepEqual(findingLineSpan(jsx, 3), [3, 6], "a multi-line tag spans to its closing '>' (not the one inside {...})");
   assert.deepEqual(findingLineSpan(jsx, 4), [3, 6], "a finding inside a tag spans the whole tag");
+  assert.deepEqual(findingLineSpan(jsx, 6), [3, 6], "C-17: a finding below an attribute line containing => / > still spans the enclosing opening tag");
   assert.deepEqual(findingLineSpan(jsx, 7, { column: 18 }), [7, 7]);
   assert.deepEqual(findingLineSpan(jsx, 2), [2, 2]);
   assert.deepEqual(findingLineSpan(jsx, 99), [99, 99]);
@@ -609,6 +611,63 @@ export function runSelfTest() {
   }
   selfTestGitScenarios();
   selfTestGitLineEndings();
+  // C6-04: decodeSourceBytes for UTF-16LE CRLF work-tree spans, git readBaseHead, and binary fallback
+  {
+    const u16Repo = mkdtempSync(join(tmpdir(), "dsaf-changed-lines-u16-"));
+    try {
+      const git = (...a) =>
+        spawnSync("git", ["-C", u16Repo, "-c", "user.name=DSAF Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8" });
+      assert.equal(git("init", "-q").status, 0);
+      const u16Init = [
+        "/* @generated */",
+        "export const U = () => (",
+        "  <div>",
+        "    <img",
+        '      src="a.png"',
+        '      alt="old"',
+        "    />",
+        '    <img src="b.png" />',
+        "  </div>",
+        ");",
+      ].join("\r\n") + "\r\n";
+      const u16Edited = u16Init.replace('alt="old"', 'alt=""');
+      const writeU16Le = (rel, txt) => writeFileSync(join(u16Repo, rel), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(txt, "utf16le")]));
+      writeU16Le("Page.tsx", u16Init);
+      writeFileSync(join(u16Repo, "bin.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+      assert.equal(git("add", "-A").status, 0);
+      assert.equal(git("commit", "-q", "-m", "init").status, 0);
+      writeU16Le("Page.tsx", u16Edited);
+      writeFileSync(join(u16Repo, "bin.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x04]));
+
+      const ch = gitChangedLines(u16Repo, "HEAD");
+      const baseHead = ch.readBaseHead("Page.tsx");
+      assert.equal(typeof baseHead === "string" && baseHead.includes("@generated"), true, "C6-04: readBaseHead must decode UTF-16LE CRLF base blob cleanly");
+      assert.equal(ch.readBaseHead("bin.dat"), null, "C6-04: readBaseHead must return null for binary blob");
+
+      // Multi-line JSX span on UTF-16LE CRLF work-tree file
+      const u16Changed = {
+        baseRef: "HEAD",
+        mergeBase: ch.mergeBase,
+        files: new Map([
+          ["Page.tsx", { status: "modified", lines: new Set([6]) }],
+          ["bin.dat", { status: "modified", lines: new Set([1]) }],
+        ]),
+      };
+      const u16Findings = [
+        { ruleId: "dsaf/a11y-image-alt", tier: "floor", file: "Page.tsx", line: 4 },
+        { ruleId: "dsaf/a11y-image-alt", tier: "floor", file: "Page.tsx", line: 8 },
+        { ruleId: "dsaf/x", tier: "floor", file: "bin.dat", line: 1 },
+      ];
+      classifyFindingsByChangedLines(u16Findings, u16Changed, u16Repo);
+      assert.deepEqual(
+        u16Findings.map((f) => f.scope),
+        ["changed", "pre-existing", "changed"],
+        "C6-04: UTF-16LE CRLF tag span must classify edited tag as changed, distant tag as pre-existing, and binary safely"
+      );
+    } finally {
+      rmSync(u16Repo, { recursive: true, force: true });
+    }
+  }
   console.log("CHANGED_LINES_SELF_TEST_PASSED (diff parsing + deletions + spans + ref rule + scope classification + git scenarios + CRLF work tree)");
   return 0;
 }

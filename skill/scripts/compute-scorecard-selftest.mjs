@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -972,6 +972,53 @@ export function runSelfTest({
     const badSchemaIn = join(fr5CliTmp, "bad-schema.json");
     writeFileSync(badSchemaIn, JSON.stringify({ type: "bogus", before: {} }));
     assert.equal(spawnSync(process.execPath, [scSelfPath, "--input", badSchemaIn], { encoding: "utf8" }).status, 2, "ScorecardError must exit 2");
+
+    // C3-10: parseArgs / flag / path errors escape ANSI and control characters on stderr
+    for (const args of [
+      [`--bad\x1b[31mflag`],
+      ["--input", ownedPath, "--format", "bad\x1b[31mfmt\n::error::inj"],
+      ["--input", join(fr5CliTmp, "missing\x1b[31mfile.json")],
+      ["--input", fr5CliTmp],
+    ]) {
+      const res = spawnSync(process.execPath, [scSelfPath, ...args], { encoding: "utf8" });
+      assert.equal(res.status, 2, `C3-10: expected exit 2 for ${JSON.stringify(args)}`);
+      assert.equal(res.stderr.includes("\x1b"), false, `C3-10: compute-scorecard stderr must escape ESC: ${res.stderr}`);
+      assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: compute-scorecard stderr must escape newlines");
+    }
+
+    // C5-01: UTF-8 BOM-prefixed --input JSON parses cleanly
+    const bomScorePath = join(fr5CliTmp, "bom-owned.json");
+    writeFileSync(bomScorePath, `\uFEFF${readFileSync(ownedPath, "utf8")}`);
+    const bomScoreRun = spawnSync(process.execPath, [scSelfPath, "--input", bomScorePath, "--format", "json"], { encoding: "utf8" });
+    assert.equal(bomScoreRun.status, 0, `C5-01: BOM --input must succeed: ${bomScoreRun.stderr}`);
+    assert.equal(JSON.parse(bomScoreRun.stdout).phases.before.total, 100);
+    const bomBadScorePath = join(fr5CliTmp, "bom-bad.json");
+    writeFileSync(bomBadScorePath, "\uFEFF{bad");
+    assert.equal(
+      spawnSync(process.execPath, [scSelfPath, "--input", bomBadScorePath], { encoding: "utf8" }).status,
+      2,
+      "C5-01 control: malformed BOM scorecard JSON must still exit 2"
+    );
+
+    // C8-08: UTF-16LE/BE BOM --input JSON decodes cleanly; binary --input exits 2
+    const ownedText = readFileSync(ownedPath, "utf8");
+    const u16LeScorePath = join(fr5CliTmp, "u16le-owned.json");
+    const u16BeScorePath = join(fr5CliTmp, "u16be-owned.json");
+    const binScorePath = join(fr5CliTmp, "bin-owned.json");
+    writeFileSync(u16LeScorePath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(ownedText, "utf16le")]));
+    writeFileSync(u16BeScorePath, Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(ownedText, "utf16le").swap16()]));
+    writeFileSync(binScorePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+    const u16LeRun = spawnSync(process.execPath, [scSelfPath, "--input", u16LeScorePath, "--format", "json"], { encoding: "utf8" });
+    assert.equal(u16LeRun.status, 0, `C8-08: UTF-16LE --input must succeed: ${u16LeRun.stderr}`);
+    assert.equal(JSON.parse(u16LeRun.stdout).phases.before.total, 100);
+    const u16BeRun = spawnSync(process.execPath, [scSelfPath, "--input", u16BeScorePath, "--format", "json"], { encoding: "utf8" });
+    assert.equal(u16BeRun.status, 0, `C8-08: UTF-16BE --input must succeed: ${u16BeRun.stderr}`);
+    assert.equal(JSON.parse(u16BeRun.stdout).phases.before.total, 100);
+    assert.equal(
+      spawnSync(process.execPath, [scSelfPath, "--input", binScorePath], { encoding: "utf8" }).status,
+      2,
+      "C8-08 control: binary --input must exit 2"
+    );
   } finally {
     rmSync(fr5CliTmp, { recursive: true, force: true });
   }

@@ -15,7 +15,7 @@ export default defineRule({
     fixable: false,
     maturity: "experimental",
     since: "2026.12.6",
-    domains: ["css", "html"],
+    domains: ["css", "jsx", "html"],
   },
   properties: ["z-index"],
   sources: ["stylesheet", "style-block", "css-template"],

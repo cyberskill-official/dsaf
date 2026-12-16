@@ -16,7 +16,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -29,7 +29,11 @@ function readDiffJsonBounded(absPath, label) {
   if (st.size > MAX_DIFF_JSON_BYTES) {
     throw new Error(`${label} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${st.size} bytes): ${absPath}`);
   }
-  return readFileSync(absPath, "utf8");
+  const text = decodeSourceBytes(readFileSync(absPath));
+  if (text === null) {
+    throw new Error(`${label} contains binary or undecodable bytes: ${absPath}`);
+  }
+  return text.replace(/^\uFEFF/, "");
 }
 
 function isPlainObject(v) {
@@ -224,18 +228,16 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
     });
   }
 
-  const scoreTolerance = opts?.crossOsRatchet
-    ? 0.5
-    : Number.isFinite(opts?.ratchetTolerance) && opts.ratchetTolerance > 0
-    ? Number(opts.ratchetTolerance)
-    : 0;
-  const rawScoreDrop =
-    baseTotal != null && curTotal != null ? normZero(Number(Math.max(0, baseTotal - curTotal).toFixed(2))) : 0;
+  const hasExplicitTol = opts?.ratchetTolerance !== undefined && opts?.ratchetTolerance !== null;
+  const explicitTol = hasExplicitTol && Number.isFinite(opts.ratchetTolerance) && opts.ratchetTolerance > 0 ? Number(opts.ratchetTolerance) : 0;
+  const scoreTolerance = hasExplicitTol ? explicitTol : opts?.crossOsRatchet ? 0.5 : 0;
+  const hasTotals = baseTotal != null && curTotal != null;
+  const rawScoreDrop = hasTotals ? normZero(Number(Math.max(0, baseTotal - curTotal).toFixed(2))) : null;
   const hasAnyBlockerOrCap =
     newBlockers.length > 0 || (!baseProseOnly && curCapped);
   const toleratedRegressions = [];
   let effectiveRegressions = regressions;
-  if (scoreTolerance > 0 && !hasAnyBlockerOrCap && rawScoreDrop <= scoreTolerance && regressions.length > 0) {
+  if (scoreTolerance > 0 && hasTotals && !hasAnyBlockerOrCap && rawScoreDrop <= scoreTolerance && regressions.length > 0) {
     const canTolerateAll = regressions.every(
       (r) =>
         String(r.volatility || "").toUpperCase() === "DYNAMIC" &&
@@ -263,7 +265,7 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
     regressions: effectiveRegressions,
     toleratedRegressions,
     ratchet: {
-      enabled: scoreTolerance > 0,
+      enabled: scoreTolerance > 0 && hasTotals,
       scoreTolerance,
       scoreDrop: rawScoreDrop,
       toleratedCount: toleratedRegressions.length,
@@ -669,10 +671,13 @@ function buildV2Records(list, repoRoot) {
     try {
       const absReal = safeResolveReal(abs);
       if (absReal && isWithinDir(rootReal, absReal) && !lstatSync(abs).isSymbolicLink() && statSync(absReal).isFile() && statSync(absReal).size <= 5 * 1024 * 1024) {
-        const text = readFileSync(absReal, "utf8").replace(/\r\n?/g, "\n");
-        const lineStarts = [0];
-        for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-        src = { text, lineStarts, units: scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel)) };
+        const decoded = decodeSourceBytes(readFileSync(absReal));
+        if (typeof decoded === "string") {
+          const text = decoded.replace(/\r\n?/g, "\n");
+          const lineStarts = [0];
+          for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+          src = { text, lineStarts, units: scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel)) };
+        }
       }
     } catch {
       src = null;
@@ -787,11 +792,17 @@ export function baselineMismatchOf(baselineDoc, currentProfile, currentRuleSetPi
  * Ratchet: overwriting an existing baseline with findings it does not already cover throws unless `opts.allowIncrease`.
  */
 export function writeFindingBaseline(findings, outPath, opts = {}) {
-  const guardRoot = opts.rootDir || opts.repoRoot || null;
+  const baseGuardRoot = opts.rootDir || opts.repoRoot || null;
+  const outGitRoot = findGitRoot(dirname(resolve(String(outPath || ""))));
+  const guardRoots = [
+    ...(Array.isArray(opts.rootDirs) ? opts.rootDirs : []),
+    ...(baseGuardRoot ? [baseGuardRoot] : []),
+    ...(outGitRoot ? [outGitRoot] : []),
+  ];
   const absOut = assertWritableOutputFile(
     outPath,
     opts.outLabel || "--write-baseline",
-    guardRoot ? { rootDir: guardRoot } : {}
+    guardRoots.length > 0 ? { rootDirs: guardRoots } : {}
   );
   const list = extractFindingsList(findings);
   if (!opts.allowIncrease && existsSync(absOut)) {
@@ -802,13 +813,26 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     if (prevStat.size > MAX_DIFF_JSON_BYTES) {
       throw new Error(`Existing baseline ${absOut} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${prevStat.size} bytes).`);
     }
-    let prev = null;
-    try {
-      prev = JSON.parse(readFileSync(absOut, "utf8"));
-    } catch {
-      prev = null;
-    }
-    if (isFindingBaselineDoc(prev)) {
+    if (prevStat.size > 0) {
+      const prevText = decodeSourceBytes(readFileSync(absOut));
+      if (prevText === null) {
+        throw new Error(
+          `Refusing to overwrite undecodable existing baseline ${absOut}: pass --allow-increase to replace it.`
+        );
+      }
+      let prev;
+      try {
+        prev = JSON.parse(prevText.replace(/^\uFEFF/, ""));
+      } catch (err) {
+        throw new Error(
+          `Refusing to overwrite corrupt existing baseline ${absOut} (${escCtl(err?.message || err)}): pass --allow-increase to replace it.`
+        );
+      }
+      if (!isFindingBaselineDoc(prev)) {
+        throw new Error(
+          `Refusing to overwrite non-baseline existing file ${absOut}: pass --allow-increase to replace it.`
+        );
+      }
       const grow = diffFindingsAgainstBaseline(list, prev, { repoRoot: opts.repoRoot, warnMismatch: false });
       if (grow.newCount > 0) {
         const f0 = grow.newFindings[0];
@@ -849,6 +873,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
   writeValidatedOutputFile(absOut, JSON.stringify(doc, null, 2) + "\n", {
     label: opts.outLabel || "--write-baseline",
     rootDir: opts.rootDir || opts.repoRoot,
+    ...(guardRoots.length > 0 ? { rootDirs: guardRoots } : {}),
   });
   return doc;
 }
@@ -1243,11 +1268,11 @@ async function runSelfTest() {
 function assertReadableRegularFile(rawPath, flagName) {
   const trimmed = String(rawPath || "").trim();
   if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-    throw new Error(`Invalid ${flagName} path: ${JSON.stringify(rawPath)}`);
+    throw Object.assign(new Error(`Invalid ${flagName} path: ${escCtl(JSON.stringify(rawPath))}`), { exitCode: 2 });
   }
   const abs = resolve(trimmed);
   if (!existsSync(abs) || !statSync(abs).isFile()) {
-    throw new Error(`${flagName} file not found: ${abs}`);
+    throw Object.assign(new Error(`${flagName} file not found: ${escCtl(abs)}`), { exitCode: 2 });
   }
   return abs;
 }
@@ -1346,11 +1371,11 @@ async function main() {
     if (positionals.length > 0) {
       const isPrune = positionals[0] === "prune";
       if (positionals[0] !== "write" && !isPrune) {
-        console.error(`Error: unexpected positional argument '${positionals[0]}'. Use 'write [target-dir]', 'prune [target-dir]' or named flags.`);
+        console.error(`Error: unexpected positional argument '${escCtl(positionals[0])}'. Use 'write [target-dir]', 'prune [target-dir]' or named flags.`);
         process.exit(2);
       }
       if (positionals.length > 2) {
-        console.error(`Error: unexpected extra positional argument '${positionals[2]}'.`);
+        console.error(`Error: unexpected extra positional argument '${escCtl(positionals[2])}'.`);
         process.exit(2);
       }
       if (values.baseline !== undefined || values.current !== undefined || (!isPrune && values["finding-baseline"] !== undefined) || values["fail-on-new"]) {
@@ -1375,12 +1400,12 @@ async function main() {
       const rawTarget = positionals[1] !== undefined ? positionals[1] : ".";
       const trimmedTarget = String(rawTarget || "").trim();
       if (!trimmedTarget || trimmedTarget.startsWith("--") || trimmedTarget === "-h") {
-        console.error(`Error: invalid target directory '${rawTarget}'.`);
+        console.error(`Error: invalid target directory '${escCtl(rawTarget)}'.`);
         process.exit(2);
       }
       const absTarget = resolve(trimmedTarget);
       if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
-        console.error(`Error: target directory not found: ${absTarget}`);
+        console.error(`Error: target directory not found: ${escCtl(absTarget)}`);
         process.exit(2);
       }
       const outFlag = values.out !== undefined ? "--out" : values["write-baseline"] !== undefined ? "--write-baseline" : "--out";
@@ -1409,7 +1434,7 @@ async function main() {
         if (values.scope !== undefined) {
           const sTrim = String(values.scope || "").trim();
           if (!sTrim || sTrim.startsWith("--") || sTrim === "-h") {
-            console.error(`Error: invalid --scope '${values.scope}'.`);
+            console.error(`Error: invalid --scope '${escCtl(values.scope)}'.`);
             process.exit(2);
           }
           pipeArgs.push("--scope", sTrim);
@@ -1426,7 +1451,7 @@ async function main() {
           });
         }
         try {
-          findingsInput = JSON.parse(pipeRes.stdout || "");
+          findingsInput = JSON.parse((pipeRes.stdout || "").replace(/^\uFEFF/, ""));
         } catch (err) {
           throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
         }
@@ -1514,10 +1539,11 @@ async function main() {
       const absFindings = assertReadableRegularFile(values.findings, "--findings");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
-      const outGuardRoot = repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings);
+      const outGitRoot = findGitRoot(dirname(resolve(values["write-baseline"])));
+      const outGuardRoots = [repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings), ...(outGitRoot ? [outGitRoot] : [])];
       const baselineDoc = writeFindingBaseline(parsedFindings, values["write-baseline"], {
         repoRoot,
-        rootDir: outGuardRoot,
+        rootDirs: outGuardRoots,
         outLabel: "--write-baseline",
         allowIncrease: Boolean(values["allow-increase"]),
         profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
@@ -1551,9 +1577,10 @@ async function main() {
       const parsedBaseline = readJsonFileStrict(absBaseline, "--finding-baseline");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
-      const outGuardRoot = repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings);
+      const outGitRoot = values.out !== undefined ? findGitRoot(dirname(resolve(values.out))) : null;
+      const outGuardRoots = [repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings), ...(outGitRoot ? [outGitRoot] : [])];
       if (values.out !== undefined) {
-        assertWritableOutputFile(values.out, "--out", { rootDir: outGuardRoot });
+        assertWritableOutputFile(values.out, "--out", { rootDirs: outGuardRoots });
       }
       const bDiff = diffFindingsAgainstBaseline(parsedFindings, parsedBaseline, {
         repoRoot,
@@ -1563,7 +1590,7 @@ async function main() {
       });
       const rendered = values.json ? JSON.stringify(bDiff, null, 2) + "\n" : renderBaselineDiffMarkdown(bDiff);
       if (values.out) {
-        writeValidatedOutputFile(values.out, rendered, { label: "--out", rootDir: outGuardRoot });
+        writeValidatedOutputFile(values.out, rendered, { label: "--out", rootDirs: outGuardRoots });
       }
       process.stdout.write(rendered);
       if (values["fail-on-new"] && !bDiff.passed) {
@@ -1585,7 +1612,7 @@ async function main() {
 
     const cleanPhase = String(values.phase || "").trim().toLowerCase();
     if (!["before", "after_track_a", "after_track_b"].includes(cleanPhase)) {
-      console.error(`Error: invalid --phase '${values.phase}'. Expected before|after_track_a|after_track_b.`);
+      console.error(`Error: invalid --phase '${escCtl(values.phase)}'. Expected before|after_track_a|after_track_b.`);
       process.exit(2);
     }
     if (!values.baseline && !values.current && process.env.DSAF_CLI_COMMAND === "baseline") {
@@ -1600,20 +1627,13 @@ async function main() {
       console.error("Error: non-empty --baseline and --current are required.");
       process.exit(2);
     }
-    const assertReadableScoreFile = (rawPath, flagName) => {
-      const abs = resolve(rawPath);
-      if (!existsSync(abs) || !statSync(abs).isFile()) {
-        console.error(`Error: ${flagName} file not found: ${abs}`);
-        process.exit(2);
-      }
-      return abs;
-    };
-    const absBaseline = assertReadableScoreFile(values.baseline, "--baseline");
-    const absCurrent = assertReadableScoreFile(values.current, "--current");
-    const scGuardRoot = findGitRoot(dirname(absCurrent)) || findGitRoot(dirname(absBaseline)) || dirname(absCurrent);
+    const absBaseline = assertReadableRegularFile(values.baseline, "--baseline");
+    const absCurrent = assertReadableRegularFile(values.current, "--current");
+    const outGitRoot = values.out !== undefined ? findGitRoot(dirname(resolve(values.out))) : null;
+    const scGuardRoots = [findGitRoot(dirname(absCurrent)) || findGitRoot(dirname(absBaseline)) || dirname(absCurrent), ...(outGitRoot ? [outGitRoot] : [])];
     if (values.out !== undefined) {
       try {
-        assertWritableOutputFile(values.out, "--out", { rootDir: scGuardRoot });
+        assertWritableOutputFile(values.out, "--out", { rootDirs: scGuardRoots });
       } catch (err) {
         console.error(`Error: ${safeErr(err)}`);
         process.exit(2);
@@ -1625,7 +1645,7 @@ async function main() {
       const rawTol = String(values["ratchet-tolerance"]).trim();
       ratchetToleranceVal = rawTol === "" ? Number.NaN : Number(rawTol);
       if (!Number.isFinite(ratchetToleranceVal) || ratchetToleranceVal < 0) {
-        console.error(`Error: invalid --ratchet-tolerance '${values["ratchet-tolerance"]}'. Expected non-negative number.`);
+        console.error(`Error: invalid --ratchet-tolerance '${escCtl(values["ratchet-tolerance"])}'. Expected non-negative number.`);
         process.exit(2);
       }
     }
@@ -1635,7 +1655,7 @@ async function main() {
     });
     const output = values.json ? JSON.stringify(diff, null, 2) + "\n" : renderDiffMarkdown(diff);
     if (values.out) {
-      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir: scGuardRoot });
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDirs: scGuardRoots });
     }
     process.stdout.write(output);
 

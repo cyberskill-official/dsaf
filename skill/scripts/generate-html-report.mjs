@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { dsafGeneratorMetaTag } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const HTML_REPORT_VERSION = DSAF_VERSION;
@@ -44,25 +45,33 @@ function sanitizePreviewHref(raw) {
 
 function tryInlineScreenshotDataUri(shotPath, opts = {}) {
   const raw = String(shotPath || "").trim();
-  if (!raw || !opts.baseDir) return null;
+  const baseDirs = [];
+  for (const cand of [...(Array.isArray(opts.baseDirs) ? opts.baseDirs : []), opts.baseDir]) {
+    if (typeof cand === "string" && cand.trim()) baseDirs.push(cand);
+  }
+  if (!raw || baseDirs.length === 0) return null;
   const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? opts.maxBytes : 512 * 1024;
   const ext = extname(raw).toLowerCase();
   const mimeMap = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
   const mime = mimeMap[ext];
   if (!mime) return null;
-  try {
-    const abs = isAbsolute(raw) ? raw : resolve(opts.baseDir, raw);
-    if (!existsSync(abs)) return null;
-    const real = (realpathSync.native || realpathSync)(abs);
-    const rootReal = (realpathSync.native || realpathSync)(resolve(opts.baseDir));
-    const rel = relative(rootReal, real);
-    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
-    const st = statSync(real);
-    if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
-    return `data:${mime};base64,${readFileSync(real).toString("base64")}`;
-  } catch {
-    return null;
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  for (const baseDir of baseDirs) {
+    try {
+      const abs = isAbsolute(raw) ? raw : resolve(baseDir, raw);
+      if (!existsSync(abs)) continue;
+      const real = (realpathSync.native || realpathSync)(abs);
+      const rootReal = (realpathSync.native || realpathSync)(resolve(baseDir));
+      const rel = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? real.toLowerCase() : real);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+      const st = statSync(real);
+      if (!st.isFile() || st.size === 0 || st.size > maxBytes) continue;
+      return `data:${mime};base64,${readFileSync(real).toString("base64")}`;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 function shortRepoName(targetPath) {
@@ -186,7 +195,7 @@ export function renderHtmlReport(summary, opts = {}) {
       ? `\n      <section class="gallery-section" aria-label="Annotated failure screenshots">\n        <h2>Annotated Failure Evidence</h2>\n        <div class="gallery-grid">${annotatedShots
           .slice(0, 12)
           .map((shot) => {
-            const dataUri = inlineShots && shot.path ? tryInlineScreenshotDataUri(shot.path, { baseDir: o.baseDir || undefined }) : null;
+            const dataUri = inlineShots && shot.path ? tryInlineScreenshotDataUri(shot.path, { baseDir: o.baseDir || undefined, baseDirs: o.baseDirs }) : null;
             const imgTag = dataUri
               ? `<img class="gallery-img" src="${dataUri}" alt="Annotated failure screenshot for ${esc(shot.file || "runtime")}" loading="lazy" />`
               : "";
@@ -976,33 +985,39 @@ function runCli() {
       inLst = lstatSync(inPath);
     } catch (err) {
       if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-        console.error(`Error: Input file not found: ${inPath}`);
+        console.error(`Error: Input file not found: ${escCtl(inPath)}`);
         process.exit(2);
       }
       throw err;
     }
     if (inLst.isSymbolicLink() && !existsSync(inPath)) {
-      console.error(`Error: Input file is a broken symlink: ${inPath}`);
+      console.error(`Error: Input file is a broken symlink: ${escCtl(inPath)}`);
       process.exit(2);
     }
     const inSt = statSync(inPath);
     if (!inSt.isFile()) {
-      console.error(`Error: Input path is not a regular file: ${inPath}`);
+      console.error(`Error: Input path is not a regular file: ${escCtl(inPath)}`);
       process.exit(2);
     }
     if (inSt.size > 50_000_000) {
-      console.error(`Error: Input file exceeds 50 MB limit (${inSt.size} bytes): ${inPath}`);
+      console.error(`Error: Input file exceeds 50 MB limit (${inSt.size} bytes): ${escCtl(inPath)}`);
       process.exit(2);
     }
-    const outRoot = findGitRoot(dirname(inPath)) || dirname(inPath);
+    const outGitRoot = findGitRoot(dirname(resolve(values.out)));
+    const outRoots = [findGitRoot(dirname(inPath)) || dirname(inPath), ...(outGitRoot ? [outGitRoot] : [])];
     let outHtml;
     try {
-      outHtml = assertWritableOutputFile(values.out, "--out", { rootDir: outRoot });
+      outHtml = assertWritableOutputFile(values.out, "--out", { rootDirs: outRoots });
     } catch (err) {
       console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
-    const summaryData = JSON.parse(readFileSync(inPath, "utf8"));
+    const rawInput = decodeSourceBytes(readFileSync(inPath));
+    if (rawInput === null) {
+      console.error(`Error: Input file contains binary or undecodable bytes: ${escCtl(inPath)}`);
+      process.exit(2);
+    }
+    const summaryData = JSON.parse(rawInput.replace(/^\uFEFF/, ""));
     const writtenHtml = writeValidatedOutputFile(
       values.out,
       renderHtmlReport(summaryData, {
@@ -1011,7 +1026,7 @@ function runCli() {
         inlineScreenshots: Boolean(values["inline-screenshots"]),
         baseDir: dirname(inPath),
       }),
-      { label: "--out", rootDir: outRoot }
+      { label: "--out", rootDirs: outRoots }
     );
     console.log(`DSAF_HTML_REPORT_WRITTEN: ${escCtl(writtenHtml)}`);
   } catch (err) {

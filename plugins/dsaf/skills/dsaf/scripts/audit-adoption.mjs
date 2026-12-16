@@ -10,16 +10,19 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { gzipSync } from "node:zlib";
 import {
   applyCentralWaivers,
   applyFileKindDemotion,
   applyGateProfile,
   applyIgnores,
+  applyVendoredDemotion,
   assertGateProfile,
   assertWritableOutputFile,
+  collectWaiverCustomRules,
   DEFAULT_GATE_PROFILE,
+  detectVendoredFiles,
   errorExitCode,
   escMdProseCell,
   escMdProseInline,
@@ -27,9 +30,13 @@ import {
   findBalancedDelimEndSimple,
   findScriptCloseRaw,
   formatMdCodeSpan,
+  formatVendoredSummary,
+  hasSortedSpanAt,
+  isCtrlParenAt,
   isDirectCliEntry,
   loadWaivers,
   matchStarWildcard,
+  mergeSortedSpans,
   offsetToLine,
   parseRuleSet,
   quotedEscLen,
@@ -37,22 +44,25 @@ import {
   scanStaticImportsLinear,
   skipJsRegexInExpr,
   stripCommentsPreservingLines,
+  vendoredFilesSection,
   writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
+  decodeSourceBytes,
   maskTailwindQuotedContentPreservingLines,
   scanTwTokensWithOffsets,
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, extractWorkspaceGlobsFromRoot, isDesignSystemLibraryName, resolveWorkspacePackageRels } from "./recon.mjs";
 import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const ADOPTION_VERSION = DSAF_VERSION;
 
 const CODE_EXTS = new Set([".jsx", ".tsx", ".vue", ".svelte"]);
-const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte"];
+const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".mts", ".cts", ".mjs", ".cjs"];
 const STORY_FILE_RE = /\.stories\.(?:js|jsx|ts|tsx|mdx)$/i;
 const TEST_OR_FIXTURE_RE =
   /(?:\.test\.|\.spec\.|__tests__\/|__mocks__\/|__fixtures__\/|(?:^|\/)(?:tests?|specs?|fixtures?|e2e|cypress|playwright|storybook-static|_audit|_vendor|vendor|coverage)\/|\.d\.ts$)/i;
@@ -91,7 +101,9 @@ const TW_NON_COLOR_BG_RE =
 const TW_NON_COLOR_TEXT_RE =
   /^text-(?:xs|sm|base|lg|xl|[2-9]xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|shadow(?:-[a-z0-9-]+)?)$/i;
 const TW_NON_COLOR_BORDER_RE =
-  /^border-(?:0|2|4|8|px|solid|dashed|dotted|double|hidden|none|collapse|separate|spacing(?:-[xy])?-[a-z0-9_[\].-]+|t|r|b|l|x|y|s|e|(?:t|r|b|l|x|y|s|e)-(?:0|2|4|8|px))$/i;
+  /^border-(?:0|2|4|8|px|solid|dashed|dotted|double|hidden|none|collapse|separate|spacing(?:-[xy])?-(?:\[[^\]]+\]|[a-z0-9_.-]+)|t|r|b|l|x|y|s|e|(?:t|r|b|l|x|y|s|e)-(?:0|2|4|8|px))$/i;
+const TW_BORDER_LENGTH_ARBITRARY_RE =
+  /^border-(?:(?:t|r|b|l|x|y|s|e)-)?\[\s*(?:length:\s*[^\]]+|thin|medium|thick|\d+(?:\.\d+)?(?:px|rem|em|ch|vw|vh|vmin|vmax|pt|%)?)\s*\]$/i;
 const TW_SPACING_CORE_RE =
   /^-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me)-(?:\d+(?:\.\d+)?|px|auto|\[[^\]]+\]|(?:2xs|xs|sm|md|lg|xl|2xl|3xl|4xl|none|half|full|gutter|section|card)(?:-[a-z0-9-]+)?)$/i;
 
@@ -129,6 +141,28 @@ function canonSimple(p) {
   return safeReal(p) || resolve(p);
 }
 
+function canonClosest(p) {
+  let cur = resolve(p);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return cur;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  return join(canonSimple(cur), ...tail);
+}
+
+function canonParent(p) {
+  const abs = resolve(p);
+  const d = safeReal(dirname(abs));
+  return d ? join(d, basename(abs)) : abs;
+}
+
+function stripBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function isCaseInsensitiveFs() {
   return process.platform === "darwin" || process.platform === "win32";
 }
@@ -143,6 +177,26 @@ function isWithinDir(rootReal, candReal) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function relFromRootPreservingCase(rootPath, targetPath) {
+  let rel = relative(rootPath, targetPath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    if (isCaseInsensitiveFs()) {
+      const normTarget = resolve(targetPath);
+      const normRoot = resolve(rootPath);
+      const cmpRel = relative(normCmp(normRoot), normCmp(normTarget));
+      if (cmpRel && cmpRel !== "." && cmpRel !== ".." && !cmpRel.startsWith(`..${sep}`) && !isAbsolute(cmpRel)) {
+        const rootWithSep = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+        if (normCmp(normTarget).startsWith(normCmp(rootWithSep))) {
+          rel = normTarget.slice(rootWithSep.length);
+        } else {
+          rel = cmpRel;
+        }
+      }
+    }
+  }
+  return rel;
+}
+
 function toPosix(p) {
   return String(p || "").replace(/\\/g, "/");
 }
@@ -155,7 +209,8 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
   try {
     const st = statSync(absPath);
     if (!st.isFile() || (maxBytes > 0 && st.size > maxBytes)) return null;
-    return readFileSync(absPath, "utf8");
+    const decoded = decodeSourceBytes(readFileSync(absPath));
+    return typeof decoded === "string" ? stripBom(decoded) : null;
   } catch {
     return null;
   }
@@ -163,8 +218,15 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
 
 function readTextWithCache(absPath, readTextOpt, maxBytes = 1_000_000) {
   if (typeof readTextOpt === "function") {
-    const res = readTextOpt(absPath, maxBytes > 0 ? maxBytes : Number.MAX_SAFE_INTEGER);
-    if (res !== undefined) return res;
+    let res = readTextOpt(absPath, maxBytes > 0 ? maxBytes : Number.MAX_SAFE_INTEGER);
+    if (res !== undefined) {
+      if (typeof res === "string" && (res.includes("\u0000") || res.charCodeAt(0) === 0xfffd)) {
+        try {
+          res = decodeSourceBytes(readFileSync(absPath));
+        } catch {}
+      }
+      return typeof res === "string" ? stripBom(res) : res;
+    }
   }
   return safeReadText(absPath, maxBytes);
 }
@@ -205,11 +267,12 @@ export function resolveScopedTarget(targetPath, scope) {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
     throw new Error("Target path is required.");
   }
-  const absRoot = resolve(targetPath);
-  if (!existsSync(absRoot)) {
-    throw new Error(`Target not found: ${absRoot}`);
+  const rawAbs = resolve(targetPath);
+  if (!existsSync(rawAbs)) {
+    throw new Error(`Target not found: ${rawAbs}`);
   }
-  const stRoot = statSync(absRoot);
+  const stRoot = statSync(rawAbs);
+  const absRoot = stRoot.isDirectory() ? canonSimple(rawAbs) : canonParent(rawAbs);
   if (scope === undefined || scope === null) {
     return { absRoot, scanRoot: absRoot, normScope: "", isSingleFile: stRoot.isFile() };
   }
@@ -228,7 +291,7 @@ export function resolveScopedTarget(targetPath, scope) {
   if (!existsSync(scopedAbs) || !statSync(scopedAbs).isDirectory()) {
     throw new Error(`Audit --scope directory not found: ${scopedAbs}`);
   }
-  const realRoot = canonSimple(absRoot);
+  const realRoot = absRoot;
   const realScoped = canonSimple(scopedAbs);
   if (!isWithinDir(realRoot, realScoped)) {
     throw new Error(`Audit --scope escapes target root: ${scope}`);
@@ -237,7 +300,7 @@ export function resolveScopedTarget(targetPath, scope) {
   const normScope = canonicalRel && canonicalRel !== "." && canonicalRel !== ".." && !canonicalRel.startsWith("../") ? canonicalRel : "";
   return {
     absRoot,
-    scanRoot: normScope ? join(absRoot, normScope) : absRoot,
+    scanRoot: normScope ? realScoped : absRoot,
     normScope,
     isSingleFile: false,
   };
@@ -369,7 +432,11 @@ function loadRulesHierarchy(startDir, opts = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(rulesFile, "utf8"));
+      const rawRules = decodeSourceBytes(readFileSync(rulesFile));
+      if (typeof rawRules !== "string") {
+        throw new Error("Binary or unreadable content.");
+      }
+      parsed = JSON.parse(stripBom(rawRules));
     } catch (err) {
       throw new Error(`Invalid JSON in ${rulesFile}: ${safeErr(err)}`); // the parser message can quote the file's bytes
     }
@@ -412,7 +479,9 @@ function loadRulesHierarchy(startDir, opts = {}) {
     normalizeDeprecatedPropsMap(opts.deprecatedProps, deprecatedProps, "opts.deprecatedProps");
   }
   if (Array.isArray(opts.protectedFiles) && opts.protectedFiles.length > 0) {
-    protectedContexts.push({ rootDir: resolve(startDir), patterns: opts.protectedFiles });
+    const absStart = resolve(startDir);
+    const startBase = existsSync(absStart) && statSync(absStart).isFile() ? dirname(absStart) : absStart;
+    protectedContexts.push({ rootDir: startBase, patterns: opts.protectedFiles });
   }
 
   return { filesLoaded, componentSources, deprecatedProps, protectedContexts };
@@ -422,10 +491,10 @@ function loadRulesHierarchy(startDir, opts = {}) {
 function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
   const cfgIgnorePred = opts.config?.ignores?.length ? ignoreMatcher(opts.config) : null;
   const fallbackBase = isSingleFile ? dirname(resolve(scanRoot)) : scanRoot;
-  const cfgBaseDir = opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : fallbackBase;
+  const cfgBaseDir = canonClosest(opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : fallbackBase);
   const isConfigIgnoredAbs = (absPath) => {
     if (!cfgIgnorePred || !absPath) return false;
-    const relCfg = toPosix(relative(cfgBaseDir, absPath));
+    const relCfg = toPosix(relative(cfgBaseDir, canonParent(absPath)));
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
   };
 
@@ -445,9 +514,14 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
     const files = [];
     const symFiles = [];
     for (const item of opts.precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(scanRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const relRaw = relative(scanRoot, abs);
+      const rawAbs = typeof item === "string" ? resolve(scanRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      let abs = rawAbs;
+      let relRaw = relative(scanRoot, abs);
+      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
+        abs = canonParent(rawAbs);
+        relRaw = relative(scanRoot, abs);
+      }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
       const rel = toPosix(relRaw);
       const dirSegs = rel.split("/").slice(0, -1);
@@ -460,9 +534,8 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
       const fKey = normCmp(realFile);
       const isSym =
-        typeof item === "object" && typeof item?.isSymlink === "boolean"
-          ? item.isSymlink
-          : normCmp(rel) !== normCmp(realRel);
+        Boolean(item && typeof item === "object" && item.isSymlink) ||
+        normCmp(rel) !== normCmp(realRel);
       if (isSym) {
         symFiles.push({ abs, rel, fKey });
       } else if (!visitedFiles.has(fKey)) {
@@ -587,7 +660,8 @@ function discoverPackagesMetadata(allFiles, readTextOpt = null) {
     const isAppFramework = (d) => Boolean(d.next || d.nuxt || d["@sveltejs/kit"] || d.astro || d["react-router"]);
     const hasAppDep = isAppFramework(runtimeDeps) || (isAppFramework(deps) && (!hasExports || data.private === true));
     const hasDsKeywords =
-      Array.isArray(data.keywords) && data.keywords.some((kw) => /design[-_\s]?system|design[-_\s]?tokens|ui[-_\s]?kit|components/i.test(String(kw)));
+      Array.isArray(data.keywords) &&
+      data.keywords.some((kw) => typeof kw === "string" && /design[-_\s]?system|design[-_\s]?tokens|ui[-_\s]?kit|components/i.test(kw));
     const dirBase = pkgDir === "." ? "" : posix.basename(pkgDir);
     const dirLooksDs = /^(?:ui|design[-_]?system|ds|components|primitives|ui-kit)$/i.test(dirBase);
     const nameLooksDs = isDesignSystemLibraryName(name);
@@ -625,10 +699,17 @@ function resolveImportToRelPath(fromAbs, spec, scanRoot, existingRelSet) {
   const candidates = [];
   if (s.startsWith("./") || s.startsWith("../")) {
     const absCand = resolve(dirname(fromAbs), s);
-    const realCand = safeReal(absCand) || absCand;
+    const realCand = safeReal(absCand) || canonClosest(absCand);
     const realRoot = canonSimple(scanRoot);
     if (!isWithinDir(realRoot, realCand)) return null;
-    candidates.push(toPosix(relative(scanRoot, absCand)));
+    const relReal = toPosix(relative(realRoot, realCand));
+    if (relReal && relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal)) {
+      candidates.push(relReal);
+    }
+    const relRaw = toPosix(relative(scanRoot, absCand));
+    if (relRaw && relRaw !== ".." && !relRaw.startsWith("../") && !isAbsolute(relRaw) && relRaw !== relReal) {
+      candidates.push(relRaw);
+    }
   } else if (s.startsWith("@/") || s.startsWith("~/") || s.startsWith("#/")) {
     const sub = s.slice(2);
     candidates.push(sub, `src/${sub}`);
@@ -644,6 +725,21 @@ function resolveImportToRelPath(fromAbs, spec, scanRoot, existingRelSet) {
   for (const base of candidates) {
     const clean = posix.normalize(base).replace(/^\.\//, "");
     if (existingRelSet.has(clean)) return clean;
+    const cleanExt = posix.extname(clean).toLowerCase();
+    if (/^\.(?:[cm]?jsx?)$/.test(cleanExt)) {
+      const stem = clean.slice(0, -cleanExt.length);
+      const tsCounterparts =
+        cleanExt === ".mjs"
+          ? [".mts", ".ts", ".tsx"]
+          : cleanExt === ".cjs"
+          ? [".cts", ".ts", ".tsx"]
+          : cleanExt === ".jsx"
+          ? [".tsx", ".ts", ".mts", ".cts"]
+          : [".ts", ".tsx", ".mts", ".cts"];
+      for (const tx of tsCounterparts) {
+        if (existingRelSet.has(`${stem}${tx}`)) return `${stem}${tx}`;
+      }
+    }
     for (const ext of RESOLVABLE_CODE_EXTS) {
       if (existingRelSet.has(`${clean}${ext}`)) return `${clean}${ext}`;
     }
@@ -676,7 +772,7 @@ function parseImportClause(specStr) {
   const named = [];
   let defaultName = null;
   let namespaceName = null;
-  const braceM = /\{([^}]*)\}/.exec(specStr);
+  const braceM = /\{([^}{]*)\}/.exec(specStr);
   if (braceM) {
     for (const item of braceM[1].split(",")) {
       const clean = item.trim();
@@ -689,7 +785,7 @@ function parseImportClause(specStr) {
       }
     }
   }
-  const withoutBraces = specStr.replace(/\{[^}]*\}/g, "");
+  const withoutBraces = specStr.replace(/\{[^}{]*\}/g, "");
   const nsM = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(withoutBraces);
   if (nsM) namespaceName = nsM[1];
   const defPart = withoutBraces.replace(/\*\s+as\s+[A-Za-z_$][\w$]*/g, "").replace(/,/g, "").trim();
@@ -699,12 +795,86 @@ function parseImportClause(specStr) {
   return { defaultName, namespaceName, named };
 }
 
+const blockedSpansCache = new WeakMap();
+
+function getBlockedSpans(markupCtx) {
+  if (!markupCtx) return [];
+  let spans = blockedSpansCache.get(markupCtx);
+  if (!spans) {
+    spans = mergeSortedSpans([...(markupCtx.proseSpans || []), ...(markupCtx.jsStringSpans || [])]);
+    blockedSpansCache.set(markupCtx, spans);
+  }
+  return spans;
+}
+
+/**
+ * Find the `=` initializer after a `const|let|var <Ident>` declaration, skipping optional TS `: Type` annotations
+ * with balanced delimiters (`(...)`, `{...}`, `[...]`, `<...>`) and `=>` function return types.
+ */
+function findTsAnnotationInitializerEquals(src, startIdx, maxScan = 2000) {
+  let p = startIdx;
+  while (p < src.length && (src[p] === " " || src[p] === "\t")) p++;
+  if (p >= src.length) return -1;
+  if (src[p] === "=") {
+    return src[p + 1] !== "=" && src[p + 1] !== ">" ? p : -1;
+  }
+  if (src[p] !== ":") return -1;
+  p++;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let angle = 0;
+  const end = Math.min(src.length, p + maxScan);
+  let lastNonWs = ":";
+  for (let i = p; i < end; i++) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < end && src[i] !== q) {
+        if (src[i] === "\\" && i + 1 < end) i += 2;
+        else i++;
+      }
+      lastNonWs = q;
+      continue;
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      lastNonWs = "=>";
+      i++;
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "<") angle++;
+    else if (ch === ">") angle = Math.max(0, angle - 1);
+    else if (paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
+      if (ch === "=") {
+        return src[i + 1] !== "=" && src[i + 1] !== ">" ? i : -1;
+      }
+      if (ch === ";") return -1;
+      if (ch === "\n" || ch === "\r") {
+        let k = i + 1;
+        while (k < end && (src[k] === " " || src[k] === "\t" || src[k] === "\r" || src[k] === "\n")) k++;
+        const nextCh = k < end ? src[k] : "";
+        const contPrev = lastNonWs === ":" || lastNonWs === "=>" || lastNonWs === "|" || lastNonWs === "&" || lastNonWs === ",";
+        const contNext = nextCh === "=" || nextCh === "|" || nextCh === "&" || nextCh === ".";
+        if (!contPrev && !contNext) return -1;
+      }
+    }
+    if (!/\s/.test(ch)) lastNonWs = ch;
+  }
+  return -1;
+}
+
 /** Parse static ES/CJS imports from a script slice, ignoring strings/comments/prose. */
 function parseScriptImports(cleanComments, ext, markupCtx) {
   const imports = [];
-  const isBlockedPos = (absIdx) =>
-    markupCtx.proseSpans.some(([a, b]) => absIdx >= a && absIdx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => absIdx >= a && absIdx < b);
+  const blockedSpans = getBlockedSpans(markupCtx);
+  const isBlockedPos = (absIdx) => hasSortedSpanAt(blockedSpans, absIdx);
 
   const slices = extractScriptSlices(cleanComments, ext, markupCtx);
   for (const sl of slices) {
@@ -715,7 +885,7 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
       if (!hit.clause) continue;
       imports.push({ source: hit.source, ...parseImportClause(hit.clause) });
     }
-    const cjsRe = /(?:^|[;\r\n}])[ \t]*(?:const|let|var)\s+(\{[^}\n;]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"'\n]+)["']\s*\)/g;
+    const cjsRe = /(?:^|[;\r\n}])[ \t]*(?:const|let|var)\s+(\{[^}{\n;]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"'\n]+)["']\s*\)/g;
     for (const m of s.matchAll(cjsRe)) {
       const absIdx = sl.baseOffset + m.index;
       if (isBlockedPos(absIdx)) continue;
@@ -725,26 +895,173 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
   return imports;
 }
 
+const CLASS_COMPONENT_EXTENDS_RE =
+  /\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/;
+const CLASS_COMPONENT_EXTENDS_G_RE =
+  /\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/g;
+
+const blockedClassSpansCache = new WeakMap();
+
+function getBlockedClassSpans(markupCtx) {
+  if (!markupCtx) return [];
+  let spans = blockedClassSpansCache.get(markupCtx);
+  if (!spans) {
+    const openTagSpans = (markupCtx.openTags || [])
+      .filter((t) => t && t.end > t.start)
+      .map((t) => [t.start, t.end]);
+    spans = mergeSortedSpans([...getBlockedSpans(markupCtx), ...openTagSpans]);
+    blockedClassSpansCache.set(markupCtx, spans);
+  }
+  return spans;
+}
+
+function skipClassGenericAt(src, ltIdx, genericCache = null) {
+  if (genericCache && genericCache.has(ltIdx)) return genericCache.get(ltIdx);
+  const n = src.length;
+  const angleStack = [ltIdx];
+  let brace = 0;
+  let paren = 0;
+  let bracket = 0;
+  for (let k = ltIdx + 1; k < n; k++) {
+    const ch = src[k];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const qt = ch;
+      k++;
+      while (k < n && src[k] !== qt) {
+        if (src[k] === "\\" && k + 1 < n) k += quotedEscLen(src, k, n);
+        else k++;
+      }
+      continue;
+    }
+    if (ch === "=" && src[k + 1] === ">") {
+      k++;
+      continue;
+    }
+    if (brace === 0 && paren === 0 && bracket === 0) {
+      if (ch === "<") {
+        angleStack.push(k);
+        continue;
+      }
+      if (ch === ">") {
+        const openLt = angleStack.pop();
+        if (genericCache && openLt !== undefined) genericCache.set(openLt, k + 1);
+        if (angleStack.length === 0) return k + 1;
+        continue;
+      }
+      if (ch === ";") {
+        if (genericCache) for (const openLt of angleStack) genericCache.set(openLt, -1);
+        return -1;
+      }
+    }
+    if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+  }
+  if (genericCache) for (const openLt of angleStack) genericCache.set(openLt, -1);
+  return -1;
+}
+
+function findClassHeaderBodyBrace(src, afterNameIdx, genericCache = null) {
+  const n = src.length;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let k = afterNameIdx; k < n; k++) {
+    const ch = src[k];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const qt = ch;
+      k++;
+      while (k < n && src[k] !== qt) {
+        if (src[k] === "\\" && k + 1 < n) k += quotedEscLen(src, k, n);
+        else k++;
+      }
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === "<") {
+        const afterGt = skipClassGenericAt(src, k, genericCache);
+        if (afterGt === -1) return { braceIdx: -1, eofAtTop: false };
+        k = afterGt - 1;
+        continue;
+      }
+      if (ch === "{") return { braceIdx: k, eofAtTop: false };
+      if (ch === ";") return { braceIdx: -1, eofAtTop: false };
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+  }
+  return { braceIdx: -1, eofAtTop: paren === 0 && bracket === 0 && brace === 0 };
+}
+
+function skipClassLeadingGeneric(src, hdrStart, braceIdx, genericCache = null) {
+  let p = hdrStart;
+  while (p < braceIdx && /\s/.test(src[p])) p++;
+  if (src[p] === "<") {
+    const afterGen = skipClassGenericAt(src, p, genericCache);
+    if (afterGen !== -1 && afterGen <= braceIdx) return afterGen;
+  }
+  return p;
+}
+
+/** Pre-index `class <Name> ... {` declarations once per file so rendersAsComponent runs in O(1) per symbol. */
+function buildClassComponentIndex(cleanComments, markupCtx = null) {
+  const map = new Map();
+  if (!cleanComments || !cleanComments.includes("class")) return map;
+  const blockedSpans = getBlockedClassSpans(markupCtx);
+  const genericCache = new Map();
+  CLASS_COMPONENT_EXTENDS_G_RE.lastIndex = 0;
+  let extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
+  for (const m of cleanComments.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g)) {
+    if (blockedSpans.length && hasSortedSpanAt(blockedSpans, m.index)) continue;
+    const name = m[1];
+    if (name === "extends") continue;
+    const hdrStart = m.index + m[0].length;
+    const { braceIdx, eofAtTop } = findClassHeaderBodyBrace(cleanComments, hdrStart, genericCache);
+    if (braceIdx === -1) {
+      if (eofAtTop) break;
+      continue;
+    }
+    const extStart = skipClassLeadingGeneric(cleanComments, hdrStart, braceIdx, genericCache);
+    while (extMatch && extMatch.index < extStart) {
+      extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
+    }
+    const isComp = Boolean(extMatch && extMatch.index < braceIdx);
+    if (!map.has(name)) map.set(name, isComp);
+  }
+  return map;
+}
+
 /** Extract exported component symbols from a component module or SFC. */
 // dsaf/story-coverage-gap counts symbols that render: not a React context, and not a class unless it extends a
 // component class (React.Component, LitElement, HTMLElement).
-function rendersAsComponent(name, cleanComments) {
+function rendersAsComponent(name, cleanComments, classIndex = null) {
   if (/Context$/.test(name)) return false;
-  const cls = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b([^{]*)\\{`).exec(cleanComments);
-  if (cls && !/\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/.test(cls[1])) return false;
+  if (classIndex) {
+    const isCompClass = classIndex.get(name);
+    return isCompClass === undefined ? true : isCompClass;
+  }
+  const genericCache = new Map();
+  const re = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b`, "g");
+  for (const m of cleanComments.matchAll(re)) {
+    const hdrStart = m.index + m[0].length;
+    const { braceIdx } = findClassHeaderBodyBrace(cleanComments, hdrStart, genericCache);
+    if (braceIdx === -1) continue;
+    const extStart = skipClassLeadingGeneric(cleanComments, hdrStart, braceIdx, genericCache);
+    return CLASS_COMPONENT_EXTENDS_RE.test(cleanComments.slice(extStart, braceIdx));
+  }
   return true;
 }
 
 function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCtx) {
-  const ext = extname(relPath).toLowerCase();
-  if (ext === ".vue" || ext === ".svelte") {
-    const name = componentNameFromFile(relPath);
-    return name ? [{ name, relPath, isBarrelOnly: false }] : [];
-  }
-
-  const isBlocked = (idx) =>
-    markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
+  const blockedSpans = getBlockedSpans(markupCtx);
+  const isBlocked = (idx) => hasSortedSpanAt(blockedSpans, idx);
 
   const names = new Set();
   const reExports = [];
@@ -752,10 +1069,17 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
   for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*)\s*(?:<|\()/g)) {
     if (!isBlocked(m.index)) names.add(m[1]);
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*([^\n;]+)/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)/g)) {
     if (isBlocked(m.index)) continue;
+    const eqIdx = findTsAnnotationInitializerEquals(cleanComments, m.index + m[0].length);
+    if (eqIdx === -1) continue;
+    let rhsStart = eqIdx + 1;
+    while (rhsStart < cleanComments.length && /\s/.test(cleanComments[rhsStart])) rhsStart++;
+    let rhsEnd = rhsStart;
+    while (rhsEnd < cleanComments.length && cleanComments[rhsEnd] !== "\n" && cleanComments[rhsEnd] !== ";") rhsEnd++;
+    const rhs = cleanComments.slice(rhsStart, rhsEnd).trim();
+    if (!rhs) continue;
     const id = m[1];
-    const rhs = m[2].trim();
     if (/^[A-Z0-9_]+$/.test(id)) continue;
     if (/^(?:cva|tv|createContext|keyframes|styled\s*\.\s*create|stylex\.create)\b/.test(rhs)) continue;
     names.add(id);
@@ -810,9 +1134,12 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
       const orig = asM ? asM[1] : clean;
       const exp = asM ? asM[2] : clean;
       if (exp === "default") {
-        const defName = orig !== "default" && /^[A-Z]/.test(orig) ? orig : componentNameFromFile(relPath);
-        if (defName && !fromSpec) names.add(defName);
-        else if (defName && fromSpec) reExports.push({ exported: defName, imported: orig, fromSpec });
+        if (fromSpec) {
+          reExports.push({ exported: "default", imported: orig, fromSpec });
+        } else {
+          const defName = orig !== "default" && /^[A-Z]/.test(orig) ? orig : componentNameFromFile(relPath);
+          if (defName) names.add(defName);
+        }
         continue;
       }
       if (!/^[A-Z][A-Za-z0-9_$]*$/.test(exp) || /^[A-Z0-9_]+$/.test(exp)) continue;
@@ -837,69 +1164,87 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
 function extractStringLiteralsFromExpr(expr) {
   const s = String(expr || "");
   const out = [];
-  let i = 0;
-  let lastSig = "";
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch === "/" && s[i + 1] === "/") {
-      const nl = s.indexOf("\n", i + 2);
-      i = nl === -1 ? s.length : nl + 1;
-      continue;
-    }
-    if (ch === "/" && s[i + 1] === "*") {
-      const ce = s.indexOf("*/", i + 2);
-      i = ce === -1 ? s.length : ce + 2;
-      continue;
-    }
-    const reEnd = skipJsRegexInExpr(s, i, lastSig, 0);
-    if (reEnd !== -1 && reEnd <= s.length) {
-      i = reEnd;
-      lastSig = "/";
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      let j = i + 1;
-      let buf = "";
-      while (j < s.length && s[j] !== ch && s[j] !== "\n") {
-        if (s[j] === "\\" && j + 1 < s.length) {
-          buf += s[j + 1];
-          j += quotedEscLen(s, j, s.length);
+  if (!s) return out;
+  // Iterative frame stack over (start, end, mode) indices into `s` avoids call-stack overflow and substring copies.
+  const stack = [{ mode: "expr", start: 0, end: s.length, i: 0, lastSig: "" }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.mode === "expr") {
+      const { start, end } = frame;
+      let pushed = false;
+      while (frame.i < end) {
+        const i = frame.i;
+        const ch = s[i];
+        if (ch === "/" && i + 1 < end && s[i + 1] === "/") {
+          const nl = s.indexOf("\n", i + 2);
+          frame.i = nl === -1 || nl >= end ? end : nl + 1;
           continue;
         }
-        buf += s[j++];
-      }
-      out.push(buf);
-      i = j + 1;
-      lastSig = ch;
-      continue;
-    }
-    if (ch === "`") {
-      let j = i + 1;
-      let buf = "";
-      while (j < s.length && s[j] !== "`") {
-        if (s[j] === "\\" && j + 1 < s.length) {
-          buf += s[j + 1];
-          j += quotedEscLen(s, j, s.length);
+        if (ch === "/" && i + 1 < end && s[i + 1] === "*") {
+          const ce = s.indexOf("*/", i + 2);
+          frame.i = ce === -1 || ce + 2 > end ? end : ce + 2;
           continue;
         }
-        if (s[j] === "$" && s[j + 1] === "{") {
+        const reEnd = skipJsRegexInExpr(s, i, frame.lastSig, start);
+        if (reEnd !== -1 && reEnd <= end) {
+          frame.i = reEnd;
+          frame.lastSig = "/";
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          let j = i + 1;
+          let buf = "";
+          while (j < end && s[j] !== ch && s[j] !== "\n") {
+            if (s[j] === "\\" && j + 1 < end) {
+              buf += s[j + 1];
+              j += quotedEscLen(s, j, end);
+              continue;
+            }
+            buf += s[j++];
+          }
           out.push(buf);
-          buf = "";
-          const endB = findBalancedDelimEndSimple(s, j + 1, "{", "}", true);
-          if (endB === -1) break;
-          out.push(...extractStringLiteralsFromExpr(s.slice(j + 2, endB)));
-          j = endB + 1;
+          frame.i = j + 1;
+          frame.lastSig = ch;
           continue;
         }
-        buf += s[j++];
+        if (ch === "`") {
+          stack.push({ mode: "tpl", start: i + 1, end, i: i + 1, buf: "" });
+          pushed = true;
+          break;
+        }
+        if (!/\s/.test(ch)) frame.lastSig = ch;
+        frame.i++;
       }
-      out.push(buf);
-      i = j + 1;
-      lastSig = "`";
-      continue;
+      if (!pushed) stack.pop();
+    } else {
+      const { end } = frame;
+      let j = frame.i;
+      let paused = false;
+      while (j < end && s[j] !== "`") {
+        if (s[j] === "\\" && j + 1 < end) {
+          frame.buf += s[j + 1];
+          j += quotedEscLen(s, j, end);
+          continue;
+        }
+        if (s[j] === "$" && j + 1 < end && s[j + 1] === "{") {
+          out.push(frame.buf);
+          frame.buf = "";
+          const endB = findBalancedDelimEndSimple(s, j + 1, "{", "}", true);
+          if (endB === -1 || endB >= end) break;
+          frame.i = endB + 1;
+          stack.push({ mode: "expr", start: j + 2, end: endB, i: j + 2, lastSig: "" });
+          paused = true;
+          break;
+        }
+        frame.buf += s[j++];
+      }
+      if (paused) continue;
+      out.push(frame.buf);
+      stack.pop();
+      const parent = stack[stack.length - 1];
+      parent.i = j + 1;
+      parent.lastSig = "`";
     }
-    if (!/\s/.test(ch)) lastSig = ch;
-    i++;
   }
   return out;
 }
@@ -1003,22 +1348,67 @@ function extractTagAttributes(src, tagObj, allowJsx, isSvelte) {
 
 function isColorUtilityCore(core) {
   const c = String(core || "");
-  const m = /^(bg|text|border)(?:-[^\s/]+)?(?:\/[^\s]+)?$/i.exec(c);
+  const m = /^(bg|text|border)-((?:\[[^\]]*\]|[^\s/[\]])+)(?:\/(\[[^\]]*\]|[^\s]+))?$/i.exec(c);
   if (!m) return false;
   const fam = m[1].toLowerCase();
   if (fam === "bg") return !TW_NON_COLOR_BG_RE.test(c) && /^bg-/i.test(c);
   if (fam === "text") {
     if (TW_NON_COLOR_TEXT_RE.test(c)) return false;
-    if (/^text-\[\s*-?\d+(?:\.\d+)?(?:px|rem|em|ch|vw|vh|%)\s*\]$/i.test(c)) return false;
+    if (/^text-\[\s*(?:length:\s*[^\]]+|-?\d+(?:\.\d+)?(?:px|rem|em|ch|vw|vh|%))\s*\]$/i.test(c)) return false;
     return /^text-/i.test(c);
   }
-  return !TW_NON_COLOR_BORDER_RE.test(c) && /^border-/i.test(c);
+  if (TW_NON_COLOR_BORDER_RE.test(c) || TW_BORDER_LENGTH_ARBITRARY_RE.test(c)) return false;
+  return /^border-/i.test(c);
+}
+
+function maskTwBracketSpaces(tok) {
+  const s = String(tok || "");
+  if (!/\s/.test(s)) return s;
+  let br = 0;
+  let par = 0;
+  let q = null;
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        out += ch + s[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === q) q = null;
+      out += /\s/.test(ch) ? "\u001f" : ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      out += ch;
+    } else if (ch === "[") {
+      br++;
+      out += ch;
+    } else if (ch === "]") {
+      br = Math.max(0, br - 1);
+      out += ch;
+    } else if (ch === "(") {
+      par++;
+      out += ch;
+    } else if (ch === ")") {
+      par = Math.max(0, par - 1);
+      out += ch;
+    } else if ((br > 0 || par > 0) && /\s/.test(ch)) {
+      out += "\u001f";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function isColorOrSpacingUtility(tok) {
-  const parts = splitTwTokenParts(tok);
+  const parts = splitTwTokenParts(maskTwBracketSpaces(tok));
   if (!parts.valid) return false;
-  return isColorUtilityCore(parts.core) || TW_SPACING_CORE_RE.test(parts.core);
+  const core = parts.core.replace(/\u001f/g, " ");
+  return isColorUtilityCore(core) || TW_SPACING_CORE_RE.test(core);
 }
 
 function findMatchingClassOverrideTokens(rawStrings) {
@@ -1073,9 +1463,14 @@ function isNonEmptyStyleValue(attr, ext) {
   if (!attr.hasValue) return false;
   const trimmed = String(attr.valueText || "").trim();
   if (!trimmed) return false;
-  if (attr.valueKind === "expr") {
+  const isDynamicBinding =
+    attr.valueKind === "expr" ||
+    (ext === ".vue" && (attr.rawName === ":style" || attr.rawName === "v-bind:style"));
+  if (isDynamicBinding) {
     const inner = trimmed.replace(/^\{|\}$/g, "").trim();
-    if (!inner || trimmed === "{}" || trimmed === "undefined" || trimmed === "null" || trimmed === "false") return false;
+    if (!inner || trimmed === "{}" || trimmed === "[]" || trimmed === "undefined" || trimmed === "null" || trimmed === "false") {
+      return false;
+    }
   }
   return true;
 }
@@ -1100,9 +1495,10 @@ function isTransparentWrapperTag(name) {
   return /^(?:Tooltip|TooltipTrigger|Tooltip\.Root|Tooltip\.Trigger)$/.test(name);
 }
 
-/** Mask of non-code spans: 1 = JS string, 2 = JSX open tag, 3 = JSX text. */
+/** Mask of non-code spans: 1 = JS string, 2 = JSX open tag, 3 = JSX text, plus precomputed closing delimiter indices. */
 function buildWrapperScanMask(src, markupCtx) {
-  const mask = new Uint8Array(src.length);
+  const n = src.length;
+  const mask = new Uint8Array(n);
   for (const [a, b] of markupCtx.jsStringSpans) mask.fill(1, a, b);
   for (const [a, b] of markupCtx.proseSpans) mask.fill(3, a, b);
   const tagAt = new Map();
@@ -1110,7 +1506,108 @@ function buildWrapperScanMask(src, markupCtx) {
     if (t.end > t.start) mask.fill(2, t.start, t.end);
     tagAt.set(t.start, t);
   }
-  return { src, mask, tagAt };
+
+  const matchClose = new Int32Array(n).fill(-1);
+  const parenStack = [];
+  const bracketStack = [];
+  const braceStack = [];
+  const tplBraceDepths = [];
+  let inTpl = false;
+  let lastSig = "";
+
+  for (let i = 0; i < n; i++) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      if (t && t.end > i) i = t.end - 1;
+      lastSig = ">";
+      continue;
+    }
+    if (m !== 0) {
+      lastSig = m === 1 ? '"' : ">";
+      continue;
+    }
+    const ch = src[i];
+    if (inTpl) {
+      if (ch === "\\" && i + 1 < n) {
+        i += quotedEscLen(src, i, n) - 1;
+        continue;
+      }
+      if (ch === "$" && i + 1 < n && src[i + 1] === "{") {
+        tplBraceDepths.push(braceStack.length);
+        braceStack.push(i + 1);
+        i++;
+        inTpl = false;
+        lastSig = "{";
+        continue;
+      }
+      if (ch === "`") {
+        inTpl = false;
+        lastSig = "`";
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl === -1 ? n - 1 : nl;
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && src[i + 1] === "*") {
+      const ce = src.indexOf("*/", i + 2);
+      i = ce === -1 ? n - 1 : ce + 1;
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(src, i, lastSig, 0);
+    if (reEnd !== -1 && reEnd <= n) {
+      i = reEnd - 1;
+      lastSig = "/";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < n && src[j] !== ch && src[j] !== "\n") {
+        if (src[j] === "\\" && j + 1 < n) j += quotedEscLen(src, j, n);
+        else j++;
+      }
+      i = j < n ? j : n - 1;
+      lastSig = ch;
+      continue;
+    }
+    if (ch === "`") {
+      inTpl = true;
+      lastSig = "`";
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push({ idx: i, isCtrl: isCtrlParenAt(src, i, 0, true) });
+      lastSig = "(";
+    } else if (ch === ")") {
+      const pEntry = parenStack.pop();
+      if (pEntry !== undefined) matchClose[pEntry.idx] = i;
+      lastSig = pEntry?.isCtrl ? "control)" : ")";
+    } else if (ch === "[") {
+      bracketStack.push(i);
+      lastSig = "[";
+    } else if (ch === "]") {
+      const open = bracketStack.pop();
+      if (open !== undefined) matchClose[open] = i;
+      lastSig = "]";
+    } else if (ch === "{") {
+      braceStack.push(i);
+      lastSig = "{";
+    } else if (ch === "}") {
+      const open = braceStack.pop();
+      if (open !== undefined) matchClose[open] = i;
+      if (tplBraceDepths.length > 0 && braceStack.length === tplBraceDepths[tplBraceDepths.length - 1]) {
+        tplBraceDepths.pop();
+        inTpl = true;
+      }
+      lastSig = "}";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && i > 0 && src[i - 1] === "=" ? "=>" : ch;
+    }
+  }
+  return { src, mask, tagAt, matchClose, genericCache: new Map() };
 }
 
 function wsSkip(ctx, p) {
@@ -1120,36 +1617,9 @@ function wsSkip(ctx, p) {
 
 /** Index of the delimiter closing the one at openIdx, counting only unmasked code. -1 when unbalanced. */
 function wrapperMatchDelim(ctx, openIdx, open, close) {
-  const { src, mask, tagAt } = ctx;
-  let depth = 0;
-  for (let i = openIdx; i < src.length; i++) {
-    if (mask[i] === 2) {
-      const t = tagAt.get(i);
-      if (t) i = t.end - 1;
-      continue;
-    }
-    if (mask[i]) continue;
-    const ch = src[i];
-    if (ch === open) depth++;
-    else if (ch === close) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-/** Skip a TS generic argument list starting at '<'. Returns the index after '>' or -1. */
-function wrapperSkipGeneric(src, p) {
-  let depth = 0;
-  for (let i = p; i < src.length && i < p + 400; i++) {
-    if (src[i] === "<") depth++;
-    else if (src[i] === ">" && src[i - 1] !== "=") {
-      depth--;
-      if (depth === 0) return i + 1;
-    } else if (src[i] === ";") return -1;
-  }
-  return -1;
+  if (openIdx < 0 || openIdx >= ctx.src.length || ctx.mask[openIdx] !== 0 || ctx.src[openIdx] !== open) return -1;
+  const closeIdx = ctx.matchClose[openIdx];
+  return closeIdx >= 0 && ctx.src[closeIdx] === close ? closeIdx : -1;
 }
 
 /** Extent and direct children of a JSX element whose open tag is `tag`. */
@@ -1277,25 +1747,49 @@ function wrapperParseBranches(ctx, p, depth = 0) {
 
 /** Positions of `return` statements that belong to the function body [start, end) itself, not to nested functions. */
 function wrapperTopLevelReturns(ctx, start, end) {
-  const { src, mask, tagAt } = ctx;
+  const { src, mask, tagAt, matchClose } = ctx;
   const out = [];
   const braceStack = [];
-  const parenStack = [];
+  let nonBlockCount = 0;
+  const parenWordStack = [];
+  let bracketDepth = 0;
+  const genericCache = ctx.genericCache || (ctx.genericCache = new Map());
   let prevSig = "{";
   let prevWord = "";
-  let lastParenOpen = -1;
-  const wordBefore = (idx) => {
-    let k = idx - 1;
-    while (k >= 0 && /\s/.test(src[k])) k--;
-    let j = k;
-    while (j >= 0 && /[\w$]/.test(src[j])) j--;
-    return src.slice(j + 1, k + 1);
+  let lastParenWord = "";
+  let lastParenIsFn = false;
+  let sawFnKeyword = false;
+  let inReturnType = false;
+  let justSkippedReturnTypeBrace = false;
+  const isBlockKind = (k) => k === "block" || k === "switch";
+  const topSwitch = () => {
+    const top = braceStack.length ? braceStack[braceStack.length - 1] : null;
+    return top && typeof top === "object" && top.kind === "switch" ? top : null;
   };
   const classifyBrace = () => {
+    if (inReturnType) {
+      const continuesType =
+        prevSig === ":" ||
+        prevSig === "|" ||
+        prevSig === "&" ||
+        prevSig === "=>" ||
+        prevSig === "?" ||
+        prevSig === "=" ||
+        prevSig === "," ||
+        prevSig === "<" ||
+        prevSig === "(" ||
+        prevSig === "[" ||
+        (prevSig === "word" && (prevWord === "is" || prevWord === "extends" || prevWord === "infer"));
+      return continuesType ? "obj" : "fn";
+    }
     if (prevSig === "=>") return "fn";
-    if (prevSig === ")") return WRAPPER_CONTROL_WORDS.has(wordBefore(lastParenOpen)) ? "block" : "fn";
+    if (prevSig === "}" && justSkippedReturnTypeBrace) return "fn";
+    if (prevSig === ")") {
+      if (!WRAPPER_CONTROL_WORDS.has(lastParenWord)) return "fn";
+      return lastParenWord === "switch" ? "switch" : "block";
+    }
     if (prevSig === "word" && WRAPPER_BLOCK_WORDS.has(prevWord)) return "block";
-    if (prevSig === "{" || prevSig === "}" || prevSig === ";") return "block";
+    if (prevSig === "{" || prevSig === "}" || prevSig === ";" || prevSig === "case:") return "block";
     return "obj";
   };
   let i = start;
@@ -1305,10 +1799,12 @@ function wrapperTopLevelReturns(ctx, start, end) {
       const t = tagAt.get(i);
       i = t ? t.end : i + 1;
       prevSig = ">";
+      justSkippedReturnTypeBrace = false;
       continue;
     }
     if (m) {
       prevSig = m === 1 ? '"' : "text";
+      justSkippedReturnTypeBrace = false;
       i++;
       continue;
     }
@@ -1317,41 +1813,250 @@ function wrapperTopLevelReturns(ctx, start, end) {
       i++;
       continue;
     }
+    const reLastSig =
+      prevSig === "word"
+        ? prevWord.slice(-1)
+        : prevSig === ")" && WRAPPER_CONTROL_WORDS.has(lastParenWord)
+        ? "control)"
+        : prevSig === "case:"
+        ? ":"
+        : prevSig;
+    const reEnd = ch === "/" ? skipJsRegexInExpr(src, i, reLastSig, start) : -1;
+    if (reEnd !== -1 && reEnd <= end) {
+      prevSig = "/";
+      justSkippedReturnTypeBrace = false;
+      i = reEnd;
+      continue;
+    }
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i + 1;
       while (j < end && /[\w$]/.test(src[j])) j++;
       const w = src.slice(i, j);
-      if (w === "return" && src[i - 1] !== "." && braceStack.every((k) => k === "block")) out.push(i);
+      if (w === "return" && src[i - 1] !== "." && nonBlockCount === 0) out.push(i);
+      if (w === "function" && src[i - 1] !== ".") sawFnKeyword = true;
+      const sw = topSwitch();
+      if (
+        sw &&
+        src[i - 1] !== "." &&
+        parenWordStack.length === sw.parenBase &&
+        bracketDepth === sw.bracketBase &&
+        (w === "case" || w === "default")
+      ) {
+        sw.pendingCase = true;
+        sw.caseTernary = 0;
+      }
       prevSig = "word";
       prevWord = w;
+      justSkippedReturnTypeBrace = false;
       i = j;
       continue;
     }
     if (ch === "=" && src[i + 1] === ">") {
       prevSig = "=>";
+      sawFnKeyword = false;
+      justSkippedReturnTypeBrace = false;
       i += 2;
       continue;
     }
-    if (ch === "(") parenStack.push(i);
-    else if (ch === ")") lastParenOpen = parenStack.length ? parenStack.pop() : -1;
-    else if (ch === "{") braceStack.push(classifyBrace());
-    else if (ch === "}") braceStack.pop();
+    if (ch === "?" && src[i + 1] !== "." && src[i + 1] !== "?" && src[i - 1] !== "?") {
+      const sw = topSwitch();
+      if (sw && sw.pendingCase && parenWordStack.length === sw.parenBase && bracketDepth === sw.bracketBase) {
+        sw.caseTernary++;
+      }
+      justSkippedReturnTypeBrace = false;
+      prevSig = ch;
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      justSkippedReturnTypeBrace = false;
+      const sw = topSwitch();
+      if (sw && sw.pendingCase && parenWordStack.length === sw.parenBase && bracketDepth === sw.bracketBase) {
+        if (sw.caseTernary > 0) {
+          sw.caseTernary--;
+          prevSig = ":";
+        } else {
+          sw.pendingCase = false;
+          prevSig = "case:";
+        }
+        i++;
+        continue;
+      }
+      if (prevSig === ")" && lastParenIsFn) {
+        inReturnType = true;
+      }
+      prevSig = ":";
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      parenWordStack.push({ word: prevSig === "word" ? prevWord : "", isFn: sawFnKeyword });
+      sawFnKeyword = false;
+    } else if (ch === ")") {
+      const pEntry = parenWordStack.length ? parenWordStack.pop() : null;
+      lastParenWord = pEntry ? pEntry.word : "";
+      lastParenIsFn = Boolean(pEntry && pEntry.isFn);
+      sawFnKeyword = false;
+    } else if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (ch === "{") {
+      const kind = classifyBrace();
+      const skipAsReturnTypeBrace = kind === "obj" && inReturnType;
+      if (!isBlockKind(kind)) {
+        const closeBrace = matchClose[i];
+        if (closeBrace !== -1 && closeBrace < end) {
+          prevSig = "}";
+          if (kind === "fn") {
+            inReturnType = false;
+            justSkippedReturnTypeBrace = false;
+          } else {
+            justSkippedReturnTypeBrace = skipAsReturnTypeBrace;
+          }
+          i = closeBrace + 1;
+          continue;
+        }
+      }
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
+      if (kind === "switch") {
+        braceStack.push({
+          kind: "switch",
+          parenBase: parenWordStack.length,
+          bracketBase: bracketDepth,
+          pendingCase: false,
+          caseTernary: 0,
+        });
+      } else {
+        braceStack.push(kind);
+      }
+      if (!isBlockKind(kind)) nonBlockCount++;
+    } else if (ch === "}") {
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
+      if (braceStack.length) {
+        const popped = braceStack.pop();
+        const poppedKind = typeof popped === "object" ? popped.kind : popped;
+        if (!isBlockKind(poppedKind)) nonBlockCount--;
+      }
+    } else if (ch === ";") {
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
+    } else if (ch === "<" && sawFnKeyword) {
+      const afterGen = skipClassGenericAt(src, i, genericCache);
+      if (afterGen !== -1 && afterGen <= end) {
+        prevSig = ">";
+        justSkippedReturnTypeBrace = false;
+        i = afterGen;
+        continue;
+      }
+      sawFnKeyword = false;
+      justSkippedReturnTypeBrace = false;
+    } else {
+      justSkippedReturnTypeBrace = false;
+    }
     prevSig = ch;
     i++;
   }
   return out;
 }
 
+function wrapperSkipReturnTypeAnnotation(ctx, colonIdx, kind) {
+  const { src, mask, tagAt } = ctx;
+  const n = src.length;
+  const maxEnd = Math.min(n, colonIdx + 2000);
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let angle = 0;
+  let lastSig = ":";
+  let lastWord = "";
+  let i = colonIdx + 1;
+  while (i < maxEnd) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      i = t ? t.end : i + 1;
+      lastSig = ">";
+      continue;
+    }
+    if (m) {
+      lastSig = m === 1 ? '"' : "text";
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      if (kind === "arrow" && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+        return i;
+      }
+      lastSig = "=>";
+      i += 2;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < maxEnd && /[\w$]/.test(src[j])) j++;
+      lastWord = src.slice(i, j);
+      lastSig = "word";
+      i = j;
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+      if (ch === ";") return -1;
+      if (kind === "function" && ch === "{") {
+        const continuesType =
+          lastSig === ":" ||
+          lastSig === "|" ||
+          lastSig === "&" ||
+          lastSig === "=>" ||
+          lastSig === "?" ||
+          lastSig === "=" ||
+          (lastSig === "word" && (lastWord === "is" || lastWord === "extends" || lastWord === "infer"));
+        if (!continuesType) return i;
+      }
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") {
+      if (paren === 0) return -1;
+      paren--;
+    } else if (ch === "[") bracket++;
+    else if (ch === "]") {
+      if (bracket === 0) return -1;
+      bracket--;
+    } else if (ch === "{") brace++;
+    else if (ch === "}") {
+      if (brace === 0) return -1;
+      brace--;
+    } else if (ch === "<") angle++;
+    else if (ch === ">") {
+      if (angle > 0) angle--;
+    }
+    lastSig = ch;
+    i++;
+  }
+  return -1;
+}
+
 /** Parse a function expression (optionally inside memo()/forwardRef()) at p into its body. */
 function wrapperParseFunctionExpr(ctx, p) {
   const { src } = ctx;
+  const genericCache = ctx.genericCache || (ctx.genericCache = new Map());
   let q = wsSkip(ctx, p);
   for (let hops = 0; hops < 3; hops++) {
     const hm = /^(?:React\s*\.\s*)?(?:memo|forwardRef)\b\s*/.exec(src.slice(q, q + 40));
     if (!hm) break;
     q += hm[0].length;
     if (src[q] === "<") {
-      const g = wrapperSkipGeneric(src, q);
+      const g = skipClassGenericAt(src, q, genericCache);
       if (g === -1) return null;
       q = wsSkip(ctx, g);
     }
@@ -1372,21 +2077,24 @@ function wrapperParseFunctionExpr(ctx, p) {
   if (fnM) {
     q += fnM[0].length;
     if (src[q] === "<") {
-      const g = wrapperSkipGeneric(src, q);
+      const g = skipClassGenericAt(src, q, genericCache);
       if (g === -1) return null;
       q = wsSkip(ctx, g);
     }
     if (src[q] !== "(") return null;
     const close = wrapperMatchDelim(ctx, q, "(", ")");
     if (close === -1) return null;
-    let b = close + 1;
-    while (b < src.length && b < close + 300 && (src[b] !== "{" || ctx.mask[b])) b++;
+    let b = wsSkip(ctx, close + 1);
+    if (src[b] === ":") {
+      b = wrapperSkipReturnTypeAnnotation(ctx, b, "function");
+      if (b === -1) return null;
+    }
     if (src[b] !== "{") return null;
     const bodyClose = wrapperMatchDelim(ctx, b, "{", "}");
     return bodyClose === -1 ? null : { kind: "block", bodyStart: b + 1, bodyEnd: bodyClose };
   }
   if (src[q] === "<") {
-    const g = wrapperSkipGeneric(src, q);
+    const g = skipClassGenericAt(src, q, genericCache);
     if (g === -1) return null;
     q = wsSkip(ctx, g);
   }
@@ -1396,9 +2104,8 @@ function wrapperParseFunctionExpr(ctx, p) {
     if (close === -1) return null;
     afterParams = wsSkip(ctx, close + 1);
     if (src[afterParams] === ":") {
-      const arrow = src.indexOf("=>", afterParams);
-      if (arrow === -1 || arrow > afterParams + 300) return null;
-      afterParams = arrow;
+      afterParams = wrapperSkipReturnTypeAnnotation(ctx, afterParams, "arrow");
+      if (afterParams === -1) return null;
     }
   } else {
     const idM = /^[A-Za-z_$][\w$]*\s*/.exec(src.slice(q, q + 80));
@@ -1436,10 +2143,12 @@ function wrapperFindDefinitions(ctx, relPath) {
     addDef("default", fileStem, off, wrapperParseFunctionExpr(ctx, off));
     exports.set("default", "default");
   }
-  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+)?(?:const|let|var)[ \t]+([A-Z][\w$]*)[ \t]*(?::[^=\n;]+)?=(?![=>])/g)) {
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+)?(?:const|let|var)[ \t]+([A-Z][\w$]*)/g)) {
     const off = at(m, /(?:const|let|var)/);
     if (mask[off]) continue;
-    const body = wrapperParseFunctionExpr(ctx, m.index + m[0].length);
+    const eqIdx = findTsAnnotationInitializerEquals(src, m.index + m[0].length);
+    if (eqIdx === -1) continue;
+    const body = wrapperParseFunctionExpr(ctx, eqIdx + 1);
     if (!body) continue;
     addDef(m[2], m[2], off, body);
     if (m[1]) exports.set(m[2], m[2]);
@@ -1457,7 +2166,7 @@ function wrapperFindDefinitions(ctx, relPath) {
     if (mask[off] || exports.has("default")) continue;
     exports.set("default", m[1]);
   }
-  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]*\{([^}]*)\}(?![ \t]*from\b)/g)) {
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]*\{([^}{]*)\}(?![ \t]*from\b)/g)) {
     const off = at(m, /export/);
     if (mask[off]) continue;
     for (const item of m[1].split(",")) {
@@ -1630,6 +2339,7 @@ function createWrapperCollector({ scanRoot: scanRootIn, existingRelSet, readText
     }
     for (const re of info.reExports) {
       if (re.exported !== exportName && re.exported !== "*") continue;
+      if (re.exported === "*" && exportName === "default") continue;
       const target = resolveImportToRelPath(info.abs, re.fromSpec, scanRoot, existingRelSet);
       if (!target) continue;
       const hit = resolveExport(target, re.exported === "*" ? exportName : re.imported, hops + 1);
@@ -1755,6 +2465,19 @@ function createWrapperCollector({ scanRoot: scanRootIn, existingRelSet, readText
  */
 export function scanAdoption(targetPath, opts = {}) {
   const { absRoot, scanRoot, normScope, isSingleFile } = resolveScopedTarget(targetPath, opts.scope);
+  if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
+    throw new Error("Option 'gateVendored' must be a boolean when provided.");
+  }
+  if (
+    opts.config?.locked?.includes("gateVendored") &&
+    opts.gateVendored !== undefined &&
+    opts.gateVendored !== null &&
+    Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)
+  ) {
+    throw new Error(
+      `gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`
+    );
+  }
   const readTextFn = typeof opts.readText === "function" ? opts.readText : null;
   const effectiveMaxFileBytes =
     typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
@@ -1762,7 +2485,8 @@ export function scanAdoption(targetPath, opts = {}) {
       : typeof opts.config?.maxFileSize === "number" && Number.isFinite(opts.config.maxFileSize) && opts.config.maxFileSize >= 0
       ? opts.config.maxFileSize
       : 1_000_000;
-  const scopedOpts = { ...opts, configBaseDir: opts.configBaseDir || absRoot, boundaryDir: absRoot };
+  const baseDir = isSingleFile ? dirname(absRoot) : absRoot;
+  const scopedOpts = { ...opts, configBaseDir: opts.configBaseDir || baseDir, boundaryDir: opts.boundaryDir || baseDir };
   const rules = loadRulesHierarchy(scanRoot, scopedOpts);
   const allFiles = collectWorkspaceFiles(scanRoot, isSingleFile, scopedOpts);
   const existingRelSet = new Set(allFiles.map((f) => f.rel));
@@ -1906,8 +2630,9 @@ export function scanAdoption(targetPath, opts = {}) {
       barrelReExportMap.set(f.rel, expInfo.reExports);
     }
     if (!expInfo.isBarrelOnly && isModeSComponentCandidate(f.rel) && storyCoverageApplicable) {
+      const classIndex = buildClassComponentIndex(cleanComments, markupCtx);
       for (const compName of expInfo.names) {
-        if (!rendersAsComponent(compName, cleanComments)) continue;
+        if (!rendersAsComponent(compName, cleanComments, classIndex)) continue;
         exportedComponentMap.set(`${f.rel}::${compName}`, { name: compName, file: f.rel, storyFiles: new Set() });
       }
     }
@@ -1934,6 +2659,7 @@ export function scanAdoption(targetPath, opts = {}) {
         }
         const subMap = resolveBarrelForComp(targetRel, visited);
         for (const [k, set] of subMap.entries()) {
+          if (k === "default") continue;
           if (!map.has(k)) map.set(k, new Set());
           for (const ck of set) map.get(k).add(ck);
         }
@@ -2000,6 +2726,17 @@ export function scanAdoption(targetPath, opts = {}) {
             for (const [key, comp] of exportedComponentMap.entries()) {
               if (comp.file === resolvedRel) comp.storyFiles.add(sf.rel);
             }
+            const barrelMap = barrelExportTargets.get(resolvedRel);
+            if (barrelMap) {
+              if (imp.defaultName && barrelMap.has("default")) {
+                for (const ck of barrelMap.get("default")) exportedComponentMap.get(ck)?.storyFiles.add(sf.rel);
+              }
+              if (imp.namespaceName) {
+                for (const set of barrelMap.values()) {
+                  for (const ck of set) exportedComponentMap.get(ck)?.storyFiles.add(sf.rel);
+                }
+              }
+            }
           }
         } else {
           // Package-level import in story (e.g. import { Button } from "@acme/ui")
@@ -2059,7 +2796,7 @@ export function scanAdoption(targetPath, opts = {}) {
         if (!meta || !meta.hasAppDep) return true;
       }
     }
-    const resolvedRel = resolveImportToRelPath(fromAbs, s, absRoot, repoExistingRelSet);
+    const resolvedRel = resolveImportToRelPath(fromAbs, s, baseDir, repoExistingRelSet);
     if (resolvedRel) {
       if (isUnderDsDirectory(resolvedRel)) return true;
       if (dsComponentFilesSet.has(resolvedRel)) return true;
@@ -2267,8 +3004,10 @@ export function scanAdoption(targetPath, opts = {}) {
             tagClassOverrideTokens.push(norm.svelteClassToken);
           }
         } else if (norm.isClassAttr && attr.hasValue) {
-          const strCandidates =
-            attr.valueKind === "expr" ? extractStringLiteralsFromExpr(attr.valueText) : [attr.valueText];
+          const isClassExpr =
+            attr.valueKind === "expr" ||
+            (ext === ".vue" && (attr.rawName === ":class" || attr.rawName === "v-bind:class"));
+          const strCandidates = isClassExpr ? extractStringLiteralsFromExpr(attr.valueText) : [attr.valueText];
           tagClassOverrideTokens.push(...findMatchingClassOverrideTokens(strCandidates));
         }
 
@@ -2508,21 +3247,54 @@ export function scanAdoption(targetPath, opts = {}) {
     precollectedFiles: opts.precollectedFiles,
     readText: readTextFn,
     config: opts.config,
-    configBaseDir: opts.configBaseDir || absRoot,
+    configBaseDir: opts.configBaseDir || baseDir,
     maxFileBytes: effectiveMaxFileBytes,
   });
   if (engineeringDiscipline.findings.length > 0) {
     allActiveFindings.push(...engineeringDiscipline.findings);
   }
 
+  let vendored = new Map();
+  let vendoredMoved = 0;
   if (shouldApplyPolicy) {
+    if (opts.config !== undefined) syncCustomRules(opts.config);
     let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
     let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
     if (opts.config) {
       gated = applyConfigRules(gated, opts.config);
       gatedWaived = applyConfigRules(gatedWaived, opts.config);
     }
-    // Story and example files: Reflex findings one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    const gateVendored =
+      opts.gateVendored !== undefined && opts.gateVendored !== null
+        ? Boolean(opts.gateVendored)
+        : opts.config?.gateVendored === true;
+    if (!gateVendored) {
+      const vendoredCandidateRoot = isSingleFile ? dirname(scanRoot) : scanRoot;
+      const vendoredCandidates = allFiles.map((f) => ({ rel: f.rel, full: canonParent(f.abs) }));
+      const seenCandRel = new Set(vendoredCandidates.map((c) => c.rel));
+      const candRootReal = canonSimple(vendoredCandidateRoot);
+      for (const f of gated) {
+        const rel = typeof f?.file === "string" ? f.file : "";
+        if (!rel || rel === "." || rel === normScope || seenCandRel.has(rel)) continue;
+        const full = resolve(vendoredCandidateRoot, rel);
+        const fullReal = safeReal(full);
+        if (!fullReal || !isWithinDir(candRootReal, fullReal)) continue;
+        seenCandRel.add(rel);
+        vendoredCandidates.push({ rel, full: canonParent(full) });
+      }
+      const vendoredConfig = opts.config?.path ? { ...opts.config, path: canonParent(opts.config.path) } : opts.config || null;
+      vendored = detectVendoredFiles(vendoredCandidates, {
+        config: vendoredConfig,
+        configBaseDir: canonClosest(opts.configBaseDir || baseDir),
+        changedLines: opts.vendoredChangedLines || null,
+      });
+      if (vendored.size > 0 && !opts.vendoredDetectOnly) {
+        ({ findings: gated, moved: vendoredMoved } = applyVendoredDemotion(gated, vendored, { config: opts.config || null }));
+        const waivedVendoredClone = new Map([...vendored.entries()].map(([k, v]) => [k, { ...v }]));
+        gatedWaived = applyVendoredDemotion(gatedWaived, waivedVendoredClone, { config: opts.config || null }).findings;
+      }
+    }
+    // Story and example files: Reflex findings one level lower, after the profile, config and vendored levels (ci-report.mjs applyFileKindDemotion).
     gated = applyFileKindDemotion(gated, { config: opts.config || null }).findings;
     gatedWaived = applyFileKindDemotion(gatedWaived, { config: opts.config || null }).findings;
     if (opts.waivers) {
@@ -2533,6 +3305,7 @@ export function scanAdoption(targetPath, opts = {}) {
         ruleSet: effRuleSet,
         config: opts.config,
         reportRoot: waiverReportBase,
+        readText: (abs) => readTextWithCache(abs, opts.readText, 10_000_000),
         absPath: (f) => {
           const ff = String(f?.file || "");
           if (!ff) return isSingleFile ? scanRoot : waiverReportBase;
@@ -2542,7 +3315,18 @@ export function scanAdoption(targetPath, opts = {}) {
         },
       });
       gated = cw.active;
-      if (cw.waived.length > 0) gatedWaived.push(...cw.waived);
+      if (cw.waived.length > 0) {
+        gatedWaived.push(...cw.waived);
+        if (vendored && vendored.size > 0) {
+          for (const wf of cw.waived) {
+            if (typeof wf?.demotedBy === "string" && wf.demotedBy.startsWith("vendored:")) {
+              vendoredMoved = Math.max(0, vendoredMoved - 1);
+              const vEntry = typeof wf.file === "string" ? vendored.get(wf.file) : undefined;
+              if (vEntry && vEntry.findings > 0) vEntry.findings--;
+            }
+          }
+        }
+      }
     }
     allActiveFindings.length = 0;
     allActiveFindings.push(...gated);
@@ -2600,6 +3384,7 @@ export function scanAdoption(targetPath, opts = {}) {
       storyFiles: storyFiles.length,
       protectedSkipped: protectedSkipped.length,
       testSkipped: testSkippedCount,
+      ...(opts.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
     },
     componentAdoptionPct,
     dsInstances,
@@ -2638,7 +3423,7 @@ export function scanAdoption(targetPath, opts = {}) {
     protectedFilesSkipped: protectedSkipped,
     engineeringDiscipline,
     rulesConfig: {
-      filesLoaded: rules.filesLoaded.map((p) => toPosix(relative(absRoot, p) || basename(p))),
+      filesLoaded: rules.filesLoaded.map((p) => toPosix(relative(baseDir, p) || basename(p))),
       componentSources: rules.componentSources,
       deprecatedProps: deprecatedRulesObj,
       protectedFilesCount: rules.protectedContexts.reduce((n, c) => n + c.patterns.length, 0),
@@ -2708,14 +3493,21 @@ export function validateRegistryJson(rootDir, opts = {}) {
       errors.push(`registry.json exceeds 2 MB size limit (${targetSt.size} bytes)`);
     } else if (errors.length === 0) {
       try {
-        const rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
+        let rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
         if (rawReg === null) {
           errors.push("registry.json exceeds 2 MB size limit or could not be read");
         } else {
-          parsed = JSON.parse(rawReg !== undefined ? rawReg : readFileSync(candPath, "utf8"));
+          if (rawReg === undefined || (typeof rawReg === "string" && (rawReg.includes("\u0000") || rawReg.charCodeAt(0) === 0xfffd))) {
+            rawReg = decodeSourceBytes(readFileSync(candPath));
+          }
+          if (typeof rawReg !== "string") {
+            errors.push("registry.json contains binary or unreadable content");
+          } else {
+            parsed = JSON.parse(stripBom(rawReg));
+          }
         }
       } catch (err) {
-        errors.push(`Invalid JSON in registry.json: ${err instanceof Error ? err.message : String(err)}`);
+        errors.push(`Invalid JSON in registry.json: ${safeErr(err)}`);
       }
     }
   }
@@ -2797,7 +3589,7 @@ const ANIMATION_LIB_FAMILIES = [
  * - `registry.json` schema validation (`dsaf/registry-schema-invalid`, Floor)
  */
 export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
-  const absRoot = resolve(rootDir || ".");
+  const absRoot = canonSimple(resolve(rootDir || "."));
   const isModeS = opts.mode === "S" || opts.force === true;
   const effectiveMaxFileBytes =
     typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
@@ -2806,10 +3598,10 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       ? opts.config.maxFileSize
       : 1_000_000;
   const cfgIgnorePred = opts.config?.ignores?.length ? ignoreMatcher(opts.config) : null;
-  const cfgBaseDir = opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : absRoot;
+  const cfgBaseDir = canonClosest(opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : absRoot);
   const isConfigIgnoredAbs = (absPath) => {
     if (!cfgIgnorePred || !absPath) return false;
-    const relCfg = toPosix(relative(cfgBaseDir, absPath));
+    const relCfg = toPosix(relative(cfgBaseDir, canonParent(absPath)));
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
   };
   const maxCssGzipBytes =
@@ -2880,19 +3672,36 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   if (Array.isArray(opts.precollectedFiles)) {
     nonBuildFiles = [];
     for (const item of opts.precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const relRaw = relative(absRoot, abs);
+      const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      if (typeof item === "object" && item !== null && (item.isSymlink || item.isSym)) continue;
+      let abs = resolve(rawAbs);
+      let relRaw = relFromRootPreservingCase(absRoot, abs);
+      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
+        abs = canonParent(rawAbs);
+        relRaw = relFromRootPreservingCase(absRoot, abs);
+      }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
-      const segs = toPosix(relRaw).split("/");
+      const rel = toPosix(relRaw);
+      const segs = rel.split("/");
       if (segs.length > 9) continue;
       if (segs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
       const real = (typeof item === "object" && item?.real) || safeReal(abs);
-      if (!real) continue;
-      const ciFs = process.platform === "darwin" || process.platform === "win32";
-      const relCheck = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? real.toLowerCase() : real);
-      if (relCheck === ".." || relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
-      if (!isConfigIgnoredAbs(abs)) nonBuildFiles.push(abs);
+      if (!real || !isWithinDir(rootReal, real)) continue;
+      const realRelRaw = relFromRootPreservingCase(rootReal, real);
+      if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
+      const realRel = toPosix(realRelRaw);
+      const realSegs = realRel.split("/");
+      if (realSegs.length > 9) continue;
+      if (realSegs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
+      if (normCmp(rel) !== normCmp(realRel)) continue;
+      try {
+        if (!statSync(real).isFile()) continue;
+      } catch {
+        if (!item?.real) continue;
+      }
+      const canonAbs = join(absRoot, ...realSegs);
+      if (!isConfigIgnoredAbs(canonAbs)) nonBuildFiles.push(canonAbs);
     }
   } else {
     nonBuildFiles = walk(absRoot, 0, true).filter((p) => !isConfigIgnoredAbs(p));
@@ -2908,9 +3717,13 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       const rawPkg = readTextWithCache(pkgPath, opts.readText, 512_000);
       if (rawPkg === null) continue;
       const pkg = JSON.parse(rawPkg);
+      if (!isPlainObject(pkg)) continue;
       const pkgDir = dirname(pkgPath);
       const pkgRel = toPosix(relative(absRoot, pkgPath)) || "package.json";
-      const declared = { ...(pkg.dependencies || {}), ...(pkg.peerDependencies || {}) };
+      const declared = {
+        ...(isPlainObject(pkg.dependencies) ? pkg.dependencies : {}),
+        ...(isPlainObject(pkg.peerDependencies) ? pkg.peerDependencies : {}),
+      };
       const pkgAnimFams = new Set();
       for (const [depName, fam] of ANIMATION_LIB_FAMILIES) {
         if (Object.prototype.hasOwnProperty.call(declared, depName)) {
@@ -2932,7 +3745,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
         });
       }
       const pkgOptional = new Set();
-      const meta = pkg.peerDependenciesMeta || {};
+      const meta = isPlainObject(pkg.peerDependenciesMeta) ? pkg.peerDependenciesMeta : {};
       for (const [peerName, info] of Object.entries(meta)) {
         if (info && info.optional === true) pkgOptional.add(peerName);
       }
@@ -2980,11 +3793,12 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   };
 
   const extractRuntimeSpecifiers = (cleanCode) => {
-    // Drop TS type-only imports/exports so `import type { X }` and `import { type X } from "optional-peer"` never trigger runtime leak warnings.
+    // Drop TS type-only imports/exports so `import type { X }`, `import { type X } from "optional-peer"`,
+    // and `export { type X } from "optional-peer"` never trigger runtime leak warnings.
     const runtimeOnly = String(cleanCode || "")
       .replace(/^\s*import\s+type\b[^\n;]*;?/gm, " ")
       .replace(/^\s*export\s+type\b[^\n;]*;?/gm, " ")
-      .replace(/\bimport\s*\{([^}]*)\}\s*from\s*["']([^"'\n]+)["']/g, (full, specsBody) => {
+      .replace(/\b(?:import|export)\s*\{([^}{]*)\}\s*from\s*["']([^"'\n]+)["']/g, (full, specsBody) => {
         const rem = specsBody
           .split(",")
           .map((s) => s.trim())
@@ -3074,9 +3888,9 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     const clean = stripCommentsPreservingLines(raw);
     sourceContentMap.set(sf, { rel, isIndex, raw, clean, specs: extractRuntimeSpecifiers(clean) });
 
-    const trimmedStart = raw.replace(/^\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/, "");
-    if (isIndex && /^["']use client["']\s*;?/.test(trimmedStart)) {
-      const reExportCount = (clean.match(/\bexport\b(?:\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\s+\{[^};]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
+    const trimmedStart = clean.trimStart();
+    if (isIndex && /^(?:"use client"|'use client')\s*;?/.test(trimmedStart)) {
+      const reExportCount = (clean.match(/\bexport\b(?:\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\s+\{[^}{;]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
       if (reExportCount >= 2) {
         rscBarrelViolations.push({ file: rel, reExports: reExportCount });
         findings.push({
@@ -3201,6 +4015,7 @@ export function renderAdoptionMarkdown(report) {
     `- **Override & Prop Census:** \`{...props}\` spreads=${report.propsSpreadCount} · inline \`style\` overrides=${report.inlineStyleOverrides} · \`className\` color/spacing overrides=${report.classNameColorSpacingOverrides} · deprecated prop hits=${report.deprecatedPropHits}`,
     `- **Story Coverage (Mode S):** **${storyStr}** (${report.coveredComponentsCount}/${report.exportedComponentsCount} exported components)`,
     `- **Files Scanned:** consumer=${report.filesScanned?.consumerFiles ?? 0}, dsSources=${report.filesScanned?.dsSourceFiles ?? 0}, stories=${report.filesScanned?.storyFiles ?? 0}, protectedSkipped=${report.filesScanned?.protectedSkipped ?? 0}`,
+    ...(report.filesScanned?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdProseInline(formatVendoredSummary(report.filesScanned).replace(/^Vendored: /, ""))}`] : []),
     "",
   ];
 
@@ -3293,8 +4108,10 @@ async function runSelfTest() {
     ADOPTION_VERSION,
     auditModeSEngineeringDiscipline,
     collectWorkspaceFiles,
+    extractStringLiteralsFromExpr,
     parseScriptImports,
     renderAdoptionMarkdown,
+    rendersAsComponent,
     safeReadText,
     safeReal,
     scanAdoption,
@@ -3317,6 +4134,7 @@ function main() {
         profile: { type: "string" },
         "rule-set": { type: "string" },
         "max-file-size": { type: "string" },
+        "gate-vendored": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -3327,7 +4145,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log(cliUsage("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]"));
+    console.log(cliUsage("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--gate-vendored] [--self-test] [--help|-h]"));
     process.exit(0);
   }
   if (values["self-test"]) {
@@ -3340,14 +4158,14 @@ function main() {
     process.exit(2);
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <target>.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <target>.`);
     process.exit(2);
   }
 
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName}.`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${escCtl(flagName)}.`);
       process.exit(2);
     }
   };
@@ -3361,7 +4179,7 @@ function main() {
 
   const absTarget = resolve(positionals[0]);
   if (!existsSync(absTarget)) {
-    console.error(`Error: Target not found: ${absTarget}`);
+    console.error(`Error: Target not found: ${escCtl(absTarget)}`);
     process.exit(2);
   }
   const rootDir = statSync(absTarget).isDirectory() ? absTarget : dirname(absTarget);
@@ -3395,10 +4213,11 @@ function main() {
       if (!String(values["rule-set"]).trim()) throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
       parseRuleSet(values["rule-set"]);
     }
-    const cfgBaseDir = values.scope ? (realpathSync.native || realpathSync)(resolve(rootDir, values.scope)) : rootDir;
+    const realRootDir = (realpathSync.native || realpathSync)(rootDir);
+    const cfgBaseDir = values.scope ? (realpathSync.native || realpathSync)(resolve(rootDir, values.scope)) : realRootDir;
     const cfg = loadEffectiveConfig(cfgBaseDir, {
       configPath: values.config !== undefined ? resolve(values.config) : null,
-      fallbackDir: rootDir,
+      fallbackDir: realRootDir,
     });
     if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
       throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
@@ -3413,7 +4232,13 @@ function main() {
     if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
       throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
     }
-    const waivers = loadWaivers(cfgBaseDir) || (cfgBaseDir !== rootDir ? loadWaivers(rootDir) : null);
+    if (cfg?.locked?.includes("gateVendored") && values["gate-vendored"] && cfg.gateVendored !== true) {
+      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
+    }
+    syncCustomRules(cfg);
+    const waiverCustomRules = collectWaiverCustomRules([cfgBaseDir, realRootDir], cfg?.customRules);
+    const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
+    const waivers = loadWaivers(cfgBaseDir, waiverOpts) || (cfgBaseDir !== realRootDir ? loadWaivers(realRootDir, waiverOpts) : null);
     const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
     const effRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
     report = scanAdoption(positionals[0], {
@@ -3423,6 +4248,7 @@ function main() {
       waivers,
       profile: effProfile,
       ruleSet: effRuleSet,
+      ...(values["gate-vendored"] ? { gateVendored: true } : {}),
       ...(reqMaxBytes !== undefined ? { maxFileBytes: reqMaxBytes } : {}),
     });
   } catch (err) {

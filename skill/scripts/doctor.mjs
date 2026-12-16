@@ -22,13 +22,13 @@ import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
-import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
-import { describeCustomRules } from "./custom-rules.mjs";
-import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
+import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
+import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
+import { checkTarget, decodeSourceBytes, discoverExternalDsCss, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
-import { collectMcpTargets, stripYamlComments } from "./update.mjs";
+import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
@@ -84,15 +84,18 @@ function isDsafReportJson(absPath) {
     const st = statSync(absPath);
     if (!st.isFile()) return false;
     if (st.size <= 2_000_000) {
-      const parsed = JSON.parse(readFileSync(absPath, "utf8"));
+      const decoded = decodeSourceBytes(readFileSync(absPath));
+      if (decoded === null) return false;
+      const parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
       return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.schema === "string" && /^dsaf-/i.test(parsed.schema));
     }
     const buf = Buffer.alloc(1024);
     const fd = openSync(absPath, "r");
     try {
       const n = readSync(fd, buf, 0, 1024, 0);
-      const head = buf.slice(0, n).toString("utf8");
-      return /"schema"\s*:\s*"dsaf-/i.test(head);
+      const head = decodeSourceBytes(buf.subarray(0, n));
+      if (head === null) return false;
+      return /"schema"\s*:\s*"dsaf-/i.test(head.replace(/^\uFEFF/, ""));
     } finally {
       closeSync(fd);
     }
@@ -109,6 +112,23 @@ function safeRealpath(p) {
   }
 }
 
+function canonicalizePathWithAncestor(p) {
+  const resolved = resolve(p);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = (realpathSync.native || realpathSync)(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
   const matches = [];
   const rootReal = safeRealpath(root);
@@ -118,8 +138,9 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
   const seenDirs = new Set([ciFs ? rootReal.toLowerCase() : rootReal]);
   const queue = [root];
   let visitedDirs = 0;
-  while (queue.length > 0 && visitedDirs < maxDirs && matches.length < maxMatches) {
-    const dir = queue.shift();
+  let qi = 0;
+  while (qi < queue.length && visitedDirs < maxDirs && matches.length < maxMatches) {
+    const dir = queue[qi++];
     visitedDirs++;
     let entries;
     try {
@@ -134,10 +155,12 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
       let isDir = e.isDirectory();
       let isFile = e.isFile();
       let dirReal = null;
+      let symTargetReal = null;
       if (e.isSymbolicLink()) {
         try {
           const targetReal = (realpathSync.native || realpathSync)(full);
           if (!isWithinRoot(targetReal)) continue;
+          symTargetReal = targetReal;
           const st = statSync(full);
           isDir = st.isDirectory();
           isFile = st.isFile();
@@ -151,6 +174,29 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
       }
       const rel = relative(root, full).replace(/\\/g, "/");
       if (/(^|\/)(?:ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\//i.test(rel)) continue;
+      if (symTargetReal) {
+        const realRel = relative(rootReal, symTargetReal).replace(/\\/g, "/");
+        const segs = realRel.split("/").filter(Boolean);
+        const dirSegs = isDir ? segs : segs.slice(0, -1);
+        if (
+          dirSegs.some(
+            (seg) =>
+              SKIP_DIRS.has(seg) ||
+              (seg.startsWith(".") && !seg.startsWith("..") && ![".claude", ".cursor", ".codex", ".github", ".dsaf-guardrails"].includes(seg))
+          )
+        ) {
+          continue;
+        }
+        const checkRelPath = isDir ? realRel : dirSegs.join("/");
+        if (
+          checkRelPath &&
+          /(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(?:\/|$)/i.test(
+            checkRelPath
+          )
+        ) {
+          continue;
+        }
+      }
       if (isDir) {
         const realKey = ciFs ? (dirReal || safeRealpath(full)).toLowerCase() : (dirReal || safeRealpath(full));
         if (!isWithinRoot(dirReal || safeRealpath(full)) || seenDirs.has(realKey)) continue;
@@ -161,8 +207,8 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
           if (isDsafReportJson(full)) continue;
           try {
             if (statSync(full).size > 2_000_000) continue;
-            const rawJson = readFileSync(full, "utf8");
-            if (!hasDesignTokenEvidence(rawJson).valid) continue;
+            const rawJson = decodeSourceBytes(readFileSync(full));
+            if (rawJson === null || !hasDesignTokenEvidence(rawJson.replace(/^\uFEFF/, "")).valid) continue;
           } catch {
             continue;
           }
@@ -344,39 +390,92 @@ function extractEvidenceContainers(parsed, displayRel, isWaiversFile) {
   return { containers, parseErrors };
 }
 
-function collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithinRoot) {
+function validateReceiptParent(root, rootReal, absFilePath, isWithinRoot) {
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const samePath = (a, b) => (ciFs ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const absRoot = resolve(root);
+  let cur = dirname(absFilePath);
+  while (true) {
+    const check = isSymlinkContained(rootReal, cur, isWithinRoot);
+    if (check.exists) {
+      if (!check.valid) return check.reason || "Invalid parent directory.";
+      if (!check.isDir) {
+        const rawRel = relative(absRoot, cur).replace(/\\/g, "/");
+        let parentDisplay = rawRel;
+        if (rawRel === ".." || rawRel.startsWith("../") || isAbsolute(rawRel)) {
+          const curReal = safeRealpath(cur);
+          const realRel = relative(rootReal, curReal).replace(/\\/g, "/");
+          if (realRel === "" || (realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel))) {
+            parentDisplay = realRel;
+          } else if (ciFs) {
+            const ciRel = relative(rootReal.toLowerCase(), curReal.toLowerCase()).replace(/\\/g, "/");
+            if (ciRel === "" || (ciRel !== ".." && !ciRel.startsWith("../") && !isAbsolute(ciRel))) {
+              const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+              parentDisplay = curReal.length >= rootPref.length ? curReal.slice(rootPref.length).replace(/\\/g, "/") : "";
+            }
+          }
+        }
+        return `Parent path is not a directory: ${parentDisplay || "."}`;
+      }
+      return null;
+    }
+    if (samePath(cur, rootReal) || samePath(cur, absRoot)) return null;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot) {
   const candidates = [];
-  const seen = new Set();
-  const addCandidate = (absPath, displayRel, isWaiversFile) => {
-    const key = process.platform === "darwin" || process.platform === "win32" ? resolve(absPath).toLowerCase() : resolve(absPath);
-    if (seen.has(key)) return;
-    seen.add(key);
-    candidates.push({ absPath, displayRel, isWaiversFile });
+  const byKey = new Map();
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const addCandidate = (absPath, displayRel, isWaiversFile, isExplicit = false) => {
+    const canon = canonicalizePathWithAncestor(absPath);
+    const key = ci ? canon.toLowerCase() : canon;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (isExplicit) existing.isExplicit = true;
+      return;
+    }
+    const entry = { absPath, displayRel, isWaiversFile, isExplicit };
+    byKey.set(key, entry);
+    candidates.push(entry);
+  };
+  const displayRelFor = (absPath, canonPath, fallbackName) => {
+    const rawRel = relative(root, absPath).replace(/\\/g, "/");
+    if (rawRel && rawRel !== ".." && !rawRel.startsWith("../") && !isAbsolute(rawRel)) return rawRel;
+    const realRel = relative(rootReal, canonPath).replace(/\\/g, "/");
+    if (realRel && realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel)) return realRel;
+    return rawRel || fallbackName;
   };
 
-  addCandidate(join(root, ".dsaf/waivers.json"), ".dsaf/waivers.json", true);
+  addCandidate(join(root, ".dsaf/waivers.json"), ".dsaf/waivers.json", true, false);
   if (cleanScope) {
-    addCandidate(join(scopedRoot, ".dsaf/waivers.json"), `${cleanScope}/.dsaf/waivers.json`, true);
+    addCandidate(join(scopedRoot, ".dsaf/waivers.json"), `${cleanScope}/.dsaf/waivers.json`, true, false);
   }
-  addCandidate(join(root, "scores.json"), "scores.json", false);
+  addCandidate(join(root, "scores.json"), "scores.json", false, false);
   if (cleanScope) {
-    addCandidate(join(scopedRoot, "scores.json"), `${cleanScope}/scores.json`, false);
+    addCandidate(join(scopedRoot, "scores.json"), `${cleanScope}/scores.json`, false, false);
   }
   if (typeof options.waiversPath === "string" && options.waiversPath.trim()) {
     const absW = resolve(root, options.waiversPath.trim());
-    if (!isWithinRoot(absW)) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
-    addCandidate(absW, relative(root, absW).replace(/\\/g, "/") || "waivers.json", true);
+    const canonW = canonicalizePathWithAncestor(absW);
+    if (!isWithinRoot(canonW)) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
+    addCandidate(absW, displayRelFor(absW, canonW, "waivers.json"), true, true);
   }
   if (typeof options.scoresPath === "string" && options.scoresPath.trim()) {
     const absS = resolve(root, options.scoresPath.trim());
-    if (!isWithinRoot(absS)) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
-    addCandidate(absS, relative(root, absS).replace(/\\/g, "/") || "scores.json", false);
+    const canonS = canonicalizePathWithAncestor(absS);
+    if (!isWithinRoot(canonS)) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
+    addCandidate(absS, displayRelFor(absS, canonS, "scores.json"), false, true);
   }
   return candidates;
 }
 
 function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal, isWithinRoot) {
   let checked = 0;
+  const checkedEntries = [];
   const changed = [];
   const missing = [];
   const malformed = [];
@@ -387,8 +486,10 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
   if (dsafDirCheck.exists && !dsafDirCheck.valid) {
     malformed.push({ source: ".dsaf", entry: ".dsaf", path: ".dsaf", reason: dsafDirCheck.reason });
   }
+  let scopedDsafDirUnsafe = false;
   if (cleanScope) {
     const scopedDsafCheck = isSymlinkContained(rootReal, join(scopedRoot, ".dsaf"), isWithinRoot);
+    scopedDsafDirUnsafe = scopedDsafCheck.exists && (!scopedDsafCheck.valid || !scopedDsafCheck.isDir);
     if (scopedDsafCheck.exists && !scopedDsafCheck.valid) {
       malformed.push({
         source: `${cleanScope}/.dsaf`,
@@ -399,12 +500,18 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
     }
   }
 
-  const candidates = collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithinRoot);
+  const candidates = collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot);
   for (const cand of candidates) {
-    if (cand.displayRel === ".dsaf/waivers.json" && dsafDirUnsafe) continue;
-    const parentCheck = isSymlinkContained(rootReal, dirname(cand.absPath), isWithinRoot);
-    if (parentCheck.exists && !parentCheck.valid) {
-      malformed.push({ source: cand.displayRel, entry: "parent", path: cand.displayRel, reason: parentCheck.reason });
+    if (
+      !cand.isExplicit &&
+      ((cand.displayRel === ".dsaf/waivers.json" && dsafDirUnsafe) ||
+        (cleanScope && cand.displayRel === `${cleanScope}/.dsaf/waivers.json` && scopedDsafDirUnsafe))
+    ) {
+      continue;
+    }
+    const parentReason = validateReceiptParent(root, rootReal, cand.absPath, isWithinRoot);
+    if (parentReason) {
+      malformed.push({ source: cand.displayRel, entry: "parent", path: cand.displayRel, reason: parentReason });
       continue;
     }
     const fileCheck = isSymlinkContained(rootReal, cand.absPath, isWithinRoot);
@@ -430,7 +537,17 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
         });
         continue;
       }
-      parsed = JSON.parse(readFileSync(cand.absPath, "utf8"));
+      const decoded = decodeSourceBytes(readFileSync(cand.absPath));
+      if (decoded === null) {
+        malformed.push({
+          source: cand.displayRel,
+          entry: "json",
+          path: cand.displayRel,
+          reason: "Invalid JSON: binary or unsupported text encoding.",
+        });
+        continue;
+      }
+      parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       malformed.push({
         source: cand.displayRel,
@@ -457,13 +574,14 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
       }
       const res = verifyReceiptMap(root, c.evidence);
       checked += res.checked;
+      for (const relKey of Object.keys(c.evidence)) checkedEntries.push({ source: cand.displayRel, path: relKey });
       for (const item of res.changed) changed.push({ source: cand.displayRel, entry: c.label, ...item });
       for (const item of res.missing) missing.push({ source: cand.displayRel, entry: c.label, ...item });
       for (const item of res.malformed) malformed.push({ source: cand.displayRel, entry: c.label, ...item });
     }
   }
 
-  return { checked, changed, missing, malformed, sourcesRead };
+  return { checked, checkedEntries, changed, missing, malformed, sourcesRead };
 }
 
 /**
@@ -483,17 +601,20 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   const isWithinRoot = withinRootFn(rootReal);
 
   const dsafDirCheck = isSymlinkContained(rootReal, join(root, ".dsaf"), isWithinRoot);
+  const dsafDirUnsafe = dsafDirCheck.exists && (!dsafDirCheck.valid || !dsafDirCheck.isDir);
   if (dsafDirCheck.exists && !dsafDirCheck.valid) {
     throw new Error(`.dsaf: ${dsafDirCheck.reason}`);
   }
+  let scopedDsafDirUnsafe = false;
   if (cleanScope) {
     const scopedDsafCheck = isSymlinkContained(rootReal, join(scopedRoot, ".dsaf"), isWithinRoot);
+    scopedDsafDirUnsafe = scopedDsafCheck.exists && (!scopedDsafCheck.valid || !scopedDsafCheck.isDir);
     if (scopedDsafCheck.exists && !scopedDsafCheck.valid) {
       throw new Error(`${cleanScope}/.dsaf: ${scopedDsafCheck.reason}`);
     }
   }
 
-  const candidates = collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithinRoot);
+  const candidates = collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot);
   let refreshedCount = 0;
   let unchangedCount = 0;
   const missingFiles = [];
@@ -525,9 +646,16 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   };
 
   for (const cand of candidates) {
-    const parentCheck = isSymlinkContained(rootReal, dirname(cand.absPath), isWithinRoot);
-    if (parentCheck.exists && !parentCheck.valid) {
-      throw new Error(`${cand.displayRel}: ${parentCheck.reason}`);
+    if (
+      !cand.isExplicit &&
+      ((cand.displayRel === ".dsaf/waivers.json" && dsafDirUnsafe) ||
+        (cleanScope && cand.displayRel === `${cleanScope}/.dsaf/waivers.json` && scopedDsafDirUnsafe))
+    ) {
+      continue;
+    }
+    const parentReason = validateReceiptParent(root, rootReal, cand.absPath, isWithinRoot);
+    if (parentReason) {
+      throw new Error(`${cand.displayRel}: ${parentReason}`);
     }
     const fileCheck = isSymlinkContained(rootReal, cand.absPath, isWithinRoot);
     if (!fileCheck.exists) continue;
@@ -549,7 +677,11 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(cand.absPath, "utf8"));
+      const decoded = decodeSourceBytes(readFileSync(cand.absPath));
+      if (decoded === null) {
+        throw new Error("binary or unsupported text encoding");
+      }
+      parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       throw new Error(`Invalid JSON in ${cand.displayRel}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -647,6 +779,733 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   };
 }
 
+const CMD_TARGET_SRC = String.raw`(@cyberskill\/dsaf@[^\s"'\`\\/]+|dsaf-hook\.mjs|dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)`;
+const CMD_SEP_ESC_SRC = String.raw`(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+`;
+const CMD_TAIL_ESC_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_ESC_SRC}(?:--${CMD_SEP_ESC_SRC})?`;
+const CMD_SEP_PLAIN_SRC = String.raw`(?:\\\r?\n|\s)+`;
+const CMD_TAIL_PLAIN_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_PLAIN_SRC}(?:--${CMD_SEP_PLAIN_SRC})?`;
+const CI_GATE_CMD_ESC_RE = new RegExp(
+  `${CMD_TARGET_SRC}${CMD_TAIL_ESC_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
+  "gi"
+);
+const CI_GATE_CMD_PLAIN_RE = new RegExp(
+  `${CMD_TARGET_SRC}${CMD_TAIL_PLAIN_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
+  "gi"
+);
+
+function isOddBackslashControlBoundary(text, idx) {
+  if (idx < 2 || text[idx - 2] !== "\\") return false;
+  const prev = text[idx - 1];
+  if (prev !== "n" && prev !== "r" && prev !== "t") return false;
+  let bs = 0;
+  for (let k = idx - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+  return bs % 2 === 1;
+}
+
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false, isSingleToken = false) {
+  if (idx === 0) return true;
+  const prev = text[idx - 1];
+  const isCmdBoundaryChar = (ch) => /[\s"'`;|&<>()]/.test(ch);
+  if (isPkgSpec) {
+    if (isCmdBoundaryChar(prev)) return true;
+    return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
+  }
+  if (prev !== "/" && prev !== "\\") {
+    if (isCmdBoundaryChar(prev)) return true;
+    return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
+  }
+
+  let rawSegs;
+  if (isSingleToken) {
+    const prefix = text.slice(0, idx);
+    rawSegs = prefix.split(/[/\\]+/).filter((s) => s.length > 0);
+    if (rawSegs.length === 0 || rawSegs.length > 64) return false;
+  } else {
+    let tokEnd = idx;
+    while (tokEnd < text.length && /[A-Za-z0-9_.-]/.test(text[tokEnd])) tokEnd++;
+    let closeQuote = null;
+    let closeBs = 0;
+    if (tokEnd < text.length) {
+      let bs = 0;
+      while (tokEnd + bs < text.length && text[tokEnd + bs] === "\\") bs++;
+      const qch = tokEnd + bs < text.length ? text[tokEnd + bs] : "";
+      if (qch === '"') {
+        if (bs === 0 || bs % 2 === 1) {
+          closeQuote = bs === 0 && text[tokEnd + 1] === '"' ? '""' : '"';
+          closeBs = bs;
+        }
+      } else if (bs === 0 && (qch === "'" || qch === "`")) {
+        closeQuote = qch === "'" && text[tokEnd + 1] === "'" ? "''" : qch;
+      }
+    }
+
+    const isEscapedAt = (p) => {
+      let bs = 0;
+      for (let k = p - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+      return bs % 2 === 1;
+    };
+
+    const isOpeningQuoteAt = (qIdx, qChar, qBs) => {
+      const lineStart = Math.max(0, text.lastIndexOf("\n", qIdx - 1) + 1);
+      let p = lineStart;
+      let inYamlSq = false;
+      if (allowBackslashControl) {
+        if (lineStart === 0 && text[0] === '"') p = 1;
+      } else {
+        const lineHead = text.slice(lineStart, qIdx);
+        const yamlSqM = /^[ \t]*(?:(?:-[ \t]+)+(?:[^'"#\n]*?:[ \t]+)?|[^'"#\n]*?:[ \t]+)'(?!')/.exec(lineHead);
+        if (yamlSqM) {
+          p = lineStart + yamlSqM[0].length;
+          inYamlSq = true;
+        }
+      }
+      const stack = [];
+      while (p <= qIdx) {
+        const c = text[p];
+        if (c === "\\") {
+          let bs = 0;
+          while (p + bs <= qIdx && text[p + bs] === "\\") bs++;
+          const after = p + bs <= qIdx ? text[p + bs] : "";
+          if (after === '"') {
+            const hitTarget = p + bs === qIdx;
+            if (allowBackslashControl) {
+              if (bs % 2 === 1) {
+                const top = stack[stack.length - 1];
+                if (top && top.ch === '"' && top.bs === bs) {
+                  stack.pop();
+                  if (hitTarget) return false;
+                } else {
+                  stack.push({ ch: '"', bs });
+                  if (hitTarget) return true;
+                }
+              }
+            } else {
+              const effBs = bs % 2 === 1 ? bs : 0;
+              const top = stack[stack.length - 1];
+              if (top && top.ch === '"' && top.bs === effBs) {
+                stack.pop();
+                if (hitTarget) return false;
+              } else {
+                stack.push({ ch: '"', bs: effBs });
+                if (hitTarget) return true;
+              }
+            }
+            p += bs + 1;
+            continue;
+          }
+          if (allowBackslashControl && (after === "n" || after === "r" || after === "t") && bs % 2 === 1) {
+            p += bs + 1;
+            continue;
+          }
+          if (!allowBackslashControl && stack.length > 0 && stack[stack.length - 1].ch === "'") {
+            p += bs;
+            continue;
+          }
+          p += bs + (p + bs <= qIdx ? 1 : 0);
+          continue;
+        }
+        if (inYamlSq && c === "'" && p + 1 <= qIdx && text[p + 1] === "'") {
+          const top = stack[stack.length - 1];
+          const hitTarget = p === qIdx || p + 1 === qIdx;
+          if (!top) {
+            stack.push({ ch: "'", bs: 0 });
+            if (hitTarget) return true;
+          } else if (top.ch === "'" && top.bs === 0) {
+            stack.pop();
+            if (hitTarget) return false;
+          } else if (hitTarget) {
+            return true;
+          }
+          p += 2;
+          continue;
+        }
+        if (c === '"' || c === "'" || c === "`") {
+          const top = stack[stack.length - 1];
+          const hitTarget = p === qIdx;
+          if (!top) {
+            stack.push({ ch: c, bs: 0 });
+            if (hitTarget) return true;
+          } else if (top.ch === c && top.bs === 0) {
+            stack.pop();
+            if (hitTarget) return false;
+          } else if (top.ch === '"' && c === "`") {
+            stack.push({ ch: c, bs: 0 });
+            if (hitTarget) return true;
+          } else if (hitTarget) {
+            return true;
+          }
+          p++;
+          continue;
+        }
+        p++;
+      }
+      return true;
+    };
+
+    const segs = [];
+    let pos = idx;
+    let inOuterQuote = Boolean(closeQuote);
+    let innerQuote = null;
+    let innerQuoteBs = 0;
+    while (pos > 0 && segs.length < 64) {
+      let sepCount = 0;
+      while (pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) {
+        pos--;
+        sepCount++;
+      }
+      if (sepCount === 0) break;
+      const segParts = [];
+      let stopAll = false;
+      while (pos > 0) {
+        const ch = text[pos - 1];
+        if (ch === "/" || ch === "\\") {
+          if (innerQuote) {
+            segParts.push(ch);
+            pos--;
+            continue;
+          }
+          if (ch === "\\" && allowBackslashControl && !inOuterQuote && segParts.length > 0) {
+            const tailCh = segParts[segParts.length - 1];
+            if (tailCh === "n" || tailCh === "r" || tailCh === "t") {
+              let bs = 0;
+              for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+              const rest = segParts.slice(0, -1).reverse().join("");
+              if (
+                bs % 2 === 1 &&
+                rest.length > 0 &&
+                (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === ".." || rest === "dsaf" || rest === "bin")
+              ) {
+                segParts.pop();
+                stopAll = true;
+              }
+            }
+          }
+          break;
+        }
+        if (inOuterQuote) {
+          if (ch === "\n" || ch === "\r") {
+            inOuterQuote = false;
+            stopAll = true;
+            break;
+          }
+          if (closeQuote === '""') {
+            if (ch === '"' && pos >= 2 && text[pos - 2] === '"' && !isEscapedAt(pos - 2)) {
+              inOuterQuote = false;
+              pos -= 2;
+              continue;
+            }
+          } else if (closeQuote === "''") {
+            if (ch === "'" && pos >= 2 && text[pos - 2] === "'") {
+              inOuterQuote = false;
+              pos -= 2;
+              continue;
+            }
+          } else if (ch === closeQuote) {
+            let bs = 0;
+            for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+            if (bs === closeBs) {
+              inOuterQuote = false;
+              pos = pos - 1 - bs;
+              continue;
+            }
+          }
+          segParts.push(ch);
+          pos--;
+          continue;
+        }
+        if (innerQuote) {
+          if (ch === "\n" || ch === "\r") {
+            innerQuote = null;
+            stopAll = true;
+            break;
+          }
+          if (ch === innerQuote) {
+            let bs = 0;
+            for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+            if (bs === innerQuoteBs) {
+              innerQuote = null;
+              pos = pos - 1 - bs;
+              continue;
+            }
+          }
+          segParts.push(ch);
+          pos--;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+          let bs = 0;
+          for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+          const isQuoteChar = ch === '"' ? bs === 0 || bs % 2 === 1 : bs === 0;
+          if (isQuoteChar) {
+            const qIdx = pos - 1;
+            const qLeft = qIdx - bs;
+            const beforeQ = qLeft > 0 ? text[qLeft - 1] : "";
+            if ((qLeft === 0 || /[\s;|&<>(:,\[{]/.test(beforeQ)) && isOpeningQuoteAt(qIdx, ch, bs)) {
+              stopAll = true;
+              break;
+            }
+            innerQuote = ch;
+            innerQuoteBs = bs;
+            pos = qLeft;
+            continue;
+          }
+        }
+        if (ch === "\n" || ch === "\r") {
+          stopAll = true;
+          break;
+        }
+        if (ch === " " || ch === "\t") {
+          if (ch === " " && !allowBackslashControl && isEscapedAt(pos - 1)) {
+            segParts.push(" ", "\\");
+            pos -= 2;
+            continue;
+          }
+          stopAll = true;
+          break;
+        }
+        if ((ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">") && !isEscapedAt(pos - 1)) {
+          stopAll = true;
+          break;
+        }
+        if (ch === "(" && !isEscapedAt(pos - 1) && (pos - 1 === 0 || /[\s;|&<>(]/.test(text[pos - 2]))) {
+          stopAll = true;
+          break;
+        }
+        segParts.push(ch);
+        pos--;
+      }
+      const seg = segParts.reverse().join("");
+      if (seg) {
+        segs.push(seg);
+      } else if (stopAll || pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) {
+        break;
+      }
+      if (stopAll || pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
+    }
+    if (segs.length === 0) return false;
+    if (segs.length >= 64 && pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) return false;
+    rawSegs = segs.reverse();
+  }
+  const norm = [];
+  let escapedRoot = false;
+  let poppedNodeModules = false;
+  for (const s of rawSegs) {
+    if (s === ".") continue;
+    if (s === "..") {
+      if (norm.length > 0 && norm[norm.length - 1] !== "..") {
+        const popped = norm.pop();
+        if (popped.toLowerCase() === "node_modules") poppedNodeModules = true;
+      } else {
+        escapedRoot = true;
+        norm.push("..");
+      }
+      continue;
+    }
+    norm.push(s);
+  }
+  if (escapedRoot || poppedNodeModules || norm.includes("..")) return false;
+
+  let lastNmIdx = -1;
+  for (let i = norm.length - 1; i >= 0; i--) {
+    if (norm[i].toLowerCase() === "node_modules") {
+      lastNmIdx = i;
+      break;
+    }
+  }
+  if (lastNmIdx !== -1) {
+    const afterNm = norm.slice(lastNmIdx + 1);
+    if (afterNm.length === 0) return false;
+    const pkg0 = afterNm[0];
+    const pkg0Low = pkg0.toLowerCase();
+    if (pkg0Low === ".bin") {
+      if (afterNm.length !== 1) return false;
+      const prefix = norm.slice(0, lastNmIdx);
+      let lastPnpmIdx = -1;
+      for (let i = prefix.length - 1; i >= 0; i--) {
+        if (prefix[i].toLowerCase() === ".pnpm") {
+          lastPnpmIdx = i;
+          break;
+        }
+      }
+      if (lastPnpmIdx !== -1) {
+        if (lastPnpmIdx !== prefix.length - 2) return false;
+        const pnpmEntry = (prefix[lastPnpmIdx + 1] || "").toLowerCase();
+        if (!pnpmEntry.startsWith("@cyberskill+dsaf@") && !pnpmEntry.startsWith("dsaf@")) return false;
+        const beforePnpm =
+          lastPnpmIdx > 0 && prefix[lastPnpmIdx - 1].toLowerCase() === "node_modules"
+            ? prefix.slice(0, lastPnpmIdx - 1)
+            : prefix.slice(0, lastPnpmIdx);
+        return !beforePnpm.some((s) => s.toLowerCase() === "node_modules");
+      }
+      return !prefix.some((s) => s.toLowerCase() === "node_modules");
+    }
+    if (pkg0.startsWith("@")) {
+      return afterNm.length >= 2 && pkg0Low === "@cyberskill" && afterNm[1].toLowerCase() === "dsaf";
+    }
+    return pkg0Low === "dsaf";
+  }
+
+  for (let i = 0; i < norm.length; i++) {
+    if (norm[i].toLowerCase() === ".pnpm") {
+      const pnpmEntry = (norm[i + 1] || "").toLowerCase();
+      if (!pnpmEntry.startsWith("@cyberskill+dsaf@") && !pnpmEntry.startsWith("dsaf@")) return false;
+    }
+  }
+
+  const lastLow = norm.length > 0 ? norm[norm.length - 1].toLowerCase() : "";
+  let trimmed = lastLow === "bin" || lastLow === ".bin" ? norm.slice(0, -1) : norm;
+  if (isHookScript) {
+    if (norm.length >= 2 && norm[norm.length - 2].toLowerCase() === "skill" && lastLow === "scripts") {
+      trimmed = norm.slice(0, -2);
+    } else if (lastLow === "scripts") {
+      trimmed = norm.slice(0, -1);
+    }
+  }
+  if (trimmed.length === 0) return true;
+  const parentLow = trimmed[trimmed.length - 1].toLowerCase();
+  if (parentLow === "@cyberskill") {
+    return trimmed.length === 1 && trimmed.length === norm.length;
+  }
+  if (parentLow === "dsaf") {
+    const hasAt = trimmed.some((s) => s.startsWith("@") || s.includes("@"));
+    if (hasAt) {
+      return trimmed.length === 2 && trimmed[0].toLowerCase() === "@cyberskill";
+    }
+    return trimmed.length === 1 && parentLow === "dsaf";
+  }
+  return false;
+}
+
+const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const DOCTOR_HOOK_PKG_RUNNERS = new Set([
+  "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
+  "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
+  "nice", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
+]);
+const DOCTOR_HOOK_SCRIPT_RUNNERS = new Set([
+  "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
+  "pnpx", "bunx", "command", "exec", "nohup", "nice", "time",
+  "sudo", "doas", "dotenv", "dotenvx", "direnv",
+]);
+
+function extractHookCommandStrings(parsed) {
+  const cmds = [];
+  const seen = new Set();
+  const stack = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
+      }
+      continue;
+    }
+    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
+      cmds.push(node.command);
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+  return cmds;
+}
+
+function isValidDoctorHookCommand(command) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  return walkParsedDsafHookCommands(command, (words, ci) => {
+    if (matchDsafHookPkgTargets(words, ci).length > 0) return true;
+    const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
+    const isPkgRunner = DOCTOR_HOOK_PKG_RUNNERS.has(headBase);
+    for (let wi = ci; wi < words.length; wi++) {
+      const w = words[wi];
+      const next1 = words[wi + 1];
+      const next2 = words[wi + 2];
+      const hasHookArg =
+        (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
+        (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
+      const candidate = w.unquotedBackslash && (process.platform === "win32" || !w.raw.includes("/")) ? w.raw : w.val;
+      if (!candidate || /[\s\r\n]/.test(candidate)) continue;
+      const hookScriptM = /(?:^|[\\/])(dsaf-hook\.mjs)$/i.exec(candidate);
+      if (hookScriptM) {
+        if (
+          (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase)) &&
+          hasValidDsafCommandPrefix(candidate, candidate.length - hookScriptM[1].length, false, false, true, true)
+        ) {
+          return true;
+        }
+        continue;
+      }
+      const binM = /(?:^|[\\/])(dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)$/i.exec(candidate);
+      if (binM && hasHookArg && (wi === ci || (DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase) && !(isPkgRunner && wi > ci && candidate === binM[1])))) {
+        if (hasValidDsafCommandPrefix(candidate, candidate.length - binM[1].length, false, false, false, true)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
+function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
+  if (!text) return false;
+  cmdRe.lastIndex = 0;
+  let m;
+  while ((m = cmdRe.exec(text)) !== null) {
+    const target = m[1].toLowerCase();
+    if (hasValidDsafCommandPrefix(text, m.index, target.startsWith("@"), allowBackslashControl, target === "dsaf-hook.mjs")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function splitYamlDoubleQuotedScalars(raw) {
+  const entries = splitYamlDocumentLines(raw);
+  const doubleQuoted = [];
+  const otherParts = [];
+  let activeQuote = null;
+  let dqBuf = "";
+  let flowDepth = 0;
+  let plainParentIndent = null;
+  let pendingParentIndent = null;
+
+  for (let lineIdx = 0; lineIdx < entries.length; lineIdx++) {
+    const { code, eol, inBlockScalar } = entries[lineIdx];
+    if (inBlockScalar) {
+      if (activeQuote === '"') {
+        otherParts.push(dqBuf);
+        dqBuf = "";
+      }
+      activeQuote = null;
+      plainParentIndent = null;
+      pendingParentIndent = null;
+      otherParts.push(code, eol);
+      continue;
+    }
+    const isBlank = /^[ \t\r]*$/.test(code);
+    if (isBlank) {
+      if (activeQuote === '"') {
+        dqBuf += code + eol;
+        otherParts.push(eol);
+      } else {
+        otherParts.push(code, eol);
+      }
+      continue;
+    }
+
+    const leadingIndent = (/^ */.exec(code)?.[0] || "").length;
+    const isDocMarker = leadingIndent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(code);
+    if (isDocMarker) {
+      if (activeQuote === '"') {
+        otherParts.push(dqBuf);
+        dqBuf = "";
+      }
+      activeQuote = null;
+      flowDepth = 0;
+      plainParentIndent = null;
+      pendingParentIndent = null;
+      otherParts.push(code, eol);
+      continue;
+    }
+    if (activeQuote === null && flowDepth === 0) {
+      if (plainParentIndent !== null && (leadingIndent <= plainParentIndent || isDocMarker)) {
+        plainParentIndent = null;
+      }
+      if (pendingParentIndent !== null && (leadingIndent <= pendingParentIndent || isDocMarker)) {
+        pendingParentIndent = null;
+      }
+    }
+    if (activeQuote === null && flowDepth === 0 && leadingIndent === 0 && isDocMarker) {
+      plainParentIndent = null;
+      pendingParentIndent = null;
+      otherParts.push(code, eol);
+      continue;
+    }
+
+    let canStartScalar = activeQuote === null && plainParentIndent === null;
+    let inPlainOnLine = activeQuote === null && plainParentIndent !== null;
+    let seenMappingColon = false;
+    let sawSeqDash = false;
+    let justClosedQuote = false;
+    let lineNodeIndent = plainParentIndent !== null ? plainParentIndent : leadingIndent;
+    let plainSegStart = leadingIndent;
+    let scalarStart = leadingIndent;
+    let outLine = "";
+
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (activeQuote === '"') {
+        dqBuf += ch;
+        if (ch === "\\" && i + 1 < code.length) {
+          dqBuf += code[i + 1];
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          doubleQuoted.push(dqBuf);
+          dqBuf = "";
+          activeQuote = null;
+          justClosedQuote = true;
+          canStartScalar = false;
+        }
+        continue;
+      }
+      if (activeQuote === "'") {
+        outLine += ch;
+        if (ch === "'") {
+          if (code[i + 1] === "'") {
+            outLine += "'";
+            i++;
+            continue;
+          }
+          activeQuote = null;
+          justClosedQuote = true;
+          canStartScalar = false;
+        }
+        continue;
+      }
+
+      if (ch === " " || ch === "\t" || ch === "\r" || (i === 0 && ch === "\uFEFF")) {
+        outLine += ch;
+        continue;
+      }
+
+      if ((ch === "[" || ch === "{") && canStartScalar) {
+        flowDepth++;
+        outLine += ch;
+        canStartScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if ((ch === "]" || ch === "}") && flowDepth > 0) {
+        flowDepth--;
+        outLine += ch;
+        canStartScalar = false;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        continue;
+      }
+      if (ch === "," && flowDepth > 0) {
+        outLine += ch;
+        canStartScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (
+        ch === "-" &&
+        canStartScalar &&
+        flowDepth === 0 &&
+        (i + 1 >= code.length || code[i + 1] === " " || code[i + 1] === "\t" || code[i + 1] === "\r")
+      ) {
+        outLine += ch;
+        lineNodeIndent = i;
+        sawSeqDash = true;
+        canStartScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (ch === ":" && !seenMappingColon) {
+        const nextCh = code[i + 1];
+        const isMapSep =
+          nextCh === undefined ||
+          nextCh === " " ||
+          nextCh === "\t" ||
+          nextCh === "\r" ||
+          justClosedQuote;
+        if (isMapSep) {
+          outLine += ch;
+          if (inPlainOnLine) lineNodeIndent = plainSegStart;
+          else if (justClosedQuote) lineNodeIndent = scalarStart;
+          seenMappingColon = true;
+          canStartScalar = true;
+          inPlainOnLine = false;
+          justClosedQuote = false;
+          continue;
+        }
+      }
+      if (canStartScalar && (ch === "&" || ch === "!" || ch === "*")) {
+        outLine += ch;
+        while (i + 1 < code.length && !/[\s,\[\]{}]/.test(code[i + 1])) {
+          i++;
+          outLine += code[i];
+        }
+        if (ch === "*") canStartScalar = false;
+        justClosedQuote = false;
+        continue;
+      }
+      if (canStartScalar && ch === '"') {
+        scalarStart = i;
+        activeQuote = '"';
+        dqBuf = '"';
+        canStartScalar = false;
+        justClosedQuote = false;
+        outLine += " ";
+        continue;
+      }
+      if (canStartScalar && ch === "'") {
+        scalarStart = i;
+        activeQuote = "'";
+        canStartScalar = false;
+        justClosedQuote = false;
+        outLine += ch;
+        continue;
+      }
+
+      if (!inPlainOnLine) plainSegStart = i;
+      outLine += ch;
+      canStartScalar = false;
+      inPlainOnLine = true;
+      justClosedQuote = false;
+    }
+
+    if (activeQuote === '"') {
+      dqBuf += eol;
+      otherParts.push(outLine, eol);
+    } else {
+      otherParts.push(outLine, eol);
+    }
+    if (activeQuote === null && flowDepth === 0) {
+      if (inPlainOnLine) {
+        plainParentIndent = !seenMappingColon && pendingParentIndent !== null ? pendingParentIndent : lineNodeIndent;
+        pendingParentIndent = null;
+      } else if (canStartScalar && (seenMappingColon || sawSeqDash)) {
+        plainParentIndent = null;
+        pendingParentIndent = lineNodeIndent;
+      } else if (pendingParentIndent !== null && canStartScalar && !seenMappingColon && !sawSeqDash) {
+        plainParentIndent = null;
+      } else {
+        plainParentIndent = null;
+        pendingParentIndent = null;
+      }
+    } else {
+      plainParentIndent = null;
+      pendingParentIndent = null;
+    }
+  }
+  if (activeQuote === '"' && dqBuf) {
+    otherParts.push(dqBuf);
+  }
+  return { doubleQuoted, otherText: otherParts.join("") };
+}
+
+function hasMatchingDsafWorkflowCommand(raw) {
+  if (!raw) return false;
+  const { doubleQuoted, otherText } = splitYamlDoubleQuotedScalars(raw);
+  for (const dq of doubleQuoted) {
+    if (hasMatchingDsafCommand(dq, CI_GATE_CMD_ESC_RE, true)) return true;
+  }
+  return hasMatchingDsafCommand(otherText, CI_GATE_CMD_PLAIN_RE, false);
+}
+
 export function runDoctor(targetDir = ".", options = {}) {
   if (typeof targetDir !== "string" || targetDir.trim().length === 0) {
     throw new Error("Target directory must be a non-empty path.");
@@ -681,7 +1540,7 @@ export function runDoctor(targetDir = ".", options = {}) {
     if (!isRegularFile(p)) return null;
     const st = statSync(p);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(p, "utf8");
+    return decodeSourceBytes(readFileSync(p));
   };
 
   // 1. CLI & guardrail parity
@@ -738,13 +1597,25 @@ export function runDoctor(targetDir = ".", options = {}) {
 
   // 2. Token & DESIGN/AGENTS doc freshness
   const tokenFiles = findTokenFiles(root);
-  const designDoc = [".dsaf-guardrails/AGENTS-dsaf-rules.md", "DESIGN.md", "AGENTS.md"].find((p) => isRegularFile(join(root, p)));
+  let rootEntryNames = [];
+  try {
+    rootEntryNames = readdirSync(root);
+  } catch {}
+  const designMdCandidates = [
+    ...rootEntryNames.filter((n) => n === "DESIGN.md"),
+    ...rootEntryNames.filter((n) => n === "design.md"),
+    ...rootEntryNames.filter((n) => n !== "DESIGN.md" && n !== "design.md" && n.toLowerCase() === "design.md"),
+  ];
+  const designMdFile = designMdCandidates.find((p) => isRegularFile(join(root, p))) || null;
+  const designDoc = [".dsaf-guardrails/AGENTS-dsaf-rules.md", ...(designMdFile ? [designMdFile] : []), "AGENTS.md"].find((p) =>
+    isRegularFile(join(root, p))
+  );
   let designMdSummary = null;
-  if (isRegularFile(join(root, "DESIGN.md"))) {
+  if (designMdFile) {
     try {
-      const dmAudit = auditDesignMd(join(root, "DESIGN.md"), { rootDir: root });
+      const dmAudit = auditDesignMd(join(root, designMdFile), { rootDir: root });
       designMdSummary = {
-        file: "DESIGN.md",
+        file: designMdFile,
         format: dmAudit.designMdFormat,
         passed: dmAudit.passed,
         contrastFailures: dmAudit.summary.contrastFailures,
@@ -755,7 +1626,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       };
     } catch (err) {
       designMdSummary = {
-        file: "DESIGN.md",
+        file: designMdFile,
         format: "error",
         passed: false,
         contrastFailures: 0,
@@ -807,13 +1678,13 @@ export function runDoctor(targetDir = ".", options = {}) {
     tokCheck.designMdSummary = designMdSummary;
     if (designMdSummary.error) {
       tokCheck.status = "WARN";
-      tokCheck.detail = `${tokCheck.detail} | DESIGN.md audit error: ${designMdSummary.error}`;
+      tokCheck.detail = `${tokCheck.detail} | ${designMdSummary.file} audit error: ${designMdSummary.error}`;
     } else {
-      const dmNote = `DESIGN.md (${designMdSummary.format}): ${designMdSummary.contrastFailures} contrast fail(s), ${designMdSummary.completenessGaps} completeness gap(s)`;
+      const dmNote = `${designMdSummary.file} (${designMdSummary.format}): ${designMdSummary.contrastFailures} contrast fail(s), ${designMdSummary.completenessGaps} completeness gap(s)`;
       tokCheck.detail = `${tokCheck.detail} | ${dmNote}`;
       if (designMdSummary.contrastFailures > 0 || designMdSummary.unresolvedAliases > 0) {
         tokCheck.status = "ACTION";
-        tokCheck.fix = "Fix failing DESIGN.md contrast pairs (>= 4.5:1 WCAG 2.2 AA) and run npx @cyberskill/dsaf design-md DESIGN.md";
+        tokCheck.fix = `Fix failing ${designMdSummary.file} contrast pairs (>= 4.5:1 WCAG 2.2 AA) and run npx @cyberskill/dsaf design-md ${designMdSummary.file}`;
         if (designMdSummary.failingPairs.length > 0) {
           tokCheck.samples = designMdSummary.failingPairs.slice(0, 4);
         }
@@ -830,7 +1701,11 @@ export function runDoctor(targetDir = ".", options = {}) {
     if (!isRegularFile(abs)) continue;
     try {
       const raw = readBoundedUtf8(abs);
-      if (raw !== null && /dsaf-hook|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+hook\b/i.test(raw)) {
+      if (raw === null || !raw.trim()) continue;
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const cmds = extractHookCommandStrings(parsed);
+      if (cmds.some((cmd) => isValidDoctorHookCommand(cmd))) {
         installedHooks.push(hc);
       }
     } catch {}
@@ -905,7 +1780,11 @@ export function runDoctor(targetDir = ".", options = {}) {
       const raw = readBoundedUtf8(join(root, wf));
       if (raw === null) return false;
       const active = stripYamlComments(raw);
-      return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
+      return (
+        /(?:(?<![A-Za-z0-9_@./\\-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs)/i.test(
+          active
+        ) || hasMatchingDsafWorkflowCommand(raw)
+      );
     } catch {
       return false;
     }
@@ -958,6 +1837,7 @@ export function runDoctor(targetDir = ".", options = {}) {
           configPath: explicitConfigPath,
           fallbackDir: root,
         });
+  syncCustomRules(cfg ?? null);
   let waivers = null;
   let waiversError = null;
   let waiversErrorPath = cleanScope ? `${cleanScope}/.dsaf/waivers.json` : ".dsaf/waivers.json";
@@ -966,10 +1846,12 @@ export function runDoctor(targetDir = ".", options = {}) {
   } else {
     let curWaiverDir = scopedRoot;
     try {
-      waivers = loadWaivers(scopedRoot);
+      const waiverCustomRules = collectWaiverCustomRules([scopedRoot, root], cfg?.customRules);
+      const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : undefined;
+      waivers = loadWaivers(scopedRoot, waiverOpts);
       if (!waivers && scopedRoot !== root) {
         curWaiverDir = root;
-        waivers = loadWaivers(root);
+        waivers = loadWaivers(root, waiverOpts);
       }
     } catch (err) {
       waiversError = err instanceof Error ? safeErr(err) : escCtl(String(err));
@@ -1001,10 +1883,22 @@ export function runDoctor(targetDir = ".", options = {}) {
     const n = String(f || "").replace(/\\/g, "/");
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
-  const relFromScoped = (f) =>
-    isRootWaiverFile(f)
-      ? (relative(root, resolve(waivers?.dir || root, ".dsaf/waivers.json")).replace(/\\/g, "/") || ".dsaf/waivers.json")
-      : relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+  const rootCanon = canonicalizePathWithAncestor(root);
+  const ciRelFs = process.platform === "darwin" || process.platform === "win32";
+  const relFromScoped = (f) => {
+    if (isRootWaiverFile(f)) {
+      const waiverAbs = canonicalizePathWithAncestor(resolve(waivers?.dir || root, ".dsaf/waivers.json"));
+      const rel = relative(rootCanon, waiverAbs).replace(/\\/g, "/");
+      const relCmp = ciRelFs ? relative(rootCanon.toLowerCase(), waiverAbs.toLowerCase()).replace(/\\/g, "/") : rel;
+      if (!relCmp || relCmp === ".." || relCmp.startsWith("../") || isAbsolute(relCmp)) return ".dsaf/waivers.json";
+      if (ciRelFs && (rel === ".." || rel.startsWith("../") || isAbsolute(rel))) {
+        const rootPref = rootCanon.endsWith(sep) ? rootCanon : rootCanon + sep;
+        return (waiverAbs.length >= rootPref.length ? waiverAbs.slice(rootPref.length).replace(/\\/g, "/") : "") || ".dsaf/waivers.json";
+      }
+      return rel || ".dsaf/waivers.json";
+    }
+    return relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+  };
   const hookRes = checkTarget(scopedRoot, {
     tier: "all",
     dsCss: rawDsCss,
@@ -1034,10 +1928,11 @@ export function runDoctor(targetDir = ".", options = {}) {
   let tokRawWaived = tokRes.ciFindings?.waived || [];
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const isIgnoredTok = ignoreMatcher(cfg);
-    const cfgDir = cfg.path ? dirname(cfg.path) : root;
+    const cfgDir = canonicalizePathWithAncestor(cfg.path ? dirname(cfg.path) : root);
+    const scopedCanon = canonicalizePathWithAncestor(scopedRoot);
     const keepTok = (item) => {
       if (isRootWaiverFile(item?.file)) return true;
-      const relFromCfg = relative(cfgDir, resolve(scopedRoot, String(item?.file || ""))).replace(/\\/g, "/");
+      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(scopedCanon, String(item?.file || "")))).replace(/\\/g, "/");
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnoredTok(relFromCfg));
     };
     tokActive = tokActive.filter(keepTok);
@@ -1398,7 +2293,14 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: "Provenance file exceeds 5 MB limit." });
         continue;
       }
-      doc = JSON.parse(readFileSync(abs, "utf8"));
+      const decoded = decodeSourceBytes(readFileSync(abs));
+      if (decoded === null) {
+        if (!filterOpts?.skipMalformedManifest?.(provRel, baseRel)) {
+          malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: "Invalid JSON: binary or unsupported text encoding." });
+        }
+        continue;
+      }
+      doc = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       if (!filterOpts?.skipMalformedManifest?.(provRel, baseRel)) {
         malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: `Invalid JSON: ${err.message}` });
@@ -1413,7 +2315,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
     }
     if (Array.isArray(doc?.artifacts)) {
       for (const art of doc.artifacts) {
-        if (art && art.sources && typeof art.sources === "object") {
+        if (art && art.sources && typeof art.sources === "object" && !Array.isArray(art.sources)) {
           const label = String(art.output || provRel);
           for (const [srcRel, exp] of Object.entries(art.sources)) verifySourceHash(label, srcRel, exp);
         }
@@ -1427,30 +2329,93 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
     if (!isReg(abs)) continue;
     try {
       const fd = openSync(abs, "r");
-      let firstLine = "";
+      let hdrText = "";
+      let decodedHdr = null;
+      let bytesRead = 0;
+      const hdrBuf = Buffer.alloc(65_536);
       try {
-        const hdrBuf = Buffer.alloc(16_400);
-        const bytesRead = readSync(fd, hdrBuf, 0, hdrBuf.length, 0);
-        firstLine = hdrBuf.toString("utf8", 0, bytesRead).split(/\r?\n/, 1)[0] || "";
+        bytesRead = readSync(fd, hdrBuf, 0, hdrBuf.length, 0);
+        decodedHdr = decodeSourceBytes(hdrBuf.subarray(0, bytesRead));
       } finally {
         closeSync(fd);
       }
-      if (firstLine.length > 16_384) {
+      if (decodedHdr === null) continue;
+      hdrText = decodedHdr.replace(/^\uFEFF/, "");
+      const firstLine = hdrText.split(/\r?\n/, 1)[0] || "";
+      const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
+      if (!hmStart) continue;
+      const bodyStart = hmStart.index + hmStart[0].length;
+      let scanStart = bodyStart;
+      while (scanStart < hdrText.length && /\s/.test(hdrText[scanStart])) scanStart++;
+      let closeIdx = -1;
+      if (hdrText[scanStart] === "{") {
+        let inStr = false;
+        let esc = false;
+        let firstStarSlashInStr = -1;
+        for (let i = scanStart; i < hdrText.length - 1; i++) {
+          const ch = hdrText[i];
+          if (inStr) {
+            if (ch === "\r" || ch === "\n") {
+              if (firstStarSlashInStr !== -1) {
+                closeIdx = firstStarSlashInStr;
+                break;
+              }
+              inStr = false;
+              esc = false;
+            } else if (esc) {
+              esc = false;
+            } else if (ch === "\\") {
+              esc = true;
+            } else if (ch === '"') {
+              inStr = false;
+              firstStarSlashInStr = -1;
+            } else if (firstStarSlashInStr === -1 && ch === "*" && hdrText[i + 1] === "/") {
+              firstStarSlashInStr = i;
+            }
+          } else if (ch === '"') {
+            inStr = true;
+          } else if (ch === "*" && hdrText[i + 1] === "/") {
+            closeIdx = i;
+            break;
+          }
+        }
+        if (closeIdx === -1) closeIdx = hdrText.indexOf("*/", bodyStart);
+      } else {
+        closeIdx = hdrText.indexOf("*/", bodyStart);
+      }
+      const headerSpan = closeIdx === -1 ? hdrText.length - hmStart.index : closeIdx + 2 - hmStart.index;
+      if ((bytesRead === hdrBuf.length && closeIdx === -1) || headerSpan > 16_384) {
         malformed.push({
           artifact: withBase(bundleRel),
           source: withBase(bundleRel),
-          reason: "Invalid provenance comment header: first line exceeds 16384 characters.",
+          reason: "Invalid provenance comment header: exceeds 16384 characters.",
         });
         continue;
       }
-      const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
-      if (!hmStart) continue;
-      const closeIdx = firstLine.indexOf("*/", hmStart.index + hmStart[0].length);
-      if (closeIdx === -1) continue;
-      const bodyStr = firstLine.slice(hmStart.index + hmStart[0].length, closeIdx).trim();
-      if (!(bodyStr.startsWith("{") && bodyStr.endsWith("}"))) continue;
+      if (closeIdx === -1) {
+        if (hdrText[scanStart] === "{") {
+          malformed.push({
+            artifact: withBase(bundleRel),
+            source: withBase(bundleRel),
+            reason: "Invalid provenance comment header: unterminated JSON block comment.",
+          });
+        }
+        continue;
+      }
+      const bodyStr = hdrText.slice(bodyStart, closeIdx).trim();
+      if (!bodyStr.startsWith("{")) continue;
       const meta = JSON.parse(bodyStr);
-      const srcMap = meta?.sources || meta?.sourceHashes || meta;
+      const hasSources = isPlainObj(meta) && Object.hasOwn(meta, "sources");
+      const hasSourceHashes = isPlainObj(meta) && Object.hasOwn(meta, "sourceHashes");
+      const srcMap = isPlainObj(meta)
+        ? isPlainObj(meta.sources)
+          ? meta.sources
+          : isPlainObj(meta.sourceHashes)
+          ? meta.sourceHashes
+          : !hasSources && !hasSourceHashes
+          ? meta
+          : null
+        : null;
       if (srcMap && typeof srcMap === "object" && !Array.isArray(srcMap)) {
         for (const [srcRel, exp] of Object.entries(srcMap)) verifySourceHash(bundleRel, srcRel, exp);
       }
@@ -1491,7 +2456,11 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
     if (statSync(manifestAbs).size > 5_000_000) {
       throw new Error(`Manifest file exceeds 5 MB limit: ${reportedManifest}`);
     }
-    manifestDoc = JSON.parse(readFileSync(manifestAbs, "utf8"));
+    const decoded = decodeSourceBytes(readFileSync(manifestAbs));
+    if (decoded === null) {
+      throw new Error("Binary or unsupported text encoding.");
+    }
+    manifestDoc = JSON.parse(decoded.replace(/^\uFEFF/, ""));
   } catch (err) {
     return {
       manifestFound: true,
@@ -1551,12 +2520,13 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
 
 function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularFile, isWithinRoot, rawReceipts = null) {
   const cfgIgnored = config?.ignores?.length ? ignoreMatcher(config) : null;
-  const cfgDir = config?.path ? dirname(config.path) : root;
+  const cfgDir = canonicalizePathWithAncestor(config?.path ? dirname(config.path) : root);
+  const rootCanon = canonicalizePathWithAncestor(root);
   const isIgnoredRootRel = (relPath) => {
     if (!cfgIgnored || !relPath) return false;
     const raw = String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
     if (!raw || isAbsolute(raw) || raw.split(/[\\/]/).includes("..")) return false;
-    const relCfg = relative(cfgDir, resolve(root, raw)).replace(/\\/g, "/");
+    const relCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(rootCanon, raw))).replace(/\\/g, "/");
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
   };
   const inScopeRel = (relPath) => {
@@ -1571,12 +2541,21 @@ function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularF
       if (cleanScope && !inScopeRel(src) && (!item?.path || !inScopeRel(item.path))) return false;
       return true;
     });
+  const filteredChanged = rawReceipts ? filterReceiptList(rawReceipts.changed) : [];
+  const filteredMissing = rawReceipts ? filterReceiptList(rawReceipts.missing) : [];
+  const filteredMalformed = rawReceipts ? filterReceiptList(rawReceipts.malformed) : [];
+  const filteredCheckedEntries = rawReceipts && Array.isArray(rawReceipts.checkedEntries) ? filterReceiptList(rawReceipts.checkedEntries) : null;
+  const filteredSources = filteredCheckedEntries
+    ? [...new Set([...filteredCheckedEntries.map((x) => x.source), ...filteredMalformed.map((x) => x.source)].filter(Boolean))]
+    : rawReceipts?.sourcesRead || [];
   const receipts = rawReceipts
     ? {
         ...rawReceipts,
-        changed: filterReceiptList(rawReceipts.changed),
-        missing: filterReceiptList(rawReceipts.missing),
-        malformed: filterReceiptList(rawReceipts.malformed),
+        checked: filteredCheckedEntries ? filteredCheckedEntries.length : rawReceipts.checked,
+        sourcesRead: filteredSources,
+        changed: filteredChanged,
+        missing: filteredMissing,
+        malformed: filteredMalformed,
       }
     : null;
   const scopeIsDir = Boolean(cleanScope && scopedRoot !== root && existsSync(scopedRoot) && statSync(scopedRoot).isDirectory());
@@ -1658,7 +2637,7 @@ export function integrityFindings(targetDir, options = {}) {
     if (!isRegularFile(p)) return null;
     const st = statSync(p);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(p, "utf8");
+    return decodeSourceBytes(readFileSync(p));
   };
   const { cleanScope, scopedRoot } = resolveDoctorScope(root, options.scope);
   const out = [];
@@ -1805,6 +2784,7 @@ async function main() {
   }
   const { scopedRoot } = resolveDoctorScope(absRoot, values.scope);
   const cliDsCss = values["ds-css"] || [];
+  for (const val of cliDsCss) assertNotFlagValue(val, "--ds-css");
   if (cliDsCss.some((x) => typeof x !== "string" || x.trim().length === 0 || x.split(",").some((p) => p.trim().length === 0))) {
     throw new Error("Parameter '--ds-css' must be a non-empty file path.");
   }

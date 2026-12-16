@@ -9,10 +9,27 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeFileReceipt } from "./audit-diff.mjs";
+import { loadWaivers } from "./ci-report.mjs";
 import { installAgentHook } from "./dsaf-hook.mjs";
+
+function trySymlink(target, linkPath, type = "file", allowBroken = false) {
+  const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
+  try {
+    symlinkSync(target, linkPath, linkType);
+    return true;
+  } catch (err) {
+    if (
+      process.platform === "win32" &&
+      (err?.code === "EPERM" || err?.code === "EACCES" || (allowBroken && err?.code === "ENOENT"))
+    ) {
+      return false;
+    }
+    throw err;
+  }
+}
 
 export function runSelfTest({
   DOCTOR_MODULE_URL,
@@ -269,9 +286,10 @@ export function runSelfTest({
     // 8. Round 10 regression (R10-A1-03): --scope must reject parent traversal & escaping symlinks
     const r10Outside = join(scratch, "r10-doc-outside");
     mkdirSync(r10Outside, { recursive: true });
-    symlinkSync(r10Outside, join(r4ScopeDir, "escape-link"));
     assert.throws(() => runDoctor(join(r4ScopeDir, "apps"), { scope: "..", offline: true }), /escapes target root/);
-    assert.throws(() => runDoctor(r4ScopeDir, { scope: "escape-link", offline: true }), /escapes target root/);
+    if (trySymlink(r10Outside, join(r4ScopeDir, "escape-link"), "dir")) {
+      assert.throws(() => runDoctor(r4ScopeDir, { scope: "escape-link", offline: true }), /escapes target root/);
+    }
 
     // 9. Round 11 regression (R11-A1-04): --scope "/" must reject escape; intra-repo absolute path must work cleanly
     assert.throws(() => runDoctor(r4ScopeDir, { scope: "/", offline: true }), /escapes target root/);
@@ -284,15 +302,16 @@ export function runSelfTest({
 
     // 10. Round 12 regression (R12-A1-01): symlinked target + canonical realpath --scope must not emit ../ traversal samples
     const r12DocLink = join(scratch, "r12-doc-link");
-    symlinkSync(r4ScopeDir, r12DocLink);
-    const r12RealWeb = realpathSync(join(r4ScopeDir, "apps/web"));
-    const r12RealRoot = realpathSync(r4ScopeDir);
-    const r12ScopedRes = runDoctor(r12DocLink, { scope: r12RealWeb, cachePath: cacheUp, offline: true });
-    const r12ScopedHygiene = r12ScopedRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
-    assert.ok(r12ScopedHygiene.samples.length > 0 && r12ScopedHygiene.samples.every((s) => s.startsWith("apps/web/")));
-    const r12RootRes = runDoctor(r12DocLink, { scope: r12RealRoot, cachePath: cacheUp, offline: true });
-    const r12RootHygiene = r12RootRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
-    assert.ok(r12RootHygiene.samples.length > 0 && r12RootHygiene.samples.every((s) => !s.startsWith("../")));
+    if (trySymlink(r4ScopeDir, r12DocLink, "dir")) {
+      const r12RealWeb = realpathSync(join(r4ScopeDir, "apps/web"));
+      const r12RealRoot = realpathSync(r4ScopeDir);
+      const r12ScopedRes = runDoctor(r12DocLink, { scope: r12RealWeb, cachePath: cacheUp, offline: true });
+      const r12ScopedHygiene = r12ScopedRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r12ScopedHygiene.samples.length > 0 && r12ScopedHygiene.samples.every((s) => s.startsWith("apps/web/")));
+      const r12RootRes = runDoctor(r12DocLink, { scope: r12RealRoot, cachePath: cacheUp, offline: true });
+      const r12RootHygiene = r12RootRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r12RootHygiene.samples.length > 0 && r12RootHygiene.samples.every((s) => !s.startsWith("../")));
+    }
 
     // 11. Round 13 regression (R13-A1-02): auto-update workflow and commented workflows must not satisfy ci_regression_gate
     const r13AutoUpOnly = join(scratch, "r13-autoup-only");
@@ -360,14 +379,14 @@ export function runSelfTest({
     mkdirSync(join(r15DocDir, ".dsaf-guardrails/check-design-discipline.mjs"), { recursive: true });
     mkdirSync(join(r15DocDir, ".claude/settings.json"), { recursive: true });
     mkdirSync(join(r15DocDir, ".cursor"), { recursive: true });
-    writeFileSync(join(r15DocDir, ".cursor/hooks.json"), JSON.stringify({ cmd: "npx -y @cyberskill/dsaf@latest hook stdin --tier floor" }));
+    writeFileSync(join(r15DocDir, ".cursor/hooks.json"), JSON.stringify({ command: "npx -y @cyberskill/dsaf@latest hook stdin --tier floor" }));
     const r15Doc = runDoctor(r15DocDir, { cachePath: cacheUp, offline: true });
     assert.equal(r15Doc.checks.find((c) => c.id === "edit_time_hook").status, "OK", "Versioned @cyberskill/dsaf@latest hook must satisfy edit_time_hook");
     assert.equal(r15Doc.checks.find((c) => c.id === "cli_and_guardrail_parity").status, "WARN", "Directory at guardrail script path must WARN without EISDIR crash");
 
     const r15PinnedDir = join(scratch, "r15-pinned-hook");
     mkdirSync(join(r15PinnedDir, ".claude"), { recursive: true });
-    writeFileSync(join(r15PinnedDir, ".claude/settings.json"), JSON.stringify({ cmd: `npx -y @cyberskill/dsaf@${DOCTOR_VERSION} hook stdin` }));
+    writeFileSync(join(r15PinnedDir, ".claude/settings.json"), JSON.stringify({ command: `npx -y @cyberskill/dsaf@${DOCTOR_VERSION} hook stdin` }));
     assert.equal(runDoctor(r15PinnedDir, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "edit_time_hook").status, "OK");
 
     // Round 16 regression (R16-A1-05): --out "" / "   " / <existing-dir> must fail upfront with exit 2
@@ -419,13 +438,14 @@ export function runSelfTest({
     // Round 19 regression (R19-A1-05): broken symlink --out / ancestor rejects BEFORE writing HOME/.dsaf/update-check.json
     const r19DocHome = join(scratch, "r19-doc-home");
     mkdirSync(r19DocHome, { recursive: true });
-    symlinkSync(join(scratch, "missing-out-dir"), join(scratch, "broken-doc-dir"));
-    const brokenOutRun = spawnSync(process.execPath, [docSelfPath, r18DocDir, "--out", join(scratch, "broken-doc-dir/report.json")], {
-      env: { ...process.env, HOME: r19DocHome, USERPROFILE: r19DocHome, DSAF_NO_UPDATE_CHECK: "0" },
-      encoding: "utf8",
-    });
-    assert.equal(brokenOutRun.status, 2);
-    assert.equal(existsSync(join(r19DocHome, ".dsaf/update-check.json")), false);
+    if (trySymlink(join(scratch, "missing-out-dir"), join(scratch, "broken-doc-dir"), "dir", true)) {
+      const brokenOutRun = spawnSync(process.execPath, [docSelfPath, r18DocDir, "--out", join(scratch, "broken-doc-dir/report.json")], {
+        env: { ...process.env, HOME: r19DocHome, USERPROFILE: r19DocHome, DSAF_NO_UPDATE_CHECK: "0" },
+        encoding: "utf8",
+      });
+      assert.equal(brokenOutRun.status, 2);
+      assert.equal(existsSync(join(r19DocHome, ".dsaf/update-check.json")), false);
+    }
 
     // Round 21 regressions (R21-A1-L5, R21-A1-L7, R21-A1-L8):
     // 1. Ahead-of-latest cache wording must not claim 'matches latest'
@@ -475,9 +495,10 @@ export function runSelfTest({
     const r25DocSecret = join(scratch, "r25-doc-secret.json");
     const r25DocLiveSym = join(scratch, "r25-doc-live-sym.json");
     writeFileSync(r25DocSecret, '{"untouched":true}');
-    symlinkSync(r25DocSecret, r25DocLiveSym);
-    assert.equal(spawnSync(process.execPath, [docSelfPath, r18DocDir, "--offline", "--out", r25DocLiveSym], { encoding: "utf8" }).status, 2);
-    assert.equal(readFileSync(r25DocSecret, "utf8"), '{"untouched":true}');
+    if (trySymlink(r25DocSecret, r25DocLiveSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [docSelfPath, r18DocDir, "--offline", "--out", r25DocLiveSym], { encoding: "utf8" }).status, 2);
+      assert.equal(readFileSync(r25DocSecret, "utf8"), '{"untouched":true}');
+    }
 
     const r25EscOutDir = join(scratch, "r25-esc-outside");
     const r25EscTarget = join(r25EscOutDir, "doc.json");
@@ -485,16 +506,18 @@ export function runSelfTest({
     mkdirSync(r25EscOutDir, { recursive: true });
     mkdirSync(r25DocRepo, { recursive: true });
     writeFileSync(r25EscTarget, '{"untouched":true}');
-    symlinkSync(r25EscOutDir, join(r25DocRepo, "linked-dir"));
-    assert.equal(
-      spawnSync(process.execPath, [docSelfPath, r25DocRepo, "--offline", "--out", join(r25DocRepo, "linked-dir/doc.json")], { encoding: "utf8" }).status,
-      2
-    );
-    assert.equal(readFileSync(r25EscTarget, "utf8"), '{"untouched":true}');
+    if (trySymlink(r25EscOutDir, join(r25DocRepo, "linked-dir"), "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [docSelfPath, r25DocRepo, "--offline", "--out", join(r25DocRepo, "linked-dir/doc.json")], { encoding: "utf8" }).status,
+        2
+      );
+      assert.equal(readFileSync(r25EscTarget, "utf8"), '{"untouched":true}');
+    }
 
     const r25DocCliSym = join(scratch, "r25-doc-cli-sym.mjs");
-    symlinkSync(docSelfPath, r25DocCliSym);
-    assert.equal(spawnSync(process.execPath, [r25DocCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(docSelfPath, r25DocCliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25DocCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 36 (R35-A1-M2): non-design config JSON files matching token/variable names must not satisfy tokens_and_docs_freshness
     const r36NoTok = join(scratch, "r36-non-design-json");
@@ -518,16 +541,18 @@ export function runSelfTest({
     writeFileSync(join(r42SymRoot, "shared/design-tokens.json"), JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }));
     writeFileSync(join(r42SymRoot, "shared/vars.css"), ":root { --ink: #111111; }\n");
     writeFileSync(join(r42ExtSecret, "tokens.json"), JSON.stringify({ color: { bad: { $type: "color", $value: "#ff0000" } } }));
-    symlinkSync(join(r42SymRoot, "shared"), join(r42SymRoot, "linked-dir"));
-    symlinkSync(join(r42SymRoot, "shared/vars.css"), join(r42SymRoot, "styles/tokens.css"));
-    symlinkSync(r42SymRoot, join(r42SymRoot, "styles/loop-parent"));
-    symlinkSync(join(r42ExtSecret, "tokens.json"), join(r42SymRoot, "styles/design-tokens.json"));
+    const r42OkDir = trySymlink(join(r42SymRoot, "shared"), join(r42SymRoot, "linked-dir"), "dir");
+    const r42OkCss = trySymlink(join(r42SymRoot, "shared/vars.css"), join(r42SymRoot, "styles/tokens.css"), "file");
+    trySymlink(r42SymRoot, join(r42SymRoot, "styles/loop-parent"), "dir");
+    const r42OkExt = trySymlink(join(r42ExtSecret, "tokens.json"), join(r42SymRoot, "styles/design-tokens.json"), "file");
     const r42SymToks = findTokenFiles(r42SymRoot);
-    assert.ok(r42SymToks.includes("linked-dir/design-tokens.json"), "R42 A1-L2: symlinked token dir must be traversed");
-    assert.ok(r42SymToks.includes("styles/tokens.css"), "R42 A1-L2: symlinked CSS token file must be detected");
-    assert.equal(r42SymToks.includes("styles/design-tokens.json"), false, "R42 A1-L2: external symlinked token file must be ignored");
-    const r42SymDoc = runDoctor(r42SymRoot, { cachePath: cacheUp, offline: true });
-    assert.equal(r42SymDoc.checks.find((c) => c.id === "tokens_and_docs_freshness").status, "OK");
+    if (r42OkDir) assert.ok(r42SymToks.includes("linked-dir/design-tokens.json"), "R42 A1-L2: symlinked token dir must be traversed");
+    if (r42OkCss) assert.ok(r42SymToks.includes("styles/tokens.css"), "R42 A1-L2: symlinked CSS token file must be detected");
+    if (r42OkExt) assert.equal(r42SymToks.includes("styles/design-tokens.json"), false, "R42 A1-L2: external symlinked token file must be ignored");
+    if (r42OkDir || r42OkCss) {
+      const r42SymDoc = runDoctor(r42SymRoot, { cachePath: cacheUp, offline: true });
+      assert.equal(r42SymDoc.checks.find((c) => c.id === "tokens_and_docs_freshness").status, "OK");
+    }
 
     // Round 43 (R42-A1-L2): external symlinks in checks 1-4 (.dsaf-guardrails, DESIGN.md, hooks, .github/workflows) must be ignored
     const r43ExtConf = join(scratch, "r43-ext-conf");
@@ -540,14 +565,14 @@ export function runSelfTest({
     writeFileSync(join(r43ExtConf, "AGENTS.md"), "# Ext\n");
     writeFileSync(join(r43ExtConf, "claude.json"), JSON.stringify({ hooks: { PostToolUse: [{ command: "npx @cyberskill/dsaf hook" }] } }));
     writeFileSync(join(r43ExtConf, "workflows/ci.yml"), "steps:\n  - uses: cyberskill-official/dsaf@v2026\n");
-    symlinkSync(join(r43ExtConf, "check-design-discipline.mjs"), join(r43DocRoot, ".dsaf-guardrails/check-design-discipline.mjs"));
-    symlinkSync(join(r43ExtConf, "AGENTS.md"), join(r43DocRoot, "AGENTS.md"));
-    symlinkSync(join(r43ExtConf, "claude.json"), join(r43DocRoot, ".claude/settings.json"));
-    symlinkSync(join(r43ExtConf, "workflows"), join(r43DocRoot, ".github/workflows"));
+    const r43OkGuard = trySymlink(join(r43ExtConf, "check-design-discipline.mjs"), join(r43DocRoot, ".dsaf-guardrails/check-design-discipline.mjs"), "file");
+    trySymlink(join(r43ExtConf, "AGENTS.md"), join(r43DocRoot, "AGENTS.md"), "file");
+    const r43OkHook = trySymlink(join(r43ExtConf, "claude.json"), join(r43DocRoot, ".claude/settings.json"), "file");
+    const r43OkWf = trySymlink(join(r43ExtConf, "workflows"), join(r43DocRoot, ".github/workflows"), "dir");
     const r43DocRes = runDoctor(r43DocRoot, { cachePath: cacheUp, offline: true });
-    assert.equal(r43DocRes.checks.find((c) => c.id === "cli_and_guardrail_parity").status, "WARN");
-    assert.equal(r43DocRes.checks.find((c) => c.id === "edit_time_hook").status, "WARN");
-    assert.equal(r43DocRes.checks.find((c) => c.id === "ci_regression_gate").status, "WARN");
+    if (r43OkGuard) assert.equal(r43DocRes.checks.find((c) => c.id === "cli_and_guardrail_parity").status, "WARN");
+    if (r43OkHook) assert.equal(r43DocRes.checks.find((c) => c.id === "edit_time_hook").status, "WARN");
+    if (r43OkWf) assert.equal(r43DocRes.checks.find((c) => c.id === "ci_regression_gate").status, "WARN");
 
     // Round 48 (A1-M1: Check 6 must skip symlinks escaping target root)
     const r48Out = join(scratch, "r48-outside");
@@ -557,26 +582,30 @@ export function runSelfTest({
     writeFileSync(join(r48Out, "leak.css"), ".bad:focus { outline: none; color: #ff00aa; }\n");
     writeFileSync(join(r48Out, "sub/dir-leak.css"), ".dir-bad:focus { outline: none; }\n");
     writeFileSync(join(r48Repo, "src/ok.css"), ".ok:focus-visible { outline: 2px solid var(--focus); }\n");
-    symlinkSync(join(r48Out, "leak.css"), join(r48Repo, "src/leak-link.css"));
-    symlinkSync(join(r48Out, "sub"), join(r48Repo, "src/ext-dir"));
-    const r48DocRes = runDoctor(r48Repo, { cachePath: cacheUp, offline: true });
-    const r48Hygiene = r48DocRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
-    assert.equal(r48Hygiene?.status, "OK", "R48 A1-M1: doctor Check 6 must ignore symlinks escaping target root");
+    const r48OkFile = trySymlink(join(r48Out, "leak.css"), join(r48Repo, "src/leak-link.css"), "file");
+    const r48OkDir = trySymlink(join(r48Out, "sub"), join(r48Repo, "src/ext-dir"), "dir");
+    if (r48OkFile || r48OkDir) {
+      const r48DocRes = runDoctor(r48Repo, { cachePath: cacheUp, offline: true });
+      const r48Hygiene = r48DocRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r48Hygiene?.status, "OK", "R48 A1-M1: doctor Check 6 must ignore symlinks escaping target root");
+    }
 
     // Round 56 (A1-L1: root-level intra-repo symlink target starting with '..' must NOT be falsely rejected):
     const r56DotRepo = join(scratch, "r56-dotdot-repo");
     mkdirSync(join(r56DotRepo, "..theme"), { recursive: true });
     writeFileSync(join(r56DotRepo, "..tokens.css"), ":root { --surface: #ffffff; }\n");
-    symlinkSync(join(r56DotRepo, "..tokens.css"), join(r56DotRepo, "tokens.css"));
+    const r56OkTok = trySymlink(join(r56DotRepo, "..tokens.css"), join(r56DotRepo, "tokens.css"), "file");
     writeFileSync(join(r56DotRepo, "..theme/tokens.css"), ":root { --accent: #1d4ed8; }\n");
-    symlinkSync(join(r56DotRepo, "..theme"), join(r56DotRepo, "linked-theme"));
+    const r56OkDir = trySymlink(join(r56DotRepo, "..theme"), join(r56DotRepo, "linked-theme"), "dir");
     writeFileSync(join(r56DotRepo, "..bad.css"), ".bad:focus { outline: none; }\n");
-    symlinkSync(join(r56DotRepo, "..bad.css"), join(r56DotRepo, "bad.css"));
+    const r56OkBad = trySymlink(join(r56DotRepo, "..bad.css"), join(r56DotRepo, "bad.css"), "file");
     const r56TokMatches = findTokenFiles(r56DotRepo);
-    assert.ok(r56TokMatches.includes("tokens.css"), "R56 A1-L1: findTokenFiles must include symlink to root ..tokens.css");
-    assert.ok(r56TokMatches.includes("linked-theme/tokens.css"), "R56 A1-L1: findTokenFiles must traverse symlink to root ..theme");
-    const r56DocHygiene = runDoctor(r56DotRepo, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "waiver_and_floor_hygiene");
-    assert.equal(r56DocHygiene?.status, "ACTION", "R56 A1-L1: runDoctor Check 6 must scan symlink to root ..bad.css");
+    if (r56OkTok) assert.ok(r56TokMatches.includes("tokens.css"), "R56 A1-L1: findTokenFiles must include symlink to root ..tokens.css");
+    if (r56OkDir) assert.ok(r56TokMatches.includes("linked-theme/tokens.css"), "R56 A1-L1: findTokenFiles must traverse symlink to root ..theme");
+    if (r56OkBad) {
+      const r56DocHygiene = runDoctor(r56DotRepo, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r56DocHygiene?.status, "ACTION", "R56 A1-L1: runDoctor Check 6 must scan symlink to root ..bad.css");
+    }
 
     // Round 57 (A1-M3 dsaf-regression-gate.yml parity & A1-L3 multi-version v-prefix formatting):
     const r57GateRepo = join(scratch, "r57-gate-repo");
@@ -822,11 +851,12 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       mkdirSync(join(dmSymRepo, "src"), { recursive: true });
       writeFileSync(join(dmSymRepo, "src/tokens.css"), ":root { --ink: #0f172a; }\n");
       writeFileSync(join(dmExtDir, "DESIGN.md"), "---\ncolors:\n  canvas: '#ffffff'\n  ink: '#cbd5e1'\n---\n");
-      symlinkSync(join(dmExtDir, "DESIGN.md"), join(dmSymRepo, "DESIGN.md"));
-      const dmSymRes = runDoctor(dmSymRepo, { cachePath: cacheUp, offline: true });
-      const dmSymChk = dmSymRes.checks.find((c) => c.id === "tokens_and_docs_freshness");
-      assert.equal(dmSymChk?.designMdSummary, undefined, "External symlinked DESIGN.md must be ignored");
-      assert.equal(dmSymChk?.status, "OK");
+      if (trySymlink(join(dmExtDir, "DESIGN.md"), join(dmSymRepo, "DESIGN.md"), "file")) {
+        const dmSymRes = runDoctor(dmSymRepo, { cachePath: cacheUp, offline: true });
+        const dmSymChk = dmSymRes.checks.find((c) => c.id === "tokens_and_docs_freshness");
+        assert.equal(dmSymChk?.designMdSummary, undefined, "External symlinked DESIGN.md must be ignored");
+        assert.equal(dmSymChk?.status, "OK");
+      }
     }
 
     // Wave 3B: SHA-256 waiver & N/A evidence receipt verification + --refresh-receipts
@@ -938,12 +968,13 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       mkdirSync(join(extWaiverRepo, "src"), { recursive: true });
       writeFileSync(join(extWaiverRepo, "src/tokens.css"), ":root { --ink: #111827; }\n");
       writeFileSync(join(rcOutside, "ext-waivers.json"), JSON.stringify({ waivers: [{ id: "x", evidence: { "src/tokens.css": "sha256:bad" } }] }));
-      symlinkSync(join(rcOutside, "ext-waivers.json"), join(extWaiverRepo, ".dsaf/waivers.json"));
-      const extSymRes = runDoctor(extWaiverRepo, { cachePath: cacheUp, offline: true });
-      const extSymChk = extSymRes.checks.find((c) => c.id === "receipt_drift");
-      assert.equal(extSymChk?.status, "ACTION");
-      assert.equal(extSymChk?.malformed.length, 1);
-      assert.equal(extSymChk?.checked, 0, "External symlinked .dsaf/waivers.json must never be read");
+      if (trySymlink(join(rcOutside, "ext-waivers.json"), join(extWaiverRepo, ".dsaf/waivers.json"), "file")) {
+        const extSymRes = runDoctor(extWaiverRepo, { cachePath: cacheUp, offline: true });
+        const extSymChk = extSymRes.checks.find((c) => c.id === "receipt_drift");
+        assert.equal(extSymChk?.status, "ACTION");
+        assert.equal(extSymChk?.malformed.length, 1);
+        assert.equal(extSymChk?.checked, 0, "External symlinked .dsaf/waivers.json must never be read");
+      }
 
       const badJsonRepo = join(scratch, "w3b-bad-json");
       mkdirSync(join(badJsonRepo, ".dsaf"), { recursive: true });
@@ -1018,11 +1049,12 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       );
       assert.equal(JSON.parse(readFileSync(refreshOut, "utf8")).refreshedCount, 2);
       const refreshSymOut = join(rcRepo, ".dsaf/refreshed-sym.json");
-      symlinkSync(join(rcOutside, "ext-waivers.json"), refreshSymOut);
-      assert.equal(
-        spawnSync(process.execPath, [docSelfPath, rcRepo, "--refresh-receipts", "--out", refreshSymOut, "--offline"], { encoding: "utf8" }).status,
-        2
-      );
+      if (trySymlink(join(rcOutside, "ext-waivers.json"), refreshSymOut, "file")) {
+        assert.equal(
+          spawnSync(process.execPath, [docSelfPath, rcRepo, "--refresh-receipts", "--out", refreshSymOut, "--offline"], { encoding: "utf8" }).status,
+          2
+        );
+      }
 
       // 7. Security: repo-controlled strings cannot start a log line or drive the terminal (text output and fatal printer)
       const LF = String.fromCharCode(10);
@@ -1335,6 +1367,1681 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r22UnusedChk = r22DocUnused.checks.find((c) => c.id === "waiver_and_floor_hygiene");
       assert.equal(r22UnusedChk?.status, "ACTION", "R22-ENG-L3: error-promoted dsaf/unused-ignore must trigger ACTION in doctor");
       assert.match(r22UnusedChk?.detail || "", /1 Floor finding\(s\)/, "R22-ENG-L3: error-promoted dsaf/unused-ignore must count as 1 Floor finding");
+
+      // Round 1 regressions (C-04, C-06, C-36, C-37)
+      // C-06 / #23-1: symlinked root (e.g. macOS /var/folders -> /private/var/folders) accepts in-root waiversPath/scoresPath while rejecting escapes
+      const r1RealRoot = join(scratch, "r1-real-doc-root");
+      const r1SymRoot = join(scratch, "r1-sym-doc-root");
+      const r1OutEsc = join(scratch, "r1-doc-esc");
+      mkdirSync(r1RealRoot, { recursive: true });
+      mkdirSync(r1OutEsc, { recursive: true });
+      writeFileSync(join(r1RealRoot, "ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(join(r1OutEsc, "secret.json"), "{}");
+      if (trySymlink(r1RealRoot, r1SymRoot, "dir")) {
+        const r1EscFileSym = trySymlink(join(r1OutEsc, "secret.json"), join(r1RealRoot, "link-esc.json"), "file");
+        assert.doesNotThrow(
+          () => runDoctor(r1SymRoot, { offline: true, waiversPath: "custom-waivers.json", scoresPath: "custom-scores.json" }),
+          "C-06: symlinked target root must allow relative waiversPath/scoresPath"
+        );
+        assert.throws(() => runDoctor(r1SymRoot, { offline: true, waiversPath: "../outside.json" }), /escapes target root/i);
+        if (r1EscFileSym) {
+          assert.throws(() => runDoctor(r1SymRoot, { offline: true, waiversPath: "link-esc.json" }), /escapes target root/i);
+        }
+      }
+
+      // C-04 / C2-17: custom/* rule waivers in .dsaf/waivers.json with customRules in dsaf.config.json pass cleanly
+      const r1CustomDir = join(scratch, "r1-custom-waiver");
+      mkdirSync(join(r1CustomDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r1CustomDir, "app.css"), ".x { opacity: 0.9; }\n");
+      writeFileSync(
+        join(r1CustomDir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-opacity", message: "No opacity", level: "warn", declaration: { property: "opacity" } }] })
+      );
+      writeFileSync(join(r1CustomDir, ".dsaf/waivers.json"), JSON.stringify({ waivers: [{ rule: "custom/no-opacity", files: ["app.css"], owner: "eng", reason: "Allowed alpha test" }] }));
+      const r1CustomDoc = runDoctor(r1CustomDir, { offline: true });
+      assert.equal(r1CustomDoc.passed, true, `C2-17: doctor with valid customRules waiver must pass: ${JSON.stringify(r1CustomDoc.checks)}`);
+      assert.equal(r1CustomDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C2-17: waiver_and_floor_hygiene must be OK");
+
+      // C2-10: minified >16KB dist/tokens.css without provenance header must not false-positive dsaf/provenance-stale
+      const r2MinBundle = join(scratch, "r2-min-bundle");
+      mkdirSync(join(r2MinBundle, "dist"), { recursive: true });
+      writeFileSync(join(r2MinBundle, "dist/tokens.css"), `:root{${"--c:#fff;".repeat(2500)}}\n`);
+      const r2MinDoc = runDoctor(r2MinBundle, { offline: true });
+      assert.equal(r2MinDoc.checks.find((c) => c.id === "artifact_provenance")?.status, "OK", "C2-10: plain minified dist/tokens.css must be OK");
+      assert.equal(integrityFindings(r2MinBundle).some((f) => f.ruleId === "dsaf/provenance-stale"), false);
+      writeFileSync(join(r2MinBundle, "dist/tokens.css"), `/* @dsaf-provenance: ${"a".repeat(16_450)} */\n`);
+      const r2OversizeProv = runDoctor(r2MinBundle, { offline: true });
+      assert.equal(r2OversizeProv.checks.find((c) => c.id === "artifact_provenance")?.status, "WARN", "C2-10 control: >16KB provenance header still warns");
+
+      // C2-19: symlinked root deduplicates canonical receipt paths and avoids ../ display paths
+      const r2SymRecReal = join(scratch, "r2-sym-rec-real");
+      const r2SymRecLink = join(scratch, "r2-sym-rec-link");
+      mkdirSync(r2SymRecReal, { recursive: true });
+      writeFileSync(join(r2SymRecReal, "ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(join(r2SymRecReal, "scores.json"), JSON.stringify({ evidence: { "ok.css": computeFileReceipt(r2SymRecReal, "ok.css") } }));
+      if (trySymlink(r2SymRecReal, r2SymRecLink, "dir")) {
+        const r2SymRecDoc = runDoctor(r2SymRecLink, { offline: true, scoresPath: join(r2SymRecReal, "scores.json") });
+        const r2SymRecChk = r2SymRecDoc.checks.find((c) => c.id === "receipt_drift");
+        assert.equal(r2SymRecChk?.checked, 1, `C2-19: symlinked root must not double-count scores.json: ${JSON.stringify(r2SymRecChk)}`);
+        assert.match(r2SymRecChk?.detail || "", /across scores\.json:/, "C2-19: receipt display path must normalize to scores.json");
+        assert.equal((r2SymRecChk?.detail || "").includes(".."), false);
+      }
+
+      // C-36 / #23-13: findTokenFiles ignores symlinked targets under tests/ or dist/, and receipt_drift recomputes checked after scope filtering
+      const r1ScopeDoc = join(scratch, "r1-scope-receipt");
+      mkdirSync(join(r1ScopeDoc, "apps/web"), { recursive: true });
+      mkdirSync(join(r1ScopeDoc, "apps/other/.dsaf"), { recursive: true });
+      mkdirSync(join(r1ScopeDoc, "tests"), { recursive: true });
+      mkdirSync(join(r1ScopeDoc, "dist"), { recursive: true });
+      writeFileSync(join(r1ScopeDoc, "apps/web/tokens.css"), ":root { --c-bg: #ffffff; }\n");
+      writeFileSync(join(r1ScopeDoc, "tests/bad.tokens.json"), JSON.stringify({ bg: { $type: "color", $value: "#ff00aa" } }));
+      writeFileSync(join(r1ScopeDoc, "dist/bundle.tokens.json"), JSON.stringify({ bg: { $type: "color", $value: "#ff00aa" } }));
+      trySymlink(join(r1ScopeDoc, "tests/bad.tokens.json"), join(r1ScopeDoc, "apps/web/sym-test.tokens.json"), "file");
+      trySymlink(join(r1ScopeDoc, "dist"), join(r1ScopeDoc, "apps/web/sym-dist"), "dir");
+      const foundToks = findTokenFiles(join(r1ScopeDoc, "apps/web"));
+      assert.deepEqual(foundToks, ["tokens.css"], `C-36: symlink to tests/ or dist/ must be ignored by findTokenFiles: ${foundToks}`);
+
+      const recTarget = join(r1ScopeDoc, "apps/other/doc.md");
+      writeFileSync(recTarget, "verified\n");
+      writeFileSync(join(r1ScopeDoc, "apps/other/scores.json"), JSON.stringify({ evidence: { "apps/other/doc.md": computeFileReceipt(r1ScopeDoc, "apps/other/doc.md") } }));
+      const scopedDocRes = runDoctor(r1ScopeDoc, { offline: true, scope: "apps/web", scoresPath: "apps/other/scores.json" });
+      const recChk = scopedDocRes.checks.find((c) => c.id === "receipt_drift");
+      assert.equal(recChk?.checked, 0, "C-36: out-of-scope receipts must not inflate receipt_drift checked count");
+
+      // C-37 / #23-14: --ds-css flag-like values rejected with exit 2
+      const docCli = fileURLToPath(DOCTOR_MODULE_URL);
+      const dsCssFlagRun = spawnSync(process.execPath, [docCli, r1ScopeDoc, "--ds-css=--json"], { encoding: "utf8" });
+      assert.equal(dsCssFlagRun.status, 2, "C-37: --ds-css=--json must exit 2");
+      assert.match(dsCssFlagRun.stderr, /looks like a CLI flag/i);
+      const dsCssSpaceFlagRun = spawnSync(process.execPath, [docCli, r1ScopeDoc, "--ds-css", "--json"], { encoding: "utf8" });
+      assert.equal(dsCssSpaceFlagRun.status, 2, "C-37: --ds-css --json must exit 2");
+
+      // R3-08 / C3-06 (incomplete C2-10): compact /* @dsaf-provenance: ... */ / /* @ds-bundle: ... */ headers on >16KB minified single-line bundles
+      const r3ProvDir = join(scratch, "r3-prov-compact");
+      mkdirSync(join(r3ProvDir, "tokens"), { recursive: true });
+      mkdirSync(join(r3ProvDir, "dist"), { recursive: true });
+      const r3SrcTxt = '{"color":{"primary":{"$type":"color","$value":"#1e40af"}}}\n';
+      writeFileSync(join(r3ProvDir, "tokens/base.json"), r3SrcTxt);
+      const validHash = computeFileReceipt(r3ProvDir, "tokens/base.json");
+      const validProvHdr = `/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/base.json": validHash } })} */`;
+      writeFileSync(join(r3ProvDir, "dist/tokens.css"), `${validProvHdr}:root{${"--c:#111;".repeat(2500)}}\n`);
+      const r3ProvOk = runDoctor(r3ProvDir, { offline: true });
+      const r3ProvOkChk = r3ProvOk.checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r3ProvOkChk?.status, "OK", `R3-08: compact valid provenance on >16KB line must be OK: ${JSON.stringify(r3ProvOkChk)}`);
+      assert.equal(r3ProvOkChk?.checked, 1, "R3-08: compact valid header must verify 1 source hash");
+      assert.equal(integrityFindings(r3ProvDir).some((f) => f.ruleId === "dsaf/provenance-stale"), false);
+
+      const staleBundleHdr = `/* @ds-bundle: ${JSON.stringify({ sources: { "tokens/base.json": `sha256:${"0".repeat(64)}` } })} */`;
+      writeFileSync(join(r3ProvDir, "dist/tokens.css"), `${staleBundleHdr}:root{${"--c:#111;".repeat(2500)}}\n`);
+      const r3ProvStale = runDoctor(r3ProvDir, { offline: true });
+      const r3ProvStaleChk = r3ProvStale.checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r3ProvStaleChk?.status, "WARN", "R3-08: compact stale provenance on >16KB line must WARN");
+      assert.equal(r3ProvStaleChk?.checked, 1);
+      assert.equal(r3ProvStaleChk?.changed?.length, 1);
+      assert.equal(r3ProvStaleChk?.malformed?.length, 0);
+      assert.ok(integrityFindings(r3ProvDir).some((f) => f.ruleId === "dsaf/provenance-stale"), "R3-08: stale compact header must emit dsaf/provenance-stale");
+
+      // R3-09 / C3-07: quoted @cyberskill/dsaf commands in edit_time_hook and ci_regression_gate
+      for (const [label, hookCmd, ciRunCmd] of [
+        ["double-escaped", 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin', `npx -y "@cyberskill/dsaf@${DOCTOR_VERSION}" check .`],
+        ["single-quoted", "npx -y '@cyberskill/dsaf@0.9.1' hook stdin", "npx -y '@cyberskill/dsaf' check ."],
+        ["backtick-quoted", "npx -y `@cyberskill/dsaf` hook stdin", `npx -y \`@cyberskill/dsaf@${DOCTOR_VERSION}\` audit .`],
+      ]) {
+        const qDocDir = join(scratch, `r3-quoted-${label}`);
+        mkdirSync(join(qDocDir, ".claude"), { recursive: true });
+        mkdirSync(join(qDocDir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(qDocDir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: hookCmd }] }] } }));
+        writeFileSync(join(qDocDir, ".github/workflows/ci.yml"), `name: CI\non: push\njobs:\n  test:\n    steps:\n      - run: ${ciRunCmd}\n`);
+        const qRes = runDoctor(qDocDir, { offline: true });
+        assert.equal(qRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `R3-09 (${label}): edit_time_hook must recognize quoted command`);
+        assert.equal(qRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `R3-09 (${label}): ci_regression_gate must recognize quoted command`);
+      }
+      const qNegDir = join(scratch, "r3-quoted-neg");
+      mkdirSync(join(qNegDir, ".claude"), { recursive: true });
+      mkdirSync(join(qNegDir, ".github/workflows"), { recursive: true });
+      writeFileSync(join(qNegDir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "echo noop" }] }] } }));
+      writeFileSync(join(qNegDir, ".github/workflows/ci.yml"), "name: CI\njobs:\n  test:\n    steps:\n      - run: echo noop\n");
+      const qNegRes = runDoctor(qNegDir, { offline: true });
+      assert.equal(qNegRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "R3-09 negative control: unrelated hook warns");
+      assert.equal(qNegRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", "R3-09 negative control: unrelated workflow warns");
+
+      // C3-11: non-directory regular file .dsaf / <scope>/.dsaf skips default waivers.json cleanly without ENOTDIR, preserving explicit path errors
+      const c311Dir = join(scratch, "r3-c311-reg-dsaf");
+      mkdirSync(join(c311Dir, "packages/web"), { recursive: true });
+      writeFileSync(join(c311Dir, ".dsaf"), "not a directory\n");
+      writeFileSync(join(c311Dir, "packages/web/.dsaf"), "not a directory\n");
+      const c311Doc = runDoctor(c311Dir, { offline: true, scope: "packages/web" });
+      const c311Rec = c311Doc.checks.find((c) => c.id === "receipt_drift");
+      assert.equal(c311Rec?.status, "OK", `C3-11: regular-file .dsaf and scoped .dsaf must yield OK, got: ${JSON.stringify(c311Rec)}`);
+      assert.doesNotThrow(() => refreshReceipts(c311Dir, { scope: "packages/web" }), "C3-11: refreshReceipts must skip default .dsaf/waivers.json when .dsaf is a regular file");
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", waiversPath: ".dsaf/waivers.json" }), /ENOTDIR|not a directory/i, "C3-11 control: explicit waiversPath under regular-file .dsaf must still error");
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", scoresPath: ".dsaf/scores.json" }), /ENOTDIR|not a directory/i, "C3-11 control: explicit scoresPath under regular-file .dsaf must still error");
+
+      // CI-1 / C4-09: nested explicit waiversPath/scoresPath under regular-file .dsaf and escaping/broken symlink ancestors
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", waiversPath: ".dsaf/sub/waivers.json" }), /ENOTDIR|not a directory/i, "C4-09: nested explicit waiversPath under regular-file .dsaf must error");
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", scoresPath: ".dsaf/sub/scores.json" }), /ENOTDIR|not a directory/i, "C4-09: nested explicit scoresPath under regular-file .dsaf must error");
+      for (const [docOpts, label] of [
+        [{ waiversPath: ".dsaf/waivers.json" }, "root explicit waiversPath"],
+        [{ waiversPath: ".dsaf/sub/waivers.json" }, "root nested explicit waiversPath"],
+        [{ scoresPath: ".dsaf/sub/scores.json" }, "root nested explicit scoresPath"],
+        [{ scope: "packages/web", waiversPath: "packages/web/.dsaf/sub/waivers.json" }, "scoped nested explicit waiversPath"],
+      ]) {
+        const c409Doc = runDoctor(c311Dir, { offline: true, ...docOpts });
+        const c409Rec = c409Doc.checks.find((c) => c.id === "receipt_drift");
+        assert.equal(c409Rec?.status, "ACTION", `C4-09: runDoctor (${label}) under regular-file .dsaf must ACTION`);
+        assert.match(c409Rec?.malformed?.[0]?.reason || "", /ENOTDIR|not a directory/i);
+      }
+      assert.doesNotThrow(() => refreshReceipts(c311Dir, { waiversPath: "nonexistent/sub/waivers.json" }), "C4-09 clean control: missing ancestor dir must skip cleanly");
+      const c409SymRoot = join(scratch, "r4-c409-sym");
+      mkdirSync(c409SymRoot, { recursive: true });
+      const c409SymCreated = trySymlink(join(scratch, "outside-missing-dir"), join(c409SymRoot, "broken-ext"), "dir", true);
+      if (c409SymCreated) {
+        assert.throws(() => refreshReceipts(c409SymRoot, { waiversPath: "broken-ext/sub/waivers.json" }), /Refusing.*symlink|escapes target root/i, "C4-09: broken external symlink ancestor must throw");
+        const c409SymDoc = runDoctor(c409SymRoot, { offline: true, waiversPath: "broken-ext/sub/waivers.json" });
+        assert.equal(c409SymDoc.checks.find((c) => c.id === "receipt_drift")?.status, "ACTION");
+      }
+
+      // C4-05: UTF-8 BOM-prefixed JSONs across doctor (tokens, waivers, provenance, manifest, report JSON skip)
+      const c405Dir = join(scratch, "r4-c405-bom");
+      mkdirSync(join(c405Dir, "tokens"), { recursive: true });
+      mkdirSync(join(c405Dir, "dist"), { recursive: true });
+      mkdirSync(join(c405Dir, ".dsaf"), { recursive: true });
+      mkdirSync(join(c405Dir, "src/components"), { recursive: true });
+      writeFileSync(join(c405Dir, "src/components/Btn.tsx"), "export const Btn = () => null;\n");
+      writeFileSync(join(c405Dir, "tokens/c.tokens.json"), `\uFEFF${JSON.stringify({ c: { $type: "color", $value: "#1d4ed8" } })}`);
+      writeFileSync(join(c405Dir, "tokens/dsaf-report.tokens.json"), `\uFEFF${JSON.stringify({ schema: "dsaf-audit/1", findings: [] })}`);
+      const c405TokHash = computeFileReceipt(c405Dir, "tokens/c.tokens.json");
+      writeFileSync(join(c405Dir, ".dsaf/waivers.json"), `\uFEFF${JSON.stringify({ evidence: { "tokens/c.tokens.json": c405TokHash } })}`);
+      writeFileSync(join(c405Dir, ".dsaf/provenance.json"), `\uFEFF${JSON.stringify({ sources: { "tokens/c.tokens.json": c405TokHash } })}`);
+      writeFileSync(join(c405Dir, "dist/tokens.css"), `\uFEFF/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/c.tokens.json": c405TokHash } })} */\n`);
+      writeFileSync(join(c405Dir, "_ds_manifest.json"), `\uFEFF${JSON.stringify({ components: ["src/components/Btn.tsx"] })}`);
+      const c405Ok = runDoctor(c405Dir, { offline: true });
+      assert.equal(c405Ok.checks.find((c) => c.id === "tokens_and_docs_freshness")?.status, "OK", "C4-05: BOM token JSON must be discovered");
+      assert.match(c405Ok.checks.find((c) => c.id === "tokens_and_docs_freshness")?.detail || "", /^1 token file\(s\)/, "C4-05: BOM DSAF report JSON must still be skipped");
+      assert.equal(c405Ok.checks.find((c) => c.id === "receipt_drift")?.status, "OK", "C4-05: BOM waivers.json must verify");
+      assert.equal(c405Ok.checks.find((c) => c.id === "artifact_provenance")?.status, "OK", "C4-05: BOM provenance.json & bundle header must verify");
+      assert.equal(c405Ok.checks.find((c) => c.id === "manifest_coverage")?.status, "OK", "C4-05: BOM _ds_manifest.json must verify");
+      writeFileSync(join(c405Dir, ".dsaf/waivers.json"), `\uFEFF${JSON.stringify({ evidence: { "tokens/c.tokens.json": "0".repeat(64) } })}`);
+      assert.equal(runDoctor(c405Dir, { offline: true }).checks.find((c) => c.id === "receipt_drift")?.status, "ACTION", "C4-05 control: stale BOM receipt triggers ACTION");
+
+      // R4-06 / C4-06: multi-byte UTF-8 (>16KB bytes, <=16384 chars), `*/` inside JSON strings, multiline header, and >16384 / >64KB caps
+      const r406Dir = join(scratch, "r4-c406-prov");
+      mkdirSync(join(r406Dir, "tokens"), { recursive: true });
+      mkdirSync(join(r406Dir, "dist"), { recursive: true });
+      writeFileSync(join(r406Dir, "tokens/base.json"), '{"a":1}\n');
+      const r406GoodHash = computeFileReceipt(r406Dir, "tokens/base.json");
+      const r406StaleHash = `sha256:${"0".repeat(64)}`;
+      for (const [label, body] of [
+        ["utf8-18kb", `/* @dsaf-provenance: ${JSON.stringify({ note: "😀".repeat(4500), sources: { "tokens/base.json": r406StaleHash } })} */\n`],
+        ["glob-star-slash", `/* @dsaf-provenance: ${JSON.stringify({ glob: "tokens/**/*.json", note: "/* css */ \"*/\"", sources: { "tokens/base.json": r406StaleHash } })} */\n`],
+        ["multiline", `/* @dsaf-provenance:\n{\n  "note": "/* ok */",\n  "sources": {\n    "tokens/base.json": "${r406StaleHash}"\n  }\n}\n*/\n:root { --a: 1; }\n`],
+      ]) {
+        writeFileSync(join(r406Dir, "dist/tokens.css"), body);
+        const res = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(res?.status, "WARN", `C4-06 (${label}) stale hash must WARN`);
+        assert.equal(res?.checked, 1, `C4-06 (${label}) must check 1 source hash`);
+        assert.equal(res?.changed?.length, 1, `C4-06 (${label}) must report 1 changed hash`);
+        assert.equal(res?.malformed?.length, 0, `C4-06 (${label}) must not report malformed`);
+      }
+      writeFileSync(
+        join(r406Dir, "dist/tokens.css"),
+        `/* @dsaf-provenance:\n{\n  "glob": "tokens/**/*.json",\n  "sources": {\n    "tokens/base.json": "${r406GoodHash}"\n  }\n}\n*/\n`
+      );
+      const r406Clean = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r406Clean?.status, "OK", "C4-06 clean control: fresh multiline + */-in-string provenance must pass");
+      assert.equal(r406Clean?.checked, 1);
+
+      for (const [label, body] of [
+        ["utf8-over-16384-chars", `/* @dsaf-provenance: ${JSON.stringify({ note: "😀".repeat(8300), sources: { "tokens/base.json": r406GoodHash } })} */\n`],
+        ["over-64kb-truncated", `/* @dsaf-provenance: ${JSON.stringify({ note: "a".repeat(70_000), sources: { "tokens/base.json": r406GoodHash } })} */\n`],
+      ]) {
+        writeFileSync(join(r406Dir, "dist/tokens.css"), body);
+        const capRes = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(capRes?.status, "WARN", `C4-06 cap (${label}) must WARN`);
+        assert.equal(capRes?.malformed?.length, 1, `C4-06 cap (${label}) must report malformed header`);
+      }
+      writeFileSync(join(r406Dir, "dist/tokens.css"), `:root{}\n/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/base.json": r406StaleHash } })} */\n`);
+      const r406Line2 = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r406Line2?.checked, 0, "C4-06 control: line-2 provenance comment must not be parsed");
+
+      // R4-08: scoped root customRules merge for waivers when options.config is passed (including dsaf_doctor) while syncCustomRules stays scoped
+      const r408Dir = join(scratch, "r4-08-scoped-custom-waiver");
+      mkdirSync(join(r408Dir, "src"), { recursive: true });
+      mkdirSync(join(r408Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(r408Dir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+      );
+      writeFileSync(join(r408Dir, "src/dsaf.config.json"), JSON.stringify({ ignores: ["ignored.css"] }));
+      writeFileSync(join(r408Dir, "src/app.css"), ".a { margin-left: 4px; color: inherit; }\n");
+      writeFileSync(
+        join(r408Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] })
+      );
+      const r408Ok = runDoctor(r408Dir, { offline: true, scope: "src", config: { ignores: ["ignored.css"] } });
+      assert.equal(r408Ok.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "R4-08 clean control: runDoctor with scope + explicit config must accept root customRules waiver");
+      assert.equal(r408Ok.checks.some((c) => c.id === "custom_rules"), false, "R4-08: syncCustomRules must stay scoped to cfg without pulling root customRules");
+
+      writeFileSync(
+        join(r408Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" },
+            { rule: "dsaf/nonexistent-rule", files: ["src/**"], owner: "eng", reason: "Invalid second waiver" },
+          ],
+        })
+      );
+      const r408Bad = runDoctor(r408Dir, { offline: true, scope: "src", config: { ignores: ["ignored.css"] } });
+      const r408BadHyg = r408Bad.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r408BadHyg?.status, "ACTION");
+      assert.match(r408BadHyg?.detail || "", /dsaf\/nonexistent-rule/, "R4-08: runDoctor must blame second invalid waiver");
+      assert.equal((r408BadHyg?.detail || "").includes("custom/no-ml"), false, "R4-08: runDoctor must not misattribute error to root customRule");
+
+      const r408McpPath = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url));
+      const r408McpInput =
+        [
+          JSON.stringify({ jsonrpc: "2.0", id: 4080, method: "initialize", params: {} }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4081,
+            method: "tools/call",
+            params: { name: "dsaf_doctor", arguments: { target: r408Dir, scope: "src", offline: true } },
+          }),
+        ].join("\n") + "\n";
+      const r408McpRun = spawnSync(process.execPath, [r408McpPath], { input: r408McpInput, encoding: "utf8" });
+      assert.equal(r408McpRun.status, 0, `R4-08: dsaf_doctor stdio run must exit 0: ${r408McpRun.stderr}`);
+      const r408McpLines = r408McpRun.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+      const r408Mcp = r408McpLines.find((m) => m.id === 4081);
+      assert.equal(r408Mcp?.result?.isError, false);
+      const r408McpDoc = JSON.parse(r408Mcp.result.content[0].text);
+      const r408McpHyg = r408McpDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r408McpHyg?.status, "ACTION");
+      assert.match(r408McpHyg?.detail || "", /dsaf\/nonexistent-rule/, "R4-08: dsaf_doctor must attribute error to waivers[1]");
+      assert.equal((r408McpHyg?.detail || "").includes("custom/no-ml"), false, "R4-08: dsaf_doctor must recognize root custom/no-ml");
+      assert.equal(r408McpDoc.checks.some((c) => c.id === "custom_rules"), false, "R4-08: dsaf_doctor custom_rules remains scoped");
+
+      writeFileSync(
+        join(r408Dir, "alt.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-border", level: "warn", declaration: { property: "border" }, message: "No border" }] })
+      );
+      writeFileSync(
+        join(r408Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] })
+      );
+      const r408CfgPath = runDoctor(r408Dir, { offline: true, scope: "src", configPath: join(r408Dir, "alt.config.json") });
+      assert.equal(r408CfgPath.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "R4-08: explicit configPath with scope still validates root customRules waiver");
+      assert.deepEqual(r408CfgPath.checks.find((c) => c.id === "custom_rules")?.customRules?.map((r) => r.id), ["custom/no-border"], "R4-08: explicit configPath governs active custom_rules");
+
+      // R4-09 / C4-07: reject @other/dsaf, accept subpath action pins, YAML line continuations, YAML '' escapes, and JSON double-escaped quotes
+      for (const [label, hookCmd, ciYml] of [
+        [
+          "subpath-and-cont",
+          JSON.stringify({ command: 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"' }),
+          `jobs:\n  t:\n    steps:\n      - uses: cyberskill-official/dsaf/action@v${DOCTOR_VERSION}\n`,
+        ],
+        [
+          "yaml-cont",
+          JSON.stringify({ command: "npx -y '@cyberskill/dsaf@0.9.1' hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: |\n          npx -y "@cyberskill/dsaf" \\\n            check .\n`,
+        ],
+        [
+          "yaml-cont-tight",
+          JSON.stringify({ command: "npx -y `@cyberskill/dsaf` hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: |\n          npx -y @cyberskill/dsaf\\\n            check .\n`,
+        ],
+        [
+          "yaml-single-quote-escape",
+          JSON.stringify({ command: "node ./bin/dsaf.mjs hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: 'echo "ok" && npx -y ''@cyberskill/dsaf@${DOCTOR_VERSION}'' check .'\n`,
+        ],
+        [
+          "yaml-double-escaped",
+          JSON.stringify({ command: "dsaf hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: "sh -c \\"npx -y \\\\\\"@cyberskill/dsaf@0.9.1\\\\\\" check .\\""\n`,
+        ],
+      ]) {
+        const c407Dir = join(scratch, `r4-c407-${label}`);
+        mkdirSync(join(c407Dir, ".claude"), { recursive: true });
+        mkdirSync(join(c407Dir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c407Dir, ".claude/settings.json"), hookCmd);
+        writeFileSync(join(c407Dir, ".github/workflows/ci.yml"), ciYml);
+        const c407Res = runDoctor(c407Dir, { offline: true });
+        assert.equal(c407Res.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C4-07 (${label}): edit_time_hook must be OK`);
+        assert.equal(c407Res.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C4-07 (${label}): ci_regression_gate must be OK`);
+      }
+      for (const [label, hookCmd, ciYml] of [
+        [
+          "other-scope-quoted",
+          JSON.stringify({ command: 'npx -y "@other/dsaf" hook stdin' }),
+          "jobs:\n  t:\n    steps:\n      - run: npx -y \"@other/dsaf\" check .\n",
+        ],
+        [
+          "other-scope-bare",
+          JSON.stringify({ command: "npx -y @other/dsaf@0.9.1 hook stdin" }),
+          "jobs:\n  t:\n    steps:\n      - uses: evil-cyberskill-official/dsaf/action@v0.9.1\n",
+        ],
+        [
+          "action-fork",
+          JSON.stringify({ command: "npx -y my-dsaf hook stdin" }),
+          "jobs:\n  t:\n    steps:\n      - uses: cyberskill-official/dsaf-fork@v0.9.1\n",
+        ],
+      ]) {
+        const c407Neg = join(scratch, `r4-c407-neg-${label}`);
+        mkdirSync(join(c407Neg, ".claude"), { recursive: true });
+        mkdirSync(join(c407Neg, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c407Neg, ".claude/settings.json"), hookCmd);
+        writeFileSync(join(c407Neg, ".github/workflows/ci.yml"), ciYml);
+        const c407NegRes = runDoctor(c407Neg, { offline: true });
+        assert.equal(c407NegRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C4-07 negative (${label}): edit_time_hook must WARN`);
+        assert.equal(c407NegRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C4-07 negative (${label}): ci_regression_gate must WARN`);
+      }
+
+      // R4-11 / C4-08: config.ignores canonicalized across symlinked root / canonical configPath
+      const r411Real = join(scratch, "r4-11-real");
+      const r411Sym = join(scratch, "r4-11-sym");
+      mkdirSync(join(r411Real, "ignored"), { recursive: true });
+      mkdirSync(join(r411Real, "src"), { recursive: true });
+      mkdirSync(join(r411Real, ".dsaf"), { recursive: true });
+      writeFileSync(join(r411Real, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"] }));
+      writeFileSync(join(r411Real, "ignored/a.css"), ".a { color: #ff00aa; transition: all 100ms; }\n");
+      writeFileSync(join(r411Real, "src/ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(
+        join(r411Real, ".dsaf/waivers.json"),
+        JSON.stringify({
+          evidence: {
+            "ignored/a.css": `sha256:${"0".repeat(64)}`,
+            "ignored/deleted.css": `sha256:${"0".repeat(64)}`,
+          },
+        })
+      );
+      if (trySymlink(r411Real, r411Sym, "dir")) {
+        const r411Doc = runDoctor(r411Sym, { offline: true, configPath: join(r411Real, "dsaf.config.json") });
+        assert.equal(r411Doc.checks.find((c) => c.id === "receipt_drift")?.status, "OK", "C4-08: ignored stale/missing receipts must stay ignored across symlinked root");
+        assert.equal(r411Doc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C4-08: ignored Floor/Reflex findings must stay ignored across symlinked root");
+        writeFileSync(
+          join(r411Real, ".dsaf/waivers.json"),
+          JSON.stringify({ evidence: { "src/ok.css": `sha256:${"0".repeat(64)}` } })
+        );
+        assert.equal(
+          runDoctor(r411Sym, { offline: true, configPath: join(r411Real, "dsaf.config.json") }).checks.find((c) => c.id === "receipt_drift")?.status,
+          "ACTION",
+          "C4-08 control: non-ignored stale receipt still triggers ACTION"
+        );
+      }
+
+      // C5-02 / S5-03: root/ancestor customRules merged for waivers at scopedRoot === root (--config/options.config) and in monorepo sub-packages
+      {
+        const c502Dir = join(scratch, "c502-doc-custom-waiver");
+        mkdirSync(join(c502Dir, ".git"), { recursive: true });
+        mkdirSync(join(c502Dir, ".dsaf"), { recursive: true });
+        mkdirSync(join(c502Dir, "apps/web/src"), { recursive: true });
+        writeFileSync(
+          join(c502Dir, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(c502Dir, "alt.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(join(c502Dir, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(
+          join(c502Dir, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], reason: "Legacy directional margin waiver across monorepo", owner: "ui" }] })
+        );
+        writeFileSync(join(c502Dir, "apps/web/src/a.css"), ".a { margin-left: 4px; }\n");
+
+        const c502CfgRes = runDoctor(c502Dir, { offline: true, configPath: join(c502Dir, "alt.config.json") });
+        assert.equal(c502CfgRes.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C5-02: configPath without customRules must inherit root customRules for waivers");
+        assert.equal(c502CfgRes.checks.some((c) => c.id === "custom_rules"), false, "C5-02: syncCustomRules stays scoped to explicit config");
+
+        const c502SubRes = runDoctor(join(c502Dir, "apps/web"), { offline: true });
+        assert.equal(c502SubRes.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C5-02: direct monorepo sub-package target must inherit ancestor customRules for waivers");
+        assert.equal(c502SubRes.checks.some((c) => c.id === "custom_rules"), false, "C5-02: syncCustomRules stays scoped to sub-package config");
+
+        writeFileSync(
+          join(c502Dir, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/unknown-c502", files: ["apps/web/**"], reason: "Unknown custom rule control test", owner: "ui" }] })
+        );
+        const c502BadRes = runDoctor(join(c502Dir, "apps/web"), { offline: true });
+        assert.equal(c502BadRes.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "ACTION", "C5-02 control: unknown custom rule still fails waiver hygiene");
+      }
+
+      // C5-05 / R5-14: @other/dsaf/... subpath must WARN, while @cyberskill/dsaf/bin/dsaf.mjs stays OK
+      {
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "other-subpath-npx",
+            JSON.stringify({ command: "npx -y @other/dsaf/bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @other/dsaf/bin/dsaf check .\n",
+          ],
+          [
+            "other-subpath-node-modules",
+            JSON.stringify({ command: "node ./node_modules/@other/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@other/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "cyberskill-fork-subpath",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf-evil/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf-evil/bin/dsaf.mjs check .\n",
+          ],
+        ]) {
+          const dNeg = join(scratch, `c505-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C5-05 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C5-05 (${label}): ci_regression_gate must WARN`);
+        }
+        const dPos = join(scratch, "c505-pos-cyberskill");
+        mkdirSync(join(dPos, ".claude"), { recursive: true });
+        mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+        writeFileSync(join(dPos, ".claude/settings.json"), JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }));
+        writeFileSync(join(dPos, ".github/workflows/ci.yml"), "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n");
+        const posRes = runDoctor(dPos, { offline: true });
+        assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", "C5-05 control: @cyberskill/dsaf/bin/dsaf.mjs hook must be OK");
+        assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", "C5-05 control: @cyberskill/dsaf/bin/dsaf.mjs CI must be OK");
+      }
+
+      // C5-13 & C5-14: checkArtifactProvenance unclosed JSON string reset at newline + art.sources array + explicit null/string meta.sources
+      {
+        const c513Dir = join(scratch, "c513-prov");
+        mkdirSync(join(c513Dir, "tokens"), { recursive: true });
+        mkdirSync(join(c513Dir, "dist"), { recursive: true });
+        writeFileSync(join(c513Dir, "tokens/base.json"), '{"a":1}\n');
+        const c513Hash = computeFileReceipt(c513Dir, "tokens/base.json");
+
+        for (const [label, body] of [
+          ["unclosed-quote-single", '/* @dsaf-provenance: {"note": "unclosed } */\n:root { --a: 1; }\n'],
+          ["unclosed-quote-two-comments", '/* @dsaf-provenance: {"note": "unclosed } */\n/* css */\n:root { --a: 1; }\n'],
+          ["unclosed-quote-multiline", '/* @dsaf-provenance: {"note": "unclosed }\n*/\n:root { --a: 1; }\n'],
+        ]) {
+          writeFileSync(join(c513Dir, "dist/tokens.css"), body);
+          const pRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+          assert.equal(pRes?.status, "WARN", `C5-13 (${label}): unclosed quote in provenance header must WARN`);
+          assert.equal(pRes?.malformed?.length, 1, `C5-13 (${label}): must report 1 malformed provenance entry`);
+        }
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), '/* @dsaf-provenance: {"sources": null, "version": 1} */\n:root {}\n');
+        const nullSrcRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(nullSrcRes?.status, "OK", "C5-14: explicit sources:null must not fall back to meta and trigger false malformed errors");
+        assert.equal(nullSrcRes?.checked, 0);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), '/* @dsaf-provenance: {"sources": "bad", "version": 1} */\n:root {}\n');
+        const strSrcRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(strSrcRes?.status, "OK", "C5-14: string sources must not trigger false malformed errors");
+        assert.equal(strSrcRes?.checked, 0);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), `/* @dsaf-provenance: ${JSON.stringify({ sourceHashes: { "tokens/base.json": c513Hash } })} */\n`);
+        const shRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(shRes?.status, "OK", "C5-14 clean control: sourceHashes map still verifies");
+        assert.equal(shRes?.checked, 1);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), `/* @dsaf-provenance: ${JSON.stringify({ "tokens/base.json": c513Hash })} */\n`);
+        const legacyRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(legacyRes?.status, "OK", "C5-14 clean control: legacy flat source map still verifies");
+        assert.equal(legacyRes?.checked, 1);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), "");
+        writeFileSync(
+          join(c513Dir, "tokens/provenance.json"),
+          JSON.stringify({ artifacts: [{ output: "x.css", sources: ["tokens/base.json"] }] })
+        );
+        const arrArtRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(arrArtRes?.status, "OK", "C5-14: array art.sources must not check index '0' as malformed");
+        assert.equal(arrArtRes?.checked, 0);
+      }
+
+      // C5-15 / R5-19: validateReceiptParent and relFromScoped canonicalize against symlinked root
+      {
+        const c515Real = join(scratch, "c515-real");
+        const c515Sym = join(scratch, "c515-sym");
+        mkdirSync(join(c515Real, ".dsaf"), { recursive: true });
+        mkdirSync(join(c515Real, "sub/.dsaf"), { recursive: true });
+        mkdirSync(join(c515Real, "src"), { recursive: true });
+        writeFileSync(join(c515Real, "not-a-dir"), "plain file");
+        writeFileSync(join(c515Real, "src/a.css"), ".a { transition: all 100ms; }\n");
+        writeFileSync(
+          join(c515Real, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["src/a.css"], owner: "ui", reason: "Rejected floor waiver without approval" }] })
+        );
+        writeFileSync(
+          join(c515Real, "sub/.dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["a.css"], owner: "ui", reason: "Scoped rejected floor waiver without approval" }] })
+        );
+        writeFileSync(join(c515Real, "sub/a.css"), ".a { transition: all 100ms; }\n");
+        const c515SymOk = trySymlink(c515Real, c515Sym, "dir");
+        if (c515SymOk) {
+          const c515RealCanon = realpathSync(c515Real);
+          const parentDoc = runDoctor(c515Sym, { offline: true, waiversPath: join(c515RealCanon, "not-a-dir/waivers.json") });
+          const parentMalformed = parentDoc.checks.find((c) => c.id === "receipt_drift")?.malformed?.[0]?.reason || "";
+          assert.equal(parentMalformed, "Parent path is not a directory: not-a-dir", "C5-15: validateReceiptParent must fall back to rootReal without '../'");
+
+          const relDoc = runDoctor(c515Sym, { offline: true, profile: "strict", waivers: loadWaivers(c515RealCanon) });
+          const relSamples = relDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.samples || [];
+          assert.equal(relSamples.some((s) => s.includes("dsaf/floor-waiver-rejected")), true);
+          assert.equal(relSamples.some((s) => s.includes("../")), false, `C5-15: relFromScoped must not emit '../' samples: ${JSON.stringify(relSamples)}`);
+
+          const scopedRelDoc = runDoctor(c515Sym, { offline: true, scope: "sub", profile: "strict", waivers: loadWaivers(join(c515RealCanon, "sub")) });
+          const scopedSamples = scopedRelDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.samples || [];
+          assert.equal(
+            scopedSamples.some((s) => s.startsWith("sub/.dsaf/waivers.json:")),
+            true,
+            `C5-15 clean control: scoped waiver path retains 'sub/.dsaf/waivers.json': ${JSON.stringify(scopedSamples)}`
+          );
+        }
+      }
+
+      // C6-15: nested symlink-wrapper root + Windows-style alias/case canonicalization in validateReceiptParent
+      {
+        const c615RealWrap = join(scratch, "c615-real-wrap");
+        const c615Proj = join(c615RealWrap, "proj");
+        const c615SymWrap = join(scratch, "c615-sym-wrap");
+        const c615Alias = join(scratch, "c615-alias-proj");
+        mkdirSync(join(c615Proj, "sub"), { recursive: true });
+        writeFileSync(join(c615Proj, "sub/not-a-dir"), "plain file");
+        if (trySymlink(c615RealWrap, c615SymWrap, "dir")) {
+          const wrapRes = runDoctor(join(c615SymWrap, "proj"), {
+            offline: true,
+            waiversPath: join(c615Proj, "sub/not-a-dir/waivers.json"),
+          });
+          const wrapReason = wrapRes.checks.find((c) => c.id === "receipt_drift")?.malformed?.[0]?.reason || "";
+          assert.equal(
+            wrapReason,
+            "Parent path is not a directory: sub/not-a-dir",
+            "C6-15: nested symlink-wrapper root must emit sub/not-a-dir without '../' leakage"
+          );
+
+          if (trySymlink(c615Proj, c615Alias, "dir")) {
+            const aliasRes = runDoctor(join(c615SymWrap, "proj"), {
+              offline: true,
+              waiversPath: join(c615Alias, "sub/not-a-dir/waivers.json"),
+            });
+            const aliasReason = aliasRes.checks.find((c) => c.id === "receipt_drift")?.malformed?.[0]?.reason || "";
+            assert.equal(
+              aliasReason,
+              "Parent path is not a directory: sub/not-a-dir",
+              "C6-15: mismatched alias path vs rootReal must canonicalize cur before relative()"
+            );
+          }
+
+          if (process.platform === "darwin" || process.platform === "win32") {
+            const upperWrap = join(dirname(c615RealWrap), basename(c615RealWrap).toUpperCase(), "PROJ/SUB/not-a-dir/waivers.json");
+            if (existsSync(dirname(upperWrap))) {
+              const ciRes = runDoctor(join(c615SymWrap, "proj"), { offline: true, waiversPath: upperWrap });
+              const ciReason = ciRes.checks.find((c) => c.id === "receipt_drift")?.malformed?.[0]?.reason || "";
+              assert.equal(
+                ciReason,
+                "Parent path is not a directory: sub/not-a-dir",
+                "C6-15: case-differing path on case-insensitive FS must canonicalize to sub/not-a-dir"
+              );
+            }
+          }
+        }
+      }
+
+      // C6-05 / R6-11 & C6-14 / R6-18: Windows backslashes, pnpm/.pnpm & scoped ancestors, JSON \\\n/\\\r\n continuations, and ""..."" doubled quotes
+      {
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "pnpm-forward",
+            JSON.stringify({ command: "node ./node_modules/.pnpm/@cyberskill+dsaf@2026.12.16/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.pnpm/@cyberskill+dsaf@2026.12.16/node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "scoped-workspace-ancestor",
+            JSON.stringify({ command: "node /workspace/@acme/web/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node /workspace/@acme/web/node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "windows-backslash-cyberskill",
+            JSON.stringify({ command: "node .\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node .\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs check .\n",
+          ],
+          [
+            "json-lf-continuation",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1 \\\n  hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1 \\\n          check .\n",
+          ],
+          [
+            "json-crlf-continuation",
+            JSON.stringify({ command: "node .\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs \\\r\n  hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: \"npx -y @cyberskill/dsaf@0.9.1 \\\\\\r\\n  check .\"\n",
+          ],
+          [
+            "doubled-quotes",
+            JSON.stringify({ command: 'sh -c "npx -y ""@cyberskill/dsaf@0.9.1"" hook stdin"' }),
+            'jobs:\n  t:\n    steps:\n      - run: npx -y ""@cyberskill/dsaf"" check .\n',
+          ],
+        ]) {
+          const dPos = join(scratch, `c605-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C6-05/C6-14 (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C6-05/C6-14 (${label}): ci_regression_gate must be OK`);
+        }
+
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "win-other-node-modules",
+            JSON.stringify({ command: "node .\\node_modules\\@other\\dsaf\\bin\\dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node .\\node_modules\\@other\\dsaf\\bin\\dsaf.mjs check .\n",
+          ],
+          [
+            "win-other-bare",
+            JSON.stringify({ command: "npx -y @other\\dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @other\\dsaf check .\n",
+          ],
+          [
+            "win-cyberskill-evil",
+            JSON.stringify({ command: "node .\\node_modules\\@cyberskill\\dsaf-evil\\bin\\dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node .\\node_modules\\@cyberskill\\dsaf-evil\\bin\\dsaf.mjs check .\n",
+          ],
+          [
+            "unscoped-other-pkg",
+            JSON.stringify({ command: "node ./node_modules/other-dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/other-dsaf/bin/dsaf.mjs check .\n",
+          ],
+        ]) {
+          const dNeg = join(scratch, `c605-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C6-05 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C6-05 (${label}): ci_regression_gate must WARN`);
+        }
+
+        // ReDoS sanity check on command matchers
+        const dDos = join(scratch, "c605-redos");
+        mkdirSync(join(dDos, ".claude"), { recursive: true });
+        mkdirSync(join(dDos, ".github/workflows"), { recursive: true });
+        writeFileSync(join(dDos, ".claude/settings.json"), JSON.stringify({ command: `${"@other/".repeat(5000)}dsaf${" \\\n".repeat(5000)} check` }));
+        writeFileSync(join(dDos, ".github/workflows/ci.yml"), `run: ${"@other/".repeat(5000)}dsaf${"\\".repeat(20000)} nope\n`);
+        const tCmd0 = performance.now();
+        const dosRes = runDoctor(dDos, { offline: true });
+        assert.ok(performance.now() - tCmd0 < 2500, "C6-05: doctor command matchers must run in linear time");
+        assert.equal(dosRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN");
+        assert.equal(dosRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN");
+      }
+
+      // C6-06 / R6-12, C6-07, C6-08: UTF-16LE/BE BOM provenance, unterminated/trailing/quote-leak malformed, and array sources + object sourceHashes
+      {
+        const c6ProvDir = join(scratch, "c6-prov");
+        mkdirSync(join(c6ProvDir, "tokens"), { recursive: true });
+        mkdirSync(join(c6ProvDir, "dist"), { recursive: true });
+        writeFileSync(join(c6ProvDir, "tokens/base.json"), '{"a":1}\n');
+        const c6GoodHash = computeFileReceipt(c6ProvDir, "tokens/base.json");
+        const c6StaleHash = `sha256:${"0".repeat(64)}`;
+        const toUtf16Be = (str) => {
+          const le = Buffer.from(str, "utf16le");
+          le.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+        };
+
+        // C6-06 / R6-12: UTF-16LE BOM and UTF-16BE BOM provenance headers verify cleanly (stale -> WARN, fresh -> OK, binary -> skip)
+        writeFileSync(
+          join(c6ProvDir, "dist/tokens.css"),
+          Buffer.concat([
+            Buffer.from([0xff, 0xfe]),
+            Buffer.from(`/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/base.json": c6StaleHash } })} */\n`, "utf16le"),
+          ])
+        );
+        const u16LeStale = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(u16LeStale?.status, "WARN", "C6-06: UTF-16LE BOM stale provenance must WARN");
+        assert.equal(u16LeStale?.checked, 1);
+        assert.equal(u16LeStale?.changed?.length, 1);
+
+        writeFileSync(
+          join(c6ProvDir, "dist/tokens.css"),
+          toUtf16Be(`/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/base.json": c6GoodHash } })} */\n:root { --a: 1; }\n`)
+        );
+        const u16BeOk = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(u16BeOk?.status, "OK", "C6-06 clean control: UTF-16BE BOM valid provenance must be OK");
+        assert.equal(u16BeOk?.checked, 1);
+
+        writeFileSync(join(c6ProvDir, "dist/tokens.css"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x00, 0x03]));
+        const binSkip = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(binSkip?.status, "OK", "C6-06 control: binary dist/tokens.css skips cleanly");
+        assert.equal(binSkip?.checked, 0);
+
+        // C6-07: unterminated JSON block comment, trailing tokens after }, and quote-leak to downstream /* ... */
+        for (const [label, body] of [
+          ["unterminated-no-close", '/* @dsaf-provenance: {"note": "unterminated }\n'],
+          ["trailing-tokens-after-brace", '/* @dsaf-provenance: {"note": "unclosed "} .x */\n'],
+          ["quote-leak-downstream-comment", '/* @dsaf-provenance: {"note": "unclosed } */.a{content:"x"}\n/* c */\n'],
+        ]) {
+          writeFileSync(join(c6ProvDir, "dist/tokens.css"), body);
+          const mRes = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+          assert.equal(mRes?.status, "WARN", `C6-07 (${label}): must WARN`);
+          assert.equal(mRes?.malformed?.length, 1, `C6-07 (${label}): must report 1 malformed entry`);
+        }
+
+        writeFileSync(join(c6ProvDir, "dist/tokens.css"), "/* @dsaf-provenance: plain-non-json-note */\n");
+        const nonJsonCtrl = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(nonJsonCtrl?.status, "OK", "C6-07 control: non-JSON provenance note stays OK");
+        assert.equal(nonJsonCtrl?.checked, 0);
+        assert.equal(nonJsonCtrl?.malformed?.length || 0, 0);
+
+        // C6-08: array meta.sources must not shadow object meta.sourceHashes
+        writeFileSync(
+          join(c6ProvDir, "dist/tokens.css"),
+          `/* @dsaf-provenance: ${JSON.stringify({ sources: ["tokens/base.json"], sourceHashes: { "tokens/base.json": c6StaleHash } })} */\n`
+        );
+        const c608Stale = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(c608Stale?.status, "WARN", "C6-08: stale hash in sourceHashes alongside array sources must WARN");
+        assert.equal(c608Stale?.checked, 1);
+        assert.equal(c608Stale?.changed?.length, 1);
+
+        writeFileSync(
+          join(c6ProvDir, "dist/tokens.css"),
+          `/* @dsaf-provenance: ${JSON.stringify({ sources: ["tokens/base.json"], sourceHashes: { "tokens/base.json": c6GoodHash } })} */\n`
+        );
+        const c608Valid = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(c608Valid?.status, "OK", "C6-08 clean control: valid hash in sourceHashes alongside array sources must be OK");
+        assert.equal(c608Valid?.checked, 1);
+
+        writeFileSync(
+          join(c6ProvDir, "dist/tokens.css"),
+          `/* @dsaf-provenance: ${JSON.stringify({ sources: ["tokens/base.json"], version: 1 })} */\n`
+        );
+        const c608ArrOnly = runDoctor(c6ProvDir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(c608ArrOnly?.status, "OK", "C6-08 control: array sources without sourceHashes must not fail");
+        assert.equal(c608ArrOnly?.checked, 0);
+      }
+
+      // C7-04 / R7-12, C7-05 / R7-13, C7-15 / R7-19, L5: deep path prefix validation, JSON \[nrt]/--, lowercase design.md, findTokenFiles cursor
+      {
+        const c7PosCases = [
+          [
+            "dot-bin",
+            JSON.stringify({ command: ".bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: .bin/dsaf check .\n",
+          ],
+          [
+            "pnpm-dot-bin",
+            JSON.stringify({ command: `./node_modules/.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf hook stdin` }),
+            `jobs:\n  t:\n    steps:\n      - run: ./node_modules/.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf check .\n`,
+          ],
+          [
+            "pnpm-unscoped-dot-bin",
+            JSON.stringify({ command: "./node_modules/.pnpm/dsaf@0.9.1/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.pnpm/dsaf@0.9.1/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "deep-cyberskill-workspace",
+            JSON.stringify({ command: "node /workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node /workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs check .\n",
+          ],
+          [
+            "json-lf-boundary-pkg",
+            JSON.stringify({ command: "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\n@cyberskill/dsaf@0.9.1 check ."\n',
+          ],
+          [
+            "json-tab-and-ddash",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\t-- \\\nhook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf --\\tcheck ."\n',
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c7PosCases) {
+          const dPos = join(scratch, `c7-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C7 (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C7 (${label}): ci_regression_gate must be OK`);
+        }
+
+        const c7NegCases = [
+          [
+            "other-deep-dist",
+            JSON.stringify({ command: "node @other/dsaf/dist/cli/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @other/dsaf/dist/cli/dsaf.mjs check .\n",
+          ],
+          [
+            "other-very-deep",
+            JSON.stringify({ command: "node @other/dsaf/dist/a/b/c/d/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @other/dsaf/dist/a/b/c/d/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-other-pkg",
+            JSON.stringify({ command: "node ./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/@other/dsaf/dist/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/@other/dsaf/dist/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-other-dot-bin",
+            JSON.stringify({ command: "./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "json-lf-pnpm-other",
+            JSON.stringify({ command: "echo hi\n.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\n.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf check ."\n',
+          ],
+          [
+            "nested-node-modules-evil",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/node_modules/evil/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/node_modules/evil/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "dot-bin-nested-sub",
+            JSON.stringify({ command: "node ./node_modules/.bin/sub/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.bin/sub/dsaf.mjs check .\n",
+          ],
+          [
+            "even-backslash-n-pkg",
+            JSON.stringify({ command: "echo hi\\n@cyberskill/dsaf@0.9.1 hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\\\n@cyberskill/dsaf@0.9.1 check ."\n',
+          ],
+          [
+            "literal-backslash-n-sub",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\\nhook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf@0.9.1\\\\ncheck ."\n',
+          ],
+          [
+            "ddash-attached-flag",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1 --hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1 --check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c7NegCases) {
+          const dNeg = join(scratch, `c7-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C7 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C7 (${label}): ci_regression_gate must WARN`);
+        }
+
+        // C7-15 / R7-19: lowercase design.md resolution
+        const lowerDmDir = join(scratch, "c7-lower-design-md");
+        mkdirSync(join(lowerDmDir, "src"), { recursive: true });
+        writeFileSync(join(lowerDmDir, "src/tokens.css"), ":root { --ink: #0f172a; }\n");
+        writeFileSync(
+          join(lowerDmDir, "design.md"),
+          "---\nversion: \"1.0.0\"\nname: \"Lowercase\"\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#cbd5e1\"\n---\n"
+        );
+        const lowerDmRes = runDoctor(lowerDmDir, { cachePath: cacheUp, offline: true });
+        const lowerDmChk = lowerDmRes.checks.find((c) => c.id === "tokens_and_docs_freshness");
+        assert.equal(lowerDmChk?.status, "ACTION", "C7-15: lowercase design.md contrast failure must flag ACTION");
+        assert.ok(lowerDmChk?.designMdSummary && lowerDmChk.designMdSummary.contrastFailures >= 1);
+        assert.equal(lowerDmChk?.designMdSummary?.file, "design.md", "C8-11: lowercase design.md must report file='design.md' on case-insensitive FS");
+        assert.match(lowerDmChk?.detail || "", /\bdesign\.md\b/, "C8-11: detail must report lowercase design.md");
+        assert.match(renderDoctorText(lowerDmRes), /design\.md: contrastFailures=/);
+
+        const lowerDmOk = join(scratch, "c7-lower-design-md-ok");
+        mkdirSync(join(lowerDmOk, "src"), { recursive: true });
+        writeFileSync(join(lowerDmOk, "src/tokens.css"), ":root { --ink: #0f172a; }\n");
+        writeFileSync(
+          join(lowerDmOk, "design.md"),
+          [
+            "---",
+            'version: "1.0.0"',
+            'name: "Clean Lower"',
+            "colors:",
+            '  canvas: "#ffffff"',
+            '  ink: "#0f172a"',
+            '  primary: "#1d4ed8"',
+            "---",
+            "# Clean Lower",
+            "## Colors",
+            "- **Canvas**: #ffffff",
+            "- **Ink**: #0f172a",
+            "- **Primary**: #1d4ed8",
+            "## Typography",
+            "- Body: 16px sans-serif",
+            "## Spacing",
+            "- Base unit: 4px",
+            "## Components",
+            "- Button",
+            "",
+          ].join("\n")
+        );
+        const lowerOkChk = runDoctor(lowerDmOk, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "tokens_and_docs_freshness");
+        assert.equal(lowerOkChk?.status, "OK", "C7-15 control: compliant lowercase design.md must pass");
+        assert.equal(lowerOkChk?.designMdSummary?.contrastFailures, 0);
+        assert.equal(lowerOkChk?.designMdSummary?.file, "design.md", "C8-11 control: compliant lowercase design.md must report file='design.md'");
+
+        // L5: findTokenFiles BFS cursor across multi-branch nested tree
+        const l5Dir = join(scratch, "c7-l5-bfs");
+        mkdirSync(join(l5Dir, "a/b/tokens"), { recursive: true });
+        mkdirSync(join(l5Dir, "c/d"), { recursive: true });
+        mkdirSync(join(l5Dir, "e"), { recursive: true });
+        writeFileSync(join(l5Dir, "a/b/tokens/t1.json"), JSON.stringify({ bg: { $type: "color", $value: "#ffffff" } }));
+        writeFileSync(join(l5Dir, "c/d/tokens.css"), ":root { --a: 1; }\n");
+        writeFileSync(join(l5Dir, "e/tokens.json"), JSON.stringify({ fg: { $type: "color", $value: "#111827" } }));
+        assert.deepEqual(findTokenFiles(l5Dir), ["a/b/tokens/t1.json", "c/d/tokens.css", "e/tokens.json"]);
+      }
+
+      // C8-06 / R8-14 & C8-10 / R8-20: path normalization, .bin enclosing node_modules, extensions, non-node_modules parent checks, and YAML scalar-aware \[nrt]
+      {
+        const c8PosCases = [
+          [
+            "dsaf-cjs",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.cjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/bin/dsaf.cjs check .\n",
+          ],
+          [
+            "dsaf-cmd-ps1-bat",
+            JSON.stringify({ command: "./node_modules/.bin/dsaf.cmd hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.bin/dsaf.ps1 check .\n",
+          ],
+          [
+            "dsaf-bat",
+            JSON.stringify({ command: "./node_modules/.bin/dsaf.bat hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.bin/dsaf.bat check .\n",
+          ],
+          [
+            "dotdot-normalized-to-cyberskill",
+            JSON.stringify({ command: "node ./node_modules/@evil/foo/../../@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@evil/foo/../../@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-root-cyberskill-dot-bin",
+            JSON.stringify({ command: `.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf hook stdin` }),
+            `jobs:\n  t:\n    steps:\n      - run: .pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf check .\n`,
+          ],
+          [
+            "yaml-double-quoted-backslash-n-boundary",
+            JSON.stringify({ command: "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\n@cyberskill/dsaf@0.9.1 check ."\n',
+          ],
+          [
+            "yaml-double-quoted-backslash-t-sep",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\thook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf@0.9.1\\tcheck ."\n',
+          ],
+          [
+            "yaml-multiline-double-quoted-esc",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf\thook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n          \\n@cyberskill/dsaf@0.9.1\\tcheck ."\n',
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c8PosCases) {
+          const dPos = join(scratch, `c8-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C8 (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C8 (${label}): ci_regression_gate must be OK`);
+        }
+
+        const c8NegCases = [
+          [
+            "dotdot-escape-to-evil",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/../../@evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/../../@evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "dotdot-escape-past-node-modules",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/../../../@evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/../../../@evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-nested-evil-dot-bin",
+            JSON.stringify({ command: "node ./.pnpm/dsaf@1.0.0/node_modules/@evil/foo/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./.pnpm/dsaf@1.0.0/node_modules/@evil/foo/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "nested-evil-dot-bin",
+            JSON.stringify({ command: "node ./node_modules/@evil/foo/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@evil/foo/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "ver-subpath-slash",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1/evil hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1/evil check .\n",
+          ],
+          [
+            "ver-subpath-bin",
+            JSON.stringify({ command: "node @cyberskill/dsaf@0.9.1/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @cyberskill/dsaf@0.9.1/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "non-dsaf-parent-dir",
+            JSON.stringify({ command: "git commit -m foo/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: echo docs/dsaf check .\n",
+          ],
+          [
+            "no-nm-pnpm-other",
+            JSON.stringify({ command: "node ./.pnpm/@other+dsaf@0.9.1/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./.pnpm/@other+dsaf@0.9.1/dsaf/bin/dsaf.mjs check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c8NegCases) {
+          const dNeg = join(scratch, `c8-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C8 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C8 (${label}): ci_regression_gate must WARN`);
+        }
+
+        // C8-10 / R8-20: YAML single-quoted, plain, and block scalars must NEVER treat literal \n/\t/\r as escapes
+        for (const [label, ciYml] of [
+          ["yaml-single-quote-tab", "jobs:\n  t:\n    steps:\n      - run: 'npx @cyberskill/dsaf\\tcheck .'\n"],
+          ["yaml-single-quote-nl-boundary", "jobs:\n  t:\n    steps:\n      - run: 'echo hi\\n@cyberskill/dsaf@0.9.1 check .'\n"],
+          ["yaml-single-quote-inner-dq", "jobs:\n  t:\n    steps:\n      - run: 'echo \"npx @cyberskill/dsaf\\tcheck .\"'\n"],
+          ["yaml-plain-tab", "jobs:\n  t:\n    steps:\n      - run: npx @cyberskill/dsaf\\tcheck .\n"],
+          ["yaml-plain-inner-dq", 'jobs:\n  t:\n    steps:\n      - run: echo "npx @cyberskill/dsaf\\tcheck ."\n'],
+          ["yaml-plain-nl-boundary", "jobs:\n  t:\n    steps:\n      - run: echo hi\\n@cyberskill/dsaf check .\n"],
+          ["yaml-block-pipe-inner-dq", 'jobs:\n  t:\n    steps:\n      - run: |\n          echo "hi\\n@cyberskill/dsaf check ."\n          npx @cyberskill/dsaf\\tcheck .\n'],
+          ["yaml-block-folded-inner-dq", 'jobs:\n  t:\n    steps:\n      - run: >\n          echo "npx @cyberskill/dsaf\\tcheck ."\n'],
+        ]) {
+          const yNeg = join(scratch, `c810-neg-${label}`);
+          mkdirSync(join(yNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(yNeg, ".github/workflows/ci.yml"), ciYml);
+          const yRes = runDoctor(yNeg, { offline: true });
+          assert.equal(yRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C8-10 (${label}): must WARN`);
+        }
+      }
+
+      // C8-08 / R8-15: UTF-16LE/BE decoding across doctor readers & clean binary skip/error
+      {
+        const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toUtf16BeBom = (s) => {
+          const le = Buffer.from(s, "utf16le");
+          le.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+        };
+
+        const u16Dir = join(scratch, "c8-08-utf16");
+        mkdirSync(join(u16Dir, ".dsaf-guardrails"), { recursive: true });
+        mkdirSync(join(u16Dir, ".claude"), { recursive: true });
+        mkdirSync(join(u16Dir, ".github/workflows"), { recursive: true });
+        mkdirSync(join(u16Dir, ".dsaf"), { recursive: true });
+        mkdirSync(join(u16Dir, "tokens"), { recursive: true });
+        mkdirSync(join(u16Dir, "reports"), { recursive: true });
+        mkdirSync(join(u16Dir, "components"), { recursive: true });
+
+        writeFileSync(join(u16Dir, "src-ev.txt"), "evidence\n");
+        const evHash = computeFileReceipt(u16Dir, "src-ev.txt");
+        writeFileSync(join(u16Dir, "tokens/base.json"), toUtf16LeBom(JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } })));
+        const tokHash = computeFileReceipt(u16Dir, "tokens/base.json");
+        writeFileSync(join(u16Dir, "reports/tokens.json"), toUtf16BeBom(JSON.stringify({ schema: "dsaf-tokens/2", drift: {} })));
+        writeFileSync(join(u16Dir, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), toUtf16LeBom(`# DSAF v${DOCTOR_VERSION}\n`));
+        writeFileSync(join(u16Dir, ".claude/settings.json"), toUtf16BeBom(JSON.stringify({ command: `npx -y @cyberskill/dsaf@${DOCTOR_VERSION} hook stdin` })));
+        writeFileSync(join(u16Dir, ".github/workflows/ci.yml"), toUtf16LeBom("jobs:\n  t:\n    steps:\n      - run: npx @cyberskill/dsaf check .\n"));
+        writeFileSync(join(u16Dir, ".dsaf/waivers.json"), toUtf16BeBom(JSON.stringify({ evidence: { "src-ev.txt": evHash } })));
+        writeFileSync(join(u16Dir, "tokens/provenance.json"), toUtf16LeBom(JSON.stringify({ sources: { "tokens/base.json": tokHash } })));
+        writeFileSync(join(u16Dir, "components/Button.tsx"), "export const Button = () => null;\n");
+        writeFileSync(join(u16Dir, "_ds_manifest.json"), toUtf16BeBom(JSON.stringify({ components: ["components/Button.tsx"] })));
+
+        assert.deepEqual(findTokenFiles(u16Dir), ["tokens/base.json"], "C8-08: UTF-16LE token file discovered and UTF-16BE dsaf report excluded");
+        const u16Doc = runDoctor(u16Dir, { offline: true });
+        assert.equal(u16Doc.checks.find((c) => c.id === "cli_and_guardrail_parity")?.status, "OK", "C8-08: UTF-16LE guardrail parity OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", "C8-08: UTF-16BE hook config OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", "C8-08: UTF-16LE workflow YAML OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "receipt_drift")?.checked, 1, "C8-08: UTF-16BE waivers receipt checked");
+        assert.equal(u16Doc.checks.find((c) => c.id === "receipt_drift")?.status, "OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "artifact_provenance")?.checked, 1, "C8-08: UTF-16LE provenance checked");
+        assert.equal(u16Doc.checks.find((c) => c.id === "artifact_provenance")?.status, "OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "manifest_coverage")?.status, "OK", "C8-08: UTF-16BE manifest coverage OK");
+
+        writeFileSync(join(u16Dir, ".dsaf/waivers.json"), toUtf16LeBom(JSON.stringify({ evidence: { "src-ev.txt": `sha256:${"0".repeat(64)}` } })));
+        const u16Refreshed = refreshReceipts(u16Dir);
+        assert.equal(u16Refreshed.refreshedCount, 1, "C8-08: refreshReceipts decodes UTF-16LE waivers.json");
+
+        // Binary files with NUL bytes skip/error cleanly
+        const binDir = join(scratch, "c8-08-binary");
+        mkdirSync(join(binDir, ".dsaf-guardrails"), { recursive: true });
+        mkdirSync(join(binDir, ".claude"), { recursive: true });
+        mkdirSync(join(binDir, ".github/workflows"), { recursive: true });
+        mkdirSync(join(binDir, ".dsaf"), { recursive: true });
+        mkdirSync(join(binDir, "tokens"), { recursive: true });
+        const nulBuf = Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]);
+        writeFileSync(join(binDir, "tokens/tokens.json"), nulBuf);
+        writeFileSync(join(binDir, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), nulBuf);
+        writeFileSync(join(binDir, ".claude/settings.json"), nulBuf);
+        writeFileSync(join(binDir, ".github/workflows/ci.yml"), nulBuf);
+        writeFileSync(join(binDir, ".dsaf/waivers.json"), nulBuf);
+        writeFileSync(join(binDir, "tokens/provenance.json"), nulBuf);
+        writeFileSync(join(binDir, "_ds_manifest.json"), nulBuf);
+        assert.deepEqual(findTokenFiles(binDir), [], "C8-08 control: binary tokens.json skipped cleanly");
+        const binDoc = runDoctor(binDir, { offline: true });
+        assert.equal(binDoc.checks.find((c) => c.id === "cli_and_guardrail_parity")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "receipt_drift")?.status, "ACTION");
+        assert.equal(binDoc.checks.find((c) => c.id === "artifact_provenance")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "manifest_coverage")?.status, "ACTION");
+        assert.throws(() => refreshReceipts(binDir), /Invalid JSON/i, "C8-08 control: binary waivers.json fails cleanly in refreshReceipts");
+      }
+
+      // C9-11 + R9-13: strict prefix validation before /bin/dsaf(.mjs)? (rejects @evil, arbitrary dirs, popped node_modules, root-escaping ..)
+      {
+        const c9NegCases = [
+          [
+            "at-evil-foo",
+            JSON.stringify({ command: "node @evil/foo/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @evil/foo/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "at-evil-cyberskill",
+            JSON.stringify({ command: "node @evil/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @evil/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "dot-evil-dsaf",
+            JSON.stringify({ command: "node ./evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "nm-dotdot-evil",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/../../../evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/../../../evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "parent-dotdot-bin",
+            JSON.stringify({ command: "node ../bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ../bin/dsaf check .\n",
+          ],
+          [
+            "parent-dotdot-rel-escape",
+            JSON.stringify({ command: "node ./a/../../bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./a/../../bin/dsaf.mjs check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c9NegCases) {
+          const dNeg = join(scratch, `c911-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C9-11/R9-13 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C9-11/R9-13 (${label}): ci_regression_gate must WARN`);
+        }
+
+        const c9PosCases = [
+          [
+            "cyberskill-dsaf-bin",
+            JSON.stringify({ command: "node @cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "local-dsaf-bin",
+            JSON.stringify({ command: "node ./dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "local-bin-dsaf",
+            JSON.stringify({ command: "node ./bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./bin/dsaf.mjs check .\n",
+          ],
+          [
+            "nm-cyberskill-dsaf",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c9PosCases) {
+          const dPos = join(scratch, `c911-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C9-11/R9-13 control (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C9-11/R9-13 control (${label}): ci_regression_gate must be OK`);
+        }
+      }
+
+      // C9-12: multiline YAML quoted scalars containing `#` must not strip closing quote or desync activeQuote in doctor
+      {
+        const c912Cases = [
+          [
+            "multiline-dq-hash-then-sq-tab",
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n         echo # foo"\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n',
+            "WARN",
+          ],
+          [
+            "multiline-dq-hash-then-sq-tab-with-later-dq",
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n         echo # foo"\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n      - name: "later"\n',
+            "WARN",
+          ],
+          [
+            "multiline-sq-hash-then-dq-tab",
+            'jobs:\n  t:\n    steps:\n      - run: \'echo hi\n         echo # foo\'\n      - run: "@cyberskill/dsaf\\tcheck ."\n',
+            "OK",
+          ],
+          [
+            "multiline-dq-hash-then-dq-tab-control",
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n         echo # foo"\n      - run: "@cyberskill/dsaf\\tcheck ."\n',
+            "OK",
+          ],
+          [
+            "multiline-sq-hash-then-sq-tab-control",
+            'jobs:\n  t:\n    steps:\n      - run: \'echo hi\n         echo # foo\'\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n',
+            "WARN",
+          ],
+          [
+            "unclosed-dq-reset-at-doc-sep",
+            'jobs:\n  t:\n    steps:\n      - run: "unclosed\n---\njobs:\n  t2:\n    steps:\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n      - name: "later"\n',
+            "WARN",
+          ],
+        ];
+        for (const [label, ciYml, expectedStatus] of c912Cases) {
+          const dYaml = join(scratch, `c912-${label}`);
+          mkdirSync(join(dYaml, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dYaml, ".github/workflows/ci.yml"), ciYml);
+          const yRes = runDoctor(dYaml, { offline: true });
+          assert.equal(yRes.checks.find((c) => c.id === "ci_regression_gate")?.status, expectedStatus, `C9-12 (${label}): expected ${expectedStatus}`);
+        }
+      }
+
+      // R10-06 + C10-07 + C10-08 + C10-11: JSON-parsed "command"-only hook validation, @cyberskill prefix tightness, multiline YAML plain continuations, and block-level closed-quote ':'
+      {
+        // R10-06 + C10-07 negative cases -> WARN
+        for (const [label, relCfg, content] of [
+          ["evil-at-cyberskill-rel", ".claude/settings.json", JSON.stringify({ command: "node ./evil/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" })],
+          ["evil-at-cyberskill-abs", ".claude/settings.json", JSON.stringify({ command: "node /opt/evil/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" })],
+          ["evil-dsaf-hook-mjs", ".claude/settings.json", JSON.stringify({ command: "node ./evil/dsaf-hook.mjs stdin" })],
+          ["evil-at-cyberskill-dsaf-hook", ".claude/settings.json", JSON.stringify({ command: "node ./evil/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs stdin" })],
+          ["description-only", ".claude/settings.json", JSON.stringify({ description: "npx -y @cyberskill/dsaf hook stdin", hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "echo ok" }] }] } })],
+          ["cmd-key-ignored", ".cursor/hooks.json", JSON.stringify({ cmd: "npx -y @cyberskill/dsaf hook stdin" })],
+          ["printf-string", ".claude/settings.json", JSON.stringify({ command: 'printf "foo\\n@cyberskill/dsaf@0.9.1 hook"' })],
+          ["hash-comment-tail", ".codex/dsaf-hook.json", JSON.stringify({ command: "echo hi # npx -y @cyberskill/dsaf@0.9.1 hook stdin" })],
+          ["unescaped-nl-before-hook", ".claude/settings.json", JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin" })],
+          ["non-json-hook", ".claude/settings.json", "npx -y @cyberskill/dsaf hook stdin\n"],
+        ]) {
+          const dNeg = join(scratch, `r10-neg-${label}`);
+          mkdirSync(dirname(join(dNeg, relCfg)), { recursive: true });
+          writeFileSync(join(dNeg, relCfg), content);
+          const rNeg = runDoctor(dNeg, { offline: true });
+          assert.equal(rNeg.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `R10-06/C10-07 (${label}): edit_time_hook must WARN`);
+        }
+
+        // R10-06 + C10-07 positive controls -> OK
+        for (const [label, relCfg, content] of [
+          ["local-bin", ".claude/settings.json", JSON.stringify({ command: "node ./bin/dsaf.mjs hook stdin" })],
+          ["nm-bin", ".claude/settings.json", JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" })],
+          ["npx-pkg", ".cursor/hooks.json", JSON.stringify({ command: "npx @cyberskill/dsaf hook stdin" })],
+          ["pnpm-bin", ".claude/settings.json", JSON.stringify({ command: `./node_modules/.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin` })],
+          ["local-skill-script", ".codex/dsaf-hook.json", JSON.stringify({ command: "node ./skill/scripts/dsaf-hook.mjs stdin" })],
+          ["env-and-bash-c-ddash", ".claude/settings.json", JSON.stringify({ command: 'env -i -u FOO BAR=1 bash -c -- "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' })],
+          ["newline-cmd-sep", ".claude/settings.json", JSON.stringify({ command: "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin" })],
+        ]) {
+          const dPos = join(scratch, `r10-pos-${label}`);
+          mkdirSync(dirname(join(dPos, relCfg)), { recursive: true });
+          writeFileSync(join(dPos, relCfg), content);
+          const rPos = runDoctor(dPos, { offline: true });
+          assert.equal(rPos.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `R10-06/C10-07 control (${label}): edit_time_hook must be OK`);
+        }
+
+        // C10-08: multiline plain-scalar continuation starting with "/"' in YAML must not leak activeQuote or expose comments
+        const c1008Cases = [
+          [
+            "plain-cont-dq-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: echo hello",
+              '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+              "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "plain-cont-sq-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: echo hello",
+              "          'unclosed",
+              "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "plain-cont-nested-indent-live-control",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: echo hello",
+              '          "still plain',
+              '        "still plain at indent 8',
+              "      - run: npx @cyberskill/dsaf check .",
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+        ];
+        for (const [label, ciYml, expected] of c1008Cases) {
+          const d1008 = join(scratch, `c1008-${label}`);
+          mkdirSync(join(d1008, ".github/workflows"), { recursive: true });
+          writeFileSync(join(d1008, ".github/workflows/ci.yml"), ciYml);
+          const r1008 = runDoctor(d1008, { offline: true });
+          assert.equal(r1008.checks.find((c) => c.id === "ci_regression_gate")?.status, expected, `C10-08 (${label}): expected ${expected}`);
+        }
+
+        // C10-11: YAML 1.2 block-level sequence mapping with closed quoted key followed directly by ':' and double-quoted scalar
+        const c1011OkDir = join(scratch, "c1011-block-colon-ok");
+        mkdirSync(join(c1011OkDir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c1011OkDir, ".github/workflows/ci.yml"), 'jobs:\n  t:\n    steps:\n      - "run":"@cyberskill/dsaf\\tcheck ."\n');
+        assert.equal(
+          runDoctor(c1011OkDir, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+          "OK",
+          'C10-11: block-level - "run":"@cyberskill/dsaf\\tcheck ." must be OK'
+        );
+
+        const c1011NegDir = join(scratch, "c1011-block-colon-sq-neg");
+        mkdirSync(join(c1011NegDir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c1011NegDir, ".github/workflows/ci.yml"), "jobs:\n  t:\n    steps:\n      - 'run':'@cyberskill/dsaf\\tcheck .'\n");
+          assert.equal(
+            runDoctor(c1011NegDir, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+            "WARN",
+            "C10-11 control: single-quoted value after ':' does not unescape \\t and must WARN"
+          );
+        }
+
+      // R11-10 + C11-04 + C11-05 + C11-11 + C11-12: exact lowercase hook, full-token path prefix validation, next-line plain scalar indent, doc-marker comments, and anchored block scalars
+      {
+        // R11-10: require exact lowercase 'hook'; support -p/--package, case-insensitive @CYBERSKILL/DSAF, transparent runners & shell options
+        for (const [label, hookCmd] of [
+          ["uppercase-HOOK", JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1 HOOK stdin" })],
+          ["npx-p-uppercase-HOOK", JSON.stringify({ command: "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin" })],
+          ["npx-p-evil-pkg", JSON.stringify({ command: "npx -p @evil/dsaf@0.9.1 dsaf hook stdin" })],
+        ]) {
+          const dR11 = join(scratch, `r1110-neg-${label}`);
+          mkdirSync(join(dR11, ".claude"), { recursive: true });
+          writeFileSync(join(dR11, ".claude/settings.json"), hookCmd);
+          assert.equal(
+            runDoctor(dR11, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status,
+            "WARN",
+            `R11-10 (${label}): edit_time_hook must WARN`
+          );
+        }
+        for (const [label, hookCmd] of [
+          ["case-insensitive-pkg", JSON.stringify({ command: "npx -y @CYBERSKILL/DSAF@0.9.1 hook stdin" })],
+          ["npx-p-dsaf-hook", JSON.stringify({ command: "npx -p @cyberskill/dsaf@0.9.1 dsaf hook stdin" })],
+          ["npx-pkg-eq-dsaf-hook", JSON.stringify({ command: "npx --package=@cyberskill/dsaf@0.9.1 dsaf hook stdin" })],
+          ["sudo-bash-e-c-p-eq", JSON.stringify({ command: 'sudo bash -e -c "npx -p=@cyberskill/dsaf@0.9.1 dsaf hook stdin"' })],
+          ["env-iv-S", JSON.stringify({ command: 'env -iv -S "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' })],
+          ["cmd-d-c", JSON.stringify({ command: 'cmd /d /c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' })],
+        ]) {
+          const dR11Pos = join(scratch, `r1110-pos-${label}`);
+          mkdirSync(join(dR11Pos, ".claude"), { recursive: true });
+          writeFileSync(join(dR11Pos, ".claude/settings.json"), hookCmd);
+          assert.equal(
+            runDoctor(dR11Pos, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status,
+            "OK",
+            `R11-10 control (${label}): edit_time_hook must be OK`
+          );
+        }
+
+        // C11-04: evil(1)/, evil[1]/, evil{1}/, evil=/, evil,1/, evil dir/ MUST WARN in both edit_time_hook and ci_regression_gate
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "quoted-parens",
+            JSON.stringify({ command: 'node "./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-brackets",
+            JSON.stringify({ command: 'node "./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-braces",
+            JSON.stringify({ command: 'node "./evil{1}/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil{1}/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-equals",
+            JSON.stringify({ command: 'node "./evil=/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil=/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-comma",
+            JSON.stringify({ command: 'node "./evil,1/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil,1/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "unquoted-brackets",
+            JSON.stringify({ command: "node ./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "quoted-space",
+            JSON.stringify({ command: 'node "./evil dir/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil dir/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "dq-nested-sh-c-parens",
+            JSON.stringify({ command: 'sh -c "node \\"./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs\\" hook stdin"' }),
+            'jobs:\n  t:\n    steps:\n      - run: "sh -c \\"node \\\\\\"./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs\\\\\\" check .\\""\n',
+          ],
+        ]) {
+          const dC1104 = join(scratch, `c1104-neg-${label}`);
+          mkdirSync(join(dC1104, ".claude"), { recursive: true });
+          mkdirSync(join(dC1104, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dC1104, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dC1104, ".github/workflows/ci.yml"), ciYml);
+          const res = runDoctor(dC1104, { offline: true });
+          assert.equal(res.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C11-04 (${label}): edit_time_hook must WARN`);
+          assert.equal(res.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C11-04 (${label}): ci_regression_gate must WARN`);
+        }
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "quoted-nm-ok",
+            JSON.stringify({ command: 'node "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "nested-sh-c-ok",
+            JSON.stringify({ command: 'sh -c "node \\"./node_modules/@cyberskill/dsaf/bin/dsaf.mjs\\" hook stdin"' }),
+            'jobs:\n  t:\n    steps:\n      - run: "sh -c \\"node \\\\\\"./node_modules/@cyberskill/dsaf/bin/dsaf.mjs\\\\\\" check .\\""\n',
+          ],
+          [
+            "subshell-paren-ok",
+            JSON.stringify({ command: "(./bin/dsaf.mjs hook stdin)" }),
+            "jobs:\n  t:\n    steps:\n      - run: (./bin/dsaf.mjs check .)\n",
+          ],
+        ]) {
+          const dC1104Pos = join(scratch, `c1104-pos-${label}`);
+          mkdirSync(join(dC1104Pos, ".claude"), { recursive: true });
+          mkdirSync(join(dC1104Pos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dC1104Pos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dC1104Pos, ".github/workflows/ci.yml"), ciYml);
+          const res = runDoctor(dC1104Pos, { offline: true });
+          assert.equal(res.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C11-04 control (${label}): edit_time_hook must be OK`);
+          assert.equal(res.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C11-04 control (${label}): ci_regression_gate must be OK`);
+        }
+
+        // C11-05 + C11-11 + C11-12: YAML next-line plain scalar indent, --- # comment stripping, and - run: &cmd |
+        for (const [label, ciYml, expectedStatus] of [
+          [
+            "c1105-nextline-plain-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run:",
+              "          echo hello",
+              '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+              "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "c1105-nextline-plain-live-ctrl",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run:",
+              "          echo hello",
+              '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+              "      - run: npx @cyberskill/dsaf check .",
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+          [
+            "c1105-nested-mapping-sibling-ctrl",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run:",
+              "          name: echo hello",
+              '          script: "npx @cyberskill/dsaf@0.9.1 check ."',
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+          [
+            "c1111-doc-marker-comment",
+            "--- # npx @cyberskill/dsaf@0.9.1 check .\njobs:\n  t:\n    steps:\n      - run: echo ok\n",
+            "WARN",
+          ],
+          [
+            "c1111-doc-marker-live-ctrl",
+            "--- # ignored\njobs:\n  t:\n    steps:\n      - run: npx @cyberskill/dsaf@0.9.1 check .\n",
+            "OK",
+          ],
+          [
+            "c1112-anchor-block-scalar-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: &cmd |",
+              '          "unclosed',
+              "          # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "c1112-anchor-block-scalar-live-ctrl",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: &cmd |",
+              '          echo "hi"',
+              "          npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+        ]) {
+          const dYaml = join(scratch, `r11-${label}`);
+          mkdirSync(join(dYaml, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dYaml, ".github/workflows/ci.yml"), ciYml);
+          assert.equal(
+            runDoctor(dYaml, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+            expectedStatus,
+            `${label}: expected ${expectedStatus}`
+          );
+        }
+      }
+    }
+
+    // Round 12 regressions: C12-02, C12-09, C12-10, C12-12, C12-16, R12-08 / C12-11 / S12-06
+    {
+      const ciCases = [
+        // C12-02: mid-token quote concatenation across unescaped quote boundaries
+        ["c12-02-evil-quote-pkg", 'name: CI\nrun: ./evil"/@cyberskill/dsaf" check .\n', "WARN"],
+        ["c12-02-evil-quote-bin", 'name: CI\nrun: ./evil"bin/dsaf.mjs" check .\n', "WARN"],
+        ["c12-02-evil-paren-nm", 'name: CI\nrun: ./evil(1)"node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n', "WARN"],
+        ["c12-02-evil-slash-quote", 'name: CI\nrun: ./evil/"/@cyberskill/dsaf" check .\n', "WARN"],
+        ["c12-02-evil-split-quote", 'name: CI\nrun: ./evil" "node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n', "WARN"],
+        ["c12-02-evil-sh-c", 'name: CI\nrun: sh -c "node ./evil\\"/@cyberskill/dsaf\\" check ."\n', "WARN"],
+        ["c12-02-ok-quoted-nm", 'name: CI\nrun: |\n  "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n', "OK"],
+        ["c12-02-ok-quoted-nm-node", 'name: CI\nrun: node "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n', "OK"],
+        ["c12-02-ok-sh-c-bin", 'name: CI\nrun: sh -c "./bin/dsaf.mjs check ."\n', "OK"],
+        ["c12-02-ok-sh-c-node", 'name: CI\nrun: sh -c "node \\"./bin/dsaf.mjs\\" check ."\n', "OK"],
+        // C12-09: real command-boundary prev character enforcement
+        ["c12-09-env-dsaf", "name: CI\nrun: FOO=dsaf check .\n", "WARN"],
+        ["c12-09-env-pkg", "name: CI\nrun: FOO=@cyberskill/dsaf@0.9.1 check .\n", "WARN"],
+        ["c12-09-path-colon", "name: CI\nrun: PATH=/tmp:dsaf check .\n", "WARN"],
+        ["c12-09-ok-env-prefix", "name: CI\nrun: FOO=1 dsaf check .\n", "OK"],
+        ["c12-09-ok-npx-package", "name: CI\nrun: npx --package=@cyberskill/dsaf@0.9.1 dsaf check .\n", "OK"],
+        ["c12-09-ok-json-run", 'name: CI\n{"run":"dsaf check ."}\n', "OK"],
+        ["c12-09-ok-subshell", "name: CI\nrun: (./bin/dsaf.mjs check .)\n", "OK"],
+        // C12-10: column-0 gating for YAML document markers in double-quoted scanner
+        ["c12-10-indented-dash", 'name: CI\nsteps:\n  - run: echo hi\n          ---\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-10-indented-dots", 'name: CI\nsteps:\n  - run: echo hi\n          ...\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-10-col0-doc-marker", 'name: CI\nsteps:\n  - run: echo hi\n          "unclosed #\n---\nname: CI2\nsteps:\n  - run: npx @cyberskill/dsaf@0.9.1 check .\n', "OK"],
+        // C12-12: ci_regression_gate validates dsaf-hook.mjs via command prefix
+        ["c12-12-evil-echo", "name: CI\nrun: echo custom/evil-dsaf-hook.mjs\n", "WARN"],
+        ["c12-12-evil-dir", "name: CI\nrun: node ./evil/dsaf-hook.mjs check .\n", "WARN"],
+        ["c12-12-ok-skill", "name: CI\nrun: node ./skill/scripts/dsaf-hook.mjs check .\n", "OK"],
+        ["c12-12-ok-nm-skill", "name: CI\nrun: node ./node_modules/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs check .\n", "OK"],
+        // C12-16: retain pendingParentIndent across standalone &anchor / !tag lines
+        ["c12-16-anchor-plain", 'name: CI\nsteps:\n  - run:\n          &cmd\n          echo hello\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-16-tag-anchor-plain", 'name: CI\nsteps:\n  - run:\n          !str &cmd\n          echo hello\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-16-tag-quoted-ok", 'name: CI\nsteps:\n  - run:\n          !str\n          "npx @cyberskill/dsaf@0.9.1 check ."\n', "OK"],
+        ["c12-16-anchor-quoted-ok", 'name: CI\nsteps:\n  - run:\n          &cmd\n          "npx @cyberskill/dsaf@0.9.1 check ."\n', "OK"],
+      ];
+      for (const [label, ciYml, expectedStatus] of ciCases) {
+        const dCase = join(scratch, label);
+        mkdirSync(join(dCase, ".github/workflows"), { recursive: true });
+        writeFileSync(join(dCase, ".github/workflows/ci.yml"), ciYml);
+        assert.equal(
+          runDoctor(dCase, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+          expectedStatus,
+          `${label}: expected ci_regression_gate=${expectedStatus}`
+        );
+      }
+
+      // R12-08 / C12-11 / S12-06: hook detection across shell flags, env wrappers, pkg flags, and POSIX vs Windows backslashes
+      const hookCases = [
+        ["r12-hook-noclobber-C", 'sh -C "npx -y @cyberskill/dsaf hook stdin"', "WARN"],
+        ["r12-hook-timeout-nodur", "timeout npx -y @cyberskill/dsaf hook stdin", "WARN"],
+        ["r12-hook-timeout-echo", "timeout 5 echo dsaf-hook.mjs", "WARN"],
+        ["r12-hook-bash-o-opt", 'bash -o errexit "npx -y @cyberskill/dsaf hook stdin"', "WARN"],
+        ["r12-hook-win-bs-ok", "node .\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs hook stdin", "OK"],
+        ["r12-hook-timeout-ok", "timeout 5 npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-timeout-sig-bin-ok", "timeout --signal=TERM 5 node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin", "OK"],
+        ["r12-hook-sh-ce-ok", 'sh -ce "npx -y @cyberskill/dsaf hook stdin"', "OK"],
+        ["r12-hook-sh-c-e-ok", 'sh -c -e "npx -y @cyberskill/dsaf hook stdin"', "OK"],
+        ["r12-hook-bash-O-c-ok", 'bash -O extglob -c "npx -y @cyberskill/dsaf hook stdin"', "OK"],
+        ["r12-hook-pnpm-silent-ok", "pnpm --silent dlx @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-npx-yp-dsafcmd-ok", "npx -yp @cyberskill/dsaf DSAF.cmd hook stdin", "OK"],
+        ["r12-hook-dotenv-ok", "dotenv -e .env -- npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-dotenvx-ok", "dotenvx run -f .env -- npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-direnv-ok", "direnv exec . npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-mise-ok", "mise exec -- npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-volta-ok", "volta run --node 20 npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-sudo-chdir-ok", "sudo --chdir /tmp npx -y @cyberskill/dsaf hook stdin", "OK"],
+      ];
+      if (process.platform !== "win32") {
+        hookCases.push(["r12-hook-posix-bs-slash", "node ./dsaf\\bin/dsaf.mjs hook stdin", "WARN"]);
+      }
+      for (const [label, command, expectedStatus] of hookCases) {
+        const dHook = join(scratch, label);
+        mkdirSync(join(dHook, ".claude"), { recursive: true });
+        writeFileSync(
+          join(dHook, ".claude/settings.json"),
+          JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command }] }] } })
+        );
+        assert.equal(
+          runDoctor(dHook, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status,
+          expectedStatus,
+          `${label}: expected edit_time_hook=${expectedStatus}`
+        );
+      }
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

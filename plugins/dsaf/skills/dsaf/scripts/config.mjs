@@ -25,12 +25,13 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
+import { decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { mergeCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -130,9 +131,17 @@ function readOne(file) {
   }
   if (!st.isFile()) fail(file, "must be a regular file");
   if (st.size > 262_144) fail(file, `exceeds 256 KiB size limit (${st.size} bytes)`);
+  let rawBytes;
+  try {
+    rawBytes = readFileSync(file);
+  } catch (err) {
+    fail(file, `cannot be read (${err.message})`);
+  }
+  const rawText = decodeSourceBytes(rawBytes);
+  if (rawText === null) fail(file, "cannot be read as JSON (binary or undecodable bytes)");
   let json;
   try {
-    json = JSON.parse(readFileSync(file, "utf8"));
+    json = JSON.parse(rawText.replace(/^\uFEFF/, ""));
   } catch (err) {
     fail(file, `cannot be read as JSON (${err.message})`);
   }
@@ -240,11 +249,14 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
     }
     if (name === "customRules") {
       for (const r of baseCustom) {
-        if (!Object.prototype.hasOwnProperty.call(candRules, r.id)) continue;
-        const candLvl = candRules[r.id];
+        const c = candCustom.find((x) => x.id === r.id);
+        const hasCandRule = Object.prototype.hasOwnProperty.call(candRules, r.id) && candRules[r.id] !== undefined;
+        const candLvl = hasCandRule ? candRules[r.id] : undefined;
         const baseLvl = Object.prototype.hasOwnProperty.call(baseRules, r.id) ? baseRules[r.id] : r.level === "note" ? "note" : r.level;
-        if (candLvl === undefined || RANK[candLvl] < customRuleBaseRank(r, baseRules[r.id])) {
-          fail(label, `custom rule "${r.id}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? "default"}"`);
+        const minRank = customRuleBaseRank(r, baseRules[r.id]);
+        const candRank = customRuleBaseRank(c || r, candLvl);
+        if (candRank === undefined || candRank < minRank) {
+          fail(label, `custom rule "${r.id}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? (c?.level || r.level)}"`);
         }
       }
       continue;
@@ -451,7 +463,24 @@ export function loadConfig(startDir, opts = {}) {
 /** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
 export function loadEffectiveConfig(startDir, opts = {}) {
   const { configPath = null, containInRepo = false, fallbackDir = null } = opts ?? {};
-  const workspaceCfg = loadConfig(startDir) || (fallbackDir && fallbackDir !== startDir ? loadConfig(fallbackDir) : null);
+  const startCfg = loadConfig(startDir);
+  const fallbackCfg =
+    fallbackDir && !sameCanonPath(canonClosestRealpath(fallbackDir), canonClosestRealpath(startDir))
+      ? loadConfig(fallbackDir)
+      : null;
+  let workspaceCfg = startCfg || fallbackCfg;
+  if (
+    startCfg &&
+    fallbackCfg &&
+    !sameCanonPath(canonClosestRealpath(startCfg.path), canonClosestRealpath(fallbackCfg.path)) &&
+    Array.isArray(fallbackCfg.locked) &&
+    fallbackCfg.locked.length > 0
+  ) {
+    assertConfigRespectsLocks(startCfg, fallbackCfg, startCfg.path || "config");
+    const mergedLocked = [...new Set([...(startCfg.locked || []), ...fallbackCfg.locked])].sort();
+    const effWs = mergedLocked.length > (startCfg.locked?.length || 0) ? { ...startCfg, locked: mergedLocked } : startCfg;
+    workspaceCfg = withLockSources(effWs, startCfg, fallbackCfg);
+  }
   if (configPath !== undefined && configPath !== null) {
     if (typeof configPath !== "string" || !configPath.trim()) {
       throw new Error("Config path must be a non-empty string.");
@@ -643,6 +672,7 @@ export const DSAF_DOCUMENT_REQUIRED_KEYS = Object.freeze({
   "dsaf-personas/1": ["version","generated","target","repository","depth","uncapped","maxCap","signalsMatched","customPersonaCount","recommendedMode","surfaceMode","t2MockRequired","personaCount","personas","seededJourneys","cognitiveWalkthroughQuestions","syntheticEdgeDatasets","epistemicRules"],
   "dsaf-scores/2": ["engine_version","generated","type","profile","weights","review_provenance","waivers","na_justifications","naWarnings","phases","deltas","criterion_deltas","criteria"],
 });
+const DSAF_RECON_URL_REQUIRED_KEYS = Object.freeze(["generated","target","kind","recommendedMode","topologyLabel","surfaceMode","surfaceModeRationale","recommendedDataTier","t2MockRequired","hostname","note"]);
 // Run artifact names of `--out` and the schema each holds.
 const DSAF_RUN_ARTIFACT_SCHEMAS = Object.freeze({
   "audit-summary.json": "dsaf-audit/1",
@@ -707,7 +737,12 @@ export function dsafDocumentSchema(text) {
     return null;
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc) || typeof doc.schema !== "string") return null;
-  const req = Object.prototype.hasOwnProperty.call(DSAF_DOCUMENT_REQUIRED_KEYS, doc.schema) ? DSAF_DOCUMENT_REQUIRED_KEYS[doc.schema] : null;
+  const req =
+    doc.schema === "dsaf-recon/1" && doc.kind === "url"
+      ? DSAF_RECON_URL_REQUIRED_KEYS
+      : Object.prototype.hasOwnProperty.call(DSAF_DOCUMENT_REQUIRED_KEYS, doc.schema)
+      ? DSAF_DOCUMENT_REQUIRED_KEYS[doc.schema]
+      : null;
   if (!req) return null;
   return req.every((k) => Object.prototype.hasOwnProperty.call(doc, k)) ? doc.schema : null;
 }
@@ -777,12 +812,20 @@ export function isDsafGeneratedFile(absPath, options = {}) {
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
 export function applyConfigRules(findings, config) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
+  const lockedList = Array.isArray(config.locked) ? config.locked : [];
+  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
   const out = [];
   for (const f of findings) {
     const lvl =
       f && typeof f.ruleId === "string" && Object.prototype.hasOwnProperty.call(config.rules, f.ruleId)
         ? config.rules[f.ruleId]
         : undefined;
+    if (floorRejectedLocked && typeof f?.ruleId === "string" && f.ruleId.trim().toLowerCase() === "dsaf/floor-waiver-rejected") {
+      if (lvl === "off" || (lvl === "warn" && String(f.tier || "").trim().toLowerCase() === "floor")) {
+        out.push(f);
+        continue;
+      }
+    }
     if (lvl === "off") continue;
     // A finding lowered for its story or example file (ci-report.mjs applyFileKindDemotion) had its config level applied
     // before it was lowered: applying it again would undo the lowering.
@@ -915,9 +958,10 @@ function runSelfTest() {
     assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "auto-discovered absolute extends outside repo must be rejected");
     w("repo/dsaf.config.json", { extends: "@evil/pkg" });
     assert.throws(() => loadConfig(join(root, "repo")), /cannot resolve "extends"/, "node_modules walk stops at repository root");
-    symlinkSync(join(root, "outside-org/dsaf.config.json"), join(root, "repo/sym-ext.json"));
-    w("repo/dsaf.config.json", { extends: "./sym-ext.json" });
-    assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "symlinked extends escaping repo must be rejected");
+    if (trySymlink(join(root, "outside-org/dsaf.config.json"), join(root, "repo/sym-ext.json"), "file")) {
+      w("repo/dsaf.config.json", { extends: "./sym-ext.json" });
+      assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "symlinked extends escaping repo must be rejected");
+    }
     w("repo/huge.json", JSON.stringify({ ignores: ["a/".repeat(300000)] }));
     w("repo/dsaf.config.json", { extends: "./huge.json" });
     assert.throws(() => loadConfig(join(root, "repo")), /256 KiB/, "oversized config must be rejected");
@@ -925,8 +969,22 @@ function runSelfTest() {
     const explicitCfg = loadConfig(join(root, "repo"), { configPath: join(root, "repo/dsaf.config.json") });
     assert.equal(explicitCfg.profile, "wcag22-aa", "explicit --config may extend outside repository root");
     rmSync(join(root, "repo/dsaf.config.json"));
-    symlinkSync(join(root, "outside-org/dsaf.config.json"), join(root, "repo/dsaf.config.json"));
-    assert.throws(() => loadConfig(join(root, "repo")), /outside repository root/, "symlinked dsaf.config.json escaping repo must be rejected");
+    if (trySymlink(join(root, "outside-org/dsaf.config.json"), join(root, "repo/dsaf.config.json"), "file")) {
+      assert.throws(() => loadConfig(join(root, "repo")), /outside repository root/, "symlinked dsaf.config.json escaping repo must be rejected");
+    }
+
+    // C8-08: UTF-16LE/BE BOM dsaf.config.json loads cleanly; binary dsaf.config.json fails cleanly
+    {
+      const c808Dir = join(root, "c808-utf16-cfg");
+      mkdirSync(c808Dir, { recursive: true });
+      const cfgText = JSON.stringify({ profile: "strict", rules: { "dsaf/hardcoded-color": "error" } });
+      writeFileSync(join(c808Dir, "dsaf.config.json"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(cfgText, "utf16le")]));
+      assert.equal(loadConfig(c808Dir).profile, "strict", "C8-08: UTF-16LE BOM dsaf.config.json must load");
+      writeFileSync(join(c808Dir, "dsaf.config.json"), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(cfgText, "utf16le").swap16()]));
+      assert.equal(loadConfig(c808Dir).rules["dsaf/hardcoded-color"], "error", "C8-08: UTF-16BE BOM dsaf.config.json must load");
+      writeFileSync(join(c808Dir, "dsaf.config.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+      assert.throws(() => loadConfig(c808Dir), /binary or undecodable/i, "C8-08 control: binary dsaf.config.json must fail cleanly");
+    }
 
     const m = ignoreMatcher({ ignores: ["legacy/**", "**/*.gen.css", "docs/"] });
     assert.deepEqual(
@@ -1121,10 +1179,83 @@ function runSelfTest() {
     const crWarnOrg = loadConfig(join(root, "repo/cr-warn-org"));
     assert.doesNotThrow(() => assertConfigRespectsLocks({ customRules: crWarnOrg.customRules, rules: { "custom/warn-only": "warn" } }, crWarnOrg, "explicit-warn.json"));
     assert.throws(() => assertConfigRespectsLocks({ customRules: crWarnOrg.customRules, rules: { "custom/warn-only": "off" } }, crWarnOrg, "explicit-off.json"), /cannot be lowered/);
+    // S-11: locked: ["customRules"] must reject omitting a custom rule from candidate rules when base raised its level.
+    w("repo/cr-raised-org/dsaf.config.json", { customRules: [{ id: "custom/foo", message: "m", level: "warn", declaration: { property: "color" } }], rules: { "custom/foo": "error" }, locked: ["customRules"] });
+    const crRaisedOrg = loadConfig(join(root, "repo/cr-raised-org"));
+    assert.throws(
+      () => assertConfigRespectsLocks({ customRules: crRaisedOrg.customRules, rules: {} }, crRaisedOrg, "omitted-custom-rule.json"),
+      /cannot be lowered/,
+      "S-11: omitting a raised custom rule when customRules is locked must not silently lower it"
+    );
+    assert.doesNotThrow(
+      () => assertConfigRespectsLocks({ customRules: crRaisedOrg.customRules, rules: { "custom/foo": "error" } }, crRaisedOrg, "kept-custom-rule.json")
+    );
+    // C-02: locked allowFloorWaivers / dsaf/floor-waiver-rejected must block rules["dsaf/floor-waiver-rejected"]: "off" / "warn".
+    const lockedRejFinding = { ruleId: "dsaf/floor-waiver-rejected", tier: "floor", severity: "error", file: ".dsaf/waivers.json", line: 1 };
+    assert.equal(
+      applyConfigRules([lockedRejFinding], { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } }).length,
+      1,
+      "C-02: locked allowFloorWaivers must prevent silencing dsaf/floor-waiver-rejected"
+    );
+    assert.equal(
+      applyConfigRules([lockedRejFinding], { locked: ["dsaf/floor-waiver-rejected"], rules: { "dsaf/floor-waiver-rejected": "warn" } })[0].tier,
+      "floor",
+      "C-02: locked dsaf/floor-waiver-rejected must prevent downgrading floor-waiver-rejected to warn"
+    );
     w("repo/vend-p1/dsaf.config.json", { vendored: ["legacy/**"], locked: ["vendored"] });
     w("repo/vend-p2/dsaf.config.json", { vendored: ["extra/**"] });
     w("repo/vend-child/dsaf.config.json", { extends: ["../vend-p1", "../vend-p2"] });
     assert.throws(() => loadConfig(join(root, "repo/vend-child")), /"vendored" is locked/, "sibling parent cannot add vendored globs when locked by earlier parent");
+
+    // S2-18: scoped config under fallbackDir must enforce fallbackDir's locks and merge locked + lockSources
+    mkdirSync(join(root, "repo/s2-scope/sub"), { recursive: true });
+    w("repo/s2-scope/dsaf.config.json", { gateVendored: true, locked: ["gateVendored"] });
+    w("repo/s2-scope/sub/dsaf.config.json", { gateVendored: false });
+    assert.throws(
+      () => loadEffectiveConfig(join(root, "repo/s2-scope/sub"), { fallbackDir: join(root, "repo/s2-scope") }),
+      /"gateVendored" is locked/,
+      "S2-18: scoped sub-config bypassing root locked gateVendored must fail"
+    );
+    w("repo/s2-scope/sub/dsaf.config.json", { gateVendored: true, profile: "strict", locked: ["profile"] });
+    {
+      const rootCfg = loadConfig(join(root, "repo/s2-scope"));
+      const subEff = loadEffectiveConfig(join(root, "repo/s2-scope/sub"), { fallbackDir: join(root, "repo/s2-scope") });
+      assert.deepEqual(subEff.locked, ["gateVendored", "profile"], "S2-18: merged locked preserves both root and sub locks");
+      const subSources = lockSourcesOf(subEff);
+      assert.ok(subSources?.gateVendored?.includes(rootCfg.path), "S2-18: lockSources preserves fallbackDir lock source");
+      assert.ok(subSources?.profile?.includes(subEff.path), "S2-18: lockSources preserves scoped config lock source");
+    }
+
+    // S4-14: UTF-8 BOM in dsaf.config.json and extended parent configs parses cleanly; malformed BOM JSON still fails
+    {
+      const bomRoot = join(root, "repo/s4-bom");
+      const bomParent = join(root, "repo/s4-bom-parent");
+      mkdirSync(bomRoot, { recursive: true });
+      mkdirSync(bomParent, { recursive: true });
+      const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf]);
+      writeFileSync(
+        join(bomParent, "dsaf.config.json"),
+        Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ profile: "strict", trustVendoredMarkers: true, locked: ["profile", "trustVendoredMarkers"] }))])
+      );
+      writeFileSync(
+        join(bomRoot, "dsaf.config.json"),
+        Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ extends: "../s4-bom-parent", lowerStoryFloor: true, locked: ["lowerStoryFloor"] }))])
+      );
+      const bomCfg = loadConfig(bomRoot);
+      assert.equal(bomCfg.profile, "strict", "S4-14: BOM parent config profile preserved");
+      assert.equal(bomCfg.trustVendoredMarkers, true, "S4-14: BOM parent config trustVendoredMarkers preserved");
+      assert.equal(bomCfg.lowerStoryFloor, true, "S4-14: BOM child config lowerStoryFloor preserved");
+      assert.deepEqual(bomCfg.locked, ["lowerStoryFloor", "profile", "trustVendoredMarkers"], "S4-14: BOM locked keys merged");
+      const bomSources = lockSourcesOf(bomCfg);
+      assert.ok(bomSources?.profile?.some((p) => p.endsWith("s4-bom-parent/dsaf.config.json") || p.endsWith("s4-bom-parent\\dsaf.config.json")));
+      const bomEff = loadEffectiveConfig(bomRoot);
+      assert.equal(lockSourcesOf(withLockSources({ ...bomEff }, bomEff))?.lowerStoryFloor?.[0], bomEff.path, "S4-03/S4-14: withLockSources preserves non-enumerable lockSources");
+      assert.equal(Object.keys(withLockSources({ ...bomEff }, bomEff)).includes("lockSources"), false);
+      const badBomDir = join(root, "repo/s4-bom-bad");
+      mkdirSync(badBomDir, { recursive: true });
+      writeFileSync(join(badBomDir, "dsaf.config.json"), Buffer.concat([utf8Bom, Buffer.from("{not-json")]));
+      assert.throws(() => loadConfig(badBomDir), /cannot be read as JSON/, "S4-14: malformed JSON after BOM still fails closed");
+    }
 
     if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
       const eaccesDir = join(root, "repo", "eacces-cfg");
@@ -1200,7 +1331,19 @@ function runSelfTest() {
       for (const [schema, keys] of Object.entries(DSAF_DOCUMENT_REQUIRED_KEYS)) {
         const m = /^dsaf-(.+)\/(\d+)$/.exec(schema);
         const file = join(schemaDir, `dsaf-${m[1]}-${m[2]}.schema.json`);
-        const published = JSON.parse(readFileSync(file, "utf8")).required.filter((k) => k !== "schema");
+        const schemaDoc = JSON.parse(readFileSync(file, "utf8"));
+        let published = schemaDoc.required.filter((k) => k !== "schema");
+        if (Array.isArray(schemaDoc.oneOf)) {
+          const dirBranch = schemaDoc.oneOf.find((b) => b?.properties?.kind?.const === "directory");
+          if (dirBranch && Array.isArray(dirBranch.required)) {
+            published = [...new Set([...published, ...dirBranch.required])];
+          }
+          const urlBranch = schemaDoc.oneOf.find((b) => b?.properties?.kind?.const === "url");
+          if (urlBranch && Array.isArray(urlBranch.required)) {
+            const urlPublished = [...new Set([...schemaDoc.required.filter((k) => k !== "schema"), ...urlBranch.required])];
+            assert.deepEqual([...DSAF_RECON_URL_REQUIRED_KEYS].sort(), [...urlPublished].sort(), `URL required keys of ${schema} match ${file}`);
+          }
+        }
         assert.deepEqual([...keys].sort(), [...published].sort(), `required keys of ${schema} match ${file}`);
       }
     }

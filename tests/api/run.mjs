@@ -419,6 +419,51 @@ console.log(JSON.stringify({ def: def.ciFindings, defExit: def.ciVerdict.exitCod
   writeConfig({ customRules: rules });
 });
 
+test("C6-03: api.audit validates inherited custom/* waivers in monorepo subpackages", async () => {
+  const api = await import(pathToFileURL(join(app, "node_modules/@cyberskill/dsaf/skill/scripts/index.mjs")).href);
+  const mono = join(work, "c603-mono");
+  const appsDir = join(mono, "apps");
+  const sub = join(appsDir, "web");
+  try {
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(join(mono, ".dsaf"), { recursive: true });
+    mkdirSync(join(sub, "src"), { recursive: true });
+    writeFileSync(
+      join(mono, "dsaf.config.json"),
+      JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+    );
+    writeFileSync(
+      join(appsDir, "dsaf.config.json"),
+      JSON.stringify({ customRules: [{ id: "custom/no-mr", message: "Use margin-inline-end.", level: "warn", declaration: { property: "margin-right" } }] })
+    );
+    writeFileSync(join(sub, "dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+    writeFileSync(join(sub, "src/a.css"), ".a { color: #ff0000; }\n");
+    writeFileSync(
+      join(mono, ".dsaf/waivers.json"),
+      JSON.stringify({
+        waivers: [
+          { rule: "custom/no-ml", files: ["apps/other/**"], owner: "ui-team", reason: "Root custom rule waiver in monorepo" },
+          { rule: "custom/no-mr", files: ["apps/other/**"], owner: "ui-team", reason: "Intermediate ancestor custom rule waiver in monorepo" },
+          { rule: "dsaf/hardcoded-color", files: ["apps/web/**"], owner: "ui-team", reason: "Subpackage brand migration exception" },
+        ],
+      })
+    );
+    const subRes = api.audit(sub);
+    assert.equal(subRes.ciGate.waived, 1, "C6-03: api.audit(subpackage) must validate multi-hop ancestor customRules waivers");
+    const scopedRes = api.audit(mono, { scope: "apps/web" });
+    assert.equal(scopedRes.ciGate.waived, 1, "C6-03: api.audit(root, { scope }) must validate intermediate ancestor customRules waivers");
+
+    // Clean control: unknown custom rule waiver still rejects
+    writeFileSync(
+      join(mono, ".dsaf/waivers.json"),
+      JSON.stringify({ waivers: [{ rule: "custom/missing-rule", files: ["apps/web/**"], owner: "ui-team", reason: "Unknown custom rule control" }] })
+    );
+    assert.throws(() => api.audit(sub), /custom\/missing-rule/, "C6-03 control: unknown custom/* rule in waiver must still reject");
+  } finally {
+    rmSync(mono, { recursive: true, force: true });
+  }
+});
+
 // DSAF_TSC = path of a `typescript/bin/tsc` installed outside the repo (CI does this; the repo has no dependencies).
 // When it is set the test never skips: a wrong path fails it.
 let tsc = process.env.DSAF_TSC || null;

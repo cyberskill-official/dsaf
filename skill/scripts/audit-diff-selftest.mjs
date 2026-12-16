@@ -8,11 +8,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   DIFF_MODULE_URL,
@@ -145,10 +146,12 @@ export function runSelfTest({
       })
     );
     const outSym = join(cliTmp, "out-sym.md");
-    symlinkSync(join(cliTmp, "missing-out.md"), outSym);
+    const outSymOk = trySymlink(join(cliTmp, "missing-out.md"), outSym, "file", true);
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", join(cliTmp, "missing.json"), "--current", validScore], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", cliTmp], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--out", outSym], { encoding: "utf8" }).status, 2);
+    if (outSymOk) {
+      assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--out", outSym], { encoding: "utf8" }).status, 2);
+    }
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--out", cliTmp], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--phase", " BEFORE "], { encoding: "utf8" }).status, 0);
   } finally {
@@ -420,10 +423,10 @@ export function runSelfTest({
     writeFileSync(join(repoDir, "src/app.css"), ".card { color: #112233; }\n");
     writeFileSync(join(outsideDir, "secret.txt"), "top-secret-outside\n");
     writeFileSync(join(outsideDir, "sub/leak.css"), ".leak { color: red; }\n");
-    symlinkSync(join(outsideDir, "secret.txt"), join(repoDir, "src/escape-file.txt"));
-    symlinkSync(join(outsideDir, "sub"), join(repoDir, "src/escape-dir"));
-    symlinkSync(join(outsideDir, "missing-target.css"), join(repoDir, "src/broken-escape.css"));
-    symlinkSync(join(repoDir, "src/app.css"), join(repoDir, "src/app-link.css"));
+    const escapeFileOk = trySymlink(join(outsideDir, "secret.txt"), join(repoDir, "src/escape-file.txt"), "file");
+    const escapeDirOk = trySymlink(join(outsideDir, "sub"), join(repoDir, "src/escape-dir"), "dir");
+    const brokenEscapeOk = trySymlink(join(outsideDir, "missing-target.css"), join(repoDir, "src/broken-escape.css"), "file", true);
+    const appLinkOk = trySymlink(join(repoDir, "src/app.css"), join(repoDir, "src/app-link.css"), "file");
 
     // 1. Line-shift & whitespace/formatting invariance
     const fOrig = {
@@ -558,8 +561,9 @@ export function runSelfTest({
 
     // Reject symlinked --write-baseline path
     const symBaselineOut = join(repoDir, ".dsaf/sym-baseline.json");
-    symlinkSync(join(outsideDir, "secret.txt"), symBaselineOut);
-    assert.throws(() => writeFindingBaseline([fOrig], symBaselineOut, { repoRoot: repoDir }), /Refusing symlinked output path/);
+    if (trySymlink(join(outsideDir, "secret.txt"), symBaselineOut, "file")) {
+      assert.throws(() => writeFindingBaseline([fOrig], symBaselineOut, { repoRoot: repoDir }), /Refusing symlinked output path/);
+    }
 
     // 4. CLI flags: --write-baseline, --finding-baseline, --fail-on-new, --json, --out
     const scriptPath = fileURLToPath(DIFF_MODULE_URL);
@@ -650,9 +654,11 @@ export function runSelfTest({
     // 5. Cryptographic SHA-256 receipts & containment
     const btnHash = computeFileReceipt(repoDir, "src/components/Button.tsx");
     const appHash = computeFileReceipt(repoDir, "src/app.css");
-    const linkHash = computeFileReceipt(repoDir, "src/app-link.css");
     assert.match(btnHash || "", /^sha256:[0-9a-f]{64}$/);
-    assert.equal(appHash, linkHash, "Intra-repo symlink must resolve cleanly");
+    if (appLinkOk) {
+      const linkHash = computeFileReceipt(repoDir, "src/app-link.css");
+      assert.equal(appHash, linkHash, "Intra-repo symlink must resolve cleanly");
+    }
     assert.equal(computeFileReceipt(repoDir, "src/does-not-exist.css"), null);
 
     const vPass = verifyReceiptMap(repoDir, {
@@ -672,15 +678,15 @@ export function runSelfTest({
       "src/app.css": appHash,
       "src/missing.css": appHash,
       "src/components/Button.tsx:bad": "not-a-sha",
-      "src/escape-file.txt": btnHash,
+      ...(escapeFileOk ? { "src/escape-file.txt": btnHash } : {}),
     });
-    assert.equal(vMixed.checked, 5);
+    assert.equal(vMixed.checked, escapeFileOk ? 5 : 4);
     assert.equal(vMixed.valid, false);
     assert.equal(vMixed.changed.length, 1);
     assert.equal(vMixed.changed[0].path, "src/app.css");
     assert.equal(vMixed.missing.length, 1);
     assert.equal(vMixed.missing[0].path, "src/missing.css");
-    assert.equal(vMixed.malformed.length, 2);
+    assert.equal(vMixed.malformed.length, escapeFileOk ? 2 : 1);
 
     // Path traversal & symlink escapes must throw in computeFileReceipt
     for (const badPath of [
@@ -688,10 +694,9 @@ export function runSelfTest({
       "../outside/secret.txt",
       "src/../../outside/secret.txt",
       "C:\\Windows\\win.ini",
-      "src/escape-file.txt",
-      "src/escape-dir/leak.css",
-      "src/escape-dir/nonexistent.css",
-      "src/broken-escape.css",
+      ...(escapeFileOk ? ["src/escape-file.txt"] : []),
+      ...(escapeDirOk ? ["src/escape-dir/leak.css", "src/escape-dir/nonexistent.css"] : []),
+      ...(brokenEscapeOk ? ["src/broken-escape.css"] : []),
       ".",
       "",
     ]) {
@@ -1012,13 +1017,9 @@ export function runSelfTest({
     const r4ExtBase = join(r4SecOut, "secret-base.json");
     writeFileSync(r4ExtBase, JSON.stringify({ schema: BASELINE_SCHEMA_V2, version: 2, entries: [{ ruleId: "dsaf/secret-leak", file: "secret.css", tier: "floor", snippetHash: "abcd", occurrence: 1 }] }));
     writeFileSync(join(r4SecRepo, "arr-findings.json"), JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
-    let r4SymMade = true;
-    try {
-      symlinkSync(r4SecOut, join(r4SecRepo, "sym"));
-    } catch {
-      r4SymMade = false;
-    }
-    if (r4SymMade) {
+    const r15ExtFindings = join(d6Tmp, "r15-ext-findings.json");
+    writeFileSync(r15ExtFindings, JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
+    if (trySymlink(r4SecOut, join(r4SecRepo, "sym"), "dir")) {
       assert.throws(
         () => writeFindingBaseline([{ ruleId: "dsaf/new-secret", file: "a.css", line: 1 }], join(r4SecRepo, "sym/secret-base.json"), { repoRoot: r4SecRepo }),
         (err) => !String(err.message || "").includes("dsaf/new-secret") && /escapes|symlink/i.test(String(err.message || ""))
@@ -1030,6 +1031,22 @@ export function runSelfTest({
       );
       assert.equal(r4CliRej.status, 2, "--write-baseline via symlink on array findings without --repo-root must exit 2");
       assert.equal(existsSync(join(r4SecOut, "pwn.json")), false);
+      // C-05: outside-repo --findings still enforces symlink containment on output git repo
+      mkdirSync(join(r4SecRepo, ".git"), { recursive: true });
+      const c05ExtWrite = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "--write-baseline", join(r4SecRepo, "sym/pwn.json"), "--findings", r15ExtFindings],
+        { encoding: "utf8" }
+      );
+      assert.equal(c05ExtWrite.status, 2, "C-05: --write-baseline via repo symlink must fail even when --findings is outside repo");
+      assert.equal(existsSync(join(r4SecOut, "pwn.json")), false);
+      const c05ExtDiffOut = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "--finding-baseline", r1BaseOut, "--findings", r15ExtFindings, "--out", join(r4SecRepo, "sym/pwn-diff.md")],
+        { encoding: "utf8" }
+      );
+      assert.equal(c05ExtDiffOut.status, 2, "C-05: --finding-baseline --out via repo symlink must fail even when --findings is outside repo");
+      assert.equal(existsSync(join(r4SecOut, "pwn-diff.md")), false);
     }
 
     // R8-SEC-M1: loadSource must NEVER read host files when repoRoot is omitted (line-hash oracle defense)
@@ -1096,11 +1113,11 @@ export function runSelfTest({
       });
       assert.doesNotMatch(injBaseDiffMd, /<svg|<img|\[lnk\]|\[e\]|@admin|@sec|`code`|`hex`/, "R8-SEC-M2: renderBaselineDiffMarkdown must prose-escape notice and message");
 
-      // R18-ENG-L2: empty/whitespace --ratchet-tolerance must exit 2 instead of coercing to 0
+      // R18-ENG-L2: empty/whitespace --ratchet-tolerance must exit 2 instead of coercing to 0 (with valid dsaf-scores/2 fixtures)
       const emptyTolBase = join(d6Tmp, "empty-tol-base.json");
       const emptyTolCurr = join(d6Tmp, "empty-tol-curr.json");
-      writeFileSync(emptyTolBase, JSON.stringify({ phase: "before", profile: "strict", totalScore: 90, pillars: [] }));
-      writeFileSync(emptyTolCurr, JSON.stringify({ phase: "before", profile: "strict", totalScore: 90, pillars: [] }));
+      writeFileSync(emptyTolBase, JSON.stringify(makeDoc({ DS01: { score: 2, volatility: "DYNAMIC" } })));
+      writeFileSync(emptyTolCurr, JSON.stringify(makeDoc({ DS01: { score: 2, volatility: "DYNAMIC" } })));
       for (const badTol of ["", "   "]) {
         const emptyTolRes = spawnSync(
           process.execPath,
@@ -1108,6 +1125,31 @@ export function runSelfTest({
           { encoding: "utf8" }
         );
         assert.equal(emptyTolRes.status, 2, `R18-ENG-L2: --ratchet-tolerance ${JSON.stringify(badTol)} must exit 2`);
+      }
+
+      // C-15 & C-30: explicit ratchetTolerance overrides crossOsRatchet, null total disables score tolerance, --baseline=--help rejects cleanly
+      {
+        const c15Base = makeDoc({ DS01: { score: 2, volatility: "DYNAMIC" } });
+        const c15Cur = makeDoc({ DS01: { score: 1, volatility: "DYNAMIC" } });
+        c15Base.phases.before.total = 90;
+        c15Cur.phases.before.total = 89.6;
+        const c15Explicit = diffScorecards(c15Base, c15Cur, "before", { crossOsRatchet: true, ratchetTolerance: 0.1 });
+        assert.equal(c15Explicit.ratchet.scoreTolerance, 0.1, "C-15: explicit ratchetTolerance must not be overridden by crossOsRatchet");
+        assert.equal(c15Explicit.regressions.length, 1, "C-15: 0.4 drop exceeds explicit 0.1 tolerance");
+
+        const c15NullCur = makeDoc({ DS01: { score: 1, volatility: "DYNAMIC" } });
+        c15NullCur.phases.before.total = null;
+        const c15NullRes = diffScorecards(c15Base, c15NullCur, "before", { crossOsRatchet: true });
+        assert.equal(c15NullRes.regressions.length, 1, "C-15: null total must not allow scoreTolerance on DYNAMIC regressions");
+        assert.equal(c15NullRes.ratchet.toleratedCount, 0);
+
+        const c30Res = spawnSync(
+          process.execPath,
+          [r1DiffSelf, "--baseline=--help", "--current", emptyTolCurr],
+          { encoding: "utf8" }
+        );
+        assert.equal(c30Res.status, 2, "C-30: --baseline=--help must exit 2");
+        assert.match(c30Res.stderr, /^ERROR: Invalid --baseline path/, "C-30: --baseline flag-like path must use consistent ERROR prefix");
       }
 
       // R19-ENG-L3 + R19-SEC-L2: invalid/empty/nonexistent --repo-root exits 2 and >20 MB JSON files are rejected cleanly
@@ -1144,6 +1186,191 @@ export function runSelfTest({
         { encoding: "utf8" }
       );
       assert.equal(r20BadRepoRes.status, 2, "R20-ENG-L2: invalid --repo-root must exit 2 before running pipeline");
+
+      // C2-20: writeFindingBaseline forwards guardRoots (rootDirs + outGitRoot) to writeValidatedOutputFile
+      const c20GuardDir = join(d6Tmp, "c20-guard-root");
+      const c20Out = join(d6Tmp, "c20-outside");
+      mkdirSync(c20GuardDir, { recursive: true });
+      mkdirSync(c20Out, { recursive: true });
+      if (trySymlink(c20Out, join(c20GuardDir, "esc"), "dir")) {
+        assert.throws(
+          () => writeFindingBaseline({ findings: [] }, join(c20GuardDir, "esc/baseline.json"), { rootDirs: [c20GuardDir] }),
+          /escapes|symlink/i,
+          "C2-20: writeFindingBaseline must reject symlink escaping opts.rootDirs even when rootDir/repoRoot omitted"
+        );
+        assert.equal(existsSync(join(c20Out, "baseline.json")), false);
+      }
+      const c20SafePath = join(c20GuardDir, "sub/baseline.json");
+      writeFindingBaseline({ findings: [] }, c20SafePath, { rootDirs: [c20GuardDir] });
+      assert.equal(existsSync(c20SafePath), true, "C2-20 clean control: in-root writeFindingBaseline with rootDirs succeeds");
+
+      // C3-10: CLI positional / flag / parseArgs errors escape ANSI and control chars on stderr
+      const c310WriteDir = join(d6Tmp, "c3-10-write-dir");
+      mkdirSync(c310WriteDir, { recursive: true });
+      for (const args of [
+        [`--bad\x1b[31mflag`],
+        [`bad\x1b[31mpos\n::error::inj`],
+        ["write", c310WriteDir, `extra\x1b[31mpos`],
+        ["write", `--help\x1b[31m`],
+        ["write", c310WriteDir, "--scope", `--help\x1b[31m`],
+        ["--baseline", emptyTolBase, "--current", emptyTolCurr, "--phase", "bad\x1b[31mphase\n::error::inj"],
+      ]) {
+        const res = spawnSync(process.execPath, [r1DiffSelf, ...args], { encoding: "utf8" });
+        assert.equal(res.status, 2, `C3-10: expected exit 2 for ${JSON.stringify(args)}`);
+        assert.equal(res.stderr.includes("\x1b"), false, `C3-10: audit-diff stderr must escape ESC for ${JSON.stringify(args)}: ${res.stderr}`);
+        assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: audit-diff stderr must escape newlines");
+      }
+
+      // C5-01: UTF-8 BOM-prefixed scorecards, findings, and existing finding baselines (ratchet bypass prevention)
+      {
+        const c501Dir = join(d6Tmp, "c501-bom");
+        mkdirSync(c501Dir, { recursive: true });
+        writeFileSync(join(c501Dir, "a.css"), ".a { width: 100vw; }\n");
+        const bomBase = join(c501Dir, "base.json");
+        const bomCur = join(c501Dir, "cur.json");
+        writeFileSync(bomBase, `\uFEFF${JSON.stringify(base)}`);
+        writeFileSync(bomCur, `\uFEFF${JSON.stringify(improved)}`);
+        const bomDiffCli = spawnSync(process.execPath, [r1DiffSelf, "--baseline", bomBase, "--current", bomCur, "--json"], { encoding: "utf8" });
+        assert.equal(bomDiffCli.status, 0, `C5-01: BOM --baseline/--current must succeed: ${bomDiffCli.stderr}`);
+
+        const bomRatchetOut = join(c501Dir, "finding-baseline.json");
+        writeFileSync(
+          bomRatchetOut,
+          `\uFEFF${JSON.stringify({
+            schema: BASELINE_SCHEMA_V2,
+            version: 2,
+            engine_version: DIFF_VERSION,
+            totalEntries: 0,
+            entries: [],
+          })}`
+        );
+        const failFinding = { findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "a.css", line: 1 }] };
+        assert.throws(
+          () => writeFindingBaseline(failFinding, bomRatchetOut, { repoRoot: c501Dir }),
+          /Refusing to grow finding baseline/i,
+          "C5-01: UTF-8 BOM baseline must not bypass writeFindingBaseline no-grow ratchet"
+        );
+        const bomWriteCli = spawnSync(
+          process.execPath,
+          [r1DiffSelf, "write", c501Dir, "--out", bomRatchetOut],
+          { encoding: "utf8" }
+        );
+        assert.equal(bomWriteCli.status, 2, "C5-01: CLI write over BOM baseline with new finding must exit 2");
+
+        // Clean controls: empty findings pass against BOM baseline, and --allow-increase succeeds
+        writeFindingBaseline({ findings: [] }, bomRatchetOut, { repoRoot: c501Dir });
+        writeFindingBaseline(failFinding, bomRatchetOut, { repoRoot: c501Dir, allowIncrease: true });
+        assert.equal(existsSync(bomRatchetOut), true);
+
+        const bomBroken = join(c501Dir, "broken-bom.json");
+        writeFileSync(bomBroken, "\uFEFF{broken");
+        const bomBadCli = spawnSync(process.execPath, [r1DiffSelf, "--baseline", bomBroken, "--current", bomCur], { encoding: "utf8" });
+        assert.equal(bomBadCli.status, 2, "C5-01 control: malformed BOM JSON must still exit 2");
+      }
+
+      // C6-04: buildV2Records decodes UTF-16LE CRLF sources cleanly and skips binary sources safely
+      {
+        const c604Dir = join(d6Tmp, "c604-utf16");
+        mkdirSync(c604Dir, { recursive: true });
+        const cssBody = ".hero {\n  width: 100vw; color: #ff0000;\n}\n";
+        const u8Css = join(c604Dir, "style.css");
+        const u16Css = join(c604Dir, "style-u16.css");
+        const binCss = join(c604Dir, "bin.css");
+        writeFileSync(u8Css, cssBody, "utf8");
+        writeFileSync(u16Css, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(cssBody.replace(/\n/g, "\r\n"), "utf16le")]));
+        writeFileSync(binCss, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+
+        const u8Rec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style.css", line: 2, column: 3 }], c604Dir);
+        const u16Rec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 2, column: 3 }], c604Dir);
+        assert.equal(u16Rec[0].snippetHash, u8Rec[0].snippetHash, "C6-04: UTF-16LE CRLF snippetHash must match UTF-8 LF");
+        assert.equal(u16Rec[0].preciseHash, u8Rec[0].preciseHash, "C6-04: UTF-16LE CRLF preciseHash must match UTF-8 LF");
+
+        const basePath = join(c604Dir, "baseline-u16.json");
+        writeFindingBaseline({ findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 2, column: 3 }] }, basePath, { repoRoot: c604Dir });
+        writeFileSync(u16Css, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`/* shifted */\r\n${cssBody.replace(/\n/g, "\r\n")}`, "utf16le")]));
+        const loadedBase = readJsonFileStrict(basePath);
+        const diffShifted = diffFindingsAgainstBaseline(
+          [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 3, column: 3 }],
+          loadedBase,
+          { repoRoot: c604Dir }
+        );
+        assert.equal(diffShifted.newCount, 0, "C6-04: line-shifted UTF-16LE CRLF finding must match baseline");
+        assert.equal(diffShifted.baselinedCount, 1);
+
+        const binRec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "bin.css", line: 1, value: "100vw" }], c604Dir);
+        assert.equal(binRec.length, 1, "C6-04: binary source must fall back safely without throwing");
+        assert.ok(binRec[0].snippetHash, "C6-04: binary source fallback still produces finding key");
+      }
+
+      // C8-08: UTF-16LE/BE scorecards, findings, and existing baseline ratchet fail-closed protection
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        const c808Dir = join(d6Tmp, "c808-utf16");
+        mkdirSync(c808Dir, { recursive: true });
+        writeFileSync(join(c808Dir, "a.css"), ".a { width: 100vw; }\n");
+
+        const u16Base = join(c808Dir, "base-le.json");
+        const u16Cur = join(c808Dir, "cur-be.json");
+        writeFileSync(u16Base, toLe(JSON.stringify(base)));
+        writeFileSync(u16Cur, toBe(JSON.stringify(improved)));
+        const u16Diff = spawnSync(process.execPath, [r1DiffSelf, "--baseline", u16Base, "--current", u16Cur, "--json"], { encoding: "utf8" });
+        assert.equal(u16Diff.status, 0, `C8-08: UTF-16LE/BE scorecards must succeed: ${u16Diff.stderr}`);
+
+        const u16Fb = join(c808Dir, "fb-le.json");
+        writeFileSync(
+          u16Fb,
+          toLe(
+            JSON.stringify({
+              schema: BASELINE_SCHEMA_V2,
+              version: 2,
+              engine_version: DIFF_VERSION,
+              totalEntries: 0,
+              entries: [],
+            })
+          )
+        );
+        const u16Find = join(c808Dir, "findings-be.json");
+        const newF = { findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "a.css", line: 1 }] };
+        writeFileSync(u16Find, toBe(JSON.stringify(newF)));
+        assert.equal(
+          spawnSync(process.execPath, [r1DiffSelf, "--finding-baseline", u16Fb, "--findings", u16Find, "--repo-root", c808Dir], { encoding: "utf8" }).status,
+          0,
+          "C8-08: UTF-16LE/BE --finding-baseline and --findings must decode cleanly"
+        );
+        assert.throws(
+          () => writeFindingBaseline(newF, u16Fb, { repoRoot: c808Dir }),
+          /Refusing to grow finding baseline/i,
+          "C8-08: UTF-16LE BOM baseline must NOT bypass writeFindingBaseline no-grow ratchet"
+        );
+        assert.equal(
+          spawnSync(process.execPath, [r1DiffSelf, "write", c808Dir, "--out", u16Fb], { encoding: "utf8" }).status,
+          2,
+          "C8-08: CLI write over UTF-16LE BOM baseline with new finding must exit 2"
+        );
+
+        const corruptFb = join(c808Dir, "corrupt-fb.json");
+        writeFileSync(corruptFb, "{not-valid-json");
+        assert.throws(
+          () => writeFindingBaseline(newF, corruptFb, { repoRoot: c808Dir }),
+          /corrupt existing baseline/i,
+          "C8-08: corrupt non-empty baseline must fail closed when !allowIncrease"
+        );
+        const binFb = join(c808Dir, "bin-fb.json");
+        writeFileSync(binFb, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        assert.throws(
+          () => writeFindingBaseline(newF, binFb, { repoRoot: c808Dir }),
+          /undecodable/i,
+          "C8-08: binary non-empty baseline must fail closed when !allowIncrease"
+        );
+        assert.equal(
+          spawnSync(process.execPath, [r1DiffSelf, "--baseline", binFb, "--current", u16Cur], { encoding: "utf8" }).status,
+          2,
+          "C8-08 control: binary --baseline must exit 2"
+        );
+        writeFindingBaseline(newF, binFb, { repoRoot: c808Dir, allowIncrease: true });
+        assert.equal(readJsonFileStrict(binFb).entries.length, 1, "C8-08 clean control: allowIncrease replaces binary baseline");
+      }
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });

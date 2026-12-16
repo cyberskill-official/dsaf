@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -787,6 +787,860 @@ export async function runSelfTest({
       writeFileSync(join(cxRepo, ".codex/config.toml"), 'mcp_servers.dsaf.command = "npx"\n');
       const cxOdd = await runUpdate(cxRepo, { check: true, offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
       assert.equal(cxOdd.mcpConfigs.find((m) => m.displayPath.replace(/\\/g, "/") === ".codex/config.toml").status, "unreadable");
+    }
+
+    // R-22: Hardlink pre-flight rejection in update dry-run & apply before mutating earlier targets
+    {
+      const hlUpRepo = join(scratch, "r22-update-hl");
+      mkdirSync(join(hlUpRepo, ".claude/skills/dsaf"), { recursive: true });
+      mkdirSync(join(hlUpRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(hlUpRepo, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\n---\n# DSAF v0.9.1\n");
+      const hlWfSrc = join(scratch, "r22-wf-src.yml");
+      writeFileSync(hlWfSrc, "steps:\n  - uses: cyberskill-official/dsaf@v0.9.1\n");
+      linkSync(hlWfSrc, join(hlUpRepo, ".github/workflows/ci.yml"));
+      for (const dr of [true, false]) {
+        await assert.rejects(
+          () => runUpdate(hlUpRepo, { offline: true, scope: "project", home: fakeHome, dryRun: dr, cachePath: selfTestCache }),
+          /hardlink/i,
+          `R-22: hardlinked workflow must reject in dryRun=${dr}`
+        );
+      }
+      assert.match(readFileSync(join(hlUpRepo, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.9\.1/, "R-22: earlier skill must not mutate on hardlink pre-flight failure");
+    }
+
+    // R-35: Escaped stderr & ERROR: prefix on invalid --scope and extra positional
+    {
+      const badScope = spawnSync(process.execPath, [updateSelfPath, ".", "--scope", "bad\n::error::pwn"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(badScope.status, 2);
+      assert.match(badScope.stderr, /^ERROR: Unsupported --scope 'bad\\x0a::error::pwn'/);
+      const badPos = spawnSync(process.execPath, [updateSelfPath, ".", "extra\n::error::pwn"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(badPos.status, 2);
+      assert.match(badPos.stderr, /^ERROR: Unexpected extra positional argument 'extra\\x0a::error::pwn'/);
+    }
+
+    // R-36: collectHookTargets validates JSON strictly and handles uppercase @V pins
+    {
+      const hkRepo = join(scratch, "r36-hooks");
+      mkdirSync(join(hkRepo, ".claude"), { recursive: true });
+      writeFileSync(join(hkRepo, ".claude/settings.json"), "{ not json @cyberskill/dsaf@0.9.1 hook");
+      const badHookCli = spawnSync(process.execPath, [updateSelfPath, hkRepo, "--scope", "project", "--check", "--offline"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(badHookCli.status, 2, "R-36: corrupt hook JSON must fail closed with exit 2");
+      assert.match(badHookCli.stderr, /invalid JSON/i);
+
+      writeFileSync(
+        join(hkRepo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@V0.9.1 hook stdin" }] }] } })
+      );
+      const upCaseRes = await runUpdate(hkRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(upCaseRes.outdatedCount, 0);
+      assert.ok(readFileSync(join(hkRepo, ".claude/settings.json"), "utf8").includes(`@cyberskill/dsaf@${UPDATE_VERSION} hook stdin`), "R-36: uppercase @V pin must update");
+    }
+
+    // R-37: UTF-8 BOM before line-1 # comment in YAML workflow
+    {
+      const bomStr = `\uFEFF# cyberskill-official/dsaf@v0.9.1\nsteps:\n  - uses: cyberskill-official/dsaf@v${String(UPDATE_VERSION).split(".")[0]}\n`;
+      const strippedBom = stripYamlComments(bomStr);
+      assert.equal(strippedBom.includes("0.9.1"), false, "R-37: BOM before line-1 # comment must still strip comment");
+      const bomRepo = join(scratch, "r37-bom");
+      mkdirSync(join(bomRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(bomRepo, ".github/workflows/ci.yml"), bomStr);
+      const bomCheck = await inspectProjectUpdates(bomRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(bomCheck.outdatedCount, 0, "R-37: commented BOM line must not be flagged outdated");
+    }
+
+    // R2-11, R2-18 & R2-19: npx-prefix pre-flight in dryRun/apply, SemVer +build hook pin, and FIFO/ENOTDIR writable checks
+    {
+      const r211NpxDir = join(scratch, "_npx", "pkg", "bin");
+      mkdirSync(r211NpxDir, { recursive: true });
+      const r211NpxBin = join(r211NpxDir, "dsaf.mjs");
+      writeFileSync(r211NpxBin, "#!/usr/bin/env node\n");
+      const r211BadHome = join(scratch, "r211-upd-bad-home");
+      mkdirSync(join(r211BadHome, ".dsaf"), { recursive: true });
+      mkdirSync(join(r211BadHome, ".claude/skills/dsaf"), { recursive: true });
+      writeFileSync(join(r211BadHome, ".dsaf", "npx"), "not-a-dir");
+      writeFileSync(join(r211BadHome, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\n---\n# DSAF v0.9.1\n");
+      writeFileSync(join(r211BadHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }));
+      const r211UpRepo = join(scratch, "r211-upd-repo");
+      mkdirSync(r211UpRepo, { recursive: true });
+      for (const dr of [true, false]) {
+        await assert.rejects(
+          () => runUpdate(r211UpRepo, { offline: true, allAgents: true, home: r211BadHome, dryRun: dr, dsafBin: r211NpxBin, cachePath: selfTestCache }),
+          /Refusing unsafe npx --prefix directory/i,
+          `R2-11: runUpdate must validate npx-prefix in dryRun=${dr}`
+        );
+      }
+      assert.match(readFileSync(join(r211BadHome, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.9\.1/, "R2-11: user skill must not mutate before npx-prefix pre-flight fails");
+
+      const r211GoodHome = join(scratch, "r211-upd-good-home");
+      mkdirSync(join(r211GoodHome, ".claude/skills/dsaf"), { recursive: true });
+      writeFileSync(join(r211GoodHome, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\n---\n# DSAF v0.9.1\n");
+      writeFileSync(join(r211GoodHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }));
+      const r211GoodDry = await runUpdate(r211UpRepo, { offline: true, allAgents: true, home: r211GoodHome, dryRun: true, dsafBin: r211NpxBin, cachePath: selfTestCache });
+      assert.ok(r211GoodDry.updated.some((u) => u.startsWith("mcp:claude:user")));
+
+      // R2-18: +build metadata in hook pin
+      const r218Repo = join(scratch, "r218-build-meta");
+      mkdirSync(join(r218Repo, ".claude"), { recursive: true });
+      writeFileSync(
+        join(r218Repo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1+build.1 hook stdin" }] }] } })
+      );
+      const r218Inspect = await inspectProjectUpdates(r218Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r218Inspect.hooks.length, 1, "R2-18: hook pin with +build metadata must be detected");
+      assert.equal(r218Inspect.hooks[0].status, "outdated");
+      const r218Up = await runUpdate(r218Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r218Up.outdatedCount, 0);
+      assert.ok(readFileSync(join(r218Repo, ".claude/settings.json"), "utf8").includes(`@cyberskill/dsaf@${UPDATE_VERSION} hook stdin`));
+
+      // R2-18 clean control: current version with +build metadata is not outdated
+      writeFileSync(
+        join(r218Repo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${UPDATE_VERSION}+build.2 hook stdin` }] }] } })
+      );
+      const r218Clean = await inspectProjectUpdates(r218Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r218Clean.hooks[0].status, "up_to_date", "R2-18 control: current version with +build metadata must be up_to_date");
+
+      // R2-19: non-regular FIFO file rejected in dry-run & apply
+      if (process.platform !== "win32") {
+        const r219Repo = join(scratch, "r219-fifo");
+        mkdirSync(join(r219Repo, ".dsaf-guardrails"), { recursive: true });
+        writeFileSync(join(r219Repo, ".dsaf-guardrails/check-design-discipline.mjs"), "// DSAF v0.9.1\n");
+        const fifoPath = join(r219Repo, ".dsaf-guardrails/dsaf-regression-gate.yml");
+        const mk = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+        if (mk.status === 0) {
+          for (const dr of [true, false]) {
+            await assert.rejects(
+              () => runUpdate(r219Repo, { offline: true, scope: "project", home: fakeHome, dryRun: dr, cachePath: selfTestCache }),
+              /not a regular file/i,
+              `R2-19: FIFO target must fail pre-flight in dryRun=${dr}`
+            );
+          }
+        }
+      }
+    }
+
+    // R4-10: YAML double-quoted escaped quotes (\"@cyberskill/dsaf@0.9.1\") detect and rewrite cleanly
+    {
+      const r410Repo = join(scratch, "r410-yaml-escaped-quotes");
+      mkdirSync(join(r410Repo, ".github/workflows"), { recursive: true });
+      const wfPath = join(r410Repo, ".github/workflows/ci.yml");
+      writeFileSync(
+        wfPath,
+        [
+          "jobs:",
+          "  t:",
+          "    steps:",
+          '      - run: "echo \\"x\\" && npx -y \\"@cyberskill/dsaf@0.9.1\\" check ."',
+          '      - run: "echo \\"y\\" && echo \\"cyberskill-official/dsaf@v0.9.1\\""',
+          "",
+        ].join("\n")
+      );
+      const r410Check = await inspectProjectUpdates(r410Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r410Check.workflows.length, 1);
+      assert.deepEqual(r410Check.workflows[0].refs, ["v0.9.1", "0.9.1"], "R4-10: escaped quotes must not leak trailing backslash into ref");
+      assert.equal(r410Check.workflows[0].status, "outdated", "R4-10: escaped double-quoted workflow pins must report outdated");
+
+      const r410Apply = await runUpdate(r410Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r410Apply.outdatedCount, 0);
+      const r410After = readFileSync(wfPath, "utf8");
+      assert.equal(
+        r410After,
+        [
+          "jobs:",
+          "  t:",
+          "    steps:",
+          `      - run: "echo \\"x\\" && npx -y \\"@cyberskill/dsaf@${UPDATE_VERSION}\\" check ."`,
+          `      - run: "echo \\"y\\" && echo \\"cyberskill-official/dsaf@v${UPDATE_VERSION}\\""`,
+          "",
+        ].join("\n"),
+        "R4-10: rewriteWorkflowPins must update pins while preserving surrounding escaped quotes"
+      );
+
+      // R4-10 clean control: current version inside escaped double quotes reports up_to_date
+      const r410Control = await inspectProjectUpdates(r410Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r410Control.workflows[0].status, "up_to_date", "R4-10 control: current version in escaped double quotes must be up_to_date");
+      assert.deepEqual(r410Control.workflows[0].refs, [`v${UPDATE_VERSION}`, UPDATE_VERSION]);
+    }
+
+    // R5-12 & R5-18: HOOK_PIN_RE with \\\" / '' / \\\n delimiters + UTF-8 BOM JSON/package/hook handling
+    {
+      // R5-12: shell-wrapped JSON hook with \\\"@cyberskill/dsaf@0.9.1\\\" hook stdin
+      const r512Repo = join(scratch, "r512-shell-hooks");
+      mkdirSync(join(r512Repo, ".claude"), { recursive: true });
+      mkdirSync(join(r512Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(r512Repo, ".codex"), { recursive: true });
+      const claudeCmdOld = 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"';
+      const cursorCmdOld = "sh -c \"npx -y ''@cyberskill/dsaf@0.9.1'' hook stdin --format cursor\"";
+      const codexCmdOld = 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin --format codex"';
+      writeFileSync(
+        join(r512Repo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: claudeCmdOld }] }] } })
+      );
+      writeFileSync(
+        join(r512Repo, ".cursor/hooks.json"),
+        JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: cursorCmdOld, matcher: "Write" }] } })
+      );
+      writeFileSync(
+        join(r512Repo, ".codex/hooks.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: codexCmdOld }] }] } })
+      );
+      const r512Check = await inspectProjectUpdates(r512Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r512Check.hooks.length, 3, "R5-12: shell-wrapped hook pins must be detected in claude/cursor/codex");
+      assert.ok(r512Check.hooks.every((h) => h.status === "outdated"), "R5-12: all three shell-wrapped hook pins must report outdated");
+
+      const r512Up = await runUpdate(r512Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r512Up.outdatedCount, 0, "R5-12: runUpdate must move all shell-wrapped hook pins to current version");
+      const claudeAfter = JSON.parse(readFileSync(join(r512Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(
+        claudeAfter.hooks.PostToolUse[0].hooks[0].command,
+        `sh -c "npx -y \\"@cyberskill/dsaf@${UPDATE_VERSION}\\" hook stdin"`,
+        "R5-12: surrounding escaped quotes in Claude hook command must be preserved"
+      );
+      const cursorAfter = JSON.parse(readFileSync(join(r512Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(
+        cursorAfter.hooks.postToolUse[0].command,
+        `sh -c "npx -y ''@cyberskill/dsaf@${UPDATE_VERSION}'' hook stdin --format cursor"`,
+        "R5-12: surrounding '' quotes in Cursor hook command must be preserved"
+      );
+
+      // R5-12 clean control: current version inside shell-wrapped hook reports up_to_date and non-hook pin stays untouched
+      const r512Clean = await inspectProjectUpdates(r512Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r512Clean.outdatedCount, 0, "R5-12 control: updated shell-wrapped hooks must report up_to_date");
+
+      // R5-18: UTF-8 BOM on .mcp.json, hook JSON, and path-based package.json
+      const r518Repo = join(scratch, "r518-bom");
+      mkdirSync(join(r518Repo, ".claude"), { recursive: true });
+      const bomPkgRoot = join(scratch, "r518-bom-pkg");
+      mkdirSync(join(bomPkgRoot, "bin"), { recursive: true });
+      const bomBin = join(bomPkgRoot, "bin", "dsaf.mjs");
+      writeFileSync(bomBin, "#!/usr/bin/env node\n");
+      writeFileSync(join(bomPkgRoot, "package.json"), `\uFEFF${JSON.stringify({ name: "@cyberskill/dsaf", version: UPDATE_VERSION })}`);
+      const pathEntryRes = classifyPathMcpEntry({ args: [bomBin, "mcp"] });
+      assert.equal(pathEntryRes?.status, "up_to_date", "R5-18: classifyPathMcpEntry must parse UTF-8 BOM package.json");
+
+      writeFileSync(
+        join(r518Repo, ".mcp.json"),
+        `\uFEFF${JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", `@cyberskill/dsaf@${UPDATE_VERSION}`, "mcp"] } } })}`
+      );
+      writeFileSync(
+        join(r518Repo, ".claude/settings.json"),
+        `\uFEFF${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"' }] }] } })}`
+      );
+      const r518Up = await runUpdate(r518Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r518Up.outdatedCount, 0, "R5-18: BOM .mcp.json and BOM hook JSON must update cleanly");
+      const r518HookRaw = readFileSync(join(r518Repo, ".claude/settings.json"), "utf8");
+      assert.equal(r518HookRaw.startsWith("\uFEFF"), true, "R5-18 control: rewriting BOM hook JSON preserves leading BOM");
+      assert.equal(
+        JSON.parse(r518HookRaw.replace(/^\uFEFF/, "")).hooks.PostToolUse[0].hooks[0].command,
+        `sh -c "npx -y \\"@cyberskill/dsaf@${UPDATE_VERSION}\\" hook stdin"`
+      );
+    }
+
+    // R6-18: HOOK_PIN_RE handles JSON-escaped line continuations (\\\n, \\\r\n) and doubled quotes (""..."")
+    {
+      const r618Repo = join(scratch, "r618-hook-pins");
+      mkdirSync(join(r618Repo, ".claude"), { recursive: true });
+      mkdirSync(join(r618Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(r618Repo, ".codex"), { recursive: true });
+      const cmdLfCont = "npx -y @cyberskill/dsaf@0.9.1 \\\n  hook stdin";
+      const cmdCrlfCont = "npx -y @cyberskill/dsaf@0.9.1 \\\r\n  hook stdin --format cursor";
+      const cmdDoubled = 'sh -c "npx -y ""@cyberskill/dsaf@0.9.1"" hook stdin --format codex"';
+      const cmdControlCheck = "npx -y @cyberskill/dsaf@0.9.1 \\\n  check .";
+      writeFileSync(
+        join(r618Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: cmdLfCont }] },
+              { matcher: "ManualCheck", hooks: [{ type: "command", command: cmdControlCheck }] },
+            ],
+          },
+        })
+      );
+      writeFileSync(
+        join(r618Repo, ".cursor/hooks.json"),
+        JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: cmdCrlfCont, matcher: "Write" }] } })
+      );
+      writeFileSync(
+        join(r618Repo, ".codex/hooks.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: cmdDoubled }] }] } })
+      );
+
+      const r618Check = await inspectProjectUpdates(r618Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r618Check.hooks.length, 3, "R6-18: \\\n, \\\r\n, and \"\"...\"\" hook pins must all be detected");
+      assert.ok(r618Check.hooks.every((h) => h.status === "outdated"), "R6-18: all three hook pins must report outdated");
+
+      const r618Apply = await runUpdate(r618Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r618Apply.outdatedCount, 0, "R6-18: runUpdate must update all \\\n, \\\r\n, and \"\"...\"\" hook pins");
+
+      const claudeDoc = JSON.parse(readFileSync(join(r618Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(
+        claudeDoc.hooks.PostToolUse[0].hooks[0].command,
+        `npx -y @cyberskill/dsaf@${UPDATE_VERSION} \\\n  hook stdin`,
+        "R6-18: JSON-escaped \\\n line continuation hook pin must be updated"
+      );
+      assert.equal(
+        claudeDoc.hooks.PostToolUse[1].hooks[0].command,
+        cmdControlCheck,
+        "R6-18 control: non-hook \\\n pin must remain untouched"
+      );
+      const cursorDoc = JSON.parse(readFileSync(join(r618Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(
+        cursorDoc.hooks.postToolUse[0].command,
+        `npx -y @cyberskill/dsaf@${UPDATE_VERSION} \\\r\n  hook stdin --format cursor`,
+        "R6-18: JSON-escaped \\\r\n line continuation hook pin must be updated"
+      );
+      const codexDoc = JSON.parse(readFileSync(join(r618Repo, ".codex/hooks.json"), "utf8"));
+      assert.equal(
+        codexDoc.hooks.PostToolUse[0].hooks[0].command,
+        `sh -c "npx -y ""@cyberskill/dsaf@${UPDATE_VERSION}"" hook stdin --format codex"`,
+        "R6-18: doubled quotes \"\"...\"\" hook pin must be updated while preserving quotes"
+      );
+
+      const r618Clean = await inspectProjectUpdates(r618Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r618Clean.outdatedCount, 0, "R6-18 control: updated hook pins must report up_to_date");
+    }
+
+    // C7-05 / R7-13: HOOK_PIN_RE handles odd-backslash \[nrt] prefix boundary, JSON \[nrt] separators, and optional `--` before hook
+    {
+      const c705Repo = join(scratch, "c7-05-hook-pins");
+      mkdirSync(join(c705Repo, ".claude"), { recursive: true });
+      mkdirSync(join(c705Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(c705Repo, ".codex"), { recursive: true });
+      const claudeLfBoundary = "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin";
+      const claudeEvenCtrl = "echo hi\\n@cyberskill/dsaf@0.9.1 hook stdin";
+      const claudeLitCtrl = "npx -y @cyberskill/dsaf@0.9.1\\nhook stdin";
+      const claudeFlagCtrl = "npx -y @cyberskill/dsaf@0.9.1 --hook stdin";
+      const claudeCheckCtrl = "npx -y @cyberskill/dsaf@0.9.1 -- check .";
+      const cursorTabCmd = "npx -y @cyberskill/dsaf@0.9.1\thook stdin --format cursor";
+      const codexTabDdashCmd = "npx -y @cyberskill/dsaf@0.9.1\t-- \\\nhook stdin --format codex";
+      const codexSpaceDdashCmd = "npx -y @cyberskill/dsaf@0.9.1 -- hook stdin --format codex";
+      writeFileSync(
+        join(c705Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: claudeLfBoundary }] },
+              { matcher: "Ctrl1", hooks: [{ type: "command", command: claudeEvenCtrl }] },
+              { matcher: "Ctrl2", hooks: [{ type: "command", command: claudeLitCtrl }] },
+              { matcher: "Ctrl3", hooks: [{ type: "command", command: claudeFlagCtrl }] },
+              { matcher: "Ctrl4", hooks: [{ type: "command", command: claudeCheckCtrl }] },
+            ],
+          },
+        })
+      );
+      writeFileSync(
+        join(c705Repo, ".cursor/hooks.json"),
+        JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: cursorTabCmd, matcher: "Write" }] } })
+      );
+      writeFileSync(
+        join(c705Repo, ".codex/hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: codexTabDdashCmd }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: codexSpaceDdashCmd }] },
+            ],
+          },
+        })
+      );
+
+      const c705Check = await inspectProjectUpdates(c705Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c705Check.hooks.length, 3, "C7-05: claude/cursor/codex hooks with \\n, \\t, and -- hook must all be detected");
+      assert.ok(c705Check.hooks.every((h) => h.status === "outdated"));
+
+      const c705Apply = await runUpdate(c705Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c705Apply.outdatedCount, 0, "C7-05: runUpdate must move all matching hook pins to current version");
+
+      const claudeAfter = JSON.parse(readFileSync(join(c705Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(claudeAfter.hooks.PostToolUse[0].hooks[0].command, `echo hi\n@cyberskill/dsaf@${UPDATE_VERSION} hook stdin`);
+      assert.equal(claudeAfter.hooks.PostToolUse[1].hooks[0].command, claudeEvenCtrl, "C7-05 control: even backslash \\\\n before @cyberskill untouched");
+      assert.equal(claudeAfter.hooks.PostToolUse[2].hooks[0].command, claudeLitCtrl, "C7-05 control: literal \\\\nhook untouched");
+      assert.equal(claudeAfter.hooks.PostToolUse[3].hooks[0].command, claudeFlagCtrl, "C7-05 control: --hook untouched");
+      assert.equal(claudeAfter.hooks.PostToolUse[4].hooks[0].command, claudeCheckCtrl, "C7-05 control: non-hook -- check untouched");
+
+      const cursorAfter = JSON.parse(readFileSync(join(c705Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(cursorAfter.hooks.postToolUse[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION}\thook stdin --format cursor`);
+
+      const codexAfter = JSON.parse(readFileSync(join(c705Repo, ".codex/hooks.json"), "utf8"));
+      assert.equal(codexAfter.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION}\t-- \\\nhook stdin --format codex`);
+      assert.equal(codexAfter.hooks.PostToolUse[1].hooks[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION} -- hook stdin --format codex`);
+
+      const c705Clean = await inspectProjectUpdates(c705Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c705Clean.outdatedCount, 0, "C7-05 control: updated hooks report up_to_date");
+    }
+
+    // C9-12: multiline YAML quote persistence in splitYamlDocumentLines & stripYamlComments
+    {
+      const multiDq = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        '      - run: "echo hi',
+        "         # cyberskill-official/dsaf@v0.9.1",
+        '         echo ok" # real comment cyberskill-official/dsaf@v0.9.0',
+        "      - run: 'echo hi",
+        "         # @cyberskill/dsaf@0.9.1",
+        "         echo ok' # real comment @cyberskill/dsaf@0.9.0",
+        "",
+      ].join("\n");
+      const strippedMulti = stripYamlComments(multiDq);
+      assert.ok(strippedMulti.includes("# cyberskill-official/dsaf@v0.9.1"), "C9-12: # inside multiline double-quoted scalar must not be stripped");
+      assert.ok(strippedMulti.includes("# @cyberskill/dsaf@0.9.1"), "C9-12: # inside multiline single-quoted scalar must not be stripped");
+      assert.equal(strippedMulti.includes("cyberskill-official/dsaf@v0.9.0"), false, "C9-12 control: comment after closed multiline double-quoted scalar must be stripped");
+      assert.equal(strippedMulti.includes("@cyberskill/dsaf@0.9.0"), false, "C9-12 control: comment after closed multiline single-quoted scalar must be stripped");
+
+      const docSepYaml = [
+        'a: "unclosed',
+        "---",
+        "# real comment after doc sep",
+        'b: "closed" # trailing comment',
+        "",
+      ].join("\n");
+      const docSepStripped = stripYamlComments(docSepYaml);
+      assert.equal(docSepStripped.includes("# real comment after doc sep"), false, "C9-12: document separator --- must reset activeQuote");
+      assert.equal(docSepStripped.includes("# trailing comment"), false, "C9-12 control: comment after closed scalar post-separator must be stripped");
+
+      const blockResetYaml = [
+        'a: "closed"',
+        "b: |",
+        "  echo It's fine",
+        "  # comment inside block",
+        "",
+      ].join("\n");
+      const blockLines = splitYamlDocumentLines(blockResetYaml);
+      assert.equal(blockLines[1].inBlockScalar, false);
+      assert.equal(blockLines[2].inBlockScalar, true);
+      assert.equal(blockLines[3].inBlockScalar, true);
+      assert.equal(blockLines[3].comment, "# comment inside block", "C9-12 control: block scalar resets quote per line and strips # comment");
+
+      const c912Repo = join(scratch, "c912-wf-multiline");
+      mkdirSync(join(c912Repo, ".github/workflows"), { recursive: true });
+      const c912Wf = join(c912Repo, ".github/workflows/ci.yml");
+      writeFileSync(c912Wf, multiDq);
+      const c912Check = await inspectProjectUpdates(c912Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c912Check.outdatedCount, 1);
+      assert.deepEqual(c912Check.workflows[0].refs, ["v0.9.1", "0.9.1"], "C9-12: multiline quoted refs detected while trailing comment refs ignored");
+      await runUpdate(c912Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      const c912After = readFileSync(c912Wf, "utf8");
+      assert.ok(c912After.includes(`cyberskill-official/dsaf@v${UPDATE_VERSION}`), "C9-12: ref inside multiline double-quoted scalar updated");
+      assert.ok(c912After.includes(`@cyberskill/dsaf@${UPDATE_VERSION}`), "C9-12: ref inside multiline single-quoted scalar updated");
+      assert.ok(c912After.includes("# real comment cyberskill-official/dsaf@v0.9.0"), "C9-12 control: trailing comment ref preserved untouched");
+    }
+
+    // R9-12: UTF-16LE/BE BOM decoding and binary NUL-byte rejection in update.mjs
+    {
+      const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+      const toUtf16BeBom = (s) => {
+        const le = Buffer.from(s, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+
+      const u16Repo = join(scratch, "r912-u16-update");
+      mkdirSync(join(u16Repo, ".claude"), { recursive: true });
+      mkdirSync(join(u16Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(u16Repo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(u16Repo, ".dsaf"), { recursive: true });
+      mkdirSync(join(u16Repo, ".dsaf-guardrails"), { recursive: true });
+
+      writeFileSync(
+        join(u16Repo, ".mcp.json"),
+        toUtf16LeBom(JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".cursor/mcp.json"),
+        toUtf16BeBom(JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".claude/settings.json"),
+        toUtf16BeBom(JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] }] } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".cursor/hooks.json"),
+        toUtf16LeBom(JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor" }] } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".github/workflows/ci.yml"),
+        toUtf16LeBom("jobs:\n  t:\n    steps:\n      - uses: cyberskill-official/dsaf@v0.9.1\n")
+      );
+      writeFileSync(
+        join(u16Repo, ".github/workflows/ci-be.yml"),
+        toUtf16BeBom("jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1 check .\n")
+      );
+      writeFileSync(
+        join(u16Repo, ".dsaf/personas.json"),
+        toUtf16BeBom(JSON.stringify({ schema: "dsaf-personas/1", version: "0.9.1", personas: [] }))
+      );
+      writeFileSync(join(u16Repo, ".dsaf-guardrails/check-design-discipline.mjs"), toUtf16LeBom("// Generated by DSAF v0.9.1\n"));
+
+      const u16Check = await inspectProjectUpdates(u16Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(u16Check.mcpConfigs.length, 2, "R9-12: both UTF-16LE .mcp.json and UTF-16BE .cursor/mcp.json must decode");
+      assert.ok(u16Check.mcpConfigs.every((m) => m.status === "outdated"), "R9-12: UTF-16LE/BE MCP configs must report outdated");
+      assert.equal(u16Check.hooks.length, 2, "R9-12: both UTF-16BE .claude/settings.json and UTF-16LE .cursor/hooks.json must decode");
+      assert.ok(u16Check.hooks.every((h) => h.status === "outdated"), "R9-12: UTF-16LE/BE hooks must report outdated");
+      assert.equal(u16Check.workflows.length, 2, "R9-12: both UTF-16LE and UTF-16BE workflow YAMLs must decode");
+      assert.ok(u16Check.workflows.every((w) => w.status === "outdated"), "R9-12: UTF-16LE/BE workflow YAMLs must report outdated");
+      assert.equal(u16Check.personas?.status, "outdated", "R9-12: UTF-16BE personas.json must decode and report outdated");
+      assert.equal(u16Check.guardrails?.status, "outdated", "R9-12: UTF-16LE guardrails must decode and report outdated");
+
+      const u16Apply = await runUpdate(u16Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(u16Apply.outdatedCount, 0, "R9-12: runUpdate must update UTF-16LE/BE files cleanly");
+
+      // Binary NUL-byte file control is rejected cleanly
+      const binRepo = join(scratch, "r912-bin-update");
+      mkdirSync(join(binRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(binRepo, ".github/workflows/ci.yml"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      await assert.rejects(
+        () => inspectProjectUpdates(binRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
+        /binary file|NUL bytes/i,
+        "R9-12 control: binary workflow file must be rejected cleanly"
+      );
+
+      const binMcpRepo = join(scratch, "r912-bin-mcp");
+      mkdirSync(binMcpRepo, { recursive: true });
+      writeFileSync(join(binMcpRepo, ".mcp.json"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      await assert.rejects(
+        () => inspectProjectUpdates(binMcpRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
+        /binary file|NUL bytes/i,
+        "R9-12 control: binary .mcp.json must be rejected cleanly"
+      );
+    }
+
+    // R10-06 & R10-08: JSON "command"-only hook inspection/rewriting (with BOM preservation) + multiline YAML plain continuation comment stripping
+    {
+      // R10-06: non-command fields (description, cmd), printf string, # comment tails, and unescaped \n before hook are ignored; real command + env + bash -c -- updated cleanly
+      const r1006Repo = join(scratch, "r1006-hooks");
+      mkdirSync(join(r1006Repo, ".claude"), { recursive: true });
+      mkdirSync(join(r1006Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(r1006Repo, ".codex"), { recursive: true });
+      const descTrap = "npx -y @cyberskill/dsaf@0.9.1 hook stdin";
+      const printfTrap = 'printf "foo\n@cyberskill/dsaf@0.9.1 hook"';
+      const unescapedNlTrap = "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin";
+      const commentTailCmd = "npx -y @cyberskill/dsaf@0.9.1 hook stdin # @cyberskill/dsaf@0.9.0 hook";
+      const envBashCmd = 'env -i -u FOO BAR=1 bash -c -- "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor"';
+      const codexHookCmd = "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format codex";
+      const cmdTrap = "npx -y @cyberskill/dsaf@0.9.1 hook stdin";
+
+      writeFileSync(
+        join(r1006Repo, ".claude/settings.json"),
+        `\uFEFF${JSON.stringify({
+          description: descTrap,
+          cmd: cmdTrap,
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", description: descTrap, hooks: [{ type: "command", command: commentTailCmd }] },
+              { matcher: "Trap1", hooks: [{ type: "command", command: printfTrap }] },
+              { matcher: "Trap2", hooks: [{ type: "command", command: unescapedNlTrap }] },
+              { matcher: "Trap3", hooks: [{ type: "command", command: "echo hi # npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+            ],
+          },
+        })}`
+      );
+      writeFileSync(
+        join(r1006Repo, ".cursor/hooks.json"),
+        JSON.stringify({
+          version: 1,
+          description: descTrap,
+          hooks: {
+            postToolUse: [{ type: "command", command: envBashCmd, matcher: "Write" }],
+          },
+        })
+      );
+      writeFileSync(
+        join(r1006Repo, ".codex/dsaf-hook.json"),
+        JSON.stringify({
+          description: descTrap,
+          hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: codexHookCmd }] }] },
+        })
+      );
+
+      const r1006Inspect = await inspectProjectUpdates(r1006Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r1006Inspect.hooks.length, 3, "R10-06: detects .claude/settings.json, .cursor/hooks.json, .codex/dsaf-hook.json");
+      assert.deepEqual(
+        r1006Inspect.hooks.find((h) => h.file === ".claude/settings.json")?.pins,
+        ["0.9.1"],
+        "R10-06: must collect only real command pin (not comment tail 0.9.0, printf, description, or unescaped \\n)"
+      );
+
+      const r1006Apply = await runUpdate(r1006Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r1006Apply.outdatedCount, 0, "R10-06: runUpdate updates all real hook command pins");
+
+      const claudeRawAfter = readFileSync(join(r1006Repo, ".claude/settings.json"), "utf8");
+      assert.equal(claudeRawAfter.startsWith("\uFEFF"), true, "R10-06: UTF-8 BOM preserved after JSON rewrite");
+      const claudeJsonAfter = JSON.parse(claudeRawAfter.replace(/^\uFEFF/, ""));
+      assert.equal(claudeJsonAfter.description, descTrap, "R10-06 control: description field stays untouched");
+      assert.equal(claudeJsonAfter.cmd, cmdTrap, "R10-06 control: non-'command' cmd field stays untouched");
+      assert.equal(
+        claudeJsonAfter.hooks.PostToolUse[0].hooks[0].command,
+        `npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin # @cyberskill/dsaf@0.9.0 hook`,
+        "R10-06: real command pin updated while # comment tail preserved verbatim"
+      );
+      assert.equal(claudeJsonAfter.hooks.PostToolUse[1].hooks[0].command, printfTrap, "R10-06 control: printf trap untouched");
+      assert.equal(claudeJsonAfter.hooks.PostToolUse[2].hooks[0].command, unescapedNlTrap, "R10-06 control: unescaped \\n before hook untouched");
+      assert.equal(
+        claudeJsonAfter.hooks.PostToolUse[3].hooks[0].command,
+        "echo hi # npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+        "R10-06 control: # comment command untouched"
+      );
+
+      const cursorJsonAfter = JSON.parse(readFileSync(join(r1006Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(cursorJsonAfter.description, descTrap, "R10-06 control: cursor description untouched");
+      assert.equal(
+        cursorJsonAfter.hooks.postToolUse[0].command,
+        `env -i -u FOO BAR=1 bash -c -- "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin --format cursor"`,
+        "R10-06: env options + bash -c -- hook pin updated cleanly"
+      );
+
+      const codexDsafHookAfter = JSON.parse(readFileSync(join(r1006Repo, ".codex/dsaf-hook.json"), "utf8"));
+      assert.equal(codexDsafHookAfter.description, descTrap);
+      assert.equal(codexDsafHookAfter.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin --format codex`);
+
+      // Negative control: hook JSON containing ONLY description/printf/# comment/unescaped-\n reports 0 hook targets
+      const r1006TrapOnlyRepo = join(scratch, "r1006-trap-only");
+      mkdirSync(join(r1006TrapOnlyRepo, ".claude"), { recursive: true });
+      writeFileSync(
+        join(r1006TrapOnlyRepo, ".claude/settings.json"),
+        JSON.stringify({
+          description: descTrap,
+          cmd: cmdTrap,
+          hooks: {
+            PostToolUse: [
+              { matcher: "A", hooks: [{ type: "command", command: printfTrap }] },
+              { matcher: "B", hooks: [{ type: "command", command: unescapedNlTrap }] },
+              { matcher: "C", hooks: [{ type: "command", command: "echo ok # npx -y @cyberskill/dsaf@0.9.1 hook" }] },
+            ],
+          },
+        })
+      );
+      const r1006TrapInspect = await inspectProjectUpdates(r1006TrapOnlyRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r1006TrapInspect.hooks.length, 0, "R10-06 control: non-hook traps produce 0 detected hook targets");
+
+      // C10-08 / R10-08: multiline plain-scalar continuation starting with "/"' never leaks activeQuote or preserves trailing # comments
+      const c1008Yaml = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run: echo hello",
+        '          "unclosed # cyberskill-official/dsaf@v0.9.1',
+        "      - run: echo next",
+        "          'unclosed",
+        "      - run: echo after # npx @cyberskill/dsaf@0.9.1 check .",
+        "      - uses: cyberskill-official/dsaf@v0.9.1 # keep comment @cyberskill/dsaf@0.9.0",
+        "",
+      ].join("\n");
+      const c1008Stripped = stripYamlComments(c1008Yaml);
+      assert.equal(c1008Stripped.includes("cyberskill-official/dsaf@v0.9.1\n"), false, "C10-08: comment on plain-scalar continuation starting with '\"' must be stripped");
+      assert.equal(c1008Stripped.includes("npx @cyberskill/dsaf@0.9.1 check ."), false, "C10-08: unclosed quote in plain-scalar continuation must not leak activeQuote to later lines");
+      assert.ok(c1008Stripped.includes("uses: cyberskill-official/dsaf@v0.9.1"), "C10-08 control: live uses ref after plain continuations stays intact");
+
+      const c1008Repo = join(scratch, "c1008-plain-cont-wf");
+      mkdirSync(join(c1008Repo, ".github/workflows"), { recursive: true });
+      const c1008WfPath = join(c1008Repo, ".github/workflows/ci.yml");
+      writeFileSync(c1008WfPath, c1008Yaml);
+      const c1008Inspect = await inspectProjectUpdates(c1008Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.deepEqual(c1008Inspect.workflows[0].refs, ["v0.9.1"], "C10-08: only live uses ref collected, comments ignored");
+      await runUpdate(c1008Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      const c1008After = readFileSync(c1008WfPath, "utf8");
+      assert.ok(c1008After.includes('# cyberskill-official/dsaf@v0.9.1\n'), "C10-08: comment on plain continuation preserved untouched");
+      assert.ok(c1008After.includes('# npx @cyberskill/dsaf@0.9.1 check .\n'), "C10-08: subsequent comment preserved untouched");
+      assert.ok(c1008After.includes(`uses: cyberskill-official/dsaf@v${UPDATE_VERSION} # keep comment @cyberskill/dsaf@0.9.0`), "C10-08 control: live uses updated");
+    }
+
+    // C11-05 + C11-11 + C11-12 + S11-15: YAML next-line plain scalar indent, doc-marker comments, anchored block scalars, and S11-15 hook pin rewrites
+    {
+      // C11-05: plain scalar starting on next line after '- run:' uses parent indent (8) so '"unclosed' at indent 10 stays plain
+      const c1105Yaml = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run:",
+        "          echo hello",
+        '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+        "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+        "      - uses: cyberskill-official/dsaf@v0.9.1",
+        "",
+      ].join("\n");
+      const c1105Stripped = stripYamlComments(c1105Yaml);
+      assert.equal(c1105Stripped.includes("npx @cyberskill/dsaf@0.9.1 check ."), false, "C11-05: comment after next-line plain continuation '\"unclosed' must be stripped");
+      assert.ok(c1105Stripped.includes("uses: cyberskill-official/dsaf@v0.9.1"), "C11-05 control: live uses ref intact");
+
+      const c1105NestedYaml = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run:",
+        "          name: echo hello",
+        "          uses: cyberskill-official/dsaf@v0.9.1",
+        "",
+      ].join("\n");
+      assert.ok(stripYamlComments(c1105NestedYaml).includes("uses: cyberskill-official/dsaf@v0.9.1"), "C11-05 clean control: nested mapping sibling preserves live uses");
+
+      // C11-11: --- / ... doc markers strip trailing # comments
+      const c1111Yaml = [
+        "--- # npx @cyberskill/dsaf@0.9.1 check .",
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run: echo ok",
+        "... # cyberskill-official/dsaf@v0.9.1",
+        "",
+      ].join("\n");
+      const c1111Stripped = stripYamlComments(c1111Yaml);
+      assert.equal(c1111Stripped.includes("npx @cyberskill/dsaf@0.9.1 check ."), false, "C11-11: comment on --- line must be stripped");
+      assert.equal(c1111Stripped.includes("cyberskill-official/dsaf@v0.9.1"), false, "C11-11: comment on ... line must be stripped");
+      assert.ok(c1111Stripped.includes("---"), "C11-11 clean control: doc marker --- preserved");
+
+      // C11-12: parseYamlBlockScalarHeader skips YAML &anchor / *alias / !tag tokens after ':' before matching | / >
+      const c1112Sample = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run: &cmd |",
+        '          "unclosed',
+        "          # npx @cyberskill/dsaf@0.9.1 check .",
+        "      - run: !str >-",
+        "          # cyberskill-official/dsaf@v0.9.1",
+        "      - run: *alias |",
+        "          # inside alias-headed block",
+        '      - "k": &a |',
+        "          # inside quoted key anchor block",
+        "      - run: &cmd|",
+        "          # not a block scalar without ws before |",
+        "",
+      ].join("\n");
+      const c1112Parsed = splitYamlDocumentLines(c1112Sample);
+      assert.equal(c1112Parsed[4].inBlockScalar, true, "C11-12: - run: &cmd | enters block scalar");
+      assert.equal(c1112Parsed[5].inBlockScalar, true, "C11-12: comment inside - run: &cmd | stays in block scalar");
+      assert.equal(c1112Parsed[5].code.includes("npx"), false, "C11-12: # comment inside - run: &cmd | stripped");
+      assert.equal(c1112Parsed[7].inBlockScalar, true, "C11-12: - run: !str >- enters block scalar");
+      assert.equal(c1112Parsed[9].inBlockScalar, true, "C11-12: - run: *alias | enters block scalar");
+      assert.equal(c1112Parsed[11].inBlockScalar, true, 'C11-12: - "k": &a | enters block scalar');
+      assert.equal(c1112Parsed[13].inBlockScalar, false, "C11-12 clean control: - run: &cmd| without whitespace is not a block scalar");
+
+      const r11WfRepo = join(scratch, "r11-yaml-wf");
+      mkdirSync(join(r11WfRepo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(r11WfRepo, ".claude"), { recursive: true });
+      const r11WfPath = join(r11WfRepo, ".github/workflows/ci.yml");
+      writeFileSync(
+        r11WfPath,
+        [
+          "--- # cyberskill-official/dsaf@v0.9.1",
+          "jobs:",
+          "  t:",
+          "    steps:",
+          "      - run:",
+          "          echo hello",
+          '          "unclosed # cyberskill-official/dsaf@v0.9.1',
+          "      - run: &cmd |",
+          '          "unclosed',
+          "          # cyberskill-official/dsaf@v0.9.1",
+          "          npx @cyberskill/dsaf@0.9.1 check .",
+          "      - uses: cyberskill-official/dsaf@v0.9.1",
+          "",
+        ].join("\n")
+      );
+      writeFileSync(
+        join(r11WfRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "A", hooks: [{ type: "command", command: "npx -p=@cyberskill/dsaf@0.9.1 dsaf hook stdin" }] },
+              { matcher: "B", hooks: [{ type: "command", command: 'sudo bash -e -c "npx -y @CYBERSKILL/DSAF@0.9.1 hook stdin"' }] },
+              { matcher: "C", hooks: [{ type: "command", command: "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin" }] },
+            ],
+          },
+        })
+      );
+      const r11Inspect = await inspectProjectUpdates(r11WfRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.deepEqual(r11Inspect.workflows[0].refs, ["v0.9.1", "0.9.1"], "R11 YAML: ignores comments on ---, next-line plain, and &cmd | while detecting live pins");
+      assert.deepEqual(r11Inspect.hooks[0].pins, ["0.9.1"], "S11-15: detects -p= and @CYBERSKILL/DSAF hook pins");
+      const r11Apply = await runUpdate(r11WfRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r11Apply.outdatedCount, 0);
+      const r11WfAfter = readFileSync(r11WfPath, "utf8");
+      assert.ok(r11WfAfter.startsWith("--- # cyberskill-official/dsaf@v0.9.1\n"), "C11-11: --- comment preserved verbatim");
+      assert.ok(r11WfAfter.includes('          "unclosed # cyberskill-official/dsaf@v0.9.1\n'), "C11-05: plain continuation comment preserved verbatim");
+      assert.ok(r11WfAfter.includes("          # cyberskill-official/dsaf@v0.9.1\n"), "C11-12: block scalar comment preserved verbatim");
+      assert.ok(r11WfAfter.includes(`          npx @cyberskill/dsaf@${UPDATE_VERSION} check .\n`), "C11-12 control: live CLI pin inside &cmd | updated");
+      assert.ok(r11WfAfter.includes(`      - uses: cyberskill-official/dsaf@v${UPDATE_VERSION}\n`), "R11 control: live action pin updated");
+      const r11HookAfter = JSON.parse(readFileSync(join(r11WfRepo, ".claude/settings.json"), "utf8"));
+      assert.equal(r11HookAfter.hooks.PostToolUse[0].hooks[0].command, `npx -p=@cyberskill/dsaf@${UPDATE_VERSION} dsaf hook stdin`);
+      assert.equal(r11HookAfter.hooks.PostToolUse[1].hooks[0].command, `sudo bash -e -c "npx -y @CYBERSKILL/DSAF@${UPDATE_VERSION} hook stdin"`);
+      assert.equal(r11HookAfter.hooks.PostToolUse[2].hooks[0].command, "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin", "S11-15 control: invalid uppercase HOOK hook left untouched");
+    }
+
+    // Round 12 regressions: C12-16 (standalone YAML property lines) & R12-08/C12-11/S12-06 (hook pin matching across wrappers/flags)
+    {
+      const c12PlainYaml = [
+        "jobs:",
+        "  lint:",
+        "    steps:",
+        "      - run:",
+        "          &cmd",
+        "          echo hello",
+        "          \"unclosed # cyberskill-official/dsaf@v0.9.1",
+        "      - uses:",
+        "          !str &pin",
+        "          \"cyberskill-official/dsaf@v0.9.1\"",
+        "",
+      ].join("\n");
+      const c12Stripped = stripYamlComments(c12PlainYaml);
+      assert.ok(!c12Stripped.includes("# cyberskill-official/dsaf@v0.9.1"), "C12-16: comment after standalone &anchor plain continuation stripped");
+      assert.ok(c12Stripped.includes('"cyberskill-official/dsaf@v0.9.1"'), "C12-16: quoted scalar after !str &pin kept");
+      const c12Lines = splitYamlDocumentLines(c12PlainYaml);
+      assert.equal(c12Lines[6].code.trim(), '"unclosed', "C12-16: plain continuation line splits comment cleanly");
+
+      const r12Repo = join(scratch, "r12-update-repo");
+      mkdirSync(join(r12Repo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(r12Repo, ".claude"), { recursive: true });
+      writeFileSync(join(r12Repo, ".github/workflows/ci.yml"), c12PlainYaml);
+      writeFileSync(
+        join(r12Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "timeout 5 npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -ce "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -c -e "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'bash -O extglob -c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "pnpm --silent dlx @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -yp @cyberskill/dsaf@0.9.1 DSAF.cmd hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "dotenvx run -- npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "mise exec -- npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "volta run --node 20 npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "direnv exec . npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "sudo --chdir /tmp npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -C "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "timeout npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+            ],
+          },
+        })
+      );
+
+      await runUpdate(r12Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      const c12WfAfter = readFileSync(join(r12Repo, ".github/workflows/ci.yml"), "utf8");
+      assert.ok(c12WfAfter.includes("# cyberskill-official/dsaf@v0.9.1"), "C12-16: commented ref after &anchor preserved");
+      assert.ok(c12WfAfter.includes(`"cyberskill-official/dsaf@v${UPDATE_VERSION}"`), "C12-16: live quoted uses after !str &pin updated");
+
+      const r12HookAfter = JSON.parse(readFileSync(join(r12Repo, ".claude/settings.json"), "utf8"));
+      const expectedUpdated = [
+        `timeout 5 npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `sh -ce "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin"`,
+        `sh -c -e "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin"`,
+        `bash -O extglob -c "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin"`,
+        `pnpm --silent dlx @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `npx -yp @cyberskill/dsaf@${UPDATE_VERSION} DSAF.cmd hook stdin`,
+        `dotenvx run -- npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `mise exec -- npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `volta run --node 20 npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `direnv exec . npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `sudo --chdir /tmp npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        'sh -C "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+        "timeout npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+      ];
+      expectedUpdated.forEach((exp, idx) => {
+        assert.equal(r12HookAfter.hooks.PostToolUse[idx].hooks[0].command, exp, `R12-08/S12-06 hook[${idx}]`);
+      });
     }
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");

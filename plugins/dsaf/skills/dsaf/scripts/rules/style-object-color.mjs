@@ -1,13 +1,39 @@
 import { defineRule } from "../rule-api.mjs";
-import { COLOR_PROPERTIES, findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "../lib/css-core.mjs";
+import { COLOR_PROPERTIES, replaceCssVarCallsWithTokenMarker } from "../lib/css-core.mjs";
 
 const HEX_RE = /(?<![\w&#-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![\w-])/;
-const COLOR_FN_RE = /(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(\s*([^()]*)\)/i;
+const COLOR_FN_START_RE = /(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/gi;
+
+function matchParens(s) {
+  const closeMap = new Map();
+  const stack = [];
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") stack.push(i);
+    else if (ch === ")" && stack.length > 0) closeMap.set(stack.pop(), i);
+  }
+  return closeMap;
+}
 
 function maskUrlCalls(str) {
   if (!str.includes("(")) return str;
   let out = "";
   let pos = 0;
+  let parens = null;
   for (let i = 0; i < str.length; i++) {
     if (
       (str[i] === "u" || str[i] === "U") &&
@@ -18,8 +44,9 @@ function maskUrlCalls(str) {
       let k = i + 3;
       while (k < str.length && /\s/.test(str[k])) k++;
       if (str[k] === "(") {
-        const closeIdx = findBalancedCssParenEnd(str, k);
-        if (closeIdx !== -1) {
+        parens ??= matchParens(str);
+        const closeIdx = parens.get(k);
+        if (closeIdx !== undefined) {
           out += str.slice(pos, i) + " __URL__ ";
           pos = closeIdx + 1;
           i = closeIdx;
@@ -37,8 +64,18 @@ export function colorLiteralIn(value) {
   const s = maskUrlCalls(noVar);
   const hex = HEX_RE.exec(s);
   if (hex) return hex[0];
-  const fn = COLOR_FN_RE.exec(s);
-  if (fn && !/\bvar\s*\(|__TOKEN__|--/.test(fn[1]) && /\d/.test(fn[1])) return fn[0];
+  COLOR_FN_START_RE.lastIndex = 0;
+  let m;
+  let parens = null;
+  while ((m = COLOR_FN_START_RE.exec(s)) !== null) {
+    parens ??= matchParens(s);
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = parens.get(openIdx);
+    if (closeIdx === undefined) continue;
+    const inner = s.slice(openIdx + 1, closeIdx);
+    if (!/\bvar\s*\(|__TOKEN__|--/.test(inner) && /\d/.test(inner)) return s.slice(m.index, closeIdx + 1);
+    COLOR_FN_START_RE.lastIndex = openIdx + 1;
+  }
   return null;
 }
 

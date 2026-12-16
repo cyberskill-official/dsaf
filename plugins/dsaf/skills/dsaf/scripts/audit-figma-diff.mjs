@@ -12,8 +12,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, computeJsOuterStringSpans, errorExitCode, findGitRoot, isDirectCliEntry, maskCssQuotedStringsPreservingLines, quotedEscLen, splitTopLevelCommas, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
+import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
+import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, findBalancedCssParenEndSkippingComments, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, stripCssComments, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
@@ -22,6 +23,19 @@ const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_TOKEN_DEPTH = 64;
 const MAX_MODE_SYNTH = 100_000;
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+function stripBom(str) {
+  return String(str || "").replace(/^\uFEFF/, "");
+}
+
+function parseJsonText(rawText) {
+  return JSON.parse(stripBom(rawText));
+}
+
+function readDecodedText(filePath) {
+  const decoded = decodeSourceBytes(readFileSync(filePath));
+  return typeof decoded === "string" ? stripBom(decoded) : null;
+}
 
 function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSymlink = false } = {}) {
   const abs = resolve(filePath);
@@ -37,7 +51,11 @@ function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSyml
   if (lst.size > maxBytes) {
     throw new Error(`${label} file exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${lst.size} bytes): ${abs}`);
   }
-  return JSON.parse(readFileSync(abs, "utf8"));
+  const txt = readDecodedText(abs);
+  if (txt === null) {
+    throw new Error(`Invalid or binary ${label} file: ${abs}`);
+  }
+  return parseJsonText(txt);
 }
 
 function normalizeKey(rawKey) {
@@ -89,10 +107,56 @@ function formatRgbaHexOrStr(rgba) {
 
 const CSS_COLOR_FN_SPACES = new Set(["display-p3", "display-p3-linear", "srgb-linear", "a98-rgb", "prophoto-rgb", "rec2020", "xyz", "xyz-d50", "xyz-d65"]);
 
-function cssColorFnToNormalized(s) {
+function formatSpaceColorNormalized(sp) {
+  if (!sp) return null;
+  const alpha = Number.isNaN(sp.alpha) ? 0 : Math.max(0, Math.min(1, sp.alpha));
+  const c0 = Number.isNaN(sp.comps[0]) ? 0 : sp.comps[0];
+  const c1 = Number.isNaN(sp.comps[1]) ? 0 : sp.comps[1];
+  const c2 = Number.isNaN(sp.comps[2]) ? 0 : sp.comps[2];
+  const rawCs = String(sp.cs || "").toLowerCase();
+  const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
+  const fmtFull = (n) => {
+    const v = Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : 0;
+    return String(v);
+  };
+  const fmtNum = (n) => {
+    const v = Number(n.toFixed(4));
+    return String(Object.is(v, -0) ? 0 : v);
+  };
+  const roundedA = Number(alpha.toFixed(4));
+  const aSuf = Math.abs(roundedA - 1) <= 1e-6 ? "" : ` / ${roundedA}`;
+  if (cs === "oklch" || cs === "oklab") {
+    const normOk = okColorFuncToHex(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
+    if (normOk) return normOk;
+  } else if (cs === "lab" || cs === "lch" || cs === "hwb") {
+    const normLab = labLchHwbFuncToNormalized(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
+    if (normLab) return normLab;
+  } else if (CSS_COLOR_FN_SPACES.has(cs)) {
+    const inGamut = colorSpaceInSrgbGamutToRgba(cs, c0, c1, c2, alpha);
+    if (inGamut) return formatRgbaHexOrStr(inGamut);
+    return normalizeCssNumberString(`color(${cs} ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
+  } else if (cs === "srgb") {
+    if ([c0, c1, c2].every((n) => n >= -1e-6 && n <= 1 + 1e-6)) {
+      return formatRgbaHexOrStr([
+        Math.round(Math.max(0, Math.min(1, c0)) * 255),
+        Math.round(Math.max(0, Math.min(1, c1)) * 255),
+        Math.round(Math.max(0, Math.min(1, c2)) * 255),
+        alpha,
+      ]);
+    }
+    return normalizeCssNumberString(`color(srgb ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
+  }
+  return null;
+}
+
+function cssColorFnToNormalized(s, mode = null) {
   const raw = String(s || "").trim();
   const outer = /^color\s*\(/i.test(raw) ? parseOuterCssFunction(raw) : null;
   if (outer?.fn === "color") {
+    if (/^from\s+/i.test(outer.body)) {
+      const sp = parseCssColorToSpaceColor(raw, mode);
+      return sp ? formatSpaceColorNormalized(sp) : null;
+    }
     const slashParts = splitCssTopLevel(outer.body, "/");
     if (slashParts.length <= 2) {
       const mainToks = splitCssTopLevelSpaces(slashParts[0]);
@@ -149,15 +213,20 @@ function cssColorFnToNormalized(s) {
       }
     }
   }
-  if (/^(?:hwb|lab|lch)\(/i.test(raw)) {
-    return labLchHwbFuncToNormalized(raw);
+  if (/^(?:hwb|lab|lch)\s*\(/i.test(raw)) {
+    return labLchHwbFuncToNormalized(raw, mode);
   }
   return null;
 }
 
-function labLchHwbFuncToNormalized(s) {
-  const outer = /^(?:hwb|lab|lch)\s*\(/i.test(String(s || "").trim()) ? parseOuterCssFunction(s) : null;
+function labLchHwbFuncToNormalized(s, mode = null) {
+  const raw = String(s || "").trim();
+  const outer = /^(?:hwb|lab|lch)\s*\(/i.test(raw) ? parseOuterCssFunction(raw) : null;
   if (!outer || !/^(?:hwb|lab|lch)$/.test(outer.fn)) return null;
+  if (/^from\s+/i.test(outer.body)) {
+    const sp = parseCssColorToSpaceColor(raw, mode);
+    return sp ? formatSpaceColorNormalized(sp) : null;
+  }
   const kind = outer.fn;
   const slashParts = splitCssTopLevel(outer.body, "/");
   if (slashParts.length > 2) return null;
@@ -222,19 +291,24 @@ function labLchHwbFuncToNormalized(s) {
   return `hwb(${fmtNum(normH)} ${fmtNum(w)} ${fmtNum(b)}${alphaSuffix})`;
 }
 
-function rgbFuncToHex(s) {
+function rgbFuncToHex(s, mode = null) {
   if (!/^rgba?\(/i.test(String(s || "").trim())) return null;
-  return formatRgbaHexOrStr(parseCssColorToRgba(s));
+  return formatRgbaHexOrStr(parseCssColorToRgba(s, mode));
 }
 
-function hslFuncToHex(s) {
+function hslFuncToHex(s, mode = null) {
   if (!/^hsla?\(/i.test(String(s || "").trim())) return null;
-  return formatRgbaHexOrStr(parseCssColorToRgba(s));
+  return formatRgbaHexOrStr(parseCssColorToRgba(s, mode));
 }
 
-function okColorFuncToHex(s) {
-  const outer = /^(?:oklab|oklch)\s*\(/i.test(String(s || "").trim()) ? parseOuterCssFunction(s) : null;
+function okColorFuncToHex(s, mode = null) {
+  const raw = String(s || "").trim();
+  const outer = /^(?:oklab|oklch)\s*\(/i.test(raw) ? parseOuterCssFunction(raw) : null;
   if (!outer || (outer.fn !== "oklab" && outer.fn !== "oklch")) return null;
+  if (/^from\s+/i.test(outer.body)) {
+    const sp = parseCssColorToSpaceColor(raw, mode);
+    return sp ? formatSpaceColorNormalized(sp) : null;
+  }
   const kind = outer.fn;
   const slashParts = splitCssTopLevel(outer.body, "/");
   if (slashParts.length > 2) return null;
@@ -362,38 +436,7 @@ function isShadowTokenObj(v) {
 }
 
 function splitShadowTokens(layer) {
-  const parts = [];
-  let cur = "";
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < layer.length; i++) {
-    const ch = layer[i];
-    if (quote) {
-      cur += ch;
-      if (ch === "\\" && i + 1 < layer.length) cur += layer[++i];
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-    } else if (ch === "(") {
-      depth++;
-      cur += ch;
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-      cur += ch;
-    } else if (/\s/.test(ch) && depth === 0) {
-      if (cur) {
-        parts.push(cur);
-        cur = "";
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur) parts.push(cur);
-  return parts;
+  return splitCssTopLevelSpaces(layer);
 }
 
 function isRecognizedShadowColorToken(tok) {
@@ -409,7 +452,7 @@ function isRecognizedShadowColorToken(tok) {
 }
 
 function looksLikeShadow(str) {
-  const layers = splitTopLevelCommas(String(str || "")).map((l) => l.trim()).filter(Boolean);
+  const layers = splitCssTopLevel(String(str || "")).map((l) => l.trim()).filter(Boolean);
   if (layers.length === 0) return false;
   for (const layer of layers) {
     const parts = splitShadowTokens(layer);
@@ -463,7 +506,7 @@ function normalizeShadowLayer(layer, mode = null) {
 }
 
 function normalizeShadowString(s, mode = null) {
-  return splitTopLevelCommas(String(s || ""))
+  return splitCssTopLevel(String(s || ""))
     .map((layer) => normalizeShadowLayer(layer, mode))
     .filter(Boolean)
     .join(", ");
@@ -474,18 +517,9 @@ function parseOuterCssFunction(str) {
   const m = /^([a-z-]+)\s*\(/i.exec(s);
   if (!m) return null;
   const openIdx = s.indexOf("(");
-  let depth = 0;
-  for (let i = openIdx; i < s.length; i++) {
-    if (s[i] === "(") depth++;
-    else if (s[i] === ")") {
-      depth--;
-      if (depth === 0) {
-        if (i !== s.length - 1) return null;
-        return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, i).trim() };
-      }
-    }
-  }
-  return null;
+  const closeIdx = findBalancedCssParenEndSkippingComments(s, openIdx);
+  if (closeIdx !== s.length - 1) return null;
+  return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, closeIdx).trim() };
 }
 
 function isFigmaRgbaColorObj(obj) {
@@ -507,8 +541,19 @@ function normalizeValue(val, mode = null, recDepth = 0) {
     if (val.length === 4 && val.every((n) => typeof n === "number" && Number.isFinite(n))) {
       return `cubic-bezier(${val.map((n) => String(Number(n.toFixed(4)))).join(", ")})`;
     }
-    if (val.length > 0 && val.every(isShadowTokenObj)) {
-      return val.map((item) => normalizeValue(item, mode, recDepth + 1)).join(", ");
+    const isShadowArrayItem = (item) =>
+      isShadowTokenObj(item) || (typeof item === "string" && looksLikeShadow(item));
+    if (val.length > 0 && val.every(isShadowArrayItem)) {
+      return val
+        .map((item) => {
+          if (typeof item === "string") {
+            const norm = normalizeValue(item, mode, recDepth + 1) ?? item;
+            return normalizeShadowString(norm, mode);
+          }
+          return normalizeValue(item, mode, recDepth + 1);
+        })
+        .filter(Boolean)
+        .join(", ");
     }
     if (val.length > 0 && val.every((x) => typeof x === "string" && x.trim().length > 0)) {
       return normalizeCssNumberString(
@@ -675,7 +720,8 @@ function normalizeValue(val, mode = null, recDepth = 0) {
     }
     return JSON.stringify(sorted);
   }
-  let s = normalizeCssNumberString(String(val));
+  const rawValStr = String(val);
+  let s = normalizeCssNumberString(rawValStr.includes("/*") ? stripCssComments(rawValStr) : rawValStr);
   if ((mode === "light" || mode === "dark") && /\blight-dark\s*\(/i.test(s)) {
     s = normalizeCssNumberString(resolveEmbeddedLightDark(s, mode, recDepth + 1));
   }
@@ -687,7 +733,7 @@ function normalizeValue(val, mode = null, recDepth = 0) {
   }
   const outerFn = /^light-dark\s*\(/i.test(s) ? parseOuterCssFunction(s) : null;
   if (outerFn?.fn === "light-dark") {
-    const args = splitTopLevelCommas(outerFn.body);
+    const args = splitCssTopLevel(outerFn.body);
     if (args.length === 2) {
       if (mode === "light" || mode === "dark") {
         return normalizeValue(mode === "dark" ? args[1] : args[0], mode, recDepth + 1);
@@ -707,49 +753,12 @@ function normalizeValue(val, mode = null, recDepth = 0) {
       if (normL) return normL;
     }
     const sp = parseCssColorToSpaceColor(s, mode);
-    if (sp) {
-      const alpha = Number.isNaN(sp.alpha) ? 0 : Math.max(0, Math.min(1, sp.alpha));
-      const c0 = Number.isNaN(sp.comps[0]) ? 0 : sp.comps[0];
-      const c1 = Number.isNaN(sp.comps[1]) ? 0 : sp.comps[1];
-      const c2 = Number.isNaN(sp.comps[2]) ? 0 : sp.comps[2];
-      const rawCs = String(sp.cs || "").toLowerCase();
-      const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
-      const fmtFull = (n) => {
-        const v = Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : 0;
-        return String(v);
-      };
-      const fmtNum = (n) => {
-        const v = Number(n.toFixed(4));
-        return String(Object.is(v, -0) ? 0 : v);
-      };
-      const roundedA = Number(alpha.toFixed(4));
-      const aSuf = Math.abs(roundedA - 1) <= 1e-6 ? "" : ` / ${roundedA}`;
-      if (cs === "oklch" || cs === "oklab") {
-        const normOk = okColorFuncToHex(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
-        if (normOk) return normOk;
-      } else if (cs === "lab" || cs === "lch" || cs === "hwb") {
-        const normLab = labLchHwbFuncToNormalized(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
-        if (normLab) return normLab;
-      } else if (CSS_COLOR_FN_SPACES.has(cs)) {
-        const inGamut = colorSpaceInSrgbGamutToRgba(cs, c0, c1, c2, alpha);
-        if (inGamut) return formatRgbaHexOrStr(inGamut);
-        return normalizeCssNumberString(`color(${cs} ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
-      } else if (cs === "srgb") {
-        if ([c0, c1, c2].every((n) => n >= -1e-6 && n <= 1 + 1e-6)) {
-          return formatRgbaHexOrStr([
-            Math.round(Math.max(0, Math.min(1, c0)) * 255),
-            Math.round(Math.max(0, Math.min(1, c1)) * 255),
-            Math.round(Math.max(0, Math.min(1, c2)) * 255),
-            alpha,
-          ]);
-        }
-        return normalizeCssNumberString(`color(srgb ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
-      }
-    }
+    const normSp = formatSpaceColorNormalized(sp);
+    if (normSp) return normSp;
     const mixRgba = parseCssColorToRgba(s, mode);
     if (mixRgba) return formatRgbaHexOrStr(mixRgba);
   }
-  const rgbHex = rgbFuncToHex(s) || hslFuncToHex(s) || okColorFuncToHex(s) || cssColorFnToNormalized(s);
+  const rgbHex = rgbFuncToHex(s, mode) || hslFuncToHex(s, mode) || okColorFuncToHex(s, mode) || cssColorFnToNormalized(s, mode);
   if (rgbHex) return rgbHex;
   if (/^#[0-9a-f]{3}$/i.test(s)) {
     return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
@@ -797,6 +806,23 @@ function resolveEmbeddedLightDark(inputStr, mode, recDepth = 0) {
         i++;
         continue;
       }
+      if (ch === "\\" && i + 1 < cur.length) {
+        const adv = i + 2 < cur.length && cur[i + 1] === "\r" && cur[i + 2] === "\n" ? 3 : 2;
+        out += cur.slice(i, i + adv);
+        i += adv;
+        continue;
+      }
+      if (ch === "/" && cur[i + 1] === "*") {
+        const ce = cur.indexOf("*/", i + 2);
+        if (ce === -1) {
+          out += cur.slice(i);
+          i = cur.length;
+          break;
+        }
+        out += cur.slice(i, ce + 2);
+        i = ce + 2;
+        continue;
+      }
       if (ch === "'" || ch === '"') {
         q = ch;
         out += ch;
@@ -805,31 +831,16 @@ function resolveEmbeddedLightDark(inputStr, mode, recDepth = 0) {
       }
       if ((i === 0 || !/[a-zA-Z0-9_-]/.test(cur[i - 1])) && /^light-dark\s*\(/i.test(cur.slice(i))) {
         const openIdx = cur.indexOf("(", i);
-        let depth = 0;
-        let iq = null;
-        let endIdx = -1;
-        for (let k = openIdx; k < cur.length; k++) {
-          const kc = cur[k];
-          if (iq) {
-            if (kc === "\\" && k + 1 < cur.length) { k++; continue; }
-            if (kc === iq) iq = null;
-            continue;
-          }
-          if (kc === "'" || kc === '"') { iq = kc; continue; }
-          if (kc === "(") depth++;
-          else if (kc === ")") {
-            depth--;
-            if (depth === 0) { endIdx = k; break; }
-          }
-        }
+        const endIdx = findBalancedCssParenEndSkippingComments(cur, openIdx);
         if (endIdx !== -1) {
           const body = cur.slice(openIdx + 1, endIdx);
-          const args = splitTopLevelCommas(body);
+          const args = splitCssTopLevel(body);
           if (args.length === 2) {
             const rawBranch = mode === "dark" ? args[1] : args[0];
             const innerResolved = resolveEmbeddedLightDark(rawBranch.trim(), mode, recDepth + 1);
-            const hasUnresolvedRef = /\{[^}]+\}|\bvar\s*\(/i.test(innerResolved);
-            const normBranch = hasUnresolvedRef ? innerResolved : (normalizeValue(innerResolved, mode, recDepth + 1) ?? innerResolved);
+            const cleanInner = innerResolved.includes("/*") ? stripCssComments(innerResolved).trim() : innerResolved;
+            const hasUnresolvedRef = /\{[^}]+\}|\bvar\s*\(/i.test(cleanInner);
+            const normBranch = hasUnresolvedRef ? cleanInner : (normalizeValue(cleanInner, mode, recDepth + 1) ?? cleanInner);
             out += String(normBranch);
             changed = true;
             i = endIdx + 1;
@@ -869,6 +880,23 @@ function normalizeEmbeddedCssColors(str, mode, recDepth = 0) {
       i++;
       continue;
     }
+    if (ch === "\\" && i + 1 < s.length) {
+      const adv = i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 3 : 2;
+      out += s.slice(i, i + adv);
+      i += adv;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      if (ce === -1) {
+        out += s.slice(i);
+        i = s.length;
+        break;
+      }
+      out += s.slice(i, ce + 2);
+      i = ce + 2;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       q = ch;
       out += ch;
@@ -888,23 +916,7 @@ function normalizeEmbeddedCssColors(str, mode, recDepth = 0) {
       const fm = /^(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|light-dark|color)\s*\(/i.exec(s.slice(i));
       if (fm) {
         const openIdx = i + fm[0].length - 1;
-        let depth = 0;
-        let iq = null;
-        let endIdx = -1;
-        for (let k = openIdx; k < s.length; k++) {
-          const kc = s[k];
-          if (iq) {
-            if (kc === "\\" && k + 1 < s.length) { k++; continue; }
-            if (kc === iq) iq = null;
-            continue;
-          }
-          if (kc === "'" || kc === '"') { iq = kc; continue; }
-          if (kc === "(") depth++;
-          else if (kc === ")") {
-            depth--;
-            if (depth === 0) { endIdx = k; break; }
-          }
-        }
+        const endIdx = findBalancedCssParenEndSkippingComments(s, openIdx);
         if (endIdx === -1) {
           out += s.slice(i);
           i = s.length;
@@ -1044,8 +1056,8 @@ function rgbaColorsClose(strA, strB) {
 }
 
 function shadowsClose(shadowA, shadowB, mode = null) {
-  const layersA = splitTopLevelCommas(shadowA);
-  const layersB = splitTopLevelCommas(shadowB);
+  const layersA = splitCssTopLevel(shadowA).filter(Boolean);
+  const layersB = splitCssTopLevel(shadowB).filter(Boolean);
   if (layersA.length !== layersB.length) return false;
   for (let i = 0; i < layersA.length; i++) {
     const tA = splitShadowTokens(layersA[i]);
@@ -1142,7 +1154,7 @@ function parseCubicBezierVals(tfStr) {
 }
 
 function parseTransitionShorthand(str) {
-  if (typeof str !== "string" || !str.trim() || splitTopLevelCommas(str).length !== 1) return null;
+  if (typeof str !== "string" || !str.trim() || splitCssTopLevel(str).length !== 1) return null;
   const parts = splitShadowTokens(str.trim()).filter(Boolean);
   if (parts.length < 1 || parts.length > 4) return null;
   let durationMs = null;
@@ -1494,6 +1506,23 @@ function mapEmbeddedLightDark(inputStr, onBranch, recDepth = 0) {
       i++;
       continue;
     }
+    if (ch === "\\" && i + 1 < cur.length) {
+      const adv = i + 2 < cur.length && cur[i + 1] === "\r" && cur[i + 2] === "\n" ? 3 : 2;
+      out += cur.slice(i, i + adv);
+      i += adv;
+      continue;
+    }
+    if (ch === "/" && cur[i + 1] === "*") {
+      const ce = cur.indexOf("*/", i + 2);
+      if (ce === -1) {
+        out += cur.slice(i);
+        i = cur.length;
+        break;
+      }
+      out += cur.slice(i, ce + 2);
+      i = ce + 2;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       q = ch;
       out += ch;
@@ -1502,29 +1531,15 @@ function mapEmbeddedLightDark(inputStr, onBranch, recDepth = 0) {
     }
     if ((i === 0 || !/[a-zA-Z0-9_-]/.test(cur[i - 1])) && /^light-dark\s*\(/i.test(cur.slice(i))) {
       const openIdx = cur.indexOf("(", i);
-      let depth = 0;
-      let iq = null;
-      let endIdx = -1;
-      for (let k = openIdx; k < cur.length; k++) {
-        const kc = cur[k];
-        if (iq) {
-          if (kc === "\\" && k + 1 < cur.length) { k++; continue; }
-          if (kc === iq) iq = null;
-          continue;
-        }
-        if (kc === "'" || kc === '"') { iq = kc; continue; }
-        if (kc === "(") depth++;
-        else if (kc === ")") {
-          depth--;
-          if (depth === 0) { endIdx = k; break; }
-        }
-      }
+      const endIdx = findBalancedCssParenEndSkippingComments(cur, openIdx);
       if (endIdx !== -1) {
         const body = cur.slice(openIdx + 1, endIdx);
-        const args = splitTopLevelCommas(body);
+        const args = splitCssTopLevel(body);
         if (args.length === 2) {
-          const lRes = onBranch(args[0].trim(), "light");
-          const dRes = onBranch(args[1].trim(), "dark");
+          const b0 = args[0].includes("/*") ? stripCssComments(args[0]).trim() : args[0].trim();
+          const b1 = args[1].includes("/*") ? stripCssComments(args[1]).trim() : args[1].trim();
+          const lRes = onBranch(b0, "light");
+          const dRes = onBranch(b1, "dark");
           out += `light-dark(${lRes}, ${dRes})`;
           i = endIdx + 1;
           continue;
@@ -1688,6 +1703,31 @@ function propagateModeAffectedTokens(out, aliases, composites) {
   }
   const modeDetector = buildStructuralModeDetector(rawPathSegs, explicitKeyModes, allModePrefixes, allCanonKeys);
   const hasExplicitModeKey = (k) => Boolean(modeDetector.findKeyModeHit(k, true));
+  const isModePinnedPointer = (refStr) => {
+    if (typeof refStr !== "string") return false;
+    const s = refStr.trim();
+    if (!s.startsWith("#/")) return false;
+    const rawSegs = s
+      .slice(2)
+      .split("/")
+      .filter(Boolean)
+      .map((seg) => seg.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const extIdx = rawSegs.findIndex((seg) => seg === "$extensions" || seg === "extensions");
+    if (
+      extIdx > 0 &&
+      rawSegs[extIdx + 1] &&
+      /^(?:mode|modes|com\.figma\.modes?|org\.designtokens\.mode)$/i.test(rawSegs[extIdx + 1]) &&
+      Boolean(rawSegs[extIdx + 2])
+    ) {
+      return true;
+    }
+    const cutIdx = rawSegs.findIndex(
+      (seg, idx) => idx > 0 && (seg === "$value" || seg === "value" || seg === "$extensions" || seg === "extensions")
+    );
+    const baseSegs = (cutIdx > 0 ? rawSegs.slice(0, cutIdx) : rawSegs).filter((seg) => seg !== "$root");
+    const splitBase = splitRawPathSegs(baseSegs);
+    return splitBase.length > 0 && Boolean(modeDetector.findInRawSegs(splitBase, true));
+  };
   for (const [k, target] of [...aliases.entries()]) {
     const m = /^(light|dark)\.(.+)$/i.exec(k);
     if (!m) continue;
@@ -1715,8 +1755,10 @@ function propagateModeAffectedTokens(out, aliases, composites) {
         if (seen.has(item)) return;
         seen.add(item);
         if (typeof item.$ref === "string") {
-          const ptr = resolvePointerBaseKey(item.$ref);
-          if (ptr) refs.push(ptr);
+          if (!isModePinnedPointer(item.$ref)) {
+            const ptr = resolvePointerBaseKey(item.$ref);
+            if (ptr) refs.push(ptr);
+          }
         }
         for (const [ck2, cv2] of Object.entries(item)) {
           if (ck2 !== "$ref" && !DANGEROUS_OBJ_KEYS.has(ck2)) walk(cv2, depth + 1);
@@ -1799,11 +1841,12 @@ function propagateModeAffectedTokens(out, aliases, composites) {
   };
   for (const [k, target] of aliases.entries()) {
     if (hasExplicitModeKey(k)) continue;
+    if (pointerRefs?.has(k) && isModePinnedPointer(pointerRefs.get(k))) continue;
     addRevDep(canonKey(target), { kind: "alias", k, ck: canonKey(k), target });
   }
   if (pointerRefs) {
     for (const [k, rawPtr] of pointerRefs.entries()) {
-      if (hasExplicitModeKey(k)) continue;
+      if (hasExplicitModeKey(k) || isModePinnedPointer(rawPtr)) continue;
       const basePtr = resolvePointerBaseKey(rawPtr);
       if (basePtr) addRevDep(canonKey(basePtr), { kind: "ptr", k, ck: canonKey(k), rawPtr });
     }
@@ -2126,7 +2169,12 @@ function flattenGenericTokens(
       v.length > 0 &&
       (v.every((x) => typeof x === "string" && x.trim().length > 0) ||
         v.every((x) => typeof x === "number" && Number.isFinite(x)) ||
-        v.every((x) => isShadowTokenObj(x) || (x && typeof x === "object" && !Array.isArray(x) && containsTokenRef(x))))
+        v.every(
+          (x) =>
+            isShadowTokenObj(x) ||
+            (typeof x === "string" && (looksLikeShadow(x) || /\{[^}]+\}/.test(x))) ||
+            (x && typeof x === "object" && !Array.isArray(x) && containsTokenRef(x))
+        ))
     ) {
       const key = normalizeKey([...prefix, k].join("."));
       if (key) {
@@ -2391,6 +2439,17 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     return found;
   };
 
+  const makeSafeLdSentinel = (text, base = "\u0001LD") => {
+    let tag = base;
+    let n = 0;
+    const s = String(text || "");
+    while (s.includes(`${tag}:`)) {
+      tag = `${base}_${++n}`;
+    }
+    const re = new RegExp(`${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+)\u0001`, "g");
+    return { format: (idx) => `${tag}:${idx}\u0001`, re };
+  };
+
   const substituteRefs = (rawVal, nextStack, modeHintKey, reqMode = null) => {
     if (++expansionSteps > MAX_EXPANSION_STEPS) return rawVal;
     if (typeof rawVal === "string") {
@@ -2430,6 +2489,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
         const hintCanon = modeHintKey ? canonKey(modeHintKey) : "";
         const strippedHint = modeHintKey ? String(modeHintKey).replace(/^(?:light|dark)\./i, "") : "";
+        const ldSentinel = makeSafeLdSentinel(effRawVal);
         const ldReplacements = [];
         const skeleton = mapEmbeddedLightDark(effRawVal, (branchExpr, bMode) => {
           const effMode = existingMode === "light" || existingMode === "dark" ? existingMode : bMode;
@@ -2441,14 +2501,16 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
           const res = substituteRefs(branchExpr, branchStack, effHint, effMode);
           const idx = ldReplacements.length;
           ldReplacements.push(String(res ?? branchExpr));
-          return `\u0001LD:${idx}\u0001`;
+          return ldSentinel.format(idx);
         });
         const outerResolved = boundedReplaceRefs(skeleton, modeHintKey, reqLdMode);
         if (outerResolved === null) return effRawVal;
         let finalLen = outerResolved.length;
         let ldAborted = false;
-        const joined = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (full, idx) => {
-          const seg = ldReplacements[Number(idx)];
+        const joined = outerResolved.replace(ldSentinel.re, (full, idx) => {
+          const idxNum = Number(idx);
+          if (!hasOwn(ldReplacements, idxNum)) return full;
+          const seg = ldReplacements[idxNum];
           finalLen += seg.length - full.length;
           if (finalLen > MAX_EXPANDED_LEN) {
             ldAborted = true;
@@ -2565,6 +2627,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
       const hintCanon = modeHintKey ? canonKey(modeHintKey) : "";
       const strippedHint = modeHintKey ? String(modeHintKey).replace(/^(?:light|dark)\./i, "") : "";
+      const ldSentinel = makeSafeLdSentinel(effStr);
       const ldReplacements = [];
       const skeleton = mapEmbeddedLightDark(effStr, (branchExpr, bMode) => {
         const effMode = existingMode === "light" || existingMode === "dark" ? existingMode : bMode;
@@ -2576,14 +2639,16 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         const res = resolveCssVarsInComposite(branchExpr, branchStack, effHint, effMode);
         const idx = ldReplacements.length;
         ldReplacements.push(String(res ?? branchExpr));
-        return `\u0001LD:${idx}\u0001`;
+        return ldSentinel.format(idx);
       });
       const MAX_COMP_LEN = 32_768;
       const outerResolved = resolveLinearCssVars(skeleton, nextStack, modeHintKey, reqLdMode);
       let totalLen = 0;
       let capped = false;
-      const expanded = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => {
-        const rep = ldReplacements[Number(idx)] ?? "";
+      const expanded = outerResolved.replace(ldSentinel.re, (full, idx) => {
+        const idxNum = Number(idx);
+        if (!hasOwn(ldReplacements, idxNum)) return full;
+        const rep = ldReplacements[idxNum];
         if (capped) return "";
         if (totalLen + rep.length > MAX_COMP_LEN) {
           capped = true;
@@ -3033,36 +3098,131 @@ export function loadFigmaVariables(figmaPath, { allowSymlink = true } = {}) {
 }
 
 const DARK_SELECTOR_RE =
-  /(?:^|,|\s|\(|&)(?:html|body|:root)?(?:\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?dark["']?(?:\s+[is])?\s*\]|\.(?:dark|uxs-dark)(?![a-zA-Z0-9_-]))/i;
+  /(?:\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?dark["']?(?:\s+[is])?\s*\]|(?<!(?:^|[^\\])(?:\\\\)*\\)\.(?:dark|uxs-dark)(?![\\a-zA-Z0-9_-]))/i;
+const NEGATED_LIGHT_RE =
+  /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)\.(?:light|uxs-light)(?![\\a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])/i;
+const EXPLICIT_LIGHT_RE =
+  /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)\.(?:light|uxs-light)(?![\\a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?(?:light|default)["']?(?:\s+[is])?\s*\])/i;
 const NON_DEFAULT_THEME_ATTR_RE =
   /\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?([a-z0-9_-]+)["']?(?:\s+[is])?\s*\]/gi;
+
+function findBalancedSelectorParenEnd(str, openIdx) {
+  if (openIdx < 0 || str[openIdx] !== "(") return -1;
+  let d = 1;
+  let q = null;
+  let k = openIdx + 1;
+  while (k < str.length && d > 0) {
+    const c = str[k];
+    if (q) {
+      if (c === "\\" && k + 1 < str.length) {
+        k += quotedEscLen(str, k, str.length);
+        continue;
+      }
+      if (c === q) q = null;
+      k++;
+      continue;
+    }
+    if (c === "\\" && k + 1 < str.length) {
+      k += quotedEscLen(str, k, str.length);
+      continue;
+    }
+    if (c === '"' || c === "'") q = c;
+    else if (c === "(") d++;
+    else if (c === ")") d--;
+    k++;
+  }
+  return d === 0 ? k : -1;
+}
+
+function maskSelectorQuotedStrings(sel) {
+  const s = String(sel || "");
+  if (!s.includes('"') && !s.includes("'")) return s;
+  const out = s.split("");
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      i += quotedEscLen(s, i, s.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      let j = i + 1;
+      while (j < s.length) {
+        const c = s[j];
+        if (c === "\\" && j + 1 < s.length) {
+          j += quotedEscLen(s, j, s.length);
+          continue;
+        }
+        if (c === ch) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      const closed = j > start + 1 && s[j - 1] === ch;
+      const inner = closed ? s.slice(start + 1, j - 1) : s.slice(start + 1, j);
+      const isThemeAttrVal =
+        closed &&
+        /^[a-z0-9_-]+$/i.test(inner) &&
+        /\[\s*data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*$/i.test(s.slice(Math.max(0, start - 64), start)) &&
+        /^\s*(?:[is]\s*)?\]/i.test(s.slice(j, j + 16));
+      if (!isThemeAttrVal) {
+        const endMask = closed ? j - 1 : j;
+        for (let m = start + 1; m < endMask; m++) {
+          if (out[m] !== "\n") out[m] = " ";
+        }
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
 
 function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
   const s = String(str || "");
   let out = "";
   let i = 0;
+  let outerQ = null;
   while (i < s.length) {
-    if (s[i] === ":" && nameRe.test(s.slice(i, i + 12))) {
-      const open = s.indexOf("(", i);
-      let d = 1;
-      let q = null;
-      let k = open + 1;
-      while (k < s.length && d > 0) {
-        const c = s[k];
-        if (q) {
-          if (c === "\\" && k + 1 < s.length) k++;
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === "(") d++;
-        else if (c === ")") d--;
-        k++;
+    const ch = s[i];
+    if (outerQ) {
+      if (ch === "\\" && i + 1 < s.length) {
+        const el = quotedEscLen(s, i, s.length);
+        out += s.slice(i, i + el);
+        i += el;
+      } else {
+        out += ch;
+        if (ch === outerQ) outerQ = null;
+        i++;
       }
-      if (d === 0) {
-        i = k;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      const el = quotedEscLen(s, i, s.length);
+      out += s.slice(i, i + el);
+      i += el;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      outerQ = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ":" && nameRe.test(s.slice(i, i + 12))) {
+      const open = s.indexOf("(", i);
+      const end = findBalancedSelectorParenEnd(s, open);
+      if (end !== -1) {
+        i = end;
         continue;
       }
+      out += s.slice(i);
+      break;
     }
-    out += s[i];
+    out += ch;
     i++;
   }
   return out;
@@ -3075,34 +3235,27 @@ function containsNegatedLightPseudo(selStr) {
   while (j < sInner.length) {
     const ch = sInner[j];
     if (q) {
-      if (ch === "\\" && j + 1 < sInner.length) j += 2;
+      if (ch === "\\" && j + 1 < sInner.length) j += quotedEscLen(sInner, j, sInner.length);
       else {
         if (ch === q) q = null;
         j++;
       }
       continue;
     }
+    if (ch === "\\" && j + 1 < sInner.length) {
+      j += quotedEscLen(sInner, j, sInner.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") { q = ch; j++; continue; }
-    if (ch === ":" && /^:not\(/i.test(sInner.slice(j))) {
+    if (ch === ":" && sInner.slice(j, j + 5).toLowerCase() === ":not(") {
       const pOpen = j + 4;
-      let pd = 1;
-      let pq = null;
-      let pk = pOpen + 1;
-      while (pk < sInner.length && pd > 0) {
-        const pc = sInner[pk];
-        if (pq) {
-          if (pc === "\\" && pk + 1 < sInner.length) pk++;
-          else if (pc === pq) pq = null;
-        } else if (pc === '"' || pc === "'") pq = pc;
-        else if (pc === "(") pd++;
-        else if (pc === ")") pd--;
-        pk++;
-      }
-      const argInner = sInner.slice(pOpen + 1, pd === 0 ? pk - 1 : pk);
-      if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(argInner)) {
+      const end = findBalancedSelectorParenEnd(sInner, pOpen);
+      const argEnd = end === -1 ? sInner.length : end - 1;
+      const argInner = maskSelectorQuotedStrings(sInner.slice(pOpen + 1, argEnd));
+      if (NEGATED_LIGHT_RE.test(argInner)) {
         return true;
       }
-      j = pk;
+      j = end === -1 ? sInner.length : end;
       continue;
     }
     j++;
@@ -3110,49 +3263,725 @@ function containsNegatedLightPseudo(selStr) {
   return false;
 }
 
-function isDarkSelectorHeader(hdr) {
+function expandSelectorPseudoBranches(selStr, maxBranches = 1024, maxDepth = 32) {
+  if (maxDepth <= 0) return null;
+  const s = String(selStr || "");
+  let q = null;
+  let brack = 0;
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += quotedEscLen(s, i, s.length);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += quotedEscLen(s, i, s.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      brack++;
+      i++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      i++;
+      continue;
+    }
+    if (brack === 0 && ch === ":") {
+      const head = s.slice(i, i + 8).toLowerCase();
+      if (head.startsWith(":not(")) {
+        const closeEnd = findBalancedSelectorParenEnd(s, i + 4);
+        if (closeEnd === -1) break;
+        i = closeEnd;
+        continue;
+      }
+      if (head.startsWith(":where(") || head.startsWith(":is(")) {
+        const openIdx = s.indexOf("(", i);
+        const closeEnd = findBalancedSelectorParenEnd(s, openIdx);
+        if (closeEnd === -1) return null;
+        const prefix = s.slice(0, i);
+        const innerStr = s.slice(openIdx + 1, closeEnd - 1);
+        const suffix = s.slice(closeEnd);
+        const rawArgs = splitTopLevelCommas(innerStr).map((a) => a.trim()).filter(Boolean);
+        if (rawArgs.length === 0) return [];
+        const suffixBranches = expandSelectorPseudoBranches(suffix, maxBranches, maxDepth - 1);
+        if (suffixBranches !== null && suffixBranches.length === 0) return [];
+        const argBranchLists = [];
+        for (const arg of rawArgs) {
+          const argBranches = expandSelectorPseudoBranches(arg, maxBranches, maxDepth - 1);
+          if (argBranches === null) return null;
+          if (argBranches.length > 0 && suffixBranches === null) return null;
+          if (argBranches.length > 0) argBranchLists.push(argBranches);
+        }
+        if (argBranchLists.length === 0) return [];
+        if (suffixBranches === null) return null;
+        const out = [];
+        for (const argBranches of argBranchLists) {
+          for (const ab of argBranches) {
+            for (const sb of suffixBranches) {
+              out.push(`${prefix}${ab}${sb}`);
+              if (out.length > maxBranches) return null;
+            }
+          }
+        }
+        return out;
+      }
+    }
+    i++;
+  }
+  return [s];
+}
+
+function buildSelectorParenCloseMap(s) {
+  const n = s.length;
+  const close = new Int32Array(n).fill(-1);
+  const stack = [];
+  let q = null;
+  for (let i = 0; i < n; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < n) {
+        i += quotedEscLen(s, i, n);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < n) {
+      i += quotedEscLen(s, i, n);
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "(") stack.push(i);
+    else if (ch === ")" && stack.length > 0) close[stack.pop()] = i;
+    i++;
+  }
+  return close;
+}
+
+function trimSelectorRange(s, a, b) {
+  let lo = a;
+  let hi = b;
+  while (lo < hi && /\s/.test(s[lo])) lo++;
+  while (hi > lo && /\s/.test(s[hi - 1])) hi--;
+  return lo < hi ? [lo, hi] : null;
+}
+
+function splitSelectorSliceCommas(s, close, start, end) {
+  const out = [];
+  let q = null;
+  let brack = 0;
+  let segStart = start;
+  for (let i = start; i < end; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < end) {
+        i += quotedEscLen(s, i, end);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < end) {
+      i += quotedEscLen(s, i, end);
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "[") brack++;
+    else if (ch === "]" && brack > 0) brack--;
+    else if (ch === "(" && close[i] !== -1 && close[i] < end) {
+      i = close[i] + 1;
+      continue;
+    } else if (brack === 0 && ch === ",") {
+      const sub = trimSelectorRange(s, segStart, i);
+      if (sub) out.push(sub);
+      segStart = i + 1;
+    }
+    i++;
+  }
+  const last = trimSelectorRange(s, segStart, end);
+  if (last) out.push(last);
+  return out;
+}
+
+function scanSelectorBranchNode(s, close, start, end) {
+  let skel = "";
+  const pseudos = [];
+  let q = null;
+  let brack = 0;
+  let lastAppend = start;
+  for (let i = start; i < end; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < end) {
+        i += quotedEscLen(s, i, end);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < end) {
+      i += quotedEscLen(s, i, end);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      brack++;
+      i++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      i++;
+      continue;
+    }
+    if (brack === 0 && ch === ":") {
+      const head = s.slice(i, Math.min(end, i + 8)).toLowerCase();
+      if (head.startsWith(":not(")) {
+        const openIdx = i + 4;
+        const closeIdx = close[openIdx];
+        if (closeIdx !== -1 && closeIdx < end) {
+          i = closeIdx + 1;
+          continue;
+        }
+      } else if (head.startsWith(":where(") || head.startsWith(":is(")) {
+        const openIdx = i + (head.startsWith(":where(") ? 6 : 3);
+        const closeIdx = close[openIdx];
+        if (closeIdx !== -1 && closeIdx < end) {
+          skel += s.slice(lastAppend, i) + " ";
+          pseudos.push([openIdx + 1, closeIdx]);
+          i = closeIdx + 1;
+          lastAppend = i;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  skel += s.slice(lastAppend, end);
+  return { skel, pseudos };
+}
+
+function selectorFallbackAllBranchesMatch(rb, pred) {
+  const s = String(rb || "");
+  const close = buildSelectorParenCloseMap(s);
+  const evalBranch = (bStart, bEnd) => {
+    let curStart = bStart;
+    let curEnd = bEnd;
+    while (true) {
+      const { skel, pseudos } = scanSelectorBranchNode(s, close, curStart, curEnd);
+      if (pred(skel)) return { done: true, value: true };
+      if (pseudos.length === 0) return { done: true, value: false };
+      if (pseudos.length === 1) {
+        const args = splitSelectorSliceCommas(s, close, pseudos[0][0], pseudos[0][1]);
+        if (args.length === 0) return { done: true, value: false };
+        if (args.length === 1) {
+          curStart = args[0][0];
+          curEnd = args[0][1];
+          continue;
+        }
+      }
+      return { done: false, pseudos };
+    }
+  };
+  const rootEval = evalBranch(0, s.length);
+  if (rootEval.done) return rootEval.value;
+  const stack = [{ kind: "or", items: rootEval.pseudos, idx: 0 }];
+  let hasVal = false;
+  let lastVal = false;
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (top.kind === "or") {
+      if (hasVal && lastVal) {
+        stack.pop();
+        lastVal = true;
+        hasVal = true;
+        continue;
+      }
+      hasVal = false;
+      if (top.idx >= top.items.length) {
+        stack.pop();
+        lastVal = false;
+        hasVal = true;
+        continue;
+      }
+      const [pStart, pEnd] = top.items[top.idx++];
+      const args = splitSelectorSliceCommas(s, close, pStart, pEnd);
+      if (args.length === 0) {
+        lastVal = false;
+        hasVal = true;
+        continue;
+      }
+      stack.push({ kind: "and", items: args, idx: 0 });
+    } else {
+      if (hasVal && !lastVal) {
+        stack.pop();
+        lastVal = false;
+        hasVal = true;
+        continue;
+      }
+      hasVal = false;
+      if (top.idx >= top.items.length) {
+        stack.pop();
+        lastVal = true;
+        hasVal = true;
+        continue;
+      }
+      const [aStart, aEnd] = top.items[top.idx++];
+      const res = evalBranch(aStart, aEnd);
+      if (res.done) {
+        lastVal = res.value;
+        hasVal = true;
+      } else {
+        stack.push({ kind: "or", items: res.pseudos, idx: 0 });
+      }
+    }
+  }
+  return lastVal;
+}
+
+function baseTargetKind(token) {
+  const t = String(token || "").trim().toLowerCase();
+  if (t === ":root" || t === "html") return "root";
+  if (t === "body") return "body";
+  if (t === ":host") return "host";
+  return null;
+}
+
+function extractUnconditionalBranchTargetKinds(branch) {
+  const s = String(branch || "").trim();
+  if (!s) return new Set();
+  let i = 0;
+  let possible = null;
+  const restrict = (kindSet) => {
+    if (!kindSet || kindSet.size === 0) {
+      possible = new Set();
+      return false;
+    }
+    if (possible === null) {
+      possible = new Set(kindSet);
+    } else {
+      for (const k of [...possible]) {
+        if (!kindSet.has(k)) possible.delete(k);
+      }
+    }
+    return possible.size > 0;
+  };
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch) || ch === ">" || ch === "+" || ch === "~") return new Set();
+    if (ch === "*") {
+      if (s[i + 1] === "|") {
+        i += 2;
+        continue;
+      }
+      if (possible === null) possible = new Set(["root", "body", "host"]);
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      if (i > 0 && s[i - 1] !== "*") return new Set();
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      if (s[i + 1] === ":") return new Set();
+      const m = /^:(where|is)\(/i.exec(s.slice(i, i + 8));
+      if (m) {
+        const open = i + m[0].length - 1;
+        const end = findBalancedSelectorParenEnd(s, open);
+        if (end === -1) return new Set();
+        const innerKinds = extractNegatedTargetKinds(s.slice(open + 1, end - 1));
+        if (!restrict(innerKinds)) return new Set();
+        i = end;
+        continue;
+      }
+      const pm = /^:(root|host)(?![a-zA-Z0-9_-]|\()/i.exec(s.slice(i, i + 8));
+      if (pm) {
+        const kind = baseTargetKind(pm[0]);
+        if (!restrict(kind ? new Set([kind]) : null)) return new Set();
+        i += pm[0].length;
+        continue;
+      }
+      return new Set();
+    }
+    if (/[a-zA-Z]/.test(ch)) {
+      const tm = /^(html|body)(?![\\a-zA-Z0-9_-])/i.exec(s.slice(i, i + 8));
+      if (tm && (i === 0 || s[i - 1] === "|")) {
+        const kind = baseTargetKind(tm[1]);
+        if (!restrict(kind ? new Set([kind]) : null)) return new Set();
+        i += tm[1].length;
+        continue;
+      }
+      return new Set();
+    }
+    return new Set();
+  }
+  return possible || new Set();
+}
+
+function extractNegatedTargetKinds(inner) {
+  const kinds = new Set();
+  for (const branch of splitTopLevelCommas(String(inner || ""))) {
+    for (const k of extractUnconditionalBranchTargetKinds(branch)) {
+      kinds.add(k);
+    }
+  }
+  return kinds;
+}
+
+function hasSameTargetNegationContradiction(notInner, targets) {
+  if (!targets || targets.size === 0) return false;
+  const negated = extractNegatedTargetKinds(notInner);
+  for (const k of targets) {
+    if (negated.has(k)) return true;
+  }
+  return false;
+}
+
+function isImpossibleSelectorBranch(branch) {
+  const s = String(branch || "").trim();
+  if (!s || !/:not\(/i.test(s)) return false;
+  let i = 0;
+  let q = null;
+  let brack = 0;
+  let matchedTargets = new Set();
+  let negatedTargets = new Set();
+  let atCompoundStart = true;
+  const hasContradiction = () => {
+    for (const k of matchedTargets) {
+      if (negatedTargets.has(k)) return true;
+    }
+    return false;
+  };
+  while (i < s.length) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length);
+      else {
+        if (ch === q) q = null;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      atCompoundStart = false;
+      i += quotedEscLen(s, i, s.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      atCompoundStart = false;
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      atCompoundStart = false;
+      brack++;
+      i++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      i++;
+      continue;
+    }
+    if (brack > 0) {
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch) || ch === ">" || ch === "+" || ch === "~") {
+      if (hasContradiction()) return true;
+      matchedTargets = new Set();
+      negatedTargets = new Set();
+      atCompoundStart = true;
+      i++;
+      continue;
+    }
+    if (ch === "*" && s[i + 1] === "|") {
+      atCompoundStart = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "|" && (i === 0 || s[i - 1] === "*")) {
+      atCompoundStart = true;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      const end = findBalancedSelectorParenEnd(s, i);
+      atCompoundStart = false;
+      if (end === -1) break;
+      i = end;
+      continue;
+    }
+    if (ch === ":" && s[i + 1] !== ":") {
+      if (/^:not\(/i.test(s.slice(i, i + 5))) {
+        const open = i + 4;
+        const end = findBalancedSelectorParenEnd(s, open);
+        if (end === -1) break;
+        for (const k of extractNegatedTargetKinds(s.slice(open + 1, end - 1))) {
+          negatedTargets.add(k);
+        }
+        atCompoundStart = false;
+        i = end;
+        continue;
+      }
+      const rm = /^:(root|host)(?![a-zA-Z0-9_-])/i.exec(s.slice(i, i + 8));
+      if (rm) {
+        const kind = baseTargetKind(rm[0]);
+        if (kind) matchedTargets.add(kind);
+        atCompoundStart = false;
+        i += rm[0].length;
+        continue;
+      }
+      atCompoundStart = false;
+      i++;
+      continue;
+    }
+    if (atCompoundStart && (ch === "h" || ch === "H" || ch === "b" || ch === "B")) {
+      const tm = /^(?:html|body)(?![\\a-zA-Z0-9_-])/i.exec(s.slice(i, i + 6));
+      if (tm) {
+        const kind = baseTargetKind(tm[0]);
+        if (kind) matchedTargets.add(kind);
+        atCompoundStart = false;
+        i += tm[0].length;
+        continue;
+      }
+    }
+    atCompoundStart = false;
+    i++;
+  }
+  return hasContradiction();
+}
+
+function selectorMatchesAllBranches(hdr, pred, onLimitFallback = null) {
   const raw = String(hdr || "").trim();
   if (!raw) return false;
   const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
   if (rawBranches.length === 0) return false;
-  return rawBranches.every((rb) => {
-    if (containsNegatedLightPseudo(rb)) return true;
-    const clean = stripBalancedPseudo(rb, /^:not\(/i).trim();
-    return Boolean(clean && DARK_SELECTOR_RE.test(clean));
-  });
+  let hasNonEmptyBranch = false;
+  for (const rb of rawBranches) {
+    const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
+    if (expanded === null) {
+      hasNonEmptyBranch = true;
+      if (!(onLimitFallback && onLimitFallback(rb))) return false;
+      continue;
+    }
+    const feasible = expanded.filter((b) => !isImpossibleSelectorBranch(b));
+    if (feasible.length === 0) continue;
+    hasNonEmptyBranch = true;
+    if (!feasible.every(pred)) return false;
+  }
+  return hasNonEmptyBranch;
+}
+
+function isNonEmptySelectorBranch(branch) {
+  if (!/:(?:where|is|not)\(/i.test(branch)) return true;
+  const exp = expandSelectorPseudoBranches(branch, 1024, 32);
+  return exp === null || exp.some((b) => !isImpossibleSelectorBranch(b));
+}
+
+function isEmptySelectorHeader(hdr) {
+  const raw = String(hdr || "").trim();
+  if (!raw || /^@/.test(raw)) return false;
+  const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
+  if (rawBranches.length === 0) return false;
+  for (const rb of rawBranches) {
+    if (!/:(?:where|is|not)\(/i.test(rb)) return false;
+    const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
+    if (expanded === null || expanded.some((b) => !isImpossibleSelectorBranch(b))) return false;
+  }
+  return true;
+}
+
+function isDarkSingleBranch(branch) {
+  if (containsNegatedLightPseudo(branch)) return true;
+  const clean = maskSelectorQuotedStrings(stripBalancedPseudo(branch, /^:not\(/i).trim());
+  return Boolean(clean && DARK_SELECTOR_RE.test(clean));
+}
+
+function isDarkSelectorHeader(hdr) {
+  return selectorMatchesAllBranches(hdr, isDarkSingleBranch, (rb) => selectorFallbackAllBranchesMatch(rb, isDarkSingleBranch));
+}
+
+function isNonDefaultSingleBranch(branch) {
+  if (isDarkSingleBranch(branch)) return true;
+  const clean = maskSelectorQuotedStrings(stripBalancedPseudo(branch, /^:not\(/i).trim());
+  if (!clean) return false;
+  NON_DEFAULT_THEME_ATTR_RE.lastIndex = 0;
+  for (const m of clean.matchAll(NON_DEFAULT_THEME_ATTR_RE)) {
+    const val = String(m[1] || "").toLowerCase();
+    if (val && val !== "light" && val !== "default") return true;
+  }
+  return false;
 }
 
 function isNonDefaultThemeSelectorHeader(hdr) {
-  const raw = String(hdr || "").trim();
-  if (!raw) return false;
-  if (isDarkSelectorHeader(raw)) return true;
-  const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
-  if (rawBranches.length === 0) return false;
-  return rawBranches.every((rb) => {
-    if (containsNegatedLightPseudo(rb)) return true;
-    const clean = stripBalancedPseudo(rb, /^:not\(/i).trim();
-    if (!clean) return false;
-    if (DARK_SELECTOR_RE.test(clean)) return true;
-    let hasAltAttr = false;
-    NON_DEFAULT_THEME_ATTR_RE.lastIndex = 0;
-    for (const m of clean.matchAll(NON_DEFAULT_THEME_ATTR_RE)) {
-      const val = String(m[1] || "").toLowerCase();
-      if (val && val !== "light" && val !== "default") hasAltAttr = true;
-    }
-    return hasAltAttr;
-  });
+  return selectorMatchesAllBranches(
+    hdr,
+    isNonDefaultSingleBranch,
+    (rb) => selectorFallbackAllBranchesMatch(rb, isNonDefaultSingleBranch)
+  );
+}
+
+function isExplicitLightSingleBranch(branch) {
+  const clean = maskSelectorQuotedStrings(stripBalancedPseudo(branch, /^:not\(/i).trim());
+  return Boolean(clean && EXPLICIT_LIGHT_RE.test(clean));
 }
 
 function isExplicitLightSelectorHeader(hdr) {
   const raw = String(hdr || "").trim();
   if (!raw || /^@/.test(raw)) return false;
-  const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
-  if (rawBranches.length === 0) return false;
-  return rawBranches.every((rb) => {
-    const clean = stripBalancedPseudo(rb, /^:not\(/i).trim();
-    if (!clean) return false;
-    return /(?:\.(?:light|uxs-light)(?![a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?(?:light|default)["']?(?:\s+[is])?\s*\])/i.test(clean);
-  });
+  return selectorMatchesAllBranches(raw, isExplicitLightSingleBranch);
+}
+
+function stripSelectorAttrBrackets(sel) {
+  const s = String(sel || "");
+  if (!s.includes("[")) return s;
+  let out = "";
+  let q = null;
+  let brack = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length) - 1;
+      else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      const el = quotedEscLen(s, i, s.length);
+      if (brack === 0) out += s.slice(i, i + el);
+      i += el - 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      continue;
+    }
+    if (ch === "[") {
+      if (brack === 0) out += "[]";
+      brack++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      continue;
+    }
+    if (brack === 0) out += ch;
+  }
+  return out;
+}
+
+function negatesRootElement(inner) {
+  const clean = stripSelectorAttrBrackets(maskSelectorQuotedStrings(inner));
+  return /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)(?<!:):(?:root|host)|(?:^|[\s,>+~()])(?:html|body))(?![\\a-zA-Z0-9_-])/i.test(clean);
+}
+
+function evalLocalNotBranch(notInner, rejectNotInner, hasRoot, targets) {
+  if (!notInner.trim() || rejectNotInner(notInner)) return "reject";
+  if (targets && targets.size > 0 && hasSameTargetNegationContradiction(notInner, targets)) {
+    return "impossible";
+  }
+  if (!hasRoot && negatesRootElement(notInner)) return "reject";
+  return "ok";
+}
+
+function evalLeadingGroupBranches(inner, depth, outerHasRoot, outerTargets, rejectNotInner, evalSubBranch) {
+  let allInnerRoot = true;
+  let innerTargets = null;
+  let satisfiableCount = 0;
+  for (const b of inner) {
+    if (depth > 0 && /^:not\(/i.test(b) && findBalancedSelectorParenEnd(b, 4) === b.length) {
+      const status = evalLocalNotBranch(b.slice(5, -1), rejectNotInner, outerHasRoot, outerTargets);
+      if (status === "reject") return { ok: false, impossible: false };
+      if (status === "impossible") continue;
+      satisfiableCount++;
+      if (!outerHasRoot) allInnerRoot = false;
+      innerTargets =
+        innerTargets === null
+          ? new Set(outerTargets || [])
+          : new Set([...innerTargets].filter((k) => outerTargets?.has(k)));
+      continue;
+    }
+    const res = evalSubBranch(b);
+    if (!res.ok) {
+      if (res.impossible) continue;
+      return { ok: false, impossible: false };
+    }
+    satisfiableCount++;
+    if (!res.hasRoot) allInnerRoot = false;
+    innerTargets =
+      innerTargets === null
+        ? new Set(res.targets)
+        : new Set([...innerTargets].filter((k) => res.targets.has(k)));
+  }
+  if (satisfiableCount === 0) return { ok: false, impossible: true };
+  return { ok: true, allInnerRoot, innerTargets };
+}
+
+function isValidRootTrailingPseudo(
+  t,
+  p,
+  rest,
+  rejectNotInner,
+  evalBranch,
+  rejectGroupInner = null,
+  onTrailingNot = null,
+  evalGroupNot = null
+) {
+  const isNotPseudo = /^:not\(/i.test(rest);
+  const open = p + rest.indexOf("(");
+  const end = findBalancedSelectorParenEnd(t, open);
+  if (end === -1) return { nextP: -1, impossible: false };
+  const inner = t.slice(open + 1, end - 1);
+  if (isNotPseudo) {
+    if (!inner.trim() || rejectNotInner(inner)) return { nextP: -1, impossible: false };
+    if (onTrailingNot) onTrailingNot(inner);
+    return { nextP: end, impossible: false };
+  }
+  if (rejectGroupInner && rejectGroupInner(inner)) return { nextP: -1, impossible: false };
+  const innerBranches = splitTopLevelCommas(inner).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+  if (innerBranches.length === 0) return { nextP: -1, impossible: false };
+  let satisfiableCount = 0;
+  for (const ib of innerBranches) {
+    if (/^:not\(/i.test(ib) && findBalancedSelectorParenEnd(ib, 4) === ib.length) {
+      const notInner = ib.slice(5, -1);
+      const status = evalGroupNot
+        ? evalGroupNot(notInner)
+        : !notInner.trim() || rejectNotInner(notInner)
+        ? "reject"
+        : "ok";
+      if (status === "reject") return { nextP: -1, impossible: false };
+      if (status === "impossible") continue;
+      satisfiableCount++;
+      continue;
+    }
+    const status = evalBranch(ib);
+    if (status === "impossible") continue;
+    if (status === "reject" || status === false) return { nextP: -1, impossible: false };
+    satisfiableCount++;
+  }
+  if (satisfiableCount === 0) return { nextP: -1, impossible: true };
+  return { nextP: end, impossible: false };
 }
 
 function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
@@ -3163,36 +3992,39 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
   if (/^@(?:media|supports|layer|container|document|scope)\b/i.test(clean)) return false;
   const lightAttrReStr = "\\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\\s*=\\s*[\"']?(?:light|default)[\"']?(?:\\s+[is])?\\s*\\]";
   const rootBases = parentIsRoot
-    ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![a-zA-Z0-9_-]))`
-    : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![a-zA-Z0-9_-]))`;
+    ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`
+    : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`;
   const baseRe = new RegExp(`^(?:${rootBases})`, "i");
-  const isSingleRootBranch = (branch) => {
+  const rejectLightNotInner = (inner) => NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner));
+  const evalSingleRootBranch = (branch, depth = 0, outerHasRoot = false, outerTargets = null) => {
+    if (depth > 32) return { ok: false, hasRoot: false, targets: new Set() };
     const t = branch.trim();
-    if (!t || isNonDefaultThemeSelectorHeader(t)) return false;
+    if (!t) return { ok: false, hasRoot: false, targets: new Set() };
+    if (depth === 0 && isNonDefaultThemeSelectorHeader(t)) return { ok: false, hasRoot: false, targets: new Set() };
     let p = 0;
+    let hasRoot = outerHasRoot;
+    const targets = new Set(outerTargets || []);
+    const deferredNotInners = [];
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
-      let d = 1;
-      let q = null;
-      let k = open + 1;
-      while (k < t.length && d > 0) {
-        const c = t[k];
-        if (q) {
-          if (c === "\\" && k + 1 < t.length) k++;
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === "(") d++;
-        else if (c === ")") d--;
-        k++;
-      }
-      if (d !== 0) return false;
-      const inner = splitTopLevelCommas(t.slice(open + 1, k - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0 || !inner.every(isSingleRootBranch)) return false;
-      p = k;
+      const end = findBalancedSelectorParenEnd(t, open);
+      if (end === -1) return { ok: false, hasRoot: false, targets };
+      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+      if (inner.length === 0) return { ok: false, hasRoot: false, targets };
+      const grp = evalLeadingGroupBranches(inner, depth, outerHasRoot, outerTargets, rejectLightNotInner, (b) =>
+        evalSingleRootBranch(b, depth + 1, outerHasRoot, outerTargets)
+      );
+      if (!grp.ok) return { ok: false, hasRoot: false, targets, ...(grp.impossible ? { impossible: true } : {}) };
+      if (grp.allInnerRoot) hasRoot = true;
+      if (grp.innerTargets) for (const k of grp.innerTargets) targets.add(k);
+      p = end;
     } else {
       const baseM = baseRe.exec(t);
-      if (!baseM) return false;
+      if (!baseM) return { ok: false, hasRoot: false, targets };
+      if (/^(?::root|:host|html|body)$/i.test(baseM[0])) hasRoot = true;
+      const bKind = baseTargetKind(baseM[0]);
+      if (bKind) targets.add(bKind);
       p = baseM[0].length;
     }
     while (p < t.length) {
@@ -3202,13 +4034,16 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
         p += attrM[0].length;
         continue;
       }
-      const clsM = /^\.(?:light|uxs-light)(?![a-zA-Z0-9_-])/i.exec(rest);
+      const clsM = /^\.(?:light|uxs-light)(?![\\a-zA-Z0-9_-])/i.exec(rest);
       if (clsM) {
         p += clsM[0].length;
         continue;
       }
       const rootPseudoM = /^:(?:root|host)(?![a-zA-Z0-9_-])/i.exec(rest);
       if (rootPseudoM) {
+        hasRoot = true;
+        const rKind = baseTargetKind(rootPseudoM[0]);
+        if (rKind) targets.add(rKind);
         p += rootPseudoM[0].length;
         continue;
       }
@@ -3217,77 +4052,107 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
         continue;
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
-        const isNotPseudo = /^:not\(/i.test(rest);
-        const open = p + rest.indexOf("(");
-        let d = 1;
-        let q = null;
-        let k = open + 1;
-        while (k < t.length && d > 0) {
-          const c = t[k];
-          if (q) {
-            if (c === "\\" && k + 1 < t.length) k++;
-            else if (c === q) q = null;
-          } else if (c === '"' || c === "'") q = c;
-          else if (c === "(") d++;
-          else if (c === ")") d--;
-          k++;
-        }
-        if (d !== 0) return false;
-        const inner = t.slice(open + 1, k - 1);
-        if (isNotPseudo) {
-          if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(inner)) {
-            return false;
+        let groupAllHaveRoot = true;
+        let groupTargets = null;
+        const { nextP, impossible } = isValidRootTrailingPseudo(
+          t,
+          p,
+          rest,
+          rejectLightNotInner,
+          (ib) => {
+            const res = evalSingleRootBranch(ib, depth + 1, hasRoot, targets);
+            if (!res.ok) return res.impossible ? "impossible" : "reject";
+            if (!res.hasRoot) groupAllHaveRoot = false;
+            groupTargets =
+              groupTargets === null
+                ? new Set(res.targets)
+                : new Set([...groupTargets].filter((k) => res.targets.has(k)));
+            return "ok";
+          },
+          (inner) => containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner),
+          (notInner) => {
+            deferredNotInners.push(notInner);
+          },
+          (notInner) => {
+            const status = evalLocalNotBranch(notInner, rejectLightNotInner, hasRoot, targets);
+            if (status === "ok") {
+              if (!hasRoot) groupAllHaveRoot = false;
+              groupTargets =
+                groupTargets === null
+                  ? new Set(targets)
+                  : new Set([...groupTargets].filter((k) => targets.has(k)));
+            }
+            return status;
           }
-        } else if (containsNegatedLightPseudo(inner)) {
-          return false;
+        );
+        if (nextP === -1) return { ok: false, hasRoot: false, targets, ...(impossible ? { impossible: true } : {}) };
+        if (/^:(?:where|is)\(/i.test(rest)) {
+          if (groupAllHaveRoot) hasRoot = true;
+          if (groupTargets) for (const k of groupTargets) targets.add(k);
         }
-        p = k;
+        p = nextP;
         continue;
       }
-      return false;
+      return { ok: false, hasRoot: false, targets };
     }
-    return true;
+    if (!hasRoot && deferredNotInners.some(negatesRootElement)) {
+      return { ok: false, hasRoot: false, targets };
+    }
+    if (targets.size > 0 && deferredNotInners.some((ni) => hasSameTargetNegationContradiction(ni, targets))) {
+      return { ok: false, hasRoot: false, targets, impossible: true };
+    }
+    return { ok: true, hasRoot, targets };
   };
-  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean);
-  return branches.length > 0 && branches.some(isSingleRootBranch) && branches.every((b) => isSingleRootBranch(b) || isNonDefaultThemeSelectorHeader(b));
+  const isSingleRootBranch = (branch) => evalSingleRootBranch(branch, 0, false).ok;
+  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+  return (
+    branches.length > 0 &&
+    branches.some((b) => isSingleRootBranch(b)) &&
+    branches.every((b) => isSingleRootBranch(b) || isNonDefaultThemeSelectorHeader(b))
+  );
 }
 
 function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
   const clean = String(hdr || "").trim();
   if (!clean || !isDarkSelectorHeader(clean)) return false;
   const darkAttrReStr = "\\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\\s*=\\s*[\"']?dark[\"']?(?:\\s+[is])?\\s*\\]";
-  const darkBaseTokens = `${darkAttrReStr}|\\.(?:dark|uxs-dark)(?![a-zA-Z0-9_-])`;
+  const darkBaseTokens = `${darkAttrReStr}|\\.(?:dark|uxs-dark)(?![\\\\a-zA-Z0-9_-])`;
   const rootDarkBases = parentIsRoot
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${darkBaseTokens})`
     : `:root|:host|html|body|(?:${darkBaseTokens})`;
   const baseRe = new RegExp(`^(?:${rootDarkBases})`, "i");
-  const isSingleDarkRoot = (branch) => {
+  const rejectDarkNotInner = (inner) => DARK_SELECTOR_RE.test(maskSelectorQuotedStrings(inner));
+  const evalSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false, outerHasRoot = false, outerTargets = null) => {
+    if (depth > 32) return { ok: false, hasRoot: false, targets: new Set() };
     const t = branch.trim();
-    if (!t || !isDarkSelectorHeader(t)) return false;
+    if (!t) return { ok: false, hasRoot: false, targets: new Set() };
+    const isDarkVerified = outerDarkVerified || (depth === 0 && isDarkSelectorHeader(t));
+    if (!outerDarkVerified && depth === 0 && !isDarkVerified) return { ok: false, hasRoot: false, targets: new Set() };
     let p = 0;
+    let hasRoot = outerHasRoot;
+    const targets = new Set(outerTargets || []);
+    const deferredNotInners = [];
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
-      let d = 1;
-      let q = null;
-      let k = open + 1;
-      while (k < t.length && d > 0) {
-        const c = t[k];
-        if (q) {
-          if (c === "\\" && k + 1 < t.length) k++;
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === "(") d++;
-        else if (c === ")") d--;
-        k++;
-      }
-      if (d !== 0) return false;
-      const inner = splitTopLevelCommas(t.slice(open + 1, k - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0 || !inner.every(isSingleDarkRoot)) return false;
-      p = k;
-    } else if (!(containsNegatedLightPseudo(t) && /^:(?:not|where|is)\(/i.test(t))) {
+      const end = findBalancedSelectorParenEnd(t, open);
+      if (end === -1) return { ok: false, hasRoot: false, targets };
+      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+      if (inner.length === 0) return { ok: false, hasRoot: false, targets };
+      const allowRootBaseInner = outerDarkVerified || (end < t.length && isDarkVerified);
+      const grp = evalLeadingGroupBranches(inner, depth, outerHasRoot, outerTargets, rejectDarkNotInner, (b) =>
+        evalSingleDarkRoot(b, depth + 1, allowRootBaseInner, outerHasRoot, outerTargets)
+      );
+      if (!grp.ok) return { ok: false, hasRoot: false, targets, ...(grp.impossible ? { impossible: true } : {}) };
+      if (grp.allInnerRoot) hasRoot = true;
+      if (grp.innerTargets) for (const k of grp.innerTargets) targets.add(k);
+      p = end;
+    } else {
       const bm = baseRe.exec(t);
-      if (!bm) return false;
+      if (!bm) return { ok: false, hasRoot: false, targets };
+      if (/^(?::root|:host|html|body)$/i.test(bm[0])) hasRoot = true;
+      const bKind = baseTargetKind(bm[0]);
+      if (bKind) targets.add(bKind);
       p = bm[0].length;
     }
     while (p < t.length) {
@@ -3297,13 +4162,16 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
         p += attrM[0].length;
         continue;
       }
-      const clsM = /^\.(?:dark|uxs-dark)(?![a-zA-Z0-9_-])/i.exec(rest);
+      const clsM = /^\.(?:dark|uxs-dark)(?![\\a-zA-Z0-9_-])/i.exec(rest);
       if (clsM) {
         p += clsM[0].length;
         continue;
       }
       const rootPseudoM = /^:(?:root|host)(?![a-zA-Z0-9_-])/i.exec(rest);
       if (rootPseudoM) {
+        hasRoot = true;
+        const rKind = baseTargetKind(rootPseudoM[0]);
+        if (rKind) targets.add(rKind);
         p += rootPseudoM[0].length;
         continue;
       }
@@ -3312,30 +4180,59 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
         continue;
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
-        const open = p + rest.indexOf("(");
-        let d = 1;
-        let q = null;
-        let k = open + 1;
-        while (k < t.length && d > 0) {
-          const c = t[k];
-          if (q) {
-            if (c === "\\" && k + 1 < t.length) k++;
-            else if (c === q) q = null;
-          } else if (c === '"' || c === "'") q = c;
-          else if (c === "(") d++;
-          else if (c === ")") d--;
-          k++;
+        let groupAllHaveRoot = true;
+        let groupTargets = null;
+        const { nextP, impossible } = isValidRootTrailingPseudo(
+          t,
+          p,
+          rest,
+          rejectDarkNotInner,
+          (ib) => {
+            const res = evalSingleDarkRoot(ib, depth + 1, true, hasRoot, targets);
+            if (!res.ok) return res.impossible ? "impossible" : "reject";
+            if (!res.hasRoot) groupAllHaveRoot = false;
+            groupTargets =
+              groupTargets === null
+                ? new Set(res.targets)
+                : new Set([...groupTargets].filter((k) => res.targets.has(k)));
+            return "ok";
+          },
+          null,
+          (notInner) => {
+            deferredNotInners.push(notInner);
+          },
+          (notInner) => {
+            const status = evalLocalNotBranch(notInner, rejectDarkNotInner, hasRoot, targets);
+            if (status === "ok") {
+              if (!hasRoot) groupAllHaveRoot = false;
+              groupTargets =
+                groupTargets === null
+                  ? new Set(targets)
+                  : new Set([...groupTargets].filter((k) => targets.has(k)));
+            }
+            return status;
+          }
+        );
+        if (nextP === -1) return { ok: false, hasRoot: false, targets, ...(impossible ? { impossible: true } : {}) };
+        if (/^:(?:where|is)\(/i.test(rest)) {
+          if (groupAllHaveRoot) hasRoot = true;
+          if (groupTargets) for (const k of groupTargets) targets.add(k);
         }
-        if (d !== 0) return false;
-        p = k;
+        p = nextP;
         continue;
       }
-      return false;
+      return { ok: false, hasRoot: false, targets };
     }
-    return true;
+    if (!hasRoot && deferredNotInners.some(negatesRootElement)) {
+      return { ok: false, hasRoot: false, targets };
+    }
+    if (targets.size > 0 && deferredNotInners.some((ni) => hasSameTargetNegationContradiction(ni, targets))) {
+      return { ok: false, hasRoot: false, targets, impossible: true };
+    }
+    return { ok: true, hasRoot, targets };
   };
-  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean);
-  return branches.length > 0 && branches.every(isSingleDarkRoot);
+  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+  return branches.length > 0 && branches.every((b) => evalSingleDarkRoot(b, 0, false, false).ok);
 }
 
 function extractSplitCssText(cssText) {
@@ -3433,11 +4330,14 @@ function extractSplitCssText(cssText) {
       const isLightMedia =
         /(?:@media[^{]*prefers-color-scheme\s*:\s*light)/i.test(hdr) &&
         !/\bnot\s*(?:\(|(?:all|screen|print)\s+and\s+\()\s*prefers-color-scheme\s*:\s*light\b/i.test(hdr);
-      const isDarkSel = isDarkSelectorHeader(hdr);
-      const isExplicitLightSel = isExplicitLightSelectorHeader(hdr);
-      const isNonDefaultAlt = isNonDefaultThemeSelectorHeader(hdr) && !isDarkSel;
+      const isEmptySel = isEmptySelectorHeader(hdr);
+      const isDarkSel = !isEmptySel && isDarkSelectorHeader(hdr);
+      const isExplicitLightSel = !isEmptySel && isExplicitLightSelectorHeader(hdr);
+      const isNonDefaultAlt = !isEmptySel && isNonDefaultThemeSelectorHeader(hdr) && !isDarkSel;
       if (skipDepth === null) {
-        if (darkDepth === null && (isDarkMedia || isDarkSel)) {
+        if (isEmptySel) {
+          skipDepth = depth;
+        } else if (darkDepth === null && (isDarkMedia || isDarkSel)) {
           darkDepth = depth;
         } else if (isNonDefaultAlt || (darkDepth !== null && (isLightMedia || isExplicitLightSel))) {
           skipDepth = depth;
@@ -3445,9 +4345,9 @@ function extractSplitCssText(cssText) {
       }
       const parentIsRoot = scopeStack.some((k) => k === "root") && !scopeStack.includes("scoped");
       let nextKind = "scoped";
-      if (isRootTokenSelectorHeader(hdr, parentIsRoot)) nextKind = "root";
+      if (!isEmptySel && isRootTokenSelectorHeader(hdr, parentIsRoot)) nextKind = "root";
       else if (/^@(?:media|supports|layer|container|document|scope)\b/i.test(hdr)) nextKind = "container";
-      else if (darkDepth !== null && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
+      else if (!isEmptySel && darkDepth !== null && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
       scopeStack.push(nextKind);
       if (skipDepth === null) targetBuf().push(" { ");
     } else if (ch === "}") {
@@ -3676,6 +4576,84 @@ function canonFsPath(p) {
   }
 }
 
+function findSymlinkRoot(dirPath) {
+  let cur = resolve(dirPath);
+  let root = null;
+  while (true) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    try {
+      if (dirname(parent) !== parent && lstatSync(cur).isSymbolicLink()) root = parent;
+    } catch {}
+    cur = parent;
+  }
+  return root;
+}
+
+function assertContainedTargetPath(absPath, label, { allowFileSymlink = false, allowDir = true, allowFile = true, extraAllowedRoots = [] } = {}) {
+  const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
+  let lst;
+  try {
+    lst = lstatSync(absPath);
+  } catch {
+    throw new Error(`${capLabel} target not found: ${absPath}`);
+  }
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch {
+    if (lst.isSymbolicLink()) throw new Error(`Refusing symlink ${label} target: ${absPath}`);
+    throw new Error(`${capLabel} target not found: ${absPath}`);
+  }
+  if (st.isDirectory() && !allowDir) throw new Error(`${capLabel} directory not found: ${absPath}`);
+  if (st.isFile() && !allowFile) throw new Error(`${capLabel} target is not a directory: ${absPath}`);
+  if (!st.isDirectory() && !st.isFile()) throw new Error(`${capLabel} target is not a file or directory: ${absPath}`);
+  if (lst.isSymbolicLink() && !st.isDirectory() && !allowFileSymlink) {
+    throw new Error(`Refusing symlink ${label} target: ${absPath}`);
+  }
+  const absDir = st.isDirectory() ? absPath : dirname(absPath);
+  const symRoot = findSymlinkRoot(absDir);
+  if (lst.isSymbolicLink() || symRoot) {
+    const baseRoot = findGitRoot(symRoot || absDir) || (symRoot || absDir);
+    const candidates = [baseRoot, ...extraAllowedRoots.filter(Boolean)];
+    let realAbs = null;
+    try {
+      realAbs = (realpathSync.native || realpathSync)(absPath);
+    } catch {
+      realAbs = null;
+    }
+    const contained =
+      Boolean(realAbs) &&
+      candidates.some((base) => {
+        try {
+          const realBase = (realpathSync.native || realpathSync)(base);
+          return isWithinRoot(realAbs, realBase);
+        } catch {
+          return false;
+        }
+      });
+    if (!contained) {
+      throw new Error(`Refusing symlink ${label} target: ${absPath}`);
+    }
+  }
+  return { lst, st };
+}
+
+function resolveTokensProjectRoot(tokensArg, targetAbs) {
+  if (!tokensArg) return null;
+  try {
+    const tokensAbs = resolve(tokensArg);
+    const tokensDir = existsSync(tokensAbs) && statSync(tokensAbs).isDirectory() ? tokensAbs : dirname(tokensAbs);
+    const tokensSymRoot = findSymlinkRoot(tokensDir);
+    const tokensRoot = tokensSymRoot ? findGitRoot(tokensSymRoot) || tokensSymRoot : findGitRoot(tokensDir) || tokensDir;
+    const relTok = relative(tokensRoot, targetAbs);
+    if (relTok !== ".." && !relTok.startsWith(`..${sep}`) && !isAbsolute(relTok)) {
+      return tokensRoot;
+    }
+  } catch {}
+  return null;
+}
+
 export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options = {}) {
   const abs = resolve(tokensArg);
   if (!existsSync(abs)) throw new Error(`Tokens target not found: ${abs}`);
@@ -3685,31 +4663,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   const aliases = new Map();
   const fallbacks = new Map();
   const composites = new Map();
-  let lst;
-  try {
-    lst = lstatSync(abs);
-  } catch {
-    throw new Error(`Tokens target not found: ${abs}`);
-  }
-  let st;
-  try {
-    st = statSync(abs);
-  } catch {
-    if (lst.isSymbolicLink()) throw new Error(`Refusing symlink tokens target: ${abs}`);
-    throw new Error(`Tokens target not found: ${abs}`);
-  }
-  if (lst.isSymbolicLink()) {
-    const allowedRoot = findGitRoot(dirname(abs)) || dirname(abs);
-    let realAbs = null;
-    try {
-      realAbs = realpathSync(abs);
-    } catch {
-      realAbs = null;
-    }
-    if (!st.isDirectory() || !realAbs || !isWithinRoot(realAbs, realpathSync(allowedRoot))) {
-      throw new Error(`Refusing symlink tokens target: ${abs}`);
-    }
-  }
+  const { st } = assertContainedTargetPath(abs, "tokens", { allowFileSymlink: false });
 
   const rawJsonEntries = [];
   const seenJsonFiles = new Set();
@@ -3946,7 +4900,8 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           ) {
             try {
               if (statSync(full).size > 10_000_000) continue;
-              const rawTokJson = readFileSync(full, "utf8");
+              const rawTokJson = readDecodedText(full);
+              if (rawTokJson === null) continue;
               const ev = hasDesignTokenEvidence(rawTokJson);
               if (!(isSoftAuth ? ev.dtcg : ev.valid)) continue;
               const parsed = JSON.parse(rawTokJson);
@@ -3955,7 +4910,10 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
             } catch {}
           } else if (!jsonOnly && (low.endsWith(".css") || low.endsWith(".scss"))) {
             try {
-              if (statSync(full).size <= 10_000_000) cssTexts.push(readFileSync(full, "utf8"));
+              if (statSync(full).size <= 10_000_000) {
+                const cssTxt = readDecodedText(full);
+                if (cssTxt !== null) cssTexts.push(cssTxt);
+              }
             } catch {}
           }
         }
@@ -3968,12 +4926,22 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     scanDir(abs);
     if (rawJsonEntries.length === 0 && options?.fallbackTokenRoot) {
       const fbRoot = resolve(options.fallbackTokenRoot);
-      if (fbRoot !== abs && existsSync(fbRoot) && statSync(fbRoot).isDirectory()) {
-        scanDir(fbRoot, { jsonOnly: true });
-        if (rawJsonEntries.length === 0 && cssTexts.length === 0) {
-          for (const sub of ["tokens", "design-tokens"]) {
-            const subDir = join(fbRoot, sub);
-            if (existsSync(subDir) && statSync(subDir).isDirectory()) scanDir(subDir);
+      if (fbRoot !== abs) {
+        let fbOk = false;
+        try {
+          assertContainedTargetPath(fbRoot, "fallback tokens", { allowFile: false, extraAllowedRoots: [abs] });
+          fbOk = true;
+        } catch {}
+        if (fbOk) {
+          scanDir(fbRoot, { jsonOnly: true });
+          if (rawJsonEntries.length === 0 && cssTexts.length === 0) {
+            for (const sub of ["tokens", "design-tokens"]) {
+              const subDir = join(fbRoot, sub);
+              try {
+                assertContainedTargetPath(subDir, "fallback tokens", { allowFile: false, extraAllowedRoots: [fbRoot] });
+                scanDir(subDir);
+              } catch {}
+            }
           }
         }
       }
@@ -3981,7 +4949,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   } else if (abs.toLowerCase().endsWith(".json")) {
     const absSt = statSync(abs);
     if (absSt.size > 10_000_000) throw new Error(`Tokens JSON exceeds 10 MB limit (${absSt.size} bytes): ${abs}`);
-    const json = JSON.parse(readFileSync(abs, "utf8"));
+    const rawJsonTxt = readDecodedText(abs);
+    if (rawJsonTxt === null) throw new Error(`Invalid or binary tokens JSON '${abs}': unreadable encoding.`);
+    const json = parseJsonText(rawJsonTxt);
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new Error(`Invalid tokens JSON '${abs}': must be a JSON object.`);
     }
@@ -4035,15 +5005,21 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
         if (tLow.endsWith(".json")) {
           try {
             if (targetStat.size <= 10_000_000) {
-              const parsedTarget = JSON.parse(readFileSync(resolvedTarget, "utf8"));
-              if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
-                queueTokenJson(parsedTarget, basename(resolvedTarget), resolvedTarget);
+              const targetTxt = readDecodedText(resolvedTarget);
+              if (targetTxt !== null) {
+                const parsedTarget = parseJsonText(targetTxt);
+                if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
+                  queueTokenJson(parsedTarget, basename(resolvedTarget), resolvedTarget);
+                }
               }
             }
           } catch {}
         } else if (tLow.endsWith(".css") || tLow.endsWith(".scss")) {
           try {
-            if (targetStat.size <= 10_000_000) cssTexts.push(readFileSync(resolvedTarget, "utf8"));
+            if (targetStat.size <= 10_000_000) {
+              const cssTxt = readDecodedText(resolvedTarget);
+              if (cssTxt !== null) cssTexts.push(cssTxt);
+            }
           } catch {}
         }
       }
@@ -4074,7 +5050,8 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           const pSt = statSync(p);
           if (pSt.isFile() && pSt.size <= 10_000_000 && !canonExcludes.has(canonFsPath(p))) {
             try {
-              queueTokenJson(JSON.parse(readFileSync(p, "utf8")), df.file, p);
+              const dfTxt = readDecodedText(p);
+              if (dfTxt !== null) queueTokenJson(parseJsonText(dfTxt), df.file, p);
             } catch {}
           }
         }
@@ -4084,7 +5061,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     }
   } else if (!canonExcludes.has(canonFsPath(abs))) {
     if (st.size > 10_000_000) throw new Error(`CSS/SCSS file exceeds 10 MB limit (${st.size} bytes): ${abs}`);
-    cssTexts.push(readFileSync(abs, "utf8"));
+    const cssTxt = readDecodedText(abs);
+    if (cssTxt === null) throw new Error(`Invalid or binary CSS/SCSS file: ${abs}`);
+    cssTexts.push(cssTxt);
   }
 
   // Pass 1: collect mode-local paths before cross-file $extends so mode-local refs stay bound to source mode
@@ -4504,10 +5483,15 @@ function isWithinRoot(candReal, baseReal) {
   return normC === normB || normC.startsWith(baseWithSep);
 }
 
-export function scanCodeConnect(codeConnectDir) {
+export function scanCodeConnect(codeConnectDir, options = {}) {
   if (!codeConnectDir) return null;
   const abs = resolve(codeConnectDir);
-  if (!existsSync(abs)) throw new Error(`Code Connect directory not found: ${abs}`);
+  let existsTarget = false;
+  try {
+    lstatSync(abs);
+    existsTarget = true;
+  } catch {}
+  if (!existsTarget) throw new Error(`Code Connect directory not found: ${abs}`);
   const skip = new Set([
     ".git",
     "node_modules",
@@ -4532,10 +5516,15 @@ export function scanCodeConnect(codeConnectDir) {
   const mappedComponents = new Set();
   let batchEntriesCount = 0;
 
-  let rootSt;
+  const extraAllowedRoots = [];
+  const tokRoot = resolveTokensProjectRoot(options?.tokensArg, abs);
+  if (tokRoot) extraAllowedRoots.push(tokRoot);
+  const { st: rootSt } = assertContainedTargetPath(abs, "Code Connect", {
+    allowFileSymlink: false,
+    extraAllowedRoots,
+  });
   let rootReal;
   try {
-    rootSt = statSync(abs);
     rootReal = realpathSync(abs);
   } catch {
     return {
@@ -4554,7 +5543,8 @@ export function scanCodeConnect(codeConnectDir) {
     let txt;
     try {
       if (statSync(full).size > 5_000_000) return;
-      txt = readFileSync(full, "utf8");
+      txt = readDecodedText(full);
+      if (txt === null) return;
     } catch {
       return;
     }
@@ -4754,8 +5744,8 @@ export function scanCodeConnect(codeConnectDir) {
       }
     }
 
-    if (/\.figma\.batch\.(ts|tsx|js|jsx)$/i.test(full)) {
-      const jsonPath = full.replace(/\.(ts|tsx|js|jsx)$/i, ".json");
+    if (/\.figma\.batch\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(full)) {
+      const jsonPath = full.replace(/\.(ts|tsx|js|jsx|mjs|cjs)$/i, ".json");
       let jsonLst = null;
       try {
         jsonLst = lstatSync(jsonPath);
@@ -4771,13 +5761,16 @@ export function scanCodeConnect(codeConnectDir) {
         }
         if (realBatchJson && isWithinRoot(realBatchJson, rootBoundary)) {
           try {
-            const batchData = JSON.parse(readFileSync(realBatchJson, "utf8"));
-            const items = Array.isArray(batchData) ? batchData : Array.isArray(batchData?.components) ? batchData.components : [];
-            for (const item of items) {
-              const name = typeof item === "string" ? item : item?.component || item?.name || item?.id;
-              if (typeof name === "string" && name.trim()) {
-                found.add(name.trim());
-                batchEntriesCount++;
+            const batchTxt = readDecodedText(realBatchJson);
+            if (batchTxt !== null) {
+              const batchData = parseJsonText(batchTxt);
+              const items = Array.isArray(batchData) ? batchData : Array.isArray(batchData?.components) ? batchData.components : [];
+              for (const item of items) {
+                const name = typeof item === "string" ? item : item?.component || item?.name || item?.id;
+                if (typeof name === "string" && name.trim()) {
+                  found.add(name.trim());
+                  batchEntriesCount++;
+                }
               }
             }
           } catch {}
@@ -5119,19 +6112,6 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
     if (!existsSync(abs)) throw new Error(`DESIGN.md target not found: ${abs}`);
     const st = statSync(abs);
     let resolvedFile = abs;
-    const findSymlinkRoot = (dirPath) => {
-      let cur = resolve(dirPath);
-      let root = null;
-      while (true) {
-        const parent = dirname(cur);
-        if (parent === cur) break;
-        try {
-          if (dirname(parent) !== parent && lstatSync(cur).isSymbolicLink()) root = parent;
-        } catch {}
-        cur = parent;
-      }
-      return root;
-    };
     const absDir = st.isDirectory() ? abs : dirname(abs);
     const symRoot = findSymlinkRoot(absDir);
     let symDirRoot = symRoot ? findGitRoot(symRoot) || symRoot : findGitRoot(absDir) || absDir;
@@ -5146,8 +6126,16 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
       }
     }
     if (st.isDirectory()) {
-      const candidate = join(abs, "DESIGN.md");
-      if (!existsSync(candidate) || !statSync(candidate).isFile()) {
+      const candidate = ["DESIGN.md", "design.md"]
+        .map((name) => join(abs, name))
+        .find((p) => {
+          try {
+            return existsSync(p) && statSync(p).isFile();
+          } catch {
+            return false;
+          }
+        });
+      if (!candidate) {
         throw new Error(`No DESIGN.md found in directory: ${abs}`);
       }
       resolvedFile = candidate;
@@ -5175,27 +6163,59 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
   }
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   for (const dirRoot of rootsToCheck) {
-    const cand = join(dirRoot, "DESIGN.md");
-    if (!existsSync(cand)) continue;
-    try {
-      const rootReal = (realpathSync.native || realpathSync)(dirRoot);
-      const candReal = (realpathSync.native || realpathSync)(cand);
-      const rel = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candReal.toLowerCase() : candReal);
-      if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && statSync(cand).isFile()) {
-        return cand;
-      }
-    } catch {}
+    for (const name of ["DESIGN.md", "design.md"]) {
+      const cand = join(dirRoot, name);
+      if (!existsSync(cand)) continue;
+      try {
+        const rootReal = (realpathSync.native || realpathSync)(dirRoot);
+        const candReal = (realpathSync.native || realpathSync)(cand);
+        const rel = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candReal.toLowerCase() : candReal);
+        if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && statSync(cand).isFile()) {
+          return cand;
+        }
+      } catch {}
+    }
   }
   return null;
 }
 
+const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
+
 function flattenDesignMdSection(obj, prefix = "", out = []) {
-  if (!obj || typeof obj !== "object") return out;
-  if (Array.isArray(obj)) return out;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
   for (const [k, v] of Object.entries(obj)) {
-    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+    if (DANGEROUS_OBJ_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
     const nextPath = prefix ? `${prefix}.${k}` : k;
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      if (isW3cStructuredValueObj(v)) {
+        out.push({ rawKey: nextPath, value: v });
+        continue;
+      }
+      if (hasOwn(v, "$value") || hasOwn(v, "value")) {
+        const unwrapped = hasOwn(v, "$value") ? v.$value : v.value;
+        if (unwrapped !== null && typeof unwrapped === "object" && !Array.isArray(unwrapped)) {
+          if (isW3cStructuredValueObj(unwrapped)) {
+            out.push({ rawKey: nextPath, value: unwrapped });
+          } else {
+            flattenDesignMdSection(unwrapped, nextPath, out);
+          }
+        } else if (unwrapped !== undefined && unwrapped !== null && String(unwrapped).trim() !== "") {
+          out.push({ rawKey: nextPath, value: String(unwrapped) });
+        }
+        for (const [sk, sv] of Object.entries(v)) {
+          if (
+            DANGEROUS_OBJ_KEYS.has(sk) ||
+            COLOR_META_KEY_RE.test(sk) ||
+            sk === "$value" ||
+            sk === "value" ||
+            sk.startsWith("$")
+          ) {
+            continue;
+          }
+          flattenDesignMdSection({ [sk]: sv }, nextPath, out);
+        }
+        continue;
+      }
       flattenDesignMdSection(v, nextPath, out);
     } else if (v !== undefined && v !== null && String(v).trim() !== "") {
       out.push({ rawKey: nextPath, value: String(v) });
@@ -5342,6 +6362,22 @@ function computeDesignMdDrift({
   const matchedShippedKeys = new Set();
   const missingInCode = [];
   const valueMismatches = [];
+  const seenMissingCanons = new Set();
+  const toMissingCanon = (rawKey, pref) => {
+    const ck = canonKey(normalizeKey(rawKey));
+    if (!ck) return "";
+    const { mode, rest } = splitLeadingModeKey(ck);
+    let bare = ck;
+    if (pref && ck.startsWith(`${pref}.`)) bare = ck.slice(pref.length + 1);
+    else if (pref && mode && rest.startsWith(`${pref}.`)) bare = `${mode}.${rest.slice(pref.length + 1)}`;
+    return bare.replace(/^light\./, "");
+  };
+  const seedMatchedCanon = (hitKey, pref) => {
+    const c1 = toMissingCanon(hitKey, pref);
+    if (c1) seenMissingCanons.add(c1);
+    const c2 = toMissingCanon(hitKey, null);
+    if (c2) seenMissingCanons.add(c2);
+  };
   let matchedCount = 0;
 
   for (const dm of dmEntries) {
@@ -5356,9 +6392,18 @@ function computeDesignMdDrift({
     const shipHit = findHit(shippedLookup);
     const figHit = findHit(figmaLookup);
 
-    if (defHit) matchedDefinedKeys.add(defHit.key);
-    if (shipHit) matchedShippedKeys.add(shipHit.key);
-    if (figHit) matchedFigmaKeys.add(figHit.key);
+    if (defHit) {
+      matchedDefinedKeys.add(defHit.key);
+      seedMatchedCanon(defHit.key, definedPrefix);
+    }
+    if (shipHit) {
+      matchedShippedKeys.add(shipHit.key);
+      seedMatchedCanon(shipHit.key, shippedPrefix || definedPrefix);
+    }
+    if (figHit) {
+      matchedFigmaKeys.add(figHit.key);
+      seedMatchedCanon(figHit.key, figmaPrefix);
+    }
 
     if (!defHit && !shipHit) {
       missingInCode.push({
@@ -5397,17 +6442,12 @@ function computeDesignMdDrift({
   }
 
   const missingInDesignMd = [];
-  const seenMissingCanons = new Set();
   const recordMissingFromDm = (rawKey, val, source, pref) => {
     const ck = canonKey(normalizeKey(rawKey));
     if (!ck || /(?:^|\.)(?:primitives?|palettes?)(?:\.|$)/i.test(ck)) return;
     if (!isComparableColorRadiusSpacingKey(ck, val)) return;
-    const { mode, rest } = splitLeadingModeKey(ck);
-    let bare = ck;
-    if (pref && ck.startsWith(`${pref}.`)) bare = ck.slice(pref.length + 1);
-    else if (pref && mode && rest.startsWith(`${pref}.`)) bare = `${mode}.${rest.slice(pref.length + 1)}`;
-    const dedup = bare.replace(/^light\./, "");
-    if (seenMissingCanons.has(dedup)) return;
+    const dedup = toMissingCanon(ck, pref);
+    if (!dedup || seenMissingCanons.has(dedup)) return;
     seenMissingCanons.add(dedup);
     missingInDesignMd.push({ key: ck, value: val, source });
   };
@@ -5455,7 +6495,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   const absFigma = resolve(figmaPath);
   const figma = loadFigmaVariables(absFigma);
   const defined = loadDefinedTokens(tokensArg, new Set([canonFsPath(absFigma)]), { fallbackTokenRoot });
-  const codeConnect = scanCodeConnect(codeConnectDir);
+  const codeConnect = scanCodeConnect(codeConnectDir, { tokensArg });
 
   let shippedSummary = null;
   const shippedVarsRaw = new Map();
@@ -5508,31 +6548,37 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     : null;
   const noModeDtcg = dtcgOnlyDefined ? stripLeadingModeMap(dtcgOnlyDefined) : null;
   const noModeCss = cssOnlyDefined ? stripLeadingModeMap(cssOnlyDefined) : null;
-  const mixedDefinedPrefix = hasDtcgMix
-    ? verifyPrefixOverlap(
-        detectDominantPrefix(cssOnlyDefined, figma.variables) ||
-          detectDominantPrefix(noModeCss, noModeFigma) ||
-          detectDominantPrefix(noModeCss, figma.variables) ||
-          detectDominantPrefix(cssOnlyDefined, dtcgOnlyDefined) ||
-          detectDominantPrefix(noModeCss, noModeDtcg),
-        cssOnlyDefined,
-        [figma.variables, noModeFigma, dtcgOnlyDefined, noModeDtcg]
-      ) ||
-      verifyPrefixOverlap(
-        detectDominantPrefix(dtcgOnlyDefined, figma.variables) ||
-          detectDominantPrefix(noModeDtcg, noModeFigma) ||
-          detectDominantPrefix(noModeDtcg, figma.variables),
-        dtcgOnlyDefined,
-        [figma.variables, noModeFigma, cssOnlyDefined, noModeCss]
-      )
-    : null;
+  const detectDefinedPrefixForOpts = (dpOpts) => {
+    const mixed = hasDtcgMix
+      ? verifyPrefixOverlap(
+          detectDominantPrefix(cssOnlyDefined, figma.variables, dpOpts) ||
+            detectDominantPrefix(noModeCss, noModeFigma, dpOpts) ||
+            detectDominantPrefix(noModeCss, figma.variables, dpOpts) ||
+            detectDominantPrefix(cssOnlyDefined, dtcgOnlyDefined, dpOpts) ||
+            detectDominantPrefix(noModeCss, noModeDtcg, dpOpts),
+          cssOnlyDefined,
+          [figma.variables, noModeFigma, dtcgOnlyDefined, noModeDtcg]
+        ) ||
+        verifyPrefixOverlap(
+          detectDominantPrefix(dtcgOnlyDefined, figma.variables, dpOpts) ||
+            detectDominantPrefix(noModeDtcg, noModeFigma, dpOpts) ||
+            detectDominantPrefix(noModeDtcg, figma.variables, dpOpts),
+          dtcgOnlyDefined,
+          [figma.variables, noModeFigma, cssOnlyDefined, noModeCss]
+        )
+      : null;
+    return (
+      verifyPrefixOverlap(detectDominantPrefix(defined, figma.variables, dpOpts), defined, [figma.variables, noModeFigma]) ||
+      verifyPrefixOverlap(detectDominantPrefix(defined, noModeFigma, dpOpts), defined, [figma.variables, noModeFigma]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeFigma, dpOpts), noModeDefined, [figma.variables, noModeFigma]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, figma.variables, dpOpts), noModeDefined, [figma.variables, noModeFigma]) ||
+      mixed
+    );
+  };
   let definedPrefix =
     explicitPrefix ||
-    verifyPrefixOverlap(detectDominantPrefix(defined, figma.variables), defined, [figma.variables, noModeFigma]) ||
-    verifyPrefixOverlap(detectDominantPrefix(defined, noModeFigma), defined, [figma.variables, noModeFigma]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeFigma), noModeDefined, [figma.variables, noModeFigma]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, figma.variables), noModeDefined, [figma.variables, noModeFigma]) ||
-    mixedDefinedPrefix;
+    detectDefinedPrefixForOpts(undefined) ||
+    detectDefinedPrefixForOpts({ allowWrapperPrefixes: true });
   if (!definedPrefix && !explicitPrefix) {
     for (const dpOpts of [undefined, { allowWrapperPrefixes: true }]) {
       const candDef =
@@ -5840,12 +6886,15 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       detectShippedPrefixForOpts({ allowWrapperPrefixes: true }) ||
       definedPrefix;
     detectedShippedPrefix = shippedPrefix || null;
+    const detectDefinedVsShippedForOpts = (dpOpts) =>
+      verifyPrefixOverlap(detectDominantPrefix(defined, shippedCanonMap, dpOpts), defined, [shippedCanonMap, noModeShipped]) ||
+      verifyPrefixOverlap(detectDominantPrefix(defined, noModeShipped, dpOpts), defined, [shippedCanonMap, noModeShipped]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedCanonMap, dpOpts), noModeDefined, [shippedCanonMap, noModeShipped]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShipped, dpOpts), noModeDefined, [shippedCanonMap, noModeShipped]);
     const definedVsShippedPrefix =
       definedPrefix ||
-      verifyPrefixOverlap(detectDominantPrefix(defined, shippedCanonMap), defined, [shippedCanonMap, noModeShipped]) ||
-      verifyPrefixOverlap(detectDominantPrefix(defined, noModeShipped), defined, [shippedCanonMap, noModeShipped]) ||
-      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedCanonMap), noModeDefined, [shippedCanonMap, noModeShipped]) ||
-      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShipped), noModeDefined, [shippedCanonMap, noModeShipped]);
+      detectDefinedVsShippedForOpts(undefined) ||
+      detectDefinedVsShippedForOpts({ allowWrapperPrefixes: true });
     const stripPrefAfterMode = (k, pref) => {
       if (!pref || !k) return null;
       const prefDot = `${pref}.`;
@@ -5883,7 +6932,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     const noLightDefinedMap = new Map([...defined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv]));
     const noLightDefinedPrefix =
       definedVsShippedPrefix ||
-      verifyPrefixOverlap(detectDominantPrefix(noLightDefinedMap, shippedCanonMap), noLightDefinedMap, [shippedCanonMap]);
+      verifyPrefixOverlap(detectDominantPrefix(noLightDefinedMap, shippedCanonMap), noLightDefinedMap, [shippedCanonMap]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noLightDefinedMap, shippedCanonMap, { allowWrapperPrefixes: true }), noLightDefinedMap, [shippedCanonMap]);
     const seenDefined = new Set();
     const shippedPairs = [...allResolvedPairs].sort(
       (a, b) => Number(isNonDefaultModeKey(a.figmaKey)) - Number(isNonDefaultModeKey(b.figmaKey))
@@ -6147,7 +7197,7 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     throw new Error("runtimePath is required for 2-vertex Defined <-> Shipped comparison.");
   }
   const defined = loadDefinedTokens(tokensArg, new Set(), { fallbackTokenRoot });
-  const codeConnect = scanCodeConnect(codeConnectDir);
+  const codeConnect = scanCodeConnect(codeConnectDir, { tokensArg });
   const rt = loadRuntimeReport(runtimePath);
   const { shippedVarsRaw, firstCheck } = buildShippedLookup(rt);
 
@@ -6201,33 +7251,39 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     if (mode && rest.startsWith(prefDot)) return `${mode}.${rest.slice(prefDot.length)}`;
     return null;
   };
+  const detectShippedDirectForOpts = (dpOpts) =>
+    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, defined, dpOpts), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDefined, dpOpts), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDefined, dpOpts), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDefined, dpOpts), noModeShippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    (dtcgOnlyDefined
+      ? verifyPrefixOverlap(detectDominantPrefix(shippedUnique, dtcgOnlyDefined, dpOpts), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
+        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDtcg, dpOpts), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
+        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDtcg, dpOpts), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDtcg, dpOpts), noModeShippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg])
+      : null);
   let shippedPrefix =
     explicitPrefix ||
-    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, defined), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
-    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDefined), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
-    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDefined), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDefined), noModeShippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    detectShippedDirectForOpts(undefined) ||
+    detectShippedDirectForOpts({ allowWrapperPrefixes: true });
+  const detectDefinedDirectForOpts = (dpOpts) =>
+    verifyPrefixOverlap(detectDominantPrefix(defined, shippedUnique, dpOpts), defined, [shippedUnique, noModeShippedUnique]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noLightDefined, shippedUnique, dpOpts), noLightDefined, [shippedUnique, noModeShippedUnique]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedUnique, dpOpts), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShippedUnique, dpOpts), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
     (dtcgOnlyDefined
-      ? verifyPrefixOverlap(detectDominantPrefix(shippedUnique, dtcgOnlyDefined), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
-        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDtcg), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
-        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDtcg), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDtcg), noModeShippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg])
+      ? verifyPrefixOverlap(detectDominantPrefix(dtcgOnlyDefined, shippedUnique, dpOpts), dtcgOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noLightDtcg, shippedUnique, dpOpts), noLightDtcg, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, shippedUnique, dpOpts), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, noModeShippedUnique, dpOpts), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(cssOnlyDefined, shippedUnique, dpOpts), cssOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noLightCss, shippedUnique, dpOpts), noLightCss, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeCss, shippedUnique, dpOpts), noModeCss, [shippedUnique, noModeShippedUnique])
       : null);
   let definedPrefix =
     explicitPrefix ||
-    verifyPrefixOverlap(detectDominantPrefix(defined, shippedUnique), defined, [shippedUnique, noModeShippedUnique]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noLightDefined, shippedUnique), noLightDefined, [shippedUnique, noModeShippedUnique]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedUnique), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShippedUnique), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
-    (dtcgOnlyDefined
-      ? verifyPrefixOverlap(detectDominantPrefix(dtcgOnlyDefined, shippedUnique), dtcgOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noLightDtcg, shippedUnique), noLightDtcg, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, shippedUnique), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, noModeShippedUnique), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(cssOnlyDefined, shippedUnique), cssOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noLightCss, shippedUnique), noLightCss, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeCss, shippedUnique), noModeCss, [shippedUnique, noModeShippedUnique])
-      : null);
+    detectDefinedDirectForOpts(undefined) ||
+    detectDefinedDirectForOpts({ allowWrapperPrefixes: true });
   if (!explicitPrefix && definedPrefix && !shippedPrefix) {
     const stripPrefMap = (m) => {
       const outM = new Map();
@@ -6670,7 +7726,7 @@ function main() {
       options: FIGMA_DIFF_CLI_OPTIONS,
     }));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -6687,18 +7743,18 @@ function main() {
   }
 
   if (values.format !== undefined && values.json) {
-    console.error(`Error: conflicting output format flags (--format=${values.format}, --json). Choose only one output format.`);
+    console.error(`Error: conflicting output format flags (--format=${escCtl(values.format)}, --json). Choose only one output format.`);
     process.exit(2);
   }
   const cleanFmt = String(values.format ?? "json").toLowerCase();
   if (cleanFmt !== "json" && cleanFmt !== "markdown") {
-    console.error(`Error: invalid --format '${values.format}'. Expected json|markdown.`);
+    console.error(`Error: invalid --format '${escCtl(values.format)}'. Expected json|markdown.`);
     process.exit(2);
   }
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
       process.exit(2);
     }
   };
@@ -6741,7 +7797,7 @@ function main() {
     }
     const flagHead = trimmedPrefix.split("=")[0];
     if (FIGMA_DIFF_CLI_FLAGS.has(flagHead) || trimmedPrefix === "--" || trimmedPrefix === "-h") {
-      console.error(`Error: invalid value '${values.prefix}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
+      console.error(`Error: invalid value '${escCtl(values.prefix)}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
       process.exit(2);
     }
   }
@@ -6750,7 +7806,7 @@ function main() {
     process.exit(2);
   }
   if (!existsSync(resolve(values.tokens))) {
-    console.error(`Error: Tokens target not found: ${resolve(values.tokens)}`);
+    console.error(`Error: Tokens target not found: ${escCtl(resolve(values.tokens))}`);
     process.exit(2);
   }
   if (values.figma) {
@@ -6758,15 +7814,15 @@ function main() {
     try {
       fLst = lstatSync(resolve(values.figma));
     } catch {
-      console.error(`Error: Figma variables file not found: ${resolve(values.figma)}`);
+      console.error(`Error: Figma variables file not found: ${escCtl(resolve(values.figma))}`);
       process.exit(2);
     }
     if (fLst.isSymbolicLink() || !fLst.isFile()) {
-      console.error(`Error: Refusing symlink or non-regular Figma variables file: ${resolve(values.figma)}`);
+      console.error(`Error: Refusing symlink or non-regular Figma variables file: ${escCtl(resolve(values.figma))}`);
       process.exit(2);
     }
     if (fLst.size > 10_000_000) {
-      console.error(`Error: Figma variables file exceeds 10 MB limit (${fLst.size} bytes): ${resolve(values.figma)}`);
+      console.error(`Error: Figma variables file exceeds 10 MB limit (${fLst.size} bytes): ${escCtl(resolve(values.figma))}`);
       process.exit(2);
     }
   }
@@ -6775,15 +7831,15 @@ function main() {
     try {
       rLst = lstatSync(resolve(values.runtime));
     } catch {
-      console.error(`Error: Runtime audit file not found: ${resolve(values.runtime)}`);
+      console.error(`Error: Runtime audit file not found: ${escCtl(resolve(values.runtime))}`);
       process.exit(2);
     }
     if (rLst.isSymbolicLink() || !rLst.isFile()) {
-      console.error(`Error: Refusing symlink or non-regular Runtime audit file: ${resolve(values.runtime)}`);
+      console.error(`Error: Refusing symlink or non-regular Runtime audit file: ${escCtl(resolve(values.runtime))}`);
       process.exit(2);
     }
     if (rLst.size > 10_000_000) {
-      console.error(`Error: Runtime audit file exceeds 10 MB limit (${rLst.size} bytes): ${resolve(values.runtime)}`);
+      console.error(`Error: Runtime audit file exceeds 10 MB limit (${rLst.size} bytes): ${escCtl(resolve(values.runtime))}`);
       process.exit(2);
     }
   }
@@ -6795,9 +7851,18 @@ function main() {
       process.exit(2);
     }
   }
-  if (values["code-connect"] && (!existsSync(resolve(values["code-connect"])) || !statSync(resolve(values["code-connect"])).isDirectory())) {
-    console.error(`Error: Code Connect directory not found: ${resolve(values["code-connect"])}`);
-    process.exit(2);
+  if (values["code-connect"]) {
+    try {
+      const ccAbs = resolve(values["code-connect"]);
+      const tokRoot = resolveTokensProjectRoot(values.tokens, ccAbs);
+      assertContainedTargetPath(ccAbs, "Code Connect", {
+        allowFile: false,
+        extraAllowedRoots: tokRoot ? [tokRoot] : [],
+      });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(2);
+    }
   }
   let outRootDirs = null;
   if (values.out !== undefined) {

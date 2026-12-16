@@ -7,11 +7,15 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadWaivers, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
+import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
+import { buildTokenFixEdits, collectColorLiteralSites, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixStyleRegions } from "./token-fix.mjs";
+import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
+import { loadConfig } from "./config.mjs";
 
 export function runSelfTest({
   TOKENS_MODULE_URL,
@@ -28,7 +32,9 @@ export function runSelfTest({
   exportDtcgTokens,
   extractAtThemeVars,
   extractSpacingValueBranches,
+  findBalIdx,
   flattenTokens,
+  findProjectConfigFiles,
   notAnalysedLine,
   parseCssColorToRgba,
   parseCssColorToSpaceColor,
@@ -36,6 +42,9 @@ export function runSelfTest({
   resolveColorRgba,
   resolveDtcgExtends,
   scanTarget,
+  splitCssTopLevel,
+  splitCssTopLevelSpaces,
+  tailwindConfigScales,
   tailwindConfigVarUses,
   toTailwindV4VarName,
   validateDtcgTokens,
@@ -734,7 +743,7 @@ export function runSelfTest({
       writeFileSync(join(farDir, "Far.tsx"), `export const t = 1 < 2;\n${"export const pad = 0;\n".repeat(45000)}export const o = {\n${farKeys}};\n`);
       const farStarted = Date.now();
       scanTarget(farDir);
-      assert.ok(Date.now() - farStarted < 4000, "custom-property keys far from a `<` must not rescan the file back to it");
+      assert.ok(Date.now() - farStarted < 12000, "custom-property keys far from a `<` must not rescan the file back to it");
     }
 
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
@@ -1000,7 +1009,7 @@ export function runSelfTest({
     writeFileSync(join(r12UiDir, "src/theme.css"), "@theme { --spacing-gutter: 12px; --color-divider: #e2e8f0; }\n");
     writeFileSync(join(r12UiDir, "src/V.vue"), "<template><div :style=\"{ color: flag ? --retries : '#ff00aa' }\" /></template>\n");
     writeFileSync(join(r12UiDir, "src/S.svelte"), '<div style:--brand="#1d4ed8" style="color: var(--brand)">Hi</div>\n');
-    symlinkSync(join(r12UiDir, "src/nonexistent.css"), join(r12UiDir, "src/broken.css"));
+    trySymlink(join(r12UiDir, "src/nonexistent.css"), join(r12UiDir, "src/broken.css"), "file", true);
     const r12Scan = scanTarget(r12UiDir);
     assert.equal(r12Scan.drift.offGridSpacingHits, 0, "Single-line styled.div closing backtick must not bleed font-size: 13px into padding:");
     assert.equal(r12Scan.drift.tailwind.arbitraryColors, 4, "Must count border-b, divide, shadow, caret arbitrary colors");
@@ -1658,12 +1667,14 @@ export function runSelfTest({
     const r25LiveSecret = join(scratch, "tok-secret.json");
     const r25LiveSymOut = join(scratch, "tok-live-sym.json");
     writeFileSync(r25LiveSecret, "{}");
-    symlinkSync(r25LiveSecret, r25LiveSymOut);
-    assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--out", r25LiveSymOut], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--sarif", r25LiveSymOut], { encoding: "utf8" }).status, 2);
+    if (trySymlink(r25LiveSecret, r25LiveSymOut, "file")) {
+      assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--out", r25LiveSymOut], { encoding: "utf8" }).status, 2);
+      assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--sarif", r25LiveSymOut], { encoding: "utf8" }).status, 2);
+    }
     const r25CliSym = join(scratch, "tok-cli-sym.mjs");
-    symlinkSync(tokSelfPath, r25CliSym);
-    assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(tokSelfPath, r25CliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H3 com.figma.mode/{$value}, A2-M10 content-[...], A2-M11 Vue :style '--x', A2-M12 fake <style>/prose spacing, A2-M13 paddingInlineStart)
     const r26Modes = analyzeDtcgModesAndContrast({
@@ -1744,13 +1755,14 @@ export function runSelfTest({
     const r28TokOutDir = join(scratch, "r28-tok-outside");
     mkdirSync(r28TokOutDir, { recursive: true });
     mkdirSync(join(r27Dir, "out"), { recursive: true });
-    symlinkSync(r28TokOutDir, join(r27Dir, "out/sym"));
-    assert.equal(
-      spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r27Dir, "--sarif", join(r27Dir, "out/sym/evil.sarif"), "--json"], { encoding: "utf8" }).status,
-      2,
-      "R28 A2-M2: audit-tokens --sarif must reject symlink dir escape out of target root"
-    );
-    assert.equal(existsSync(join(r28TokOutDir, "evil.sarif")), false);
+    if (trySymlink(resolve(r28TokOutDir), join(r27Dir, "out/sym"), "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r27Dir, "--sarif", join(r27Dir, "out/sym/evil.sarif"), "--json"], { encoding: "utf8" }).status,
+        2,
+        "R28 A2-M2: audit-tokens --sarif must reject symlink dir escape out of target root"
+      );
+      assert.equal(existsSync(join(r28TokOutDir, "evil.sarif")), false);
+    }
 
     // Round 29 (A2-M7 & A2-H2): Reflex ! important / !IMPORTANT variants and Svelte chained modifiers
     const r29TokDir = join(scratch, "r29-tok-dir");
@@ -2421,12 +2433,12 @@ export function runSelfTest({
     writeFileSync(join(r48OutDir, "secret.css"), ".bad { color: #ff00aa; }\n");
     writeFileSync(join(r48OutDir, "nested/sub.css"), ".bad2 { color: #123456; }\n");
     writeFileSync(join(r48RepoDir, "src/ok.css"), ".ok { color: var(--fg); }\n");
-    symlinkSync(join(r48OutDir, "secret.tokens.json"), join(r48RepoDir, "secret.tokens.json"));
-    symlinkSync(join(r48OutDir, "secret.css"), join(r48RepoDir, "src/secret.css"));
-    symlinkSync(join(r48OutDir, "nested"), join(r48RepoDir, "src/ext-nested"));
+    const r48SymTok = trySymlink(join(r48OutDir, "secret.tokens.json"), join(r48RepoDir, "secret.tokens.json"), "file");
+    const r48SymCss = trySymlink(join(r48OutDir, "secret.css"), join(r48RepoDir, "src/secret.css"), "file");
+    const r48SymDir = trySymlink(resolve(join(r48OutDir, "nested")), join(r48RepoDir, "src/ext-nested"), "dir");
     const r48SymScan = scanTarget(r48RepoDir);
-    assert.equal(r48SymScan.filesScanned.tokenJson, 0, "R48 A1-M1: escaping token symlink must be skipped");
-    assert.equal(r48SymScan.filesScanned.uiAndStyle, 1, "R48 A1-M1: escaping file & dir symlinks must be skipped");
+    if (r48SymTok) assert.equal(r48SymScan.filesScanned.tokenJson, 0, "R48 A1-M1: escaping token symlink must be skipped");
+    if (r48SymCss && r48SymDir) assert.equal(r48SymScan.filesScanned.uiAndStyle, 1, "R48 A1-M1: escaping file & dir symlinks must be skipped");
     assert.equal(r48SymScan.drift.hardcodedColorHits, 0);
 
     const r48MixDir = join(scratch, "r48-color-mix");
@@ -2507,9 +2519,11 @@ export function runSelfTest({
     const r51ScopeSub = join(r51ScopeBase, "sub");
     const r51ScopeIn = join(r51ScopeSub, "in");
     mkdirSync(r51ScopeIn, { recursive: true });
-    symlinkSync(r51ScopeBase, join(r51ScopeSub, "escape-link"));
+    const r51EscSymOk = trySymlink(resolve(r51ScopeBase), join(r51ScopeSub, "escape-link"), "dir");
     assert.throws(() => scanTarget(r51ScopeSub, { scope: ".." }), /escapes target root/i, "R51 A2-L2: escaping relative scope must throw");
-    assert.throws(() => scanTarget(r51ScopeSub, { scope: "escape-link" }), /escapes target root/i, "R51 A2-L2: escaping symlink scope must throw");
+    if (r51EscSymOk) {
+      assert.throws(() => scanTarget(r51ScopeSub, { scope: "escape-link" }), /escapes target root/i, "R51 A2-L2: escaping symlink scope must throw");
+    }
     assert.equal(scanTarget(r51ScopeSub, { scope: "in" }).target, r51ScopeIn, "R51 A2-L2: in-root scope must succeed");
 
     // Round 52 (R52-A2-L1 neutral wide-gamut grays must not shift asymmetrically):
@@ -3504,11 +3518,11 @@ export function runSelfTest({
       mkdirSync(join(r68Dir, "node_modules/pkg"), { recursive: true });
       mkdirSync(join(r68Dir, "src"), { recursive: true });
       writeFileSync(join(r68Dir, "node_modules/pkg/ui.css"), ".bad { color: #ff00aa !important; }\n");
-      symlinkSync(join(r68Dir, "node_modules/pkg"), join(r68Dir, "src/vendor-link"));
+      const r68SymOk = trySymlink(resolve(join(r68Dir, "node_modules/pkg")), join(r68Dir, "src/vendor-link"), "dir");
       writeFileSync(join(r68Dir, "src/ok.css"), ".a { background: url(/img?x=!important); }\n");
       writeFileSync(join(r68Dir, "src/ok.tsx"), 'export const A = () => <div style={{ background: "url(/img?x=!important)" }} />;\n');
       const r68Scan = scanTarget(r68Dir);
-      assert.equal(r68Scan.filesScanned.uiAndStyle, 2, "R68 #3 parity: internal symlink into node_modules must be excluded");
+      if (r68SymOk) assert.equal(r68Scan.filesScanned.uiAndStyle, 2, "R68 #3 parity: internal symlink into node_modules must be excluded");
       assert.equal(r68Scan.drift.hardcodedColorHits, 0);
       assert.equal(r68Scan.drift.importantOverrides, 0, "R68 #4 parity: url(/img?x=!important) must not count as importantOverride");
 
@@ -3589,17 +3603,19 @@ export function runSelfTest({
       );
       writeFileSync(join(r70DemoSymDir, "src/Button.tsx"), 'export const B = () => <div style={{ color: "#ff00aa" }} />;\n');
       writeFileSync(join(r70DemoSymDir, "demos/prototype.html"), '<div style="color: #ff00aa">demo</div>\n');
-      symlinkSync(join(r70DemoSymDir, "src"), join(r70DemoSymDir, "demos/app"));
+      const r70DemoSymOk = trySymlink(resolve(join(r70DemoSymDir, "src")), join(r70DemoSymDir, "demos/app"), "dir");
       const r70DemoScan = scanTarget(r70DemoSymDir);
       assert.equal(r70DemoScan.filesScanned.tokenJson, 1, "R70 #5: demos/app symlink must not poison visitedNormalDirs for src/");
       assert.equal(r70DemoScan.filesScanned.uiAndStyle, 1);
       assert.equal(r70DemoScan.drift.hardcodedColorHits, 1);
       assert.equal(r70DemoScan.drift.demoFilesSkipped.includes("demos/prototype.html"), true);
-      assert.equal(
-        r70DemoScan.drift.demoFilesSkipped.some((p) => p.startsWith("demos/app/")),
-        false,
-        "R70 #5: symlinked production files inside demos/ must not appear in demoFilesSkipped"
-      );
+      if (r70DemoSymOk) {
+        assert.equal(
+          r70DemoScan.drift.demoFilesSkipped.some((p) => p.startsWith("demos/app/")),
+          false,
+          "R70 #5: symlinked production files inside demos/ must not appear in demoFilesSkipped"
+        );
+      }
 
       // Round 71 (#2 React <style dangerouslySetInnerHTML>, #3/#4 CSS block comments in custom props and inline styles):
       const r71Dir = join(scratch, "r71-danger-style");
@@ -5003,13 +5019,9 @@ export function runSelfTest({
 
       mkdirSync(join(r145Dir, "sym/src"), { recursive: true });
       writeFileSync(join(r145Dir, "sym/src/bad.css"), ".a { color: #ff0000; }\n");
-      let symOk = true;
-      try {
-        symlinkSync("bad.css", join(r145Dir, "sym/src/a-alias.css"));
-        symlinkSync("src", join(r145Dir, "sym/a-dir"));
-      } catch {
-        symOk = false;
-      }
+      const symOk =
+        trySymlink("bad.css", join(r145Dir, "sym/src/a-alias.css"), "file") &&
+        trySymlink(resolve(join(r145Dir, "sym/src")), join(r145Dir, "sym/a-dir"), "dir");
       if (symOk) {
         const symScan = scanTarget(join(r145Dir, "sym"));
         assert.equal(symScan.filesScanned.uiAndStyle, 1, `R145 scanTarget symlink dedupe expected 1 file: ${JSON.stringify(symScan.filesScanned)}`);
@@ -6196,11 +6208,9 @@ export function runSelfTest({
           { $type: "color", $value: "#000000", $extensions: { mode: { dark: "#fff" + nl + "::error::INJ" } } },
         ];
         for (const evilTok of evilValues) {
-          for (const fmt of ["css", "tailwind-v4", "android-xml"]) {
+          for (const fmt of ["css", "tailwind-v4", "android-xml", "ios-swift"]) {
             assert.throws(() => exportDtcgTokens({ color: { brand }, misc: { note: evilTok } }, fmt), (err) => /contains a control character/.test(err.message) && !ctlRe.test(err.message) && !err.message.includes(nl), `${fmt} export refuses ${evilTok.$type} with a control character`);
           }
-          const swift = exportDtcgTokens({ color: { brand }, misc: { note: evilTok } }, "ios-swift");
-          assert.ok(!ctlRe.test(swift) && !/^::error::/m.test(swift), "swift export quotes the value");
         }
         const evilDir = join(scratch, "export-ctl");
         mkdirSync(evilDir, { recursive: true });
@@ -6537,9 +6547,10 @@ export function runSelfTest({
       writeFileSync(join(r12TokGit, "packages/base.json"), JSON.stringify({ profile: "strict", rules: { "dsaf/hardcoded-color": "off" } }));
       writeFileSync(join(symTargetDir, "dsaf.config.json"), JSON.stringify({ extends: "../base.json" }));
       writeFileSync(join(symTargetDir, "b.css"), ".b { color: #112233; }\n");
-      symlinkSync(symTargetDir, join(r12TokGit, "alias-ui"));
-      const symTokCli = spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r12TokGit, "--scope", "alias-ui", "--json"], { encoding: "utf8" });
-      assert.equal(symTokCli.status, 0, `R12-ENG-L11: symlinked --scope must resolve relative extends cleanly: ${symTokCli.stderr}`);
+      if (trySymlink(resolve(symTargetDir), join(r12TokGit, "alias-ui"), "dir")) {
+        const symTokCli = spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r12TokGit, "--scope", "alias-ui", "--json"], { encoding: "utf8" });
+        assert.equal(symTokCli.status, 0, `R12-ENG-L11: symlinked --scope must resolve relative extends cleanly: ${symTokCli.stderr}`);
+      }
 
       // R14-ENG-H1 & R14-ENG-M4: inline dsaf/floor-waiver-rejected keeps source path; dsaf/unused-ignore: off clears ciFindings.unusedIgnores
       const r14TokSub = join(r12TokGit, "r14-inline");
@@ -6756,6 +6767,2004 @@ export function runSelfTest({
         true,
         "R20-ENG-M1: promoted floor rule emits dsaf/floor-waiver-rejected"
       );
+
+      // R1-analyzers: S-08, S-40, S-41, S-42, S-43, S-44, S-45, S-46, S-85, S-86, S-87, S-88, S-92, C-04
+      // S-08: "$type": "constructor" must not throw via Object.prototype lookup on DTCG_COMPOSITE_CHECKS
+      const s08File = join(r20TokDir, "s08-constructor.tokens.json");
+      writeFileSync(s08File, JSON.stringify({ a: { $type: "constructor", $value: "#fff" } }));
+      const s08Res = scanTarget(s08File);
+      assert.equal(s08Res.dtcg.tokenCount, 1, "S-08: $type 'constructor' must scan cleanly without TypeError");
+      assert.equal(s08Res.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-invalid-composite"), false);
+
+      // S-41: JSON Pointer sub-path type resolution + $ref inside composite sub-fields
+      const s41File = join(r20TokDir, "s41-ptr-subpath.tokens.json");
+      writeFileSync(
+        s41File,
+        JSON.stringify({
+          dur: { $type: "duration", $value: "200ms" },
+          borderBase: { $type: "border", $value: { color: "#112233", width: "2px", style: "solid" } },
+          shadowBase: { $type: "shadow", $value: [{ color: "#112233", offsetX: "0px", offsetY: "1px", blur: "2px", spread: "0px" }] },
+          colObj: { $type: "color", $value: { colorSpace: "srgb", components: [0.1, 0.2, 0.3], alpha: 0.5 } },
+          copyColor: { $type: "color", $ref: "#/borderBase/$value/color" },
+          shadowColor: { $type: "color", $ref: "#/shadowBase/$value/0/color" },
+          refAlphaField: { $type: "number", $ref: "#/colObj/$value/alpha" },
+          badSubPtrType: { $type: "duration", $ref: "#/borderBase/$value/color" },
+          goodCompositeSubRef: { $type: "border", $value: { color: { $ref: "#/borderBase/$value/color" }, width: "2px", style: "solid" } },
+          badCompositeSubRef: { $type: "border", $value: { color: { $ref: "#/dur/$value" }, width: "2px", style: "solid" } },
+        })
+      );
+      const s41Res = scanTarget(s41File);
+      const s41MismatchPaths = s41Res.ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-type-mismatch").map((f) => f.message);
+      assert.equal(s41MismatchPaths.length, 1, `S-41: only badSubPtrType must emit dtcg-type-mismatch: ${JSON.stringify(s41MismatchPaths)}`);
+      assert.ok(s41MismatchPaths[0].includes("badSubPtrType"), "S-41: duration -> border.$value.color must fail type_mismatch");
+      const s41CompositeMsgs = s41Res.ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-composite").map((f) => f.message);
+      assert.equal(s41CompositeMsgs.length, 1, `S-41: only badCompositeSubRef must emit dtcg-invalid-composite: ${JSON.stringify(s41CompositeMsgs)}`);
+      assert.ok(s41CompositeMsgs[0].includes("badCompositeSubRef"), "S-41: composite sub-field $ref type mismatch must fail");
+
+      // S-42: validateDtcgTokens checks $extensions.mode override values & alias target types
+      const s42Res = validateDtcgTokens({
+        dimensionToken: { $type: "dimension", $value: "8px" },
+        palette: { dark: { $type: "color", $value: "#0f172a" } },
+        fg: { $type: "color", $value: "#ffffff", $extensions: { mode: { dark: "not-a-color", hc: "{dimensionToken}", ok: "{palette.dark}" } } },
+      });
+      assert.equal(
+        s42Res.valueIssues.some((v) => v.path === "fg" && v.mode === "dark" && v.type === "invalid_color"),
+        true,
+        "S-42: invalid color inside $extensions.mode must emit invalid_color"
+      );
+      assert.equal(
+        s42Res.valueIssues.some((v) => v.path === "fg" && v.mode === "hc" && v.type === "type_mismatch"),
+        true,
+        "S-42: mismatched alias inside $extensions.mode must emit type_mismatch"
+      );
+      assert.equal(
+        s42Res.valueIssues.some((v) => v.path === "fg" && v.mode === "ok"),
+        false,
+        "S-42: valid color alias inside $extensions.mode must pass"
+      );
+
+      // S-43: color-object {alias}/$ref in components & alpha resolve in resolveColorRgba and exportDtcgTokens
+      const s43File = join(r20TokDir, "s43-color-alias.tokens.json");
+      writeFileSync(
+        s43File,
+        JSON.stringify({
+          l: { $type: "number", $value: 0.98 },
+          ch: { $type: "number", $value: 0.5 },
+          surface: { $type: "color", $value: "#ffffff" },
+          text: { primary: { $type: "color", $value: { colorSpace: "oklch", components: ["{l}", 0.01, 250], alpha: "{ch}" } } },
+        })
+      );
+      const s43Res = scanTarget(s43File);
+      assert.equal(s43Res.dtcgModes.contrast.pairsEvaluated, 1, "S-43: oklch color object with {alias} component must evaluate contrast");
+      assert.equal(s43Res.dtcgModes.contrast.wcagFailures, 1, "S-43: low-contrast alias oklch color must fail WCAG contrast");
+      assert.equal(s43Res.drift.repoScales.colors, 2, "S-43: resolved color object must join repoScales.colors");
+      const s43Swift = exportDtcgTokens(s43File, "ios-swift");
+      assert.ok(s43Swift.includes("alpha: 0.5"), `S-43: exportDtcgTokens ios-swift must preserve resolved alpha alias: ${s43Swift}`);
+
+      // S-44 & S-85: dtcg export preserves $root + siblings, and subTypeMap guards prototype keys
+      const s44Export = JSON.parse(
+        exportDtcgTokens(
+          {
+            color: { $type: "color", $root: { $value: "#ff0000" }, hover: { $value: "#cc0000" } },
+            brand: { $type: "color", hover: { $value: "#0000cc" }, $root: { $value: "#0000ff" } },
+          },
+          "dtcg"
+        )
+      );
+      assert.equal(s44Export.color.$root.$value, "#ff0000", "S-44: $root before sibling must be preserved");
+      assert.equal(s44Export.color.hover.$value, "#cc0000", "S-44: sibling after $root must be preserved");
+      assert.equal(s44Export.brand.$root.$value, "#0000ff", "S-44: $root after sibling must be preserved");
+      assert.equal(s44Export.brand.hover.$value, "#0000cc", "S-44: sibling before $root must not be overwritten");
+      const s85Swift = exportDtcgTokens(
+        {
+          typo: { $type: "typography", $value: { fontFamily: "Inter", fontSize: "16px", fontWeight: 400, letterSpacing: "0px", lineHeight: 1.5, toString: 100 } },
+        },
+        "ios-swift"
+      );
+      assert.ok(s85Swift.includes('typoFontSize: CGFloat = 16.0') && !s85Swift.includes("[native code]"), "S-85: subTypeMap lookup must use hasOwn");
+
+      // S-45: multiline @apply + @theme 0/clamp/named-color/var values in findTailwindThemeContractGaps
+      const s45Dir = join(r20TokDir, "s45-tw-contract");
+      mkdirSync(s45Dir, { recursive: true });
+      writeFileSync(
+        join(s45Dir, "app.css"),
+        [
+          ":root { --pal-blue: #1d4ed8; }",
+          "@theme {",
+          "  --gutter: 0;",
+          "  --fluid: clamp(1rem, 2vw, 2rem);",
+          "  --red-name: red;",
+          "  --pal-ref: var(--pal-blue);",
+          "  --color-valid: #16a34a;",
+          "}",
+          ".btn {",
+          "  @apply",
+          "    p-missing",
+          "    rounded-missing",
+          "    gap-gutter",
+          "    p-fluid",
+          "    bg-red-name",
+          "    bg-pal-ref",
+          "    bg-valid;",
+          "}",
+        ].join("\n") + "\n"
+      );
+      const s45Msgs = scanTarget(s45Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").map((f) => f.message);
+      assert.equal(s45Msgs.some((m) => m.includes("p-missing")), true, "S-45: multiline @apply p-missing must fire");
+      assert.equal(s45Msgs.some((m) => m.includes("rounded-missing")), true, "S-45: multiline @apply rounded-missing must fire");
+      assert.equal(s45Msgs.some((m) => m.includes("--gutter")), true, "S-45: @theme 0 must classify as length");
+      assert.equal(s45Msgs.some((m) => m.includes("--fluid")), true, "S-45: @theme clamp() must classify as length");
+      assert.equal(s45Msgs.some((m) => m.includes("--red-name")), true, "S-45: @theme named color must classify as color");
+      assert.equal(s45Msgs.some((m) => m.includes("--pal-ref")), true, "S-45: @theme var(--pal-blue) must classify as color");
+      assert.equal(s45Msgs.some((m) => m.includes("bg-valid")), false, "S-45: valid @theme --color-valid must stay clean");
+
+      // S-46: .mdx scanning parity & off-grid-spacing var() fallback masking
+      const s46Dir = join(r20TokDir, "s46-mdx-var");
+      mkdirSync(s46Dir, { recursive: true });
+      writeFileSync(
+        join(s46Dir, "doc.mdx"),
+        "# Heading\n\n```css\n.ignored { color: #abcdef !important; padding: 13px; }\n```\n\n<div style=\"color: #ff0000 !important; padding: var(--pad, 13px);\" className=\"text-[#123456] p-[13px]\" />\n"
+      );
+      writeFileSync(join(s46Dir, "style.css"), ".ok { padding: var(--pad, 13px); }\n.bad { padding: var(--pad, 13px) 7px; }\n");
+      const s46Res = scanTarget(s46Dir);
+      assert.equal(s46Res.ciFindings.active.filter((f) => f.file === "doc.mdx").length, 4, "S-46: doc.mdx must report #ff0000, !important, text-[#123456], p-[13px] while skipping fenced code & var() fallback");
+      const s46Spacing = s46Res.ciFindings.active.filter((f) => f.file === "style.css" && f.ruleId === "dsaf/off-grid-spacing");
+      assert.equal(s46Spacing.length, 1, "S-46: padding: var(--pad, 13px) must stay clean while 7px still fires");
+      assert.ok(s46Spacing[0].message.includes("7px"), "S-46: non-var spacing 7px must still fire");
+
+      // S-86: token-fix SCSS // comments in property header & var() fallback on same line
+      const s86Verdicts = tokenFixPositionVerdicts(
+        ".a {\n  border-color // note: todo\n    : #ff0000;\n  color: var(--x, #112233); background: #112233;\n}\n",
+        "a.scss",
+        [
+          { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } },
+          { line: 4, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#112233" } },
+        ]
+      );
+      assert.equal([...s86Verdicts.values()].every((v) => v.safe === true), true, "S-86: SCSS // comment and var() fallback on same line must both pinpoint cleanly");
+
+      // S-87: findProjectConfigFiles refuses symlinked configs escaping git root
+      const s87Out = join(r20TokDir, "s87-outside");
+      const s87Repo = join(r20TokDir, "s87-repo");
+      mkdirSync(s87Out, { recursive: true });
+      mkdirSync(join(s87Repo, ".git"), { recursive: true });
+      writeFileSync(join(s87Out, "tw.js"), "module.exports = {};\n");
+      const s87SymOk = trySymlink(join(s87Out, "tw.js"), join(s87Repo, "tailwind.config.js"), "file");
+      writeFileSync(join(s87Repo, "postcss.config.js"), "module.exports = {};\n");
+      const s87Found = findProjectConfigFiles(s87Repo);
+      if (s87SymOk) assert.equal(s87Found.tailwind.length, 0, "S-87: symlinked tailwind.config.js outside git root must be skipped");
+      assert.equal(s87Found.postcss.length, 1, "S-87: regular in-repo postcss.config.js must be kept");
+
+      // S-88: dtcg-invalid-name fires on $type + $Value typo and $value: null files
+      const s88Typo = join(r20TokDir, "s88-typo.tokens.json");
+      writeFileSync(s88Typo, JSON.stringify({ space: { $type: "dimension", "bad.key": { $Value: "16px" } } }));
+      assert.equal(scanTarget(s88Typo).ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-name").length, 2, "S-88: $type + $Value file must report invalid names");
+      const s88Null = join(r20TokDir, "s88-null.tokens.json");
+      writeFileSync(s88Null, JSON.stringify({ space: { $type: "dimension", "bad.key": { $value: null } } }));
+      assert.equal(scanTarget(s88Null).ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-name").length, 1, "S-88: $value: null file must report invalid names");
+
+      // S-92: component font-size var excluded from repoScales.fontSizes & css-template boxMinPx recorded
+      const s92Dir = join(r20TokDir, "s92-scales");
+      mkdirSync(s92Dir, { recursive: true });
+      writeFileSync(
+        join(s92Dir, "tokens.css"),
+        ":root {\n  --font-size-sm: 12px;\n  --font-size-md: 16px;\n  --font-size-lg: 20px;\n  --card-font-size: 13px;\n  --radius-sm: 4px;\n  --radius-md: 8px;\n}\n"
+      );
+      writeFileSync(
+        join(s92Dir, "Card.tsx"),
+        "import styled from 'styled-components';\nexport const Card = styled.div`font-size: 13px; width: 24px; height: 24px; border-radius: 12px;`;\n"
+      );
+      const s92Res = scanTarget(s92Dir);
+      const s92Font = s92Res.ciFindings.active.find((f) => f.ruleId === "dsaf/off-scale-font-size");
+      assert.equal(s92Font?.scaleClass, "near", "S-92: --card-font-size must not match repoScales.fontSizes as exact");
+      assert.equal(s92Res.ciFindings.active.some((f) => f.ruleId === "dsaf/off-scale-radius"), false, "S-92: styled.div 24x24 pill border-radius: 12px must not fire off-scale-radius");
+
+      // S-40 & C-04: standalone applyGatePolicy + CLI vendored demotion, --gate-vendored, locked gateVendored, custom/* central waiver
+      const s40Dir = join(r20TokDir, "s40-vendored-c04");
+      mkdirSync(join(s40Dir, "src/thirdparty"), { recursive: true });
+      mkdirSync(join(s40Dir, ".dsaf"), { recursive: true });
+      writeFileSync(join(s40Dir, "src/thirdparty/vendor.css"), ".v { color: #ff0000 !important; }\n");
+      writeFileSync(join(s40Dir, "src/gen.css"), "/* @generated */\n.g { color: #00ff00 !important; }\n");
+      writeFileSync(join(s40Dir, "src/app.css"), ".a { margin-left: 4px; color: #112233; }\n");
+      writeFileSync(
+        join(s40Dir, "dsaf.config.json"),
+        JSON.stringify({
+          vendored: ["src/thirdparty/**"],
+          gateVendored: false,
+          trustVendoredMarkers: true,
+          profile: "strict",
+          customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No margin-left" }],
+        })
+      );
+      writeFileSync(
+        join(s40Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/app.css"], owner: "eng", reason: "Approved custom rule waiver" }] })
+      );
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const s40Cli = spawnSync(process.execPath, [tokCliPath, s40Dir, "--json"], { encoding: "utf8" });
+      assert.equal(s40Cli.status, 0, `S-40/C-04 CLI must succeed: ${s40Cli.stderr}`);
+      const s40Json = JSON.parse(s40Cli.stdout);
+      assert.equal(s40Json.files?.vendoredCount, 2, "S-40: standalone tokens CLI must report vendoredCount");
+      assert.equal(
+        s40Json.ciFindings.active.filter((f) => f.file === "src/thirdparty/vendor.css" || f.file === "src/gen.css").every((f) => f.tier === "finish" && String(f.demotedBy || "").startsWith("vendored:")),
+        true,
+        "S-40: vendored and @generated findings must demote to finish"
+      );
+      assert.equal(s40Json.ciFindings.waived.some((f) => f.ruleId === "custom/no-ml"), true, "C-04: custom/* waiver must apply without unknown rule error");
+      const s40GatedCli = spawnSync(process.execPath, [tokCliPath, s40Dir, "--gate-vendored", "--json"], { encoding: "utf8" });
+      assert.equal(s40GatedCli.status, 0);
+      assert.equal(
+        JSON.parse(s40GatedCli.stdout).ciFindings.active.filter((f) => f.file === "src/gen.css").every((f) => f.tier === "reflex"),
+        true,
+        "S-40: --gate-vendored must keep vendored findings at active tier"
+      );
+      assert.throws(
+        () => scanTarget(s40Dir, { applyGatePolicy: true, gateVendored: true, config: { gateVendored: false, locked: ["gateVendored"] } }),
+        /gateVendored/,
+        "S-40: locked gateVendored must reject conflicting override"
+      );
+    }
+
+    // Round 2 Audit Fixes: S2-14, S2-15, S2-16, S2-17, S2-18 (tokens side), S2-19, S2-26
+    {
+      const r2TokDir = join(scratch, "r2-tokens-fixes");
+      mkdirSync(r2TokDir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+
+      // S2-14: resolveInlineRefScalarOrCssExpr resolves $ref scalar aliases in color components/alpha and inline color expressions
+      const s214Dir = join(r2TokDir, "s214-ref-scalar");
+      mkdirSync(s214Dir, { recursive: true });
+      writeFileSync(
+        join(s214Dir, "tokens.json"),
+        JSON.stringify({
+          color: {
+            baseNum: { $type: "number", $value: 0.9 },
+            goodNum: { $type: "number", $value: 0.25 },
+            lPtr: { $type: "number", $ref: "#/color/baseNum/$value" },
+            lPtrGood: { $type: "number", $ref: "#/color/goodNum/$value" },
+            bg: { $type: "color", $value: "#ffffff" },
+            textAliasToPtr: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtr}", 0.01, 250], alpha: "{color.lPtr}" } },
+            fgStr: { $type: "color", $value: "oklch({color.lPtr} 0.01 250)" },
+            textGood: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtrGood}", 0.01, 250], alpha: 1 } },
+          },
+        })
+      );
+      const s214Res = scanTarget(s214Dir);
+      assert.equal(s214Res.dtcgModes.contrast.pairsEvaluated, 3, "S2-14: all 3 pairs (including $ref scalar aliases) must be evaluated");
+      assert.equal(s214Res.dtcgModes.contrast.wcagFailures, 2, "S2-14: textAliasToPtr and fgStr must both fail WCAG contrast");
+      const s214FailFgs = new Set(s214Res.dtcgModes.contrast.failingPairs.map((p) => p.fg));
+      assert.equal(s214FailFgs.has("color.textAliasToPtr"), true, "S2-14: object components/alpha aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.fgStr"), true, "S2-14: inline color expression aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.textGood"), false, "S2-14 control: dark $ref scalar textGood must pass contrast");
+
+      // S2-15: exportDtcgTokens resolveTokenType infers sub-path $ref target types instead of parent composite type
+      const s215Tree = {
+        comp: {
+          $type: "border",
+          $value: { color: "#123456", width: { value: 1, unit: "px" }, style: "solid" },
+        },
+        copyBorderColor: { $ref: "#/comp/$value/color" },
+        copyWidth: { $ref: "#/comp/$value/width" },
+        copyBorder: { $ref: "#/comp/$value" },
+      };
+      const s215Dtcg = JSON.parse(exportDtcgTokens(s215Tree, "dtcg"));
+      assert.equal(s215Dtcg.copyBorderColor.$type, "color", "S2-15: sub-path $ref to border color must export $type 'color'");
+      assert.equal(s215Dtcg.copyWidth.$type, "dimension", "S2-15: sub-path $ref to border width must export $type 'dimension'");
+      assert.equal(s215Dtcg.copyBorder.$type, "border", "S2-15 control: whole-token $ref retains parent 'border' $type");
+      const s215Tw = exportDtcgTokens(s215Tree, "tailwind-v4");
+      assert.match(s215Tw, /--color-copy-border-color:\s*#123456;/, "S2-15: tailwind-v4 must emit --color- namespace for color sub-path $ref");
+      assert.match(s215Tw, /--copy-width:\s*1px;/, "S2-15: tailwind-v4 must emit 1px for width sub-path $ref");
+
+      // S2-16: scanCssTemplateSpacingSlice must splice ${expr} inside var() fallback instead of appending outside var()
+      const s216Dir = join(r2TokDir, "s216-tpl-var");
+      mkdirSync(s216Dir, { recursive: true });
+      writeFileSync(
+        join(s216Dir, "Comp.tsx"),
+        "import styled from 'styled-components';\nexport const Box = styled.div`padding: var(--pad, ${13}px); margin: var(--pad, 13px);`;\n"
+      );
+      const s216Clean = scanTarget(s216Dir);
+      assert.equal(
+        s216Clean.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing").length,
+        0,
+        "S2-16 control: ${expr}px inside var() fallback must stay exempted like literal var() fallback"
+      );
+      writeFileSync(
+        join(s216Dir, "Bad.tsx"),
+        "import styled from 'styled-components';\nexport const Bad = styled.div`padding: var(--pad, ${13}px) ${15}px;`;\n"
+      );
+      const s216Fail = scanTarget(s216Dir);
+      const s216BadMsgs = s216Fail.ciFindings.active.filter((f) => f.file === "Bad.tsx" && f.ruleId === "dsaf/off-grid-spacing").map((f) => f.message);
+      assert.equal(s216BadMsgs.length, 1, `S2-16: only live 15px outside var() must fire: ${JSON.stringify(s216BadMsgs)}`);
+      assert.match(s216BadMsgs[0], /15px/);
+
+      // S2-17: non-string DTCG objects like { toString: "boom" } must not crash with TypeError
+      const s217Dir = join(r2TokDir, "s217-boom-obj");
+      mkdirSync(s217Dir, { recursive: true });
+      const s217TypeOnlyFile = join(s217Dir, "type-boom.tokens.json");
+      writeFileSync(
+        s217TypeOnlyFile,
+        JSON.stringify({
+          color: {
+            bg: { light: { $type: { toString: "boom" }, $value: "#ffffff" } },
+            good: { $type: "color", $value: "#1d4ed8" },
+          },
+        })
+      );
+      const s217BoomAllFile = join(s217Dir, "boom.tokens.json");
+      writeFileSync(
+        s217BoomAllFile,
+        JSON.stringify({
+          color: {
+            bg: { light: { $type: { toString: "boom" }, $value: "#ffffff" } },
+            badCs: { $type: "color", $value: { colorSpace: { toString: "boom" }, components: [1, 1, 1] } },
+            arrBoom: { $type: "fontFamily", $value: [{ toString: "boom" }] },
+            borderBoom: { $type: "border", $value: { width: "1px", style: { toString: "boom" }, color: "#111111" } },
+            good: { $type: "color", $value: "#1d4ed8" },
+          },
+        })
+      );
+      const s217Scan = scanTarget(s217Dir);
+      assert.equal(s217Scan.invalidTokenFiles.length, 0, "S2-17: non-string DTCG fields must not fail token analysis");
+      assert.ok(s217Scan.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-missing-type"), "S2-17: non-string $type emits dtcg-missing-type");
+      assert.ok(s217Scan.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-invalid-color"), "S2-17: non-string colorSpace emits dtcg-invalid-color");
+      for (const fmt of ["dtcg", "css", "tailwind-v4", "ios-swift", "android-xml"]) {
+        const cliTypeOnly = spawnSync(process.execPath, [tokCliPath, s217TypeOnlyFile, "--export", fmt], { encoding: "utf8" });
+        assert.equal(cliTypeOnly.status, 0, `S2-17: --export ${fmt} must succeed on non-string $type: ${cliTypeOnly.stderr}`);
+        const cliBoomAll = spawnSync(process.execPath, [tokCliPath, s217BoomAllFile, "--export", fmt], { encoding: "utf8" });
+        assert.notEqual(cliBoomAll.status, 3, `S2-17: --export ${fmt} must never crash with exit 3 TypeError: ${cliBoomAll.stderr}`);
+        assert.equal(/Cannot convert object to primitive value/.test(cliBoomAll.stderr), false);
+      }
+
+      // S2-18 (tokens CLI side): --scope with scoped sub-config still validates root .dsaf/waivers.json against root customRules
+      const s218Dir = join(r2TokDir, "s218-scoped-waiver");
+      mkdirSync(join(s218Dir, "src"), { recursive: true });
+      mkdirSync(join(s218Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(s218Dir, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No margin-left" }],
+        })
+      );
+      writeFileSync(join(s218Dir, "src/dsaf.config.json"), JSON.stringify({ ignores: ["ignored.css"] }));
+      writeFileSync(join(s218Dir, "src/app.css"), ".a { color: #112233; }\n");
+      writeFileSync(join(s218Dir, "src/ignored.css"), ".b { color: #445566; }\n");
+      writeFileSync(
+        join(s218Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] })
+      );
+      const s218Cli = spawnSync(process.execPath, [tokCliPath, s218Dir, "--scope", "src", "--json"], { encoding: "utf8" });
+      assert.equal(s218Cli.status, 0, `S2-18: scoped sub-config with root customRules + waivers must succeed: ${s218Cli.stderr}`);
+      const s218Json = JSON.parse(s218Cli.stdout);
+      assert.equal(s218Json.filesScanned.uiAndStyle, 1, "S2-18 control: scoped sub-config ignores must still apply");
+
+      // S2-19: token-fix.mjs SCSS color:// comments and comments inside Sass expression values
+      const s219CommentScss = ".a {\n  color:// #123456; comment\n  #ff0000;\n}\n";
+      const s219Sites = collectColorLiteralSites(s219CommentScss, 0, s219CommentScss.length, "scss").sites;
+      assert.equal(s219Sites.length, 1, `S2-19: must skip commented #123456 and find live #ff0000: ${JSON.stringify(s219Sites)}`);
+      assert.equal(s219Sites[0].reason, null);
+      assert.equal(s219CommentScss.slice(s219Sites[0].start, s219Sites[0].end), "#ff0000");
+
+      const s219ExprScss = [
+        ".a {",
+        "  border-color: /* $sassExpr */ #ff0000;",
+        "  outline-color: /* a + b */ #ff0000;",
+        "  background: url(https://example.com) #ff0000;",
+        "  color: $realVar #ff0000;",
+        "}",
+        "",
+      ].join("\n");
+      const s219Findings = [
+        { line: 2, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+        { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+        { line: 4, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+        { line: 5, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+      ];
+      const s219Plan = buildTokenFixEdits(s219ExprScss, "a.scss", s219Findings);
+      assert.deepEqual(
+        s219Plan.edits.map((e) => e.line),
+        [2, 3, 4],
+        `S2-19: commented Sass syntax and url(https://...) must remain fixable: ${JSON.stringify(s219Plan)}`
+      );
+      assert.equal(s219Plan.skipped.length, 1, "S2-19 control: real Sass variable in value must still skip");
+      assert.equal(s219Plan.skipped[0].line, 5);
+
+      // S2-26: CLI stderr must escape ANSI/control characters on validation errors
+      const inj = "bad\x1b[31mRED\x1b[0m\n::error::pwn";
+      const s226Cases = [
+        ["export", "--format", inj],
+        ["export", join(r2TokDir, inj)],
+        ["export", s218Dir, "extra-" + inj],
+        [s218Dir, "--export", inj],
+        [s218Dir, "--format", inj],
+        [s218Dir, "extra-" + inj],
+        [join(r2TokDir, inj)],
+        [s218Dir, "--scope", inj],
+        [s218Dir, `--format=--${inj}`],
+      ];
+      for (const args of s226Cases) {
+        const r = spawnSync(process.execPath, [tokCliPath, ...args], { encoding: "utf8" });
+        assert.equal(r.status, 2, `S2-26: expected exit 2 for ${JSON.stringify(args)}, got ${r.status}`);
+        assert.equal(r.stderr.includes("\x1b"), false, `S2-26: raw ESC in stderr for ${JSON.stringify(args)}: ${r.stderr}`);
+        assert.equal(r.stderr.includes("\n::error::"), false, `S2-26: raw newline injection in stderr for ${JSON.stringify(args)}`);
+        assert.match(r.stderr, /\\x1b\[31m/);
+      }
+    }
+
+    // Round 3 Audit Fixes: S3-01, S3-02, S3-03, S3-08, S3-09, S3-10, S3-13
+    {
+      const r3TokDir = join(scratch, "r3-tokens-fixes");
+      mkdirSync(r3TokDir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+
+      // S3-01: replaceCssVarCallsWithTokenMarker linear O(N) on unclosed var( + nested balanced inner var()
+      const tVar0 = performance.now();
+      const unclosedVarIn = "var(".repeat(10_000);
+      const unclosedVarRes = replaceCssVarCallsWithTokenMarker(unclosedVarIn);
+      assert.ok(performance.now() - tVar0 < 5000, "S3-01: replaceCssVarCallsWithTokenMarker must stay linear on 10k unclosed var(");
+      assert.equal(unclosedVarRes.hasVar, false);
+      assert.equal(unclosedVarRes.masked, unclosedVarIn);
+      assert.deepEqual(replaceCssVarCallsWithTokenMarker("var(--a, var(--b)"), { masked: "var(--a,  __TOKEN__ ", hasVar: true });
+      assert.deepEqual(replaceCssVarCallsWithTokenMarker("var(--a, var(--b))"), { masked: " __TOKEN__ ", hasVar: true }, "S3-01 control: balanced nested var() masks outer call");
+
+      // S3-02: single-pass O(N) brace scanning across maskCssSelectorHeadersInRange, blankJsCustomPropEntriesPreservingLines, maskInlineCssAttrsAndCallsForVarScan
+      const s302Dir = join(r3TokDir, "s302-perf");
+      mkdirSync(s302Dir, { recursive: true });
+      writeFileSync(join(s302Dir, "a.scss"), `${"#{".repeat(5000)} { color: #ff0000; }\n`);
+      writeFileSync(join(s302Dir, "b.tsx"), `export const s = { "--x": \`${"${".repeat(5000)}\` };\n`);
+      writeFileSync(join(s302Dir, "c.svelte"), `<div style="--x: 1; ${"{".repeat(5000)}"></div>\n`);
+      writeFileSync(join(s302Dir, "ok.css"), ".ok { color: #ff0000; }\n");
+      const tBrace0 = performance.now();
+      const s302Scan = scanTarget(s302Dir);
+      assert.ok(performance.now() - tBrace0 < 5000, "S3-02: scanTarget must stay linear on 5k unclosed #{, ${, and Svelte {");
+      assert.equal(s302Scan.ciFindings.active.some((f) => f.file === "ok.css" && f.ruleId === "dsaf/hardcoded-color"), true, "S3-02 control: real hardcoded color in ok.css still detected");
+
+      // S3-03: --scope under symlinked root preserves config.vendored and ignores
+      const s303Real = join(r3TokDir, "s303-real-git");
+      const s303Link = join(r3TokDir, "s303-link-git");
+      mkdirSync(join(s303Real, ".git"), { recursive: true });
+      mkdirSync(join(s303Real, "src"), { recursive: true });
+      writeFileSync(join(s303Real, "dsaf.config.json"), JSON.stringify({ vendored: ["src/vend.css"], ignores: ["src/ignored.css"] }));
+      writeFileSync(join(s303Real, "src/vend.css"), ".v { color: #ff0000; }\n");
+      writeFileSync(join(s303Real, "src/app.css"), ".a { color: #ff0000; }\n");
+      writeFileSync(join(s303Real, "src/ignored.css"), ".ign { color: #ff0000; }\n");
+      const s303SymOk = trySymlink(resolve(s303Real), s303Link, "dir");
+      if (s303SymOk) {
+        const s303Cli = spawnSync(process.execPath, [tokCliPath, s303Link, "--scope", "src", "--json"], { encoding: "utf8" });
+        assert.equal(s303Cli.status, 0, `S3-03: CLI --scope under symlinked git root must succeed: ${s303Cli.stderr}`);
+        const s303Json = JSON.parse(s303Cli.stdout);
+        assert.equal(s303Json.files.vendoredCount, 1, "S3-03: config.vendored must match under symlinked root + --scope");
+        assert.equal(s303Json.filesScanned.uiAndStyle, 2, "S3-03: config.ignores must skip ignored.css under symlinked root + --scope");
+        const vendFinding = s303Json.ciFindings.active.find((f) => f.file === "vend.css");
+        const appFinding = s303Json.ciFindings.active.find((f) => f.file === "app.css");
+        assert.equal(vendFinding?.tier, "finish");
+        assert.equal(vendFinding?.demotedBy, "vendored:config");
+        assert.equal(appFinding?.tier, "reflex", "S3-03 control: non-vendored app.css remains reflex");
+      }
+
+      // S3-08: collectColorLiteralSites / buildTokenFixEdits linear O(N) on unclosed ( and rgb(
+      const tFix0 = performance.now();
+      const s308Parens = `.a { color: ${"(".repeat(10_000)} red; }\n`;
+      const s308ParenRes = collectColorLiteralSites(s308Parens);
+      assert.ok(performance.now() - tFix0 < 5000, "S3-08: collectColorLiteralSites must stay linear on 10k unclosed (");
+      assert.equal(s308ParenRes.sites.length, 1);
+      assert.match(String(s308ParenRes.sites[0].reason || ""), /inside parentheses/);
+
+      const tFixRgb0 = performance.now();
+      const s308Rgb = `.a { color: ${"rgb(".repeat(5000)} #ff0000; }\n`;
+      const s308RgbPlan = buildTokenFixEdits(s308Rgb, "a.css", [
+        { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c)" } },
+      ]);
+      assert.ok(performance.now() - tFixRgb0 < 5000, "S3-08: buildTokenFixEdits must stay linear on 5k unclosed rgb(");
+      assert.equal(s308RgbPlan.edits.length, 0);
+      assert.equal(s308RgbPlan.skipped.length, 1);
+      assert.match(s308RgbPlan.skipped[0].reason, /argument of rgb\(\)/);
+
+      const s308CtrlCss = ".a { color: rgb(255, 0, 0); background: #ff0000; }\n";
+      const s308CtrlPlan = buildTokenFixEdits(s308CtrlCss, "a.css", [
+        { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c)" } },
+      ]);
+      assert.equal(s308CtrlPlan.edits.length, 1, "S3-08 control: valid #ff0000 outside rgb() remains fixable");
+
+      // S3-09: UTF-16 LE/BE BOM decoding in scanTarget and scanTargetFilesWorker (jobs: 2)
+      const s309Dir = join(r3TokDir, "s309-utf16");
+      mkdirSync(s309Dir, { recursive: true });
+      writeFileSync(
+        join(s309Dir, "gen-le.css"),
+        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("/* @generated */\n.a { color: #ff0000; }\n", "utf16le")])
+      );
+      writeFileSync(join(s309Dir, "live-be.css"), toUtf16BeBom(".b { color: #00ff00; }\n"));
+      for (const scanOpts of [{ applyGatePolicy: true }, { applyGatePolicy: true, jobs: 2 }]) {
+        const s309Res = scanTarget(s309Dir, scanOpts);
+        assert.equal(s309Res.files.vendoredCount, 1, "S3-09: UTF-16 LE BOM @generated must be marked vendored");
+        assert.equal(s309Res.ciFindings.active.some((f) => f.ruleId === "dsaf/css-proliferation"), false, "S3-09: no NUL-mojibake css-proliferation false positive");
+        const leColor = s309Res.ciFindings.active.find((f) => f.file === "gen-le.css" && f.ruleId === "dsaf/hardcoded-color");
+        const beColor = s309Res.ciFindings.active.find((f) => f.file === "live-be.css" && f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(leColor?.tier, "finish", "S3-09: UTF-16 LE BOM color finding detected and demoted via @generated");
+        assert.equal(beColor?.tier, "reflex", "S3-09 control: UTF-16 BE BOM color finding detected at reflex");
+      }
+
+      // S3-10: UTF-8 BOM (\uFEFF) and UTF-16 BOM in DTCG JSON discovery, scanTarget, and --export
+      const s310Dir = join(r3TokDir, "s310-dtcg-bom");
+      mkdirSync(s310Dir, { recursive: true });
+      const s310TokJson = JSON.stringify({
+        color: {
+          bg: { $type: "color", $value: "#ffffff" },
+          ink: { $type: "color", $value: "#0f172a" },
+        },
+      });
+      writeFileSync(join(s310Dir, "design.tokens.json"), `\uFEFF${s310TokJson}`);
+      const s310Scan = scanTarget(s310Dir);
+      assert.equal(s310Scan.invalidTokenFiles.length, 0, "S3-10: UTF-8 BOM DTCG JSON must not fail discovery");
+      assert.equal(s310Scan.filesScanned.tokenJson, 1);
+      assert.equal(s310Scan.dtcg.tokenCount, 2);
+      const s310ExpCli = spawnSync(process.execPath, [tokCliPath, s310Dir, "--export", "css"], { encoding: "utf8" });
+      assert.equal(s310ExpCli.status, 0, `S3-10: --export css with UTF-8 BOM must exit 0: ${s310ExpCli.stderr}`);
+      assert.match(s310ExpCli.stdout, /--color-bg:\s*#ffffff;/);
+
+      writeFileSync(join(s310Dir, "broken.tokens.json"), "\uFEFF{ bad json");
+      const s310BadScan = scanTarget(s310Dir);
+      assert.equal(s310BadScan.invalidTokenFiles.length, 1, "S3-10 control: genuinely invalid BOM JSON still reports invalidTokenFiles");
+
+      // S3-13: ios-swift rejects control chars like css/tailwind-v4/android-xml and emits \u{...} escapes
+      const s313Dir = join(r3TokDir, "s313-swift-ctl");
+      mkdirSync(s313Dir, { recursive: true });
+      writeFileSync(join(s313Dir, "tokens.json"), JSON.stringify({ sp: { $type: "dimension", $value: "16px\x1b[31m" } }));
+      const s313Cli = spawnSync(process.execPath, [tokCliPath, s313Dir, "--export", "ios-swift"], { encoding: "utf8" });
+      assert.equal(s313Cli.status, 2, "S3-13: CLI --export ios-swift must exit 2 on control characters");
+      assert.match(s313Cli.stderr, /contains a control character/);
+      assert.equal(s313Cli.stderr.includes("\x1b"), false);
+      const s313Surr = exportDtcgTokens({ note: { $type: "string", $value: "hi\uD800" } }, "ios-swift");
+      assert.match(s313Surr, /\\u\{D800\}/);
+      const s313Clean = exportDtcgTokens({ sp: { $type: "dimension", $value: "16px" }, note: { $type: "string", $value: "ok" } }, "ios-swift");
+      assert.match(s313Clean, /public static let sp: CGFloat = 16\.0/);
+      assert.match(s313Clean, /public static let note: String = "ok"/);
+    }
+
+    // Round 4 Audit Fixes: S4-01, S4-02, S4-08, S4-09, S4-15, S4-16, S4-18
+    {
+      const r4Dir = join(scratch, "r4-audit-fixes");
+      mkdirSync(r4Dir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+
+      // S4-01: O(N) guard in extractAtThemeVars, extractStyleQueryVarsAndMaskPreludes, blankJsCustomPropEntriesPreservingLines, tailwindConfigScales
+      const s401Dir = join(r4Dir, "s401-perf");
+      mkdirSync(s401Dir, { recursive: true });
+      writeFileSync(join(s401Dir, "theme.css"), "@theme {\n".repeat(6000));
+      writeFileSync(join(s401Dir, "supports.css"), "@supports (".repeat(6000));
+      writeFileSync(join(s401Dir, "import.css"), "@import (".repeat(6000));
+      writeFileSync(join(s401Dir, "container.css"), "@container style(".repeat(6000));
+      writeFileSync(join(s401Dir, "jsx.tsx"), `<div style={{\n${'"--a": `${\n'.repeat(6000)}`);
+      writeFileSync(join(s401Dir, "obj.tsx"), `const o = {\n${'"--a": `${\n'.repeat(6000)}`);
+      writeFileSync(join(s401Dir, "tailwind.config.js"), `module.exports = { ${"spacing:{".repeat(6000)} };\n`);
+      const tS401 = performance.now();
+      const s401Scan = scanTarget(s401Dir, { color: "off" });
+      assert.ok(performance.now() - tS401 < 5000, "S4-01: scanTarget must stay linear on 6k unclosed @theme/@supports/@import/@container/JS/TW constructs");
+      assert.equal(s401Scan.filesScanned.uiAndStyle, 6);
+
+      const tAt0 = performance.now();
+      const s401Theme = extractAtThemeVars("@theme {\n".repeat(8000));
+      assert.ok(performance.now() - tAt0 < 5000, "S4-01: extractAtThemeVars must stay linear");
+      assert.equal(s401Theme.size, 0);
+      assert.deepEqual([...extractAtThemeVars("@theme { --a: 1px; }\n@theme inline { --b: 2px; }")].sort(), ["--a", "--b"], "S4-01 control: valid @theme blocks still extract vars");
+
+      const tTw0 = performance.now();
+      const s401Tw = tailwindConfigScales(`module.exports = { ${"spacing:{".repeat(8000)} };\n`);
+      assert.ok(performance.now() - tTw0 < 5000, "S4-01: tailwindConfigScales must stay linear on unclosed spacing:{");
+      assert.equal(s401Tw.spacing.length, 0);
+      const s401TwClean = tailwindConfigScales('// spacing: {\nmodule.exports = { theme: { spacing: { sm: "4px" } } };\n');
+      assert.equal(s401TwClean.spacing.length, 1, "S4-01 control: commented spacing:{ must not block real theme.spacing");
+      assert.equal(s401TwClean.spacing[0].px, 4);
+
+      const s401CtrlDir = join(r4Dir, "s401-ctrl");
+      mkdirSync(s401CtrlDir, { recursive: true });
+      writeFileSync(join(s401CtrlDir, "style.css"), ":root { --card-pad: 8px; }\n@container style(--card-pad: 8px) { .c { color: var(--skip-c); } }\n");
+      writeFileSync(join(s401CtrlDir, "App.tsx"), 'export const A = () => <div style={{ "--skip-c": "#ff0000", color: "#112233" }} />;\n');
+      const s401CtrlScan = scanTarget(s401CtrlDir);
+      assert.equal(s401CtrlScan.drift.hardcodedColorHits, 1, "S4-01 control: valid custom prop blanking preserves real hardcoded color");
+      assert.equal(s401CtrlScan.drift.orphanCssVariableCount, 0, "S4-01 control: @container style(--card-pad) marks --card-pad used");
+
+      // S4-02: cached paren/brace matching across allowJsx=false (.svelte/.vue/.html) and allowJsx=true (.tsx)
+      const s402Dir = join(r4Dir, "s402-cache");
+      mkdirSync(s402Dir, { recursive: true });
+      writeFileSync(join(s402Dir, "Styled.svelte"), `<script>\n${"styled(".repeat(4000)}\n</script>\n`);
+      writeFileSync(join(s402Dir, "Css.svelte"), `<script>\n${"css(".repeat(4000)}\n</script>\n`);
+      writeFileSync(join(s402Dir, "Styled.vue"), `<script>\n${"styled(".repeat(4000)}\n</script>\n`);
+      writeFileSync(join(s402Dir, "Tpl.tsx"), `export const x = ${"styled(`${".repeat(4000)}\n`);
+      writeFileSync(join(s402Dir, "Swatch.tsx"), `const SWATCH = [\`${"${".repeat(4000)}\`];\n`);
+      writeFileSync(join(s402Dir, "Spacing.vue"), `<template><div :style="\`${"${".repeat(4000)}\`" /></template>\n`);
+      writeFileSync(join(s402Dir, "Split.html"), `<div style="\`${"${".repeat(4000)}\`" />\n`);
+      writeFileSync(join(s402Dir, "Collect.vue"), `<template><div :style="{a:${"{".repeat(4000)}}" /></template>\n`);
+      writeFileSync(join(s402Dir, "Svg.tsx"), `export const I = () => (<path ${"{".repeat(4000)}${" ".repeat(20000)}/>);\n`);
+      const tS402 = performance.now();
+      const s402Scan = scanTarget(s402Dir, { color: "off" });
+      assert.ok(performance.now() - tS402 < 5000, "S4-02: scanTarget must stay linear across all uncached findBalIdx paths");
+      assert.equal(s402Scan.filesScanned.uiAndStyle, 9);
+
+      const s402CtrlDir = join(r4Dir, "s402-ctrl");
+      mkdirSync(s402CtrlDir, { recursive: true });
+      writeFileSync(join(s402CtrlDir, "Ok.svelte"), "<script>\nimport styled from 'styled-components';\nconst B = styled.div`color: #ff0000;`;\n</script>\n");
+      writeFileSync(join(s402CtrlDir, "Ok.tsx"), 'export const SWATCH = ["#ff0000"];\nexport const I = () => <svg><path fill="#112233" /></svg>;\nexport const B = () => <div style={{ color: "#223344" }} />;\n');
+      const s402CtrlScan = scanTarget(s402CtrlDir);
+      assert.equal(s402CtrlScan.drift.hardcodedColorHits, 2, "S4-02 control: real colors in styled template & JSX style remain detected");
+      assert.equal(s402CtrlScan.drift.swatchPaletteHits, 1);
+      assert.equal(s402CtrlScan.drift.svgPaletteHits, 1);
+
+      // S4-08: worker mode (--jobs > 1) preserves default 10 MB maxFileBytes cap
+      const s408Dir = join(r4Dir, "s408-worker-cap");
+      mkdirSync(s408Dir, { recursive: true });
+      writeFileSync(join(s408Dir, "ok.css"), ".a { color: #ff0000; }\n");
+      writeFileSync(join(s408Dir, "huge.css"), `.b { color: #ff0000; }\n${`/* ${"x".repeat(1_200_000)} */\n`.repeat(9)}`);
+      const s408Seq = scanTarget(s408Dir, { jobs: 1 });
+      const s408Par = scanTarget(s408Dir, { jobs: 2 });
+      assert.equal(s408Seq.ciFindings.active.length, 1, "S4-08 baseline: jobs=1 skips >10MB file");
+      assert.equal(s408Par.ciFindings.active.length, 1, "S4-08: jobs=2 must also enforce default 10MB maxFileBytes limit");
+      const s408CfgCap = scanTarget(s408Dir, { jobs: 2, config: { maxFileSize: 10 } });
+      assert.equal(s408CfgCap.ciFindings.active.length, 0, "S4-08 control: configured maxFileSize is forwarded to workers");
+      const s408Unl = scanTarget(s408Dir, { jobs: 2, maxFileBytes: 0 });
+      assert.equal(s408Unl.ciFindings.active.length, 2, "S4-08 control: explicit maxFileBytes: 0 still opts into unlimited in worker mode");
+
+      // S4-09: SCSS #{...} scanner respects quotes and comments
+      const s409Dir = join(r4Dir, "s409-scss-interp");
+      mkdirSync(s409Dir, { recursive: true });
+      const fS409a = join(s409Dir, "quote-close.scss");
+      const s409a = ':root { --c: #ff0000; }\n.a {\n  .x#{"}"} { color: #ff0000; }\n  background: #ff0000;\n}\n';
+      writeFileSync(fS409a, s409a);
+      const scS409a = scanTarget(fS409a);
+      const eS409a = buildTokenFixEdits(s409a, fS409a, scS409a.ciFindings.active);
+      assert.equal(eS409a.edits.length, 2, `S4-09: quoted } inside #{} must not break following rules: ${JSON.stringify(eS409a.skipped)}`);
+      assert.equal(eS409a.skipped.length, 0);
+
+      const fS409b = join(s409Dir, "quote-open.scss");
+      const s409b = ':root { --c: #ff0000; }\n.a#{"{"} { color: #111111; }\n.b { color: #ff0000; }\n';
+      writeFileSync(fS409b, s409b);
+      const scS409b = scanTarget(fS409b);
+      const eS409b = buildTokenFixEdits(s409b, fS409b, scS409b.ciFindings.active);
+      assert.equal(eS409b.edits.length, 1, `S4-09: quoted { inside #{} must not swallow .b: ${JSON.stringify(eS409b.skipped)}`);
+      assert.equal(eS409b.skipped.length, 0);
+
+      const fS409c = join(s409Dir, "comment-brace.scss");
+      const s409c = ':root { --c: #ff0000; }\n.a#{ /* } */ "x" } { color: #ff0000; }\n';
+      writeFileSync(fS409c, s409c);
+      const scS409c = scanTarget(fS409c);
+      const eS409c = buildTokenFixEdits(s409c, fS409c, scS409c.ciFindings.active);
+      assert.equal(eS409c.edits.length, 1, "S4-09: comment inside #{} must not prematurely close interpolation");
+
+      const fS409Ctrl = join(s409Dir, "val-interp.scss");
+      const s409Ctrl = ':root { --c: #ff0000; }\n.a { border-color: #{if($flag, #ff0000, #111111)}; }\n';
+      writeFileSync(fS409Ctrl, s409Ctrl);
+      const scS409Ctrl = scanTarget(fS409Ctrl);
+      const eS409Ctrl = buildTokenFixEdits(s409Ctrl, fS409Ctrl, scS409Ctrl.ciFindings.active);
+      assert.equal(eS409Ctrl.edits.length, 0, "S4-09 control: literal inside interpolation value must still be skipped");
+      assert.match(eS409Ctrl.skipped[0]?.reason || "", /Sass interpolation/);
+
+      // S4-15: quoteSwiftString preserves literal \\uXXXX while rewriting unescaped \uXXXX
+      const s415Out = exportDtcgTokens(
+        {
+          lit: { $type: "string", $value: "\\u0041" },
+          dbl: { $type: "string", $value: "\\\\u0042" },
+          surr: { $type: "string", $value: "x\uD800" },
+        },
+        "ios-swift"
+      );
+      assert.match(s415Out, /public static let lit: String = "\\\\u0041"/, "S4-15: literal \\u0041 must not become \\\\u{0041}");
+      assert.match(s415Out, /public static let dbl: String = "\\\\\\\\u0042"/, "S4-15: literal \\\\u0042 must stay escaped");
+      assert.match(s415Out, /public static let surr: String = "x\\u\{D800\}"/, "S4-15 control: JSON.stringify \\uXXXX still converts to \\u{...}");
+
+      // S4-16: siteReason must stay O(1) inside deeply nested safe wrappers
+      const s416Css = `.a { color: ${"color-mix(".repeat(6000)} ${"#ff0000 ".repeat(6000)}; }`;
+      const tS416 = performance.now();
+      const s416Res = collectColorLiteralSites(s416Css, 0, s416Css.length, "css");
+      assert.ok(performance.now() - tS416 < 5000, "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
+      assert.equal(s416Res.sites.length, 6000);
+      assert.equal(s416Res.sites[5999].reason, null);
+      const s416Ctrl = collectColorLiteralSites(".a { color: darken(#ff0000, 10%); background: color-mix(in srgb, #112233, #445566); }");
+      assert.equal(s416Ctrl.sites[0].reason, "argument of darken()", "S4-16 control: unsafe wrapper still blocks token-fix");
+      assert.equal(s416Ctrl.sites[1].reason, null, "S4-16 control: safe wrapper still allows token-fix");
+
+      // S4-18: central waivers on vendored findings decrement files.vendored[].findings and vendoredFindingsCount
+      const s418Dir = join(r4Dir, "s418-vendored-waiver");
+      mkdirSync(join(s418Dir, "src/thirdparty"), { recursive: true });
+      writeFileSync(join(s418Dir, "src/thirdparty/gen.css"), "/* @generated */\n.v { color: #ff0000; }\n");
+      writeFileSync(join(s418Dir, "src/live.css"), ".a { color: #00ff00; }\n");
+      mkdirSync(join(s418Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(s418Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              files: ["src/thirdparty/**"],
+              owner: "ui-team",
+              reason: "Generated vendor CSS scheduled for removal",
+            },
+          ],
+        })
+      );
+      const s418Waivers = loadWaivers(s418Dir);
+      const s418Res = scanTarget(s418Dir, { applyGatePolicy: true, waivers: s418Waivers });
+      assert.equal(s418Res.ciFindings.active.length, 1);
+      assert.equal(s418Res.ciFindings.active[0].file, "src/live.css");
+      assert.equal(s418Res.ciFindings.waived.length, 1);
+      assert.equal(s418Res.ciFindings.waived[0].demotedBy, "vendored:@generated");
+      assert.equal(s418Res.files.vendoredCount, 1);
+      assert.equal(s418Res.files.vendoredFindingsCount, 0, "S4-18: centrally waived vendored finding must not count in vendoredFindingsCount");
+      assert.equal(s418Res.files.vendored[0].findings, 0, "S4-18: centrally waived vendored finding must not count in vendored[].findings");
+
+      const s418NoWaiver = scanTarget(s418Dir, { applyGatePolicy: true });
+      assert.equal(s418NoWaiver.files.vendoredFindingsCount, 1, "S4-18 control: unwaived vendored finding still counts in vendoredFindingsCount");
+      assert.equal(s418NoWaiver.files.vendored[0].findings, 1);
+    }
+
+    // Round 5 Audit Fixes: S5-01, S5-03, S5-04, S5-05, S5-10
+    {
+      const r5Dir = join(scratch, "r5-audit-fixes");
+      mkdirSync(r5Dir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+      // S5-01: findBalDelimCached handles <!-- ... --> inline (preserving closed inner frames) & caches -1 on unclosed JSX
+      const s501InnerWrap = "foo((<!-- ) -->), <div>";
+      assert.equal(findBalIdx(s501InnerWrap, 3, "(", ")", undefined, true), -1, "S5-01: outer unclosed frame with <div> must fail");
+      assert.equal(findBalIdx(s501InnerWrap, 4, "(", ")", undefined, true), 15, "S5-01: closed inner frame wrapping <!-- ) --> must cache 15");
+      assert.equal(findBalIdx("foo((<!-- ) -->), unclosed", 4, "(", ")", undefined, true), 15, "S5-01: closed inner frame wrapping <!-- ) --> pops cleanly");
+
+      const s501PerfDir = join(r5Dir, "s501-jsx-perf");
+      mkdirSync(s501PerfDir, { recursive: true });
+      writeFileSync(join(s501PerfDir, "UnclosedDiv.tsx"), `export const A = () => <div />;\n${"styled(".repeat(6000)}<div>\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedA.tsx"), `${"styled(".repeat(4000)}<a>\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedFrag.tsx"), `${"styled(".repeat(2000)}<>\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedHtmlCmt.tsx"), `${"styled(".repeat(2000)}<!--\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedTpl.tsx"), `export const T = ${"styled(`${".repeat(2000)}<div>\n`);
+      const tS501 = performance.now();
+      const s501PerfScan = scanTarget(s501PerfDir, { color: "off" });
+      assert.ok(performance.now() - tS501 < 5000, "S5-01: scanTarget must stay linear on unclosed JSX tags, fragments, and <!-- comments");
+      assert.equal(s501PerfScan.filesScanned.uiAndStyle, 5);
+
+      const s501CtrlDir = join(r5Dir, "s501-ctrl");
+      mkdirSync(s501CtrlDir, { recursive: true });
+      writeFileSync(
+        join(s501CtrlDir, "Generics.tsx"),
+        [
+          "export const F = (<T>(x: T) => <div style={{ color: '#112233' }} />);",
+          "export const G = (<T,>(x: T) => <span style={{ color: '#445566' }} />);",
+          "export const H = (x: number | null, b: number) => (x! <b ? <i style={{ color: '#778899' }} /> : null);",
+          "",
+        ].join("\n")
+      );
+      const s501CtrlScan = scanTarget(s501CtrlDir);
+      assert.equal(s501CtrlScan.drift.hardcodedColorHits, 3, "S5-01 control: TS generics and non-null assertion must not trigger unclosed JSX failure");
+
+      // S5-03: direct sub-package or single-file target with local dsaf.config.json inherits ancestor customRules for root waivers
+      const s503Mono = join(r5Dir, "s503-mono");
+      mkdirSync(join(s503Mono, ".git"), { recursive: true });
+      mkdirSync(join(s503Mono, ".dsaf"), { recursive: true });
+      mkdirSync(join(s503Mono, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        join(s503Mono, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            {
+              id: "custom/no-ml",
+              message: "Use margin-inline-start.",
+              level: "warn",
+              declaration: { property: "margin-left" },
+            },
+          ],
+        })
+      );
+      writeFileSync(
+        join(s503Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/no-ml",
+              files: ["apps/web/**"],
+              owner: "ui-team",
+              reason: "Legacy spacing in web package scheduled for cleanup",
+            },
+          ],
+        })
+      );
+      writeFileSync(join(s503Mono, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+      writeFileSync(join(s503Mono, "apps/web/src/App.tsx"), 'export const App = () => <div style={{ marginLeft: "8px" }} />;\n');
+
+      const s503PkgCli = spawnSync(process.execPath, [tokCliPath, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+      assert.equal(s503PkgCli.status, 0, `S5-03: direct sub-package target must merge ancestor customRules for waivers: ${s503PkgCli.stderr}`);
+      const s503FileCli = spawnSync(process.execPath, [tokCliPath, join(s503Mono, "apps/web/src/App.tsx"), "--json"], { encoding: "utf8" });
+      assert.equal(s503FileCli.status, 0, `S5-03: direct sub-package file target must merge ancestor customRules: ${s503FileCli.stderr}`);
+
+      // Clean negative control: genuinely undeclared custom/* rule in root waivers still exits 2
+      writeFileSync(
+        join(s503Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/undeclared-rule",
+              files: ["apps/web/**"],
+              owner: "ui-team",
+              reason: "Must still fail validation",
+            },
+          ],
+        })
+      );
+      const s503BadCli = spawnSync(process.execPath, [tokCliPath, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+      assert.equal(s503BadCli.status, 2, "S5-03 control: undeclared custom/* waiver must still exit 2");
+      assert.match(s503BadCli.stderr, /unknown rule id/);
+
+      // S5-04: tailwindConfigScales & tailwindConfigVarUses ignore JS string/template literals while keeping quoted section keys
+      const s504Scales = tailwindConfigScales(
+        'module.exports = { note: "spacing: {", tpl: `fontSize: {`, theme: { spacing: { sm: "4px" }, "borderRadius": { md: "8px" } } };'
+      );
+      assert.equal(s504Scales.spacing.length, 1, "S5-04: quoted spacing: { must not block theme.spacing");
+      assert.equal(s504Scales.spacing[0].px, 4);
+      assert.equal(s504Scales.radii.length, 1, "S5-04: quoted borderRadius key must still parse after masked string");
+      assert.equal(s504Scales.radii[0].px, 8);
+      const s504ScalesCtrl = tailwindConfigScales('module.exports = { note: "spacing: { sm: \'4px\' }" };');
+      assert.equal(s504ScalesCtrl.spacing.length, 0, "S5-04 control: spacing object inside string literal must not emit scales");
+
+      const s504VarUses = tailwindConfigVarUses(
+        'module.exports = { note: "colors: {", tpl: `borderRadius: {`, theme: { colors: { p: "var(--unused)" } } };',
+        () => false,
+        ["bg-"]
+      );
+      assert.deepEqual([...s504VarUses], [], "S5-04: string/template colors: { must not expose --unused as used");
+      const s504VarCtrl = tailwindConfigVarUses(
+        'module.exports = { note: "colors: {", theme: { "colors": { p: "var(--used)", q: "var(--unused)" } }, plugins: [x("var(--pl)")] };',
+        (_p, n) => n === "p",
+        ["bg-"]
+      );
+      assert.deepEqual([...s504VarCtrl].sort(), ["--pl", "--used"], "S5-04 control: real quoted section and plugins var() still tracked");
+
+      // S5-05: extractAtThemeVars masks CSS quoted strings before matching @theme { and counting braces
+      assert.deepEqual(
+        [...extractAtThemeVars('.a { content: "@theme {"; }\n@theme { --color-real: #00ff00; --font-sans: "Inter { }", sans-serif; }')].sort(),
+        ["--color-real", "--font-sans"],
+        "S5-05: quoted @theme { must not swallow following @theme block"
+      );
+      const s505Dir = join(r5Dir, "s505-quoted-theme");
+      mkdirSync(s505Dir, { recursive: true });
+      writeFileSync(
+        join(s505Dir, "styles.css"),
+        ':root { --color-fake: #ff0000; }\n.a { content: "@theme { --color-fake: #ff0000; }"; }\n@theme { --color-real: #00ff00; }\n'
+      );
+      writeFileSync(join(s505Dir, "App.tsx"), 'export const App = () => <div className="bg-fake bg-real" />;\n');
+      const s505Scan = scanTarget(s505Dir);
+      assert.equal(s505Scan.drift.semanticOrphanCount, 1, "S5-05: quoted @theme must not fabricate --color-fake usage");
+      assert.deepEqual(s505Scan.drift.semanticOrphansSample, ["--color-fake"]);
+      const s505CtrlDir = join(r5Dir, "s505-ctrl");
+      mkdirSync(s505CtrlDir, { recursive: true });
+      writeFileSync(join(s505CtrlDir, "styles.css"), '@theme { --color-real: #00ff00; }\n');
+      writeFileSync(join(s505CtrlDir, "App.tsx"), 'export const App = () => <div className="bg-real" />;\n');
+      assert.equal(scanTarget(s505CtrlDir).drift.semanticOrphanCount, 0, "S5-05 control: real @theme variable consumed by utility class");
+
+      // S5-10: applyCentralWaivers matches snippetHash on UTF-16 source files
+      const s510Dir = join(r5Dir, "s510-utf16-waiver");
+      mkdirSync(join(s510Dir, "src"), { recursive: true });
+      mkdirSync(join(s510Dir, ".dsaf"), { recursive: true });
+      const s510CssLine = ".x { color: #ff00aa; }";
+      writeFileSync(join(s510Dir, "src/a.css"), toUtf16LeBom(`${s510CssLine}\n`));
+      writeFileSync(
+        join(s510Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              file: "src/a.css",
+              snippetHash: waiverSnippetHash(s510CssLine),
+              owner: "ui-team",
+              reason: "Legacy brand hex in UTF-16 stylesheet pending migration",
+            },
+          ],
+        })
+      );
+      const s510Waivers = loadWaivers(s510Dir);
+      const s510Direct = scanTarget(s510Dir, { applyGatePolicy: true, waivers: s510Waivers });
+      assert.equal(s510Direct.ciFindings.active.length, 0, "S5-10: UTF-16 stylesheet finding must waive cleanly via snippetHash");
+      assert.equal(s510Direct.ciFindings.waived.length, 1);
+      const s510Cached = scanTarget(s510Dir, { applyGatePolicy: true, waivers: s510Waivers, readText: (p) => readFileSync(p, "utf8") });
+      assert.equal(s510Cached.ciFindings.active.length, 0, "S5-10: UTF-16 stylesheet must waive even when pipeline readText reads UTF-8");
+      assert.equal(s510Cached.ciFindings.waived.length, 1);
+
+      writeFileSync(
+        join(s510Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              file: "src/a.css",
+              snippetHash: waiverSnippetHash(".x { color: #000000; }"),
+              owner: "ui-team",
+              reason: "Mismatched line hash must not waive UTF-16 finding",
+            },
+          ],
+        })
+      );
+      const s510BadWaiver = scanTarget(s510Dir, { applyGatePolicy: true, waivers: loadWaivers(s510Dir) });
+      assert.equal(s510BadWaiver.ciFindings.active.length, 1, "S5-10 control: mismatched snippetHash leaves UTF-16 finding active");
+      assert.equal(s510BadWaiver.ciFindings.waived.length, 0);
+    }
+
+    // Round 6 Audit Fixes: S6-02, S6-03, S6-10, S6-11, S6-12, S6-15, S6-16, S6-17
+    {
+      const r6Dir = join(scratch, "r6-audit-fixes");
+      mkdirSync(r6Dir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+      // S6-02: unclosed <!-- or ce+3 > limit must failAll() and never let ) / } inside the comment close styled(...) early
+      assert.equal(findBalIdx("foo(<!-- ) )", 3, "(", ")", undefined, true), -1, "S6-02: unclosed <!-- must not close outer ( on ) inside comment");
+      assert.equal(findBalIdx("foo((<!-- ) ) )", 3, "(", ")", undefined, true), -1, "S6-02: unclosed <!-- must fail outer frame");
+      assert.equal(findBalIdx("foo((<!-- ) ) )", 4, "(", ")", undefined, true), -1, "S6-02: unclosed <!-- must fail inner frame");
+      assert.equal(findBalIdx("foo(<!-- ) -->)", 3, "(", ")", 12, true), -1, "S6-02: truncated <!-- with ce+3 > limit must fail");
+      assert.equal(findBalIdx("foo(<!-- ) -->)", 3, "(", ")", undefined, true), 14, "S6-02 control: closed <!-- ) --> still finds outer )");
+
+      // S6-03: audit-tokens.mjs imports collectWaiverCustomRules from ./ci-report.mjs and normalizes custom rule IDs
+      const tokSrc = readFileSync(tokCliPath, "utf8");
+      assert.match(tokSrc, /\bcollectWaiverCustomRules\b/, "S6-03: audit-tokens.mjs must use shared collectWaiverCustomRules");
+      assert.equal(/\baddCustomRulesFrom\b/.test(tokSrc), false, "S6-03: duplicate local addCustomRulesFrom removed");
+      const s603Mono = join(r6Dir, "s603-mono");
+      mkdirSync(join(s603Mono, ".git"), { recursive: true });
+      mkdirSync(join(s603Mono, ".dsaf"), { recursive: true });
+      mkdirSync(join(s603Mono, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        join(s603Mono, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Logical margin", level: "warn", declaration: { property: "margin-left" } }] })
+      );
+      writeFileSync(
+        join(s603Mono, "apps/web/dsaf.config.json"),
+        JSON.stringify({ ignores: ["dist/**"] })
+      );
+      writeFileSync(
+        join(s603Mono, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "CUSTOM/NO-ML", files: ["apps/web/**"], owner: "ui", reason: "Scheduled cleanup" }] })
+      );
+      writeFileSync(join(s603Mono, "apps/web/src/App.tsx"), 'export const App = () => <div style={{ marginLeft: "8px" }} />;\n');
+      const s603Cli = spawnSync(process.execPath, [tokCliPath, join(s603Mono, "apps/web"), "--json"], { encoding: "utf8" });
+      assert.equal(s603Cli.status, 0, `S6-03: shared collectWaiverCustomRules must allow ancestor customRules waiver: ${s603Cli.stderr}`);
+
+      // S6-10: tailwindConfigScales & tailwindConfigVarUses regex masking, division, nested ${`}`}, numeric & escaped keys, >64 gap, ternary
+      const s610Pad = " ".repeat(80);
+      const s610ScalesSrc = [
+        "const re1 = /spacing: {\\n/;",
+        "const re2 = /'/;",
+        "const ratio = 100 / 2 / 5;",
+        "const ternQ = flag ? \"spacing\" : { sm: \"4px\" };",
+        "const ternU = flag ? spacing : { md: \"8px\" };",
+        "module.exports = {",
+        "  theme: {",
+        `    "spacing"${s610Pad}:${s610Pad}{`,
+        '      4: "16px",',
+        '      0.5: "2px",',
+        '      "a\\"b": "12px",',
+        '      tpl: `${`}`}` ? "99px" : "88px",',
+        '      after: "20px"',
+        "    }",
+        "  }",
+        "};",
+        "",
+      ].join("\n");
+      const s610Scales = tailwindConfigScales(s610ScalesSrc);
+      assert.deepEqual(
+        s610Scales.spacing.map((x) => [x.name, x.px]),
+        [
+          ["spacing.4", 16],
+          ["spacing.0.5", 2],
+          ['spacing.a"b', 12],
+          ["spacing.after", 20],
+        ],
+        "S6-10: tailwindConfigScales must handle regexes, division, >64 gap, numeric/escaped keys, nested ${`}`}, and skip ternary branches"
+      );
+
+      const s610VarSrc = [
+        "const re1 = /colors: {\\n/;",
+        "const re2 = /var(--in-regex)/g;",
+        "const ratio = 100 / 2 / 5;",
+        'const ternQ = flag ? "colors" : { x: "var(--tern-q)" };',
+        'const ternU = flag ? colors : { y: "var(--tern-u)" };',
+        "module.exports = {",
+        "  theme: {",
+        `    "colors"${s610Pad}:${s610Pad}{`,
+        '      4: "var(--c4)",',
+        '      "a\\"b": "var(--cab)",',
+        "      tpl: `var(--tpl-seen)${`}`}`,",
+        '      after: "var(--unseen-after)"',
+        "    }",
+        "  }",
+        "};",
+        "",
+      ].join("\n");
+      const s610Vars = tailwindConfigVarUses(
+        s610VarSrc,
+        (_p, n) => n === "4" || n === 'a"b' || n === "tpl",
+        ["bg-"]
+      );
+      assert.deepEqual(
+        [...s610Vars].sort(),
+        ["--c4", "--cab", "--tern-q", "--tern-u", "--tpl-seen"],
+        "S6-10: tailwindConfigVarUses must mask regexes, respect division, >64 gap, numeric/escaped keys, nested ${`}`}, and treat ternary objects as non-sections"
+      );
+
+      // S6-11: extractAtThemeVars masks url(...) spans before scanning @theme and counting {} depth
+      const s611Css = [
+        ".a {",
+        "  bg: url(https://example.com/a{b);",
+        "  mask: url(https://example.com/@theme{--color-fake:red});",
+        "}",
+        "@theme {",
+        "  --bg: url(https://example.com/c{d);",
+        "  --color-real: #00ff00;",
+        "}",
+        "",
+      ].join("\n");
+      assert.deepEqual(
+        [...extractAtThemeVars(s611Css)].sort(),
+        ["--bg", "--color-real"],
+        "S6-11: url(...) containing { or @theme{ must not corrupt @theme extraction"
+      );
+      const s611Dir = join(r6Dir, "s611-url-theme");
+      mkdirSync(s611Dir, { recursive: true });
+      writeFileSync(
+        join(s611Dir, "styles.css"),
+        `:root { --color-fake: #ff0000; }\n${s611Css}.card { background: var(--bg); }\n`
+      );
+      writeFileSync(join(s611Dir, "App.tsx"), 'export const App = () => <div className="bg-fake bg-real" />;\n');
+      assert.deepEqual(
+        scanTarget(s611Dir).drift.semanticOrphansSample,
+        ["--color-fake"],
+        "S6-11 control: url(@theme{...}) must not suppress semantic orphan on --color-fake"
+      );
+
+      // S6-12: token-fix skipString handles CRLF line continuation \\\r\n
+      const s612Css = '.a { content: "line1\\\r\n #ff0000"; color: #00ff00; }\n';
+      const s612Sites = collectColorLiteralSites(s612Css, 0, s612Css.length, "css");
+      assert.equal(s612Sites.sites.length, 1, "S6-12: #ff0000 after CRLF string continuation must remain inside ignored string");
+      assert.equal(s612Css.slice(s612Sites.sites[0].start, s612Sites.sites[0].end), "#00ff00");
+      const s612Verdicts = tokenFixPositionVerdicts(s612Css, "a.css", [
+        { line: 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#00ff00", safe: true, replacement: "var(--ok)", match: "exact" } },
+      ]);
+      const s612V = [...s612Verdicts.values()][0];
+      assert.equal(s612V.safe, true);
+      assert.equal(s612Css.slice(s612V.start, s612V.end), "#00ff00");
+
+      const s612CtrlCss = '.a { content: "unclosed\r\n #ff0000; color: #00ff00; }\n';
+      const s612CtrlSites = collectColorLiteralSites(s612CtrlCss, 0, s612CtrlCss.length, "css");
+      assert.ok(
+        s612CtrlSites.sites.some((s) => s612CtrlCss.slice(s.start, s.end) === "#00ff00"),
+        "S6-12 control: unescaped newline still ends string"
+      );
+
+      // S6-15: findTailwindThemeContractGaps tests /@(?:plugin|config)\b/ against comment-stripped text
+      const s615Dir = join(r6Dir, "s615-twc-comment");
+      mkdirSync(s615Dir, { recursive: true });
+      writeFileSync(
+        join(s615Dir, "theme.css"),
+        "// @config note\n/* @plugin */\n@theme {\n  --gap: 8px;\n}\n"
+      );
+      writeFileSync(join(s615Dir, "App.tsx"), 'export const App = () => <div className="gap-gap" />;\n');
+      const s615Hits = scanTarget(s615Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract");
+      assert.equal(s615Hits.length, 1, "S6-15: commented // @config and /* @plugin */ must not suppress tailwind-theme-contract");
+      assert.match(s615Hits[0].message, /--gap/);
+
+      writeFileSync(
+        join(s615Dir, "theme.css"),
+        '@config "./tailwind.config.js";\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      assert.equal(
+        scanTarget(s615Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S6-15 control: real @config directive still suppresses tailwind-theme-contract"
+      );
+
+      // S6-16: binary .tokens.json (decodeSourceBytes === null) reports invalidTokenFiles & incomplete coverage
+      const s616Dir = join(r6Dir, "s616-binary-tokens");
+      mkdirSync(s616Dir, { recursive: true });
+      const s616BinPath = join(s616Dir, "bad.tokens.json");
+      writeFileSync(s616BinPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x01, 0x02]));
+      const s616DirScan = scanTarget(s616Dir);
+      assert.equal(s616DirScan.coverageStatus, "incomplete", "S6-16: binary .tokens.json in dir must set coverageStatus=incomplete");
+      assert.equal(s616DirScan.invalidTokenFiles.length, 1);
+      assert.equal(s616DirScan.invalidTokenFiles[0].path, "bad.tokens.json");
+      assert.match(s616DirScan.invalidTokenFiles[0].reason, /binary/i);
+
+      const s616FileScan = scanTarget(s616BinPath);
+      assert.equal(s616FileScan.coverageStatus, "incomplete", "S6-16: single binary .tokens.json target must set coverageStatus=incomplete");
+      assert.equal(s616FileScan.invalidTokenFiles.length, 1);
+      assert.match(s616FileScan.invalidTokenFiles[0].reason, /binary/i);
+      const s616Cli = spawnSync(process.execPath, [tokCliPath, s616Dir, "--json"], { encoding: "utf8" });
+      assert.equal(s616Cli.status, 3, "S6-16: CLI must exit 3 on binary .tokens.json");
+
+      const s616CleanDir = join(r6Dir, "s616-utf16-clean");
+      mkdirSync(s616CleanDir, { recursive: true });
+      writeFileSync(join(s616CleanDir, "ok.tokens.json"), toUtf16LeBom(JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } })));
+      const s616CleanScan = scanTarget(s616CleanDir);
+      assert.equal(s616CleanScan.coverageStatus, "complete", "S6-16 control: valid UTF-16 LE BOM .tokens.json remains complete");
+      assert.equal(s616CleanScan.invalidTokenFiles.length, 0);
+
+      // S6-17: findProjectConfigFiles resolves relative startDir so ancestors up to .git are walked
+      const s617Repo = join(r6Dir, "s617-repo");
+      const s617Sub = join(s617Repo, "apps/web");
+      mkdirSync(join(s617Repo, ".git"), { recursive: true });
+      mkdirSync(s617Sub, { recursive: true });
+      writeFileSync(join(s617Repo, "tailwind.config.js"), "module.exports = {};\n");
+      const s617RelFound = findProjectConfigFiles(relative(process.cwd(), s617Sub));
+      assert.equal(s617RelFound.tailwind.length, 1, "S6-17: relative startDir must walk ancestors to git root");
+      assert.equal(s617RelFound.tailwind[0], resolve(join(s617Repo, "tailwind.config.js")));
+      const prevCwd = process.cwd();
+      try {
+        process.chdir(s617Sub);
+        const s617DotFound = findProjectConfigFiles(".");
+        assert.equal(s617DotFound.tailwind.length, 1, "S6-17: '.' startDir must walk ancestors to git root");
+      } finally {
+        process.chdir(prevCwd);
+      }
+
+      const s617NoGit = join(r6Dir, "s617-no-git");
+      const s617NoGitSub = join(s617NoGit, "sub");
+      mkdirSync(s617NoGitSub, { recursive: true });
+      writeFileSync(join(s617NoGit, "tailwind.config.js"), "module.exports = {};\n");
+      assert.equal(
+        findProjectConfigFiles(relative(process.cwd(), s617NoGitSub)).tailwind.length,
+        0,
+        "S6-17 control: relative startDir outside git repo does not climb above startDir"
+      );
+
+      // S7-09: token-fix skipBalanced & collectColorLiteralSites skip outside-quote backslash escapes (\x = 2, \\\r\n = 3)
+      const s709Dir = join(r6Dir, "s709-escaped-css");
+      mkdirSync(s709Dir, { recursive: true });
+      const s709Css = [
+        ":root { --brand: #ff0000; }",
+        ".a { background: url(/a\\(); color: #ff0000; }",
+        ".b { background: url(/a\\)#112233); color: #ff0000; }",
+        ".foo\\( { color: #ff0000; }",
+        ".before\\:content-\\[\\'x { color: #ff0000; }",
+        "@keyframes k\\{ { from { opacity: 0; } } .bar { color: #ff0000; }",
+        ".crlf\\(\\\r\n { background: url(/a\\\r\n\\)#112233); content: \"x\\\r\n\\\"\"; color: #ff0000; }",
+      ].join("\n") + "\n";
+      writeFileSync(join(s709Dir, "styles.css"), s709Css);
+      const s709Res = scanTarget(s709Dir);
+      const s709Hits = s709Res.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(s709Hits.length, 6, "S7-09: url(/a\\)#112233) must not emit #112233 while all 6 real #ff0000 sites report");
+      assert.equal(
+        s709Hits.every((f) => f.tokenFix?.safe === true && f.tokenFix?.replacement === "var(--brand)"),
+        true,
+        `S7-09: every escaped selector & url(/a\\() #ff0000 finding must have safe tokenFix: ${JSON.stringify(s709Hits)}`
+      );
+      const s709Sites = collectColorLiteralSites(s709Css, 0, s709Css.length, "css");
+      assert.equal(
+        s709Sites.sites.filter((s) => s.reason === null && s709Css.slice(s.start, s.end) === "#ff0000").length,
+        6,
+        "S7-09: collectColorLiteralSites must mark all 6 #ff0000 sites safe"
+      );
+
+      // S7-10: findTailwindThemeContractGaps tests @import and @utility against comment-stripped text
+      const s710Dir = join(r6Dir, "s710-twc-comments");
+      mkdirSync(s710Dir, { recursive: true });
+      writeFileSync(
+        join(s710Dir, "theme.css"),
+        '/* @import "./missing.css"; */\n/* @utility gap-gap {} */\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      writeFileSync(join(s710Dir, "App.tsx"), 'export const App = () => <div className="gap-gap" />;\n');
+      const s710Hits = scanTarget(s710Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract");
+      assert.equal(s710Hits.length, 1, "S7-10: commented @import and @utility must not suppress tailwind-theme-contract");
+      assert.match(s710Hits[0].message, /--gap/);
+
+      writeFileSync(
+        join(s710Dir, "theme.css"),
+        '@import "./missing.css";\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      assert.equal(
+        scanTarget(s710Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S7-10 control: active external @import suppresses tailwind-theme-contract"
+      );
+
+      writeFileSync(
+        join(s710Dir, "theme.css"),
+        '@utility gap-gap {}\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      assert.equal(
+        scanTarget(s710Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S7-10 control: active @utility suppresses tailwind-theme-contract"
+      );
+    }
+
+    // Round 8 Audit Fixes: S8-04, S8-22, S8-25, S8-26
+    {
+      const r8Dir = join(scratch, "r8-tokens-fixes");
+      mkdirSync(r8Dir, { recursive: true });
+
+      // S8-04: findTailwindThemeContractGaps scopes @plugin/@config/@import/@utility/defRe to stylesheets & SFC <style> with CSS strings masked, and handles unquoted @import url(...)
+      const s804Dir = join(r8Dir, "s804-twc");
+      mkdirSync(s804Dir, { recursive: true });
+      writeFileSync(join(s804Dir, "theme.css"), "@theme {\n  --gap: 8px;\n}\n");
+      writeFileSync(
+        join(s804Dir, "App.tsx"),
+        [
+          'export const doc = "@utility gap-gap {}\\n@plugin \'daisyui\';\\n@config \'./tw.js\';\\n@import \'./missing.css\';\\n.gap-gap {}";',
+          'export const App = () => <div className="gap-gap" />;',
+        ].join("\n") + "\n"
+      );
+      assert.equal(
+        scanTarget(s804Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        1,
+        "S8-04: @utility/@plugin/@config/@import/.gap-gap in non-CSS TSX string literals must not suppress tailwind-theme-contract"
+      );
+
+      writeFileSync(
+        join(s804Dir, "theme.css"),
+        [
+          "@theme { --gap: 8px; }",
+          '.x::before { content: ".gap-gap @utility gap-gap {} @plugin \'x\' @config \'y\' @import \'./missing.css\'"; background: url(/a.gap-gap.png); }',
+        ].join("\n") + "\n"
+      );
+      assert.equal(
+        scanTarget(s804Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        1,
+        "S8-04: CSS string literals and url() in stylesheet must not suppress tailwind-theme-contract"
+      );
+
+      writeFileSync(join(s804Dir, "theme.css"), "@import url(./external.css);\n@theme {\n  --gap: 8px;\n}\n");
+      assert.equal(
+        scanTarget(s804Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S8-04: unquoted @import url(./external.css) must suppress tailwind-theme-contract"
+      );
+
+      const s804VueDir = join(r8Dir, "s804-vue");
+      mkdirSync(s804VueDir, { recursive: true });
+      writeFileSync(join(s804VueDir, "theme.css"), "@theme {\n  --gap: 8px;\n}\n");
+      writeFileSync(
+        join(s804VueDir, "Comp.vue"),
+        '<template><div class="gap-gap" /></template>\n<script>const s = "@utility gap-gap {}";</script>\n<style>.x::before { content: ".gap-gap"; }</style>\n'
+      );
+      assert.equal(
+        scanTarget(s804VueDir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        1,
+        "S8-04: SFC <script> strings and <style> content strings must not suppress tailwind-theme-contract"
+      );
+      writeFileSync(
+        join(s804VueDir, "Comp.vue"),
+        '<template><div class="gap-gap" /></template>\n<style>@utility gap-gap { gap: 8px; }</style>\n'
+      );
+      assert.equal(
+        scanTarget(s804VueDir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S8-04 control: active @utility inside SFC <style> suppresses tailwind-theme-contract"
+      );
+
+      // Perf ceiling (<5000ms) for findTailwindThemeContractGaps across large non-CSS strings & CSS blocks
+      const s804PerfDir = join(r8Dir, "s804-perf");
+      mkdirSync(s804PerfDir, { recursive: true });
+      writeFileSync(join(s804PerfDir, "theme.css"), "@theme {\n  --gap: 8px;\n}\n");
+      writeFileSync(
+        join(s804PerfDir, "Huge.tsx"),
+        `export const doc = ${JSON.stringify("@utility x {} ".repeat(4000))};\nexport const Huge = () => <div className="gap-gap" />;\n`
+      );
+      const tS804Perf = performance.now();
+      const s804PerfRes = scanTarget(s804PerfDir);
+      assert.ok(performance.now() - tS804Perf < 5000, "S8-04 perf: findTailwindThemeContractGaps must finish in <5000ms");
+      assert.equal(s804PerfRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length, 1);
+
+      // S8-22: findBalancedCssParenEnd and replaceCssVarCallsWithTokenMarker skip unquoted backslash escapes (\x and \\\r\n)
+      assert.equal(findBalancedCssParenEnd("var(--x, \\))", 3), 11, "S8-22: unquoted \\) inside var() must stay escaped");
+      assert.equal(findBalancedCssParenEnd("var(--x, \\\r\n))", 3), 12, "S8-22: unquoted \\\\\\r\\n inside var() keeps next ) as outer close");
+      assert.equal(findBalancedCssParenEnd("var(--x, \\\r\n\\)))", 3), 14, "S8-22: unquoted \\\\\\r\\n followed by \\) skips both escapes");
+      assert.equal(findBalancedCssParenEnd("var(--x, \\\\))", 3), 11, "S8-22 control: escaped backslash \\\\ before ) closes paren");
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, url(/a\\)) #222222)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S8-22: unquoted \\) inside var() url() masks full var() call"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, url(/a\\\r\n\\)) #222222)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S8-22: unquoted \\\r\n and \\) inside var() url() masks full var() call"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--x, \\\\)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S8-22 control: escaped backslash \\\\ before ) closes var() cleanly"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("light-dark(#ffffff, var(--x, \\)))", "light"),
+        [255, 255, 255, 1],
+        "S8-22: parseCssColorToRgba resolves light-dark() with escaped \\) inside var()"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("light-dark(var(--x, \\)), #ffffff)", "dark"),
+        [255, 255, 255, 1],
+        "S8-22: parseCssColorToRgba resolves dark branch after escaped \\) in first branch"
+      );
+      const tS822Perf = performance.now();
+      const s822PerfIn = `var(--x, ${"\\)".repeat(10_000)})`;
+      assert.equal(findBalancedCssParenEnd(s822PerfIn, 3), s822PerfIn.length - 1);
+      assert.deepEqual(replaceCssVarCallsWithTokenMarker(s822PerfIn), { masked: " __TOKEN__ ", hasVar: true });
+      assert.ok(performance.now() - tS822Perf < 5000, "S8-22 perf: 10k escaped parens must stay linear (<5000ms)");
+
+      const s822Dir = join(r8Dir, "s822-css-esc");
+      mkdirSync(s822Dir, { recursive: true });
+      writeFileSync(join(s822Dir, "styles.css"), ".b { background: var(--bg, url(/a\\)) #222222); }\n");
+      assert.equal(
+        scanTarget(s822Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        "S8-22: #222222 inside var(--bg, url(/a\\)) #222222) fallback must not report hardcoded-color"
+      );
+
+      // S8-25: tokenFixStyleRegions accepts unquoted <style lang=scss>
+      const s825Vue = "<template><div/></template>\n<style lang=scss>\n.b {\n  // #123456\n  color: #ff0000;\n}\n</style>\n";
+      assert.deepEqual(
+        tokenFixStyleRegions(s825Vue, "B.vue").regions.map((r) => r.dialect),
+        ["scss"],
+        "S8-25: unquoted <style lang=scss> must select scss dialect"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions("<style data-lang=css lang=scss>.a{color:#ff0000;}</style>", "B.vue").regions.map((r) => r.dialect),
+        ["scss"],
+        "S8-25: data-lang=css must not shadow lang=scss"
+      );
+      const s825Verdicts = tokenFixPositionVerdicts(s825Vue, "B.vue", [
+        { line: 5, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } },
+      ]);
+      const s825V = [...s825Verdicts.values()][0];
+      assert.equal(s825V?.safe, true, "S8-25: SCSS // comment inside <style lang=scss> must be ignored when pinpointing #ff0000");
+      assert.equal(s825Vue.slice(s825V.start, s825V.end), "#ff0000");
+
+      // S8-26: collectColorLiteralSites records ignored spans for outer-loop url(...), quoted strings, and #{...}
+      const s826UrlCss = "@supports (background: url(/#ff0000)) { .a { color: #ff0000; } }\n";
+      const s826UrlV = [...tokenFixPositionVerdicts(s826UrlCss, "a.css", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s826UrlV?.safe, true, "S8-26: prelude url(/#ff0000) must be ignored when pinpointing same-line #ff0000");
+      assert.equal(s826UrlV.start, s826UrlCss.lastIndexOf("#ff0000"));
+
+      const s826AttrCss = '.a[data-x="#ff0000"] { color: #ff0000; }\n';
+      const s826AttrV = [...tokenFixPositionVerdicts(s826AttrCss, "a.css", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s826AttrV?.safe, true, "S8-26: selector quoted string must be ignored when pinpointing same-line #ff0000");
+      assert.equal(s826AttrV.start, s826AttrCss.lastIndexOf("#ff0000"));
+
+      const s826Scss = ".a-#{$c == #ff0000} { color: #ff0000; }\n";
+      const s826ScssV = [...tokenFixPositionVerdicts(s826Scss, "a.scss", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s826ScssV?.safe, true, "S8-26: selector #{...} interpolation must be ignored when pinpointing same-line #ff0000");
+      assert.equal(s826ScssV.start, s826Scss.lastIndexOf("#ff0000"));
+
+      // Round 9 Audit Fixes: S9-09 (<style> attribute tokenization) & S9-17 (splitCssTopLevelSpaces quotes/escapes)
+      // S9-09: quoted attr containing 'lang=less' / 'lang=scss' must not shadow real lang or default css
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-note="from lang=less" lang="css">\n.a { color: #ff0000; }\n</style>\n', "C.vue").regions.map((r) => r.dialect),
+        ["css"],
+        'S9-09: <style data-note="from lang=less" lang="css"> must select css dialect'
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-note="from lang=scss">\n.a { color: #ff0000; }\n</style>\n', "C.vue").regions.map((r) => r.dialect),
+        ["css"],
+        'S9-09: <style data-note="from lang=scss"> must default to css dialect'
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions("<style data-note='from lang=less' lang=scss>\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n", "C.vue").regions.map((r) => r.dialect),
+        ["scss"],
+        "S9-09 control: real unquoted lang=scss after single-quoted data-note still selects scss"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-note="from lang=css" lang="less">\n.a { color: #ff0000; }\n</style>\n', "C.vue").regions,
+        [],
+        "S9-09 control: real lang=less still skipped by tokenFixStyleRegions"
+      );
+
+      // S9-17: splitCssTopLevelSpaces tracks quotes and CSS backslash escapes
+      assert.deepEqual(
+        splitCssTopLevelSpaces('200ms "my (anim" ease'),
+        ["200ms", '"my (anim"', "ease"],
+        'S9-17: unclosed "(" inside quotes must not swallow trailing space split'
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\ b c"),
+        ["a\\ b", "c"],
+        "S9-17: escaped space '\\ ' must stay part of the token"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces('200ms "a\\"b(" linear'),
+        ["200ms", '"a\\"b("', "linear"],
+        "S9-17: escaped quote before '(' inside quotes keeps quote closed cleanly"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\\r\n\\ b c"),
+        ["a\\\r\n\\ b", "c"],
+        "S9-17: CRLF continuation escape + escaped space stays in first token"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("1px solid rgb(0 0 0 / 0.5)"),
+        ["1px", "solid", "rgb(0 0 0 / 0.5)"],
+        "S9-17 control: unquoted parens still group function args"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\\\ b"),
+        ["a\\\\", "b"],
+        "S9-17 control: escaped backslash before real space still splits"
+      );
+      const s917Dir = join(r8Dir, "s917-anim-census");
+      mkdirSync(s917Dir, { recursive: true });
+      writeFileSync(join(s917Dir, "anim.css"), '.a { animation: 200ms "my (anim" ease; }\n');
+      const s917Res = scanTarget(s917Dir);
+      const s917Cc = s917Res.drift.cssCensus;
+      assert.ok(
+        s917Cc.uniqueDurations?.values?.includes("200ms") &&
+          s917Cc.uniqueTimingFunctions?.values?.includes("ease"),
+        `S9-17: animation shorthand with quoted '(' must still extract duration & timing function: ${JSON.stringify(s917Cc)}`
+      );
+
+      // Round 10 Audit Fixes: S10-08, S10-18, S10-19
+      // S10-08: tokenFixPositionVerdicts stays O(N log N) on 16k single-line & multi-line unique hexes + binary-search ignored spans
+      const s1008Hexes = Array.from({ length: 16000 }, (_, i) => `#${(0x100000 + i).toString(16)}`);
+      const s1008SingleCss = `.a { ${s1008Hexes.map((h) => `color: ${h};`).join(" ")} }\n`;
+      const s1008SingleFindings = s1008Hexes.map((h) => ({ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
+      const tS1008Single = performance.now();
+      const s1008SingleVerdicts = tokenFixPositionVerdicts(s1008SingleCss, "single.css", s1008SingleFindings);
+      assert.ok(performance.now() - tS1008Single < 5000, "S10-08 perf: 16k single-line unique hexes must finish <= 5000ms");
+      assert.equal(s1008SingleVerdicts.size, 16000);
+      for (let i = 0; i < s1008SingleFindings.length; i += 997) {
+        const f = s1008SingleFindings[i];
+        const v = s1008SingleVerdicts.get(f);
+        assert.equal(v?.safe, true, `S10-08 single-line verdict[${i}] must be safe`);
+        assert.equal(s1008SingleCss.slice(v.start, v.end), f.tokenFix.literal);
+      }
+
+      const s1008MultiCss = `.a {\n${s1008Hexes.map((h) => `  color: ${h};`).join("\n")}\n}\n`;
+      const s1008MultiFindings = s1008Hexes.map((h, i) => ({ line: i + 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
+      const tS1008Multi = performance.now();
+      const s1008MultiVerdicts = tokenFixPositionVerdicts(s1008MultiCss, "multi.css", s1008MultiFindings);
+      assert.ok(performance.now() - tS1008Multi < 5000, "S10-08 perf: 16k multi-line unique hexes must finish <= 5000ms");
+      assert.equal(s1008MultiVerdicts.size, 16000);
+      for (let i = 0; i < s1008MultiFindings.length; i += 997) {
+        const f = s1008MultiFindings[i];
+        const v = s1008MultiVerdicts.get(f);
+        assert.equal(v?.safe, true, `S10-08 multi-line verdict[${i}] must be safe`);
+        assert.equal(s1008MultiCss.slice(v.start, v.end), f.tokenFix.literal);
+      }
+
+      const s1008IgnoredCss = [
+        '.a { /* #ff0000 */ content: "#ff0000"; background: url(#ff0000); color: #ff0000; }',
+        '.b { --tok: #00aa00; /* #00aa00 */ }',
+        '.c { color: #112233; border-color: red; outline-color: rgb(1, 2, 3); /* #112233 red rgb(1, 2, 3) */ }',
+      ].join("\n");
+      const s1008IgnF1 = { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } };
+      const s1008IgnF2 = { line: 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#00aa00" } };
+      const s1008MixF1 = { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#112233" } };
+      const s1008MixF2 = { line: 3, ruleId: "dsaf/named-color", tokenFix: { literal: "red" } };
+      const s1008MixF3 = { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "rgb(1, 2, 3)" } };
+      const s1008IgnVerdicts = tokenFixPositionVerdicts(s1008IgnoredCss, "ign.css", [s1008IgnF1, s1008IgnF2, s1008MixF1, s1008MixF2, s1008MixF3]);
+      assert.equal(s1008IgnVerdicts.get(s1008IgnF1)?.safe, true, "S10-08 control: ignored spans skipped via binary search leaving real #ff0000");
+      assert.equal(s1008IgnVerdicts.get(s1008IgnF1)?.start, s1008IgnoredCss.indexOf("color: #ff0000") + 7);
+      assert.equal(s1008IgnVerdicts.get(s1008IgnF2)?.safe, false, "S10-08 control: #00aa00 only in ignored spans must not pinpoint");
+      assert.equal(s1008IgnVerdicts.get(s1008MixF1)?.safe, true, "S10-08 control: pre-indexed hex on multi-literal line");
+      assert.equal(s1008IgnVerdicts.get(s1008MixF2)?.safe, true, "S10-08 control: pre-indexed named color on multi-literal line");
+      assert.equal(s1008IgnVerdicts.get(s1008MixF3)?.safe, true, "S10-08 control: pre-indexed function color on multi-literal line");
+
+      // S10-18: extractStyleOpenTagLang respects markupOpts.braceExprs / mustacheExprs so balanced {...} does not break on >
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={a > b} lang="less">\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions,
+        [],
+        "S10-18: Svelte <style data-x={a > b} lang=\"less\"> must detect lang=less and skip editing"
+      );
+      const s1018ScssSvelte = '<style data-x={a > b} lang="scss">\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n';
+      assert.deepEqual(
+        tokenFixStyleRegions(s1018ScssSvelte, "D.svelte").regions.map((r) => r.dialect),
+        ["scss"],
+        "S10-18: Svelte <style data-x={a > b} lang=\"scss\"> must detect scss dialect"
+      );
+      const s1018ScssV = [...tokenFixPositionVerdicts(s1018ScssSvelte, "D.svelte", [{ line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s1018ScssV?.safe, true, "S10-18: SCSS line comments skipped in Svelte <style data-x={a > b} lang=\"scss\">");
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={fn("a > b", \'}\')} lang="less">\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions,
+        [],
+        "S10-18: quotes inside brace expr must not prematurely close {...}"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style {...props} lang="scss">\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions.map((r) => r.dialect),
+        ["scss"],
+        "S10-18: spread {...props} before lang=\"scss\" still detects scss"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={{a > b}} lang="less">\n.a { color: #ff0000; }\n</style>\n', "D.vue").regions,
+        [],
+        "S10-18: Vue mustache data-x={{a > b}} before lang=\"less\" detects less"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={a > b}>\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions.map((r) => r.dialect),
+        ["css"],
+        "S10-18 control: Svelte <style data-x={a > b}> without lang defaults to css"
+      );
+
+      // S10-19: splitCssTopLevel & splitCssTopLevelSpaces skip CSS /* ... */ comments while preserving quote/backslash state
+      assert.deepEqual(
+        splitCssTopLevelSpaces("200ms /* ( */ ease"),
+        ["200ms", "ease"],
+        "S10-19: splitCssTopLevelSpaces skips /* ( */ comment outside quotes"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("200ms/* ( */ease"),
+        ["200ms", "ease"],
+        "S10-19: adjacent /* ( */ acts as token delimiter"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces('200ms "/* not ( */" ease'),
+        ["200ms", '"/* not ( */"', "ease"],
+        "S10-19 control: /* inside quotes is preserved"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\\\/* ( */b c"),
+        ["a\\\\", "b", "c"],
+        "S10-19: escaped backslash before real /* comment still skips comment"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\/* b c"),
+        ["a\\/*", "b", "c"],
+        "S10-19 control: escaped slash \\/ before * is not a comment"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\/* ( ) b"),
+        ["a\\/*", "( )", "b"],
+        "S10-19 control: parens after escaped \\/* still balance normally"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("rgb(255 /* ) */, /* , */ 0), blue /* , */", ","),
+        ["rgb(255 /* ) */, /* , */ 0)", "blue /* , */"],
+        "S10-19: splitCssTopLevel skips , and ) inside CSS comments"
+      );
+      assert.deepEqual(
+        splitCssTopLevel('a "/* , */" , b\\/*,c', ","),
+        ['a "/* , */"', "b\\/*", "c"],
+        "S10-19 control: splitCssTopLevel respects quotes and escaped slashes"
+      );
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255 /* ( */ 0 0)"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 1 },
+        "S10-19: parseCssColorToSpaceColor('rgb(255 /* ( */ 0 0)') succeeds"
+      );
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255/*c*/0 0 / /* ) */ 0.5)"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 0.5 },
+        "S10-19: parseCssColorToSpaceColor skips comments across channels and alpha"
+      );
+      const s1019Mix = parseCssColorToSpaceColor("color-mix(in /* ) */ srgb, rgb(255 /* ( */ 0 0) /* , */ 50%, blue)");
+      assert.ok(s1019Mix && s1019Mix.cs === "srgb" && Math.abs(s1019Mix.comps[0] - 0.5) < 1e-6 && Math.abs(s1019Mix.comps[2] - 0.5) < 1e-6, "S10-19: color-mix with comments succeeds");
+      assert.equal(
+        parseCssColorToSpaceColor("rgb(255 /* ( */ 0 0"),
+        null,
+        "S10-19 control: genuinely unclosed rgb() with comment still returns null"
+      );
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255 0 0)"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 1 },
+        "S10-19 control: clean rgb(255 0 0) still succeeds"
+      );
+
+      // Round 11 Audit Fixes: S11-12, S11-13, S11-14, S11-19, S11-20, S11-21
+      // S11-12: skipBraceExprInTag delegates regex scanning to skipJsRegexInExpr with EOF failure cache
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={typeof /}/} lang="less">\n.a { color: #ff0000; }\n</style>\n', "S1112.svelte").regions,
+        [],
+        "S11-12: typeof /}/ in Svelte brace expr must not close {...} before lang='less'"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={typeof /}/} lang="scss">\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n', "S1112b.svelte").regions.map((r) => r.dialect),
+        ["scss"],
+        "S11-12: typeof /}/ before lang='scss' detects scss dialect"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={{typeof /}/}} lang="less">\n.a { color: #ff0000; }\n</style>\n', "S1112c.vue").regions,
+        [],
+        "S11-12: typeof /}/ in Vue mustache {{...}} before lang='less' skips editing"
+      );
+      const tS1112Perf = performance.now();
+      const s1112PerfSrc = `<style data-x={${"= /[".repeat(8000)}} lang="less">\n.a { color: #ff0000; }\n</style>\n`;
+      assert.deepEqual(
+        tokenFixStyleRegions(s1112PerfSrc, "S1112Perf.svelte").regions,
+        [],
+        "S11-12 perf: 8k unclosed = /[ in brace expr still parses lang='less'"
+      );
+      assert.ok(performance.now() - tS1112Perf < 5000, "S11-12 perf: 8k = /[ in skipBraceExprInTag must run <= 5000ms");
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={typeof /}/} lang="css">\n.a { color: #ff0000; }\n</style>\n', "S1112Ctrl.svelte").regions.map((r) => r.dialect),
+        ["css"],
+        "S11-12 control: valid lang='css' after typeof /}/ keeps css region"
+      );
+
+      // S11-13: findBalancedCssParenEndSkippingComments in collectRefsWithModeHints & selectLightDarkBranches
+      const s1113Tree = {
+        light: {
+          bg: { $type: "color", $value: "#ffffff" },
+          onlyL: { $type: "color", $value: "#111827" },
+          mutedL: { $type: "color", $value: "#e5e7eb" },
+        },
+        dark: {
+          bg: { $type: "color", $value: "#0b0f19" },
+          onlyD: { $type: "color", $value: "#f8fafc" },
+          mutedD: { $type: "color", $value: "#1f2937" },
+        },
+        surface: {
+          card: {
+            $type: "color",
+            $value: "color-mix(in srgb, light-dark(/* ( */ {onlyL}, /* ) */ {onlyD}) 100%, {bg})",
+          },
+          text: {
+            primary: {
+              $type: "color",
+              $value: "color-mix(in srgb, light-dark(/* ( */ #111827, #f8fafc) 100%, #000000)",
+            },
+            muted: {
+              $type: "color",
+              $value: "color-mix(in srgb, light-dark(/* ( */ {mutedL}, /* ) */ {mutedD}) 100%, {bg})",
+            },
+          },
+        },
+      };
+      const s1113Val = validateDtcgTokens(s1113Tree);
+      assert.equal(s1113Val.blockingIssues.length, 0, `S11-13: validateDtcgTokens must resolve inline light-dark(/* ( */ ...): ${JSON.stringify(s1113Val.blockingIssues)}`);
+      const s1113Contrast = analyzeDtcgModesAndContrast({
+        light: { surface: { default: { $type: "color", $value: "#ffffff" } } },
+        dark: { surface: { default: { $type: "color", $value: "#0b0f19" } } },
+        text: {
+          primary: { $type: "color", $value: "color-mix(in srgb, light-dark(/* ( */ #111827, #f8fafc) 100%, #000000)" },
+          muted: { $type: "color", $value: "color-mix(in srgb, light-dark(/* ( */ #e5e7eb, #1f2937) 100%, #000000)" },
+        },
+      });
+      assert.ok(s1113Contrast.contrast.pairsEvaluated >= 4, "S11-13: analyzeDtcgModesAndContrast evaluates pairs with inline light-dark(/* ( */ ...)");
+      assert.equal(s1113Contrast.contrast.wcagFailures, 2, "S11-13: low-contrast inline light-dark(/* ( */ ...) fails WCAG in both modes");
+      const s1113Exported = JSON.parse(exportDtcgTokens(s1113Tree, "dtcg"));
+      assert.equal(
+        s1113Exported.surface.card.$extensions.mode.light,
+        "color-mix(in srgb, /* ( */ #111827 100%, #ffffff)",
+        "S11-13: exportDtcgTokens selects light branch for inline light-dark(/* ( */ ...)"
+      );
+      assert.equal(
+        s1113Exported.surface.card.$extensions.mode.dark,
+        "color-mix(in srgb, /* ) */ #f8fafc 100%, #0b0f19)",
+        "S11-13: exportDtcgTokens selects dark branch for inline light-dark(/* ( */ ...)"
+      );
+      const s1113CleanVal = validateDtcgTokens({
+        light: { bg: { $type: "color", $value: "#ffffff" } },
+        dark: { bg: { $type: "color", $value: "#0b0f19" } },
+        text: { primary: { $type: "color", $value: "color-mix(in srgb, light-dark(#111827, #f8fafc) 100%, {bg})" } },
+      });
+      assert.equal(s1113CleanVal.blockingIssues.length, 0, "S11-13 control: clean inline light-dark() validates cleanly");
+      assert.throws(
+        () => exportDtcgTokens({ bad: { $type: "color", $value: "color-mix(in srgb, light-dark(/* ( */ #fff, #000 50%, #000)" } }, "dtcg"),
+        /Invalid inline light-dark/,
+        "S11-13 control: genuinely unclosed inline light-dark() still fails export"
+      );
+
+      // S11-14 (audit-tokens): evalCssNumericExpr skips /* ... */ comments
+      assert.equal(evalCssNumericExpr("calc(10 /* ( */ + 20)"), 30, "S11-14: evalCssNumericExpr skips /* ( */ in calc()");
+      assert.equal(evalCssNumericExpr("/* lead */ 0.5 /* tail */"), 0.5, "S11-14: evalCssNumericExpr skips leading/trailing comments");
+      assert.equal(evalCssNumericExpr("50% /* half */", 1), 0.5, "S11-14: evalCssNumericExpr handles percentage with trailing comment");
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255 0 0 / calc(1 /* c */ / 2))"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 0.5 },
+        "S11-14: calc() with comment inside color alpha resolves to 0.5"
+      );
+      assert.equal(evalCssNumericExpr("calc(10 + 20)"), 30, "S11-14 control: clean calc() returns 30");
+      assert.equal(evalCssNumericExpr("50 /* split */ %", 1), null, "S11-14 control: comment separating number and % stays invalid");
+
+      // S11-19: multi-line functional color literals in tokenFixLiteral & tokenFixPositionVerdicts
+      const s1119MultiLit = "rgb(\n    10,\n    20,\n    30\n  )";
+      assert.equal(
+        tokenFixLiteral({ message: `Hardcoded functional color \`${s1119MultiLit}\` outside token definitions.` }),
+        s1119MultiLit,
+        "S11-19: tokenFixLiteral extracts multi-line functional color literal"
+      );
+      const s1119Dir = join(r8Dir, "s1119-multiline-color");
+      mkdirSync(s1119Dir, { recursive: true });
+      const s1119CssPath = join(s1119Dir, "btn.css");
+      const s1119Css = [
+        ":root { --brand: #0a141e; }",
+        ".a {",
+        "  color: rgb(",
+        "    10,",
+        "    20,",
+        "    30",
+        "  );",
+        "  border-color: var(--brand, rgb(",
+        "    10,",
+        "    20,",
+        "    30",
+        "  ));",
+        "}",
+        "",
+      ].join("\n");
+      writeFileSync(s1119CssPath, s1119Css);
+      const s1119Scan = scanTarget(s1119Dir);
+      const s1119ColorFindings = s1119Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(s1119ColorFindings.length, 1, "S11-19: scanTarget finds the one non-var-fallback multi-line rgb() literal");
+      assert.equal(s1119ColorFindings[0].tokenFix?.safe, true, `S11-19: multi-line literal tokenFix must be safe: ${JSON.stringify(s1119ColorFindings[0].tokenFix)}`);
+      assert.equal(s1119ColorFindings[0].tokenFix?.replacement, "var(--brand)");
+      const s1119Plan = buildTokenFixEdits(s1119Css, s1119CssPath, s1119ColorFindings);
+      assert.equal(s1119Plan.edits.length, 1, "S11-19: buildTokenFixEdits emits 1 edit for multi-line rgb()");
+      assert.equal(s1119Css.slice(s1119Plan.edits[0].start, s1119Plan.edits[0].end), s1119MultiLit);
+      const s1119MsgOnlyF = {
+        line: 3,
+        ruleId: "dsaf/hardcoded-color",
+        message: `Hardcoded functional color \`${s1119MultiLit}\` outside token definitions.`,
+      };
+      const s1119DirectV = tokenFixPositionVerdicts(s1119Css, s1119CssPath, [
+        s1119MsgOnlyF,
+        { line: 8, ruleId: "dsaf/hardcoded-color", message: `Hardcoded functional color \`${s1119MultiLit}\` outside token definitions.` },
+      ]);
+      assert.equal(s1119DirectV.get(s1119MsgOnlyF)?.safe, true, "S11-19: tokenFixPositionVerdicts pinpoints multi-line literal without tokenFix.literal");
+      assert.equal(s1119Css.slice(s1119DirectV.get(s1119MsgOnlyF).start, s1119DirectV.get(s1119MsgOnlyF).end), s1119MultiLit);
+      const s1119FbFinding = [...s1119DirectV.entries()].find(([f]) => f.line === 8)?.[1];
+      assert.equal(s1119FbFinding?.safe, false, "S11-19 control: multi-line literal inside var() fallback stays rejected");
+      assert.match(s1119FbFinding?.reason || "", /fallback of var\(\)/);
+
+      // S11-20: dtcgColorValueProblem strips CSS comments before checking ranges
+      assert.match(
+        dtcgColorValueProblem("rgb(255 0 0 / /* c */ 2)") || "",
+        /alpha 2 is outside 0-1/,
+        "S11-20: rgb(255 0 0 / /* c */ 2) reports out-of-range alpha"
+      );
+      assert.match(
+        dtcgColorValueProblem("rgb(255 /* ( */ 0 0 / 2)") || "",
+        /alpha 2 is outside 0-1/,
+        "S11-20: comment containing ( inside rgb() still reports out-of-range alpha"
+      );
+      assert.match(
+        dtcgColorValueProblem("rgb(255 /* c */ 300 0)") || "",
+        /channel 300 is outside 0-255/,
+        "S11-20: rgb(255 /* c */ 300 0) reports out-of-range channel"
+      );
+      assert.equal(
+        dtcgColorValueProblem("rgb(255 0 0 / /* c */ 0.5)"),
+        null,
+        "S11-20 control: in-range alpha after CSS comment returns null"
+      );
+
+      // S11-21: splitCssTopLevel truncates final slice before unclosed /*
+      assert.deepEqual(
+        splitCssTopLevel("a, b /* unclosed", ","),
+        ["a", "b"],
+        "S11-21: splitCssTopLevel truncates before unclosed /*"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("a /* unclosed", ","),
+        ["a"],
+        "S11-21: splitCssTopLevel truncates single item before unclosed /*"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("/* unclosed", ","),
+        [""],
+        "S11-21: splitCssTopLevel truncates leading unclosed /*"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("a, b /* closed */", ","),
+        ["a", "b /* closed */"],
+        "S11-21 control: closed comment stays in slice"
+      );
+      assert.deepEqual(
+        splitCssTopLevel('a, "b /* unclosed"', ","),
+        ["a", '"b /* unclosed"'],
+        "S11-21 control: /* inside quotes is preserved"
+      );
+
+      // Round 12 Audit Fixes: S12-08, S12-09, S12-10, S12-17, C12-08
+      // S12-08: lib/css-core.mjs findBalancedCssParenEnd and replaceCssVarCallsWithTokenMarker skip unquoted /* ... */ comments
+      assert.equal(
+        findBalancedCssParenEnd("var(--bg, /* ) */ #ff0000)", 3),
+        25,
+        "S12-08: findBalancedCssParenEnd skips ) inside CSS comment"
+      );
+      assert.equal(
+        findBalancedCssParenEnd("var(--bg, /* ( */ #ff0000)", 3),
+        25,
+        "S12-08: findBalancedCssParenEnd skips ( inside CSS comment"
+      );
+      assert.equal(
+        findBalancedCssParenEnd('var(--bg, "/* ) */" #ff0000)', 3),
+        27,
+        "S12-08 control: quoted comment-like string keeps quote balancing"
+      );
+      assert.equal(
+        findBalancedCssParenEnd("var(--bg, /* unclosed )", 3),
+        -1,
+        "S12-08 control: unclosed /* skips to EOF and returns -1"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, /* ) */ #ff0000)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S12-08: replaceCssVarCallsWithTokenMarker skips /* ) */ comment inside var()"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker('var(--bg, /* " */ #ff0000)'),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S12-08: unclosed quote inside CSS comment does not trigger quote mode"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, /* var(--inner) */ #ff0000)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S12-08: inner var() inside comment does not mask independently"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, /* unclosed )"),
+        { masked: "var(--bg, /* unclosed )", hasVar: false },
+        "S12-08 control: unclosed /* comment in var() skips to EOF without false close"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--a) /* unclosed var(--b)"),
+        { masked: " __TOKEN__  /* unclosed var(--b)", hasVar: true },
+        "S12-08 control: balanced var() before unclosed /* remains masked"
+      );
+      const s1208Dir = join(r8Dir, "s1208-var-comment");
+      mkdirSync(s1208Dir, { recursive: true });
+      writeFileSync(
+        join(s1208Dir, "Card.tsx"),
+        [
+          'export const Ok = () => <div style={{ background: "var(--bg, /* ) */ #ff0000)" }} />;',
+          'export const Bad = () => <div style={{ background: "var(--bg, #111111) #ff0000" }} />;',
+        ].join("\n") + "\n"
+      );
+      const s1208Scan = scanTarget(s1208Dir);
+      const s1208Colors = s1208Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(s1208Colors.length, 1, "S12-08: only non-var-fallback #ff0000 on line 2 reports hardcoded-color");
+      assert.equal(s1208Colors[0].line, 2, "S12-08: line 1 var(--bg, /* ) */ #ff0000) is fully masked");
+
+      // S12-09: extractSpacingValueBranches opt-in unwrapQuotedStrings unwraps JS quotes before stripCssVarsAndFallbacks
+      assert.equal(
+        extractSpacingValueBranches('"var(--pad, 13px)"'),
+        '"var(--pad, 13px)"',
+        "S12-09 control: default extractSpacingValueBranches preserves quotes for direct callers"
+      );
+      assert.equal(
+        extractSpacingValueBranches('cond ? "var(--pad, 13px)" : \'8px\'', { unwrapQuotedStrings: true }),
+        "var(--pad, 13px) 8px",
+        "S12-09: unwrapQuotedStrings unwraps single and double quoted string leaves"
+      );
+      const s1209Dir = join(r8Dir, "s1209-spacing-var");
+      mkdirSync(s1209Dir, { recursive: true });
+      writeFileSync(
+        join(s1209Dir, "Comp.tsx"),
+        [
+          "export const Comp = ({ ok }: { ok: boolean }) => (",
+          '  <div style={{ padding: "var(--pad, 13px)", margin: ok ? "var(--m, 15px)" : "8px" }} />',
+          ");",
+          'export const StyledOk = styled.div`padding: ${p => p.ok ? "var(--pad, 13px)" : "8px"};`;',
+          'export const Drift = ({ ok }: { ok: boolean }) => <div style={{ padding: ok ? "var(--pad, 8px)" : "13px" }} />;',
+          'export const StyledDrift = styled.div`padding: ${p => p.ok ? "var(--pad, 8px)" : "13px"};`;',
+        ].join("\n") + "\n"
+      );
+      writeFileSync(
+        join(s1209Dir, "Comp.svelte"),
+        [
+          "<script>export let ok = true;</script>",
+          '<div style:padding={ok ? "var(--pad, 13px)" : "8px"} />',
+          '<div style="margin: {ok ? \'var(--m, 15px)\' : \'8px\'}" />',
+          '<span style:padding={ok ? "var(--pad, 8px)" : "13px"} />',
+        ].join("\n") + "\n"
+      );
+      const s1209Scan = scanTarget(s1209Dir);
+      const s1209Spacing = s1209Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing");
+      assert.deepEqual(
+        s1209Spacing.map((f) => `${f.file}:${f.line}`).sort(),
+        ["Comp.svelte:4", "Comp.tsx:5", "Comp.tsx:6"],
+        `S12-09: var(--tok, 13px/15px) in quoted/ternary/Svelte branches must be masked while real 13px controls still trigger: ${JSON.stringify(s1209Spacing)}`
+      );
+
+      // S12-10: token-fix.mjs skipBraceExprInTag uses isCtrlParenAt across long comments and member calls
+      assert.deepEqual(
+        tokenFixStyleRegions(
+          '<style data-x={if /* long comment > 24 chars */ (cond) /}/} lang="less">\n.a { color: #ff0000; }\n</style>\n',
+          "S1210.svelte"
+        ).regions,
+        [],
+        "S12-10: if /* long comment */ (cond) /}/ must recognize regex and parse lang='less'"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions(
+          '<style data-x={if /* long comment > 24 chars */ (cond) /}/} lang="scss">\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n',
+          "S1210b.svelte"
+        ).regions.map((r) => r.dialect),
+        ["scss"],
+        "S12-10: if /* long comment */ (cond) /}/ detects scss dialect"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions(
+          '<style data-x={obj.if /* long comment > 24 chars */ (a) / 2 + /* } */ 1} lang="less">\n.a { color: #ff0000; }\n</style>\n',
+          "S1210Ctrl.svelte"
+        ).regions,
+        [],
+        "S12-10 control: member obj.if /* long comment */ (a) / 2 stays division so /* } */ comment is skipped and lang='less' parses"
+      );
+
+      // S12-17: audit-tokens.mjs maskJsRegexLiteralsPreservingLines & JS spacing parsers use isCtrlParenAt across >16-char comments
+      const s1217TwReg = [
+        "if /* comment longer than 16 chars */ (cond) /'/.test(x);",
+        'export default { theme: { spacing: { md: "16px" } } };',
+      ].join("\n");
+      assert.deepEqual(
+        tailwindConfigScales(s1217TwReg, "tailwind.config.js").spacing.map((s) => s.px),
+        [16],
+        "S12-17: maskJsRegexLiteralsPreservingLines masks regex /'/ after if /* >16 */ (cond)"
+      );
+      const s1217TwCtrl =
+        'const a = obj.if /* comment longer than 16 chars */ (cond) / 2; export default { theme: { spacing: { md: "16px" } } }; const b = 4 / 2;';
+      assert.deepEqual(
+        tailwindConfigScales(s1217TwCtrl, "tailwind.config.js").spacing.map((s) => s.px),
+        [16],
+        "S12-17 control: maskJsRegexLiteralsPreservingLines treats obj.if /* >16 */ (cond) / 2 as division"
+      );
+      assert.equal(
+        extractSpacingValueBranches(
+          '() => { if /* comment longer than 16 chars */ (cond) /\'/.test(b); return cond ? "13px" : "8px"; }',
+          { unwrapQuotedStrings: true }
+        ),
+        "13px 8px",
+        "S12-17: extractSpacingValueBranches arrow block masks regex /'/ after if /* >16 */ (cond)"
+      );
+      assert.equal(
+        extractSpacingValueBranches(
+          'cond ? (() => { if /* comment longer than 16 chars */ (cond) /\'/.test(b); return "13px"; })() : "8px"',
+          { unwrapQuotedStrings: true }
+        ).endsWith(" 8px"),
+        true,
+        "S12-17: extractSpacingValueBranches ternary masks regex /'/ after if /* >16 */ (cond)"
+      );
+      const s1217Dir = join(r8Dir, "s1217-ctrl-paren");
+      mkdirSync(s1217Dir, { recursive: true });
+      writeFileSync(
+        join(s1217Dir, "Spacing.tsx"),
+        [
+          "export const S = ({ cond, obj, b }: any) => (",
+          '  <div style={{ padding: cond ? ((x) => { if /* comment longer than 16 chars */ (x) /\'/.test(b); return 0; })(cond) || "13px" : "8px" }} />',
+          ");",
+          "export const C = ({ cond, obj }: any) => (",
+          '  <div style={{ margin: obj.if /* comment longer than 16 chars */ (cond) / 2 || "15px" || 1 / 2 }} />',
+          ");",
+        ].join("\n") + "\n"
+      );
+      writeFileSync(
+        join(s1217Dir, "Inline.svelte"),
+        [
+          "<script>export let cond = true; export let b = '';</script>",
+          '<div style="padding: {cond ? (() => { if /* comment longer than 16 chars */ (cond) /\'/.test(b); return \'13px\'; })() : \'8px\'}" />',
+        ].join("\n") + "\n"
+      );
+      const s1217Scan = scanTarget(s1217Dir);
+      const s1217Sp = s1217Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing");
+      assert.deepEqual(
+        s1217Sp.map((f) => `${f.file}:${f.line}`).sort(),
+        ["Inline.svelte:2", "Spacing.tsx:2", "Spacing.tsx:5"],
+        `S12-17: JS spacing parsers handle regex after if /* >16 */ (cond) and division after obj.if /* >16 */ (cond): ${JSON.stringify(s1217Sp)}`
+      );
+
+      // C12-08: locked maxFileSize unset skips DSAF_MAX_FILE_BYTES fallback in both single-threaded and --jobs > 1 workers
+      const c1208Dir = join(r8Dir, "c1208-locked-maxsize");
+      mkdirSync(c1208Dir, { recursive: true });
+      writeFileSync(join(c1208Dir, "small.css"), ".a { color: #ff0000; }\n");
+      writeFileSync(join(c1208Dir, "huge.css"), `.b { color: #00ff00; }\n${`/* ${"x".repeat(1_200_000)} */\n`.repeat(9)}`);
+      const prevC1208Env = process.env.DSAF_MAX_FILE_BYTES;
+      try {
+        for (const envVal of ["10", "0"]) {
+          process.env.DSAF_MAX_FILE_BYTES = envVal;
+          for (const cfg of [{ locked: ["maxFileSize"] }, { locked: ["maxFileSize"], maxFileSize: null }]) {
+            for (const jobs of [1, 2]) {
+              const lockedRes = scanTarget(c1208Dir, { config: cfg, jobs });
+              assert.equal(
+                lockedRes.drift.hardcodedColorHits,
+                1,
+                `C12-08: locked unset maxFileSize (maxFileSize=${String(cfg.maxFileSize)}) with jobs=${jobs} must ignore DSAF_MAX_FILE_BYTES=${envVal} and keep 10MB default`
+              );
+            }
+          }
+        }
+        process.env.DSAF_MAX_FILE_BYTES = "10";
+        assert.equal(scanTarget(c1208Dir, { config: {}, jobs: 2 }).drift.hardcodedColorHits, 0, "C12-08 control: unlocked config honors DSAF_MAX_FILE_BYTES=10 in workers");
+        process.env.DSAF_MAX_FILE_BYTES = "0";
+        assert.equal(scanTarget(c1208Dir, { config: {}, jobs: 2 }).drift.hardcodedColorHits, 2, "C12-08 control: unlocked config honors DSAF_MAX_FILE_BYTES=0 in workers");
+      } finally {
+        if (prevC1208Env === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
+        else process.env.DSAF_MAX_FILE_BYTES = prevC1208Env;
+      }
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

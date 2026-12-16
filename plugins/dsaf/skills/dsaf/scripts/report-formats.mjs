@@ -15,6 +15,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif } from "./ci-report.mjs";
 import { compileLinearGlob } from "./config.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const REPORT_FORMATS_VERSION = DSAF_VERSION;
@@ -95,7 +96,7 @@ export function compileCodeowners(codeownersText) {
 }
 
 export function ownersFor(path, codeownersText) {
-  const p = String(path || "").replace(/\\/g, "/").replace(/^(?:\.\/)+|^\/+/, "");
+  const p = String(path || "").replace(/\\/g, "/").replace(/^(?:\/+|\.\/)+/, "");
   const rules = Array.isArray(codeownersText) ? codeownersText : compileCodeowners(codeownersText);
   for (let i = rules.length - 1; i >= 0; i--) {
     if (rules[i].match(p)) return rules[i].owners;
@@ -134,7 +135,7 @@ export function loadCodeowners(startDir) {
       const candReal = (realpathSync.native || realpathSync)(candidate);
       const r = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? candReal.toLowerCase() : candReal);
       if (!r || r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r)) continue;
-      if (st.isFile() && st.size <= 1_000_000) return readFileSync(candidate, "utf8");
+      if (st.isFile() && st.size <= 1_000_000) return decodeSourceBytes(readFileSync(candidate));
     } catch {
       // not there: try the next location
     }
@@ -160,7 +161,7 @@ function wcagCriteria(ruleId, finding, catalog) {
  */
 function toRows(findings, opts = {}) {
   const { repoRoot = null, codeowners = null, catalog = RULE_CATALOG } = opts ?? {};
-  const list = Array.isArray(findings) ? findings : [];
+  const list = Array.isArray(findings) ? findings.filter((f) => f && typeof f === "object") : [];
   const compiledOwners = typeof codeowners === "string" ? compileCodeowners(codeowners) : null;
   // maxResults 0: no SARIF result cap, so results stay 1:1 and in order with `list`
   return formatSarif(list, { repoRoot, maxResults: 0 }).runs[0].results.map((r, i) => {
@@ -531,6 +532,22 @@ async function runSelfTest() {
     assert.equal(loadCodeowners(target), null);
     assert.ok(!renderReportFile("junit", "j.xml", summary, findings, target).includes("owners="));
 
+    // C8-08: loadCodeowners decodes UTF-16LE/BE BOM CODEOWNERS and rejects binary CODEOWNERS as null
+    writeFileSync(
+      join(root, "CODEOWNERS"),
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("/packages/web/ @u16le-team\n", "utf16le")])
+    );
+    assert.equal(loadCodeowners(target), "/packages/web/ @u16le-team\n", "C8-08: UTF-16LE BOM CODEOWNERS must decode");
+    assert.deepEqual(ownersFor("packages/web/a.css", loadCodeowners(target)), ["@u16le-team"]);
+    writeFileSync(
+      join(root, "CODEOWNERS"),
+      Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from("/packages/web/ @u16be-team\n", "utf16le").swap16()])
+    );
+    assert.equal(loadCodeowners(target), "/packages/web/ @u16be-team\n", "C8-08: UTF-16BE BOM CODEOWNERS must decode");
+    writeFileSync(join(root, "CODEOWNERS"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+    assert.equal(loadCodeowners(target), null, "C8-08 control: binary CODEOWNERS must return null");
+    rmSync(join(root, "CODEOWNERS"));
+
     // End to end: the audit pipeline writes all four files and validates their paths like --sarif.
     const { runAuditPipeline } = await import("./audit-pipeline.mjs");
     writeFileSync(join(root, "CODEOWNERS"), "*.css @css-team\n");
@@ -575,6 +592,23 @@ async function runSelfTest() {
     );
     assert.ok(performance.now() - tOwn0 < 2500, "R16-SEC-M5: 2000 findings x 100 CODEOWNERS rules must complete in <2500ms");
     assert.equal(ownMetrics.findings.byOwner["a***@example.com"], 2000);
+
+    // C2-22: ownersFor strips interleaved leading / and ./ prefixes
+    assert.deepEqual(ownersFor("/./docs/a.md", "/docs/ @docs-team"), ["@docs-team"], "C2-22: /./docs/a.md must match /docs/");
+    assert.deepEqual(ownersFor("docs/a.md", "/docs/ @docs-team"), ["@docs-team"], "C2-22 clean control: docs/a.md matches /docs/");
+
+    // C2-09: toRows aligns filtered findings with formatSarif when null/non-object entries precede real findings
+    const sparseFindings = [
+      null,
+      { ruleId: "axe/color-contrast", tier: "floor", scope: "pre-existing", tags: ["wcag143"], file: "a.html", line: 1, message: "low" },
+    ];
+    const sparseJunit = formatJUnit(sparseFindings);
+    assert.match(sparseJunit, /failures="0"/, "C2-09: formatJUnit must preserve pre-existing scope after null element");
+    assert.doesNotMatch(sparseJunit, /<failure/, "C2-09: pre-existing finding after null element must not emit <failure>");
+    const sparseWcag = formatWcagSummary(sparseFindings);
+    const sc143 = sparseWcag.criteria.find((c) => c.sc === "1.4.3");
+    assert.equal(sc143?.findings, 1, "C2-09: formatWcagSummary must preserve tags on finding after null element");
+    assert.equal(sc143?.status, "fails found");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

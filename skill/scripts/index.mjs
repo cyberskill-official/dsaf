@@ -5,9 +5,9 @@
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
-import { assertFailOn, assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
+import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
 import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
-import { validateCustomRules } from "./custom-rules.mjs";
+import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
 export { formatSarif, RULE_CATALOG } from "./ci-report.mjs";
@@ -104,6 +104,9 @@ export function audit(target = ".", options = {}) {
         throw new Error(`Audit option 'config': ${msg}`);
       });
       candidateConfig = { ...opts.config, customRules: normalizedCustom };
+      if (Object.prototype.hasOwnProperty.call(opts.config, "lockSources") && opts.config.lockSources && typeof opts.config.lockSources === "object") {
+        Object.defineProperty(candidateConfig, "lockSources", { value: opts.config.lockSources, enumerable: false, configurable: true, writable: true });
+      }
     }
     var _candCfg = candidateConfig;
   }
@@ -116,19 +119,47 @@ export function audit(target = ".", options = {}) {
   if (effectiveCandidateConfig === undefined) {
     config = loadEffectiveConfig(cfgLookupDir, { configPath: opts.configPath, fallbackDir: absTarget });
   } else {
-    const wsCfg = loadConfig(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadConfig(absTarget) : null);
+    const wsCfg = loadEffectiveConfig(cfgLookupDir, cfgLookupDir !== absTarget ? { fallbackDir: absTarget } : undefined);
     if (wsCfg?.locked?.length) {
       if (effectiveCandidateConfig === null) {
         throw new Error(`Cannot bypass locked workspace config (${wsCfg.path || "dsaf.config.json"}) with config: null.`);
       }
       assertConfigRespectsLocks(effectiveCandidateConfig, wsCfg);
+      const needsWsPath =
+        !effectiveCandidateConfig.path &&
+        Boolean(wsCfg.path) &&
+        wsCfg.locked.some(
+          (k) =>
+            (k === "ignores" && Array.isArray(wsCfg.ignores) && wsCfg.ignores.length > 0) ||
+            (k === "vendored" && Array.isArray(wsCfg.vendored) && wsCfg.vendored.length > 0) ||
+            ((k === "customRules" || k.startsWith("custom/") || wsCfg.customRules?.some((r) => k === r?.id)) &&
+              Array.isArray(wsCfg.customRules) &&
+              wsCfg.customRules.length > 0)
+        );
+      let candForLocks = effectiveCandidateConfig;
+      if (!Array.isArray(effectiveCandidateConfig.locked)) {
+        candForLocks = { locked: [], ...effectiveCandidateConfig };
+        if (
+          Object.prototype.hasOwnProperty.call(effectiveCandidateConfig, "lockSources") &&
+          effectiveCandidateConfig.lockSources &&
+          typeof effectiveCandidateConfig.lockSources === "object"
+        ) {
+          Object.defineProperty(candForLocks, "lockSources", {
+            value: effectiveCandidateConfig.lockSources,
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        }
+      }
       config = withLockSources(
         {
           ...effectiveCandidateConfig,
+          ...(needsWsPath ? { path: wsCfg.path } : {}),
           locked: [...new Set([...(effectiveCandidateConfig.locked || []), ...wsCfg.locked])],
           ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
         },
-        { locked: [], ...effectiveCandidateConfig },
+        candForLocks,
         wsCfg
       );
     } else {
@@ -177,7 +208,15 @@ export function audit(target = ".", options = {}) {
       throw new Error("Audit option 'waivers' must be null or a loaded waivers object with a non-empty 'dir' string and 'entries' array.");
     }
   }
-  const waivers = opts.waivers === undefined ? loadWaivers(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget) : null) : opts.waivers;
+  syncCustomRules(config ?? null);
+  let waivers;
+  if (opts.waivers === undefined) {
+    const waiverCustomRules = collectWaiverCustomRules([cfgLookupDir, absTarget], config?.customRules);
+    const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
+    waivers = loadWaivers(cfgLookupDir, waiverOpts) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget, waiverOpts) : null);
+  } else {
+    waivers = opts.waivers;
+  }
   return runAuditPipeline({
     ...opts,
     ...(failOn !== undefined ? { failOn } : {}),

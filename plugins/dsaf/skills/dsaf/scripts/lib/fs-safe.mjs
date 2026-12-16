@@ -14,6 +14,7 @@ import {
   openSync,
   realpathSync,
   renameSync,
+  symlinkSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -21,13 +22,26 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 
 const ciFs = () => process.platform === "darwin" || process.platform === "win32";
 
-/** Canonicalize path with native realpath fallback. */
+/** Canonicalize path with native realpath fallback across deepest existing ancestor. */
 export function canonPathSimple(p) {
   const abs = resolve(String(p || "."));
+  const real = realpathSync.native || realpathSync;
   try {
-    return (realpathSync.native || realpathSync)(abs);
+    return real(abs);
   } catch {
-    return abs;
+    let cur = abs;
+    const tail = [];
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(real(cur), ...tail);
+      } catch {
+        // Keep walking up until the deepest existing ancestor resolves.
+      }
+    }
   }
 }
 
@@ -39,6 +53,31 @@ export function isWithinDirCaseSafe(rootReal, candReal, { allowEqual = true } = 
   const rel = relative(r, c);
   if (!rel) return allowEqual;
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Create a symlink (using a Windows directory junction when `type === "dir"` on `win32`).
+ * Returns `true` on success, or `false` when skipped due to `EPERM`/`EACCES` (or broken junction `ENOENT` on `win32`).
+ */
+export function trySymlink(target, linkPath, type = "file", allowBroken = false) {
+  const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
+  const linkTarget =
+    process.platform === "win32" && linkType === "junction" && typeof target === "string"
+      ? resolve(dirname(linkPath), target)
+      : target;
+  try {
+    symlinkSync(linkTarget, linkPath, linkType);
+    return true;
+  } catch (err) {
+    if (
+      err?.code === "EPERM" ||
+      err?.code === "EACCES" ||
+      (allowBroken && process.platform === "win32" && err?.code === "ENOENT")
+    ) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -217,4 +256,39 @@ export function writeFileAtomicSafe(absPath, contentOrWriter, opts = {}) {
     }
     throw err;
   }
+}
+
+/**
+ * Decode source bytes. UTF-8 (BOM stripped, rejecting NUL bytes) and UTF-16 LE/BE (by BOM, or by NUL pattern when BOM-less)
+ * are decoded; other content with NUL bytes is binary and returns null.
+ */
+export function decodeSourceBytes(buf) {
+  if (!buf) return null;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) {
+    return b.indexOf(0, 3) !== -1 ? null : b.subarray(3).toString("utf8");
+  }
+  const decodeUtf16Be = (s) => Buffer.from(s).swap16().toString("utf16le");
+  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) {
+    return b.subarray(2, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) {
+    return decodeUtf16Be(b.subarray(2, b.length - (b.length % 2)));
+  }
+  const head = b.subarray(0, 8192);
+  if (!head.includes(0)) {
+    return b.indexOf(0, head.length) !== -1 ? null : b.toString("utf8");
+  }
+  if (head.length < 4) return null;
+  let evenNul = 0;
+  let oddNul = 0;
+  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+  const half = head.length / 2;
+  if (oddNul >= 2 && oddNul > half * 0.6 && evenNul < half * 0.1) {
+    return b.subarray(0, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (evenNul >= 2 && evenNul > half * 0.6 && oddNul < half * 0.1) {
+    return decodeUtf16Be(b.subarray(0, b.length - (b.length % 2)));
+  }
+  return null;
 }

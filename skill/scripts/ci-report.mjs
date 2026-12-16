@@ -14,9 +14,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher, lockSourcesOf } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, loadConfig, lockSourcesOf } from "./config.mjs";
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
-import { canonPathSimple as sharedCanonPathSimple, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -61,8 +61,9 @@ const GIT_SAFE_CONFIG = [
   "protocol.ext.allow=never",
   "protocol.file.allow=user",
 ];
-// Subcommands that read work-tree files, which runs the clean filter of a `filter=<driver>` attribute.
-const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status"]);
+// Subcommands that read work-tree files (or may invoke filters/textconv), which runs `filter=<driver>` or `diff.<driver>`.
+const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status", "show"]);
+const GIT_DIFF_READERS = new Set(["diff", "diff-files", "diff-index", "diff-tree", "show", "log", "whatchanged"]);
 
 const gitSafeDirCache = new Map();
 /**
@@ -101,12 +102,19 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   let subIdx = 0;
   while (args[subIdx] === "-c" && subIdx + 1 < args.length) subIdx += 2;
   const subCmd = String(args[subIdx] || "");
+  if (GIT_DIFF_READERS.has(subCmd)) {
+    const dashDash = args.indexOf("--", subIdx + 1);
+    const flagEnd = dashDash === -1 ? args.length : dashDash;
+    for (let k = flagEnd - 1; k > subIdx; k--) {
+      if (args[k] === "--textconv" || args[k] === "--ext-diff") args.splice(k, 1);
+    }
+  }
   const inject = [];
-  if (subCmd === "diff" || subCmd === "diff-tree") {
+  if (GIT_DIFF_READERS.has(subCmd)) {
     if (!args.includes("--no-ext-diff")) inject.push("--no-ext-diff");
     if (!args.includes("--no-textconv")) inject.push("--no-textconv");
   }
-  if ((subCmd === "diff" || subCmd === "status") && !args.some((a) => String(a).startsWith("--ignore-submodules"))) inject.push("--ignore-submodules=all");
+  if ((subCmd === "diff" || subCmd === "diff-files" || subCmd === "diff-index" || subCmd === "status") && !args.some((a) => String(a).startsWith("--ignore-submodules"))) inject.push("--ignore-submodules=all");
   if (inject.length > 0) args.splice(subIdx + 1, 0, ...inject);
   const callerEnv = opts.env || process.env;
   const childEnv = { ...callerEnv };
@@ -157,7 +165,33 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
       base.push("-c", `filter.${name}.clean=`, "-c", `filter.${name}.smudge=`, "-c", `filter.${name}.process=`, "-c", `filter.${name}.required=false`);
     }
   }
-  return spawnSync("git", [...base, ...args], spawnOpts);
+  if (GIT_DIFF_READERS.has(subCmd)) {
+    const dcfg = spawnSync("git", [...base, "config", "-z", "--get-regexp", "^diff\\."], spawnOpts);
+    if (dcfg.error) return dcfg;
+    if (dcfg.signal || (dcfg.status !== 0 && dcfg.status !== 1)) {
+      return {
+        status: dcfg.status ?? 128,
+        signal: dcfg.signal ?? null,
+        stdout: "",
+        stderr: String(dcfg.stderr || "").trim() || `fatal: refusing to run git: failed to read diff configuration (status ${dcfg.status ?? "signal"})`,
+        error: undefined,
+      };
+    }
+    const diffDrivers = new Set();
+    for (const entry of String(dcfg.stdout || "").split("\0")) {
+      const nl = entry.indexOf("\n");
+      const m = /^diff\.(.+)\.(?:textconv|command|external)$/s.exec(nl === -1 ? entry : entry.slice(0, nl));
+      if (m) diffDrivers.add(m[1]);
+    }
+    for (const name of diffDrivers) {
+      if (/[=\n\r\0]/.test(name)) {
+        return { status: 128, signal: null, stdout: "", stderr: `fatal: refusing to run git: the repository configures a diff driver whose name git cannot override (${escCtl(name)})`, error: undefined };
+      }
+      base.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`, "-c", `diff.${name}.external=`);
+    }
+  }
+  const finalSpawnOpts = opts.encoding !== undefined ? { ...spawnOpts, encoding: opts.encoding } : spawnOpts;
+  return spawnSync("git", [...base, ...args], finalSpawnOpts);
 }
 
 export const CI_REPORT_VERSION = DSAF_VERSION;
@@ -1472,12 +1506,13 @@ export function assertGateProfile(profile) {
 
 export function ruleGatesInProfile(ruleId, profile, finding = null) {
   if (profile === "strict") return true;
-  if (String(ruleId).startsWith("axe/")) {
+  const normId = normalizeRuleId(typeof ruleId === "string" ? ruleId : "");
+  if (normId.startsWith("axe/")) {
     const tags = finding?.tags || [];
     if (tags.includes("best-practice")) return false;
     return profile === "wcag21-aa" ? tags.some((t) => /^wcag2a{1,2}$|^wcag21a{1,2}$/.test(t)) || tags.length === 0 : true;
   }
-  const rule = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
+  const rule = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normId) ? RULE_CATALOG[normId] : null;
   if (!rule || !rule.basis) return true; // unknown rule: never silently demote
   if (rule.basis === "meta") return true;
   if (rule.maturity === "experimental") return false; // D3: a new rule cannot block for its first minor, except under strict
@@ -1506,7 +1541,8 @@ export function parseRuleSet(value) {
 }
 
 export function ruleIsNewerThan(ruleId, ruleSet) {
-  const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId].since : null;
+  const normId = normalizeRuleId(typeof ruleId === "string" ? ruleId : "");
+  const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normId) ? RULE_CATALOG[normId].since : null;
   const m = since ? /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(since) : null;
   if (!m) return false;
   // Numeric, part by part; a part the pin leaves out matches any value (pin 2026.12 includes since 2026.12.5).
@@ -1525,10 +1561,11 @@ export function ruleIsNewerThan(ruleId, ruleSet) {
 export function applyGateProfile(findings, profile = "strict", { ruleSet = null } = {}) {
   if (!Array.isArray(findings)) return findings;
   const parsedRuleSet = parseRuleSet(ruleSet);
+  const tierLow = (f) => String(f?.tier || "").trim().toLowerCase();
   // A finding lowered for its file kind (applyFileKindDemotion) already went through the profile: leave it as it is.
   if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && !f.fileKind && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
+      f && !f.fileKind && tierLow(f) !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
         ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );
@@ -1536,11 +1573,11 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   if (profile === "strict") {
     // strict: axe best-practice rules block the gate too.
     return findings.map((f) =>
-      f && !f.fileKind && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
+      f && !f.fileKind && f.engine === "axe" && tierLow(f) === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
     );
   }
   return findings.map((f) =>
-    f && !f.fileKind && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
+    f && !f.fileKind && tierLow(f) === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
   );
 }
 
@@ -1676,7 +1713,7 @@ export function readVendoredHead(absPath) {
     fd = openSync(absPath, "r");
     const buf = Buffer.alloc(VENDORED_HEAD_MAX_BYTES);
     const len = readSync(fd, buf, 0, buf.length, 0);
-    return buf.subarray(0, len).toString("utf8");
+    return decodeSourceBytes(buf.subarray(0, len));
   } catch {
     return null;
   } finally {
@@ -1692,17 +1729,38 @@ export function readVendoredHead(absPath) {
  * merge base, or that is new, is listed with `gated: true` and is not demoted (markVendoredInDiff): a marker cannot
  * exempt the change that adds it.
  */
+function canonicalizePathWithAncestor(targetP) {
+  const abs = resolve(targetP);
+  const realOf = (x) => (realpathSync.native || realpathSync)(x);
+  try {
+    return realOf(abs);
+  } catch {
+    const tail = [];
+    let cur = abs;
+    for (;;) {
+      const par = dirname(cur);
+      if (!par || par === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = par;
+      try {
+        return join(realOf(cur), ...tail);
+      } catch {}
+    }
+  }
+}
+
 export function detectVendoredFiles(files, { config = null, configBaseDir = null, readHead = readVendoredHead, changedLines = null } = {}) {
   const out = new Map();
   if (!Array.isArray(files) || config?.gateVendored === true) return out;
   const globs = Array.isArray(config?.vendored) ? config.vendored : [];
   const byGlob = globs.length > 0 ? globs.map((g) => ({ g, match: ignoreMatcher({ ignores: [g] }) })) : [];
   const cfgDir = config?.path ? dirname(config.path) : configBaseDir ? resolve(configBaseDir) : null;
+  const canonCfgDir = byGlob.length > 0 && cfgDir ? canonicalizePathWithAncestor(cfgDir) : null;
   for (const f of files) {
     const rel = String(f?.rel ?? "").replace(/\\/g, "/");
     if (!rel || out.has(rel)) continue;
     if (byGlob.length > 0 && f.full) {
-      const relCfg = cfgDir ? relative(cfgDir, f.full).replace(/\\/g, "/") : rel;
+      const relCfg = canonCfgDir ? relative(canonCfgDir, canonicalizePathWithAncestor(f.full)).replace(/\\/g, "/") : rel;
       if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg)) {
         const hit = byGlob.find((x) => x.match(relCfg));
         if (hit) {
@@ -1763,12 +1821,28 @@ export function markVendoredInDiff(vendored, changedLines, { readBaseHead = chan
  * decision too. A config that extends a locked one and adds `gateVendored` to its own `locked` therefore releases
  * nothing, and neither does re-locking the covering setting itself. Unknown sources hold the finding.
  */
+function lockCoveringNames(finding, locked) {
+  const rawIds = Array.isArray(finding?.lockedRuleIds) ? finding.lockedRuleIds : [finding?.ruleId];
+  const candidateRuleIds = [];
+  let hasCustom = false;
+  for (const id of rawIds) {
+    if (typeof id !== "string" || !id.trim()) continue;
+    const norm = normalizeRuleId(id);
+    candidateRuleIds.push(id, norm);
+    if (norm.startsWith("custom/")) hasCustom = true;
+  }
+  return [...new Set(["profile", "allowFloorWaivers", ...candidateRuleIds, ...(hasCustom ? ["customRules"] : [])])].filter(
+    (n) => typeof n === "string" && locked.includes(n)
+  );
+}
+
 export function vendoredHeldByLock(finding, entry, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  const covering = lockCoveringNames(finding, locked);
   if (covering.length === 0) return false;
-  const decision = entry?.marker === "config" ? "vendored" : finding?.tier === "floor" ? "trustVendoredMarkers" : "gateVendored";
+  const tierLow = String(finding?.tier || "").trim().toLowerCase();
+  const decision = entry?.marker === "config" ? "vendored" : tierLow === "floor" ? "trustVendoredMarkers" : "gateVendored";
   if (!locked.includes(decision)) return true;
   const sources = lockSourcesOf(config);
   if (!sources) return true;
@@ -1791,11 +1865,16 @@ export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.fi
   let moved = 0;
   const out = findings.map((f) => {
     const v = f && typeof f.file === "string" ? vendored.get(fileOf(f)) : undefined;
-    if (!v || v.gated || f.tier === "finish") return f;
-    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
-    const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
+    const normRule = normalizeRuleId(typeof f?.ruleId === "string" ? f.ruleId : "");
+    const normTier = String(f?.tier || "").trim().toLowerCase();
+    if (!v || v.gated || normTier === "finish") return f;
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
+    const isEslintFloorRejection = normRule === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
     if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
-    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor" } : f;
+    const lockProbe =
+      isEslintFloorRejection && f.targetRuleId
+        ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, normRule] }
+        : { ...f, ruleId: normRule, tier: normTier };
     if (lockProbe.tier === "floor" && v.marker !== "config" && config?.trustVendoredMarkers !== true) {
       v.floorKept = (v.floorKept || 0) + 1;
       return f;
@@ -1870,9 +1949,10 @@ export function lowerFindingLevel(tier, severity) {
 export function fileKindHeldByLock(finding, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  const covering = lockCoveringNames(finding, locked);
   if (covering.length === 0) return false;
-  if (finding?.tier !== "floor" || !locked.includes("lowerStoryFloor")) return true;
+  const tierLow = String(finding?.tier || "").trim().toLowerCase();
+  if (tierLow !== "floor" || !locked.includes("lowerStoryFloor")) return true;
   const sources = lockSourcesOf(config);
   if (!sources) return true;
   const decisionSources = new Set(sources.lowerStoryFloor || []);
@@ -1899,23 +1979,28 @@ export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file, confi
     if (!f || typeof f !== "object" || f.fileKind) return f;
     const kind = fileKindOf(fileOf(f));
     if (!kind) return f;
-    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
-    const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
+    const normRule = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
+    const normTier = String(f.tier || "").trim().toLowerCase();
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
+    const isEslintFloorRejection = normRule === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
     if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
-    if (f.tier === "finish") return { ...f, fileKind: kind };
-    if (f.tier === "floor" && config?.lowerStoryFloor !== true) {
+    if (normTier === "finish") return { ...f, fileKind: kind };
+    if (normTier === "floor" && config?.lowerStoryFloor !== true) {
       floorKept++;
       return { ...f, fileKind: kind };
     }
-    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor" } : f;
+    const lockProbe =
+      isEslintFloorRejection && f.targetRuleId
+        ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, normRule] }
+        : { ...f, ruleId: normRule, tier: normTier };
     if (fileKindHeldByLock(lockProbe, config)) {
       heldByLock++;
       return { ...f, fileKind: kind };
     }
-    const lowered = lowerFindingLevel(f.tier, f.severity);
-    if (lowered.tier === f.tier) return { ...f, fileKind: kind };
+    const lowered = lowerFindingLevel(normTier, f.severity);
+    if (lowered.tier === normTier) return { ...f, fileKind: kind };
     moved++;
-    return { ...f, ...lowered, fileKind: kind, fileKindFrom: f.tier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
+    return { ...f, ...lowered, fileKind: kind, fileKindFrom: normTier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
   });
   return { findings: out, moved, floorKept, heldByLock };
 }
@@ -3549,6 +3634,133 @@ function isJsxTagCloseGt(src, gtIdx, minStart = 0) {
   );
 }
 
+const JS_REGEX_FAIL_CACHE = new Map();
+
+function getJsRegexLineFailContext(s, idx, allowJsx) {
+  if (typeof s !== "string" || s.length < 128) {
+    const nl = typeof s === "string" ? s.indexOf("\n", idx + 1) : -1;
+    const lineEnd = nl === -1 ? (s ? s.length : 0) : nl;
+    return { lineStart: 0, lineEnd, failState: null, ensureFailState: null };
+  }
+  let entry = JS_REGEX_FAIL_CACHE.get(s);
+  if (!entry) {
+    const nlOffsets = [];
+    for (let p = s.indexOf("\n"); p !== -1; p = s.indexOf("\n", p + 1)) nlOffsets.push(p);
+    entry = { nlOffsets, lastStart: -1, lastEnd: -1, lastAllow: -1, lastState: null, lineStates: new Map() };
+  }
+  pushLru(JS_REGEX_FAIL_CACHE, s, entry, 8);
+  let lineStart;
+  let lineEnd;
+  if (idx >= entry.lastStart && idx < entry.lastEnd) {
+    lineStart = entry.lastStart;
+    lineEnd = entry.lastEnd;
+  } else {
+    const nl = entry.nlOffsets;
+    if (nl.length === 0) {
+      lineStart = 0;
+      lineEnd = s.length;
+    } else {
+      let lo = 0;
+      let hi = nl.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (nl[mid] < idx) lo = mid + 1;
+        else hi = mid;
+      }
+      lineStart = lo > 0 ? nl[lo - 1] + 1 : 0;
+      lineEnd = lo < nl.length ? nl[lo] : s.length;
+    }
+  }
+  const allowBit = allowJsx ? 1 : 0;
+  const stateKey = lineStart * 2 + allowBit;
+  let failState;
+  if (entry.lastStart === lineStart && entry.lastAllow === allowBit) {
+    failState = entry.lastState;
+  } else {
+    failState = entry.lineStates.get(stateKey) || null;
+    entry.lastStart = lineStart;
+    entry.lastEnd = lineEnd;
+    entry.lastAllow = allowBit;
+    entry.lastState = failState;
+  }
+  const ensureFailState = () => {
+    if (failState) return failState;
+    failState = { lineStart, lineEnd, failArr: null };
+    entry.lineStates.set(stateKey, failState);
+    if (entry.lastStart === lineStart && entry.lastAllow === allowBit) entry.lastState = failState;
+    return failState;
+  };
+  return { lineStart, lineEnd, failState, ensureFailState };
+}
+
+function scanJsRegexBodyMemoized(s, idx, allowJsx = true, trackHtmlComments = false) {
+  const ctx = getJsRegexLineFailContext(s, idx, allowJsx);
+  const { lineStart, lineEnd, failState, ensureFailState } = ctx;
+  const failArr = failState?.failArr || null;
+  let j = idx + 1;
+  let inClass = false;
+  let sawHtmlCommentStart = false;
+  let sawHtmlCommentEnd = false;
+  while (j < lineEnd) {
+    if (failArr && (failArr[j - lineStart] & (inClass ? 2 : 1))) break;
+    const rc = s[j];
+    if (rc === "\\" && j + 1 < lineEnd) {
+      j += 2;
+      continue;
+    }
+    if (rc === "[") inClass = true;
+    else if (rc === "]" && inClass) inClass = false;
+    else if (!inClass && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(j, j + 48))) {
+      break;
+    } else if (trackHtmlComments && !inClass && s.startsWith("<!--", j)) {
+      sawHtmlCommentStart = true;
+    } else if (trackHtmlComments && !inClass && sawHtmlCommentStart && s.startsWith("-->", j)) {
+      sawHtmlCommentEnd = true;
+    } else if (rc === "/" && !inClass) {
+      if (s[j + 1] === "*" || s[j + 1] === "/") break;
+      const closeSlash = j;
+      j++;
+      const seenFlags = new Set();
+      let badFlags = false;
+      while (j < lineEnd && /[A-Za-z0-9_$]/.test(s[j])) {
+        if (!/[dgimsuvy]/.test(s[j]) || seenFlags.has(s[j])) {
+          badFlags = true;
+          break;
+        }
+        seenFlags.add(s[j]);
+        j++;
+      }
+      if (badFlags || (j < s.length && (/["'`>]/.test(s[j]) || s.startsWith("/>", j)))) break;
+      return { end: j, closeSlash, lineEnd, sawHtmlCommentStart, sawHtmlCommentEnd };
+    }
+    j++;
+  }
+  if (ensureFailState) {
+    const fs = ensureFailState();
+    if (!fs.failArr) fs.failArr = new Uint8Array(Math.max(0, lineEnd - lineStart));
+    const arr = fs.failArr;
+    let k = idx + 1;
+    let fInClass = false;
+    while (k < lineEnd) {
+      const bit = fInClass ? 2 : 1;
+      if (arr[k - lineStart] & bit) break;
+      arr[k - lineStart] |= bit;
+      const rc = s[k];
+      if (rc === "\\" && k + 1 < lineEnd) {
+        k += 2;
+        continue;
+      }
+      if (rc === "[") fInClass = true;
+      else if (rc === "]" && fInClass) fInClass = false;
+      else if (!fInClass && (rc === "/" || (rc === "<" && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(k, k + 48))))) {
+        break;
+      }
+      k++;
+    }
+  }
+  return null;
+}
+
 export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComments = true, allowJsx = true, bangOpt = null) {
   if (!s || idx < minStart || idx >= s.length || s[idx] !== "/") return -1;
   const next = idx + 1 < s.length ? s[idx + 1] : "";
@@ -3585,35 +3797,7 @@ export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComment
     (Boolean(kwMatch) && !hasDotBeforeKw) ||
     /=>$/.test(cleanBefore);
   if (!allowedStart) return -1;
-  let j = idx + 1;
-  let inClass = false;
-  let closed = false;
-  while (j < s.length && s[j] !== "\n") {
-    const rc = s[j];
-    if (rc === "\\" && j + 1 < s.length && s[j + 1] !== "\n") {
-      j += 2;
-      continue;
-    }
-    if (rc === "[") inClass = true;
-    else if (rc === "]" && inClass) inClass = false;
-    else if (!inClass && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(j, j + 48))) {
-      return -1;
-    } else if (rc === "/" && !inClass) {
-      if (s[j + 1] === "*" || s[j + 1] === "/") return -1;
-      closed = true;
-      j++;
-      const seenFlags = new Set();
-      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) {
-        if (!/[dgimsuvy]/.test(s[j]) || seenFlags.has(s[j])) return -1;
-        seenFlags.add(s[j]);
-        j++;
-      }
-      if (j < s.length && (/["'`>]/.test(s[j]) || s.startsWith("/>", j))) return -1;
-      return j;
-    }
-    j++;
-  }
-  return closed ? j : -1;
+  return scanJsRegexBodyMemoized(s, idx, allowJsx, false)?.end ?? -1;
 }
 
 function resolveMarkupSfcFlags(options = {}) {
@@ -5794,6 +5978,8 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
   const templateBraceStack = [];
   const parenStack = [];
   const scanCloseParenCtrl = new Map();
+  let failedCssUrlTop = null;
+  let interpCloseCache = null;
   const isInOpenMarkupAt = createOpenMarkupCursor(s, chars, optObj, strAt);
   while (i < s.length) {
     if (!quote && (scriptBodyStarts.has(i) || (!isCssOnlyScan && i > 0 && s[i - 1] === ">" && isInOpenMarkupAt.isScriptBodyStart(i)))) {
@@ -6125,31 +6311,60 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         if (k < s.length && s[k] !== '"' && s[k] !== "'" && s[k] !== ")") {
           let j = k;
           let validCssUrl = true;
+          let segStart = k;
+          let topRanges = null;
+          let scannedTopChars = 0;
           while (j < s.length && s[j] !== ")" && !/\s/.test(s[j])) {
+            if (failedCssUrlTop && failedCssUrlTop[j]) {
+              validCssUrl = false;
+              break;
+            }
             if ((s[j] === "#" || s[j] === "$") && s[j + 1] === "{") {
-              let id = 1;
-              let iq = null;
-              let jp = j + 2;
-              while (jp < s.length && id > 0) {
-                const uc = s[jp];
-                if (iq) {
-                  if (uc === "\\" && jp + 1 < s.length) jp += quotedEscLen(s, jp, s.length);
-                  else {
-                    if (uc === iq || (iq !== "`" && uc === "\n")) iq = null;
-                    jp++;
+              scannedTopChars += j - segStart + 1;
+              if (!topRanges) topRanges = [];
+              topRanges.push(segStart, j + 1);
+              const openBraceIdx = j + 1;
+              let nextJp = interpCloseCache ? interpCloseCache.get(openBraceIdx) : undefined;
+              if (nextJp === undefined) {
+                const stack = [openBraceIdx];
+                const popped = [];
+                let iq = null;
+                let jp = j + 2;
+                while (jp < s.length && stack.length > 0) {
+                  const uc = s[jp];
+                  if (iq) {
+                    if (uc === "\\" && jp + 1 < s.length) jp += quotedEscLen(s, jp, s.length);
+                    else {
+                      if (uc === iq || (iq !== "`" && uc === "\n")) iq = null;
+                      jp++;
+                    }
+                    continue;
                   }
-                  continue;
+                  if (uc === '"' || uc === "'" || uc === "`") iq = uc;
+                  else if (uc === "{") stack.push(jp);
+                  else if (uc === "}") {
+                    const matchedOpen = stack.pop();
+                    popped.push(matchedOpen, jp + 1);
+                  }
+                  jp++;
                 }
-                if (uc === '"' || uc === "'" || uc === "`") iq = uc;
-                else if (uc === "{") id++;
-                else if (uc === "}") id--;
-                jp++;
+                nextJp = stack.length === 0 ? jp : -1;
+                if (nextJp === -1 || jp - (j + 2) > 64) {
+                  if (!interpCloseCache) interpCloseCache = new Map();
+                  for (let pi = 0; pi < popped.length; pi += 2) {
+                    interpCloseCache.set(popped[pi], popped[pi + 1]);
+                  }
+                  for (const unclosedOpen of stack) {
+                    interpCloseCache.set(unclosedOpen, -1);
+                  }
+                }
               }
-              if (id !== 0) {
+              if (nextJp === -1) {
                 validCssUrl = false;
                 break;
               }
-              j = jp;
+              j = nextJp;
+              segStart = j;
               continue;
             }
             if (s.startsWith("/*", j) || s[j] === "{" || s[j] === "}" || s[j] === '"' || s[j] === "'") {
@@ -6158,11 +6373,26 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
             }
             j++;
           }
+          const topEnd = j;
+          if (topEnd > segStart) {
+            scannedTopChars += topEnd - segStart;
+          }
           while (validCssUrl && j < s.length && /\s/.test(s[j])) j++;
           if (validCssUrl && j < s.length && s[j] === ")") {
             i = j + 1;
             lastSig = ")";
             continue;
+          }
+          if (scannedTopChars > 0 && (failedCssUrlTop || scannedTopChars >= 64)) {
+            if (!failedCssUrlTop) failedCssUrlTop = new Uint8Array(s.length);
+            if (topRanges) {
+              for (let ri = 0; ri < topRanges.length; ri += 2) {
+                failedCssUrlTop.fill(1, topRanges[ri], topRanges[ri + 1]);
+              }
+            }
+            if (topEnd > segStart) {
+              failedCssUrlTop.fill(1, segStart, topEnd);
+            }
           }
         }
       }
@@ -6224,6 +6454,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
     let inSfcStyleBlock = false;
     let isUnambiguousJsRegexStart = false;
     let shouldScanJsRegex = false;
+    let allowJsxAtSlash = true;
     if (isCandidateSlash) {
       inSfcStyleBlock = Boolean(isMarkupSfc && isInOpenMarkupAt.inStyleTag?.(i));
       if (!inSfcStyleBlock && !isInOpenMarkupAt(i) && !isInOpenMarkupAt.inMarkupSfcAttrTag(i)) {
@@ -6236,7 +6467,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
           lastSig === "%" &&
           (/(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\s*\([^;{}]*$/i.test(s.slice(Math.max(0, i - 64), i)) ||
             /\d(?:\.\d+)?%\s*$/.test(s.slice(Math.max(0, i - 32), i)));
-        const allowJsxAtSlash =
+        allowJsxAtSlash =
           lastSig === "!" || lastSig === ">"
             ? optObj.allowJsx !== undefined
               ? Boolean(optObj.allowJsx)
@@ -6279,173 +6510,133 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
     }
     if (shouldScanJsRegex) {
       // Scan single-line JS regex literals so `/\`/` or `/'/` do not open multiline string state.
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      let sawHtmlCommentStart = false;
-      let sawHtmlCommentEnd = false;
-      while (j < s.length && s[j] !== "\n") {
-        const rc = s[j];
-        if (rc === "\\" && j + 1 < s.length && s[j + 1] !== "\n") {
-          j += 2;
-          continue;
-        }
-        if (rc === "[") inClass = true;
-        else if (rc === "]" && inClass) inClass = false;
-        else if (!inClass && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(j, j + 48))) {
-          closed = false;
-          break;
-        } else if (!inClass && s.startsWith("<!--", j)) {
-          sawHtmlCommentStart = true;
-        } else if (!inClass && sawHtmlCommentStart && s.startsWith("-->", j)) {
-          sawHtmlCommentEnd = true;
-        } else if (rc === "/" && !inClass) {
-          const eol = s.indexOf("\n", j + 1);
-          const lineEnd = eol === -1 ? s.length : eol;
-          const remCommentEnd = s.indexOf("-->", j + 1);
-          const candBody = s.slice(i + 1, j);
-          const restAfterSlash = s.slice(j + 1, lineEnd);
-          const isKnownJsCodeCtx =
-            !isCssOnlyScan &&
-            !inSfcStyleBlock &&
-            !isInOpenMarkupAt.inStyleTag?.(i) &&
-            (/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i.test(lowerFp) ||
-              Boolean(isInOpenMarkupAt.inCodeContext?.(i)) ||
-              (isMarkupSfc && Boolean(isInOpenMarkupAt.inJsExpr?.(i))));
-          let hasUnclosedJsInCand = false;
-          {
-            let cbBrace = 0;
-            let cbQuote = null;
-            let cbTopQuote = null;
-            let sawCssDelim = false;
-            let cbInClass = false;
-            for (let cp = 0; cp < candBody.length; cp++) {
-              const cc = candBody[cp];
-              if (cbQuote) {
-                if (cc === "\\" && cp + 1 < candBody.length) {
-                  cp++;
-                  continue;
-                }
-                if (cc === cbQuote) cbQuote = null;
-                continue;
-              }
-              if (cbTopQuote) {
-                if (cc === "\\" && cp + 1 < candBody.length) {
-                  cp++;
-                  continue;
-                }
-                if (cc === cbTopQuote) cbTopQuote = null;
-                continue;
-              }
+      const regexCand = scanJsRegexBodyMemoized(s, i, allowJsxAtSlash, true);
+      if (regexCand) {
+        const j = regexCand.closeSlash;
+        const lineEnd = regexCand.lineEnd;
+        const sawHtmlCommentStart = regexCand.sawHtmlCommentStart;
+        const sawHtmlCommentEnd = regexCand.sawHtmlCommentEnd;
+        const candBody = s.slice(i + 1, j);
+        const restAfterSlash = s.slice(j + 1, lineEnd);
+        const isKnownJsCodeCtx =
+          !isCssOnlyScan &&
+          !inSfcStyleBlock &&
+          !isInOpenMarkupAt.inStyleTag?.(i) &&
+          (/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i.test(lowerFp) ||
+            Boolean(isInOpenMarkupAt.inCodeContext?.(i)) ||
+            (isMarkupSfc && Boolean(isInOpenMarkupAt.inJsExpr?.(i))));
+        let hasUnclosedJsInCand = false;
+        {
+          let cbBrace = 0;
+          let cbQuote = null;
+          let cbTopQuote = null;
+          let sawCssDelim = false;
+          let cbInClass = false;
+          for (let cp = 0; cp < candBody.length; cp++) {
+            const cc = candBody[cp];
+            if (cbQuote) {
               if (cc === "\\" && cp + 1 < candBody.length) {
                 cp++;
                 continue;
               }
-              if (cbBrace === 0) {
-                if (cc === "[") cbInClass = true;
-                else if (cc === "]" && cbInClass) cbInClass = false;
-                else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && (cc === ";" || cc === ":")) sawCssDelim = true;
-                else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && sawCssDelim && (cc === '"' || cc === "'")) cbTopQuote = cc;
-                else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && cc === "{" && !/^\{\d+(?:,\d*)?\}/.test(candBody.slice(cp))) {
-                  cbBrace++;
-                }
-              } else {
-                if (cc === '"' || cc === "'" || cc === "`") cbQuote = cc;
-                else if (cc === "{") cbBrace++;
-                else if (cc === "}") cbBrace--;
-              }
+              if (cc === cbQuote) cbQuote = null;
+              continue;
             }
-            let isLikelyUnclosedCssQuote = false;
-            if (cbTopQuote !== null && restAfterSlash.includes(cbTopQuote)) {
-              const afterFlagsRest = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
-              const looksLikeJsRegexCont = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsRest);
-              let qCount = 0;
-              for (let ri = 0; ri < afterFlagsRest.length; ri++) {
-                const rc2 = afterFlagsRest[ri];
-                if (rc2 === "\\" && ri + 1 < afterFlagsRest.length) {
-                  ri++;
-                  continue;
-                }
-                if (qCount % 2 === 0 && rc2 === "/" && (afterFlagsRest[ri + 1] === "/" || afterFlagsRest[ri + 1] === "*")) break;
-                if (rc2 === cbTopQuote) qCount++;
+            if (cbTopQuote) {
+              if (cc === "\\" && cp + 1 < candBody.length) {
+                cp++;
+                continue;
               }
-              isLikelyUnclosedCssQuote = !(looksLikeJsRegexCont && qCount % 2 === 0);
+              if (cc === cbTopQuote) cbTopQuote = null;
+              continue;
             }
-            if (
-              cbQuote !== null ||
-              isLikelyUnclosedCssQuote ||
-              (cbBrace > 0 && restAfterSlash.indexOf("}") !== -1 && (lastSig === "}" || (i > 0 && s[i - 1] === ">")))
-            ) {
-              hasUnclosedJsInCand = true;
+            if (cc === "\\" && cp + 1 < candBody.length) {
+              cp++;
+              continue;
+            }
+            if (cbBrace === 0) {
+              if (cc === "[") cbInClass = true;
+              else if (cc === "]" && cbInClass) cbInClass = false;
+              else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && (cc === ";" || cc === ":")) sawCssDelim = true;
+              else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && sawCssDelim && (cc === '"' || cc === "'")) cbTopQuote = cc;
+              else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && cc === "{" && !/^\{\d+(?:,\d*)?\}/.test(candBody.slice(cp))) {
+                cbBrace++;
+              }
+            } else {
+              if (cc === '"' || cc === "'" || cc === "`") cbQuote = cc;
+              else if (cc === "{") cbBrace++;
+              else if (cc === "}") cbBrace--;
             }
           }
-          const openAttrQ = !isUnambiguousJsRegexStart ? findOpenHtmlAttrQuote(candBody) : null;
-          const attrQClose = openAttrQ ? restAfterSlash.indexOf(openAttrQ) : -1;
-          let isHtmlAttrUrlSlash = false;
-          if (
-            openAttrQ !== null &&
-            attrQClose !== -1 &&
-            (restAfterSlash.indexOf(">", attrQClose + 1) !== -1 ||
-              /^\s*\}?(?:\s+[A-Za-z_:]|\s*$)/.test(restAfterSlash.slice(attrQClose + 1)))
-          ) {
-            const afterFlagsAttr = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
-            const looksLikeJsRegexTail = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsAttr);
-            let aqCount = 0;
-            for (let ri = 0; ri < afterFlagsAttr.length; ri++) {
-              const rc2 = afterFlagsAttr[ri];
-              if (rc2 === "\\" && ri + 1 < afterFlagsAttr.length) {
+          let isLikelyUnclosedCssQuote = false;
+          if (cbTopQuote !== null && restAfterSlash.includes(cbTopQuote)) {
+            const afterFlagsRest = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
+            const looksLikeJsRegexCont = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsRest);
+            let qCount = 0;
+            for (let ri = 0; ri < afterFlagsRest.length; ri++) {
+              const rc2 = afterFlagsRest[ri];
+              if (rc2 === "\\" && ri + 1 < afterFlagsRest.length) {
                 ri++;
                 continue;
               }
-              if (aqCount % 2 === 0 && rc2 === "/" && (afterFlagsAttr[ri + 1] === "/" || afterFlagsAttr[ri + 1] === "*")) break;
-              if (rc2 === openAttrQ) aqCount++;
+              if (qCount % 2 === 0 && rc2 === "/" && (afterFlagsRest[ri + 1] === "/" || afterFlagsRest[ri + 1] === "*")) break;
+              if (rc2 === cbTopQuote) qCount++;
             }
-            isHtmlAttrUrlSlash = !(looksLikeJsRegexTail && aqCount % 2 === 0);
+            isLikelyUnclosedCssQuote = !(looksLikeJsRegexCont && qCount % 2 === 0);
           }
-          const allHtmlComments = sawHtmlCommentStart && sawHtmlCommentEnd ? [...candBody.matchAll(/<!--([\s\S]*?)-->/g)] : [];
-          const looksLikeHtmlCommentRegex =
-            allHtmlComments.length > 0 &&
-            allHtmlComments.every((cm) => /(?:\.[*+?]|\\[sSwWdDbB]|\[\^)/.test(cm[1]) && !/<[A-Za-z]/.test(cm[1]));
-          const isEnclosedHtmlComment = sawHtmlCommentStart && sawHtmlCommentEnd && !looksLikeHtmlCommentRegex;
           if (
-            hasUnclosedJsInCand ||
-            isHtmlAttrUrlSlash ||
-            s[j + 1] === "*" ||
-            s[j + 1] === "/" ||
-            (!isUnambiguousJsRegexStart &&
-              (isEnclosedHtmlComment ||
-                (sawHtmlCommentStart &&
-                  !sawHtmlCommentEnd &&
-                  remCommentEnd !== -1 &&
-                  remCommentEnd < lineEnd &&
-                  !s.slice(j + 1, remCommentEnd).includes("<!--"))))
+            cbQuote !== null ||
+            isLikelyUnclosedCssQuote ||
+            (cbBrace > 0 && restAfterSlash.indexOf("}") !== -1 && (lastSig === "}" || (i > 0 && s[i - 1] === ">")))
           ) {
-            closed = false;
-            break;
+            hasUnclosedJsInCand = true;
           }
-          closed = true;
-          j++;
-          const seenFlags = new Set();
-          let badFlags = false;
-          while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) {
-            if (!/[dgimsuvy]/.test(s[j]) || seenFlags.has(s[j])) {
-              badFlags = true;
-              break;
-            }
-            seenFlags.add(s[j]);
-            j++;
-          }
-          if (badFlags || (j < s.length && (/["'`>]/.test(s[j]) || s.startsWith("/>", j)))) {
-            closed = false;
-          }
-          break;
         }
-        j++;
-      }
-      if (closed) {
-        i = j;
-        lastSig = "/";
-        continue;
+        const openAttrQ = !isUnambiguousJsRegexStart ? findOpenHtmlAttrQuote(candBody) : null;
+        const attrQClose = openAttrQ ? restAfterSlash.indexOf(openAttrQ) : -1;
+        let isHtmlAttrUrlSlash = false;
+        if (
+          openAttrQ !== null &&
+          attrQClose !== -1 &&
+          (restAfterSlash.indexOf(">", attrQClose + 1) !== -1 ||
+            /^\s*\}?(?:\s+[A-Za-z_:]|\s*$)/.test(restAfterSlash.slice(attrQClose + 1)))
+        ) {
+          const afterFlagsAttr = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
+          const looksLikeJsRegexTail = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsAttr);
+          let aqCount = 0;
+          for (let ri = 0; ri < afterFlagsAttr.length; ri++) {
+            const rc2 = afterFlagsAttr[ri];
+            if (rc2 === "\\" && ri + 1 < afterFlagsAttr.length) {
+              ri++;
+              continue;
+            }
+            if (aqCount % 2 === 0 && rc2 === "/" && (afterFlagsAttr[ri + 1] === "/" || afterFlagsAttr[ri + 1] === "*")) break;
+            if (rc2 === openAttrQ) aqCount++;
+          }
+          isHtmlAttrUrlSlash = !(looksLikeJsRegexTail && aqCount % 2 === 0);
+        }
+        const allHtmlComments = sawHtmlCommentStart && sawHtmlCommentEnd ? [...candBody.matchAll(/<!--([\s\S]*?)-->/g)] : [];
+        const looksLikeHtmlCommentRegex =
+          allHtmlComments.length > 0 &&
+          allHtmlComments.every((cm) => /(?:\.[*+?]|\\[sSwWdDbB]|\[\^)/.test(cm[1]) && !/<[A-Za-z]/.test(cm[1]));
+        const isEnclosedHtmlComment = sawHtmlCommentStart && sawHtmlCommentEnd && !looksLikeHtmlCommentRegex;
+        const remCommentEnd =
+          !isUnambiguousJsRegexStart && sawHtmlCommentStart && !sawHtmlCommentEnd ? s.indexOf("-->", j + 1) : -1;
+        const rejectedByContext =
+          hasUnclosedJsInCand ||
+          isHtmlAttrUrlSlash ||
+          (!isUnambiguousJsRegexStart &&
+            (isEnclosedHtmlComment ||
+              (sawHtmlCommentStart &&
+                !sawHtmlCommentEnd &&
+                remCommentEnd !== -1 &&
+                remCommentEnd < lineEnd &&
+                !s.slice(j + 1, remCommentEnd).includes("<!--"))));
+        if (!rejectedByContext) {
+          i = regexCand.end;
+          lastSig = "/";
+          continue;
+        }
       }
     }
     if (ch === "(" && !isCssOnlyScan && !isInOpenMarkupAt(i) && !isInOpenMarkupAt.inMarkupSfcAttrTag(i) && !isInOpenMarkupAt.inStyleTag?.(i)) {
@@ -8555,9 +8746,10 @@ export const tooDeeplyNestedError = () =>
 // top-level calls, which is every call in ordinary code, skip the cache.
 const BALANCED_DELIM_CACHE = new Map();
 export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = false, stopOnUnmatchedCloseTag = false, isCss = false, nestDepth = 0) {
+  let srcEntry = null;
   let modeMap = null;
   if (typeof s === "string" && s.length >= 256 && openCh !== closeCh && nestDepth <= 32) {
-    let srcEntry = BALANCED_DELIM_CACHE.get(s);
+    srcEntry = BALANCED_DELIM_CACHE.get(s);
     if (!srcEntry) {
       srcEntry = new Map();
       if (BALANCED_DELIM_CACHE.size >= 8) {
@@ -8577,9 +8769,9 @@ export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx
     const hit = modeMap.get(openIdx);
     if (hit !== undefined) return hit;
   }
-  return findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, modeMap);
+  return findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, srcEntry, modeMap);
 }
-function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, modeMap = null) {
+function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, srcEntry = null, modeMap = null) {
   // Iterative on purpose: `${…}` inside a template literal and `{…}` inside JSX used to be self-calls, and a file with a
   // few thousand nested template literals overflowed the call stack. A nested scan now saves the outer scan's state in
   // `frames` and restarts the loop; when it finds its closer the outer state is restored and the loop goes on after it.
@@ -8590,10 +8782,37 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
   let parenStack = [];
   let jsxStack = [];
   let frames = null;
-  const openStack = modeMap ? [openIdx] : null;
+  const getModeMap = (oCh, cCh, aJsx, sClose, css) => {
+    if (!srcEntry) return null;
+    const k = `${oCh}${cCh}${aJsx ? 1 : 0}${sClose ? 1 : 0}${css ? 1 : 0}`;
+    let m = srcEntry.get(k);
+    if (!m) {
+      m = new Map();
+      srcEntry.set(k, m);
+    }
+    return m;
+  };
+  let frameModeMap = modeMap || getModeMap(openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss);
+  const openStack = srcEntry ? [[frameModeMap, openIdx]] : null;
   const failAll = () => {
-    if (modeMap && openStack) {
-      for (const o of openStack) modeMap.set(o, -1);
+    if (srcEntry) {
+      if (openStack) {
+        for (const [m, o] of openStack) {
+          if (m) m.set(o, -1);
+        }
+      }
+      const markParens = (pStack, aJsx, css) => {
+        if (!pStack || pStack.length === 0) return;
+        const pm = getModeMap("(", ")", aJsx, stopOnUnmatchedCloseTag, css);
+        if (!pm) return;
+        for (const p of pStack) pm.set(p.idx, -1);
+      };
+      markParens(parenStack, allowJsx, isCss);
+      if (frames) {
+        for (let f = 0; f < frames.length; f += 10) {
+          markParens(frames[f + 7], frames[f + 3], frames[f + 4]);
+        }
+      }
     }
     return -1;
   };
@@ -8601,7 +8820,17 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
     const ch = s[i];
     if (jsxStack.length > 0) {
       if (ch === "{") {
-        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack);
+        const subMap = getModeMap("{", "}", true, stopOnUnmatchedCloseTag, false);
+        const cached = subMap?.get(i);
+        if (cached !== undefined) {
+          if (cached === -1) return failAll();
+          i = cached;
+          lastSig = "}";
+          continue;
+        }
+        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack, frameModeMap);
+        frameModeMap = subMap;
+        if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
         openIdx = i;
         openCh = "{";
         closeCh = "}";
@@ -8660,8 +8889,18 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
         continue;
       }
       if (quote === "`" && ch === "$" && s[i + 1] === "{") {
-        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack);
+        const subMap = getModeMap("{", "}", allowJsx, stopOnUnmatchedCloseTag, false);
+        const cached = subMap?.get(i + 1);
+        if (cached !== undefined) {
+          if (cached === -1) return failAll();
+          i = cached;
+          lastSig = "}";
+          continue;
+        }
+        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack, frameModeMap);
         i += 1;
+        frameModeMap = subMap;
+        if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
         openIdx = i;
         openCh = "{";
         closeCh = "}";
@@ -8704,10 +8943,9 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
       isJsxStartAllowedAt(s, i, lastSig, openIdx + 1)
     ) {
       const ce = s.indexOf("-->", i + 4);
-      if (ce !== -1) {
-        i = ce + 2;
-        continue;
-      }
+      if (ce === -1) return failAll();
+      i = ce + 2;
+      continue;
     }
     if (
       stopOnUnmatchedCloseTag &&
@@ -8734,34 +8972,51 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
     }
     if (ch === '"' || ch === "'" || ch === "`") quote = ch;
     else if (ch === "(") {
-      parenStack.push(isCtrlParenAt(s, i, openIdx + 1, allowJsx));
+      const isCtrl = isCtrlParenAt(s, i, openIdx + 1, allowJsx);
       if (openCh === "(") {
+        const cached = frameModeMap?.get(i);
+        if (cached !== undefined) {
+          if (cached === -1) return failAll();
+          i = cached;
+          lastSig = isCtrl ? "control)" : ")";
+          continue;
+        }
         depth++;
-        if (openStack && (!frames || frames.length === 0)) openStack.push(i);
+        if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
       }
+      parenStack.push({ isCtrl, idx: i });
       lastSig = "(";
     } else if (ch === ")") {
-      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      const pEntry = parenStack.length > 0 ? parenStack.pop() : null;
+      lastSig = pEntry && pEntry.isCtrl ? "control)" : ")";
       if (closeCh === ")") {
         depth--;
-        if (openStack && (!frames || frames.length === 0) && openStack.length > 0) {
-          const o = openStack.pop();
-          if (i - o >= 16) modeMap.set(o, i);
+        if (openStack && openStack.length > 0) {
+          const [m, o] = openStack.pop();
+          if (m && i - o >= 16) m.set(o, i);
         }
         if (depth === 0) return i;
       }
     } else if (ch === openCh) {
+      const cached = frameModeMap?.get(i);
+      if (cached !== undefined) {
+        if (cached === -1) return failAll();
+        i = cached;
+        lastSig = closeCh;
+        continue;
+      }
       depth++;
-      if (openStack && (!frames || frames.length === 0)) openStack.push(i);
+      if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
       lastSig = ch;
     } else if (ch === closeCh) {
       depth--;
-      if (openStack && (!frames || frames.length === 0) && openStack.length > 0) {
-        const o = openStack.pop();
-        if (i - o >= 16) modeMap.set(o, i);
+      if (openStack && openStack.length > 0) {
+        const [m, o] = openStack.pop();
+        if (m && i - o >= 16) m.set(o, i);
       }
       if (depth === 0) {
         if (!frames || frames.length === 0) return i;
+        frameModeMap = frames.pop();
         jsxStack = frames.pop();
         parenStack = frames.pop();
         quote = frames.pop();
@@ -9530,9 +9785,9 @@ export function maskCssUrlsPreservingLines(src, options = {}) {
         if (!onlyWithHash || s.slice(i, j).includes("#")) {
           maskRangePreservingLines(chars, i, j);
         }
-        i = j;
-        continue;
       }
+      i = j;
+      continue;
     }
     i++;
   }
@@ -11261,16 +11516,14 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       }
       if (tc === "$" && sForCtx[tplEnd + 1] === "{") {
         const endE = findBalancedDelimEndSimple(sForCtx, tplEnd + 1, "{", "}", allowJsxInSurface);
-        if (endE === -1) {
-          tplEnd = sForCtx.length;
-          break;
-        }
+        if (endE === -1) break;
         tplEnd = endE + 1;
         continue;
       }
       if (tc === "`") break;
       tplEnd++;
     }
+    if (tplEnd <= tplOpen + 1) continue;
     const tplChars = sForCtx.slice(tplOpen + 1, tplEnd).split("");
     {
       let ti = 0;
@@ -11937,7 +12190,7 @@ export function assertPathWithinRoot(rootDir, targetPath, label = String(targetP
  */
 /** Exit code for a caught fatal error: programming errors are "tool broke" (3); everything else is bad input or usage (2). */
 export function errorExitCode(err) {
-  if (typeof err?.code === "string" && err.code.startsWith("ERR_PARSE_ARGS_")) return 2;
+  if (typeof err?.code === "string" && (err.code.startsWith("ERR_PARSE_ARGS_") || err.code === "ERR_INVALID_ARG_VALUE")) return 2;
   return err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError ? 3 : 2;
 }
 
@@ -13902,6 +14155,7 @@ export function escMdProseInline(v) {
 
 export function formatMdCodeSpan(raw, inTableCell = false) {
   let s = escMdInline(raw);
+  if (s === "") return "—";
   if (inTableCell) {
     s = s.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
   }
@@ -15057,6 +15311,12 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
   const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
   const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
+  const lockedList = Array.isArray(effectiveConfig?.locked) ? effectiveConfig.locked : [];
+  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
+  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off" && !floorRejectedLocked;
+  const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
+  const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
+
   // Story and example files (applyFileKindDemotion): a Reflex finding there is judged at Finish. A Floor finding is judged
   // at Floor whatever the file kind: a file's name or place never makes a Floor finding waivable inline.
   const fileKind = fileKindOf(options.fileKindPath ?? filePath);
@@ -15067,6 +15327,9 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     return { ...pol, ...lowerFindingLevel(pol.tier, pol.severity), fileKind, fileKindFrom: pol.tier, ...(pol.demotedBy ? {} : { demotedBy: `file-kind:${fileKind}` }) };
   };
   const resolveBasePolicy = (finding) => {
+    if (finding.ruleId === "dsaf/floor-waiver-rejected" && floorRejectedLocked) {
+      return { tier: "floor", severity: "error" };
+    }
     const lvl = cfgRuleLevel(finding.ruleId);
     if (lvl === "off") return { tier: "finish", severity: "note" };
     const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
@@ -15094,12 +15357,6 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const waived = [];
   const extraFindings = [];
   const rejectedDirs = new Set();
-
-  const lockedList = Array.isArray(effectiveConfig?.locked) ? effectiveConfig.locked : [];
-  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
-  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off" && !floorRejectedLocked;
-  const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
-  const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
 
   const dirOrder = new Map();
   const dirByRuleLine = new Map();
@@ -15153,7 +15410,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
 
   for (const f of findings) {
     const ruleId = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
-    if (cfgRuleLevel(ruleId) === "off") continue;
+    if (cfgRuleLevel(ruleId) === "off" && !(ruleId === "dsaf/floor-waiver-rejected" && floorRejectedLocked)) continue;
     const meta = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
     const tier = resolveFindingTier(f, meta);
     const rawSev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
@@ -15172,12 +15429,12 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       continue;
     }
 
-    if (effectiveTier === "floor") {
+    if (effectiveTier === "floor" || meta?.basis === "meta") {
       active.push(norm);
       if (!rejectedDirs.has(matchingDir)) {
         rejectedDirs.add(matchingDir);
         matchingDir.rejected = true;
-        if (!floorRejectedOff) {
+        if (effectiveTier === "floor" && !floorRejectedOff) {
           extraFindings.push({
             file: filePath,
             line: matchingDir.line,
@@ -15354,9 +15611,20 @@ const isIsoDay = (v) => {
 };
 
 /** Validate the `waivers` array of .dsaf/waivers.json. Throws an Error naming the entry on any problem (CLI: exit 2). */
-export function parseWaivers(json, label = WAIVERS_FILE) {
+export function parseWaivers(json, label = WAIVERS_FILE, opts = {}) {
   const list = Array.isArray(json) ? json : json && typeof json === "object" ? (json.waivers === undefined ? [] : json.waivers) : null;
   if (!Array.isArray(list)) throw new Error(`${label}: must be { "waivers": [ ... ] }`);
+  const customList = Array.isArray(opts?.customRules)
+    ? opts.customRules
+    : Array.isArray(opts?.config?.customRules)
+    ? opts.config.customRules
+    : [];
+  const customIds = new Set(
+    customList
+      .map((c) => (typeof c === "string" ? c : typeof c?.id === "string" ? c.id : ""))
+      .filter(Boolean)
+      .map((id) => normalizeRuleId(id))
+  );
   const entries = [];
   list.forEach((e, index) => {
     const name = `${label}: waivers[${index}]${e && typeof e.rule === "string" ? ` (${e.rule})` : ""}`;
@@ -15372,7 +15640,8 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
     if (!str("rule")) fail(`"rule" is required (a rule id such as "dsaf/hardcoded-color")`);
     const rule = normalizeRuleId(e.rule);
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, rule) ? RULE_CATALOG[rule] : null;
-    if (!cat && !rule.startsWith("axe/")) fail(`unknown rule id "${e.rule}"`);
+    const isDeclaredCustom = !cat && customIds.has(rule);
+    if (!cat && !isDeclaredCustom && !rule.startsWith("axe/")) fail(`unknown rule id "${e.rule}"`);
     if (cat?.basis === "meta") fail(`rule "${rule}" reports on the tool or on waivers themselves and cannot be waived`);
     const files = typeof e.files === "string" ? [e.files] : e.files;
     if (e.files !== undefined && !(Array.isArray(files) && files.length > 0 && files.every((g) => typeof g === "string" && g.trim() !== ""))) {
@@ -15390,7 +15659,7 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
     entries.push({
       index,
       rule,
-      ...(e.files !== undefined ? { files } : { file: e.file.replace(/\\/g, "/").replace(/^\.\//, ""), snippetHash: hash }),
+      ...(e.files !== undefined ? { files } : { file: e.file.replace(/\\/g, "/").replace(/^(?:\.\/)+/, ""), snippetHash: hash }),
       reason: e.reason.trim(),
       owner: e.owner.trim(),
       ...(e.expires !== undefined ? { expires: e.expires } : {}),
@@ -15402,7 +15671,7 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
 }
 
 /** Nearest .dsaf/waivers.json from the target up to the repository root (same walk as dsaf.config.json), or null. */
-export function loadWaivers(startDir) {
+export function loadWaivers(startDir, opts = {}) {
   let dir = resolve(startDir);
   if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
   const chain = [];
@@ -15444,14 +15713,23 @@ export function loadWaivers(startDir) {
       }
       const st = statSync(real);
       if (!st.isFile() || st.size > 5_000_000) throw failWaiver(`${file}: must be a regular JSON file <= 5 MB`);
+      let rawText;
+      try {
+        rawText = decodeSourceBytes(readFileSync(real));
+      } catch (err) {
+        throw failWaiver(`${file}: cannot be read (${escCtl(err.message)})`);
+      }
+      if (rawText === null) {
+        throw failWaiver(`${file}: cannot be read as JSON (binary or undecodable bytes)`);
+      }
       let json;
       try {
-        json = JSON.parse(readFileSync(real, "utf8"));
+        json = JSON.parse(rawText.replace(/^\uFEFF/, ""));
       } catch (err) {
         throw failWaiver(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
       }
       try {
-        return { path: file, dir: cur, entries: parseWaivers(json, file) };
+        return { path: file, dir: cur, entries: parseWaivers(json, file, opts) };
       } catch (err) {
         if (err && typeof err === "object") err.waiverFile = file;
         throw err;
@@ -15481,6 +15759,64 @@ function canonPathLossless(p) {
   } catch {
     return resolve(p);
   }
+}
+
+/**
+ * Collect project `customRules` across the active config and ancestor `dsaf.config.json` files up to git/repo root,
+ * deduped by normalized rule id, so `.dsaf/waivers.json` validates inherited custom rules without broadening `syncCustomRules`.
+ */
+export function collectWaiverCustomRules(startDirs, initialCustomRules = []) {
+  const out = [];
+  const seen = new Set();
+  const addRules = (rules) => {
+    if (!Array.isArray(rules)) return;
+    for (const r of rules) {
+      const norm = typeof r?.id === "string" ? normalizeRuleId(r.id) : "";
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(r);
+      }
+    }
+  };
+  addRules(initialCustomRules);
+  const seenDirs = new Set();
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  for (const rawStart of Array.isArray(startDirs) ? startDirs : [startDirs]) {
+    if (typeof rawStart !== "string" || !rawStart.trim()) continue;
+    let dir = resolve(rawStart);
+    try {
+      if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
+    } catch {
+      continue;
+    }
+    const chain = [];
+    for (let cur = dir; ; cur = dirname(cur)) {
+      chain.push(cur);
+      if (existsSync(join(cur, ".git"))) break;
+      if (dirname(cur) === cur) {
+        chain.length = 1;
+        break;
+      }
+    }
+    for (const cur of chain) {
+      const canonDir = canonPathLossless(cur);
+      const key = ciFs ? canonDir.toLowerCase() : canonDir;
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      const cfgFile = join(cur, "dsaf.config.json");
+      let hasEntry = false;
+      try {
+        lstatSync(cfgFile);
+        hasEntry = true;
+      } catch {}
+      if (!hasEntry) continue;
+      try {
+        const ancCfg = loadConfig(cur);
+        addRules(ancCfg?.customRules);
+      } catch {}
+    }
+  }
+  return out;
 }
 
 export function applyCentralWaivers(findings, waivers, opts = {}) {
@@ -15524,12 +15860,14 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
       try {
         const provided = typeof opts.readText === "function" ? opts.readText(abs) : undefined;
         let raw = typeof provided === "string" ? provided : null;
-        if (raw === null) {
+        if (raw === null || raw.includes("\u0000") || raw.charCodeAt(0) === 0xfffd) {
           const st = statSync(abs);
           if (!st.isFile() || st.size > 10_000_000) throw new Error(`Waiver snippet target unreadable or >10MB: ${abs}`);
-          raw = readFileSync(abs, "utf8");
+          const decoded = decodeSourceBytes(readFileSync(abs));
+          if (decoded !== null) raw = decoded;
+          else if (raw !== null) raw = null;
         }
-        lines = raw.split(/\r?\n/);
+        if (raw !== null) lines = raw.replace(/^\uFEFF/, "").split(/\r?\n/);
       } catch {
         // unreadable file: nothing to hash, so the waiver does not match
       }
@@ -15540,17 +15878,27 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   };
   // A snippet waiver written while the token rules reported line 1 (TOKEN_LINE_ONE_LEGACY_RULES) hashes line 1 of the file.
   const snippetCovers = (e, f, abs) => lineHash(abs, f.line) === e.snippetHash || (hasLegacyLineOneKey(f) && lineHash(abs, 1) === e.snippetHash);
-  const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && snippetCovers(e, f, abs));
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const baseDirCmp = ciFs ? waiversDirReal.toLowerCase() : waiversDirReal;
+  const covers = ({ e, match }, f, abs, rel, normRule, insideWaiverDir) =>
+    insideWaiverDir && e.rule === normRule && (match ? match(rel) : rel === e.file && snippetCovers(e, f, abs));
   const located = findings.map((f) => {
     const abs = absPath(f);
-    return { f, abs, rel: relative(waiversDirReal, canonPathLossless(abs)).replace(/\\/g, "/") };
+    const absReal = canonPathLossless(abs);
+    const rel = relative(waiversDirReal, absReal).replace(/\\/g, "/");
+    const relCmp = ciFs ? relative(baseDirCmp, absReal.toLowerCase()).replace(/\\/g, "/") : rel;
+    const insideWaiverDir = relCmp === "" || (relCmp !== ".." && !relCmp.startsWith("../") && !isAbsolute(relCmp));
+    const normRule = normalizeRuleId(typeof f?.ruleId === "string" ? f.ruleId : "");
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
+    const normTier = resolveFindingTier(f, cat);
+    return { f, abs, rel, insideWaiverDir, normRule, normTier };
   });
   const locatedByRule = new Map();
   for (const item of located) {
-    let lst = locatedByRule.get(item.f.ruleId);
+    let lst = locatedByRule.get(item.normRule);
     if (!lst) {
       lst = [];
-      locatedByRule.set(item.f.ruleId, lst);
+      locatedByRule.set(item.normRule, lst);
     }
     lst.push(item);
   }
@@ -15567,7 +15915,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   // their own tier, and an entry that matches nothing is only stale configuration.
   for (const x of expired) {
     const sameRuleLocs = locatedByRule.get(x.e.rule) || [];
-    const back = sameRuleLocs.filter(({ f, abs, rel }) => covers(x, f, abs, rel)).length;
+    const back = sameRuleLocs.filter(({ f, abs, rel, normRule, insideWaiverDir }) => covers(x, f, abs, rel, normRule, insideWaiverDir)).length;
     report(
       x.e,
       "dsaf/waiver-expired",
@@ -15578,15 +15926,15 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const active = [];
   const waived = [];
   const rejected = new Set();
-  for (const { f, abs, rel } of located) {
-    const sameRuleLive = liveByRule.get(f.ruleId);
-    const hit = sameRuleLive ? sameRuleLive.find((x) => covers(x, f, abs, rel)) : null;
+  for (const { f, abs, rel, normRule, normTier, insideWaiverDir } of located) {
+    const sameRuleLive = liveByRule.get(normRule);
+    const hit = sameRuleLive ? sameRuleLive.find((x) => covers(x, f, abs, rel, normRule, insideWaiverDir)) : null;
     if (!hit) {
       active.push(f);
       continue;
     }
     const e = hit.e;
-    if (f.tier === "floor") {
+    if (normTier === "floor") {
       const why = !opts.allowFloorWaivers
         ? `the policy file does not set "allowFloorWaivers": true (dsaf.config.json)`
         : !e.approvedBy
@@ -15607,10 +15955,14 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   }
   let gatedExtra = extra;
   if (gatedExtra.length > 0) {
+    const lockedList = Array.isArray(opts.config?.locked) ? opts.config.locked : [];
+    const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
     const effProfile = opts.profile || opts.config?.profile || "strict";
     const effRuleSet = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet || null;
     if (effProfile !== "strict" || effRuleSet) {
-      gatedExtra = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
+      const keepLocked = (f) => floorRejectedLocked && f?.ruleId === "dsaf/floor-waiver-rejected";
+      const profiled = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
+      gatedExtra = gatedExtra.map((orig, idx) => (keepLocked(orig) ? orig : profiled[idx]));
     }
     if (opts.config) {
       gatedExtra = applyConfigRules(gatedExtra, opts.config);
@@ -15675,7 +16027,17 @@ function toPosixUri(filePath, repoRoot) {
   if (/^https?:\/\//i.test(raw)) {
     try { return new URL(raw).href; } catch { return raw; }
   }
-  if (/^(?:data:|cdp:\/\/)/i.test(raw)) return raw;
+  if (/^data:/i.test(raw)) {
+    return raw.replace(/%[0-9A-Fa-f]{2}|[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]/gu, (m) => {
+      if (m.length === 3 && m[0] === "%") return m;
+      try {
+        return encodeURIComponent(m);
+      } catch {
+        return [...Buffer.from(m, "utf8")].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join("");
+      }
+    });
+  }
+  if (/^cdp:\/\//i.test(raw)) return raw;
   if (/^file:/i.test(raw)) {
     try {
       const u = new URL(raw);
@@ -16076,7 +16438,8 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
       const tierStr = (effSev ? effTier.toUpperCase() : "REFLEX") + (preExisting ? ", pre-existing" : "");
       const msgText = String(f.message ?? "").trim() || cat?.shortDescription || ruleId;
       const msg = escapeGithubData(`[${tierStr}] ${msgText}`);
-      const col = Number.isInteger(f.column) && f.column >= 1 ? `,col=${f.column}` : "";
+      const rawCol = Number(f.column ?? f.col);
+      const col = Number.isInteger(rawCol) && rawCol >= 1 ? `,col=${rawCol}` : "";
       return `::${cmd} file=${file},line=${line}${col},title=${title}::${msg}`;
     })
     .join("\n");

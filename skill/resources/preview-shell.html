@@ -19,6 +19,8 @@
       --uxs-primary: #14243D;
       --uxs-primary-hover: #1E3557;
       --uxs-primary-fg: #FFFFFF;
+      --uxs-tbtn-active-bg: var(--uxs-primary);
+      --uxs-tbtn-active-fg: var(--uxs-primary-fg);
       --uxs-ink-card: #122138;
       --uxs-ink-fg: #F1F5F9;
       --uxs-ink-muted: #C2CDDC;
@@ -55,6 +57,8 @@
         --uxs-primary: #E8EEF7;
         --uxs-primary-hover: #D4DFEE;
         --uxs-primary-fg: #0B1018;
+        --uxs-tbtn-active-bg: var(--uxs-accent);
+        --uxs-tbtn-active-fg: var(--uxs-accent-fg);
         --uxs-ink-card: #18273F;
         --uxs-ink-fg: #F3F6FA;
         --uxs-ink-muted: #C3D0E0;
@@ -87,6 +91,8 @@
         --uxs-primary: #E8EEF7;
         --uxs-primary-hover: #D4DFEE;
         --uxs-primary-fg: #0B1018;
+        --uxs-tbtn-active-bg: var(--uxs-accent);
+        --uxs-tbtn-active-fg: var(--uxs-accent-fg);
         --uxs-ink-card: #18273F;
         --uxs-ink-fg: #F3F6FA;
         --uxs-ink-muted: #C3D0E0;
@@ -181,7 +187,7 @@
     .uxs-toolbar-title {
       margin: 0;
       font-weight: 700;
-      font-size: 14px;
+      font-size: 20px;
       line-height: 1.25;
       color: var(--uxs-fg);
       overflow-wrap: anywhere;
@@ -234,8 +240,8 @@
       color: var(--uxs-fg);
     }
     .uxs-tbtn[aria-pressed="true"] {
-      background: var(--uxs-primary);
-      color: var(--uxs-primary-fg);
+      background: var(--uxs-tbtn-active-bg);
+      color: var(--uxs-tbtn-active-fg);
     }
 
     /* Ambition L1/L2/L3 scoping */
@@ -373,6 +379,7 @@
       color: var(--uxs-fg);
       line-height: 1.25;
       overflow-wrap: anywhere;
+      text-wrap: balance;
     }
     .uxs-app-title { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
     .uxs-app-sub { margin: 4px 0 0; font-size: 13px; color: var(--uxs-muted); }
@@ -487,7 +494,7 @@
       background: var(--uxs-ink-card);
       color: var(--uxs-ink-fg);
       border: 1px solid var(--uxs-ink-border);
-      border-radius: 10px;
+      border-radius: 24px;
       padding: 16px;
       display: grid;
       gap: 12px;
@@ -649,7 +656,7 @@
     .uxs-drawer-head h2 { margin: 0; font-size: 14px; font-weight: 700; }
     .uxs-note-item {
       padding: 8px;
-      border-radius: 8px;
+      border-radius: 0;
       border: 1px solid transparent;
       border-bottom-color: var(--uxs-border);
     }
@@ -676,14 +683,15 @@
       }
       .uxs-toolbar-controls {
         width: 100%;
-        flex-wrap: nowrap;
-        overflow-x: auto;
+        flex-wrap: wrap;
         max-width: 100%;
-        padding-bottom: 4px;
-        scrollbar-width: thin;
-        scroll-padding-inline: 16px;
       }
-      .uxs-group, .uxs-tbtn, .uxs-select {
+      .uxs-group {
+        flex: 0 1 auto;
+        flex-wrap: wrap;
+        max-width: 100%;
+      }
+      .uxs-tbtn, .uxs-select {
         flex: none;
       }
     }

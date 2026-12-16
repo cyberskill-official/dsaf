@@ -12,15 +12,16 @@
  */
 
 import { existsSync, lstatSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
-import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets } from "./mcp-server.mjs";
+import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
+import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
@@ -32,7 +33,7 @@ function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";
 }
 
-function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000) {
+function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { stripBom = true } = {}) {
   let st;
   try {
     st = statSync(filePath);
@@ -48,7 +49,14 @@ function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000) {
   if (st.size > maxBytes) {
     throw new Error(`Refusing to read oversized file (${st.size} bytes > ${maxBytes} bytes): ${label}`);
   }
-  return readFileSync(filePath, "utf8");
+  const rawBytes = readFileSync(filePath);
+  const text = decodeSourceBytes(rawBytes);
+  if (text === null) {
+    throw new Error(`Refusing to read binary file containing NUL bytes: ${label}`);
+  }
+  return !stripBom && rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf
+    ? `\uFEFF${text}`
+    : text;
 }
 
 function readJsonObjectStrict(absPath, label = absPath) {
@@ -69,9 +77,9 @@ function readJsonObjectStrict(absPath, label = absPath) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readBoundedUtf8(absPath, label));
+    parsed = JSON.parse(readBoundedUtf8(absPath, label).replace(/^\uFEFF/, ""));
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("Refusing to read oversized file")) throw err;
+    if (err instanceof Error && err.message.startsWith("Refusing to read ")) throw err;
     throw new Error(`Existing ${label} is invalid JSON: ${err.message}`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -202,8 +210,32 @@ function stripWorkflowRefDelims(rawRef) {
 }
 
 function splitYamlCodeAndComment(line, state = null) {
-  const inBlockScalar = Boolean(state && state.inBlockScalar);
-  let quote = null;
+  const inBlockScalar = Boolean(state && typeof state === "object" && state.inBlockScalar);
+  let quote =
+    typeof state === "string"
+      ? state === "'" || state === '"'
+        ? state
+        : null
+      : state && typeof state === "object" && (state.quote === "'" || state.quote === '"')
+      ? state.quote
+      : null;
+  let flowDepth = state && typeof state === "object" && Number.isFinite(state.flowDepth) ? state.flowDepth : 0;
+  const plainParentIndent = state && typeof state === "object" && state.plainParentIndent !== undefined ? state.plainParentIndent : null;
+  const leadingIndent =
+    state && typeof state === "object" && Number.isFinite(state.leadingIndent)
+      ? state.leadingIndent
+      : (/^ */.exec(line)?.[0] || "").length;
+  let quoteIsYamlScalar = quote !== null && !inBlockScalar;
+  let canStartYamlScalar = quote === null && !inBlockScalar && plainParentIndent === null;
+  let inPlainOnLine = quote === null && !inBlockScalar && plainParentIndent !== null;
+  let seenMappingColon = false;
+  let sawSeqDash = false;
+  let justClosedQuote = false;
+  let lineNodeIndent = plainParentIndent !== null ? plainParentIndent : leadingIndent;
+  let plainSegStart = leadingIndent;
+  let scalarStart = leadingIndent;
+  let firstShellHash = -1;
+
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote === "'") {
@@ -213,6 +245,13 @@ function splitYamlCodeAndComment(line, state = null) {
           continue;
         }
         quote = null;
+        quoteIsYamlScalar = false;
+        firstShellHash = -1;
+        justClosedQuote = true;
+        continue;
+      }
+      if (!quoteIsYamlScalar && firstShellHash === -1 && ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
+        firstShellHash = i;
       }
       continue;
     }
@@ -221,21 +260,144 @@ function splitYamlCodeAndComment(line, state = null) {
         i++;
         continue;
       }
-      if (ch === '"') quote = null;
+      if (ch === '"') {
+        quote = null;
+        quoteIsYamlScalar = false;
+        firstShellHash = -1;
+        justClosedQuote = true;
+        continue;
+      }
+      if (!quoteIsYamlScalar && firstShellHash === -1 && ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
+        firstShellHash = i;
+      }
       continue;
     }
     if (inBlockScalar && ch === "\\" && i + 1 < line.length) {
       i++;
       continue;
     }
-    const canOpenQuote = (ch === "'" || ch === '"') && (i === 0 || /[\s:\-[{,=(]/.test(line[i - 1]));
-    if (canOpenQuote) {
+    if (ch === " " || ch === "\t" || ch === "\r" || (i === 0 && ch === "\uFEFF")) {
+      continue;
+    }
+    if (ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
+      return {
+        code: line.slice(0, i),
+        comment: line.slice(i),
+        quote: null,
+        flowDepth,
+        inPlainOnLine,
+        lineNodeIndent,
+        seenMappingColon,
+        canStartYamlScalar,
+        sawSeqDash,
+      };
+    }
+    if (!inBlockScalar) {
+      if ((ch === "[" || ch === "{") && canStartYamlScalar) {
+        flowDepth++;
+        canStartYamlScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if ((ch === "]" || ch === "}") && flowDepth > 0) {
+        flowDepth--;
+        canStartYamlScalar = false;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        continue;
+      }
+      if (ch === "," && flowDepth > 0) {
+        canStartYamlScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (
+        ch === "-" &&
+        canStartYamlScalar &&
+        flowDepth === 0 &&
+        (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t" || line[i + 1] === "\r")
+      ) {
+        lineNodeIndent = i;
+        sawSeqDash = true;
+        canStartYamlScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (ch === ":" && !seenMappingColon) {
+        const nextCh = line[i + 1];
+        if (nextCh === undefined || nextCh === " " || nextCh === "\t" || nextCh === "\r" || justClosedQuote) {
+          if (inPlainOnLine) lineNodeIndent = plainSegStart;
+          else if (justClosedQuote) lineNodeIndent = scalarStart;
+          seenMappingColon = true;
+          canStartYamlScalar = true;
+          inPlainOnLine = false;
+          justClosedQuote = false;
+          continue;
+        }
+      }
+      if (canStartYamlScalar && (ch === "&" || ch === "!" || ch === "*")) {
+        while (i + 1 < line.length && !/[\s,\[\]{}]/.test(line[i + 1])) i++;
+        if (ch === "*") canStartYamlScalar = false;
+        justClosedQuote = false;
+        continue;
+      }
+      if (canStartYamlScalar && (ch === "'" || ch === '"')) {
+        scalarStart = i;
+        quote = ch;
+        quoteIsYamlScalar = true;
+        canStartYamlScalar = false;
+        justClosedQuote = false;
+        continue;
+      }
+    }
+    const canOpenShellQuote =
+      (ch === "'" || ch === '"') &&
+      (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[\s:\-[{,=(]/.test(line[i - 1]));
+    if (canOpenShellQuote) {
       quote = ch;
-    } else if (ch === "#" && (i === 0 || /[ \t]/.test(line[i - 1]))) {
-      return { code: line.slice(0, i), comment: line.slice(i) };
+      quoteIsYamlScalar = false;
+      firstShellHash = -1;
+      canStartYamlScalar = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (!inBlockScalar) {
+      if (!inPlainOnLine) plainSegStart = i;
+      canStartYamlScalar = false;
+      inPlainOnLine = true;
+      justClosedQuote = false;
     }
   }
-  return { code: line, comment: "" };
+  if (quote !== null && !quoteIsYamlScalar && firstShellHash !== -1) {
+    return {
+      code: line.slice(0, firstShellHash),
+      comment: line.slice(firstShellHash),
+      quote: null,
+      flowDepth,
+      inPlainOnLine,
+      lineNodeIndent,
+      seenMappingColon,
+      canStartYamlScalar,
+      sawSeqDash,
+    };
+  }
+  return {
+    code: line,
+    comment: "",
+    quote: quoteIsYamlScalar ? quote : null,
+    flowDepth,
+    inPlainOnLine,
+    lineNodeIndent,
+    seenMappingColon,
+    canStartYamlScalar,
+    sawSeqDash,
+  };
 }
 
 function parseYamlBlockScalarHeader(code) {
@@ -259,6 +421,32 @@ function parseYamlBlockScalarHeader(code) {
   if (indPos === -1) return null;
 
   const isWs = (ch) => ch === " " || ch === "\t" || ch === "\r";
+  const isYamlPropsTail = (str, requireLeadingWs = true) => {
+    if (requireLeadingWs && (str.length === 0 || !isWs(str[0]))) return false;
+    let p = 0;
+    while (p < str.length && isWs(str[p])) p++;
+    if (p === str.length) return true;
+    let lastWasVerbatimTag = false;
+    while (p < str.length) {
+      const ch = str[p];
+      if (ch !== "&" && ch !== "*" && ch !== "!") return false;
+      if (ch === "!" && str[p + 1] === "<") {
+        const gt = str.indexOf(">", p + 2);
+        if (gt === -1 || gt === p + 2) return false;
+        p = gt + 1;
+        lastWasVerbatimTag = true;
+      } else {
+        const start = p;
+        p++;
+        while (p < str.length && !isWs(str[p])) p++;
+        if ((ch === "&" || ch === "*") && p === start + 1) return false;
+        lastWasVerbatimTag = false;
+      }
+      if (p < str.length && !isWs(str[p])) return false;
+      while (p < str.length && isWs(str[p])) p++;
+    }
+    return lastWasVerbatimTag || isWs(str[str.length - 1]);
+  };
   const prefix = code.slice(0, indPos);
   let i = 0;
   while (i < indPos && isWs(prefix[i])) i++;
@@ -276,7 +464,7 @@ function parseYamlBlockScalarHeader(code) {
     return seqEnds.length > 0 ? { expIndentStr, seqMapLen: null } : null;
   }
   if (prefix[i] === ":") {
-    if (seqEnds.length === 0 || prefix.slice(i + 1).trim() !== "") return null;
+    if (seqEnds.length === 0 || !isYamlPropsTail(prefix.slice(i + 1))) return null;
     return { expIndentStr, seqMapLen: i };
   }
 
@@ -297,7 +485,7 @@ function parseYamlBlockScalarHeader(code) {
     }
     if (!closed) return null;
     while (k < indPos && isWs(prefix[k])) k++;
-    if (k >= indPos || prefix[k] !== ":" || prefix.slice(k + 1).trim() !== "") return null;
+    if (k >= indPos || prefix[k] !== ":" || !isYamlPropsTail(prefix.slice(k + 1))) return null;
     return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
   }
 
@@ -318,17 +506,22 @@ function parseYamlBlockScalarHeader(code) {
     }
     if (!closed) return null;
     while (k < indPos && isWs(prefix[k])) k++;
-    if (k >= indPos || prefix[k] !== ":" || prefix.slice(k + 1).trim() !== "") return null;
+    if (k >= indPos || prefix[k] !== ":" || !isYamlPropsTail(prefix.slice(k + 1))) return null;
     return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
   }
 
   if (prefix[i] === "#" || prefix[i] === "|" || prefix[i] === ">") return null;
-  let pEnd = indPos;
-  while (pEnd > i && isWs(prefix[pEnd - 1])) pEnd--;
-  if (pEnd === indPos || pEnd <= i || prefix[pEnd - 1] !== ":") return null;
-  for (let k = i; k < pEnd - 1; k++) {
-    if (prefix[k] === ":" && isWs(prefix[k + 1])) return null;
+  if (seqEnds.length > 0 && (prefix[i] === "&" || prefix[i] === "*" || prefix[i] === "!") && isYamlPropsTail(prefix.slice(i), false)) {
+    return { expIndentStr, seqMapLen: null };
   }
+  let colonIdx = -1;
+  for (let k = i; k < indPos; k++) {
+    if (prefix[k] === ":" && (k + 1 === indPos || isWs(prefix[k + 1]))) {
+      colonIdx = k;
+      break;
+    }
+  }
+  if (colonIdx <= i || !isYamlPropsTail(prefix.slice(colonIdx + 1))) return null;
   return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
 }
 
@@ -337,13 +530,19 @@ export function splitYamlDocumentLines(raw) {
   const out = [];
   let blockParentIndent = null;
   let blockContentIndent = null;
+  let activeQuote = null;
+  let flowDepth = 0;
+  let plainParentIndent = null;
+  let pendingParentIndent = null;
   const blockState = { inBlockScalar: false };
 
   for (let idx = 0; idx < parts.length; idx += 2) {
-    const line = parts[idx];
+    const rawLine = parts[idx];
+    const bom = idx === 0 && rawLine.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const line = bom ? rawLine.slice(1) : rawLine;
     const eol = parts[idx + 1] || "";
     const leadingIndent = (/^ */.exec(line)?.[0] || "").length;
-    const isBlank = /^[ \t]*$/.test(line);
+    const isBlank = /^[ \t\r]*$/.test(line);
 
     if (blockParentIndent !== null) {
       const exitsByIndent =
@@ -354,23 +553,91 @@ export function splitYamlDocumentLines(raw) {
           blockContentIndent = leadingIndent;
         }
         blockState.inBlockScalar = true;
+        plainParentIndent = null;
+        pendingParentIndent = null;
         const { code, comment } = isBlank ? { code: line, comment: "" } : splitYamlCodeAndComment(line, blockState);
-        out.push({ code, comment, eol, inBlockScalar: true });
+        out.push({ code: bom + code, comment, eol, inBlockScalar: true });
         continue;
       }
       blockParentIndent = null;
       blockContentIndent = null;
       blockState.inBlockScalar = false;
+      activeQuote = null;
+      plainParentIndent = null;
+      pendingParentIndent = null;
     }
 
-    const { code, comment } = splitYamlCodeAndComment(line, null);
-    out.push({ code, comment, eol, inBlockScalar: false });
+    if (isBlank) {
+      out.push({ code: bom + line, comment: "", eol, inBlockScalar: false });
+      continue;
+    }
 
-    const blockHdr = parseYamlBlockScalarHeader(code);
-    if (blockHdr) {
-      blockParentIndent = blockHdr.seqMapLen !== null ? blockHdr.seqMapLen : leadingIndent;
-      blockContentIndent = blockHdr.expIndentStr ? blockParentIndent + Number.parseInt(blockHdr.expIndentStr, 10) : null;
-      blockState.inBlockScalar = true;
+    const isDocMarker = leadingIndent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(line);
+    if (isDocMarker) {
+      activeQuote = null;
+      flowDepth = 0;
+      plainParentIndent = null;
+      pendingParentIndent = null;
+      const docRes = splitYamlCodeAndComment(line, {
+        quote: null,
+        flowDepth: 0,
+        plainParentIndent: null,
+        leadingIndent: 0,
+        inBlockScalar: false,
+      });
+      out.push({ code: bom + docRes.code, comment: docRes.comment, eol, inBlockScalar: false });
+      continue;
+    }
+
+    if (activeQuote === null && flowDepth === 0) {
+      if (plainParentIndent !== null && leadingIndent <= plainParentIndent) {
+        plainParentIndent = null;
+      }
+      if (pendingParentIndent !== null && leadingIndent <= pendingParentIndent) {
+        pendingParentIndent = null;
+      }
+    }
+
+    const res = splitYamlCodeAndComment(line, {
+      quote: activeQuote,
+      flowDepth,
+      plainParentIndent,
+      leadingIndent,
+      inBlockScalar: false,
+    });
+    activeQuote = res.quote;
+    flowDepth = res.flowDepth;
+    if (!/^[ \t\r]*$/.test(res.code)) {
+      if (activeQuote === null && flowDepth === 0) {
+        if (res.inPlainOnLine) {
+          plainParentIndent = !res.seenMappingColon && pendingParentIndent !== null ? pendingParentIndent : res.lineNodeIndent;
+          pendingParentIndent = null;
+        } else if (res.canStartYamlScalar && (res.seenMappingColon || res.sawSeqDash)) {
+          plainParentIndent = null;
+          pendingParentIndent = res.lineNodeIndent;
+        } else if (pendingParentIndent !== null && res.canStartYamlScalar && !res.seenMappingColon && !res.sawSeqDash) {
+          plainParentIndent = null;
+        } else {
+          plainParentIndent = null;
+          pendingParentIndent = null;
+        }
+      } else {
+        plainParentIndent = null;
+        pendingParentIndent = null;
+      }
+    }
+    out.push({ code: bom + res.code, comment: res.comment, eol, inBlockScalar: false });
+
+    if (activeQuote === null) {
+      const blockHdr = parseYamlBlockScalarHeader(res.code);
+      if (blockHdr) {
+        blockParentIndent = blockHdr.seqMapLen !== null ? blockHdr.seqMapLen : leadingIndent;
+        blockContentIndent = blockHdr.expIndentStr ? blockParentIndent + Number.parseInt(blockHdr.expIndentStr, 10) : null;
+        blockState.inBlockScalar = true;
+        activeQuote = null;
+        plainParentIndent = null;
+        pendingParentIndent = null;
+      }
     }
   }
   return out;
@@ -387,11 +654,11 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
   const out = [];
   for (const { code, comment, eol } of entries) {
     let nextCode = code.replace(
-      /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'#&|]|$)|$)/g,
+      /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'\\#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'\\#&|]|$)|$)/g,
       (full, sub, ref) => (isOlderSemver(ref, targetVersion) ? `cyberskill-official/dsaf${sub || ""}@v${targetVersion}` : full)
     );
     nextCode = nextCode.replace(
-      /(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'#&|]|$)|$)/g,
+      /(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'\\#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'\\#&|]|$)|$)/g,
       (full, ref) => (isOlderSemver(ref, targetVersion) ? `@cyberskill/dsaf@${targetVersion}` : full)
     );
     out.push(nextCode + comment + eol);
@@ -401,20 +668,63 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(@cyberskill\/dsaf@)(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=(?:\\?["'`])?\s+hook\b)/g;
+const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HOOK_CONFIG_REL_PATHS = [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codex/dsaf-hook.json"];
+
+function walkHookCommandSlots(parsed, onSlot) {
+  const seen = new Set();
+  const stack = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
+      }
+      continue;
+    }
+    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
+      onSlot(node, "command", node.command);
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+}
+
 function collectHookTargets(absTarget) {
   const items = [];
-  for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
+  for (const rel of HOOK_CONFIG_REL_PATHS) {
     const full = join(absTarget, rel);
     if (!assertContainedProjectReadPath(absTarget, full, rel)) continue;
-    let raw;
+    let lst = null;
     try {
-      if (!statSync(full).isFile()) continue;
-      raw = readBoundedUtf8(full, rel);
+      lst = lstatSync(full);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+      throw err;
+    }
+    if (lst.isSymbolicLink() && !existsSync(full)) {
+      throw new Error(`Existing ${rel} is a broken symlink: ${full}`);
+    }
+    let st;
+    try {
+      st = statSync(full);
     } catch {
       continue;
     }
-    const pins = [...raw.matchAll(HOOK_PIN_RE)].map((m) => m[2].replace(/^v/i, ""));
+    if (!st.isFile() || st.size > 2_000_000) continue;
+    const raw = readBoundedUtf8(full, rel);
+    if (!raw.trim()) continue;
+    const parsed = readJsonObjectStrict(full, rel);
+    const pins = [];
+    walkHookCommandSlots(parsed, (_obj, _key, cmdStr) => {
+      for (const m of findDsafHookPinMatches(cmdStr)) {
+        pins.push(m.version);
+      }
+    });
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
     items.push({ file: rel, fullPath: full, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
@@ -443,10 +753,10 @@ function collectWorkflowTargets(absTarget) {
     }
     const raw = readBoundedUtf8(full, rel);
     const codeOnly = stripYamlComments(raw);
-    const actionRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@([^\s"'#,;:)\]}\`&|]+)/g)]
+    const actionRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@([^\s"'\\#,;:)\]}\`&|]+)/g)]
       .map((m) => stripWorkflowRefDelims(m[1]))
       .filter(Boolean);
-    const npmRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([^\s"'#,;:)\]}\`&|]+)/g)]
+    const npmRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([^\s"'\\#,;:)\]}\`&|]+)/g)]
       .map((m) => stripWorkflowRefDelims(m[1]))
       .filter(Boolean);
     const refs = [...actionRefs, ...npmRefs];
@@ -498,7 +808,7 @@ function classifyPathMcpEntry(dsafCfg) {
     if (statSync(binPath).isFile()) {
       const pLst = lstatSync(pkgPath);
       if (!pLst.isSymbolicLink() && pLst.isFile()) {
-        pkg = JSON.parse(readBoundedUtf8(pkgPath, pkgPath));
+        pkg = JSON.parse(readBoundedUtf8(pkgPath, pkgPath).replace(/^\uFEFF/, ""));
       }
     }
   } catch {}
@@ -704,8 +1014,9 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
   if (stopDir) {
     assertPathWithinRoot(stopDir, absPath, label, { allowEqual: false });
   }
+  const stopKey = stopDir ? canonicalCompareKey(stopDir) : null;
   let cur = dirname(absPath);
-  while (stopDir && cur && cur !== stopDir && cur.startsWith(stopDir)) {
+  while (cur && (!stopKey || canonicalCompareKey(cur) !== stopKey)) {
     let lst = null;
     try {
       lst = lstatSync(cur);
@@ -729,7 +1040,10 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
   try {
     targetLst = lstatSync(absPath);
   } catch (err) {
-    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+    if (err?.code === "ENOTDIR") {
+      throw new Error(`Destination parent for '${label}' is not a directory: ${dirname(absPath)}`);
+    }
+    if (err?.code !== "ENOENT") throw err;
   }
   if (targetLst) {
     if (targetLst.isSymbolicLink()) {
@@ -739,8 +1053,11 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
     if (expectDir && !st.isDirectory()) {
       throw new Error(`Destination directory '${label}' is blocked by an existing file: ${absPath}`);
     }
-    if (!expectDir && st.isDirectory()) {
-      throw new Error(`Destination file '${label}' is a directory: ${absPath}`);
+    if (!expectDir && !st.isFile()) {
+      throw new Error(`Destination file '${label}' is not a regular file: ${absPath}`);
+    }
+    if (!expectDir && targetLst.isFile() && targetLst.nlink > 1) {
+      throw new Error(`Refusing hardlinked output path '${label}': ${absPath}`);
     }
   }
 }
@@ -761,7 +1078,7 @@ function inspectLocalUpdateState(targetDir = ".", opts = {}) {
     }
     scope = normScope;
   }
-  const rawHome = opts.home !== undefined ? opts.home : homedir();
+  const rawHome = opts.home !== undefined ? opts.home : scope === "project" ? null : safeHomedir();
   const hasHome = typeof rawHome === "string" && rawHome.trim().length > 0;
   if (scope === "user" && !hasHome) {
     throw new Error("User home directory could not be resolved (HOME is empty).");
@@ -982,7 +1299,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
         preserved.push(`${wf.file} (floating major tag)`);
       }
       if (wf.status !== "outdated") continue;
-      const raw = readBoundedUtf8(wf.fullPath, wf.file);
+      const raw = readBoundedUtf8(wf.fullPath, wf.file, 2_000_000, { stripBom: false });
       const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION);
       if (nextRaw !== raw) {
         if (!dryRun) {
@@ -1013,8 +1330,24 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     // 6. Move outdated pinned agent-hook commands to this exact version
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
-      const raw = readBoundedUtf8(hk.fullPath, hk.file);
-      const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver.replace(/^v/i, ""), UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
+      const raw = readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false });
+      const hasUtf8Bom = raw.startsWith("\uFEFF");
+      const parsed = readJsonObjectStrict(hk.fullPath, hk.file);
+      let changed = false;
+      walkHookCommandSlots(parsed, (obj, key, cmdStr) => {
+        const matches = findDsafHookPinMatches(cmdStr).filter((m) => isOlderSemver(m.version, UPDATE_VERSION));
+        if (matches.length === 0) return;
+        let nextCmd = cmdStr;
+        for (const m of [...matches].sort((a, b) => b.start - a.start)) {
+          nextCmd = nextCmd.slice(0, m.start) + UPDATE_VERSION + nextCmd.slice(m.end);
+        }
+        if (nextCmd !== cmdStr) {
+          obj[key] = nextCmd;
+          changed = true;
+        }
+      });
+      if (!changed) continue;
+      const nextRaw = `${hasUtf8Bom ? "\uFEFF" : ""}${JSON.stringify(parsed, null, 2)}\n`;
       if (!dryRun) {
         assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
         writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });
@@ -1148,13 +1481,13 @@ if (isEntry) {
     if (values.scope !== undefined) {
       const normScope = values.scope.trim().toLowerCase();
       if (normScope !== "project" && normScope !== "user") {
-        console.error(`Unsupported --scope '${values.scope}'. Expected 'project' or 'user'.`);
+        console.error(`ERROR: Unsupported --scope '${escCtl(values.scope)}'. Expected 'project' or 'user'.`);
         process.exit(2);
       }
       cliScope = normScope;
     }
     if (positionals.length > 1) {
-      console.error(`ERROR: Unexpected extra positional argument '${positionals[1]}'. Pass a single [target].`);
+      console.error(`ERROR: Unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single [target].`);
       process.exit(2);
     }
     if (positionals.length > 0 && positionals[0].trim().length === 0) {
