@@ -25,7 +25,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, decodeSourceBytes, discoverExternalDsCss, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
+import { checkTarget, decodeSourceBytes, discoverExternalDsCss, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -802,7 +802,7 @@ function isOddBackslashControlBoundary(text, idx) {
   return bs % 2 === 1;
 }
 
-function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false) {
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false, isSingleToken = false) {
   if (idx === 0) return true;
   const prev = text[idx - 1];
   if (isPkgSpec) {
@@ -815,40 +815,151 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
     }
     return true;
   }
-  const segs = [];
-  let pos = idx;
-  while (pos > 0 && segs.length < 64) {
-    let sepCount = 0;
-    while (pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) {
-      pos--;
-      sepCount++;
-    }
-    if (sepCount === 0) break;
-    const end = pos;
-    while (pos > 0 && !/[/\\\s"'`;|&()=<>,{}\[\]]/.test(text[pos - 1])) {
-      pos--;
-    }
-    if (allowBackslashControl && pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
+
+  let rawSegs;
+  if (isSingleToken) {
+    const prefix = text.slice(0, idx);
+    rawSegs = prefix.split(/[/\\]+/).filter((s) => s.length > 0);
+    if (rawSegs.length === 0 || rawSegs.length > 64) return false;
+  } else {
+    let tokEnd = idx;
+    while (tokEnd < text.length && /[A-Za-z0-9_.-]/.test(text[tokEnd])) tokEnd++;
+    let closeQuote = null;
+    let closeBs = 0;
+    if (tokEnd < text.length) {
       let bs = 0;
-      for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
-      const rest = text.slice(pos + 1, end);
-      if (
-        bs % 2 === 1 &&
-        end - pos > 1 &&
-        (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === ".." || rest === "dsaf" || rest === "bin")
-      ) {
-        pos++;
+      while (tokEnd + bs < text.length && text[tokEnd + bs] === "\\") bs++;
+      const qch = tokEnd + bs < text.length ? text[tokEnd + bs] : "";
+      if (qch === '"') {
+        if (bs === 0 || bs % 2 === 1) {
+          closeQuote = bs === 0 && text[tokEnd + 1] === '"' ? '""' : '"';
+          closeBs = bs;
+        }
+      } else if (bs === 0 && (qch === "'" || qch === "`")) {
+        closeQuote = qch === "'" && text[tokEnd + 1] === "'" ? "''" : qch;
       }
     }
-    const seg = text.slice(pos, end);
-    if (!seg) break;
-    segs.push(seg);
-    if (pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
-  }
-  if (segs.length === 0) return false;
-  if (segs.length >= 64 && pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) return false;
 
-  const rawSegs = segs.reverse();
+    const isEscapedAt = (p) => {
+      let bs = 0;
+      for (let k = p - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+      return bs % 2 === 1;
+    };
+
+    const segs = [];
+    let pos = idx;
+    let inOuterQuote = Boolean(closeQuote);
+    let innerQuote = null;
+    while (pos > 0 && segs.length < 64) {
+      let sepCount = 0;
+      while (pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) {
+        pos--;
+        sepCount++;
+      }
+      if (sepCount === 0) break;
+      const end = pos;
+      let nextPosAfterQuote = -1;
+      let stoppedAtQuote = false;
+      while (pos > 0) {
+        const ch = text[pos - 1];
+        if (ch === "/" || ch === "\\") {
+          if (innerQuote) {
+            pos--;
+            continue;
+          }
+          break;
+        }
+        if (inOuterQuote) {
+          if (ch === "\n" || ch === "\r") {
+            inOuterQuote = false;
+            break;
+          }
+          if (closeQuote === '""') {
+            if (ch === '"' && pos >= 2 && text[pos - 2] === '"' && !isEscapedAt(pos - 2)) {
+              inOuterQuote = false;
+              stoppedAtQuote = true;
+              nextPosAfterQuote = pos - 2;
+              break;
+            }
+          } else if (closeQuote === "''") {
+            if (ch === "'" && pos >= 2 && text[pos - 2] === "'") {
+              inOuterQuote = false;
+              stoppedAtQuote = true;
+              nextPosAfterQuote = pos - 2;
+              break;
+            }
+          } else if (ch === closeQuote) {
+            let bs = 0;
+            for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+            if (bs === closeBs) {
+              inOuterQuote = false;
+              stoppedAtQuote = true;
+              nextPosAfterQuote = pos - 1 - bs;
+              break;
+            }
+          }
+          pos--;
+          continue;
+        }
+        if (innerQuote) {
+          if (ch === innerQuote && !isEscapedAt(pos - 1)) {
+            innerQuote = null;
+          }
+          pos--;
+          continue;
+        }
+        if ((ch === '"' || ch === "'" || ch === "`") && !isEscapedAt(pos - 1)) {
+          if (pos === end) {
+            innerQuote = ch;
+            pos--;
+            continue;
+          }
+          break;
+        }
+        if (ch === "\n" || ch === "\r") break;
+        if (ch === " " || ch === "\t") {
+          if (ch === " " && !allowBackslashControl && isEscapedAt(pos - 1)) {
+            pos -= 2;
+            continue;
+          }
+          break;
+        }
+        if ((ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">") && !isEscapedAt(pos - 1)) {
+          break;
+        }
+        if (ch === "(" && !isEscapedAt(pos - 1) && (pos - 1 === 0 || /[\s;|&<>(]/.test(text[pos - 2]))) {
+          break;
+        }
+        pos--;
+      }
+      if (allowBackslashControl && pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
+        let bs = 0;
+        for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+        const rest = text.slice(pos + 1, end);
+        if (
+          bs % 2 === 1 &&
+          end - pos > 1 &&
+          (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === ".." || rest === "dsaf" || rest === "bin")
+        ) {
+          pos++;
+        }
+      }
+      const seg = text.slice(pos, end);
+      if (!seg) break;
+      segs.push(seg);
+      if (stoppedAtQuote) {
+        if (nextPosAfterQuote > 0 && (text[nextPosAfterQuote - 1] === "/" || text[nextPosAfterQuote - 1] === "\\")) {
+          pos = nextPosAfterQuote;
+          continue;
+        }
+        break;
+      }
+      if (pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
+    }
+    if (segs.length === 0) return false;
+    if (segs.length >= 64 && pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) return false;
+    rawSegs = segs.reverse();
+  }
   const norm = [];
   let escapedRoot = false;
   let poppedNodeModules = false;
@@ -979,33 +1090,31 @@ function extractHookCommandStrings(parsed) {
 function isValidDoctorHookCommand(command) {
   if (typeof command !== "string" || !command.trim()) return false;
   return walkParsedDsafHookCommands(command, (words, ci) => {
+    if (matchDsafHookPkgTargets(words, ci).length > 0) return true;
     const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
+    const isPkgRunner = DOCTOR_HOOK_PKG_RUNNERS.has(headBase);
     for (let wi = ci; wi < words.length; wi++) {
       const w = words[wi];
       const next1 = words[wi + 1];
       const next2 = words[wi + 2];
       const hasHookArg =
-        (next1 && !next1.unquotedBackslash && /^hook$/i.test(next1.val)) ||
-        (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && /^hook$/i.test(next2.val));
-      if (!w.unquotedBackslash && /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/i.test(w.val)) {
-        if (hasHookArg && (wi === ci || DOCTOR_HOOK_PKG_RUNNERS.has(headBase))) return true;
-        continue;
-      }
+        (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
+        (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
       const candidate = w.unquotedBackslash ? w.raw : w.val;
       if (!candidate || /[\s\r\n]/.test(candidate)) continue;
       const hookScriptM = /(?:^|[\\/])(dsaf-hook\.mjs)$/i.exec(candidate);
       if (hookScriptM) {
         if (
           (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase)) &&
-          hasValidDsafCommandPrefix(candidate, candidate.length - hookScriptM[1].length, false, false, true)
+          hasValidDsafCommandPrefix(candidate, candidate.length - hookScriptM[1].length, false, false, true, true)
         ) {
           return true;
         }
         continue;
       }
       const binM = /(?:^|[\\/])(dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)$/i.exec(candidate);
-      if (binM && hasHookArg && (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase))) {
-        if (hasValidDsafCommandPrefix(candidate, candidate.length - binM[1].length, false, false, false)) {
+      if (binM && hasHookArg && (wi === ci || (DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase) && !(isPkgRunner && wi > ci && candidate === binM[1])))) {
+        if (hasValidDsafCommandPrefix(candidate, candidate.length - binM[1].length, false, false, false, true)) {
           return true;
         }
       }
@@ -1032,6 +1141,7 @@ function splitYamlDoubleQuotedScalars(raw) {
   let dqBuf = "";
   let flowDepth = 0;
   let plainParentIndent = null;
+  let pendingParentIndent = null;
 
   for (let lineIdx = 0; lineIdx < entries.length; lineIdx++) {
     const { code, eol, inBlockScalar } = entries[lineIdx];
@@ -1042,6 +1152,7 @@ function splitYamlDoubleQuotedScalars(raw) {
       }
       activeQuote = null;
       plainParentIndent = null;
+      pendingParentIndent = null;
       otherParts.push(code, eol);
       continue;
     }
@@ -1066,16 +1177,21 @@ function splitYamlDoubleQuotedScalars(raw) {
       activeQuote = null;
       flowDepth = 0;
       plainParentIndent = null;
+      pendingParentIndent = null;
       otherParts.push(code, eol);
       continue;
     }
-    if (activeQuote === null && flowDepth === 0 && plainParentIndent !== null) {
-      if (leadingIndent <= plainParentIndent || isDocMarker) {
+    if (activeQuote === null && flowDepth === 0) {
+      if (plainParentIndent !== null && (leadingIndent <= plainParentIndent || isDocMarker)) {
         plainParentIndent = null;
+      }
+      if (pendingParentIndent !== null && (leadingIndent <= pendingParentIndent || isDocMarker)) {
+        pendingParentIndent = null;
       }
     }
     if (activeQuote === null && flowDepth === 0 && isDocMarker) {
       plainParentIndent = null;
+      pendingParentIndent = null;
       otherParts.push(code, eol);
       continue;
     }
@@ -1083,9 +1199,11 @@ function splitYamlDoubleQuotedScalars(raw) {
     let canStartScalar = activeQuote === null && plainParentIndent === null;
     let inPlainOnLine = activeQuote === null && plainParentIndent !== null;
     let seenMappingColon = false;
+    let sawSeqDash = false;
     let justClosedQuote = false;
     let lineNodeIndent = plainParentIndent !== null ? plainParentIndent : leadingIndent;
     let plainSegStart = leadingIndent;
+    let scalarStart = leadingIndent;
     let outLine = "";
 
     for (let i = 0; i < code.length; i++) {
@@ -1159,6 +1277,7 @@ function splitYamlDoubleQuotedScalars(raw) {
       ) {
         outLine += ch;
         lineNodeIndent = i;
+        sawSeqDash = true;
         canStartScalar = true;
         inPlainOnLine = false;
         justClosedQuote = false;
@@ -1176,6 +1295,7 @@ function splitYamlDoubleQuotedScalars(raw) {
         if (isMapSep) {
           outLine += ch;
           if (inPlainOnLine) lineNodeIndent = plainSegStart;
+          else if (justClosedQuote) lineNodeIndent = scalarStart;
           seenMappingColon = true;
           canStartScalar = true;
           inPlainOnLine = false;
@@ -1189,10 +1309,12 @@ function splitYamlDoubleQuotedScalars(raw) {
           i++;
           outLine += code[i];
         }
+        if (ch === "*") canStartScalar = false;
         justClosedQuote = false;
         continue;
       }
       if (canStartScalar && ch === '"') {
+        scalarStart = i;
         activeQuote = '"';
         dqBuf = '"';
         canStartScalar = false;
@@ -1201,6 +1323,7 @@ function splitYamlDoubleQuotedScalars(raw) {
         continue;
       }
       if (canStartScalar && ch === "'") {
+        scalarStart = i;
         activeQuote = "'";
         canStartScalar = false;
         justClosedQuote = false;
@@ -1222,7 +1345,19 @@ function splitYamlDoubleQuotedScalars(raw) {
       otherParts.push(outLine, eol);
     }
     if (activeQuote === null && flowDepth === 0) {
-      plainParentIndent = inPlainOnLine ? lineNodeIndent : null;
+      if (inPlainOnLine) {
+        plainParentIndent = !seenMappingColon && pendingParentIndent !== null ? pendingParentIndent : lineNodeIndent;
+        pendingParentIndent = null;
+      } else if (canStartScalar && (seenMappingColon || sawSeqDash)) {
+        plainParentIndent = null;
+        pendingParentIndent = lineNodeIndent;
+      } else {
+        plainParentIndent = null;
+        pendingParentIndent = null;
+      }
+    } else {
+      plainParentIndent = null;
+      pendingParentIndent = null;
     }
   }
   if (activeQuote === '"' && dqBuf) {

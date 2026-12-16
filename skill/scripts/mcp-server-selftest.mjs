@@ -2346,6 +2346,64 @@ export async function runMcpSelfTest({
       assert.match(r717BadErrs[0].err.message, /Missing Content-Length header/);
     }
 
+    // R11-09: TOML parseValue depth guard prevents RangeError stack overflow on deeply nested arrays/inline tables
+    {
+      const { CodexTomlError, locateMcpServerTable, upsertMcpServerEntry } = await import("./mcp-server.mjs");
+      const { runUpdate } = await import("./update.mjs");
+      const deepArrToml = `deep = ${"[".repeat(15_000)}${"]".repeat(15_000)}\n`;
+      const deepTblToml = `deep = ${"{ k = ".repeat(15_000)}1${" }".repeat(15_000)}\n`;
+      const overDepthToml = `deep = ${"[".repeat(65)}1${"]".repeat(65)}\n`;
+      const atDepthToml = `deep = ${"[".repeat(64)}1${"]".repeat(64)}\n`;
+
+      for (const [label, badToml] of [
+        ["15k-array", deepArrToml],
+        ["15k-inline-table", deepTblToml],
+        ["65-array", overDepthToml],
+      ]) {
+        assert.throws(
+          () => locateMcpServerTable(badToml, "dsaf"),
+          (err) => err instanceof CodexTomlError && /Maximum TOML nesting depth exceeded/i.test(err.message),
+          `R11-09 (${label}): locateMcpServerTable must throw CodexTomlError instead of RangeError`
+        );
+        assert.throws(
+          () => upsertMcpServerEntry(badToml, { command: "npx", args: [] }, "dsaf"),
+          (err) => err instanceof CodexTomlError && /Maximum TOML nesting depth exceeded/i.test(err.message),
+          `R11-09 (${label}): upsertMcpServerEntry must throw CodexTomlError`
+        );
+      }
+
+      const r1109Proj = join(scratch, "r1109-deep-toml");
+      const r1109Home = join(scratch, "r1109-home");
+      mkdirSync(join(r1109Proj, ".codex"), { recursive: true });
+      mkdirSync(r1109Home, { recursive: true });
+      const r1109TomlPath = join(r1109Proj, ".codex/config.toml");
+      writeFileSync(r1109TomlPath, deepArrToml, "utf8");
+      assert.throws(
+        () => installMcpConfig({ agent: "codex", scope: "project", cwd: r1109Proj, dryRun: false }),
+        (err) => !(err instanceof RangeError) && /Refusing to edit[\s\S]*Maximum TOML nesting depth exceeded/i.test(err.message),
+        "R11-09: installMcpConfig must fail cleanly instead of throwing RangeError"
+      );
+      assert.equal(readFileSync(r1109TomlPath, "utf8"), deepArrToml, "R11-09: rejected config.toml must remain untouched");
+
+      const r1109Cache = join(scratch, "r1109-cache.json");
+      const r1109Upd = await runUpdate(r1109Proj, { offline: true, scope: "project", home: r1109Home, check: true, cachePath: r1109Cache });
+      const r1109Item = r1109Upd.mcpConfigs.find((m) => m.displayPath.replace(/\\/g, "/") === ".codex/config.toml");
+      assert.equal(r1109Item?.status, "unreadable", "R11-09: runUpdate must mark deeply nested TOML as unreadable instead of throwing RangeError");
+      assert.match(r1109Item?.fix || "", /Maximum TOML nesting depth exceeded/i);
+
+      // Clean control: valid TOML at depth <= 64 parses and updates cleanly
+      const locatedOk = locateMcpServerTable(atDepthToml, "dsaf");
+      assert.equal(locatedOk.main, null, "R11-09 control: depth 64 array must parse cleanly");
+      const cleanToml = `nested = [[1, 2], [3, 4]]\n[mcp_servers.dsaf]\ncommand = "npx"\nargs = ["-y", "@cyberskill/dsaf@2026.1.1", "mcp"]\n`;
+      writeFileSync(r1109TomlPath, cleanToml, "utf8");
+      const cleanUpd = await runUpdate(r1109Proj, { offline: true, scope: "project", home: r1109Home, check: true, cachePath: r1109Cache });
+      assert.equal(cleanUpd.mcpConfigs.find((m) => m.displayPath.replace(/\\/g, "/") === ".codex/config.toml")?.status, "outdated");
+      installMcpConfig({ agent: "codex", scope: "project", cwd: r1109Proj, dryRun: false });
+      const updatedToml = readFileSync(r1109TomlPath, "utf8");
+      assert.match(updatedToml, /^nested = \[\[1, 2\], \[3, 4\]\]/);
+      assert.match(updatedToml, new RegExp(`@cyberskill/dsaf@${MCP_SERVER_VERSION.replaceAll(".", "\\.")}`));
+    }
+
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
     return 0;
   } finally {

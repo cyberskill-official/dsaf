@@ -2606,7 +2606,10 @@ function parseKey(src, i) {
   }
 }
 
-function parseValue(src, i) {
+const MAX_TOML_DEPTH = 64;
+
+function parseValue(src, i, depth = 0) {
+  if (depth > MAX_TOML_DEPTH) fail(src, i, "Maximum TOML nesting depth exceeded.");
   if (src.startsWith('"""', i)) return { kind: "string", ...parseMultilineString(src, i, '"') };
   if (src.startsWith("'''", i)) return { kind: "string", ...parseMultilineString(src, i, "'") };
   if (src[i] === '"') return { kind: "string", ...parseBasicString(src, i) };
@@ -2618,7 +2621,7 @@ function parseValue(src, i) {
       j = skipWsNlComments(src, j);
       if (src[j] === "]") return { kind: "array", value: items, end: j + 1 };
       if (j >= src.length) fail(src, i, "unterminated array");
-      const v = parseValue(src, j);
+      const v = parseValue(src, j, depth + 1);
       items.push(v.kind === "string" ? v.value : undefined);
       j = skipWsNlComments(src, v.end);
       if (src[j] === ",") j++;
@@ -2636,7 +2639,7 @@ function parseValue(src, i) {
       keys.push(k.path);
       j = skipWs(src, k.end);
       if (src[j] !== "=") fail(src, j, "expected '=' in an inline table");
-      const v = parseValue(src, skipWsNlComments(src, j + 1));
+      const v = parseValue(src, skipWsNlComments(src, j + 1), depth + 1);
       j = skipWsNlComments(src, v.end);
       if (src[j] === ",") j++;
       else if (src[j] !== "}") fail(src, j, "expected ',' or '}' in an inline table");

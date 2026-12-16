@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
-import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts, tokenFixStyleRegions } from "./token-fix.mjs";
+import { buildTokenFixEdits, collectColorLiteralSites, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixStyleRegions } from "./token-fix.mjs";
 import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { loadConfig } from "./config.mjs";
@@ -8340,6 +8340,212 @@ export function runSelfTest({
         parseCssColorToSpaceColor("rgb(255 0 0)"),
         { cs: "srgb", comps: [1, 0, 0], alpha: 1 },
         "S10-19 control: clean rgb(255 0 0) still succeeds"
+      );
+
+      // Round 11 Audit Fixes: S11-12, S11-13, S11-14, S11-19, S11-20, S11-21
+      // S11-12: skipBraceExprInTag delegates regex scanning to skipJsRegexInExpr with EOF failure cache
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={typeof /}/} lang="less">\n.a { color: #ff0000; }\n</style>\n', "S1112.svelte").regions,
+        [],
+        "S11-12: typeof /}/ in Svelte brace expr must not close {...} before lang='less'"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={typeof /}/} lang="scss">\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n', "S1112b.svelte").regions.map((r) => r.dialect),
+        ["scss"],
+        "S11-12: typeof /}/ before lang='scss' detects scss dialect"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={{typeof /}/}} lang="less">\n.a { color: #ff0000; }\n</style>\n', "S1112c.vue").regions,
+        [],
+        "S11-12: typeof /}/ in Vue mustache {{...}} before lang='less' skips editing"
+      );
+      const tS1112Perf = performance.now();
+      const s1112PerfSrc = `<style data-x={${"= /[".repeat(8000)}} lang="less">\n.a { color: #ff0000; }\n</style>\n`;
+      assert.deepEqual(
+        tokenFixStyleRegions(s1112PerfSrc, "S1112Perf.svelte").regions,
+        [],
+        "S11-12 perf: 8k unclosed = /[ in brace expr still parses lang='less'"
+      );
+      assert.ok(performance.now() - tS1112Perf < 5000, "S11-12 perf: 8k = /[ in skipBraceExprInTag must run <= 5000ms");
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={typeof /}/} lang="css">\n.a { color: #ff0000; }\n</style>\n', "S1112Ctrl.svelte").regions.map((r) => r.dialect),
+        ["css"],
+        "S11-12 control: valid lang='css' after typeof /}/ keeps css region"
+      );
+
+      // S11-13: findBalancedCssParenEndSkippingComments in collectRefsWithModeHints & selectLightDarkBranches
+      const s1113Tree = {
+        light: {
+          bg: { $type: "color", $value: "#ffffff" },
+          onlyL: { $type: "color", $value: "#111827" },
+          mutedL: { $type: "color", $value: "#e5e7eb" },
+        },
+        dark: {
+          bg: { $type: "color", $value: "#0b0f19" },
+          onlyD: { $type: "color", $value: "#f8fafc" },
+          mutedD: { $type: "color", $value: "#1f2937" },
+        },
+        surface: {
+          card: {
+            $type: "color",
+            $value: "color-mix(in srgb, light-dark(/* ( */ {onlyL}, /* ) */ {onlyD}) 100%, {bg})",
+          },
+          text: {
+            primary: {
+              $type: "color",
+              $value: "color-mix(in srgb, light-dark(/* ( */ #111827, #f8fafc) 100%, #000000)",
+            },
+            muted: {
+              $type: "color",
+              $value: "color-mix(in srgb, light-dark(/* ( */ {mutedL}, /* ) */ {mutedD}) 100%, {bg})",
+            },
+          },
+        },
+      };
+      const s1113Val = validateDtcgTokens(s1113Tree);
+      assert.equal(s1113Val.blockingIssues.length, 0, `S11-13: validateDtcgTokens must resolve inline light-dark(/* ( */ ...): ${JSON.stringify(s1113Val.blockingIssues)}`);
+      const s1113Contrast = analyzeDtcgModesAndContrast({
+        light: { surface: { default: { $type: "color", $value: "#ffffff" } } },
+        dark: { surface: { default: { $type: "color", $value: "#0b0f19" } } },
+        text: {
+          primary: { $type: "color", $value: "color-mix(in srgb, light-dark(/* ( */ #111827, #f8fafc) 100%, #000000)" },
+          muted: { $type: "color", $value: "color-mix(in srgb, light-dark(/* ( */ #e5e7eb, #1f2937) 100%, #000000)" },
+        },
+      });
+      assert.ok(s1113Contrast.contrast.pairsEvaluated >= 4, "S11-13: analyzeDtcgModesAndContrast evaluates pairs with inline light-dark(/* ( */ ...)");
+      assert.equal(s1113Contrast.contrast.wcagFailures, 2, "S11-13: low-contrast inline light-dark(/* ( */ ...) fails WCAG in both modes");
+      const s1113Exported = JSON.parse(exportDtcgTokens(s1113Tree, "dtcg"));
+      assert.equal(
+        s1113Exported.surface.card.$extensions.mode.light,
+        "color-mix(in srgb, /* ( */ #111827 100%, #ffffff)",
+        "S11-13: exportDtcgTokens selects light branch for inline light-dark(/* ( */ ...)"
+      );
+      assert.equal(
+        s1113Exported.surface.card.$extensions.mode.dark,
+        "color-mix(in srgb, /* ) */ #f8fafc 100%, #0b0f19)",
+        "S11-13: exportDtcgTokens selects dark branch for inline light-dark(/* ( */ ...)"
+      );
+      const s1113CleanVal = validateDtcgTokens({
+        light: { bg: { $type: "color", $value: "#ffffff" } },
+        dark: { bg: { $type: "color", $value: "#0b0f19" } },
+        text: { primary: { $type: "color", $value: "color-mix(in srgb, light-dark(#111827, #f8fafc) 100%, {bg})" } },
+      });
+      assert.equal(s1113CleanVal.blockingIssues.length, 0, "S11-13 control: clean inline light-dark() validates cleanly");
+      assert.throws(
+        () => exportDtcgTokens({ bad: { $type: "color", $value: "color-mix(in srgb, light-dark(/* ( */ #fff, #000 50%, #000)" } }, "dtcg"),
+        /Invalid inline light-dark/,
+        "S11-13 control: genuinely unclosed inline light-dark() still fails export"
+      );
+
+      // S11-14 (audit-tokens): evalCssNumericExpr skips /* ... */ comments
+      assert.equal(evalCssNumericExpr("calc(10 /* ( */ + 20)"), 30, "S11-14: evalCssNumericExpr skips /* ( */ in calc()");
+      assert.equal(evalCssNumericExpr("/* lead */ 0.5 /* tail */"), 0.5, "S11-14: evalCssNumericExpr skips leading/trailing comments");
+      assert.equal(evalCssNumericExpr("50% /* half */", 1), 0.5, "S11-14: evalCssNumericExpr handles percentage with trailing comment");
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255 0 0 / calc(1 /* c */ / 2))"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 0.5 },
+        "S11-14: calc() with comment inside color alpha resolves to 0.5"
+      );
+      assert.equal(evalCssNumericExpr("calc(10 + 20)"), 30, "S11-14 control: clean calc() returns 30");
+      assert.equal(evalCssNumericExpr("50 /* split */ %", 1), null, "S11-14 control: comment separating number and % stays invalid");
+
+      // S11-19: multi-line functional color literals in tokenFixLiteral & tokenFixPositionVerdicts
+      const s1119MultiLit = "rgb(\n    10,\n    20,\n    30\n  )";
+      assert.equal(
+        tokenFixLiteral({ message: `Hardcoded functional color \`${s1119MultiLit}\` outside token definitions.` }),
+        s1119MultiLit,
+        "S11-19: tokenFixLiteral extracts multi-line functional color literal"
+      );
+      const s1119Dir = join(r8Dir, "s1119-multiline-color");
+      mkdirSync(s1119Dir, { recursive: true });
+      const s1119CssPath = join(s1119Dir, "btn.css");
+      const s1119Css = [
+        ":root { --brand: #0a141e; }",
+        ".a {",
+        "  color: rgb(",
+        "    10,",
+        "    20,",
+        "    30",
+        "  );",
+        "  border-color: var(--brand, rgb(",
+        "    10,",
+        "    20,",
+        "    30",
+        "  ));",
+        "}",
+        "",
+      ].join("\n");
+      writeFileSync(s1119CssPath, s1119Css);
+      const s1119Scan = scanTarget(s1119Dir);
+      const s1119ColorFindings = s1119Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(s1119ColorFindings.length, 1, "S11-19: scanTarget finds the one non-var-fallback multi-line rgb() literal");
+      assert.equal(s1119ColorFindings[0].tokenFix?.safe, true, `S11-19: multi-line literal tokenFix must be safe: ${JSON.stringify(s1119ColorFindings[0].tokenFix)}`);
+      assert.equal(s1119ColorFindings[0].tokenFix?.replacement, "var(--brand)");
+      const s1119Plan = buildTokenFixEdits(s1119Css, s1119CssPath, s1119ColorFindings);
+      assert.equal(s1119Plan.edits.length, 1, "S11-19: buildTokenFixEdits emits 1 edit for multi-line rgb()");
+      assert.equal(s1119Css.slice(s1119Plan.edits[0].start, s1119Plan.edits[0].end), s1119MultiLit);
+      const s1119MsgOnlyF = {
+        line: 3,
+        ruleId: "dsaf/hardcoded-color",
+        message: `Hardcoded functional color \`${s1119MultiLit}\` outside token definitions.`,
+      };
+      const s1119DirectV = tokenFixPositionVerdicts(s1119Css, s1119CssPath, [
+        s1119MsgOnlyF,
+        { line: 8, ruleId: "dsaf/hardcoded-color", message: `Hardcoded functional color \`${s1119MultiLit}\` outside token definitions.` },
+      ]);
+      assert.equal(s1119DirectV.get(s1119MsgOnlyF)?.safe, true, "S11-19: tokenFixPositionVerdicts pinpoints multi-line literal without tokenFix.literal");
+      assert.equal(s1119Css.slice(s1119DirectV.get(s1119MsgOnlyF).start, s1119DirectV.get(s1119MsgOnlyF).end), s1119MultiLit);
+      const s1119FbFinding = [...s1119DirectV.entries()].find(([f]) => f.line === 8)?.[1];
+      assert.equal(s1119FbFinding?.safe, false, "S11-19 control: multi-line literal inside var() fallback stays rejected");
+      assert.match(s1119FbFinding?.reason || "", /fallback of var\(\)/);
+
+      // S11-20: dtcgColorValueProblem strips CSS comments before checking ranges
+      assert.match(
+        dtcgColorValueProblem("rgb(255 0 0 / /* c */ 2)") || "",
+        /alpha 2 is outside 0-1/,
+        "S11-20: rgb(255 0 0 / /* c */ 2) reports out-of-range alpha"
+      );
+      assert.match(
+        dtcgColorValueProblem("rgb(255 /* ( */ 0 0 / 2)") || "",
+        /alpha 2 is outside 0-1/,
+        "S11-20: comment containing ( inside rgb() still reports out-of-range alpha"
+      );
+      assert.match(
+        dtcgColorValueProblem("rgb(255 /* c */ 300 0)") || "",
+        /channel 300 is outside 0-255/,
+        "S11-20: rgb(255 /* c */ 300 0) reports out-of-range channel"
+      );
+      assert.equal(
+        dtcgColorValueProblem("rgb(255 0 0 / /* c */ 0.5)"),
+        null,
+        "S11-20 control: in-range alpha after CSS comment returns null"
+      );
+
+      // S11-21: splitCssTopLevel truncates final slice before unclosed /*
+      assert.deepEqual(
+        splitCssTopLevel("a, b /* unclosed", ","),
+        ["a", "b"],
+        "S11-21: splitCssTopLevel truncates before unclosed /*"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("a /* unclosed", ","),
+        ["a"],
+        "S11-21: splitCssTopLevel truncates single item before unclosed /*"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("/* unclosed", ","),
+        [""],
+        "S11-21: splitCssTopLevel truncates leading unclosed /*"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("a, b /* closed */", ","),
+        ["a", "b /* closed */"],
+        "S11-21 control: closed comment stays in slice"
+      );
+      assert.deepEqual(
+        splitCssTopLevel('a, "b /* unclosed"', ","),
+        ["a", '"b /* unclosed"'],
+        "S11-21 control: /* inside quotes is preserved"
       );
     }
 

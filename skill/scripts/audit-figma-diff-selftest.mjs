@@ -6362,6 +6362,135 @@ spacing:
         assert.equal(s1017Def.get("s10.ctrl.dark"), undefined, "S10-17 control: non-empty .dark:where(.card):where(.dark) routes to dark only");
         assert.equal(s1017Def.__darkCssTokens?.get("s10.ctrl.dark"), "#333333");
         assert.equal(s1017Def.get("s10.ctrl.light"), "#444444", "S10-17 control: non-empty :root:where(.card) stays in light def");
+
+        // Round 11 Audit Fixes: S11-10, S11-11, S11-14
+        // S11-10: inner forgiving :where()/:is() lists drop empty :where()/:is() branches in root & dark-root classification
+        const s1110Css = join(r4Dir, "s1110-inner-forgiving.css");
+        writeFileSync(
+          s1110Css,
+          [
+            ":where(:root, :where()) { --s11-10-light: #111111; }",
+            ":root:where(.light, :where()) { --s11-10-trail: #121212; }",
+            ":where(:root.dark, :where()) { --s11-10-dark: #333333; }",
+            ":is(:root.dark, :where(:is())) { --s11-10-dark2: #555555; }",
+            ".card { --s11-10-light: #222222; --s11-10-trail: #343434; --s11-10-ctrl-l: #bbbbbb; }",
+            ".dark .card { --s11-10-dark: #444444; --s11-10-dark2: #666666; --s11-10-ctrl-d: #dddddd; }",
+            ":where(:root) { --s11-10-ctrl-l: #aaaaaa; }",
+            ":where(:root.dark) { --s11-10-ctrl-d: #cccccc; }",
+            ":root:where(:is()) { --s11-10-empty: #eeeeee; }",
+          ].join("\n") + "\n"
+        );
+        const s1110Def = loadDefinedTokens(s1110Css);
+        assert.equal(s1110Def.get("s11.10.light"), "#111111", "S11-10: :where(:root, :where()) keeps root priority over .card");
+        assert.equal(s1110Def.get("s11.10.trail"), "#121212", "S11-10: :root:where(.light, :where()) keeps root priority over .card");
+        assert.equal(s1110Def.__darkCssTokens?.get("s11.10.dark"), "#333333", "S11-10: :where(:root.dark, :where()) keeps dark root priority over .dark .card");
+        assert.equal(s1110Def.__darkCssTokens?.get("s11.10.dark2"), "#555555", "S11-10: :is(:root.dark, :where(:is())) keeps dark root priority over .dark .card");
+        assert.equal(s1110Def.get("s11.10.ctrl.l"), "#aaaaaa", "S11-10 control: :where(:root) keeps root priority");
+        assert.equal(s1110Def.__darkCssTokens?.get("s11.10.ctrl.d"), "#cccccc", "S11-10 control: :where(:root.dark) keeps dark root priority");
+        assert.equal(s1110Def.get("s11.10.empty"), undefined, "S11-10 control: :root:where(:is()) stays excluded");
+
+        // S11-11: track matched base target kinds (:root/html, body, :host) for :not() contradictions & prune impossible branches in selectorMatchesAllBranches
+        const s1111Css = join(r4Dir, "s1111-target-contradictions.css");
+        writeFileSync(
+          s1111Css,
+          [
+            ":root:not(:root) { --s11-11-a: #111111; --s11-11-dead: #999999; }",
+            ".card { --s11-11-a: #222222; --s11-11-a2: #222222; --s11-11-ctrl-rh: #654321; --s11-11-ctrl-rhd: #876543; }",
+            ":root:not(:root) { --s11-11-a2: #111111; }",
+            "html:is(.dark):not(html) { --s11-11-b: #111111; --s11-11-dead-d: #999999; }",
+            "body:not(body) { --s11-11-body: #111111; }",
+            ":host:not(:host) { --s11-11-host: #111111; }",
+            ":root:not(html) { --s11-11-rh: #111111; }",
+            "html:not(:root) { --s11-11-hr: #111111; }",
+            ":is(:root, .dark):not(:root) { --s11-11-kept: #777777; --s11-11-kept2: #777777; }",
+            ".dark .card { --s11-11-b: #222222; --s11-11-kept2: #888888; --s11-11-ctrl-bdr: #765432; }",
+            ":root:not(:host) { --s11-11-ctrl-rh: #123456; }",
+            "body.dark:not(:root) { --s11-11-ctrl-bdr: #234567; }",
+            ":root:not(html.dark) { --s11-11-ctrl-rhd: #345678; }",
+            ":root .dark:not(:root) { --s11-11-ctrl-desc: #456789; }",
+          ].join("\n") + "\n"
+        );
+        const s1111Def = loadDefinedTokens(s1111Css);
+        assert.equal(s1111Def.get("s11.11.a"), "#222222", "S11-11: :root:not(:root) must not override .card");
+        assert.equal(s1111Def.get("s11.11.a2"), "#222222", "S11-11: trailing :root:not(:root) must not overwrite .card");
+        assert.equal(s1111Def.get("s11.11.dead"), undefined, "S11-11: impossible :root:not(:root) must not leak into light def");
+        assert.equal(s1111Def.get("s11.11.b"), undefined, "S11-11: impossible html:is(.dark):not(html) must not leak into light def");
+        assert.equal(s1111Def.get("s11.11.dead.d"), undefined, "S11-11: impossible html:is(.dark):not(html) must not leak into light def");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.dead.d"), undefined, "S11-11: impossible html:is(.dark):not(html) must not leak into dark tokens");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.b"), "#222222", "S11-11: .dark .card provides dark value without interference");
+        for (const k of ["s11.11.body", "s11.11.host", "s11.11.rh", "s11.11.hr"]) {
+          assert.equal(s1111Def.get(k), undefined, `S11-11: impossible same-target selector (${k}) must not leak`);
+        }
+        assert.equal(s1111Def.get("s11.11.kept"), undefined, "S11-11: :is(:root, .dark):not(:root) keeps .dark:not(:root) out of light def");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.kept"), "#777777", "S11-11: :is(:root, .dark):not(:root) keeps .dark:not(:root) in __darkCssTokens");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.kept2"), "#888888", "S11-11: :is(:root, .dark):not(:root) remains non-root dark so .dark .card wins");
+        assert.equal(s1111Def.get("s11.11.ctrl.rh"), "#123456", "S11-11 control: :root:not(:host) preserves root priority");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.ctrl.bdr"), "#234567", "S11-11 control: body.dark:not(:root) preserves dark root priority");
+        assert.equal(s1111Def.get("s11.11.ctrl.rhd"), "#345678", "S11-11 control: :root:not(html.dark) preserves light root priority");
+        assert.equal(s1111Def.__darkCssTokens?.get("s11.11.ctrl.desc"), "#456789", "S11-11 control: :root .dark:not(:root) across combinator stays valid dark scoped");
+
+        // S11-14: CSS comment handling & splitCssTopLevel across shadow, outer fn, light-dark, and embedded color helpers
+        assert.equal(
+          normalizeShadowString("0px 4px /* ( */ 8px /* , */ rgb(0 /* ) */ 0 0), 0px 8px /* ) */ 16px #ffffff"),
+          "0 4px 8px #000000, 0 8px 16px #ffffff",
+          "S11-14: normalizeShadowString skips comments in shadow tokens and layer commas"
+        );
+        assert.equal(
+          valuesMatch("0 4px 8px #000000", "0px 4px /* , */ 8px rgb(0 /* ) */ 0 0)"),
+          true,
+          "S11-14: looksLikeShadow + valuesMatch accept shadow string with comments"
+        );
+        assert.equal(
+          normalizeValue("light-dark(/* ) */ #ff0000, /* , */ #00ff00)"),
+          "light-dark(#ff0000, #00ff00)",
+          "S11-14: normalizeValue + parseOuterCssFunction handle comments in light-dark()"
+        );
+        assert.equal(
+          resolveEmbeddedLightDark("1px solid light-dark(/* ) */ #ff0000, /* , */ #00ff00)", "dark"),
+          "1px solid #00ff00",
+          "S11-14: resolveEmbeddedLightDark handles ) and , inside comments"
+        );
+        assert.equal(
+          normalizeValue("linear-gradient(to right, rgb(255 /* ) */, 0, 0), #0000ff)"),
+          "linear-gradient(to right, #ff0000, #0000ff)",
+          "S11-14: normalizeEmbeddedCssColors skips ) inside comment"
+        );
+        const s1114Dir = join(r4Dir, "s1114-dtcg");
+        mkdirSync(s1114Dir, { recursive: true });
+        writeFileSync(
+          join(s1114Dir, "tokens.tokens.json"),
+          JSON.stringify({
+            light: { c: { $type: "color", $value: "#ff0000" } },
+            dark: { c: { $type: "color", $value: "#00ff00" } },
+            border: {
+              accent: { $type: "string", $value: "1px solid light-dark(/* ) */ {c}, /* , */ {c})" },
+            },
+            shadow: {
+              card: { $type: "shadow", $value: "0px 4px /* ( */ 8px /* , */ rgb(0 /* ) */ 0 0)" },
+            },
+          })
+        );
+        const s1114Def = loadDefinedTokens(s1114Dir);
+        assert.equal(
+          s1114Def.get("border.accent"),
+          "1px solid light-dark(#ff0000, #00ff00)",
+          "S11-14: mapEmbeddedLightDark handles comments in DTCG light-dark()"
+        );
+        assert.equal(
+          normalizeValue("0px 4px 8px rgb(0, 0, 0)"),
+          "0px 4px 8px rgb(0, 0, 0)",
+          "S11-14 control: clean shadow string preserves clean normalization path"
+        );
+        assert.equal(
+          normalizeShadowString("0px 4px 8px rgb(0, 0, 0)"),
+          "0 4px 8px #000000",
+          "S11-14 control: clean shadow normalization succeeds"
+        );
+        assert.equal(
+          resolveEmbeddedLightDark("1px solid light-dark(#ff0000, #00ff00)", "light"),
+          "1px solid #ff0000",
+          "S11-14 control: clean resolveEmbeddedLightDark succeeds"
+        );
       }
     }
 

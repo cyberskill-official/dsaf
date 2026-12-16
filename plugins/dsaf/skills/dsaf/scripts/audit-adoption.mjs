@@ -514,9 +514,8 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
       const fKey = normCmp(realFile);
       const isSym =
-        typeof item === "object" && typeof item?.isSymlink === "boolean"
-          ? item.isSymlink
-          : normCmp(rel) !== normCmp(realRel);
+        Boolean(item && typeof item === "object" && item.isSymlink) ||
+        normCmp(rel) !== normCmp(realRel);
       if (isSym) {
         symFiles.push({ abs, rel, fKey });
       } else if (!visitedFiles.has(fKey)) {
@@ -876,27 +875,129 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
   return imports;
 }
 
+const CLASS_COMPONENT_EXTENDS_RE =
+  /\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/;
 const CLASS_COMPONENT_EXTENDS_G_RE =
   /\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/g;
+
+const blockedClassSpansCache = new WeakMap();
+
+function getBlockedClassSpans(markupCtx) {
+  if (!markupCtx) return [];
+  let spans = blockedClassSpansCache.get(markupCtx);
+  if (!spans) {
+    const openTagSpans = (markupCtx.openTags || [])
+      .filter((t) => t && t.end > t.start)
+      .map((t) => [t.start, t.end]);
+    spans = mergeSortedSpans([...getBlockedSpans(markupCtx), ...openTagSpans]);
+    blockedClassSpansCache.set(markupCtx, spans);
+  }
+  return spans;
+}
+
+function skipClassGenericAt(src, ltIdx, genericCache = null) {
+  if (genericCache && genericCache.has(ltIdx)) return genericCache.get(ltIdx);
+  const n = src.length;
+  const angleStack = [ltIdx];
+  let brace = 0;
+  let paren = 0;
+  let bracket = 0;
+  for (let k = ltIdx + 1; k < n; k++) {
+    const ch = src[k];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const qt = ch;
+      k++;
+      while (k < n && src[k] !== qt) {
+        if (src[k] === "\\" && k + 1 < n) k += quotedEscLen(src, k, n);
+        else k++;
+      }
+      continue;
+    }
+    if (ch === "=" && src[k + 1] === ">") {
+      k++;
+      continue;
+    }
+    if (brace === 0 && paren === 0 && bracket === 0) {
+      if (ch === "<") {
+        angleStack.push(k);
+        continue;
+      }
+      if (ch === ">") {
+        const openLt = angleStack.pop();
+        if (genericCache && openLt !== undefined) genericCache.set(openLt, k + 1);
+        if (angleStack.length === 0) return k + 1;
+        continue;
+      }
+      if (ch === ";") {
+        if (genericCache) for (const openLt of angleStack) genericCache.set(openLt, -1);
+        return -1;
+      }
+    }
+    if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+  }
+  if (genericCache) for (const openLt of angleStack) genericCache.set(openLt, -1);
+  return -1;
+}
+
+function findClassHeaderBodyBrace(src, afterNameIdx, genericCache = null) {
+  const n = src.length;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let k = afterNameIdx; k < n; k++) {
+    const ch = src[k];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const qt = ch;
+      k++;
+      while (k < n && src[k] !== qt) {
+        if (src[k] === "\\" && k + 1 < n) k += quotedEscLen(src, k, n);
+        else k++;
+      }
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === "<") {
+        const afterGt = skipClassGenericAt(src, k, genericCache);
+        if (afterGt === -1) return { braceIdx: -1, eofAtTop: false };
+        k = afterGt - 1;
+        continue;
+      }
+      if (ch === "{") return { braceIdx: k, eofAtTop: false };
+      if (ch === ";") return { braceIdx: -1, eofAtTop: false };
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+  }
+  return { braceIdx: -1, eofAtTop: paren === 0 && bracket === 0 && brace === 0 };
+}
 
 /** Pre-index `class <Name> ... {` declarations once per file so rendersAsComponent runs in O(1) per symbol. */
 function buildClassComponentIndex(cleanComments, markupCtx = null) {
   const map = new Map();
   if (!cleanComments || !cleanComments.includes("class")) return map;
-  const blockedSpans = getBlockedSpans(markupCtx);
+  const blockedSpans = getBlockedClassSpans(markupCtx);
+  const genericCache = new Map();
   CLASS_COMPONENT_EXTENDS_G_RE.lastIndex = 0;
   let extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
-  let lastBraceIdx = -1;
   for (const m of cleanComments.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g)) {
     if (blockedSpans.length && hasSortedSpanAt(blockedSpans, m.index)) continue;
     const name = m[1];
     if (name === "extends") continue;
     const hdrStart = m.index + m[0].length;
-    if (lastBraceIdx < hdrStart) {
-      lastBraceIdx = cleanComments.indexOf("{", hdrStart);
-      if (lastBraceIdx === -1) break;
+    const { braceIdx, eofAtTop } = findClassHeaderBodyBrace(cleanComments, hdrStart, genericCache);
+    if (braceIdx === -1) {
+      if (eofAtTop) break;
+      continue;
     }
-    const braceIdx = lastBraceIdx;
     while (extMatch && extMatch.index < hdrStart) {
       extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
     }
@@ -915,8 +1016,13 @@ function rendersAsComponent(name, cleanComments, classIndex = null) {
     const isCompClass = classIndex.get(name);
     return isCompClass === undefined ? true : isCompClass;
   }
-  const cls = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b([^{]*)\\{`).exec(cleanComments);
-  if (cls && !/\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/.test(cls[1])) return false;
+  const re = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b`, "g");
+  for (const m of cleanComments.matchAll(re)) {
+    const hdrStart = m.index + m[0].length;
+    const { braceIdx } = findClassHeaderBodyBrace(cleanComments, hdrStart);
+    if (braceIdx === -1) continue;
+    return CLASS_COMPONENT_EXTENDS_RE.test(cleanComments.slice(hdrStart, braceIdx));
+  }
   return true;
 }
 
@@ -1626,14 +1732,28 @@ function wrapperTopLevelReturns(ctx, start, end) {
   const braceStack = [];
   let nonBlockCount = 0;
   const parenWordStack = [];
+  let bracketDepth = 0;
   let prevSig = "{";
   let prevWord = "";
   let lastParenWord = "";
+  let lastParenIsFn = false;
+  let sawFnKeyword = false;
+  let inReturnType = false;
+  let justSkippedReturnTypeBrace = false;
+  const isBlockKind = (k) => k === "block" || k === "switch";
+  const topSwitch = () => {
+    const top = braceStack.length ? braceStack[braceStack.length - 1] : null;
+    return top && typeof top === "object" && top.kind === "switch" ? top : null;
+  };
   const classifyBrace = () => {
     if (prevSig === "=>") return "fn";
-    if (prevSig === ")") return WRAPPER_CONTROL_WORDS.has(lastParenWord) ? "block" : "fn";
+    if (prevSig === "}" && justSkippedReturnTypeBrace) return "fn";
+    if (prevSig === ")") {
+      if (!WRAPPER_CONTROL_WORDS.has(lastParenWord)) return "fn";
+      return lastParenWord === "switch" ? "switch" : "block";
+    }
     if (prevSig === "word" && WRAPPER_BLOCK_WORDS.has(prevWord)) return "block";
-    if (prevSig === "{" || prevSig === "}" || prevSig === ";") return "block";
+    if (prevSig === "{" || prevSig === "}" || prevSig === ";" || prevSig === "case:") return "block";
     return "obj";
   };
   let i = start;
@@ -1643,10 +1763,12 @@ function wrapperTopLevelReturns(ctx, start, end) {
       const t = tagAt.get(i);
       i = t ? t.end : i + 1;
       prevSig = ">";
+      justSkippedReturnTypeBrace = false;
       continue;
     }
     if (m) {
       prevSig = m === 1 ? '"' : "text";
+      justSkippedReturnTypeBrace = false;
       i++;
       continue;
     }
@@ -1660,10 +1782,13 @@ function wrapperTopLevelReturns(ctx, start, end) {
         ? prevWord.slice(-1)
         : prevSig === ")" && WRAPPER_CONTROL_WORDS.has(lastParenWord)
         ? "control)"
+        : prevSig === "case:"
+        ? ":"
         : prevSig;
     const reEnd = ch === "/" ? skipJsRegexInExpr(src, i, reLastSig, start) : -1;
     if (reEnd !== -1 && reEnd <= end) {
       prevSig = "/";
+      justSkippedReturnTypeBrace = false;
       i = reEnd;
       continue;
     }
@@ -1672,35 +1797,122 @@ function wrapperTopLevelReturns(ctx, start, end) {
       while (j < end && /[\w$]/.test(src[j])) j++;
       const w = src.slice(i, j);
       if (w === "return" && src[i - 1] !== "." && nonBlockCount === 0) out.push(i);
+      if (w === "function" && src[i - 1] !== ".") sawFnKeyword = true;
+      const sw = topSwitch();
+      if (
+        sw &&
+        src[i - 1] !== "." &&
+        parenWordStack.length === sw.parenBase &&
+        bracketDepth === sw.bracketBase &&
+        (w === "case" || w === "default")
+      ) {
+        sw.pendingCase = true;
+        sw.caseTernary = 0;
+      }
       prevSig = "word";
       prevWord = w;
+      justSkippedReturnTypeBrace = false;
       i = j;
       continue;
     }
     if (ch === "=" && src[i + 1] === ">") {
       prevSig = "=>";
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
       i += 2;
       continue;
     }
-    if (ch === "(") parenWordStack.push(prevSig === "word" ? prevWord : "");
-    else if (ch === ")") lastParenWord = parenWordStack.length ? parenWordStack.pop() : "";
-    else if (ch === "{") {
+    if (ch === "?" && src[i + 1] !== "." && src[i + 1] !== "?" && src[i - 1] !== "?") {
+      const sw = topSwitch();
+      if (sw && sw.pendingCase && parenWordStack.length === sw.parenBase && bracketDepth === sw.bracketBase) {
+        sw.caseTernary++;
+      }
+      justSkippedReturnTypeBrace = false;
+      prevSig = ch;
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      justSkippedReturnTypeBrace = false;
+      const sw = topSwitch();
+      if (sw && sw.pendingCase && parenWordStack.length === sw.parenBase && bracketDepth === sw.bracketBase) {
+        if (sw.caseTernary > 0) {
+          sw.caseTernary--;
+          prevSig = ":";
+        } else {
+          sw.pendingCase = false;
+          prevSig = "case:";
+        }
+        i++;
+        continue;
+      }
+      if (prevSig === ")" && lastParenIsFn) {
+        inReturnType = true;
+      }
+      prevSig = ":";
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      parenWordStack.push({ word: prevSig === "word" ? prevWord : "", isFn: sawFnKeyword });
+      sawFnKeyword = false;
+    } else if (ch === ")") {
+      const pEntry = parenWordStack.length ? parenWordStack.pop() : null;
+      lastParenWord = pEntry ? pEntry.word : "";
+      lastParenIsFn = Boolean(pEntry && pEntry.isFn);
+      sawFnKeyword = false;
+    } else if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (ch === "{") {
       const kind = classifyBrace();
-      if (kind !== "block") {
+      const skipAsReturnTypeBrace = kind === "obj" && inReturnType;
+      if (!isBlockKind(kind)) {
         const closeBrace = matchClose[i];
         if (closeBrace !== -1 && closeBrace < end) {
           prevSig = "}";
+          if (kind === "fn") {
+            inReturnType = false;
+            justSkippedReturnTypeBrace = false;
+          } else {
+            justSkippedReturnTypeBrace = skipAsReturnTypeBrace;
+          }
           i = closeBrace + 1;
           continue;
         }
       }
-      braceStack.push(kind);
-      if (kind !== "block") nonBlockCount++;
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
+      if (kind === "switch") {
+        braceStack.push({
+          kind: "switch",
+          parenBase: parenWordStack.length,
+          bracketBase: bracketDepth,
+          pendingCase: false,
+          caseTernary: 0,
+        });
+      } else {
+        braceStack.push(kind);
+      }
+      if (!isBlockKind(kind)) nonBlockCount++;
     } else if (ch === "}") {
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
       if (braceStack.length) {
         const popped = braceStack.pop();
-        if (popped !== "block") nonBlockCount--;
+        const poppedKind = typeof popped === "object" ? popped.kind : popped;
+        if (!isBlockKind(poppedKind)) nonBlockCount--;
       }
+    } else if (ch === ";") {
+      sawFnKeyword = false;
+      inReturnType = false;
+      justSkippedReturnTypeBrace = false;
+    } else {
+      justSkippedReturnTypeBrace = false;
     }
     prevSig = ch;
     i++;
@@ -3758,6 +3970,7 @@ async function runSelfTest() {
     extractStringLiteralsFromExpr,
     parseScriptImports,
     renderAdoptionMarkdown,
+    rendersAsComponent,
     safeReadText,
     safeReal,
     scanAdoption,

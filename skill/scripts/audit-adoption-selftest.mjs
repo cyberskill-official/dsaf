@@ -213,6 +213,7 @@ export function runSelfTest({
   extractStringLiteralsFromExpr,
   parseScriptImports,
   renderAdoptionMarkdown,
+  rendersAsComponent,
   safeReadText,
   safeReal,
   scanAdoption,
@@ -917,8 +918,11 @@ export function runSelfTest({
     runHardeningR1SelfTest(scratch, {
       ADOPTION_MODULE_URL,
       auditModeSEngineeringDiscipline,
+      collectWorkspaceFiles,
       extractStringLiteralsFromExpr,
       renderAdoptionMarkdown,
+      rendersAsComponent,
+      safeReal,
       scanAdoption,
     });
 
@@ -935,8 +939,11 @@ export function runSelfTest({
 function runHardeningR1SelfTest(scratch, {
   ADOPTION_MODULE_URL,
   auditModeSEngineeringDiscipline,
+  collectWorkspaceFiles,
   extractStringLiteralsFromExpr,
   renderAdoptionMarkdown,
+  rendersAsComponent,
+  safeReal,
   scanAdoption,
 }) {
   const write = (root, rel, text) => {
@@ -1934,5 +1941,155 @@ function runHardeningR1SelfTest(scratch, {
     assert.equal(expNames15.has("ClassComp"), true, "S10-15 control: React.Component subclass counts as component");
     assert.equal(expNames15.has("ApiHelper"), false, "S10-15 control: plain class excluded from components");
     assert.equal(expNames15.has("AuthContext"), false, "S10-15 control: Context excluded from components");
+  }
+
+  // Round 11 Audit Fixes: S11-16 (openTags in class index + balanced generic <>), S11-17 (switch case/default + fn return type brace), S11-18 (symlinked ancestor dir in precollectedFiles)
+  {
+    // S11-16: openTags attribute containing `class Card` & generic class header `GenComp<T extends { a: number }>`
+    const s1116Dir = join(scratch, "r11-s1116-class-generic");
+    write(s1116Dir, "package.json", JSON.stringify({ name: "@acme/s1116-ui", keywords: ["design-system"], dependencies: { react: "^19.0.0" } }));
+    write(
+      s1116Dir,
+      "src/components/Widgets.tsx",
+      [
+        'import React from "react";',
+        'export const Card = () => <div data-note="class Card">Hello</div>;',
+        "export class GenComp<T extends { a: number }> extends React.Component<T> { render() { return <div />; } }",
+        "export class GenArrow<T extends (a: string) => { b: number }> extends React.Component<T> { render() { return <div />; } }",
+        "export class PlainGen<T extends { a: number }> { helper() { return 1; } }",
+        "",
+      ].join("\n")
+    );
+    const r1116 = scanAdoption(s1116Dir, { mode: "S" });
+    const names16 = new Set(r1116.storyCoverage.components.map((c) => c.name));
+    assert.equal(names16.has("Card"), true, "S11-16: JSX attribute 'class Card' inside openTags must not suppress Card component");
+    assert.equal(names16.has("GenComp"), true, "S11-16: generic class extending React.Component<T> with object bound counts as component");
+    assert.equal(names16.has("GenArrow"), true, "S11-16: generic class with arrow type bound counts as component");
+    assert.equal(names16.has("PlainGen"), false, "S11-16 control: generic class NOT extending component base stays excluded");
+    assert.equal(
+      rendersAsComponent("GenComp", "export class GenComp<T extends { a: number }> extends React.Component<T> { render() { return null; } }", null),
+      true,
+      "S11-16: rendersAsComponent fallback skips balanced generic <...>"
+    );
+    assert.equal(
+      rendersAsComponent("PlainGen", "export class PlainGen<T extends { a: number }> { foo() { return 1; } }", null),
+      false,
+      "S11-16 control: rendersAsComponent fallback excludes non-component generic class"
+    );
+    const s1116PerfDir = join(scratch, "r11-s1116-perf");
+    write(s1116PerfDir, "package.json", JSON.stringify({ name: "@acme/s1116-perf", keywords: ["design-system"], dependencies: { react: "^19.0.0" } }));
+    write(
+      s1116PerfDir,
+      "src/components/Broken.tsx",
+      `${Array.from({ length: 8000 }, (_, i) => `class Broken${i}< `).join("\n")}\nexport class RealComp extends React.Component { render() { return <div />; } }\n`
+    );
+    const t16 = performance.now();
+    const r16Perf = scanAdoption(s1116PerfDir, { mode: "S", maxFileBytes: 5_000_000 });
+    assert.ok(performance.now() - t16 < 5000, "S11-16 perf: 8k unclosed class generics must finish <= 5000ms");
+    assert.equal(r16Perf.storyCoverage.components.some((c) => c.name === "RealComp"), true);
+
+    // S11-17: wrapperTopLevelReturns switch case/default block + nested function `: { ... }` return type annotation
+    const s1117Dir = join(scratch, "r11-s1117-wrappers");
+    write(s1117Dir, "package.json", JSON.stringify({ name: "s1117-app", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      s1117Dir,
+      "src/wrappers/Wrap.tsx",
+      [
+        'import { DsButton } from "@acme/ui";',
+        "export function WrapSwitch(p: { k: string }) {",
+        "  switch (p.k) {",
+        '    case "a": { return <DsButton variant="primary" />; }',
+        "    default: { return <DsButton variant=\"secondary\" />; }",
+        "  }",
+        "}",
+        "export function WrapSwitchTernary(p: { k: string; ok: boolean }) {",
+        "  switch (p.k) {",
+        '    case "a":',
+        "      const obj = p.ok ? { x: 1 } : { render: () => <button /> };",
+        "      return <DsButton />;",
+        "  }",
+        "}",
+        "export function WrapFnType() {",
+        "  function helper(): { a: number } { return <button />; }",
+        "  return <DsButton />;",
+        "}",
+        "export function RawSwitch(p: { k: string }) {",
+        "  switch (p.k) {",
+        '    case "a": { return <button />; }',
+        "    default: { return <button />; }",
+        "  }",
+        "}",
+        "export function RawFnType() {",
+        "  function helper(): { a: number } { return <DsButton />; }",
+        "  return <button />;",
+        "}",
+        "",
+      ].join("\n")
+    );
+    write(
+      s1117Dir,
+      "src/pages/App.tsx",
+      'import { WrapSwitch, WrapSwitchTernary, WrapFnType, RawSwitch, RawFnType } from "../wrappers/Wrap";\nexport const App = () => <><WrapSwitch k="a" /><WrapSwitchTernary k="a" ok /><WrapFnType /><RawSwitch k="a" /><RawFnType /></>;\n'
+    );
+    const r1117 = scanAdoption(s1117Dir);
+    assert.ok(
+      r1117.indirect.wrappers.some((w) => w.name === "WrapSwitch" && w.component === "DsButton" && w.instances === 1),
+      `S11-17: WrapSwitch switch case/default blocks must classify as DsButton wrapper: ${JSON.stringify(r1117.indirect)}`
+    );
+    assert.ok(
+      r1117.indirect.wrappers.some((w) => w.name === "WrapSwitchTernary" && w.component === "DsButton" && w.instances === 1),
+      `S11-17 control: ternary colon inside switch case must still skip obj literal: ${JSON.stringify(r1117.indirect)}`
+    );
+    assert.ok(
+      r1117.indirect.wrappers.some((w) => w.name === "WrapFnType" && w.component === "DsButton" && w.instances === 1),
+      `S11-17: nested helper(): { a: number } { ... } must classify body as fn and keep DsButton wrapper: ${JSON.stringify(r1117.indirect)}`
+    );
+    assert.ok(
+      r1117.indirect.rawWrappers.some((w) => w.name === "RawSwitch" && w.element === "button" && w.instances === 1),
+      `S11-17 control: RawSwitch must classify as raw wrapper: ${JSON.stringify(r1117.indirect)}`
+    );
+    assert.ok(
+      r1117.indirect.rawWrappers.some((w) => w.name === "RawFnType" && w.element === "button" && w.instances === 1),
+      `S11-17 control: RawFnType with nested helper(): { a: number } must classify as raw wrapper: ${JSON.stringify(r1117.indirect)}`
+    );
+
+    // S11-18: precollectedFiles with isSymlink: false inside a symlinked ancestor directory still routes to symFiles
+    const s1118Dir = join(scratch, "r11-s1118-sym-ancestor");
+    const s1118Out = join(scratch, "r11-s1118-outside");
+    write(s1118Dir, "src/z-real/Btn.tsx", "export const Btn = () => <button />;\n");
+    write(s1118Out, "Leak.tsx", "export const Leak = () => <button />;\n");
+    if (trySymlink("z-real", join(s1118Dir, "src/a-link"), "dir")) {
+      const scanDir = safeReal(s1118Dir) || s1118Dir;
+      const preSym = collectWorkspaceFiles(scanDir, false, {
+        precollectedFiles: [
+          { abs: join(scanDir, "src/a-link/Btn.tsx"), isSymlink: false },
+          { abs: join(scanDir, "src/z-real/Btn.tsx"), isSymlink: false },
+        ],
+      });
+      const walkSym = collectWorkspaceFiles(scanDir, false);
+      assert.deepEqual(
+        preSym.map((f) => f.rel),
+        ["src/z-real/Btn.tsx"],
+        `S11-18: symlinked ancestor dir with isSymlink: false must defer to canonical real path: ${JSON.stringify(preSym)}`
+      );
+      assert.deepEqual(
+        preSym.map((f) => f.rel),
+        walkSym.map((f) => f.rel),
+        "S11-18 control: precollectedFiles matches collectWorkspaceFiles directory walk"
+      );
+      if (trySymlink(resolve(s1118Out), join(s1118Dir, "src/ext-link"), "dir")) {
+        const preEsc = collectWorkspaceFiles(scanDir, false, {
+          precollectedFiles: [
+            { abs: join(scanDir, "src/ext-link/Leak.tsx"), isSymlink: false },
+            { abs: join(scanDir, "src/z-real/Btn.tsx"), isSymlink: false },
+          ],
+        });
+        assert.deepEqual(
+          preEsc.map((f) => f.rel),
+          ["src/z-real/Btn.tsx"],
+          "S11-18 control: escaping symlinked ancestor dir still rejected"
+        );
+      }
+    }
   }
 }

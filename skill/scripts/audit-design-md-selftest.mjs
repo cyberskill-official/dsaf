@@ -1809,6 +1809,62 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.deepEqual(s1007Parsed.frontmatter.notes, ["rock 'n roll", "ok"], "S10-07: flow array rock 'n roll must not break subsequent \"ok\"");
       assert.deepEqual(s1007Parsed.frontmatter.wrappedNotes, ["rock 'n roll", "ok"], "S10-07: wrapped plain scalar in flow must not open quote");
       assert.equal(s1007Parsed.frontmatter.after, 123, "S10-07: key after flow array must parse intact");
+
+      // Round 11 Audit Fix: S11-09 (isUnprefixedDtcgLeafCandidate uses COLOR_META_KEY_RE SSOT)
+      assert.equal(isDtcgLeaf({ value: "#1d4ed8", title: "Brand Primary" }), true, "S11-09: { value, title } must be recognized as DTCG leaf");
+      assert.equal(
+        isDtcgLeaf({
+          value: "#1d4ed8",
+          title: "Brand Primary",
+          note: "Primary action",
+          alias: "brand.blue",
+          $title: "T",
+          $note: "N",
+          $notes: "Ns",
+          $alias: "A",
+          $desc: "D",
+          $comment: "C",
+          $usage: "U",
+          $label: "L",
+          $name: "Nm",
+          $role: "R",
+          Title: "CaseInsensitive",
+        }),
+        true,
+        "S11-09: all COLOR_META_KEY_RE metadata keys (prefixed/unprefixed, case-insensitive) allowed on { value } leaf"
+      );
+      assert.equal(
+        isDtcgLeaf({ value: "#1d4ed8", canvas: "#ffffff" }),
+        false,
+        "S11-09 control: non-metadata sibling color key still marks object as a group, not a leaf"
+      );
+      const s1109Path = join(scratch, "s1109-unprefixed-meta-DESIGN.md");
+      writeFileSync(
+        s1109Path,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          "  primary:",
+          '    value: "#1d4ed8"',
+          '    title: "Brand Primary"',
+          '    note: "Main CTA fill"',
+          '    alias: "blue-700"',
+          "---",
+          "# S11-09 Unprefixed Meta Keys",
+          "",
+        ].join("\n")
+      );
+      const s1109Audit = auditDesignMd(s1109Path, { specOnly: true });
+      assert.equal(s1109Audit.findings.some((f) => f.ruleId === "dsaf/design-md-missing-primary"), false, "S11-09: primary { value, title } satisfies missing-primary");
+      assert.equal(s1109Audit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color"), false, "S11-09: metadata keys must not trigger invalid-color");
+      assert.equal(s1109Audit.orphanTokens.length, 0, `S11-09: metadata keys must not produce orphan tokens: ${JSON.stringify(s1109Audit.orphanTokens)}`);
+      assert.ok(s1109Audit.contrast.pairsEvaluated >= 2);
+      assert.equal(s1109Audit.contrast.wcagFailures, 0);
+      const s1109Css = exportDesignMd(s1109Path, "css");
+      assert.match(s1109Css, /--color-primary:\s*#1d4ed8;/);
+      assert.equal(/--color-primary-(?:title|note|alias):/.test(s1109Css), false, `S11-09 control: metadata keys must not export as CSS vars:\n${s1109Css}`);
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

@@ -20,6 +20,8 @@ export async function runSelfTest({
   RUNTIME_MODULE_URL,
   auditDisabledHoverViaCdp,
   auditReflow400,
+  auditTextSpacingTorture,
+  auditZoom200Resilience,
   buildInspectReport,
   buildInteractiveInspectOverlaySource,
   buildProbeCoverage,
@@ -60,6 +62,7 @@ export async function runSelfTest({
   formatInspectTextLine,
   formatRuntimeTextLines,
   installNavPolicy,
+  launchChromium,
   formatRuntimeTargetLabel,
   isConsentOverlayElement,
   isDisallowedPrivateHost,
@@ -4311,6 +4314,246 @@ export async function runSelfTest({
               0,
               `R9-16 control: valid modal dialog must emit 0 wai-aria failures: ${JSON.stringify(r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings)}`
             );
+          }
+
+          // R11-12: Shadow DOM piercing in auditTextSpacingTorture, auditZoom200Resilience, and auditReflow400 + #dsaf-wcag1412-style injection/cleanup
+          {
+            const r1112BadHtml = join(scratch, "r11-12-shadow-bad.html");
+            writeFileSync(
+              r1112BadHtml,
+              rtPageWrap(
+                `<h1>R11-12 Shadow Bad</h1><x-r1112-bad></x-r1112-bad>` +
+                  `<script>customElements.define("x-r1112-bad", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<style>.ts-pill{width:300px;height:26px;overflow:hidden;border:1px solid #475569;margin:0 0 12px 0;font:16px/1.5 system-ui,sans-serif}.z2-box{font:16px/1.25 system-ui,sans-serif;height:26px;width:280px;overflow:hidden;margin:0 0 12px 0}.reflow-wrap{width:240px;overflow:hidden}.reflow-btn{width:420px;padding:12px 16px}</style><p class="ts-pill">Governance configuration summary</p><p class="z2-box">Zoom shadow clip</p><div class="reflow-wrap"><button type="button" class="reflow-btn">Wide Shadow Reflow Button</button></div>';}});</script>`
+              )
+            );
+            const { json: r1112BadJson } = runRtJson(r1112BadHtml, ["--reflow-400"]);
+            const r1112BadFile = r1112BadJson.files?.[0] || {};
+            assert.ok(
+              (r1112BadFile.textSpacingTorture?.violations || []).some((v) => /Governance configuration/i.test(v.label || "")),
+              `R11-12: auditTextSpacingTorture must detect shadow DOM text-spacing clip: ${JSON.stringify(r1112BadFile.textSpacingTorture)}`
+            );
+            assert.ok(
+              r1112BadJson.findings.some((f) => f.ruleId === "dsaf/runtime-text-spacing-clip"),
+              "R11-12: shadow DOM text-spacing clip must emit dsaf/runtime-text-spacing-clip"
+            );
+            assert.ok(
+              (r1112BadFile.zoom200Resilience?.violations || []).some((v) => /Zoom shadow clip/i.test(v.label || "")),
+              `R11-12: auditZoom200Resilience must detect shadow DOM zoom clip: ${JSON.stringify(r1112BadFile.zoom200Resilience)}`
+            );
+            assert.ok(
+              r1112BadJson.findings.some((f) => f.ruleId === "dsaf/runtime-zoom-200-clip"),
+              "R11-12: shadow DOM zoom clip must emit dsaf/runtime-zoom-200-clip"
+            );
+            assert.ok(
+              (r1112BadFile.reflow400?.violations || []).some((v) => v.kind === "control-overflow-right" && /Wide Shadow Reflow Button/i.test(v.label || "")),
+              `R11-12: auditReflow400 must detect shadow DOM control overflow: ${JSON.stringify(r1112BadFile.reflow400)}`
+            );
+            assert.ok(
+              r1112BadJson.findings.some((f) => f.ruleId === "dsaf/runtime-reflow-400-overflow"),
+              "R11-12: shadow DOM reflow overflow must emit dsaf/runtime-reflow-400-overflow"
+            );
+
+            const r1112OkHtml = join(scratch, "r11-12-shadow-ok.html");
+            writeFileSync(
+              r1112OkHtml,
+              rtPageWrap(
+                `<h1>R11-12 Shadow Ok</h1><x-r1112-ok></x-r1112-ok>` +
+                  `<script>customElements.define("x-r1112-ok", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<style>.ok-p{max-width:100%;line-height:1.5;margin:0 0 12px 0}.ok-btn{max-width:100%;white-space:normal;padding:12px 16px}</style><p class="ok-p">Compliant shadow paragraph</p><button type="button" class="ok-btn">Compliant Shadow Button</button>';}});</script>`
+              )
+            );
+            const { json: r1112OkJson } = runRtJson(r1112OkHtml, ["--reflow-400"]);
+            const r1112OkFile = r1112OkJson.files?.[0] || {};
+            assert.equal(r1112OkFile.textSpacingTorture?.passed, true, `R11-12 control: compliant shadow text spacing must pass: ${JSON.stringify(r1112OkFile.textSpacingTorture)}`);
+            assert.ok((r1112OkFile.textSpacingTorture?.testedCount || 0) >= 2, "R11-12 control: shadow elements must be measured in testedCount");
+            assert.equal(r1112OkFile.zoom200Resilience?.passed, true, `R11-12 control: compliant shadow zoom200 must pass: ${JSON.stringify(r1112OkFile.zoom200Resilience)}`);
+            assert.equal(r1112OkFile.reflow400?.passed, true, `R11-12 control: compliant shadow reflow400 must pass: ${JSON.stringify(r1112OkFile.reflow400)}`);
+            assert.ok(
+              !r1112OkJson.findings.some((f) => ["dsaf/runtime-text-spacing-clip", "dsaf/runtime-zoom-200-clip", "dsaf/runtime-reflow-400-overflow"].includes(f.ruleId)),
+              `R11-12 control: compliant shadow page must emit zero spacing/zoom/reflow findings: ${JSON.stringify(r1112OkJson.findings)}`
+            );
+
+            // Verify #dsaf-wcag1412-style is injected into AND cleaned up from open ShadowRoots
+            const { mod: r1112Pw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+            if (r1112Pw?.chromium) {
+              const r1112Browser = await launchChromium(r1112Pw.chromium, null, process.env.DSAF_NO_SANDBOX === "1");
+              try {
+                const r1112Page = await r1112Browser.newPage({ viewport: { width: 1280, height: 800 } });
+                await r1112Page.goto(pathToFileURL(r1112BadHtml).href, { waitUntil: "load" });
+                await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1112-bad").shadowRoot;
+                  window.__dsafShadowStyleEvents = [];
+                  new MutationObserver((muts) => {
+                    for (const mut of muts) {
+                      for (const n of mut.addedNodes) if (n.id === "dsaf-wcag1412-style") window.__dsafShadowStyleEvents.push("added");
+                      for (const n of mut.removedNodes) if (n.id === "dsaf-wcag1412-style") window.__dsafShadowStyleEvents.push("removed");
+                    }
+                  }).observe(sr, { childList: true });
+                });
+                const tsRes = await auditTextSpacingTorture(r1112Page, { file: "r11-12-shadow-bad.html" });
+                assert.equal(tsRes.passed, false);
+                const z2Res = await auditZoom200Resilience(r1112Page, { file: "r11-12-shadow-bad.html" });
+                assert.equal(z2Res.passed, false);
+                const rfRes = await auditReflow400(r1112Page, { file: "r11-12-shadow-bad.html" });
+                assert.equal(rfRes.passed, false);
+                const cleanupState = await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1112-bad").shadowRoot;
+                  return {
+                    events: window.__dsafShadowStyleEvents,
+                    docStyleLeft: Boolean(document.getElementById("dsaf-wcag1412-style")),
+                    shadowStyleLeft: Boolean(sr.querySelector("#dsaf-wcag1412-style")),
+                    shadowTsLeft: sr.querySelectorAll("[data-dsaf-ts]").length,
+                    shadowZ2Left: sr.querySelectorAll("[data-dsaf-z2], [data-dsaf-z2-anc], [data-dsaf-z2-patched]").length,
+                  };
+                });
+                assert.deepEqual(cleanupState.events, ["added", "removed"], "R11-12: #dsaf-wcag1412-style must be injected into and removed from ShadowRoot");
+                assert.equal(cleanupState.docStyleLeft, false);
+                assert.equal(cleanupState.shadowStyleLeft, false);
+                assert.equal(cleanupState.shadowTsLeft, 0);
+                assert.equal(cleanupState.shadowZ2Left, 0);
+              } finally {
+                await r1112Browser.close().catch(() => {});
+              }
+            }
+          }
+
+          // R11-11: --cdp preserves pre-existing window.axe descriptor and only deletes window.axe when absent before injection
+          {
+            const { mod: r1111Pw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+            if (r1111Pw?.chromium) {
+              const realAxePath = findAxe(null, [scratch]);
+              const stubAxePath = join(scratch, "r11-11-stub-axe.js");
+              if (!realAxePath) {
+                writeFileSync(
+                  stubAxePath,
+                  `window.axe = { run: async () => ({ violations: [{ id: "stub-axe-ran", impact: "serious", help: "stub", helpUrl: "", tags: ["wcag2a"], nodes: [{ target: [["html"]] }] }], incomplete: [] }) };\n`,
+                  "utf8"
+                );
+              }
+              const axeArgPath = realAxePath || stubAxePath;
+              const expectedAxeRuleId = realAxePath ? "axe/image-alt" : "axe/stub-axe-ran";
+
+              const r1111Srv = http.createServer((req, res) => {
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+                if (req.url === "/with-axe") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Preexisting Axe</h1><img src="x.png">` +
+                        `<script>Object.defineProperty(window, "axe", { value: { marker: "host-preexisting-axe", run: async () => ({ violations: [], incomplete: [] }) }, writable: true, enumerable: false, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                res.end(rtPageWrap(`<h1>No Preexisting Axe</h1><img src="x.png">`));
+              });
+              await new Promise((r) => r1111Srv.listen(0, "127.0.0.1", r));
+              const httpPort = r1111Srv.address().port;
+
+              const portProbe = http.createServer();
+              await new Promise((r) => portProbe.listen(0, "127.0.0.1", r));
+              const cdpPort = portProbe.address().port;
+              await new Promise((r) => portProbe.close(r));
+
+              const cdpBrowser = await launchChromium(r1111Pw.chromium, null, process.env.DSAF_NO_SANDBOX === "1", {
+                args: [`--remote-debugging-port=${cdpPort}`, "--remote-debugging-address=127.0.0.1"],
+              });
+              const runChildAsync = (cmdArgs) =>
+                new Promise((resolveRun, rejectRun) => {
+                  const child = spawn(process.execPath, cmdArgs, { encoding: "utf8", env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+                  let stdout = "";
+                  let stderr = "";
+                  child.stdout.on("data", (d) => { stdout += d; });
+                  child.stderr.on("data", (d) => { stderr += d; });
+                  child.on("error", rejectRun);
+                  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+                });
+              try {
+                const cdpCtx = cdpBrowser.contexts()[0] || (await cdpBrowser.newContext());
+                const cdpPage = cdpCtx.pages()[0] || (await cdpCtx.newPage());
+
+                const withAxeUrl = `http://127.0.0.1:${httpPort}/with-axe`;
+                await cdpPage.goto(withAxeUrl, { waitUntil: "load" });
+                const preWithAxe = await cdpPage.evaluate(() => ({
+                  marker: window.axe?.marker,
+                  enumerable: Object.getOwnPropertyDescriptor(window, "axe")?.enumerable,
+                }));
+                assert.equal(preWithAxe.marker, "host-preexisting-axe");
+                assert.equal(preWithAxe.enumerable, false);
+
+                const withAxeRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  withAxeUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(withAxeRun.status === 0 || withAxeRun.status === 1, true, `R11-11 CDP run failed: ${withAxeRun.stderr}`);
+                const withAxeJson = JSON.parse(withAxeRun.stdout);
+                assert.ok(
+                  (withAxeJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R11-11: injected axe must execute under --cdp (${expectedAxeRuleId}): ${JSON.stringify(withAxeJson.findings)}`
+                );
+
+                const postWithAxe = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    hasOwnAxe: Object.prototype.hasOwnProperty.call(window, "axe"),
+                    marker: window.axe?.marker,
+                    writable: desc?.writable,
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postWithAxe.hasOwnAxe, true, "R11-11: pre-existing window.axe must not be deleted after --cdp audit");
+                assert.equal(postWithAxe.marker, "host-preexisting-axe", "R11-11: pre-existing window.axe value must be restored");
+                assert.equal(postWithAxe.enumerable, false, "R11-11: pre-existing window.axe descriptor attributes must be restored");
+                assert.equal(postWithAxe.writable, true);
+                assert.equal(postWithAxe.configurable, true);
+                assert.equal(postWithAxe.hasSavedSym, false, "R11-11: temporary __dsafPrevAxe symbol must be cleaned up");
+                assert.equal(postWithAxe.injectedTags, 0, "R11-11: injected axe script tag must be removed");
+
+                // Clean control: when window.axe did NOT exist before --cdp, delete window.axe on cleanup
+                const noAxeUrl = `http://127.0.0.1:${httpPort}/no-axe`;
+                await cdpPage.goto(noAxeUrl, { waitUntil: "load" });
+                assert.equal(await cdpPage.evaluate(() => "axe" in window), false);
+
+                const noAxeRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  noAxeUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(noAxeRun.status === 0 || noAxeRun.status === 1, true, `R11-11 control CDP run failed: ${noAxeRun.stderr}`);
+                const noAxeJson = JSON.parse(noAxeRun.stdout);
+                assert.ok((noAxeJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId));
+
+                const postNoAxe = await cdpPage.evaluate(() => ({
+                  inWindow: "axe" in window,
+                  hasDesc: Boolean(Object.getOwnPropertyDescriptor(window, "axe")),
+                  hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                  injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                }));
+                assert.equal(postNoAxe.inWindow, false, "R11-11 control: injected window.axe must be deleted when absent prior to --cdp");
+                assert.equal(postNoAxe.hasDesc, false);
+                assert.equal(postNoAxe.hasSavedSym, false);
+                assert.equal(postNoAxe.injectedTags, 0);
+              } finally {
+                await cdpBrowser.close().catch(() => {});
+                await new Promise((r) => r1111Srv.close(r));
+              }
+            }
           }
         }
       }

@@ -56,6 +56,7 @@ import {
   formatDenseOutput,
   formatGithubAnnotations,
   formatSarif,
+  isCtrlParenAt,
   isDirectCliEntry,
   isRealOpenTagAttrPos as ciIsRealOpenTagAttrPos,
   isTokenizedColorFn,
@@ -1102,7 +1103,7 @@ function findCssUrlParenClose(str, openP, cache) {
     const uc = str[uj];
     if (uq) {
       if (uc === "\\" && uj + 1 < str.length) {
-        uj += 2;
+        uj += quotedEscLen(str, uj, str.length);
         continue;
       }
       if (uc === uq || uc === "\n") uq = null;
@@ -1130,7 +1131,7 @@ function findCssUrlParenClose(str, openP, cache) {
     const uc = str[j];
     if (q) {
       if (uc === "\\" && j + 1 < str.length) {
-        j++;
+        j += quotedEscLen(str, j, str.length) - 1;
         continue;
       }
       if (uc === q || uc === "\n") q = null;
@@ -1160,7 +1161,7 @@ function buildCssDelimCloseMap(str, urlCache) {
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
     if (q) {
-      if (ch === "\\" && i + 1 < str.length) i++;
+      if (ch === "\\" && i + 1 < str.length) i += quotedEscLen(str, i, str.length) - 1;
       else if (ch === q || ch === "\n") q = null;
       continue;
     }
@@ -14472,6 +14473,13 @@ function maskJsQuotedLiteralsPreservingLines(src) {
   const s = String(src || "");
   const chars = s.split("");
   const tplStack = [];
+  const parenStack = [];
+  let proseMerged = [];
+  try {
+    const ctx = scanMarkupContexts(s, { allowJsx: true, isMarkupSfc: false });
+    if (ctx?.proseSpans?.length > 0) proseMerged = mergeSortedSpans(ctx.proseSpans);
+  } catch {}
+  let proseIdx = 0;
   let q = null;
   let lastSig = "";
   for (let i = 0; i < s.length; i++) {
@@ -14500,14 +14508,33 @@ function maskJsQuotedLiteralsPreservingLines(src) {
       }
       continue;
     }
+    while (proseIdx < proseMerged.length && proseMerged[proseIdx][1] <= i) proseIdx++;
+    if (proseIdx < proseMerged.length && i >= proseMerged[proseIdx][0] && i < proseMerged[proseIdx][1]) {
+      const pe = proseMerged[proseIdx][1];
+      maskRangePreservingLines(chars, i, pe);
+      i = pe - 1;
+      continue;
+    }
     const reEnd = skipJsRegexInExpr(s, i, lastSig, 0, true, true);
     if (reEnd !== -1 && reEnd <= s.length) {
       lastSig = "/";
       i = reEnd - 1;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
+    if (ch === '"' || ch === "`") {
       q = ch;
+    } else if (ch === "'") {
+      const prevIsId = i > 0 && /[A-Za-z0-9_$]/.test(s[i - 1]);
+      const isKwBeforeSingleQuote =
+        prevIsId &&
+        /(?:^|[^\w$.#])(?:return|case|throw|typeof|void|delete|yield|await|else|do|in|of)$/.test(
+          s.slice(Math.max(0, i - 16), i)
+        );
+      if (!prevIsId || isKwBeforeSingleQuote) {
+        q = ch;
+      } else {
+        lastSig = ch;
+      }
     } else if (tplStack.length > 0 && ch === "{") {
       tplStack[tplStack.length - 1]++;
       lastSig = "{";
@@ -14520,6 +14547,11 @@ function maskJsQuotedLiteralsPreservingLines(src) {
         tplStack[tplStack.length - 1]--;
         lastSig = "}";
       }
+    } else if (ch === "(") {
+      parenStack.push(isCtrlParenAt(s, i, 0, true, true, false));
+      lastSig = "(";
+    } else if (ch === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
     } else if (!/\s/.test(ch)) {
       lastSig = ch === ">" && i > 0 && s[i - 1] === "=" ? "=>" : ch;
     }
@@ -24071,6 +24103,7 @@ function sanitizeInlineBraceExprPreservingLines(expr) {
   const noCmt = stripCommentsPreservingLines(String(expr || ""), { allowJsx: false });
   const chars = noCmt.split("");
   const tplStack = [];
+  const parenStack = [];
   let q = null;
   let lastSig = "";
   for (let i = 0; i < noCmt.length; i++) {
@@ -24104,6 +24137,7 @@ function sanitizeInlineBraceExprPreservingLines(expr) {
     }
     const reEnd = skipJsRegexInExpr(noCmt, i, lastSig, 0, true, false);
     if (reEnd !== -1 && reEnd <= noCmt.length) {
+      maskRangePreservingLines(chars, i, reEnd);
       lastSig = "/";
       i = reEnd - 1;
       continue;
@@ -24132,7 +24166,14 @@ function sanitizeInlineBraceExprPreservingLines(expr) {
         continue;
       }
     }
-    if (!/\s/.test(ch)) lastSig = ch === ">" && i > 0 && noCmt[i - 1] === "=" ? "=>" : ch;
+    if (ch === "(") {
+      parenStack.push(isCtrlParenAt(noCmt, i, 0, false, true, false));
+      lastSig = "(";
+    } else if (ch === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && i > 0 && noCmt[i - 1] === "=" ? "=>" : ch;
+    }
   }
   return chars.join("");
 }
@@ -25936,19 +25977,49 @@ export function collectUiFiles(targetPath, options = {}) {
       }
       return false;
     };
+    const absPref = abs.endsWith(sep) ? abs : abs + sep;
+    const rootRealPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+    const isBadRel = (r) => !r || r === ".." || r.startsWith("../") || isAbsolute(r);
     for (const entry of options.precollectedFiles) {
       const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
       if (!rawPath) continue;
-      const full = isAbsolute(rawPath) ? rawPath : resolve(abs, rawPath);
+      let full = isAbsolute(rawPath) ? resolve(rawPath) : resolve(abs, rawPath);
       const ext = (typeof entry === "object" && entry && typeof entry.ext === "string" ? entry.ext : extname(full)).toLowerCase();
-      const rel = relative(abs, full).replace(/\\/g, "/");
+      let rel = relative(abs, full).replace(/\\/g, "/");
+      if (isBadRel(rel)) {
+        let fbRel = null;
+        if (ciFs && normKey(full).startsWith(normKey(absPref))) {
+          fbRel = full.slice(absPref.length).replace(/\\/g, "/");
+        } else if (abs !== rootReal) {
+          const rDirect = relative(rootReal, full).replace(/\\/g, "/");
+          if (!isBadRel(rDirect)) {
+            fbRel = rDirect;
+          } else if (ciFs && normKey(full).startsWith(normKey(rootRealPref))) {
+            fbRel = full.slice(rootRealPref.length).replace(/\\/g, "/");
+          } else {
+            const candidateReal = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : safeReal(full);
+            if (candidateReal && isInsideRoot(candidateReal)) {
+              const rReal = relative(rootReal, candidateReal).replace(/\\/g, "/");
+              if (!isBadRel(rReal)) {
+                fbRel = rReal;
+              } else if (ciFs && normKey(candidateReal).startsWith(normKey(rootRealPref))) {
+                fbRel = candidateReal.slice(rootRealPref.length).replace(/\\/g, "/");
+              }
+            }
+          }
+        }
+        if (!isBadRel(fbRel)) {
+          rel = fbRel;
+          full = join(abs, rel);
+        }
+      }
       if (!UI_EXTS.has(ext)) {
-        if (UNSUPPORTED_UI_EXTS.has(ext) && rel && !rel.startsWith("../") && !isAbsolute(rel) && !isExcludedRelPath(rel, false)) {
+        if (UNSUPPORTED_UI_EXTS.has(ext) && !isBadRel(rel) && !isExcludedRelPath(rel, false)) {
           noteSkipped(rel, "unsupported-extension");
         }
         continue;
       }
-      if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
+      if (isBadRel(rel)) continue;
       if (isExcludedRelPath(rel, false)) {
         noteExcluded(rel);
         continue;
@@ -25978,7 +26049,10 @@ export function collectUiFiles(targetPath, options = {}) {
         }
       }
       if (!isInsideRoot(realFile)) continue;
-      const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+      let realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+      if (ciFs && isBadRel(realRel) && normKey(realFile).startsWith(normKey(rootRealPref))) {
+        realRel = realFile.slice(rootRealPref.length).replace(/\\/g, "/");
+      }
       if (isExcludedRelPath(realRel, false)) continue;
       const fileKey = normKey(realFile);
       if (isSymOrAnc) {
@@ -26777,13 +26851,13 @@ export function runHookStdin(rawStdin, options = {}) {
 
 // F5: generated hook commands pin the installed version; `trackLatest` keeps the unpinned `npx -y @cyberskill/dsaf` form.
 const DSAF_NPX_HOOK_RE =
-  /(?:^|[\s"'`;&|(\\\r\n])@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?(?:"{1,2}|''|['`])?(?:\\\r?\n|\s)+(?:--(?:\\\r?\n|\s)+)?hook\b/;
-const DSAF_PKG_WORD_RE = /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/;
+  /(?:^|[\s"'`;&|(\\\r\n])@[cC][yY][bB][eE][rR][sS][kK][iI][lL][lL]\/[dD][sS][aA][fF](?:@[^\s"'`\\/]+)?(?:"{1,2}|''|['`])?(?:\\\r?\n|\s)+(?:--(?:\\\r?\n|\s)+)?hook\b/;
+const DSAF_PKG_WORD_RE = /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/i;
 const DSAF_HOOK_SCRIPT_WORD_RE = /(?:^|[\\/])dsaf-hook\.mjs$/i;
 const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)$/i;
 const DSAF_SHELL_C_FLAG_RE = /^(?:-[a-zA-Z]*c|--command)$/i;
 
-const DSAF_PKG_PIN_WORD_RE = /^@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
+const DSAF_PKG_PIN_WORD_RE = /^@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/i;
 const DSAF_HOOK_PKG_RUNNERS = new Set([
   "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
   "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
@@ -26907,11 +26981,60 @@ export function splitShellCommandsAndWords(cmd, options = {}) {
   return commands;
 }
 
-function skipEnvPrefix(words) {
+function skipEnvPrefix(words, splitPayloads = null) {
   let ci = 0;
   while (ci < words.length) {
     const head = words[ci].val;
-    if (/^(?:.*[/\\])?env$/i.test(head)) {
+    const headBase = head.replace(/^.*[/\\]/, "").toLowerCase();
+    if (headBase === "env") {
+      ci++;
+      while (ci < words.length) {
+        const w = words[ci];
+        const opt = w.val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (
+          opt === "-" ||
+          opt === "--ignore-environment" ||
+          opt === "--null" ||
+          opt === "--debug" ||
+          /^-[i0v]+$/.test(opt)
+        ) {
+          ci++;
+          continue;
+        }
+        if (opt === "-S" || opt === "--split-string" || /^-[i0v]*S$/.test(opt)) {
+          if (splitPayloads && ci + 1 < words.length) splitPayloads.push({ word: words[ci + 1], sliceStart: 0 });
+          ci += 2;
+          continue;
+        }
+        if (opt === "-u" || opt === "--unset" || opt === "-C" || opt === "--chdir" || opt === "-P" || /^-[i0v]*[uCP]$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (opt.startsWith("--split-string=")) {
+          if (splitPayloads) splitPayloads.push({ word: w, sliceStart: 15 });
+          ci++;
+          continue;
+        }
+        const sm = /^-([i0v]*)S(.+)$/.exec(opt);
+        if (sm) {
+          if (splitPayloads) splitPayloads.push({ word: w, sliceStart: 2 + sm[1].length });
+          ci++;
+          continue;
+        }
+        if (/^(?:-[i0v]*[uCP].+|--(?:unset|chdir)=.*)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      while (ci < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[ci].val)) ci++;
+      continue;
+    }
+    if (headBase === "sudo") {
       ci++;
       while (ci < words.length) {
         const opt = words[ci].val;
@@ -26920,35 +27043,146 @@ function skipEnvPrefix(words) {
           break;
         }
         if (
-          opt === "-i" ||
-          opt === "--ignore-environment" ||
-          opt === "-0" ||
-          opt === "--null" ||
-          opt === "-v" ||
-          opt === "--debug"
+          /^-[AbEHiKknPSVv]+$/.test(opt) ||
+          opt === "--preserve-env" ||
+          opt === "--login" ||
+          opt === "--non-interactive" ||
+          opt === "--set-home" ||
+          opt === "--background" ||
+          opt === "--stdin"
         ) {
           ci++;
           continue;
         }
         if (
-          opt === "-u" ||
-          opt === "--unset" ||
-          opt === "-C" ||
-          opt === "--chdir" ||
-          opt === "-S" ||
-          opt === "--split-string" ||
-          opt === "-P"
+          /^-[AbEHiKknPSVv]*[CDghpRrtTUu]$/.test(opt) ||
+          /^--(?:user|group|host|prompt|role|type|chroot|close-from|command-timeout|other-user)$/.test(opt)
         ) {
           ci += 2;
           continue;
         }
-        if (/^(?:-[uCSP].+|--(?:unset|chdir|split-string)=.*)$/.test(opt)) {
+        if (
+          /^-[AbEHiKknPSVv]*[CDghpRrtTUu].+$/.test(opt) ||
+          /^--(?:user|group|host|prompt|role|type|chroot|close-from|command-timeout|other-user|preserve-env)=.*$/.test(opt)
+        ) {
           ci++;
           continue;
         }
         break;
       }
-      while (ci < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[ci].val)) ci++;
+      continue;
+    }
+    if (headBase === "doas") {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (/^-[Lns]+$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (/^-[Lns]*[aCu]$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (/^-[Lns]*[aCu].+$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "command") {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (opt === "-p") {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "exec") {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (/^-[cl]+$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (/^-[cl]*a$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (/^-[cl]*a.+$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "nohup") {
+      ci++;
+      if (ci < words.length && words[ci].val === "--") ci++;
+      continue;
+    }
+    if (headBase === "nice") {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (opt === "-n" || opt === "--adjustment") {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:-\d+|-n.+|--adjustment=.*)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "time") {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (/^(?:-[plvaq]+|--(?:portability|verbose|append|quiet))$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (/^(?:-[plvaq]*[fo]|--(?:format|output))$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:-[plvaq]*[fo].+|--(?:format|output)=.*)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
       continue;
     }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
@@ -26962,28 +27196,77 @@ function skipEnvPrefix(words) {
 
 export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap = null, withOffsets = false) {
   if (typeof command !== "string" || depth > 4) return false;
+  const recursePayload = (payloadWord, sliceStart = 0) => {
+    const subCmd = sliceStart > 0 ? payloadWord.val.slice(sliceStart) : payloadWord.val;
+    const subStarts =
+      withOffsets && Array.isArray(payloadWord.charStarts)
+        ? sliceStart > 0
+          ? payloadWord.charStarts.slice(sliceStart)
+          : payloadWord.charStarts
+        : null;
+    const nextMap = subStarts ? (outerMap ? subStarts.map((idx) => outerMap[idx]) : subStarts) : null;
+    return walkParsedDsafHookCommands(subCmd, visitor, depth + 1, nextMap, withOffsets) === true;
+  };
   for (const words of splitShellCommandsAndWords(command, { withOffsets })) {
-    const ci = skipEnvPrefix(words);
+    const splitPayloads = [];
+    const ci = skipEnvPrefix(words, splitPayloads);
+    for (const sp of splitPayloads) {
+      if (recursePayload(sp.word, sp.sliceStart)) return true;
+    }
     if (ci >= words.length) continue;
-    if (ci + 2 < words.length) {
+    if (ci + 1 < words.length) {
       const bin = words[ci].val;
-      const flag = words[ci + 1].val;
-      const isPosixShellC = DSAF_SHELL_BIN_RE.test(bin) && DSAF_SHELL_C_FLAG_RE.test(flag);
-      const isWinCmdC = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin) && /^\/c$/i.test(flag);
-      if (isPosixShellC || isWinCmdC) {
-        let payloadIdx = ci + 2;
-        if (isPosixShellC && words[payloadIdx]?.val === "--") payloadIdx++;
-        if (payloadIdx < words.length) {
-          const payloadWord = words[payloadIdx];
-          const nextMap =
-            withOffsets && Array.isArray(payloadWord.charStarts)
-              ? outerMap
-                ? payloadWord.charStarts.map((idx) => outerMap[idx])
-                : payloadWord.charStarts
-              : null;
-          if (walkParsedDsafHookCommands(payloadWord.val, visitor, depth + 1, nextMap, withOffsets) === true) {
-            return true;
+      const isPosixShell = DSAF_SHELL_BIN_RE.test(bin);
+      const isWinCmd = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin);
+      if (isPosixShell) {
+        let fi = ci + 1;
+        let payloadIdx = -1;
+        let cmdSliceStart = 0;
+        while (fi < words.length) {
+          const opt = words[fi].val;
+          if (opt === "--") break;
+          if (DSAF_SHELL_C_FLAG_RE.test(opt)) {
+            payloadIdx = fi + 1;
+            if (words[payloadIdx]?.val === "--") payloadIdx++;
+            break;
           }
+          if (/^--command=.+$/i.test(opt)) {
+            payloadIdx = fi;
+            cmdSliceStart = 10;
+            break;
+          }
+          if (opt === "-o" || opt === "+o" || opt === "--rcfile" || opt === "--init-file" || /^[-+][a-zA-Z]*o$/.test(opt)) {
+            fi += 2;
+            continue;
+          }
+          if (/^--(?:rcfile|init-file)=/.test(opt) || /^[-+][A-Za-z0-9-]+$/.test(opt)) {
+            fi++;
+            continue;
+          }
+          break;
+        }
+        if (payloadIdx !== -1 && payloadIdx < words.length) {
+          if (recursePayload(words[payloadIdx], cmdSliceStart)) return true;
+          continue;
+        }
+      } else if (isWinCmd) {
+        let fi = ci + 1;
+        let payloadIdx = -1;
+        while (fi < words.length) {
+          const opt = words[fi].val;
+          if (/^\/c$/i.test(opt)) {
+            payloadIdx = fi + 1;
+            break;
+          }
+          if (/^\/(?:d|q|a|u|x|y|s|e:(?:on|off)|f:(?:on|off)|v:(?:on|off)|t:[0-9a-f]{1,2})$/i.test(opt)) {
+            fi++;
+            continue;
+          }
+          break;
+        }
+        if (payloadIdx !== -1 && payloadIdx < words.length) {
+          if (recursePayload(words[payloadIdx])) return true;
+          if (payloadIdx + 1 < words.length && visitor(words, payloadIdx, outerMap) === true) return true;
           continue;
         }
       }
@@ -26993,25 +27276,94 @@ export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap
   return false;
 }
 
+function hasExactHookSubcommand(words, idx) {
+  const next1 = words[idx + 1];
+  const next2 = words[idx + 2];
+  return (
+    (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
+    (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook")
+  );
+}
+
+export function matchDsafHookPkgTargets(words, ci) {
+  const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
+  const w0 = words[ci];
+  if (!w0.unquotedBackslash && DSAF_PKG_WORD_RE.test(w0.val) && hasExactHookSubcommand(words, ci)) {
+    return [{ word: w0, pkgOffset: 0 }];
+  }
+  if (!DSAF_HOOK_PKG_RUNNERS.has(headBase)) return [];
+  let wi = ci + 1;
+  if (
+    wi < words.length &&
+    /^(?:npm|pnpm|yarn|bun|corepack|volta|mise|dotenv|dotenvx|direnv)$/.test(headBase) &&
+    /^(?:exec|dlx|x|run)$/.test(words[wi].val)
+  ) {
+    wi++;
+  }
+  const pkgTargets = [];
+  let sawPkgFlag = false;
+  while (wi < words.length) {
+    const w = words[wi];
+    const val = w.val;
+    if (!w.unquotedBackslash) {
+      if (val === "-p" || val === "--package") {
+        sawPkgFlag = true;
+        const pw = words[wi + 1];
+        if (pw && !pw.unquotedBackslash && DSAF_PKG_WORD_RE.test(pw.val)) {
+          pkgTargets.push({ word: pw, pkgOffset: 0 });
+        }
+        wi += 2;
+        continue;
+      }
+      if (val.startsWith("-p=") || val.startsWith("--package=")) {
+        sawPkgFlag = true;
+        const off = val.startsWith("-p=") ? 3 : 10;
+        if (DSAF_PKG_WORD_RE.test(val.slice(off))) {
+          pkgTargets.push({ word: w, pkgOffset: off });
+        }
+        wi++;
+        continue;
+      }
+      if (val === "--") {
+        wi++;
+        break;
+      }
+      if (/^(?:--registry|--userconfig|--cache|--prefix|--cwd|--filter|-C|-f|-e|--env)$/.test(val)) {
+        wi += 2;
+        continue;
+      }
+      if (val.startsWith("-")) {
+        wi++;
+        continue;
+      }
+    }
+    break;
+  }
+  if (wi >= words.length) return [];
+  const cmdW = words[wi];
+  if (cmdW.unquotedBackslash) return [];
+  if (pkgTargets.length > 0) {
+    if (/^dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/.test(cmdW.val) && hasExactHookSubcommand(words, wi)) {
+      return pkgTargets;
+    }
+    return [];
+  }
+  if (!sawPkgFlag && DSAF_PKG_WORD_RE.test(cmdW.val) && hasExactHookSubcommand(words, wi)) {
+    return [{ word: cmdW, pkgOffset: 0 }];
+  }
+  return [];
+}
+
 export function findDsafHookPinMatches(command) {
   const matches = [];
   walkParsedDsafHookCommands(
     command,
     (words, ci, outerMap) => {
-      const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
-      for (let wi = ci; wi < words.length; wi++) {
-        const w = words[wi];
-        if (w.unquotedBackslash) continue;
-        if (wi > ci && !DSAF_HOOK_PKG_RUNNERS.has(headBase)) continue;
-        const m = DSAF_PKG_PIN_WORD_RE.exec(w.val);
+      for (const { word: w, pkgOffset } of matchDsafHookPkgTargets(words, ci)) {
+        const spec = w.val.slice(pkgOffset);
+        const m = DSAF_PKG_PIN_WORD_RE.exec(spec);
         if (!m) continue;
-        const next1 = words[wi + 1];
-        const next2 = words[wi + 2];
-        const hasHook =
-          (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
-          (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
-        if (!hasHook) continue;
-        const verLocalStart = w.val.indexOf("@", 1) + 1;
+        const verLocalStart = pkgOffset + spec.indexOf("@", 1) + 1;
         const verLocalEnd = w.val.length;
         if (!Array.isArray(w.charStarts) || w.charStarts.length !== w.val.length) continue;
         const rawStart = outerMap ? outerMap[w.charStarts[verLocalStart]] : w.charStarts[verLocalStart];
@@ -27032,6 +27384,7 @@ export function isDsafHookCmd(command, depth = 0) {
   return walkParsedDsafHookCommands(
     command,
     (words, ci) => {
+      if (matchDsafHookPkgTargets(words, ci).length > 0) return true;
       const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
       for (let wi = ci; wi < words.length; wi++) {
         const w = words[wi];
@@ -27041,14 +27394,6 @@ export function isDsafHookCmd(command, depth = 0) {
           (wi === ci || DSAF_HOOK_SCRIPT_RUNNERS.has(headBase))
         ) {
           return true;
-        }
-        if (!w.unquotedBackslash && DSAF_PKG_WORD_RE.test(w.val) && (wi === ci || DSAF_HOOK_PKG_RUNNERS.has(headBase))) {
-          const next1 = words[wi + 1];
-          const next2 = words[wi + 2];
-          if (next1 && !next1.unquotedBackslash && next1.val === "hook") return true;
-          if (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook") {
-            return true;
-          }
         }
       }
       return false;

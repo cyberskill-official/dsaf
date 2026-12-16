@@ -1660,6 +1660,43 @@ export function runSelfTest({
           "C10-13 clean control: filterPrecollectedFiles retains active hasSymAncestor helper"
         );
       }
+
+      // C11-06: filterPrecollectedFiles must NOT lowercase non-symlink realRel into SKIP_DIRS on darwin/win32
+      {
+        const c1106Dir = join(scratch, "c11-06-build-case");
+        mkdirSync(join(c1106Dir, "Build/components"), { recursive: true });
+        mkdirSync(join(c1106Dir, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(c1106Dir, "src"), { recursive: true });
+        writeFileSync(join(c1106Dir, "Build/components/Btn.tsx"), "export const Btn = () => null;\n");
+        writeFileSync(join(c1106Dir, "node_modules/pkg/Hidden.tsx"), "export const Hidden = () => null;\n");
+        const symLeakFile = join(c1106Dir, "src/leak-link.tsx");
+        const symLeakDir = join(c1106Dir, "sym-nm");
+        const symFileOk = trySymlink(join(c1106Dir, "node_modules/pkg/Hidden.tsx"), symLeakFile, "file");
+        const symDirOk = trySymlink(join(c1106Dir, "node_modules/pkg"), symLeakDir, dirSymType);
+
+        const walkRes = analyzeDirectory(c1106Dir);
+        assert.equal(walkRes.counts.components, 1, "C11-06 baseline: collectFiles must include Build/components/Btn.tsx");
+        assert.equal(walkRes.filesScanned, 1);
+
+        const preList = [
+          join(c1106Dir, "Build/components/Btn.tsx"),
+          ...(symFileOk ? [symLeakFile] : []),
+          ...(symDirOk ? [join(symLeakDir, "Hidden.tsx")] : []),
+        ];
+        const preRes = analyzeDirectory(c1106Dir, { precollectedFiles: preList });
+        assert.equal(
+          preRes.counts.components,
+          walkRes.counts.components,
+          `C11-06: non-symlink Build/components/Btn.tsx must stay included in precollectedFiles (walk=${walkRes.counts.components}, pre=${preRes.counts.components})`
+        );
+        assert.equal(preRes.filesScanned, 1, "C11-06 control: symlinks into node_modules must remain excluded");
+
+        const preObjRes = analyzeDirectory(c1106Dir, {
+          precollectedFiles: preList.map((p) => ({ full: p, isSym: false })),
+        });
+        assert.equal(preObjRes.counts.components, 1, "C11-06: explicit isSym:false Build/components/Btn.tsx must stay included");
+        assert.equal(preObjRes.filesScanned, 1, "C11-06 control: symlink target into node_modules remains excluded even with isSym:false");
+      }
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

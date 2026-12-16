@@ -229,9 +229,11 @@ function splitYamlCodeAndComment(line, state = null) {
   let canStartYamlScalar = quote === null && !inBlockScalar && plainParentIndent === null;
   let inPlainOnLine = quote === null && !inBlockScalar && plainParentIndent !== null;
   let seenMappingColon = false;
+  let sawSeqDash = false;
   let justClosedQuote = false;
   let lineNodeIndent = plainParentIndent !== null ? plainParentIndent : leadingIndent;
   let plainSegStart = leadingIndent;
+  let scalarStart = leadingIndent;
   let firstShellHash = -1;
 
   for (let i = 0; i < line.length; i++) {
@@ -285,6 +287,9 @@ function splitYamlCodeAndComment(line, state = null) {
         flowDepth,
         inPlainOnLine,
         lineNodeIndent,
+        seenMappingColon,
+        canStartYamlScalar,
+        sawSeqDash,
       };
     }
     if (!inBlockScalar) {
@@ -317,6 +322,7 @@ function splitYamlCodeAndComment(line, state = null) {
         (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t" || line[i + 1] === "\r")
       ) {
         lineNodeIndent = i;
+        sawSeqDash = true;
         canStartYamlScalar = true;
         inPlainOnLine = false;
         justClosedQuote = false;
@@ -327,6 +333,7 @@ function splitYamlCodeAndComment(line, state = null) {
         const nextCh = line[i + 1];
         if (nextCh === undefined || nextCh === " " || nextCh === "\t" || nextCh === "\r" || justClosedQuote) {
           if (inPlainOnLine) lineNodeIndent = plainSegStart;
+          else if (justClosedQuote) lineNodeIndent = scalarStart;
           seenMappingColon = true;
           canStartYamlScalar = true;
           inPlainOnLine = false;
@@ -336,10 +343,12 @@ function splitYamlCodeAndComment(line, state = null) {
       }
       if (canStartYamlScalar && (ch === "&" || ch === "!" || ch === "*")) {
         while (i + 1 < line.length && !/[\s,\[\]{}]/.test(line[i + 1])) i++;
+        if (ch === "*") canStartYamlScalar = false;
         justClosedQuote = false;
         continue;
       }
       if (canStartYamlScalar && (ch === "'" || ch === '"')) {
+        scalarStart = i;
         quote = ch;
         quoteIsYamlScalar = true;
         canStartYamlScalar = false;
@@ -373,6 +382,9 @@ function splitYamlCodeAndComment(line, state = null) {
       flowDepth,
       inPlainOnLine,
       lineNodeIndent,
+      seenMappingColon,
+      canStartYamlScalar,
+      sawSeqDash,
     };
   }
   return {
@@ -382,6 +394,9 @@ function splitYamlCodeAndComment(line, state = null) {
     flowDepth,
     inPlainOnLine,
     lineNodeIndent,
+    seenMappingColon,
+    canStartYamlScalar,
+    sawSeqDash,
   };
 }
 
@@ -406,6 +421,32 @@ function parseYamlBlockScalarHeader(code) {
   if (indPos === -1) return null;
 
   const isWs = (ch) => ch === " " || ch === "\t" || ch === "\r";
+  const isYamlPropsTail = (str, requireLeadingWs = true) => {
+    if (requireLeadingWs && (str.length === 0 || !isWs(str[0]))) return false;
+    let p = 0;
+    while (p < str.length && isWs(str[p])) p++;
+    if (p === str.length) return true;
+    let lastWasVerbatimTag = false;
+    while (p < str.length) {
+      const ch = str[p];
+      if (ch !== "&" && ch !== "*" && ch !== "!") return false;
+      if (ch === "!" && str[p + 1] === "<") {
+        const gt = str.indexOf(">", p + 2);
+        if (gt === -1 || gt === p + 2) return false;
+        p = gt + 1;
+        lastWasVerbatimTag = true;
+      } else {
+        const start = p;
+        p++;
+        while (p < str.length && !isWs(str[p])) p++;
+        if ((ch === "&" || ch === "*") && p === start + 1) return false;
+        lastWasVerbatimTag = false;
+      }
+      if (p < str.length && !isWs(str[p])) return false;
+      while (p < str.length && isWs(str[p])) p++;
+    }
+    return lastWasVerbatimTag || isWs(str[str.length - 1]);
+  };
   const prefix = code.slice(0, indPos);
   let i = 0;
   while (i < indPos && isWs(prefix[i])) i++;
@@ -423,7 +464,7 @@ function parseYamlBlockScalarHeader(code) {
     return seqEnds.length > 0 ? { expIndentStr, seqMapLen: null } : null;
   }
   if (prefix[i] === ":") {
-    if (seqEnds.length === 0 || prefix.slice(i + 1).trim() !== "") return null;
+    if (seqEnds.length === 0 || !isYamlPropsTail(prefix.slice(i + 1))) return null;
     return { expIndentStr, seqMapLen: i };
   }
 
@@ -444,7 +485,7 @@ function parseYamlBlockScalarHeader(code) {
     }
     if (!closed) return null;
     while (k < indPos && isWs(prefix[k])) k++;
-    if (k >= indPos || prefix[k] !== ":" || prefix.slice(k + 1).trim() !== "") return null;
+    if (k >= indPos || prefix[k] !== ":" || !isYamlPropsTail(prefix.slice(k + 1))) return null;
     return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
   }
 
@@ -465,17 +506,22 @@ function parseYamlBlockScalarHeader(code) {
     }
     if (!closed) return null;
     while (k < indPos && isWs(prefix[k])) k++;
-    if (k >= indPos || prefix[k] !== ":" || prefix.slice(k + 1).trim() !== "") return null;
+    if (k >= indPos || prefix[k] !== ":" || !isYamlPropsTail(prefix.slice(k + 1))) return null;
     return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
   }
 
   if (prefix[i] === "#" || prefix[i] === "|" || prefix[i] === ">") return null;
-  let pEnd = indPos;
-  while (pEnd > i && isWs(prefix[pEnd - 1])) pEnd--;
-  if (pEnd === indPos || pEnd <= i || prefix[pEnd - 1] !== ":") return null;
-  for (let k = i; k < pEnd - 1; k++) {
-    if (prefix[k] === ":" && isWs(prefix[k + 1])) return null;
+  if (seqEnds.length > 0 && (prefix[i] === "&" || prefix[i] === "*" || prefix[i] === "!") && isYamlPropsTail(prefix.slice(i), false)) {
+    return { expIndentStr, seqMapLen: null };
   }
+  let colonIdx = -1;
+  for (let k = i; k < indPos; k++) {
+    if (prefix[k] === ":" && (k + 1 === indPos || isWs(prefix[k + 1]))) {
+      colonIdx = k;
+      break;
+    }
+  }
+  if (colonIdx <= i || !isYamlPropsTail(prefix.slice(colonIdx + 1))) return null;
   return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
 }
 
@@ -487,6 +533,7 @@ export function splitYamlDocumentLines(raw) {
   let activeQuote = null;
   let flowDepth = 0;
   let plainParentIndent = null;
+  let pendingParentIndent = null;
   const blockState = { inBlockScalar: false };
 
   for (let idx = 0; idx < parts.length; idx += 2) {
@@ -507,6 +554,7 @@ export function splitYamlDocumentLines(raw) {
         }
         blockState.inBlockScalar = true;
         plainParentIndent = null;
+        pendingParentIndent = null;
         const { code, comment } = isBlank ? { code: line, comment: "" } : splitYamlCodeAndComment(line, blockState);
         out.push({ code: bom + code, comment, eol, inBlockScalar: true });
         continue;
@@ -516,6 +564,7 @@ export function splitYamlDocumentLines(raw) {
       blockState.inBlockScalar = false;
       activeQuote = null;
       plainParentIndent = null;
+      pendingParentIndent = null;
     }
 
     if (isBlank) {
@@ -528,13 +577,24 @@ export function splitYamlDocumentLines(raw) {
       activeQuote = null;
       flowDepth = 0;
       plainParentIndent = null;
-      out.push({ code: bom + line, comment: "", eol, inBlockScalar: false });
+      pendingParentIndent = null;
+      const docRes = splitYamlCodeAndComment(line, {
+        quote: null,
+        flowDepth: 0,
+        plainParentIndent: null,
+        leadingIndent: 0,
+        inBlockScalar: false,
+      });
+      out.push({ code: bom + docRes.code, comment: docRes.comment, eol, inBlockScalar: false });
       continue;
     }
 
-    if (activeQuote === null && flowDepth === 0 && plainParentIndent !== null) {
-      if (leadingIndent <= plainParentIndent) {
+    if (activeQuote === null && flowDepth === 0) {
+      if (plainParentIndent !== null && leadingIndent <= plainParentIndent) {
         plainParentIndent = null;
+      }
+      if (pendingParentIndent !== null && leadingIndent <= pendingParentIndent) {
+        pendingParentIndent = null;
       }
     }
 
@@ -549,9 +609,19 @@ export function splitYamlDocumentLines(raw) {
     flowDepth = res.flowDepth;
     if (!/^[ \t\r]*$/.test(res.code)) {
       if (activeQuote === null && flowDepth === 0) {
-        plainParentIndent = res.inPlainOnLine ? res.lineNodeIndent : null;
+        if (res.inPlainOnLine) {
+          plainParentIndent = !res.seenMappingColon && pendingParentIndent !== null ? pendingParentIndent : res.lineNodeIndent;
+          pendingParentIndent = null;
+        } else if (res.canStartYamlScalar && (res.seenMappingColon || res.sawSeqDash)) {
+          plainParentIndent = null;
+          pendingParentIndent = res.lineNodeIndent;
+        } else {
+          plainParentIndent = null;
+          pendingParentIndent = null;
+        }
       } else {
         plainParentIndent = null;
+        pendingParentIndent = null;
       }
     }
     out.push({ code: bom + res.code, comment: res.comment, eol, inBlockScalar: false });
@@ -564,6 +634,7 @@ export function splitYamlDocumentLines(raw) {
         blockState.inBlockScalar = true;
         activeQuote = null;
         plainParentIndent = null;
+        pendingParentIndent = null;
       }
     }
   }

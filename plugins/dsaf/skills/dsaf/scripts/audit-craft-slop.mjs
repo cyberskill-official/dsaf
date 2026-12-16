@@ -1575,10 +1575,34 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
 /* ---------- 8. Live Brand vs DESIGN.md Verification ---------- */
 
 function splitFontStackTokens(raw) {
-  return String(raw || "")
-    .split(",")
-    .map((part) => normalizeFontToken(part))
-    .filter(Boolean);
+  const s = String(raw || "");
+  const parts = [];
+  let paren = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      paren++;
+    } else if (ch === ")") {
+      if (paren > 0) paren--;
+    } else if (ch === "," && paren === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  return parts.map((part) => normalizeFontToken(part)).filter(Boolean);
 }
 
 function findBrandSymlinkRoot(dirPath) {
@@ -1694,8 +1718,8 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
 
   const expectedFonts = new Set();
   const nonFontTypoKeyRe =
-    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|font[-_]?(?:size|weight|style|display|feature[-_]?settings|variation[-_]?settings|optical[-_]?sizing|synthesis|kerning|variant|stretch)|(?:^|[._-])(?:display|style|variant|stretch|kerning|optical[-_]?sizing|synthesis|feature[-_]?settings|variation[-_]?settings)$/i;
-  const typoMetaKeyRe = /^\$?(?:type|description|desc|notes?|comment|usage|label|name|title|role|deprecated|extensions|aliases?)$/i;
+    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|font[-_]?(?:size|weight|style|display|feature[-_]?settings|variation[-_]?settings|optical[-_]?sizing|synthesis|kerning|variant|stretch)|(?:^|[._-])(?:style|variant|stretch|kerning|optical[-_]?sizing|synthesis|feature[-_]?settings|variation[-_]?settings)$/i;
+  const typoMetaKeyRe = /^\$?(?:type|description|desc|notes?|comment|usage|label|name|title|role|deprecated|extensions|alias(?:es)?)$/i;
   const numericOrDimValRe = /^-?\d+(?:\.\d+)?(?:px|rem|em|ex|ch|vw|vh|vmin|vmax|pt|pc|%)?$/i;
   const cssMathOrVarFnRe = /^(?:clamp|calc|min|max|var)\(/i;
   const cssFontDescriptorKwSet = new Set([
@@ -1722,9 +1746,9 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
     for (const item of items) {
       if (typeof item !== "string") continue;
       const trimmedVal = item.trim();
-      if (!trimmedVal || numericOrDimValRe.test(trimmedVal) || cssMathOrVarFnRe.test(trimmedVal)) continue;
+      if (!trimmedVal) continue;
       for (const tok of splitFontStackTokens(trimmedVal)) {
-        if (cssFontDescriptorKwSet.has(tok)) continue;
+        if (numericOrDimValRe.test(tok) || cssMathOrVarFnRe.test(tok) || cssFontDescriptorKwSet.has(tok)) continue;
         expectedFonts.add(tok);
       }
     }

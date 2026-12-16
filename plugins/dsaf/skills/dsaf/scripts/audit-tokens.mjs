@@ -950,15 +950,13 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null, depth = 0) 
         }
       }
       const out = [];
-      const ldRe = /\blight-dark\s*\(/gi;
       const parts = [];
       let lastEmit = 0;
-      let lm;
-      while ((lm = ldRe.exec(trimmed)) !== null) {
-        const absStart = lm.index;
-        if (absStart > 0 && /[a-zA-Z0-9_-]/.test(trimmed[absStart - 1])) continue;
+      for (let searchPos = 0; ; ) {
+        const absStart = findNextLightDarkCall(trimmed, searchPos);
+        if (absStart === -1) break;
         const openP = trimmed.indexOf("(", absStart);
-        const closeP = findBalancedCssParenEnd(trimmed, openP);
+        const closeP = findBalancedCssParenEndSkippingComments(trimmed, openP);
         if (closeP === -1) break;
         const innerBody = trimmed.slice(openP + 1, closeP);
         const args = splitCssTopLevel(innerBody, ",");
@@ -974,7 +972,7 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null, depth = 0) 
         }
         parts.push(trimmed.slice(lastEmit, absStart), " ".repeat(closeP + 1 - absStart));
         lastEmit = closeP + 1;
-        ldRe.lastIndex = closeP + 1;
+        searchPos = closeP + 1;
       }
       const masked = lastEmit === 0 ? trimmed : parts.join("") + trimmed.slice(lastEmit);
       for (const rm of masked.matchAll(/\{([^{}:;,"'()\r\n]+)\}/g)) {
@@ -1129,9 +1127,10 @@ export function dtcgColorValueProblem(val) {
       return /^#[0-9a-f]*$/i.test(s) ? `${s.length - 1}-digit hex; hex colors need 3, 4, 6 or 8 digits` : "hex color with non-hex characters";
     }
     if (!parseCssColorToRgba(s)) return "not a parseable color";
-    const fn = /^(rgba?|hsla?)\s*\(([^()]*)\)$/i.exec(s);
+    const fnSrc = s.includes("/*") ? stripCssComments(s).trim() : s;
+    const fn = /^(rgba?|hsla?)\s*\(([^()]*)\)$/i.exec(fnSrc);
     if (fn && !/^from\s+/i.test(fn[2].trim())) {
-      const parts = fn[2].split(/[\s,/]+/).filter(Boolean);
+      const parts = stripCssComments(fn[2]).split(/[\s,/]+/).filter(Boolean);
       const isRgb = fn[1].toLowerCase().startsWith("rgb");
       for (let i = 0; i < Math.min(parts.length, 4); i++) {
         const p = parts[i];
@@ -2515,7 +2514,7 @@ const CSS_NAMED_COLORS = Object.freeze({
   whitesmoke: "f5f5f5", yellow: "ffff00", yellowgreen: "9acd32",
 });
 
-function stripCssComments(str) {
+export function stripCssComments(str) {
   const s = String(str || "");
   if (!s.includes("/*")) return s;
   let out = "";
@@ -2551,7 +2550,7 @@ function stripCssComments(str) {
   return start < s.length ? out + s.slice(start) : out;
 }
 
-function findBalancedCssParenEndSkippingComments(str, openIdx) {
+export function findBalancedCssParenEndSkippingComments(str, openIdx) {
   if (openIdx < 0 || str[openIdx] !== "(") return -1;
   let depth = 0;
   let quote = null;
@@ -2596,6 +2595,7 @@ export function splitCssTopLevel(str, sep = ",") {
   let depth = 0;
   let quote = null;
   let start = 0;
+  let end = s.length;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
@@ -2610,7 +2610,11 @@ export function splitCssTopLevel(str, sep = ",") {
     }
     if (ch === "/" && s[i + 1] === "*") {
       const ce = s.indexOf("*/", i + 2);
-      i = ce === -1 ? s.length - 1 : ce + 1;
+      if (ce === -1) {
+        end = i;
+        break;
+      }
+      i = ce + 1;
       continue;
     }
     if (ch === '"' || ch === "'") quote = ch;
@@ -2621,7 +2625,7 @@ export function splitCssTopLevel(str, sep = ",") {
       start = i + 1;
     }
   }
-  parts.push(s.slice(start).trim());
+  parts.push(s.slice(start, end).trim());
   return parts;
 }
 
@@ -2697,6 +2701,11 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar", vars 
       continue;
     }
     const ch = s[i];
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length : ce + 2;
+      continue;
+    }
     if (ch === "(" || ch === ")" || ch === "," || ch === "+" || ch === "-" || ch === "*" || ch === "/") {
       tokens.push({ type: "sym", val: ch });
       i++;
@@ -3313,27 +3322,52 @@ function getModePrefixes(byPath) {
   return cached;
 }
 
+function findNextLightDarkCall(str, startPos = 0) {
+  let quote = null;
+  for (let i = startPos; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < str.length) {
+        i += i + 2 < str.length && str[i + 1] === "\r" && str[i + 2] === "\n" ? 2 : 1;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < str.length) {
+      i += i + 2 < str.length && str[i + 1] === "\r" && str[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === "/" && str[i + 1] === "*") {
+      const ce = str.indexOf("*/", i + 2);
+      if (ce === -1) return -1;
+      i = ce + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (
+      (ch === "l" || ch === "L") &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(str[i - 1])) &&
+      str.slice(i, i + 10).toLowerCase() === "light-dark"
+    ) {
+      let k = i + 10;
+      while (k < str.length && /\s/.test(str[k])) k++;
+      if (str[k] === "(") return i;
+    }
+  }
+  return -1;
+}
+
 function selectLightDarkBranches(cssStr, mode) {
   const normMode = typeof mode === "string" && mode.trim() ? mode.trim().toLowerCase() : null;
   let cur = String(cssStr || "");
   let safety = 0;
   while (safety++ < 32) {
-    let foundIdx = -1;
-    let searchPos = 0;
-    while (searchPos < cur.length) {
-      const m = /\blight-dark\s*\(/i.exec(cur.slice(searchPos));
-      if (!m) break;
-      const cand = searchPos + m.index;
-      if (cand > 0 && /[a-zA-Z0-9_-]/.test(cur[cand - 1])) {
-        searchPos = cand + m[0].length;
-        continue;
-      }
-      foundIdx = cand;
-      break;
-    }
+    const foundIdx = findNextLightDarkCall(cur, 0);
     if (foundIdx === -1) return cur;
     const openP = cur.indexOf("(", foundIdx);
-    const closeP = findBalancedCssParenEnd(cur, openP);
+    const closeP = findBalancedCssParenEndSkippingComments(cur, openP);
     if (closeP === -1) return null;
     const body = cur.slice(openP + 1, closeP);
     const args = splitCssTopLevel(body, ",");

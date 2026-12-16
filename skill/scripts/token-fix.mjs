@@ -19,7 +19,7 @@
  * Zero external dependencies.
  */
 
-import { extractRealStyleBlocks, hasSortedSpanAt, mergeSortedSpans, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
 import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
 
@@ -83,15 +83,69 @@ export function findingFixPlannable(finding, { allowNear = false } = {}) {
 
 /** The literal a color finding reports: the first backticked span of its message. */
 export function tokenFixLiteral(finding) {
-  const m = /`([^`\n]{1,200})`/.exec(String(finding?.message || ""));
+  const m = /`([^`]{1,600})`/.exec(String(finding?.message || ""));
   return m ? m[1] : null;
+}
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "return", "case", "default", "throw", "typeof", "void", "delete",
+  "in", "of", "instanceof", "new", "yield", "await", "else", "do",
+]);
+
+function hasFailedRegexPrefix(s, idx, failState) {
+  const { failArr, base, lineEnd } = failState;
+  if (!failArr) return false;
+  let k = idx + 1;
+  let inClass = false;
+  while (k < lineEnd) {
+    if (k >= base && (failArr[k - base] & (inClass ? 2 : 1))) return true;
+    const rc = s[k];
+    if (rc === "\\" && k + 1 < lineEnd) {
+      k += 2;
+      continue;
+    }
+    if (rc === "[") inClass = true;
+    else if (rc === "]" && inClass) inClass = false;
+    else if (!inClass && (rc === "/" || (rc === "<" && s[k + 1] === "/"))) break;
+    k++;
+  }
+  return false;
+}
+
+function recordFailedRegexPrefix(s, idx, failState) {
+  const { base, lineEnd } = failState;
+  if (!failState.failArr) failState.failArr = new Uint8Array(Math.max(0, lineEnd - base));
+  const failArr = failState.failArr;
+  let k = idx + 1;
+  let inClass = false;
+  while (k < lineEnd) {
+    const bit = inClass ? 2 : 1;
+    if (k >= base) {
+      if (failArr[k - base] & bit) break;
+      failArr[k - base] |= bit;
+    }
+    const rc = s[k];
+    if (rc === "\\" && k + 1 < lineEnd) {
+      k += 2;
+      continue;
+    }
+    if (rc === "[") inClass = true;
+    else if (rc === "]" && inClass) inClass = false;
+    else if (!inClass && (rc === "/" || (rc === "<" && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(k, k + 48))))) {
+      break;
+    }
+    k++;
+  }
 }
 
 function skipBraceExprInTag(s, openIdx) {
   let depth = 0;
   let q = null;
   let lastSig = "{";
+  let lastWord = "";
   const tplStack = [];
+  const pStack = [];
+  let failState = { base: openIdx, lineEnd: -1, failArr: null };
   for (let i = openIdx; i < s.length; ) {
     const ch = s[i];
     if (q) {
@@ -104,12 +158,16 @@ function skipBraceExprInTag(s, openIdx) {
         q = null;
         depth++;
         lastSig = "{";
+        lastWord = "";
         i += 2;
         continue;
       }
       if (ch === q || (q !== "`" && ch === "\n")) {
         q = null;
-        lastSig = ch === "\n" ? lastSig : ch;
+        if (ch !== "\n") {
+          lastSig = ch;
+          lastWord = "";
+        }
       }
       i++;
       continue;
@@ -129,37 +187,52 @@ function skipBraceExprInTag(s, openIdx) {
       i = nl === -1 ? s.length : nl + 1;
       continue;
     }
-    if (ch === "/" && /^[=([,:;!&|?{}~+\-*%^<>]$/.test(lastSig)) {
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < s.length && s[j] !== "\n") {
-        const rc = s[j];
-        if (rc === "\\" && j + 1 < s.length && s[j + 1] !== "\n") {
-          j += 2;
-          continue;
+    if (ch === "/") {
+      const next = i + 1 < s.length ? s[i + 1] : "";
+      if (next && next !== "/" && next !== "*" && next !== ">") {
+        if (i >= failState.lineEnd) {
+          const nl = s.indexOf("\n", i);
+          failState = { base: i, lineEnd: nl === -1 ? s.length : nl, failArr: null };
         }
-        if (rc === "[") inClass = true;
-        else if (rc === "]" && inClass) inClass = false;
-        else if (rc === "/" && !inClass) {
-          if (s[j + 1] !== "*" && s[j + 1] !== "/") {
-            closed = true;
-            j++;
-            while (j < s.length && /[dgimsuvy]/.test(s[j])) j++;
+        if (!hasFailedRegexPrefix(s, i, failState)) {
+          const reEnd = skipJsRegexInExpr(s, i, lastSig, openIdx + 1, true, false);
+          if (reEnd !== -1) {
+            lastSig = "/";
+            lastWord = "";
+            i = reEnd;
+            continue;
           }
-          break;
+          const mayBeRegexStart =
+            lastSig === "" ||
+            lastSig === "control)" ||
+            lastSig === "=>" ||
+            (lastSig.length === 1 && /[=([,:;!&|?{}~+\-*%^<>]/.test(lastSig)) ||
+            REGEX_PREFIX_KEYWORDS.has(lastWord);
+          if (mayBeRegexStart) recordFailedRegexPrefix(s, i, failState);
         }
-        j++;
       }
-      if (closed) {
-        lastSig = "/";
-        i = j;
-        continue;
-      }
+      lastSig = "/";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(openIdx + 1, i - 24), i)));
+      lastSig = "(";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+      lastWord = "";
+      i++;
+      continue;
     }
     if (ch === "{") {
       depth++;
       lastSig = "{";
+      lastWord = "";
     } else if (ch === "}") {
       depth--;
       if (depth === 0) return i + 1;
@@ -167,12 +240,22 @@ function skipBraceExprInTag(s, openIdx) {
         tplStack.pop();
         q = "`";
         lastSig = "`";
+        lastWord = "";
         i++;
         continue;
       }
       lastSig = "}";
+      lastWord = "";
+    } else if (/[A-Za-z_$]/.test(ch)) {
+      let wEnd = i + 1;
+      while (wEnd < s.length && /[\w$]/.test(s[wEnd])) wEnd++;
+      lastWord = s.slice(i, wEnd);
+      lastSig = s[wEnd - 1];
+      i = wEnd;
+      continue;
     } else if (!/\s/.test(ch)) {
-      lastSig = ch;
+      lastSig = ch === ">" && i > openIdx && s[i - 1] === "=" ? "=>" : ch;
+      lastWord = "";
     }
     i++;
   }
@@ -947,12 +1030,22 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
   };
   for (const [lineIdx, lineGroups] of groupsByLine) {
     const lineStart = starts[lineIdx];
-    const hay = getLowerLine(lineIdx);
-    const occByNeedle = lineGroups.length > 1 ? indexLineLiteralOccurrences(hay, lineStart, lineGroups) : null;
+    const firstLineEnd = lineIdx + 1 < starts.length ? starts[lineIdx + 1] - 1 : raw.length;
+    const singleLineGroups = lineGroups.filter((g) => !String(g.literal).includes("\n"));
+    const hay = singleLineGroups.length > 0 ? getLowerLine(lineIdx) : null;
+    const occByNeedle = singleLineGroups.length > 1 ? indexLineLiteralOccurrences(hay, lineStart, singleLineGroups) : null;
     for (const g of lineGroups) {
-      const rawOcc = occByNeedle
-        ? occByNeedle.get(String(g.literal).toLowerCase()) || []
-        : literalOccurrencesOnHay(hay, lineStart, String(g.literal).toLowerCase());
+      const needle = String(g.literal).toLowerCase();
+      const nlCount = needle.includes("\n") ? needle.split("\n").length - 1 : 0;
+      let rawOcc;
+      if (nlCount > 0) {
+        const endLineIdx = Math.min(starts.length - 1, lineIdx + nlCount);
+        const multiEnd = endLineIdx + 1 < starts.length ? starts[endLineIdx + 1] - 1 : raw.length;
+        const multiHay = raw.slice(lineStart, multiEnd).toLowerCase();
+        rawOcc = literalOccurrencesOnHay(multiHay, lineStart, needle).filter((p) => p <= firstLineEnd);
+      } else {
+        rawOcc = occByNeedle ? occByNeedle.get(needle) || [] : literalOccurrencesOnHay(hay, lineStart, needle);
+      }
       const allOcc = rawOcc.filter((p) => !inIgnored(p));
       const occ =
         allOcc.length === g.findings.length

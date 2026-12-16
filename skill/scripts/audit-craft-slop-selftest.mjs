@@ -844,6 +844,45 @@ colors:
       );
       assert.equal(s1004KwDrift.passed, false);
       assert.equal(s1004KwDrift.drifts[0]?.expected, "inter");
+
+      // Round 11 Audit Fix: S11-08 (top-level comma split respecting (...) before var/math/descriptor filter + bare typography.display)
+      const s1108Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: "var(--font-inter), Inter, sans-serif"',
+        '  font-alt: "Inter, var(--font-fallback)"',
+        '  font-nested: "var(--font-inter, \'Inter Fallback\'), Inter, sans-serif"',
+        '  display: "Fraunces, serif"',
+        '  font-display: "Comic Sans MS"',
+        "  hero:",
+        '    display: "swap"',
+        '  card:',
+        '    display: "clamp(2rem, 4vw, 3.5rem)"',
+        "---",
+        "# S11-08 Var & Display Font Extraction",
+        "",
+      ].join("\n");
+      const s1108Match = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif', "Fraunces, serif"] },
+        s1108Md
+      );
+      assert.equal(s1108Match.passed, true, `S11-08 control: matching Inter + Fraunces must pass: ${JSON.stringify(s1108Match.drifts)}`);
+      for (const badFont of ["var(--font-fallback)", "swap", "clamp(2rem, 4vw, 3.5rem)", "Comic Sans MS"]) {
+        const s1108Drift = evaluateBrandAgainstDesignMd(
+          { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: [badFont] },
+          s1108Md
+        );
+        assert.equal(s1108Drift.passed, false, `S11-08: '${badFont}' must not match expectedFonts`);
+        assert.equal(
+          s1108Drift.drifts[0]?.expected,
+          "inter, fraunces",
+          `S11-08: expectedFonts must keep inter + fraunces and drop var/clamp/swap/font-display (got ${JSON.stringify(s1108Drift.drifts)})`
+        );
+      }
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

@@ -12883,6 +12883,253 @@ export function runSelfTest({
           assert.deepEqual(preAliasOnly, ["a-alias/a.css"], "S10-20 control: sole symlinked ancestor path still included when real path absent");
         }
       }
+
+      // S11-04: sanitizeInlineBraceExprPreservingLines blanks regex literals inside inline style="{...}"
+      {
+        assert.deepEqual(
+          scanUiContent(
+            '<div dir="rtl" style="color: {/ margin-left: 4px; /.test(x) ? \'red\' : \'blue\'}">ok</div>\n',
+            "s1104-safe.svelte",
+            { tier: "reflex", rtl: true }
+          ).active.filter((f) => f.ruleId === "dsaf/no-physical-properties"),
+          [],
+          "S11-04: regex containing 'margin-left: 4px;' inside style brace expression must produce 0 RTL findings"
+        );
+        assert.deepEqual(
+          scanUiContent(
+            '<div dir="rtl" style="color: {x ? \'red\' : / padding-left: 4px; /.test(y) ? \'blue\' : \'green\'}">ok</div>\n',
+            "s1104-safe-cond.svelte",
+            { tier: "reflex", rtl: true }
+          ).active.filter((f) => f.ruleId === "dsaf/no-physical-properties"),
+          [],
+          "S11-04: regex after ternary ':' inside style brace expression must produce 0 RTL findings"
+        );
+        assert.equal(
+          scanUiContent(
+            '<div dir="rtl" style="color: {/color/.test(x) ? \'red\' : \'blue\'}; margin-left: 4px;">bad</div>\n',
+            "s1104-ctrl-color.svelte",
+            { tier: "reflex", rtl: true }
+          ).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+          1,
+          "S11-04 clean control: /color/ regex inside brace expr with live margin-left outside must still fire"
+        );
+        assert.equal(
+          scanUiContent(
+            '<div dir="rtl" style="width: {a / 2}; margin-left: 4px; height: {b / 2}">bad</div>\n',
+            "s1104-ctrl-div.svelte",
+            { tier: "reflex", rtl: true }
+          ).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+          1,
+          "S11-04 clean control: division '/' inside brace exprs does not mask live margin-left"
+        );
+      }
+
+      // S11-05: findCssUrlParenClose & buildCssDelimCloseMap use quotedEscLen so CRLF \\\r\n matches LF identically
+      {
+        const s1105Cases = [
+          [
+            "url-quoted-crlf",
+            (nl) => `.a { background: url("x\\${nl})#ff0000"); }\n.b { outline: none; }\n`,
+            ["dsaf/no-outline-none-naked"],
+            2,
+          ],
+          [
+            "url-fallback-cache-crlf",
+            (nl) => `.a { width: url(unclosed; background: url("x\\${nl})#ff0000"); }\n.b { outline: none; }\n`,
+            ["dsaf/no-outline-none-naked"],
+            2,
+          ],
+          [
+            "delim-close-map-crlf",
+            (nl) => `.a { foo: bar({ a: "x\\${nl}}" }); outline: none; }\n`,
+            ["dsaf/no-outline-none-naked"],
+            1,
+          ],
+        ];
+        for (const [label, buildCss, expectedRules, expectedBlockCount] of s1105Cases) {
+          const lfCss = buildCss("\n");
+          const crlfCss = buildCss("\r\n");
+          assert.equal(extractCssRuleBlocks(crlfCss).length, expectedBlockCount, `S11-05 (${label}) block count`);
+          assert.equal(extractCssRuleBlocks(crlfCss).length, extractCssRuleBlocks(lfCss).length, `S11-05 (${label}) block parity`);
+          const lfRules = scanUiContent(lfCss, `s1105-${label}.css`, { tier: "all" }).active.map((f) => f.ruleId);
+          const crlfRules = scanUiContent(crlfCss, `s1105-${label}.css`, { tier: "all" }).active.map((f) => f.ruleId);
+          assert.deepEqual(crlfRules, expectedRules, `S11-05 (${label}) CRLF expected rules`);
+          assert.deepEqual(crlfRules, lfRules, `S11-05 (${label}) CRLF must match LF identically`);
+        }
+        assert.deepEqual(
+          scanUiContent('.a { background: url("x\\\r\n)"); color: #ff0000; }\n', "s1105-ctrl-url.css", { tier: "all" }).active.map((f) => f.ruleId),
+          ["dsaf/hardcoded-color"],
+          "S11-05 clean control: real hardcoded color after CRLF url() still fires"
+        );
+        assert.deepEqual(
+          scanUiContent('.a { foo: bar({ a: "x\\\r\n}" }); color: inherit; }\n', "s1105-ctrl-delim.css", { tier: "all" }).active,
+          [],
+          "S11-05 clean control: safe CSS after CRLF nested brace delimiter stays clean"
+        );
+      }
+
+      // S11-06: maskJsQuotedLiteralsPreservingLines handles control) regexes and JSX/apostrophe prose without blanking e.isComposing
+      {
+        for (const [label, code] of [
+          ["if-ctrl-regex", 'export const A = () => <input onKeyDown={(e) => { if (x) /\'/.test(y); if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n'],
+          ["while-ctrl-regex", 'export const A = () => <input onKeyDown={(e) => { while (x) /\'/.test(y); if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n'],
+          ["for-ctrl-regex", 'export const A = () => <input onKeyDown={(e) => { for (;x;) /\'/.test(y); if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n'],
+          ["with-ctrl-regex", 'export const A = () => <input onKeyDown={(e) => { with (x) /\'/.test(y); if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n'],
+          ["jsx-child-apostrophe", 'export const A = () => <input onKeyDown={(e) => { const label = <div>Don\'t</div>; if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n'],
+          ["jsx-child-leading-quote", 'export const A = () => <input onKeyDown={(e) => { const label = <div> \'hi</div>; if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n'],
+        ]) {
+          assert.deepEqual(
+            scanUiContent(code, `s1106-${label}.tsx`, { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"),
+            [],
+            `S11-06 (${label}): e.isComposing on same line must NOT be blanked`
+          );
+        }
+        for (const [label, code] of [
+          ["ctrl-unguarded", 'export const A = () => <input onKeyDown={(e) => { if (x) /\'/.test(y); if (e.key === "Enter") submit(); }} />;\n'],
+          ["jsx-expr-str-masked", 'export const A = () => <input onKeyDown={(e) => { const label = <div>Don\'t {\'isComposing\'}</div>; if (e.key === "Enter") submit(); }} />;\n'],
+          ["kw-single-quote-masked", 'export const A = () => <input onKeyDown={(e) => { if (e.key === "Enter") { submit(); return\'isComposing\'; } }} />;\n'],
+        ]) {
+          assert.equal(
+            scanUiContent(code, `s1106-ctrl-${label}.tsx`, { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+            1,
+            `S11-06 clean control (${label}): must still fire dsaf/no-unguarded-ime-keydown`
+          );
+        }
+      }
+
+      // S11-07: collectUiFiles precollectedFiles handles case-variant roots (ciFs) & symlinked-root canonical paths while preserving Build/ casing
+      {
+        const s1107Real = join(scratch, "S1107-CaseRoot");
+        const s1107LowerBuild = join(scratch, "s1107-lower-build");
+        const s1107Sym = join(scratch, "s1107-sym-root");
+        const s1107Outside = join(scratch, "s1107-outside");
+        mkdirSync(join(s1107Real, "Build"), { recursive: true });
+        mkdirSync(join(s1107Real, "dist"), { recursive: true });
+        mkdirSync(join(s1107Real, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(s1107LowerBuild, "build"), { recursive: true });
+        mkdirSync(s1107Outside, { recursive: true });
+        writeFileSync(join(s1107Real, "Build/Button.tsx"), "export const Button = () => <div />;\n");
+        writeFileSync(join(s1107Real, "dist/Ignored.tsx"), "export const Ignored = () => <div />;\n");
+        writeFileSync(join(s1107Real, "node_modules/pkg/Dep.tsx"), "export const Dep = () => <div />;\n");
+        writeFileSync(join(s1107LowerBuild, "build/Ignored.tsx"), "export const LowerBuild = () => <div />;\n");
+        writeFileSync(join(s1107Outside, "Evil.tsx"), "export const Evil = () => <div />;\n");
+        const baseRels = collectUiFiles(s1107Real).map((f) => f.rel);
+        assert.deepEqual(baseRels, ["Build/Button.tsx"], "S11-07 baseline: Build/Button.tsx included, dist/Ignored.tsx excluded");
+        assert.deepEqual(collectUiFiles(s1107LowerBuild), [], "S11-07 baseline: lowercase build/ dir excluded");
+        assert.deepEqual(
+          collectUiFiles(s1107LowerBuild, { precollectedFiles: [join(s1107LowerBuild, "build/Ignored.tsx")] }),
+          [],
+          "S11-07 clean control: lowercase build/ stays excluded in precollectedFiles"
+        );
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const lowerRoot = s1107Real.toLowerCase();
+          assert.deepEqual(
+            collectUiFiles(s1107Real, {
+              precollectedFiles: [join(lowerRoot, "Build/Button.tsx"), join(lowerRoot, "dist/Ignored.tsx")],
+            }).map((f) => f.rel),
+            baseRels,
+            "S11-07 ciFs: case-variant root prefix preserves Build/ casing and drops excluded dist/"
+          );
+          const canonReal = (realpathSync.native || realpathSync)(s1107Real);
+          assert.deepEqual(
+            collectUiFiles(s1107Real, {
+              precollectedFiles: [join(canonReal.toLowerCase(), "Build/Button.tsx"), join(canonReal.toLowerCase(), "dist/Ignored.tsx")],
+            }).map((f) => f.rel),
+            baseRels,
+            "S11-07 ciFs: case-variant canonical root prefix matches walk"
+          );
+        }
+        if (trySymlink(s1107Real, s1107Sym, "dir")) {
+          const canonReal = (realpathSync.native || realpathSync)(s1107Real);
+          const symWalkRels = collectUiFiles(s1107Sym).map((f) => f.rel);
+          assert.deepEqual(symWalkRels, baseRels);
+          assert.deepEqual(
+            collectUiFiles(s1107Sym, {
+              precollectedFiles: [
+                join(canonReal, "Build/Button.tsx"),
+                join(canonReal, "dist/Ignored.tsx"),
+                join(canonReal, "node_modules/pkg/Dep.tsx"),
+                join(s1107Outside, "Evil.tsx"),
+              ],
+            }).map((f) => f.rel),
+            symWalkRels,
+            "S11-07: symlinked-root canonical precollectedFiles matches collectUiFiles(symRoot) and preserves Build/ casing"
+          );
+        }
+        assert.deepEqual(
+          collectUiFiles(s1107Real, {
+            precollectedFiles: [join(s1107Real, "dist/Ignored.tsx"), join(s1107Real, "node_modules/pkg/Dep.tsx"), join(s1107Outside, "Evil.tsx")],
+          }),
+          [],
+          "S11-07 clean control: excluded dist/, node_modules/, and outside paths stay rejected"
+        );
+      }
+
+      // S11-15: env bundled flags & -S/--split-string, transparent runners, shell options before -c//c, npx -p/--package, and case-insensitive @cyberskill/dsaf
+      {
+        for (const goodCmd of [
+          "env -iv @cyberskill/dsaf@0.9.1 hook stdin",
+          "env -i0v npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "env -iu FOO npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          'env -S "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'env -iS "FOO=1 npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'env --split-string="npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          "sudo -n -u root npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "doas -u root npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "command -p npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "exec -a dsaf-hook npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "nohup npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "nice -n 10 npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "nice -5 npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "time -p npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          'sh -e -c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'bash -euo pipefail -c -- "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'bash --command="npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'cmd /d /c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'sudo bash -e -c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          "npx -p @cyberskill/dsaf@0.9.1 dsaf hook stdin",
+          "npx --package @cyberskill/dsaf@0.9.1 dsaf hook stdin",
+          "npx -p=@cyberskill/dsaf@0.9.1 dsaf hook stdin",
+          "npx --package=@cyberskill/dsaf@0.9.1 dsaf hook stdin",
+          "npx -y -p @cyberskill/dsaf dsaf -- hook stdin",
+          "npx -y @CYBERSKILL/DSAF@0.9.1 hook stdin",
+          "npx -p @CYBERSKILL/DSAF@0.9.1 dsaf hook stdin",
+        ]) {
+          assert.equal(isDsafHookCmd(goodCmd), true, `S11-15 positive: ${goodCmd}`);
+        }
+        for (const badCmd of [
+          "npx -y @cyberskill/dsaf@0.9.1 HOOK stdin",
+          "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin",
+          "npx -p @evil/dsaf@0.9.1 dsaf hook stdin",
+          "npx -p @cyberskill/dsaf@0.9.1 echo dsaf hook stdin",
+          "npx -p @cyberskill/dsaf@0.9.1 dsaf check .",
+          "command -v npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          'sh -e script.sh -c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          "echo sudo npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+        ]) {
+          assert.equal(isDsafHookCmd(badCmd), false, `S11-15 negative control: ${badCmd}`);
+        }
+        assert.deepEqual(
+          findDsafHookPinMatches('env -iS "npx -y @CYBERSKILL/DSAF@0.9.1 hook stdin"').map((m) => m.version),
+          ["0.9.1"],
+          "S11-15 pin match: env -iS + case-insensitive @CYBERSKILL/DSAF"
+        );
+        assert.deepEqual(
+          findDsafHookPinMatches('sudo bash -e -c "npx -p=@cyberskill/dsaf@0.9.1 dsaf hook stdin"').map((m) => m.version),
+          ["0.9.1"],
+          "S11-15 pin match: sudo + bash -e -c + npx -p=..."
+        );
+        assert.deepEqual(
+          findDsafHookPinMatches("npx --package=@cyberskill/dsaf@0.9.1 dsaf hook stdin").map((m) => m.version),
+          ["0.9.1"],
+          "S11-15 pin match: npx --package=..."
+        );
+        assert.deepEqual(
+          findDsafHookPinMatches("npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin"),
+          [],
+          "S11-15 pin negative control: uppercase HOOK yields no matches"
+        );
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

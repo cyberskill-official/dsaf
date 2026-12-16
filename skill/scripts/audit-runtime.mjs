@@ -1545,8 +1545,8 @@ export function withSandboxHint(err, noSandbox = false) {
   return err;
 }
 
-async function launchChromium(chromium, explicitPath, noSandbox = false) {
-  const opts = (extra) => chromiumLaunchOptions(noSandbox, extra);
+async function launchChromium(chromium, explicitPath, noSandbox = false, extra = {}) {
+  const opts = (overrides) => chromiumLaunchOptions(noSandbox, { ...extra, ...overrides });
   try {
     if (explicitPath) return await chromium.launch(opts({ executablePath: explicitPath }));
     return await chromium.launch(opts());
@@ -7283,11 +7283,39 @@ export async function auditTextSpacingTorture(page, opts = {}) {
     page.evaluate(() => {
       const DEV_SEL =
         "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+      const nextParent = (cur) =>
+        (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+      const hasDeepClosest = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          try {
+            if (cur.matches(sel)) return true;
+          } catch {}
+        }
+        return false;
+      };
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        const seen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(selector)) {
+            if (!seen.has(node)) {
+              seen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        walk(root);
+        return out;
+      };
       const out = [];
       let idx = 0;
-      for (const el of document.querySelectorAll("h1, h2, h3, h4, p, a, button, label, li, td, th, span")) {
+      for (const el of queryAllDeep("h1, h2, h3, h4, p, a, button, label, li, td, th, span")) {
         if (out.length >= 60) break;
-        if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[hidden], [inert], details:not([open])")) continue;
+        if (el.matches(DEV_SEL) || hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[hidden], [inert], details:not([open])")) continue;
         const txt = (el.textContent || "").trim();
         if (!txt) continue;
         const cs = getComputedStyle(el);
@@ -7324,22 +7352,58 @@ export async function auditTextSpacingTorture(page, opts = {}) {
   try {
     beforeItems = await measureItems();
     await page.evaluate(() => {
+      const docCss =
+        "html body *, html body *::before, html body *::after { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }";
+      const shadowCss =
+        "*, *::before, *::after { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }";
       if (!document.getElementById("dsaf-wcag1412-style")) {
         const st = document.createElement("style");
         st.id = "dsaf-wcag1412-style";
-        st.textContent =
-          "html body *, html body *::before, html body *::after { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }";
+        st.textContent = docCss;
         (document.head || document.documentElement).appendChild(st);
       }
+      const injectShadowRoots = (scope, seen = new Set()) => {
+        if (!scope || typeof scope.querySelectorAll !== "function") return;
+        for (const host of scope.querySelectorAll("*")) {
+          const sr = host.shadowRoot;
+          if (!sr || seen.has(sr)) continue;
+          seen.add(sr);
+          if (!sr.querySelector("#dsaf-wcag1412-style")) {
+            const st = document.createElement("style");
+            st.id = "dsaf-wcag1412-style";
+            st.textContent = shadowCss;
+            sr.appendChild(st);
+          }
+          injectShadowRoots(sr, seen);
+        }
+      };
+      injectShadowRoots(document);
       void document.documentElement.offsetHeight;
     });
     afterItems = await measureItems();
   } finally {
     await page
       .evaluate(() => {
-        const st = document.getElementById("dsaf-wcag1412-style");
-        if (st) st.remove();
-        for (const el of document.querySelectorAll("[data-dsaf-ts]")) el.removeAttribute("data-dsaf-ts");
+        const queryAllDeep = (selector, root = document) => {
+          const out = [];
+          const seen = new Set();
+          const walk = (scope) => {
+            if (!scope || typeof scope.querySelectorAll !== "function") return;
+            for (const node of scope.querySelectorAll(selector)) {
+              if (!seen.has(node)) {
+                seen.add(node);
+                out.push(node);
+              }
+            }
+            for (const host of scope.querySelectorAll("*")) {
+              if (host.shadowRoot) walk(host.shadowRoot);
+            }
+          };
+          walk(root);
+          return out;
+        };
+        for (const st of queryAllDeep("#dsaf-wcag1412-style")) st.remove();
+        for (const el of queryAllDeep("[data-dsaf-ts]")) el.removeAttribute("data-dsaf-ts");
         void document.documentElement.offsetHeight;
       })
       .catch(() => {});
@@ -7456,6 +7520,34 @@ export async function auditZoom200Resilience(page, opts = {}) {
     page.evaluate(() => {
       const vw = window.innerWidth;
       const docOverflowPx = Math.max(0, document.documentElement.scrollWidth - vw);
+      const nextParent = (cur) =>
+        (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+      const hasDeepClosest = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          try {
+            if (cur.matches(sel)) return true;
+          } catch {}
+        }
+        return false;
+      };
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        const qSeen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(selector)) {
+            if (!qSeen.has(node)) {
+              qSeen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        walk(root);
+        return out;
+      };
       const isVisuallyHiddenEl = (el, cs, r) => {
         if (r.width <= 2 || r.height <= 2) return true;
         if (el.matches(".sr-only, .skip-link, .visually-hidden")) return true;
@@ -7477,7 +7569,7 @@ export async function auditZoom200Resilience(page, opts = {}) {
         if (seen.has(el)) return false;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
-        if (el.closest('[hidden], [inert], [aria-hidden="true"], details:not([open])')) return false;
+        if (hasDeepClosest(el, '[hidden], [inert], [aria-hidden="true"], details:not([open])')) return false;
         const r = el.getBoundingClientRect();
         if (isVisuallyHiddenEl(el, cs, r)) return false;
         const origFs = parseFloat(cs.fontSize);
@@ -7500,7 +7592,7 @@ export async function auditZoom200Resilience(page, opts = {}) {
         const label = (el.textContent || el.getAttribute("aria-label") || el.tagName).trim().slice(0, 28);
         if (!isInteractive && !clipX && /^(nowrap|pre)$/.test(cs.whiteSpace)) {
           // Nearest ancestor (max 4 levels) that hides horizontal overflow and exists only to hold this text.
-          for (let a = el.parentElement, d = 0; a && a !== document.body && d < 4; a = a.parentElement, d++) {
+          for (let a = nextParent(el), d = 0; a && a !== document.body && a !== document.documentElement && d < 4; a = nextParent(a), d++) {
             const ax = getComputedStyle(a).overflowX;
             if (ax === "auto" || ax === "scroll") break;
             if (ax !== "hidden" && ax !== "clip") continue;
@@ -7512,7 +7604,7 @@ export async function auditZoom200Resilience(page, opts = {}) {
         }
         // B5: nowrap text cut horizontally by an ancestor box (the element itself does not clip, so scrollWidth says nothing).
         let ancOverflowPx;
-        const anc = document.querySelector(`[data-dsaf-z2-anc~="${id}"]`);
+        const anc = queryAllDeep(`[data-dsaf-z2-anc~="${id}"]`)[0] || null;
         if (anc) {
           const range = document.createRange();
           range.selectNodeContents(el);
@@ -7540,14 +7632,14 @@ export async function auditZoom200Resilience(page, opts = {}) {
       };
 
       let interactiveCount = 0;
-      for (const el of document.querySelectorAll("button, a[href], input:not([type=hidden]), select, textarea, [role=button]")) {
+      for (const el of queryAllDeep("button, a[href], input:not([type=hidden]), select, textarea, [role=button]")) {
         if (interactiveCount >= 40) break;
         if (pushEl(el, true)) interactiveCount++;
       }
       let textCount = 0;
-      for (const el of document.querySelectorAll("p, div, span, li, h1, h2, h3, h4, h5, h6, label, td, th")) {
+      for (const el of queryAllDeep("p, div, span, li, h1, h2, h3, h4, h5, h6, label, td, th")) {
         if (textCount >= 40) break;
-        if (seen.has(el) || el.closest("button, a[href], [role=button]")) continue;
+        if (seen.has(el) || hasDeepClosest(el, "button, a[href], [role=button]")) continue;
         if (!hasDirectText(el)) continue;
         if (pushEl(el, false)) textCount++;
       }
@@ -7558,8 +7650,26 @@ export async function auditZoom200Resilience(page, opts = {}) {
     page.evaluate(() => {
       const vw = window.innerWidth;
       const docOverflowPx = Math.max(0, document.documentElement.scrollWidth - vw);
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        const qSeen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(selector)) {
+            if (!qSeen.has(node)) {
+              qSeen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        walk(root);
+        return out;
+      };
       const controls = [];
-      for (const el of document.querySelectorAll("[data-dsaf-z2]")) {
+      for (const el of queryAllDeep("[data-dsaf-z2]")) {
         const cs = getComputedStyle(el);
         const r = el.getBoundingClientRect();
         const ox = (cs.overflowX || "").toLowerCase();
@@ -7573,7 +7683,7 @@ export async function auditZoom200Resilience(page, opts = {}) {
         const id = el.getAttribute("data-dsaf-z2");
         // B5: nowrap text cut horizontally by an ancestor box (the element itself does not clip, so scrollWidth says nothing).
         let ancOverflowPx;
-        const anc = document.querySelector(`[data-dsaf-z2-anc~="${id}"]`);
+        const anc = queryAllDeep(`[data-dsaf-z2-anc~="${id}"]`)[0] || null;
         if (anc) {
           const range = document.createRange();
           range.selectNodeContents(el);
@@ -7606,6 +7716,24 @@ export async function auditZoom200Resilience(page, opts = {}) {
   try {
     beforeSnap = await collectBeforeSnap();
     await page.evaluate(() => {
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        const qSeen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(selector)) {
+            if (!qSeen.has(node)) {
+              qSeen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        walk(root);
+        return out;
+      };
       const baseFs = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
       if (!document.getElementById("dsaf-wcag144-zoom200")) {
         const st = document.createElement("style");
@@ -7614,7 +7742,7 @@ export async function auditZoom200Resilience(page, opts = {}) {
         (document.head || document.documentElement).appendChild(st);
       }
       void document.documentElement.offsetHeight;
-      for (const el of document.querySelectorAll("[data-dsaf-z2]")) {
+      for (const el of queryAllDeep("[data-dsaf-z2]")) {
         const origFs = parseFloat(el.getAttribute("data-dsaf-z2-fs") || "");
         const curFs = parseFloat(getComputedStyle(el).fontSize);
         if (Number.isFinite(origFs) && origFs > 0 && Number.isFinite(curFs) && curFs < origFs * 1.8) {
@@ -7630,7 +7758,25 @@ export async function auditZoom200Resilience(page, opts = {}) {
   } finally {
     await page
       .evaluate(() => {
-        for (const el of document.querySelectorAll('[data-dsaf-z2-patched="1"]')) {
+        const queryAllDeep = (selector, root = document) => {
+          const out = [];
+          const qSeen = new Set();
+          const walk = (scope) => {
+            if (!scope || typeof scope.querySelectorAll !== "function") return;
+            for (const node of scope.querySelectorAll(selector)) {
+              if (!qSeen.has(node)) {
+                qSeen.add(node);
+                out.push(node);
+              }
+            }
+            for (const host of scope.querySelectorAll("*")) {
+              if (host.shadowRoot) walk(host.shadowRoot);
+            }
+          };
+          walk(root);
+          return out;
+        };
+        for (const el of queryAllDeep('[data-dsaf-z2-patched="1"]')) {
           if (el.dataset.dsafZ2InlineFs) {
             el.style.setProperty("font-size", el.dataset.dsafZ2InlineFs, el.dataset.dsafZ2InlinePrio || "");
           } else {
@@ -7642,8 +7788,8 @@ export async function auditZoom200Resilience(page, opts = {}) {
         }
         const st = document.getElementById("dsaf-wcag144-zoom200");
         if (st) st.remove();
-        for (const el of document.querySelectorAll("[data-dsaf-z2-anc]")) el.removeAttribute("data-dsaf-z2-anc");
-        for (const el of document.querySelectorAll("[data-dsaf-z2]")) {
+        for (const el of queryAllDeep("[data-dsaf-z2-anc]")) el.removeAttribute("data-dsaf-z2-anc");
+        for (const el of queryAllDeep("[data-dsaf-z2]")) {
           el.removeAttribute("data-dsaf-z2");
           el.removeAttribute("data-dsaf-z2-fs");
           el.removeAttribute("data-dsaf-z2-kind");
@@ -7718,8 +7864,26 @@ export async function auditReflow400(page, opts = {}) {
     snap = await page.evaluate(() => {
       const vw = window.innerWidth || 320;
       const docOverflowPx = Math.max(0, document.documentElement.scrollWidth - vw);
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        const seen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(selector)) {
+            if (!seen.has(node)) {
+              seen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        walk(root);
+        return out;
+      };
       const controls = [];
-      for (const el of document.querySelectorAll("button, a[href], input:not([type=hidden]), select, textarea, [role=button]")) {
+      for (const el of queryAllDeep("button, a[href], input:not([type=hidden]), select, textarea, [role=button]")) {
         if (controls.length >= 40) break;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
@@ -13342,6 +13506,8 @@ async function runSelfTest() {
     RUNTIME_MODULE_URL: import.meta.url,
     auditDisabledHoverViaCdp,
     auditReflow400,
+    auditTextSpacingTorture,
+    auditZoom200Resilience,
     buildInspectReport,
     buildInteractiveInspectOverlaySource,
     buildProbeCoverage,
@@ -13352,6 +13518,7 @@ async function runSelfTest() {
     formatInspectTextLine,
     formatRuntimeTextLines,
     installNavPolicy,
+    launchChromium,
     writeValidatedBinaryFile,
     clusterSignatures,
     collectAncestorDirs,
@@ -14038,6 +14205,7 @@ async function main() {
       let cdpInitialDomTheme = null;
       let cdpInitialScroll = null;
       let cdpInjectedAxe = false;
+      let cdpAxeStateSaved = false;
       try {
         page.on("pageerror", onPageError);
         page.on("console", onConsole);
@@ -14652,6 +14820,23 @@ async function main() {
           if (axePath) {
             try {
               if (needsAxeInject) {
+                if (isCdpAttached && !cdpAxeStateSaved) {
+                  cdpAxeStateSaved = await page
+                    .evaluate(() => {
+                      const sym = Symbol.for("__dsafPrevAxe");
+                      if (!Object.getOwnPropertyDescriptor(window, sym)) {
+                        const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                        Object.defineProperty(window, sym, {
+                          value: { existed: Boolean(desc), descriptor: desc || null },
+                          configurable: true,
+                          enumerable: false,
+                          writable: true,
+                        });
+                      }
+                      return true;
+                    })
+                    .catch(() => false);
+                }
                 const tagHandle = await page.addScriptTag({ path: axePath });
                 needsAxeInject = false;
                 if (isCdpAttached) {
@@ -15273,14 +15458,31 @@ async function main() {
               .catch(() => {});
           }
           await restoreConsentOverlays(page).catch(() => {});
-          if (cdpInjectedAxe) {
+          if (cdpInjectedAxe || cdpAxeStateSaved) {
             await page
               .evaluate(() => {
                 for (const el of document.querySelectorAll('script[data-dsaf-injected-axe="1"]')) el.remove();
+                const sym = Symbol.for("__dsafPrevAxe");
+                const prev = Object.getOwnPropertyDescriptor(window, sym)?.value;
                 try {
-                  delete window.axe;
-                } catch {
-                  window.axe = undefined;
+                  delete window[sym];
+                } catch {}
+                if (prev && prev.existed && prev.descriptor) {
+                  try {
+                    Object.defineProperty(window, "axe", prev.descriptor);
+                  } catch {
+                    if ("value" in prev.descriptor) {
+                      try {
+                        window.axe = prev.descriptor.value;
+                      } catch {}
+                    }
+                  }
+                } else {
+                  try {
+                    delete window.axe;
+                  } catch {
+                    window.axe = undefined;
+                  }
                 }
               })
               .catch(() => {});

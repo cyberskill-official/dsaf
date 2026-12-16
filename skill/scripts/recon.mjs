@@ -292,8 +292,6 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
     }
     if (isExcludedReconRelPath(rel, false)) continue;
     if (!ensureReal() || !isWithinRoot(real)) continue;
-    const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
-    if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) continue;
     let isFile = false;
     try {
       isFile = statSync(full).isFile();
@@ -315,6 +313,10 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
           isSym = false;
         }
       }
+    }
+    const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
+    if ((isSym || normCmp(rel) !== normCmp(realRel)) && isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) {
+      continue;
     }
     if (isSym) {
       symFiles.push({ full, realKey });

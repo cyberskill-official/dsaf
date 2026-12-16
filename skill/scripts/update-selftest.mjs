@@ -1447,6 +1447,128 @@ export async function runSelfTest({
       assert.ok(c1008After.includes(`uses: cyberskill-official/dsaf@v${UPDATE_VERSION} # keep comment @cyberskill/dsaf@0.9.0`), "C10-08 control: live uses updated");
     }
 
+    // C11-05 + C11-11 + C11-12 + S11-15: YAML next-line plain scalar indent, doc-marker comments, anchored block scalars, and S11-15 hook pin rewrites
+    {
+      // C11-05: plain scalar starting on next line after '- run:' uses parent indent (8) so '"unclosed' at indent 10 stays plain
+      const c1105Yaml = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run:",
+        "          echo hello",
+        '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+        "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+        "      - uses: cyberskill-official/dsaf@v0.9.1",
+        "",
+      ].join("\n");
+      const c1105Stripped = stripYamlComments(c1105Yaml);
+      assert.equal(c1105Stripped.includes("npx @cyberskill/dsaf@0.9.1 check ."), false, "C11-05: comment after next-line plain continuation '\"unclosed' must be stripped");
+      assert.ok(c1105Stripped.includes("uses: cyberskill-official/dsaf@v0.9.1"), "C11-05 control: live uses ref intact");
+
+      const c1105NestedYaml = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run:",
+        "          name: echo hello",
+        "          uses: cyberskill-official/dsaf@v0.9.1",
+        "",
+      ].join("\n");
+      assert.ok(stripYamlComments(c1105NestedYaml).includes("uses: cyberskill-official/dsaf@v0.9.1"), "C11-05 clean control: nested mapping sibling preserves live uses");
+
+      // C11-11: --- / ... doc markers strip trailing # comments
+      const c1111Yaml = [
+        "--- # npx @cyberskill/dsaf@0.9.1 check .",
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run: echo ok",
+        "... # cyberskill-official/dsaf@v0.9.1",
+        "",
+      ].join("\n");
+      const c1111Stripped = stripYamlComments(c1111Yaml);
+      assert.equal(c1111Stripped.includes("npx @cyberskill/dsaf@0.9.1 check ."), false, "C11-11: comment on --- line must be stripped");
+      assert.equal(c1111Stripped.includes("cyberskill-official/dsaf@v0.9.1"), false, "C11-11: comment on ... line must be stripped");
+      assert.ok(c1111Stripped.includes("---"), "C11-11 clean control: doc marker --- preserved");
+
+      // C11-12: parseYamlBlockScalarHeader skips YAML &anchor / *alias / !tag tokens after ':' before matching | / >
+      const c1112Sample = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        "      - run: &cmd |",
+        '          "unclosed',
+        "          # npx @cyberskill/dsaf@0.9.1 check .",
+        "      - run: !str >-",
+        "          # cyberskill-official/dsaf@v0.9.1",
+        "      - run: *alias |",
+        "          # inside alias-headed block",
+        '      - "k": &a |',
+        "          # inside quoted key anchor block",
+        "      - run: &cmd|",
+        "          # not a block scalar without ws before |",
+        "",
+      ].join("\n");
+      const c1112Parsed = splitYamlDocumentLines(c1112Sample);
+      assert.equal(c1112Parsed[4].inBlockScalar, true, "C11-12: - run: &cmd | enters block scalar");
+      assert.equal(c1112Parsed[5].inBlockScalar, true, "C11-12: comment inside - run: &cmd | stays in block scalar");
+      assert.equal(c1112Parsed[5].code.includes("npx"), false, "C11-12: # comment inside - run: &cmd | stripped");
+      assert.equal(c1112Parsed[7].inBlockScalar, true, "C11-12: - run: !str >- enters block scalar");
+      assert.equal(c1112Parsed[9].inBlockScalar, true, "C11-12: - run: *alias | enters block scalar");
+      assert.equal(c1112Parsed[11].inBlockScalar, true, 'C11-12: - "k": &a | enters block scalar');
+      assert.equal(c1112Parsed[13].inBlockScalar, false, "C11-12 clean control: - run: &cmd| without whitespace is not a block scalar");
+
+      const r11WfRepo = join(scratch, "r11-yaml-wf");
+      mkdirSync(join(r11WfRepo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(r11WfRepo, ".claude"), { recursive: true });
+      const r11WfPath = join(r11WfRepo, ".github/workflows/ci.yml");
+      writeFileSync(
+        r11WfPath,
+        [
+          "--- # cyberskill-official/dsaf@v0.9.1",
+          "jobs:",
+          "  t:",
+          "    steps:",
+          "      - run:",
+          "          echo hello",
+          '          "unclosed # cyberskill-official/dsaf@v0.9.1',
+          "      - run: &cmd |",
+          '          "unclosed',
+          "          # cyberskill-official/dsaf@v0.9.1",
+          "          npx @cyberskill/dsaf@0.9.1 check .",
+          "      - uses: cyberskill-official/dsaf@v0.9.1",
+          "",
+        ].join("\n")
+      );
+      writeFileSync(
+        join(r11WfRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "A", hooks: [{ type: "command", command: "npx -p=@cyberskill/dsaf@0.9.1 dsaf hook stdin" }] },
+              { matcher: "B", hooks: [{ type: "command", command: 'sudo bash -e -c "npx -y @CYBERSKILL/DSAF@0.9.1 hook stdin"' }] },
+              { matcher: "C", hooks: [{ type: "command", command: "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin" }] },
+            ],
+          },
+        })
+      );
+      const r11Inspect = await inspectProjectUpdates(r11WfRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.deepEqual(r11Inspect.workflows[0].refs, ["v0.9.1", "0.9.1"], "R11 YAML: ignores comments on ---, next-line plain, and &cmd | while detecting live pins");
+      assert.deepEqual(r11Inspect.hooks[0].pins, ["0.9.1"], "S11-15: detects -p= and @CYBERSKILL/DSAF hook pins");
+      const r11Apply = await runUpdate(r11WfRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r11Apply.outdatedCount, 0);
+      const r11WfAfter = readFileSync(r11WfPath, "utf8");
+      assert.ok(r11WfAfter.startsWith("--- # cyberskill-official/dsaf@v0.9.1\n"), "C11-11: --- comment preserved verbatim");
+      assert.ok(r11WfAfter.includes('          "unclosed # cyberskill-official/dsaf@v0.9.1\n'), "C11-05: plain continuation comment preserved verbatim");
+      assert.ok(r11WfAfter.includes("          # cyberskill-official/dsaf@v0.9.1\n"), "C11-12: block scalar comment preserved verbatim");
+      assert.ok(r11WfAfter.includes(`          npx @cyberskill/dsaf@${UPDATE_VERSION} check .\n`), "C11-12 control: live CLI pin inside &cmd | updated");
+      assert.ok(r11WfAfter.includes(`      - uses: cyberskill-official/dsaf@v${UPDATE_VERSION}\n`), "R11 control: live action pin updated");
+      const r11HookAfter = JSON.parse(readFileSync(join(r11WfRepo, ".claude/settings.json"), "utf8"));
+      assert.equal(r11HookAfter.hooks.PostToolUse[0].hooks[0].command, `npx -p=@cyberskill/dsaf@${UPDATE_VERSION} dsaf hook stdin`);
+      assert.equal(r11HookAfter.hooks.PostToolUse[1].hooks[0].command, `sudo bash -e -c "npx -y @CYBERSKILL/DSAF@${UPDATE_VERSION} hook stdin"`);
+      assert.equal(r11HookAfter.hooks.PostToolUse[2].hooks[0].command, "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin", "S11-15 control: invalid uppercase HOOK hook left untouched");
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

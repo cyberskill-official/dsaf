@@ -1510,24 +1510,8 @@ export function isDtcgDimensionObject(val) {
   );
 }
 
-const DTCG_UNPREFIXED_META_KEYS = new Set([
-  "$type",
-  "type",
-  "$description",
-  "description",
-  "desc",
-  "notes",
-  "comment",
-  "usage",
-  "label",
-  "name",
-  "role",
-  "deprecated",
-  "$deprecated",
-  "$extensions",
-  "extensions",
-  "aliases",
-]);
+// Keys that describe a token rather than hold its value (`primary: { value: "#...", title: "..." }`).
+const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|alias(?:es)?)$/i;
 
 function isUnprefixedDtcgLeafCandidate(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj) || hasOwn(obj, "$value") || !hasOwn(obj, "value")) {
@@ -1535,7 +1519,7 @@ function isUnprefixedDtcgLeafCandidate(obj) {
   }
   if (isDtcgDimensionObject(obj)) return true;
   for (const k of Object.keys(obj)) {
-    if (k !== "value" && !DTCG_UNPREFIXED_META_KEYS.has(k)) return false;
+    if (k !== "value" && !COLOR_META_KEY_RE.test(k)) return false;
   }
   return true;
 }
@@ -1925,8 +1909,6 @@ function designMdColorProblem(val) {
 
 // Color-typed component properties: the contrast pair props plus border colors.
 const COMPONENT_COLOR_PROPS = new Set([...COMPONENT_FG_PROPS, ...COMPONENT_BG_PROPS, "borderColor", "border-color"]);
-// Keys that describe a color token rather than hold its value (`primary: { value: "#...", description: "..." }`).
-const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
 // `background` / `bg` are shorthands: an image, a gradient or several layers are valid CSS but not a single color.
 const BG_SHORTHAND_PROPS = new Set(["background", "bg"]);
 const NON_COLOR_BG_RE = /\b(?:url|image|image-set|cross-fade|element|(?:repeating-)?(?:linear|radial|conic)-gradient)\s*\(/i;

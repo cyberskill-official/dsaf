@@ -2744,11 +2744,216 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         const c1011NegDir = join(scratch, "c1011-block-colon-sq-neg");
         mkdirSync(join(c1011NegDir, ".github/workflows"), { recursive: true });
         writeFileSync(join(c1011NegDir, ".github/workflows/ci.yml"), "jobs:\n  t:\n    steps:\n      - 'run':'@cyberskill/dsaf\\tcheck .'\n");
-        assert.equal(
-          runDoctor(c1011NegDir, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
-          "WARN",
-          "C10-11 control: single-quoted value after ':' does not unescape \\t and must WARN"
-        );
+          assert.equal(
+            runDoctor(c1011NegDir, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+            "WARN",
+            "C10-11 control: single-quoted value after ':' does not unescape \\t and must WARN"
+          );
+        }
+
+      // R11-10 + C11-04 + C11-05 + C11-11 + C11-12: exact lowercase hook, full-token path prefix validation, next-line plain scalar indent, doc-marker comments, and anchored block scalars
+      {
+        // R11-10: require exact lowercase 'hook'; support -p/--package, case-insensitive @CYBERSKILL/DSAF, transparent runners & shell options
+        for (const [label, hookCmd] of [
+          ["uppercase-HOOK", JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1 HOOK stdin" })],
+          ["npx-p-uppercase-HOOK", JSON.stringify({ command: "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin" })],
+          ["npx-p-evil-pkg", JSON.stringify({ command: "npx -p @evil/dsaf@0.9.1 dsaf hook stdin" })],
+        ]) {
+          const dR11 = join(scratch, `r1110-neg-${label}`);
+          mkdirSync(join(dR11, ".claude"), { recursive: true });
+          writeFileSync(join(dR11, ".claude/settings.json"), hookCmd);
+          assert.equal(
+            runDoctor(dR11, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status,
+            "WARN",
+            `R11-10 (${label}): edit_time_hook must WARN`
+          );
+        }
+        for (const [label, hookCmd] of [
+          ["case-insensitive-pkg", JSON.stringify({ command: "npx -y @CYBERSKILL/DSAF@0.9.1 hook stdin" })],
+          ["npx-p-dsaf-hook", JSON.stringify({ command: "npx -p @cyberskill/dsaf@0.9.1 dsaf hook stdin" })],
+          ["npx-pkg-eq-dsaf-hook", JSON.stringify({ command: "npx --package=@cyberskill/dsaf@0.9.1 dsaf hook stdin" })],
+          ["sudo-bash-e-c-p-eq", JSON.stringify({ command: 'sudo bash -e -c "npx -p=@cyberskill/dsaf@0.9.1 dsaf hook stdin"' })],
+          ["env-iv-S", JSON.stringify({ command: 'env -iv -S "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' })],
+          ["cmd-d-c", JSON.stringify({ command: 'cmd /d /c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' })],
+        ]) {
+          const dR11Pos = join(scratch, `r1110-pos-${label}`);
+          mkdirSync(join(dR11Pos, ".claude"), { recursive: true });
+          writeFileSync(join(dR11Pos, ".claude/settings.json"), hookCmd);
+          assert.equal(
+            runDoctor(dR11Pos, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status,
+            "OK",
+            `R11-10 control (${label}): edit_time_hook must be OK`
+          );
+        }
+
+        // C11-04: evil(1)/, evil[1]/, evil{1}/, evil=/, evil,1/, evil dir/ MUST WARN in both edit_time_hook and ci_regression_gate
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "quoted-parens",
+            JSON.stringify({ command: 'node "./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-brackets",
+            JSON.stringify({ command: 'node "./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-braces",
+            JSON.stringify({ command: 'node "./evil{1}/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil{1}/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-equals",
+            JSON.stringify({ command: 'node "./evil=/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil=/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "quoted-comma",
+            JSON.stringify({ command: 'node "./evil,1/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil,1/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "unquoted-brackets",
+            JSON.stringify({ command: "node ./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./evil[1]/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "quoted-space",
+            JSON.stringify({ command: 'node "./evil dir/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./evil dir/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "dq-nested-sh-c-parens",
+            JSON.stringify({ command: 'sh -c "node \\"./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs\\" hook stdin"' }),
+            'jobs:\n  t:\n    steps:\n      - run: "sh -c \\"node \\\\\\"./evil(1)/@cyberskill/dsaf/bin/dsaf.mjs\\\\\\" check .\\""\n',
+          ],
+        ]) {
+          const dC1104 = join(scratch, `c1104-neg-${label}`);
+          mkdirSync(join(dC1104, ".claude"), { recursive: true });
+          mkdirSync(join(dC1104, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dC1104, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dC1104, ".github/workflows/ci.yml"), ciYml);
+          const res = runDoctor(dC1104, { offline: true });
+          assert.equal(res.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C11-04 (${label}): edit_time_hook must WARN`);
+          assert.equal(res.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C11-04 (${label}): ci_regression_gate must WARN`);
+        }
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "quoted-nm-ok",
+            JSON.stringify({ command: 'node "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" hook stdin' }),
+            'jobs:\n  t:\n    steps:\n      - run: node "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n',
+          ],
+          [
+            "nested-sh-c-ok",
+            JSON.stringify({ command: 'sh -c "node \\"./node_modules/@cyberskill/dsaf/bin/dsaf.mjs\\" hook stdin"' }),
+            'jobs:\n  t:\n    steps:\n      - run: "sh -c \\"node \\\\\\"./node_modules/@cyberskill/dsaf/bin/dsaf.mjs\\\\\\" check .\\""\n',
+          ],
+          [
+            "subshell-paren-ok",
+            JSON.stringify({ command: "(./bin/dsaf.mjs hook stdin)" }),
+            "jobs:\n  t:\n    steps:\n      - run: (./bin/dsaf.mjs check .)\n",
+          ],
+        ]) {
+          const dC1104Pos = join(scratch, `c1104-pos-${label}`);
+          mkdirSync(join(dC1104Pos, ".claude"), { recursive: true });
+          mkdirSync(join(dC1104Pos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dC1104Pos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dC1104Pos, ".github/workflows/ci.yml"), ciYml);
+          const res = runDoctor(dC1104Pos, { offline: true });
+          assert.equal(res.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C11-04 control (${label}): edit_time_hook must be OK`);
+          assert.equal(res.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C11-04 control (${label}): ci_regression_gate must be OK`);
+        }
+
+        // C11-05 + C11-11 + C11-12: YAML next-line plain scalar indent, --- # comment stripping, and - run: &cmd |
+        for (const [label, ciYml, expectedStatus] of [
+          [
+            "c1105-nextline-plain-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run:",
+              "          echo hello",
+              '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+              "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "c1105-nextline-plain-live-ctrl",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run:",
+              "          echo hello",
+              '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+              "      - run: npx @cyberskill/dsaf check .",
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+          [
+            "c1105-nested-mapping-sibling-ctrl",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run:",
+              "          name: echo hello",
+              '          script: "npx @cyberskill/dsaf@0.9.1 check ."',
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+          [
+            "c1111-doc-marker-comment",
+            "--- # npx @cyberskill/dsaf@0.9.1 check .\njobs:\n  t:\n    steps:\n      - run: echo ok\n",
+            "WARN",
+          ],
+          [
+            "c1111-doc-marker-live-ctrl",
+            "--- # ignored\njobs:\n  t:\n    steps:\n      - run: npx @cyberskill/dsaf@0.9.1 check .\n",
+            "OK",
+          ],
+          [
+            "c1112-anchor-block-scalar-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: &cmd |",
+              '          "unclosed',
+              "          # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "c1112-anchor-block-scalar-live-ctrl",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: &cmd |",
+              '          echo "hi"',
+              "          npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+        ]) {
+          const dYaml = join(scratch, `r11-${label}`);
+          mkdirSync(join(dYaml, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dYaml, ".github/workflows/ci.yml"), ciYml);
+          assert.equal(
+            runDoctor(dYaml, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+            expectedStatus,
+            `${label}: expected ${expectedStatus}`
+          );
+        }
       }
     }
 

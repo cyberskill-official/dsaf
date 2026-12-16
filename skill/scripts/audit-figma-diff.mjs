@@ -14,7 +14,7 @@ import { assertWritableOutputFile, computeJsOuterStringSpans, errorExitCode, fin
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
+import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, findBalancedCssParenEndSkippingComments, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, stripCssComments, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
@@ -436,38 +436,7 @@ function isShadowTokenObj(v) {
 }
 
 function splitShadowTokens(layer) {
-  const parts = [];
-  let cur = "";
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < layer.length; i++) {
-    const ch = layer[i];
-    if (quote) {
-      cur += ch;
-      if (ch === "\\" && i + 1 < layer.length) cur += layer[++i];
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-    } else if (ch === "(") {
-      depth++;
-      cur += ch;
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-      cur += ch;
-    } else if (/\s/.test(ch) && depth === 0) {
-      if (cur) {
-        parts.push(cur);
-        cur = "";
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur) parts.push(cur);
-  return parts;
+  return splitCssTopLevelSpaces(layer);
 }
 
 function isRecognizedShadowColorToken(tok) {
@@ -483,7 +452,7 @@ function isRecognizedShadowColorToken(tok) {
 }
 
 function looksLikeShadow(str) {
-  const layers = splitTopLevelCommas(String(str || "")).map((l) => l.trim()).filter(Boolean);
+  const layers = splitCssTopLevel(String(str || "")).map((l) => l.trim()).filter(Boolean);
   if (layers.length === 0) return false;
   for (const layer of layers) {
     const parts = splitShadowTokens(layer);
@@ -537,7 +506,7 @@ function normalizeShadowLayer(layer, mode = null) {
 }
 
 function normalizeShadowString(s, mode = null) {
-  return splitTopLevelCommas(String(s || ""))
+  return splitCssTopLevel(String(s || ""))
     .map((layer) => normalizeShadowLayer(layer, mode))
     .filter(Boolean)
     .join(", ");
@@ -548,18 +517,9 @@ function parseOuterCssFunction(str) {
   const m = /^([a-z-]+)\s*\(/i.exec(s);
   if (!m) return null;
   const openIdx = s.indexOf("(");
-  let depth = 0;
-  for (let i = openIdx; i < s.length; i++) {
-    if (s[i] === "(") depth++;
-    else if (s[i] === ")") {
-      depth--;
-      if (depth === 0) {
-        if (i !== s.length - 1) return null;
-        return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, i).trim() };
-      }
-    }
-  }
-  return null;
+  const closeIdx = findBalancedCssParenEndSkippingComments(s, openIdx);
+  if (closeIdx !== s.length - 1) return null;
+  return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, closeIdx).trim() };
 }
 
 function isFigmaRgbaColorObj(obj) {
@@ -760,7 +720,8 @@ function normalizeValue(val, mode = null, recDepth = 0) {
     }
     return JSON.stringify(sorted);
   }
-  let s = normalizeCssNumberString(String(val));
+  const rawValStr = String(val);
+  let s = normalizeCssNumberString(rawValStr.includes("/*") ? stripCssComments(rawValStr) : rawValStr);
   if ((mode === "light" || mode === "dark") && /\blight-dark\s*\(/i.test(s)) {
     s = normalizeCssNumberString(resolveEmbeddedLightDark(s, mode, recDepth + 1));
   }
@@ -772,7 +733,7 @@ function normalizeValue(val, mode = null, recDepth = 0) {
   }
   const outerFn = /^light-dark\s*\(/i.test(s) ? parseOuterCssFunction(s) : null;
   if (outerFn?.fn === "light-dark") {
-    const args = splitTopLevelCommas(outerFn.body);
+    const args = splitCssTopLevel(outerFn.body);
     if (args.length === 2) {
       if (mode === "light" || mode === "dark") {
         return normalizeValue(mode === "dark" ? args[1] : args[0], mode, recDepth + 1);
@@ -845,6 +806,23 @@ function resolveEmbeddedLightDark(inputStr, mode, recDepth = 0) {
         i++;
         continue;
       }
+      if (ch === "\\" && i + 1 < cur.length) {
+        const adv = i + 2 < cur.length && cur[i + 1] === "\r" && cur[i + 2] === "\n" ? 3 : 2;
+        out += cur.slice(i, i + adv);
+        i += adv;
+        continue;
+      }
+      if (ch === "/" && cur[i + 1] === "*") {
+        const ce = cur.indexOf("*/", i + 2);
+        if (ce === -1) {
+          out += cur.slice(i);
+          i = cur.length;
+          break;
+        }
+        out += cur.slice(i, ce + 2);
+        i = ce + 2;
+        continue;
+      }
       if (ch === "'" || ch === '"') {
         q = ch;
         out += ch;
@@ -853,31 +831,16 @@ function resolveEmbeddedLightDark(inputStr, mode, recDepth = 0) {
       }
       if ((i === 0 || !/[a-zA-Z0-9_-]/.test(cur[i - 1])) && /^light-dark\s*\(/i.test(cur.slice(i))) {
         const openIdx = cur.indexOf("(", i);
-        let depth = 0;
-        let iq = null;
-        let endIdx = -1;
-        for (let k = openIdx; k < cur.length; k++) {
-          const kc = cur[k];
-          if (iq) {
-            if (kc === "\\" && k + 1 < cur.length) { k++; continue; }
-            if (kc === iq) iq = null;
-            continue;
-          }
-          if (kc === "'" || kc === '"') { iq = kc; continue; }
-          if (kc === "(") depth++;
-          else if (kc === ")") {
-            depth--;
-            if (depth === 0) { endIdx = k; break; }
-          }
-        }
+        const endIdx = findBalancedCssParenEndSkippingComments(cur, openIdx);
         if (endIdx !== -1) {
           const body = cur.slice(openIdx + 1, endIdx);
-          const args = splitTopLevelCommas(body);
+          const args = splitCssTopLevel(body);
           if (args.length === 2) {
             const rawBranch = mode === "dark" ? args[1] : args[0];
             const innerResolved = resolveEmbeddedLightDark(rawBranch.trim(), mode, recDepth + 1);
-            const hasUnresolvedRef = /\{[^}]+\}|\bvar\s*\(/i.test(innerResolved);
-            const normBranch = hasUnresolvedRef ? innerResolved : (normalizeValue(innerResolved, mode, recDepth + 1) ?? innerResolved);
+            const cleanInner = innerResolved.includes("/*") ? stripCssComments(innerResolved).trim() : innerResolved;
+            const hasUnresolvedRef = /\{[^}]+\}|\bvar\s*\(/i.test(cleanInner);
+            const normBranch = hasUnresolvedRef ? cleanInner : (normalizeValue(cleanInner, mode, recDepth + 1) ?? cleanInner);
             out += String(normBranch);
             changed = true;
             i = endIdx + 1;
@@ -917,6 +880,23 @@ function normalizeEmbeddedCssColors(str, mode, recDepth = 0) {
       i++;
       continue;
     }
+    if (ch === "\\" && i + 1 < s.length) {
+      const adv = i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 3 : 2;
+      out += s.slice(i, i + adv);
+      i += adv;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      if (ce === -1) {
+        out += s.slice(i);
+        i = s.length;
+        break;
+      }
+      out += s.slice(i, ce + 2);
+      i = ce + 2;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       q = ch;
       out += ch;
@@ -936,23 +916,7 @@ function normalizeEmbeddedCssColors(str, mode, recDepth = 0) {
       const fm = /^(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|light-dark|color)\s*\(/i.exec(s.slice(i));
       if (fm) {
         const openIdx = i + fm[0].length - 1;
-        let depth = 0;
-        let iq = null;
-        let endIdx = -1;
-        for (let k = openIdx; k < s.length; k++) {
-          const kc = s[k];
-          if (iq) {
-            if (kc === "\\" && k + 1 < s.length) { k++; continue; }
-            if (kc === iq) iq = null;
-            continue;
-          }
-          if (kc === "'" || kc === '"') { iq = kc; continue; }
-          if (kc === "(") depth++;
-          else if (kc === ")") {
-            depth--;
-            if (depth === 0) { endIdx = k; break; }
-          }
-        }
+        const endIdx = findBalancedCssParenEndSkippingComments(s, openIdx);
         if (endIdx === -1) {
           out += s.slice(i);
           i = s.length;
@@ -1092,8 +1056,8 @@ function rgbaColorsClose(strA, strB) {
 }
 
 function shadowsClose(shadowA, shadowB, mode = null) {
-  const layersA = splitTopLevelCommas(shadowA);
-  const layersB = splitTopLevelCommas(shadowB);
+  const layersA = splitCssTopLevel(shadowA).filter(Boolean);
+  const layersB = splitCssTopLevel(shadowB).filter(Boolean);
   if (layersA.length !== layersB.length) return false;
   for (let i = 0; i < layersA.length; i++) {
     const tA = splitShadowTokens(layersA[i]);
@@ -1190,7 +1154,7 @@ function parseCubicBezierVals(tfStr) {
 }
 
 function parseTransitionShorthand(str) {
-  if (typeof str !== "string" || !str.trim() || splitTopLevelCommas(str).length !== 1) return null;
+  if (typeof str !== "string" || !str.trim() || splitCssTopLevel(str).length !== 1) return null;
   const parts = splitShadowTokens(str.trim()).filter(Boolean);
   if (parts.length < 1 || parts.length > 4) return null;
   let durationMs = null;
@@ -1542,6 +1506,23 @@ function mapEmbeddedLightDark(inputStr, onBranch, recDepth = 0) {
       i++;
       continue;
     }
+    if (ch === "\\" && i + 1 < cur.length) {
+      const adv = i + 2 < cur.length && cur[i + 1] === "\r" && cur[i + 2] === "\n" ? 3 : 2;
+      out += cur.slice(i, i + adv);
+      i += adv;
+      continue;
+    }
+    if (ch === "/" && cur[i + 1] === "*") {
+      const ce = cur.indexOf("*/", i + 2);
+      if (ce === -1) {
+        out += cur.slice(i);
+        i = cur.length;
+        break;
+      }
+      out += cur.slice(i, ce + 2);
+      i = ce + 2;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       q = ch;
       out += ch;
@@ -1550,29 +1531,15 @@ function mapEmbeddedLightDark(inputStr, onBranch, recDepth = 0) {
     }
     if ((i === 0 || !/[a-zA-Z0-9_-]/.test(cur[i - 1])) && /^light-dark\s*\(/i.test(cur.slice(i))) {
       const openIdx = cur.indexOf("(", i);
-      let depth = 0;
-      let iq = null;
-      let endIdx = -1;
-      for (let k = openIdx; k < cur.length; k++) {
-        const kc = cur[k];
-        if (iq) {
-          if (kc === "\\" && k + 1 < cur.length) { k++; continue; }
-          if (kc === iq) iq = null;
-          continue;
-        }
-        if (kc === "'" || kc === '"') { iq = kc; continue; }
-        if (kc === "(") depth++;
-        else if (kc === ")") {
-          depth--;
-          if (depth === 0) { endIdx = k; break; }
-        }
-      }
+      const endIdx = findBalancedCssParenEndSkippingComments(cur, openIdx);
       if (endIdx !== -1) {
         const body = cur.slice(openIdx + 1, endIdx);
-        const args = splitTopLevelCommas(body);
+        const args = splitCssTopLevel(body);
         if (args.length === 2) {
-          const lRes = onBranch(args[0].trim(), "light");
-          const dRes = onBranch(args[1].trim(), "dark");
+          const b0 = args[0].includes("/*") ? stripCssComments(args[0]).trim() : args[0].trim();
+          const b1 = args[1].includes("/*") ? stripCssComments(args[1]).trim() : args[1].trim();
+          const lRes = onBranch(b0, "light");
+          const dRes = onBranch(b1, "dark");
           out += `light-dark(${lRes}, ${dRes})`;
           i = endIdx + 1;
           continue;
@@ -3591,6 +3558,221 @@ function selectorFallbackAllBranchesMatch(rb, pred) {
   return lastVal;
 }
 
+function baseTargetKind(token) {
+  const t = String(token || "").trim().toLowerCase();
+  if (t === ":root" || t === "html") return "root";
+  if (t === "body") return "body";
+  if (t === ":host") return "host";
+  return null;
+}
+
+function extractUnconditionalBranchTargetKinds(branch) {
+  const s = String(branch || "").trim();
+  if (!s) return new Set();
+  let i = 0;
+  let possible = null;
+  const restrict = (kindSet) => {
+    if (!kindSet || kindSet.size === 0) {
+      possible = new Set();
+      return false;
+    }
+    if (possible === null) {
+      possible = new Set(kindSet);
+    } else {
+      for (const k of [...possible]) {
+        if (!kindSet.has(k)) possible.delete(k);
+      }
+    }
+    return possible.size > 0;
+  };
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch) || ch === ">" || ch === "+" || ch === "~") return new Set();
+    if (ch === "*") {
+      if (s[i + 1] === "|") {
+        i += 2;
+        continue;
+      }
+      if (possible === null) possible = new Set(["root", "body", "host"]);
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      if (i > 0 && s[i - 1] !== "*") return new Set();
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      if (s[i + 1] === ":") return new Set();
+      const m = /^:(where|is)\(/i.exec(s.slice(i, i + 8));
+      if (m) {
+        const open = i + m[0].length - 1;
+        const end = findBalancedSelectorParenEnd(s, open);
+        if (end === -1) return new Set();
+        const innerKinds = extractNegatedTargetKinds(s.slice(open + 1, end - 1));
+        if (!restrict(innerKinds)) return new Set();
+        i = end;
+        continue;
+      }
+      const pm = /^:(root|host)(?![a-zA-Z0-9_-]|\()/i.exec(s.slice(i, i + 8));
+      if (pm) {
+        const kind = baseTargetKind(pm[0]);
+        if (!restrict(kind ? new Set([kind]) : null)) return new Set();
+        i += pm[0].length;
+        continue;
+      }
+      return new Set();
+    }
+    if (/[a-zA-Z]/.test(ch)) {
+      const tm = /^(html|body)(?![\\a-zA-Z0-9_-])/i.exec(s.slice(i, i + 8));
+      if (tm && (i === 0 || s[i - 1] === "|")) {
+        const kind = baseTargetKind(tm[1]);
+        if (!restrict(kind ? new Set([kind]) : null)) return new Set();
+        i += tm[1].length;
+        continue;
+      }
+      return new Set();
+    }
+    return new Set();
+  }
+  return possible || new Set();
+}
+
+function extractNegatedTargetKinds(inner) {
+  const kinds = new Set();
+  for (const branch of splitTopLevelCommas(String(inner || ""))) {
+    for (const k of extractUnconditionalBranchTargetKinds(branch)) {
+      kinds.add(k);
+    }
+  }
+  return kinds;
+}
+
+function hasSameTargetNegationContradiction(notInner, targets) {
+  if (!targets || targets.size === 0) return false;
+  const negated = extractNegatedTargetKinds(notInner);
+  for (const k of targets) {
+    if (negated.has(k)) return true;
+  }
+  return false;
+}
+
+function isImpossibleSelectorBranch(branch) {
+  const s = String(branch || "").trim();
+  if (!s || !/:not\(/i.test(s)) return false;
+  let i = 0;
+  let q = null;
+  let brack = 0;
+  let matchedTargets = new Set();
+  let negatedTargets = new Set();
+  let atCompoundStart = true;
+  const hasContradiction = () => {
+    for (const k of matchedTargets) {
+      if (negatedTargets.has(k)) return true;
+    }
+    return false;
+  };
+  while (i < s.length) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length);
+      else {
+        if (ch === q) q = null;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      atCompoundStart = false;
+      i += quotedEscLen(s, i, s.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      atCompoundStart = false;
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      atCompoundStart = false;
+      brack++;
+      i++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      i++;
+      continue;
+    }
+    if (brack > 0) {
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch) || ch === ">" || ch === "+" || ch === "~") {
+      if (hasContradiction()) return true;
+      matchedTargets = new Set();
+      negatedTargets = new Set();
+      atCompoundStart = true;
+      i++;
+      continue;
+    }
+    if (ch === "*" && s[i + 1] === "|") {
+      atCompoundStart = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "|" && (i === 0 || s[i - 1] === "*")) {
+      atCompoundStart = true;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      const end = findBalancedSelectorParenEnd(s, i);
+      atCompoundStart = false;
+      if (end === -1) break;
+      i = end;
+      continue;
+    }
+    if (ch === ":" && s[i + 1] !== ":") {
+      if (/^:not\(/i.test(s.slice(i, i + 5))) {
+        const open = i + 4;
+        const end = findBalancedSelectorParenEnd(s, open);
+        if (end === -1) break;
+        for (const k of extractNegatedTargetKinds(s.slice(open + 1, end - 1))) {
+          negatedTargets.add(k);
+        }
+        atCompoundStart = false;
+        i = end;
+        continue;
+      }
+      const rm = /^:(root|host)(?![a-zA-Z0-9_-])/i.exec(s.slice(i, i + 8));
+      if (rm) {
+        const kind = baseTargetKind(rm[0]);
+        if (kind) matchedTargets.add(kind);
+        atCompoundStart = false;
+        i += rm[0].length;
+        continue;
+      }
+      atCompoundStart = false;
+      i++;
+      continue;
+    }
+    if (atCompoundStart && (ch === "h" || ch === "H" || ch === "b" || ch === "B")) {
+      const tm = /^(?:html|body)(?![\\a-zA-Z0-9_-])/i.exec(s.slice(i, i + 6));
+      if (tm) {
+        const kind = baseTargetKind(tm[0]);
+        if (kind) matchedTargets.add(kind);
+        atCompoundStart = false;
+        i += tm[0].length;
+        continue;
+      }
+    }
+    atCompoundStart = false;
+    i++;
+  }
+  return hasContradiction();
+}
+
 function selectorMatchesAllBranches(hdr, pred, onLimitFallback = null) {
   const raw = String(hdr || "").trim();
   if (!raw) return false;
@@ -3604,17 +3786,18 @@ function selectorMatchesAllBranches(hdr, pred, onLimitFallback = null) {
       if (!(onLimitFallback && onLimitFallback(rb))) return false;
       continue;
     }
-    if (expanded.length === 0) continue;
+    const feasible = expanded.filter((b) => !isImpossibleSelectorBranch(b));
+    if (feasible.length === 0) continue;
     hasNonEmptyBranch = true;
-    if (!expanded.every(pred)) return false;
+    if (!feasible.every(pred)) return false;
   }
   return hasNonEmptyBranch;
 }
 
 function isNonEmptySelectorBranch(branch) {
-  if (!/:(?:where|is)\(/i.test(branch)) return true;
+  if (!/:(?:where|is|not)\(/i.test(branch)) return true;
   const exp = expandSelectorPseudoBranches(branch, 1024, 32);
-  return exp === null || exp.length > 0;
+  return exp === null || exp.some((b) => !isImpossibleSelectorBranch(b));
 }
 
 function isEmptySelectorHeader(hdr) {
@@ -3623,9 +3806,9 @@ function isEmptySelectorHeader(hdr) {
   const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
   if (rawBranches.length === 0) return false;
   for (const rb of rawBranches) {
-    if (!/:(?:where|is)\(/i.test(rb)) return false;
+    if (!/:(?:where|is|not)\(/i.test(rb)) return false;
     const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
-    if (expanded === null || expanded.length > 0) return false;
+    if (expanded === null || expanded.some((b) => !isImpossibleSelectorBranch(b))) return false;
   }
   return true;
 }
@@ -3725,7 +3908,7 @@ function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejec
     return end;
   }
   if (rejectGroupInner && rejectGroupInner(inner)) return -1;
-  const innerBranches = splitTopLevelCommas(inner).map((s) => s.trim()).filter(Boolean);
+  const innerBranches = splitTopLevelCommas(inner).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
   if (innerBranches.length === 0) return -1;
   const ok = innerBranches.every((ib) => {
     if (/^:not\(/i.test(ib) && findBalancedSelectorParenEnd(ib, 4) === ib.length) {
@@ -3750,33 +3933,42 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`
     : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`;
   const baseRe = new RegExp(`^(?:${rootBases})`, "i");
-  const evalSingleRootBranch = (branch, depth = 0, outerHasRoot = false) => {
-    if (depth > 32) return { ok: false, hasRoot: false };
+  const evalSingleRootBranch = (branch, depth = 0, outerHasRoot = false, outerTargets = null) => {
+    if (depth > 32) return { ok: false, hasRoot: false, targets: new Set() };
     const t = branch.trim();
-    if (!t) return { ok: false, hasRoot: false };
-    if (depth === 0 && isNonDefaultThemeSelectorHeader(t)) return { ok: false, hasRoot: false };
+    if (!t) return { ok: false, hasRoot: false, targets: new Set() };
+    if (depth === 0 && isNonDefaultThemeSelectorHeader(t)) return { ok: false, hasRoot: false, targets: new Set() };
     let p = 0;
     let hasRoot = outerHasRoot;
+    const targets = new Set(outerTargets || []);
     const deferredNotInners = [];
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
       const end = findBalancedSelectorParenEnd(t, open);
-      if (end === -1) return { ok: false, hasRoot: false };
-      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0) return { ok: false, hasRoot: false };
+      if (end === -1) return { ok: false, hasRoot: false, targets };
+      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+      if (inner.length === 0) return { ok: false, hasRoot: false, targets };
       let allInnerRoot = true;
+      let innerTargets = null;
       for (const b of inner) {
-        const res = evalSingleRootBranch(b, depth + 1, outerHasRoot);
-        if (!res.ok) return { ok: false, hasRoot: false };
+        const res = evalSingleRootBranch(b, depth + 1, outerHasRoot, outerTargets);
+        if (!res.ok) return { ok: false, hasRoot: false, targets };
         if (!res.hasRoot) allInnerRoot = false;
+        innerTargets =
+          innerTargets === null
+            ? new Set(res.targets)
+            : new Set([...innerTargets].filter((k) => res.targets.has(k)));
       }
       if (allInnerRoot) hasRoot = true;
+      if (innerTargets) for (const k of innerTargets) targets.add(k);
       p = end;
     } else {
       const baseM = baseRe.exec(t);
-      if (!baseM) return { ok: false, hasRoot: false };
+      if (!baseM) return { ok: false, hasRoot: false, targets };
       if (/^(?::root|:host|html|body)$/i.test(baseM[0])) hasRoot = true;
+      const bKind = baseTargetKind(baseM[0]);
+      if (bKind) targets.add(bKind);
       p = baseM[0].length;
     }
     while (p < t.length) {
@@ -3794,6 +3986,8 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       const rootPseudoM = /^:(?:root|host)(?![a-zA-Z0-9_-])/i.exec(rest);
       if (rootPseudoM) {
         hasRoot = true;
+        const rKind = baseTargetKind(rootPseudoM[0]);
+        if (rKind) targets.add(rKind);
         p += rootPseudoM[0].length;
         continue;
       }
@@ -3803,34 +3997,49 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
         let groupAllHaveRoot = true;
+        let groupTargets = null;
         const nextP = isValidRootTrailingPseudo(
           t,
           p,
           rest,
           (inner) => NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner)),
           (ib) => {
-            const res = evalSingleRootBranch(ib, depth + 1, hasRoot);
+            const res = evalSingleRootBranch(ib, depth + 1, hasRoot, targets);
             if (!res.ok) return false;
             if (!res.hasRoot) groupAllHaveRoot = false;
+            groupTargets =
+              groupTargets === null
+                ? new Set(res.targets)
+                : new Set([...groupTargets].filter((k) => res.targets.has(k)));
             return true;
           },
           (inner) => containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner),
           (notInner) => {
             groupAllHaveRoot = false;
             deferredNotInners.push(notInner);
+            groupTargets =
+              groupTargets === null
+                ? new Set(targets)
+                : new Set([...groupTargets].filter((k) => targets.has(k)));
           }
         );
-        if (nextP === -1) return { ok: false, hasRoot: false };
-        if (/^:(?:where|is)\(/i.test(rest) && groupAllHaveRoot) hasRoot = true;
+        if (nextP === -1) return { ok: false, hasRoot: false, targets };
+        if (/^:(?:where|is)\(/i.test(rest)) {
+          if (groupAllHaveRoot) hasRoot = true;
+          if (groupTargets) for (const k of groupTargets) targets.add(k);
+        }
         p = nextP;
         continue;
       }
-      return { ok: false, hasRoot: false };
+      return { ok: false, hasRoot: false, targets };
     }
     if (!hasRoot && deferredNotInners.some(negatesRootElement)) {
-      return { ok: false, hasRoot: false };
+      return { ok: false, hasRoot: false, targets };
     }
-    return { ok: true, hasRoot };
+    if (targets.size > 0 && deferredNotInners.some((ni) => hasSameTargetNegationContradiction(ni, targets))) {
+      return { ok: false, hasRoot: false, targets };
+    }
+    return { ok: true, hasRoot, targets };
   };
   const isSingleRootBranch = (branch) => evalSingleRootBranch(branch, 0, false).ok;
   const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
@@ -3850,35 +4059,44 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${darkBaseTokens})`
     : `:root|:host|html|body|(?:${darkBaseTokens})`;
   const baseRe = new RegExp(`^(?:${rootDarkBases})`, "i");
-  const evalSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false, outerHasRoot = false) => {
-    if (depth > 32) return { ok: false, hasRoot: false };
+  const evalSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false, outerHasRoot = false, outerTargets = null) => {
+    if (depth > 32) return { ok: false, hasRoot: false, targets: new Set() };
     const t = branch.trim();
-    if (!t) return { ok: false, hasRoot: false };
+    if (!t) return { ok: false, hasRoot: false, targets: new Set() };
     const isDarkVerified = outerDarkVerified || (depth === 0 && isDarkSelectorHeader(t));
-    if (!outerDarkVerified && depth === 0 && !isDarkVerified) return { ok: false, hasRoot: false };
+    if (!outerDarkVerified && depth === 0 && !isDarkVerified) return { ok: false, hasRoot: false, targets: new Set() };
     let p = 0;
     let hasRoot = outerHasRoot;
+    const targets = new Set(outerTargets || []);
     const deferredNotInners = [];
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
       const end = findBalancedSelectorParenEnd(t, open);
-      if (end === -1) return { ok: false, hasRoot: false };
-      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0) return { ok: false, hasRoot: false };
+      if (end === -1) return { ok: false, hasRoot: false, targets };
+      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+      if (inner.length === 0) return { ok: false, hasRoot: false, targets };
       const allowRootBaseInner = outerDarkVerified || (end < t.length && isDarkVerified);
       let allInnerRoot = true;
+      let innerTargets = null;
       for (const b of inner) {
-        const res = evalSingleDarkRoot(b, depth + 1, allowRootBaseInner, outerHasRoot);
-        if (!res.ok) return { ok: false, hasRoot: false };
+        const res = evalSingleDarkRoot(b, depth + 1, allowRootBaseInner, outerHasRoot, outerTargets);
+        if (!res.ok) return { ok: false, hasRoot: false, targets };
         if (!res.hasRoot) allInnerRoot = false;
+        innerTargets =
+          innerTargets === null
+            ? new Set(res.targets)
+            : new Set([...innerTargets].filter((k) => res.targets.has(k)));
       }
       if (allInnerRoot) hasRoot = true;
+      if (innerTargets) for (const k of innerTargets) targets.add(k);
       p = end;
     } else {
       const bm = baseRe.exec(t);
-      if (!bm) return { ok: false, hasRoot: false };
+      if (!bm) return { ok: false, hasRoot: false, targets };
       if (/^(?::root|:host|html|body)$/i.test(bm[0])) hasRoot = true;
+      const bKind = baseTargetKind(bm[0]);
+      if (bKind) targets.add(bKind);
       p = bm[0].length;
     }
     while (p < t.length) {
@@ -3896,6 +4114,8 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       const rootPseudoM = /^:(?:root|host)(?![a-zA-Z0-9_-])/i.exec(rest);
       if (rootPseudoM) {
         hasRoot = true;
+        const rKind = baseTargetKind(rootPseudoM[0]);
+        if (rKind) targets.add(rKind);
         p += rootPseudoM[0].length;
         continue;
       }
@@ -3905,34 +4125,49 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
         let groupAllHaveRoot = true;
+        let groupTargets = null;
         const nextP = isValidRootTrailingPseudo(
           t,
           p,
           rest,
           (inner) => DARK_SELECTOR_RE.test(maskSelectorQuotedStrings(inner)),
           (ib) => {
-            const res = evalSingleDarkRoot(ib, depth + 1, true, hasRoot);
+            const res = evalSingleDarkRoot(ib, depth + 1, true, hasRoot, targets);
             if (!res.ok) return false;
             if (!res.hasRoot) groupAllHaveRoot = false;
+            groupTargets =
+              groupTargets === null
+                ? new Set(res.targets)
+                : new Set([...groupTargets].filter((k) => res.targets.has(k)));
             return true;
           },
           null,
           (notInner) => {
             groupAllHaveRoot = false;
             deferredNotInners.push(notInner);
+            groupTargets =
+              groupTargets === null
+                ? new Set(targets)
+                : new Set([...groupTargets].filter((k) => targets.has(k)));
           }
         );
-        if (nextP === -1) return { ok: false, hasRoot: false };
-        if (/^:(?:where|is)\(/i.test(rest) && groupAllHaveRoot) hasRoot = true;
+        if (nextP === -1) return { ok: false, hasRoot: false, targets };
+        if (/^:(?:where|is)\(/i.test(rest)) {
+          if (groupAllHaveRoot) hasRoot = true;
+          if (groupTargets) for (const k of groupTargets) targets.add(k);
+        }
         p = nextP;
         continue;
       }
-      return { ok: false, hasRoot: false };
+      return { ok: false, hasRoot: false, targets };
     }
     if (!hasRoot && deferredNotInners.some(negatesRootElement)) {
-      return { ok: false, hasRoot: false };
+      return { ok: false, hasRoot: false, targets };
     }
-    return { ok: true, hasRoot };
+    if (targets.size > 0 && deferredNotInners.some((ni) => hasSameTargetNegationContradiction(ni, targets))) {
+      return { ok: false, hasRoot: false, targets };
+    }
+    return { ok: true, hasRoot, targets };
   };
   const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
   return branches.length > 0 && branches.every((b) => evalSingleDarkRoot(b, 0, false, false).ok);
