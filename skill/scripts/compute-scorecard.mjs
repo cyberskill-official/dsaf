@@ -14,7 +14,7 @@ import { errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isBo
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const ENGINE_VERSION = DSAF_VERSION;
 
@@ -999,7 +999,11 @@ async function main() {
     process.exit(2);
   }
   try {
-    const payload = JSON.parse(readFileSync(absInput, "utf8").replace(/^\uFEFF/, ""));
+    const rawInput = decodeSourceBytes(readFileSync(absInput));
+    if (rawInput === null) {
+      throw new ScorecardError(`--input contains binary or undecodable bytes: ${absInput}`);
+    }
+    const payload = JSON.parse(rawInput.replace(/^\uFEFF/, ""));
     const result = compute(payload, { strictNa: Boolean(values["strict-na"]) });
     process.stdout.write(cleanFmt === "json" ? JSON.stringify(result, null, 2) + "\n" : renderMarkdown(result));
   } catch (err) {

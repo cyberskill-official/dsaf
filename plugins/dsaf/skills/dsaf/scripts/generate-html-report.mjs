@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { dsafGeneratorMetaTag } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const HTML_REPORT_VERSION = DSAF_VERSION;
@@ -1011,7 +1012,12 @@ function runCli() {
       console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
-    const summaryData = JSON.parse(readFileSync(inPath, "utf8").replace(/^\uFEFF/, ""));
+    const rawInput = decodeSourceBytes(readFileSync(inPath));
+    if (rawInput === null) {
+      console.error(`Error: Input file contains binary or undecodable bytes: ${escCtl(inPath)}`);
+      process.exit(2);
+    }
+    const summaryData = JSON.parse(rawInput.replace(/^\uFEFF/, ""));
     const writtenHtml = writeValidatedOutputFile(
       values.out,
       renderHtmlReport(summaryData, {

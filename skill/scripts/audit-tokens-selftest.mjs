@@ -7,13 +7,14 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
-import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts } from "./token-fix.mjs";
-import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts, tokenFixStyleRegions } from "./token-fix.mjs";
+import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { loadConfig } from "./config.mjs";
 
 export function runSelfTest({
@@ -1006,7 +1007,7 @@ export function runSelfTest({
     writeFileSync(join(r12UiDir, "src/theme.css"), "@theme { --spacing-gutter: 12px; --color-divider: #e2e8f0; }\n");
     writeFileSync(join(r12UiDir, "src/V.vue"), "<template><div :style=\"{ color: flag ? --retries : '#ff00aa' }\" /></template>\n");
     writeFileSync(join(r12UiDir, "src/S.svelte"), '<div style:--brand="#1d4ed8" style="color: var(--brand)">Hi</div>\n');
-    symlinkSync(join(r12UiDir, "src/nonexistent.css"), join(r12UiDir, "src/broken.css"));
+    trySymlink(join(r12UiDir, "src/nonexistent.css"), join(r12UiDir, "src/broken.css"), "file", true);
     const r12Scan = scanTarget(r12UiDir);
     assert.equal(r12Scan.drift.offGridSpacingHits, 0, "Single-line styled.div closing backtick must not bleed font-size: 13px into padding:");
     assert.equal(r12Scan.drift.tailwind.arbitraryColors, 4, "Must count border-b, divide, shadow, caret arbitrary colors");
@@ -1664,12 +1665,14 @@ export function runSelfTest({
     const r25LiveSecret = join(scratch, "tok-secret.json");
     const r25LiveSymOut = join(scratch, "tok-live-sym.json");
     writeFileSync(r25LiveSecret, "{}");
-    symlinkSync(r25LiveSecret, r25LiveSymOut);
-    assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--out", r25LiveSymOut], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--sarif", r25LiveSymOut], { encoding: "utf8" }).status, 2);
+    if (trySymlink(r25LiveSecret, r25LiveSymOut, "file")) {
+      assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--out", r25LiveSymOut], { encoding: "utf8" }).status, 2);
+      assert.equal(spawnSync(process.execPath, [tokSelfPath, r25TokDir, "--sarif", r25LiveSymOut], { encoding: "utf8" }).status, 2);
+    }
     const r25CliSym = join(scratch, "tok-cli-sym.mjs");
-    symlinkSync(tokSelfPath, r25CliSym);
-    assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(tokSelfPath, r25CliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H3 com.figma.mode/{$value}, A2-M10 content-[...], A2-M11 Vue :style '--x', A2-M12 fake <style>/prose spacing, A2-M13 paddingInlineStart)
     const r26Modes = analyzeDtcgModesAndContrast({
@@ -1750,13 +1753,14 @@ export function runSelfTest({
     const r28TokOutDir = join(scratch, "r28-tok-outside");
     mkdirSync(r28TokOutDir, { recursive: true });
     mkdirSync(join(r27Dir, "out"), { recursive: true });
-    symlinkSync(r28TokOutDir, join(r27Dir, "out/sym"));
-    assert.equal(
-      spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r27Dir, "--sarif", join(r27Dir, "out/sym/evil.sarif"), "--json"], { encoding: "utf8" }).status,
-      2,
-      "R28 A2-M2: audit-tokens --sarif must reject symlink dir escape out of target root"
-    );
-    assert.equal(existsSync(join(r28TokOutDir, "evil.sarif")), false);
+    if (trySymlink(resolve(r28TokOutDir), join(r27Dir, "out/sym"), "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r27Dir, "--sarif", join(r27Dir, "out/sym/evil.sarif"), "--json"], { encoding: "utf8" }).status,
+        2,
+        "R28 A2-M2: audit-tokens --sarif must reject symlink dir escape out of target root"
+      );
+      assert.equal(existsSync(join(r28TokOutDir, "evil.sarif")), false);
+    }
 
     // Round 29 (A2-M7 & A2-H2): Reflex ! important / !IMPORTANT variants and Svelte chained modifiers
     const r29TokDir = join(scratch, "r29-tok-dir");
@@ -2427,12 +2431,12 @@ export function runSelfTest({
     writeFileSync(join(r48OutDir, "secret.css"), ".bad { color: #ff00aa; }\n");
     writeFileSync(join(r48OutDir, "nested/sub.css"), ".bad2 { color: #123456; }\n");
     writeFileSync(join(r48RepoDir, "src/ok.css"), ".ok { color: var(--fg); }\n");
-    symlinkSync(join(r48OutDir, "secret.tokens.json"), join(r48RepoDir, "secret.tokens.json"));
-    symlinkSync(join(r48OutDir, "secret.css"), join(r48RepoDir, "src/secret.css"));
-    symlinkSync(join(r48OutDir, "nested"), join(r48RepoDir, "src/ext-nested"));
+    const r48SymTok = trySymlink(join(r48OutDir, "secret.tokens.json"), join(r48RepoDir, "secret.tokens.json"), "file");
+    const r48SymCss = trySymlink(join(r48OutDir, "secret.css"), join(r48RepoDir, "src/secret.css"), "file");
+    const r48SymDir = trySymlink(resolve(join(r48OutDir, "nested")), join(r48RepoDir, "src/ext-nested"), "dir");
     const r48SymScan = scanTarget(r48RepoDir);
-    assert.equal(r48SymScan.filesScanned.tokenJson, 0, "R48 A1-M1: escaping token symlink must be skipped");
-    assert.equal(r48SymScan.filesScanned.uiAndStyle, 1, "R48 A1-M1: escaping file & dir symlinks must be skipped");
+    if (r48SymTok) assert.equal(r48SymScan.filesScanned.tokenJson, 0, "R48 A1-M1: escaping token symlink must be skipped");
+    if (r48SymCss && r48SymDir) assert.equal(r48SymScan.filesScanned.uiAndStyle, 1, "R48 A1-M1: escaping file & dir symlinks must be skipped");
     assert.equal(r48SymScan.drift.hardcodedColorHits, 0);
 
     const r48MixDir = join(scratch, "r48-color-mix");
@@ -2513,9 +2517,11 @@ export function runSelfTest({
     const r51ScopeSub = join(r51ScopeBase, "sub");
     const r51ScopeIn = join(r51ScopeSub, "in");
     mkdirSync(r51ScopeIn, { recursive: true });
-    symlinkSync(r51ScopeBase, join(r51ScopeSub, "escape-link"));
+    const r51EscSymOk = trySymlink(resolve(r51ScopeBase), join(r51ScopeSub, "escape-link"), "dir");
     assert.throws(() => scanTarget(r51ScopeSub, { scope: ".." }), /escapes target root/i, "R51 A2-L2: escaping relative scope must throw");
-    assert.throws(() => scanTarget(r51ScopeSub, { scope: "escape-link" }), /escapes target root/i, "R51 A2-L2: escaping symlink scope must throw");
+    if (r51EscSymOk) {
+      assert.throws(() => scanTarget(r51ScopeSub, { scope: "escape-link" }), /escapes target root/i, "R51 A2-L2: escaping symlink scope must throw");
+    }
     assert.equal(scanTarget(r51ScopeSub, { scope: "in" }).target, r51ScopeIn, "R51 A2-L2: in-root scope must succeed");
 
     // Round 52 (R52-A2-L1 neutral wide-gamut grays must not shift asymmetrically):
@@ -3510,11 +3516,11 @@ export function runSelfTest({
       mkdirSync(join(r68Dir, "node_modules/pkg"), { recursive: true });
       mkdirSync(join(r68Dir, "src"), { recursive: true });
       writeFileSync(join(r68Dir, "node_modules/pkg/ui.css"), ".bad { color: #ff00aa !important; }\n");
-      symlinkSync(join(r68Dir, "node_modules/pkg"), join(r68Dir, "src/vendor-link"));
+      const r68SymOk = trySymlink(resolve(join(r68Dir, "node_modules/pkg")), join(r68Dir, "src/vendor-link"), "dir");
       writeFileSync(join(r68Dir, "src/ok.css"), ".a { background: url(/img?x=!important); }\n");
       writeFileSync(join(r68Dir, "src/ok.tsx"), 'export const A = () => <div style={{ background: "url(/img?x=!important)" }} />;\n');
       const r68Scan = scanTarget(r68Dir);
-      assert.equal(r68Scan.filesScanned.uiAndStyle, 2, "R68 #3 parity: internal symlink into node_modules must be excluded");
+      if (r68SymOk) assert.equal(r68Scan.filesScanned.uiAndStyle, 2, "R68 #3 parity: internal symlink into node_modules must be excluded");
       assert.equal(r68Scan.drift.hardcodedColorHits, 0);
       assert.equal(r68Scan.drift.importantOverrides, 0, "R68 #4 parity: url(/img?x=!important) must not count as importantOverride");
 
@@ -3595,17 +3601,19 @@ export function runSelfTest({
       );
       writeFileSync(join(r70DemoSymDir, "src/Button.tsx"), 'export const B = () => <div style={{ color: "#ff00aa" }} />;\n');
       writeFileSync(join(r70DemoSymDir, "demos/prototype.html"), '<div style="color: #ff00aa">demo</div>\n');
-      symlinkSync(join(r70DemoSymDir, "src"), join(r70DemoSymDir, "demos/app"));
+      const r70DemoSymOk = trySymlink(resolve(join(r70DemoSymDir, "src")), join(r70DemoSymDir, "demos/app"), "dir");
       const r70DemoScan = scanTarget(r70DemoSymDir);
       assert.equal(r70DemoScan.filesScanned.tokenJson, 1, "R70 #5: demos/app symlink must not poison visitedNormalDirs for src/");
       assert.equal(r70DemoScan.filesScanned.uiAndStyle, 1);
       assert.equal(r70DemoScan.drift.hardcodedColorHits, 1);
       assert.equal(r70DemoScan.drift.demoFilesSkipped.includes("demos/prototype.html"), true);
-      assert.equal(
-        r70DemoScan.drift.demoFilesSkipped.some((p) => p.startsWith("demos/app/")),
-        false,
-        "R70 #5: symlinked production files inside demos/ must not appear in demoFilesSkipped"
-      );
+      if (r70DemoSymOk) {
+        assert.equal(
+          r70DemoScan.drift.demoFilesSkipped.some((p) => p.startsWith("demos/app/")),
+          false,
+          "R70 #5: symlinked production files inside demos/ must not appear in demoFilesSkipped"
+        );
+      }
 
       // Round 71 (#2 React <style dangerouslySetInnerHTML>, #3/#4 CSS block comments in custom props and inline styles):
       const r71Dir = join(scratch, "r71-danger-style");
@@ -5009,13 +5017,9 @@ export function runSelfTest({
 
       mkdirSync(join(r145Dir, "sym/src"), { recursive: true });
       writeFileSync(join(r145Dir, "sym/src/bad.css"), ".a { color: #ff0000; }\n");
-      let symOk = true;
-      try {
-        symlinkSync("bad.css", join(r145Dir, "sym/src/a-alias.css"));
-        symlinkSync("src", join(r145Dir, "sym/a-dir"));
-      } catch {
-        symOk = false;
-      }
+      const symOk =
+        trySymlink("bad.css", join(r145Dir, "sym/src/a-alias.css"), "file") &&
+        trySymlink(resolve(join(r145Dir, "sym/src")), join(r145Dir, "sym/a-dir"), "dir");
       if (symOk) {
         const symScan = scanTarget(join(r145Dir, "sym"));
         assert.equal(symScan.filesScanned.uiAndStyle, 1, `R145 scanTarget symlink dedupe expected 1 file: ${JSON.stringify(symScan.filesScanned)}`);
@@ -6541,9 +6545,10 @@ export function runSelfTest({
       writeFileSync(join(r12TokGit, "packages/base.json"), JSON.stringify({ profile: "strict", rules: { "dsaf/hardcoded-color": "off" } }));
       writeFileSync(join(symTargetDir, "dsaf.config.json"), JSON.stringify({ extends: "../base.json" }));
       writeFileSync(join(symTargetDir, "b.css"), ".b { color: #112233; }\n");
-      symlinkSync(symTargetDir, join(r12TokGit, "alias-ui"));
-      const symTokCli = spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r12TokGit, "--scope", "alias-ui", "--json"], { encoding: "utf8" });
-      assert.equal(symTokCli.status, 0, `R12-ENG-L11: symlinked --scope must resolve relative extends cleanly: ${symTokCli.stderr}`);
+      if (trySymlink(resolve(symTargetDir), join(r12TokGit, "alias-ui"), "dir")) {
+        const symTokCli = spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), r12TokGit, "--scope", "alias-ui", "--json"], { encoding: "utf8" });
+        assert.equal(symTokCli.status, 0, `R12-ENG-L11: symlinked --scope must resolve relative extends cleanly: ${symTokCli.stderr}`);
+      }
 
       // R14-ENG-H1 & R14-ENG-M4: inline dsaf/floor-waiver-rejected keeps source path; dsaf/unused-ignore: off clears ciFindings.unusedIgnores
       const r14TokSub = join(r12TokGit, "r14-inline");
@@ -6922,10 +6927,10 @@ export function runSelfTest({
       mkdirSync(s87Out, { recursive: true });
       mkdirSync(join(s87Repo, ".git"), { recursive: true });
       writeFileSync(join(s87Out, "tw.js"), "module.exports = {};\n");
-      symlinkSync(join(s87Out, "tw.js"), join(s87Repo, "tailwind.config.js"));
+      const s87SymOk = trySymlink(join(s87Out, "tw.js"), join(s87Repo, "tailwind.config.js"), "file");
       writeFileSync(join(s87Repo, "postcss.config.js"), "module.exports = {};\n");
       const s87Found = findProjectConfigFiles(s87Repo);
-      assert.equal(s87Found.tailwind.length, 0, "S-87: symlinked tailwind.config.js outside git root must be skipped");
+      if (s87SymOk) assert.equal(s87Found.tailwind.length, 0, "S-87: symlinked tailwind.config.js outside git root must be skipped");
       assert.equal(s87Found.postcss.length, 1, "S-87: regular in-repo postcss.config.js must be kept");
 
       // S-88: dtcg-invalid-name fires on $type + $Value typo and $value: null files
@@ -7188,7 +7193,6 @@ export function runSelfTest({
       const r3TokDir = join(scratch, "r3-tokens-fixes");
       mkdirSync(r3TokDir, { recursive: true });
       const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
-      const dirSymType = process.platform === "win32" ? "junction" : "dir";
       const toUtf16BeBom = (str) => {
         const le = Buffer.from(str, "utf16le");
         le.swap16();
@@ -7226,13 +7230,7 @@ export function runSelfTest({
       writeFileSync(join(s303Real, "src/vend.css"), ".v { color: #ff0000; }\n");
       writeFileSync(join(s303Real, "src/app.css"), ".a { color: #ff0000; }\n");
       writeFileSync(join(s303Real, "src/ignored.css"), ".ign { color: #ff0000; }\n");
-      let s303SymOk = true;
-      try {
-        symlinkSync(s303Real, s303Link, dirSymType);
-      } catch (err) {
-        if (process.platform === "win32" && err?.code === "EPERM") s303SymOk = false;
-        else throw err;
-      }
+      const s303SymOk = trySymlink(resolve(s303Real), s303Link, "dir");
       if (s303SymOk) {
         const s303Cli = spawnSync(process.execPath, [tokCliPath, s303Link, "--scope", "src", "--json"], { encoding: "utf8" });
         assert.equal(s303Cli.status, 0, `S3-03: CLI --scope under symlinked git root must succeed: ${s303Cli.stderr}`);
@@ -7972,6 +7970,164 @@ export function runSelfTest({
         0,
         "S7-10 control: active @utility suppresses tailwind-theme-contract"
       );
+    }
+
+    // Round 8 Audit Fixes: S8-04, S8-22, S8-25, S8-26
+    {
+      const r8Dir = join(scratch, "r8-tokens-fixes");
+      mkdirSync(r8Dir, { recursive: true });
+
+      // S8-04: findTailwindThemeContractGaps scopes @plugin/@config/@import/@utility/defRe to stylesheets & SFC <style> with CSS strings masked, and handles unquoted @import url(...)
+      const s804Dir = join(r8Dir, "s804-twc");
+      mkdirSync(s804Dir, { recursive: true });
+      writeFileSync(join(s804Dir, "theme.css"), "@theme {\n  --gap: 8px;\n}\n");
+      writeFileSync(
+        join(s804Dir, "App.tsx"),
+        [
+          'export const doc = "@utility gap-gap {}\\n@plugin \'daisyui\';\\n@config \'./tw.js\';\\n@import \'./missing.css\';\\n.gap-gap {}";',
+          'export const App = () => <div className="gap-gap" />;',
+        ].join("\n") + "\n"
+      );
+      assert.equal(
+        scanTarget(s804Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        1,
+        "S8-04: @utility/@plugin/@config/@import/.gap-gap in non-CSS TSX string literals must not suppress tailwind-theme-contract"
+      );
+
+      writeFileSync(
+        join(s804Dir, "theme.css"),
+        [
+          "@theme { --gap: 8px; }",
+          '.x::before { content: ".gap-gap @utility gap-gap {} @plugin \'x\' @config \'y\' @import \'./missing.css\'"; background: url(/a.gap-gap.png); }',
+        ].join("\n") + "\n"
+      );
+      assert.equal(
+        scanTarget(s804Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        1,
+        "S8-04: CSS string literals and url() in stylesheet must not suppress tailwind-theme-contract"
+      );
+
+      writeFileSync(join(s804Dir, "theme.css"), "@import url(./external.css);\n@theme {\n  --gap: 8px;\n}\n");
+      assert.equal(
+        scanTarget(s804Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S8-04: unquoted @import url(./external.css) must suppress tailwind-theme-contract"
+      );
+
+      const s804VueDir = join(r8Dir, "s804-vue");
+      mkdirSync(s804VueDir, { recursive: true });
+      writeFileSync(join(s804VueDir, "theme.css"), "@theme {\n  --gap: 8px;\n}\n");
+      writeFileSync(
+        join(s804VueDir, "Comp.vue"),
+        '<template><div class="gap-gap" /></template>\n<script>const s = "@utility gap-gap {}";</script>\n<style>.x::before { content: ".gap-gap"; }</style>\n'
+      );
+      assert.equal(
+        scanTarget(s804VueDir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        1,
+        "S8-04: SFC <script> strings and <style> content strings must not suppress tailwind-theme-contract"
+      );
+      writeFileSync(
+        join(s804VueDir, "Comp.vue"),
+        '<template><div class="gap-gap" /></template>\n<style>@utility gap-gap { gap: 8px; }</style>\n'
+      );
+      assert.equal(
+        scanTarget(s804VueDir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S8-04 control: active @utility inside SFC <style> suppresses tailwind-theme-contract"
+      );
+
+      // Perf ceiling (<5000ms) for findTailwindThemeContractGaps across large non-CSS strings & CSS blocks
+      const s804PerfDir = join(r8Dir, "s804-perf");
+      mkdirSync(s804PerfDir, { recursive: true });
+      writeFileSync(join(s804PerfDir, "theme.css"), "@theme {\n  --gap: 8px;\n}\n");
+      writeFileSync(
+        join(s804PerfDir, "Huge.tsx"),
+        `export const doc = ${JSON.stringify("@utility x {} ".repeat(4000))};\nexport const Huge = () => <div className="gap-gap" />;\n`
+      );
+      const tS804Perf = performance.now();
+      const s804PerfRes = scanTarget(s804PerfDir);
+      assert.ok(performance.now() - tS804Perf < 5000, "S8-04 perf: findTailwindThemeContractGaps must finish in <5000ms");
+      assert.equal(s804PerfRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length, 1);
+
+      // S8-22: findBalancedCssParenEnd and replaceCssVarCallsWithTokenMarker skip unquoted backslash escapes (\x and \\\r\n)
+      assert.equal(findBalancedCssParenEnd("var(--x, \\))", 3), 11, "S8-22: unquoted \\) inside var() must stay escaped");
+      assert.equal(findBalancedCssParenEnd("var(--x, \\\r\n))", 3), 12, "S8-22: unquoted \\\\\\r\\n inside var() keeps next ) as outer close");
+      assert.equal(findBalancedCssParenEnd("var(--x, \\\r\n\\)))", 3), 14, "S8-22: unquoted \\\\\\r\\n followed by \\) skips both escapes");
+      assert.equal(findBalancedCssParenEnd("var(--x, \\\\))", 3), 11, "S8-22 control: escaped backslash \\\\ before ) closes paren");
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, url(/a\\)) #222222)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S8-22: unquoted \\) inside var() url() masks full var() call"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, url(/a\\\r\n\\)) #222222)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S8-22: unquoted \\\r\n and \\) inside var() url() masks full var() call"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--x, \\\\)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S8-22 control: escaped backslash \\\\ before ) closes var() cleanly"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("light-dark(#ffffff, var(--x, \\)))", "light"),
+        [255, 255, 255, 1],
+        "S8-22: parseCssColorToRgba resolves light-dark() with escaped \\) inside var()"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("light-dark(var(--x, \\)), #ffffff)", "dark"),
+        [255, 255, 255, 1],
+        "S8-22: parseCssColorToRgba resolves dark branch after escaped \\) in first branch"
+      );
+      const tS822Perf = performance.now();
+      const s822PerfIn = `var(--x, ${"\\)".repeat(10_000)})`;
+      assert.equal(findBalancedCssParenEnd(s822PerfIn, 3), s822PerfIn.length - 1);
+      assert.deepEqual(replaceCssVarCallsWithTokenMarker(s822PerfIn), { masked: " __TOKEN__ ", hasVar: true });
+      assert.ok(performance.now() - tS822Perf < 5000, "S8-22 perf: 10k escaped parens must stay linear (<5000ms)");
+
+      const s822Dir = join(r8Dir, "s822-css-esc");
+      mkdirSync(s822Dir, { recursive: true });
+      writeFileSync(join(s822Dir, "styles.css"), ".b { background: var(--bg, url(/a\\)) #222222); }\n");
+      assert.equal(
+        scanTarget(s822Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        "S8-22: #222222 inside var(--bg, url(/a\\)) #222222) fallback must not report hardcoded-color"
+      );
+
+      // S8-25: tokenFixStyleRegions accepts unquoted <style lang=scss>
+      const s825Vue = "<template><div/></template>\n<style lang=scss>\n.b {\n  // #123456\n  color: #ff0000;\n}\n</style>\n";
+      assert.deepEqual(
+        tokenFixStyleRegions(s825Vue, "B.vue").regions.map((r) => r.dialect),
+        ["scss"],
+        "S8-25: unquoted <style lang=scss> must select scss dialect"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions("<style data-lang=css lang=scss>.a{color:#ff0000;}</style>", "B.vue").regions.map((r) => r.dialect),
+        ["scss"],
+        "S8-25: data-lang=css must not shadow lang=scss"
+      );
+      const s825Verdicts = tokenFixPositionVerdicts(s825Vue, "B.vue", [
+        { line: 5, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } },
+      ]);
+      const s825V = [...s825Verdicts.values()][0];
+      assert.equal(s825V?.safe, true, "S8-25: SCSS // comment inside <style lang=scss> must be ignored when pinpointing #ff0000");
+      assert.equal(s825Vue.slice(s825V.start, s825V.end), "#ff0000");
+
+      // S8-26: collectColorLiteralSites records ignored spans for outer-loop url(...), quoted strings, and #{...}
+      const s826UrlCss = "@supports (background: url(/#ff0000)) { .a { color: #ff0000; } }\n";
+      const s826UrlV = [...tokenFixPositionVerdicts(s826UrlCss, "a.css", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s826UrlV?.safe, true, "S8-26: prelude url(/#ff0000) must be ignored when pinpointing same-line #ff0000");
+      assert.equal(s826UrlV.start, s826UrlCss.lastIndexOf("#ff0000"));
+
+      const s826AttrCss = '.a[data-x="#ff0000"] { color: #ff0000; }\n';
+      const s826AttrV = [...tokenFixPositionVerdicts(s826AttrCss, "a.css", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s826AttrV?.safe, true, "S8-26: selector quoted string must be ignored when pinpointing same-line #ff0000");
+      assert.equal(s826AttrV.start, s826AttrCss.lastIndexOf("#ff0000"));
+
+      const s826Scss = ".a-#{$c == #ff0000} { color: #ff0000; }\n";
+      const s826ScssV = [...tokenFixPositionVerdicts(s826Scss, "a.scss", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s826ScssV?.safe, true, "S8-26: selector #{...} interpolation must be ignored when pinpointing same-line #ff0000");
+      assert.equal(s826ScssV.start, s826Scss.lastIndexOf("#ff0000"));
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

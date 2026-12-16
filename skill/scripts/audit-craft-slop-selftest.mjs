@@ -592,6 +592,66 @@ colors:
       writeFileSync(s511Bin, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1]));
       const s511BinCli = spawnSync(process.execPath, [selfScript, s511Bin, "--json"], { encoding: "utf8" });
       assert.equal(s511BinCli.status, 2, "S5-11 control: binary snapshot must still exit 2");
+
+      // Round 8 Audit Fixes: S8-18 (trim before quote strip), S8-28 (single-axis button padding), S8-29 (exclude scale-*/size-* from expectedFonts)
+      // S8-18: leading space before quoted font family normalizes cleanly in both multipage and brand checks
+      const s818Multi = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: ['"Inter", sans-serif'], fontSizes: [16] },
+        { route: "/next", fontFamilies: [' "Inter", sans-serif'], fontSizes: [16] },
+      ]);
+      assert.equal(s818Multi.passed, true, `S8-18: ' "Inter", sans-serif' must match '"Inter", sans-serif' in multipage: ${JSON.stringify(s818Multi)}`);
+
+      const s818MultiDrift = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: [' "Inter", sans-serif'], fontSizes: [16] },
+        { route: "/next", fontFamilies: [' "Georgia", serif'], fontSizes: [16] },
+      ]);
+      assert.equal(s818MultiDrift.passed, false, "S8-18 control: distinct trimmed/unquoted fonts still trigger multipage drift");
+
+      // S8-18 + S8-29: system-ui + quoted Inter and typography.scale-display: "2rem"
+      const s829Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: "system-ui, \\"Inter\\", sans-serif"',
+        '  scale-display: "2rem"',
+        '  size-body: "1rem"',
+        '  font-size: "16px"',
+        "---",
+        "# Brand Typography",
+        "",
+      ].join("\n");
+      const s829Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: [' "Inter", sans-serif', 'system-ui, "Inter", sans-serif'] },
+        s829Md
+      );
+      assert.equal(s829Pass.passed, true, `S8-18/S8-29: quoted Inter with leading space and scale-display must pass: ${JSON.stringify(s829Pass)}`);
+
+      const s829Fail = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s829Md
+      );
+      assert.equal(s829Fail.passed, false, "S8-29 control: undeclared Comic Sans MS must fail brand font check");
+      assert.equal(s829Fail.drifts[0]?.expected, "inter", `S8-29 control: expectedFonts must exclude 2rem/1rem/16px: ${JSON.stringify(s829Fail.drifts)}`);
+
+      // S8-28: omitted orthogonal padding axis on button does not zero-fill to 0px
+      const s828Clean = evaluateTypographyCraft({
+        containers: [
+          { kind: "button", label: "save-btn", paddingY: 8 },
+          { kind: "button", label: "wide-btn", paddingX: 12 },
+        ],
+      });
+      assert.equal(s828Clean.counts.crampedPadding, 0, `S8-28: single-axis button padding must not zero-fill omitted axis: ${JSON.stringify(s828Clean.findings)}`);
+
+      const s828Fail = evaluateTypographyCraft({
+        containers: [
+          { kind: "button", label: "tight-y-btn", paddingY: 2 },
+          { kind: "button", label: "tight-x-btn", paddingX: 4 },
+        ],
+      });
+      assert.equal(s828Fail.counts.crampedPadding, 2, "S8-28 control: genuinely cramped single-axis button padding still triggers");
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

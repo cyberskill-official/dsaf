@@ -1301,6 +1301,76 @@ export function runSelfTest({
         assert.equal(binRec.length, 1, "C6-04: binary source must fall back safely without throwing");
         assert.ok(binRec[0].snippetHash, "C6-04: binary source fallback still produces finding key");
       }
+
+      // C8-08: UTF-16LE/BE scorecards, findings, and existing baseline ratchet fail-closed protection
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        const c808Dir = join(d6Tmp, "c808-utf16");
+        mkdirSync(c808Dir, { recursive: true });
+        writeFileSync(join(c808Dir, "a.css"), ".a { width: 100vw; }\n");
+
+        const u16Base = join(c808Dir, "base-le.json");
+        const u16Cur = join(c808Dir, "cur-be.json");
+        writeFileSync(u16Base, toLe(JSON.stringify(base)));
+        writeFileSync(u16Cur, toBe(JSON.stringify(improved)));
+        const u16Diff = spawnSync(process.execPath, [r1DiffSelf, "--baseline", u16Base, "--current", u16Cur, "--json"], { encoding: "utf8" });
+        assert.equal(u16Diff.status, 0, `C8-08: UTF-16LE/BE scorecards must succeed: ${u16Diff.stderr}`);
+
+        const u16Fb = join(c808Dir, "fb-le.json");
+        writeFileSync(
+          u16Fb,
+          toLe(
+            JSON.stringify({
+              schema: BASELINE_SCHEMA_V2,
+              version: 2,
+              engine_version: DIFF_VERSION,
+              totalEntries: 0,
+              entries: [],
+            })
+          )
+        );
+        const u16Find = join(c808Dir, "findings-be.json");
+        const newF = { findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "a.css", line: 1 }] };
+        writeFileSync(u16Find, toBe(JSON.stringify(newF)));
+        assert.equal(
+          spawnSync(process.execPath, [r1DiffSelf, "--finding-baseline", u16Fb, "--findings", u16Find, "--repo-root", c808Dir], { encoding: "utf8" }).status,
+          0,
+          "C8-08: UTF-16LE/BE --finding-baseline and --findings must decode cleanly"
+        );
+        assert.throws(
+          () => writeFindingBaseline(newF, u16Fb, { repoRoot: c808Dir }),
+          /Refusing to grow finding baseline/i,
+          "C8-08: UTF-16LE BOM baseline must NOT bypass writeFindingBaseline no-grow ratchet"
+        );
+        assert.equal(
+          spawnSync(process.execPath, [r1DiffSelf, "write", c808Dir, "--out", u16Fb], { encoding: "utf8" }).status,
+          2,
+          "C8-08: CLI write over UTF-16LE BOM baseline with new finding must exit 2"
+        );
+
+        const corruptFb = join(c808Dir, "corrupt-fb.json");
+        writeFileSync(corruptFb, "{not-valid-json");
+        assert.throws(
+          () => writeFindingBaseline(newF, corruptFb, { repoRoot: c808Dir }),
+          /corrupt existing baseline/i,
+          "C8-08: corrupt non-empty baseline must fail closed when !allowIncrease"
+        );
+        const binFb = join(c808Dir, "bin-fb.json");
+        writeFileSync(binFb, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        assert.throws(
+          () => writeFindingBaseline(newF, binFb, { repoRoot: c808Dir }),
+          /undecodable/i,
+          "C8-08: binary non-empty baseline must fail closed when !allowIncrease"
+        );
+        assert.equal(
+          spawnSync(process.execPath, [r1DiffSelf, "--baseline", binFb, "--current", u16Cur], { encoding: "utf8" }).status,
+          2,
+          "C8-08 control: binary --baseline must exit 2"
+        );
+        writeFindingBaseline(newF, binFb, { repoRoot: c808Dir, allowIncrease: true });
+        assert.equal(readJsonFileStrict(binFb).entries.length, 1, "C8-08 clean control: allowIncrease replaces binary baseline");
+      }
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });

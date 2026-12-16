@@ -126,22 +126,51 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
     return false;
   }
   const pick = (...names) => names.map((n) => String(env[n] || "").trim()).find(Boolean) || "";
-  const proxy =
-    u.protocol === "https:" ? pick("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") : pick("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy");
-  if (!proxy) return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const normalizeNoProxyEntry = (raw) => {
-    let s = raw.trim().toLowerCase().replace(/^\*?\./, "");
-    const br = s.match(/^\[([^\]]+)\](?::\d+)?$/);
-    if (br) s = br[1];
-    else if ((s.match(/:/g) || []).length <= 1) s = s.replace(/:\d+$/, "");
-    return s.replace(/^\[|\]$/g, "");
+  const envProxy = u.protocol === "https:" ? pick("HTTPS_PROXY", "https_proxy") : pick("HTTP_PROXY", "http_proxy");
+  const allProxy = pick("ALL_PROXY", "all_proxy");
+  if (!envProxy && !allProxy) return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const reqPort = u.port || (u.protocol === "https:" ? "443" : "80");
+  const parseNoProxyEntry = (raw) => {
+    let s = raw.trim().toLowerCase();
+    if (!s) return null;
+    let port = "";
+    const br = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (br) {
+      s = br[1];
+      port = br[2] ? String(Number(br[2])) : "";
+    } else if (s.includes(":")) {
+      const colonCount = (s.match(/:/g) || []).length;
+      if (colonCount === 1) {
+        const pm = s.match(/^([^:]+):(\d+)$/);
+        if (!pm) return null;
+        s = pm[1];
+        port = String(Number(pm[2]));
+      }
+    }
+    if (s.includes(":")) {
+      try {
+        s = new URL("http://[" + s + "]").hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      } catch {
+        return null;
+      }
+    } else {
+      s = s.replace(/^\*?\./, "").replace(/\.+$/, "");
+    }
+    return s ? { host: s, port } : null;
   };
   const exempt = pick("NO_PROXY", "no_proxy")
     .split(",")
-    .map(normalizeNoProxyEntry)
-    .some((e) => e && (e === "*" || host === e || host.endsWith(`.${e}`)));
+    .map(parseNoProxyEntry)
+    .some((e) => {
+      if (!e) return false;
+      if (e.port && e.port !== reqPort) return false;
+      if (e.host === "*") return true;
+      if (host === e.host) return true;
+      return !e.host.includes(":") && !host.includes(":") && host.endsWith(`.${e.host}`);
+    });
   if (exempt) return false;
+  if (!envProxy) return true;
   const [maj, min] = process.versions.node.split(".").map(Number);
   const nodeSupportsEnvProxy = maj > 24 || maj === 24 || (maj === 22 && min >= 21);
   const enabled = env.NODE_USE_ENV_PROXY === "1" || execArgv.includes("--use-env-proxy") || /(^|\s)--use-env-proxy(\s|$)/.test(String(env.NODE_OPTIONS || ""));
@@ -598,8 +627,19 @@ async function runSelfTest() {
     // R7-14: IPv6 NO_PROXY entries & bracketed hosts must not strip address colons as :port
     assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "::1" }, []), false);
     assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "2001:db8::8080" }, []), false);
-    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:8443" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:8443" }, []), true, "R8-12: mismatched NO_PROXY port must not exempt default 443");
+    assert.equal(proxyWouldBeBypassed("https://[::1]:8443/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:8443" }, []), false, "R8-12: matching explicit NO_PROXY port must exempt");
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[::1]:443" }, []), false, "R8-12: explicit :443 in NO_PROXY matches default https port");
+    assert.equal(proxyWouldBeBypassed("http://example.com/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "example.com:80" }, []), false, "R8-12: explicit :80 in NO_PROXY matches default http port");
+    assert.equal(proxyWouldBeBypassed("http://example.com:8080/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "example.com:80" }, []), true, "R8-12: NO_PROXY :80 must not exempt :8080");
     assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[2001:db8::8080]:443" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "[2001:0db8:0:0:0:0:0:8080]:443" }, []), false, "R8-12: expanded IPv6 in NO_PROXY canonicalizes cleanly");
+    assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "0:0:0:0:0:0:0:1" }, []), false, "R8-12: unbracketed expanded IPv6 in NO_PROXY canonicalizes cleanly");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org./x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "registry.npmjs.org." }, []), false, "R8-12: trailing dots on host and NO_PROXY are stripped");
+    assert.equal(proxyWouldBeBypassed("https://sub.npmjs.org./x", { HTTPS_PROXY: "http://p:1", NO_PROXY: ".npmjs.org." }, []), false, "R8-12: trailing dots on suffix NO_PROXY are stripped");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { ALL_PROXY: "http://p:1", NODE_USE_ENV_PROXY: "1" }, []), true, "R8-12: ALL_PROXY alone is not honored by EnvHttpProxyAgent even with NODE_USE_ENV_PROXY=1");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { all_proxy: "http://p:1", NODE_USE_ENV_PROXY: "1" }, []), true, "R8-12: lowercase all_proxy alone is not honored with NODE_USE_ENV_PROXY=1");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { ALL_PROXY: "http://p:1", NO_PROXY: "registry.npmjs.org" }, []), false, "R8-12 control: NO_PROXY exemption still applies when ALL_PROXY is set");
     assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "registry.npmjs.org:443" }, []), false);
     assert.equal(proxyWouldBeBypassed("https://[2001:db8::]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "2001:db8::8080" }, []), true, "R7-14 control: non-matching IPv6 must not be exempted");
     assert.equal(proxyWouldBeBypassed("https://[::2]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "::1" }, []), true, "R7-14 control: ::1 must not exempt ::2");

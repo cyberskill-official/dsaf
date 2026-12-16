@@ -764,6 +764,51 @@ export function runSelfTest({
         );
         assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".cursor/hooks.json"), "cursor"), false, `C7-05 cursor: must detect stale preToolUse: ${curCmd}`);
       }
+
+      // R8-11: isDsafCmd operates on decoded JSON.parse strings only (rejects literal \n/\t escapes and @ver/subpath)
+      for (const nonDsafCmd of [
+        "echo hi\\n@cyberskill/dsaf@0.9.1 hook stdin",
+        "npx -y @cyberskill/dsaf@0.9.1\\nhook stdin",
+        "npx -y @cyberskill/dsaf@0.9.1\\thook stdin",
+        "npx -y @cyberskill/dsaf@0.9.1/subpath hook stdin",
+      ]) {
+        writeFileSync(
+          join(c7SetupRepo, ".claude/settings.json"),
+          JSON.stringify({
+            hooks: {
+              PostToolUse: [
+                {
+                  matcher: "Edit|Write",
+                  hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+                },
+              ],
+              PreToolUse: [
+                {
+                  matcher: "CustomOther",
+                  hooks: [{ type: "command", command: nonDsafCmd, timeout: 5 }],
+                },
+              ],
+            },
+          })
+        );
+        assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".claude/settings.json"), "claude"), true, `R8-11 claude: literal escapes/@ver subpath must not match isDsafCmd: ${nonDsafCmd}`);
+
+        writeFileSync(
+          join(c7SetupRepo, ".cursor/hooks.json"),
+          JSON.stringify({
+            version: 1,
+            hooks: {
+              postToolUse: [
+                { type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`, matcher: "Write", timeout: 5 },
+              ],
+              preToolUse: [
+                { type: "command", command: nonDsafCmd, matcher: "Write", timeout: 5 },
+              ],
+            },
+          })
+        );
+        assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".cursor/hooks.json"), "cursor"), true, `R8-11 cursor: literal escapes/@ver subpath must not match isDsafCmd: ${nonDsafCmd}`);
+      }
     }
 
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");

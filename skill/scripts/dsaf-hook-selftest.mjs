@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { registeredRules } from "./rule-api.mjs";
 import { namedColorsInValue } from "./rules/named-color.mjs";
@@ -65,6 +66,7 @@ export function runSelfTest({
   scanTwTokensWithOffsets,
   scanUiContent,
   splitTailwindVariants,
+  splitTwColonSegmentsRaw,
   splitTwTokenParts,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-hook-test-"));
@@ -979,7 +981,7 @@ export function runSelfTest({
     const r12BrokenSymDir = join(scratch, "r12-broken-sym");
     mkdirSync(join(r12BrokenSymDir, "src"), { recursive: true });
     writeFileSync(join(r12BrokenSymDir, "src/ok.css"), ".a { transition: all 200ms; }\n");
-    symlinkSync(join(r12BrokenSymDir, "src/nonexistent.css"), join(r12BrokenSymDir, "src/broken.css"));
+    trySymlink(join(r12BrokenSymDir, "src/nonexistent.css"), join(r12BrokenSymDir, "src/broken.css"), "file", true);
     const r12SymRes = checkTarget(r12BrokenSymDir);
     assert.equal(r12SymRes.counts.floor, 1, "Broken symlink must be skipped gracefully in collectUiFiles");
 
@@ -1751,8 +1753,9 @@ export function runSelfTest({
     assert.equal(scanUiContent(".b:focus { outline-style: none; }\n.b:focus-within { outline-color: blue; }\n", "r24h4part.css").counts.floor, 1);
     assert.equal(scanUiContent(".b:focus-within { outline: 2px solid blue; }\n.b:focus { outline: none; }\n", "r24h4b.css").counts.floor, 1);
     const sarifSym = join(scratch, "sarif-sym.json");
-    symlinkSync(join(scratch, "nonexistent-target.json"), sarifSym);
-    assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--sarif", sarifSym], { encoding: "utf8" }).status, 2);
+    if (trySymlink(join(scratch, "nonexistent-target.json"), sarifSym, "file", true)) {
+      assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--sarif", sarifSym], { encoding: "utf8" }).status, 2);
+    }
     assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--sarif", scratch], { encoding: "utf8" }).status, 2);
     assert.equal(scanUiContent('<><div title=\'Example: style="outline: none"\'>Tip</div><p>style="width: 100vw" p-[12px] bg-[#ff00aa]</p><code>{"<div className=\\"p-[12px] bg-[#ff00aa]\\">"}</code></>\n', "r24m3.tsx", { tier: "all" }).active.length, 0);
     assert.equal(scanUiContent(".a { inline-size: calc(100vw - 16px); }\n.b { min-width: min(100%, 100vw); }\n", "r24m5a.css").counts.floor, 2);
@@ -1817,11 +1820,13 @@ export function runSelfTest({
     const r25SarifSecret = join(scratch, "sarif-secret.json");
     const r25SarifLiveSym = join(scratch, "sarif-live-sym.json");
     writeFileSync(r25SarifSecret, "{}");
-    symlinkSync(r25SarifSecret, r25SarifLiveSym);
-    assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--sarif", r25SarifLiveSym], { encoding: "utf8" }).status, 2);
+    if (trySymlink(r25SarifSecret, r25SarifLiveSym)) {
+      assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--sarif", r25SarifLiveSym], { encoding: "utf8" }).status, 2);
+    }
     const r25HookCliSym = join(scratch, "hook-cli-sym.mjs");
-    symlinkSync(hookSelfPath, r25HookCliSym);
-    assert.equal(spawnSync(process.execPath, [r25HookCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(hookSelfPath, r25HookCliSym)) {
+      assert.equal(spawnSync(process.execPath, [r25HookCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H4 TW v4 variants, A2-M5 cva/cn outline-none, A2-M6 compound :focus-within, A2-M7 .125rem, A2-M8 opacity: .0, A2-M10 content-[...], A2-M11 Vue :style '--x')
     assert.equal(
@@ -1878,9 +1883,10 @@ export function runSelfTest({
     const r27HookOut = join(scratch, "r27-hook-outside.json");
     mkdirSync(join(r27HookSymProj, ".claude"), { recursive: true });
     writeFileSync(r27HookOut, '{"keep":true}\n');
-    symlinkSync(r27HookOut, join(r27HookSymProj, ".claude/settings.json"));
-    assert.throws(() => installAgentHook({ agent: "claude", dir: r27HookSymProj }), /symlink|escapes/i);
-    assert.equal(readFileSync(r27HookOut, "utf8"), '{"keep":true}\n');
+    if (trySymlink(r27HookOut, join(r27HookSymProj, ".claude/settings.json"))) {
+      assert.throws(() => installAgentHook({ agent: "claude", dir: r27HookSymProj }), /symlink|escapes/i);
+      assert.equal(readFileSync(r27HookOut, "utf8"), '{"keep":true}\n');
+    }
 
     assert.equal(
       scanUiContent('@supports (background: url(data:image/png;base64,AAAA)) {\n  .btn { outline: none; }\n}\n.btn:focus-visible { outline: 2px solid currentColor; }', "r27h6.css").counts.floor,
@@ -1909,14 +1915,15 @@ export function runSelfTest({
     mkdirSync(join(r28SarifProj, "out"), { recursive: true });
     mkdirSync(r28SarifOutside, { recursive: true });
     writeFileSync(join(r28SarifProj, "ok.css"), ".ok { color: var(--fg); }\n");
-    symlinkSync(r28SarifOutside, join(r28SarifProj, "out/sym"));
-    const r28HookSelfPath = fileURLToPath(HOOK_MODULE_URL);
-    assert.equal(
-      spawnSync(process.execPath, [r28HookSelfPath, "check", r28SarifProj, "--sarif", join(r28SarifProj, "out/sym/evil.sarif")], { encoding: "utf8" }).status,
-      2,
-      "R28 A2-M2: dsaf-hook --sarif must reject symlink dir escape out of target root"
-    );
-    assert.equal(existsSync(join(r28SarifOutside, "evil.sarif")), false);
+    if (trySymlink(r28SarifOutside, join(r28SarifProj, "out/sym"), "dir")) {
+      const r28HookSelfPath = fileURLToPath(HOOK_MODULE_URL);
+      assert.equal(
+        spawnSync(process.execPath, [r28HookSelfPath, "check", r28SarifProj, "--sarif", join(r28SarifProj, "out/sym/evil.sarif")], { encoding: "utf8" }).status,
+        2,
+        "R28 A2-M2: dsaf-hook --sarif must reject symlink dir escape out of target root"
+      );
+      assert.equal(existsSync(join(r28SarifOutside, "evil.sarif")), false);
+    }
 
     // Round 29 regressions (A2-H1, A2-H2, A2-M4, A2-M5, A2-M6, A2-M7)
     assert.equal(
@@ -2836,16 +2843,18 @@ export function runSelfTest({
       writeFileSync(join(r48Out, "leak.css"), ".bad:focus { outline: none; color: #ff00aa; }\n");
       writeFileSync(join(r48Out, "sub/dir-leak.css"), ".dir-bad:focus { outline: none; }\n");
       writeFileSync(join(r48Repo, "src/ok.css"), ".ok:focus-visible { outline: 2px solid var(--focus); }\n");
-      symlinkSync(join(r48Out, "leak.css"), join(r48Repo, "src/leak-link.css"));
-      symlinkSync(join(r48Out, "sub"), join(r48Repo, "src/ext-dir"));
+      const r48FileSym = trySymlink(join(r48Out, "leak.css"), join(r48Repo, "src/leak-link.css"));
+      trySymlink(join(r48Out, "sub"), join(r48Repo, "src/ext-dir"), "dir");
       assert.equal(collectUiFiles(r48Repo).length, 1, "R48 A1-M1: collectUiFiles must ignore symlinks escaping target root");
       const r48DirRes = checkTarget(r48Repo, { tier: "all" });
       assert.equal(r48DirRes.filesScanned, 1);
       assert.equal(r48DirRes.passed, true);
-      const r48FileRes = checkTarget(join(r48Repo, "src/leak-link.css"), { tier: "all" });
-      assert.equal(r48FileRes.filesScanned, 1);
-      assert.equal(r48FileRes.counts.floor, 1);
-      assert.equal(r48FileRes.counts.reflex, 1);
+      if (r48FileSym) {
+        const r48FileRes = checkTarget(join(r48Repo, "src/leak-link.css"), { tier: "all" });
+        assert.equal(r48FileRes.filesScanned, 1);
+        assert.equal(r48FileRes.counts.floor, 1);
+        assert.equal(r48FileRes.counts.reflex, 1);
+      }
 
       // A2-H1: external --ds-css suppressions propagate to local Floor focus checks
       const r48ExtDir = join(r48Tmp, "ext-ds");
@@ -4277,10 +4286,10 @@ export function runSelfTest({
       writeFileSync(join(r68SymDir, "dist/sub/out.css"), ".b { width: 100vw; }\n");
       writeFileSync(join(r68SymDir, "tests/t.css"), ".c { outline: none; }\n");
       writeFileSync(join(r68SymDir, "src/ok.css"), "/* ok */\n");
-      symlinkSync(join(r68SymDir, "node_modules/pkg"), join(r68SymDir, "src/vendor-link"));
-      symlinkSync(join(r68SymDir, "dist/sub"), join(r68SymDir, "src/dist-link"));
-      symlinkSync(join(r68SymDir, "tests"), join(r68SymDir, "src/a-test-link"));
-      symlinkSync(join(r68SymDir, "node_modules/pkg/ui.css"), join(r68SymDir, "src/leaf-link.css"));
+      trySymlink(join(r68SymDir, "node_modules/pkg"), join(r68SymDir, "src/vendor-link"), "dir");
+      trySymlink(join(r68SymDir, "dist/sub"), join(r68SymDir, "src/dist-link"), "dir");
+      trySymlink(join(r68SymDir, "tests"), join(r68SymDir, "src/a-test-link"), "dir");
+      trySymlink(join(r68SymDir, "node_modules/pkg/ui.css"), join(r68SymDir, "src/leaf-link.css"));
       assert.deepEqual(
         collectUiFiles(r68SymDir).map((f) => f.rel),
         ["src/ok.css"],
@@ -9362,12 +9371,13 @@ export function runSelfTest({
         const postOutTarget = join(scratch, "r12-out-post.css");
         writeFileSync(postOutTarget, ".a { outline: none; }\n");
         const postSymInRepo = join(r12HookGit, "sub/link.css");
-        symlinkSync(postOutTarget, postSymInRepo);
-        assert.deepEqual(
-          runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: postSymInRepo }, cwd: r12HookGit })),
-          {},
-          "R12-SEC-L10: PostToolUse must ignore symlinked target inside cwd"
-        );
+        if (trySymlink(postOutTarget, postSymInRepo)) {
+          assert.deepEqual(
+            runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: postSymInRepo }, cwd: r12HookGit })),
+            {},
+            "R12-SEC-L10: PostToolUse must ignore symlinked target inside cwd"
+          );
+        }
 
         // R16-ENG-H1 + R16-SEC-M3 + R16-SEC-M4 + R16-ENG-M3 regressions
         const col2kCss = Array.from({ length: 2000 }, (_, i) => `.c${i} { color: #123456; }`).join("\n") + "\n";
@@ -9766,10 +9776,8 @@ export function runSelfTest({
         mkdirSync(r23Out, { recursive: true });
         mkdirSync(r23Repo, { recursive: true });
         writeFileSync(join(r23Out, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/no-outline-none-naked": "off" } }));
-        try {
-          symlinkSync(r23Out, join(r23Repo, "sym_out"));
-        } catch {}
-        if (lstatSync(join(r23Repo, "sym_out")).isSymbolicLink()) {
+        const r23SymOk = trySymlink(r23Out, join(r23Repo, "sym_out"), "dir");
+        if (r23SymOk && lstatSync(join(r23Repo, "sym_out")).isSymbolicLink()) {
           const r23SymNew = runHookStdin(
             JSON.stringify({
               hook_event_name: "PreToolUse",
@@ -10536,8 +10544,8 @@ export function runSelfTest({
       const ds1 = join(u16Dir, "ds.css");
       const ds1Link = join(u16Dir, "ds-link.css");
       writeFileSync(ds1, utf16Le(".focus-ring:focus-visible { outline: 2px solid #005fcc; }\n"));
-      symlinkSync(ds1, ds1Link);
-      const extBlocks = discoverExternalDsCss(u16Dir, [ds1, ds1Link]);
+      const ds1SymOk = trySymlink(ds1, ds1Link);
+      const extBlocks = discoverExternalDsCss(u16Dir, ds1SymOk ? [ds1, ds1Link] : [ds1]);
       assert.equal(extBlocks.length, 1, "S-83: realpath deduping prevents duplicate external DS blocks and decodes UTF-16 BOM");
       const compRes = buildProjectCompanionIndex([{ rel: "ds.css", full: ds1 }]);
       assert.equal(compRes.files, 1);
@@ -10703,23 +10711,24 @@ export function runSelfTest({
       const s207Link = join(s207Base, "alias");
       mkdirSync(join(s207Real, "ignored"), { recursive: true });
       mkdirSync(join(s207Real, "src"), { recursive: true });
-      symlinkSync(s207Real, s207Link);
-      writeFileSync(join(s207Real, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"] }));
-      const s207IgnFile = join(s207Link, "ignored", "bad.jsx");
-      const s207SrcFile = join(s207Link, "src", "bad.jsx");
-      const s207Bad = 'export const C = () => <div onClick={() => {}} />;\n';
-      writeFileSync(join(s207Real, "ignored", "bad.jsx"), s207Bad);
-      writeFileSync(join(s207Real, "src", "bad.jsx"), s207Bad);
-      assert.deepEqual(
-        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: realpathSync(s207Real), tool_input: { file_path: s207IgnFile } }), { tier: "all" }),
-        {},
-        "S2-07: symlink alias file_path honors ignores from realpath cwd"
-      );
-      assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: realpathSync(s207Real), tool_input: { file_path: s207SrcFile, content: s207Bad } }), { tier: "all" }).hookSpecificOutput?.permissionDecision,
-        "deny",
-        "S2-07: non-ignored file via symlink alias still gated"
-      );
+      if (trySymlink(s207Real, s207Link, "dir")) {
+        writeFileSync(join(s207Real, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"] }));
+        const s207IgnFile = join(s207Link, "ignored", "bad.jsx");
+        const s207SrcFile = join(s207Link, "src", "bad.jsx");
+        const s207Bad = 'export const C = () => <div onClick={() => {}} />;\n';
+        writeFileSync(join(s207Real, "ignored", "bad.jsx"), s207Bad);
+        writeFileSync(join(s207Real, "src", "bad.jsx"), s207Bad);
+        assert.deepEqual(
+          runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: realpathSync(s207Real), tool_input: { file_path: s207IgnFile } }), { tier: "all" }),
+          {},
+          "S2-07: symlink alias file_path honors ignores from realpath cwd"
+        );
+        assert.equal(
+          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: realpathSync(s207Real), tool_input: { file_path: s207SrcFile, content: s207Bad } }), { tier: "all" }).hookSpecificOutput?.permissionDecision,
+          "deny",
+          "S2-07: non-ignored file via symlink alias still gated"
+        );
+      }
 
       // S2-08: maskCssUrlsAndHeaders preserves #colors inside #{...} and ${...} in selector headers
       assert.deepEqual(
@@ -12234,6 +12243,225 @@ export function runSelfTest({
       assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x01, 0x02, 0x03])), null, "S7-15: 4-byte single NUL returns null");
       assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "S7-15 clean control: 4-byte BOM-less UTF-16LE decodes");
       assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "S7-15 clean control: 4-byte BOM-less UTF-16BE decodes");
+    }
+
+    // Round 8 audit regressions (S8-02, S8-06, S8-07, S8-08, S8-09, S8-10/C8-05, S8-20, S8-21, S8-23, S8-24):
+    {
+      // S8-02: maskTailwindQuotedContentPreservingLines O(N) EOF unclosed bracket caching & nested content-[...] masking
+      const s802PerfSrc = "content-[ ".repeat(16_000);
+      const s802T0 = performance.now();
+      const s802MaskedPerf = maskTailwindQuotedContentPreservingLines(s802PerfSrc);
+      const s802ScanPerf = scanUiContent(`<button className="${s802PerfSrc}">Go</button>`, "s802-perf.tsx", { tier: "all" });
+      const s802Elapsed = performance.now() - s802T0;
+      assert.equal(s802MaskedPerf, s802PerfSrc, "S8-02: unclosed content-[ leaves input unchanged in O(N)");
+      assert.equal(s802ScanPerf.active.length, 0);
+      assert.ok(s802Elapsed < 5000, `S8-02: 16k unclosed content-[ must finish in <5000ms (got ${s802Elapsed.toFixed(1)}ms)`);
+      const s802Nested = "content-[unclosed content-[bg-[#ff00aa]] outline-none";
+      assert.equal(
+        maskTailwindQuotedContentPreservingLines(s802Nested).replace(/\s+/g, " ").trim(),
+        "content-[unclosed outline-none",
+        "S8-02: nested valid content-[...] still masks cleanly after outer unclosed content-["
+      );
+      const s802NestedScan = scanUiContent(
+        '<button className="outline-none content-[unclosed content-[bg-[#ff00aa]]">Go</button>',
+        "s802-nested.tsx",
+        { tier: "all" }
+      );
+      assert.equal(s802NestedScan.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1);
+      assert.equal(s802NestedScan.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
+      const s802TailT0 = performance.now();
+      const s802TailRes = maskTailwindQuotedContentPreservingLines("content-[ ".repeat(16_000) + "content-[x] outline-none");
+      assert.ok(performance.now() - s802TailT0 < 5000, "S8-02: 16k unclosed content-[ + trailing content-[x] finishes in <5000ms");
+      assert.equal(s802TailRes.slice(-24).trim(), "outline-none", "S8-02: trailing content-[x] after 16k unclosed content-[ still masks");
+
+      // S8-06: splitTwColonSegmentsRaw skips outside-quote \ escapes
+      assert.deepEqual(
+        splitTwColonSegmentsRaw("[&[data-x=a\\'b]]:hover:bg-surface").map((seg) => seg.seg),
+        ["[&[data-x=a\\'b]]", "hover", "bg-surface"],
+        "S8-06: splitTwColonSegmentsRaw splits past outside-quote \\'"
+      );
+      assert.equal(
+        scanUiContent('<button className="disabled:opacity-50 [&[data-x=a\\\'b]]:hover:bg-surface">Go</button>', "s806-hov.tsx", { tier: "all" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-hover-on-disabled"
+        ).length,
+        1,
+        "S8-06: [&[data-x=a\\'b]]:hover:bg-surface is caught by dsaf/no-hover-on-disabled"
+      );
+      assert.equal(
+        scanUiContent('<button className="[&[data-x=a\\\'b]]:disabled:cursor-pointer">Go</button>', "s806-cur.tsx", { tier: "all" }).active.filter(
+          (f) => f.ruleId === "dsaf/disabled-cursor"
+        ).length,
+        1,
+        "S8-06: [&[data-x=a\\'b]]:disabled:cursor-pointer is caught by dsaf/disabled-cursor"
+      );
+      assert.deepEqual(
+        scanUiContent('<button className="disabled:opacity-50 [&[data-x=a\\\'b]]:enabled:hover:bg-surface [&[data-x=a\\\'b]]:disabled:cursor-not-allowed">Go</button>', "s806-ok.tsx", {
+          tier: "all",
+        }).active.filter((f) => f.ruleId === "dsaf/no-hover-on-disabled" || f.ruleId === "dsaf/disabled-cursor"),
+        [],
+        "S8-06 clean control: guarded hover and safe disabled cursor pass"
+      );
+
+      // S8-07: extractClassAttributes Svelte loop skips outside-quote \ escapes so content-[a\'b] does not swallow {expr}
+      assert.equal(
+        scanUiContent('<div class="content-[a\\\'b] {ok ? \'outline-none\' : \'\'}">x</div>\n', "s807-bad.svelte", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-outline-none-naked"
+        ).length,
+        1,
+        "S8-07: Svelte content-[a\\'b] does not swallow {ok ? 'outline-none' : ''}"
+      );
+      assert.deepEqual(
+        scanUiContent('<div class="content-[a\\\'b] {ok ? \'px-2\' : \'\'}">x</div>\n', "s807-ok.svelte", { tier: "floor" }).active,
+        [],
+        "S8-07 clean control: Svelte content-[a\\'b] with safe branch passes"
+      );
+
+      // S8-08: coversRemoval runs findConditionalKillers for wrapperMatch replacements too
+      for (const badCls of [
+        "focus-within:ring-2 dark:focus-within:shadow-none [&_input]:outline-none",
+        "has-[:focus]:ring-2 dark:has-[:focus]:shadow-none [&_input]:outline-none",
+      ]) {
+        assert.equal(analyzeTailwindOutline(badCls).naked, true, `S8-08 failing: ${badCls}`);
+        assert.equal(
+          scanUiContent(`<div className="${badCls}"><input /></div>`, "s808-bad.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ).length,
+          1,
+          `S8-08 failing JSX: ${badCls}`
+        );
+      }
+      for (const okCls of [
+        "focus-within:ring-2 dark:focus-within:shadow-none dark:focus-within:outline-2 [&_input]:outline-none",
+        "has-[:focus]:ring-2 dark:has-[:focus]:shadow-none dark:[&_input]:focus-visible:ring-2 [&_input]:outline-none",
+      ]) {
+        assert.equal(analyzeTailwindOutline(okCls).naked, false, `S8-08 clean: ${okCls}`);
+        assert.deepEqual(
+          scanUiContent(`<div className="${okCls}"><input /></div>`, "s808-ok.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ),
+          [],
+          `S8-08 clean JSX: ${okCls}`
+        );
+      }
+
+      // S8-09: scanCssTemplateSpanFloor dynamic ${...} 100vw respects gutter cap & viewport-layer exemptions
+      for (const okTpl of [
+        'const Box = styled.div`max-width: ${full ? "calc(100vw - 32px)" : "100%"};`;',
+        'const Box = styled.div`position: fixed; width: ${full ? "100vw" : "100%"};`;',
+        'const Global = createGlobalStyle`dialog[open] { width: ${full ? "100vw" : "100%"}; }`;',
+      ]) {
+        assert.deepEqual(
+          scanUiContent(okTpl, "s809-ok.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-100vw"),
+          [],
+          `S8-09 clean: ${okTpl}`
+        );
+      }
+      for (const badTpl of [
+        'const Box = styled.div`width: ${full ? "100vw" : "100%"};`;',
+        'const Box = styled.div`max-width: ${full ? "calc(100vw - 4px)" : "100%"};`;',
+      ]) {
+        assert.equal(
+          scanUiContent(badTpl, "s809-bad.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-100vw").length,
+          1,
+          `S8-09 failing: ${badTpl}`
+        );
+      }
+
+      // S8-10 / C8-05: projectMdxAsAstro balances nested lowercase non-self-closing <code> tags with O(N) noCloseCodeFrom caching
+      assert.deepEqual(
+        scanUiContent('<code><code>x</code><img src="/e.png" /></code>\n', "s810-ok.mdx", { tier: "floor" }).active,
+        [],
+        "S8-10: nested <code><code>x</code><img .../></code> keeps img inside outer <code>"
+      );
+      assert.deepEqual(
+        scanUiContent('<code><code /><img src="/e.png" /></code>\n', "s810-sc.mdx", { tier: "floor" }).active,
+        [],
+        "S8-10: self-closing <code /> inside <code> does not close outer <code> early"
+      );
+      const s810Outer = '<Link>\n<code><code>x</code><img src="/e.png" /></code>\n\n    <span style={{ color: "#ff00aa" }} />\n</Link>\n';
+      const s810OuterRes = scanUiContent(s810Outer, "s810-outer.mdx", { tier: "all" }).active;
+      assert.equal(s810OuterRes.filter((f) => f.ruleId === "dsaf/a11y-image-alt").length, 0);
+      assert.equal(s810OuterRes.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+      assert.equal(
+        scanUiContent('<code><code>x</code></code><img src="/e.png" />\n', "s810-bad.mdx", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/a11y-image-alt"
+        ).length,
+        1,
+        "S8-10 failing control: img after outer </code> is still checked"
+      );
+      const s810PerfT0 = performance.now();
+      const s810MixedUnclosed = "<code>x\n".repeat(30_000) + '<code><img src="/e.png" /></code>\n';
+      const s810Proj = projectMdxAsAstro(s810MixedUnclosed);
+      const s810Elapsed = performance.now() - s810PerfT0;
+      assert.equal(s810Proj.length, s810MixedUnclosed.length);
+      assert.ok(s810Elapsed < 5000, `S8-10: 30k unclosed <code> + trailing valid <code> must finish in <5000ms (got ${s810Elapsed.toFixed(1)}ms)`);
+      assert.deepEqual(scanUiContent(s810MixedUnclosed, "s810-tail.mdx", { tier: "floor" }).active, [], "S8-10: trailing closed <code> after unclosed <code> still masks");
+
+      // S8-20: namedColorsInValue skips unquoted \ escapes inside skipBalanced and outer loop
+      assert.deepEqual(namedColorsInValue("url(/a\\) red)"), [], "S8-20: escaped ) inside url() does not expose red");
+      assert.deepEqual(
+        namedColorsInValue("url(/a\\) red) green"),
+        [{ word: "green", index: 14 }],
+        "S8-20: color after url(/a\\) red) is still detected"
+      );
+      assert.deepEqual(namedColorsInValue("\\'blue"), [{ word: "blue", index: 2 }], "S8-20: outer escaped quote does not swallow color");
+      assert.deepEqual(namedColorsInValue("\\red"), [], "S8-20: outer escaped ident start does not match named color");
+
+      // S8-21: style-object-color matchParens skips unquoted \ escapes
+      assert.equal(colorLiteralIn("url(/a\\(#ff0000)"), null, "S8-21: url(/a\\(#ff0000) keeps url balanced and masked");
+      assert.equal(colorLiteralIn("url(/a\\)#ff0000)"), null, "S8-21: url(/a\\)#ff0000) keeps url balanced and masked");
+      assert.equal(colorLiteralIn("url(/a\\) rgb(1, 2, 3))"), null, "S8-21: url(/a\\) rgb(...)) stays masked");
+      assert.equal(colorLiteralIn("url(/a\\)x) #ff0000"), "#ff0000", "S8-21 clean control: color after url() still detected");
+
+      // S8-23: shadow-transparent & cancelling invisible bg-* / shadow-* tokens in collectTwAltFocusIndicators
+      assert.equal(isInvisibleTwFocusUtility("focus:shadow-transparent"), true, "S8-23: shadow-transparent is invisible");
+      assert.equal(isInvisibleTwFocusUtility("focus:shadow-transparent/50"), true, "S8-23: shadow-transparent/50 is invisible");
+      for (const badAltCls of [
+        "focus:outline-none focus:shadow-transparent",
+        "focus:outline-none focus:shadow-md focus:shadow-transparent",
+        "focus:outline-none focus:bg-blue-500 focus:bg-transparent",
+        "focus:outline-none focus:bg-blue-500 focus:bg-blue-500/0",
+        "focus:outline-none focus:bg-blue-500 dark:focus:bg-transparent",
+        "data-[highlighted]:outline-none data-[highlighted]:shadow-md data-[highlighted]:shadow-transparent",
+        "data-[highlighted]:outline-none data-[highlighted]:shadow-md data-[highlighted]:shadow-none",
+        "data-[highlighted]:outline-none data-[highlighted]:bg-blue-500 data-[highlighted]:bg-transparent",
+      ]) {
+        assert.equal(analyzeTailwindOutline(badAltCls).naked, true, `S8-23 failing: ${badAltCls}`);
+      }
+      for (const okAltCls of [
+        "focus:outline-none focus:bg-transparent focus:bg-blue-500",
+        "focus:outline-none bg-transparent focus:bg-blue-500",
+        "focus:outline-none focus:bg-blue-500 dark:focus:bg-transparent dark:focus:bg-slate-800",
+        "focus:outline-none focus:bg-blue-500 dark:focus:bg-transparent dark:focus:ring-2",
+        "data-[highlighted]:outline-none data-[highlighted]:shadow-transparent data-[highlighted]:shadow-md",
+      ]) {
+        assert.equal(analyzeTailwindOutline(okAltCls).naked, false, `S8-23 clean: ${okAltCls}`);
+      }
+
+      // S8-24: scanPhysicalStylePropsForRtl honors rtlIndex() text-align mirror across all selector branches
+      for (const okCss of [
+        '.a { text-align: left; }\n[dir="rtl"] .a { text-align: right; }\n',
+        '.a { text-align: right; }\n:dir(rtl) .a { text-align: left; }\n',
+        '.a { text-align: left; }\n[dir="rtl"] .a { text-align: start; }\n',
+        '.a, .b { text-align: left; }\n[dir="rtl"] .a { text-align: right; }\n[dir="rtl"] .b { text-align: right; }\n',
+      ]) {
+        assert.equal(
+          scanUiContent(okCss, "s824-ok.css", { tier: "reflex", rtl: true }).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+          0,
+          `S8-24 clean: ${okCss.trim()}`
+        );
+      }
+      for (const badCss of [
+        '.a, .b { text-align: left; }\n[dir="rtl"] .a { text-align: right; }\n',
+        '.a { text-align: left; }\n[dir="rtl"] .a { text-align: left; }\n',
+        '.a { text-align: left; }\n[dir="rtl"] .a { margin-right: 0; }\n',
+      ]) {
+        assert.equal(
+          scanUiContent(badCss, "s824-bad.css", { tier: "reflex", rtl: true }).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+          1,
+          `S8-24 failing: ${badCss.trim()}`
+        );
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

@@ -28,7 +28,7 @@ import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
-import { collectMcpTargets, stripYamlComments } from "./update.mjs";
+import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
@@ -84,15 +84,18 @@ function isDsafReportJson(absPath) {
     const st = statSync(absPath);
     if (!st.isFile()) return false;
     if (st.size <= 2_000_000) {
-      const parsed = JSON.parse(readFileSync(absPath, "utf8").replace(/^\uFEFF/, ""));
+      const decoded = decodeSourceBytes(readFileSync(absPath));
+      if (decoded === null) return false;
+      const parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
       return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.schema === "string" && /^dsaf-/i.test(parsed.schema));
     }
     const buf = Buffer.alloc(1024);
     const fd = openSync(absPath, "r");
     try {
       const n = readSync(fd, buf, 0, 1024, 0);
-      const head = buf.slice(0, n).toString("utf8");
-      return /"schema"\s*:\s*"dsaf-/i.test(head);
+      const head = decodeSourceBytes(buf.subarray(0, n));
+      if (head === null) return false;
+      return /"schema"\s*:\s*"dsaf-/i.test(head.replace(/^\uFEFF/, ""));
     } finally {
       closeSync(fd);
     }
@@ -204,8 +207,8 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
           if (isDsafReportJson(full)) continue;
           try {
             if (statSync(full).size > 2_000_000) continue;
-            const rawJson = readFileSync(full, "utf8").replace(/^\uFEFF/, "");
-            if (!hasDesignTokenEvidence(rawJson).valid) continue;
+            const rawJson = decodeSourceBytes(readFileSync(full));
+            if (rawJson === null || !hasDesignTokenEvidence(rawJson.replace(/^\uFEFF/, "")).valid) continue;
           } catch {
             continue;
           }
@@ -534,7 +537,17 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
         });
         continue;
       }
-      parsed = JSON.parse(readFileSync(cand.absPath, "utf8").replace(/^\uFEFF/, ""));
+      const decoded = decodeSourceBytes(readFileSync(cand.absPath));
+      if (decoded === null) {
+        malformed.push({
+          source: cand.displayRel,
+          entry: "json",
+          path: cand.displayRel,
+          reason: "Invalid JSON: binary or unsupported text encoding.",
+        });
+        continue;
+      }
+      parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       malformed.push({
         source: cand.displayRel,
@@ -664,7 +677,11 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(cand.absPath, "utf8").replace(/^\uFEFF/, ""));
+      const decoded = decodeSourceBytes(readFileSync(cand.absPath));
+      if (decoded === null) {
+        throw new Error("binary or unsupported text encoding");
+      }
+      parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       throw new Error(`Invalid JSON in ${cand.displayRel}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -762,11 +779,18 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   };
 }
 
-const CMD_SEP_SRC = String.raw`(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+`;
-const CMD_TAIL_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_SRC}(?:--${CMD_SEP_SRC})?`;
-const HOOK_CMD_RE = new RegExp(`(@cyberskill\\/dsaf@[^\\s"'\`\\\\]+|dsaf(?:\\.mjs)?)${CMD_TAIL_SRC}hook\\b`, "gi");
-const CI_GATE_CMD_RE = new RegExp(
-  `(@cyberskill\\/dsaf@[^\\s"'\`\\\\]+|dsaf(?:\\.mjs)?)${CMD_TAIL_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
+const CMD_TARGET_SRC = String.raw`(@cyberskill\/dsaf@[^\s"'\`\\/]+|dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)`;
+const CMD_SEP_ESC_SRC = String.raw`(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+`;
+const CMD_TAIL_ESC_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_ESC_SRC}(?:--${CMD_SEP_ESC_SRC})?`;
+const CMD_SEP_PLAIN_SRC = String.raw`(?:\\\r?\n|\s)+`;
+const CMD_TAIL_PLAIN_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_PLAIN_SRC}(?:--${CMD_SEP_PLAIN_SRC})?`;
+const HOOK_CMD_RE = new RegExp(`${CMD_TARGET_SRC}${CMD_TAIL_ESC_SRC}hook\\b`, "gi");
+const CI_GATE_CMD_ESC_RE = new RegExp(
+  `${CMD_TARGET_SRC}${CMD_TAIL_ESC_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
+  "gi"
+);
+const CI_GATE_CMD_PLAIN_RE = new RegExp(
+  `${CMD_TARGET_SRC}${CMD_TAIL_PLAIN_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
   "gi"
 );
 
@@ -779,16 +803,16 @@ function isOddBackslashControlBoundary(text, idx) {
   return bs % 2 === 1;
 }
 
-function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true) {
   if (idx === 0) return true;
   const prev = text[idx - 1];
   if (isPkgSpec) {
     if (!/[A-Za-z0-9_.@\\/-]/.test(prev)) return true;
-    return isOddBackslashControlBoundary(text, idx);
+    return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
   }
   if (prev !== "/" && prev !== "\\") {
     if (/[A-Za-z0-9_.@-]/.test(prev)) {
-      return isOddBackslashControlBoundary(text, idx);
+      return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
     }
     return true;
   }
@@ -805,11 +829,15 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
     while (pos > 0 && !/[/\\\s"'`;|&()=<>,{}\[\]]/.test(text[pos - 1])) {
       pos--;
     }
-    if (pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
+    if (allowBackslashControl && pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
       let bs = 0;
       for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
       const rest = text.slice(pos + 1, end);
-      if (bs % 2 === 1 && end - pos > 1 && (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === "..")) {
+      if (
+        bs % 2 === 1 &&
+        end - pos > 1 &&
+        (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === ".." || rest === "dsaf" || rest === "bin")
+      ) {
         pos++;
       }
     }
@@ -819,47 +847,299 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
     if (pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
   }
   if (segs.length === 0) return false;
-  const nmIdx = segs.findIndex((s) => s.toLowerCase() === "node_modules");
-  if (nmIdx !== -1) {
-    if (nmIdx === 0) return false;
-    const topEntry = segs[nmIdx - 1];
-    const topLow = topEntry.toLowerCase();
-    if (topLow === ".bin") {
-      if (nmIdx !== 1) return false;
-      if (segs[nmIdx + 2]?.toLowerCase() === ".pnpm") {
-        const pnpmEntry = (segs[nmIdx + 1] || "").toLowerCase();
-        return pnpmEntry.startsWith("@cyberskill+dsaf@") || pnpmEntry.startsWith("dsaf@");
+  if (segs.length >= 64 && pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) return false;
+
+  const rawSegs = segs.reverse();
+  const norm = [];
+  for (const s of rawSegs) {
+    if (s === ".") continue;
+    if (s === "..") {
+      if (norm.length > 0 && norm[norm.length - 1] !== "..") norm.pop();
+      else norm.push("..");
+      continue;
+    }
+    norm.push(s);
+  }
+
+  let lastNmIdx = -1;
+  for (let i = norm.length - 1; i >= 0; i--) {
+    if (norm[i].toLowerCase() === "node_modules") {
+      lastNmIdx = i;
+      break;
+    }
+  }
+  if (lastNmIdx !== -1) {
+    const afterNm = norm.slice(lastNmIdx + 1);
+    if (afterNm.length === 0) return false;
+    const pkg0 = afterNm[0];
+    const pkg0Low = pkg0.toLowerCase();
+    if (pkg0Low === ".bin") {
+      if (afterNm.length !== 1) return false;
+      const prefix = norm.slice(0, lastNmIdx);
+      let lastPnpmIdx = -1;
+      for (let i = prefix.length - 1; i >= 0; i--) {
+        if (prefix[i].toLowerCase() === ".pnpm") {
+          lastPnpmIdx = i;
+          break;
+        }
       }
-      return true;
+      if (lastPnpmIdx !== -1) {
+        if (lastPnpmIdx !== prefix.length - 2) return false;
+        const pnpmEntry = (prefix[lastPnpmIdx + 1] || "").toLowerCase();
+        if (!pnpmEntry.startsWith("@cyberskill+dsaf@") && !pnpmEntry.startsWith("dsaf@")) return false;
+        const beforePnpm =
+          lastPnpmIdx > 0 && prefix[lastPnpmIdx - 1].toLowerCase() === "node_modules"
+            ? prefix.slice(0, lastPnpmIdx - 1)
+            : prefix.slice(0, lastPnpmIdx);
+        return !beforePnpm.some((s) => s.toLowerCase() === "node_modules");
+      }
+      return !prefix.some((s) => s.toLowerCase() === "node_modules");
     }
-    if (topEntry.startsWith("@")) {
-      return nmIdx >= 2 && topLow === "@cyberskill" && segs[nmIdx - 2].toLowerCase() === "dsaf";
+    if (pkg0.startsWith("@")) {
+      return afterNm.length >= 2 && pkg0Low === "@cyberskill" && afterNm[1].toLowerCase() === "dsaf";
     }
-    return topLow === "dsaf";
+    return pkg0Low === "dsaf";
   }
-  const firstLow = segs[0].toLowerCase();
-  const rest = firstLow === "bin" || firstLow === ".bin" ? segs.slice(1) : segs;
-  if (rest.length === 0) return true;
-  const scopeIdx = rest.findIndex((s) => s.startsWith("@"));
-  if (scopeIdx !== -1) {
-    const scopeLow = rest[scopeIdx].toLowerCase();
-    if (scopeIdx === 0) {
-      return rest.length === segs.length && scopeLow === "@cyberskill";
+
+  for (let i = 0; i < norm.length; i++) {
+    if (norm[i].toLowerCase() === ".pnpm") {
+      const pnpmEntry = (norm[i + 1] || "").toLowerCase();
+      if (!pnpmEntry.startsWith("@cyberskill+dsaf@") && !pnpmEntry.startsWith("dsaf@")) return false;
     }
-    return scopeLow === "@cyberskill" && rest[scopeIdx - 1].toLowerCase() === "dsaf";
   }
-  if (rest[0].includes("@")) return false;
-  return true;
+
+  const lastLow = norm.length > 0 ? norm[norm.length - 1].toLowerCase() : "";
+  const trimmed = lastLow === "bin" || lastLow === ".bin" ? norm.slice(0, -1) : norm;
+  if (trimmed.length === 0) return true;
+  const parentLow = trimmed[trimmed.length - 1].toLowerCase();
+  if (parentLow === "@cyberskill") {
+    return trimmed.length === 1 && trimmed.length === norm.length;
+  }
+  if (parentLow === "dsaf") {
+    if (trimmed.length >= 2) {
+      const prevSegLow = trimmed[trimmed.length - 2].toLowerCase();
+      if (prevSegLow.startsWith("@") || prevSegLow.includes("@")) {
+        return prevSegLow === "@cyberskill";
+      }
+    }
+    return true;
+  }
+  return parentLow === "..";
 }
 
-function hasMatchingDsafCommand(text, cmdRe) {
+function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
   if (!text) return false;
   cmdRe.lastIndex = 0;
   let m;
   while ((m = cmdRe.exec(text)) !== null) {
-    if (hasValidDsafCommandPrefix(text, m.index, m[1].startsWith("@"))) return true;
+    if (hasValidDsafCommandPrefix(text, m.index, m[1].startsWith("@"), allowBackslashControl)) return true;
   }
   return false;
+}
+
+function splitYamlDoubleQuotedScalars(raw) {
+  const entries = splitYamlDocumentLines(raw);
+  const doubleQuoted = [];
+  const otherParts = [];
+  let activeQuote = null;
+  let dqBuf = "";
+  let flowDepth = 0;
+  let plainParentIndent = null;
+
+  for (let lineIdx = 0; lineIdx < entries.length; lineIdx++) {
+    const { code, eol, inBlockScalar } = entries[lineIdx];
+    if (inBlockScalar) {
+      if (activeQuote === '"') {
+        otherParts.push(dqBuf);
+        dqBuf = "";
+      }
+      activeQuote = null;
+      plainParentIndent = null;
+      otherParts.push(code, eol);
+      continue;
+    }
+    const isBlank = /^[ \t\r]*$/.test(code);
+    if (isBlank) {
+      if (activeQuote === '"') {
+        dqBuf += code + eol;
+        otherParts.push(eol);
+      } else {
+        otherParts.push(code, eol);
+      }
+      continue;
+    }
+
+    const leadingIndent = (/^ */.exec(code)?.[0] || "").length;
+    const isDocMarker = /^(?:---|\.\.\.)(?:\s|$)/.test(code.slice(leadingIndent));
+    if (activeQuote === null && flowDepth === 0 && plainParentIndent !== null) {
+      if (leadingIndent <= plainParentIndent || isDocMarker) {
+        plainParentIndent = null;
+      }
+    }
+    if (activeQuote === null && flowDepth === 0 && isDocMarker) {
+      plainParentIndent = null;
+      otherParts.push(code, eol);
+      continue;
+    }
+
+    let canStartScalar = activeQuote === null && plainParentIndent === null;
+    let inPlainOnLine = activeQuote === null && plainParentIndent !== null;
+    let seenMappingColon = false;
+    let justClosedQuote = false;
+    let lineNodeIndent = leadingIndent;
+    let plainSegStart = leadingIndent;
+    let outLine = "";
+
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (activeQuote === '"') {
+        dqBuf += ch;
+        if (ch === "\\" && i + 1 < code.length) {
+          dqBuf += code[i + 1];
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          doubleQuoted.push(dqBuf);
+          dqBuf = "";
+          activeQuote = null;
+          justClosedQuote = true;
+          canStartScalar = false;
+        }
+        continue;
+      }
+      if (activeQuote === "'") {
+        outLine += ch;
+        if (ch === "'") {
+          if (code[i + 1] === "'") {
+            outLine += "'";
+            i++;
+            continue;
+          }
+          activeQuote = null;
+          justClosedQuote = true;
+          canStartScalar = false;
+        }
+        continue;
+      }
+
+      if (ch === " " || ch === "\t" || ch === "\r" || (i === 0 && ch === "\uFEFF")) {
+        outLine += ch;
+        continue;
+      }
+
+      if ((ch === "[" || ch === "{") && canStartScalar) {
+        flowDepth++;
+        outLine += ch;
+        canStartScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if ((ch === "]" || ch === "}") && flowDepth > 0) {
+        flowDepth--;
+        outLine += ch;
+        canStartScalar = false;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        continue;
+      }
+      if (ch === "," && flowDepth > 0) {
+        outLine += ch;
+        canStartScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (
+        ch === "-" &&
+        canStartScalar &&
+        flowDepth === 0 &&
+        (i + 1 >= code.length || code[i + 1] === " " || code[i + 1] === "\t" || code[i + 1] === "\r")
+      ) {
+        outLine += ch;
+        lineNodeIndent = i;
+        canStartScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (ch === ":" && !seenMappingColon) {
+        const nextCh = code[i + 1];
+        const isMapSep =
+          nextCh === undefined ||
+          nextCh === " " ||
+          nextCh === "\t" ||
+          nextCh === "\r" ||
+          (flowDepth > 0 && justClosedQuote);
+        if (isMapSep) {
+          outLine += ch;
+          if (inPlainOnLine) lineNodeIndent = plainSegStart;
+          seenMappingColon = true;
+          canStartScalar = true;
+          inPlainOnLine = false;
+          justClosedQuote = false;
+          continue;
+        }
+      }
+      if (canStartScalar && (ch === "&" || ch === "!" || ch === "*")) {
+        outLine += ch;
+        while (i + 1 < code.length && !/[\s,\[\]{}]/.test(code[i + 1])) {
+          i++;
+          outLine += code[i];
+        }
+        justClosedQuote = false;
+        continue;
+      }
+      if (canStartScalar && ch === '"') {
+        activeQuote = '"';
+        dqBuf = '"';
+        canStartScalar = false;
+        justClosedQuote = false;
+        outLine += " ";
+        continue;
+      }
+      if (canStartScalar && ch === "'") {
+        activeQuote = "'";
+        canStartScalar = false;
+        justClosedQuote = false;
+        outLine += ch;
+        continue;
+      }
+
+      if (!inPlainOnLine) plainSegStart = i;
+      outLine += ch;
+      canStartScalar = false;
+      inPlainOnLine = true;
+      justClosedQuote = false;
+    }
+
+    if (activeQuote === '"') {
+      dqBuf += eol;
+      otherParts.push(outLine, eol);
+    } else {
+      otherParts.push(outLine, eol);
+    }
+    if (activeQuote === null && flowDepth === 0) {
+      plainParentIndent = inPlainOnLine ? lineNodeIndent : null;
+    }
+  }
+  if (activeQuote === '"' && dqBuf) {
+    otherParts.push(dqBuf);
+  }
+  return { doubleQuoted, otherText: otherParts.join("") };
+}
+
+function hasMatchingDsafWorkflowCommand(raw) {
+  if (!raw) return false;
+  const { doubleQuoted, otherText } = splitYamlDoubleQuotedScalars(raw);
+  for (const dq of doubleQuoted) {
+    if (hasMatchingDsafCommand(dq, CI_GATE_CMD_ESC_RE, true)) return true;
+  }
+  return hasMatchingDsafCommand(otherText, CI_GATE_CMD_PLAIN_RE, false);
 }
 
 export function runDoctor(targetDir = ".", options = {}) {
@@ -896,7 +1176,7 @@ export function runDoctor(targetDir = ".", options = {}) {
     if (!isRegularFile(p)) return null;
     const st = statSync(p);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(p, "utf8");
+    return decodeSourceBytes(readFileSync(p));
   };
 
   // 1. CLI & guardrail parity
@@ -953,8 +1233,19 @@ export function runDoctor(targetDir = ".", options = {}) {
 
   // 2. Token & DESIGN/AGENTS doc freshness
   const tokenFiles = findTokenFiles(root);
-  const designDoc = [".dsaf-guardrails/AGENTS-dsaf-rules.md", "DESIGN.md", "design.md", "AGENTS.md"].find((p) => isRegularFile(join(root, p)));
-  const designMdFile = ["DESIGN.md", "design.md"].find((p) => isRegularFile(join(root, p))) || null;
+  let rootEntryNames = [];
+  try {
+    rootEntryNames = readdirSync(root);
+  } catch {}
+  const designMdCandidates = [
+    ...rootEntryNames.filter((n) => n === "DESIGN.md"),
+    ...rootEntryNames.filter((n) => n === "design.md"),
+    ...rootEntryNames.filter((n) => n !== "DESIGN.md" && n !== "design.md" && n.toLowerCase() === "design.md"),
+  ];
+  const designMdFile = designMdCandidates.find((p) => isRegularFile(join(root, p))) || null;
+  const designDoc = [".dsaf-guardrails/AGENTS-dsaf-rules.md", ...(designMdFile ? [designMdFile] : []), "AGENTS.md"].find((p) =>
+    isRegularFile(join(root, p))
+  );
   let designMdSummary = null;
   if (designMdFile) {
     try {
@@ -1124,7 +1415,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       return (
         /(?:(?<![A-Za-z0-9_@./\\-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs)/i.test(
           active
-        ) || hasMatchingDsafCommand(active, CI_GATE_CMD_RE)
+        ) || hasMatchingDsafWorkflowCommand(raw)
       );
     } catch {
       return false;
@@ -1634,7 +1925,14 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: "Provenance file exceeds 5 MB limit." });
         continue;
       }
-      doc = JSON.parse(readFileSync(abs, "utf8").replace(/^\uFEFF/, ""));
+      const decoded = decodeSourceBytes(readFileSync(abs));
+      if (decoded === null) {
+        if (!filterOpts?.skipMalformedManifest?.(provRel, baseRel)) {
+          malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: "Invalid JSON: binary or unsupported text encoding." });
+        }
+        continue;
+      }
+      doc = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       if (!filterOpts?.skipMalformedManifest?.(provRel, baseRel)) {
         malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: `Invalid JSON: ${err.message}` });
@@ -1790,7 +2088,11 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
     if (statSync(manifestAbs).size > 5_000_000) {
       throw new Error(`Manifest file exceeds 5 MB limit: ${reportedManifest}`);
     }
-    manifestDoc = JSON.parse(readFileSync(manifestAbs, "utf8").replace(/^\uFEFF/, ""));
+    const decoded = decodeSourceBytes(readFileSync(manifestAbs));
+    if (decoded === null) {
+      throw new Error("Binary or unsupported text encoding.");
+    }
+    manifestDoc = JSON.parse(decoded.replace(/^\uFEFF/, ""));
   } catch (err) {
     return {
       manifestFound: true,
@@ -1967,7 +2269,7 @@ export function integrityFindings(targetDir, options = {}) {
     if (!isRegularFile(p)) return null;
     const st = statSync(p);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(p, "utf8");
+    return decodeSourceBytes(readFileSync(p));
   };
   const { cleanScope, scopedRoot } = resolveDoctorScope(root, options.scope);
   const out = [];

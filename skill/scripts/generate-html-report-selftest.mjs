@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDsafGeneratedText } from "./config.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   HTML_REPORT_MODULE_URL,
@@ -120,14 +121,18 @@ export function runSelfTest({
     const r25CliSym = join(r25Scratch, "html-cli-sym.mjs");
     writeFileSync(r25In, JSON.stringify(baseSummary), "utf8");
     writeFileSync(r25Secret, "<!-- untouched -->");
-    symlinkSync(r25Secret, r25SymOut);
-    symlinkSync(htmlSelfPath, r25CliSym);
+    const r25SymOutOk = trySymlink(r25Secret, r25SymOut, "file");
+    const r25CliSymOk = trySymlink(htmlSelfPath, r25CliSym, "file");
     assert.equal(spawnSync(process.execPath, [htmlSelfPath, "--input", r25In, "--out", "report.html", "--preview-href", "   "], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [htmlSelfPath, "--input", r25In, "--out", "report.html", "--title", "   "], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [htmlSelfPath, "--input", r25In, "--out", r25Scratch], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [htmlSelfPath, "--input", r25In, "--out", r25SymOut], { encoding: "utf8" }).status, 2);
-    assert.equal(readFileSync(r25Secret, "utf8"), "<!-- untouched -->");
-    assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (r25SymOutOk) {
+      assert.equal(spawnSync(process.execPath, [htmlSelfPath, "--input", r25In, "--out", r25SymOut], { encoding: "utf8" }).status, 2);
+      assert.equal(readFileSync(r25Secret, "utf8"), "<!-- untouched -->");
+    }
+    if (r25CliSymOk) {
+      assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
   } finally {
     rmSync(r25Scratch, { recursive: true, force: true });
   }
@@ -318,12 +323,7 @@ export function runSelfTest({
     writeFileSync(join(outsideSub, "outside-fail.png"), pngBytes);
     const bigPngPath = join(baseSub, "oversized.png");
     writeFileSync(bigPngPath, Buffer.concat([pngBytes, Buffer.alloc(512 * 1024 + 16, 0)]));
-    let symShotOk = true;
-    try {
-      symlinkSync(join(outsideSub, "outside-fail.png"), join(baseSub, "sym-escape.png"));
-    } catch {
-      symShotOk = false;
-    }
+    const symShotOk = trySymlink(join(outsideSub, "outside-fail.png"), join(baseSub, "sym-escape.png"), "file");
     const inlineHtml = renderHtmlReport(
       {
         ...baseSummary,
@@ -364,12 +364,7 @@ export function runSelfTest({
     mkdirSync(c05Out, { recursive: true });
     const c05ExtInput = join(outsideSub, "ext-summary.json");
     writeFileSync(c05ExtInput, JSON.stringify(baseSummary));
-    let c05SymOk = true;
-    try {
-      symlinkSync(c05Out, join(c05Repo, "sym"));
-    } catch {
-      c05SymOk = false;
-    }
+    const c05SymOk = trySymlink(c05Out, join(c05Repo, "sym"), "dir");
     if (c05SymOk) {
       const c05Cli = spawnSync(
         process.execPath,
@@ -421,14 +416,29 @@ export function runSelfTest({
       "C5-01 control: malformed BOM JSON must still exit 2"
     );
 
+    // C8-08: UTF-16LE/BE BOM --input JSON decodes cleanly; binary --input exits 2
+    const sumJson = JSON.stringify(baseSummary);
+    const u16LeIn = join(w8Scratch, "u16le-summary.json");
+    const u16BeIn = join(w8Scratch, "u16be-summary.json");
+    const binIn = join(w8Scratch, "bin-summary.json");
+    const u16LeOut = join(w8Scratch, "u16le-report.html");
+    const u16BeOut = join(w8Scratch, "u16be-report.html");
+    writeFileSync(u16LeIn, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(sumJson, "utf16le")]));
+    writeFileSync(u16BeIn, Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(sumJson, "utf16le").swap16()]));
+    writeFileSync(binIn, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+    const u16LeCli = spawnSync(process.execPath, [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", u16LeIn, "--out", u16LeOut], { encoding: "utf8" });
+    assert.equal(u16LeCli.status, 0, `C8-08: UTF-16LE --input must succeed: ${u16LeCli.stderr}`);
+    assert.match(readFileSync(u16LeOut, "utf8"), /DSAF Audit Report/);
+    const u16BeCli = spawnSync(process.execPath, [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", u16BeIn, "--out", u16BeOut], { encoding: "utf8" });
+    assert.equal(u16BeCli.status, 0, `C8-08: UTF-16BE --input must succeed: ${u16BeCli.stderr}`);
+    assert.match(readFileSync(u16BeOut, "utf8"), /DSAF Audit Report/);
+    const binCli = spawnSync(process.execPath, [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", binIn, "--out", join(w8Scratch, "bin.html")], { encoding: "utf8" });
+    assert.equal(binCli.status, 2, "C8-08 control: binary --input must exit 2");
+
     // C5-17: --input validation stderr errors escape ANSI and control characters
     const ctlInputs = [join(w8Scratch, "missing\x1b[31m\n::error::inj.json"), w8Scratch];
     const brokenSym = join(w8Scratch, "broken\x1b[31msym.json");
-    let brokenSymOk = false;
-    try {
-      symlinkSync(join(w8Scratch, "does-not-exist.json"), brokenSym);
-      brokenSymOk = true;
-    } catch {}
+    const brokenSymOk = trySymlink(join(w8Scratch, "does-not-exist.json"), brokenSym, "file", true);
     if (brokenSymOk) ctlInputs.push(brokenSym);
     for (const badIn of ctlInputs) {
       const escRes = spawnSync(

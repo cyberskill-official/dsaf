@@ -372,6 +372,7 @@ function projectMdxAsAstro(raw) {
   };
   const closeCodeRe = /<\/code\s*>/g;
   let noCloseCodeFrom = n;
+  let codeCloseMap = null;
   let i = 0;
   const fm = /^\uFEFF?---[ \t]*\r?\n/.exec(s);
   if (fm) {
@@ -652,13 +653,33 @@ function projectMdxAsAstro(raw) {
       i = e;
       if (isLowerTag && name === "code" && !closing && !selfClosing) {
         if (i < noCloseCodeFrom) {
-          closeCodeRe.lastIndex = i;
-          const cm = closeCodeRe.exec(s);
-          if (cm) {
-            fill(i, cm.index);
-            i = cm.index;
-          } else {
-            noCloseCodeFrom = i;
+          if (!codeCloseMap) {
+            closeCodeRe.lastIndex = i;
+            if (!closeCodeRe.test(s)) {
+              noCloseCodeFrom = i;
+            } else {
+              codeCloseMap = new Map();
+              const codeStack = [i];
+              const ctRe = /<\/code\s*>|<code(?=[\s/>])/g;
+              ctRe.lastIndex = i;
+              let cm;
+              while ((cm = ctRe.exec(s)) !== null) {
+                if (cm[0][1] === "/") {
+                  if (codeStack.length > 0) codeCloseMap.set(codeStack.pop(), cm.index);
+                } else {
+                  const te = tagEnd(cm.index);
+                  if (te !== -1) {
+                    if (!/\/\s*>$/.test(s.slice(cm.index, te))) codeStack.push(te);
+                    ctRe.lastIndex = te;
+                  }
+                }
+              }
+            }
+          }
+          const closeIdx = codeCloseMap ? codeCloseMap.get(i) : undefined;
+          if (closeIdx !== undefined) {
+            fill(i, closeIdx);
+            i = closeIdx;
           }
         }
       }
@@ -1171,7 +1192,254 @@ function hasCloseTagAfter(src, rawTag, afterPos) {
   return maxIdx !== undefined && maxIdx >= afterPos;
 }
 
-function parseJsxOpenTagAt(s, ltIdx) {
+function scanOpenTagEndForBalance(src, ltIdx, rawTag, maxEnd) {
+  let j = ltIdx + 1 + rawTag.length;
+  if (j < maxEnd && src[j] === "<") {
+    if (!/^[A-Z]/.test(rawTag) && !rawTag.includes(".")) {
+      return { ok: false, incompleteAtEof: false, end: ltIdx + 1 + rawTag.length };
+    }
+    const BT = String.fromCharCode(96);
+    let gq = null;
+    let gAngle = 1;
+    let gParen = 0;
+    let gBrack = 0;
+    let gBrace = 0;
+    let gk = j + 1;
+    const gLimit = Math.min(maxEnd, gk + 1200);
+    while (gk < gLimit && gAngle > 0) {
+      const gc = src[gk];
+      if (gq) {
+        if (gc === "\\\\" && gk + 1 < gLimit) {
+          gk += 2;
+          continue;
+        }
+        if (gc === gq || (gq !== BT && gc === "\\n")) gq = null;
+        gk++;
+        continue;
+      }
+      if (gc === '"' || gc === "'" || gc === BT) gq = gc;
+      else if (gc === "(") gParen++;
+      else if (gc === ")") gParen = Math.max(0, gParen - 1);
+      else if (gc === "[") gBrack++;
+      else if (gc === "]") gBrack = Math.max(0, gBrack - 1);
+      else if (gc === "{") gBrace++;
+      else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
+      else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+        if (gc === "<") gAngle++;
+        else if (gc === ">" && src[gk - 1] !== "=") {
+          gAngle--;
+          if (gAngle === 0) {
+            gk++;
+            break;
+          }
+        } else if (gc === ";") {
+          return { ok: false, incompleteAtEof: false, end: ltIdx + 1 + rawTag.length };
+        }
+      }
+      gk++;
+    }
+    if (gk >= maxEnd && gAngle > 0) {
+      return { ok: false, incompleteAtEof: maxEnd === src.length, end: maxEnd };
+    }
+    if (gAngle !== 0 || gk >= maxEnd || !/[\\s/>]/.test(src[gk])) {
+      return { ok: false, incompleteAtEof: false, end: ltIdx + 1 + rawTag.length };
+    }
+    j = gk;
+  }
+  const nonExprParts = [];
+  let q = null;
+  while (j < maxEnd) {
+    const c = src[j];
+    if (q) {
+      if (c === q) q = null;
+      j++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      nonExprParts.push(" ");
+      j++;
+      continue;
+    }
+    if (c === "{") {
+      const be = findBalancedDelimEnd(src, j, "{", "}", true, maxEnd);
+      if (be === -1) {
+        return { ok: false, incompleteAtEof: maxEnd === src.length, end: ltIdx + 1 + rawTag.length };
+      }
+      nonExprParts.push("{}");
+      j = be + 1;
+      continue;
+    }
+    if (
+      c === "," ||
+      c === ";" ||
+      c === "<" ||
+      c === "&" ||
+      c === "|" ||
+      c === "?" ||
+      c === "(" ||
+      c === ")" ||
+      c === "[" ||
+      (c === "=" && src[j + 1] === ">")
+    ) {
+      return { ok: false, incompleteAtEof: false, end: ltIdx + 1 + rawTag.length };
+    }
+    if (c === ">") {
+      let p = j - 1;
+      while (p > ltIdx && /\\s/.test(src[p])) p--;
+      const selfClosing = src[p] === "/";
+      const nonExpr = nonExprParts.join("");
+      const isExtends = /(?:^|\\s)extends(?:\\s+(?![=/>\\s])|\\s*\\{)/.test(nonExpr);
+      return { ok: true, isGeneric: isExtends, selfClosing, end: j + 1 };
+    }
+    nonExprParts.push(c);
+    j++;
+  }
+  return { ok: false, incompleteAtEof: maxEnd === src.length, end: maxEnd };
+}
+
+function updateTagBalanceEntry(entry, str, rawTag, allowPartial = false) {
+  if (entry.scannedTo >= str.length) return;
+  const safeTag = rawTag.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
+  const re = new RegExp("<(/?)" + safeTag + "(?=[\\\\s/>])", "g");
+  re.lastIndex = entry.scannedTo;
+  const isVoidHtmlTag = /^[a-z]/.test(rawTag) && GUARDRAIL_VOID_HTML_TAGS.has(rawTag);
+  let pausedAt = -1;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    if (m[1] === "/") {
+      const afterName = m.index + m[0].length;
+      const gt = str.indexOf(">", afterName);
+      if (gt === -1) {
+        if (allowPartial && str.length - m.index <= 128) pausedAt = m.index;
+        break;
+      }
+      if (!/^\\s*$/.test(str.slice(afterName, gt))) {
+        re.lastIndex = afterName;
+        continue;
+      }
+      entry.pos.push(m.index);
+      entry.end.push(gt + 1);
+      entry.curBal -= 1;
+      entry.bal.push(entry.curBal);
+      entry.lastPosByBal.set(entry.curBal, m.index);
+      re.lastIndex = gt + 1;
+      continue;
+    }
+    if (m.index > 0 && /[A-Za-z0-9_$]/.test(str[m.index - 1])) {
+      re.lastIndex = m.index + m[0].length;
+      continue;
+    }
+    const maxEnd = allowPartial ? Math.min(str.length, m.index + 2048) : str.length;
+    const res = scanOpenTagEndForBalance(str, m.index, rawTag, maxEnd);
+    if (!res.ok) {
+      if (allowPartial && res.incompleteAtEof && str.length - m.index <= 2048) {
+        pausedAt = m.index;
+        break;
+      }
+      re.lastIndex = Math.max(m.index + m[0].length, res.end);
+      continue;
+    }
+    re.lastIndex = res.end;
+    if (!res.selfClosing && !res.isGeneric && !isVoidHtmlTag) {
+      entry.pos.push(m.index);
+      entry.end.push(res.end);
+      entry.curBal += 1;
+      entry.bal.push(entry.curBal);
+      entry.lastPosByBal.set(entry.curBal, m.index);
+    }
+  }
+  entry.scannedTo = pausedAt !== -1 ? pausedAt : str.length;
+}
+
+function queryTagBalance(entry, afterPos, initDepth = 1) {
+  let lo = 0;
+  let hi = entry.pos.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (entry.pos[mid] < afterPos) lo = mid + 1;
+    else hi = mid;
+  }
+  const k0 = lo;
+  const B0 = k0 > 0 ? entry.bal[k0 - 1] : 0;
+  const target = B0 - initDepth;
+  const lastMatchPos = entry.lastPosByBal.get(target);
+  const hit = lastMatchPos !== undefined && lastMatchPos >= afterPos;
+  const depthAfter = initDepth + (entry.curBal - B0);
+  return { hit, depthAfter };
+}
+
+const BALANCED_TAG_INDEX_CACHE = new Map();
+function getSrcTagBalanceEntry(src, rawTag) {
+  let tagMap = BALANCED_TAG_INDEX_CACHE.get(src);
+  if (!tagMap) {
+    tagMap = new Map();
+    if (BALANCED_TAG_INDEX_CACHE.size >= 8) {
+      BALANCED_TAG_INDEX_CACHE.delete(BALANCED_TAG_INDEX_CACHE.keys().next().value);
+    }
+    BALANCED_TAG_INDEX_CACHE.set(src, tagMap);
+  } else {
+    BALANCED_TAG_INDEX_CACHE.delete(src);
+    BALANCED_TAG_INDEX_CACHE.set(src, tagMap);
+  }
+  let entry = tagMap.get(rawTag);
+  if (!entry) {
+    entry = { pos: [], end: [], bal: [], curBal: 0, lastPosByBal: new Map(), scannedTo: 0 };
+    updateTagBalanceEntry(entry, src, rawTag, false);
+    tagMap.set(rawTag, entry);
+  }
+  return entry;
+}
+
+function hasMatchedCloseTagAfter(src, rawTag, afterPos) {
+  if (!hasCloseTagAfter(src, rawTag, afterPos)) return false;
+  return queryTagBalance(getSrcTagBalanceEntry(src, rawTag), afterPos, 1).hit;
+}
+
+function isTsModDefaultEqPrefix(rawTag, prefixBody) {
+  return (
+    ((rawTag === "const" || rawTag === "out") && /^[A-Za-z_$][\\w$]*\\s*=$/.test(prefixBody)) ||
+    (rawTag === "in" && /^(?:out\\s+)?[A-Za-z_$][\\w$]*\\s*=$/.test(prefixBody))
+  );
+}
+
+function isTsModifierGenericBody(rawTag, trimNonExpr) {
+  if (rawTag !== "const" && rawTag !== "in" && rawTag !== "out") return false;
+  const modRe = rawTag === "in" ? /^(?:out\\s+)?([A-Za-z_$][\\w$]*)(.*)$/s : /^([A-Za-z_$][\\w$]*)(.*)$/s;
+  const m = modRe.exec(trimNonExpr);
+  if (!m) return false;
+  const rest = m[2].trim();
+  if (!rest || /^extends\\b/.test(rest)) return true;
+  if (!rest.startsWith("=")) return false;
+  const rhs = rest.slice(1).trim();
+  if (!rhs) return false;
+  const BT = String.fromCharCode(96);
+  if (rhs[0] === '"' || rhs[0] === "'" || rhs[0] === BT) {
+    let rk = 1;
+    while (rk < rhs.length && (rhs[rk] !== "\\n" || rhs[0] === BT)) {
+      if (rhs[rk] === "\\\\" && rk + 1 < rhs.length) {
+        rk += rk + 2 < rhs.length && rhs[rk + 1] === "\\r" && rhs[rk + 2] === "\\n" ? 3 : 2;
+        continue;
+      }
+      if (rhs[0] === BT && rhs[rk] === "$" && rk + 1 < rhs.length && rhs[rk + 1] === "{") {
+        const se = findBalancedDelimEnd(rhs, rk + 1, "{", "}", false);
+        if (se === -1) return false;
+        rk = se + 1;
+        continue;
+      }
+      if (rhs[rk] === rhs[0]) return rk === rhs.length - 1;
+      rk++;
+    }
+    return false;
+  }
+  if (rhs[0] === "{") {
+    return findBalancedDelimEnd(rhs, 0, "{", "}", true) === rhs.length - 1;
+  }
+  return /^[^"'\\x60<>=/]+$/.test(rhs);
+}
+
+function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
+  if (jsxDepth > 64) return null;
   if (s.startsWith("<>", ltIdx)) return { start: ltIdx, end: ltIdx + 2, tag: "", selfClosing: false, exprSpans: [], attrStrSpans: [] };
   const om = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\\s/><])/.exec(s.slice(ltIdx, ltIdx + 64));
   if (!om) return null;
@@ -1223,7 +1491,9 @@ function parseJsxOpenTagAt(s, ltIdx) {
     j = gk;
   }
   if (/^\\s*=/.test(s.slice(j, j + 16))) return null;
+  const BT = String.fromCharCode(96);
   let q = null;
+  let qIsJsxAttr = false;
   let qStart = -1;
   let lastNonWs = "";
   const nonExprParts = [];
@@ -1232,9 +1502,30 @@ function parseJsxOpenTagAt(s, ltIdx) {
   while (j < s.length) {
     const c = s[j];
     if (q) {
-      if (c === q) {
-        if (qStart !== -1) attrStrSpans.push([qStart, j + 1]);
+      if (!qIsJsxAttr && c === "\\\\" && j + 1 < s.length) {
+        nonExprParts.push(c);
+        if (j + 2 < s.length && s[j + 1] === "\\r" && s[j + 2] === "\\n") {
+          nonExprParts.push("\\r", "\\n");
+          j += 3;
+        } else {
+          nonExprParts.push(s[j + 1]);
+          j += 2;
+        }
+        continue;
+      }
+      if (q === BT && c === "$" && j + 1 < s.length && s[j + 1] === "{") {
+        const se = findBalancedDelimEnd(s, j + 1, "{", "}", true, s.length, jsxDepth);
+        if (se !== -1) {
+          nonExprParts.push(s.slice(j, se + 1));
+          j = se + 1;
+          continue;
+        }
+      }
+      if (!qIsJsxAttr) nonExprParts.push(c);
+      if (c === q || (q !== BT && !qIsJsxAttr && c === "\\n")) {
+        if (qStart !== -1 && c === q) attrStrSpans.push([qStart, j + 1]);
         q = null;
+        qIsJsxAttr = false;
         qStart = -1;
         lastNonWs = "";
       }
@@ -1243,15 +1534,33 @@ function parseJsxOpenTagAt(s, ltIdx) {
     }
     if (c === '"' || c === "'") {
       if (lastNonWs !== "=") return null;
+      const prefixBody = nonExprParts.join("").trim();
+      const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
+      const isTsQuote = isExtendsPrefix || (isTsModDefaultEqPrefix(rawTag, prefixBody) && !hasCloseTagAfter(s, rawTag, j + 1));
       q = c;
-      qStart = j;
-      nonExprParts.push(" ");
+      qIsJsxAttr = !isTsQuote;
+      qStart = isTsQuote ? -1 : j;
+      nonExprParts.push(isTsQuote ? c : " ");
+      lastNonWs = "";
+      j++;
+      continue;
+    }
+    if (c === BT) {
+      if (lastNonWs !== "=") return null;
+      const prefixBody = nonExprParts.join("").trim();
+      const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
+      const isTsBt = isExtendsPrefix || (isTsModDefaultEqPrefix(rawTag, prefixBody) && !hasCloseTagAfter(s, rawTag, j + 1));
+      if (!isTsBt) return null;
+      q = BT;
+      qIsJsxAttr = false;
+      qStart = -1;
+      nonExprParts.push(BT);
       lastNonWs = "";
       j++;
       continue;
     }
     if (c === "{") {
-      const be = findBalancedDelimEnd(s, j, "{", "}", true);
+      const be = findBalancedDelimEnd(s, j, "{", "}", true, s.length, jsxDepth);
       if (be === -1) return null;
       exprSpans.push([j + 1, be]);
       nonExprParts.push("{}");
@@ -1265,10 +1574,7 @@ function parseJsxOpenTagAt(s, ltIdx) {
       const nonExpr = nonExprParts.join("");
       if (/(?:^|\\s)extends(?:\\s+(?![=/>\\s])|\\s*\\{)/.test(nonExpr)) return null;
       const trimNonExpr = nonExpr.trim();
-      const isTsModifierGeneric =
-        (rawTag === "const" && /^[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr)) ||
-        (rawTag === "in" && /^(?:out\\s+)?[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr)) ||
-        (rawTag === "out" && /^[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr));
+      const isTsModifierGeneric = isTsModifierGenericBody(rawTag, trimNonExpr);
       if (trimNonExpr === "" || isTsModifierGeneric) {
         const preCtx = s.slice(Math.max(0, ltIdx - 32), ltIdx);
         const isAsyncGeneric = /\\basync\\s*$/.test(preCtx);
@@ -1286,13 +1592,14 @@ function parseJsxOpenTagAt(s, ltIdx) {
                 const paramInner = s.slice(afterGt + 1, rpEnd).trim();
                 const hasCloseTag = hasCloseTagAfter(s, rawTag, rpEnd + 1);
                 const rtKind = isColonAfter ? classifyAfterReturnType(s, rpEnd + 1) : null;
+                const hasCallSigCloseTag = rtKind === "call-sig" ? hasMatchedCloseTagAfter(s, rawTag, rpEnd + 1) : hasCloseTag;
                 if (
                   (isArrowAfter && (!hasCloseTag || isAsyncGeneric || /[:?=]|^\\s*$|^\\.\\.\\./.test(paramInner))) ||
                   (isColonAfter &&
                     (rtKind === "arrow" ||
                       (rtKind === "call-sig" &&
                         (paramInner === "" ||
-                          /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner) ||
+                          (!hasCallSigCloseTag && /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner)) ||
                           /[:?=]|^\\.\\.\\./.test(paramInner))) ||
                       ((!hasCloseTag || isAsyncGeneric) &&
                         (paramInner === "" || /[:?]|^\\.\\.\\./.test(paramInner)))))
@@ -1511,7 +1818,7 @@ function isInOpenJsxChildren(priorSrc, startOffset = 0, depth = 0) {
   return Boolean(tEnd && tEnd.kind === "jsx");
 }
 
-function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
+function createJsxChildrenCursor(outArr, onJsxChildBrace = null, fullSrc = null, getFullSrcPos = null) {
   const BT = String.fromCharCode(96);
   const stack = [];
   const top = () => (stack.length > 0 ? stack[stack.length - 1] : null);
@@ -1522,6 +1829,41 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
   let lastSig = "";
   const parenStack = [];
   const closeParenCtrl = new Map();
+  const bufTagBalances = new Map();
+  const hasCloseTagFromCur = (rawTagName, afterBufPos) =>
+    hasCloseTagAfter(buf, rawTagName, afterBufPos) ||
+    (fullSrc ? hasCloseTagAfter(fullSrc, rawTagName, getFullSrcPos ? getFullSrcPos() : afterBufPos) : false);
+  const hasMatchedCloseTagFromCur = (rawTagName, afterBufPos) => {
+    if (!hasCloseTagFromCur(rawTagName, afterBufPos)) return false;
+    let bufEntry = bufTagBalances.get(rawTagName);
+    if (!bufEntry) {
+      bufEntry = { pos: [], end: [], bal: [], curBal: 0, lastPosByBal: new Map(), scannedTo: 0 };
+      bufTagBalances.set(rawTagName, bufEntry);
+    }
+    if (!fullSrc) {
+      updateTagBalanceEntry(bufEntry, buf, rawTagName, false);
+      return queryTagBalance(bufEntry, afterBufPos, 1).hit;
+    }
+    updateTagBalanceEntry(bufEntry, buf, rawTagName, true);
+    const br = queryTagBalance(bufEntry, afterBufPos, 1);
+    if (br.hit) return true;
+    if (br.depthAfter <= 0) return false;
+    let fullPos = getFullSrcPos ? getFullSrcPos() : buf.length;
+    const fullEntry = getSrcTagBalanceEntry(fullSrc, rawTagName);
+    const fPos = fullEntry.pos;
+    const fEnd = fullEntry.end;
+    let lo = 0;
+    let hi = fEnd.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (fEnd[mid] <= fullPos) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < fPos.length && fPos[lo] < fullPos) {
+      fullPos = fPos[lo];
+    }
+    return queryTagBalance(fullEntry, fullPos, br.depthAfter).hit;
+  };
 
   const advance = () => {
     while (outIdx < outArr.length) buf += outArr[outIdx++];
@@ -1604,8 +1946,34 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
           continue;
         }
         if (t.q) {
-          if (ch === t.q) {
+          if (!t.qIsJsxAttr && ch === "\\\\") {
+            if (curPos + 1 >= buf.length) break;
+            t.nonExprParts.push(ch);
+            if (buf[curPos + 1] === "\\r" && curPos + 2 < buf.length && buf[curPos + 2] === "\\n") {
+              t.nonExprParts.push("\\r", "\\n");
+              curPos += 3;
+            } else {
+              t.nonExprParts.push(buf[curPos + 1]);
+              curPos += 2;
+            }
+            continue;
+          }
+          if (t.q === BT && ch === "$") {
+            if (curPos + 1 >= buf.length) break;
+            if (buf[curPos + 1] === "{") {
+              t.nonExprParts.push("$" + "{");
+              stack.push({ kind: "brace", isTpl: true, inTagAttr: true, inTagBt: true });
+              t.q = null;
+              t.qIsJsxAttr = false;
+              lastSig = "{";
+              curPos += 2;
+              continue;
+            }
+          }
+          if (!t.qIsJsxAttr) t.nonExprParts.push(ch);
+          if (ch === t.q || (t.q !== BT && !t.qIsJsxAttr && ch === "\\n")) {
             t.q = null;
+            t.qIsJsxAttr = false;
             t.lastNonWs = "";
           }
           curPos++;
@@ -1617,9 +1985,31 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
             lastSig = "<";
             continue;
           }
+          const prefixBody = t.nonExprParts.join("").trim();
+          const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
+          const isTsQuote = isExtendsPrefix || (isTsModDefaultEqPrefix(t.rawTag, prefixBody) && !hasCloseTagFromCur(t.rawTag, curPos + 1));
           t.q = ch;
+          t.qIsJsxAttr = !isTsQuote;
           t.lastNonWs = "";
-          t.nonExprParts.push(" ");
+          t.nonExprParts.push(isTsQuote ? ch : " ");
+          curPos++;
+          continue;
+        }
+        if (ch === BT) {
+          const prefixBody = t.nonExprParts.join("").trim();
+          const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
+          const isTsBt =
+            t.lastNonWs === "=" &&
+            (isExtendsPrefix || (isTsModDefaultEqPrefix(t.rawTag, prefixBody) && !hasCloseTagFromCur(t.rawTag, curPos + 1)));
+          if (!isTsBt) {
+            stack.pop();
+            lastSig = "<";
+            continue;
+          }
+          t.q = BT;
+          t.qIsJsxAttr = false;
+          t.lastNonWs = "";
+          t.nonExprParts.push(BT);
           curPos++;
           continue;
         }
@@ -1641,10 +2031,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
           const trimNonExpr = nonExpr.trim();
           const isSelf = t.lastNonWs === "/";
           const isExtendsBad = /(?:^|\\s)extends(?:\\s+(?![=/>\\s])|\\s*\\{)/.test(nonExpr);
-          const isTsModifierGeneric =
-            (t.rawTag === "const" && /^[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr)) ||
-            (t.rawTag === "in" && /^(?:out\\s+)?[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr)) ||
-            (t.rawTag === "out" && /^[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr));
+          const isTsModifierGeneric = isTsModifierGenericBody(t.rawTag, trimNonExpr);
           let isTsGeneric = isExtendsBad;
           if (!isTsGeneric && (trimNonExpr === "" || isTsModifierGeneric)) {
             const preCtx = buf.slice(Math.max(0, t.start - 32), t.start);
@@ -1661,15 +2048,16 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                   const isColonAfter = /^\\s*:/.test(afterRp);
                   if (isArrowAfter || isColonAfter) {
                     const paramInner = buf.slice(afterGt + 1, rpEnd).trim();
-                    const hasCloseTag = hasCloseTagAfter(buf, t.rawTag, rpEnd + 1);
+                    const hasCloseTag = hasCloseTagFromCur(t.rawTag, rpEnd + 1);
                     const rtKind = isColonAfter ? classifyAfterReturnType(buf, rpEnd + 1) : null;
+                    const hasCallSigCloseTag = rtKind === "call-sig" ? hasMatchedCloseTagFromCur(t.rawTag, rpEnd + 1) : hasCloseTag;
                     if (
                       (isArrowAfter && (!hasCloseTag || isAsyncGeneric || /[:?=]|^\\s*$|^\\.\\.\\./.test(paramInner))) ||
                       (isColonAfter &&
                         (rtKind === "arrow" ||
                           (rtKind === "call-sig" &&
                             (paramInner === "" ||
-                              /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner) ||
+                              (!hasCallSigCloseTag && /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner)) ||
                               /[:?=]|^\\.\\.\\./.test(paramInner))) ||
                           ((!hasCloseTag || isAsyncGeneric) &&
                             (paramInner === "" || /[:?]|^\\.\\.\\./.test(paramInner)))))
@@ -1679,7 +2067,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                   }
                 }
               } else if (isTsModifierGeneric && (buf[afterGt] === "{" || /=/.test(trimNonExpr))) {
-                if (!hasCloseTagAfter(buf, t.rawTag, curPos + 1)) isTsGeneric = true;
+                if (!hasCloseTagFromCur(t.rawTag, curPos + 1)) isTsGeneric = true;
               }
             }
           }
@@ -1766,6 +2154,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                   gBrace: 0,
                   gq: null,
                   q: null,
+                  qIsJsxAttr: false,
                   sawNonWs: false,
                   lastNonWs: "",
                   nonExprParts: [],
@@ -1786,6 +2175,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                 gBrace: 0,
                 gq: null,
                 q: null,
+                qIsJsxAttr: false,
                 sawNonWs: false,
                 lastNonWs: "",
                 nonExprParts: [],
@@ -1867,6 +2257,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                   gBrace: 0,
                   gq: null,
                   q: null,
+                  qIsJsxAttr: false,
                   sawNonWs: false,
                   lastNonWs: "",
                   nonExprParts: [],
@@ -1887,6 +2278,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                 gBrace: 0,
                 gq: null,
                 q: null,
+                qIsJsxAttr: false,
                 sawNonWs: false,
                 lastNonWs: "",
                 nonExprParts: [],
@@ -1907,7 +2299,16 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
         if (t && t.kind === "brace") {
           const popped = stack.pop();
           if (popped.isTpl) {
-            quote = BT;
+            if (popped.inTagBt) {
+              const tagTop = top();
+              if (tagTop && tagTop.kind === "tag") {
+                tagTop.q = BT;
+                tagTop.qIsJsxAttr = false;
+                tagTop.nonExprParts.push("_}");
+              }
+            } else {
+              quote = BT;
+            }
             curPos++;
             continue;
           }
@@ -1936,7 +2337,11 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
   cursor.inOpenTagAttrAssign = () => {
     advance();
     const tEnd = top();
-    return Boolean(tEnd && tEnd.kind === "tag" && tEnd.phase === "attrs" && tEnd.q === null && tEnd.lastNonWs === "=");
+    if (!(tEnd && tEnd.kind === "tag" && tEnd.phase === "attrs" && tEnd.q === null && tEnd.lastNonWs === "=")) return false;
+    const prefixBody = tEnd.nonExprParts.join("").trim();
+    if (prefixBody === "=" || /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody)) return false;
+    if (isTsModDefaultEqPrefix(tEnd.rawTag, prefixBody) && !hasCloseTagFromCur(tEnd.rawTag, curPos + 1)) return false;
+    return true;
   };
   cursor.inOpenTagAttr = () => {
     advance();
@@ -3291,16 +3696,28 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           fk = ce === -1 ? str.length : ce + 2;
           continue;
         }
-        if (fc === '"' || fc === "'" || (fc === BT && topF.gDepth > 0)) {
+        if (fc === '"' || fc === "'" || fc === BT) {
+          const rawTagName = topF.rawTag || topF.name;
+          const prefixBody = topF.nonExprParts.join("").trim();
+          const isDefaultEq = prefixBody === "=";
+          const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
+          const isExtendsKwEnd = /(?:^|\\s)extends\\s*$/.test(prefixBody);
+          const isModDefaultEq = isTsModDefaultEqPrefix(rawTagName, prefixBody);
+          if (
+            fc === BT &&
+            topF.gDepth === 0 &&
+            !(topF.lastSigChar === "=" && (isDefaultEq || isExtendsPrefix || (isModDefaultEq && !hasCloseTagAfter(str, rawTagName, fk + 1)))) &&
+            !isExtendsKwEnd
+          ) {
+            ctxStackF.pop();
+            qF = BT;
+            qIsJsxAttr = false;
+            lastSigF = BT;
+            fk++;
+            continue;
+          }
           let isAttrQ = false;
           if (topF.gDepth === 0 && (fc === '"' || fc === "'") && topF.lastSigChar === "=") {
-            const rawTagName = topF.rawTag || topF.name;
-            const prefixBody = topF.nonExprParts.join("").trim();
-            const isDefaultEq = prefixBody === "=";
-            const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
-            const isModDefaultEq =
-              ((rawTagName === "const" || rawTagName === "out") && /^[A-Za-z_$][\\w$]*\\s*=$/.test(prefixBody)) ||
-              (rawTagName === "in" && /^(?:out\\s+)?[A-Za-z_$][\\w$]*\\s*=$/.test(prefixBody));
             isAttrQ = !isDefaultEq && !isExtendsPrefix && !(isModDefaultEq && !hasCloseTagAfter(str, rawTagName, fk + 1));
           }
           qF = fc;
@@ -3308,14 +3725,6 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           topF.hasNonEmpty = true;
           topF.lastSigChar = fc;
           if (topF.gDepth === 0) topF.nonExprParts.push(isAttrQ ? " " : fc);
-          fk++;
-          continue;
-        }
-        if (fc === BT && topF.gDepth === 0) {
-          ctxStackF.pop();
-          qF = BT;
-          qIsJsxAttr = false;
-          lastSigF = BT;
           fk++;
           continue;
         }
@@ -3363,55 +3772,31 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           const hasComponentTypeArgs = tagBody.startsWith("<");
           const isDefaultGeneric = tagBody.startsWith("=");
           const isExtendsGeneric = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(nonExpr);
-          const isTsModifierDefaultBody = (() => {
-            if (rawTagName !== "const" && rawTagName !== "in" && rawTagName !== "out") return false;
-            const modRe = rawTagName === "in" ? /^(?:out\\s+)?([A-Za-z_$][\\w$]*)(.*)$/s : /^([A-Za-z_$][\\w$]*)(.*)$/s;
-            const m = modRe.exec(tagBody);
-            if (!m) return false;
-            const rest = m[2].trim();
-            if (!rest || /^extends\\b/.test(rest)) return true;
-            if (!rest.startsWith("=")) return false;
-            const rhs = rest.slice(1).trim();
-            if (!rhs) return false;
-            if (rhs[0] === '"' || rhs[0] === "'") {
-              let rk = 1;
-              while (rk < rhs.length && rhs[rk] !== "\\n") {
-                if (rhs[rk] === "\\\\" && rk + 1 < rhs.length) {
-                  rk += rk + 2 < rhs.length && rhs[rk + 1] === "\\r" && rhs[rk + 2] === "\\n" ? 3 : 2;
-                  continue;
-                }
-                if (rhs[rk] === rhs[0]) return rk === rhs.length - 1;
-                rk++;
-              }
-              return false;
-            }
-            if (rhs[0] === "{") {
-              return findBalancedDelimEnd(rhs, 0, "{", "}", true) === rhs.length - 1;
-            }
-            return /^[^"'\\x60<>=/]+$/.test(rhs);
-          })();
+          const isTsModifierDefaultBody = isTsModifierGenericBody(rawTagName, tagBody);
           const hasModifierCloseTag = isTsModifierDefaultBody && hasCloseTagAfter(str, topF.name, fk + 1);
           const isTsModifierGeneric = isTsModifierDefaultBody && !hasModifierCloseTag;
           let isGenericAfterParen = false;
-          if (!topF.hasNonEmpty || isTsModifierGeneric || isDefaultGeneric || /^(?:const|in|out)$/.test(rawTagName)) {
+          const preCtx = str.slice(Math.max(scanStart, topF.start - 32), topF.start);
+          const isAsyncGeneric = /\\basync\\s*$/.test(preCtx);
+          const hasGenericPreCtx = /(?:^|[=:({[,;&|?]|=>|\\b(?:default|return|export|type|interface|class|function|const|let|var|new|as|satisfies|async))\\s*$/.test(preCtx);
+          if (hasGenericPreCtx && (!topF.hasNonEmpty || isTsModifierGeneric || isDefaultGeneric || /^(?:const|in|out)$/.test(rawTagName))) {
             const afterGt = skipJsWsAndCommentsFwd(fk + 1);
             if (afterGt < str.length && str[afterGt] === "(") {
               const rp = findBalancedDelimEnd(str, afterGt, "(", ")");
               if (rp !== -1) {
                 const afterRp = skipJsWsAndCommentsFwd(rp + 1);
+                const paramInner = str.slice(afterGt + 1, rp).trim();
+                const hasCloseTag = hasCloseTagAfter(str, rawTagName, rp + 1);
                 if (afterRp < str.length && str.startsWith("=>", afterRp)) {
-                  isGenericAfterParen = true;
+                  isGenericAfterParen = !hasCloseTag || isAsyncGeneric || /[:?=]|^\\s*$|^\\.\\.\\./.test(paramInner);
                 } else if (afterRp < str.length && str[afterRp] === ":") {
-                  const preCtx = str.slice(Math.max(scanStart, topF.start - 32), topF.start);
-                  const isAsyncGeneric = /\\basync\\s*$/.test(preCtx);
-                  const paramInner = str.slice(afterGt + 1, rp).trim();
-                  const hasCloseTag = hasCloseTagAfter(str, rawTagName, rp + 1);
                   const rtKind = classifyAfterReturnType(str, afterRp);
+                  const hasCallSigCloseTag = rtKind === "call-sig" ? hasMatchedCloseTagAfter(str, rawTagName, rp + 1) : hasCloseTag;
                   isGenericAfterParen =
                     rtKind === "arrow" ||
                     (rtKind === "call-sig" &&
                       (paramInner === "" ||
-                        /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner) ||
+                        (!hasCallSigCloseTag && /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner)) ||
                         /[:?=]|^\\.\\.\\./.test(paramInner))) ||
                     ((!hasCloseTag || isAsyncGeneric) &&
                       (paramInner === "" || /[:?]|^\\.\\.\\./.test(paramInner)));
@@ -3421,7 +3806,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
               }
             }
           }
-          const isGeneric = !hasComponentTypeArgs && (isDefaultGeneric || isExtendsGeneric || isTsModifierGeneric || isGenericAfterParen);
+          const isGeneric = !hasComponentTypeArgs && (isDefaultGeneric || isExtendsGeneric || (hasGenericPreCtx && isTsModifierGeneric) || isGenericAfterParen);
           ctxStackF.pop();
           const isRawLowerTag = topF.isLower && (topF.name === "script" || topF.name === "style");
           if (!isSelf && !isVoid && !isRawLowerTag && !isGeneric) {
@@ -4126,12 +4511,14 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
   const topMode = () => (tplModes.length > 0 ? tplModes[tplModes.length - 1] : null);
   const inCssTpl = () => isCss && allowBacktickStrings && (!topMode() || topMode().kind === "css-tpl");
   const allowJsxRoot = !isCss && allowJsx;
-  const isInOpenJsxCursor = allowJsxRoot ? createJsxChildrenCursor(out) : null;
+  let curTextIdx = 0;
+  const isInOpenJsxCursor = allowJsxRoot ? createJsxChildrenCursor(out, null, text, () => curTextIdx) : null;
   const isInOpenJsxNow = isInOpenJsxCursor ? () => isInOpenJsxCursor() : () => false;
   const isOpenTagAttrNow = () => (isInOpenJsxCursor ? isInOpenJsxCursor.inOpenTagAttr() : false);
   const isOpenTagAttrAssignNow = () => (isInOpenJsxCursor ? isInOpenJsxCursor.inOpenTagAttrAssign() : isHtmlAttrAssign(out));
 
   for (let i = 0; i < text.length; i++) {
+    curTextIdx = i;
     const ch = text[i];
     const next = text[i + 1];
     const mode = topMode();
@@ -5711,28 +6098,33 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false, allowJsx = false)
 }
 
 const GUARDRAIL_DELIM_CACHE = new Map();
-function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
+function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, endLimit = str.length, jsxDepth = 0) {
+  const limit = typeof endLimit === "number" && endLimit >= 0 && endLimit < str.length ? endLimit : str.length;
+  const hasCustomLimit = limit < str.length;
   let modeMap = null;
   if (typeof str === "string" && str.length >= 256 && openCh !== closeCh) {
+    const modeKey = openCh + closeCh + (allowJsx ? 1 : 0) + (hasCustomLimit ? ":" + limit : "");
     let srcEntry = GUARDRAIL_DELIM_CACHE.get(str);
-    if (!srcEntry) {
-      srcEntry = new Map();
-      if (GUARDRAIL_DELIM_CACHE.size >= 8) {
-        GUARDRAIL_DELIM_CACHE.delete(GUARDRAIL_DELIM_CACHE.keys().next().value);
-      }
-      GUARDRAIL_DELIM_CACHE.set(str, srcEntry);
-    } else {
+    if (srcEntry) {
       GUARDRAIL_DELIM_CACHE.delete(str);
       GUARDRAIL_DELIM_CACHE.set(str, srcEntry);
+      modeMap = srcEntry.get(modeKey) || null;
+      if (modeMap) {
+        const hit = modeMap.get(openIdx);
+        if (hit !== undefined) return hit;
+      }
     }
-    const modeKey = openCh + closeCh + (allowJsx ? 1 : 0);
-    modeMap = srcEntry.get(modeKey);
-    if (!modeMap) {
+    if (!modeMap && (!hasCustomLimit || limit - openIdx >= 64)) {
+      if (!srcEntry) {
+        srcEntry = new Map();
+        if (GUARDRAIL_DELIM_CACHE.size >= 8) {
+          GUARDRAIL_DELIM_CACHE.delete(GUARDRAIL_DELIM_CACHE.keys().next().value);
+        }
+        GUARDRAIL_DELIM_CACHE.set(str, srcEntry);
+      }
       modeMap = new Map();
       srcEntry.set(modeKey, modeMap);
     }
-    const hit = modeMap.get(openIdx);
-    if (hit !== undefined) return hit;
   }
   const BT = String.fromCharCode(96);
   let depth = 0;
@@ -5743,8 +6135,11 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
   let lastSig = "";
   const parenStack = [];
   const jsxCtxStack = [];
+  const jsxTagPositions = new Map();
+  const nonJsxIndices = [];
   const topJsxCtx = () => (jsxCtxStack.length > 0 ? jsxCtxStack[jsxCtxStack.length - 1] : null);
   const openStack = modeMap ? [] : null;
+  const skippedExprSpans = modeMap && allowJsx && (openCh === "(" || openCh === "[") ? [] : null;
   const discardUnclosedJsxOpenStack = () => {
     if (!openStack) return;
     while (openStack.length > 0 && openStack[openStack.length - 1].ctxLen > jsxCtxStack.length) {
@@ -5752,62 +6147,92 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       if (modeMap && str[o.pos] === openCh) modeMap.set(o.pos, -1);
     }
   };
+  const pushJsxCtx = (tag) => {
+    let arr = jsxTagPositions.get(tag);
+    if (!arr) {
+      arr = [];
+      jsxTagPositions.set(tag, arr);
+    }
+    arr.push(jsxCtxStack.length);
+    jsxCtxStack.push({ kind: "jsx", tag });
+  };
+  const pushNonJsxCtx = (entry) => {
+    nonJsxIndices.push(jsxCtxStack.length);
+    jsxCtxStack.push(entry);
+  };
+  const popNonJsxCtx = () => {
+    nonJsxIndices.pop();
+    jsxCtxStack.pop();
+  };
+  const closeJsxCtxTag = (tag) => {
+    const barrier = nonJsxIndices.length > 0 ? nonJsxIndices[nonJsxIndices.length - 1] : -1;
+    const arr = jsxTagPositions.get(tag);
+    if (arr && arr.length > 0 && arr[arr.length - 1] > barrier) {
+      const si = arr[arr.length - 1];
+      while (jsxCtxStack.length > si) {
+        const rem = jsxCtxStack.pop();
+        jsxTagPositions.get(rem.tag).pop();
+      }
+      discardUnclosedJsxOpenStack();
+    }
+  };
   const failAll = () => {
     if (modeMap && openStack) {
       for (const o of openStack) modeMap.set(o.pos, -1);
     }
+    if (modeMap && skippedExprSpans && skippedExprSpans.length > 0) {
+      const lastClose = str.lastIndexOf(closeCh, limit - 1);
+      for (const [es, ee] of skippedExprSpans) {
+        if (ee <= lastClose + 1) continue;
+        let k = Math.max(es, lastClose + 1);
+        while (k < ee) {
+          const idx = str.indexOf(openCh, k);
+          if (idx === -1 || idx >= ee) break;
+          modeMap.set(idx, -1);
+          k = idx + 1;
+        }
+      }
+    }
     return -1;
   };
-  for (let i = openIdx; i < str.length; i++) {
+  for (let i = openIdx; i < limit; i++) {
     const ch = str[i];
-    const next = str[i + 1] || "";
+    const next = i + 1 < limit ? str[i + 1] : "";
     if (allowJsx && !inS && !inD && !inT && topJsxCtx()?.kind === "jsx") {
       if (ch === "<") {
         if (str.startsWith("<!--", i)) {
           const ce = findHtmlCommentClose(str, i);
-          if (ce === -1) return failAll();
+          if (ce === -1 || ce > limit) return failAll();
           i = ce - 1;
           continue;
         }
-        if (str.startsWith("<>", i)) {
-          jsxCtxStack.push({ kind: "jsx", tag: "" });
+        if (i + 1 < limit && str.startsWith("<>", i)) {
+          pushJsxCtx("");
           i++;
           lastSig = ">";
           continue;
         }
-        if (str.startsWith("</>", i)) {
-          for (let si = jsxCtxStack.length - 1; si >= 0; si--) {
-            if (jsxCtxStack[si].kind !== "jsx") break;
-            if (jsxCtxStack[si].tag === "") {
-              jsxCtxStack.splice(si);
-              discardUnclosedJsxOpenStack();
-              break;
-            }
-          }
+        if (i + 2 < limit && str.startsWith("</>", i)) {
+          closeJsxCtxTag("");
           i += 2;
           lastSig = ">";
           continue;
         }
-        const cm = /^<\\/([A-Za-z][A-Za-z0-9_.:-]*)\\s*>/.exec(str.slice(i, i + 64));
+        const cm = /^<\\/([A-Za-z][A-Za-z0-9_.:-]*)\\s*>/.exec(str.slice(i, Math.min(limit, i + 64)));
         if (cm) {
-          const closeTag = cm[1].toLowerCase();
-          for (let si = jsxCtxStack.length - 1; si >= 0; si--) {
-            if (jsxCtxStack[si].kind !== "jsx") break;
-            if (jsxCtxStack[si].tag === closeTag) {
-              jsxCtxStack.splice(si);
-              discardUnclosedJsxOpenStack();
-              break;
-            }
-          }
+          closeJsxCtxTag(cm[1].toLowerCase());
           i += cm[0].length - 1;
           lastSig = ">";
           continue;
         }
-        const openTag = parseJsxOpenTagAt(str, i);
-        if (openTag) {
+        const openTag = parseJsxOpenTagAt(str, i, jsxDepth + 1);
+        if (openTag && openTag.end <= limit) {
+          if (skippedExprSpans && openTag.exprSpans.length > 0) {
+            for (const es of openTag.exprSpans) skippedExprSpans.push(es);
+          }
           const isVoidHtml = /^[a-z]/.test(str[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag.toLowerCase());
           if (!openTag.selfClosing && !isVoidHtml) {
-            jsxCtxStack.push({ kind: "jsx", tag: openTag.tag });
+            pushJsxCtx(openTag.tag);
           }
           i = openTag.end - 1;
           lastSig = ">";
@@ -5815,7 +6240,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
         }
       } else if (ch === "{") {
         if (openCh === "{" && openStack) openStack.push({ pos: i, ctxLen: jsxCtxStack.length });
-        jsxCtxStack.push({ kind: "expr", braceDepth: 1 });
+        pushNonJsxCtx({ kind: "expr", braceDepth: 1 });
         lastSig = "{";
       }
       continue;
@@ -5824,7 +6249,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       if (esc) esc = false;
       else if (ch === "\\\\") esc = true;
       else if (inT && ch === "$" && next === "{") {
-        jsxCtxStack.push({ kind: "tpl_expr", braceDepth: 0 });
+        pushNonJsxCtx({ kind: "tpl_expr", braceDepth: 0 });
         if (openCh === "{" && openStack) {
           openStack.push({ pos: i + 1, ctxLen: jsxCtxStack.length - 1 });
         }
@@ -5848,41 +6273,44 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
     }
     if (ch === "/" && next === "*") {
       const endC = str.indexOf("*/", i + 2);
-      if (endC === -1) return failAll();
+      if (endC === -1 || endC + 1 >= limit) return failAll();
       i = endC + 1;
       continue;
     }
     if (ch === "/" && next === "/") {
       const endL = str.indexOf("\\n", i + 2);
-      if (endL === -1) return failAll();
+      if (endL === -1 || endL >= limit) return failAll();
       i = endL;
       continue;
     }
     const reEnd = skipJsRegexLiteral(str, i, lastSig, openIdx, allowJsx);
-    if (reEnd !== -1) {
+    if (reEnd !== -1 && reEnd <= limit) {
       lastSig = "/";
       i = reEnd - 1;
       continue;
     }
     if (allowJsx && ch === "<" && str.startsWith("<!--", i) && isJsxStartAllowedAt(str, i, lastSig, openIdx)) {
       const ce = findHtmlCommentClose(str, i);
-      if (ce === -1) return failAll();
+      if (ce === -1 || ce > limit) return failAll();
       i = ce - 1;
       continue;
     }
     if (allowJsx && ch === "<" && next !== "/") {
       if (isJsxStartAllowedAt(str, i, lastSig, openIdx)) {
-        if (str.startsWith("<>", i)) {
-          jsxCtxStack.push({ kind: "jsx", tag: "" });
+        if (i + 1 < limit && str.startsWith("<>", i)) {
+          pushJsxCtx("");
           i++;
           lastSig = ">";
           continue;
         }
-        const openTag = parseJsxOpenTagAt(str, i);
-        if (openTag) {
+        const openTag = parseJsxOpenTagAt(str, i, jsxDepth + 1);
+        if (openTag && openTag.end <= limit) {
+          if (skippedExprSpans && openTag.exprSpans.length > 0) {
+            for (const es of openTag.exprSpans) skippedExprSpans.push(es);
+          }
           const isVoidHtml = /^[a-z]/.test(str[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag.toLowerCase());
           if (!openTag.selfClosing && !isVoidHtml) {
-            jsxCtxStack.push({ kind: "jsx", tag: openTag.tag });
+            pushJsxCtx(openTag.tag);
           }
           i = openTag.end - 1;
           lastSig = ">";
@@ -5939,7 +6367,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       }
       if (ch === "}") {
         if (curCtx.kind === "tpl_expr" && curCtx.braceDepth === 0) {
-          jsxCtxStack.pop();
+          popNonJsxCtx();
           discardUnclosedJsxOpenStack();
           if (
             openCh === "{" &&
@@ -5956,7 +6384,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
         }
         curCtx.braceDepth--;
         if (curCtx.kind === "expr" && curCtx.braceDepth === 0) {
-          jsxCtxStack.pop();
+          popNonJsxCtx();
           discardUnclosedJsxOpenStack();
         }
         if (
@@ -5992,8 +6420,8 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
   return failAll();
 }
 
-function findBalancedBraceEnd(str, openBraceIdx, allowJsx = false) {
-  return findBalancedDelimEnd(str, openBraceIdx, "{", "}", allowJsx);
+function findBalancedBraceEnd(str, openBraceIdx, allowJsx = false, endLimit = str.length) {
+  return findBalancedDelimEnd(str, openBraceIdx, "{", "}", allowJsx, endLimit);
 }
 
 function skipOptionalTsGeneric(str, idx) {
@@ -6074,8 +6502,8 @@ function findTemplateLiteralEnd(str, openBtIdx, allowJsx = false) {
   return -1;
 }
 
-function findBalancedParenEnd(str, openParenIdx, allowJsx = false) {
-  return findBalancedDelimEnd(str, openParenIdx, "(", ")", allowJsx);
+function findBalancedParenEnd(str, openParenIdx, allowJsx = false, endLimit = str.length) {
+  return findBalancedDelimEnd(str, openParenIdx, "(", ")", allowJsx, endLimit);
 }
 
 function isNonCallHelperDecl(src, matchIndex, openParen, closeParen) {
@@ -8677,203 +9105,263 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
   const spans = [];
   const openTags = [];
   const proseSpans = [];
-  const scanRange = (startIdx, endIdx, initSig = "", trackJsx = false) => {
-    let i = startIdx;
-    let lastSig = initSig;
-    const parenStack = [];
-    const stack = [];
-    let proseStart = -1;
-    const top = () => (stack.length > 0 ? stack[stack.length - 1] : null);
-    const flushProse = (pos) => {
-      if (proseStart !== -1 && pos > proseStart) proseSpans.push([proseStart, pos]);
-      proseStart = -1;
-    };
-    while (i < endIdx) {
-      const t = top();
-      if (trackJsx && t && t.kind === "jsx") {
-        if (s[i] === "<") {
-          if (s.startsWith("</>", i)) {
-            flushProse(i);
-            let idx = -1;
-            for (let si = stack.length - 1; si >= 0; si--) {
-              if (stack[si].kind === "jsx" && !stack[si].tag) {
-                idx = si;
-                break;
+  const scanRange = (initStart, initEnd, initSig = "", initTrackJsx = false) => {
+    const work = [];
+    if (initStart < initEnd) work.push([initStart, initEnd, initSig, initTrackJsx]);
+    while (work.length > 0) {
+      const [startIdx, endIdx, rangeInitSig, trackJsx] = work.pop();
+      let i = startIdx;
+      let lastSig = rangeInitSig;
+      const parenStack = [];
+      const stack = [];
+      const braceIndices = [];
+      const parenIndices = [];
+      const jsxTagIndices = new Map();
+      let proseStart = -1;
+      const trimDeadTop = () => {
+        while (stack.length > 0 && !stack[stack.length - 1].alive) stack.pop();
+      };
+      const top = () => {
+        trimDeadTop();
+        return stack.length > 0 ? stack[stack.length - 1] : null;
+      };
+      const topAliveIdx = (idxList) => {
+        while (idxList && idxList.length > 0) {
+          const idx = idxList[idxList.length - 1];
+          if (idx < stack.length && stack[idx].alive) return idx;
+          idxList.pop();
+        }
+        return -1;
+      };
+      const pushBrace = () => {
+        trimDeadTop();
+        const idx = stack.length;
+        stack.push({ kind: "brace", tag: "", alive: true });
+        braceIndices.push(idx);
+      };
+      const pushParen = () => {
+        trimDeadTop();
+        const idx = stack.length;
+        stack.push({ kind: "paren", tag: "", alive: true });
+        parenIndices.push(idx);
+      };
+      const pushJsx = (tag) => {
+        trimDeadTop();
+        const idx = stack.length;
+        stack.push({ kind: "jsx", tag, alive: true });
+        let arr = jsxTagIndices.get(tag);
+        if (!arr) {
+          arr = [];
+          jsxTagIndices.set(tag, arr);
+        }
+        arr.push(idx);
+      };
+      const popKindIndex = (idxList) => {
+        const idx = topAliveIdx(idxList);
+        if (idx !== -1) {
+          stack[idx].alive = false;
+          idxList.pop();
+          trimDeadTop();
+        }
+      };
+      const flushProse = (pos) => {
+        if (proseStart !== -1 && pos > proseStart) proseSpans.push([proseStart, pos]);
+        proseStart = -1;
+      };
+      while (i < endIdx) {
+        const t = top();
+        if (trackJsx && t && t.kind === "jsx") {
+          if (s[i] === "<") {
+            if (s.startsWith("</>", i)) {
+              flushProse(i);
+              const barrier = Math.max(topAliveIdx(braceIndices), topAliveIdx(parenIndices));
+              const fragList = jsxTagIndices.get("");
+              const fragIdx = topAliveIdx(fragList);
+              if (fragIdx > barrier) {
+                stack[fragIdx].alive = false;
+                fragList.pop();
+                trimDeadTop();
               }
+              i += 3;
+              lastSig = ">";
+              proseStart = top()?.kind === "jsx" ? i : -1;
+              continue;
             }
-            if (idx !== -1) stack.splice(idx, 1);
-            i += 3;
-            lastSig = ">";
-            proseStart = top()?.kind === "jsx" ? i : -1;
-            continue;
-          }
-          const cm = /^<\\/([A-Za-z][A-Za-z0-9_.:-]*)\\s*>/.exec(s.slice(i, Math.min(endIdx, i + 64)));
-          if (cm) {
-            flushProse(i);
-            const closeTag = cm[1].toLowerCase();
-            for (let si = stack.length - 1; si >= 0; si--) {
-              if (stack[si].kind === "jsx" && stack[si].tag === closeTag) {
-                stack.splice(si);
-                break;
+            const cm = /^<\\/([A-Za-z][A-Za-z0-9_.:-]*)\\s*>/.exec(s.slice(i, Math.min(endIdx, i + 64)));
+            if (cm) {
+              flushProse(i);
+              const closeTag = cm[1].toLowerCase();
+              const barrier = Math.max(topAliveIdx(braceIndices), topAliveIdx(parenIndices));
+              const ti = topAliveIdx(jsxTagIndices.get(closeTag));
+              if (ti > barrier) {
+                while (stack.length > ti) {
+                  const popped = stack.pop();
+                  popped.alive = false;
+                }
               }
+              i += cm[0].length;
+              lastSig = ">";
+              proseStart = top()?.kind === "jsx" ? i : -1;
+              continue;
             }
-            i += cm[0].length;
-            lastSig = ">";
-            proseStart = top()?.kind === "jsx" ? i : -1;
-            continue;
-          }
-          const openTag = parseJsxOpenTagAt(s, i);
-          if (openTag && openTag.end <= endIdx) {
+            const openTag = parseJsxOpenTagAt(s, i);
+            if (openTag && openTag.end <= endIdx) {
+              flushProse(i);
+              openTags.push(openTag);
+              for (const as of openTag.attrStrSpans) spans.push(as);
+              for (let ei = openTag.exprSpans.length - 1; ei >= 0; ei--) {
+                const [es, ee] = openTag.exprSpans[ei];
+                if (es < ee) work.push([es, ee, "{", true]);
+              }
+              const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag);
+              if (!openTag.selfClosing && !isVoidHtml) pushJsx(openTag.tag);
+              i = openTag.end;
+              lastSig = ">";
+              proseStart = i;
+              continue;
+            }
+          } else if (s[i] === "{") {
             flushProse(i);
-            openTags.push(openTag);
-            for (const as of openTag.attrStrSpans) spans.push(as);
-            for (const [es, ee] of openTag.exprSpans) scanRange(es, ee, "{", true);
-            const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag);
-            if (!openTag.selfClosing && !isVoidHtml) stack.push({ kind: "jsx", tag: openTag.tag });
-            i = openTag.end;
-            lastSig = ">";
-            proseStart = i;
+            pushBrace();
+            lastSig = "{";
+            i++;
             continue;
           }
-        } else if (s[i] === "{") {
-          flushProse(i);
-          stack.push({ kind: "brace" });
-          lastSig = "{";
           i++;
           continue;
         }
-        i++;
-        continue;
-      }
-      const ch = s[i];
-      const next = i + 1 < endIdx ? s[i + 1] : "";
-      if (ch === "/" && next === "*") {
-        const cEnd = s.indexOf("*/", i + 2);
-        if (cEnd === -1 || cEnd >= endIdx) break;
-        i = cEnd + 2;
-        continue;
-      }
-      if (ch === "/" && next === "/") {
-        while (i < endIdx && s[i] !== "\\n") i++;
-        continue;
-      }
-      const reEnd = skipJsRegexLiteral(s, i, lastSig, startIdx);
-      if (reEnd !== -1 && reEnd <= endIdx) { spans.push([i, reEnd]); lastSig = "/"; i = reEnd; continue; }
-      if (trackJsx && ch === "<") {
-        if (isJsxStartAllowedAt(s, i, lastSig, startIdx)) {
-          const openTag = parseJsxOpenTagAt(s, i);
-          if (openTag && openTag.end <= endIdx) {
-            openTags.push(openTag);
-            for (const as of openTag.attrStrSpans) spans.push(as);
-            for (const [es, ee] of openTag.exprSpans) scanRange(es, ee, "{", true);
-            const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag);
-            if (!openTag.selfClosing && !isVoidHtml) {
-              stack.push({ kind: "jsx", tag: openTag.tag });
-              proseStart = openTag.end;
+        const ch = s[i];
+        const next = i + 1 < endIdx ? s[i + 1] : "";
+        if (ch === "/" && next === "*") {
+          const cEnd = s.indexOf("*/", i + 2);
+          if (cEnd === -1 || cEnd >= endIdx) break;
+          i = cEnd + 2;
+          continue;
+        }
+        if (ch === "/" && next === "/") {
+          while (i < endIdx && s[i] !== "\\n") i++;
+          continue;
+        }
+        const reEnd = skipJsRegexLiteral(s, i, lastSig, startIdx);
+        if (reEnd !== -1 && reEnd <= endIdx) { spans.push([i, reEnd]); lastSig = "/"; i = reEnd; continue; }
+        if (trackJsx && ch === "<") {
+          if (isJsxStartAllowedAt(s, i, lastSig, startIdx)) {
+            const openTag = parseJsxOpenTagAt(s, i);
+            if (openTag && openTag.end <= endIdx) {
+              openTags.push(openTag);
+              for (const as of openTag.attrStrSpans) spans.push(as);
+              for (let ei = openTag.exprSpans.length - 1; ei >= 0; ei--) {
+                const [es, ee] = openTag.exprSpans[ei];
+                if (es < ee) work.push([es, ee, "{", true]);
+              }
+              const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag);
+              if (!openTag.selfClosing && !isVoidHtml) {
+                pushJsx(openTag.tag);
+                proseStart = openTag.end;
+              }
+              i = openTag.end;
+              lastSig = ">";
+              continue;
             }
-            i = openTag.end;
-            lastSig = ">";
-            continue;
           }
         }
-      }
-      if (ch === BT) {
-        const isCssTag = /\\b(?:css|createGlobalStyle|keyframes|styled(?:\\.[A-Za-z0-9_]+|\\s*\\[\\s*(?:"[^"]*"|'[^']*')\\s*\\])?)$/.test(
-          s.slice(Math.max(startIdx, i - 48), i).trimEnd()
-        );
-        let tk = i + 1;
-        let segStart = tk;
-        let closedBt = false;
-        const localBtSpans = [];
-        while (tk < endIdx) {
-          if (s[tk] === "\\\\" && tk + 1 < endIdx) { tk += 2; continue; }
-          if (s[tk] === "$" && tk + 1 < endIdx && s[tk + 1] === "{") {
-            if (!isCssTag && tk > segStart) localBtSpans.push([segStart - 1, tk]);
-            const be = findBalancedBraceEnd(s, tk + 1, trackJsx);
-            if (be === -1 || be >= endIdx) {
-              tk += 2;
+        if (ch === BT) {
+          const isCssTag = /\\b(?:css|createGlobalStyle|keyframes|styled(?:\\.[A-Za-z0-9_]+|\\s*\\[\\s*(?:"[^"]*"|'[^']*')\\s*\\])?)$/.test(
+            s.slice(Math.max(startIdx, i - 48), i).trimEnd()
+          );
+          let tk = i + 1;
+          let segStart = tk;
+          let closedBt = false;
+          const localBtSpans = [];
+          const localInterpRanges = [];
+          while (tk < endIdx) {
+            if (s[tk] === "\\\\" && tk + 1 < endIdx) { tk += 2; continue; }
+            if (s[tk] === "$" && tk + 1 < endIdx && s[tk + 1] === "{") {
+              if (!isCssTag && tk > segStart) localBtSpans.push([segStart - 1, tk]);
+              const be = findBalancedBraceEnd(s, tk + 1, trackJsx);
+              if (be === -1 || be >= endIdx) {
+                tk += 2;
+                segStart = tk;
+                continue;
+              }
+              if (tk + 2 < be) localInterpRanges.push([tk + 2, be]);
+              tk = be + 1;
               segStart = tk;
               continue;
             }
-            scanRange(tk + 2, be, "{", trackJsx);
-            tk = be + 1;
-            segStart = tk;
+            if (s[tk] === BT) {
+              if (!isCssTag && tk > segStart) localBtSpans.push([segStart - 1, tk + 1]);
+              tk++;
+              closedBt = true;
+              break;
+            }
+            tk++;
+          }
+          if (closedBt) {
+            for (const sp of localBtSpans) spans.push(sp);
+            for (let li = localInterpRanges.length - 1; li >= 0; li--) {
+              const [ls0, le0] = localInterpRanges[li];
+              work.push([ls0, le0, "{", trackJsx]);
+            }
+            lastSig = BT;
+            i = tk;
+          } else {
+            lastSig = BT;
+            i++;
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          const prev = i > 0 ? s[i - 1] : "";
+          const nxt = i + 1 < endIdx ? s[i + 1] : "";
+          const isJsKwBefore =
+            ch === "'" &&
+            /(?:^|[^A-Za-z0-9_$])(?:return|in|of|case|throw|typeof|void|delete|else|do|await|yield|as|from|import|export|extends|satisfies|new|default)$/.test(
+              s.slice(Math.max(startIdx, i - 24), i)
+            );
+          if (ch === "'" && !isJsKwBefore && /[A-Za-z0-9]/.test(prev) && /[A-Za-z]/.test(nxt)) {
+            lastSig = ch;
+            i++;
             continue;
           }
-          if (s[tk] === BT) {
-            if (!isCssTag && tk > segStart) localBtSpans.push([segStart - 1, tk + 1]);
-            tk++;
-            closedBt = true;
-            break;
+          let k = i + 1;
+          let closedSameLine = false;
+          while (k < endIdx) {
+            if (s[k] === "\\\\" && k + 1 < endIdx) { k += 2; continue; }
+            if (s[k] === "\\n") break;
+            if (s[k] === ch) { closedSameLine = true; k++; break; }
+            k++;
           }
-          tk++;
-        }
-        if (closedBt) {
-          for (const sp of localBtSpans) spans.push(sp);
-          lastSig = BT;
-          i = tk;
-        } else {
-          lastSig = BT;
-          i++;
-        }
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        const prev = i > 0 ? s[i - 1] : "";
-        const nxt = i + 1 < endIdx ? s[i + 1] : "";
-        const isJsKwBefore =
-          ch === "'" &&
-          /(?:^|[^A-Za-z0-9_$])(?:return|in|of|case|throw|typeof|void|delete|else|do|await|yield|as|from|import|export|extends|satisfies|new|default)$/.test(
-            s.slice(Math.max(startIdx, i - 24), i)
-          );
-        if (ch === "'" && !isJsKwBefore && /[A-Za-z0-9]/.test(prev) && /[A-Za-z]/.test(nxt)) {
-          lastSig = ch;
-          i++;
-          continue;
-        }
-        let k = i + 1;
-        let closedSameLine = false;
-        while (k < endIdx) {
-          if (s[k] === "\\\\" && k + 1 < endIdx) { k += 2; continue; }
-          if (s[k] === "\\n") break;
-          if (s[k] === ch) { closedSameLine = true; k++; break; }
-          k++;
-        }
-        if (closedSameLine) {
-          spans.push([i, k]);
-          lastSig = ch;
-          i = k;
-          continue;
-        }
-      }
-      if (ch === "{") {
-        if (trackJsx) stack.push({ kind: "brace" });
-        lastSig = "{";
-      } else if (ch === "}") {
-        if (trackJsx) {
-          for (let si = stack.length - 1; si >= 0; si--) {
-            if (stack[si].kind === "brace") { stack.splice(si, 1); break; }
-          }
-          proseStart = top()?.kind === "jsx" ? i + 1 : -1;
-        }
-        lastSig = "}";
-      } else if (ch === "(") {
-        parenStack.push(isCtrlParenBefore(s.slice(Math.max(startIdx, i - 512), i)));
-        if (trackJsx) stack.push({ kind: "paren" });
-        lastSig = "(";
-      } else if (ch === ")") {
-        if (trackJsx) {
-          for (let si = stack.length - 1; si >= 0; si--) {
-            if (stack[si].kind === "paren") { stack.splice(si, 1); break; }
+          if (closedSameLine) {
+            spans.push([i, k]);
+            lastSig = ch;
+            i = k;
+            continue;
           }
         }
-        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
-      } else if (!/\\s/.test(ch)) {
-        lastSig = ch === ">" && i > startIdx && s[i - 1] === "=" ? "=>" : ch;
+        if (ch === "{") {
+          if (trackJsx) pushBrace();
+          lastSig = "{";
+        } else if (ch === "}") {
+          if (trackJsx) {
+            popKindIndex(braceIndices);
+            proseStart = top()?.kind === "jsx" ? i + 1 : -1;
+          }
+          lastSig = "}";
+        } else if (ch === "(") {
+          parenStack.push(isCtrlParenBefore(s.slice(Math.max(startIdx, i - 512), i)));
+          if (trackJsx) pushParen();
+          lastSig = "(";
+        } else if (ch === ")") {
+          if (trackJsx) popKindIndex(parenIndices);
+          lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+        } else if (!/\\s/.test(ch)) {
+          lastSig = ch === ">" && i > startIdx && s[i - 1] === "=" ? "=>" : ch;
+        }
+        i++;
       }
-      i++;
+      if (trackJsx && top()?.kind === "jsx") flushProse(endIdx);
     }
-    if (trackJsx && top()?.kind === "jsx") flushProse(endIdx);
   };
   if (isMarkupSfc) {
     const lowerExt = String(ext || "").toLowerCase();
@@ -9052,7 +9540,29 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
   } else {
     scanRange(0, s.length, "", !ext || ext === ".tsx" || ext === ".jsx" || ext === ".js" || ext === ".mjs" || ext === ".cjs");
   }
+  openTags.sort((a, b) => a.start - b.start || a.end - b.end);
   return { strSpans: spans, openTags, proseSpans };
+}
+
+function createAttrExprEndFinder(openTags, defaultEnd) {
+  const spans = [];
+  for (const t of openTags || []) {
+    if (t.exprSpans && t.exprSpans.length > 0) {
+      for (const es of t.exprSpans) spans.push(es);
+    }
+  }
+  if (spans.length === 0) return () => defaultEnd;
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const active = [];
+  let nextIdx = 0;
+  return (pos) => {
+    while (active.length > 0 && active[active.length - 1][1] <= pos) active.pop();
+    while (nextIdx < spans.length && spans[nextIdx][0] <= pos) {
+      const cand = spans[nextIdx++];
+      if (cand[1] > pos) active.push(cand);
+    }
+    return active.length > 0 ? active[active.length - 1][1] : defaultEnd;
+  };
 }
 
 function computeJsStringLiteralSpans(src, isMarkupSfc = false, ext = "") {
@@ -9449,6 +9959,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   const inJsStr = (idx) => hasSpanAtLocal(styleStrMerged, idx);
   const inProse = (idx) => hasSpanAtLocal(styleProseMerged, idx);
   const sortedOpenTags = [...markupRegions.openTags].sort((a, b) => a.start - b.start || a.end - b.end);
+  const findStyleAttrExprEnd = createAttrExprEndFinder(sortedOpenTags, afterStyleTags.length);
   const openTagSegStarts = [];
   const openTagSegTags = [];
   if (sortedOpenTags.length > 0) {
@@ -9663,6 +10174,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   let taggedCursor = 0;
   for (const m of afterStyleTags.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled|css|createGlobalStyle|keyframes)(?![a-zA-Z0-9_$])/g)) {
     if (m.index < taggedCursor || inJsStr(m.index) || inProse(m.index) || inPreSvg(m.index)) continue;
+    const styledAttrEnd = findStyleAttrExprEnd(m.index);
     let pos = m.index + m[0].length;
     let styledTargetSpan = null;
     if (m[0] === "styled") {
@@ -9678,7 +10190,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         if (!brkM) continue;
         pos += brkM[0].length;
       } else if (afterStyleTags[pos] === "(") {
-        const pEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile);
+        const pEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile, styledAttrEnd);
         if (pEnd === -1) continue;
         styledTargetSpan = [pos + 1, pEnd];
         pos = pEnd + 1;
@@ -9979,7 +10491,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         pos = saved;
         break;
       }
-      const cpEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile);
+      const cpEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile, styledAttrEnd);
       if (cpEnd === -1) {
         pos = saved;
         break;
@@ -10095,7 +10607,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       continue;
     }
     if (afterStyleTags[afterGen] === "(") {
-      const callEnd = findBalancedParenEnd(afterStyleTags, afterGen, allowJsxInFile);
+      const callEnd = findBalancedParenEnd(afterStyleTags, afterGen, allowJsxInFile, styledAttrEnd);
       if (callEnd === -1) continue;
       if (isBareHelper && isNonCallHelperDecl(afterStyleTags, m.index, afterGen, callEnd)) continue;
       pushStyledTargetSlices();
@@ -11408,10 +11920,12 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   const maskRanges = [];
   const coveredRanges = [];
   const pushMaskedCoveredExpr = (rs, re, addCovered = true) => {
-    for (const [subS, subE] of collectNonJsxSubspans(s, rs, re)) {
+    const subs = collectNonJsxSubspans(s, rs, re);
+    for (const [subS, subE] of subs) {
       maskRanges.push([subS, subE, true]);
       if (addCovered) coveredRanges.push([subS, subE]);
     }
+    return subs;
   };
 
   const styleChunkList = Array.isArray(styleChunksOrSurface)
@@ -11521,9 +12035,9 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       }
       const ex = tExprByStart.get(valPos + 1);
       if (ex) {
-        pushMaskedCoveredExpr(ex[0], ex[1], true);
-        const exBase = lineAtOff(s, ex[0]);
-        scanTwExprWithWaivers(s.slice(ex[0], ex[1]), exBase);
+        for (const [subS, subE] of pushMaskedCoveredExpr(ex[0], ex[1], true)) {
+          scanTwExprWithWaivers(s.slice(subS, subE), lineAtOff(s, subS));
+        }
       }
     }
 
@@ -11576,12 +12090,43 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   }
 
   const CVA_CONFIG_KEYS = new Set(["base", "variants", "defaultVariants", "compoundVariants", "compoundSlots", "slots"]);
-  const scanCvaClassExpr = (str, l, r, baseLn, absBase) => {
+  const scanCvaClassExpr = (str, l, r, baseLn, absBase, segMeta = null) => {
     if (l >= r) return;
-    pushMaskedCoveredExpr(absBase + l, absBase + r, false);
-    const valBaseLine = baseLn + lineAtOff(str, l) - 1;
-    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(str.slice(l, r)), false, null, false, { allowJsx: allowExprJsx })) {
-      pushTwChunk(unescapeJsTwChunk(ch.text), valBaseLine + ch.lineDelta);
+    if (!segMeta) {
+      maskRanges.push([absBase + l, absBase + r, true]);
+      const valBaseLine = lineAtOff(s, absBase + l);
+      for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(str.slice(l, r)), false, null, false, { allowJsx: false })) {
+        pushTwChunk(unescapeJsTwChunk(ch.text), valBaseLine + ch.lineDelta);
+      }
+      return;
+    }
+    for (const seg of segMeta) {
+      if (seg.jEnd <= l || seg.jStart >= r) continue;
+      const ol = Math.max(l, seg.jStart) - seg.jStart;
+      const or = Math.min(r, seg.jEnd) - seg.jStart;
+      if (or > ol) maskRanges.push([seg.sStart + ol, seg.sStart + or, true]);
+    }
+    let nlBeforeL = 0;
+    let firstSeg = segMeta[0];
+    for (const seg of segMeta) {
+      if (l >= seg.jStart && l <= seg.jEnd) {
+        firstSeg = seg;
+        nlBeforeL = seg.nlCumulBefore;
+        for (let k = seg.jStart; k < l; k++) if (str[k] === "\\n") nlBeforeL++;
+        break;
+      }
+    }
+    const mapLineDelta = (ld) => {
+      const targetNl = nlBeforeL + ld;
+      let hit = firstSeg;
+      for (let si = 0; si < segMeta.length; si++) {
+        if (segMeta[si].nlCumulBefore <= targetNl) hit = segMeta[si];
+        else break;
+      }
+      return hit.baseLine + (targetNl - hit.nlCumulBefore);
+    };
+    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(str.slice(l, r)), false, null, false, { allowJsx: false })) {
+      pushTwChunk(unescapeJsTwChunk(ch.text), mapLineDelta(ch.lineDelta));
     }
   };
   const unwrapCvaSpan = (str, ns, ne) => {
@@ -11632,7 +12177,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     }
     return slotNames;
   };
-  const scanCvaCompoundArr = (str, ns, ne, baseLn, absBase) => {
+  const scanCvaCompoundArr = (str, ns, ne, baseLn, absBase, segMeta = null) => {
     const [cl, cr] = unwrapCvaSpan(str, ns, ne);
     if (cl >= cr || str[cl] !== "[" || findBalancedDelimEnd(str, cl, "[", "]") !== cr - 1) return;
     for (const [as0, ae0] of splitTwTopLevel(str, cl + 1, cr - 1, ",")) {
@@ -11640,16 +12185,16 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       if (al >= ar || str[al] !== "{" || findBalancedDelimEnd(str, al, "{", "}") !== ar - 1) continue;
       for (const ent of collectCvaObjEntries(str, al, ar)) {
         if (ent.rawKey === "class" || ent.rawKey === "className") {
-          scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase);
+          scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase, segMeta);
         }
       }
     }
   };
-  const scanCvaConfigVal = (str, ns, ne, baseLn, isTopConfig, absBase, isTv = false, mapDepth = 0, tvSlotInfo = null) => {
+  const scanCvaConfigVal = (str, ns, ne, baseLn, isTopConfig, absBase, isTv = false, mapDepth = 0, tvSlotInfo = null, segMeta = null) => {
     const [l, r] = unwrapCvaSpan(str, ns, ne);
     if (l >= r) return;
     if (str[l] === "[" && findBalancedDelimEnd(str, l, "[", "]") === r - 1) {
-      scanCvaClassExpr(str, l, r, baseLn, absBase);
+      scanCvaClassExpr(str, l, r, baseLn, absBase, segMeta);
       return;
     }
     if (str[l] === "{" && findBalancedDelimEnd(str, l, "{", "}") === r - 1) {
@@ -11661,22 +12206,22 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         for (const ent of ents) {
           if (ent.rawKey === "defaultVariants" || ent.rawKey === "extend") continue;
           if (ent.rawKey === "base") {
-            scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase);
+            scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase, segMeta);
           } else if (ent.rawKey === "compoundVariants" || ent.rawKey === "compoundSlots") {
-            scanCvaCompoundArr(str, ent.cIdx + 1, ent.eR, baseLn, absBase);
+            scanCvaCompoundArr(str, ent.cIdx + 1, ent.eR, baseLn, absBase, segMeta);
           } else if (ent.rawKey === "slots") {
-            scanCvaConfigVal(str, ent.cIdx + 1, ent.eR, baseLn, false, absBase, isTv, 1, null);
+            scanCvaConfigVal(str, ent.cIdx + 1, ent.eR, baseLn, false, absBase, isTv, 1, null, segMeta);
           } else if (ent.rawKey === "variants") {
-            scanCvaConfigVal(str, ent.cIdx + 1, ent.eR, baseLn, false, absBase, isTv, 2, nextSlotInfo);
+            scanCvaConfigVal(str, ent.cIdx + 1, ent.eR, baseLn, false, absBase, isTv, 2, nextSlotInfo, segMeta);
           } else {
-            scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase);
+            scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase, segMeta);
           }
         }
         return;
       }
       if (mapDepth > 0) {
         for (const ent of ents) {
-          scanCvaConfigVal(str, ent.cIdx + 1, ent.eR, baseLn, false, absBase, isTv, mapDepth - 1, tvSlotInfo);
+          scanCvaConfigVal(str, ent.cIdx + 1, ent.eR, baseLn, false, absBase, isTv, mapDepth - 1, tvSlotInfo, segMeta);
         }
         return;
       }
@@ -11697,13 +12242,35 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
             }));
         if (looksLikeSlotMap) {
           for (const ent of ents) {
-            scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase);
+            scanCvaClassExpr(str, ent.cIdx + 1, ent.eR, baseLn, absBase, segMeta);
           }
           return;
         }
       }
     }
-    scanCvaClassExpr(str, l, r, baseLn, absBase);
+    scanCvaClassExpr(str, l, r, baseLn, absBase, segMeta);
+  };
+  const runCvaOrTvScan = (helperName, clean, baseLn, absBase, segMeta = null) => {
+    const args = splitTwTopLevel(clean, 0, clean.length, ",");
+    if (helperName === "tv") {
+      if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], baseLn, true, absBase, true, 0, null, segMeta);
+    } else if (args.length === 1) {
+      const [tl, tr] = unwrapCvaSpan(clean, args[0][0], args[0][1]);
+      const topEnts =
+        tl < tr && clean[tl] === "{" && findBalancedDelimEnd(clean, tl, "{", "}", false) === tr - 1
+          ? collectCvaObjEntries(clean, tl, tr)
+          : [];
+      if (topEnts.some((e) => CVA_CONFIG_KEYS.has(e.rawKey))) {
+        scanCvaConfigVal(clean, args[0][0], args[0][1], baseLn, true, absBase, false, 0, null, segMeta);
+      } else {
+        scanCvaClassExpr(clean, args[0][0], args[0][1], baseLn, absBase, segMeta);
+      }
+    } else {
+      if (args.length > 0) scanCvaClassExpr(clean, args[0][0], args[0][1], baseLn, absBase, segMeta);
+      for (const [as0, ae0] of args.slice(1)) {
+        scanCvaConfigVal(clean, as0, ae0, baseLn, true, absBase, false, 0, null, segMeta);
+      }
+    }
   };
 
   const sortedAttrCov = coveredRanges.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -11751,6 +12318,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     }
     return false;
   };
+  const findTwAttrExprEnd = createAttrExprEndFinder(regions.openTags, s.length);
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|classNames|classnames|cx|twMerge|twJoin|cva|tv)\\b/g)) {
     if (inProse(m.index) || inJsStr(m.index)) continue;
     if (isIdxCovered(m.index)) continue;
@@ -11763,39 +12331,61 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     while (pos < s.length && /\\s/.test(s[pos])) pos++;
     if (s[pos] !== "(") continue;
     const openP = pos;
-    const closeP = findBalancedParenEnd(s, openP, allowExprJsx);
+    const attrExprEnd = findTwAttrExprEnd(m.index);
+    const closeP = findBalancedParenEnd(s, openP, allowExprJsx, attrExprEnd);
     if (closeP !== -1) {
       if (isNonCallHelperDecl(s, m.index, openP, closeP)) continue;
-      pushHelperCovered(collectNonJsxSubspans(s, openP, closeP + 1));
-      const hBase = lineAtOff(s, openP + 1);
+      const covSegs = collectNonJsxSubspans(s, openP, closeP + 1);
+      pushHelperCovered(covSegs);
+      const nonJsxSegs = [];
+      for (const [ss, se] of covSegs) {
+        const as0 = Math.max(ss, openP + 1);
+        const ae0 = Math.min(se, closeP);
+        if (ae0 > as0) nonJsxSegs.push([as0, ae0]);
+      }
       if (helperName === "cva" || helperName === "tv") {
-        const innerRaw = s.slice(openP + 1, closeP);
-        const cmts = [];
-        const clean = stripComments(innerRaw, false, true, true, allowExprJsx, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
-        if (cmts.length > 0) deferredTwWaivers.push({ src: innerRaw, comments: cmts, baseLine: hBase });
-        const args = splitTwTopLevel(clean, 0, clean.length, ",");
-        if (helperName === "tv") {
-          if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, true, openP + 1, true, 0, null);
-        } else if (args.length === 1) {
-          const [tl, tr] = unwrapCvaSpan(clean, args[0][0], args[0][1]);
-          const topEnts =
-            tl < tr && clean[tl] === "{" && findBalancedDelimEnd(clean, tl, "{", "}", allowExprJsx) === tr - 1
-              ? collectCvaObjEntries(clean, tl, tr)
-              : [];
-          if (topEnts.some((e) => CVA_CONFIG_KEYS.has(e.rawKey))) {
-            scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, true, openP + 1, false, 0, null);
-          } else {
-            scanCvaClassExpr(clean, args[0][0], args[0][1], hBase, openP + 1);
+        if (nonJsxSegs.length === 1) {
+          const [segS, segE] = nonJsxSegs[0];
+          const segBase = lineAtOff(s, segS);
+          const innerRaw = s.slice(segS, segE);
+          const cmts = [];
+          const clean = stripComments(innerRaw, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+          if (cmts.length > 0) deferredTwWaivers.push({ src: innerRaw, comments: cmts, baseLine: segBase });
+          runCvaOrTvScan(helperName, clean, segBase, segS, null);
+        } else if (nonJsxSegs.length > 1) {
+          const segMeta = [];
+          const parts = [];
+          let jOff = 0;
+          let nlTotal = 0;
+          for (let si = 0; si < nonJsxSegs.length; si++) {
+            if (si > 0) {
+              parts.push("_");
+              jOff += 1;
+            }
+            const [segS, segE] = nonJsxSegs[si];
+            const segRaw = s.slice(segS, segE);
+            const segBase = lineAtOff(s, segS);
+            if (segRaw.includes("/") || segRaw.includes("<!--")) {
+              const segCmts = [];
+              stripComments(segRaw, false, true, true, false, (kd, s0, e0, t0) => segCmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+              if (segCmts.length > 0) deferredTwWaivers.push({ src: segRaw, comments: segCmts, baseLine: segBase });
+            }
+            let segNls = 0;
+            for (let ni = 0; ni < segRaw.length; ni++) if (segRaw[ni] === "\\n") segNls++;
+            segMeta.push({ jStart: jOff, jEnd: jOff + segRaw.length, sStart: segS, sEnd: segE, baseLine: segBase, nlCumulBefore: nlTotal });
+            nlTotal += segNls;
+            parts.push(segRaw);
+            jOff += segRaw.length;
           }
-        } else {
-          if (args.length > 0) scanCvaClassExpr(clean, args[0][0], args[0][1], hBase, openP + 1);
-          for (const [as0, ae0] of args.slice(1)) {
-            scanCvaConfigVal(clean, as0, ae0, hBase, true, openP + 1, false, 0, null);
-          }
+          const joinedRaw = parts.join("");
+          const clean = stripComments(joinedRaw, false, true, true, false);
+          runCvaOrTvScan(helperName, clean, 1, 0, segMeta);
         }
       } else {
-        pushMaskedCoveredExpr(openP + 1, closeP, false);
-        scanTwExprWithWaivers(s.slice(openP + 1, closeP), hBase);
+        for (const [segS, segE] of nonJsxSegs) {
+          maskRanges.push([segS, segE, true]);
+          scanTwExprWithWaivers(s.slice(segS, segE), lineAtOff(s, segS));
+        }
       }
     }
   }
@@ -13697,7 +14287,8 @@ export function compileLlmsFullTxt(opts = {}) {
       if (!dmLst.isSymbolicLink() && dmLst.isFile()) {
         const realRoot = (realpathSync.native || realpathSync)(targetDir);
         const realDm = (realpathSync.native || realpathSync)(dmAbs);
-        const relDm = relative(realRoot, realDm);
+        const ci = process.platform === "darwin" || process.platform === "win32";
+        const relDm = relative(ci ? realRoot.toLowerCase() : realRoot, ci ? realDm.toLowerCase() : realDm);
         if (relDm && relDm !== ".." && !relDm.startsWith(`..${sep}`) && !isAbsolute(relDm)) {
           const dmFd = openSync(realDm, "r");
           try {

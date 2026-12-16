@@ -13,7 +13,7 @@ import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
-import { decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
+import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -8719,6 +8719,42 @@ export function runSelfTest({
             chmodSync(roDir, 0o755);
           }
         }
+      }
+
+      // S8-05: canonPathSimple walks up existing ancestors & trySymlink resolves relative dir targets on win32 junctions
+      {
+        const s805Root = join(scratch, "s805-canon");
+        const s805Real = join(s805Root, "real-dir");
+        const s805RelSym = join(s805Root, "rel-sym");
+        mkdirSync(s805Real, { recursive: true });
+        const expectedReal = (realpathSync.native || realpathSync)(s805Real);
+        assert.equal(
+          canonPathSimple(join(s805Real, "missing-a", "missing-b.css")),
+          join(expectedReal, "missing-a", "missing-b.css"),
+          "S8-05: canonPathSimple must resolve deepest existing ancestor for nested missing children"
+        );
+        if (trySymlink("real-dir", s805RelSym, "dir")) {
+          assert.equal(
+            canonPathSimple(join(s805RelSym, "missing-sub", "file.css")),
+            join(expectedReal, "missing-sub", "file.css"),
+            "S8-05: canonPathSimple must resolve symlinked/junctioned ancestor for missing children"
+          );
+        }
+      }
+
+      // C8-08: loadWaivers decodes UTF-16LE/BE BOM .dsaf/waivers.json and rejects binary files cleanly
+      {
+        const c808WDir = join(scratch, "c808-waivers-u16");
+        mkdirSync(join(c808WDir, ".dsaf"), { recursive: true });
+        const wText = JSON.stringify({
+          waivers: [{ rule: "dsaf/important-override", files: ["src/**"], owner: "ui", reason: "UTF-16 waiver migration test" }],
+        });
+        writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(wText, "utf16le")]));
+        assert.equal(loadWaivers(c808WDir)?.entries?.length, 1, "C8-08: UTF-16LE BOM .dsaf/waivers.json must load");
+        writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(wText, "utf16le").swap16()]));
+        assert.equal(loadWaivers(c808WDir)?.entries?.length, 1, "C8-08: UTF-16BE BOM .dsaf/waivers.json must load");
+        writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        assert.throws(() => loadWaivers(c808WDir), (err) => /binary or undecodable/i.test(err.message) && Boolean(err.waiverFile), "C8-08 control: binary waivers.json must fail cleanly with waiverFile");
       }
     }
 

@@ -8,11 +8,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, waiverSnippetHash } from "./ci-report.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { loadConfig } from "./config.mjs";
 
@@ -452,10 +453,12 @@ export function runSelfTest({
     const outsideDir = join(scratch, "outside-secret");
     mkdirSync(outsideDir, { recursive: true });
     writeFileSync(join(outsideDir, "Outside.tsx"), `export const O = () => <button>Leak</button>;\n`);
-    symlinkSync(outsideDir, join(dsProj, "apps/web/src/escaped"));
+    const escapedSymOk = trySymlink(resolve(outsideDir), join(dsProj, "apps/web/src/escaped"), "dir");
     const scopedWeb = scanAdoption(dsProj, { scope: "apps/web" });
-    assert.equal(scopedWeb.rawHtmlInstances, 0, "Symlink escaping root must be skipped");
-    assert.equal(scopedWeb.dsInstances, 1);
+    if (escapedSymOk) {
+      assert.equal(scopedWeb.rawHtmlInstances, 0, "Symlink escaping root must be skipped");
+      assert.equal(scopedWeb.dsInstances, 1);
+    }
     assert.throws(() => scanAdoption(dsProj, { scope: "../outside-secret" }), /escapes target root/i);
 
     // 5. Markdown rendering & CLI checks
@@ -652,13 +655,7 @@ export function runSelfTest({
       writeFileSync(regOutside, JSON.stringify({ name: "leaked-external-name", items: [] }));
       const regRepo = join(scratch, "r7-reg-repo");
       mkdirSync(regRepo, { recursive: true });
-      let regSymOk = true;
-      try {
-        symlinkSync(regOutside, join(regRepo, "registry.json"));
-      } catch {
-        regSymOk = false;
-      }
-      if (regSymOk) {
+      if (trySymlink(regOutside, join(regRepo, "registry.json"), "file")) {
         const regRes = validateRegistryJson(regRepo);
         assert.equal(regRes.valid, false);
         assert.deepEqual(regRes.errors, ["registry.json symlink escapes repository root"]);
@@ -824,12 +821,7 @@ export function runSelfTest({
       mkdirSync(join(r17RegDir, "data"), { recursive: true });
       const bigTarget = join(r17RegDir, "data/huge-reg.json");
       writeFileSync(bigTarget, `{"items":[${'"a",'.repeat(600_000)}"z"]}`);
-      let regSymMade = false;
-      try {
-        symlinkSync(bigTarget, join(r17RegDir, "registry.json"));
-        regSymMade = true;
-      } catch {}
-      if (regSymMade) {
+      if (trySymlink(bigTarget, join(r17RegDir, "registry.json"), "file")) {
         const regRes = validateRegistryJson(r17RegDir);
         assert.equal(regRes.valid, false, "R17-SEC-L1: oversized symlinked registry.json inside repo must fail validation");
         assert.ok(
@@ -1051,12 +1043,7 @@ function runHardeningR1SelfTest(scratch, {
       "packages/ui/src/AllWidgets.stories.tsx",
       'import { MyWidget, MiniTag } from "./index.js";\nexport default { title: "All" };\n'
     );
-    let symCreated = true;
-    try {
-      symlinkSync(realRoot, linkRoot);
-    } catch {
-      symCreated = false;
-    }
+    const symCreated = trySymlink(resolve(realRoot), linkRoot, "dir");
     const targetRoot = symCreated ? linkRoot : realRoot;
     const symRep = scanAdoption(targetRoot);
     assert.equal(symRep.dsInstances, 2, "S-64: extensionless + .js ESM relative DS imports resolve under symlinked root");
@@ -1362,7 +1349,6 @@ function runHardeningR1SelfTest(scratch, {
 
   // Round 3 Audit Fixes: S3-04, S3-11, S3-14
   {
-    const dirSymType = process.platform === "win32" ? "junction" : "dir";
     const toUtf16BeBom = (str) => {
       const le = Buffer.from(str, "utf16le");
       le.swap16();
@@ -1396,14 +1382,7 @@ function runHardeningR1SelfTest(scratch, {
       "apps/web/src/Ignored.tsx",
       'import { Button } from "@acme/ui";\nexport const Ignored = () => <Button oldProp="x" />;\n'
     );
-    let s304SymOk = true;
-    try {
-      symlinkSync(s304GitReal, s304GitLink, dirSymType);
-    } catch (err) {
-      if (process.platform === "win32" && err?.code === "EPERM") s304SymOk = false;
-      else throw err;
-    }
-    if (s304SymOk) {
+    if (trySymlink(resolve(s304GitReal), s304GitLink, "dir")) {
       const s304Cli = spawnSync(process.execPath, [selfScript, s304GitLink, "--scope", "apps/web", "--json"], { encoding: "utf8" });
       assert.equal(s304Cli.status, 0, `S3-04: CLI --scope under symlinked git root must succeed: ${s304Cli.stderr}`);
       const s304Json = JSON.parse(s304Cli.stdout);
@@ -1723,5 +1702,100 @@ function runHardeningR1SelfTest(scratch, {
     );
     const s603Cli = spawnSync(process.execPath, [selfScript, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
     assert.equal(s603Cli.status, 0, `S6-03: shared collectWaiverCustomRules must allow ancestor customRules waiver: ${s603Cli.stderr}`);
+  }
+
+  // Round 8 Audit Fixes: S8-16 (Vue :class / v-bind:class expr extraction), S8-17 (binary search blocked spans), S8-27 (TS arrow type annotations)
+  {
+    // S8-16: Vue :class / v-bind:class string literal overrides + clean control
+    const s816Dir = join(scratch, "r8-s816-vue-class");
+    write(s816Dir, "package.json", JSON.stringify({ name: "vue-class-app", dependencies: { vue: "^3.4.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      s816Dir,
+      "src/Panel.vue",
+      `<script setup lang="ts">\nimport { DsButton } from "@acme/ui";\nconst active = true;\n</script>\n<template>\n  <DsButton :class="['p-4', 'bg-red-500']" v-bind:class="['mt-2', active && 'text-blue-600']">Go</DsButton>\n</template>\n`
+    );
+    const s816Hit = scanAdoption(s816Dir);
+    assert.equal(s816Hit.dsInstances, 1);
+    assert.equal(
+      s816Hit.classNameColorSpacingOverrides,
+      1,
+      `S8-16: Vue :class & v-bind:class must count tag override: ${JSON.stringify(s816Hit.propCensus)}`
+    );
+    assert.deepEqual(
+      s816Hit.propCensus.overrideDetails[0]?.tokens,
+      ["p-4", "bg-red-500", "mt-2", "text-blue-600"],
+      `S8-16: Vue :class & v-bind:class must extract all 4 color/spacing tokens: ${JSON.stringify(s816Hit.propCensus)}`
+    );
+
+    const s816CleanDir = join(scratch, "r8-s816-vue-clean");
+    write(s816CleanDir, "package.json", JSON.stringify({ name: "vue-class-clean", dependencies: { vue: "^3.4.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      s816CleanDir,
+      "src/Panel.vue",
+      `<script setup lang="ts">\nimport { DsButton } from "@acme/ui";\nconst active = true;\n</script>\n<template>\n  <DsButton :class="['font-semibold', active && 'uppercase']">Go</DsButton>\n</template>\n`
+    );
+    const s816Clean = scanAdoption(s816CleanDir);
+    assert.equal(s816Clean.classNameColorSpacingOverrides, 0, "S8-16 control: non-color/spacing Vue :class utilities remain clean");
+
+    // S8-17: O(N log N) binary-search blocked spans at N=16000 multiline template literals (<5000ms)
+    const s817Dir = join(scratch, "r8-s817-perf");
+    write(s817Dir, "package.json", JSON.stringify({ name: "s817-perf", keywords: ["design-system"], dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    const tplBlocks = Array.from({ length: 16000 }, (_, i) => `const s${i} = \`\nexport const C = () => null;\n\`;`).join("\n");
+    write(
+      s817Dir,
+      "src/components/PerfComp.tsx",
+      `import { DsButton } from "@acme/ui";\n${tplBlocks}\nexport const PerfComp = () => <DsButton />;\n`
+    );
+    const t817 = performance.now();
+    const s817Rep = scanAdoption(s817Dir, { maxFileBytes: 5_000_000 });
+    const ms817 = performance.now() - t817;
+    assert.deepEqual(s817Rep.missingStories, ["PerfComp"], "S8-17: template-literal fake exports must stay blocked while real PerfComp exports");
+    assert.ok(ms817 < 5000, `S8-17: N=16000 multiline template literals must finish in <5000ms (got ${ms817.toFixed(1)}ms)`);
+
+    // S8-27: TS arrow & generic type annotations in export const / wrapper definitions
+    const s827WrapDir = join(scratch, "r8-s827-ts-wrap");
+    write(s827WrapDir, "package.json", JSON.stringify({ name: "s827-app", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      s827WrapDir,
+      "src/wrappers/Wrap.tsx",
+      [
+        'import { DsButton, DsCard } from "@acme/ui";',
+        "export const WrapBtn: (p: any) => JSX.Element = (p) => <DsButton {...p} />;",
+        "export const WrapCard: React.FC<{ label?: string; onTap?: () => void }> = (p) => <DsCard {...p} />;",
+        "",
+      ].join("\n")
+    );
+    write(
+      s827WrapDir,
+      "src/pages/App.tsx",
+      'import { WrapBtn, WrapCard } from "../wrappers/Wrap";\nexport const App = () => <><WrapBtn /><WrapCard /></>;\n'
+    );
+    const s827WrapRep = scanAdoption(s827WrapDir);
+    assert.ok(
+      s827WrapRep.indirect.wrappers.some((w) => w.name === "WrapBtn" && w.component === "DsButton" && w.instances === 1),
+      `S8-27: WrapBtn with TS arrow type annotation must be detected as DS wrapper: ${JSON.stringify(s827WrapRep.indirect)}`
+    );
+    assert.ok(
+      s827WrapRep.indirect.wrappers.some((w) => w.name === "WrapCard" && w.component === "DsCard" && w.instances === 1),
+      `S8-27: WrapCard with generic FC type annotation must be detected as DS wrapper: ${JSON.stringify(s827WrapRep.indirect)}`
+    );
+
+    const s827LibDir = join(scratch, "r8-s827-ts-lib");
+    write(s827LibDir, "package.json", JSON.stringify({ name: "@acme/s827-ui", keywords: ["design-system"], dependencies: { react: "^19.0.0" } }));
+    write(
+      s827LibDir,
+      "src/components/Wrap.tsx",
+      [
+        "export const WrapBtn: (p: any) => JSX.Element = (p) => <button {...p} />;",
+        "export const WrapCard: React.FC<{ label?: string; onTap?: () => void }> = (p) => <section {...p} />;",
+        "export const WrapToken = cva('base');",
+        "",
+      ].join("\n")
+    );
+    const s827LibRep = scanAdoption(s827LibDir, { mode: "S" });
+    const s827Exported = s827LibRep.storyCoverage.components.map((c) => c.name);
+    assert.ok(s827Exported.includes("WrapBtn"), `S8-27: Mode S exports must include WrapBtn: ${JSON.stringify(s827Exported)}`);
+    assert.ok(s827Exported.includes("WrapCard"), `S8-27: Mode S exports must include WrapCard: ${JSON.stringify(s827Exported)}`);
+    assert.equal(s827Exported.includes("WrapToken"), false, "S8-27 control: cva() initializer still excluded");
   }
 }

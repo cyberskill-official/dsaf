@@ -63,7 +63,7 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
   const isDsafCmd = (s) =>
     typeof s === "string" &&
     (s.includes("dsaf-hook.mjs") ||
-      /(?:(?<![A-Za-z0-9_@./\\-])|(?<=(?:^|[^\\])(?:\\\\)*\\[nrt]))@cyberskill\/dsaf(?:@[^\s"'`\\]+)?(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+(?:--(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+)?hook\b/.test(
+      /(?<![A-Za-z0-9_@./\\-])@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?(?:"{1,2}|''|['`])?(?:\\\r?\n|\s)+(?:--(?:\\\r?\n|\s)+)?hook\b/.test(
         s
       ));
   if (agent === "cursor") {

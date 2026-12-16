@@ -151,7 +151,7 @@ function scanJs(src) {
         lastSig === "=>" ||
         lastSig === "control)" ||
         (lastSig.length === 1 && /[(,=:[!&|?{};+\-*%~^]/.test(lastSig)) ||
-        /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(lastWord))
+        /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do|default)$/.test(lastWord))
     ) {
       const e = regexEnd(i);
       if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; sawNl = false; continue; }
@@ -324,7 +324,7 @@ function matchEntryHeader(entry) {
   return [entry.slice(0, colon.end), undefined, undefined, undefined, computed, colon.opt];
 }
 
-const ENTRY_KEY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"([^"\\\n]*)"|'([^'\\\n]*)')/;
+const ENTRY_KEY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"((?:\\(?:\r\n|[\s\S])|[^"\\\n])*)"|'((?:\\(?:\r\n|[\s\S])|[^'\\\n])*)')/;
 
 /**
  * Returns [{ property, rawProperty, value, valueStart, quote }] for string-literal values of CSS property keys in
@@ -503,6 +503,32 @@ async function runSelfTest() {
     props('const x = ! /[{]/; const y = !! /[{]/; function f() { return ! /[{]/; } if (c) ! /[{]/; const z = a\n! /[{]/; const s = { color: "#445566", margin: 0 };'),
     ["color=#445566"],
     "S7-14 clean control: unary ! /re/ (including !!, after keyword/control)/newline) still parses as regex"
+  );
+  // S8-11: `export default /[`]/` parses regex without eating style object, and quoted keys support `\` escapes
+  assert.deepEqual(
+    props('export default /[`]/;\nconst s = { color: "#123456", margin: 0 };'),
+    ["color=#123456"],
+    "S8-11: export default /[`]/ parses as regex"
+  );
+  assert.deepEqual(
+    props('const d = obj.default / 2 + fn({ color: "#654321", margin: 0 }) / 3;'),
+    ["color=#654321"],
+    "S8-11 clean control: obj.default / 2 divides cleanly"
+  );
+  assert.deepEqual(
+    props('const s = { "[data-x=\\"a\\"]": { color: "#aa00bb", margin: 0 }, opacity: 1 };'),
+    ["color=#aa00bb"],
+    "S8-11: escaped double quote inside quoted nested selector key"
+  );
+  assert.deepEqual(
+    props("const s = { '[data-x=\\'a\\']': { color: '#bb00aa', margin: 0 }, opacity: 1 };"),
+    ["color=#bb00aa"],
+    "S8-11: escaped single quote inside quoted nested selector key"
+  );
+  assert.deepEqual(
+    props('const s = { "&:h\\\r\nover": { color: "#cc00dd", margin: 0 }, opacity: 1 };'),
+    ["color=#cc00dd"],
+    "S8-11: CRLF line continuation inside quoted nested selector key"
   );
   console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
 }

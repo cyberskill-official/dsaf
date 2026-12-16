@@ -2493,6 +2493,74 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         const c502BadCli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c502Sub, "--json"], { encoding: "utf8" });
         assert.equal(c502BadCli.status, 2, "C5-02 control: genuinely unknown rule id still exits 2");
       }
+
+      // C8-08: UTF-16LE/BE BOM inputs (.dsaf/personas.json, --finding-baseline, --baseline/--current, --storybook, runtime.json, --figma) & binary rejections
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        const c808Dir = join(scratch, "c808-pipe-u16");
+        const c808SbDir = join(scratch, "c808-sb");
+        const c808OutDir = join(scratch, "c808-out");
+        mkdirSync(join(c808Dir, ".dsaf"), { recursive: true });
+        mkdirSync(join(c808Dir, "src"), { recursive: true });
+        mkdirSync(c808SbDir, { recursive: true });
+        writeFileSync(join(c808Dir, "src/app.css"), ".a { color: var(--brand); }\n");
+        writeFileSync(
+          join(c808Dir, ".dsaf/personas.json"),
+          toLe(JSON.stringify({ personas: [{ id: "P88", name: "UTF16 Persona", axis: "Focus", viewport: "1280x800" }] }))
+        );
+        const u16Fb = join(scratch, "c808-fb.json");
+        writeFileSync(u16Fb, toBe(JSON.stringify({ schema: "dsaf-finding-baseline/2", version: 2, entries: [] })));
+        const mkU16Score = (s) => ({
+          schema: "dsaf-scores/2",
+          type: "visual",
+          criteria: { before: Object.fromEntries(Array.from({ length: 11 }, (_, k) => [`V${String(k + 1).padStart(2, "0")}`, { score: s, findings: s < 2 ? ["F-1"] : [] }])) },
+          phases: { before: { total: s === 2 ? 100 : 0 } },
+        });
+        const u16ScA = join(scratch, "c808-sc-a.json");
+        const u16ScB = join(scratch, "c808-sc-b.json");
+        writeFileSync(u16ScA, toLe(JSON.stringify(mkU16Score(2))));
+        writeFileSync(u16ScB, toBe(JSON.stringify(mkU16Score(2))));
+        const u16SbIdx = join(c808SbDir, "index.json");
+        writeFileSync(u16SbIdx, toLe(JSON.stringify({ v: 5, entries: { "btn--primary": { id: "btn--primary", type: "story" } } })));
+        writeFileSync(join(c808SbDir, "iframe.html"), "<!doctype html><html><body></body></html>");
+        const u16Figma = join(scratch, "c808-figma.json");
+        writeFileSync(u16Figma, toBe(JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })));
+
+        const c808Res = runAuditPipeline({
+          target: c808Dir,
+          outDir: c808OutDir,
+          findingBaselinePath: u16Fb,
+          baselinePath: u16ScA,
+          currentPath: u16ScB,
+          storybook: u16SbIdx,
+          figmaPath: u16Figma,
+          _runSubScriptForTest: (scriptName, args) => {
+            if (scriptName === "audit-runtime.mjs") {
+              const outIdx = args.indexOf("--out");
+              if (outIdx !== -1 && args[outIdx + 1]) {
+                writeFileSync(args[outIdx + 1], toLe(JSON.stringify({ schema: "dsaf-runtime/2", allPassed: true, files: [], findings: [] })));
+              }
+              return { status: 0, stdout: "", stderr: "", error: null };
+            }
+            return { status: 0, stdout: "", stderr: "", error: null };
+          },
+        });
+        assert.equal(c808Res.personas?.source, ".dsaf/personas.json", "C8-08: UTF-16LE .dsaf/personas.json must load cleanly");
+        assert.equal(c808Res.personas?.items?.[0]?.id, "P88");
+        assert.equal(c808Res.runtime?.allPassed, true, "C8-08: UTF-16LE runtime.json output must decode cleanly");
+        assert.ok(c808Res.figmaDiff, "C8-08: UTF-16BE --figma variables JSON must load cleanly");
+
+        const binBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+        const binFigma = join(scratch, "c808-bin-figma.json");
+        writeFileSync(binFigma, binBytes);
+        assert.throws(() => runAuditPipeline({ target: c808Dir, figmaPath: binFigma }), /Invalid Figma variables JSON/i, "C8-08 control: binary --figma must fail");
+        const binFb = join(scratch, "c808-bin-fb.json");
+        writeFileSync(binFb, binBytes);
+        assert.throws(() => runAuditPipeline({ target: c808Dir, findingBaselinePath: binFb }), /--finding-baseline invalid JSON/i, "C8-08 control: binary --finding-baseline must fail");
+        writeFileSync(join(c808Dir, ".dsaf/personas.json"), binBytes);
+        assert.throws(() => runAuditPipeline({ target: c808Dir }), /Invalid \.dsaf\/personas\.json/i, "C8-08 control: binary .dsaf/personas.json must fail");
+      }
     }
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });

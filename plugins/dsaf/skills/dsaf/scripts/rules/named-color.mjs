@@ -38,7 +38,9 @@ export function namedColorsInValue(value) {
     let depth = 0;
     for (let k = open; k < s.length; k++) {
       const c = s[k];
-      if (c === '"' || c === "'") {
+      if (c === "\\") {
+        k++;
+      } else if (c === '"' || c === "'") {
         for (k++; k < s.length && s[k] !== c; k++) if (s[k] === "\\") k++;
       } else if (c === "(") depth++;
       else if (c === ")" && --depth === 0) return k + 1;
@@ -47,6 +49,10 @@ export function namedColorsInValue(value) {
   };
   for (let i = 0; i < s.length; ) {
     const c = s[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
     if (c === '"' || c === "'") {
       let k = i + 1;
       while (k < s.length && s[k] !== c) k += s[k] === "\\" ? 2 : 1;

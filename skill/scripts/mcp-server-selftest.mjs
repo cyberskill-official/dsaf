@@ -12,6 +12,7 @@ export async function runMcpSelfTest({
   createMcpDispatcher,
   formatMcpResponse,
   installMcpConfig,
+  isDisallowedInspectHost,
   isStableInstallPath,
   MAX_FRAME_BYTES,
   MCP_SERVER_VERSION,
@@ -1313,6 +1314,30 @@ export async function runMcpSelfTest({
       assert.equal((await dispatch({ jsonrpc: "2.0", id: 7213, method: "tools/call", params: { name: "dsaf_inspect", arguments: { target: ["file://", "/etc/hosts"].join("") } } })).result.isError, true);
       for (const badHost of ["[::ffff:169.254.169.254]", "[0:0:0:0:0:ffff:169.254.169.254]", "[::ffff:100.100.100.200]", "[::169.254.169.254]", "[fd00:ec2::254]", "[2001::a9fe:a9fe]", "[64:ff9b::1:169.254.169.254]", "[100::1]", "[2001:db8::1]", "198.18.0.1", "192.88.99.1", "10.0.0.1", "0.0.0.0"]) {
         assert.equal((await dispatch({ jsonrpc: "2.0", id: 7214, method: "tools/call", params: { name: "dsaf_inspect", arguments: { target: `http://${badHost}/latest/meta-data/` } } })).result.isError, true, `must reject ${badHost}`);
+      }
+      // R8-19: canonicalize standalone IPv4 (octal/hex/int/short) & reject leading-zero octets in IPv4-mapped IPv6 tails
+      for (const badRawHost of [
+        "012.0.0.1",
+        "0251.0376.0251.0376",
+        "0xa9fea9fe",
+        "2852039166",
+        "10.1",
+        "192.168.1",
+        "0",
+        "[::ffff:0177.0.0.1]",
+        "[::ffff:012.0.0.1]",
+        "[::ffff:0251.0376.0251.0376]",
+        "[::ffff:08.08.08.08]",
+        "[::00.0.0.1]",
+        "[64:ff9b::010.0.0.1]",
+      ]) {
+        assert.equal(isDisallowedInspectHost(badRawHost), true, `R8-19: isDisallowedInspectHost must reject ${badRawHost}`);
+      }
+      for (const okRawHost of ["8.8.8.8", "127.0.0.1", "[::1]", "[::ffff:8.8.8.8]", "example.com"]) {
+        assert.equal(isDisallowedInspectHost(okRawHost), false, `R8-19 control: isDisallowedInspectHost must allow ${okRawHost}`);
+      }
+      for (const badTarget of ["http://012.0.0.1/", "http://0xa9fea9fe/", "http://[::ffff:0177.0.0.1]/"]) {
+        assert.equal((await dispatch({ jsonrpc: "2.0", id: 7214, method: "tools/call", params: { name: "dsaf_inspect", arguments: { target: badTarget } } })).result.isError, true, `R8-19 dispatch: must reject ${badTarget}`);
       }
       assert.equal((await dispatch({ jsonrpc: "2.0", id: 7214, method: "tools/call", params: { name: "dsaf_inspect", arguments: { cdp: "http://169.254.169.254/latest/meta-data/", selector: "body" } } })).result.isError, true);
 

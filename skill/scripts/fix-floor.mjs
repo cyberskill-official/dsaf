@@ -11,7 +11,7 @@
  * Zero external dependencies.
  */
 
-import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
@@ -3574,11 +3574,27 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
   if (options.config?.rules?.["dsaf/design-md-section-order"] === "off") return null;
   const dmIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
   const dmCfgDir = canonPathSimple(options.config?.path ? dirname(options.config.path) : startDir);
-  const dmCandidates = targetIsDir
-    ? [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")]
-    : /(?:^|[\\/])design\.md$/i.test(absTarget)
-    ? [absTarget]
-    : [];
+  let dmCandidates = [];
+  if (targetIsDir) {
+    let dirEntries = null;
+    try {
+      dirEntries = readdirSync(absTarget);
+    } catch {
+      dirEntries = null;
+    }
+    if (dirEntries) {
+      const exactUpper = dirEntries.filter((n) => n === "DESIGN.md");
+      const exactLower = dirEntries.filter((n) => n === "design.md");
+      const otherCase = dirEntries
+        .filter((n) => n !== "DESIGN.md" && n !== "design.md" && n.toLowerCase() === "design.md")
+        .sort((a, b) => a.localeCompare(b, "en"));
+      dmCandidates = [...exactUpper, ...exactLower, ...otherCase].map((n) => join(absTarget, n));
+    } else {
+      dmCandidates = [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")];
+    }
+  } else if (/(?:^|[\\/])design\.md$/i.test(absTarget)) {
+    dmCandidates = [absTarget];
+  }
   const seenDmCanon = new Set();
   const dmCi = process.platform === "darwin" || process.platform === "win32";
   for (const dmAbs of dmCandidates) {

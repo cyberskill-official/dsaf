@@ -1933,13 +1933,13 @@ function main() {
     let targetDir = explicitTarget || ".";
     if (positionals.length > 0) {
       if (isRulesMode && forPaths.length === 0 && diffBase === null) {
-        if (
-          positionals.length === 1 &&
-          !explicitTarget &&
-          existsSync(resolve(positionals[0])) &&
-          statSync(resolve(positionals[0])).isDirectory()
-        ) {
-          targetDir = positionals[0];
+        if (positionals.length === 1 && !explicitTarget) {
+          const singlePos = assertStringOption(positionals[0], "<path>");
+          if (existsSync(resolve(singlePos)) && statSync(resolve(singlePos)).isDirectory()) {
+            targetDir = singlePos;
+          } else {
+            forPaths.push(singlePos);
+          }
         } else {
           for (const p of positionals) {
             forPaths.push(assertStringOption(p, "<path>"));

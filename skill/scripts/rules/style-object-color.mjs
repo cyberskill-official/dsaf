@@ -18,6 +18,10 @@ function matchParens(s) {
       if (ch === quote) quote = null;
       continue;
     }
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
     if (ch === '"' || ch === "'") quote = ch;
     else if (ch === "(") stack.push(i);
     else if (ch === ")" && stack.length > 0) closeMap.set(stack.pop(), i);

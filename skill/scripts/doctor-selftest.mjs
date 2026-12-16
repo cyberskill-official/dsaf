@@ -2272,6 +2272,8 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         const lowerDmChk = lowerDmRes.checks.find((c) => c.id === "tokens_and_docs_freshness");
         assert.equal(lowerDmChk?.status, "ACTION", "C7-15: lowercase design.md contrast failure must flag ACTION");
         assert.ok(lowerDmChk?.designMdSummary && lowerDmChk.designMdSummary.contrastFailures >= 1);
+        assert.equal(lowerDmChk?.designMdSummary?.file, "design.md", "C8-11: lowercase design.md must report file='design.md' on case-insensitive FS");
+        assert.match(lowerDmChk?.detail || "", /\bdesign\.md\b/, "C8-11: detail must report lowercase design.md");
         assert.match(renderDoctorText(lowerDmRes), /design\.md: contrastFailures=/);
 
         const lowerDmOk = join(scratch, "c7-lower-design-md-ok");
@@ -2305,6 +2307,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         const lowerOkChk = runDoctor(lowerDmOk, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "tokens_and_docs_freshness");
         assert.equal(lowerOkChk?.status, "OK", "C7-15 control: compliant lowercase design.md must pass");
         assert.equal(lowerOkChk?.designMdSummary?.contrastFailures, 0);
+        assert.equal(lowerOkChk?.designMdSummary?.file, "design.md", "C8-11 control: compliant lowercase design.md must report file='design.md'");
 
         // L5: findTokenFiles BFS cursor across multi-branch nested tree
         const l5Dir = join(scratch, "c7-l5-bfs");
@@ -2315,6 +2318,205 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(l5Dir, "c/d/tokens.css"), ":root { --a: 1; }\n");
         writeFileSync(join(l5Dir, "e/tokens.json"), JSON.stringify({ fg: { $type: "color", $value: "#111827" } }));
         assert.deepEqual(findTokenFiles(l5Dir), ["a/b/tokens/t1.json", "c/d/tokens.css", "e/tokens.json"]);
+      }
+
+      // C8-06 / R8-14 & C8-10 / R8-20: path normalization, .bin enclosing node_modules, extensions, non-node_modules parent checks, and YAML scalar-aware \[nrt]
+      {
+        const c8PosCases = [
+          [
+            "dsaf-cjs",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.cjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/bin/dsaf.cjs check .\n",
+          ],
+          [
+            "dsaf-cmd-ps1-bat",
+            JSON.stringify({ command: "./node_modules/.bin/dsaf.cmd hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.bin/dsaf.ps1 check .\n",
+          ],
+          [
+            "dsaf-bat",
+            JSON.stringify({ command: "./node_modules/.bin/dsaf.bat hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.bin/dsaf.bat check .\n",
+          ],
+          [
+            "dotdot-normalized-to-cyberskill",
+            JSON.stringify({ command: "node ./node_modules/@evil/foo/../../@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@evil/foo/../../@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-root-cyberskill-dot-bin",
+            JSON.stringify({ command: `.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf hook stdin` }),
+            `jobs:\n  t:\n    steps:\n      - run: .pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf check .\n`,
+          ],
+          [
+            "yaml-double-quoted-backslash-n-boundary",
+            JSON.stringify({ command: "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\n@cyberskill/dsaf@0.9.1 check ."\n',
+          ],
+          [
+            "yaml-double-quoted-backslash-t-sep",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\thook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf@0.9.1\\tcheck ."\n',
+          ],
+          [
+            "yaml-multiline-double-quoted-esc",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf\thook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n          \\n@cyberskill/dsaf@0.9.1\\tcheck ."\n',
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c8PosCases) {
+          const dPos = join(scratch, `c8-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C8 (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C8 (${label}): ci_regression_gate must be OK`);
+        }
+
+        const c8NegCases = [
+          [
+            "dotdot-escape-to-evil",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/../../@evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/../../@evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "dotdot-escape-past-node-modules",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/../../../@evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/../../../@evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-nested-evil-dot-bin",
+            JSON.stringify({ command: "node ./.pnpm/dsaf@1.0.0/node_modules/@evil/foo/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./.pnpm/dsaf@1.0.0/node_modules/@evil/foo/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "nested-evil-dot-bin",
+            JSON.stringify({ command: "node ./node_modules/@evil/foo/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@evil/foo/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "ver-subpath-slash",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1/evil hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1/evil check .\n",
+          ],
+          [
+            "ver-subpath-bin",
+            JSON.stringify({ command: "node @cyberskill/dsaf@0.9.1/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @cyberskill/dsaf@0.9.1/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "non-dsaf-parent-dir",
+            JSON.stringify({ command: "git commit -m foo/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: echo docs/dsaf check .\n",
+          ],
+          [
+            "no-nm-pnpm-other",
+            JSON.stringify({ command: "node ./.pnpm/@other+dsaf@0.9.1/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./.pnpm/@other+dsaf@0.9.1/dsaf/bin/dsaf.mjs check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c8NegCases) {
+          const dNeg = join(scratch, `c8-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C8 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C8 (${label}): ci_regression_gate must WARN`);
+        }
+
+        // C8-10 / R8-20: YAML single-quoted, plain, and block scalars must NEVER treat literal \n/\t/\r as escapes
+        for (const [label, ciYml] of [
+          ["yaml-single-quote-tab", "jobs:\n  t:\n    steps:\n      - run: 'npx @cyberskill/dsaf\\tcheck .'\n"],
+          ["yaml-single-quote-nl-boundary", "jobs:\n  t:\n    steps:\n      - run: 'echo hi\\n@cyberskill/dsaf@0.9.1 check .'\n"],
+          ["yaml-single-quote-inner-dq", "jobs:\n  t:\n    steps:\n      - run: 'echo \"npx @cyberskill/dsaf\\tcheck .\"'\n"],
+          ["yaml-plain-tab", "jobs:\n  t:\n    steps:\n      - run: npx @cyberskill/dsaf\\tcheck .\n"],
+          ["yaml-plain-inner-dq", 'jobs:\n  t:\n    steps:\n      - run: echo "npx @cyberskill/dsaf\\tcheck ."\n'],
+          ["yaml-plain-nl-boundary", "jobs:\n  t:\n    steps:\n      - run: echo hi\\n@cyberskill/dsaf check .\n"],
+          ["yaml-block-pipe-inner-dq", 'jobs:\n  t:\n    steps:\n      - run: |\n          echo "hi\\n@cyberskill/dsaf check ."\n          npx @cyberskill/dsaf\\tcheck .\n'],
+          ["yaml-block-folded-inner-dq", 'jobs:\n  t:\n    steps:\n      - run: >\n          echo "npx @cyberskill/dsaf\\tcheck ."\n'],
+        ]) {
+          const yNeg = join(scratch, `c810-neg-${label}`);
+          mkdirSync(join(yNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(yNeg, ".github/workflows/ci.yml"), ciYml);
+          const yRes = runDoctor(yNeg, { offline: true });
+          assert.equal(yRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C8-10 (${label}): must WARN`);
+        }
+      }
+
+      // C8-08 / R8-15: UTF-16LE/BE decoding across doctor readers & clean binary skip/error
+      {
+        const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toUtf16BeBom = (s) => {
+          const le = Buffer.from(s, "utf16le");
+          le.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+        };
+
+        const u16Dir = join(scratch, "c8-08-utf16");
+        mkdirSync(join(u16Dir, ".dsaf-guardrails"), { recursive: true });
+        mkdirSync(join(u16Dir, ".claude"), { recursive: true });
+        mkdirSync(join(u16Dir, ".github/workflows"), { recursive: true });
+        mkdirSync(join(u16Dir, ".dsaf"), { recursive: true });
+        mkdirSync(join(u16Dir, "tokens"), { recursive: true });
+        mkdirSync(join(u16Dir, "reports"), { recursive: true });
+        mkdirSync(join(u16Dir, "components"), { recursive: true });
+
+        writeFileSync(join(u16Dir, "src-ev.txt"), "evidence\n");
+        const evHash = computeFileReceipt(u16Dir, "src-ev.txt");
+        writeFileSync(join(u16Dir, "tokens/base.json"), toUtf16LeBom(JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } })));
+        const tokHash = computeFileReceipt(u16Dir, "tokens/base.json");
+        writeFileSync(join(u16Dir, "reports/tokens.json"), toUtf16BeBom(JSON.stringify({ schema: "dsaf-tokens/2", drift: {} })));
+        writeFileSync(join(u16Dir, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), toUtf16LeBom(`# DSAF v${DOCTOR_VERSION}\n`));
+        writeFileSync(join(u16Dir, ".claude/settings.json"), toUtf16BeBom(JSON.stringify({ command: `npx -y @cyberskill/dsaf@${DOCTOR_VERSION} hook stdin` })));
+        writeFileSync(join(u16Dir, ".github/workflows/ci.yml"), toUtf16LeBom("jobs:\n  t:\n    steps:\n      - run: npx @cyberskill/dsaf check .\n"));
+        writeFileSync(join(u16Dir, ".dsaf/waivers.json"), toUtf16BeBom(JSON.stringify({ evidence: { "src-ev.txt": evHash } })));
+        writeFileSync(join(u16Dir, "tokens/provenance.json"), toUtf16LeBom(JSON.stringify({ sources: { "tokens/base.json": tokHash } })));
+        writeFileSync(join(u16Dir, "components/Button.tsx"), "export const Button = () => null;\n");
+        writeFileSync(join(u16Dir, "_ds_manifest.json"), toUtf16BeBom(JSON.stringify({ components: ["components/Button.tsx"] })));
+
+        assert.deepEqual(findTokenFiles(u16Dir), ["tokens/base.json"], "C8-08: UTF-16LE token file discovered and UTF-16BE dsaf report excluded");
+        const u16Doc = runDoctor(u16Dir, { offline: true });
+        assert.equal(u16Doc.checks.find((c) => c.id === "cli_and_guardrail_parity")?.status, "OK", "C8-08: UTF-16LE guardrail parity OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", "C8-08: UTF-16BE hook config OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", "C8-08: UTF-16LE workflow YAML OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "receipt_drift")?.checked, 1, "C8-08: UTF-16BE waivers receipt checked");
+        assert.equal(u16Doc.checks.find((c) => c.id === "receipt_drift")?.status, "OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "artifact_provenance")?.checked, 1, "C8-08: UTF-16LE provenance checked");
+        assert.equal(u16Doc.checks.find((c) => c.id === "artifact_provenance")?.status, "OK");
+        assert.equal(u16Doc.checks.find((c) => c.id === "manifest_coverage")?.status, "OK", "C8-08: UTF-16BE manifest coverage OK");
+
+        writeFileSync(join(u16Dir, ".dsaf/waivers.json"), toUtf16LeBom(JSON.stringify({ evidence: { "src-ev.txt": `sha256:${"0".repeat(64)}` } })));
+        const u16Refreshed = refreshReceipts(u16Dir);
+        assert.equal(u16Refreshed.refreshedCount, 1, "C8-08: refreshReceipts decodes UTF-16LE waivers.json");
+
+        // Binary files with NUL bytes skip/error cleanly
+        const binDir = join(scratch, "c8-08-binary");
+        mkdirSync(join(binDir, ".dsaf-guardrails"), { recursive: true });
+        mkdirSync(join(binDir, ".claude"), { recursive: true });
+        mkdirSync(join(binDir, ".github/workflows"), { recursive: true });
+        mkdirSync(join(binDir, ".dsaf"), { recursive: true });
+        mkdirSync(join(binDir, "tokens"), { recursive: true });
+        const nulBuf = Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]);
+        writeFileSync(join(binDir, "tokens/tokens.json"), nulBuf);
+        writeFileSync(join(binDir, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), nulBuf);
+        writeFileSync(join(binDir, ".claude/settings.json"), nulBuf);
+        writeFileSync(join(binDir, ".github/workflows/ci.yml"), nulBuf);
+        writeFileSync(join(binDir, ".dsaf/waivers.json"), nulBuf);
+        writeFileSync(join(binDir, "tokens/provenance.json"), nulBuf);
+        writeFileSync(join(binDir, "_ds_manifest.json"), nulBuf);
+        assert.deepEqual(findTokenFiles(binDir), [], "C8-08 control: binary tokens.json skipped cleanly");
+        const binDoc = runDoctor(binDir, { offline: true });
+        assert.equal(binDoc.checks.find((c) => c.id === "cli_and_guardrail_parity")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "receipt_drift")?.status, "ACTION");
+        assert.equal(binDoc.checks.find((c) => c.id === "artifact_provenance")?.status, "WARN");
+        assert.equal(binDoc.checks.find((c) => c.id === "manifest_coverage")?.status, "ACTION");
+        assert.throws(() => refreshReceipts(binDir), /Invalid JSON/i, "C8-08 control: binary waivers.json fails cleanly in refreshReceipts");
       }
     }
 

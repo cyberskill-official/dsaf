@@ -277,39 +277,45 @@ function parseYamlLines(lines, startLineOffset = 2) {
   const unquotedHex = [];
 
   const BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d+|\d*[+-]?)$/;
-  function isUnclosedFlow(str) {
-    const t = String(str || "").trimStart();
-    if (!t.startsWith("[") && !t.startsWith("{")) return false;
-    let q = null;
-    let depth = 0;
-    for (let k = 0; k < t.length; k++) {
-      const ch = t[k];
-      if (q) {
-        if (q === '"' && ch === "\\" && k + 1 < t.length) {
+  function advanceFlowState(str, state) {
+    for (let k = 0; k < str.length; k++) {
+      const ch = str[k];
+      if (state.q) {
+        if (state.q === '"' && ch === "\\" && k + 1 < str.length) {
           k++;
           continue;
         }
-        if (q === "'" && ch === "'" && t[k + 1] === "'") {
+        if (state.q === "'" && ch === "'" && str[k + 1] === "'") {
           k++;
           continue;
         }
-        if (ch === q) q = null;
+        if (ch === state.q) state.q = null;
         continue;
       }
-      if (ch === '"' || ch === "'") q = ch;
-      else if (ch === "[" || ch === "{") depth++;
-      else if (ch === "]" || ch === "}") depth--;
+      if (ch === '"' || ch === "'") state.q = ch;
+      else if (ch === "[" || ch === "{") state.depth++;
+      else if (ch === "]" || ch === "}") state.depth--;
     }
-    return depth > 0;
   }
   function collectMultilineFlow(idx, valRaw) {
-    let combined = valRaw;
+    const firstTrimmed = String(valRaw || "").trimStart();
+    if (!firstTrimmed.startsWith("[") && !firstTrimmed.startsWith("{")) {
+      return { val: valRaw, nextIdx: idx + 1 };
+    }
+    const state = { q: null, depth: 0 };
+    advanceFlowState(firstTrimmed, state);
+    if (state.depth <= 0) {
+      return { val: valRaw, nextIdx: idx + 1 };
+    }
+    const parts = [valRaw];
     let nextIdx = idx + 1;
-    while (isUnclosedFlow(combined) && nextIdx < entries.length) {
-      combined += " " + entries[nextIdx].text;
+    while (state.depth > 0 && nextIdx < entries.length) {
+      const seg = entries[nextIdx].text;
+      parts.push(seg);
+      advanceFlowState(seg, state);
       nextIdx++;
     }
-    return { val: combined, nextIdx };
+    return { val: parts.join(" "), nextIdx };
   }
   function parseBlockScalar(idx, parentIndent, style) {
     const startRawLine = entries[idx]?.rawLine || "";
@@ -871,7 +877,7 @@ const KNOWN_FM_SCHEMA_KEYS = new Set([
 function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
   const lines = String(bodyText || "").split("\n");
   const blocks = [];
-  let inYamlFence = false;
+  let fenceMode = null; // null | "yaml" | "other"
   let fenceChar = "";
   let fenceLen = 0;
   let blockStartIdx = -1;
@@ -879,29 +885,42 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
-    if (!inYamlFence) {
-      const m = /^(`{3,}|~{3,})\s*(ya?ml)\b/i.exec(trimmed);
-      if (m) {
-        inYamlFence = true;
-        fenceChar = m[1][0];
-        fenceLen = m[1].length;
-        blockStartIdx = i + 1;
-        buf = [];
+    if (!fenceMode) {
+      const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (fenceM) {
+        fenceChar = fenceM[1][0];
+        fenceLen = fenceM[1].length;
+        const info = trimmed.slice(fenceLen).trim();
+        if (/^(?:ya?ml)\b/i.test(info)) {
+          fenceMode = "yaml";
+          blockStartIdx = i + 1;
+          buf = [];
+        } else {
+          fenceMode = "other";
+        }
       }
       continue;
     }
-    const closeM = new RegExp(`^${fenceChar === "`" ? "`" : "~"}{${fenceLen},}[ \\t]*$`).test(trimmed);
-    if (closeM) {
-      blocks.push({
-        startLine: bodyStartLine + blockStartIdx,
-        startIdx: blockStartIdx,
-        lines: buf,
-      });
-      inYamlFence = false;
+    const closeM = /^(`{3,}|~{3,})/.exec(trimmed);
+    const isClose = Boolean(
+      closeM &&
+        closeM[1][0] === fenceChar &&
+        closeM[1].length >= fenceLen &&
+        trimmed.slice(closeM[1].length).trim() === ""
+    );
+    if (isClose) {
+      if (fenceMode === "yaml") {
+        blocks.push({
+          startLine: bodyStartLine + blockStartIdx,
+          startIdx: blockStartIdx,
+          lines: buf,
+        });
+      }
+      fenceMode = null;
       fenceChar = "";
       fenceLen = 0;
       buf = [];
-    } else {
+    } else if (fenceMode === "yaml") {
       buf.push(lines[i]);
     }
   }
@@ -1379,19 +1398,100 @@ export function parseDesignMd(markdownText) {
   };
 }
 
+function unwrapDtcgLeaf(val) {
+  let cur = val;
+  let suffix = "";
+  for (let i = 0; i < 8; i++) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur)) break;
+    if (hasOwn(cur, "$value")) {
+      suffix += ".$value";
+      cur = cur.$value;
+      continue;
+    }
+    if (hasOwn(cur, "value")) {
+      const cand = cur.value;
+      if (
+        cand === null ||
+        typeof cand !== "object" ||
+        isDtcgColorObject(cand) ||
+        hasOwn(cand, "$value") ||
+        hasOwn(cand, "value")
+      ) {
+        suffix += ".value";
+        cur = cand;
+        continue;
+      }
+    }
+    break;
+  }
+  return { value: cur, suffix };
+}
+
+function dtcgColorObjectToCssString(val) {
+  if (!isDtcgColorObject(val)) return null;
+  if (dtcgColorValueProblem(val)) return null;
+  if (typeof val.hex === "string" && HEX_LITERAL_RE.test(val.hex.trim())) {
+    return val.hex.trim();
+  }
+  const cs = String(val.colorSpace || "").trim().toLowerCase();
+  const comps = Array.isArray(val.components) ? val.components : [];
+  if (comps.length !== 3) return null;
+  const alpha = hasOwn(val, "alpha") && typeof val.alpha === "number" ? val.alpha : 1;
+  const fmtComp = (c) => (c === "none" ? "none" : String(c));
+  const alphaSuffix = alpha < 0.999999 ? ` / ${alpha}` : "";
+  if (cs === "oklch" || cs === "oklab" || cs === "lab" || cs === "lch") {
+    return `${cs}(${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
+  }
+  if (cs === "hsl" || cs === "hwb") {
+    return `${cs}(${fmtComp(comps[0])} ${fmtComp(comps[1])}% ${fmtComp(comps[2])}%${alphaSuffix})`;
+  }
+  const cssSpace =
+    cs === "srgb-linear" ||
+    cs === "display-p3" ||
+    cs === "a98-rgb" ||
+    cs === "prophoto-rgb" ||
+    cs === "rec2020" ||
+    cs === "xyz-d65" ||
+    cs === "xyz-d50" ||
+    cs === "srgb"
+      ? cs
+      : cs === "xyz"
+      ? "xyz-d65"
+      : null;
+  if (!cssSpace) return null;
+  return `color(${cssSpace} ${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
+}
+
+function flattenTokenLeaves(obj, opts = {}, prefix = "", out = [], depth = 0) {
+  const stopOnDtcgColor = opts.stopOnDtcgColor !== false;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || depth > MAX_TOKEN_NESTING_DEPTH) return out;
+  for (const [k, rawV] of Object.entries(obj)) {
+    if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
+    const path = prefix ? `${prefix}.${k}` : k;
+    const { value: v, suffix } = unwrapDtcgLeaf(rawV);
+    if (v !== null && typeof v === "object" && !Array.isArray(v) && !(stopOnDtcgColor && isDtcgColorObject(v))) {
+      flattenTokenLeaves(v, opts, path, out, depth + 1);
+    } else {
+      out.push({ key: path, value: v, lineSuffix: suffix });
+    }
+  }
+  return out;
+}
+
 function buildModeColorEntries(colorsObj, keyLineMap) {
-  const flat = flattenCategory(colorsObj, "");
+  const flatEntries = flattenTokenLeaves(colorsObj, { stopOnDtcgColor: true });
   const lightEntries = new Map();
   const darkEntries = new Map();
   const defaultEntries = new Map();
 
   let hasLightOrDark = false;
-  for (const [k, rawVal] of Object.entries(flat)) {
+  for (const { key: k, value: rawItem, lineSuffix } of flatEntries) {
+    const rawVal = isDtcgColorObject(rawItem) ? dtcgColorObjectToCssString(rawItem) : rawItem;
     if (typeof rawVal !== "string") continue;
     const val = rawVal.trim();
     if (!val) continue;
     const lowK = k.toLowerCase();
-    const line = keyLineMap.get(`colors.${k}`) || 1;
+    const line = keyLineMap.get(`colors.${k}${lineSuffix}`) || keyLineMap.get(`colors.${k}`) || 1;
 
     if (/\blight-dark\s*\(/i.test(val)) {
       hasLightOrDark = true;
@@ -1576,11 +1676,17 @@ function evaluateComponentContrastPairs(parsed) {
   const rawComps = parsed.rawFrontmatter?.components && typeof parsed.rawFrontmatter.components === "object" ? parsed.rawFrontmatter.components : {};
   for (const [name, props] of Object.entries(comps)) {
     if (!props || typeof props !== "object" || Array.isArray(props)) continue;
-    const fgProp = COMPONENT_FG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
-    const bgProp = COMPONENT_BG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
+    const unwrapPropColor = (p) => {
+      if (!hasOwn(props, p)) return "";
+      const unwrapped = unwrapDtcgLeaf(props[p]).value;
+      const str = isDtcgColorObject(unwrapped) ? dtcgColorObjectToCssString(unwrapped) : unwrapped;
+      return typeof str === "string" ? str.trim() : "";
+    };
+    const fgProp = COMPONENT_FG_PROPS.find((p) => Boolean(unwrapPropColor(p)));
+    const bgProp = COMPONENT_BG_PROPS.find((p) => Boolean(unwrapPropColor(p)));
     if (!fgProp || !bgProp) continue;
-    const fgRaw = props[fgProp].trim();
-    const bgRaw = props[bgProp].trim();
+    const fgRaw = unwrapPropColor(fgProp);
+    const bgRaw = unwrapPropColor(bgProp);
     // Values are already alias-resolved, so this also skips a component whose {colors.x} points at an invalid color.
     if (designMdColorProblem(fgRaw) || designMdColorProblem(bgRaw)) continue;
     const rawProps = rawComps && hasOwn(rawComps, name) && rawComps[name] && typeof rawComps[name] === "object" ? rawComps[name] : {};
@@ -1743,7 +1849,7 @@ function detectInvalidColors(parsed, allLines) {
 function detectMissingPrimaryColor(parsed) {
   const fmColors = parsed.frontmatter?.colors;
   if (!fmColors || typeof fmColors !== "object" || Array.isArray(fmColors)) return null;
-  const keys = Object.keys(flattenCategory(fmColors, ""));
+  const keys = flattenTokenLeaves(fmColors, { stopOnDtcgColor: true }).map((e) => e.key);
   if (keys.length === 0) return null;
   if (keys.some((k) => k.split(".").pop().trim().toLowerCase() === "primary")) return null;
   return { line: parsed.keyLineMap.get("colors") || 1, keys };
@@ -1781,8 +1887,12 @@ const OMITTED_ALIASES = {
 };
 
 function evaluateCompleteness(parsed, rawText) {
-  const flatColorKeys = Object.keys(flattenCategory(parsed.colors, "")).map((k) => k.toLowerCase());
-  const flatColorVals = Object.values(flattenCategory(parsed.colors, "")).map((v) => (v == null ? "" : safeToString(v)));
+  const flatColorEntries = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true });
+  const flatColorKeys = flatColorEntries.map((e) => e.key.toLowerCase());
+  const flatColorVals = flatColorEntries.map((e) => {
+    const v = isDtcgColorObject(e.value) ? dtcgColorObjectToCssString(e.value) : e.value;
+    return v == null ? "" : safeToString(v);
+  });
   const flatComponentKeys = Object.keys(flattenCategory(parsed.components, "")).map((k) => k.toLowerCase());
   const allTokenKeys = [...flatColorKeys, ...flatComponentKeys];
   const headingTitles = parsed.headings.map((h) => h.title);
@@ -1801,18 +1911,18 @@ function evaluateCompleteness(parsed, rawText) {
     const hasLightObj = parsed.colors.light && typeof parsed.colors.light === "object" && !Array.isArray(parsed.colors.light);
     const hasDarkObj = parsed.colors.dark && typeof parsed.colors.dark === "object" && !Array.isArray(parsed.colors.dark);
     const lightFlat = hasLightObj
-      ? Object.fromEntries(Object.entries(flattenCategory(parsed.colors.light, "")).filter(([k]) => !isPrimKey(k)))
+      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.light, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
       : Object.fromEntries(
-          Object.entries(flattenCategory(parsed.colors, "")).filter(
-            ([k]) => !/^dark(?:[._-]|$)/i.test(k) && !/^light(?:[._-]|$)/i.test(k) && !isPrimKey(k)
-          )
+          flatColorEntries
+            .filter((e) => !/^dark(?:[._-]|$)/i.test(e.key) && !/^light(?:[._-]|$)/i.test(e.key) && !isPrimKey(e.key))
+            .map((e) => [e.key, e.value])
         );
     const darkFlat = hasDarkObj
-      ? Object.fromEntries(Object.entries(flattenCategory(parsed.colors.dark, "")).filter(([k]) => !isPrimKey(k)))
+      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.dark, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
       : Object.fromEntries(
-          Object.entries(flattenCategory(parsed.colors, ""))
-            .filter(([k]) => /^dark[._-]/i.test(k) && !isPrimKey(k.replace(/^dark[._-]/i, "")))
-            .map(([k, v]) => [k.replace(/^dark[._-]/i, ""), v])
+          flatColorEntries
+            .filter((e) => /^dark[._-]/i.test(e.key) && !isPrimKey(e.key.replace(/^dark[._-]/i, "")))
+            .map((e) => [e.key.replace(/^dark[._-]/i, ""), e.value])
         );
     if (Object.keys(darkFlat).length > 0 && Object.keys(lightFlat).length > 0) {
       for (const [lk, lv] of Object.entries(lightFlat)) {
@@ -2273,7 +2383,7 @@ const CORE_SEMANTIC_ROLES = new Set([
 
 function detectOrphanedTokens(parsed, rawText) {
   if (!parsed.colors || typeof parsed.colors !== "object" || Object.keys(parsed.colors).length === 0) return [];
-  const flatColors = flattenCategory(parsed.colors, "");
+  const flatColors = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true });
   const isPrimKey = (k) => /(?:^|[._-])(?:primitives?|palettes?|scales?|raw)(?:$|[._-])/i.test(k);
 
   const referencedFams = new Set(CORE_SEMANTIC_ROLES);
@@ -2300,8 +2410,9 @@ function detectOrphanedTokens(parsed, rawText) {
   const orphans = [];
   const seenKeys = new Set();
 
-  for (const [k, rawVal] of Object.entries(flatColors)) {
-    if (typeof rawVal !== "string" || isPrimKey(k)) continue;
+  for (const { key: k, value: rawVal, lineSuffix } of flatColors) {
+    const isColorLeaf = typeof rawVal === "string" || (isDtcgColorObject(rawVal) && !dtcgColorValueProblem(rawVal));
+    if (!isColorLeaf || isPrimKey(k)) continue;
     const stripped = k.replace(/^(?:dark|light)\./i, "");
     const fam = normalizeMd3Family(stripped);
     if (seenKeys.has(stripped.toLowerCase())) continue;
@@ -2314,7 +2425,7 @@ function detectOrphanedTokens(parsed, rawText) {
     ) {
       continue;
     }
-    const line = parsed.keyLineMap.get(`colors.${k}`) || 1;
+    const line = parsed.keyLineMap.get(`colors.${k}${lineSuffix}`) || parsed.keyLineMap.get(`colors.${k}`) || 1;
     orphans.push({ key: k, family: fam, line });
   }
   return orphans;
@@ -3124,15 +3235,15 @@ function buildDesignMdExportObj(parsed) {
     }
   }
   const spacingGroup = {};
-  for (const [k, v] of Object.entries(flattenCategory(parsed.spacing, ""))) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })) {
     setNested(spacingGroup, normalizeKeySegs(k), { $type: "dimension", $value: safeToString(v) });
   }
   const roundedGroup = {};
-  for (const [k, v] of Object.entries(flattenCategory(parsed.rounded, ""))) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })) {
     setNested(roundedGroup, normalizeKeySegs(k), { $type: "dimension", $value: safeToString(v) });
   }
   const typoGroup = {};
-  for (const [k, v] of Object.entries(flattenCategory(parsed.typography, ""))) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })) {
     const low = k.toLowerCase();
     const $type = low.includes("weight") ? "fontWeight" : low.includes("font") ? "fontFamily" : "dimension";
     setNested(typoGroup, normalizeKeySegs(k), { $type, $value: v });
@@ -3190,18 +3301,18 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
   const darkColorLines = darkBucket
     ? [...darkBucket.map.entries()].map(([lowK, e]) => `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`)
     : [];
-  const spacingLines = Object.entries(flattenCategory(parsed.spacing, ""))
-    .filter(([, v]) => isCssExportScalar(v))
-    .map(([k, v]) => `  --spacing-${toSlug(k)}: ${cssVal(v)};`);
-  const radiusLines = Object.entries(flattenCategory(parsed.rounded, ""))
-    .filter(([, v]) => isCssExportScalar(v))
-    .map(([k, v]) => `  --radius-${toSlug(k)}: ${cssVal(v)};`);
-  const typoLines = Object.entries(flattenCategory(parsed.typography, ""))
-    .filter(([, v]) => isCssExportScalar(v))
-    .map(([k, v]) => {
-      const slug = toSlug(k);
+  const spacingLines = flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })
+    .filter((e) => isCssExportScalar(e.value))
+    .map((e) => `  --spacing-${toSlug(e.key)}: ${cssVal(e.value)};`);
+  const radiusLines = flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })
+    .filter((e) => isCssExportScalar(e.value))
+    .map((e) => `  --radius-${toSlug(e.key)}: ${cssVal(e.value)};`);
+  const typoLines = flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })
+    .filter((e) => isCssExportScalar(e.value))
+    .map((e) => {
+      const slug = toSlug(e.key);
       const varName = slug.startsWith("font-") ? `--${slug}` : `--typography-${slug}`;
-      return `  ${varName}: ${cssVal(v)};`;
+      return `  ${varName}: ${cssVal(e.value)};`;
     });
 
   if (cleanFmt === "css") {

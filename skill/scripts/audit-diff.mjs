@@ -29,7 +29,11 @@ function readDiffJsonBounded(absPath, label) {
   if (st.size > MAX_DIFF_JSON_BYTES) {
     throw new Error(`${label} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${st.size} bytes): ${absPath}`);
   }
-  return readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
+  const text = decodeSourceBytes(readFileSync(absPath));
+  if (text === null) {
+    throw new Error(`${label} contains binary or undecodable bytes: ${absPath}`);
+  }
+  return text.replace(/^\uFEFF/, "");
 }
 
 function isPlainObject(v) {
@@ -809,13 +813,26 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     if (prevStat.size > MAX_DIFF_JSON_BYTES) {
       throw new Error(`Existing baseline ${absOut} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${prevStat.size} bytes).`);
     }
-    let prev = null;
-    try {
-      prev = JSON.parse(readFileSync(absOut, "utf8").replace(/^\uFEFF/, ""));
-    } catch {
-      prev = null;
-    }
-    if (isFindingBaselineDoc(prev)) {
+    if (prevStat.size > 0) {
+      const prevText = decodeSourceBytes(readFileSync(absOut));
+      if (prevText === null) {
+        throw new Error(
+          `Refusing to overwrite undecodable existing baseline ${absOut}: pass --allow-increase to replace it.`
+        );
+      }
+      let prev;
+      try {
+        prev = JSON.parse(prevText.replace(/^\uFEFF/, ""));
+      } catch (err) {
+        throw new Error(
+          `Refusing to overwrite corrupt existing baseline ${absOut} (${escCtl(err?.message || err)}): pass --allow-increase to replace it.`
+        );
+      }
+      if (!isFindingBaselineDoc(prev)) {
+        throw new Error(
+          `Refusing to overwrite non-baseline existing file ${absOut}: pass --allow-increase to replace it.`
+        );
+      }
       const grow = diffFindingsAgainstBaseline(list, prev, { repoRoot: opts.repoRoot, warnMismatch: false });
       if (grow.newCount > 0) {
         const f0 = grow.newFindings[0];

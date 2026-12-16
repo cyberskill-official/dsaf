@@ -236,16 +236,25 @@ function isDisallowedInspectHost(rawHost) {
   if (!host || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host === "instance-data") {
     return true;
   }
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    const [a, b, c, d] = host.split(".").map(Number);
-    return isDisallowedIpv4(a, b, c, d);
+  if (!host.includes(":")) {
+    if (/[\s/?#@\\]/.test(host)) return true;
+    let canon;
+    try {
+      canon = new URL(`http://${host}`).hostname;
+    } catch {
+      return true;
+    }
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(canon)) {
+      const [a, b, c, d] = canon.split(".").map(Number);
+      return isDisallowedIpv4(a, b, c, d);
+    }
+    return false;
   }
-  if (!host.includes(":")) return false;
   let ipv6 = host;
   const lastColon = host.lastIndexOf(":");
   const tail = host.slice(lastColon + 1);
   if (tail.includes(".")) {
-    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return true;
+    if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(tail)) return true;
     const [a, b, c, d] = tail.split(".").map(Number);
     if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
     ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
@@ -3466,6 +3475,7 @@ if (isEntrypoint) {
             createMcpDispatcher,
             formatMcpResponse,
             installMcpConfig,
+            isDisallowedInspectHost,
             isStableInstallPath,
             MAX_FRAME_BYTES,
             MCP_SERVER_VERSION,

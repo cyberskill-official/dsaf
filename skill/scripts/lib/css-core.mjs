@@ -131,6 +131,8 @@ export function isNestedTokenModifierHeader(hdr) {
   );
 }
 
+const cssEscAdvance = (str, i) => (i + 2 < str.length && str[i + 1] === "\r" && str[i + 2] === "\n" ? 2 : 1);
+
 /** Find matching `)` index for `(` at `openIdx` inside a CSS value string. */
 export function findBalancedCssParenEnd(str, openIdx) {
   if (openIdx < 0 || str[openIdx] !== "(") return -1;
@@ -140,10 +142,14 @@ export function findBalancedCssParenEnd(str, openIdx) {
     const ch = str[i];
     if (quote) {
       if (ch === "\\" && i + 1 < str.length) {
-        i++;
+        i += cssEscAdvance(str, i);
         continue;
       }
       if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < str.length) {
+      i += cssEscAdvance(str, i);
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -172,10 +178,14 @@ export function replaceCssVarCallsWithTokenMarker(valStr) {
     const ch = s[i];
     if (quote) {
       if (ch === "\\" && i + 1 < s.length) {
-        i++;
+        i += cssEscAdvance(s, i);
         continue;
       }
       if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += cssEscAdvance(s, i);
       continue;
     }
     if (ch === '"' || ch === "'") {

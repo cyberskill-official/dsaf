@@ -19,6 +19,7 @@ import { RULE_CATALOG } from "./ci-report.mjs";
 export async function runSelfTest({
   RUNTIME_MODULE_URL,
   auditDisabledHoverViaCdp,
+  auditReflow400,
   buildInspectReport,
   buildInteractiveInspectOverlaySource,
   buildProbeCoverage,
@@ -58,6 +59,7 @@ export async function runSelfTest({
   findCdpPage,
   formatInspectTextLine,
   formatRuntimeTextLines,
+  installNavPolicy,
   formatRuntimeTargetLabel,
   isConsentOverlayElement,
   isDisallowedPrivateHost,
@@ -2077,6 +2079,83 @@ export async function runSelfTest({
         assert.equal(isDisallowedPrivateHost("127.0.0.1"), false, "R7-18 control: canonical 127.0.0.1 remains allowed when blockLoopback=false");
         assert.equal(isDisallowedPrivateHost("8.8.8.8"), false, "R7-18 control: public IPv4 remains allowed");
         assert.equal(isDisallowedPrivateHost("example.com"), false, "R7-18 control: public hostname remains allowed");
+
+        // R8-19: reject leading-zero octets in IPv4-mapped IPv6 tails
+        for (const h of [
+          "[::ffff:0177.0.0.1]",
+          "[::ffff:012.0.0.1]",
+          "[::ffff:0251.0376.0251.0376]",
+          "[::ffff:08.08.08.08]",
+          "[64:ff9b::08.08.08.08]",
+          "[::00.0.0.1]",
+        ]) {
+          assert.equal(isDisallowedPrivateHost(h), true, `R8-19: must reject leading-zero IPv4-mapped IPv6 tail ${h}`);
+        }
+        assert.equal(isDisallowedPrivateHost("[::ffff:8.8.8.8]"), false, "R8-19 control: public IPv4-mapped IPv6 remains allowed");
+        assert.equal(isDisallowedPrivateHost("[::ffff:127.0.0.1]"), false, "R8-19 control: loopback IPv4-mapped IPv6 remains allowed when blockLoopback=false");
+
+        // R8-18: auditReflow400 skips cleanly without mutating viewport when readOnly=true
+        {
+          let vpChanged = false;
+          const mockPage = {
+            viewportSize: () => ({ width: 1280, height: 800 }),
+            setViewportSize: async () => { vpChanged = true; },
+          };
+          const roReflow = await auditReflow400(mockPage, { file: "ro.html", readOnly: true });
+          assert.equal(roReflow.checked, true);
+          assert.equal(roReflow.readOnlySkipped, true, "R8-18: auditReflow400 must set readOnlySkipped=true when readOnly=true");
+          assert.equal(roReflow.passed, true);
+          assert.equal(vpChanged, false, "R8-18: auditReflow400 must not call setViewportSize when readOnly=true");
+        }
+
+        // R8-13: installNavPolicy joins Set-Cookie array headers with "\n" for route.fulfill under blockPrivateHosts=1
+        {
+          const cookieSrv = http.createServer((_req, res) => {
+            res.setHeader("Set-Cookie", ["sid=abc123; Path=/; HttpOnly", "theme=dark; Path=/"]);
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end("<!doctype html><title>Cookies</title><body>ok</body>");
+          });
+          await new Promise((r) => cookieSrv.listen(0, "127.0.0.1", r));
+          try {
+            const port = cookieSrv.address().port;
+            let routeHandler = null;
+            let fulfilled = null;
+            const fakePage = {
+              route: async (_pat, fn) => { routeHandler = fn; },
+              unroute: async () => {},
+              on: () => {},
+              off: () => {},
+            };
+            const baseUrl = `http://127.0.0.1:${port}/`;
+            const nav = await installNavPolicy(fakePage, baseUrl, { blockPrivateHosts: true, notes: [] });
+            try {
+              assert.ok(typeof routeHandler === "function");
+              await routeHandler({
+                request: () => ({
+                  url: () => baseUrl,
+                  method: () => "GET",
+                  allHeaders: async () => ({}),
+                  headers: () => ({}),
+                  isNavigationRequest: () => true,
+                  frame: () => ({ parentFrame: () => null, page: () => fakePage }),
+                }),
+                fulfill: async (opts) => { fulfilled = opts; },
+                abort: async () => {},
+                fallback: async () => {},
+              });
+              assert.equal(fulfilled?.status, 200);
+              assert.equal(
+                fulfilled?.headers?.["set-cookie"],
+                "sid=abc123; Path=/; HttpOnly\ntheme=dark; Path=/",
+                "R8-13: route.fulfill must receive newline-joined multi-cookie set-cookie header"
+              );
+            } finally {
+              await nav.dispose();
+            }
+          } finally {
+            await new Promise((r) => cookieSrv.close(r));
+          }
+        }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
         // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
@@ -4071,6 +4150,22 @@ export async function runSelfTest({
             const { json: l5IconJson } = runRtJson(l5IconHtml);
             assert.ok(!l5IconJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "L5: deeply nested icon font must still qualify for manual review instead of label-in-name fail");
             assert.ok((l5IconJson.files[0].wcag22Probes?.labelInName?.needsReview?.length || 0) >= 1, "L5: deeply nested icon font must emit needsReview entry");
+          }
+
+          // R8-18 browser e2e: --reflow-400 --read-only marks reflow400.readOnlySkipped=true
+          {
+            const r818Html = join(scratch, "r818-reflow-ro.html");
+            writeFileSync(r818Html, rtPageWrap("<h1>R8-18 Read-Only Reflow</h1>"));
+            const r818RoRes = spawnSync(
+              process.execPath,
+              [rtSelfPath, r818Html, "--skip-shell-check", "--reflow-400", "--read-only", "--json"],
+              { encoding: "utf8" }
+            );
+            assert.equal(r818RoRes.status, 0, `R8-18: --reflow-400 --read-only failed: ${r818RoRes.stderr}`);
+            const r818RoJson = JSON.parse(r818RoRes.stdout);
+            assert.equal(r818RoJson.files?.[0]?.reflow400?.readOnlySkipped, true, "R8-18: --read-only must skip reflow400 viewport resize");
+            const r818Cov = r818RoJson.files?.[0]?.probeCoverage?.find((p) => p.probe === "reflow400");
+            assert.ok((r818Cov?.skipped?.length || 0) >= 1, `R8-18: probeCoverage.reflow400 must record read-only skip: ${JSON.stringify(r818Cov)}`);
           }
         }
       }

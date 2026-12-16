@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { splitTopLevelCommas } from "./lib/css-core.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   FIGMA_DIFF_MODULE_URL,
@@ -569,7 +570,7 @@ export function runSelfTest({
     );
 
     writeFileSync(join(r12Dir, "tokens/theme.scss"), ":root {\n  --shadow-a: 0 2px #{$blur};\n  --brand-primary: #1d4ed8;\n}\n");
-    symlinkSync(join(r12Dir, "tokens/nonexistent.css"), join(r12Dir, "tokens/broken.css"));
+    trySymlink(join(r12Dir, "tokens/nonexistent.css"), join(r12Dir, "tokens/broken.css"), "file", true);
     const r12Toks = loadDefinedTokens(join(r12Dir, "tokens"));
     assert.equal(r12Toks.get("shadow.a"), "0 2px #{$blur}", "SCSS #{...} interpolation inside :root must stay intact");
     assert.equal(r12Toks.get("brand.primary"), "#1d4ed8");
@@ -587,11 +588,13 @@ export function runSelfTest({
     mkdirSync(r13CcDir, { recursive: true });
     mkdirSync(r13CcReal, { recursive: true });
     writeFileSync(join(r13CcReal, "Badge.figma.tsx"), 'figma.connect(Badge, "https://figma.com/file/abc", {});\n');
-    symlinkSync(join(r13CcDir, "missing.figma.tsx"), join(r13CcDir, "Broken.figma.tsx"));
-    symlinkSync(r13CcReal, join(r13CcDir, "shared-ui"));
-    symlinkSync(r13CcDir, join(r13CcReal, "loop"));
-    const r13Cc = scanCodeConnect(r13CcDir);
-    assert.deepEqual(r13Cc.mappedComponents, ["Badge"], "scanCodeConnect must skip broken symlinks, follow shared dir symlinks, and avoid infinite cycles");
+    trySymlink(join(r13CcDir, "missing.figma.tsx"), join(r13CcDir, "Broken.figma.tsx"), "file", true);
+    const r13SharedOk = trySymlink(resolve(r13CcReal), join(r13CcDir, "shared-ui"), "dir");
+    trySymlink(resolve(r13CcDir), join(r13CcReal, "loop"), "dir");
+    if (r13SharedOk) {
+      const r13Cc = scanCodeConnect(r13CcDir);
+      assert.deepEqual(r13Cc.mappedComponents, ["Badge"], "scanCodeConnect must skip broken symlinks, follow shared dir symlinks, and avoid infinite cycles");
+    }
 
     // Round 14 regressions (R14-A2-12, R14-A2-15): shipped prefix auto-detection & quoted CSS --var ignore
     const r14Dir = join(scratch, "r14-diff");
@@ -882,14 +885,16 @@ export function runSelfTest({
     const r25Secret = join(scratch, "fd-secret.json");
     const r25SymOut = join(scratch, "fd-live-sym.json");
     writeFileSync(r25Secret, "{}");
-    symlinkSync(r25Secret, r25SymOut);
-    assert.equal(
-      spawnSync(process.execPath, [fdSelfPath, "--tokens", r25FdDir, "--figma", r21EmptyJson, "--out", r25SymOut], { encoding: "utf8" }).status,
-      2
-    );
+    if (trySymlink(r25Secret, r25SymOut, "file")) {
+      assert.equal(
+        spawnSync(process.execPath, [fdSelfPath, "--tokens", r25FdDir, "--figma", r21EmptyJson, "--out", r25SymOut], { encoding: "utf8" }).status,
+        2
+      );
+    }
     const r25CliSym = join(scratch, "fd-cli-sym.mjs");
-    symlinkSync(fdSelfPath, r25CliSym);
-    assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(fdSelfPath, r25CliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H2 CSS dark-mode drift, A2-M14 camelCase matching, A2-L15 % rgba + hsl/hsla color normalization)
     assert.equal(valuesMatch("rgba(100%, 0%, 0%, 1)", "#ff0000"), true);
@@ -1009,13 +1014,14 @@ export function runSelfTest({
     );
     const r29Diff = compareVertices({ figmaPath: r29Figma, tokensArg: r29Dir });
     assert.deepEqual(r29Diff.valueDrift, [], `R29 A2-M8/M9: expected 0 valueDrift, got ${JSON.stringify(r29Diff.valueDrift)}`);
-    symlinkSync(r29Outside, join(r29Dir, "sym"));
-    assert.equal(
-      spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--figma", r29Figma, "--tokens", r29Dir, "--out", join(r29Dir, "sym/evil.json")], { encoding: "utf8" }).status,
-      2,
-      "R29 A2-M10: audit-figma-diff --out must reject symlink escape inside --tokens"
-    );
-    assert.equal(existsSync(join(r29Outside, "evil.json")), false);
+    if (trySymlink(resolve(r29Outside), join(r29Dir, "sym"), "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--figma", r29Figma, "--tokens", r29Dir, "--out", join(r29Dir, "sym/evil.json")], { encoding: "utf8" }).status,
+        2,
+        "R29 A2-M10: audit-figma-diff --out must reject symlink escape inside --tokens"
+      );
+      assert.equal(existsSync(join(r29Outside, "evil.json")), false);
+    }
 
     // Round 30 regressions (A2-M4 .dark recomputed :root aliases, A2-M5 prefix dedup/undotted total, A2-L7 out-of-gamut oklch canonicalization)
     const r30Dir = join(scratch, "r30-figma");
@@ -1210,18 +1216,22 @@ export function runSelfTest({
       })
     );
     const r34FigmaSymLink = join(scratch, "r34-figma-link.json");
-    symlinkSync(r34FigmaSymTarget, r34FigmaSymLink);
-    const r34LightAndSymRes = compareVertices({
-      figmaPath: r34FigmaSymLink,
-      tokensArg: r34SymRepo,
-    });
-    assert.ok(
-      r34LightAndSymRes.matchedTokens.some((m) => m.key === "tokens.color.bg" && m.value === "#ffffff"),
-      "R34 A2-M17 & A2-L19: unprefixed/prefixed Figma key must match tokens/light.json while symlinked figma target inside --tokens is excluded"
-    );
-    const r34TokLoaded = loadDefinedTokens(r34SymRepo, new Set([canonFsPath(r34FigmaSymLink)]));
-    assert.equal(r34TokLoaded.get("compact.spacing.card"), "4px", "R34 A2-M17: non-light/dark $extensions.mode sibling alias must resolve to compact value 4px");
-    assert.equal(r34TokLoaded.has("tokens.spacing.md"), false, "R34 A2-L19: symlinked --figma target inside --tokens must be excluded");
+    if (trySymlink(r34FigmaSymTarget, r34FigmaSymLink, "file")) {
+      const r34LightAndSymRes = compareVertices({
+        figmaPath: r34FigmaSymLink,
+        tokensArg: r34SymRepo,
+      });
+      assert.ok(
+        r34LightAndSymRes.matchedTokens.some((m) => m.key === "tokens.color.bg" && m.value === "#ffffff"),
+        "R34 A2-M17 & A2-L19: unprefixed/prefixed Figma key must match tokens/light.json while symlinked figma target inside --tokens is excluded"
+      );
+      const r34TokLoaded = loadDefinedTokens(r34SymRepo, new Set([canonFsPath(r34FigmaSymLink)]));
+      assert.equal(r34TokLoaded.get("compact.spacing.card"), "4px", "R34 A2-M17: non-light/dark $extensions.mode sibling alias must resolve to compact value 4px");
+      assert.equal(r34TokLoaded.has("tokens.spacing.md"), false, "R34 A2-L19: symlinked --figma target inside --tokens must be excluded");
+    } else {
+      const r34TokLoaded = loadDefinedTokens(r34SymRepo, new Set([canonFsPath(r34FigmaSymTarget)]));
+      assert.equal(r34TokLoaded.get("compact.spacing.card"), "4px", "R34 A2-M17: non-light/dark $extensions.mode sibling alias must resolve to compact value 4px");
+    }
 
     const r34CcDir = join(scratch, "r34-cc");
     mkdirSync(r34CcDir, { recursive: true });
@@ -1604,14 +1614,14 @@ export function runSelfTest({
     writeFileSync(join(r49Out, "sub/dir-leak.tokens.json"), JSON.stringify({ $type: "color", secret: { dirleak: { $value: "#112233" } } }));
     writeFileSync(join(r49Out, "leak.css"), ":root { --ext-leak: #abcdef; }\n");
     writeFileSync(join(r49Repo, "tokens/ok.tokens.json"), JSON.stringify({ $type: "color", brand: { primary: { $value: "#1d4ed8" } } }));
-    symlinkSync(join(r49Out, "leak.tokens.json"), join(r49Repo, "tokens/leak.tokens.json"));
-    symlinkSync(join(r49Out, "sub"), join(r49Repo, "tokens/ext-dir"));
-    symlinkSync(join(r49Out, "leak.css"), join(r49Repo, "styles/leak.css"));
+    const r49FileSymOk = trySymlink(join(r49Out, "leak.tokens.json"), join(r49Repo, "tokens/leak.tokens.json"), "file");
+    const r49DirSymOk = trySymlink(resolve(join(r49Out, "sub")), join(r49Repo, "tokens/ext-dir"), "dir");
+    const r49CssSymOk = trySymlink(join(r49Out, "leak.css"), join(r49Repo, "styles/leak.css"), "file");
     const r49Loaded = loadDefinedTokens(r49Repo);
     assert.equal(r49Loaded.has("brand.primary"), true, "R49 A2-H1: in-root token must load");
-    assert.equal(r49Loaded.has("secret.external"), false, "R49 A2-H1: escaping file symlink token must be ignored");
-    assert.equal(r49Loaded.has("secret.dirleak"), false, "R49 A2-H1: escaping dir symlink token must be ignored");
-    assert.equal(r49Loaded.has("ext.leak"), false, "R49 A2-H1: escaping CSS symlink token must be ignored");
+    if (r49FileSymOk) assert.equal(r49Loaded.has("secret.external"), false, "R49 A2-H1: escaping file symlink token must be ignored");
+    if (r49DirSymOk) assert.equal(r49Loaded.has("secret.dirleak"), false, "R49 A2-H1: escaping dir symlink token must be ignored");
+    if (r49CssSymOk) assert.equal(r49Loaded.has("ext.leak"), false, "R49 A2-H1: escaping CSS symlink token must be ignored");
     const r49ManifestPath = join(r49Repo, "dsaf-tokens.json");
     writeFileSync(
       r49ManifestPath,
@@ -1654,9 +1664,9 @@ export function runSelfTest({
     writeFileSync(join(r50CcOutside, "EscapeFile.figma.tsx"), 'figma.connect(EscapeFile, "https://figma.com/file/abc", {});\n');
     writeFileSync(join(r50CcOutside, "SecretBatch.json"), JSON.stringify(["SecretComp"]));
     writeFileSync(join(r50CcDir, "Batch.figma.batch.tsx"), 'figma.connect(RealBatch, "https://figma.com/file/abc", {});\n');
-    symlinkSync(r50CcOutside, join(r50CcDir, "ext-dir"));
-    symlinkSync(join(r50CcOutside, "EscapeFile.figma.tsx"), join(r50CcDir, "ExtFile.figma.tsx"));
-    symlinkSync(join(r50CcOutside, "SecretBatch.json"), join(r50CcDir, "Batch.figma.batch.json"));
+    trySymlink(resolve(r50CcOutside), join(r50CcDir, "ext-dir"), "dir");
+    trySymlink(join(r50CcOutside, "EscapeFile.figma.tsx"), join(r50CcDir, "ExtFile.figma.tsx"), "file");
+    trySymlink(join(r50CcOutside, "SecretBatch.json"), join(r50CcDir, "Batch.figma.batch.json"), "file");
     const r50CcDirRes = scanCodeConnect(r50CcDir);
     assert.deepEqual(r50CcDirRes.mappedComponents, ["RealBatch"], "R50 A2-M1: scanCodeConnect must block escaping dir/file/batch symlinks");
     assert.equal(r50CcDirRes.batchEntriesCount, 0);
@@ -2536,10 +2546,10 @@ export function runSelfTest({
       writeFileSync(join(r69SymDir, "tests/fixtures/bad.tokens.json"), JSON.stringify({ bad: { fixture: { $type: "color", $value: "#ff00aa" } } }));
       writeFileSync(join(r69SymDir, "dist/bundle.min.css"), ":root { --dist-bad: #ff00aa; }\n");
       writeFileSync(join(r69SymDir, "src/ok.tokens.json"), JSON.stringify({ brand: { ok: { $type: "color", $value: "#112233" } } }));
-      symlinkSync(join(r69SymDir, "node_modules/pkg"), join(r69SymDir, "src/vendor-link"));
-      symlinkSync(join(r69SymDir, "tests/fixtures/bad.tokens.json"), join(r69SymDir, "src/fixture.tokens.json"));
-      symlinkSync(join(r69SymDir, "dist/bundle.min.css"), join(r69SymDir, "src/app.css"));
-      symlinkSync(join(r69SymDir, "node_modules/pkg/Btn.figma.tsx"), join(r69SymDir, "src/Btn.figma.tsx"));
+      trySymlink(resolve(join(r69SymDir, "node_modules/pkg")), join(r69SymDir, "src/vendor-link"), "dir");
+      trySymlink(join(r69SymDir, "tests/fixtures/bad.tokens.json"), join(r69SymDir, "src/fixture.tokens.json"), "file");
+      trySymlink(join(r69SymDir, "dist/bundle.min.css"), join(r69SymDir, "src/app.css"), "file");
+      trySymlink(join(r69SymDir, "node_modules/pkg/Btn.figma.tsx"), join(r69SymDir, "src/Btn.figma.tsx"), "file");
       const r69Loaded = loadDefinedTokens(r69SymDir);
       assert.equal(r69Loaded.size, 1, "R69 #5: loadDefinedTokens must ignore symlinks resolving to excluded dirs/files");
       assert.equal(r69Loaded.get("brand.ok"), "#112233");
@@ -5302,24 +5312,27 @@ spacing:
       const r12ValidRt = join(bombDir, "r12-valid-rt.json");
       writeFileSync(r12ValidRt, JSON.stringify({ files: [{ computedVars: { "--bg": "#f8fafc" }, checks: [] }] }));
       const figSym = join(bombDir, "sym-figma.json");
-      symlinkSync(r12ValidFig, figSym);
-      const figSymCli = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", r12CssDir, "--figma", figSym], { encoding: "utf8" });
-      assert.equal(figSymCli.status, 2, "R12-ENG-L13: CLI --figma must reject symlink with exit 2");
-      assert.match(figSymCli.stderr, /Refusing symlink or non-regular Figma variables file/, "R12-ENG-L13: CLI --figma symlink error");
-      assert.throws(() => loadFigmaVariables(figSym, { allowSymlink: false }), /Refusing symlink or non-regular Figma variables file/);
+      if (trySymlink(r12ValidFig, figSym, "file")) {
+        const figSymCli = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", r12CssDir, "--figma", figSym], { encoding: "utf8" });
+        assert.equal(figSymCli.status, 2, "R12-ENG-L13: CLI --figma must reject symlink with exit 2");
+        assert.match(figSymCli.stderr, /Refusing symlink or non-regular Figma variables file/, "R12-ENG-L13: CLI --figma symlink error");
+        assert.throws(() => loadFigmaVariables(figSym, { allowSymlink: false }), /Refusing symlink or non-regular Figma variables file/);
+      }
       const rtSym = join(bombDir, "sym-runtime.json");
-      symlinkSync(r12ValidRt, rtSym);
-      assert.throws(() => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: rtSym }), /Refusing symlink or non-regular Runtime audit file/, "R12-SEC-M9: symlinked runtime report must be rejected");
+      if (trySymlink(r12ValidRt, rtSym, "file")) {
+        assert.throws(() => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: rtSym }), /Refusing symlink or non-regular Runtime audit file/, "R12-SEC-M9: symlinked runtime report must be rejected");
+      }
       const outDm = join(scratch, "r12-out-DESIGN.md");
       writeFileSync(outDm, "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# Out\n");
       const inDmDir = join(bombDir, "dm-sym-dir");
       mkdirSync(inDmDir, { recursive: true });
-      symlinkSync(outDm, join(inDmDir, "DESIGN.md"));
-      assert.throws(
-        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(inDmDir, "DESIGN.md") }),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R12-SEC-M9: symlinked DESIGN.md escaping dir must be rejected"
-      );
+      if (trySymlink(outDm, join(inDmDir, "DESIGN.md"), "file")) {
+        assert.throws(
+          () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(inDmDir, "DESIGN.md") }),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R12-SEC-M9: symlinked DESIGN.md escaping dir must be rejected"
+        );
+      }
       const bigFig = join(bombDir, "big-figma.json");
       writeFileSync(bigFig, `{"variables":{},"pad":"${"x".repeat(10_050_000)}"}`);
       assert.throws(() => loadFigmaVariables(bigFig), /exceeds 10 MB limit/, "R12-SEC-M9: >10 MB figma JSON must be rejected");
@@ -5340,17 +5353,18 @@ spacing:
       mkdirSync(outDirDm, { recursive: true });
       writeFileSync(join(outDirDm, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# Out\n");
       const symParentDir = join(bombDir, "dm-sym-parent");
-      symlinkSync(outDirDm, symParentDir);
-      assert.throws(
-        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: symParentDir }),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R14-SEC-M3: symlinked dir --design-md escaping workspace must be rejected"
-      );
-      assert.throws(
-        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(symParentDir, "DESIGN.md") }),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R14-SEC-M3: regular DESIGN.md under symlinked dir escaping workspace must be rejected"
-      );
+      if (trySymlink(resolve(outDirDm), symParentDir, "dir")) {
+        assert.throws(
+          () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: symParentDir }),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R14-SEC-M3: symlinked dir --design-md escaping workspace must be rejected"
+        );
+        assert.throws(
+          () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(symParentDir, "DESIGN.md") }),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R14-SEC-M3: regular DESIGN.md under symlinked dir escaping workspace must be rejected"
+        );
+      }
 
       // R15-SEC-M1: 15k REST alias chain feeding a 2-node cycle stays O(N) (<1000ms)
       const cycVars = {};
@@ -5391,12 +5405,13 @@ spacing:
       mkdirSync(join(extGitRepo, ".git"), { recursive: true });
       writeFileSync(join(extGitRepo, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# ExtGit\n");
       const extGitLink = join(bombDir, "ext-git-link");
-      symlinkSync(extGitRepo, extGitLink);
-      assert.throws(
-        () => resolveDesignMdVertexPath(r12CssDir, extGitLink, false),
-        /Refusing DESIGN\.md symlink outside workspace root/,
-        "R15-SEC-L2: external dir with its own .git behind symlink must be rejected"
-      );
+      if (trySymlink(resolve(extGitRepo), extGitLink, "dir")) {
+        assert.throws(
+          () => resolveDesignMdVertexPath(r12CssDir, extGitLink, false),
+          /Refusing DESIGN\.md symlink outside workspace root/,
+          "R15-SEC-L2: external dir with its own .git behind symlink must be rejected"
+        );
+      }
 
       // R15-SEC-H2: 5,600-mode colA aliasing 3,000-hop single-mode colB chain completes in <1s without OOM; 2-mode colB preserves light/dark branching
       const mmModesA = [];
@@ -5504,11 +5519,7 @@ spacing:
       );
       const r17SymTok = join(r17CompDir, "link.tokens.json");
       writeFileSync(join(r17CompDir, "real.tokens.json"), '{"color":{"brand":{"$value":"#112233","$type":"color"}}}');
-      let tokSymMade = false;
-      try {
-        symlinkSync(join(r17CompDir, "real.tokens.json"), r17SymTok);
-        tokSymMade = true;
-      } catch {}
+      const tokSymMade = trySymlink(join(r17CompDir, "real.tokens.json"), r17SymTok, "file");
       if (tokSymMade) {
         assert.throws(
           () => loadDefinedTokens(r17SymTok),
@@ -5531,13 +5542,10 @@ spacing:
         writeFileSync(join(s12Outside, "sub/design.tokens.json"), JSON.stringify({ ext: { tok: { $type: "color", $value: "#ff0000" } } }));
         writeFileSync(join(s12ExtGit, "design.tokens.json"), JSON.stringify({ ext: { git: { $type: "color", $value: "#00ff00" } } }));
         writeFileSync(join(s12Repo, "real/sub/ok.tokens.json"), JSON.stringify({ ok: { tok: { $type: "color", $value: "#1d4ed8" } } }));
-        let s12SymMade = false;
-        try {
-          symlinkSync(s12Outside, join(s12Repo, "sym"));
-          symlinkSync(s12ExtGit, join(s12Repo, "ext-sym"));
-          symlinkSync(join(s12Repo, "real"), join(s12Repo, "inrepo-sym"));
-          s12SymMade = true;
-        } catch {}
+        const s12SymMade =
+          trySymlink(resolve(s12Outside), join(s12Repo, "sym"), "dir") &&
+          trySymlink(resolve(s12ExtGit), join(s12Repo, "ext-sym"), "dir") &&
+          trySymlink(resolve(join(s12Repo, "real")), join(s12Repo, "inrepo-sym"), "dir");
         if (s12SymMade) {
           assert.throws(() => loadDefinedTokens(join(s12Repo, "sym")), /Refusing symlink tokens target/, "S-12: escaping dir symlink must be refused");
           assert.throws(() => loadDefinedTokens(join(s12Repo, "sym/sub")), /Refusing symlink tokens target/, "S-12: child dir under escaping symlink must be refused");
@@ -5900,15 +5908,12 @@ spacing:
         writeFileSync(join(s221Repo, "tokens.json"), JSON.stringify({ color: { ok: { $type: "color", $value: "#1d4ed8" } } }));
         writeFileSync(join(s221Repo, "figma.json"), JSON.stringify({ "color.ok": "#1d4ed8" }));
 
-        let s221SymMade = false;
-        try {
-          symlinkSync(s221Out, join(s221Proj, "cc-link"));
-          symlinkSync(s221Out, join(s221Repo, "sub/cc-out"));
-          symlinkSync(join(s221Out, "Secret.figma.tsx"), join(s221Repo, "sub/Alias.figma.tsx"));
-          symlinkSync(join(s221Repo, "shared-cc"), join(s221Repo, "sub/cc-in"));
-          symlinkSync(s221Out, join(s221Proj, "fb-link"));
-          s221SymMade = true;
-        } catch {}
+        const s221SymMade =
+          trySymlink(resolve(s221Out), join(s221Proj, "cc-link"), "dir") &&
+          trySymlink(resolve(s221Out), join(s221Repo, "sub/cc-out"), "dir") &&
+          trySymlink(join(s221Out, "Secret.figma.tsx"), join(s221Repo, "sub/Alias.figma.tsx"), "file") &&
+          trySymlink(resolve(join(s221Repo, "shared-cc")), join(s221Repo, "sub/cc-in"), "dir") &&
+          trySymlink(resolve(s221Out), join(s221Proj, "fb-link"), "dir");
         if (s221SymMade) {
           assert.throws(() => scanCodeConnect(join(s221Proj, "cc-link")), /Refusing symlink Code Connect target/, "S2-21: escaping dir symlink outside proj must be refused");
           assert.throws(() => scanCodeConnect(join(s221Repo, "sub/cc-out")), /Refusing symlink Code Connect target/, "S2-21: escaping dir symlink outside git root must be refused");
@@ -6193,6 +6198,55 @@ spacing:
         const s7DosDef = loadDefinedTokens(s7DosCss);
         assert.ok(performance.now() - tS7Dos < 5000, "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
         assert.equal(s7DosDef.get("dos.b"), "#223344");
+
+        // Round 8 Audit Fixes: S8-01 & S8-03
+        // S8-01: O(N) bounded :where()/:is() nesting + dark/non-default fallback past maxDepth/maxBranches
+        const s801Css = join(r4Dir, "s801-deep-where.css");
+        const wideWhere = `:where(${Array.from({ length: 1025 }, (_, k) => `.c${k}`).join(", ")})`;
+        writeFileSync(
+          s801Css,
+          [
+            `${":where(".repeat(4000)}:root${")".repeat(4000)} { --s8-deep-root: #112233; }`,
+            `${":where(".repeat(33)}:root.dark${")".repeat(33)} { --s8-d33-dark: #abcdef; }`,
+            `${":where(".repeat(33)}:root[data-theme="high-contrast"]${")".repeat(33)} { --s8-d33-hc: #fedcba; }`,
+            `${wideWhere}:where(.dark) { --s8-wide-dark: #123123; }`,
+            `:where(:root, :root:where(.dark)) { --s8-mix-inner-dark: #321321; }`,
+            `:root { --s8-light-ok: #ffffff; }`,
+          ].join("\n") + "\n"
+        );
+        const tS801 = performance.now();
+        const s801Def = loadDefinedTokens(s801Css);
+        assert.ok(performance.now() - tS801 < 5000, "S8-01 perf: 4000-deep nested :where(:root) must stay linear without RangeError (<5000ms)");
+        assert.equal(s801Def.get("s8.light.ok"), "#ffffff");
+        assert.equal(s801Def.get("s8.d33.dark"), undefined, "S8-01: depth-33 :where(...:root.dark) must never leak into light root CSS");
+        assert.equal(s801Def.__darkCssTokens?.get("s8.d33.dark"), "#abcdef", "S8-01: depth-33 :where(...:root.dark) routes to dark tokens");
+        assert.equal(s801Def.get("s8.d33.hc"), undefined, "S8-01: depth-33 non-default theme must never leak into light root CSS");
+        assert.equal(s801Def.__darkCssTokens?.get("s8.d33.hc"), undefined);
+        assert.equal(s801Def.get("s8.wide.dark"), undefined, "S8-01: >1024 branch :where(...):where(.dark) must never leak into light root CSS");
+        assert.equal(s801Def.__darkCssTokens?.get("s8.wide.dark"), "#123123");
+        assert.equal(s801Def.get("s8.mix.inner.dark"), "#321321", "S8-01: :where(:root, :root:where(.dark)) keeps scoped light without root leak");
+
+        // S8-03: leading :is()/:where() root wrappers with verified outer darkness keep dark root priority while rejecting non-root branches
+        const s803Css = join(r4Dir, "s803-dark-root-wrappers.css");
+        writeFileSync(
+          s803Css,
+          [
+            ":is(:root, html):where(.dark, .uxs-dark) { --s8-tok-a: #111111; }",
+            ":where(:root).dark { --s8-tok-b: #333333; }",
+            ":where(:root):where(.dark) { --s8-tok-c: #555555; }",
+            ":is(:root, html):not(.light):where(.dark) { --s8-tok-d: #777777; }",
+            ":is(:where(:root), html):where(.dark) { --s8-tok-e: #999999; }",
+            ":is(.card, :root).dark { --s8-tok-neg: #010101; }",
+            ".dark .card { --s8-tok-a: #222222; --s8-tok-b: #444444; --s8-tok-c: #666666; --s8-tok-d: #888888; --s8-tok-e: #aaaaaa; --s8-tok-neg: #020202; }",
+          ].join("\n") + "\n"
+        );
+        const s803Def = loadDefinedTokens(s803Css);
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.a"), "#111111", "S8-03: :is(:root, html):where(.dark, .uxs-dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.b"), "#333333", "S8-03: :where(:root).dark keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.c"), "#555555", "S8-03: :where(:root):where(.dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.d"), "#777777", "S8-03: :is(:root, html):not(.light):where(.dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.e"), "#999999", "S8-03: nested leading :is(:where(:root), html):where(.dark) keeps dark root priority");
+        assert.equal(s803Def.__darkCssTokens?.get("s8.tok.neg"), "#020202", "S8-03 control: :is(.card, :root).dark stays scoped so .dark .card overwrites it");
       }
     }
 

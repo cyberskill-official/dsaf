@@ -1663,7 +1663,7 @@ function parseIpv6Words(rawHost) {
   const lastColon = host.lastIndexOf(":");
   const tail = host.slice(lastColon + 1);
   if (tail.includes(".")) {
-    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return null;
+    if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(tail)) return null;
     const [a, b, c, d] = tail.split(".").map(Number);
     if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
     ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
@@ -2151,9 +2151,16 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
           curUrl = nextUrl;
           continue;
         }
+        const fulfillHeaders = {};
+        for (const [k, v] of Object.entries(resp.headers || {})) {
+          if (k === "__proto__") continue;
+          if (v !== undefined && v !== null) {
+            fulfillHeaders[k] = Array.isArray(v) ? v.join("\n") : String(v);
+          }
+        }
         const fulfillOpts = {
           status: resp.status,
-          headers: resp.headers,
+          headers: fulfillHeaders,
           ...(resp.status === 204 || resp.status === 304 ? {} : { body: resp.body }),
         };
         return route.fulfill(fulfillOpts).catch(() => {});
@@ -13327,6 +13334,7 @@ async function runSelfTest() {
   return selfTest.runSelfTest({
     RUNTIME_MODULE_URL: import.meta.url,
     auditDisabledHoverViaCdp,
+    auditReflow400,
     buildInspectReport,
     buildInteractiveInspectOverlaySource,
     buildProbeCoverage,
@@ -13336,6 +13344,7 @@ async function runSelfTest() {
     chromiumLaunchOptions,
     formatInspectTextLine,
     formatRuntimeTextLines,
+    installNavPolicy,
     writeValidatedBinaryFile,
     clusterSignatures,
     collectAncestorDirs,
@@ -14854,7 +14863,7 @@ async function main() {
         }
 
         if (args.reflow400 && !isCdpAttached) {
-          fileRes.reflow400 = await auditReflow400(page, { file: fileRes.file });
+          fileRes.reflow400 = await auditReflow400(page, { file: fileRes.file, readOnly: effReadOnly });
           if (!fileRes.reflow400.passed) {
             fileRes.passed = false;
             report.allPassed = false;

@@ -999,6 +999,26 @@ export function runSelfTest({
       2,
       "C5-01 control: malformed BOM scorecard JSON must still exit 2"
     );
+
+    // C8-08: UTF-16LE/BE BOM --input JSON decodes cleanly; binary --input exits 2
+    const ownedText = readFileSync(ownedPath, "utf8");
+    const u16LeScorePath = join(fr5CliTmp, "u16le-owned.json");
+    const u16BeScorePath = join(fr5CliTmp, "u16be-owned.json");
+    const binScorePath = join(fr5CliTmp, "bin-owned.json");
+    writeFileSync(u16LeScorePath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(ownedText, "utf16le")]));
+    writeFileSync(u16BeScorePath, Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(ownedText, "utf16le").swap16()]));
+    writeFileSync(binScorePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+    const u16LeRun = spawnSync(process.execPath, [scSelfPath, "--input", u16LeScorePath, "--format", "json"], { encoding: "utf8" });
+    assert.equal(u16LeRun.status, 0, `C8-08: UTF-16LE --input must succeed: ${u16LeRun.stderr}`);
+    assert.equal(JSON.parse(u16LeRun.stdout).phases.before.total, 100);
+    const u16BeRun = spawnSync(process.execPath, [scSelfPath, "--input", u16BeScorePath, "--format", "json"], { encoding: "utf8" });
+    assert.equal(u16BeRun.status, 0, `C8-08: UTF-16BE --input must succeed: ${u16BeRun.stderr}`);
+    assert.equal(JSON.parse(u16BeRun.stdout).phases.before.total, 100);
+    assert.equal(
+      spawnSync(process.execPath, [scSelfPath, "--input", binScorePath], { encoding: "utf8" }).status,
+      2,
+      "C8-08 control: binary --input must exit 2"
+    );
   } finally {
     rmSync(fr5CliTmp, { recursive: true, force: true });
   }

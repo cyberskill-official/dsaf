@@ -7,13 +7,14 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers } from "./ci-report.mjs";
 import { checkTarget, scanUiContent, splitTailwindVariants } from "./dsaf-hook.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { findingFixPlannable, isTokenFixPlannable } from "./token-fix.mjs";
 
 export function runSelfTest({
@@ -4252,6 +4253,34 @@ export function runSelfTest({
           "C7-13 clean control: binary DESIGN.md with active rule still reports manualSkipped"
         );
 
+        // C8-11: lowercase design.md preserves exact directory entry casing in report and .dsaf.bak on macOS/Windows & Linux
+        {
+          const c811Dir = join(scratch, "c811-lower-dm");
+          mkdirSync(c811Dir, { recursive: true });
+          const c811BadOrder = [
+            "# Spec",
+            "",
+            "## Known Gaps",
+            "Pending dark tokens.",
+            "",
+            "## Colors",
+            "- **Canvas**: #ffffff",
+            "- **Ink**: #111827",
+            "",
+          ].join("\n");
+          writeFileSync(join(c811Dir, "design.md"), c811BadOrder, "utf8");
+          const c811Plan = planFloorFixes(c811Dir, { dsCss: false });
+          assert.equal(c811Plan.filesPlanned, 1);
+          assert.equal(c811Plan.files[0].rel, "design.md", "C8-11: lowercase design.md must report rel === 'design.md'");
+          const c811Apply = applyFloorFixes(c811Dir, { dryRun: false, backup: true, dsCss: false });
+          assert.equal(c811Apply.filesModified, 1);
+          assert.equal(c811Apply.files[0].file, "design.md", "C8-11: modified file must preserve lowercase 'design.md'");
+          assert.equal(c811Apply.backups[0].endsWith("design.md.dsaf.bak"), true, `C8-11: backup path must end with design.md.dsaf.bak, got ${c811Apply.backups[0]}`);
+          const c811Entries = readdirSync(c811Dir);
+          assert.equal(c811Entries.includes("design.md.dsaf.bak"), true, `C8-11: backup must preserve lowercase design.md.dsaf.bak, got ${JSON.stringify(c811Entries)}`);
+          assert.equal(c811Entries.includes("DESIGN.md.dsaf.bak"), false, "C8-11: backup must not uppercase to DESIGN.md.dsaf.bak");
+        }
+
         // L3: isWithinRootDir folds case on darwin/win32 when falling back to resolve()
         const l3RootRaw = join(scratch, "L3CaseRoot");
         mkdirSync(l3RootRaw, { recursive: true });
@@ -4270,6 +4299,32 @@ export function runSelfTest({
           expectedCaseContain,
           "L3: isWithinRootDir must fold case on darwin/win32 when both paths fall back to resolve()"
         );
+        const l3SymRoot = join(scratch, "L3SymRoot");
+        if (trySymlink(l3Root, l3SymRoot, "dir")) {
+          assert.equal(
+            isWithinRootDir(l3Root, join(l3SymRoot, "missing-sub", "file.css")),
+            true,
+            "S8-05: isWithinRootDir must resolve missing child under symlinked/junctioned root"
+          );
+          assert.equal(
+            isWithinRootDir(l3SymRoot, join(l3Root, "missing-sub", "file.css")),
+            true,
+            "S8-05: isWithinRootDir must accept canonical child against symlinked/junctioned root"
+          );
+          assert.equal(
+            isWithinRootDir(l3SymRoot, join(scratch, "L3OutsideMissing", "file.css")),
+            false,
+            "S8-05 control: missing child outside symlinked root remains rejected"
+          );
+        }
+        const l3RelSymRoot = join(scratch, "L3RelSymRoot");
+        if (trySymlink("L3CaseRoot", l3RelSymRoot, "dir")) {
+          assert.equal(
+            isWithinRootDir(l3Root, join(l3RelSymRoot, "missing-sub", "file.css")),
+            true,
+            "S8-05/C8-09: relative dir link/junction resolves missing child cleanly"
+          );
+        }
         assert.equal(isWithinRootDir(l3Root, join(l3Root, "..", "outside.css")), false, "L3 control: parent escape still rejected");
       }
     }

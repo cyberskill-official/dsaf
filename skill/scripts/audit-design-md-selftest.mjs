@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   DESIGN_MD_MODULE_URL,
@@ -369,12 +370,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     mkdirSync(linkRepo);
     const outsideText = "# Notes\r\n## Zeta\r\nz\r\n## Colors\r\nc\r\n";
     writeFileSync(linkOutside, outsideText, "utf8");
-    let linkMade = true;
-    try {
-      symlinkSync(linkOutside, join(linkRepo, "DESIGN.md"));
-    } catch {
-      linkMade = false; // no symlink permission (Windows without developer mode)
-    }
+    const linkMade = trySymlink(linkOutside, join(linkRepo, "DESIGN.md"), "file");
     if (linkMade) {
       const linkFix = spawnSync(process.execPath, [selfScript, linkRepo, "--fix-order"], { encoding: "utf8" });
       assert.equal(linkFix.status, 2, `--fix-order through an escaping symlink must exit 2: ${linkFix.stderr}`);
@@ -398,25 +394,27 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     const cssInjMd = "---\ncolors:\n  primary: \"#1d4ed8; } @import url('https://evil.example/x.css');\"\n---\n# Inj\n";
     assert.throws(() => exportDesignMd(cssInjMd, "css", { markdown: true }), /unsafe CSS delimiters/i);
     assert.throws(() => exportDesignMd("---\ncolors:\n  primary: \"red /*\"\n---\n", "tailwind-v4", { markdown: true }), /unsafe CSS delimiters/i);
-    if (linkMade) {
-      const dirSymRepo = join(scratch, "dir-export-repo");
-      const dirSymOutside = join(scratch, "dir-export-outside");
-      mkdirSync(dirSymRepo, { recursive: true });
-      mkdirSync(dirSymOutside, { recursive: true });
-      writeFileSync(join(dirSymRepo, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Ok\n");
-      symlinkSync(dirSymOutside, join(dirSymRepo, "sym"));
+    const dirSymRepo = join(scratch, "dir-export-repo");
+    const dirSymOutside = join(scratch, "dir-export-outside");
+    mkdirSync(dirSymRepo, { recursive: true });
+    mkdirSync(dirSymOutside, { recursive: true });
+    writeFileSync(join(dirSymRepo, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Ok\n");
+    if (trySymlink(resolve(dirSymOutside), join(dirSymRepo, "sym"), "dir")) {
       const escExport = spawnSync(process.execPath, [selfScript, "export", dirSymRepo, "--format", "css", "--out", join(dirSymRepo, "sym/theme.css")], { encoding: "utf8" });
       assert.equal(escExport.status, 2, `export directory symlink escape must exit 2: ${escExport.stderr}`);
       assert.equal(existsSync(join(dirSymOutside, "theme.css")), false);
+    }
 
+    if (linkMade) {
       // Round 5: --fix-order on internal symlinked DESIGN.md exits 2 with dsaf-error/1 (not exit 3), and `diff` refuses escaping file symlinks
       const r5FixDir = join(scratch, "r5-fix-order-sym");
       mkdirSync(r5FixDir, { recursive: true });
       writeFileSync(join(r5FixDir, "ACTUAL.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Actual\n");
-      symlinkSync(join(r5FixDir, "ACTUAL.md"), join(r5FixDir, "DESIGN.md"));
-      const r5FixSym = spawnSync(process.execPath, [selfScript, r5FixDir, "--fix-order", "--json"], { encoding: "utf8" });
-      assert.equal(r5FixSym.status, 2, `--fix-order on symlinked DESIGN.md must exit 2: ${r5FixSym.stderr}`);
-      assert.equal(JSON.parse(r5FixSym.stdout).error?.code, "usage_or_input_error");
+      if (trySymlink(join(r5FixDir, "ACTUAL.md"), join(r5FixDir, "DESIGN.md"), "file")) {
+        const r5FixSym = spawnSync(process.execPath, [selfScript, r5FixDir, "--fix-order", "--json"], { encoding: "utf8" });
+        assert.equal(r5FixSym.status, 2, `--fix-order on symlinked DESIGN.md must exit 2: ${r5FixSym.stderr}`);
+        assert.equal(JSON.parse(r5FixSym.stdout).error?.code, "usage_or_input_error");
+      }
 
       const r5DiffBase = join(scratch, "r5-diff-base");
       const r5DiffHead = join(scratch, "r5-diff-head");
@@ -425,13 +423,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       mkdirSync(r5DiffHead, { recursive: true });
       writeFileSync(join(r5DiffBase, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Base\n");
       writeFileSync(r5DiffOut, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Outside\n");
-      symlinkSync(r5DiffOut, join(r5DiffHead, "DESIGN.md"));
-      const r5DiffEsc = spawnSync(
-        process.execPath,
-        [selfScript, "diff", join(r5DiffBase, "DESIGN.md"), join(r5DiffHead, "DESIGN.md"), "--json"],
-        { encoding: "utf8" }
-      );
-      assert.equal(r5DiffEsc.status, 2, "diff CLI must refuse escaping symlinked explicit file target");
+      if (trySymlink(r5DiffOut, join(r5DiffHead, "DESIGN.md"), "file")) {
+        const r5DiffEsc = spawnSync(
+          process.execPath,
+          [selfScript, "diff", join(r5DiffBase, "DESIGN.md"), join(r5DiffHead, "DESIGN.md"), "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r5DiffEsc.status, 2, "diff CLI must refuse escaping symlinked explicit file target");
+      }
     }
 
     // Security R7-SEC-H2 & R7-SEC-M1: Billion Laughs frontmatter alias bomb & quadratic Markdown ReDoS run in bounded time
@@ -816,11 +815,8 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(join(s18Real, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Root\n\nSee [Guide](guide.md), [Extra](extra.markdown), and [SelfMiss](self-missing.md).\n");
       writeFileSync(join(s18Real, "guide.md"), "# Guide\n\nBack to [Design](DESIGN.md#root) and [GuideMiss](guide-missing.md).\n");
       writeFileSync(join(s18Real, "extra.markdown"), "# Extra\n\nAlso [ExtraMiss](extra-missing.md).\n");
-      let s18TargetDir = s18Real;
-      if (linkMade) {
-        symlinkSync(s18Real, s18Sym);
-        s18TargetDir = s18Sym;
-      }
+      const s18SymOk = trySymlink(resolve(s18Real), s18Sym, "dir");
+      const s18TargetDir = s18SymOk ? s18Sym : s18Real;
       const s18Audit = auditDesignMd(s18TargetDir, { rootDir: s18TargetDir });
       const s18Broken = s18Audit.findings.filter((f) => f.ruleId === "dsaf/design-md-broken-ref");
       assert.equal(
@@ -1184,7 +1180,6 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
 
     // Round 4 Audit Fix: S4-17 (displayFile canonicalizes opts.rootDir & fileAbs across symlinks)
     {
-      const dirSymType = process.platform === "win32" ? "junction" : "dir";
       const s417Real = join(scratch, "s417-real");
       const s417Sym = join(scratch, "s417-sym");
       const s417Out = join(scratch, "s417-outside");
@@ -1197,14 +1192,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(dmNested, dmBody);
       writeFileSync(join(s417Out, "DESIGN.md"), dmBody);
 
-      let s417SymOk = true;
-      try {
-        symlinkSync(s417Real, s417Sym, dirSymType);
-      } catch (err) {
-        if (process.platform === "win32" && err?.code === "EPERM") s417SymOk = false;
-        else throw err;
-      }
-      if (s417SymOk) {
+      if (trySymlink(resolve(s417Real), s417Sym, "dir")) {
         const resRoot = auditDesignMd(dmRoot, { rootDir: s417Sym });
         assert.equal(resRoot.file, "DESIGN.md", "S4-17: symlinked rootDir must emit canonical relative 'DESIGN.md'");
         assert.equal(resRoot.findings[0]?.file, "DESIGN.md");
@@ -1216,6 +1204,149 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
           "S4-17 control: escaping DESIGN.md outside symlinked rootDir still refused"
         );
       }
+    }
+
+    // Round 8 Audit Fixes: S8-13 (O(N) collectMultilineFlow), S8-14 (outer fence guard), S8-15 (DTCG/object color leaves)
+    {
+      // S8-13: O(N) multiline YAML flow list scaling (N=8000 < 5000ms)
+      const flowItems = Array.from({ length: 8000 }, (_, i) => `  "v${i}"`).join(",\n");
+      const flowMd = `---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\ntokens: [\n${flowItems}\n]\n---\n# Flow Perf\n`;
+      const tFlow0 = performance.now();
+      const flowParsed = parseDesignMd(flowMd);
+      const flowMs = performance.now() - tFlow0;
+      assert.equal(flowParsed.frontmatter.tokens.length, 8000, "S8-13: multiline flow list must parse all 8000 items");
+      assert.equal(flowParsed.frontmatter.tokens[7999], "v7999");
+      assert.ok(flowMs < 5000, `S8-13: N=8000 multiline YAML flow list must parse in <5000ms (got ${flowMs.toFixed(1)}ms)`);
+
+      // S8-14: nested ```yaml inside outer ````markdown / ~~~markdown fences must be ignored
+      const nestedFencePath = join(scratch, "s814-nested-fence-DESIGN.md");
+      writeFileSync(
+        nestedFencePath,
+        [
+          "---",
+          'colors:',
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "---",
+          "# Outer Fence Guard",
+          "",
+          "````markdown",
+          "```yaml",
+          "colors:",
+          '  ink: "#eeeeee"',
+          "```",
+          "````",
+          "",
+          "~~~text",
+          "```yaml",
+          "colors:",
+          '  ink: "#dddddd"',
+          "```",
+          "~~~",
+          "",
+        ].join("\n")
+      );
+      const s814Parsed = parseDesignMd(readFileSync(nestedFencePath, "utf8"));
+      assert.equal(s814Parsed.interleavedYamlCount, 0, "S8-14: nested ```yaml inside outer code fences must be ignored");
+      assert.equal(s814Parsed.colors.ink, "#0f172a");
+      const s814Audit = auditDesignMd(nestedFencePath, { specOnly: true });
+      assert.equal(s814Audit.contrast.wcagFailures, 0, "S8-14: ignored nested fence must not trigger contrast failure");
+      // Positive control: top-level interleaved ```yaml after outer fence still parses
+      const s814Top = parseDesignMd(readFileSync(nestedFencePath, "utf8") + "\n## Colors\n```yaml\nsecondary: \"#334155\"\n```\n");
+      assert.equal(s814Top.interleavedYamlCount, 1, "S8-14 control: top-level ```yaml after outer fence still parses");
+      assert.equal(s814Top.colors.secondary, "#334155");
+
+      // S8-15: DTCG { $type, $value } & { value } color leaves unwrap cleanly and skip COLOR_META_KEY_RE metadata
+      const dtcgLeavesPath = join(scratch, "s815-dtcg-leaves-DESIGN.md");
+      writeFileSync(
+        dtcgLeavesPath,
+        [
+          "---",
+          "colors:",
+          '  $type: "color"',
+          "  canvas:",
+          '    $type: "color"',
+          '    $value: "#ffffff"',
+          '    $description: "Page background"',
+          "  surface:",
+          '    type: "color"',
+          '    value: "#f8fafc"',
+          '    description: "Surface card"',
+          "  ink:",
+          '    $type: "color"',
+          '    $value: "#0f172a"',
+          "  primary:",
+          '    $type: "color"',
+          '    $value: "#1d4ed8"',
+          "    $extensions:",
+          "      com.example:",
+          "        role: brand",
+          "  dark:",
+          "    canvas:",
+          '      $type: "color"',
+          '      $value: "#0b1120"',
+          "    surface:",
+          '      type: "color"',
+          '      value: "#111827"',
+          "    ink:",
+          '      $type: "color"',
+          '      $value: "#f8fafc"',
+          "    primary:",
+          '      $type: "color"',
+          '      $value: "#60a5fa"',
+          "spacing:",
+          "  md:",
+          '    $type: "dimension"',
+          '    $value: "16px"',
+          '    $description: "Medium spacing"',
+          "---",
+          "# DTCG Leaf Tokens",
+          "",
+        ].join("\n")
+      );
+      const s815Audit = auditDesignMd(dtcgLeavesPath, { specOnly: true });
+      assert.ok(s815Audit.contrast.pairsEvaluated >= 2, `S8-15: DTCG color leaves must evaluate contrast pairs: ${JSON.stringify(s815Audit.contrast)}`);
+      assert.equal(s815Audit.contrast.wcagFailures, 0);
+      assert.equal(s815Audit.findings.some((f) => f.ruleId === "dsaf/design-md-missing-primary"), false, "S8-15: primary DTCG object must satisfy missing-primary");
+      assert.equal(s815Audit.orphanTokens.length, 0, `S8-15: DTCG metadata/values must not produce false orphans: ${JSON.stringify(s815Audit.orphanTokens)}`);
+      const s815Css = exportDesignMd(dtcgLeavesPath, "css");
+      assert.match(s815Css, /--color-canvas:\s*#ffffff;/);
+      assert.match(s815Css, /--color-primary:\s*#1d4ed8;/);
+      assert.match(s815Css, /--spacing-md:\s*16px;/);
+      assert.equal(/--type:|--value:|--description:|--extensions-/.test(s815Css), false, `S8-15: metadata keys must not leak into CSS export:\n${s815Css}`);
+      const s815Dtcg = JSON.parse(exportDesignMd(dtcgLeavesPath, "dtcg"));
+      assert.equal(s815Dtcg.color?.canvas?.$value, "#ffffff");
+      assert.equal(s815Dtcg.color?.canvas?.$extensions?.mode?.dark, "#0b1120");
+      assert.equal(s815Dtcg.spacing?.md?.$value, "16px");
+      assert.equal(s815Dtcg.color?.canvas?.$type, "color");
+      assert.equal(Object.hasOwn(s815Dtcg.color || {}, "$type"), false);
+
+      // S8-15 failing controls: failing contrast and unused DTCG leaf still reported on unwrapped token
+      const s815FailPath = join(scratch, "s815-dtcg-fail-DESIGN.md");
+      writeFileSync(
+        s815FailPath,
+        [
+          "---",
+          "colors:",
+          "  canvas:",
+          '    $type: "color"',
+          '    $value: "#ffffff"',
+          "  ink:",
+          '    $type: "color"',
+          '    $value: "#eeeeee"',
+          "  unused-accent:",
+          '    $type: "color"',
+          '    $value: "#14b8a6"',
+          "---",
+          "# DTCG Fail Control",
+          "",
+        ].join("\n")
+      );
+      const s815Fail = auditDesignMd(s815FailPath, { specOnly: true });
+      assert.ok(s815Fail.contrast.wcagFailures >= 1, "S8-15 control: failing DTCG contrast pair must fail");
+      assert.ok(s815Fail.findings.some((f) => f.ruleId === "dsaf/design-md-missing-primary"), "S8-15 control: missing primary still flagged");
+      assert.deepEqual(s815Fail.orphanTokens.map((o) => o.key), ["unused-accent"], "S8-15 control: single orphan on unused DTCG leaf (not .$type/.$value)");
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

@@ -590,8 +590,10 @@ export function projectMdxAsAstro(raw) {
     runCache.set(run, { from: k, at });
     return at;
   };
-  const codeCloseRe = /<\/code\s*>/g;
-  let nextCodeClose = -2;
+  const codeTagRe = /<(\/?)code(?=[\s/>])/g;
+  const codeCloseAtRe = /<\/code\s*>/y;
+  let noCloseCodeFrom = Infinity;
+  let codeCloseMap = null;
   let i = 0;
   const fm = /^\uFEFF?---[ \t]*\r?\n/.exec(s);
   if (fm) {
@@ -851,15 +853,42 @@ export function projectMdxAsAstro(raw) {
       if (closing) depth = Math.max(0, depth - 1);
       else if (!selfClosing) depth++;
       i = e;
-      if (isLowerTag && name === "code" && !closing && !selfClosing && nextCodeClose !== -1) {
-        if (nextCodeClose < i) {
-          codeCloseRe.lastIndex = i;
-          const cm = codeCloseRe.exec(s);
-          nextCodeClose = cm ? cm.index : -1;
+      if (isLowerTag && name === "code" && !closing && !selfClosing) {
+        let closeIdx = -1;
+        if (i >= noCloseCodeFrom) {
+          closeIdx = codeCloseMap?.get(i) ?? -1;
+        } else {
+          const stack = [i];
+          let map = null;
+          codeTagRe.lastIndex = i;
+          let cm;
+          while ((cm = codeTagRe.exec(s)) !== null) {
+            if (cm[1] === "/") {
+              codeCloseAtRe.lastIndex = cm.index;
+              const cl = codeCloseAtRe.exec(s);
+              if (!cl) continue;
+              const openEnd = stack.pop();
+              if (stack.length === 0) {
+                closeIdx = cm.index;
+                break;
+              }
+              (map ??= new Map()).set(openEnd, cm.index);
+              codeTagRe.lastIndex = cm.index + cl[0].length;
+            } else {
+              const te = s[cm.index + 5] === ">" ? cm.index + 6 : tagEnd(cm.index);
+              if (te === -1) continue;
+              if (!/\/\s*>$/.test(s.slice(cm.index, te))) stack.push(te);
+              codeTagRe.lastIndex = te;
+            }
+          }
+          if (closeIdx === -1) {
+            noCloseCodeFrom = i;
+            codeCloseMap = map;
+          }
         }
-        if (nextCodeClose !== -1) {
-          fill(i, nextCodeClose);
-          i = nextCodeClose;
+        if (closeIdx !== -1) {
+          fill(i, closeIdx);
+          i = closeIdx;
         }
       }
       continue;
@@ -4529,7 +4558,7 @@ export function isInvisibleTwFocusUtility(tok) {
     if (arbPropM[2]?.toLowerCase() === "color") return isArbitraryFocusSpecInvisible(arbPropM[1], `color:${arbPropM[3]}`);
     return isArbitraryFocusSpecInvisible(arbPropM[1], arbPropM[3]);
   }
-  if (/^shadow-none$/i.test(bareUtil)) return true;
+  if (/^shadow-(?:none|transparent)$/i.test(bareUtil)) return true;
   let rawShadowBracket = null;
   const shadowUtil =
     !utilAlpha || /^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(utilAlpha) || isValidTwBracketAlphaMod(utilAlpha) ? bareUtil : util;
@@ -4678,7 +4707,7 @@ function classifyTwRingOrBorder(tok) {
   const util = getTwUtilityPart(tok).toLowerCase();
   const isArbitraryProp = /^\[/.test(util);
   if (/^shadow(?:[-/]|$)/.test(util) || /^\[box-shadow:/.test(util)) {
-    if (/^shadow-none(?:\/|$)/.test(util) || isInvisibleTwFocusUtility(tok)) {
+    if (/^shadow-(?:none|transparent)(?:\/|$)/.test(util) || isInvisibleTwFocusUtility(tok)) {
       return { family: "shadow", side: "", isArbitraryProp, killsWidth: true, killsStyle: true, killsColor: true, setsWidth: false, setsStyle: false, setsColor: false };
     }
     if (/^shadow-\[/.test(util) || /^\[box-shadow:/.test(util) || TW_ALT_FOCUS_SHADOW_CORE_RE.test(util)) {
@@ -4937,12 +4966,32 @@ function isTwAltFocusIndicatorCore(core) {
   return isTwColorUtilityCore(c, new Set(["bg"]));
 }
 
+function isInvisibleTwBgCore(core) {
+  const c = String(core || "").replace(/^!+|!+$/g, "");
+  const { bare, alphaMod } = stripTrailingTwAlphaModifier(c);
+  if (/^bg-(?:transparent|inherit|current)$/i.test(bare)) return true;
+  if (/^bg-/i.test(bare) && !TW_NON_COLOR_BG_RE.test(bare) && isZeroTwAlphaModifier(alphaMod)) return true;
+  if (bare.startsWith("bg-[")) {
+    const br = sharedExtractTwArbitraryBracket(bare);
+    if (br) {
+      const inner = br.replace(/_/g, " ").trim().replace(/^[a-z-]+:\s*/i, "");
+      if (/^(?:transparent|inherit|current)$/i.test(inner) || hasZeroAlphaColor(inner)) return true;
+    }
+  }
+  const arbBg = /^\[background(?:-color)?:(.+)\]$/i.exec(bare);
+  if (arbBg) {
+    const inner = arbBg[1].replace(/_/g, " ").trim();
+    if (/^(?:transparent|inherit|none|current)$/i.test(inner) || hasZeroAlphaColor(inner) || isZeroTwAlphaModifier(alphaMod)) return true;
+  }
+  return false;
+}
+
 function collectTwAltFocusIndicators(chunks) {
-  const out = [];
-  for (const chunk of chunks) {
-    const str = String(chunk || "");
+  const cands = [];
+  for (let chunkRank = 0; chunkRank < chunks.length; chunkRank++) {
+    const str = String(chunks[chunkRank] || "");
     if (!str || !/(?:focus|data-)/i.test(str)) continue;
-    for (const { tok } of scanTwTokensWithOffsets(str)) {
+    for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(str)) {
       const parts = splitTwTokenParts(tok);
       if (!parts.valid || parts.variantCount === 0 || isInvisibleTwFocusUtility(tok) || !isTwAltFocusIndicatorCore(parts.core)) continue;
       const info = splitTailwindVariants(tok);
@@ -4953,19 +5002,157 @@ function collectTwAltFocusIndicators(chunks) {
       ) {
         continue;
       }
+      const coreClean = String(parts.core || "").replace(/^!+|!+$/g, "");
+      const family = /^underline$/i.test(coreClean) ? "underline" : TW_ALT_FOCUS_SHADOW_CORE_RE.test(coreClean) ? "shadow" : "bg";
       const baseAlt = {
         focusKind: info.focusKind,
         hasInner: info.hasInner,
         targetPrefixes: info.targetPrefixes || new Set(),
         focusTargetOrder: info.focusTargetOrder,
+        family,
+        chunkRank,
+        tokIdx,
+        isImportant: /(?:^|:)!|!$/.test(tok),
       };
       const stateConds = [...info.condPrefixes].filter((c) => TW_ALT_FOCUS_STATE_COND_RE.test(c));
       if (info.focusKind === "focus" || info.focusKind === "focus-visible" || info.focusKind === "focus-within" || info.focusKind === "has-focus") {
-        out.push({ ...baseAlt, otherConds: [...info.condPrefixes] });
+        const otherConds = [...info.condPrefixes];
+        cands.push({ ...baseAlt, stateCond: null, otherConds, otherCondSet: new Set(otherConds) });
       } else if (info.focusKind === null && stateConds.length === 1 && baseAlt.targetPrefixes.size === 0) {
-        out.push({ ...baseAlt, otherConds: [...info.condPrefixes].filter((c) => c !== stateConds[0]) });
+        const otherConds = [...info.condPrefixes].filter((c) => c !== stateConds[0]);
+        cands.push({ ...baseAlt, stateCond: stateConds[0], otherConds, otherCondSet: new Set(otherConds) });
       }
     }
+  }
+  if (cands.length === 0) return [];
+  const toExport = (c) => ({
+    focusKind: c.focusKind,
+    hasInner: c.hasInner,
+    targetPrefixes: c.targetPrefixes,
+    focusTargetOrder: c.focusTargetOrder,
+    otherConds: c.otherConds,
+  });
+  if (!cands.some((c) => c.family === "bg" || c.family === "shadow")) {
+    return cands.map(toExport);
+  }
+  const evs = [];
+  for (let chunkRank = 0; chunkRank < chunks.length; chunkRank++) {
+    const str = String(chunks[chunkRank] || "");
+    if (!str) continue;
+    for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(str)) {
+      const parts = splitTwTokenParts(tok);
+      if (!parts.valid) continue;
+      let family = null;
+      let isKiller = false;
+      if (isInvisibleTwBgCore(parts.core)) {
+        family = "bg";
+        isKiller = true;
+      } else if (TW_RING_BORDER_CORE_RE.test(parts.core)) {
+        const rb = classifyTwRingOrBorder(tok);
+        if (rb?.family === "shadow") {
+          family = "shadow";
+          isKiller = Boolean(rb.killsWidth || rb.killsStyle || rb.killsColor);
+        }
+      }
+      if (!family && parts.variantCount > 0 && !isInvisibleTwFocusUtility(tok)) {
+        if (isTwAltFocusIndicatorCore(parts.core)) {
+          const coreClean = String(parts.core || "").replace(/^!+|!+$/g, "");
+          if (!/^underline$/i.test(coreClean)) {
+            family = TW_ALT_FOCUS_SHADOW_CORE_RE.test(coreClean) ? "shadow" : "bg";
+          }
+        }
+      }
+      if (!family) continue;
+      const info = splitTailwindVariants(tok);
+      if (info.relScope !== null) continue;
+      const stateConds = [...info.condPrefixes].filter((c) => TW_ALT_FOCUS_STATE_COND_RE.test(c));
+      const stateCond = info.focusKind === null && stateConds.length === 1 ? stateConds[0] : null;
+      const otherCondSet = new Set(stateCond ? [...info.condPrefixes].filter((c) => c !== stateCond) : info.condPrefixes);
+      evs.push({
+        family,
+        isKiller,
+        chunkRank,
+        tokIdx,
+        isImportant: /(?:^|:)!|!$/.test(tok),
+        focusKind: info.focusKind,
+        hasInner: info.hasInner,
+        targetPrefixes: info.targetPrefixes || new Set(),
+        focusTargetOrder: info.focusTargetOrder,
+        stateCond,
+        otherCondSet,
+      });
+    }
+  }
+  const sameSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
+  const condSubset = (sub, sup) => [...sub].every((c) => sup.has(c));
+  const condsConflict = (aConds, bConds) => {
+    if (!aConds || !bConds || aConds.size === 0 || bConds.size === 0) return false;
+    if ((aConds.has("dark") && bConds.has("light")) || (aConds.has("light") && bConds.has("dark"))) return true;
+    const neg = (c) => {
+      const m = /^(__after_target_\d+:)(.+)$/.exec(c);
+      return m ? `${m[1]}not-${m[2]}` : `not-${c}`;
+    };
+    return [...aConds].some((c) => bConds.has(neg(c))) || [...bConds].some((c) => aConds.has(neg(c)));
+  };
+  const rankOf = (ev) =>
+    ev.focusKind === "focus-visible"
+      ? 2
+      : ev.focusKind === "focus" || ev.focusKind === "focus-within" || ev.focusKind === "has-focus" || ev.stateCond
+      ? 1
+      : 0;
+  const beats = (a, b) => {
+    if (a.isImportant !== b.isImportant) return a.isImportant;
+    const ra = rankOf(a);
+    const rb = rankOf(b);
+    if (ra !== rb) return ra > rb;
+    if (condSubset(a.otherCondSet, b.otherCondSet) && b.otherCondSet.size > a.otherCondSet.size) return false;
+    if (condSubset(b.otherCondSet, a.otherCondSet) && a.otherCondSet.size > b.otherCondSet.size) return true;
+    return a.chunkRank !== b.chunkRank ? a.chunkRank > b.chunkRank : a.tokIdx > b.tokIdx;
+  };
+  const matchesTargetAndFocus = (ev, cand) => {
+    if (!sameSet(ev.targetPrefixes, cand.targetPrefixes)) return false;
+    if (ev.focusTargetOrder && cand.focusTargetOrder && ev.focusTargetOrder !== cand.focusTargetOrder) return false;
+    if (cand.focusKind !== null) {
+      if (cand.focusKind === "has-focus" && ev.focusKind === "has-focus") {
+        return ev.hasInner === cand.hasInner || hasInnerCoversHasInner(ev.hasInner, cand.hasInner);
+      }
+      return (
+        ev.focusKind === cand.focusKind ||
+        (cand.focusKind === "focus" && ev.focusKind === "focus-visible") ||
+        (cand.focusKind === "focus-visible" && ev.focusKind === "focus") ||
+        (ev.focusKind === null && !ev.stateCond)
+      );
+    }
+    return ev.focusKind === null && (ev.stateCond === cand.stateCond || !ev.stateCond);
+  };
+  const extraKillCondsFor = (cand) => {
+    if (cand.family !== "bg" && cand.family !== "shadow") return [];
+    const killers = evs.filter((ev) => ev.isKiller && ev.family === cand.family && matchesTargetAndFocus(ev, cand));
+    const extra = [];
+    for (const kEv of killers) {
+      if (condsConflict(kEv.otherCondSet, cand.otherCondSet)) continue;
+      if (!beats(kEv, cand)) continue;
+      const isDirect = condSubset(kEv.otherCondSet, cand.otherCondSet);
+      const reqConds = isDirect ? cand.otherCondSet : new Set([...cand.otherCondSet, ...kEv.otherCondSet]);
+      const restoredSameFamily = evs.some(
+        (se) =>
+          !se.isKiller &&
+          se.family === cand.family &&
+          matchesTargetAndFocus(se, cand) &&
+          condSubset(se.otherCondSet, reqConds) &&
+          beats(se, kEv)
+      );
+      if (restoredSameFamily) continue;
+      if (isDirect) return null;
+      extra.push(reqConds);
+    }
+    return extra;
+  };
+  const out = [];
+  for (const c of cands) {
+    const extraKillConds = extraKillCondsFor(c);
+    if (extraKillConds === null) continue;
+    out.push({ ...toExport(c), extraKillConds });
   }
   return out;
 }
@@ -5348,7 +5535,7 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     for (const c of rep.condPrefixes) {
       if (!rem.condPrefixes.has(c)) return false;
     }
-    if (!wrapperMatch && rep.rbInfo && depth < 3) {
+    if (rep.rbInfo && depth < 3) {
       const extraCondsList = findConditionalKillers(rep, rem);
       for (const combinedConds of extraCondsList) {
         const subRem = { ...rem, condPrefixes: combinedConds };
@@ -5362,8 +5549,20 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
   const activeRemovals = removals.filter((rem) => !rem.isSafeNotFocusVisible);
   let uncovered = activeRemovals.filter((rem) => !replacements.some((rep) => coversRemoval(rep, rem)));
   if (uncovered.length > 0) {
-    const altIndicators = collectTwAltFocusIndicators([s, prevSameRuleClasses, extraReplacementClasses]);
-    if (altIndicators.length > 0) uncovered = uncovered.filter((rem) => !altIndicators.some((alt) => twAltFocusIndicatorCovers(alt, rem)));
+    const altIndicators = collectTwAltFocusIndicators([prevSameRuleClasses, s, extraReplacementClasses]);
+    const altCoversWithFallbacks = (alt, rem, altDepth = 0) => {
+      if (!twAltFocusIndicatorCovers(alt, rem)) return false;
+      if (!alt.extraKillConds || alt.extraKillConds.length === 0) return true;
+      if (altDepth >= 3) return false;
+      return alt.extraKillConds.every((combinedConds) => {
+        const subRem = { ...rem, condPrefixes: combinedConds };
+        return (
+          replacements.some((rep) => coversRemoval(rep, subRem, altDepth + 1)) ||
+          altIndicators.some((otherAlt) => otherAlt !== alt && altCoversWithFallbacks(otherAlt, subRem, altDepth + 1))
+        );
+      });
+    };
+    if (altIndicators.length > 0) uncovered = uncovered.filter((rem) => !altIndicators.some((alt) => altCoversWithFallbacks(alt, rem)));
   }
   if (uncovered.length > 0 && Array.isArray(options?.siblingAltGroups) && options.siblingAltGroups.length > 0) {
     uncovered = uncovered.filter(
@@ -8037,6 +8236,10 @@ export function extractClassAttributes(src, options = {}) {
             k++;
             continue;
           }
+          if (sk === "\\" && k + 1 < endQ) {
+            k += quotedEscLen(attrScan.s, k, endQ);
+            continue;
+          }
           if (sk === '"' || sk === "'") {
             if (attrBr > 0 || attrPar > 0) cssStrQ = sk;
             k++;
@@ -8664,40 +8867,88 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "j", is
   if (cssQ && qStart !== -1) maskDecSpan(qStart, dec.length, qFill);
 
   const decStr = dec.map((d) => d.ch).join("");
+  const decEscNext = (pos) =>
+    pos + 2 < dec.length && dec[pos + 1].ch === "\r" && dec[pos + 2].ch === "\n" ? pos + 3 : pos + 2;
   const contentRe = /(?<![a-zA-Z0-9_-])!?content-\[/g;
   let searchPos = 0;
+  let eofUnclosedFrom = Infinity;
+  let eofCloseMap = null;
   let cm;
   while ((cm = contentRe.exec(decStr)) !== null) {
     if (cm.index < searchPos) continue;
     const openB = cm.index + cm[0].length - 1;
-    let brDepth = 1;
-    let cq = null;
-    let dj = openB + 1;
-    while (dj < dec.length && brDepth > 0) {
-      const dch = dec[dj].ch;
-      if (cq) {
-        if (dch === "\\" && dj + 1 < dec.length) {
-          dj += dj + 2 < dec.length && dec[dj + 1].ch === "\r" && dec[dj + 2].ch === "\n" ? 3 : 2;
+    let dj;
+    let closed = false;
+    if (eofCloseMap && openB >= eofUnclosedFrom) {
+      const cachedEnd = eofCloseMap.get(openB);
+      if (cachedEnd !== undefined) {
+        dj = cachedEnd;
+        closed = true;
+      }
+    } else {
+      let brDepth = 1;
+      let cq = null;
+      dj = openB + 1;
+      while (dj < dec.length && brDepth > 0) {
+        const dch = dec[dj].ch;
+        if (cq) {
+          if (dch === "\\" && dj + 1 < dec.length) {
+            dj = decEscNext(dj);
+            continue;
+          }
+          if (dch === cq || dch === "\n") cq = null;
+          dj++;
           continue;
         }
-        if (dch === cq || dch === "\n") cq = null;
+        if (dch === "\\" && dj + 1 < dec.length) {
+          dj = decEscNext(dj);
+          continue;
+        }
+        if (dch === '"' || dch === "'") {
+          cq = dch;
+          dj++;
+          continue;
+        }
+        if (dch === "[") brDepth++;
+        else if (dch === "]") brDepth--;
         dj++;
-        continue;
       }
-      if (dch === "\\" && dj + 1 < dec.length) {
-        dj += dj + 2 < dec.length && dec[dj + 1].ch === "\r" && dec[dj + 2].ch === "\n" ? 3 : 2;
-        continue;
+      if (brDepth === 0) {
+        closed = true;
+      } else {
+        const map = new Map();
+        const stack = [openB];
+        let q = null;
+        let k = openB + 1;
+        while (k < dec.length) {
+          const kch = dec[k].ch;
+          if (q) {
+            if (kch === "\\" && k + 1 < dec.length) {
+              k = decEscNext(k);
+              continue;
+            }
+            if (kch === q || kch === "\n") q = null;
+            k++;
+            continue;
+          }
+          if (kch === "\\" && k + 1 < dec.length) {
+            k = decEscNext(k);
+            continue;
+          }
+          if (kch === '"' || kch === "'") {
+            q = kch;
+            k++;
+            continue;
+          }
+          if (kch === "[") stack.push(k);
+          else if (kch === "]" && stack.length > 0) map.set(stack.pop(), k + 1);
+          k++;
+        }
+        eofUnclosedFrom = openB;
+        eofCloseMap = map;
       }
-      if (dch === '"' || dch === "'") {
-        cq = dch;
-        dj++;
-        continue;
-      }
-      if (dch === "[") brDepth++;
-      else if (dch === "]") brDepth--;
-      dj++;
     }
-    if (brDepth === 0) {
+    if (closed) {
       maskDecSpan(cm.index, dj, " ");
       searchPos = dj;
       contentRe.lastIndex = dj;
@@ -13367,10 +13618,14 @@ export function splitTwColonSegmentsRaw(tokStr) {
     const ch = s[i];
     if (q) {
       if (ch === "\\" && i + 1 < s.length) {
-        i++;
+        i += quotedEscLen(s, i, s.length) - 1;
         continue;
       }
       if (ch === q) q = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += quotedEscLen(s, i, s.length) - 1;
       continue;
     }
     if (ch === '"' || ch === "'") q = ch;
@@ -15183,7 +15438,12 @@ function createRtlMirrorIndex(blocks) {
   for (const b of blocks || []) {
     if (!b || b.inKeyframes) continue;
     const branches = splitTopLevelCommas(String(b.resolvedSelector || b.selector || ""));
-    const props = new Set([...String(b.body || "").matchAll(/(?<![\w$@-])((?:margin|padding|border)-(?:left|right)(?:-(?:width|style|color))?|left|right|text-align)\s*:/gi)].map((m) => m[1].toLowerCase()));
+    const declText = topLevelCssDeclText(String(b.body || ""));
+    const props = new Set([...declText.matchAll(/(?<![\w$@-])((?:margin|padding|border)-(?:left|right)(?:-(?:width|style|color))?|left|right|text-align)\s*:/gi)].map((m) => m[1].toLowerCase()));
+    for (const tm of declText.matchAll(/(?<![\w$@-])text-align\s*:\s*(left|right|start|end)\b/gi)) {
+      const v = tm[1].toLowerCase();
+      props.add(v === "right" || v === "start" ? "text-align:right" : "text-align:left");
+    }
     if (props.size === 0) continue;
     for (const br of branches) {
       const rtl = isRtlBranch(br);
@@ -15240,6 +15500,13 @@ function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, fil
     }
     for (const m of masked.matchAll(/(?<![a-zA-Z0-9_$@-])text-align\s*:\s*(left|right)\b/gi)) {
       const side = m[1].toLowerCase();
+      if (
+        branches.length > 0 &&
+        cssCtx?.rtlIndex &&
+        branches.every((br) => cssCtx.rtlIndex().get(normalizeCssSelectorCase(br.trim()))?.has(`text-align:${side === "left" ? "right" : "left"}`))
+      ) {
+        continue;
+      }
       const absOff = baseOff + m.index;
       if (seenOffsets.has(absOff)) continue;
       seenOffsets.add(absOff);
@@ -22661,7 +22928,11 @@ function createCssTemplateScanner(styleScan) {
                 });
               }
             } else if (isWidthProp && !static100vw) {
-              if (cssValueHas100vw(composedVal)) {
+              if (
+                cssValueHas100vw(composedVal) &&
+                !cssMaxWidth100vwIsGutterCap(propName, composedVal) &&
+                !(effSel && cssBlockIsViewportLayer(containingBlk.body || "", effSel))
+              ) {
                 findings.push({
                   file: filePath,
                   line: offsetToLine(cleanComments, item.offset),
@@ -26528,6 +26799,7 @@ async function runSelfTest() {
     scanTwTokensWithOffsets,
     scanUiContent,
     splitTailwindVariants,
+    splitTwColonSegmentsRaw,
     splitTwTokenParts,
   });
 }

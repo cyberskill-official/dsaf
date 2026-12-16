@@ -3369,14 +3369,18 @@ function expandSelectorPseudoBranches(selStr, maxBranches = 1024, maxDepth = 32)
   return [s];
 }
 
-function selectorMatchesAllBranches(hdr, pred) {
+function selectorMatchesAllBranches(hdr, pred, onLimitFallback = null) {
   const raw = String(hdr || "").trim();
   if (!raw) return false;
   const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
   if (rawBranches.length === 0) return false;
   for (const rb of rawBranches) {
     const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
-    if (!expanded || expanded.length === 0) return false;
+    if (expanded === null) {
+      if (!(onLimitFallback && onLimitFallback(rb))) return false;
+      continue;
+    }
+    if (expanded.length === 0) return false;
     if (!expanded.every(pred)) return false;
   }
   return true;
@@ -3389,7 +3393,7 @@ function isDarkSingleBranch(branch) {
 }
 
 function isDarkSelectorHeader(hdr) {
-  return selectorMatchesAllBranches(hdr, isDarkSingleBranch);
+  return selectorMatchesAllBranches(hdr, isDarkSingleBranch, isDarkSingleBranch);
 }
 
 function isNonDefaultSingleBranch(branch) {
@@ -3405,7 +3409,11 @@ function isNonDefaultSingleBranch(branch) {
 }
 
 function isNonDefaultThemeSelectorHeader(hdr) {
-  return selectorMatchesAllBranches(hdr, isNonDefaultSingleBranch);
+  return selectorMatchesAllBranches(
+    hdr,
+    isNonDefaultSingleBranch,
+    (b) => isNonDefaultSingleBranch(b) || isDarkSingleBranch(b)
+  );
 }
 
 function isExplicitLightSingleBranch(branch) {
@@ -3430,9 +3438,11 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`
     : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`;
   const baseRe = new RegExp(`^(?:${rootBases})`, "i");
-  const isSingleRootBranch = (branch) => {
+  const isSingleRootBranch = (branch, depth = 0) => {
+    if (depth > 32) return false;
     const t = branch.trim();
-    if (!t || isNonDefaultThemeSelectorHeader(t)) return false;
+    if (!t) return false;
+    if (depth === 0 && isNonDefaultThemeSelectorHeader(t)) return false;
     let p = 0;
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
@@ -3440,7 +3450,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       const end = findBalancedSelectorParenEnd(t, open);
       if (end === -1) return false;
       const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0 || !inner.every(isSingleRootBranch)) return false;
+      if (inner.length === 0 || !inner.every((b) => isSingleRootBranch(b, depth + 1))) return false;
       p = end;
     } else {
       const baseM = baseRe.exec(t);
@@ -3478,7 +3488,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
           if (NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner))) {
             return false;
           }
-        } else if (containsNegatedLightPseudo(inner)) {
+        } else if (containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner)) {
           return false;
         }
         p = end;
@@ -3489,7 +3499,11 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
     return true;
   };
   const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean);
-  return branches.length > 0 && branches.some(isSingleRootBranch) && branches.every((b) => isSingleRootBranch(b) || isNonDefaultThemeSelectorHeader(b));
+  return (
+    branches.length > 0 &&
+    branches.some((b) => isSingleRootBranch(b, 0)) &&
+    branches.every((b) => isSingleRootBranch(b, 0) || isNonDefaultThemeSelectorHeader(b))
+  );
 }
 
 function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
@@ -3501,9 +3515,12 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${darkBaseTokens})`
     : `:root|:host|html|body|(?:${darkBaseTokens})`;
   const baseRe = new RegExp(`^(?:${rootDarkBases})`, "i");
-  const isSingleDarkRoot = (branch) => {
+  const isSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false) => {
+    if (depth > 32) return false;
     const t = branch.trim();
-    if (!t || !isDarkSelectorHeader(t)) return false;
+    if (!t) return false;
+    const isDarkVerified = outerDarkVerified || (depth === 0 && isDarkSelectorHeader(t));
+    if (!outerDarkVerified && depth === 0 && !isDarkVerified) return false;
     let p = 0;
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
@@ -3511,7 +3528,8 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       const end = findBalancedSelectorParenEnd(t, open);
       if (end === -1) return false;
       const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0 || !inner.every(isSingleDarkRoot)) return false;
+      const allowRootBaseInner = outerDarkVerified || (end < t.length && isDarkVerified);
+      if (inner.length === 0 || !inner.every((b) => isSingleDarkRoot(b, depth + 1, allowRootBaseInner))) return false;
       p = end;
     } else if (!(containsNegatedLightPseudo(t) && /^:(?:not|where|is)\(/i.test(t))) {
       const bm = baseRe.exec(t);
@@ -3551,7 +3569,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
     return true;
   };
   const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean);
-  return branches.length > 0 && branches.every(isSingleDarkRoot);
+  return branches.length > 0 && branches.every((b) => isSingleDarkRoot(b, 0));
 }
 
 function extractSplitCssText(cssText) {

@@ -22,13 +22,26 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 
 const ciFs = () => process.platform === "darwin" || process.platform === "win32";
 
-/** Canonicalize path with native realpath fallback. */
+/** Canonicalize path with native realpath fallback across deepest existing ancestor. */
 export function canonPathSimple(p) {
   const abs = resolve(String(p || "."));
+  const real = realpathSync.native || realpathSync;
   try {
-    return (realpathSync.native || realpathSync)(abs);
+    return real(abs);
   } catch {
-    return abs;
+    let cur = abs;
+    const tail = [];
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(real(cur), ...tail);
+      } catch {
+        // Keep walking up until the deepest existing ancestor resolves.
+      }
+    }
   }
 }
 
@@ -48,8 +61,12 @@ export function isWithinDirCaseSafe(rootReal, candReal, { allowEqual = true } = 
  */
 export function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
+  const linkTarget =
+    process.platform === "win32" && linkType === "junction" && typeof target === "string"
+      ? resolve(dirname(linkPath), target)
+      : target;
   try {
-    symlinkSync(target, linkPath, linkType);
+    symlinkSync(linkTarget, linkPath, linkType);
     return true;
   } catch (err) {
     if (

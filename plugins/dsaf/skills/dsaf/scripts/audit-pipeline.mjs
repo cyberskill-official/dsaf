@@ -56,7 +56,11 @@ function readBoundedUtf8(absPath, maxBytes, label) {
   if (st.size > maxBytes) {
     throw new Error(`${label} exceeds ${(maxBytes / 1_000_000).toFixed(0)} MB safety limit (${st.size} bytes): ${absPath}`);
   }
-  return readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
+  const text = decodeSourceBytes(readFileSync(absPath));
+  if (text === null) {
+    throw new Error(`${label} contains binary or undecodable bytes: ${absPath}`);
+  }
+  return text.replace(/^\uFEFF/, "");
 }
 
 export function resolveScopedDir(target, rawScope) {
@@ -1031,7 +1035,11 @@ export function runAuditPipeline(optsArg = {}) {
     }
     let figmaParsed;
     try {
-      figmaParsed = JSON.parse(readFileSync(absFigma, "utf8").replace(/^\uFEFF/, ""));
+      const figmaText = decodeSourceBytes(readFileSync(absFigma));
+      if (figmaText === null) {
+        throw new Error("contains binary or undecodable bytes");
+      }
+      figmaParsed = JSON.parse(figmaText.replace(/^\uFEFF/, ""));
     } catch (err) {
       throw new Error(`Invalid Figma variables JSON in ${absFigma}: ${err instanceof Error ? err.message : String(err)}`);
     }

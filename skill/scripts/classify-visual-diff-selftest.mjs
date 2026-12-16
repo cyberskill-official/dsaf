@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   CLASSIFY_MODULE_URL,
@@ -427,13 +428,17 @@ export function runSelfTest({
     assert.match(cliBaseMdRes.stdout, /DSAF Visual-Impact Diff Classification/);
     assert.match(cliBaseMdRes.stdout, /interaction-affecting/);
 
+    // R8-16: Gate symlink test on trySymlink for win32 EPERM safety
     const symOut = join(repoDir, "sym-out.json");
-    symlinkSync(join(scratch, "outside.json"), symOut);
-    assert.equal(
-      spawnSync(process.execPath, [selfScript, "--diff", diffPath, "--target", repoDir, "--out", symOut], { encoding: "utf8" }).status,
-      2,
-      "CLI must reject symlinked --out"
-    );
+    const symOutside = join(scratch, "outside.json");
+    writeFileSync(symOutside, "{}", "utf8");
+    if (trySymlink(symOutside, symOut, "file")) {
+      assert.equal(
+        spawnSync(process.execPath, [selfScript, "--diff", diffPath, "--target", repoDir, "--out", symOut], { encoding: "utf8" }).status,
+        2,
+        "CLI must reject symlinked --out"
+      );
+    }
 
     // R-09: Multi-line JSX opening tag with `<button` alone on its line
     const r09Diff = [
@@ -1879,6 +1884,225 @@ export function runSelfTest({
         classifyVisualDiff(mkDiff("src/A.vue", ' <style>\n+  a { content: "</style>"; color: red; }\n </style>')).bucket,
         "appearance-only",
         'R7-16 control: appearance-only CSS with content: "</style>" stays appearance-only'
+      );
+    }
+
+    // R8-01..R8-10, R8-17: Round 8 regressions, controls & linear O(N) perf bounds (<5000ms)
+    {
+      const mkDiff = (file, lines) => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines}`;
+
+      // R8-01: O(N) createTsReturnSigChecker rawSolver fallback & pre-indexed </Tag> map
+      let tags20k = "+";
+      for (let i = 0; i < 20_000; i++) tags20k += `<T${i}>(x): `;
+      tags20k += "</Z>";
+      for (const [label, file, payload] of [
+        ["6k vue unquoted <A>(x): (", "src/A.vue", `+  " ${"<A>(x): (".repeat(6000)}"`],
+        ["6k tsx multiline attr tail <A>(x): (", "src/A.tsx", `+<div title="\n+hello">${"<A>(x): (".repeat(6000)}`],
+        ["20k distinct <Ti>(x): + </Z>", "src/A.tsx", tags20k],
+      ]) {
+        const t0 = performance.now();
+        classifyVisualDiff(mkDiff(file, payload));
+        assert.ok(performance.now() - t0 < 5000, `R8-01 (${label}) must finish in <5000ms`);
+      }
+
+      // R8-02: extractTailwindClassTokens object-key advance & O(N) bound
+      const r802Unfixed = classifyVisualDiff(mkDiff("src/A.tsx", "+<div className={{ unfixed: ok }} />"));
+      assert.deepEqual(
+        r802Unfixed.interactionAffectingReasons,
+        [],
+        "R8-02: object key 'unfixed' must not emit suffix utility 'fixed'"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+<div className={{ unfixed: ok, fixed: ready }} />")).interactionAffectingReasons.length,
+        1,
+        "R8-02 control: real key 'fixed' alongside 'unfixed' still triggers once"
+      );
+      const tR802 = performance.now();
+      classifyVisualDiff(mkDiff("src/A.tsx", `+<div className={{ ${"a".repeat(20_000)}: 1 }} />`));
+      assert.ok(performance.now() - tR802 < 5000, "R8-02: 20k object key in className must finish in <5000ms");
+
+      // R8-03: continuingOpenStyleObj preserves trailing props at depth >= 2
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.css.ts",
+            ' export const s = style({\n   selectors: {\n     "&:hover": { color: "red" }\n+  }, pointerEvents: "none"\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R8-03: Vanilla Extract depth-2 closing line keeps trailing pointerEvents"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/A.tsx",
+            ' <Box sx={{\n   selectors: {\n     "&:hover": { color: "red" }\n+  }, pointerEvents: "none"\n }} />'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R8-03: JSX sx={{ depth-2 closing line keeps trailing pointerEvents"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.css.ts",
+            ' export const s = style({\n   selectors: {\n     "&:hover": { color: "red" }\n+  }, color: "blue" }); const cfg = { position: "top" };'
+          )
+        ).bucket,
+        "appearance-only",
+        "R8-03 control: trailing code after outer closing }); remains excluded"
+      );
+
+      // R8-04: Object key `type: "button"` does not disable StyleX tracking; export interface stays excluded
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' const s = stylex.create({\n   btn: {\n     type: "button",\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   },\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R8-04: object property type: 'button' must not disable StyleX conditional tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Alias = string\n const s = stylex.create({\n   btn: {\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   },\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R8-04: ASI type alias without semicolon must clear pendingTsType before stylex.create"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' export interface Props {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n }'
+          )
+        ).bucket,
+        "logic-only",
+        "R8-04 control: export interface block remains excluded from StyleX tracking"
+      );
+
+      // R8-05: Multi-line JSX style={\n  {...}\n} and Vue :style="\n  {...}\n"
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' <div style={\n   {\n+    pointerEvents: "none"\n   }\n } />')).bucket,
+        "interaction-affecting",
+        "R8-05: multi-line JSX style={\\n  { ... }\\n} extracts pointerEvents"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", " <div :style=\"\n   {\n+    pointerEvents: 'none'\n   }\n \" />")).bucket,
+        "interaction-affecting",
+        "R8-05: multi-line Vue :style=\"\\n  { ... }\\n\" extracts pointerEvents"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' <div style={\n   [\n     {\n+      color: "red"\n     }\n   ]\n } />')).bucket,
+        "appearance-only",
+        "R8-05 control: multi-line JSX style array with appearance prop stays appearance-only"
+      );
+
+      // R8-06: "return" string inside nested style object does not drop trailing props
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.css.ts", '+export const s = style({ "&:hover": { content: "return home", pointerEvents: "none" } });')
+        ).bucket,
+        "interaction-affecting",
+        'R8-06: content: "return home" must not drop pointerEvents: "none"'
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.css.ts", '+export const s = style({ "&:hover": { content: "return home" } }); const cfg = { pointerEvents: "none" };')
+        ).bucket,
+        "appearance-only",
+        'R8-06 control: trailing non-style code after content: "return home" stays excluded'
+      );
+
+      // R8-07: stripLineComments contraction guard strips {/* ... */} after apostrophes
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.tsx", "+const B = () => <div>It's {/* <button disabled /> */}</div>;")).bucket,
+        "appearance-only",
+        "R8-07: contraction apostrophe before {/* <button disabled /> */} strips JSX comment"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.tsx", "+const B = () => <div>It's {/* safe */} <button disabled /></div>;")).bucket,
+        "interaction-affecting",
+        "R8-07 control: real <button disabled /> after stripped JSX comment still detected"
+      );
+
+      // R8-08: Same-line <style> url(https://...) and closing </script> scriptRanges masking
+      const r808Style = classifyVisualDiff(
+        mkDiff("src/A.vue", "+<style>.a { background: url(https://x.co/a); }</style><button disabled />")
+      );
+      assert.equal(r808Style.bucket, "interaction-affecting", "R8-08: same-line <style> url(https://...) must not strip </style><button disabled />");
+      assert.ok(r808Style.evidence.appearanceProperties.includes("background"));
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", ' <script>\n+const err = "Invalid <button disabled> state"; </script>')).bucket,
+        "appearance-only",
+        "R8-08: string literal on </script> closing line must not leak <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", ' <script>\n+const err = "Invalid <button disabled> state"; </script><button disabled />')).bucket,
+        "interaction-affecting",
+        "R8-08 control: real <button disabled /> after </script> still detected"
+      );
+
+      // R8-09: TS keyword/chained casts, </T> in strings, and .ts/.tsx/.js style=/class= strings
+      for (const [label, file, line] of [
+        ["ts typeof cast", "src/a.ts", "+const x = <typeof foo>bar;"],
+        ["ts keyof cast", "src/a.ts", "+const x = <keyof typeof foo>bar;"],
+        ["ts readonly cast", "src/a.ts", "+const x = <readonly string[]>bar;"],
+        ["ts chained cast", "src/a.ts", "+const el = <HTMLElement><unknown>node;"],
+        ["ts chained generic cast", "src/a.ts", "+const el = <Record<string, unknown>><unknown>node;"],
+        ["tsx </T> in string", "src/a.tsx", '+const fn = <T>(x: T): string => "</T>";'],
+        ["tsx </T> in template", "src/a.tsx", "+const fn = <T>(x: T): string => `</T>`;"],
+        ["ts style= string", "src/a.ts", '+const err = \'Invalid style="pointer-events: none"\';'],
+        ["ts class= string", "src/a.ts", '+const err = \'Invalid class="fixed"\';'],
+        ["ts var className", "src/a.ts", '+let className = "fixed";'],
+        ["tsx style= string", "src/a.tsx", '+const err = \'Invalid style="pointer-events: none"\';'],
+        ["tsx class= string", "src/a.tsx", '+const err = \'Invalid class="fixed"\';'],
+        ["js class= string", "src/a.js", '+const err = \'Invalid class="fixed"\';'],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff(file, line)).bucket, "logic-only", `R8-09 (${label})`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.tsx", "+const fn = <T>(x: T): JSX.Element => <T>{x}</T>;")).bucket,
+        "appearance-only",
+        "R8-09 control: real <T>{x}</T> remains appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", '+const cls = cn("fixed");')).bucket,
+        "interaction-affecting",
+        "R8-09 control: real cn('fixed') in .ts remains interaction-affecting"
+      );
+
+      // R8-10: React fragment close </> and open <>
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+export const F = () => <>hi</>;")).bucket,
+        "appearance-only",
+        "R8-10: inline React fragment <>hi</> classifies as appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+export const F = () => (\n+  <>\n+    hi\n+  </>\n+);")).bucket,
+        "appearance-only",
+        "R8-10: multi-line React fragment <> and </> classify as appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", '+const s = "<>hi</>";')).bucket,
+        "logic-only",
+        "R8-10 control: <>hi</> inside .ts string remains logic-only"
+      );
+
+      // R8-17: Unquoted --no-prefix paths with spaces when ---/+++ absent
+      assert.deepEqual(
+        extractChangedFiles("diff --git src/a b.css src/a b.css\nnew file mode 100644"),
+        ["src/a b.css"],
+        "R8-17: unquoted --no-prefix path with spaces parses cleanly without ---/+++"
+      );
+      assert.deepEqual(
+        extractChangedFiles("diff --git a/my file.css a/my file.css\nnew file mode 100644"),
+        ["a/my file.css"],
+        "R8-17 control: --no-prefix path starting with a/ preserves full path"
       );
     }
 

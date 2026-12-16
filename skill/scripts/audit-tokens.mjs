@@ -2520,29 +2520,33 @@ function parseOuterCssCall(str) {
   const m = /^([a-z-]+)\s*\(/i.exec(s);
   if (!m) return null;
   const openIdx = s.indexOf("(");
-  let depth = 0;
-  for (let i = openIdx; i < s.length; i++) {
-    if (s[i] === "(") depth++;
-    else if (s[i] === ")") {
-      depth--;
-      if (depth === 0) {
-        if (i !== s.length - 1) return null;
-        return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, i).trim() };
-      }
-    }
-  }
-  return null;
+  const closeIdx = findBalancedCssParenEnd(s, openIdx);
+  if (closeIdx !== s.length - 1) return null;
+  return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, closeIdx).trim() };
 }
 
 export function splitCssTopLevel(str, sep = ",") {
   const s = String(str || "");
   const parts = [];
   let depth = 0;
+  let quote = null;
   let start = 0;
   for (let i = 0; i < s.length; i++) {
-    if (s[i] === "(") depth++;
-    else if (s[i] === ")") depth = Math.max(0, depth - 1);
-    else if (depth === 0 && s[i] === sep) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === sep) {
       parts.push(s.slice(start, i).trim());
       start = i + 1;
     }
@@ -9296,38 +9300,75 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   const fileSet = new Set(files);
   const defined = new Set();
   const uses = new Map(); // class -> [{ file, line, shown, sure }]
+  const twContractStyleFileRe = /\.(?:css|scss|sass|less|pcss|postcss|styl)$/i;
   for (const cf of files) {
     const raw = readText(cf, 5_000_000);
     if (typeof raw !== "string") continue;
     const lower = cf.toLowerCase();
+    const isStyleSheet = twContractStyleFileRe.test(lower);
+    const isMarkupSfc = !isStyleSheet && /\.(?:html?|vue|svelte|astro|mdx)$/i.test(lower);
+    const hasCssRegion = isStyleSheet || (isMarkupSfc && /<style\b/i.test(raw));
+    const hasCssSignal = hasCssRegion && (/@(?:plugin|config|utility)\b|@import\b/i.test(raw) || quickRe.test(raw));
+    const hasUseSignal = quickRe.test(raw);
+    if (!hasCssSignal && !hasUseSignal) continue;
+    const markupOpts = isStyleSheet
+      ? null
+      : {
+          filePath: cf,
+          isMarkupSfc,
+          braceExprs: !/\.(?:html?|vue)$/.test(lower),
+          mustacheExprs: lower.endsWith(".vue"),
+          isAstro: /\.(?:astro|mdx)$/.test(lower),
+        };
     let commentStripped = null;
     const getCommentStripped = () => {
       if (commentStripped !== null) return commentStripped;
       const scanSrc = lower.endsWith(".mdx") ? projectMdxAsAstro(raw) : raw;
       commentStripped = stripCommentsPreservingLines(
         scanSrc,
-        STYLE_SHEET_FILE_RE.test(lower)
-          ? { filePath: cf, allowJsx: false, isCssOnly: true }
-          : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: /\.(?:astro|mdx)$/.test(lower) }
+        isStyleSheet ? { filePath: cf, allowJsx: false, isCssOnly: true } : markupOpts
       );
       return commentStripped;
     };
-    if (/@(?:plugin|config)\b/.test(raw) && /@(?:plugin|config)\b/.test(getCommentStripped())) return [];
-    if (raw.includes("@import")) {
-      for (const m of getCommentStripped().matchAll(/@import\s+(?:url\(\s*)?["']([^"']+)["']/g)) {
-        const spec = m[1];
-        if (/^(?:tailwindcss(?:\/|$)|tw-animate-css$|@fontsource|(?:https?:)?\/\/)/.test(spec)) continue;
-        if (!fileSet.has(resolve(dirname(cf), spec)) && !fileSet.has(resolve(dirname(cf), `${spec}.css`))) return [];
+    if (hasCssSignal) {
+      const stripped = getCommentStripped();
+      const styleRegions = isStyleSheet
+        ? [stripped]
+        : extractRealStyleBlocks(stripped, null, markupOpts)
+            .filter((blk) => !blk.isJsxStyle && !blk.isDangerousHtml)
+            .map((blk) => {
+              const inner = cleanStyleBlockTextPreservingLines(blk.text, false);
+              return blk.isScss
+                ? stripCommentsPreservingLines(inner, { filePath: "style.scss", allowJsx: false, isCssOnly: true })
+                : stripRawCssCommentsPreservingLines(inner);
+            });
+      for (const seg of styleRegions) {
+        const maskedStyle = maskCssQuotedStringsPreservingLines(seg);
+        const maskedNoUrl = maskCssUrlsPreservingLines(maskedStyle);
+        if (/@(?:plugin|config)\b/.test(maskedNoUrl)) return [];
+        if (maskedStyle.includes("@import") || /@import\b/i.test(maskedStyle)) {
+          for (const m of maskedStyle.matchAll(/(?<![a-zA-Z0-9_-])@import\b/gi)) {
+            const imp = /^@import\s+(?:url\(\s*(?:(["'])([^"'\r\n]+)\1|([^)\s"'\r\n]+))\s*\)|(["'])([^"'\r\n]+)\4)/i.exec(
+              seg.slice(m.index)
+            );
+            if (!imp) continue;
+            const spec = imp[2] ?? imp[3] ?? imp[5];
+            if (!spec || /^(?:tailwindcss(?:\/|$)|tw-animate-css$|@fontsource|(?:https?:)?\/\/)/.test(spec)) continue;
+            if (!fileSet.has(resolve(dirname(cf), spec)) && !fileSet.has(resolve(dirname(cf), `${spec}.css`))) return [];
+          }
+        }
+        if (maskedNoUrl.includes("@utility")) {
+          for (const m of maskedNoUrl.matchAll(/@utility\s+([a-zA-Z0-9_-]+)(-\*)?/g)) {
+            for (const cls of cands.keys()) if (cls === m[1] || (m[2] && cls.startsWith(`${m[1]}-`))) defined.add(cls);
+          }
+        }
+        if (quickRe.test(maskedNoUrl)) {
+          for (const m of maskedNoUrl.matchAll(defRe)) defined.add(m[1]);
+        }
       }
     }
-    if (raw.includes("@utility")) {
-      for (const m of getCommentStripped().matchAll(/@utility\s+([a-zA-Z0-9_-]+)(-\*)?/g)) {
-        for (const cls of cands.keys()) if (cls === m[1] || (m[2] && cls.startsWith(`${m[1]}-`))) defined.add(cls);
-      }
-    }
-    if (!quickRe.test(raw)) continue;
+    if (!hasUseSignal) continue;
     const text = getCommentStripped();
-    for (const m of text.matchAll(defRe)) defined.add(m[1]);
     const fileHasApply = text.includes("@apply");
     let applyScanPos = 0;
     let inApplyStmt = false;
@@ -11392,24 +11433,6 @@ export function scanTarget(targetPath, options = {}) {
             })
           );
 
-      const hexSpansInFile = [];
-      for (const m of colorScanSurface.matchAll(CSS_DECL_HEX_COLOR_RE)) {
-        hexSpansInFile.push([m.index, m.index + m[0].length]);
-        if (hardcodedColorExemption(commentFreeRaw, m.index, m.index + m[0].length, { filePath: cf })) continue;
-        fileColorDrift++;
-        const norm = normalizeHexKey(m[0]);
-        if (norm) hardcodedHexSet.add(norm);
-        const finding = {
-          file: rel,
-          line: offsetToLine(colorScanSurface, m.index),
-          ruleId: "dsaf/hardcoded-color",
-          tier: "reflex",
-          severity: "warning",
-          message: `Hardcoded hex color \`${m[0]}\` outside token definitions.`,
-        };
-        driftMetaByFinding.set(finding, { kind: "color", expr: m[0] });
-        fileCiFindings.push(finding);
-      }
       let dynColorRawSource = null;
       const ensureDynColorRawSource = () => {
         if (dynColorRawSource === null) {
@@ -11442,8 +11465,13 @@ export function scanTarget(targetPath, options = {}) {
           for (let k = openIdx + 1; k < closeIdx; k++) {
             const ch = s[k];
             if (q) {
-              if (ch === "\\" && k + 1 < closeIdx) k++;
-              else if (ch === q) q = null;
+              if (ch === "\\" && k + 1 < closeIdx) {
+                k += k + 2 < closeIdx && s[k + 1] === "\r" && s[k + 2] === "\n" ? 2 : 1;
+              } else if (ch === q) q = null;
+              continue;
+            }
+            if (ch === "\\" && k + 1 < closeIdx) {
+              k += k + 2 < closeIdx && s[k + 1] === "\r" && s[k + 2] === "\n" ? 2 : 1;
               continue;
             }
             if (ch === '"' || ch === "'") { q = ch; continue; }
@@ -11459,6 +11487,38 @@ export function scanTarget(targetPath, options = {}) {
         }
         return chars.join("");
       };
+      const hexSpansInFile = [];
+      let colorNoVarSurface = null;
+      const isInMaskedCssVarFallback = (idx, endIdx) => {
+        if (colorNoVarSurface === null) {
+          colorNoVarSurface = /\bvar\s*\(\s*--/i.test(colorScanSurface)
+            ? maskRealCssVarCallsPreservingLines(colorScanSurface, 0)
+            : colorScanSurface;
+        }
+        return colorNoVarSurface.slice(idx, endIdx).trim() === "";
+      };
+      for (const m of colorScanSurface.matchAll(CSS_DECL_HEX_COLOR_RE)) {
+        hexSpansInFile.push([m.index, m.index + m[0].length]);
+        if (
+          hardcodedColorExemption(commentFreeRaw, m.index, m.index + m[0].length, { filePath: cf }) ||
+          isInMaskedCssVarFallback(m.index, m.index + m[0].length)
+        ) {
+          continue;
+        }
+        fileColorDrift++;
+        const norm = normalizeHexKey(m[0]);
+        if (norm) hardcodedHexSet.add(norm);
+        const finding = {
+          file: rel,
+          line: offsetToLine(colorScanSurface, m.index),
+          ruleId: "dsaf/hardcoded-color",
+          tier: "reflex",
+          severity: "warning",
+          message: `Hardcoded hex color \`${m[0]}\` outside token definitions.`,
+        };
+        driftMetaByFinding.set(finding, { kind: "color", expr: m[0] });
+        fileCiFindings.push(finding);
+      }
       const hexSpansSorted = [...hexSpansInFile].sort((a, b) => a[0] - b[0]);
       const hasContainedHexSpan = (a, b) => {
         let lo = 0;
@@ -11505,7 +11565,12 @@ export function scanTarget(targetPath, options = {}) {
             }
             continue;
           }
-          if (hardcodedColorExemption(commentFreeRaw, absIndex, absEnd, { filePath: cf })) continue;
+          if (
+            hardcodedColorExemption(commentFreeRaw, absIndex, absEnd, { filePath: cf }) ||
+            isInMaskedCssVarFallback(absIndex, absEnd)
+          ) {
+            continue;
+          }
           fileColorDrift++;
           const finding = {
             file: rel,

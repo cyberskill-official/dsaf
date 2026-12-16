@@ -113,8 +113,8 @@ export function tokenFixStyleRegions(raw, filePath) {
   for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) {
     if (blk.isJsxStyle || blk.isDangerousHtml) continue;
     const openTag = raw.slice(blk.openStart, blk.openEnd);
-    const langM = /\blang\s*=\s*["']([^"']*)["']/i.exec(openTag);
-    const lang = langM ? langM[1].trim().toLowerCase() : "css";
+    const langM = /(?<![A-Za-z0-9_-])lang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'=]+))/i.exec(openTag);
+    const lang = langM ? (langM[1] ?? langM[2] ?? langM[3] ?? "").trim().toLowerCase() : "css";
     if (!["css", "scss", "postcss", "pcss"].includes(lang)) continue;
     regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css" });
   }
@@ -309,8 +309,16 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
   const ignored = [];
   const blocks = [];
   const stack = [];
+  let stmtIgnored = [];
   let stmtStart = start;
   let depth = 0;
+
+  const flushStmtIgnored = (predicate = null) => {
+    for (const sp of stmtIgnored) {
+      if (!predicate || predicate(sp)) ignored.push([sp.start, sp.end]);
+    }
+    stmtIgnored = [];
+  };
 
   const addSite = (site, block) => {
     site.block = block;
@@ -434,7 +442,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         i = nl === -1 || nl >= e ? e : nl;
       } else break;
     }
-    if (i >= e) return;
+    if (i >= e) {
+      flushStmtIgnored();
+      return;
+    }
     // first top-level colon
     let colon = -1;
     for (let k = i; k < e; k++) {
@@ -472,15 +483,19 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     }
     const block = stack.length > 0 ? stack[stack.length - 1] : null;
     if (colon === -1) {
-      if (text[i] === "@") analyzeValue(i, e, "", `inside ${text.slice(i).split(/[\s(;{]/)[0]} arguments`, block);
+      const isAtStmt = text[i] === "@";
+      flushStmtIgnored((sp) => !sp.isInterp || !isAtStmt);
+      if (isAtStmt) analyzeValue(i, e, "", `inside ${text.slice(i).split(/[\s(;{]/)[0]} arguments`, block);
       return;
     }
     const name = stripCssOrScssFragment(text.slice(i, colon), dialect).trim();
     if (name.startsWith("--") || name.startsWith("$") || name.startsWith("@")) {
+      flushStmtIgnored((sp) => sp.start < colon);
       if (name.startsWith("--") && block) block.definesCustomProps = true;
       ignored.push([colon + 1, e]);
       return;
     }
+    flushStmtIgnored((sp) => !sp.isInterp || sp.start < colon);
     const property = name.toLowerCase();
     let ctxReason = contextReason();
     if (!ctxReason && !/^-?[a-z][a-z0-9-]*$/.test(property)) ctxReason = "not a plain property declaration";
@@ -518,17 +533,23 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         let k = i + 3;
         while (k < end && (text[k] === " " || text[k] === "\t")) k++;
         if (text[k] === "(") {
-          i = skipBalanced(text, k, end, "css");
+          const nextIdx = skipBalanced(text, k, end, "css");
+          stmtIgnored.push({ start: i, end: nextIdx, isInterp: false });
+          i = nextIdx;
           continue;
         }
       }
     }
     if (c === '"' || c === "'") {
-      i = skipString(text, i, end);
+      const nextIdx = skipString(text, i, end);
+      stmtIgnored.push({ start: i, end: nextIdx, isInterp: false });
+      i = nextIdx;
       continue;
     }
     if (c === "#" && i + 1 < end && text[i + 1] === "{") {
-      i = skipBalanced(text, i + 1, end, dialect);
+      const nextIdx = skipBalanced(text, i + 1, end, dialect);
+      stmtIgnored.push({ start: i, end: nextIdx, isInterp: true });
+      i = nextIdx;
       continue;
     }
     if (c === "(") {
@@ -542,6 +563,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       continue;
     }
     if (depth === 0 && c === "{") {
+      flushStmtIgnored();
       const b = { prelude: stripCssOrScssFragment(text.slice(stmtStart, i), dialect).trim(), definesCustomProps: false };
       blocks.push(b);
       stack.push(b);

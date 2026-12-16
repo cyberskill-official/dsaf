@@ -1516,6 +1516,36 @@ export function runSelfTest({
           assert.equal(symPreRes.filesScanned, symColRes.filesScanned, "C7-14: collectFiles and filterPrecollectedFiles must agree on symlinked DSAF artifact");
         }
       }
+
+      // C8-07: UTF-16LE/BE BOM package.json, tokens/*.json, @theme CSS, and .env decode cleanly; binary returns null
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        const c807Dir = join(scratch, "c807-utf16-recon");
+        mkdirSync(join(c807Dir, "tokens"), { recursive: true });
+        mkdirSync(join(c807Dir, "src"), { recursive: true });
+        writeFileSync(
+          join(c807Dir, "package.json"),
+          toLe(JSON.stringify({ name: "@acme/ui", exports: "./index.js", dependencies: { "@supabase/supabase-js": "^2.0.0" } }))
+        );
+        writeFileSync(
+          join(c807Dir, "tokens/colors.tokens.json"),
+          toBe(JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }))
+        );
+        writeFileSync(join(c807Dir, "src/theme.css"), toLe("@theme {\n  --color-brand: #1d4ed8;\n}\n"));
+        writeFileSync(join(c807Dir, ".env"), toBe("SUPABASE_URL=https://example.supabase.co\n"));
+        const binTok = join(c807Dir, "tokens/bin.tokens.json");
+        writeFileSync(binTok, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        assert.equal(safeReadText(binTok), null, "C8-07 control: binary file must return null from safeReadText");
+        const c807Res = analyzeDirectory(c807Dir);
+        assert.equal(c807Res.recommendedMode, "S", "C8-07: UTF-16LE package.json + UTF-16BE tokens must classify Mode S");
+        assert.equal(c807Res.counts.tokenJsonFiles, 1, "C8-07: UTF-16BE token file counted while binary token file is ignored");
+        assert.equal(c807Res.stack.hasDtcgTokens, true);
+        assert.equal(c807Res.stack.hasTailwindTheme, true, "C8-07: UTF-16LE @theme CSS must set hasTailwindTheme");
+        assert.equal(c807Res.t2MockRequired, true, "C8-07: UTF-16LE package.json & UTF-16BE .env must trigger t2MockRequired");
+        assert.ok(c807Res.cloudEnvKeysDetected.includes("SUPABASE_URL"), "C8-07: UTF-16BE .env key must be detected");
+        assert.ok(c807Res.samples.envFiles.includes(".env"));
+      }
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

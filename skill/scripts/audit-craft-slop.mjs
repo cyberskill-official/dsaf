@@ -692,7 +692,7 @@ function parsePaddingSides(item) {
   const pb = toPx(item.paddingBottom ?? item.paddingY ?? item.padding);
   const pl = toPx(item.paddingLeft ?? item.paddingX ?? item.padding);
   const sides = [pt, pr, pb, pl].filter((v) => v !== null);
-  return sides.length > 0 ? { pt: pt ?? 0, pr: pr ?? 0, pb: pb ?? 0, pl: pl ?? 0, min: Math.min(...sides) } : null;
+  return sides.length > 0 ? { pt, pr, pb, pl, min: Math.min(...sides) } : null;
 }
 
 function isUpperCaseBodyText(item) {
@@ -795,17 +795,20 @@ export function evaluateTypographyCraft(snapshot = {}) {
       const p = parsePaddingSides(item);
       if (!p) continue;
       const isBtn = String(item.kind || item.tag || "").toLowerCase() === "button";
-      const minX = Math.min(p.pl, p.pr);
-      const minY = Math.min(p.pt, p.pb);
-      const cramped = isBtn ? minX < 6 || minY < 3 : p.min < 8;
+      const xSides = [p.pl, p.pr].filter((v) => v !== null);
+      const ySides = [p.pt, p.pb].filter((v) => v !== null);
+      const minX = xSides.length > 0 ? Math.min(...xSides) : null;
+      const minY = ySides.length > 0 ? Math.min(...ySides) : null;
+      const cramped = isBtn ? (minX !== null && minX < 6) || (minY !== null && minY < 3) : p.min < 8;
       if (cramped) {
         const label = String(item.label || item.tag || "container").slice(0, 40);
+        const fmtSide = (v) => (v === null ? "-" : v);
         pushFinding(
           "crampedPadding",
           "dsaf/craft-cramped-padding",
           "reflex",
           item,
-          `Cramped padding (${p.pt}/${p.pr}/${p.pb}/${p.pl}px) on ${label}; provide breathing room (>= 8px on panels/cards).`
+          `Cramped padding (${fmtSide(p.pt)}/${fmtSide(p.pr)}/${fmtSide(p.pb)}/${fmtSide(p.pl)}px) on ${label}; provide breathing room (>= 8px on panels/cards).`
         );
       }
     }
@@ -1409,12 +1412,16 @@ function averagePairwiseSimilarity(sets) {
   return pairs > 0 ? total / pairs : 1;
 }
 
+function normalizeFontToken(raw) {
+  let s = String(raw || "").trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.toLowerCase();
+}
+
 function extractPrimaryFontName(rawFont) {
-  const first = String(rawFont || "")
-    .split(",")[0]
-    .replace(/^['"]|['"]$/g, "")
-    .trim()
-    .toLowerCase();
+  const first = normalizeFontToken(String(rawFont || "").split(",")[0]);
   return first || null;
 }
 
@@ -1571,7 +1578,7 @@ function flattenObjEntries(obj, prefix = "", out = []) {
 function splitFontStackTokens(raw) {
   return String(raw || "")
     .split(",")
-    .map((part) => part.replace(/^['"]|['"]$/g, "").trim().toLowerCase())
+    .map((part) => normalizeFontToken(part))
     .filter(Boolean);
 }
 
@@ -1685,10 +1692,18 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
   }
 
   const expectedFonts = new Set();
+  const nonFontTypoKeyRe =
+    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|(?:font-?size|fontSize|font-?weight|fontWeight|font-?style|fontStyle)/i;
+  const typoMetaKeyRe = /^\$?(?:type|description|desc|notes?|comment|usage|label|name|title|role|deprecated|extensions|aliases?)$/i;
+  const numericOrDimValRe = /^-?\d+(?:\.\d+)?(?:px|rem|em|ex|ch|vw|vh|vmin|vmax|pt|pc|%)?$/i;
   for (const [key, val] of [...flattenObjEntries(parsed.typography), ...flattenObjEntries(parsed.components)]) {
     if (typeof val !== "string") continue;
+    const trimmedVal = val.trim();
+    if (!trimmedVal || numericOrDimValRe.test(trimmedVal)) continue;
+    const leafKey = key.split(".").pop();
+    if (typoMetaKeyRe.test(leafKey) || nonFontTypoKeyRe.test(key)) continue;
     if (!/font|family|sans|serif|mono|display/i.test(key)) continue;
-    for (const tok of splitFontStackTokens(val)) expectedFonts.add(tok);
+    for (const tok of splitFontStackTokens(trimmedVal)) expectedFonts.add(tok);
   }
 
   const expectedRadii = [];

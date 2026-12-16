@@ -31,9 +31,11 @@ import {
   findScriptCloseRaw,
   formatMdCodeSpan,
   formatVendoredSummary,
+  hasSortedSpanAt,
   isDirectCliEntry,
   loadWaivers,
   matchStarWildcard,
+  mergeSortedSpans,
   offsetToLine,
   parseRuleSet,
   quotedEscLen,
@@ -773,12 +775,86 @@ function parseImportClause(specStr) {
   return { defaultName, namespaceName, named };
 }
 
+const blockedSpansCache = new WeakMap();
+
+function getBlockedSpans(markupCtx) {
+  if (!markupCtx) return [];
+  let spans = blockedSpansCache.get(markupCtx);
+  if (!spans) {
+    spans = mergeSortedSpans([...(markupCtx.proseSpans || []), ...(markupCtx.jsStringSpans || [])]);
+    blockedSpansCache.set(markupCtx, spans);
+  }
+  return spans;
+}
+
+/**
+ * Find the `=` initializer after a `const|let|var <Ident>` declaration, skipping optional TS `: Type` annotations
+ * with balanced delimiters (`(...)`, `{...}`, `[...]`, `<...>`) and `=>` function return types.
+ */
+function findTsAnnotationInitializerEquals(src, startIdx, maxScan = 2000) {
+  let p = startIdx;
+  while (p < src.length && (src[p] === " " || src[p] === "\t")) p++;
+  if (p >= src.length) return -1;
+  if (src[p] === "=") {
+    return src[p + 1] !== "=" && src[p + 1] !== ">" ? p : -1;
+  }
+  if (src[p] !== ":") return -1;
+  p++;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let angle = 0;
+  const end = Math.min(src.length, p + maxScan);
+  let lastNonWs = ":";
+  for (let i = p; i < end; i++) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < end && src[i] !== q) {
+        if (src[i] === "\\" && i + 1 < end) i += 2;
+        else i++;
+      }
+      lastNonWs = q;
+      continue;
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      lastNonWs = "=>";
+      i++;
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "<") angle++;
+    else if (ch === ">") angle = Math.max(0, angle - 1);
+    else if (paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
+      if (ch === "=") {
+        return src[i + 1] !== "=" && src[i + 1] !== ">" ? i : -1;
+      }
+      if (ch === ";") return -1;
+      if (ch === "\n" || ch === "\r") {
+        let k = i + 1;
+        while (k < end && (src[k] === " " || src[k] === "\t" || src[k] === "\r" || src[k] === "\n")) k++;
+        const nextCh = k < end ? src[k] : "";
+        const contPrev = lastNonWs === ":" || lastNonWs === "=>" || lastNonWs === "|" || lastNonWs === "&" || lastNonWs === ",";
+        const contNext = nextCh === "=" || nextCh === "|" || nextCh === "&" || nextCh === ".";
+        if (!contPrev && !contNext) return -1;
+      }
+    }
+    if (!/\s/.test(ch)) lastNonWs = ch;
+  }
+  return -1;
+}
+
 /** Parse static ES/CJS imports from a script slice, ignoring strings/comments/prose. */
 function parseScriptImports(cleanComments, ext, markupCtx) {
   const imports = [];
-  const isBlockedPos = (absIdx) =>
-    markupCtx.proseSpans.some(([a, b]) => absIdx >= a && absIdx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => absIdx >= a && absIdx < b);
+  const blockedSpans = getBlockedSpans(markupCtx);
+  const isBlockedPos = (absIdx) => hasSortedSpanAt(blockedSpans, absIdx);
 
   const slices = extractScriptSlices(cleanComments, ext, markupCtx);
   for (const sl of slices) {
@@ -810,9 +886,8 @@ function rendersAsComponent(name, cleanComments) {
 }
 
 function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCtx) {
-  const isBlocked = (idx) =>
-    markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
+  const blockedSpans = getBlockedSpans(markupCtx);
+  const isBlocked = (idx) => hasSortedSpanAt(blockedSpans, idx);
 
   const names = new Set();
   const reExports = [];
@@ -820,10 +895,17 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
   for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*)\s*(?:<|\()/g)) {
     if (!isBlocked(m.index)) names.add(m[1]);
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*([^\n;]+)/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)/g)) {
     if (isBlocked(m.index)) continue;
+    const eqIdx = findTsAnnotationInitializerEquals(cleanComments, m.index + m[0].length);
+    if (eqIdx === -1) continue;
+    let rhsStart = eqIdx + 1;
+    while (rhsStart < cleanComments.length && /\s/.test(cleanComments[rhsStart])) rhsStart++;
+    let rhsEnd = rhsStart;
+    while (rhsEnd < cleanComments.length && cleanComments[rhsEnd] !== "\n" && cleanComments[rhsEnd] !== ";") rhsEnd++;
+    const rhs = cleanComments.slice(rhsStart, rhsEnd).trim();
+    if (!rhs) continue;
     const id = m[1];
-    const rhs = m[2].trim();
     if (/^[A-Z0-9_]+$/.test(id)) continue;
     if (/^(?:cva|tv|createContext|keyframes|styled\s*\.\s*create|stylex\.create)\b/.test(rhs)) continue;
     names.add(id);
@@ -1557,10 +1639,12 @@ function wrapperFindDefinitions(ctx, relPath) {
     addDef("default", fileStem, off, wrapperParseFunctionExpr(ctx, off));
     exports.set("default", "default");
   }
-  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+)?(?:const|let|var)[ \t]+([A-Z][\w$]*)[ \t]*(?::[^=\n;]+)?=(?![=>])/g)) {
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+)?(?:const|let|var)[ \t]+([A-Z][\w$]*)/g)) {
     const off = at(m, /(?:const|let|var)/);
     if (mask[off]) continue;
-    const body = wrapperParseFunctionExpr(ctx, m.index + m[0].length);
+    const eqIdx = findTsAnnotationInitializerEquals(src, m.index + m[0].length);
+    if (eqIdx === -1) continue;
+    const body = wrapperParseFunctionExpr(ctx, eqIdx + 1);
     if (!body) continue;
     addDef(m[2], m[2], off, body);
     if (m[1]) exports.set(m[2], m[2]);
@@ -2415,8 +2499,10 @@ export function scanAdoption(targetPath, opts = {}) {
             tagClassOverrideTokens.push(norm.svelteClassToken);
           }
         } else if (norm.isClassAttr && attr.hasValue) {
-          const strCandidates =
-            attr.valueKind === "expr" ? extractStringLiteralsFromExpr(attr.valueText) : [attr.valueText];
+          const isClassExpr =
+            attr.valueKind === "expr" ||
+            (ext === ".vue" && (attr.rawName === ":class" || attr.rawName === "v-bind:class"));
+          const strCandidates = isClassExpr ? extractStringLiteralsFromExpr(attr.valueText) : [attr.valueText];
           tagClassOverrideTokens.push(...findMatchingClassOverrideTokens(strCandidates));
         }
 

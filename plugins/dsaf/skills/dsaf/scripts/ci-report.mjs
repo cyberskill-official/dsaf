@@ -15653,9 +15653,18 @@ export function loadWaivers(startDir, opts = {}) {
       }
       const st = statSync(real);
       if (!st.isFile() || st.size > 5_000_000) throw failWaiver(`${file}: must be a regular JSON file <= 5 MB`);
+      let rawText;
+      try {
+        rawText = decodeSourceBytes(readFileSync(real));
+      } catch (err) {
+        throw failWaiver(`${file}: cannot be read (${escCtl(err.message)})`);
+      }
+      if (rawText === null) {
+        throw failWaiver(`${file}: cannot be read as JSON (binary or undecodable bytes)`);
+      }
       let json;
       try {
-        json = JSON.parse(readFileSync(real, "utf8").replace(/^\uFEFF/, ""));
+        json = JSON.parse(rawText.replace(/^\uFEFF/, ""));
       } catch (err) {
         throw failWaiver(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
       }

@@ -9,15 +9,16 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isBoilerplateReason } from "./ci-report.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
 
 function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
+  const resolvedTarget = linkType === "junction" && !isAbsolute(target) ? resolve(dirname(linkPath), target) : target;
   try {
-    symlinkSync(target, linkPath, linkType);
+    symlinkSync(resolvedTarget, linkPath, linkType);
     return true;
   } catch (err) {
     if (
@@ -6927,6 +6928,175 @@ export const Logo = () => (
         assert.equal(s715Res.status, 1, `S7-15 gate run failed: ${s715Res.stdout}`);
         assert.match(s715Res.stdout, /styleColors=1 \(max 0\)/);
       }
+    }
+
+    // Round 8 regressions & performance assertions (C8-01..C8-05, C8-09, #323-7)
+    {
+      const r8Proj = join(scratch, "r8-proj");
+      const r8Out = join(scratch, "r8-out");
+      mkdirSync(join(r8Proj, "src"), { recursive: true });
+      mkdirSync(r8Out, { recursive: true });
+      writeFileSync(
+        join(r8Proj, "package.json"),
+        JSON.stringify({ name: "r8-selftest", dependencies: { react: "^19.0.0", tailwindcss: "^4.0.0" } })
+      );
+      writeFileSync(join(r8Proj, "DESIGN.md"), "# Tokens\n--accent: #112233;\n");
+      const tGen0 = performance.now();
+      generateGuardrails({ targetDir: r8Proj, outDir: r8Out, stack: "tailwind" });
+      const genDt = performance.now() - tGen0;
+      assert.ok(genDt <= 5000, `R8: in-process generateGuardrails took ${genDt.toFixed(1)}ms (> 5000ms)`);
+      const r8Checker = join(r8Out, "check-design-discipline.mjs");
+
+      const runR8 = (caseName, files) => {
+        const cDir = join(r8Proj, "src", caseName);
+        mkdirSync(cDir, { recursive: true });
+        for (const [fname, body] of Object.entries(files)) {
+          writeFileSync(join(cDir, fname), body);
+        }
+        const t0 = performance.now();
+        const res = spawnSync(process.execPath, [r8Checker, cDir], { encoding: "utf8" });
+        return { ...res, dt: performance.now() - t0 };
+      };
+
+      // C8-01: bounded recursion depth prevents RangeError on deeply nested JSX attr exprs & template interpolations
+      const c801Cases = [
+        ["c801-div", { "C801Div.tsx": "<div a={\n".repeat(4000) + "1" + "\n} />".repeat(4000) }],
+        ["c801-tpl", { "C801Tpl.tsx": "cn(`\n" + "<div>{`${cn(\n".repeat(4000) + "}`</div>\n".repeat(4000) }],
+        ["c801-cn", { "C801ClassName.tsx": "<div className={\n".repeat(2000) + '"p-1"' + "\n} />".repeat(2000) }],
+      ];
+      for (const [name, files] of c801Cases) {
+        const res = runR8(name, files);
+        assert.notEqual(res.status, null, `C8-01 (${name}) crashed: ${res.stderr}`);
+        assert.ok(!/RangeError/i.test(res.stderr || ""), `C8-01 (${name}) RangeError: ${res.stderr}`);
+        assert.ok(res.dt <= 15000, `C8-01 (${name}) took ${res.dt.toFixed(1)}ms (> 15000ms)`);
+      }
+
+      // C8-02: O(N) disjoint non-JSX segments, memoized failed delim spans inside attr={...}, O(1) scanRange stack pops
+      const c802Cases = [
+        ["c802-attr-cn", { "AttrCn.tsx": "<div x={cn(} />\n".repeat(4000) }, 0, null],
+        ["c802-attr-cn-rp", { "AttrCnRp.tsx": "const A = () => (\n" + "<div x={cn(} />\n".repeat(4000) + ");\n" }, 0, null],
+        ["c802-valid-cn-clean", { "ValidCnClean.tsx": "cn(" + "<div>{cn(".repeat(2000) + '"p-1"' + ")}</div>".repeat(2000) + ");\n" }, 0, null],
+        [
+          "c802-valid-cn-arb",
+          { "ValidCnArb.tsx": "export function C() { return cn(" + "<div>{cn(".repeat(500) + '"w-[12px]"' + ")}</div>".repeat(500) + "); }\n" },
+          1,
+          /twArbitrary=1\b/,
+        ],
+        ["c802-valid-cva-arb", { "ValidCvaArb.tsx": "const b = " + "cva(".repeat(500) + '"w-[12px]"' + ")".repeat(500) + ";\n" }, 1, /twArbitrary=1\b/],
+        ["c802-cva-jsx-mid", { "CvaJsxMid.tsx": 'const b = cva(<div>{cn("w-[12px]")}</div>, { variants: {} });\n' }, 1, /twArbitrary=1\b/],
+        ["c802-scanrange-stack", { "ScanRangeStack.tsx": "cn(\n" + "<div>{cn(\n".repeat(8000) + "}</div>\n".repeat(8000) }, 0, null],
+        ["c802-styled-stack", { "StyledStack.tsx": "const x = styled.div`" + "${a".repeat(2000) + "`\n" }, 0, null],
+      ];
+      for (const [name, files, expStatus, outRe] of c802Cases) {
+        const res = runR8(name, files);
+        assert.equal(res.status, expStatus, `C8-02 (${name}) expected ${expStatus}, got ${res.status}: ${res.stdout} ${res.stderr}`);
+        if (outRe) assert.match(res.stdout, outRe, `C8-02 (${name}) unexpected stdout: ${res.stdout}`);
+        assert.ok(res.dt <= 15000, `C8-02 (${name}) took ${res.dt.toFixed(1)}ms (> 15000ms)`);
+      }
+
+      // C8-03: modifier generic quoted/template defaults <const|in|out T = "..."> / `...` with escape & !hasCloseTagAfter parity
+      const c803Clean = runR8("c803-clean", {
+        "ModDefaultsClean.tsx": [
+          'export const f1 = <const T = "a">(x: T) => x;',
+          'export const f2 = <in T = "a">(x: T) => x;',
+          'export const f3 = <out T = "a">(x: T) => x;',
+          'export const f4 = <in out T = "a">(x: T) => x;',
+          'export const f5 = <const T = "a\\">">(x: T) => x;',
+          "export const f6 = <const T = `a`>(x: T) => x;",
+          '/* <div style={{ color: "#ff00aa" }} /> */',
+          'if (true) !/`/.test("x");',
+        ].join("\n") + "\n",
+      });
+      assert.equal(c803Clean.status, 0, `C8-03 clean failed: ${c803Clean.stdout} ${c803Clean.stderr}`);
+      const c803Fail = runR8("c803-fail", {
+        "ModDefaultsAfterFail.tsx": [
+          'export const f1 = <const T = "a\\">">(x: T) => x;',
+          "export const f2 = <const T = `a`>(x: T) => x;",
+          'if (true) !/`/.test("x");',
+          'export const Bad = () => <div style={{ color: "#ff00aa" }} />;',
+        ].join("\n") + "\n",
+        "JsxConstTagFail.tsx": 'export const X = () => <const T="a"><span style={{ color: "#ff00aa" }} /></const>;\n',
+      });
+      assert.equal(c803Fail.status, 1, `C8-03 fail expected exit 1: ${c803Fail.stdout}`);
+      assert.match(c803Fail.stdout, /styleColors=2 \(max 0\)/, `C8-03 fail stdout: ${c803Fail.stdout}`);
+
+      // C8-04: plain-id rtKind === "call-sig" gated on !hasCloseTag + preCtx guard parity
+      const c804Clean = runR8("c804-clean", {
+        "CallSigProseClean.tsx": [
+          "export const C1 = () => (<Link>(a): bar, don't</Link>);",
+          "export const C2 = () => (<Link>(a): bar; don't</Link>);",
+          '/* <div style={{ color: "#ff00aa" }} /> */',
+        ].join("\n") + "\n",
+        "PreCtxArrowClean.tsx": [
+          "export const P = () => (<div><Link>(a) => don't</Link></div>);",
+          '/* <div style={{ color: "#ff00aa" }} /> */',
+        ].join("\n") + "\n",
+        "TsCallSigGenericClean.tsx": [
+          "interface Fn { <T>(a): string; }",
+          'if (true) !/`/.test("x");',
+          '/* <div style={{ color: "#ff00aa" }} /> */',
+        ].join("\n") + "\n",
+      });
+      assert.equal(c804Clean.status, 0, `C8-04 clean failed: ${c804Clean.stdout} ${c804Clean.stderr}`);
+      const c804Fail = runR8("c804-fail", {
+        "CallSigProseFail.tsx": [
+          "export const C = () => (<Link>(a): bar, don't</Link>);",
+          'export const Bad = () => <div style={{ color: "#ff00aa" }} />;',
+          "export const Ok = 'safe';",
+        ].join("\n") + "\n",
+        "PreCtxArrowFail.tsx": [
+          "export const P = () => (<div><Link>(a) => don't</Link><span style={{ color: \"#ff00aa\" }} /></div>);",
+          "export const Ok = 'safe';",
+        ].join("\n") + "\n",
+      });
+      assert.equal(c804Fail.status, 1, `C8-04 fail expected exit 1: ${c804Fail.stdout}`);
+      assert.match(c804Fail.stdout, /styleColors=2 \(max 0\)/, `C8-04 fail stdout: ${c804Fail.stdout}`);
+
+      // C8-05: projectMdxAsAstro balances nested lowercase <code>...</code> tags while keeping O(N) noCloseCodeFrom caching
+      const c805Clean = runR8("c805-clean", {
+        "NestedCode.mdx": '<code><code>x</code><span style={{ color: "#ff00aa" }} /></code>\n',
+        "SelfClosingCode.mdx": '<code><code /><span style={{ color: "#ff00aa" }} /></code>\n',
+      });
+      assert.equal(c805Clean.status, 0, `C8-05 clean failed: ${c805Clean.stdout} ${c805Clean.stderr}`);
+      const c805Fail = runR8("c805-fail", {
+        "OutsideCode.mdx": '<code><code>x</code>y</code>\n<span style={{ color: "#ff00aa" }} />\n',
+      });
+      assert.equal(c805Fail.status, 1, `C8-05 fail expected exit 1: ${c805Fail.stdout}`);
+      assert.match(c805Fail.stdout, /styleColors=1 \(max 0\)/, `C8-05 fail stdout: ${c805Fail.stdout}`);
+      const c805Perf = runR8("c805-perf", {
+        "NestedPerf.mdx": "<code>".repeat(15000) + "</code>\n",
+      });
+      assert.equal(c805Perf.status, 0, `C8-05 perf failed: ${c805Perf.stdout} ${c805Perf.stderr}`);
+      assert.ok(c805Perf.dt <= 15000, `C8-05 perf took ${c805Perf.dt.toFixed(1)}ms (> 15000ms)`);
+
+      // C8-09: trySymlink resolves relative targets against dirname(linkPath) for win32 junctions (also verified on POSIX)
+      const c809Target = join(scratch, "r8-c809-target");
+      const c809Parent = join(scratch, "r8-c809-sub");
+      mkdirSync(c809Target, { recursive: true });
+      mkdirSync(c809Parent, { recursive: true });
+      writeFileSync(join(c809Target, "ok.txt"), "ok");
+      const c809Link = join(c809Parent, "rel-dir-link");
+      if (trySymlink("../r8-c809-target", c809Link, "dir")) {
+        assert.ok(existsSync(join(c809Link, "ok.txt")), "C8-09: relative dir link must resolve to target");
+      }
+
+      // #323 item 7: compileLlmsFullTxt applies darwin/win32 case-insensitive containment on relative(realRoot, realDm)
+      const mixedProj = join(scratch, "r8-MixCase-Proj");
+      mkdirSync(mixedProj, { recursive: true });
+      writeFileSync(join(mixedProj, "package.json"), JSON.stringify({ name: "r8-mixcase" }));
+      writeFileSync(join(mixedProj, "DESIGN.md"), "# Design Tokens\n--brand: #abcdef;\n");
+      const llmsTarget =
+        process.platform === "darwin" || process.platform === "win32"
+          ? join(scratch, "r8-mixcase-proj")
+          : mixedProj;
+      const llmsFullOut = join(scratch, "r8-llms-full.txt");
+      const tLlms0 = performance.now();
+      generateGuardrails({ targetDir: llmsTarget, outFile: llmsFullOut, llmsFull: true });
+      const llmsDt = performance.now() - tLlms0;
+      assert.ok(llmsDt <= 5000, `R8 #323-7: llms-full generation took ${llmsDt.toFixed(1)}ms (> 5000ms)`);
+      const llmsBody = readFileSync(llmsFullOut, "utf8");
+      assert.match(llmsBody, /--brand: #abcdef/, "R8 #323-7: llms-full.txt must embed DESIGN.md");
+      assert.ok(llmsBody.includes(`v${GENERATOR_VERSION}`), "R8 #323-7: expected GENERATOR_VERSION parity in llms-full.txt");
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

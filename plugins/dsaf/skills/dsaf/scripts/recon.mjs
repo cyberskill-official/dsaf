@@ -13,7 +13,7 @@ import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry,
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -44,7 +44,7 @@ function safeReadText(filePath, maxBytes = 250_000) {
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(filePath, "utf8");
+    return decodeSourceBytes(readFileSync(filePath));
   } catch {
     return null;
   }

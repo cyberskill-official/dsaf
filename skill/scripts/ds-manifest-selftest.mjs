@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_CONTEXT_FLAGS, RULE_DOMAINS } from "./rule-api.mjs";
 
 export function runSelfTest({
@@ -176,9 +177,10 @@ export function runSelfTest({
     const outsideFile = join(scratch, "outside.css");
     writeFileSync(outsideFile, ".x { color: red; }\n");
     const symLeak = join(repo, "src/leak.css");
-    symlinkSync(outsideFile, symLeak);
-    assert.throws(() => getRulesForPaths(repo, { paths: ["src/leak.css"] }), /escapes repository root/i);
-    rmSync(symLeak);
+    if (trySymlink(outsideFile, symLeak, "file")) {
+      assert.throws(() => getRulesForPaths(repo, { paths: ["src/leak.css"] }), /escapes repository root/i);
+      rmSync(symLeak);
+    }
 
     // 3. --diff parsing fallback + real git repo + flag injection guard
     assert.throws(() => getRulesForPaths(repo, { diffBase: "--upload-pack=evil" }), /Invalid git base ref/i);
@@ -368,13 +370,7 @@ export function runSelfTest({
       writeFileSync(join(symParityRepo, "package.json"), JSON.stringify({ name: "@ds/sym-test" }));
       writeFileSync(join(symParityRepo, "src/components/SecretButton.tsx"), "export function SecretButton() { return <button />; }\n");
       writeFileSync(symParityOutside, "# SecretButton\nExternal symlink content\n");
-      let symParityOk = true;
-      try {
-        symlinkSync(symParityOutside, join(symParityRepo, "DESIGN.md"));
-      } catch {
-        symParityOk = false;
-      }
-      if (symParityOk) {
+      if (trySymlink(symParityOutside, join(symParityRepo, "DESIGN.md"), "file")) {
         let extReads = 0;
         const uncontainedReadText = (absP) => {
           if (/DESIGN\.md|r9-sym-parity-ext/i.test(String(absP))) extReads++;
@@ -450,13 +446,10 @@ export function runSelfTest({
       mkdirSync(join(symTrapRepo, ".dsaf"), { recursive: true });
       mkdirSync(join(symTrapRepo, "src/components"), { recursive: true });
       writeFileSync(join(symTrapRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
-      let symMade = false;
-      try {
-        symlinkSync(outsideLlms, join(symTrapRepo, "llms.txt"));
-        symlinkSync(outsideRoute, join(symTrapRepo, "app/llms.txt/route.ts"));
-        symlinkSync(outsideJson, join(symTrapRepo, ".dsaf/ds-manifest.json"));
-        symMade = true;
-      } catch {}
+      const symMade =
+        trySymlink(outsideLlms, join(symTrapRepo, "llms.txt"), "file") &&
+        trySymlink(outsideRoute, join(symTrapRepo, "app/llms.txt/route.ts"), "file") &&
+        trySymlink(outsideJson, join(symTrapRepo, ".dsaf/ds-manifest.json"), "file");
       if (symMade) {
         const symLlms = checkLlmsTxt(symTrapRepo, { mode: "S" });
         assert.equal(symLlms.present, false, "S-21: escaping symlink llms.txt and route.ts must be rejected");
@@ -602,7 +595,6 @@ export function runSelfTest({
 
     // 12. Round 4 Audit Fixes: S4-12 (symlinked rootDir + canonical precollectedFiles), S4-19 (UTF-16 LE/BE)
     {
-      const dirSymType = process.platform === "win32" ? "junction" : "dir";
       const toUtf16BeBom = (str) => {
         const le = Buffer.from(str, "utf16le");
         le.swap16();
@@ -625,14 +617,7 @@ export function runSelfTest({
       writeFileSync(join(s412Out, "src/components/Evil.tsx"), "export const Evil = () => <div />;\n");
       writeFileSync(join(s412Out, "app/llms.txt/route.ts"), "export function GET() { return new Response('evil'); }\n");
 
-      let s412SymOk = true;
-      try {
-        symlinkSync(s412Real, s412Sym, dirSymType);
-      } catch (err) {
-        if (process.platform === "win32" && err?.code === "EPERM") s412SymOk = false;
-        else throw err;
-      }
-      if (s412SymOk) {
+      if (trySymlink(resolve(s412Real), s412Sym, "dir")) {
         const s412RealCanon = safeReal(s412Real);
         const btnReal = join(s412RealCanon, "src/components/Button.tsx");
         const routeReal = join(s412RealCanon, "app/llms.txt/route.ts");
@@ -751,6 +736,17 @@ export function runSelfTest({
       assert.equal(s619LowerRes.allPassed, true, "S6-19: lowercase design.md must satisfy parity");
       assert.equal(s619LowerRes.components[0]?.parity?.docs, true);
       assert.equal(s619LowerRes.components[0]?.parity?.aiManifest, true);
+
+      // S8-30: empty positional "" under --mode rules must exit 2 (not fall back to cwd)
+      const dsCliPath = fileURLToPath(DS_MANIFEST_MODULE_URL);
+      const emptyRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", "", "--json"], { encoding: "utf8" });
+      assert.equal(emptyRulesPos.status, 2, `S8-30: --mode rules "" must exit 2 (got ${emptyRulesPos.status}, stdout=${emptyRulesPos.stdout})`);
+      const blankRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", "   ", "--json"], { encoding: "utf8" });
+      assert.equal(blankRulesPos.status, 2, "S8-30: whitespace positional under --mode rules must exit 2");
+      const emptyManifestPos = spawnSync(process.execPath, [dsCliPath, "", "--json"], { encoding: "utf8" });
+      assert.equal(emptyManifestPos.status, 2, "S8-30: empty positional in manifest mode must exit 2");
+      const validRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", repo, "--json"], { encoding: "utf8" });
+      assert.equal(validRulesPos.status, 0, `S8-30 control: valid directory positional under --mode rules must exit 0: ${validRulesPos.stderr}`);
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);

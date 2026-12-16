@@ -654,7 +654,7 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
           i++;
         }
         i++;
-      } else if (ch === quote) quote = null;
+      } else if (ch === quote || ch === "\n") quote = null;
       continue;
     }
     if (ch === "{" && (interp > 0 || s[i - 1] === "#" || s[i - 1] === "@")) {
@@ -753,6 +753,17 @@ async function runSelfTest() {
     extractStylesheetDeclarations('.a {\r\n  content: "x\\\r\n  /* ";\r\n  margin-left: 8px;\r\n}\r\n/* */').map((d) => `${d.line}:${d.property}:${d.value}`),
     ['2:content:"x\\ /* "', "4:margin-left:8px"],
     "S7-08: CRLF escape inside CSS string preserves subsequent declarations"
+  );
+  // S8-12: Pass 2 clears quote = null on unescaped \n (matching Pass 1).
+  assert.deepEqual(
+    extractStylesheetDeclarations('.a {\n  content: "unclosed\n}\n.b { margin-left: 8px; }\n').map((d) => `${d.line}:${d.property}:${d.value}`),
+    ['2:content:"unclosed', "4:margin-left:8px"],
+    "S8-12: unclosed quote on previous line does not swallow subsequent rules"
+  );
+  assert.deepEqual(
+    extractStylesheetDeclarations('.a {\n  content: "x\\\nstill";\n  margin-left: 12px;\n}\n').map((d) => `${d.line}:${d.property}:${d.value}`),
+    ['2:content:"x\\ still"', "4:margin-left:12px"],
+    "S8-12 clean control: escaped newline inside string keeps string intact"
   );
 
   // Compiled rules: meta, scope and each matcher.

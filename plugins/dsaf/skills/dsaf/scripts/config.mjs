@@ -31,7 +31,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
-import { trySymlink } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { mergeCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -131,9 +131,17 @@ function readOne(file) {
   }
   if (!st.isFile()) fail(file, "must be a regular file");
   if (st.size > 262_144) fail(file, `exceeds 256 KiB size limit (${st.size} bytes)`);
+  let rawBytes;
+  try {
+    rawBytes = readFileSync(file);
+  } catch (err) {
+    fail(file, `cannot be read (${err.message})`);
+  }
+  const rawText = decodeSourceBytes(rawBytes);
+  if (rawText === null) fail(file, "cannot be read as JSON (binary or undecodable bytes)");
   let json;
   try {
-    json = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    json = JSON.parse(rawText.replace(/^\uFEFF/, ""));
   } catch (err) {
     fail(file, `cannot be read as JSON (${err.message})`);
   }
@@ -963,6 +971,19 @@ function runSelfTest() {
     rmSync(join(root, "repo/dsaf.config.json"));
     if (trySymlink(join(root, "outside-org/dsaf.config.json"), join(root, "repo/dsaf.config.json"), "file")) {
       assert.throws(() => loadConfig(join(root, "repo")), /outside repository root/, "symlinked dsaf.config.json escaping repo must be rejected");
+    }
+
+    // C8-08: UTF-16LE/BE BOM dsaf.config.json loads cleanly; binary dsaf.config.json fails cleanly
+    {
+      const c808Dir = join(root, "c808-utf16-cfg");
+      mkdirSync(c808Dir, { recursive: true });
+      const cfgText = JSON.stringify({ profile: "strict", rules: { "dsaf/hardcoded-color": "error" } });
+      writeFileSync(join(c808Dir, "dsaf.config.json"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(cfgText, "utf16le")]));
+      assert.equal(loadConfig(c808Dir).profile, "strict", "C8-08: UTF-16LE BOM dsaf.config.json must load");
+      writeFileSync(join(c808Dir, "dsaf.config.json"), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(cfgText, "utf16le").swap16()]));
+      assert.equal(loadConfig(c808Dir).rules["dsaf/hardcoded-color"], "error", "C8-08: UTF-16BE BOM dsaf.config.json must load");
+      writeFileSync(join(c808Dir, "dsaf.config.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+      assert.throws(() => loadConfig(c808Dir), /binary or undecodable/i, "C8-08 control: binary dsaf.config.json must fail cleanly");
     }
 
     const m = ignoreMatcher({ ignores: ["legacy/**", "**/*.gen.css", "docs/"] });

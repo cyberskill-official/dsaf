@@ -15,6 +15,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif } from "./ci-report.mjs";
 import { compileLinearGlob } from "./config.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const REPORT_FORMATS_VERSION = DSAF_VERSION;
@@ -134,7 +135,7 @@ export function loadCodeowners(startDir) {
       const candReal = (realpathSync.native || realpathSync)(candidate);
       const r = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? candReal.toLowerCase() : candReal);
       if (!r || r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r)) continue;
-      if (st.isFile() && st.size <= 1_000_000) return readFileSync(candidate, "utf8");
+      if (st.isFile() && st.size <= 1_000_000) return decodeSourceBytes(readFileSync(candidate));
     } catch {
       // not there: try the next location
     }
@@ -530,6 +531,22 @@ async function runSelfTest() {
     rmSync(join(root, "CODEOWNERS"));
     assert.equal(loadCodeowners(target), null);
     assert.ok(!renderReportFile("junit", "j.xml", summary, findings, target).includes("owners="));
+
+    // C8-08: loadCodeowners decodes UTF-16LE/BE BOM CODEOWNERS and rejects binary CODEOWNERS as null
+    writeFileSync(
+      join(root, "CODEOWNERS"),
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("/packages/web/ @u16le-team\n", "utf16le")])
+    );
+    assert.equal(loadCodeowners(target), "/packages/web/ @u16le-team\n", "C8-08: UTF-16LE BOM CODEOWNERS must decode");
+    assert.deepEqual(ownersFor("packages/web/a.css", loadCodeowners(target)), ["@u16le-team"]);
+    writeFileSync(
+      join(root, "CODEOWNERS"),
+      Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from("/packages/web/ @u16be-team\n", "utf16le").swap16()])
+    );
+    assert.equal(loadCodeowners(target), "/packages/web/ @u16be-team\n", "C8-08: UTF-16BE BOM CODEOWNERS must decode");
+    writeFileSync(join(root, "CODEOWNERS"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+    assert.equal(loadCodeowners(target), null, "C8-08 control: binary CODEOWNERS must return null");
+    rmSync(join(root, "CODEOWNERS"));
 
     // End to end: the audit pipeline writes all four files and validates their paths like --sarif.
     const { runAuditPipeline } = await import("./audit-pipeline.mjs");
