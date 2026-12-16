@@ -121,11 +121,16 @@ export function tokenFixStyleRegions(raw, filePath) {
   return { regions };
 }
 
+function cssEscLen(text, i, end) {
+  if (i + 2 < end && text[i + 1] === "\r" && text[i + 2] === "\n") return 3;
+  return i + 1 < end ? 2 : 1;
+}
+
 function skipString(text, i, end) {
   const q = text[i];
   let k = i + 1;
   while (k < end && text[k] !== q && text[k] !== "\n") {
-    k += text[k] === "\\" ? (k + 2 < end && text[k + 1] === "\r" && text[k + 2] === "\n" ? 3 : 2) : 1;
+    k += text[k] === "\\" ? cssEscLen(text, k, end) : 1;
   }
   return Math.min(end, k + 1);
 }
@@ -148,6 +153,12 @@ function stripCssOrScssFragment(str, dialect = "css", { maskStrings = false } = 
   const out = [];
   for (let i = 0; i < str.length; ) {
     const c = str[i];
+    if (c === "\\") {
+      const e = i + cssEscLen(str, i, str.length);
+      out.push(str.slice(i, e));
+      i = e;
+      continue;
+    }
     if (c === '"' || c === "'") {
       const e = skipString(str, i, str.length);
       out.push(maskStrings ? " " : str.slice(i, e));
@@ -197,6 +208,10 @@ function buildColorFnParenMap(text, vs, ve, dialect) {
   const stack = [];
   for (let k = vs; k < ve; ) {
     const c = text[k];
+    if (c === "\\") {
+      k += cssEscLen(text, k, ve);
+      continue;
+    }
     if (c === '"' || c === "'") {
       const e = skipString(text, k, ve);
       if (stack.length > 0 && !stack[stack.length - 1].hasDisq && COLOR_FN_DISQUALIFY_RE.test(text.slice(k, e))) {
@@ -269,7 +284,9 @@ function skipBalanced(text, open, end, dialect) {
   let depth = 0;
   for (let k = open; k < end; k++) {
     const c = text[k];
-    if (c === '"' || c === "'") {
+    if (c === "\\") {
+      k += cssEscLen(text, k, end) - 1;
+    } else if (c === '"' || c === "'") {
       k = skipString(text, k, end) - 1;
     } else if (c === "/" && text[k + 1] === "*") {
       const ce = text.indexOf("*/", k + 2);
@@ -321,6 +338,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     let colorParenMap = null;
     for (let j = vs; j < ve; ) {
       const c = text[j];
+      if (c === "\\") {
+        j += cssEscLen(text, j, ve);
+        continue;
+      }
       if (c === '"' || c === "'") {
         const e = skipString(text, j, ve);
         ignored.push([j, e]);
@@ -418,6 +439,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     let colon = -1;
     for (let k = i; k < e; k++) {
       const c = text[k];
+      if (c === "\\") {
+        k += cssEscLen(text, k, e) - 1;
+        continue;
+      }
       if (c === "/" && text[k + 1] === "*") {
         const ce = text.indexOf("*/", k + 2);
         k = ce === -1 || ce >= e ? e : ce + 1;
@@ -469,6 +494,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
 
   for (let i = start; i < end; ) {
     const c = text[i];
+    if (c === "\\") {
+      i += cssEscLen(text, i, end);
+      continue;
+    }
     if (c === "/" && text[i + 1] === "*") {
       const ce = text.indexOf("*/", i + 2);
       const e = ce === -1 || ce >= end ? end : ce + 2;

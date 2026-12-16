@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { splitTopLevelCommas } from "./lib/css-core.mjs";
 
 export function runSelfTest({
   FIGMA_DIFF_MODULE_URL,
@@ -6084,6 +6085,114 @@ spacing:
         assert.equal(s619Norm(resolveDesignMdVertexPath(join(s619Dir, "tokens"), null, true)), s619Norm(join(s619Dir, "design.md")), "S6-19: autoDesignMd falls back to lowercase design.md");
         assert.throws(() => resolveDesignMdVertexPath(null, s619DirAsDir, false), /No DESIGN\.md found in directory/, "S6-19: DESIGN.md directory throws clean not-found error instead of EISDIR");
         assert.equal(resolveDesignMdVertexPath(s619DirAsDir, null, true), null, "S6-19: autoDesignMd skips DESIGN.md directory cleanly");
+
+        // Round 7 Audit Fixes: S7-01, S7-02, S7-03, S7-11
+        // S7-03: splitTopLevelCommas handles backslash escapes (\\\r\n = 3, \x = 2) inside quotes and unquoted
+        assert.deepEqual(splitTopLevelCommas(".foo\\, .dark"), [".foo\\, .dark"], "S7-03: unquoted escaped comma must not split selector");
+        assert.deepEqual(splitTopLevelCommas(".foo\\(bar, :root"), [".foo\\(bar", ":root"], "S7-03: unquoted escaped '(' must not block comma split");
+        assert.deepEqual(splitTopLevelCommas(".foo\\\\, :root"), [".foo\\\\", ":root"], "S7-03: escaped backslash before comma still splits");
+        assert.deepEqual(splitTopLevelCommas('"a\\\r\n\\"b", :root'), ['"a\\\r\n\\"b"', ":root"], "S7-03: CRLF continuation before escaped quote stays inside string");
+        assert.deepEqual(splitTopLevelCommas(".foo\\\r\n, :root"), [".foo\\", ":root"], "S7-03: unquoted CRLF escape splits cleanly at comma");
+        assert.deepEqual(splitTopLevelCommas('.foo\\\r\n"a,b", :root'), ['.foo\\\r\n"a,b"', ":root"], "S7-03: unquoted CRLF escape preserves following quote state");
+
+        const r7CssDir = join(r4Dir, "s7-selectors");
+        mkdirSync(r7CssDir, { recursive: true });
+        writeFileSync(
+          join(r7CssDir, "a-override.css"),
+          [
+            ".card { --s7-root-a: #222222; --s7-root-b: #222222; --s7-root-c: #222222; --s7-root-d: #222222; --s7-root-e: #222222; --s7-esc-dot: #222222; --s7-esc-dash: #222222; }",
+            ".dark .card { --s7-dark-a: #bbbbbb; --s7-dark-b: #bbbbbb; }",
+            ".foo\\, .dark { --s7-dark-leak: #010203; }",
+            ".foo\\(bar, .dark { --s7-mixed-paren: #040506; }",
+            ".dark[data-x=\\(], :root { --s7-root-split: #040506; }",
+            ".card { --s7-root-split: #999999; }",
+          ].join("\n") + "\n"
+        );
+        writeFileSync(
+          join(r7CssDir, "b-tokens.css"),
+          [
+            // S7-01: escaped parens/quotes/CRLF in :where/:is/:not headers of root & dark-root rules
+            ":root:not(.foo\\()) { --s7-root-a: #111111; }",
+            ":root:not(.foo\\)) { --s7-root-b: #111111; }",
+            ':root:not(.foo\\"bar) { --s7-root-c: #111111; }',
+            ":where(:root, :root:not(.a\\))) { --s7-root-d: #111111; }",
+            ':root:not("a\\\r\n)") { --s7-root-e: #111111; }',
+            '[data-theme="dark"]:not(.a\\()) { --s7-dark-a: #aaaaaa; }',
+            '[data-theme="dark"]:not("a\\\r\n)") { --s7-dark-b: #aaaaaa; }',
+            // S7-02: mixed vs uniform :where(...) / :is(...)
+            ":where(.card, .dark) { --s7-mix-card-dark: #121212; }",
+            ":where(.dark, .light) { --s7-mix-dark-light: #232323; }",
+            ':is(.card, [data-theme="dark"]) { --s7-mix-is-dark: #343434; }',
+            ':where(.card, [data-theme="sepia"]) { --s7-mix-card-sepia: #454545; }',
+            ':where(.dark, [data-theme="dark"]) { --s7-all-dark: #565656; }',
+            ":is(:root, html):where(.dark, .uxs-dark) { --s7-nested-all-dark: #676767; }",
+            ".card:where(.dark) { --s7-card-where-dark: #787878; }",
+            ':where(.dark, :is([data-theme="dark"], [data-mode="dark"])) { --s7-deep-all-dark: #898989; }',
+            ':where(.dark, [data-theme="sepia"]) { --s7-all-nondef: #9a9a9a; }',
+            "@media (prefers-color-scheme: dark) {",
+            "  :where(.card, .light) { --s7-media-mix-light: #ababab; }",
+            '  :where(.light, [data-theme="light"]) { --s7-media-all-light: #bcbcbc; }',
+            "  .foo\\.light { --s7-media-esc-dot: #cdcdcd; }",
+            "  .light\\-bar { --s7-media-esc-dash: #dedede; }",
+            "}",
+            // S7-11: unescaped-dot guard before .light/.uxs-light and identifier escape lookahead
+            ":root:not(.foo\\.light) { --s7-esc-dot: #131313; }",
+            ":root:not(.light\\-bar) { --s7-esc-dash: #141414; }",
+            ":root:not(.foo\\\\.light) { --s7-esc-bs-light: #151515; }",
+          ].join("\n") + "\n"
+        );
+        const r7Def = loadDefinedTokens(r7CssDir);
+        // S7-03 assertions
+        assert.equal(r7Def.get("s7.dark.leak"), undefined, "S7-03: .foo\\, .dark must not leak dark token into light mode");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.dark.leak"), "#010203", "S7-03: .foo\\, .dark routes to dark tokens");
+        assert.equal(r7Def.get("s7.mixed.paren"), "#040506", "S7-03: .foo\\(bar, .dark splits into 2 branches so light token is preserved");
+        assert.equal(r7Def.get("s7.root.split"), "#040506", "S7-03: .dark[data-x=\\(], :root splits into 2 branches so :root wins over .card");
+        // S7-01 assertions
+        assert.equal(r7Def.get("s7.root.a"), "#111111", "S7-01: :root:not(.foo\\()) keeps root priority");
+        assert.equal(r7Def.get("s7.root.b"), "#111111", "S7-01: :root:not(.foo\\)) keeps root priority");
+        assert.equal(r7Def.get("s7.root.c"), "#111111", 'S7-01: :root:not(.foo\\"bar) keeps root priority');
+        assert.equal(r7Def.get("s7.root.d"), "#111111", "S7-01: :where(:root, :root:not(.a\\))) keeps root priority");
+        assert.equal(r7Def.get("s7.root.e"), "#111111", "S7-01: :root:not(\"a\\\\\\r\\n)\") keeps root priority");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.dark.a"), "#aaaaaa", 'S7-01: [data-theme="dark"]:not(.a\\()) keeps dark root priority');
+        assert.equal(r7Def.__darkCssTokens?.get("s7.dark.b"), "#aaaaaa", 'S7-01: [data-theme="dark"]:not("a\\\\\\r\\n)") keeps dark root priority');
+        // S7-02 assertions
+        assert.equal(r7Def.get("s7.mix.card.dark"), "#121212", "S7-02: :where(.card, .dark) preserves light token");
+        assert.equal(r7Def.get("s7.mix.dark.light"), "#232323", "S7-02: :where(.dark, .light) preserves light token");
+        assert.equal(r7Def.get("s7.mix.is.dark"), "#343434", 'S7-02: :is(.card, [data-theme="dark"]) preserves light token');
+        assert.equal(r7Def.get("s7.mix.card.sepia"), "#454545", 'S7-02: :where(.card, [data-theme="sepia"]) preserves light token');
+        assert.equal(r7Def.get("s7.all.dark"), undefined, 'S7-02 control: :where(.dark, [data-theme="dark"]) stays dark-only');
+        assert.equal(r7Def.__darkCssTokens?.get("s7.all.dark"), "#565656");
+        assert.equal(r7Def.get("s7.nested.all.dark"), undefined, "S7-02 control: :is(:root, html):where(.dark, .uxs-dark) stays dark-only");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.nested.all.dark"), "#676767");
+        assert.equal(r7Def.get("s7.card.where.dark"), undefined, "S7-02 control: .card:where(.dark) stays dark-only");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.card.where.dark"), "#787878");
+        assert.equal(r7Def.get("s7.deep.all.dark"), undefined, "S7-02 control: nested :where/:is all-dark stays dark-only");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.deep.all.dark"), "#898989");
+        assert.equal(r7Def.get("s7.all.nondef"), undefined, 'S7-02 control: :where(.dark, [data-theme="sepia"]) excluded as non-default');
+        assert.equal(r7Def.__darkCssTokens?.get("s7.all.nondef"), undefined);
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.mix.light"), "#ababab", "S7-02: @media dark :where(.card, .light) preserves dark token");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.all.light"), undefined, 'S7-02 control: @media dark :where(.light, [data-theme="light"]) skipped');
+        // S7-11 assertions
+        assert.equal(r7Def.get("s7.esc.dot"), "#131313", "S7-11: :root:not(.foo\\.light) stays light root");
+        assert.equal(r7Def.get("s7.esc.dash"), "#141414", "S7-11: :root:not(.light\\-bar) stays light root");
+        assert.equal(r7Def.get("s7.esc.bs.light"), undefined, "S7-11 control: :root:not(.foo\\\\.light) treats unescaped .light after \\\\ as negated light");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.esc.dot"), "#cdcdcd", "S7-11: @media dark .foo\\.light is not skipped as .light");
+        assert.equal(r7Def.__darkCssTokens?.get("s7.media.esc.dash"), "#dedede", "S7-11: @media dark .light\\-bar is not skipped as .light");
+
+        // S7-02 DoS / combinatorial guard: unclosed, wide-product, and deeply nested :where() stay linear (< 5000ms)
+        const s7DosCss = join(r4Dir, "s7-where-dos.css");
+        writeFileSync(
+          s7DosCss,
+          [
+            `${":where(".repeat(8000)} { --dos-a: #112233; }`,
+            `${":where(.a, .b)".repeat(40)} { --dos-b: #223344; }`,
+            `${":where(".repeat(50)}.a${")".repeat(50)} { --dos-c: #334455; }`,
+          ].join("\n") + "\n"
+        );
+        const tS7Dos = performance.now();
+        const s7DosDef = loadDefinedTokens(s7DosCss);
+        assert.ok(performance.now() - tS7Dos < 5000, "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
+        assert.equal(s7DosDef.get("dos.b"), "#223344");
       }
     }
 

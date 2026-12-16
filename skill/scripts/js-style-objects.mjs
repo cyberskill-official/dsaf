@@ -106,12 +106,13 @@ function scanJs(src) {
   const parenCtrlStack = [];
   let lastSig = "";
   let lastWord = "";
+  let sawNl = false;
   let i = 0;
   const n = src.length;
   const strEnd = (start, q) => {
     for (let k = start + 1; k < n; k++) {
       const c = src[k];
-      if (c === "\\") k++;
+      if (c === "\\") k += src[k + 1] === "\r" && src[k + 2] === "\n" ? 2 : 1;
       else if (c === q) return k;
       else if (c === "\n") return k - 1; // an unterminated quote is JSX prose or broken input: stop at the line end
     }
@@ -132,13 +133,13 @@ function scanJs(src) {
   while (i < n) {
     const ch = src[i];
     if (modes[modes.length - 1] === "tpl") {
-      if (ch === "\\") { i += 2; continue; }
-      if (ch === "`") { modes.pop(); lastSig = "`"; i++; continue; }
-      if (ch === "$" && src[i + 1] === "{") { modes.push("code"); stack.push({ kind: "tpl-expr" }); brackets.push("{"); i += 2; lastSig = "{"; continue; }
+      if (ch === "\\") { i += src[i + 1] === "\r" && src[i + 2] === "\n" ? 3 : 2; continue; }
+      if (ch === "`") { modes.pop(); lastSig = "`"; lastWord = ""; sawNl = false; i++; continue; }
+      if (ch === "$" && src[i + 1] === "{") { modes.push("code"); stack.push({ kind: "tpl-expr" }); brackets.push("{"); i += 2; lastSig = "{"; lastWord = ""; sawNl = false; continue; }
       i++;
       continue;
     }
-    if (ch === '"' || ch === "'") { i = strEnd(i, ch) + 1; lastSig = ch; lastWord = ""; continue; }
+    if (ch === '"' || ch === "'") { i = strEnd(i, ch) + 1; lastSig = ch; lastWord = ""; sawNl = false; continue; }
     if (ch === "`") { modes.push("tpl"); i++; continue; }
     if (
       ch === "/" &&
@@ -153,13 +154,14 @@ function scanJs(src) {
         /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(lastWord))
     ) {
       const e = regexEnd(i);
-      if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; continue; }
+      if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; sawNl = false; continue; }
     }
     if (ch === "{") {
       stack.push({ kind: "brace", open: i, commas: [], prevSig: lastSig, prevWord: lastWord, inParen: brackets[brackets.length - 1] === "(", jsxAttr: lastSig === "{" && stack[stack.length - 1]?.prevSig === "=" });
       brackets.push("{");
       lastSig = "{";
       lastWord = "";
+      sawNl = false;
       i++;
       continue;
     }
@@ -183,14 +185,16 @@ function scanJs(src) {
       }
       lastSig = "}";
       lastWord = "";
+      sawNl = false;
       i++;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
       let k = i + 1;
       while (k < n && /[\w$]/.test(src[k])) k++;
-      lastWord = src.slice(i, k);
+      lastWord = lastSig === "." || lastSig === "#" ? "" : src.slice(i, k);
       lastSig = "w";
+      sawNl = false;
       i = k;
       continue;
     }
@@ -199,6 +203,7 @@ function scanJs(src) {
       brackets.push("(");
       lastSig = "(";
       lastWord = "";
+      sawNl = false;
       i++;
       continue;
     }
@@ -206,6 +211,7 @@ function scanJs(src) {
       brackets.push("[");
       lastSig = "[";
       lastWord = "";
+      sawNl = false;
       i++;
       continue;
     }
@@ -213,6 +219,7 @@ function scanJs(src) {
       if (brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
       lastSig = parenCtrlStack.length > 0 && parenCtrlStack.pop() ? "control)" : ")";
       lastWord = "";
+      sawNl = false;
       i++;
       continue;
     }
@@ -220,6 +227,7 @@ function scanJs(src) {
       if (brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
       lastSig = "]";
       lastWord = "";
+      sawNl = false;
       i++;
       continue;
     }
@@ -227,16 +235,36 @@ function scanJs(src) {
       const top = stack[stack.length - 1];
       if (top && top.kind === "brace") top.commas.push(i);
     }
-    if (!/\s/.test(ch)) {
+    if (ch === "\n") {
+      sawNl = true;
+    } else if (!/\s/.test(ch)) {
       if (ch === "=" && src[i + 1] === ">") {
         lastSig = "=>";
         i++;
       } else if ((ch === "+" || ch === "-") && src[i + 1] === ch) {
         lastSig = ch + ch;
         i++;
+      } else if (
+        ch === "!" &&
+        src[i + 1] !== "=" &&
+        !sawNl &&
+        (lastSig === ")" ||
+          lastSig === "]" ||
+          lastSig === "'" ||
+          lastSig === '"' ||
+          lastSig === "`" ||
+          lastSig === "/" ||
+          lastSig === "++" ||
+          lastSig === "--" ||
+          lastSig === "postfix!" ||
+          (lastSig === "w" &&
+            !/^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do|default)$/.test(lastWord)))
+      ) {
+        lastSig = "postfix!";
       } else {
         lastSig = ch;
       }
+      sawNl = false;
       lastWord = "";
     }
     i++;
@@ -276,7 +304,7 @@ function matchEntryHeader(entry) {
     const ch = entry[i];
     if (q) {
       if (ch === "\\" && i + 1 < entry.length) {
-        i++;
+        i += entry[i + 1] === "\r" && entry[i + 2] === "\n" ? 2 : 1;
         continue;
       }
       if (ch === q || (q !== "`" && ch === "\n")) q = null;
@@ -348,8 +376,8 @@ export function extractJsStyleObjectDeclarations(src) {
       }
       cssKeys++;
       const lit = value.startsWith("`")
-        ? /^(`)((?:\\.|[^\\`])*)\1(?:\s+as\s+const)?$/.exec(value)
-        : /^(["'])((?:\\.|(?!\1)[^\\\n])*)\1(?:\s+as\s+const)?$/.exec(value);
+        ? /^(`)((?:\\[\s\S]|[^\\`])*)\1(?:\s+as\s+const)?$/.exec(value)
+        : /^(["'])((?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\n])*)\1(?:\s+as\s+const)?$/.exec(value);
       if (lit && !(lit[1] === "`" && lit[2].includes("${"))) {
         const rel = text.indexOf(lit[0], valueOff);
         emitted.push({
@@ -438,6 +466,43 @@ async function runSelfTest() {
     props('const r = a + + /[{]/; const r2 = a+++/[{]/; const r3 = a---/[{]/; const s = { color: "#abcdef", margin: 0 };'),
     ["color=#abcdef"],
     "S6-09: spaced + + and postfix ++ followed by binary + / -- followed by binary - still allow regex"
+  );
+  // S7-07: CRLF line continuation \\\r\n inside strings and computed keys
+  assert.deepEqual(
+    props('const s = "x\\\r\n{ color: \'#ff0000\', margin: 0 }";'),
+    [],
+    "S7-07: CRLF continuation keeps string closed across line break"
+  );
+  assert.deepEqual(
+    props('const s = { ["&:h\\\r\nover"]: { color: "#ff0000", margin: 0 }, opacity: 1 };'),
+    ["color=#ff0000"],
+    "S7-07: CRLF continuation inside computed key keeps key intact"
+  );
+  assert.deepEqual(
+    props('const s = { color: "#ff0000\\\r\n", margin: 0 };'),
+    ["color=#ff0000\\\r\n"],
+    "S7-07: CRLF continuation inside style string literal value still matches"
+  );
+  // S7-14: member-property access (obj.return / 2) and postfix TS non-null (a! / 2) do not start a regex literal
+  assert.deepEqual(
+    props('const x = obj.return / 2 + fn({ color: "#ff0000", margin: 0 }) / 3;'),
+    ["color=#ff0000"],
+    "S7-14: obj.return / 2 divides cleanly"
+  );
+  assert.deepEqual(
+    props('const x = obj?.return / 2 + fn({ color: "#00ff00", margin: 0 }) / 3;'),
+    ["color=#00ff00"],
+    "S7-14: obj?.return / 2 divides cleanly"
+  );
+  assert.deepEqual(
+    props('const x = a! / 2 + (a)! / 2 + fn()[0]! / 2 + "s"! / 2 + a!! / 2 + fn({ color: "#112233", margin: 0 }) / 3;'),
+    ["color=#112233"],
+    "S7-14: postfix TS non-null assertion ! / 2 divides cleanly"
+  );
+  assert.deepEqual(
+    props('const x = ! /[{]/; const y = !! /[{]/; function f() { return ! /[{]/; } if (c) ! /[{]/; const z = a\n! /[{]/; const s = { color: "#445566", margin: 0 };'),
+    ["color=#445566"],
+    "S7-14 clean control: unary ! /re/ (including !!, after keyword/control)/newline) still parses as regex"
   );
   console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
 }

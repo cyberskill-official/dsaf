@@ -2056,6 +2056,27 @@ export async function runSelfTest({
         assert.equal(await resolveHostDisallowed("localhost.", { blockLoopback: true }), true, "R12-SEC-H2: resolveHostDisallowed must block localhost.");
         assert.equal(await resolveHostDisallowed("sub.localhost", { blockLoopback: true }), true, "R12-SEC-H2: resolveHostDisallowed must block *.localhost");
         assert.equal(isDisallowedPrivateHost("127.0.0.1", { blockLoopback: true }), true);
+        // R7-18: canonicalize octal/hex/integer non-IPv6 IPv4 literals and reject non-canonical loopback/private forms directly
+        for (const h of [
+          "012.0.0.1",
+          "0177.0.0.1",
+          "2130706433",
+          "0x7f.0.0.1",
+          "0x7f000001",
+          "0xa9fea9fe",
+          "0251.0376.0251.0376",
+          "127.1",
+          "0",
+          "999.999.999.999",
+          "1.2.3.4/evil",
+        ]) {
+          assert.equal(isDisallowedPrivateHost(h), true, `R7-18: must flag non-canonical/private/malformed host ${h}`);
+        }
+        assert.equal(isDisallowedPrivateHost("0177.0.0.1", { blockLoopback: true }), true);
+        assert.equal(isDisallowedPrivateHost("2130706433", { blockLoopback: true }), true);
+        assert.equal(isDisallowedPrivateHost("127.0.0.1"), false, "R7-18 control: canonical 127.0.0.1 remains allowed when blockLoopback=false");
+        assert.equal(isDisallowedPrivateHost("8.8.8.8"), false, "R7-18 control: public IPv4 remains allowed");
+        assert.equal(isDisallowedPrivateHost("example.com"), false, "R7-18 control: public hostname remains allowed");
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
         // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
@@ -4036,6 +4057,20 @@ export async function runSelfTest({
             assert.equal(okRes.status, 0, `R3-19 control: inspect without CSP failed: ${okRes.stderr}`);
             const okJson = JSON.parse(okRes.stdout);
             assert.equal(okJson.interactiveOverlayInjected, true, "R3-19 control: inspect without CSP must report interactiveOverlayInjected=true");
+          }
+
+          // L5: hasIconFontDeep BFS cursor traverses nested shadow/child icon-font span cleanly
+          {
+            const l5IconHtml = join(scratch, "l5-icon-font-deep.html");
+            writeFileSync(
+              l5IconHtml,
+              rtPageWrap(
+                `<h1>Icon Font Deep</h1><button type="button" aria-label="Save" style="padding:12px 16px"><span><span><span style="font-family:Material Icons">save_alt</span></span></span></button>`
+              )
+            );
+            const { json: l5IconJson } = runRtJson(l5IconHtml);
+            assert.ok(!l5IconJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "L5: deeply nested icon font must still qualify for manual review instead of label-in-name fail");
+            assert.ok((l5IconJson.files[0].wcag22Probes?.labelInName?.needsReview?.length || 0) >= 1, "L5: deeply nested icon font must emit needsReview entry");
           }
         }
       }

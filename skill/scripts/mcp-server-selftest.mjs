@@ -2228,6 +2228,35 @@ export async function runMcpSelfTest({
       badReader(Buffer.from(`\uFEFFnot-json-${"x".repeat(20_000)}`, "utf8"));
       assert.equal(bomErrs.length, 1, "R6-19 control: oversized BOM non-JSON must still emit error");
       assert.match(bomErrs[0].err.message, /Oversized malformed frame before delimiter/);
+
+      // R7-17: BOM before Content-Length header detection (single & split chunks) and whitespace-before-BOM in Content-Length body
+      const r717Msgs = [];
+      const r717Errs = [];
+      const r717Reader = createFrameReader(
+        (msg, mode) => r717Msgs.push({ msg, mode }),
+        (err, mode) => r717Errs.push({ err, mode })
+      );
+      r717Reader(Buffer.from("\uFEFFContent-Length: 2\r\n\r\n{}", "utf8"));
+      r717Reader(Buffer.from([0xef, 0xbb]));
+      r717Reader(Buffer.from([0xbf]));
+      r717Reader(Buffer.from("Content-Length: 2\r\n\r\n{}", "utf8"));
+      const wsBomBody = Buffer.from("  \uFEFF  {}", "utf8");
+      r717Reader(Buffer.concat([Buffer.from(`Content-Length: ${wsBomBody.length}\r\n\r\n`, "utf8"), wsBomBody]));
+      const bothBomBody = Buffer.from("\uFEFF{}", "utf8");
+      r717Reader(Buffer.concat([Buffer.from(`\uFEFFContent-Length: ${bothBomBody.length}\r\n\r\n`, "utf8"), bothBomBody]));
+      assert.equal(r717Errs.length, 0, `R7-17 unexpected errors: ${r717Errs.map((e) => e.err.message).join("; ")}`);
+      assert.equal(r717Msgs.length, 4, "R7-17: all 4 BOM header/body Content-Length frames must parse");
+      assert.ok(r717Msgs.every((m) => m.mode === "content-length" && typeof m.msg === "object" && m.msg !== null));
+
+      const r717BadErrs = [];
+      const r717BadReader = createFrameReader(
+        () => {},
+        (err, mode) => r717BadErrs.push({ err, mode })
+      );
+      r717BadReader(Buffer.from("\uFEFFContent-Length: 2\r\n\r\n{}", "utf8"));
+      r717BadReader(Buffer.from("\uFEFFBadHeader: 1\r\n\r\n{}", "utf8"));
+      assert.equal(r717BadErrs.length, 1, "R7-17 control: BOM before non-Content-Length header must still reject");
+      assert.match(r717BadErrs[0].err.message, /Missing Content-Length header/);
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

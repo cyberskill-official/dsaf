@@ -44,7 +44,9 @@ export function runSelfTest({
   extractClassAttributes,
   extractCssRuleBlocks,
   findAtApplyOutlineRemovals,
+  findTwBalancedEnd,
   formatUnknownValues,
+  getTwUtilityPart,
   hasCssSemanticTokensText,
   hasZeroAlphaColor,
   innermostOpenTagAt,
@@ -53,14 +55,17 @@ export function runSelfTest({
   isStaticallyFalsySvelteExpr,
   isTw100vwCore,
   isTwVisibleIndicatorTok,
+  maskAtApplyQuotedStringsPreservingLines,
   maskTailwindQuotedContentPreservingLines,
   parseFlagArgs,
   projectLessAsScss,
   projectLitHtmlTemplates,
   projectMdxAsAstro,
   runHookStdin,
+  scanTwTokensWithOffsets,
   scanUiContent,
   splitTailwindVariants,
+  splitTwTokenParts,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-hook-test-"));
   process.env.DSAF_CACHE_KEY = "self-test-cache-key"; // keeps the self-test (and the CLIs it spawns) from creating the per-user key file
@@ -12011,6 +12016,224 @@ export function runSelfTest({
         [],
         "S6-20 clean control: focus:ring-2 covers outline-none after CRLF escaped string"
       );
+    }
+
+    // Round 7 audit regressions (S7-04, S7-05, S7-06, S7-13, S7-15):
+    {
+      // S7-04: Named shadows & wrapper/target alt indicators in TW_SHADOW_VIS_BODY, TW_FOCUS_REP_CORE_RE,
+      // companionApplyCovers, collectTwAltFocusIndicators, and twAltFocusIndicatorCovers.
+      const s704ShadowOk = [
+        '<button className="focus:outline-none focus:shadow">Go</button>',
+        '<button className="focus:outline-none focus:shadow/50">Go</button>',
+        '<button className="focus:outline-none focus:shadow-2xs">Go</button>',
+        '<button className="focus:outline-none focus:shadow-xs">Go</button>',
+        '<button className="focus:outline-none focus:shadow-sm">Go</button>',
+        '<button className="focus:outline-none focus:shadow-md">Go</button>',
+        '<button className="focus:outline-none focus:shadow-lg">Go</button>',
+        '<button className="focus:outline-none focus:shadow-xl">Go</button>',
+        '<button className="focus:outline-none focus:shadow-2xl">Go</button>',
+        '<button className="focus:outline-none focus:shadow-inner">Go</button>',
+        '<button className="focus-within:outline-none focus-within:shadow-md/50">Go</button>',
+        '<div className="focus-within:shadow-md/50 [&_input]:outline-none"><input /></div>',
+        '<div className="has-[:focus]:shadow-sm/50 [&_input]:outline-none"><input /></div>',
+        '<div className="[&_input]:focus:shadow-md/50 [&_input]:outline-none"><input /></div>',
+        '<div className="focus-within:bg-blue-500 [&_input]:outline-none"><input /></div>',
+        '<div className="has-[:focus]:bg-blue-500 [&_input]:outline-none"><input /></div>',
+        '<div className="[&_input]:focus:bg-blue-500 [&_input]:outline-none"><input /></div>',
+        '<button className="focus-within:outline-none focus-within:bg-blue-500">Go</button>',
+      ];
+      for (const jsx of s704ShadowOk) {
+        assert.deepEqual(
+          scanUiContent(jsx, "s704-ok.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+          [],
+          `S7-04 clean: ${jsx}`
+        );
+      }
+      const s704ShadowBad = [
+        '<button className="focus:outline-none focus:shadow-md/00">Go</button>',
+        '<button className="focus-within:outline-none focus-within:shadow-md/00">Go</button>',
+        '<button className="focus:outline-none focus:shadow-none">Go</button>',
+        '<button className="focus:outline-none focus:shadow-md focus:shadow-none">Go</button>',
+        '<button className="focus:outline-none focus:shadow-[0_0_0_2px_transparent]/50">Go</button>',
+        '<div className="has-[:focus]:shadow-md/00 [&_input]:outline-none"><input /></div>',
+        '<div className="has-[:focus]:shadow-[0_0_0_2px_transparent]/50 [&_input]:outline-none"><input /></div>',
+        '<button className="outline-none has-[:focus]:bg-blue-500">Go</button>',
+        '<button className="focus-within:outline-none focus-within:bg-blue-500/00">Go</button>',
+        '<div className="has-[:focus]:bg-transparent [&_input]:outline-none"><input /></div>',
+        '<div className="[&_input]:focus:bg-blue-500 outline-none"><input /></div>',
+      ];
+      for (const jsx of s704ShadowBad) {
+        assert.equal(
+          scanUiContent(jsx, "s704-bad.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+          1,
+          `S7-04 failing: ${jsx}`
+        );
+      }
+      const s704Defs = companionDefsOfCssText(
+        [
+          ".wrap-fw { @apply focus-within:shadow-md/50; }",
+          ".wrap-has { @apply has-[:focus]:shadow-sm/50; }",
+          ".wrap-zero { @apply focus-within:shadow-md/00; }",
+          ".wrap-trans { @apply has-[:focus]:shadow-[0_0_0_2px_transparent]/50; }",
+          ".wrap-cancel { @apply has-[:focus]:shadow-sm/50 has-[:focus]:shadow-none; }",
+          ".wrap-cond { @apply dark:has-[:focus]:shadow-sm/50; }",
+          ".wrap-targ { @apply [&_input]:focus:shadow-md/50; }",
+        ].join("\n")
+      );
+      assert.equal(s704Defs.get("wrap-fw")[2], 1, "S7-04: focus-within:shadow-md/50 sets coverWrapper=1");
+      assert.equal(s704Defs.get("wrap-has")[2], 1, "S7-04: has-[:focus]:shadow-sm/50 sets coverWrapper=1");
+      assert.equal(s704Defs.get("wrap-has")[1], 0, "S7-04: has-[:focus]:shadow-sm/50 keeps cover=0");
+      assert.equal(s704Defs.get("wrap-zero")[2], 0, "S7-04: shadow-md/00 keeps coverWrapper=0");
+      assert.equal(s704Defs.get("wrap-trans")[2], 0, "S7-04: transparent shadow keeps coverWrapper=0");
+      assert.equal(s704Defs.get("wrap-cancel")[2], 0, "S7-04: cancelled has-[:focus] shadow keeps coverWrapper=0");
+      assert.equal(s704Defs.get("wrap-cond")[2], 0, "S7-04: conditional dark:has-[:focus] shadow keeps coverWrapper=0");
+      assert.equal(s704Defs.get("wrap-targ")[2], 0, "S7-04: target-prefixed shadow does not cover wrapper self");
+      const s704Blocks = extractCssRuleBlocks(".wrap { @apply focus-within:shadow-md/50; }\n.wrap-has { @apply has-[:focus]:shadow-sm/50; }\n");
+      assert.deepEqual(
+        scanUiContent('<div className="wrap outline-none"><input aria-label="a" /></div>\n', "s704-comp-fw.tsx", {
+          tier: "floor",
+          externalCssBlocks: s704Blocks,
+        }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+        [],
+        "S7-04: companion .wrap { @apply focus-within:shadow-md/50 } covers wrapper outline-none"
+      );
+      assert.deepEqual(
+        scanUiContent('<div className="wrap-has outline-none"><input aria-label="a" /></div>\n', "s704-comp-has.tsx", {
+          tier: "floor",
+          externalCssBlocks: s704Blocks,
+        }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+        [],
+        "S7-04: companion .wrap-has { @apply has-[:focus]:shadow-sm/50 } covers wrapper outline-none"
+      );
+      assert.equal(
+        scanUiContent('<button className="wrap-has outline-none">Go</button>\n', "s704-comp-btn.tsx", {
+          tier: "floor",
+          externalCssBlocks: s704Blocks,
+        }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        1,
+        "S7-04: companion has-[:focus] must NOT cover focusable <button> outline-none"
+      );
+
+      // S7-05: Outside-quote backslash escapes (\x, \\\r\n) across Tailwind variant/token/mask scanners.
+      const s705Br1 = "[&[data-x=a\\]b]]";
+      const s705Br2 = "[&[data-x=a\\\r\nb]]";
+      assert.equal(findTwBalancedEnd(s705Br1, 0, "[", "]"), s705Br1.length - 1, "S7-05: findTwBalancedEnd skips \\]");
+      assert.equal(findTwBalancedEnd(s705Br2, 0, "[", "]"), s705Br2.length - 1, "S7-05: findTwBalancedEnd skips \\\\\\r\\n");
+      assert.deepEqual(
+        scanTwTokensWithOffsets("content-[a\\'b] outline-none").map((t) => t.tok),
+        ["content-[a\\'b]", "outline-none"],
+        "S7-05: scanTwTokensWithOffsets skips outside-quote \\'"
+      );
+      assert.deepEqual(
+        scanTwTokensWithOffsets("foo\\ outline-none").map((t) => t.tok),
+        ["foo\\", "outline-none"],
+        "S7-05: scanTwTokensWithOffsets does not swallow space outside brackets"
+      );
+      assert.deepEqual(
+        scanTwTokensWithOffsets("content-[a\\\r\nb] outline-none").map((t) => t.tok),
+        ["content-[a\\\r\nb]", "outline-none"],
+        "S7-05: scanTwTokensWithOffsets skips outside-quote \\\\\\r\\n inside brackets"
+      );
+      const s705Parts1 = splitTwTokenParts("[&[data-x=a\\]b]]:outline-none");
+      assert.equal(s705Parts1.valid, true, "S7-05: splitTwTokenParts accepts escaped ] in variant");
+      assert.equal(s705Parts1.core, "outline-none");
+      const s705Parts2 = splitTwTokenParts("[&[data-x=a\\]b]]:w-[100vw]");
+      assert.equal(s705Parts2.valid, true, "S7-05: splitTwTokenParts accepts escaped ] with w-[100vw]");
+      assert.equal(s705Parts2.core, "w-[100vw]");
+      const s705Parts3 = splitTwTokenParts("content-[a\\'b]");
+      assert.equal(s705Parts3.valid, true, "S7-05: splitTwTokenParts accepts escaped quote outside quotes");
+      assert.equal(getTwUtilityPart("[&[data-x=a\\]b]]:outline-none"), "outline-none", "S7-05: getTwUtilityPart skips \\]");
+      assert.ok(
+        splitTailwindVariants("[&[data-x=a\\]b]]:outline-none").condPrefixes.has("[&[data-x=a\\]b]]"),
+        "S7-05: splitTailwindVariants preserves escaped ] in self arbitrary variant"
+      );
+      assert.ok(
+        splitTailwindVariants("[&_[data-x=a\\]b]]:outline-none").targetPrefixes.has("[&_[data-x=a\\]b]]"),
+        "S7-05: splitTailwindVariants preserves escaped ] in target arbitrary variant"
+      );
+      assert.equal(
+        maskTailwindQuotedContentPreservingLines("content-[a\\'b] outline-none", "j", false, { preserveBracketQuotes: true }).trim(),
+        "outline-none",
+        "S7-05: maskTailwindQuotedContentPreservingLines skips \\' outside quotes"
+      );
+      assert.equal(
+        maskTailwindQuotedContentPreservingLines("[a\\\r\n'b'] \"c\"", "j", false),
+        "[a\\\r\njjj] \"c\"",
+        "S7-05: maskTailwindQuotedContentPreservingLines skips \\\\\\r\\n outside quotes"
+      );
+      assert.equal(
+        maskAtApplyQuotedStringsPreservingLines("content-[a\\'b] \"x\" outline-none", "j"),
+        "content-[a\\'b] jjj outline-none",
+        "S7-05: maskAtApplyQuotedStringsPreservingLines skips \\' outside quotes"
+      );
+      assert.equal(
+        maskAtApplyQuotedStringsPreservingLines("[a\\\r\nb] \"x\" outline-none", "j"),
+        "[a\\\r\nb] jjj outline-none",
+        "S7-05: maskAtApplyQuotedStringsPreservingLines skips \\\\\\r\\n outside quotes"
+      );
+      assert.equal(
+        scanUiContent('<button class="[&[data-x=a\\]b]]:outline-none">a</button>\n', "s705-a.html", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-outline-none-naked"
+        ).length,
+        1,
+        "S7-05: [&[data-x=a\\]b]]:outline-none caught"
+      );
+      assert.equal(
+        scanUiContent('<div className="[&[data-x=a\\]b]]:w-[100vw]" />\n', "s705-b.tsx", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-100vw"
+        ).length,
+        1,
+        "S7-05: [&[data-x=a\\]b]]:w-[100vw] caught"
+      );
+      assert.equal(
+        scanUiContent('<button class="content-[a\\\'b] outline-none">b</button>\n', "s705-c.html", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-outline-none-naked"
+        ).length,
+        1,
+        "S7-05: content-[a\\'b] outline-none caught"
+      );
+      assert.equal(
+        scanUiContent('.a { @apply content-[a\\\'b] outline-none; }\n', "s705-d.css", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-outline-none-naked"
+        ).length,
+        1,
+        "S7-05: @apply content-[a\\'b] outline-none caught"
+      );
+      assert.deepEqual(
+        scanUiContent('<button class="[&[data-x=a\\]b]]:outline-none [&[data-x=a\\]b]]:focus-visible:ring-2">ok</button>\n', "s705-ok.html", {
+          tier: "floor",
+        }).active,
+        [],
+        "S7-05 clean control: paired escaped variant passes"
+      );
+
+      // S7-06 & S7-13: projectMdxAsAstro case-sensitive </code> and O(N) unclosed <code> perf cache.
+      const s706Nested = '<code><Code>x</Code><img src="/e.png" /></code>\n';
+      assert.deepEqual(
+        scanUiContent(s706Nested, "s706-ok.mdx", { tier: "floor" }).active,
+        [],
+        "S7-13: <code> does not close early at </Code>"
+      );
+      const s706Outer = '<Link>\n<code><Code>x</Code></code>\n\n    <span style={{ color: "#ff00aa" }} />\n</Link>\n';
+      assert.equal(
+        scanUiContent(s706Outer, "s706-outer.mdx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "S7-13: <Link> depth preserved across <code><Code>x</Code></code>"
+      );
+      const s706PerfT0 = performance.now();
+      const s706Unclosed = "<code>x\n".repeat(60_000);
+      const s706Proj = projectMdxAsAstro(s706Unclosed);
+      const s706Elapsed = performance.now() - s706PerfT0;
+      assert.equal(s706Proj.length, s706Unclosed.length, "S7-06: unclosed <code> preserves length");
+      assert.ok(s706Elapsed < 5000, `S7-06: 60k unclosed <code> must finish in <5000ms (got ${s706Elapsed.toFixed(1)}ms)`);
+
+      // S7-15: decodeSourceBytes requires head.length >= 4 and >= 2 NULs for BOM-less UTF-16 heuristic.
+      assert.equal(decodeSourceBytes(Buffer.from([0x00])), null, "S7-15: 1-byte [0x00] returns null");
+      assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x01])), null, "S7-15: 2-byte [0x00, 0x01] returns null");
+      assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x01, 0x02])), null, "S7-15: 3-byte [0x00, 0x01, 0x02] returns null");
+      assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x01, 0x02, 0x03])), null, "S7-15: 4-byte single NUL returns null");
+      assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "S7-15 clean control: 4-byte BOM-less UTF-16LE decodes");
+      assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "S7-15 clean control: 4-byte BOM-less UTF-16BE decodes");
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

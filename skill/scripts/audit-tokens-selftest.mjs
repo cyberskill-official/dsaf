@@ -7912,6 +7912,66 @@ export function runSelfTest({
         0,
         "S6-17 control: relative startDir outside git repo does not climb above startDir"
       );
+
+      // S7-09: token-fix skipBalanced & collectColorLiteralSites skip outside-quote backslash escapes (\x = 2, \\\r\n = 3)
+      const s709Dir = join(r6Dir, "s709-escaped-css");
+      mkdirSync(s709Dir, { recursive: true });
+      const s709Css = [
+        ":root { --brand: #ff0000; }",
+        ".a { background: url(/a\\(); color: #ff0000; }",
+        ".b { background: url(/a\\)#112233); color: #ff0000; }",
+        ".foo\\( { color: #ff0000; }",
+        ".before\\:content-\\[\\'x { color: #ff0000; }",
+        "@keyframes k\\{ { from { opacity: 0; } } .bar { color: #ff0000; }",
+        ".crlf\\(\\\r\n { background: url(/a\\\r\n\\)#112233); content: \"x\\\r\n\\\"\"; color: #ff0000; }",
+      ].join("\n") + "\n";
+      writeFileSync(join(s709Dir, "styles.css"), s709Css);
+      const s709Res = scanTarget(s709Dir);
+      const s709Hits = s709Res.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(s709Hits.length, 6, "S7-09: url(/a\\)#112233) must not emit #112233 while all 6 real #ff0000 sites report");
+      assert.equal(
+        s709Hits.every((f) => f.tokenFix?.safe === true && f.tokenFix?.replacement === "var(--brand)"),
+        true,
+        `S7-09: every escaped selector & url(/a\\() #ff0000 finding must have safe tokenFix: ${JSON.stringify(s709Hits)}`
+      );
+      const s709Sites = collectColorLiteralSites(s709Css, 0, s709Css.length, "css");
+      assert.equal(
+        s709Sites.sites.filter((s) => s.reason === null && s709Css.slice(s.start, s.end) === "#ff0000").length,
+        6,
+        "S7-09: collectColorLiteralSites must mark all 6 #ff0000 sites safe"
+      );
+
+      // S7-10: findTailwindThemeContractGaps tests @import and @utility against comment-stripped text
+      const s710Dir = join(r6Dir, "s710-twc-comments");
+      mkdirSync(s710Dir, { recursive: true });
+      writeFileSync(
+        join(s710Dir, "theme.css"),
+        '/* @import "./missing.css"; */\n/* @utility gap-gap {} */\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      writeFileSync(join(s710Dir, "App.tsx"), 'export const App = () => <div className="gap-gap" />;\n');
+      const s710Hits = scanTarget(s710Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract");
+      assert.equal(s710Hits.length, 1, "S7-10: commented @import and @utility must not suppress tailwind-theme-contract");
+      assert.match(s710Hits[0].message, /--gap/);
+
+      writeFileSync(
+        join(s710Dir, "theme.css"),
+        '@import "./missing.css";\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      assert.equal(
+        scanTarget(s710Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S7-10 control: active external @import suppresses tailwind-theme-contract"
+      );
+
+      writeFileSync(
+        join(s710Dir, "theme.css"),
+        '@utility gap-gap {}\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      assert.equal(
+        scanTarget(s710Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S7-10 control: active @utility suppresses tailwind-theme-contract"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

@@ -14,6 +14,7 @@ import {
   openSync,
   realpathSync,
   renameSync,
+  symlinkSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -39,6 +40,27 @@ export function isWithinDirCaseSafe(rootReal, candReal, { allowEqual = true } = 
   const rel = relative(r, c);
   if (!rel) return allowEqual;
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Create a symlink (using a Windows directory junction when `type === "dir"` on `win32`).
+ * Returns `true` on success, or `false` when skipped due to `EPERM`/`EACCES` (or broken junction `ENOENT` on `win32`).
+ */
+export function trySymlink(target, linkPath, type = "file", allowBroken = false) {
+  const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
+  try {
+    symlinkSync(target, linkPath, linkType);
+    return true;
+  } catch (err) {
+    if (
+      err?.code === "EPERM" ||
+      err?.code === "EACCES" ||
+      (allowBroken && process.platform === "win32" && err?.code === "ENOENT")
+    ) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -240,14 +262,15 @@ export function decodeSourceBytes(buf) {
   if (!head.includes(0)) {
     return b.indexOf(0, head.length) !== -1 ? null : b.toString("utf8");
   }
+  if (head.length < 4) return null;
   let evenNul = 0;
   let oddNul = 0;
   for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
   const half = head.length / 2;
-  if (oddNul > half * 0.6 && evenNul < half * 0.1) {
+  if (oddNul >= 2 && oddNul > half * 0.6 && evenNul < half * 0.1) {
     return b.subarray(0, b.length - (b.length % 2)).toString("utf16le");
   }
-  if (evenNul > half * 0.6 && oddNul < half * 0.1) {
+  if (evenNul >= 2 && evenNul > half * 0.6 && oddNul < half * 0.1) {
     return decodeUtf16Be(b.subarray(0, b.length - (b.length % 2)));
   }
   return null;

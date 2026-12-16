@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { compareVertices } from "./audit-figma-diff.mjs";
@@ -292,12 +293,13 @@ export function runSelfTest({
       mkdirSync(symOutside, { recursive: true });
       writeFileSync(join(symRepo, "packages/web/src/a.css"), ".a { color: red; }\n");
       writeFileSync(join(symOutside, "KEEP"), "keep");
-      symlinkSync(symOutside, join(symRepo, "reports"), "dir");
       const symTarget = join(symRepo, "packages/web");
-      assert.throws(() => runAuditPipeline({ target: symTarget, outDir: join(symRepo, "reports/dsaf") }), /escapes repository root/);
-      assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/x.sarif") }), /escapes repository root/);
-      assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/KEEP") }), /escapes repository root/);
-      assert.deepEqual([readdirSync(symOutside), readFileSync(join(symOutside, "KEEP"), "utf8")], [["KEEP"], "keep"], "nothing was written through the symlink");
+      if (trySymlink(symOutside, join(symRepo, "reports"), "dir")) {
+        assert.throws(() => runAuditPipeline({ target: symTarget, outDir: join(symRepo, "reports/dsaf") }), /escapes repository root/);
+        assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/x.sarif") }), /escapes repository root/);
+        assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/KEEP") }), /escapes repository root/);
+        assert.deepEqual([readdirSync(symOutside), readFileSync(join(symOutside, "KEEP"), "utf8")], [["KEEP"], "keep"], "nothing was written through the symlink");
+      }
       runAuditPipeline({ target: symTarget, outDir: join(symRepo, "out/dsaf"), sarifPath: join(symRepo, "out/x.sarif") });
       assert.ok(existsSync(join(symRepo, "out/dsaf/audit-summary.json")) && existsSync(join(symRepo, "out/x.sarif")), "a plain repository directory outside the target is still a valid output place");
     }
@@ -449,16 +451,18 @@ export function runSelfTest({
     // Round 10 regression (R10-A1-03): --scope must reject parent traversal, escaping symlinks, and regular files before creating outDir
     const r10Outside = join(scratch, "r10-outside");
     mkdirSync(r10Outside, { recursive: true });
-    symlinkSync(r10Outside, join(sameLineDir, "escape-link"));
+    const r10SymOk = trySymlink(r10Outside, join(sameLineDir, "escape-link"), "dir");
     const r10EscOut = join(scratch, "r10-esc-out");
     assert.throws(
       () => runAuditPipeline({ target: join(sameLineDir, "src"), scope: "..", outDir: r10EscOut }),
       /escapes target root/
     );
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, scope: "escape-link", outDir: r10EscOut }),
-      /escapes target root/
-    );
+    if (r10SymOk) {
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, scope: "escape-link", outDir: r10EscOut }),
+        /escapes target root/
+      );
+    }
     assert.throws(
       () => runAuditPipeline({ target: sameLineDir, scope: "src/dual.css", outDir: r10EscOut }),
       /not a directory/
@@ -478,20 +482,21 @@ export function runSelfTest({
 
     // Round 12 regression (R12-A1-01 & R12-A1-05): symlinked target + canonical realpath --scope must not emit ../ URIs; file target must throw clean directory error
     const r12RepoLink = join(scratch, "r12-repo-link");
-    symlinkSync(scopedRepo, r12RepoLink);
-    const r12RealWeb = realpathSync(join(scopedRepo, "packages/web"));
-    const r12Out = join(scratch, "r12-out");
-    const r12Sarif = join(r12Out, "r12.sarif");
-    const r12Sum = runAuditPipeline({ target: r12RepoLink, scope: r12RealWeb, outDir: r12Out, sarifPath: r12Sarif });
-    assert.equal(r12Sum.ciFindings[0].file, "packages/web/src/app.css");
-    const r12SarifJson = JSON.parse(readFileSync(r12Sarif, "utf8"));
-    assert.equal(
-      r12SarifJson.runs[0].results.every((r) => !r.locations[0].physicalLocation.artifactLocation.uri.startsWith("../")),
-      true,
-      "SARIF artifact URIs must not contain ../ traversal under symlinked target + canonical scope"
-    );
-    const r12RootSum = runAuditPipeline({ target: r12RepoLink, scope: realpathSync(scopedRepo) });
-    assert.equal(r12RootSum.ciFindings.every((f) => !f.file.startsWith("../")), true);
+    if (trySymlink(scopedRepo, r12RepoLink, "dir")) {
+      const r12RealWeb = realpathSync(join(scopedRepo, "packages/web"));
+      const r12Out = join(scratch, "r12-out");
+      const r12Sarif = join(r12Out, "r12.sarif");
+      const r12Sum = runAuditPipeline({ target: r12RepoLink, scope: r12RealWeb, outDir: r12Out, sarifPath: r12Sarif });
+      assert.equal(r12Sum.ciFindings[0].file, "packages/web/src/app.css");
+      const r12SarifJson = JSON.parse(readFileSync(r12Sarif, "utf8"));
+      assert.equal(
+        r12SarifJson.runs[0].results.every((r) => !r.locations[0].physicalLocation.artifactLocation.uri.startsWith("../")),
+        true,
+        "SARIF artifact URIs must not contain ../ traversal under symlinked target + canonical scope"
+      );
+      const r12RootSum = runAuditPipeline({ target: r12RepoLink, scope: realpathSync(scopedRepo) });
+      assert.equal(r12RootSum.ciFindings.every((f) => !f.file.startsWith("../")), true);
+    }
     assert.throws(() => runAuditPipeline({ target: join(scopedRepo, "packages/web/src/app.css") }), /not a directory/);
 
     // Round 15 regression (R15-A1-05): directory passed to --figma must fail before creating outDir
@@ -588,20 +593,21 @@ export function runSelfTest({
     const r20Real = join(scratch, "r20-real");
     const r20Link = join(scratch, "r20-link");
     mkdirSync(r20Real, { recursive: true });
-    symlinkSync(r20Real, r20Link);
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, outDir: r20Link, sarifPath: join(r20Real, "audit-summary.json") }),
-      /Output path collision/
-    );
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, sarifPath: join(r20Link, "rep.out"), htmlPath: join(r20Real, "rep.out") }),
-      /Output path collision/
-    );
-    assert.throws(
-      () => runAuditPipeline({ target: sameLineDir, outDir: join(r20Link, "sub"), sarifPath: join(r20Real, "sub") }),
-      /Output path collision/
-    );
-    assert.equal(existsSync(join(r20Real, "sub")), false, "Symlink parent collision with non-existent child must abort before creating sub");
+    if (trySymlink(r20Real, r20Link, "dir")) {
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, outDir: r20Link, sarifPath: join(r20Real, "audit-summary.json") }),
+        /Output path collision/
+      );
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, sarifPath: join(r20Link, "rep.out"), htmlPath: join(r20Real, "rep.out") }),
+        /Output path collision/
+      );
+      assert.throws(
+        () => runAuditPipeline({ target: sameLineDir, outDir: join(r20Link, "sub"), sarifPath: join(r20Real, "sub") }),
+        /Output path collision/
+      );
+      assert.equal(existsSync(join(r20Real, "sub")), false, "Symlink parent collision with non-existent child must abort before creating sub");
+    }
     assert.doesNotMatch(
       renderCheckSummary({
         passed: true,
@@ -664,30 +670,34 @@ export function runSelfTest({
     const r24Secret = join(r24OutsideDir, "secret.txt");
     writeFileSync(r24Secret, "KEEP_ME\n");
     const r24OutLink = join(r23App, "out-sym");
-    symlinkSync(r24OutsideDir, r24OutLink);
-    assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutLink }), /symlinked output path/i);
-    assert.equal(existsSync(join(r24OutsideDir, "recon.json")), false);
+    if (trySymlink(r24OutsideDir, r24OutLink, "dir")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutLink }), /symlinked output path/i);
+      assert.equal(existsSync(join(r24OutsideDir, "recon.json")), false);
+    }
 
     const r24SarifLink = join(r23App, "sym.sarif");
-    symlinkSync(r24Secret, r24SarifLink);
-    assert.throws(() => runAuditPipeline({ target: r23App, sarifPath: r24SarifLink }), /symlinked output path/i);
-    assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    if (trySymlink(r24Secret, r24SarifLink, "file")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, sarifPath: r24SarifLink }), /symlinked output path/i);
+      assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    }
 
     const r24OutWithSymFile = join(scratch, "r24-out-res-sym");
     mkdirSync(r24OutWithSymFile, { recursive: true });
-    symlinkSync(r24Secret, join(r24OutWithSymFile, "recon.json"));
-    assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutWithSymFile }), /symlinked output path/i);
-    assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    if (trySymlink(r24Secret, join(r24OutWithSymFile, "recon.json"), "file")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, outDir: r24OutWithSymFile }), /symlinked output path/i);
+      assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    }
 
     const r24ColDir = join(scratch, "r24-res-col");
     mkdirSync(r24ColDir, { recursive: true });
     const r24TargetSarif = join(scratch, "r24-col.sarif");
     writeFileSync(r24TargetSarif, "sarif\n");
-    symlinkSync(r24TargetSarif, join(r24ColDir, "audit-summary.json"));
-    assert.throws(
-      () => runAuditPipeline({ target: r23App, outDir: r24ColDir, sarifPath: r24TargetSarif }),
-      /Output path collision/
-    );
+    if (trySymlink(r24TargetSarif, join(r24ColDir, "audit-summary.json"), "file")) {
+      assert.throws(
+        () => runAuditPipeline({ target: r23App, outDir: r24ColDir, sarifPath: r24TargetSarif }),
+        /Output path collision/
+      );
+    }
 
     const r24SbDir = join(scratch, "r24-sb-dir");
     const r24EmptyUrlDir = join(scratch, "r24-empty-url-dir");
@@ -753,13 +763,15 @@ export function runSelfTest({
     assert.equal(existsSync(r24AbortOut), false, "R25 invalid upfront params must exit 2 without creating --out");
 
     const r25HtmlLink = join(r23App, "sym.html");
-    symlinkSync(r24Secret, r25HtmlLink);
-    assert.throws(() => runAuditPipeline({ target: r23App, htmlPath: r25HtmlLink }), /symlinked output path/i);
-    assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    if (trySymlink(r24Secret, r25HtmlLink, "file")) {
+      assert.throws(() => runAuditPipeline({ target: r23App, htmlPath: r25HtmlLink }), /symlinked output path/i);
+      assert.equal(readFileSync(r24Secret, "utf8"), "KEEP_ME\n");
+    }
 
     const r25PipeCliSym = join(scratch, "r25-pipe-cli-sym.mjs");
-    symlinkSync(r25PipeSelf, r25PipeCliSym);
-    assert.equal(spawnSync(process.execPath, [r25PipeCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(r25PipeSelf, r25PipeCliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25PipeCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 27 (A1-M1): --url <dir> accepts only top-level regular .html/.htm files (matching audit-runtime) and aborts before creating --out
     const r27SubHtml = join(scratch, "r27-sub-html");
@@ -771,8 +783,8 @@ export function runSelfTest({
     mkdirSync(r27BrokenUrlDir, { recursive: true });
     writeFileSync(join(r27SubHtml, "sub/index.html"), "<html><body>sub</body></html>");
     writeFileSync(join(r27TxtOnly, "notes.txt"), "not html");
-    symlinkSync(join(scratch, "missing-r27.html"), join(r27BrokenUrlDir, "broken.html"));
-    for (const badUrlDir of [r27SubHtml, r27TxtOnly, r27BrokenUrlDir]) {
+    const r27BrokenOk = trySymlink(join(scratch, "missing-r27.html"), join(r27BrokenUrlDir, "broken.html"), "file", true);
+    for (const badUrlDir of [r27SubHtml, r27TxtOnly, ...(r27BrokenOk ? [r27BrokenUrlDir] : [])]) {
       const r27Run = spawnSync(
         process.execPath,
         [r25PipeSelf, r23App, "--url", badUrlDir, "--out", r27AbortOut],
@@ -864,24 +876,26 @@ export function runSelfTest({
       const r33SymFileRepo = join(scratch, "r33-sym-personas-file");
       mkdirSync(join(r33SymFileRepo, ".dsaf"), { recursive: true });
       writeFileSync(join(r33SymFileRepo, "index.html"), "<main><h1>Ok</h1></main>\n");
-      symlinkSync(r33ExtJson, join(r33SymFileRepo, ".dsaf/personas.json"));
-      assert.throws(
-        () => runAuditPipeline({ target: r33SymFileRepo }),
-        /symlinks are not allowed|outside target root/i,
-        "R33 A1-M2: escaping .dsaf/personas.json symlink must be rejected"
-      );
+      if (trySymlink(r33ExtJson, join(r33SymFileRepo, ".dsaf/personas.json"), "file")) {
+        assert.throws(
+          () => runAuditPipeline({ target: r33SymFileRepo }),
+          /symlinks are not allowed|outside target root/i,
+          "R33 A1-M2: escaping .dsaf/personas.json symlink must be rejected"
+        );
+      }
       const r33ExtDir = join(scratch, "r33-ext-dsaf-dir");
       mkdirSync(r33ExtDir, { recursive: true });
       writeFileSync(join(r33ExtDir, "personas.json"), JSON.stringify({ personas: [{ id: "P01", name: "LeakedDir" }] }));
       const r33SymDirRepo = join(scratch, "r33-sym-personas-dir");
       mkdirSync(r33SymDirRepo, { recursive: true });
       writeFileSync(join(r33SymDirRepo, "index.html"), "<main><h1>Ok</h1></main>\n");
-      symlinkSync(r33ExtDir, join(r33SymDirRepo, ".dsaf"));
-      assert.throws(
-        () => runAuditPipeline({ target: r33SymDirRepo }),
-        /symlinks are not allowed|outside target root/i,
-        "R33 A1-M2: symlinked .dsaf directory must be rejected"
-      );
+      if (trySymlink(r33ExtDir, join(r33SymDirRepo, ".dsaf"), "dir")) {
+        assert.throws(
+          () => runAuditPipeline({ target: r33SymDirRepo }),
+          /symlinks are not allowed|outside target root/i,
+          "R33 A1-M2: symlinked .dsaf directory must be rejected"
+        );
+      }
 
       // R37 (R36-A1-L1): invalid scorecard type or weight mismatch must fail upfront with exit 2 before mkdirSync
       const r37AbortOut = join(scratch, "r37-abort-out");
@@ -1206,13 +1220,7 @@ export function runSelfTest({
       writeFileSync(join(repoDir, "package.json"), JSON.stringify({ name: "r155-app" }));
       const outsideHtml = join(outDir, "secret.html");
       writeFileSync(outsideHtml, "<!doctype html><html><body>secret</body></html>\n");
-      let linked = true;
-      try {
-        symlinkSync(outsideHtml, join(distDir, "escape.html"));
-      } catch {
-        linked = false;
-      }
-      if (linked) {
+      if (trySymlink(outsideHtml, join(distDir, "escape.html"), "file")) {
         assert.throws(
           () => runAuditPipeline({ target: repoDir, url: distDir }),
           /Runtime --url directory contains no HTML files/,
@@ -2009,12 +2017,13 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         mkdirSync(r14OutDmDir, { recursive: true });
         writeFileSync(join(r14OutDmDir, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n  ink: \"#0f172a\"\n---\n# Escaped\n");
         const r14SymDmDir = join(r10PipeRoot, "sym-dm-dir");
-        symlinkSync(r14OutDmDir, r14SymDmDir);
-        assert.throws(
-          () => runAuditPipeline({ target: r10PipeRoot, designMdPath: join(r14SymDmDir, "DESIGN.md") }),
-          /Refusing DESIGN\.md outside workspace root/,
-          "R14-SEC-M3: runAuditPipeline must reject regular DESIGN.md inside symlinked subdir escaping repo"
-        );
+        if (trySymlink(r14OutDmDir, r14SymDmDir, "dir")) {
+          assert.throws(
+            () => runAuditPipeline({ target: r10PipeRoot, designMdPath: join(r14SymDmDir, "DESIGN.md") }),
+            /Refusing DESIGN\.md outside workspace root/,
+            "R14-SEC-M3: runAuditPipeline must reject regular DESIGN.md inside symlinked subdir escaping repo"
+          );
+        }
 
         // R15-SEC-L2: symlinked external dir containing its own .git must also be rejected
         const r15ExtGitDm = join(scratch, "r15-ext-git-dm");
@@ -2022,12 +2031,13 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(r15ExtGitDm, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n  ink: \"#0f172a\"\n---\n# ExtGit\n");
         const r15ExtGitLink = join(scratch, "r15-host", "sym-ext-git");
         mkdirSync(join(scratch, "r15-host"), { recursive: true });
-        symlinkSync(r15ExtGitDm, r15ExtGitLink);
-        assert.throws(
-          () => runAuditPipeline({ target: r10PipeRoot, designMdPath: r15ExtGitLink }),
-          /Refusing DESIGN\.md outside workspace root/,
-          "R15-SEC-L2: symlinked dir with own .git must be rejected when escaping non-symlink ancestor"
-        );
+        if (trySymlink(r15ExtGitDm, r15ExtGitLink, "dir")) {
+          assert.throws(
+            () => runAuditPipeline({ target: r10PipeRoot, designMdPath: r15ExtGitLink }),
+            /Refusing DESIGN\.md outside workspace root/,
+            "R15-SEC-L2: symlinked dir with own .git must be rejected when escaping non-symlink ancestor"
+          );
+        }
 
         // R15-ENG-M2: locking "profile" with profile unset allows default audit CLI while rejecting explicit --profile
         const r15PipeLockDir = join(scratch, "r15-pipe-lock-unset");
@@ -2097,12 +2107,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r16BrandOutside = join(r16BrandOutDir, "secret-brand.md");
       writeFileSync(r16BrandOutside, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Brand\n");
       const r16BrandSym = join(r16RegDir, "brand-link.md");
-      let r16BrandSymMade = false;
-      try {
-        symlinkSync(r16BrandOutside, r16BrandSym);
-        r16BrandSymMade = true;
-      } catch {}
-      if (r16BrandSymMade) {
+      if (trySymlink(r16BrandOutside, r16BrandSym, "file")) {
         assert.throws(
           () => runAuditPipeline({ target: r16RegDir, brandPath: r16BrandSym }),
           /outside|Refusing DESIGN\.md/i,

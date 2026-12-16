@@ -25,12 +25,13 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { mergeCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -949,9 +950,10 @@ function runSelfTest() {
     assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "auto-discovered absolute extends outside repo must be rejected");
     w("repo/dsaf.config.json", { extends: "@evil/pkg" });
     assert.throws(() => loadConfig(join(root, "repo")), /cannot resolve "extends"/, "node_modules walk stops at repository root");
-    symlinkSync(join(root, "outside-org/dsaf.config.json"), join(root, "repo/sym-ext.json"));
-    w("repo/dsaf.config.json", { extends: "./sym-ext.json" });
-    assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "symlinked extends escaping repo must be rejected");
+    if (trySymlink(join(root, "outside-org/dsaf.config.json"), join(root, "repo/sym-ext.json"), "file")) {
+      w("repo/dsaf.config.json", { extends: "./sym-ext.json" });
+      assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "symlinked extends escaping repo must be rejected");
+    }
     w("repo/huge.json", JSON.stringify({ ignores: ["a/".repeat(300000)] }));
     w("repo/dsaf.config.json", { extends: "./huge.json" });
     assert.throws(() => loadConfig(join(root, "repo")), /256 KiB/, "oversized config must be rejected");
@@ -959,8 +961,9 @@ function runSelfTest() {
     const explicitCfg = loadConfig(join(root, "repo"), { configPath: join(root, "repo/dsaf.config.json") });
     assert.equal(explicitCfg.profile, "wcag22-aa", "explicit --config may extend outside repository root");
     rmSync(join(root, "repo/dsaf.config.json"));
-    symlinkSync(join(root, "outside-org/dsaf.config.json"), join(root, "repo/dsaf.config.json"));
-    assert.throws(() => loadConfig(join(root, "repo")), /outside repository root/, "symlinked dsaf.config.json escaping repo must be rejected");
+    if (trySymlink(join(root, "outside-org/dsaf.config.json"), join(root, "repo/dsaf.config.json"), "file")) {
+      assert.throws(() => loadConfig(join(root, "repo")), /outside repository root/, "symlinked dsaf.config.json escaping repo must be rejected");
+    }
 
     const m = ignoreMatcher({ ignores: ["legacy/**", "**/*.gen.css", "docs/"] });
     assert.deepEqual(

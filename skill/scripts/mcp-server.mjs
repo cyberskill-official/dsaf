@@ -1862,7 +1862,7 @@ export function createFrameReader(onMessage, onError) {
             tentativeNdjsonHeaderDiscard &&
             !discardLineHasColon &&
             ((discardLineMayBeCoreHeader && /^[ \t]*:/.test(rawLineNoNl)) ||
-              (!discardLinePrefixNonEmpty && /^Content-(?:Length|Type)[ \t]*:/i.test(lineStr)))
+              (!discardLinePrefixNonEmpty && /^Content-(?:Length|Type)[ \t]*:/i.test(lineStr.replace(/^\xef\xbb\xbf/, ""))))
           ) {
             tentativeNdjsonHeaderDiscard = false;
           }
@@ -1961,25 +1961,39 @@ export function createFrameReader(onMessage, onError) {
         continue;
       }
 
-      let lead = 0;
-      while (lead < buf.length) {
-        if (buf[lead] === 0x0d || buf[lead] === 0x0a) {
-          lead++;
-          continue;
-        }
-        if (buf[lead] === 0x20 || buf[lead] === 0x09) {
-          let j = lead;
-          while (j < buf.length && (buf[j] === 0x20 || buf[j] === 0x09)) j++;
-          if (j < buf.length && (buf[j] === 0x0a || buf[j] === 0x0d)) {
-            lead = buf[j] === 0x0d && j + 1 < buf.length && buf[j + 1] === 0x0a ? j + 2 : j + 1;
+      const stripLeadingBlankLines = () => {
+        let lead = 0;
+        while (lead < buf.length) {
+          if (buf[lead] === 0x0d || buf[lead] === 0x0a) {
+            lead++;
             continue;
           }
+          if (buf[lead] === 0x20 || buf[lead] === 0x09) {
+            let j = lead;
+            while (j < buf.length && (buf[j] === 0x20 || buf[j] === 0x09)) j++;
+            if (j < buf.length && (buf[j] === 0x0a || buf[j] === 0x0d)) {
+              lead = buf[j] === 0x0d && j + 1 < buf.length && buf[j + 1] === 0x0a ? j + 2 : j + 1;
+              continue;
+            }
+          }
+          break;
         }
-        break;
-      }
-      if (lead > 0) {
-        buf = buf.subarray(lead);
-        resyncAtBoundary = true;
+        if (lead > 0) {
+          buf = buf.subarray(lead);
+          resyncAtBoundary = true;
+        }
+      };
+      stripLeadingBlankLines();
+      if (buf.length === 0) break;
+      if (
+        (!awaitingHeaderResync || resyncAtBoundary) &&
+        buf.length >= 3 &&
+        buf[0] === 0xef &&
+        buf[1] === 0xbb &&
+        buf[2] === 0xbf
+      ) {
+        buf = buf.subarray(3);
+        stripLeadingBlankLines();
         if (buf.length === 0) break;
       }
 
@@ -1989,7 +2003,9 @@ export function createFrameReader(onMessage, onError) {
         let hdrMatch = null;
         let rm;
         while ((rm = resyncHdrRe.exec(latin)) !== null) {
-          const atBound = rm.index === 0 ? resyncAtBoundary : /[\r\n}\]]/.test(latin[rm.index - 1]);
+          const hasBomBefore = rm.index >= 3 && latin.slice(rm.index - 3, rm.index) === "\xef\xbb\xbf";
+          const boundIdx = hasBomBefore ? rm.index - 3 : rm.index;
+          const atBound = boundIdx === 0 ? resyncAtBoundary : /[\r\n}\]]/.test(latin[boundIdx - 1]);
           if (atBound) {
             hdrMatch = rm;
             break;
@@ -2308,7 +2324,7 @@ export function createFrameReader(onMessage, onError) {
         pendingBodyNeed = totalNeed;
         break;
       }
-      const bodyStr = buf.subarray(hdrEnd + sepLen, totalNeed).toString("utf8").replace(/^\uFEFF/, "");
+      const bodyStr = buf.subarray(hdrEnd + sepLen, totalNeed).toString("utf8").trimStart().replace(/^\uFEFF/, "");
       buf = buf.subarray(totalNeed);
       let parsedBody;
       try {

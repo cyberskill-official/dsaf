@@ -21,6 +21,7 @@ export function runSelfTest({
   applyFloorFixes,
   buildOrderedFocusRingPrefix,
   hasSymlinkSegmentWithinRoot,
+  isWithinRootDir,
   planFloorFixes,
   stripRawCondFromFocusArbitrary,
 }) {
@@ -4143,6 +4144,133 @@ export function runSelfTest({
         const dmCleanRes = applyFloorFixes(dmCleanDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
         assert.equal(dmCleanRes.filesModified, 1, "C6-01 clean control: UTF-8 DESIGN.md still fixes");
         assert.equal(dmCleanRes.afterFloor, 0);
+      }
+
+      // C7-06, C7-13, L3: programmatic config/waivers auto-loading (respecting explicit null), 5MB DESIGN.md cap,
+      // binary/unreadable DESIGN.md suppression under warn/off, and case-safe isWithinRootDir
+      {
+        const dmBadOrder7 = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+
+        // C7-06 (config auto-load + explicit config: null)
+        const c706CfgDir = join(scratch, "c706-auto-cfg");
+        mkdirSync(c706CfgDir, { recursive: true });
+        writeFileSync(join(c706CfgDir, "DESIGN.md"), dmBadOrder7, "utf8");
+        writeFileSync(
+          join(c706CfgDir, "dsaf.config.json"),
+          JSON.stringify({ rules: { "dsaf/design-md-section-order": "warn" } })
+        );
+        const autoWarnPlan = planFloorFixes(c706CfgDir, { dsCss: false });
+        assert.equal(autoWarnPlan.filesPlanned, 0, "C7-06: programmatic planFloorFixes must auto-load dsaf.config.json warn demotion");
+        const autoWarnApply = applyFloorFixes(c706CfgDir, { dryRun: false, dsCss: false });
+        assert.equal(autoWarnApply.filesModified, 0, "C7-06: programmatic applyFloorFixes must respect auto-loaded dsaf.config.json");
+        const explicitNullCfgPlan = planFloorFixes(c706CfgDir, { dsCss: false, config: null });
+        assert.equal(explicitNullCfgPlan.filesPlanned, 1, "C7-06 control: explicit config: null must skip auto-loading dsaf.config.json");
+
+        writeFileSync(
+          join(c706CfgDir, "dsaf.config.json"),
+          JSON.stringify({ rules: { "dsaf/design-md-section-order": "off" } })
+        );
+        assert.equal(planFloorFixes(c706CfgDir, { dsCss: false }).filesPlanned, 0, "C7-06: auto-loaded off rule skips DESIGN.md");
+
+        // C7-06 (waivers auto-load with collectWaiverCustomRules + explicit waivers: null)
+        const c706WDir = join(scratch, "c706-auto-waivers");
+        mkdirSync(join(c706WDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(c706WDir, "DESIGN.md"), dmBadOrder7, "utf8");
+        writeFileSync(
+          join(c706WDir, "dsaf.config.json"),
+          JSON.stringify({
+            customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }],
+          })
+        );
+        writeFileSync(
+          join(c706WDir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/design-md-section-order",
+                files: ["DESIGN.md"],
+                owner: "docs-team",
+                reason: "Intentional narrative section order for C7-06 programmatic auto-load test",
+              },
+              {
+                rule: "custom/no-ml",
+                files: ["src/a.css"],
+                owner: "ui-team",
+                reason: "Legacy custom rule waiver validated via collectWaiverCustomRules",
+              },
+            ],
+          })
+        );
+        writeFileSync(join(c706WDir, "src.css"), ".ok { color: inherit; }\n");
+        const autoWaivedPlan = planFloorFixes(c706WDir, { dsCss: false });
+        assert.equal(autoWaivedPlan.filesPlanned, 0, "C7-06: programmatic planFloorFixes must auto-load waivers & collectWaiverCustomRules");
+        const autoWaivedApply = applyFloorFixes(c706WDir, { dryRun: false, dsCss: false });
+        assert.equal(autoWaivedApply.filesModified, 0, "C7-06: programmatic applyFloorFixes must respect auto-loaded waivers");
+        const explicitNullWaiverPlan = planFloorFixes(c706WDir, { dsCss: false, waivers: null });
+        assert.equal(explicitNullWaiverPlan.filesPlanned, 1, "C7-06 control: explicit waivers: null must skip auto-loading waivers");
+
+        // C7-13: >5 MB DESIGN.md reports oversized (manualSkipped) instead of silent catch {}
+        const c713HugeDir = join(scratch, "c713-huge-dm");
+        mkdirSync(c713HugeDir, { recursive: true });
+        writeFileSync(join(c713HugeDir, "DESIGN.md"), `# Huge\n${"x".repeat(5_100_000)}\n`, "utf8");
+        const c713HugePlan = planFloorFixes(c713HugeDir, { dsCss: false });
+        assert.equal(c713HugePlan.filesPlanned, 0);
+        assert.equal(
+          c713HugePlan.manualSkipped.some((m) => m.file === "DESIGN.md" && m.ruleId === "size" && /5000000/.test(m.reason)),
+          true,
+          `C7-13: >5 MB DESIGN.md must report oversized manualSkipped with 5000000 cap, got ${JSON.stringify(c713HugePlan.manualSkipped)}`
+        );
+
+        // C7-13: suppress manualSkipped for binary/unreadable DESIGN.md when dsaf/design-md-section-order is "warn" or "off"
+        const c713BinDir = join(scratch, "c713-bin-dm");
+        mkdirSync(c713BinDir, { recursive: true });
+        writeFileSync(join(c713BinDir, "DESIGN.md"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        const binWarnPlan = planFloorFixes(c713BinDir, {
+          dsCss: false,
+          config: { rules: { "dsaf/design-md-section-order": "warn" } },
+        });
+        assert.equal(binWarnPlan.manualSkipped.length, 0, "C7-13: binary DESIGN.md under warn rule must suppress manualSkipped");
+        const binOffPlan = planFloorFixes(c713BinDir, {
+          dsCss: false,
+          config: { rules: { "dsaf/design-md-section-order": "off" } },
+        });
+        assert.equal(binOffPlan.manualSkipped.length, 0, "C7-13: binary DESIGN.md under off rule must suppress manualSkipped");
+        const binDefaultPlan = planFloorFixes(c713BinDir, { dsCss: false });
+        assert.equal(
+          binDefaultPlan.manualSkipped.some((m) => m.file === "DESIGN.md" && /binary/i.test(m.reason)),
+          true,
+          "C7-13 clean control: binary DESIGN.md with active rule still reports manualSkipped"
+        );
+
+        // L3: isWithinRootDir folds case on darwin/win32 when falling back to resolve()
+        const l3RootRaw = join(scratch, "L3CaseRoot");
+        mkdirSync(l3RootRaw, { recursive: true });
+        const l3Root = realpathSync(l3RootRaw);
+        const l3MissingChild = join(l3Root.toLowerCase(), "missing-sub", "file.css");
+        const l3GhostRoot = join(scratch, "L3GhostRoot");
+        const l3GhostChild = join(l3GhostRoot.toLowerCase(), "missing-sub", "file.css");
+        const expectedCaseContain = process.platform === "darwin" || process.platform === "win32";
+        assert.equal(
+          isWithinRootDir(l3Root, l3MissingChild),
+          expectedCaseContain,
+          "L3: isWithinRootDir must fold case on darwin/win32 resolve fallback for canonical root"
+        );
+        assert.equal(
+          isWithinRootDir(l3GhostRoot, l3GhostChild),
+          expectedCaseContain,
+          "L3: isWithinRootDir must fold case on darwin/win32 when both paths fall back to resolve()"
+        );
+        assert.equal(isWithinRootDir(l3Root, join(l3Root, "..", "outside.css")), false, "L3 control: parent escape still rejected");
       }
     }
 

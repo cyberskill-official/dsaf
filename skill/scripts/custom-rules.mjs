@@ -609,7 +609,10 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
     } else if (src[i] === '"' || src[i] === "'") {
       const q = src[i];
       let k = i + 1;
-      while (k < src.length && src[k] !== q && src[k] !== "\n") k += src[k] === "\\" ? 2 : 1;
+      while (k < src.length && src[k] !== q && src[k] !== "\n") {
+        if (src[k] === "\\") k += src[k + 1] === "\r" && src[k + 2] === "\n" ? 3 : 2;
+        else k++;
+      }
       s += src.slice(i, k + 1);
       i = k + 1;
     } else {
@@ -745,6 +748,12 @@ async function runSelfTest() {
   assert.deepEqual(ml(".a {\n  .b-#{$n} {\n    color: var(--x);\n  }\n  margin-left: 1px;\n}\n.c {\n  #{$prop}: 3px;\n  margin-left: 2px;\n}\n.d {\n  margin-left: 3px;\n}\n"), [5, 9, 12]);
   assert.deepEqual(ml(".e {\n  width: #{map-get($m, #{$k})}px;\n  margin-left: 4px;\n  .f-#{$a}-#{$b} { margin-left: 5px; }\n}\n.g { content: \"#{$s}}\"; margin-left: 8px; }\n.h { margin-left: if($c, #{$a}, 9px); }\n"), [3, 4, 6, 7]);
   assert.deepEqual(ml(".@{name} {\n  @{prop}: 1px;\n  margin-left: 1px;\n  .x-@{name} { margin-left: 2px; }\n}\n.j { background: url(\"@{base}/i.png\"); margin-left: 3px; }\n"), [3, 4, 6]);
+  // S7-08: CRLF line continuation \\\r\n inside CSS strings does not break comment stripping.
+  assert.deepEqual(
+    extractStylesheetDeclarations('.a {\r\n  content: "x\\\r\n  /* ";\r\n  margin-left: 8px;\r\n}\r\n/* */').map((d) => `${d.line}:${d.property}:${d.value}`),
+    ['2:content:"x\\ /* "', "4:margin-left:8px"],
+    "S7-08: CRLF escape inside CSS string preserves subsequent declarations"
+  );
 
   // Compiled rules: meta, scope and each matcher.
   const [decl, elem, tok] = ok([

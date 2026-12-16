@@ -7,13 +7,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -883,30 +883,37 @@ export function runSelfTest({
     mkdirSync(r25Outside, { recursive: true });
     const r25OutTarget = join(r25Outside, "secret.json");
     writeFileSync(r25OutTarget, "{}", "utf8");
-    symlinkSync(r25OutTarget, join(r25Repo, "live-leaf.json"));
-    symlinkSync(join(r25Outside, "missing.json"), join(r25Repo, "broken-leaf.json"));
-    symlinkSync(r25Outside, join(r25Repo, "esc-dir"));
-    assert.throws(() => assertWritableOutputFile(join(r25Repo, "live-leaf.json"), "--out"), /Refusing symlinked output path/);
-    assert.throws(() => assertWritableOutputFile(join(r25Repo, "broken-leaf.json"), "--out"), /Refusing symlinked output path/);
-    assert.throws(() => assertWritableOutputFile(join(r25Repo, "esc-dir/out.json"), "--out", { rootDir: r25Repo }), /escapes repository root/);
-    assert.throws(() => assertWritableOutputDir(join(r25Repo, "esc-dir"), "--out"), /Refusing symlinked output path/);
+    if (trySymlink(r25OutTarget, join(r25Repo, "live-leaf.json"), "file")) {
+      assert.throws(() => assertWritableOutputFile(join(r25Repo, "live-leaf.json"), "--out"), /Refusing symlinked output path/);
+    }
+    if (trySymlink(join(r25Outside, "missing.json"), join(r25Repo, "broken-leaf.json"), "file", true)) {
+      assert.throws(() => assertWritableOutputFile(join(r25Repo, "broken-leaf.json"), "--out"), /Refusing symlinked output path/);
+    }
+    const r25EscDirOk = trySymlink(r25Outside, join(r25Repo, "esc-dir"), "dir");
+    if (r25EscDirOk) {
+      assert.throws(() => assertWritableOutputFile(join(r25Repo, "esc-dir/out.json"), "--out", { rootDir: r25Repo }), /escapes repository root/);
+      assert.throws(() => assertWritableOutputDir(join(r25Repo, "esc-dir"), "--out"), /Refusing symlinked output path/);
+    }
     assert.equal(isDirectCliEntry(CI_REPORT_MODULE_URL, resolve(fileURLToPath(CI_REPORT_MODULE_URL))), true);
     const r25SelfSym = join(r25Repo, "ci-report-sym.mjs");
-    symlinkSync(fileURLToPath(CI_REPORT_MODULE_URL), r25SelfSym);
-    assert.equal(isDirectCliEntry(CI_REPORT_MODULE_URL, r25SelfSym), true);
+    if (trySymlink(fileURLToPath(CI_REPORT_MODULE_URL), r25SelfSym, "file")) {
+      assert.equal(isDirectCliEntry(CI_REPORT_MODULE_URL, r25SelfSym), true);
+    }
 
     // Round 26 regressions (A2-H1 symlinked rootDir containment + A2-M9 '24 contraction waiver)
     const r26SymRoot = join(r25SecDir, "sym-repo");
-    symlinkSync(r25Repo, r26SymRoot);
     const realRepo = realpathSync(r25Repo);
-    assert.throws(
-      () => assertWritableOutputFile(join(realRepo, "esc-dir/pwn.json"), "--out", { rootDir: r26SymRoot }),
-      /escapes repository root/
-    );
-    assert.throws(
-      () => assertWritableOutputDir(join(realRepo, "esc-dir/sub"), "--out-dir", { rootDir: r26SymRoot }),
-      /escapes repository root/
-    );
+    const r26SymRootOk = trySymlink(r25Repo, r26SymRoot, "dir");
+    if (r25EscDirOk && r26SymRootOk) {
+      assert.throws(
+        () => assertWritableOutputFile(join(realRepo, "esc-dir/pwn.json"), "--out", { rootDir: r26SymRoot }),
+        /escapes repository root/
+      );
+      assert.throws(
+        () => assertWritableOutputDir(join(realRepo, "esc-dir/sub"), "--out-dir", { rootDir: r26SymRoot }),
+        /escapes repository root/
+      );
+    }
     const r26YearProse = '<p>Class of \'24</p> <!-- hidden comment --> {/* dsaf-ignore dsaf/important-override -- intentional override */}';
     assert.doesNotMatch(stripCommentsPreservingLines(r26YearProse), /hidden comment/);
     assert.equal(parseInlineIgnores(r26YearProse).length, 1);
@@ -924,16 +931,18 @@ export function runSelfTest({
     assert.equal(parseInlineIgnores(r27CssInJs).length, 1);
     const r27ImpCssInJs = extractImportantStyleSurfacePreservingLines('const Box = styled.div`/* color: #111 !important; */ color: var(--fg);`;', false);
     assert.doesNotMatch(r27ImpCssInJs, /!important/);
-    const r27SarifSym = formatSarif(
-      [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
-      { repoRoot: r26SymRoot }
-    );
-    assert.equal(r27SarifSym.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "page.html");
-    const r27GhSym = formatGithubAnnotations(
-      [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
-      { repoRoot: r26SymRoot }
-    );
-    assert.match(r27GhSym, /^::error file=page\.html,/);
+    if (r26SymRootOk) {
+      const r27SarifSym = formatSarif(
+        [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
+        { repoRoot: r26SymRoot }
+      );
+      assert.equal(r27SarifSym.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "page.html");
+      const r27GhSym = formatGithubAnnotations(
+        [{ ruleId: "dsaf/no-100vw", tier: "floor", severity: "error", file: join(realRepo, "page.html"), line: 1, message: "bad" }],
+        { repoRoot: r26SymRoot }
+      );
+      assert.match(r27GhSym, /^::error file=page\.html,/);
+    }
 
     // Round 28 regressions (A2-H1 open-markup /* and // with balanced children and >8KB prose; A2-L1 <style> /* comment */ consistency)
     const r28BalancedSlashStar = 'export const Card = () => (\n  <div>\n    Pattern: foo/*\n    <span className="transition-all outline-none">Danger</span>\n    Pattern: bar*/\n  </div>\n);';
@@ -1378,8 +1387,9 @@ export function runSelfTest({
     assert.throws(() => loadWaivers(d5Root), /cannot be read as JSON/);
     rmSync(join(d5Root, ".dsaf", "waivers.json"));
     writeFileSync(join(scratch, "d5-outside.json"), JSON.stringify({ waivers: [d5Ok] }));
-    symlinkSync(join(scratch, "d5-outside.json"), join(d5Root, ".dsaf", "waivers.json"));
-    assert.throws(() => loadWaivers(d5Root), /not a link/);
+    if (trySymlink(join(scratch, "d5-outside.json"), join(d5Root, ".dsaf", "waivers.json"), "file")) {
+      assert.throws(() => loadWaivers(d5Root), /not a link/);
+    }
 
     // Round 39 (R38-A2-M1 Svelte bracketed directive in open markup cursor + R38-A2-L3 nested &:root vars-only masking):
     const r39Svelte = [
@@ -1410,12 +1420,14 @@ export function runSelfTest({
     mkdirSync(join(r41Out, "sub"), { recursive: true });
     mkdirSync(r41Root, { recursive: true });
     writeFileSync(join(r41Out, "secret.txt"), "secret");
-    symlinkSync(join(r41Out, "sub"), join(r41Root, "sym"));
-    assert.throws(
-      () => assertPathWithinRoot(r41Root, `${r41Root}/sym/../secret.txt`),
-      /escapes repository root/i,
-      "R41 A2-M6: sym/.. must resolve symlink before collapsing .. and throw escape error"
-    );
+    const r41SymOk = trySymlink(join(r41Out, "sub"), join(r41Root, "sym"), "dir");
+    if (r41SymOk) {
+      assert.throws(
+        () => assertPathWithinRoot(r41Root, `${r41Root}/sym/../secret.txt`),
+        /escapes repository root/i,
+        "R41 A2-M6: sym/.. must resolve symlink before collapsing .. and throw escape error"
+      );
+    }
     const r41Sarif = formatSarif(
       [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: r41Root, line: 1, message: "msg" }],
       { repoRoot: r41Root }
@@ -1441,12 +1453,13 @@ export function runSelfTest({
 
     // Round 43 (R42-A4-M1 alias/canonical ancestor check in assertWritableOutputTarget, R42-A4-M2 hasOwnProperty RULE_CATALOG, R42-A4-M3 finite integer lines, R42-A4-L4 ././ and file: URI):
     const r43AliasToRoot = join(scratch, "r43-alias-to-root");
-    symlinkSync(r41Root, r43AliasToRoot);
-    assert.throws(
-      () => assertWritableOutputFile(join(r43AliasToRoot, "sym", "secret.txt"), "--sarif", { rootDir: r41Root }),
-      /escapes repository root/i,
-      "R43 A4-M1: symlink alias pointing into rootDir then escaping via internal symlink must throw"
-    );
+    if (r41SymOk && trySymlink(r41Root, r43AliasToRoot, "dir")) {
+      assert.throws(
+        () => assertWritableOutputFile(join(r43AliasToRoot, "sym", "secret.txt"), "--sarif", { rootDir: r41Root }),
+        /escapes repository root/i,
+        "R43 A4-M1: symlink alias pointing into rootDir then escaping via internal symlink must throw"
+      );
+    }
     const r43ExtOut = assertWritableOutputFile(join(r41Out, "legit-ext.sarif"), "--sarif", { rootDir: r41Root });
     assert.ok(r43ExtOut.endsWith("legit-ext.sarif"));
 
@@ -7651,14 +7664,14 @@ export function runSelfTest({
       mkdirSync(join(secDir, ".git"), { recursive: true });
       mkdirSync(join(secDir, "apps", "web"), { recursive: true });
       mkdirSync(outEscape, { recursive: true });
-      symlinkSync(outEscape, join(secDir, "evil-rel"));
-      assert.throws(
-        () => assertWritableOutputFile(join(secDir, "apps", "web", "..", "..", "evil-rel", "leak.sarif"), "--sarif", { rootDir: join(secDir, "apps", "web") }),
-        /escapes repository root/,
-        "subdirectory audit must enforce enclosing git root against ../symlink escape"
-      );
-      if (process.platform !== "win32") {
-        symlinkSync(outEscape, join(secDir, "out\\dir"));
+      if (trySymlink(outEscape, join(secDir, "evil-rel"), "dir")) {
+        assert.throws(
+          () => assertWritableOutputFile(join(secDir, "apps", "web", "..", "..", "evil-rel", "leak.sarif"), "--sarif", { rootDir: join(secDir, "apps", "web") }),
+          /escapes repository root/,
+          "subdirectory audit must enforce enclosing git root against ../symlink escape"
+        );
+      }
+      if (process.platform !== "win32" && trySymlink(outEscape, join(secDir, "out\\dir"), "dir")) {
         assert.throws(
           () => assertWritableOutputFile(join(secDir, "out\\dir", "leak.sarif"), "--sarif", { rootDir: secDir }),
           /escapes repository root/,
@@ -7669,8 +7682,9 @@ export function runSelfTest({
       writeValidatedOutputFile(regTarget, "hello\n", { rootDir: join(secDir, "apps", "web") });
       assert.equal(readFileSync(regTarget, "utf8"), "hello\n");
       const symTarget = join(secDir, "apps", "web", "sym.txt");
-      symlinkSync(regTarget, symTarget);
-      assert.throws(() => writeValidatedOutputFile(symTarget, "nope", { rootDir: join(secDir, "apps", "web") }), /Refusing symlinked/);
+      if (trySymlink(regTarget, symTarget, "file")) {
+        assert.throws(() => writeValidatedOutputFile(symTarget, "nope", { rootDir: join(secDir, "apps", "web") }), /Refusing symlinked/);
+      }
 
       // Round 5 dense format checks: catalog-only schemas keep floor=0 and expose CATALOG_RULES; export/diff/inspect preserve payloads
       const manDense = formatDenseOutput({
@@ -7812,46 +7826,49 @@ export function runSelfTest({
       const shallowRealDir = join(sarifGitRoot, "packages/real-ui");
       mkdirSync(shallowRealDir, { recursive: true });
       const shallowLink = join(sarifGitRoot, "alias-ui");
-      symlinkSync(shallowRealDir, shallowLink);
-      const shallowApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
-        reportRoot: shallowLink,
-        absPath: (f) => resolve(shallowLink, f.file),
-      });
-      const shallowSarif = formatSarif(shallowApplied.active, { repoRoot: shallowLink });
-      assert.deepEqual(
-        shallowSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
-        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
-        "R14-ENG-M5: shallow symlink to deeper real dir must map central waiver into %SRCROOT%"
-      );
-      assert.match(formatGithubAnnotations(shallowApplied.active, { repoRoot: shallowLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      if (trySymlink(shallowRealDir, shallowLink, "dir")) {
+        const shallowApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
+          reportRoot: shallowLink,
+          absPath: (f) => resolve(shallowLink, f.file),
+        });
+        const shallowSarif = formatSarif(shallowApplied.active, { repoRoot: shallowLink });
+        assert.deepEqual(
+          shallowSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
+          { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+          "R14-ENG-M5: shallow symlink to deeper real dir must map central waiver into %SRCROOT%"
+        );
+        assert.match(formatGithubAnnotations(shallowApplied.active, { repoRoot: shallowLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      }
 
       const deepRealUi = join(sarifGitRoot, "ui");
       mkdirSync(deepRealUi, { recursive: true });
       mkdirSync(join(sarifGitRoot, "deep/alias"), { recursive: true });
       const deepLink = join(sarifGitRoot, "deep/alias/ui");
-      symlinkSync(deepRealUi, deepLink);
-      const deepApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
-        reportRoot: deepLink,
-        absPath: (f) => resolve(deepLink, f.file),
-      });
-      const deepSarif = formatSarif(deepApplied.active, { repoRoot: deepLink });
-      assert.deepEqual(
-        deepSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
-        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
-        "R14-ENG-M5: deep symlink to shallower real dir must map central waiver into %SRCROOT%"
-      );
-      assert.match(formatGithubAnnotations(deepApplied.active, { repoRoot: deepLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      if (trySymlink(deepRealUi, deepLink, "dir")) {
+        const deepApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
+          reportRoot: deepLink,
+          absPath: (f) => resolve(deepLink, f.file),
+        });
+        const deepSarif = formatSarif(deepApplied.active, { repoRoot: deepLink });
+        assert.deepEqual(
+          deepSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
+          { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+          "R14-ENG-M5: deep symlink to shallower real dir must map central waiver into %SRCROOT%"
+        );
+        assert.match(formatGithubAnnotations(deepApplied.active, { repoRoot: deepLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+      }
 
       // R15-ENG-L2: waivers: null and broken .dsaf/waivers.json symlink reject instead of falling back
       assert.throws(() => parseWaivers({ waivers: null }), /must be \{ "waivers":/);
       const brokenWSub = join(sarifSub, "broken-waiver-pkg");
       mkdirSync(join(brokenWSub, ".dsaf"), { recursive: true });
-      symlinkSync(join(scratch, "nonexistent-waivers.json"), join(brokenWSub, ".dsaf", "waivers.json"));
-      assert.throws(
-        () => loadWaivers(brokenWSub),
-        (err) => Boolean(err && String(err.waiverFile || "").includes(".dsaf")),
-        "R15-ENG-L2: broken .dsaf/waivers.json symlink must throw rather than fall back to ancestor waiver"
-      );
+      if (trySymlink(join(scratch, "nonexistent-waivers.json"), join(brokenWSub, ".dsaf", "waivers.json"), "file", true)) {
+        assert.throws(
+          () => loadWaivers(brokenWSub),
+          (err) => Boolean(err && String(err.waiverFile || "").includes(".dsaf")),
+          "R15-ENG-L2: broken .dsaf/waivers.json symlink must throw rather than fall back to ancestor waiver"
+        );
+      }
 
       // R15-ENG-M2: applyIgnores honors dsaf/unused-ignore: "off" while keeping dsaf/waiver-malformed
       const offUnusedBoth = applyIgnores(
@@ -8488,12 +8505,7 @@ export function runSelfTest({
         writeFileSync(join(s306Real, "dsaf.config.json"), JSON.stringify({ vendored: ["third_party/**"] }));
         writeFileSync(join(s306Real, "third_party/v.jsx"), "export const V = () => <div />;\n");
         writeFileSync(join(s306Real, "src/app.jsx"), "export const A = () => <div />;\n");
-        let s306SymOk = false;
-        try {
-          symlinkSync(s306Real, s306Link, process.platform === "win32" ? "junction" : "dir");
-          s306SymOk = true;
-        } catch {}
-        if (s306SymOk) {
+        if (trySymlink(s306Real, s306Link, "dir")) {
           const s306CfgReal = { path: join(realpathSync(s306Real), "dsaf.config.json"), vendored: ["third_party/**"] };
           const s306Map = detectVendoredFiles(
             [
@@ -8644,6 +8656,69 @@ export function runSelfTest({
         assert.equal(findBalancedDelimEndSimple("styled(<!-- )", 6, "(", ")", true), -1, "C6-02: unclosed <!-- ) cannot close styled(...) early");
         assert.equal(findBalancedDelimEndSimple("{ <!-- } )", 0, "{", "}", true), -1, "C6-02: unclosed <!-- } cannot close {...} early");
         assert.equal(findBalancedDelimEndSimple("styled(<!-- ) -->)", 6, "(", ")", true), 17, "C6-02 control: closed <!-- ) --> still balances styled(...)");
+      }
+
+      // C7-01: extractImportantStyleSurfacePreservingLines O(N) on repeated unclosed styled.div`${ + nested closed styled.div`!important`
+      {
+        const perfImpInput = "// !important\n" + "styled.div`${".repeat(8000);
+        const tImp0 = Date.now();
+        const perfImpOut = extractImportantStyleSurfacePreservingLines(perfImpInput, false, { filePath: "a.tsx" });
+        const elapsedImp = Date.now() - tImp0;
+        assert.equal(elapsedImp < 5000, true, `C7-01: 8000x unclosed styled.div\`\${ took ${elapsedImp}ms (>= 5000ms)`);
+        assert.doesNotMatch(perfImpOut, /!important/, "C7-01: comment // !important before 8000x unclosed styled.div`${ must remain stripped");
+
+        const nestedAfterUnclosed = 'const A = styled.div`${unclosed;\nconst B = styled.div`color: red !important;`;';
+        assert.match(
+          extractImportantStyleSurfacePreservingLines(nestedAfterUnclosed, false, { filePath: "a.tsx" }),
+          /color:\s*red\s*!important;/,
+          "C7-01: nested closed styled.div`color: red !important;` after unclosed ${ must still detect !important"
+        );
+        const nestedTernaryAfterUnclosed = 'const A = styled.div`${cond ? styled.div`color: red !important;` : ""';
+        assert.match(
+          extractImportantStyleSurfacePreservingLines(nestedTernaryAfterUnclosed, false, { filePath: "a.tsx" }),
+          /color:\s*red\s*!important;/,
+          "C7-01: closed styled.div inside unclosed ${ interpolation must still detect !important"
+        );
+        const beforeUnclosed = "const A = styled.div`color: red !important; ${unclosed";
+        assert.match(
+          extractImportantStyleSurfacePreservingLines(beforeUnclosed, false, { filePath: "a.tsx" }),
+          /color:\s*red\s*!important;/,
+          "C7-01 clean control: !important before unclosed ${ must still be detected"
+        );
+      }
+
+      // C7-11 / S7-15: BOM-less UTF-16 heuristic requires head.length >= 4 and >= 2 NULs
+      {
+        assert.equal(decodeSourceBytes(Buffer.from([0x00])), null, "C7-11/S7-15: 1-byte NUL buffer must return null");
+        assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x01, 0x02])), null, "C7-11/S7-15: 3-byte buffer with single NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.from([0x00, 0x41])), null, "C7-11/S7-15: 2-byte buffer with single NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.from([0x41, 0x00, 0x42, 0x43])), null, "C7-11/S7-15: 4-byte buffer with only 1 NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "C7-11 clean control: 4-byte BOM-less UTF-16LE decodes");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "C7-11 clean control: 4-byte BOM-less UTF-16BE decodes");
+      }
+
+      // C7-10: trySymlink helper creates links, rethrows EEXIST, and gracefully returns false on EACCES/EPERM
+      {
+        const symTestDir = join(scratch, "c7-10-trysymlink");
+        const symSrc = join(symTestDir, "target.txt");
+        const symDst = join(symTestDir, "link.txt");
+        mkdirSync(symTestDir, { recursive: true });
+        writeFileSync(symSrc, "ok");
+        const created = trySymlink(symSrc, symDst, "file");
+        if (created) {
+          assert.equal(readFileSync(symDst, "utf8"), "ok", "C7-10: trySymlink creates working file symlink");
+          assert.throws(() => trySymlink(symSrc, symDst, "file"), (err) => err?.code === "EEXIST", "C7-10: EEXIST must still throw");
+        }
+        if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+          const roDir = join(symTestDir, "ro-dir");
+          mkdirSync(roDir, { recursive: true });
+          chmodSync(roDir, 0o555);
+          try {
+            assert.equal(trySymlink(symSrc, join(roDir, "denied.txt"), "file"), false, "C7-10: EACCES in read-only dir returns false");
+          } finally {
+            chmodSync(roDir, 0o755);
+          }
+        }
       }
     }
 

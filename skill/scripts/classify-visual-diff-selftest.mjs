@@ -1632,6 +1632,256 @@ export function runSelfTest({
       );
     }
 
+    // R7-01..R7-11, R7-15, R7-16: Round 7 regressions, controls & linear O(N) perf bounds (<5000ms)
+    {
+      const mkDiff = (file, lines) => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines}`;
+
+      // R7-01: Linear O(N) in isTsGenericArrowAt / isTsReturnTypeOrCallSigAt
+      for (const [label, payload] of [
+        ["5k <A>(x): ", `+const x = ${"<A>(x): ".repeat(5000)}`],
+        ["5k <A>(", `+const x = ${"<A>(".repeat(5000)}`],
+        ["5k <A>(x): (", `+const x = ${"<A>(x): (".repeat(5000)}`],
+        ["5k <A>(x): (<B>(y): )", `+const x = ${"<A>(x): (<B>(y): ".repeat(5000)}${")".repeat(5000)}`],
+        ["5k <A>(x): </A>", `+const x = ${"<A>(x): ".repeat(5000)}</A>`],
+      ]) {
+        const t0 = performance.now();
+        classifyVisualDiff(mkDiff("src/A.tsx", payload));
+        assert.ok(performance.now() - t0 < 5000, `R7-01 (${label}) must finish in <5000ms`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", `+const x = ${"<A>(x): ".repeat(500)}<Modal>(Hi): ok</Modal>`)).bucket,
+        "appearance-only",
+        "R7-01 control: JSX <Modal>(Hi): ok</Modal> after TS generic arrows stays appearance-only"
+      );
+
+      // R7-02: Linear O(N) failed bracketed regex spans in stripLineComments & trySkipJsRegexFast
+      for (const [label, payload] of [
+        ['5k a = /[; + ]/"', `+const x = ${"a = /[; ".repeat(5000)}]/\"`],
+        ['5k className = /[; + ]/"', `+const x = ${"<div className={a = /[; } /> ".repeat(5000)}]/\"`],
+        ['5k styled(a = /[; + ]/"', `+const x = ${"styled(a = /[; ".repeat(5000)}]/\"`],
+      ]) {
+        const t0 = performance.now();
+        classifyVisualDiff(mkDiff("src/A.tsx", payload));
+        assert.ok(performance.now() - t0 < 5000, `R7-02 (${label}) must finish in <5000ms`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const a = /[; ]/"; const b = /[/*]/; const c = <div className={"fixed"} />;')).bucket,
+        "interaction-affecting",
+        "R7-02 control: valid regex and JSX after failed bracketed regex still parse accurately"
+      );
+
+      // R7-03: CLI --diff <file> and --diff - decode UTF-16LE/BE via decodeSourceBytes and reject binary with exit 2
+      const r703Dir = join(scratch, "r7-03");
+      mkdirSync(r703Dir, { recursive: true });
+      try {
+        const utf16Diff = "diff --git a/src/Modal.css b/src/Modal.css\n+++ b/src/Modal.css\n@@ -1 +1 @@\n+.m { pointer-events: none; }\n";
+        const u16LeBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Diff, "utf16le")]);
+        const u16BeBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(utf16Diff, "utf16le").swap16()]);
+        const u16LePath = join(r703Dir, "le.diff");
+        const u16BePath = join(r703Dir, "be.diff");
+        const binPath = join(r703Dir, "bin.diff");
+        writeFileSync(u16LePath, u16LeBuf);
+        writeFileSync(u16BePath, u16BeBuf);
+        writeFileSync(binPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+
+        const leRes = spawnSync(process.execPath, [selfScript, "--diff", u16LePath, "--json"], { encoding: "utf8" });
+        assert.equal(leRes.status, 0, `R7-03 UTF-16LE --diff file failed: ${leRes.stderr}`);
+        assert.equal(JSON.parse(leRes.stdout).bucket, "interaction-affecting");
+
+        const beRes = spawnSync(process.execPath, [selfScript, "--diff", u16BePath, "--json"], { encoding: "utf8" });
+        assert.equal(beRes.status, 0, `R7-03 UTF-16BE --diff file failed: ${beRes.stderr}`);
+        assert.equal(JSON.parse(beRes.stdout).bucket, "interaction-affecting");
+
+        const stdinRes = spawnSync(process.execPath, [selfScript, "--diff", "-", "--json"], { input: u16LeBuf });
+        assert.equal(stdinRes.status, 0, `R7-03 UTF-16LE --diff - failed: ${stdinRes.stderr?.toString("utf8")}`);
+        assert.equal(JSON.parse(stdinRes.stdout.toString("utf8")).bucket, "interaction-affecting");
+
+        const binRes = spawnSync(process.execPath, [selfScript, "--diff", binPath, "--json"], { encoding: "utf8" });
+        assert.equal(binRes.status, 2, "R7-03 binary --diff file must exit 2");
+        const binStdinRes = spawnSync(process.execPath, [selfScript, "--diff", "-", "--json"], {
+          input: Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04]),
+        });
+        assert.equal(binStdinRes.status, 2, "R7-03 binary --diff - must exit 2");
+      } finally {
+        rmSync(r703Dir, { recursive: true, force: true });
+      }
+
+      // R7-04: diff.mnemonicPrefix (i/w/c/o) normalization on diff --git, ---, and +++ headers
+      const r704Unquoted = classifyVisualDiff(
+        "diff --git i/.storybook/preview.css w/.storybook/preview.css\n--- i/.storybook/preview.css\n+++ w/.storybook/preview.css\n@@ -1 +1 @@\n+.sb { pointer-events: none; }"
+      );
+      assert.deepEqual(r704Unquoted.changedFiles, [".storybook/preview.css"], "R7-04: strip i/w mnemonic prefixes");
+      assert.equal(r704Unquoted.bucket, "logic-only", "R7-04: normalized .storybook/ path must be ignored");
+      assert.equal(r704Unquoted.evidence.ignoredFiles.length, 1);
+
+      const r704Quoted = classifyVisualDiff(
+        'diff --git "i/.storybook/a b.css" "w/.storybook/a b.css"\n--- "i/.storybook/a b.css"\n+++ "w/.storybook/a b.css"\n@@ -1 +1 @@\n+.sb { pointer-events: none; }'
+      );
+      assert.deepEqual(r704Quoted.changedFiles, [".storybook/a b.css"], "R7-04: quoted mnemonic prefixes must strip i/w");
+      assert.equal(r704Quoted.bucket, "logic-only");
+      assert.deepEqual(
+        extractChangedFiles("diff --git c/src/a.css i/src/a.css\n--- c/src/a.css\n+++ i/src/a.css\n@@ -1 +1 @@\n+.a { color: red; }"),
+        ["src/a.css"],
+        "R7-04: c/ -> i/ cached mnemonic prefixes"
+      );
+      assert.deepEqual(
+        extractChangedFiles("diff --git c/btn.css c/btn.css\n--- c/btn.css\n+++ c/btn.css\n@@ -1 +1 @@\n+.a { color: red; }"),
+        ["c/btn.css"],
+        "R7-04 control: --no-prefix path starting with c/ must not be stripped"
+      );
+
+      // R7-05: Nested selector / at-rule keys in extractCssDeclsFromJsStyleObjText
+      for (const [label, file, line] of [
+        ['css &:hover', "src/A.tsx", '+const s = css({ "&:hover": { cursor: "not-allowed" } });'],
+        ['style selectors', "src/a.css.ts", '+export const s = style({ selectors: { "&:disabled": { pointerEvents: "none" } } });'],
+        ['style @media', "src/a.css.ts", '+export const s = style({ "@media": { "(min-width: 768px)": { display: "none" } } });'],
+        ['sx &:hover', "src/A.tsx", '+<Box sx={{ "&:hover": { pointerEvents: "none" } }} />'],
+        ['sx computed breakpoint', "src/A.tsx", '+<Box sx={{ [theme.breakpoints.up("md")]: { display: "none" } }} />'],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff(file, line)).bucket, "interaction-affecting", `R7-05 (${label})`);
+      }
+      const r705Control = classifyVisualDiff(mkDiff("src/a.css.ts", '+export const s = style({ "&:hover": { color: "red" } });'));
+      assert.equal(r705Control.bucket, "appearance-only", "R7-05 control: nested color-only selector stays appearance-only");
+      assert.deepEqual(r705Control.evidence.appearanceProperties, ["color"]);
+
+      // R7-06: Single-line & multi-line Vue :class / v-bind:class JS expressions
+      for (const [label, lines] of [
+        ['single-line array', "+<div :class=\"['fixed', ok && 'z-50']\" />"],
+        ['single-line object', "+<div :class=\"{ fixed: ok, 'z-50': ready }\" />"],
+        ['multi-line array', "+<div\n+  :class=\"[\n+    ok && 'fixed z-50',\n+  ]\"\n+/>"],
+        ['multi-line v-bind:class object', "+<div\n+  v-bind:class=\"{\n+    fixed: ok,\n+    'z-50': ready,\n+  }\"\n+/>"],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff("src/A.vue", lines)).bucket, "interaction-affecting", `R7-06 (${label})`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<div\n+  :class=\"[\n+    hidden,\n+  ]\"\n+/>")).bucket,
+        "appearance-only",
+        "R7-06 control: unquoted variable name in multi-line Vue :class stays appearance-only"
+      );
+
+      // R7-07: Multi-line StyleX conditional property edits
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' const styles = stylex.create({\n   root: {\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   },\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R7-07: multi-line StyleX cursor conditional edit must classify as interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' const styles = stylex.create({\n   root: {\n     cursor: {\n       "@media (hover: hover)": {\n-        default: "pointer",\n+        default: "not-allowed",\n       },\n     },\n   },\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R7-07: nested @media inside multi-line StyleX cursor must classify as interaction-affecting"
+      );
+      const r707Color = classifyVisualDiff(
+        mkDiff("src/a.stylex.ts", '   color: {\n-    default: "#111",\n+    default: "#222",\n   },')
+      );
+      assert.equal(r707Color.bucket, "appearance-only", "R7-07 control: StyleX conditional color stays appearance-only");
+      assert.ok(r707Color.evidence.appearanceProperties.includes("color"));
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.stylex.ts", ' const styles = stylex.create({\n   left: {\n-    color: "red",\n+    color: "blue",\n   },\n });')
+        ).bucket,
+        "appearance-only",
+        "R7-07 control: CSS edit inside style slot named left stays appearance-only"
+      );
+
+      // R7-08: Persistent lex state in advanceBraceDepthToZero for inline/call style objects
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const A = css({\n+  content: `hello\n+  }`,\n+  pointerEvents: "none",\n+});')).bucket,
+        "interaction-affecting",
+        "R7-08: multi-line template containing } inside css({ must keep inStyleCallObjDepth > 0"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div style={{\n+  content: `hello\n+  }`,\n+  pointerEvents: "none",\n+}} />')).bucket,
+        "interaction-affecting",
+        "R7-08: multi-line template containing } inside style={{ must keep inInlineStyleObjDepth > 0"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' const A = css({\n+  content: `hello\n+  }`, pointerEvents: "none"\n });')).bucket,
+        "interaction-affecting",
+        "R7-08: property after closing template } on same line must still extract"
+      );
+
+      // R7-09: continuingOpenStyleObj extracts gaps/trailing props when nested spans exist
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' const A = css({\n+  "&:hover": css({ color: "red" }), pointerEvents: "none"\n });')).bucket,
+        "interaction-affecting",
+        "R7-09: trailing pointerEvents after nested css() span in continuingOpenStyleObj"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' const A = css({\n+  "&:hover": css({ color: "red" }), color: "blue" }); const cfg = { position: "top" };')).bucket,
+        "appearance-only",
+        "R7-09 control: trailing code after closing }); must not leak into style object"
+      );
+
+      // R7-10: Same-line <style>...</style> opening and closing preserves trailing markup
+      const r710Res = classifyVisualDiff(mkDiff("src/A.vue", "+<style>.a { color: red; }</style><div disabled />"));
+      assert.equal(r710Res.bucket, "interaction-affecting", "R7-10: trailing <div disabled /> after same-line <style>...</style>");
+      assert.ok(r710Res.evidence.interactionProperties.some((p) => p.property === "disabled"));
+      assert.ok(r710Res.evidence.appearanceProperties.includes("color"));
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", '+<style>.a { color: red; }</style><div class="bg-blue-500" />')).bucket,
+        "appearance-only",
+        "R7-10 control: same-line <style>...</style> with appearance-only trailing div"
+      );
+
+      // R7-11: Non-JSX .ts/.js masking & TS <Type>expr type assertions
+      for (const [label, file, line] of [
+        ['ts string disabled button', "src/a.ts", '+const err = "Invalid <button disabled> state";'],
+        ['ts string angle tag', "src/a.ts", '+const s = "See <user> docs";'],
+        ['ts regex script tag', "src/a.ts", "+const re = /(<script>)/;"],
+        ['ts angle type cast', "src/a.ts", "+const el = <HTMLElement>node;"],
+        ['ts generic type cast', "src/a.ts", "+const el = <Record<string, unknown>>obj;"],
+        ['ts union type cast', "src/a.ts", "+const el = <HTMLElement | null>node;"],
+        ['tsx string disabled button', "src/a.tsx", '+const err = "Invalid <button disabled> state";'],
+        ['tsx regex script tag', "src/a.tsx", "+const re = /(<script>)/;"],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff(file, line)).bucket, "logic-only", `R7-11 (${label})`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.tsx", "+export const B = () => <div>It's <button disabled /></div>;")).bucket,
+        "interaction-affecting",
+        "R7-11 control: JSX apostrophe contraction must not mask following <button disabled />"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.js", "+export const B = () => <button disabled>Go</button>;")).bucket,
+        "interaction-affecting",
+        "R7-11 control: real JSX inside .js file remains interaction-affecting"
+      );
+
+      // R7-15: Multi-line template inside className={`...`} preserves prefix tokens before ${...}
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={`\n+  fixed ${ok ? "text-sm" : ""}\n+`} />')).bucket,
+        "interaction-affecting",
+        "R7-15: unquoted prefix token before ${...} in multi-line template className"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={`\n+  ${ok ? "text-sm" : ""} fixed\n+`} />')).bucket,
+        "interaction-affecting",
+        "R7-15 control: suffix token after ${...} in multi-line template className"
+      );
+
+      // R7-16: </style> inside CSS string does not exit <style> mode early
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", ' <style>\n+  a { content: "</style>"; pointer-events: none; }\n </style>')).bucket,
+        "interaction-affecting",
+        'R7-16: content: "</style>" must not truncate style slice or exit <style> mode'
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", ' <style>\n+  a { content: "</style>"; color: red; }\n </style>')).bucket,
+        "appearance-only",
+        'R7-16 control: appearance-only CSS with content: "</style>" stays appearance-only'
+      );
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

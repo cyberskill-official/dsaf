@@ -334,7 +334,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
       const rel = relative(rootDir, full).replace(/\\/g, "/");
       if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
-        if (isDsafGeneratedFile(full)) continue; // DSAF's own report or artifact is not project content
+        if (isDsafGeneratedFile(full) || (symReal && symReal !== full && isDsafGeneratedFile(symReal))) continue; // DSAF's own report or artifact is not project content
         if (isSym) {
           symFiles.push({ full, realKey: normCmp(symReal) });
         } else {

@@ -1101,6 +1101,75 @@ export async function runSelfTest({
       assert.equal(r618Clean.outdatedCount, 0, "R6-18 control: updated hook pins must report up_to_date");
     }
 
+    // C7-05 / R7-13: HOOK_PIN_RE handles odd-backslash \[nrt] prefix boundary, JSON \[nrt] separators, and optional `--` before hook
+    {
+      const c705Repo = join(scratch, "c7-05-hook-pins");
+      mkdirSync(join(c705Repo, ".claude"), { recursive: true });
+      mkdirSync(join(c705Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(c705Repo, ".codex"), { recursive: true });
+      const claudeLfBoundary = "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin";
+      const claudeEvenCtrl = "echo hi\\n@cyberskill/dsaf@0.9.1 hook stdin";
+      const claudeLitCtrl = "npx -y @cyberskill/dsaf@0.9.1\\nhook stdin";
+      const claudeFlagCtrl = "npx -y @cyberskill/dsaf@0.9.1 --hook stdin";
+      const claudeCheckCtrl = "npx -y @cyberskill/dsaf@0.9.1 -- check .";
+      const cursorTabCmd = "npx -y @cyberskill/dsaf@0.9.1\thook stdin --format cursor";
+      const codexTabDdashCmd = "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin --format codex";
+      const codexSpaceDdashCmd = "npx -y @cyberskill/dsaf@0.9.1 -- hook stdin --format codex";
+      writeFileSync(
+        join(c705Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: claudeLfBoundary }] },
+              { matcher: "Ctrl1", hooks: [{ type: "command", command: claudeEvenCtrl }] },
+              { matcher: "Ctrl2", hooks: [{ type: "command", command: claudeLitCtrl }] },
+              { matcher: "Ctrl3", hooks: [{ type: "command", command: claudeFlagCtrl }] },
+              { matcher: "Ctrl4", hooks: [{ type: "command", command: claudeCheckCtrl }] },
+            ],
+          },
+        })
+      );
+      writeFileSync(
+        join(c705Repo, ".cursor/hooks.json"),
+        JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: cursorTabCmd, matcher: "Write" }] } })
+      );
+      writeFileSync(
+        join(c705Repo, ".codex/hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: codexTabDdashCmd }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: codexSpaceDdashCmd }] },
+            ],
+          },
+        })
+      );
+
+      const c705Check = await inspectProjectUpdates(c705Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c705Check.hooks.length, 3, "C7-05: claude/cursor/codex hooks with \\n, \\t, and -- hook must all be detected");
+      assert.ok(c705Check.hooks.every((h) => h.status === "outdated"));
+
+      const c705Apply = await runUpdate(c705Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c705Apply.outdatedCount, 0, "C7-05: runUpdate must move all matching hook pins to current version");
+
+      const claudeAfter = JSON.parse(readFileSync(join(c705Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(claudeAfter.hooks.PostToolUse[0].hooks[0].command, `echo hi\n@cyberskill/dsaf@${UPDATE_VERSION} hook stdin`);
+      assert.equal(claudeAfter.hooks.PostToolUse[1].hooks[0].command, claudeEvenCtrl, "C7-05 control: even backslash \\\\n before @cyberskill untouched");
+      assert.equal(claudeAfter.hooks.PostToolUse[2].hooks[0].command, claudeLitCtrl, "C7-05 control: literal \\\\nhook untouched");
+      assert.equal(claudeAfter.hooks.PostToolUse[3].hooks[0].command, claudeFlagCtrl, "C7-05 control: --hook untouched");
+      assert.equal(claudeAfter.hooks.PostToolUse[4].hooks[0].command, claudeCheckCtrl, "C7-05 control: non-hook -- check untouched");
+
+      const cursorAfter = JSON.parse(readFileSync(join(c705Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(cursorAfter.hooks.postToolUse[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION}\thook stdin --format cursor`);
+
+      const codexAfter = JSON.parse(readFileSync(join(c705Repo, ".codex/hooks.json"), "utf8"));
+      assert.equal(codexAfter.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION}\t--\nhook stdin --format codex`);
+      assert.equal(codexAfter.hooks.PostToolUse[1].hooks[0].command, `npx -y @cyberskill/dsaf@${UPDATE_VERSION} -- hook stdin --format codex`);
+
+      const c705Clean = await inspectProjectUpdates(c705Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c705Clean.outdatedCount, 0, "C7-05 control: updated hooks report up_to_date");
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

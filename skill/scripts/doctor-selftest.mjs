@@ -2151,6 +2151,171 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.equal(c608ArrOnly?.status, "OK", "C6-08 control: array sources without sourceHashes must not fail");
         assert.equal(c608ArrOnly?.checked, 0);
       }
+
+      // C7-04 / R7-12, C7-05 / R7-13, C7-15 / R7-19, L5: deep path prefix validation, JSON \[nrt]/--, lowercase design.md, findTokenFiles cursor
+      {
+        const c7PosCases = [
+          [
+            "dot-bin",
+            JSON.stringify({ command: ".bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: .bin/dsaf check .\n",
+          ],
+          [
+            "pnpm-dot-bin",
+            JSON.stringify({ command: `./node_modules/.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf hook stdin` }),
+            `jobs:\n  t:\n    steps:\n      - run: ./node_modules/.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/.bin/dsaf check .\n`,
+          ],
+          [
+            "pnpm-unscoped-dot-bin",
+            JSON.stringify({ command: "./node_modules/.pnpm/dsaf@0.9.1/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.pnpm/dsaf@0.9.1/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "deep-cyberskill-workspace",
+            JSON.stringify({ command: "node /workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node /workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs check .\n",
+          ],
+          [
+            "json-lf-boundary-pkg",
+            JSON.stringify({ command: "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\n@cyberskill/dsaf@0.9.1 check ."\n',
+          ],
+          [
+            "json-tab-and-ddash",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf --\\tcheck ."\n',
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c7PosCases) {
+          const dPos = join(scratch, `c7-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C7 (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C7 (${label}): ci_regression_gate must be OK`);
+        }
+
+        const c7NegCases = [
+          [
+            "other-deep-dist",
+            JSON.stringify({ command: "node @other/dsaf/dist/cli/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @other/dsaf/dist/cli/dsaf.mjs check .\n",
+          ],
+          [
+            "other-very-deep",
+            JSON.stringify({ command: "node @other/dsaf/dist/a/b/c/d/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @other/dsaf/dist/a/b/c/d/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-other-pkg",
+            JSON.stringify({ command: "node ./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/@other/dsaf/dist/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/@other/dsaf/dist/dsaf.mjs check .\n",
+          ],
+          [
+            "pnpm-other-dot-bin",
+            JSON.stringify({ command: "./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: ./node_modules/.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf check .\n",
+          ],
+          [
+            "json-lf-pnpm-other",
+            JSON.stringify({ command: "echo hi\n.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\n.pnpm/@other+dsaf@0.9.1/node_modules/.bin/dsaf check ."\n',
+          ],
+          [
+            "nested-node-modules-evil",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/node_modules/evil/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/node_modules/evil/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "dot-bin-nested-sub",
+            JSON.stringify({ command: "node ./node_modules/.bin/sub/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.bin/sub/dsaf.mjs check .\n",
+          ],
+          [
+            "even-backslash-n-pkg",
+            JSON.stringify({ command: "echo hi\\n@cyberskill/dsaf@0.9.1 hook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\\\\n@cyberskill/dsaf@0.9.1 check ."\n',
+          ],
+          [
+            "literal-backslash-n-sub",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\\nhook stdin" }),
+            'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf@0.9.1\\\\ncheck ."\n',
+          ],
+          [
+            "ddash-attached-flag",
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1 --hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1 --check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c7NegCases) {
+          const dNeg = join(scratch, `c7-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C7 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C7 (${label}): ci_regression_gate must WARN`);
+        }
+
+        // C7-15 / R7-19: lowercase design.md resolution
+        const lowerDmDir = join(scratch, "c7-lower-design-md");
+        mkdirSync(join(lowerDmDir, "src"), { recursive: true });
+        writeFileSync(join(lowerDmDir, "src/tokens.css"), ":root { --ink: #0f172a; }\n");
+        writeFileSync(
+          join(lowerDmDir, "design.md"),
+          "---\nversion: \"1.0.0\"\nname: \"Lowercase\"\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#cbd5e1\"\n---\n"
+        );
+        const lowerDmRes = runDoctor(lowerDmDir, { cachePath: cacheUp, offline: true });
+        const lowerDmChk = lowerDmRes.checks.find((c) => c.id === "tokens_and_docs_freshness");
+        assert.equal(lowerDmChk?.status, "ACTION", "C7-15: lowercase design.md contrast failure must flag ACTION");
+        assert.ok(lowerDmChk?.designMdSummary && lowerDmChk.designMdSummary.contrastFailures >= 1);
+        assert.match(renderDoctorText(lowerDmRes), /design\.md: contrastFailures=/);
+
+        const lowerDmOk = join(scratch, "c7-lower-design-md-ok");
+        mkdirSync(join(lowerDmOk, "src"), { recursive: true });
+        writeFileSync(join(lowerDmOk, "src/tokens.css"), ":root { --ink: #0f172a; }\n");
+        writeFileSync(
+          join(lowerDmOk, "design.md"),
+          [
+            "---",
+            'version: "1.0.0"',
+            'name: "Clean Lower"',
+            "colors:",
+            '  canvas: "#ffffff"',
+            '  ink: "#0f172a"',
+            '  primary: "#1d4ed8"',
+            "---",
+            "# Clean Lower",
+            "## Colors",
+            "- **Canvas**: #ffffff",
+            "- **Ink**: #0f172a",
+            "- **Primary**: #1d4ed8",
+            "## Typography",
+            "- Body: 16px sans-serif",
+            "## Spacing",
+            "- Base unit: 4px",
+            "## Components",
+            "- Button",
+            "",
+          ].join("\n")
+        );
+        const lowerOkChk = runDoctor(lowerDmOk, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "tokens_and_docs_freshness");
+        assert.equal(lowerOkChk?.status, "OK", "C7-15 control: compliant lowercase design.md must pass");
+        assert.equal(lowerOkChk?.designMdSummary?.contrastFailures, 0);
+
+        // L5: findTokenFiles BFS cursor across multi-branch nested tree
+        const l5Dir = join(scratch, "c7-l5-bfs");
+        mkdirSync(join(l5Dir, "a/b/tokens"), { recursive: true });
+        mkdirSync(join(l5Dir, "c/d"), { recursive: true });
+        mkdirSync(join(l5Dir, "e"), { recursive: true });
+        writeFileSync(join(l5Dir, "a/b/tokens/t1.json"), JSON.stringify({ bg: { $type: "color", $value: "#ffffff" } }));
+        writeFileSync(join(l5Dir, "c/d/tokens.css"), ":root { --a: 1; }\n");
+        writeFileSync(join(l5Dir, "e/tokens.json"), JSON.stringify({ fg: { $type: "color", $value: "#111827" } }));
+        assert.deepEqual(findTokenFiles(l5Dir), ["a/b/tokens/t1.json", "c/d/tokens.css", "e/tokens.json"]);
+      }
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

@@ -11,14 +11,14 @@
  * Zero external dependencies.
  */
 
-import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { canonPathSimple, decodeSourceBytes, isWithinDirCaseSafe } from "./lib/fs-safe.mjs";
 import {
   applyCentralWaivers,
   applyGateProfile,
@@ -188,17 +188,8 @@ function globToMatcher(pattern) {
   return compileLinearGlob(norm, { exact: true, caseInsensitive: true });
 }
 
-function canonPathSimple(p) {
-  try {
-    return (realpathSync.native || realpathSync)(p);
-  } catch {
-    return resolve(p);
-  }
-}
-
 function isWithinRootDir(rootDir, candidatePath) {
-  const rel = relative(canonPathSimple(rootDir), canonPathSimple(candidatePath));
-  return rel === "" || (rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel));
+  return isWithinDirCaseSafe(canonPathSimple(rootDir), canonPathSimple(candidatePath));
 }
 
 function isProtectedPath(absFile, rulesCtx) {
@@ -3612,7 +3603,9 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
       [...rootContexts, ...getRulesContextsForDir(dirname(c))].some((ctx) => isProtectedPath(c, ctx));
     const isProtected = checkDmProt(dmAbs) || checkDmProt(dmReal);
     const dmMaxCap =
-      reqMaxFileBytes === 0 ? Infinity : typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000;
+      typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0
+        ? Math.min(reqMaxFileBytes, 5_000_000)
+        : 5_000_000;
     if (dmLst.size > dmMaxCap) {
       return { dmAbs, dmRel, unsafe: false, isProtected, oversized: true, dmMaxCap, orderFindings: [], origDm: null };
     }
@@ -3699,8 +3692,35 @@ function countExtraScanTargetFloor(scanActive, checkActive, floorFiles = null) {
   return extra;
 }
 
+function resolveFloorOptions(absTarget, options = {}) {
+  if (!existsSync(absTarget)) return options;
+  let effectiveConfig = options.config;
+  if (effectiveConfig === undefined) {
+    effectiveConfig = loadEffectiveConfig(absTarget);
+  }
+  syncCustomRules(effectiveConfig ?? null);
+  let effectiveWaivers = options.waivers;
+  if (effectiveWaivers === undefined) {
+    const waiverCustomRules = collectWaiverCustomRules([absTarget], effectiveConfig?.customRules);
+    effectiveWaivers = loadWaivers(
+      absTarget,
+      waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : undefined
+    );
+  }
+  if (effectiveConfig === options.config && effectiveWaivers === options.waivers) {
+    return options;
+  }
+  return {
+    ...options,
+    config: effectiveConfig,
+    waivers: effectiveWaivers,
+  };
+}
+
 export function planFloorFixes(target = ".", options = {}) {
   const absTarget = resolve(target);
+  const effOptions = resolveFloorOptions(absTarget, options);
+  options = effOptions;
   const startDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
   const rootContexts = options.ignoreProtected ? [] : findRulesContexts(startDir, startDir);
   const dirRulesCache = new Map();
@@ -3936,7 +3956,12 @@ export function planFloorFixes(target = ".", options = {}) {
           }
         }
       }
-    } else if (dmState.origDm === null && dmState.unreadable) {
+    } else if (
+      dmState.origDm === null &&
+      dmState.unreadable &&
+      options.config?.rules?.["dsaf/design-md-section-order"] !== "warn" &&
+      options.config?.rules?.["dsaf/design-md-section-order"] !== "off"
+    ) {
       manualSkipped.push({
         file: dmState.dmRel,
         ruleId: "dsaf/design-md-section-order",
@@ -3961,6 +3986,8 @@ export function planFloorFixes(target = ".", options = {}) {
 }
 
 export function applyFloorFixes(target = ".", options = {}) {
+  const effOptions = resolveFloorOptions(resolve(target), options);
+  options = effOptions;
   const plan = planFloorFixes(target, options);
   if (options.dryRun) return plan;
 
@@ -4138,6 +4165,7 @@ async function runSelfTest() {
     applyFloorFixes,
     buildOrderedFocusRingPrefix,
     hasSymlinkSegmentWithinRoot,
+    isWithinRootDir,
     planFloorFixes,
     stripRawCondFromFocusArbitrary,
   });

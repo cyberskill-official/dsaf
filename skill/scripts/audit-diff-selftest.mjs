@@ -8,11 +8,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   DIFF_MODULE_URL,
@@ -145,10 +146,12 @@ export function runSelfTest({
       })
     );
     const outSym = join(cliTmp, "out-sym.md");
-    symlinkSync(join(cliTmp, "missing-out.md"), outSym);
+    const outSymOk = trySymlink(join(cliTmp, "missing-out.md"), outSym, "file", true);
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", join(cliTmp, "missing.json"), "--current", validScore], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", cliTmp], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--out", outSym], { encoding: "utf8" }).status, 2);
+    if (outSymOk) {
+      assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--out", outSym], { encoding: "utf8" }).status, 2);
+    }
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--out", cliTmp], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [diffSelfPath, "--baseline", validScore, "--current", validScore, "--phase", " BEFORE "], { encoding: "utf8" }).status, 0);
   } finally {
@@ -420,10 +423,10 @@ export function runSelfTest({
     writeFileSync(join(repoDir, "src/app.css"), ".card { color: #112233; }\n");
     writeFileSync(join(outsideDir, "secret.txt"), "top-secret-outside\n");
     writeFileSync(join(outsideDir, "sub/leak.css"), ".leak { color: red; }\n");
-    symlinkSync(join(outsideDir, "secret.txt"), join(repoDir, "src/escape-file.txt"));
-    symlinkSync(join(outsideDir, "sub"), join(repoDir, "src/escape-dir"));
-    symlinkSync(join(outsideDir, "missing-target.css"), join(repoDir, "src/broken-escape.css"));
-    symlinkSync(join(repoDir, "src/app.css"), join(repoDir, "src/app-link.css"));
+    const escapeFileOk = trySymlink(join(outsideDir, "secret.txt"), join(repoDir, "src/escape-file.txt"), "file");
+    const escapeDirOk = trySymlink(join(outsideDir, "sub"), join(repoDir, "src/escape-dir"), "dir");
+    const brokenEscapeOk = trySymlink(join(outsideDir, "missing-target.css"), join(repoDir, "src/broken-escape.css"), "file", true);
+    const appLinkOk = trySymlink(join(repoDir, "src/app.css"), join(repoDir, "src/app-link.css"), "file");
 
     // 1. Line-shift & whitespace/formatting invariance
     const fOrig = {
@@ -558,8 +561,9 @@ export function runSelfTest({
 
     // Reject symlinked --write-baseline path
     const symBaselineOut = join(repoDir, ".dsaf/sym-baseline.json");
-    symlinkSync(join(outsideDir, "secret.txt"), symBaselineOut);
-    assert.throws(() => writeFindingBaseline([fOrig], symBaselineOut, { repoRoot: repoDir }), /Refusing symlinked output path/);
+    if (trySymlink(join(outsideDir, "secret.txt"), symBaselineOut, "file")) {
+      assert.throws(() => writeFindingBaseline([fOrig], symBaselineOut, { repoRoot: repoDir }), /Refusing symlinked output path/);
+    }
 
     // 4. CLI flags: --write-baseline, --finding-baseline, --fail-on-new, --json, --out
     const scriptPath = fileURLToPath(DIFF_MODULE_URL);
@@ -650,9 +654,11 @@ export function runSelfTest({
     // 5. Cryptographic SHA-256 receipts & containment
     const btnHash = computeFileReceipt(repoDir, "src/components/Button.tsx");
     const appHash = computeFileReceipt(repoDir, "src/app.css");
-    const linkHash = computeFileReceipt(repoDir, "src/app-link.css");
     assert.match(btnHash || "", /^sha256:[0-9a-f]{64}$/);
-    assert.equal(appHash, linkHash, "Intra-repo symlink must resolve cleanly");
+    if (appLinkOk) {
+      const linkHash = computeFileReceipt(repoDir, "src/app-link.css");
+      assert.equal(appHash, linkHash, "Intra-repo symlink must resolve cleanly");
+    }
     assert.equal(computeFileReceipt(repoDir, "src/does-not-exist.css"), null);
 
     const vPass = verifyReceiptMap(repoDir, {
@@ -672,15 +678,15 @@ export function runSelfTest({
       "src/app.css": appHash,
       "src/missing.css": appHash,
       "src/components/Button.tsx:bad": "not-a-sha",
-      "src/escape-file.txt": btnHash,
+      ...(escapeFileOk ? { "src/escape-file.txt": btnHash } : {}),
     });
-    assert.equal(vMixed.checked, 5);
+    assert.equal(vMixed.checked, escapeFileOk ? 5 : 4);
     assert.equal(vMixed.valid, false);
     assert.equal(vMixed.changed.length, 1);
     assert.equal(vMixed.changed[0].path, "src/app.css");
     assert.equal(vMixed.missing.length, 1);
     assert.equal(vMixed.missing[0].path, "src/missing.css");
-    assert.equal(vMixed.malformed.length, 2);
+    assert.equal(vMixed.malformed.length, escapeFileOk ? 2 : 1);
 
     // Path traversal & symlink escapes must throw in computeFileReceipt
     for (const badPath of [
@@ -688,10 +694,9 @@ export function runSelfTest({
       "../outside/secret.txt",
       "src/../../outside/secret.txt",
       "C:\\Windows\\win.ini",
-      "src/escape-file.txt",
-      "src/escape-dir/leak.css",
-      "src/escape-dir/nonexistent.css",
-      "src/broken-escape.css",
+      ...(escapeFileOk ? ["src/escape-file.txt"] : []),
+      ...(escapeDirOk ? ["src/escape-dir/leak.css", "src/escape-dir/nonexistent.css"] : []),
+      ...(brokenEscapeOk ? ["src/broken-escape.css"] : []),
       ".",
       "",
     ]) {
@@ -1014,13 +1019,7 @@ export function runSelfTest({
     writeFileSync(join(r4SecRepo, "arr-findings.json"), JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
     const r15ExtFindings = join(d6Tmp, "r15-ext-findings.json");
     writeFileSync(r15ExtFindings, JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
-    let r4SymMade = true;
-    try {
-      symlinkSync(r4SecOut, join(r4SecRepo, "sym"));
-    } catch {
-      r4SymMade = false;
-    }
-    if (r4SymMade) {
+    if (trySymlink(r4SecOut, join(r4SecRepo, "sym"), "dir")) {
       assert.throws(
         () => writeFindingBaseline([{ ruleId: "dsaf/new-secret", file: "a.css", line: 1 }], join(r4SecRepo, "sym/secret-base.json"), { repoRoot: r4SecRepo }),
         (err) => !String(err.message || "").includes("dsaf/new-secret") && /escapes|symlink/i.test(String(err.message || ""))
@@ -1193,13 +1192,14 @@ export function runSelfTest({
       const c20Out = join(d6Tmp, "c20-outside");
       mkdirSync(c20GuardDir, { recursive: true });
       mkdirSync(c20Out, { recursive: true });
-      symlinkSync(c20Out, join(c20GuardDir, "esc"));
-      assert.throws(
-        () => writeFindingBaseline({ findings: [] }, join(c20GuardDir, "esc/baseline.json"), { rootDirs: [c20GuardDir] }),
-        /escapes|symlink/i,
-        "C2-20: writeFindingBaseline must reject symlink escaping opts.rootDirs even when rootDir/repoRoot omitted"
-      );
-      assert.equal(existsSync(join(c20Out, "baseline.json")), false);
+      if (trySymlink(c20Out, join(c20GuardDir, "esc"), "dir")) {
+        assert.throws(
+          () => writeFindingBaseline({ findings: [] }, join(c20GuardDir, "esc/baseline.json"), { rootDirs: [c20GuardDir] }),
+          /escapes|symlink/i,
+          "C2-20: writeFindingBaseline must reject symlink escaping opts.rootDirs even when rootDir/repoRoot omitted"
+        );
+        assert.equal(existsSync(join(c20Out, "baseline.json")), false);
+      }
       const c20SafePath = join(c20GuardDir, "sub/baseline.json");
       writeFindingBaseline({ findings: [] }, c20SafePath, { rootDirs: [c20GuardDir] });
       assert.equal(existsSync(c20SafePath), true, "C2-20 clean control: in-root writeFindingBaseline with rootDirs succeeds");

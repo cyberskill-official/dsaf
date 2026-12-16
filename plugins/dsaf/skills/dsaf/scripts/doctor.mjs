@@ -135,8 +135,9 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
   const seenDirs = new Set([ciFs ? rootReal.toLowerCase() : rootReal]);
   const queue = [root];
   let visitedDirs = 0;
-  while (queue.length > 0 && visitedDirs < maxDirs && matches.length < maxMatches) {
-    const dir = queue.shift();
+  let qi = 0;
+  while (qi < queue.length && visitedDirs < maxDirs && matches.length < maxMatches) {
+    const dir = queue[qi++];
     visitedDirs++;
     let entries;
     try {
@@ -761,29 +762,39 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   };
 }
 
-const HOOK_CMD_RE = /(@cyberskill\/dsaf@[^\s"'`\\]+|dsaf(?:\.mjs)?)(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\\r?\n|\s)+hook\b/gi;
-const CI_GATE_CMD_RE = /(@cyberskill\/dsaf@[^\s"'`\\]+|dsaf(?:\.mjs)?)(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\\r?\n|\s)+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b/gi;
+const CMD_SEP_SRC = String.raw`(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+`;
+const CMD_TAIL_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_SRC}(?:--${CMD_SEP_SRC})?`;
+const HOOK_CMD_RE = new RegExp(`(@cyberskill\\/dsaf@[^\\s"'\`\\\\]+|dsaf(?:\\.mjs)?)${CMD_TAIL_SRC}hook\\b`, "gi");
+const CI_GATE_CMD_RE = new RegExp(
+  `(@cyberskill\\/dsaf@[^\\s"'\`\\\\]+|dsaf(?:\\.mjs)?)${CMD_TAIL_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
+  "gi"
+);
+
+function isOddBackslashControlBoundary(text, idx) {
+  if (idx < 2 || text[idx - 2] !== "\\") return false;
+  const prev = text[idx - 1];
+  if (prev !== "n" && prev !== "r" && prev !== "t") return false;
+  let bs = 0;
+  for (let k = idx - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+  return bs % 2 === 1;
+}
 
 function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
-  if (isPkgSpec) {
-    return idx === 0 || !/[A-Za-z0-9_.@\\/-]/.test(text[idx - 1]);
-  }
   if (idx === 0) return true;
   const prev = text[idx - 1];
+  if (isPkgSpec) {
+    if (!/[A-Za-z0-9_.@\\/-]/.test(prev)) return true;
+    return isOddBackslashControlBoundary(text, idx);
+  }
   if (prev !== "/" && prev !== "\\") {
     if (/[A-Za-z0-9_.@-]/.test(prev)) {
-      if ((prev === "n" || prev === "r" || prev === "t") && idx >= 2 && text[idx - 2] === "\\") {
-        let bs = 0;
-        for (let k = idx - 2; k >= 0 && text[k] === "\\"; k--) bs++;
-        if (bs % 2 === 1) return true;
-      }
-      return false;
+      return isOddBackslashControlBoundary(text, idx);
     }
     return true;
   }
   const segs = [];
   let pos = idx;
-  while (pos > 0 && segs.length < 4) {
+  while (pos > 0 && segs.length < 64) {
     let sepCount = 0;
     while (pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) {
       pos--;
@@ -797,7 +808,8 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
     if (pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
       let bs = 0;
       for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
-      if (bs % 2 === 1 && end - pos > 1 && text[pos + 1] === "@") {
+      const rest = text.slice(pos + 1, end);
+      if (bs % 2 === 1 && end - pos > 1 && (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === "..")) {
         pos++;
       }
     }
@@ -807,22 +819,36 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
     if (pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
   }
   if (segs.length === 0) return false;
-  const pkgIdx = segs[0].toLowerCase() === "bin" ? 1 : 0;
-  if (pkgIdx >= segs.length) return true;
-  const pkg = segs[pkgIdx];
-  const scope = segs[pkgIdx + 1];
-  const pkgLow = pkg.toLowerCase();
-  const scopeLow = scope ? scope.toLowerCase() : "";
-  if (pkg.startsWith("@")) {
-    return pkgLow === "@cyberskill" && pkgIdx === 0;
+  const nmIdx = segs.findIndex((s) => s.toLowerCase() === "node_modules");
+  if (nmIdx !== -1) {
+    if (nmIdx === 0) return false;
+    const topEntry = segs[nmIdx - 1];
+    const topLow = topEntry.toLowerCase();
+    if (topLow === ".bin") {
+      if (nmIdx !== 1) return false;
+      if (segs[nmIdx + 2]?.toLowerCase() === ".pnpm") {
+        const pnpmEntry = (segs[nmIdx + 1] || "").toLowerCase();
+        return pnpmEntry.startsWith("@cyberskill+dsaf@") || pnpmEntry.startsWith("dsaf@");
+      }
+      return true;
+    }
+    if (topEntry.startsWith("@")) {
+      return nmIdx >= 2 && topLow === "@cyberskill" && segs[nmIdx - 2].toLowerCase() === "dsaf";
+    }
+    return topLow === "dsaf";
   }
-  if (pkg.includes("@") && pkgIdx === 0) return false;
-  if (scope && scope.startsWith("@")) {
-    return scopeLow === "@cyberskill" && pkgLow === "dsaf";
+  const firstLow = segs[0].toLowerCase();
+  const rest = firstLow === "bin" || firstLow === ".bin" ? segs.slice(1) : segs;
+  if (rest.length === 0) return true;
+  const scopeIdx = rest.findIndex((s) => s.startsWith("@"));
+  if (scopeIdx !== -1) {
+    const scopeLow = rest[scopeIdx].toLowerCase();
+    if (scopeIdx === 0) {
+      return rest.length === segs.length && scopeLow === "@cyberskill";
+    }
+    return scopeLow === "@cyberskill" && rest[scopeIdx - 1].toLowerCase() === "dsaf";
   }
-  if (scopeLow === "node_modules") {
-    return pkgLow === "dsaf";
-  }
+  if (rest[0].includes("@")) return false;
   return true;
 }
 
@@ -927,13 +953,14 @@ export function runDoctor(targetDir = ".", options = {}) {
 
   // 2. Token & DESIGN/AGENTS doc freshness
   const tokenFiles = findTokenFiles(root);
-  const designDoc = [".dsaf-guardrails/AGENTS-dsaf-rules.md", "DESIGN.md", "AGENTS.md"].find((p) => isRegularFile(join(root, p)));
+  const designDoc = [".dsaf-guardrails/AGENTS-dsaf-rules.md", "DESIGN.md", "design.md", "AGENTS.md"].find((p) => isRegularFile(join(root, p)));
+  const designMdFile = ["DESIGN.md", "design.md"].find((p) => isRegularFile(join(root, p))) || null;
   let designMdSummary = null;
-  if (isRegularFile(join(root, "DESIGN.md"))) {
+  if (designMdFile) {
     try {
-      const dmAudit = auditDesignMd(join(root, "DESIGN.md"), { rootDir: root });
+      const dmAudit = auditDesignMd(join(root, designMdFile), { rootDir: root });
       designMdSummary = {
-        file: "DESIGN.md",
+        file: designMdFile,
         format: dmAudit.designMdFormat,
         passed: dmAudit.passed,
         contrastFailures: dmAudit.summary.contrastFailures,
@@ -944,7 +971,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       };
     } catch (err) {
       designMdSummary = {
-        file: "DESIGN.md",
+        file: designMdFile,
         format: "error",
         passed: false,
         contrastFailures: 0,
@@ -996,13 +1023,13 @@ export function runDoctor(targetDir = ".", options = {}) {
     tokCheck.designMdSummary = designMdSummary;
     if (designMdSummary.error) {
       tokCheck.status = "WARN";
-      tokCheck.detail = `${tokCheck.detail} | DESIGN.md audit error: ${designMdSummary.error}`;
+      tokCheck.detail = `${tokCheck.detail} | ${designMdSummary.file} audit error: ${designMdSummary.error}`;
     } else {
-      const dmNote = `DESIGN.md (${designMdSummary.format}): ${designMdSummary.contrastFailures} contrast fail(s), ${designMdSummary.completenessGaps} completeness gap(s)`;
+      const dmNote = `${designMdSummary.file} (${designMdSummary.format}): ${designMdSummary.contrastFailures} contrast fail(s), ${designMdSummary.completenessGaps} completeness gap(s)`;
       tokCheck.detail = `${tokCheck.detail} | ${dmNote}`;
       if (designMdSummary.contrastFailures > 0 || designMdSummary.unresolvedAliases > 0) {
         tokCheck.status = "ACTION";
-        tokCheck.fix = "Fix failing DESIGN.md contrast pairs (>= 4.5:1 WCAG 2.2 AA) and run npx @cyberskill/dsaf design-md DESIGN.md";
+        tokCheck.fix = `Fix failing ${designMdSummary.file} contrast pairs (>= 4.5:1 WCAG 2.2 AA) and run npx @cyberskill/dsaf design-md ${designMdSummary.file}`;
         if (designMdSummary.failingPairs.length > 0) {
           tokCheck.samples = designMdSummary.failingPairs.slice(0, 4);
         }

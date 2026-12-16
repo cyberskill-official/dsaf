@@ -3131,9 +3131,41 @@ export function loadFigmaVariables(figmaPath, { allowSymlink = true } = {}) {
 }
 
 const DARK_SELECTOR_RE =
-  /(?:^|,|\s|\(|&)(?:html|body|:root)?(?:\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?dark["']?(?:\s+[is])?\s*\]|\.(?:dark|uxs-dark)(?![a-zA-Z0-9_-]))/i;
+  /(?:\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?dark["']?(?:\s+[is])?\s*\]|(?<!(?:^|[^\\])(?:\\\\)*\\)\.(?:dark|uxs-dark)(?![\\a-zA-Z0-9_-]))/i;
+const NEGATED_LIGHT_RE =
+  /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)\.(?:light|uxs-light)(?![\\a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])/i;
+const EXPLICIT_LIGHT_RE =
+  /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)\.(?:light|uxs-light)(?![\\a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?(?:light|default)["']?(?:\s+[is])?\s*\])/i;
 const NON_DEFAULT_THEME_ATTR_RE =
   /\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?([a-z0-9_-]+)["']?(?:\s+[is])?\s*\]/gi;
+
+function findBalancedSelectorParenEnd(str, openIdx) {
+  if (openIdx < 0 || str[openIdx] !== "(") return -1;
+  let d = 1;
+  let q = null;
+  let k = openIdx + 1;
+  while (k < str.length && d > 0) {
+    const c = str[k];
+    if (q) {
+      if (c === "\\" && k + 1 < str.length) {
+        k += quotedEscLen(str, k, str.length);
+        continue;
+      }
+      if (c === q) q = null;
+      k++;
+      continue;
+    }
+    if (c === "\\" && k + 1 < str.length) {
+      k += quotedEscLen(str, k, str.length);
+      continue;
+    }
+    if (c === '"' || c === "'") q = c;
+    else if (c === "(") d++;
+    else if (c === ")") d--;
+    k++;
+  }
+  return d === 0 ? k : -1;
+}
 
 function maskSelectorQuotedStrings(sel) {
   const s = String(sel || "");
@@ -3215,31 +3247,9 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
     }
     if (ch === ":" && nameRe.test(s.slice(i, i + 12))) {
       const open = s.indexOf("(", i);
-      let d = 1;
-      let q = null;
-      let k = open + 1;
-      while (k < s.length && d > 0) {
-        const c = s[k];
-        if (q) {
-          if (c === "\\" && k + 1 < s.length) {
-            k += quotedEscLen(s, k, s.length);
-            continue;
-          }
-          if (c === q) q = null;
-          k++;
-          continue;
-        }
-        if (c === "\\" && k + 1 < s.length) {
-          k += quotedEscLen(s, k, s.length);
-          continue;
-        }
-        if (c === '"' || c === "'") q = c;
-        else if (c === "(") d++;
-        else if (c === ")") d--;
-        k++;
-      }
-      if (d === 0) {
-        i = k;
+      const end = findBalancedSelectorParenEnd(s, open);
+      if (end !== -1) {
+        i = end;
         continue;
       }
       out += s.slice(i);
@@ -3272,34 +3282,13 @@ function containsNegatedLightPseudo(selStr) {
     if (ch === '"' || ch === "'") { q = ch; j++; continue; }
     if (ch === ":" && sInner.slice(j, j + 5).toLowerCase() === ":not(") {
       const pOpen = j + 4;
-      let pd = 1;
-      let pq = null;
-      let pk = pOpen + 1;
-      while (pk < sInner.length && pd > 0) {
-        const pc = sInner[pk];
-        if (pq) {
-          if (pc === "\\" && pk + 1 < sInner.length) {
-            pk += quotedEscLen(sInner, pk, sInner.length);
-            continue;
-          }
-          if (pc === pq) pq = null;
-          pk++;
-          continue;
-        }
-        if (pc === "\\" && pk + 1 < sInner.length) {
-          pk += quotedEscLen(sInner, pk, sInner.length);
-          continue;
-        }
-        if (pc === '"' || pc === "'") pq = pc;
-        else if (pc === "(") pd++;
-        else if (pc === ")") pd--;
-        pk++;
-      }
-      const argInner = maskSelectorQuotedStrings(sInner.slice(pOpen + 1, pd === 0 ? pk - 1 : pk));
-      if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(argInner)) {
+      const end = findBalancedSelectorParenEnd(sInner, pOpen);
+      const argEnd = end === -1 ? sInner.length : end - 1;
+      const argInner = maskSelectorQuotedStrings(sInner.slice(pOpen + 1, argEnd));
+      if (NEGATED_LIGHT_RE.test(argInner)) {
         return true;
       }
-      j = pk;
+      j = end === -1 ? sInner.length : end;
       continue;
     }
     j++;
@@ -3307,49 +3296,127 @@ function containsNegatedLightPseudo(selStr) {
   return false;
 }
 
-function isDarkSelectorHeader(hdr) {
+function expandSelectorPseudoBranches(selStr, maxBranches = 1024, maxDepth = 32) {
+  if (maxDepth <= 0) return null;
+  const s = String(selStr || "");
+  let q = null;
+  let brack = 0;
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += quotedEscLen(s, i, s.length);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += quotedEscLen(s, i, s.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      brack++;
+      i++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      i++;
+      continue;
+    }
+    if (brack === 0 && ch === ":") {
+      const head = s.slice(i, i + 8).toLowerCase();
+      if (head.startsWith(":not(")) {
+        const closeEnd = findBalancedSelectorParenEnd(s, i + 4);
+        if (closeEnd === -1) break;
+        i = closeEnd;
+        continue;
+      }
+      if (head.startsWith(":where(") || head.startsWith(":is(")) {
+        const openIdx = s.indexOf("(", i);
+        const closeEnd = findBalancedSelectorParenEnd(s, openIdx);
+        if (closeEnd === -1) return null;
+        const prefix = s.slice(0, i);
+        const innerStr = s.slice(openIdx + 1, closeEnd - 1);
+        const suffix = s.slice(closeEnd);
+        const rawArgs = splitTopLevelCommas(innerStr).map((a) => a.trim()).filter(Boolean);
+        if (rawArgs.length === 0) return [];
+        const suffixBranches = expandSelectorPseudoBranches(suffix, maxBranches, maxDepth - 1);
+        if (suffixBranches === null || suffixBranches.length === 0) return suffixBranches;
+        const out = [];
+        for (const arg of rawArgs) {
+          const argBranches = expandSelectorPseudoBranches(arg, maxBranches, maxDepth - 1);
+          if (argBranches === null) return null;
+          for (const ab of argBranches) {
+            for (const sb of suffixBranches) {
+              out.push(`${prefix}${ab}${sb}`);
+              if (out.length > maxBranches) return null;
+            }
+          }
+        }
+        return out;
+      }
+    }
+    i++;
+  }
+  return [s];
+}
+
+function selectorMatchesAllBranches(hdr, pred) {
   const raw = String(hdr || "").trim();
   if (!raw) return false;
   const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
   if (rawBranches.length === 0) return false;
-  return rawBranches.every((rb) => {
-    if (containsNegatedLightPseudo(rb)) return true;
-    const clean = maskSelectorQuotedStrings(stripBalancedPseudo(rb, /^:not\(/i).trim());
-    return Boolean(clean && DARK_SELECTOR_RE.test(clean));
-  });
+  for (const rb of rawBranches) {
+    const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
+    if (!expanded || expanded.length === 0) return false;
+    if (!expanded.every(pred)) return false;
+  }
+  return true;
+}
+
+function isDarkSingleBranch(branch) {
+  if (containsNegatedLightPseudo(branch)) return true;
+  const clean = maskSelectorQuotedStrings(stripBalancedPseudo(branch, /^:not\(/i).trim());
+  return Boolean(clean && DARK_SELECTOR_RE.test(clean));
+}
+
+function isDarkSelectorHeader(hdr) {
+  return selectorMatchesAllBranches(hdr, isDarkSingleBranch);
+}
+
+function isNonDefaultSingleBranch(branch) {
+  if (isDarkSingleBranch(branch)) return true;
+  const clean = maskSelectorQuotedStrings(stripBalancedPseudo(branch, /^:not\(/i).trim());
+  if (!clean) return false;
+  NON_DEFAULT_THEME_ATTR_RE.lastIndex = 0;
+  for (const m of clean.matchAll(NON_DEFAULT_THEME_ATTR_RE)) {
+    const val = String(m[1] || "").toLowerCase();
+    if (val && val !== "light" && val !== "default") return true;
+  }
+  return false;
 }
 
 function isNonDefaultThemeSelectorHeader(hdr) {
-  const raw = String(hdr || "").trim();
-  if (!raw) return false;
-  if (isDarkSelectorHeader(raw)) return true;
-  const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
-  if (rawBranches.length === 0) return false;
-  return rawBranches.every((rb) => {
-    if (containsNegatedLightPseudo(rb)) return true;
-    const clean = maskSelectorQuotedStrings(stripBalancedPseudo(rb, /^:not\(/i).trim());
-    if (!clean) return false;
-    if (DARK_SELECTOR_RE.test(clean)) return true;
-    let hasAltAttr = false;
-    NON_DEFAULT_THEME_ATTR_RE.lastIndex = 0;
-    for (const m of clean.matchAll(NON_DEFAULT_THEME_ATTR_RE)) {
-      const val = String(m[1] || "").toLowerCase();
-      if (val && val !== "light" && val !== "default") hasAltAttr = true;
-    }
-    return hasAltAttr;
-  });
+  return selectorMatchesAllBranches(hdr, isNonDefaultSingleBranch);
+}
+
+function isExplicitLightSingleBranch(branch) {
+  const clean = maskSelectorQuotedStrings(stripBalancedPseudo(branch, /^:not\(/i).trim());
+  return Boolean(clean && EXPLICIT_LIGHT_RE.test(clean));
 }
 
 function isExplicitLightSelectorHeader(hdr) {
   const raw = String(hdr || "").trim();
   if (!raw || /^@/.test(raw)) return false;
-  const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
-  if (rawBranches.length === 0) return false;
-  return rawBranches.every((rb) => {
-    const clean = maskSelectorQuotedStrings(stripBalancedPseudo(rb, /^:not\(/i).trim());
-    if (!clean) return false;
-    return /(?:\.(?:light|uxs-light)(?![a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?(?:light|default)["']?(?:\s+[is])?\s*\])/i.test(clean);
-  });
+  return selectorMatchesAllBranches(raw, isExplicitLightSingleBranch);
 }
 
 function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
@@ -3360,8 +3427,8 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
   if (/^@(?:media|supports|layer|container|document|scope)\b/i.test(clean)) return false;
   const lightAttrReStr = "\\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\\s*=\\s*[\"']?(?:light|default)[\"']?(?:\\s+[is])?\\s*\\]";
   const rootBases = parentIsRoot
-    ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![a-zA-Z0-9_-]))`
-    : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![a-zA-Z0-9_-]))`;
+    ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`
+    : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`;
   const baseRe = new RegExp(`^(?:${rootBases})`, "i");
   const isSingleRootBranch = (branch) => {
     const t = branch.trim();
@@ -3370,23 +3437,11 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
-      let d = 1;
-      let q = null;
-      let k = open + 1;
-      while (k < t.length && d > 0) {
-        const c = t[k];
-        if (q) {
-          if (c === "\\" && k + 1 < t.length) k++;
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === "(") d++;
-        else if (c === ")") d--;
-        k++;
-      }
-      if (d !== 0) return false;
-      const inner = splitTopLevelCommas(t.slice(open + 1, k - 1)).map((s) => s.trim()).filter(Boolean);
+      const end = findBalancedSelectorParenEnd(t, open);
+      if (end === -1) return false;
+      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
       if (inner.length === 0 || !inner.every(isSingleRootBranch)) return false;
-      p = k;
+      p = end;
     } else {
       const baseM = baseRe.exec(t);
       if (!baseM) return false;
@@ -3399,7 +3454,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
         p += attrM[0].length;
         continue;
       }
-      const clsM = /^\.(?:light|uxs-light)(?![a-zA-Z0-9_-])/i.exec(rest);
+      const clsM = /^\.(?:light|uxs-light)(?![\\a-zA-Z0-9_-])/i.exec(rest);
       if (clsM) {
         p += clsM[0].length;
         continue;
@@ -3416,29 +3471,17 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
         const isNotPseudo = /^:not\(/i.test(rest);
         const open = p + rest.indexOf("(");
-        let d = 1;
-        let q = null;
-        let k = open + 1;
-        while (k < t.length && d > 0) {
-          const c = t[k];
-          if (q) {
-            if (c === "\\" && k + 1 < t.length) k++;
-            else if (c === q) q = null;
-          } else if (c === '"' || c === "'") q = c;
-          else if (c === "(") d++;
-          else if (c === ")") d--;
-          k++;
-        }
-        if (d !== 0) return false;
-        const inner = t.slice(open + 1, k - 1);
+        const end = findBalancedSelectorParenEnd(t, open);
+        if (end === -1) return false;
+        const inner = t.slice(open + 1, end - 1);
         if (isNotPseudo) {
-          if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(maskSelectorQuotedStrings(inner))) {
+          if (NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner))) {
             return false;
           }
         } else if (containsNegatedLightPseudo(inner)) {
           return false;
         }
-        p = k;
+        p = end;
         continue;
       }
       return false;
@@ -3453,7 +3496,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
   const clean = String(hdr || "").trim();
   if (!clean || !isDarkSelectorHeader(clean)) return false;
   const darkAttrReStr = "\\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\\s*=\\s*[\"']?dark[\"']?(?:\\s+[is])?\\s*\\]";
-  const darkBaseTokens = `${darkAttrReStr}|\\.(?:dark|uxs-dark)(?![a-zA-Z0-9_-])`;
+  const darkBaseTokens = `${darkAttrReStr}|\\.(?:dark|uxs-dark)(?![\\\\a-zA-Z0-9_-])`;
   const rootDarkBases = parentIsRoot
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${darkBaseTokens})`
     : `:root|:host|html|body|(?:${darkBaseTokens})`;
@@ -3465,23 +3508,11 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
-      let d = 1;
-      let q = null;
-      let k = open + 1;
-      while (k < t.length && d > 0) {
-        const c = t[k];
-        if (q) {
-          if (c === "\\" && k + 1 < t.length) k++;
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === "(") d++;
-        else if (c === ")") d--;
-        k++;
-      }
-      if (d !== 0) return false;
-      const inner = splitTopLevelCommas(t.slice(open + 1, k - 1)).map((s) => s.trim()).filter(Boolean);
+      const end = findBalancedSelectorParenEnd(t, open);
+      if (end === -1) return false;
+      const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
       if (inner.length === 0 || !inner.every(isSingleDarkRoot)) return false;
-      p = k;
+      p = end;
     } else if (!(containsNegatedLightPseudo(t) && /^:(?:not|where|is)\(/i.test(t))) {
       const bm = baseRe.exec(t);
       if (!bm) return false;
@@ -3494,7 +3525,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
         p += attrM[0].length;
         continue;
       }
-      const clsM = /^\.(?:dark|uxs-dark)(?![a-zA-Z0-9_-])/i.exec(rest);
+      const clsM = /^\.(?:dark|uxs-dark)(?![\\a-zA-Z0-9_-])/i.exec(rest);
       if (clsM) {
         p += clsM[0].length;
         continue;
@@ -3510,21 +3541,9 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
         const open = p + rest.indexOf("(");
-        let d = 1;
-        let q = null;
-        let k = open + 1;
-        while (k < t.length && d > 0) {
-          const c = t[k];
-          if (q) {
-            if (c === "\\" && k + 1 < t.length) k++;
-            else if (c === q) q = null;
-          } else if (c === '"' || c === "'") q = c;
-          else if (c === "(") d++;
-          else if (c === ")") d--;
-          k++;
-        }
-        if (d !== 0) return false;
-        p = k;
+        const end = findBalancedSelectorParenEnd(t, open);
+        if (end === -1) return false;
+        p = end;
         continue;
       }
       return false;

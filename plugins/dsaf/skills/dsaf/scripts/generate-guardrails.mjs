@@ -370,6 +370,8 @@ function projectMdxAsAstro(raw) {
     runCache.set(run, { from: k, at });
     return at;
   };
+  const closeCodeRe = /<\/code\s*>/g;
+  let noCloseCodeFrom = n;
   let i = 0;
   const fm = /^\uFEFF?---[ \t]*\r?\n/.exec(s);
   if (fm) {
@@ -649,10 +651,15 @@ function projectMdxAsAstro(raw) {
       else if (!selfClosing) depth++;
       i = e;
       if (isLowerTag && name === "code" && !closing && !selfClosing) {
-        const cm = /<\/code\s*>/i.exec(s.slice(i));
-        if (cm) {
-          fill(i, i + cm.index);
-          i += cm.index;
+        if (i < noCloseCodeFrom) {
+          closeCodeRe.lastIndex = i;
+          const cm = closeCodeRe.exec(s);
+          if (cm) {
+            fill(i, cm.index);
+            i = cm.index;
+          } else {
+            noCloseCodeFrom = i;
+          }
         }
       }
       continue;
@@ -728,12 +735,13 @@ function decodeSourceBytes(buf) {
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return be(buf.subarray(2, buf.length - (buf.length % 2)));
   const head = buf.subarray(0, 8192);
   if (!head.includes(0)) return buf.indexOf(0, head.length) !== -1 ? null : buf.toString("utf8");
+  if (head.length < 4) return null;
   let evenNul = 0;
   let oddNul = 0;
   for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
   const half = head.length / 2;
-  if (oddNul > half * 0.6 && evenNul < half * 0.1) return buf.subarray(0, buf.length - (buf.length % 2)).toString("utf16le");
-  if (evenNul > half * 0.6 && oddNul < half * 0.1) return be(buf.subarray(0, buf.length - (buf.length % 2)));
+  if (oddNul >= 2 && oddNul > half * 0.6 && evenNul < half * 0.1) return buf.subarray(0, buf.length - (buf.length % 2)).toString("utf16le");
+  if (evenNul >= 2 && evenNul > half * 0.6 && oddNul < half * 0.1) return be(buf.subarray(0, buf.length - (buf.length % 2)));
   return null;
 }
 
@@ -2924,6 +2932,82 @@ function isTokenizedTwArbitraryColor(tok) {
 }
 
 const TS_BANG_PARENS_CACHE = new Map();
+const GUARDRAIL_BANG_REGEX_EOL_CACHE = new Map();
+
+function findRegexNlOffsets(str) {
+  const existingMeta = getLineSlashIndex(str);
+  if (existingMeta) return existingMeta.nlOffsets;
+  const nlOffsets = [];
+  for (let p = str.indexOf("\\n"); p !== -1; p = str.indexOf("\\n", p + 1)) nlOffsets.push(p);
+  return nlOffsets;
+}
+
+function findRegexLineBounds(nlOffsets, pos, strLen) {
+  let lo = 0;
+  let hi = nlOffsets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (nlOffsets[mid] < pos) lo = mid + 1;
+    else hi = mid;
+  }
+  const lineStart = lo > 0 ? nlOffsets[lo - 1] + 1 : 0;
+  const eol = lo < nlOffsets.length ? nlOffsets[lo] : strLen;
+  return [lineStart, eol];
+}
+
+function getRegexFailLineEntry(cache, str, allowKey, pos) {
+  const rxState = str.length >= 256 ? cache.get(str) || null : null;
+  if (!rxState) return { rxState: null, lineEntry: null };
+  pushGuardrailLru(cache, str, rxState, 8);
+  const byAllow = rxState.byAllow[allowKey];
+  if (!byAllow) return { rxState, lineEntry: null };
+  if (byAllow.last && byAllow.last.lineStart <= pos && pos < byAllow.last.eol) {
+    return { rxState, lineEntry: byAllow.last };
+  }
+  if (byAllow.byEol.size > 0) {
+    const [, eol] = findRegexLineBounds(rxState.nlOffsets, pos, str.length);
+    const lineEntry = byAllow.byEol.get(eol) || null;
+    if (lineEntry) byAllow.last = lineEntry;
+    return { rxState, lineEntry };
+  }
+  return { rxState, lineEntry: null };
+}
+
+function markRegexFailSpan(lineEntry, str, startPos, limitPos) {
+  let fk = startPos;
+  let fInClass = false;
+  while (fk < limitPos) {
+    lineEntry.arr[fk - lineEntry.base] |= fInClass ? 2 : 1;
+    const fc = str[fk];
+    if (fc === "\\\\" && fk + 1 < limitPos && str[fk + 1] !== "\\n") {
+      fk += 2;
+      continue;
+    }
+    if (fc === "[") fInClass = true;
+    else if (fc === "]" && fInClass) fInClass = false;
+    fk++;
+  }
+}
+
+function recordRegexFailLineSpan(cache, rxState, lineEntry, str, allowKey, startPos, rawFailEnd, hitFailCache, scanEnd) {
+  if (!rxState) {
+    rxState = { nlOffsets: findRegexNlOffsets(str), byAllow: [null, null] };
+    pushGuardrailLru(cache, str, rxState, 8);
+  }
+  let byAllow = rxState.byAllow[allowKey];
+  if (!byAllow) {
+    byAllow = { last: null, byEol: new Map() };
+    rxState.byAllow[allowKey] = byAllow;
+  }
+  if (!lineEntry) {
+    const [lineStart, eol] = findRegexLineBounds(rxState.nlOffsets, startPos, str.length);
+    lineEntry = { lineStart, eol, base: lineStart, arr: new Uint8Array(eol - lineStart) };
+    byAllow.byEol.set(eol, lineEntry);
+  }
+  byAllow.last = lineEntry;
+  const fLimit = hitFailCache ? scanEnd : rawFailEnd !== -1 ? Math.min(lineEntry.eol, rawFailEnd) : lineEntry.eol;
+  markRegexFailSpan(lineEntry, str, startPos + 1, fLimit);
+}
 
 function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJsx = true, closeParenCtrl = null) {
   const skipBack = (pos) =>
@@ -2960,6 +3044,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         fk: scanStart,
         openParens: [],
         qF: null,
+        qIsJsxAttr: false,
         ctxStackF: [],
         lastSigF: "",
         lastPoppedCtrl: false,
@@ -3005,10 +3090,12 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
     let matchedOpenIsCtrl = false;
     let matchedFound = false;
     let qF = state.qF;
+    let qIsJsxAttr = Boolean(state.qIsJsxAttr);
     const ctxStackF = state.ctxStackF;
     let lastSigF = state.lastSigF;
     let lastPoppedCtrl = state.lastPoppedCtrl;
     let lastBangIsNonNull = state.lastBangIsNonNull;
+    let softRegexFailEntry = null;
     const isCtrlWord = (pos) => {
       const kwEnd = skipScanBack(pos - 1);
       if (kwEnd >= scanStart && /[A-Za-z0-9_$]/.test(str[kwEnd])) {
@@ -3072,10 +3159,31 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         (Boolean(kwMatchF) && !hasDotF) ||
         /=>$/.test(preTailF);
       if (!okS) return -1;
+      const allowKey = allowJsx ? 1 : 0;
+      const { rxState: hardState, lineEntry: hardEntry } = getRegexFailLineEntry(GUARDRAIL_BANG_REGEX_EOL_CACHE, str, allowKey, rxStart);
+      const hArr = hardEntry ? hardEntry.arr : null;
+      const hBase = hardEntry ? hardEntry.base : 0;
+      const sArr =
+        softRegexFailEntry && softRegexFailEntry.lineStart <= rxStart && rxStart < softRegexFailEntry.eol
+          ? softRegexFailEntry.arr
+          : null;
+      const sBase = softRegexFailEntry ? softRegexFailEntry.base : 0;
       let rj = rxStart + 1;
       let inCls = false;
       let okClose = false;
+      let hitHard = false;
+      let hitSoft = false;
+      let hardFailEnd = -1;
       while (rj <= p && str[rj] !== "\\n") {
+        const bit = inCls ? 2 : 1;
+        if (hArr && rj >= hBase && (hArr[rj - hBase] & bit)) {
+          hitHard = true;
+          break;
+        }
+        if (sArr && rj >= sBase && (sArr[rj - sBase] & bit)) {
+          hitSoft = true;
+          break;
+        }
         const rc = str[rj];
         if (rc === "\\\\" && rj + 1 <= p && str[rj + 1] !== "\\n") {
           rj += 2;
@@ -3083,22 +3191,60 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         }
         if (rc === "[") inCls = true;
         else if (rc === "]" && inCls) inCls = false;
-        else if (allowJsx && !inCls && (/^<\\/[A-Za-z][A-Za-z0-9_.:-]*\\s*>/.test(str.slice(rj, rj + 48)) || str.startsWith("</>", rj))) {
-          return -1;
+        else if (
+          allowJsx &&
+          !inCls &&
+          (/^<\\/[A-Za-z][A-Za-z0-9_.:-]*\\s*>/.test(str.slice(rj, Math.min(p + 1, rj + 64))) || str.startsWith("</>", rj))
+        ) {
+          hardFailEnd = rj + 1;
+          break;
         } else if (rc === "/" && !inCls) {
-          if (str[rj + 1] === "*" || str[rj + 1] === "/") return -1;
+          const slashPos = rj;
+          if (rj + 1 <= p && (str[rj + 1] === "*" || str[rj + 1] === "/")) {
+            hardFailEnd = rj + 1;
+            break;
+          }
           okClose = true;
           rj++;
           const seenFlags = new Set();
+          let badFlags = false;
           while (rj <= p && /[A-Za-z0-9_$]/.test(str[rj])) {
-            if (!/[dgimsuvy]/.test(str[rj]) || seenFlags.has(str[rj])) return -1;
+            if (!/[dgimsuvy]/.test(str[rj]) || seenFlags.has(str[rj])) {
+              badFlags = true;
+              break;
+            }
             seenFlags.add(str[rj]);
             rj++;
           }
-          if (allowJsx && rj <= p && (/["'\\x60>]/.test(str[rj]) || str.startsWith("/>", rj))) return -1;
+          if (badFlags || (allowJsx && rj <= p && (/["'\\x60>]/.test(str[rj]) || str.startsWith("/>", rj)))) {
+            okClose = false;
+            hardFailEnd = slashPos + 1;
+          }
           break;
         }
         rj++;
+      }
+      if (!okClose && str.length >= 256) {
+        const hitEol = rj <= p && str[rj] === "\\n";
+        if (hitHard || hitEol || hardFailEnd !== -1) {
+          if (hitHard || rj - rxStart >= 128) {
+            recordRegexFailLineSpan(GUARDRAIL_BANG_REGEX_EOL_CACHE, hardState, hardEntry, str, allowKey, rxStart, hardFailEnd, hitHard, rj);
+          }
+        } else if (hitSoft || rj - rxStart >= 128) {
+          if (!softRegexFailEntry || rxStart >= softRegexFailEntry.eol || rxStart < softRegexFailEntry.lineStart) {
+            const nlOffsets = hardState ? hardState.nlOffsets : findRegexNlOffsets(str);
+            const [lineStart, lineEol] = findRegexLineBounds(nlOffsets, rxStart, str.length);
+            const effEol = Math.min(lineEol, p + 1);
+            const softBase = Math.max(lineStart, state.fk);
+            softRegexFailEntry = {
+              lineStart,
+              eol: effEol,
+              base: softBase,
+              arr: new Uint8Array(Math.max(0, effEol - softBase)),
+            };
+          }
+          markRegexFailSpan(softRegexFailEntry, str, rxStart + 1, Math.min(softRegexFailEntry.eol, rj));
+        }
       }
       return okClose ? rj : -1;
     };
@@ -3107,7 +3253,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
       const fc = str[fk];
       const topF = ctxStackF.length > 0 ? ctxStackF[ctxStackF.length - 1] : null;
       if (qF) {
-        const isJsxAttrQ = topF && topF.kind === "tag" && topF.gDepth === 0;
+        const isJsxAttrQ = qIsJsxAttr;
         if (!isJsxAttrQ && fc === "\\\\" && fk + 1 <= p) {
           fk += fk + 2 <= p && str[fk + 1] === "\\r" && str[fk + 2] === "\\n" ? 3 : 2;
           continue;
@@ -3115,14 +3261,19 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         if (qF === BT && fc === "$" && fk + 1 <= p && str[fk + 1] === "{") {
           ctxStackF.push({ kind: "brace", isTpl: true });
           qF = null;
+          qIsJsxAttr = false;
           lastSigF = "{";
           fk += 2;
           continue;
         }
         if (fc === qF || (qF !== BT && !isJsxAttrQ && fc === "\\n")) {
-          if (topF && topF.kind === "tag") topF.lastSigChar = qF;
+          if (topF && topF.kind === "tag") {
+            topF.lastSigChar = qF;
+            if (!isJsxAttrQ) topF.nonExprParts.push(qF);
+          }
           lastSigF = qF;
           qF = null;
+          qIsJsxAttr = false;
         }
         fk++;
         continue;
@@ -3130,24 +3281,40 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
       if (topF && topF.kind === "tag") {
         if (fc === "/" && fk + 1 <= p && str[fk + 1] === "/") {
           const eol = str.indexOf("\\n", fk + 2);
+          if (topF.gDepth === 0) topF.nonExprParts.push("\\n");
           fk = eol === -1 ? str.length : eol + 1;
           continue;
         }
         if (fc === "/" && fk + 1 <= p && str[fk + 1] === "*") {
           const ce = str.indexOf("*/", fk + 2);
+          if (topF.gDepth === 0) topF.nonExprParts.push(" ");
           fk = ce === -1 ? str.length : ce + 2;
           continue;
         }
         if (fc === '"' || fc === "'" || (fc === BT && topF.gDepth > 0)) {
+          let isAttrQ = false;
+          if (topF.gDepth === 0 && (fc === '"' || fc === "'") && topF.lastSigChar === "=") {
+            const rawTagName = topF.rawTag || topF.name;
+            const prefixBody = topF.nonExprParts.join("").trim();
+            const isDefaultEq = prefixBody === "=";
+            const isExtendsPrefix = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(prefixBody);
+            const isModDefaultEq =
+              ((rawTagName === "const" || rawTagName === "out") && /^[A-Za-z_$][\\w$]*\\s*=$/.test(prefixBody)) ||
+              (rawTagName === "in" && /^(?:out\\s+)?[A-Za-z_$][\\w$]*\\s*=$/.test(prefixBody));
+            isAttrQ = !isDefaultEq && !isExtendsPrefix && !(isModDefaultEq && !hasCloseTagAfter(str, rawTagName, fk + 1));
+          }
           qF = fc;
+          qIsJsxAttr = isAttrQ;
           topF.hasNonEmpty = true;
           topF.lastSigChar = fc;
+          if (topF.gDepth === 0) topF.nonExprParts.push(isAttrQ ? " " : fc);
           fk++;
           continue;
         }
         if (fc === BT && topF.gDepth === 0) {
           ctxStackF.pop();
           qF = BT;
+          qIsJsxAttr = false;
           lastSigF = BT;
           fk++;
           continue;
@@ -3155,12 +3322,14 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         if (fc === "{") {
           topF.hasNonEmpty = true;
           topF.lastSigChar = "{";
+          if (topF.gDepth === 0) topF.nonExprParts.push("{}");
           ctxStackF.push({ kind: "brace", isTpl: false });
           lastSigF = "{";
           fk++;
           continue;
         }
         if (fc === "<") {
+          if (topF.gDepth === 0) topF.nonExprParts.push("<");
           topF.lastSigChar = "<";
           topF.gDepth++;
           fk++;
@@ -3181,6 +3350,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           if (topF.gDepth > 0) {
             topF.lastSigChar = ">";
             topF.gDepth--;
+            if (topF.gDepth === 0) topF.nonExprParts.push(">");
             fk++;
             continue;
           }
@@ -3189,9 +3359,10 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           const tagInner = str.slice(topF.start + 1, fk);
           const rawTagName = topF.rawTag || topF.name;
           const tagBody = tagInner.slice(rawTagName.length).trim();
+          const nonExpr = topF.nonExprParts.join("");
           const hasComponentTypeArgs = tagBody.startsWith("<");
           const isDefaultGeneric = tagBody.startsWith("=");
-          const isExtendsGeneric = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(tagBody);
+          const isExtendsGeneric = /(?:^|\\s)extends(?:\\s+[^\\s=/>]|\\s*\\{)/.test(nonExpr);
           const isTsModifierDefaultBody = (() => {
             if (rawTagName !== "const" && rawTagName !== "in" && rawTagName !== "out") return false;
             const modRe = rawTagName === "in" ? /^(?:out\\s+)?([A-Za-z_$][\\w$]*)(.*)$/s : /^([A-Za-z_$][\\w$]*)(.*)$/s;
@@ -3219,9 +3390,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
             }
             return /^[^"'\\x60<>=/]+$/.test(rhs);
           })();
-          const hasModifierCloseTag =
-            isTsModifierDefaultBody &&
-            new RegExp("</" + topF.name.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&") + "\\\\s*>", "i").test(str.slice(fk + 1));
+          const hasModifierCloseTag = isTsModifierDefaultBody && hasCloseTagAfter(str, topF.name, fk + 1);
           const isTsModifierGeneric = isTsModifierDefaultBody && !hasModifierCloseTag;
           let isGenericAfterParen = false;
           if (!topF.hasNonEmpty || isTsModifierGeneric || isDefaultGeneric || /^(?:const|in|out)$/.test(rawTagName)) {
@@ -3230,11 +3399,24 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
               const rp = findBalancedDelimEnd(str, afterGt, "(", ")");
               if (rp !== -1) {
                 const afterRp = skipJsWsAndCommentsFwd(rp + 1);
-                if (afterRp < str.length && (str.startsWith("=>", afterRp) || str[afterRp] === ":")) {
+                if (afterRp < str.length && str.startsWith("=>", afterRp)) {
                   isGenericAfterParen = true;
+                } else if (afterRp < str.length && str[afterRp] === ":") {
+                  const preCtx = str.slice(Math.max(scanStart, topF.start - 32), topF.start);
+                  const isAsyncGeneric = /\\basync\\s*$/.test(preCtx);
+                  const paramInner = str.slice(afterGt + 1, rp).trim();
+                  const hasCloseTag = hasCloseTagAfter(str, rawTagName, rp + 1);
+                  const rtKind = classifyAfterReturnType(str, afterRp);
+                  isGenericAfterParen =
+                    rtKind === "arrow" ||
+                    (rtKind === "call-sig" &&
+                      (paramInner === "" ||
+                        /^[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*$/.test(paramInner) ||
+                        /[:?=]|^\\.\\.\\./.test(paramInner))) ||
+                    ((!hasCloseTag || isAsyncGeneric) &&
+                      (paramInner === "" || /[:?]|^\\.\\.\\./.test(paramInner)));
                 } else if (afterRp < str.length && str[afterRp] === "{") {
-                  const safeName = topF.name.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
-                  isGenericAfterParen = !new RegExp("</" + safeName + "\\\\s*>", "i").test(str.slice(rp + 1));
+                  isGenericAfterParen = !hasCloseTagAfter(str, topF.name, rp + 1);
                 }
               }
             }
@@ -3249,6 +3431,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           fk++;
           continue;
         }
+        if (topF.gDepth === 0) topF.nonExprParts.push(fc);
         if (!/\\s/.test(fc)) {
           topF.lastSigChar = fc;
           if (fc !== "/") topF.hasNonEmpty = true;
@@ -3306,6 +3489,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
               hasNonEmpty: false,
               gDepth: 0,
               lastSigChar: "",
+              nonExprParts: [],
             });
             fk += tm[0].length;
             continue;
@@ -3332,6 +3516,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
       }
       if (fc === '"' || fc === "'" || fc === BT) {
         qF = fc;
+        qIsJsxAttr = false;
         fk++;
         continue;
       }
@@ -3353,6 +3538,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
             hasNonEmpty: false,
             gDepth: 0,
             lastSigChar: "",
+            nonExprParts: [],
           });
           fk += tm[0].length;
           continue;
@@ -3369,6 +3555,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
           const pF = ctxStackF.pop();
           if (pF.isTpl) {
             qF = BT;
+            qIsJsxAttr = false;
             lastSigF = "}";
             fk++;
             continue;
@@ -3426,6 +3613,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
     }
     state.fk = fk;
     state.qF = qF;
+    state.qIsJsxAttr = qIsJsxAttr;
     state.lastSigF = lastSigF;
     state.lastPoppedCtrl = lastPoppedCtrl;
     state.lastBangIsNonNull = lastBangIsNonNull;
@@ -3601,29 +3789,7 @@ function skipJsRegexLiteral(str, i, lastSig, minStart = 0, allowJsx = false, ski
     /=>$/.test(preTail);
   if (!okSig) return -1;
   const allowKey = allowJsx ? 1 : 0;
-  let rxState = str.length >= 256 ? GUARDRAIL_REGEX_EOL_CACHE.get(str) || null : null;
-  let lineEntry = null;
-  if (rxState) {
-    pushGuardrailLru(GUARDRAIL_REGEX_EOL_CACHE, str, rxState, 8);
-    const byAllow = rxState.byAllow[allowKey];
-    if (byAllow) {
-      if (byAllow.last && byAllow.last.lineStart <= i && i < byAllow.last.eol) {
-        lineEntry = byAllow.last;
-      } else if (byAllow.byEol.size > 0) {
-        const nl = rxState.nlOffsets;
-        let lo = 0;
-        let hi = nl.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          if (nl[mid] < i) lo = mid + 1;
-          else hi = mid;
-        }
-        const eol = lo < nl.length ? nl[lo] : str.length;
-        lineEntry = byAllow.byEol.get(eol) || null;
-        if (lineEntry) byAllow.last = lineEntry;
-      }
-    }
-  }
+  const { rxState, lineEntry } = getRegexFailLineEntry(GUARDRAIL_REGEX_EOL_CACHE, str, allowKey, i);
   let j = i + 1;
   let inClass = false;
   let closed = false;
@@ -3670,52 +3836,7 @@ function skipJsRegexLiteral(str, i, lastSig, minStart = 0, allowJsx = false, ski
     j++;
   }
   if (!closed && str.length >= 256 && (hitFailCache || j - i >= 128)) {
-    if (!rxState) {
-      const existingMeta = getLineSlashIndex(str);
-      let nlOffsets;
-      if (existingMeta) nlOffsets = existingMeta.nlOffsets;
-      else {
-        nlOffsets = [];
-        for (let p = str.indexOf("\\n"); p !== -1; p = str.indexOf("\\n", p + 1)) nlOffsets.push(p);
-      }
-      rxState = { nlOffsets, byAllow: [null, null] };
-      pushGuardrailLru(GUARDRAIL_REGEX_EOL_CACHE, str, rxState, 8);
-    }
-    let byAllow = rxState.byAllow[allowKey];
-    if (!byAllow) {
-      byAllow = { last: null, byEol: new Map() };
-      rxState.byAllow[allowKey] = byAllow;
-    }
-    if (!lineEntry) {
-      const nl = rxState.nlOffsets;
-      let lo = 0;
-      let hi = nl.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (nl[mid] < i) lo = mid + 1;
-        else hi = mid;
-      }
-      const lineStart = lo > 0 ? nl[lo - 1] + 1 : 0;
-      const eol = lo < nl.length ? nl[lo] : str.length;
-      lineEntry = { lineStart, eol, base: lineStart, arr: new Uint8Array(eol - lineStart) };
-      byAllow.byEol.set(eol, lineEntry);
-    }
-    byAllow.last = lineEntry;
-    const rawFailEnd = failEnd !== -1 ? Math.min(lineEntry.eol, failEnd) : lineEntry.eol;
-    const fLimit = hitFailCache ? j : rawFailEnd;
-    let fk = i + 1;
-    let fInClass = false;
-    while (fk < fLimit) {
-      lineEntry.arr[fk - lineEntry.base] |= fInClass ? 2 : 1;
-      const fc = str[fk];
-      if (fc === "\\\\" && fk + 1 < fLimit && str[fk + 1] !== "\\n") {
-        fk += 2;
-        continue;
-      }
-      if (fc === "[") fInClass = true;
-      else if (fc === "]" && fInClass) fInClass = false;
-      fk++;
-    }
+    recordRegexFailLineSpan(GUARDRAIL_REGEX_EOL_CACHE, rxState, lineEntry, str, allowKey, i, failEnd, hitFailCache, j);
   }
   return closed ? j : -1;
 }
@@ -5624,6 +5745,13 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
   const jsxCtxStack = [];
   const topJsxCtx = () => (jsxCtxStack.length > 0 ? jsxCtxStack[jsxCtxStack.length - 1] : null);
   const openStack = modeMap ? [] : null;
+  const discardUnclosedJsxOpenStack = () => {
+    if (!openStack) return;
+    while (openStack.length > 0 && openStack[openStack.length - 1].ctxLen > jsxCtxStack.length) {
+      const o = openStack.pop();
+      if (modeMap && str[o.pos] === openCh) modeMap.set(o.pos, -1);
+    }
+  };
   const failAll = () => {
     if (modeMap && openStack) {
       for (const o of openStack) modeMap.set(o.pos, -1);
@@ -5652,9 +5780,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
             if (jsxCtxStack[si].kind !== "jsx") break;
             if (jsxCtxStack[si].tag === "") {
               jsxCtxStack.splice(si);
-              if (openStack) {
-                while (openStack.length > 0 && openStack[openStack.length - 1].ctxLen > jsxCtxStack.length) openStack.pop();
-              }
+              discardUnclosedJsxOpenStack();
               break;
             }
           }
@@ -5669,9 +5795,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
             if (jsxCtxStack[si].kind !== "jsx") break;
             if (jsxCtxStack[si].tag === closeTag) {
               jsxCtxStack.splice(si);
-              if (openStack) {
-                while (openStack.length > 0 && openStack[openStack.length - 1].ctxLen > jsxCtxStack.length) openStack.pop();
-              }
+              discardUnclosedJsxOpenStack();
               break;
             }
           }
@@ -5816,9 +5940,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       if (ch === "}") {
         if (curCtx.kind === "tpl_expr" && curCtx.braceDepth === 0) {
           jsxCtxStack.pop();
-          if (openStack) {
-            while (openStack.length > 0 && openStack[openStack.length - 1].ctxLen > jsxCtxStack.length) openStack.pop();
-          }
+          discardUnclosedJsxOpenStack();
           if (
             openCh === "{" &&
             openStack &&
@@ -5835,9 +5957,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
         curCtx.braceDepth--;
         if (curCtx.kind === "expr" && curCtx.braceDepth === 0) {
           jsxCtxStack.pop();
-          if (openStack) {
-            while (openStack.length > 0 && openStack[openStack.length - 1].ctxLen > jsxCtxStack.length) openStack.pop();
-          }
+          discardUnclosedJsxOpenStack();
         }
         if (
           openCh === "{" &&

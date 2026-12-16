@@ -95,7 +95,11 @@ function readContainedJsonIfRegularFile(rootDir, filePath, label) {
   if (!isWithinRoot(rootDir, filePath)) {
     throw new Error(`Refusing ${label} symlink escaping root: ${filePath}`);
   }
-  return JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+  const decoded = decodeSourceBytes(readFileSync(filePath));
+  if (decoded === null) {
+    throw new Error(`Invalid or binary ${label} file: ${filePath}`);
+  }
+  return JSON.parse(decoded.replace(/^\uFEFF/, ""));
 }
 
 function roundTo(n, decimals = 1) {
@@ -1782,6 +1786,39 @@ function runSelfTest() {
       assert.equal(snap.borderAccentOnRounded, 1, "S6-21: deriveStaticCraftSnapshot must decode UTF-16 BE CSS");
       assert.match(snap.copyText, /Hello World Copy/);
       assert.equal(snap.copyText.includes("\u0000"), false, "S6-21: binary files must be skipped cleanly");
+
+      // S7-12: readContainedJsonIfRegularFile decodes UTF-16 LE/BE suite.json, meta.json, craft-snapshot.json & rejects binary JSON cleanly
+      const s712SuiteDir = join(scratch, "s712-utf16-suite");
+      makePairDir(s712SuiteDir);
+      writeFileSync(
+        join(s712SuiteDir, "suite.json"),
+        toUtf16LeBom(JSON.stringify({ pairs: [{ id: "c1", baseline: { dir: "c1/baseline" }, hardened: { dir: "c1/hardened" } }] }))
+      );
+      writeFileSync(join(s712SuiteDir, "c1/baseline/craft-snapshot.json"), toUtf16LeBom(JSON.stringify({ colors: [] })));
+      const s712Ok = spawnSync(process.execPath, [selfScript, "--suite", s712SuiteDir, "--json"], { encoding: "utf8" });
+      assert.equal(s712Ok.status, 0, `S7-12: UTF-16LE suite.json must succeed: ${s712Ok.stderr}`);
+      const s712Out = JSON.parse(s712Ok.stdout);
+      assert.equal(s712Out.summary.totalPairs, 1);
+      assert.equal(s712Out.pairs[0].id, "c1");
+      assert.equal(s712Out.pairs[0].baseline.craft.snapshotSource, "file", "S7-12: UTF-16LE craft-snapshot.json must decode");
+
+      const s712MetaDir = join(scratch, "s712-utf16-meta");
+      makePairDir(s712MetaDir);
+      writeFileSync(join(s712MetaDir, "c1/meta.json"), toUtf16BeBom(JSON.stringify({ surfaceMode: "Operate", rtl: true })));
+      const s712MetaOk = spawnSync(process.execPath, [selfScript, "--suite", s712MetaDir, "--json"], { encoding: "utf8" });
+      assert.equal(s712MetaOk.status, 0, `S7-12: UTF-16BE meta.json must succeed: ${s712MetaOk.stderr}`);
+      const s712MetaOut = JSON.parse(s712MetaOk.stdout);
+      assert.equal(s712MetaOut.pairs[0].rtl, true, "S7-12: UTF-16BE meta.json must decode");
+
+      const s712BinSuiteDir = join(scratch, "s712-binary-suite");
+      makePairDir(s712BinSuiteDir);
+      writeFileSync(
+        join(s712BinSuiteDir, "suite.json"),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01])
+      );
+      const s712Bin = spawnSync(process.execPath, [selfScript, "--suite", s712BinSuiteDir, "--json"], { encoding: "utf8" });
+      assert.equal(s712Bin.status, 2, `S7-12 control: binary suite.json must exit 2, got ${s712Bin.status}`);
+      assert.match(s712Bin.stderr, /Invalid or binary suite manifest file/);
     }
 
     console.log(

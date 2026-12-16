@@ -61,8 +61,13 @@ export function splitTopLevelCommas(selStr) {
   for (let i = 0; i < selStr.length; i++) {
     const ch = selStr[i];
     if (q) {
-      if (ch === "\\" && i + 1 < selStr.length) i++;
-      else if (ch === q) q = null;
+      if (ch === "\\" && i + 1 < selStr.length) {
+        i += i + 2 < selStr.length && selStr[i + 1] === "\r" && selStr[i + 2] === "\n" ? 2 : 1;
+      } else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < selStr.length) {
+      i += i + 2 < selStr.length && selStr[i + 1] === "\r" && selStr[i + 2] === "\n" ? 2 : 1;
       continue;
     }
     if (ch === '"' || ch === "'") q = ch;

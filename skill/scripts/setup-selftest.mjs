@@ -679,6 +679,93 @@ export function runSelfTest({
       assert.deepEqual(bomSkip.ci.skipped, [".claude/settings.json"], "R5-18 control: subsequent runSetup reports skipped when hook is already configured");
     }
 
+    // C7-05 / R7-13: isDsafCmd recognizes \[nrt], \\\n, and optional `--` before hook in inspectDsafHookState / hasDsafHookConfigured
+    {
+      const c7SetupRepo = join(scratch, "c7-05-setup-hooks");
+      mkdirSync(join(c7SetupRepo, ".claude"), { recursive: true });
+      mkdirSync(join(c7SetupRepo, ".cursor"), { recursive: true });
+      writeFileSync(join(c7SetupRepo, "package.json"), '{"name":"c7-05-setup"}\n');
+
+      for (const cmd of [
+        "echo hi\n@cyberskill/dsaf@0.9.1 -- hook stdin --gate pre-edit",
+        "npx -y @cyberskill/dsaf@0.9.1\thook stdin --gate pre-edit",
+        "npx -y @cyberskill/dsaf@0.9.1 \\\n  -- hook stdin --gate pre-edit",
+      ]) {
+        writeFileSync(
+          join(c7SetupRepo, ".claude/settings.json"),
+          JSON.stringify({
+            hooks: {
+              PostToolUse: [
+                {
+                  matcher: "Edit|Write",
+                  hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+                },
+              ],
+              PreToolUse: [
+                {
+                  matcher: "Edit|Write",
+                  hooks: [{ type: "command", command: cmd, timeout: 5, statusMessage: "DSAF pre-edit Floor blocking gate" }],
+                },
+              ],
+            },
+          })
+        );
+        assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".claude/settings.json"), "claude"), false, `C7-05: must recognize stale PreToolUse command: ${cmd}`);
+      }
+
+      // runSetup updates when stale PreToolUse uses -- hook and preserves pre-edit slot (gate: "both")
+      const c7Dry = runSetup({ targetDir: c7SetupRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: true });
+      assert.deepEqual(c7Dry.ci.updated, [".claude/settings.json"], "C7-05: dryRun must mark stale \\\n -- hook PreToolUse as updated, not skipped");
+      const c7Apply = runSetup({ targetDir: c7SetupRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(c7Apply.ci.updated, [".claude/settings.json"]);
+      const claudeCfg = JSON.parse(readFileSync(join(c7SetupRepo, ".claude/settings.json"), "utf8"));
+      assert.ok(Array.isArray(claudeCfg.hooks.PreToolUse) && claudeCfg.hooks.PreToolUse.length >= 1, "C7-05: PreToolUse gate must be preserved via hasPre");
+
+      // Control: non-matching --hook flag does not trigger false DSAF hook recognition
+      writeFileSync(
+        join(c7SetupRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              {
+                matcher: "Edit|Write",
+                hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+              },
+            ],
+            PreToolUse: [
+              {
+                matcher: "CustomOther",
+                hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 --hook stdin", timeout: 5 }],
+              },
+            ],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".claude/settings.json"), "claude"), true, "C7-05 control: --hook flag must not be matched by isDsafCmd");
+
+      // Cursor: stale preToolUse with \t and \\\n -- hook must mark configured=false
+      for (const curCmd of [
+        "npx -y @cyberskill/dsaf@0.9.1\thook stdin --format cursor --gate pre-edit",
+        "npx -y @cyberskill/dsaf@0.9.1 \\\n  -- hook stdin --format cursor --gate pre-edit",
+      ]) {
+        writeFileSync(
+          join(c7SetupRepo, ".cursor/hooks.json"),
+          JSON.stringify({
+            version: 1,
+            hooks: {
+              postToolUse: [
+                { type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`, matcher: "Write", timeout: 5 },
+              ],
+              preToolUse: [
+                { type: "command", command: curCmd, matcher: "Write", timeout: 5 },
+              ],
+            },
+          })
+        );
+        assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".cursor/hooks.json"), "cursor"), false, `C7-05 cursor: must detect stale preToolUse: ${curCmd}`);
+      }
+    }
+
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
     return 0;
   } finally {

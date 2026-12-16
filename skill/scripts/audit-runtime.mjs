@@ -1736,11 +1736,20 @@ export function isDisallowedPrivateHost(rawHost, { blockLoopback = false } = {})
   const host = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
   if (!host || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host === "instance-data") return true;
   if (blockLoopback && (host === "localhost" || host.endsWith(".localhost"))) return true;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    const [a, b, c, d] = host.split(".").map(Number);
-    return isDisallowedIpv4Runtime(a, b, c, d, blockLoopback);
+  if (!host.includes(":")) {
+    if (/[\s/?#@\\]/.test(host)) return true;
+    let canon;
+    try {
+      canon = new URL(`http://${host}`).hostname;
+    } catch {
+      return true;
+    }
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(canon)) {
+      const [a, b, c, d] = canon.split(".").map(Number);
+      return isDisallowedIpv4Runtime(a, b, c, d, blockLoopback || canon !== host);
+    }
+    return false;
   }
-  if (!host.includes(":")) return false;
   const words = parseIpv6Words(host);
   if (!words) return true;
   if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 1) {
@@ -9789,8 +9798,9 @@ export async function auditLabelInName(page) {
       const hasIconFontDeep = (root) => {
         const queue = [root];
         const visited = new Set();
-        while (queue.length > 0) {
-          const cur = queue.shift();
+        let qi = 0;
+        while (qi < queue.length) {
+          const cur = queue[qi++];
           if (!cur || cur.nodeType !== 1 || visited.has(cur)) continue;
           visited.add(cur);
           if (/icon|symbol|awesome|glyph/i.test(getComputedStyle(cur).fontFamily)) return true;

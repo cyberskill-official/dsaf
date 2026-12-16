@@ -11456,16 +11456,14 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       }
       if (tc === "$" && sForCtx[tplEnd + 1] === "{") {
         const endE = findBalancedDelimEndSimple(sForCtx, tplEnd + 1, "{", "}", allowJsxInSurface);
-        if (endE === -1) {
-          tplEnd = sForCtx.length;
-          break;
-        }
+        if (endE === -1) break;
         tplEnd = endE + 1;
         continue;
       }
       if (tc === "`") break;
       tplEnd++;
     }
+    if (tplEnd <= tplOpen + 1) continue;
     const tplChars = sForCtx.slice(tplOpen + 1, tplEnd).split("");
     {
       let ti = 0;

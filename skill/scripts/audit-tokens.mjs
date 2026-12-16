@@ -9314,14 +9314,16 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     };
     if (/@(?:plugin|config)\b/.test(raw) && /@(?:plugin|config)\b/.test(getCommentStripped())) return [];
     if (raw.includes("@import")) {
-      for (const m of raw.matchAll(/@import\s+(?:url\(\s*)?["']([^"']+)["']/g)) {
+      for (const m of getCommentStripped().matchAll(/@import\s+(?:url\(\s*)?["']([^"']+)["']/g)) {
         const spec = m[1];
         if (/^(?:tailwindcss(?:\/|$)|tw-animate-css$|@fontsource|(?:https?:)?\/\/)/.test(spec)) continue;
         if (!fileSet.has(resolve(dirname(cf), spec)) && !fileSet.has(resolve(dirname(cf), `${spec}.css`))) return [];
       }
     }
-    for (const m of raw.matchAll(/@utility\s+([a-zA-Z0-9_-]+)(-\*)?/g)) {
-      for (const cls of cands.keys()) if (cls === m[1] || (m[2] && cls.startsWith(`${m[1]}-`))) defined.add(cls);
+    if (raw.includes("@utility")) {
+      for (const m of getCommentStripped().matchAll(/@utility\s+([a-zA-Z0-9_-]+)(-\*)?/g)) {
+        for (const cls of cands.keys()) if (cls === m[1] || (m[2] && cls.startsWith(`${m[1]}-`))) defined.add(cls);
+      }
     }
     if (!quickRe.test(raw)) continue;
     const text = getCommentStripped();

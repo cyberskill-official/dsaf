@@ -1499,6 +1499,22 @@ export function runSelfTest({
         assert.equal(collectedRes.filesScanned, 2, "C6-16: collectFiles skips DSAF artifacts and counts only src/App.tsx + tokens/design.tokens.json");
         assert.equal(preRes.filesScanned, collectedRes.filesScanned, "C6-16: filterPrecollectedFiles must skip DSAF artifacts and directory entries like collectFiles");
         assert.equal(preRes.counts.tokenJsonFiles, 1, "C6-16 clean control: project tokens/design.tokens.json remains scanned");
+
+        // C7-14: collectFiles must skip symlinks whose realpath target is a DSAF-generated artifact (matching filterPrecollectedFiles)
+        const symGenAlias = join(c616Dir, "src/design-tokens.json");
+        if (trySym(join(c616Dir, "reports/tokens.json"), symGenAlias, "file")) {
+          const symColRes = analyzeDirectory(c616Dir);
+          const symPreRes = analyzeDirectory(c616Dir, {
+            precollectedFiles: [
+              join(c616Dir, "src/App.tsx"),
+              join(c616Dir, "tokens/design.tokens.json"),
+              symGenAlias,
+            ],
+          });
+          assert.equal(symColRes.filesScanned, 2, "C7-14: collectFiles must skip symlink to reports/tokens.json even via non-generated symlink name");
+          assert.equal(symColRes.counts.tokenJsonFiles, 1, "C7-14: symlinked generated tokens.json must not inflate tokenJsonFiles");
+          assert.equal(symPreRes.filesScanned, symColRes.filesScanned, "C7-14: collectFiles and filterPrecollectedFiles must agree on symlinked DSAF artifact");
+        }
       }
     }
 

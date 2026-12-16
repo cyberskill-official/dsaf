@@ -18,7 +18,7 @@ import { assertWritableOutputFile, escMdProseCell, escMdProseInline, formatMdCod
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const PERSONAS_VERSION = DSAF_VERSION;
 
@@ -426,9 +426,13 @@ function loadCustomPersonas(absTarget, customPath) {
     if (customSt.size > 2_000_000) {
       throw new Error(`Custom personas file exceeds 2 MB safety limit (${customSt.size} bytes): ${file}`);
     }
+    const decoded = decodeSourceBytes(readFileSync(file));
+    if (decoded === null) {
+      throw new Error(`Custom personas file contains unsupported binary encoding: ${file}`);
+    }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+      parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       // The parser message quotes the file's bytes: escape them here so every caller (personas, update, audit) gets a one-line message.
       throw new SyntaxError(`Invalid JSON in custom personas file: ${safeErr(err)}`); // still a SyntaxError: callers match on the type
@@ -583,6 +587,23 @@ export function formatPersonasMarkdown(report) {
   return lines.join("\n");
 }
 
+function trySymlink(target, linkPath, type = "file", allowBroken = false) {
+  const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
+  try {
+    symlinkSync(target, linkPath, linkType);
+    return true;
+  } catch (err) {
+    if (
+      err?.code === "EPERM" ||
+      err?.code === "EACCES" ||
+      (process.platform === "win32" && allowBroken && err?.code === "ENOENT")
+    ) {
+      return false;
+    }
+    throw err;
+  }
+}
+
 function runSelfTest() {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-personas-test-"));
   try {
@@ -704,10 +725,11 @@ function runSelfTest() {
     assert.match(r21EnotdirRun.stderr, /is not a (valid )?directory/);
     assert.doesNotMatch(r21EnotdirRun.stderr, /ENOTDIR/);
     const gpLink = join(scratch, "gp-link.mjs");
-    symlinkSync(gpSelfPath, gpLink);
-    const gpLinkRun = spawnSync(process.execPath, [gpLink, appDir, "--json"], { encoding: "utf8" });
-    assert.equal(gpLinkRun.status, 0, "Symlink invocation must execute CLI entrypoint");
-    assert.equal(JSON.parse(gpLinkRun.stdout).schema, "dsaf-personas/1");
+    if (trySymlink(gpSelfPath, gpLink, "file")) {
+      const gpLinkRun = spawnSync(process.execPath, [gpLink, appDir, "--json"], { encoding: "utf8" });
+      assert.equal(gpLinkRun.status, 0, "Symlink invocation must execute CLI entrypoint");
+      assert.equal(JSON.parse(gpLinkRun.stdout).schema, "dsaf-personas/1");
+    }
 
     // Round 19 regression (R19-A1-04): nested --out / --markdown collision exits 2 before creating out file
     const gpCol = join(scratch, "gp-col-nest");
@@ -718,18 +740,20 @@ function runSelfTest() {
     const r20GpReal = join(scratch, "r20-gp-real");
     const r20GpLink = join(scratch, "r20-gp-link");
     mkdirSync(r20GpReal, { recursive: true });
-    symlinkSync(r20GpReal, r20GpLink);
-    assert.equal(
-      spawnSync(process.execPath, [gpSelfPath, appDir, "--out", join(r20GpLink, "out.txt"), "--markdown", join(r20GpReal, "out.txt")], { encoding: "utf8" }).status,
-      2
-    );
-    assert.equal(existsSync(join(r20GpReal, "out.txt")), false);
+    if (trySymlink(r20GpReal, r20GpLink, "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [gpSelfPath, appDir, "--out", join(r20GpLink, "out.txt"), "--markdown", join(r20GpReal, "out.txt")], { encoding: "utf8" }).status,
+        2
+      );
+      assert.equal(existsSync(join(r20GpReal, "out.txt")), false);
+    }
 
     // Round 23 regression (#11): broken default .dsaf/personas.custom.json symlink throws
     const r23BrokenCustom = join(scratch, "r23-broken-custom");
     mkdirSync(join(r23BrokenCustom, ".dsaf"), { recursive: true });
-    symlinkSync(join(scratch, "nonexistent-custom.json"), join(r23BrokenCustom, ".dsaf/personas.custom.json"));
-    assert.throws(() => generatePersonas(r23BrokenCustom), /broken symlink/);
+    if (trySymlink(join(scratch, "nonexistent-custom.json"), join(r23BrokenCustom, ".dsaf/personas.custom.json"), "file", true)) {
+      assert.throws(() => generatePersonas(r23BrokenCustom), /broken symlink/);
+    }
 
     // Round 25 regressions (A4-H1 live leaf symlink on --out and --markdown, A4-L1 symlink CLI)
     const pSelfPath = fileURLToPath(import.meta.url);
@@ -740,39 +764,44 @@ function runSelfTest() {
     const r25PersCliSym = join(scratch, "r25-pers-cli-sym.mjs");
     writeFileSync(r25PersOutSecret, '{"untouched":true}');
     writeFileSync(r25PersMdSecret, "# untouched\n");
-    symlinkSync(r25PersOutSecret, r25PersOutSym);
-    symlinkSync(r25PersMdSecret, r25PersMdSym);
-    symlinkSync(pSelfPath, r25PersCliSym);
-    assert.equal(spawnSync(process.execPath, [pSelfPath, appDir, "--out", r25PersOutSym], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [pSelfPath, appDir, "--markdown", r25PersMdSym], { encoding: "utf8" }).status, 2);
-    assert.equal(readFileSync(r25PersOutSecret, "utf8"), '{"untouched":true}');
-    assert.equal(readFileSync(r25PersMdSecret, "utf8"), "# untouched\n");
-    assert.equal(spawnSync(process.execPath, [r25PersCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySymlink(r25PersOutSecret, r25PersOutSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [pSelfPath, appDir, "--out", r25PersOutSym], { encoding: "utf8" }).status, 2);
+      assert.equal(readFileSync(r25PersOutSecret, "utf8"), '{"untouched":true}');
+    }
+    if (trySymlink(r25PersMdSecret, r25PersMdSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [pSelfPath, appDir, "--markdown", r25PersMdSym], { encoding: "utf8" }).status, 2);
+      assert.equal(readFileSync(r25PersMdSecret, "utf8"), "# untouched\n");
+    }
+    if (trySymlink(pSelfPath, r25PersCliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [r25PersCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regression (A1-H1): intra-repo symlinked dir escaping target root must reject --out and --markdown
     const r26Proj = join(scratch, "r26-proj");
     const r26Outside = join(scratch, "r26-outside");
     mkdirSync(r26Proj, { recursive: true });
     mkdirSync(r26Outside, { recursive: true });
-    symlinkSync(r26Outside, join(r26Proj, "linked-out"));
-    assert.equal(
-      spawnSync(process.execPath, [pSelfPath, r26Proj, "--out", join(r26Proj, "linked-out/personas.json")], { encoding: "utf8" }).status,
-      2
-    );
-    assert.equal(
-      spawnSync(process.execPath, [pSelfPath, r26Proj, "--markdown", join(r26Proj, "linked-out/personas.md")], { encoding: "utf8" }).status,
-      2
-    );
-    assert.equal(existsSync(join(r26Outside, "personas.json")), false);
-    assert.equal(existsSync(join(r26Outside, "personas.md")), false);
+    if (trySymlink(r26Outside, join(r26Proj, "linked-out"), "dir")) {
+      assert.equal(
+        spawnSync(process.execPath, [pSelfPath, r26Proj, "--out", join(r26Proj, "linked-out/personas.json")], { encoding: "utf8" }).status,
+        2
+      );
+      assert.equal(
+        spawnSync(process.execPath, [pSelfPath, r26Proj, "--markdown", join(r26Proj, "linked-out/personas.md")], { encoding: "utf8" }).status,
+        2
+      );
+      assert.equal(existsSync(join(r26Outside, "personas.json")), false);
+      assert.equal(existsSync(join(r26Outside, "personas.md")), false);
+    }
 
     // Round 32 (A1-M1): escaping symlink at .dsaf/personas.custom.json must be rejected
     const r32EscCustomRepo = join(scratch, "r32-esc-custom");
     const r32OutsideSecret = join(scratch, "r32-outside-custom.json");
     mkdirSync(join(r32EscCustomRepo, ".dsaf"), { recursive: true });
     writeFileSync(r32OutsideSecret, JSON.stringify({ personas: [{ name: "Secret External Persona", axis: "Ext" }] }));
-    symlinkSync(r32OutsideSecret, join(r32EscCustomRepo, ".dsaf/personas.custom.json"));
-    assert.throws(() => generatePersonas(r32EscCustomRepo), /escapes target directory/i);
+    if (trySymlink(r32OutsideSecret, join(r32EscCustomRepo, ".dsaf/personas.custom.json"), "file")) {
+      assert.throws(() => generatePersonas(r32EscCustomRepo), /escapes target directory/i);
+    }
 
     // Round 61 (#20 Markdown table cell & code span escaping):
     const r61Md = formatPersonasMarkdown({
@@ -899,6 +928,54 @@ function runSelfTest() {
       assert.ok(bomRes.personas.some((p) => p.name === "BOM Custom Lead"), "C3-12: BOM custom persona must be included");
       const bomCliRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), bomPersDir, "--depth", "quick", "--json"], { encoding: "utf8" });
       assert.equal(bomCliRun.status, 0, `C3-12 CLI BOM control must exit 0: ${bomCliRun.stderr}`);
+
+      // C7-12: UTF-16LE/BE custom personas decode cleanly via decodeSourceBytes while binary NUL content rejects cleanly
+      const toU16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+      const toU16BeBom = (s) => {
+        const b = Buffer.from(s, "utf16le");
+        b.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), b]);
+      };
+      const u16LeDir = join(scratch, "c7-u16le-personas");
+      mkdirSync(join(u16LeDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(u16LeDir, "index.html"), "<html><body><main>hi</main></body></html>\n", "utf8");
+      writeFileSync(
+        join(u16LeDir, ".dsaf/personas.custom.json"),
+        toU16LeBom(JSON.stringify([{ id: "u16le", name: "UTF-16LE Lead", axis: "Custom: U16LE" }]))
+      );
+      const u16LeRes = generatePersonas(u16LeDir, { depth: "quick" });
+      assert.equal(u16LeRes.customPersonaCount, 1, "C7-12: UTF-16LE BOM .dsaf/personas.custom.json must decode");
+      assert.ok(u16LeRes.personas.some((p) => p.name === "UTF-16LE Lead"), "C7-12: UTF-16LE custom persona must be included");
+
+      const u16BeCustom = join(scratch, "c7-u16be-custom.json");
+      writeFileSync(u16BeCustom, toU16BeBom(JSON.stringify({ personas: [{ id: "u16be", name: "UTF-16BE Reviewer", axis: "Custom: U16BE" }] })));
+      const u16BeRes = generatePersonas(appDir, { depth: "quick", customPath: u16BeCustom });
+      assert.equal(u16BeRes.customPersonaCount, 1, "C7-12: UTF-16BE BOM --custom file must decode");
+      assert.ok(u16BeRes.personas.some((p) => p.name === "UTF-16BE Reviewer"), "C7-12: UTF-16BE custom persona must be included");
+
+      const u16NoBomDir = join(scratch, "c7-u16le-nobom");
+      mkdirSync(join(u16NoBomDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(u16NoBomDir, "index.html"), "<html><body><main>hi</main></body></html>\n", "utf8");
+      writeFileSync(
+        join(u16NoBomDir, ".dsaf/personas.custom.json"),
+        Buffer.from(JSON.stringify([{ id: "u16nobom", name: "UTF-16LE NoBOM", axis: "Custom: NoBOM" }]), "utf16le")
+      );
+      const u16NoBomRes = generatePersonas(u16NoBomDir, { depth: "quick" });
+      assert.equal(u16NoBomRes.customPersonaCount, 1, "C7-12: BOM-less UTF-16LE .dsaf/personas.custom.json must decode");
+
+      const binPersDir = join(scratch, "c7-bin-personas");
+      mkdirSync(join(binPersDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(binPersDir, "index.html"), "<html><body><main>hi</main></body></html>\n", "utf8");
+      for (const binBytes of [
+        Buffer.from([0x7b, 0x00, 0x00, 0x01, 0x02, 0x7d]),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x00, 0x01]),
+      ]) {
+        writeFileSync(join(binPersDir, ".dsaf/personas.custom.json"), binBytes);
+        assert.throws(() => generatePersonas(binPersDir, { depth: "quick" }), /unsupported binary encoding/i);
+        const binCliRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), binPersDir, "--depth", "quick"], { encoding: "utf8" });
+        assert.equal(binCliRun.status, 2, "C7-12: binary custom personas must exit 2");
+        assert.match(binCliRun.stderr, /unsupported binary encoding/i);
+      }
     }
 
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);
