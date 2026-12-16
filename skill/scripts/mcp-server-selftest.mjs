@@ -2123,6 +2123,68 @@ export async function runMcpSelfTest({
       );
       const staleBom = findStaleMcpConfigs({ agent: "codex", scope: "project", cwd: r518Dir });
       assert.equal(staleBom.length, 1, "R5-18: findStaleMcpConfigs must parse UTF-8 BOM .codex/mcp.json");
+
+      // R9-12: UTF-16LE/BE BOM & binary NUL rejection across dsaf_figma_diff, findStaleMcpConfigs, and installMcpConfig
+      const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+      const toUtf16BeBom = (s) => {
+        const le = Buffer.from(s, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const figmaPayload = JSON.stringify({ variables: { "color/brand": { resolvedType: "COLOR", valuesByMode: { light: { r: 0.114, g: 0.306, b: 0.847, a: 1 } } } } });
+      const rtPayload = JSON.stringify({ files: [{ tokens: { "--color-brand": "#1d4ed8" } }] });
+      writeFileSync(join(r518Dir, "figma-u16le.json"), toUtf16LeBom(figmaPayload));
+      writeFileSync(join(r518Dir, "runtime-u16be.json"), toUtf16BeBom(rtPayload));
+      const figU16Res = await dispatch({
+        jsonrpc: "2.0",
+        id: 8059,
+        method: "tools/call",
+        params: {
+          name: "dsaf_figma_diff",
+          arguments: { tokens: join(r518Dir, "tokens.css"), figma: join(r518Dir, "figma-u16le.json"), runtime: join(r518Dir, "runtime-u16be.json") },
+        },
+      });
+      assert.equal(figU16Res.result.isError, false, `R9-12: dsaf_figma_diff must accept UTF-16LE/BE BOM JSON: ${figU16Res.result.content[0].text}`);
+
+      writeFileSync(join(r518Dir, "figma-bin.json"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      const figBinRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 80590,
+        method: "tools/call",
+        params: { name: "dsaf_figma_diff", arguments: { tokens: join(r518Dir, "tokens.css"), figma: join(r518Dir, "figma-bin.json") } },
+      });
+      assert.equal(figBinRes.result.isError, true, "R9-12 control: binary figma JSON must reject cleanly");
+      assert.match(figBinRes.result.content[0].text, /NUL bytes/i);
+
+      const r912StaleDir = join(scratch, "r912-stale-u16");
+      mkdirSync(join(r912StaleDir, ".codex"), { recursive: true });
+      mkdirSync(join(r912StaleDir, ".agent"), { recursive: true });
+      const stalePayload = JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf", "mcp"] } } });
+      writeFileSync(join(r912StaleDir, ".codex/mcp.json"), toUtf16LeBom(stalePayload));
+      writeFileSync(join(r912StaleDir, ".agent/mcp.json"), toUtf16BeBom(stalePayload));
+      const staleU16 = findStaleMcpConfigs({ agent: "codex,antigravity", scope: "project", cwd: r912StaleDir });
+      assert.equal(staleU16.length, 2, "R9-12: findStaleMcpConfigs must parse UTF-16LE/BE BOM stale configs");
+
+      writeFileSync(join(r912StaleDir, ".codex/mcp.json"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      const staleBin = findStaleMcpConfigs({ agent: "codex", scope: "project", cwd: r912StaleDir });
+      assert.equal(staleBin.length, 0, "R9-12 control: binary stale config skips cleanly");
+
+      const r912InstallDir = join(scratch, "r912-install-u16");
+      mkdirSync(join(r912InstallDir, ".codex"), { recursive: true });
+      writeFileSync(join(r912InstallDir, ".mcp.json"), toUtf16LeBom(JSON.stringify({ mcpServers: { other: { command: "echo", args: ["ok"] } } })));
+      writeFileSync(join(r912InstallDir, ".codex/config.toml"), toUtf16BeBom('model = "gpt-5"\n'));
+      const { installMcpConfig: installMcpCfg } = await import("./mcp-server.mjs");
+      installMcpCfg({ agent: "claude,codex", scope: "project", cwd: r912InstallDir, dryRun: false });
+      const mergedMcp = JSON.parse(readFileSync(join(r912InstallDir, ".mcp.json"), "utf8"));
+      assert.ok(mergedMcp.mcpServers.other && mergedMcp.mcpServers.dsaf, "R9-12: installMcpConfig must merge UTF-16LE .mcp.json cleanly");
+      assert.match(readFileSync(join(r912InstallDir, ".codex/config.toml"), "utf8"), /\[mcp_servers\.dsaf\]/, "R9-12: installMcpConfig must merge UTF-16BE config.toml cleanly");
+
+      writeFileSync(join(r912InstallDir, ".mcp.json"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      assert.throws(
+        () => installMcpCfg({ agent: "claude", scope: "project", cwd: r912InstallDir, dryRun: false }),
+        /binary|NUL/i,
+        "R9-12 control: installMcpConfig rejects binary .mcp.json cleanly"
+      );
     }
 
     // R6-01: resolveMcpGatePolicy uses collectWaiverCustomRules for monorepo root + scoped subpackage customRules

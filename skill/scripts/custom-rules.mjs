@@ -531,6 +531,151 @@ export function describeCustomRules(defs = []) {
 
 const STYLE_SKIP_BLOCK_RE = /^@(?:-[a-z]+-)?(?:keyframes|font-face|property|theme)\b/i;
 
+function maskStyleBlockNonTargets(src) {
+  const chars = src.split("");
+  const maskSpan = (a, b) => {
+    for (let k = a; k < b && k < chars.length; k++) if (chars[k] !== "\n") chars[k] = " ";
+  };
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    if (src.startsWith("<!--", i)) {
+      const endStd = src.indexOf("-->", i + 4);
+      const endBang = src.indexOf("--!>", i + 4);
+      const closeEnd =
+        endStd !== -1 && endBang !== -1
+          ? Math.min(endStd + 3, endBang + 4)
+          : endStd !== -1
+          ? endStd + 3
+          : endBang !== -1
+          ? endBang + 4
+          : n;
+      maskSpan(i, closeEnd);
+      i = closeEnd;
+      continue;
+    }
+    if (src[i] === "{") {
+      let j = i + 1;
+      while (j < n && /\s/.test(src[j])) j++;
+      if (src[j] === "/" && src[j + 1] === "*") {
+        const endJsx = src.indexOf("*/", j + 2);
+        const closeEnd = endJsx === -1 ? n : endJsx + 2;
+        maskSpan(i, closeEnd);
+        i = closeEnd;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (src[i] === "<" && (i === 0 || !/[A-Za-z0-9_$]/.test(src[i - 1]))) {
+      const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>/])/i.exec(src.slice(i, i + 128));
+      if (tagM) {
+        const tagLow = tagM[1].toLowerCase();
+        let p = i + tagM[0].length;
+        let openEnd = -1;
+        let q = null;
+        let braceDepth = 0;
+        const quoteSpans = [];
+        let qStart = -1;
+        let aborted = false;
+        while (p < n) {
+          const ch = src[p];
+          if (q) {
+            if (ch === "\\" && p + 1 < n && (braceDepth > 0 || q === "`")) {
+              p += src[p + 1] === "\r" && src[p + 2] === "\n" ? 3 : 2;
+              continue;
+            }
+            if (braceDepth > 0 && q === "`" && ch === "$" && src[p + 1] === "{") {
+              braceDepth++;
+              p += 2;
+              continue;
+            }
+            if (ch === q) {
+              quoteSpans.push([qStart, p + 1]);
+              q = null;
+            }
+            p++;
+            continue;
+          }
+          if (braceDepth > 0) {
+            if (ch === "/" && src[p + 1] === "*") {
+              const ce = src.indexOf("*/", p + 2);
+              p = ce === -1 ? n : ce + 2;
+              continue;
+            }
+            if (ch === "/" && src[p + 1] === "/") {
+              const nl = src.indexOf("\n", p + 2);
+              p = nl === -1 ? n : nl + 1;
+              continue;
+            }
+            if (ch === '"' || ch === "'" || ch === "`") {
+              q = ch;
+              qStart = p;
+              p++;
+              continue;
+            }
+            if (ch === "{") braceDepth++;
+            else if (ch === "}") braceDepth--;
+            p++;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            q = ch;
+            qStart = p;
+            p++;
+            continue;
+          }
+          if (ch === "{") {
+            braceDepth = 1;
+            p++;
+            continue;
+          }
+          if (ch === "<") {
+            aborted = true;
+            break;
+          }
+          if (ch === ">") {
+            openEnd = p;
+            break;
+          }
+          p++;
+        }
+        if (aborted) {
+          i += tagM[0].length;
+          continue;
+        }
+        if (openEnd === -1) {
+          if (!q && braceDepth === 0) break;
+          i += tagM[0].length;
+          continue;
+        }
+        for (const [qs, qe] of quoteSpans) maskSpan(qs + 1, qe - 1);
+        const selfClosing = src.slice(i + tagM[0].length, openEnd).trimEnd().endsWith("/");
+        if (tagLow === "script" && !selfClosing) {
+          const closeRe = /<\/script\s*>/gi;
+          closeRe.lastIndex = openEnd + 1;
+          const cm = closeRe.exec(src);
+          const bodyEnd = cm ? cm.index : n;
+          maskSpan(openEnd + 1, bodyEnd);
+          i = cm ? cm.index + cm[0].length : n;
+          continue;
+        }
+        if (tagLow === "style" && !selfClosing) {
+          const closeRe = /<\/style\s*>/gi;
+          closeRe.lastIndex = openEnd + 1;
+          const cm = closeRe.exec(src);
+          i = cm ? cm.index + cm[0].length : n;
+          continue;
+        }
+        i = openEnd + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return chars.join("");
+}
+
 /**
  * CSS declarations of a stylesheet (or of the `<style>` blocks of a markup file when `styleBlocks`), for the custom
  * declaration rules of `dsaf hook check`: { property, value, important, line, source }. Comments are blanked, strings and
@@ -541,55 +686,30 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
   const src = String(raw);
   const out = [];
   if (styleBlocks) {
+    const scanSrc = maskStyleBlockNonTargets(src);
     let i = 0;
-    const jsxCommentRe = /\{\s*\/\*/g;
     const styleTagRe = /<style(?=[\s>/])/gi;
-    while (i < src.length) {
-      const cIdx = src.indexOf("<!--", i);
-      jsxCommentRe.lastIndex = i;
-      const jm = jsxCommentRe.exec(src);
-      const jIdx = jm ? jm.index : -1;
+    while (i < scanSrc.length) {
       styleTagRe.lastIndex = i;
-      const sm = styleTagRe.exec(src);
-      const sIdx = sm ? sm.index : -1;
-      const firstComment =
-        cIdx !== -1 && (jIdx === -1 || cIdx <= jIdx)
-          ? { kind: "html", idx: cIdx }
-          : jIdx !== -1
-          ? { kind: "jsx", idx: jIdx, endHead: jIdx + jm[0].length }
-          : null;
-      if (!firstComment && sIdx === -1) break;
-      if (firstComment && (sIdx === -1 || firstComment.idx < sIdx)) {
-        if (firstComment.kind === "html") {
-          const endStd = src.indexOf("-->", firstComment.idx + 4);
-          const endBang = src.indexOf("--!>", firstComment.idx + 4);
-          const closeEnd =
-            endStd !== -1 && endBang !== -1
-              ? Math.min(endStd + 3, endBang + 4)
-              : endStd !== -1
-              ? endStd + 3
-              : endBang !== -1
-              ? endBang + 4
-              : src.length;
-          i = closeEnd;
-        } else {
-          const endJsx = src.indexOf("*/", firstComment.endHead);
-          i = endJsx === -1 ? src.length : endJsx + 2;
-        }
+      const sm = styleTagRe.exec(scanSrc);
+      if (!sm) break;
+      const sIdx = sm.index;
+      const openEnd = scanSrc.indexOf(">", sIdx + 6);
+      if (openEnd === -1) break;
+      if (scanSrc.slice(sIdx + 6, openEnd).trimEnd().endsWith("/")) {
+        i = openEnd + 1;
         continue;
       }
-      const openEnd = src.indexOf(">", sIdx + 6);
-      if (openEnd === -1) break;
       const closeRe = /<\/style\s*>/gi;
       closeRe.lastIndex = openEnd + 1;
-      const cm = closeRe.exec(src);
-      const bodyEnd = cm ? cm.index : src.length;
+      const cm = closeRe.exec(scanSrc);
+      const bodyEnd = cm ? cm.index : scanSrc.length;
       const bodyStart = openEnd + 1;
       const lineOffset = src.slice(0, bodyStart).split("\n").length - 1;
       for (const d of extractStylesheetDeclarations(src.slice(bodyStart, bodyEnd))) {
         out.push({ ...d, line: d.line + lineOffset, source: "style-block" });
       }
-      i = cm ? cm.index + cm[0].length : src.length;
+      i = cm ? cm.index + cm[0].length : scanSrc.length;
     }
     return out;
   }
@@ -743,6 +863,25 @@ async function runSelfTest() {
   assert.deepEqual(extractStylesheetDeclarations(vue, { styleBlocks: true }).map((d) => `${d.line}:${d.property}:${d.source}`), ["3:z-index:style-block"]);
   const jsxCommentStyle = "{/* <style>.fake { color: magenta; }</style> */}\n<style>\n.real { color: blue; }\n</style>\n";
   assert.deepEqual(extractStylesheetDeclarations(jsxCommentStyle, { styleBlocks: true }).map((d) => `${d.line}:${d.value}`), ["3:blue"]);
+  // S9-15: <script>...</script> bodies and quoted HTML attribute values never emit bogus style-block declarations.
+  const s915ScriptAndAttrs = [
+    '<script>const s = "<style>.fake1 { color: red; }</style>";</script>',
+    '<div data-x="<style>.fake2 { color: green; }</style>" data-y=\'<style>.fake3 { color: orange; }</style>\'></div>',
+    '<div data-gt=">" data-z="<style>.fake4 { color: pink; }</style>"></div>',
+    '<style data-x=">" scoped>',
+    '.real { color: blue; }',
+    '</style>',
+  ].join("\n");
+  assert.deepEqual(
+    extractStylesheetDeclarations(s915ScriptAndAttrs, { styleBlocks: true }).map((d) => `${d.line}:${d.property}:${d.value}:${d.source}`),
+    ["5:color:blue:style-block"],
+    "S9-15: <script> bodies and HTML attribute quoted values emit 0 bogus declarations while real <style> still extracts"
+  );
+  assert.deepEqual(
+    extractStylesheetDeclarations('<script>const s="<style>.a{color:red}</style>"</script><div data-x="<style>.b{color:green}</style>">', { styleBlocks: true }),
+    [],
+    "S9-15: markup with only <script> and quoted attribute fake <style> blocks emits 0 declarations"
+  );
   // Interpolation braces (Sass `#{...}`, Less `@{...}`, nested, inside parentheses) never open or close a block.
   const ml = (src) => extractStylesheetDeclarations(src).filter((d) => d.property === "margin-left").map((d) => d.line);
   assert.deepEqual(ml(".a {\n  .b-#{$n} {\n    color: var(--x);\n  }\n  margin-left: 1px;\n}\n.c {\n  #{$prop}: 3px;\n  margin-left: 2px;\n}\n.d {\n  margin-left: 3px;\n}\n"), [5, 9, 12]);

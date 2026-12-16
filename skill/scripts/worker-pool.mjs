@@ -8,8 +8,6 @@
  * travel by structured clone (SharedArrayBuffers in the payload are shared, which is how workers split the work).
  */
 
-import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, Worker, isMainThread, receiveMessageOnPort, threadId, workerData } from "node:worker_threads";
@@ -35,6 +33,7 @@ const WORKER_DISALLOWED_BOOL_FLAGS = new Set([
   "--bench",
   "--build-sea",
   "--cpu-prof",
+  "--debug-arraybuffer-allocations",
   "--disallow-code-generation-from-strings",
   "--enable-etw-stack-walking",
   "--enable-fips",
@@ -127,6 +126,19 @@ const WORKER_DISALLOWED_VALUE_FLAGS = new Set([
   "--v8-pool-size",
 ]);
 
+const WORKER_PERMISSION_VALUE_FLAGS = new Set(["--allow-fs-read", "--allow-fs-write"]);
+const WORKER_PERMISSION_BOOL_FLAGS = new Set([
+  "--allow-addons",
+  "--allow-child-process",
+  "--allow-ffi",
+  "--allow-fs-vfs",
+  "--allow-inspector",
+  "--allow-net",
+  "--allow-openssl-store",
+  "--allow-wasi",
+  "--allow-worker",
+]);
+
 function normalizeExecFlagName(flag) {
   if (!flag.startsWith("--")) return flag;
   const body = flag.slice(2).replace(/_/g, "-");
@@ -136,6 +148,7 @@ function normalizeExecFlagName(flag) {
 /** The parent's exec flags without entry-only or Worker-disallowed V8/process flags. */
 export function workerExecArgv(argv = process.execArgv) {
   const out = [];
+  let strippedPermission = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
     if (arg === "--") break;
@@ -161,11 +174,20 @@ export function workerExecArgv(argv = process.execArgv) {
       continue;
     }
     if (WORKER_DISALLOWED_BOOL_FLAGS.has(flag) || WORKER_DISALLOWED_BOOL_FLAGS.has(baseBool)) {
+      if (baseBool === "--experimental-permission" || baseBool === "--permission") strippedPermission = true;
       continue;
     }
-    out.push(arg);
+    const isPermVal = WORKER_PERMISSION_VALUE_FLAGS.has(flag) || WORKER_PERMISSION_VALUE_FLAGS.has(baseBool);
+    const isPermBool = !isPermVal && (WORKER_PERMISSION_BOOL_FLAGS.has(flag) || WORKER_PERMISSION_BOOL_FLAGS.has(baseBool));
+    out.push({ raw: arg, perm: isPermVal || isPermBool });
+    if (eq === -1 && isPermVal && i + 1 < argv.length) {
+      const nextBase = normalizeExecFlagName(String(argv[i + 1]).split("=")[0]);
+      if (nextBase !== "--experimental-permission" && nextBase !== "--permission") {
+        out.push({ raw: String(argv[++i]), perm: true });
+      }
+    }
   }
-  return out;
+  return (strippedPermission ? out.filter((entry) => !entry.perm) : out).map((entry) => entry.raw);
 }
 
 function workerResourceLimits(argv = process.execArgv) {
@@ -392,172 +414,29 @@ export function selfTestTask({ next, count, failAt }, index) {
   return { index, mine };
 }
 
-function runSelfTest() {
-  assert.equal(resolveJobs(undefined), 1);
-  assert.equal(resolveJobs("4"), 4);
-  assert.ok(resolveJobs("auto") >= 1 && resolveJobs("auto") <= AUTO_JOBS_MAX);
-  for (const bad of ["0", "-1", "1.5", "many", ""]) {
-    assert.throws(() => resolveJobs(bad), /Invalid --jobs/);
-    assert.throws(() => parseJobs(bad), /Invalid --jobs/);
+// The self-test suite lives in worker-pool-selftest.mjs and is loaded only for --self-test, so normal worker-pool runs never parse it.
+async function runSelfTest() {
+  let selfTest;
+  try {
+    selfTest = await import("./worker-pool-selftest.mjs");
+  } catch (err) {
+    if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("worker-pool-selftest.mjs")) throw err;
+    console.error("ERROR: dsaf worker-pool --self-test needs worker-pool-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
-  // `auto`: one worker per 200 files, at most 4 and at most cores - 1 (small projects stay sequential).
-  const autoCases = [
-    // [files, cores, expected]
-    [0, 12, 1], [10, 12, 1], [199, 12, 1], [399, 12, 1], [400, 12, 2], [714, 12, 3], [800, 12, 4], [20_000, 12, 4],
-    [714, 1, 1], [714, 2, 1], [714, 3, 2], [714, 4, 3], [20_000, 4, 3], [20_000, 64, 4], [100, 64, 1],
-  ];
-  for (const [files, cores, want] of autoCases) {
-    assert.equal(autoJobs(files, cores), want, `autoJobs(${files} files, ${cores} cores)`);
-    assert.equal(resolveJobs("auto", { files, cores }), want);
-    assert.equal(resolveJobs(" AUTO ", { files, cores }), want);
-    assert.equal(workerCount("auto", files, cores), Math.min(want, files), `workerCount(auto, ${files}, ${cores})`);
-  }
-  assert.equal(autoJobs(undefined, 12), AUTO_JOBS_MAX, "auto without a file count: the most it would start");
-  assert.equal(autoJobs(undefined, 2), 1);
-  // explicit numbers are honoured as given (only capped by the file count at the call site, as before)
-  for (const cores of [1, 2, 12, 64]) {
-    for (const n of [1, 2, 7, 16]) {
-      assert.equal(resolveJobs(String(n), { files: 10, cores }), n);
-      assert.equal(parseJobs(n), n);
-      assert.equal(workerCount(n, 714, cores), n);
-      assert.equal(workerCount(String(n), 3, cores), Math.min(n, 3));
-    }
-  }
-  assert.equal(parseJobs(undefined), 1);
-  assert.equal(parseJobs("Auto"), "auto");
-  assert.equal(workerCount(undefined, 50), 1);
-  assert.equal(workerCount(0, 50), 1, "a library caller's 0 stays sequential, as before");
-  assert.equal(workerCount(4, 0), 0, "no files: no workers");
-  assert.ok(wantsWorkers("auto") && wantsWorkers(2) && wantsWorkers("3"));
-  assert.ok(!wantsWorkers(undefined) && !wantsWorkers(1) && !wantsWorkers("1") && !wantsWorkers(0));
-  // Inline-script and Worker-disallowed V8/process flags never reach a worker; safe Node flags stay in order.
-  assert.deepEqual(workerExecArgv(["--input-type=module", "-e", "code", "--max-old-space-size=512"]), []);
-  assert.deepEqual(workerExecArgv(["--input-type", "module", "--eval", "code", "--no-warnings", "-p", "1"]), ["--no-warnings"]);
-  assert.deepEqual(workerExecArgv(["-ep", "1+1", "--max-old-space-size", "512", "--expose-gc", "--prof", "--title=dsaf", "--stack-trace-limit=20", "--max-semi-space-size=16", "--enable-source-maps"]), ["--enable-source-maps"]);
-  assert.deepEqual(workerExecArgv(["--max_old_space_size=512", "--expose_gc", "--no-warnings"]), ["--no-warnings"]);
-  assert.deepEqual(workerExecArgv(["--eval=code", "--enable-source-maps"]), ["--enable-source-maps"]);
-  assert.deepEqual(
-    workerExecArgv([
-      "--cpu-prof",
-      "--cpu-prof-dir=/tmp/prof",
-      "--heap-prof",
-      "--heap-prof-dir=/tmp/prof",
-      "--perf-basic-prof",
-      "--perf-basic-prof-only-functions",
-      "--perf-prof",
-      "--perf-prof-unwinding-info",
-      "--experimental-default-type=module",
-      "--experimental-default-type",
-      "commonjs",
-      "--enable-source-maps",
-    ]),
-    ["--enable-source-maps"],
-    "C2-05: workerExecArgv strips cpu/heap/perf profiling and --experimental-default-type flags"
-  );
-  assert.deepEqual(
-    workerExecArgv([
-      "--trace-events-enabled",
-      "--trace_events_enabled=1",
-      "--no-node-snapshot",
-      "--node-snapshot",
-      "--experimental-shadow-realm",
-      "--experimental-permission",
-      "--inspect-brk",
-      "--inspect-brk=127.0.0.1:0",
-      "--inspect-wait",
-      "--inspect_wait=0",
-      "--enable-source-maps",
-    ]),
-    ["--enable-source-maps"],
-    "C3-03: workerExecArgv strips Worker-disallowed and debugger-blocking flags across bool, =..., and prefix forms"
-  );
-  assert.deepEqual(workerExecArgv([]), []);
-  // End to end: a caller with inline-script + Worker-forbidden V8/process flags gets its results instead of failing.
-  const inline = spawnSync(
-    process.execPath,
-    [
-      "--max-old-space-size=512",
-      "--expose-gc",
-      "--stack-trace-limit=20",
-      "--title=dsaf-worker-test",
-      "--input-type=module",
-      "-e",
-      `const { startWorkers } = await import(${JSON.stringify(import.meta.url)});
-const out = startWorkers({ moduleUrl: ${JSON.stringify(import.meta.url)}, exportName: "selfTestTask", jobs: 2, payload: {} }).collect();
-console.log("INLINE_WORKERS_OK " + out.length);`,
-    ],
-    { encoding: "utf8", timeout: 60_000 }
-  );
-  assert.equal(inline.status, 0, `workers start under an inline module script: ${inline.error ? inline.error.message : inline.stderr}`);
-  assert.match(inline.stdout, /INLINE_WORKERS_OK 2/);
-  for (const badPool of [0, -1, 1.5, "2", NaN]) {
-    assert.throws(() => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: badPool, payload: {} }), /Invalid worker pool jobs count/);
-  }
-  assert.equal(openBatches, 0, "Invalid jobs must not leak openBatches");
-
-  const run = (failAt) =>
-    startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: 3, payload: { next: new SharedArrayBuffer(4), count: 500, failAt } }).collect();
-  const res = run(-1);
-  assert.deepEqual(res.map((r) => r.index), [0, 1, 2], "results come back by worker index");
-  const all = res.flatMap((r) => r.mine).sort((a, b) => a - b);
-  assert.deepEqual(all, Array.from({ length: 500 }, (_, i) => i * i), "every index is processed exactly once");
-  assert.throws(() => run(250), /worker failed: Error: boom at 250/);
-  // C3: overlapping batches run on the same threads; once every batch is collected the threads are gone.
-  const ids = (jobs) => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs, payload: {} });
-  const [a, b] = [ids(3), ids(2)];
-  assert.equal(workerCount("auto", 50, 12), 3, "auto uses the threads an open batch already runs");
-  assert.equal(workerCount("auto", 2, 12), 2, "... never more than files");
-  assert.equal(workerCount("auto", 50, 2), 1, "... nor more than auto would start on this machine");
-  assert.equal(workerCount(1, 50, 12), 1, "an explicit 1 stays sequential");
-  const [idsB, idsA] = [b.collect(), a.collect()];
-  assert.equal(workerCount("auto", 50, 12), 1, "with no open batch, auto is sized by the file count");
-  assert.deepEqual(idsB, idsA.slice(0, 2), "a batch started while another is open reuses its threads");
-  assert.equal(liveWorkers.length, 0, "threads end with the last open batch");
-  // a thread that ends without answering fails its batch (and any batch sharing it) instead of blocking collect()
-  const dying = startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: 2, payload: { failAt: "exit" } });
-  const shared = ids(2);
-  assert.throws(() => dying.collect(), (err) => err.code === "DSAF_WORKER_LOST" && /worker failed: thread ended without an answer/.test(err.message));
-  assert.throws(() => shared.collect(), /worker failed: thread ended without an answer/);
-  if (process.argv.includes("--heap")) {
-    assert.throws(() => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: 1, payload: { failAt: "heap" } }).collect(), /thread ended without an answer/);
-    console.log("heap limit ends the thread, not the process");
-  }
-  assert.deepEqual(
-    workerExecArgv(["-c", "--expose-gc", "--run", "build", "--allow-env=FOO"]),
-    ["--allow-env=FOO"],
-    "workerExecArgv keeps args after -c while dropping --run's value"
-  );
-  const workerFilteredRun = spawnSync(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `import { Worker } from "node:worker_threads";
-const { workerExecArgv } = await import(${JSON.stringify(import.meta.url)});
-const filtered = workerExecArgv([
-  "--cpu-prof",
-  "--heap-prof",
-  "--perf-basic-prof",
-  "--experimental-default-type=module",
-  "--trace-events-enabled",
-  "--no-node-snapshot",
-  "--experimental-shadow-realm",
-  "--experimental-permission",
-  "--inspect-brk",
-  "--inspect-brk=0",
-  "--inspect-wait",
-  "--inspect-wait=0",
-  "--enable-source-maps",
-]);
-const w = new Worker(";", { eval: true, execArgv: filtered });
-w.on("exit", (code) => process.exit(code));`,
-    ],
-    { encoding: "utf8", timeout: 15_000 }
-  );
-  assert.equal(workerFilteredRun.status, 0, `C2-05/C3-03: Worker must accept filtered execArgv without hanging: ${workerFilteredRun.stderr}`);
-  assert.ok(!ids(3).collect().some((id) => idsA.includes(id)), "a later batch gets fresh threads");
-  console.log("WORKER_POOL_SELF_TEST_PASSED");
-  return 0;
+  return selfTest.runSelfTest({
+    WORKER_POOL_MODULE_URL: import.meta.url,
+    AUTO_JOBS_MAX,
+    autoJobs,
+    getLiveWorkerCount: () => liveWorkers.length,
+    getOpenBatches: () => openBatches,
+    parseJobs,
+    resolveJobs,
+    startWorkers,
+    wantsWorkers,
+    workerCount,
+    workerExecArgv,
+  });
 }
 
 if (!isMainThread && workerData?.dsafSupervisor) {
@@ -578,7 +457,10 @@ if (!isMainThread && workerData?.dsafSupervisor) {
   let queue = Promise.resolve();
   workerData.dsafPool.tasks.on("message", (task) => (queue = queue.then(() => runTask(task))));
 } else if (isDirectCliEntry(import.meta.url)) {
-  if (process.argv.includes("--self-test")) process.exit(runSelfTest());
-  console.error("worker-pool.mjs is an internal module (use --self-test).");
-  process.exit(2);
+  if (process.argv.includes("--self-test")) {
+    runSelfTest().then((code) => process.exit(code), (err) => process.nextTick(() => { throw err; }));
+  } else {
+    console.error("worker-pool.mjs is an internal module (use --self-test).");
+    process.exit(2);
+  }
 }

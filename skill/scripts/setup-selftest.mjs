@@ -719,7 +719,9 @@ export function runSelfTest({
       const c7Apply = runSetup({ targetDir: c7SetupRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
       assert.deepEqual(c7Apply.ci.updated, [".claude/settings.json"]);
       const claudeCfg = JSON.parse(readFileSync(join(c7SetupRepo, ".claude/settings.json"), "utf8"));
-      assert.ok(Array.isArray(claudeCfg.hooks.PreToolUse) && claudeCfg.hooks.PreToolUse.length >= 1, "C7-05: PreToolUse gate must be preserved via hasPre");
+      assert.ok(Array.isArray(claudeCfg.hooks.PreToolUse) && claudeCfg.hooks.PreToolUse.length === 1, "C7-05: PreToolUse gate must be preserved via hasPre without duplicating");
+      assert.equal(claudeCfg.hooks.PreToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --gate pre-edit`);
+      assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".claude/settings.json"), "claude"), true, "C7-05: upgraded Claude -- hook config must report configured");
 
       // Control: non-matching --hook flag does not trigger false DSAF hook recognition
       writeFileSync(
@@ -809,6 +811,132 @@ export function runSelfTest({
         );
         assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".cursor/hooks.json"), "cursor"), true, `R8-11 cursor: literal escapes/@ver subpath must not match isDsafCmd: ${nonDsafCmd}`);
       }
+    }
+
+    // S9-06 + R9-10: Single SSOT isDsafHookCmd parity across Claude/Cursor/Codex (-- hook, ""..."" + \\\n, ''...'', evil prefix, printf preservation)
+    {
+      const r9Repo = join(scratch, "r9-hook-parity");
+      mkdirSync(join(r9Repo, ".claude"), { recursive: true });
+      mkdirSync(join(r9Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(r9Repo, ".codex"), { recursive: true });
+      writeFileSync(join(r9Repo, "package.json"), '{"name":"r9-hook-parity"}\n');
+
+      // Claude: ""..."" + \\\n + -- hook + preserved custom commands (evil@cyberskill/dsaf and printf "foo\n@cyberskill/dsaf@1.0.0 hook")
+      const evilCmd = "npx evil@cyberskill/dsaf hook stdin";
+      const printfCmd = 'printf "foo\n@cyberskill/dsaf@1.0.0 hook"';
+      writeFileSync(
+        join(r9Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'npx -y ""@cyberskill/dsaf@0.9.1"" \\\n  -- hook stdin' }] },
+              { matcher: "Write", hooks: [{ type: "command", command: evilCmd }] },
+              { matcher: "Edit", hooks: [{ type: "command", command: printfCmd }] },
+            ],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(r9Repo, ".claude/settings.json"), "claude"), false, "R9-10 claude: stale doubled-quote continuation -- hook must be detected");
+      const r9ClaudeRes = runSetup({ targetDir: r9Repo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(r9ClaudeRes.ci.updated, [".claude/settings.json"]);
+      const r9ClaudeCfg = JSON.parse(readFileSync(join(r9Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(r9ClaudeCfg.hooks.PostToolUse.length, 3, "R9-10 claude: updated DSAF hook + preserved evil & printf custom hooks");
+      assert.equal(r9ClaudeCfg.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`);
+      assert.equal(r9ClaudeCfg.hooks.PostToolUse[1].hooks[0].command, evilCmd);
+      assert.equal(r9ClaudeCfg.hooks.PostToolUse[2].hooks[0].command, printfCmd);
+      assert.equal(hasDsafHookConfigured(join(r9Repo, ".claude/settings.json"), "claude"), true, "R9-10 claude: configured after update while ignoring custom evil/printf hooks");
+
+      // Cursor: postToolUse -- hook + custom printf preserved
+      writeFileSync(
+        join(r9Repo, ".cursor/hooks.json"),
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            postToolUse: [
+              { type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 -- hook stdin --format cursor", matcher: "Write", timeout: 5 },
+              { type: "command", command: printfCmd, matcher: "Write", timeout: 5 },
+            ],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(r9Repo, ".cursor/hooks.json"), "cursor"), false, "R9-10 cursor: stale postToolUse -- hook detected");
+      const r9CursorRes = runSetup({ targetDir: r9Repo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(r9CursorRes.ci.updated, [".cursor/hooks.json"]);
+      const r9CursorCfg = JSON.parse(readFileSync(join(r9Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(r9CursorCfg.hooks.postToolUse.length, 2, "R9-10 cursor: collapsed DSAF entry + preserved printf entry");
+      assert.equal(r9CursorCfg.hooks.postToolUse[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`);
+      assert.equal(r9CursorCfg.hooks.postToolUse[1].command, printfCmd);
+      assert.equal(hasDsafHookConfigured(join(r9Repo, ".cursor/hooks.json"), "cursor"), true);
+
+      // Codex: ''@cyberskill/dsaf@0.9.1'' + evil prefix preserved
+      writeFileSync(
+        join(r9Repo, ".codex/hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y ''@cyberskill/dsaf@0.9.1'' hook stdin" }] },
+              { matcher: "Write", hooks: [{ type: "command", command: evilCmd }] },
+            ],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(r9Repo, ".codex/hooks.json"), "codex"), false, "R9-10 codex: stale ''...'' hook detected");
+      const r9CodexRes = runSetup({ targetDir: r9Repo, home: fakeHome, agent: "codex", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(r9CodexRes.ci.updated, [".codex/hooks.json"]);
+      const r9CodexCfg = JSON.parse(readFileSync(join(r9Repo, ".codex/hooks.json"), "utf8"));
+      assert.equal(r9CodexCfg.hooks.PostToolUse.length, 2, "R9-10 codex: replaced ''...'' entry + preserved evil prefix entry");
+      assert.equal(r9CodexCfg.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`);
+      assert.equal(r9CodexCfg.hooks.PostToolUse[1].hooks[0].command, evilCmd);
+      assert.equal(hasDsafHookConfigured(join(r9Repo, ".codex/hooks.json"), "codex"), true);
+    }
+
+    // R9-12[setup]: UTF-16LE/BE BOM hook configs decode via decodeSourceBytes; binary NUL content fails cleanly
+    {
+      const r9BomRepo = join(scratch, "r912-utf16-hooks");
+      mkdirSync(join(r9BomRepo, ".claude"), { recursive: true });
+      mkdirSync(join(r9BomRepo, ".cursor"), { recursive: true });
+      mkdirSync(join(r9BomRepo, ".codex"), { recursive: true });
+      writeFileSync(join(r9BomRepo, "package.json"), '{"name":"r912-utf16"}\n');
+
+      const toUtf16BeBom = (txt) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(txt, "utf16le").swap16()]);
+      const toUtf16LeBom = (txt) => Buffer.from(`\ufeff${txt}`, "utf16le");
+
+      const claudeUtf16 = JSON.stringify({
+        hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "echo custom-claude" }] }] },
+      });
+      const cursorUtf16 = JSON.stringify({
+        version: 1,
+        hooks: { postToolUse: [{ type: "command", command: "echo custom-cursor", matcher: "Write", timeout: 5 }] },
+      });
+      const codexUtf16 = JSON.stringify({
+        hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "echo custom-codex" }] }] },
+      });
+
+      writeFileSync(join(r9BomRepo, ".claude/settings.json"), toUtf16LeBom(claudeUtf16));
+      writeFileSync(join(r9BomRepo, ".cursor/hooks.json"), toUtf16BeBom(cursorUtf16));
+      writeFileSync(join(r9BomRepo, ".codex/hooks.json"), toUtf16LeBom(codexUtf16));
+
+      const r912Res = runSetup({ targetDir: r9BomRepo, home: fakeHome, agent: "claude,cursor,codex", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(r912Res.ci.updated, [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]);
+      assert.equal(hasDsafHookConfigured(join(r9BomRepo, ".claude/settings.json"), "claude"), true);
+      assert.equal(hasDsafHookConfigured(join(r9BomRepo, ".cursor/hooks.json"), "cursor"), true);
+      assert.equal(hasDsafHookConfigured(join(r9BomRepo, ".codex/hooks.json"), "codex"), true);
+
+      // Re-encode configured Claude settings as UTF-16BE BOM and confirm inspectDsafHookState recognizes it as skipped
+      const claudeDoneTxt = readFileSync(join(r9BomRepo, ".claude/settings.json"), "utf8");
+      writeFileSync(join(r9BomRepo, ".claude/settings.json"), toUtf16BeBom(claudeDoneTxt));
+      assert.equal(hasDsafHookConfigured(join(r9BomRepo, ".claude/settings.json"), "claude"), true, "R9-12: UTF-16BE BOM configured settings recognized");
+      const r912Skip = runSetup({ targetDir: r9BomRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(r912Skip.ci.skipped, [".claude/settings.json"]);
+
+      // Binary NUL payload fails cleanly
+      writeFileSync(join(r9BomRepo, ".claude/settings.json"), Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff]));
+      assert.equal(hasDsafHookConfigured(join(r9BomRepo, ".claude/settings.json"), "claude"), false);
+      assert.throws(
+        () => runSetup({ targetDir: r9BomRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true }),
+        /Invalid JSON in existing \.claude\/settings\.json/,
+        "R9-12 control: binary hook config must be rejected"
+      );
     }
 
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");

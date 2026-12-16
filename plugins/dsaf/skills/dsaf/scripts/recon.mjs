@@ -200,6 +200,28 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
   };
   const visitedFiles = new Set();
   const symFiles = [];
+  const dirSymCache = new Map();
+  const isDirSym = (dirPath) => {
+    const key = normCmp(dirPath);
+    if (dirSymCache.has(key)) return dirSymCache.get(key);
+    let sym = false;
+    try {
+      sym = lstatSync(dirPath).isSymbolicLink();
+    } catch {
+      sym = false;
+    }
+    dirSymCache.set(key, sym);
+    return sym;
+  };
+  const hasSymAncestor = (relPosix) => {
+    const segs = relPosix.split("/").filter(Boolean);
+    let cur = rootDir;
+    for (let i = 0; i < segs.length - 1; i++) {
+      cur = join(cur, segs[i]);
+      if (isDirSym(cur)) return true;
+    }
+    return false;
+  };
   for (const entry of precollectedFiles) {
     if (files.length >= maxFiles) break;
     const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
@@ -242,12 +264,17 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
     if (!isFile) continue;
     if (isDsafGeneratedFile(full) || (real !== full && isDsafGeneratedFile(real))) continue;
     const realKey = normCmp(real);
-    let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
-    if (isSym === null) {
-      try {
-        isSym = lstatSync(full).isSymbolicLink();
-      } catch {
-        isSym = false;
+    const explicitSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
+    let isSym = explicitSym === true;
+    if (!isSym) {
+      if (hasSymAncestor(rel)) {
+        isSym = true;
+      } else if (explicitSym === null) {
+        try {
+          isSym = lstatSync(full).isSymbolicLink();
+        } catch {
+          isSym = false;
+        }
       }
     }
     if (isSym) {
@@ -289,6 +316,28 @@ function collectFiles(rootDir, maxFiles = 3500) {
   const visitedDirs = new Set([normCmp(rootReal)]);
   const visitedFiles = new Set();
   const symFiles = [];
+  const dirSymCache = new Map();
+  const isDirSym = (dirPath) => {
+    const key = normCmp(dirPath);
+    if (dirSymCache.has(key)) return dirSymCache.get(key);
+    let sym = false;
+    try {
+      sym = lstatSync(dirPath).isSymbolicLink();
+    } catch {
+      sym = false;
+    }
+    dirSymCache.set(key, sym);
+    return sym;
+  };
+  const hasSymAncestor = (relPosix) => {
+    const segs = relPosix.split("/").filter(Boolean);
+    let cur = rootDir;
+    for (let i = 0; i < segs.length - 1; i++) {
+      cur = join(cur, segs[i]);
+      if (isDirSym(cur)) return true;
+    }
+    return false;
+  };
   while ((queue.length > 0 || symQueue.length > 0) && files.length < maxFiles) {
     let dir;
     let dirReal;

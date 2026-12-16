@@ -12,7 +12,7 @@
  */
 
 import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
@@ -161,7 +161,11 @@ function findRulesContexts(startDir, boundaryDir = null) {
         if (!candSt.isFile() || candSt.size > 2_000_000) {
           throw new Error(`Refusing oversized or non-regular .dsaf/rules.json (> 2 MB): ${candidate}`);
         }
-        parsed = JSON.parse(readFileSync(candidate, "utf8").replace(/^\uFEFF/, ""));
+        const decodedRules = decodeSourceBytes(readFileSync(candidate));
+        if (decodedRules === null) {
+          throw new Error("binary or invalid byte sequence");
+        }
+        parsed = JSON.parse(decodedRules.replace(/^\uFEFF/, ""));
       } catch (err) {
         throw new Error(
           err?.message?.includes("2 MB") ? err.message : `Invalid JSON in ${candidate}: ${escCtl(err?.message || err)}`
@@ -3543,12 +3547,17 @@ function isGateProfileDemotion(demotedBy) {
 }
 
 function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
   const absRoot = resolve(rootDir);
   const absCand = resolve(candidatePath);
-  const relNorm = relative(absRoot, absCand).replace(/\\/g, "/");
+  const relRaw = relative(ciFs ? absRoot.toLowerCase() : absRoot, ciFs ? absCand.toLowerCase() : absCand);
+  const relNorm = relRaw.replace(/\\/g, "/");
   if (!relNorm || relNorm === ".." || relNorm.startsWith("../") || isAbsolute(relNorm)) return false;
+  const relSegCount = relRaw.split(sep).filter(Boolean).length;
+  if (relSegCount === 0) return false;
+  const actualSegs = absCand.split(sep).filter(Boolean).slice(-relSegCount);
   let cur = absRoot;
-  for (const seg of relNorm.split("/").filter(Boolean)) {
+  for (const seg of actualSegs) {
     cur = join(cur, seg);
     try {
       if (lstatSync(cur).isSymbolicLink()) return true;
@@ -3593,7 +3602,23 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
       dmCandidates = [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")];
     }
   } else if (/(?:^|[\\/])design\.md$/i.test(absTarget)) {
-    dmCandidates = [absTarget];
+    let diskTarget = absTarget;
+    if (existsSync(absTarget)) {
+      const dmParent = dirname(absTarget);
+      const dmBase = basename(absTarget);
+      const dmBaseLow = dmBase.toLowerCase();
+      try {
+        const entries = readdirSync(dmParent);
+        const exact = entries.find((n) => n === dmBase);
+        const ciMatch =
+          exact ??
+          (process.platform === "darwin" || process.platform === "win32"
+            ? entries.find((n) => n.toLowerCase() === dmBaseLow)
+            : null);
+        if (ciMatch) diskTarget = join(dmParent, ciMatch);
+      } catch {}
+    }
+    dmCandidates = [diskTarget];
   }
   const seenDmCanon = new Set();
   const dmCi = process.platform === "darwin" || process.platform === "win32";

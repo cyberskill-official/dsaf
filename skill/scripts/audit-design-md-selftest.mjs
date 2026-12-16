@@ -1349,6 +1349,307 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.deepEqual(s815Fail.orphanTokens.map((o) => o.key), ["unused-accent"], "S8-15 control: single orphan on unused DTCG leaf (not .$type/.$value)");
     }
 
+    // Round 9 Audit Fixes: S9-01, S9-10, S9-11, S9-12, S9-18, S9-19, S9-20
+    {
+      // S9-01: dtcgColorObjectToCssString preserves alpha < 1 even when hex fallback is present
+      const s901FailPath = join(scratch, "s901-alpha-hex-DESIGN.md");
+      writeFileSync(
+        s901FailPath,
+        [
+          "---",
+          "colors:",
+          "  canvas:",
+          '    $type: "color"',
+          '    $value: "#ffffff"',
+          "  ink:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "srgb"',
+          "      components: [0, 0, 0]",
+          "      alpha: 0.2",
+          '      hex: "#000000"',
+          "  primary:",
+          '    $type: "color"',
+          '    $value: "#1d4ed8"',
+          "---",
+          "# S9-01 Alpha Hex",
+          "",
+        ].join("\n")
+      );
+      const s901FailAudit = auditDesignMd(s901FailPath, { specOnly: true });
+      assert.ok(
+        s901FailAudit.findings.some((f) => f.ruleId === "dsaf/design-md-contrast-fail" && f.pair === "body-ink-on-canvas"),
+        `S9-01: alpha 0.2 with hex #000000 must fail WCAG contrast on #ffffff: ${JSON.stringify(s901FailAudit.contrast.checks)}`
+      );
+      const s901Css = exportDesignMd(s901FailPath, "css");
+      assert.match(s901Css, /--color-ink:\s*color\(srgb 0 0 0 \/ 0\.2\);/, `S9-01: CSS export must preserve alpha 0.2:\n${s901Css}`);
+      const s901Dtcg = JSON.parse(exportDesignMd(s901FailPath, "dtcg"));
+      assert.equal(s901Dtcg.color?.ink?.$value, "color(srgb 0 0 0 / 0.2)", "S9-01: DTCG export must preserve alpha 0.2");
+
+      const s901PassPath = join(scratch, "s901-opaque-hex-DESIGN.md");
+      writeFileSync(
+        s901PassPath,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          "  ink:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "srgb"',
+          "      components: [0, 0, 0]",
+          "      alpha: 1",
+          '      hex: "#000000"',
+          "  primary:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "srgb"',
+          "      components: [0.11, 0.3, 0.85]",
+          '      hex: "#1d4ed8"',
+          "---",
+          "# S9-01 Opaque Control",
+          "",
+        ].join("\n")
+      );
+      const s901PassAudit = auditDesignMd(s901PassPath, { specOnly: true });
+      assert.equal(s901PassAudit.contrast.wcagFailures, 0, "S9-01 control: alpha=1 / omitted alpha uses opaque hex and passes contrast");
+      assert.match(exportDesignMd(s901PassPath, "css"), /--color-ink:\s*#000000;/);
+      assert.equal(JSON.parse(exportDesignMd(s901PassPath, "dtcg")).color?.primary?.$value, "#1d4ed8");
+
+      // S9-10: detectInvalidColors unwraps DTCG wrappers in walkComponent and non-colors.* alias targets
+      const s910Path = join(scratch, "s910-dtcg-invalid-color-DESIGN.md");
+      writeFileSync(
+        s910Path,
+        [
+          "---",
+          "brand:",
+          "  bad:",
+          '    $type: "color"',
+          '    $value: "not-a-color"',
+          "  good:",
+          '    $type: "color"',
+          '    $value: "#1d4ed8"',
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          '  bad-alias: "{brand.bad}"',
+          '  good-alias: "{brand.good}"',
+          "components:",
+          "  btn:",
+          "    background:",
+          '      $type: "color"',
+          '      $value: "not-a-color"',
+          "    color:",
+          '      $type: "color"',
+          '      $value: "#ffffff"',
+          "  good-btn:",
+          "    background:",
+          '      $type: "color"',
+          '      $value: "{colors.primary}"',
+          "    color:",
+          '      $type: "color"',
+          '      $value: "#ffffff"',
+          "---",
+          "# S9-10 DTCG Invalid Color",
+          "",
+        ].join("\n")
+      );
+      const s910Invalid = auditDesignMd(s910Path, { specOnly: true })
+        .findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color")
+        .map((f) => f.path)
+        .sort();
+      assert.deepEqual(
+        s910Invalid,
+        ["colors.bad-alias", "components.btn.background"],
+        `S9-10: must detect DTCG-wrapped invalid component colors and non-colors alias targets (clean controls excluded): ${JSON.stringify(s910Invalid)}`
+      );
+
+      // S9-11: unwrapDtcgLeaf preserves W3C DTCG 2025.10 dimension { value, unit } objects across CSS & DTCG exports
+      const s911Path = join(scratch, "s911-dim-unit-DESIGN.md");
+      writeFileSync(
+        s911Path,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "spacing:",
+          "  sm:",
+          '    $type: "dimension"',
+          '    $value: "8px"',
+          "  md:",
+          '    $type: "dimension"',
+          "    $value:",
+          "      value: 16",
+          '      unit: "px"',
+          "rounded:",
+          "  md:",
+          '    $type: "dimension"',
+          "    $value:",
+          "      value: 0.5",
+          '      unit: "rem"',
+          "typography:",
+          "  scale-body:",
+          '    $type: "dimension"',
+          "    $value:",
+          "      value: 1",
+          '      unit: "rem"',
+          "---",
+          "# S9-11 Dimension Unit",
+          "",
+        ].join("\n")
+      );
+      const s911Css = exportDesignMd(s911Path, "css");
+      assert.match(s911Css, /--spacing-md:\s*16px;/, `S9-11: CSS export must keep dimension unit 'px':\n${s911Css}`);
+      assert.match(s911Css, /--radius-md:\s*0\.5rem;/, `S9-11: CSS export must keep dimension unit 'rem':\n${s911Css}`);
+      assert.match(s911Css, /--typography-scale-body:\s*1rem;/, `S9-11: typography CSS export must keep dimension unit:\n${s911Css}`);
+      assert.match(s911Css, /--spacing-sm:\s*8px;/, "S9-11 control: string dimension still exports cleanly");
+      const s911Dtcg = JSON.parse(exportDesignMd(s911Path, "dtcg"));
+      assert.deepEqual(s911Dtcg.spacing?.md?.$value, { value: 16, unit: "px" }, "S9-11: DTCG export must preserve { value, unit }");
+      assert.deepEqual(s911Dtcg.radius?.md?.$value, { value: 0.5, unit: "rem" }, "S9-11: DTCG radius export must preserve { value, unit }");
+      assert.equal(s911Dtcg.spacing?.sm?.$value, "8px", "S9-11 control: string dimension stays string in DTCG export");
+
+      // S9-12: YAML quote boundaries (don't) + multiline quoted flow strings with '#' before comment stripping
+      const s912Md = [
+        "---",
+        'description: it\'s valid # trailing comment',
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "notes: [",
+        "  don't break,",
+        '  "line 1',
+        '  # kept inside quote", # stripped comment',
+        "  # comment between items",
+        '  "it\'s fine",',
+        '  "after"',
+        "]",
+        "flowMap: {",
+        '  msg: "top',
+        '  # inner hash", # trailing',
+        "  label: don't fail",
+        "}",
+        "---",
+        "# S9-12 YAML Flow & Quotes",
+        "",
+      ].join("\n");
+      const s912Parsed = parseDesignMd(s912Md);
+      assert.equal(s912Parsed.description, "it's valid", "S9-12(a): mid-word apostrophe must not swallow trailing # comment");
+      assert.deepEqual(
+        s912Parsed.frontmatter.notes,
+        ["don't break", "line 1 # kept inside quote", "it's fine", "after"],
+        `S9-12: multiline quoted flow '#' and apostrophes must parse cleanly: ${JSON.stringify(s912Parsed.frontmatter.notes)}`
+      );
+      assert.equal(s912Parsed.frontmatter.flowMap?.msg, "top # inner hash", "S9-12(b): flow map multiline quoted '#' preserved");
+      assert.equal(s912Parsed.frontmatter.flowMap?.label, "don't fail", "S9-12(a): flow map mid-word apostrophe preserved");
+
+      // S9-18: evaluateCompleteness does not mistake colors.dark leaf for a dark sub-palette
+      const s918LeafPath = join(scratch, "s918-dark-leaf-DESIGN.md");
+      writeFileSync(
+        s918LeafPath,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "  dark:",
+          '    $type: "color"',
+          '    $value: "#0b1120"',
+          "---",
+          "# S9-18 Dark Leaf",
+          "",
+        ].join("\n")
+      );
+      const s918LeafAudit = auditDesignMd(s918LeafPath);
+      assert.equal(
+        s918LeafAudit.completeness.checks.lightDarkParity.passed,
+        true,
+        `S9-18: single DTCG leaf colors.dark must not trigger missing dark parity: ${JSON.stringify(s918LeafAudit.completeness.checks.lightDarkParity)}`
+      );
+
+      const s918SubPath = join(scratch, "s918-dark-subpalette-DESIGN.md");
+      writeFileSync(
+        s918SubPath,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "  dark:",
+          "    canvas:",
+          '      $type: "color"',
+          '      $value: "#0b1120"',
+          "---",
+          "# S9-18 Dark Subpalette Control",
+          "",
+        ].join("\n")
+      );
+      const s918SubAudit = auditDesignMd(s918SubPath);
+      assert.equal(
+        s918SubAudit.completeness.checks.lightDarkParity.passed,
+        false,
+        "S9-18 control: incomplete dark sub-palette still fails light/dark parity"
+      );
+
+      // S9-19: CommonMark backtick fence rule & strict YAML fence info string
+      const s919Md = [
+        "# S9-19 Fence Guard",
+        "",
+        "```inline` code",
+        "",
+        "```yaml` fake",
+        "ink: \"#eeeeee\"",
+        "```",
+        "",
+        "```yaml-example",
+        "ink: \"#dddddd\"",
+        "```",
+        "",
+        "## Colors",
+        "```yaml",
+        'canvas: "#ffffff"',
+        'ink: "#0f172a"',
+        'primary: "#1d4ed8"',
+        "```",
+        "",
+        "~~~other",
+        "```yaml",
+        'ink: "#cccccc"',
+        "```",
+        "~~~",
+        "",
+      ].join("\n");
+      const s919Parsed = parseDesignMd(s919Md);
+      assert.equal(s919Parsed.interleavedYamlCount, 1, `S9-19: only the real top-level yaml block must parse: ${s919Parsed.interleavedYamlCount}`);
+      assert.equal(s919Parsed.colors.ink, "#0f172a", "S9-19: inline backtick fence must not drop trailing yaml block");
+      assert.equal(s919Parsed.colors.primary, "#1d4ed8");
+
+      // S9-20: exportDesignMd & CLI export reject empty --format "" instead of defaulting to dtcg
+      assert.throws(
+        () => exportDesignMd(schemaAPath, ""),
+        /Unsupported DESIGN\.md export format/i,
+        'S9-20: exportDesignMd(file, "") must throw unsupported format error'
+      );
+      const s920EmptyCli = spawnSync(process.execPath, [fileURLToPath(DESIGN_MD_MODULE_URL), "export", schemaAPath, "--format", ""], {
+        encoding: "utf8",
+      });
+      assert.equal(s920EmptyCli.status, 2, `S9-20: CLI export --format "" must exit 2: ${s920EmptyCli.stderr}`);
+      assert.match(s920EmptyCli.stderr, /Unsupported DESIGN\.md export format/i);
+
+      assert.doesNotThrow(() => exportDesignMd(schemaAPath, undefined), "S9-20 control: undefined format defaults to dtcg");
+      assert.doesNotThrow(() => exportDesignMd(schemaAPath, null), "S9-20 control: null format defaults to dtcg");
+      const s920DefaultCli = spawnSync(process.execPath, [fileURLToPath(DESIGN_MD_MODULE_URL), "export", schemaAPath], {
+        encoding: "utf8",
+      });
+      assert.equal(s920DefaultCli.status, 0, `S9-20 control: omitted --format defaults to dtcg: ${s920DefaultCli.stderr}`);
+      assert.ok(JSON.parse(s920DefaultCli.stdout).color);
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {

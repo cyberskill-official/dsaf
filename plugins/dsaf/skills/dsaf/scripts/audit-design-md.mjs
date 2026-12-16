@@ -73,9 +73,11 @@ function compositeOver(fgRgba, bgRgba) {
   ];
 }
 
-function stripYamlTrailingComment(raw) {
+const isYamlQuoteStart = (str, idx) => idx === 0 || /[\s:,\[{]/.test(str[idx - 1]);
+
+function stripYamlTrailingComment(raw, initialQuote = null) {
   const s = String(raw || "");
-  let quote = null;
+  let quote = initialQuote;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
@@ -90,7 +92,7 @@ function stripYamlTrailingComment(raw) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(s, i)) {
       quote = ch;
       continue;
     }
@@ -145,7 +147,7 @@ function splitYamlTopLevel(str, sepChar = ",") {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, i)) {
       quote = ch;
       cur += ch;
     } else if (ch === "{" || ch === "[") {
@@ -182,7 +184,7 @@ function findYamlColonIndex(line) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(line, i)) {
       quote = ch;
     } else if (ch === "{" || ch === "[") {
       depth++;
@@ -254,28 +256,6 @@ function parseYamlScalar(rawVal, depth = 0, dup = null) {
 }
 
 function parseYamlLines(lines, startLineOffset = 2) {
-  const entries = [];
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const clean = stripYamlTrailingComment(raw);
-    if (!clean.trim()) continue;
-    const indent = raw.length - raw.trimStart().length;
-    entries.push({
-      indent,
-      text: clean.trim(),
-      rawLine: raw,
-      lineNo: startLineOffset + i,
-    });
-  }
-
-  const keyLineMap = new Map();
-  // dsaf/design-md-duplicate-key: a key repeated within one mapping. Each mapping (and each list item's map) keeps its
-  // own `seen` table, so the same key in sibling maps or in different list items is not a duplicate.
-  const duplicateKeys = [];
-  // dsaf/design-md-unquoted-hex: `key: #1b2a33` without quotes. Strict YAML reads ` #...` as a comment, so the value is
-  // empty; the value stays empty here and parseDesignMd reads it as the color where a color is expected.
-  const unquotedHex = [];
-
   const BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d+|\d*[+-]?)$/;
   function advanceFlowState(str, state) {
     for (let k = 0; k < str.length; k++) {
@@ -292,11 +272,73 @@ function parseYamlLines(lines, startLineOffset = 2) {
         if (ch === state.q) state.q = null;
         continue;
       }
-      if (ch === '"' || ch === "'") state.q = ch;
+      if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, k)) state.q = ch;
       else if (ch === "[" || ch === "{") state.depth++;
       else if (ch === "]" || ch === "}") state.depth--;
     }
   }
+
+  const entries = [];
+  const flowState = { q: null, depth: 0 };
+  let blockParentIndent = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const indent = raw.length - raw.trimStart().length;
+    if (blockParentIndent !== null) {
+      if (!raw.trim() || indent > blockParentIndent) {
+        const cleanBlock = stripYamlTrailingComment(raw);
+        if (cleanBlock.trim()) {
+          entries.push({ indent, text: cleanBlock.trim(), rawLine: raw, lineNo: startLineOffset + i });
+        }
+        continue;
+      }
+      blockParentIndent = null;
+    }
+    const clean = stripYamlTrailingComment(raw, flowState.depth > 0 ? flowState.q : null);
+    const trimmed = clean.trim();
+    if (flowState.depth > 0) {
+      if (!trimmed) continue;
+      entries.push({ indent, text: trimmed, rawLine: raw, lineNo: startLineOffset + i });
+      advanceFlowState(trimmed, flowState);
+      if (flowState.depth <= 0) {
+        flowState.q = null;
+        flowState.depth = 0;
+      }
+      continue;
+    }
+    if (!trimmed) continue;
+    entries.push({ indent, text: trimmed, rawLine: raw, lineNo: startLineOffset + i });
+    let valPart = trimmed;
+    if (valPart === "-") valPart = "";
+    else if (valPart.startsWith("- ")) valPart = valPart.slice(2).trim();
+    const cIdx = findYamlColonIndex(valPart);
+    const afterVal = cIdx !== -1 ? valPart.slice(cIdx + 1).trim() : valPart;
+    if (BLOCK_SCALAR_RE.test(afterVal)) {
+      if (cIdx !== -1 && trimmed.startsWith("- ")) {
+        const dashRest = raw.slice(indent + 1);
+        blockParentIndent = indent + 1 + (dashRest.length - dashRest.trimStart().length);
+      } else {
+        blockParentIndent = indent;
+      }
+    } else if (afterVal.startsWith("[") || afterVal.startsWith("{")) {
+      flowState.q = null;
+      flowState.depth = 0;
+      advanceFlowState(afterVal, flowState);
+      if (flowState.depth <= 0) {
+        flowState.q = null;
+        flowState.depth = 0;
+      }
+    }
+  }
+
+  const keyLineMap = new Map();
+  // dsaf/design-md-duplicate-key: a key repeated within one mapping. Each mapping (and each list item's map) keeps its
+  // own `seen` table, so the same key in sibling maps or in different list items is not a duplicate.
+  const duplicateKeys = [];
+  // dsaf/design-md-unquoted-hex: `key: #1b2a33` without quotes. Strict YAML reads ` #...` as a comment, so the value is
+  // empty; the value stays empty here and parseDesignMd reads it as the color where a color is expected.
+  const unquotedHex = [];
+
   function collectMultilineFlow(idx, valRaw) {
     const firstTrimmed = String(valRaw || "").trimStart();
     if (!firstTrimmed.startsWith("[") && !firstTrimmed.startsWith("{")) {
@@ -888,10 +930,14 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
     if (!fenceMode) {
       const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
       if (fenceM) {
-        fenceChar = fenceM[1][0];
-        fenceLen = fenceM[1].length;
-        const info = trimmed.slice(fenceLen).trim();
-        if (/^(?:ya?ml)\b/i.test(info)) {
+        const candChar = fenceM[1][0];
+        const candLen = fenceM[1].length;
+        const info = trimmed.slice(candLen).trim();
+        // CommonMark: info strings for backtick code blocks cannot contain backticks.
+        if (candChar === "`" && info.includes("`")) continue;
+        fenceChar = candChar;
+        fenceLen = candLen;
+        if (/^(?:ya?ml)(?=$|\s)/i.test(info)) {
           fenceMode = "yaml";
           blockStartIdx = i + 1;
           buf = [];
@@ -991,15 +1037,20 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
     const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
     if (fenceM) {
       if (!inFence) {
-        inFence = true;
-        fenceMarker = fenceM[1][0];
-        fenceLen = fenceM[1].length;
+        if (!(fenceM[1][0] === "`" && trimmed.slice(fenceM[1].length).includes("`"))) {
+          inFence = true;
+          fenceMarker = fenceM[1][0];
+          fenceLen = fenceM[1].length;
+          continue;
+        }
       } else if (fenceM[1][0] === fenceMarker && fenceM[1].length >= fenceLen && trimmed.slice(fenceM[1].length).trim() === "") {
         inFence = false;
         fenceMarker = "";
         fenceLen = 0;
+        continue;
+      } else {
+        continue;
       }
-      continue;
     }
     if (inFence) continue;
     const hm = /^(#{1,6})\s+(.+)$/.exec(trimmed);
@@ -1398,7 +1449,40 @@ export function parseDesignMd(markdownText) {
   };
 }
 
-function unwrapDtcgLeaf(val) {
+export function isDtcgDimensionObject(val) {
+  return Boolean(
+    val &&
+      typeof val === "object" &&
+      !Array.isArray(val) &&
+      !hasOwn(val, "$value") &&
+      typeof val.value === "number" &&
+      Number.isFinite(val.value) &&
+      typeof val.unit === "string" &&
+      val.unit.trim() !== ""
+  );
+}
+
+export function isDtcgLeaf(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  if (isDtcgColorObject(val) || isDtcgDimensionObject(val)) return true;
+  if (hasOwn(val, "$value")) return true;
+  if (hasOwn(val, "value")) {
+    const cand = val.value;
+    if (
+      cand === null ||
+      typeof cand !== "object" ||
+      isDtcgColorObject(cand) ||
+      isDtcgDimensionObject(cand) ||
+      hasOwn(cand, "$value") ||
+      hasOwn(cand, "value")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function unwrapDtcgLeaf(val) {
   let cur = val;
   let suffix = "";
   for (let i = 0; i < 8; i++) {
@@ -1408,12 +1492,14 @@ function unwrapDtcgLeaf(val) {
       cur = cur.$value;
       continue;
     }
+    if (isDtcgDimensionObject(cur)) break;
     if (hasOwn(cur, "value")) {
       const cand = cur.value;
       if (
         cand === null ||
         typeof cand !== "object" ||
         isDtcgColorObject(cand) ||
+        isDtcgDimensionObject(cand) ||
         hasOwn(cand, "$value") ||
         hasOwn(cand, "value")
       ) {
@@ -1427,16 +1513,20 @@ function unwrapDtcgLeaf(val) {
   return { value: cur, suffix };
 }
 
-function dtcgColorObjectToCssString(val) {
+export function dtcgColorObjectToCssString(val) {
   if (!isDtcgColorObject(val)) return null;
   if (dtcgColorValueProblem(val)) return null;
-  if (typeof val.hex === "string" && HEX_LITERAL_RE.test(val.hex.trim())) {
-    return val.hex.trim();
+  const alpha = hasOwn(val, "alpha") && typeof val.alpha === "number" ? val.alpha : 1;
+  if (typeof val.hex === "string") {
+    const hexTrim = val.hex.trim();
+    const hexHasAlpha = /^#(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{8})$/.test(hexTrim);
+    if (HEX_LITERAL_RE.test(hexTrim) && (alpha >= 0.999999 || (hexHasAlpha && !hasOwn(val, "alpha")))) {
+      return hexTrim;
+    }
   }
   const cs = String(val.colorSpace || "").trim().toLowerCase();
   const comps = Array.isArray(val.components) ? val.components : [];
   if (comps.length !== 3) return null;
-  const alpha = hasOwn(val, "alpha") && typeof val.alpha === "number" ? val.alpha : 1;
   const fmtComp = (c) => (c === "none" ? "none" : String(c));
   const alphaSuffix = alpha < 0.999999 ? ` / ${alpha}` : "";
   if (cs === "oklch" || cs === "oklab" || cs === "lab" || cs === "lch") {
@@ -1462,14 +1552,20 @@ function dtcgColorObjectToCssString(val) {
   return `color(${cssSpace} ${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
 }
 
-function flattenTokenLeaves(obj, opts = {}, prefix = "", out = [], depth = 0) {
+export function flattenTokenLeaves(obj, opts = {}, prefix = "", out = [], depth = 0) {
   const stopOnDtcgColor = opts.stopOnDtcgColor !== false;
   if (!obj || typeof obj !== "object" || Array.isArray(obj) || depth > MAX_TOKEN_NESTING_DEPTH) return out;
   for (const [k, rawV] of Object.entries(obj)) {
     if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
     const path = prefix ? `${prefix}.${k}` : k;
     const { value: v, suffix } = unwrapDtcgLeaf(rawV);
-    if (v !== null && typeof v === "object" && !Array.isArray(v) && !(stopOnDtcgColor && isDtcgColorObject(v))) {
+    if (
+      v !== null &&
+      typeof v === "object" &&
+      !Array.isArray(v) &&
+      !(stopOnDtcgColor && isDtcgColorObject(v)) &&
+      !isDtcgDimensionObject(v)
+    ) {
       flattenTokenLeaves(v, opts, path, out, depth + 1);
     } else {
       out.push({ key: path, value: v, lineSuffix: suffix });
@@ -1734,7 +1830,7 @@ const CSS_COLOR_KEYWORDS_OK = new Set(["currentcolor", "inherit", "initial", "un
  * string validator of dsaf/dtcg-invalid-color (hex of 3/4/6/8 digits, CSS color functions, named colors; values that
  * embed a `{ref}` or var() are left to the alias rules). Non-string, non-number values are the caller's business.
  */
-function isDtcgColorObject(val) {
+export function isDtcgColorObject(val) {
   return Boolean(val && typeof val === "object" && !Array.isArray(val) && (hasOwn(val, "colorSpace") || hasOwn(val, "components")));
 }
 
@@ -1777,11 +1873,11 @@ function detectInvalidColors(parsed, allLines) {
   const raw = parsed.rawFrontmatter || {};
   const resolvedRoot = parsed.frontmatter || {};
   const isMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
-  const lineOf = (path) => parsed.keyLineMap.get(path) || 1;
-  const check = (path, rawVal, resolvedVal, prop) => {
+  const lineOf = (path, altPath = null) => parsed.keyLineMap.get(path) || (altPath && parsed.keyLineMap.get(altPath)) || 1;
+  const check = (path, rawVal, resolvedVal, prop, linePath = path) => {
     if (isMap(rawVal) && Object.keys(rawVal).length === 0) {
       // `key: #f7f9fag` unquoted: the parser (like YAML) read the value as a comment.
-      const ln = parsed.keyLineMap.get(path);
+      const ln = parsed.keyLineMap.get(linePath) || parsed.keyLineMap.get(path);
       const src = ln ? String(allLines[ln - 1] || "") : "";
       const m = /:\s+(#[0-9a-z_-]+)(?:\s+#.*)?\s*$/i.exec(src);
       if (m && !UNQUOTED_HEX_VALUE_RE.test(m[1]) && m[1].length <= 24) {
@@ -1793,25 +1889,29 @@ function detectInvalidColors(parsed, allLines) {
       const s = rawVal.trim();
       if (!s) {
         // An unquoted valid hex (`ink: #0f172a`) reaches here as "" (the scalar parser drops it as a comment): not ours.
-        const ln = parsed.keyLineMap.get(path);
+        const ln = parsed.keyLineMap.get(linePath) || parsed.keyLineMap.get(path);
         if (ln && /:\s+#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})(?:\s+#.*)?\s*$/i.test(String(allLines[ln - 1] || ""))) return;
       }
       const exact = ALIAS_EXACT_RE.exec(s);
       if (exact) {
         if (/^colors\./.test(exact[1])) return;
         if (typeof resolvedVal === "string" && resolvedVal.trim() === s) return; // unresolved: dsaf/dtcg-unresolved-ref
+        const unwrappedResolved = unwrapDtcgLeaf(resolvedVal).value;
         const reason =
-          typeof resolvedVal === "string" || typeof resolvedVal === "number" || isDtcgColorObject(resolvedVal)
-            ? designMdColorProblem(resolvedVal)
+          typeof unwrappedResolved === "string" ||
+          typeof unwrappedResolved === "number" ||
+          typeof unwrappedResolved === "boolean" ||
+          isDtcgColorObject(unwrappedResolved)
+            ? designMdColorProblem(unwrappedResolved)
             : null;
-        if (reason) out.push({ path, line: lineOf(path), value: s, resolved: resolvedVal, reason });
+        if (reason) out.push({ path, line: lineOf(linePath, path), value: s, resolved: unwrappedResolved, reason });
         return;
       }
       if (/\{[^{}]+\}/.test(s)) return;
       if (prop && BG_SHORTHAND_PROPS.has(prop) && (NON_COLOR_BG_RE.test(s) || hasTopLevelSpace(s))) return;
     }
     const reason = designMdColorProblem(rawVal);
-    if (reason) out.push({ path, line: lineOf(path), value: rawVal, reason });
+    if (reason) out.push({ path, line: lineOf(linePath, path), value: rawVal, reason });
   };
 
   const walkColors = (rawNode, resNode, prefix, depth) => {
@@ -1832,8 +1932,13 @@ function detectInvalidColors(parsed, allLines) {
       if (DANGEROUS_KEYS.has(k) || v === null || Array.isArray(v)) continue;
       const path = `${prefix}.${k}`;
       const resV = isMap(resNode) ? resNode[k] : undefined;
-      if (COMPONENT_COLOR_PROPS.has(k)) check(path, v, resV, k);
-      else if (isMap(v)) walkComponent(v, resV, path, depth + 1);
+      if (COMPONENT_COLOR_PROPS.has(k)) {
+        const { value: unwrappedRaw, suffix: rawSuffix } = unwrapDtcgLeaf(v);
+        const { value: unwrappedRes } = unwrapDtcgLeaf(resV);
+        check(path, unwrappedRaw, unwrappedRes, k, rawSuffix ? `${path}${rawSuffix}` : path);
+      } else if (isMap(v)) {
+        walkComponent(v, resV, path, depth + 1);
+      }
     }
   };
   if (isMap(raw.components)) {
@@ -1908,8 +2013,18 @@ function evaluateCompleteness(parsed, rawText) {
   const missingDarkKeys = [];
   if (parsed.colors && typeof parsed.colors === "object" && !Array.isArray(parsed.colors)) {
     const isPrimKey = (k) => /(?:^|[._-])(?:primitives?|palettes?|scales?|raw)(?:$|[._-])/i.test(k);
-    const hasLightObj = parsed.colors.light && typeof parsed.colors.light === "object" && !Array.isArray(parsed.colors.light);
-    const hasDarkObj = parsed.colors.dark && typeof parsed.colors.dark === "object" && !Array.isArray(parsed.colors.dark);
+    const hasLightObj = Boolean(
+      parsed.colors.light &&
+        typeof parsed.colors.light === "object" &&
+        !Array.isArray(parsed.colors.light) &&
+        !isDtcgLeaf(parsed.colors.light)
+    );
+    const hasDarkObj = Boolean(
+      parsed.colors.dark &&
+        typeof parsed.colors.dark === "object" &&
+        !Array.isArray(parsed.colors.dark) &&
+        !isDtcgLeaf(parsed.colors.dark)
+    );
     const lightFlat = hasLightObj
       ? Object.fromEntries(flattenTokenLeaves(parsed.colors.light, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
       : Object.fromEntries(
@@ -2065,15 +2180,20 @@ function collectAnchorsFromText(fileText, isHtml = false) {
       const fm = /^(`{3,}|~{3,})/.exec(tr);
       if (fm) {
         if (!inFence) {
-          inFence = true;
-          fenceCh = fm[1][0];
-          fenceLen = fm[1].length;
+          if (!(fm[1][0] === "`" && tr.slice(fm[1].length).includes("`"))) {
+            inFence = true;
+            fenceCh = fm[1][0];
+            fenceLen = fm[1].length;
+            continue;
+          }
         } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
           inFence = false;
           fenceCh = "";
           fenceLen = 0;
+          continue;
+        } else {
+          continue;
         }
-        continue;
       }
       if (inFence) continue;
       const hm = /^#{1,6}\s+(.+)$/.exec(tr);
@@ -2245,15 +2365,20 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
       const fm = /^(`{3,}|~{3,})/.exec(tr);
       if (fm) {
         if (!inFence) {
-          inFence = true;
-          fenceCh = fm[1][0];
-          fenceLen = fm[1].length;
+          if (!(fm[1][0] === "`" && tr.slice(fm[1].length).includes("`"))) {
+            inFence = true;
+            fenceCh = fm[1][0];
+            fenceLen = fm[1].length;
+            continue;
+          }
         } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
           inFence = false;
           fenceCh = "";
           fenceLen = 0;
+          continue;
+        } else {
+          continue;
         }
-        continue;
       }
       if (inFence) continue;
       const cleanLine = stripInlineCodeSpans(line);
@@ -3236,17 +3361,26 @@ function buildDesignMdExportObj(parsed) {
   }
   const spacingGroup = {};
   for (const { key: k, value: v } of flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })) {
-    setNested(spacingGroup, normalizeKeySegs(k), { $type: "dimension", $value: safeToString(v) });
+    setNested(spacingGroup, normalizeKeySegs(k), {
+      $type: "dimension",
+      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
+    });
   }
   const roundedGroup = {};
   for (const { key: k, value: v } of flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })) {
-    setNested(roundedGroup, normalizeKeySegs(k), { $type: "dimension", $value: safeToString(v) });
+    setNested(roundedGroup, normalizeKeySegs(k), {
+      $type: "dimension",
+      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
+    });
   }
   const typoGroup = {};
   for (const { key: k, value: v } of flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })) {
     const low = k.toLowerCase();
     const $type = low.includes("weight") ? "fontWeight" : low.includes("font") ? "fontFamily" : "dimension";
-    setNested(typoGroup, normalizeKeySegs(k), { $type, $value: v });
+    setNested(typoGroup, normalizeKeySegs(k), {
+      $type,
+      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : v,
+    });
   }
 
   return {
@@ -3262,7 +3396,8 @@ function buildDesignMdExportObj(parsed) {
  * or Tailwind CSS v4 `@theme` (`tailwind-v4`).
  */
 export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {}) {
-  const cleanFmt = String(format || "dtcg").trim().toLowerCase();
+  const effFormat = format === undefined || format === null ? "dtcg" : format;
+  const cleanFmt = String(effFormat).trim().toLowerCase();
   if (!["dtcg", "css", "tailwind-v4"].includes(cleanFmt)) {
     throw new Error(`Unsupported DESIGN.md export format '${format}'. Expected dtcg|css|tailwind-v4.`);
   }
@@ -3285,11 +3420,16 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
       .replace(/^-+|-+$/g, "")
       .toLowerCase();
 
+  const formatCssExportScalar = (v) => (isDtcgDimensionObject(v) ? `${v.value}${v.unit.trim()}` : v);
   const isCssExportScalar = (v) =>
-    v == null || typeof v !== "object" || (Array.isArray(v) && v.every((item) => item == null || typeof item !== "object"));
+    v == null ||
+    typeof v !== "object" ||
+    isDtcgDimensionObject(v) ||
+    (Array.isArray(v) && v.every((item) => item == null || typeof item !== "object"));
   // DESIGN.md values are repo-controlled and may decode to newlines / ESC: reject unsafe CSS delimiters and emit control chars as CSS escapes.
   const cssVal = (v) => {
-    const rawStr = v == null ? "" : safeToString(v);
+    const formatted = formatCssExportScalar(v);
+    const rawStr = formatted == null ? "" : safeToString(formatted);
     if (/[;{}\\]|\/\*|\*\//.test(rawStr)) {
       throw new Error(`Cannot export DESIGN.md CSS value containing unsafe CSS delimiters (${rawStr.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 60)}).`);
     }

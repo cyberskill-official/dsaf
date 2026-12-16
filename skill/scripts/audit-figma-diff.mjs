@@ -3369,6 +3369,221 @@ function expandSelectorPseudoBranches(selStr, maxBranches = 1024, maxDepth = 32)
   return [s];
 }
 
+function buildSelectorParenCloseMap(s) {
+  const n = s.length;
+  const close = new Int32Array(n).fill(-1);
+  const stack = [];
+  let q = null;
+  for (let i = 0; i < n; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < n) {
+        i += quotedEscLen(s, i, n);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < n) {
+      i += quotedEscLen(s, i, n);
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "(") stack.push(i);
+    else if (ch === ")" && stack.length > 0) close[stack.pop()] = i;
+    i++;
+  }
+  return close;
+}
+
+function trimSelectorRange(s, a, b) {
+  let lo = a;
+  let hi = b;
+  while (lo < hi && /\s/.test(s[lo])) lo++;
+  while (hi > lo && /\s/.test(s[hi - 1])) hi--;
+  return lo < hi ? [lo, hi] : null;
+}
+
+function splitSelectorSliceCommas(s, close, start, end) {
+  const out = [];
+  let q = null;
+  let brack = 0;
+  let segStart = start;
+  for (let i = start; i < end; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < end) {
+        i += quotedEscLen(s, i, end);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < end) {
+      i += quotedEscLen(s, i, end);
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "[") brack++;
+    else if (ch === "]" && brack > 0) brack--;
+    else if (ch === "(" && close[i] !== -1 && close[i] < end) {
+      i = close[i] + 1;
+      continue;
+    } else if (brack === 0 && ch === ",") {
+      const sub = trimSelectorRange(s, segStart, i);
+      if (sub) out.push(sub);
+      segStart = i + 1;
+    }
+    i++;
+  }
+  const last = trimSelectorRange(s, segStart, end);
+  if (last) out.push(last);
+  return out;
+}
+
+function scanSelectorBranchNode(s, close, start, end) {
+  let skel = "";
+  const pseudos = [];
+  let q = null;
+  let brack = 0;
+  let lastAppend = start;
+  for (let i = start; i < end; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < end) {
+        i += quotedEscLen(s, i, end);
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < end) {
+      i += quotedEscLen(s, i, end);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      brack++;
+      i++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      i++;
+      continue;
+    }
+    if (brack === 0 && ch === ":") {
+      const head = s.slice(i, Math.min(end, i + 8)).toLowerCase();
+      if (head.startsWith(":not(")) {
+        const openIdx = i + 4;
+        const closeIdx = close[openIdx];
+        if (closeIdx !== -1 && closeIdx < end) {
+          i = closeIdx + 1;
+          continue;
+        }
+      } else if (head.startsWith(":where(") || head.startsWith(":is(")) {
+        const openIdx = i + (head.startsWith(":where(") ? 6 : 3);
+        const closeIdx = close[openIdx];
+        if (closeIdx !== -1 && closeIdx < end) {
+          skel += s.slice(lastAppend, i) + " ";
+          pseudos.push([openIdx + 1, closeIdx]);
+          i = closeIdx + 1;
+          lastAppend = i;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  skel += s.slice(lastAppend, end);
+  return { skel, pseudos };
+}
+
+function selectorFallbackAllBranchesMatch(rb, pred) {
+  const s = String(rb || "");
+  const close = buildSelectorParenCloseMap(s);
+  const evalBranch = (bStart, bEnd) => {
+    let curStart = bStart;
+    let curEnd = bEnd;
+    while (true) {
+      const { skel, pseudos } = scanSelectorBranchNode(s, close, curStart, curEnd);
+      if (pred(skel)) return { done: true, value: true };
+      if (pseudos.length === 0) return { done: true, value: false };
+      if (pseudos.length === 1) {
+        const args = splitSelectorSliceCommas(s, close, pseudos[0][0], pseudos[0][1]);
+        if (args.length === 0) return { done: true, value: false };
+        if (args.length === 1) {
+          curStart = args[0][0];
+          curEnd = args[0][1];
+          continue;
+        }
+      }
+      return { done: false, pseudos };
+    }
+  };
+  const rootEval = evalBranch(0, s.length);
+  if (rootEval.done) return rootEval.value;
+  const stack = [{ kind: "or", items: rootEval.pseudos, idx: 0 }];
+  let hasVal = false;
+  let lastVal = false;
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (top.kind === "or") {
+      if (hasVal && lastVal) {
+        stack.pop();
+        lastVal = true;
+        hasVal = true;
+        continue;
+      }
+      hasVal = false;
+      if (top.idx >= top.items.length) {
+        stack.pop();
+        lastVal = false;
+        hasVal = true;
+        continue;
+      }
+      const [pStart, pEnd] = top.items[top.idx++];
+      const args = splitSelectorSliceCommas(s, close, pStart, pEnd);
+      if (args.length === 0) {
+        lastVal = false;
+        hasVal = true;
+        continue;
+      }
+      stack.push({ kind: "and", items: args, idx: 0 });
+    } else {
+      if (hasVal && !lastVal) {
+        stack.pop();
+        lastVal = false;
+        hasVal = true;
+        continue;
+      }
+      hasVal = false;
+      if (top.idx >= top.items.length) {
+        stack.pop();
+        lastVal = true;
+        hasVal = true;
+        continue;
+      }
+      const [aStart, aEnd] = top.items[top.idx++];
+      const res = evalBranch(aStart, aEnd);
+      if (res.done) {
+        lastVal = res.value;
+        hasVal = true;
+      } else {
+        stack.push({ kind: "or", items: res.pseudos, idx: 0 });
+      }
+    }
+  }
+  return lastVal;
+}
+
 function selectorMatchesAllBranches(hdr, pred, onLimitFallback = null) {
   const raw = String(hdr || "").trim();
   if (!raw) return false;
@@ -3393,7 +3608,7 @@ function isDarkSingleBranch(branch) {
 }
 
 function isDarkSelectorHeader(hdr) {
-  return selectorMatchesAllBranches(hdr, isDarkSingleBranch, isDarkSingleBranch);
+  return selectorMatchesAllBranches(hdr, isDarkSingleBranch, (rb) => selectorFallbackAllBranchesMatch(rb, isDarkSingleBranch));
 }
 
 function isNonDefaultSingleBranch(branch) {
@@ -3412,7 +3627,7 @@ function isNonDefaultThemeSelectorHeader(hdr) {
   return selectorMatchesAllBranches(
     hdr,
     isNonDefaultSingleBranch,
-    (b) => isNonDefaultSingleBranch(b) || isDarkSingleBranch(b)
+    (rb) => selectorFallbackAllBranchesMatch(rb, isNonDefaultSingleBranch)
   );
 }
 
@@ -3425,6 +3640,29 @@ function isExplicitLightSelectorHeader(hdr) {
   const raw = String(hdr || "").trim();
   if (!raw || /^@/.test(raw)) return false;
   return selectorMatchesAllBranches(raw, isExplicitLightSingleBranch);
+}
+
+function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejectGroupInner = null) {
+  const isNotPseudo = /^:not\(/i.test(rest);
+  const open = p + rest.indexOf("(");
+  const end = findBalancedSelectorParenEnd(t, open);
+  if (end === -1) return -1;
+  const inner = t.slice(open + 1, end - 1);
+  if (isNotPseudo) {
+    if (!inner.trim() || rejectNotInner(inner)) return -1;
+    return end;
+  }
+  if (rejectGroupInner && rejectGroupInner(inner)) return -1;
+  const innerBranches = splitTopLevelCommas(inner).map((s) => s.trim()).filter(Boolean);
+  if (innerBranches.length === 0) return -1;
+  const ok = innerBranches.every((ib) => {
+    if (/^:not\(/i.test(ib) && findBalancedSelectorParenEnd(ib, 4) === ib.length) {
+      const notInner = ib.slice(5, -1);
+      return Boolean(notInner.trim()) && !rejectNotInner(notInner);
+    }
+    return branchPred(ib);
+  });
+  return ok ? end : -1;
 }
 
 function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
@@ -3479,19 +3717,16 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
         continue;
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
-        const isNotPseudo = /^:not\(/i.test(rest);
-        const open = p + rest.indexOf("(");
-        const end = findBalancedSelectorParenEnd(t, open);
-        if (end === -1) return false;
-        const inner = t.slice(open + 1, end - 1);
-        if (isNotPseudo) {
-          if (NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner))) {
-            return false;
-          }
-        } else if (containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner)) {
-          return false;
-        }
-        p = end;
+        const nextP = isValidRootTrailingPseudo(
+          t,
+          p,
+          rest,
+          (inner) => NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner)),
+          (ib) => isSingleRootBranch(ib, depth + 1),
+          (inner) => containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner)
+        );
+        if (nextP === -1) return false;
+        p = nextP;
         continue;
       }
       return false;
@@ -3531,7 +3766,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       const allowRootBaseInner = outerDarkVerified || (end < t.length && isDarkVerified);
       if (inner.length === 0 || !inner.every((b) => isSingleDarkRoot(b, depth + 1, allowRootBaseInner))) return false;
       p = end;
-    } else if (!(containsNegatedLightPseudo(t) && /^:(?:not|where|is)\(/i.test(t))) {
+    } else {
       const bm = baseRe.exec(t);
       if (!bm) return false;
       p = bm[0].length;
@@ -3558,10 +3793,15 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
         continue;
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
-        const open = p + rest.indexOf("(");
-        const end = findBalancedSelectorParenEnd(t, open);
-        if (end === -1) return false;
-        p = end;
+        const nextP = isValidRootTrailingPseudo(
+          t,
+          p,
+          rest,
+          (inner) => DARK_SELECTOR_RE.test(maskSelectorQuotedStrings(inner)),
+          (ib) => isSingleDarkRoot(ib, depth + 1, true)
+        );
+        if (nextP === -1) return false;
+        p = nextP;
         continue;
       }
       return false;

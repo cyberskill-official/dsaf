@@ -20,6 +20,7 @@ import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
@@ -47,8 +48,14 @@ function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { str
   if (st.size > maxBytes) {
     throw new Error(`Refusing to read oversized file (${st.size} bytes > ${maxBytes} bytes): ${label}`);
   }
-  const text = readFileSync(filePath, "utf8");
-  return stripBom ? text.replace(/^\uFEFF/, "") : text;
+  const rawBytes = readFileSync(filePath);
+  const text = decodeSourceBytes(rawBytes);
+  if (text === null) {
+    throw new Error(`Refusing to read binary file containing NUL bytes: ${label}`);
+  }
+  return !stripBom && rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf
+    ? `\uFEFF${text}`
+    : text;
 }
 
 function readJsonObjectStrict(absPath, label = absPath) {
@@ -71,7 +78,7 @@ function readJsonObjectStrict(absPath, label = absPath) {
   try {
     parsed = JSON.parse(readBoundedUtf8(absPath, label).replace(/^\uFEFF/, ""));
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("Refusing to read oversized file")) throw err;
+    if (err instanceof Error && err.message.startsWith("Refusing to read ")) throw err;
     throw new Error(`Existing ${label} is invalid JSON: ${err.message}`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -202,8 +209,18 @@ function stripWorkflowRefDelims(rawRef) {
 }
 
 function splitYamlCodeAndComment(line, state = null) {
-  const inBlockScalar = Boolean(state && state.inBlockScalar);
-  let quote = null;
+  const inBlockScalar = Boolean(state && typeof state === "object" && state.inBlockScalar);
+  let quote =
+    typeof state === "string"
+      ? state === "'" || state === '"'
+        ? state
+        : null
+      : state && typeof state === "object" && (state.quote === "'" || state.quote === '"')
+      ? state.quote
+      : null;
+  let quoteIsYamlScalar = quote !== null && !inBlockScalar;
+  let canStartYamlScalar = quote === null && !inBlockScalar;
+  let justClosedQuote = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote === "'") {
@@ -213,6 +230,8 @@ function splitYamlCodeAndComment(line, state = null) {
           continue;
         }
         quote = null;
+        quoteIsYamlScalar = false;
+        justClosedQuote = true;
       }
       continue;
     }
@@ -221,21 +240,60 @@ function splitYamlCodeAndComment(line, state = null) {
         i++;
         continue;
       }
-      if (ch === '"') quote = null;
+      if (ch === '"') {
+        quote = null;
+        quoteIsYamlScalar = false;
+        justClosedQuote = true;
+      }
       continue;
     }
     if (inBlockScalar && ch === "\\" && i + 1 < line.length) {
       i++;
       continue;
     }
+    if (ch === " " || ch === "\t" || ch === "\r" || (i === 0 && ch === "\uFEFF")) {
+      continue;
+    }
     const canOpenQuote = (ch === "'" || ch === '"') && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[\s:\-[{,=(]/.test(line[i - 1]));
     if (canOpenQuote) {
       quote = ch;
-    } else if (ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
-      return { code: line.slice(0, i), comment: line.slice(i) };
+      quoteIsYamlScalar = canStartYamlScalar;
+      canStartYamlScalar = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
+      return { code: line.slice(0, i), comment: line.slice(i), quote: null };
+    }
+    if (!inBlockScalar) {
+      if (ch === "[" || ch === "{" || ch === ",") {
+        canStartYamlScalar = true;
+        justClosedQuote = false;
+        continue;
+      }
+      if (ch === "-" && canStartYamlScalar && (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t" || line[i + 1] === "\r")) {
+        canStartYamlScalar = true;
+        justClosedQuote = false;
+        continue;
+      }
+      if (ch === ":") {
+        const nextCh = line[i + 1];
+        if (nextCh === undefined || nextCh === " " || nextCh === "\t" || nextCh === "\r" || justClosedQuote) {
+          canStartYamlScalar = true;
+          justClosedQuote = false;
+          continue;
+        }
+      }
+      if (canStartYamlScalar && (ch === "&" || ch === "!" || ch === "*")) {
+        while (i + 1 < line.length && !/[\s,\[\]{}]/.test(line[i + 1])) i++;
+        justClosedQuote = false;
+        continue;
+      }
+      canStartYamlScalar = false;
+      justClosedQuote = false;
     }
   }
-  return { code: line, comment: "" };
+  return { code: line, comment: "", quote: quoteIsYamlScalar ? quote : null };
 }
 
 function parseYamlBlockScalarHeader(code) {
@@ -337,6 +395,7 @@ export function splitYamlDocumentLines(raw) {
   const out = [];
   let blockParentIndent = null;
   let blockContentIndent = null;
+  let activeQuote = null;
   const blockState = { inBlockScalar: false };
 
   for (let idx = 0; idx < parts.length; idx += 2) {
@@ -363,16 +422,25 @@ export function splitYamlDocumentLines(raw) {
       blockParentIndent = null;
       blockContentIndent = null;
       blockState.inBlockScalar = false;
+      activeQuote = null;
     }
 
-    const { code, comment } = splitYamlCodeAndComment(line, null);
+    if (leadingIndent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(line)) {
+      activeQuote = null;
+    }
+
+    const { code, comment, quote } = splitYamlCodeAndComment(line, activeQuote);
+    activeQuote = quote;
     out.push({ code: bom + code, comment, eol, inBlockScalar: false });
 
-    const blockHdr = parseYamlBlockScalarHeader(code);
-    if (blockHdr) {
-      blockParentIndent = blockHdr.seqMapLen !== null ? blockHdr.seqMapLen : leadingIndent;
-      blockContentIndent = blockHdr.expIndentStr ? blockParentIndent + Number.parseInt(blockHdr.expIndentStr, 10) : null;
-      blockState.inBlockScalar = true;
+    if (activeQuote === null) {
+      const blockHdr = parseYamlBlockScalarHeader(code);
+      if (blockHdr) {
+        blockParentIndent = blockHdr.seqMapLen !== null ? blockHdr.seqMapLen : leadingIndent;
+        blockContentIndent = blockHdr.expIndentStr ? blockParentIndent + Number.parseInt(blockHdr.expIndentStr, 10) : null;
+        blockState.inBlockScalar = true;
+        activeQuote = null;
+      }
     }
   }
   return out;

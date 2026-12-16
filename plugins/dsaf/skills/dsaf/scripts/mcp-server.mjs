@@ -135,6 +135,37 @@ function assertNoSymlinkSegments(rootDir, targetPath, label) {
   }
 }
 
+function decodeTextBytes(buf) {
+  if (!buf) return null;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) {
+    return b.indexOf(0, 3) !== -1 ? null : b.subarray(3).toString("utf8");
+  }
+  const decodeUtf16Be = (s) => Buffer.from(s).swap16().toString("utf16le");
+  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) {
+    return b.subarray(2, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) {
+    return decodeUtf16Be(b.subarray(2, b.length - (b.length % 2)));
+  }
+  const head = b.subarray(0, 8192);
+  if (!head.includes(0)) {
+    return b.indexOf(0, head.length) !== -1 ? null : b.toString("utf8");
+  }
+  if (head.length < 4) return null;
+  let evenNul = 0;
+  let oddNul = 0;
+  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+  const half = head.length / 2;
+  if (oddNul >= 2 && oddNul > half * 0.6 && evenNul < half * 0.1) {
+    return b.subarray(0, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (evenNul >= 2 && evenNul > half * 0.6 && oddNul < half * 0.1) {
+    return decodeUtf16Be(b.subarray(0, b.length - (b.length % 2)));
+  }
+  return null;
+}
+
 function validateJsonObjectFile(filePath, label, { rootDirs = null } = {}) {
   const abs = resolve(filePath);
   let lst;
@@ -172,7 +203,11 @@ function validateJsonObjectFile(filePath, label, { rootDirs = null } = {}) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(abs, "utf8").replace(/^\uFEFF/, ""));
+    const decoded = decodeTextBytes(readFileSync(abs));
+    if (decoded === null) {
+      throw new Error("binary content contains NUL bytes");
+    }
+    parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new Error(`Invalid JSON in ${label} file ${abs}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -814,7 +849,8 @@ async function executeTool(name, args = {}) {
               }
               let parsed = null;
               try {
-                parsed = JSON.parse(readFileSync(entryPath, "utf8").replace(/^\uFEFF/, ""));
+                const decoded = decodeTextBytes(readFileSync(entryPath));
+                if (decoded !== null) parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
               } catch {}
               if (!parsed || typeof parsed !== "object" || typeof parsed.schema !== "string" || !parsed.schema.startsWith("dsaf-")) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
@@ -825,7 +861,8 @@ async function executeTool(name, args = {}) {
               }
               // Every Markdown report DSAF writes opens with a "# DSAF ..." heading on its first line; a file that does not
               // (wherever "DSAF" appears later in it) was written by someone else and is kept.
-              const head = readFileSync(entryPath, "utf8").slice(0, 512);
+              const decoded = decodeTextBytes(readFileSync(entryPath));
+              const head = decoded !== null ? decoded.slice(0, 512) : "";
               if (!/^\uFEFF?# DSAF\b/.test(head)) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
               }
@@ -2924,7 +2961,9 @@ export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = pr
       if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue; // a symlinked parent leads outside the scope root
       const lst = lstatSync(path);
       if (!lst.isFile() || lst.size > 2_000_000) continue;
-      const parsed = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+      const decoded = decodeTextBytes(readFileSync(path));
+      if (decoded === null) continue;
+      const parsed = JSON.parse(decoded.replace(/^\uFEFF/, ""));
       const servers = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.mcpServers : null;
       if (!servers || typeof servers !== "object" || Array.isArray(servers) || !Object.hasOwn(servers, "dsaf")) continue;
     } catch {
@@ -3177,7 +3216,11 @@ export function installMcpConfig(opts = {}) {
       if (cfgStat.size > 2_000_000) {
         throw new Error(`Existing MCP config exceeds 2 MB safety limit (${cfgStat.size} bytes): ${t.path}`);
       }
-      existingRaw = readFileSync(t.path, "utf8");
+      const decoded = decodeTextBytes(readFileSync(t.path));
+      if (decoded === null) {
+        throw new Error(`Existing MCP config is not valid text (binary NUL bytes): ${t.path}`);
+      }
+      existingRaw = decoded;
     }
     if (t.format === "toml") {
       const entry = t.scope === "user" ? userEntry : serverEntry;

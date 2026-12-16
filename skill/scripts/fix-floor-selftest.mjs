@@ -4327,6 +4327,113 @@ export function runSelfTest({
         }
         assert.equal(isWithinRootDir(l3Root, join(l3Root, "..", "outside.css")), false, "L3 control: parent escape still rejected");
       }
+
+      // C9-13: UTF-16LE/BE BOM .dsaf/rules.json works in planFloorFixes identically to checkTarget; binary rejects
+      {
+        const toLe = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toBe = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+        for (const [label, encFn] of [["utf16le", toLe], ["utf16be", toBe]]) {
+          const c913Dir = join(scratch, `c9-13-${label}`);
+          mkdirSync(join(c913Dir, ".git"), { recursive: true });
+          mkdirSync(join(c913Dir, ".dsaf"), { recursive: true });
+          writeFileSync(
+            join(c913Dir, ".dsaf/rules.json"),
+            encFn(JSON.stringify({ rtl: true, protectedFiles: ["protected.css"] }))
+          );
+          writeFileSync(join(c913Dir, "protected.css"), ".p { width: 100vw; }\n", "utf8");
+          writeFileSync(join(c913Dir, "app.css"), ".a { width: 100vw; margin-left: 4px; }\n", "utf8");
+          const checkRes = checkTarget(c913Dir, { tier: "all" });
+          assert.equal(
+            checkRes.active.some((f) => f.ruleId === "dsaf/no-physical-properties"),
+            true,
+            `C9-13 (${label}): checkTarget reads rtl:true from BOM rules.json`
+          );
+          const c913Plan = planFloorFixes(c913Dir, { dsCss: false });
+          assert.equal(c913Plan.protectedSkipped.length, 1, `C9-13 (${label}): planFloorFixes must protect protected.css`);
+          assert.equal(c913Plan.filesPlanned, 1, `C9-13 (${label}): planFloorFixes must plan app.css`);
+          const c913Applied = applyFloorFixes(c913Dir, { dryRun: false, dsCss: false });
+          assert.equal(c913Applied.filesModified, 1);
+          assert.equal(readFileSync(join(c913Dir, "protected.css"), "utf8"), ".p { width: 100vw; }\n");
+        }
+        const c913BinDir = join(scratch, "c9-13-binary");
+        mkdirSync(join(c913BinDir, ".git"), { recursive: true });
+        mkdirSync(join(c913BinDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(c913BinDir, ".dsaf/rules.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        writeFileSync(join(c913BinDir, "app.css"), ".a { width: 100vw; }\n", "utf8");
+        assert.throws(
+          () => planFloorFixes(c913BinDir, { dsCss: false }),
+          /Invalid JSON[\s\S]*binary/i,
+          "C9-13 control: binary .dsaf/rules.json must throw invalid JSON/binary error"
+        );
+      }
+
+      // C9-16: explicit file target DESIGN.md when disk holds design.md on darwin/win32 uses real disk casing
+      {
+        const c916BadOrder = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+        const c916CleanDir = join(scratch, "c9-16-clean");
+        mkdirSync(c916CleanDir, { recursive: true });
+        writeFileSync(join(c916CleanDir, "design.md"), c916BadOrder, "utf8");
+        const c916CleanApply = applyFloorFixes(join(c916CleanDir, "design.md"), { dryRun: false, backup: true, dsCss: false });
+        assert.equal(c916CleanApply.files[0].file, "design.md", "C9-16 clean control: exact casing preserves design.md");
+        assert.equal(readdirSync(c916CleanDir).includes("design.md.dsaf.bak"), true);
+
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const c916Dir = join(scratch, "c9-16-case-target");
+          mkdirSync(c916Dir, { recursive: true });
+          writeFileSync(join(c916Dir, "design.md"), c916BadOrder, "utf8");
+          const explicitUpperTarget = join(c916Dir, "DESIGN.md");
+          const c916Plan = planFloorFixes(explicitUpperTarget, { dsCss: false });
+          assert.equal(c916Plan.filesPlanned, 1);
+          assert.equal(c916Plan.files[0].rel, "design.md", "C9-16: planFloorFixes must report real disk casing 'design.md'");
+          const c916Apply = applyFloorFixes(explicitUpperTarget, { dryRun: false, backup: true, dsCss: false });
+          assert.equal(c916Apply.filesModified, 1);
+          assert.equal(c916Apply.files[0].file, "design.md", "C9-16: applyFloorFixes must report real disk casing 'design.md'");
+          assert.equal(c916Apply.backups[0].endsWith("design.md.dsaf.bak"), true, `C9-16: backup must end with design.md.dsaf.bak, got ${c916Apply.backups[0]}`);
+          const c916Entries = readdirSync(c916Dir);
+          assert.equal(c916Entries.includes("design.md.dsaf.bak"), true, `C9-16: disk must contain design.md.dsaf.bak, got ${JSON.stringify(c916Entries)}`);
+          assert.equal(c916Entries.includes("DESIGN.md.dsaf.bak"), false, "C9-16: disk must not contain DESIGN.md.dsaf.bak");
+        }
+      }
+
+      // C9-17: hasSymlinkSegmentWithinRoot folds absRoot/absCand case on darwin/win32 while preserving segments
+      {
+        const c917Raw = join(scratch, "C917CaseRoot");
+        mkdirSync(join(c917Raw, "SubDir"), { recursive: true });
+        const c917Root = realpathSync(c917Raw);
+        const c917RealCss = join(c917Root, "SubDir", "Real.css");
+        writeFileSync(c917RealCss, ".a { width: 100vw; }\n", "utf8");
+        const c917Out = join(scratch, "c917-outside.css");
+        writeFileSync(c917Out, ".b { width: 100vw; }\n", "utf8");
+        const c917SymCss = join(c917Root, "SubDir", "SymFile.css");
+        if (trySymlink(c917Out, c917SymCss, "file")) {
+          const expectedSym = process.platform === "darwin" || process.platform === "win32";
+          assert.equal(
+            hasSymlinkSegmentWithinRoot(c917Root, join(c917Root.toLowerCase(), "SubDir", "SymFile.css")),
+            expectedSym,
+            "C9-17: hasSymlinkSegmentWithinRoot must fold case on darwin/win32 when root/candidate casing differs"
+          );
+          assert.equal(
+            hasSymlinkSegmentWithinRoot(c917Root.toLowerCase(), join(c917Root, "SubDir", "SymFile.css")),
+            expectedSym,
+            "C9-17: hasSymlinkSegmentWithinRoot must fold lowercased root vs actual candidate on darwin/win32"
+          );
+          assert.equal(
+            hasSymlinkSegmentWithinRoot(c917Root, join(c917Root.toLowerCase(), "SubDir", "Real.css")),
+            false,
+            "C9-17 clean control: case-mismatched regular file without symlink segments returns false"
+          );
+        }
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

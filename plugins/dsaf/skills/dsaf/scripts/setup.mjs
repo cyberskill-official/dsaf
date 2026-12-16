@@ -12,7 +12,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
-import { agentHookCommand, installAgentHook } from "./dsaf-hook.mjs";
+import { agentHookCommand, decodeSourceBytes, installAgentHook, isDsafHookCmd } from "./dsaf-hook.mjs";
 import { generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
@@ -48,7 +48,9 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size > 2_000_000) return { configured: false, hasPre: false, hasPost: false };
-    rawCfg = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").trim();
+    const decoded = decodeSourceBytes(readFileSync(filePath));
+    if (decoded === null) return { configured: false, hasPre: false, hasPost: false };
+    rawCfg = decoded.trim();
   } catch {
     return { configured: false, hasPre: false, hasPost: false };
   }
@@ -60,22 +62,16 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
     return { configured: false, hasPre: false, hasPost: false };
   }
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return { configured: false, hasPre: false, hasPost: false };
-  const isDsafCmd = (s) =>
-    typeof s === "string" &&
-    (s.includes("dsaf-hook.mjs") ||
-      /(?<![A-Za-z0-9_@./\\-])@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?(?:"{1,2}|''|['`])?(?:\\\r?\n|\s)+(?:--(?:\\\r?\n|\s)+)?hook\b/.test(
-        s
-      ));
   if (agent === "cursor") {
     const hasLegacyMatch = (slotKey) =>
       Array.isArray(cfg?.hooks?.[slotKey]) &&
-      cfg.hooks[slotKey].some((entry) => Array.isArray(entry?.hooks) && entry.hooks.length > 0 && entry.hooks.every((h) => isDsafCmd(h?.command)));
+      cfg.hooks[slotKey].some((entry) => Array.isArray(entry?.hooks) && entry.hooks.length > 0 && entry.hooks.every((h) => isDsafHookCmd(h?.command)));
     const hasLegacyPost = hasLegacyMatch("PostToolUse");
     const hasLegacyPre = hasLegacyMatch("PreToolUse");
     const postCmd = agentHookCommand("cursor", { trackLatest });
     const preCmd = `${postCmd} --gate pre-edit`;
     const inspectCursorSlot = (entries, expectedCmd) => {
-      const dsafEntries = Array.isArray(entries) ? entries.filter((entry) => isDsafCmd(entry?.command)) : [];
+      const dsafEntries = Array.isArray(entries) ? entries.filter((entry) => isDsafHookCmd(entry?.command)) : [];
       if (dsafEntries.length === 0) return { present: false, valid: false };
       if (dsafEntries.length !== 1) return { present: true, valid: false };
       const entry = dsafEntries[0];
@@ -97,8 +93,8 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
   }
   const postCmd = agentHookCommand(agent, { trackLatest });
   const preCmd = `${postCmd} --gate pre-edit`;
-  const post = matchesHookSlot(cfg?.hooks?.PostToolUse, postCmd, "DSAF edit-time Floor check", isDsafCmd);
-  const pre = matchesHookSlot(cfg?.hooks?.PreToolUse, preCmd, "DSAF pre-edit Floor blocking gate", isDsafCmd);
+  const post = matchesHookSlot(cfg?.hooks?.PostToolUse, postCmd, "DSAF edit-time Floor check", isDsafHookCmd);
+  const pre = matchesHookSlot(cfg?.hooks?.PreToolUse, preCmd, "DSAF pre-edit Floor blocking gate", isDsafHookCmd);
   const configured = pre.present ? pre.valid && (!post.present || post.valid) : post.valid;
   return { configured, hasPre: pre.present, hasPost: post.present };
 }
@@ -141,7 +137,10 @@ function validateHookConfigFiles(absTarget, agents = []) {
     if (cfgSt.size > 2_000_000) {
       throw new Error(`Existing hook config '${rel}' exceeds 2 MB safety limit: ${cfgPath}`);
     }
-    const raw = readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, "");
+    const raw = decodeSourceBytes(readFileSync(cfgPath));
+    if (raw === null) {
+      throw new Error(`Invalid JSON in existing ${rel}: binary or unsupported encoding`);
+    }
     if (!raw.trim()) continue;
     let parsed;
     try {

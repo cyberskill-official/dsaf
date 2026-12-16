@@ -2560,13 +2560,29 @@ export function splitCssTopLevelSpaces(str) {
   if (!s) return [];
   const parts = [];
   let depth = 0;
+  let quote = null;
   let start = -1;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "(") {
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      if (start === -1) start = i;
+      i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (start === -1) start = i;
+      quote = ch;
+    } else if (ch === "(") {
       if (start === -1) start = i;
       depth++;
     } else if (ch === ")") {
+      if (start === -1) start = i;
       depth = Math.max(0, depth - 1);
     } else if (depth === 0 && /\s/.test(ch)) {
       if (start !== -1) {
@@ -14046,6 +14062,7 @@ async function runSelfTest() {
     resolveColorRgba,
     resolveDtcgExtends,
     scanTarget,
+    splitCssTopLevelSpaces,
     tailwindConfigScales,
     tailwindConfigVarUses,
     toTailwindV4VarName,

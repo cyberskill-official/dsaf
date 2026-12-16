@@ -1170,6 +1170,143 @@ export async function runSelfTest({
       assert.equal(c705Clean.outdatedCount, 0, "C7-05 control: updated hooks report up_to_date");
     }
 
+    // C9-12: multiline YAML quote persistence in splitYamlDocumentLines & stripYamlComments
+    {
+      const multiDq = [
+        "jobs:",
+        "  t:",
+        "    steps:",
+        '      - run: "echo hi',
+        "         # cyberskill-official/dsaf@v0.9.1",
+        '         echo ok" # real comment cyberskill-official/dsaf@v0.9.0',
+        "      - run: 'echo hi",
+        "         # @cyberskill/dsaf@0.9.1",
+        "         echo ok' # real comment @cyberskill/dsaf@0.9.0",
+        "",
+      ].join("\n");
+      const strippedMulti = stripYamlComments(multiDq);
+      assert.ok(strippedMulti.includes("# cyberskill-official/dsaf@v0.9.1"), "C9-12: # inside multiline double-quoted scalar must not be stripped");
+      assert.ok(strippedMulti.includes("# @cyberskill/dsaf@0.9.1"), "C9-12: # inside multiline single-quoted scalar must not be stripped");
+      assert.equal(strippedMulti.includes("cyberskill-official/dsaf@v0.9.0"), false, "C9-12 control: comment after closed multiline double-quoted scalar must be stripped");
+      assert.equal(strippedMulti.includes("@cyberskill/dsaf@0.9.0"), false, "C9-12 control: comment after closed multiline single-quoted scalar must be stripped");
+
+      const docSepYaml = [
+        'a: "unclosed',
+        "---",
+        "# real comment after doc sep",
+        'b: "closed" # trailing comment',
+        "",
+      ].join("\n");
+      const docSepStripped = stripYamlComments(docSepYaml);
+      assert.equal(docSepStripped.includes("# real comment after doc sep"), false, "C9-12: document separator --- must reset activeQuote");
+      assert.equal(docSepStripped.includes("# trailing comment"), false, "C9-12 control: comment after closed scalar post-separator must be stripped");
+
+      const blockResetYaml = [
+        'a: "closed"',
+        "b: |",
+        "  echo It's fine",
+        "  # comment inside block",
+        "",
+      ].join("\n");
+      const blockLines = splitYamlDocumentLines(blockResetYaml);
+      assert.equal(blockLines[1].inBlockScalar, false);
+      assert.equal(blockLines[2].inBlockScalar, true);
+      assert.equal(blockLines[3].inBlockScalar, true);
+      assert.equal(blockLines[3].comment, "# comment inside block", "C9-12 control: block scalar resets quote per line and strips # comment");
+
+      const c912Repo = join(scratch, "c912-wf-multiline");
+      mkdirSync(join(c912Repo, ".github/workflows"), { recursive: true });
+      const c912Wf = join(c912Repo, ".github/workflows/ci.yml");
+      writeFileSync(c912Wf, multiDq);
+      const c912Check = await inspectProjectUpdates(c912Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(c912Check.outdatedCount, 1);
+      assert.deepEqual(c912Check.workflows[0].refs, ["v0.9.1", "0.9.1"], "C9-12: multiline quoted refs detected while trailing comment refs ignored");
+      await runUpdate(c912Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      const c912After = readFileSync(c912Wf, "utf8");
+      assert.ok(c912After.includes(`cyberskill-official/dsaf@v${UPDATE_VERSION}`), "C9-12: ref inside multiline double-quoted scalar updated");
+      assert.ok(c912After.includes(`@cyberskill/dsaf@${UPDATE_VERSION}`), "C9-12: ref inside multiline single-quoted scalar updated");
+      assert.ok(c912After.includes("# real comment cyberskill-official/dsaf@v0.9.0"), "C9-12 control: trailing comment ref preserved untouched");
+    }
+
+    // R9-12: UTF-16LE/BE BOM decoding and binary NUL-byte rejection in update.mjs
+    {
+      const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+      const toUtf16BeBom = (s) => {
+        const le = Buffer.from(s, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+
+      const u16Repo = join(scratch, "r912-u16-update");
+      mkdirSync(join(u16Repo, ".claude"), { recursive: true });
+      mkdirSync(join(u16Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(u16Repo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(u16Repo, ".dsaf"), { recursive: true });
+      mkdirSync(join(u16Repo, ".dsaf-guardrails"), { recursive: true });
+
+      writeFileSync(
+        join(u16Repo, ".mcp.json"),
+        toUtf16LeBom(JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".cursor/mcp.json"),
+        toUtf16BeBom(JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".claude/settings.json"),
+        toUtf16BeBom(JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] }] } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".cursor/hooks.json"),
+        toUtf16LeBom(JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor" }] } }))
+      );
+      writeFileSync(
+        join(u16Repo, ".github/workflows/ci.yml"),
+        toUtf16LeBom("jobs:\n  t:\n    steps:\n      - uses: cyberskill-official/dsaf@v0.9.1\n")
+      );
+      writeFileSync(
+        join(u16Repo, ".github/workflows/ci-be.yml"),
+        toUtf16BeBom("jobs:\n  t:\n    steps:\n      - run: npx -y @cyberskill/dsaf@0.9.1 check .\n")
+      );
+      writeFileSync(
+        join(u16Repo, ".dsaf/personas.json"),
+        toUtf16BeBom(JSON.stringify({ schema: "dsaf-personas/1", version: "0.9.1", personas: [] }))
+      );
+      writeFileSync(join(u16Repo, ".dsaf-guardrails/check-design-discipline.mjs"), toUtf16LeBom("// Generated by DSAF v0.9.1\n"));
+
+      const u16Check = await inspectProjectUpdates(u16Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(u16Check.mcpConfigs.length, 2, "R9-12: both UTF-16LE .mcp.json and UTF-16BE .cursor/mcp.json must decode");
+      assert.ok(u16Check.mcpConfigs.every((m) => m.status === "outdated"), "R9-12: UTF-16LE/BE MCP configs must report outdated");
+      assert.equal(u16Check.hooks.length, 2, "R9-12: both UTF-16BE .claude/settings.json and UTF-16LE .cursor/hooks.json must decode");
+      assert.ok(u16Check.hooks.every((h) => h.status === "outdated"), "R9-12: UTF-16LE/BE hooks must report outdated");
+      assert.equal(u16Check.workflows.length, 2, "R9-12: both UTF-16LE and UTF-16BE workflow YAMLs must decode");
+      assert.ok(u16Check.workflows.every((w) => w.status === "outdated"), "R9-12: UTF-16LE/BE workflow YAMLs must report outdated");
+      assert.equal(u16Check.personas?.status, "outdated", "R9-12: UTF-16BE personas.json must decode and report outdated");
+      assert.equal(u16Check.guardrails?.status, "outdated", "R9-12: UTF-16LE guardrails must decode and report outdated");
+
+      const u16Apply = await runUpdate(u16Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(u16Apply.outdatedCount, 0, "R9-12: runUpdate must update UTF-16LE/BE files cleanly");
+
+      // Binary NUL-byte file control is rejected cleanly
+      const binRepo = join(scratch, "r912-bin-update");
+      mkdirSync(join(binRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(binRepo, ".github/workflows/ci.yml"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      await assert.rejects(
+        () => inspectProjectUpdates(binRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
+        /binary file|NUL bytes/i,
+        "R9-12 control: binary workflow file must be rejected cleanly"
+      );
+
+      const binMcpRepo = join(scratch, "r912-bin-mcp");
+      mkdirSync(binMcpRepo, { recursive: true });
+      writeFileSync(join(binMcpRepo, ".mcp.json"), Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+      await assert.rejects(
+        () => inspectProjectUpdates(binMcpRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
+        /binary file|NUL bytes/i,
+        "R9-12 control: binary .mcp.json must be rejected cleanly"
+      );
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

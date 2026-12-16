@@ -52,6 +52,8 @@ export function runSelfTest({
   hasZeroAlphaColor,
   innermostOpenTagAt,
   installAgentHook,
+  isDsafHookCmd,
+  isDynamicColorFnMatchTokenized,
   isInvisibleTwFocusUtility,
   isStaticallyFalsySvelteExpr,
   isTw100vwCore,
@@ -6770,19 +6772,15 @@ export function runSelfTest({
       writeFileSync(join(r145Dir, "file-sym/src/bad.css"), "button:focus { outline: none; }\n");
       mkdirSync(join(r145Dir, "dir-sym/src"), { recursive: true });
       writeFileSync(join(r145Dir, "dir-sym/src/bad.css"), "button:focus { outline: none; }\n");
-      let symOk = true;
-      try {
-        symlinkSync("bad.css", join(r145Dir, "file-sym/src/a-alias.css"));
-        symlinkSync("src/bad.css", join(r145Dir, "file-sym/a-root-alias.css"));
-        symlinkSync("src", join(r145Dir, "dir-sym/a-link"));
-      } catch {
-        symOk = false;
-      }
-      if (symOk) {
+      const fileSymOk =
+        trySymlink("bad.css", join(r145Dir, "file-sym/src/a-alias.css")) &&
+        trySymlink("src/bad.css", join(r145Dir, "file-sym/a-root-alias.css"));
+      if (fileSymOk) {
         const fsFiles = collectUiFiles(join(r145Dir, "file-sym")).map((f) => f.rel);
         assert.deepEqual(fsFiles, ["src/bad.css"], `R145 file-sym expected canonical src/bad.css only: ${JSON.stringify(fsFiles)}`);
         assert.equal(checkTarget(join(r145Dir, "file-sym"), { tier: "floor" }).counts.floor, 1);
-
+      }
+      if (trySymlink("src", join(r145Dir, "dir-sym/a-link"), "dir")) {
         const dsFiles = collectUiFiles(join(r145Dir, "dir-sym")).map((f) => f.rel);
         assert.deepEqual(dsFiles, ["src/bad.css"], `R145 dir-sym expected canonical src/bad.css only: ${JSON.stringify(dsFiles)}`);
         assert.equal(checkTarget(join(r145Dir, "dir-sym"), { tier: "floor" }).counts.floor, 1);
@@ -8766,18 +8764,12 @@ export function runSelfTest({
           const c6Outside = mkdtempSync(join(tmpdir(), "dsaf-cache-outside-"));
           try {
             mkdirSync(join(c5Dir, ".dsaf"));
-            let c6Linked = true;
-            try {
-              symlinkSync(c6Outside, join(c5Dir, ".dsaf", "cache"), "dir");
-            } catch {
-              c6Linked = false; // no symlink permission (Windows without developer mode)
-            }
-            if (c6Linked) {
+            if (trySymlink(c6Outside, join(c5Dir, ".dsaf", "cache"), "dir")) {
               assert.equal(c5Cli("--cache-dir", join(c5Dir, ".dsaf", "cache")).status, 2, "a symlinked cache directory inside the target must be refused");
               assert.deepEqual(readdirSync(c6Outside), [], "nothing may be written through a symlinked cache directory");
               rmSync(c6Cache, { recursive: true, force: true });
               mkdirSync(c6Cache);
-              for (let b = 0; b < 256; b++) symlinkSync(c6Outside, join(c6Cache, b.toString(16).padStart(2, "0")), "dir");
+              for (let b = 0; b < 256; b++) trySymlink(c6Outside, join(c6Cache, b.toString(16).padStart(2, "0")), "dir");
               assert.equal(c5Cli("--cache-dir", c6Cache).stdout, c5One.stdout);
               assert.deepEqual(readdirSync(c6Outside), [], "nothing may be written through a symlinked cache bucket");
             }
@@ -12404,8 +12396,10 @@ export function runSelfTest({
         [{ word: "green", index: 14 }],
         "S8-20: color after url(/a\\) red) is still detected"
       );
-      assert.deepEqual(namedColorsInValue("\\'blue"), [{ word: "blue", index: 2 }], "S8-20: outer escaped quote does not swallow color");
-      assert.deepEqual(namedColorsInValue("\\red"), [], "S8-20: outer escaped ident start does not match named color");
+      assert.deepEqual(namedColorsInValue("\\' blue"), [{ word: "blue", index: 3 }], "S8-20: outer escaped quote with space does not swallow color");
+      assert.deepEqual(namedColorsInValue("\\'blue"), [], "S9-14: CSS escaped quote starts ident 'blue, not blue");
+      assert.deepEqual(namedColorsInValue("\\red"), [{ word: "red", index: 0 }], "S9-14: CSS \\red decodes \\r to r -> red");
+      assert.deepEqual(namedColorsInValue("\\\\red"), [], "S9-14: CSS \\\\red decodes to literal \\red, not red");
 
       // S8-21: style-object-color matchParens skips unquoted \ escapes
       assert.equal(colorLiteralIn("url(/a\\(#ff0000)"), null, "S8-21: url(/a\\(#ff0000) keeps url balanced and masked");
@@ -12462,6 +12456,155 @@ export function runSelfTest({
           `S8-24 failing: ${badCss.trim()}`
         );
       }
+    }
+
+    // Round 9 audit regressions (S9-03, S9-04, S9-05, S9-06, S9-14, S9-16):
+    {
+      // S9-03: CRLF line continuations (\\\r\n) inside JS string/template literals never terminate strings early
+      assert.deepEqual(
+        scanUiContent('<div style={{ content: "x\\\r\ny", outline: "none" }} />\n', "s903-outline.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+        ["dsaf/no-outline-none-naked"],
+        "S9-03: CRLF continuation before outline: none still flags dsaf/no-outline-none-naked"
+      );
+      assert.deepEqual(
+        scanUiContent('<div style={{ content: "x\\\r\ny", width: "100vw" }} />\n', "s903-width.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+        ["dsaf/no-100vw"],
+        "S9-03: CRLF continuation before width: 100vw still flags dsaf/no-100vw"
+      );
+      assert.deepEqual(
+        scanUiContent('<div style={{ width: w ? "100\\\r\nvw" : "100%" }} />\n', "s903-tern.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+        ["dsaf/no-100vw"],
+        "S9-03: CRLF continuation inside ternary width branch still flags dsaf/no-100vw"
+      );
+      assert.deepEqual(
+        scanUiContent('const B = styled.div({ content: "x\\\r\ny", width: "100vw" });\n', "s903-styled.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+        ["dsaf/no-100vw"],
+        "S9-03: CRLF continuation inside styled.div object still flags dsaf/no-100vw"
+      );
+      assert.deepEqual(
+        scanUiContent('const s = css({ content: "x\\\r\ny", outline: "none" });\n', "s903-css.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+        ["dsaf/no-outline-none-naked"],
+        "S9-03: CRLF continuation inside css({}) call still flags dsaf/no-outline-none-naked"
+      );
+      assert.deepEqual(
+        scanUiContent('<div style={{ content: "x\\\r\ny", width: "100%" }} />\n', "s903-ok.tsx", { tier: "floor" }).active,
+        [],
+        "S9-03 clean control: CRLF continuation with safe width: 100% passes"
+      );
+
+      // S9-04: scanReflexChecks strips CSS comments inside inline style="..." before scanPhysicalStylePropsForRtl
+      assert.deepEqual(
+        scanUiContent('<div style="/* margin-left: 8px; padding-left: 4px; */ padding-inline-start: 4px">x</div>\n', "s904.html", { tier: "reflex", rtl: true }).active.filter(
+          (f) => f.ruleId === "dsaf/no-physical-properties"
+        ),
+        [],
+        "S9-04: commented physical props in HTML inline style emit 0 findings"
+      );
+      assert.deepEqual(
+        scanUiContent('<div style="color: {cond ? \'red\' : \'blue\'}; /* margin-left: 8px; */">x</div>\n', "s904-cmt.svelte", { tier: "reflex", rtl: true }).active.filter(
+          (f) => f.ruleId === "dsaf/no-physical-properties"
+        ),
+        [],
+        "S9-04: commented physical props after Svelte brace expr emit 0 findings"
+      );
+      assert.equal(
+        scanUiContent('<div style="color: {`/*`}; margin-left: 8px; color: {`*/`}">x</div>\n', "s904-brace.svelte", { tier: "reflex", rtl: true }).active.filter(
+          (f) => f.ruleId === "dsaf/no-physical-properties"
+        ).length,
+        1,
+        "S9-04: Svelte brace backtick /* ... */ does not mask live margin-left"
+      );
+      assert.equal(
+        scanUiContent('<div style="margin-left: 8px;" dir="rtl">x</div>\n', "s904-live.html", { tier: "reflex" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-physical-properties"
+        ).length,
+        1,
+        "S9-04 control: live physical prop in HTML inline style under dir=rtl is still flagged"
+      );
+
+      // S9-05: installAgentHook decodes UTF-16LE BOM / UTF-16BE BOM hook configs via decodeSourceBytes and rejects NUL binary
+      const s905Dir = join(scratch, "s905-utf16");
+      mkdirSync(join(s905Dir, ".claude"), { recursive: true });
+      const s905Init = JSON.stringify({
+        hooks: {
+          PostToolUse: [
+            { matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin" }, { type: "command", command: "echo keep-me" }] },
+          ],
+        },
+      });
+      writeFileSync(join(s905Dir, ".claude/settings.json"), Buffer.from(`\ufeff${s905Init}`, "utf16le"));
+      installAgentHook({ agent: "claude", dir: s905Dir, gate: "post-edit" });
+      const s905After = JSON.parse(readFileSync(join(s905Dir, ".claude/settings.json"), "utf8"));
+      assert.equal(s905After.hooks.PostToolUse.length, 1, "S9-05: UTF-16LE BOM .claude/settings.json updates cleanly");
+      assert.deepEqual(
+        s905After.hooks.PostToolUse[0].hooks.map((h) => h.command),
+        [agentHookCommand("claude"), "echo keep-me"],
+        "S9-05: existing non-DSAF hook preserved after UTF-16LE BOM upgrade"
+      );
+      writeFileSync(join(s905Dir, ".claude/settings.json"), Buffer.from([0x00, 0xff, 0x00, 0xfe, 0x01, 0x02]));
+      assert.throws(() => installAgentHook({ agent: "claude", dir: s905Dir }), /is not valid JSON/, "S9-05 control: binary hook file is rejected");
+
+      // S9-06: DSAF_NPX_HOOK_RE / isDsafHookCmd boundary, quoting, -- hook, continuations, and custom quoted command preservation
+      for (const goodCmd of [
+        "npx -y @cyberskill/dsaf@0.9.1 -- hook stdin",
+        'npx -y ""@cyberskill/dsaf@0.9.1"" \\\n  hook stdin',
+        "npx -y ''@cyberskill/dsaf@0.9.1'' hook stdin",
+        "npx -y @cyberskill/dsaf@0.9.1 \\\r\n  -- hook stdin --format cursor",
+        'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"',
+        'sh -c "npx -y ""@cyberskill/dsaf@0.9.1"" hook stdin"',
+        "echo hi\n@cyberskill/dsaf@0.9.1 -- hook stdin",
+      ]) {
+        assert.equal(isDsafHookCmd(goodCmd), true, `S9-06 positive: ${goodCmd}`);
+      }
+      assert.equal(DSAF_NPX_HOOK_RE.test('npx -y ""@cyberskill/dsaf@0.9.1"" \\\n  -- hook stdin'), true, "S9-06: DSAF_NPX_HOOK_RE matches doubled quotes + continuation + -- hook");
+      assert.equal(DSAF_NPX_HOOK_RE.test("npx evil@cyberskill/dsaf hook"), false, "S9-06: DSAF_NPX_HOOK_RE rejects evil@cyberskill/dsaf");
+      assert.equal(DSAF_NPX_HOOK_RE.test("npx -y @cyberskill/dsaf@0.9.1/subpath hook stdin"), false, "S9-06: DSAF_NPX_HOOK_RE rejects @ver/subpath");
+      for (const badCmd of [
+        "npx evil@cyberskill/dsaf hook",
+        "npx -y @cyberskill/dsaf@0.9.1/subpath hook stdin",
+        'printf "foo\n@cyberskill/dsaf@1.0.0 hook"',
+        'echo "foo\n@cyberskill/dsaf@1.0.0 -- hook"',
+        "npx -y @cyberskill/dsaf@0.9.1 --hook stdin",
+      ]) {
+        assert.equal(isDsafHookCmd(badCmd), false, `S9-06 negative: ${badCmd}`);
+      }
+
+      // S9-14: CSS <ident-token> escapes in namedColorsInValue per CSS Syntax Level 3
+      for (const safeVal of [
+        "\\\\red",
+        "foo\\-red",
+        "red\\-box",
+        "red\\ ",
+        "\\72  ed",
+        "var(--red)",
+        "100\\72 ed",
+      ]) {
+        assert.deepEqual(namedColorsInValue(safeVal), [], `S9-14 escaped ident must not match: ${safeVal}`);
+      }
+      for (const [hitVal, expected] of [
+        ["red", [{ word: "red", index: 0 }]],
+        ["\\72 ed", [{ word: "red", index: 0 }]],
+        ["r\\65 d", [{ word: "red", index: 0 }]],
+        ["\\72\\65\\64", [{ word: "red", index: 0 }]],
+        ["linear-gradient(\\72 ed, blue)", [{ word: "red", index: 16 }, { word: "blue", index: 24 }]],
+      ]) {
+        assert.deepEqual(namedColorsInValue(hitVal), expected, `S9-14 CSS ident escape matches real color: ${hitVal}`);
+      }
+
+      // S9-16: iterative extractJsValueBranches / isDynamicColorFnMatchTokenized on 2000 chained ternaries (O(N), <= 5000ms)
+      const s916Expr = Array.from({ length: 2000 }, (_, i) => `c${i} ? "0, 0, 0"`).join(" : ") + ' : "255, 0, 0"';
+      const s916Raw = `rgb(\${${s916Expr}})`;
+      const s916Match = { index: 0, text: `rgb(\${${" ".repeat(s916Expr.length)}})` };
+      const s916T0 = performance.now();
+      const s916Bad = isDynamicColorFnMatchTokenized(s916Match, s916Raw);
+      const s916Elapsed = performance.now() - s916T0;
+      assert.equal(s916Bad.tokenized, false, "S9-16: 2000 chained ternaries ending in literal 255, 0, 0 must detect untokenized color");
+      assert.ok(s916Elapsed <= 5000, `S9-16: 2000 chained ternaries must complete in <= 5000ms (got ${s916Elapsed.toFixed(1)}ms)`);
+
+      const s916TokExpr = Array.from({ length: 2000 }, (_, i) => `c${i} ? "var(--r), var(--g), var(--b)"`).join(" : ") + ' : "var(--r2), var(--g2), var(--b2)"';
+      const s916TokRaw = `rgb(\${${s916TokExpr}})`;
+      const s916TokMatch = { index: 0, text: `rgb(\${${" ".repeat(s916TokExpr.length)}})` };
+      assert.equal(isDynamicColorFnMatchTokenized(s916TokMatch, s916TokRaw).tokenized, true, "S9-16 clean control: 2000 chained var() ternaries remain tokenized");
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

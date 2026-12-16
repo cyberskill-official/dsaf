@@ -34,14 +34,51 @@ const REL_COLOR_FUNCTIONS = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)$/i;
 export function namedColorsInValue(value) {
   const s = String(value || "");
   const out = [];
+  const isCssNewline = (ch) => ch === "\n" || ch === "\r" || ch === "\f";
+  const isValidCssEscape = (idx) => idx < s.length && s[idx] === "\\" && idx + 1 < s.length && !isCssNewline(s[idx + 1]);
+  const isCssIdentStartChar = (idx) => {
+    if (idx >= s.length) return false;
+    const code = s.charCodeAt(idx);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code >= 0x80;
+  };
+  const wouldStartCssIdent = (idx) => {
+    if (idx >= s.length) return false;
+    if (isCssIdentStartChar(idx) || isValidCssEscape(idx)) return true;
+    if (s[idx] === "-") {
+      if (idx + 1 >= s.length) return false;
+      return s[idx + 1] === "-" || isCssIdentStartChar(idx + 1) || isValidCssEscape(idx + 1);
+    }
+    return false;
+  };
+  const decodeCssEscapeAt = (idx) => {
+    let p = idx + 1;
+    if (p < s.length && /[0-9a-fA-F]/.test(s[p])) {
+      let hexEnd = p;
+      while (hexEnd < s.length && hexEnd - p < 6 && /[0-9a-fA-F]/.test(s[hexEnd])) hexEnd++;
+      const cp = Number.parseInt(s.slice(p, hexEnd), 16);
+      p = hexEnd;
+      if (p < s.length) {
+        if (s[p] === "\r" && s[p + 1] === "\n") p += 2;
+        else if (s[p] === " " || s[p] === "\t" || s[p] === "\n" || s[p] === "\r" || s[p] === "\f") p++;
+      }
+      const ch = cp === 0 || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff ? "\uFFFD" : String.fromCodePoint(cp);
+      return { ch, next: p };
+    }
+    return { ch: s[p], next: p + 1 };
+  };
   const skipBalanced = (open) => {
     let depth = 0;
     for (let k = open; k < s.length; k++) {
       const c = s[k];
       if (c === "\\") {
-        k++;
+        if (isValidCssEscape(k)) k = decodeCssEscapeAt(k).next - 1;
       } else if (c === '"' || c === "'") {
-        for (k++; k < s.length && s[k] !== c; k++) if (s[k] === "\\") k++;
+        for (k++; k < s.length && s[k] !== c; k++) {
+          if (s[k] === "\\") {
+            if (k + 1 < s.length && s[k + 1] === "\r" && s[k + 2] === "\n") k += 2;
+            else k++;
+          }
+        }
       } else if (c === "(") depth++;
       else if (c === ")" && --depth === 0) return k + 1;
     }
@@ -49,13 +86,12 @@ export function namedColorsInValue(value) {
   };
   for (let i = 0; i < s.length; ) {
     const c = s[i];
-    if (c === "\\") {
-      i += 2;
-      continue;
-    }
     if (c === '"' || c === "'") {
       let k = i + 1;
-      while (k < s.length && s[k] !== c) k += s[k] === "\\" ? 2 : 1;
+      while (k < s.length && s[k] !== c) {
+        if (s[k] === "\\") k += s[k + 1] === "\r" && s[k + 2] === "\n" ? 3 : 2;
+        else k++;
+      }
       i = k + 1;
       continue;
     }
@@ -69,14 +105,32 @@ export function namedColorsInValue(value) {
       i = k + 1;
       continue;
     }
-    if (/[A-Za-z_-]/.test(c)) {
-      let k = i + 1;
-      while (k < s.length && /[\w-]/.test(s[k])) k++;
-      const word = s.slice(i, k);
+    if (wouldStartCssIdent(i)) {
+      let k = i;
+      let word = "";
+      let endedWithEscSpace = false;
+      while (k < s.length) {
+        const ch = s[k];
+        if (ch === "\\") {
+          if (!isValidCssEscape(k)) break;
+          const esc = decodeCssEscapeAt(k);
+          endedWithEscSpace = esc.ch === " " || esc.ch === "\t";
+          word += esc.ch;
+          k = esc.next;
+        } else if (/[A-Za-z0-9_-]/.test(ch) || s.charCodeAt(k) >= 0x80) {
+          endedWithEscSpace = false;
+          word += ch;
+          k++;
+        } else {
+          break;
+        }
+      }
       const prev = i > 0 ? s[i - 1] : "";
       let next = k;
-      while (next < s.length && s[next] === " ") next++;
-      if (s[next] === "(") {
+      if (!endedWithEscSpace) {
+        while (next < s.length && s[next] === " ") next++;
+      }
+      if (!endedWithEscSpace && s[next] === "(") {
         let enter = COLOR_ARG_FUNCTIONS.test(word);
         if (!enter && REL_COLOR_FUNCTIONS.test(word)) {
           let p = next + 1;

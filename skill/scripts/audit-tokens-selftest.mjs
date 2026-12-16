@@ -42,6 +42,7 @@ export function runSelfTest({
   resolveColorRgba,
   resolveDtcgExtends,
   scanTarget,
+  splitCssTopLevelSpaces,
   tailwindConfigScales,
   tailwindConfigVarUses,
   toTailwindV4VarName,
@@ -8128,6 +8129,71 @@ export function runSelfTest({
       const s826ScssV = [...tokenFixPositionVerdicts(s826Scss, "a.scss", [{ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
       assert.equal(s826ScssV?.safe, true, "S8-26: selector #{...} interpolation must be ignored when pinpointing same-line #ff0000");
       assert.equal(s826ScssV.start, s826Scss.lastIndexOf("#ff0000"));
+
+      // Round 9 Audit Fixes: S9-09 (<style> attribute tokenization) & S9-17 (splitCssTopLevelSpaces quotes/escapes)
+      // S9-09: quoted attr containing 'lang=less' / 'lang=scss' must not shadow real lang or default css
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-note="from lang=less" lang="css">\n.a { color: #ff0000; }\n</style>\n', "C.vue").regions.map((r) => r.dialect),
+        ["css"],
+        'S9-09: <style data-note="from lang=less" lang="css"> must select css dialect'
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-note="from lang=scss">\n.a { color: #ff0000; }\n</style>\n', "C.vue").regions.map((r) => r.dialect),
+        ["css"],
+        'S9-09: <style data-note="from lang=scss"> must default to css dialect'
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions("<style data-note='from lang=less' lang=scss>\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n", "C.vue").regions.map((r) => r.dialect),
+        ["scss"],
+        "S9-09 control: real unquoted lang=scss after single-quoted data-note still selects scss"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-note="from lang=css" lang="less">\n.a { color: #ff0000; }\n</style>\n', "C.vue").regions,
+        [],
+        "S9-09 control: real lang=less still skipped by tokenFixStyleRegions"
+      );
+
+      // S9-17: splitCssTopLevelSpaces tracks quotes and CSS backslash escapes
+      assert.deepEqual(
+        splitCssTopLevelSpaces('200ms "my (anim" ease'),
+        ["200ms", '"my (anim"', "ease"],
+        'S9-17: unclosed "(" inside quotes must not swallow trailing space split'
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\ b c"),
+        ["a\\ b", "c"],
+        "S9-17: escaped space '\\ ' must stay part of the token"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces('200ms "a\\"b(" linear'),
+        ["200ms", '"a\\"b("', "linear"],
+        "S9-17: escaped quote before '(' inside quotes keeps quote closed cleanly"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\\r\n\\ b c"),
+        ["a\\\r\n\\ b", "c"],
+        "S9-17: CRLF continuation escape + escaped space stays in first token"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("1px solid rgb(0 0 0 / 0.5)"),
+        ["1px", "solid", "rgb(0 0 0 / 0.5)"],
+        "S9-17 control: unquoted parens still group function args"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\\\ b"),
+        ["a\\\\", "b"],
+        "S9-17 control: escaped backslash before real space still splits"
+      );
+      const s917Dir = join(r8Dir, "s917-anim-census");
+      mkdirSync(s917Dir, { recursive: true });
+      writeFileSync(join(s917Dir, "anim.css"), '.a { animation: 200ms "my (anim" ease; }\n');
+      const s917Res = scanTarget(s917Dir);
+      const s917Cc = s917Res.drift.cssCensus;
+      assert.ok(
+        s917Cc.uniqueDurations?.values?.includes("200ms") &&
+          s917Cc.uniqueTimingFunctions?.values?.includes("ease"),
+        `S9-17: animation shorthand with quoted '(' must still extract duration & timing function: ${JSON.stringify(s917Cc)}`
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

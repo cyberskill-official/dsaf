@@ -851,15 +851,23 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
 
   const rawSegs = segs.reverse();
   const norm = [];
+  let escapedRoot = false;
+  let poppedNodeModules = false;
   for (const s of rawSegs) {
     if (s === ".") continue;
     if (s === "..") {
-      if (norm.length > 0 && norm[norm.length - 1] !== "..") norm.pop();
-      else norm.push("..");
+      if (norm.length > 0 && norm[norm.length - 1] !== "..") {
+        const popped = norm.pop();
+        if (popped.toLowerCase() === "node_modules") poppedNodeModules = true;
+      } else {
+        escapedRoot = true;
+        norm.push("..");
+      }
       continue;
     }
     norm.push(s);
   }
+  if (escapedRoot || poppedNodeModules || norm.includes("..")) return false;
 
   let lastNmIdx = -1;
   for (let i = norm.length - 1; i >= 0; i--) {
@@ -916,15 +924,17 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
     return trimmed.length === 1 && trimmed.length === norm.length;
   }
   if (parentLow === "dsaf") {
-    if (trimmed.length >= 2) {
-      const prevSegLow = trimmed[trimmed.length - 2].toLowerCase();
-      if (prevSegLow.startsWith("@") || prevSegLow.includes("@")) {
-        return prevSegLow === "@cyberskill";
-      }
+    const hasAt = trimmed.some((s) => s.startsWith("@") || s.includes("@"));
+    if (hasAt) {
+      return (
+        trimmed.length >= 2 &&
+        trimmed[trimmed.length - 2].toLowerCase() === "@cyberskill" &&
+        !trimmed.slice(0, -2).some((s) => s.startsWith("@") || s.includes("@"))
+      );
     }
-    return true;
+    return trimmed.length === 1 && parentLow === "dsaf";
   }
-  return parentLow === "..";
+  return false;
 }
 
 function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
@@ -971,6 +981,17 @@ function splitYamlDoubleQuotedScalars(raw) {
 
     const leadingIndent = (/^ */.exec(code)?.[0] || "").length;
     const isDocMarker = /^(?:---|\.\.\.)(?:\s|$)/.test(code.slice(leadingIndent));
+    if (leadingIndent === 0 && isDocMarker) {
+      if (activeQuote === '"') {
+        otherParts.push(dqBuf);
+        dqBuf = "";
+      }
+      activeQuote = null;
+      flowDepth = 0;
+      plainParentIndent = null;
+      otherParts.push(code, eol);
+      continue;
+    }
     if (activeQuote === null && flowDepth === 0 && plainParentIndent !== null) {
       if (leadingIndent <= plainParentIndent || isDocMarker) {
         plainParentIndent = null;

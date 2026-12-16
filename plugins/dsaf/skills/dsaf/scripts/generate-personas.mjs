@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ import { assertWritableOutputFile, escMdProseCell, escMdProseInline, formatMdCod
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso, trySymlink as fsSafeTrySymlink, trySymlink } from "./lib/fs-safe.mjs";
 
 export const PERSONAS_VERSION = DSAF_VERSION;
 
@@ -587,23 +587,6 @@ export function formatPersonasMarkdown(report) {
   return lines.join("\n");
 }
 
-function trySymlink(target, linkPath, type = "file", allowBroken = false) {
-  const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
-  try {
-    symlinkSync(target, linkPath, linkType);
-    return true;
-  } catch (err) {
-    if (
-      err?.code === "EPERM" ||
-      err?.code === "EACCES" ||
-      (process.platform === "win32" && allowBroken && err?.code === "ENOENT")
-    ) {
-      return false;
-    }
-    throw err;
-  }
-}
-
 function runSelfTest() {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-personas-test-"));
   try {
@@ -975,6 +958,32 @@ function runSelfTest() {
         const binCliRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), binPersDir, "--depth", "quick"], { encoding: "utf8" });
         assert.equal(binCliRun.status, 2, "C7-12: binary custom personas must exit 2");
         assert.match(binCliRun.stderr, /unsupported binary encoding/i);
+      }
+      // C9-15: trySymlink matches lib/fs-safe.mjs (resolves relative win32 junction targets via resolve(dirname(linkPath), target))
+      assert.equal(trySymlink, fsSafeTrySymlink, "C9-15: generate-personas must use shared lib/fs-safe.mjs trySymlink");
+      const c915Target = join(scratch, "r9-c915-target");
+      const c915Sub = join(scratch, "r9-c915-sub");
+      mkdirSync(c915Target, { recursive: true });
+      mkdirSync(c915Sub, { recursive: true });
+      writeFileSync(join(c915Target, "ok.txt"), "ok");
+      const c915Link = join(c915Sub, "rel-dir");
+      if (trySymlink("../r9-c915-target", c915Link, "dir")) {
+        assert.ok(existsSync(join(c915Link, "ok.txt")), "C9-15 clean control: relative dir link must resolve to target");
+      }
+      const c915Outside = join(scratch, "r9-c915-outside");
+      const c915Repo = join(scratch, "r9-c915-repo");
+      mkdirSync(c915Outside, { recursive: true });
+      mkdirSync(c915Repo, { recursive: true });
+      writeFileSync(join(c915Repo, "index.html"), "<html><body><main>hi</main></body></html>\n");
+      const c915EscLink = join(c915Repo, "linked-out");
+      if (trySymlink("../r9-c915-outside", c915EscLink, "dir")) {
+        const escRun = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), c915Repo, "--out", join(c915EscLink, "personas.json")],
+          { encoding: "utf8" }
+        );
+        assert.equal(escRun.status, 2, "C9-15: relative escaping dir symlink/junction must reject --out");
+        assert.match(escRun.stderr, /escapes|symlink/i);
       }
     }
 

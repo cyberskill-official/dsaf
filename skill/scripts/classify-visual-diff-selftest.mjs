@@ -2106,6 +2106,302 @@ export function runSelfTest({
       );
     }
 
+    // R9-01..R9-09, R9-14, R9-15: Round 9 regressions, controls & linear O(N) perf bounds (<= 5000ms)
+    {
+      const mkDiff = (file, lines) => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines}`;
+
+      // R9-01: O(N) findHtmlOpenTagEnd memoization in stripLineComments for unclosed <script / <style
+      for (const [label, payload] of [
+        ["10k unclosed <script ", `+${"<script ".repeat(10_000)}`],
+        ["10k unclosed <style ", `+${"<style ".repeat(10_000)}`],
+        ["10k <script a=\">\" ", `+${'<script a=">" '.repeat(10_000)}`],
+      ]) {
+        const t0 = performance.now();
+        classifyVisualDiff(mkDiff("src/A.vue", payload));
+        assert.ok(performance.now() - t0 <= 5000, `R9-01 (${label}) must finish in <=5000ms`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", '+<script>const x = 1;</script><div class="bg-blue-500" />')).bucket,
+        "appearance-only",
+        "R9-01 control: closed <script>...</script> followed by appearance class stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<style>.a { color: red; }</style><button disabled />")).bucket,
+        "interaction-affecting",
+        "R9-01 control: closed <style>...</style> followed by <button disabled /> stays interaction-affecting"
+      );
+
+      // R9-02: O(N) nested .ts <A <A ...>a>a in isTsTypeAssertionAt / hasStructuralMarkupTagDiff
+      {
+        const nestedTs = `+${"<A ".repeat(10_000)}${">a".repeat(10_000)}`;
+        const t0 = performance.now();
+        const res = classifyVisualDiff(mkDiff("src/a.ts", nestedTs));
+        assert.ok(performance.now() - t0 <= 5000, "R9-02: 10k nested <A in .ts must finish in <=5000ms");
+        assert.equal(res.bucket, "logic-only", "R9-02: nested TS type assertion <A <A ...>a>a must classify as logic-only");
+        assert.equal(
+          classifyVisualDiff(mkDiff("src/a.ts", "+const el = <A x=1>hi</A>;")).bucket,
+          "appearance-only",
+          "R9-02 control: .ts tag with attribute-like = and closing tag stays appearance-only"
+        );
+      }
+
+      // R9-03: Guard inStyleTag initialization from hunkContext against .tsx/.jsx comments and </style>
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/A.tsx b/src/A.tsx\n+++ b/src/A.tsx\n@@ -10,3 +10,3 @@ // <style>\n+return <div className=\"bg-blue-500\" />;"
+        ).bucket,
+        "appearance-only",
+        "R9-03: .tsx hunk header with // <style> must not suppress JSX markup as raw CSS"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/A.jsx b/src/A.jsx\n+++ b/src/A.jsx\n@@ -10,3 +10,3 @@ // <style>\n+return <button disabled>Go</button>;"
+        ).bucket,
+        "interaction-affecting",
+        "R9-03: .jsx hunk header with // <style> must still detect <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/A.vue b/src/A.vue\n+++ b/src/A.vue\n@@ -10,3 +10,3 @@ <style>.a{color:red}</style>\n+<button disabled>Go</button>"
+        ).bucket,
+        "interaction-affecting",
+        "R9-03: .vue hunk header containing </style> must not enter raw CSS mode"
+      );
+      const r903Control = classifyVisualDiff(
+        "diff --git a/src/A.vue b/src/A.vue\n+++ b/src/A.vue\n@@ -10,3 +10,3 @@ <style scoped>\n+.btn { color: red; }"
+      );
+      assert.equal(r903Control.bucket, "appearance-only", "R9-03 control: .vue <style scoped> hunk header enters CSS mode");
+      assert.ok(r903Control.evidence.appearanceProperties.includes("color"));
+
+      // R9-04: Unprefixed closing tags world</>, {b}</>, world</div> in hasStructuralMarkupTagDiff
+      for (const [label, line] of [
+        ["world</>", "+  world</>"],
+        ["{b}</>", "+  {b}</>"],
+        ["world</div>", "+  world</div>"],
+        ["{b}</Foo>", "+  {b}</Foo>"],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff("src/A.tsx", line)).bucket, "appearance-only", `R9-04 (${label})`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", '+  const s = "world</>";')).bucket,
+        "logic-only",
+        "R9-04 control: quoted world</> in .ts remains logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+  const s = "world</div>";')).bucket,
+        "logic-only",
+        "R9-04 control: quoted world</div> in .tsx remains logic-only"
+      );
+
+      // R9-05: advanceClassExprDelimState tracks nested { / } inside ${...} on delimStack
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " <div className={`px-4 ${clsx({\n+  fixed: isOpen,\n })}`} />")
+        ).bucket,
+        "interaction-affecting",
+        "R9-05: multi-line object literal inside template ${clsx({...})} detects fixed key"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " <div className={`px-4 ${clsx({\n+  rounded: isOpen,\n })}`} />")
+        ).bucket,
+        "appearance-only",
+        "R9-05 control: appearance-only key inside template ${clsx({...})} stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " <div className={`px-4 ${(() => {\n+  const fixed = 1;\n+  return fixed ? 'text-sm' : '';\n })()}`} />")
+        ).bucket,
+        "appearance-only",
+        "R9-05 control: arrow block { } inside ${...} does not treat const fixed as object key"
+      );
+
+      // R9-06: Cross-line template/expression prop mask tail & partial classMask unmask
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' <div\n   title={`hello\n+  class="fixed"\n   `}\n />')).bucket,
+        "logic-only",
+        "R9-06(a): multi-line template prop keeps class=\"fixed\" masked"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", " <div\n   title={`hello\n+  <button disabled />\n   `}\n />")).bucket,
+        "logic-only",
+        "R9-06(a): multi-line template prop keeps <button disabled /> masked"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", " <div\n   title={`hello\n+  `} data-err='class=\"fixed\"'\n />")).bucket,
+        "logic-only",
+        "R9-06(a): trailing string prop after cross-line template prop close stays masked"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <div\n   className={\n     "px-4"\n+  } title=\'Invalid class="fixed"\' />\n')
+        ).bucket,
+        "appearance-only",
+        "R9-06(b): trailing title='Invalid class=\"fixed\"' after className close stays masked"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " <div\n   className={`\n     px-4\n+  `} title='Invalid class=\"fixed\"' />\n")
+        ).bucket,
+        "appearance-only",
+        "R9-06(b): trailing title='Invalid class=\"fixed\"' after template className close stays masked"
+      );
+      const r906Control = classifyVisualDiff(
+        mkDiff("src/A.tsx", " <div\n   className={clsx({\n     \"px-4\": true,\n+    fixed: isOpen,\n+  })} title='Invalid class=\"hidden\"' />\n")
+      );
+      assert.equal(r906Control.bucket, "interaction-affecting", "R9-06 control: real fixed in className triggers");
+      assert.deepEqual(
+        r906Control.evidence.interactionProperties.map((p) => p.value),
+        ["fixed"],
+        "R9-06 control: only real className token is extracted, not masked title string"
+      );
+
+      // R9-07: TS array suffixes, tuple types, and nested balanced generics in TS_TYPE_VALUE_RE / cssDeclLookahead
+      for (const file of ["src/a.ts", "src/A.tsx"]) {
+        assert.equal(
+          classifyVisualDiff(
+            mkDiff(
+              file,
+              "+interface Props {\n+  overflow: boolean[];\n+  position: string[][];\n+  cursor: [number, number];\n+  display: Record<string, Array<string>>;\n+  visibility: Array<Record<string, boolean>>;\n+  inset: Partial<Record<string, number>>;\n+}"
+            )
+          ).bucket,
+          "logic-only",
+          `R9-07 (${file}): TS array/tuple/nested generic fields stay logic-only`
+        );
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css.ts", '+export const s = style({ display: ["flex", "grid"] });')).bucket,
+        "interaction-affecting",
+        "R9-07 control: Vanilla Extract array fallback display: ['flex', 'grid'] stays interaction-affecting"
+      );
+
+      // R9-08: TS constraint {, &/| intersection/union continuations, and multiline type Name<\n T\n> = {
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Foo<T extends { a: string }> = {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n };'
+          )
+        ).bucket,
+        "logic-only",
+        "R9-08: generic constraint { inside type Foo<T extends { a: string }> = { does not latch early"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Props = { a: string } & {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n };'
+          )
+        ).bucket,
+        "logic-only",
+        "R9-08: single-line type intersection & { stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Props = {\n   a: string;\n } & {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n };'
+          )
+        ).bucket,
+        "logic-only",
+        "R9-08: multi-line type intersection } & { stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Props =\n   | { a: string }\n   | {\n       cursor: {\n-        default: "pointer",\n+        default: "not-allowed",\n       };\n     };'
+          )
+        ).bucket,
+        "logic-only",
+        "R9-08: multi-line type union | { stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Name<\n   T extends { a: string }\n > = {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n };'
+          )
+        ).bucket,
+        "logic-only",
+        "R9-08: multiline type Name<\\n  T\\n> = { header stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Props = { a: string } & { b: number };\n const styles = stylex.create({\n   btn: {\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   },\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R9-08 control: stylex.create after TS intersection type still tracks interaction edit"
+      );
+
+      // R9-09: Arrow callback property values in extractCssDeclsFromJsStyleObjText
+      for (const [label, file, line] of [
+        ["selector TS arrow", "src/a.css.ts", '+export const s = style({ "&:hover": ({ theme }): CSSObject => ({ pointerEvents: "none" }) });'],
+        ["selector simple arrow", "src/A.tsx", '+const s = css({ "&:hover": (t) => ({ pointerEvents: "none" }) });'],
+        ["slot TS arrow", "src/A.tsx", '+const useStyles = makeStyles({ root: ({ theme }): CSSObject => ({ pointerEvents: "none" }) });'],
+        ["slot simple arrow", "src/A.tsx", '+const useStyles = makeStyles({ root: (t) => ({ pointerEvents: "none" }) });'],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff(file, line)).bucket, "interaction-affecting", `R9-09 (${label})`);
+      }
+      const r909Control = classifyVisualDiff(
+        mkDiff("src/a.css.ts", '+export const s = style({ "&:hover": ({ theme }): CSSObject => ({ color: "red" }) });')
+      );
+      assert.equal(r909Control.bucket, "appearance-only", "R9-09 control: arrow callback with color stays appearance-only");
+      assert.ok(r909Control.evidence.appearanceProperties.includes("color"));
+
+      // R9-14: .astro frontmatter --- ... --- masking
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' ---\n+const err = "Invalid <button disabled> state";\n+const cls = \'class="fixed"\';\n ---\n <div>ok</div>')
+        ).bucket,
+        "logic-only",
+        "R9-14: JS strings inside .astro frontmatter must stay logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' ---\n const tpl = `\n+  <button disabled>fake</button>\n `;\n ---\n <div>ok</div>')
+        ).bucket,
+        "logic-only",
+        "R9-14: multi-line template inside .astro frontmatter must stay logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/Page.astro b/src/Page.astro\n+++ b/src/Page.astro\n@@ -4,3 +4,4 @@\n const a = 1;\n+const err = \"Invalid <button disabled> state\";\n ---\n <div>ok</div>"
+        ).bucket,
+        "logic-only",
+        "R9-14: partial hunk inside .astro frontmatter stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' ---\n const a = 1;\n ---\n+<button disabled>Submit</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R9-14 control: real <button disabled> after closing --- in .astro stays interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' ---\n+const cls = cn("fixed");\n ---\n <div>ok</div>')
+        ).bucket,
+        "interaction-affecting",
+        "R9-14 control: real cn('fixed') inside .astro frontmatter stays interaction-affecting"
+      );
+
+      // R9-15: parseDiffGitLine equal-halves --no-prefix check before twoDiffMatch
+      assert.deepEqual(
+        extractChangedFiles("diff --git a/x b/y.css a/x b/y.css\nnew file mode 100644"),
+        ["a/x b/y.css"],
+        "R9-15: --no-prefix file named a/x b/y.css parses cleanly without splitting on inner b/"
+      );
+      assert.deepEqual(
+        extractChangedFiles("diff --git a/x b/y.css b/x b/y.css\nnew file mode 100644"),
+        ["x b/y.css"],
+        "R9-15 control: prefixed file named x b/y.css strips a/ and b/ prefixes"
+      );
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

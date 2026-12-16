@@ -33,6 +33,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -126,7 +127,10 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
     return false;
   }
   const pick = (...names) => names.map((n) => String(env[n] || "").trim()).find(Boolean) || "";
-  const envProxy = u.protocol === "https:" ? pick("HTTPS_PROXY", "https_proxy") : pick("HTTP_PROXY", "http_proxy");
+  const envProxy =
+    u.protocol === "https:"
+      ? pick("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+      : pick("HTTP_PROXY", "http_proxy");
   const allProxy = pick("ALL_PROXY", "all_proxy");
   if (!envProxy && !allProxy) return false;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
@@ -135,6 +139,7 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
     let s = raw.trim().toLowerCase();
     if (!s) return null;
     let port = "";
+    let subdomainOnly = false;
     const br = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
     if (br) {
       s = br[1];
@@ -154,10 +159,13 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
       } catch {
         return null;
       }
+    } else if (s.startsWith("*.")) {
+      subdomainOnly = true;
+      s = s.slice(2).replace(/\.+$/, "");
     } else {
-      s = s.replace(/^\*?\./, "").replace(/\.+$/, "");
+      s = s.replace(/^\./, "").replace(/\.+$/, "");
     }
-    return s ? { host: s, port } : null;
+    return s ? { host: s, port, subdomainOnly } : null;
   };
   const exempt = pick("NO_PROXY", "no_proxy")
     .split(",")
@@ -166,7 +174,7 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
       if (!e) return false;
       if (e.port && e.port !== reqPort) return false;
       if (e.host === "*") return true;
-      if (host === e.host) return true;
+      if (!e.subdomainOnly && host === e.host) return true;
       return !e.host.includes(":") && !host.includes(":") && host.endsWith(`.${e.host}`);
     });
   if (exempt) return false;
@@ -209,7 +217,20 @@ export function readCachedUpdate(
         reason: !cacheSt.isFile() ? "cache_invalid" : "cache_too_large",
       };
     }
-    const raw = JSON.parse(readFileSync(cachePath, "utf8").replace(/^\uFEFF/, ""));
+    const decoded = decodeSourceBytes(readFileSync(cachePath));
+    if (decoded === null) {
+      return {
+        ok: false,
+        currentVersion,
+        latestVersion: null,
+        outdated: false,
+        fromCache: false,
+        stale: false,
+        checkedAt: null,
+        reason: "cache_invalid",
+      };
+    }
+    const raw = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     const rawLatest = typeof raw?.latestVersion === "string" ? raw.latestVersion : null;
     const latestVersion =
       rawLatest && rawLatest === rawLatest.trim() && !/[\r\n\t\u0000-\u001f\u007f-\u009f]/.test(rawLatest) && parseSemver(rawLatest)
@@ -622,8 +643,15 @@ async function runSelfTest() {
     const proxyUrl = "https://registry.npmjs.org/x";
     assert.equal(proxyWouldBeBypassed(proxyUrl, {}, []), false);
     assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTPS_PROXY: "http://proxy.corp.example:8080" }, []), true);
-    assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTP_PROXY: "http://proxy.corp.example:8080" }, []), false, "HTTP_PROXY does not apply to an https URL");
+    assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTP_PROXY: "http://proxy.corp.example:8080" }, []), true, "R9-11: HTTP_PROXY falls back for https URLs when HTTPS_PROXY is unset");
+    assert.equal(proxyWouldBeBypassed(proxyUrl, { http_proxy: "http://proxy.corp.example:8080" }, []), true, "R9-11: lowercase http_proxy falls back for https URLs");
+    assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTP_PROXY: "http://proxy.corp.example:8080", NODE_USE_ENV_PROXY: "1" }, []), !/^(22\.(2[1-9]|[3-9]\d)|2[4-9]|[3-9]\d)\./.test(process.versions.node), "R9-11 control: HTTP_PROXY on https with NODE_USE_ENV_PROXY=1 is honored on supported Node");
     assert.equal(proxyWouldBeBypassed(proxyUrl, { https_proxy: "http://p:1", NO_PROXY: "localhost,.npmjs.org" }, []), false);
+    assert.equal(proxyWouldBeBypassed("https://npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org" }, []), true, "R9-11: NO_PROXY=*.domain must not exempt bare apex");
+    assert.equal(proxyWouldBeBypassed("https://registry.npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org" }, []), false, "R9-11 control: NO_PROXY=*.domain exempts subdomains");
+    assert.equal(proxyWouldBeBypassed("https://npmjs.org/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: ".npmjs.org" }, []), false, "R9-11 control: NO_PROXY=.domain still exempts bare apex");
+    assert.equal(proxyWouldBeBypassed("https://npmjs.org:8443/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org:8443" }, []), true, "R9-11: NO_PROXY=*.domain:port must not exempt bare apex");
+    assert.equal(proxyWouldBeBypassed("https://sub.npmjs.org:8443/x", { HTTP_PROXY: "http://p:1", NO_PROXY: "*.npmjs.org:8443" }, []), false, "R9-11 control: NO_PROXY=*.domain:port exempts matching subdomain port");
     // R7-14: IPv6 NO_PROXY entries & bracketed hosts must not strip address colons as :port
     assert.equal(proxyWouldBeBypassed("https://[::1]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "::1" }, []), false);
     assert.equal(proxyWouldBeBypassed("https://[2001:db8::8080]/x", { HTTPS_PROXY: "http://p:1", NO_PROXY: "2001:db8::8080" }, []), false);
@@ -780,6 +808,34 @@ async function runSelfTest() {
     });
     assert.equal(bomFetchRes.ok, true, "R5-18 control: registry response with UTF-8 BOM parses cleanly");
     assert.equal(bomFetchRes.latestVersion, "9999.9.9");
+
+    // R9-12: UTF-16LE/BE BOM cache JSON and binary NUL-byte rejection in readCachedUpdate
+    const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+    const toUtf16BeBom = (s) => {
+      const le = Buffer.from(s, "utf16le");
+      le.swap16();
+      return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+    };
+    const cachePayload = JSON.stringify({ latestVersion: "9999.9.9", checkedAt: new Date().toISOString() });
+    const u16LeCache = join(scratch, "r912-u16le-cache.json");
+    writeFileSync(u16LeCache, toUtf16LeBom(cachePayload));
+    const u16LeRes = readCachedUpdate(UPDATE_CHECK_VERSION, u16LeCache);
+    assert.equal(u16LeRes.ok, true, "R9-12: UTF-16LE BOM cache file must decode cleanly");
+    assert.equal(u16LeRes.latestVersion, "9999.9.9");
+    assert.equal(u16LeRes.outdated, true);
+
+    const u16BeCache = join(scratch, "r912-u16be-cache.json");
+    writeFileSync(u16BeCache, toUtf16BeBom(cachePayload));
+    const u16BeRes = readCachedUpdate(UPDATE_CHECK_VERSION, u16BeCache);
+    assert.equal(u16BeRes.ok, true, "R9-12: UTF-16BE BOM cache file must decode cleanly");
+    assert.equal(u16BeRes.latestVersion, "9999.9.9");
+    assert.equal(u16BeRes.outdated, true);
+
+    const binCache = join(scratch, "r912-bin-cache.json");
+    writeFileSync(binCache, Buffer.from([0x00, 0x01, 0x02, 0x00, 0x7b, 0x00, 0x03]));
+    const binCacheRes = readCachedUpdate(UPDATE_CHECK_VERSION, binCache);
+    assert.equal(binCacheRes.ok, false, "R9-12 control: binary cache file with NUL bytes must fail cleanly");
+    assert.equal(binCacheRes.reason, "cache_invalid");
 
     console.log("UPDATE_CHECK_SELF_TEST_PASSED (semver + suppression + 24h cache + offline fail-open + stderr notice)");
     return 0;

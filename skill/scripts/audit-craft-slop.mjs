@@ -8,7 +8,15 @@
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { parseArgs as nodeParseArgs } from "node:util";
-import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
+import {
+  dtcgColorObjectToCssString,
+  flattenTokenLeaves,
+  isDtcgColorObject,
+  isDtcgDimensionObject,
+  parseDesignMd,
+  readDesignMdBounded,
+  resolveDesignMdTarget,
+} from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import {
@@ -69,6 +77,7 @@ function toFiniteNumber(val) {
 
 function toPx(val, baseFontSize = 16) {
   if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (isDtcgDimensionObject(val)) val = `${val.value}${val.unit}`;
   if (typeof val !== "string") return null;
   const s = val.trim().toLowerCase();
   if (!s) return null;
@@ -1565,16 +1574,6 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
 
 /* ---------- 8. Live Brand vs DESIGN.md Verification ---------- */
 
-function flattenObjEntries(obj, prefix = "", out = []) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
-  for (const [k, v] of Object.entries(obj)) {
-    const key = prefix ? `${prefix}.${k}` : k;
-    if (v && typeof v === "object" && !Array.isArray(v)) flattenObjEntries(v, key, out);
-    else out.push([key, v]);
-  }
-  return out;
-}
-
 function splitFontStackTokens(raw) {
   return String(raw || "")
     .split(",")
@@ -1654,7 +1653,9 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
 
   const expectedColors = [];
   const semanticColors = new Map();
-  const entriesList = flattenObjEntries(parsed.colors).filter(([, v]) => typeof v === "string");
+  const entriesList = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true })
+    .map(({ key, value }) => [key, isDtcgColorObject(value) ? dtcgColorObjectToCssString(value) : value])
+    .filter(([, v]) => typeof v === "string");
   const hasNonDarkColor = entriesList.some(([k]) => !/^dark[._-]/i.test(k));
   const darkBaseRoles = new Set();
   if (modeHint === "dark") {
@@ -1693,26 +1694,30 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
 
   const expectedFonts = new Set();
   const nonFontTypoKeyRe =
-    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|(?:font-?size|fontSize|font-?weight|fontWeight|font-?style|fontStyle)/i;
+    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|font[-_]?(?:size|weight|style|display|feature[-_]?settings|variation[-_]?settings|optical[-_]?sizing|synthesis|kerning|variant|stretch)/i;
   const typoMetaKeyRe = /^\$?(?:type|description|desc|notes?|comment|usage|label|name|title|role|deprecated|extensions|aliases?)$/i;
   const numericOrDimValRe = /^-?\d+(?:\.\d+)?(?:px|rem|em|ex|ch|vw|vh|vmin|vmax|pt|pc|%)?$/i;
-  for (const [key, val] of [...flattenObjEntries(parsed.typography), ...flattenObjEntries(parsed.components)]) {
-    if (typeof val !== "string") continue;
-    const trimmedVal = val.trim();
-    if (!trimmedVal || numericOrDimValRe.test(trimmedVal)) continue;
+  for (const { key, value: val } of [...flattenTokenLeaves(parsed.typography), ...flattenTokenLeaves(parsed.components)]) {
+    const items = Array.isArray(val) ? val : typeof val === "string" ? [val] : [];
+    if (items.length === 0) continue;
     const leafKey = key.split(".").pop();
     if (typoMetaKeyRe.test(leafKey) || nonFontTypoKeyRe.test(key)) continue;
     if (!/font|family|sans|serif|mono|display/i.test(key)) continue;
-    for (const tok of splitFontStackTokens(trimmedVal)) expectedFonts.add(tok);
+    for (const item of items) {
+      if (typeof item !== "string") continue;
+      const trimmedVal = item.trim();
+      if (!trimmedVal || numericOrDimValRe.test(trimmedVal)) continue;
+      for (const tok of splitFontStackTokens(trimmedVal)) expectedFonts.add(tok);
+    }
   }
 
   const expectedRadii = [];
-  for (const [key, val] of [...flattenObjEntries(parsed.rounded), ...flattenObjEntries(parsed.components)]) {
+  for (const { key, value: val } of [...flattenTokenLeaves(parsed.rounded), ...flattenTokenLeaves(parsed.components)]) {
     if (!key.includes("rounded") && !/radius/i.test(key) && !hasKeyFromRounded(parsed.rounded, key)) continue;
     const px = toPx(val);
     if (px !== null && px >= 0) expectedRadii.push({ key, px });
   }
-  for (const [key, val] of flattenObjEntries(parsed.rounded)) {
+  for (const { key, value: val } of flattenTokenLeaves(parsed.rounded)) {
     const px = toPx(val);
     if (px !== null && px >= 0 && !expectedRadii.some((r) => r.key === key && r.px === px)) {
       expectedRadii.push({ key, px });

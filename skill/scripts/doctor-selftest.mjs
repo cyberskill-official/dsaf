@@ -2518,6 +2518,128 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.equal(binDoc.checks.find((c) => c.id === "manifest_coverage")?.status, "ACTION");
         assert.throws(() => refreshReceipts(binDir), /Invalid JSON/i, "C8-08 control: binary waivers.json fails cleanly in refreshReceipts");
       }
+
+      // C9-11 + R9-13: strict prefix validation before /bin/dsaf(.mjs)? (rejects @evil, arbitrary dirs, popped node_modules, root-escaping ..)
+      {
+        const c9NegCases = [
+          [
+            "at-evil-foo",
+            JSON.stringify({ command: "node @evil/foo/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @evil/foo/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "at-evil-cyberskill",
+            JSON.stringify({ command: "node @evil/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @evil/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "dot-evil-dsaf",
+            JSON.stringify({ command: "node ./evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "nm-dotdot-evil",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/../../../evil/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/../../../evil/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "parent-dotdot-bin",
+            JSON.stringify({ command: "node ../bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ../bin/dsaf check .\n",
+          ],
+          [
+            "parent-dotdot-rel-escape",
+            JSON.stringify({ command: "node ./a/../../bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./a/../../bin/dsaf.mjs check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c9NegCases) {
+          const dNeg = join(scratch, `c911-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C9-11/R9-13 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C9-11/R9-13 (${label}): ci_regression_gate must WARN`);
+        }
+
+        const c9PosCases = [
+          [
+            "cyberskill-dsaf-bin",
+            JSON.stringify({ command: "node @cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node @cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "local-dsaf-bin",
+            JSON.stringify({ command: "node ./dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "local-bin-dsaf",
+            JSON.stringify({ command: "node ./bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./bin/dsaf.mjs check .\n",
+          ],
+          [
+            "nm-cyberskill-dsaf",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+          ],
+        ];
+        for (const [label, hookCmd, ciYml] of c9PosCases) {
+          const dPos = join(scratch, `c911-pos-${label}`);
+          mkdirSync(join(dPos, ".claude"), { recursive: true });
+          mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dPos, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dPos, ".github/workflows/ci.yml"), ciYml);
+          const posRes = runDoctor(dPos, { offline: true });
+          assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C9-11/R9-13 control (${label}): edit_time_hook must be OK`);
+          assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C9-11/R9-13 control (${label}): ci_regression_gate must be OK`);
+        }
+      }
+
+      // C9-12: multiline YAML quoted scalars containing `#` must not strip closing quote or desync activeQuote in doctor
+      {
+        const c912Cases = [
+          [
+            "multiline-dq-hash-then-sq-tab",
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n         echo # foo"\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n',
+            "WARN",
+          ],
+          [
+            "multiline-dq-hash-then-sq-tab-with-later-dq",
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n         echo # foo"\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n      - name: "later"\n',
+            "WARN",
+          ],
+          [
+            "multiline-sq-hash-then-dq-tab",
+            'jobs:\n  t:\n    steps:\n      - run: \'echo hi\n         echo # foo\'\n      - run: "@cyberskill/dsaf\\tcheck ."\n',
+            "OK",
+          ],
+          [
+            "multiline-dq-hash-then-dq-tab-control",
+            'jobs:\n  t:\n    steps:\n      - run: "echo hi\n         echo # foo"\n      - run: "@cyberskill/dsaf\\tcheck ."\n',
+            "OK",
+          ],
+          [
+            "multiline-sq-hash-then-sq-tab-control",
+            'jobs:\n  t:\n    steps:\n      - run: \'echo hi\n         echo # foo\'\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n',
+            "WARN",
+          ],
+          [
+            "unclosed-dq-reset-at-doc-sep",
+            'jobs:\n  t:\n    steps:\n      - run: "unclosed\n---\njobs:\n  t2:\n    steps:\n      - run: \'@cyberskill/dsaf\\tcheck .\'\n      - name: "later"\n',
+            "WARN",
+          ],
+        ];
+        for (const [label, ciYml, expectedStatus] of c912Cases) {
+          const dYaml = join(scratch, `c912-${label}`);
+          mkdirSync(join(dYaml, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dYaml, ".github/workflows/ci.yml"), ciYml);
+          const yRes = runDoctor(dYaml, { offline: true });
+          assert.equal(yRes.checks.find((c) => c.id === "ci_regression_gate")?.status, expectedStatus, `C9-12 (${label}): expected ${expectedStatus}`);
+        }
+      }
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

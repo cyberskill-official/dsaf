@@ -6247,6 +6247,63 @@ spacing:
         assert.equal(s803Def.__darkCssTokens?.get("s8.tok.d"), "#777777", "S8-03: :is(:root, html):not(.light):where(.dark) keeps dark root priority");
         assert.equal(s803Def.__darkCssTokens?.get("s8.tok.e"), "#999999", "S8-03: nested leading :is(:where(:root), html):where(.dark) keeps dark root priority");
         assert.equal(s803Def.__darkCssTokens?.get("s8.tok.neg"), "#020202", "S8-03 control: :is(.card, :root).dark stays scoped so .dark .card overwrites it");
+
+        // Round 9 Audit Fixes: S9-07 & S9-08
+        // S9-07: onLimitFallback must not misclassify mixed :where(:root, ...deep .dark/theme...) as dark-only or drop it
+        const s907Css = join(r4Dir, "s907-limit-fallback.css");
+        const deepDark34 = `${":where(".repeat(34)}.dark${")".repeat(34)}`;
+        const deepSepia34 = `${":where(".repeat(34)}[data-theme="sepia"]${")".repeat(34)}`;
+        const deepDarkAttr34 = `${":where(".repeat(34)}[data-theme="dark"]${")".repeat(34)}`;
+        writeFileSync(
+          s907Css,
+          [
+            `:where(:root, ${deepDark34}) { --s9-mix-deep-dark: #111111; }`,
+            `:where(:root, ${deepSepia34}) { --s9-mix-deep-sepia: #222222; }`,
+            `:where(:root, ${wideWhere}, .dark) { --s9-mix-wide-dark: #333333; }`,
+            `:where(:root, ${wideWhere}, [data-theme="sepia"]) { --s9-mix-wide-sepia: #444444; }`,
+            `${wideWhere}:where(.dark) { --s9-outer-dark: #555555; }`,
+            `:where(.dark, ${deepDarkAttr34}) { --s9-all-deep-dark: #666666; }`,
+            `:where([data-theme="sepia"], ${deepDark34}) { --s9-all-nondef: #777777; }`,
+          ].join("\n") + "\n"
+        );
+        const s907Def = loadDefinedTokens(s907Css);
+        assert.equal(s907Def.get("s9.mix.deep.dark"), "#111111", "S9-07: mixed :where(:root, ...deep .dark...) must stay mixed/light");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.mix.deep.dark"), undefined, "S9-07: mixed deep dark must not be dark-only");
+        assert.equal(s907Def.get("s9.mix.deep.sepia"), "#222222", "S9-07: mixed :where(:root, ...deep sepia...) must not be dropped");
+        assert.equal(s907Def.get("s9.mix.wide.dark"), "#333333", "S9-07: wide mixed :where(:root, ..., .dark) must stay mixed/light");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.mix.wide.dark"), undefined);
+        assert.equal(s907Def.get("s9.mix.wide.sepia"), "#444444", "S9-07: wide mixed :where(:root, ..., sepia) must not be dropped");
+        assert.equal(s907Def.get("s9.outer.dark"), undefined, "S9-07 control: unconditional outer :where(.dark) stays dark-only");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.outer.dark"), "#555555");
+        assert.equal(s907Def.get("s9.all.deep.dark"), undefined, "S9-07 control: all-dark branches across deep nesting stay dark-only");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.all.deep.dark"), "#666666");
+        assert.equal(s907Def.get("s9.all.nondef"), undefined, "S9-07 control: all-non-default branches stay dropped from both");
+        assert.equal(s907Def.__darkCssTokens?.get("s9.all.nondef"), undefined);
+
+        // S9-08: validate trailing :where/:is/:not inner selectors & leading :not(.light) root base
+        const s908Css = join(r4Dir, "s908-dark-root-validation.css");
+        writeFileSync(
+          s908Css,
+          [
+            ".dark:where(.card) { --s9-tok-a: #111111; }",
+            ":is(:root, html):where(.dark):where(.card) { --s9-tok-b: #111111; }",
+            ":not(.light):where(.card) { --s9-tok-c: #111111; }",
+            ":not(.light) { --s9-tok-d: #111111; }",
+            ":is(:root, html):where(.dark):not(.light) { --s9-tok-ctrl: #333333; }",
+            ".dark .card { --s9-tok-a: #222222; --s9-tok-b: #222222; --s9-tok-c: #222222; --s9-tok-d: #222222; --s9-tok-ctrl: #444444; }",
+            ":root:where(.card) { --s9-light-a: #111111; }",
+            ":root:where(.light, [data-theme=\"light\"]) { --s9-light-ctrl: #333333; }",
+            ".card { --s9-light-a: #222222; --s9-light-ctrl: #444444; }",
+          ].join("\n") + "\n"
+        );
+        const s908Def = loadDefinedTokens(s908Css);
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.a"), "#222222", "S9-08: .dark:where(.card) must not stick as root dark over .dark .card");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.b"), "#222222", "S9-08: :is(:root, html):where(.dark):where(.card) must not stick as root dark");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.c"), "#222222", "S9-08: :not(.light):where(.card) must not misclassify as root dark");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.d"), "#222222", "S9-08: bare :not(.light) must not misclassify as root dark");
+        assert.equal(s908Def.__darkCssTokens?.get("s9.tok.ctrl"), "#333333", "S9-08 control: valid dark root :is(:root, html):where(.dark):not(.light) keeps root priority");
+        assert.equal(s908Def.get("s9.light.a"), "#222222", "S9-08: :root:where(.card) must not stick as light root over .card");
+        assert.equal(s908Def.get("s9.light.ctrl"), "#333333", "S9-08 control: valid light root :root:where(.light, ...) keeps root priority");
       }
     }
 

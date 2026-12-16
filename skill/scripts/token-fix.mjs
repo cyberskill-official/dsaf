@@ -87,6 +87,51 @@ export function tokenFixLiteral(finding) {
   return m ? m[1] : null;
 }
 
+function extractStyleOpenTagLang(openTag) {
+  const s = String(openTag || "");
+  let i = 0;
+  while (i < s.length && s[i] !== "<") i++;
+  if (i < s.length && s[i] === "<") i++;
+  while (i < s.length && !/[\s/>]/.test(s[i])) i++;
+  let lang = null;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length || s[i] === ">") break;
+    if (s[i] === "/") {
+      i++;
+      continue;
+    }
+    const nameStart = i;
+    while (i < s.length && !/[\s=/>"']/.test(s[i])) i++;
+    if (i === nameStart) {
+      i++;
+      continue;
+    }
+    const attrName = s.slice(nameStart, i).toLowerCase();
+    while (i < s.length && /\s/.test(s[i])) i++;
+    let attrVal = "";
+    if (i < s.length && s[i] === "=") {
+      i++;
+      while (i < s.length && /\s/.test(s[i])) i++;
+      if (i < s.length && (s[i] === '"' || s[i] === "'")) {
+        const q = s[i++];
+        const valStart = i;
+        while (i < s.length && s[i] !== q) i++;
+        attrVal = s.slice(valStart, i);
+        if (i < s.length && s[i] === q) i++;
+      } else {
+        const valStart = i;
+        while (i < s.length && !/[\s>]/.test(s[i])) i++;
+        attrVal = s.slice(valStart, i);
+      }
+    }
+    if (attrName === "lang" && lang === null) {
+      lang = attrVal.trim().toLowerCase();
+    }
+  }
+  return lang === null ? "css" : lang;
+}
+
 /** Stylesheet regions of a file the token fix may edit, or `unsupported` with a reason. */
 export function tokenFixStyleRegions(raw, filePath) {
   const fp = String(filePath || "");
@@ -113,8 +158,7 @@ export function tokenFixStyleRegions(raw, filePath) {
   for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) {
     if (blk.isJsxStyle || blk.isDangerousHtml) continue;
     const openTag = raw.slice(blk.openStart, blk.openEnd);
-    const langM = /(?<![A-Za-z0-9_-])lang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'=]+))/i.exec(openTag);
-    const lang = langM ? (langM[1] ?? langM[2] ?? langM[3] ?? "").trim().toLowerCase() : "css";
+    const lang = extractStyleOpenTagLang(openTag);
     if (!["css", "scss", "postcss", "pcss"].includes(lang)) continue;
     regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css" });
   }

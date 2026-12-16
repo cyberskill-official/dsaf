@@ -2850,6 +2850,14 @@ export async function runSelfTest({
       assert.ok(apgFail.testedPatterns.length >= 14);
       assert.ok(apgFail.findings.every((f) => f.ruleId === "dsaf/runtime-wai-aria-fail"));
 
+      const apgAlertDlgCtrl = evaluateWaiAriaApgSnapshot({
+        dialogs: [{ label: "Alert Settings", hasAccessibleName: true, ariaModal: true, isModal: true, backgroundIsolated: true }],
+        alertdialog: [],
+      });
+      assert.equal(apgAlertDlgCtrl.apgCounts.dialog, 1);
+      assert.equal(apgAlertDlgCtrl.apgCounts.alertdialog, 0);
+      assert.equal(apgAlertDlgCtrl.passed, true);
+
       const inspParsed = parseArgs(["--inspect", "--selector", "#cta", "https://example.com"]);
       assert.equal(inspParsed.inspect, true);
       assert.equal(inspParsed.selector, "#cta");
@@ -4166,6 +4174,39 @@ export async function runSelfTest({
             assert.equal(r818RoJson.files?.[0]?.reflow400?.readOnlySkipped, true, "R8-18: --read-only must skip reflow400 viewport resize");
             const r818Cov = r818RoJson.files?.[0]?.probeCoverage?.find((p) => p.probe === "reflow400");
             assert.ok((r818Cov?.skipped?.length || 0) >= 1, `R8-18: probeCoverage.reflow400 must record read-only skip: ${JSON.stringify(r818Cov)}`);
+          }
+
+          // R9-16: alertdialog vs dialog separation in auditWaiAriaBehaviors (no double-counting, no label.includes("alert") heuristic)
+          {
+            const r916AlertHtml = join(scratch, "r916-alertdialog.html");
+            writeFileSync(
+              r916AlertHtml,
+              rtPageWrap('<div role="alertdialog" aria-label="Confirm delete" style="padding:16px">Confirm delete?</div>')
+            );
+            const { json: r916AlertJson } = runRtJson(r916AlertHtml, ["--live"]);
+            const r916AlertApg = r916AlertJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.apgCounts;
+            assert.equal(r916AlertApg?.dialog, 0, `R9-16: [role="alertdialog"] must not count as dialog: ${JSON.stringify(r916AlertApg)}`);
+            assert.equal(r916AlertApg?.alertdialog, 1, `R9-16: [role="alertdialog"] must count as alertdialog: ${JSON.stringify(r916AlertApg)}`);
+            const r916AlertFails = (r916AlertJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings || []).filter(
+              (f) => f.ruleId === "dsaf/runtime-wai-aria-fail"
+            );
+            assert.equal(r916AlertFails.length, 1, `R9-16: non-modal alertdialog must emit exactly 1 dsaf/runtime-wai-aria-fail: ${JSON.stringify(r916AlertFails)}`);
+            assert.equal(r916AlertFails[0].pattern, "alertdialog");
+
+            const r916DlgHtml = join(scratch, "r916-dialog-alert-label.html");
+            writeFileSync(
+              r916DlgHtml,
+              rtPageWrap('<div role="dialog" aria-label="Alert Settings" aria-modal="true" style="padding:16px"><button type="button" style="padding:12px 16px">Close</button></div>')
+            );
+            const { json: r916DlgJson } = runRtJson(r916DlgHtml, ["--live"]);
+            const r916DlgApg = r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.apgCounts;
+            assert.equal(r916DlgApg?.dialog, 1, `R9-16 control: [role="dialog"] with Alert label must count as dialog: ${JSON.stringify(r916DlgApg)}`);
+            assert.equal(r916DlgApg?.alertdialog, 0, `R9-16: [role="dialog"] with Alert label must not be misclassified as alertdialog: ${JSON.stringify(r916DlgApg)}`);
+            assert.equal(
+              (r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings || []).filter((f) => f.ruleId === "dsaf/runtime-wai-aria-fail").length,
+              0,
+              `R9-16 control: valid modal dialog must emit 0 wai-aria failures: ${JSON.stringify(r916DlgJson.files?.[0]?.wcag22Probes?.waiAriaBehaviors?.findings)}`
+            );
           }
         }
       }

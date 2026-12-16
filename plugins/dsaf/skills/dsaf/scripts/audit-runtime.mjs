@@ -11354,7 +11354,7 @@ export async function auditWaiAriaBehaviors(page, opts = {}) {
     };
 
     const dialogs = [];
-    for (const d of queryAllDeep('dialog[open], [role="dialog"], [role="alertdialog"]').slice(0, 4)) {
+    for (const d of queryAllDeep('dialog[open]:not([role="alertdialog"]), [role="dialog"]').slice(0, 4)) {
       if (!isVisible(d)) continue;
       let isTopLayer = false;
       try {
@@ -11494,21 +11494,23 @@ export async function auditWaiAriaBehaviors(page, opts = {}) {
     }
 
     // Extended 14 WAI-ARIA APG patterns (alertdialog, breadcrumb, carousel, checkbox, disclosure, feed, grid, listbox, menubar, radiogroup, slider, spinbutton, toolbar, tooltip)
-    const alertdialog = dialogs.filter((d) => String(d.label || "").toLowerCase().includes("alert"));
+    const alertdialog = [];
     for (const ad of queryAllDeep('[role="alertdialog"]').slice(0, 3)) {
       if (!isVisible(ad)) continue;
-      if (!alertdialog.some((x) => x.label === labelOf(ad, "alertdialog"))) {
-        const isTopLayer = Boolean(ad.matches?.(":modal"));
-        const ariaModal = ad.getAttribute("aria-modal") === "true";
-        const isModal = ariaModal || isTopLayer;
-        alertdialog.push({
-          label: labelOf(ad, "alertdialog"),
-          hasAccessibleName: hasAccName(ad),
-          ariaModal,
-          isModal,
-          backgroundIsolated: checkBgIsolated(ad, isModal, isTopLayer),
-        });
-      }
+      let isTopLayer = false;
+      try {
+        isTopLayer = ad.matches(":modal");
+      } catch {}
+      const ariaModal = ad.getAttribute("aria-modal") === "true";
+      const isModal = ariaModal || isTopLayer;
+      alertdialog.push({
+        label: labelOf(ad, "alertdialog"),
+        hasAccessibleName: hasAccName(ad),
+        isTopLayer,
+        ariaModal,
+        isModal,
+        backgroundIsolated: checkBgIsolated(ad, isModal, isTopLayer),
+      });
     }
     const breadcrumb = [];
     for (const bc of queryAllDeep('nav[aria-label*="breadcrumb" i], [role="navigation"][aria-label*="breadcrumb" i]').slice(0, 2)) {
@@ -11687,7 +11689,7 @@ export async function auditWaiAriaBehaviors(page, opts = {}) {
     // B6: instances present in the DOM but hidden at audit time are never exercised; count them so coverage can say so.
     const hiddenCounts = {};
     const HIDDEN_SEL = {
-      dialog: 'dialog, [role="dialog"]',
+      dialog: 'dialog:not([role="alertdialog"]), [role="dialog"]',
       alertdialog: '[role="alertdialog"]',
       tabs: '[role="tablist"]',
       menu: '[role="menu"], [aria-haspopup="menu"]',

@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
   RECON_MODULE_URL,
@@ -1545,6 +1546,47 @@ export function runSelfTest({
         assert.equal(c807Res.t2MockRequired, true, "C8-07: UTF-16LE package.json & UTF-16BE .env must trigger t2MockRequired");
         assert.ok(c807Res.cloudEnvKeysDetected.includes("SUPABASE_URL"), "C8-07: UTF-16BE .env key must be detected");
         assert.ok(c807Res.samples.envFiles.includes(".env"));
+      }
+
+      // C9-18: filterPrecollectedFiles detects symlinked ancestor dirs (alias-dir -> src/components) with O(1) memoization
+      {
+        const c918Dir = join(scratch, "c9-18-sym-ancestor");
+        mkdirSync(join(c918Dir, "src/components"), { recursive: true });
+        mkdirSync(join(c918Dir, ".pnpm-store/shared/components"), { recursive: true });
+        mkdirSync(join(c918Dir, "z-store"), { recursive: true });
+        writeFileSync(join(c918Dir, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+        writeFileSync(join(c918Dir, "src/components/Button.tsx"), "export const Button = () => null;\n");
+        writeFileSync(join(c918Dir, "src/components/Input.tsx"), "export const Input = () => null;\n");
+        writeFileSync(join(c918Dir, ".pnpm-store/shared/components/Badge.tsx"), "export const Badge = () => null;\n");
+        const symAliasOk = trySymlink(join(c918Dir, "src/components"), join(c918Dir, "alias-dir"), "dir");
+        const symStoreOk = trySymlink(join(c918Dir, ".pnpm-store/shared/components"), join(c918Dir, "z-store/components"), "dir");
+        if (symAliasOk && symStoreOk) {
+          const normalRes = analyzeDirectory(c918Dir);
+          assert.equal(normalRes.counts.components, 3, "C9-18 baseline: normal traversal counts 2 canonical + 1 store-symlink component");
+          const preRaw = [
+            join(c918Dir, "package.json"),
+            join(c918Dir, "alias-dir/Button.tsx"),
+            join(c918Dir, "alias-dir/Input.tsx"),
+            join(c918Dir, "src/components/Button.tsx"),
+            join(c918Dir, "src/components/Input.tsx"),
+            join(c918Dir, "z-store/components/Badge.tsx"),
+          ];
+          const preObj = preRaw.map((p) => ({ full: p, isSym: false }));
+          for (const [label, preList] of [["strings", preRaw], ["objects-isSym-false", preObj]]) {
+            const preRes = analyzeDirectory(c918Dir, { precollectedFiles: preList });
+            assert.equal(
+              preRes.counts.components,
+              normalRes.counts.components,
+              `C9-18 (${label}): precollectedFiles must match collectFiles counts.components (got ${preRes.counts.components} vs ${normalRes.counts.components})`
+            );
+            assert.equal(preRes.filesScanned, normalRes.filesScanned, `C9-18 (${label}): filesScanned parity`);
+            assert.equal(preRes.recommendedMode, normalRes.recommendedMode, `C9-18 (${label}): recommendedMode parity`);
+          }
+          const storeOnlyRes = analyzeDirectory(c918Dir, {
+            precollectedFiles: [join(c918Dir, "package.json"), join(c918Dir, "z-store/components/Badge.tsx")],
+          });
+          assert.equal(storeOnlyRes.counts.components, 1, "C9-18 clean control: symlinked .pnpm-store dir without canonical sibling still counts via symFiles");
+        }
       }
     }
 

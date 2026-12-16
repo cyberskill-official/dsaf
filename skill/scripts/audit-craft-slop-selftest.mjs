@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { trySymlink } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export function runSelfTest({
@@ -361,11 +362,7 @@ rounded:
       const r16BrandExtFile = join(r16BrandOut, "ext.md");
       writeFileSync(r16BrandExtFile, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Ext\n");
       const r16BrandSymFile = join(r16BrandHost, "sym-brand.md");
-      let r16MadeSym = false;
-      try {
-        symlinkSync(r16BrandExtFile, r16BrandSymFile);
-        r16MadeSym = true;
-      } catch {}
+      const r16MadeSym = trySymlink(r16BrandExtFile, r16BrandSymFile);
       if (r16MadeSym) {
         assert.throws(
           () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandSymFile),
@@ -387,11 +384,7 @@ rounded:
       const r22HugeCli = spawnSync(process.execPath, [fileURLToPath(CRAFT_SLOP_MODULE_URL), r22HugeSnap], { encoding: "utf8" });
       assert.equal(r22HugeCli.status, 2, "R22-SEC-L2: >50 MB snapshot JSON must exit 2 without reading");
       const r22BrokenSnap = join(scratch, "broken-snap.json");
-      let r22BrokenMade = false;
-      try {
-        symlinkSync(join(scratch, "missing-snap-target.json"), r22BrokenSnap);
-        r22BrokenMade = true;
-      } catch {}
+      const r22BrokenMade = trySymlink(join(scratch, "missing-snap-target.json"), r22BrokenSnap, "file", true);
       if (r22BrokenMade) {
         const r22BrokenCli = spawnSync(process.execPath, [fileURLToPath(CRAFT_SLOP_MODULE_URL), r22BrokenSnap], { encoding: "utf8" });
         assert.equal(r22BrokenCli.status, 2, "R22-SEC-L2: broken symlink snapshot JSON must exit 2");
@@ -652,6 +645,116 @@ colors:
         ],
       });
       assert.equal(s828Fail.counts.crampedPadding, 2, "S8-28 control: genuinely cramped single-axis button padding still triggers");
+
+      // Round 9 Audit Fixes: S9-02 (DTCG wrapped colors & color objects), S9-13 (array fontFamily + CSS font descriptors)
+      // S9-02: DTCG { $type, $value } string & DTCG color object in DESIGN.md
+      const s902ObjMd = [
+        "---",
+        "colors:",
+        "  canvas:",
+        '    $type: "color"',
+        '    $value: "#ffffff"',
+        "  ink:",
+        '    value: "#0f172a"',
+        "  primary:",
+        '    $type: "color"',
+        "    $value:",
+        '      colorSpace: "srgb"',
+        "      components: [0.11, 0.3, 0.85]",
+        "---",
+        "# S9-02 DTCG Color Object",
+        "",
+      ].join("\n");
+      const s902ObjDrift = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#ef4444", colors: ["#ffffff", "#0f172a", "#ef4444"] },
+        s902ObjMd
+      );
+      assert.equal(s902ObjDrift.passed, false, "S9-02: drifted primaryColor against DTCG colorSpace object must fail");
+      assert.ok(
+        s902ObjDrift.findings.some((f) => f.ruleId === "dsaf/brand-drift-fail") &&
+          s902ObjDrift.drifts.some((d) => d.category === "color" && d.token === "primary"),
+        `S9-02: expected primary dsaf/brand-drift-fail on DTCG colorSpace object: ${JSON.stringify(s902ObjDrift)}`
+      );
+      const s902ObjPass = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#1c4dd9", colors: ["#ffffff", "#0f172a", "#1c4dd9"] },
+        s902ObjMd
+      );
+      assert.equal(s902ObjPass.passed, true, `S9-02 control: matching DTCG colorSpace object must pass: ${JSON.stringify(s902ObjPass.drifts)}`);
+
+      const s902StrMd = [
+        "---",
+        "colors:",
+        "  canvas:",
+        '    $type: "color"',
+        '    $value: "#ffffff"',
+        "  ink:",
+        '    value: "#0f172a"',
+        "  primary:",
+        '    $type: "color"',
+        '    $value: "#1d4ed8"',
+        "---",
+        "# S9-02 DTCG String",
+        "",
+      ].join("\n");
+      const s902StrDrift = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#ef4444", colors: ["#ffffff", "#0f172a", "#ef4444"] },
+        s902StrMd
+      );
+      assert.equal(s902StrDrift.passed, false, "S9-02: drifted primaryColor against DTCG $value hex must fail");
+      assert.ok(
+        s902StrDrift.findings.some((f) => f.ruleId === "dsaf/brand-drift-fail") &&
+          s902StrDrift.drifts.some((d) => d.category === "color" && d.token === "primary"),
+        `S9-02: expected clean token key 'primary' (not 'primary.$value'): ${JSON.stringify(s902StrDrift)}`
+      );
+      const s902StrPass = evaluateBrandAgainstDesignMd(
+        { mode: "light", primaryColor: "#1d4ed8", canvasColor: "#ffffff", inkColor: "#0f172a", colors: ["#ffffff", "#0f172a", "#1d4ed8"] },
+        s902StrMd
+      );
+      assert.equal(s902StrPass.passed, true, `S9-02 control: matching DTCG $value hex must pass: ${JSON.stringify(s902StrPass.drifts)}`);
+
+      // S9-13: array-valued fontFamily (raw & DTCG-wrapped) + CSS font descriptor exclusions
+      const s913Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: ["Inter", "sans-serif"]',
+        "  font-mono:",
+        '    $type: "fontFamily"',
+        '    $value: ["JetBrains Mono", "monospace"]',
+        '  font-display: "swap"',
+        '  font-feature-settings: "cv02"',
+        '  font-variation-settings: "wght 500"',
+        '  font-optical-sizing: "auto"',
+        '  font-synthesis: "none"',
+        '  font-kerning: "normal"',
+        '  font-variant: "tabular-nums"',
+        '  font-stretch: "condensed"',
+        '  font-style: "italic"',
+        '  font-weight: "600"',
+        '  font-size: "16px"',
+        "---",
+        "# S9-13 Font Array & Descriptors",
+        "",
+      ].join("\n");
+      const s913Match = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif', '"JetBrains Mono", monospace'] },
+        s913Md
+      );
+      assert.equal(s913Match.passed, true, `S9-13: array-valued fontFamily (raw + DTCG) must pass: ${JSON.stringify(s913Match.drifts)}`);
+
+      const s913DescriptorDrift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["swap"] },
+        s913Md
+      );
+      assert.equal(s913DescriptorDrift.passed, false, "S9-13: CSS font-display value 'swap' must NOT count as an expected font");
+      assert.equal(
+        s913DescriptorDrift.drifts[0]?.expected,
+        "inter, jetbrains mono",
+        `S9-13: expectedFonts must exclude CSS font descriptors and keep only real families: ${JSON.stringify(s913DescriptorDrift.drifts)}`
+      );
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

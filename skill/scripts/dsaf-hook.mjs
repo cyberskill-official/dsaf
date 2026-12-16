@@ -5601,7 +5601,7 @@ function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true
     const c = srcStr[k];
     if (q) {
       if (c === "\\" && k + 1 < srcStr.length) {
-        k++;
+        k += quotedEscLen(srcStr, k, srcStr.length) - 1;
         continue;
       }
       if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
@@ -5670,7 +5670,7 @@ export function extractSvelteClassDirectives(src, markupCtx = null) {
     while (k < enc.end) {
       const c = s[k];
       if (q) {
-        if (c === "\\" && k + 1 < enc.end) { k += 2; continue; }
+        if (c === "\\" && k + 1 < enc.end) { k += quotedEscLen(s, k, enc.end); continue; }
         if (c === q || c === "\n") q = null;
         k++;
         continue;
@@ -9256,7 +9256,15 @@ function parseStaticJsColorBranchLiteral(branchText) {
     for (let i = 1; i < t.length - 1; i++) {
       if (t[i] === "\\" && i + 1 < t.length - 1) {
         const nc = t[i + 1];
-        inner += nc === "\n" ? "\n" : nc === "n" ? " " : nc === "r" ? "" : nc === "t" ? "\t" : nc;
+        if (nc === "\r" && i + 2 < t.length - 1 && t[i + 2] === "\n") {
+          i += 2;
+          continue;
+        }
+        if (nc === "\n" || nc === "\r") {
+          i++;
+          continue;
+        }
+        inner += nc === "n" ? " " : nc === "r" ? "" : nc === "t" ? "\t" : nc;
         i++;
         continue;
       }
@@ -9268,7 +9276,7 @@ function parseStaticJsColorBranchLiteral(branchText) {
   if (t.startsWith("`") && t.endsWith("`")) {
     let hasInterp = false;
     for (let i = 1; i < t.length - 1; i++) {
-      if (t[i] === "\\" && i + 1 < t.length - 1) { i++; continue; }
+      if (t[i] === "\\" && i + 1 < t.length - 1) { i += quotedEscLen(t, i, t.length - 1) - 1; continue; }
       if (t[i] === "$" && t[i + 1] === "{") { hasInterp = true; break; }
     }
     if (!hasInterp) return t.slice(1, -1);
@@ -9277,39 +9285,65 @@ function parseStaticJsColorBranchLiteral(branchText) {
 }
 
 function extractJsValueBranches(expr, allowJsx = false) {
-  const unwrap = (rawStr) => {
-    let cur = stripCommentsPreservingLines(String(rawStr || ""), { allowJsx }).trim();
-    while (cur.startsWith("(")) {
-      const endP = findBalancedDelimEndSimple(cur, 0, "(", ")", allowJsx);
-      if (endP === cur.length - 1) {
-        cur = cur.slice(1, -1).trim();
-        continue;
+  const clean = stripCommentsPreservingLines(String(expr || ""), { allowJsx });
+  const unwrapSpan = (start, end) => {
+    let l = start;
+    let r = end;
+    while (l < r) {
+      while (l < r && /\s/.test(clean[l])) l++;
+      while (r > l && /\s/.test(clean[r - 1])) r--;
+      if (l < r && clean[l] === "(" && clean[r - 1] === ")") {
+        const endP = findBalancedDelimEndSimple(clean, l, "(", ")", allowJsx);
+        if (endP === r - 1) {
+          l++;
+          r--;
+          continue;
+        }
       }
       break;
     }
-    return cur;
+    return [l, r];
   };
-  const collect = (rawStr, out) => {
-    const cur = unwrap(rawStr);
-    if (!cur) return;
+  const MAX_DEPTH = 64;
+  const MAX_BRANCHES = 4096;
+  const MAX_ITERS = 16384;
+  const out = [];
+  const work = [{ s: 0, e: clean.length, depth: 0 }];
+  let iters = 0;
+  while (work.length > 0 && out.length < MAX_BRANCHES && iters < MAX_ITERS) {
+    iters++;
+    const item = work.pop();
+    const [l, r] = unwrapSpan(item.s, item.e);
+    if (l >= r) continue;
+    if (item.depth >= MAX_DEPTH) {
+      out.push(clean.slice(l, r));
+      continue;
+    }
     let p = 0;
     let b = 0;
     let c = 0;
     let q = null;
     let lastSig = "";
     let ternDepth = 0;
-    let firstQ = -1;
-    let matchColon = -1;
-    let lastOr = -1;
+    let curQ = -1;
+    let tailStart = l;
+    const chainArms = [];
+    const orSplits = [];
     let lastAnd = -1;
-    let i = 0;
-    while (i < cur.length) {
-      const ch = cur[i];
+    let i = l;
+    while (i < r) {
+      const ch = clean[i];
       if (q) {
-        if (ch === "\\" && i + 1 < cur.length) { i += 2; continue; }
-        if (q === "`" && ch === "$" && cur[i + 1] === "{") {
-          const be = findBalancedDelimEndSimple(cur, i + 1, "{", "}", allowJsx);
-          if (be !== -1) { i = be + 1; continue; }
+        if (ch === "\\" && i + 1 < r) {
+          i += quotedEscLen(clean, i, r);
+          continue;
+        }
+        if (q === "`" && ch === "$" && i + 1 < r && clean[i + 1] === "{") {
+          const be = findBalancedDelimEndSimple(clean, i + 1, "{", "}", allowJsx);
+          if (be !== -1 && be < r) {
+            i = be + 1;
+            continue;
+          }
         }
         if (ch === q || (q !== "`" && ch === "\n")) {
           q = null;
@@ -9318,60 +9352,98 @@ function extractJsValueBranches(expr, allowJsx = false) {
         i++;
         continue;
       }
-      const reEnd = skipJsRegexInExpr(cur, i, lastSig, 0, true, allowJsx);
-      if (reEnd !== -1) {
+      const reEnd = skipJsRegexInExpr(clean, i, lastSig, l, true, allowJsx);
+      if (reEnd !== -1 && reEnd <= r) {
         lastSig = "/";
         i = reEnd;
         continue;
       }
       if (allowJsx) {
-        const jsxEnd = skipJsxElementIfAllowed(cur, i, cur.length, lastSig, 0);
+        const jsxEnd = skipJsxElementIfAllowed(clean, i, r, lastSig, l);
         if (jsxEnd !== -1) {
           lastSig = ">";
           i = jsxEnd;
           continue;
         }
       }
-      if (ch === '"' || ch === "'" || ch === "`") { q = ch; i++; continue; }
-      if (ch === "(") { p++; lastSig = "("; i++; continue; }
-      if (ch === ")") { p = Math.max(0, p - 1); lastSig = ")"; i++; continue; }
-      if (ch === "[") { b++; lastSig = "["; i++; continue; }
-      if (ch === "]") { b = Math.max(0, b - 1); lastSig = "]"; i++; continue; }
-      if (ch === "{") { c++; lastSig = "{"; i++; continue; }
-      if (ch === "}") { c = Math.max(0, c - 1); lastSig = "}"; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        q = ch;
+        i++;
+        continue;
+      }
+      if (ch === "(") {
+        p++;
+        lastSig = "(";
+        i++;
+        continue;
+      }
+      if (ch === ")") {
+        p = Math.max(0, p - 1);
+        lastSig = ")";
+        i++;
+        continue;
+      }
+      if (ch === "[") {
+        b++;
+        lastSig = "[";
+        i++;
+        continue;
+      }
+      if (ch === "]") {
+        b = Math.max(0, b - 1);
+        lastSig = "]";
+        i++;
+        continue;
+      }
+      if (ch === "{") {
+        c++;
+        lastSig = "{";
+        i++;
+        continue;
+      }
+      if (ch === "}") {
+        c = Math.max(0, c - 1);
+        lastSig = "}";
+        i++;
+        continue;
+      }
       if (p === 0 && b === 0 && c === 0) {
-        if (ch === "?" && cur[i + 1] === "?" && cur[i + 2] !== "=") {
-          if (ternDepth === 0) lastOr = i;
+        if (ch === "?" && clean[i + 1] === "?" && clean[i + 2] !== "=") {
+          if (ternDepth === 0) orSplits.push(i);
           lastSig = "?";
           i += 2;
           continue;
         }
-        if (ch === "?" && cur[i + 1] === ".") {
+        if (ch === "?" && clean[i + 1] === ".") {
           i += 2;
           continue;
         }
         if (ch === "?") {
-          if (firstQ === -1) firstQ = i;
+          if (ternDepth === 0) curQ = i;
           ternDepth++;
           lastSig = "?";
           i++;
           continue;
         }
         if (ch === ":" && ternDepth > 0) {
-          if (ternDepth === 1 && matchColon === -1) matchColon = i;
           ternDepth--;
+          if (ternDepth === 0 && curQ !== -1) {
+            chainArms.push([curQ + 1, i]);
+            tailStart = i + 1;
+            curQ = -1;
+          }
           lastSig = ":";
           i++;
           continue;
         }
         if (ternDepth === 0) {
-          if (ch === "|" && cur[i + 1] === "|" && cur[i + 2] !== "=") {
-            lastOr = i;
+          if (ch === "|" && clean[i + 1] === "|" && clean[i + 2] !== "=") {
+            orSplits.push(i);
             lastSig = "|";
             i += 2;
             continue;
           }
-          if (ch === "&" && cur[i + 1] === "&" && cur[i + 2] !== "=") {
+          if (ch === "&" && clean[i + 1] === "&" && clean[i + 2] !== "=") {
             lastAnd = i;
             lastSig = "&";
             i += 2;
@@ -9382,24 +9454,37 @@ function extractJsValueBranches(expr, allowJsx = false) {
       if (!/\s/.test(ch)) lastSig = ch;
       i++;
     }
-    if (firstQ !== -1 && matchColon !== -1) {
-      collect(cur.slice(firstQ + 1, matchColon), out);
-      collect(cur.slice(matchColon + 1), out);
-      return;
+    const nextDepth = item.depth + 1;
+    if (chainArms.length > 0) {
+      const budget = Math.max(0, MAX_BRANCHES - out.length);
+      const keepArms = chainArms.length + 1 > budget ? chainArms.slice(0, Math.max(0, budget - 1)) : chainArms;
+      if (tailStart < r && budget > 0) work.push({ s: tailStart, e: r, depth: nextDepth });
+      for (let idx = keepArms.length - 1; idx >= 0; idx--) {
+        work.push({ s: keepArms[idx][0], e: keepArms[idx][1], depth: nextDepth });
+      }
+      continue;
     }
-    if (lastOr !== -1) {
-      collect(cur.slice(0, lastOr), out);
-      collect(cur.slice(lastOr + 2), out);
-      return;
+    if (orSplits.length > 0) {
+      const budget = Math.max(0, MAX_BRANCHES - out.length);
+      const segs = [];
+      let segS = l;
+      for (const opIdx of orSplits) {
+        segs.push([segS, opIdx]);
+        segS = opIdx + 2;
+      }
+      segs.push([segS, r]);
+      const keepSegs = segs.length > budget ? [...segs.slice(0, Math.max(0, budget - 1)), segs[segs.length - 1]] : segs;
+      for (let idx = keepSegs.length - 1; idx >= 0; idx--) {
+        work.push({ s: keepSegs[idx][0], e: keepSegs[idx][1], depth: nextDepth });
+      }
+      continue;
     }
     if (lastAnd !== -1) {
-      collect(cur.slice(lastAnd + 2), out);
-      return;
+      work.push({ s: lastAnd + 2, e: r, depth: nextDepth });
+      continue;
     }
-    out.push(cur);
-  };
-  const out = [];
-  collect(expr, out);
+    out.push(clean.slice(l, r));
+  }
   return out;
 }
 
@@ -14943,7 +15028,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
       let tp = 0, tb = 0, tbr = 0, tq = null;
       while (p < nonStyleClean.length) {
         const tc = nonStyleClean[p];
-        if (tq) { if (tc === "\\" && p + 1 < nonStyleClean.length) { p += 2; continue; } if (tc === tq || (tq !== "`" && tc === "\n")) tq = null; p++; continue; }
+        if (tq) { if (tc === "\\" && p + 1 < nonStyleClean.length) { p += quotedEscLen(nonStyleClean, p, nonStyleClean.length); continue; } if (tc === tq || (tq !== "`" && tc === "\n")) tq = null; p++; continue; }
         if (tc === '"' || tc === "'" || tc === "`") tq = tc;
         else if (tc === "(") tp++;
         else if (tc === ")") tp = Math.max(0, tp - 1);
@@ -14970,7 +15055,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
         const limit = Math.min(nonStyleClean.length, openP + 800);
         while (openP < limit) {
           const tc = nonStyleClean[openP];
-          if (q) { if (tc === "\\" && openP + 1 < limit) { openP += 2; continue; } if (tc === q || (q !== "`" && tc === "\n")) q = null; openP++; continue; }
+          if (q) { if (tc === "\\" && openP + 1 < limit) { openP += quotedEscLen(nonStyleClean, openP, limit); continue; } if (tc === q || (q !== "`" && tc === "\n")) q = null; openP++; continue; }
           if (tc === '"' || tc === "'" || tc === "`") q = tc;
           else if (tc === "<") ang++;
           else if (tc === ">" && nonStyleClean[openP - 1] !== "=") { ang--; if (ang === 0) { openP++; break; } }
@@ -15028,7 +15113,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
       let tp = 0, tb = 0, tbr = 0, tq = null;
       while (p < nonStyleClean.length) {
         const tc = nonStyleClean[p];
-        if (tq) { if (tc === "\\" && p + 1 < nonStyleClean.length) { p += 2; continue; } if (tc === tq || (tq !== "`" && tc === "\n")) tq = null; p++; continue; }
+        if (tq) { if (tc === "\\" && p + 1 < nonStyleClean.length) { p += quotedEscLen(nonStyleClean, p, nonStyleClean.length); continue; } if (tc === tq || (tq !== "`" && tc === "\n")) tq = null; p++; continue; }
         if (tc === '"' || tc === "'" || tc === "`") tq = tc;
         else if (tc === "(") tp++;
         else if (tc === ")") tp = Math.max(0, tp - 1);
@@ -15276,7 +15361,7 @@ function extractJsStyleObjKeyEntries(src, start, end, { allowJsx = false, isExpr
         const ks = cur + 1;
         cur++;
         while (cur < bEnd) {
-          if (src[cur] === "\\" && cur + 1 < bEnd) { cur += 2; continue; }
+          if (src[cur] === "\\" && cur + 1 < bEnd) { cur += quotedEscLen(src, cur, bEnd); continue; }
           if (src[cur] === q || src[cur] === "\n") break;
           cur++;
         }
@@ -19030,7 +19115,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
       for (let k = 0; k < e.length; k++) {
         const c = e[k];
         if (q) {
-          if (c === "\\" && k + 1 < e.length) { k++; continue; }
+          if (c === "\\" && k + 1 < e.length) { k += quotedEscLen(e, k, e.length) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < e.length && e[k + 1] === "{") {
             const se = findBal(e, k + 1, "{", "}");
             if (se === -1) break;
@@ -19073,7 +19158,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
     for (let k = 0; k < expr.length; k++) {
       const c = expr[k];
       if (q) {
-        if (c === "\\" && k + 1 < expr.length) { k++; continue; }
+        if (c === "\\" && k + 1 < expr.length) { k += quotedEscLen(expr, k, expr.length) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < expr.length && expr[k + 1] === "{") {
           const se = findBal(expr, k + 1, "{", "}");
           if (se === -1) break;
@@ -19120,7 +19205,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
     for (let k = 0; k < expr.length; k++) {
       const c = expr[k];
       if (q) {
-        if (c === "\\" && k + 1 < expr.length) { k++; continue; }
+        if (c === "\\" && k + 1 < expr.length) { k += quotedEscLen(expr, k, expr.length) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < expr.length && expr[k + 1] === "{") {
           const se = findBal(expr, k + 1, "{", "}");
           if (se === -1) break;
@@ -19173,7 +19258,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
     for (let k = 0; k < expr.length; k++) {
       const c = expr[k];
       if (q) {
-        if (c === "\\" && k + 1 < expr.length) { k++; continue; }
+        if (c === "\\" && k + 1 < expr.length) { k += quotedEscLen(expr, k, expr.length) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < expr.length && expr[k + 1] === "{") {
           const se = findBal(expr, k + 1, "{", "}");
           if (se === -1) break;
@@ -19331,7 +19416,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
               while (p < limit) {
                 const tc = srcStr[p];
                 if (tq) {
-                  if (tc === "\\" && p + 1 < limit) { p += 2; continue; }
+                  if (tc === "\\" && p + 1 < limit) { p += quotedEscLen(srcStr, p, limit); continue; }
                   if (tc === tq || (tq !== "`" && tc === "\n")) tq = null;
                   p++;
                   continue;
@@ -19381,7 +19466,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
         while (p < limit) {
           const cc = srcStr[p];
           if (cq) {
-            if (cc === "\\" && p + 1 < limit) { p += 2; continue; }
+            if (cc === "\\" && p + 1 < limit) { p += quotedEscLen(srcStr, p, limit); continue; }
             if (cc === cq || (cq !== "`" && cc === "\n")) cq = null;
             p++;
             continue;
@@ -19416,7 +19501,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
     for (let k = bStart; k < bEnd; k++) {
       const c = srcStr[k];
       if (q) {
-        if (c === "\\" && k + 1 < bEnd) { k++; continue; }
+        if (c === "\\" && k + 1 < bEnd) { k += quotedEscLen(srcStr, k, bEnd) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < bEnd && srcStr[k + 1] === "{") {
           const se = findBal(srcStr, k + 1, "{", "}");
           if (se === -1 || se >= bEnd) break;
@@ -19468,7 +19553,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
           while (exprE < bEnd) {
             const ec = srcStr[exprE];
             if (rq) {
-              if (ec === "\\" && exprE + 1 < bEnd) { exprE += 2; continue; }
+              if (ec === "\\" && exprE + 1 < bEnd) { exprE += quotedEscLen(srcStr, exprE, bEnd); continue; }
               if (rq === "`" && ec === "$" && exprE + 1 < bEnd && srcStr[exprE + 1] === "{") {
                 const se = findBal(srcStr, exprE + 1, "{", "}");
                 if (se === -1 || se >= bEnd) break;
@@ -19528,7 +19613,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
           let ek = k + 1;
           let closed = false;
           while (ek < e0) {
-            if (srcStr[ek] === "\\" && ek + 1 < e0) { ek += 2; continue; }
+            if (srcStr[ek] === "\\" && ek + 1 < e0) { ek += quotedEscLen(srcStr, ek, e0); continue; }
             if (srcStr[ek] === q) { closed = true; break; }
             if (srcStr[ek] === "\n") break;
             ek++;
@@ -19550,7 +19635,7 @@ function createJsExprScanHelpers(allowJsxForFile) {
           let tEnd = -1;
           while (ti < e0) {
             const tc = srcStr[ti];
-            if (tc === "\\" && ti + 1 < e0) { ti += 2; continue; }
+            if (tc === "\\" && ti + 1 < e0) { ti += quotedEscLen(srcStr, ti, e0); continue; }
             if (tc === "$" && ti + 1 < e0 && srcStr[ti + 1] === "{") {
               const eEnd = findBal(srcStr, ti + 1, "{", "}");
               if (eEnd === -1 || eEnd >= e0) break;
@@ -20776,7 +20861,7 @@ function createStyleValueExtractors(styleScan) {
       for (let k = openIdx + 1; k < limit; k++) {
         const c = str[k];
         if (q) {
-          if (c === "\\" && k + 1 < limit) { k++; continue; }
+          if (c === "\\" && k + 1 < limit) { k += quotedEscLen(str, k, limit) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < limit && str[k + 1] === "{") {
             const se = findBalLocal(str, k + 1, "{", "}", limit, nest + 1);
             if (se === -1) return -1;
@@ -20880,7 +20965,7 @@ function createStyleValueExtractors(styleScan) {
       for (let k = bs; k < be; k++) {
         const c = exprStr[k];
         if (q) {
-          if (c === "\\" && k + 1 < be) { k++; continue; }
+          if (c === "\\" && k + 1 < be) { k += quotedEscLen(exprStr, k, be) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < be && exprStr[k + 1] === "{") {
             const se = findBalLocal(exprStr, k + 1, "{", "}", be);
             if (se === -1) break;
@@ -20930,7 +21015,7 @@ function createStyleValueExtractors(styleScan) {
       for (let k = bs; k < be; k++) {
         const c = exprStr[k];
         if (q) {
-          if (c === "\\" && k + 1 < be) { k++; continue; }
+          if (c === "\\" && k + 1 < be) { k += quotedEscLen(exprStr, k, be) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < be && exprStr[k + 1] === "{") {
             const se = findBalLocal(exprStr, k + 1, "{", "}", be);
             if (se === -1) break;
@@ -20971,7 +21056,7 @@ function createStyleValueExtractors(styleScan) {
       for (let k = lo; k < hi; k++) {
         const c = exprStr[k];
         if (q) {
-          if (c === "\\" && k + 1 < hi) { k++; continue; }
+          if (c === "\\" && k + 1 < hi) { k += quotedEscLen(exprStr, k, hi) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < hi && exprStr[k + 1] === "{") {
             const se = findBalLocal(exprStr, k + 1, "{", "}", hi);
             if (se === -1) break;
@@ -21066,7 +21151,7 @@ function createStyleValueExtractors(styleScan) {
         for (let k = l; k < r; k++) {
           const c = exprStr[k];
           if (q) {
-            if (c === "\\" && k + 1 < r) { k++; continue; }
+            if (c === "\\" && k + 1 < r) { k += quotedEscLen(exprStr, k, r) - 1; continue; }
             if (q === "`" && c === "$" && k + 1 < r && exprStr[k + 1] === "{") {
               const se = findBalLocal(exprStr, k + 1, "{", "}", r);
               if (se === -1) break;
@@ -21142,7 +21227,7 @@ function createStyleValueExtractors(styleScan) {
         for (let k = l; k < r; k++) {
           const c = exprStr[k];
           if (q) {
-            if (c === "\\" && k + 1 < r) { k++; continue; }
+            if (c === "\\" && k + 1 < r) { k += quotedEscLen(exprStr, k, r) - 1; continue; }
             if (q === "`" && c === "$" && k + 1 < r && exprStr[k + 1] === "{") {
               const se = findBalLocal(exprStr, k + 1, "{", "}", r);
               if (se === -1) break;
@@ -21425,7 +21510,7 @@ function createJsStyleObjectParsers(styleScan) {
           while (k < cur.length) {
             const c = cur[k];
             if (pq) {
-              if (c === "\\" && k + 1 < cur.length) { k += 2; continue; }
+              if (c === "\\" && k + 1 < cur.length) { k += quotedEscLen(cur, k, cur.length); continue; }
               if (c === pq || (pq !== "`" && c === "\n")) pq = null;
               k++;
               continue;
@@ -21466,7 +21551,7 @@ function createJsStyleObjectParsers(styleScan) {
           for (let k = bodyRel + 1; k < bEnd; k++) {
             const c = cur[k];
             if (rq) {
-              if (c === "\\" && k + 1 < bEnd) { k++; continue; }
+              if (c === "\\" && k + 1 < bEnd) { k += quotedEscLen(cur, k, bEnd) - 1; continue; }
               if (rq === "`" && c === "$" && cur[k + 1] === "{") {
                 const se = findBal(cur, k + 1, "{", "}");
                 if (se !== -1 && se < bEnd) { k = se; rLast = "}"; continue; }
@@ -21501,7 +21586,7 @@ function createJsStyleObjectParsers(styleScan) {
                   while (re < bEnd) {
                     const ec = cur[re];
                     if (eq) {
-                      if (ec === "\\" && re + 1 < bEnd) { re += 2; continue; }
+                      if (ec === "\\" && re + 1 < bEnd) { re += quotedEscLen(cur, re, bEnd); continue; }
                       if (eq === "`" && ec === "$" && cur[re + 1] === "{") {
                         const se = findBal(cur, re + 1, "{", "}");
                         if (se !== -1 && se < bEnd) { re = se + 1; eLast = "}"; continue; }
@@ -21596,7 +21681,7 @@ function createJsStyleObjectParsers(styleScan) {
     for (let k = sl; k < sr; k++) {
       const c = styleScan.nonStyleClean[k];
       if (q) {
-        if (c === "\\" && k + 1 < sr) { k++; continue; }
+        if (c === "\\" && k + 1 < sr) { k += quotedEscLen(styleScan.nonStyleClean, k, sr) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < sr && styleScan.nonStyleClean[k + 1] === "{") {
           const se = findBal(styleScan.nonStyleClean, k + 1, "{", "}");
           if (se === -1 || se >= sr) break;
@@ -21714,7 +21799,7 @@ function createJsStyleObjectParsers(styleScan) {
           if (c === '"' || c === "'" || c === "`") {
             const q = c; cur++;
             while (cur < len) {
-              if (styleScan.nonStyleClean[cur] === "\\" && cur + 1 < len) { cur += 2; continue; }
+              if (styleScan.nonStyleClean[cur] === "\\" && cur + 1 < len) { cur += quotedEscLen(styleScan.nonStyleClean, cur, len); continue; }
               if (q === "`" && styleScan.nonStyleClean[cur] === "$" && cur + 1 < len && styleScan.nonStyleClean[cur + 1] === "{") {
                 const se = findBal(styleScan.nonStyleClean, cur + 1, "{", "}");
                 if (se !== -1) { cur = se + 1; continue; }
@@ -21774,7 +21859,7 @@ function createJsStyleObjectParsers(styleScan) {
         const kStart = cur + 1;
         cur++;
         while (cur < len) {
-          if (styleScan.nonStyleClean[cur] === "\\" && cur + 1 < len) { cur += 2; continue; }
+          if (styleScan.nonStyleClean[cur] === "\\" && cur + 1 < len) { cur += quotedEscLen(styleScan.nonStyleClean, cur, len); continue; }
           if (styleScan.nonStyleClean[cur] === q) break;
           cur++;
         }
@@ -21796,9 +21881,9 @@ function createJsStyleObjectParsers(styleScan) {
           }
           break;
         }
-        const staticStrM = /^(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\$]|\$(?!\{))*)`)$/.exec(innerKey);
+        const staticStrM = /^(?:"((?:\\\r?\n|\\.|[^"\\\r\n])*)"|'((?:\\\r?\n|\\.|[^'\\\r\n])*)'|`((?:\\\r?\n|\\.|[^`\\$]|\$(?!\{))*)`)$/.exec(innerKey);
         rawKey = staticStrM
-          ? (staticStrM[1] ?? staticStrM[2] ?? staticStrM[3] ?? "").replace(/\\(.)/g, "$1")
+          ? (staticStrM[1] ?? staticStrM[2] ?? staticStrM[3] ?? "").replace(/\\\r?\n|\\(.)/g, (_, ch) => ch ?? "")
           : styleScan.nonStyleClean.slice(cur, kEnd + 1);
         cur = kEnd + 1;
       } else {
@@ -21821,7 +21906,7 @@ function createJsStyleObjectParsers(styleScan) {
           if (c === '"' || c === "'" || c === "`") {
             let q = c; cur++;
             while (cur < len) {
-              if (styleScan.nonStyleClean[cur] === "\\" && cur + 1 < len) { cur += 2; continue; }
+              if (styleScan.nonStyleClean[cur] === "\\" && cur + 1 < len) { cur += quotedEscLen(styleScan.nonStyleClean, cur, len); continue; }
               if (styleScan.nonStyleClean[cur] === q || (q !== "`" && styleScan.nonStyleClean[cur] === "\n")) break;
               cur++;
             }
@@ -21846,7 +21931,7 @@ function createJsStyleObjectParsers(styleScan) {
       while (cur < len) {
         const c = styleScan.nonStyleClean[cur];
         if (q) {
-          if (c === "\\" && cur + 1 < len) { cur += 2; continue; }
+          if (c === "\\" && cur + 1 < len) { cur += quotedEscLen(styleScan.nonStyleClean, cur, len); continue; }
           if (q === "`" && c === "$" && cur + 1 < len && styleScan.nonStyleClean[cur + 1] === "{") {
             const se = findBal(styleScan.nonStyleClean, cur + 1, "{", "}");
             if (se === -1 || se >= len) break;
@@ -21938,7 +22023,7 @@ function createJsStyleObjectParsers(styleScan) {
       while (k < r - 1) {
         const c = styleScan.nonStyleClean[k];
         if (q) {
-          if (c === "\\" && k + 1 < r - 1) { k += 2; continue; }
+          if (c === "\\" && k + 1 < r - 1) { k += quotedEscLen(styleScan.nonStyleClean, k, r - 1); continue; }
           if (q === "`" && c === "$" && k + 1 < r - 1 && styleScan.nonStyleClean[k + 1] === "{") {
             const se = findBal(styleScan.nonStyleClean, k + 1, "{", "}");
             if (se !== -1 && se < r - 1) { lastSigArr = "}"; k = se + 1; continue; }
@@ -21989,7 +22074,7 @@ function createJsStyleObjectParsers(styleScan) {
       for (let k = l; k < r; k++) {
         const c = styleScan.nonStyleClean[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k++; continue; }
+          if (c === "\\" && k + 1 < r) { k += quotedEscLen(styleScan.nonStyleClean, k, r) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < r && styleScan.nonStyleClean[k + 1] === "{") {
             const se = findBal(styleScan.nonStyleClean, k + 1, "{", "}");
             if (se === -1 || se >= r) break;
@@ -22078,7 +22163,7 @@ function createJsStyleObjectParsers(styleScan) {
     while (k < r) {
       const c = styleScan.nonStyleClean[k];
       if (q) {
-        if (c === "\\" && k + 1 < r) { k += 2; continue; }
+        if (c === "\\" && k + 1 < r) { k += quotedEscLen(styleScan.nonStyleClean, k, r); continue; }
         if (q === "`" && c === "$" && k + 1 < r && styleScan.nonStyleClean[k + 1] === "{") {
           const se = findBal(styleScan.nonStyleClean, k + 1, "{", "}");
           if (se !== -1 && se < r) { lastSigObj = "}"; k = se + 1; continue; }
@@ -22297,7 +22382,7 @@ function createCssInJsObjectScanners(styleScan) {
       for (let k = l; k < r; k++) {
         const c = styleScan.nonStyleClean[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k++; continue; }
+          if (c === "\\" && k + 1 < r) { k += quotedEscLen(styleScan.nonStyleClean, k, r) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < r && styleScan.nonStyleClean[k + 1] === "{") {
             const se = findBal(styleScan.nonStyleClean, k + 1, "{", "}");
             if (se !== -1 && se < r) { lastSig = "}"; k = se; continue; }
@@ -23024,7 +23109,7 @@ function createCssInJsCallScanner(styleScan) {
     for (let k = lStart; k < lEnd; k++) {
       const c = str[k];
       if (q) {
-        if (c === "\\" && k + 1 < lEnd) { k++; continue; }
+        if (c === "\\" && k + 1 < lEnd) { k += quotedEscLen(str, k, lEnd) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < lEnd && str[k + 1] === "{") {
           const se = findBal(str, k + 1, "{", "}");
           if (se === -1 || se >= lEnd) break;
@@ -23065,7 +23150,7 @@ function createCssInJsCallScanner(styleScan) {
     for (let k = lStart; k < lEnd; k++) {
       const c = str[k];
       if (q) {
-        if (c === "\\" && k + 1 < lEnd) { k++; continue; }
+        if (c === "\\" && k + 1 < lEnd) { k += quotedEscLen(str, k, lEnd) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < lEnd && str[k + 1] === "{") {
           const se = findBal(str, k + 1, "{", "}");
           if (se === -1 || se >= lEnd) break;
@@ -23110,7 +23195,7 @@ function createCssInJsCallScanner(styleScan) {
     for (let k = lo; k < hi; k++) {
       const c = str[k];
       if (q) {
-        if (c === "\\" && k + 1 < hi) { k++; continue; }
+        if (c === "\\" && k + 1 < hi) { k += quotedEscLen(str, k, hi) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < hi && str[k + 1] === "{") {
           const se = findBal(str, k + 1, "{", "}");
           if (se === -1 || se >= hi) break;
@@ -23164,7 +23249,7 @@ function createCssInJsCallScanner(styleScan) {
     for (let k = sStart; k < sEnd; k++) {
       const c = str[k];
       if (q) {
-        if (c === "\\" && k + 1 < sEnd) { k++; continue; }
+        if (c === "\\" && k + 1 < sEnd) { k += quotedEscLen(str, k, sEnd) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < sEnd && str[k + 1] === "{") {
           const se = findBal(str, k + 1, "{", "}");
           if (se === -1 || se >= sEnd) break;
@@ -23243,7 +23328,7 @@ function createCssInJsCallScanner(styleScan) {
     for (let k = sStart; k < sEnd - 1; k++) {
       const c = str[k];
       if (q) {
-        if (c === "\\" && k + 1 < sEnd) { k++; continue; }
+        if (c === "\\" && k + 1 < sEnd) { k += quotedEscLen(str, k, sEnd) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < sEnd && str[k + 1] === "{") {
           const se = findBal(str, k + 1, "{", "}");
           if (se === -1 || se >= sEnd) break;
@@ -23347,7 +23432,7 @@ function createCssInJsCallScanner(styleScan) {
         let ek = l + 1;
         let closedAtR = false;
         while (ek < r) {
-          if (styleScan.nonStyleClean[ek] === "\\" && ek + 1 < r) { ek += 2; continue; }
+          if (styleScan.nonStyleClean[ek] === "\\" && ek + 1 < r) { ek += quotedEscLen(styleScan.nonStyleClean, ek, r); continue; }
           if (styleScan.nonStyleClean[ek] === styleScan.nonStyleClean[l]) { closedAtR = ek === r - 1; break; }
           if (styleScan.nonStyleClean[ek] === "\n") break;
           ek++;
@@ -23363,7 +23448,7 @@ function createCssInJsCallScanner(styleScan) {
         let tEnd = -1;
         while (ti < r) {
           const tc = styleScan.nonStyleClean[ti];
-          if (tc === "\\" && ti + 1 < r) { ti += 2; continue; }
+          if (tc === "\\" && ti + 1 < r) { ti += quotedEscLen(styleScan.nonStyleClean, ti, r); continue; }
           if (tc === "$" && ti + 1 < r && styleScan.nonStyleClean[ti + 1] === "{") {
             const eEnd = findBal(styleScan.nonStyleClean, ti + 1, "{", "}");
             if (eEnd === -1 || eEnd >= r) break;
@@ -23734,7 +23819,7 @@ function createStyledCallIndex(styleScan) {
       const ch = styleScan.nonStyleClean[k];
       if (q) {
         if (ch === "\\" && k + 1 < beforePos) {
-          k++;
+          k += quotedEscLen(styleScan.nonStyleClean, k, beforePos) - 1;
           continue;
         }
         if (q === "`" && ch === "$" && k + 1 < beforePos && styleScan.nonStyleClean[k + 1] === "{") {
@@ -23869,7 +23954,7 @@ function scanStyledCallsFloor(styleScan) {
     let tEnd = -1;
     while (ti < styleScan.nonStyleClean.length) {
       const c = styleScan.nonStyleClean[ti];
-      if (c === "\\" && ti + 1 < styleScan.nonStyleClean.length) { ti += 2; continue; }
+      if (c === "\\" && ti + 1 < styleScan.nonStyleClean.length) { ti += quotedEscLen(styleScan.nonStyleClean, ti, styleScan.nonStyleClean.length); continue; }
       if (c === "$" && styleScan.nonStyleClean[ti + 1] === "{") {
         const eEnd = findBal(styleScan.nonStyleClean, ti + 1, "{", "}");
         if (eEnd === -1) break;
@@ -23947,35 +24032,15 @@ function scanStyledCallsFloor(styleScan) {
   // B. Native HTML/Vue/Svelte inline `style="..."` and `css="..."` attributes
 }
 
-// Floor phase 5b: shared inputs of the attribute drivers below (external CSS blocks, the attribute comment stripper,
-// and which style/css/sx words the file contains, read before any Vue :style rewrite).
-function createInlineStyleAttrContext(styleScan) {
-  const { filePath, findBal, options } = styleScan;
-  const externalBlocks = Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
-  const noopSafeFocus = () => false;
-  const stripInlineAttrCssCommentsPreservingLines = (attrVal, allowBraces) => {
-    const sAttr = String(attrVal || "");
-    const charsAttr = sAttr.split("");
-    let aq = null;
-    for (let ai = 0; ai < sAttr.length; ai++) {
-      const ac = sAttr[ai];
-      if (aq) {
-        if (ac === "\\" && ai + 1 < sAttr.length) {
-          ai++;
-          continue;
-        }
-        if (allowBraces && ac === "{") {
-          const eb = findBal(sAttr, ai, "{", "}");
-          if (eb !== -1) {
-            ai = eb;
-            continue;
-          }
-        }
-        if (ac === aq || ac === "\n") aq = null;
-        continue;
-      }
+function stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal) {
+  const sAttr = String(attrVal || "");
+  const charsAttr = sAttr.split("");
+  let aq = null;
+  for (let ai = 0; ai < sAttr.length; ai++) {
+    const ac = sAttr[ai];
+    if (aq) {
       if (ac === "\\" && ai + 1 < sAttr.length) {
-        ai++;
+        ai += quotedEscLen(sAttr, ai, sAttr.length) - 1;
         continue;
       }
       if (allowBraces && ac === "{") {
@@ -23985,19 +24050,42 @@ function createInlineStyleAttrContext(styleScan) {
           continue;
         }
       }
-      if (ac === '"' || ac === "'") {
-        aq = ac;
+      if (ac === aq || ac === "\n") aq = null;
+      continue;
+    }
+    if (ac === "\\" && ai + 1 < sAttr.length) {
+      ai += quotedEscLen(sAttr, ai, sAttr.length) - 1;
+      continue;
+    }
+    if (allowBraces && ac === "{") {
+      const eb = findBal(sAttr, ai, "{", "}");
+      if (eb !== -1) {
+        ai = eb;
         continue;
       }
-      if (ac === "/" && sAttr[ai + 1] === "*") {
-        const ce = sAttr.indexOf("*/", ai + 2);
-        const stopC = ce === -1 ? sAttr.length : ce + 2;
-        maskRangePreservingLines(charsAttr, ai, stopC);
-        ai = stopC - 1;
-      }
     }
-    return charsAttr.join("");
-  };
+    if (ac === '"' || ac === "'") {
+      aq = ac;
+      continue;
+    }
+    if (ac === "/" && sAttr[ai + 1] === "*") {
+      const ce = sAttr.indexOf("*/", ai + 2);
+      const stopC = ce === -1 ? sAttr.length : ce + 2;
+      maskRangePreservingLines(charsAttr, ai, stopC);
+      ai = stopC - 1;
+    }
+  }
+  return charsAttr.join("");
+}
+
+// Floor phase 5b: shared inputs of the attribute drivers below (external CSS blocks, the attribute comment stripper,
+// and which style/css/sx words the file contains, read before any Vue :style rewrite).
+function createInlineStyleAttrContext(styleScan) {
+  const { filePath, findBal, options } = styleScan;
+  const externalBlocks = Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
+  const noopSafeFocus = () => false;
+  const stripInlineAttrComments = (attrVal, allowBraces) =>
+    stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal);
   const isHtmlCaseInsensitiveStyle = /\.(?:html?|htm|vue)$/i.test(String(filePath || ""));
   const hasStyleWord = styleScan.nonStyleClean.includes("style") || (isHtmlCaseInsensitiveStyle && styleScan.nonStyleClean.includes("STYLE"));
   const hasCssWord = styleScan.nonStyleClean.includes("css");
@@ -24005,7 +24093,7 @@ function createInlineStyleAttrContext(styleScan) {
   const inlineStyleAttrRe = isHtmlCaseInsensitiveStyle
     ? /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi
     : /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  return { noopSafeFocus, stripInlineAttrCssCommentsPreservingLines, hasStyleWord, hasCssWord, hasSxWord, inlineStyleAttrRe };
+  return { noopSafeFocus, stripInlineAttrCssCommentsPreservingLines: stripInlineAttrComments, hasStyleWord, hasCssWord, hasSxWord, inlineStyleAttrRe };
 }
 
 // Floor phase 5b driver: HTML/JSX string style attributes (style="...") and css="..." attributes.
@@ -24029,7 +24117,7 @@ function scanInlineStyleAttrsFloor(styleScan) {
       for (let i = 0; i <= val.length; i++) {
         const ch = i < val.length ? val[i] : ";";
         if (i < val.length && q) {
-          if (ch === "\\" && i + 1 < val.length) { i++; continue; }
+          if (ch === "\\" && i + 1 < val.length) { i += quotedEscLen(val, i, val.length) - 1; continue; }
           if (bD > 0 && q === "`" && ch === "$" && i + 1 < val.length && val[i + 1] === "{") {
             const se = findBal(val, i + 1, "{", "}");
             if (se !== -1) { i = se; lastSigS = "}"; continue; }
@@ -25205,9 +25293,10 @@ function scanReflexChecks(ctx) {
     if (rtlEnabled) {
       for (const am of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
         if (!ciIsRealOpenTagAttrPos(markupCtx, am.index)) continue;
-        const val = am[1] !== undefined ? am[1] : am[2];
+        const rawVal = am[1] !== undefined ? am[1] : am[2];
         const qChar = am[1] !== undefined ? '"' : "'";
         const valStart = am.index + am[0].indexOf(qChar) + 1;
+        const val = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs), findBal);
         scanPhysicalStylePropsForRtl(val, valStart, true, nonStyleClean, filePath, findings, seenPhysOffsets);
       }
       for (const sm of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx)\s*=\s*\{/g)) {
@@ -26553,9 +26642,146 @@ export function runHookStdin(rawStdin, options = {}) {
 }
 
 // F5: generated hook commands pin the installed version; `trackLatest` keeps the unpinned `npx -y @cyberskill/dsaf` form.
-const DSAF_NPX_HOOK_RE = /@cyberskill\/dsaf(?:@[^\s"'`]+)?["'`]?\s+hook\b/;
-const isDsafHookCmd = (command) =>
-  typeof command === "string" && (command.includes("dsaf-hook.mjs") || DSAF_NPX_HOOK_RE.test(command));
+const DSAF_NPX_HOOK_RE =
+  /(?:^|[\s"'`;&|(\\\r\n])@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?(?:"{1,2}|''|['`])?(?:\\\r?\n|\s)+(?:--(?:\\\r?\n|\s)+)?hook\b/;
+const DSAF_PKG_WORD_RE = /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/;
+const DSAF_HOOK_SCRIPT_WORD_RE = /(?:^|[\\/])dsaf-hook\.mjs$/i;
+const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)$/i;
+const DSAF_SHELL_C_FLAG_RE = /^(?:-[a-zA-Z]*c|--command)$/i;
+
+function splitShellCommandsAndWords(cmd) {
+  const s = String(cmd || "");
+  const n = s.length;
+  const commands = [];
+  let cur = [];
+  let i = 0;
+  while (i < n) {
+    while (i < n) {
+      const c = s[i];
+      if (c === " " || c === "\t") i++;
+      else if (c === "\\" && s[i + 1] === "\n") i += 2;
+      else if (c === "\\" && s[i + 1] === "\r" && s[i + 2] === "\n") i += 3;
+      else break;
+    }
+    if (i >= n) break;
+    const ch = s[i];
+    if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
+      if (cur.length > 0) {
+        commands.push(cur);
+        cur = [];
+      }
+      if ((ch === "&" || ch === "|") && s[i + 1] === ch) i += 2;
+      else i++;
+      continue;
+    }
+    const wStart = i;
+    let val = "";
+    let unquotedBackslash = false;
+    while (i < n) {
+      const wc = s[i];
+      if (wc === " " || wc === "\t" || wc === "\n" || wc === "\r" || wc === ";" || wc === "&" || wc === "|" || wc === "(" || wc === ")" || wc === "<" || wc === ">") {
+        break;
+      }
+      if (wc === "\\") {
+        if (s[i + 1] === "\n" || (s[i + 1] === "\r" && s[i + 2] === "\n")) break;
+        if (i + 1 < n) {
+          unquotedBackslash = true;
+          val += s[i + 1];
+          i += 2;
+          continue;
+        }
+        val += "\\";
+        i++;
+        continue;
+      }
+      if (wc === "'") {
+        i++;
+        while (i < n && s[i] !== "'") {
+          val += s[i];
+          i++;
+        }
+        if (i < n && s[i] === "'") i++;
+        continue;
+      }
+      if (wc === '"') {
+        i++;
+        while (i < n && s[i] !== '"') {
+          if (s[i] === "\\" && i + 1 < n) {
+            const nxt = s[i + 1];
+            if (nxt === "\n") {
+              i += 2;
+              continue;
+            }
+            if (nxt === "\r" && s[i + 2] === "\n") {
+              i += 3;
+              continue;
+            }
+            if (nxt === '"' || nxt === "\\" || nxt === "$" || nxt === "`") {
+              val += nxt;
+              i += 2;
+              continue;
+            }
+          }
+          val += s[i];
+          i++;
+        }
+        if (i < n && s[i] === '"') i++;
+        continue;
+      }
+      if (wc === "`") {
+        i++;
+        while (i < n && s[i] !== "`") {
+          if (s[i] === "\\" && i + 1 < n && (s[i + 1] === "`" || s[i + 1] === "\\")) {
+            val += s[i + 1];
+            i += 2;
+            continue;
+          }
+          val += s[i];
+          i++;
+        }
+        if (i < n && s[i] === "`") i++;
+        continue;
+      }
+      val += wc;
+      i++;
+    }
+    cur.push({ val, raw: s.slice(wStart, i), unquotedBackslash });
+  }
+  if (cur.length > 0) commands.push(cur);
+  return commands;
+}
+
+export function isDsafHookCmd(command, depth = 0) {
+  if (typeof command !== "string" || depth > 4) return false;
+  for (const words of splitShellCommandsAndWords(command)) {
+    for (let wi = 0; wi < words.length; wi++) {
+      const w = words[wi];
+      if (DSAF_HOOK_SCRIPT_WORD_RE.test(w.val) || DSAF_HOOK_SCRIPT_WORD_RE.test(w.raw)) return true;
+      if (!w.unquotedBackslash && DSAF_PKG_WORD_RE.test(w.val)) {
+        const next1 = words[wi + 1];
+        const next2 = words[wi + 2];
+        if (next1 && !next1.unquotedBackslash && next1.val === "hook") return true;
+        if (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook") {
+          return true;
+        }
+      }
+    }
+    let ci = 0;
+    if (words[ci]?.val === "env") ci++;
+    while (ci < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[ci].val)) ci++;
+    if (ci + 2 < words.length) {
+      const bin = words[ci].val;
+      const flag = words[ci + 1].val;
+      if (
+        (DSAF_SHELL_BIN_RE.test(bin) && DSAF_SHELL_C_FLAG_RE.test(flag)) ||
+        (/^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin) && /^\/c$/i.test(flag))
+      ) {
+        if (isDsafHookCmd(words[ci + 2].val, depth + 1)) return true;
+      }
+    }
+  }
+  return false;
+}
 export function agentHookCommand(agent = "claude", { trackLatest = false } = {}) {
   const spec = trackLatest ? "@cyberskill/dsaf" : `@cyberskill/dsaf@${CI_REPORT_VERSION}`;
   return `npx -y ${spec} hook stdin${agent === "cursor" ? " --format cursor" : ""}`;
@@ -26598,7 +26824,11 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     if (tSt.size > 2_000_000) {
       throw new Error(`Existing ${relTarget} exceeds 2 MB safety limit (${tSt.size} bytes).`);
     }
-    const rawCfg = readFileSync(targetFile, "utf8").trim();
+    const decodedCfg = decodeSourceBytes(readFileSync(targetFile));
+    if (decodedCfg === null) {
+      throw new Error(`Existing ${relTarget} is not valid JSON.`);
+    }
+    const rawCfg = decodedCfg.trim();
     if (rawCfg) {
       try {
         cfg = JSON.parse(rawCfg);
@@ -26785,6 +27015,8 @@ async function runSelfTest() {
     hasZeroAlphaColor,
     innermostOpenTagAt,
     installAgentHook,
+    isDsafHookCmd,
+    isDynamicColorFnMatchTokenized,
     isInvisibleTwFocusUtility,
     isStaticallyFalsySvelteExpr,
     isTw100vwCore,

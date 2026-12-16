@@ -10,7 +10,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isBoilerplateReason } from "./ci-report.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
 
@@ -32,7 +32,7 @@ function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   }
 }
 
-export function runSelfTest({
+export async function runSelfTest({
   GUARDRAILS_MODULE_URL,
   compileLlmsTxt,
   generateGuardrails,
@@ -7097,6 +7097,270 @@ export const Logo = () => (
       const llmsBody = readFileSync(llmsFullOut, "utf8");
       assert.match(llmsBody, /--brand: #abcdef/, "R8 #323-7: llms-full.txt must embed DESIGN.md");
       assert.ok(llmsBody.includes(`v${GENERATOR_VERSION}`), "R8 #323-7: expected GENERATOR_VERSION parity in llms-full.txt");
+    }
+
+    // Round 9 regressions & performance assertions (C9-01..C9-10, C9-14)
+    {
+      const r9Out = join(scratch, "r9-out");
+      mkdirSync(r9Out, { recursive: true });
+      generateGuardrails({ outDir: r9Out, stack: "tailwind", mode: "C" });
+      const r9Checker = join(r9Out, "check-design-discipline.mjs");
+      const r9CheckerSrc = readFileSync(r9Checker, "utf8");
+
+      const runR9File = (name, fname, body) => {
+        const sub = join(scratch, "r9-" + name);
+        mkdirSync(sub, { recursive: true });
+        const fp = join(sub, fname);
+        writeFileSync(fp, body);
+        const t0 = performance.now();
+        const res = spawnSync(process.execPath, [r9Checker, fp], { encoding: "utf8" });
+        return { ...res, dt: performance.now() - t0 };
+      };
+
+      // Extract pure helper slice from emitted checker for direct in-process unit + <= 5000ms perf checks
+      const preHelperEnd = r9CheckerSrc.indexOf("const escLog =");
+      const swHitsMarker = "let swHits = 0;\n";
+      const swHitsIdx = r9CheckerSrc.indexOf(swHitsMarker);
+      const midHelperStart = swHitsIdx === -1 ? -1 : swHitsIdx + swHitsMarker.length;
+      const midHelperEnd = r9CheckerSrc.indexOf("if (isStyle) {");
+      assert.ok(preHelperEnd !== -1 && midHelperStart !== -1 && midHelperEnd > midHelperStart, "R9: checker helper boundaries present");
+      const r9LibPath = join(scratch, "r9-checker-helpers.mjs");
+      const r9LibSrc =
+        r9CheckerSrc.slice(0, preHelperEnd) +
+        "\nconst weakWaivers = new Map();\nlet scanRel = \"\";\n" +
+        r9CheckerSrc.slice(midHelperStart, midHelperEnd) +
+        "\nexport { GUARDRAIL_DELIM_CACHE, findBalancedDelimEnd, extractJsStringChunks, extractJsValueBranches, isTokenizedColorFnExpr, hasUntokenizedColorFnExpr, findSvgBlockRanges, stripComments, maskCssNonColorHashes, extractTailwindClassAnalysis, countStyleColorsUnwaived, collectWaivedReflexLines };\n";
+      writeFileSync(r9LibPath, r9LibSrc);
+      const r9Lib = await import(pathToFileURL(r9LibPath).href);
+
+      // C9-01: findBalancedDelimEnd keys cache strictly without limit and enforces hit < limit
+      {
+        const pad = "x".repeat(260);
+        const s = `${pad}(({ ${"y".repeat(80)} }))`;
+        const p0 = s.indexOf("(");
+        const p1 = p0 + 1;
+        const bIdx = s.indexOf("{");
+        assert.equal(r9Lib.findBalancedDelimEnd(s, p0, "(", ")", true, bIdx + 5), -1, "C9-01: bounded endLimit before close returns -1");
+        assert.equal(r9Lib.findBalancedDelimEnd(s, p0, "(", ")", true), s.length - 1, "C9-01: unbounded call after bounded miss still returns full close");
+        assert.equal(r9Lib.findBalancedDelimEnd(s, p1, "(", ")", true, s.length - 1), s.length - 2, "C9-01: cached intermediate opener hit < limit succeeds");
+        assert.equal(r9Lib.findBalancedDelimEnd(s, p1, "(", ")", true, s.length - 2), -1, "C9-01: cached intermediate opener enforces hit < limit");
+        assert.equal(r9Lib.findBalancedDelimEnd(s, bIdx, "{", "}", true, s.length - 1), s.length - 3, "C9-01: bounded brace call >= 64 chars finds close");
+        assert.equal(r9Lib.findBalancedDelimEnd(s, bIdx, "{", "}", true, s.length - 3), -1, "C9-01: cached brace opener enforces hit < limit");
+        const cacheModes = r9Lib.GUARDRAIL_DELIM_CACHE.get(s);
+        assert.ok(cacheModes && cacheModes.has("()1") && cacheModes.has("{}1"), "C9-01: modeKey uses unbounded openCh+closeCh+allowJsx");
+        assert.equal(cacheModes.size, 2, "C9-01: cache must not create per-limit modeKeys");
+
+        const divCn16k = "<div a={cn(\n".repeat(16000);
+        const tIn0 = performance.now();
+        for (let k = 0; k < 200; k++) {
+          const pos = divCn16k.indexOf("{", k * 12);
+          assert.equal(r9Lib.findBalancedDelimEnd(divCn16k, pos, "{", "}", true, pos + 2048), -1);
+        }
+        const dtIn0 = performance.now() - tIn0;
+        assert.ok(dtIn0 <= 5000, `C9-01: in-process 16k <div a={cn(\\n took ${dtIn0.toFixed(1)}ms (> 5000ms)`);
+        assert.equal(r9Lib.GUARDRAIL_DELIM_CACHE.get(divCn16k).size, 1, "C9-01: 200 varying endLimits share 1 modeMap");
+
+        const r901a = runR9File("c901-divcn", "DivCn16k.tsx", divCn16k);
+        assert.equal(r901a.status, 0, `C9-01 divCn16k failed: ${r901a.stdout} ${r901a.stderr}`);
+        assert.ok(r901a.dt <= 15000, `C9-01 divCn16k took ${r901a.dt.toFixed(1)}ms (> 15000ms)`);
+        const r901b = runR9File("c901-tagbal", "TagBal16k.tsx", "interface F { <div>(a): string; }\n" + divCn16k + "/* c */\n</div>");
+        assert.equal(r901b.status, 0, `C9-01 tagBal16k failed: ${r901b.stdout} ${r901b.stderr}`);
+        assert.ok(r901b.dt <= 15000, `C9-01 tagBal16k took ${r901b.dt.toFixed(1)}ms (> 15000ms)`);
+        const r901CleanCtrl = runR9File("c901-ctrl", "Ctrl.tsx", 'export const C = () => <div a={cn("p-[13px]")} />;\n');
+        assert.equal(r901CleanCtrl.status, 1, "C9-01 control: cn(\"p-[13px]\") must still flag twArbitrary=1");
+        assert.match(r901CleanCtrl.stdout, /twArbitrary=1\b/);
+      }
+
+      // C9-02: extractJsStringChunks / scanTpl depth cap (6000 deep ${...})
+      {
+        const bt = String.fromCharCode(96);
+        const deep6k = `${bt}\${`.repeat(6000) + `${bt}p-1${bt}` + `}${bt}`.repeat(6000);
+        const t02 = performance.now();
+        const chunks = r9Lib.extractJsStringChunks(deep6k, false, null, false, { allowJsx: true });
+        const dt02 = performance.now() - t02;
+        assert.ok(Array.isArray(chunks) && dt02 <= 5000, `C9-02: in-process 6000-deep template took ${dt02.toFixed(1)}ms (> 5000ms)`);
+
+        const r902Clean = runR9File("c902-clean", "DeepTpl6k.tsx", `export const x = cn(${deep6k});\n`);
+        assert.equal(r902Clean.status, 0, `C9-02 clean 6k template failed: ${r902Clean.stderr}`);
+        assert.ok(!/RangeError/i.test(r902Clean.stderr || ""), `C9-02 RangeError: ${r902Clean.stderr}`);
+        assert.ok(r902Clean.dt <= 15000, `C9-02 child took ${r902Clean.dt.toFixed(1)}ms (> 15000ms)`);
+
+        const r902Ctrl = runR9File("c902-ctrl", "CtrlTpl.tsx", `export const y = cn(${bt}\${${bt}\${"bg-[#ff00aa]"}${bt}}${bt});\n`);
+        assert.equal(r902Ctrl.status, 1, "C9-02 control: nested template arbitrary class must still flag");
+        assert.match(r902Ctrl.stdout, /twArbitrary=1\b/);
+      }
+
+      // C9-03: iterative extractJsValueBranches (8000 chained ?: ternaries)
+      {
+        const tern8kClean = "a ? 'var(--a)' :\n".repeat(8000) + "'var(--b)'";
+        const t03 = performance.now();
+        const brRes = r9Lib.extractJsValueBranches(tern8kClean, true);
+        const dt03 = performance.now() - t03;
+        assert.equal(brRes.isConditional, true);
+        assert.equal(brRes.branches.length, 8001, "C9-03: 8000 chained ternaries must yield all 8001 branches");
+        assert.ok(dt03 <= 5000, `C9-03: in-process 8k ternaries took ${dt03.toFixed(1)}ms (> 5000ms)`);
+
+        const r903Clean = runR9File("c903-clean", "Tern8kClean.tsx", `export const C = styled.div\`color: \${${tern8kClean}}\`;\n`);
+        assert.equal(r903Clean.status, 0, `C9-03 clean 8k ternary failed: ${r903Clean.stdout} ${r903Clean.stderr}`);
+        assert.ok(r903Clean.dt <= 15000, `C9-03 clean child took ${r903Clean.dt.toFixed(1)}ms (> 15000ms)`);
+
+        const tern8kBad = "a ? 'var(--a)' :\n".repeat(8000) + "'#ff00aa'";
+        const r903Bad = runR9File("c903-bad", "Tern8kBad.tsx", `export const B = styled.div\`color: \${${tern8kBad}}\`;\n`);
+        assert.equal(r903Bad.status, 1, "C9-03 control: 8001st '#ff00aa' branch must still flag styleColors=1");
+        assert.match(r903Bad.stdout, /styleColors=1\b/);
+        assert.ok(r903Bad.dt <= 15000, `C9-03 bad child took ${r903Bad.dt.toFixed(1)}ms (> 15000ms)`);
+      }
+
+      // C9-04: mutual-recursion depth guard in isTokenizedColorFnExpr / hasUntokenizedColorFnExpr (3000 nested color-mix)
+      {
+        const mix3k = "color-mix(in oklch, var(--a), ".repeat(3000) + "var(--b)" + ")".repeat(3000);
+        const t04 = performance.now();
+        assert.equal(r9Lib.isTokenizedColorFnExpr(mix3k), true, "C9-04: 3000 nested tokenized color-mix must return true");
+        assert.equal(r9Lib.hasUntokenizedColorFnExpr(mix3k), false, "C9-04: 3000 nested tokenized color-mix must not be untokenized");
+        const dt04 = performance.now() - t04;
+        assert.ok(dt04 <= 5000, `C9-04: in-process 3000 nested color-mix took ${dt04.toFixed(1)}ms (> 5000ms)`);
+
+        const r904Css = runR9File("c904-css", "Mix3k.css", `.a { color: ${mix3k}; }\n`);
+        assert.equal(r904Css.status, 0, `C9-04 CSS 3k failed: ${r904Css.stderr}`);
+        assert.ok(r904Css.dt <= 15000, `C9-04 CSS child took ${r904Css.dt.toFixed(1)}ms (> 15000ms)`);
+
+        const r904Bad = runR9File("c904-bad", "MixBad.css", ".bad { color: color-mix(in oklch, var(--a), rgb(255, 0, 0)); }\n");
+        assert.equal(r904Bad.status, 1, "C9-04 control: untokenized inner rgb() must still flag");
+        assert.match(r904Bad.stdout, /styleColors=1\b/);
+      }
+
+      // C9-05: O(N) findSvgBlockRanges on 16k unclosed <svg> and <svg a
+      {
+        const svg16k = "<svg>\n".repeat(16000);
+        const svgA16k = "<svg a \n".repeat(16000);
+        const t05 = performance.now();
+        assert.deepEqual(r9Lib.findSvgBlockRanges(svg16k, false, ".tsx"), []);
+        assert.deepEqual(r9Lib.findSvgBlockRanges(svgA16k, false, ".tsx"), []);
+        const dt05 = performance.now() - t05;
+        assert.ok(dt05 <= 5000, `C9-05: in-process 16k unclosed <svg>/<svg a took ${dt05.toFixed(1)}ms (> 5000ms)`);
+
+        const r905a = runR9File("c905-svg", "Svg16k.tsx", svg16k);
+        assert.equal(r905a.status, 0);
+        assert.ok(r905a.dt <= 15000, `C9-05 svg16k child took ${r905a.dt.toFixed(1)}ms (> 15000ms)`);
+        const r905b = runR9File("c905-svga", "SvgA16k.tsx", svgA16k);
+        assert.equal(r905b.status, 0);
+        assert.ok(r905b.dt <= 15000, `C9-05 svgA16k child took ${r905b.dt.toFixed(1)}ms (> 15000ms)`);
+
+        const r905Ctrl = runR9File("c905-ctrl", "SvgNested.tsx", 'export const S = () => <svg><svg><path fill="#112233" /></svg>\n');
+        assert.equal(r905Ctrl.status, 0);
+        assert.match(r905Ctrl.stdout, /styleColors=0 \(max 0\).*svgColors=1/, "C9-05 control: closed inner <svg> inside unclosed outer <svg> counts as svgColors=1");
+      }
+
+      // C9-06: O(N) stripComments on 16k don't contractions in .tsx
+      {
+        const dont16k = "don't ".repeat(16000) + "\n";
+        const t06 = performance.now();
+        const stripped = r9Lib.stripComments(dont16k, false, true, true, true);
+        const dt06 = performance.now() - t06;
+        assert.equal(stripped, dont16k, "C9-06: 16k don't contractions must preserve text");
+        assert.ok(dt06 <= 5000, `C9-06: in-process 16k don't took ${dt06.toFixed(1)}ms (> 5000ms)`);
+
+        const r906 = runR9File("c906-dont", "Dont16k.tsx", dont16k);
+        assert.equal(r906.status, 0);
+        assert.ok(r906.dt <= 15000, `C9-06 child took ${r906.dt.toFixed(1)}ms (> 15000ms)`);
+        const r906Ctrl = runR9File("c906-ctrl", "DontCtrl.tsx", 'export const B = () => <div>don\'t <span style={{ color: "#ff00aa" }} /></div>;\n');
+        assert.equal(r906Ctrl.status, 1);
+        assert.match(r906Ctrl.stdout, /styleColors=1\b/);
+      }
+
+      // C9-07: O(N log N) countStyleColorsUnwaived over 32k hex+rgb pairs
+      {
+        const hexRgb32k = ".a { color: #112233; background: rgb(1, 2, 3); }\n".repeat(32000);
+        const t07 = performance.now();
+        const cnt07 = r9Lib.countStyleColorsUnwaived([{ text: hexRgb32k, baseLine: 1 }], new Map(), "a.css");
+        const dt07 = performance.now() - t07;
+        assert.equal(cnt07, 64000);
+        assert.ok(dt07 <= 5000, `C9-07: in-process 32k hex+rgb pairs took ${dt07.toFixed(1)}ms (> 5000ms)`);
+
+        const r907 = runR9File("c907-32k", "HexRgb32k.css", hexRgb32k);
+        assert.equal(r907.status, 1);
+        assert.match(r907.stdout, /styleColors=64000\b/);
+        assert.ok(r907.dt <= 15000, `C9-07 child took ${r907.dt.toFixed(1)}ms (> 15000ms)`);
+
+        const r907Ctrl = runR9File("c907-ctrl", "HexMix.css", ".a { color: color-mix(in oklch, #112233, var(--a)); border-color: rgb(1, 2, 3); }\n");
+        assert.equal(r907Ctrl.status, 1);
+        assert.match(r907Ctrl.stdout, /styleColors=2\b/, "C9-07 control: hex inside color-mix must not be double-counted");
+      }
+
+      // C9-08: O(N) maskCssNonColorHashes on 16k #id #{ $a } {} in .scss
+      {
+        const scss16k = "#id #{ $a } {}\n".repeat(16000);
+        const t08 = performance.now();
+        const m08 = r9Lib.maskCssNonColorHashes(scss16k, false, false);
+        const dt08 = performance.now() - t08;
+        assert.equal(m08.includes("#id"), false, "C9-08: #id selector hash must be masked");
+        assert.equal(m08.includes("{ $a }"), true, "C9-08: SCSS #{ $a } interpolation body must remain intact");
+        assert.equal(r9Lib.maskCssNonColorHashes("#id #{ #ff00aa } {}\n", false, false), "     { #ff00aa } {}\n", "C9-08: #id masked while #{ #ff00aa } body preserved");
+        assert.ok(dt08 <= 5000, `C9-08: in-process 16k .scss took ${dt08.toFixed(1)}ms (> 5000ms)`);
+
+        const r908 = runR9File("c908-scss", "Interp16k.scss", scss16k);
+        assert.equal(r908.status, 0);
+        assert.ok(r908.dt <= 15000, `C9-08 child took ${r908.dt.toFixed(1)}ms (> 15000ms)`);
+        const r908Ctrl = runR9File("c908-ctrl", "InterpCtrl.scss", "#id #{ $a } { color: #ff00aa; }\n");
+        assert.equal(r908Ctrl.status, 1);
+        assert.match(r908Ctrl.stdout, /styleColors=1\b/);
+      }
+
+      // C9-09: O(N log N) scanCvaClassExpr over 16k cva variants with JSX
+      {
+        const cva16k =
+          "export const X = cva(<div>1</div>, { variants: { k: {\n" +
+          Array.from({ length: 16000 }, (_, i) => `k${i}: ${i % 2 === 0 ? "<div>x</div>" : '"p-1"'}`).join(",\n") +
+          "\n} } });\n";
+        const t09 = performance.now();
+        const twRes = r9Lib.extractTailwindClassAnalysis(cva16k, [], false, ".tsx", []);
+        const dt09 = performance.now() - t09;
+        assert.ok(twRes.twChunks.length >= 8000 && dt09 <= 5000, `C9-09: in-process 16k cva+JSX took ${dt09.toFixed(1)}ms (> 5000ms)`);
+
+        const r909 = runR9File("c909-cva", "CvaJsx16k.tsx", cva16k);
+        assert.equal(r909.status, 0);
+        assert.ok(r909.dt <= 15000, `C9-09 child took ${r909.dt.toFixed(1)}ms (> 15000ms)`);
+
+        const r909Ctrl = runR9File("c909-ctrl", "CvaJsxBad.tsx", 'export const X = cva(<div>1</div>, { base: "p-[13px]", variants: { s: { a: <span>x</span>, b: "bg-[#ff00aa]" } } });\n');
+        assert.equal(r909Ctrl.status, 1);
+        assert.match(r909Ctrl.stdout, /twArbitrary=2\b/);
+      }
+
+      // C9-10: attribute-tokenized <style>/<script> lang= extraction (quoted + unquoted, ignoring quoted data-note)
+      {
+        const r910Scss = runR9File("c910-vue-scss", "StyleUnquotedScss.vue", "<style lang=scss>\n// #ff00aa !important\n.ok { color: var(--ink); }\n</style>\n<template><div /></template>\n");
+        assert.equal(r910Scss.status, 0, `C9-10 .vue <style lang=scss> must suppress SCSS line comment: ${r910Scss.stdout}`);
+
+        const r910Tsx = runR9File("c910-vue-tsx", "ScriptUnquotedTsx.vue", '<script setup lang=tsx>\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n</script>\n<template><div /></template>\n');
+        assert.equal(r910Tsx.status, 1, `C9-10 .vue <script lang=tsx> must detect inline JSX hex: ${r910Tsx.stdout}`);
+        assert.match(r910Tsx.stdout, /styleColors=1\b/);
+
+        const r910Trap = runR9File("c910-trap", "DataNoteTrap.vue", '<style data-note=\'lang="scss"\'>\n.ok { color: var(--ink); }\n// #ff00aa\n</style>\n<template><div /></template>\n');
+        assert.equal(r910Trap.status, 1, `C9-10 data-note='lang="scss"' must NOT suppress CSS line hex: ${r910Trap.stdout}`);
+        assert.match(r910Trap.stdout, /styleColors=1\b/);
+
+        const r910ScriptTrap = runR9File("c910-strap", "DataNoteScriptTrap.vue", '<script data-note=\'lang="tsx"\'>\n/* <div style={{ color: "#ff00aa" }} /> */\n</script>\n<template><div /></template>\n');
+        assert.equal(r910ScriptTrap.status, 0, "C9-10 data-note='lang=\"tsx\"' control must stay clean");
+      }
+
+      // C9-14: createJsxChildrenCursor fallback scan ignores comments/strings after TS interface call-sigs
+      {
+        const r914Line = runR9File("c914-line", "CallSigLineClose.tsx", 'interface Fn { <Link>(a): string; }\n/* <div style={{ color: "#ff00aa" }} /> bg-[#ff00aa] !important */\n// </Link>\n');
+        assert.equal(r914Line.status, 0, `C9-14 /* ... */ before // </Link> must suppress inJsxCmt cleanly: ${r914Line.stdout}`);
+
+        const r914Str = runR9File("c914-str", "CallSigStrClose.tsx", 'interface Fn { <Link>(a): string; }\n/* <div style={{ color: "#ff00aa" }} /> */\nconst s = "</Link>";\n');
+        assert.equal(r914Str.status, 0, `C9-14 /* ... */ before "</Link>" string must stay clean: ${r914Str.stdout}`);
+
+        const r914Blk = runR9File("c914-blk", "CallSigBlkClose.tsx", 'interface Fn { <Link>(a): string; }\n/* <div style={{ color: "#ff00aa" }} /> */\n/* </Link> */\n');
+        assert.equal(r914Blk.status, 0, `C9-14 /* ... */ before /* </Link> */ must stay clean: ${r914Blk.stdout}`);
+
+        const r914CtrlOk = runR9File("c914-ctrl-ok", "RealLinkOk.tsx", "export const C = () => (<Link>(a): bar, don't</Link>);\n/* <div style={{ color: \"#ff00aa\" }} /> */\n");
+        assert.equal(r914CtrlOk.status, 0, "C9-14 control: real <Link> with prose still closes cleanly");
+
+        const r914CtrlBad = runR9File("c914-ctrl-bad", "RealLinkBad.tsx", 'export const C = () => (<Link>(a): bar<span style={{ color: "#ff00aa" }} /></Link>);\n');
+        assert.equal(r914CtrlBad.status, 1, "C9-14 control: live violation inside real <Link> still flags");
+        assert.match(r914CtrlBad.stdout, /styleColors=1\b/);
+      }
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);
