@@ -8756,6 +8756,68 @@ export function runSelfTest({
         writeFileSync(join(c808WDir, ".dsaf/waivers.json"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
         assert.throws(() => loadWaivers(c808WDir), (err) => /binary or undecodable/i.test(err.message) && Boolean(err.waiverFile), "C8-08 control: binary waivers.json must fail cleanly with waiverFile");
       }
+
+      // C12-01: O(N) memoized regex body scan across skipJsRegexInExpr, scanCommentsPreservingLinesCore, extractRealStyleBlocks, and findBalancedDelimEndSimple
+      {
+        const c1201Plain4k = "a = /[ ".repeat(4000);
+        const c1201Plain16k = "a = /[ ".repeat(16000);
+        const c1201Style8k = `<style data-x={${"a = /[ ".repeat(8000)}}></style>\n`;
+        const c1201UnclosedStyle8k = `<style data-x={${"a = /[ ".repeat(8000)}`;
+
+        const tPlain4k0 = performance.now();
+        assert.equal(stripCommentsPreservingLines(c1201Plain4k, { filePath: "c1201.js" }), c1201Plain4k);
+        const tPlain4k = performance.now() - tPlain4k0;
+
+        const tPlain16k0 = performance.now();
+        assert.equal(stripCommentsPreservingLines(c1201Plain16k, { filePath: "c1201.js" }), c1201Plain16k);
+        const tPlain16k = performance.now() - tPlain16k0;
+        assert.ok(tPlain16k < 2500, `C12-01: 16k plain .js unclosed /[ must finish in <2500ms, got ${tPlain16k.toFixed(1)}ms`);
+        assert.ok(
+          tPlain16k < 8 * Math.max(tPlain4k, 10),
+          `C12-01 linear scaling (plain .js): 16k (${tPlain16k.toFixed(1)}ms) vs 4k (${tPlain4k.toFixed(1)}ms)`
+        );
+
+        const tStyle0 = performance.now();
+        assert.equal(stripCommentsPreservingLines(c1201Style8k, { filePath: "C1201.tsx" }), c1201Style8k);
+        const styleBlocks = extractRealStyleBlocks(c1201Style8k, null, { filePath: "C1201.tsx" });
+        assert.equal(styleBlocks.length, 1, "C12-01: extractRealStyleBlocks must still extract <style data-x={...}> with repeated /[");
+        assert.equal(
+          findBalancedDelimEndSimple(c1201UnclosedStyle8k, c1201UnclosedStyle8k.indexOf("{"), "{", "}", true),
+          -1,
+          "C12-01: unclosed <style data-x={a = /[...> must return -1 cleanly"
+        );
+        const tStyle = performance.now() - tStyle0;
+        assert.ok(tStyle < 2500, `C12-01: 8k <style data-x={a = /[}> scans must finish in <2500ms, got ${tStyle.toFixed(1)}ms`);
+
+        // Clean control: failed inClass scan across line must NOT poison valid /ok/ regexes at !inClass on the same line,
+        // and allowJsx cache partitions + exported isCtrlParenAt signature remain intact.
+        const c1201Ctrl = "a = /[ ; b = /ok/ ; c = /[ \n// strip-me\n";
+        const c1201Stripped = stripCommentsPreservingLines(c1201Ctrl, { filePath: "ctrl.js" });
+        assert.match(c1201Stripped, /^a = \/\[ ; b = \/ok\/ ; c = \/\[ /, "C12-01 control: line 1 regexes preserved");
+        assert.doesNotMatch(c1201Stripped, /strip-me/, "C12-01 control: trailing line comment stripped after unclosed /[");
+        const c1201Direct = `${"a = /[ ".repeat(200)}; b = /ok/; c = /[`;
+        assert.equal(skipJsRegexInExpr(c1201Direct, c1201Direct.indexOf("/["), "=", 0, true, true), -1);
+        assert.equal(
+          skipJsRegexInExpr(c1201Direct, c1201Direct.indexOf("/ok/"), "=", 0, true, true),
+          c1201Direct.indexOf("/ok/") + 4,
+          "C12-01 control: valid /ok/ after unclosed /[ must still parse cleanly"
+        );
+        assert.equal(skipJsRegexInExpr(c1201Direct, c1201Direct.lastIndexOf("/["), "=", 0, true, false), -1);
+        assert.equal(isCtrlParenAt("if (x) {}", 3, 0, true, true, false), true, "C12-01 control: isCtrlParenAt signature preserved");
+
+        const c1201HtmlCtx = '<script>; /<!-- ; b = /ok/ -->\n// strip-after-ctx\n</script>';
+        assert.doesNotMatch(
+          stripCommentsPreservingLines(c1201HtmlCtx, { filePath: "C1201.html" }),
+          /strip-after-ctx/,
+          "C12-01 control: HTML comment context rejection in scanCommentsPreservingLinesCore preserved"
+        );
+        const c1201JsHtmlCtx = '; /<!-- ; b = /ok/ -->\n// strip-after-ctx\n';
+        assert.doesNotMatch(
+          stripCommentsPreservingLines(c1201JsHtmlCtx, { filePath: "C1201Ctx.js" }),
+          /strip-after-ctx/,
+          "C12-01 control: HTML comment context rejection in JS scanCommentsPreservingLinesCore preserved"
+        );
+      }
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

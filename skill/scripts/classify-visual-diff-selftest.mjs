@@ -3104,6 +3104,337 @@ export function runSelfTest({
         "appearance-only",
         "R11-13 control: real world</p> closing tag stays appearance-only"
       );
+
+      // R12-01: Multi-line <style ... /> and <script ... /> self-closing headers
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <style\n   lang="scss"\n />\n+<button className="a" />')
+        ).bucket,
+        "appearance-only",
+        "R12-01: .astro multi-line self-closing <style ... /> does not lock style mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <style\n   lang="scss"\n />\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-01: .astro multi-line self-closing <style ... /> preserves interaction detection"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <script\n   type="module"\n />\n+<button className="a" />')
+        ).bucket,
+        "appearance-only",
+        "R12-01: .astro multi-line self-closing <script ... /> does not lock script mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <script\n   type="module"\n />\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-01: .astro multi-line self-closing <script ... /> preserves interaction detection"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", ' <style\n   src="./a.css"\n   scoped\n />\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-01: .vue multi-line self-closing <style ... /> does not lock style mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.html", ' <script\n   src="./a.js"\n />\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-01: .html multi-line self-closing <script ... /> does not lock script mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <style\n   data-x="/>"\n >\n+  .btn { color: red; }\n </style>')
+        ).bucket,
+        "appearance-only",
+        "R12-01 control: quoted /> inside multi-line <style> header still enters CSS mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <style\n   data-x="/>"\n >\n+  <button disabled>fake</button>\n </style>')
+        ).bucket,
+        "logic-only",
+        "R12-01 control: quoted /> inside multi-line <style> header masks HTML-like tokens as CSS"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <style\n   lang="scss"\n+> .a { background: url(https://x.com/a); pointer-events: none; }\n </style>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-01 control: multi-line <style> closing with > preserves url(https://...) and detects pointer-events"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", ' <script\n   data-x="/>"\n >\n+  const s = "<button disabled>fake</button>";\n </script>')
+        ).bucket,
+        "logic-only",
+        "R12-01 control: quoted /> inside multi-line <script> header enters script mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " <style\n   jsx\n >\n+  <button disabled>Go</button>\n </style>")
+        ).bucket,
+        "interaction-affecting",
+        "R12-01 control: multi-line <style jsx> stays excluded from CSS mode"
+      );
+
+      // R12-02: jsxTagState.quote / expr handling in scanLineJsMaskAndStyledTemplates & evalNonCodeMask at iterStyleCallArgOpenParens
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s="a\n+css({\n+  pointerEvents: \'none\'\n+})"\n />')
+        ).bucket,
+        "logic-only",
+        "R12-02: multi-line css({...}) inside JSX quoted attr stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s="a\n+styled.div`pointer-events: none;`\n+"\n />')
+        ).bucket,
+        "logic-only",
+        "R12-02: styled.div template inside multi-line JSX quoted attr stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s="a\n+styled.div<Props>`\n+  pointer-events: none;\n+`"\n />')
+        ).bucket,
+        "logic-only",
+        "R12-02: generic styled.div<Props> template inside multi-line JSX quoted attr stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s="a\n+x" className="p-4"\n />')
+        ).bucket,
+        "appearance-only",
+        "R12-02: closing multi-line JSX attr quote followed by className='p-4' detects appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s="a\n+b">{css`pointer-events: none;`}</span>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-02: closing multi-line JSX attr quote followed by {css`pointer-events: none;`} detects interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s="a\n+b">{css`color: red`}</span>')
+        ).bucket,
+        "appearance-only",
+        "R12-02: closing multi-line JSX attr quote followed by {css`color: red`} detects appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <span data-s={`a\n+styled.div`pointer-events: none;`\n+`}\n />')
+        ).bucket,
+        "logic-only",
+        "R12-02: styled.div inside multi-line JSX template attr expression stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " <span data-s={\n+styled.div`pointer-events: none;`\n+}>\n </span>")
+        ).bucket,
+        "interaction-affecting",
+        "R12-02 control: real styled.div inside multi-line JSX expression attr triggers interaction-affecting"
+      );
+
+      // R12-03: O(N) getRegexLtContext pre-index + require />/ immediately after closing >
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+</div> + a / b")).bucket,
+        "appearance-only",
+        "R12-03: </div> + a / b in .tsx does not treat </div> as regex start"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+</div> <span/> + 1 / 2")).bucket,
+        "appearance-only",
+        "R12-03: </div> <span/> + 1 / 2 in .tsx stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+</div> <span disabled/> + 1 / 2")).bucket,
+        "interaction-affecting",
+        "R12-03: </div> <span disabled/> + 1 / 2 detects disabled attribute"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", " <div>\n+</div> + a / b")).bucket,
+        "appearance-only",
+        "R12-03: </div> opened on prior line followed by + a / b stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+<p>hi</p>/i")).bucket,
+        "appearance-only",
+        "R12-03: <p>hi</p>/i with matching open <p> on same line stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = a</p>/i.test(s);")).bucket,
+        "logic-only",
+        "R12-03 control: a</p>/i.test(s) in .tsx stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", "+const ok = a</p>/i.test(s);")).bucket,
+        "logic-only",
+        "R12-03 control: a</p>/i.test(s) in .ts stays logic-only"
+      );
+      for (const [label, payload, expectedBucket] of [
+        ["20k </p>", `+${"</p>".repeat(20_000)}`, "appearance-only"],
+        ["20k a</p>/i;", `+${"a</p>/i;".repeat(20_000)}`, "logic-only"],
+        ["20k <p></p>/i;", `+${"<p></p>/i;".repeat(20_000)}`, "appearance-only"],
+      ]) {
+        const t1203 = performance.now();
+        const r1203 = classifyVisualDiff(mkDiff("src/A.tsx", payload));
+        assert.equal(r1203.bucket, expectedBucket, `R12-03 (${label}) bucket`);
+        assert.ok(performance.now() - t1203 <= 2000, `R12-03 (${label}) must scale O(N) <= 2000ms`);
+      }
+
+      // R12-04: Suppress bare cssModeForLine / cssDeclLookahead inside markup exprs & non-style quotes while keeping style="..."
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/Page.astro", " <div title={`\n+  color: red;\n `}>")).bucket,
+        "logic-only",
+        "R12-04: .astro title={`\\ncolor: red;\\n`} stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/Page.astro", " <div title={\n+  pointer-events: none;\n }>")).bucket,
+        "logic-only",
+        "R12-04: .astro title={\\npointer-events: none;\\n} stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.svelte", " <div>{\n+  color: red;\n }</div>")).bucket,
+        "logic-only",
+        "R12-04: .svelte {\\ncolor: red;\\n} stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.svelte", " <div>{`\n+  pointer-events: none;\n `}</div>")).bucket,
+        "logic-only",
+        "R12-04: .svelte {`\\npointer-events: none;\\n`} stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", ' <div title="a\n+  color: red;\n ">')).bucket,
+        "logic-only",
+        "R12-04: .vue non-style quoted attr color: red; stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", " <div>{{\n+  pointer-events: none;\n }}</div>")).bucket,
+        "logic-only",
+        "R12-04: .vue mustache {{\\npointer-events: none;\\n}} stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", ' <div style="\n+  color: red;\n ">')).bucket,
+        "appearance-only",
+        "R12-04 control: .vue multi-line style='...' attr still detects appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.html", ' <div style="\n+  pointer-events: none;\n ">')).bucket,
+        "interaction-affecting",
+        "R12-04 control: .html multi-line style='...' attr still detects interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/Page.astro", ' {cond && (\n   <div style="\n+    pointer-events: none;\n   " />\n )}')).bucket,
+        "interaction-affecting",
+        "R12-04 control: .astro multi-line style='...' inside {cond && (...)} still detects interaction-affecting"
+      );
+
+      // R12-05: initialAttrQuote in stripLineComments + openTag/attrQuote/expr masking in scanMarkupStyleAndScriptTags
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <div title="a\n+  /*\n   " />\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-05: .tsx /* inside multi-line attr quote does not swallow following <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", ' <div title="a\n+  <style>\n   " />\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-05: .vue <style> inside multi-line attr quote does not toggle style mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.svelte", '+<div>{"<style>"}</div>\n+<button disabled>Go</button>')
+        ).bucket,
+        "interaction-affecting",
+        "R12-05: .svelte {\"<style>\"} does not toggle style mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.svelte", " <div>{`\n+  <style>\n `}</div>\n+<button disabled>Go</button>")
+        ).bucket,
+        "interaction-affecting",
+        "R12-05: .svelte multi-line {`<style>`} does not toggle style mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", " <div>{{\n+  `<style>`\n }}</div>\n+<button disabled>Go</button>")
+        ).bucket,
+        "interaction-affecting",
+        "R12-05: .vue multi-line {{`<style>`}} does not toggle style mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", ' <div title="a" />\n /*\n+<button disabled>hidden</button>\n */')
+        ).bucket,
+        "logic-only",
+        "R12-05 control: real /* ... */ outside .tsx attr quote still strips <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", " <style>\n+<button disabled>hidden</button>\n </style>")
+        ).bucket,
+        "logic-only",
+        "R12-05 control: real <style> still masks <button disabled> as CSS"
+      );
+
+      // R12-06: Multi-interface implements comma guard & SVG/CSS camelCase keyword exemptions in isTsTypeValue
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' class Widget implements Foo, Bar<{\n+  cursor: { default: "pointer" };\n }> {\n   ok = 1;\n }'
+          )
+        ).bucket,
+        "logic-only",
+        "R12-06: class Widget implements Foo, Bar<{...}> keeps pendingTsType across comma"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' class Widget implements Foo, Bar {\n   styles = stylex.create({\n     btn: {\n+      cursor: "pointer",\n     },\n   });\n }'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R12-06 control: stylex.create inside class Widget implements Foo, Bar still triggers"
+      );
+      for (const kw of ["visiblePainted", "visibleFill", "visibleStroke"]) {
+        assert.equal(
+          classifyVisualDiff(mkDiff("src/a.ts", `+  pointer-events: ${kw};`)).bucket,
+          "interaction-affecting",
+          `R12-06: pointer-events: ${kw}; is classified as interaction-affecting`
+        );
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", "+  shape-rendering: crispEdges;")).bucket,
+        "appearance-only",
+        "R12-06: shape-rendering: crispEdges; is classified as appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", "+  text-rendering: optimizeLegibility;")).bucket,
+        "appearance-only",
+        "R12-06: text-rendering: optimizeLegibility; is classified as appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", "+  cursor: cursorType;")).bucket,
+        "logic-only",
+        "R12-06 control: cursor: cursorType; remains logic-only TS type"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", "+  pointer-events: visiblePainted[];")).bucket,
+        "logic-only",
+        "R12-06 control: pointer-events: visiblePainted[]; remains logic-only TS array type"
+      );
     }
 
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);

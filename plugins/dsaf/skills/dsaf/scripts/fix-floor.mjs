@@ -502,6 +502,7 @@ function createFocusReplacementState(sharedEdits = null, readOnlyParentState = n
     directPatchedCoveredLines: new Map(),
     directPatchedEdit: new Map(),
     scheduledFvEntries: [],
+    scheduledByTarget: new Map(),
     sharedEdits: Array.isArray(sharedEdits) ? sharedEdits : null,
     readOnlyParentState: readOnlyParentState || null,
     preScanned: false,
@@ -647,6 +648,101 @@ function preScanDirectPatchedFvBlocks({
   }
 }
 
+function extractFocusOverrideBranchInfo(selStr, stripFocusWrappers, normBaseKeyWithWrappers) {
+  let hasWildcard = false;
+  const bases = new Set();
+  const atoms = new Set();
+  for (const br of splitTopLevelCommas(selStr)) {
+    const unwrapped = stripFocusWrappers(br, true);
+    const base = normBaseKeyWithWrappers(br, true);
+    const noFocusNot = unwrapped.replace(/(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/gi, "");
+    if (!base || base === "*" || /(?<!\\):(?:is|where|not|has|matches|any)\(/i.test(noFocusNot) || /(?<!\\)::/i.test(br)) {
+      hasWildcard = true;
+      continue;
+    }
+    bases.add(base);
+    const subj = extractSubjectSelector(base).trim();
+    const s = normalizeCssSelectorCase(
+      String(subj || "").replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
+    );
+    if (!s || s === "*") {
+      hasWildcard = true;
+      continue;
+    }
+    let i = 0;
+    let parsedAtoms = 0;
+    let ok = true;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === "*") {
+        ok = false;
+        break;
+      }
+      if (ch === "[") {
+        let q = null;
+        let k = i + 1;
+        while (k < s.length) {
+          const bc = s[k];
+          if (q) {
+            if (bc === "\\" && k + 1 < s.length) k++;
+            else if (bc === q) q = null;
+          } else if (bc === '"' || bc === "'") q = bc;
+          else if (bc === "]") {
+            k++;
+            break;
+          }
+          k++;
+        }
+        atoms.add(s.slice(i, k).replace(/\s+/g, " "));
+        parsedAtoms++;
+        i = k;
+        continue;
+      }
+      if (ch === "." || ch === "#") {
+        const m = /^[.#](?:\\.|[a-z0-9_-])+/i.exec(s.slice(i));
+        if (!m) {
+          ok = false;
+          break;
+        }
+        atoms.add(m[0]);
+        parsedAtoms++;
+        i += m[0].length;
+        continue;
+      }
+      if (ch === ":") {
+        if (s[i + 1] === ":") {
+          ok = false;
+          break;
+        }
+        const m = /^:[a-z0-9_-]+(?:\([^)]*\))?/i.exec(s.slice(i));
+        if (!m || /^:(?:is|where|not|has|matches|any)\(/i.test(m[0])) {
+          ok = false;
+          break;
+        }
+        atoms.add(m[0]);
+        parsedAtoms++;
+        i += m[0].length;
+        continue;
+      }
+      if (i === 0) {
+        const m = /^[a-z][a-z0-9_|-]*/i.exec(s);
+        if (!m) {
+          ok = false;
+          break;
+        }
+        atoms.add(m[0]);
+        parsedAtoms++;
+        i += m[0].length;
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    if (!ok || parsedAtoms === 0) hasWildcard = true;
+  }
+  return { hasWildcard, bases, atoms };
+}
+
 function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLines, cleanComments, externalCssBlocks = [], opts = {}) {
   const edits = [];
   const skipped = [];
@@ -661,6 +757,23 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
   const externalBlockSet = new Set(extBlocksArr);
   const focusState = opts.focusState || createFocusReplacementState();
   const { directPatchedFvBody, directPatchedCoveredLines, directPatchedEdit, scheduledFvEntries } = focusState;
+  const scheduledByTarget = focusState.scheduledByTarget instanceof Map ? focusState.scheduledByTarget : (focusState.scheduledByTarget = new Map());
+  const addScheduledEntryTargets = (entry) => {
+    for (const tn of entry.normTargets) {
+      let arr = scheduledByTarget.get(tn);
+      if (!arr) scheduledByTarget.set(tn, [entry]);
+      else if (!arr.includes(entry)) arr.push(entry);
+    }
+  };
+  const removeScheduledEntryTargets = (entry) => {
+    for (const tn of entry.normTargets) {
+      const arr = scheduledByTarget.get(tn);
+      if (!arr) continue;
+      const idx = arr.indexOf(entry);
+      if (idx !== -1) arr.splice(idx, 1);
+      if (arr.length === 0) scheduledByTarget.delete(tn);
+    }
+  };
   const parentFocusState = focusState.readOnlyParentState || null;
   const sharedEdits = Array.isArray(focusState.sharedEdits) ? focusState.sharedEdits : null;
   const hasDirectPatched = (b) => directPatchedFvBody.has(b) || Boolean(parentFocusState?.directPatchedFvBody.has(b));
@@ -698,6 +811,226 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       directPatchedFvBody,
     });
   }
+
+  const normSel = (s) => normalizeCssSelectorCase(s);
+  const collapseFocusFv = (s) =>
+    normSel(s)
+      .replace(/(?<!\\):focus(?=:focus-visible(?![a-z-]))/gi, "")
+      .replace(/((?<!\\):focus-visible):focus(?![a-z-])/gi, "$1");
+  const candidateBlocksByCollapsedSel = new Map();
+  for (const other of allCandidateBlocks) {
+    for (const os of splitTopLevelCommas(other.resolvedSelector || other.selector || "")) {
+      const key = collapseFocusFv(os.trim());
+      if (!key) continue;
+      let arr = candidateBlocksByCollapsedSel.get(key);
+      if (!arr) candidateBlocksByCollapsedSel.set(key, [other]);
+      else if (arr[arr.length - 1] !== other) arr.push(other);
+    }
+  }
+  const hasFocusOutsideNot = (sel) => /(?<!\\):focus(?![a-z-])/i.test(stripNotPseudo(sel));
+  const countFocusOutsideNot = (sel) => (stripNotPseudo(sel).match(/(?<!\\):focus(?![a-z-])/gi) || []).length;
+  const splitSelectorCompounds = (sel) => {
+    const comps = [];
+    let p = 0, b = 0, q = null, start = 0;
+    const str = String(sel || "").trim();
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (q) {
+        if (ch === "\\" && i + 1 < str.length) { i++; continue; }
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "(") p++;
+      else if (ch === ")") p = Math.max(0, p - 1);
+      else if (ch === "[") b++;
+      else if (ch === "]") b = Math.max(0, b - 1);
+      else if (p === 0 && b === 0 && /[\s>+~]/.test(ch)) {
+        const seg = str.slice(start, i).trim();
+        if (seg) comps.push(seg);
+        while (i + 1 < str.length && /[\s>+~]/.test(str[i + 1])) i++;
+        start = i + 1;
+      }
+    }
+    const tail = str.slice(start).trim();
+    if (tail) comps.push(tail);
+    return comps;
+  };
+  const isGuardedFocusBranch = (br) => {
+    if (/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) return false;
+    const comps = splitSelectorCompounds(br);
+    const focusComps = comps.filter((c) => hasFocusOutsideNot(c));
+    if (focusComps.length === 0) return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(extractSubjectSelector(br));
+    return focusComps.every((c) => /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(c));
+  };
+  const stripFocusWrappers = (sel, includeWhere = false) =>
+    String(sel || "").replace(
+      includeWhere ? /(?<!\\):(?:is|where)\(\s*([^()]*?)\s*\)/gi : /(?<!\\):is\(\s*([^()]*?)\s*\)/gi,
+      (full, inner) => {
+        const parts = splitTopLevelCommas(inner).map((p) => p.trim()).filter(Boolean);
+        if (parts.length > 0 && parts.some((p) => /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(p))) {
+          return "";
+        }
+        return full;
+      }
+    );
+  const normBaseKeyWithWrappers = (sel, includeWhere = false) => normBaseKey(stripFocusWrappers(sel, includeWhere));
+  const conditionsCover = condCovers;
+  const compareCascadeLayerOrder =
+    typeof isSelectorSafeForOutlineNone.compareLayerOrder === "function"
+      ? isSelectorSafeForOutlineNone.compareLayerOrder
+      : createCascadeLayerComparator([
+          ...(Array.isArray(externalCssBlocks) ? externalCssBlocks : []),
+          ...allCandidateBlocks,
+        ]);
+  const computeScopedSpec =
+    typeof isSelectorSafeForOutlineNone.computeScopedSpecificity === "function"
+      ? isSelectorSafeForOutlineNone.computeScopedSpecificity
+      : null;
+  const cmpSpec =
+    typeof isSelectorSafeForOutlineNone.compareSpecificity === "function"
+      ? isSelectorSafeForOutlineNone.compareSpecificity
+      : null;
+  const sliceBlkSet = new Set(blocks);
+  const unfixedAtApplySet = opts.unfixedAtApplyBlocks instanceof Set ? opts.unfixedAtApplyBlocks : null;
+  const blockSliceMeta = opts.blockSliceMeta instanceof Map ? opts.blockSliceMeta : null;
+  const isBlockUnfixableOutlineRemoval = (other) => {
+    if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
+    const oRem = findOutlineRemovals(other.body);
+    const oApp = findAtApplyOutlineRemovals(other.body);
+    if (oRem.length === 0 && oApp.length === 0) return false;
+    const oEff = other.resolvedSelector || other.selector || "";
+    const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
+    if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) return false;
+    if (externalBlockSet.has(other)) return true;
+    if (unfixedAtApplySet?.has(other)) return true;
+    if (oRem.length === 0 && oApp.length > 0) {
+      return oApp.some((o) => o.isImportant) || !sliceBlkSet.has(other);
+    }
+    const oMeta = sliceBlkSet.has(other) ? sliceMeta : blockSliceMeta?.get(other) || null;
+    const oRawBrs = splitTopLevelCommas(
+      oMeta ? oMeta.sliceText.slice(other.selectorStart, other.bodyStart - 1).trim() : String(other.selector || "").trim()
+    )
+      .map((rb) => rb.trim())
+      .filter(Boolean);
+    if (oRawBrs.length === 0 || oRawBrs.some((b) => !isSimpleFocusSelector(b))) return true;
+    if (!oMeta) return oRem.some((o) => o.isImportant);
+    const [oBodyStartAbs, oBodyEndAbs] = mapSliceRangeToRaw(oMeta, other.bodyStart, other.bodyEnd);
+    const oCleanSpan = oMeta.sliceText.slice(other.selectorStart, other.bodyStart - 1);
+    const oLead = oCleanSpan.length - oCleanSpan.trimStart().length;
+    const oTrail = oCleanSpan.length - oCleanSpan.trimEnd().length;
+    const [oRawSelStart, oRawSelEnd] = mapSliceRangeToRaw(oMeta, other.selectorStart + oLead, other.bodyStart - 1 - oTrail);
+    const oRawSel = raw.slice(oRawSelStart, oRawSelEnd);
+    if (/\/\*|\/\//.test(oRawSel)) return true;
+    if (
+      oMeta.isJsxStyle &&
+      (hasJsxSelectorDynamicInterp(raw, oMeta.baseOffset, other, oLead, oMeta.jsStringSpans, oMeta) || /\\["']/.test(oRawSel))
+    ) {
+      return true;
+    }
+    const oResBrs = splitTopLevelCommas(oEff).map((rb) => rb.trim()).filter(Boolean);
+    if (oResBrs.length > 0 && oResBrs.every(isDirectFocusVisibleBranch)) {
+      // Fixable direct :focus-visible rules are already recorded in directPatchedFvBody
+      // by preScanDirectPatchedFvBlocks (and return false above via hasDirectPatched(other)).
+      return true;
+    }
+    const oSumRes = oResBrs.reduce((acc, rb) => acc + countFocusOutsideNot(rb), 0);
+    const oSumRaw = oRawBrs.reduce((acc, rb) => acc + countFocusOutsideNot(rb), 0);
+    if (
+      Boolean(other.resolvedSelector && other.resolvedSelector !== other.selector) &&
+      oResBrs.length > 0 &&
+      oSumRes * oRawBrs.length > oSumRaw * oResBrs.length
+    ) {
+      return true;
+    }
+    if (oRawBrs.some((br) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) || oRawBrs.every(isGuardedFocusBranch)) {
+      return true;
+    }
+    const oBodyChars = other.body.split("");
+    for (const om of oRem) {
+      const dEnd = findCssDeclEnd(other.body, om.index);
+      const stop = dEnd !== -1 ? dEnd : other.body.length;
+      for (let k = om.index; k < stop; k++) {
+        if (oBodyChars[k] !== "\n") oBodyChars[k] = " ";
+      }
+    }
+    const oHasDyn = oMeta.isJsxStyle && /\$\{/.test(raw.slice(oBodyStartAbs, oBodyEndAbs));
+    const oHasOther =
+      oBodyChars.join("").trim().length > 0 || (typeof other.fullBody === "string" && other.fullBody !== other.body) || oHasDyn;
+    if ((oRem.some((o) => o.isImportant) || oApp.some((o) => o.isImportant)) && (oHasOther || oRawBrs.some((b) => !hasFocusOutsideNot(b)))) {
+      return true;
+    }
+    return false;
+  };
+  const isBlockPersistentOutlineOverride = (other) => {
+    if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
+    const oRem = findOutlineRemovals(other.body);
+    const oApp = findAtApplyOutlineRemovals(other.body);
+    if (oRem.length === 0 && oApp.length === 0) return false;
+    const oEff = other.resolvedSelector || other.selector || "";
+    const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
+    if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) {
+      return true;
+    }
+    return isBlockUnfixableOutlineRemoval(other);
+  };
+  const persistentOverrideCache =
+    focusState._persistentOverrideChecker === isSelectorSafeForOutlineNone && focusState._persistentOverrideCache instanceof Map
+      ? focusState._persistentOverrideCache
+      : new Map();
+  focusState._persistentOverrideChecker = isSelectorSafeForOutlineNone;
+  focusState._persistentOverrideCache = persistentOverrideCache;
+  const persistentOverrideCandidates = [];
+  const importantOutlineRemovalBlocks = [];
+  for (const other of allCandidateBlocks) {
+    if (!hasDirectPatched(other) && hasAnyImportantOutlineRemoval(other.body)) {
+      importantOutlineRemovalBlocks.push(other);
+    }
+    if (hasDirectPatched(other)) continue;
+    const isUnfixedAtApply = Boolean(unfixedAtApplySet?.has(other));
+    const inSlice = sliceBlkSet.has(other);
+    let cached = persistentOverrideCache.get(other);
+    if (
+      !cached ||
+      (isUnfixedAtApply && !cached.wasUnfixedAtApply) ||
+      (cached.hasAtApplyOnly && cached.inSlice !== inSlice)
+    ) {
+      const oRem = findOutlineRemovals(other.body);
+      const oApp = findAtApplyOutlineRemovals(other.body);
+      cached = {
+        val: isBlockPersistentOutlineOverride(other),
+        wasUnfixedAtApply: isUnfixedAtApply,
+        hasAtApplyOnly: oRem.length === 0 && oApp.length > 0,
+        inSlice,
+      };
+      persistentOverrideCache.set(other, cached);
+    }
+    if (cached.val) persistentOverrideCandidates.push(other);
+  }
+  const EMPTY_PERSISTENT_SET = new Set();
+  const persistentOverrideIndex = (() => {
+    if (persistentOverrideCandidates.length === 0) return null;
+    const wildcards = [];
+    const byBase = new Map();
+    const byAtom = new Map();
+    const pushMap = (map, key, blkItem) => {
+      let arr = map.get(key);
+      if (!arr) {
+        arr = [blkItem];
+        map.set(key, arr);
+      } else if (arr[arr.length - 1] !== blkItem) {
+        arr.push(blkItem);
+      }
+    };
+    for (const other of persistentOverrideCandidates) {
+      const oSel = other.resolvedSelector || other.selector || "";
+      const info = extractFocusOverrideBranchInfo(oSel, stripFocusWrappers, normBaseKeyWithWrappers);
+      if (info.hasWildcard) wildcards.push(other);
+      for (const bKey of info.bases) pushMap(byBase, bKey, other);
+      for (const atom of info.atoms) pushMap(byAtom, atom, other);
+    }
+    return { wildcards, byBase, byAtom };
+  })();
 
   for (const blk of blocks) {
     if (blk.inKeyframes) continue;
@@ -741,33 +1074,6 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     }
 
     const [, blockEndAbs] = mapSliceRangeToRaw(sliceMeta, blk.bodyEnd, blk.bodyEnd + 1);
-    const splitSelectorCompounds = (sel) => {
-      const comps = [];
-      let p = 0, b = 0, q = null, start = 0;
-      const str = String(sel || "").trim();
-      for (let i = 0; i < str.length; i++) {
-        const ch = str[i];
-        if (q) {
-          if (ch === "\\" && i + 1 < str.length) { i++; continue; }
-          if (ch === q) q = null;
-          continue;
-        }
-        if (ch === '"' || ch === "'") q = ch;
-        else if (ch === "(") p++;
-        else if (ch === ")") p = Math.max(0, p - 1);
-        else if (ch === "[") b++;
-        else if (ch === "]") b = Math.max(0, b - 1);
-        else if (p === 0 && b === 0 && /[\s>+~]/.test(ch)) {
-          const seg = str.slice(start, i).trim();
-          if (seg) comps.push(seg);
-          while (i + 1 < str.length && /[\s>+~]/.test(str[i + 1])) i++;
-          start = i + 1;
-        }
-      }
-      const tail = str.slice(start).trim();
-      if (tail) comps.push(tail);
-      return comps;
-    };
     const replaceFocusOutsideNot = (sel, repSuffix) => {
       const str = String(sel || "");
       let out = "";
@@ -808,15 +1114,6 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         i++;
       }
       return out;
-    };
-    const hasFocusOutsideNot = (sel) => /(?<!\\):focus(?![a-z-])/i.test(stripNotPseudo(sel));
-    const countFocusOutsideNot = (sel) => (stripNotPseudo(sel).match(/(?<!\\):focus(?![a-z-])/gi) || []).length;
-    const isGuardedFocusBranch = (br) => {
-      if (/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) return false;
-      const comps = splitSelectorCompounds(br);
-      const focusComps = comps.filter((c) => hasFocusOutsideNot(c));
-      if (focusComps.length === 0) return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(extractSubjectSelector(br));
-      return focusComps.every((c) => /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(c));
     };
     const replaceBranchFocus = (br, repSuffix) => replaceFocusOutsideNot(br, repSuffix);
     const resBranches = splitTopLevelCommas(blk.resolvedSelector || blk.selector || "").map((rb) => rb.trim()).filter(Boolean);
@@ -960,11 +1257,6 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const indent = indentMatch ? indentMatch[1] : "";
 
     const newSel = rewrittenBranches.join(", ");
-    const normSel = (s) => normalizeCssSelectorCase(s);
-    const collapseFocusFv = (s) =>
-      normSel(s)
-        .replace(/(?<!\\):focus(?=:focus-visible(?![a-z-]))/gi, "")
-        .replace(/((?<!\\):focus-visible):focus(?![a-z-])/gi, "$1");
     const rewriteBranchToFv = (br) =>
       hasFocusOutsideNot(br) ? replaceBranchFocus(br, ":focus-visible") : `${br}:focus-visible`;
     const resolvedTargetsForFv = (fvSel) => {
@@ -982,13 +1274,6 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       const tailMatches = resBranches.map(rewriteBranchToFv).filter((rf) => normSel(rf).endsWith(fvCleanTail));
       return tailMatches.length > 0 ? tailMatches : [fvSel];
     };
-    const conditionsCover = (otherBlk, targetBlk) => {
-      if (otherBlk?.inStartingStyle && !targetBlk?.inStartingStyle) return false;
-      const reqConds = Array.isArray(otherBlk?.conditions) ? otherBlk.conditions : [];
-      if (reqConds.length === 0) return true;
-      const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
-      return reqConds.every((c) => targetConds.has(c));
-    };
     const supSet = new Set();
     const impSupSet = new Set();
     for (const om of outMatches) {
@@ -1002,21 +1287,6 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const canRewriteSelector = !hasOtherStylesOrNested && newSel !== rawSelector;
     const hasApplyFocusRemoval = outMatches.some((om) => om.fromApplyFocus);
     const blkOrder = getBlockOrder(blk);
-    const compareCascadeLayerOrder =
-      typeof isSelectorSafeForOutlineNone.compareLayerOrder === "function"
-        ? isSelectorSafeForOutlineNone.compareLayerOrder
-        : createCascadeLayerComparator([
-            ...(Array.isArray(externalCssBlocks) ? externalCssBlocks : []),
-            ...allCandidateBlocks,
-          ]);
-    const computeScopedSpec =
-      typeof isSelectorSafeForOutlineNone.computeScopedSpecificity === "function"
-        ? isSelectorSafeForOutlineNone.computeScopedSpecificity
-        : null;
-    const cmpSpec =
-      typeof isSelectorSafeForOutlineNone.compareSpecificity === "function"
-        ? isSelectorSafeForOutlineNone.compareSpecificity
-        : null;
     const coveringDirectBlks = [];
     const coveringScheduledEntries = [];
     const hasExistingFv = (fvSel) => {
@@ -1039,7 +1309,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       const matchedDirectBlks = [];
       const coveredByExisting = targets.every((tNorm) => {
         const blkSpec = keepsPlainFocus && computeScopedSpec && cmpSpec ? getBlkMaxSpecForTarget(tNorm) : null;
-        return allCandidateBlocks.some((other) => {
+        const candList = candidateBlocksByCollapsedSel.get(tNorm);
+        if (!candList) return false;
+        return candList.some((other) => {
           if (other === blk || !conditionsCover(other, blk)) return false;
           const layerCmp = compareCascadeLayerOrder(other, blk);
           const isOtherExternal = externalBlockSet.has(other);
@@ -1098,12 +1370,17 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         return true;
       }
       let matchedScheduled = null;
-      const allScheduledEntries = parentFocusState
-        ? [...parentFocusState.scheduledFvEntries, ...scheduledFvEntries]
-        : scheduledFvEntries;
+      const parentScheduledByTarget = parentFocusState?.scheduledByTarget instanceof Map ? parentFocusState.scheduledByTarget : null;
       const coveredByScheduled = targets.every((tNorm) => {
         const blkSpec = keepsPlainFocus && computeScopedSpec && cmpSpec ? getBlkMaxSpecForTarget(tNorm) : null;
-        return allScheduledEntries.some((entry) => {
+        const parentMatches = parentScheduledByTarget ? parentScheduledByTarget.get(tNorm) : parentFocusState?.scheduledFvEntries;
+        const ownMatches = scheduledByTarget.get(tNorm);
+        const candidates =
+          parentMatches && ownMatches
+            ? [...parentMatches, ...ownMatches]
+            : parentMatches || ownMatches;
+        if (!candidates || candidates.length === 0) return false;
+        return candidates.some((entry) => {
           if (!entry.normTargets.has(tNorm) || !conditionsCover(entry.blk, blk)) return false;
           const layerCmp = compareCascadeLayerOrder(entry.blk, blk);
           if (importantSuppressedProps.length > 0 && (layerCmp > 0 || layerCmp === 0)) return false;
@@ -1135,108 +1412,13 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         ed.findingCount = ed.coveredLines.length;
       }
     }
-    const stripFocusWrappers = (sel, includeWhere = false) =>
-      String(sel || "").replace(
-        includeWhere ? /(?<!\\):(?:is|where)\(\s*([^()]*?)\s*\)/gi : /(?<!\\):is\(\s*([^()]*?)\s*\)/gi,
-        (full, inner) => {
-          const parts = splitTopLevelCommas(inner).map((p) => p.trim()).filter(Boolean);
-          if (parts.length > 0 && parts.some((p) => /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(p))) {
-            return "";
-          }
-          return full;
-        }
-      );
-    const normBaseKeyWithWrappers = (sel, includeWhere = false) => normBaseKey(stripFocusWrappers(sel, includeWhere));
-    const sliceBlkSet = new Set(blocks);
-    const unfixedAtApplySet = opts.unfixedAtApplyBlocks instanceof Set ? opts.unfixedAtApplyBlocks : null;
-    const blockSliceMeta = opts.blockSliceMeta instanceof Map ? opts.blockSliceMeta : null;
-    const isBlockUnfixableOutlineRemoval = (other) => {
-      if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
-      const oRem = findOutlineRemovals(other.body);
-      const oApp = findAtApplyOutlineRemovals(other.body);
-      if (oRem.length === 0 && oApp.length === 0) return false;
-      const oEff = other.resolvedSelector || other.selector || "";
-      const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
-      if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) return false;
-      if (externalBlockSet.has(other)) return true;
-      if (unfixedAtApplySet?.has(other)) return true;
-      if (oRem.length === 0 && oApp.length > 0) {
-        return oApp.some((o) => o.isImportant) || !sliceBlkSet.has(other);
-      }
-      const oMeta = sliceBlkSet.has(other) ? sliceMeta : blockSliceMeta?.get(other) || null;
-      const oRawBrs = splitTopLevelCommas(
-        oMeta ? oMeta.sliceText.slice(other.selectorStart, other.bodyStart - 1).trim() : String(other.selector || "").trim()
-      )
-        .map((rb) => rb.trim())
-        .filter(Boolean);
-      if (oRawBrs.length === 0 || oRawBrs.some((b) => !isSimpleFocusSelector(b))) return true;
-      if (!oMeta) return oRem.some((o) => o.isImportant);
-      const [oBodyStartAbs, oBodyEndAbs] = mapSliceRangeToRaw(oMeta, other.bodyStart, other.bodyEnd);
-      const oCleanSpan = oMeta.sliceText.slice(other.selectorStart, other.bodyStart - 1);
-      const oLead = oCleanSpan.length - oCleanSpan.trimStart().length;
-      const oTrail = oCleanSpan.length - oCleanSpan.trimEnd().length;
-      const [oRawSelStart, oRawSelEnd] = mapSliceRangeToRaw(oMeta, other.selectorStart + oLead, other.bodyStart - 1 - oTrail);
-      const oRawSel = raw.slice(oRawSelStart, oRawSelEnd);
-      if (/\/\*|\/\//.test(oRawSel)) return true;
-      if (
-        oMeta.isJsxStyle &&
-        (hasJsxSelectorDynamicInterp(raw, oMeta.baseOffset, other, oLead, oMeta.jsStringSpans, oMeta) || /\\["']/.test(oRawSel))
-      ) {
-        return true;
-      }
-      const oResBrs = splitTopLevelCommas(oEff).map((rb) => rb.trim()).filter(Boolean);
-      if (oResBrs.length > 0 && oResBrs.every(isDirectFocusVisibleBranch)) {
-        // Fixable direct :focus-visible rules are already recorded in directPatchedFvBody
-        // by preScanDirectPatchedFvBlocks (and return false above via hasDirectPatched(other)).
-        return true;
-      }
-      const oSumRes = oResBrs.reduce((acc, rb) => acc + countFocusOutsideNot(rb), 0);
-      const oSumRaw = oRawBrs.reduce((acc, rb) => acc + countFocusOutsideNot(rb), 0);
-      if (
-        Boolean(other.resolvedSelector && other.resolvedSelector !== other.selector) &&
-        oResBrs.length > 0 &&
-        oSumRes * oRawBrs.length > oSumRaw * oResBrs.length
-      ) {
-        return true;
-      }
-      if (oRawBrs.some((br) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) || oRawBrs.every(isGuardedFocusBranch)) {
-        return true;
-      }
-      const oBodyChars = other.body.split("");
-      for (const om of oRem) {
-        const dEnd = findCssDeclEnd(other.body, om.index);
-        const stop = dEnd !== -1 ? dEnd : other.body.length;
-        for (let k = om.index; k < stop; k++) {
-          if (oBodyChars[k] !== "\n") oBodyChars[k] = " ";
-        }
-      }
-      const oHasDyn = oMeta.isJsxStyle && /\$\{/.test(raw.slice(oBodyStartAbs, oBodyEndAbs));
-      const oHasOther =
-        oBodyChars.join("").trim().length > 0 || (typeof other.fullBody === "string" && other.fullBody !== other.body) || oHasDyn;
-      if ((oRem.some((o) => o.isImportant) || oApp.some((o) => o.isImportant)) && (oHasOther || oRawBrs.some((b) => !hasFocusOutsideNot(b)))) {
-        return true;
-      }
-      return false;
-    };
-    const isBlockPersistentOutlineOverride = (other) => {
-      if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
-      const oRem = findOutlineRemovals(other.body);
-      const oApp = findAtApplyOutlineRemovals(other.body);
-      if (oRem.length === 0 && oApp.length === 0) return false;
-      const oEff = other.resolvedSelector || other.selector || "";
-      const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
-      if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) {
-        return true;
-      }
-      return isBlockUnfixableOutlineRemoval(other);
-    };
     const isBlockedByCascadeImportant =
       !canRewriteSelector &&
+      importantOutlineRemovalBlocks.length > 0 &&
       missingFv.some((fvSel) => {
         const fvBases = new Set(resolvedTargetsForFv(fvSel).map((t) => normBaseKeyWithWrappers(t, true)).filter(Boolean));
-        return allCandidateBlocks.some((other) => {
-          if (other === blk || hasDirectPatched(other) || !conditionsCover(other, blk)) return false;
-          if (!hasAnyImportantOutlineRemoval(other.body)) return false;
+        return importantOutlineRemovalBlocks.some((other) => {
+          if (other === blk || !conditionsCover(other, blk)) return false;
           return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
             (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && fvBases.has(normBaseKeyWithWrappers(ob, true))
           );
@@ -1250,16 +1432,37 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       });
       continue;
     }
-    const persistentOverrideSet = new Set(
-      allCandidateBlocks.filter(
-        (other) => other !== blk && conditionsCover(other, blk) && isBlockPersistentOutlineOverride(other)
-      )
-    );
-    const getSynthOverrideChecker = (synthBlk) => {
+    let persistentOverrideSet = persistentOverrideCandidates.length === 0 ? EMPTY_PERSISTENT_SET : null;
+    const getPersistentOverrideSet = () => {
+      if (persistentOverrideSet) return persistentOverrideSet;
+      const matched = [];
+      for (const other of persistentOverrideCandidates) {
+        if (other !== blk && conditionsCover(other, blk)) matched.push(other);
+      }
+      persistentOverrideSet = matched.length === 0 ? EMPTY_PERSISTENT_SET : new Set(matched);
+      return persistentOverrideSet;
+    };
+    const mayHaveMatchingOverride = (fvTarget) => {
+      if (!persistentOverrideIndex) return false;
+      const matchesOther = (other) => other !== blk && conditionsCover(other, blk);
+      const info = extractFocusOverrideBranchInfo(fvTarget, stripFocusWrappers, normBaseKeyWithWrappers);
+      if (info.hasWildcard) return persistentOverrideCandidates.some(matchesOther);
+      if (persistentOverrideIndex.wildcards.some(matchesOther)) return true;
+      for (const bKey of info.bases) {
+        const arr = persistentOverrideIndex.byBase.get(bKey);
+        if (arr && arr.some(matchesOther)) return true;
+      }
+      for (const atom of info.atoms) {
+        const arr = persistentOverrideIndex.byAtom.get(atom);
+        if (arr && arr.some(matchesOther)) return true;
+      }
+      return false;
+    };
+    const getSynthOverrideChecker = (synthBlk, pSet) => {
       const mappedDoc = docCandidateBlocks.map((b) => {
         if (b === blk) return b;
         if (hasDirectPatched(b)) return { ...b, body: getDirectPatchedBody(b) };
-        if (persistentOverrideSet.has(b)) return b;
+        if (pSet.has(b)) return b;
         const bEff = b.resolvedSelector || b.selector || "";
         return hasVisibleFocusIndicator(b.body, bEff) ? b : { ...b, body: "" };
       });
@@ -1267,10 +1470,13 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       return createFocusSafetyChecker(mappedDoc, extBlocksArr);
     };
     const isFvBlockedByUnfixableOverride = (fvSel) => {
-      if (persistentOverrideSet.size === 0) return false;
+      if (persistentOverrideCandidates.length === 0) return false;
       const synthOrder = blkOrder !== null ? blkOrder + 0.5 : 0.5;
       const synthBody = "outline: 2px solid var(--focus, currentColor); outline-offset: 2px;";
       for (const fvTarget of resolvedTargetsForFv(fvSel)) {
+        if (!mayHaveMatchingOverride(fvTarget)) continue;
+        const pSet = getPersistentOverrideSet();
+        if (pSet.size === 0) return false;
         const synthBlk = {
           ...blk,
           selector: fvTarget,
@@ -1281,7 +1487,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
           bodyStart: synthOrder,
         };
         delete synthBlk._origBlk;
-        const synthChecker = getSynthOverrideChecker(synthBlk);
+        const synthChecker = getSynthOverrideChecker(synthBlk, pSet);
         const synthSupp = synthChecker.getBorderSuppression
           ? synthChecker.getBorderSuppression(fvTarget, synthBlk, blk)
           : {};
@@ -1332,37 +1538,51 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       let inheritedFindings = 0;
       const inheritedLines = [];
       const missingNormTargets = new Set(effectiveMissingFv.flatMap((fv) => resolvedTargetsForFv(fv).map(collapseFocusFv)));
-      for (let si = scheduledFvEntries.length - 1; si >= 0; si--) {
-        const entry = scheduledFvEntries[si];
-        if (
-          entry.blockEndAbs < blockEndAbs &&
-          conditionsCover(blk, entry.blk) &&
-          conditionsCover(entry.blk, blk) &&
-          compareCascadeLayerOrder(blk, entry.blk) === 0
-        ) {
-          const keptSelectors = entry.selectors.filter(
-            (s) => !entry.resolvedFor(s).some((tn) => missingNormTargets.has(tn))
-          );
-          if (keptSelectors.length < entry.selectors.length) {
-            if (keptSelectors.length === 0) {
-              const eIdx = edits.indexOf(entry.edit);
-              if (eIdx !== -1) edits.splice(eIdx, 1);
-              else if (sharedEdits) {
-                const sIdx = sharedEdits.indexOf(entry.edit);
-                if (sIdx !== -1) sharedEdits.splice(sIdx, 1);
+      const candidateEntries = new Set();
+      for (const tn of missingNormTargets) {
+        const arr = scheduledByTarget.get(tn);
+        if (arr) for (const ent of arr) candidateEntries.add(ent);
+      }
+      if (candidateEntries.size > 0) {
+        const candidateIndexes = [...candidateEntries]
+          .map((ent) => scheduledFvEntries.indexOf(ent))
+          .filter((si) => si !== -1)
+          .sort((a, b) => b - a);
+        for (const si of candidateIndexes) {
+          const entry = scheduledFvEntries[si];
+          if (
+            entry.blockEndAbs < blockEndAbs &&
+            conditionsCover(blk, entry.blk) &&
+            conditionsCover(entry.blk, blk) &&
+            compareCascadeLayerOrder(blk, entry.blk) === 0
+          ) {
+            const keptSelectors = entry.selectors.filter(
+              (s) => !entry.resolvedFor(s).some((tn) => missingNormTargets.has(tn))
+            );
+            if (keptSelectors.length < entry.selectors.length) {
+              if (keptSelectors.length === 0) {
+                const eIdx = edits.indexOf(entry.edit);
+                if (eIdx !== -1) edits.splice(eIdx, 1);
+                else if (sharedEdits) {
+                  const sIdx = sharedEdits.indexOf(entry.edit);
+                  if (sIdx !== -1) sharedEdits.splice(sIdx, 1);
+                }
+                inheritedFindings += entry.edit.findingCount;
+                if (Array.isArray(entry.edit.coveredLines) && entry.edit.coveredLines.length > 0) {
+                  inheritedLines.push(...entry.edit.coveredLines);
+                } else if (entry.edit.findingCount > 0) {
+                  for (let k = 0; k < entry.edit.findingCount; k++) inheritedLines.push(entry.edit.line);
+                }
+                removeScheduledEntryTargets(entry);
+                scheduledFvEntries.splice(si, 1);
+              } else {
+                removeScheduledEntryTargets(entry);
+                entry.selectors = keptSelectors;
+                entry.normTargets = new Set(keptSelectors.flatMap((s) => entry.resolvedFor(s)));
+                addScheduledEntryTargets(entry);
+                entry.edit.replacement = `${entry.fvSep ?? `${raw.includes("\r\n") ? "\r\n" : "\n"}${entry.indent}`}${keptSelectors.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
+                entry.edit.summary = `Insert visible :focus-visible fallback for ${keptSelectors.join(", ")}`;
               }
-              inheritedFindings += entry.edit.findingCount;
-              if (Array.isArray(entry.edit.coveredLines) && entry.edit.coveredLines.length > 0) {
-                inheritedLines.push(...entry.edit.coveredLines);
-              } else if (entry.edit.findingCount > 0) {
-                for (let k = 0; k < entry.edit.findingCount; k++) inheritedLines.push(entry.edit.line);
-              }
-              scheduledFvEntries.splice(si, 1);
-            } else {
-              entry.selectors = keptSelectors;
-              entry.normTargets = new Set(keptSelectors.flatMap((s) => entry.resolvedFor(s)));
-              entry.edit.replacement = `${entry.fvSep ?? `${raw.includes("\r\n") ? "\r\n" : "\n"}${entry.indent}`}${keptSelectors.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
-              entry.edit.summary = `Insert visible :focus-visible fallback for ${keptSelectors.join(", ")}`;
             }
           }
         }
@@ -1379,7 +1599,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         summary: `Insert visible :focus-visible fallback for ${effectiveMissingFv.join(", ")}`,
       };
       edits.push(insertEdit);
-      scheduledFvEntries.push({
+      const newScheduledEntry = {
         edit: insertEdit,
         selectors: [...effectiveMissingFv],
         resolvedFor: (s) => resolvedTargetsForFv(s).map(collapseFocusFv),
@@ -1389,7 +1609,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         blkOrder,
         indent,
         fvSep,
-      });
+      };
+      scheduledFvEntries.push(newScheduledEntry);
+      addScheduledEntryTargets(newScheduledEntry);
     }
   }
   return { edits, skipped };

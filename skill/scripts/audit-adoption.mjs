@@ -177,6 +177,26 @@ function isWithinDir(rootReal, candReal) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function relFromRootPreservingCase(rootPath, targetPath) {
+  let rel = relative(rootPath, targetPath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    if (isCaseInsensitiveFs()) {
+      const normTarget = resolve(targetPath);
+      const normRoot = resolve(rootPath);
+      const cmpRel = relative(normCmp(normRoot), normCmp(normTarget));
+      if (cmpRel && cmpRel !== "." && cmpRel !== ".." && !cmpRel.startsWith(`..${sep}`) && !isAbsolute(cmpRel)) {
+        const rootWithSep = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+        if (normCmp(normTarget).startsWith(normCmp(rootWithSep))) {
+          rel = normTarget.slice(rootWithSep.length);
+        } else {
+          rel = cmpRel;
+        }
+      }
+    }
+  }
+  return rel;
+}
+
 function toPosix(p) {
   return String(p || "").replace(/\\/g, "/");
 }
@@ -980,6 +1000,16 @@ function findClassHeaderBodyBrace(src, afterNameIdx, genericCache = null) {
   return { braceIdx: -1, eofAtTop: paren === 0 && bracket === 0 && brace === 0 };
 }
 
+function skipClassLeadingGeneric(src, hdrStart, braceIdx, genericCache = null) {
+  let p = hdrStart;
+  while (p < braceIdx && /\s/.test(src[p])) p++;
+  if (src[p] === "<") {
+    const afterGen = skipClassGenericAt(src, p, genericCache);
+    if (afterGen !== -1 && afterGen <= braceIdx) return afterGen;
+  }
+  return p;
+}
+
 /** Pre-index `class <Name> ... {` declarations once per file so rendersAsComponent runs in O(1) per symbol. */
 function buildClassComponentIndex(cleanComments, markupCtx = null) {
   const map = new Map();
@@ -998,7 +1028,8 @@ function buildClassComponentIndex(cleanComments, markupCtx = null) {
       if (eofAtTop) break;
       continue;
     }
-    while (extMatch && extMatch.index < hdrStart) {
+    const extStart = skipClassLeadingGeneric(cleanComments, hdrStart, braceIdx, genericCache);
+    while (extMatch && extMatch.index < extStart) {
       extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
     }
     const isComp = Boolean(extMatch && extMatch.index < braceIdx);
@@ -1016,12 +1047,14 @@ function rendersAsComponent(name, cleanComments, classIndex = null) {
     const isCompClass = classIndex.get(name);
     return isCompClass === undefined ? true : isCompClass;
   }
+  const genericCache = new Map();
   const re = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b`, "g");
   for (const m of cleanComments.matchAll(re)) {
     const hdrStart = m.index + m[0].length;
-    const { braceIdx } = findClassHeaderBodyBrace(cleanComments, hdrStart);
+    const { braceIdx } = findClassHeaderBodyBrace(cleanComments, hdrStart, genericCache);
     if (braceIdx === -1) continue;
-    return CLASS_COMPONENT_EXTENDS_RE.test(cleanComments.slice(hdrStart, braceIdx));
+    const extStart = skipClassLeadingGeneric(cleanComments, hdrStart, braceIdx, genericCache);
+    return CLASS_COMPONENT_EXTENDS_RE.test(cleanComments.slice(extStart, braceIdx));
   }
   return true;
 }
@@ -1574,7 +1607,7 @@ function buildWrapperScanMask(src, markupCtx) {
       lastSig = ch === ">" && i > 0 && src[i - 1] === "=" ? "=>" : ch;
     }
   }
-  return { src, mask, tagAt, matchClose };
+  return { src, mask, tagAt, matchClose, genericCache: new Map() };
 }
 
 function wsSkip(ctx, p) {
@@ -1587,19 +1620,6 @@ function wrapperMatchDelim(ctx, openIdx, open, close) {
   if (openIdx < 0 || openIdx >= ctx.src.length || ctx.mask[openIdx] !== 0 || ctx.src[openIdx] !== open) return -1;
   const closeIdx = ctx.matchClose[openIdx];
   return closeIdx >= 0 && ctx.src[closeIdx] === close ? closeIdx : -1;
-}
-
-/** Skip a TS generic argument list starting at '<'. Returns the index after '>' or -1. */
-function wrapperSkipGeneric(src, p) {
-  let depth = 0;
-  for (let i = p; i < src.length && i < p + 400; i++) {
-    if (src[i] === "<") depth++;
-    else if (src[i] === ">" && src[i - 1] !== "=") {
-      depth--;
-      if (depth === 0) return i + 1;
-    } else if (src[i] === ";") return -1;
-  }
-  return -1;
 }
 
 /** Extent and direct children of a JSX element whose open tag is `tag`. */
@@ -1733,6 +1753,7 @@ function wrapperTopLevelReturns(ctx, start, end) {
   let nonBlockCount = 0;
   const parenWordStack = [];
   let bracketDepth = 0;
+  const genericCache = ctx.genericCache || (ctx.genericCache = new Map());
   let prevSig = "{";
   let prevWord = "";
   let lastParenWord = "";
@@ -1746,6 +1767,21 @@ function wrapperTopLevelReturns(ctx, start, end) {
     return top && typeof top === "object" && top.kind === "switch" ? top : null;
   };
   const classifyBrace = () => {
+    if (inReturnType) {
+      const continuesType =
+        prevSig === ":" ||
+        prevSig === "|" ||
+        prevSig === "&" ||
+        prevSig === "=>" ||
+        prevSig === "?" ||
+        prevSig === "=" ||
+        prevSig === "," ||
+        prevSig === "<" ||
+        prevSig === "(" ||
+        prevSig === "[" ||
+        (prevSig === "word" && (prevWord === "is" || prevWord === "extends" || prevWord === "infer"));
+      return continuesType ? "obj" : "fn";
+    }
     if (prevSig === "=>") return "fn";
     if (prevSig === "}" && justSkippedReturnTypeBrace) return "fn";
     if (prevSig === ")") {
@@ -1818,7 +1854,6 @@ function wrapperTopLevelReturns(ctx, start, end) {
     if (ch === "=" && src[i + 1] === ">") {
       prevSig = "=>";
       sawFnKeyword = false;
-      inReturnType = false;
       justSkippedReturnTypeBrace = false;
       i += 2;
       continue;
@@ -1911,6 +1946,16 @@ function wrapperTopLevelReturns(ctx, start, end) {
       sawFnKeyword = false;
       inReturnType = false;
       justSkippedReturnTypeBrace = false;
+    } else if (ch === "<" && sawFnKeyword) {
+      const afterGen = skipClassGenericAt(src, i, genericCache);
+      if (afterGen !== -1 && afterGen <= end) {
+        prevSig = ">";
+        justSkippedReturnTypeBrace = false;
+        i = afterGen;
+        continue;
+      }
+      sawFnKeyword = false;
+      justSkippedReturnTypeBrace = false;
     } else {
       justSkippedReturnTypeBrace = false;
     }
@@ -1920,16 +1965,98 @@ function wrapperTopLevelReturns(ctx, start, end) {
   return out;
 }
 
+function wrapperSkipReturnTypeAnnotation(ctx, colonIdx, kind) {
+  const { src, mask, tagAt } = ctx;
+  const n = src.length;
+  const maxEnd = Math.min(n, colonIdx + 2000);
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let angle = 0;
+  let lastSig = ":";
+  let lastWord = "";
+  let i = colonIdx + 1;
+  while (i < maxEnd) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      i = t ? t.end : i + 1;
+      lastSig = ">";
+      continue;
+    }
+    if (m) {
+      lastSig = m === 1 ? '"' : "text";
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      if (kind === "arrow" && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+        return i;
+      }
+      lastSig = "=>";
+      i += 2;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < maxEnd && /[\w$]/.test(src[j])) j++;
+      lastWord = src.slice(i, j);
+      lastSig = "word";
+      i = j;
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+      if (ch === ";") return -1;
+      if (kind === "function" && ch === "{") {
+        const continuesType =
+          lastSig === ":" ||
+          lastSig === "|" ||
+          lastSig === "&" ||
+          lastSig === "=>" ||
+          lastSig === "?" ||
+          lastSig === "=" ||
+          (lastSig === "word" && (lastWord === "is" || lastWord === "extends" || lastWord === "infer"));
+        if (!continuesType) return i;
+      }
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") {
+      if (paren === 0) return -1;
+      paren--;
+    } else if (ch === "[") bracket++;
+    else if (ch === "]") {
+      if (bracket === 0) return -1;
+      bracket--;
+    } else if (ch === "{") brace++;
+    else if (ch === "}") {
+      if (brace === 0) return -1;
+      brace--;
+    } else if (ch === "<") angle++;
+    else if (ch === ">") {
+      if (angle > 0) angle--;
+    }
+    lastSig = ch;
+    i++;
+  }
+  return -1;
+}
+
 /** Parse a function expression (optionally inside memo()/forwardRef()) at p into its body. */
 function wrapperParseFunctionExpr(ctx, p) {
   const { src } = ctx;
+  const genericCache = ctx.genericCache || (ctx.genericCache = new Map());
   let q = wsSkip(ctx, p);
   for (let hops = 0; hops < 3; hops++) {
     const hm = /^(?:React\s*\.\s*)?(?:memo|forwardRef)\b\s*/.exec(src.slice(q, q + 40));
     if (!hm) break;
     q += hm[0].length;
     if (src[q] === "<") {
-      const g = wrapperSkipGeneric(src, q);
+      const g = skipClassGenericAt(src, q, genericCache);
       if (g === -1) return null;
       q = wsSkip(ctx, g);
     }
@@ -1950,21 +2077,24 @@ function wrapperParseFunctionExpr(ctx, p) {
   if (fnM) {
     q += fnM[0].length;
     if (src[q] === "<") {
-      const g = wrapperSkipGeneric(src, q);
+      const g = skipClassGenericAt(src, q, genericCache);
       if (g === -1) return null;
       q = wsSkip(ctx, g);
     }
     if (src[q] !== "(") return null;
     const close = wrapperMatchDelim(ctx, q, "(", ")");
     if (close === -1) return null;
-    let b = close + 1;
-    while (b < src.length && b < close + 300 && (src[b] !== "{" || ctx.mask[b])) b++;
+    let b = wsSkip(ctx, close + 1);
+    if (src[b] === ":") {
+      b = wrapperSkipReturnTypeAnnotation(ctx, b, "function");
+      if (b === -1) return null;
+    }
     if (src[b] !== "{") return null;
     const bodyClose = wrapperMatchDelim(ctx, b, "{", "}");
     return bodyClose === -1 ? null : { kind: "block", bodyStart: b + 1, bodyEnd: bodyClose };
   }
   if (src[q] === "<") {
-    const g = wrapperSkipGeneric(src, q);
+    const g = skipClassGenericAt(src, q, genericCache);
     if (g === -1) return null;
     q = wsSkip(ctx, g);
   }
@@ -1974,9 +2104,8 @@ function wrapperParseFunctionExpr(ctx, p) {
     if (close === -1) return null;
     afterParams = wsSkip(ctx, close + 1);
     if (src[afterParams] === ":") {
-      const arrowRel = src.slice(afterParams, afterParams + 302).indexOf("=>");
-      if (arrowRel === -1 || arrowRel > 300) return null;
-      afterParams += arrowRel;
+      afterParams = wrapperSkipReturnTypeAnnotation(ctx, afterParams, "arrow");
+      if (afterParams === -1) return null;
     }
   } else {
     const idM = /^[A-Za-z_$][\w$]*\s*/.exec(src.slice(q, q + 80));
@@ -3545,22 +3674,34 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     for (const item of opts.precollectedFiles) {
       const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
       if (!rawAbs) continue;
-      let abs = rawAbs;
-      let relRaw = relative(absRoot, abs);
+      if (typeof item === "object" && item !== null && (item.isSymlink || item.isSym)) continue;
+      let abs = resolve(rawAbs);
+      let relRaw = relFromRootPreservingCase(absRoot, abs);
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
         abs = canonParent(rawAbs);
-        relRaw = relative(absRoot, abs);
+        relRaw = relFromRootPreservingCase(absRoot, abs);
       }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
-      const segs = toPosix(relRaw).split("/");
+      const rel = toPosix(relRaw);
+      const segs = rel.split("/");
       if (segs.length > 9) continue;
       if (segs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
       const real = (typeof item === "object" && item?.real) || safeReal(abs);
-      if (!real) continue;
-      const ciFs = process.platform === "darwin" || process.platform === "win32";
-      const relCheck = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? real.toLowerCase() : real);
-      if (relCheck === ".." || relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
-      if (!isConfigIgnoredAbs(abs)) nonBuildFiles.push(abs);
+      if (!real || !isWithinDir(rootReal, real)) continue;
+      const realRelRaw = relFromRootPreservingCase(rootReal, real);
+      if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
+      const realRel = toPosix(realRelRaw);
+      const realSegs = realRel.split("/");
+      if (realSegs.length > 9) continue;
+      if (realSegs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
+      if (normCmp(rel) !== normCmp(realRel)) continue;
+      try {
+        if (!statSync(real).isFile()) continue;
+      } catch {
+        if (!item?.real) continue;
+      }
+      const canonAbs = join(absRoot, ...realSegs);
+      if (!isConfigIgnoredAbs(canonAbs)) nonBuildFiles.push(canonAbs);
     }
   } else {
     nonBuildFiles = walk(absRoot, 0, true).filter((p) => !isConfigIgnoredAbs(p));

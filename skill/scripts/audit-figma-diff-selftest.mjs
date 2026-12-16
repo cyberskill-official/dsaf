@@ -6491,6 +6491,72 @@ spacing:
           "1px solid #ff0000",
           "S11-14 control: clean resolveEmbeddedLightDark succeeds"
         );
+
+        // Round 12 Audit Fixes: S12-07
+        // S12-07: :is()/:where() :not(...) branches evaluate locally against (hasRoot, targets) without mutating outer deferredNotInners
+        const s1207Css = join(r4Dir, "s1207-is-where-not.css");
+        writeFileSync(
+          s1207Css,
+          [
+            ":root:is(.light, :not(:root)) { --s12-07-a: #111111; }",
+            ":root:where(.light, :not(html)) { --s12-07-b: #111111; }",
+            ":root:is(:where(.light, :not(:root))) { --s12-07-c: #111111; }",
+            ":root:is(.light, :where(:not(:root))) { --s12-07-d: #111111; }",
+            ":is(:root, html):is(.light, :not(:root)) { --s12-07-e: #111111; }",
+            ":root:is(.light, :not(:host)) { --s12-07-f: #111111; }",
+            ":root:is(:not(:root)) { --s12-07-dead-a: #999999; }",
+            ":root:is(:not(:root), :not(html)) { --s12-07-dead-b: #999999; }",
+            ".light:is(.light, :not(:root)) { --s12-07-g: #111111; }",
+            ".light:is(:root, :not(:root)) { --s12-07-h: #111111; }",
+            ":root:is(.light, :not(:root)):not(:root) { --s12-07-dead-c: #999999; }",
+            ":root:is(.light, :not(.dark)) { --s12-07-ctrl-l: #111111; }",
+            ".card { --s12-07-a: #222222; --s12-07-b: #222222; --s12-07-c: #222222; --s12-07-d: #222222; --s12-07-e: #222222; --s12-07-f: #222222; --s12-07-g: #222222; --s12-07-h: #222222; --s12-07-ctrl-l: #222222; }",
+            ":root:is(.dark, :not(:root)) { --s12-07-da: #111111; }",
+            ":root.dark:is(.dark, :not(:root)) { --s12-07-db: #111111; }",
+            ":is(:root, html):is(.dark, :not(:root)) { --s12-07-dc: #111111; }",
+            ".dark:is(.dark, :not(:root)) { --s12-07-dd: #111111; }",
+            ":root.dark:is(:not(:root)) { --s12-07-dead-d: #999999; }",
+            ":root:is(.dark, :not(.light)) { --s12-07-ctrl-d: #111111; }",
+            ".dark .card { --s12-07-da: #222222; --s12-07-db: #222222; --s12-07-dc: #222222; --s12-07-dd: #222222; --s12-07-ctrl-d: #222222; }",
+          ].join("\n") + "\n"
+        );
+        const s1207Def = loadDefinedTokens(s1207Css);
+        for (const [k, msg] of [
+          ["s12.07.a", ":root:is(.light, :not(:root)) keeps light root priority over .card"],
+          ["s12.07.b", ":root:where(.light, :not(html)) keeps light root priority over .card"],
+          ["s12.07.c", ":root:is(:where(.light, :not(:root))) keeps light root priority over .card"],
+          ["s12.07.d", ":root:is(.light, :where(:not(:root))) keeps light root priority over .card"],
+          ["s12.07.e", ":is(:root, html):is(.light, :not(:root)) keeps light root priority over .card"],
+          ["s12.07.f", ":root:is(.light, :not(:host)) keeps light root priority over .card"],
+          ["s12.07.ctrl.l", "control: :root:is(.light, :not(.dark)) keeps light root priority"],
+        ]) {
+          assert.equal(s1207Def.get(k), "#111111", `S12-07: ${msg}`);
+        }
+        assert.equal(s1207Def.get("s12.07.g"), "#222222", "S12-07: .light:is(.light, :not(:root)) rejects root priority so .card wins");
+        assert.equal(s1207Def.get("s12.07.h"), "#222222", "S12-07: .light:is(:root, :not(:root)) rejects root priority so .card wins");
+        for (const dead of ["s12.07.dead.a", "s12.07.dead.b", "s12.07.dead.c"]) {
+          assert.equal(s1207Def.get(dead), undefined, `S12-07: impossible light selector (${dead}) must not leak`);
+        }
+        for (const [k, msg] of [
+          ["s12.07.da", ":root:is(.dark, :not(:root)) keeps dark root priority over .dark .card"],
+          ["s12.07.db", ":root.dark:is(.dark, :not(:root)) keeps dark root priority over .dark .card"],
+          ["s12.07.dc", ":is(:root, html):is(.dark, :not(:root)) keeps dark root priority over .dark .card"],
+          ["s12.07.ctrl.d", "control: :root:is(.dark, :not(.light)) keeps dark root priority"],
+        ]) {
+          assert.equal(s1207Def.__darkCssTokens?.get(k), "#111111", `S12-07: ${msg}`);
+        }
+        assert.equal(s1207Def.__darkCssTokens?.get("s12.07.dd"), "#222222", "S12-07: .dark:is(.dark, :not(:root)) rejects dark root priority so .dark .card wins");
+        assert.equal(s1207Def.__darkCssTokens?.get("s12.07.dead.d"), undefined, "S12-07: impossible :root.dark:is(:not(:root)) must not leak");
+
+        const s1207SplitOk = extractSplitCssText(":root:is(.light, :not(:root)) { --a: #111111; }");
+        assert.match(s1207SplitOk.rootCss, /--a:\s*#111111/, "S12-07: extractSplitCssText routes :root:is(.light, :not(:root)) to rootCss");
+        assert.equal(s1207SplitOk.scopedCss.trim(), "", "S12-07: :root:is(.light, :not(:root)) must not route to scopedCss");
+
+        const manyImpossibleNot = Array.from({ length: 1025 }, () => ":not(:root)").join(", ");
+        const s1207SplitAllImpLight = extractSplitCssText(`:root:is(${manyImpossibleNot}) { --a: #111111; }`);
+        assert.equal(s1207SplitAllImpLight.rootCss.trim(), "", "S12-07: all-impossible :root:is(:not(:root), ...) must not route to rootCss");
+        const s1207SplitAllImpDark = extractSplitCssText(`:root.dark:is(${manyImpossibleNot}) { --a: #111111; }`);
+        assert.equal(s1207SplitAllImpDark.darkRootCss.trim(), "", "S12-07: all-impossible :root.dark:is(:not(:root), ...) must not route to darkRootCss");
       }
     }
 

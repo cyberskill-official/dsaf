@@ -1865,6 +1865,38 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const s1109Css = exportDesignMd(s1109Path, "css");
       assert.match(s1109Css, /--color-primary:\s*#1d4ed8;/);
       assert.equal(/--color-primary-(?:title|note|alias):/.test(s1109Css), false, `S11-09 control: metadata keys must not export as CSS vars:\n${s1109Css}`);
+
+      // Round 12 Audit Fix: S12-20 (detectInvalidColors lineOf walks parent dot-prefixes for flow map entries)
+      const s1220Path = join(scratch, "s1220-flow-map-line-DESIGN.md");
+      writeFileSync(
+        s1220Path,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          '  good: { value: "#334155", title: "Good" }',
+          '  bad: { value: "#12345", title: "Bad" }',
+          "  multiline:",
+          '    value: "#abcde"',
+          '    title: "Multi"',
+          "components:",
+          '  btn: { background: { $type: "color", $value: "not-a-color" }, color: "#ffffff" }',
+          "---",
+          "# S12-20 Flow Map Line Numbers",
+          "",
+        ].join("\n")
+      );
+      const s1220Audit = auditDesignMd(s1220Path, { specOnly: true });
+      const s1220Invalid = s1220Audit.findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
+      const badFlowHit = s1220Invalid.find((f) => f.path === "colors.bad.value");
+      const multiHit = s1220Invalid.find((f) => f.path === "colors.multiline.value");
+      const compFlowHit = s1220Invalid.find((f) => f.path === "components.btn.background");
+      assert.equal(badFlowHit?.line, 7, `S12-20: flow map entry colors.bad.value must resolve to line 7 (got ${JSON.stringify(badFlowHit)})`);
+      assert.equal(compFlowHit?.line, 12, `S12-20: component flow map entry must resolve to line 12 (got ${JSON.stringify(compFlowHit)})`);
+      assert.equal(multiHit?.line, 9, `S12-20 control: multiline YAML entry keeps exact line 9 (got ${JSON.stringify(multiHit)})`);
+      assert.equal(s1220Invalid.some((f) => f.path === "colors.good.value"), false, "S12-20 control: valid flow map color must pass");
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

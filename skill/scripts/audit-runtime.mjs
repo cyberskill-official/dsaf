@@ -1488,14 +1488,27 @@ function loadPlaywright(targetPaths = []) {
   throw new Error("Playwright not found. Install playwright in your target project or set NODE_PATH to its node_modules.");
 }
 
-function discoverChromeFallbackPaths() {
-  const paths = [];
-  const cacheDirs = [
+export function safeHomedir(getHomedir = homedir) {
+  try {
+    return String(getHomedir() || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function playwrightCacheDirs(getHomedir = homedir) {
+  const home = safeHomedir(getHomedir);
+  return [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
     process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "ms-playwright") : null,
-    join(homedir(), "Library/Caches/ms-playwright"),
-    join(homedir(), ".cache/ms-playwright"),
+    home ? join(home, "Library/Caches/ms-playwright") : null,
+    home ? join(home, ".cache/ms-playwright") : null,
   ].filter(Boolean);
+}
+
+export function discoverChromeFallbackPaths(getHomedir = homedir) {
+  const paths = [];
+  const cacheDirs = playwrightCacheDirs(getHomedir);
   for (const dir of cacheDirs) {
     if (!existsSync(dir)) continue;
     try {
@@ -1545,7 +1558,7 @@ export function withSandboxHint(err, noSandbox = false) {
   return err;
 }
 
-async function launchChromium(chromium, explicitPath, noSandbox = false, extra = {}) {
+async function launchChromium(chromium, explicitPath, noSandbox = false, extra = {}, getHomedir = homedir) {
   const opts = (overrides) => chromiumLaunchOptions(noSandbox, { ...extra, ...overrides });
   try {
     if (explicitPath) return await chromium.launch(opts({ executablePath: explicitPath }));
@@ -1555,7 +1568,7 @@ async function launchChromium(chromium, explicitPath, noSandbox = false, extra =
       try {
         return await chromium.launch(opts({ channel: "chrome" }));
       } catch {}
-      for (const p of discoverChromeFallbackPaths()) {
+      for (const p of discoverChromeFallbackPaths(getHomedir)) {
         try {
           return await chromium.launch(opts({ executablePath: p }));
         } catch {}
@@ -1565,14 +1578,9 @@ async function launchChromium(chromium, explicitPath, noSandbox = false, extra =
   }
 }
 
-export function discoverWebkitFallbackPaths() {
+export function discoverWebkitFallbackPaths(getHomedir = homedir) {
   const paths = [];
-  const cacheDirs = [
-    process.env.PLAYWRIGHT_BROWSERS_PATH,
-    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "ms-playwright") : null,
-    join(homedir(), "Library/Caches/ms-playwright"),
-    join(homedir(), ".cache/ms-playwright"),
-  ].filter(Boolean);
+  const cacheDirs = playwrightCacheDirs(getHomedir);
   for (const dir of cacheDirs) {
     if (!existsSync(dir)) continue;
     try {
@@ -7362,6 +7370,29 @@ export async function auditTextSpacingTorture(page, opts = {}) {
         st.textContent = docCss;
         (document.head || document.documentElement).appendChild(st);
       }
+      const sym = Symbol.for("__dsafTsAdoptedSheets");
+      let tracked = Object.getOwnPropertyDescriptor(window, sym)?.value;
+      if (!(tracked instanceof Set)) {
+        tracked = new Set();
+        try {
+          Object.defineProperty(window, sym, {
+            value: tracked,
+            configurable: true,
+            enumerable: false,
+            writable: true,
+          });
+        } catch {}
+      }
+      let sharedAdoptedSheet = null;
+      const getAdoptedSheet = () => {
+        if (sharedAdoptedSheet) return sharedAdoptedSheet;
+        if (typeof CSSStyleSheet !== "function") return null;
+        const sheet = new CSSStyleSheet();
+        if (typeof sheet.replaceSync !== "function") return null;
+        sheet.replaceSync(shadowCss);
+        sharedAdoptedSheet = sheet;
+        return sheet;
+      };
       const injectShadowRoots = (scope, seen = new Set()) => {
         if (!scope || typeof scope.querySelectorAll !== "function") return;
         for (const host of scope.querySelectorAll("*")) {
@@ -7374,6 +7405,22 @@ export async function auditTextSpacingTorture(page, opts = {}) {
             st.textContent = shadowCss;
             sr.appendChild(st);
           }
+          try {
+            if (sr.adoptedStyleSheets?.length > 0) {
+              const cur = Array.from(sr.adoptedStyleSheets);
+              if (!cur.some((s) => tracked.has(s))) {
+                const adopted = getAdoptedSheet();
+                if (adopted) {
+                  try {
+                    sr.adoptedStyleSheets = [...cur, adopted];
+                  } catch {
+                    sr.adoptedStyleSheets.push(adopted);
+                  }
+                  tracked.add(adopted);
+                }
+              }
+            }
+          } catch {}
           injectShadowRoots(sr, seen);
         }
       };
@@ -7403,6 +7450,39 @@ export async function auditTextSpacingTorture(page, opts = {}) {
           return out;
         };
         for (const st of queryAllDeep("#dsaf-wcag1412-style")) st.remove();
+        const sym = Symbol.for("__dsafTsAdoptedSheets");
+        const tracked = Object.getOwnPropertyDescriptor(window, sym)?.value;
+        if (tracked instanceof Set && tracked.size > 0) {
+          const seenRoots = new Set();
+          const cleanAdopted = (scope) => {
+            if (!scope || typeof scope.querySelectorAll !== "function") return;
+            for (const host of scope.querySelectorAll("*")) {
+              const sr = host.shadowRoot;
+              if (!sr || seenRoots.has(sr)) continue;
+              seenRoots.add(sr);
+              try {
+                if (sr.adoptedStyleSheets?.length > 0) {
+                  const cur = Array.from(sr.adoptedStyleSheets);
+                  const filtered = cur.filter((s) => !tracked.has(s));
+                  if (filtered.length !== cur.length) {
+                    try {
+                      sr.adoptedStyleSheets = filtered;
+                    } catch {
+                      for (let i = sr.adoptedStyleSheets.length - 1; i >= 0; i--) {
+                        if (tracked.has(sr.adoptedStyleSheets[i])) sr.adoptedStyleSheets.splice(i, 1);
+                      }
+                    }
+                  }
+                }
+              } catch {}
+              cleanAdopted(sr);
+            }
+          };
+          cleanAdopted(document);
+        }
+        try {
+          delete window[sym];
+        } catch {}
         for (const el of queryAllDeep("[data-dsaf-ts]")) el.removeAttribute("data-dsaf-ts");
         void document.documentElement.offsetHeight;
       })
@@ -7562,6 +7642,20 @@ export async function auditZoom200Resilience(page, opts = {}) {
       };
       const hasDirectText = (el) =>
         Array.from(el?.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || "").trim().length > 0);
+      const getProjectedText = (node, textSeen = new Set()) => {
+        if (!node || textSeen.has(node)) return "";
+        if (node.nodeType === 3) return node.textContent || "";
+        if (node.nodeType !== 1 && node.nodeType !== 11) return "";
+        if (node.tagName === "STYLE" || node.tagName === "SCRIPT") return "";
+        textSeen.add(node);
+        if (node.tagName === "SLOT" && typeof node.assignedNodes === "function") {
+          const assigned = node.assignedNodes({ flatten: true });
+          const nodes = assigned.length > 0 ? assigned : Array.from(node.childNodes || []);
+          return nodes.map((n) => getProjectedText(n, textSeen)).join("");
+        }
+        const children = node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes;
+        return Array.from(children || []).map((n) => getProjectedText(n, textSeen)).join("");
+      };
       const controls = [];
       const seen = new Set();
       let idx = 0;
@@ -7591,12 +7685,13 @@ export async function auditZoom200Resilience(page, opts = {}) {
           (clipY && el.scrollHeight > el.clientHeight + 3);
         const label = (el.textContent || el.getAttribute("aria-label") || el.tagName).trim().slice(0, 28);
         if (!isInteractive && !clipX && /^(nowrap|pre)$/.test(cs.whiteSpace)) {
+          const elText = getProjectedText(el).trim();
           // Nearest ancestor (max 4 levels) that hides horizontal overflow and exists only to hold this text.
           for (let a = nextParent(el), d = 0; a && a !== document.body && a !== document.documentElement && d < 4; a = nextParent(a), d++) {
             const ax = getComputedStyle(a).overflowX;
             if (ax === "auto" || ax === "scroll") break;
             if (ax !== "hidden" && ax !== "clip") continue;
-            if (a.clientWidth > 2 && (a.textContent || "").trim() === (el.textContent || "").trim()) {
+            if (a.clientWidth > 2 && elText && getProjectedText(a).trim() === elText) {
               a.setAttribute("data-dsaf-z2-anc", `${a.getAttribute("data-dsaf-z2-anc") || ""} ${id}`.trim());
             }
             break;
@@ -13529,6 +13624,8 @@ async function runSelfTest() {
     computeReducedMotionMaxDuration,
     decodePngRgba,
     diffWiring,
+    discoverChromeFallbackPaths,
+    discoverWebkitFallbackPaths,
     evaluateCvdPaletteDistinctness,
     evaluateDarkLightPatches,
     evaluateDiacriticAndInputHealth,
@@ -13577,6 +13674,7 @@ async function runSelfTest() {
     resolvePixelBehindFg,
     resolveStorybookUrls,
     runOptionalLighthouse,
+    safeHomedir,
     SHADOW_DOM_HELPER_SOURCE,
     sourceOverRgba,
     splitMaskSelectors,
@@ -14188,8 +14286,12 @@ async function main() {
         }
       };
       let needsAxeInject = true;
+      let skipAxeUntilNav = false;
       const onFrameNavigated = (frame) => {
-        if (frame === page.mainFrame()) needsAxeInject = true;
+        if (frame === page.mainFrame()) {
+          needsAxeInject = true;
+          skipAxeUntilNav = false;
+        }
       };
       const findVisibleEl = async (sel) => {
         for (const h of await page.$$(sel)) {
@@ -14817,55 +14919,76 @@ async function main() {
           const hoverFails = m.isMobile || effReadOnly || m.action ? [] : await auditFilledButtonHoverContrast(page);
           let axeViolations = [];
           let axeIncomplete = [];
-          if (axePath) {
+          if (axePath && !skipAxeUntilNav) {
             try {
               if (needsAxeInject) {
-                if (isCdpAttached && !cdpAxeStateSaved) {
-                  cdpAxeStateSaved = await page
-                    .evaluate(() => {
-                      const sym = Symbol.for("__dsafPrevAxe");
-                      if (!Object.getOwnPropertyDescriptor(window, sym)) {
-                        const desc = Object.getOwnPropertyDescriptor(window, "axe");
-                        Object.defineProperty(window, sym, {
-                          value: { existed: Boolean(desc), descriptor: desc || null },
-                          configurable: true,
-                          enumerable: false,
-                          writable: true,
-                        });
-                      }
-                      return true;
-                    })
-                    .catch(() => false);
-                }
-                const tagHandle = await page.addScriptTag({ path: axePath });
-                needsAxeInject = false;
-                if (isCdpAttached) {
-                  cdpInjectedAxe = true;
-                  if (tagHandle) {
-                    await tagHandle.evaluate((el) => el.setAttribute("data-dsaf-injected-axe", "1")).catch(() => {});
+                const prep = await page
+                  .evaluate((savePrev) => {
+                    const sym = Symbol.for("__dsafPrevAxe");
+                    const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                    const alreadySaved = savePrev && Boolean(Object.getOwnPropertyDescriptor(window, sym));
+                    if (
+                      !alreadySaved &&
+                      desc &&
+                      !desc.configurable &&
+                      (!desc.writable || typeof desc.get === "function" || typeof desc.set === "function")
+                    ) {
+                      return { skip: true, saved: false };
+                    }
+                    if (savePrev && !alreadySaved) {
+                      Object.defineProperty(window, sym, {
+                        value: { existed: Boolean(desc), descriptor: desc || null },
+                        configurable: true,
+                        enumerable: false,
+                        writable: true,
+                      });
+                    }
+                    if (desc && desc.configurable) {
+                      try {
+                        delete window.axe;
+                      } catch {}
+                    }
+                    return { skip: false, saved: Boolean(savePrev) };
+                  }, isCdpAttached)
+                  .catch(() => null);
+                if (prep?.saved) cdpAxeStateSaved = true;
+                if (prep?.skip) {
+                  skipAxeUntilNav = true;
+                } else if (!prep && isCdpAttached) {
+                  throw new Error("Failed to snapshot window.axe before CDP injection.");
+                } else {
+                  const tagHandle = await page.addScriptTag({ path: axePath });
+                  needsAxeInject = false;
+                  if (isCdpAttached) {
+                    cdpInjectedAxe = true;
+                    if (tagHandle) {
+                      await tagHandle.evaluate((el) => el.setAttribute("data-dsaf-injected-axe", "1")).catch(() => {});
+                    }
                   }
                 }
               }
-              axeViolations = await page.evaluate(async () => {
-                const res = await window.axe.run(
-                  { include: [["html"]], exclude: [["nextjs-portal"], ["vite-error-overlay"], ["[data-nextjs-toast]"], ["[data-nextjs-dialog-overlay]"], ["#__next-build-indicator"]] },
-                  { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa", "best-practice"] }, preload: false }
-                );
-                const slim = (v) => ({
-                  id: v.id,
-                  impact: v.impact,
-                  count: v.nodes.length,
-                  help: v.help,
-                  helpUrl: v.helpUrl,
-                  tags: v.tags,
-                  // Q3 (0.19): best-practice rules are advice, not WCAG failures -> reported at Reflex, never gate.
-                  gate: !v.tags.includes("best-practice"),
-                  nodes: v.nodes.slice(0, 10).map((n) => n.target.flat().join(" ")),
+              if (!skipAxeUntilNav) {
+                axeViolations = await page.evaluate(async () => {
+                  const res = await window.axe.run(
+                    { include: [["html"]], exclude: [["nextjs-portal"], ["vite-error-overlay"], ["[data-nextjs-toast]"], ["[data-nextjs-dialog-overlay]"], ["#__next-build-indicator"]] },
+                    { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa", "best-practice"] }, preload: false }
+                  );
+                  const slim = (v) => ({
+                    id: v.id,
+                    impact: v.impact,
+                    count: v.nodes.length,
+                    help: v.help,
+                    helpUrl: v.helpUrl,
+                    tags: v.tags,
+                    // Q3 (0.19): best-practice rules are advice, not WCAG failures -> reported at Reflex, never gate.
+                    gate: !v.tags.includes("best-practice"),
+                    nodes: v.nodes.slice(0, 10).map((n) => n.target.flat().join(" ")),
+                  });
+                  return { violations: res.violations.map(slim), incomplete: res.incomplete.map(slim) };
                 });
-                return { violations: res.violations.map(slim), incomplete: res.incomplete.map(slim) };
-              });
-              axeIncomplete = axeViolations.incomplete;
-              axeViolations = axeViolations.violations;
+                axeIncomplete = axeViolations.incomplete;
+                axeViolations = axeViolations.violations;
+              }
             } catch (axeErr) {
               axeViolations = [{ id: "axe-execution-error", impact: "serious", count: 1, detail: axeErr?.message || String(axeErr) }];
             }
@@ -15469,6 +15592,11 @@ async function main() {
                 } catch {}
                 if (prev && prev.existed && prev.descriptor) {
                   try {
+                    if (prev.descriptor.configurable) {
+                      try {
+                        delete window.axe;
+                      } catch {}
+                    }
                     Object.defineProperty(window, "axe", prev.descriptor);
                   } catch {
                     if ("value" in prev.descriptor) {
@@ -15477,11 +15605,13 @@ async function main() {
                       } catch {}
                     }
                   }
-                } else {
+                } else if (prev && !prev.existed) {
                   try {
                     delete window.axe;
                   } catch {
-                    window.axe = undefined;
+                    try {
+                      window.axe = undefined;
+                    } catch {}
                   }
                 }
               })

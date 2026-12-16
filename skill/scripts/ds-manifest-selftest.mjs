@@ -747,6 +747,102 @@ export function runSelfTest({
       assert.equal(emptyManifestPos.status, 2, "S8-30: empty positional in manifest mode must exit 2");
       const validRulesPos = spawnSync(process.execPath, [dsCliPath, "--mode", "rules", repo, "--json"], { encoding: "utf8" });
       assert.equal(validRulesPos.status, 0, `S8-30 control: valid directory positional under --mode rules must exit 0: ${validRulesPos.stderr}`);
+
+      // S12-15: precollectedFiles ciFs/canonParent fallback in auditComponentParity + findLlmsRoute & symlink exclusion parity
+      const s1215SymCase = join(scratch, "s1215-sym-parity");
+      mkdirSync(join(s1215SymCase, "other"), { recursive: true });
+      mkdirSync(join(s1215SymCase, "src/components/Card"), { recursive: true });
+      writeFileSync(join(s1215SymCase, "other/Card.tsx"), "export const Card = () => <div />;\n");
+      if (trySymlink("../../../other/Card.tsx", join(s1215SymCase, "src/components/Card/Card.tsx"), "file")) {
+        const s1215Canon = safeReal(s1215SymCase) || s1215SymCase;
+        const symCardAbs = join(s1215Canon, "src/components/Card/Card.tsx");
+        const walkSymParity = auditComponentParity(s1215SymCase, { mode: "S" });
+        assert.equal(walkSymParity.totalComponents, 0, "S12-15(b) baseline: walk skips symlinked component");
+        const preSymFlag = auditComponentParity(s1215SymCase, {
+          mode: "S",
+          precollectedFiles: [{ abs: symCardAbs, isSymlink: true }],
+        });
+        assert.equal(preSymFlag.totalComponents, 0, "S12-15(b): isSymlink:true precollectedFile must match walk (0 components)");
+        const preSymPath = auditComponentParity(s1215SymCase, {
+          mode: "S",
+          precollectedFiles: [{ abs: symCardAbs, isSymlink: false }],
+        });
+        assert.equal(preSymPath.totalComponents, 0, "S12-15(b): symlinked file with isSymlink:false must still be excluded");
+      }
+      writeFileSync(join(s1215SymCase, "src/components/RealBtn.tsx"), "export const RealBtn = () => <button />;\n");
+      const s1215CanonCtrl = safeReal(s1215SymCase) || s1215SymCase;
+      assert.equal(
+        auditComponentParity(s1215SymCase, {
+          mode: "S",
+          precollectedFiles: [join(s1215CanonCtrl, "src/components/RealBtn.tsx")],
+        }).totalComponents,
+        1,
+        "S12-15(b) control: regular component file matches walk"
+      );
+
+      // S12-15(a): canonParent + case-insensitive FS (darwin/win32) fallback in auditComponentParity & findLlmsRoute
+      const s1215Host = join(scratch, "s1215-host");
+      const s1215Repo = join(s1215Host, "myrepo");
+      const s1215LinkHost = join(scratch, "s1215-link-host");
+      const s1215Escape = join(s1215Host, "myrepo2");
+      mkdirSync(join(s1215Repo, "src/components"), { recursive: true });
+      mkdirSync(join(s1215Repo, "src/app/llms.txt"), { recursive: true });
+      mkdirSync(join(s1215Escape, "src/components"), { recursive: true });
+      mkdirSync(join(s1215Escape, "src/app/llms.txt"), { recursive: true });
+      writeFileSync(join(s1215Repo, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s1215Repo, "src/app/llms.txt/route.ts"), "export function GET() { return new Response('ok'); }\n");
+      writeFileSync(join(s1215Escape, "src/components/Evil.tsx"), "export const Evil = () => <div />;\n");
+      writeFileSync(join(s1215Escape, "src/app/llms.txt/route.ts"), "export function GET() { return new Response('evil'); }\n");
+      const s1215RepoCanon = safeReal(s1215Repo) || s1215Repo;
+      if (trySymlink(resolve(s1215Host), s1215LinkHost, "dir")) {
+        const parentLinkFiles = [
+          join(s1215LinkHost, "myrepo/src/components/Button.tsx"),
+          join(s1215LinkHost, "myrepo/src/app/llms.txt/route.ts"),
+        ];
+        assert.equal(
+          auditComponentParity(s1215RepoCanon, { mode: "S", precollectedFiles: parentLinkFiles }).totalComponents,
+          1,
+          "S12-15(a): canonParent fallback resolves symlinked ancestor path in auditComponentParity"
+        );
+        assert.equal(
+          checkLlmsTxt(s1215RepoCanon, { mode: "S", precollectedFiles: parentLinkFiles }).present,
+          true,
+          "S12-15(a): canonParent fallback detects llms.txt route via findLlmsRoute"
+        );
+      }
+      if (process.platform === "darwin" || process.platform === "win32") {
+        const s1215HostCanon = safeReal(s1215Host) || s1215Host;
+        const upperPre = [
+          {
+            abs: join(s1215HostCanon, "MYREPO/src/components/Button.tsx"),
+            real: join(s1215HostCanon, "MYREPO/src/components/Button.tsx"),
+          },
+          {
+            abs: join(s1215HostCanon, "MYREPO/src/app/llms.txt/route.ts"),
+            real: join(s1215HostCanon, "MYREPO/src/app/llms.txt/route.ts"),
+          },
+        ];
+        const ciParity = auditComponentParity(s1215RepoCanon, { mode: "S", precollectedFiles: upperPre });
+        assert.equal(ciParity.totalComponents, 1, "S12-15(a): case-variant repo dirname in precollectedFiles must retain Button.tsx");
+        assert.equal(ciParity.components[0]?.parity?.aiManifest, true);
+        assert.equal(
+          checkLlmsTxt(s1215RepoCanon, { mode: "S", precollectedFiles: upperPre }).present,
+          true,
+          "S12-15(a): case-variant repo dirname in precollectedFiles must detect llms.txt route"
+        );
+        const escCasePre = [
+          {
+            abs: join(s1215HostCanon, "MYREPO2/src/components/Evil.tsx"),
+            real: join(s1215HostCanon, "MYREPO2/src/components/Evil.tsx"),
+          },
+          {
+            abs: join(s1215HostCanon, "MYREPO2/src/app/llms.txt/route.ts"),
+            real: join(s1215HostCanon, "MYREPO2/src/app/llms.txt/route.ts"),
+          },
+        ];
+        assert.equal(auditComponentParity(s1215RepoCanon, { mode: "S", precollectedFiles: escCasePre }).totalComponents, 0, "S12-15(a) control: sibling MYREPO2 stays rejected");
+        assert.equal(checkLlmsTxt(s1215RepoCanon, { mode: "S", precollectedFiles: escCasePre }).present, false, "S12-15(a) control: sibling MYREPO2 route stays rejected");
+      }
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);

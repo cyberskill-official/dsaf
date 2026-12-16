@@ -779,7 +779,7 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   };
 }
 
-const CMD_TARGET_SRC = String.raw`(@cyberskill\/dsaf@[^\s"'\`\\/]+|dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)`;
+const CMD_TARGET_SRC = String.raw`(@cyberskill\/dsaf@[^\s"'\`\\/]+|dsaf-hook\.mjs|dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)`;
 const CMD_SEP_ESC_SRC = String.raw`(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+`;
 const CMD_TAIL_ESC_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_ESC_SRC}(?:--${CMD_SEP_ESC_SRC})?`;
 const CMD_SEP_PLAIN_SRC = String.raw`(?:\\\r?\n|\s)+`;
@@ -805,15 +805,14 @@ function isOddBackslashControlBoundary(text, idx) {
 function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false, isSingleToken = false) {
   if (idx === 0) return true;
   const prev = text[idx - 1];
+  const isCmdBoundaryChar = (ch) => /[\s"'`;|&<>()]/.test(ch);
   if (isPkgSpec) {
-    if (!/[A-Za-z0-9_.@\\/-]/.test(prev)) return true;
+    if (isCmdBoundaryChar(prev)) return true;
     return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
   }
   if (prev !== "/" && prev !== "\\") {
-    if (/[A-Za-z0-9_.@-]/.test(prev)) {
-      return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
-    }
-    return true;
+    if (isCmdBoundaryChar(prev)) return true;
+    return allowBackslashControl && isOddBackslashControlBoundary(text, idx);
   }
 
   let rawSegs;
@@ -846,10 +845,108 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
       return bs % 2 === 1;
     };
 
+    const isOpeningQuoteAt = (qIdx, qChar, qBs) => {
+      const lineStart = Math.max(0, text.lastIndexOf("\n", qIdx - 1) + 1);
+      let p = lineStart;
+      let inYamlSq = false;
+      if (allowBackslashControl) {
+        if (lineStart === 0 && text[0] === '"') p = 1;
+      } else {
+        const lineHead = text.slice(lineStart, qIdx);
+        const yamlSqM = /^[ \t]*(?:(?:-[ \t]+)+(?:[^'"#\n]*?:[ \t]+)?|[^'"#\n]*?:[ \t]+)'(?!')/.exec(lineHead);
+        if (yamlSqM) {
+          p = lineStart + yamlSqM[0].length;
+          inYamlSq = true;
+        }
+      }
+      const stack = [];
+      while (p <= qIdx) {
+        const c = text[p];
+        if (c === "\\") {
+          let bs = 0;
+          while (p + bs <= qIdx && text[p + bs] === "\\") bs++;
+          const after = p + bs <= qIdx ? text[p + bs] : "";
+          if (after === '"') {
+            const hitTarget = p + bs === qIdx;
+            if (allowBackslashControl) {
+              if (bs % 2 === 1) {
+                const top = stack[stack.length - 1];
+                if (top && top.ch === '"' && top.bs === bs) {
+                  stack.pop();
+                  if (hitTarget) return false;
+                } else {
+                  stack.push({ ch: '"', bs });
+                  if (hitTarget) return true;
+                }
+              }
+            } else {
+              const effBs = bs % 2 === 1 ? bs : 0;
+              const top = stack[stack.length - 1];
+              if (top && top.ch === '"' && top.bs === effBs) {
+                stack.pop();
+                if (hitTarget) return false;
+              } else {
+                stack.push({ ch: '"', bs: effBs });
+                if (hitTarget) return true;
+              }
+            }
+            p += bs + 1;
+            continue;
+          }
+          if (allowBackslashControl && (after === "n" || after === "r" || after === "t") && bs % 2 === 1) {
+            p += bs + 1;
+            continue;
+          }
+          if (!allowBackslashControl && stack.length > 0 && stack[stack.length - 1].ch === "'") {
+            p += bs;
+            continue;
+          }
+          p += bs + (p + bs <= qIdx ? 1 : 0);
+          continue;
+        }
+        if (inYamlSq && c === "'" && p + 1 <= qIdx && text[p + 1] === "'") {
+          const top = stack[stack.length - 1];
+          const hitTarget = p === qIdx || p + 1 === qIdx;
+          if (!top) {
+            stack.push({ ch: "'", bs: 0 });
+            if (hitTarget) return true;
+          } else if (top.ch === "'" && top.bs === 0) {
+            stack.pop();
+            if (hitTarget) return false;
+          } else if (hitTarget) {
+            return true;
+          }
+          p += 2;
+          continue;
+        }
+        if (c === '"' || c === "'" || c === "`") {
+          const top = stack[stack.length - 1];
+          const hitTarget = p === qIdx;
+          if (!top) {
+            stack.push({ ch: c, bs: 0 });
+            if (hitTarget) return true;
+          } else if (top.ch === c && top.bs === 0) {
+            stack.pop();
+            if (hitTarget) return false;
+          } else if (top.ch === '"' && c === "`") {
+            stack.push({ ch: c, bs: 0 });
+            if (hitTarget) return true;
+          } else if (hitTarget) {
+            return true;
+          }
+          p++;
+          continue;
+        }
+        p++;
+      }
+      return true;
+    };
+
     const segs = [];
     let pos = idx;
     let inOuterQuote = Boolean(closeQuote);
     let innerQuote = null;
+    let innerQuoteBs = 0;
     while (pos > 0 && segs.length < 64) {
       let sepCount = 0;
       while (pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) {
@@ -857,104 +954,133 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
         sepCount++;
       }
       if (sepCount === 0) break;
-      const end = pos;
-      let nextPosAfterQuote = -1;
-      let stoppedAtQuote = false;
+      const segParts = [];
+      let stopAll = false;
       while (pos > 0) {
         const ch = text[pos - 1];
         if (ch === "/" || ch === "\\") {
           if (innerQuote) {
+            segParts.push(ch);
             pos--;
             continue;
+          }
+          if (ch === "\\" && allowBackslashControl && !inOuterQuote && segParts.length > 0) {
+            const tailCh = segParts[segParts.length - 1];
+            if (tailCh === "n" || tailCh === "r" || tailCh === "t") {
+              let bs = 0;
+              for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+              const rest = segParts.slice(0, -1).reverse().join("");
+              if (
+                bs % 2 === 1 &&
+                rest.length > 0 &&
+                (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === ".." || rest === "dsaf" || rest === "bin")
+              ) {
+                segParts.pop();
+                stopAll = true;
+              }
+            }
           }
           break;
         }
         if (inOuterQuote) {
           if (ch === "\n" || ch === "\r") {
             inOuterQuote = false;
+            stopAll = true;
             break;
           }
           if (closeQuote === '""') {
             if (ch === '"' && pos >= 2 && text[pos - 2] === '"' && !isEscapedAt(pos - 2)) {
               inOuterQuote = false;
-              stoppedAtQuote = true;
-              nextPosAfterQuote = pos - 2;
-              break;
+              pos -= 2;
+              continue;
             }
           } else if (closeQuote === "''") {
             if (ch === "'" && pos >= 2 && text[pos - 2] === "'") {
               inOuterQuote = false;
-              stoppedAtQuote = true;
-              nextPosAfterQuote = pos - 2;
-              break;
+              pos -= 2;
+              continue;
             }
           } else if (ch === closeQuote) {
             let bs = 0;
             for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
             if (bs === closeBs) {
               inOuterQuote = false;
-              stoppedAtQuote = true;
-              nextPosAfterQuote = pos - 1 - bs;
-              break;
+              pos = pos - 1 - bs;
+              continue;
             }
           }
+          segParts.push(ch);
           pos--;
           continue;
         }
         if (innerQuote) {
-          if (ch === innerQuote && !isEscapedAt(pos - 1)) {
+          if (ch === "\n" || ch === "\r") {
             innerQuote = null;
+            stopAll = true;
+            break;
           }
+          if (ch === innerQuote) {
+            let bs = 0;
+            for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+            if (bs === innerQuoteBs) {
+              innerQuote = null;
+              pos = pos - 1 - bs;
+              continue;
+            }
+          }
+          segParts.push(ch);
           pos--;
           continue;
         }
-        if ((ch === '"' || ch === "'" || ch === "`") && !isEscapedAt(pos - 1)) {
-          if (pos === end) {
+        if (ch === '"' || ch === "'" || ch === "`") {
+          let bs = 0;
+          for (let k = pos - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+          const isQuoteChar = ch === '"' ? bs === 0 || bs % 2 === 1 : bs === 0;
+          if (isQuoteChar) {
+            const qIdx = pos - 1;
+            const qLeft = qIdx - bs;
+            const beforeQ = qLeft > 0 ? text[qLeft - 1] : "";
+            if ((qLeft === 0 || /[\s;|&<>(:,\[{]/.test(beforeQ)) && isOpeningQuoteAt(qIdx, ch, bs)) {
+              stopAll = true;
+              break;
+            }
             innerQuote = ch;
-            pos--;
+            innerQuoteBs = bs;
+            pos = qLeft;
             continue;
           }
+        }
+        if (ch === "\n" || ch === "\r") {
+          stopAll = true;
           break;
         }
-        if (ch === "\n" || ch === "\r") break;
         if (ch === " " || ch === "\t") {
           if (ch === " " && !allowBackslashControl && isEscapedAt(pos - 1)) {
+            segParts.push(" ", "\\");
             pos -= 2;
             continue;
           }
+          stopAll = true;
           break;
         }
         if ((ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">") && !isEscapedAt(pos - 1)) {
+          stopAll = true;
           break;
         }
         if (ch === "(" && !isEscapedAt(pos - 1) && (pos - 1 === 0 || /[\s;|&<>(]/.test(text[pos - 2]))) {
+          stopAll = true;
           break;
         }
+        segParts.push(ch);
         pos--;
       }
-      if (allowBackslashControl && pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
-        let bs = 0;
-        for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
-        const rest = text.slice(pos + 1, end);
-        if (
-          bs % 2 === 1 &&
-          end - pos > 1 &&
-          (rest[0] === "@" || rest === ".pnpm" || rest === ".bin" || rest === "node_modules" || rest === "." || rest === ".." || rest === "dsaf" || rest === "bin")
-        ) {
-          pos++;
-        }
-      }
-      const seg = text.slice(pos, end);
-      if (!seg) break;
-      segs.push(seg);
-      if (stoppedAtQuote) {
-        if (nextPosAfterQuote > 0 && (text[nextPosAfterQuote - 1] === "/" || text[nextPosAfterQuote - 1] === "\\")) {
-          pos = nextPosAfterQuote;
-          continue;
-        }
+      const seg = segParts.reverse().join("");
+      if (seg) {
+        segs.push(seg);
+      } else if (stopAll || pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) {
         break;
       }
-      if (pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
+      if (stopAll || pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
     }
     if (segs.length === 0) return false;
     if (segs.length >= 64 && pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) return false;
@@ -1054,11 +1180,11 @@ const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"
 const DOCTOR_HOOK_PKG_RUNNERS = new Set([
   "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
   "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
-  "nice", "timeout", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
+  "nice", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
 ]);
 const DOCTOR_HOOK_SCRIPT_RUNNERS = new Set([
   "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
-  "pnpx", "bunx", "command", "exec", "nohup", "nice", "timeout", "time",
+  "pnpx", "bunx", "command", "exec", "nohup", "nice", "time",
   "sudo", "doas", "dotenv", "dotenvx", "direnv",
 ]);
 
@@ -1100,7 +1226,7 @@ function isValidDoctorHookCommand(command) {
       const hasHookArg =
         (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
         (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
-      const candidate = w.unquotedBackslash ? w.raw : w.val;
+      const candidate = w.unquotedBackslash && (process.platform === "win32" || !w.raw.includes("/")) ? w.raw : w.val;
       if (!candidate || /[\s\r\n]/.test(candidate)) continue;
       const hookScriptM = /(?:^|[\\/])(dsaf-hook\.mjs)$/i.exec(candidate);
       if (hookScriptM) {
@@ -1128,7 +1254,10 @@ function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
   cmdRe.lastIndex = 0;
   let m;
   while ((m = cmdRe.exec(text)) !== null) {
-    if (hasValidDsafCommandPrefix(text, m.index, m[1].startsWith("@"), allowBackslashControl)) return true;
+    const target = m[1].toLowerCase();
+    if (hasValidDsafCommandPrefix(text, m.index, target.startsWith("@"), allowBackslashControl, target === "dsaf-hook.mjs")) {
+      return true;
+    }
   }
   return false;
 }
@@ -1168,8 +1297,8 @@ function splitYamlDoubleQuotedScalars(raw) {
     }
 
     const leadingIndent = (/^ */.exec(code)?.[0] || "").length;
-    const isDocMarker = /^(?:---|\.\.\.)(?:\s|$)/.test(code.slice(leadingIndent));
-    if (leadingIndent === 0 && isDocMarker) {
+    const isDocMarker = leadingIndent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(code);
+    if (isDocMarker) {
       if (activeQuote === '"') {
         otherParts.push(dqBuf);
         dqBuf = "";
@@ -1189,7 +1318,7 @@ function splitYamlDoubleQuotedScalars(raw) {
         pendingParentIndent = null;
       }
     }
-    if (activeQuote === null && flowDepth === 0 && isDocMarker) {
+    if (activeQuote === null && flowDepth === 0 && leadingIndent === 0 && isDocMarker) {
       plainParentIndent = null;
       pendingParentIndent = null;
       otherParts.push(code, eol);
@@ -1351,6 +1480,8 @@ function splitYamlDoubleQuotedScalars(raw) {
       } else if (canStartScalar && (seenMappingColon || sawSeqDash)) {
         plainParentIndent = null;
         pendingParentIndent = lineNodeIndent;
+      } else if (pendingParentIndent !== null && canStartScalar && !seenMappingColon && !sawSeqDash) {
+        plainParentIndent = null;
       } else {
         plainParentIndent = null;
         pendingParentIndent = null;
@@ -1650,7 +1781,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       if (raw === null) return false;
       const active = stripYamlComments(raw);
       return (
-        /(?:(?<![A-Za-z0-9_@./\\-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs)/i.test(
+        /(?:(?<![A-Za-z0-9_@./\\-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs)/i.test(
           active
         ) || hasMatchingDsafWorkflowCommand(raw)
       );

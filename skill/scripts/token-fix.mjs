@@ -19,7 +19,7 @@
  * Zero external dependencies.
  */
 
-import { extractRealStyleBlocks, hasSortedSpanAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
 import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
 
@@ -217,7 +217,7 @@ function skipBraceExprInTag(s, openIdx) {
       continue;
     }
     if (ch === "(") {
-      pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(openIdx + 1, i - 24), i)));
+      pStack.push(isCtrlParenAt(s, i, openIdx + 1, false, true, false));
       lastSig = "(";
       lastWord = "";
       i++;

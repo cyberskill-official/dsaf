@@ -7129,7 +7129,7 @@ export const Logo = () => (
         r9CheckerSrc.slice(0, preHelperEnd) +
         "\nconst weakWaivers = new Map();\nlet scanRel = \"\";\n" +
         r9CheckerSrc.slice(midHelperStart, midHelperEnd) +
-        "\nexport { GUARDRAIL_DELIM_CACHE, findBalancedDelimEnd, extractJsStringChunks, extractJsValueBranches, isTokenizedColorFnExpr, hasUntokenizedColorFnExpr, findSvgBlockRanges, stripComments, getJsNonCodeSpans, maskCssNonColorHashes, extractTailwindClassAnalysis, countStyleColorsUnwaived, collectWaivedReflexLines };\n";
+        "\nexport { GUARDRAIL_DELIM_CACHE, findBalancedDelimEnd, extractJsStringChunks, extractJsValueBranches, isTokenizedColorFnExpr, hasUntokenizedColorFnExpr, findSvgBlockRanges, stripComments, getJsNonCodeSpans, maskCssNonColorHashes, extractTailwindClassAnalysis, countStyleColorsUnwaived, collectWaivedReflexLines, parseJsxOpenTagAt, scanNonRecursiveJsxOpenTag, computeMarkupRegions };\n";
       writeFileSync(r9LibPath, r9LibSrc);
       const r9Lib = await import(pathToFileURL(r9LibPath).href);
 
@@ -7436,9 +7436,12 @@ export const Logo = () => (
           assert.equal(r9Lib.findBalancedDelimEnd(sParen, pOpen, "(", ")", true), sParen.length - 1, "C10-02: call 2 cached outer '(' matches call 1");
           assert.equal(r9Lib.findBalancedDelimEnd(sParen, pOpen, "(", ")", true), sParen.length - 1, "C10-02: call 3 cached outer '(' matches call 1");
           assert.equal(r9Lib.findBalancedDelimEnd(sParen + " ", pOpen, "(", ")", true), sParen.length - 1, "C10-02: uncached outer '(' matches cached");
-          assert.equal(r9Lib.findBalancedDelimEnd(sParen, pInner, "(", ")", true), -1, "C10-02: call 1 inner unclosed JSX '(' returns -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParen, pInner, "(", ")", true), -1, "C10-02: call 1 cached-by-outer inner unclosed JSX '(' returns -1");
           assert.equal(r9Lib.findBalancedDelimEnd(sParen, pInner, "(", ")", true), -1, "C10-02: call 2 cached inner unclosed JSX '(' returns -1");
-          assert.equal(r9Lib.findBalancedDelimEnd(sParen + " ", pInner, "(", ")", true), -1, "C10-02: uncached inner unclosed JSX '(' returns -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParen + " ", pInner, "(", ")", true), -1, "C12-17: cache-hit inner unclosed JSX '(' from outer scan returns -1");
+          const sParenUnclosedFresh = sParenUnclosed + "  ";
+          assert.equal(r9Lib.GUARDRAIL_DELIM_CACHE.has(sParenUnclosedFresh), false, "C12-17: fresh unclosed '(' string is genuinely uncached");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParenUnclosedFresh, pInner, "(", ")", true), -1, "C12-17: genuinely uncached unclosed '(' returns -1");
           assert.equal(r9Lib.findBalancedDelimEnd(sParenUnclosed, pOpen, "(", ")", true), -1, "C10-02: call 1 unclosed outer '(' returns -1");
           assert.equal(r9Lib.findBalancedDelimEnd(sParenUnclosed, pOpen, "(", ")", true), -1, "C10-02: call 2 cached unclosed outer '(' returns -1");
           assert.equal(r9Lib.findBalancedDelimEnd(sParenUnclosed + " ", pOpen, "(", ")", true), -1, "C10-02: uncached unclosed outer '(' returns -1");
@@ -7446,17 +7449,23 @@ export const Logo = () => (
           assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bOpen, "[", "]", true), sBrack.length - 1, "C10-02: call 1 outer '[' closes after JSX '}' discards inner '['");
           assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bOpen, "[", "]", true), sBrack.length - 1, "C10-02: call 2 cached outer '[' matches call 1");
           assert.equal(r9Lib.findBalancedDelimEnd(sBrack + " ", bOpen, "[", "]", true), sBrack.length - 1, "C10-02: uncached outer '[' matches cached");
-          assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bInner, "[", "]", true), -1, "C10-02: call 1 inner unclosed JSX '[' returns -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bInner, "[", "]", true), -1, "C10-02: call 1 cached-by-outer inner unclosed JSX '[' returns -1");
           assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bInner, "[", "]", true), -1, "C10-02: call 2 cached inner unclosed JSX '[' returns -1");
-          assert.equal(r9Lib.findBalancedDelimEnd(sBrack + " ", bInner, "[", "]", true), -1, "C10-02: uncached inner unclosed JSX '[' returns -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrack + " ", bInner, "[", "]", true), -1, "C12-17: cache-hit inner unclosed JSX '[' from outer scan returns -1");
+          const sBrackUnclosedFresh = pad + "foo[<div>{ [1 }</div>  ";
+          assert.equal(r9Lib.GUARDRAIL_DELIM_CACHE.has(sBrackUnclosedFresh), false, "C12-17: fresh unclosed '[' string is genuinely uncached");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrackUnclosedFresh, bInner, "[", "]", true), -1, "C12-17: genuinely uncached unclosed '[' returns -1");
 
           assert.equal(r9Lib.findBalancedDelimEnd(sNested, nOpen, "(", ")", true), sNested.length - 1, "C10-02: call 1 nested outer '(' closes cleanly");
           assert.equal(r9Lib.findBalancedDelimEnd(sNested, nOpen, "(", ")", true), sNested.length - 1, "C10-02: call 2 cached nested outer '(' matches call 1");
           assert.equal(r9Lib.findBalancedDelimEnd(sNested + " ", nOpen, "(", ")", true), sNested.length - 1, "C10-02: uncached nested outer '(' matches cached");
           assert.equal(r9Lib.findBalancedDelimEnd(sNested, nMid, "(", ")", true), sNested.length - 3, "C10-02: cached middle '(' closes cleanly");
-          assert.equal(r9Lib.findBalancedDelimEnd(sNested + " ", nMid, "(", ")", true), sNested.length - 3, "C10-02: uncached middle '(' matches cached");
-          assert.equal(r9Lib.findBalancedDelimEnd(sNested, nInner, "(", ")", true), -1, "C10-02: inner unclosed JSX '(' returns -1");
-          assert.equal(r9Lib.findBalancedDelimEnd(sNested + " ", nInner, "(", ")", true), -1, "C10-02: uncached inner unclosed JSX '(' returns -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sNested + " ", nMid, "(", ")", true), sNested.length - 3, "C12-17: cache-hit middle '(' from outer scan matches cached");
+          assert.equal(r9Lib.findBalancedDelimEnd(sNested, nInner, "(", ")", true), -1, "C10-02: cached-by-outer inner unclosed JSX '(' returns -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sNested + " ", nInner, "(", ")", true), -1, "C12-17: cache-hit inner unclosed JSX '(' from outer scan returns -1");
+          const sNestedUnclosedFresh = pad + "foo( (<div>{ (1 }</div>  ";
+          assert.equal(r9Lib.GUARDRAIL_DELIM_CACHE.has(sNestedUnclosedFresh), false, "C12-17: fresh unclosed nested '(' string is genuinely uncached");
+          assert.equal(r9Lib.findBalancedDelimEnd(sNestedUnclosedFresh, nInner, "(", ")", true), -1, "C12-17: genuinely uncached unclosed nested '(' returns -1");
 
           const sParenOk = pad + "foo(<div>{ (1) }</div>)";
           const sBrackOk = pad + "foo[<div>{ [1] }</div>]";
@@ -7886,6 +7895,234 @@ export const Logo = () => (
           const r1110CtrlStyle = runR9File("c1110-ctrl-style", "RelGtLiveStyle.tsx", 'const x = a > \'til\'; export const C = () => <div style={{ color: "#ff00aa" }} />;\n');
           assert.equal(r1110CtrlStyle.status, 1, "C11-10 control: live style color after a > 'til' still flags styleColors=1");
           assert.match(r1110CtrlStyle.stdout, /styleColors=1\b/);
+        }
+      }
+
+      // Round 12 regressions, clean controls & performance assertions (C12-04..C12-07, C12-14..C12-15)
+      {
+        // C12-04: O(N) skipVueMustache on closed quote with {{ + trailing different-quote "}} and escaped backticks
+        {
+          const bt = String.fromCharCode(96);
+          const vueNl16k = "<svg>" + "{{ '{{a\n".repeat(16000) + '"}}</svg>';
+          const vueClosed16k = "<svg>" + "{{ '{{a' ".repeat(16000) + '"}}</svg>';
+          const vueEscBt16k = `<svg>{{ ${bt} ` + `\\${bt} {{ `.repeat(16000) + '"}}</svg>';
+          const t1204 = performance.now();
+          assert.deepEqual(r9Lib.findSvgBlockRanges(vueNl16k, true, ".vue"), [{ start: 0, end: vueNl16k.length }], "C12-04: 16k newline-closed quote with {{ before trailing \"}} finds SVG range");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(vueClosed16k, true, ".vue"), [{ start: 0, end: vueClosed16k.length }], "C12-04: 16k closed quote with {{ before trailing \"}} finds SVG range");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(vueEscBt16k, true, ".vue"), [{ start: 0, end: vueEscBt16k.length }], "C12-04: 16k escaped backtick {{ before trailing \"}} finds SVG range");
+          const dt1204 = performance.now() - t1204;
+          assert.ok(dt1204 <= 5000, `C12-04: in-process 16k vue mustache scans took ${dt1204.toFixed(1)}ms (> 5000ms)`);
+
+          const r1204Bad = runR9File("c1204-bad", "VueClosedQuoteMust16kBad.vue", `<template>\n${vueNl16k}\n<div style="color: #ff00aa" /></template>\n`);
+          assert.equal(r1204Bad.status, 1, `C12-04: violation after closed-quote mustache SVG must flag styleColors=1: ${r1204Bad.stdout}`);
+          assert.match(r1204Bad.stdout, /styleColors=1\b/);
+          assert.ok(r1204Bad.dt <= 15000, `C12-04 bad child took ${r1204Bad.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1204Clean = runR9File("c1204-clean", "VueClosedQuoteMust16kClean.vue", `<template>\n${vueNl16k}\n<div style="color: var(--c)" /></template>\n`);
+          assert.equal(r1204Clean.status, 0, `C12-04 control: tokenized div after 16k mustache SVG passes: ${r1204Clean.stdout}`);
+          assert.ok(r1204Clean.dt <= 15000, `C12-04 clean child took ${r1204Clean.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1204CtrlClose = runR9File("c1204-ctrl-close", "VueQuotedSvgClose.vue", '<template><svg>{{ "</svg>" }}</svg><div style="color: #ff00aa" /></template>\n');
+          assert.equal(r1204CtrlClose.status, 1, "C12-04 control: quoted </svg> inside {{ ... }} must stay inside SVG while following div flags");
+          assert.match(r1204CtrlClose.stdout, /styleColors=1\b.*\bsvgColors=0\b/);
+        }
+
+        // C12-05: O(N log N) countStyleColorsUnwaived on depth-2500/3000 color-mix / light-dark with var(--a, #hex)
+        {
+          const makeVarHexMixCss = (depth, tailExpr) =>
+            "/* dsaf-ignore dsaf/hardcoded-color -- brand legacy hero palette gradient */\n" +
+            ".x { color: " + "color-mix(in oklch, var(--a, #ff00aa), ".repeat(depth) + tailExpr + ")".repeat(depth) + "; }\n\n\n\n";
+          const makeVarHexLdCss = (depth, tailExpr) =>
+            "/* dsaf-ignore dsaf/hardcoded-color -- brand legacy hero palette gradient */\n" +
+            ".x { color: " + "light-dark(var(--a, #ff00aa), ".repeat(depth) + tailExpr + ")".repeat(depth) + "; }\n\n\n\n";
+
+          const mix3kVarHexBad = makeVarHexMixCss(3000, "\nrgb(255, 0, 0)");
+          const mix3kVarHexClean = makeVarHexMixCss(3000, "var(--b)");
+          const mix2kSameLineWaived = makeVarHexMixCss(2000, "rgb(255, 0, 0)");
+          const ld2500VarHexBad = makeVarHexLdCss(2500, "\nrgb(255, 0, 0)");
+          const ld16kNoColor = ".x { color: " + "light-dark(a, b) ".repeat(16000) + "; }\n";
+          const waivedL2 = new Map([["dsaf/hardcoded-color", new Set([2])]]);
+
+          const t1205 = performance.now();
+          assert.equal(r9Lib.countStyleColorsUnwaived([{ text: mix3kVarHexBad, baseLine: 1 }], waivedL2, "a.css"), 1, "C12-05: depth-3000 color-mix with var(--a, #ff00aa) catches unwaived inner rgb()");
+          assert.equal(r9Lib.countStyleColorsUnwaived([{ text: ld2500VarHexBad, baseLine: 1 }], waivedL2, "a.css"), 1, "C12-05: depth-2500 light-dark with var(--a, #ff00aa) catches unwaived inner rgb()");
+          assert.equal(r9Lib.countStyleColorsUnwaived([{ text: mix3kVarHexClean, baseLine: 1 }], waivedL2, "a.css"), 0, "C12-05 control: depth-3000 color-mix with var(--a, #ff00aa) + var(--b) returns 0");
+          assert.equal(r9Lib.countStyleColorsUnwaived([{ text: mix2kSameLineWaived, baseLine: 1 }], waivedL2, "a.css"), 0, "C12-05 parity: same-line waiver waives depth-2000 color-mix + var(--a, #ff00aa) + rgb()");
+          assert.equal(r9Lib.countStyleColorsUnwaived([{ text: ld16kNoColor, baseLine: 1 }], new Map(), "a.css"), 0, "C12-05: 16k light-dark(a, b) scans in O(N)");
+          const dt1205 = performance.now() - t1205;
+          assert.ok(dt1205 <= 5000, `C12-05: in-process nested var(--a, #hex) checks took ${dt1205.toFixed(1)}ms (> 5000ms)`);
+
+          const r1205Bad = runR9File("c1205-bad", "Mix3kVarHexBad.css", mix3kVarHexBad);
+          assert.equal(r1205Bad.status, 1, `C12-05: depth-3000 color-mix var(--a, #ff00aa) + rgb() must flag styleColors=1: ${r1205Bad.stdout}`);
+          assert.match(r1205Bad.stdout, /styleColors=1\b/);
+          assert.ok(r1205Bad.dt <= 15000, `C12-05 bad child took ${r1205Bad.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1205LdBad = runR9File("c1205-ld-bad", "Ld2500VarHexBad.css", ld2500VarHexBad);
+          assert.equal(r1205LdBad.status, 1, `C12-05: depth-2500 light-dark var(--a, #ff00aa) + rgb() must flag styleColors=1: ${r1205LdBad.stdout}`);
+          assert.match(r1205LdBad.stdout, /styleColors=1\b/);
+          assert.ok(r1205LdBad.dt <= 15000, `C12-05 ld bad child took ${r1205LdBad.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1205SameLine = runR9File("c1205-sameline", "Mix2kSameLineWaived.css", mix2kSameLineWaived);
+          assert.equal(r1205SameLine.status, 0, `C12-05 parity control: same-line waiver exits 0: ${r1205SameLine.stdout}`);
+          assert.ok(r1205SameLine.dt <= 15000, `C12-05 same-line child took ${r1205SameLine.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1205Clean = runR9File("c1205-clean", "Mix3kVarHexClean.css", mix3kVarHexClean);
+          assert.equal(r1205Clean.status, 0, `C12-05 control: depth-3000 var(--a, #ff00aa) + var(--b) exits 0: ${r1205Clean.stdout}`);
+          assert.ok(r1205Clean.dt <= 15000, `C12-05 clean child took ${r1205Clean.dt.toFixed(1)}ms (> 15000ms)`);
+        }
+
+        // C12-06: O(N) unclosed <style> / <script> across findSvgBlockRanges, stripCommentsInSvgStyleTags, computeMarkupRegions, extractStyleRegions
+        {
+          const svgStyle16k = "<svg>" + "<style>".repeat(16000);
+          const svgScript16k = "<svg>" + "<script>".repeat(16000);
+          const svgStyleClosed16k = "<svg>" + "<style>".repeat(16000) + "</svg>";
+          const svgStyleMulti8k = "<svg><style>a</svg>".repeat(8000);
+          const svgStyleBrace = '<svg><style>{ "<svg>" }</svg>';
+          const svgScriptBrace = '<svg><script>{ "<svg>" }</svg>';
+
+          const t1206 = performance.now();
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgStyle16k, false, ".tsx"), [], "C12-06: 16k unclosed <style> inside <svg> completes cleanly");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgScript16k, false, ".tsx"), [], "C12-06: 16k unclosed <script> inside <svg> completes cleanly");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgStyleClosed16k, false, ".tsx"), [{ start: 0, end: svgStyleClosed16k.length }], "C12-06: 16k unclosed <style> inside closed <svg> finds range");
+          assert.equal(r9Lib.findSvgBlockRanges(svgStyleMulti8k, false, ".tsx").length, 8000, "C12-06: 8k <svg><style>a</svg> blocks all close cleanly");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgStyleBrace, false, ".tsx"), [{ start: 0, end: svgStyleBrace.length }], "C12-06 control: JSX { \"<svg>\" } after unclosed <style> is preserved");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgScriptBrace, false, ".tsx"), [{ start: 0, end: svgScriptBrace.length }], "C12-06 control: JSX { \"<svg>\" } after unclosed <script> is preserved");
+          assert.ok(r9Lib.computeMarkupRegions("<style>".repeat(16000), true, ".html"), "C12-06: computeMarkupRegions handles 16k unclosed <style> in HTML");
+          const dt1206 = performance.now() - t1206;
+          assert.ok(dt1206 <= 5000, `C12-06: in-process unclosed style/script scans took ${dt1206.toFixed(1)}ms (> 5000ms)`);
+
+          const r1206Tsx = runR9File("c1206-tsx", "UnclosedStyle16k.tsx", "<style>\n".repeat(16000) + 'export const C = () => <div style={{ color: "#ff00aa" }} />;\n');
+          assert.equal(r1206Tsx.status, 1, `C12-06: unclosed <style> x 16k in TSX must still flag following JSX style: ${r1206Tsx.stdout}`);
+          assert.match(r1206Tsx.stdout, /styleColors=1\b/);
+          assert.ok(r1206Tsx.dt <= 15000, `C12-06 tsx child took ${r1206Tsx.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1206HtmlSvg = runR9File("c1206-html-svg", "UnclosedStyleInSvg16k.html", "<svg>\n" + "<style>\n".repeat(16000) + "</svg>\n");
+          assert.equal(r1206HtmlSvg.status, 0, `C12-06: 16k unclosed <style> in HTML <svg> exits 0: ${r1206HtmlSvg.stderr}`);
+          assert.ok(r1206HtmlSvg.dt <= 15000, `C12-06 html svg child took ${r1206HtmlSvg.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1206Vue = runR9File("c1206-vue", "UnclosedStyle16k.vue", "<template>\n" + "<style>\n".repeat(16000) + "</template>\n");
+          assert.equal(r1206Vue.status, 0, `C12-06 control: 16k unclosed <style> in Vue exits 0: ${r1206Vue.stderr}`);
+          assert.ok(r1206Vue.dt <= 15000, `C12-06 vue child took ${r1206Vue.dt.toFixed(1)}ms (> 15000ms)`);
+        }
+
+        // C12-07: '}' abort and maxEnd bounding in scanNonRecursiveJsxOpenTag & parseJsxOpenTagAt
+        {
+          const sParenBrace = "foo(<div>{ <span }</div>)";
+          const sAttrUnclosed = 'export const C = () => <Outer a={<div x} b={<span style={{ color: "#ff00aa" }} />} />;\n';
+          const sManyUnclosed = "const x = \n" + "{ <div }\n".repeat(16000) + ">;\n";
+
+          const t1207 = performance.now();
+          assert.equal(r9Lib.findBalancedDelimEnd(sParenBrace, sParenBrace.indexOf("("), "(", ")", true), sParenBrace.length - 1, "C12-07: '{ <span }' inside JSX aborts open tag at '}' and closes outer '('");
+          assert.equal(r9Lib.scanNonRecursiveJsxOpenTag(sParenBrace, sParenBrace.indexOf("<span"), sParenBrace.length, false, false), null, "C12-07: scanNonRecursiveJsxOpenTag aborts on '}'");
+          assert.equal(r9Lib.parseJsxOpenTagAt(sParenBrace, sParenBrace.indexOf("<span"), 0, sParenBrace.length), null, "C12-07: parseJsxOpenTagAt aborts on '}'");
+          assert.equal(r9Lib.parseJsxOpenTagAt(sAttrUnclosed, sAttrUnclosed.indexOf("<div"), 0, sAttrUnclosed.indexOf("}")), null, "C12-07: parseJsxOpenTagAt respects maxEnd bound before '}'");
+          const reg1207 = r9Lib.computeMarkupRegions(sAttrUnclosed, false, ".tsx");
+          assert.ok(reg1207.openTags.some((t) => t.tag === "span"), "C12-07: computeMarkupRegions with maxEnd discovers sibling b={<span ... />}");
+          assert.ok(r9Lib.getJsNonCodeSpans(sManyUnclosed), "C12-07: 16k '{ <div }' completes in O(N)");
+          const dt1207 = performance.now() - t1207;
+          assert.ok(dt1207 <= 5000, `C12-07: in-process checks took ${dt1207.toFixed(1)}ms (> 5000ms)`);
+
+          const r1207Bad = runR9File("c1207-bad", "AttrUnclosedBraceBad.tsx", sAttrUnclosed);
+          assert.equal(r1207Bad.status, 1, `C12-07: unclosed <div x inside a={...} must not swallow b={<span style=...>}: ${r1207Bad.stdout}`);
+          assert.match(r1207Bad.stdout, /styleColors=1\b/);
+
+          const r1207SiblingBad = runR9File("c1207-sib-bad", "ChildBraceAbortBad.tsx", 'export const D = () => <div>{ <span }<span style={{ color: "#ff00aa" }} /></div>;\n');
+          assert.equal(r1207SiblingBad.status, 1, `C12-07: <span } inside child expr must not swallow sibling <span style=...>: ${r1207SiblingBad.stdout}`);
+          assert.match(r1207SiblingBad.stdout, /styleColors=1\b/);
+
+          const r1207Scale = runR9File("c1207-scale", "ManyBraceTag16k.tsx", sManyUnclosed);
+          assert.equal(r1207Scale.status, 0, `C12-07 scaling: 16k '{ <div }' exits 0: ${r1207Scale.stderr}`);
+          assert.ok(r1207Scale.dt <= 15000, `C12-07 scale child took ${r1207Scale.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1207CtrlClean = runR9File("c1207-ctrl-clean", "AttrUnclosedBraceOk.tsx", 'export const Ok = () => <Outer a={<div x} b={<span style={{ color: "var(--c)" }} />} />;\n');
+          assert.equal(r1207CtrlClean.status, 0, `C12-07 control: tokenized sibling after <div x} passes: ${r1207CtrlClean.stdout}`);
+        }
+
+        // C12-14: stripComments skips trailing whitespace before slicing recentOut/prevCtx for >=24 ws chars
+        {
+          const ws28 = "\n" + " ".repeat(28);
+          const gtWsLine = `const x = a >${ws28}'til'; // don't drop "#ff00aa"\n`;
+          const eqWsLine = `const x = a =${ws28}'til'; // don't drop "#ff00aa"\n`;
+          const retWsLine = `function f() { return${ws28}'til'; } // don't drop "#ff00aa"\n`;
+
+          for (const [label, line] of [["gt", gtWsLine], ["eq", eqWsLine], ["ret", retWsLine]]) {
+            const stripped = r9Lib.stripComments(line, false, true, true, true);
+            assert.ok(!stripped.includes("#ff00aa"), `C12-14 (${label}): trailing comment across >=24 ws must be stripped (got ${JSON.stringify(stripped)})`);
+          }
+
+          const r1214Gt = runR9File("c1214-gt", "GtWs28TilClean.tsx", gtWsLine);
+          assert.equal(r1214Gt.status, 0, `C12-14 gt: a > + 28 ws + 'til' must pass with swatchColors=0: ${r1214Gt.stdout}`);
+          assert.match(r1214Gt.stdout, /swatchColors=0\b/);
+
+          const r1214Eq = runR9File("c1214-eq", "EqWs28TilClean.tsx", eqWsLine);
+          assert.equal(r1214Eq.status, 0, `C12-14 eq: a = + 28 ws + 'til' must pass with swatchColors=0: ${r1214Eq.stdout}`);
+          assert.match(r1214Eq.stdout, /swatchColors=0\b/);
+
+          const r1214Ret = runR9File("c1214-ret", "RetWs28TilClean.tsx", retWsLine);
+          assert.equal(r1214Ret.status, 0, `C12-14 ret: return + 28 ws + 'til' must pass with swatchColors=0: ${r1214Ret.stdout}`);
+          assert.match(r1214Ret.stdout, /swatchColors=0\b/);
+
+          const r1214CtrlJsx = runR9File("c1214-ctrl-jsx", "JsxGtWs28Prose.tsx", `export const Q = () => <div>{a} >${ws28}'til today<span style={{ color: "#ff00aa" }} /></div>;\n`);
+          assert.equal(r1214CtrlJsx.status, 1, "C12-14 control: JSX prose 'til after > + 28 ws still preserves following <span /> detection");
+          assert.match(r1214CtrlJsx.stdout, /styleColors=1\b/);
+
+          const r1214CtrlUnclosed = runR9File("c1214-ctrl-unclosed", "GtWs28Nineties.tsx", `const x = a >${ws28}'90s\nexport const C = () => <div style={{ color: "#ff00aa" }} />;\n`);
+          assert.equal(r1214CtrlUnclosed.status, 1, "C12-14 control: unclosed '90s apostrophe after > + 28 ws must not swallow next line");
+          assert.match(r1214CtrlUnclosed.stdout, /styleColors=1\b/);
+        }
+
+        // C12-15: linear collectWaivedReflexLines astroTail masking for <script>/<style>
+        {
+          const astroScript16k =
+            "---\nconst x = 1;\n---\n" +
+            "<script>".repeat(16000) +
+            '\n{\n  /* dsaf-ignore dsaf/hardcoded-color -- astro waived */\n  <span style="color: #ff00aa" />\n}\n';
+          const astroStyle16k =
+            "---\nconst x = 1;\n---\n" +
+            "<style>".repeat(16000) +
+            '\n{\n  /* dsaf-ignore dsaf/hardcoded-color -- astro waived */\n  <span style="color: #ff00aa" />\n}\n';
+          const cmtPos1 = astroScript16k.indexOf("/* dsaf-ignore");
+          const cmtEnd1 = astroScript16k.indexOf("*/", cmtPos1) + 2;
+          const cmtPos2 = astroStyle16k.indexOf("/* dsaf-ignore");
+          const cmtEnd2 = astroStyle16k.indexOf("*/", cmtPos2) + 2;
+
+          const t1215 = performance.now();
+          const w15a = r9Lib.collectWaivedReflexLines(
+            astroScript16k,
+            [{ kind: "block", start: cmtPos1, end: cmtEnd1, text: astroScript16k.slice(cmtPos1, cmtEnd1) }],
+            true,
+            true
+          );
+          const w15b = r9Lib.collectWaivedReflexLines(
+            astroStyle16k,
+            [{ kind: "block", start: cmtPos2, end: cmtEnd2, text: astroStyle16k.slice(cmtPos2, cmtEnd2) }],
+            true,
+            true
+          );
+          const dt1215 = performance.now() - t1215;
+          assert.ok(w15a.get("dsaf/hardcoded-color")?.has(7), "C12-15: 16k <script> in Astro still waives JSX child target line");
+          assert.ok(w15b.get("dsaf/hardcoded-color")?.has(7), "C12-15: 16k <style> in Astro still waives JSX child target line");
+          assert.ok(dt1215 <= 5000, `C12-15: in-process 16k astro script/style masking took ${dt1215.toFixed(1)}ms (> 5000ms)`);
+
+          const astroClosedOk =
+            "---\nconst x = 1;\n---\n" +
+            "<script>const obj = { a: 1 };</script>\n" +
+            "<style>.ok { color: var(--fg); }</style>\n" +
+            '<div>{ const s = "<script>"; }\n' +
+            "<div>{\n" +
+            "  /* dsaf-ignore dsaf/hardcoded-color -- astro legacy banner exception */\n" +
+            '  <span style="color: #ff00aa" />\n' +
+            "}</div></div>\n";
+          const r1215Ok = runR9File("c1215-ok", "AstroScriptStyleWaived.astro", astroClosedOk);
+          assert.equal(r1215Ok.status, 0, `C12-15 control: closed <script>/<style> + quoted '<script>' in Astro preserves waiver: ${r1215Ok.stdout}`);
+
+          const r1215Bad = runR9File(
+            "c1215-bad",
+            "AstroScriptStyleUnwaived.astro",
+            astroClosedOk + '<div style="color: #112233" />\n'
+          );
+          assert.equal(r1215Bad.status, 1, "C12-15 control: unwaived element after Astro script/style still flags styleColors=1");
+          assert.match(r1215Bad.stdout, /styleColors=1\b/);
         }
       }
     }

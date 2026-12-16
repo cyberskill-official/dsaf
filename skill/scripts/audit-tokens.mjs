@@ -65,6 +65,7 @@ import { errorExitCode,
   formatGithubAnnotations,
   formatSarif,
   hasSortedSpanAt,
+  isCtrlParenAt,
   isDirectCliEntry,
   isNonCallHelperDecl,
   isNonJsxPath,
@@ -5247,7 +5248,7 @@ function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.
       continue;
     }
     if (c === "(") {
-      const isCtrl = /(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 16), k));
+      const isCtrl = isCtrlParenAt(srcStr, k, exprStart, allowJsx, true, false);
       if (curOpenCh === "(") {
         const frameCache = openCh === "(" ? cache : null;
         if (frameCache) {
@@ -5413,7 +5414,7 @@ function findBalBraceCached(srcStr, openIdx, maxLimit = srcStr.length, cache = n
     if (c === '"' || c === "'" || c === "`") {
       q = c;
     } else if (c === "(") {
-      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 16), k)));
+      parenStack.push(isCtrlParenAt(srcStr, k, exprStart, false, true, false));
       lastSig = "(";
     } else if (c === "{") {
       const cachedSub = cache ? cache.get(k) : undefined;
@@ -5857,9 +5858,31 @@ function isOffGridPxValue(n) {
 const stripCssVarNames = (v) => String(v || "").replace(/--[a-zA-Z0-9_-]+/g, "");
 const stripCssVarsAndFallbacks = (v) => stripCssVarNames(replaceCssVarCallsWithTokenMarker(v).masked);
 
-function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}) {
+function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false, unwrapQuotedStrings = false } = {}) {
   const expr = String(rawExpr || "");
   const out = [];
+  const unwrapSingleJsString = (s) => {
+    if (!unwrapQuotedStrings || s.length < 2) return s;
+    const q = s[0];
+    if ((q !== '"' && q !== "'") || s[s.length - 1] !== q) return s;
+    let outStr = "";
+    let k = 1;
+    while (k < s.length - 1) {
+      const ch = s[k];
+      if (ch === "\\") {
+        const el = quotedEscLen(s, k, s.length);
+        if (k + el > s.length - 1) return s;
+        const escCh = s[k + 1];
+        outStr += escCh === q || escCh === "\\" ? escCh : s.slice(k, k + el);
+        k += el;
+        continue;
+      }
+      if (ch === q || ch === "\n") return s;
+      outStr += ch;
+      k++;
+    }
+    return k === s.length - 1 ? outStr : s;
+  };
   const findBalLocal = (s, openIdx, openCh, closeCh, limit, nest = 0) => {
     if (nest > 64) return -1;
     let d = 0;
@@ -5884,7 +5907,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       if (reEnd !== -1 && reEnd <= limit) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === openCh) {
-        if (c === "(") pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(openIdx + 1, k - 16), k)));
+        if (c === "(") pStack.push(isCtrlParenAt(s, k, openIdx + 1, false, true, false));
         d++;
         lastSig = c;
       } else if (c === closeCh) {
@@ -5892,7 +5915,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         if (d === 0) return k;
         lastSig = closeCh === ")" && pStack.length > 0 && pStack.pop() ? "control)" : closeCh;
       } else if (c === "(") {
-        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(openIdx + 1, k - 16), k)));
+        pStack.push(isCtrlParenAt(s, k, openIdx + 1, false, true, false));
         lastSig = "(";
       } else if (c === ")") {
         lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
@@ -5928,7 +5951,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       if (reEnd !== -1 && reEnd <= expr.length) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === "(") {
-        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(0, k - 16), k)));
+        pStack.push(isCtrlParenAt(expr, k, 0, false, true, false));
         stack.push(k);
         lastSig = "(";
       } else if (c === ")") {
@@ -6079,7 +6102,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       const reEnd = skipJsRegexInExpr(expr, k, lastSig, bs);
       if (reEnd !== -1 && reEnd <= be) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
-      else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(bs, k - 16), k))); p++; lastSig = "("; }
+      else if (c === "(") { pStack.push(isCtrlParenAt(expr, k, bs, false, true, false)); p++; lastSig = "("; }
       else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
       else if (c === "[") { b++; lastSig = c; }
       else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -6122,7 +6145,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       const reEnd = skipJsRegexInExpr(expr, k, lastSig, bs);
       if (reEnd !== -1 && reEnd <= be) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
-      else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(bs, k - 16), k))); p++; lastSig = "("; }
+      else if (c === "(") { pStack.push(isCtrlParenAt(expr, k, bs, false, true, false)); p++; lastSig = "("; }
       else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
       else if (c === "[") { b++; lastSig = c; }
       else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -6157,7 +6180,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(isCtrlParenAt(expr, k, l, false, true, false)); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -6174,6 +6197,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const [bl, brEnd] = trimExpr(arrowIdx + 2, r);
         if (bl < brEnd && expr[bl] === "{" && findBalLocal(expr, bl, "{", "}", brEnd) === brEnd - 1) {
           let rp = 0, rb = 0, rbr = 0, rq = null, rLastSig = "";
+          const rPStack = [];
           for (let rk = bl + 1; rk < brEnd - 1; rk++) {
             const rc = expr[rk];
             if (rq) {
@@ -6190,8 +6214,8 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
             const reEnd = skipJsRegexInExpr(expr, rk, rLastSig, bl + 1);
             if (reEnd !== -1 && reEnd <= brEnd) { rk = reEnd - 1; rLastSig = "/"; continue; }
             if (rc === '"' || rc === "'" || rc === "`") rq = rc;
-            else if (rc === "(") { rp++; rLastSig = rc; }
-            else if (rc === ")") { rp = Math.max(0, rp - 1); rLastSig = rc; }
+            else if (rc === "(") { rPStack.push(isCtrlParenAt(expr, rk, bl + 1, false, true, false)); rp++; rLastSig = rc; }
+            else if (rc === ")") { rp = Math.max(0, rp - 1); rLastSig = rPStack.length > 0 && rPStack.pop() ? "control)" : ")"; }
             else if (rc === "[") { rb++; rLastSig = rc; }
             else if (rc === "]") { rb = Math.max(0, rb - 1); rLastSig = rc; }
             else if (rc === "{") { rbr++; rLastSig = rc; }
@@ -6263,7 +6287,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, lo);
         if (reEnd !== -1 && reEnd <= hi) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(lo, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(isCtrlParenAt(expr, k, lo, false, true, false)); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -6322,7 +6346,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(isCtrlParenAt(expr, k, l, false, true, false)); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -6375,7 +6399,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(isCtrlParenAt(expr, k, l, false, true, false)); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -6467,7 +6491,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       if (includeUnitlessPx && !inConcatOrTpl && /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmedSlice)) {
         out.push(`${Math.abs(Number.parseFloat(trimmedSlice))}px`);
       } else {
-        out.push(slice);
+        out.push(unwrapQuotedStrings ? unwrapSingleJsString(slice) : slice);
       }
     }
   };
@@ -6491,7 +6515,7 @@ function extractHtmlStyleValForSpacing(valStr) {
       const endB = findBalBraceCached(v, i, v.length, (braceCache ??= new Map()));
       if (endB !== -1) {
         if (i > segStart) parts.push(v.slice(segStart, i));
-        const exprBranches = extractSpacingValueBranches(v.slice(i + 1, endB));
+        const exprBranches = extractSpacingValueBranches(v.slice(i + 1, endB), { unwrapQuotedStrings: true });
         parts.push(/^px\b/i.test(v.slice(endB + 1)) ? attachPxToBareNumbers(exprBranches) : exprBranches);
         i = endB + 1;
         segStart = i;
@@ -6552,7 +6576,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
       }
       if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === "(") {
-        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(m.index + m[0].length, j - 16), j)));
+        pStack.push(isCtrlParenAt(s, j, m.index + m[0].length, false, true, false));
         pD++;
         lastSig = "(";
       } else if (c === ")") {
@@ -6824,7 +6848,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
       }
       if (c === '"' || c === "'" || c === "`") { q = c; continue; }
       if (c === "(") {
-        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(bStart, k - 16), k)));
+        parenStack.push(isCtrlParenAt(srcStr, k, bStart, allowJsx, true, false));
         lastSig = "(";
         continue;
       }
@@ -6863,7 +6887,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
             }
             if (ec === '"' || ec === "'" || ec === "`") rq = ec;
             else if (ec === "(") {
-              rParenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(exprS, exprE - 16), exprE)));
+              rParenStack.push(isCtrlParenAt(srcStr, exprE, exprS, allowJsx, true, false));
               rLastSig = "(";
               pD++;
             } else if (ec === ")") {
@@ -6976,7 +7000,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
           continue;
         }
       } else if (c === "(") {
-        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(s0, k - 16), k)));
+        parenStack.push(isCtrlParenAt(srcStr, k, s0, allowJsx, true, false));
         lastSig = "(";
       } else if (c === ")") {
         lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
@@ -7054,7 +7078,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
           continue;
         }
         if (ch === "(") {
-          pStackS.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(sStr.slice(Math.max(startIdx, k - 16), k)));
+          pStackS.push(isCtrlParenAt(sStr, k, startIdx, allowJsx, true, false));
           ls = "(";
         } else if (ch === ")") {
           ls = pStackS.length > 0 && pStackS.pop() ? "control)" : ")";
@@ -7127,7 +7151,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
         if (!isExprStartQuote) break;
         quote = ch;
       } else if (ch === "(") {
-        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(valStart, i - 16), i)));
+        parenStack.push(isCtrlParenAt(src, i, valStart, allowJsx, true, false));
         pDepth++;
         lastSig = "(";
       } else if (ch === ")") {
@@ -7167,7 +7191,9 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
       i++;
     }
     const rawExpr = src.slice(valStart, i);
-    const cleanedExpr = stripCssVarsAndFallbacks(extractSpacingValueBranches(rawExpr, { includeUnitlessPx: true }));
+    const cleanedExpr = stripCssVarsAndFallbacks(
+      extractSpacingValueBranches(rawExpr, { includeUnitlessPx: true, unwrapQuotedStrings: true })
+    );
     if (cleanedExpr.trim()) {
       entries.push({ index: baseOffset + m.index, val: cleanedExpr });
     }
@@ -7212,7 +7238,7 @@ function splitCssStyleDecls(attrText) {
     if (i < s.length && (ch === '"' || ch === "'" || ch === "`")) {
       quote = ch;
     } else if (i < s.length && ch === "(") {
-      if (kDepth > 0) exprParenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(start, i - 16), i)));
+      if (kDepth > 0) exprParenStack.push(isCtrlParenAt(s, i, start, false, true, false));
       bDepth++;
       lastExprSig = "(";
     } else if (i < s.length && ch === ")") {
@@ -7407,7 +7433,7 @@ function stripSwatchTablesPreservingLines(src) {
         }
       }
       if (ch === "(") {
-        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(exprStart, idx - 16), idx)));
+        pStack.push(isCtrlParenAt(src, idx, exprStart, false, true, false));
         lastSig = "(";
       } else if (ch === ")") {
         lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
@@ -7972,7 +7998,7 @@ function maskJsRegexLiteralsPreservingLines(src) {
       continue;
     }
     if (c === "(") {
-      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(exprStart, i - 16), i)));
+      parenStack.push(isCtrlParenAt(src, i, exprStart, false, true, false));
       lastSig = "(";
     } else if (c === ")") {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
@@ -9567,7 +9593,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   return out;
 }
 
-export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes, customRulesConfig }) {
+export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes, lockedMaxFileSizeUnset, customRulesConfig }) {
   // The project's custom rules decide which declarations the census collects (declarationPropertyFilter), so the worker
   // compiles them from the plain-JSON config the caller passed.
   if (customRulesConfig) syncCustomRules(customRulesConfig);
@@ -9581,7 +9607,13 @@ export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedR
       return null;
     }
   };
-  return scanTarget(targetPath, { scope: scope || undefined, __c5Part: { files, next }, ...(maxFileBytes !== undefined ? { maxFileBytes } : {}), ...(boundedRead ? { readText } : {}) });
+  return scanTarget(targetPath, {
+    scope: scope || undefined,
+    __c5Part: { files, next },
+    ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+    ...(lockedMaxFileSizeUnset ? { config: { locked: ["maxFileSize"] } } : {}),
+    ...(boundedRead ? { readText } : {}),
+  });
 }
 
 export function scanTarget(targetPath, options = {}) {
@@ -9594,18 +9626,21 @@ export function scanTarget(targetPath, options = {}) {
   const c5Part = options.__c5Part || null;
   const rawEnvMaxBytes = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
   const envMaxCodeBytes = rawEnvMaxBytes !== "" ? Number(rawEnvMaxBytes) : NaN;
-  const rawMaxCodeBytes =
-    options.maxFileBytes !== undefined && options.maxFileBytes !== null
-      ? options.maxFileBytes
-      : options.config?.maxFileSize !== undefined && options.config?.maxFileSize !== null
-      ? options.config.maxFileSize
-      : Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes >= 0
-      ? envMaxCodeBytes
-      : 0;
-  const explicitUnlimited =
-    options.maxFileBytes === 0 ||
-    options.config?.maxFileSize === 0 ||
-    (rawEnvMaxBytes !== "" && Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes === 0);
+  const hasOptMaxBytes = options.maxFileBytes !== undefined && options.maxFileBytes !== null;
+  const hasCfgMaxBytes = options.config?.maxFileSize !== undefined && options.config?.maxFileSize !== null;
+  const maxSizeLockedUnset = Boolean(options.config?.locked?.includes("maxFileSize")) && !hasCfgMaxBytes;
+  const rawMaxCodeBytes = hasOptMaxBytes
+    ? options.maxFileBytes
+    : hasCfgMaxBytes
+    ? options.config.maxFileSize
+    : !maxSizeLockedUnset && Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes >= 0
+    ? envMaxCodeBytes
+    : 0;
+  const explicitUnlimited = hasOptMaxBytes
+    ? options.maxFileBytes === 0
+    : hasCfgMaxBytes
+    ? options.config.maxFileSize === 0
+    : !maxSizeLockedUnset && rawEnvMaxBytes !== "" && Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes === 0;
   const effectiveMaxCodeBytes =
     typeof rawMaxCodeBytes === "number" && Number.isFinite(rawMaxCodeBytes) && rawMaxCodeBytes >= 0 ? rawMaxCodeBytes : 0;
   const readText = (absPath, maxBytes = 10_000_000) => {
@@ -10726,7 +10761,11 @@ export function scanTarget(targetPath, options = {}) {
         files: c5Files,
         next: new SharedArrayBuffer(4),
         boundedRead: typeof options.readText === "function",
-        ...(effectiveMaxCodeBytes > 0 || explicitUnlimited ? { maxFileBytes: effectiveMaxCodeBytes } : {}),
+        ...(effectiveMaxCodeBytes > 0 || explicitUnlimited
+          ? { maxFileBytes: effectiveMaxCodeBytes }
+          : maxSizeLockedUnset
+          ? { lockedMaxFileSizeUnset: true }
+          : {}),
         ...(options.config?.customRules?.length > 0 ? { customRulesConfig: { path: options.config.path || null, customRules: options.config.customRules } } : {}),
       },
     });
@@ -11827,7 +11866,7 @@ export function scanTarget(targetPath, options = {}) {
               const endB = findBalIdx(cleanTpl, k + 1, "{", "}", cleanTpl.length, allowJsxFile);
               if (endB === -1) break;
               const expr = cleanTpl.slice(k + 2, endB);
-              const resolved = stripCssVarsAndFallbacks(extractSpacingValueBranches(expr));
+              const resolved = stripCssVarsAndFallbacks(extractSpacingValueBranches(expr, { unwrapQuotedStrings: true }));
               placeholders.push({ start: k, end: endB + 1, val: resolved });
               maskRangePreservingLines(tplChars, k, endB + 1);
               tplChars[k] = "_";
@@ -11987,7 +12026,7 @@ export function scanTarget(targetPath, options = {}) {
                     ? valText.includes("{")
                       ? extractHtmlStyleValForSpacing(valText)
                       : valText
-                    : extractSpacingValueBranches(valText);
+                    : extractSpacingValueBranches(valText, { unwrapQuotedStrings: true });
                 for (const pxm of spacingLengths(stripCssVarsAndFallbacks(branchVal))) {
                   const n = pxm.px;
                   if (isOffGridPxValue(n)) {

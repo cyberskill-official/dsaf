@@ -939,6 +939,87 @@ export function runSelfTest({
       );
     }
 
+    // R12-08 / C12-11 / S12-06: installAgentHook deduplicates timeout 5 / sh -ce while preserving sh -C / timeout (no duration)
+    {
+      const r12HookRepo = join(scratch, "r12-hook-dedup");
+      mkdirSync(join(r12HookRepo, ".claude"), { recursive: true });
+      mkdirSync(join(r12HookRepo, ".cursor"), { recursive: true });
+      mkdirSync(join(r12HookRepo, ".codex"), { recursive: true });
+
+      const keepNoClobber = 'sh -C "npx -y @cyberskill/dsaf@0.9.1 hook stdin"';
+      const keepTimeoutNoDur = "timeout npx -y @cyberskill/dsaf@0.9.1 hook stdin";
+      const dupTimeout5 = "timeout 5 npx -y @cyberskill/dsaf@0.9.1 hook stdin";
+      const dupShCe = 'sh -ce "npx -y @cyberskill/dsaf@0.9.1 hook stdin"';
+      const dupCursorTimeout5 = "timeout 5 npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor";
+      const dupCursorShCe = 'sh -ce "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor"';
+
+      writeFileSync(
+        join(r12HookRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: dupTimeout5 }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: dupShCe }] },
+              { matcher: "Write", hooks: [{ type: "command", command: keepNoClobber }] },
+              { matcher: "Write", hooks: [{ type: "command", command: keepTimeoutNoDur }] },
+            ],
+          },
+        })
+      );
+      writeFileSync(
+        join(r12HookRepo, ".cursor/hooks.json"),
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            postToolUse: [
+              { type: "command", command: dupCursorTimeout5 },
+              { type: "command", command: dupCursorShCe },
+              { type: "command", command: keepNoClobber },
+              { type: "command", command: keepTimeoutNoDur },
+            ],
+          },
+        })
+      );
+      writeFileSync(
+        join(r12HookRepo, ".codex/hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: dupTimeout5 }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: dupShCe }] },
+              { matcher: "Write", hooks: [{ type: "command", command: keepNoClobber }] },
+              { matcher: "Write", hooks: [{ type: "command", command: keepTimeoutNoDur }] },
+            ],
+          },
+        })
+      );
+
+      for (const ag of ["claude", "cursor", "codex"]) {
+        installAgentHook({ agent: ag, dir: r12HookRepo });
+      }
+
+      const claudeAfter = JSON.parse(readFileSync(join(r12HookRepo, ".claude/settings.json"), "utf8"));
+      assert.deepEqual(
+        claudeAfter.hooks.PostToolUse.map((e) => e.hooks[0].command),
+        [`npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, keepNoClobber, keepTimeoutNoDur],
+        "R12-08 claude: timeout 5 and sh -ce deduplicated into current hook; sh -C and timeout-no-dur preserved"
+      );
+
+      const cursorAfter = JSON.parse(readFileSync(join(r12HookRepo, ".cursor/hooks.json"), "utf8"));
+      assert.deepEqual(
+        cursorAfter.hooks.postToolUse.map((e) => e.command),
+        [`npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`, keepNoClobber, keepTimeoutNoDur],
+        "R12-08 cursor: timeout 5 and sh -ce deduplicated into current hook; sh -C and timeout-no-dur preserved"
+      );
+
+      const codexAfter = JSON.parse(readFileSync(join(r12HookRepo, ".codex/hooks.json"), "utf8"));
+      assert.deepEqual(
+        codexAfter.hooks.PostToolUse.map((e) => e.hooks[0].command),
+        [`npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, keepNoClobber, keepTimeoutNoDur],
+        "R12-08 codex: timeout 5 and sh -ce deduplicated into current hook; sh -C and timeout-no-dur preserved"
+      );
+    }
+
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
     return 0;
   } finally {

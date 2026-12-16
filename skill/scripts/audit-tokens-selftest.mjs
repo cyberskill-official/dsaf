@@ -8547,6 +8547,224 @@ export function runSelfTest({
         ["a", '"b /* unclosed"'],
         "S11-21 control: /* inside quotes is preserved"
       );
+
+      // Round 12 Audit Fixes: S12-08, S12-09, S12-10, S12-17, C12-08
+      // S12-08: lib/css-core.mjs findBalancedCssParenEnd and replaceCssVarCallsWithTokenMarker skip unquoted /* ... */ comments
+      assert.equal(
+        findBalancedCssParenEnd("var(--bg, /* ) */ #ff0000)", 3),
+        25,
+        "S12-08: findBalancedCssParenEnd skips ) inside CSS comment"
+      );
+      assert.equal(
+        findBalancedCssParenEnd("var(--bg, /* ( */ #ff0000)", 3),
+        25,
+        "S12-08: findBalancedCssParenEnd skips ( inside CSS comment"
+      );
+      assert.equal(
+        findBalancedCssParenEnd('var(--bg, "/* ) */" #ff0000)', 3),
+        27,
+        "S12-08 control: quoted comment-like string keeps quote balancing"
+      );
+      assert.equal(
+        findBalancedCssParenEnd("var(--bg, /* unclosed )", 3),
+        -1,
+        "S12-08 control: unclosed /* skips to EOF and returns -1"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, /* ) */ #ff0000)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S12-08: replaceCssVarCallsWithTokenMarker skips /* ) */ comment inside var()"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker('var(--bg, /* " */ #ff0000)'),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S12-08: unclosed quote inside CSS comment does not trigger quote mode"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, /* var(--inner) */ #ff0000)"),
+        { masked: " __TOKEN__ ", hasVar: true },
+        "S12-08: inner var() inside comment does not mask independently"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--bg, /* unclosed )"),
+        { masked: "var(--bg, /* unclosed )", hasVar: false },
+        "S12-08 control: unclosed /* comment in var() skips to EOF without false close"
+      );
+      assert.deepEqual(
+        replaceCssVarCallsWithTokenMarker("var(--a) /* unclosed var(--b)"),
+        { masked: " __TOKEN__  /* unclosed var(--b)", hasVar: true },
+        "S12-08 control: balanced var() before unclosed /* remains masked"
+      );
+      const s1208Dir = join(r8Dir, "s1208-var-comment");
+      mkdirSync(s1208Dir, { recursive: true });
+      writeFileSync(
+        join(s1208Dir, "Card.tsx"),
+        [
+          'export const Ok = () => <div style={{ background: "var(--bg, /* ) */ #ff0000)" }} />;',
+          'export const Bad = () => <div style={{ background: "var(--bg, #111111) #ff0000" }} />;',
+        ].join("\n") + "\n"
+      );
+      const s1208Scan = scanTarget(s1208Dir);
+      const s1208Colors = s1208Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(s1208Colors.length, 1, "S12-08: only non-var-fallback #ff0000 on line 2 reports hardcoded-color");
+      assert.equal(s1208Colors[0].line, 2, "S12-08: line 1 var(--bg, /* ) */ #ff0000) is fully masked");
+
+      // S12-09: extractSpacingValueBranches opt-in unwrapQuotedStrings unwraps JS quotes before stripCssVarsAndFallbacks
+      assert.equal(
+        extractSpacingValueBranches('"var(--pad, 13px)"'),
+        '"var(--pad, 13px)"',
+        "S12-09 control: default extractSpacingValueBranches preserves quotes for direct callers"
+      );
+      assert.equal(
+        extractSpacingValueBranches('cond ? "var(--pad, 13px)" : \'8px\'', { unwrapQuotedStrings: true }),
+        "var(--pad, 13px) 8px",
+        "S12-09: unwrapQuotedStrings unwraps single and double quoted string leaves"
+      );
+      const s1209Dir = join(r8Dir, "s1209-spacing-var");
+      mkdirSync(s1209Dir, { recursive: true });
+      writeFileSync(
+        join(s1209Dir, "Comp.tsx"),
+        [
+          "export const Comp = ({ ok }: { ok: boolean }) => (",
+          '  <div style={{ padding: "var(--pad, 13px)", margin: ok ? "var(--m, 15px)" : "8px" }} />',
+          ");",
+          'export const StyledOk = styled.div`padding: ${p => p.ok ? "var(--pad, 13px)" : "8px"};`;',
+          'export const Drift = ({ ok }: { ok: boolean }) => <div style={{ padding: ok ? "var(--pad, 8px)" : "13px" }} />;',
+          'export const StyledDrift = styled.div`padding: ${p => p.ok ? "var(--pad, 8px)" : "13px"};`;',
+        ].join("\n") + "\n"
+      );
+      writeFileSync(
+        join(s1209Dir, "Comp.svelte"),
+        [
+          "<script>export let ok = true;</script>",
+          '<div style:padding={ok ? "var(--pad, 13px)" : "8px"} />',
+          '<div style="margin: {ok ? \'var(--m, 15px)\' : \'8px\'}" />',
+          '<span style:padding={ok ? "var(--pad, 8px)" : "13px"} />',
+        ].join("\n") + "\n"
+      );
+      const s1209Scan = scanTarget(s1209Dir);
+      const s1209Spacing = s1209Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing");
+      assert.deepEqual(
+        s1209Spacing.map((f) => `${f.file}:${f.line}`).sort(),
+        ["Comp.svelte:4", "Comp.tsx:5", "Comp.tsx:6"],
+        `S12-09: var(--tok, 13px/15px) in quoted/ternary/Svelte branches must be masked while real 13px controls still trigger: ${JSON.stringify(s1209Spacing)}`
+      );
+
+      // S12-10: token-fix.mjs skipBraceExprInTag uses isCtrlParenAt across long comments and member calls
+      assert.deepEqual(
+        tokenFixStyleRegions(
+          '<style data-x={if /* long comment > 24 chars */ (cond) /}/} lang="less">\n.a { color: #ff0000; }\n</style>\n',
+          "S1210.svelte"
+        ).regions,
+        [],
+        "S12-10: if /* long comment */ (cond) /}/ must recognize regex and parse lang='less'"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions(
+          '<style data-x={if /* long comment > 24 chars */ (cond) /}/} lang="scss">\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n',
+          "S1210b.svelte"
+        ).regions.map((r) => r.dialect),
+        ["scss"],
+        "S12-10: if /* long comment */ (cond) /}/ detects scss dialect"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions(
+          '<style data-x={obj.if /* long comment > 24 chars */ (a) / 2 + /* } */ 1} lang="less">\n.a { color: #ff0000; }\n</style>\n',
+          "S1210Ctrl.svelte"
+        ).regions,
+        [],
+        "S12-10 control: member obj.if /* long comment */ (a) / 2 stays division so /* } */ comment is skipped and lang='less' parses"
+      );
+
+      // S12-17: audit-tokens.mjs maskJsRegexLiteralsPreservingLines & JS spacing parsers use isCtrlParenAt across >16-char comments
+      const s1217TwReg = [
+        "if /* comment longer than 16 chars */ (cond) /'/.test(x);",
+        'export default { theme: { spacing: { md: "16px" } } };',
+      ].join("\n");
+      assert.deepEqual(
+        tailwindConfigScales(s1217TwReg, "tailwind.config.js").spacing.map((s) => s.px),
+        [16],
+        "S12-17: maskJsRegexLiteralsPreservingLines masks regex /'/ after if /* >16 */ (cond)"
+      );
+      const s1217TwCtrl =
+        'const a = obj.if /* comment longer than 16 chars */ (cond) / 2; export default { theme: { spacing: { md: "16px" } } }; const b = 4 / 2;';
+      assert.deepEqual(
+        tailwindConfigScales(s1217TwCtrl, "tailwind.config.js").spacing.map((s) => s.px),
+        [16],
+        "S12-17 control: maskJsRegexLiteralsPreservingLines treats obj.if /* >16 */ (cond) / 2 as division"
+      );
+      assert.equal(
+        extractSpacingValueBranches(
+          '() => { if /* comment longer than 16 chars */ (cond) /\'/.test(b); return cond ? "13px" : "8px"; }',
+          { unwrapQuotedStrings: true }
+        ),
+        "13px 8px",
+        "S12-17: extractSpacingValueBranches arrow block masks regex /'/ after if /* >16 */ (cond)"
+      );
+      assert.equal(
+        extractSpacingValueBranches(
+          'cond ? (() => { if /* comment longer than 16 chars */ (cond) /\'/.test(b); return "13px"; })() : "8px"',
+          { unwrapQuotedStrings: true }
+        ).endsWith(" 8px"),
+        true,
+        "S12-17: extractSpacingValueBranches ternary masks regex /'/ after if /* >16 */ (cond)"
+      );
+      const s1217Dir = join(r8Dir, "s1217-ctrl-paren");
+      mkdirSync(s1217Dir, { recursive: true });
+      writeFileSync(
+        join(s1217Dir, "Spacing.tsx"),
+        [
+          "export const S = ({ cond, obj, b }: any) => (",
+          '  <div style={{ padding: cond ? ((x) => { if /* comment longer than 16 chars */ (x) /\'/.test(b); return 0; })(cond) || "13px" : "8px" }} />',
+          ");",
+          "export const C = ({ cond, obj }: any) => (",
+          '  <div style={{ margin: obj.if /* comment longer than 16 chars */ (cond) / 2 || "15px" || 1 / 2 }} />',
+          ");",
+        ].join("\n") + "\n"
+      );
+      writeFileSync(
+        join(s1217Dir, "Inline.svelte"),
+        [
+          "<script>export let cond = true; export let b = '';</script>",
+          '<div style="padding: {cond ? (() => { if /* comment longer than 16 chars */ (cond) /\'/.test(b); return \'13px\'; })() : \'8px\'}" />',
+        ].join("\n") + "\n"
+      );
+      const s1217Scan = scanTarget(s1217Dir);
+      const s1217Sp = s1217Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing");
+      assert.deepEqual(
+        s1217Sp.map((f) => `${f.file}:${f.line}`).sort(),
+        ["Inline.svelte:2", "Spacing.tsx:2", "Spacing.tsx:5"],
+        `S12-17: JS spacing parsers handle regex after if /* >16 */ (cond) and division after obj.if /* >16 */ (cond): ${JSON.stringify(s1217Sp)}`
+      );
+
+      // C12-08: locked maxFileSize unset skips DSAF_MAX_FILE_BYTES fallback in both single-threaded and --jobs > 1 workers
+      const c1208Dir = join(r8Dir, "c1208-locked-maxsize");
+      mkdirSync(c1208Dir, { recursive: true });
+      writeFileSync(join(c1208Dir, "small.css"), ".a { color: #ff0000; }\n");
+      writeFileSync(join(c1208Dir, "huge.css"), `.b { color: #00ff00; }\n${`/* ${"x".repeat(1_200_000)} */\n`.repeat(9)}`);
+      const prevC1208Env = process.env.DSAF_MAX_FILE_BYTES;
+      try {
+        for (const envVal of ["10", "0"]) {
+          process.env.DSAF_MAX_FILE_BYTES = envVal;
+          for (const cfg of [{ locked: ["maxFileSize"] }, { locked: ["maxFileSize"], maxFileSize: null }]) {
+            for (const jobs of [1, 2]) {
+              const lockedRes = scanTarget(c1208Dir, { config: cfg, jobs });
+              assert.equal(
+                lockedRes.drift.hardcodedColorHits,
+                1,
+                `C12-08: locked unset maxFileSize (maxFileSize=${String(cfg.maxFileSize)}) with jobs=${jobs} must ignore DSAF_MAX_FILE_BYTES=${envVal} and keep 10MB default`
+              );
+            }
+          }
+        }
+        process.env.DSAF_MAX_FILE_BYTES = "10";
+        assert.equal(scanTarget(c1208Dir, { config: {}, jobs: 2 }).drift.hardcodedColorHits, 0, "C12-08 control: unlocked config honors DSAF_MAX_FILE_BYTES=10 in workers");
+        process.env.DSAF_MAX_FILE_BYTES = "0";
+        assert.equal(scanTarget(c1208Dir, { config: {}, jobs: 2 }).drift.hardcodedColorHits, 2, "C12-08 control: unlocked config honors DSAF_MAX_FILE_BYTES=0 in workers");
+      } finally {
+        if (prevC1208Env === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
+        else process.env.DSAF_MAX_FILE_BYTES = prevC1208Env;
+      }
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

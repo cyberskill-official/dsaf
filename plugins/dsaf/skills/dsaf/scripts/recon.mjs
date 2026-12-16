@@ -169,6 +169,17 @@ export function hasDesignTokenEvidence(raw) {
   return { dtcg: false, valid: walk(parsed, false) };
 }
 
+function relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp) {
+  let out = relative(rootReal, real).replace(/\\/g, "/");
+  if (ciFs && (out === ".." || out.startsWith("../") || isAbsolute(out))) {
+    if (normCmp(real) === normCmp(rootReal)) return "";
+    if (normCmp(real).startsWith(normCmp(rootRealPref))) {
+      out = real.slice(rootRealPref.length).replace(/\\/g, "/");
+    }
+  }
+  return out;
+}
+
 function isExcludedReconRelPath(relPosix, targetIsDir, { isSymlinkTarget = false } = {}) {
   if (!relPosix) return false;
   if (/(^|\/)(ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(\/|$)/i.test(relPosix)) return true;
@@ -279,12 +290,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
         }
       }
       if (!fbRel) {
-        fbRel = relative(rootReal, real).replace(/\\/g, "/");
-        if (ciFs && (fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel))) {
-          if (normCmp(real).startsWith(normCmp(rootRealPref))) {
-            fbRel = real.slice(rootRealPref.length).replace(/\\/g, "/");
-          }
-        }
+        fbRel = relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp);
       }
       if (!fbRel || fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel)) continue;
       rel = fbRel;
@@ -314,8 +320,8 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
         }
       }
     }
-    const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
-    if ((isSym || normCmp(rel) !== normCmp(realRel)) && isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) {
+    const realRel = relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp);
+    if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: isSym || normCmp(rel) !== normCmp(realRel) })) {
       continue;
     }
     if (isSym) {
@@ -346,6 +352,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
   try {
     rootReal = safeReal(rootDir);
   } catch {}
+  const rootRealPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
   const queue = [{ full: rootDir, real: rootReal }];
   const symQueue = [];
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
@@ -392,7 +399,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
           const st = statSync(full);
           isFile = st.isFile();
           isDir = st.isDirectory();
-          const realRel = relative(normCmp(rootReal), normCmp(symReal)).replace(/\\/g, "/");
+          const realRel = relPreservingRealCase(rootReal, rootRealPref, symReal, ciFs, normCmp);
           if (isExcludedRelPath(realRel, isDir, { isSymlinkTarget: true })) continue;
         } catch {
           continue;

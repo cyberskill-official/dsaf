@@ -1569,6 +1569,80 @@ export async function runSelfTest({
       assert.equal(r11HookAfter.hooks.PostToolUse[2].hooks[0].command, "npx -p @cyberskill/dsaf@0.9.1 dsaf HOOK stdin", "S11-15 control: invalid uppercase HOOK hook left untouched");
     }
 
+    // Round 12 regressions: C12-16 (standalone YAML property lines) & R12-08/C12-11/S12-06 (hook pin matching across wrappers/flags)
+    {
+      const c12PlainYaml = [
+        "jobs:",
+        "  lint:",
+        "    steps:",
+        "      - run:",
+        "          &cmd",
+        "          echo hello",
+        "          \"unclosed # cyberskill-official/dsaf@v0.9.1",
+        "      - uses:",
+        "          !str &pin",
+        "          \"cyberskill-official/dsaf@v0.9.1\"",
+        "",
+      ].join("\n");
+      const c12Stripped = stripYamlComments(c12PlainYaml);
+      assert.ok(!c12Stripped.includes("# cyberskill-official/dsaf@v0.9.1"), "C12-16: comment after standalone &anchor plain continuation stripped");
+      assert.ok(c12Stripped.includes('"cyberskill-official/dsaf@v0.9.1"'), "C12-16: quoted scalar after !str &pin kept");
+      const c12Lines = splitYamlDocumentLines(c12PlainYaml);
+      assert.equal(c12Lines[6].code.trim(), '"unclosed', "C12-16: plain continuation line splits comment cleanly");
+
+      const r12Repo = join(scratch, "r12-update-repo");
+      mkdirSync(join(r12Repo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(r12Repo, ".claude"), { recursive: true });
+      writeFileSync(join(r12Repo, ".github/workflows/ci.yml"), c12PlainYaml);
+      writeFileSync(
+        join(r12Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "timeout 5 npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -ce "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -c -e "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'bash -O extglob -c "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "pnpm --silent dlx @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -yp @cyberskill/dsaf@0.9.1 DSAF.cmd hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "dotenvx run -- npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "mise exec -- npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "volta run --node 20 npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "direnv exec . npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "sudo --chdir /tmp npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -C "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "timeout npx -y @cyberskill/dsaf@0.9.1 hook stdin" }] },
+            ],
+          },
+        })
+      );
+
+      await runUpdate(r12Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      const c12WfAfter = readFileSync(join(r12Repo, ".github/workflows/ci.yml"), "utf8");
+      assert.ok(c12WfAfter.includes("# cyberskill-official/dsaf@v0.9.1"), "C12-16: commented ref after &anchor preserved");
+      assert.ok(c12WfAfter.includes(`"cyberskill-official/dsaf@v${UPDATE_VERSION}"`), "C12-16: live quoted uses after !str &pin updated");
+
+      const r12HookAfter = JSON.parse(readFileSync(join(r12Repo, ".claude/settings.json"), "utf8"));
+      const expectedUpdated = [
+        `timeout 5 npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `sh -ce "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin"`,
+        `sh -c -e "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin"`,
+        `bash -O extglob -c "npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin"`,
+        `pnpm --silent dlx @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `npx -yp @cyberskill/dsaf@${UPDATE_VERSION} DSAF.cmd hook stdin`,
+        `dotenvx run -- npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `mise exec -- npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `volta run --node 20 npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `direnv exec . npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        `sudo --chdir /tmp npx -y @cyberskill/dsaf@${UPDATE_VERSION} hook stdin`,
+        'sh -C "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+        "timeout npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+      ];
+      expectedUpdated.forEach((exp, idx) => {
+        assert.equal(r12HookAfter.hooks.PostToolUse[idx].hooks[0].command, exp, `R12-08/S12-06 hook[${idx}]`);
+      });
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

@@ -38,6 +38,8 @@ export async function runSelfTest({
   computeReducedMotionMaxDuration,
   decodePngRgba,
   diffWiring,
+  discoverChromeFallbackPaths,
+  discoverWebkitFallbackPaths,
   evaluateCvdPaletteDistinctness,
   evaluateDarkLightPatches,
   evaluateDiacriticAndInputHealth,
@@ -90,6 +92,7 @@ export async function runSelfTest({
   resolvePixelBehindFg,
   resolveStorybookUrls,
   runOptionalLighthouse,
+  safeHomedir,
   SHADOW_DOM_HELPER_SOURCE,
   sourceOverRgba,
   splitMaskSelectors,
@@ -2117,6 +2120,73 @@ export async function runSelfTest({
         assert.equal(parseArgs(["x.html", "--no-sandbox"]).noSandbox, true, "--no-sandbox must opt out of the Chromium sandbox");
         assert.match(withSandboxHint(new Error("browserType.launch: No usable sandbox!")).message, /--no-sandbox or set DSAF_NO_SANDBOX=1/);
         assert.doesNotMatch(withSandboxHint(new Error("Executable doesn't exist")).message, /DSAF_NO_SANDBOX/);
+        // R12-10: safeHomedir() prevents homedir() failures from masking primaryErr/withSandboxHint or probing relative paths
+        {
+          assert.equal(safeHomedir(() => { throw new Error("uv_os_homedir ENOENT"); }), "");
+          assert.equal(safeHomedir(() => "  \n "), "");
+          assert.equal(safeHomedir(() => null), "");
+          const fakeHome = join(scratch, "r12-10-home");
+          assert.equal(safeHomedir(() => fakeHome), fakeHome);
+          const throwHome = () => {
+            throw new Error("uv_os_homedir ENOENT");
+          };
+          assert.ok(Array.isArray(discoverChromeFallbackPaths(throwHome)));
+          assert.ok(Array.isArray(discoverWebkitFallbackPaths(throwHome)));
+          const prevPbPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+          const prevLocalAppData = process.env.LOCALAPPDATA;
+          const fakeBrowsers = join(scratch, "r12-10-pw");
+          const fakeWebkitRun = join(fakeBrowsers, "webkit-9999", "pw_run.sh");
+          const fakeChromeBin = join(fakeBrowsers, "chromium-9999", "chrome-linux", "chrome");
+          mkdirSync(join(fakeBrowsers, "webkit-9999"), { recursive: true });
+          mkdirSync(join(fakeBrowsers, "chromium-9999", "chrome-linux"), { recursive: true });
+          writeFileSync(fakeWebkitRun, "#!/bin/sh\n");
+          writeFileSync(fakeChromeBin, "");
+          const relCacheCwd = join(scratch, "r12-10-relcwd");
+          const relWebkitRun = join(relCacheCwd, ".cache", "ms-playwright", "webkit-8888", "pw_run.sh");
+          mkdirSync(join(relCacheCwd, ".cache", "ms-playwright", "webkit-8888"), { recursive: true });
+          writeFileSync(relWebkitRun, "#!/bin/sh\n");
+          const origCwd = process.cwd();
+          try {
+            process.env.PLAYWRIGHT_BROWSERS_PATH = fakeBrowsers;
+            delete process.env.LOCALAPPDATA;
+            assert.ok(
+              discoverWebkitFallbackPaths(throwHome).includes(fakeWebkitRun),
+              "R12-10: discoverWebkitFallbackPaths must still use PLAYWRIGHT_BROWSERS_PATH when homedir() throws"
+            );
+            assert.ok(
+              discoverChromeFallbackPaths(throwHome).includes(fakeChromeBin),
+              "R12-10: discoverChromeFallbackPaths must still use PLAYWRIGHT_BROWSERS_PATH when homedir() throws"
+            );
+            delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+            process.chdir(relCacheCwd);
+            assert.deepEqual(
+              discoverWebkitFallbackPaths(() => ""),
+              [],
+              "R12-10: empty homedir() must not probe relative .cache/ms-playwright in cwd"
+            );
+            assert.deepEqual(
+              discoverWebkitFallbackPaths(throwHome),
+              [],
+              "R12-10: throwing homedir() must not probe relative .cache/ms-playwright in cwd"
+            );
+          } finally {
+            process.chdir(origCwd);
+            if (prevPbPath === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+            else process.env.PLAYWRIGHT_BROWSERS_PATH = prevPbPath;
+            if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+            else process.env.LOCALAPPDATA = prevLocalAppData;
+          }
+          const mockChromiumSandboxFail = {
+            launch: async () => {
+              throw new Error("browserType.launch: No usable sandbox!");
+            },
+          };
+          await assert.rejects(
+            () => launchChromium(mockChromiumSandboxFail, null, false, {}, throwHome),
+            /No usable sandbox[\s\S]*DSAF_NO_SANDBOX=1/,
+            "R12-10: homedir() failure must not mask primaryErr/withSandboxHint in launchChromium"
+          );
+        }
         assert.equal(parseArgs(["x.html", "--same-origin-only"]).sameOriginOnly, true);
         assert.equal(navBlockReason("https://a.test/app", "https://sso.test/login"), null, "cross-origin http(s) stays allowed by default");
         assert.match(navBlockReason("https://a.test/app", "https://sso.test/login", true), /same-origin-only/, "--same-origin-only must block leaving the starting origin");
@@ -4410,6 +4480,99 @@ export async function runSelfTest({
                 assert.equal(cleanupState.shadowStyleLeft, false);
                 assert.equal(cleanupState.shadowTsLeft, 0);
                 assert.equal(cleanupState.shadowZ2Left, 0);
+
+                // R12-09: Shadow DOM <slot> projected text for ancestor-nowrap-clip & adoptedStyleSheets in auditTextSpacingTorture
+                const r1209SlotBadHtml = join(scratch, "r12-09-slot-bad.html");
+                writeFileSync(
+                  r1209SlotBadHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Slot Clip</h1><x-r1209-slot-bad><span class="slot-nowrap" style="white-space:nowrap;font:16px/1.25 system-ui,sans-serif">Slotted nowrap label</span></x-r1209-slot-bad>` +
+                      `<script>customElements.define("x-r1209-slot-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div style="width:200px;overflow:hidden"><slot></slot></div>';}});</script>`
+                  )
+                );
+                const { json: r1209SlotBadJson } = runRtJson(r1209SlotBadHtml);
+                const r1209SlotBadFile = r1209SlotBadJson.files?.[0] || {};
+                assert.ok(
+                  (r1209SlotBadFile.zoom200Resilience?.violations || []).some(
+                    (v) => v.kind === "ancestor-nowrap-clip" && /Slotted nowrap label/i.test(v.label || "")
+                  ),
+                  `R12-09: slotted text inside shadow overflow:hidden must trigger ancestor-nowrap-clip: ${JSON.stringify(r1209SlotBadFile.zoom200Resilience)}`
+                );
+                assert.ok(
+                  r1209SlotBadJson.findings.some((f) => f.ruleId === "dsaf/runtime-zoom-200-clip"),
+                  "R12-09: slotted ancestor-nowrap-clip must emit dsaf/runtime-zoom-200-clip"
+                );
+
+                const r1209SlotOkHtml = join(scratch, "r12-09-slot-ok.html");
+                writeFileSync(
+                  r1209SlotOkHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Slot Ok</h1><x-r1209-slot-ok><span class="slot-ok" style="white-space:nowrap;font:16px/1.25 system-ui,sans-serif">Short</span></x-r1209-slot-ok>` +
+                      `<script>customElements.define("x-r1209-slot-ok", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div style="width:240px;overflow:hidden"><slot></slot></div>';}});</script>`
+                  )
+                );
+                const { json: r1209SlotOkJson } = runRtJson(r1209SlotOkHtml);
+                assert.equal(
+                  r1209SlotOkJson.files?.[0]?.zoom200Resilience?.passed,
+                  true,
+                  `R12-09 control: short slotted text inside shadow overflow:hidden must pass: ${JSON.stringify(r1209SlotOkJson.files?.[0]?.zoom200Resilience)}`
+                );
+
+                const r1209AdoptedBadHtml = join(scratch, "r12-09-adopted-bad.html");
+                writeFileSync(
+                  r1209AdoptedBadHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Adopted Bad</h1><x-r1209-adopted-bad></x-r1209-adopted-bad>` +
+                      `<script>customElements.define("x-r1209-adopted-bad", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});const sheet=new CSSStyleSheet();sheet.replaceSync("* { line-height: 1.5 !important; letter-spacing: 0 !important; word-spacing: 0 !important; } .ts-adopted { width: 300px; height: 26px; overflow: hidden; border: 1px solid #475569; margin: 0 0 12px 0; font: 16px/1.5 system-ui, sans-serif; }");window.__r1209OrigSheet=sheet;s.adoptedStyleSheets=[sheet];s.innerHTML='<p class="ts-adopted">Governance configuration summary</p>';}});</script>`
+                  )
+                );
+                const { json: r1209AdoptedBadJson } = runRtJson(r1209AdoptedBadHtml);
+                assert.ok(
+                  (r1209AdoptedBadJson.files?.[0]?.textSpacingTorture?.violations || []).some((v) => /Governance configuration/i.test(v.label || "")),
+                  `R12-09: adoptedStyleSheets shadow text-spacing clip must be detected: ${JSON.stringify(r1209AdoptedBadJson.files?.[0]?.textSpacingTorture)}`
+                );
+                assert.ok(
+                  r1209AdoptedBadJson.findings.some((f) => f.ruleId === "dsaf/runtime-text-spacing-clip"),
+                  "R12-09: adoptedStyleSheets shadow clip must emit dsaf/runtime-text-spacing-clip"
+                );
+                await r1112Page.goto(pathToFileURL(r1209AdoptedBadHtml).href, { waitUntil: "load" });
+                const r1209AdoptedDirect = await auditTextSpacingTorture(r1112Page, { file: "r12-09-adopted-bad.html" });
+                assert.equal(r1209AdoptedDirect.passed, false);
+                const r1209AdoptedCleanup = await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1209-adopted-bad").shadowRoot;
+                  return {
+                    count: sr.adoptedStyleSheets.length,
+                    sameSheet: sr.adoptedStyleSheets[0] === window.__r1209OrigSheet,
+                    hasSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafTsAdoptedSheets"))),
+                    styleLeft: Boolean(sr.querySelector("#dsaf-wcag1412-style")),
+                  };
+                });
+                assert.equal(r1209AdoptedCleanup.count, 1, "R12-09: temporary adoptedStyleSheet must be removed in finally");
+                assert.equal(r1209AdoptedCleanup.sameSheet, true, "R12-09: original host adoptedStyleSheet must be preserved");
+                assert.equal(r1209AdoptedCleanup.hasSym, false, "R12-09: temporary __dsafTsAdoptedSheets symbol must be cleaned up");
+                assert.equal(r1209AdoptedCleanup.styleLeft, false);
+
+                const r1209AdoptedOkHtml = join(scratch, "r12-09-adopted-ok.html");
+                writeFileSync(
+                  r1209AdoptedOkHtml,
+                  rtPageWrap(
+                    `<h1>R12-09 Adopted Ok</h1><x-r1209-adopted-ok></x-r1209-adopted-ok><x-r1209-adopted-frozen></x-r1209-adopted-frozen>` +
+                      `<script>customElements.define("x-r1209-adopted-ok", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});const sheet=new CSSStyleSheet();sheet.replaceSync(".ok-adopted { max-width: 100%; line-height: 1.5; margin: 0 0 12px 0; }");window.__r1209OkSheet=sheet;s.adoptedStyleSheets=[sheet];s.innerHTML='<p class="ok-adopted">Compliant adopted paragraph</p>';}});customElements.define("x-r1209-adopted-frozen", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});const sheet=new CSSStyleSheet();sheet.replaceSync(".frz-adopted { max-width: 100%; line-height: 1.5; margin: 0 0 12px 0; }");Object.defineProperty(s,"adoptedStyleSheets",{value:Object.freeze([sheet]),writable:false,configurable:true});s.innerHTML='<p class="frz-adopted">Frozen adopted paragraph</p>';}});</script>`
+                  )
+                );
+                await r1112Page.goto(pathToFileURL(r1209AdoptedOkHtml).href, { waitUntil: "load" });
+                const r1209AdoptedOkRes = await auditTextSpacingTorture(r1112Page, { file: "r12-09-adopted-ok.html" });
+                assert.equal(
+                  r1209AdoptedOkRes.passed,
+                  true,
+                  `R12-09 control: compliant & frozen adoptedStyleSheets shadowRoots must pass without error: ${JSON.stringify(r1209AdoptedOkRes)}`
+                );
+                const r1209OkState = await r1112Page.evaluate(() => {
+                  const sr = document.querySelector("x-r1209-adopted-ok").shadowRoot;
+                  return { count: sr.adoptedStyleSheets.length, sameSheet: sr.adoptedStyleSheets[0] === window.__r1209OkSheet };
+                });
+                assert.equal(r1209OkState.count, 1);
+                assert.equal(r1209OkState.sameSheet, true);
               } finally {
                 await r1112Browser.close().catch(() => {});
               }
@@ -4439,6 +4602,42 @@ export async function runSelfTest({
                     rtPageWrap(
                       `<h1>Preexisting Axe</h1><img src="x.png">` +
                         `<script>Object.defineProperty(window, "axe", { value: { marker: "host-preexisting-axe", run: async () => ({ violations: [], incomplete: [] }) }, writable: true, enumerable: false, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-getter-only") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Getter Only Axe</h1><img src="x.png">` +
+                        `<script>Object.defineProperty(window, "axe", { get: () => ({ marker: "host-getter-only", run: async () => ({ violations: [], incomplete: [] }) }), enumerable: true, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-readonly") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Writable False Axe</h1><img src="x.png">` +
+                        `<script>Object.defineProperty(window, "axe", { value: { marker: "host-writable-false", run: async () => ({ violations: [], incomplete: [] }) }, writable: false, enumerable: true, configurable: true });</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-getter-setter") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Getter Setter Axe</h1><img src="x.png">` +
+                        `<script>window.__dsafBackingAxe={marker:"host-getter-setter",run:async()=>({violations:[],incomplete:[]})};window.__dsafAxeSetterCalls=0;Object.defineProperty(window,"axe",{get:()=>window.__dsafBackingAxe,set:(v)=>{window.__dsafAxeSetterCalls++;window.__dsafBackingAxe=v;},enumerable:false,configurable:true});</script>`
+                    )
+                  );
+                  return;
+                }
+                if (req.url === "/with-axe-nonconfigurable") {
+                  res.end(
+                    rtPageWrap(
+                      `<h1>Non-Configurable Axe</h1><img src="x.png">` +
+                        `<script>window.__dsafNcSetterCalls=0;window.__dsafNcRunCalls=0;window.__dsafNcBacking={marker:"host-nc",run:async()=>{window.__dsafNcRunCalls++;return{violations:[],incomplete:[]};}};Object.defineProperty(window,"axe",{get:()=>window.__dsafNcBacking,set:(v)=>{window.__dsafNcSetterCalls++;window.__dsafNcBacking=v;},enumerable:true,configurable:false});</script>`
                     )
                   );
                   return;
@@ -4549,6 +4748,169 @@ export async function runSelfTest({
                 assert.equal(postNoAxe.hasDesc, false);
                 assert.equal(postNoAxe.hasSavedSym, false);
                 assert.equal(postNoAxe.injectedTags, 0);
+
+                // R12-07: configurable getter-only, writable:false, getter+setter restoration, and non-configurable skip
+                const getterOnlyUrl = `http://127.0.0.1:${httpPort}/with-axe-getter-only`;
+                await cdpPage.goto(getterOnlyUrl, { waitUntil: "load" });
+                const getterOnlyRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  getterOnlyUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(getterOnlyRun.status === 0 || getterOnlyRun.status === 1, true, `R12-07 getter-only CDP run failed: ${getterOnlyRun.stderr}`);
+                const getterOnlyJson = JSON.parse(getterOnlyRun.stdout);
+                assert.ok(
+                  (getterOnlyJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R12-07: real axe must execute when pre-existing window.axe is configurable getter-only: ${JSON.stringify(getterOnlyJson.findings)}`
+                );
+                const postGetterOnly = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    hasGet: typeof desc?.get === "function",
+                    hasSet: typeof desc?.set === "function",
+                    hasValue: Boolean(desc && "value" in desc),
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    marker: window.axe?.marker,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postGetterOnly.hasGet, true, "R12-07: getter-only window.axe getter must be restored");
+                assert.equal(postGetterOnly.hasSet, false);
+                assert.equal(postGetterOnly.hasValue, false);
+                assert.equal(postGetterOnly.enumerable, true);
+                assert.equal(postGetterOnly.configurable, true);
+                assert.equal(postGetterOnly.marker, "host-getter-only");
+                assert.equal(postGetterOnly.hasSavedSym, false);
+                assert.equal(postGetterOnly.injectedTags, 0);
+
+                const readonlyUrl = `http://127.0.0.1:${httpPort}/with-axe-readonly`;
+                await cdpPage.goto(readonlyUrl, { waitUntil: "load" });
+                const readonlyRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  readonlyUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(readonlyRun.status === 0 || readonlyRun.status === 1, true, `R12-07 writable:false CDP run failed: ${readonlyRun.stderr}`);
+                const readonlyJson = JSON.parse(readonlyRun.stdout);
+                assert.ok(
+                  (readonlyJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R12-07: real axe must execute when pre-existing window.axe is configurable writable:false: ${JSON.stringify(readonlyJson.findings)}`
+                );
+                const postReadonly = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    marker: desc?.value?.marker,
+                    writable: desc?.writable,
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postReadonly.marker, "host-writable-false", "R12-07: writable:false window.axe value must be restored");
+                assert.equal(postReadonly.writable, false, "R12-07: writable:false descriptor attribute must be restored");
+                assert.equal(postReadonly.enumerable, true);
+                assert.equal(postReadonly.configurable, true);
+                assert.equal(postReadonly.hasSavedSym, false);
+                assert.equal(postReadonly.injectedTags, 0);
+
+                const getterSetterUrl = `http://127.0.0.1:${httpPort}/with-axe-getter-setter`;
+                await cdpPage.goto(getterSetterUrl, { waitUntil: "load" });
+                const getterSetterRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  getterSetterUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(getterSetterRun.status === 0 || getterSetterRun.status === 1, true, `R12-07 getter+setter CDP run failed: ${getterSetterRun.stderr}`);
+                const getterSetterJson = JSON.parse(getterSetterRun.stdout);
+                assert.ok(
+                  (getterSetterJson.findings || []).some((f) => f.ruleId === expectedAxeRuleId),
+                  `R12-07: real axe must execute when pre-existing window.axe has getter+setter: ${JSON.stringify(getterSetterJson.findings)}`
+                );
+                const postGetterSetter = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    setterCalls: window.__dsafAxeSetterCalls,
+                    backingMarker: window.__dsafBackingAxe?.marker,
+                    axeMarker: window.axe?.marker,
+                    hasGet: typeof desc?.get === "function",
+                    hasSet: typeof desc?.set === "function",
+                    enumerable: desc?.enumerable,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postGetterSetter.setterCalls, 0, "R12-07: configurable window.axe setter must never be invoked");
+                assert.equal(postGetterSetter.backingMarker, "host-getter-setter", "R12-07: backing state must not be mutated");
+                assert.equal(postGetterSetter.axeMarker, "host-getter-setter");
+                assert.equal(postGetterSetter.hasGet, true);
+                assert.equal(postGetterSetter.hasSet, true);
+                assert.equal(postGetterSetter.enumerable, false);
+                assert.equal(postGetterSetter.configurable, true);
+                assert.equal(postGetterSetter.hasSavedSym, false);
+                assert.equal(postGetterSetter.injectedTags, 0);
+
+                const ncUrl = `http://127.0.0.1:${httpPort}/with-axe-nonconfigurable`;
+                await cdpPage.goto(ncUrl, { waitUntil: "load" });
+                const ncRun = await runChildAsync([
+                  rtSelfPath,
+                  "--cdp",
+                  String(cdpPort),
+                  "--target",
+                  ncUrl,
+                  "--axe",
+                  axeArgPath,
+                  "--skip-shell-check",
+                  "--json",
+                  "--no-timestamp",
+                ]);
+                assert.equal(ncRun.status === 0 || ncRun.status === 1, true, `R12-07 non-configurable CDP run failed: ${ncRun.stderr}`);
+                const ncJson = JSON.parse(ncRun.stdout);
+                assert.ok(
+                  !(ncJson.findings || []).some((f) => f.ruleId === "axe/axe-execution-error"),
+                  `R12-07: non-configurable window.axe must skip cleanly without axe-execution-error: ${JSON.stringify(ncJson.findings)}`
+                );
+                const postNc = await cdpPage.evaluate(() => {
+                  const desc = Object.getOwnPropertyDescriptor(window, "axe");
+                  return {
+                    setterCalls: window.__dsafNcSetterCalls,
+                    runCalls: window.__dsafNcRunCalls,
+                    backingMarker: window.__dsafNcBacking?.marker,
+                    configurable: desc?.configurable,
+                    hasSavedSym: Boolean(Object.getOwnPropertyDescriptor(window, Symbol.for("__dsafPrevAxe"))),
+                    injectedTags: document.querySelectorAll('script[data-dsaf-injected-axe="1"]').length,
+                  };
+                });
+                assert.equal(postNc.setterCalls, 0, "R12-07: non-configurable window.axe setter must not be invoked");
+                assert.equal(postNc.runCalls, 0, "R12-07: non-configurable window.axe must skip axe.run");
+                assert.equal(postNc.backingMarker, "host-nc");
+                assert.equal(postNc.configurable, false);
+                assert.equal(postNc.hasSavedSym, false);
+                assert.equal(postNc.injectedTags, 0);
               } finally {
                 await cdpBrowser.close().catch(() => {});
                 await new Promise((r) => r1111Srv.close(r));

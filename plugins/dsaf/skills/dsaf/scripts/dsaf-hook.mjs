@@ -20614,7 +20614,7 @@ function scanTailwindFloor(ctx) {
     const ownCores = new Set(ownToks.map((tok) => splitTwTokenParts(tok)).filter((p) => p.valid).map((p) => p.core));
     for (const scope of [...ownCores].filter((c) => /^(?:group|peer)(?:\/[A-Za-z0-9_-]+)?$/.test(c))) {
       const isGroup = scope.startsWith("group");
-      if (isGroup ? !node.closed : !node.parent) continue;
+      if (!node.closed) continue;
       const others = [];
       for (const [tag, other] of tree.info) {
         if (tag === owner) continue;
@@ -24183,8 +24183,10 @@ function stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal
   const charsAttr = sAttr.split("");
   let aq = null;
   const applySanitizedBraceSpan = (openIdx, closeIdx) => {
-    if (!sanitizeBraces) return;
-    const sanitized = sanitizeInlineBraceExprPreservingLines(sAttr.slice(openIdx + 1, closeIdx));
+    const inner = sAttr.slice(openIdx + 1, closeIdx);
+    const sanitized = sanitizeBraces
+      ? sanitizeInlineBraceExprPreservingLines(inner)
+      : stripCommentsPreservingLines(inner, { allowJsx: false });
     for (let k = 0; k < sanitized.length; k++) {
       charsAttr[openIdx + 1 + k] = sanitized[k];
     }
@@ -24239,8 +24241,8 @@ function createInlineStyleAttrContext(styleScan) {
   const { filePath, findBal, options } = styleScan;
   const externalBlocks = Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
   const noopSafeFocus = () => false;
-  const stripInlineAttrComments = (attrVal, allowBraces) =>
-    stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal);
+  const stripInlineAttrComments = (attrVal, allowBraces, sanitizeBraces = Boolean(styleScan.markupOpts?.braceExprs)) =>
+    stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal, sanitizeBraces);
   const isHtmlCaseInsensitiveStyle = /\.(?:html?|htm|vue)$/i.test(String(filePath || ""));
   const hasStyleWord = styleScan.nonStyleClean.includes("style") || (isHtmlCaseInsensitiveStyle && styleScan.nonStyleClean.includes("STYLE"));
   const hasCssWord = styleScan.nonStyleClean.includes("css");
@@ -24259,8 +24261,9 @@ function scanInlineStyleAttrsFloor(styleScan) {
     const rawVal = am[1] !== undefined ? am[1] : am[2];
     const qChar = am[1] !== undefined ? '"' : "'";
     const valStart = am.index + am[0].indexOf(qChar) + 1;
-    const val = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs));
-    if (!val.includes("{")) {
+    const scanVal = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs));
+    const val = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs), false);
+    if (!scanVal.includes("{")) {
       const cleanedDecl = blankCssCustomPropDeclsPreservingLines(val);
       checkCssDeclsFloor(cleanedDecl, valStart, "", { inKeyframes: false, inStartingStyle: false }, noopSafeFocus);
     } else {
@@ -24269,49 +24272,66 @@ function scanInlineStyleAttrsFloor(styleScan) {
       const segBounds = [];
       let lastSigS = "";
       const sParenStack = [];
-      for (let i = 0; i <= val.length; i++) {
-        const ch = i < val.length ? val[i] : ";";
-        if (i < val.length && q) {
-          if (ch === "\\" && i + 1 < val.length) { i += quotedEscLen(val, i, val.length) - 1; continue; }
-          if (bD > 0 && q === "`" && ch === "$" && i + 1 < val.length && val[i + 1] === "{") {
-            const se = findBal(val, i + 1, "{", "}");
+      for (let i = 0; i <= scanVal.length; i++) {
+        const ch = i < scanVal.length ? scanVal[i] : ";";
+        if (i < scanVal.length && q) {
+          if (ch === "\\" && i + 1 < scanVal.length) { i += quotedEscLen(scanVal, i, scanVal.length) - 1; continue; }
+          if (bD > 0 && q === "`" && ch === "$" && i + 1 < scanVal.length && scanVal[i + 1] === "{") {
+            const se = findBal(scanVal, i + 1, "{", "}");
             if (se !== -1) { i = se; lastSigS = "}"; continue; }
           }
           if (ch === q || (q !== "`" && ch === "\n")) { q = null; lastSigS = ch; }
           continue;
         }
-        if (i < val.length && bD > 0) {
-          const reEnd = skipJsRegexInExpr(val, i, lastSigS, segStart);
-          if (reEnd !== -1 && reEnd <= val.length) { lastSigS = "/"; i = reEnd - 1; continue; }
+        if (i < scanVal.length && bD > 0) {
+          const reEnd = skipJsRegexInExpr(scanVal, i, lastSigS, segStart);
+          if (reEnd !== -1 && reEnd <= scanVal.length) { lastSigS = "/"; i = reEnd - 1; continue; }
         }
-        if (i < val.length && (ch === '"' || ch === "'" || ch === "`")) { q = ch; continue; }
-        if (i < val.length && ch === "{") { bD++; lastSigS = "{"; }
-        else if (i < val.length && ch === "}") { bD = Math.max(0, bD - 1); lastSigS = "}"; }
-        else if (i < val.length && ch === "(") {
-          if (bD > 0) sParenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(val.slice(Math.max(segStart, i - 16), i)));
+        if (i < scanVal.length && (ch === '"' || ch === "'" || ch === "`")) { q = ch; continue; }
+        if (i < scanVal.length && ch === "{") { bD++; lastSigS = "{"; }
+        else if (i < scanVal.length && ch === "}") { bD = Math.max(0, bD - 1); lastSigS = "}"; }
+        else if (i < scanVal.length && ch === "(") {
+          if (bD > 0) sParenStack.push(isCtrlParenAt(scanVal, i, segStart, false, true, false));
           pD++;
           lastSigS = "(";
-        } else if (i < val.length && ch === ")") {
+        } else if (i < scanVal.length && ch === ")") {
           pD = Math.max(0, pD - 1);
           lastSigS = bD > 0 && sParenStack.length > 0 && sParenStack.pop() ? "control)" : ")";
         } else if (ch === ";" && bD === 0 && pD === 0) {
           segBounds.push([segStart, i]);
           segStart = i + 1;
           lastSigS = "";
-        } else if (i < val.length && !/\s/.test(ch)) {
+        } else if (i < scanVal.length && !/\s/.test(ch)) {
           lastSigS = ch;
         }
       }
       const parsedSegs = [];
       for (const [segStartIdx, segEndIdx] of segBounds) {
         const seg = val.slice(segStartIdx, segEndIdx);
-        const colonIdx = seg.indexOf(":");
+        const scanSeg = scanVal.slice(segStartIdx, segEndIdx);
+        let colonIdx = -1;
+        {
+          let cBrace = 0;
+          let cQ = null;
+          for (let ci = 0; ci < scanSeg.length; ci++) {
+            const cCh = scanSeg[ci];
+            if (cQ) {
+              if (cCh === "\\" && ci + 1 < scanSeg.length) { ci += quotedEscLen(scanSeg, ci, scanSeg.length) - 1; continue; }
+              if (cCh === cQ || cCh === "\n") cQ = null;
+              continue;
+            }
+            if (cBrace === 0 && (cCh === '"' || cCh === "'")) { cQ = cCh; continue; }
+            if (cCh === "{") cBrace++;
+            else if (cCh === "}") cBrace = Math.max(0, cBrace - 1);
+            else if (cBrace === 0 && cCh === ":") { colonIdx = ci; break; }
+          }
+        }
         if (colonIdx === -1) continue;
         const rawProp = seg.slice(0, colonIdx).trim();
         if (!rawProp || rawProp.startsWith("--")) continue;
-        const rhsRaw = seg.slice(colonIdx + 1);
+        const scanRhsRaw = scanSeg.slice(colonIdx + 1);
         const outlineProp = normalizeOutlineCssProp(rawProp);
-        if (!rhsRaw.includes("{")) {
+        if (!scanRhsRaw.includes("{")) {
           parsedSegs.push({
             segStartIdx,
             seg,
@@ -24322,11 +24342,11 @@ function scanInlineStyleAttrsFloor(styleScan) {
           });
           continue;
         }
-        const segChars = seg.split("");
+        const segChars = scanSeg.split("");
         const interps = [];
-        for (let k = colonIdx + 1; k < seg.length; k++) {
-          if (seg[k] === "{") {
-            const closeB = findBal(seg, k, "{", "}");
+        for (let k = colonIdx + 1; k < scanSeg.length; k++) {
+          if (scanSeg[k] === "{") {
+            const closeB = findBal(scanSeg, k, "{", "}");
             if (closeB === -1) break;
             interps.push({ start: k, end: closeB + 1, innerExpr: seg.slice(k + 1, closeB) });
             maskRangePreservingLines(segChars, k, closeB + 1);
@@ -26024,7 +26044,6 @@ export function collectUiFiles(targetPath, options = {}) {
         noteExcluded(rel);
         continue;
       }
-      if (isGenerated(full, rel)) continue;
       let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
       if (isSym === null) {
         try {
@@ -26053,7 +26072,11 @@ export function collectUiFiles(targetPath, options = {}) {
       if (ciFs && isBadRel(realRel) && normKey(realFile).startsWith(normKey(rootRealPref))) {
         realRel = realFile.slice(rootRealPref.length).replace(/\\/g, "/");
       }
-      if (isExcludedRelPath(realRel, false)) continue;
+      if (isExcludedRelPath(realRel, false)) {
+        noteExcluded(rel);
+        continue;
+      }
+      if (isGenerated(full, rel)) continue;
       const fileKey = normKey(realFile);
       if (isSymOrAnc) {
         symFiles.push({ full, rel, fileKey });
@@ -26528,7 +26551,8 @@ export function runHookStdin(rawStdin, options = {}) {
     const num = Number(raw);
     return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
   };
-  const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
+  const maxSizeLockedUnset = Boolean(cfg?.locked?.includes("maxFileSize")) && cfg?.maxFileSize == null;
+  const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? (maxSizeLockedUnset ? 1_000_000 : envNum("DSAF_MAX_FILE_BYTES", 1_000_000));
   const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
   const stdinHasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
@@ -26855,17 +26879,17 @@ const DSAF_NPX_HOOK_RE =
 const DSAF_PKG_WORD_RE = /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/i;
 const DSAF_HOOK_SCRIPT_WORD_RE = /(?:^|[\\/])dsaf-hook\.mjs$/i;
 const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)$/i;
-const DSAF_SHELL_C_FLAG_RE = /^(?:-[a-zA-Z]*c|--command)$/i;
+const DSAF_SHELL_C_FLAG_RE = /^(?:-[A-NP-Za-np-z]*c[A-NP-Za-np-z]*|--command)$/;
 
 const DSAF_PKG_PIN_WORD_RE = /^@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/i;
 const DSAF_HOOK_PKG_RUNNERS = new Set([
   "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
   "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
-  "nice", "timeout", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
+  "nice", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
 ]);
 const DSAF_HOOK_SCRIPT_RUNNERS = new Set([
   "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
-  "pnpx", "bunx", "command", "exec", "nohup", "nice", "timeout", "time",
+  "pnpx", "bunx", "command", "exec", "nohup", "nice", "time",
   "sudo", "doas", "dotenv", "dotenvx", "direnv",
 ]);
 
@@ -27056,14 +27080,14 @@ function skipEnvPrefix(words, splitPayloads = null) {
         }
         if (
           /^-[AbEHiKknPSVv]*[CDghpRrtTUu]$/.test(opt) ||
-          /^--(?:user|group|host|prompt|role|type|chroot|close-from|command-timeout|other-user)$/.test(opt)
+          /^--(?:user|group|host|prompt|role|type|chroot|chdir|close-from|command-timeout|other-user)$/.test(opt)
         ) {
           ci += 2;
           continue;
         }
         if (
           /^-[AbEHiKknPSVv]*[CDghpRrtTUu].+$/.test(opt) ||
-          /^--(?:user|group|host|prompt|role|type|chroot|close-from|command-timeout|other-user|preserve-env)=.*$/.test(opt)
+          /^--(?:user|group|host|prompt|role|type|chroot|chdir|close-from|command-timeout|other-user|preserve-env)=.*$/.test(opt)
         ) {
           ci++;
           continue;
@@ -27185,6 +27209,212 @@ function skipEnvPrefix(words, splitPayloads = null) {
       }
       continue;
     }
+    if (headBase === "timeout") {
+      const savedCi = ci;
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (
+          opt === "--foreground" ||
+          opt === "--preserve-status" ||
+          opt === "--verbose" ||
+          /^-[fpv]+$/.test(opt)
+        ) {
+          ci++;
+          continue;
+        }
+        if (
+          opt === "-k" ||
+          opt === "--kill-after" ||
+          opt === "-s" ||
+          opt === "--signal" ||
+          /^-[fpv]*[ks]$/.test(opt)
+        ) {
+          ci += 2;
+          continue;
+        }
+        if (
+          /^-[fpv]*[ks].+$/.test(opt) ||
+          /^--(?:kill-after|signal)=.*$/.test(opt)
+        ) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      if (ci < words.length && /^(?:(?:\d+(?:\.\d+)?|\.\d+)[smhd]?|inf(?:inity)?)$/i.test(words[ci].val)) {
+        ci++;
+        continue;
+      }
+      ci = savedCi;
+      break;
+    }
+    if (headBase === "dotenv") {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (
+          opt === "-o" ||
+          opt === "--override" ||
+          opt === "--no-override" ||
+          opt === "-c" ||
+          opt === "--cascade" ||
+          opt === "--debug" ||
+          opt === "-q" ||
+          opt === "--quiet"
+        ) {
+          ci++;
+          continue;
+        }
+        if (opt === "-e" || opt === "--env" || opt === "-v" || opt === "--variable" || opt === "-f" || opt === "--file") {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:-[evf].+|--(?:env|variable|file|cascade)=.*)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "dotenvx") {
+      const savedCi = ci;
+      ci++;
+      while (ci < words.length && /^(?:-q|--quiet|-v|--verbose)$/.test(words[ci].val)) ci++;
+      if (ci >= words.length || !/^(?:run|ext)$/.test(words[ci].val)) {
+        ci = savedCi;
+        break;
+      }
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (/^(?:-f|--env-file|-e|--env|-ek|--env-keys-file|--convention|-l|--log-level)$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:--(?:env-file|env|env-keys-file|convention|log-level)=.*|-[fel].+)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (/^(?:-o|--overload|-q|--quiet|-v|--verbose|-d|--debug|--strict|-op|--ops-off)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (opt.startsWith("-") && opt !== "-h" && opt !== "--help" && opt !== "-V" && opt !== "--version") {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "direnv") {
+      if (ci + 2 < words.length && words[ci + 1].val === "exec") {
+        ci += 3;
+        continue;
+      }
+      break;
+    }
+    if (headBase === "mise") {
+      const savedCi = ci;
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "-C" || opt === "--cd") {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:--cd=.*|-C.+|-q|--quiet|-v|--verbose|-y|--yes)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      if (ci >= words.length || !/^(?:exec|x)$/.test(words[ci].val)) {
+        ci = savedCi;
+        break;
+      }
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (/^(?:-C|--cd|-j|--jobs|-E|--env)$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:--(?:cd|jobs|env)=.*|-[CjE].+)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (/^(?:-q|--quiet|-v|--verbose|-y|--yes|--raw|-n|--no-config)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (opt.startsWith("-") && opt !== "-h" && opt !== "--help" && opt !== "-V" && opt !== "--version" && opt !== "-c" && opt !== "--command") {
+          ci++;
+          continue;
+        }
+        if (!opt.startsWith("@") && /^[A-Za-z0-9_.:/-]+@[^\s]+$/.test(opt)) {
+          let look = ci + 1;
+          while (look < words.length && !words[look].val.startsWith("-") && !words[look].val.startsWith("@") && /^[A-Za-z0-9_.:/-]+@[^\s]+$/.test(words[look].val)) {
+            look++;
+          }
+          if (look < words.length && words[look].val === "--") {
+            ci = look + 1;
+            break;
+          }
+        }
+        break;
+      }
+      continue;
+    }
+    if (headBase === "volta") {
+      const savedCi = ci;
+      ci++;
+      while (ci < words.length && /^(?:--verbose|--quiet)$/.test(words[ci].val)) ci++;
+      if (ci >= words.length || words[ci].val !== "run") {
+        ci = savedCi;
+        break;
+      }
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
+        }
+        if (/^--(?:node|npm|yarn|pnpm|env)$/.test(opt)) {
+          ci += 2;
+          continue;
+        }
+        if (/^--(?:node|npm|yarn|pnpm|env)=/.test(opt) || /^(?:--bundled-npm|--no-yarn|--verbose|--quiet)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        if (opt.startsWith("-") && opt !== "-h" && opt !== "--help" && opt !== "-V" && opt !== "--version") {
+          ci++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
       ci++;
       continue;
@@ -27220,29 +27450,34 @@ export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap
       const isWinCmd = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin);
       if (isPosixShell) {
         let fi = ci + 1;
+        let sawC = false;
         let payloadIdx = -1;
         let cmdSliceStart = 0;
         while (fi < words.length) {
           const opt = words[fi].val;
-          if (opt === "--") break;
-          if (DSAF_SHELL_C_FLAG_RE.test(opt)) {
-            payloadIdx = fi + 1;
-            if (words[payloadIdx]?.val === "--") payloadIdx++;
+          if (opt === "--") {
+            if (sawC) payloadIdx = fi + 1;
             break;
           }
-          if (/^--command=.+$/i.test(opt)) {
+          if (opt === "-o" || opt === "+o" || opt === "-O" || opt === "+O" || opt === "--rcfile" || opt === "--init-file" || /^[-+][A-Za-z]*[oO]$/.test(opt)) {
+            fi += 2;
+            continue;
+          }
+          if (!sawC && DSAF_SHELL_C_FLAG_RE.test(opt)) {
+            sawC = true;
+            fi++;
+            continue;
+          }
+          if (!sawC && /^--command=.+$/.test(opt)) {
             payloadIdx = fi;
             cmdSliceStart = 10;
             break;
-          }
-          if (opt === "-o" || opt === "+o" || opt === "--rcfile" || opt === "--init-file" || /^[-+][a-zA-Z]*o$/.test(opt)) {
-            fi += 2;
-            continue;
           }
           if (/^--(?:rcfile|init-file)=/.test(opt) || /^[-+][A-Za-z0-9-]+$/.test(opt)) {
             fi++;
             continue;
           }
+          if (sawC) payloadIdx = fi;
           break;
         }
         if (payloadIdx !== -1 && payloadIdx < words.length) {
@@ -27293,20 +27528,20 @@ export function matchDsafHookPkgTargets(words, ci) {
   }
   if (!DSAF_HOOK_PKG_RUNNERS.has(headBase)) return [];
   let wi = ci + 1;
-  if (
-    wi < words.length &&
-    /^(?:npm|pnpm|yarn|bun|corepack|volta|mise|dotenv|dotenvx|direnv)$/.test(headBase) &&
-    /^(?:exec|dlx|x|run)$/.test(words[wi].val)
-  ) {
-    wi++;
-  }
+  const allowRunnerSubcmd = /^(?:npm|pnpm|yarn|bun|corepack|volta|mise|dotenv|dotenvx|direnv)$/.test(headBase);
+  let sawRunnerSubcmd = false;
   const pkgTargets = [];
   let sawPkgFlag = false;
   while (wi < words.length) {
     const w = words[wi];
     const val = w.val;
     if (!w.unquotedBackslash) {
-      if (val === "-p" || val === "--package") {
+      if (allowRunnerSubcmd && !sawRunnerSubcmd && /^(?:exec|dlx|x|run)$/.test(val)) {
+        sawRunnerSubcmd = true;
+        wi++;
+        continue;
+      }
+      if (val === "-p" || val === "--package" || /^-[A-Za-z]+p$/.test(val)) {
         sawPkgFlag = true;
         const pw = words[wi + 1];
         if (pw && !pw.unquotedBackslash && DSAF_PKG_WORD_RE.test(pw.val)) {
@@ -27315,9 +27550,18 @@ export function matchDsafHookPkgTargets(words, ci) {
         wi += 2;
         continue;
       }
-      if (val.startsWith("-p=") || val.startsWith("--package=")) {
+      if (/^-[A-Za-z]*p=/.test(val) || val.startsWith("--package=")) {
         sawPkgFlag = true;
-        const off = val.startsWith("-p=") ? 3 : 10;
+        const off = val.indexOf("=") + 1;
+        if (DSAF_PKG_WORD_RE.test(val.slice(off))) {
+          pkgTargets.push({ word: w, pkgOffset: off });
+        }
+        wi++;
+        continue;
+      }
+      if (/^-[A-Za-z]*p@/.test(val)) {
+        sawPkgFlag = true;
+        const off = val.indexOf("p") + 1;
         if (DSAF_PKG_WORD_RE.test(val.slice(off))) {
           pkgTargets.push({ word: w, pkgOffset: off });
         }
@@ -27328,7 +27572,7 @@ export function matchDsafHookPkgTargets(words, ci) {
         wi++;
         break;
       }
-      if (/^(?:--registry|--userconfig|--cache|--prefix|--cwd|--filter|-C|-f|-e|--env)$/.test(val)) {
+      if (/^(?:--registry|--userconfig|--cache|--prefix|--cwd|--dir|--filter|-C|-f|-e|--env)$/.test(val)) {
         wi += 2;
         continue;
       }
@@ -27343,7 +27587,7 @@ export function matchDsafHookPkgTargets(words, ci) {
   const cmdW = words[wi];
   if (cmdW.unquotedBackslash) return [];
   if (pkgTargets.length > 0) {
-    if (/^dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/.test(cmdW.val) && hasExactHookSubcommand(words, wi)) {
+    if (/^dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/i.test(cmdW.val) && hasExactHookSubcommand(words, wi)) {
       return pkgTargets;
     }
     return [];
@@ -28079,7 +28323,8 @@ export function startCheckTarget(target, options = {}) {
   if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
     throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
   }
-  const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
+  const maxSizeLockedUnset = Boolean(cfg?.locked?.includes("maxFileSize")) && cfg?.maxFileSize == null;
+  const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? (maxSizeLockedUnset ? 1_000_000 : envNum("DSAF_MAX_FILE_BYTES", 1_000_000));
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
   // Project stylesheets for the companion-class index: every analysed stylesheet of the target, also under --changed.
   const indexFiles = options.onlyFiles ? files.slice() : files;

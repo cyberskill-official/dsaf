@@ -1423,15 +1423,17 @@ function averagePairwiseSimilarity(sets) {
 
 function normalizeFontToken(raw) {
   let s = String(raw || "").trim();
-  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+  const isQuoted = s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")));
+  if (isQuoted) {
     s = s.slice(1, -1).trim();
+  } else if (!s.includes("(")) {
+    s = s.replace(/\s+/g, " ");
   }
   return s.toLowerCase();
 }
 
 function extractPrimaryFontName(rawFont) {
-  const first = normalizeFontToken(String(rawFont || "").split(",")[0]);
-  return first || null;
+  return splitFontStackTokens(rawFont)[0] || null;
 }
 
 /**
@@ -1579,7 +1581,8 @@ function splitFontStackTokens(raw) {
   const parts = [];
   let paren = 0;
   let quote = null;
-  let start = 0;
+  let cur = "";
+  let segStart = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
@@ -1590,6 +1593,22 @@ function splitFontStackTokens(raw) {
       if (ch === quote) quote = null;
       continue;
     }
+    if (ch === "/" && s[i + 1] === "*") {
+      cur += s.slice(segStart, i);
+      const endIdx = s.indexOf("*/", i + 2);
+      if (endIdx === -1) {
+        segStart = s.length;
+        break;
+      }
+      const prevCh = cur.length > 0 ? cur[cur.length - 1] : "";
+      const nextCh = endIdx + 2 < s.length ? s[endIdx + 2] : "";
+      if (prevCh && nextCh && !/[\s,(]/.test(prevCh) && !/[\s,)]/.test(nextCh)) {
+        cur += " ";
+      }
+      segStart = endIdx + 2;
+      i = endIdx + 1;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       quote = ch;
     } else if (ch === "(") {
@@ -1597,11 +1616,12 @@ function splitFontStackTokens(raw) {
     } else if (ch === ")") {
       if (paren > 0) paren--;
     } else if (ch === "," && paren === 0) {
-      parts.push(s.slice(start, i));
-      start = i + 1;
+      parts.push(cur + s.slice(segStart, i));
+      cur = "";
+      segStart = i + 1;
     }
   }
-  parts.push(s.slice(start));
+  parts.push(cur + s.slice(segStart));
   return parts.map((part) => normalizeFontToken(part)).filter(Boolean);
 }
 
@@ -1736,20 +1756,52 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
     "petite-caps",
     "unicase",
     "titling-caps",
+    "inline",
+    "inline-block",
+    "flex",
+    "inline-flex",
+    "grid",
+    "inline-grid",
+    "flow",
+    "flow-root",
+    "none",
+    "contents",
+    "table",
+    "inline-table",
+    "table-row",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-column",
+    "table-column-group",
+    "table-cell",
+    "table-caption",
+    "list-item",
+    "run-in",
+    "ruby",
+    "ruby-base",
+    "ruby-text",
+    "ruby-base-container",
+    "ruby-text-container",
   ]);
-  for (const { key, value: val } of [...flattenTokenLeaves(parsed.typography), ...flattenTokenLeaves(parsed.components)]) {
-    const items = Array.isArray(val) ? val : typeof val === "string" ? [val] : [];
-    if (items.length === 0) continue;
-    const leafKey = key.split(".").pop();
-    if (typoMetaKeyRe.test(leafKey) || nonFontTypoKeyRe.test(key)) continue;
-    if (!/font|family|sans|serif|mono|display/i.test(key)) continue;
-    for (const item of items) {
-      if (typeof item !== "string") continue;
-      const trimmedVal = item.trim();
-      if (!trimmedVal) continue;
-      for (const tok of splitFontStackTokens(trimmedVal)) {
-        if (numericOrDimValRe.test(tok) || cssMathOrVarFnRe.test(tok) || cssFontDescriptorKwSet.has(tok)) continue;
-        expectedFonts.add(tok);
+  for (const [entries, isTypo] of [
+    [flattenTokenLeaves(parsed.typography), true],
+    [flattenTokenLeaves(parsed.components), false],
+  ]) {
+    for (const { key, value: val } of entries) {
+      const items = Array.isArray(val) ? val : typeof val === "string" ? [val] : [];
+      if (items.length === 0) continue;
+      const leafKey = key.split(".").pop();
+      if (typoMetaKeyRe.test(leafKey) || nonFontTypoKeyRe.test(key)) continue;
+      if (!/font|family|sans|serif|mono/i.test(key) && !(isTypo && /^display$/i.test(leafKey))) continue;
+      for (const item of items) {
+        if (typeof item !== "string") continue;
+        const trimmedVal = item.trim();
+        if (!trimmedVal) continue;
+        for (const tok of splitFontStackTokens(trimmedVal)) {
+          if (numericOrDimValRe.test(tok) || cssMathOrVarFnRe.test(tok) || cssFontDescriptorKwSet.has(tok)) continue;
+          expectedFonts.add(tok);
+        }
       }
     }
   }

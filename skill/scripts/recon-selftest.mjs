@@ -1697,6 +1697,89 @@ export function runSelfTest({
         assert.equal(preObjRes.counts.components, 1, "C11-06: explicit isSym:false Build/components/Btn.tsx must stay included");
         assert.equal(preObjRes.filesScanned, 1, "C11-06 control: symlink target into node_modules remains excluded even with isSym:false");
       }
+
+      // C12-13: collectFiles & filterPrecollectedFiles preserve realRel casing (Build/ vs build/) and always check realRel
+      {
+        const c1213Dir = join(scratch, "C12-13-CaseRoot");
+        mkdirSync(join(c1213Dir, "Build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, "sub/build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, ".pnpm-store/Build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, ".pnpm-store/sub/build/components"), { recursive: true });
+        mkdirSync(join(c1213Dir, "src/components"), { recursive: true });
+        writeFileSync(join(c1213Dir, "Build/components/Btn.tsx"), "export const Btn = () => null;\n");
+        writeFileSync(join(c1213Dir, "sub/build/components/LowerSkip.tsx"), "export const LowerSkip = () => null;\n");
+        writeFileSync(join(c1213Dir, ".pnpm-store/Build/components/SymBtn.tsx"), "export const SymBtn = () => null;\n");
+        writeFileSync(join(c1213Dir, ".pnpm-store/sub/build/components/SymSkip.tsx"), "export const SymSkip = () => null;\n");
+
+        const symPnpmBuildFile = join(c1213Dir, "src/components/sym-build.tsx");
+        const symPnpmLowerFile = join(c1213Dir, "src/components/sym-lower-build.tsx");
+        const symDirectBuildFile = join(c1213Dir, "src/components/sym-direct-build.tsx");
+        const okPnpmBuild = trySymlink(join(c1213Dir, ".pnpm-store/Build/components/SymBtn.tsx"), symPnpmBuildFile, "file");
+        const okPnpmLower = trySymlink(join(c1213Dir, ".pnpm-store/sub/build/components/SymSkip.tsx"), symPnpmLowerFile, "file");
+        const okDirectBuild = trySymlink(join(c1213Dir, "Build/components/Btn.tsx"), symDirectBuildFile, "file");
+
+        const walkRes = analyzeDirectory(c1213Dir);
+        const expectedWalkComponents = okPnpmBuild ? 2 : 1;
+        assert.equal(
+          walkRes.counts.components,
+          expectedWalkComponents,
+          `C12-13: collectFiles must keep Build/ and symlink to .pnpm-store/Build/ while excluding build/ (got ${walkRes.counts.components})`
+        );
+        assert.equal(walkRes.filesScanned, expectedWalkComponents);
+
+        const preAll = [
+          join(c1213Dir, "Build/components/Btn.tsx"),
+          join(c1213Dir, "sub/build/components/LowerSkip.tsx"),
+          ...(okPnpmBuild ? [symPnpmBuildFile] : []),
+          ...(okPnpmLower ? [symPnpmLowerFile] : []),
+        ];
+        const preAllRes = analyzeDirectory(c1213Dir, { precollectedFiles: preAll });
+        assert.equal(
+          preAllRes.counts.components,
+          expectedWalkComponents,
+          "C12-13: filterPrecollectedFiles must match collectFiles on Build/ and symlinked .pnpm-store/Build/"
+        );
+        assert.equal(preAllRes.filesScanned, expectedWalkComponents);
+
+        if (okDirectBuild) {
+          const preSymOnly = analyzeDirectory(c1213Dir, { precollectedFiles: [symDirectBuildFile] });
+          assert.equal(
+            preSymOnly.counts.components,
+            1,
+            "C12-13: symlink targeting Build/components/Btn.tsx must NOT be lowercased to build/ and excluded"
+          );
+          assert.equal(preSymOnly.filesScanned, 1);
+        }
+
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const c1213LowerDisk = join(scratch, "c12-13-lower-disk");
+          mkdirSync(join(c1213LowerDisk, "sub/build/components"), { recursive: true });
+          writeFileSync(join(c1213LowerDisk, "sub/build/components/DiskLower.tsx"), "export const DiskLower = () => null;\n");
+          const bypassProbe = analyzeDirectory(c1213LowerDisk, {
+            precollectedFiles: [join(c1213LowerDisk, "sub/Build/components/DiskLower.tsx")],
+          });
+          assert.equal(
+            bypassProbe.filesScanned,
+            0,
+            "C12-13: case-mismatched rel Build/ pointing to lowercase disk build/ must NOT bypass realRel SKIP_DIRS check"
+          );
+          assert.equal(bypassProbe.counts.components, 0);
+
+          const c1213LowerRoot = c1213Dir.toLowerCase();
+          const walkCaseRoot = analyzeDirectory(c1213LowerRoot);
+          assert.equal(
+            walkCaseRoot.counts.components,
+            expectedWalkComponents,
+            "C12-13: case-mismatched rootDir in collectFiles must still preserve Build/ realRel casing"
+          );
+          const preCaseRoot = analyzeDirectory(c1213LowerRoot, { precollectedFiles: preAll });
+          assert.equal(
+            preCaseRoot.counts.components,
+            expectedWalkComponents,
+            "C12-13: case-mismatched rootDir in filterPrecollectedFiles must still preserve Build/ realRel casing"
+          );
+        }
+      }
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

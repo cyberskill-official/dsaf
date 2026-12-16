@@ -883,6 +883,113 @@ colors:
           `S11-08: expectedFonts must keep inter + fraunces and drop var/clamp/swap/font-display (got ${JSON.stringify(s1108Drift.drifts)})`
         );
       }
+
+      // Round 12 Audit Fixes: S12-11 (bare display restriction + CSS display keywords), S12-12 (comments in splitFontStackTokens), S12-18 (extractPrimaryFontName quoted commas)
+      const s1211Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: "Inter, sans-serif"',
+        "  display:",
+        '    textTransform: "uppercase"',
+        '    color: "#0f172a"',
+        "  hero:",
+        '    display: "inline-flex"',
+        "  gridSection:",
+        '    display: "grid"',
+        "  hiddenSlot:",
+        '    display: "none"',
+        "components:",
+        "  button:",
+        '    display: "inline-flex"',
+        "  card:",
+        '    display: "Fraunces"',
+        "---",
+        "# S12-11 Display Font Restriction",
+        "",
+      ].join("\n");
+      const s1211Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Inter, sans-serif"] },
+        s1211Md
+      );
+      assert.equal(s1211Pass.passed, true, `S12-11: component/non-font display entries must not fail Inter: ${JSON.stringify(s1211Pass.drifts)}`);
+      const s1211Drift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s1211Md
+      );
+      assert.equal(s1211Drift.passed, false);
+      assert.equal(s1211Drift.drifts[0]?.expected, "inter", `S12-11: expectedFonts must exclude components.*.display, nested typography.display.<nonFont>, and CSS display keywords: ${JSON.stringify(s1211Drift.drifts)}`);
+
+      const s1211CtrlMd = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  display: "Fraunces, serif"',
+        "components:",
+        "  button:",
+        '    display: "inline-flex"',
+        "---",
+        "# S12-11 Bare Display Control",
+        "",
+      ].join("\n");
+      const s1211Ctrl = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Fraunces, serif"] },
+        s1211CtrlMd
+      );
+      assert.equal(s1211Ctrl.passed, true, `S12-11 control: bare typography.display must still match: ${JSON.stringify(s1211Ctrl.drifts)}`);
+      assert.equal(s1211Ctrl.brandScore, 100);
+
+      // S12-12: CSS /* ... */ comments outside quotes in splitFontStackTokens
+      const s1212Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: \'/* primary, font */ "Inter", var(--x, /* ) fallback */ "Space Grotesk"), sans-serif\'',
+        '  font-quote: \'"Font /* literal */", sans-serif\'',
+        '  font-space: "Space /* mid */ Grotesk, sans-serif"',
+        "---",
+        "# S12-12 Font Stack Comments",
+        "",
+      ].join("\n");
+      const s1212Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Inter, sans-serif", "Space Grotesk"] },
+        s1212Md
+      );
+      assert.equal(s1212Pass.passed, true, `S12-12: CSS comments in font stack must be stripped outside quotes: ${JSON.stringify(s1212Pass.drifts)}`);
+      assert.equal(s1212Pass.brandScore, 100);
+      const s1212QuoteCtrl = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Font /* literal */", sans-serif'] },
+        s1212Md
+      );
+      assert.equal(s1212QuoteCtrl.passed, true, `S12-12 control: comment syntax inside quotes must stay literal: ${JSON.stringify(s1212QuoteCtrl.drifts)}`);
+      const s1212Drift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s1212Md
+      );
+      assert.equal(s1212Drift.drifts[0]?.expected, "inter, font /* literal */, space grotesk");
+
+      // S12-18: extractPrimaryFontName preserves quoted commas and ignores leading CSS comments
+      const s1218Drift = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: ['"Foo, Inc", sans-serif'] },
+        { route: "/next", fontFamilies: ['"Foo, Bar", sans-serif'] },
+      ]);
+      assert.equal(s1218Drift.passed, false, "S12-18: distinct quoted comma-containing font families must trigger multipage drift");
+      assert.equal(s1218Drift.consistencyScore, 0);
+      const s1218Match = evaluateMultiPageConsistency([
+        { route: "/", fontFamilies: ['"Foo, Inc", sans-serif'] },
+        { route: "/next", fontFamilies: ['/* lead, comment */ "Foo, Inc", Georgia'] },
+      ]);
+      assert.equal(s1218Match.passed, true, `S12-18 control: identical quoted comma font with comment must match: ${JSON.stringify(s1218Match)}`);
+      assert.equal(s1218Match.consistencyScore, 100);
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

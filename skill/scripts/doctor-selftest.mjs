@@ -2957,6 +2957,93 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       }
     }
 
+    // Round 12 regressions: C12-02, C12-09, C12-10, C12-12, C12-16, R12-08 / C12-11 / S12-06
+    {
+      const ciCases = [
+        // C12-02: mid-token quote concatenation across unescaped quote boundaries
+        ["c12-02-evil-quote-pkg", 'name: CI\nrun: ./evil"/@cyberskill/dsaf" check .\n', "WARN"],
+        ["c12-02-evil-quote-bin", 'name: CI\nrun: ./evil"bin/dsaf.mjs" check .\n', "WARN"],
+        ["c12-02-evil-paren-nm", 'name: CI\nrun: ./evil(1)"node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n', "WARN"],
+        ["c12-02-evil-slash-quote", 'name: CI\nrun: ./evil/"/@cyberskill/dsaf" check .\n', "WARN"],
+        ["c12-02-evil-split-quote", 'name: CI\nrun: ./evil" "node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n', "WARN"],
+        ["c12-02-evil-sh-c", 'name: CI\nrun: sh -c "node ./evil\\"/@cyberskill/dsaf\\" check ."\n', "WARN"],
+        ["c12-02-ok-quoted-nm", 'name: CI\nrun: |\n  "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n', "OK"],
+        ["c12-02-ok-quoted-nm-node", 'name: CI\nrun: node "./node_modules/@cyberskill/dsaf/bin/dsaf.mjs" check .\n', "OK"],
+        ["c12-02-ok-sh-c-bin", 'name: CI\nrun: sh -c "./bin/dsaf.mjs check ."\n', "OK"],
+        ["c12-02-ok-sh-c-node", 'name: CI\nrun: sh -c "node \\"./bin/dsaf.mjs\\" check ."\n', "OK"],
+        // C12-09: real command-boundary prev character enforcement
+        ["c12-09-env-dsaf", "name: CI\nrun: FOO=dsaf check .\n", "WARN"],
+        ["c12-09-env-pkg", "name: CI\nrun: FOO=@cyberskill/dsaf@0.9.1 check .\n", "WARN"],
+        ["c12-09-path-colon", "name: CI\nrun: PATH=/tmp:dsaf check .\n", "WARN"],
+        ["c12-09-ok-env-prefix", "name: CI\nrun: FOO=1 dsaf check .\n", "OK"],
+        ["c12-09-ok-npx-package", "name: CI\nrun: npx --package=@cyberskill/dsaf@0.9.1 dsaf check .\n", "OK"],
+        ["c12-09-ok-json-run", 'name: CI\n{"run":"dsaf check ."}\n', "OK"],
+        ["c12-09-ok-subshell", "name: CI\nrun: (./bin/dsaf.mjs check .)\n", "OK"],
+        // C12-10: column-0 gating for YAML document markers in double-quoted scanner
+        ["c12-10-indented-dash", 'name: CI\nsteps:\n  - run: echo hi\n          ---\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-10-indented-dots", 'name: CI\nsteps:\n  - run: echo hi\n          ...\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-10-col0-doc-marker", 'name: CI\nsteps:\n  - run: echo hi\n          "unclosed #\n---\nname: CI2\nsteps:\n  - run: npx @cyberskill/dsaf@0.9.1 check .\n', "OK"],
+        // C12-12: ci_regression_gate validates dsaf-hook.mjs via command prefix
+        ["c12-12-evil-echo", "name: CI\nrun: echo custom/evil-dsaf-hook.mjs\n", "WARN"],
+        ["c12-12-evil-dir", "name: CI\nrun: node ./evil/dsaf-hook.mjs check .\n", "WARN"],
+        ["c12-12-ok-skill", "name: CI\nrun: node ./skill/scripts/dsaf-hook.mjs check .\n", "OK"],
+        ["c12-12-ok-nm-skill", "name: CI\nrun: node ./node_modules/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs check .\n", "OK"],
+        // C12-16: retain pendingParentIndent across standalone &anchor / !tag lines
+        ["c12-16-anchor-plain", 'name: CI\nsteps:\n  - run:\n          &cmd\n          echo hello\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-16-tag-anchor-plain", 'name: CI\nsteps:\n  - run:\n          !str &cmd\n          echo hello\n          "unclosed # npx @cyberskill/dsaf@0.9.1 check .\n', "WARN"],
+        ["c12-16-tag-quoted-ok", 'name: CI\nsteps:\n  - run:\n          !str\n          "npx @cyberskill/dsaf@0.9.1 check ."\n', "OK"],
+        ["c12-16-anchor-quoted-ok", 'name: CI\nsteps:\n  - run:\n          &cmd\n          "npx @cyberskill/dsaf@0.9.1 check ."\n', "OK"],
+      ];
+      for (const [label, ciYml, expectedStatus] of ciCases) {
+        const dCase = join(scratch, label);
+        mkdirSync(join(dCase, ".github/workflows"), { recursive: true });
+        writeFileSync(join(dCase, ".github/workflows/ci.yml"), ciYml);
+        assert.equal(
+          runDoctor(dCase, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+          expectedStatus,
+          `${label}: expected ci_regression_gate=${expectedStatus}`
+        );
+      }
+
+      // R12-08 / C12-11 / S12-06: hook detection across shell flags, env wrappers, pkg flags, and POSIX vs Windows backslashes
+      const hookCases = [
+        ["r12-hook-noclobber-C", 'sh -C "npx -y @cyberskill/dsaf hook stdin"', "WARN"],
+        ["r12-hook-timeout-nodur", "timeout npx -y @cyberskill/dsaf hook stdin", "WARN"],
+        ["r12-hook-timeout-echo", "timeout 5 echo dsaf-hook.mjs", "WARN"],
+        ["r12-hook-bash-o-opt", 'bash -o errexit "npx -y @cyberskill/dsaf hook stdin"', "WARN"],
+        ["r12-hook-win-bs-ok", "node .\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs hook stdin", "OK"],
+        ["r12-hook-timeout-ok", "timeout 5 npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-timeout-sig-bin-ok", "timeout --signal=TERM 5 node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin", "OK"],
+        ["r12-hook-sh-ce-ok", 'sh -ce "npx -y @cyberskill/dsaf hook stdin"', "OK"],
+        ["r12-hook-sh-c-e-ok", 'sh -c -e "npx -y @cyberskill/dsaf hook stdin"', "OK"],
+        ["r12-hook-bash-O-c-ok", 'bash -O extglob -c "npx -y @cyberskill/dsaf hook stdin"', "OK"],
+        ["r12-hook-pnpm-silent-ok", "pnpm --silent dlx @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-npx-yp-dsafcmd-ok", "npx -yp @cyberskill/dsaf DSAF.cmd hook stdin", "OK"],
+        ["r12-hook-dotenv-ok", "dotenv -e .env -- npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-dotenvx-ok", "dotenvx run -f .env -- npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-direnv-ok", "direnv exec . npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-mise-ok", "mise exec -- npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-volta-ok", "volta run --node 20 npx -y @cyberskill/dsaf hook stdin", "OK"],
+        ["r12-hook-sudo-chdir-ok", "sudo --chdir /tmp npx -y @cyberskill/dsaf hook stdin", "OK"],
+      ];
+      if (process.platform !== "win32") {
+        hookCases.push(["r12-hook-posix-bs-slash", "node ./dsaf\\bin/dsaf.mjs hook stdin", "WARN"]);
+      }
+      for (const [label, command, expectedStatus] of hookCases) {
+        const dHook = join(scratch, label);
+        mkdirSync(join(dHook, ".claude"), { recursive: true });
+        writeFileSync(
+          join(dHook, ".claude/settings.json"),
+          JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command }] }] } })
+        );
+        assert.equal(
+          runDoctor(dHook, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status,
+          expectedStatus,
+          `${label}: expected edit_time_hook=${expectedStatus}`
+        );
+      }
+    }
+
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
     return 0;
   } finally {

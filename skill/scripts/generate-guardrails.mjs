@@ -889,41 +889,46 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
     const endIdx = findBalancedBraceEnd(s, openIdx, allowSvgJsx);
     return endIdx === -1 ? -1 : endIdx + 1;
   };
-  let noCloseMustacheBefore = 0;
+  let failMask = null;
   let lastDblBrace = -2;
+  const stateBitOf = (mq) => (mq === null ? 1 : mq === '"' ? 2 : mq === "'" ? 4 : 8);
   const skipVueMustache = (openIdx) => {
     if (lastDblBrace === -2) lastDblBrace = s.lastIndexOf("}}");
-    if (lastDblBrace === -1 || openIdx + 2 > lastDblBrace || openIdx < noCloseMustacheBefore) return -1;
-    let k = openIdx + 2;
-    let mq = null;
-    let curQ = -1;
-    let firstMustacheInQ = -1;
-    let firstCloseQ = -1;
-    while (k < s.length) {
-      const c = s[k];
-      if (mq) {
-        if (c === "\\\\" && k + 1 < s.length) {
-          if (firstMustacheInQ === -1 && s[k + 1] === "{" && s[k + 2] === "{") firstMustacheInQ = curQ;
-          if (firstCloseQ === -1 && s[k + 1] === "}" && s[k + 2] === "}") firstCloseQ = curQ;
-          k += 2;
+    if (lastDblBrace === -1 || openIdx + 2 > lastDblBrace) return -1;
+    if (failMask && (failMask[openIdx + 2] & 1)) return -1;
+    const runScan = (mark) => {
+      let k = openIdx + 2;
+      let mq = null;
+      while (k < s.length) {
+        const bit = stateBitOf(mq);
+        if (failMask) {
+          if (failMask[k] & bit) return -1;
+          if (mark) failMask[k] |= bit;
+        }
+        const c = s[k];
+        if (mq) {
+          if (c === "\\\\" && k + 1 < s.length) {
+            k += 2;
+            continue;
+          }
+          if (c === mq || (mq !== BT && c === "\\n")) mq = null;
+          k++;
           continue;
         }
-        if (firstMustacheInQ === -1 && c === "{" && s[k + 1] === "{") firstMustacheInQ = curQ;
-        if (firstCloseQ === -1 && c === "}" && s[k + 1] === "}") firstCloseQ = curQ;
-        if (c === mq || (mq !== BT && c === "\\n")) mq = null;
+        if (c === '"' || c === "'" || c === BT) {
+          mq = c;
+          k++;
+          continue;
+        }
+        if (c === "}" && s[k + 1] === "}") return k + 2;
         k++;
-        continue;
       }
-      if (c === '"' || c === "'" || c === BT) {
-        curQ = k;
-        mq = c;
-        k++;
-        continue;
-      }
-      if (c === "}" && s[k + 1] === "}") return k + 2;
-      k++;
-    }
-    noCloseMustacheBefore = firstCloseQ !== -1 && firstMustacheInQ !== -1 ? firstMustacheInQ : s.length;
+      return -1;
+    };
+    const res = runScan(false);
+    if (res !== -1) return res;
+    if (!failMask) failMask = new Uint8Array(s.length);
+    runScan(true);
     return -1;
   };
   const scanOpenSvgEnd = (openStart) => {
@@ -983,6 +988,10 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
     return null;
   };
   let noCloseHtmlCmtFrom = Infinity;
+  const noStyleCloseFrom = [Infinity, Infinity, Infinity, Infinity];
+  let noScriptCloseFrom = Infinity;
+  let lastStyleClosePos = -2;
+  let lastScriptClosePos = -2;
   const scanTagClose = (tagStart) => {
     if (s.startsWith("<!--", tagStart)) {
       if (tagStart + 4 >= noCloseHtmlCmtFrom) {
@@ -1109,8 +1118,26 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
             if (openStyle.selfClosing) { scan = openStyle.tagEnd; continue; }
             const styleTagStr = s.slice(scan, openStyle.tagEnd);
             const isScssStyle = isScssStyleLang(getOpenTagAttrValue(styleTagStr, "lang"));
-            const isJsxStyleBody = !isMarkupSfc && s.slice(openStyle.tagEnd).trimStart().startsWith("{");
-            const closeStyle = findStyleTagClose(s, openStyle.tagEnd, isScssStyle, isJsxStyleBody, false);
+            let isJsxStyleBody = false;
+            if (!isMarkupSfc) {
+              let sb = openStyle.tagEnd;
+              while (sb < s.length && /\\s/.test(s[sb])) sb++;
+              isJsxStyleBody = s[sb] === "{";
+            }
+            const stKey = (isScssStyle ? 1 : 0) | (isJsxStyleBody ? 2 : 0);
+            let closeStyle = null;
+            if (openStyle.tagEnd < noStyleCloseFrom[stKey]) {
+              if (lastStyleClosePos === -2) {
+                const reCloseStyle = /<\\/style\\s*>/gi;
+                let cmSt;
+                lastStyleClosePos = -1;
+                while ((cmSt = reCloseStyle.exec(s)) !== null) lastStyleClosePos = cmSt.index;
+              }
+              if (lastStyleClosePos !== -1 && openStyle.tagEnd <= lastStyleClosePos) {
+                closeStyle = findStyleTagClose(s, openStyle.tagEnd, isScssStyle, isJsxStyleBody, false);
+              }
+              if (!closeStyle) noStyleCloseFrom[stKey] = openStyle.tagEnd;
+            }
             scan = closeStyle ? closeStyle.closeEnd : openStyle.tagEnd;
             continue;
           }
@@ -1119,7 +1146,19 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
           const openScript = findOpenStyleTagEnd(s, scan, allowSvgBraceExpr);
           if (openScript) {
             if (openScript.selfClosing) { scan = openScript.tagEnd; continue; }
-            const closeScript = findScriptCloseRaw(s, openScript.tagEnd);
+            let closeScript = null;
+            if (openScript.tagEnd < noScriptCloseFrom) {
+              if (lastScriptClosePos === -2) {
+                const reCloseScript = /<\\/script\\s*>/gi;
+                let cmSc;
+                lastScriptClosePos = -1;
+                while ((cmSc = reCloseScript.exec(s)) !== null) lastScriptClosePos = cmSc.index;
+              }
+              if (lastScriptClosePos !== -1 && openScript.tagEnd <= lastScriptClosePos) {
+                closeScript = findScriptCloseRaw(s, openScript.tagEnd);
+              }
+              if (!closeScript) noScriptCloseFrom = openScript.tagEnd;
+            }
             scan = closeScript ? closeScript.closeEnd : openScript.tagEnd;
             continue;
           }
@@ -1384,7 +1423,7 @@ function scanNonRecursiveJsxOpenTag(src, ltIdx, maxEnd, isInsideJsxChildren = fa
       j = be + 1;
       continue;
     }
-    if (c === "," || c === ";" || c === "<" || c === "&" || c === "|" || c === "?" || c === "(" || c === ")" || c === "[") return null;
+    if (c === "," || c === ";" || c === "<" || c === "&" || c === "|" || c === "?" || c === "(" || c === ")" || c === "[" || c === "}") return null;
     if (c === "=" && j + 1 < maxEnd && src[j + 1] === ">") return null;
     if (c === ">") {
       if (!isInsideJsxChildren) {
@@ -1903,6 +1942,7 @@ function scanOpenTagEndForBalance(src, ltIdx, rawTag, maxEnd) {
       c === "(" ||
       c === ")" ||
       c === "[" ||
+      c === "}" ||
       (c === "=" && src[j + 1] === ">")
     ) {
       return { ok: false, incompleteAtEof: false, end: ltIdx + 1 + rawTag.length };
@@ -2067,14 +2107,16 @@ function isTsModifierGenericBody(rawTag, trimNonExpr) {
   return /^[^"'\\x60<>=/]+$/.test(rhs);
 }
 
-function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
+function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0, maxEnd = s.length) {
   if (jsxDepth > 64) return null;
-  if (s.startsWith("<>", ltIdx)) return { start: ltIdx, end: ltIdx + 2, tag: "", selfClosing: false, exprSpans: [], attrStrSpans: [] };
-  const om = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\\s/><])/.exec(s.slice(ltIdx, ltIdx + 64));
+  const lim = Math.min(s.length, maxEnd);
+  if (ltIdx >= lim) return null;
+  if (ltIdx + 2 <= lim && s.startsWith("<>", ltIdx)) return { start: ltIdx, end: ltIdx + 2, tag: "", selfClosing: false, exprSpans: [], attrStrSpans: [] };
+  const om = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\\s/><])/.exec(s.slice(ltIdx, Math.min(lim, ltIdx + 64)));
   if (!om) return null;
   const rawTag = om[1];
   let j = ltIdx + 1 + rawTag.length;
-  if (s[j] === "<") {
+  if (j < lim && s[j] === "<") {
     if (!/^[A-Z]/.test(rawTag) && !rawTag.includes(".")) return null;
     const BT = String.fromCharCode(96);
     let gq = null;
@@ -2083,7 +2125,7 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
     let gBrack = 0;
     let gBrace = 0;
     let gk = j + 1;
-    const gLimit = Math.min(s.length, gk + 1200);
+    const gLimit = Math.min(lim, gk + 1200);
     while (gk < gLimit && gAngle > 0) {
       const gc = s[gk];
       if (gq) {
@@ -2116,10 +2158,10 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
       }
       gk++;
     }
-    if (gAngle !== 0 || gk >= s.length || !/[\\s/>]/.test(s[gk])) return null;
+    if (gAngle !== 0 || gk >= lim || !/[\\s/>]/.test(s[gk])) return null;
     j = gk;
   }
-  if (/^\\s*=/.test(s.slice(j, j + 16))) return null;
+  if (/^\\s*=/.test(s.slice(j, Math.min(lim, j + 16)))) return null;
   const BT = String.fromCharCode(96);
   let q = null;
   let qIsJsxAttr = false;
@@ -2128,12 +2170,12 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
   const nonExprParts = [];
   const exprSpans = [];
   const attrStrSpans = [];
-  while (j < s.length) {
+  while (j < lim) {
     const c = s[j];
     if (q) {
-      if (!qIsJsxAttr && c === "\\\\" && j + 1 < s.length) {
+      if (!qIsJsxAttr && c === "\\\\" && j + 1 < lim) {
         nonExprParts.push(c);
-        if (j + 2 < s.length && s[j + 1] === "\\r" && s[j + 2] === "\\n") {
+        if (j + 2 < lim && s[j + 1] === "\\r" && s[j + 2] === "\\n") {
           nonExprParts.push("\\r", "\\n");
           j += 3;
         } else {
@@ -2142,9 +2184,9 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
         }
         continue;
       }
-      if (q === BT && c === "$" && j + 1 < s.length && s[j + 1] === "{") {
-        const se = findBalancedDelimEnd(s, j + 1, "{", "}", true, s.length, jsxDepth);
-        if (se !== -1) {
+      if (q === BT && c === "$" && j + 1 < lim && s[j + 1] === "{") {
+        const se = findBalancedDelimEnd(s, j + 1, "{", "}", true, lim, jsxDepth);
+        if (se !== -1 && se < lim) {
           nonExprParts.push(s.slice(j, se + 1));
           j = se + 1;
           continue;
@@ -2189,16 +2231,16 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
       continue;
     }
     if (c === "{") {
-      const be = findBalancedDelimEnd(s, j, "{", "}", true, s.length, jsxDepth);
-      if (be === -1) return null;
+      const be = findBalancedDelimEnd(s, j, "{", "}", true, lim, jsxDepth);
+      if (be === -1 || be >= lim) return null;
       exprSpans.push([j + 1, be]);
       nonExprParts.push("{}");
       lastNonWs = "";
       j = be + 1;
       continue;
     }
-    if (c === "," || c === ";" || c === "<" || c === "&" || c === "|" || c === "?" || c === "(" || c === ")" || c === "[") return null;
-    if (c === "=" && s[j + 1] === ">") return null;
+    if (c === "," || c === ";" || c === "<" || c === "&" || c === "|" || c === "?" || c === "(" || c === ")" || c === "[" || c === "}") return null;
+    if (c === "=" && j + 1 < lim && s[j + 1] === ">") return null;
     if (c === ">") {
       const nonExpr = nonExprParts.join("");
       if (/(?:^|\\s)extends(?:\\s+(?![=/>\\s])|\\s*\\{)/.test(nonExpr)) return null;
@@ -2209,11 +2251,11 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
         const isAsyncGeneric = /\\basync\\s*$/.test(preCtx);
         if (/(?:^|[=:({[,;&|?]|=>|\\b(?:default|return|export|type|interface|class|function|const|let|var|new|as|satisfies|async))\\s*$/.test(preCtx)) {
           let afterGt = j + 1;
-          while (afterGt < s.length && /\\s/.test(s[afterGt])) afterGt++;
-          if (s[afterGt] === "(") {
-            const rpEnd = findBalancedDelimEnd(s, afterGt, "(", ")");
-            if (rpEnd !== -1) {
-              const afterRpFull = s.slice(rpEnd + 1, rpEnd + 256);
+          while (afterGt < lim && /\\s/.test(s[afterGt])) afterGt++;
+          if (afterGt < lim && s[afterGt] === "(") {
+            const rpEnd = findBalancedDelimEnd(s, afterGt, "(", ")", false, lim);
+            if (rpEnd !== -1 && rpEnd < lim) {
+              const afterRpFull = s.slice(rpEnd + 1, Math.min(lim, rpEnd + 256));
               const afterRp = afterRpFull.slice(0, 16);
               const isArrowAfter = /^\\s*=>/.test(afterRp);
               const isColonAfter = /^\\s*:/.test(afterRp);
@@ -2237,7 +2279,7 @@ function parseJsxOpenTagAt(s, ltIdx, jsxDepth = 0) {
                 }
               }
             }
-          } else if (isTsModifierGeneric && (s[afterGt] === "{" || /=/.test(trimNonExpr))) {
+          } else if (isTsModifierGeneric && afterGt < lim && (s[afterGt] === "{" || /=/.test(trimNonExpr))) {
             if (!hasCloseTagAfter(s, rawTag, j + 1)) return null;
           }
         }
@@ -2321,7 +2363,7 @@ function inspectUnclosedJsxOpenTag(s, ltIdx) {
       j = be + 1;
       continue;
     }
-    if (ch === ">" || ch === "<" || ch === ";" || ch === "," || ch === "&" || ch === "?" || ch === "(" || ch === ")" || ch === "[" || ch === "|") {
+    if (ch === ">" || ch === "<" || ch === ";" || ch === "," || ch === "&" || ch === "?" || ch === "(" || ch === ")" || ch === "[" || ch === "|" || ch === "}") {
       return null;
     }
     if (ch === "=" && s[j + 1] === ">") return null;
@@ -4063,7 +4105,7 @@ function buildColorFnScanIndex(rawStr) {
     colorSpaceHits.push([csm.index, csm.index + csm[0].length]);
   }
 
-  return { s, n, parenClose, varSpans, strictVarOffsets, hexSpans, fnMatches, triggerSpans, colorSpaceHits };
+  return { s, n, parenClose, varSpans, strictVarOffsets, hexSpans, fnMatches, triggerSpans, colorSpaceHits, urlMasked: noUrl !== s ? noUrl : null };
 }
 
 function hasColorFnSpanInRange(spans, lo, hi) {
@@ -4187,7 +4229,10 @@ function isColorSpaceFnInnerValid(idxObj, innerLo, innerHi) {
     if (colorSpaceHits[mid][0] < afterFirst) a = mid + 1;
     else b = mid;
   }
-  return a < colorSpaceHits.length && colorSpaceHits[a][1] <= innerHi;
+  if (a < colorSpaceHits.length && colorSpaceHits[a][1] <= innerHi) return true;
+  return /\\s(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)$/i.test(
+    s.slice(Math.max(afterFirst, innerHi - 96), innerHi)
+  );
 }
 
 function checkSingleColorFnSpan(idxObj, fnName, rawLo, rawHi) {
@@ -4383,6 +4428,170 @@ function evalColorFnIterativeFailure(rawStr, startWithUntokenized) {
     }
   }
   return false;
+}
+
+function findCommaInColorFnBounds(s, lo, cache) {
+  if (cache && lo >= cache.from) {
+    if (cache.pos === -1 || lo <= cache.pos) return cache.pos;
+  }
+  const idx = s.indexOf(",", lo);
+  if (cache) {
+    cache.from = lo;
+    cache.pos = idx;
+  }
+  return idx;
+}
+
+function hasNonWsFnMatchInRange(fnMatches, lo, hi) {
+  let mi = lowerBoundColorFnMatches(fnMatches, lo);
+  while (mi < fnMatches.length) {
+    const m = fnMatches[mi++];
+    if (m.idx >= hi) break;
+    if (!m.hasWsBeforeParen) return true;
+  }
+  return false;
+}
+
+function isColorFnSpanTokenizedInIdx(idxObj, rootIdx) {
+  const { s, n, varSpans, strictVarOffsets, hexSpans, fnMatches, triggerSpans } = idxObj;
+  if (!idxObj.tokMemo) idxObj.tokMemo = new Int8Array(n);
+  const memo = idxObj.tokMemo;
+  if (memo[rootIdx] !== 0) return memo[rootIdx] === 1;
+  const rootMi = lowerBoundColorFnMatches(fnMatches, rootIdx);
+  if (rootMi >= fnMatches.length || fnMatches[rootMi].idx !== rootIdx || fnMatches[rootMi].closeIdx === -1) return false;
+  if (!idxObj.commaCache) idxObj.commaCache = { from: Infinity, pos: -1 };
+  const commaCache = idxObj.commaCache;
+  const collectBranchDeps = (bLo, bHi) => {
+    const deps = [];
+    let cur = bLo;
+    let mi = lowerBoundColorFnMatches(fnMatches, cur);
+    while (mi < fnMatches.length) {
+      const m = fnMatches[mi++];
+      if (m.idx >= bHi) break;
+      if (m.idx < cur || m.hasWsBeforeParen) continue;
+      if (isInsideColorFnVarSpan(varSpans, m.idx)) continue;
+      const prev = m.idx > bLo ? s[m.idx - 1] : "";
+      if (prev === "." || prev === "$" || prev === "-") continue;
+      if (m.closeIdx === -1 || m.closeIdx >= bHi) {
+        cur = m.openIdx + 1;
+        continue;
+      }
+      cur = m.openIdx + 1;
+      let innerLo = m.openIdx + 1;
+      let innerHi = m.closeIdx;
+      while (innerLo < innerHi && /\\s/.test(s[innerLo])) innerLo++;
+      while (innerHi > innerLo && /\\s/.test(s[innerHi - 1])) innerHi--;
+      if (innerLo >= innerHi || s[innerLo] === '"' || s[innerLo] === "'") continue;
+      if (m.fnName === "color" && !isColorSpaceFnInnerValid(idxObj, innerLo, innerHi)) continue;
+      if (m.fnName === "color-mix") {
+        const headMix = s.slice(innerLo, Math.min(innerHi, innerLo + 64));
+        const commaIdx = findCommaInColorFnBounds(s, innerLo, commaCache);
+        if (!/^in\\s+[a-z0-9-]+\\b/i.test(headMix) || commaIdx === -1 || commaIdx >= innerHi) continue;
+      }
+      if (
+        m.fnName !== "color" &&
+        m.fnName !== "color-mix" &&
+        m.fnName !== "light-dark" &&
+        !hasColorFnSpanInRange(triggerSpans, innerLo, innerHi)
+      ) {
+        continue;
+      }
+      cur = m.closeIdx + 1;
+      mi = lowerBoundColorFnMatches(fnMatches, cur);
+      deps.push(m);
+    }
+    return deps;
+  };
+  const collectSubSpanDeps = (subLo, subHi) => {
+    if (!hasColorFnSpanInRange(strictVarOffsets, subLo, subHi)) return null;
+    if (hasColorFnSpanInRange(hexSpans, subLo, subHi)) return null;
+    const deps = [];
+    let cur = subLo;
+    let mi = lowerBoundColorFnMatches(fnMatches, cur);
+    while (mi < fnMatches.length) {
+      const m = fnMatches[mi++];
+      if (m.idx >= subHi) break;
+      if (m.idx < cur) continue;
+      if (isInsideColorFnVarSpan(varSpans, m.idx)) continue;
+      const prev = m.idx > subLo ? s[m.idx - 1] : "";
+      if (m.fnName === "color-mix" || m.fnName === "light-dark") {
+        if (m.idx > subLo && /[a-zA-Z0-9_-]/.test(prev)) continue;
+        if (m.closeIdx === -1 || m.closeIdx >= subHi) { cur = m.openIdx + 1; continue; }
+        cur = m.closeIdx + 1;
+        mi = lowerBoundColorFnMatches(fnMatches, cur);
+        deps.push(m);
+        continue;
+      }
+      if (m.hasWsBeforeParen) continue;
+      if (prev === "." || prev === "$" || prev === "-") continue;
+      if (m.closeIdx === -1 || m.closeIdx >= subHi) { cur = m.openIdx + 1; continue; }
+      cur = m.closeIdx + 1;
+      mi = lowerBoundColorFnMatches(fnMatches, cur);
+      deps.push(m);
+    }
+    return deps;
+  };
+  const work = [{ kind: "call", m: fnMatches[rootMi] }];
+  while (work.length > 0) {
+    const task = work.pop();
+    if (task.kind === "commit") {
+      let ok = true;
+      for (let i = 0; i < task.deps.length; i++) {
+        if (memo[task.deps[i].idx] !== 1) {
+          ok = false;
+          break;
+        }
+      }
+      memo[task.m.idx] = ok ? 1 : 2;
+      continue;
+    }
+    const m = task.m;
+    if (memo[m.idx] !== 0) continue;
+    const lo = m.idx;
+    const hi = m.closeIdx + 1;
+    if (!hasColorFnSpanInRange(strictVarOffsets, lo, hi) || hasColorFnSpanInRange(hexSpans, lo, hi)) {
+      memo[lo] = 2;
+      continue;
+    }
+    if (m.fnName === "color-mix" || m.fnName === "light-dark") {
+      const argSpans = splitTopLevelCssCommaSpans(idxObj, m.openIdx + 1, m.closeIdx);
+      const branches = m.fnName === "color-mix" ? argSpans.slice(1) : argSpans;
+      const deps = [];
+      let failed = false;
+      for (let bi = 0; bi < branches.length; bi++) {
+        const bDeps = collectBranchDeps(branches[bi][0], branches[bi][1]);
+        for (let di = 0; di < bDeps.length; di++) {
+          const d = bDeps[di];
+          if (memo[d.idx] === 2) { failed = true; break; }
+          deps.push(d);
+        }
+        if (failed) break;
+      }
+      if (failed) { memo[lo] = 2; continue; }
+      if (deps.length === 0) { memo[lo] = 1; continue; }
+      work.push({ kind: "commit", m, deps });
+      for (let i = deps.length - 1; i >= 0; i--) {
+        if (memo[deps[i].idx] === 0) work.push({ kind: "call", m: deps[i] });
+      }
+      continue;
+    }
+    const res = checkSingleColorFnSpan(idxObj, m.fnName, m.openIdx + 1, m.closeIdx);
+    if (!res.ok) { memo[lo] = 2; continue; }
+    if (!res.subSpan) { memo[lo] = 1; continue; }
+    const deps = collectSubSpanDeps(res.subSpan[0], res.subSpan[1]);
+    if (deps === null) { memo[lo] = 2; continue; }
+    let failed = false;
+    for (let i = 0; i < deps.length; i++) {
+      if (memo[deps[i].idx] === 2) { failed = true; break; }
+    }
+    if (failed) { memo[lo] = 2; continue; }
+    if (deps.length === 0) { memo[lo] = 1; continue; }
+    work.push({ kind: "commit", m, deps });
+    for (let i = deps.length - 1; i >= 0; i--) {
+      if (memo[deps[i].idx] === 0) work.push({ kind: "call", m: deps[i] });
+    }
+  }
+  return memo[rootIdx] === 1;
 }
 
 function isSingleColorFnTokenized(fnName, inner) {
@@ -6050,9 +6259,13 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
       const prev = text[i - 1] || "";
       const prev2 = text[i - 2] || "";
       const nxt = text[i + 1] || "";
+      let ok = out.length - 1;
+      while (ok >= 0 && /^\\s*$/.test(out[ok])) ok--;
       let recentOut = "";
-      for (let ok = out.length - 1; ok >= 0 && recentOut.length < 48; ok--) {
-        recentOut = out[ok] + recentOut;
+      while (ok >= 0 && recentOut.length < 48) {
+        const part = recentOut.length === 0 ? out[ok].trimEnd() : out[ok];
+        recentOut = part + recentOut;
+        ok--;
       }
       if (recentOut.length > 48) recentOut = recentOut.slice(-48);
       const isJsKeywordBefore =
@@ -6072,12 +6285,12 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
       const prevCtx = recentOut.slice(-24);
       let isRelGtCtx = false;
       if (/>\\s*$/.test(prevCtx) && !/=>\\s*$/.test(prevCtx)) {
-        let ok = out.length - 1;
+        let okGt = out.length - 1;
         let tail160 = "";
-        while (ok >= 0 && /^\\s*$/.test(out[ok])) ok--;
-        while (ok >= 0 && tail160.length < 160) {
-          tail160 = out[ok] + tail160;
-          ok--;
+        while (okGt >= 0 && /^\\s*$/.test(out[okGt])) okGt--;
+        while (okGt >= 0 && tail160.length < 160) {
+          tail160 = out[okGt] + tail160;
+          okGt--;
         }
         tail160 = tail160.trimEnd();
         if (tail160.length > 160) tail160 = tail160.slice(-160);
@@ -6105,8 +6318,17 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
         if (isJsValCtx && lineEnd === yesSingleQuoteCandLineEnd && i + 1 < yesSingleQuoteCandPos) {
           hasClosingSingleQuoteOnLine = true;
         } else if (i >= noSingleQuoteCandUntil || lineEnd !== noSingleQuoteCandLineEnd || isJsValCtx !== noSingleQuoteCandValCtx) {
-          const lastNlOut = recentOut.lastIndexOf("\\n");
-          const lineBeforeQ = lastNlOut === -1 ? recentOut : recentOut.slice(lastNlOut + 1);
+          let lineBeforeQ = "";
+          for (let okLine = out.length - 1; okLine >= 0 && lineBeforeQ.length < 48; okLine--) {
+            const chunk = out[okLine];
+            const nlPos = chunk.lastIndexOf("\\n");
+            if (nlPos !== -1) {
+              lineBeforeQ = chunk.slice(nlPos + 1) + lineBeforeQ;
+              break;
+            }
+            lineBeforeQ = chunk + lineBeforeQ;
+          }
+          if (lineBeforeQ.length > 48) lineBeforeQ = lineBeforeQ.slice(-48);
           for (let rq = i + 1; rq < lineEnd; rq++) {
             if (text[rq] === "\\\\" && rq + 1 < lineEnd) { rq++; continue; }
             if (text[rq] === "'") {
@@ -7320,6 +7542,9 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
   let inT = false;
   let esc = false;
   let lastSig = "";
+  let curQuoteStart = -1;
+  let curQuoteKind = 0;
+  let failMask = !allowJsx && modeMap ? modeMap._failMask || null : null;
   const parenStack = [];
   const jsxCtxStack = [];
   const jsxTagPositions = new Map();
@@ -7373,6 +7598,26 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
     if (modeMap && openStack) {
       for (const o of openStack) modeMap.set(o.pos, -1);
     }
+    if (!allowJsx && modeMap && scanLimit === str.length && curQuoteStart !== -1 && (inS || inD || inT) && depth === 1) {
+      if (!failMask) {
+        failMask = new Uint8Array(str.length);
+        modeMap._failMask = failMask;
+      }
+      const qChar = curQuoteKind === 1 ? "'" : curQuoteKind === 2 ? '"' : BT;
+      let qk = curQuoteStart + 1;
+      while (qk < scanLimit) {
+        if (failMask[qk] & curQuoteKind) break;
+        failMask[qk] |= curQuoteKind;
+        const qc = str[qk];
+        if (qc === "\\\\" && qk + 1 < scanLimit) {
+          qk += 2;
+          continue;
+        }
+        if (curQuoteKind === 4 && qc === "$" && str[qk + 1] === "{") break;
+        if (qc === qChar || (curQuoteKind !== 4 && qc === "\\n")) break;
+        qk++;
+      }
+    }
     if (modeMap && skippedExprSpans && skippedExprSpans.length > 0) {
       const lastClose = str.lastIndexOf(closeCh, scanLimit - 1);
       for (const [es, ee] of skippedExprSpans) {
@@ -7418,7 +7663,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
           lastSig = ">";
           continue;
         }
-        const openTag = parseJsxOpenTagAt(str, i, jsxDepth + 1);
+        const openTag = parseJsxOpenTagAt(str, i, jsxDepth + 1, scanLimit);
         if (openTag && openTag.end <= scanLimit) {
           if (skippedExprSpans && openTag.exprSpans.length > 0) {
             for (const es of openTag.exprSpans) skippedExprSpans.push(es);
@@ -7440,39 +7685,64 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
     }
     if (inS || inD || inT) {
       if (esc) esc = false;
-      else if (ch === "\\\\") esc = true;
-      else if (inT && ch === "$" && next === "{") {
-        pushNonJsxCtx({ kind: "tpl_expr", braceDepth: 0 });
-        if (openCh === "{" && openStack) {
-          openStack.push({ pos: i + 1, ctxLen: jsxCtxStack.length - 1 });
+      else {
+        if (failMask && depth === 1 && (failMask[i] & (inS ? 1 : inD ? 2 : 4))) return failAll();
+        if (ch === "\\\\") esc = true;
+        else if (inT && ch === "$" && next === "{") {
+          pushNonJsxCtx({ kind: "tpl_expr", braceDepth: 0 });
+          if (openCh === "{" && openStack) {
+            openStack.push({ pos: i + 1, ctxLen: jsxCtxStack.length - 1 });
+          }
+          inT = false;
+          curQuoteStart = -1;
+          curQuoteKind = 0;
+          lastSig = "{";
+          i++;
+        } else if ((inS || inD) && ch === "\\n") {
+          inS = false;
+          inD = false;
+          curQuoteStart = -1;
+          curQuoteKind = 0;
+        } else if (inS && ch === "'") {
+          inS = false;
+          curQuoteStart = -1;
+          curQuoteKind = 0;
+          lastSig = "'";
+        } else if (inD && ch === '"') {
+          inD = false;
+          curQuoteStart = -1;
+          curQuoteKind = 0;
+          lastSig = '"';
+        } else if (inT && ch === BT) {
+          inT = false;
+          curQuoteStart = -1;
+          curQuoteKind = 0;
+          lastSig = BT;
         }
-        inT = false;
-        lastSig = "{";
-        i++;
-      } else if ((inS || inD) && ch === "\\n") {
-        inS = false;
-        inD = false;
-      } else if (inS && ch === "'") {
-        inS = false;
-        lastSig = "'";
-      } else if (inD && ch === '"') {
-        inD = false;
-        lastSig = '"';
-      } else if (inT && ch === BT) {
-        inT = false;
-        lastSig = BT;
       }
       continue;
     }
     if (ch === "/" && next === "*") {
+      if (!allowJsx && modeMap && modeMap._noBlockCmtFrom !== undefined && i + 2 >= modeMap._noBlockCmtFrom) return failAll();
       const endC = str.indexOf("*/", i + 2);
-      if (endC === -1 || endC + 1 >= scanLimit) return failAll();
+      if (endC === -1 || endC + 1 >= scanLimit) {
+        if (!allowJsx && modeMap && endC === -1 && scanLimit === str.length) {
+          modeMap._noBlockCmtFrom = Math.min(modeMap._noBlockCmtFrom ?? Infinity, i + 2);
+        }
+        return failAll();
+      }
       i = endC + 1;
       continue;
     }
     if (ch === "/" && next === "/") {
+      if (!allowJsx && modeMap && modeMap._noLineCmtFrom !== undefined && i + 2 >= modeMap._noLineCmtFrom) return failAll();
       const endL = str.indexOf("\\n", i + 2);
-      if (endL === -1 || endL >= scanLimit) return failAll();
+      if (endL === -1 || endL >= scanLimit) {
+        if (!allowJsx && modeMap && endL === -1 && scanLimit === str.length) {
+          modeMap._noLineCmtFrom = Math.min(modeMap._noLineCmtFrom ?? Infinity, i + 2);
+        }
+        return failAll();
+      }
       i = endL;
       continue;
     }
@@ -7496,7 +7766,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
           lastSig = ">";
           continue;
         }
-        const openTag = parseJsxOpenTagAt(str, i, jsxDepth + 1);
+        const openTag = parseJsxOpenTagAt(str, i, jsxDepth + 1, scanLimit);
         if (openTag && openTag.end <= scanLimit) {
           if (skippedExprSpans && openTag.exprSpans.length > 0) {
             for (const es of openTag.exprSpans) skippedExprSpans.push(es);
@@ -7538,14 +7808,17 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
     }
     if (ch === "'") {
       inS = true;
+      if (depth === 1) { curQuoteStart = i; curQuoteKind = 1; }
       continue;
     }
     if (ch === '"') {
       inD = true;
+      if (depth === 1) { curQuoteStart = i; curQuoteKind = 2; }
       continue;
     }
     if (ch === BT) {
       inT = true;
+      if (depth === 1) { curQuoteStart = i; curQuoteKind = 4; }
       continue;
     }
     const curCtx = topJsxCtx();
@@ -7572,6 +7845,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
             modeMap.set(o.pos, i);
           }
           inT = true;
+          if (depth === 1) { curQuoteStart = i; curQuoteKind = 4; }
           lastSig = BT;
           continue;
         }
@@ -7594,6 +7868,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false, e
       }
     }
     if (ch === openCh) {
+      if (!allowJsx && openCh !== "(" && modeMap && modeMap.get(i) === -1) return failAll();
       depth++;
       if (jsxCtxStack.length > 0) topJsxCtx().innerOpenCount++;
       if (openStack) openStack.push({ pos: i, ctxLen: jsxCtxStack.length });
@@ -10341,8 +10616,8 @@ function stripCommentsInSvgStyleTags(svgSeg, isSvelte, isMarkupSfc, ext) {
     const isScssSvg = isScssStyleLang(getOpenTagAttrValue(oTag, "lang"));
     const closeInfo = findStyleTagClose(s, openInfo.tagEnd, isScssSvg, isJsxStyle, !isHtmlOnly);
     if (!closeInfo) {
-      openStyleRe.lastIndex = openInfo.tagEnd;
-      continue;
+      openStyleRe.lastIndex = s.length;
+      break;
     }
     const body = s.slice(openInfo.tagEnd, closeInfo.closeStart);
     let cleanBody;
@@ -10700,7 +10975,7 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
               proseStart = top()?.kind === "jsx" ? i : -1;
               continue;
             }
-            const openTag = parseJsxOpenTagAt(s, i);
+            const openTag = parseJsxOpenTagAt(s, i, 0, endIdx);
             if (openTag && openTag.end <= endIdx) {
               flushProse(i);
               openTags.push(openTag);
@@ -10742,7 +11017,7 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
         if (reEnd !== -1 && reEnd <= endIdx) { spans.push([i, reEnd]); lastSig = "/"; i = reEnd; continue; }
         if (trackJsx && ch === "<") {
           if (isJsxStartAllowedAt(s, i, lastSig, startIdx)) {
-            const openTag = parseJsxOpenTagAt(s, i);
+            const openTag = parseJsxOpenTagAt(s, i, 0, endIdx);
             if (openTag && openTag.end <= endIdx) {
               openTags.push(openTag);
               for (const as of openTag.attrStrSpans) spans.push(as);
@@ -11016,7 +11291,7 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
             } else if (!selfClose && isRealStyleTag) {
               const isScssTag = isScssStyleLang(getOpenTagAttrValue(s.slice(i, tagEnd), "lang"));
               const closeInfo = findStyleTagClose(s, tagEnd, isScssTag, false, !isHtmlOnlyExt);
-              i = closeInfo ? closeInfo.closeEnd : tagEnd;
+              i = closeInfo ? closeInfo.closeEnd : s.length;
             } else if (!selfClose && isRealRcdataTag) {
               const closeInfo = findRcdataTagClose(s, tagEnd, tagLower, isHtmlOnlyExt);
               const bodyEnd = closeInfo ? closeInfo.closeStart : s.length;
@@ -11391,7 +11666,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     while (firstStyleNonWs < raw.length && /\\s/.test(raw[firstStyleNonWs])) firstStyleNonWs++;
     const isJsxStyleExpr = isJsxTag || (!isMarkupSfc && raw[firstStyleNonWs] === "{");
     const closeInfo = findStyleTagClose(raw, bodyStart, isScssTag, isJsxStyleExpr, !isHtmlOnly);
-    if (!closeInfo) continue;
+    if (!closeInfo) {
+      openStyleRe.lastIndex = raw.length;
+      break;
+    }
     let inner = raw.slice(bodyStart, closeInfo.closeStart);
     let fromTpl = false;
     let collectSingleLitWaiver = false;
@@ -14374,8 +14652,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
                 continue;
               }
               if (fmTplDepth.length === 0 && (fk === afterOpenNl + 1 || cleanStr[fk - 1] === "\\n")) {
-                const fmCloseM = /^---(?=[ \\t]*(?:\\r?\\n|$))/.exec(cleanStr.slice(fk));
-                if (fmCloseM) {
+                if (cleanStr.startsWith("---", fk) && /^[ \\t]*(?:\\r?\\n|$)/.test(cleanStr.slice(fk + 3, fk + 32))) {
                   bodyStart = fk + 3;
                   break;
                 }
@@ -14392,11 +14669,40 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
             }
           }
         }
-        const astroTail = cleanStr
-          .slice(bodyStart)
-          .replace(/<script\\b[^>]*>[\\s\\S]*?<\\/script\\s*>|<style\\b[^>]*>[\\s\\S]*?<\\/style\\s*>/gi, (m) =>
-            m.replace(/[^\\n]/g, " ")
-          );
+        const rawTail = cleanStr.slice(bodyStart);
+        const tailChars = rawTail.split("");
+        let ti = 0;
+        while (ti < rawTail.length) {
+          if (rawTail[ti] === "{") {
+            const bEnd = findBalancedBraceEnd(rawTail, ti, true);
+            if (bEnd !== -1) { ti = bEnd + 1; continue; }
+          }
+          if (rawTail[ti] === "<") {
+            const isScriptTag = /^<script(?=[\\s/>])/.test(rawTail.slice(ti, ti + 8));
+            const isStyleTag = !isScriptTag && /^<style(?=[\\s/>])/.test(rawTail.slice(ti, ti + 7));
+            if (isScriptTag || isStyleTag) {
+              const openInfo = findOpenStyleTagEnd(rawTail, ti, true);
+              if (openInfo) {
+                if (openInfo.selfClosing) { ti = openInfo.tagEnd; continue; }
+                let closeInfo = null;
+                if (isScriptTag) {
+                  closeInfo = findScriptCloseRaw(rawTail, openInfo.tagEnd);
+                } else {
+                  const isScssTag = isScssStyleLang(getOpenTagAttrValue(rawTail.slice(ti, openInfo.tagEnd), "lang"));
+                  closeInfo = findStyleTagClose(rawTail, openInfo.tagEnd, isScssTag, false, true);
+                }
+                if (!closeInfo) break;
+                for (let k = ti; k < closeInfo.closeEnd; k++) {
+                  if (tailChars[k] !== "\\n") tailChars[k] = " ";
+                }
+                ti = closeInfo.closeEnd;
+                continue;
+              }
+            }
+          }
+          ti++;
+        }
+        const astroTail = tailChars.join("");
         createJsxChildrenCursor(["<>" + astroTail], (pos) => {
           if (pos >= 2) jsxChildBraceStarts.add(bodyStart + pos - 2);
         })();
@@ -14789,122 +15095,82 @@ function countStyleColorsUnwaived(chunks, waivedByRule, filePath = "") {
       }
       return lo < spans.length && spans[lo][0] >= loBound && spans[lo][1] <= hiBound;
     };
-    const buildParenClose = (str) => {
-      const pc = new Int32Array(str.length);
-      pc.fill(-1);
-      const st = [];
-      let q = null;
-      for (let i = 0; i < str.length; i++) {
-        const c = str[i];
-        if (q) {
-          if (c === "\\\\" && i + 1 < str.length) { i++; continue; }
-          if (c === q || c === "\\n") q = null;
-          continue;
-        }
-        if (c === '"' || c === "'") q = c;
-        else if (c === "(") st.push(i);
-        else if (c === ")" && st.length > 0) pc[st.pop()] = i;
-      }
-      return pc;
-    };
-    const computeBareHexSpans = (str) => {
-      const noUrl = maskCssUrls(str, false);
-      const vSpans = collectBalancedVarSpans(noUrl);
-      const chars = noUrl.split("");
-      for (let vi = 0; vi < vSpans.length; vi++) {
-        const [vs, ve] = vSpans[vi];
-        for (let k = vs; k < ve; k++) if (chars[k] !== "\\n") chars[k] = " ";
-      }
-      const bare = chars.join("");
-      const spans = [];
-      gHex.lastIndex = 0;
-      let bm;
-      while ((bm = gHex.exec(bare)) !== null) spans.push([bm.index, bm.index + bm[0].length]);
-      return spans;
-    };
     const fnText = /@supports\\b/i.test(ch.text) ? maskSupportsPreludesForFn(ch.text) : ch.text;
-    const fnWork = [{ sliceText: fnText, baseOff: 0, lo: 0, hi: fnText.length, parenClose: null, bareHexSpans: null, varsMasked: false }];
+    fnHeadRe.lastIndex = 0;
+    if (!fnText.includes("(") || !fnHeadRe.test(fnText)) continue;
+    const topIdxObj = buildColorFnScanIndex(fnText);
+    if (topIdxObj.fnMatches.length === 0) continue;
+    const fnWork = [{ sliceText: fnText, baseOff: 0, lo: 0, hi: fnText.length, idxObj: topIdxObj, bareHexSpans: null, varsMasked: false }];
     while (fnWork.length > 0) {
       const task = fnWork.pop();
-      const { sliceText, baseOff, lo, hi, parenClose, bareHexSpans, varsMasked } = task;
+      const { sliceText, baseOff, lo, hi, idxObj, bareHexSpans, varsMasked } = task;
       if (!sliceText || lo >= hi) continue;
-      const localRe = new RegExp(fnHeadRe.source, fnHeadRe.flags);
-      localRe.lastIndex = lo;
+      if (!idxObj.commaCache) idxObj.commaCache = { from: Infinity, pos: -1 };
+      const commaCache = idxObj.commaCache;
+      const fnMatches = idxObj.fnMatches;
       let cur = lo;
-      let fm;
-      while ((fm = localRe.exec(sliceText)) !== null) {
-        if (fm.index >= hi) break;
-        if (fm.index < cur) continue;
-        const prev = fm.index > 0 ? sliceText[fm.index - 1] : "";
+      let mi = lowerBoundColorFnMatches(fnMatches, cur);
+      while (mi < fnMatches.length) {
+        const m = fnMatches[mi++];
+        if (m.idx >= hi) break;
+        if (m.idx < cur || m.hasWsBeforeParen) continue;
+        const prev = m.idx > 0 ? sliceText[m.idx - 1] : "";
         if (prev === "." || prev === "$" || prev === "-") continue;
-        const fnName = fm[1].toLowerCase();
-        const openIdx = fm.index + fm[0].length - 1;
-        const closeIdx = parenClose ? parenClose[openIdx] : findColorFnParenEnd(sliceText, openIdx);
+        const fnName = m.fnName;
+        const openIdx = m.openIdx;
+        const closeIdx = m.closeIdx;
         if (closeIdx === -1 || closeIdx >= hi) {
           cur = openIdx + 1;
-          localRe.lastIndex = cur;
           continue;
         }
         const endPos = closeIdx + 1;
         cur = openIdx + 1;
-        localRe.lastIndex = cur;
         let inLo = openIdx + 1;
         let inHi = closeIdx;
         while (inLo < inHi && /\\s/.test(sliceText[inLo])) inLo++;
         while (inHi > inLo && /\\s/.test(sliceText[inHi - 1])) inHi--;
         if (inLo >= inHi || sliceText[inLo] === '"' || sliceText[inLo] === "'") continue;
         if (fnName === "color") {
-          const innerFn = sliceText.slice(inLo, inHi);
-          if (
-            !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
-              innerFn
-            ) &&
-            !/^from\\s+\\S[\\s\\S]*\\s+(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)(?:\\s+|$)/i.test(
-              innerFn
-            )
-          ) {
-            continue;
-          }
+          if (!isColorSpaceFnInnerValid(idxObj, inLo, inHi)) continue;
         } else if (fnName === "color-mix") {
           const headMix = sliceText.slice(inLo, Math.min(inHi, inLo + 64));
-          const commaIdx = sliceText.indexOf(",", inLo);
+          const commaIdx = findCommaInColorFnBounds(sliceText, inLo, commaCache);
           if (!/^in\\s+[a-z0-9-]+\\b/i.test(headMix) || commaIdx === -1 || commaIdx >= inHi) continue;
         } else if (fnName === "light-dark") {
-          const commaIdx = sliceText.indexOf(",", inLo);
+          const commaIdx = findCommaInColorFnBounds(sliceText, inLo, commaCache);
           if (commaIdx === -1 || commaIdx >= inHi) continue;
           let hasColorArg = hasSpanInArr(hexSpans, baseOff + inLo, baseOff + inHi);
-          if (!hasColorArg) {
-            const subFnRe = new RegExp(fnHeadRe.source, fnHeadRe.flags);
-            subFnRe.lastIndex = inLo;
-            const sfm = subFnRe.exec(sliceText);
-            hasColorArg = Boolean(sfm && sfm.index < inHi);
-          }
+          if (!hasColorArg) hasColorArg = hasNonWsFnMatchInRange(fnMatches, inLo, inHi);
           if (!hasColorArg) continue;
-        } else {
-          const innerFn = sliceText.slice(inLo, inHi);
-          if (!/(?:\\d|from\\s+|none\\b|calc\\(|var\\()/i.test(innerFn)) continue;
+        } else if (!hasColorFnSpanInRange(idxObj.triggerSpans, inLo, inHi)) {
+          continue;
         }
         cur = endPos;
-        localRe.lastIndex = cur;
-        const absIdx = baseOff + fm.index;
+        mi = lowerBoundColorFnMatches(fnMatches, cur);
+        const absIdx = baseOff + m.idx;
         const absEnd = baseOff + endPos;
-        const skipTokenizedCheck = Boolean(bareHexSpans && hasSpanInArr(bareHexSpans, fm.index, endPos));
-        if (!skipTokenizedCheck && isTokenizedColorFnExpr(sliceText.slice(fm.index, endPos))) continue;
+        const skipTokenizedCheck = Boolean(bareHexSpans && hasSpanInArr(bareHexSpans, m.idx, endPos));
+        if (!skipTokenizedCheck) {
+          const isTok =
+            !varsMasked && (isInsideColorFnVarSpan(idxObj.varSpans, m.idx) || (idxObj.urlMasked && idxObj.urlMasked[m.idx] !== sliceText[m.idx]))
+              ? isTokenizedColorFnExpr(sliceText.slice(m.idx, endPos))
+              : isColorFnSpanTokenizedInIdx(idxObj, m.idx);
+          if (isTok) continue;
+        }
         if (hasSpanInArr(hexSpans, absIdx, absEnd)) {
           if (fnName === "color-mix" || fnName === "light-dark") {
             if (varsMasked) {
-              fnWork.push({ sliceText, baseOff, lo: openIdx + 1, hi: closeIdx, parenClose, bareHexSpans, varsMasked: true });
+              fnWork.push({ sliceText, baseOff, lo: openIdx + 1, hi: closeIdx, idxObj, bareHexSpans, varsMasked: true });
             } else {
               const maskedSub = maskVarCallsPreservingLines(sliceText.slice(openIdx + 1, closeIdx));
-              const subPc = buildParenClose(maskedSub);
-              const subBareHex = computeBareHexSpans(maskedSub);
+              const subIdxObj = buildColorFnScanIndex(maskedSub);
               fnWork.push({
                 sliceText: maskedSub,
                 baseOff: baseOff + openIdx + 1,
                 lo: 0,
                 hi: maskedSub.length,
-                parenClose: subPc,
-                bareHexSpans: subBareHex,
+                idxObj: subIdxObj,
+                bareHexSpans: subIdxObj.hexSpans,
                 varsMasked: true,
               });
             }

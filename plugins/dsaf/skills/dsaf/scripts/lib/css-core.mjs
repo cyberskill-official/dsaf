@@ -152,6 +152,12 @@ export function findBalancedCssParenEnd(str, openIdx) {
       i += cssEscAdvance(str, i);
       continue;
     }
+    if (ch === "/" && str[i + 1] === "*") {
+      const ce = str.indexOf("*/", i + 2);
+      if (ce === -1) return -1;
+      i = ce + 1;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       quote = ch;
       continue;
@@ -186,6 +192,12 @@ export function replaceCssVarCallsWithTokenMarker(valStr) {
     }
     if (ch === "\\" && i + 1 < s.length) {
       i += cssEscAdvance(s, i);
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      if (ce === -1) break;
+      i = ce + 1;
       continue;
     }
     if (ch === '"' || ch === "'") {

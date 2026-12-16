@@ -1934,7 +1934,19 @@ function detectInvalidColors(parsed, allLines) {
   const raw = parsed.rawFrontmatter || {};
   const resolvedRoot = parsed.frontmatter || {};
   const isMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
-  const lineOf = (path, altPath = null) => parsed.keyLineMap.get(path) || (altPath && parsed.keyLineMap.get(altPath)) || 1;
+  const lookupLine = (p) => {
+    let cur = p;
+    while (cur) {
+      const hit = parsed.keyLineMap.get(cur);
+      if (hit) return hit;
+      const dot = cur.lastIndexOf(".");
+      if (dot <= 0) break;
+      cur = cur.slice(0, dot);
+    }
+    return null;
+  };
+  const lineOf = (path, altPath = null) =>
+    parsed.keyLineMap.get(path) || (altPath && parsed.keyLineMap.get(altPath)) || lookupLine(path) || (altPath && lookupLine(altPath)) || 1;
   const check = (path, rawVal, resolvedVal, prop, linePath = path) => {
     if (isMap(rawVal) && Object.keys(rawVal).length === 0) {
       // `key: #f7f9fag` unquoted: the parser (like YAML) read the value as a comment.

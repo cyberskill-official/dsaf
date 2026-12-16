@@ -3634,6 +3634,133 @@ function isJsxTagCloseGt(src, gtIdx, minStart = 0) {
   );
 }
 
+const JS_REGEX_FAIL_CACHE = new Map();
+
+function getJsRegexLineFailContext(s, idx, allowJsx) {
+  if (typeof s !== "string" || s.length < 128) {
+    const nl = typeof s === "string" ? s.indexOf("\n", idx + 1) : -1;
+    const lineEnd = nl === -1 ? (s ? s.length : 0) : nl;
+    return { lineStart: 0, lineEnd, failState: null, ensureFailState: null };
+  }
+  let entry = JS_REGEX_FAIL_CACHE.get(s);
+  if (!entry) {
+    const nlOffsets = [];
+    for (let p = s.indexOf("\n"); p !== -1; p = s.indexOf("\n", p + 1)) nlOffsets.push(p);
+    entry = { nlOffsets, lastStart: -1, lastEnd: -1, lastAllow: -1, lastState: null, lineStates: new Map() };
+  }
+  pushLru(JS_REGEX_FAIL_CACHE, s, entry, 8);
+  let lineStart;
+  let lineEnd;
+  if (idx >= entry.lastStart && idx < entry.lastEnd) {
+    lineStart = entry.lastStart;
+    lineEnd = entry.lastEnd;
+  } else {
+    const nl = entry.nlOffsets;
+    if (nl.length === 0) {
+      lineStart = 0;
+      lineEnd = s.length;
+    } else {
+      let lo = 0;
+      let hi = nl.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (nl[mid] < idx) lo = mid + 1;
+        else hi = mid;
+      }
+      lineStart = lo > 0 ? nl[lo - 1] + 1 : 0;
+      lineEnd = lo < nl.length ? nl[lo] : s.length;
+    }
+  }
+  const allowBit = allowJsx ? 1 : 0;
+  const stateKey = lineStart * 2 + allowBit;
+  let failState;
+  if (entry.lastStart === lineStart && entry.lastAllow === allowBit) {
+    failState = entry.lastState;
+  } else {
+    failState = entry.lineStates.get(stateKey) || null;
+    entry.lastStart = lineStart;
+    entry.lastEnd = lineEnd;
+    entry.lastAllow = allowBit;
+    entry.lastState = failState;
+  }
+  const ensureFailState = () => {
+    if (failState) return failState;
+    failState = { lineStart, lineEnd, failArr: null };
+    entry.lineStates.set(stateKey, failState);
+    if (entry.lastStart === lineStart && entry.lastAllow === allowBit) entry.lastState = failState;
+    return failState;
+  };
+  return { lineStart, lineEnd, failState, ensureFailState };
+}
+
+function scanJsRegexBodyMemoized(s, idx, allowJsx = true, trackHtmlComments = false) {
+  const ctx = getJsRegexLineFailContext(s, idx, allowJsx);
+  const { lineStart, lineEnd, failState, ensureFailState } = ctx;
+  const failArr = failState?.failArr || null;
+  let j = idx + 1;
+  let inClass = false;
+  let sawHtmlCommentStart = false;
+  let sawHtmlCommentEnd = false;
+  while (j < lineEnd) {
+    if (failArr && (failArr[j - lineStart] & (inClass ? 2 : 1))) break;
+    const rc = s[j];
+    if (rc === "\\" && j + 1 < lineEnd) {
+      j += 2;
+      continue;
+    }
+    if (rc === "[") inClass = true;
+    else if (rc === "]" && inClass) inClass = false;
+    else if (!inClass && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(j, j + 48))) {
+      break;
+    } else if (trackHtmlComments && !inClass && s.startsWith("<!--", j)) {
+      sawHtmlCommentStart = true;
+    } else if (trackHtmlComments && !inClass && sawHtmlCommentStart && s.startsWith("-->", j)) {
+      sawHtmlCommentEnd = true;
+    } else if (rc === "/" && !inClass) {
+      if (s[j + 1] === "*" || s[j + 1] === "/") break;
+      const closeSlash = j;
+      j++;
+      const seenFlags = new Set();
+      let badFlags = false;
+      while (j < lineEnd && /[A-Za-z0-9_$]/.test(s[j])) {
+        if (!/[dgimsuvy]/.test(s[j]) || seenFlags.has(s[j])) {
+          badFlags = true;
+          break;
+        }
+        seenFlags.add(s[j]);
+        j++;
+      }
+      if (badFlags || (j < s.length && (/["'`>]/.test(s[j]) || s.startsWith("/>", j)))) break;
+      return { end: j, closeSlash, lineEnd, sawHtmlCommentStart, sawHtmlCommentEnd };
+    }
+    j++;
+  }
+  if (ensureFailState) {
+    const fs = ensureFailState();
+    if (!fs.failArr) fs.failArr = new Uint8Array(Math.max(0, lineEnd - lineStart));
+    const arr = fs.failArr;
+    let k = idx + 1;
+    let fInClass = false;
+    while (k < lineEnd) {
+      const bit = fInClass ? 2 : 1;
+      if (arr[k - lineStart] & bit) break;
+      arr[k - lineStart] |= bit;
+      const rc = s[k];
+      if (rc === "\\" && k + 1 < lineEnd) {
+        k += 2;
+        continue;
+      }
+      if (rc === "[") fInClass = true;
+      else if (rc === "]" && fInClass) fInClass = false;
+      else if (!fInClass && (rc === "/" || (rc === "<" && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(k, k + 48))))) {
+        break;
+      }
+      k++;
+    }
+  }
+  return null;
+}
+
 export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComments = true, allowJsx = true, bangOpt = null) {
   if (!s || idx < minStart || idx >= s.length || s[idx] !== "/") return -1;
   const next = idx + 1 < s.length ? s[idx + 1] : "";
@@ -3670,35 +3797,7 @@ export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComment
     (Boolean(kwMatch) && !hasDotBeforeKw) ||
     /=>$/.test(cleanBefore);
   if (!allowedStart) return -1;
-  let j = idx + 1;
-  let inClass = false;
-  let closed = false;
-  while (j < s.length && s[j] !== "\n") {
-    const rc = s[j];
-    if (rc === "\\" && j + 1 < s.length && s[j + 1] !== "\n") {
-      j += 2;
-      continue;
-    }
-    if (rc === "[") inClass = true;
-    else if (rc === "]" && inClass) inClass = false;
-    else if (!inClass && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(j, j + 48))) {
-      return -1;
-    } else if (rc === "/" && !inClass) {
-      if (s[j + 1] === "*" || s[j + 1] === "/") return -1;
-      closed = true;
-      j++;
-      const seenFlags = new Set();
-      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) {
-        if (!/[dgimsuvy]/.test(s[j]) || seenFlags.has(s[j])) return -1;
-        seenFlags.add(s[j]);
-        j++;
-      }
-      if (j < s.length && (/["'`>]/.test(s[j]) || s.startsWith("/>", j))) return -1;
-      return j;
-    }
-    j++;
-  }
-  return closed ? j : -1;
+  return scanJsRegexBodyMemoized(s, idx, allowJsx, false)?.end ?? -1;
 }
 
 function resolveMarkupSfcFlags(options = {}) {
@@ -6355,6 +6454,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
     let inSfcStyleBlock = false;
     let isUnambiguousJsRegexStart = false;
     let shouldScanJsRegex = false;
+    let allowJsxAtSlash = true;
     if (isCandidateSlash) {
       inSfcStyleBlock = Boolean(isMarkupSfc && isInOpenMarkupAt.inStyleTag?.(i));
       if (!inSfcStyleBlock && !isInOpenMarkupAt(i) && !isInOpenMarkupAt.inMarkupSfcAttrTag(i)) {
@@ -6367,7 +6467,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
           lastSig === "%" &&
           (/(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\s*\([^;{}]*$/i.test(s.slice(Math.max(0, i - 64), i)) ||
             /\d(?:\.\d+)?%\s*$/.test(s.slice(Math.max(0, i - 32), i)));
-        const allowJsxAtSlash =
+        allowJsxAtSlash =
           lastSig === "!" || lastSig === ">"
             ? optObj.allowJsx !== undefined
               ? Boolean(optObj.allowJsx)
@@ -6410,173 +6510,133 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
     }
     if (shouldScanJsRegex) {
       // Scan single-line JS regex literals so `/\`/` or `/'/` do not open multiline string state.
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      let sawHtmlCommentStart = false;
-      let sawHtmlCommentEnd = false;
-      while (j < s.length && s[j] !== "\n") {
-        const rc = s[j];
-        if (rc === "\\" && j + 1 < s.length && s[j + 1] !== "\n") {
-          j += 2;
-          continue;
-        }
-        if (rc === "[") inClass = true;
-        else if (rc === "]" && inClass) inClass = false;
-        else if (!inClass && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(s.slice(j, j + 48))) {
-          closed = false;
-          break;
-        } else if (!inClass && s.startsWith("<!--", j)) {
-          sawHtmlCommentStart = true;
-        } else if (!inClass && sawHtmlCommentStart && s.startsWith("-->", j)) {
-          sawHtmlCommentEnd = true;
-        } else if (rc === "/" && !inClass) {
-          const eol = s.indexOf("\n", j + 1);
-          const lineEnd = eol === -1 ? s.length : eol;
-          const remCommentEnd = s.indexOf("-->", j + 1);
-          const candBody = s.slice(i + 1, j);
-          const restAfterSlash = s.slice(j + 1, lineEnd);
-          const isKnownJsCodeCtx =
-            !isCssOnlyScan &&
-            !inSfcStyleBlock &&
-            !isInOpenMarkupAt.inStyleTag?.(i) &&
-            (/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i.test(lowerFp) ||
-              Boolean(isInOpenMarkupAt.inCodeContext?.(i)) ||
-              (isMarkupSfc && Boolean(isInOpenMarkupAt.inJsExpr?.(i))));
-          let hasUnclosedJsInCand = false;
-          {
-            let cbBrace = 0;
-            let cbQuote = null;
-            let cbTopQuote = null;
-            let sawCssDelim = false;
-            let cbInClass = false;
-            for (let cp = 0; cp < candBody.length; cp++) {
-              const cc = candBody[cp];
-              if (cbQuote) {
-                if (cc === "\\" && cp + 1 < candBody.length) {
-                  cp++;
-                  continue;
-                }
-                if (cc === cbQuote) cbQuote = null;
-                continue;
-              }
-              if (cbTopQuote) {
-                if (cc === "\\" && cp + 1 < candBody.length) {
-                  cp++;
-                  continue;
-                }
-                if (cc === cbTopQuote) cbTopQuote = null;
-                continue;
-              }
+      const regexCand = scanJsRegexBodyMemoized(s, i, allowJsxAtSlash, true);
+      if (regexCand) {
+        const j = regexCand.closeSlash;
+        const lineEnd = regexCand.lineEnd;
+        const sawHtmlCommentStart = regexCand.sawHtmlCommentStart;
+        const sawHtmlCommentEnd = regexCand.sawHtmlCommentEnd;
+        const candBody = s.slice(i + 1, j);
+        const restAfterSlash = s.slice(j + 1, lineEnd);
+        const isKnownJsCodeCtx =
+          !isCssOnlyScan &&
+          !inSfcStyleBlock &&
+          !isInOpenMarkupAt.inStyleTag?.(i) &&
+          (/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i.test(lowerFp) ||
+            Boolean(isInOpenMarkupAt.inCodeContext?.(i)) ||
+            (isMarkupSfc && Boolean(isInOpenMarkupAt.inJsExpr?.(i))));
+        let hasUnclosedJsInCand = false;
+        {
+          let cbBrace = 0;
+          let cbQuote = null;
+          let cbTopQuote = null;
+          let sawCssDelim = false;
+          let cbInClass = false;
+          for (let cp = 0; cp < candBody.length; cp++) {
+            const cc = candBody[cp];
+            if (cbQuote) {
               if (cc === "\\" && cp + 1 < candBody.length) {
                 cp++;
                 continue;
               }
-              if (cbBrace === 0) {
-                if (cc === "[") cbInClass = true;
-                else if (cc === "]" && cbInClass) cbInClass = false;
-                else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && (cc === ";" || cc === ":")) sawCssDelim = true;
-                else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && sawCssDelim && (cc === '"' || cc === "'")) cbTopQuote = cc;
-                else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && cc === "{" && !/^\{\d+(?:,\d*)?\}/.test(candBody.slice(cp))) {
-                  cbBrace++;
-                }
-              } else {
-                if (cc === '"' || cc === "'" || cc === "`") cbQuote = cc;
-                else if (cc === "{") cbBrace++;
-                else if (cc === "}") cbBrace--;
-              }
+              if (cc === cbQuote) cbQuote = null;
+              continue;
             }
-            let isLikelyUnclosedCssQuote = false;
-            if (cbTopQuote !== null && restAfterSlash.includes(cbTopQuote)) {
-              const afterFlagsRest = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
-              const looksLikeJsRegexCont = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsRest);
-              let qCount = 0;
-              for (let ri = 0; ri < afterFlagsRest.length; ri++) {
-                const rc2 = afterFlagsRest[ri];
-                if (rc2 === "\\" && ri + 1 < afterFlagsRest.length) {
-                  ri++;
-                  continue;
-                }
-                if (qCount % 2 === 0 && rc2 === "/" && (afterFlagsRest[ri + 1] === "/" || afterFlagsRest[ri + 1] === "*")) break;
-                if (rc2 === cbTopQuote) qCount++;
+            if (cbTopQuote) {
+              if (cc === "\\" && cp + 1 < candBody.length) {
+                cp++;
+                continue;
               }
-              isLikelyUnclosedCssQuote = !(looksLikeJsRegexCont && qCount % 2 === 0);
+              if (cc === cbTopQuote) cbTopQuote = null;
+              continue;
             }
-            if (
-              cbQuote !== null ||
-              isLikelyUnclosedCssQuote ||
-              (cbBrace > 0 && restAfterSlash.indexOf("}") !== -1 && (lastSig === "}" || (i > 0 && s[i - 1] === ">")))
-            ) {
-              hasUnclosedJsInCand = true;
+            if (cc === "\\" && cp + 1 < candBody.length) {
+              cp++;
+              continue;
+            }
+            if (cbBrace === 0) {
+              if (cc === "[") cbInClass = true;
+              else if (cc === "]" && cbInClass) cbInClass = false;
+              else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && (cc === ";" || cc === ":")) sawCssDelim = true;
+              else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && sawCssDelim && (cc === '"' || cc === "'")) cbTopQuote = cc;
+              else if (!isUnambiguousJsRegexStart && !isKnownJsCodeCtx && !cbInClass && cc === "{" && !/^\{\d+(?:,\d*)?\}/.test(candBody.slice(cp))) {
+                cbBrace++;
+              }
+            } else {
+              if (cc === '"' || cc === "'" || cc === "`") cbQuote = cc;
+              else if (cc === "{") cbBrace++;
+              else if (cc === "}") cbBrace--;
             }
           }
-          const openAttrQ = !isUnambiguousJsRegexStart ? findOpenHtmlAttrQuote(candBody) : null;
-          const attrQClose = openAttrQ ? restAfterSlash.indexOf(openAttrQ) : -1;
-          let isHtmlAttrUrlSlash = false;
-          if (
-            openAttrQ !== null &&
-            attrQClose !== -1 &&
-            (restAfterSlash.indexOf(">", attrQClose + 1) !== -1 ||
-              /^\s*\}?(?:\s+[A-Za-z_:]|\s*$)/.test(restAfterSlash.slice(attrQClose + 1)))
-          ) {
-            const afterFlagsAttr = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
-            const looksLikeJsRegexTail = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsAttr);
-            let aqCount = 0;
-            for (let ri = 0; ri < afterFlagsAttr.length; ri++) {
-              const rc2 = afterFlagsAttr[ri];
-              if (rc2 === "\\" && ri + 1 < afterFlagsAttr.length) {
+          let isLikelyUnclosedCssQuote = false;
+          if (cbTopQuote !== null && restAfterSlash.includes(cbTopQuote)) {
+            const afterFlagsRest = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
+            const looksLikeJsRegexCont = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsRest);
+            let qCount = 0;
+            for (let ri = 0; ri < afterFlagsRest.length; ri++) {
+              const rc2 = afterFlagsRest[ri];
+              if (rc2 === "\\" && ri + 1 < afterFlagsRest.length) {
                 ri++;
                 continue;
               }
-              if (aqCount % 2 === 0 && rc2 === "/" && (afterFlagsAttr[ri + 1] === "/" || afterFlagsAttr[ri + 1] === "*")) break;
-              if (rc2 === openAttrQ) aqCount++;
+              if (qCount % 2 === 0 && rc2 === "/" && (afterFlagsRest[ri + 1] === "/" || afterFlagsRest[ri + 1] === "*")) break;
+              if (rc2 === cbTopQuote) qCount++;
             }
-            isHtmlAttrUrlSlash = !(looksLikeJsRegexTail && aqCount % 2 === 0);
+            isLikelyUnclosedCssQuote = !(looksLikeJsRegexCont && qCount % 2 === 0);
           }
-          const allHtmlComments = sawHtmlCommentStart && sawHtmlCommentEnd ? [...candBody.matchAll(/<!--([\s\S]*?)-->/g)] : [];
-          const looksLikeHtmlCommentRegex =
-            allHtmlComments.length > 0 &&
-            allHtmlComments.every((cm) => /(?:\.[*+?]|\\[sSwWdDbB]|\[\^)/.test(cm[1]) && !/<[A-Za-z]/.test(cm[1]));
-          const isEnclosedHtmlComment = sawHtmlCommentStart && sawHtmlCommentEnd && !looksLikeHtmlCommentRegex;
           if (
-            hasUnclosedJsInCand ||
-            isHtmlAttrUrlSlash ||
-            s[j + 1] === "*" ||
-            s[j + 1] === "/" ||
-            (!isUnambiguousJsRegexStart &&
-              (isEnclosedHtmlComment ||
-                (sawHtmlCommentStart &&
-                  !sawHtmlCommentEnd &&
-                  remCommentEnd !== -1 &&
-                  remCommentEnd < lineEnd &&
-                  !s.slice(j + 1, remCommentEnd).includes("<!--"))))
+            cbQuote !== null ||
+            isLikelyUnclosedCssQuote ||
+            (cbBrace > 0 && restAfterSlash.indexOf("}") !== -1 && (lastSig === "}" || (i > 0 && s[i - 1] === ">")))
           ) {
-            closed = false;
-            break;
+            hasUnclosedJsInCand = true;
           }
-          closed = true;
-          j++;
-          const seenFlags = new Set();
-          let badFlags = false;
-          while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) {
-            if (!/[dgimsuvy]/.test(s[j]) || seenFlags.has(s[j])) {
-              badFlags = true;
-              break;
-            }
-            seenFlags.add(s[j]);
-            j++;
-          }
-          if (badFlags || (j < s.length && (/["'`>]/.test(s[j]) || s.startsWith("/>", j)))) {
-            closed = false;
-          }
-          break;
         }
-        j++;
-      }
-      if (closed) {
-        i = j;
-        lastSig = "/";
-        continue;
+        const openAttrQ = !isUnambiguousJsRegexStart ? findOpenHtmlAttrQuote(candBody) : null;
+        const attrQClose = openAttrQ ? restAfterSlash.indexOf(openAttrQ) : -1;
+        let isHtmlAttrUrlSlash = false;
+        if (
+          openAttrQ !== null &&
+          attrQClose !== -1 &&
+          (restAfterSlash.indexOf(">", attrQClose + 1) !== -1 ||
+            /^\s*\}?(?:\s+[A-Za-z_:]|\s*$)/.test(restAfterSlash.slice(attrQClose + 1)))
+        ) {
+          const afterFlagsAttr = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
+          const looksLikeJsRegexTail = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsAttr);
+          let aqCount = 0;
+          for (let ri = 0; ri < afterFlagsAttr.length; ri++) {
+            const rc2 = afterFlagsAttr[ri];
+            if (rc2 === "\\" && ri + 1 < afterFlagsAttr.length) {
+              ri++;
+              continue;
+            }
+            if (aqCount % 2 === 0 && rc2 === "/" && (afterFlagsAttr[ri + 1] === "/" || afterFlagsAttr[ri + 1] === "*")) break;
+            if (rc2 === openAttrQ) aqCount++;
+          }
+          isHtmlAttrUrlSlash = !(looksLikeJsRegexTail && aqCount % 2 === 0);
+        }
+        const allHtmlComments = sawHtmlCommentStart && sawHtmlCommentEnd ? [...candBody.matchAll(/<!--([\s\S]*?)-->/g)] : [];
+        const looksLikeHtmlCommentRegex =
+          allHtmlComments.length > 0 &&
+          allHtmlComments.every((cm) => /(?:\.[*+?]|\\[sSwWdDbB]|\[\^)/.test(cm[1]) && !/<[A-Za-z]/.test(cm[1]));
+        const isEnclosedHtmlComment = sawHtmlCommentStart && sawHtmlCommentEnd && !looksLikeHtmlCommentRegex;
+        const remCommentEnd =
+          !isUnambiguousJsRegexStart && sawHtmlCommentStart && !sawHtmlCommentEnd ? s.indexOf("-->", j + 1) : -1;
+        const rejectedByContext =
+          hasUnclosedJsInCand ||
+          isHtmlAttrUrlSlash ||
+          (!isUnambiguousJsRegexStart &&
+            (isEnclosedHtmlComment ||
+              (sawHtmlCommentStart &&
+                !sawHtmlCommentEnd &&
+                remCommentEnd !== -1 &&
+                remCommentEnd < lineEnd &&
+                !s.slice(j + 1, remCommentEnd).includes("<!--"))));
+        if (!rejectedByContext) {
+          i = regexCand.end;
+          lastSig = "/";
+          continue;
+        }
       }
     }
     if (ch === "(" && !isCssOnlyScan && !isInOpenMarkupAt(i) && !isInOpenMarkupAt.inMarkupSfcAttrTag(i) && !isInOpenMarkupAt.inStyleTag?.(i)) {

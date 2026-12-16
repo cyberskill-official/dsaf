@@ -615,6 +615,8 @@ export function splitYamlDocumentLines(raw) {
         } else if (res.canStartYamlScalar && (res.seenMappingColon || res.sawSeqDash)) {
           plainParentIndent = null;
           pendingParentIndent = res.lineNodeIndent;
+        } else if (pendingParentIndent !== null && res.canStartYamlScalar && !res.seenMappingColon && !res.sawSeqDash) {
+          plainParentIndent = null;
         } else {
           plainParentIndent = null;
           pendingParentIndent = null;

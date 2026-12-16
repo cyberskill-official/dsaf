@@ -581,38 +581,156 @@ function canStartJsTemplate(src, idx, lastSig, lastWord, inBrace, inMarkupText =
   return idx > 0 && /[A-Za-z0-9_$)\]]/.test(src[idx - 1]);
 }
 
-function isTsGenericArrowFollowup(src, afterGtIdx) {
+function skipCustomJsQuotedOrTpl(src, idx, stopEnd) {
+  const qt = src[idx];
+  let k = idx + 1;
+  if (qt !== "`") {
+    while (k < stopEnd && src[k] !== qt) {
+      if (src[k] === "\\" && k + 1 < stopEnd) k += src[k + 1] === "\r" && src[k + 2] === "\n" ? 3 : 2;
+      else k++;
+    }
+    return Math.min(stopEnd, k + 1);
+  }
+  const tplDepths = [0];
+  while (k < stopEnd && tplDepths.length > 0) {
+    const ch = src[k];
+    if (tplDepths[tplDepths.length - 1] === 0) {
+      if (ch === "\\" && k + 1 < stopEnd) {
+        k += src[k + 1] === "\r" && src[k + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (ch === "$" && src[k + 1] === "{") {
+        tplDepths[tplDepths.length - 1] = 1;
+        k += 2;
+        continue;
+      }
+      if (ch === "`") {
+        tplDepths.pop();
+        k++;
+        continue;
+      }
+      k++;
+    } else {
+      if (ch === "/" && src[k + 1] === "*") {
+        const ce = src.indexOf("*/", k + 2);
+        k = ce === -1 ? stopEnd : ce + 2;
+        continue;
+      }
+      if (ch === "/" && src[k + 1] === "/" && !isUrlSchemeSlash(src, k)) {
+        const nl = src.indexOf("\n", k + 2);
+        k = nl === -1 ? stopEnd : nl + 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        k = skipCustomJsQuotedOrTpl(src, k, stopEnd);
+        continue;
+      }
+      if (ch === "`") {
+        tplDepths.push(0);
+        k++;
+        continue;
+      }
+      if (ch === "{") {
+        tplDepths[tplDepths.length - 1]++;
+        k++;
+        continue;
+      }
+      if (ch === "}") {
+        tplDepths[tplDepths.length - 1]--;
+        k++;
+        continue;
+      }
+      k++;
+    }
+  }
+  return k;
+}
+
+function skipCustomWsAndComments(src, idx, maskSpans = null) {
   const n = src.length;
-  let q = afterGtIdx;
-  while (q < n && /\s/.test(src[q])) q++;
+  let k = idx;
+  while (k < n) {
+    if (/\s/.test(src[k])) {
+      k++;
+      continue;
+    }
+    if (src[k] === "/" && src[k + 1] === "*") {
+      const ce = src.indexOf("*/", k + 2);
+      if (ce === -1) {
+        if (maskSpans) maskSpans.push([k, n]);
+        return { next: n, unclosed: true };
+      }
+      if (maskSpans) maskSpans.push([k, ce + 2]);
+      k = ce + 2;
+      continue;
+    }
+    if (src[k] === "/" && src[k + 1] === "/" && !isUrlSchemeSlash(src, k)) {
+      const nl = src.indexOf("\n", k + 2);
+      const stop = nl === -1 ? n : nl + 1;
+      if (maskSpans) maskSpans.push([k, stop]);
+      k = stop;
+      continue;
+    }
+    break;
+  }
+  return { next: k, unclosed: false };
+}
+
+function isTsGenericArrowFollowup(src, afterGtIdx, unclosedParenCache = null) {
+  const n = src.length;
+  const openRes = skipCustomWsAndComments(src, afterGtIdx);
+  if (openRes.unclosed) return false;
+  const q = openRes.next;
   if (src[q] !== "(") return false;
-  const limit = Math.min(n, q + 256);
+  if (unclosedParenCache && unclosedParenCache.has(q)) return false;
   let p = q + 1;
   let paren = 1;
   let brace = 0;
   let bracket = 0;
-  while (p < limit && paren > 0) {
+  const openParens = [q];
+  while (p < n && paren > 0) {
     const ch = src[p];
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const qt = ch;
-      p++;
-      while (p < limit && src[p] !== qt) {
-        if (src[p] === "\\" && p + 1 < limit) p += src[p + 1] === "\r" && src[p + 2] === "\n" ? 3 : 2;
-        else p++;
+    if (ch === "/" && src[p + 1] === "*") {
+      const ce = src.indexOf("*/", p + 2);
+      if (ce === -1) {
+        if (unclosedParenCache) for (const op of openParens) unclosedParenCache.add(op);
+        return false;
       }
-      p++;
+      p = ce + 2;
       continue;
     }
-    if (ch === "(") paren++;
-    else if (ch === ")") paren--;
-    else if (ch === "{") brace++;
+    if (ch === "/" && src[p + 1] === "/" && !isUrlSchemeSlash(src, p)) {
+      const nl = src.indexOf("\n", p + 2);
+      if (nl === -1) {
+        if (unclosedParenCache) for (const op of openParens) unclosedParenCache.add(op);
+        return false;
+      }
+      p = nl + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      p = skipCustomJsQuotedOrTpl(src, p, n);
+      continue;
+    }
+    if (ch === "(") {
+      paren++;
+      openParens.push(p);
+    } else if (ch === ")") {
+      paren--;
+      if (openParens.length > 0) openParens.pop();
+    } else if (ch === "{") brace++;
     else if (ch === "}") brace = Math.max(0, brace - 1);
     else if (ch === "[") bracket++;
     else if (ch === "]") bracket = Math.max(0, bracket - 1);
     p++;
   }
-  if (paren !== 0) return false;
-  while (p < limit && /\s/.test(src[p])) p++;
+  if (paren !== 0) {
+    if (unclosedParenCache) for (const op of openParens) unclosedParenCache.add(op);
+    return false;
+  }
+  const afterParen = skipCustomWsAndComments(src, p);
+  if (afterParen.unclosed) return false;
+  p = afterParen.next;
   if (src.startsWith("=>", p)) return true;
   if (src[p] !== ":") return false;
   p++;
@@ -620,16 +738,22 @@ function isTsGenericArrowFollowup(src, afterGtIdx) {
   brace = 0;
   bracket = 0;
   paren = 0;
-  while (p < limit) {
+  while (p < n) {
     const ch = src[p];
+    if (ch === "/" && src[p + 1] === "*") {
+      const ce = src.indexOf("*/", p + 2);
+      if (ce === -1) return false;
+      p = ce + 2;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "/" && !isUrlSchemeSlash(src, p)) {
+      const nl = src.indexOf("\n", p + 2);
+      if (nl === -1) return false;
+      p = nl + 1;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === "`") {
-      const qt = ch;
-      p++;
-      while (p < limit && src[p] !== qt) {
-        if (src[p] === "\\" && p + 1 < limit) p += src[p + 1] === "\r" && src[p + 2] === "\n" ? 3 : 2;
-        else p++;
-      }
-      p++;
+      p = skipCustomJsQuotedOrTpl(src, p, n);
       continue;
     }
     if (ch === "=" && src[p + 1] === ">") {
@@ -649,6 +773,154 @@ function isTsGenericArrowFollowup(src, afterGtIdx) {
     p++;
   }
   return false;
+}
+
+function tryFindTsGenericArrowGt(src, ltIdx, nameEnd, tsGenCache = null, unclosedParenCache = null) {
+  if (tsGenCache && tsGenCache.has(ltIdx)) return tsGenCache.get(ltIdx);
+  const rawTag = src.slice(ltIdx + 1, nameEnd);
+  const isModStart = (rawTag === "const" || rawTag === "in" || rawTag === "out") && nameEnd < src.length && /\s/.test(src[nameEnd]);
+  if (!/^[A-Z]/.test(rawTag) && !isModStart) return null;
+  const n = src.length;
+  let p = nameEnd;
+  let angle = 1;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let state = isModStart ? "expectParam" : "afterParamName";
+  const angleOpens = [ltIdx];
+  const maskSpans = [];
+  const cacheOpenFails = () => {
+    if (tsGenCache) for (const openLt of angleOpens) tsGenCache.set(openLt, null);
+    return null;
+  };
+
+  while (p < n) {
+    const ch = src[p];
+    if (/\s/.test(ch)) {
+      p++;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "*") {
+      const ce = src.indexOf("*/", p + 2);
+      if (ce === -1) return cacheOpenFails();
+      maskSpans.push([p, ce + 2]);
+      p = ce + 2;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "/" && !isUrlSchemeSlash(src, p)) {
+      const nl = src.indexOf("\n", p + 2);
+      const stop = nl === -1 ? n : nl + 1;
+      maskSpans.push([p, stop]);
+      p = stop;
+      if (nl === -1) return cacheOpenFails();
+      continue;
+    }
+    const atTop = angle === 1 && paren === 0 && brace === 0 && bracket === 0;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      if (atTop && state !== "inTypeExpr") return null;
+      const qEnd = skipCustomJsQuotedOrTpl(src, p, n);
+      maskSpans.push([p, qEnd]);
+      p = qEnd;
+      continue;
+    }
+    if (ch === "=" && src[p + 1] === ">") {
+      if (atTop && state !== "inTypeExpr") return null;
+      p += 2;
+      continue;
+    }
+    if (ch === "(") {
+      if (atTop && state !== "inTypeExpr") return null;
+      paren++;
+      p++;
+      continue;
+    }
+    if (ch === ")") {
+      if (paren === 0) return null;
+      paren--;
+      p++;
+      continue;
+    }
+    if (ch === "{") {
+      if (atTop && state !== "inTypeExpr") return null;
+      brace++;
+      p++;
+      continue;
+    }
+    if (ch === "}") {
+      if (brace === 0) return null;
+      brace--;
+      p++;
+      continue;
+    }
+    if (ch === "[") {
+      if (atTop && state !== "inTypeExpr") return null;
+      bracket++;
+      p++;
+      continue;
+    }
+    if (ch === "]") {
+      if (bracket === 0) return null;
+      bracket--;
+      p++;
+      continue;
+    }
+    if (ch === "<") {
+      if (atTop && state !== "inTypeExpr") return null;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        angle++;
+        angleOpens.push(p);
+      }
+      p++;
+      continue;
+    }
+    if (ch === ">") {
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        angle--;
+        if (angleOpens.length > 0) angleOpens.pop();
+        if (angle === 0) {
+          if (isTsGenericArrowFollowup(src, p + 1, unclosedParenCache)) {
+            return { gtIdx: p, maskSpans };
+          }
+          if (tsGenCache) tsGenCache.set(ltIdx, null);
+          return null;
+        }
+      }
+      p++;
+      continue;
+    }
+    if (atTop) {
+      if (ch === ",") {
+        state = "expectParam";
+        p++;
+        continue;
+      }
+      if (ch === "=") {
+        if (src[p + 1] === "=" || state === "expectParam") return null;
+        state = "inTypeExpr";
+        p++;
+        continue;
+      }
+      if (ch === ";" || ch === "+" || ch === "*" || ch === "%" || ch === "!") {
+        return ch === ";" ? cacheOpenFails() : null;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let wEnd = p + 1;
+        while (wEnd < n && /[A-Za-z0-9_$]/.test(src[wEnd])) wEnd++;
+        const word = src.slice(p, wEnd);
+        if (state === "expectParam") {
+          if (word !== "const" && word !== "in" && word !== "out") state = "afterParamName";
+        } else if (state === "afterParamName") {
+          if (word === "extends") state = "inTypeExpr";
+          else return null;
+        }
+        p = wEnd;
+        continue;
+      }
+      if (state !== "inTypeExpr") return null;
+    }
+    p++;
+  }
+  return cacheOpenFails();
 }
 
 function scanJsStringEnd(src, startIdx) {
@@ -699,7 +971,7 @@ function scanJsRegexEnd(src, startIdx) {
   return { end: -1, failUntil: j };
 }
 
-function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
+function scanAttrBraceExpr(src, openIdx, braceCloseCache, tsGenCache = null, unclosedParenCache = null) {
   if (braceCloseCache.has(openIdx)) return braceCloseCache.get(openIdx);
   const n = src.length;
   let braceDepth = 1;
@@ -732,7 +1004,7 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
     const isVoid = /^[a-z]/.test(ot.rawTag) && MASK_VOID_HTML_TAGS.has(ot.tagLow);
     const isTsGen =
       ot.sawBareExtends ||
-      (!selfClosing && !ot.hasAttrOrSpread && /^[A-Z]/.test(ot.rawTag) && isTsGenericArrowFollowup(src, gtIdx + 1));
+      (!selfClosing && !ot.hasAttrOrSpread && /^[A-Z]/.test(ot.rawTag) && isTsGenericArrowFollowup(src, gtIdx + 1, unclosedParenCache));
     if (isTsGen) {
       p = ot.nameEnd;
       lastSig = "<";
@@ -744,11 +1016,12 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
     lastWord = "";
     p = gtIdx + 1;
   };
-  const startOpenTagAt = (ltIdx, tagM) => {
+  const startOpenTagAt = (ltIdx, tagM, allowNewline = false) => {
     openTag = {
       nameEnd: ltIdx + tagM[0].length,
       tagLow: tagM[1].toLowerCase(),
       rawTag: tagM[1],
+      allowNewline,
       awaitingAttrVal: false,
       inUnquotedAttrVal: false,
       lastNonWs: "",
@@ -784,6 +1057,20 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
       continue;
     }
     if (openTag) {
+      if (!openTag.inUnquotedAttrVal && !openTag.awaitingAttrVal) {
+        if (ch === "/" && src[p + 1] === "*") {
+          const ce = src.indexOf("*/", p + 2);
+          if (ce === -1) return failEof();
+          p = ce + 2;
+          continue;
+        }
+        if (ch === "/" && src[p + 1] === "/" && !isUrlSchemeSlash(src, p)) {
+          const nl = src.indexOf("\n", p + 2);
+          if (nl === -1) return failEof();
+          p = nl + 1;
+          continue;
+        }
+      }
       if (ch === '"' || ch === "'") {
         openTag.awaitingAttrVal = false;
         openTag.inUnquotedAttrVal = false;
@@ -856,6 +1143,11 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
         ch === "&" ||
         ch === "?" ||
         ch === "}" ||
+        ch === "+" ||
+        ch === "*" ||
+        ch === "%" ||
+        ch === "!" ||
+        ((ch === "\n" || ch === "\r") && !openTag.allowNewline) ||
         (ch === "=" && src[p + 1] === ">")
       ) {
         abortOpenTag();
@@ -943,7 +1235,7 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
         }
         const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>/])/i.exec(src.slice(p, p + 128));
         if (tagM) {
-          startOpenTagAt(p, tagM);
+          startOpenTagAt(p, tagM, true);
           continue;
         }
         p++;
@@ -1013,10 +1305,19 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
         lastWord = "";
         continue;
       }
-      const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>/])/i.exec(src.slice(p, p + 128));
+      const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>,=/*(])/i.exec(src.slice(p, p + 128));
       if (tagM) {
-        startOpenTagAt(p, tagM);
-        continue;
+        const tsGen = tryFindTsGenericArrowGt(src, p, p + tagM[0].length, tsGenCache, unclosedParenCache);
+        if (tsGen) {
+          lastSig = ">";
+          lastWord = "";
+          p = tsGen.gtIdx + 1;
+          continue;
+        }
+        if (/^[\s>/]$/.test(src[p + tagM[0].length] || "")) {
+          startOpenTagAt(p, tagM, false);
+          continue;
+        }
       }
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -1090,7 +1391,7 @@ function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
   return failEof();
 }
 
-function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache) {
+function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache, options = {}) {
   const n = src.length;
   let p = startIdx + nameLen;
   const quoteSpans = [];
@@ -1101,11 +1402,15 @@ function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache) {
   let sawBareExtends = false;
   let lastNonWs = "";
   const rawTag = src.slice(startIdx + 1, startIdx + nameLen);
+  const tagLow = rawTag.toLowerCase();
+  const allowNewline = Boolean(options.allowNewline) || tagLow === "style" || tagLow === "script";
+  const tsGenCache = options.tsGenCache || null;
+  const unclosedParenCache = options.unclosedParenCache || null;
   const finish = () => {
     const selfClosing = src.slice(startIdx + nameLen, p).trimEnd().endsWith("/");
     if (
       sawBareExtends ||
-      (!selfClosing && !hasAttrOrSpread && /^[A-Z]/.test(rawTag) && isTsGenericArrowFollowup(src, p + 1))
+      (!selfClosing && !hasAttrOrSpread && /^[A-Z]/.test(rawTag) && isTsGenericArrowFollowup(src, p + 1, unclosedParenCache))
     ) {
       return { openEnd: -1, eof: false, aborted: true, quoteSpans, braceSpans };
     }
@@ -1113,6 +1418,20 @@ function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache) {
   };
   while (p < n) {
     const ch = src[p];
+    if (!inUnquotedAttrVal && !awaitingAttrVal) {
+      if (ch === "/" && src[p + 1] === "*") {
+        const ce = src.indexOf("*/", p + 2);
+        if (ce === -1) return { openEnd: -1, eof: true, aborted: false, quoteSpans, braceSpans };
+        p = ce + 2;
+        continue;
+      }
+      if (ch === "/" && src[p + 1] === "/" && !isUrlSchemeSlash(src, p)) {
+        const nl = src.indexOf("\n", p + 2);
+        if (nl === -1) return { openEnd: -1, eof: true, aborted: false, quoteSpans, braceSpans };
+        p = nl + 1;
+        continue;
+      }
+    }
     if (ch === '"' || ch === "'") {
       awaitingAttrVal = false;
       inUnquotedAttrVal = false;
@@ -1128,7 +1447,7 @@ function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache) {
       awaitingAttrVal = false;
       inUnquotedAttrVal = false;
       hasAttrOrSpread = true;
-      const braceEnd = scanAttrBraceExpr(src, p, braceCloseCache);
+      const braceEnd = scanAttrBraceExpr(src, p, braceCloseCache, tsGenCache, unclosedParenCache);
       if (braceEnd === -1) return { openEnd: -1, eof: true, aborted: false, quoteSpans, braceSpans };
       braceSpans.push([p, braceEnd]);
       lastNonWs = "}";
@@ -1169,6 +1488,11 @@ function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache) {
       ch === "&" ||
       ch === "?" ||
       ch === "}" ||
+      ch === "+" ||
+      ch === "*" ||
+      ch === "%" ||
+      ch === "!" ||
+      ((ch === "\n" || ch === "\r") && !allowNewline) ||
       (ch === "=" && src[p + 1] === ">")
     ) {
       return { openEnd: -1, eof: false, aborted: true, quoteSpans, braceSpans };
@@ -1208,6 +1532,8 @@ function maskStyleBlockNonTargets(src) {
   const parenStack = [];
   let noRegexBefore = -1;
   const braceCloseCache = new Map();
+  const tsGenCache = new Map();
+  const unclosedParenCache = new Set();
   const scriptCloseRe = /<\/script\s*>/gi;
   const styleCloseRe = /<\/style\s*>/gi;
 
@@ -1240,7 +1566,7 @@ function maskStyleBlockNonTargets(src) {
     maskSpan(i, closeEnd);
     i = closeEnd;
   };
-  const handleOpenTagOrFragment = () => {
+  const handleOpenTagOrFragment = (inMarkup = false) => {
     if (src.startsWith("<>", i)) {
       inProseBacktick = false;
       ctxStack.push({ kind: "jsx", tag: "" });
@@ -1249,12 +1575,27 @@ function maskStyleBlockNonTargets(src) {
       lastWord = "";
       return true;
     }
-    const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>/])/i.exec(src.slice(i, i + 128));
+    const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>,=/*(])/i.exec(src.slice(i, i + 128));
     if (!tagM) return false;
+    if (!inMarkup) {
+      const tsGen = tryFindTsGenericArrowGt(src, i, i + tagM[0].length, tsGenCache, unclosedParenCache);
+      if (tsGen) {
+        for (const [ms, me] of tsGen.maskSpans) maskSpan(ms, me);
+        i = tsGen.gtIdx + 1;
+        lastSig = ">";
+        lastWord = "";
+        return true;
+      }
+    }
+    if (!/^[\s>/]$/.test(src[i + tagM[0].length] || "")) return false;
     inProseBacktick = false;
     const rawTag = tagM[1];
     const tagLow = rawTag.toLowerCase();
-    const res = scanOpenTagForMask(src, i, tagM[0].length, braceCloseCache);
+    const res = scanOpenTagForMask(src, i, tagM[0].length, braceCloseCache, {
+      allowNewline: inMarkup,
+      tsGenCache,
+      unclosedParenCache,
+    });
     if (res.eof) {
       for (const [qs, qe] of res.quoteSpans) maskSpan(qs + 1, qe - 1);
       for (const [bs, be] of res.braceSpans) maskSpan(bs + 1, be - 1);
@@ -1334,8 +1675,21 @@ function maskStyleBlockNonTargets(src) {
     if (inMarkupText) {
       if (ch === "{") {
         inProseBacktick = false;
+        const svelteCloseM = src[i + 1] === "/" ? /^\{\/[A-Za-z][A-Za-z0-9_-]*\s*\}/.exec(src.slice(i, i + 128)) : null;
+        if (svelteCloseM) {
+          lastSig = "tag>";
+          lastWord = "";
+          i += svelteCloseM[0].length;
+          continue;
+        }
         ctxStack.push({ kind: "brace", tplReturn: false });
         braceDepth++;
+        if (src[i + 1] === "#" || src[i + 1] === ":") {
+          lastSig = "";
+          lastWord = "";
+          i += 2;
+          continue;
+        }
         lastSig = "{";
         lastWord = "";
         i++;
@@ -1381,7 +1735,7 @@ function maskStyleBlockNonTargets(src) {
         continue;
       }
       if (ch === "<") {
-        const tagRes = handleOpenTagOrFragment();
+        const tagRes = handleOpenTagOrFragment(true);
         if (tagRes === "eof") break;
         if (tagRes) continue;
       }
@@ -1482,6 +1836,23 @@ function maskStyleBlockNonTargets(src) {
       continue;
     }
     if (ch === "{") {
+      if (braceDepth === 0) {
+        const svelteCloseM = src[i + 1] === "/" ? /^\{\/[A-Za-z][A-Za-z0-9_-]*\s*\}/.exec(src.slice(i, i + 128)) : null;
+        if (svelteCloseM) {
+          lastSig = "tag>";
+          lastWord = "";
+          i += svelteCloseM[0].length;
+          continue;
+        }
+        if (src[i + 1] === "#" || src[i + 1] === ":") {
+          ctxStack.push({ kind: "brace", tplReturn: false });
+          braceDepth++;
+          lastSig = "";
+          lastWord = "";
+          i += 2;
+          continue;
+        }
+      }
       ctxStack.push({ kind: "brace", tplReturn: false });
       braceDepth++;
       lastSig = "{";
@@ -1942,6 +2313,65 @@ async function runSelfTest() {
   unsub();
   syncCustomRules(null);
   assert.ok(!registeredRules().some((r) => r.meta.source === "custom"));
+
+  // Round 12 regressions: S12-01, S12-02, S12-03
+  // S12-01: TS generic arrows with braced defaults, nested <>, function types, comments, >256 chars, and JSX attr exprs
+  for (const [label, code] of [
+    ["braced-default", 'const fn = <T = { a: string }>(x: T) => "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>'],
+    ["nested-generic", 'const fn = <T extends Foo<Bar>>(x: T) => "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>'],
+    ["multi-param-default", 'const fn = <T, U = { a: string }>(x: T, y: U) => "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>'],
+    ["const-modifier", 'const fn = <const T = { a: string }>(x: T) => "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>'],
+    ["fn-type-constraint", 'const fn = <T extends (a: string) => number>(x: T) => "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>'],
+    ["comments-gt-256", `const fn = <T /* > ) => */ = { a: "${"x".repeat(300)}" }>(/* ) => */ x: T) => "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>`],
+    ["jsx-attr-generic", '<div render={<T = { a: string }>(x: T) => "<style>.fake { color: red; }</style>"} />\n<style>.real { color: blue; }</style>'],
+  ]) {
+    assert.deepEqual(
+      extractStylesheetDeclarations(code, { styleBlocks: true }).map((d) => `${d.line}:${d.value}:${d.source}`),
+      ["2:blue:style-block"],
+      `S12-01 (${label}): must skip TS generic arrow body fake <style> and keep real <style>`
+    );
+  }
+  const tS12Perf = performance.now();
+  assert.deepEqual(extractStylesheetDeclarations("<T extends A<".repeat(4000), { styleBlocks: true }), []);
+  assert.deepEqual(extractStylesheetDeclarations("<T>(".repeat(4000), { styleBlocks: true }), []);
+  assert.ok(performance.now() - tS12Perf < 3000, "S12-01 perf: O(N) scaling on repeated unclosed generic prefixes");
+
+  // S12-02: comparison `<` aborts open-tag scan on newlines or +, *, %, ! unless valid attr `=` precedes them
+  for (const [label, code, expected] of [
+    ["plus-gt", 'const ok = a < b + 1 > 0;\nconst s = "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>', ["3:blue:style-block"]],
+    ["newline-lt", 'const ok = a <b\nconst c = d > 0\nconst s = "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>', ["4:blue:style-block"]],
+    ["mul-gt", 'const ok = a < b * 2 > 0; const s = "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>', ["2:blue:style-block"]],
+    ["mod-gt", 'const ok = a < b % 2 > 0; const s = "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>', ["2:blue:style-block"]],
+    ["not-gt", 'const ok = a < !b > 0; const s = "<style>.fake { color: red; }</style>";\n<style>.real { color: blue; }</style>', ["2:blue:style-block"]],
+    ["control-unquoted-attr-plus", '<div data-x=1+2><style>.real { color: blue; }</style></div>', ["1:blue:style-block"]],
+    ["control-quoted-attr-nl-plus", '<div data-x="a\nb + 1"><style>.real { color: blue; }</style></div>', ["2:blue:style-block"]],
+    ["control-multiline-tag", '<div>\n  <span\n    data-x="<style>.fake { color: red; }</style>"\n  >ok</span>\n</div>\n<style>.real { color: blue; }</style>', ["6:blue:style-block"]],
+    ["control-multiline-style-tag", '<style\n  data-x=">"\n>\n  .real { color: blue; }\n</style>', ["4:blue:style-block"]],
+  ]) {
+    assert.deepEqual(
+      extractStylesheetDeclarations(code, { styleBlocks: true }).map((d) => `${d.line}:${d.value}:${d.source}`),
+      expected,
+      `S12-02 (${label})`
+    );
+  }
+
+  // S12-03: Svelte {#...}/{:...}/{/...} markup block tags must not trigger JS regex mode
+  assert.deepEqual(
+    extractStylesheetDeclarations('<div>{#if cond}<p>x</p>{:else}<p>y</p>{/if}<a href="/foo">z</a></div>\n<style>.real { color: blue; }</style>', { styleBlocks: true }).map((d) => `${d.line}:${d.value}:${d.source}`),
+    ["2:blue:style-block"],
+    "S12-03: nested Svelte {#if}...{:else}...{/if} + /foo does not trigger JS regex"
+  );
+  assert.deepEqual(
+    extractStylesheetDeclarations('{#if cond}<p>x</p>{:else}<p>y</p>{/if}<a href="/foo">z</a>\n<style>.real { color: blue; }</style>', { styleBlocks: true }).map((d) => `${d.line}:${d.value}:${d.source}`),
+    ["2:blue:style-block"],
+    "S12-03: top-level Svelte {#if}...{/if} + /foo keeps <style> intact"
+  );
+  assert.deepEqual(
+    extractStylesheetDeclarations('<div>{/foo/.test("<style>.fake { color: red; }</style>") ? "<style>.fake2 { color: green; }</style>" : "ok"}</div>\n<div>{/"/.test(x) ? "<style>.fake3 { color: pink; }</style>" : "ok"}</div>\n<style>.real { color: blue; }</style>', { styleBlocks: true }).map((d) => `${d.line}:${d.value}:${d.source}`),
+    ["3:blue:style-block"],
+    "S12-03 control: JSX regex literal inside { ... } still parses cleanly"
+  );
+
   console.log("CUSTOM_RULES_SELF_TEST_PASSED (validation, globs, merge, matchers, extraction, activation)");
 }
 

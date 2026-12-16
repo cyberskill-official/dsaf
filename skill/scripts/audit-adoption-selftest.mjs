@@ -2092,4 +2092,179 @@ function runHardeningR1SelfTest(scratch, {
       }
     }
   }
+
+  // Round 12 Audit Fixes: S12-13 (wrapperParseFunctionExpr balanced return-type annotation), S12-14 (buildClassComponentIndex leading generic skip), S12-19 (wrapperTopLevelReturns nested generic/arrow return types), S12-21 (auditModeSEngineeringDiscipline precollectedFiles symlink & realRel skip parity)
+  {
+    // S12-13: wrapperParseFunctionExpr advances across balanced (), [], {}, <> return annotations
+    const s1213Dir = join(scratch, "r12-s1213-ret-types");
+    write(s1213Dir, "package.json", JSON.stringify({ name: "s1213-app", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      s1213Dir,
+      "src/wrappers/RetTypes.tsx",
+      [
+        'import { DsButton } from "@acme/ui";',
+        "export function FnObjRet(p: any): { a: number } { return <DsButton {...p} />; }",
+        "export function FnArrowObjRet(p: any): (x: string) => { a: number } { return <DsButton {...p} />; }",
+        "export function FnOverload(p: any): { a: number };",
+        "export function FnOverload(p: any): { a: number } { return <DsButton {...p} />; }",
+        "export const ArrowFnRet = (p: any): ((x: string) => number) => <DsButton {...p} />;",
+        "export const ArrowObjRet = (p: any): { cb: () => void } => <DsButton {...p} />;",
+        "export const ArrowGenRet = (p: any): Promise<() => { a: number }> => <DsButton {...p} />;",
+        "export function FnCleanRet(p: any): JSX.Element { return <DsButton {...p} />; }",
+        "export const ArrowCleanRet = (p: any): JSX.Element => <DsButton {...p} />;",
+        "",
+      ].join("\n")
+    );
+    write(
+      s1213Dir,
+      "src/pages/App.tsx",
+      [
+        'import { FnObjRet, FnArrowObjRet, FnOverload, ArrowFnRet, ArrowObjRet, ArrowGenRet, FnCleanRet, ArrowCleanRet } from "../wrappers/RetTypes";',
+        "export const App = () => (",
+        "  <>",
+        "    <FnObjRet />",
+        "    <FnArrowObjRet />",
+        "    <FnOverload />",
+        "    <ArrowFnRet />",
+        "    <ArrowObjRet />",
+        "    <ArrowGenRet />",
+        "    <FnCleanRet />",
+        "    <ArrowCleanRet />",
+        "  </>",
+        ");",
+        "",
+      ].join("\n")
+    );
+    const r1213 = scanAdoption(s1213Dir);
+    for (const wName of ["FnObjRet", "FnArrowObjRet", "FnOverload", "ArrowFnRet", "ArrowObjRet", "ArrowGenRet", "FnCleanRet", "ArrowCleanRet"]) {
+      assert.ok(
+        r1213.indirect.wrappers.some((w) => w.name === wName && w.component === "DsButton" && w.instances === 1),
+        `S12-13: wrapper '${wName}' with complex TS return annotation must be classified as DsButton wrapper: ${JSON.stringify(r1213.indirect)}`
+      );
+    }
+
+    // S12-14: class <T extends HTMLElement> generic parameter list must NOT be matched as class extends HTMLElement
+    const s1214Dir = join(scratch, "r12-s1214-class-generic");
+    write(s1214Dir, "package.json", JSON.stringify({ name: "@acme/s1214-ui", keywords: ["design-system"], dependencies: { react: "^19.0.0" } }));
+    write(s1214Dir, "src/utils/FocusManager.ts", "export class FocusManager<T extends HTMLElement = HTMLElement> { focus(el: T) { el.focus(); } }\n");
+    write(s1214Dir, "src/utils/CompParam.ts", "export class CompParam <T extends React.Component> { take(c: T) { return c; } }\n");
+    write(s1214Dir, "src/utils/PlainHelper.ts", "export class PlainHelper<T extends { id: string }> { getId(x: T) { return x.id; } }\n");
+    write(
+      s1214Dir,
+      "src/components/RealGenericWidget.tsx",
+      'import React from "react";\nexport class RealGenericWidget<T extends HTMLElement> extends React.Component<T> { render() { return <div />; } }\n'
+    );
+    const r1214 = scanAdoption(s1214Dir, { mode: "S" });
+    assert.deepEqual(
+      r1214.storyCoverage.missingStories,
+      ["RealGenericWidget"],
+      `S12-14: generic non-component classes must not be flagged in storyCoverage: ${JSON.stringify(r1214.storyCoverage)}`
+    );
+    assert.equal(rendersAsComponent("FocusManager", "export class FocusManager<T extends HTMLElement = HTMLElement> { focus(el: T) {} }", null), false);
+    assert.equal(rendersAsComponent("RealGenericWidget", "export class RealGenericWidget<T extends HTMLElement> extends React.Component<T> { render() { return null; } }", null), true);
+
+    // S12-19: wrapperTopLevelReturns skips <...> generics after function [name] and preserves inReturnType across =>
+    const s1219Dir = join(scratch, "r12-s1219-nested-fn");
+    write(s1219Dir, "package.json", JSON.stringify({ name: "s1219-app", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      s1219Dir,
+      "src/wrappers/Helpers.tsx",
+      [
+        'import { DsButton } from "@acme/ui";',
+        "export function WrapGenericHelper() {",
+        "  function h<T extends () => void>(x: T): { a: number } { return <button />; }",
+        "  return <DsButton />;",
+        "}",
+        "export function WrapArrowObjHelper() {",
+        "  function helper(): () => { a: number } { return <button />; }",
+        "  return <DsButton />;",
+        "}",
+        "export function WrapArrowFnBlockHelper() {",
+        "  function helper(): (x: string) => number { return <button />; }",
+        "  { return <DsButton />; }",
+        "}",
+        "export function WrapRecordHelper() {",
+        "  function helper(): Record<string, () => { a: number }> { return <button />; }",
+        "  return <DsButton />;",
+        "}",
+        "export function RawArrowObjHelper() {",
+        "  function helper(): () => { a: number } { return <DsButton />; }",
+        "  return <button />;",
+        "}",
+        "",
+      ].join("\n")
+    );
+    write(
+      s1219Dir,
+      "src/pages/App.tsx",
+      'import { WrapGenericHelper, WrapArrowObjHelper, WrapArrowFnBlockHelper, WrapRecordHelper, RawArrowObjHelper } from "../wrappers/Helpers";\nexport const App = () => <><WrapGenericHelper /><WrapArrowObjHelper /><WrapArrowFnBlockHelper /><WrapRecordHelper /><RawArrowObjHelper /></>;\n'
+    );
+    const r1219 = scanAdoption(s1219Dir);
+    for (const wName of ["WrapGenericHelper", "WrapArrowObjHelper", "WrapArrowFnBlockHelper", "WrapRecordHelper"]) {
+      assert.ok(
+        r1219.indirect.wrappers.some((w) => w.name === wName && w.component === "DsButton" && w.instances === 1),
+        `S12-19: '${wName}' must ignore inner helper return and classify as DsButton wrapper: ${JSON.stringify(r1219.indirect)}`
+      );
+    }
+    assert.ok(
+      r1219.indirect.rawWrappers.some((w) => w.name === "RawArrowObjHelper" && w.element === "button" && w.instances === 1),
+      `S12-19 control: 'RawArrowObjHelper' must classify as raw wrapper: ${JSON.stringify(r1219.indirect)}`
+    );
+
+    // S12-21: auditModeSEngineeringDiscipline precollectedFiles skips symlinks and checks MODE_S_SKIP_DIRS on realRel
+    const s1221Dir = join(scratch, "r12-s1221-modes-sym");
+    write(
+      s1221Dir,
+      "package.json",
+      JSON.stringify({
+        name: "@acme/s1221-ui",
+        keywords: ["design-system"],
+        dependencies: { "framer-motion": "^11.0.0", gsap: "^3.12.0" },
+        peerDependencies: { zod: "^3.0.0" },
+        peerDependenciesMeta: { zod: { optional: true } },
+      })
+    );
+    write(s1221Dir, "dist/Built.ts", 'import { z } from "zod";\nexport const v = z.string();\n');
+    write(s1221Dir, "src/ok.ts", "export const ok = 1;\n");
+    const s1221Canon = safeReal(s1221Dir) || s1221Dir;
+    if (trySymlink("../dist/Built.ts", join(s1221Dir, "src/index.ts"), "file")) {
+      const preList = [
+        join(s1221Canon, "package.json"),
+        join(s1221Canon, "dist/Built.ts"),
+        join(s1221Canon, "src/ok.ts"),
+        { abs: join(s1221Canon, "src/index.ts"), isSymlink: false },
+      ];
+      const walkRes = auditModeSEngineeringDiscipline(s1221Dir, { mode: "S" });
+      const preRes = auditModeSEngineeringDiscipline(s1221Dir, { mode: "S", precollectedFiles: preList });
+      assert.deepEqual(
+        preRes.findings.map((f) => f.ruleId),
+        walkRes.findings.map((f) => f.ruleId),
+        `S12-21: precollectedFiles symlink src/index.ts -> dist/Built.ts must match walk (no optional-peer-leak): ${JSON.stringify(preRes.findings)}`
+      );
+      assert.equal(preRes.optionalPeerLeaks.length, 0);
+    }
+    const s1221CtrlDir = join(scratch, "r12-s1221-modes-ctrl");
+    write(
+      s1221CtrlDir,
+      "package.json",
+      JSON.stringify({
+        name: "@acme/s1221-ctrl",
+        peerDependencies: { zod: "^3.0.0" },
+        peerDependenciesMeta: { zod: { optional: true } },
+      })
+    );
+    write(s1221CtrlDir, "Build/index.ts", 'import { z } from "zod";\nexport const v = z.string();\n');
+    const s1221CtrlCanon = safeReal(s1221CtrlDir) || s1221CtrlDir;
+    const walkCtrl = auditModeSEngineeringDiscipline(s1221CtrlDir, { mode: "S" });
+    const preCtrl = auditModeSEngineeringDiscipline(s1221CtrlDir, {
+      mode: "S",
+      precollectedFiles: [join(s1221CtrlCanon, "package.json"), join(s1221CtrlCanon, "Build/index.ts")],
+    });
+    assert.deepEqual(
+      preCtrl.optionalPeerLeaks,
+      walkCtrl.optionalPeerLeaks,
+      `S12-21 control: non-symlink Build/index.ts must match walk cleanly: ${JSON.stringify({ walkCtrl, preCtrl })}`
+    );
+    assert.equal(preCtrl.optionalPeerLeaks.length, 1);
+  }
 }

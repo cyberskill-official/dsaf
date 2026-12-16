@@ -3896,30 +3896,92 @@ function negatesRootElement(inner) {
   return /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)(?<!:):(?:root|host)|(?:^|[\s,>+~()])(?:html|body))(?![\\a-zA-Z0-9_-])/i.test(clean);
 }
 
-function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejectGroupInner = null, onNotInner = null) {
+function evalLocalNotBranch(notInner, rejectNotInner, hasRoot, targets) {
+  if (!notInner.trim() || rejectNotInner(notInner)) return "reject";
+  if (targets && targets.size > 0 && hasSameTargetNegationContradiction(notInner, targets)) {
+    return "impossible";
+  }
+  if (!hasRoot && negatesRootElement(notInner)) return "reject";
+  return "ok";
+}
+
+function evalLeadingGroupBranches(inner, depth, outerHasRoot, outerTargets, rejectNotInner, evalSubBranch) {
+  let allInnerRoot = true;
+  let innerTargets = null;
+  let satisfiableCount = 0;
+  for (const b of inner) {
+    if (depth > 0 && /^:not\(/i.test(b) && findBalancedSelectorParenEnd(b, 4) === b.length) {
+      const status = evalLocalNotBranch(b.slice(5, -1), rejectNotInner, outerHasRoot, outerTargets);
+      if (status === "reject") return { ok: false, impossible: false };
+      if (status === "impossible") continue;
+      satisfiableCount++;
+      if (!outerHasRoot) allInnerRoot = false;
+      innerTargets =
+        innerTargets === null
+          ? new Set(outerTargets || [])
+          : new Set([...innerTargets].filter((k) => outerTargets?.has(k)));
+      continue;
+    }
+    const res = evalSubBranch(b);
+    if (!res.ok) {
+      if (res.impossible) continue;
+      return { ok: false, impossible: false };
+    }
+    satisfiableCount++;
+    if (!res.hasRoot) allInnerRoot = false;
+    innerTargets =
+      innerTargets === null
+        ? new Set(res.targets)
+        : new Set([...innerTargets].filter((k) => res.targets.has(k)));
+  }
+  if (satisfiableCount === 0) return { ok: false, impossible: true };
+  return { ok: true, allInnerRoot, innerTargets };
+}
+
+function isValidRootTrailingPseudo(
+  t,
+  p,
+  rest,
+  rejectNotInner,
+  evalBranch,
+  rejectGroupInner = null,
+  onTrailingNot = null,
+  evalGroupNot = null
+) {
   const isNotPseudo = /^:not\(/i.test(rest);
   const open = p + rest.indexOf("(");
   const end = findBalancedSelectorParenEnd(t, open);
-  if (end === -1) return -1;
+  if (end === -1) return { nextP: -1, impossible: false };
   const inner = t.slice(open + 1, end - 1);
   if (isNotPseudo) {
-    if (!inner.trim() || rejectNotInner(inner)) return -1;
-    if (onNotInner) onNotInner(inner);
-    return end;
+    if (!inner.trim() || rejectNotInner(inner)) return { nextP: -1, impossible: false };
+    if (onTrailingNot) onTrailingNot(inner);
+    return { nextP: end, impossible: false };
   }
-  if (rejectGroupInner && rejectGroupInner(inner)) return -1;
+  if (rejectGroupInner && rejectGroupInner(inner)) return { nextP: -1, impossible: false };
   const innerBranches = splitTopLevelCommas(inner).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
-  if (innerBranches.length === 0) return -1;
-  const ok = innerBranches.every((ib) => {
+  if (innerBranches.length === 0) return { nextP: -1, impossible: false };
+  let satisfiableCount = 0;
+  for (const ib of innerBranches) {
     if (/^:not\(/i.test(ib) && findBalancedSelectorParenEnd(ib, 4) === ib.length) {
       const notInner = ib.slice(5, -1);
-      if (!notInner.trim() || rejectNotInner(notInner)) return false;
-      if (onNotInner) onNotInner(notInner);
-      return true;
+      const status = evalGroupNot
+        ? evalGroupNot(notInner)
+        : !notInner.trim() || rejectNotInner(notInner)
+        ? "reject"
+        : "ok";
+      if (status === "reject") return { nextP: -1, impossible: false };
+      if (status === "impossible") continue;
+      satisfiableCount++;
+      continue;
     }
-    return branchPred(ib);
-  });
-  return ok ? end : -1;
+    const status = evalBranch(ib);
+    if (status === "impossible") continue;
+    if (status === "reject" || status === false) return { nextP: -1, impossible: false };
+    satisfiableCount++;
+  }
+  if (satisfiableCount === 0) return { nextP: -1, impossible: true };
+  return { nextP: end, impossible: false };
 }
 
 function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
@@ -3933,6 +3995,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`
     : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`;
   const baseRe = new RegExp(`^(?:${rootBases})`, "i");
+  const rejectLightNotInner = (inner) => NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner));
   const evalSingleRootBranch = (branch, depth = 0, outerHasRoot = false, outerTargets = null) => {
     if (depth > 32) return { ok: false, hasRoot: false, targets: new Set() };
     const t = branch.trim();
@@ -3949,19 +4012,12 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       if (end === -1) return { ok: false, hasRoot: false, targets };
       const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
       if (inner.length === 0) return { ok: false, hasRoot: false, targets };
-      let allInnerRoot = true;
-      let innerTargets = null;
-      for (const b of inner) {
-        const res = evalSingleRootBranch(b, depth + 1, outerHasRoot, outerTargets);
-        if (!res.ok) return { ok: false, hasRoot: false, targets };
-        if (!res.hasRoot) allInnerRoot = false;
-        innerTargets =
-          innerTargets === null
-            ? new Set(res.targets)
-            : new Set([...innerTargets].filter((k) => res.targets.has(k)));
-      }
-      if (allInnerRoot) hasRoot = true;
-      if (innerTargets) for (const k of innerTargets) targets.add(k);
+      const grp = evalLeadingGroupBranches(inner, depth, outerHasRoot, outerTargets, rejectLightNotInner, (b) =>
+        evalSingleRootBranch(b, depth + 1, outerHasRoot, outerTargets)
+      );
+      if (!grp.ok) return { ok: false, hasRoot: false, targets, ...(grp.impossible ? { impossible: true } : {}) };
+      if (grp.allInnerRoot) hasRoot = true;
+      if (grp.innerTargets) for (const k of grp.innerTargets) targets.add(k);
       p = end;
     } else {
       const baseM = baseRe.exec(t);
@@ -3998,32 +4054,38 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
         let groupAllHaveRoot = true;
         let groupTargets = null;
-        const nextP = isValidRootTrailingPseudo(
+        const { nextP, impossible } = isValidRootTrailingPseudo(
           t,
           p,
           rest,
-          (inner) => NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner)),
+          rejectLightNotInner,
           (ib) => {
             const res = evalSingleRootBranch(ib, depth + 1, hasRoot, targets);
-            if (!res.ok) return false;
+            if (!res.ok) return res.impossible ? "impossible" : "reject";
             if (!res.hasRoot) groupAllHaveRoot = false;
             groupTargets =
               groupTargets === null
                 ? new Set(res.targets)
                 : new Set([...groupTargets].filter((k) => res.targets.has(k)));
-            return true;
+            return "ok";
           },
           (inner) => containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner),
           (notInner) => {
-            groupAllHaveRoot = false;
             deferredNotInners.push(notInner);
-            groupTargets =
-              groupTargets === null
-                ? new Set(targets)
-                : new Set([...groupTargets].filter((k) => targets.has(k)));
+          },
+          (notInner) => {
+            const status = evalLocalNotBranch(notInner, rejectLightNotInner, hasRoot, targets);
+            if (status === "ok") {
+              if (!hasRoot) groupAllHaveRoot = false;
+              groupTargets =
+                groupTargets === null
+                  ? new Set(targets)
+                  : new Set([...groupTargets].filter((k) => targets.has(k)));
+            }
+            return status;
           }
         );
-        if (nextP === -1) return { ok: false, hasRoot: false, targets };
+        if (nextP === -1) return { ok: false, hasRoot: false, targets, ...(impossible ? { impossible: true } : {}) };
         if (/^:(?:where|is)\(/i.test(rest)) {
           if (groupAllHaveRoot) hasRoot = true;
           if (groupTargets) for (const k of groupTargets) targets.add(k);
@@ -4037,7 +4099,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       return { ok: false, hasRoot: false, targets };
     }
     if (targets.size > 0 && deferredNotInners.some((ni) => hasSameTargetNegationContradiction(ni, targets))) {
-      return { ok: false, hasRoot: false, targets };
+      return { ok: false, hasRoot: false, targets, impossible: true };
     }
     return { ok: true, hasRoot, targets };
   };
@@ -4059,6 +4121,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${darkBaseTokens})`
     : `:root|:host|html|body|(?:${darkBaseTokens})`;
   const baseRe = new RegExp(`^(?:${rootDarkBases})`, "i");
+  const rejectDarkNotInner = (inner) => DARK_SELECTOR_RE.test(maskSelectorQuotedStrings(inner));
   const evalSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false, outerHasRoot = false, outerTargets = null) => {
     if (depth > 32) return { ok: false, hasRoot: false, targets: new Set() };
     const t = branch.trim();
@@ -4077,19 +4140,12 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
       if (inner.length === 0) return { ok: false, hasRoot: false, targets };
       const allowRootBaseInner = outerDarkVerified || (end < t.length && isDarkVerified);
-      let allInnerRoot = true;
-      let innerTargets = null;
-      for (const b of inner) {
-        const res = evalSingleDarkRoot(b, depth + 1, allowRootBaseInner, outerHasRoot, outerTargets);
-        if (!res.ok) return { ok: false, hasRoot: false, targets };
-        if (!res.hasRoot) allInnerRoot = false;
-        innerTargets =
-          innerTargets === null
-            ? new Set(res.targets)
-            : new Set([...innerTargets].filter((k) => res.targets.has(k)));
-      }
-      if (allInnerRoot) hasRoot = true;
-      if (innerTargets) for (const k of innerTargets) targets.add(k);
+      const grp = evalLeadingGroupBranches(inner, depth, outerHasRoot, outerTargets, rejectDarkNotInner, (b) =>
+        evalSingleDarkRoot(b, depth + 1, allowRootBaseInner, outerHasRoot, outerTargets)
+      );
+      if (!grp.ok) return { ok: false, hasRoot: false, targets, ...(grp.impossible ? { impossible: true } : {}) };
+      if (grp.allInnerRoot) hasRoot = true;
+      if (grp.innerTargets) for (const k of grp.innerTargets) targets.add(k);
       p = end;
     } else {
       const bm = baseRe.exec(t);
@@ -4126,32 +4182,38 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
         let groupAllHaveRoot = true;
         let groupTargets = null;
-        const nextP = isValidRootTrailingPseudo(
+        const { nextP, impossible } = isValidRootTrailingPseudo(
           t,
           p,
           rest,
-          (inner) => DARK_SELECTOR_RE.test(maskSelectorQuotedStrings(inner)),
+          rejectDarkNotInner,
           (ib) => {
             const res = evalSingleDarkRoot(ib, depth + 1, true, hasRoot, targets);
-            if (!res.ok) return false;
+            if (!res.ok) return res.impossible ? "impossible" : "reject";
             if (!res.hasRoot) groupAllHaveRoot = false;
             groupTargets =
               groupTargets === null
                 ? new Set(res.targets)
                 : new Set([...groupTargets].filter((k) => res.targets.has(k)));
-            return true;
+            return "ok";
           },
           null,
           (notInner) => {
-            groupAllHaveRoot = false;
             deferredNotInners.push(notInner);
-            groupTargets =
-              groupTargets === null
-                ? new Set(targets)
-                : new Set([...groupTargets].filter((k) => targets.has(k)));
+          },
+          (notInner) => {
+            const status = evalLocalNotBranch(notInner, rejectDarkNotInner, hasRoot, targets);
+            if (status === "ok") {
+              if (!hasRoot) groupAllHaveRoot = false;
+              groupTargets =
+                groupTargets === null
+                  ? new Set(targets)
+                  : new Set([...groupTargets].filter((k) => targets.has(k)));
+            }
+            return status;
           }
         );
-        if (nextP === -1) return { ok: false, hasRoot: false, targets };
+        if (nextP === -1) return { ok: false, hasRoot: false, targets, ...(impossible ? { impossible: true } : {}) };
         if (/^:(?:where|is)\(/i.test(rest)) {
           if (groupAllHaveRoot) hasRoot = true;
           if (groupTargets) for (const k of groupTargets) targets.add(k);
@@ -4165,7 +4227,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       return { ok: false, hasRoot: false, targets };
     }
     if (targets.size > 0 && deferredNotInners.some((ni) => hasSameTargetNegationContradiction(ni, targets))) {
-      return { ok: false, hasRoot: false, targets };
+      return { ok: false, hasRoot: false, targets, impossible: true };
     }
     return { ok: true, hasRoot, targets };
   };

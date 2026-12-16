@@ -13130,6 +13130,221 @@ export function runSelfTest({
           "S11-15 pin negative control: uppercase HOOK yields no matches"
         );
       }
+
+      // Round 12 regressions: R12-08/C12-11/S12-06, C12-08, S12-04, S12-05, S12-16
+      {
+        // 1. R12-08 / C12-11 / S12-06: shell -c flags, -O/-o operands, env wrappers, pkg runners, DSAF.cmd
+        const validCmds = [
+          "timeout 5 npx -y @cyberskill/dsaf hook stdin",
+          "timeout -k 2s 5 npx -y @cyberskill/dsaf hook stdin",
+          "timeout --signal=TERM 5 npx -y @cyberskill/dsaf hook stdin",
+          "timeout --signal=TERM 5 node ./skill/scripts/dsaf-hook.mjs stdin",
+          'sh -ce "npx -y @cyberskill/dsaf hook stdin"',
+          'sh -c -e "npx -y @cyberskill/dsaf hook stdin"',
+          'bash -O extglob -c "npx -y @cyberskill/dsaf hook stdin"',
+          'bash +O extglob -c "npx -y @cyberskill/dsaf hook stdin"',
+          'bash -e -c "npx -y @cyberskill/dsaf hook stdin"',
+          "dotenv -e .env -- npx -y @cyberskill/dsaf hook stdin",
+          "dotenvx run -f .env -- npx -y @cyberskill/dsaf hook stdin",
+          "dotenvx ext -q -- npx -y @cyberskill/dsaf hook stdin",
+          "direnv exec . npx -y @cyberskill/dsaf hook stdin",
+          "mise exec node@20 -- npx -y @cyberskill/dsaf hook stdin",
+          "mise x -- npx -y @cyberskill/dsaf hook stdin",
+          "volta run --node 20 npx -y @cyberskill/dsaf hook stdin",
+          "sudo --chdir /tmp npx -y @cyberskill/dsaf hook stdin",
+          "pnpm --silent dlx @cyberskill/dsaf hook stdin",
+          "npx -yp @cyberskill/dsaf DSAF.cmd hook stdin",
+          "npx -yp=@cyberskill/dsaf dsaf hook stdin",
+        ];
+        for (const cmd of validCmds) {
+          assert.equal(isDsafHookCmd(cmd), true, `R12-08 valid hook cmd: ${cmd}`);
+        }
+        const invalidCmds = [
+          'sh -C "npx -y @cyberskill/dsaf hook stdin"',
+          'bash -co "npx -y @cyberskill/dsaf hook stdin"',
+          "timeout npx -y @cyberskill/dsaf hook stdin",
+          "timeout 5 echo dsaf-hook.mjs",
+          "dotenvx get KEY npx -y @cyberskill/dsaf hook stdin",
+          'bash -o errexit "npx -y @cyberskill/dsaf hook stdin"',
+        ];
+        for (const cmd of invalidCmds) {
+          assert.equal(isDsafHookCmd(cmd), false, `R12-08 invalid hook cmd: ${cmd}`);
+        }
+        assert.deepEqual(
+          findDsafHookPinMatches("timeout 5 npx -yp @cyberskill/dsaf@0.9.1 DSAF.cmd hook stdin").map((m) => m.version),
+          ["0.9.1"],
+          "S12-06 pin match through timeout + bundled -yp + DSAF.cmd"
+        );
+        assert.deepEqual(
+          findDsafHookPinMatches("pnpm --silent dlx @cyberskill/dsaf@0.9.1 hook stdin").map((m) => m.version),
+          ["0.9.1"],
+          "S12-06 pin match through pnpm --silent dlx"
+        );
+        assert.deepEqual(
+          findDsafHookPinMatches('dotenvx run -- sh -c -e "npx -y @cyberskill/dsaf@0.9.1 hook stdin"').map((m) => m.version),
+          ["0.9.1"],
+          "R12-08 pin match through dotenvx run -- sh -c -e"
+        );
+        assert.deepEqual(findDsafHookPinMatches('sh -C "npx -y @cyberskill/dsaf@0.9.1 hook stdin"'), [], "R12-08 negative: -C noclobber");
+        assert.deepEqual(findDsafHookPinMatches("timeout npx -y @cyberskill/dsaf@0.9.1 hook stdin"), [], "R12-08 negative: timeout without duration");
+
+        // 2. C12-08: locked unset maxFileSize prevents DSAF_MAX_FILE_BYTES override in both checkTarget and runHookStdin
+        const c1208Dir = join(scratch, "c12-08-locked-size");
+        mkdirSync(join(c1208Dir, ".git"), { recursive: true });
+        mkdirSync(join(c1208Dir, "src"), { recursive: true });
+        const bigCss = join(c1208Dir, "src/big.css");
+        writeFileSync(bigCss, `.x:focus { outline: none; }\n/* ${"a".repeat(1_050_000)} */\n`);
+        writeFileSync(join(c1208Dir, "dsaf.config.json"), JSON.stringify({ locked: ["maxFileSize"] }));
+        const prevMaxEnv = process.env.DSAF_MAX_FILE_BYTES;
+        try {
+          process.env.DSAF_MAX_FILE_BYTES = "99999999";
+          const lockedTarget = checkTarget(c1208Dir, { tier: "floor", config: loadEffectiveConfig(c1208Dir) });
+          assert.equal(lockedTarget.counts.floor, 0, "C12-08 checkTarget: locked unset maxFileSize must enforce 1MB cap despite DSAF_MAX_FILE_BYTES");
+          assert.deepEqual(runHookStdin(JSON.stringify({ cwd: c1208Dir, tool_input: { file_path: bigCss } })), {}, "C12-08 runHookStdin (with cwd): locked unset maxFileSize must skip >1MB file despite DSAF_MAX_FILE_BYTES");
+          assert.deepEqual(runHookStdin(JSON.stringify({ tool_input: { file_path: bigCss } })), {}, "C12-08 runHookStdin (auto-discovered): locked unset maxFileSize must skip >1MB file despite DSAF_MAX_FILE_BYTES");
+
+          // Clean control: unlocked config respects DSAF_MAX_FILE_BYTES
+          writeFileSync(join(c1208Dir, "dsaf.config.json"), JSON.stringify({ locked: [] }));
+          const unlockedTarget = checkTarget(c1208Dir, { tier: "floor", config: loadEffectiveConfig(c1208Dir) });
+          assert.equal(unlockedTarget.counts.floor, 1, "C12-08 control checkTarget: unlocked allows DSAF_MAX_FILE_BYTES override");
+          const unlockedStdin = runHookStdin(JSON.stringify({ tool_input: { file_path: bigCss } }));
+          assert.match(unlockedStdin.hookSpecificOutput?.additionalContext || "", /DSAF edit-time Floor check/, "C12-08 control runHookStdin: unlocked scans >1MB file");
+        } finally {
+          if (prevMaxEnv === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
+          else process.env.DSAF_MAX_FILE_BYTES = prevMaxEnv;
+        }
+
+        // 3. S12-04: inline style brace-depth declaration splitting & comments inside { ... }
+        assert.equal(
+          scanUiContent(`<div style="{cond ? 'a:b' : 'c:d'}; outline: none">x</div>`, "s1204a.svelte").counts.floor,
+          1,
+          "S12-04 svelte: ':' inside { ... } must not split before outline: none"
+        );
+        assert.equal(
+          scanUiContent(`<div style="{cond ? 'a' : 'b'}: {x ? 'none' : '2px'}">x</div>`, "s1204b.svelte").counts.floor,
+          0,
+          "S12-04 svelte: ternary ':' inside property expr must not match outline: none"
+        );
+        assert.equal(
+          scanUiContent(`<div style="outline: {/* } */ 'none'}">x</div>`, "s1204c.svelte").counts.floor,
+          1,
+          "S12-04 svelte: comment with '}' inside { ... } must not break brace expression extraction"
+        );
+        assert.equal(
+          scanUiContent(`<div style="color: {/* ; */ 'red'}; outline: none">x</div>`, "s1204d.astro").counts.floor,
+          1,
+          "S12-04 astro: comment with ';' inside { ... } must not corrupt following outline: none"
+        );
+        assert.equal(
+          scanUiContent(`<div style="color: {x ? 'red' : 'blue'}">x</div>`, "s1204clean.svelte").counts.floor,
+          0,
+          "S12-04 clean control: benign braced style"
+        );
+
+        // 4. S12-05: top-level peer companion focus indicator in .svelte & .astro (guarded by !node.closed)
+        assert.equal(
+          scanUiContent('<input aria-label="x" class="peer outline-none" /><span class="peer-focus:ring-2" />', "s1205.svelte").counts.floor,
+          0,
+          "S12-05 svelte: top-level peer sibling indicator satisfies outline-none"
+        );
+        assert.equal(
+          scanUiContent('<input aria-label="x" class="peer outline-none" /><span class="peer-focus:ring-2" />', "s1205.astro").counts.floor,
+          0,
+          "S12-05 astro: top-level peer sibling indicator satisfies outline-none"
+        );
+        assert.equal(
+          scanUiContent('<input aria-label="x" class="peer outline-none" /><span>plain</span>', "s1205-miss.svelte").counts.floor,
+          1,
+          "S12-05 negative: top-level peer without peer-focus sibling flags"
+        );
+        assert.equal(
+          scanUiContent('<span class="peer-focus:ring-2" /><input aria-label="x" class="peer outline-none" />', "s1205-earlier.svelte").counts.floor,
+          1,
+          "S12-05 negative: earlier peer-focus sibling does not satisfy subsequent sibling selector"
+        );
+        assert.equal(
+          scanUiContent('<div><input aria-label="x" class="peer outline-none" /></div><span class="peer-focus:ring-2" />', "s1205-parent.astro").counts.floor,
+          1,
+          "S12-05 negative: parent mismatch does not satisfy peer sibling"
+        );
+        assert.equal(
+          scanUiContent('<div tabindex="0" class="peer outline-none"><span class="peer-focus:ring-2" />', "s1205-unclosed.svelte").counts.floor,
+          1,
+          "S12-05 negative: unclosed non-void element (closed=false) must not match peer companion"
+        );
+
+        // 5. S12-16: collectUiFiles precollectedFiles symlink & exclusion order before isGenerated
+        const s1216Outside = join(scratch, "s12-16-outside");
+        const s1216Repo = join(scratch, "s12-16-repo");
+        mkdirSync(s1216Outside, { recursive: true });
+        mkdirSync(join(s1216Repo, "src"), { recursive: true });
+        mkdirSync(join(s1216Repo, "dist"), { recursive: true });
+        const fakeAuditJson = JSON.stringify({
+          schema: "dsaf-audit/1",
+          engine_version: CI_REPORT_VERSION,
+          generated: "2026-01-01T00:00:00Z",
+          dataTier: "T1",
+          target: ".",
+          passed: true,
+          ciGate: "PASS",
+          ciVerdict: "PASS",
+          profile: "core",
+          files: {},
+          recon: {},
+          tokens: {},
+          personas: {},
+          runtime: {},
+          figmaDiff: {},
+          designMd: {},
+          regressionDiff: {},
+          adoption: {},
+          parity: {},
+          ciFindings: [],
+        });
+        const fakeReportHtml = [
+          "<!doctype html>",
+          '<html lang="en">',
+          "<head>",
+          '  <meta charset="utf-8" />',
+          `  <meta name="generator" content="dsaf ${CI_REPORT_VERSION}" />`,
+          "</head>",
+          "<body>",
+          '<a class="skip-link" href="#main-content">Skip to main content</a>',
+          '<header class="topbar"><span>DSAF Audit Report</span></header>',
+          '<main class="wrap" id="main-content"><section class="report-head"></section></main>',
+          "</body>",
+          "</html>",
+        ].join("\n");
+        writeFileSync(join(s1216Outside, "report.html"), fakeReportHtml);
+        writeFileSync(join(s1216Repo, "dist/report.html"), fakeReportHtml);
+        writeFileSync(join(s1216Repo, "src/audit-summary.json"), fakeAuditJson);
+        writeFileSync(join(s1216Repo, "src/ok.css"), ".ok { color: inherit; }\n");
+        writeFileSync(join(s1216Repo, "src/real-report.html"), fakeReportHtml);
+        const symOutsideOk = trySymlink(join(s1216Outside, "report.html"), join(s1216Repo, "src/outside-gen.html"));
+        const symDistOk = trySymlink(join(s1216Repo, "dist/report.html"), join(s1216Repo, "src/dist-gen.html"));
+        const s1216Skipped = [];
+        const s1216Excluded = [];
+        const s1216Generated = [];
+        const s1216Pre = ["src/ok.css", "src/real-report.html"];
+        if (symOutsideOk) s1216Pre.push("src/outside-gen.html");
+        if (symDistOk) s1216Pre.push("src/dist-gen.html");
+        const s1216Files = collectUiFiles(s1216Repo, {
+          precollectedFiles: s1216Pre,
+          skipped: s1216Skipped,
+          excluded: s1216Excluded,
+          generated: s1216Generated,
+        });
+        assert.deepEqual(s1216Files.map((f) => f.rel), ["src/ok.css"], "S12-16: only valid real file scanned");
+        assert.deepEqual(s1216Generated, ["src/real-report.html"], "S12-16: symlinks outside root / into dist must NOT trigger isGenerated");
+        assert.deepEqual(
+          s1216Skipped,
+          [{ path: "src/real-report.html", reason: "dsaf-output" }],
+          "S12-16: only real-report.html hits dsaf-output in skipped; outside/dist symlinks do not trigger isGenerated"
+        );
+        if (symDistOk) {
+          assert.ok(s1216Excluded.includes("src/dist-gen.html"), "S12-16: dist symlink recorded as excluded before isGenerated");
+        }
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

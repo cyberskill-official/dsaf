@@ -4469,6 +4469,73 @@ export function runSelfTest({
           assert.equal(c1014SkipPlan.manualSkipped[0]?.file, "card.css", "C10-14: manualSkipped must also preserve real disk casing 'card.css'");
         }
       }
+
+      // C12-03: O(B) precomputed persistentOverrideSet & selector-indexed getSynthOverrideChecker gating in buildFocusReplacementEdits
+      {
+        const c1203Dir = join(scratch, "c12-03-perf");
+        mkdirSync(c1203Dir, { recursive: true });
+        const mkFocusBlocks = (n) =>
+          Array.from({ length: n }, (_, i) => `.c1203-b${i}:focus { color: red; outline: none; }`).join("\n") + "\n";
+
+        const f100 = join(c1203Dir, "b100.css");
+        writeFileSync(f100, mkFocusBlocks(100));
+        const t100_0 = performance.now();
+        const r100 = planFloorFixes(f100, { dsCss: false });
+        const t100 = performance.now() - t100_0;
+        assert.equal(r100.patchesPlanned, 100);
+
+        const f400 = join(c1203Dir, "b400.css");
+        writeFileSync(
+          f400,
+          mkFocusBlocks(400) +
+            ".c1203-safe:focus-visible { outline: none; box-shadow: 0 0 0 2px blue; }\n" +
+            ".c1203-unfix:focus-visible { @apply outline-none ring-0; }\n"
+        );
+        const t400_0 = performance.now();
+        const r400 = planFloorFixes(f400, { dsCss: false });
+        const t400 = performance.now() - t400_0;
+        assert.equal(r400.patchesPlanned, 400, "C12-03: all 400 fixable blocks must be planned alongside unrelated safe/unfixable blocks");
+        assert.equal(r400.manualSkipped.length, 1, "C12-03: only the unrelated unfixable @apply block is skipped");
+        assert.ok(t400 < 2500, `C12-03: 400-block focus remediation must finish in <2500ms, got ${t400.toFixed(1)}ms`);
+        assert.ok(
+          t400 < 10 * Math.max(t100, 15),
+          `C12-03 scaling: 400 blocks (${t400.toFixed(1)}ms) vs 100 blocks (${t100.toFixed(1)}ms) must not blow up cubically`
+        );
+
+        // Regression & clean controls: universal *, :is(...) wrapper, broader shared-atom base, and unfixedAtApplyBlocks still block via getSynthOverrideChecker
+        for (const [name, css] of [
+          ["univ-imp", ".btn:focus { color: red; outline: none; }\n*:focus-visible { @apply !outline-none !ring-0; }\n"],
+          ["is-wrapper", ".btn:focus { color: red; outline: none; }\n:is(.btn, .x):focus-visible { @apply outline-none ring-0; }\n"],
+          ["shared-atom", ".btn.primary:focus { color: red; outline: none; }\n.btn:focus-visible { @apply !outline-none !ring-0; }\n"],
+          ["unfixed-apply", ".btn:focus { color: red; outline: none; }\n.btn:focus-visible { @apply outline-none ring-0; }\n"],
+        ]) {
+          const fp = join(c1203Dir, `${name}.css`);
+          writeFileSync(fp, css);
+          const plan = planFloorFixes(fp, { dsCss: false });
+          assert.equal(plan.patchesPlanned, 0, `C12-03 (${name}): overriding unfixable rule must block fallback insertion`);
+          assert.ok(
+            plan.manualSkipped.some((s) => /overridden by later unfixable focus outline reset/.test(s.reason)),
+            `C12-03 (${name}): must report overridden by later unfixable focus outline reset, got ${JSON.stringify(plan.manualSkipped)}`
+          );
+        }
+
+        const c1203MultiHtml = join(c1203Dir, "multi-slice.html");
+        writeFileSync(
+          c1203MultiHtml,
+          "<style>\n.btn:focus { color: red; outline: none; }\n</style>\n<style>\n.btn:focus-visible { @apply outline-none ring-0; }\n</style>\n"
+        );
+        const c1203MultiPlan = planFloorFixes(c1203MultiHtml, { dsCss: false });
+        assert.equal(c1203MultiPlan.patchesPlanned, 0, "C12-03: multi-slice unfixable @apply override must still block earlier slice");
+        assert.ok(
+          c1203MultiPlan.manualSkipped.some((s) => /overridden by later unfixable focus outline reset/.test(s.reason)),
+          "C12-03: multi-slice must report overridden by later unfixable focus outline reset"
+        );
+
+        const c1203CleanCtrl = join(c1203Dir, "unrelated-ctrl.css");
+        writeFileSync(c1203CleanCtrl, ".btn:focus { color: red; outline: none; }\n.other:focus-visible { @apply !outline-none !ring-0; }\n");
+        const ctrlPlan = planFloorFixes(c1203CleanCtrl, { dsCss: false });
+        assert.equal(ctrlPlan.patchesPlanned, 1, "C12-03 clean control: unrelated unfixable .other must not block .btn");
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

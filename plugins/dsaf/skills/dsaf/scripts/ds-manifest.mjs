@@ -269,6 +269,49 @@ function isWithinRootDir(rootReal, candReal) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function canonParent(p) {
+  const abs = resolve(p);
+  const d = safeRealStrict(dirname(abs));
+  return d ? join(d, basename(abs)) : abs;
+}
+
+function relFromRootPreservingCase(rootPath, targetPath) {
+  let rel = relative(rootPath, targetPath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    if (process.platform === "darwin" || process.platform === "win32") {
+      const normRoot = resolve(rootPath);
+      const normTarget = resolve(targetPath);
+      const cmpRel = relative(normCmp(normRoot), normCmp(normTarget));
+      if (cmpRel && cmpRel !== "." && cmpRel !== ".." && !cmpRel.startsWith(`..${sep}`) && !isAbsolute(cmpRel)) {
+        const rootWithSep = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+        if (normCmp(normTarget).startsWith(normCmp(rootWithSep))) {
+          rel = normTarget.slice(rootWithSep.length);
+        } else {
+          rel = cmpRel;
+        }
+      }
+    }
+  }
+  return rel;
+}
+
+function resolvePrecollectedRel(absRoot, rootReal, rawAbs, real) {
+  const isValidRel = (r) => Boolean(r && r !== "." && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
+  let abs = resolve(rawAbs);
+  let relRaw = relFromRootPreservingCase(absRoot, abs);
+  if (!isValidRel(relRaw)) {
+    abs = canonParent(rawAbs);
+    relRaw = relFromRootPreservingCase(absRoot, abs);
+  }
+  if (!isValidRel(relRaw)) {
+    relRaw = relFromRootPreservingCase(rootReal, abs);
+  }
+  if (!isValidRel(relRaw)) {
+    relRaw = relFromRootPreservingCase(rootReal, real);
+  }
+  return isValidRel(relRaw) ? relRaw : null;
+}
+
 function isSafeRegularFileWithinRoot(absRoot, rootReal, relOrAbs) {
   try {
     const abs = isAbsolute(relOrAbs) ? resolve(relOrAbs) : resolve(absRoot, relOrAbs);
@@ -1252,15 +1295,13 @@ export function auditComponentParity(rootDir, opts = {}) {
   const allFiles = [];
   if (Array.isArray(opts.precollectedFiles)) {
     for (const item of opts.precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const real = (typeof item === "object" && item?.real) || safeRealStrict(abs);
+      const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      if (typeof item === "object" && item !== null && (item.isSymlink || item.isSym)) continue;
+      const real = (typeof item === "object" && item?.real) || safeRealStrict(rawAbs);
       if (!real || !isWithinRootDir(rootReal, real)) continue;
-      let relRaw = relative(absRoot, abs);
-      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
-        relRaw = relative(rootReal, real);
-      }
-      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
+      const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
+      if (!relRaw) continue;
       const rel = relRaw.replace(/\\/g, "/");
       const segs = rel.split("/");
       if (segs.length > 9) continue;
@@ -1270,7 +1311,10 @@ export function auditComponentParity(rootDir, opts = {}) {
       } catch {
         continue;
       }
-      const realRel = relative(rootReal, real).replace(/\\/g, "/");
+      const realRelRaw = relFromRootPreservingCase(rootReal, real);
+      if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
+      const realRel = realRelRaw.replace(/\\/g, "/");
+      if (normCmp(rel) !== normCmp(realRel)) continue;
       if (realRel.split("/").slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
       allFiles.push(rel);
     }
@@ -1593,16 +1637,14 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
   const routeRe = /(?:^|\/)llms(?:-full)?\.txt\/route\.[cm]?[jt]sx?$/i;
   if (Array.isArray(precollectedFiles)) {
     for (const item of precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const real = (typeof item === "object" && item?.real) || safeRealStrict(abs);
+      const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      const real = (typeof item === "object" && item?.real) || safeRealStrict(rawAbs);
       if (!real || !isWithinRootDir(rootReal, real)) continue;
-      let relRaw = relative(absRoot, abs);
-      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
-        relRaw = relative(rootReal, real);
-      }
-      const rel = relRaw.replace(/\\/g, "/");
-      const realRel = relative(rootReal, real).replace(/\\/g, "/");
+      const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
+      const rel = relRaw ? relRaw.replace(/\\/g, "/") : "";
+      const realRelRaw = relFromRootPreservingCase(rootReal, real);
+      const realRel = realRelRaw ? realRelRaw.replace(/\\/g, "/") : "";
       if (
         rel &&
         rel !== "." &&
