@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.13 (2026-12-16)
+
 ### Behaviour change
 
 - `action.yml` adds `scope-new` (`--scope-new`), preserves `scope: "new"` in `scripts/action-validate-paths.mjs` instead of rewriting it to `./new`, evaluates `findingBaselineDiff.passed` and unbaselined Floor counts in `Check Floor Gate` when `fail-on-new` is enabled so baselined Floor findings do not fail the step, and normalizes boolean inputs case-insensitively.
