@@ -31,6 +31,7 @@ export async function runSelfTest({
   chromiumLaunchOptions,
   clusterSignatures,
   collectAncestorDirs,
+  collectCraftAndBrandSnapshot,
   collectHtmlFiles,
   compositeIsolatedChain,
   computeEffectiveHitArea,
@@ -2961,6 +2962,42 @@ export async function runSelfTest({
           const nestedDrifts = nestedCard.brandDrift?.drifts || [];
           assert.ok(nestedDrifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail)), `a light primary on a card inside a named dark scope must drift: ${JSON.stringify(nestedDrifts)}`);
           assert.ok(nestedDrifts.some((d) => d.actual === "#ffffff" && /dark theme scope/.test(d.detail)), `light canvas text on a card inside a named dark scope must drift: ${JSON.stringify(nestedDrifts)}`);
+          // A named scope of the opposite mode does not make an inferred surface strict: an on-brand dark band inside a
+          // redundant light wrapper on a light page is still an inverse band and passes.
+          const lightWrapHtml = join(scratch, "brand-scope-light-wrap-band.html");
+          writeFileSync(
+            lightWrapHtml,
+            inversePage("").replace(
+              /<section><footer><p>[^<]*<\/p><\/footer><\/section>/,
+              '<section class="light"><footer style="background:#0b1120;color:#e2e8f0"><p style="color:#e2e8f0">A dark-palette band inside a redundant light wrapper.</p></footer></section>'
+            )
+          );
+          assert.ok(readFileSync(lightWrapHtml, "utf8").includes('class="light"'), "light-wrap fixture must carry the named light scope");
+          const lightWrap = JSON.parse(spawnSync(process.execPath, [rtSelfPath, lightWrapHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(lightWrap.brandDrift?.passed, true, `a dark band inside a redundant light wrapper must pass: ${JSON.stringify(lightWrap.brandDrift?.drifts)}`);
+          // The mirror: a light card inside a dark-named wrapper on a dark page. The CLI pins the page theme to light before
+          // the brand snapshot, so this drives the snapshot directly on a dark page.
+          const { mod: scopePw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+          if (scopePw?.chromium && typeof collectCraftAndBrandSnapshot === "function") {
+            const scopeBrowser = await launchChromium(scopePw.chromium, null, process.env.DSAF_NO_SANDBOX === "1");
+            try {
+              const scopeTab = await scopeBrowser.newPage({ viewport: { width: 1440, height: 900 } });
+              const darkPage = (wrapAttr) =>
+                `<!doctype html><html lang="en" data-theme="dark"><head><title>Dark page</title><style>body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font:16px/1.5 system-ui,sans-serif}h1{color:#e2e8f0}.btn{min-height:44px;padding:10px 16px;border:0;border-radius:8px;font:inherit;background:#60a5fa;color:#0b1120}article{background:#ffffff;color:#0f172a;padding:24px}article p{color:#1d4ed8}</style></head><body><div${wrapAttr}><main><h1>Dark page</h1><p>Body copy in the dark ink, long enough to be the running text of the page and carry the ink role easily.</p><button type="button" class="btn" data-primary-cta="true">Save</button><section><article><p>A light card on a dark page, drawn in the light palette.</p></article></section></main></div></body></html>`;
+              const darkDrifts = async (wrapAttr) => {
+                await scopeTab.setContent(darkPage(wrapAttr), { waitUntil: "load" });
+                const snap = await collectCraftAndBrandSnapshot(scopeTab, { file: "brand-scope-dark-wrap.html", url: scopeTab.url(), coveredText: [], clippedContainers: [], pageErrors: [] });
+                assert.equal(snap.brandSnapshot?.mode, "dark", "mirror fixture must be read as a dark page");
+                return evaluateBrandAgainstDesignMd(snap.brandSnapshot, scopeBrandPath).drifts || [];
+              };
+              const bareDrifts = await darkDrifts("");
+              assert.deepEqual(bareDrifts, [], `an inferred light card on a dark page must pass: ${JSON.stringify(bareDrifts)}`);
+              const wrappedDrifts = await darkDrifts(' data-theme="dark"');
+              assert.deepEqual(wrappedDrifts, [], `a light card inside a dark-named wrapper on a dark page must pass: ${JSON.stringify(wrappedDrifts)}`);
+            } finally {
+              await scopeBrowser.close().catch(() => {});
+            }
+          }
         }
       }
     }

@@ -13512,13 +13512,13 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
               if (themeMode === "light" && bgL < 0.18 && fgL > bgL + 0.3) mode = "dark";
               else if (themeMode === "dark" && bgL > 0.5 && fgL < bgL - 0.3) mode = "light";
               inferred = mode !== themeMode;
-              // A surface inside a named or color-scheme scope takes that scope's mode and stays strict.
+              // A surface inside a named or color-scheme scope of the same mode is held strictly to that mode. Under a named
+              // scope of the opposite mode it is an inverse band of that scope and stays inferred.
               if (inferred) {
                 for (let up = cur.parentElement; up && up.nodeType === 1 && up !== rootEl && up !== bodyEl; up = up.parentElement) {
                   const upNamed = namedModeOf(up);
                   if (upNamed) {
-                    mode = upNamed;
-                    inferred = false;
+                    if (upNamed === mode) inferred = false;
                     break;
                   }
                 }
@@ -13820,6 +13820,7 @@ async function runSelfTest() {
     writeValidatedBinaryFile,
     clusterSignatures,
     collectAncestorDirs,
+    collectCraftAndBrandSnapshot,
     collectHtmlFiles,
     compositeIsolatedChain,
     computeEffectiveHitArea,
