@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitepress'
 
 const SITE = 'https://dsaf.cyberskill.world/'
@@ -6,8 +7,14 @@ const REPO = 'https://github.com/cyberskill-official/dsaf'
 const NPM = 'https://www.npmjs.com/package/@cyberskill/dsaf'
 const BUY_ME_A_COFFEE = 'https://buymeacoffee.com/cyberskill'
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
+const FULL_NAME = 'DSAF: Design System Audit Framework'
 const description =
-  'DSAF — Design System Audit Framework: audits design tokens, component adoption, accessibility, keyboard focus, dark-mode contrast, layout resilience, and visual craft. Run in the terminal, over Model Context Protocol, or in Continuous Integration.'
+  'DSAF, the Design System Audit Framework, audits design tokens, component adoption, accessibility, keyboard focus, dark-mode contrast, layout resilience and visual craft. Run it in the terminal, over Model Context Protocol, or in Continuous Integration.'
+// Default-theme components replaced by accessible versions in theme/components (see the comment at the top of each file).
+const themeOverride = (name, file) => ({
+  find: new RegExp(`^.*\\/${name}\\.vue$`),
+  replacement: fileURLToPath(new URL(`./theme/components/${file}`, import.meta.url)),
+})
 
 // Static HTML files under public/ (demos, schemas, assets) are not VitePress routes;
 // links to them set target "_self" so the client router hands navigation directly to the browser.
@@ -19,7 +26,7 @@ const demos = [
 export default defineConfig({
   lang: 'en',
   title: 'DSAF',
-  titleTemplate: ':title | DSAF — Design System Audit Framework',
+  titleTemplate: `:title | ${FULL_NAME}`,
   description,
   base: '/',
   // Exclude non-page files in docs/ so stray READMEs are never published as routes.
@@ -28,6 +35,14 @@ export default defineConfig({
   lastUpdated: false,
   // High-contrast themes preserve >= 4.5:1 comment and punctuation contrast on code blocks.
   markdown: { theme: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' } },
+  vite: {
+    resolve: {
+      alias: [
+        themeOverride('VPSwitchAppearance', 'DsafAppearanceSwitch.vue'),
+        themeOverride('VPHome', 'DsafHome.vue'),
+      ],
+    },
+  },
   sitemap: {
     hostname: SITE,
     transformItems: (items) => [
@@ -52,7 +67,7 @@ export default defineConfig({
     const canonical = rel ? `${SITE}${rel}` : SITE
     const pageTitle =
       !rel || !pageData.title || pageData.title === 'DSAF'
-        ? 'DSAF — Design System Audit Framework'
+        ? FULL_NAME
         : `${pageData.title} | DSAF`
     const pageDesc = String(pageData.description || description)
     return [
@@ -152,7 +167,7 @@ export default defineConfig({
     editLink: { pattern: `${REPO}/edit/main/docs/:path`, text: 'Edit this page on GitHub' },
     outline: { level: [2, 3] },
     footer: {
-      message: `DSAF — Design System Audit Framework v${version} · MIT License`,
+      message: `${FULL_NAME} v${version} · MIT License`,
       copyright: `Like DSAF? Support it on <a href="${BUY_ME_A_COFFEE}">Buy Me a Coffee</a>.`,
     },
   },

@@ -2907,6 +2907,32 @@ export async function runSelfTest({
           assert.ok(ruleIds.has("dsaf/runtime-disabled-cursor"), "Must emit dsaf/runtime-disabled-cursor");
           assert.ok(ruleIds.has("dsaf/runtime-label-in-name"), "Must emit dsaf/runtime-label-in-name");
           assert.ok(ruleIds.has("dsaf/brand-drift-fail"), "Must emit dsaf/brand-drift-fail");
+
+          // Brand scopes and body ink: a dark-scoped card is checked against dark.*, and the body ink is the color carrying
+          // the most paragraph text, not the first (muted) paragraph.
+          const scopeBrandPath = join(scratch, "scope-design.md");
+          writeFileSync(
+            scopeBrandPath,
+            ["---", "version: 1", "name: ScopeBrand", "colors:", "  canvas: '#ffffff'", "  ink: '#0f172a'", "  muted: '#475569'", "  primary: '#1d4ed8'", "  dark:", "    canvas: '#0b1120'", "    ink: '#e2e8f0'", "    primary: '#60a5fa'", "---", "# ScopeBrand"].join("\n")
+          );
+          const scopePage = (bodyInk, darkBg, sub = "Short muted subtitle.") =>
+            `<!doctype html><html lang="en"><head><title>Scopes</title><style>body{margin:0;padding:24px;background:#ffffff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}h1,h2{color:#0f172a}.sub{color:#475569}.body{color:${bodyInk}}.btn{min-height:44px;padding:10px 16px;border:0;border-radius:8px;font:inherit}.cta{background:#1d4ed8;color:#ffffff}.ink{background:${darkBg};color:#e2e8f0;padding:16px}.ink h2,.ink p{color:#e2e8f0}.ink .btn{background:#60a5fa;color:#0b1120}.cs{color-scheme:dark}</style></head><body><main><h1>Scopes</h1><p class="sub">${sub}</p><p class="body">Body copy carries most of the paragraph text on this page, so its color is the one the brand check reads as ink.</p><p class="body">A second body paragraph adds weight to the same color and keeps the subtitle in the minority.</p><button type="button" class="btn cta" data-primary-cta="true">Save</button><section class="ink" data-theme="dark"><h2>Dark card</h2><p>Dark scope text, long enough to outweigh the subtitle if it were counted as body copy, which it must not be.</p><button type="button" class="btn">Open</button></section><section class="ink cs"><h2>Scheme card</h2><p>A scope marked only by color-scheme.</p></section><section class="ink"><h2>Ink panel</h2><p>An unnamed dark surface with light text is a dark scope too.</p></section></main></body></html>\n`;
+          const scopeCleanHtml = join(scratch, "brand-scope-clean.html");
+          writeFileSync(scopeCleanHtml, scopePage("#0f172a", "#0b1120"));
+          const scopeClean = JSON.parse(spawnSync(process.execPath, [rtSelfPath, scopeCleanHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(scopeClean.brandDrift?.passed, true, `dark-scoped card and dominant body ink must match the brand: ${JSON.stringify(scopeClean.brandDrift?.drifts)}`);
+          // Muted captions outweigh the body copy here, but the default text color still carries a real share: it stays the ink.
+          const scopeCaptionHtml = join(scratch, "brand-scope-captions.html");
+          writeFileSync(scopeCaptionHtml, scopePage("#0f172a", "#0b1120", "Muted caption text. ".repeat(18)));
+          const scopeCaption = JSON.parse(spawnSync(process.execPath, [rtSelfPath, scopeCaptionHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(scopeCaption.brandDrift?.passed, true, `default ink with a real share of the text must stay the ink: ${JSON.stringify(scopeCaption.brandDrift?.drifts)}`);
+          const scopeBadHtml = join(scratch, "brand-scope-bad.html");
+          writeFileSync(scopeBadHtml, scopePage("#475569", "#1d4ed8"));
+          const scopeBad = JSON.parse(spawnSync(process.execPath, [rtSelfPath, scopeBadHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(scopeBad.brandDrift?.passed, false, "muted body copy and a light color inside a dark scope must drift");
+          const scopeBadDrifts = scopeBad.brandDrift.drifts;
+          assert.ok(scopeBadDrifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail)), `light primary in a dark scope must drift: ${JSON.stringify(scopeBadDrifts)}`);
+          assert.ok(scopeBadDrifts.some((d) => d.actual === "#475569" && /inkColor/.test(d.detail)), `muted dominant body copy must drift as ink: ${JSON.stringify(scopeBadDrifts)}`);
         }
       }
     }

@@ -1,47 +1,158 @@
-/* DSAF brand colors (ink and gold) on the VitePress default theme. Contrast on the page background:
-   light #6E4F00 on #FFFFFF 7.6:1, white on #14243D 15.6:1; dark #F4BA17 on #1B1B1F 9.7:1, #0A1019 on #F4BA17 10.8:1. */
-:root {
-  --dsaf-ink: #14243D;
-  --dsaf-ink-hover: #22375A;
-  --dsaf-gold: #F4BA17;
-  --dsaf-gold-hover: #F7CB52;
-  --dsaf-gold-text: #6E4F00;
-  --dsaf-gold-text-hover: #523B00;
-  --dsaf-night: #0A1019;
+/* DSAF documentation theme: the VitePress default theme dressed in the CyberSkill Design System "Ink & Gold"
+   (@cyberskill/design 2026.12.1, design repo commit 660c120c). tokens.css holds the design system values; this file maps the
+   VitePress theme variables onto them and adds the site's own components. Both themes resolve through the same mapping
+   because tokens.css swaps the values under `.dark`.
+   Gold is reserved for selection and key moments (design intent): the current page, the active tab, search matches and the
+   hero mark. Links and primary actions are ink. */
 
-  --vp-c-brand-1: var(--dsaf-gold-text);
-  --vp-c-brand-2: var(--dsaf-gold-text-hover);
-  --vp-c-brand-3: var(--dsaf-ink);
-  --vp-c-brand-soft: rgb(244 186 23 / 0.16);
-  --vp-home-hero-name-color: var(--dsaf-ink);
-  --vp-button-brand-bg: var(--dsaf-ink);
-  --vp-button-brand-hover-bg: var(--dsaf-ink-hover);
-  --vp-button-brand-active-bg: var(--dsaf-ink-hover);
-  --vp-local-search-highlight-bg: var(--dsaf-ink);
-  --vp-local-search-highlight-text: #ffffff;
+:root {
+  /* Typography: Be Vietnam Pro body, Manrope headings, JetBrains Mono code (fonts.css). */
+  --vp-font-family-base: var(--font-sans);
+  --vp-font-family-mono: var(--font-mono);
+
+  /* Surfaces: page on background, sidebar and code on raised, cards and popovers on panel. */
+  --vp-c-bg: var(--background);
+  --vp-c-bg-alt: var(--raised);
+  --vp-c-bg-elv: var(--panel);
+  --vp-c-bg-soft: var(--panel);
+  --vp-c-text-1: var(--foreground);
+  --vp-c-text-2: var(--muted);
+  --vp-c-text-3: var(--muted);
+  --vp-c-divider: var(--border);
+  --vp-c-gutter: var(--border);
+  --vp-c-border: var(--input);
+
+  /* Brand: ink links and actions (design system link and button). */
+  --vp-c-brand-1: var(--primary);
+  --vp-c-brand-2: var(--primary);
+  --vp-c-brand-3: var(--primary);
+  --vp-c-brand-soft: var(--raised);
+  --vp-c-default-soft: var(--raised);
+
+  /* Callouts take the design system status tones. */
+  --vp-c-tip-1: var(--info-text);
+  --vp-c-tip-2: var(--info-text);
+  --vp-c-tip-soft: var(--info-soft);
+  --vp-c-warning-1: var(--warning-text);
+  --vp-c-warning-2: var(--warning-text);
+  --vp-c-warning-soft: var(--warning-soft);
+  --vp-c-danger-1: var(--destructive-text);
+  --vp-c-danger-2: var(--destructive-text);
+  --vp-c-danger-soft: var(--destructive-soft);
+  --vp-c-important-1: var(--violet-text);
+  --vp-c-important-2: var(--violet-text);
+  --vp-c-important-soft: var(--violet-soft);
+
+  /* Buttons: primary is the ink fill (design system button). Secondary is a panel button with a 3:1 field edge that turns ink on
+     hover: DESIGN.md's palette has no soft ink fill, and the edge keeps the button visible on any surface. */
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: var(--primary-foreground);
+  --vp-button-brand-bg: var(--primary);
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: var(--primary-foreground);
+  --vp-button-brand-hover-bg: color-mix(in srgb, var(--primary) 88%, var(--foreground));
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: var(--primary-foreground);
+  --vp-button-brand-active-bg: color-mix(in srgb, var(--primary) 88%, var(--foreground));
+  --vp-button-alt-border: var(--input);
+  --vp-button-alt-text: var(--primary);
+  --vp-button-alt-bg: var(--panel);
+  --vp-button-alt-hover-border: var(--primary);
+  --vp-button-alt-hover-text: var(--primary);
+  --vp-button-alt-hover-bg: var(--panel);
+  --vp-button-alt-active-border: var(--primary);
+  --vp-button-alt-active-text: var(--primary);
+  --vp-button-alt-active-bg: var(--panel);
+
+  /* Code: blocks sit on panel with a hairline edge, because the GitHub high-contrast Shiki themes reach 4.5:1 for comments only
+     on their own white (light) or near-black (dark) ground; on raised the light comment color falls to 4.4:1. Inline code keeps
+     the design system's raised chip. The language label stays at 4.5:1. */
+  --vp-code-block-bg: var(--panel);
+  --vp-code-bg: var(--raised);
+  --vp-code-color: var(--foreground);
+  --vp-code-lang-color: var(--muted);
+  --vp-code-tab-active-bar-color: var(--accent-text);
+
+  /* Controls: field edges at 3:1 (WCAG 1.4.11). */
+  --vp-input-border-color: var(--input);
+  --vp-input-switch-bg-color: var(--raised);
+
+  /* Gold for selection: search matches and the hero name in dark mode. */
+  --vp-local-search-highlight-bg: var(--accent);
+  --vp-local-search-highlight-text: var(--accent-foreground);
+  --vp-home-hero-name-color: var(--primary);
+
+  /* Link underline at 45% of the link color (design system link). */
+  --dsaf-link-underline: color-mix(in srgb, currentColor 45%, transparent);
 }
 
 .dark {
-  --vp-c-brand-1: var(--dsaf-gold);
-  --vp-c-brand-2: var(--dsaf-gold-hover);
-  --vp-c-brand-3: var(--dsaf-gold);
-  --vp-home-hero-name-color: var(--dsaf-gold);
-  --vp-button-brand-bg: var(--dsaf-gold);
-  --vp-button-brand-text: var(--dsaf-night);
-  --vp-button-brand-hover-bg: var(--dsaf-gold-hover);
-  --vp-button-brand-hover-text: var(--dsaf-night);
-  --vp-button-brand-active-bg: var(--dsaf-gold-hover);
-  --vp-button-brand-active-text: var(--dsaf-night);
-  --vp-local-search-highlight-bg: var(--dsaf-gold);
-  --vp-local-search-highlight-text: var(--dsaf-night);
+  --vp-home-hero-name-color: var(--accent);
 }
 
-/* Default-theme accessibility adjustments verified by running DSAF on the built site. */
-:root {
-  /* Code block language label: --vp-c-text-3 falls below 4.5:1 against the code background. */
-  --vp-code-lang-color: var(--vp-c-text-2);
-  /* Theme toggle boundary: default 1.6:1 falls below WCAG 1.4.11 3:1 requirement. */
-  --vp-input-border-color: var(--vp-c-text-2);
+/* Headings use the display face with the design system tracking. */
+.vp-doc :is(h1, h2, h3, h4),
+.VPHero .heading,
+.VPNavBarTitle .title,
+.VPSidebarItem.level-0 > .item > .text {
+  font-family: var(--font-display);
+}
+
+.vp-doc h1 {
+  letter-spacing: var(--text-h1-tracking);
+}
+
+.vp-doc h2 {
+  letter-spacing: var(--text-h2-tracking);
+}
+
+.vp-doc h3 {
+  letter-spacing: var(--text-h3-tracking);
+}
+
+.vp-doc h4 {
+  letter-spacing: var(--text-h4-tracking);
+}
+
+/* Links: ink with a soft underline that firms up on hover (design system link). */
+.vp-doc a[href] {
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--dsaf-link-underline);
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--motion-state);
+}
+
+.vp-doc a[href]:hover {
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 2px;
+}
+
+.vp-doc a.header-anchor[href] {
+  text-decoration: none;
+}
+
+/* Selection marks in gold: current sidebar page, current navbar section and the reading-position marker. */
+.VPSidebarItem.is-active > .item .text {
+  font-weight: 600;
+}
+
+.VPSidebarItem.is-active > .item > .indicator,
+.VPDocAsideOutline .outline-marker {
+  background-color: var(--accent-text);
+}
+
+a.VPNavBarMenuLink.active[href],
+.VPNavBarMenuGroup.active > .VPFlyout > .button {
+  box-shadow: inset 0 -2px 0 var(--accent-text);
+}
+
+/* Buttons: design system radius and weight. */
+a.VPButton.medium[href],
+button.VPButton.medium.VPButton {
+  min-height: var(--control-touch);
+  line-height: 42px;
+  border-radius: var(--radius-md);
+  font-weight: 600;
 }
 
 /* Preserves a visible boundary on navigation menu buttons and sidebar disclosure items under forced-colors. */
@@ -50,11 +161,16 @@
   border: 1px solid transparent;
 }
 
+/* Visually hidden text (skip link, landmark names) is clipped by clip-path alone, so it never reports as truncated text. */
+.visually-hidden {
+  overflow: visible;
+}
+
 /* Start the desktop sidebar below the fixed navbar so it never overlaps navbar focus targets (WCAG 2.4.11). */
 @media (min-width: 960px) {
   .Layout > aside.VPSidebar {
     top: var(--vp-nav-height);
-    padding-top: 16px;
+    padding-top: var(--space-4);
   }
 
   .Layout > aside.VPSidebar .curtain {
@@ -72,23 +188,23 @@
 .VPLocalNavOutlineDropdown .VPDocOutlineItem .outline-link {
   display: flex;
   align-items: center;
-  min-height: 44px;
-  padding: 6px 0;
-  margin-right: 4px;
+  min-height: var(--control-touch);
+  padding: var(--space-2) 0;
+  margin-right: var(--space-1);
   line-height: 20px;
   white-space: normal;
   overflow-wrap: anywhere;
   overflow: visible;
 }
 
-/* Keep default-theme interactive controls at >= 44x44px hit boxes across mobile and desktop
-   (tag + attribute/class qualifiers beat VitePress's [data-v-*] scoped styles while staying depth <= 3). */
+/* Theme switch: 44x44px hit box around the 44x24px track (tag + attribute/class qualifiers beat VitePress's [data-v-*]
+   scoped styles while staying depth <= 3). */
 button.VPSwitch[role="switch"] {
   width: 48px;
   height: 44px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background-color: transparent;
   display: inline-flex;
   align-items: center;
@@ -106,10 +222,10 @@ button.VPSwitch[role="switch"]::before {
   left: 1px;
   width: 44px;
   height: 24px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--vp-input-border-color);
   background-color: var(--vp-input-switch-bg-color);
-  transition: border-color 0.25s;
+  transition: border-color var(--motion-state);
 }
 
 button.VPSwitch[role="switch"]:hover::before {
@@ -138,10 +254,11 @@ button.VPSwitch[role="switch"][aria-checked="true"] > .check {
   transform: translateX(20px);
 }
 
+/* Keep default-theme interactive controls at >= 44x44px hit boxes across mobile and desktop. */
 .VPLocalNav .VPLocalNavOutlineDropdown > button,
 .VPLocalNav .container > button.menu {
-  min-width: 44px;
-  min-height: 44px;
+  min-width: var(--control-touch);
+  min-height: var(--control-touch);
   border: 1px solid transparent;
   display: inline-flex;
   align-items: center;
@@ -156,20 +273,20 @@ button.VPNavBarHamburger,
 }
 
 .VPNavScreenMenuGroup > button.button {
-  min-height: 44px;
-  padding: 8px 4px;
+  min-height: var(--control-touch);
+  padding: var(--space-2) var(--space-1);
 }
 
 a.VPNavScreenMenuGroupLink[href] {
   display: flex;
   align-items: center;
-  min-height: 44px;
+  min-height: var(--control-touch);
 }
 
 @media (min-width: 768px) {
   .VPLocalNav .container > button.menu {
-    min-height: 44px;
-    padding: 10px 32px;
+    min-height: var(--control-touch);
+    padding: 10px var(--space-8);
   }
 }
 
@@ -177,22 +294,16 @@ a.VPNavScreenMenuGroupLink[href] {
 .VPLocalSearchBox .search-actions button[title],
 a.VPSocialLink[href],
 .vp-doc [class*="language-"] > button.copy {
-  min-width: 44px;
-  min-height: 44px;
+  min-width: var(--control-touch);
+  min-height: var(--control-touch);
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
-a.VPButton.medium[href],
-button.VPButton.medium.VPButton {
-  min-height: 44px;
-  line-height: 42px;
-}
-
 .VPDocFooter a.edit-link-button[href],
 .VPDocFooter button.edit-link-button {
-  min-height: 44px;
+  min-height: var(--control-touch);
   display: inline-flex;
   align-items: center;
 }
@@ -200,36 +311,36 @@ button.VPButton.medium.VPButton {
 .dsaf-link-row > a {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
+  min-height: var(--control-touch);
 }
 
 .VPNavBarTitle a.title[href] {
-  min-width: 44px;
+  min-width: var(--control-touch);
 }
 
 @media (min-width: 768px) {
   button.DocSearch.DocSearch-Button {
-    min-height: 44px;
+    min-height: var(--control-touch);
     height: 44px;
   }
 }
 
 .VPLocalSearchBox input.search-input {
-  min-height: 44px;
+  min-height: var(--control-touch);
 }
 
 .VPSidebarItem .item[role="button"],
 .VPSidebarItem a.link[href] {
-  min-height: 44px;
+  min-height: var(--control-touch);
   align-items: center;
 }
 
-/* Consistent high-contrast focus ring across links, buttons, and code-group tabs in both themes. */
+/* One 2px focus ring in the design system ring color, in both themes. */
 button.DocSearch-Button:focus-visible,
 button:focus-visible,
 input:focus-visible,
 :focus-visible {
-  outline: 2px solid var(--vp-c-brand-1);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 
@@ -237,56 +348,158 @@ input:focus-visible,
 .VPNavScreenMenuGroup > button.button:focus-visible,
 a.VPNavScreenMenuGroupLink[href]:focus-visible,
 .vp-code-group input:focus-visible + label {
-  outline: 2px solid var(--vp-c-brand-1);
+  outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
 
-/* Home page: three-column workflow grid on wide screens. */
-.dsaf-steps {
-  display: grid;
-  gap: 16px;
-}
-
-@media (min-width: 960px) {
-  .dsaf-steps {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-.dsaf-steps > div {
-  padding: 16px 24px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
-  background-color: var(--vp-c-bg-soft);
-}
-
-/* Home and documentation pages: keep prose measures readable (<= 65ch). */
+/* Keep prose measures readable on the home and documentation pages: 60ch of Be Vietnam Pro holds about 75 characters a line. */
 .VPHome .vp-doc p,
 .VPHome .vp-doc li,
 .VPDoc .vp-doc p,
 .VPDoc .vp-doc li:not(:has(div[class*="language-"], .vp-code-group, pre, table)),
 .vp-doc li > p {
-  max-width: 65ch;
+  max-width: 60ch;
 }
 
-/* Home page: balanced hero headline wrapping and clean demo action spacing. */
-.VPHero .text {
+/* Keep standalone <a id="..."> rule anchors and heading targets clear of the fixed top navbar on hash navigation. */
+.VPDoc .vp-doc a[id],
+.VPDoc .vp-doc :is(h1, h2, h3, h4, h5, h6)[id] {
+  scroll-margin-top: calc(var(--vp-nav-height, 64px) + 24px);
+}
+
+/* Code blocks: hairline edge on the page background (design system code block). */
+.vp-doc div[class*="language-"] {
+  border: 1px solid var(--border);
+}
+
+/* Home code samples wrap instead of scrolling sideways, so every command stays readable on a phone and at 200% zoom
+   (copying still takes the unwrapped text); the code-group tabs wrap onto a second row for the same reason. */
+.VPHome [class*="language-"] pre,
+.VPHome [class*="language-"] code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.VPHome [class*="language-"] code {
+  width: auto;
+}
+
+.VPHome .vp-code-group .tabs {
+  flex-wrap: wrap;
+}
+
+/* Home hero: display type from the design system scale and a short gold rule under the name. */
+/* Line height 1.15 instead of the design system's 1.07 (display) and 1.1 (h1): stacked Vietnamese diacritics (Ẫ, Ỗ) need it
+   to clear the line above, which the design system itself requires. */
+.VPHero h1.heading {
+  font-size: var(--text-h1-size);
+  line-height: 1.15;
+  font-weight: var(--text-h1-weight);
+  letter-spacing: var(--text-h1-tracking);
   text-wrap: balance;
 }
 
+.VPHero h1.heading > span {
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: inherit;
+}
+
+.VPHero h1.heading::after {
+  content: "";
+  display: block;
+  width: var(--space-12);
+  height: var(--space-1);
+  margin-top: var(--space-5);
+  border-radius: var(--radius-sm);
+  background-color: var(--accent);
+}
+
+.VPHero p.tagline {
+  max-width: 60ch;
+  font-size: var(--text-body-lg-size);
+  line-height: var(--text-body-lg-line);
+  font-weight: 400;
+  color: var(--foreground);
+}
+
+@media (min-width: 768px) {
+  .VPHero h1.heading {
+    font-size: var(--text-display-size);
+    font-weight: var(--text-display-weight);
+    letter-spacing: var(--text-display-tracking);
+  }
+}
+
+/* Home: feature cards and workflow steps (design system card: panel, hairline border, small shadow). */
+.dsaf-features,
+.dsaf-steps {
+  display: grid;
+  gap: var(--space-4);
+  margin-top: var(--space-6);
+}
+
+@media (min-width: 640px) {
+  .dsaf-features {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 960px) {
+  .dsaf-features,
+  .dsaf-steps {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.dsaf-feature,
+.dsaf-steps > div {
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background-color: var(--panel);
+  box-shadow: var(--shadow-sm);
+}
+
+.vp-doc .dsaf-feature h3,
+.vp-doc .dsaf-steps h3 {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  font-size: var(--text-h4-size);
+  line-height: var(--text-h4-line);
+  font-weight: var(--text-h4-weight);
+  letter-spacing: var(--text-h4-tracking);
+}
+
+.vp-doc .dsaf-feature p,
+.vp-doc .dsaf-steps p {
+  margin: 0;
+}
+
+.vp-doc .dsaf-overline {
+  margin: 0 0 var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-overline-size);
+  line-height: var(--text-overline-line);
+  font-weight: var(--text-overline-weight);
+  letter-spacing: var(--text-overline-tracking);
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* Home: demo links and the theme-matched Preview Shell screenshot. */
 .dsaf-demo-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: var(--space-4);
 }
 
 .dsaf-demo-links a {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
+  min-height: var(--control-touch);
 }
 
-/* Home page: theme-matched preview shell showcase image. */
 .VPHome .vp-doc .dsaf-showcase {
   max-width: none;
 }
@@ -294,17 +507,12 @@ a.VPNavScreenMenuGroupLink[href]:focus-visible,
 .dsaf-showcase img {
   width: 100%;
   height: auto;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
 }
 
 .dark .dsaf-showcase .light-only,
 html:not(.dark) .dsaf-showcase .dark-only {
   display: none;
-}
-
-/* Keep standalone <a id="..."> rule anchors and heading targets clear of the fixed top navbar on hash navigation. */
-.VPDoc .vp-doc a[id],
-.VPDoc .vp-doc :is(h1, h2, h3, h4, h5, h6)[id] {
-  scroll-margin-top: calc(var(--vp-nav-height, 64px) + 24px);
 }

@@ -13456,20 +13456,130 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     const radiusSet = new Set();
     const spacingSet = new Set();
 
-    const pushColor = (c) => {
-      if (c && c.a >= 0.15) paletteSet.add(toHex(c));
+    // A theme scope inside the page (ThemeScope, a dark card, `.dark` subtree): the nearest ancestor below <html>/<body>
+    // that names a theme, or whose computed color-scheme is a single scheme other than the page's. Colors drawn inside
+    // it are compared against that theme's palette, not the page theme's.
+    const scopeModeCache = new Map();
+    const surfaceSkipSel = "button, a, input, select, textarea, option, label, [role='button'], [role='link'], [role='tab']";
+    const relLum = (c) => {
+      const ch = (v) => {
+        const x = v / 255;
+        return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
     };
+    const scopeModeOf = (el) => {
+      let cur = el;
+      const seen = [];
+      let mode = themeMode;
+      while (cur && cur.nodeType === 1 && cur !== rootEl && cur !== bodyEl) {
+        if (scopeModeCache.has(cur)) {
+          mode = scopeModeCache.get(cur);
+          break;
+        }
+        seen.push(cur);
+        const named = cur.getAttribute("data-theme") || cur.getAttribute("data-uxs-theme") || cur.getAttribute("data-mode") || "";
+        if (named === "dark" || named === "light") {
+          mode = named;
+          break;
+        }
+        if (cur.classList.contains("dark")) {
+          mode = "dark";
+          break;
+        }
+        if (cur.classList.contains("light")) {
+          mode = "light";
+          break;
+        }
+        const scheme = String(getComputedStyle(cur).colorScheme || "").trim().toLowerCase();
+        const parentScheme = cur.parentElement ? String(getComputedStyle(cur.parentElement).colorScheme || "").trim().toLowerCase() : "";
+        if ((scheme === "dark" || scheme === "light") && scheme !== parentScheme) {
+          mode = scheme;
+          break;
+        }
+        // An unnamed local scope: the nearest opaque surface (not a control or a small chip) decides. A dark surface with
+        // light text on a light page is a dark scope, and the reverse on a dark page; a surface in the page theme ends the walk.
+        if (!cur.matches(surfaceSkipSel)) {
+          const ccs = getComputedStyle(cur);
+          const sbg = parseColor(ccs.backgroundColor);
+          if (sbg.a >= 0.9) {
+            const rect = cur.getBoundingClientRect();
+            if (rect.width >= 120 && rect.height >= 40) {
+              const bgL = relLum(sbg);
+              const fgL = relLum(parseColor(ccs.color));
+              if (themeMode === "light" && bgL < 0.18 && fgL > bgL + 0.3) mode = "dark";
+              else if (themeMode === "dark" && bgL > 0.5 && fgL < bgL - 0.3) mode = "light";
+              break;
+            }
+          }
+        }
+        cur = cur.parentElement;
+      }
+      for (const n of seen) scopeModeCache.set(n, mode);
+      return mode;
+    };
+    const scopedColorMap = new Map();
+    const pushColorFor = (el, c) => {
+      if (!c || c.a < 0.15) return;
+      const mode = el ? scopeModeOf(el) : themeMode;
+      if (mode === themeMode) paletteSet.add(toHex(c));
+      else scopedColorMap.set(`${mode}:${toHex(c)}`, { color: toHex(c), mode });
+    };
+    const pushColor = (c) => pushColorFor(null, c);
     const bodyBg = bodyEl ? resolveBg(bodyEl) : canvasBase;
     if (bodyBg) pushColor(bodyBg);
     const canvasColor = bodyBg ? toHex(bodyBg) : "#ffffff";
-    const inkSrc = firstP || h1 || bodyEl || rootEl;
-    const inkC = inkSrc ? parseColor(getComputedStyle(inkSrc).color) : null;
-    const inkColor = inkC && inkC.a > 0 ? toHex(inkC) : null;
+    // Body ink: the color carrying the most running text in the page theme (text nodes outside headings, controls and
+    // code), so a muted subtitle that happens to come first, or a dark-scoped card, is not read as the body color.
+    const inkWeights = new Map();
+    const inkSkipSel = "h1, h2, h3, h4, h5, h6, button, a, label, input, select, textarea, option, [role='button'], [role='link'], [role='tab'], code, pre, kbd, samp, script, style, noscript, template, svg";
+    const inkVisibleCache = new Map();
+    if (bodyEl) {
+      const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
+      let seenText = 0;
+      for (let node = walker.nextNode(); node && seenText < 4000; node = walker.nextNode()) {
+        const len = (node.nodeValue || "").replace(/\s+/g, " ").trim().length;
+        if (!len) continue;
+        const host = node.parentElement;
+        if (!host || host.closest(inkSkipSel)) continue;
+        seenText++;
+        if (!inkVisibleCache.has(host)) inkVisibleCache.set(host, isVisible(host) && scopeModeOf(host) === themeMode);
+        if (!inkVisibleCache.get(host)) continue;
+        const pc = parseColor(getComputedStyle(host).color);
+        if (!(pc.a > 0)) continue;
+        const hex = toHex(pc);
+        inkWeights.set(hex, (inkWeights.get(hex) || 0) + len);
+      }
+    }
+    // The page's default text color (inherited from <main>, else <body>) is the ink when it carries a real share of the
+    // running text; otherwise the color carrying the most text is. Captions and muted labels can outweigh body copy on a
+    // sparse page, but they are styled away from the default, not the default itself.
+    let inkColor = null;
+    let inkBest = 0;
+    let inkTotal = 0;
+    for (const [hex, w] of inkWeights) {
+      inkTotal += w;
+      if (w > inkBest) {
+        inkBest = w;
+        inkColor = hex;
+      }
+    }
+    const defaultInkEl = document.querySelector("main") || bodyEl;
+    const defaultInk = defaultInkEl && scopeModeOf(defaultInkEl) === themeMode ? parseColor(getComputedStyle(defaultInkEl).color) : null;
+    if (defaultInk && defaultInk.a > 0 && (inkWeights.get(toHex(defaultInk)) || 0) >= inkTotal * 0.25) inkColor = toHex(defaultInk);
+    if (!inkColor) {
+      const inkSrc = firstP || h1 || bodyEl || rootEl;
+      const inkC = inkSrc ? parseColor(getComputedStyle(inkSrc).color) : null;
+      inkColor = inkC && inkC.a > 0 ? toHex(inkC) : null;
+    }
     const primaryBtn = document.querySelector('[data-primary-cta], button.primary, button.btn-primary, button[type="submit"], a.btn-primary');
     let primaryColor = null;
     if (primaryBtn && isVisible(primaryBtn)) {
       const pbg = parseColor(getComputedStyle(primaryBtn).backgroundColor);
-      if (pbg.a >= 0.5) primaryColor = toHex(pbg);
+      if (pbg.a >= 0.5) {
+        if (scopeModeOf(primaryBtn) === themeMode) primaryColor = toHex(pbg);
+        else pushColorFor(primaryBtn, pbg);
+      }
     }
 
     for (const el of document.querySelectorAll("body, main, h1, h2, h3, p, a, button, input, select, article, section, [class*='card']")) {
@@ -13479,9 +13589,9 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       const fs = parseFloat(cs.fontSize);
       if (Number.isFinite(fs) && fs > 0) fontSizeSet.add(`${Math.round(fs)}px`);
       const fg = parseColor(cs.color);
-      pushColor(fg);
+      pushColorFor(el, fg);
       const bg = parseColor(cs.backgroundColor);
-      if (bg.a >= 0.15) pushColor(bg);
+      if (bg.a >= 0.15) pushColorFor(el, bg);
       const rad = parseFloat(cs.borderTopLeftRadius) || 0;
       const hasChrome = bg.a >= 0.1 || (parseFloat(cs.borderTopWidth) || 0) > 0;
       if (rad > 0 && hasChrome) radiusSet.add(`${Math.round(rad)}px`);
@@ -13518,11 +13628,12 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         inkColor,
         primaryColor,
         colors: Array.from(paletteSet),
+        scopedColors: Array.from(scopedColorMap.values()),
         fontFamilies: Array.from(fontSet),
         borderRadii: Array.from(radiusSet),
       },
       routeSnapshot: {
-        colors: Array.from(paletteSet),
+        colors: Array.from(new Set([...paletteSet, ...Array.from(scopedColorMap.values(), (c) => c.color)])),
         fontFamilies: Array.from(fontSet),
         fontSizes: Array.from(fontSizeSet),
         borderRadii: Array.from(radiusSet),

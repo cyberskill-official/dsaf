@@ -1,23 +1,28 @@
-import DefaultTheme from 'vitepress/theme'
-import { onMounted, watch } from 'vue'
-import { useData } from 'vitepress'
+// The default theme without its bundled Inter font: the site self-hosts the CyberSkill Design System typefaces (fonts.css).
+import DefaultTheme from 'vitepress/theme-without-fonts'
+import { nextTick, onMounted, watch } from 'vue'
+import { useRoute } from 'vitepress'
+import './fonts.css'
+import './tokens.css'
 import './custom.css'
+
+// The search button shows "Ctrl K" or "Cmd K" as key caps. They are a visual hint only: hiding them from assistive
+// technology keeps the button's visible label equal to its accessible name ("Search", WCAG 2.5.3), and
+// aria-keyshortcuts announces the shortcut instead.
+function describeSearchShortcut() {
+  for (const button of document.querySelectorAll('button.DocSearch-Button')) {
+    button.setAttribute('aria-keyshortcuts', 'Control+K Meta+K')
+    button.querySelector('.DocSearch-Button-Keys')?.setAttribute('aria-hidden', 'true')
+  }
+}
 
 export default {
   extends: DefaultTheme,
   setup() {
-    // The default theme's home layout has no <main> landmark (doc pages have one inside #VPContent).
-    // "Skip to content" already targets #VPContent, so on the home page that element takes the role.
-    const { frontmatter } = useData()
-    const sync = () => {
-      const el = document.getElementById('VPContent')
-      if (!el) return
-      if (frontmatter.value.layout === 'home') el.setAttribute('role', 'main')
-      else el.removeAttribute('role')
-    }
+    const route = useRoute()
     onMounted(() => {
-      sync()
-      watch(() => frontmatter.value.layout, sync, { flush: 'post' })
+      describeSearchShortcut()
+      watch(() => route.path, () => nextTick(describeSearchShortcut))
     })
   },
 }

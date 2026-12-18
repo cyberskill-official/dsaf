@@ -1,0 +1,100 @@
+/* CyberSkill Design System "Ink & Gold" tokens for the DSAF documentation site.
+   Source: @cyberskill/design 2026.12.1, design repo commit 660c120c (packages/design/dist/tokens.css, built from tokens/color.json
+   and tokens/foundations.json). Values are copied unchanged; only the tokens this theme reads are kept.
+   VitePress marks dark mode with the `dark` class on <html>, so the design system's [data-theme="dark"] block is keyed to `.dark` here.
+   To update: rebuild the design system, compare dist/tokens.css with this file, and copy changed values. */
+
+:root {
+  --font-display: "Manrope", "Be Vietnam Pro", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Be Vietnam Pro", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --text-display-size: 3.5rem;
+  --text-display-weight: 800;
+  --text-display-tracking: -0.04em;
+  --text-h1-size: 2.5rem;
+  --text-h1-weight: 800;
+  --text-h1-tracking: -0.03em;
+  --text-h2-tracking: -0.025em;
+  --text-h3-tracking: -0.015em;
+  --text-h4-size: 1.25rem;
+  --text-h4-line: 1.625rem;
+  --text-h4-weight: 700;
+  --text-h4-tracking: -0.01em;
+  --text-body-lg-size: 1.125rem;
+  --text-body-lg-line: 1.75rem;
+  --text-overline-size: 0.75rem;
+  --text-overline-line: 1rem;
+  --text-overline-weight: 500;
+  --text-overline-tracking: 0.08em;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  --duration-fast: 120ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --motion-state: var(--duration-fast) var(--ease-standard);
+
+  --control-touch: 2.75rem;
+
+  /* Light theme (the design system default). */
+  --background: #F7F8FA;
+  --panel: #FFFFFF;
+  --raised: #EEF1F5;
+  --border: #DDE2EA;
+  --input: #7D889B;
+  --foreground: #0F1B2D;
+  --muted: #525F73;
+  --primary: #14243D;
+  --primary-foreground: #FFFFFF;
+  --accent: #F4BA17;
+  --accent-foreground: #1A1406;
+  --accent-text: #8B6902;
+  --ring: #14243D;
+  --info-soft: #E9EFF8;
+  --info-text: #1C4F9C;
+  --warning-soft: #F2ECE6;
+  --warning-text: #653509;
+  --destructive-soft: #FAEBEB;
+  --destructive-text: #A62D38;
+  --violet-soft: #F8F2FA;
+  --violet-text: #73538E;
+  --shadow-sm: 0 1px 2px rgb(15 27 45 / 0.08);
+  --shadow-md: 0 4px 12px rgb(15 27 45 / 0.10);
+}
+
+.dark {
+  --background: #0A111D;
+  --panel: #111A29;
+  --raised: #182335;
+  --border: #253247;
+  --input: #66748A;
+  --foreground: #E9EEF6;
+  --muted: #9AA7BA;
+  --primary: #E6ECF5;
+  --primary-foreground: #0A111D;
+  --accent: #F4BA17;
+  --accent-foreground: #1A1406;
+  --accent-text: #F4BA17;
+  --ring: #E6ECF5;
+  --info-soft: #23324B;
+  --info-text: #97BEFD;
+  --warning-soft: #342A2A;
+  --warning-text: #EA9456;
+  --destructive-soft: #362439;
+  --destructive-text: #F677A4;
+  --violet-soft: #2A2848;
+  --violet-text: #C6A2EE;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.40);
+  --shadow-md: 0 4px 12px rgb(0 0 0 / 0.45);
+}
