@@ -8321,7 +8321,7 @@ function interactivityTextFlips(olds, news, reported) {
         // Audit r13-16: every non-interactive element of the text by tag and parent, counted.
         const k = `${x.name}\u0002${x.pid}`;
         (e.offs ||= new Map()).set(k, (e.offs.get(k) || 0) + 1);
-        // Audit r13-17: the parents holding a non-interactive element of the text.
+        // Audit r13-17: the parents holding a non-interactive element of the text (read only as the other side).
         (e.offPids ||= new Set()).add(String(x.pid));
       }
     }
@@ -8368,13 +8368,13 @@ function interactivityTextFlips(olds, news, reported) {
     const t = textOf(x);
     if (!a || !b || b.texts.has(t)) return false;
     if (a.count === b.count) return true;
-    // Audit r13-17: a same-text non-interactive element in x's own parent, on either side, may be x itself turned
+    // Audit r13-17: a same-text non-interactive element in x's own parent on the other side may be x itself turned
     // inert while a sibling of that text was deleted or added, so the counted stay-in-place test does not apply.
-    const p = String(x.pid);
-    const mi = mineIdx.get(t);
+    // Audit r13-18: the other side only. One on x's own side is never x, so a deleted same-text hint beside x does not
+    // make a flip into an element in another parent any likelier than the plain relabel control.
     const ti = theirIdx.get(t);
-    if (mi.offPids?.has(p) || ti.offPids?.has(p)) return false;
-    return stayed(mi.offs, ti.offs);
+    if (ti.offPids?.has(String(x.pid))) return false;
+    return stayed(mineIdx.get(t).offs, ti.offs);
   };
   const out = [];
   for (const [t, o] of om) {
