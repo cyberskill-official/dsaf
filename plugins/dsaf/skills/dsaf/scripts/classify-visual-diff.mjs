@@ -8321,6 +8321,8 @@ function interactivityTextFlips(olds, news, reported) {
         // Audit r13-16: every non-interactive element of the text by tag and parent, counted.
         const k = `${x.name}\u0002${x.pid}`;
         (e.offs ||= new Map()).set(k, (e.offs.get(k) || 0) + 1);
+        // Audit r13-17: the parents holding a non-interactive element of the text.
+        (e.offPids ||= new Set()).add(String(x.pid));
       }
     }
     return m;
@@ -8365,7 +8367,14 @@ function interactivityTextFlips(olds, news, reported) {
     const b = theirs.get(k);
     const t = textOf(x);
     if (!a || !b || b.texts.has(t)) return false;
-    return a.count === b.count || stayed(mineIdx.get(t).offs, theirIdx.get(t).offs);
+    if (a.count === b.count) return true;
+    // Audit r13-17: a same-text non-interactive element in x's own parent, on either side, may be x itself turned
+    // inert while a sibling of that text was deleted or added, so the counted stay-in-place test does not apply.
+    const p = String(x.pid);
+    const mi = mineIdx.get(t);
+    const ti = theirIdx.get(t);
+    if (mi.offPids?.has(p) || ti.offPids?.has(p)) return false;
+    return stayed(mi.offs, ti.offs);
   };
   const out = [];
   for (const [t, o] of om) {
