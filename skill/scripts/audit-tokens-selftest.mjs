@@ -1159,6 +1159,14 @@ export function runSelfTest({
     const r13Tpl = scanTarget(r13TplDir);
     assert.equal(r13Tpl.drift.colorTokenRefs, 2, `var() after a \${} in a JS style value is a colour ref: ${JSON.stringify(r13Tpl.drift)}`);
     assert.equal(r13Tpl.drift.tokenCompliancePct, 66.7, "Two colour var() refs and one hex literal are 66.7% compliance");
+    // Audit r13 round 9: a ternary branch before `:` is not the property (`color: ok ? primary : "var(--b)"`).
+    for (const [i, expr] of ['ok ? primary : "var(--b)"', 'ok ? "red" : "var(--b)"'].entries()) {
+      const tDir = join(scratch, `r13-ternary-${i}`);
+      mkdirSync(join(tDir, "src"), { recursive: true });
+      writeFileSync(join(tDir, "src/a.jsx"), `export const A = ({ ok }) => <div style={{ color: ${expr} }} />;\n`);
+      const tRes = scanTarget(tDir);
+      assert.equal(tRes.drift.colorTokenRefs, 1, `var() in a colour ternary (${expr}) is a colour ref: ${JSON.stringify(tRes.drift)}`);
+    }
     // Audit r13 round 5: only `${...}` is crossed; a plain `}` (a function body here) ends the look-back, so the typed
     // `color:` parameter before it does not make a later non-colour var() a colour ref.
     const r13BodyDir = join(scratch, "r13-body-brace");

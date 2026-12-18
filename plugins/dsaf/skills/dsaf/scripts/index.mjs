@@ -6,7 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
-import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
+import { assertConfigRespectsLocks, effectiveConfigHash, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
@@ -116,6 +116,14 @@ export function audit(target = ".", options = {}) {
       if (Object.prototype.hasOwnProperty.call(opts.config, "lockSources") && opts.config.lockSources && typeof opts.config.lockSources === "object") {
         Object.defineProperty(candidateConfig, "lockSources", { value: opts.config.lockSources, enumerable: false, configurable: true, writable: true });
       }
+    }
+    // A config passed in carries the hash loadConfig computed, which covers its glob bases. A copy that lost them (a JSON
+    // round trip drops array properties) applies its globs without them, so report the hash of what is applied.
+    if (typeof opts.config.hash === "string") {
+      const withHash = { ...candidateConfig, hash: effectiveConfigHash(opts.config) };
+      const ls = Object.getOwnPropertyDescriptor(candidateConfig, "lockSources");
+      if (ls && !ls.enumerable) Object.defineProperty(withHash, "lockSources", ls);
+      candidateConfig = withHash;
     }
     var _candCfg = candidateConfig;
   }

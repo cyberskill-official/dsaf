@@ -3463,6 +3463,8 @@ function extractTailwindClassTokens(
   isAstroFile = false
 ) {
   const tokens = [];
+  const directiveSpans = [];
+  let continuedSpan = null;
   const pushTokensFromText = (txt) => {
     for (const tok of txt.split(/\s+/)) if (tok) tokens.push(tok);
   };
@@ -3679,10 +3681,12 @@ function extractTailwindClassTokens(
     for (const m of line.matchAll(svelteClassDirRe)) {
       if (nonCodeMask && nonCodeMask[m.index]) continue;
       tokens.push(m[1]);
+      directiveSpans.push({ start: m.index + m[0].length - m[1].length, end: m.index + m[0].length });
     }
   }
   if (inClassAttr) {
     const scanEnd = Math.max(0, Math.min(line.length, classAttrEndIdx));
+    continuedSpan = { start: 0, end: scanEnd };
     const covered = [...scannedAttrSpans, ...helperSpans].sort((a, b) => a.start - b.start || b.end - a.end);
     let cursor = 0;
     let passedFirstUncovered = false;
@@ -3704,6 +3708,11 @@ function extractTailwindClassTokens(
       }
     }
   }
+  // Audit r13-9: where on the line class tokens can sit, so assignUtilityTagOrdinals locates each one as a whole token
+  // inside a class value rather than as a substring anywhere (`hidden` in `overflow-hidden` or in text).
+  tokens.classSpans = [...(continuedSpan ? [continuedSpan] : []), ...scannedAttrSpans, ...helperSpans, ...directiveSpans].sort(
+    (a, b) => a.start - b.start || a.end - b.end
+  );
   return tokens;
 }
 
@@ -7038,7 +7047,7 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
         }
       }
       const interactionTw = twTokens.map(classifyTailwindToken).filter(Boolean);
-      if (interactionTw.length > 0) assignUtilityTagOrdinals(interactionTw, code, jsxTagState.inOpenTag);
+      if (interactionTw.length > 0) assignUtilityTagOrdinals(interactionTw, code, jsxTagState.inOpenTag, twTokens.classSpans);
       const interactionAttrs =
         !fileMeta.isStylesheet && !inStyleTagForEval && !inAstroFrontmatter && (jsxTagState.inOpenTag || isLineOpeningTag)
           ? extractInteractionAttrsOnTag(
@@ -7474,15 +7483,49 @@ const OWNER_STRIP_ATTR_RE =
  * stripped identity on `utilities.tagIdents`, so a utility moved between two elements written on one line is a change
  * while a sibling inserted before them is not. Repeated tokens are located left to right.
  */
-function assignUtilityTagOrdinals(utilities, lineText, inOpenTag = false) {
+function assignUtilityTagOrdinals(utilities, lineText, inOpenTag = false, classSpans = null) {
   const text = String(lineText || "");
   const tagStarts = markupTagsOnLine(text).map((m) => m.index);
   utilities.tagIdents = [...(inOpenTag ? ["^"] : []), ...tagStarts.map((st) => markupTagIdentityAt(text, st))];
+  const spans = Array.isArray(classSpans) ? classSpans : [];
+  // Audit r13-9: a whole token inside a class value: bounded by the span's edges, whitespace, quotes, braces, parens
+  // or commas, so `hidden` is not found in `overflow-hidden`, `group-hover:hidden` or the element's text.
+  const isEdge = (ch) => ch === undefined || /[\s"'`{}(),]/.test(ch);
+  const findInSpans = (tok, fromPos) => {
+    // Spans are sorted by start and do not nest (attribute values, helper calls), so the first one ending after
+    // fromPos is found by binary search: a line with thousands of class attributes stays linear.
+    let lo = 0;
+    let hi = spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].end <= fromPos) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let si = lo; si < spans.length; si++) {
+      const sp = spans[si];
+      if (sp.end <= fromPos) continue;
+      let p = text.indexOf(tok, Math.max(fromPos, sp.start));
+      while (p !== -1 && p + tok.length <= sp.end) {
+        const before = p === sp.start ? undefined : text[p - 1];
+        const after = p + tok.length === sp.end ? undefined : text[p + tok.length];
+        if (isEdge(before) && isEdge(after)) return p;
+        p = text.indexOf(tok, p + 1);
+      }
+    }
+    return -1;
+  };
   const from = new Map();
   for (const u of utilities) {
     const tok = String(u.token || "");
     if (!tok) continue;
-    let pos = text.indexOf(tok, from.get(tok) || 0);
+    let pos = -1;
+    if (spans.length > 0) {
+      pos = findInSpans(tok, from.get(tok) || 0);
+      if (pos === -1) pos = findInSpans(tok, 0);
+    }
+    // Not inside a scanned class value (@apply in a <style> block, a token rebuilt from an expression): the old
+    // left-to-right substring search.
+    if (pos === -1) pos = text.indexOf(tok, from.get(tok) || 0);
     if (pos === -1) pos = text.indexOf(tok);
     if (pos === -1) continue;
     from.set(tok, pos + tok.length);
@@ -7552,7 +7595,10 @@ function assignTagSlots(oldItems, newItems) {
         const real = idents[j] && idents[j] !== "^" ? idents[j] : null;
         const key = j === 0 ? "self" : `${it.line}\u0000${j}`;
         let inst = m.get(key);
-        if (!inst) m.set(key, (inst = { self: j === 0, line: j === 0 ? -Infinity : it.line, k: j, ident: real || (j === 0 ? "^" : "?"), items: [] }));
+        if (!inst) {
+          const ctx = it.ownerCtx ? (j === 0 ? it.ownerCtx.self : it.ownerCtx.inner) : null;
+          m.set(key, (inst = { self: j === 0, line: j === 0 ? -Infinity : it.line, k: j, ident: real || (j === 0 ? "^" : "?"), ctx, items: [] }));
+        }
         else if (j === 0 && real && inst.ident === "^") inst.ident = real;
       }
       const k = it.tag ?? 0;
@@ -7580,15 +7626,55 @@ function assignTagSlots(oldItems, newItems) {
       for (let i = 0; i < Math.min(xs.length, ys.length); i++) xs[i].slot = ys[i].slot = `p${++n}`;
     }
   };
-  for (const o of byOwner.values()) {
+  const realIdent = (t) => (t.ident === "?" || t.ident === "^" ? null : t.ident);
+  const sorted = [];
+  for (const [owner, o] of byOwner) {
     const olds = order(o.old);
     const news = order(o.new);
-    pairBy(olds, news, (t) => (t.ident === "?" || t.ident === "^" ? null : t.ident), false);
+    pairBy(olds, news, realIdent, false);
     pairBy(olds, news, (t) => (t.self ? "self" : null), false);
     pairBy(olds, news, (t) => (t.self || t.ident === "?" ? null : nameOf(t.ident)), true);
-    for (const t of [...olds, ...news]) {
+    sorted.push({ owner, olds, news, oneSided: o.old.size === 0 || o.new.size === 0 });
+  }
+  // Audit r13-9: an element written on its parent's line (`<li><button onClick={go}>A</button></li>`) is a later
+  // element of the parent's owner there, but its own owner once Prettier moves it to a line of its own (and the reverse
+  // on a join; an `<Icon />` prepended before a top-level element does the same). Its owner then exists on one side
+  // only. Such leftovers pair across owners, an owner's own element with a later element of another owner's line, by
+  // stripped identity and then by tag name when both sides hold as many; the pair shares one key, so only a real
+  // attribute or utility difference between them is reported. Everything else keeps its owner-scoped (fail-safe) key.
+  const crossOld = [];
+  const crossNew = [];
+  for (const s of sorted) {
+    if (!s.oneSided) continue;
+    for (const t of s.olds) if (!t.slot) crossOld.push(t);
+    for (const t of s.news) if (!t.slot) crossNew.push(t);
+  }
+  if (crossOld.length > 0 && crossNew.length > 0) {
+    const crossPair = (keyOf, requireEqual) => {
+      for (const selfOld of [true, false]) {
+        const olds = crossOld.filter((t) => t.self === selfOld);
+        const news = crossNew.filter((t) => t.self !== selfOld);
+        const before = n;
+        pairBy(olds, news, keyOf, requireEqual);
+        for (const t of [...olds, ...news]) if (t.slot && Number(t.slot.slice(1)) > before) t.cross = true;
+      }
+    };
+    // Only within one interaction context: an element moved into an inert or disabled container is not a reflow.
+    const inCtx = (keyOf) => (t) => {
+      const k = keyOf(t);
+      return k === null || t.ctx === null ? null : `${t.ctx}\u0002${k}`;
+    };
+    crossPair(inCtx(realIdent), false);
+    crossPair(inCtx((t) => (realIdent(t) === null ? null : nameOf(t.ident))), true);
+  }
+  for (const s of sorted) {
+    for (const t of [...s.olds, ...s.news]) {
       if (!t.slot) t.slot = `u${++n}`;
-      for (const it of t.items) it.slot = t.slot;
+      const key = t.cross ? `\u0005${t.slot}` : `${s.owner}\u0000${t.slot}`;
+      for (const it of t.items) {
+        it.slot = t.slot;
+        it.slotKey = key;
+      }
     }
   }
 }
@@ -7828,6 +7914,188 @@ function ancestorInteractionContext(node) {
   return [...toks].sort().join("\u0001");
 }
 
+/** Index of the `>` that ends the opener starting at `start` (outside quotes and braces), or the text's length. */
+function openerEndAt(s, start) {
+  let depth = 0;
+  let quote = null;
+  let i = start + 1;
+  for (; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if (ch === "{") depth++;
+    else if (ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === ">" && depth === 0 && s[i - 1] !== "=") break;
+  }
+  return Math.min(i, s.length);
+}
+
+/** The interaction-context tokens one opener gives its children, as ancestorInteractionContext encodes them. */
+function openerContextTokens(opener) {
+  const toks = [];
+  OWNER_CONTEXT_ATTR_RE.lastIndex = 0;
+  for (const m of opener.matchAll(OWNER_CONTEXT_ATTR_RE)) toks.push(`a:${normalizeOwnerText(m[0]).toLowerCase()}`);
+  for (const tok of opener.match(/[^\s"'`{}<>=]+/g) || []) if (classifyTailwindToken(tok)) toks.push(`t:${tok}`);
+  return toks;
+}
+
+/**
+ * Audit r13-9: the interaction context `node` and its ancestors give their children, read from each element's own
+ * opener only (a line's later siblings and text do not count), as a sorted token list. Memoised on the nodes, so a
+ * hunk thousands of owners deep stays linear.
+ */
+function openerContextList(node) {
+  if (!node) return [];
+  if (node.octx) return node.octx;
+  const chain = [];
+  let a = node;
+  for (; a && !a.octx; a = a.parent) chain.push(a);
+  let acc = a ? a.octx : [];
+  for (let k = chain.length - 1; k >= 0; k--) {
+    const n = chain[k];
+    let own = [];
+    if (n.kind === "markup" && n.full) {
+      const st = n.full.indexOf("<");
+      if (st !== -1) own = openerContextTokens(n.full.slice(st, openerEndAt(n.full, st) + 1));
+    }
+    n.octx = own.length === 0 ? acc : [...new Set([...acc, ...own])].sort();
+    acc = n.octx;
+  }
+  return node.octx;
+}
+
+function openerInteractionContext(node) {
+  return openerContextList(node).join("\u0001");
+}
+
+/**
+ * Audit r13-9: every element opened on a changed line of one side, with its tag name, stripped identity and the
+ * interaction context its ancestors give it: the line's own element takes its parent's, a later element on the line
+ * adds the openers on that line still open before it (`<p inert><button>`).
+ */
+function changedLineElements(stream, tree) {
+  const out = [];
+  const tagRe = /<(\/?)([A-Za-z][\w.:-]*)/g;
+  for (const l of stream) {
+    if (l.kind === " ") continue;
+    const t = String(l.text ?? "").trim();
+    const node = tree.lineOwners.get(l.line);
+    if (!node || node.kind !== "markup" || node.line !== l.line) continue;
+    const openStarts = new Set(markupTagsOnLine(t).map((m) => m.index));
+    const base = openerContextList(node.parent);
+    const stack = [];
+    let ctx = base;
+    tagRe.lastIndex = 0;
+    let m;
+    while ((m = tagRe.exec(t))) {
+      if (m[1]) {
+        const j = stack.map((e) => e.name).lastIndexOf(m[2]);
+        if (j !== -1) {
+          stack.length = j;
+          ctx = stack.length ? stack[stack.length - 1].ctx : base;
+        }
+        continue;
+      }
+      if (!openStarts.has(m.index)) continue;
+      const end = openerEndAt(t, m.index);
+      out.push({ name: m[2], ident: markupTagIdentityAt(t, m.index), ctx: ctx.join("\u0001"), line: l.line });
+      const selfClosing = t[end - 1] === "/" || OWNER_VOID_TAGS.has(m[2].toLowerCase());
+      if (!selfClosing) {
+        const own = openerContextTokens(t.slice(m.index, end + 1));
+        const next = own.length === 0 ? ctx : [...new Set([...ctx, ...own])].sort();
+        stack.push({ name: m[2], ctx: next });
+        ctx = next;
+      }
+      tagRe.lastIndex = Math.max(tagRe.lastIndex, end);
+    }
+  }
+  return out;
+}
+
+/**
+ * Audit r13-9 (fail-safe): an element whose opener was removed on one side and added on the other, with its class or
+ * text edited too or written inline on another element's line, escapes the owner pairing. Elements of the changed
+ * lines pair first by stripped identity in one context, then by tag name in one context (a reflow, a wrap without an
+ * interaction attribute, a class rename). A leftover is a move into another interaction context when the other side
+ * holds leftovers of its tag name only in other contexts; with no leftover counterpart, it is compared against every
+ * changed element of that name on the other side, and reported unless all of them share its context.
+ */
+function changedElementContextMoves(oldStream, newStream, oldTree, newTree, reported) {
+  const olds = changedLineElements(oldStream, oldTree);
+  const news = changedLineElements(newStream, newTree);
+  if (olds.length === 0 || news.length === 0) return [];
+  // Nothing in the hunk sets an interaction context: no element can have moved between two.
+  if (![...olds, ...news].some((e) => e.ctx !== "")) return [];
+  const cancel = (keyOf) => {
+    const pool = new Map();
+    for (const e of olds) {
+      if (e.done) continue;
+      const k = keyOf(e);
+      if (!pool.has(k)) pool.set(k, []);
+      pool.get(k).push(e);
+    }
+    for (const e of news) {
+      if (e.done) continue;
+      const list = pool.get(keyOf(e));
+      if (list && list.length) {
+        list.shift().done = true;
+        e.done = true;
+      }
+    }
+  };
+  cancel((e) => `${e.ident}\u0000${e.ctx}`);
+  cancel((e) => `${e.name}\u0000${e.ctx}`);
+  const moves = [];
+  const byName = (list) => {
+    const m = new Map();
+    for (const e of list) {
+      if (!m.has(e.name)) m.set(e.name, []);
+      m.get(e.name).push(e);
+    }
+    return m;
+  };
+  const oldAll = byName(olds);
+  const newAll = byName(news);
+  const oldLeft = byName(olds.filter((e) => !e.done));
+  const newLeft = byName(news.filter((e) => !e.done));
+  const cursor = new Map();
+  const otherCtx = new Map();
+  const check = (mine, theirLeft, theirAll, mineIsNew) => {
+    for (const e of mine) {
+      if (e.done) continue;
+      // A cursor per name skips leftovers already taken, so thousands of same-name elements stay linear.
+      const left = theirLeft.get(e.name) || [];
+      let at = cursor.get(left) || 0;
+      while (at < left.length && left[at].done) at++;
+      cursor.set(left, at);
+      let other = left[at] || null;
+      if (!other) {
+        const all = theirAll.get(e.name) || [];
+        if (all.length === 0) continue;
+        if (!otherCtx.has(all)) otherCtx.set(all, new Map());
+        const firstByCtx = otherCtx.get(all);
+        if (firstByCtx.size === 0) for (const c of all) if (!firstByCtx.has(c.ctx)) firstByCtx.set(c.ctx, c);
+        other = [...firstByCtx.entries()].find(([ctx]) => ctx !== e.ctx)?.[1] || null;
+        if (!other) continue;
+      } else {
+        other.done = true;
+      }
+      e.done = true;
+      const mv = mineIsNew
+        ? { oldLine: other.line, newLine: e.line, from: other.ctx, to: e.ctx }
+        : { oldLine: e.line, newLine: other.line, from: e.ctx, to: other.ctx };
+      if (reported.has(`o${mv.oldLine}`) && reported.has(`n${mv.newLine}`)) continue;
+      reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);
+      moves.push(mv);
+    }
+  };
+  check(news, oldLeft, oldAll, true);
+  check(olds, newLeft, newAll, false);
+  return moves;
+}
+
 function pairUnchangedMovedOwners(pools, nextId) {
   const contextMoves = [];
   const table = new Map();
@@ -7867,42 +8135,56 @@ function pairUnchangedMovedOwners(pools, nextId) {
     y.unpaired = false;
     matchOwnerChildren(x.children, y.children, nextId, null);
   }
-  // Audit r13-8: an element that could not be paired because identical copies exist (`<li>Item</li>` twice) is still a
-  // move when its opener changed on one side and no unpaired copy on the other side sits in the same interaction
-  // context. Without copies on the other side it was added or removed, which its own lines report.
-  const seen = new Set(contextMoves.map((mv) => `${mv.oldLine}\u0000${mv.newLine}`));
+  // Audit r13-8 / r13-9: an element that could not be paired because identical copies exist (`<li>Item</li>` twice) is
+  // still a move when the number of its unpaired copies in one interaction context grows while another context loses
+  // as many, and the opener of a copy involved changed on that side. Counts, not presence: one of two links moved into
+  // an inert container that already holds a copy is a move too. A copy added or removed with no matching loss or gain
+  // elsewhere is an addition or removal, which its own lines report.
   const reported = new Set(contextMoves.flatMap((mv) => [`o${mv.oldLine}`, `n${mv.newLine}`]));
   const leftover = (pool) => pool.filter((c) => c.unpaired && c.kind === "markup");
-  const oldLeft = leftover(pools.old);
-  const newLeft = leftover(pools.new);
   const ctxOf = (c) => (c.ctx ??= ancestorInteractionContext(c));
-  const check = (mine, theirList, mineIsNew) => {
-    const theirs = new Map();
-    for (const c of theirList) {
-      if (!theirs.has(c.text)) theirs.set(c.text, { copies: [], ctxs: null });
-      theirs.get(c.text).copies.push(c);
-    }
-    for (const e of mine) {
-      if (!e.changed || reported.has(`${mineIsNew ? "n" : "o"}${e.line}`)) continue;
-      const group = theirs.get(e.text);
-      if (!group) continue;
-      const ctx = ctxOf(e);
-      group.ctxs ??= new Set(group.copies.map(ctxOf));
-      if (group.ctxs.has(ctx)) continue;
-      const other = group.copies.find((c) => c.changed) || group.copies[0];
-      const otherCtx = ctxOf(other);
-      const mv = mineIsNew
-        ? { oldLine: other.line, newLine: e.line, from: otherCtx, to: ctx }
-        : { oldLine: e.line, newLine: other.line, from: ctx, to: otherCtx };
-      const key = `${mv.oldLine}\u0000${mv.newLine}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);
-      contextMoves.push(mv);
+  const byText = new Map();
+  const group = (list, side) => {
+    for (const c of list) {
+      if (!byText.has(c.text)) byText.set(c.text, { old: new Map(), new: new Map() });
+      const m = byText.get(c.text)[side];
+      const ctx = ctxOf(c);
+      if (!m.has(ctx)) m.set(ctx, []);
+      m.get(ctx).push(c);
     }
   };
-  check(newLeft, oldLeft, true);
-  check(oldLeft, newLeft, false);
+  group(leftover(pools.old), "old");
+  group(leftover(pools.new), "new");
+  // Changed copies first, so the reported lines are the ones the diff touched.
+  const take = (list, side) => {
+    const free = list.filter((c) => !reported.has(`${side}${c.line}`));
+    return free.find((c) => c.changed) || free[0] || null;
+  };
+  for (const g of byText.values()) {
+    if (g.old.size === 0 || g.new.size === 0) continue;
+    const ctxs = new Set([...g.old.keys(), ...g.new.keys()]);
+    const gains = [];
+    const losses = [];
+    for (const ctx of ctxs) {
+      const d = (g.new.get(ctx)?.length || 0) - (g.old.get(ctx)?.length || 0);
+      if (d > 0) gains.push({ ctx, left: d });
+      else if (d < 0) losses.push({ ctx, left: -d });
+    }
+    let li = 0;
+    for (const gain of gains) {
+      while (gain.left > 0 && li < losses.length) {
+        const loss = losses[li];
+        const y = take(g.new.get(gain.ctx), "n");
+        const x = take(g.old.get(loss.ctx), "o");
+        gain.left--;
+        loss.left--;
+        if (loss.left === 0) li++;
+        if (!x || !y || !(x.changed || y.changed)) continue;
+        reported.add(`o${x.line}`).add(`n${y.line}`);
+        contextMoves.push({ oldLine: x.line, newLine: y.line, from: loss.ctx, to: gain.ctx });
+      }
+    }
+  }
   return contextMoves;
 }
 
@@ -7914,8 +8196,21 @@ function annotateChangedLineOwners(oldStream, newStream, hunkContext) {
   const pools = { old: [], new: [] };
   matchOwnerChildren(oldTree.root.children, newTree.root.children, nextId, pools);
   const contextMoves = pairUnchangedMovedOwners(pools, nextId);
+  const reportedLines = new Set(contextMoves.flatMap((mv) => [`o${mv.oldLine}`, `n${mv.newLine}`]));
+  contextMoves.push(...changedElementContextMoves(oldStream, newStream, oldTree, newTree, reportedLines));
   const idOf = (tree) => (line) => tree.lineOwners.get(line)?.id ?? tree.root.id;
-  return { oldOwnerId: idOf(oldTree), newOwnerId: idOf(newTree), contextMoves };
+  // Audit r13-9: the interaction context of a line's owner element ("self", its ancestors) and of the elements written
+  // inside it on its lines ("inner", the owner itself included), so elements paired across owners stay in one context.
+  const ctxOf = (tree) => {
+    const cache = new Map();
+    return (line) => {
+      const node = tree.lineOwners.get(line) || tree.root;
+      let c = cache.get(node);
+      if (!c) cache.set(node, (c = { self: openerInteractionContext(node.parent), inner: openerInteractionContext(node) }));
+      return c;
+    };
+  };
+  return { oldOwnerId: idOf(oldTree), newOwnerId: idOf(newTree), oldOwnerCtx: ctxOf(oldTree), newOwnerCtx: ctxOf(newTree), contextMoves };
 }
 
 /* ---------- Main Classifier Engine ---------- */
@@ -7961,7 +8256,7 @@ export function classifyVisualDiff(diffText, opts = {}) {
         .map((l) => ({ kind: l.kind, line: l.kind === "+" ? l.line : l.newLine, text: l.text }));
 
       // One identity per owning rule, block or element, matched across the two sides (see buildOwnerTree).
-      const { oldOwnerId, newOwnerId, contextMoves } = annotateChangedLineOwners(oldStream, newStream, hunk.context);
+      const { oldOwnerId, newOwnerId, oldOwnerCtx, newOwnerCtx, contextMoves } = annotateChangedLineOwners(oldStream, newStream, hunk.context);
       // Audit r13-7: an unchanged element moved into or out of an inert / aria-hidden / hidden / disabled /
       // pointer-events-none / invisible container changes what it can do even though none of its own lines does.
       for (const mv of contextMoves) {
@@ -7979,12 +8274,12 @@ export function classifyVisualDiff(diffText, opts = {}) {
         );
         fileHasActiveSignal = true;
       }
-      const withOwner = (ev, ownerId) => {
+      const withOwner = (ev, ownerId, ownerCtx) => {
         const id = ownerId(ev.line);
-        return { ...ev, ownerAnchor: id, ownerElement: id };
+        return { ...ev, ownerAnchor: id, ownerElement: id, ownerCtx: ownerCtx(ev.line) };
       };
-      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwnerId));
-      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwnerId));
+      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwnerId, oldOwnerCtx));
+      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwnerId, newOwnerCtx));
 
       // Cancel lines that are whitespace-only moves inside the same owner (selector / block / context line) of the hunk.
       // A line moved under a different owner is a real change: `pointer-events: none` moved to another selector.
@@ -8095,11 +8390,12 @@ export function classifyVisualDiff(diffText, opts = {}) {
 
       // Compute symmetric difference for Tailwind interaction utilities & HTML/JSX interaction attrs
       // Keyed by element: the owner, then the element within the owner's lines (assignTagSlots, audit r13-8).
-      const withTagIdents = (e, list) => list.map((t) => ({ ...t, line: e.line, owner: e.ownerElement, tagIdents: list.tagIdents }));
+      const withTagIdents = (e, list) =>
+        list.map((t) => ({ ...t, line: e.line, owner: e.ownerElement, ownerCtx: e.ownerCtx, tagIdents: list.tagIdents }));
       const oldTw = filteredOldEvents.flatMap((e) => withTagIdents(e, e.interactionTw));
       const newTw = filteredNewEvents.flatMap((e) => withTagIdents(e, e.interactionTw));
       assignTagSlots(oldTw, newTw);
-      const twDiff = multisetSymmetricDiff(oldTw, newTw, (t) => `${t.owner}\u0000${t.slot}\u0000${t.property}:${t.token}`);
+      const twDiff = multisetSymmetricDiff(oldTw, newTw, (t) => `${t.slotKey}\u0000${t.property}:${t.token}`);
       for (const t of twDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,
@@ -8131,7 +8427,7 @@ export function classifyVisualDiff(diffText, opts = {}) {
       const oldAttrs = filteredOldEvents.flatMap((e) => withTagIdents(e, e.interactionAttrs));
       const newAttrs = filteredNewEvents.flatMap((e) => withTagIdents(e, e.interactionAttrs));
       assignTagSlots(oldAttrs, newAttrs);
-      const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => `${a.owner}\u0000${a.slot}\u0000${a.raw}`);
+      const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => `${a.slotKey}\u0000${a.raw}`);
       for (const a of attrDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,

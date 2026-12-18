@@ -1509,6 +1509,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
         const guardDir = join(absTarget, ".dsaf-guardrails");
         assertWritableTargetType(guardDir, true, ".dsaf-guardrails", absTarget);
         generateGuardrails({
+          targetDir: absTarget,
           outDir: guardDir,
           stack,
           mode,
@@ -1517,7 +1518,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
       updated.push(`.dsaf-guardrails (${before.guardrails.versions.join(",") || "stale"} -> v${UPDATE_VERSION})`);
     }
 
-    // 4. Refresh explicit semver workflow pins (keep the floating major-tag channel untouched!)
+    // 4. Refresh older semver workflow pins, and move older floating `@vYYYY` refs to the confirmed annual line (other floating major tags stay as they are)
     for (const wf of before.workflows) {
       const floatingOlder = wf.floatingOlder || [];
       if (wf.hasFloatingV0 && wf.pinnedOlder.length === 0 && floatingOlder.length === 0) {

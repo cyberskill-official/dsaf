@@ -468,7 +468,7 @@ export function runSetup(options = {}) {
             : "css";
         const tmpGuard = mkdtempSync(join(tmpdir(), "dsaf-guard-merge-"));
         try {
-          generateGuardrails({ outDir: tmpGuard, stack, mode });
+          generateGuardrails({ targetDir: cwd, outDir: tmpGuard, stack, mode });
           mkdirSync(guardDir, { recursive: true });
           for (const f of missingGuardNames) {
             const dest = join(guardDir, f);

@@ -9324,7 +9324,9 @@ function valueAtIsColorBearing(surface, idx) {
   if (svelteDir) return isColorBearingCssProp(svelteDir[1]);
   const { cut, decl } = declarationBefore(head);
   let prop = null;
-  for (const m of decl.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
+  // A ternary's branch before `:` (`color: ok ? primary : "var(--b)"`) is not a property: `? ... :` spans are dropped.
+  const declNoTernary = decl.replace(/\?[^?:;{}]*:/g, (s) => " ".repeat(s.length));
+  for (const m of declNoTernary.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
   // A template expression in value position (Svelte `color: {ok ? 'var(--a)' : 'var(--b)'}`): the property precedes the brace.
   if (prop === null && cut >= 0 && head[cut] === "{") prop = /(?<![\w$-])(-?[A-Za-z][\w-]*)\s*:\s*$/.exec(head.slice(0, cut))?.[1] ?? null;
   return isColorBearingCssProp(prop);

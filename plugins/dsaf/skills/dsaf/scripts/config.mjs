@@ -516,14 +516,7 @@ export function loadConfig(startDir, opts = {}) {
     // Present only when some config declares custom rules, so the hash of every other config is unchanged.
     ...(c.customRules.length > 0 ? { customRules: withBases(c.customRules, c.customRuleDirs) } : {}),
   };
-  // The bases change what the globs match, so a chain that has any is hashed with them (as "/"-separated paths, the same
-  // on every OS); a single config file has none and keeps the hash of its plain JSON.
-  const hashBases = {};
-  for (const k of ["ignores", "vendored", "customRules"]) {
-    if (Array.isArray(effective[k]?.bases)) hashBases[k] = effective[k].bases.map((b) => b.split(sep).join("/"));
-  }
-  const hashInput = Object.keys(hashBases).length > 0 ? JSON.stringify([effective, hashBases]) : JSON.stringify(effective);
-  const hash = createHash("sha256").update(hashInput).digest("hex").slice(0, 12);
+  const hash = effectiveConfigHash({ path: file, ...effective });
   const loaded = { path: file, sources: c.sources, hash, ...effective };
   Object.defineProperty(loaded, "lockSources", { value: c.lockSources, enumerable: false, configurable: true, writable: true });
   return loaded;
@@ -688,7 +681,57 @@ export function compileLinearGlob(pattern, opts = {}) {
  * True when `base` (a `bases` entry: a declaring config's directory relative to the leaf config's) names the leaf's own
  * directory or one of its ancestors ("", "..", "../.."). Any other base is not honoured: such globs match from the leaf.
  */
-export const isAncestorBase = (base) => typeof base === "string" && (base === "" || /^\.\.(?:[\\/]\.\.)*[\\/]?$/.test(base));
+export const isAncestorBase = (base, pathSep = sep) => {
+  if (typeof base !== "string") return false;
+  if (base === "") return true;
+  // Split by the platform separator only: on POSIX `..\..` is one directory name (a child), not two steps up.
+  const segs = base.split(pathSep === "\\" ? /[\\/]/ : "/");
+  if (segs.length > 1 && segs[segs.length - 1] === "") segs.pop();
+  return segs.every((s) => s === "..");
+};
+
+/**
+ * The `bases` of a config glob array as the matchers apply them (ignoreMatcher, detectVendoredFiles, syncCustomRules):
+ * only with a config path, a base per entry, and an ancestor base ("" otherwise). Null when none applies.
+ */
+const appliedBases = (arr, hasPath) => {
+  if (!hasPath || !Array.isArray(arr) || !Array.isArray(arr.bases) || arr.bases.length !== arr.length) return null;
+  const bases = arr.bases.map((b) => (typeof b === "string" && isAncestorBase(b) ? b : ""));
+  return bases.every((b) => b === "") ? null : bases;
+};
+
+/**
+ * The hash loadConfig reports, computed from a config's effective settings and the glob bases that actually apply. A
+ * config passed in by hand (or after a JSON round trip, which drops `bases`) gets the hash of what it really does.
+ */
+export function effectiveConfigHash(config) {
+  const c = config ?? {};
+  const effective = {
+    ...(c.profile !== undefined ? { profile: c.profile } : {}),
+    ...(c.ruleSet !== undefined ? { ruleSet: String(c.ruleSet) } : {}),
+    rules: Object.fromEntries(Object.entries(c.rules || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+    ignores: [...(c.ignores || [])],
+    ...(c.failOnUnanalysed !== undefined ? { failOnUnanalysed: c.failOnUnanalysed } : {}),
+    ...(c.maxFileSize !== undefined ? { maxFileSize: c.maxFileSize } : {}),
+    ...(c.allowFloorWaivers !== undefined ? { allowFloorWaivers: c.allowFloorWaivers } : {}),
+    ...(Array.isArray(c.vendored) && c.vendored.length > 0 ? { vendored: [...c.vendored] } : {}),
+    ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
+    ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
+    ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
+    locked: [...(c.locked || [])].sort(),
+    ...(Array.isArray(c.customRules) && c.customRules.length > 0 ? { customRules: [...c.customRules] } : {}),
+  };
+  // The bases change what the globs match, so a chain that has any is hashed with them (as "/"-separated paths, the same
+  // on every OS); a single config file has none and keeps the hash of its plain JSON.
+  const hasPath = typeof c.path === "string" && c.path.length > 0;
+  const hashBases = {};
+  for (const k of ["ignores", "vendored", "customRules"]) {
+    const bases = appliedBases(c[k], hasPath);
+    if (bases && effective[k]) hashBases[k] = bases.map((b) => b.split(sep).join("/"));
+  }
+  const hashInput = Object.keys(hashBases).length > 0 ? JSON.stringify([effective, hashBases]) : JSON.stringify(effective);
+  return createHash("sha256").update(hashInput).digest("hex").slice(0, 12);
+}
 
 /** A config glob with its leading `/` removed: like gitignore, `/dist/**` is anchored at the config's directory. */
 export const anchorConfigGlob = (g) => String(g ?? "").replace(/^\/+/, "");
@@ -1518,6 +1561,35 @@ function runSelfTest() {
       assert.equal(mixedIg("legacy/a.css"), true);
       assert.equal(mixedIg("src/a.css"), false, "control");
       assert.equal(ignoreMatcher({ ignores: Object.assign(["legacy/**"], { bases: [join("..", "x")] }), path: join(pr, "sib", "dsaf.config.json") })("legacy/a.css"), true, "a non-ancestor base passed in by hand is not honoured");
+      // Segments split by the platform separator only: win32 takes both separators, POSIX only "/".
+      assert.equal(isAncestorBase("..\\..", "\\"), true);
+      assert.equal(isAncestorBase("../..", "\\"), true);
+      assert.equal(isAncestorBase("..\\..", "/"), false, "on POSIX `..\\..` is one directory name");
+      assert.equal(isAncestorBase("../../", "/"), true);
+      assert.equal(isAncestorBase("..foo", "/"), false);
+      assert.equal(isAncestorBase("../..foo", "/"), false);
+      assert.equal(isAncestorBase("/..", "/"), false);
+      // The hash of a loaded config is the hash of what it applies: recomputing it gives the same value, and a copy that
+      // lost its bases (JSON round trip) hashes like a chain without them.
+      assert.equal(effectiveConfigHash(mixed), mixed.hash);
+      assert.equal(effectiveConfigHash(pkg), pkg.hash);
+      const roundTrip = JSON.parse(JSON.stringify(mixed));
+      assert.notEqual(effectiveConfigHash(roundTrip), mixed.hash);
+      assert.equal(effectiveConfigHash(roundTrip), plainHash({ rules: {}, ignores: ["legacy/**", "packages/web/old/**"], vendored: ["gen/**"], locked: [] }));
+      assert.equal(effectiveConfigHash({ ...mixed, path: undefined }), effectiveConfigHash(roundTrip), "bases without a config path do not apply");
+    }
+    // A child directory literally named `..\..` is not an ancestor on POSIX: its globs apply from the extending config.
+    if (process.platform !== "win32") {
+      const bs = join(root, "bsdir");
+      const child = join(bs, "..\\..");
+      mkdirSync(join(bs, ".git"), { recursive: true });
+      mkdirSync(child, { recursive: true });
+      writeFileSync(join(child, "dsaf.config.json"), JSON.stringify({ ignores: ["legacy/**"] }));
+      writeFileSync(join(bs, "dsaf.config.json"), JSON.stringify({ extends: "./..\\../dsaf.config.json" }));
+      const bc = loadConfig(bs);
+      assert.equal(bc.ignores.bases, undefined, "a child named `..\\..` gets no base");
+      assert.equal(ignoreMatcher(bc)("legacy/a.html"), true);
+      assert.equal(bc.hash, createHash("sha256").update(JSON.stringify({ rules: {}, ignores: ["legacy/**"], locked: [] })).digest("hex").slice(0, 12));
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

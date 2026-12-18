@@ -400,6 +400,31 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.ok(bomText.indexOf("## Colors") < bomText.indexOf("## Typography"), "--fix-order must reorder a BOM + CRLF DESIGN.md");
       assert.ok(!/[^\r]\n/.test(bomText), "--fix-order must keep CRLF line endings");
     }
+    {
+      // Audit r13-9: --fix-order rewrites valid UTF-8 only. Latin-1 (an invalid UTF-8 byte) and UTF-16LE (with BOM) are
+      // refused with exit 2 and a reason on stderr, and the file stays byte-identical (no U+FFFD, no re-encoding).
+      const encText = "# Notes\n## Typography\nt \u00e9\n## Colors\nc\n";
+      for (const [name, bytes, reason] of [
+        ["order-latin1-repo", Buffer.from(encText, "latin1"), /not valid UTF-8/],
+        ["order-utf16le-repo", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(encText, "utf16le")]), /UTF-16 encoded/],
+      ]) {
+        const encRepo = join(scratch, name);
+        mkdirSync(encRepo);
+        writeFileSync(join(encRepo, "DESIGN.md"), bytes);
+        const encRes = spawnSync(process.execPath, [selfScript, encRepo, "--fix-order"], { encoding: "utf8" });
+        assert.equal(encRes.status, 2, `${name}: --fix-order on a non-UTF-8 file must exit 2: ${encRes.stderr}`);
+        assert.match(encRes.stderr, /Section reorder refused: /, `${name}: stderr names the refusal`);
+        assert.match(encRes.stderr, reason, `${name}: stderr names the encoding`);
+        assert.ok(readFileSync(join(encRepo, "DESIGN.md")).equals(bytes), `${name}: refused --fix-order must leave the bytes identical`);
+      }
+      // A BOM-only file is valid UTF-8 and has nothing to move: no error, bytes unchanged.
+      const bomOnlyRepo = join(scratch, "order-bom-only-repo");
+      mkdirSync(bomOnlyRepo);
+      writeFileSync(join(bomOnlyRepo, "DESIGN.md"), Buffer.from([0xef, 0xbb, 0xbf]));
+      const bomOnlyRes = spawnSync(process.execPath, [selfScript, bomOnlyRepo, "--fix-order"], { encoding: "utf8" });
+      assert.ok(bomOnlyRes.status === 0 || bomOnlyRes.status === 1, `--fix-order on a BOM-only file must not error: ${bomOnlyRes.stderr}`);
+      assert.deepEqual([...readFileSync(join(bomOnlyRepo, "DESIGN.md"))], [0xef, 0xbb, 0xbf], "BOM-only DESIGN.md stays byte-identical");
+    }
     // A refused reorder (unterminated comment, sections out of order) says so on stderr, exits 2 and leaves the file untouched.
     const refuseRepo = join(scratch, "order-refuse-repo");
     mkdirSync(refuseRepo);

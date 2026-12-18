@@ -489,6 +489,31 @@ test("inherited custom rules keep their declaring directory through audit(target
   }
 });
 
+test("a loaded config that lost its glob bases (JSON round trip) reports the hash of what it applies", async () => {
+  const api = await import(pathToFileURL(join(app, "node_modules/@cyberskill/dsaf/skill/scripts/index.mjs")).href);
+  const mono = join(work, "roundtrip-bases");
+  const leaf = join(mono, "packages", "web");
+  try {
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(join(leaf, "old"), { recursive: true });
+    writeFileSync(join(mono, "dsaf.config.json"), JSON.stringify({ ignores: ["packages/web/old/**"] }));
+    writeFileSync(join(leaf, "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+    writeFileSync(join(leaf, "old", "a.html"), '<img src="a.png">\n');
+    const loaded = api.loadConfig(leaf);
+    const direct = api.audit(leaf, { config: loaded, waivers: null });
+    assert.equal(direct.config.hash, loaded.hash, "a loaded config passed back in keeps its hash");
+    assert.deepEqual(direct.files.excluded, ["old/a.html"], "its inherited ignore applies from the parent's directory");
+    const roundTrip = JSON.parse(JSON.stringify(loaded));
+    const res = api.audit(leaf, { config: roundTrip, waivers: null });
+    assert.deepEqual(res.files.excluded, [], "without bases the glob applies from the leaf and matches nothing");
+    assert.notEqual(res.config.hash, loaded.hash, "the hash computed with bases is not reported for a config without them");
+    const plain = api.audit(leaf, { config: { ...roundTrip, path: join(leaf, "x", "dsaf.config.json") }, waivers: null }).config.hash;
+    assert.equal(res.config.hash, plain, "the hash depends on the applied settings, not on the incoming hash field");
+  } finally {
+    rmSync(mono, { recursive: true, force: true });
+  }
+});
+
 // DSAF_TSC = path of a `typescript/bin/tsc` installed outside the repo (CI does this; the repo has no dependencies).
 // When it is set the test never skips: a wrong path fails it.
 let tsc = process.env.DSAF_TSC || null;

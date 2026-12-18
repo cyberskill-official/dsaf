@@ -2831,6 +2831,28 @@ export function readDesignMdBounded(fileAbs, maxBytes = 5_000_000) {
   return decoded.replace(/^\uFEFF/, "");
 }
 
+/**
+ * Audit r13-9: the text a --fix-order rewrite may write back, or a thrown Error (exit 2) when the bytes are not valid
+ * UTF-8. A leading UTF-8 BOM is kept as "\uFEFF"; a UTF-16 BOM or any invalid sequence is refused, since writing the
+ * decoded text back as UTF-8 would re-encode the file or replace bytes with U+FFFD.
+ */
+function decodeStrictUtf8ForRewrite(bytes, fileAbs) {
+  const buf = Buffer.from(bytes);
+  if (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) {
+    throw new Error(`Section reorder refused: ${fileAbs} is UTF-16 encoded; --fix-order rewrites UTF-8 files only. Convert it to UTF-8, or reorder the sections by hand.`);
+  }
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf);
+  } catch {
+    throw new Error(`Section reorder refused: ${fileAbs} is not valid UTF-8; --fix-order rewrites UTF-8 files only. Convert it to UTF-8, or reorder the sections by hand.`);
+  }
+  if (text.includes("\u0000")) {
+    throw new Error(`Section reorder refused: ${fileAbs} contains NUL bytes (binary or UTF-16 without a BOM); --fix-order rewrites UTF-8 text files only.`);
+  }
+  return text;
+}
+
 export function auditDesignMd(targetPath, opts = {}) {
   const fileAbs = resolveDesignMdTarget(targetPath, opts);
   const rawText = readDesignMdBounded(fileAbs);
@@ -3848,11 +3870,12 @@ function main() {
     try {
       // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
       const dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
-      // readDesignMdBounded drops a leading UTF-8 BOM; the rewrite keeps it (fixSectionOrderDetailed preserves it).
-      const decodedText = readDesignMdBounded(dmFile);
-      const head = readFileSync(dmFile).subarray(0, 3);
-      const hadBom = head.length === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf;
-      const originalText = hadBom ? "\uFEFF" + decodedText : decodedText;
+      // readDesignMdBounded enforces the size cap; the rewrite itself works only on bytes that are valid UTF-8 (with or
+      // without a BOM, which is kept), so a UTF-16, Latin-1 or otherwise non-UTF-8 file is never re-encoded or lossily
+      // replaced on disk (audit r13-9): it is refused as an input error (exit 2) and left byte-identical.
+      readDesignMdBounded(dmFile);
+      const rawBytes = readFileSync(dmFile);
+      const originalText = decodeStrictUtf8ForRewrite(rawBytes, dmFile);
       const reorder = fixSectionOrderDetailed(originalText);
       // An unterminated HTML comment or code fence: moving sections would hide or swallow the ones after it, so the
       // file is left as it is and the run fails as an input error (exit 2).
