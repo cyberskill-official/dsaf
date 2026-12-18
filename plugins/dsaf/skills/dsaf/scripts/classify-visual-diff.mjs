@@ -8231,12 +8231,15 @@ function changedLineElements(stream, tree) {
         editable: CONTENT_EDITABLE_RE.test(opener),
         // Audit r13-12: the owner identity of the line's parent, shared across the sides when the parent paired.
         pid: node.parent?.id ?? "",
+        // Audit r13-19: for the text-flip backstop only, an element written inside the line owner's still-open opener
+        // (`<footer><span>Save</span>`) sits in the owner, not in the owner's parent.
+        fpid: stack.length && stack[0].owner ? node.id ?? "" : node.parent?.id ?? "",
       });
       const selfClosing = t[end - 1] === "/" || OWNER_VOID_TAGS.has(m[2].toLowerCase());
       if (!selfClosing) {
         const own = openerContextTokens(t.slice(m.index, end + 1));
         const next = own.length === 0 ? ctx : [...new Set([...ctx, ...own])].sort();
-        stack.push({ name: m[2], ctx: next });
+        stack.push({ name: m[2], ctx: next, owner: stack.length === 0 && m.index === 0 });
         ctx = next;
       }
       tagRe.lastIndex = Math.max(tagRe.lastIndex, end);
@@ -8315,14 +8318,17 @@ function interactivityTextFlips(olds, news, reported) {
         e.unknown++;
         continue;
       }
-      if (r) e.on ||= x;
-      else {
+      if (r) {
+        e.on ||= x;
+        // Audit r13-19: every interactive element of the text, so one relabelled button does not exempt another that flipped.
+        (e.ons ||= []).push(x);
+      } else {
         e.off ||= x;
         // Audit r13-16: every non-interactive element of the text by tag and parent, counted.
-        const k = `${x.name}\u0002${x.pid}`;
+        const k = `${x.name}\u0002${x.fpid}`;
         (e.offs ||= new Map()).set(k, (e.offs.get(k) || 0) + 1);
         // Audit r13-17: the parents holding a non-interactive element of the text (read only as the other side).
-        (e.offPids ||= new Set()).add(String(x.pid));
+        (e.offPids ||= new Set()).add(String(x.fpid));
       }
     }
     return m;
@@ -8334,7 +8340,7 @@ function interactivityTextFlips(olds, news, reported) {
   // Audit r13-14: a relabel, not a global count: an old and a new interactive element with one tag, parent and opener
   // but different text. An unrelated button added elsewhere no longer balances a button that turned div.
   const opener = (x) => x.sident.slice(0, x.sident.indexOf(">") + 1);
-  const relabelKey = (x) => `${x.name}\u0002${x.pid}\u0002${opener(x)}`;
+  const relabelKey = (x) => `${x.name}\u0002${x.fpid}\u0002${opener(x)}`;
   // Audit r13-15: per element, not per diff: one relabel elsewhere no longer exempts every text. Per key, the count of
   // interactive changed elements and their texts on each side.
   const live = (list) => {
@@ -8373,7 +8379,7 @@ function interactivityTextFlips(olds, news, reported) {
     // Audit r13-18: the other side only. One on x's own side is never x, so a deleted same-text hint beside x does not
     // make a flip into an element in another parent any likelier than the plain relabel control.
     const ti = theirIdx.get(t);
-    if (ti.offPids?.has(String(x.pid))) return false;
+    if (ti.offPids?.has(String(x.fpid))) return false;
     return stayed(mineIdx.get(t).offs, ti.offs);
   };
   const out = [];
@@ -8381,10 +8387,13 @@ function interactivityTextFlips(olds, news, reported) {
     const n = nm.get(t);
     if (!n || o.unknown !== n.unknown) continue;
     let mv = null;
-    if (o.on && !n.on && n.off && !(o.off && relabelled(o.on, oldLive, newLive, om, nm)))
-      mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
-    else if (n.on && !o.on && o.off && !(n.off && relabelled(n.on, newLive, oldLive, nm, om)))
-      mv = { oldLine: o.off.line, newLine: n.on.line, gains: true, fromTag: o.off.name, toTag: n.on.name };
+    // Audit r13-19: the text is exempt only when every interactive element of it was relabelled (each checked once);
+    // the first one that was not is the one reported.
+    let x;
+    if (o.on && !n.on && n.off && (x = o.off ? o.ons.find((e) => !relabelled(e, oldLive, newLive, om, nm)) : o.on))
+      mv = { oldLine: x.line, newLine: n.off.line, gains: false, fromTag: x.name, toTag: n.off.name };
+    else if (n.on && !o.on && o.off && (x = n.off ? n.ons.find((e) => !relabelled(e, newLive, oldLive, nm, om)) : n.on))
+      mv = { oldLine: o.off.line, newLine: x.line, gains: true, fromTag: o.off.name, toTag: x.name };
     if (!mv || (reported.has(`o${mv.oldLine}`) && reported.has(`n${mv.newLine}`))) continue;
     reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);
     out.push({ ...mv, role: true, flip: true, text: t.length > 60 ? `${t.slice(0, 57)}...` : t });
