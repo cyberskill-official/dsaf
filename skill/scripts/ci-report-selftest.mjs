@@ -859,6 +859,14 @@ export function runSelfTest({
     assert.deepEqual(r13SelfClose('<a href=/x/>Docs</a><a href=/y/ >Y</a><br/><img src=/a.png alt="x"/>', "page.html"), ["a:false", "a:false", "br:true", "img:true"]);
     assert.deepEqual(r13SelfClose('<div><svg data-x=/a/><path d="M0 0"/></svg></div>', "icon.html"), ["div:false", "svg:false", "path:true"]);
     assert.deepEqual(r13SelfClose("export const A = () => <Foo a={x}/>;", "a.jsx"), ["foo:true"], "JSX self-closing tags are unchanged");
+    // Svelte ends an unquoted value at an adjacent "/>", so the component closes itself there (not at "/ >").
+    assert.deepEqual(
+      r13SelfClose('<div><Comp prop=foo/><Comp x={a}/><Comp y=bar/ ></Comp></div>', "a.svelte"),
+      ["div:false", "comp:true", "comp:true", "comp:false"],
+      "Svelte: `prop=foo/>` self-closes"
+    );
+    assert.deepEqual(r13SelfClose('<div><Comp v-bind:x=y/></div>', "a.vue"), ["div:false", "comp:false"], "Vue keeps HTML's reading of `x=y/>`");
+    assert.deepEqual(r13SelfClose('<div><svg data-x=/a/></div>', "icon.svelte"), ["div:false", "svg:true"], "Svelte <svg data-x=/a/> self-closes");
 
     const r25BracketSfc = '<div class:[&_svg]:outline-none={a} class:[&>svg]:ring-0={b} class:[&_svg{stroke:red}]:outline-none={c} style:color|important="red" />';
     const r25BracketCtx = scanMarkupContexts(r25BracketSfc, { isMarkupSfc: true, braceExprs: true });

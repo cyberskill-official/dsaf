@@ -371,6 +371,8 @@ export async function runSelfTest({
       assert.equal(isTargetNavigationError(new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at http://nx.invalid/")), true);
       assert.equal(isTargetNavigationError(new Error("Refusing symlinked output path '--out'")), false);
       assert.equal(isTargetNavigationError(new TypeError("page.goto: net::ERR_X")), false, "a programming error is never swallowed");
+      assert.equal(isTargetNavigationError(new Error("page.evaluate: Target crashed")), true, "a page that crashes mid-audit is one unanalysed target");
+      assert.equal(isTargetNavigationError(new Error("locator.click: Page crashed")), true);
       const seen = [];
       const fakeAudit = async (t, i) => {
         await new Promise((r) => setTimeout(r, 5));
@@ -2386,6 +2388,31 @@ export async function runSelfTest({
           } finally {
             await new Promise((r) => cookieSrv.close(r));
           }
+        }
+      }
+      if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        // R13: an unloadable target (port 9 is refused by the browser) leaves the other page's report, never a pass.
+        const unDir = join(scratch, "unanalysed-target");
+        mkdirSync(unDir, { recursive: true });
+        const unHtml = join(unDir, "index.html");
+        writeFileSync(unHtml, '<!doctype html><html lang="en"><head><title>Up</title></head><body><main><h1 style="color:#0f172a;">Up</h1></main></body></html>\n');
+        const unOut = join(unDir, "out.json");
+        const unRes = spawnSync(process.execPath, [fileURLToPath(RUNTIME_MODULE_URL), unHtml, "http://127.0.0.1:9/down", "--skip-shell-check", "--no-timestamp", "--out", unOut], { encoding: "utf8" });
+        if (!/Executable doesn't exist|Playwright not found|browserType\.launch/i.test(unRes.stderr || "")) {
+          assert.equal(unRes.status, 3, `an unanalysed target exits 3: ${unRes.stderr}`);
+          const unJson = JSON.parse(readFileSync(unOut, "utf8"));
+          assert.equal(unJson.files.length, 1, "the reachable page is still reported");
+          assert.deepEqual(unJson.unanalysedTargets.map((u) => u.target), ["http://127.0.0.1:9/down"]);
+          assert.equal(unJson.coverageStatus, "incomplete");
+          assert.equal(unJson.allPassed, false, "an unanalysed target is never a pass");
+          assert.ok(unJson.needsReview.some((r) => r.ruleId === "dsaf/runtime-check-failed" && r.file === "http://127.0.0.1:9/down"));
+          const allDownOut = join(unDir, "all-down.json");
+          const allDownRes = spawnSync(process.execPath, [fileURLToPath(RUNTIME_MODULE_URL), "http://127.0.0.1:9/a", "http://127.0.0.1:9/b", "--no-timestamp", "--out", allDownOut], { encoding: "utf8" });
+          assert.equal(allDownRes.status, 3);
+          const allDown = JSON.parse(readFileSync(allDownOut, "utf8"));
+          assert.equal(allDown.files.length, 0);
+          assert.equal(allDown.allPassed, false, "no page analysed is never a pass");
+          assert.ok(!/AUDIT_RUNTIME_ALL_PASSED/.test(allDownRes.stdout), allDownRes.stdout);
         }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {

@@ -387,6 +387,15 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
     const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
     assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Typography"), "--fix-order must still reorder a regular DESIGN.md");
+    // A refused reorder (unterminated comment) says so on stderr, exits 2 and leaves the file untouched.
+    const refuseRepo = join(scratch, "order-refuse-repo");
+    mkdirSync(refuseRepo);
+    const refuseText = "# Notes\n## Typography\nt\n<!-- open\n## Colors\nc\n";
+    writeFileSync(join(refuseRepo, "DESIGN.md"), refuseText, "utf8");
+    const refuseRes = spawnSync(process.execPath, [selfScript, refuseRepo, "--fix-order"], { encoding: "utf8" });
+    assert.equal(refuseRes.status, 2, `refused --fix-order must exit 2: ${refuseRes.stderr}`);
+    assert.match(refuseRes.stderr, /Section reorder refused: unterminated HTML comment/);
+    assert.equal(readFileSync(join(refuseRepo, "DESIGN.md"), "utf8"), refuseText, "refused --fix-order must not rewrite DESIGN.md");
 
     const cliDiff = spawnSync(process.execPath, [selfScript, "diff", genFile, failPath, "--json", "--fail-on-regression"], {
       encoding: "utf8",

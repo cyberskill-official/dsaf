@@ -2008,14 +2008,14 @@ export function runtimeErr(err) {
 }
 
 /**
- * True when `err` means one target could not be loaded (navigation refused, timed out or interrupted, page closed),
+ * True when `err` means one target could not be loaded (navigation refused, timed out or interrupted, page closed or crashed),
  * as opposed to bad input or a bug: such a target is reported as not analysed and the other targets still run.
  */
 export function isTargetNavigationError(err) {
   if (!err || err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError) return false;
   if (err.name === "TimeoutError") return true;
   const m = String(err.message || "");
-  return /^(?:page|frame)\.(?:goto|reload|waitForNavigation|waitForURL|waitForLoadState)\b|net::ERR_|NS_ERROR_|Navigation (?:failed|timeout|interrupted)|Target (?:page, context or browser has been closed|closed)|frame was detached/i.test(
+  return /^(?:page|frame)\.(?:goto|reload|waitForNavigation|waitForURL|waitForLoadState)\b|net::ERR_|NS_ERROR_|Navigation (?:failed|timeout|interrupted)|Target (?:page, context or browser has been closed|closed|crashed)|Page crashed|frame was detached/i.test(
     m
   );
 }
@@ -14380,6 +14380,8 @@ async function main() {
       let cdpInitialScroll = null;
       let cdpInjectedAxe = false;
       let cdpAxeStateSaved = false;
+      let pendingRouteSnapshot;
+      let pendingAnnotated = null;
       try {
         page.on("pageerror", onPageError);
         page.on("console", onConsole);
@@ -15146,7 +15148,8 @@ async function main() {
         });
         fileRes.craftQuality = craftBrandRes.craftQuality;
         fileRes.slopScore = craftBrandRes.slopScore;
-        routeSnapshots[targetIndex] = craftBrandRes.routeSnapshot;
+        // Committed with report.files[targetIndex] below: a target that fails later is not analysed and leaves nothing behind.
+        pendingRouteSnapshot = craftBrandRes.routeSnapshot;
 
         if (!fileRes.craftQuality.floorPassed) {
           fileRes.passed = false;
@@ -15396,7 +15399,7 @@ async function main() {
             }
             if (savedAnn) {
               fileRes.annotatedScreenshot = savedAnn;
-              annotatedByTarget[targetIndex] = { file: fileRes.file, path: savedAnn, count: annotatedBoxes.length };
+              pendingAnnotated = { file: fileRes.file, path: savedAnn, count: annotatedBoxes.length };
             }
           }
         }
@@ -15494,6 +15497,8 @@ async function main() {
           );
         }
         report.files[targetIndex] = fileRes;
+        if (pendingRouteSnapshot !== undefined) routeSnapshots[targetIndex] = pendingRouteSnapshot;
+        if (pendingAnnotated) annotatedByTarget[targetIndex] = pendingAnnotated;
       } finally {
         page.off("pageerror", onPageError);
         page.off("console", onConsole);
@@ -15824,6 +15829,8 @@ async function main() {
     report.profile = args.profile;
     report.allPassed = !allReportFindings.some((f) => f.tier === "floor");
   }
+  // A target that was not analysed is not a pass, whatever the audited pages showed.
+  if (unanalysedTargets.length > 0) report.allPassed = false;
   // Coverage, in the words `dsaf hook check` uses: "incomplete" when a target could not be loaded (exit 3),
   // "partial" when every target ran but a probe engine was missing (axe-core), else "complete".
   report.unanalysedTargets = unanalysedTargets;

@@ -2212,6 +2212,60 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         "R18-ENG-L1: truncated runtime JSON with status 3 must preserve exitCode 3"
       );
 
+      // R13: runtime exit 3 WITH its report (a route could not be loaded) keeps every output but the run is incomplete
+      // (exit 3, ahead of the gate's 1), and the unanalysed targets and their needsReview reach the summary.
+      {
+        const r13Rt = (extra = {}) => ({
+          schema: "dsaf-runtime/2",
+          allPassed: false,
+          axeLoaded: true,
+          files: [{ file: "http://127.0.0.1:9/a", passed: true, findings: [], needsReview: [] }],
+          findings: [],
+          needsReview: [{ ruleId: "dsaf/runtime-check-failed", engine: "dsaf", file: "http://127.0.0.1:9/b", message: "Target was not analysed (net::ERR_CONNECTION_REFUSED); this is not a pass." }],
+          unanalysedTargets: [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }],
+          coverageStatus: "incomplete",
+          ...extra,
+        });
+        const r13Out = join(scratch, "r13-runtime-incomplete-out");
+        const r13Sum = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          routes: "/a,/b",
+          outDir: r13Out,
+          _runSubScriptForTest: () => ({ status: 3, stdout: JSON.stringify(r13Rt()), stderr: "", error: null }),
+        });
+        assert.equal(r13Sum.passed, false, "R13: an unanalysed runtime target is never a pass");
+        assert.equal(r13Sum.ciVerdict.status, "incomplete");
+        assert.equal(r13Sum.ciVerdict.exitCode, 3);
+        assert.equal(r13Sum.runtime.coverageStatus, "incomplete");
+        assert.deepEqual(r13Sum.runtime.unanalysedTargets, [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }]);
+        assert.ok(r13Sum.runtime.needsReview.some((r) => r.ruleId === "dsaf/runtime-check-failed"));
+        assert.ok(existsSync(join(r13Out, "audit-summary.json")), "R13: the summary is still written");
+        assert.match(renderCheckSummary(r13Sum), /DSAF Check \(INCOMPLETE\)[\s\S]*not analysed: http:\/\/127\.0\.0\.1:9\/b/);
+        // A Floor finding on an audited page does not turn exit 3 into 1.
+        const r13Floor = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          _runSubScriptForTest: () => ({
+            status: 3,
+            stdout: JSON.stringify(r13Rt({ findings: [{ ruleId: "axe/image-alt", tier: "floor", severity: "error", engine: "axe", file: "http://127.0.0.1:9/a", line: 1, message: "Images must have alternate text" }] })),
+            stderr: "",
+            error: null,
+          }),
+        });
+        assert.equal(r13Floor.passed, false);
+        assert.equal(r13Floor.ciVerdict.exitCode, 3, "R13: incomplete takes precedence over the gate's exit 1");
+        // A complete runtime run carries its coverage too and changes nothing else.
+        const r13Ok = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          _runSubScriptForTest: () => ({ status: 0, stdout: JSON.stringify(r13Rt({ allPassed: true, needsReview: [], unanalysedTargets: [], coverageStatus: "complete" })), stderr: "", error: null }),
+        });
+        assert.equal(r13Ok.runtime.coverageStatus, "complete");
+        assert.deepEqual(r13Ok.runtime.unanalysedTargets, []);
+        assert.notEqual(r13Ok.ciVerdict.status, "incomplete");
+      }
+
       // C-16: --html --inline-screenshots without --out inlines annotated-failures*.png written to process.cwd()
       {
         const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000002010186259e2e0000000049454e44ae426082", "hex");

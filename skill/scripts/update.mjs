@@ -13,7 +13,8 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { devNull } from "node:os";
+import { basename, dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { generateGuardrails } from "./generate-guardrails.mjs";
@@ -667,7 +668,29 @@ function newestAnnualLine(cli, nowYear = new Date().getUTCFullYear()) {
 
 const DSAF_ACTION_REMOTE = "https://github.com/cyberskill-official/dsaf.git";
 
-/** True only when `git ls-remote` (argv, no shell, 10 s timeout, no credential prompt) lists `refs/tags/<tag>` on the DSAF repo. */
+/**
+ * Environment for the tag check: never prompt and never follow the user's URL rewrites. A global or repo-local
+ * `url.<base>.insteadOf` can turn the HTTPS remote into SSH, and ssh prompts on the terminal (host key, passphrase)
+ * regardless of GIT_TERMINAL_PROMPT. So global and system config are ignored, the command runs from the filesystem
+ * root (no repo-local config), config injected through the environment is dropped, and ssh, if still reached, runs in
+ * batch mode. An `-c url.https://github.com/.insteadOf=` override does not help: the longest matching prefix wins, so
+ * a user rule for `https://github.com/` still applies, and with no such rule the empty prefix rewrites every URL.
+ */
+function annualTagCheckEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|SSH|ASKPASS)$/.test(k)) delete env[k];
+  }
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_SSH_COMMAND: "ssh -oBatchMode=yes",
+  };
+}
+
+/** True only when `git ls-remote` (argv, no shell, 10 s timeout, no prompt, no URL rewrites) lists `refs/tags/<tag>` on the DSAF repo. */
 function defaultAnnualTagExists(tag) {
   if (!/^v\d{4}$/.test(String(tag))) return Promise.resolve(false);
   return new Promise((resolvePromise) => {
@@ -675,7 +698,7 @@ function defaultAnnualTagExists(tag) {
       execFile(
         "git",
         ["ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
-        { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+        { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: annualTagCheckEnv() },
         (err, stdout) => {
           if (err) return resolvePromise(false);
           resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
@@ -1239,11 +1262,21 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
       });
     }
   }
+  // Workflows with a floating `@vYYYY` ref are checked here too, before the npm fetch and cache write, but only a
+  // workflow that will be written can fail the run: a floating-only workflow is written only when a newer annual line
+  // is confirmed, so its error is kept and thrown by runUpdate once that is known (still before any write).
+  const floatingWriteErrors = new Map();
   for (const wf of before.workflows) {
-    // Only workflows that will be written. A floating `@vYYYY` ref that becomes outdated once npm reports a newer
-    // annual line is validated by runUpdate right after that line is known, still before any write.
-    if (wf.status !== "outdated") continue;
-    assertWorkflowWritable(wf, absTarget);
+    if (wf.status === "outdated") {
+      assertWorkflowWritable(wf, absTarget);
+      continue;
+    }
+    if (!(wf.floatingRefs || []).length) continue;
+    try {
+      assertWorkflowWritable(wf, absTarget);
+    } catch (err) {
+      floatingWriteErrors.set(wf.fullPath, err);
+    }
   }
   for (const mcp of before.mcpConfigs) {
     if (mcp.status !== "outdated" || mcp.launch === "path") continue;
@@ -1262,7 +1295,7 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
   for (const hk of before.hooks) {
     if (hk.status === "outdated") assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
   }
-  return { personaUpdatePlan, guardrailUpdatePlan };
+  return { personaUpdatePlan, guardrailUpdatePlan, floatingWriteErrors };
 }
 
 function countLocalOutdated(localState) {
@@ -1322,7 +1355,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
   // Pre-validate all local targets, personas, guardrails, workflows, and MCP targets BEFORE any npm fetch or cache write
   const localBefore = inspectLocalUpdateState(targetDir, opts);
   const { absTarget, home } = localBefore;
-  const applyPlan = !checkOnly ? planAndValidateApply({ absTarget, home, before: localBefore, dsafBin: opts.dsafBin, tmpRoots: opts.tmpRoots }) : { personaUpdatePlan: null, guardrailUpdatePlan: null };
+  const applyPlan = !checkOnly ? planAndValidateApply({ absTarget, home, before: localBefore, dsafBin: opts.dsafBin, tmpRoots: opts.tmpRoots }) : { personaUpdatePlan: null, guardrailUpdatePlan: null, floatingWriteErrors: new Map() };
 
   const cli = await checkLatestVersion({
     currentVersion: opts.currentVersion || UPDATE_VERSION,
@@ -1334,9 +1367,13 @@ export async function runUpdate(targetDir = ".", opts = {}) {
   const annualLine = await resolveAnnualLine(cli, localBefore.workflows, opts);
   applyAnnualLineToWorkflows(localBefore.workflows, annualLine);
   if (!checkOnly) {
-    // Workflows that only the annual line made outdated: validate them now, before any write.
+    // Workflows that only the annual line made outdated: raise the error recorded before the fetch, and check again
+    // (the file may have changed during the network calls), still before any write.
     for (const wf of localBefore.workflows) {
-      if ((wf.floatingOlder || []).length > 0 && wf.pinnedOlder.length === 0) assertWorkflowWritable(wf, absTarget);
+      if ((wf.floatingOlder || []).length === 0 || wf.pinnedOlder.length > 0) continue;
+      const early = applyPlan.floatingWriteErrors?.get(wf.fullPath);
+      if (early) throw early;
+      assertWorkflowWritable(wf, absTarget);
     }
   }
   const before = {
@@ -1544,6 +1581,7 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     UPDATE_MODULE_URL: import.meta.url,
+    annualTagCheckEnv,
     classifyPathMcpEntry,
     collectMcpTargets,
     inspectGuardrails,

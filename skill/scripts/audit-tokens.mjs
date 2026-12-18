@@ -9266,6 +9266,40 @@ function twUtilityPrefixIsColor(prefix, typeHint) {
   if (hint) return hint === "color";
   return TW_COLOR_UTILITY_PREFIXES.includes(String(prefix || "").replace(/^-/, "").toLowerCase());
 }
+/**
+ * The declaration text before a value: walks back from the end of `head` to the `;` or `{` that opens it, at brace depth
+ * 0. Balanced `{...}` / `${...}` spans on the way (`linear-gradient(${dir}, var(--a))`, a nested rule) are blanked and
+ * crossed, and so is an unclosed `${` the value sits in (`color: ${(p) => (p.ok ? "var(--a)" : "var(--b)")}`): an
+ * interpolation is part of the value. `cut` is the index of the opener (-1 for none).
+ */
+function declarationBefore(head) {
+  const out = [];
+  let depth = 0;
+  for (let i = head.length - 1; i >= 0; i--) {
+    const c = head[i];
+    if (c === "}") {
+      depth++;
+      out.push(" ");
+    } else if (c === "{") {
+      const interp = head[i - 1] === "$";
+      if (depth > 0) depth--;
+      else if (interp) out.fill(" ");
+      else return { cut: i, decl: out.reverse().join("") };
+      out.push(" ");
+      if (interp) {
+        out.push(" ");
+        i--;
+      }
+    } else if (depth > 0) {
+      out.push(" ");
+    } else if (c === ";") {
+      return { cut: i, decl: out.reverse().join("") };
+    } else {
+      out.push(c);
+    }
+  }
+  return { cut: -1, decl: out.reverse().join("") };
+}
 /** The CSS property (or Tailwind utility) that owns the value starting at `idx`, judged from the text before it. */
 function valueAtIsColorBearing(surface, idx) {
   const head = String(surface || "").slice(Math.max(0, idx - 240), idx);
@@ -9275,8 +9309,7 @@ function valueAtIsColorBearing(surface, idx) {
   if (twProp) return isColorBearingCssProp(twProp[1]);
   const svelteDir = /(?<![\w-])style:([\w-]+)(?:\|important)?\s*=\s*["'{]?[^"'{}=]*$/.exec(head);
   if (svelteDir) return isColorBearingCssProp(svelteDir[1]);
-  const cut = Math.max(head.lastIndexOf(";"), head.lastIndexOf("{"), head.lastIndexOf("}"));
-  const decl = head.slice(cut + 1);
+  const { cut, decl } = declarationBefore(head);
   let prop = null;
   for (const m of decl.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
   // A template expression in value position (Svelte `color: {ok ? 'var(--a)' : 'var(--b)'}`): the property precedes the brace.

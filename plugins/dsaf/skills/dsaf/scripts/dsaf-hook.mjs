@@ -8179,7 +8179,7 @@ export function extractClassAttributes(src, options = {}) {
     const rawTag = attrScan.s.slice(t.start, t.end);
     if (/^<\s*>$/.test(rawTag)) {
       openNonSelfClosingTagNames.add("");
-    } else if (!openTagSelfCloses(rawTag)) {
+    } else if (!openTagSelfCloses(rawTag, { svelte: /\.svelte$/i.test(String(options.filePath || "")) })) {
       const nm = /^<\s*([A-Za-z][A-Za-z0-9_.:-]*)/.exec(rawTag);
       if (nm) openNonSelfClosingTagNames.add(nm[1]);
     }
@@ -11297,6 +11297,15 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
   const pseudoContent = new Map();
   const pseudoRestBg = new Map(); // pseudo-element key without focus -> [{ val, blk }] its background at rest
   const keyOf = (sel) => splitSelectorCompounds(normalizeCssSelectorCase(sel)).join(" ");
+  const pseudoKey = (key, which) => `${key}::${String(which).toLowerCase()}`;
+  // A range thumb/track or file button exists only on `input[type=range]` / `input[type=file]`: its ring stands in for
+  // the outline only on a key whose focused compound names that type, or a class or id (an element the author styles
+  // as that control). A bare `input` key would cover text inputs and checkboxes too.
+  const partKeyRestricted = (key) => {
+    const last = splitSelectorCompounds(key).pop() || "";
+    const noNeg = last.replace(/:not\((?:[^()]|\([^()]*\))*\)/gi, "");
+    return /[.#][\w-]/.test(noNeg) || /\[\s*type\s*=\s*["']?(?:range|file)["']?\s*(?:[is]\s*)?\]/i.test(noNeg);
+  };
   // Attribute qualifiers written in `:where([...])` (zero specificity, a variant of the same element) and `:not(...)`
   // exclusions do not change which element a rule styles: keys are also recorded without them.
   const looseKeyOf = (key) => key.replace(/:where\((?:\s*\[[^\]]*\]\s*,?)+\)|:not\((?:[^()]|\([^()]*\))*\)/gi, "");
@@ -11316,7 +11325,11 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
   for (const b of usable) {
     const sel = String(b.resolvedSelector || b.selector || "");
     if (/::?(?:before|after)/i.test(sel) && /(?<![a-zA-Z0-9_$@-])content\s*:/i.test(b.body || "")) {
-      for (const raw of splitTopLevelCommas(sel)) addTo(pseudoContent, keyOf(stripFocusFromSelector(raw.replace(/::?(?:before|after)\s*$/i, ""))), b);
+      // Keyed by the pseudo-element too: `label::after { content }` does not make `label::before` render.
+      for (const raw of splitTopLevelCommas(sel)) {
+        const pm = /::?(before|after)\s*$/i.exec(raw.trim());
+        if (pm) addTo(pseudoContent, pseudoKey(keyOf(stripFocusFromSelector(raw.trim().slice(0, pm.index))), pm[1]), b);
+      }
     }
     if (/::?(?:before|after)/i.test(sel) && !/(?<!\\):focus/i.test(sel)) {
       const bg = lastTopLevelBackgroundDecl(b.body);
@@ -11355,8 +11368,8 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
         const pfi = partOwnerComps.findIndex((c) => SUBJECT_FOCUS_RE.test(stripNotPseudo(c)));
         if (pfi >= 0 && !/(?<![\w$@-])display\s*:\s*none\b/i.test(body) && draws()) {
           const k = keyOf(stripFocusFromSelector(partOwnerComps.slice(0, pfi + 1).join(" ")));
-          addTo(descendantKeys, k, b);
-          if (looseKeyOf(k) !== k) addTo(descendantKeys, looseKeyOf(k), b);
+          if (partKeyRestricted(k)) addTo(descendantKeys, k, b);
+          if (looseKeyOf(k) !== k && partKeyRestricted(looseKeyOf(k))) addTo(descendantKeys, looseKeyOf(k), b);
         }
         continue;
       }
@@ -11381,8 +11394,8 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
           // the custom checkbox): it paints for the focused compound when it renders.
           const ofi = ownerComps.findIndex((c) => SUBJECT_FOCUS_RE.test(stripNotPseudo(c)));
           if (ofi < 0) continue;
-          const relKey = keyOf(stripFocusFromSelector(owner));
-          const lastKey = keyOf(stripFocusFromSelector(ownerComps[ownerComps.length - 1] || ""));
+          const relKey = pseudoKey(keyOf(stripFocusFromSelector(owner)), pseudoM[0].replace(/^:+/, ""));
+          const lastKey = pseudoKey(keyOf(stripFocusFromSelector(ownerComps[ownerComps.length - 1] || "")), pseudoM[0].replace(/^:+/, ""));
           const renders = [relKey, lastKey].some((k) => (pseudoContent.get(k) || []).some((pb) => condCover(pb, b)));
           if (!renders || /(?<![\w$@-])display\s*:\s*none\b/i.test(body) || !draws()) continue;
           const k = keyOf(stripFocusFromSelector(ownerComps.slice(0, ofi + 1).join(" ")));
@@ -11391,7 +11404,7 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
           continue;
         }
         const ownerKey = keyOf(stripFocusFromSelector(owner));
-        const hasCoveringContent = (pseudoContent.get(ownerKey) || []).some((pb) => condCover(pb, b));
+        const hasCoveringContent = (pseudoContent.get(pseudoKey(ownerKey, pseudoM[0].replace(/^:+/, ""))) || []).some((pb) => condCover(pb, b));
         if (!hasCoveringContent || /(?<![\w$@-])display\s*:\s*none\b/i.test(body)) continue;
         const bg = lastTopLevelBackgroundDecl(body);
         const restBgs = pseudoRestBg.get(`${ownerKey}::${pseudoM[0].replace(/^:+/, "").toLowerCase()}`) || [];
@@ -18465,6 +18478,7 @@ function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath
   }
 
   const isHtmlDocFile = /\.html?$/i.test(filePath);
+  const isSvelteFile = /\.svelte$/i.test(filePath);
   const isMarkupSfc = /\.(?:html?|vue|svelte|astro)$/i.test(filePath);
   const braceExprs = !/\.(?:html?|vue)$/i.test(filePath);
   const mustacheExprs = /\.vue$/i.test(filePath);
@@ -18498,7 +18512,7 @@ function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath
   for (let idx = 0; idx < openTags.length; idx++) {
     const t = openTags[idx];
     // The lexer's selfClosing counts a "/" that ends an unquoted attribute value (`<a href=/x/>`); the attribute reading decides.
-    const isVoid = (t.selfClosing && openTagSelfCloses(nonStyleClean.slice(t.start, t.end))) || (t.rawTag.charCodeAt(0) >= 97 && t.rawTag.charCodeAt(0) <= 122 && A11Y_VOID_HTML_TAGS.has(t.tag));
+    const isVoid = (t.selfClosing && openTagSelfCloses(nonStyleClean.slice(t.start, t.end), { svelte: isSvelteFile })) || (t.rawTag.charCodeAt(0) >= 97 && t.rawTag.charCodeAt(0) <= 122 && A11Y_VOID_HTML_TAGS.has(t.tag));
     const isNative = t.tag !== "" && (isHtmlDocFile ? A11Y_HTML_TAG_RE.test(t.tag) : t.rawTag === t.tag && A11Y_NATIVE_TAG_RE.test(t.rawTag));
     const isCustomComponent = t.tag !== "" && !isNative;
     const parsed = t.tag === "" ? { attrs: [], byBase: new Map(), hasSpread: false } : parseA11yTagAttributes(nonStyleClean, t, allowJsxForFile);
@@ -20535,7 +20549,7 @@ function scanTailwindFloor(ctx) {
       if (ev.open) {
         const t = ev.open;
         const parentTag = stack.length > 0 ? stack[stack.length - 1].tag : null;
-        const isVoid = (t.selfClosing && openTagSelfCloses(nonStyleClean.slice(t.start, t.end))) || (/^[a-z]/.test(t.rawTag || "") && A11Y_VOID_HTML_TAGS.has(t.tag));
+        const isVoid = (t.selfClosing && openTagSelfCloses(nonStyleClean.slice(t.start, t.end), { svelte: /\.svelte$/i.test(String(filePath || "")) })) || (/^[a-z]/.test(t.rawTag || "") && A11Y_VOID_HTML_TAGS.has(t.tag));
         const node = { tag: t, parent: parentTag, end: t.end, closed: isVoid };
         info.set(t, node);
         if (!isVoid) stack.push({ tag: t, end: Infinity, name: String(t.tag || "").toLowerCase() });

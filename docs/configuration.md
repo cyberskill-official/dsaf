@@ -53,7 +53,7 @@ Any key not listed below fails validation with exit code `2`.
 | `gateVendored` | boolean | `false` | `true` makes vendored and generated files gate like authored code. Equivalent to `--gate-vendored`. |
 | `trustVendoredMarkers` | boolean | `false` | `true` lets a marker a file carries (`DO NOT EDIT`, `@generated`) move its `Floor` findings to `Finish` too. By default a marker moves `Reflex` findings only. No command-line flag: the decision belongs in the reviewed config. |
 | `lowerStoryFloor` | boolean | `false` | `true` lets a story or example file's name or place lower its `Floor` findings to `Reflex` too. By default only `Reflex` findings in those files are lowered (to `Finish`). No command-line flag: the decision belongs in the reviewed config. |
-| `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. |
+| `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. `0` disables the limit. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
 | `customRules` | array of rule objects | `[]` | Project rules declared as data (experimental): a CSS declaration, element or token matcher with a message and a level. Never code. See [Custom rules](custom-rules.md). Lock them with `"customRules"` or a rule id in `locked`. |
@@ -89,7 +89,7 @@ Highest precedence first:
 | Rule set | `--rule-set` flag | `ruleSet` in `dsaf.config.json` | none | — |
 | Fail on unanalyzed files | Enabled if either `--fail-on-unanalysed` or `failOnUnanalysed` is `true` | — | — | — |
 | Gate vendored files | `--gate-vendored` flag (MCP and API `gateVendored`) | `gateVendored` in `dsaf.config.json` | `false` | - |
-| File size limit | `--max-file-size` (`check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`) | `maxFileSize` in `dsaf.config.json` | `DSAF_MAX_FILE_BYTES` | `1000000` |
+| File size limit | `--max-file-size` (`check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`) | `maxFileSize` in `dsaf.config.json` | `DSAF_MAX_FILE_BYTES` | `1000000` (`0` disables the limit) |
 
 `rules` and `ignores` are configured exclusively in `dsaf.config.json`.
 

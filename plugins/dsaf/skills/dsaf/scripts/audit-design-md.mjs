@@ -3842,7 +3842,11 @@ function main() {
     try {
       // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
       const dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
-      const fixedText = fixSectionOrder(readDesignMdBounded(dmFile));
+      const reorder = fixSectionOrderDetailed(readDesignMdBounded(dmFile));
+      // An unterminated HTML comment or code fence: moving sections would hide or swallow the ones after it, so the
+      // file is left as it is and the run fails as an input error (exit 2).
+      if (reorder.refused) throw new Error(`Section reorder refused: ${reorder.reason} in ${dmFile}. Close it, or reorder the sections by hand.`);
+      const fixedText = reorder.text;
       const writeDest = values.out
         ? writeValidatedOutputFile(values.out, fixedText, { label: "--out", rootDir })
         : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });

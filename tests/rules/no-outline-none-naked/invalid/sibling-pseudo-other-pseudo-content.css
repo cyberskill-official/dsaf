@@ -1,0 +1,5 @@
+/* expect: 1 */
+/* Only ::after has content, so the ring on the sibling's ::before never renders. */
+input:focus { outline: none; }
+label::after { content: "x"; }
+input:focus + label::before { outline: 2px solid blue; }

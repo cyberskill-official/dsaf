@@ -3437,56 +3437,53 @@ export function runSelfTest({
       );
     }
 
-    // Audit r13: a move between owners (selector / sibling element) is an interaction change, not a no-op.
+    // Owner identity regression matrix (audits r13, r13-3, r13-4). Every historical case lives here, one row each:
+    // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
+    // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
+    // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
+    // classifier fails toward interaction-affecting (the edited-class insertSibling row): a false positive only runs extra
+    // runtime checks, a false negative skips them.
     {
       const mk = (file, body) => `diff --git a/${file} b/${file}\nindex 1111111..2222222 100644\n--- a/${file}\n+++ b/${file}\n${body}`;
-      const cssMove = classifyVisualDiff(
-        mk("src/app.css", "@@ -1,6 +1,6 @@\n .overlay {\n-  pointer-events: none;\n }\n .submit-button {\n+  pointer-events: none;\n }\n")
-      );
-      assert.equal(cssMove.bucket, "interaction-affecting", "r13: pointer-events moved to another selector");
-      const attrMove = classifyVisualDiff(
-        mk(
-          "src/Button.tsx",
-          "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Save</button>\n+  <button disabled>Cancel</button>\n </div>;\n"
-        )
-      );
-      assert.equal(attrMove.bucket, "interaction-affecting", "r13: disabled moved to the sibling button");
-      assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)));
-      // Controls: reorder inside the same rule, a re-indented block, and a text edit on a disabled button stay non-interaction.
-      const sameRule = classifyVisualDiff(
-        mk("src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n-  color: red;\n+  color: red;\n+  pointer-events: none;\n }\n")
-      );
-      assert.notEqual(sameRule.bucket, "interaction-affecting", "r13 control: reorder within one rule");
-      const reindent = classifyVisualDiff(
-        mk("src/app.css", "@@ -1,3 +1,3 @@\n-.a {\n-  pointer-events: none;\n-}\n+  .a {\n+    pointer-events: none;\n+  }\n")
-      );
-      assert.notEqual(reindent.bucket, "interaction-affecting", "r13 control: re-indented block");
-      const textEdit = classifyVisualDiff(
-        mk("src/Button.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n+  <button disabled>Save changes</button>\n </div>;\n")
-      );
-      assert.notEqual(textEdit.bucket, "interaction-affecting", "r13 control: text edit keeps disabled on the same button");
-      // Audit r13-3: ordinary context lines do not move the owner, and an inserted sibling does not shift element identity.
-      const cssPastContext = classifyVisualDiff(
-        mk("src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n   color: red;\n+  pointer-events: none;\n }\n")
-      );
-      assert.notEqual(cssPastContext.bucket, "interaction-affecting", "r13-3 control: declaration reordered past a context line in one rule");
-      const attrPastContext = classifyVisualDiff(
-        mk("src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <button\n-  disabled\n   onClick={x}\n+  disabled\n >Save</button>;\n")
-      );
-      assert.notEqual(attrPastContext.bucket, "interaction-affecting", "r13-3 control: attribute reordered past a context attribute in one element");
-      const insertSibling = classifyVisualDiff(
-        mk("src/B.tsx", '@@ -1,3 +1,4 @@\n export const A = () => <div>\n-  <input disabled className="a" />\n+  <input className="n" />\n+  <input disabled className="b" />\n </div>;\n')
-      );
-      assert.notEqual(insertSibling.bucket, "interaction-affecting", "r13-3 control: new sibling inserted before an edited disabled input");
-      const twPastSibling = classifyVisualDiff(
-        mk("src/B.tsx", '@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button className="pointer-events-none">a</button>\n   <span>x</span>\n+  <button className="pointer-events-none">a</button>\n </div>;\n')
-      );
-      assert.notEqual(twPastSibling.bucket, "interaction-affecting", "r13-3 control: element moved past an unrelated sibling keeps its utilities");
-      // A move between two multi-line openers with the same text is still a move to another element.
-      const multiLineMove = classifyVisualDiff(
-        mk("src/B.tsx", "@@ -1,8 +1,8 @@\n export const A = () => <div>\n   <button\n-    disabled\n   >Save</button>\n   <button\n+    disabled\n   >Cancel</button>\n </div>;\n")
-      );
-      assert.equal(multiLineMove.bucket, "interaction-affecting", "r13-3: disabled moved between two multi-line <button openers");
+      const OWNER_MATRIX = [
+        ["r13 pointer-events .overlay -> .submit-button", "src/app.css", "@@ -1,6 +1,6 @@\n .overlay {\n-  pointer-events: none;\n }\n .submit-button {\n+  pointer-events: none;\n }\n", "interaction-affecting"],
+        ["r13 disabled Save -> Cancel (adjacent single-line siblings)", "src/Button.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Save</button>\n+  <button disabled>Cancel</button>\n </div>;\n", "interaction-affecting"],
+        ["r13 control: reorder within one rule", "src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n-  color: red;\n+  color: red;\n+  pointer-events: none;\n }\n", "logic-only"],
+        ["r13 control: re-indented block", "src/app.css", "@@ -1,3 +1,3 @@\n-.a {\n-  pointer-events: none;\n-}\n+  .a {\n+    pointer-events: none;\n+  }\n", "logic-only"],
+        ["r13 control: text edit on a disabled button", "src/Button.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n+  <button disabled>Save changes</button>\n </div>;\n", "appearance-only"],
+        ["r13-3 control: declaration reordered past a context declaration", "src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n   color: red;\n+  pointer-events: none;\n }\n", "logic-only"],
+        ["r13-3 control: attribute reordered past a context attribute", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <button\n-  disabled\n   onClick={x}\n+  disabled\n >Save</button>;\n", "logic-only"],
+        ["r13-3 control: element moved past an unrelated sibling keeps its utilities", "src/B.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button className=\"pointer-events-none\">a</button>\n   <span>x</span>\n+  <button className=\"pointer-events-none\">a</button>\n </div>;\n", "logic-only"],
+        ["r13-3 control: sibling inserted before an edited disabled input (text matches)", "src/B.tsx", "@@ -1,3 +1,4 @@\n export const A = () => <div>\n-  <input disabled className=\"a\" />\n+  <input className=\"n\" />\n+  <input disabled className=\"a\" />\n </div>;\n", "appearance-only"],
+        ["r13-3 insertSibling with an edited class: no unique match, fails toward interaction", "src/B.tsx", "@@ -1,3 +1,4 @@\n export const A = () => <div>\n-  <input disabled className=\"a\" />\n+  <input className=\"n\" />\n+  <input disabled className=\"b\" />\n </div>;\n", "interaction-affecting"],
+        ["r13-3 disabled moved between two multi-line <button openers", "src/B.tsx", "@@ -1,8 +1,8 @@\n export const A = () => <div>\n   <button\n-    disabled\n   >Save</button>\n   <button\n+    disabled\n   >Cancel</button>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 pointer-events moved out of &:hover into the parent rule", "src/app.css", "@@ -1,6 +1,6 @@\n .a {\n   &:hover {\n-    pointer-events: none;\n     color: red;\n   }\n+  pointer-events: none;\n }\n", "interaction-affecting"],
+        ["r13-4 pointer-events moved out of @media to a following rule", "src/app.css", "@@ -1,7 +1,7 @@\n @media (hover: hover) {\n   .a {\n-    pointer-events: none;\n     color: red;\n   }\n }\n+.a { pointer-events: none; }\n", "interaction-affecting"],
+        ["r13-4 pointer-events moved from .a to a following single-line .b", "src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n   color: red;\n }\n+.b { pointer-events: none; }\n", "interaction-affecting"],
+        ["r13-4 pointer-events moved between two single-line rules", "src/app.css", "@@ -1,2 +1,2 @@\n-.a { pointer-events: none; }\n-.b { color: red; }\n+.a { color: red; }\n+.b { pointer-events: none; }\n", "interaction-affecting"],
+        ["r13-4 disabled Save -> Cancel while a third button is added", "src/B.tsx", "@@ -1,4 +1,5 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Save</button>\n+  <button disabled>Cancel</button>\n+  <button>Help</button>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 Tailwind pointer-events-none moved while a third link is added", "src/B.tsx", "@@ -1,4 +1,5 @@\n export const A = () => <div>\n-  <a className=\"pointer-events-none\">x</a>\n-  <a className=\"\">y</a>\n+  <a className=\"\">x</a>\n+  <a className=\"pointer-events-none\">y</a>\n+  <a className=\"\">z</a>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 disabled sibling deleted and the remaining button gains disabled", "src/B.tsx", "@@ -1,4 +1,3 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button disabled>Cancel</button>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 pointer-events moved between &:hover blocks of two parents", "src/app.css", "@@ -1,8 +1,8 @@\n .a {\n   &:hover {\n-    pointer-events: none;\n   }\n }\n .b {\n   &:hover {\n+    pointer-events: none;\n   }\n }\n", "interaction-affecting"],
+        ["r13-4 pointer-events moved from a context rule to a renamed rule", "src/app.css", "@@ -1,6 +1,6 @@\n .a {\n-  pointer-events: none;\n }\n-.b {\n+.c {\n+  pointer-events: none;\n }\n", "interaction-affecting"],
+        ["r13-4 Vue :disabled moved to the sibling button", "src/C.vue", "@@ -1,5 +1,5 @@\n <template>\n   <div>\n-    <button :disabled=\"x\">a</button>\n-    <button>b</button>\n+    <button>a</button>\n+    <button :disabled=\"x\">b</button>\n   </div>\n", "interaction-affecting"],
+        ["r13-4 Svelte disabled moved to the sibling button", "src/C.svelte", "@@ -1,4 +1,4 @@\n <div>\n-  <button disabled={x}>a</button>\n-  <button>b</button>\n+  <button>a</button>\n+  <button disabled={x}>b</button>\n </div>\n", "interaction-affecting"],
+        ["r13-4 utility moved from a multi-line opener to a following element", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n   <button\n-    className=\"pointer-events-none\"\n     onClick={x}\n   >Save</button>\n+  <span className=\"pointer-events-none\">hint</span>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 disabled moved to a button nested one level deeper", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n   <section>\n+    <button disabled>Save</button>\n   </section>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 control: swapped siblings keep their own disabled", "src/B.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Cancel</button>\n+  <button disabled>Save</button>\n </div>;\n", "logic-only"],
+        ["r13-4 control: reorder inside a nested &:hover", "src/app.css", "@@ -1,6 +1,6 @@\n .a {\n   &:hover {\n-    pointer-events: none;\n     color: red;\n+    pointer-events: none;\n   }\n }\n", "logic-only"],
+        ["r13-4 control: attribute reordered in a multi-line opener with an arrow handler", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <div>\n   <button\n-    disabled\n     onClick={() => {\n       go();\n     }}\n+    disabled\n   >Save</button>\n </div>;\n", "logic-only"],
+        ["r13-4 control: sibling inserted, edited element still matches by stripped text", "src/B.tsx", "@@ -1,4 +1,5 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n+  <button>New</button>\n+  <button disabled>Save</button>\n   <button>Cancel</button>\n </div>;\n", "appearance-only"],
+      ];
+      for (const [label, file, body, expected] of OWNER_MATRIX) {
+        const res = classifyVisualDiff(mk(file, body));
+        assert.equal(res.bucket, expected, `owner matrix: ${label}`);
+        if (expected === "interaction-affecting") {
+          assert.ok(res.interactionAffectingReasons.length > 0, `owner matrix: ${label} names its reason`);
+        }
+      }
+      const attrMove = classifyVisualDiff(mk(OWNER_MATRIX[1][1], OWNER_MATRIX[1][2]));
+      assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)), "owner matrix: disabled move reports the added side");
     }
 
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);

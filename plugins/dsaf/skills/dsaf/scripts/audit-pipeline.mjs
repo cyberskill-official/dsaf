@@ -1309,6 +1309,7 @@ export function runAuditPipeline(optsArg = {}) {
     const skippedChecks = Array.isArray(opts.skippedChecks) ? [...opts.skippedChecks] : [];
     let runtime = null;
     let runtimePassed = true;
+    let runtimeExitStatus = null;
     let runtimeFileForDiff = null;
     if (runtimeExplicitlyForced && !runtimeSkippedByDiff) {
       const rtPath = outDir ? join(outDir, "runtime.json") : null;
@@ -1331,6 +1332,7 @@ export function runAuditPipeline(optsArg = {}) {
       const execSubScript = typeof opts._runSubScriptForTest === "function" ? opts._runSubScriptForTest : runSubScript;
       const rtRes = execSubScript("audit-runtime.mjs", rtArgs);
       runtimePassed = rtRes.status === 0;
+      runtimeExitStatus = rtRes.status;
       if (rtRes.error) {
         throw Object.assign(new Error(`runtime audit failed: ${rtRes.error.message}`), { exitCode: 3 });
       }
@@ -1903,6 +1905,21 @@ export function runAuditPipeline(optsArg = {}) {
         opts.failOnUnusedIgnores && ciGate.unusedIgnores > 0 && "unused-ignores",
       ],
     });
+    // A runtime target that could not be loaded (audit-runtime exit 3 with its report, `unanalysedTargets`) makes the
+    // whole run incomplete: exit 3, ahead of the gate's 1, as `dsaf runtime` itself does. Every report is still written.
+    const runtimeUnanalysed = runtime && Array.isArray(runtime.unanalysedTargets) ? runtime.unanalysedTargets.filter((u) => u && typeof u === "object") : [];
+    const runtimeCoverageStatus = runtime
+      ? runtimeUnanalysed.length > 0 || runtime.coverageStatus === "incomplete" || runtimeExitStatus === 3
+        ? "incomplete"
+        : typeof runtime.coverageStatus === "string"
+        ? runtime.coverageStatus
+        : null
+      : null;
+    if (runtimeCoverageStatus === "incomplete") {
+      ciVerdict.status = "incomplete";
+      ciVerdict.exitCode = 3;
+      ciVerdict.passed = false;
+    }
     if (absSarif) {
       writeValidatedOutputFile(
         absSarif,
@@ -1981,6 +1998,9 @@ export function runAuditPipeline(optsArg = {}) {
               ? { annotatedScreenshots: runtime.annotatedScreenshots }
               : {}),
             ...(runtime.lighthouse !== undefined ? { lighthouse: runtime.lighthouse } : {}),
+            ...(runtimeCoverageStatus ? { coverageStatus: runtimeCoverageStatus } : {}),
+            unanalysedTargets: runtimeUnanalysed,
+            needsReview: Array.isArray(runtime.needsReview) ? runtime.needsReview : [],
           }
         : null,
       figmaDiff: figmaDiff
@@ -2171,7 +2191,7 @@ export function renderCheckSummary(summary) {
   const cg = summary.ciGate || { floor: 0, reflex: 0 };
   const r = summary.recon || {};
   const d = summary.tokens?.drift || {};
-  const status = summary.passed ? "PASS" : "FAIL";
+  const status = summary.passed ? "PASS" : summary.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL";
   const complianceStr = d.tokenCompliancePct == null ? "N/A" : `${d.tokenCompliancePct}%`;
   const adoptPart =
     summary.adoption?.componentAdoptionPct != null ? ` · Adoption: ${summary.adoption.componentAdoptionPct}%` : "";
@@ -2207,6 +2227,12 @@ export function renderCheckSummary(summary) {
     // Vendored and generated files: one line, so moving their findings to Finish is never silent.
     if (cov.vendoredCount > 0) lines.push(formatVendoredSummary(cov));
     if (formatFileKindSummary(cov)) lines.push(formatFileKindSummary(cov));
+  }
+  const rtUnanalysed = summary.runtime?.unanalysedTargets || [];
+  if (rtUnanalysed.length > 0) {
+    lines.push(`Runtime: ${rtUnanalysed.length} target(s) not analysed, so the run is incomplete (exit 3)`);
+    for (const u of rtUnanalysed.slice(0, 5)) lines.push(`  - not analysed: ${String(u.target ?? "")} (${String(u.reason ?? "")})`);
+    if (rtUnanalysed.length > 5) lines.push(`  - … ${rtUnanalysed.length - 5} more in --json runtime.unanalysedTargets`);
   }
   if (summary.unknownValues?.count > 0) lines.push(`Unknown values: ${formatUnknownValues(summary.unknownValues)}`);
   const findings = summary.ciFindings || [];
@@ -2262,7 +2288,10 @@ export function renderAuditMarkdown(summary) {
     "",
     `- **Target:** ${formatMdCodeSpan(portableTargetPath(summary.target), false)}`,
     `- **Topology / Surface / Maturity:** \`Mode ${escCell(r.recommendedMode)}\` (${escCell(String(r.topologyLabel || "").replace(/^Mode\s+[SCP]\s+[—-]\s+/i, ""))}) | Surface: ${formatMdCodeSpan(r.surfaceMode || "persuade", false)} | ${formatMdCodeSpan(r.estimatedMaturity, false)} | \`T2-Mock required: ${Boolean(r.t2MockRequired)}\``,
-    `- **Pipeline Status:** ${summary.passed ? "PASS" : "FAIL"}`,
+    `- **Pipeline Status:** ${summary.passed ? "PASS" : summary.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL"}`,
+    ...(summary.runtime?.unanalysedTargets?.length > 0
+      ? [`- **Runtime targets not analysed:** ${summary.runtime.unanalysedTargets.map((u) => `${formatMdCodeSpan(String(u.target ?? ""), false)} (${escMdInline(String(u.reason ?? ""))})`).join(", ")}`]
+      : []),
     ...(summary.unknownValues?.count > 0 ? [`- **Unknown values:** ${formatUnknownValues(summary.unknownValues)}`] : []),
     `- **CI Gate & Waivers:** Floor=${cg.floor} · Reflex=${cg.reflex} · Finish=${cg.finish} · Waived=${cg.waived} (expired waivers=${cg.waiversExpired ?? 0}, expiring within 30 days=${cg.waiversExpiringSoon ?? 0}) · Unused Ignores=${cg.unusedIgnores}`,
     ...(summary.files?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdInline(formatVendoredSummary(summary.files).replace(/^Vendored: /, ""))}`] : []),

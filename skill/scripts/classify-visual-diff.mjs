@@ -7401,46 +7401,193 @@ function multisetSymmetricDiff(removedItems, addedItems, keyFn) {
   return { netRemoved, netAdded };
 }
 
-/**
- * Owner identity of each changed line in one side of a hunk. `anchor` is the nearest preceding block opener on that
- * side: a line ending in `{` (a CSS selector, an at-rule, a JS block) or a line whose last markup tag is left open
- * (`<button` with its attributes on the following lines), numbered by how often the same opener text appeared before
- * it. Ordinary context lines (`color: red;`, `<span>x</span>`, `onClick={x}`) never move the anchor, so reordering a
- * declaration or attribute inside one rule or element stays a no-op. `tag` is the first markup tag on the line and `ord`
- * the line's position among element openers with the same anchor and tag (context openers included, so both sides count
- * the same siblings). Moving `pointer-events: none` to another selector, or `disabled` from one <button> to its
- * sibling, changes that identity, so the move is not cancelled as a no-op. `counts` holds the opener totals per
- * anchor and tag, so a caller can tell when siblings were inserted or removed and positions are not comparable.
+/*
+ * Owner identity of changed lines (audit r13-4). Each side of a hunk is parsed into a tree of owners: CSS/JS blocks
+ * (a line ending in `{`), markup elements (a line whose first tag opens one), and single-line rules (`.b { ... }`).
+ * Context and changed lines both drive the tree. A block closes on a line starting with `}`; an element closes on its
+ * closing tag, on `/>`, or on the `>` that ends a multi-line opener when its closing tag follows on that line. Every
+ * changed line is owned by the element it starts or by the innermost open owner, so a declaration or attribute moved
+ * out of `&:hover { }`, an `@media` block or a sibling element changes owner, while a reorder inside one rule or one
+ * element does not.
+ *
+ * The two trees are then matched owner by owner (see matchOwnerChildren): same-kind siblings pair first by their text
+ * with interaction attributes and utilities stripped when that text is unique on both sides, then by position when
+ * both sides have the same number left. Anything left unpaired gets an identity that matches nothing on the other side,
+ * so an ambiguous move fails toward interaction-affecting: a false positive only runs extra runtime checks, a false
+ * negative skips them.
  */
+const OWNER_TAG_RE = /(?<=^|[\s(=:?,\[{!>&|])<([a-z][a-z0-9-]*|[A-Z][A-Za-z0-9_.]*)/g;
+const OWNER_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+// Attributes whose change the classifier reports (and event handlers, which say nothing about which element it is).
+const OWNER_STRIP_ATTR_RE =
+  /(^|\s)(?:(?:v-bind:|bind:|:)?(?:disabled|aria-disabled|aria-hidden|aria-readonly|tabindex|inert|readonly|style|sx|css)|(?:v-on:|on:|@)[\w.:-]+|on[A-Za-z]+(?=\s*=))(?:\s*=\s*(?:"[^"]*"|'[^']*'|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}|[^\s>]+))?(?=[\s/>]|$)/gi;
+
+function escapeOwnerRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Line text with interaction attributes and interaction utilities removed, whitespace collapsed. */
+function stripInteractionForIdentity(text) {
+  let s = String(text || "").replace(OWNER_STRIP_ATTR_RE, "$1");
+  s = s.replace(/[^\s"'`{}<>=]+/g, (tok) => (classifyTailwindToken(tok) ? "" : tok));
+  s = s.replace(/(^|\s)(?::class|class|className)\s*=\s*(?:""|''|\{\s*(?:""|''|``)?\s*\})/g, "$1");
+  return s.replace(/\s+/g, " ").replace(/\s+(?=\/?>)/g, "").trim();
+}
+
+function markupTagsOnLine(t) {
+  OWNER_TAG_RE.lastIndex = 0;
+  return [...t.matchAll(OWNER_TAG_RE)];
+}
+
+/** The last markup tag on the line is left open (`<button` with its attributes on the following lines). */
 function isUnclosedMarkupOpener(t) {
-  const opens = [...t.matchAll(/<\s*([A-Za-z][\w.:-]*)/g)];
+  const opens = markupTagsOnLine(t);
   if (opens.length === 0) return false;
   const last = opens[opens.length - 1];
   return !/>/.test(t.slice(last.index + last[0].length).replace(/=>/g, ""));
 }
 
-function annotateChangedLineOwners(stream, hunkContext) {
-  const owners = new Map();
-  const counts = new Map();
-  const openerSeen = new Map();
-  let anchor = String(hunkContext || "").trim();
+/** The line's first tag opens an element whose children follow on later lines (`<div>`, not `<br>` or `<a>x</a>`). */
+function opensMarkupContainer(t, match) {
+  const name = match[1];
+  if (OWNER_VOID_TAGS.has(name.toLowerCase())) return false;
+  const body = t.slice(match.index + match[0].length).replace(/=>/g, "  ");
+  const gt = body.indexOf(">");
+  if (gt === -1 || body[gt - 1] === "/") return false;
+  return !new RegExp(`</\\s*${escapeOwnerRe(name)}\\s*>`).test(body.slice(gt));
+}
+
+function buildOwnerTree(stream, hunkContext) {
+  const root = { kind: "root", group: "", text: "", children: [], id: String(hunkContext || "").trim() };
+  const newNode = (parent, fields) => {
+    const node = { children: [], text: "", ...fields };
+    parent.children.push(node);
+    return node;
+  };
+  // A hunk can start inside a block or element whose opener is above it: closing that leaves the context owner, so
+  // the root holds numbered segments and a closer with nothing open starts the next one.
+  const stack = [root, newNode(root, { kind: "segment", group: "segment" })];
+  const top = () => stack[stack.length - 1];
+  const nextSegment = () => {
+    stack.length = 1;
+    stack.push(newNode(root, { kind: "segment", group: "segment" }));
+  };
+  const lineOwners = new Map();
   for (const l of stream) {
     const t = String(l.text ?? "").trim();
-    const tag = (/<\s*([A-Za-z][\w.:-]*)/.exec(t) || [])[1] || "";
-    let ord = 0;
-    if (tag) {
-      const ordKey = `${anchor}\u0000${tag}`;
-      ord = counts.get(ordKey) || 0;
-      counts.set(ordKey, ord + 1);
+    // 1. Closers at the start of the line close their block before the line is attributed.
+    const braceRun = /^\}+/.exec(t);
+    if (braceRun) {
+      for (let i = 0; i < braceRun[0].length; i++) {
+        if (top().kind === "brace") stack.pop();
+        else if (top().kind === "segment") nextSegment();
+        else break;
+      }
     }
-    if (l.kind !== " ") owners.set(l.line, { anchor, tag, ord });
-    if (t && (/\{\s*$/.test(t) || isUnclosedMarkupOpener(t))) {
-      const seen = openerSeen.get(t) || 0;
-      openerSeen.set(t, seen + 1);
-      anchor = `${t}\u0000${seen}`;
+    const closeTag = /^<\/\s*([A-Za-z][\w.:-]*)/.exec(t);
+    if (closeTag) {
+      let j = stack.length - 1;
+      while (j > 1 && !(stack[j].kind === "markup" && stack[j].closeTag === closeTag[1])) j--;
+      if (j > 1) stack.length = j;
+      else nextSegment();
     }
+    // 2. The line's owner: the element it starts, its own single-line rule, or the innermost open owner.
+    const tags = markupTagsOnLine(t);
+    const first = tags[0];
+    let owner = top();
+    let elem = null;
+    if (first) {
+      elem = newNode(top(), { kind: "markup", group: `<${first[1]}`, text: stripInteractionForIdentity(t), closeTag: null, inOpener: false });
+      owner = elem;
+    } else if (/^[^{}<>]+\{[^{}]*\}\s*;?$/.test(t)) {
+      owner = newNode(top(), { kind: "rule", group: `{${t.slice(0, t.indexOf("{")).trim()}` });
+    } else if (top().kind === "markup" && top().inOpener && t) {
+      top().text += ` ${stripInteractionForIdentity(t)}`;
+    }
+    lineOwners.set(l.line, owner);
+    // 3. What the line leaves open for the following lines.
+    const cur = top();
+    if (!elem && cur.kind === "markup" && cur.inOpener) {
+      const body = t.replace(/=>/g, "  ");
+      const gt = body.indexOf(">");
+      if (gt !== -1) {
+        if (body[gt - 1] === "/" || new RegExp(`</\\s*${escapeOwnerRe(cur.closeTag)}\\s*>`).test(body.slice(gt))) stack.pop();
+        else cur.inOpener = false;
+      }
+    }
+    if (elem) {
+      if (isUnclosedMarkupOpener(t)) {
+        elem.inOpener = true;
+        elem.closeTag = tags[tags.length - 1][1];
+        stack.push(elem);
+      } else if (opensMarkupContainer(t, first)) {
+        elem.closeTag = first[1];
+        stack.push(elem);
+      }
+    }
+    if (/\{\s*$/.test(t)) stack.push(newNode(top(), { kind: "brace", group: `{${t}` }));
   }
-  return { owners, counts };
+  return { root, lineOwners };
+}
+
+function assignUnmatchedOwnerIds(node, id) {
+  node.id = id;
+  node.children.forEach((c, i) => assignUnmatchedOwnerIds(c, `${id}\u0001${i}`));
+}
+
+/** Pairs the children of two matched owners and gives each pair one identity; see the comment above OWNER_TAG_RE. */
+function matchOwnerChildren(oldKids, newKids, parentId) {
+  const groups = new Map();
+  const groupOf = (g) => {
+    if (!groups.has(g)) groups.set(g, { o: [], n: [] });
+    return groups.get(g);
+  };
+  for (const c of oldKids) groupOf(c.group).o.push(c);
+  for (const c of newKids) groupOf(c.group).n.push(c);
+  for (const [g, { o, n }] of groups) {
+    const base = `${parentId}\u0001${g}`;
+    const countBy = (list) => {
+      const m = new Map();
+      for (const c of list) m.set(c.text, (m.get(c.text) || 0) + 1);
+      return m;
+    };
+    const oc = countBy(o);
+    const nc = countBy(n);
+    const pairs = [];
+    const nUsed = new Set();
+    const oLeft = [];
+    for (const x of o) {
+      if (oc.get(x.text) === 1 && nc.get(x.text) === 1) {
+        const y = n.find((c) => c.text === x.text);
+        nUsed.add(y);
+        pairs.push([x, y]);
+      } else {
+        oLeft.push(x);
+      }
+    }
+    const nLeft = n.filter((c) => !nUsed.has(c));
+    if (oLeft.length === nLeft.length) {
+      oLeft.forEach((x, i) => pairs.push([x, nLeft[i]]));
+    } else {
+      oLeft.forEach((x, i) => assignUnmatchedOwnerIds(x, `${base}\u0002old${i}`));
+      nLeft.forEach((y, i) => assignUnmatchedOwnerIds(y, `${base}\u0002new${i}`));
+    }
+    pairs.forEach(([x, y], i) => {
+      const id = `${base}\u0003${i}`;
+      x.id = id;
+      y.id = id;
+      matchOwnerChildren(x.children, y.children, id);
+    });
+  }
+}
+
+/** Owner identity per changed line for both sides of one hunk: equal ids mean the same rule, block or element. */
+function annotateChangedLineOwners(oldStream, newStream, hunkContext) {
+  const oldTree = buildOwnerTree(oldStream, hunkContext);
+  const newTree = buildOwnerTree(newStream, hunkContext);
+  matchOwnerChildren(oldTree.root.children, newTree.root.children, oldTree.root.id);
+  const idOf = (tree) => (line) => tree.lineOwners.get(line)?.id ?? tree.root.id;
+  return { oldOwnerId: idOf(oldTree), newOwnerId: idOf(newTree) };
 }
 
 /* ---------- Main Classifier Engine ---------- */
@@ -7485,18 +7632,14 @@ export function classifyVisualDiff(diffText, opts = {}) {
         .filter((l) => l.kind === " " || l.kind === "+")
         .map((l) => ({ kind: l.kind, line: l.kind === "+" ? l.line : l.newLine, text: l.text }));
 
-      const oldOwners = annotateChangedLineOwners(oldStream, hunk.context);
-      const newOwners = annotateChangedLineOwners(newStream, hunk.context);
-      // Element identity uses the sibling position only when both sides hold the same number of openers with that anchor
-      // and tag; after an inserted or removed sibling, positions shift, so the identity falls back to anchor and tag.
-      const withOwner = (ev, side, other) => {
-        const o = side.owners.get(ev.line) || { anchor: "", tag: "", ord: 0 };
-        const ordKey = `${o.anchor}\u0000${o.tag}`;
-        const ordPart = (side.counts.get(ordKey) || 0) === (other.counts.get(ordKey) || 0) ? String(o.ord) : "*";
-        return { ...ev, ownerAnchor: o.anchor, ownerElement: `${o.anchor}\u0000${o.tag}\u0000${ordPart}` };
+      // One identity per owning rule, block or element, matched across the two sides (see buildOwnerTree).
+      const { oldOwnerId, newOwnerId } = annotateChangedLineOwners(oldStream, newStream, hunk.context);
+      const withOwner = (ev, ownerId) => {
+        const id = ownerId(ev.line);
+        return { ...ev, ownerAnchor: id, ownerElement: id };
       };
-      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwners, newOwners));
-      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwners, oldOwners));
+      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwnerId));
+      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwnerId));
 
       // Cancel lines that are whitespace-only moves inside the same owner (selector / block / context line) of the hunk.
       // A line moved under a different owner is a real change: `pointer-events: none` moved to another selector.
@@ -7636,7 +7779,7 @@ export function classifyVisualDiff(diffText, opts = {}) {
         );
       }
 
-      // Keyed by element identity (owner, tag, position): `disabled` moved from one <button> to its sibling is a change.
+      // Keyed by element identity: `disabled` moved from one <button> to its sibling is a change.
       const oldAttrs = filteredOldEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line, owner: e.ownerElement })));
       const newAttrs = filteredNewEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line, owner: e.ownerElement })));
       const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => `${a.owner}\u0000${a.raw}`);

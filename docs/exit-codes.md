@@ -9,10 +9,10 @@ Every DSAF command distinguishes cleanly between a passing check, a policy gate 
 | `0` | **Pass.** Zero findings active at or above the gated tier. | Continue pipeline. Inspect `coverageStatus` if strict coverage is required. |
 | `1` | **Gate failed.** Active findings at or above the gated tier, or an opt-in failure condition triggered. | Fail the job and inspect the findings report. |
 | `2` | **Usage, configuration, or input error.** Unknown flag, invalid flag value, missing target, malformed `dsaf.config.json` or `.dsaf/waivers.json`, overridden lock, or `--fail-on-new` without `--finding-baseline`. Zero files analyzed. | Fail the job and fix the invocation or policy file. |
-| `3` | **Incomplete execution.** An in-scope file was unreadable, crashed the parser, nested deeper than 256 levels, contained invalid token JSON, or terminated a worker process. Analyzed files are still reported, but the run is not a pass. | Fail the job. Inspect `files.failed` or run with `DSAF_DEBUG=1` for stack traces. |
+| `3` | **Incomplete execution.** An in-scope file was unreadable, crashed the parser, nested deeper than 256 levels, contained invalid token JSON, or terminated a worker process, or a runtime target of `--url`, `--routes` or `--storybook` could not be loaded. Analyzed files are still reported, but the run is not a pass. | Fail the job. Inspect `files.failed` or run with `DSAF_DEBUG=1` for stack traces. |
 | `129`, `130`, `143` | **Interrupted** by `SIGHUP`, `SIGINT`, or `SIGTERM` (forwarded to worker processes). | Treat as canceled run. |
 
-A gate failure takes precedence over an incomplete run: active gated findings alongside an unreadable file exit with `1`.
+A gate failure takes precedence over an incomplete static run: active gated findings alongside an unreadable file exit with `1`. A runtime target that could not be loaded is the exception: it exits `3` even when findings fail the gate (see [section 6](#_6-exit-codes-for-dsaf-runtime-dsaf-tokens-and-utility-commands)).
 
 With `--json`, runs exiting `2` or `3` prior to producing results print `{ "schema": "dsaf-error/1", "error": { "code", "message", "exitCode" } }` (`code` is `usage_or_input_error` or `internal_error`). Runs exiting `3` because individual files failed emit their normal result document with failing entries listed under `files.failed`.
 
@@ -84,7 +84,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 |---|---|---|
 | `dry_run` | Dry run requested. | `0` |
 | `hard_fail` | Active findings at or above the gated tier, or an opt-in `gateFailures` trigger. | `1` |
-| `incomplete` | One or more in-scope files failed analysis. | `3` |
+| `incomplete` | One or more in-scope files failed analysis. A runtime target of `--url`, `--routes` or `--storybook` that could not be loaded also sets `incomplete`, ahead of `hard_fail`. | `3` |
 | `soft_skip` | Browser verification skipped under `--allow-soft-skip`. | `0` (`1` as `hard_fail` with `--fail-on-soft-skip` or on protected branches) |
 | `no_files`, `partial` | Zero files analyzed, or some files skipped. | `0` (`1` with `--fail-on-unanalysed`) |
 | `success` | Clean, complete pass. | `0` |
@@ -113,7 +113,9 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 | `dsaf <command> --self-test` | Self-test passed | Self-test failed | Usage error, or the command's self-test suite is not installed: the suites are not part of the published package, so run them from a repository checkout | - |
 
-A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code.
+A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed, page crashed) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code. A runtime run with an unanalysed target always has `allPassed: false`.
+
+`dsaf check` and `dsaf audit` with `--url`, `--routes` or `--storybook` follow the same rule: when a runtime target cannot be loaded, the run exits `3` with `ciVerdict.status: "incomplete"`, ahead of a gate failure (`1`). Every report is still written, and `summary.runtime.unanalysedTargets`, `summary.runtime.coverageStatus` and `summary.runtime.needsReview` name what was not analysed. The text output reads `DSAF Check (INCOMPLETE)` and `audit-summary.md` reads `Pipeline Status: INCOMPLETE`.
 
 ## 7. Verified exit code behavior matrix
 

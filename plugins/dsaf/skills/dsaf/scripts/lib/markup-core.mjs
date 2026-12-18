@@ -6,9 +6,10 @@
  * Whether the open tag `text` ("<name ...>", ending in ">") closes itself, by the same reading as the attribute parser:
  * a "/" before ">" (JSX allows whitespace between them) self-closes unless it belongs to an unquoted attribute value,
  * which HTML ends only at whitespace or ">" (`<a href=/x/>` and `<a href=/x/ >` keep their content; `<br/>` and
- * `<img src=/a.png alt="x"/>` close). Quoted values and `{...}` expressions are skipped.
+ * `<img src=/a.png alt="x"/>` close). Quoted values and `{...}` expressions are skipped. Svelte (`svelte: true`) ends
+ * an unquoted value at an adjacent "/>" as well, so `<Comp prop=foo/>` closes there (`<Comp prop=foo/ >` does not).
  */
-export function openTagSelfCloses(text) {
+export function openTagSelfCloses(text, { svelte = false } = {}) {
   const s = String(text || "");
   let p = s.length - 1;
   if (s[p] !== ">") return false;
@@ -47,5 +48,5 @@ export function openTagSelfCloses(text) {
       }
     }
   }
-  return unquotedFrom === -1;
+  return unquotedFrom === -1 || (svelte && s[p + 1] === ">");
 }

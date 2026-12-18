@@ -1133,6 +1133,32 @@ export function runSelfTest({
     // 3 theme interpolations (color, background, border) + bg-[var()] + text-(--ink) + "background-color" = 6; padding,
     // p-[var()], text-(length:) and paddingTop are not colour; the non-theme outline-color interpolation is not a token.
     assert.equal(r13Mixed.drift.colorTokenRefs, 6, `Theme interpolations and colour utilities count, spacing does not: ${JSON.stringify(r13Mixed.drift)}`);
+    // Audit r13 round 4: the property look-back crosses `${...}` interpolations (balanced ones before the value, and the
+    // unclosed one the value sits in) instead of stopping at their braces.
+    const r13InterpDir = join(scratch, "r13-interp-refs");
+    mkdirSync(join(r13InterpDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13InterpDir, "src/B.tsx"),
+      [
+        'import styled from "styled-components";',
+        "export const B = styled.button`",
+        '  color: ${(p) => (p.ok ? "var(--fg-ok)" : "var(--fg-bad)")};',
+        '  background: ${(p) => (p.ok ? "#ffffff" : "#000000")};',
+        "`;",
+      ].join("\n") + "\n"
+    );
+    const r13Interp = scanTarget(r13InterpDir);
+    assert.equal(r13Interp.drift.colorTokenRefs, 2, `var() inside a styled ternary interpolation is a colour ref: ${JSON.stringify(r13Interp.drift)}`);
+    assert.equal(r13Interp.drift.tokenCompliancePct, 50, "Two colour var() refs and two hex literals are 50% compliance");
+    const r13TplDir = join(scratch, "r13-tpl-refs");
+    mkdirSync(join(r13TplDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13TplDir, "src/C.tsx"),
+      'export const C = () => <div style={{ background: `linear-gradient(${dir}, var(--g1), var(--g2))`, color: "#123456" }} />;\n'
+    );
+    const r13Tpl = scanTarget(r13TplDir);
+    assert.equal(r13Tpl.drift.colorTokenRefs, 2, `var() after a \${} in a JS style value is a colour ref: ${JSON.stringify(r13Tpl.drift)}`);
+    assert.equal(r13Tpl.drift.tokenCompliancePct, 66.7, "Two colour var() refs and one hex literal are 66.7% compliance");
     assert.equal(r14TokScan.drift.offGridSpacingHits, 2, "Multiline ternary JSX style spacing must flag both 13px and 17px");
 
     // Round 15 regressions (R15-A2-08, R15-A2-09, R15-A2-12):

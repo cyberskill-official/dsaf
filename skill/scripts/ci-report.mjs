@@ -916,7 +916,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "finish",
     defaultLevel: "note",
     shortDescription: "DESIGN.md top-level sections appear out of canonical specification order.",
-    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically.",
+    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically. Both refuse, and leave the file unchanged, while an HTML comment or code fence is left open: close it first.",
   },
   "dsaf/token-grade-contrast": {
     id: "dsaf/token-grade-contrast",
@@ -3887,7 +3887,7 @@ export function findSvgBlockRanges(src, options = {}) {
         let p = i - 1;
         while (p >= openStart && /\s/.test(s[p])) p--;
         // A "/" that ends an unquoted attribute value (`<svg data-x=/a/>`) does not close the tag.
-        return { end: i + 1, selfClosing: s[p] === "/" && openTagSelfCloses(s.slice(openStart, i + 1)) };
+        return { end: i + 1, selfClosing: s[p] === "/" && openTagSelfCloses(s.slice(openStart, i + 1), { svelte: sfcFlags.isSveltePath }) };
       } else if (!/\s/.test(ch)) {
         lastSig = ch;
       }
@@ -13523,7 +13523,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         rawTag,
         // A "/" that ends an unquoted attribute value (`<a href=/x/>`) keeps the element open (JSX has no unquoted
         // values, so this never changes a JSX tag).
-        selfClosing: lastSigTagChar === "/" && openTagSelfCloses(s.slice(ltIdx, j + 1)),
+        selfClosing: lastSigTagChar === "/" && openTagSelfCloses(s.slice(ltIdx, j + 1), { svelte: Boolean(fullCtx?.svelte) }),
         attrValueSpans,
         exprSpans,
       };
@@ -13537,7 +13537,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
 
 export function scanMarkupContexts(src, options = {}) {
   const s = String(src || "");
-  const { fp, isAstroPath, isMarkupSfc, braceExprs, mustacheExprs, allowJsx: allowJsxDefault } =
+  const { fp, isAstroPath, isSveltePath, isMarkupSfc, braceExprs, mustacheExprs, allowJsx: allowJsxDefault } =
     resolveMarkupSfcFlags(options);
   const openTags = [];
   const proseSpans = [];
@@ -13835,7 +13835,8 @@ export function scanMarkupContexts(src, options = {}) {
             continue;
           }
         }
-        const tagObj = parseMarkupOpenTagCore(s, i, braceExprs, true);
+        // Svelte ends an unquoted attribute value at "/>" (`<Comp prop=foo/>` closes itself).
+        const tagObj = parseMarkupOpenTagCore(s, i, braceExprs, true, isSveltePath ? { svelte: true } : null);
         if (tagObj) {
           flushText(i);
           openTags.push(tagObj);

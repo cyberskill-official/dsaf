@@ -8,13 +8,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installSkills } from "./install-skill.mjs";
 
 export async function runSelfTest({
   UPDATE_MODULE_URL,
+  annualTagCheckEnv,
   classifyPathMcpEntry,
   collectMcpTargets,
   inspectGuardrails,
@@ -1727,6 +1728,52 @@ export async function runSelfTest({
       if (linked) {
         const linkRes = await runUpdate(linkRepo, { home: fakeHome, cachePath: join(scratch, "r13-3-link.json"), offline: true });
         assert.equal(linkRes.workflows[0].status, "up_to_date", "r13-3: hardlinked up-to-date floating workflow is left alone");
+      }
+      // Audit r13-4: a hardlinked floating-only workflow is checked before the fetch, but fails the run only once the
+      // newer annual line is confirmed (it is then about to be rewritten); with an unconfirmed tag it is left alone.
+      const linkOldRepo = join(scratch, "r13-4-hardlink-older");
+      mkdirSync(join(linkOldRepo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(linkOldRepo, "ci"), { recursive: true });
+      const linkOldOrig = "steps:\n  - uses: cyberskill-official/dsaf@v2020\n";
+      writeFileSync(join(linkOldRepo, "ci/dsaf.yml"), linkOldOrig);
+      let linkedOld = false;
+      try {
+        linkSync(join(linkOldRepo, "ci/dsaf.yml"), join(linkOldRepo, ".github/workflows/dsaf.yml"));
+        linkedOld = true;
+      } catch {}
+      if (linkedOld) {
+        const unconfirmed = await runUpdate(linkOldRepo, { home: fakeHome, cachePath: join(scratch, "r13-4-link-a.json"), fetchImpl: newerFetch, annualTagExists: async () => false });
+        assert.equal(unconfirmed.workflows[0].status, "up_to_date", "r13-4: unconfirmed line leaves a hardlinked floating workflow alone");
+        const linkAsked = [];
+        await assert.rejects(
+          () => runUpdate(linkOldRepo, { home: fakeHome, cachePath: join(scratch, "r13-4-link-b.json"), fetchImpl: newerFetch, annualTagExists: async (t) => (linkAsked.push(t), true) }),
+          /hard|link|regular file/i,
+          "r13-4: a confirmed rewrite of a hardlinked workflow is refused"
+        );
+        assert.ok(linkAsked.length > 0, "r13-4: the refusal comes only after the annual line is confirmed");
+        assert.equal(readFileSync(join(linkOldRepo, "ci/dsaf.yml"), "utf8"), linkOldOrig, "r13-4: the hardlinked file is not written");
+        const dryLink = runUpdate(linkOldRepo, { dryRun: true, home: fakeHome, cachePath: join(scratch, "r13-4-link-c.json"), fetchImpl: newerFetch, annualTagExists: async () => true });
+        await assert.rejects(() => dryLink, /hard|link|regular file/i, "r13-4: dry-run reports the same refusal");
+      }
+      // Audit r13-4: the tag check never prompts and never follows the user's URL rewrites (insteadOf -> SSH).
+      {
+        const saved = { GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS, GIT_DIR: process.env.GIT_DIR, GIT_SSH: process.env.GIT_SSH };
+        process.env.GIT_CONFIG_PARAMETERS = "'url." + "git" + "@" + "github.com:.insteadof'='https://github.com/'";
+        process.env.GIT_DIR = "/somewhere/.git";
+        process.env.GIT_SSH = "/usr/bin/ssh";
+        try {
+          const env = annualTagCheckEnv();
+          assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+          assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+          assert.equal(env.GIT_CONFIG_GLOBAL, devNull);
+          assert.equal(env.GIT_SSH_COMMAND, "ssh -oBatchMode=yes");
+          for (const k of ["GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_SSH"]) assert.equal(env[k], undefined, `r13-4: ${k} is dropped`);
+        } finally {
+          for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+        }
       }
     }
 
