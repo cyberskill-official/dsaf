@@ -8835,13 +8835,20 @@ export function runSelfTest({
         const c1201Style8k = `<style data-x={${"a = /[ ".repeat(8000)}}></style>\n`;
         const c1201UnclosedStyle8k = `<style data-x={${"a = /[ ".repeat(8000)}`;
 
-        const tPlain4k0 = performance.now();
-        assert.equal(stripCommentsPreservingLines(c1201Plain4k, { filePath: "c1201.js" }), c1201Plain4k);
-        const tPlain4k = performance.now() - tPlain4k0;
-
-        const tPlain16k0 = performance.now();
-        assert.equal(stripCommentsPreservingLines(c1201Plain16k, { filePath: "c1201.js" }), c1201Plain16k);
-        const tPlain16k = performance.now() - tPlain16k0;
+        // Best of three runs on distinct inputs (a leading-space prefix defeats the memo cache), so one GC pause or
+        // JIT warm-up on a loaded CI runner cannot fail the scaling ratio. A quadratic scan still fails it by far.
+        const c1201Best = (body) => {
+          let best = Infinity;
+          for (let i = 0; i < 3; i++) {
+            const src = " ".repeat(i) + body;
+            const t0 = performance.now();
+            assert.equal(stripCommentsPreservingLines(src, { filePath: "c1201.js" }), src);
+            best = Math.min(best, performance.now() - t0);
+          }
+          return best;
+        };
+        const tPlain4k = c1201Best(c1201Plain4k);
+        const tPlain16k = c1201Best(c1201Plain16k);
         assert.ok(tPlain16k < 2500, `C12-01: 16k plain .js unclosed /[ must finish in <2500ms, got ${tPlain16k.toFixed(1)}ms`);
         assert.ok(
           tPlain16k < 8 * Math.max(tPlain4k, 10),
