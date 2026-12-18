@@ -9321,33 +9321,52 @@ function declarationBefore(head) {
  * and the directive must sit inside an open start tag: a `>` outside quotes and braces between the last `<tag` and the
  * directive (`<p>Use style:color={ ...`, a `<script>` body) means it is text, not an attribute. The expression itself may
  * span lines and hold `>` (`n > 5 ? ...`, `() => ...`), so neither stops the scan; the 240-char head is the cap.
- * A tag start is a `<letter` at the head's start or after whitespace, `>` or `}`, so `a<b`, `fn<Bar>` and `"<b>` are not
- * one. With no tag start in the head (a start tag longer than the head) the check is skipped and the directive counts.
+ * Tag starts and ends are found outside quotes and braces, so `a<b` and `fn<Bar>` in an expression and `"<b>"` in a value
+ * are neither. The directive is an attribute when the last tag start follows the last tag end; with a tag end and no
+ * later start it is text (`<p>Use ...`, `</em> use ...`), and with neither (a start tag longer than the head) it counts.
  * An arrow `=>` and a `>` inside `[...]` (Tailwind `[&>svg]:size-4`) do not close the tag.
  */
 function svelteStyleDirectiveExprProp(head) {
   let last = null;
   for (const m of head.matchAll(/(?<![\w-])style:(-{0,2}[a-z][a-z0-9-]*)(?:\|important)?\s*=\s*["']?\{/g)) last = m;
   if (!last) return null;
-  let tagStart = -1;
-  for (const t of head.slice(0, last.index).matchAll(/(?<![^\s>}])<[A-Za-z]/g)) tagStart = t.index;
-  if (tagStart >= 0) {
-    let quoteT = null;
-    let depthT = 0;
-    let bracketT = 0;
-    for (let i = tagStart + 1; i < last.index; i++) {
-      const c = head[i];
-      if (quoteT) {
-        if (c === "\\") i++;
-        else if (c === quoteT) quoteT = null;
-      } else if (c === '"' || c === "'" || (c === "`" && depthT > 0)) quoteT = c;
-      else if (c === "{") depthT++;
-      else if (c === "}") depthT = Math.max(0, depthT - 1);
-      else if (c === "[") bracketT++;
-      else if (c === "]") bracketT = Math.max(0, bracketT - 1);
-      else if (c === ">" && depthT === 0 && bracketT === 0 && head[i - 1] !== "=") return null;
+  // One forward pass to the directive: braces, brackets and quotes are tracked with depth clamped at 0, so a head that
+  // starts mid-span degrades gracefully (an unmatched `}` discards what came before it). At brace depth 0 outside quotes, a `<letter` is a tag start and a `>` (not `=>`,
+  // not inside `[...]`) is a tag end. Quotes open only inside a tag or an expression, so an apostrophe in text does not.
+  let lastStart = -1;
+  let lastEnd = -1;
+  let inTag = true;
+  let quoteT = null;
+  let depthT = 0;
+  let bracketT = 0;
+  for (let i = 0; i < last.index; i++) {
+    const c = head[i];
+    if (quoteT) {
+      if (c === "\\") i++;
+      else if (c === quoteT) quoteT = null;
+    } else if (c === "{") depthT++;
+    else if (c === "}" && depthT > 0) depthT--;
+    else if (c === "}") {
+      // An unmatched `}`: the head started inside an expression, so tag starts and ends seen so far are not markup.
+      lastStart = -1;
+      lastEnd = -1;
+      inTag = true;
+    } else if (depthT > 0) {
+      if (c === '"' || c === "'" || c === "`") quoteT = c;
+    } else if (c === "<" && /[A-Za-z]/.test(head[i + 1] || "")) {
+      lastStart = i;
+      inTag = true;
+      bracketT = 0;
+    } else if (!inTag) continue;
+    else if (c === '"' || c === "'") quoteT = c;
+    else if (c === "[") bracketT++;
+    else if (c === "]") bracketT = Math.max(0, bracketT - 1);
+    else if (c === ">" && bracketT === 0 && head[i - 1] !== "=") {
+      lastEnd = i;
+      inTag = false;
     }
   }
+  if (lastEnd > lastStart) return null;
   let depth = 1;
   let quote = null;
   for (let i = last.index + last[0].length; i < head.length; i++) {

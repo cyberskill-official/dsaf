@@ -8328,30 +8328,37 @@ function interactivityTextFlips(olds, news, reported) {
   // but different text. An unrelated button added elsewhere no longer balances a button that turned div.
   const opener = (x) => x.sident.slice(0, x.sident.indexOf(">") + 1);
   const relabelKey = (x) => `${x.name}\u0002${x.pid}\u0002${opener(x)}`;
-  const oldLive = new Map();
-  for (const x of olds) {
-    if (roleOf(x) !== true) continue;
-    const k = relabelKey(x);
-    if (!oldLive.has(k)) oldLive.set(k, new Set());
-    oldLive.get(k).add(textOf(x));
-  }
-  let sameCount = false;
-  for (const y of news) {
-    if (roleOf(y) !== true) continue;
-    const ts = oldLive.get(relabelKey(y));
-    if (ts && (ts.size > 1 || !ts.has(textOf(y)))) {
-      sameCount = true;
-      break;
+  // Audit r13-15: per element, not per diff: one relabel elsewhere no longer exempts every text. Per key, the count of
+  // interactive changed elements and their texts on each side.
+  const live = (list) => {
+    const m = new Map();
+    for (const x of list) {
+      if (roleOf(x) !== true) continue;
+      const k = relabelKey(x);
+      if (!m.has(k)) m.set(k, { count: 0, texts: new Set() });
+      const e = m.get(k);
+      e.count++;
+      e.texts.add(textOf(x));
     }
-  }
+    return m;
+  };
+  const oldLive = live(olds);
+  const newLive = live(news);
+  // `x` was relabelled: the other side holds as many interactive elements under its key, none with its text.
+  const relabelled = (x, mine, theirs) => {
+    const k = relabelKey(x);
+    const a = mine.get(k);
+    const b = theirs.get(k);
+    return !!a && !!b && a.count === b.count && !b.texts.has(textOf(x));
+  };
   const out = [];
   for (const [t, o] of om) {
     const n = nm.get(t);
     if (!n || o.unknown !== n.unknown) continue;
     let mv = null;
-    if (o.on && !n.on && n.off && !(o.off && sameCount))
+    if (o.on && !n.on && n.off && !(o.off && relabelled(o.on, oldLive, newLive)))
       mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
-    else if (n.on && !o.on && o.off && !(n.off && sameCount))
+    else if (n.on && !o.on && o.off && !(n.off && relabelled(n.on, newLive, oldLive)))
       mv = { oldLine: o.off.line, newLine: n.on.line, gains: true, fromTag: o.off.name, toTag: n.on.name };
     if (!mv || (reported.has(`o${mv.oldLine}`) && reported.has(`n${mv.newLine}`))) continue;
     reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);

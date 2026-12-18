@@ -1250,6 +1250,18 @@ export function runSelfTest({
       ["class-dir-lt-gt", `<span class:x={a<b && c>d} style:color={x ?? "var(--c)"}>x</span>`, 1],
       ["generic-attr", `<span use:act={fn<Bar>} style:color={x ?? "var(--c)"}>x</span>`, 1],
       ["title-markup", `<span title="<b>hi</b>" style:color={x ?? "var(--c)"}>x</span>`, 1],
+      // A start tag right after text or punctuation is still a tag; a closing tag alone before the phrase makes it text.
+      ["after-word", `<p>Total<strong style:color={x ?? "var(--c)"}>x</strong></p>`, 1],
+      ["label-input", `<label>Name<input style:color={x ?? "var(--c)"} /></label>`, 1],
+      ["after-comma", `<p>Hello,<span style:color={x ?? "var(--c)"}>x</span></p>`, 1],
+      ["after-colon", `<p>Total:<span style:color={x ?? "var(--c)"}>x</span></p>`, 1],
+      ["after-entity", `<p>Price&nbsp;<span style:color={x ?? "var(--c)"}>x</span></p>`, 1],
+      ["after-paren", `<p>(<span style:color={x ?? "var(--c)"}>x</span>)</p>`, 1],
+      ["after-dquote", `<p>"<span style:color={x ?? "var(--c)"}>x</span>"</p>`, 1],
+      ["after-squote", `<p>'<span style:color={x ?? "var(--c)"}>x</span>'</p>`, 1],
+      ["after-backtick", "<p>`<span style:color={x ?? \"var(--c)\"}>x</span>`</p>", 1],
+      ["apostrophe-text", `<p>Don't</p><span style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["closing-tag-only-prose", `${"word ".repeat(50)}</em> use style:color={x ?? "var(--c)"} here`, 0],
     ];
     for (const [name, src, want, file = "a.svelte"] of r13SvCases) {
       const svDir = join(scratch, `r13-sv-${name}`);

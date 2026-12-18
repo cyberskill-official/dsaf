@@ -3443,7 +3443,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11, r13-12, r13-13, r13-14). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11, r13-12, r13-13, r13-14, r13-15). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3634,6 +3634,9 @@ export function runSelfTest({
         ["r13-14 hunk starts inside an sx object: pointerEvents changed under '&:hover': open ? {","src/B.tsx","@@ -20,6 +20,6 @@\n     p: 2,\n     '&:hover': open ? {\n-      pointerEvents: 'auto',\n+      pointerEvents: 'none',\n     } : {},\n   }}>\n     <Button onClick={go}>Go</Button>\n","interaction-affecting"],
         ["r13-14 control: hunk starts inside an onClick handler: setStyle({ display }) value changed","src/B.tsx","@@ -20,6 +20,6 @@\n       setOpen(false);\n-      setStyle({ display: 'flex' });\n+      setStyle({ display: 'grid' });\n     }}\n   >\n     Close\n   </button>\n","logic-only"],
         ["r13-14 control: hunk starts inside Chart.js v2 options: xAxes[0].display toggled","src/B.tsx","@@ -20,7 +20,7 @@\n       scales: {\n         xAxes: [{\n-          display: true,\n+          display: false,\n         }],\n       },\n     }}\n   />\n","logic-only"],
+        ["r13-15 link turned span while a sibling link (distinct href) is relabelled and a same-text span deleted","src/B.tsx","@@ -1,9 +1,8 @@\n export const A = () => <div>\n   <nav>\n-    <a className=\"l\" href=\"/save\">Save</a>\n-    <a className=\"l\" href=\"/docs\">Docs</a>\n+    <span className=\"l\">Save</span>\n+    <a className=\"l\" href=\"/docs\">Help</a>\n   </nav>\n   <p>\n-    <span>Save</span>\n   </p>\n </div>;\n","interaction-affecting"],
+        ["r13-15 link turned span while a sibling link (identical opener) is relabelled and a same-text span deleted","src/B.tsx","@@ -1,9 +1,8 @@\n export const A = () => <div>\n   <nav>\n-    <a href=\"/s\">Save</a>\n-    <a href=\"/s\">Docs</a>\n+    <span>Save</span>\n+    <a href=\"/s\">Help</a>\n   </nav>\n   <p>\n-    <span>Save</span>\n   </p>\n </div>;\n","interaction-affecting"],
+        ["r13-15 control: link relabelled to the text of a restyled span","src/B.tsx","@@ -1,6 +1,6 @@\n export const A = () => <div>\n   <nav>\n-    <a className=\"l\" href=\"/docs\">Docs</a>\n+    <a className=\"l\" href=\"/docs\">Help</a>\n   </nav>\n-  <span>Help</span>\n+  <span className=\"b\">Help</span>\n </div>;\n","appearance-only"],
       ];
       for (const [label, file, body, expected] of OWNER_MATRIX) {
         const res = classifyVisualDiff(mk(file, body));
