@@ -8477,6 +8477,13 @@ function interactivityTextFlips(olds, news, reported) {
           const pos = (idx, z) => idx.ord.get(z.apid)?.get(String(z.fpid));
           if (pos(mineIdx, x) !== pos(theirIdx, b.el)) return false;
           if (!(dir === "o" ? samePositions(t, x.apid, b.el.apid) : samePositions(t, b.el.apid, x.apid))) return false;
+          // Audit r13-23: positions alone only for wrappers renamed alike (the parent's own line matches). A wrapper whose
+          // own line changed keeps the r13-21 rule, so a card that lost its button while a new card is added in front
+          // is still a flip.
+          if (KEYS[i].offs !== "qoffs") {
+            const only = (idx, z) => { const s = idx.get(t).aParents?.get(z.apid); return !s || (s.size === 1 && s.has(pos(idx, z))); };
+            if (!only(mineIdx, x) || !only(theirIdx, b.el)) return false;
+          }
         }
         return stayedFor(t, dir, mineIdx, theirIdx, KEYS[i].offs);
       }
