@@ -8316,7 +8316,12 @@ function interactivityTextFlips(olds, news, reported) {
         continue;
       }
       if (r) e.on ||= x;
-      else e.off ||= x;
+      else {
+        e.off ||= x;
+        // Audit r13-16: every non-interactive element of the text by tag and parent, counted.
+        const k = `${x.name}\u0002${x.pid}`;
+        (e.offs ||= new Map()).set(k, (e.offs.get(k) || 0) + 1);
+      }
     }
     return m;
   };
@@ -8344,21 +8349,32 @@ function interactivityTextFlips(olds, news, reported) {
   };
   const oldLive = live(olds);
   const newLive = live(news);
-  // `x` was relabelled: the other side holds as many interactive elements under its key, none with its text.
-  const relabelled = (x, mine, theirs) => {
+  // `x` was relabelled: the other side holds interactive elements under its key, none with its text, and either as many
+  // of them or (audit r13-16) every same-text non-interactive element on the other side stayed in place (same tag and
+  // parent, counted), so the text has no new non-interactive element for `x` to have turned into. A relabel beside an
+  // added or deleted identical-opener sibling no longer reads as a flip into a restyled same-text heading.
+  const stayed = (mineOffs, theirOffs) => {
+    if (!theirOffs) return true;
+    if (!mineOffs) return false;
+    for (const [k, c] of theirOffs) if ((mineOffs.get(k) || 0) < c) return false;
+    return true;
+  };
+  const relabelled = (x, mine, theirs, mineIdx, theirIdx) => {
     const k = relabelKey(x);
     const a = mine.get(k);
     const b = theirs.get(k);
-    return !!a && !!b && a.count === b.count && !b.texts.has(textOf(x));
+    const t = textOf(x);
+    if (!a || !b || b.texts.has(t)) return false;
+    return a.count === b.count || stayed(mineIdx.get(t).offs, theirIdx.get(t).offs);
   };
   const out = [];
   for (const [t, o] of om) {
     const n = nm.get(t);
     if (!n || o.unknown !== n.unknown) continue;
     let mv = null;
-    if (o.on && !n.on && n.off && !(o.off && relabelled(o.on, oldLive, newLive)))
+    if (o.on && !n.on && n.off && !(o.off && relabelled(o.on, oldLive, newLive, om, nm)))
       mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
-    else if (n.on && !o.on && o.off && !(n.off && relabelled(n.on, newLive, oldLive)))
+    else if (n.on && !o.on && o.off && !(n.off && relabelled(n.on, newLive, oldLive, nm, om)))
       mv = { oldLine: o.off.line, newLine: n.on.line, gains: true, fromTag: o.off.name, toTag: n.on.name };
     if (!mv || (reported.has(`o${mv.oldLine}`) && reported.has(`n${mv.newLine}`))) continue;
     reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);

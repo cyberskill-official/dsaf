@@ -9366,7 +9366,7 @@ function svelteStyleDirectiveExprProp(head) {
       inTag = false;
     }
   }
-  if (lastEnd > lastStart) return null;
+  if (!quoteT && lastEnd > lastStart) return null;
   let depth = 1;
   let quote = null;
   for (let i = last.index + last[0].length; i < head.length; i++) {

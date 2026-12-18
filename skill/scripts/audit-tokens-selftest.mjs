@@ -1262,6 +1262,10 @@ export function runSelfTest({
       ["after-backtick", "<p>`<span style:color={x ?? \"var(--c)\"}>x</span>`</p>", 1],
       ["apostrophe-text", `<p>Don't</p><span style:color={x ?? "var(--c)"}>x</span>`, 1],
       ["closing-tag-only-prose", `${"word ".repeat(50)}</em> use style:color={x ?? "var(--c)"} here`, 0],
+      // A lone quote in a regex literal inside braces leaves the quote open: the check fails open, not closed.
+      ["regex-sq-in-expr", `<div>{name.replace(/'/g, "")}</div>\n<span style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["regex-dq-in-expr", `<p>{t.match(/"/) ? 1 : 0}</p><span style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["regex-sq-in-script", `<script>\n  const big = n > 3;\n  function q(s) { return s.split(/'/); }\n</script>\n<span style:color={x ?? "var(--c)"}>x</span>`, 1],
     ];
     for (const [name, src, want, file = "a.svelte"] of r13SvCases) {
       const svDir = join(scratch, `r13-sv-${name}`);
