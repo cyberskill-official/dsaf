@@ -8340,21 +8340,32 @@ function interactivityTextFlips(olds, news, reported) {
   // Audit r13-14: a relabel, not a global count: an old and a new interactive element with one tag, parent and opener
   // but different text. An unrelated button added elsewhere no longer balances a button that turned div.
   const opener = (x) => x.sident.slice(0, x.sident.indexOf(">") + 1);
-  const relabelKey = (x) => `${x.name}\u0002${x.fpid}\u0002${opener(x)}`;
+  // Audit r13-20: the keys tried in order, each only when the one before found no counterpart on the other side. The
+  // parent is the flip parent first, then the line's parent (an inline element's owner is itself changed, and a changed
+  // owner such as an `<li>` beside an added one, or a renamed wrapper, does not always pair across the sides). Last, by
+  // tag and parent without the opener (a relabel that also edited the class), only with as many interactive elements
+  // of that key on each side and every same-text non-interactive element of the other side in place.
+  const KEYS = [
+    { key: (x) => `${x.name}\u0002${x.fpid}\u0002${opener(x)}`, pid: (x) => x.fpid },
+    { key: (x) => `${x.name}\u0002${x.pid}\u0002${opener(x)}`, pid: (x) => x.pid },
+    { key: (x) => `${x.name}\u0002${x.fpid}`, pid: (x) => x.fpid, strict: true },
+    { key: (x) => `${x.name}\u0002${x.pid}`, pid: (x) => x.pid, strict: true },
+  ];
   // Audit r13-15: per element, not per diff: one relabel elsewhere no longer exempts every text. Per key, the count of
   // interactive changed elements and their texts on each side.
-  const live = (list) => {
-    const m = new Map();
-    for (const x of list) {
-      if (roleOf(x) !== true) continue;
-      const k = relabelKey(x);
-      if (!m.has(k)) m.set(k, { count: 0, texts: new Set() });
-      const e = m.get(k);
-      e.count++;
-      e.texts.add(textOf(x));
-    }
-    return m;
-  };
+  const live = (list) =>
+    KEYS.map(({ key }) => {
+      const m = new Map();
+      for (const x of list) {
+        if (roleOf(x) !== true) continue;
+        const k = key(x);
+        if (!m.has(k)) m.set(k, { count: 0, texts: new Set() });
+        const e = m.get(k);
+        e.count++;
+        e.texts.add(textOf(x));
+      }
+      return m;
+    });
   const oldLive = live(olds);
   const newLive = live(news);
   // `x` was relabelled: the other side holds interactive elements under its key, none with its text, and either as many
@@ -8367,20 +8378,32 @@ function interactivityTextFlips(olds, news, reported) {
     for (const [k, c] of theirOffs) if ((mineOffs.get(k) || 0) < c) return false;
     return true;
   };
+  // Audit r13-20: depends only on the text and the direction, so computed once per text (linear overall).
+  const stayedMemo = new Map();
+  const stayedFor = (t, dir, mineIdx, theirIdx) => {
+    const k = `${dir}\u0002${t}`;
+    if (!stayedMemo.has(k)) stayedMemo.set(k, stayed(mineIdx.get(t).offs, theirIdx.get(t).offs));
+    return stayedMemo.get(k);
+  };
   const relabelled = (x, mine, theirs, mineIdx, theirIdx) => {
-    const k = relabelKey(x);
-    const a = mine.get(k);
-    const b = theirs.get(k);
     const t = textOf(x);
-    if (!a || !b || b.texts.has(t)) return false;
-    if (a.count === b.count) return true;
-    // Audit r13-17: a same-text non-interactive element in x's own parent on the other side may be x itself turned
-    // inert while a sibling of that text was deleted or added, so the counted stay-in-place test does not apply.
-    // Audit r13-18: the other side only. One on x's own side is never x, so a deleted same-text hint beside x does not
-    // make a flip into an element in another parent any likelier than the plain relabel control.
-    const ti = theirIdx.get(t);
-    if (ti.offPids?.has(String(x.fpid))) return false;
-    return stayed(mineIdx.get(t).offs, ti.offs);
+    const dir = mine === oldLive ? "o" : "n";
+    for (let i = 0; i < KEYS.length; i++) {
+      const k = KEYS[i].key(x);
+      const a = mine[i].get(k);
+      const b = theirs[i].get(k);
+      if (!a || !b) continue;
+      if (b.texts.has(t)) return false;
+      if (KEYS[i].strict) return a.count === b.count && stayedFor(t, dir, mineIdx, theirIdx);
+      if (a.count === b.count) return true;
+      // Audit r13-17: a same-text non-interactive element in x's own parent on the other side may be x itself turned
+      // inert while a sibling of that text was deleted or added, so the counted stay-in-place test does not apply.
+      // Audit r13-18: the other side only. One on x's own side is never x, so a deleted same-text hint beside x does not
+      // make a flip into an element in another parent any likelier than the plain relabel control.
+      if (theirIdx.get(t).offPids?.has(String(KEYS[i].pid(x)))) return false;
+      return stayedFor(t, dir, mineIdx, theirIdx);
+    }
+    return false;
   };
   const out = [];
   for (const [t, o] of om) {
