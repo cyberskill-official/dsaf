@@ -8326,6 +8326,14 @@ function interactivityTextFlips(olds, news, reported) {
   const roleOf = (x) => (x.editable ? true : x.interactive);
   const index = (list) => {
     const m = new Map();
+    // Audit r13-22: each parent's ordinal among the parents of the changed elements under its anchor, in source order,
+    // so unpaired sibling wrappers (or own-line list items) can be matched across the sides by position.
+    const ord = (m.ord = new Map());
+    for (const x of list) {
+      if (!ord.has(x.apid)) ord.set(x.apid, new Map());
+      const o = ord.get(x.apid);
+      if (!o.has(String(x.fpid))) o.set(String(x.fpid), o.size);
+    }
     for (const x of list) {
       const t = textOf(x);
       const r = roleOf(x);
@@ -8358,7 +8366,7 @@ function interactivityTextFlips(olds, news, reported) {
         (e.qoffs ||= new Map()).set(qk, (e.qoffs.get(qk) || 0) + 1);
         const ap = (e.aParents ||= new Map());
         if (!ap.has(x.apid)) ap.set(x.apid, new Set());
-        ap.get(x.apid).add(String(x.fpid));
+        ap.get(x.apid).add(ord.get(x.apid).get(String(x.fpid)));
       }
     }
     return m;
@@ -8435,6 +8443,20 @@ function interactivityTextFlips(olds, news, reported) {
     if (!stayedMemo.has(k)) stayedMemo.set(k, stayed(mineIdx.get(t)[offs], theirIdx.get(t)[offs]));
     return stayedMemo.get(k);
   };
+  // Audit r13-22: the ordinal sets of the same-text non-interactive elements under an anchor, compared once per text
+  // and anchor pair (old against new, so symmetric in direction).
+  const posMemo = new Map();
+  const samePositions = (t, ap, bp) => {
+    const k = `${t}\u0002${ap}\u0002${bp}`;
+    if (!posMemo.has(k)) {
+      const sa = om.get(t)?.aParents?.get(ap);
+      const sb = nm.get(t)?.aParents?.get(bp);
+      let eq = (sa?.size || 0) === (sb?.size || 0);
+      if (eq && sa) for (const v of sa) if (!sb.has(v)) { eq = false; break; }
+      posMemo.set(k, eq);
+    }
+    return posMemo.get(k);
+  };
   const relabelled = (x, mine, theirs, mineIdx, theirIdx) => {
     const t = textOf(x);
     const dir = mine === oldLive ? "o" : "n";
@@ -8446,12 +8468,15 @@ function interactivityTextFlips(olds, news, reported) {
       if (b.texts.has(t)) return false;
       if (KEYS[i].strict) {
         if (a.count !== b.count || (KEYS[i].one && a.count !== 1)) return false;
-        // Audit r13-21: unpaired siblings share an anchor, so every same-text non-interactive element under it must sit
-        // in x's own parent on its side and in the counterpart's parent on the other: a span that moved between two
-        // renamed wrappers (or own-line list items) did not stay in place.
+        // Audit r13-21: unpaired siblings share an anchor, so a span that moved between two renamed wrappers (or
+        // own-line list items) did not stay in place.
+        // Audit r13-22: matched by parent ordinal under the anchor, not by parent: x and its counterpart sit at one
+        // position, and the same-text non-interactive elements occupy the same positions on both sides, so a same-text
+        // heading that stayed in a sibling wrapper no longer blocks the relabel.
         if (KEYS[i].one) {
-          const only = (idx, z) => { const s = idx.get(t).aParents?.get(z.apid); return !s || (s.size === 1 && s.has(String(z.fpid))); };
-          if (!only(mineIdx, x) || !only(theirIdx, b.el)) return false;
+          const pos = (idx, z) => idx.ord.get(z.apid)?.get(String(z.fpid));
+          if (pos(mineIdx, x) !== pos(theirIdx, b.el)) return false;
+          if (!(dir === "o" ? samePositions(t, x.apid, b.el.apid) : samePositions(t, b.el.apid, x.apid))) return false;
         }
         return stayedFor(t, dir, mineIdx, theirIdx, KEYS[i].offs);
       }
