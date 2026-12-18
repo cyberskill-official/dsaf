@@ -13460,6 +13460,9 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     // that names a theme, or whose computed color-scheme is a single scheme other than the page's. Colors drawn inside
     // it are compared against that theme's palette, not the page theme's.
     const scopeModeCache = new Map();
+    // Scopes found only by surface luminance (no theme attribute, class or color-scheme): their colors may come from either
+    // palette, since a light system's inverse band (ink surface, canvas text) is still on brand.
+    const scopeInferredCache = new Map();
     const surfaceSkipSel = "button, a, input, select, textarea, option, label, [role='button'], [role='link'], [role='tab']";
     const relLum = (c) => {
       const ch = (v) => {
@@ -13472,9 +13475,11 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       let cur = el;
       const seen = [];
       let mode = themeMode;
+      let inferred = false;
       while (cur && cur.nodeType === 1 && cur !== rootEl && cur !== bodyEl) {
         if (scopeModeCache.has(cur)) {
           mode = scopeModeCache.get(cur);
+          inferred = scopeInferredCache.get(cur) === true;
           break;
         }
         seen.push(cur);
@@ -13509,13 +13514,17 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
               const fgL = relLum(parseColor(ccs.color));
               if (themeMode === "light" && bgL < 0.18 && fgL > bgL + 0.3) mode = "dark";
               else if (themeMode === "dark" && bgL > 0.5 && fgL < bgL - 0.3) mode = "light";
+              inferred = mode !== themeMode;
               break;
             }
           }
         }
         cur = cur.parentElement;
       }
-      for (const n of seen) scopeModeCache.set(n, mode);
+      for (const n of seen) {
+        scopeModeCache.set(n, mode);
+        scopeInferredCache.set(n, inferred);
+      }
       return mode;
     };
     const scopedColorMap = new Map();
@@ -13523,7 +13532,14 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       if (!c || c.a < 0.15) return;
       const mode = el ? scopeModeOf(el) : themeMode;
       if (mode === themeMode) paletteSet.add(toHex(c));
-      else scopedColorMap.set(`${mode}:${toHex(c)}`, { color: toHex(c), mode });
+      else {
+        const key = `${mode}:${toHex(c)}`;
+        const inferred = scopeInferredCache.get(el) === true;
+        const prev = scopedColorMap.get(key);
+        // A color seen in both an explicit and an inferred scope is held to the explicit (strict) check.
+        if (!prev) scopedColorMap.set(key, inferred ? { color: toHex(c), mode, inferred: true } : { color: toHex(c), mode });
+        else if (prev.inferred && !inferred) delete prev.inferred;
+      }
     };
     const pushColor = (c) => pushColorFor(null, c);
     const bodyBg = bodyEl ? resolveBg(bodyEl) : canvasBase;

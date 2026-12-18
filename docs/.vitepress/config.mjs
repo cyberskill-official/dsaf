@@ -10,6 +10,8 @@ const { version } = JSON.parse(readFileSync(new URL('../../package.json', import
 const FULL_NAME = 'DSAF: Design System Audit Framework'
 const description =
   'DSAF, the Design System Audit Framework, audits design tokens, component adoption, accessibility, keyboard focus, dark-mode contrast, layout resilience and visual craft. Run it in the terminal, over Model Context Protocol, or in Continuous Integration.'
+// Self-hosted faces (theme/fonts.css) that render above the fold on every page.
+const PRELOAD_FONTS = [/\/be-vietnam-pro-latin-400-normal\.[\w-]+\.woff2$/, /\/manrope-latin-wght-normal\.[\w-]+\.woff2$/]
 // Default-theme components replaced by accessible versions in theme/components (see the comment at the top of each file).
 const themeOverride = (name, file) => ({
   find: new RegExp(`^.*\\/${name}\\.vue$`),
@@ -57,9 +59,13 @@ export default defineConfig({
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: `${SITE}assets/og-card.png` }],
   ],
-  transformHead({ pageData }) {
+  transformHead({ pageData, assets }) {
+    // Preload the Latin body and heading faces so the swap from the fallback font does not shift the page (CLS).
+    const fontPreloads = (assets || [])
+      .filter((file) => PRELOAD_FONTS.some((re) => re.test(file)))
+      .map((href) => ['link', { rel: 'preload', href, as: 'font', type: 'font/woff2', crossorigin: '' }])
     if (pageData.isNotFound) {
-      return [['meta', { name: 'robots', content: 'noindex' }]]
+      return [...fontPreloads, ['meta', { name: 'robots', content: 'noindex' }]]
     }
     const rel = String(pageData.relativePath || 'index.md')
       .replace(/(?:^|\/)index\.md$/, '')
@@ -71,6 +77,7 @@ export default defineConfig({
         : `${pageData.title} | DSAF`
     const pageDesc = String(pageData.description || description)
     return [
+      ...fontPreloads,
       ['link', { rel: 'canonical', href: canonical }],
       ['meta', { property: 'og:url', content: canonical }],
       ['meta', { property: 'og:title', content: pageTitle }],

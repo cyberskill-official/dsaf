@@ -1,8 +1,9 @@
 <script setup>
 // Replaces the default theme's VPSwitchAppearance (aliased in config.mjs). The upstream switch fills its title only after
 // mount, so the server-rendered HTML shipped a nameless button. A fixed accessible name ("Dark theme") with aria-checked
-// states the control in every render; the title keeps the upstream hover hint.
-import { inject, ref, watchPostEffect } from 'vue'
+// states the control in every render; the title keeps the upstream hover hint. The server render always has isDark false
+// and hydration does not patch attributes, so aria-checked is bound only after mount: a dark first load then reads "on".
+import { inject, onMounted, ref, watchPostEffect } from 'vue'
 import { useData } from 'vitepress'
 import VPSwitch from 'vitepress/dist/client/theme-default/components/VPSwitch.vue'
 
@@ -13,6 +14,10 @@ const toggleAppearance = inject('toggle-appearance', () => {
 })
 
 const switchTitle = ref('')
+const mounted = ref(false)
+onMounted(() => {
+  mounted.value = true
+})
 
 watchPostEffect(() => {
   switchTitle.value = isDark.value
@@ -26,7 +31,7 @@ watchPostEffect(() => {
     :title="switchTitle"
     aria-label="Dark theme"
     class="VPSwitchAppearance"
-    :aria-checked="isDark"
+    :aria-checked="mounted && isDark"
     @click="toggleAppearance"
   >
     <span class="vpi-sun sun" />

@@ -2933,6 +2933,19 @@ export async function runSelfTest({
           const scopeBadDrifts = scopeBad.brandDrift.drifts;
           assert.ok(scopeBadDrifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail)), `light primary in a dark scope must drift: ${JSON.stringify(scopeBadDrifts)}`);
           assert.ok(scopeBadDrifts.some((d) => d.actual === "#475569" && /inkColor/.test(d.detail)), `muted dominant body copy must drift as ink: ${JSON.stringify(scopeBadDrifts)}`);
+          // An unnamed inverse band on a light page (light ink as surface, light canvas as text) is inferred as a dark scope
+          // from its surface alone, so it may use either palette and stays on brand; the same colors under an explicit
+          // data-theme="dark" scope are still held to the dark palette.
+          const inversePage = (attr) =>
+            `<!doctype html><html lang="en"><head><title>Inverse band</title><style>body{margin:0;padding:24px;background:#ffffff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}h1{color:#0f172a}.btn{min-height:44px;padding:10px 16px;border:0;border-radius:8px;font:inherit;background:#1d4ed8;color:#ffffff}footer{background:#0f172a;color:#ffffff;padding:24px}footer p{color:#ffffff}</style></head><body><main><h1>Light page</h1><p>Body copy in the light ink, long enough to be the running text of the page and carry the ink role easily.</p><button type="button" class="btn" data-primary-cta="true">Save</button><section><footer${attr}><p>An inverse band using the light palette: ink as surface, canvas as text.</p></footer></section></main></body></html>\n`;
+          const inverseHtml = join(scratch, "brand-scope-inverse.html");
+          writeFileSync(inverseHtml, inversePage(""));
+          const inverse = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inverseHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(inverse.brandDrift?.passed, true, `an inferred inverse band in light-palette colors must pass: ${JSON.stringify(inverse.brandDrift?.drifts)}`);
+          const inverseExplicitHtml = join(scratch, "brand-scope-inverse-explicit.html");
+          writeFileSync(inverseExplicitHtml, inversePage(' data-theme="dark"'));
+          const inverseExplicit = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inverseExplicitHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.ok(inverseExplicit.brandDrift?.drifts?.some((d) => d.actual === "#ffffff" && /dark theme scope/.test(d.detail)), `light canvas text under an explicit dark scope must drift: ${JSON.stringify(inverseExplicit.brandDrift?.drifts)}`);
         }
       }
     }

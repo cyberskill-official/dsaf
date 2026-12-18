@@ -1906,7 +1906,8 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
   }
 
   // Colors drawn inside a theme scope (a dark card or ThemeScope on a light page) are compared against that theme's
-  // palette. Snapshots without scopedColors behave as before.
+  // palette. A scope inferred only from its surface (`inferred: true`) also accepts the page palette, so a light system's
+  // inverse band (ink surface, canvas text) stays on brand. Snapshots without scopedColors behave as before.
   const scopedPalettes = new Map();
   const seenScoped = new Set();
   for (const item of Array.isArray(snap.scopedColors) ? snap.scopedColors : []) {
@@ -1916,10 +1917,12 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
     const rgba = toRgbaTuple(item.color ?? item.value ?? item.hex);
     if (!rgba || rgba[3] < 0.15) continue;
     const hex = rgbaToHex(rgba);
-    if (seenScoped.has(`${scopeMode}:${hex}`)) continue;
-    seenScoped.add(`${scopeMode}:${hex}`);
+    const inferredScope = item.inferred === true;
+    const seenKey = `${scopeMode}:${inferredScope ? "inferred:" : ""}${hex}`;
+    if (seenScoped.has(seenKey)) continue;
+    seenScoped.add(seenKey);
     if (!scopedPalettes.has(scopeMode)) scopedPalettes.set(scopeMode, buildPalette(scopeMode).colors);
-    const palette = scopedPalettes.get(scopeMode);
+    const palette = inferredScope ? [...scopedPalettes.get(scopeMode), ...expectedColors] : scopedPalettes.get(scopeMode);
     if (palette.length === 0) continue;
     checkedColors++;
     let bestDist = Infinity;

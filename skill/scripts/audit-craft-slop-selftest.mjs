@@ -514,6 +514,10 @@ colors:
       assert.ok(scopedDarkFail.drifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail || "")), JSON.stringify(scopedDarkFail.drifts));
       const scopedOffBrand = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [{ mode: "dark", color: "#ff00ff" }] }, darkOverrideMd);
       assert.equal(scopedOffBrand.passed, false, "off-palette color inside a dark scope must drift");
+      const scopedInferredPass = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [{ mode: "dark", color: "#1d4ed8", inferred: true }] }, darkOverrideMd);
+      assert.equal(scopedInferredPass.passed, true, `a surface-inferred scope also accepts the page palette: ${JSON.stringify(scopedInferredPass.drifts)}`);
+      const scopedInferredOff = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [{ mode: "dark", color: "#ff00ff", inferred: true }] }, darkOverrideMd);
+      assert.equal(scopedInferredOff.passed, false, "an off-palette color inside an inferred scope must still drift");
       const scopedMalformed = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [null, "x", { mode: "sepia", color: "#ff00ff" }, { mode: "dark", color: "nope" }] }, darkOverrideMd);
       assert.equal(scopedMalformed.passed, true, "malformed or unknown-mode scopedColors entries are ignored");
 

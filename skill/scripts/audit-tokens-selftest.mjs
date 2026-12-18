@@ -145,7 +145,7 @@ export function runSelfTest({
     writeFileSync(join(appDir, "public/assets/app.min.css"), ".x{color:#111;padding:13px;}");
     writeFileSync(
       join(appDir, "styles.css"),
-      `:root { --brand: #1d4ed8; --unused-orphan: #999999; --tw-ring-color: rgba(0,0,0,.5); --radix-open: 1; --vp-c-brand-1: var(--brand); --shiki-light: #24292e; }
+      `:root { --brand: #1d4ed8; --unused-orphan: #999999; --tw-ring-color: rgba(0,0,0,.5); --radix-open: 1; --vp-c-brand-1: var(--brand); --shiki-light: #24292e; --vph: 100vh; --vpad: 24px; }
        .btn { color: var(--brand); background: #2563eb; border-color: #2461e8; max-width: 1140px; font-size: 13px; padding: 13px !important; }`
     );
     writeFileSync(
@@ -154,7 +154,7 @@ export function runSelfTest({
     );
     const drift = scanTarget(appDir);
     assert.equal(drift.filesScanned.uiAndStyle, 2, "Must skip public/assets/*.min.css");
-    assert.equal(drift.drift.orphanCssVariableCount, 1, "Must detect only --unused-orphan, ignoring --tw-*, --radix-*, --vp-* and --shiki-*");
+    assert.equal(drift.drift.orphanCssVariableCount, 3, "Must detect --unused-orphan, --vph and --vpad, ignoring --tw-*, --radix-*, --vp-* and --shiki-*");
     assert.equal(drift.drift.importantOverrides, 1, "Must detect !important");
     assert.equal(drift.drift.hardcodedColorHits, 2, "Must exclude :root and count only non-token colors");
     assert.equal(drift.drift.offGridSpacingHits, 2, "Must count padding: 13px + margin: 17px, NOT max-width/font-size");

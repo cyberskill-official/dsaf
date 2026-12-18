@@ -133,7 +133,7 @@ const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx"
 
 // VitePress (`--vp-*`) and Shiki (`--shiki-*`) read their variables from stylesheets outside the scanned tree.
 const isFrameworkInternalVar = (v) =>
-  /^--(tw|radix|next|vite|vp|shiki|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
+  /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--(?:vp|shiki)-|^--[a-z]{1,2}_/i.test(v);
 
 // Properties dsaf/off-grid-spacing reads: padding, margin, gap and border radii (a radius off the 4px grid is reported
 // here; dsaf/off-scale-radius covers grid-aligned radii that miss the project's radius scale and stays silent on these).
