@@ -1863,6 +1863,10 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(r13OpenRes.text, r13Open, "R13: refused reorder returns the text unchanged");
       const r13Fence = "## Typography\nt\n## Colors\nc\n```\nx\n";
       assert.equal(fixSectionOrderDetailed(r13Fence).refused, true, "R13: unterminated code fence refuses the reorder");
+      {
+        const bomOut = fixSectionOrderDetailed("\uFEFF---\nname: x\n---\n# T\n## Typography\nt\n## Colors\nc\n").text;
+        assert.equal(bomOut, "\uFEFF---\nname: x\n---\n# T\n## Colors\nc\n\n## Typography\nt\n", "R13: a reorder keeps the leading BOM and the frontmatter");
+      }
       // Nothing would move (the only out-of-order heading sits inside the open block): not refused, text unchanged.
       for (const inOrder of ["## Typography\nt\n<!-- open\n## Colors\nc\n", "## Typography\nt\n```\n## Colors\nc\n"]) {
         const r = fixSectionOrderDetailed(inOrder);

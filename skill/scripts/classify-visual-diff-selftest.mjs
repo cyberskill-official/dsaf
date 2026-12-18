@@ -1200,11 +1200,14 @@ export function runSelfTest({
       );
 
       // R5-04: Cap opening/closing style object brace depth + stepJsStringOrTpl in countBraceDelta
-      assert.equal(
-        classifyVisualDiff(mkDiff("src/A.tsx", '+<div style={{ color: "red" }} onClick={() => {\n+  const cfg = { pointerEvents: "none" };\n+}} />')).bucket,
-        "appearance-only",
-        "R5-04: trailing onClick arrow { after style={{...}} must not leak objStyleModeForLine"
-      );
+      {
+        // The added onClick handler is itself interaction-affecting (audit r13-7); the pointerEvents in its body must not be.
+        const r = classifyVisualDiff(mkDiff("src/A.tsx", '+<div style={{ color: "red" }} onClick={() => {\n+  const cfg = { pointerEvents: "none" };\n+}} />'));
+        assert.ok(
+          r.interactionAffectingReasons.length > 0 && r.interactionAffectingReasons.every((x) => /'on:click'/.test(x)),
+          `R5-04: trailing onClick arrow { after style={{...}} must not leak objStyleModeForLine: ${JSON.stringify(r.interactionAffectingReasons)}`
+        );
+      }
       assert.equal(
         classifyVisualDiff(mkDiff("src/A.tsx", '+const Box = css({ color: "red" }); function f() {\n+  const cfg = { pointerEvents: "none" };\n+}')).bucket,
         "appearance-only",
@@ -1538,11 +1541,14 @@ export function runSelfTest({
       );
 
       // R6-09: Bound inClassAttrBraceDepth & collect top-level strings outside helper spans on inClassAttr lines
-      assert.equal(
-        classifyVisualDiff(mkDiff("src/A.tsx", '+<button className={cn("bg-blue-500")} onClick={() => {\n+  const status = "hidden";\n+}} />')).bucket,
-        "appearance-only",
-        "R6-09: trailing onClick={() => { after className={...} must not leak inClassAttrBraceDepth"
-      );
+      {
+        // The added onClick handler is itself interaction-affecting (audit r13-7); the "hidden" string in its body must not be.
+        const r = classifyVisualDiff(mkDiff("src/A.tsx", '+<button className={cn("bg-blue-500")} onClick={() => {\n+  const status = "hidden";\n+}} />'));
+        assert.ok(
+          r.interactionAffectingReasons.length > 0 && r.interactionAffectingReasons.every((x) => /'on:click'/.test(x)),
+          `R6-09: trailing onClick={() => { after className={...} must not leak inClassAttrBraceDepth: ${JSON.stringify(r.interactionAffectingReasons)}`
+        );
+      }
       assert.equal(
         classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={cn(\n+  clsx("bg-red-500"), "pointer-events-none",\n+)} />')).bucket,
         "interaction-affecting",
@@ -3437,7 +3443,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3482,6 +3488,26 @@ export function runSelfTest({
         ["r13-4 control: reorder inside a nested &:hover", "src/app.css", "@@ -1,6 +1,6 @@\n .a {\n   &:hover {\n-    pointer-events: none;\n     color: red;\n+    pointer-events: none;\n   }\n }\n", "logic-only"],
         ["r13-4 control: attribute reordered in a multi-line opener with an arrow handler", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <div>\n   <button\n-    disabled\n     onClick={() => {\n       go();\n     }}\n+    disabled\n   >Save</button>\n </div>;\n", "logic-only"],
         ["r13-4 control: sibling inserted, edited element still matches by stripped text", "src/B.tsx", "@@ -1,4 +1,5 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n+  <button>New</button>\n+  <button disabled>Save</button>\n   <button>Cancel</button>\n </div>;\n", "appearance-only"],
+        ["r13-7 aria-disabled added", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button>Save</button>\n+  <button aria-disabled=\"true\">Save</button>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 inert added", "src/A.html", "@@ -1,3 +1,3 @@\n <div>\n-  <section>x</section>\n+  <section inert>x</section>\n </div>\n", "interaction-affecting"],
+        ["r13-7 hidden attribute added", "src/A.html", "@@ -1,3 +1,3 @@\n <div>\n-  <button>Save</button>\n+  <button hidden>Save</button>\n </div>\n", "interaction-affecting"],
+        ["r13-7 aria-readonly added", "src/A.html", "@@ -1,3 +1,3 @@\n <div>\n-  <input type=\"text\">\n+  <input type=\"text\" aria-readonly=\"true\">\n </div>\n", "interaction-affecting"],
+        ["r13-7 onClick handler added", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <div>Save</div>\n+  <div onClick={save}>Save</div>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 HTML onclick handler removed", "src/A.html", "@@ -1,3 +1,3 @@\n <div>\n-  <span onclick=\"go()\">Go</span>\n+  <span>Go</span>\n </div>\n", "interaction-affecting"],
+        ["r13-7 Vue @click moved between multi-line openers", "src/C.vue", "@@ -1,12 +1,12 @@\n <template>\n   <div>\n     <button\n-      @click=\"save\"\n       class=\"a\"\n     >A</button>\n     <button\n       class=\"b\"\n+      @click=\"save\"\n     >B</button>\n   </div>\n </template>\n", "interaction-affecting"],
+        ["r13-7 Svelte on:click moved to the sibling button", "src/C.svelte", "@@ -1,4 +1,4 @@\n <div>\n-  <button on:click={go}>a</button>\n-  <button>b</button>\n+  <button>a</button>\n+  <button on:click={go}>b</button>\n </div>\n", "interaction-affecting"],
+        ["r13-7 aria-disabled moved between items of two cards", "src/B.tsx", "@@ -1,14 +1,14 @@\n export const A = () => <div>\n   <Card>\n-    <Item aria-disabled>\n+    <Item>\n       x\n     </Item>\n   </Card>\n   <Card>\n-    <Item>\n+    <Item aria-disabled>\n       y\n     </Item>\n   </Card>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 control: handler expression changed only (onClick={a} -> onClick={b})", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button onClick={save}>Save</button>\n+  <button onClick={saveDraft}>Save</button>\n </div>;\n", "appearance-only"],
+        ["r13-7 control: open / once are not handlers", "src/A.html", "@@ -1,3 +1,3 @@\n <div>\n-  <details>x</details>\n+  <details open>x</details>\n </div>\n", "appearance-only"],
+        ["r13-7 disabled moved between two buttons on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button disabled>A</button><button>B</button>\n+  <button>A</button><button disabled>B</button>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 tabindex moved between two links on one line", "src/A.html", "@@ -1,3 +1,3 @@\n <nav>\n-  <a href=\"/a\" tabindex=\"-1\">A</a> | <a href=\"/b\">B</a>\n+  <a href=\"/a\">A</a> | <a href=\"/b\" tabindex=\"-1\">B</a>\n </nav>\n", "interaction-affecting"],
+        ["r13-7 pointer-events-none moved between two links on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <a className=\"pointer-events-none\">A</a><a className=\"\">B</a>\n+  <a className=\"\">A</a><a className=\"pointer-events-none\">B</a>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 unchanged button moved into an existing inert container", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button onClick={go}>Save</button>\n   <div inert>\n+    <button onClick={go}>Save</button>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 unchanged button moved into an existing aria-hidden container", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button tabIndex={0}>Save</button>\n   <div aria-hidden=\"true\">\n+    <button tabIndex={0}>Save</button>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 plain button moved into an existing pointer-events-none container", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button>Save</button>\n   <div className=\"pointer-events-none\">\n+    <button>Save</button>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-7 plain button moved out of a disabled fieldset", "src/A.html", "@@ -1,6 +1,6 @@\n <form>\n   <fieldset disabled>\n-    <button>Save</button>\n   </fieldset>\n+  <button>Save</button>\n </form>\n", "interaction-affecting"],
+        ["r13-7 control: Prettier collapses a multi-line opener with expression attributes", "src/B.tsx", "@@ -1,9 +1,3 @@\n export const A = () => <form>\n-  <button\n-    disabled={busy}\n-    tabIndex={-1}\n-    onClick={go}\n-  >\n-    Save\n-  </button>\n+  <button disabled={busy} tabIndex={-1} onClick={go}>Save</button>\n </form>;\n", "appearance-only"],
+        ["r13-7 control: Prettier expands a single-line opener with expression attributes", "src/B.tsx", "@@ -1,3 +1,9 @@\n export const A = () => <form>\n-  <button disabled={busy} aria-hidden={true} onClick={go}>Save</button>\n+  <button\n+    disabled={busy}\n+    aria-hidden={true}\n+    onClick={go}\n+  >\n+    Save\n+  </button>\n </form>;\n", "appearance-only"],
       ];
       for (const [label, file, body, expected] of OWNER_MATRIX) {
         const res = classifyVisualDiff(mk(file, body));

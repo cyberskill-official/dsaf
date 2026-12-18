@@ -2728,7 +2728,9 @@ function checkSectionOrder(parsed) {
 export function fixSectionOrderDetailed(markdownText) {
   const rawText = String(markdownText || "");
   const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
-  const src = rawText.replace(/\r\n/g, "\n");
+  // A leading BOM is kept through a reorder (and must not hide frontmatter from splitFrontmatter).
+  const bom = rawText.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const src = rawText.slice(bom.length).replace(/\r\n/g, "\n");
   const { hasFrontmatter, yamlLines, bodyText } = splitFrontmatter(src);
   const lines = bodyText.split("\n");
   const { headingAt, unterminatedComment, unterminatedFence } = scanMarkdownHeadingLines(lines);
@@ -2766,7 +2768,7 @@ export function fixSectionOrderDetailed(markdownText) {
   const bodyOut = [...preamble, ...sorted.flatMap((s) => s.lines)].join("\n");
   const finish = (txt) => {
     const out = txt.endsWith("\n") ? txt : txt + "\n";
-    return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
+    return bom + (eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out);
   };
   if (!hasFrontmatter) return { text: finish(bodyOut), refused: false, reason: null };
   return { text: finish(["---", ...yamlLines, "---", bodyOut].join("\n")), refused: false, reason: null };
