@@ -31,6 +31,7 @@ export async function runSelfTest({
   chromiumLaunchOptions,
   clusterSignatures,
   collectAncestorDirs,
+  collectCraftAndBrandSnapshot,
   collectHtmlFiles,
   compositeIsolatedChain,
   computeEffectiveHitArea,
@@ -109,6 +110,12 @@ export async function runSelfTest({
   wcagContrast,
   withSandboxHint,
   writeValidatedBinaryFile,
+  AXE_MISSING_NOTE,
+  cleanBrowserErrorMessage,
+  isTargetNavigationError,
+  runTargetsIsolated,
+  runtimeCoverageStatus,
+  runtimeErr,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
 
@@ -334,6 +341,56 @@ export async function runSelfTest({
       );
       assert.ok(review.every((r) => r.engine === "dsaf" && r.file === "a.html" && /not a pass/.test(r.message)));
       assert.ok(!review.some((r) => /:menu'/.test(r.message)), "a pattern with a tested instance is not flagged");
+      // R13: axe-core missing is never a silent pass: the axe probe goes to review and coverage is "partial".
+      const pcNoAxe = buildProbeCoverage({ checks: [{}] }, { axeAvailable: false });
+      const noAxeReview = probeCoverageNeedsReview(pcNoAxe, "a.html");
+      assert.ok(noAxeReview.some((r) => r.ruleId === "axe/*" && r.message.includes(AXE_MISSING_NOTE) && /not a pass/.test(r.message)), "missing axe-core is surfaced for review");
+      assert.ok(!probeCoverageNeedsReview(buildProbeCoverage({ checks: [{}] }, { axeAvailable: true }), "a.html").some((r) => r.ruleId === "axe/*"));
+      assert.equal(runtimeCoverageStatus({ axeLoaded: false, files: [{}] }), "partial");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{}] }), "complete");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [], unanalysedTargets: [{ target: "x", reason: "y" }] }), "incomplete");
+      const noAxeFile = { file: "a.html", passed: true, pageErrors: [], consoleErrors: [], webVitals: null, hiddenOverlaysCount: 0, pixelBehind: [], checks: [] };
+      const noAxeLines = formatRuntimeTextLines({ axeLoaded: false, coverageStatus: "partial", files: [noAxeFile], allPassed: true });
+      assert.ok(noAxeLines[0].includes(`PASS (incomplete: ${AXE_MISSING_NOTE})`), noAxeLines[0]);
+      assert.ok(noAxeLines.some((l) => l.startsWith("AUDIT_RUNTIME_INCOMPLETE") && l.includes(AXE_MISSING_NOTE)));
+      const withAxeLines = formatRuntimeTextLines({ axeLoaded: true, coverageStatus: "complete", files: [noAxeFile], allPassed: true });
+      assert.ok(/: PASS \(pageErrors/.test(withAxeLines[0]) && !withAxeLines.some((l) => l.startsWith("AUDIT_RUNTIME_INCOMPLETE")));
+      const unLines = formatRuntimeTextLines({ axeLoaded: true, coverageStatus: "incomplete", files: [], unanalysedTargets: [{ target: "http://x.test/", reason: "net::ERR_CONNECTION_REFUSED" }], allPassed: true });
+      assert.ok(unLines.some((l) => l === "TARGET http://x.test/: NOT ANALYSED (net::ERR_CONNECTION_REFUSED)"));
+      assert.ok(unLines.some((l) => l === "AUDIT_RUNTIME_INCOMPLETE (1 target(s) not analysed)"));
+    }
+    // R13: Playwright errors lose their call log and ANSI codes; one unloadable target does not abort the others.
+    {
+      const raw = 'page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/\nCall log:\n\u001b[2m  - navigating to "http://127.0.0.1:9/"\u001b[22m\n';
+      assert.equal(cleanBrowserErrorMessage(raw), "page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/");
+      assert.equal(runtimeErr(new Error(raw)), "page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/");
+      assert.equal(cleanBrowserErrorMessage("\u001b[31mred\u001b[0m text"), "red text");
+      assert.equal(runtimeErr(new Error("bad\r\n::add-mask::x")), "bad\\x0d\\x0a::add-mask::x", "other control characters stay escaped");
+      const timeoutErr = Object.assign(new Error("page.goto: Timeout 30000ms exceeded."), { name: "TimeoutError" });
+      assert.equal(isTargetNavigationError(timeoutErr), true);
+      assert.equal(isTargetNavigationError(new Error(raw)), true);
+      assert.equal(isTargetNavigationError(new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at http://nx.invalid/")), true);
+      assert.equal(isTargetNavigationError(new Error("Refusing symlinked output path '--out'")), false);
+      assert.equal(isTargetNavigationError(new TypeError("page.goto: net::ERR_X")), false, "a programming error is never swallowed");
+      assert.equal(isTargetNavigationError(new Error("page.evaluate: Target crashed")), true, "a page that crashes mid-audit is one unanalysed target");
+      assert.equal(isTargetNavigationError(new Error("locator.click: Page crashed")), true);
+      const seen = [];
+      const fakeAudit = async (t, i) => {
+        await new Promise((r) => setTimeout(r, 5));
+        if (t === "down") throw new Error(raw);
+        if (t === "slow") throw timeoutErr;
+        seen.push([t, i]);
+      };
+      for (const concurrency of [1, 3]) {
+        seen.length = 0;
+        const un = await runTargetsIsolated(["a", "down", "b", "slow", "c"], fakeAudit, { concurrency });
+        assert.deepEqual(seen.map((x) => x[0]).sort(), ["a", "b", "c"], `concurrency ${concurrency}: the other targets still run`);
+        assert.deepEqual(un.map((u) => [u.index, u.target]), [[1, "down"], [3, "slow"]]);
+        assert.equal(un[0].reason, "page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/");
+        assert.equal(un[1].reason, "page.goto: Timeout 30000ms exceeded.");
+      }
+      await assert.rejects(runTargetsIsolated(["a", "bug"], async (t) => { if (t === "bug") throw new TypeError("x is undefined"); }), TypeError);
+      await assert.rejects(runTargetsIsolated(["down"], fakeAudit, { isolate: false }), /ERR_CONNECTION_REFUSED/, "--cdp keeps failing the whole run");
     }
     // B4b/B4c (0.18.1): reversible down-event effects pass, undecidable ones go to review; UA-painted inputs keep their boundary.
     {
@@ -2335,6 +2392,31 @@ export async function runSelfTest({
         }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        // R13: an unloadable target (port 9 is refused by the browser) leaves the other page's report, never a pass.
+        const unDir = join(scratch, "unanalysed-target");
+        mkdirSync(unDir, { recursive: true });
+        const unHtml = join(unDir, "index.html");
+        writeFileSync(unHtml, '<!doctype html><html lang="en"><head><title>Up</title></head><body><main><h1 style="color:#0f172a;">Up</h1></main></body></html>\n');
+        const unOut = join(unDir, "out.json");
+        const unRes = spawnSync(process.execPath, [fileURLToPath(RUNTIME_MODULE_URL), unHtml, "http://127.0.0.1:9/down", "--skip-shell-check", "--no-timestamp", "--out", unOut], { encoding: "utf8" });
+        if (!/Executable doesn't exist|Playwright not found|browserType\.launch/i.test(unRes.stderr || "")) {
+          assert.equal(unRes.status, 3, `an unanalysed target exits 3: ${unRes.stderr}`);
+          const unJson = JSON.parse(readFileSync(unOut, "utf8"));
+          assert.equal(unJson.files.length, 1, "the reachable page is still reported");
+          assert.deepEqual(unJson.unanalysedTargets.map((u) => u.target), ["http://127.0.0.1:9/down"]);
+          assert.equal(unJson.coverageStatus, "incomplete");
+          assert.equal(unJson.allPassed, false, "an unanalysed target is never a pass");
+          assert.ok(unJson.needsReview.some((r) => r.ruleId === "dsaf/runtime-check-failed" && r.file === "http://127.0.0.1:9/down"));
+          const allDownOut = join(unDir, "all-down.json");
+          const allDownRes = spawnSync(process.execPath, [fileURLToPath(RUNTIME_MODULE_URL), "http://127.0.0.1:9/a", "http://127.0.0.1:9/b", "--no-timestamp", "--out", allDownOut], { encoding: "utf8" });
+          assert.equal(allDownRes.status, 3);
+          const allDown = JSON.parse(readFileSync(allDownOut, "utf8"));
+          assert.equal(allDown.files.length, 0);
+          assert.equal(allDown.allPassed, false, "no page analysed is never a pass");
+          assert.ok(!/AUDIT_RUNTIME_ALL_PASSED/.test(allDownRes.stdout), allDownRes.stdout);
+        }
+      }
+      if (probeRuntimeDeps([scratch]).playwrightAvailable) {
         // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
         const navDir = join(scratch, "nav-policy", "site");
         mkdirSync(navDir, { recursive: true });
@@ -2826,6 +2908,96 @@ export async function runSelfTest({
           assert.ok(ruleIds.has("dsaf/runtime-disabled-cursor"), "Must emit dsaf/runtime-disabled-cursor");
           assert.ok(ruleIds.has("dsaf/runtime-label-in-name"), "Must emit dsaf/runtime-label-in-name");
           assert.ok(ruleIds.has("dsaf/brand-drift-fail"), "Must emit dsaf/brand-drift-fail");
+
+          // Brand scopes and body ink: a dark-scoped card is checked against dark.*, and the body ink is the color carrying
+          // the most paragraph text, not the first (muted) paragraph.
+          const scopeBrandPath = join(scratch, "scope-design.md");
+          writeFileSync(
+            scopeBrandPath,
+            ["---", "version: 1", "name: ScopeBrand", "colors:", "  canvas: '#ffffff'", "  ink: '#0f172a'", "  muted: '#475569'", "  primary: '#1d4ed8'", "  dark:", "    canvas: '#0b1120'", "    ink: '#e2e8f0'", "    primary: '#60a5fa'", "---", "# ScopeBrand"].join("\n")
+          );
+          const scopePage = (bodyInk, darkBg, sub = "Short muted subtitle.") =>
+            `<!doctype html><html lang="en"><head><title>Scopes</title><style>body{margin:0;padding:24px;background:#ffffff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}h1,h2{color:#0f172a}.sub{color:#475569}.body{color:${bodyInk}}.btn{min-height:44px;padding:10px 16px;border:0;border-radius:8px;font:inherit}.cta{background:#1d4ed8;color:#ffffff}.ink{background:${darkBg};color:#e2e8f0;padding:16px}.ink h2,.ink p{color:#e2e8f0}.ink .btn{background:#60a5fa;color:#0b1120}.cs{color-scheme:dark}</style></head><body><main><h1>Scopes</h1><p class="sub">${sub}</p><p class="body">Body copy carries most of the paragraph text on this page, so its color is the one the brand check reads as ink.</p><p class="body">A second body paragraph adds weight to the same color and keeps the subtitle in the minority.</p><button type="button" class="btn cta" data-primary-cta="true">Save</button><section class="ink" data-theme="dark"><h2>Dark card</h2><p>Dark scope text, long enough to outweigh the subtitle if it were counted as body copy, which it must not be.</p><button type="button" class="btn">Open</button></section><section class="ink cs"><h2>Scheme card</h2><p>A scope marked only by color-scheme.</p></section><section class="ink"><h2>Ink panel</h2><p>An unnamed dark surface with light text is a dark scope too.</p></section></main></body></html>\n`;
+          const scopeCleanHtml = join(scratch, "brand-scope-clean.html");
+          writeFileSync(scopeCleanHtml, scopePage("#0f172a", "#0b1120"));
+          const scopeClean = JSON.parse(spawnSync(process.execPath, [rtSelfPath, scopeCleanHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(scopeClean.brandDrift?.passed, true, `dark-scoped card and dominant body ink must match the brand: ${JSON.stringify(scopeClean.brandDrift?.drifts)}`);
+          // Muted captions outweigh the body copy here, but the default text color still carries a real share: it stays the ink.
+          const scopeCaptionHtml = join(scratch, "brand-scope-captions.html");
+          writeFileSync(scopeCaptionHtml, scopePage("#0f172a", "#0b1120", "Muted caption text. ".repeat(18)));
+          const scopeCaption = JSON.parse(spawnSync(process.execPath, [rtSelfPath, scopeCaptionHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(scopeCaption.brandDrift?.passed, true, `default ink with a real share of the text must stay the ink: ${JSON.stringify(scopeCaption.brandDrift?.drifts)}`);
+          const scopeBadHtml = join(scratch, "brand-scope-bad.html");
+          writeFileSync(scopeBadHtml, scopePage("#475569", "#1d4ed8"));
+          const scopeBad = JSON.parse(spawnSync(process.execPath, [rtSelfPath, scopeBadHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(scopeBad.brandDrift?.passed, false, "muted body copy and a light color inside a dark scope must drift");
+          const scopeBadDrifts = scopeBad.brandDrift.drifts;
+          assert.ok(scopeBadDrifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail)), `light primary in a dark scope must drift: ${JSON.stringify(scopeBadDrifts)}`);
+          assert.ok(scopeBadDrifts.some((d) => d.actual === "#475569" && /inkColor/.test(d.detail)), `muted dominant body copy must drift as ink: ${JSON.stringify(scopeBadDrifts)}`);
+          // An unnamed inverse band on a light page (light ink as surface, light canvas as text) is inferred as a dark scope
+          // from its surface alone, so it may use either palette and stays on brand; the same colors under an explicit
+          // data-theme="dark" scope are still held to the dark palette.
+          const inversePage = (attr) =>
+            `<!doctype html><html lang="en"><head><title>Inverse band</title><style>body{margin:0;padding:24px;background:#ffffff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}h1{color:#0f172a}.btn{min-height:44px;padding:10px 16px;border:0;border-radius:8px;font:inherit;background:#1d4ed8;color:#ffffff}footer{background:#0f172a;color:#ffffff;padding:24px}footer p{color:#ffffff}</style></head><body><main><h1>Light page</h1><p>Body copy in the light ink, long enough to be the running text of the page and carry the ink role easily.</p><button type="button" class="btn" data-primary-cta="true">Save</button><section><footer${attr}><p>An inverse band using the light palette: ink as surface, canvas as text.</p></footer></section></main></body></html>\n`;
+          const inverseHtml = join(scratch, "brand-scope-inverse.html");
+          writeFileSync(inverseHtml, inversePage(""));
+          const inverse = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inverseHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(inverse.brandDrift?.passed, true, `an inferred inverse band in light-palette colors must pass: ${JSON.stringify(inverse.brandDrift?.drifts)}`);
+          const inverseExplicitHtml = join(scratch, "brand-scope-inverse-explicit.html");
+          writeFileSync(inverseExplicitHtml, inversePage(' data-theme="dark"'));
+          const inverseExplicit = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inverseExplicitHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.ok(inverseExplicit.brandDrift?.drifts?.some((d) => d.actual === "#ffffff" && /dark theme scope/.test(d.detail)), `light canvas text under an explicit dark scope must drift: ${JSON.stringify(inverseExplicit.brandDrift?.drifts)}`);
+          // A dark surface nested inside a named dark scope takes the named scope's mode and stays strict: light-palette
+          // colors on that inner card must still drift.
+          const nestedCardHtml = join(scratch, "brand-scope-nested-card.html");
+          writeFileSync(
+            nestedCardHtml,
+            inversePage("").replace(
+              /<section><footer><p>[^<]*<\/p><\/footer><\/section>/,
+              '<section data-theme="dark" style="background:#0b1120;color:#e2e8f0;padding:24px"><footer><p>A card inside a named dark scope, drawn in the light palette.</p><button type="button" class="btn">Go</button></footer></section>'
+            )
+          );
+          assert.ok(readFileSync(nestedCardHtml, "utf8").includes('data-theme="dark"'), "nested-card fixture must carry the named scope");
+          const nestedCard = JSON.parse(spawnSync(process.execPath, [rtSelfPath, nestedCardHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          const nestedDrifts = nestedCard.brandDrift?.drifts || [];
+          assert.ok(nestedDrifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail)), `a light primary on a card inside a named dark scope must drift: ${JSON.stringify(nestedDrifts)}`);
+          assert.ok(nestedDrifts.some((d) => d.actual === "#ffffff" && /dark theme scope/.test(d.detail)), `light canvas text on a card inside a named dark scope must drift: ${JSON.stringify(nestedDrifts)}`);
+          // A named scope of the opposite mode does not make an inferred surface strict: an on-brand dark band inside a
+          // redundant light wrapper on a light page is still an inverse band and passes.
+          const lightWrapHtml = join(scratch, "brand-scope-light-wrap-band.html");
+          writeFileSync(
+            lightWrapHtml,
+            inversePage("").replace(
+              /<section><footer><p>[^<]*<\/p><\/footer><\/section>/,
+              '<section class="light"><footer style="background:#0b1120;color:#e2e8f0"><p style="color:#e2e8f0">A dark-palette band inside a redundant light wrapper.</p></footer></section>'
+            )
+          );
+          assert.ok(readFileSync(lightWrapHtml, "utf8").includes('class="light"'), "light-wrap fixture must carry the named light scope");
+          const lightWrap = JSON.parse(spawnSync(process.execPath, [rtSelfPath, lightWrapHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          assert.equal(lightWrap.brandDrift?.passed, true, `a dark band inside a redundant light wrapper must pass: ${JSON.stringify(lightWrap.brandDrift?.drifts)}`);
+          // The mirror: a light card inside a dark-named wrapper on a dark page. The CLI pins the page theme to light before
+          // the brand snapshot, so this drives the snapshot directly on a dark page.
+          const { mod: scopePw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+          if (scopePw?.chromium && typeof collectCraftAndBrandSnapshot === "function") {
+            const scopeBrowser = await launchChromium(scopePw.chromium, null, process.env.DSAF_NO_SANDBOX === "1");
+            try {
+              const scopeTab = await scopeBrowser.newPage({ viewport: { width: 1440, height: 900 } });
+              const darkPage = (wrapAttr) =>
+                `<!doctype html><html lang="en" data-theme="dark"><head><title>Dark page</title><style>body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font:16px/1.5 system-ui,sans-serif}h1{color:#e2e8f0}.btn{min-height:44px;padding:10px 16px;border:0;border-radius:8px;font:inherit;background:#60a5fa;color:#0b1120}article{background:#ffffff;color:#0f172a;padding:24px}article p{color:#1d4ed8}</style></head><body><div${wrapAttr}><main><h1>Dark page</h1><p>Body copy in the dark ink, long enough to be the running text of the page and carry the ink role easily.</p><button type="button" class="btn" data-primary-cta="true">Save</button><section><article><p>A light card on a dark page, drawn in the light palette.</p></article></section></main></div></body></html>`;
+              const darkDrifts = async (wrapAttr) => {
+                await scopeTab.setContent(darkPage(wrapAttr), { waitUntil: "load" });
+                const snap = await collectCraftAndBrandSnapshot(scopeTab, { file: "brand-scope-dark-wrap.html", url: scopeTab.url(), coveredText: [], clippedContainers: [], pageErrors: [] });
+                assert.equal(snap.brandSnapshot?.mode, "dark", "mirror fixture must be read as a dark page");
+                return evaluateBrandAgainstDesignMd(snap.brandSnapshot, scopeBrandPath).drifts || [];
+              };
+              const bareDrifts = await darkDrifts("");
+              assert.deepEqual(bareDrifts, [], `an inferred light card on a dark page must pass: ${JSON.stringify(bareDrifts)}`);
+              const wrappedDrifts = await darkDrifts(' data-theme="dark"');
+              assert.deepEqual(wrappedDrifts, [], `a light card inside a dark-named wrapper on a dark page must pass: ${JSON.stringify(wrappedDrifts)}`);
+            } finally {
+              await scopeBrowser.close().catch(() => {});
+            }
+          }
         }
       }
     }

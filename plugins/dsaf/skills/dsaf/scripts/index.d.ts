@@ -229,9 +229,9 @@ export interface AuditOptions {
    * unless the config sets `gateVendored`): they are reported at Finish and the files are listed in `files.vendored`.
    */
   gateVendored?: boolean | null;
-  /** Path to a dsaf.config.json; default is discovery upward from the target. */
+  /** Path to a dsaf.config.json; default is discovery upward from the target. Passing both `configPath` and `config` throws. */
   configPath?: string | null;
-  /** A loaded config (or inline Partial<Config>), or null to run without one. */
+  /** A loaded config (or inline Partial<Config>), or null to run without one. Passing both `config` and `configPath` throws. */
   config?: Config | InlineConfig | null;
   /** Loaded waivers, or null to run without the central waiver file. */
   waivers?: Waivers | null;

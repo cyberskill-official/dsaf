@@ -1,54 +1,63 @@
 ---
 layout: home
-title: 'DSAF — Design System Audit Framework'
+title: 'DSAF: Design System Audit Framework'
 titleTemplate: false
 
 hero:
   name: DSAF
   text: Design System Audit Framework
-  tagline: End-to-end auditing for design tokens, component adoption, dark-mode contrast, layout resilience, visual craft, and live accessibility — from the terminal, AI coding agents, or pull request gates.
+  tagline: Audit design tokens, component adoption, dark-mode contrast, layout resilience, visual craft and live accessibility. Run it in the terminal, from AI coding agents, or as a pull request gate.
   actions:
     - theme: brand
-      text: Get Started
+      text: Get started
       link: /getting-started
     - theme: alt
-      text: Core Concepts
+      text: Core concepts
       link: /concepts
     - theme: alt
       text: Interactive Preview Shell
       link: /demo/preview-shell.html
       target: _self
     - theme: alt
-      text: Sample Audit Report
+      text: Sample audit report
       link: /demo/sample-report.html
       target: _self
-
-features:
-  - title: Design Tokens & Contract Governance
-    details: Validate W3C Design Tokens Community Group (DTCG) schemas, light and dark contrast parity, DESIGN.md specifications, and up to four-way Figma-to-code triangulation.
-    link: /design-system-auditing
-    linkText: Token & contract guide
-  - title: Component Adoption Telemetry
-    details: Measure opportunity-weighted design system component adoption against native HTML elements, track property overrides, audit deprecated properties, and verify Storybook coverage.
-    link: /design-system-auditing#_4-component-adoption-and-override-governance-dsaf-adoption
-    linkText: Adoption & override auditing
-  - title: Forensic Browser Verification
-    details: Audit live pages and Storybook stories across Chromium, Firefox, and WebKit for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts, and visual craft.
-    link: /browser-verification
-    linkText: Browser verification guide
-  - title: Three-Tier Policy Gates
-    details: Enforce blocking Floor defects, reviewable Reflex warnings, and advisory Finish notes with inherited dsaf.config.json policies, locked rules, waivers, and churn-proof baselines.
-    link: /configuration
-    linkText: Configuration & policy
-  - title: AI Coding Agents & MCP
-    details: Install directly from the Claude Plugin Marketplace or connect across Claude, Cursor, Codex, and Antigravity with edit-time hooks and a 16-tool Model Context Protocol server.
-    link: /ai-agents
-    linkText: AI agents & MCP guide
-  - title: Dual-Track Preview & CI Automation
-    details: Compare Before, Track A (Pragmatic), and Track B (North-Star) prototypes inside a single offline shell and gate pull requests with SARIF 2.1.0 uploads and persona summaries.
-    link: /ci-recipes
-    linkText: Continuous integration recipes
 ---
+
+## What DSAF checks
+
+<div class="dsaf-features">
+<article class="dsaf-feature">
+<p class="dsaf-overline">Tokens</p>
+<h3><a href="/design-system-auditing.html">Design tokens and contracts</a></h3>
+<p>Validate W3C Design Tokens Community Group (DTCG) files, light and dark contrast parity, DESIGN.md specifications, and Figma-to-code drift across up to four sources.</p>
+</article>
+<article class="dsaf-feature">
+<p class="dsaf-overline">Adoption</p>
+<h3><a href="/design-system-auditing.html#_4-component-adoption-and-override-governance-dsaf-adoption">Component adoption</a></h3>
+<p>Measure how often design system components replace native HTML elements, track property overrides and deprecated properties, and check Storybook coverage.</p>
+</article>
+<article class="dsaf-feature">
+<p class="dsaf-overline">Browsers</p>
+<h3><a href="/browser-verification.html">Browser verification</a></h3>
+<p>Audit live pages and Storybook stories in Chromium, Firefox and WebKit for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts and visual craft.</p>
+</article>
+<article class="dsaf-feature">
+<p class="dsaf-overline">Policy</p>
+<h3><a href="/configuration.html">Three-tier policy gates</a></h3>
+<p>Block on Floor defects, review Reflex warnings and read Finish notes, with inherited <code>dsaf.config.json</code> policies, locked rules, waivers and finding baselines.</p>
+</article>
+<article class="dsaf-feature">
+<p class="dsaf-overline">Agents</p>
+<h3><a href="/ai-agents.html">AI coding agents and MCP</a></h3>
+<p>Install from the Claude Plugin Marketplace, or connect Claude, Cursor, Codex and Antigravity through edit-time hooks and a 16-tool Model Context Protocol server.</p>
+</article>
+<article class="dsaf-feature">
+<p class="dsaf-overline">Review</p>
+<h3><a href="/ci-recipes.html">Previews and CI</a></h3>
+<p>Compare Before, Track A (Pragmatic) and Track B (North-Star) prototypes in one offline shell, then gate pull requests with SARIF 2.1.0 uploads and persona summaries.</p>
+</article>
+</div>
 
 ## How the framework works
 

@@ -1023,6 +1023,12 @@ export function runSelfTest({
     rmSync(fr5CliTmp, { recursive: true, force: true });
   }
 
+  // Audit r13-2 (#3): custom_weights under a preset name must not report the preset unless the weights equal it.
+  const r13Custom = compute({ type: "visual", profile: "balanced", custom_weights: { P1: 100, P2: 0, P3: 0, P4: 0, P5: 0, P6: 0 }, before: cleanVisualBefore });
+  assert.equal(r13Custom.profile, "custom", "r13-2: custom_weights differing from the named preset must report profile 'custom'");
+  const r13Same = compute({ type: "visual", profile: "balanced", custom_weights: { P1: 18, P2: 18, P3: 18, P4: 18, P5: 14, P6: 14 }, before: cleanVisualBefore });
+  assert.equal(r13Same.profile, "balanced", "r13-2 control: custom_weights equal to the preset keep its name");
+
   console.log("COMPUTE_SCORECARD_SELF_TEST_PASSED (usability + visual + system 3-band cap + blocker + cross-phase + waivers + FR5 strict-na)");
   return 0;
 }

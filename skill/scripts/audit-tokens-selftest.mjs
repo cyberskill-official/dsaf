@@ -145,7 +145,7 @@ export function runSelfTest({
     writeFileSync(join(appDir, "public/assets/app.min.css"), ".x{color:#111;padding:13px;}");
     writeFileSync(
       join(appDir, "styles.css"),
-      `:root { --brand: #1d4ed8; --unused-orphan: #999999; --tw-ring-color: rgba(0,0,0,.5); --radix-open: 1; }
+      `:root { --brand: #1d4ed8; --unused-orphan: #999999; --tw-ring-color: rgba(0,0,0,.5); --radix-open: 1; --vp-c-brand-1: var(--brand); --shiki-light: #24292e; --vph: 100vh; --vpad: 24px; }
        .btn { color: var(--brand); background: #2563eb; border-color: #2461e8; max-width: 1140px; font-size: 13px; padding: 13px !important; }`
     );
     writeFileSync(
@@ -154,7 +154,7 @@ export function runSelfTest({
     );
     const drift = scanTarget(appDir);
     assert.equal(drift.filesScanned.uiAndStyle, 2, "Must skip public/assets/*.min.css");
-    assert.equal(drift.drift.orphanCssVariableCount, 1, "Must detect only --unused-orphan, ignoring --tw-* and --radix-*");
+    assert.equal(drift.drift.orphanCssVariableCount, 3, "Must detect --unused-orphan, --vph and --vpad, ignoring --tw-*, --radix-*, --vp-* and --shiki-*");
     assert.equal(drift.drift.importantOverrides, 1, "Must detect !important");
     assert.equal(drift.drift.hardcodedColorHits, 2, "Must exclude :root and count only non-token colors");
     assert.equal(drift.drift.offGridSpacingHits, 2, "Must count padding: 13px + margin: 17px, NOT max-width/font-size");
@@ -1098,7 +1098,207 @@ export function runSelfTest({
     );
     const r14TokScan = scanTarget(r14TokDir);
     assert.equal(r14TokScan.drift.orphanCssVariableCount, 0, 'Quoted "--mode: dark" must not become an orphan and negative -mt-(--drawer-offset) must resolve usedVars');
-    assert.equal(r14TokScan.drift.colorTokenRefs >= 2, true, "Negative Tailwind v4 var utilities must count in colorTokenRefs");
+    // -mt-(--x) / -translate-x-(--x) use a spacing token: they resolve usedVars but are not colour token references.
+    assert.equal(r14TokScan.drift.colorTokenRefs, 0, "Negative Tailwind v4 spacing var utilities must not count in colorTokenRefs");
+
+    // Audit r13: colorTokenRefs counts only colour-bearing token references, so it agrees with hardcodedColorHits.
+    const r13ColorRefDir = join(scratch, "r13-color-refs");
+    mkdirSync(join(r13ColorRefDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13ColorRefDir, "src/app.css"),
+      ":root { --space-2: 8px; --radius-md: 6px; }\n.a { padding: var(--space-2); margin: var(--space-2); gap: var(--space-2); border-radius: var(--radius-md); color: #ff0000; }\n.pull { margin-top: -13px; }\n"
+    );
+    const r13SpacingOnly = scanTarget(r13ColorRefDir);
+    assert.equal(r13SpacingOnly.drift.colorTokenRefs, 0, `Spacing/radius var() must not count as colour token refs: ${JSON.stringify(r13SpacingOnly.drift)}`);
+    assert.equal(r13SpacingOnly.drift.tokenCompliancePct, 0, "One hardcoded colour and no colour token refs is 0% compliance");
+    assert.ok(
+      r13SpacingOnly.ciFindings.active.some((f) => f.ruleId === "dsaf/off-grid-spacing" && f.message.includes("`margin-top: -13px`")),
+      `Off-grid label must keep the minus sign: ${JSON.stringify(r13SpacingOnly.ciFindings.active.map((f) => f.message))}`
+    );
+    writeFileSync(
+      join(r13ColorRefDir, "src/Btn.jsx"),
+      [
+        'import styled from "styled-components";',
+        "export const Btn = styled.button`",
+        "  color: ${({ theme }) => theme.colors.fg};",
+        "  background: ${({ theme }) => theme.colors.bg};",
+        "  border: 1px solid ${({ theme }) => theme.colors.border};",
+        "  padding: ${({ theme }) => theme.space[2]}px;",
+        "  outline-color: ${(p) => (p.active ? 'red' : 'blue')};",
+        "`;",
+        'export const A = () => <div className="bg-[var(--brand)] p-[var(--space-2)] text-(length:--fs) text-(--ink)" style={{ "background-color": "var(--surface)", paddingTop: "var(--space-2)" }} />;',
+      ].join("\n") + "\n"
+    );
+    const r13Mixed = scanTarget(r13ColorRefDir);
+    // 3 theme interpolations (color, background, border) + bg-[var()] + text-(--ink) + "background-color" = 6; padding,
+    // p-[var()], text-(length:) and paddingTop are not colour; the non-theme outline-color interpolation is not a token.
+    assert.equal(r13Mixed.drift.colorTokenRefs, 6, `Theme interpolations and colour utilities count, spacing does not: ${JSON.stringify(r13Mixed.drift)}`);
+    // Audit r13 round 4: the property look-back crosses `${...}` interpolations (balanced ones before the value, and the
+    // unclosed one the value sits in) instead of stopping at their braces.
+    const r13InterpDir = join(scratch, "r13-interp-refs");
+    mkdirSync(join(r13InterpDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13InterpDir, "src/B.tsx"),
+      [
+        'import styled from "styled-components";',
+        "export const B = styled.button`",
+        '  color: ${(p) => (p.ok ? "var(--fg-ok)" : "var(--fg-bad)")};',
+        '  background: ${(p) => (p.ok ? "#ffffff" : "#000000")};',
+        "`;",
+      ].join("\n") + "\n"
+    );
+    const r13Interp = scanTarget(r13InterpDir);
+    assert.equal(r13Interp.drift.colorTokenRefs, 2, `var() inside a styled ternary interpolation is a colour ref: ${JSON.stringify(r13Interp.drift)}`);
+    assert.equal(r13Interp.drift.tokenCompliancePct, 50, "Two colour var() refs and two hex literals are 50% compliance");
+    const r13TplDir = join(scratch, "r13-tpl-refs");
+    mkdirSync(join(r13TplDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13TplDir, "src/C.tsx"),
+      'export const C = () => <div style={{ background: `linear-gradient(${dir}, var(--g1), var(--g2))`, color: "#123456" }} />;\n'
+    );
+    const r13Tpl = scanTarget(r13TplDir);
+    assert.equal(r13Tpl.drift.colorTokenRefs, 2, `var() after a \${} in a JS style value is a colour ref: ${JSON.stringify(r13Tpl.drift)}`);
+    assert.equal(r13Tpl.drift.tokenCompliancePct, 66.7, "Two colour var() refs and one hex literal are 66.7% compliance");
+    // Audit r13 round 9: a ternary branch before `:` is not the property (`color: ok ? primary : "var(--b)"`).
+    for (const [i, expr] of ['ok ? primary : "var(--b)"', 'ok ? "red" : "var(--b)"'].entries()) {
+      const tDir = join(scratch, `r13-ternary-${i}`);
+      mkdirSync(join(tDir, "src"), { recursive: true });
+      writeFileSync(join(tDir, "src/a.jsx"), `export const A = ({ ok }) => <div style={{ color: ${expr} }} />;\n`);
+      const tRes = scanTarget(tDir);
+      assert.equal(tRes.drift.colorTokenRefs, 1, `var() in a colour ternary (${expr}) is a colour ref: ${JSON.stringify(tRes.drift)}`);
+    }
+    // Audit r13 round 10: `?.`, `??` and a `?` inside a string are not ternaries; a ternary span never crosses `,`.
+    const r13QCases = [
+      ["optchain", "a.jsx", `export const A = ({ a }) => <div style={{ width: a?.w, color: "var(--b)" }} />;\n`, 1],
+      ["nullish", "a.jsx", `export const A = ({ a }) => <div style={{ width: a ?? 1, color: "var(--b)" }} />;\n`, 1],
+      ["ternary", "a.jsx", `export const A = ({ ok }) => <div style={{ color: ok ? "red" : "var(--b)" }} />;\n`, 1],
+      ["optchain-nullish", "a.jsx", `export const A = ({ a }) => <div style={{ color: a?.c ?? "var(--b)" }} />;\n`, 1],
+      ["ts-optional", "a.jsx", `type P = { color?: string };\nexport const A = () => <div style={{ color: "var(--b)" }} />;\n`, 1],
+      ["url-query", "a.jsx", `export const A = () => <div style={{ backgroundImage: "url(a.png?v=1)", color: "var(--b)" }} />;\n`, 1],
+      ["url-query-css", "a.css", `.a { background: url(x.png?v=1) no-repeat; color: var(--b); }\n`, 1],
+      ["ternary-width", "a.jsx", `export const A = ({ ok }) => <div style={{ width: ok ? 1 : "var(--b)" }} />;\n`, 0],
+    ];
+    for (const [name, file, src, want] of r13QCases) {
+      const qDir = join(scratch, `r13-q-${name}`);
+      mkdirSync(join(qDir, "src"), { recursive: true });
+      writeFileSync(join(qDir, "src", file), src);
+      const qRes = scanTarget(qDir);
+      assert.equal(qRes.drift.colorTokenRefs, want, `${name}: ${want} colour var() ref(s): ${JSON.stringify(qRes.drift)}`);
+    }
+    // Audit r13 round 11: `?.` / `??` inside a ternary branch no longer hide the ternary, nested ternaries are dropped
+    // whole, and the non-colour controls stay at 0.
+    const r13TStyle = (body) => `export const A = ({ ok, a, b, c, d, e, f, x, theme, primary, base, fn }) => <div style={{ ${body} }} />;\n`;
+    const r13TCases = [
+      ["simple", r13TStyle(`color: ok ? primary : "var(--b)"`), 1],
+      ["tpl-before", r13TStyle("color: `${a ? 'x' : 'y'}`, background: \"var(--b)\""), 1],
+      ["tpl-in-branch", r13TStyle("color: ok ? `x${a ? 1 : 2}` : \"var(--b)\""), 1],
+      ["string-q-in-branch", r13TStyle(`color: ok ? "a?" : "var(--b)"`), 1],
+      ["regex-literal", r13TStyle(`color: /a?b:/.test(x) ? "var(--b)" : "y"`), 1],
+      ["nested-cond", r13TStyle(`color: a ? b ? c : d : "var(--b)"`), 1],
+      ["nested-else", r13TStyle(`color: a ? b : c ? d : "var(--b)"`), 1],
+      ["nested-paren", r13TStyle(`color: a ? (b ? c : d) : "var(--b)"`), 1],
+      ["nested-chain", r13TStyle(`color: a ? b : c ? d : e ? f : "var(--b)"`), 1],
+      ["multiline", r13TStyle(`\n  color: ok\n    ? primary\n    : "var(--b)"\n`), 1],
+      ["spread-before", r13TStyle(`...base, color: ok ? x : "var(--b)"`), 1],
+      ["spread-ternary", r13TStyle(`...(ok ? a : b), color: "var(--b)"`), 1],
+      ["optchain-in-branch", r13TStyle(`color: ok ? theme?.primary : "var(--b)"`), 1],
+      ["nullish-in-branch", r13TStyle(`color: ok ? a ?? b : "var(--b)"`), 1],
+      ["optchain-in-cond", r13TStyle(`color: a?.ok ? x : "var(--b)"`), 1],
+      ["call-comma-branch", r13TStyle(`color: ok ? fn(a, b) : "var(--b)"`), 1],
+      ["padding-ternary", r13TStyle(`padding: ok ? x : "var(--b)"`), 0],
+      ["padding-multiline", r13TStyle(`\n  padding: ok\n    ? 4\n    : "var(--b)"\n`), 0],
+      ["padding-spread-ternary", r13TStyle(`...(ok ? a : b), padding: "var(--b)"`), 0],
+      ["padding-after-optchain", r13TStyle(`color: a?.c, padding: "var(--b)"`), 0],
+      ["padding-call-comma", r13TStyle(`padding: ok ? fn(a, b) : "var(--b)"`), 0],
+      ["padding-regex", r13TStyle(`width: /a?b/.test(x) ? 1 : 2, padding: "var(--b)"`), 0],
+      ["padding-optchain-cond", r13TStyle(`padding: a?.ok ? x : "var(--b)"`), 0],
+      ["padding-nested-optchain", r13TStyle(`padding: ok ? theme?.p : "var(--b)"`), 0],
+    ];
+    for (const [name, src, want] of r13TCases) {
+      const tqDir = join(scratch, `r13-t-${name}`);
+      mkdirSync(join(tqDir, "src"), { recursive: true });
+      writeFileSync(join(tqDir, "src", "a.jsx"), src);
+      const tqRes = scanTarget(tqDir);
+      assert.equal(tqRes.drift.colorTokenRefs, want, `${name}: ${want} colour var() ref(s): ${JSON.stringify(tqRes.drift)}`);
+    }
+    // Audit r13 round 12: a colour var() inside a Svelte `style:prop={expr}` counts when prop is a colour property.
+    const r13SvCases = [
+      ["quoted", `<span style:color="var(--c)">x</span>`, 1],
+      ["expr-string", `<span style:color={"var(--c)"}>x</span>`, 1],
+      ["nullish", `<span style:background-color={x ?? "var(--c)"}>x</span>`, 1],
+      ["ternary", `<span style:color={ok ? "var(--a)" : "var(--b)"}>x</span>`, 2],
+      ["important", `<span style:color|important={x ?? "var(--c)"}>x</span>`, 1],
+      ["quoted-expr", `<span style:color="{x ?? 'var(--c)'}">x</span>`, 1],
+      ["nested-brace", `<span style:color={fn({ a: 1 }) ?? "var(--c)"}>x</span>`, 1],
+      ["padding-nullish", `<span style:padding={x ?? "var(--c)"}>x</span>`, 0],
+      ["padding-quoted", `<span style:margin="var(--c)">x</span>`, 0],
+      ["padding-after-closed-color", `<span style:color={x} style:padding={y ?? "var(--c)"}>x</span>`, 0],
+      ["padding-nested-brace", `<span style:padding={fn({ a: 1 }) ?? "var(--c)"}>x</span>`, 0],
+      // Round 13: multi-line expressions and `>` inside the expression stay open.
+      ["multiline", `<span\n  style:color={ok\n    ? "var(--a)"\n    : "var(--b)"}\n>x</span>`, 2],
+      ["gt-in-expr", `<span style:color={n > 5 ? "var(--a)" : "var(--b)"}>x</span>`, 2],
+      ["arrow-before", `<span title={() => 1} style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["custom-prop", `<span style:--accent={x ?? "var(--c)"}>x</span>`, 0],
+      // A TS annotation is not a directive: the colour declaration inside the object still counts.
+      ["ts-annotation-svelte", `<script lang="ts">\nconst style:Theme = { color: "var(--c)" };\n</script>\n<div>x</div>`, 1],
+      ["ts-annotation-tsx", `const style:Theme = { color: "var(--c)" };\nexport const A = () => <div style={style} />;`, 1, "a.tsx"],
+      // A directive-like phrase in text is not a directive.
+      ["prose", `<p>Use style:color={ to set it</p>\n<div style="padding: var(--s)">x</div>`, 0],
+      // A `<` or `>` inside attribute values, or a start tag longer than the 240-char head, does not end the tag.
+      ["long-tag-tw-variant", `<button class="${"inline-flex items-center rounded-md text-sm [&>svg]:size-4 ".repeat(5)}" style:color={x ?? "var(--c)"}>x</button>`, 1],
+      ["long-handler", `<button onclick={() => { a = "${"x".repeat(200)}"; b => b > 1; }} style:color={x ?? "var(--c)"}>x</button>`, 1],
+      ["class-dir-lt-gt", `<span class:x={a<b && c>d} style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["generic-attr", `<span use:act={fn<Bar>} style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["title-markup", `<span title="<b>hi</b>" style:color={x ?? "var(--c)"}>x</span>`, 1],
+      // A start tag right after text or punctuation is still a tag; a closing tag alone before the phrase makes it text.
+      ["after-word", `<p>Total<strong style:color={x ?? "var(--c)"}>x</strong></p>`, 1],
+      ["label-input", `<label>Name<input style:color={x ?? "var(--c)"} /></label>`, 1],
+      ["after-comma", `<p>Hello,<span style:color={x ?? "var(--c)"}>x</span></p>`, 1],
+      ["after-colon", `<p>Total:<span style:color={x ?? "var(--c)"}>x</span></p>`, 1],
+      ["after-entity", `<p>Price&nbsp;<span style:color={x ?? "var(--c)"}>x</span></p>`, 1],
+      ["after-paren", `<p>(<span style:color={x ?? "var(--c)"}>x</span>)</p>`, 1],
+      ["after-dquote", `<p>"<span style:color={x ?? "var(--c)"}>x</span>"</p>`, 1],
+      ["after-squote", `<p>'<span style:color={x ?? "var(--c)"}>x</span>'</p>`, 1],
+      ["after-backtick", "<p>`<span style:color={x ?? \"var(--c)\"}>x</span>`</p>", 1],
+      ["apostrophe-text", `<p>Don't</p><span style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["closing-tag-only-prose", `${"word ".repeat(50)}</em> use style:color={x ?? "var(--c)"} here`, 0],
+      // A lone quote in a regex literal inside braces leaves the quote open: the check fails open, not closed.
+      ["regex-sq-in-expr", `<div>{name.replace(/'/g, "")}</div>\n<span style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["regex-dq-in-expr", `<p>{t.match(/"/) ? 1 : 0}</p><span style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["regex-sq-in-script", `<script>\n  const big = n > 3;\n  function q(s) { return s.split(/'/); }\n</script>\n<span style:color={x ?? "var(--c)"}>x</span>`, 1],
+    ];
+    for (const [name, src, want, file = "a.svelte"] of r13SvCases) {
+      const svDir = join(scratch, `r13-sv-${name}`);
+      mkdirSync(join(svDir, "src"), { recursive: true });
+      writeFileSync(join(svDir, "src", file), `${src}\n`);
+      const svRes = scanTarget(svDir);
+      assert.equal(svRes.drift.colorTokenRefs, want, `svelte ${name}: ${want} colour var() ref(s): ${JSON.stringify(svRes.drift)}`);
+    }
+    // Audit r13 round 5: only `${...}` is crossed; a plain `}` (a function body here) ends the look-back, so the typed
+    // `color:` parameter before it does not make a later non-colour var() a colour ref.
+    const r13BodyDir = join(scratch, "r13-body-brace");
+    mkdirSync(join(r13BodyDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13BodyDir, "src/a.tsx"),
+      'export function Icon(color: string) { return null }\nexport const x = <div data-gap="var(--space-2)" />;\n'
+    );
+    const r13Body = scanTarget(r13BodyDir);
+    assert.equal(r13Body.drift.colorTokenRefs, 0, `A colour key before a closed function body does not own a later var(): ${JSON.stringify(r13Body.drift)}`);
+    // Audit r13 round 6: a Svelte `{w}` or Angular `{{ w }}` expression inside a style value is crossed like `${...}`.
+    const r13SvelteDir = join(scratch, "r13-svelte-brace");
+    mkdirSync(join(r13SvelteDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13SvelteDir, "src/A.svelte"),
+      '<script>let w = 1; let dir = "to right";</script>\n<div style="border: {w}px solid var(--c)">a</div>\n<div style="background: linear-gradient({dir}, var(--d), #fff)">b</div>\n'
+    );
+    const r13Svelte = scanTarget(r13SvelteDir);
+    assert.equal(r13Svelte.drift.colorTokenRefs, 2, `var() after a Svelte {expr} in a style value is a colour ref: ${JSON.stringify(r13Svelte.drift)}`);
+    assert.equal(r13Svelte.drift.tokenCompliancePct, 66.7, "Two Svelte colour var() refs and one hex literal are 66.7% compliance");
+    const r13NgDir = join(scratch, "r13-angular-brace");
+    mkdirSync(join(r13NgDir, "src"), { recursive: true });
+    writeFileSync(join(r13NgDir, "src/a.component.html"), '<div style="border: {{w}}px solid var(--c)">a</div>\n');
+    const r13Ng = scanTarget(r13NgDir);
+    assert.equal(r13Ng.drift.colorTokenRefs, 1, `var() after an Angular {{expr}} in a style value is a colour ref: ${JSON.stringify(r13Ng.drift)}`);
     assert.equal(r14TokScan.drift.offGridSpacingHits, 2, "Multiline ternary JSX style spacing must flag both 13px and 17px");
 
     // Round 15 regressions (R15-A2-08, R15-A2-09, R15-A2-12):
@@ -3007,6 +3207,11 @@ export function runSelfTest({
       assert.equal(lineOf(["a", 'b"c']), 3);
       assert.equal(lineOf(["a", "d", "0", "e"]), 4);
       assert.equal(lineOf(["nope"]), null);
+      // A repeated key: JSON.parse keeps the last occurrence, so the line index must point there, not at the first.
+      const dupLineOf = jsonKeyLineIndex('{\n  "b": { "x": 1 },\n  "c": 2,\n  "b": { "y": 3 }\n}');
+      assert.equal(dupLineOf(["b"]), 4, "a duplicate key must resolve to its last occurrence");
+      assert.equal(dupLineOf(["b", "y"]), 4);
+      assert.equal(dupLineOf(["b", "x"]), null, "children of an overridden duplicate key must be dropped");
       {
         // Deep nesting: linear time and memory, and keys past the depth cap get no line (callers fall back to line 1).
         const depth = 20000;
@@ -5888,7 +6093,10 @@ export function runSelfTest({
       assert.equal(cc.tokenizableDeclarations, 12, `Expected 12 tokenizable decls: ${JSON.stringify(cc)}`);
       assert.equal(cc.tokenizedDeclarations, 7, `Expected 7 tokenized decls: ${JSON.stringify(cc)}`);
       assert.equal(cc.opportunityWeightedCompliancePct, 58.3);
-      assert.equal(censusRes.drift.tokenCompliancePct, 77.8, "Existing color-only tokenCompliancePct (7/9) must remain preserved");
+      // Colour-only: var(--ink) twice and var(--sh-sm) in box-shadow (3) vs #ff00aa and rgba(0,0,0,0.2) (2) -> 60%.
+      // var(--space-4), var(--radius-md) and var(--fs-base) are not colour token references.
+      assert.equal(censusRes.drift.colorTokenRefs, 3, `colorTokenRefs counts colour-bearing var() only: ${JSON.stringify(censusRes.drift)}`);
+      assert.equal(censusRes.drift.tokenCompliancePct, 60, "Color-only tokenCompliancePct (3/5) must ignore spacing, radius and font-size tokens");
       const prolifFindings = censusRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/css-proliferation");
       assert.ok(prolifFindings.length >= 4, `Expected >=4 dsaf/css-proliferation findings (z>=9999, >10 z-indexes, 2 specificity spikes): ${JSON.stringify(prolifFindings)}`);
       assert.equal(prolifFindings.every((f) => f.tier === "finish"), true);
@@ -6379,6 +6587,18 @@ export function runSelfTest({
       assert.ok(performance.now() - tExt0 < 5000, "R8-SEC-H1: exponential $extends DAG must abort in <5000ms");
       assert.ok(extIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R8-SEC-H1: must report extends_budget_exceeded");
       assert.throws(() => exportDtcgTokens(extBombDoc, "css"), /extends_budget_exceeded/, "R8-SEC-H1: exportDtcgTokens must reject $extends bombs");
+
+      // A large flat token file with no $extends is not fan-out: it must keep every token and export cleanly.
+      {
+        const bigFlat = { color: {} };
+        for (let i = 0; i < 20000; i++) bigFlat.color[`c${i}`] = { $type: "color", $value: "#aabbcc" };
+        const bigIssues = [];
+        const bigRes = resolveDtcgExtends(bigFlat, bigIssues);
+        assert.deepEqual(bigIssues, [], `a 20,000-token file without $extends must not trip the budget: ${JSON.stringify(bigIssues.slice(0, 2))}`);
+        assert.equal(Object.keys(bigRes.color).length, 20000);
+        const bigCss = exportDtcgTokens(bigFlat, "css");
+        assert.match(bigCss, /--color-c19999: #aabbcc;/, "exporting 20,000 literal tokens must not exhaust the alias budget");
+      }
 
       // R8-SEC-H2: Deeply nested CSS expressions must return null cleanly without throwing stack overflow
       assert.equal(evalCssNumericExpr("(".repeat(4000) + "1" + ")".repeat(4000)), null, "R8-SEC-H2: deep parens must return null");

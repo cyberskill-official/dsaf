@@ -1,6 +1,6 @@
 {
   "act": {
-    "dsafVersion": "2026.12.11",
+    "dsafVersion": "2026.12.13",
     "corpus": {
       "repo": "w3c/wcag-act-rules",
       "commit": "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d",

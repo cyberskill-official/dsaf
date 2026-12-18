@@ -1,0 +1,6 @@
+/* Range and file inputs draw the ring on parts that always render (no content needed). */
+input[type="range"]:focus-visible { outline: none; }
+input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }
+input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px var(--ring); }
+input[type="file"]:focus-visible { outline: none; }
+input[type="file"]:focus-visible::file-selector-button { outline: 2px solid var(--ring); }

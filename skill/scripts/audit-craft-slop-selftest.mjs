@@ -64,6 +64,9 @@ export function runSelfTest({
     assert.equal(radRes.passed, false);
     assert.equal(radRes.violations.length, 2);
     assert.ok(radRes.findings.every((f) => f.ruleId === "dsaf/craft-concentric-radius" && f.tier === "reflex"));
+    // Audit r13-2 (#2): a flush child (padding 0) with the parent's radius is exactly concentric, not a violation.
+    assert.equal(evaluateConcentricRadius([{ parentRadiusPx: 8, childRadiusPx: 8, paddingPx: 0 }]).passed, true, "flush equal-radius child is concentric");
+    assert.equal(evaluateConcentricRadius([{ parentRadiusPx: 8, childRadiusPx: 12, paddingPx: 0 }]).passed, false, "flush child larger than parent still fails");
 
     // 4. evaluateSiblingControlRhythm (positive & negative controls)
     const rhythmRes = evaluateSiblingControlRhythm([
@@ -264,6 +267,20 @@ rounded:
     const parsedCli = JSON.parse(cliBrandFail.stdout);
     assert.equal(parsedCli.grayOnColor.violations.length, 1);
     assert.equal(parsedCli.brandDrift.passed, false);
+    // Audit r13-2 (#1): the text summary's craftFindings counts every craft evaluator, not typography alone.
+    const craftCountSnap = join(scratch, "snap-craft-count.json");
+    writeFileSync(
+      craftCountSnap,
+      JSON.stringify({
+        graySamples: [{ fg: [107, 114, 128], bg: [219, 234, 254], label: "p" }],
+        controlRows: [[{ label: "a", height: 40, top: 0 }, { label: "b", height: 48, top: 0 }]],
+        concentricPairs: [{ parentRadiusPx: 12, childRadiusPx: 16, paddingPx: 8 }],
+      }),
+      "utf8"
+    );
+    const craftCountRun = spawnSync(process.execPath, [selfScript, craftCountSnap], { encoding: "utf8" });
+    assert.equal(craftCountRun.status, 0, craftCountRun.stderr);
+    assert.match(craftCountRun.stdout, /craftFindings=3 /, `craftFindings must count gray-on-color, concentric and rhythm findings: ${craftCountRun.stdout}`);
 
     // 10. Wave 6 computeAccentColorArea unit tests (60-30-10 screen-area budget)
     {
@@ -482,6 +499,27 @@ colors:
       );
       assert.equal(s77Pass.passed, true, `S-77: matching dark.* palette + non-overridden accent must pass: ${JSON.stringify(s77Pass.drifts)}`);
       assert.equal(s77Pass.brandScore, 100);
+
+      // Scoped themes: a dark card on a light page is compared against the dark palette, never the light one.
+      const scopedDarkPass = evaluateBrandAgainstDesignMd(
+        { mode: "light", colors: ["#ffffff", "#0f172a", "#1d4ed8"], scopedColors: [{ mode: "dark", color: "#0b1120" }, { mode: "dark", color: "#e2e8f0" }] },
+        darkOverrideMd
+      );
+      assert.equal(scopedDarkPass.passed, true, `scoped dark colors matching dark.* must pass: ${JSON.stringify(scopedDarkPass.drifts)}`);
+      const scopedDarkFail = evaluateBrandAgainstDesignMd(
+        { mode: "light", colors: ["#ffffff", "#0f172a"], scopedColors: [{ mode: "dark", color: "#1d4ed8" }] },
+        darkOverrideMd
+      );
+      assert.equal(scopedDarkFail.passed, false, "light primary drawn inside a dark scope must drift against the dark palette");
+      assert.ok(scopedDarkFail.drifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail || "")), JSON.stringify(scopedDarkFail.drifts));
+      const scopedOffBrand = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [{ mode: "dark", color: "#ff00ff" }] }, darkOverrideMd);
+      assert.equal(scopedOffBrand.passed, false, "off-palette color inside a dark scope must drift");
+      const scopedInferredPass = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [{ mode: "dark", color: "#1d4ed8", inferred: true }] }, darkOverrideMd);
+      assert.equal(scopedInferredPass.passed, true, `a surface-inferred scope also accepts the page palette: ${JSON.stringify(scopedInferredPass.drifts)}`);
+      const scopedInferredOff = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [{ mode: "dark", color: "#ff00ff", inferred: true }] }, darkOverrideMd);
+      assert.equal(scopedInferredOff.passed, false, "an off-palette color inside an inferred scope must still drift");
+      const scopedMalformed = evaluateBrandAgainstDesignMd({ mode: "light", colors: ["#ffffff"], scopedColors: [null, "x", { mode: "sepia", color: "#ff00ff" }, { mode: "dark", color: "nope" }] }, darkOverrideMd);
+      assert.equal(scopedMalformed.passed, true, "malformed or unknown-mode scopedColors entries are ignored");
 
       // S-78: CLI gray-on-color must not skip snap.colors when empty or non-color textSamples is present
       const s78FailSnap = join(scratch, "s78-empty-textsamples.json");

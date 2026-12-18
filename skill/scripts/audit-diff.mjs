@@ -98,9 +98,6 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
   };
   const baseProf = normProfile(baseline.profile, "baseline");
   const curProf = normProfile(current.profile, "current");
-  if (baseProf && curProf && baseProf !== curProf) {
-    throw new Error(`Cannot compare differing weight profiles: ${baseProf} vs ${curProf}`);
-  }
   const validateWeightsObj = (w, label) => {
     if (w === undefined || w === null) return null;
     if (!isPlainObject(w)) {
@@ -115,15 +112,21 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
   };
   const baseWeights = validateWeightsObj(baseline.weights, "baseline");
   const curWeights = validateWeightsObj(current.weights, "current");
+  let sameWeights = false;
   if (baseWeights && curWeights) {
     const bKeys = Object.keys(baseWeights).sort();
     const cKeys = Object.keys(curWeights).sort();
-    const sameWeights =
+    sameWeights =
       bKeys.length === cKeys.length &&
       bKeys.every((k, idx) => k === cKeys[idx] && Math.abs(baseWeights[k] - curWeights[k]) <= 1e-6);
     if (!sameWeights) {
       throw new Error("Cannot compare scorecards with differing pillar weights.");
     }
+  }
+  // The profile name is only a label for the weights: when both sides carry equal weights, a differing name (a
+  // baseline labelled "balanced" by an older release for custom weights that now report "custom") is not a mismatch.
+  if (!sameWeights && baseProf && curProf && baseProf !== curProf) {
+    throw new Error(`Cannot compare differing weight profiles: ${baseProf} vs ${curProf}`);
   }
 
   const normVol = (v, label, cid) => {
@@ -359,6 +362,24 @@ function resolveWithExistingAncestor(absPath) {
   }
 }
 
+// A finding's rule id: `ruleId` / `rule` must be strings when present (a number or object would key the baseline on its
+// String() form); a non-string `id` fallback is ignored. Missing -> "unknown".
+function findingRuleIdOf(finding) {
+  for (const k of ["ruleId", "rule"]) {
+    const v = finding[k];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "string") throw new Error(`Invalid finding: '${k}' must be a string, got ${Array.isArray(v) ? "array" : typeof v}.`);
+    return v.trim().toLowerCase() || "unknown";
+  }
+  return typeof finding.id === "string" ? finding.id.trim().toLowerCase() || "unknown" : "unknown";
+}
+
+// A finding's file: a non-string `file` / `path` is treated as "" (never "[object Object]").
+function findingFileOf(finding) {
+  const v = finding.file ?? finding.path;
+  return typeof v === "string" ? v.trim() : "";
+}
+
 function normalizeRelPosixPath(rawFile, repoRoot) {
   const raw = typeof rawFile === "string" ? rawFile.trim() : "";
   if (!raw) return "unknown";
@@ -510,9 +531,8 @@ export function buildFindingKey(finding, repoRoot) {
   if (!isPlainObject(finding)) {
     throw new Error("Invalid finding: expected a plain object.");
   }
-  const rawRuleId = finding.ruleId ?? finding.rule ?? finding.id ?? "unknown";
-  const normRuleId = String(rawRuleId).trim().toLowerCase() || "unknown";
-  const relPosixPath = normalizeRelPosixPath(finding.file ?? finding.path, repoRoot);
+  const normRuleId = findingRuleIdOf(finding);
+  const relPosixPath = normalizeRelPosixPath(findingFileOf(finding), repoRoot);
 
   const hasStory = typeof finding.storyId === "string" && finding.storyId.trim().length > 0;
   const hasRoute = typeof finding.route === "string" && finding.route.trim().length > 0;
@@ -688,9 +708,9 @@ function buildV2Records(list, repoRoot) {
   const seen = new Map();
   return list.map((finding) => {
     if (!isPlainObject(finding)) throw new Error("Invalid finding: expected a plain object.");
-    const ruleId = String(finding.ruleId ?? finding.rule ?? finding.id ?? "unknown").trim().toLowerCase() || "unknown";
+    const ruleId = findingRuleIdOf(finding);
     const tier = typeof finding.tier === "string" && finding.tier.trim() ? finding.tier.trim().toLowerCase() : "reflex";
-    const rawFile = String(finding.file ?? finding.path ?? "").trim();
+    const rawFile = findingFileOf(finding);
     const fileIsUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawFile);
     const rel = fileIsUrl ? "unknown" : normalizeRelPosixPath(rawFile, repoRoot);
     const hasStr = (v) => typeof v === "string" && v.trim().length > 0;
@@ -746,10 +766,9 @@ function extractFindingsList(input) {
 
 function buildFindingRecord(finding, repoRoot) {
   const key = buildFindingKey(finding, repoRoot);
-  const rawRuleId = finding.ruleId ?? finding.rule ?? finding.id ?? "unknown";
-  const ruleId = String(rawRuleId).trim().toLowerCase() || "unknown";
+  const ruleId = findingRuleIdOf(finding);
   const tier = typeof finding.tier === "string" && finding.tier.trim() ? finding.tier.trim().toLowerCase() : "reflex";
-  const relPosixPath = normalizeRelPosixPath(finding.file ?? finding.path, repoRoot);
+  const relPosixPath = normalizeRelPosixPath(findingFileOf(finding), repoRoot);
   const hasStory = typeof finding.storyId === "string" && finding.storyId.trim().length > 0;
   const hasRoute = typeof finding.route === "string" && finding.route.trim().length > 0;
   const hasUrl = typeof finding.url === "string" && finding.url.trim().length > 0;
@@ -919,7 +938,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
           key: `${String(entry.ruleId).trim().toLowerCase()}\0${entry.snippetHash}`,
           // Optional column-precise hash (absent in baselines written before 0.19 -> those match exactly as before).
           pkey: typeof entry.preciseHash === "string" && entry.preciseHash ? `${String(entry.ruleId).trim().toLowerCase()}\0${entry.preciseHash}` : "",
-          fileKey: String(entry.file ?? ""),
+          fileKey: typeof entry.file === "string" ? entry.file : "",
           used: false,
         };
   });
@@ -1051,7 +1070,7 @@ export function renderBaselineDiffMarkdown(diff) {
     lines.push("## New Findings", "", "| Tier | Rule | File | Message |", "|---|---|---|---|");
     for (const f of diff.newFindings) {
       lines.push(
-        `| ${escMdProseCell(f.tier || "reflex")} | ${formatMdCodeSpan(f.ruleId || f.rule || "unknown", true)} | ${formatMdCodeSpan(f.file || "unknown", true)} | ${escMdProseCell(f.message || f.snippet || f.value || "")} |`
+        `| ${escMdProseCell(f.tier || "reflex")} | ${formatMdCodeSpan(f.ruleId || f.rule || "unknown", true)} | ${formatMdCodeSpan(findingFileOf(f) || "unknown", true)} | ${escMdProseCell(f.message || f.snippet || f.value || "")} |`
       );
     }
     lines.push("");

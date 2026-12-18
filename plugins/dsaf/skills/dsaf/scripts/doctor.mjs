@@ -1694,13 +1694,27 @@ export function runDoctor(targetDir = ".", options = {}) {
   checks.push(tokCheck);
 
   // 3. Edit-time agent hook
-  const hookCandidates = [".claude/settings.json", ".cursor/hooks.json", ".codex/dsaf-hook.json", ".codex/hooks.json"];
-  const installedHooks = [];
-  for (const hc of hookCandidates) {
-    const abs = join(root, hc);
-    if (!isRegularFile(abs)) continue;
+  // Claude Code also reads hooks from .claude/settings.local.json and the user-scope ~/.claude/settings.json.
+  const hookCandidates = [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/dsaf-hook.json", ".codex/hooks.json"].map(
+    (rel) => ({ label: rel, abs: join(root, rel), user: false })
+  );
+  if (typeof options.home === "string" && options.home.trim()) {
+    hookCandidates.push({ label: "~/.claude/settings.json", abs: join(resolve(options.home.trim()), ".claude", "settings.json"), user: true });
+  }
+  const readUserHookFile = (p) => {
     try {
-      const raw = readBoundedUtf8(abs);
+      const st = statSync(p);
+      if (!st.isFile() || st.size > 2_000_000) return null;
+      return decodeSourceBytes(readFileSync(p));
+    } catch {
+      return null;
+    }
+  };
+  const installedHooks = [];
+  for (const { label: hc, abs, user } of hookCandidates) {
+    if (!user && !isRegularFile(abs)) continue;
+    try {
+      const raw = user ? readUserHookFile(abs) : readBoundedUtf8(abs);
       if (raw === null || !raw.trim()) continue;
       const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;

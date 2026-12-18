@@ -205,6 +205,39 @@ function runWrapperSelfTest(scratch, {
   assert.equal(gr.findings.some((f) => f.ruleId === "dsaf/adoption-low" && f.componentAdoptionPct === 40), true, "W3: dsaf/adoption-low still uses the direct percentage");
 }
 
+/** Audit r13: `@/` and tsconfig `paths` aliases resolve against the importing file's own project in a monorepo. */
+function runMonorepoAliasSelfTest(scratch, { scanAdoption }) {
+  const mono = join(scratch, "r13-alias-mono");
+  const web = join(mono, "apps/web");
+  mkdirSync(join(web, "src/design-system"), { recursive: true });
+  mkdirSync(join(web, "src/app"), { recursive: true });
+  writeFileSync(join(mono, "package.json"), JSON.stringify({ name: "root", private: true, workspaces: ["apps/*"] }));
+  writeFileSync(join(web, "package.json"), JSON.stringify({ name: "web", private: true, dependencies: { next: "15", react: "19" } }));
+  // JSONC: comments, trailing commas and a relative `extends` that carries baseUrl + paths.
+  writeFileSync(join(web, "tsconfig.json"), '{\n  // app config\n  "extends": "./tsconfig.base",\n}\n');
+  writeFileSync(
+    join(web, "tsconfig.base.json"),
+    '{ "compilerOptions": { /* aliases */ "baseUrl": ".", "paths": { "@/*": ["./src/*"], "@ds/*": ["./src/design-system/*",], }, }, }\n'
+  );
+  writeFileSync(join(web, "src/design-system/Button.tsx"), "export function Button(props) { return <button {...props} />; }\n");
+  writeFileSync(
+    join(web, "src/app/page.tsx"),
+    'import { Button } from "@/design-system/Button";\nimport { Button as B2 } from "@ds/Button";\n' +
+      "export default function Page() { return <div><Button>a</Button><Button>b</Button><B2>c</B2><button>d</button></div>; }\n"
+  );
+  for (const [label, res] of [
+    ["repo root", scanAdoption(mono)],
+    ["--scope apps/web", scanAdoption(mono, { scope: "apps/web" })],
+    ["app root", scanAdoption(web)],
+  ]) {
+    assert.equal(res.dsInstances, 3, `r13 alias (${label}): @/ and @ds/ imports must resolve to the app's design-system`);
+    assert.equal(res.componentAdoptionPct, 75, `r13 alias (${label}): adoption must be 75%`);
+  }
+  // Control: an alias that matches nothing in the app stays unresolved.
+  writeFileSync(join(web, "src/app/other.tsx"), 'import { Card } from "@/missing/Card";\nexport const O = () => <Card />;\n');
+  assert.equal(scanAdoption(mono).dsInstances, 3, "r13 alias control: unresolved alias must not count");
+}
+
 export function runSelfTest({
   ADOPTION_MODULE_URL,
   ADOPTION_VERSION,
@@ -915,6 +948,7 @@ export function runSelfTest({
     }
 
     runWrapperSelfTest(scratch, { renderAdoptionMarkdown, scanAdoption });
+    runMonorepoAliasSelfTest(scratch, { scanAdoption });
     runHardeningR1SelfTest(scratch, {
       ADOPTION_MODULE_URL,
       auditModeSEngineeringDiscipline,

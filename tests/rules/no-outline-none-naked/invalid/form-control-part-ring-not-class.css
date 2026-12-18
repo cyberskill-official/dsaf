@@ -1,0 +1,4 @@
+/* expect: 1 */
+/* A class only inside :not() excludes elements; it does not restrict this rule to a range input. */
+input:not(.x):focus { outline: none; }
+input:not(.x):focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }

@@ -1030,7 +1030,14 @@ function validateAndNormalizeInputPaths(absRoot, rootReal, rawPaths) {
       throw new Error(`Invalid file path: ${JSON.stringify(raw)}`);
     }
     const candidate = isAbsolute(trimmed) ? trimmed : resolve(absRoot, trimmed);
-    const canonFile = assertPathWithinRoot(absRoot, candidate, trimmed, { allowEqual: false });
+    let canonFile;
+    try {
+      canonFile = assertPathWithinRoot(absRoot, candidate, trimmed, { allowEqual: false });
+    } catch (err) {
+      // The shared guard words its error for output files; these are input paths (--for, --diff).
+      if (/escapes repository root/.test(String(err?.message))) throw new Error(`Path '${trimmed}' escapes the target repository root: ${candidate}`);
+      throw err;
+    }
     const relPosix = relative(rootReal, canonFile).replace(/\\/g, "/");
     if (!relPosix || relPosix === "." || relPosix === ".." || relPosix.startsWith("../")) {
       throw new Error(`Path escapes target repository root: ${trimmed}`);
@@ -1848,7 +1855,6 @@ function printHelp() {
 Usage:
   node skill/scripts/ds-manifest.mjs [target] [--json] [--format dense|json|markdown] [--out <file>]
   node skill/scripts/ds-manifest.mjs --mode rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
-  dsaf rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
   node skill/scripts/ds-manifest.mjs --for <p1,p2> [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
   node skill/scripts/ds-manifest.mjs --diff <baseRef> [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
   node skill/scripts/ds-manifest.mjs --self-test | --help

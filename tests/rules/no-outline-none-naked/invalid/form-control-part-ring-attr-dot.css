@@ -1,0 +1,4 @@
+/* expect: 1 */
+/* The "." in a quoted attribute value is not a class: this still covers every input with that placeholder. */
+input[placeholder="e.g. x"]:focus { outline: none; }
+input[placeholder="e.g. x"]:focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }

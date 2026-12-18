@@ -1,0 +1,6 @@
+/* Custom checkbox: the visually hidden input draws its ring on the label's ::before (sibling or general sibling). */
+.cb:focus-visible { outline: none; }
+.cb:focus-visible + label::before { content: ""; box-shadow: 0 0 0 2px var(--ring); }
+label.toggle::before { content: ""; }
+.toggle-input:focus-visible { outline: none; }
+.toggle-input:focus-visible ~ label.toggle::before { outline: 2px solid var(--ring); }

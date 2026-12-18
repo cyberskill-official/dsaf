@@ -235,6 +235,13 @@ export function runSelfTest({
   assert.doesNotMatch(r27EmptyDateHtml, /DESIGN\.md Contract/, "Default empty renderHtmlReport({}) must omit DESIGN.md cells");
   assert.doesNotMatch(r27EmptyDateHtml, /Runtime Craft &amp; AI-Slop/, "Default empty renderHtmlReport({}) must omit Wave 2 runtime cells");
 
+  // R13: an unloaded runtime target reads INCOMPLETE, like the text and Markdown outputs; any other failure stays FAIL.
+  const r13IncHtml = renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: false, runtime: { allPassed: false, coverageStatus: "incomplete", unanalysedTargets: [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }] } });
+  assert.match(r13IncHtml, /<span class="pill pill--fail">INCOMPLETE<\/span>/);
+  const r13FailHtml = renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: false, runtime: { allPassed: false, coverageStatus: "complete" } });
+  assert.match(r13FailHtml, /<span class="pill pill--fail">FAIL<\/span>/);
+  assert.match(renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: true }), /<span class="pill pill--pass">PASS<\/span>/);
+
   // Wave 2 Integration: Runtime Craft, Slop & Brand Drift telemetry when present
   const w2RtHtml = renderHtmlReport({
     target: "/workspace/my-dsaf-app",

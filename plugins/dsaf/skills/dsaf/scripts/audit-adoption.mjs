@@ -693,6 +693,156 @@ function matchImportSourcePattern(spec, pattern) {
   return src === p || src.startsWith(p.endsWith("/") ? p : `${p}/`);
 }
 
+/** JSON with comments and trailing commas (tsconfig.json / jsconfig.json) -> object, or null. Strings are kept whole. */
+function parseJsoncTolerant(text) {
+  if (typeof text !== "string") return null;
+  const src = stripBom(text);
+  let out = "";
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
+      out += src.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && src[i + 1] === "*") {
+      const e = src.indexOf("*/", i + 2);
+      i = e === -1 ? src.length : e + 1;
+      out += " ";
+    } else if (c === ",") {
+      let k = i + 1;
+      while (k < src.length && /\s/.test(src[k])) k++;
+      if (src[k] !== "}" && src[k] !== "]") out += c;
+    } else {
+      out += c;
+    }
+  }
+  try {
+    const parsed = JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const ALIAS_CONFIG_NAMES = ["tsconfig.json", "jsconfig.json"];
+const ALIAS_PROJECT_MARKERS = [...ALIAS_CONFIG_NAMES, "package.json"];
+// Per-scan caches, keyed by the scan's existingRelSet, so a long-lived MCP server never reuses a stale tsconfig.
+const aliasCacheByScan = new WeakMap();
+
+function isRegularFileSafe(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `baseUrl` / `paths` of a tsconfig/jsconfig, following relative `extends` (string or array) inside `boundReal`.
+ * TypeScript resolves `paths` against `baseUrl` when one is set, else against the directory of the config that declares them.
+ */
+function loadAliasCompilerOptions(cfgPath, boundReal, depth = 0, seen = new Set()) {
+  const key = normCmp(canonSimple(cfgPath));
+  if (depth > 8 || seen.has(key)) return null;
+  seen.add(key);
+  const cfg = parseJsoncTolerant(safeReadText(cfgPath, 512_000));
+  if (!cfg) return null;
+  const cfgDir = dirname(cfgPath);
+  let parent = null;
+  const exts = typeof cfg.extends === "string" ? [cfg.extends] : Array.isArray(cfg.extends) ? cfg.extends : [];
+  for (const ext of exts) {
+    if (typeof ext !== "string" || !/^\.\.?[\\/]/.test(ext)) continue; // package-name extends live in node_modules: skipped
+    let extPath = resolve(cfgDir, ext);
+    if (!isRegularFileSafe(extPath) && isRegularFileSafe(`${extPath}.json`)) extPath = `${extPath}.json`;
+    if (!isRegularFileSafe(extPath) || !isWithinDir(boundReal, canonSimple(extPath))) continue;
+    const loaded = loadAliasCompilerOptions(extPath, boundReal, depth + 1, seen);
+    if (!loaded) continue;
+    parent = {
+      baseUrlAbs: loaded.baseUrlAbs ?? parent?.baseUrlAbs ?? null,
+      paths: loaded.paths ?? parent?.paths ?? null,
+      pathsDir: loaded.paths ? loaded.pathsDir : parent?.pathsDir ?? null,
+    };
+  }
+  const co = isPlainObject(cfg.compilerOptions) ? cfg.compilerOptions : {};
+  const baseUrlAbs = typeof co.baseUrl === "string" && co.baseUrl.trim() ? resolve(cfgDir, co.baseUrl.trim()) : parent?.baseUrlAbs ?? null;
+  const ownPaths = isPlainObject(co.paths) ? co.paths : null;
+  return {
+    baseUrlAbs,
+    paths: ownPaths || parent?.paths || null,
+    pathsDir: ownPaths ? cfgDir : parent?.pathsDir ?? null,
+  };
+}
+
+/**
+ * Alias context of the importing file: the nearest ancestor directory (bounded by `boundRoot`) holding a tsconfig.json,
+ * jsconfig.json or package.json, plus the `baseUrl` / `paths` of the tsconfig/jsconfig there. In a monorepo `@/x` in
+ * apps/web/src/page.tsx means apps/web/src/x (or whatever apps/web/tsconfig.json says), not <repo>/src/x.
+ */
+function getAliasContext(fromAbs, boundRoot, cacheKeyObj) {
+  let cache = cacheKeyObj ? aliasCacheByScan.get(cacheKeyObj) : null;
+  if (cacheKeyObj && !cache) {
+    cache = new Map();
+    aliasCacheByScan.set(cacheKeyObj, cache);
+  }
+  const boundReal = canonSimple(boundRoot);
+  const startDir = canonClosest(dirname(resolve(fromAbs)));
+  const cacheKey = `${boundReal}\u0000${startDir}`;
+  if (cache?.has(cacheKey)) return cache.get(cacheKey);
+  let ctx = { projectDir: boundReal, baseUrlAbs: null, paths: null, pathsBase: null };
+  if (isWithinDir(boundReal, startDir)) {
+    let cur = startDir;
+    for (let lvl = 0; lvl < 64; lvl++) {
+      if (ALIAS_PROJECT_MARKERS.some((n) => isRegularFileSafe(join(cur, n)))) {
+        const cfgName = ALIAS_CONFIG_NAMES.find((n) => isRegularFileSafe(join(cur, n)));
+        const opts = cfgName ? loadAliasCompilerOptions(join(cur, cfgName), boundReal) : null;
+        ctx = {
+          projectDir: cur,
+          baseUrlAbs: opts?.baseUrlAbs ?? null,
+          paths: opts?.paths ?? null,
+          pathsBase: opts?.baseUrlAbs ?? opts?.pathsDir ?? null,
+        };
+        break;
+      }
+      if (normCmp(cur) === normCmp(boundReal)) break;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  cache?.set(cacheKey, ctx);
+  return ctx;
+}
+
+/** Absolute candidate bases for `spec` from tsconfig `paths` (TypeScript order: exact key, then longest wildcard prefix). */
+function matchTsconfigPaths(spec, paths, pathsBase) {
+  if (!paths || !pathsBase) return [];
+  let best = null;
+  for (const [pat, targets] of Object.entries(paths)) {
+    if (DANGEROUS_KEYS.has(pat) || !Array.isArray(targets)) continue;
+    const star = pat.indexOf("*");
+    if (star === -1) {
+      if (pat === spec) {
+        best = { targets, mid: "", prefixLen: Infinity };
+        break;
+      }
+      continue;
+    }
+    const prefix = pat.slice(0, star);
+    const suffix = pat.slice(star + 1);
+    if (spec.length >= prefix.length + suffix.length && spec.startsWith(prefix) && spec.endsWith(suffix)) {
+      if (!best || prefix.length > best.prefixLen) {
+        best = { targets, mid: spec.slice(prefix.length, spec.length - suffix.length), prefixLen: prefix.length };
+      }
+    }
+  }
+  if (!best) return [];
+  return best.targets.filter((t) => typeof t === "string" && t.trim()).map((t) => resolve(pathsBase, t.replace("*", best.mid)));
+}
+
 function resolveImportToRelPath(fromAbs, spec, scanRoot, existingRelSet) {
   const s = String(spec || "").trim();
   if (!s) return null;
@@ -710,16 +860,38 @@ function resolveImportToRelPath(fromAbs, spec, scanRoot, existingRelSet) {
     if (relRaw && relRaw !== ".." && !relRaw.startsWith("../") && !isAbsolute(relRaw) && relRaw !== relReal) {
       candidates.push(relRaw);
     }
-  } else if (s.startsWith("@/") || s.startsWith("~/") || s.startsWith("#/")) {
-    const sub = s.slice(2);
-    candidates.push(sub, `src/${sub}`);
-  } else if (s.startsWith("$lib/")) {
-    const sub = s.slice(5);
-    candidates.push(`src/lib/${sub}`, `lib/${sub}`);
-  } else if (/^(?:src|packages|components)\//.test(s)) {
-    candidates.push(s);
   } else {
-    return null;
+    // Aliases resolve against the importing file's own project (nearest tsconfig/jsconfig/package.json), honouring
+    // compilerOptions.paths / baseUrl, before the repo-root conventions below.
+    const ctx = getAliasContext(fromAbs, scanRoot, existingRelSet);
+    const absCands = [...matchTsconfigPaths(s, ctx.paths, ctx.pathsBase)];
+    if (ctx.baseUrlAbs) absCands.push(resolve(ctx.baseUrlAbs, s));
+    if (s.startsWith("@/") || s.startsWith("~/") || s.startsWith("#/")) {
+      const sub = s.slice(2);
+      absCands.push(join(ctx.projectDir, sub), join(ctx.projectDir, "src", sub));
+    } else if (s.startsWith("$lib/")) {
+      const sub = s.slice(5);
+      absCands.push(join(ctx.projectDir, "src", "lib", sub), join(ctx.projectDir, "lib", sub));
+    }
+    const realRoot = canonSimple(scanRoot);
+    for (const abs of absCands) {
+      const realCand = canonClosest(abs);
+      if (!isWithinDir(realRoot, realCand)) continue;
+      const rel = toPosix(relative(realRoot, realCand));
+      if (rel && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && !rel.split("/").includes("node_modules")) {
+        candidates.push(rel);
+      }
+    }
+    if (s.startsWith("@/") || s.startsWith("~/") || s.startsWith("#/")) {
+      const sub = s.slice(2);
+      candidates.push(sub, `src/${sub}`);
+    } else if (s.startsWith("$lib/")) {
+      const sub = s.slice(5);
+      candidates.push(`src/lib/${sub}`, `lib/${sub}`);
+    } else if (/^(?:src|packages|components)\//.test(s)) {
+      candidates.push(s);
+    }
+    if (candidates.length === 0) return null;
   }
 
   for (const base of candidates) {

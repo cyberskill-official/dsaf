@@ -537,7 +537,8 @@ export function evaluateConcentricRadius(pairs) {
 
     const expectedRadiusPx = Math.max(0, parentRadiusPx - paddingPx);
     const deltaPx = Number(Math.abs(childRadiusPx - expectedRadiusPx).toFixed(2));
-    const childExceedsParent = childRadiusPx >= parentRadiusPx;
+    // A flush child (padding 0) with the parent's radius is exactly concentric: only flag growth past R_outer - padding.
+    const childExceedsParent = childRadiusPx >= parentRadiusPx && childRadiusPx > expectedRadiusPx + 0.5;
     const severeDivergence = deltaPx > 6;
     if (!childExceedsParent && !severeDivergence) continue;
 
@@ -1695,46 +1696,52 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
   const snap = snapshot && typeof snapshot === "object" ? snapshot : {};
   const modeHint = typeof snap.mode === "string" ? snap.mode.trim().toLowerCase() : typeof snap.theme === "string" ? snap.theme.trim().toLowerCase() : null;
 
-  const expectedColors = [];
-  const semanticColors = new Map();
   const entriesList = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true })
     .map(({ key, value }) => [key, isDtcgColorObject(value) ? dtcgColorObjectToCssString(value) : value])
     .filter(([, v]) => typeof v === "string");
   const hasNonDarkColor = entriesList.some(([k]) => !/^dark[._-]/i.test(k));
-  const darkBaseRoles = new Set();
-  if (modeHint === "dark") {
-    for (const [key, val] of entriesList) {
-      const lowK = key.toLowerCase();
-      if (/^dark[._-]/i.test(lowK) && parseCssColorToRgba(val, "dark")) {
-        darkBaseRoles.add(lowK.replace(/^dark[._-]/, ""));
+  // The palette a theme expects: `light` drops dark.* keys, `dark` prefers dark.* over the light value of the same role,
+  // no hint keeps the light set when one exists.
+  const buildPalette = (mode) => {
+    const colors = [];
+    const semantic = new Map();
+    const darkBaseRoles = new Set();
+    if (mode === "dark") {
+      for (const [key, val] of entriesList) {
+        const lowK = key.toLowerCase();
+        if (/^dark[._-]/i.test(lowK) && parseCssColorToRgba(val, "dark")) {
+          darkBaseRoles.add(lowK.replace(/^dark[._-]/, ""));
+        }
       }
     }
-  }
-  for (const [key, val] of entriesList) {
-    const lowK = key.toLowerCase();
-    const isDarkKey = /^dark[._-]/i.test(lowK);
-    const isLightKey = /^light[._-]/i.test(lowK);
-    if (modeHint === "light" && isDarkKey) continue;
-    if (modeHint === "dark" && isLightKey) continue;
-    if (!modeHint && hasNonDarkColor && isDarkKey) continue;
-    const baseRole = lowK.replace(/^(?:dark|light)[._-]/, "");
-    if (modeHint === "dark" && !isDarkKey && darkBaseRoles.has(baseRole)) continue;
-    const rgba = parseCssColorToRgba(val, modeHint === "dark" ? "dark" : modeHint === "light" ? "light" : null);
-    if (!rgba) continue;
-    const entry = { key, hex: rgbaToHex(rgba), rgba };
-    expectedColors.push(entry);
-    if (modeHint === "dark") {
-      if (isDarkKey || !semanticColors.has(baseRole)) semanticColors.set(baseRole, entry);
-    } else {
-      if (!isDarkKey) semanticColors.set(baseRole, entry);
+    for (const [key, val] of entriesList) {
+      const lowK = key.toLowerCase();
+      const isDarkKey = /^dark[._-]/i.test(lowK);
+      const isLightKey = /^light[._-]/i.test(lowK);
+      if (mode === "light" && isDarkKey) continue;
+      if (mode === "dark" && isLightKey) continue;
+      if (!mode && hasNonDarkColor && isDarkKey) continue;
+      const baseRole = lowK.replace(/^(?:dark|light)[._-]/, "");
+      if (mode === "dark" && !isDarkKey && darkBaseRoles.has(baseRole)) continue;
+      const rgba = parseCssColorToRgba(val, mode === "dark" ? "dark" : mode === "light" ? "light" : null);
+      if (!rgba) continue;
+      const entry = { key, hex: rgbaToHex(rgba), rgba };
+      colors.push(entry);
+      if (mode === "dark") {
+        if (isDarkKey || !semantic.has(baseRole)) semantic.set(baseRole, entry);
+      } else {
+        if (!isDarkKey) semantic.set(baseRole, entry);
+      }
     }
-  }
-  if (expectedColors.length === 0 && Array.isArray(parsed.extractedColors)) {
-    for (const item of parsed.extractedColors) {
-      const rgba = parseCssColorToRgba(item.hex, modeHint);
-      if (rgba) expectedColors.push({ key: item.label || item.role || "extracted", hex: rgbaToHex(rgba), rgba });
+    if (colors.length === 0 && Array.isArray(parsed.extractedColors)) {
+      for (const item of parsed.extractedColors) {
+        const rgba = parseCssColorToRgba(item.hex, mode);
+        if (rgba) colors.push({ key: item.label || item.role || "extracted", hex: rgbaToHex(rgba), rgba });
+      }
     }
-  }
+    return { colors, semantic };
+  };
+  const { colors: expectedColors, semantic: semanticColors } = buildPalette(modeHint);
 
   const expectedFonts = new Set();
   const nonFontTypoKeyRe =
@@ -1895,6 +1902,46 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
           nearest?.key || null
         );
       }
+    }
+  }
+
+  // Colors drawn inside a theme scope (a dark card or ThemeScope on a light page) are compared against that theme's
+  // palette. A scope inferred only from its surface (`inferred: true`) also accepts the page palette, so a light system's
+  // inverse band (ink surface, canvas text) stays on brand. Snapshots without scopedColors behave as before.
+  const scopedPalettes = new Map();
+  const seenScoped = new Set();
+  for (const item of Array.isArray(snap.scopedColors) ? snap.scopedColors : []) {
+    if (!item || typeof item !== "object") continue;
+    const scopeMode = typeof item.mode === "string" ? item.mode.trim().toLowerCase() : "";
+    if (scopeMode !== "dark" && scopeMode !== "light") continue;
+    const rgba = toRgbaTuple(item.color ?? item.value ?? item.hex);
+    if (!rgba || rgba[3] < 0.15) continue;
+    const hex = rgbaToHex(rgba);
+    const inferredScope = item.inferred === true;
+    const seenKey = `${scopeMode}:${inferredScope ? "inferred:" : ""}${hex}`;
+    if (seenScoped.has(seenKey)) continue;
+    seenScoped.add(seenKey);
+    if (!scopedPalettes.has(scopeMode)) scopedPalettes.set(scopeMode, buildPalette(scopeMode).colors);
+    const palette = inferredScope ? [...scopedPalettes.get(scopeMode), ...expectedColors] : scopedPalettes.get(scopeMode);
+    if (palette.length === 0) continue;
+    checkedColors++;
+    let bestDist = Infinity;
+    let nearest = null;
+    for (const exp of palette) {
+      const d = oklabDistance(rgba, exp.rgba);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = exp;
+      }
+    }
+    if (bestDist > 0.045) {
+      pushDrift(
+        "color",
+        hex,
+        nearest ? nearest.hex : null,
+        `Rendered color ${hex} inside a ${scopeMode} theme scope is outside the DESIGN.md ${scopeMode} palette (nearest '${nearest?.key}' ${nearest?.hex}, OKLab ΔE=${bestDist.toFixed(3)})`,
+        nearest?.key || null
+      );
     }
   }
 
@@ -2178,9 +2225,12 @@ function main() {
     findings,
   };
 
+  // Every craft evaluator counts, not typography alone (gray-on-color, concentric radius and control rhythm too).
+  const craftFindingCount =
+    typographyCraft.counts.total + grayOnColor.findings.length + concentricRadius.findings.length + controlRhythm.findings.length;
   const outStr = values.json
     ? JSON.stringify(report, null, 2) + "\n"
-    : `DSAF Craft & Slop (v${CRAFT_SLOP_VERSION}): ${report.passed ? "PASS" : "FAIL"} | craftFindings=${typographyCraft.counts.total} slopScore=${aiSlop.slopScore} (${aiSlop.grade})${brandDrift ? ` brand=${brandDrift.passed ? "PASS" : "FAIL"} (${brandDrift.brandScore})` : ""}\n`;
+    : `DSAF Craft & Slop (v${CRAFT_SLOP_VERSION}): ${report.passed ? "PASS" : "FAIL"} | craftFindings=${craftFindingCount} slopScore=${aiSlop.slopScore} (${aiSlop.grade})${brandDrift ? ` brand=${brandDrift.passed ? "PASS" : "FAIL"} (${brandDrift.brandScore})` : ""}\n`;
 
   if (values.out) {
     try {

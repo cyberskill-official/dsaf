@@ -12,7 +12,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
-import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { COLOR_PROPERTIES, findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
@@ -131,8 +131,9 @@ const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
 const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
 const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".mdx", ".html", ".htm"]);
 
+// VitePress (`--vp-*`) and Shiki (`--shiki-*`) read their variables from stylesheets outside the scanned tree.
 const isFrameworkInternalVar = (v) =>
-  /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
+  /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--(?:vp|shiki)-|^--[a-z]{1,2}_/i.test(v);
 
 // Properties dsaf/off-grid-spacing reads: padding, margin, gap and border radii (a radius off the 4px grid is reported
 // here; dsaf/off-scale-radius covers grid-aligned radii that miss the project's radius scale and stays silent on these).
@@ -150,11 +151,14 @@ const SPACING_RADIUS_JS_PROP_RE = new RegExp(
 const SPACING_LEN_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)(px|rem)\b/gi;
 function spacingLengths(valStr) {
   const out = [];
-  for (const m of String(valStr || "").matchAll(SPACING_LEN_RE)) {
+  const s = String(valStr || "");
+  for (const m of s.matchAll(SPACING_LEN_RE)) {
     const v = Number.parseFloat(m[1]);
     const isRem = m[2].toLowerCase() === "rem";
     const px = isRem ? Number((v * 16).toFixed(4)) : v;
-    out.push({ px, label: isRem ? `${m[1]}rem` : `${px}px`, note: isRem ? ` (${px}px)` : "" });
+    // `px` stays the magnitude (the grid test is symmetric); the label keeps a leading minus (`margin-top: -13px`).
+    const sign = s[m.index - 1] === "-" && !/[\w.-]/.test(s[m.index - 2] || "") ? "-" : "";
+    out.push({ px, label: isRem ? `${sign}${m[1]}rem` : `${sign}${px}px`, note: isRem ? ` (${sign}${px}px)` : "" });
   }
   return out;
 }
@@ -163,6 +167,26 @@ const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
 const MAX_EXTENDS_NODES = 100_000;
 const MAX_EXTENDS_DEPTH = 64;
+// Per-input-entry allowance for the $extends budget. The budget guards against inheritance fan-out, so it must
+// grow with the size of the file itself: a plain copy of a large token tree is not fan-out.
+const EXTENDS_NODES_PER_INPUT_ENTRY = 16;
+
+// Counts object keys and array items in a JSON-like tree, iteratively, stopping once `cap` is reached.
+function countDtcgEntries(root, cap) {
+  let n = 0;
+  const stack = [root];
+  const seen = new Set();
+  while (stack.length && n < cap) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) {
+      n++;
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+  return n;
+}
 
 export function cloneSafeDtcgValue(val, budget = null, depth = 0) {
   if (budget && (budget.exceeded || ++budget.nodes > budget.limit)) {
@@ -397,7 +421,12 @@ export function resolveDtcgExtends(root, issuesOut = null) {
   const partialInherited = new WeakMap();
   const resolvedExtendsTypes = new WeakMap();
   const seenIssueKeys = new Set();
-  const budget = { nodes: 0, limit: MAX_EXTENDS_NODES, exceeded: false };
+  const inputEntries = countDtcgEntries(root, 10_000_000);
+  const budget = {
+    nodes: 0,
+    limit: Math.max(MAX_EXTENDS_NODES, inputEntries * EXTENDS_NODES_PER_INPUT_ENTRY),
+    exceeded: false,
+  };
   const recordExtendsIssue = (type, path, target) => {
     if (!Array.isArray(issuesOut)) return;
     const key = `${type}\0${path}\0${target}`;
@@ -1299,7 +1328,11 @@ export function jsonKeyLineIndex(text) {
     if (!e) {
       e = { line: keyLine, kids: null };
       node.set(key, e);
-    } else if (e.line == null && keyLine != null) e.line = keyLine;
+    } else if (keyLine != null) {
+      // A repeated object key: JSON.parse keeps the last occurrence, so the index must point there too.
+      e.line = keyLine;
+      e.kids = null;
+    }
     return e;
   };
   // The Map that will hold the keys of a container opening at the current position, or null past the depth cap.
@@ -9213,6 +9246,181 @@ const TW_PRIM_PREFIX_HINT_RE = /(?:bg|text|border|ring)-(?:slate|gray|zinc|neutr
 const TW_UTIL_COUNT_RE = /(?:^|[\s"'`:/!])([a-z]+-[a-zA-Z0-9_-]+)(?=(?:\/[^\s"'`!]+)?(?:$|[\s"'`!]))/g;
 const VAR_CALL_RE = /var\(\s*--([a-zA-Z0-9_-]+)/g;
 
+// Token compliance (colorTokenRefs vs hardcodedColorHits): a var() or Tailwind v4 `-(--x)` reference counts as a colour
+// token reference only where a colour literal would count as a hardcoded colour: a colour-bearing property (the shared
+// COLOR_PROPERTIES list dsaf/named-color and `dsaf fix` use, plus the MUI `sx` colour shorthands) or a Tailwind colour
+// utility. `padding: var(--space-2)` uses a spacing token and leaves the colour ratio alone.
+const COLOR_BEARING_CSS_PROPS = new Set([...COLOR_PROPERTIES, "bg", "bgcolor", "-webkit-tap-highlight-color"]);
+const TW_COLOR_UTILITY_PREFIXES = [
+  "bg-", "text-", "border-", "border-t-", "border-r-", "border-b-", "border-l-", "border-x-", "border-y-", "border-s-", "border-e-",
+  "divide-", "ring-", "ring-offset-", "inset-ring-", "fill-", "stroke-", "from-", "to-", "via-", "outline-", "accent-",
+  "decoration-", "shadow-", "inset-shadow-", "drop-shadow-", "text-shadow-", "caret-", "placeholder-",
+];
+function isColorBearingCssProp(prop) {
+  const p = String(prop || "").trim();
+  if (!p) return false;
+  const kebab = /[A-Z]/.test(p) ? p.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`).replace(/^(webkit|moz|ms)-/, "-$1-") : p;
+  return COLOR_BEARING_CSS_PROPS.has(kebab.toLowerCase());
+}
+function twUtilityPrefixIsColor(prefix, typeHint) {
+  const hint = String(typeHint || "").replace(/:$/, "").toLowerCase();
+  if (hint) return hint === "color";
+  return TW_COLOR_UTILITY_PREFIXES.includes(String(prefix || "").replace(/^-/, "").toLowerCase());
+}
+/**
+ * The declaration text before a value: walks back from the end of `head` to the `;`, `{` or `}` that opens it. Balanced
+ * `${...}` interpolations on the way (`border: ${w}px solid var(--c)`, `linear-gradient(${dir}, var(--a))`) are blanked
+ * and crossed, and so is an unclosed `${` the value sits in (`color: ${(p) => (p.ok ? "var(--a)" : "var(--b)")}`): an
+ * interpolation is part of the value. So is a balanced Svelte `{w}` / Angular `{{ w }}` expression with no `;` or `{`
+ * inside when only value text follows it (`border: {w}px solid var(--c)`). Any other `}` (a rule, a function body, a
+ * JSX expression) ends the look-back, so a `color:` written before it (`function f(color: string) { ... }`) never
+ * names the value. `cut` is the index of the opener (-1 for none).
+ */
+function declarationBefore(head) {
+  const out = [];
+  const done = (cut) => ({ cut, decl: out.reverse().join("") });
+  for (let i = head.length - 1; i >= 0; i--) {
+    const c = head[i];
+    if (c === "}") {
+      let d = 0;
+      let j = i;
+      for (; j >= 0; j--) {
+        if (head[j] === "}") d++;
+        else if (head[j] === "{" && --d === 0) break;
+      }
+      if (j >= 1 && head[j - 1] === "$") {
+        for (let k = j - 1; k <= i; k++) out.push(" ");
+        i = j - 1;
+        continue;
+      }
+      // A template expression inside the value (Svelte `border: {w}px solid`, Angular `{{ w }}px`): a balanced span
+      // with no `;` or `{` in it, followed by value text only (no new declaration, attribute or line), is crossed.
+      if (j < 0) return done(i);
+      let inner = head.slice(j + 1, i);
+      if (inner.length >= 2 && inner[0] === "{" && inner[inner.length - 1] === "}") inner = inner.slice(1, -1);
+      if (/[;{]/.test(inner) || /[:;=<>"'`\n]/.test(out.join(""))) return done(i);
+      for (let k = j; k <= i; k++) out.push(" ");
+      i = j;
+    } else if (c === "{") {
+      if (head[i - 1] !== "$") return done(i);
+      out.fill(" ");
+      out.push(" ", " ");
+      i--;
+    } else if (c === ";") {
+      return done(i);
+    } else {
+      out.push(c);
+    }
+  }
+  return done(-1);
+}
+/**
+ * Svelte `style:prop={expr}` (also `style:prop|important={...}` and `style:prop="{...}"`): the property when `head` ends
+ * inside the still-open expression, for example in a string branch of `{x ?? "var(--c)"}`, else null. Quoted strings are
+ * skipped while braces are counted, so `{fn({ a: 1 }) ?? "var(--c)"}` stays open and `{x} style:padding=...` does not.
+ * The property must be a lowercase CSS name (`color`, `--accent`), so a TS annotation `const style:Theme = {` is not one,
+ * and the directive must sit inside an open start tag: a `>` outside quotes and braces between the last `<tag` and the
+ * directive (`<p>Use style:color={ ...`, a `<script>` body) means it is text, not an attribute. The expression itself may
+ * span lines and hold `>` (`n > 5 ? ...`, `() => ...`), so neither stops the scan; the 240-char head is the cap.
+ * Tag starts and ends are found outside quotes and braces, so `a<b` and `fn<Bar>` in an expression and `"<b>"` in a value
+ * are neither. The directive is an attribute when the last tag start follows the last tag end; with a tag end and no
+ * later start it is text (`<p>Use ...`, `</em> use ...`), and with neither (a start tag longer than the head) it counts.
+ * An arrow `=>` and a `>` inside `[...]` (Tailwind `[&>svg]:size-4`) do not close the tag.
+ */
+function svelteStyleDirectiveExprProp(head) {
+  let last = null;
+  for (const m of head.matchAll(/(?<![\w-])style:(-{0,2}[a-z][a-z0-9-]*)(?:\|important)?\s*=\s*["']?\{/g)) last = m;
+  if (!last) return null;
+  // One forward pass to the directive: braces, brackets and quotes are tracked with depth clamped at 0, so a head that
+  // starts mid-span degrades gracefully (an unmatched `}` discards what came before it). At brace depth 0 outside quotes, a `<letter` is a tag start and a `>` (not `=>`,
+  // not inside `[...]`) is a tag end. Quotes open only inside a tag or an expression, so an apostrophe in text does not.
+  let lastStart = -1;
+  let lastEnd = -1;
+  let inTag = true;
+  let quoteT = null;
+  let depthT = 0;
+  let bracketT = 0;
+  for (let i = 0; i < last.index; i++) {
+    const c = head[i];
+    if (quoteT) {
+      if (c === "\\") i++;
+      else if (c === quoteT) quoteT = null;
+    } else if (c === "{") depthT++;
+    else if (c === "}" && depthT > 0) depthT--;
+    else if (c === "}") {
+      // An unmatched `}`: the head started inside an expression, so tag starts and ends seen so far are not markup.
+      lastStart = -1;
+      lastEnd = -1;
+      inTag = true;
+    } else if (depthT > 0) {
+      if (c === '"' || c === "'" || c === "`") quoteT = c;
+    } else if (c === "<" && /[A-Za-z]/.test(head[i + 1] || "")) {
+      lastStart = i;
+      inTag = true;
+      bracketT = 0;
+    } else if (!inTag) continue;
+    else if (c === '"' || c === "'") quoteT = c;
+    else if (c === "[") bracketT++;
+    else if (c === "]") bracketT = Math.max(0, bracketT - 1);
+    else if (c === ">" && bracketT === 0 && head[i - 1] !== "=") {
+      lastEnd = i;
+      inTag = false;
+    }
+  }
+  if (!quoteT && lastEnd > lastStart) return null;
+  let depth = 1;
+  let quote = null;
+  for (let i = last.index + last[0].length; i < head.length; i++) {
+    const c = head[i];
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'" || c === "`") quote = c;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return null;
+  }
+  return last[1];
+}
+/** The CSS property (or Tailwind utility) that owns the value starting at `idx`, judged from the text before it. */
+function valueAtIsColorBearing(surface, idx) {
+  const head = String(surface || "").slice(Math.max(0, idx - 240), idx);
+  const twArb = /(?:^|[\s"'`:!])(-?[a-z][a-z0-9-]*-)\[([a-z-]+:)?[^[\]\s"'`]*$/i.exec(head);
+  if (twArb) return twUtilityPrefixIsColor(twArb[1], twArb[2]);
+  const twProp = /\[([a-z-]+):[^[\]\s"'`]*$/i.exec(head);
+  if (twProp) return isColorBearingCssProp(twProp[1]);
+  const svelteDir = /(?<![\w-])style:([\w-]+)(?:\|important)?\s*=\s*["'{]?[^"'{}=]*$/.exec(head);
+  if (svelteDir) return isColorBearingCssProp(svelteDir[1]);
+  const svelteExprProp = svelteStyleDirectiveExprProp(head);
+  if (svelteExprProp !== null) return isColorBearingCssProp(svelteExprProp);
+  const { cut, decl } = declarationBefore(head);
+  let prop = null;
+  // A ternary's branch before `:` (`color: ok ? primary : "var(--b)"`) is not a property: `? ... :` spans are dropped.
+  // Only a ternary `?` counts: optional chaining `?.` and nullish `??` are blanked first (also inside a branch,
+  // `ok ? theme?.c : ...`), a `?` inside a quoted string (`url(a.png?v=1)`) is masked, and the span never crosses a `,`
+  // into the next declaration (`width: a?.w, color: ...`). Innermost spans go first and repeat until none is left, so
+  // a nested ternary (`a ? b ? c : d : e`) is dropped whole.
+  let masked = decl
+    .replace(/(["'`])(?:(?!\1)[^\\\n]|\\.)*\1/g, (s) => s[0] + " ".repeat(s.length - 2) + s[0])
+    .replace(/\?\?|\?\.(?!\d)/g, "  ");
+  let declNoTernary = decl;
+  for (let m = /\?[^?:;{},]*:/.exec(masked); m; m = /\?[^?:;{},]*:/.exec(masked)) {
+    const blank = " ".repeat(m[0].length);
+    masked = masked.slice(0, m.index) + blank + masked.slice(m.index + m[0].length);
+    declNoTernary = declNoTernary.slice(0, m.index) + blank + declNoTernary.slice(m.index + m[0].length);
+  }
+  for (const m of declNoTernary.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
+  // A template expression in value position (Svelte `color: {ok ? 'var(--a)' : 'var(--b)'}`): the property precedes the brace.
+  if (prop === null && cut >= 0 && head[cut] === "{") prop = /(?<![\w$-])(-?[A-Za-z][\w-]*)\s*:\s*$/.exec(head.slice(0, cut))?.[1] ?? null;
+  return isColorBearingCssProp(prop);
+}
+/** Tailwind v4 `bg-(--x)` / `text-(color:--x)`: colour utility, or a colour type hint. */
+function twVarCallIsColor(matchText) {
+  const m = /^(-?[a-z][a-z0-9-]*-)\((?:([a-z-]+):)?/i.exec(String(matchText || ""));
+  return Boolean(m) && twUtilityPrefixIsColor(m[1], m[2]);
+}
+// A CSS-in-JS interpolation that reads the theme or a token object (`${({ theme }) => theme.colors.fg}`, `${tokens.color.x}`).
+const THEME_TOKEN_EXPR_RE = /(?<![\w$])(?:theme|themeGet|tokens?|vars|colors|palette)(?![\w$])/;
+
 // dsaf/semantic-orphan-var: consumers outside the audited code files.
 // 1. Plain script modules (.ts/.js, never audited themselves): `var(--x)` in CSS-in-a-string, Tailwind v4 `w-(--x)`,
 //    and a string argument to a reader (`getPropertyValue("--x")`, `getColor("--x", ...)`). An object key that only SETS
@@ -11456,21 +11664,34 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       let varRefsInFile = 0;
+      // Property lookback reads the unmasked text (quoted JS keys such as "background-color" survive there).
+      const propLookback = linePreservingNonVar.length === varRefSurface.length ? linePreservingNonVar : varRefSurface;
       for (const m of varRefSurface.matchAll(VAR_CALL_RE)) {
-        varRefsInFile++;
+        if (valueAtIsColorBearing(propLookback, m.index)) varRefsInFile++;
         const name = `--${m[1]}`;
         if (!isFrameworkInternalVar(name) && PRIMITIVE_VAR_NAME_RE.test(name)) {
           primitiveVarsUsed.add(name);
         }
       }
       for (const m of varRefSurface.matchAll(TW_VAR_CALL_RE)) {
-        varRefsInFile++;
+        if (twVarCallIsColor(m[0])) varRefsInFile++;
         const name = `--${m[1]}`;
         if (!isFrameworkInternalVar(name) && PRIMITIVE_VAR_NAME_RE.test(name)) {
           primitiveVarsUsed.add(name);
         }
       }
       colorTokenRefs += varRefsInFile;
+    }
+    // CSS-in-JS tagged templates: `color: ${({ theme }) => theme.colors.fg};` binds the colour to the theme, the
+    // styled-components / emotion equivalent of var(--fg). Custom-property definitions are already blanked here.
+    for (const r of cssInJsRanges) {
+      const tpl = linePreservingNonVar.slice(r.start, r.end);
+      for (let i = tpl.indexOf("${"); i !== -1; ) {
+        const close = findBalIdx(tpl, i + 1, "{", "}", tpl.length, allowJsxFile);
+        if (close === -1) break;
+        if (THEME_TOKEN_EXPR_RE.test(tpl.slice(i + 2, close)) && valueAtIsColorBearing(tpl, i)) colorTokenRefs++;
+        i = tpl.indexOf("${", close + 1);
+      }
     }
 
     const rawCssAttrAndCallRanges = [];
@@ -12326,37 +12547,6 @@ export function scanTarget(targetPath, options = {}) {
   }
   if (c5Part) return c5PartOut;
 
-  const TW_COLOR_UTILITY_PREFIXES = [
-    "bg-",
-    "text-",
-    "border-",
-    "border-t-",
-    "border-r-",
-    "border-b-",
-    "border-l-",
-    "border-x-",
-    "border-y-",
-    "border-s-",
-    "border-e-",
-    "divide-",
-    "ring-",
-    "ring-offset-",
-    "inset-ring-",
-    "fill-",
-    "stroke-",
-    "from-",
-    "to-",
-    "via-",
-    "outline-",
-    "accent-",
-    "decoration-",
-    "shadow-",
-    "inset-shadow-",
-    "drop-shadow-",
-    "text-shadow-",
-    "caret-",
-    "placeholder-",
-  ];
   const countedThemeColorUtils = new Set();
   for (const tv of themeVars) {
     if (tv.startsWith("--color-")) {
@@ -13616,6 +13806,8 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
 
   const resolveValue = (rawVal, mode = null, stack = [], callerPath = "", exprDepth = 0) => {
     if (rawVal == null) return null;
+    // The step budget bounds alias fan-out for one exported token, so each top-level resolution starts afresh.
+    if (exprDepth === 0) exportSteps = 0;
     if (stack.length > MAX_EXPORT_DEPTH || exprDepth > MAX_EXPORT_DEPTH * 2) {
       throw new Error(`Token alias nesting depth exceeded (${MAX_EXPORT_DEPTH}) near '${callerPath}'`);
     }

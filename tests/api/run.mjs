@@ -139,6 +139,8 @@ test("API validates target, options=null, locked profile, jobs/sarifMaxResults, 
     writeFileSync(join(app, "dsaf.config.json"), JSON.stringify({ profile: "strict", locked: ["profile"] }));
     writeFileSync(join(app, "lax.json"), JSON.stringify({ profile: "wcag22-aa" }));
     assert.throws(() => api.audit(app, { configPath: join(app, "lax.json") }), /locked/i, "R11-ENG-H1: api.audit configPath must respect workspace locked policy");
+    assert.throws(() => api.audit(app, { config: null, configPath: join(app, "lax.json") }), /alternatives/, "R13: config and configPath together must throw, not silently drop configPath");
+    assert.throws(() => api.audit(app, { config: {}, configPath: join(app, "lax.json") }), /alternatives/, "R13: config object plus configPath must throw");
     assert.throws(() => api.audit(app, { config: null }), /locked/i, "R12-ENG-M5: api.audit config: null must not bypass locked workspace policy");
     assert.throws(() => api.audit(app, { config: { profile: "wcag22-aa" } }), /locked/i, "R12-ENG-M5: api.audit inline config must not bypass locked workspace policy");
     const fbNewPath = join(app, "fb-new.json");
@@ -459,6 +461,54 @@ test("C6-03: api.audit validates inherited custom/* waivers in monorepo subpacka
       JSON.stringify({ waivers: [{ rule: "custom/missing-rule", files: ["apps/web/**"], owner: "ui-team", reason: "Unknown custom rule control" }] })
     );
     assert.throws(() => api.audit(sub), /custom\/missing-rule/, "C6-03 control: unknown custom/* rule in waiver must still reject");
+  } finally {
+    rmSync(mono, { recursive: true, force: true });
+  }
+});
+
+test("inherited custom rules keep their declaring directory through audit(target, { config: loadConfig(target) })", async () => {
+  const api = await import(pathToFileURL(join(app, "node_modules/@cyberskill/dsaf/skill/scripts/index.mjs")).href);
+  const mono = join(work, "inherited-bases");
+  const leaf = join(mono, "packages", "web");
+  try {
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(join(leaf, "src"), { recursive: true });
+    writeFileSync(
+      join(mono, "dsaf.config.json"),
+      JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", files: ["packages/web/src/**"], declaration: { property: "margin-left" } }] })
+    );
+    writeFileSync(join(leaf, "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+    writeFileSync(join(leaf, "src", "a.css"), ".a { margin-left: 4px; }\n");
+    writeFileSync(join(leaf, "b.css"), ".b { margin-left: 4px; }\n");
+    const ids = (res) => res.ciFindings.filter((f) => f.ruleId === "custom/no-ml").map((f) => f.file).sort();
+    const discovered = ids(api.audit(leaf));
+    assert.deepEqual(discovered, ["src/a.css"], "the parent's files glob resolves from the parent's directory");
+    assert.deepEqual(ids(api.audit(leaf, { config: api.loadConfig(leaf) })), discovered, "a loaded config passed back in scopes its inherited rules the same way");
+  } finally {
+    rmSync(mono, { recursive: true, force: true });
+  }
+});
+
+test("a loaded config that lost its glob bases (JSON round trip) reports the hash of what it applies", async () => {
+  const api = await import(pathToFileURL(join(app, "node_modules/@cyberskill/dsaf/skill/scripts/index.mjs")).href);
+  const mono = join(work, "roundtrip-bases");
+  const leaf = join(mono, "packages", "web");
+  try {
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(join(leaf, "old"), { recursive: true });
+    writeFileSync(join(mono, "dsaf.config.json"), JSON.stringify({ ignores: ["packages/web/old/**"] }));
+    writeFileSync(join(leaf, "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+    writeFileSync(join(leaf, "old", "a.html"), '<img src="a.png">\n');
+    const loaded = api.loadConfig(leaf);
+    const direct = api.audit(leaf, { config: loaded, waivers: null });
+    assert.equal(direct.config.hash, loaded.hash, "a loaded config passed back in keeps its hash");
+    assert.deepEqual(direct.files.excluded, ["old/a.html"], "its inherited ignore applies from the parent's directory");
+    const roundTrip = JSON.parse(JSON.stringify(loaded));
+    const res = api.audit(leaf, { config: roundTrip, waivers: null });
+    assert.deepEqual(res.files.excluded, [], "without bases the glob applies from the leaf and matches nothing");
+    assert.notEqual(res.config.hash, loaded.hash, "the hash computed with bases is not reported for a config without them");
+    const plain = api.audit(leaf, { config: { ...roundTrip, path: join(leaf, "x", "dsaf.config.json") }, waivers: null }).config.hash;
+    assert.equal(res.config.hash, plain, "the hash depends on the applied settings, not on the incoming hash field");
   } finally {
     rmSync(mono, { recursive: true, force: true });
   }

@@ -531,6 +531,31 @@
     "allPassed": {
       "type": "boolean"
     },
+    "coverageStatus": {
+      "enum": [
+        "complete",
+        "partial",
+        "incomplete"
+      ]
+    },
+    "unanalysedTargets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "target",
+          "reason"
+        ],
+        "properties": {
+          "target": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "needsReview": {
       "type": "array"
     },

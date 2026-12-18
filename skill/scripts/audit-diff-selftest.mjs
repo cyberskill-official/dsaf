@@ -209,6 +209,24 @@ export function runSelfTest({
     /profile/i,
     "R33 A4-L4: differing weight profiles must reject"
   );
+  // Audit r13-3: equal weights under differing profile names compare (an older release labelled custom weights with the
+  // preset name; this release reports "custom"). Differing names with differing or missing weights still reject.
+  {
+    const visBefore = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`V${String(i + 1).padStart(2, "0")}`, { score: 2, findings: [] }]));
+    const customW = { P1: 30, P2: 20, P3: 20, P4: 10, P5: 10, P6: 10 };
+    const cur = compute({ type: "visual", profile: "balanced", custom_weights: customW, before: visBefore });
+    assert.equal(cur.profile, "custom");
+    const oldLabelled = { ...cur, profile: "balanced" };
+    assert.doesNotThrow(() => diffScorecards(oldLabelled, cur, "before"), "r13-3: equal weights, differing profile label must compare");
+    assert.throws(
+      () => diffScorecards(oldLabelled, { ...cur, weights: { ...customW, P1: 20, P2: 30 } }, "before"),
+      /differing pillar weights/,
+      "r13-3 control: differing weights still reject"
+    );
+    const noWeights = { ...cur };
+    delete noWeights.weights;
+    assert.throws(() => diffScorecards(oldLabelled, noWeights, "before"), /profile/i, "r13-3 control: a name mismatch without weights on both sides still rejects");
+  }
   assert.throws(
     () =>
       diffScorecards(
@@ -1374,6 +1392,22 @@ export function runSelfTest({
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });
+  }
+
+  // Audit r13-2 (#4): a non-string file is treated as "" (never "[object Object]"); a non-string ruleId is rejected.
+  {
+    const r13Dir = mkdtempSync(join(tmpdir(), "dsaf-r13-fileid-"));
+    try {
+      const r13Path = join(r13Dir, "baseline.json");
+      const r13Doc = writeFindingBaseline([{ ruleId: "dsaf/x", file: {}, line: 1 }], r13Path, { repoRoot: r13Dir });
+      assert.ok(r13Doc.entries.every((e) => !String(e.file).includes("[object")), `r13-2: object file must not key as [object Object]: ${JSON.stringify(r13Doc.entries)}`);
+      assert.equal(buildFindingKey({ ruleId: "dsaf/x", file: {} }), buildFindingKey({ ruleId: "dsaf/x", file: "" }), "r13-2: non-string file keys like an empty file");
+      assert.throws(() => buildFindingKey({ ruleId: 5, file: "a.css" }), /ruleId' must be a string/, "r13-2: numeric ruleId is rejected");
+      assert.throws(() => writeFindingBaseline([{ ruleId: { a: 1 }, file: "a.css" }], join(r13Dir, "b2.json"), { repoRoot: r13Dir }), /must be a string/);
+      assert.equal(buildFindingKey({ id: 7, file: "a.css" }).includes("::unknown::"), true, "r13-2 control: a numeric id fallback is ignored, not rejected");
+    } finally {
+      rmSync(r13Dir, { recursive: true, force: true });
+    }
   }
 
   console.log("AUDIT_DIFF_SELF_TEST_PASSED (improvements + regression lock + override log + churn-proof baseline + sha256 receipts + ratchet)");

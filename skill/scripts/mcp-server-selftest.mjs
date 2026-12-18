@@ -14,6 +14,7 @@ export async function runMcpSelfTest({
   installMcpConfig,
   isDisallowedInspectHost,
   isStableInstallPath,
+  sanitizeInspectErr,
   MAX_FRAME_BYTES,
   MCP_SERVER_VERSION,
   resolveMcpTargets,
@@ -1290,6 +1291,14 @@ export async function runMcpSelfTest({
       assert.equal(parsedInsp.schema, "dsaf-inspect/1");
       assert.equal(parsedInsp.interactiveOverlayInjected, undefined);
       assert.equal(Object.hasOwn(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_inspect").inputSchema.properties, "interactive"), false);
+      // R13: a failed inspect child reaches the client without Playwright's call log, ANSI codes or the open-page list.
+      assert.equal(
+        sanitizeInspectErr('page.goto: net::ERR_FAILED at http://127.0.0.1/\\x0aCall log:\\x0a\\x1b[2m  - navigating to "http://127.0.0.1/"\\x1b[22m\\x0a'),
+        "page.goto: net::ERR_FAILED at http://127.0.0.1/"
+      );
+      assert.equal(sanitizeInspectErr("ERROR: page.goto: net::ERR_FAILED\nCall log:\n\u001b[2m  - nav\u001b[22m\n"), "ERROR: page.goto: net::ERR_FAILED");
+      assert.equal(sanitizeInspectErr("\u001b[31mNo CDP page matched --target 'x'. Open pages: https://bank.example"), "No CDP page matched --target 'x'.");
+      assert.equal(sanitizeInspectErr("plain \\x1b[1mbold\\x1b[0m"), "plain bold");
 
       // R10-R11-R12 regressions
       const r10Mcp = join(scratch, "r10-mcp-sec");

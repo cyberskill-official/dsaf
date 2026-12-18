@@ -14,7 +14,7 @@
 import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
+import { auditDesignMd, fixSectionOrderDetailed } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -415,6 +415,14 @@ function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo, sliceRawSeg = null)
     }
   }
   return remInfo.relFocusPrefix;
+}
+
+// The heading title of a dsaf/design-md-section-order finding, taken from its message
+// ("DESIGN.md section '## <title>' appears out of canonical order.").
+function sectionOrderTitle(finding) {
+  const msg = String(finding?.message ?? "");
+  const m = /section '## (.*)' appears out of canonical order\.?$/.exec(msg);
+  return m ? m[1] : msg;
 }
 
 function applyReplacements(src, edits) {
@@ -3820,6 +3828,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   };
 }
 
+// Every other entry the run could not fix (a refused DESIGN.md reorder, a binary file, the maxFiles budget), one line
+// each with its reason; token-fix skips have their own summary below.
+function printManualSkips(manualSkipped) {
+  const other = (manualSkipped || []).filter((m) => !String(m.reason || "").startsWith("token fix: "));
+  if (other.length === 0) return;
+  console.log(`  skipped: ${other.length}`);
+  for (const m of other) console.log(`    - ${escCtl(m.file)}:L${m.line} [${escCtl(m.ruleId)}] ${escCtl(String(m.reason || ""))}`);
+}
+
 // Token-fix candidates that were not planned: counts by reason, then up to 20 entries (near matches first, since a
 // flag applies them). The full list is in --json `manualSkipped`.
 function printTokenFixSkips(manualSkipped) {
@@ -4275,12 +4292,23 @@ export function planFloorFixes(target = ".", options = {}) {
           });
         }
       } else {
-        const reorderedDm = fixSectionOrder(dmState.origDm);
+        const reorderRes = fixSectionOrderDetailed(dmState.origDm);
+        const reorderedDm = reorderRes.text;
+        if (reorderRes.refused) {
+          for (const of of plannableOrder) {
+            manualSkipped.push({
+              file: dmState.dmRel,
+              ruleId: of.ruleId,
+              line: of.line || 1,
+              reason: `section reorder refused: ${reorderRes.reason} would hide or swallow later sections; reorder by hand`,
+            });
+          }
+        }
         const fixedDm =
           dmState.origDm.startsWith("\uFEFF") && !reorderedDm.startsWith("\uFEFF")
             ? `\uFEFF${reorderedDm}`
             : reorderedDm;
-        if (fixedDm !== dmState.origDm) {
+        if (!reorderRes.refused && fixedDm !== dmState.origDm) {
           if (filePlans.length < maxFiles) {
             filePlans.push({
               file: dmState.dmAbs,
@@ -4290,7 +4318,7 @@ export function planFloorFixes(target = ".", options = {}) {
               patches: plannableOrder.map((of) => ({
                 ruleId: "dsaf/design-md-section-order",
                 line: of.line || 1,
-                summary: `Reordered section '${of.message}' to canonical DESIGN.md order`,
+                summary: `Reordered section '## ${sectionOrderTitle(of)}' to canonical DESIGN.md order`,
               })),
               skipped: [],
               newContent: fixedDm,
@@ -4702,9 +4730,11 @@ async function runCli() {
         console.log(`  ${escCtl(f.rel)} (${f.patchCount} patch(es))`);
         for (const p of f.patches) console.log(`    - L${p.line} [${p.ruleId}] ${escCtl(p.summary)}`);
       }
+      printManualSkips(out.manualSkipped);
       printTokenFixSkips(out.manualSkipped);
     } else {
       console.log(`DSAF_FIX v${FIX_VERSION} (APPLIED): beforeFloor=${out.beforeFloor} afterFloor=${out.afterFloor} filesModified=${out.filesModified} patchesApplied=${out.patchesApplied}`);
+      printManualSkips(out.manualSkipped);
       printTokenFixSkips(out.manualSkipped);
     }
     const exitFailCount = values.rule?.length > 0 && typeof out.requestedRemaining === "number" ? out.requestedRemaining : out.afterFloor;

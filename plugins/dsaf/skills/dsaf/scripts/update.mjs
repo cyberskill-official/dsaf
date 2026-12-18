@@ -11,8 +11,10 @@
  * Zero external dependencies.
  */
 
+import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { devNull } from "node:os";
+import { basename, dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { generateGuardrails } from "./generate-guardrails.mjs";
@@ -649,11 +651,208 @@ export function stripYamlComments(raw) {
     .join("\n");
 }
 
-function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
+/**
+ * The newest annual release line (CalVer year) this run knows about: the year of this CLI's own version, or of npm
+ * `latest` when the registry answered. Prerelease versions never count (the floating tag follows stable `latest`
+ * releases only). A year more than one past the current calendar year is ignored, since no floating `v<year>` tag can
+ * exist for it yet.
+ */
+function newestAnnualLine(cli, nowYear = new Date().getUTCFullYear()) {
+  const yearOf = (v) => {
+    const p = parseSemver(String(v || ""));
+    return p && p.pre.length === 0 && p.major >= 2000 && p.major <= nowYear + 1 ? p.major : null;
+  };
+  const years = [yearOf(UPDATE_VERSION), cli?.latestVersion ? yearOf(cli.latestVersion) : null].filter((y) => y !== null);
+  return years.length > 0 ? Math.max(...years) : null;
+}
+
+const DSAF_ACTION_REMOTE = "https://github.com/cyberskill-official/dsaf.git";
+
+/**
+ * Environment for the tag check: never prompt and never follow the user's URL rewrites. A global or repo-local
+ * `url.<base>.insteadOf` can turn the HTTPS remote into SSH, and ssh prompts on the terminal (host key, passphrase)
+ * regardless of GIT_TERMINAL_PROMPT. So global and system config are ignored, the command runs from the filesystem
+ * root (no repo-local config), config injected through the environment is dropped, and ssh, if still reached, runs in
+ * batch mode. An `-c url.https://github.com/.insteadOf=` override does not help: the longest matching prefix wins, so
+ * a user rule for `https://github.com/` still applies, and with no such rule the empty prefix rewrites every URL.
+ */
+function annualTagCheckEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|SSH|ASKPASS)$/.test(k)) delete env[k];
+  }
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_SSH_COMMAND: "ssh -oBatchMode=yes",
+  };
+}
+
+/**
+ * The user's own transport settings are still honoured (audit r13-5): only `http.proxy`, `http.sslCAInfo`,
+ * `http.sslBackend` and `http.sslVerify`, plain or URL-scoped (`http.<url>.proxy`), are read from the normal git config
+ * and passed back through GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n in the environment (never argv, where a
+ * proxy password would show in the process list), so a proxy or corporate CA set only in ~/.gitconfig (or Git for
+ * Windows' system CA bundle) keeps working. Git before 2.31 ignores these variables; the check then fails safe with the
+ * note. `url.*` and `core.*` keys are never passed: they could rewrite the remote or run commands.
+ */
+const ANNUAL_TAG_HTTP_KEY_RE = /^http\.(?:[^=\n\0]+\.)?(?:proxy|sslcainfo|sslbackend|sslverify)$/i;
+
+/**
+ * [key, value] pairs from `git config --null --get-regexp ^http\.` output; anything but the allowed http keys is dropped.
+ * A valueless key is boolean true: kept (as "true") for sslVerify only, since an empty env value would read as false.
+ */
+function annualTagHttpConfigPairs(configOutput) {
+  const pairs = [];
+  for (const record of String(configOutput || "").split("\0")) {
+    if (!record) continue;
+    const nl = record.indexOf("\n");
+    const key = nl === -1 ? record : record.slice(0, nl);
+    let value = nl === -1 ? null : record.slice(nl + 1);
+    if (!ANNUAL_TAG_HTTP_KEY_RE.test(key) || /[=\s]/.test(key)) continue;
+    if (value === null) {
+      if (!/\.sslverify$/i.test(key)) continue;
+      value = "true";
+    }
+    if (/[\r\n\0]/.test(value)) continue;
+    pairs.push([key, value]);
+  }
+  return pairs;
+}
+
+/** argv and options for the tag check: `ls-remote` of the one tag, the allowed http keys in the env (never argv). */
+function annualTagCheckCommand(tag, configOutput = "") {
+  const env = annualTagCheckEnv();
+  const pairs = annualTagHttpConfigPairs(configOutput);
+  if (pairs.length > 0) {
+    env.GIT_CONFIG_COUNT = String(pairs.length);
+    pairs.forEach(([k, v], i) => {
+      env[`GIT_CONFIG_KEY_${i}`] = k;
+      env[`GIT_CONFIG_VALUE_${i}`] = v;
+    });
+  }
+  return {
+    args: ["ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
+    options: { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env },
+  };
+}
+
+/** The user's http.* git config (system and global, not repo-local), as `git config --null --get-regexp` prints it; "" on any error. */
+function readUserGitHttpConfig() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/.test(k)) delete env[k];
+  }
+  return new Promise((resolvePromise) => {
+    try {
+      execFile(
+        "git",
+        ["config", "--null", "--get-regexp", "^http\\."],
+        { timeout: 5_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: { ...env, GIT_TERMINAL_PROMPT: "0" } },
+        (err, stdout) => resolvePromise(err ? "" : String(stdout || ""))
+      );
+    } catch {
+      resolvePromise("");
+    }
+  });
+}
+
+/**
+ * `git ls-remote` (argv, no shell, 10 s timeout, no prompt, no URL rewrites) for `refs/tags/<tag>` on the DSAF repo:
+ * true when listed, false when the remote answered without it, null when the check failed or timed out.
+ */
+async function defaultAnnualTagExists(tag) {
+  if (!/^v\d{4}$/.test(String(tag))) return false;
+  const { args, options } = annualTagCheckCommand(tag, await readUserGitHttpConfig());
+  return new Promise((resolvePromise) => {
+    try {
+      execFile("git", args, options, (err, stdout) => {
+        if (err) return resolvePromise(null);
+        resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
+      });
+    } catch {
+      resolvePromise(null);
+    }
+  });
+}
+
+/** One-line note for a tag check that errored or timed out (an absent tag is not noted). */
+function annualLineUnconfirmedNote(line) {
+  return `dsaf update: could not confirm the annual release line v${line} on the DSAF repository (tag check failed or timed out); the floating @vYYYY workflow rewrite was skipped.`;
+}
+
+/**
+ * The annual line to move older floating `@vYYYY` refs to, or null. Fail safe: a rewrite happens only after the tag
+ * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline,
+ * on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten. An error or timeout (any
+ * answer but true or false) also prints one note on stderr (`opts.onNote` receives it instead when given).
+ */
+async function resolveAnnualLine(cli, workflows, opts = {}) {
+  const line = newestAnnualLine(cli);
+  if (!line) return null;
+  const needsMove = (workflows || []).some((wf) => (wf.floatingRefs || []).some((r) => isOlderAnnualTag(r, line)));
+  if (!needsMove) return line;
+  if (opts.offline) return null;
+  const check = typeof opts.annualTagExists === "function" ? opts.annualTagExists : defaultAnnualTagExists;
+  let result;
+  try {
+    result = await check(`v${line}`);
+  } catch {
+    result = null;
+  }
+  if (result === true) return line;
+  if (result !== false) {
+    const note = annualLineUnconfirmedNote(line);
+    if (typeof opts.onNote === "function") opts.onNote(note);
+    else process.stderr.write(`${note}\n`);
+  }
+  return null;
+}
+
+/** A workflow file update is about to rewrite must be a regular, non-linked file inside the target. */
+function assertWorkflowWritable(wf, absTarget) {
+  assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
+  if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
+    throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
+  }
+}
+
+/** Floating annual Action tags (`@v2026`) behind `annualLine` move forward; any other floating major tag is left alone. */
+function isOlderAnnualTag(ref, annualLine) {
+  const m = /^v(\d{4})$/.exec(String(ref || ""));
+  return Boolean(m && annualLine && Number(m[1]) >= 2000 && Number(m[1]) < annualLine);
+}
+
+/** Marks workflows whose floating `@vYYYY` channel is behind the newest annual line as outdated (in place). */
+function applyAnnualLineToWorkflows(workflows, annualLine) {
+  for (const wf of workflows) {
+    const older = [...new Set((wf.floatingRefs || []).filter((r) => isOlderAnnualTag(r, annualLine)))];
+    wf.floatingOlder = older;
+    wf.annualLine = older.length > 0 ? annualLine : null;
+    if (older.length === 0) continue;
+    wf.status = "outdated";
+    const parts = [];
+    if (wf.pinnedOlder.length > 0) parts.push(`Pinned older action/CLI ref(s): ${wf.pinnedOlder.join(", ")}`);
+    parts.push(`Floating annual tag ${older.map((r) => `@${r}`).join(", ")} is behind the newer release line @v${annualLine}`);
+    wf.note = parts.join("; ");
+  }
+  return workflows;
+}
+
+function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION, annualLine = null) {
   const entries = splitYamlDocumentLines(raw);
   const out = [];
   for (const { code, comment, eol } of entries) {
-    let nextCode = code.replace(
+    let nextCode = code;
+    if (annualLine) {
+      nextCode = nextCode.replace(
+        /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@(v\d{4})(?=[\s"'\\#,;:)\]}\`&|]|$)/g,
+        (full, sub, ref) => (isOlderAnnualTag(ref, annualLine) ? `cyberskill-official/dsaf${sub || ""}@v${annualLine}` : full)
+      );
+    }
+    nextCode = nextCode.replace(
       /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'\\#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'\\#&|]|$)|$)/g,
       (full, sub, ref) => (isOlderSemver(ref, targetVersion) ? `cyberskill-official/dsaf${sub || ""}@v${targetVersion}` : full)
     );
@@ -764,9 +963,11 @@ function collectWorkflowTargets(absTarget) {
 
     const pinnedOlder = [];
     let hasFloatingV0 = false;
+    const floatingRefs = [];
     for (const ref of actionRefs) {
       if (/^v\d+$/.test(ref)) {
         hasFloatingV0 = true;
+        floatingRefs.push(ref);
         continue;
       }
       if (isOlderSemver(ref, UPDATE_VERSION)) {
@@ -784,6 +985,7 @@ function collectWorkflowTargets(absTarget) {
       fullPath: full,
       refs,
       hasFloatingV0,
+      floatingRefs,
       pinnedOlder,
       status: pinnedOlder.length > 0 ? "outdated" : "up_to_date",
       note: pinnedOlder.length > 0
@@ -1142,11 +1344,20 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
       });
     }
   }
+  // Workflows with a floating `@vYYYY` ref are checked here too, before the npm fetch and cache write, but only a
+  // workflow that will be written can fail the run: a floating-only workflow is written only when a newer annual line
+  // is confirmed, so its error is kept and thrown by runUpdate once that is known (still before any write).
+  const floatingWriteErrors = new Map();
   for (const wf of before.workflows) {
-    if (wf.status !== "outdated") continue;
-    assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
-    if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
-      throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
+    if (wf.status === "outdated") {
+      assertWorkflowWritable(wf, absTarget);
+      continue;
+    }
+    if (!(wf.floatingRefs || []).length) continue;
+    try {
+      assertWorkflowWritable(wf, absTarget);
+    } catch (err) {
+      floatingWriteErrors.set(wf.fullPath, err);
     }
   }
   for (const mcp of before.mcpConfigs) {
@@ -1166,7 +1377,7 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
   for (const hk of before.hooks) {
     if (hk.status === "outdated") assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
   }
-  return { personaUpdatePlan, guardrailUpdatePlan };
+  return { personaUpdatePlan, guardrailUpdatePlan, floatingWriteErrors };
 }
 
 function countLocalOutdated(localState) {
@@ -1201,6 +1412,7 @@ export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
     fetchImpl: opts.fetchImpl,
   });
 
+  applyAnnualLineToWorkflows(local.workflows, await resolveAnnualLine(cli, local.workflows, opts));
   const outdatedCount = (cli.outdated ? 1 : 0) + countLocalOutdated(local);
 
   return {
@@ -1225,7 +1437,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
   // Pre-validate all local targets, personas, guardrails, workflows, and MCP targets BEFORE any npm fetch or cache write
   const localBefore = inspectLocalUpdateState(targetDir, opts);
   const { absTarget, home } = localBefore;
-  const applyPlan = !checkOnly ? planAndValidateApply({ absTarget, home, before: localBefore, dsafBin: opts.dsafBin, tmpRoots: opts.tmpRoots }) : { personaUpdatePlan: null, guardrailUpdatePlan: null };
+  const applyPlan = !checkOnly ? planAndValidateApply({ absTarget, home, before: localBefore, dsafBin: opts.dsafBin, tmpRoots: opts.tmpRoots }) : { personaUpdatePlan: null, guardrailUpdatePlan: null, floatingWriteErrors: new Map() };
 
   const cli = await checkLatestVersion({
     currentVersion: opts.currentVersion || UPDATE_VERSION,
@@ -1234,6 +1446,18 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
   });
+  const annualLine = await resolveAnnualLine(cli, localBefore.workflows, opts);
+  applyAnnualLineToWorkflows(localBefore.workflows, annualLine);
+  if (!checkOnly) {
+    // Workflows that only the annual line made outdated: raise the error recorded before the fetch, and check again
+    // (the file may have changed during the network calls), still before any write.
+    for (const wf of localBefore.workflows) {
+      if ((wf.floatingOlder || []).length === 0 || wf.pinnedOlder.length > 0) continue;
+      const early = applyPlan.floatingWriteErrors?.get(wf.fullPath);
+      if (early) throw early;
+      assertWorkflowWritable(wf, absTarget);
+    }
+  }
   const before = {
     schema: "dsaf-update/1",
     version: UPDATE_VERSION,
@@ -1285,6 +1509,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
         const guardDir = join(absTarget, ".dsaf-guardrails");
         assertWritableTargetType(guardDir, true, ".dsaf-guardrails", absTarget);
         generateGuardrails({
+          targetDir: absTarget,
           outDir: guardDir,
           stack,
           mode,
@@ -1293,20 +1518,26 @@ export async function runUpdate(targetDir = ".", opts = {}) {
       updated.push(`.dsaf-guardrails (${before.guardrails.versions.join(",") || "stale"} -> v${UPDATE_VERSION})`);
     }
 
-    // 4. Refresh explicit semver workflow pins (keep the floating major-tag channel untouched!)
+    // 4. Refresh older semver workflow pins, and move older floating `@vYYYY` refs to the confirmed annual line (other floating major tags stay as they are)
     for (const wf of before.workflows) {
-      if (wf.hasFloatingV0 && wf.pinnedOlder.length === 0) {
+      const floatingOlder = wf.floatingOlder || [];
+      if (wf.hasFloatingV0 && wf.pinnedOlder.length === 0 && floatingOlder.length === 0) {
         preserved.push(`${wf.file} (floating major tag)`);
       }
       if (wf.status !== "outdated") continue;
       const raw = readBoundedUtf8(wf.fullPath, wf.file, 2_000_000, { stripBom: false });
-      const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION);
+      const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION, floatingOlder.length > 0 ? wf.annualLine : null);
       if (nextRaw !== raw) {
         if (!dryRun) {
           assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
           writeValidatedOutputFile(wf.fullPath, nextRaw, { label: wf.file, rootDir: absTarget });
         }
-        updated.push(`${wf.file} (${wf.pinnedOlder.join(",")} -> v${UPDATE_VERSION})`);
+        const changes = [];
+        if (wf.pinnedOlder.length > 0) changes.push(`${wf.pinnedOlder.join(",")} -> v${UPDATE_VERSION}`);
+        if (floatingOlder.length > 0) {
+          changes.push(`floating ${floatingOlder.map((r) => `@${r}`).join(",")} -> @v${wf.annualLine} (newer annual release line)`);
+        }
+        updated.push(`${wf.file} (${changes.join("; ")})`);
       }
     }
 
@@ -1395,6 +1626,11 @@ function renderUpdateText(res) {
   }
   if (res.workflows.length > 0) {
     lines.push(`Workflows: ${res.workflows.map((w) => `${w.file} [${w.status}]`).join(", ")}`);
+    for (const w of res.workflows) {
+      if ((w.floatingOlder || []).length > 0) {
+        lines.push(`Workflow ${w.file}: floating ${w.floatingOlder.map((r) => `@${r}`).join(", ")} is behind the newer annual release line @v${w.annualLine}`);
+      }
+    }
   }
   if (res.mcpConfigs.length > 0) {
     lines.push(`MCP Configs: ${res.mcpConfigs.map((m) => `${m.displayPath} (${m.launch === "path" ? `node ${m.binPath} ` : ""}${m.packageSpec}:${m.status})`).join(", ")}`);
@@ -1428,6 +1664,9 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     UPDATE_MODULE_URL: import.meta.url,
+    annualTagCheckEnv,
+    annualTagCheckCommand,
+    annualTagHttpConfigPairs,
     classifyPathMcpEntry,
     collectMcpTargets,
     inspectGuardrails,

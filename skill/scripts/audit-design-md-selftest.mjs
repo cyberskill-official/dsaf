@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,7 @@ export function runSelfTest({
   dtcgColorObjectToCssString,
   exportDesignMd,
   fixSectionOrder,
+  fixSectionOrderDetailed,
   generateContrastVerifiedDesignMd,
   isDtcgLeaf,
   parseDesignMd,
@@ -382,10 +383,77 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     }
     const okRepo = join(scratch, "order-repo");
     mkdirSync(okRepo);
-    writeFileSync(join(okRepo, "DESIGN.md"), "# Notes\n## Zeta\nz\n## Colors\nc\n", "utf8");
+    writeFileSync(join(okRepo, "DESIGN.md"), "# Notes\n## Typography\nt\n## Colors\nc\n", "utf8");
     spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
     const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
-    assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Zeta"), "--fix-order must still reorder a regular DESIGN.md");
+    assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Typography"), "--fix-order must still reorder a regular DESIGN.md");
+    {
+      // Audit r13-8: a BOM + CRLF DESIGN.md without frontmatter keeps its BOM (and CRLF) on disk after --fix-order.
+      const bomRepo = join(scratch, "order-bom-repo");
+      mkdirSync(bomRepo);
+      writeFileSync(join(bomRepo, "DESIGN.md"), Buffer.from("\uFEFF# Notes\r\n## Typography\r\nt\r\n## Colors\r\nc\r\n", "utf8"));
+      const bomRes = spawnSync(process.execPath, [selfScript, bomRepo, "--fix-order"], { encoding: "utf8" });
+      assert.ok(bomRes.status === 0 || bomRes.status === 1, `--fix-order on a BOM file must not error: ${bomRes.stderr}`);
+      const bomBytes = readFileSync(join(bomRepo, "DESIGN.md"));
+      assert.deepEqual([...bomBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], "--fix-order must keep the leading UTF-8 BOM on disk");
+      const bomText = bomBytes.toString("utf8");
+      assert.ok(bomText.indexOf("## Colors") < bomText.indexOf("## Typography"), "--fix-order must reorder a BOM + CRLF DESIGN.md");
+      assert.ok(!/[^\r]\n/.test(bomText), "--fix-order must keep CRLF line endings");
+    }
+    {
+      // Audit r13-9: --fix-order rewrites valid UTF-8 only. Latin-1 (an invalid UTF-8 byte) and UTF-16LE (with BOM) are
+      // refused with exit 2 and a reason on stderr, and the file stays byte-identical (no U+FFFD, no re-encoding).
+      const encText = "# Notes\n## Typography\nt \u00e9\n## Colors\nc\n";
+      for (const [name, bytes, reason] of [
+        ["order-latin1-repo", Buffer.from(encText, "latin1"), /not valid UTF-8/],
+        ["order-utf16le-repo", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(encText, "utf16le")]), /UTF-16 encoded/],
+      ]) {
+        const encRepo = join(scratch, name);
+        mkdirSync(encRepo);
+        writeFileSync(join(encRepo, "DESIGN.md"), bytes);
+        const encRes = spawnSync(process.execPath, [selfScript, encRepo, "--fix-order"], { encoding: "utf8" });
+        assert.equal(encRes.status, 2, `${name}: --fix-order on a non-UTF-8 file must exit 2: ${encRes.stderr}`);
+        assert.match(encRes.stderr, /Section reorder refused: /, `${name}: stderr names the refusal`);
+        assert.match(encRes.stderr, reason, `${name}: stderr names the encoding`);
+        assert.ok(readFileSync(join(encRepo, "DESIGN.md")).equals(bytes), `${name}: refused --fix-order must leave the bytes identical`);
+      }
+      // A BOM-only file is valid UTF-8 and has nothing to move: no error, bytes unchanged.
+      const bomOnlyRepo = join(scratch, "order-bom-only-repo");
+      mkdirSync(bomOnlyRepo);
+      writeFileSync(join(bomOnlyRepo, "DESIGN.md"), Buffer.from([0xef, 0xbb, 0xbf]));
+      const bomOnlyRes = spawnSync(process.execPath, [selfScript, bomOnlyRepo, "--fix-order"], { encoding: "utf8" });
+      assert.ok(bomOnlyRes.status === 0 || bomOnlyRes.status === 1, `--fix-order on a BOM-only file must not error: ${bomOnlyRes.stderr}`);
+      assert.deepEqual([...readFileSync(join(bomOnlyRepo, "DESIGN.md"))], [0xef, 0xbb, 0xbf], "BOM-only DESIGN.md stays byte-identical");
+    }
+    // A refused reorder (unterminated comment, sections out of order) says so on stderr, exits 2 and leaves the file untouched.
+    const refuseRepo = join(scratch, "order-refuse-repo");
+    mkdirSync(refuseRepo);
+    const refuseText = "# Notes\n## Typography\nt\n## Colors\nc\n<!-- open\n";
+    writeFileSync(join(refuseRepo, "DESIGN.md"), refuseText, "utf8");
+    const refuseRes = spawnSync(process.execPath, [selfScript, refuseRepo, "--fix-order"], { encoding: "utf8" });
+    assert.equal(refuseRes.status, 2, `refused --fix-order must exit 2: ${refuseRes.stderr}`);
+    assert.match(refuseRes.stderr, /Section reorder refused: unterminated HTML comment/);
+    assert.equal(readFileSync(join(refuseRepo, "DESIGN.md"), "utf8"), refuseText, "refused --fix-order must not rewrite DESIGN.md");
+    // Sections already in order: an open fence (or a section hidden in an open comment) is no reason to refuse.
+    for (const [name, text] of [
+      ["order-inorder-fence", "# Notes\n## Colors\nc\n## Typography\nt\n```css\n.a{}\n"],
+      ["order-inorder-comment", "# Notes\n## Typography\nt\n<!-- open\n## Colors\nc\n"],
+      // In order with no final newline (and with frontmatter): nothing moves, so no newline is added and no rewrite.
+      ["order-inorder-no-eol", "# N\n## Colors\nc\n## Typography\nt"],
+      ["order-inorder-fm-no-eol", "---\nname: x\n---\n# N\n## Colors\nc\n## Typography\nt"],
+      ["order-inorder-crlf-no-eol", "# N\r\n## Colors\r\nc\r\n## Typography\r\nt"],
+    ]) {
+      const repo = join(scratch, name);
+      mkdirSync(repo);
+      writeFileSync(join(repo, "DESIGN.md"), text, "utf8");
+      const before = statSync(join(repo, "DESIGN.md")).mtimeMs;
+      const res = spawnSync(process.execPath, [selfScript, repo, "--fix-order"], { encoding: "utf8" });
+      assert.notEqual(res.status, 2, `${name}: an in-order --fix-order must not be refused: ${res.stderr}`);
+      assert.doesNotMatch(res.stderr, /refused/);
+      assert.equal(readFileSync(join(repo, "DESIGN.md"), "utf8"), text, `${name}: DESIGN.md must stay as it is`);
+      assert.equal(statSync(join(repo, "DESIGN.md")).mtimeMs, before, `${name}: nothing to move, so DESIGN.md is not rewritten`);
+      assert.equal(fixSectionOrderDetailed(text).refused, false);
+    }
 
     const cliDiff = spawnSync(process.execPath, [selfScript, "diff", genFile, failPath, "--json", "--fail-on-regression"], {
       encoding: "utf8",
@@ -557,6 +625,13 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       fixSectionOrder(readDesignMdBounded(redosHeadMd));
       auditDesignMd(redosHeadMd);
       assert.ok(performance.now() - tHead0 < 2500, "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
+
+      // R13: the YAML sequence-indicator check before a quote must be linear; the nested-quantifier form took
+      // ~16 s at 26 repetitions of "-  " before "x - 'y'".
+      const redosYamlText = `---\ncolors:\n  ${"-  ".repeat(40)}x - 'y'\n---\n\n## Colors\n`;
+      const tYaml0 = performance.now();
+      parseDesignMd(redosYamlText);
+      assert.ok(performance.now() - tYaml0 < 500, "R13: repeated '-  ' YAML list prefix before a quote must parse in well under a second");
     }
 
     // Reference-linter parity: component textColor/backgroundColor contrast, missing primary, and --spec-only.
@@ -1760,6 +1835,88 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
         `S10-06: fixSectionOrder must reorder Colors before Known Gaps past inline backtick span:\n${s1006Fixed}`
       );
       assert.equal(checkSectionOrder(parseDesignMd(s1006Fixed)).length, 0);
+
+      // R13: headings inside an HTML comment or an indented code block are not section boundaries, a custom section
+      // travels with the canonical section before it, and an unterminated comment or fence refuses the reorder.
+      const r13Md = [
+        "# DS",
+        "",
+        "## Typography",
+        "Fonts here.",
+        "",
+        "## Brand Voice",
+        "Custom section that belongs after typography.",
+        "",
+        "<!--",
+        "## Colors",
+        "old palette, commented out",
+        "-->",
+        "",
+        "## Colors",
+        "Primary red.",
+        "",
+        "    ## Spacing (indented code example)",
+        "",
+        "## Changelog",
+        "v1",
+        "",
+      ].join("\n");
+      const r13Order = checkSectionOrder(parseDesignMd(r13Md));
+      assert.deepEqual(r13Order.map((o) => o.line), [14], "R13: only the real '## Colors' (line 14) is out of order, not the commented one");
+      const r13Fixed = fixSectionOrder(r13Md);
+      assert.equal(
+        r13Fixed,
+        [
+          "# DS",
+          "",
+          "## Colors",
+          "Primary red.",
+          "",
+          "    ## Spacing (indented code example)",
+          "",
+          "## Changelog",
+          "v1",
+          "",
+          "## Typography",
+          "Fonts here.",
+          "",
+          "## Brand Voice",
+          "Custom section that belongs after typography.",
+          "",
+          "<!--",
+          "## Colors",
+          "old palette, commented out",
+          "-->",
+          "",
+        ].join("\n"),
+        `R13: comment and indented code stay inside their sections; custom sections move with their canonical predecessor:\n${r13Fixed}`
+      );
+      assert.equal(checkSectionOrder(parseDesignMd(r13Fixed)).length, 0, "R13: reordered output has no section-order findings");
+      assert.equal(fixSectionOrder(r13Fixed), r13Fixed, "R13: reorder is idempotent");
+      assert.equal(parseDesignMd("   ## Colors\nx\n").headings.length, 1, "R13: up to 3 leading spaces is still a heading");
+      assert.equal(parseDesignMd("    ## Colors\nx\n").headings.length, 0, "R13: 4 leading spaces is indented code, not a heading");
+      const r13Open = "## Typography\nt\n## Colors\nc\n<!-- open\n";
+      const r13OpenRes = fixSectionOrderDetailed(r13Open);
+      assert.equal(r13OpenRes.refused, true, "R13: unterminated HTML comment refuses the reorder");
+      assert.equal(r13OpenRes.text, r13Open, "R13: refused reorder returns the text unchanged");
+      const r13Fence = "## Typography\nt\n## Colors\nc\n```\nx\n";
+      assert.equal(fixSectionOrderDetailed(r13Fence).refused, true, "R13: unterminated code fence refuses the reorder");
+      {
+        const bomOut = fixSectionOrderDetailed("\uFEFF---\nname: x\n---\n# T\n## Typography\nt\n## Colors\nc\n").text;
+        assert.equal(bomOut, "\uFEFF---\nname: x\n---\n# T\n## Colors\nc\n\n## Typography\nt\n", "R13: a reorder keeps the leading BOM and the frontmatter");
+      }
+      // Nothing would move (the only out-of-order heading sits inside the open block): not refused, text unchanged.
+      for (const inOrder of ["## Typography\nt\n<!-- open\n## Colors\nc\n", "## Typography\nt\n```\n## Colors\nc\n"]) {
+        const r = fixSectionOrderDetailed(inOrder);
+        assert.equal(r.refused, false, "R13: an in-order DESIGN.md with an open block is not refused");
+        assert.equal(r.text, inOrder, "R13: an in-order DESIGN.md with an open block keeps its text");
+      }
+      for (const emptyComment of ["<!-->", "<!--->"]) {
+        const r13Empty = `## Colors\nc\n${emptyComment}\n## Typography\nt\n`;
+        const r13EmptyRes = fixSectionOrderDetailed(r13Empty);
+        assert.equal(r13EmptyRes.refused, false, `R13: ${emptyComment} is a complete comment, not an unterminated one`);
+        assert.equal(parseDesignMd(r13Empty).headings.length, 2, `R13: headings after ${emptyComment} are still parsed`);
+      }
 
       const s1006RealFenceMd = [
         "# S10-06 Real Fence Control",

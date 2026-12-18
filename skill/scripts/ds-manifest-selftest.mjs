@@ -172,14 +172,22 @@ export function runSelfTest({
     assert.ok(!bareIds.has("dsaf/no-dark-variant-override"), "Repo without semantic tokens must exclude no-dark-variant-override");
 
     // 2. Path containment & symlink escape checks
-    assert.throws(() => getRulesForPaths(repo, { paths: ["../outside.css"] }), /escapes repository root/i);
-    assert.throws(() => getRulesForPaths(repo, { paths: ["/etc/passwd"] }), /escapes repository root/i);
+    assert.throws(() => getRulesForPaths(repo, { paths: ["../outside.css"] }), /Path '\.\.\/outside\.css' escapes the target repository root/);
+    assert.throws(() => getRulesForPaths(repo, { paths: ["/etc/passwd"] }), /Path '\/etc\/passwd' escapes the target repository root/, "r13-2: an input path is not called a 'Destination path'");
     const outsideFile = join(scratch, "outside.css");
     writeFileSync(outsideFile, ".x { color: red; }\n");
     const symLeak = join(repo, "src/leak.css");
     if (trySymlink(outsideFile, symLeak, "file")) {
-      assert.throws(() => getRulesForPaths(repo, { paths: ["src/leak.css"] }), /escapes repository root/i);
+      assert.throws(() => getRulesForPaths(repo, { paths: ["src/leak.css"] }), /escapes the target repository root/);
       rmSync(symLeak);
+    }
+
+    // Audit r13-2 (#5): --help lists each usage line once (the `--mode rules` line is not repeated as `dsaf rules`).
+    {
+      const helpOut = spawnSync(process.execPath, [fileURLToPath(DS_MANIFEST_MODULE_URL), "--help"], { encoding: "utf8" }).stdout;
+      const usageLines = helpOut.split("\n").filter((l) => /^\s+(?:node \S+|dsaf \S+)/.test(l)).map((l) => l.trim());
+      assert.equal(new Set(usageLines).size, usageLines.length, `ds-manifest --help repeats a usage line: ${usageLines.join(" | ")}`);
+      assert.ok(!/^\s*dsaf rules \[--for/m.test(helpOut), "the raw script help keeps one rules-mode line");
     }
 
     // 3. --diff parsing fallback + real git repo + flag injection guard

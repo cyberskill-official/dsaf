@@ -6,7 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
-import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
+import { assertConfigRespectsLocks, effectiveConfigHash, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
@@ -45,6 +45,9 @@ export function audit(target = ".", options = {}) {
   if (opts.jobs !== undefined && opts.jobs !== null) resolveJobs(opts.jobs);
   if (opts.sarifMaxResults !== undefined && opts.sarifMaxResults !== null) parseSarifMaxResults(opts.sarifMaxResults);
 
+  if (opts.config !== undefined && opts.configPath !== undefined && opts.configPath !== null) {
+    throw new Error("Options 'config' and 'configPath' are alternatives: pass one of them, not both.");
+  }
   if (opts.config !== undefined && opts.config !== null) {
     if (typeof opts.config !== "object" || Array.isArray(opts.config)) {
       throw new Error("Audit option 'config' must be null or a loaded config object.");
@@ -103,10 +106,24 @@ export function audit(target = ".", options = {}) {
       const normalizedCustom = validateCustomRules(opts.config.customRules, (msg) => {
         throw new Error(`Audit option 'config': ${msg}`);
       });
+      // A config from loadConfig() carries, per inherited rule, its declaring directory as an array property (`bases`,
+      // config.mjs) that validation does not copy: keep it, or the rule's files / ignores globs would resolve from here.
+      const rawBases = opts.config.customRules?.bases;
+      if (Array.isArray(rawBases) && rawBases.length === normalizedCustom.length && rawBases.every((b) => typeof b === "string")) {
+        normalizedCustom.bases = [...rawBases];
+      }
       candidateConfig = { ...opts.config, customRules: normalizedCustom };
       if (Object.prototype.hasOwnProperty.call(opts.config, "lockSources") && opts.config.lockSources && typeof opts.config.lockSources === "object") {
         Object.defineProperty(candidateConfig, "lockSources", { value: opts.config.lockSources, enumerable: false, configurable: true, writable: true });
       }
+    }
+    // A config passed in carries the hash loadConfig computed, which covers its glob bases. A copy that lost them (a JSON
+    // round trip drops array properties) applies its globs without them, so report the hash of what is applied.
+    if (typeof opts.config.hash === "string") {
+      const withHash = { ...candidateConfig, hash: effectiveConfigHash(opts.config) };
+      const ls = Object.getOwnPropertyDescriptor(candidateConfig, "lockSources");
+      if (ls && !ls.enumerable) Object.defineProperty(withHash, "lockSources", ls);
+      candidateConfig = withHash;
     }
     var _candCfg = candidateConfig;
   }

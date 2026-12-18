@@ -14,10 +14,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher, loadConfig, lockSourcesOf } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isAncestorBase, loadConfig, lockSourcesOf } from "./config.mjs";
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
 import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
+import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -915,7 +916,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "finish",
     defaultLevel: "note",
     shortDescription: "DESIGN.md top-level sections appear out of canonical specification order.",
-    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically.",
+    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically. When sections would move while an HTML comment or code fence is left open, both refuse and leave the file unchanged: close it first.",
   },
   "dsaf/token-grade-contrast": {
     id: "dsaf/token-grade-contrast",
@@ -1753,9 +1754,16 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
   const out = new Map();
   if (!Array.isArray(files) || config?.gateVendored === true) return out;
   const globs = Array.isArray(config?.vendored) ? config.vendored : [];
-  const byGlob = globs.length > 0 ? globs.map((g) => ({ g, match: ignoreMatcher({ ignores: [g] }) })) : [];
   const cfgDir = config?.path ? dirname(config.path) : configBaseDir ? resolve(configBaseDir) : null;
-  const canonCfgDir = byGlob.length > 0 && cfgDir ? canonicalizePathWithAncestor(cfgDir) : null;
+  const canonCfgDir = globs.length > 0 && cfgDir ? canonicalizePathWithAncestor(cfgDir) : null;
+  // A glob inherited through `extends` from a config in another directory (`vendored.bases`, config.mjs loadConfig) is
+  // matched relative to that config's directory, like `ignores` (ignoreMatcher).
+  const bases = config?.path && canonCfgDir && Array.isArray(globs.bases) && globs.bases.length === globs.length ? globs.bases : null;
+  const byGlob = globs.map((g, i) => {
+    const one = [g];
+    if (bases && bases[i] !== "" && isAncestorBase(bases[i])) one.bases = [bases[i]];
+    return { g, match: ignoreMatcher(one.bases ? { ignores: one, path: join(canonCfgDir, "dsaf.config.json") } : { ignores: one }) };
+  });
   for (const f of files) {
     const rel = String(f?.rel ?? "").replace(/\\/g, "/");
     if (!rel || out.has(rel)) continue;
@@ -3878,7 +3886,8 @@ export function findSvgBlockRanges(src, options = {}) {
       } else if (ch === ">" && brace === 0) {
         let p = i - 1;
         while (p >= openStart && /\s/.test(s[p])) p--;
-        return { end: i + 1, selfClosing: s[p] === "/" };
+        // A "/" that ends an unquoted attribute value (`<svg data-x=/a/>`) does not close the tag.
+        return { end: i + 1, selfClosing: s[p] === "/" && openTagSelfCloses(s.slice(openStart, i + 1), { svelte: sfcFlags.isSveltePath }) };
       } else if (!/\s/.test(ch)) {
         lastSig = ch;
       }
@@ -13512,7 +13521,9 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         attrStart,
         tag: tagLower,
         rawTag,
-        selfClosing: lastSigTagChar === "/",
+        // A "/" that ends an unquoted attribute value (`<a href=/x/>`) keeps the element open (JSX has no unquoted
+        // values, so this never changes a JSX tag).
+        selfClosing: lastSigTagChar === "/" && openTagSelfCloses(s.slice(ltIdx, j + 1), { svelte: Boolean(fullCtx?.svelte) }),
         attrValueSpans,
         exprSpans,
       };
@@ -13526,7 +13537,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
 
 export function scanMarkupContexts(src, options = {}) {
   const s = String(src || "");
-  const { fp, isAstroPath, isMarkupSfc, braceExprs, mustacheExprs, allowJsx: allowJsxDefault } =
+  const { fp, isAstroPath, isSveltePath, isMarkupSfc, braceExprs, mustacheExprs, allowJsx: allowJsxDefault } =
     resolveMarkupSfcFlags(options);
   const openTags = [];
   const proseSpans = [];
@@ -13824,7 +13835,8 @@ export function scanMarkupContexts(src, options = {}) {
             continue;
           }
         }
-        const tagObj = parseMarkupOpenTagCore(s, i, braceExprs, true);
+        // Svelte ends an unquoted attribute value at "/>" (`<Comp prop=foo/>` closes itself).
+        const tagObj = parseMarkupOpenTagCore(s, i, braceExprs, true, isSveltePath ? { svelte: true } : null);
         if (tagObj) {
           flushText(i);
           openTags.push(tagObj);
@@ -16385,6 +16397,14 @@ function escapeGithubProp(str) {
 
 export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
   const gitRoot = repoRoot ? findGitRoot(repoRoot) : null;
+  const ghRootPrefix = gitRoot ? relative(gitRoot, resolve(repoRoot)).split(sep).join("/") : "";
+  const isTargetRelativeGhPath = (p) =>
+    p !== "unknown" &&
+    !/^(?:https?:\/\/|data:|cdp:\/\/)/i.test(p) &&
+    !p.startsWith("/") &&
+    !/^[A-Za-z]:[\\/]/.test(p) &&
+    p !== ".." &&
+    !p.startsWith("../");
   const gitRootReal = gitRoot ? canonPathLossless(gitRoot) : null;
   const repoRootCanon = repoRoot ? canonPathLossless(repoRoot) : null;
   const isCentralWaiverRaw = (p) => {
@@ -16422,6 +16442,9 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
         }
       } else {
         ghPath = toPosixPath(f.file, repoRoot);
+        // As in formatSarif: a target-relative path that the URI-scheme test sent here (a root file named `ab:c.css`)
+        // still has to be given from the git root, or the annotation does not attach to the file.
+        if (ghRootPrefix && isTargetRelativeGhPath(ghPath)) ghPath = ghPath === "." ? ghRootPrefix : `${ghRootPrefix}/${ghPath}`;
       }
       const file = escapeGithubProp(ghPath);
       const rawLine = Number(f.line);

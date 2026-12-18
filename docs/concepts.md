@@ -78,13 +78,13 @@ Files DSAF wrote itself never count as project source or as a token source, but 
 
 ### Source file types
 
-The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `.htm`, `.js`, `.jsx`, `.ts`, `.tsx`, `.vue`, `.svelte`, `.astro` and `.mdx` files. Three of them are read through the scanner of a language they resemble, with every line and column kept:
+The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `.htm`, `.js`, `.jsx`, `.ts`, `.tsx`, `.vue`, `.svelte`, `.astro` and `.mdx` files. The token scan (`dsaf tokens` and the `drift` figures such as `tokenCompliancePct`) audits the same set except plain `.js` and `.ts` modules, which it reads only to find custom-property consumers. Three of the file types are read through the scanner of a language they resemble, with every line and column kept:
 
 | Type | Read as | What is checked | What is not |
 |---|---|---|---|
 | Less (`.less`) | SCSS: `@name: value` is a variable definition like `$name: value`, `@name` a variable reference, `@{name}` interpolation | The stylesheet rules of `.css` and `.scss` files: hardcoded and named colors, off-grid and off-scale spacing, font size, radius and z-index, `!important`, outlines, transitions, physical properties and the rest. Less variables join the token scale. | Mixin and detached-ruleset calls, `:extend`, guards, mixin parameters, maps and detached rulesets, and `~"..."` escapes are skipped. `dsaf fix` does not edit Less files. |
 | PostCSS (`.pcss`, `.postcss`) | CSS | Everything a `.css` file gets. | Plugin syntax that is not CSS (such as `$var` from postcss-simple-vars) is read as plain CSS. |
-| MDX (`.mdx`) | Astro-style markup | The JSX and HTML elements and their attributes: accessibility rules, inline `style` objects and attributes, and `class`/`className` Tailwind checks. | Markdown is not code: frontmatter, `import`/`export` blocks, fenced, indented and inline code, the content of `<code>` elements, autolinks and escapes are skipped, so a code sample showing `<img src="x">` or `color: #fff` is not a finding. The token scan (`dsaf tokens`) does not read MDX, and `dsaf fix` does not edit it. |
+| MDX (`.mdx`) | Astro-style markup | The JSX and HTML elements and their attributes: accessibility rules, inline `style` objects and attributes, and `class`/`className` Tailwind checks. | Markdown is not code: frontmatter, `import`/`export` blocks, fenced, indented and inline code, the content of `<code>` elements, autolinks and escapes are skipped, so a code sample showing `<img src="x">` or `color: #fff` is not a finding. `dsaf fix` does not edit MDX. |
 
 Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons, which the scanners rely on, so they are reported as skipped (`unsupported-extension`), as are template languages such as `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor` and `.xhtml`.
 

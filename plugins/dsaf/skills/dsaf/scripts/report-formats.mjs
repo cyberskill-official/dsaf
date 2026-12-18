@@ -197,10 +197,14 @@ export function escXml(v) {
     .replace(/\t/g, "&#9;");
 }
 
+// Tiers that fail the run under each --fail-on value (ci-report.mjs failOnBlockingCount).
+const JUNIT_GATING_TIERS = { floor: ["floor"], reflex: ["floor", "reflex"], finish: ["floor", "reflex", "finish"], none: [] };
+
 /**
- * JUnit XML: one testsuite per file, one testcase per rule + location. A gating (Floor) finding is a <failure>;
- * any other finding is a passing testcase with the message in <system-out>. With no findings, one passing
- * testcase is emitted so CI servers that reject empty result files accept it.
+ * JUnit XML: one testsuite per file, one testcase per rule + location. A finding that gates the run under
+ * `opts.failOn` (default "floor": Floor findings only) is a <failure>; any other finding, and any pre-existing
+ * finding under --changed-lines, is a passing testcase with the message in <system-out>. With no findings, one
+ * passing testcase is emitted so CI servers that reject empty result files accept it.
  */
 export function formatJUnit(findings, opts = {}) {
   const safeOpts = opts ?? {};
@@ -216,7 +220,10 @@ export function formatJUnit(findings, opts = {}) {
   }
   const out = ['<?xml version="1.0" encoding="UTF-8"?>'];
   // --changed-lines: a pre-existing Floor finding does not gate, so it is not a <failure>.
-  const isFailure = (r) => r.tier === "floor" && r.scope !== "pre-existing";
+  const failOn = String(safeOpts.failOn ?? "floor").trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(JUNIT_GATING_TIERS, failOn)) throw new Error(`Invalid failOn '${safeOpts.failOn}'. Expected ${Object.keys(JUNIT_GATING_TIERS).join("|")}.`);
+  const gatingTiers = JUNIT_GATING_TIERS[failOn];
+  const isFailure = (r) => gatingTiers.includes(r.tier) && r.scope !== "pre-existing";
   const failures = rows.filter(isFailure).length;
   out.push(`<testsuites name="DSAF" tests="${rows.length || 1}" failures="${failures}">`);
   if (rows.length === 0) {
@@ -376,9 +383,10 @@ export function formatWcagSummaryMarkdown(wcag) {
 // ---------------------------------------------------------------- pipeline entry
 
 /** Text of one report file for audit-pipeline.mjs. `kind`: junit | gitlab | metrics | wcag (`.md` path -> Markdown). */
-export function renderReportFile(kind, filePath, summary, findings, target) {
+export function renderReportFile(kind, filePath, summary, findings, target, extra = {}) {
   const co = loadCodeowners(target);
-  const opts = { repoRoot: target, runtime: Boolean(summary?.runtime), ...(co === null ? {} : { codeowners: co }) };
+  const failOn = extra?.failOn;
+  const opts = { repoRoot: target, runtime: Boolean(summary?.runtime), ...(co === null ? {} : { codeowners: co }), ...(failOn ? { failOn } : {}) };
   const json = (v) => JSON.stringify(v, null, 2) + "\n";
   if (kind === "junit") return formatJUnit(findings, opts);
   if (kind === "gitlab") return json(formatGitLabCodeQuality(findings, opts));
@@ -447,6 +455,21 @@ async function runSelfTest() {
 </testsuites>
 `
   );
+  {
+    // JUnit <failure> follows the --fail-on gate; the default stays Floor-only; pre-existing never fails.
+    const fails = (o) => Number(/<testsuites [^>]*failures="(\d+)"/.exec(formatJUnit(findings, o))[1]);
+    assert.equal(fails({}), 1);
+    assert.equal(fails({ failOn: "floor" }), 1);
+    assert.equal(fails({ failOn: "reflex" }), 3);
+    assert.equal(fails({ failOn: "FINISH" }), 3);
+    assert.equal(fails({ failOn: "none" }), 0);
+    assert.equal(fails({ failOn: "reflex", repoRoot: null }), 3);
+    const pre = findings.map((f) => ({ ...f, scope: "pre-existing" }));
+    assert.match(formatJUnit(pre, { failOn: "finish" }), /<testsuites [^>]*failures="0"/);
+    assert.throws(() => formatJUnit(findings, { failOn: "bogus" }), /Invalid failOn/);
+    assert.match(renderReportFile("junit", "j.xml", null, findings, ".", { failOn: "reflex" }), /<testsuites [^>]*failures="3"/);
+    assert.match(renderReportFile("junit", "j.xml", null, findings, "."), /<testsuites [^>]*failures="1"/);
+  }
   assert.equal(
     formatJUnit([]),
     `<?xml version="1.0" encoding="UTF-8"?>

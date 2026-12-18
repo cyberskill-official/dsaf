@@ -96,6 +96,31 @@ export function runSelfTest({
     assert.ok(trFinding && trFinding.personaIds.length >= 1, "Must map finding to impacted personas");
     assert.match(renderCheckSummary(floorSummary), /Floor blockers: 1/);
     {
+      // --max-file-size 0 means "no limit" in every phase: the shared readText must not read it as a 0-byte cap,
+      // or the tokens phase silently drops every code file (hardcoded colors 0, compliance N/A).
+      assert.ok(floorSummary.tokens.drift.hardcodedColorHits >= 1);
+      const unlimited = runAuditPipeline({ target: floorApp, maxFileBytes: 0 });
+      assert.equal(unlimited.tokens.drift.hardcodedColorHits, floorSummary.tokens.drift.hardcodedColorHits, "maxFileBytes 0 must not hide code files from the tokens phase");
+      assert.equal(unlimited.tokens.drift.tokenCompliancePct, floorSummary.tokens.drift.tokenCompliancePct);
+    }
+    {
+      // JUnit <failure> follows the --fail-on gate, so the report agrees with the exit code.
+      const junitCount = (failOn) => {
+        const junitPath = join(scratch, `floor-junit-${failOn}.xml`);
+        const s = runAuditPipeline({ target: floorApp, junitPath, failOn });
+        const xml = readFileSync(junitPath, "utf8");
+        return { passed: s.passed, failures: Number(/<testsuites [^>]*failures="(\d+)"/.exec(xml)[1]), reflex: s.ciGate.reflex, floor: s.ciGate.floor };
+      };
+      const fl = junitCount("floor");
+      assert.equal(fl.failures, fl.floor);
+      const rf = junitCount("reflex");
+      assert.ok(rf.reflex >= 1);
+      assert.equal(rf.failures, rf.floor + rf.reflex, "--fail-on reflex: Reflex findings are JUnit failures");
+      const none = junitCount("none");
+      assert.equal(none.passed, true);
+      assert.equal(none.failures, 0, "--fail-on none: nothing gates, so JUnit reports no failures");
+    }
+    {
       // The check summary shows each listed finding's message on its line, says how many findings it hides and how to
       // list them, and suggests `fix --dry-run` only when a reported finding has an automatic fix.
       const floorText = renderCheckSummary(floorSummary);
@@ -2186,6 +2211,80 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         (err) => err?.exitCode === 3,
         "R18-ENG-L1: truncated runtime JSON with status 3 must preserve exitCode 3"
       );
+
+      // R13: runtime exit 3 WITH its report (a route could not be loaded) keeps every output but the run is incomplete
+      // (exit 3, ahead of the gate's 1), and the unanalysed targets and their needsReview reach the summary.
+      {
+        const r13Rt = (extra = {}) => ({
+          schema: "dsaf-runtime/2",
+          allPassed: false,
+          axeLoaded: true,
+          files: [{ file: "http://127.0.0.1:9/a", passed: true, findings: [], needsReview: [] }],
+          findings: [],
+          needsReview: [{ ruleId: "dsaf/runtime-check-failed", engine: "dsaf", file: "http://127.0.0.1:9/b", message: "Target was not analysed (net::ERR_CONNECTION_REFUSED); this is not a pass." }],
+          unanalysedTargets: [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }],
+          coverageStatus: "incomplete",
+          ...extra,
+        });
+        const r13Out = join(scratch, "r13-runtime-incomplete-out");
+        const r13Sum = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          routes: "/a,/b",
+          outDir: r13Out,
+          _runSubScriptForTest: () => ({ status: 3, stdout: JSON.stringify(r13Rt()), stderr: "", error: null }),
+        });
+        assert.equal(r13Sum.passed, false, "R13: an unanalysed runtime target is never a pass");
+        assert.equal(r13Sum.ciVerdict.status, "incomplete");
+        assert.equal(r13Sum.ciVerdict.exitCode, 3);
+        assert.equal(r13Sum.runtime.coverageStatus, "incomplete");
+        assert.deepEqual(r13Sum.runtime.unanalysedTargets, [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }]);
+        assert.ok(r13Sum.runtime.needsReview.some((r) => r.ruleId === "dsaf/runtime-check-failed"));
+        assert.ok(existsSync(join(r13Out, "audit-summary.json")), "R13: the summary is still written");
+        assert.match(renderCheckSummary(r13Sum), /DSAF Check \(INCOMPLETE\)[\s\S]*not analysed: http:\/\/127\.0\.0\.1:9\/b/);
+        // Unanalysed targets alone are coverage, not a failed check: no synthetic Floor finding, no runtime gate failure.
+        assert.equal(r13Sum.ciGate.floor, 0, "R13: an unanalysed target adds no Floor finding");
+        assert.ok(!r13Sum.ciVerdict.gateFailures.includes("runtime"), "R13: an unanalysed target is not a runtime gate failure");
+        assert.ok(!r13Sum.ciFindings.some((f) => f.ruleId === "dsaf/runtime-check-failed"), "R13: no synthetic dsaf/runtime-check-failed finding");
+        assert.equal(r13Sum.ciVerdict.coverageStatus, "incomplete", "R13: ciVerdict.coverageStatus agrees with its status");
+        // Control: an unanalysed target plus a genuine wiring diff failure still adds the finding and the gate failure.
+        const r13Wiring = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          routes: "/a,/b",
+          _runSubScriptForTest: () => ({ status: 3, stdout: JSON.stringify(r13Rt({ wiringDiff: { passed: false, dropped: ["#buy"] } })), stderr: "", error: null }),
+        });
+        assert.equal(r13Wiring.ciVerdict.status, "incomplete");
+        assert.equal(r13Wiring.ciVerdict.exitCode, 3);
+        assert.ok(
+          r13Wiring.ciFindings.some((f) => f.ruleId === "dsaf/runtime-check-failed" && f.tier === "floor" && f.file === "runtime"),
+          "R13: a real wiring failure next to an unanalysed target still adds the Floor finding"
+        );
+        assert.ok(r13Wiring.ciGate.floor >= 1);
+        assert.ok(r13Wiring.ciVerdict.gateFailures.includes("runtime"), "R13: a real wiring failure is still a runtime gate failure");
+        // A Floor finding on an audited page does not turn exit 3 into 1.
+        const r13Floor = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          _runSubScriptForTest: () => ({
+            status: 3,
+            stdout: JSON.stringify(r13Rt({ findings: [{ ruleId: "axe/image-alt", tier: "floor", severity: "error", engine: "axe", file: "http://127.0.0.1:9/a", line: 1, message: "Images must have alternate text" }] })),
+            stderr: "",
+            error: null,
+          }),
+        });
+        assert.equal(r13Floor.passed, false);
+        assert.equal(r13Floor.ciVerdict.exitCode, 3, "R13: incomplete takes precedence over the gate's exit 1");
+        // A complete runtime run carries its coverage too and changes nothing else.
+        const r13Ok = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          _runSubScriptForTest: () => ({ status: 0, stdout: JSON.stringify(r13Rt({ allPassed: true, needsReview: [], unanalysedTargets: [], coverageStatus: "complete" })), stderr: "", error: null }),
+        });
+        assert.equal(r13Ok.runtime.coverageStatus, "complete");
+        assert.deepEqual(r13Ok.runtime.unanalysedTargets, []);
+        assert.notEqual(r13Ok.ciVerdict.status, "incomplete");
+      }
 
       // C-16: --html --inline-screenshots without --out inlines annotated-failures*.png written to process.cwd()
       {

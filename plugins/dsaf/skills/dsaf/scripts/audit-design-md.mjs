@@ -87,7 +87,8 @@ function isYamlQuoteStart(str, idx, opts = {}) {
   }
   if (prev === "-") {
     if (inFlow || p + 1 >= idx) return false;
-    return /^(?:[ \t]*-[ \t]+)*[ \t]*$/.test(str.slice(0, p));
+    // Linear-time form of /^(?:[ \t]*-[ \t]+)*[ \t]*$/ (same language; the nested form backtracks exponentially).
+    return /^[ \t]*(?:-[ \t]+)*$/.test(str.slice(0, p));
   }
   if (inFlow && (prev === "," || prev === "[" || prev === "{")) return true;
   return false;
@@ -1071,16 +1072,21 @@ function stripTrailingHeadingHashes(s) {
   return end === 0 ? s.trim()[0] || "" : s.slice(0, end).trim();
 }
 
-function parseMarkdownSections(bodyText, bodyStartLine = 1) {
-  const lines = String(bodyText || "").split("\n");
-  const headings = [];
-  const numberedSections = [];
+// Classifies each Markdown line as an ATX heading or not. A heading has at most 3 leading spaces (4+ is indented
+// code), and lines inside a fenced code block or an HTML comment block (a line starting `<!--`, up to the line
+// holding `-->`) are never headings. Reports a comment or fence left open at the end, which swallows the rest.
+function scanMarkdownHeadingLines(lines) {
+  const headingAt = new Array(lines.length).fill(null);
   let inFence = false;
   let fenceMarker = "";
   let fenceLen = 0;
-
+  let inComment = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    if (inComment) {
+      if (line.includes("-->")) inComment = false;
+      continue;
+    }
     const trimmed = line.trim();
     const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
     if (fenceM) {
@@ -1101,10 +1107,29 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
       }
     }
     if (inFence) continue;
-    const hm = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    const cm = /^ {0,3}<!--/.exec(line);
+    if (cm) {
+      // The dashes of the opener can close it too: "<!-->" and "<!--->" are complete (empty) comments in CommonMark.
+      if (!line.slice(cm[0].length - 2).includes("-->")) inComment = true;
+      continue;
+    }
+    const hm = /^ {0,3}(#{1,6})[ \t]+(\S.*)$/.exec(line);
+    if (hm) headingAt[i] = { level: hm[1].length, text: hm[2] };
+  }
+  return { headingAt, unterminatedComment: inComment, unterminatedFence: inFence };
+}
+
+function parseMarkdownSections(bodyText, bodyStartLine = 1) {
+  const lines = String(bodyText || "").split("\n");
+  const headings = [];
+  const numberedSections = [];
+  const { headingAt } = scanMarkdownHeadingLines(lines);
+
+  for (let i = 0; i < lines.length; i++) {
+    const hm = headingAt[i];
     if (hm) {
-      const level = hm[1].length;
-      const rawTitle = stripTrailingHeadingHashes(hm[2]);
+      const level = hm.level;
+      const rawTitle = stripTrailingHeadingHashes(hm.text);
       const lineNo = bodyStartLine + i;
       const entry = { level, title: rawTitle, line: lineNo, startIdx: i, endIdx: lines.length };
       if (headings.length > 0) headings[headings.length - 1].endIdx = i;
@@ -2695,60 +2720,62 @@ function checkSectionOrder(parsed) {
 /**
  * Deterministically reorder out-of-order top-level `##` sections in `DESIGN.md`
  * to match canonical specification order, preserving frontmatter, preamble, and custom sections.
+ * A custom (non-canonical) section travels with the canonical section before it. Returns `refused: true`
+ * and the text unchanged when an HTML comment or code fence is left open and sections would move, since moving
+ * the section that opens it would hide or swallow the sections after it. Sections already in order are not refused
+ * and come back byte-identical.
  */
-export function fixSectionOrder(markdownText) {
+export function fixSectionOrderDetailed(markdownText) {
   const rawText = String(markdownText || "");
   const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
-  const src = rawText.replace(/\r\n/g, "\n");
+  // A leading BOM is kept through a reorder (and must not hide frontmatter from splitFrontmatter).
+  const bom = rawText.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const src = rawText.slice(bom.length).replace(/\r\n/g, "\n");
   const { hasFrontmatter, yamlLines, bodyText } = splitFrontmatter(src);
   const lines = bodyText.split("\n");
-  const sections = [];
+  const { headingAt, unterminatedComment, unterminatedFence } = scanMarkdownHeadingLines(lines);
+  const groups = [];
   const preamble = [];
   let current = null;
-  let inFence = false;
-  let fenceCh = "";
-  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const tr = line.trim();
-    const fm = /^(`{3,}|~{3,})/.exec(tr);
-    if (fm) {
-      if (!inFence) {
-        if (!fm[1].startsWith("`") || !tr.slice(fm[1].length).includes("`")) {
-          inFence = true;
-          fenceCh = fm[1][0];
-          fenceLen = fm[1].length;
-        }
-      } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
-        inFence = false;
-        fenceCh = "";
-        fenceLen = 0;
+    const hm = headingAt[i];
+    if (hm && hm.level === 2) {
+      const rank = classifySectionRank(stripTrailingHeadingHashes(hm.text));
+      if (rank !== null || !current) {
+        // A custom section before any canonical one keeps its place at the front (rank -1).
+        current = { rank: rank === null ? -1 : rank, idx: groups.length, lines: [line] };
+        groups.push(current);
+        continue;
       }
     }
-    const hm = !inFence ? /^##\s+(.+)$/.exec(tr) : null;
-    if (hm) {
-      if (current) sections.push(current);
-      const headingTitle = stripTrailingHeadingHashes(hm[1]);
-      const rank = classifySectionRank(headingTitle);
-      current = { title: headingTitle, rank: rank === null ? 999 : rank, idx: sections.length, lines: [line] };
-    } else if (current) {
-      current.lines.push(line);
-    } else {
-      preamble.push(line);
-    }
+    if (current) current.lines.push(line);
+    else preamble.push(line);
   }
-  if (current) sections.push(current);
 
-  const sorted = [...sections].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
-  const bodyOut = [...preamble, ...sorted.flatMap((s) => s.lines)].join("\n");
-  if (!hasFrontmatter) {
-    const out = bodyOut.endsWith("\n") ? bodyOut : bodyOut + "\n";
-    return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
+  const sorted = [...groups].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  // Sections already in order: nothing moves, so the text stays byte-identical (no refusal, no newline or
+  // frontmatter normalisation) and an in-order DESIGN.md is never rewritten.
+  if (sorted.every((g, k) => g.idx === k)) return { text: rawText, refused: false, reason: null };
+  if (unterminatedComment || unterminatedFence) {
+    return {
+      text: rawText,
+      refused: true,
+      reason: unterminatedComment ? "unterminated HTML comment" : "unterminated code fence",
+    };
   }
-  const rebuilt = ["---", ...yamlLines, "---", bodyOut].join("\n");
-  const out = rebuilt.endsWith("\n") ? rebuilt : rebuilt + "\n";
-  return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
+  const bodyOut = [...preamble, ...sorted.flatMap((s) => s.lines)].join("\n");
+  const finish = (txt) => {
+    const out = txt.endsWith("\n") ? txt : txt + "\n";
+    return bom + (eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out);
+  };
+  if (!hasFrontmatter) return { text: finish(bodyOut), refused: false, reason: null };
+  return { text: finish(["---", ...yamlLines, "---", bodyOut].join("\n")), refused: false, reason: null };
+}
+
+export function fixSectionOrder(markdownText) {
+  return fixSectionOrderDetailed(markdownText).text;
 }
 
 export function resolveDesignMdTarget(targetPath, opts = {}) {
@@ -2802,6 +2829,28 @@ export function readDesignMdBounded(fileAbs, maxBytes = 5_000_000) {
     throw new Error(`DESIGN.md contains binary or unreadable content: ${fileAbs}`);
   }
   return decoded.replace(/^\uFEFF/, "");
+}
+
+/**
+ * Audit r13-9: the text a --fix-order rewrite may write back, or a thrown Error (exit 2) when the bytes are not valid
+ * UTF-8. A leading UTF-8 BOM is kept as "\uFEFF"; a UTF-16 BOM or any invalid sequence is refused, since writing the
+ * decoded text back as UTF-8 would re-encode the file or replace bytes with U+FFFD.
+ */
+function decodeStrictUtf8ForRewrite(bytes, fileAbs) {
+  const buf = Buffer.from(bytes);
+  if (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) {
+    throw new Error(`Section reorder refused: ${fileAbs} is UTF-16 encoded; --fix-order rewrites UTF-8 files only. Convert it to UTF-8, or reorder the sections by hand.`);
+  }
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf);
+  } catch {
+    throw new Error(`Section reorder refused: ${fileAbs} is not valid UTF-8; --fix-order rewrites UTF-8 files only. Convert it to UTF-8, or reorder the sections by hand.`);
+  }
+  if (text.includes("\u0000")) {
+    throw new Error(`Section reorder refused: ${fileAbs} contains NUL bytes (binary or UTF-16 without a BOM); --fix-order rewrites UTF-8 text files only.`);
+  }
+  return text;
 }
 
 export function auditDesignMd(targetPath, opts = {}) {
@@ -3648,6 +3697,7 @@ async function runSelfTest() {
     dtcgColorObjectToCssString,
     exportDesignMd,
     fixSectionOrder,
+    fixSectionOrderDetailed,
     generateContrastVerifiedDesignMd,
     isDtcgLeaf,
     parseDesignMd,
@@ -3820,10 +3870,24 @@ function main() {
     try {
       // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
       const dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
-      const fixedText = fixSectionOrder(readDesignMdBounded(dmFile));
+      // readDesignMdBounded enforces the size cap; the rewrite itself works only on bytes that are valid UTF-8 (with or
+      // without a BOM, which is kept), so a UTF-16, Latin-1 or otherwise non-UTF-8 file is never re-encoded or lossily
+      // replaced on disk (audit r13-9): it is refused as an input error (exit 2) and left byte-identical.
+      readDesignMdBounded(dmFile);
+      const rawBytes = readFileSync(dmFile);
+      const originalText = decodeStrictUtf8ForRewrite(rawBytes, dmFile);
+      const reorder = fixSectionOrderDetailed(originalText);
+      // An unterminated HTML comment or code fence: moving sections would hide or swallow the ones after it, so the
+      // file is left as it is and the run fails as an input error (exit 2).
+      if (reorder.refused) throw new Error(`Section reorder refused: ${reorder.reason} in ${dmFile}. Close it, or reorder the sections by hand.`);
+      const fixedText = reorder.text;
+      // Nothing to move: DESIGN.md is not rewritten (an --out copy is still written), but the target must still be one
+      // --fix-order may write, so a symlinked DESIGN.md is refused either way.
       const writeDest = values.out
         ? writeValidatedOutputFile(values.out, fixedText, { label: "--out", rootDir })
-        : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
+        : fixedText === originalText
+          ? assertWritableOutputFile(dmFile, "DESIGN.md", { rootDir })
+          : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
       const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir, specOnly: values["spec-only"] });
       const out = values.json ? JSON.stringify(post, null, 2) + "\n" : renderDesignMdMarkdown(post);
       process.stdout.write(out);

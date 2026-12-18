@@ -13,6 +13,7 @@ import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -854,6 +855,20 @@ export function runSelfTest({
     assert.equal(r25AstroCtx.openTags.length, 1, "R25 A2-H4: HTML string in Astro frontmatter must not become an openTag");
     assert.equal(r25AstroCtx.openTags[0].tag, "button");
 
+    // Audit r13: a "/" that ends an unquoted attribute value does not self-close the tag (same reading as openTagSelfCloses).
+    const r13SelfClose = (src, fp) => scanMarkupContexts(src, { filePath: fp }).openTags.map((t) => `${t.tag}:${t.selfClosing}`);
+    assert.deepEqual(r13SelfClose('<a href=/x/>Docs</a><a href=/y/ >Y</a><br/><img src=/a.png alt="x"/>', "page.html"), ["a:false", "a:false", "br:true", "img:true"]);
+    assert.deepEqual(r13SelfClose('<div><svg data-x=/a/><path d="M0 0"/></svg></div>', "icon.html"), ["div:false", "svg:false", "path:true"]);
+    assert.deepEqual(r13SelfClose("export const A = () => <Foo a={x}/>;", "a.jsx"), ["foo:true"], "JSX self-closing tags are unchanged");
+    // Svelte ends an unquoted value at an adjacent "/>", so the component closes itself there (not at "/ >").
+    assert.deepEqual(
+      r13SelfClose('<div><Comp prop=foo/><Comp x={a}/><Comp y=bar/ ></Comp></div>', "a.svelte"),
+      ["div:false", "comp:true", "comp:true", "comp:false"],
+      "Svelte: `prop=foo/>` self-closes"
+    );
+    assert.deepEqual(r13SelfClose('<div><Comp v-bind:x=y/></div>', "a.vue"), ["div:false", "comp:false"], "Vue keeps HTML's reading of `x=y/>`");
+    assert.deepEqual(r13SelfClose('<div><svg data-x=/a/></div>', "icon.svelte"), ["div:false", "svg:true"], "Svelte <svg data-x=/a/> self-closes");
+
     const r25BracketSfc = '<div class:[&_svg]:outline-none={a} class:[&>svg]:ring-0={b} class:[&_svg{stroke:red}]:outline-none={c} style:color|important="red" />';
     const r25BracketCtx = scanMarkupContexts(r25BracketSfc, { isMarkupSfc: true, braceExprs: true });
     assert.equal(r25BracketCtx.openTags.length, 1, "R25 A2-M1: unquoted Tailwind brackets in Svelte directives must parse as openTag");
@@ -942,6 +957,30 @@ export function runSelfTest({
         { repoRoot: r26SymRoot }
       );
       assert.match(r27GhSym, /^::error file=page\.html,/);
+    }
+    {
+      // A root file whose name looks like a URI scheme (`ab:c.css`) in a target below the git root keeps the target's
+      // path from the git root in --github annotations, as it does in SARIF.
+      const colonRepo = mkdtempSync(join(tmpdir(), "dsaf-gh-colon-"));
+      try {
+        mkdirSync(join(colonRepo, ".git"));
+        mkdirSync(join(colonRepo, "app"));
+        const colonFindings = [
+          { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "ab:c.css", line: 1, message: "x" },
+          { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "plain.css", line: 1, message: "x" },
+          { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "https://example.com/a.css", line: 1, message: "x" },
+        ];
+        const colonGh = formatGithubAnnotations(colonFindings, { repoRoot: join(colonRepo, "app") }).split("\n");
+        assert.match(colonGh[0], /^::warning file=app\/ab%3Ac\.css,/);
+        assert.match(colonGh[1], /^::warning file=app\/plain\.css,/);
+        assert.match(colonGh[2], /^::warning file=https%3A\/\/example\.com\/a\.css,/);
+        const colonSarif = formatSarif(colonFindings, { repoRoot: join(colonRepo, "app") });
+        assert.equal(colonSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "app/ab%3Ac.css");
+        // At the git root itself there is no prefix to add.
+        assert.match(formatGithubAnnotations(colonFindings.slice(0, 1), { repoRoot: colonRepo }), /^::warning file=ab%3Ac\.css,/);
+      } finally {
+        rmSync(colonRepo, { recursive: true, force: true });
+      }
     }
 
     // Round 28 regressions (A2-H1 open-markup /* and // with balanced children and >8KB prose; A2-L1 <style> /* comment */ consistency)
@@ -7254,6 +7293,38 @@ export function runSelfTest({
           assert.deepEqual(v.get("vendor/c.css"), { path: "vendor/c.css", marker: "config", pattern: "vendor/**" });
           assert.deepEqual(v.get("src/new.ts"), { path: "src/new.ts", marker: "do-not-edit", line: 2 });
           assert.equal(detectVendoredFiles(files, { config: { ...cfg, gateVendored: true }, readHead }).size, 0, "gateVendored turns detection off");
+          // Inherited vendored globs: a monorepo root parent keeps its directory as the base; an npm preset in node_modules
+          // and a sibling ../org-policy parent apply their globs to the extending config's directory.
+          {
+            const vr = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-vendored-bases-")));
+            try {
+              const wj = (rel, obj) => {
+                mkdirSync(dirname(join(vr, rel)), { recursive: true });
+                writeFileSync(join(vr, rel), JSON.stringify(obj));
+              };
+              mkdirSync(join(vr, "proj", ".git"), { recursive: true });
+              wj("proj/node_modules/@org/cfg/dsaf.config.json", { vendored: ["gen/**"] });
+              wj("proj/dsaf.config.json", { extends: "@org/cfg", vendored: ["packages/web/legacy/**"] });
+              wj("proj/packages/web/dsaf.config.json", { extends: "../.." });
+              wj("org-policy/dsaf.config.json", { vendored: ["gen/**"] });
+              wj("sib/dsaf.config.json", { extends: "../org-policy/dsaf.config.json" });
+              const filesIn = (dir, rels) => rels.map((rel) => ({ rel, full: join(dir, rel) }));
+              const noHead = () => "";
+              const web = join(vr, "proj", "packages", "web");
+              const leafV = detectVendoredFiles(filesIn(web, ["gen/a.css", "legacy/b.css", "src/c.css"]), { config: loadConfig(web), readHead: noHead });
+              assert.deepEqual([...leafV.keys()].sort(), ["gen/a.css", "legacy/b.css"], "root parent keeps its base; the preset applies from the leaf");
+              const projV = detectVendoredFiles(filesIn(join(vr, "proj"), ["gen/a.css", "src/c.css"]), { config: loadConfig(join(vr, "proj")), readHead: noHead });
+              assert.deepEqual([...projV.keys()], ["gen/a.css"], "an npm preset's vendored globs apply to the project");
+              const sibDir = join(vr, "sib");
+              const sibV = detectVendoredFiles(filesIn(sibDir, ["gen/a.css", "src/c.css"]), {
+                config: loadConfig(sibDir, { configPath: join(sibDir, "dsaf.config.json") }),
+                readHead: noHead,
+              });
+              assert.deepEqual([...sibV.keys()], ["gen/a.css"], "a sibling parent's vendored globs apply to the extending config's directory");
+            } finally {
+              rmSync(vr, { recursive: true, force: true });
+            }
+          }
           // --changed-lines: a marker added in the diff (or a new file) does not exempt the change that adds it.
           // The decision is read from the file at the merge base, not from which lines the diff touched.
           const baseHeads = { "src/gen/a.ts": "// @generated\nexport {};\n", "src/new.ts": "x;\n" };

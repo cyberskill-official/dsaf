@@ -151,6 +151,31 @@
     },
     "codeConnect": {},
     "shippedSummary": {},
+    "malformedFigmaVariables": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "mode",
+          "reason"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "designMdDrift": {
       "type": "object",
       "required": [

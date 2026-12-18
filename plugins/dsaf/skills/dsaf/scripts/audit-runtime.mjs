@@ -29,7 +29,7 @@ import {
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
 import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
-import { escCtl, safeErr } from "./term-safe.mjs";
+import { escCtl } from "./term-safe.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -1983,6 +1983,67 @@ export function navBlockReason(base, next, sameOriginOnly = false) {
 }
 
 export const NAV_POLICY_NOTE = "dsaf navigation policy: ";
+
+// Playwright appends a multi-line "Call log:" with ANSI colour codes to its errors; only the first part is the message.
+const ANSI_SEQ_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+export function cleanBrowserErrorMessage(message) {
+  return String(message ?? "")
+    .replace(ANSI_SEQ_RE, "")
+    .replace(/\s*\n\s*Call log:[\s\S]*$/i, "")
+    .trim();
+}
+
+export const AXE_MISSING_NOTE = "axe-core not installed";
+
+/** "incomplete" (a target was not loaded), "partial" (axe-core missing, so its checks did not run) or "complete". */
+export function runtimeCoverageStatus(report = {}) {
+  if (Array.isArray(report.unanalysedTargets) && report.unanalysedTargets.length > 0) return "incomplete";
+  if (report.axeLoaded === false && Array.isArray(report.files) && report.files.length > 0) return "partial";
+  return "complete";
+}
+
+/** An error message safe to print on one line, without Playwright's call log or ANSI codes. */
+export function runtimeErr(err) {
+  return escCtl(cleanBrowserErrorMessage(err?.message ?? err));
+}
+
+/**
+ * True when `err` means one target could not be loaded (navigation refused, timed out or interrupted, page closed or crashed),
+ * as opposed to bad input or a bug: such a target is reported as not analysed and the other targets still run.
+ */
+export function isTargetNavigationError(err) {
+  if (!err || err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError) return false;
+  if (err.name === "TimeoutError") return true;
+  const m = String(err.message || "");
+  return /^(?:page|frame)\.(?:goto|reload|waitForNavigation|waitForURL|waitForLoadState)\b|net::ERR_|NS_ERROR_|Navigation (?:failed|timeout|interrupted)|Target (?:page, context or browser has been closed|closed|crashed)|Page crashed|frame was detached/i.test(
+    m
+  );
+}
+
+/**
+ * Runs `auditOne(target, index)` over `targets` with at most `concurrency` at a time. A target that fails with a
+ * navigation error (isTargetNavigationError) is returned as { index, target, reason } and the others still run;
+ * any other error is rethrown. With `isolate: false` (one attached --cdp tab) every error is rethrown.
+ */
+export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, isolate = true } = {}) {
+  const unanalysed = [];
+  let next = 0;
+  const workers = Math.max(1, Math.min(concurrency, targets.length));
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (next < targets.length) {
+        const i = next++;
+        try {
+          await auditOne(targets[i], i);
+        } catch (err) {
+          if (!isolate || !isTargetNavigationError(err)) throw err;
+          unanalysed.push({ index: i, target: targets[i], reason: cleanBrowserErrorMessage(err.message) || "navigation failed" });
+        }
+      }
+    })
+  );
+  return unanalysed.sort((a, b) => a.index - b.index);
+}
 
 // Enforces navBlockReason on `page`: disallowed top-level navigations are cancelled, and (outside --cdp) popups the
 // audit did not open are closed. Each event is pushed once to `notes`. arm() is called after the initial navigation:
@@ -11067,7 +11128,7 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
   const states = (fileRes.checks || []).length;
 
   add("geometry", "dsaf/runtime-overflow", null, null, states ? [] : [{ reason: "no viewport state was audited" }]);
-  add("axe", "axe/*", null, null, ctx.axeAvailable === false ? [{ reason: "axe-core not installed" }] : []);
+  add("axe", "axe/*", null, null, ctx.axeAvailable === false ? [{ reason: AXE_MISSING_NOTE }] : []);
 
   const dh = fileRes.disabledAudit?.hoverViaCdp;
   if (dh) add("disabledHover", "dsaf/runtime-disabled-hover", dh.testedCount || 0, dh.testedCount || 0, [
@@ -11151,7 +11212,8 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
 /** B6: "recognised but not tested" must never read as a pass: one needsReview entry per such probe. Verdict unchanged. */
 export function probeCoverageNeedsReview(probeCoverage = [], file = "runtime") {
   return probeCoverage
-    .filter((c) => c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible")))
+    // A probe whose engine did not run at all (tested null with a skip reason, e.g. axe-core not installed) is not a pass either.
+    .filter((c) => (c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible"))) || (c.tested === null && c.skipped.length > 0))
     .map((c) => ({
       ruleId: c.ruleId,
       engine: "dsaf",
@@ -13394,20 +13456,154 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     const radiusSet = new Set();
     const spacingSet = new Set();
 
-    const pushColor = (c) => {
-      if (c && c.a >= 0.15) paletteSet.add(toHex(c));
+    // A theme scope inside the page (ThemeScope, a dark card, `.dark` subtree): the nearest ancestor below <html>/<body>
+    // that names a theme, or whose computed color-scheme is a single scheme other than the page's. Colors drawn inside
+    // it are compared against that theme's palette, not the page theme's.
+    const scopeModeCache = new Map();
+    // Scopes found only by surface luminance (no theme attribute, class or color-scheme): their colors may come from either
+    // palette, since a light system's inverse band (ink surface, canvas text) is still on brand.
+    const scopeInferredCache = new Map();
+    const surfaceSkipSel = "button, a, input, select, textarea, option, label, [role='button'], [role='link'], [role='tab']";
+    const relLum = (c) => {
+      const ch = (v) => {
+        const x = v / 255;
+        return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
     };
+    // The mode an element names itself: a theme attribute, a `.dark`/`.light` class, or a color-scheme that differs from
+    // its parent's. Returns "" when it names none.
+    const namedModeOf = (node) => {
+      const named = node.getAttribute("data-theme") || node.getAttribute("data-uxs-theme") || node.getAttribute("data-mode") || "";
+      if (named === "dark" || named === "light") return named;
+      if (node.classList.contains("dark")) return "dark";
+      if (node.classList.contains("light")) return "light";
+      const scheme = String(getComputedStyle(node).colorScheme || "").trim().toLowerCase();
+      const parentScheme = node.parentElement ? String(getComputedStyle(node.parentElement).colorScheme || "").trim().toLowerCase() : "";
+      return (scheme === "dark" || scheme === "light") && scheme !== parentScheme ? scheme : "";
+    };
+    const scopeModeOf = (el) => {
+      let cur = el;
+      const seen = [];
+      let mode = themeMode;
+      let inferred = false;
+      while (cur && cur.nodeType === 1 && cur !== rootEl && cur !== bodyEl) {
+        if (scopeModeCache.has(cur)) {
+          mode = scopeModeCache.get(cur);
+          inferred = scopeInferredCache.get(cur) === true;
+          break;
+        }
+        seen.push(cur);
+        const named = namedModeOf(cur);
+        if (named) {
+          mode = named;
+          break;
+        }
+        // An unnamed local scope: the nearest opaque surface (not a control or a small chip) decides. A dark surface with
+        // light text on a light page is a dark scope, and the reverse on a dark page; a surface in the page theme ends the walk.
+        if (!cur.matches(surfaceSkipSel)) {
+          const ccs = getComputedStyle(cur);
+          const sbg = parseColor(ccs.backgroundColor);
+          if (sbg.a >= 0.9) {
+            const rect = cur.getBoundingClientRect();
+            if (rect.width >= 120 && rect.height >= 40) {
+              const bgL = relLum(sbg);
+              const fgL = relLum(parseColor(ccs.color));
+              if (themeMode === "light" && bgL < 0.18 && fgL > bgL + 0.3) mode = "dark";
+              else if (themeMode === "dark" && bgL > 0.5 && fgL < bgL - 0.3) mode = "light";
+              inferred = mode !== themeMode;
+              // A surface inside a named or color-scheme scope of the same mode is held strictly to that mode. Under a named
+              // scope of the opposite mode it is an inverse band of that scope and stays inferred.
+              if (inferred) {
+                for (let up = cur.parentElement; up && up.nodeType === 1 && up !== rootEl && up !== bodyEl; up = up.parentElement) {
+                  const upNamed = namedModeOf(up);
+                  if (upNamed) {
+                    if (upNamed === mode) inferred = false;
+                    break;
+                  }
+                }
+              }
+              break;
+            }
+          }
+        }
+        cur = cur.parentElement;
+      }
+      for (const n of seen) {
+        scopeModeCache.set(n, mode);
+        scopeInferredCache.set(n, inferred);
+      }
+      return mode;
+    };
+    const scopedColorMap = new Map();
+    const pushColorFor = (el, c) => {
+      if (!c || c.a < 0.15) return;
+      const mode = el ? scopeModeOf(el) : themeMode;
+      if (mode === themeMode) paletteSet.add(toHex(c));
+      else {
+        const key = `${mode}:${toHex(c)}`;
+        const inferred = scopeInferredCache.get(el) === true;
+        const prev = scopedColorMap.get(key);
+        // A color seen in both an explicit and an inferred scope is held to the explicit (strict) check.
+        if (!prev) scopedColorMap.set(key, inferred ? { color: toHex(c), mode, inferred: true } : { color: toHex(c), mode });
+        else if (prev.inferred && !inferred) delete prev.inferred;
+      }
+    };
+    const pushColor = (c) => pushColorFor(null, c);
     const bodyBg = bodyEl ? resolveBg(bodyEl) : canvasBase;
     if (bodyBg) pushColor(bodyBg);
     const canvasColor = bodyBg ? toHex(bodyBg) : "#ffffff";
-    const inkSrc = firstP || h1 || bodyEl || rootEl;
-    const inkC = inkSrc ? parseColor(getComputedStyle(inkSrc).color) : null;
-    const inkColor = inkC && inkC.a > 0 ? toHex(inkC) : null;
+    // Body ink: the color carrying the most running text in the page theme (text nodes outside headings, controls and
+    // code), so a muted subtitle that happens to come first, or a dark-scoped card, is not read as the body color.
+    const inkWeights = new Map();
+    const inkSkipSel = "h1, h2, h3, h4, h5, h6, button, a, label, input, select, textarea, option, [role='button'], [role='link'], [role='tab'], code, pre, kbd, samp, script, style, noscript, template, svg";
+    const inkVisibleCache = new Map();
+    if (bodyEl) {
+      const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
+      let seenText = 0;
+      for (let node = walker.nextNode(); node && seenText < 4000; node = walker.nextNode()) {
+        const len = (node.nodeValue || "").replace(/\s+/g, " ").trim().length;
+        if (!len) continue;
+        const host = node.parentElement;
+        if (!host || host.closest(inkSkipSel)) continue;
+        seenText++;
+        if (!inkVisibleCache.has(host)) inkVisibleCache.set(host, isVisible(host) && scopeModeOf(host) === themeMode);
+        if (!inkVisibleCache.get(host)) continue;
+        const pc = parseColor(getComputedStyle(host).color);
+        if (!(pc.a > 0)) continue;
+        const hex = toHex(pc);
+        inkWeights.set(hex, (inkWeights.get(hex) || 0) + len);
+      }
+    }
+    // The page's default text color (inherited from <main>, else <body>) is the ink when it carries a real share of the
+    // running text; otherwise the color carrying the most text is. Captions and muted labels can outweigh body copy on a
+    // sparse page, but they are styled away from the default, not the default itself.
+    let inkColor = null;
+    let inkBest = 0;
+    let inkTotal = 0;
+    for (const [hex, w] of inkWeights) {
+      inkTotal += w;
+      if (w > inkBest) {
+        inkBest = w;
+        inkColor = hex;
+      }
+    }
+    const defaultInkEl = document.querySelector("main") || bodyEl;
+    const defaultInk = defaultInkEl && scopeModeOf(defaultInkEl) === themeMode ? parseColor(getComputedStyle(defaultInkEl).color) : null;
+    if (defaultInk && defaultInk.a > 0 && (inkWeights.get(toHex(defaultInk)) || 0) >= inkTotal * 0.25) inkColor = toHex(defaultInk);
+    if (!inkColor) {
+      const inkSrc = firstP || h1 || bodyEl || rootEl;
+      const inkC = inkSrc ? parseColor(getComputedStyle(inkSrc).color) : null;
+      inkColor = inkC && inkC.a > 0 ? toHex(inkC) : null;
+    }
     const primaryBtn = document.querySelector('[data-primary-cta], button.primary, button.btn-primary, button[type="submit"], a.btn-primary');
     let primaryColor = null;
     if (primaryBtn && isVisible(primaryBtn)) {
       const pbg = parseColor(getComputedStyle(primaryBtn).backgroundColor);
-      if (pbg.a >= 0.5) primaryColor = toHex(pbg);
+      if (pbg.a >= 0.5) {
+        if (scopeModeOf(primaryBtn) === themeMode) primaryColor = toHex(pbg);
+        else pushColorFor(primaryBtn, pbg);
+      }
     }
 
     for (const el of document.querySelectorAll("body, main, h1, h2, h3, p, a, button, input, select, article, section, [class*='card']")) {
@@ -13417,9 +13613,9 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       const fs = parseFloat(cs.fontSize);
       if (Number.isFinite(fs) && fs > 0) fontSizeSet.add(`${Math.round(fs)}px`);
       const fg = parseColor(cs.color);
-      pushColor(fg);
+      pushColorFor(el, fg);
       const bg = parseColor(cs.backgroundColor);
-      if (bg.a >= 0.15) pushColor(bg);
+      if (bg.a >= 0.15) pushColorFor(el, bg);
       const rad = parseFloat(cs.borderTopLeftRadius) || 0;
       const hasChrome = bg.a >= 0.1 || (parseFloat(cs.borderTopWidth) || 0) > 0;
       if (rad > 0 && hasChrome) radiusSet.add(`${Math.round(rad)}px`);
@@ -13456,11 +13652,12 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         inkColor,
         primaryColor,
         colors: Array.from(paletteSet),
+        scopedColors: Array.from(scopedColorMap.values()),
         fontFamilies: Array.from(fontSet),
         borderRadii: Array.from(radiusSet),
       },
       routeSnapshot: {
-        colors: Array.from(paletteSet),
+        colors: Array.from(new Set([...paletteSet, ...Array.from(scopedColorMap.values(), (c) => c.color)])),
         fontFamilies: Array.from(fontSet),
         fontSizes: Array.from(fontSizeSet),
         borderRadii: Array.from(radiusSet),
@@ -13599,6 +13796,12 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     RUNTIME_MODULE_URL: import.meta.url,
+    AXE_MISSING_NOTE,
+    cleanBrowserErrorMessage,
+    isTargetNavigationError,
+    runTargetsIsolated,
+    runtimeCoverageStatus,
+    runtimeErr,
     auditDisabledHoverViaCdp,
     auditReflow400,
     auditTextSpacingTorture,
@@ -13617,6 +13820,7 @@ async function runSelfTest() {
     writeValidatedBinaryFile,
     clusterSignatures,
     collectAncestorDirs,
+    collectCraftAndBrandSnapshot,
     collectHtmlFiles,
     compositeIsolatedChain,
     computeEffectiveHitArea,
@@ -13817,7 +14021,7 @@ async function main() {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (err) {
-    console.error(`Error: ${safeErr(err)}`);
+    console.error(`Error: ${runtimeErr(err)}`);
     process.exit(2);
   }
   if (args.help) {
@@ -14124,7 +14328,7 @@ async function main() {
     const preSearchPaths = isCdpAttachedArg ? (args.trustTargetPeers ? [process.cwd()] : []) : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
-    console.error(`Error: ${safeErr(err)}`);
+    console.error(`Error: ${runtimeErr(err)}`);
     process.exit(2);
   }
 
@@ -14134,7 +14338,7 @@ async function main() {
       targets.push(...sbUrls);
       urlsOrFiles = Boolean(args.cdp) ? ["cdp://attached-target"] : collectHtmlFiles(targets);
     } catch (err) {
-      console.error(`Error: ${safeErr(err)}`);
+      console.error(`Error: ${runtimeErr(err)}`);
       process.exit(2);
     }
   }
@@ -14236,6 +14440,10 @@ async function main() {
     return exitAfterStdoutFlush(inspRes.found ? 0 : 1);
   }
 
+  if (!axePath && urlsOrFiles.length > 0) {
+    console.error(`Warning: ${AXE_MISSING_NOTE}: the axe-core WCAG checks do not run, so a PASS is incomplete. Install axe-core (npm install --save-dev axe-core) or pass --axe <path>.`);
+  }
+  let unanalysedTargets = [];
   const report = {
     schema: "dsaf-runtime/2",
     browser: args.browser,
@@ -14308,6 +14516,8 @@ async function main() {
       let cdpInitialScroll = null;
       let cdpInjectedAxe = false;
       let cdpAxeStateSaved = false;
+      let pendingRouteSnapshot;
+      let pendingAnnotated = null;
       try {
         page.on("pageerror", onPageError);
         page.on("console", onConsole);
@@ -15074,7 +15284,8 @@ async function main() {
         });
         fileRes.craftQuality = craftBrandRes.craftQuality;
         fileRes.slopScore = craftBrandRes.slopScore;
-        routeSnapshots[targetIndex] = craftBrandRes.routeSnapshot;
+        // Committed with report.files[targetIndex] below: a target that fails later is not analysed and leaves nothing behind.
+        pendingRouteSnapshot = craftBrandRes.routeSnapshot;
 
         if (!fileRes.craftQuality.floorPassed) {
           fileRes.passed = false;
@@ -15324,7 +15535,7 @@ async function main() {
             }
             if (savedAnn) {
               fileRes.annotatedScreenshot = savedAnn;
-              annotatedByTarget[targetIndex] = { file: fileRes.file, path: savedAnn, count: annotatedBoxes.length };
+              pendingAnnotated = { file: fileRes.file, path: savedAnn, count: annotatedBoxes.length };
             }
           }
         }
@@ -15422,6 +15633,8 @@ async function main() {
           );
         }
         report.files[targetIndex] = fileRes;
+        if (pendingRouteSnapshot !== undefined) routeSnapshots[targetIndex] = pendingRouteSnapshot;
+        if (pendingAnnotated) annotatedByTarget[targetIndex] = pendingAnnotated;
       } finally {
         page.off("pageerror", onPageError);
         page.off("console", onConsole);
@@ -15627,15 +15840,11 @@ async function main() {
     };
     // CDP attaches to one live tab and Lighthouse is taken from the first page only, so both stay sequential.
     const workers = isCdpAttached || args.lighthouse ? 1 : Math.min(args.concurrency, urlsOrFiles.length);
-    let nextTarget = 0;
-    await Promise.all(
-      Array.from({ length: Math.max(1, workers) }, async () => {
-        while (nextTarget < urlsOrFiles.length) {
-          const i = nextTarget++;
-          await auditTarget(urlsOrFiles[i], i);
-        }
-      })
-    );
+    // A target that cannot be loaded (refused, timed out, closed) is reported as not analysed; the others still run.
+    unanalysedTargets = (
+      await runTargetsIsolated(urlsOrFiles, auditTarget, { concurrency: workers, isolate: !isCdpAttached })
+    ).map((u) => ({ target: formatRuntimeTargetLabel(u.target), reason: u.reason }));
+    report.files = report.files.filter(Boolean);
     report.annotatedScreenshots = annotatedByTarget.filter(Boolean);
 
     if (args.wiringBefore && args.wiringAfter) {
@@ -15756,6 +15965,20 @@ async function main() {
     report.profile = args.profile;
     report.allPassed = !allReportFindings.some((f) => f.tier === "floor");
   }
+  // A target that was not analysed is not a pass, whatever the audited pages showed.
+  if (unanalysedTargets.length > 0) report.allPassed = false;
+  // Coverage, in the words `dsaf hook check` uses: "incomplete" when a target could not be loaded (exit 3),
+  // "partial" when every target ran but a probe engine was missing (axe-core), else "complete".
+  report.unanalysedTargets = unanalysedTargets;
+  report.coverageStatus = runtimeCoverageStatus(report);
+  for (const u of unanalysedTargets) {
+    report.needsReview.push({
+      ruleId: "dsaf/runtime-check-failed",
+      engine: "dsaf",
+      file: u.target,
+      message: `Target was not analysed (${u.reason}); this is not a pass.`,
+    });
+  }
 
   // A6 / R-29: no machine path, and with --no-timestamp / SOURCE_DATE_EPOCH no run-to-run timing jitter, in the JSON document.
   const deterministic = args.noTimestamp || Boolean(process.env.SOURCE_DATE_EPOCH);
@@ -15795,6 +16018,8 @@ async function main() {
   } else {
     for (const line of formatRuntimeTextLines(report)) console.log(line);
   }
+  // A target that could not be loaded means the run is incomplete (3), whatever the audited pages showed.
+  if (unanalysedTargets.length > 0) return exitAfterStdoutFlush(3);
   return exitAfterStdoutFlush(gateFailed ? 1 : 0);
 }
 
@@ -15817,7 +16042,7 @@ export function formatInspectTextLine(inspRes) {
 export function formatRuntimeTextLines(report) {
   const out = [];
   for (const f of report.files) {
-    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? (report.axeLoaded === false ? `PASS (incomplete: ${AXE_MISSING_NOTE})` : "PASS") : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
     for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) out.push(`  ${escCtl(n)}`);
     if (f.shell) out.push(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
     if (f.interactions) out.push(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
@@ -15852,6 +16077,14 @@ export function formatRuntimeTextLines(report) {
   if (report.lighthouse) {
     out.push(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
   }
+  for (const u of report.unanalysedTargets || []) out.push(`TARGET ${escCtl(u.target)}: NOT ANALYSED (${escCtl(u.reason)})`);
+  if (report.coverageStatus === "incomplete" || report.coverageStatus === "partial") {
+    const why = [
+      (report.unanalysedTargets || []).length ? `${report.unanalysedTargets.length} target(s) not analysed` : "",
+      report.axeLoaded === false ? AXE_MISSING_NOTE : "",
+    ].filter(Boolean);
+    out.push(`AUDIT_RUNTIME_INCOMPLETE (${why.join("; ")})`);
+  }
   out.push(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
   // Each value above is escaped on its own; escaping the whole line again is idempotent and keeps any field added
   // later from reaching the terminal raw.
@@ -15860,7 +16093,7 @@ export function formatRuntimeTextLines(report) {
 
 if (isDirectCliEntry(import.meta.url)) {
   main().catch((err) => {
-    console.error("ERROR:", safeErr(err));
+    console.error("ERROR:", runtimeErr(err));
     process.exit(errorExitCode(err));
   });
 }
