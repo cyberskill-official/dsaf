@@ -13471,6 +13471,17 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       };
       return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
     };
+    // The mode an element names itself: a theme attribute, a `.dark`/`.light` class, or a color-scheme that differs from
+    // its parent's. Returns "" when it names none.
+    const namedModeOf = (node) => {
+      const named = node.getAttribute("data-theme") || node.getAttribute("data-uxs-theme") || node.getAttribute("data-mode") || "";
+      if (named === "dark" || named === "light") return named;
+      if (node.classList.contains("dark")) return "dark";
+      if (node.classList.contains("light")) return "light";
+      const scheme = String(getComputedStyle(node).colorScheme || "").trim().toLowerCase();
+      const parentScheme = node.parentElement ? String(getComputedStyle(node.parentElement).colorScheme || "").trim().toLowerCase() : "";
+      return (scheme === "dark" || scheme === "light") && scheme !== parentScheme ? scheme : "";
+    };
     const scopeModeOf = (el) => {
       let cur = el;
       const seen = [];
@@ -13483,23 +13494,9 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
           break;
         }
         seen.push(cur);
-        const named = cur.getAttribute("data-theme") || cur.getAttribute("data-uxs-theme") || cur.getAttribute("data-mode") || "";
-        if (named === "dark" || named === "light") {
+        const named = namedModeOf(cur);
+        if (named) {
           mode = named;
-          break;
-        }
-        if (cur.classList.contains("dark")) {
-          mode = "dark";
-          break;
-        }
-        if (cur.classList.contains("light")) {
-          mode = "light";
-          break;
-        }
-        const scheme = String(getComputedStyle(cur).colorScheme || "").trim().toLowerCase();
-        const parentScheme = cur.parentElement ? String(getComputedStyle(cur.parentElement).colorScheme || "").trim().toLowerCase() : "";
-        if ((scheme === "dark" || scheme === "light") && scheme !== parentScheme) {
-          mode = scheme;
           break;
         }
         // An unnamed local scope: the nearest opaque surface (not a control or a small chip) decides. A dark surface with
@@ -13515,6 +13512,17 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
               if (themeMode === "light" && bgL < 0.18 && fgL > bgL + 0.3) mode = "dark";
               else if (themeMode === "dark" && bgL > 0.5 && fgL < bgL - 0.3) mode = "light";
               inferred = mode !== themeMode;
+              // A surface inside a named or color-scheme scope takes that scope's mode and stays strict.
+              if (inferred) {
+                for (let up = cur.parentElement; up && up.nodeType === 1 && up !== rootEl && up !== bodyEl; up = up.parentElement) {
+                  const upNamed = namedModeOf(up);
+                  if (upNamed) {
+                    mode = upNamed;
+                    inferred = false;
+                    break;
+                  }
+                }
+              }
               break;
             }
           }

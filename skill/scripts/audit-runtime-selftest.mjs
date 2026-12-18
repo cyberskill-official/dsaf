@@ -2946,6 +2946,21 @@ export async function runSelfTest({
           writeFileSync(inverseExplicitHtml, inversePage(' data-theme="dark"'));
           const inverseExplicit = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inverseExplicitHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
           assert.ok(inverseExplicit.brandDrift?.drifts?.some((d) => d.actual === "#ffffff" && /dark theme scope/.test(d.detail)), `light canvas text under an explicit dark scope must drift: ${JSON.stringify(inverseExplicit.brandDrift?.drifts)}`);
+          // A dark surface nested inside a named dark scope takes the named scope's mode and stays strict: light-palette
+          // colors on that inner card must still drift.
+          const nestedCardHtml = join(scratch, "brand-scope-nested-card.html");
+          writeFileSync(
+            nestedCardHtml,
+            inversePage("").replace(
+              /<section><footer><p>[^<]*<\/p><\/footer><\/section>/,
+              '<section data-theme="dark" style="background:#0b1120;color:#e2e8f0;padding:24px"><footer><p>A card inside a named dark scope, drawn in the light palette.</p><button type="button" class="btn">Go</button></footer></section>'
+            )
+          );
+          assert.ok(readFileSync(nestedCardHtml, "utf8").includes('data-theme="dark"'), "nested-card fixture must carry the named scope");
+          const nestedCard = JSON.parse(spawnSync(process.execPath, [rtSelfPath, nestedCardHtml, "--skip-shell-check", "--brand", scopeBrandPath, "--json"], { encoding: "utf8" }).stdout);
+          const nestedDrifts = nestedCard.brandDrift?.drifts || [];
+          assert.ok(nestedDrifts.some((d) => d.actual === "#1d4ed8" && /dark theme scope/.test(d.detail)), `a light primary on a card inside a named dark scope must drift: ${JSON.stringify(nestedDrifts)}`);
+          assert.ok(nestedDrifts.some((d) => d.actual === "#ffffff" && /dark theme scope/.test(d.detail)), `light canvas text on a card inside a named dark scope must drift: ${JSON.stringify(nestedDrifts)}`);
         }
       }
     }
