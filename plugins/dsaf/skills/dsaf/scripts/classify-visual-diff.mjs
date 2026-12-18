@@ -8133,30 +8133,50 @@ function openerInteractionContext(node) {
  * its lines. A side whose braces close below the hunk's start, on a line that ends such an object (`}}`, `}}>` or a Vue
  * `}"`), before any markup opener, began inside one: a changed line above that close setting display, visibility or
  * pointer-events is reported, whatever its value.
+ * Audit r13-13: only a key at the object's top level, or nested only under selector-like keys (`'&:hover'`, `':focus'`,
+ * `'@media ...'`), counts; `grid: { display: false }` in an inline Chart.js `options={{` object is not a style.
  */
 function styleObjectAboveHunk(stream) {
   let depth = 0;
+  // One entry per `{` opened inside the hunk: whether its key is selector-like (`'&:hover': {`, `'@media (x)': {`).
+  const stack = [];
+  let plain = 0; // entries of `stack` that are not selector-like
   const changed = [];
+  const keyRe = /(?:^|[\s{,'"])(pointer-?events|visibility|display)['"]?\s*:/gi;
   for (const l of stream) {
     const t = String(l.text ?? "").trim();
     if (/^<[A-Za-z]/.test(t)) return null;
+    const keyAt = new Map();
+    if (l.kind !== " ") for (const m of t.matchAll(keyRe)) keyAt.set(m.index + m[0].indexOf(m[1]), m[1]);
     let quote = null;
-    for (let i = 0; i < t.length; i++) {
+    for (let i = 0; i <= t.length; i++) {
+      if (plain === 0 && keyAt.has(i)) {
+        changed.push({ line: l.line, side: l.kind === "-" ? "removed" : "added", property: keyAt.get(i), text: t });
+        keyAt.clear();
+      }
+      if (i === t.length) break;
       const ch = t[i];
       if (quote) {
         if (ch === "\\") i++;
         else if (ch === quote) quote = null;
       } else if (ch === "'" || ch === "`" || (ch === '"' && !/^\}"/.test(t.slice(i - 1)))) quote = ch;
-      else if (ch === "{") depth++;
-      else if (ch === "}") depth--;
+      else if (ch === "{") {
+        depth++;
+        // A bounded look-back keeps a line of many braces linear.
+        // A computed key (`[theme.breakpoints.up('md')]: {`) is a breakpoint and counts as selector-like.
+        const key = /(?:^|[\s{,])(?:(['"`])([^'"`]*)\1|([\w$-]+)|(\[.*\]))\s*:\s*$/.exec(t.slice(Math.max(0, i - 200), i));
+        const name = key ? (key[2] ?? key[3] ?? key[4]) : "";
+        const sel = /^\s*(?:&|:|@|\.|#|\[|>|~|\+)/.test(name) || name.includes("&");
+        stack.push(sel);
+        if (!sel) plain++;
+      } else if (ch === "}") {
+        depth--;
+        if (stack.length && !stack.pop()) plain--;
+      }
     }
     if (depth < 0) {
       if (!/^\}(?:\}|\s*["'])(?=[\s/>]|$)/.test(t)) return null;
       return changed[0] || null;
-    }
-    if (l.kind !== " ") {
-      const m = /(?:^|[\s{,'"])(pointer-?events|visibility|display)['"]?\s*:/i.exec(t);
-      if (m) changed.push({ line: l.line, side: l.kind === "-" ? "removed" : "added", property: m[1], text: t });
     }
   }
   return null;
@@ -8280,9 +8300,15 @@ function interactivityTextFlips(olds, news, reported) {
     for (const x of list) {
       const t = textOf(x);
       const r = roleOf(x);
-      if (t === "" || r === null) continue;
-      if (!m.has(t)) m.set(t, { on: null, off: null });
+      if (t === "") continue;
+      if (!m.has(t)) m.set(t, { on: null, off: null, unknown: false });
       const e = m.get(t);
+      // Audit r13-13: a component (`<Button>`, `<Link>`) carrying the text may keep its interactivity, so the text
+      // cannot be said to flip (`<button>` -> `<Button>` beside a restyled same-text heading).
+      if (r === null) {
+        e.unknown = true;
+        continue;
+      }
       if (r) e.on ||= x;
       else e.off ||= x;
     }
@@ -8290,13 +8316,19 @@ function interactivityTextFlips(olds, news, reported) {
   };
   const om = index(olds);
   const nm = index(news);
+  // Audit r13-13: when the interactive side also holds a same-text non-interactive element, the text flipped only if
+  // the side's count of interactive changed elements differs (a button relabelled to a restyled paragraph's text has not).
+  const live = (list) => list.reduce((c, x) => c + (roleOf(x) === true ? 1 : 0), 0);
+  const sameCount = live(olds) === live(news);
   const out = [];
   for (const [t, o] of om) {
     const n = nm.get(t);
-    if (!n) continue;
+    if (!n || o.unknown || n.unknown) continue;
     let mv = null;
-    if (o.on && !n.on && n.off) mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
-    else if (n.on && !o.on && o.off) mv = { oldLine: o.off.line, newLine: n.on.line, gains: true, fromTag: o.off.name, toTag: n.on.name };
+    if (o.on && !n.on && n.off && !(o.off && sameCount))
+      mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
+    else if (n.on && !o.on && o.off && !(n.off && sameCount))
+      mv = { oldLine: o.off.line, newLine: n.on.line, gains: true, fromTag: o.off.name, toTag: n.on.name };
     if (!mv || (reported.has(`o${mv.oldLine}`) && reported.has(`n${mv.newLine}`))) continue;
     reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);
     out.push({ ...mv, role: true, flip: true, text: t.length > 60 ? `${t.slice(0, 57)}...` : t });

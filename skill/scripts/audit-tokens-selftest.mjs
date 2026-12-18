@@ -1234,11 +1234,21 @@ export function runSelfTest({
       ["padding-quoted", `<span style:margin="var(--c)">x</span>`, 0],
       ["padding-after-closed-color", `<span style:color={x} style:padding={y ?? "var(--c)"}>x</span>`, 0],
       ["padding-nested-brace", `<span style:padding={fn({ a: 1 }) ?? "var(--c)"}>x</span>`, 0],
+      // Round 13: multi-line expressions and `>` inside the expression stay open.
+      ["multiline", `<span\n  style:color={ok\n    ? "var(--a)"\n    : "var(--b)"}\n>x</span>`, 2],
+      ["gt-in-expr", `<span style:color={n > 5 ? "var(--a)" : "var(--b)"}>x</span>`, 2],
+      ["arrow-before", `<span title={() => 1} style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["custom-prop", `<span style:--accent={x ?? "var(--c)"}>x</span>`, 0],
+      // A TS annotation is not a directive: the colour declaration inside the object still counts.
+      ["ts-annotation-svelte", `<script lang="ts">\nconst style:Theme = { color: "var(--c)" };\n</script>\n<div>x</div>`, 1],
+      ["ts-annotation-tsx", `const style:Theme = { color: "var(--c)" };\nexport const A = () => <div style={style} />;`, 1, "a.tsx"],
+      // A directive-like phrase in text is not a directive.
+      ["prose", `<p>Use style:color={ to set it</p>\n<div style="padding: var(--s)">x</div>`, 0],
     ];
-    for (const [name, src, want] of r13SvCases) {
+    for (const [name, src, want, file = "a.svelte"] of r13SvCases) {
       const svDir = join(scratch, `r13-sv-${name}`);
       mkdirSync(join(svDir, "src"), { recursive: true });
-      writeFileSync(join(svDir, "src", "a.svelte"), `${src}\n`);
+      writeFileSync(join(svDir, "src", file), `${src}\n`);
       const svRes = scanTarget(svDir);
       assert.equal(svRes.drift.colorTokenRefs, want, `svelte ${name}: ${want} colour var() ref(s): ${JSON.stringify(svRes.drift)}`);
     }

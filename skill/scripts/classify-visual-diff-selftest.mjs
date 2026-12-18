@@ -3443,7 +3443,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11, r13-12, r13-13). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3620,6 +3620,11 @@ export function runSelfTest({
         ["r13-12 control: <a> renamed <Link> while a same-text span is deleted", "src/B.tsx", "@@ -1,4 +1,3 @@\n export const A = () => <div>\n-  <a href=\"/d\">Docs</a>\n+  <Link href=\"/d\">Docs</Link>\n-  <span>Docs</span>\n </div>;\n", "appearance-only"],
         ["r13-12 control: hunk starts inside an sx object: color changed", "src/B.tsx", "@@ -20,4 +20,4 @@\n     p: 2,\n-    color: 'red',\n+    color: 'blue',\n   }}>\n     <Button onClick={go}>Go</Button>\n", "logic-only"],
         ["r13-12 control: hunk starts inside a Vue :style object: fontSize changed", "src/C.vue", "@@ -20,5 +20,5 @@\n       color: c,\n-      fontSize: '12px',\n+      fontSize: '13px',\n     }\"\n   >\n     <button @click=\"go\">Go</button>\n", "logic-only"],
+        ["r13-13 control: <button> -> <Button> while a same-text h1 is restyled","src/B.tsx","@@ -1,5 +1,5 @@\n export const A = () => <form>\n-  <h1 className=\"text-2xl\">Sign up</h1>\n+  <h1 className=\"text-3xl\">Sign up</h1>\n   <input name=\"e\" />\n-  <button type=\"submit\">Sign up</button>\n+  <Button type=\"submit\">Sign up</Button>\n </form>;\n","appearance-only"],
+        ["r13-13 control: <a> -> <Link> while a same-text span is restyled","src/B.tsx","@@ -1,4 +1,4 @@\n export const A = () => <nav>\n-  <span className=\"crumb\">Settings</span>\n+  <span className=\"crumb font-medium\">Settings</span>\n-  <a href=\"/settings\">Settings</a>\n+  <Link href=\"/settings\">Settings</Link>\n </nav>;\n","appearance-only"],
+        ["r13-13 control: button relabelled to the text of a restyled paragraph","src/B.tsx","@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button onClick={s}>Submit</button>\n+  <button onClick={s}>OK</button>\n-  <p>OK</p>\n+  <p className=\"m\">OK</p>\n </div>;\n","appearance-only"],
+        ["r13-13 control: hunk starts inside an inline Chart.js options object: grid display toggled","src/B.tsx","@@ -20,7 +20,7 @@\n       scales: {\n         x: {\n-          grid: { display: true },\n+          grid: { display: false },\n         },\n       },\n     }}\n   />\n","logic-only"],
+        ["r13-13 hunk starts inside an sx object: pointerEvents changed under '&:hover'","src/B.tsx","@@ -20,6 +20,6 @@\n     p: 2,\n     '&:hover': {\n-      pointerEvents: 'auto',\n+      pointerEvents: 'none',\n     },\n   }}>\n     <Button onClick={go}>Go</Button>\n","interaction-affecting"],
       ];
       for (const [label, file, body, expected] of OWNER_MATRIX) {
         const res = classifyVisualDiff(mk(file, body));

@@ -9317,11 +9317,29 @@ function declarationBefore(head) {
  * Svelte `style:prop={expr}` (also `style:prop|important={...}` and `style:prop="{...}"`): the property when `head` ends
  * inside the still-open expression, for example in a string branch of `{x ?? "var(--c)"}`, else null. Quoted strings are
  * skipped while braces are counted, so `{fn({ a: 1 }) ?? "var(--c)"}` stays open and `{x} style:padding=...` does not.
+ * The property must be a lowercase CSS name (`color`, `--accent`), so a TS annotation `const style:Theme = {` is not one,
+ * and the directive must sit inside an open start tag: a `>` outside quotes and braces between the last `<tag` and the
+ * directive (`<p>Use style:color={ ...`, a `<script>` body) means it is text, not an attribute. The expression itself may
+ * span lines and hold `>` (`n > 5 ? ...`, `() => ...`), so neither stops the scan; the 240-char head is the cap.
  */
 function svelteStyleDirectiveExprProp(head) {
   let last = null;
-  for (const m of head.matchAll(/(?<![\w-])style:([\w-]+)(?:\|important)?\s*=\s*["']?\{/g)) last = m;
+  for (const m of head.matchAll(/(?<![\w-])style:(-{0,2}[a-z][a-z0-9-]*)(?:\|important)?\s*=\s*["']?\{/g)) last = m;
   if (!last) return null;
+  let tagStart = -1;
+  for (const t of head.slice(0, last.index).matchAll(/<[A-Za-z]/g)) tagStart = t.index;
+  let quoteT = null;
+  let depthT = 0;
+  for (let i = tagStart + 1; i < last.index; i++) {
+    const c = head[i];
+    if (quoteT) {
+      if (c === "\\") i++;
+      else if (c === quoteT) quoteT = null;
+    } else if (c === '"' || c === "'" || (c === "`" && depthT > 0)) quoteT = c;
+    else if (c === "{") depthT++;
+    else if (c === "}") depthT = Math.max(0, depthT - 1);
+    else if (c === ">" && depthT === 0) return null;
+  }
   let depth = 1;
   let quote = null;
   for (let i = last.index + last[0].length; i < head.length; i++) {
