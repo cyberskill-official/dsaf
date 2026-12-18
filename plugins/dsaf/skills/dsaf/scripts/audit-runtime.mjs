@@ -29,7 +29,7 @@ import {
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
 import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
-import { escCtl, safeErr } from "./term-safe.mjs";
+import { escCtl } from "./term-safe.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -1983,6 +1983,67 @@ export function navBlockReason(base, next, sameOriginOnly = false) {
 }
 
 export const NAV_POLICY_NOTE = "dsaf navigation policy: ";
+
+// Playwright appends a multi-line "Call log:" with ANSI colour codes to its errors; only the first part is the message.
+const ANSI_SEQ_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+export function cleanBrowserErrorMessage(message) {
+  return String(message ?? "")
+    .replace(ANSI_SEQ_RE, "")
+    .replace(/\s*\n\s*Call log:[\s\S]*$/i, "")
+    .trim();
+}
+
+export const AXE_MISSING_NOTE = "axe-core not installed";
+
+/** "incomplete" (a target was not loaded), "partial" (axe-core missing, so its checks did not run) or "complete". */
+export function runtimeCoverageStatus(report = {}) {
+  if (Array.isArray(report.unanalysedTargets) && report.unanalysedTargets.length > 0) return "incomplete";
+  if (report.axeLoaded === false && Array.isArray(report.files) && report.files.length > 0) return "partial";
+  return "complete";
+}
+
+/** An error message safe to print on one line, without Playwright's call log or ANSI codes. */
+export function runtimeErr(err) {
+  return escCtl(cleanBrowserErrorMessage(err?.message ?? err));
+}
+
+/**
+ * True when `err` means one target could not be loaded (navigation refused, timed out or interrupted, page closed),
+ * as opposed to bad input or a bug: such a target is reported as not analysed and the other targets still run.
+ */
+export function isTargetNavigationError(err) {
+  if (!err || err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError) return false;
+  if (err.name === "TimeoutError") return true;
+  const m = String(err.message || "");
+  return /^(?:page|frame)\.(?:goto|reload|waitForNavigation|waitForURL|waitForLoadState)\b|net::ERR_|NS_ERROR_|Navigation (?:failed|timeout|interrupted)|Target (?:page, context or browser has been closed|closed)|frame was detached/i.test(
+    m
+  );
+}
+
+/**
+ * Runs `auditOne(target, index)` over `targets` with at most `concurrency` at a time. A target that fails with a
+ * navigation error (isTargetNavigationError) is returned as { index, target, reason } and the others still run;
+ * any other error is rethrown. With `isolate: false` (one attached --cdp tab) every error is rethrown.
+ */
+export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, isolate = true } = {}) {
+  const unanalysed = [];
+  let next = 0;
+  const workers = Math.max(1, Math.min(concurrency, targets.length));
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (next < targets.length) {
+        const i = next++;
+        try {
+          await auditOne(targets[i], i);
+        } catch (err) {
+          if (!isolate || !isTargetNavigationError(err)) throw err;
+          unanalysed.push({ index: i, target: targets[i], reason: cleanBrowserErrorMessage(err.message) || "navigation failed" });
+        }
+      }
+    })
+  );
+  return unanalysed.sort((a, b) => a.index - b.index);
+}
 
 // Enforces navBlockReason on `page`: disallowed top-level navigations are cancelled, and (outside --cdp) popups the
 // audit did not open are closed. Each event is pushed once to `notes`. arm() is called after the initial navigation:
@@ -11067,7 +11128,7 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
   const states = (fileRes.checks || []).length;
 
   add("geometry", "dsaf/runtime-overflow", null, null, states ? [] : [{ reason: "no viewport state was audited" }]);
-  add("axe", "axe/*", null, null, ctx.axeAvailable === false ? [{ reason: "axe-core not installed" }] : []);
+  add("axe", "axe/*", null, null, ctx.axeAvailable === false ? [{ reason: AXE_MISSING_NOTE }] : []);
 
   const dh = fileRes.disabledAudit?.hoverViaCdp;
   if (dh) add("disabledHover", "dsaf/runtime-disabled-hover", dh.testedCount || 0, dh.testedCount || 0, [
@@ -11151,7 +11212,8 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
 /** B6: "recognised but not tested" must never read as a pass: one needsReview entry per such probe. Verdict unchanged. */
 export function probeCoverageNeedsReview(probeCoverage = [], file = "runtime") {
   return probeCoverage
-    .filter((c) => c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible")))
+    // A probe whose engine did not run at all (tested null with a skip reason, e.g. axe-core not installed) is not a pass either.
+    .filter((c) => (c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible"))) || (c.tested === null && c.skipped.length > 0))
     .map((c) => ({
       ruleId: c.ruleId,
       engine: "dsaf",
@@ -13599,6 +13661,12 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     RUNTIME_MODULE_URL: import.meta.url,
+    AXE_MISSING_NOTE,
+    cleanBrowserErrorMessage,
+    isTargetNavigationError,
+    runTargetsIsolated,
+    runtimeCoverageStatus,
+    runtimeErr,
     auditDisabledHoverViaCdp,
     auditReflow400,
     auditTextSpacingTorture,
@@ -13817,7 +13885,7 @@ async function main() {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (err) {
-    console.error(`Error: ${safeErr(err)}`);
+    console.error(`Error: ${runtimeErr(err)}`);
     process.exit(2);
   }
   if (args.help) {
@@ -14124,7 +14192,7 @@ async function main() {
     const preSearchPaths = isCdpAttachedArg ? (args.trustTargetPeers ? [process.cwd()] : []) : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
-    console.error(`Error: ${safeErr(err)}`);
+    console.error(`Error: ${runtimeErr(err)}`);
     process.exit(2);
   }
 
@@ -14134,7 +14202,7 @@ async function main() {
       targets.push(...sbUrls);
       urlsOrFiles = Boolean(args.cdp) ? ["cdp://attached-target"] : collectHtmlFiles(targets);
     } catch (err) {
-      console.error(`Error: ${safeErr(err)}`);
+      console.error(`Error: ${runtimeErr(err)}`);
       process.exit(2);
     }
   }
@@ -14236,6 +14304,10 @@ async function main() {
     return exitAfterStdoutFlush(inspRes.found ? 0 : 1);
   }
 
+  if (!axePath && urlsOrFiles.length > 0) {
+    console.error(`Warning: ${AXE_MISSING_NOTE}: the axe-core WCAG checks do not run, so a PASS is incomplete. Install axe-core (npm install --save-dev axe-core) or pass --axe <path>.`);
+  }
+  let unanalysedTargets = [];
   const report = {
     schema: "dsaf-runtime/2",
     browser: args.browser,
@@ -15627,15 +15699,11 @@ async function main() {
     };
     // CDP attaches to one live tab and Lighthouse is taken from the first page only, so both stay sequential.
     const workers = isCdpAttached || args.lighthouse ? 1 : Math.min(args.concurrency, urlsOrFiles.length);
-    let nextTarget = 0;
-    await Promise.all(
-      Array.from({ length: Math.max(1, workers) }, async () => {
-        while (nextTarget < urlsOrFiles.length) {
-          const i = nextTarget++;
-          await auditTarget(urlsOrFiles[i], i);
-        }
-      })
-    );
+    // A target that cannot be loaded (refused, timed out, closed) is reported as not analysed; the others still run.
+    unanalysedTargets = (
+      await runTargetsIsolated(urlsOrFiles, auditTarget, { concurrency: workers, isolate: !isCdpAttached })
+    ).map((u) => ({ target: formatRuntimeTargetLabel(u.target), reason: u.reason }));
+    report.files = report.files.filter(Boolean);
     report.annotatedScreenshots = annotatedByTarget.filter(Boolean);
 
     if (args.wiringBefore && args.wiringAfter) {
@@ -15756,6 +15824,18 @@ async function main() {
     report.profile = args.profile;
     report.allPassed = !allReportFindings.some((f) => f.tier === "floor");
   }
+  // Coverage, in the words `dsaf hook check` uses: "incomplete" when a target could not be loaded (exit 3),
+  // "partial" when every target ran but a probe engine was missing (axe-core), else "complete".
+  report.unanalysedTargets = unanalysedTargets;
+  report.coverageStatus = runtimeCoverageStatus(report);
+  for (const u of unanalysedTargets) {
+    report.needsReview.push({
+      ruleId: "dsaf/runtime-check-failed",
+      engine: "dsaf",
+      file: u.target,
+      message: `Target was not analysed (${u.reason}); this is not a pass.`,
+    });
+  }
 
   // A6 / R-29: no machine path, and with --no-timestamp / SOURCE_DATE_EPOCH no run-to-run timing jitter, in the JSON document.
   const deterministic = args.noTimestamp || Boolean(process.env.SOURCE_DATE_EPOCH);
@@ -15795,6 +15875,8 @@ async function main() {
   } else {
     for (const line of formatRuntimeTextLines(report)) console.log(line);
   }
+  // A target that could not be loaded means the run is incomplete (3), whatever the audited pages showed.
+  if (unanalysedTargets.length > 0) return exitAfterStdoutFlush(3);
   return exitAfterStdoutFlush(gateFailed ? 1 : 0);
 }
 
@@ -15817,7 +15899,7 @@ export function formatInspectTextLine(inspRes) {
 export function formatRuntimeTextLines(report) {
   const out = [];
   for (const f of report.files) {
-    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? (report.axeLoaded === false ? `PASS (incomplete: ${AXE_MISSING_NOTE})` : "PASS") : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
     for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) out.push(`  ${escCtl(n)}`);
     if (f.shell) out.push(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
     if (f.interactions) out.push(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
@@ -15852,6 +15934,14 @@ export function formatRuntimeTextLines(report) {
   if (report.lighthouse) {
     out.push(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
   }
+  for (const u of report.unanalysedTargets || []) out.push(`TARGET ${escCtl(u.target)}: NOT ANALYSED (${escCtl(u.reason)})`);
+  if (report.coverageStatus === "incomplete" || report.coverageStatus === "partial") {
+    const why = [
+      (report.unanalysedTargets || []).length ? `${report.unanalysedTargets.length} target(s) not analysed` : "",
+      report.axeLoaded === false ? AXE_MISSING_NOTE : "",
+    ].filter(Boolean);
+    out.push(`AUDIT_RUNTIME_INCOMPLETE (${why.join("; ")})`);
+  }
   out.push(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
   // Each value above is escaped on its own; escaping the whole line again is idempotent and keeps any field added
   // later from reaching the terminal raw.
@@ -15860,7 +15950,7 @@ export function formatRuntimeTextLines(report) {
 
 if (isDirectCliEntry(import.meta.url)) {
   main().catch((err) => {
-    console.error("ERROR:", safeErr(err));
+    console.error("ERROR:", runtimeErr(err));
     process.exit(errorExitCode(err));
   });
 }

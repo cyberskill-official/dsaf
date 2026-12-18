@@ -1655,14 +1655,18 @@ export async function runSelfTest({
       writeFileSync(annWf, annOrig);
       const newerFetch = async () => ({ ok: true, status: 200, json: async () => ({ version: `${nowYear}.1.1` }) });
       const annCache = join(scratch, "r13-annual-cache.json");
-      const annCheck = await runUpdate(annRepo, { check: true, home: fakeHome, cachePath: annCache, fetchImpl: newerFetch });
+      // The tag check is injected: a rewrite needs the newer floating tag confirmed on the DSAF repository.
+      const tagsAsked = [];
+      const tagExists = async (tag) => (tagsAsked.push(tag), true);
+      const annCheck = await runUpdate(annRepo, { check: true, home: fakeHome, cachePath: annCache, fetchImpl: newerFetch, annualTagExists: tagExists });
       const annItem = annCheck.workflows.find((w) => w.file === ".github/workflows/dsaf.yml");
       const expectLine = Math.max(nowYear, Number(UPDATE_VERSION.split(".")[0]));
       assert.equal(annItem.status, "outdated", "r13: @v2020 must be outdated against a newer annual line");
       assert.deepEqual(annItem.floatingOlder, ["v2020"]);
       assert.match(renderUpdateText(annCheck), new RegExp(`floating @v2020 is behind the newer annual release line @v${expectLine}`));
       assert.equal(readFileSync(annWf, "utf8"), annOrig, "r13: --check must not rewrite");
-      const annApplied = await runUpdate(annRepo, { home: fakeHome, cachePath: annCache, fetchImpl: newerFetch });
+      assert.ok(tagsAsked.length > 0 && tagsAsked.every((t) => t === `v${expectLine}`), `r13-3: the tag check is asked for v${expectLine}: ${tagsAsked}`);
+      const annApplied = await runUpdate(annRepo, { home: fakeHome, cachePath: annCache, fetchImpl: newerFetch, annualTagExists: tagExists });
       assert.equal(
         readFileSync(annWf, "utf8"),
         `steps:\n  - uses: cyberskill-official/dsaf@v${expectLine} # floating\n  - uses: actions/checkout@v4\n`,
@@ -1683,6 +1687,47 @@ export async function runSelfTest({
       writeFileSync(offWf, `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n  - uses: cyberskill-official/dsaf@v1\n`);
       await runUpdate(offRepo, { home: fakeHome, cachePath: join(scratch, "r13-far-cache.json"), fetchImpl: farFetch });
       assert.equal(readFileSync(offWf, "utf8"), `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n  - uses: cyberskill-official/dsaf@v1\n`);
+
+      // Audit r13-3: fail safe. A missing, unconfirmed or erroring tag check, offline mode, or a prerelease npm `latest`
+      // never rewrites a floating tag and never marks it outdated.
+      const safeRepo = join(scratch, "r13-annual-safe");
+      mkdirSync(join(safeRepo, ".github/workflows"), { recursive: true });
+      const safeWf = join(safeRepo, ".github/workflows/dsaf.yml");
+      const safeOrig = "steps:\n  - uses: cyberskill-official/dsaf@v2020\n";
+      const preYear = Number(UPDATE_VERSION.split(".")[0]) + 1;
+      const preFetch = async () => ({ ok: true, status: 200, json: async () => ({ version: `${preYear}.1.0-rc.1` }) });
+      const cases = [
+        ["tag missing", { fetchImpl: newerFetch, annualTagExists: async () => false }],
+        ["tag check throws", { fetchImpl: newerFetch, annualTagExists: async () => { throw new Error("network down"); } }],
+        ["tag check not boolean true", { fetchImpl: newerFetch, annualTagExists: async () => "yes" }],
+        ["offline", { offline: true, annualTagExists: async () => true }],
+      ];
+      for (const [i, [label, extra]] of cases.entries()) {
+        writeFileSync(safeWf, safeOrig);
+        const res = await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, `r13-3-safe-${i}.json`), ...extra });
+        assert.equal(readFileSync(safeWf, "utf8"), safeOrig, `r13-3 (${label}): no rewrite without a confirmed tag`);
+        assert.equal(res.workflows[0].status, "up_to_date", `r13-3 (${label}): not reported outdated`);
+      }
+      // Prerelease npm `latest` one year ahead: the CLI's own line is the newest, so @v2020 moves only to it.
+      writeFileSync(safeWf, `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n`);
+      const preAsked = [];
+      await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, "r13-3-pre.json"), fetchImpl: preFetch, annualTagExists: async (t) => (preAsked.push(t), true) });
+      assert.equal(readFileSync(safeWf, "utf8"), `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n`, "r13-3: a prerelease latest never moves the floating tag");
+      assert.deepEqual(preAsked, [], "r13-3: no tag check when nothing is behind the stable line");
+      // An up-to-date floating workflow is not written, so a hardlinked one must not abort the apply.
+      const linkRepo = join(scratch, "r13-3-hardlink");
+      mkdirSync(join(linkRepo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(linkRepo, "ci"), { recursive: true });
+      writeFileSync(join(linkRepo, "ci/dsaf.yml"), `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n`);
+      let linked = false;
+      try {
+        linkSync(join(linkRepo, "ci/dsaf.yml"), join(linkRepo, ".github/workflows/dsaf.yml"));
+        linked = true;
+      } catch {}
+      if (linked) {
+        const linkRes = await runUpdate(linkRepo, { home: fakeHome, cachePath: join(scratch, "r13-3-link.json"), offline: true });
+        assert.equal(linkRes.workflows[0].status, "up_to_date", "r13-3: hardlinked up-to-date floating workflow is left alone");
+      }
     }
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");

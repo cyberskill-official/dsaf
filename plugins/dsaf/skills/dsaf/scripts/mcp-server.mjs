@@ -337,6 +337,18 @@ function isDisallowedInspectHost(rawHost) {
   return false;
 }
 
+/**
+ * The message of a failed `dsaf inspect` child, for the MCP client: no list of the user's open CDP pages, no Playwright
+ * "Call log:" block and no ANSI colour codes, whether they arrive raw or already escaped (`\x1b[2m`, `\x0aCall log:`).
+ */
+export function sanitizeInspectErr(m) {
+  return String(m || "")
+    .replace(/\s*Open pages:[\s\S]*$/i, "")
+    .replace(/(?:\s*\n|\\x0a)\s*Call log:[\s\S]*$/i, "")
+    .replace(/(?:\u001b|\\x1b)\[[0-?]*[ -/]*[@-~]/g, "")
+    .trim();
+}
+
 function validateInspectCdp(rawCdp) {
   const s = String(rawCdp || "").trim();
   if (!s) throw new Error("Parameter 'cdp' must not be empty.");
@@ -1158,7 +1170,6 @@ async function executeTool(name, args = {}) {
       if (res.error) {
         throw new Error(`dsaf_inspect failed: ${res.error.message || res.error.code || "spawn error"}`);
       }
-      const sanitizeInspectErr = (m) => String(m || "").replace(/\s*Open pages:[\s\S]*$/i, "").trim();
       let parsed = null;
       if (res.stdout && res.stdout.trim().startsWith("{")) {
         try {
@@ -1173,7 +1184,7 @@ async function executeTool(name, args = {}) {
         throw new Error(`dsaf_inspect failed: ${sanitizeInspectErr(msg)}`);
       }
       if (parsed) return parsed;
-      throw new Error(`dsaf_inspect failed: ${res.stderr || res.stdout || "unknown runtime error"}`);
+      throw new Error(`dsaf_inspect failed: ${sanitizeInspectErr(res.stderr || res.stdout) || "unknown runtime error"}`);
     }
     default:
       throw new Error(`Unknown tool: ${name}`);
@@ -3523,6 +3534,7 @@ if (isEntrypoint) {
             installMcpConfig,
             isDisallowedInspectHost,
             isStableInstallPath,
+            sanitizeInspectErr,
             MAX_FRAME_BYTES,
             MCP_SERVER_VERSION,
             resolveMcpTargets,

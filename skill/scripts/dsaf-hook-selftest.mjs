@@ -204,6 +204,60 @@ export function runSelfTest({
     const cleanRes = checkFile(cleanCss, { tier: "all", displayPath: "clean.css" });
     assert.equal(cleanRes.active.length, 0, "Clean CSS + valid focus patterns must pass --tier all cleanly");
 
+    // 3-r13. Rings drawn on a sibling's pseudo-element, on always-rendered form-control parts, and dialog containers.
+    const r13FocusOk = join(scratch, "r13-focus-ok.css");
+    writeFileSync(
+      r13FocusOk,
+      [
+        ".cb:focus-visible { outline: none; }",
+        '.cb:focus-visible + label::before { content: ""; box-shadow: 0 0 0 2px var(--ring); }',
+        'label.t::before { content: ""; }',
+        ".ti:focus-visible { outline: none; }",
+        ".ti:focus-visible ~ label.t::before { outline: 2px solid var(--ring); }",
+        ".r:focus-visible { outline: none; }",
+        ".r:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--ring); }",
+        ".r:focus-visible::-moz-range-thumb { outline: 2px solid var(--ring); }",
+        ".f:focus-visible { outline: none; }",
+        ".f:focus-visible::file-selector-button { box-shadow: 0 0 0 2px var(--ring); }",
+        "dialog:focus { outline: none; }",
+        '[role="dialog"]:focus { outline: none; }',
+        "div[role=alertdialog]:focus-visible { outline: none; }",
+      ].join("\n")
+    );
+    const r13FocusOkRes = checkFile(r13FocusOk, { tier: "all", displayPath: "r13-focus-ok.css" });
+    assert.deepEqual(r13FocusOkRes.active.map((f) => `${f.line}:${f.ruleId}`), [], "Sibling ::before rings, range/file parts and dialog containers are valid replacements");
+    const r13FocusBad = join(scratch, "r13-focus-bad.css");
+    writeFileSync(
+      r13FocusBad,
+      [
+        ".cb:focus-visible { outline: none; }",
+        ".cb:focus-visible + label::before { box-shadow: 0 0 0 2px var(--ring); }",
+        ".h:focus-visible { outline: none; }",
+        '.h:hover + label::before { content: ""; box-shadow: 0 0 0 2px var(--ring); }',
+        ".r:focus-visible { outline: none; }",
+        ".r::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--ring); }",
+        ".s:focus-visible { outline: none; }",
+        ".s:focus-visible::-webkit-slider-thumb { display: none; outline: 2px solid var(--ring); }",
+        "dialog button:focus { outline: none; }",
+      ].join("\n")
+    );
+    const r13FocusBadRes = checkFile(r13FocusBad, { tier: "floor", displayPath: "r13-focus-bad.css" });
+    assert.deepEqual(
+      r13FocusBadRes.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").map((f) => f.line),
+      [1, 3, 5, 7, 9],
+      "A sibling ::before without content, a hover-only sibling ring, a thumb ring at rest, a hidden thumb and a control inside a dialog stay naked"
+    );
+
+    // 3-r13b. The token-scan Reflex rules are documented as not run by the hook; keep help text and behaviour in step.
+    const r13TokOnly = join(scratch, "r13-token-only.css");
+    writeFileSync(r13TokOnly, ".a { padding: 13px; color: red; }\n");
+    const r13TokOnlyIds = checkFile(r13TokOnly, { tier: "all", displayPath: "r13-token-only.css" }).active.map((f) => f.ruleId);
+    assert.ok(!r13TokOnlyIds.includes("dsaf/off-grid-spacing") && !r13TokOnlyIds.includes("dsaf/named-color"), `hook leaves token-scan rules to dsaf check: ${r13TokOnlyIds}`);
+    const r13Help = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "--help"], { encoding: "utf8" });
+    for (const id of ["dsaf/named-color", "dsaf/off-grid-spacing", "dsaf/off-scale-spacing", "dsaf/tailwind-theme-contract"]) {
+      assert.ok(r13Help.stdout.includes(id), `hook --help must list ${id} as not run by the hook`);
+    }
+
     // 3a. Multi-branch comma selectors must satisfy EVERY branch individually
     const mixedCss = join(scratch, "mixed-focus.css");
     writeFileSync(
@@ -572,6 +626,25 @@ export function runSelfTest({
       const vCfg = checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: { ...errLevel, trustVendoredMarkers: true } });
       assert.equal(vCfg.counts.floor, 0, "a config level 'error' does not raise findings in vendored files again");
       assert.equal(checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: errLevel }).counts.floor, 1, "the glob moves B.tsx; the marker alone leaves A.tsx at Floor");
+      // An inherited vendored glob is relative to the directory of the config that declares it: a parent at the root with
+      // "packages/web/gen/**" covers gen/ of a config in packages/web that extends it; a leading "/" anchors the same way.
+      for (const glob of ["packages/web/gen/**", "/packages/web/gen/**"]) {
+        const vInh = join(scratch, `vendored-inherited-${glob.startsWith("/") ? "anchored" : "plain"}`);
+        mkdirSync(join(vInh, ".git"), { recursive: true });
+        mkdirSync(join(vInh, "packages", "web", "gen"), { recursive: true });
+        writeFileSync(join(vInh, "dsaf.config.json"), JSON.stringify({ vendored: [glob] }));
+        writeFileSync(join(vInh, "packages", "web", "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+        writeFileSync(join(vInh, "packages", "web", "gen", "a.tsx"), 'export const A = () => <div style={{ color: "#ff0000" }}>a</div>;\n');
+        writeFileSync(join(vInh, "packages", "web", "b.tsx"), 'export const B = () => <div style={{ color: "#ff0000" }}>b</div>;\n');
+        const web = join(vInh, "packages", "web");
+        const inhCfg = loadConfig(web);
+        assert.deepEqual([...inhCfg.vendored], [glob]);
+        assert.deepEqual(inhCfg.vendored.bases, [join("..", "..")]);
+        const inh = checkTarget(web, { tier: "all", config: inhCfg });
+        assert.deepEqual(inh.files.vendored.map((v) => [v.path, v.marker]), [["gen/a.tsx", "config"]], `inherited vendored glob ${glob} marks gen/ of the extending config`);
+        assert.ok(inh.active.some((f) => f.file === "gen/a.tsx") && inh.active.filter((f) => f.file === "gen/a.tsx").every((f) => f.tier === "finish"), "findings in gen/ move to Finish");
+        assert.ok(inh.active.some((f) => f.file === "b.tsx" && f.tier !== "finish"), "control: b.tsx outside the glob keeps its tier");
+      }
       const cli = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir], { encoding: "utf8" });
       assert.match(cli.stdout, /^DSAF_HOOK_VENDORED: 1 file\(s\) declare themselves vendored or generated; 0 finding\(s\) moved to Finish; 1 Floor finding\(s\) still gate/m);
       const cliGated = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir, "--gate-vendored", "--json"], { encoding: "utf8" });
@@ -8238,23 +8311,25 @@ export function runSelfTest({
         { tier: "floor" }
       );
       assert.notEqual(crlfClean.hookSpecificOutput?.permissionDecision, "deny", "a clean CRLF edit is not denied");
-      // An old_string that is not in the file at all is not denied for that alone: the new_string fragment is scanned
-      // (the agent's Edit tool fails on an absent old_string, so nothing unscanned is written).
-      for (const ti of [
-        { file_path: preCrlfFile, old_string: "not\nthere", new_string: "a" },
-        { file_path: preCrlfFile, edits: [{ old_string: "not\nthere", new_string: "a" }] },
-      ]) {
-        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
-        assert.notEqual(out.hookSpecificOutput?.permissionDecision, "deny", "an unappliable clean edit falls back to the fragment scan");
-        assert.doesNotMatch(String(out.hookSpecificOutput?.permissionDecisionReason ?? ""), /Could not apply edit/);
+      // An old_string that is not in an existing file at all (after the CRLF, LF and quote tiers) fails closed: the scan
+      // cannot reproduce the file the edit would write, so the edit is denied whatever its new_string holds.
+      for (const newString of ["a", ".x:focus { outline: none; }"]) {
+        for (const ti of [
+          { file_path: preCrlfFile, old_string: "not\nthere", new_string: newString },
+          { file_path: preCrlfFile, edits: [{ old_string: "not\nthere", new_string: newString }] },
+          { file_path: preCrlfFile, edits: [{ old_string: "  color: red;", new_string: "  color: blue;" }, { old_string: "not\nthere", new_string: newString }] },
+        ]) {
+          const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
+          assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "an unappliable edit of an existing file is denied");
+          assert.match(out.hookSpecificOutput?.permissionDecisionReason, /old_string was not found in the current file \(also tried CRLF, LF and quote-normalised matching\)\. Re-read the file and retry\./);
+        }
       }
-      for (const ti of [
-        { file_path: preCrlfFile, old_string: "not\nthere", new_string: ".x:focus { outline: none; }" },
-        { file_path: preCrlfFile, edits: [{ old_string: "not\nthere", new_string: ".x:focus { outline: none; }" }] },
-      ]) {
-        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
-        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "the fallback fragment scan still catches a violation");
-        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked/);
+      // Control: a file that does not exist yet still has its new_string fragment scanned (clean: allowed; violation: denied by the rule).
+      const preNewFile = join(preProj, "not-yet-there.css");
+      for (const [newString, denied] of [["a", false], [".x:focus { outline: none; }", true]]) {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: { file_path: preNewFile, old_string: "x", new_string: newString } }), { tier: "floor" });
+        assert.equal(out.hookSpecificOutput?.permissionDecision === "deny", denied, `new file fragment scan (${newString})`);
+        assert.doesNotMatch(String(out.hookSpecificOutput?.permissionDecisionReason ?? ""), /old_string was not found/);
       }
       rmSync(preCrlfFile);
 

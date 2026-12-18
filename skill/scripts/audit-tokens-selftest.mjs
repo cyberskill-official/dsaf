@@ -1098,7 +1098,41 @@ export function runSelfTest({
     );
     const r14TokScan = scanTarget(r14TokDir);
     assert.equal(r14TokScan.drift.orphanCssVariableCount, 0, 'Quoted "--mode: dark" must not become an orphan and negative -mt-(--drawer-offset) must resolve usedVars');
-    assert.equal(r14TokScan.drift.colorTokenRefs >= 2, true, "Negative Tailwind v4 var utilities must count in colorTokenRefs");
+    // -mt-(--x) / -translate-x-(--x) use a spacing token: they resolve usedVars but are not colour token references.
+    assert.equal(r14TokScan.drift.colorTokenRefs, 0, "Negative Tailwind v4 spacing var utilities must not count in colorTokenRefs");
+
+    // Audit r13: colorTokenRefs counts only colour-bearing token references, so it agrees with hardcodedColorHits.
+    const r13ColorRefDir = join(scratch, "r13-color-refs");
+    mkdirSync(join(r13ColorRefDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13ColorRefDir, "src/app.css"),
+      ":root { --space-2: 8px; --radius-md: 6px; }\n.a { padding: var(--space-2); margin: var(--space-2); gap: var(--space-2); border-radius: var(--radius-md); color: #ff0000; }\n.pull { margin-top: -13px; }\n"
+    );
+    const r13SpacingOnly = scanTarget(r13ColorRefDir);
+    assert.equal(r13SpacingOnly.drift.colorTokenRefs, 0, `Spacing/radius var() must not count as colour token refs: ${JSON.stringify(r13SpacingOnly.drift)}`);
+    assert.equal(r13SpacingOnly.drift.tokenCompliancePct, 0, "One hardcoded colour and no colour token refs is 0% compliance");
+    assert.ok(
+      r13SpacingOnly.ciFindings.active.some((f) => f.ruleId === "dsaf/off-grid-spacing" && f.message.includes("`margin-top: -13px`")),
+      `Off-grid label must keep the minus sign: ${JSON.stringify(r13SpacingOnly.ciFindings.active.map((f) => f.message))}`
+    );
+    writeFileSync(
+      join(r13ColorRefDir, "src/Btn.jsx"),
+      [
+        'import styled from "styled-components";',
+        "export const Btn = styled.button`",
+        "  color: ${({ theme }) => theme.colors.fg};",
+        "  background: ${({ theme }) => theme.colors.bg};",
+        "  border: 1px solid ${({ theme }) => theme.colors.border};",
+        "  padding: ${({ theme }) => theme.space[2]}px;",
+        "  outline-color: ${(p) => (p.active ? 'red' : 'blue')};",
+        "`;",
+        'export const A = () => <div className="bg-[var(--brand)] p-[var(--space-2)] text-(length:--fs) text-(--ink)" style={{ "background-color": "var(--surface)", paddingTop: "var(--space-2)" }} />;',
+      ].join("\n") + "\n"
+    );
+    const r13Mixed = scanTarget(r13ColorRefDir);
+    // 3 theme interpolations (color, background, border) + bg-[var()] + text-(--ink) + "background-color" = 6; padding,
+    // p-[var()], text-(length:) and paddingTop are not colour; the non-theme outline-color interpolation is not a token.
+    assert.equal(r13Mixed.drift.colorTokenRefs, 6, `Theme interpolations and colour utilities count, spacing does not: ${JSON.stringify(r13Mixed.drift)}`);
     assert.equal(r14TokScan.drift.offGridSpacingHits, 2, "Multiline ternary JSX style spacing must flag both 13px and 17px");
 
     // Round 15 regressions (R15-A2-08, R15-A2-09, R15-A2-12):
@@ -5893,7 +5927,10 @@ export function runSelfTest({
       assert.equal(cc.tokenizableDeclarations, 12, `Expected 12 tokenizable decls: ${JSON.stringify(cc)}`);
       assert.equal(cc.tokenizedDeclarations, 7, `Expected 7 tokenized decls: ${JSON.stringify(cc)}`);
       assert.equal(cc.opportunityWeightedCompliancePct, 58.3);
-      assert.equal(censusRes.drift.tokenCompliancePct, 77.8, "Existing color-only tokenCompliancePct (7/9) must remain preserved");
+      // Colour-only: var(--ink) twice and var(--sh-sm) in box-shadow (3) vs #ff00aa and rgba(0,0,0,0.2) (2) -> 60%.
+      // var(--space-4), var(--radius-md) and var(--fs-base) are not colour token references.
+      assert.equal(censusRes.drift.colorTokenRefs, 3, `colorTokenRefs counts colour-bearing var() only: ${JSON.stringify(censusRes.drift)}`);
+      assert.equal(censusRes.drift.tokenCompliancePct, 60, "Color-only tokenCompliancePct (3/5) must ignore spacing, radius and font-size tokens");
       const prolifFindings = censusRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/css-proliferation");
       assert.ok(prolifFindings.length >= 4, `Expected >=4 dsaf/css-proliferation findings (z>=9999, >10 z-indexes, 2 specificity spikes): ${JSON.stringify(prolifFindings)}`);
       assert.equal(prolifFindings.every((f) => f.tier === "finish"), true);

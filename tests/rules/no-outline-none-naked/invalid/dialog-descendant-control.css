@@ -1,0 +1,3 @@
+/* expect: 1 */
+/* A control inside a dialog is not the dialog container. */
+dialog button:focus { outline: none; }

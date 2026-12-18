@@ -11,6 +11,7 @@
  * Zero external dependencies.
  */
 
+import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -651,16 +652,66 @@ export function stripYamlComments(raw) {
 
 /**
  * The newest annual release line (CalVer year) this run knows about: the year of this CLI's own version, or of npm
- * `latest` when the registry answered. Offline it falls back to this CLI's year (fail open: never guesses ahead). A year
- * more than one past the current calendar year is ignored, since no floating `v<year>` tag can exist for it yet.
+ * `latest` when the registry answered. Prerelease versions never count (the floating tag follows stable `latest`
+ * releases only). A year more than one past the current calendar year is ignored, since no floating `v<year>` tag can
+ * exist for it yet.
  */
 function newestAnnualLine(cli, nowYear = new Date().getUTCFullYear()) {
   const yearOf = (v) => {
     const p = parseSemver(String(v || ""));
-    return p && p.major >= 2000 && p.major <= nowYear + 1 ? p.major : null;
+    return p && p.pre.length === 0 && p.major >= 2000 && p.major <= nowYear + 1 ? p.major : null;
   };
   const years = [yearOf(UPDATE_VERSION), cli?.latestVersion ? yearOf(cli.latestVersion) : null].filter((y) => y !== null);
   return years.length > 0 ? Math.max(...years) : null;
+}
+
+const DSAF_ACTION_REMOTE = "https://github.com/cyberskill-official/dsaf.git";
+
+/** True only when `git ls-remote` (argv, no shell, 10 s timeout, no credential prompt) lists `refs/tags/<tag>` on the DSAF repo. */
+function defaultAnnualTagExists(tag) {
+  if (!/^v\d{4}$/.test(String(tag))) return Promise.resolve(false);
+  return new Promise((resolvePromise) => {
+    try {
+      execFile(
+        "git",
+        ["ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
+        { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+        (err, stdout) => {
+          if (err) return resolvePromise(false);
+          resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
+        }
+      );
+    } catch {
+      resolvePromise(false);
+    }
+  });
+}
+
+/**
+ * The annual line to move older floating `@vYYYY` refs to, or null. Fail safe: a rewrite happens only after the tag
+ * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline,
+ * on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten.
+ */
+async function resolveAnnualLine(cli, workflows, opts = {}) {
+  const line = newestAnnualLine(cli);
+  if (!line) return null;
+  const needsMove = (workflows || []).some((wf) => (wf.floatingRefs || []).some((r) => isOlderAnnualTag(r, line)));
+  if (!needsMove) return line;
+  if (opts.offline) return null;
+  const check = typeof opts.annualTagExists === "function" ? opts.annualTagExists : defaultAnnualTagExists;
+  try {
+    return (await check(`v${line}`)) === true ? line : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A workflow file update is about to rewrite must be a regular, non-linked file inside the target. */
+function assertWorkflowWritable(wf, absTarget) {
+  assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
+  if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
+    throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
+  }
 }
 
 /** Floating annual Action tags (`@v2026`) behind `annualLine` move forward; any other floating major tag is left alone. */
@@ -1189,12 +1240,10 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
     }
   }
   for (const wf of before.workflows) {
-    // A floating `@vYYYY` ref may become outdated once npm reports a newer annual line: validate it up front as well.
-    if (wf.status !== "outdated" && !(wf.floatingRefs || []).length) continue;
-    assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
-    if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
-      throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
-    }
+    // Only workflows that will be written. A floating `@vYYYY` ref that becomes outdated once npm reports a newer
+    // annual line is validated by runUpdate right after that line is known, still before any write.
+    if (wf.status !== "outdated") continue;
+    assertWorkflowWritable(wf, absTarget);
   }
   for (const mcp of before.mcpConfigs) {
     if (mcp.status !== "outdated" || mcp.launch === "path") continue;
@@ -1248,7 +1297,7 @@ export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
     fetchImpl: opts.fetchImpl,
   });
 
-  applyAnnualLineToWorkflows(local.workflows, newestAnnualLine(cli));
+  applyAnnualLineToWorkflows(local.workflows, await resolveAnnualLine(cli, local.workflows, opts));
   const outdatedCount = (cli.outdated ? 1 : 0) + countLocalOutdated(local);
 
   return {
@@ -1282,8 +1331,14 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
   });
-  const annualLine = newestAnnualLine(cli);
+  const annualLine = await resolveAnnualLine(cli, localBefore.workflows, opts);
   applyAnnualLineToWorkflows(localBefore.workflows, annualLine);
+  if (!checkOnly) {
+    // Workflows that only the annual line made outdated: validate them now, before any write.
+    for (const wf of localBefore.workflows) {
+      if ((wf.floatingOlder || []).length > 0 && wf.pinnedOlder.length === 0) assertWorkflowWritable(wf, absTarget);
+    }
+  }
   const before = {
     schema: "dsaf-update/1",
     version: UPDATE_VERSION,

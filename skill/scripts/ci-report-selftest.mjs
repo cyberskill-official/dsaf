@@ -854,6 +854,12 @@ export function runSelfTest({
     assert.equal(r25AstroCtx.openTags.length, 1, "R25 A2-H4: HTML string in Astro frontmatter must not become an openTag");
     assert.equal(r25AstroCtx.openTags[0].tag, "button");
 
+    // Audit r13: a "/" that ends an unquoted attribute value does not self-close the tag (same reading as openTagSelfCloses).
+    const r13SelfClose = (src, fp) => scanMarkupContexts(src, { filePath: fp }).openTags.map((t) => `${t.tag}:${t.selfClosing}`);
+    assert.deepEqual(r13SelfClose('<a href=/x/>Docs</a><a href=/y/ >Y</a><br/><img src=/a.png alt="x"/>', "page.html"), ["a:false", "a:false", "br:true", "img:true"]);
+    assert.deepEqual(r13SelfClose('<div><svg data-x=/a/><path d="M0 0"/></svg></div>', "icon.html"), ["div:false", "svg:false", "path:true"]);
+    assert.deepEqual(r13SelfClose("export const A = () => <Foo a={x}/>;", "a.jsx"), ["foo:true"], "JSX self-closing tags are unchanged");
+
     const r25BracketSfc = '<div class:[&_svg]:outline-none={a} class:[&>svg]:ring-0={b} class:[&_svg{stroke:red}]:outline-none={c} style:color|important="red" />';
     const r25BracketCtx = scanMarkupContexts(r25BracketSfc, { isMarkupSfc: true, braceExprs: true });
     assert.equal(r25BracketCtx.openTags.length, 1, "R25 A2-M1: unquoted Tailwind brackets in Svelte directives must parse as openTag");

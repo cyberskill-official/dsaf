@@ -98,9 +98,6 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
   };
   const baseProf = normProfile(baseline.profile, "baseline");
   const curProf = normProfile(current.profile, "current");
-  if (baseProf && curProf && baseProf !== curProf) {
-    throw new Error(`Cannot compare differing weight profiles: ${baseProf} vs ${curProf}`);
-  }
   const validateWeightsObj = (w, label) => {
     if (w === undefined || w === null) return null;
     if (!isPlainObject(w)) {
@@ -115,15 +112,21 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
   };
   const baseWeights = validateWeightsObj(baseline.weights, "baseline");
   const curWeights = validateWeightsObj(current.weights, "current");
+  let sameWeights = false;
   if (baseWeights && curWeights) {
     const bKeys = Object.keys(baseWeights).sort();
     const cKeys = Object.keys(curWeights).sort();
-    const sameWeights =
+    sameWeights =
       bKeys.length === cKeys.length &&
       bKeys.every((k, idx) => k === cKeys[idx] && Math.abs(baseWeights[k] - curWeights[k]) <= 1e-6);
     if (!sameWeights) {
       throw new Error("Cannot compare scorecards with differing pillar weights.");
     }
+  }
+  // The profile name is only a label for the weights: when both sides carry equal weights, a differing name (a
+  // baseline labelled "balanced" by an older release for custom weights that now report "custom") is not a mismatch.
+  if (!sameWeights && baseProf && curProf && baseProf !== curProf) {
+    throw new Error(`Cannot compare differing weight profiles: ${baseProf} vs ${curProf}`);
   }
 
   const normVol = (v, label, cid) => {

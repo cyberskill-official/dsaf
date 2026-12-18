@@ -67,7 +67,7 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 - For auto-discovered `dsaf.config.json` files, both the configuration file itself and any `extends` targets (relative paths, symlinks, or `node_modules` walks) must stay within the repository root. Pass `--config <file>` to extend shared policy files outside the repository.
 - When given an array, later parents override earlier parents, and the child configuration overrides all parents.
 - `rules` merges key by key; `ignores`, `vendored` and `locked` concatenate; all other keys replace parent values.
-- Inherited `ignores` globs and custom rules' `files` and `ignores` globs stay relative to the directory of the parent file that declares them. A parent at the repository root with `"ignores": ["packages/web/legacy/**"]` excludes `legacy/` when the child in `packages/web` runs. Because the same glob text from two directories names different paths, the effective `ignores` list can repeat a glob, and the config hash of such an `extends` chain differs from earlier releases.
+- Inherited `ignores` and `vendored` globs, and custom rules' `files` and `ignores` globs, stay relative to the directory of the parent file that declares them. A parent at the repository root with `"ignores": ["packages/web/legacy/**"]` excludes `legacy/` when the child in `packages/web` runs. Because the same glob text from two directories names different paths, the effective `ignores` or `vendored` list can repeat a glob, and the config hash of such an `extends` chain differs from earlier releases.
 - Circular references, inheritance chains deeper than 8 levels, or missing parents exit with code `2`.
 
 ## Policy locks (`locked`)

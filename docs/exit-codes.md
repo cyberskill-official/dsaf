@@ -51,6 +51,7 @@ A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROT
 | Command | Result without Playwright |
 |---|---|
 | `dsaf runtime`, `dsaf inspect` | Exits `2` with `Playwright not found`. |
+| `dsaf runtime` without `axe-core` | Runs the other probes and prints a warning on stderr. The axe-core WCAG checks do not run, so the report is `coverageStatus: "partial"`, each page lists the `axe` probe under `needsReview`, and a passing page reads `PASS (incomplete: axe-core not installed)`. The exit code does not change. |
 | `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` with `--fail-on-soft-skip` or on protected branches). |
 
 ## 3. Coverage reporting (`files` and `coverageStatus`)
@@ -94,7 +95,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 
 | Command | Exit `0` | Exit `1` | Exit `2` | Exit `3` |
 |---|---|---|---|---|
-| `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error or Playwright missing | Incomplete execution |
+| `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error, Playwright missing, or the browser cannot be launched or the `--cdp` endpoint reached | Incomplete execution, including a target that could not be loaded (see below) |
 | `dsaf inspect <target>` | Element inspected cleanly | Target element not found | Usage/input error or Playwright missing | Incomplete execution |
 | `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input, I/O, or config policy error | Internal runtime error |
 | `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input or I/O error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) or internal runtime error |
@@ -111,6 +112,8 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input or I/O error | Internal runtime error |
 | `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 | `dsaf <command> --self-test` | Self-test passed | Self-test failed | Usage error, or the command's self-test suite is not installed: the suites are not part of the published package, so run them from a repository checkout | - |
+
+A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code.
 
 ## 7. Verified exit code behavior matrix
 

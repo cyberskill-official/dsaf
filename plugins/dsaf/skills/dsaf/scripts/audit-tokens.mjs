@@ -12,7 +12,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
-import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { COLOR_PROPERTIES, findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
@@ -150,11 +150,14 @@ const SPACING_RADIUS_JS_PROP_RE = new RegExp(
 const SPACING_LEN_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)(px|rem)\b/gi;
 function spacingLengths(valStr) {
   const out = [];
-  for (const m of String(valStr || "").matchAll(SPACING_LEN_RE)) {
+  const s = String(valStr || "");
+  for (const m of s.matchAll(SPACING_LEN_RE)) {
     const v = Number.parseFloat(m[1]);
     const isRem = m[2].toLowerCase() === "rem";
     const px = isRem ? Number((v * 16).toFixed(4)) : v;
-    out.push({ px, label: isRem ? `${m[1]}rem` : `${px}px`, note: isRem ? ` (${px}px)` : "" });
+    // `px` stays the magnitude (the grid test is symmetric); the label keeps a leading minus (`margin-top: -13px`).
+    const sign = s[m.index - 1] === "-" && !/[\w.-]/.test(s[m.index - 2] || "") ? "-" : "";
+    out.push({ px, label: isRem ? `${sign}${m[1]}rem` : `${sign}${px}px`, note: isRem ? ` (${sign}${px}px)` : "" });
   }
   return out;
 }
@@ -9242,6 +9245,52 @@ const TW_PRIM_PREFIX_HINT_RE = /(?:bg|text|border|ring)-(?:slate|gray|zinc|neutr
 const TW_UTIL_COUNT_RE = /(?:^|[\s"'`:/!])([a-z]+-[a-zA-Z0-9_-]+)(?=(?:\/[^\s"'`!]+)?(?:$|[\s"'`!]))/g;
 const VAR_CALL_RE = /var\(\s*--([a-zA-Z0-9_-]+)/g;
 
+// Token compliance (colorTokenRefs vs hardcodedColorHits): a var() or Tailwind v4 `-(--x)` reference counts as a colour
+// token reference only where a colour literal would count as a hardcoded colour: a colour-bearing property (the shared
+// COLOR_PROPERTIES list dsaf/named-color and `dsaf fix` use, plus the MUI `sx` colour shorthands) or a Tailwind colour
+// utility. `padding: var(--space-2)` uses a spacing token and leaves the colour ratio alone.
+const COLOR_BEARING_CSS_PROPS = new Set([...COLOR_PROPERTIES, "bg", "bgcolor", "-webkit-tap-highlight-color"]);
+const TW_COLOR_UTILITY_PREFIXES = [
+  "bg-", "text-", "border-", "border-t-", "border-r-", "border-b-", "border-l-", "border-x-", "border-y-", "border-s-", "border-e-",
+  "divide-", "ring-", "ring-offset-", "inset-ring-", "fill-", "stroke-", "from-", "to-", "via-", "outline-", "accent-",
+  "decoration-", "shadow-", "inset-shadow-", "drop-shadow-", "text-shadow-", "caret-", "placeholder-",
+];
+function isColorBearingCssProp(prop) {
+  const p = String(prop || "").trim();
+  if (!p) return false;
+  const kebab = /[A-Z]/.test(p) ? p.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`).replace(/^(webkit|moz|ms)-/, "-$1-") : p;
+  return COLOR_BEARING_CSS_PROPS.has(kebab.toLowerCase());
+}
+function twUtilityPrefixIsColor(prefix, typeHint) {
+  const hint = String(typeHint || "").replace(/:$/, "").toLowerCase();
+  if (hint) return hint === "color";
+  return TW_COLOR_UTILITY_PREFIXES.includes(String(prefix || "").replace(/^-/, "").toLowerCase());
+}
+/** The CSS property (or Tailwind utility) that owns the value starting at `idx`, judged from the text before it. */
+function valueAtIsColorBearing(surface, idx) {
+  const head = String(surface || "").slice(Math.max(0, idx - 240), idx);
+  const twArb = /(?:^|[\s"'`:!])(-?[a-z][a-z0-9-]*-)\[([a-z-]+:)?[^[\]\s"'`]*$/i.exec(head);
+  if (twArb) return twUtilityPrefixIsColor(twArb[1], twArb[2]);
+  const twProp = /\[([a-z-]+):[^[\]\s"'`]*$/i.exec(head);
+  if (twProp) return isColorBearingCssProp(twProp[1]);
+  const svelteDir = /(?<![\w-])style:([\w-]+)(?:\|important)?\s*=\s*["'{]?[^"'{}=]*$/.exec(head);
+  if (svelteDir) return isColorBearingCssProp(svelteDir[1]);
+  const cut = Math.max(head.lastIndexOf(";"), head.lastIndexOf("{"), head.lastIndexOf("}"));
+  const decl = head.slice(cut + 1);
+  let prop = null;
+  for (const m of decl.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
+  // A template expression in value position (Svelte `color: {ok ? 'var(--a)' : 'var(--b)'}`): the property precedes the brace.
+  if (prop === null && cut >= 0 && head[cut] === "{") prop = /(?<![\w$-])(-?[A-Za-z][\w-]*)\s*:\s*$/.exec(head.slice(0, cut))?.[1] ?? null;
+  return isColorBearingCssProp(prop);
+}
+/** Tailwind v4 `bg-(--x)` / `text-(color:--x)`: colour utility, or a colour type hint. */
+function twVarCallIsColor(matchText) {
+  const m = /^(-?[a-z][a-z0-9-]*-)\((?:([a-z-]+):)?/i.exec(String(matchText || ""));
+  return Boolean(m) && twUtilityPrefixIsColor(m[1], m[2]);
+}
+// A CSS-in-JS interpolation that reads the theme or a token object (`${({ theme }) => theme.colors.fg}`, `${tokens.color.x}`).
+const THEME_TOKEN_EXPR_RE = /(?<![\w$])(?:theme|themeGet|tokens?|vars|colors|palette)(?![\w$])/;
+
 // dsaf/semantic-orphan-var: consumers outside the audited code files.
 // 1. Plain script modules (.ts/.js, never audited themselves): `var(--x)` in CSS-in-a-string, Tailwind v4 `w-(--x)`,
 //    and a string argument to a reader (`getPropertyValue("--x")`, `getColor("--x", ...)`). An object key that only SETS
@@ -11485,21 +11534,34 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       let varRefsInFile = 0;
+      // Property lookback reads the unmasked text (quoted JS keys such as "background-color" survive there).
+      const propLookback = linePreservingNonVar.length === varRefSurface.length ? linePreservingNonVar : varRefSurface;
       for (const m of varRefSurface.matchAll(VAR_CALL_RE)) {
-        varRefsInFile++;
+        if (valueAtIsColorBearing(propLookback, m.index)) varRefsInFile++;
         const name = `--${m[1]}`;
         if (!isFrameworkInternalVar(name) && PRIMITIVE_VAR_NAME_RE.test(name)) {
           primitiveVarsUsed.add(name);
         }
       }
       for (const m of varRefSurface.matchAll(TW_VAR_CALL_RE)) {
-        varRefsInFile++;
+        if (twVarCallIsColor(m[0])) varRefsInFile++;
         const name = `--${m[1]}`;
         if (!isFrameworkInternalVar(name) && PRIMITIVE_VAR_NAME_RE.test(name)) {
           primitiveVarsUsed.add(name);
         }
       }
       colorTokenRefs += varRefsInFile;
+    }
+    // CSS-in-JS tagged templates: `color: ${({ theme }) => theme.colors.fg};` binds the colour to the theme, the
+    // styled-components / emotion equivalent of var(--fg). Custom-property definitions are already blanked here.
+    for (const r of cssInJsRanges) {
+      const tpl = linePreservingNonVar.slice(r.start, r.end);
+      for (let i = tpl.indexOf("${"); i !== -1; ) {
+        const close = findBalIdx(tpl, i + 1, "{", "}", tpl.length, allowJsxFile);
+        if (close === -1) break;
+        if (THEME_TOKEN_EXPR_RE.test(tpl.slice(i + 2, close)) && valueAtIsColorBearing(tpl, i)) colorTokenRefs++;
+        i = tpl.indexOf("${", close + 1);
+      }
     }
 
     const rawCssAttrAndCallRanges = [];
@@ -12355,37 +12417,6 @@ export function scanTarget(targetPath, options = {}) {
   }
   if (c5Part) return c5PartOut;
 
-  const TW_COLOR_UTILITY_PREFIXES = [
-    "bg-",
-    "text-",
-    "border-",
-    "border-t-",
-    "border-r-",
-    "border-b-",
-    "border-l-",
-    "border-x-",
-    "border-y-",
-    "border-s-",
-    "border-e-",
-    "divide-",
-    "ring-",
-    "ring-offset-",
-    "inset-ring-",
-    "fill-",
-    "stroke-",
-    "from-",
-    "to-",
-    "via-",
-    "outline-",
-    "accent-",
-    "decoration-",
-    "shadow-",
-    "inset-shadow-",
-    "drop-shadow-",
-    "text-shadow-",
-    "caret-",
-    "placeholder-",
-  ];
   const countedThemeColorUtils = new Set();
   for (const tv of themeVars) {
     if (tv.startsWith("--color-")) {

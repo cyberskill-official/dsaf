@@ -1,0 +1,6 @@
+/* expect: 2 */
+/* The sibling ::before has no content, so it never renders; the thumb ring is drawn at rest, not on focus. */
+.cb:focus-visible { outline: none; }
+.cb:focus-visible + label::before { box-shadow: 0 0 0 2px var(--ring); }
+.r:focus-visible { outline: none; }
+.r::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--ring); }

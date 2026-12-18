@@ -106,6 +106,12 @@ export function audit(target = ".", options = {}) {
       const normalizedCustom = validateCustomRules(opts.config.customRules, (msg) => {
         throw new Error(`Audit option 'config': ${msg}`);
       });
+      // A config from loadConfig() carries, per inherited rule, its declaring directory as an array property (`bases`,
+      // config.mjs) that validation does not copy: keep it, or the rule's files / ignores globs would resolve from here.
+      const rawBases = opts.config.customRules?.bases;
+      if (Array.isArray(rawBases) && rawBases.length === normalizedCustom.length && rawBases.every((b) => typeof b === "string")) {
+        normalizedCustom.bases = [...rawBases];
+      }
       candidateConfig = { ...opts.config, customRules: normalizedCustom };
       if (Object.prototype.hasOwnProperty.call(opts.config, "lockSources") && opts.config.lockSources && typeof opts.config.lockSources === "object") {
         Object.defineProperty(candidateConfig, "lockSources", { value: opts.config.lockSources, enumerable: false, configurable: true, writable: true });

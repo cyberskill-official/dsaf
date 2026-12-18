@@ -1,0 +1,4 @@
+/* A dialog container takes focus programmatically when it holds no focusable child, like main or tabindex="-1". */
+dialog:focus { outline: none; }
+[role="dialog"]:focus { outline: none; }
+div[role="alertdialog"]:focus-visible { outline: none; }

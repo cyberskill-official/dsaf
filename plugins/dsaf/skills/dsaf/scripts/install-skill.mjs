@@ -164,7 +164,17 @@ function isReplaceableInstallDir(dir) {
   }
 }
 
-function validateInstallTarget(destPath, projectRoot = null, { force = false } = {}) {
+/**
+ * How to override the refusal. Only `dsaf install-skill` has a --force flag; callers such as `dsaf setup` and
+ * `dsaf update` do not, so their users get the full install-skill command for the same directory.
+ */
+function forceAdvice(dest, forceFlag) {
+  return forceFlag
+    ? "Pick an empty or new directory, or pass --force to replace its contents."
+    : `Move its contents away, or replace them with: dsaf install-skill --dir ${JSON.stringify(dest)} --force`;
+}
+
+function validateInstallTarget(destPath, projectRoot = null, { force = false, forceFlag = false } = {}) {
   const dest = resolve(destPath);
   if (dirname(dest) === dest) {
     throw new Error(`Refusing to overwrite filesystem root directory: ${dest}`);
@@ -244,7 +254,7 @@ function validateInstallTarget(destPath, projectRoot = null, { force = false } =
   }
   if (!force && existsSync(dest) && !isReplaceableInstallDir(dest)) {
     throw new Error(
-      `Refusing to replace non-empty directory that is not a DSAF skill install (no SKILL.md with 'name: dsaf'): ${dest}. Pick an empty or new directory, or pass --force to replace its contents.`
+      `Refusing to replace non-empty directory that is not a DSAF skill install (no SKILL.md with 'name: dsaf'): ${dest}. ${forceAdvice(dest, forceFlag)}`
     );
   }
   for (const rel of TIER1_ITEMS) {
@@ -255,8 +265,8 @@ function validateInstallTarget(destPath, projectRoot = null, { force = false } =
   return dest;
 }
 
-function installSkillTo(destPath, { dryRun = false, projectRoot = null, force = false } = {}) {
-  const dest = validateInstallTarget(destPath, projectRoot, { force });
+function installSkillTo(destPath, { dryRun = false, projectRoot = null, force = false, forceFlag = false } = {}) {
+  const dest = validateInstallTarget(destPath, projectRoot, { force, forceFlag });
   const srcRoot = resolve(SKILL_SRC);
   if (!dryRun) {
     const parentDir = dirname(dest);
@@ -322,7 +332,8 @@ function installSkills(opts = {}) {
     }
   }
   for (const t of targets) {
-    validateInstallTarget(t.path, t.scope === "project" ? projectRoot : null, { force: Boolean(opts.force) });
+    // `forceFlag` is set only by this file's own CLI, the one command that accepts --force.
+    validateInstallTarget(t.path, t.scope === "project" ? projectRoot : null, { force: Boolean(opts.force), forceFlag: Boolean(opts.forceFlag) });
   }
   const results = [];
   for (const t of targets) {
@@ -330,6 +341,7 @@ function installSkills(opts = {}) {
       dryRun: Boolean(opts.dryRun),
       projectRoot: t.scope === "project" ? projectRoot : null,
       force: Boolean(opts.force),
+      forceFlag: Boolean(opts.forceFlag),
     });
     results.push({ agent: t.agent, scope: t.scope, ...installed });
   }
@@ -480,9 +492,13 @@ function runSelfTest() {
       mkdirSync(join(userProj, "src"), { recursive: true });
       writeFileSync(join(userProj, "src", "app.js"), "precious\n");
       assert.throws(() => installSkills({ dir: userProj }), /not a DSAF skill install.*--force/);
+      // Audit r13-3: API callers without a --force flag (dsaf setup / dsaf update) are pointed at the install-skill command.
+      assert.throws(() => installSkills({ dir: userProj }), (err) => err.message.includes(`dsaf install-skill --dir ${JSON.stringify(resolve(userProj))} --force`) && !/pass --force/.test(err.message));
+      assert.throws(() => installSkills({ dir: userProj, forceFlag: true }), /pass --force to replace its contents/);
       assert.equal(readFileSync(join(userProj, "src", "app.js"), "utf8"), "precious\n");
       const cliRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--dir", userProj], { encoding: "utf8" });
       assert.equal(cliRes.status, 2, cliRes.stderr);
+      assert.match(cliRes.stderr, /pass --force to replace its contents/, "r13-3: the install-skill CLI names its own --force flag");
       assert.ok(existsSync(join(userProj, "src", "app.js")), "CLI refusal must keep user files");
       // A foreign SKILL.md (another skill) is not a DSAF install either.
       const otherSkill = join(scratch, "other-skill");
@@ -553,6 +569,7 @@ function main() {
     cwd: values.cwd !== undefined ? values.cwd : process.cwd(),
     dryRun: values["dry-run"],
     force: values.force,
+    forceFlag: true,
   });
 
   if (values.json) {

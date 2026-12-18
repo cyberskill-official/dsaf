@@ -466,6 +466,29 @@ test("C6-03: api.audit validates inherited custom/* waivers in monorepo subpacka
   }
 });
 
+test("inherited custom rules keep their declaring directory through audit(target, { config: loadConfig(target) })", async () => {
+  const api = await import(pathToFileURL(join(app, "node_modules/@cyberskill/dsaf/skill/scripts/index.mjs")).href);
+  const mono = join(work, "inherited-bases");
+  const leaf = join(mono, "packages", "web");
+  try {
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(join(leaf, "src"), { recursive: true });
+    writeFileSync(
+      join(mono, "dsaf.config.json"),
+      JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", files: ["packages/web/src/**"], declaration: { property: "margin-left" } }] })
+    );
+    writeFileSync(join(leaf, "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+    writeFileSync(join(leaf, "src", "a.css"), ".a { margin-left: 4px; }\n");
+    writeFileSync(join(leaf, "b.css"), ".b { margin-left: 4px; }\n");
+    const ids = (res) => res.ciFindings.filter((f) => f.ruleId === "custom/no-ml").map((f) => f.file).sort();
+    const discovered = ids(api.audit(leaf));
+    assert.deepEqual(discovered, ["src/a.css"], "the parent's files glob resolves from the parent's directory");
+    assert.deepEqual(ids(api.audit(leaf, { config: api.loadConfig(leaf) })), discovered, "a loaded config passed back in scopes its inherited rules the same way");
+  } finally {
+    rmSync(mono, { recursive: true, force: true });
+  }
+});
+
 // DSAF_TSC = path of a `typescript/bin/tsc` installed outside the repo (CI does this; the repo has no dependencies).
 // When it is set the test never skips: a wrong path fails it.
 let tsc = process.env.DSAF_TSC || null;

@@ -24,6 +24,7 @@ import "./rules/index.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
@@ -460,6 +461,9 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
 
 const MDX_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 
+// openTagSelfCloses lives in lib/markup-core.mjs (ci-report.mjs shares it); re-exported for existing importers.
+export { openTagSelfCloses };
+
 /**
  * Project MDX onto Astro-style markup with identical offsets, keeping the JSX and HTML elements and their prose
  * children and blanking what is Markdown or module code: YAML frontmatter, `import`/`export` blocks, fenced code
@@ -853,7 +857,7 @@ export function projectMdxAsAstro(raw) {
       const isLowerTag = /^[a-z]/.test(rawName);
       const name = rawName.toLowerCase();
       const closing = tm[1] === "/";
-      const selfClosing = /\/\s*>$/.test(s.slice(i, e)) || (isLowerTag && MDX_VOID_TAGS.has(name));
+      const selfClosing = openTagSelfCloses(s.slice(i, e)) || (isLowerTag && MDX_VOID_TAGS.has(name));
       if (closing) depth = Math.max(0, depth - 1);
       else if (!selfClosing) depth++;
       i = e;
@@ -8175,7 +8179,7 @@ export function extractClassAttributes(src, options = {}) {
     const rawTag = attrScan.s.slice(t.start, t.end);
     if (/^<\s*>$/.test(rawTag)) {
       openNonSelfClosingTagNames.add("");
-    } else if (!/\/\s*>$/.test(rawTag)) {
+    } else if (!openTagSelfCloses(rawTag)) {
       const nm = /^<\s*([A-Za-z][A-Za-z0-9_.:-]*)/.exec(rawTag);
       if (nm) openNonSelfClosingTagNames.add(nm[1]);
     }
@@ -11246,7 +11250,23 @@ function splitSelectorCompounds(branch) {
   if (cur) out.push(cur);
   return out;
 }
+// Reflex rules on source files that only the project token scan (`dsaf check`, `dsaf tokens`) reports: the hook leaves
+// them out (they run inside audit-tokens.mjs scanTarget, which imports this module). Listed in `dsaf hook --help` and
+// docs/cli-reference.md; dsaf-hook-selftest.mjs checks the help text and that the hook stays silent on them.
+export const HOOK_TOKEN_SCAN_ONLY_REFLEX_RULES = Object.freeze([
+  "dsaf/named-color",
+  "dsaf/off-grid-spacing",
+  "dsaf/off-scale-font-size",
+  "dsaf/off-scale-radius",
+  "dsaf/off-scale-spacing",
+  "dsaf/off-scale-z-index",
+  "dsaf/tailwind-theme-contract",
+]);
+const HOOK_TOKEN_SCAN_ONLY_NOTE = `Not run by the hook (dsaf check and dsaf tokens report them): ${HOOK_TOKEN_SCAN_ONLY_REFLEX_RULES.join(", ")}, the DTCG token-file rules, and the project-level, DESIGN.md and craft rules.`;
 const SUBJECT_FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/i;
+// Pseudo-elements of form controls that render without `content` and can carry the focus indicator.
+const ALWAYS_RENDERED_PART_RE =
+  /::(?:-webkit-slider-thumb|-moz-range-thumb|-webkit-slider-runnable-track|-moz-range-track|-moz-range-progress|-ms-thumb|file-selector-button|-webkit-file-upload-button)\s*$/i;
 export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = {}) {
   const isModule = /\.module\.(?:s?css|less|sass)$/i.test(String(filePath || ""));
   // `:focus-within` / `:has(:focus)` hosts, as compound lists joined by one space, and their last compound alone. Each
@@ -11328,6 +11348,18 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
       // Mantine's PostCSS `rem(2px)` / `em(2px)` stand for the length they convert.
       const draws = () => hasVisibleFocusIndicator(body.replace(/(?<![\w-])r?em\(\s*(-?[\d.]+px)\s*\)/gi, "$1"), branch, { treatAsFocusSelector: true });
       const subjectFocusWithin = /(?<!\\):focus-within|:has\([^]*:focus/i.test(subjectNoNot);
+      // Form-control parts (range thumb and track, file button) always render: no `content` needed.
+      const partM = ALWAYS_RENDERED_PART_RE.exec(subjectNoNot);
+      if (partM && !subjectFocusWithin) {
+        const partOwnerComps = splitSelectorCompounds(branch.replace(ALWAYS_RENDERED_PART_RE, ""));
+        const pfi = partOwnerComps.findIndex((c) => SUBJECT_FOCUS_RE.test(stripNotPseudo(c)));
+        if (pfi >= 0 && !/(?<![\w$@-])display\s*:\s*none\b/i.test(body) && draws()) {
+          const k = keyOf(stripFocusFromSelector(partOwnerComps.slice(0, pfi + 1).join(" ")));
+          addTo(descendantKeys, k, b);
+          if (looseKeyOf(k) !== k) addTo(descendantKeys, looseKeyOf(k), b);
+        }
+        continue;
+      }
       const pseudoM = /::?(?:before|after)$/i.exec(subjectNoNot);
       if (subjectFocusWithin && !pseudoM) {
         // A variant utility in `@apply` (`focus-visible:ring-2`) needs its own state on the host, not on a descendant.
@@ -11343,7 +11375,21 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
       }
       if (pseudoM) {
         const owner = branch.replace(/::?(?:before|after)\s*$/i, "");
-        if (!SUBJECT_FOCUS_RE.test(stripNotPseudo(splitSelectorCompounds(owner).pop() || ""))) continue;
+        const ownerComps = splitSelectorCompounds(owner);
+        if (!SUBJECT_FOCUS_RE.test(stripNotPseudo(ownerComps[ownerComps.length - 1] || ""))) {
+          // The pseudo-element of a sibling or descendant of the focused element (`input:focus-visible + label::before`,
+          // the custom checkbox): it paints for the focused compound when it renders.
+          const ofi = ownerComps.findIndex((c) => SUBJECT_FOCUS_RE.test(stripNotPseudo(c)));
+          if (ofi < 0) continue;
+          const relKey = keyOf(stripFocusFromSelector(owner));
+          const lastKey = keyOf(stripFocusFromSelector(ownerComps[ownerComps.length - 1] || ""));
+          const renders = [relKey, lastKey].some((k) => (pseudoContent.get(k) || []).some((pb) => condCover(pb, b)));
+          if (!renders || /(?<![\w$@-])display\s*:\s*none\b/i.test(body) || !draws()) continue;
+          const k = keyOf(stripFocusFromSelector(ownerComps.slice(0, ofi + 1).join(" ")));
+          addTo(descendantKeys, k, b);
+          if (looseKeyOf(k) !== k) addTo(descendantKeys, looseKeyOf(k), b);
+          continue;
+        }
         const ownerKey = keyOf(stripFocusFromSelector(owner));
         const hasCoveringContent = (pseudoContent.get(ownerKey) || []).some((pb) => condCover(pb, b));
         if (!hasCoveringContent || /(?<![\w$@-])display\s*:\s*none\b/i.test(body)) continue;
@@ -11901,8 +11947,10 @@ export function companionIndexMap(rows) {
 // focus pseudo metadata, box-shadow and outline tuple parsing, and border branch records.
 function createFocusSelectorHelpers(focusScan) {
   const { externalBlockSet, externalOrderMap } = focusScan;
+  // Programmatic focus targets that are not controls: the main landmark, `tabindex="-1"` containers and dialog
+  // containers (a modal moves focus to itself when it holds no focusable child).
   const SKIP_FOCUS_RE =
-    /(?:^|[\s,])(?:#(?:main|content|main-content|app)|main|\[tabindex\s*=\s*["']?-1["']?\])(?::focus(?:-visible)?)?$/i;
+    /(?:^|[\s,])(?:#(?:main|content|main-content|app)|main|dialog|\[tabindex\s*=\s*["']?-1["']?\]|(?:[a-z][\w-]*)?\[role\s*=\s*["']?(?:alert)?dialog["']?(?:\s+[is])?\])(?::focus(?:-visible)?)?$/i;
   const WRAPPER_FOCUS_RE =
     /(?:^|[._-])(?:positioner|popup|listbox|menu-list|combobox-list|select-list|time-picker-list)(?=$|[^A-Za-z0-9_-])/i;
   const hasVisibleBackgroundDecl = (body) => {
@@ -18449,7 +18497,8 @@ function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath
   let refResolver = null;
   for (let idx = 0; idx < openTags.length; idx++) {
     const t = openTags[idx];
-    const isVoid = t.selfClosing || (t.rawTag.charCodeAt(0) >= 97 && t.rawTag.charCodeAt(0) <= 122 && A11Y_VOID_HTML_TAGS.has(t.tag));
+    // The lexer's selfClosing counts a "/" that ends an unquoted attribute value (`<a href=/x/>`); the attribute reading decides.
+    const isVoid = (t.selfClosing && openTagSelfCloses(nonStyleClean.slice(t.start, t.end))) || (t.rawTag.charCodeAt(0) >= 97 && t.rawTag.charCodeAt(0) <= 122 && A11Y_VOID_HTML_TAGS.has(t.tag));
     const isNative = t.tag !== "" && (isHtmlDocFile ? A11Y_HTML_TAG_RE.test(t.tag) : t.rawTag === t.tag && A11Y_NATIVE_TAG_RE.test(t.rawTag));
     const isCustomComponent = t.tag !== "" && !isNative;
     const parsed = t.tag === "" ? { attrs: [], byBase: new Map(), hasSpread: false } : parseA11yTagAttributes(nonStyleClean, t, allowJsxForFile);
@@ -20486,7 +20535,7 @@ function scanTailwindFloor(ctx) {
       if (ev.open) {
         const t = ev.open;
         const parentTag = stack.length > 0 ? stack[stack.length - 1].tag : null;
-        const isVoid = t.selfClosing || (/^[a-z]/.test(t.rawTag || "") && A11Y_VOID_HTML_TAGS.has(t.tag));
+        const isVoid = (t.selfClosing && openTagSelfCloses(nonStyleClean.slice(t.start, t.end))) || (/^[a-z]/.test(t.rawTag || "") && A11Y_VOID_HTML_TAGS.has(t.tag));
         const node = { tag: t, parent: parentTag, end: t.end, closed: isVoid };
         info.set(t, node);
         if (!isVoid) stack.push({ tag: t, end: Infinity, name: String(t.tag || "").toLowerCase() });
@@ -26670,11 +26719,18 @@ export function runHookStdin(rawStdin, options = {}) {
       (hasOwnProp(ti, "new_string") && ti.new_string !== undefined && typeof ti.new_string !== "string") ||
       (hasOwnProp(ti, "edits") && ti.edits !== undefined && (!Array.isArray(ti.edits) || ti.edits.length === 0)) ||
       (hasOwnProp(payload, "content") && payload.content !== undefined && typeof payload.content !== "string");
+    // An existing file with an old_string that matches nothing (applySingleEdit already tried exact, CRLF, LF and quote-
+    // straightened text): the scan cannot see the file the edit would produce, so the edit is denied (fail closed). A
+    // new file, or an edit without old_string, still has its new_string fragment scanned.
+    const UNREPRODUCIBLE_EDIT =
+      "Could not reproduce this edit for the pre-edit design-system scan: old_string was not found in the current file (also tried CRLF, LF and quote-normalised matching). Re-read the file and retry.";
+    const unmatchedOld = (oldS) => diskText !== null && typeof oldS === "string" && oldS.length > 0;
     if (typeof ti.content === "string") {
       proposedContent = ti.content;
     } else if (typeof ti.new_string === "string") {
       const edited = applySingleEdit(diskText, ti.old_string, ti.new_string, Boolean(ti.replace_all));
-      // No match: scan the new_string fragment. The agent's Edit tool fails on an absent old_string, so nothing unscanned is written.
+      if (edited === null && unmatchedOld(ti.old_string)) return emitHookAnalysisError(new Error(UNREPRODUCIBLE_EDIT));
+      // No old_string to place, or no file yet: scan the new_string fragment.
       proposedContent = edited !== null ? edited : ti.new_string;
     } else if (Array.isArray(ti.edits) && ti.edits.length > 0) {
       let cur = diskText;
@@ -26684,8 +26740,10 @@ export function runHookStdin(rawStdin, options = {}) {
           ok = false;
           break;
         }
-        const nxt = applySingleEdit(cur, ed.old_string, ed.new_string ?? ed.new_content ?? ed.content, Boolean(ed.replace_all));
+        const edNew = ed.new_string ?? ed.new_content ?? ed.content;
+        const nxt = applySingleEdit(cur, ed.old_string, edNew, Boolean(ed.replace_all));
         if (nxt === null) {
+          if (typeof edNew === "string" && unmatchedOld(ed.old_string)) return emitHookAnalysisError(new Error(UNREPRODUCIBLE_EDIT));
           ok = false;
           break;
         }
@@ -28746,6 +28804,7 @@ function main() {
         "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit|both] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>] [--help]",
         "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest] [--help]",
         "  dsaf hook --self-test",
+        `Scope: the per-file source rules. ${HOOK_TOKEN_SCAN_ONLY_NOTE}`,
         `${EXIT_CODES_HELP} (hook check; without --fail-on the gate is the --tier selection, default floor; with it --tier only filters the listing)`,
       ].join("\n")
     );

@@ -18,6 +18,7 @@ import { applyConfigRules, ignoreMatcher, loadConfig, lockSourcesOf } from "./co
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
 import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
+import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1753,9 +1754,16 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
   const out = new Map();
   if (!Array.isArray(files) || config?.gateVendored === true) return out;
   const globs = Array.isArray(config?.vendored) ? config.vendored : [];
-  const byGlob = globs.length > 0 ? globs.map((g) => ({ g, match: ignoreMatcher({ ignores: [g] }) })) : [];
   const cfgDir = config?.path ? dirname(config.path) : configBaseDir ? resolve(configBaseDir) : null;
-  const canonCfgDir = byGlob.length > 0 && cfgDir ? canonicalizePathWithAncestor(cfgDir) : null;
+  const canonCfgDir = globs.length > 0 && cfgDir ? canonicalizePathWithAncestor(cfgDir) : null;
+  // A glob inherited through `extends` from a config in another directory (`vendored.bases`, config.mjs loadConfig) is
+  // matched relative to that config's directory, like `ignores` (ignoreMatcher).
+  const bases = config?.path && canonCfgDir && Array.isArray(globs.bases) && globs.bases.length === globs.length ? globs.bases : null;
+  const byGlob = globs.map((g, i) => {
+    const one = [g];
+    if (bases && typeof bases[i] === "string" && bases[i] !== "") one.bases = [bases[i]];
+    return { g, match: ignoreMatcher(one.bases ? { ignores: one, path: join(canonCfgDir, "dsaf.config.json") } : { ignores: one }) };
+  });
   for (const f of files) {
     const rel = String(f?.rel ?? "").replace(/\\/g, "/");
     if (!rel || out.has(rel)) continue;
@@ -3878,7 +3886,8 @@ export function findSvgBlockRanges(src, options = {}) {
       } else if (ch === ">" && brace === 0) {
         let p = i - 1;
         while (p >= openStart && /\s/.test(s[p])) p--;
-        return { end: i + 1, selfClosing: s[p] === "/" };
+        // A "/" that ends an unquoted attribute value (`<svg data-x=/a/>`) does not close the tag.
+        return { end: i + 1, selfClosing: s[p] === "/" && openTagSelfCloses(s.slice(openStart, i + 1)) };
       } else if (!/\s/.test(ch)) {
         lastSig = ch;
       }
@@ -13512,7 +13521,9 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         attrStart,
         tag: tagLower,
         rawTag,
-        selfClosing: lastSigTagChar === "/",
+        // A "/" that ends an unquoted attribute value (`<a href=/x/>`) keeps the element open (JSX has no unquoted
+        // values, so this never changes a JSX tag).
+        selfClosing: lastSigTagChar === "/" && openTagSelfCloses(s.slice(ltIdx, j + 1)),
         attrValueSpans,
         exprSpans,
       };

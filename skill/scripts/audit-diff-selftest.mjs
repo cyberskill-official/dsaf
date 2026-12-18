@@ -209,6 +209,24 @@ export function runSelfTest({
     /profile/i,
     "R33 A4-L4: differing weight profiles must reject"
   );
+  // Audit r13-3: equal weights under differing profile names compare (an older release labelled custom weights with the
+  // preset name; this release reports "custom"). Differing names with differing or missing weights still reject.
+  {
+    const visBefore = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`V${String(i + 1).padStart(2, "0")}`, { score: 2, findings: [] }]));
+    const customW = { P1: 30, P2: 20, P3: 20, P4: 10, P5: 10, P6: 10 };
+    const cur = compute({ type: "visual", profile: "balanced", custom_weights: customW, before: visBefore });
+    assert.equal(cur.profile, "custom");
+    const oldLabelled = { ...cur, profile: "balanced" };
+    assert.doesNotThrow(() => diffScorecards(oldLabelled, cur, "before"), "r13-3: equal weights, differing profile label must compare");
+    assert.throws(
+      () => diffScorecards(oldLabelled, { ...cur, weights: { ...customW, P1: 20, P2: 30 } }, "before"),
+      /differing pillar weights/,
+      "r13-3 control: differing weights still reject"
+    );
+    const noWeights = { ...cur };
+    delete noWeights.weights;
+    assert.throws(() => diffScorecards(oldLabelled, noWeights, "before"), /profile/i, "r13-3 control: a name mismatch without weights on both sides still rejects");
+  }
   assert.throws(
     () =>
       diffScorecards(

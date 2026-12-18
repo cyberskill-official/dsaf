@@ -109,6 +109,12 @@ export async function runSelfTest({
   wcagContrast,
   withSandboxHint,
   writeValidatedBinaryFile,
+  AXE_MISSING_NOTE,
+  cleanBrowserErrorMessage,
+  isTargetNavigationError,
+  runTargetsIsolated,
+  runtimeCoverageStatus,
+  runtimeErr,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
 
@@ -334,6 +340,54 @@ export async function runSelfTest({
       );
       assert.ok(review.every((r) => r.engine === "dsaf" && r.file === "a.html" && /not a pass/.test(r.message)));
       assert.ok(!review.some((r) => /:menu'/.test(r.message)), "a pattern with a tested instance is not flagged");
+      // R13: axe-core missing is never a silent pass: the axe probe goes to review and coverage is "partial".
+      const pcNoAxe = buildProbeCoverage({ checks: [{}] }, { axeAvailable: false });
+      const noAxeReview = probeCoverageNeedsReview(pcNoAxe, "a.html");
+      assert.ok(noAxeReview.some((r) => r.ruleId === "axe/*" && r.message.includes(AXE_MISSING_NOTE) && /not a pass/.test(r.message)), "missing axe-core is surfaced for review");
+      assert.ok(!probeCoverageNeedsReview(buildProbeCoverage({ checks: [{}] }, { axeAvailable: true }), "a.html").some((r) => r.ruleId === "axe/*"));
+      assert.equal(runtimeCoverageStatus({ axeLoaded: false, files: [{}] }), "partial");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{}] }), "complete");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [], unanalysedTargets: [{ target: "x", reason: "y" }] }), "incomplete");
+      const noAxeFile = { file: "a.html", passed: true, pageErrors: [], consoleErrors: [], webVitals: null, hiddenOverlaysCount: 0, pixelBehind: [], checks: [] };
+      const noAxeLines = formatRuntimeTextLines({ axeLoaded: false, coverageStatus: "partial", files: [noAxeFile], allPassed: true });
+      assert.ok(noAxeLines[0].includes(`PASS (incomplete: ${AXE_MISSING_NOTE})`), noAxeLines[0]);
+      assert.ok(noAxeLines.some((l) => l.startsWith("AUDIT_RUNTIME_INCOMPLETE") && l.includes(AXE_MISSING_NOTE)));
+      const withAxeLines = formatRuntimeTextLines({ axeLoaded: true, coverageStatus: "complete", files: [noAxeFile], allPassed: true });
+      assert.ok(/: PASS \(pageErrors/.test(withAxeLines[0]) && !withAxeLines.some((l) => l.startsWith("AUDIT_RUNTIME_INCOMPLETE")));
+      const unLines = formatRuntimeTextLines({ axeLoaded: true, coverageStatus: "incomplete", files: [], unanalysedTargets: [{ target: "http://x.test/", reason: "net::ERR_CONNECTION_REFUSED" }], allPassed: true });
+      assert.ok(unLines.some((l) => l === "TARGET http://x.test/: NOT ANALYSED (net::ERR_CONNECTION_REFUSED)"));
+      assert.ok(unLines.some((l) => l === "AUDIT_RUNTIME_INCOMPLETE (1 target(s) not analysed)"));
+    }
+    // R13: Playwright errors lose their call log and ANSI codes; one unloadable target does not abort the others.
+    {
+      const raw = 'page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/\nCall log:\n\u001b[2m  - navigating to "http://127.0.0.1:9/"\u001b[22m\n';
+      assert.equal(cleanBrowserErrorMessage(raw), "page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/");
+      assert.equal(runtimeErr(new Error(raw)), "page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/");
+      assert.equal(cleanBrowserErrorMessage("\u001b[31mred\u001b[0m text"), "red text");
+      assert.equal(runtimeErr(new Error("bad\r\n::add-mask::x")), "bad\\x0d\\x0a::add-mask::x", "other control characters stay escaped");
+      const timeoutErr = Object.assign(new Error("page.goto: Timeout 30000ms exceeded."), { name: "TimeoutError" });
+      assert.equal(isTargetNavigationError(timeoutErr), true);
+      assert.equal(isTargetNavigationError(new Error(raw)), true);
+      assert.equal(isTargetNavigationError(new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at http://nx.invalid/")), true);
+      assert.equal(isTargetNavigationError(new Error("Refusing symlinked output path '--out'")), false);
+      assert.equal(isTargetNavigationError(new TypeError("page.goto: net::ERR_X")), false, "a programming error is never swallowed");
+      const seen = [];
+      const fakeAudit = async (t, i) => {
+        await new Promise((r) => setTimeout(r, 5));
+        if (t === "down") throw new Error(raw);
+        if (t === "slow") throw timeoutErr;
+        seen.push([t, i]);
+      };
+      for (const concurrency of [1, 3]) {
+        seen.length = 0;
+        const un = await runTargetsIsolated(["a", "down", "b", "slow", "c"], fakeAudit, { concurrency });
+        assert.deepEqual(seen.map((x) => x[0]).sort(), ["a", "b", "c"], `concurrency ${concurrency}: the other targets still run`);
+        assert.deepEqual(un.map((u) => [u.index, u.target]), [[1, "down"], [3, "slow"]]);
+        assert.equal(un[0].reason, "page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/");
+        assert.equal(un[1].reason, "page.goto: Timeout 30000ms exceeded.");
+      }
+      await assert.rejects(runTargetsIsolated(["a", "bug"], async (t) => { if (t === "bug") throw new TypeError("x is undefined"); }), TypeError);
+      await assert.rejects(runTargetsIsolated(["down"], fakeAudit, { isolate: false }), /ERR_CONNECTION_REFUSED/, "--cdp keeps failing the whole run");
     }
     // B4b/B4c (0.18.1): reversible down-event effects pass, undecidable ones go to review; UA-painted inputs keep their boundary.
     {

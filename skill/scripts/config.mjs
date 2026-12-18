@@ -393,8 +393,9 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   if (!existsSync(file)) fail(seen[seen.length - 1] || file, `extended config not found: ${file}`);
   const own = readOne(file);
   const parents = own.extends === undefined ? [] : Array.isArray(own.extends) ? own.extends : [own.extends];
-  // ignoreDirs / customRuleDirs: the absolute directory of the config that declared each entry of ignores / customRules.
-  let merged = { rules: {}, ignores: [], ignoreDirs: [], vendored: [], locked: [], lockedBy: {}, lockSources: {}, sources: [], customRules: [], customRuleDirs: [] };
+  // ignoreDirs / vendoredDirs / customRuleDirs: the absolute directory of the config that declared each entry of ignores /
+  // vendored / customRules.
+  let merged = { rules: {}, ignores: [], ignoreDirs: [], vendored: [], vendoredDirs: [], locked: [], lockedBy: {}, lockSources: {}, sources: [], customRules: [], customRuleDirs: [] };
   let maxSubDepth = 0;
   for (const spec of parents) {
     if (typeof spec !== "string" || !spec) fail(file, `"extends" must be a string or an array of strings`);
@@ -410,6 +411,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     // Custom rules merge by id; a later parent may not redefine one an earlier parent locked.
     const parentCustom = mergeCustomRules(merged.customRules, parent.customRules, merged.locked, merged.lockedBy, (msg) => fail(file, msg));
     const parentIgnores = appendUniqueGlobs(merged.ignores, merged.ignoreDirs, parent.ignores, parent.ignoreDirs);
+    const parentVendored = appendUniqueGlobs(merged.vendored, merged.vendoredDirs, parent.vendored, parent.vendoredDirs);
     merged = {
       ...merged,
       ...parent,
@@ -418,7 +420,8 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
       rules: { ...merged.rules, ...parent.rules },
       ignores: parentIgnores.globs,
       ignoreDirs: parentIgnores.dirs,
-      vendored: appendUnique(merged.vendored, parent.vendored),
+      vendored: parentVendored.globs,
+      vendoredDirs: parentVendored.dirs,
       locked: appendUnique(merged.locked, parent.locked),
       lockedBy: { ...merged.lockedBy, ...parent.lockedBy },
       lockSources: mergeLockSources(merged.lockSources, parent.lockSources),
@@ -432,6 +435,8 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   const allCustom = mergeCustomRules(merged.customRules, ownCustom, merged.locked, merged.lockedBy, (msg) => fail(file, msg));
   const ownIgnores = own.ignores || [];
   const allIgnores = appendUniqueGlobs(merged.ignores, merged.ignoreDirs, ownIgnores, ownIgnores.map(() => ownDir));
+  const ownVendored = own.vendored || [];
+  const allVendored = appendUniqueGlobs(merged.vendored, merged.vendoredDirs, ownVendored, ownVendored.map(() => ownDir));
   const out = {
     ...merged,
     ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
@@ -440,7 +445,8 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     customRuleDirs: customRuleDirsOf(allCustom, [merged.customRules, merged.customRuleDirs], [ownCustom, ownCustom.map(() => ownDir)]),
     ignores: allIgnores.globs,
     ignoreDirs: allIgnores.dirs,
-    vendored: appendUnique(merged.vendored, own.vendored || []),
+    vendored: allVendored.globs,
+    vendoredDirs: allVendored.dirs,
     locked: appendUnique(merged.locked, own.locked || []),
     lockedBy: { ...Object.fromEntries((own.locked || []).map((n) => [n, file])), ...merged.lockedBy },
     lockSources: mergeLockSources(merged.lockSources, Object.fromEntries((own.locked || []).map((n) => [n, [file]]))),
@@ -476,7 +482,7 @@ export function loadConfig(startDir, opts = {}) {
     }
   }
   const c = loadChain(file, [], boundaryReal);
-  // Globs of `ignores` and of customRules[].files / .ignores are relative to the directory of the config that declared
+  // Globs of `ignores`, `vendored` and customRules[].files / .ignores are relative to the directory of the config that declared
   // them. A config reached through `extends` from another directory gets a `bases` array property on the array: per
   // entry, that directory relative to this config's directory ("" for this one). JSON (the hash, every report) does not
   // see array properties, and structured clone (worker payloads) keeps them.
@@ -497,7 +503,7 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.maxFileSize !== undefined ? { maxFileSize: c.maxFileSize } : {}),
     ...(c.allowFloorWaivers !== undefined ? { allowFloorWaivers: c.allowFloorWaivers } : {}),
     // Present only when set, so the hash of every config without them is unchanged.
-    ...(c.vendored.length > 0 ? { vendored: c.vendored } : {}),
+    ...(c.vendored.length > 0 ? { vendored: withBases(c.vendored, c.vendoredDirs) } : {}),
     ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
@@ -505,7 +511,14 @@ export function loadConfig(startDir, opts = {}) {
     // Present only when some config declares custom rules, so the hash of every other config is unchanged.
     ...(c.customRules.length > 0 ? { customRules: withBases(c.customRules, c.customRuleDirs) } : {}),
   };
-  const hash = createHash("sha256").update(JSON.stringify(effective)).digest("hex").slice(0, 12);
+  // The bases change what the globs match, so a chain that has any is hashed with them (as "/"-separated paths, the same
+  // on every OS); a single config file has none and keeps the hash of its plain JSON.
+  const hashBases = {};
+  for (const k of ["ignores", "vendored", "customRules"]) {
+    if (Array.isArray(effective[k]?.bases)) hashBases[k] = effective[k].bases.map((b) => b.split(sep).join("/"));
+  }
+  const hashInput = Object.keys(hashBases).length > 0 ? JSON.stringify([effective, hashBases]) : JSON.stringify(effective);
+  const hash = createHash("sha256").update(hashInput).digest("hex").slice(0, 12);
   const loaded = { path: file, sources: c.sources, hash, ...effective };
   Object.defineProperty(loaded, "lockSources", { value: c.lockSources, enumerable: false, configurable: true, writable: true });
   return loaded;
@@ -951,7 +964,8 @@ function runSelfTest() {
     w("repo/dsaf.config.json", { extends: "./org", vendored: ["src/gen/**"], gateVendored: false });
     {
       const vc = loadConfig(join(root, "repo"));
-      assert.deepEqual(vc.vendored, ["vendor/**", "src/gen/**"]);
+      assert.deepEqual([...vc.vendored], ["vendor/**", "src/gen/**"]);
+      assert.deepEqual(vc.vendored.bases, ["org", ""], "org/dsaf.config.json's glob stays relative to org/");
       assert.equal(vc.gateVendored, false);
     }
     w("repo/dsaf.config.json", { vendored: "vendor/**" });
@@ -1435,6 +1449,21 @@ function runSelfTest() {
       assert.equal(ig("legacy/a.css"), true, "parent glob packages/web/legacy/** covers the leaf's legacy/");
       assert.equal(ig("gen/a.css"), true, "an anchored parent glob covers the leaf's gen/");
       assert.equal(ig("src/a.css"), false, "control");
+      writeFileSync(join(gb, "dsaf.config.json"), JSON.stringify({ vendored: ["packages/web/gen/**"] }));
+      writeFileSync(join(gb, "packages", "web", "dsaf.config.json"), JSON.stringify({ extends: "../..", vendored: ["gen/**"] }));
+      const vLeaf = loadConfig(join(gb, "packages", "web"));
+      assert.deepEqual([...vLeaf.vendored], ["packages/web/gen/**", "gen/**"]);
+      assert.deepEqual(vLeaf.vendored.bases, [up, ""], "inherited vendored globs carry their config's directory");
+      assert.equal(loadConfig(gb).vendored.bases, undefined, "a single config file gets no vendored bases");
+      // Moving an inherited glob into the extending config changes what it matches, so it changes the hash too.
+      writeFileSync(join(gb, "dsaf.config.json"), JSON.stringify({ ignores: ["legacy/**"] }));
+      writeFileSync(join(gb, "packages", "web", "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+      const inheritedHash = loadConfig(join(gb, "packages", "web")).hash;
+      writeFileSync(join(gb, "packages", "web", "dsaf.config.json"), JSON.stringify({ ignores: ["legacy/**"] }));
+      const inlineCfg = loadConfig(join(gb, "packages", "web"));
+      assert.equal(inlineCfg.ignores.bases, undefined);
+      assert.notEqual(inheritedHash, inlineCfg.hash, "an inherited glob and the same glob written inline hash differently");
+      assert.equal(inlineCfg.hash, createHash("sha256").update(JSON.stringify({ rules: {}, ignores: ["legacy/**"], locked: [] })).digest("hex").slice(0, 12), "single-file hash is the plain JSON hash");
       assert.equal(ignoreMatcher({ ignores: ["/dist/**"] })("dist/a.css"), true, "a leading / anchors at the config directory");
       assert.equal(ignoreMatcher({ ignores: ["*.css"] })("x/a.css"), false, "*.css matches the top level only");
       assert.equal(ignoreMatcher({ ignores: ["**/*.css"] })("x/a.css"), true);

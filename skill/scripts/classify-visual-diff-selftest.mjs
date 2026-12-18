@@ -3465,6 +3465,28 @@ export function runSelfTest({
         mk("src/Button.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n+  <button disabled>Save changes</button>\n </div>;\n")
       );
       assert.notEqual(textEdit.bucket, "interaction-affecting", "r13 control: text edit keeps disabled on the same button");
+      // Audit r13-3: ordinary context lines do not move the owner, and an inserted sibling does not shift element identity.
+      const cssPastContext = classifyVisualDiff(
+        mk("src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n   color: red;\n+  pointer-events: none;\n }\n")
+      );
+      assert.notEqual(cssPastContext.bucket, "interaction-affecting", "r13-3 control: declaration reordered past a context line in one rule");
+      const attrPastContext = classifyVisualDiff(
+        mk("src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <button\n-  disabled\n   onClick={x}\n+  disabled\n >Save</button>;\n")
+      );
+      assert.notEqual(attrPastContext.bucket, "interaction-affecting", "r13-3 control: attribute reordered past a context attribute in one element");
+      const insertSibling = classifyVisualDiff(
+        mk("src/B.tsx", '@@ -1,3 +1,4 @@\n export const A = () => <div>\n-  <input disabled className="a" />\n+  <input className="n" />\n+  <input disabled className="b" />\n </div>;\n')
+      );
+      assert.notEqual(insertSibling.bucket, "interaction-affecting", "r13-3 control: new sibling inserted before an edited disabled input");
+      const twPastSibling = classifyVisualDiff(
+        mk("src/B.tsx", '@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button className="pointer-events-none">a</button>\n   <span>x</span>\n+  <button className="pointer-events-none">a</button>\n </div>;\n')
+      );
+      assert.notEqual(twPastSibling.bucket, "interaction-affecting", "r13-3 control: element moved past an unrelated sibling keeps its utilities");
+      // A move between two multi-line openers with the same text is still a move to another element.
+      const multiLineMove = classifyVisualDiff(
+        mk("src/B.tsx", "@@ -1,8 +1,8 @@\n export const A = () => <div>\n   <button\n-    disabled\n   >Save</button>\n   <button\n+    disabled\n   >Cancel</button>\n </div>;\n")
+      );
+      assert.equal(multiLineMove.bucket, "interaction-affecting", "r13-3: disabled moved between two multi-line <button openers");
     }
 
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);

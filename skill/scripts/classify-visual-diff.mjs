@@ -7402,27 +7402,45 @@ function multisetSymmetricDiff(removedItems, addedItems, keyFn) {
 }
 
 /**
- * Owner identity of each changed line in one side of a hunk: `anchor` is the nearest preceding non-blank context line or
- * block opener (a line ending in `{`, such as a CSS selector), trimmed; `tag` the first markup tag on the line; `ord` the
- * line's position among changed lines with the same anchor and tag. Moving `pointer-events: none` to another selector, or
- * `disabled` from one <button> to its sibling, changes that identity, so the move is not cancelled as a no-op.
+ * Owner identity of each changed line in one side of a hunk. `anchor` is the nearest preceding block opener on that
+ * side: a line ending in `{` (a CSS selector, an at-rule, a JS block) or a line whose last markup tag is left open
+ * (`<button` with its attributes on the following lines), numbered by how often the same opener text appeared before
+ * it. Ordinary context lines (`color: red;`, `<span>x</span>`, `onClick={x}`) never move the anchor, so reordering a
+ * declaration or attribute inside one rule or element stays a no-op. `tag` is the first markup tag on the line and `ord`
+ * the line's position among element openers with the same anchor and tag (context openers included, so both sides count
+ * the same siblings). Moving `pointer-events: none` to another selector, or `disabled` from one <button> to its
+ * sibling, changes that identity, so the move is not cancelled as a no-op. `counts` holds the opener totals per
+ * anchor and tag, so a caller can tell when siblings were inserted or removed and positions are not comparable.
  */
+function isUnclosedMarkupOpener(t) {
+  const opens = [...t.matchAll(/<\s*([A-Za-z][\w.:-]*)/g)];
+  if (opens.length === 0) return false;
+  const last = opens[opens.length - 1];
+  return !/>/.test(t.slice(last.index + last[0].length).replace(/=>/g, ""));
+}
+
 function annotateChangedLineOwners(stream, hunkContext) {
   const owners = new Map();
-  const ordCounts = new Map();
+  const counts = new Map();
+  const openerSeen = new Map();
   let anchor = String(hunkContext || "").trim();
   for (const l of stream) {
     const t = String(l.text ?? "").trim();
-    if (l.kind !== " ") {
-      const tag = (/<\s*([A-Za-z][\w.:-]*)/.exec(t) || [])[1] || "";
+    const tag = (/<\s*([A-Za-z][\w.:-]*)/.exec(t) || [])[1] || "";
+    let ord = 0;
+    if (tag) {
       const ordKey = `${anchor}\u0000${tag}`;
-      const ord = ordCounts.get(ordKey) || 0;
-      ordCounts.set(ordKey, ord + 1);
-      owners.set(l.line, { anchor, tag, ord });
+      ord = counts.get(ordKey) || 0;
+      counts.set(ordKey, ord + 1);
     }
-    if (t && (l.kind === " " || /\{\s*$/.test(t))) anchor = t;
+    if (l.kind !== " ") owners.set(l.line, { anchor, tag, ord });
+    if (t && (/\{\s*$/.test(t) || isUnclosedMarkupOpener(t))) {
+      const seen = openerSeen.get(t) || 0;
+      openerSeen.set(t, seen + 1);
+      anchor = `${t}\u0000${seen}`;
+    }
   }
-  return owners;
+  return { owners, counts };
 }
 
 /* ---------- Main Classifier Engine ---------- */
@@ -7469,12 +7487,16 @@ export function classifyVisualDiff(diffText, opts = {}) {
 
       const oldOwners = annotateChangedLineOwners(oldStream, hunk.context);
       const newOwners = annotateChangedLineOwners(newStream, hunk.context);
-      const withOwner = (ev, owners) => {
-        const o = owners.get(ev.line) || { anchor: "", tag: "", ord: 0 };
-        return { ...ev, ownerAnchor: o.anchor, ownerElement: `${o.anchor}\u0000${o.tag}\u0000${o.ord}` };
+      // Element identity uses the sibling position only when both sides hold the same number of openers with that anchor
+      // and tag; after an inserted or removed sibling, positions shift, so the identity falls back to anchor and tag.
+      const withOwner = (ev, side, other) => {
+        const o = side.owners.get(ev.line) || { anchor: "", tag: "", ord: 0 };
+        const ordKey = `${o.anchor}\u0000${o.tag}`;
+        const ordPart = (side.counts.get(ordKey) || 0) === (other.counts.get(ordKey) || 0) ? String(o.ord) : "*";
+        return { ...ev, ownerAnchor: o.anchor, ownerElement: `${o.anchor}\u0000${o.tag}\u0000${ordPart}` };
       };
-      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwners));
-      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwners));
+      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwners, newOwners));
+      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwners, oldOwners));
 
       // Cancel lines that are whitespace-only moves inside the same owner (selector / block / context line) of the hunk.
       // A line moved under a different owner is a real change: `pointer-events: none` moved to another selector.
