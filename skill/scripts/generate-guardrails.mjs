@@ -15518,7 +15518,7 @@ const DEFAULT_GUARDRAILS_REL_DIR = ".dsaf-guardrails";
  * separators. An --out outside the target (a temporary directory that a caller copies from, or another tree) keeps
  * the default `.dsaf-guardrails`, the location `dsaf setup` and `dsaf update` install to.
  */
-export function guardrailsRelDir(absTarget, absOut) {
+function guardrailsRelDir(absTarget, absOut) {
   const rel = relative(absTarget, absOut);
   if (rel === "") return ".";
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return DEFAULT_GUARDRAILS_REL_DIR;

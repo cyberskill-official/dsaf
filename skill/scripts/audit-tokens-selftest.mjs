@@ -1185,6 +1185,42 @@ export function runSelfTest({
       const qRes = scanTarget(qDir);
       assert.equal(qRes.drift.colorTokenRefs, want, `${name}: ${want} colour var() ref(s): ${JSON.stringify(qRes.drift)}`);
     }
+    // Audit r13 round 11: `?.` / `??` inside a ternary branch no longer hide the ternary, nested ternaries are dropped
+    // whole, and the non-colour controls stay at 0.
+    const r13TStyle = (body) => `export const A = ({ ok, a, b, c, d, e, f, x, theme, primary, base, fn }) => <div style={{ ${body} }} />;\n`;
+    const r13TCases = [
+      ["simple", r13TStyle(`color: ok ? primary : "var(--b)"`), 1],
+      ["tpl-before", r13TStyle("color: `${a ? 'x' : 'y'}`, background: \"var(--b)\""), 1],
+      ["tpl-in-branch", r13TStyle("color: ok ? `x${a ? 1 : 2}` : \"var(--b)\""), 1],
+      ["string-q-in-branch", r13TStyle(`color: ok ? "a?" : "var(--b)"`), 1],
+      ["regex-literal", r13TStyle(`color: /a?b:/.test(x) ? "var(--b)" : "y"`), 1],
+      ["nested-cond", r13TStyle(`color: a ? b ? c : d : "var(--b)"`), 1],
+      ["nested-else", r13TStyle(`color: a ? b : c ? d : "var(--b)"`), 1],
+      ["nested-paren", r13TStyle(`color: a ? (b ? c : d) : "var(--b)"`), 1],
+      ["nested-chain", r13TStyle(`color: a ? b : c ? d : e ? f : "var(--b)"`), 1],
+      ["multiline", r13TStyle(`\n  color: ok\n    ? primary\n    : "var(--b)"\n`), 1],
+      ["spread-before", r13TStyle(`...base, color: ok ? x : "var(--b)"`), 1],
+      ["spread-ternary", r13TStyle(`...(ok ? a : b), color: "var(--b)"`), 1],
+      ["optchain-in-branch", r13TStyle(`color: ok ? theme?.primary : "var(--b)"`), 1],
+      ["nullish-in-branch", r13TStyle(`color: ok ? a ?? b : "var(--b)"`), 1],
+      ["optchain-in-cond", r13TStyle(`color: a?.ok ? x : "var(--b)"`), 1],
+      ["call-comma-branch", r13TStyle(`color: ok ? fn(a, b) : "var(--b)"`), 1],
+      ["padding-ternary", r13TStyle(`padding: ok ? x : "var(--b)"`), 0],
+      ["padding-multiline", r13TStyle(`\n  padding: ok\n    ? 4\n    : "var(--b)"\n`), 0],
+      ["padding-spread-ternary", r13TStyle(`...(ok ? a : b), padding: "var(--b)"`), 0],
+      ["padding-after-optchain", r13TStyle(`color: a?.c, padding: "var(--b)"`), 0],
+      ["padding-call-comma", r13TStyle(`padding: ok ? fn(a, b) : "var(--b)"`), 0],
+      ["padding-regex", r13TStyle(`width: /a?b/.test(x) ? 1 : 2, padding: "var(--b)"`), 0],
+      ["padding-optchain-cond", r13TStyle(`padding: a?.ok ? x : "var(--b)"`), 0],
+      ["padding-nested-optchain", r13TStyle(`padding: ok ? theme?.p : "var(--b)"`), 0],
+    ];
+    for (const [name, src, want] of r13TCases) {
+      const tqDir = join(scratch, `r13-t-${name}`);
+      mkdirSync(join(tqDir, "src"), { recursive: true });
+      writeFileSync(join(tqDir, "src", "a.jsx"), src);
+      const tqRes = scanTarget(tqDir);
+      assert.equal(tqRes.drift.colorTokenRefs, want, `${name}: ${want} colour var() ref(s): ${JSON.stringify(tqRes.drift)}`);
+    }
     // Audit r13 round 5: only `${...}` is crossed; a plain `}` (a function body here) ends the look-back, so the typed
     // `color:` parameter before it does not make a later non-colour var() a colour ref.
     const r13BodyDir = join(scratch, "r13-body-brace");

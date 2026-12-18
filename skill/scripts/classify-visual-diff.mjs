@@ -7771,7 +7771,7 @@ function buildOwnerTree(stream, hunkContext) {
     let owner = top();
     let elem = null;
     if (first) {
-      elem = newNode(top(), { kind: "markup", line: l.line, changed: l.kind !== " ", group: `<${first[1]}`, text: stripInteractionForIdentity(t), full: normalizeOwnerText(t), closeTag: null, inOpener: false });
+      elem = newNode(top(), { kind: "markup", line: l.line, changed: l.kind !== " ", group: `<${first[1]}`, text: stripInteractionForIdentity(t), full: normalizeOwnerText(t), ctxFull: normalizeOwnerText(t), closeTag: null, inOpener: false });
       owner = elem;
     } else if (!(top().kind === "markup" && top().inOpener) && /^[^{}<>]+\{[^{}]*\}\s*;?$/.test(t)) {
       // Not inside a multi-line opener: there `disabled={busy}` is an attribute, not a single-line rule (audit r13-7).
@@ -7780,6 +7780,11 @@ function buildOwnerTree(stream, hunkContext) {
       // Re-collapse after joining: a stripped attribute line must leave no trace (an extra space) in the identity.
       top().text = normalizeOwnerText(`${top().text} ${stripInteractionForIdentity(t)}`);
       top().full = normalizeOwnerText(`${top().full} ${t}`);
+      top().ctxFull = normalizeOwnerText(`${top().ctxFull} ${t}`);
+    } else if (top().kind === "brace" && top().attrHost && t) {
+      // Audit r13-11: a multi-line attribute object (`style={{` ... `}}>`) inside an opener: its lines belong to the
+      // brace, but the element's interaction context must read them (`pointerEvents: 'none'`).
+      top().attrHost.ctxFull = normalizeOwnerText(`${top().attrHost.ctxFull} ${t}`);
     }
     lineOwners.set(l.line, owner);
     (owner.owned ||= []).push(normalizeOwnerText(t));
@@ -7803,7 +7808,10 @@ function buildOwnerTree(stream, hunkContext) {
         stack.push(elem);
       }
     }
-    if (/\{\s*$/.test(t)) stack.push(newNode(top(), { kind: "brace", group: `{${t}` }));
+    if (/\{\s*$/.test(t)) {
+      const host = top().kind === "markup" && top().inOpener ? top() : top().kind === "brace" ? top().attrHost : null;
+      stack.push(newNode(top(), { kind: "brace", group: `{${t}`, attrHost: host || null }));
+    }
   }
   return { root, lineOwners };
 }
@@ -7927,30 +7935,128 @@ function isContextUtility(tok) {
   return /(?:pointer-events-none|invisible|collapse|hidden|none)\]?!?$/.test(tok);
 }
 
-// An inline style that takes interaction away from descendants, as CSS (`pointer-events: none`) or a JSX / Vue style
-// object (`pointerEvents: "none"`, `'pointer-events': 'none'`): pointer-events none, visibility hidden or collapse,
-// display none.
-const CONTEXT_STYLE_RE =
-  /(?:pointer-?events|pointerEvents)['"]?\s*:\s*['"`]?\s*none\b|visibility['"]?\s*:\s*['"`]?\s*(?:hidden|collapse)\b|display['"]?\s*:\s*['"`]?\s*none\b/i;
+// Audit r13-10 / r13-11: an inline style that takes interaction away from descendants, as CSS (`pointer-events: none`)
+// or a JSX / Vue style object (`pointerEvents: "none"`, `'pointer-events': 'none'`): pointer-events none, visibility
+// hidden or collapse, display none. The keyword may sit anywhere in the value up to the next top-level `,`, `;` or `}`,
+// so a ternary (`busy ? 'none' : 'auto'`) or a breakpoint object (`{ xs: 'none', md: 'block' }`) counts.
+const CONTEXT_STYLE_KEY_RE = /(?<![\w-])(pointer-?events|visibility|display)['"]?\s*:/gi;
+function styleHasContext(value) {
+  const v = String(value);
+  CONTEXT_STYLE_KEY_RE.lastIndex = 0;
+  for (const m of v.matchAll(CONTEXT_STYLE_KEY_RE)) {
+    let depth = 0;
+    let quote = null;
+    let i = m.index + m[0].length;
+    for (; i < v.length; i++) {
+      const ch = v[i];
+      if (quote) {
+        if (ch === "\\") i++;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+      else if (ch === "{" || ch === "(" || ch === "[") depth++;
+      else if (ch === "}" || ch === ")" || ch === "]") {
+        if (depth === 0) break;
+        depth--;
+      } else if ((ch === "," || ch === ";") && depth === 0) break;
+    }
+    const val = v.slice(m.index + m[0].length, i);
+    const re = /^visibility$/i.test(m[1]) ? /\b(?:hidden|collapse)\b/i : /\bnone\b/i;
+    if (re.test(val)) return true;
+  }
+  return false;
+}
 
-/** The context attribute tokens of `text`: a style / sx / css attribute counts only when it holds CONTEXT_STYLE_RE. */
+/**
+ * The value of the attribute whose `=` is at or after `from` in `s`: a quoted string, a balanced `{...}` expression or a
+ * bare word. `complete` is false when the value runs past the text (a multi-line object cut at the line's end).
+ */
+function attrValueAt(s, from) {
+  let i = s.indexOf("=", from);
+  if (i === -1) return { value: "", complete: true };
+  i++;
+  while (i < s.length && /\s/.test(s[i])) i++;
+  const start = i;
+  const ch = s[i];
+  if (ch === '"' || ch === "'") {
+    const close = s.indexOf(ch, i + 1);
+    return close === -1 ? { value: s.slice(start), complete: false } : { value: s.slice(start, close + 1), complete: true };
+  }
+  if (ch === "{") {
+    let depth = 0;
+    let quote = null;
+    for (; i < s.length; i++) {
+      const c = s[i];
+      if (quote) {
+        if (c === "\\") i++;
+        else if (c === quote) quote = null;
+      } else if (c === '"' || c === "'" || c === "`") quote = c;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) return { value: s.slice(start, i + 1), complete: true };
+    }
+    return { value: s.slice(start), complete: false };
+  }
+  const m = /^[^\s>]*/.exec(s.slice(i));
+  return { value: m[0], complete: true };
+}
+
+/**
+ * The context attribute tokens of `text`: a style / sx / css attribute counts only when its value holds a context
+ * declaration (styleHasContext), or when the value is cut short or empty here (fail-safe: its body is not visible).
+ */
 function contextAttrTokens(text, push) {
+  const s = String(text);
   OWNER_CONTEXT_ATTR_RE.lastIndex = 0;
-  for (const m of String(text).matchAll(OWNER_CONTEXT_ATTR_RE)) {
+  for (const m of s.matchAll(OWNER_CONTEXT_ATTR_RE)) {
     const raw = m[0].trim();
-    if (/^(?:v-bind:|bind:|:)?(?:style|sx|css)\b/i.test(raw) && !CONTEXT_STYLE_RE.test(raw)) continue;
+    const styleAttr = /^((?:v-bind:|bind:|:)?(?:style|sx|css))\b/i.exec(raw);
+    if (styleAttr) {
+      const at = m.index + m[1].length + styleAttr[1].length;
+      if (!/^\s*=/.test(s.slice(at))) continue;
+      const { value, complete } = attrValueAt(s, at);
+      const blank = /^\{[\s{}]*\}$/.test(value);
+      if (complete && !blank && !styleHasContext(value)) continue;
+      push(`a:${normalizeOwnerText(`${styleAttr[1]}=${value}`).toLowerCase()}`);
+      continue;
+    }
     push(`a:${normalizeOwnerText(m[0]).toLowerCase()}`);
   }
 }
 
 function ancestorInteractionContext(node) {
-  const toks = new Set();
-  for (let a = node.parent; a; a = a.parent) {
-    if (a.kind !== "markup" || !a.full) continue;
-    contextAttrTokens(a.full, (t) => toks.add(t));
-    for (const tok of a.full.match(/[^\s"'`{}<>=]+/g) || []) if (isContextUtility(tok)) toks.add(`t:${tok}`);
+  return ancestorContextList(node).join("\u0001");
+}
+
+/** The interaction tokens one markup element gives its descendants: its context attributes and utilities. */
+function ownContextTokens(a) {
+  if (a.ownCtx) return a.ownCtx;
+  const toks = [];
+  if (a.kind === "markup" && a.full) {
+    const full = a.ctxFull ?? a.full;
+    contextAttrTokens(full, (t) => toks.push(t));
+    for (const tok of full.match(/[^\s"'`{}<>=]+/g) || []) if (isContextUtility(tok)) toks.push(`t:${tok}`);
   }
-  return [...toks].sort().join("\u0001");
+  a.ownCtx = toks;
+  return toks;
+}
+
+/**
+ * Audit r13-11: the sorted context tokens of a node's ancestors, memoized per node (`actx`), so deep nesting (thousands
+ * of unclosed openers) costs one pass over the tree instead of one walk to the root per element.
+ */
+function ancestorContextList(node) {
+  if (node.actx) return node.actx;
+  const chain = [];
+  let a = node;
+  for (; a && !a.actx; a = a.parent) chain.push(a);
+  let acc = a ? a.actx : [];
+  for (let k = chain.length - 1; k >= 0; k--) {
+    const n = chain[k];
+    const p = n.parent;
+    const own = p ? ownContextTokens(p) : [];
+    n.actx = own.length === 0 || own.every((t) => acc.includes(t)) ? acc : [...new Set([...acc, ...own])].sort();
+    acc = n.actx;
+  }
+  return node.actx;
 }
 
 /** Index of the `>` that ends the opener starting at `start` (outside quotes and braces), or the text's length. */
@@ -7995,8 +8101,9 @@ function openerContextList(node) {
     const n = chain[k];
     let own = [];
     if (n.kind === "markup" && n.full) {
-      const st = n.full.indexOf("<");
-      if (st !== -1) own = openerContextTokens(n.full.slice(st, openerEndAt(n.full, st) + 1));
+      const full = n.ctxFull ?? n.full;
+      const st = full.indexOf("<");
+      if (st !== -1) own = openerContextTokens(full.slice(st, openerEndAt(full, st) + 1));
     }
     n.octx = own.length === 0 ? acc : [...new Set([...acc, ...own])].sort();
     acc = n.octx;
@@ -8041,10 +8148,14 @@ function changedLineElements(stream, tree) {
       // A multi-line opener continues past the line: its whole text is the owner's (the line's first element).
       let opener = t.slice(m.index, end + 1);
       if (end >= t.length && node.full) {
-        const st = node.full.indexOf("<");
-        if (st !== -1) opener = node.full.slice(st, openerEndAt(node.full, st) + 1);
+        const full = node.ctxFull ?? node.full;
+        const st = full.indexOf("<");
+        if (st !== -1) opener = full.slice(st, openerEndAt(full, st) + 1);
       }
-      out.push({ name: m[2], ident: markupTagIdentityAt(t, m.index), ctx: ctx.join("\u0001"), line: l.line, interactive: elementInteractivity(m[2], opener) });
+      const ident = markupTagIdentityAt(t, m.index);
+      // Audit r13-11: the identity without its tag name, so `<a href="/x">Go` and `<Link href="/x">Go` match.
+      const sident = ident.replace(/^<[A-Za-z][\w.:-]*/, "<");
+      out.push({ name: m[2], ident, sident, ctx: ctx.join("\u0001"), line: l.line, interactive: elementInteractivity(m[2], opener) });
       const selfClosing = t[end - 1] === "/" || OWNER_VOID_TAGS.has(m[2].toLowerCase());
       if (!selfClosing) {
         const own = openerContextTokens(t.slice(m.index, end + 1));
@@ -8067,18 +8178,22 @@ function changedLineElements(stream, tree) {
  * changed element of that name on the other side, and reported unless all of them share its context.
  */
 /**
- * Audit r13-10: whether an element is interactive by itself: true for button, a[href], input, select, textarea, summary,
- * details or any element with an event handler or tabindex; false for another lower-case HTML tag; null for a component
- * (`Button`, `Link`), whose behaviour is unknown.
+ * Audit r13-10 / r13-11: whether an element is interactive by itself: true for button, a[href] (or xlink:href), area[href],
+ * input, select, textarea, summary, details, label, video / audio with controls, a contenteditable element or any element
+ * with an event handler or tabindex; false for another lower-case HTML tag; null for a component (`Button`, `Link`),
+ * whose behaviour is unknown.
  */
-const INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "summary", "details"]);
+const INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "summary", "details", "label"]);
+const HREF_ATTR_RE = /(?:^|\s)(?::|v-bind:)?(?:xlink:href|xlinkHref|href)\b/;
 function elementInteractivity(name, opener) {
   const o = String(opener || "");
   if (/(?:^|[\s<])(?:on[A-Z][A-Za-z]*|onclick|onkeydown|onkeyup|onchange|oninput|onsubmit|@[\w.:-]+|v-on:[\w.:-]+|on:[\w.:-]+|tabindex|tabIndex)\s*=/.test(o)) return true;
+  if (/(?:^|\s)(?::|v-bind:)?content[Ee]ditable(?!\s*=\s*(?:["']false["']|\{\s*false\s*\}|false\b))(?=[\s=/>]|$)/.test(o)) return true;
   if (!/^[a-z]/.test(name) || name.includes("-")) return null;
   const n = name.toLowerCase();
   if (INTERACTIVE_TAGS.has(n)) return true;
-  if (n === "a") return /(?:^|\s)(?::|v-bind:)?href\b/.test(o);
+  if (n === "a" || n === "area") return HREF_ATTR_RE.test(o);
+  if (n === "video" || n === "audio") return /(?:^|\s)(?::|v-bind:)?controls\b/.test(o);
   return false;
 }
 
@@ -8105,40 +8220,55 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
     }
   };
   cancel((e) => `${e.ident}\u0000${e.ctx}`);
-  cancel((e) => `${e.name}\u0000${e.ctx}`);
+  // Audit r13-11: an `<a>` that gains or loses its href is not the same element by name alone.
+  cancel((e) => `${e.name}\u0000${e.ctx}\u0000${e.name === "a" ? e.interactive : ""}`);
   const moves = [];
-  // Audit r13-10: an element whose tag changed between an interactive one (button, a[href], input, a handler or
-  // tabindex) and a non-interactive HTML tag (div, span) in one context, paired in order. A component on either side
-  // (`button` -> `Button`) is unknown and is left to the context check below.
+  // Audit r13-10 / r13-11: an element whose tag changed in one context, between an interactive one (button, a[href],
+  // input, a handler or tabindex) and a non-interactive HTML tag (div, span), or an `<a>` that gained or lost its href.
+  // Leftovers in one context pair first by identity without the tag name, then in order only when both sides hold as
+  // many; a component (`Link`, interactivity unknown) takes part, so `a` -> `Link` consumes the `a`, but is not reported.
+  // An element deleted or added with no counterpart is not a tag change.
   {
-    // Leftovers per context with a cursor past the taken ones; a same-name leftover in one context cannot remain on
-    // both sides (the name pass cancelled it), so the scan stays linear.
-    const oldByCtx = new Map();
-    for (const x of olds) {
-      if (x.done || x.interactive === null) continue;
-      if (!oldByCtx.has(x.ctx)) oldByCtx.set(x.ctx, { list: [], at: 0 });
-      oldByCtx.get(x.ctx).list.push(x);
-    }
-    for (const e of news) {
-      if (e.done || e.interactive === null) continue;
-      const b = oldByCtx.get(e.ctx);
-      if (!b) continue;
-      while (b.at < b.list.length && b.list[b.at].done) b.at++;
-      let o = null;
-      for (let k = b.at; k < b.list.length; k++) {
-        const x = b.list[k];
-        if (!x.done && x.name !== e.name) {
-          o = x;
-          break;
-        }
+    const groupByCtx = (list) => {
+      const m = new Map();
+      for (const x of list) {
+        if (x.done) continue;
+        if (!m.has(x.ctx)) m.set(x.ctx, []);
+        m.get(x.ctx).push(x);
       }
-      if (!o) continue;
+      return m;
+    };
+    const oG = groupByCtx(olds);
+    const nG = groupByCtx(news);
+    // An element whose tag-less identity appears on the other side in any context is that element (moved or renamed),
+    // so the in-order pairing below must not hand it to an unrelated element.
+    const oS = new Set(olds.filter((x) => !x.done).map((x) => x.sident));
+    const nS = new Set(news.filter((x) => !x.done).map((x) => x.sident));
+    const pair = (o, e) => {
       o.done = true;
       e.done = true;
-      if (o.interactive === e.interactive) continue;
-      if (reported.has(`o${o.line}`) && reported.has(`n${e.line}`)) continue;
+      if (o.interactive === null || e.interactive === null || o.interactive === e.interactive) return;
+      if (reported.has(`o${o.line}`) && reported.has(`n${e.line}`)) return;
       reported.add(`o${o.line}`).add(`n${e.line}`);
       moves.push({ oldLine: o.line, newLine: e.line, role: true, gains: e.interactive, fromTag: o.name, toTag: e.name });
+    };
+    for (const [ctx, ol] of oG) {
+      const nl = nG.get(ctx);
+      if (!nl) continue;
+      const pool = new Map();
+      for (const o of ol) {
+        if (!pool.has(o.sident)) pool.set(o.sident, { list: [], at: 0 });
+        pool.get(o.sident).list.push(o);
+      }
+      for (const e of nl) {
+        const b = pool.get(e.sident);
+        if (!b) continue;
+        while (b.at < b.list.length && b.list[b.at].done) b.at++;
+        if (b.at < b.list.length) pair(b.list[b.at], e);
+      }
+      const ro = ol.filter((x) => !x.done && !nS.has(x.sident));
+      const rn = nl.filter((x) => !x.done && !oS.has(x.sident));
+      if (ro.length === rn.length) for (let k = 0; k < ro.length; k++) pair(ro[k], rn[k]);
     }
   }
   // Nothing in the hunk sets an interaction context: no element can have moved between two.
@@ -8159,6 +8289,19 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
   const otherCtx = new Map();
   const check = (mine, theirLeft, theirAll, mineIsNew) => {
     const theirLeftAll = [...theirLeft.values()].flat();
+    // Audit r13-11: the other side's leftovers by identity without the tag name, each with a cursor past taken ones.
+    const bySident = new Map();
+    for (const c of theirLeftAll) {
+      if (!bySident.has(c.sident)) bySident.set(c.sident, { list: [], at: 0 });
+      bySident.get(c.sident).list.push(c);
+    }
+    // With exactly one leftover on each side, those two pair when they share their text or their attributes.
+    const lone =
+      mine.reduce((k, x) => k + (x.done ? 0 : 1), 0) === 1 && theirLeftAll.reduce((k, x) => k + (x.done ? 0 : 1), 0) === 1;
+    const parts = (x) => {
+      const gt = x.sident.indexOf(">");
+      return gt === -1 ? { attrs: x.sident.trim(), text: "" } : { attrs: x.sident.slice(0, gt).trim(), text: x.sident.slice(gt + 1).trim() };
+    };
     for (const e of mine) {
       if (e.done) continue;
       // A cursor per name skips leftovers already taken, so thousands of same-name elements stay linear.
@@ -8170,13 +8313,23 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
       if (!other) {
         const all = theirAll.get(e.name) || [];
         if (all.length === 0) {
-          // Audit r13-10: no element of this tag name on the other side (`a` -> `Link`, `button` -> `Button`): compare
-          // against the other side's leftovers of any name; one in this element's context is a rename in place.
-          const rest = theirLeftAll.filter((c) => !c.done);
-          if (rest.length === 0 || rest.some((c) => c.ctx === e.ctx)) continue;
-          other = rest[0];
+          // Audit r13-10 / r13-11: no element of this tag name on the other side (`a` -> `Link`, `button` -> `Button`):
+          // its counterpart is the other side's leftover with the same identity without the tag name, or the lone
+          // leftover sharing its text or attributes. One in this element's context is a rename in place; with no
+          // counterpart the element was deleted or added, not moved.
+          const b = bySident.get(e.sident);
+          if (b) while (b.at < b.list.length && b.list[b.at].done) b.at++;
+          other = b && b.at < b.list.length ? b.list[b.at] : null;
+          if (!other && lone) {
+            const c = theirLeftAll.find((x) => !x.done);
+            const pe = parts(e);
+            const pc = c ? parts(c) : null;
+            if (pc && ((pe.text !== "" && pe.text === pc.text) || (/\s/.test(pe.attrs) && pe.attrs === pc.attrs))) other = c;
+          }
+          if (!other) continue;
           other.done = true;
           e.done = true;
+          if (other.ctx === e.ctx) continue;
           const mv = mineIsNew
             ? { oldLine: other.line, newLine: e.line, from: other.ctx, to: e.ctx }
             : { oldLine: e.line, newLine: other.line, from: e.ctx, to: other.ctx };

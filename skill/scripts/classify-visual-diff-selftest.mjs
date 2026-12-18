@@ -3443,7 +3443,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3561,6 +3561,31 @@ export function runSelfTest({
         ["r13-10 isReadOnly added", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n+  <Input isReadOnly />\n-  <Input />\n </div>;\n", "interaction-affecting"],
         ["r13-10 isInert added", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n+  <Panel isInert>x</Panel>\n-  <Panel>x</Panel>\n </div>;\n", "interaction-affecting"],
         ["r13-10 link moved into an existing isDisabled fieldset", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <Fieldset isDisabled>\n+    <a href=\"/x\">Go</a>\n   </Fieldset>\n </div>;\n", "interaction-affecting"],
+        ["r13-11 rename fallback: icon deleted in a hidden container while a Badge is added elsewhere (control)", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <header>\n+  <Badge>New</Badge>\n   <div className=\"hidden md:flex\">\n-    <MenuIcon />\n   </div>\n </header>;\n", "appearance-only"],
+        ["r13-11 rename fallback: Spinner deleted in aria-hidden while an Avatar is added elsewhere (control)", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <div>\n   <span aria-hidden=\"true\">\n-    <Spinner />\n   </span>\n+  <Avatar user={u} />\n </div>;\n", "appearance-only"],
+        ["r13-11 <a href> renamed <Link to> with the same text and moved into an inert container", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div inert>\n+    <Link to=\"/x\">Go</Link>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-11 control: a -> Link with span -> strong, link first", "src/B.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <a href=\"/\">Go</a>\n-  <span>Hi</span>\n+  <Link href=\"/\">Go</Link>\n+  <strong>Hi</strong>\n </div>;\n", "appearance-only"],
+        ["r13-11 control: a -> Link with span -> strong on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <p>\n-  <a href=\"/\">Go</a> <span>Hi</span>\n+  <Link href=\"/\">Go</Link> <strong>Hi</strong>\n </p>;\n", "appearance-only"],
+        ["r13-11 control: link deleted while a div becomes a section", "src/B.tsx", "@@ -1,4 +1,3 @@\n export const A = () => <div>\n-  <a href=\"/b\">B</a>\n-  <div className=\"x\">t</div>\n+  <section className=\"x\">t</section>\n </div>;\n", "appearance-only"],
+        ["r13-11 control: button deleted while a div becomes a section", "src/B.tsx", "@@ -1,4 +1,3 @@\n export const A = () => <div>\n-  <button>B</button>\n-  <div className=\"x\">t</div>\n+  <section className=\"x\">t</section>\n </div>;\n", "appearance-only"],
+        ["r13-11 control: lone <a> renamed <Link>", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <nav>\n-  <a href=\"/x\">Go</a>\n+  <Link href=\"/x\">Go</Link>\n </nav>;\n", "appearance-only"],
+        ["r13-11 control: lone <div> changed to <section>", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <main>\n-  <div className=\"a\">x</div>\n+  <section className=\"a\">x</section>\n </main>;\n", "appearance-only"],
+        ["r13-11 link moved into a div with a multi-line style object (pointerEvents none)", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div style={{\n     pointerEvents: 'none',\n   }}>\n+    <a href=\"/x\">Go</a>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-11 link moved into a multi-line opener whose style object spans lines (display none)", "src/B.tsx", "@@ -1,9 +1,9 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div\n     style={{\n       display: 'none',\n     }}\n   >\n+    <a href=\"/x\">Go</a>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-11 control: link moved into a div with a multi-line style object (marginTop)", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div style={{\n     marginTop: 8,\n   }}>\n+    <a href=\"/x\">Go</a>\n   </div>\n </div>;\n", "logic-only"],
+        ["r13-11 link moved into a div with a ternary pointerEvents style", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div style={{ pointerEvents: busy ? 'none' : 'auto' }}>\n+    <a href=\"/x\">Go</a>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-11 link moved into a div with a ternary display style", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div style={{ display: open ? \"block\" : \"none\" }}>\n+    <a href=\"/x\">Go</a>\n   </div>\n </div>;\n", "interaction-affecting"],
+        ["r13-11 link moved into an MUI Box with a breakpoint display none", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <Box>\n-  <a href=\"/x\">Go</a>\n   <Box sx={{ display: { xs: 'none', md: 'block' } }}>\n+    <a href=\"/x\">Go</a>\n   </Box>\n </Box>;\n", "interaction-affecting"],
+        ["r13-11 control: link moved into a div styled with a display variable", "src/B.tsx", "@@ -1,5 +1,5 @@\n export const A = () => <div>\n-  <a href=\"/x\">Go</a>\n   <div style={{ display: noneOrBlock }}>\n+    <a href=\"/x\">Go</a>\n   </div>\n </div>;\n", "logic-only"],
+        ["r13-11 <a> gains href", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <nav>\n-  <a>Go</a>\n+  <a href=\"/x\">Go</a>\n </nav>;\n", "interaction-affecting"],
+        ["r13-11 <a> loses href", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <nav>\n-  <a href=\"/x\">Go</a>\n+  <a>Go</a>\n </nav>;\n", "interaction-affecting"],
+        ["r13-11 control: <a> href value changed", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <nav>\n-  <a href=\"/x\">Go</a>\n+  <a href=\"/y\">Go</a>\n </nav>;\n", "appearance-only"],
+        ["r13-11 svg <a xlink:href> changed to <g>", "src/A.html", "@@ -1,3 +1,3 @@\n <svg>\n-  <a xlink:href=\"#x\"><circle r=\"2\"/></a>\n+  <g><circle r=\"2\"/></g>\n </svg>\n", "interaction-affecting"],
+        ["r13-11 svg <g> changed to <a xlinkHref>", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const I = () => <svg>\n-  <g><circle r=\"2\" /></g>\n+  <a xlinkHref=\"#x\"><circle r=\"2\" /></a>\n </svg>;\n", "interaction-affecting"],
+        ["r13-11 <div> changed to <video controls>", "src/A.html", "@@ -1,3 +1,3 @@\n <main>\n-  <div>v</div>\n+  <video controls>v</video>\n </main>\n", "interaction-affecting"],
+        ["r13-11 control: <div> changed to <video> without controls", "src/A.html", "@@ -1,3 +1,3 @@\n <main>\n-  <div>v</div>\n+  <video>v</video>\n </main>\n", "appearance-only"],
+        ["r13-11 <p> changed to a contenteditable <div>", "src/A.html", "@@ -1,3 +1,3 @@\n <main>\n-  <p>v</p>\n+  <div contenteditable>v</div>\n </main>\n", "interaction-affecting"],
+        ["r13-11 <label> changed to <span>", "src/A.html", "@@ -1,3 +1,3 @@\n <form>\n-  <label for=\"q\">Q</label>\n+  <span>Q</span>\n </form>\n", "interaction-affecting"],
       ];
       for (const [label, file, body, expected] of OWNER_MATRIX) {
         const res = classifyVisualDiff(mk(file, body));
@@ -3568,6 +3593,24 @@ export function runSelfTest({
         if (expected === "interaction-affecting") {
           assert.ok(res.interactionAffectingReasons.length > 0, `owner matrix: ${label} names its reason`);
         }
+      }
+      // Audit r13-11: 16k links renamed and moved into an inert container, half under unclosed openers (thousands deep),
+      // plus 16k unrelated components: the ancestor context is memoized per node, so this stays linear.
+      {
+        const N = 16_000;
+        const L = [" <div>"];
+        for (let i = 0; i < N; i++) L.push(`-  <a href="/">a${i}</a>`);
+        L.push("   <div inert>");
+        for (let i = 0; i < N; i++) L.push(`+    <Link${i % 2 ? "" : "X"} href="/">a${i}</Link>`);
+        L.push("   </div>");
+        for (let i = 0; i < N; i++) L.push(`+  <Foo${i} />`);
+        L.push(" </div>");
+        const o = L.filter((l) => l[0] !== "+").length;
+        const n = L.filter((l) => l[0] !== "-").length;
+        const tDeep = performance.now();
+        const rDeep = classifyVisualDiff(mk("src/Deep.tsx", `@@ -1,${o} +1,${n} @@\n${L.join("\n")}\n`));
+        assert.equal(rDeep.bucket, "interaction-affecting", "r13-11: 16k links moved into an inert container");
+        assert.ok(performance.now() - tDeep < 3000, "r13-11: 16k renamed and deeply nested elements must classify in <3000ms");
       }
       const attrMove = classifyVisualDiff(mk(OWNER_MATRIX[1][1], OWNER_MATRIX[1][2]));
       assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)), "owner matrix: disabled move reports the added side");

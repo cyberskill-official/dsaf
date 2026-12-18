@@ -9325,12 +9325,18 @@ function valueAtIsColorBearing(surface, idx) {
   const { cut, decl } = declarationBefore(head);
   let prop = null;
   // A ternary's branch before `:` (`color: ok ? primary : "var(--b)"`) is not a property: `? ... :` spans are dropped.
-  // Only a ternary `?` counts: not optional chaining `?.`, not nullish `??`, not a `?` inside a quoted string
-  // (`url(a.png?v=1)`), and the span never crosses a `,` into the next declaration (`width: a?.w, color: ...`).
-  const declQuotesMasked = decl.replace(/(["'`])(?:(?!\1)[^\\\n]|\\.)*\1/g, (s) => s[0] + " ".repeat(s.length - 2) + s[0]);
+  // Only a ternary `?` counts: optional chaining `?.` and nullish `??` are blanked first (also inside a branch,
+  // `ok ? theme?.c : ...`), a `?` inside a quoted string (`url(a.png?v=1)`) is masked, and the span never crosses a `,`
+  // into the next declaration (`width: a?.w, color: ...`). Innermost spans go first and repeat until none is left, so
+  // a nested ternary (`a ? b ? c : d : e`) is dropped whole.
+  let masked = decl
+    .replace(/(["'`])(?:(?!\1)[^\\\n]|\\.)*\1/g, (s) => s[0] + " ".repeat(s.length - 2) + s[0])
+    .replace(/\?\?|\?\.(?!\d)/g, "  ");
   let declNoTernary = decl;
-  for (const m of declQuotesMasked.matchAll(/(?<!\?)\?(?![.?])[^?:;{},]*:/g)) {
-    declNoTernary = declNoTernary.slice(0, m.index) + " ".repeat(m[0].length) + declNoTernary.slice(m.index + m[0].length);
+  for (let m = /\?[^?:;{},]*:/.exec(masked); m; m = /\?[^?:;{},]*:/.exec(masked)) {
+    const blank = " ".repeat(m[0].length);
+    masked = masked.slice(0, m.index) + blank + masked.slice(m.index + m[0].length);
+    declNoTernary = declNoTernary.slice(0, m.index) + blank + declNoTernary.slice(m.index + m[0].length);
   }
   for (const m of declNoTernary.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
   // A template expression in value position (Svelte `color: {ok ? 'var(--a)' : 'var(--b)'}`): the property precedes the brace.

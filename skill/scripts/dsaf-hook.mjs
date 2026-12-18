@@ -461,9 +461,6 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
 
 const MDX_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 
-// openTagSelfCloses lives in lib/markup-core.mjs (ci-report.mjs shares it); re-exported for existing importers.
-export { openTagSelfCloses };
-
 /**
  * Project MDX onto Astro-style markup with identical offsets, keeping the JSX and HTML elements and their prose
  * children and blanking what is Markdown or module code: YAML frontmatter, `import`/`export` blocks, fenced code
@@ -11253,7 +11250,7 @@ function splitSelectorCompounds(branch) {
 // Reflex rules on source files that only the project token scan (`dsaf check`, `dsaf tokens`) reports: the hook leaves
 // them out (they run inside audit-tokens.mjs scanTarget, which imports this module). Listed in `dsaf hook --help` and
 // docs/cli-reference.md; dsaf-hook-selftest.mjs checks the help text and that the hook stays silent on them.
-export const HOOK_TOKEN_SCAN_ONLY_REFLEX_RULES = Object.freeze([
+const HOOK_TOKEN_SCAN_ONLY_REFLEX_RULES = Object.freeze([
   "dsaf/named-color",
   "dsaf/off-grid-spacing",
   "dsaf/off-scale-font-size",
