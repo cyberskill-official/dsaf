@@ -8189,6 +8189,18 @@ function styleObjectAboveHunk(stream) {
 function changedLineElements(stream, tree) {
   const out = [];
   const tagRe = /<(\/?)([A-Za-z][\w.:-]*)/g;
+  // Audit r13-20: an unpaired owner's nearest paired ancestor (cached per node, so linear); a paired owner is its own.
+  const anchorOf = (n) => {
+    const path = [];
+    let a = n;
+    while (a && a.unpaired && a.anchor === undefined) {
+      path.push(a);
+      a = a.parent;
+    }
+    const top = a?.unpaired ? a.anchor : a;
+    for (const p of path) p.anchor = top;
+    return n?.unpaired ? n.anchor : n;
+  };
   for (const l of stream) {
     if (l.kind === " ") continue;
     const t = String(l.text ?? "").trim();
@@ -8221,6 +8233,14 @@ function changedLineElements(stream, tree) {
       const ident = markupTagIdentityAt(t, m.index);
       // Audit r13-11: the identity without its tag name, so `<a href="/x">Go` and `<Link href="/x">Go` match.
       const sident = ident.replace(/^<[A-Za-z][\w.:-]*/, "<");
+      const fp = stack.length && stack[0].owner ? node : node.parent;
+      // Audit r13-20: for the text-flip backstop only, the flip parent when it paired across the sides, else (`u`) its
+      // nearest paired ancestor: a renamed wrapper or an `<li>` beside an added one leaves its children no shared parent.
+      // An unpaired parent with no paired markup ancestor keeps its own (one-sided) identity. `aqid` adds the parent's
+      // own line without its tag name, which tells apart unpaired siblings renamed alike (many `div` -> `Box`).
+      const anchored = fp?.unpaired && anchorOf(fp)?.kind === "markup";
+      const apid = anchored ? `u${anchorOf(fp).id}` : `p${fp?.id ?? ""}`;
+      const aqid = anchored ? `${apid}\u0001${String(fp.text).replace(/^<[A-Za-z][\w.:-]*/, "<")}` : apid;
       out.push({
         name: m[2],
         ident,
@@ -8233,7 +8253,9 @@ function changedLineElements(stream, tree) {
         pid: node.parent?.id ?? "",
         // Audit r13-19: for the text-flip backstop only, an element written inside the line owner's still-open opener
         // (`<footer><span>Save</span>`) sits in the owner, not in the owner's parent.
-        fpid: stack.length && stack[0].owner ? node.id ?? "" : node.parent?.id ?? "",
+        fpid: fp?.id ?? "",
+        apid,
+        aqid,
       });
       const selfClosing = t[end - 1] === "/" || OWNER_VOID_TAGS.has(m[2].toLowerCase());
       if (!selfClosing) {
@@ -8329,6 +8351,11 @@ function interactivityTextFlips(olds, news, reported) {
         (e.offs ||= new Map()).set(k, (e.offs.get(k) || 0) + 1);
         // Audit r13-17: the parents holding a non-interactive element of the text (read only as the other side).
         (e.offPids ||= new Set()).add(String(x.fpid));
+        // Audit r13-20: the same counts by tag and anchored parent, for the last two relabel keys.
+        const ak = `${x.name}\u0002${x.apid}`;
+        (e.aoffs ||= new Map()).set(ak, (e.aoffs.get(ak) || 0) + 1);
+        const qk = `${x.name}\u0002${x.aqid}`;
+        (e.qoffs ||= new Map()).set(qk, (e.qoffs.get(qk) || 0) + 1);
       }
     }
     return m;
@@ -8350,6 +8377,25 @@ function interactivityTextFlips(olds, news, reported) {
     { key: (x) => `${x.name}\u0002${x.pid}\u0002${opener(x)}`, pid: (x) => x.pid },
     { key: (x) => `${x.name}\u0002${x.fpid}`, pid: (x) => x.fpid, strict: true },
     { key: (x) => `${x.name}\u0002${x.pid}`, pid: (x) => x.pid, strict: true },
+    // Audit r13-20: last, tag, opener and anchored parent, so the children of a parent left unpaired on both sides (a
+    // wrapper renamed `div` -> `Box`, an `<li>` beside an added one, either written on its own lines) still meet. Never
+    // pairs a paired parent with an unpaired one. Since unpaired siblings share an anchor, only one interactive element
+    // of the key on each side, and the stay-in-place count by the same parent key. First with the parent's own line
+    // (wrappers renamed alike), then without it (a wrapper whose attributes changed too).
+    {
+      key: (x) => `${x.name}\u0002${x.aqid}\u0002${opener(x)}`,
+      pid: (x) => x.aqid,
+      strict: true,
+      one: true,
+      offs: "qoffs",
+    },
+    {
+      key: (x) => `${x.name}\u0002${x.apid}\u0002${opener(x)}`,
+      pid: (x) => x.apid,
+      strict: true,
+      one: true,
+      offs: "aoffs",
+    },
   ];
   // Audit r13-15: per element, not per diff: one relabel elsewhere no longer exempts every text. Per key, the count of
   // interactive changed elements and their texts on each side.
@@ -8380,9 +8426,9 @@ function interactivityTextFlips(olds, news, reported) {
   };
   // Audit r13-20: depends only on the text and the direction, so computed once per text (linear overall).
   const stayedMemo = new Map();
-  const stayedFor = (t, dir, mineIdx, theirIdx) => {
-    const k = `${dir}\u0002${t}`;
-    if (!stayedMemo.has(k)) stayedMemo.set(k, stayed(mineIdx.get(t).offs, theirIdx.get(t).offs));
+  const stayedFor = (t, dir, mineIdx, theirIdx, offs = "offs") => {
+    const k = `${offs}\u0002${dir}\u0002${t}`;
+    if (!stayedMemo.has(k)) stayedMemo.set(k, stayed(mineIdx.get(t)[offs], theirIdx.get(t)[offs]));
     return stayedMemo.get(k);
   };
   const relabelled = (x, mine, theirs, mineIdx, theirIdx) => {
@@ -8394,7 +8440,10 @@ function interactivityTextFlips(olds, news, reported) {
       const b = theirs[i].get(k);
       if (!a || !b) continue;
       if (b.texts.has(t)) return false;
-      if (KEYS[i].strict) return a.count === b.count && stayedFor(t, dir, mineIdx, theirIdx);
+      if (KEYS[i].strict) {
+        if (a.count !== b.count || (KEYS[i].one && a.count !== 1)) return false;
+        return stayedFor(t, dir, mineIdx, theirIdx, KEYS[i].offs);
+      }
       if (a.count === b.count) return true;
       // Audit r13-17: a same-text non-interactive element in x's own parent on the other side may be x itself turned
       // inert while a sibling of that text was deleted or added, so the counted stay-in-place test does not apply.
