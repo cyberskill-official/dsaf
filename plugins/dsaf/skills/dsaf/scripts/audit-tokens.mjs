@@ -9270,9 +9270,10 @@ function twUtilityPrefixIsColor(prefix, typeHint) {
  * The declaration text before a value: walks back from the end of `head` to the `;`, `{` or `}` that opens it. Balanced
  * `${...}` interpolations on the way (`border: ${w}px solid var(--c)`, `linear-gradient(${dir}, var(--a))`) are blanked
  * and crossed, and so is an unclosed `${` the value sits in (`color: ${(p) => (p.ok ? "var(--a)" : "var(--b)")}`): an
- * interpolation is part of the value. Any other `}` (a rule, a function body, a JSX expression) ends the look-back, so a
- * `color:` written before it (`function f(color: string) { ... }`) never names the value. `cut` is the index of the
- * opener (-1 for none).
+ * interpolation is part of the value. So is a balanced Svelte `{w}` / Angular `{{ w }}` expression with no `;` or `{`
+ * inside when only value text follows it (`border: {w}px solid var(--c)`). Any other `}` (a rule, a function body, a
+ * JSX expression) ends the look-back, so a `color:` written before it (`function f(color: string) { ... }`) never
+ * names the value. `cut` is the index of the opener (-1 for none).
  */
 function declarationBefore(head) {
   const out = [];
@@ -9286,9 +9287,19 @@ function declarationBefore(head) {
         if (head[j] === "}") d++;
         else if (head[j] === "{" && --d === 0) break;
       }
-      if (j < 1 || head[j - 1] !== "$") return done(i);
-      for (let k = j - 1; k <= i; k++) out.push(" ");
-      i = j - 1;
+      if (j >= 1 && head[j - 1] === "$") {
+        for (let k = j - 1; k <= i; k++) out.push(" ");
+        i = j - 1;
+        continue;
+      }
+      // A template expression inside the value (Svelte `border: {w}px solid`, Angular `{{ w }}px`): a balanced span
+      // with no `;` or `{` in it, followed by value text only (no new declaration, attribute or line), is crossed.
+      if (j < 0) return done(i);
+      let inner = head.slice(j + 1, i);
+      if (inner.length >= 2 && inner[0] === "{" && inner[inner.length - 1] === "}") inner = inner.slice(1, -1);
+      if (/[;{]/.test(inner) || /[:;=<>"'`\n]/.test(out.join(""))) return done(i);
+      for (let k = j; k <= i; k++) out.push(" ");
+      i = j;
     } else if (c === "{") {
       if (head[i - 1] !== "$") return done(i);
       out.fill(" ");

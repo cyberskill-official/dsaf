@@ -693,31 +693,49 @@ function annualTagCheckEnv() {
 /**
  * The user's own transport settings are still honoured (audit r13-5): only `http.proxy`, `http.sslCAInfo`,
  * `http.sslBackend` and `http.sslVerify`, plain or URL-scoped (`http.<url>.proxy`), are read from the normal git config
- * and passed back as `-c` options, so a proxy or corporate CA set only in ~/.gitconfig (or Git for Windows' system
- * CA bundle) keeps working. `url.*` and `core.*` keys are never passed: they could rewrite the remote or run commands.
+ * and passed back through GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n in the environment (never argv, where a
+ * proxy password would show in the process list), so a proxy or corporate CA set only in ~/.gitconfig (or Git for
+ * Windows' system CA bundle) keeps working. Git before 2.31 ignores these variables; the check then fails safe with the
+ * note. `url.*` and `core.*` keys are never passed: they could rewrite the remote or run commands.
  */
 const ANNUAL_TAG_HTTP_KEY_RE = /^http\.(?:[^=\n\0]+\.)?(?:proxy|sslcainfo|sslbackend|sslverify)$/i;
 
-/** `-c` arguments from `git config --null --get-regexp ^http\.` output; anything but the allowed http keys is dropped. */
-function annualTagHttpConfigArgs(configOutput) {
-  const args = [];
+/**
+ * [key, value] pairs from `git config --null --get-regexp ^http\.` output; anything but the allowed http keys is dropped.
+ * A valueless key is boolean true: kept (as "true") for sslVerify only, since an empty env value would read as false.
+ */
+function annualTagHttpConfigPairs(configOutput) {
+  const pairs = [];
   for (const record of String(configOutput || "").split("\0")) {
     if (!record) continue;
     const nl = record.indexOf("\n");
     const key = nl === -1 ? record : record.slice(0, nl);
-    const value = nl === -1 ? null : record.slice(nl + 1);
+    let value = nl === -1 ? null : record.slice(nl + 1);
     if (!ANNUAL_TAG_HTTP_KEY_RE.test(key) || /[=\s]/.test(key)) continue;
-    if (value !== null && /[\r\n\0]/.test(value)) continue;
-    args.push("-c", value === null ? key : `${key}=${value}`);
+    if (value === null) {
+      if (!/\.sslverify$/i.test(key)) continue;
+      value = "true";
+    }
+    if (/[\r\n\0]/.test(value)) continue;
+    pairs.push([key, value]);
   }
-  return args;
+  return pairs;
 }
 
-/** argv and options for the tag check: allowed http `-c` options, then `ls-remote` of the one tag. */
+/** argv and options for the tag check: `ls-remote` of the one tag, the allowed http keys in the env (never argv). */
 function annualTagCheckCommand(tag, configOutput = "") {
+  const env = annualTagCheckEnv();
+  const pairs = annualTagHttpConfigPairs(configOutput);
+  if (pairs.length > 0) {
+    env.GIT_CONFIG_COUNT = String(pairs.length);
+    pairs.forEach(([k, v], i) => {
+      env[`GIT_CONFIG_KEY_${i}`] = k;
+      env[`GIT_CONFIG_VALUE_${i}`] = v;
+    });
+  }
   return {
-    args: [...annualTagHttpConfigArgs(configOutput), "ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
-    options: { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: annualTagCheckEnv() },
+    args: ["ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
+    options: { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env },
   };
 }
 
@@ -1647,7 +1665,7 @@ async function runSelfTest() {
     UPDATE_MODULE_URL: import.meta.url,
     annualTagCheckEnv,
     annualTagCheckCommand,
-    annualTagHttpConfigArgs,
+    annualTagHttpConfigPairs,
     classifyPathMcpEntry,
     collectMcpTargets,
     inspectGuardrails,

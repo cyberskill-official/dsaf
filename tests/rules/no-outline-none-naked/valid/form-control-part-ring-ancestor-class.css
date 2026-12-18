@@ -1,3 +1,0 @@
-/* A wrapper class scopes the input to the slider the author styles, so its thumb ring stands in for the outline. */
-.slider input:focus { outline: none; }
-.slider input:focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }

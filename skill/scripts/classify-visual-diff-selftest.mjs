@@ -3437,7 +3437,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3475,6 +3475,9 @@ export function runSelfTest({
         ["r13-5 bare aria-hidden line moved between multi-line <div openers", "src/B.tsx", "@@ -1,11 +1,11 @@\n export const A = () => <section>\n   <div\n     id=\"a\"\n-    aria-hidden\n   >A</div>\n   <div\n     id=\"b\"\n+    aria-hidden\n   >B</div>\n </section>;\n", "interaction-affecting"],
         ["r13-5 control: disabled button wrapped in a new div", "src/B.tsx", "@@ -1,3 +1,5 @@\n export const A = () => <form>\n-  <button disabled={busy}>Save</button>\n+  <div className=\"row\">\n+    <button disabled={busy}>Save</button>\n+  </div>\n </form>;\n", "appearance-only"],
         ["r13-5 button wrapped in a new div and disabled={busy} -> disabled={!busy}", "src/B.tsx", "@@ -1,3 +1,5 @@\n export const A = () => <form>\n-  <button disabled={busy}>Save</button>\n+  <div className=\"row\">\n+    <button disabled={!busy}>Save</button>\n+  </div>\n </form>;\n", "interaction-affecting"],
+        ["r13-6 multi-line <button disabled>Save deleted, <button>Cancel gains disabled (openers alike, bodies differ)", "src/A.html", "@@ -1,9 +1,6 @@\n <div>\n-  <button disabled>\n-    Save\n-  </button>\n-  <button>\n-    Cancel\n-  </button>\n+  <button disabled>\n+    Cancel\n+  </button>\n </div>\n", "interaction-affecting"],
+        ["r13-6 single-line: one of two identical Go buttons deleted, the other gains disabled", "src/A.html", "@@ -1,5 +1,4 @@\n <div>\n-  <button disabled>Go</button>\n-  <button>Go</button>\n+  <button disabled>Go</button>\n </div>\n <p>x</p>\n", "interaction-affecting"],
+        ["r13-6 control: unchanged multi-line disabled button wrapped in a new div", "src/A.html", "@@ -1,5 +1,7 @@\n <form>\n-  <button disabled>\n-    Save\n-  </button>\n+  <div class=\"row\">\n+    <button disabled>\n+      Save\n+    </button>\n+  </div>\n </form>\n", "appearance-only"],
         ["r13-4 control: swapped siblings keep their own disabled", "src/B.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Cancel</button>\n+  <button disabled>Save</button>\n </div>;\n", "logic-only"],
         ["r13-4 control: reorder inside a nested &:hover", "src/app.css", "@@ -1,6 +1,6 @@\n .a {\n   &:hover {\n-    pointer-events: none;\n     color: red;\n+    pointer-events: none;\n   }\n }\n", "logic-only"],
         ["r13-4 control: attribute reordered in a multi-line opener with an arrow handler", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <div>\n   <button\n-    disabled\n     onClick={() => {\n       go();\n     }}\n+    disabled\n   >Save</button>\n </div>;\n", "logic-only"],

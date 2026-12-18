@@ -7412,9 +7412,10 @@ function multisetSymmetricDiff(removedItems, addedItems, keyFn) {
  *
  * The two trees are then matched owner by owner (see matchOwnerChildren): same-kind siblings pair first by their text
  * with interaction attributes and utilities stripped when that text is unique on both sides, then by position when
- * both sides have the same number left. A markup element still unpaired after that whose full opener text (interaction
- * attributes included, whitespace normalised) is unique and unchanged among the unpaired elements of the other side was
- * moved or re-nested as is (wrapped in a new container), so the two pair (audit r13-5). Anything left unpaired gets an
+ * both sides have the same number left. A markup element still unpaired after that whose whole subtree (full opener
+ * text with interaction attributes, every owned line and every descendant, whitespace normalised) is unique and
+ * unchanged among the unpaired elements of the other side was moved or re-nested as is (wrapped in a new container),
+ * so the two pair (audits r13-5, r13-6). Anything left unpaired gets an
  * identity that matches nothing on the other side, so an ambiguous move fails toward interaction-affecting: a false
  * positive only runs extra runtime checks, a false negative skips them. Matching is iterative (no recursion), so a hunk
  * thousands of owners deep (unclosed `<li>` or `<td>`) cannot overflow the stack.
@@ -7515,6 +7516,7 @@ function buildOwnerTree(stream, hunkContext) {
       top().full = normalizeOwnerText(`${top().full} ${t}`);
     }
     lineOwners.set(l.line, owner);
+    (owner.owned ||= []).push(normalizeOwnerText(t));
     // 3. What the line leaves open for the following lines.
     const cur = top();
     if (!elem && cur.kind === "markup" && cur.inOpener) {
@@ -7609,23 +7611,54 @@ function matchOwnerChildren(oldKids, newKids, nextId, pools) {
 }
 
 /**
- * Audit r13-5: an element left unpaired on both sides with the same full opener text (interaction attributes included)
- * was moved or wrapped unchanged, so it keeps one identity and its children are matched under it. Only a text unique
- * among the unpaired elements of both sides pairs; anything else keeps its fail-safe identity.
+ * Deep signature of every node of `roots`, as small integers interned in `table` (shared by both sides, so equal
+ * subtrees get equal numbers): the normalised opener text, every line the node owns, and its children's signatures.
+ * Post-order and iterative, and each key holds only the node's own lines and child numbers, so the cost is linear.
+ */
+function assignDeepSignatures(roots, table) {
+  const work = roots.map((n) => [n, false]);
+  while (work.length > 0) {
+    const [n, done] = work.pop();
+    if (!done) {
+      if (n.sig !== undefined) continue;
+      work.push([n, true]);
+      for (const c of n.children) work.push([c, false]);
+      continue;
+    }
+    const key = `${n.kind}\u0001${n.full ?? ""}\u0001${(n.owned || []).join("\u0002")}\u0001${n.children.map((c) => c.sig).join(",")}`;
+    if (!table.has(key)) table.set(key, table.size + 1);
+    n.sig = table.get(key);
+  }
+}
+
+/**
+ * Audit r13-5: an element left unpaired on both sides whose whole subtree is unchanged (same deep signature: opener with
+ * interaction attributes, every owned line, every descendant) was moved or wrapped as is, so it keeps one identity and
+ * its children are matched under it. Only a signature unique among the unpaired elements of both sides pairs; anything
+ * else keeps its fail-safe identity, and so does one whose stripped opener (interaction attributes removed) is shared by
+ * another unpaired element on either side, which could be the same element with an attribute changed. Matching the opener alone is not enough (audit r13-6): with `<button disabled>Save`
+ * deleted and `<button>Cancel` gaining `disabled`, the two `<button disabled>` openers would pair and hide the change.
  */
 function pairUnchangedMovedOwners(pools, nextId) {
-  const countBy = (list) => {
+  const table = new Map();
+  assignDeepSignatures(pools.old, table);
+  assignDeepSignatures(pools.new, table);
+  const countBy = (list, keyOf) => {
     const m = new Map();
-    for (const c of list) if (c.full) m.set(c.full, (m.get(c.full) || 0) + 1);
+    for (const c of list) m.set(keyOf(c), (m.get(keyOf(c)) || 0) + 1);
     return m;
   };
-  const oc = countBy(pools.old);
-  const nc = countBy(pools.new);
-  const nByFull = new Map();
-  for (const c of pools.new) if (c.full && nc.get(c.full) === 1) nByFull.set(c.full, c);
+  const oc = countBy(pools.old, (c) => c.sig);
+  const nc = countBy(pools.new, (c) => c.sig);
+  const ot = countBy(pools.old, (c) => c.text);
+  const nt = countBy(pools.new, (c) => c.text);
+  const nBySig = new Map();
+  for (const c of pools.new) if (nc.get(c.sig) === 1) nBySig.set(c.sig, c);
   for (const x of pools.old) {
-    if (!x.unpaired || !x.full || oc.get(x.full) !== 1 || nc.get(x.full) !== 1) continue;
-    const y = nByFull.get(x.full);
+    if (!x.unpaired || oc.get(x.sig) !== 1 || nc.get(x.sig) !== 1) continue;
+    // Another unpaired element with the same stripped opener could be this one with an interaction attribute changed.
+    if (ot.get(x.text) !== 1 || nt.get(x.text) !== 1) continue;
+    const y = nBySig.get(x.sig);
     if (!y || !y.unpaired) continue;
     const id = `\u0004${nextId()}`;
     x.id = id;
@@ -7636,7 +7669,6 @@ function pairUnchangedMovedOwners(pools, nextId) {
   }
 }
 
-/** Owner identity per changed line for both sides of one hunk: equal ids mean the same rule, block or element. */
 function annotateChangedLineOwners(oldStream, newStream, hunkContext) {
   const oldTree = buildOwnerTree(oldStream, hunkContext);
   const newTree = buildOwnerTree(newStream, hunkContext);

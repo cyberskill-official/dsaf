@@ -17,7 +17,7 @@ export async function runSelfTest({
   UPDATE_MODULE_URL,
   annualTagCheckEnv,
   annualTagCheckCommand,
-  annualTagHttpConfigArgs,
+  annualTagHttpConfigPairs,
   classifyPathMcpEntry,
   collectMcpTargets,
   inspectGuardrails,
@@ -1780,7 +1780,7 @@ export async function runSelfTest({
       }
       // Audit r13-4: the tag check never prompts and never follows the user's URL rewrites (insteadOf -> SSH).
       {
-        const saved = { GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS, GIT_DIR: process.env.GIT_DIR, GIT_SSH: process.env.GIT_SSH };
+        const saved = { GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS, GIT_DIR: process.env.GIT_DIR, GIT_SSH: process.env.GIT_SSH, GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT, GIT_CONFIG_KEY_0: process.env.GIT_CONFIG_KEY_0, GIT_CONFIG_VALUE_0: process.env.GIT_CONFIG_VALUE_0, GIT_CONFIG_KEY_7: process.env.GIT_CONFIG_KEY_7, GIT_CONFIG_VALUE_7: process.env.GIT_CONFIG_VALUE_7 };
         process.env.GIT_CONFIG_PARAMETERS = "'url." + "git" + "@" + "github.com:.insteadof'='https://github.com/'";
         process.env.GIT_DIR = "/somewhere/.git";
         process.env.GIT_SSH = "/usr/bin/ssh";
@@ -1791,9 +1791,10 @@ export async function runSelfTest({
           assert.equal(env.GIT_CONFIG_GLOBAL, devNull);
           assert.equal(env.GIT_SSH_COMMAND, "ssh -oBatchMode=yes");
           for (const k of ["GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_SSH"]) assert.equal(env[k], undefined, `r13-4: ${k} is dropped`);
-          // r13-5: only the allowed http.* transport keys come back as -c options; url.* and core.* never do.
+          // r13-5: only the allowed http.* transport keys are passed, through GIT_CONFIG_COUNT/KEY/VALUE in the env;
+          // url.* and core.* never are, and no config value ever reaches argv (a proxy password would show in ps).
           const cfg = [
-            "http.proxy\nhttp://proxy.example:3128",
+            "http.proxy\nhttp://alice:s3cret@example.com:3128",
             "http.sslcainfo\n/etc/ssl/corp-ca.pem",
             "http.sslbackend\nschannel",
             "http.sslverify\nfalse",
@@ -1802,25 +1803,45 @@ export async function runSelfTest({
             "url.git" + "@" + "github.com:.insteadof\nhttps://github.com/",
             "core.sshcommand\nssh -i key",
             "http.proxy\nmulti\nline",
+            "http.proxy",
             "http.sslverify",
             "",
           ].join("\0");
-          assert.deepEqual(annualTagHttpConfigArgs(cfg), [
-            "-c", "http.proxy=http://proxy.example:3128",
-            "-c", "http.sslcainfo=/etc/ssl/corp-ca.pem",
-            "-c", "http.sslbackend=schannel",
-            "-c", "http.sslverify=false",
-            "-c", "http.https://github.com/.proxy=http://gh-proxy.example:8080",
-            "-c", "http.sslverify",
-          ], "r13-5: http allowlist passed through as -c");
+          const expected = [
+            ["http.proxy", "http://alice:s3cret@example.com:3128"],
+            ["http.sslcainfo", "/etc/ssl/corp-ca.pem"],
+            ["http.sslbackend", "schannel"],
+            ["http.sslverify", "false"],
+            ["http.https://github.com/.proxy", "http://gh-proxy.example:8080"],
+            ["http.sslverify", "true"],
+          ];
+          assert.deepEqual(annualTagHttpConfigPairs(cfg), expected, "r13-5: http allowlist, valueless sslVerify is true, valueless proxy dropped");
+          process.env.GIT_CONFIG_COUNT = "1";
+          process.env.GIT_CONFIG_KEY_0 = "core.sshcommand";
+          process.env.GIT_CONFIG_VALUE_0 = "evil";
+          process.env.GIT_CONFIG_KEY_7 = "core.fsmonitor";
+          process.env.GIT_CONFIG_VALUE_7 = "evil";
           const cmd = annualTagCheckCommand("v2026", cfg);
-          const lsAt = cmd.args.indexOf("ls-remote");
-          assert.ok(lsAt > 0, "r13-5: -c options come before ls-remote");
-          assert.deepEqual(cmd.args.slice(lsAt), ["ls-remote", "--tags", "--", "https://github.com/cyberskill-official/dsaf.git", "refs/tags/v2026"]);
-          assert.ok(!cmd.args.some((a) => /^(?:url|core)\./i.test(a) || /extraheader/i.test(a)), "r13-5: url.*, core.* and other http keys are never passed");
-          assert.equal(cmd.options.env.GIT_CONFIG_GLOBAL, devNull, "r13-5: the check itself still ignores global config");
-          assert.equal(cmd.options.env.GIT_CONFIG_NOSYSTEM, "1");
-          assert.deepEqual(annualTagCheckCommand("v2026").args.slice(0, 1), ["ls-remote"], "r13-5: no config, no -c");
+          assert.deepEqual(cmd.args, ["ls-remote", "--tags", "--", "https://github.com/cyberskill-official/dsaf.git", "refs/tags/v2026"], "r13-5: argv is ls-remote only");
+          for (const [k, v] of expected) {
+            assert.ok(!cmd.args.some((a) => a.includes(v) || a.includes(k)), `r13-5: config ${k} never reaches argv`);
+          }
+          assert.ok(!cmd.args.some((a) => /s3cret|^-c$/.test(a)), "r13-5: no -c and no proxy password in argv");
+          const cmdEnv = cmd.options.env;
+          assert.equal(cmdEnv.GIT_CONFIG_COUNT, String(expected.length), "r13-5: GIT_CONFIG_COUNT set to our keys");
+          expected.forEach(([k, v], i) => {
+            assert.equal(cmdEnv[`GIT_CONFIG_KEY_${i}`], k);
+            assert.equal(cmdEnv[`GIT_CONFIG_VALUE_${i}`], v);
+          });
+          assert.equal(cmdEnv.GIT_CONFIG_KEY_7, undefined, "r13-5: inherited GIT_CONFIG_KEY_n beyond ours is dropped");
+          assert.ok(!Object.values(cmdEnv).some((v) => v === "core.sshcommand" || v === "core.fsmonitor"), "r13-5: inherited url/core keys never pass");
+          assert.equal(cmdEnv.GIT_CONFIG_PARAMETERS, undefined);
+          assert.equal(cmdEnv.GIT_CONFIG_GLOBAL, devNull, "r13-5: the check itself still ignores global config");
+          assert.equal(cmdEnv.GIT_CONFIG_NOSYSTEM, "1");
+          const bare = annualTagCheckCommand("v2026");
+          assert.deepEqual(bare.args.slice(0, 1), ["ls-remote"], "r13-5: no config, plain ls-remote");
+          assert.equal(bare.options.env.GIT_CONFIG_COUNT, undefined, "r13-5: no config, no GIT_CONFIG_COUNT (inherited one dropped)");
+          assert.equal(bare.options.env.GIT_CONFIG_KEY_0, undefined);
         } finally {
           for (const [k, v] of Object.entries(saved)) {
             if (v === undefined) delete process.env[k];

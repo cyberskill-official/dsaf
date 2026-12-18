@@ -2722,7 +2722,8 @@ function checkSectionOrder(parsed) {
  * to match canonical specification order, preserving frontmatter, preamble, and custom sections.
  * A custom (non-canonical) section travels with the canonical section before it. Returns `refused: true`
  * and the text unchanged when an HTML comment or code fence is left open and sections would move, since moving
- * the section that opens it would hide or swallow the sections after it. Sections already in order are not refused.
+ * the section that opens it would hide or swallow the sections after it. Sections already in order are not refused
+ * and come back byte-identical.
  */
 export function fixSectionOrderDetailed(markdownText) {
   const rawText = String(markdownText || "");
@@ -2752,9 +2753,10 @@ export function fixSectionOrderDetailed(markdownText) {
   }
 
   const sorted = [...groups].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  // Sections already in order: nothing moves, so the text stays byte-identical (no refusal, no newline or
+  // frontmatter normalisation) and an in-order DESIGN.md is never rewritten.
+  if (sorted.every((g, k) => g.idx === k)) return { text: rawText, refused: false, reason: null };
   if (unterminatedComment || unterminatedFence) {
-    // Sections already in order: nothing would move, so there is nothing to refuse and the text stays as it is.
-    if (sorted.every((g, k) => g.idx === k)) return { text: rawText, refused: false, reason: null };
     return {
       text: rawText,
       refused: true,

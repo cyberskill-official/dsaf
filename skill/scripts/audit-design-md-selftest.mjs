@@ -400,6 +400,10 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     for (const [name, text] of [
       ["order-inorder-fence", "# Notes\n## Colors\nc\n## Typography\nt\n```css\n.a{}\n"],
       ["order-inorder-comment", "# Notes\n## Typography\nt\n<!-- open\n## Colors\nc\n"],
+      // In order with no final newline (and with frontmatter): nothing moves, so no newline is added and no rewrite.
+      ["order-inorder-no-eol", "# N\n## Colors\nc\n## Typography\nt"],
+      ["order-inorder-fm-no-eol", "---\nname: x\n---\n# N\n## Colors\nc\n## Typography\nt"],
+      ["order-inorder-crlf-no-eol", "# N\r\n## Colors\r\nc\r\n## Typography\r\nt"],
     ]) {
       const repo = join(scratch, name);
       mkdirSync(repo);

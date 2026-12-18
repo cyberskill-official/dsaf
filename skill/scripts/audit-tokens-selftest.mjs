@@ -1169,6 +1169,21 @@ export function runSelfTest({
     );
     const r13Body = scanTarget(r13BodyDir);
     assert.equal(r13Body.drift.colorTokenRefs, 0, `A colour key before a closed function body does not own a later var(): ${JSON.stringify(r13Body.drift)}`);
+    // Audit r13 round 6: a Svelte `{w}` or Angular `{{ w }}` expression inside a style value is crossed like `${...}`.
+    const r13SvelteDir = join(scratch, "r13-svelte-brace");
+    mkdirSync(join(r13SvelteDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13SvelteDir, "src/A.svelte"),
+      '<script>let w = 1; let dir = "to right";</script>\n<div style="border: {w}px solid var(--c)">a</div>\n<div style="background: linear-gradient({dir}, var(--d), #fff)">b</div>\n'
+    );
+    const r13Svelte = scanTarget(r13SvelteDir);
+    assert.equal(r13Svelte.drift.colorTokenRefs, 2, `var() after a Svelte {expr} in a style value is a colour ref: ${JSON.stringify(r13Svelte.drift)}`);
+    assert.equal(r13Svelte.drift.tokenCompliancePct, 66.7, "Two Svelte colour var() refs and one hex literal are 66.7% compliance");
+    const r13NgDir = join(scratch, "r13-angular-brace");
+    mkdirSync(join(r13NgDir, "src"), { recursive: true });
+    writeFileSync(join(r13NgDir, "src/a.component.html"), '<div style="border: {{w}}px solid var(--c)">a</div>\n');
+    const r13Ng = scanTarget(r13NgDir);
+    assert.equal(r13Ng.drift.colorTokenRefs, 1, `var() after an Angular {{expr}} in a style value is a colour ref: ${JSON.stringify(r13Ng.drift)}`);
     assert.equal(r14TokScan.drift.offGridSpacingHits, 2, "Multiline ternary JSX style spacing must flag both 13px and 17px");
 
     // Round 15 regressions (R15-A2-08, R15-A2-09, R15-A2-12):

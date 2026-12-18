@@ -1,0 +1,3 @@
+/* A class in :is() on the focused compound restricts it to the slider the author styles; :not() does not restrict, but the class here does. */
+input:is(.slider):not(.x):focus { outline: none; }
+input:is(.slider):not(.x):focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }

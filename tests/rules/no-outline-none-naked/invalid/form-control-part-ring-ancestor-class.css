@@ -1,0 +1,11 @@
+/* expect: 4 */
+/* Only the focused compound counts: an ancestor class (a wrapper, a theme, a script flag, a :where() scope) still
+   covers text inputs and checkboxes, so the thumb ring does not stand in for the outline. */
+.slider input:focus { outline: none; }
+.slider input:focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }
+.dark input:focus { outline: none; }
+.dark input:focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }
+html.js input:focus { outline: none; }
+html.js input:focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }
+:where(.slider) input:focus { outline: none; }
+:where(.slider) input:focus::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--ring); }
