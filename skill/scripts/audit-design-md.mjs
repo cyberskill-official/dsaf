@@ -2721,8 +2721,8 @@ function checkSectionOrder(parsed) {
  * Deterministically reorder out-of-order top-level `##` sections in `DESIGN.md`
  * to match canonical specification order, preserving frontmatter, preamble, and custom sections.
  * A custom (non-canonical) section travels with the canonical section before it. Returns `refused: true`
- * and the text unchanged when an HTML comment or code fence is left open, since moving the section that
- * opens it would hide or swallow the sections after it.
+ * and the text unchanged when an HTML comment or code fence is left open and sections would move, since moving
+ * the section that opens it would hide or swallow the sections after it. Sections already in order are not refused.
  */
 export function fixSectionOrderDetailed(markdownText) {
   const rawText = String(markdownText || "");
@@ -2731,13 +2731,6 @@ export function fixSectionOrderDetailed(markdownText) {
   const { hasFrontmatter, yamlLines, bodyText } = splitFrontmatter(src);
   const lines = bodyText.split("\n");
   const { headingAt, unterminatedComment, unterminatedFence } = scanMarkdownHeadingLines(lines);
-  if (unterminatedComment || unterminatedFence) {
-    return {
-      text: rawText,
-      refused: true,
-      reason: unterminatedComment ? "unterminated HTML comment" : "unterminated code fence",
-    };
-  }
   const groups = [];
   const preamble = [];
   let current = null;
@@ -2759,6 +2752,15 @@ export function fixSectionOrderDetailed(markdownText) {
   }
 
   const sorted = [...groups].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  if (unterminatedComment || unterminatedFence) {
+    // Sections already in order: nothing would move, so there is nothing to refuse and the text stays as it is.
+    if (sorted.every((g, k) => g.idx === k)) return { text: rawText, refused: false, reason: null };
+    return {
+      text: rawText,
+      refused: true,
+      reason: unterminatedComment ? "unterminated HTML comment" : "unterminated code fence",
+    };
+  }
   const bodyOut = [...preamble, ...sorted.flatMap((s) => s.lines)].join("\n");
   const finish = (txt) => {
     const out = txt.endsWith("\n") ? txt : txt + "\n";
@@ -3842,14 +3844,19 @@ function main() {
     try {
       // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
       const dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
-      const reorder = fixSectionOrderDetailed(readDesignMdBounded(dmFile));
+      const originalText = readDesignMdBounded(dmFile);
+      const reorder = fixSectionOrderDetailed(originalText);
       // An unterminated HTML comment or code fence: moving sections would hide or swallow the ones after it, so the
       // file is left as it is and the run fails as an input error (exit 2).
       if (reorder.refused) throw new Error(`Section reorder refused: ${reorder.reason} in ${dmFile}. Close it, or reorder the sections by hand.`);
       const fixedText = reorder.text;
+      // Nothing to move: DESIGN.md is not rewritten (an --out copy is still written), but the target must still be one
+      // --fix-order may write, so a symlinked DESIGN.md is refused either way.
       const writeDest = values.out
         ? writeValidatedOutputFile(values.out, fixedText, { label: "--out", rootDir })
-        : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
+        : fixedText === originalText
+          ? assertWritableOutputFile(dmFile, "DESIGN.md", { rootDir })
+          : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
       const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir, specOnly: values["spec-only"] });
       const out = values.json ? JSON.stringify(post, null, 2) + "\n" : renderDesignMdMarkdown(post);
       process.stdout.write(out);

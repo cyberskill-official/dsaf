@@ -11299,12 +11299,15 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
   const keyOf = (sel) => splitSelectorCompounds(normalizeCssSelectorCase(sel)).join(" ");
   const pseudoKey = (key, which) => `${key}::${String(which).toLowerCase()}`;
   // A range thumb/track or file button exists only on `input[type=range]` / `input[type=file]`: its ring stands in for
-  // the outline only on a key whose focused compound names that type, or a class or id (an element the author styles
-  // as that control). A bare `input` key would cover text inputs and checkboxes too.
+  // the outline only on a key that names that type, or a class or id on any compound of the chain (an element the
+  // author styles as that control, or one scoped by its wrapper: `.slider input`). A bare `input` key would cover text
+  // inputs and checkboxes too. `:not(...)` exclusions do not restrict, and neither does a `.` or `#` inside an
+  // attribute selector (`[placeholder="e.g. x"]`).
   const partKeyRestricted = (key) => {
-    const last = splitSelectorCompounds(key).pop() || "";
-    const noNeg = last.replace(/:not\((?:[^()]|\([^()]*\))*\)/gi, "");
-    return /[.#][\w-]/.test(noNeg) || /\[\s*type\s*=\s*["']?(?:range|file)["']?\s*(?:[is]\s*)?\]/i.test(noNeg);
+    const noNeg = String(key).replace(/:not\((?:[^()]|\([^()]*\))*\)/gi, "");
+    if (/\[\s*type\s*=\s*["']?(?:range|file)["']?\s*(?:[is]\s*)?\]/i.test(noNeg)) return true;
+    const noAttr = noNeg.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""').replace(/\[[^\]]*\]/g, "");
+    return /[.#][\w-]/.test(noAttr);
   };
   // Attribute qualifiers written in `:where([...])` (zero specificity, a variant of the same element) and `:not(...)`
   // exclusions do not change which element a rule styles: keys are also recorded without them.

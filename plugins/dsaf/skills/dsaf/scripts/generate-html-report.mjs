@@ -103,7 +103,7 @@ export function renderHtmlReport(summary, opts = {}) {
   const personas = (Array.isArray(s.personas?.items) ? s.personas.items : []).filter((p) => p && typeof p === "object" && !Array.isArray(p));
   const rawComp = d.tokenCompliancePct;
   const compliance = typeof rawComp === "number" && Number.isFinite(rawComp) ? rawComp : "N/A";
-  const statusLabel = s.passed ? "PASS" : "FAIL";
+  const statusLabel = s.passed ? "PASS" : s.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL";
   const statusClass = s.passed ? "pill--pass" : "pill--fail";
   const regDiff = s.regressionDiff && typeof s.regressionDiff === "object" && !Array.isArray(s.regressionDiff) ? s.regressionDiff : null;
   const regBanner = regDiff

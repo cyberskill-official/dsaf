@@ -690,30 +690,86 @@ function annualTagCheckEnv() {
   };
 }
 
-/** True only when `git ls-remote` (argv, no shell, 10 s timeout, no prompt, no URL rewrites) lists `refs/tags/<tag>` on the DSAF repo. */
-function defaultAnnualTagExists(tag) {
-  if (!/^v\d{4}$/.test(String(tag))) return Promise.resolve(false);
+/**
+ * The user's own transport settings are still honoured (audit r13-5): only `http.proxy`, `http.sslCAInfo`,
+ * `http.sslBackend` and `http.sslVerify`, plain or URL-scoped (`http.<url>.proxy`), are read from the normal git config
+ * and passed back as `-c` options, so a proxy or corporate CA set only in ~/.gitconfig (or Git for Windows' system
+ * CA bundle) keeps working. `url.*` and `core.*` keys are never passed: they could rewrite the remote or run commands.
+ */
+const ANNUAL_TAG_HTTP_KEY_RE = /^http\.(?:[^=\n\0]+\.)?(?:proxy|sslcainfo|sslbackend|sslverify)$/i;
+
+/** `-c` arguments from `git config --null --get-regexp ^http\.` output; anything but the allowed http keys is dropped. */
+function annualTagHttpConfigArgs(configOutput) {
+  const args = [];
+  for (const record of String(configOutput || "").split("\0")) {
+    if (!record) continue;
+    const nl = record.indexOf("\n");
+    const key = nl === -1 ? record : record.slice(0, nl);
+    const value = nl === -1 ? null : record.slice(nl + 1);
+    if (!ANNUAL_TAG_HTTP_KEY_RE.test(key) || /[=\s]/.test(key)) continue;
+    if (value !== null && /[\r\n\0]/.test(value)) continue;
+    args.push("-c", value === null ? key : `${key}=${value}`);
+  }
+  return args;
+}
+
+/** argv and options for the tag check: allowed http `-c` options, then `ls-remote` of the one tag. */
+function annualTagCheckCommand(tag, configOutput = "") {
+  return {
+    args: [...annualTagHttpConfigArgs(configOutput), "ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
+    options: { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: annualTagCheckEnv() },
+  };
+}
+
+/** The user's http.* git config (system and global, not repo-local), as `git config --null --get-regexp` prints it; "" on any error. */
+function readUserGitHttpConfig() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/.test(k)) delete env[k];
+  }
   return new Promise((resolvePromise) => {
     try {
       execFile(
         "git",
-        ["ls-remote", "--tags", "--", DSAF_ACTION_REMOTE, `refs/tags/${tag}`],
-        { timeout: 10_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: annualTagCheckEnv() },
-        (err, stdout) => {
-          if (err) return resolvePromise(false);
-          resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
-        }
+        ["config", "--null", "--get-regexp", "^http\\."],
+        { timeout: 5_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: { ...env, GIT_TERMINAL_PROMPT: "0" } },
+        (err, stdout) => resolvePromise(err ? "" : String(stdout || ""))
       );
     } catch {
-      resolvePromise(false);
+      resolvePromise("");
     }
   });
 }
 
 /**
+ * `git ls-remote` (argv, no shell, 10 s timeout, no prompt, no URL rewrites) for `refs/tags/<tag>` on the DSAF repo:
+ * true when listed, false when the remote answered without it, null when the check failed or timed out.
+ */
+async function defaultAnnualTagExists(tag) {
+  if (!/^v\d{4}$/.test(String(tag))) return false;
+  const { args, options } = annualTagCheckCommand(tag, await readUserGitHttpConfig());
+  return new Promise((resolvePromise) => {
+    try {
+      execFile("git", args, options, (err, stdout) => {
+        if (err) return resolvePromise(null);
+        resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
+      });
+    } catch {
+      resolvePromise(null);
+    }
+  });
+}
+
+/** One-line note for a tag check that errored or timed out (an absent tag is not noted). */
+function annualLineUnconfirmedNote(line) {
+  return `dsaf update: could not confirm the annual release line v${line} on the DSAF repository (tag check failed or timed out); the floating @vYYYY workflow rewrite was skipped.`;
+}
+
+/**
  * The annual line to move older floating `@vYYYY` refs to, or null. Fail safe: a rewrite happens only after the tag
  * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline,
- * on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten.
+ * on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten. An error or timeout (any
+ * answer but true or false) also prints one note on stderr (`opts.onNote` receives it instead when given).
  */
 async function resolveAnnualLine(cli, workflows, opts = {}) {
   const line = newestAnnualLine(cli);
@@ -722,11 +778,19 @@ async function resolveAnnualLine(cli, workflows, opts = {}) {
   if (!needsMove) return line;
   if (opts.offline) return null;
   const check = typeof opts.annualTagExists === "function" ? opts.annualTagExists : defaultAnnualTagExists;
+  let result;
   try {
-    return (await check(`v${line}`)) === true ? line : null;
+    result = await check(`v${line}`);
   } catch {
-    return null;
+    result = null;
   }
+  if (result === true) return line;
+  if (result !== false) {
+    const note = annualLineUnconfirmedNote(line);
+    if (typeof opts.onNote === "function") opts.onNote(note);
+    else process.stderr.write(`${note}\n`);
+  }
+  return null;
 }
 
 /** A workflow file update is about to rewrite must be a regular, non-linked file inside the target. */
@@ -1582,6 +1646,8 @@ async function runSelfTest() {
   return selfTest.runSelfTest({
     UPDATE_MODULE_URL: import.meta.url,
     annualTagCheckEnv,
+    annualTagCheckCommand,
+    annualTagHttpConfigArgs,
     classifyPathMcpEntry,
     collectMcpTargets,
     inspectGuardrails,

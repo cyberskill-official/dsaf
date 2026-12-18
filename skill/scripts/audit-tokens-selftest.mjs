@@ -1159,6 +1159,16 @@ export function runSelfTest({
     const r13Tpl = scanTarget(r13TplDir);
     assert.equal(r13Tpl.drift.colorTokenRefs, 2, `var() after a \${} in a JS style value is a colour ref: ${JSON.stringify(r13Tpl.drift)}`);
     assert.equal(r13Tpl.drift.tokenCompliancePct, 66.7, "Two colour var() refs and one hex literal are 66.7% compliance");
+    // Audit r13 round 5: only `${...}` is crossed; a plain `}` (a function body here) ends the look-back, so the typed
+    // `color:` parameter before it does not make a later non-colour var() a colour ref.
+    const r13BodyDir = join(scratch, "r13-body-brace");
+    mkdirSync(join(r13BodyDir, "src"), { recursive: true });
+    writeFileSync(
+      join(r13BodyDir, "src/a.tsx"),
+      'export function Icon(color: string) { return null }\nexport const x = <div data-gap="var(--space-2)" />;\n'
+    );
+    const r13Body = scanTarget(r13BodyDir);
+    assert.equal(r13Body.drift.colorTokenRefs, 0, `A colour key before a closed function body does not own a later var(): ${JSON.stringify(r13Body.drift)}`);
     assert.equal(r14TokScan.drift.offGridSpacingHits, 2, "Multiline ternary JSX style spacing must flag both 13px and 17px");
 
     // Round 15 regressions (R15-A2-08, R15-A2-09, R15-A2-12):

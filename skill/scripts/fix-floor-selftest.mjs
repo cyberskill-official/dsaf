@@ -3148,6 +3148,18 @@ export function runSelfTest({
         r13OpenApply.manualSkipped.some((m) => m.ruleId === "dsaf/design-md-section-order" && /unterminated HTML comment/.test(m.reason)),
         "R13: refused reorder is reported in manualSkipped"
       );
+      // Text mode prints each skipped entry with its reason; the run is a partial multi-rule fix, so it still exits 0.
+      for (const mode of ["--apply", "--dry-run"]) {
+        const r13Cli = spawnSync(process.execPath, [fileURLToPath(FIX_MODULE_URL), r13Dir, "--rule", "design-md-section-order", mode], { encoding: "utf8" });
+        assert.equal(r13Cli.status, 0, `R13: refused reorder keeps dsaf fix ${mode} at exit 0: ${r13Cli.stderr}`);
+        assert.match(r13Cli.stdout, /^ {2}skipped: 1$/m, `R13: text ${mode} counts the skipped entry`);
+        assert.match(
+          r13Cli.stdout,
+          /^ {4}- DESIGN\.md:L\d+ \[dsaf\/design-md-section-order\] section reorder refused: unterminated HTML comment/m,
+          `R13: text ${mode} prints the refusal with its reason:\n${r13Cli.stdout}`
+        );
+      }
+      assert.equal(readFileSync(r13Path, "utf8"), r13OpenText, "R13: the CLI leaves the refused DESIGN.md untouched");
 
       // R9-ENG-M8 & R9-ENG-M7: DESIGN.md ordering respects central waivers, config warn/rules, and ..bad filename safety
       const dmWaivedDir = join(scratch, "r9-dm-waived");

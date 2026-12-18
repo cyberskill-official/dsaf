@@ -7412,9 +7412,12 @@ function multisetSymmetricDiff(removedItems, addedItems, keyFn) {
  *
  * The two trees are then matched owner by owner (see matchOwnerChildren): same-kind siblings pair first by their text
  * with interaction attributes and utilities stripped when that text is unique on both sides, then by position when
- * both sides have the same number left. Anything left unpaired gets an identity that matches nothing on the other side,
- * so an ambiguous move fails toward interaction-affecting: a false positive only runs extra runtime checks, a false
- * negative skips them.
+ * both sides have the same number left. A markup element still unpaired after that whose full opener text (interaction
+ * attributes included, whitespace normalised) is unique and unchanged among the unpaired elements of the other side was
+ * moved or re-nested as is (wrapped in a new container), so the two pair (audit r13-5). Anything left unpaired gets an
+ * identity that matches nothing on the other side, so an ambiguous move fails toward interaction-affecting: a false
+ * positive only runs extra runtime checks, a false negative skips them. Matching is iterative (no recursion), so a hunk
+ * thousands of owners deep (unclosed `<li>` or `<td>`) cannot overflow the stack.
  */
 const OWNER_TAG_RE = /(?<=^|[\s(=:?,\[{!>&|])<([a-z][a-z0-9-]*|[A-Z][A-Za-z0-9_.]*)/g;
 const OWNER_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
@@ -7431,7 +7434,12 @@ function stripInteractionForIdentity(text) {
   let s = String(text || "").replace(OWNER_STRIP_ATTR_RE, "$1");
   s = s.replace(/[^\s"'`{}<>=]+/g, (tok) => (classifyTailwindToken(tok) ? "" : tok));
   s = s.replace(/(^|\s)(?::class|class|className)\s*=\s*(?:""|''|\{\s*(?:""|''|``)?\s*\})/g, "$1");
-  return s.replace(/\s+/g, " ").replace(/\s+(?=\/?>)/g, "").trim();
+  return normalizeOwnerText(s);
+}
+
+/** Whitespace-normalised line text, as the identity strings use it. */
+function normalizeOwnerText(text) {
+  return String(text || "").replace(/\s+/g, " ").replace(/\s+(?=\/?>)/g, "").trim();
 }
 
 function markupTagsOnLine(t) {
@@ -7497,12 +7505,14 @@ function buildOwnerTree(stream, hunkContext) {
     let owner = top();
     let elem = null;
     if (first) {
-      elem = newNode(top(), { kind: "markup", group: `<${first[1]}`, text: stripInteractionForIdentity(t), closeTag: null, inOpener: false });
+      elem = newNode(top(), { kind: "markup", group: `<${first[1]}`, text: stripInteractionForIdentity(t), full: normalizeOwnerText(t), closeTag: null, inOpener: false });
       owner = elem;
     } else if (/^[^{}<>]+\{[^{}]*\}\s*;?$/.test(t)) {
       owner = newNode(top(), { kind: "rule", group: `{${t.slice(0, t.indexOf("{")).trim()}` });
     } else if (top().kind === "markup" && top().inOpener && t) {
-      top().text += ` ${stripInteractionForIdentity(t)}`;
+      // Re-collapse after joining: a stripped attribute line must leave no trace (an extra space) in the identity.
+      top().text = normalizeOwnerText(`${top().text} ${stripInteractionForIdentity(t)}`);
+      top().full = normalizeOwnerText(`${top().full} ${t}`);
     }
     lineOwners.set(l.line, owner);
     // 3. What the line leaves open for the following lines.
@@ -7530,54 +7540,99 @@ function buildOwnerTree(stream, hunkContext) {
   return { root, lineOwners };
 }
 
-function assignUnmatchedOwnerIds(node, id) {
-  node.id = id;
-  node.children.forEach((c, i) => assignUnmatchedOwnerIds(c, `${id}\u0001${i}`));
+/** Gives a subtree identities that match nothing on the other side; `pool` collects its markup elements for re-pairing. */
+function assignUnmatchedOwnerIds(node, nextId, side, pool) {
+  const work = [node];
+  while (work.length > 0) {
+    const n = work.pop();
+    n.id = `${side}\u0002${nextId()}`;
+    n.unpaired = true;
+    if (n.kind === "markup" && pool) pool.push(n);
+    for (let i = n.children.length - 1; i >= 0; i--) work.push(n.children[i]);
+  }
 }
 
-/** Pairs the children of two matched owners and gives each pair one identity; see the comment above OWNER_TAG_RE. */
-function matchOwnerChildren(oldKids, newKids, parentId) {
-  const groups = new Map();
-  const groupOf = (g) => {
-    if (!groups.has(g)) groups.set(g, { o: [], n: [] });
-    return groups.get(g);
-  };
-  for (const c of oldKids) groupOf(c.group).o.push(c);
-  for (const c of newKids) groupOf(c.group).n.push(c);
-  for (const [g, { o, n }] of groups) {
-    const base = `${parentId}\u0001${g}`;
-    const countBy = (list) => {
-      const m = new Map();
-      for (const c of list) m.set(c.text, (m.get(c.text) || 0) + 1);
-      return m;
+/**
+ * Pairs the children of two matched owners and gives each pair one identity; see the comment above OWNER_TAG_RE.
+ * Iterative: `work` holds the [oldKids, newKids] lists still to match. Unpaired elements land in `pools`.
+ */
+function matchOwnerChildren(oldKids, newKids, nextId, pools) {
+  const work = [[oldKids, newKids]];
+  while (work.length > 0) {
+    const [oKids, nKids] = work.pop();
+    const groups = new Map();
+    const groupOf = (g) => {
+      if (!groups.has(g)) groups.set(g, { o: [], n: [] });
+      return groups.get(g);
     };
-    const oc = countBy(o);
-    const nc = countBy(n);
-    const pairs = [];
-    const nUsed = new Set();
-    const oLeft = [];
-    for (const x of o) {
-      if (oc.get(x.text) === 1 && nc.get(x.text) === 1) {
-        const y = n.find((c) => c.text === x.text);
-        nUsed.add(y);
-        pairs.push([x, y]);
+    for (const c of oKids) groupOf(c.group).o.push(c);
+    for (const c of nKids) groupOf(c.group).n.push(c);
+    for (const { o, n } of groups.values()) {
+      const countBy = (list) => {
+        const m = new Map();
+        for (const c of list) m.set(c.text, (m.get(c.text) || 0) + 1);
+        return m;
+      };
+      const oc = countBy(o);
+      const nc = countBy(n);
+      const nByText = new Map();
+      for (const c of n) if (nc.get(c.text) === 1) nByText.set(c.text, c);
+      const pairs = [];
+      const nUsed = new Set();
+      const oLeft = [];
+      for (const x of o) {
+        if (oc.get(x.text) === 1 && nc.get(x.text) === 1) {
+          const y = nByText.get(x.text);
+          nUsed.add(y);
+          pairs.push([x, y]);
+        } else {
+          oLeft.push(x);
+        }
+      }
+      const nLeft = n.filter((c) => !nUsed.has(c));
+      if (oLeft.length === nLeft.length) {
+        oLeft.forEach((x, i) => pairs.push([x, nLeft[i]]));
       } else {
-        oLeft.push(x);
+        for (const x of oLeft) assignUnmatchedOwnerIds(x, nextId, "old", pools?.old);
+        for (const y of nLeft) assignUnmatchedOwnerIds(y, nextId, "new", pools?.new);
+      }
+      for (const [x, y] of pairs) {
+        const id = `\u0003${nextId()}`;
+        x.id = id;
+        y.id = id;
+        x.unpaired = false;
+        y.unpaired = false;
+        work.push([x.children, y.children]);
       }
     }
-    const nLeft = n.filter((c) => !nUsed.has(c));
-    if (oLeft.length === nLeft.length) {
-      oLeft.forEach((x, i) => pairs.push([x, nLeft[i]]));
-    } else {
-      oLeft.forEach((x, i) => assignUnmatchedOwnerIds(x, `${base}\u0002old${i}`));
-      nLeft.forEach((y, i) => assignUnmatchedOwnerIds(y, `${base}\u0002new${i}`));
-    }
-    pairs.forEach(([x, y], i) => {
-      const id = `${base}\u0003${i}`;
-      x.id = id;
-      y.id = id;
-      matchOwnerChildren(x.children, y.children, id);
-    });
+  }
+}
+
+/**
+ * Audit r13-5: an element left unpaired on both sides with the same full opener text (interaction attributes included)
+ * was moved or wrapped unchanged, so it keeps one identity and its children are matched under it. Only a text unique
+ * among the unpaired elements of both sides pairs; anything else keeps its fail-safe identity.
+ */
+function pairUnchangedMovedOwners(pools, nextId) {
+  const countBy = (list) => {
+    const m = new Map();
+    for (const c of list) if (c.full) m.set(c.full, (m.get(c.full) || 0) + 1);
+    return m;
+  };
+  const oc = countBy(pools.old);
+  const nc = countBy(pools.new);
+  const nByFull = new Map();
+  for (const c of pools.new) if (c.full && nc.get(c.full) === 1) nByFull.set(c.full, c);
+  for (const x of pools.old) {
+    if (!x.unpaired || !x.full || oc.get(x.full) !== 1 || nc.get(x.full) !== 1) continue;
+    const y = nByFull.get(x.full);
+    if (!y || !y.unpaired) continue;
+    const id = `\u0004${nextId()}`;
+    x.id = id;
+    y.id = id;
+    x.unpaired = false;
+    y.unpaired = false;
+    matchOwnerChildren(x.children, y.children, nextId, null);
   }
 }
 
@@ -7585,7 +7640,11 @@ function matchOwnerChildren(oldKids, newKids, parentId) {
 function annotateChangedLineOwners(oldStream, newStream, hunkContext) {
   const oldTree = buildOwnerTree(oldStream, hunkContext);
   const newTree = buildOwnerTree(newStream, hunkContext);
-  matchOwnerChildren(oldTree.root.children, newTree.root.children, oldTree.root.id);
+  let counter = 0;
+  const nextId = () => ++counter;
+  const pools = { old: [], new: [] };
+  matchOwnerChildren(oldTree.root.children, newTree.root.children, nextId, pools);
+  pairUnchangedMovedOwners(pools, nextId);
   const idOf = (tree) => (line) => tree.lineOwners.get(line)?.id ?? tree.root.id;
   return { oldOwnerId: idOf(oldTree), newOwnerId: idOf(newTree) };
 }

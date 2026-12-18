@@ -1588,6 +1588,18 @@ export function runAuditPipeline(optsArg = {}) {
     }
 
     let rtRawFindings = [];
+    // `allPassed: false` that only says "a target was not analysed" is coverage (exit 3 below), not a failed check:
+    // no page failed, no Floor finding, no failed wiring or screenshot diff.
+    const runtimeFailedOnlyByUnanalysed = Boolean(
+      runtime &&
+        runtime.allPassed === false &&
+        Array.isArray(runtime.unanalysedTargets) &&
+        runtime.unanalysedTargets.some((u) => u && typeof u === "object") &&
+        (runtime.files || []).every((rf) => rf && rf.passed) &&
+        !(runtime.findings || []).some((f) => f && f.tier === "floor") &&
+        !(runtime.wiringDiff && runtime.wiringDiff.passed === false) &&
+        !(runtime.screenshotDiff && runtime.screenshotDiff.passed === false)
+    );
     if (runtime) {
       const rtFileByLabel = new Map();
       for (const rf of runtime.files || []) {
@@ -1612,7 +1624,7 @@ export function runAuditPipeline(optsArg = {}) {
         rtRawFindings.push(mappedRtf);
         rawFindings.push(mappedRtf);
       }
-      if (!runtime.allPassed) {
+      if (!runtime.allPassed && !runtimeFailedOnlyByUnanalysed) {
         for (const rf of runtime.files || []) {
           if (rf.passed) continue;
           const rtFile = rtFileByLabel.get(rf.file) || rf.file || "runtime";
@@ -1855,7 +1867,7 @@ export function runAuditPipeline(optsArg = {}) {
       const rtOriginKey = (f) => `${f.ruleId}\0${f.file || ""}\0${f.line || 0}\0${f.message || ""}`;
       const rtOriginKeys = new Set(rtRawFindings.map(rtOriginKey));
       const rtBlocking = effectiveFindings.some((f) => rtOriginKeys.has(rtOriginKey(f)) && blocksByFailOn(f.tier));
-      const rtUnstructuredFail = runtime.allPassed === false && rtRawFindings.length === 0 && effFailOn !== "none";
+      const rtUnstructuredFail = runtime.allPassed === false && !runtimeFailedOnlyByUnanalysed && rtRawFindings.length === 0 && effFailOn !== "none";
       runtimePassed = !rtBlocking && !rtUnstructuredFail;
     }
     const regressionGatePassed =
@@ -1919,6 +1931,7 @@ export function runAuditPipeline(optsArg = {}) {
       ciVerdict.status = "incomplete";
       ciVerdict.exitCode = 3;
       ciVerdict.passed = false;
+      if (ciVerdict.coverageStatus !== undefined) ciVerdict.coverageStatus = "incomplete";
     }
     if (absSarif) {
       writeValidatedOutputFile(

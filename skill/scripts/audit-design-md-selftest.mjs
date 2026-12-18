@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -387,15 +387,31 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
     const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
     assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Typography"), "--fix-order must still reorder a regular DESIGN.md");
-    // A refused reorder (unterminated comment) says so on stderr, exits 2 and leaves the file untouched.
+    // A refused reorder (unterminated comment, sections out of order) says so on stderr, exits 2 and leaves the file untouched.
     const refuseRepo = join(scratch, "order-refuse-repo");
     mkdirSync(refuseRepo);
-    const refuseText = "# Notes\n## Typography\nt\n<!-- open\n## Colors\nc\n";
+    const refuseText = "# Notes\n## Typography\nt\n## Colors\nc\n<!-- open\n";
     writeFileSync(join(refuseRepo, "DESIGN.md"), refuseText, "utf8");
     const refuseRes = spawnSync(process.execPath, [selfScript, refuseRepo, "--fix-order"], { encoding: "utf8" });
     assert.equal(refuseRes.status, 2, `refused --fix-order must exit 2: ${refuseRes.stderr}`);
     assert.match(refuseRes.stderr, /Section reorder refused: unterminated HTML comment/);
     assert.equal(readFileSync(join(refuseRepo, "DESIGN.md"), "utf8"), refuseText, "refused --fix-order must not rewrite DESIGN.md");
+    // Sections already in order: an open fence (or a section hidden in an open comment) is no reason to refuse.
+    for (const [name, text] of [
+      ["order-inorder-fence", "# Notes\n## Colors\nc\n## Typography\nt\n```css\n.a{}\n"],
+      ["order-inorder-comment", "# Notes\n## Typography\nt\n<!-- open\n## Colors\nc\n"],
+    ]) {
+      const repo = join(scratch, name);
+      mkdirSync(repo);
+      writeFileSync(join(repo, "DESIGN.md"), text, "utf8");
+      const before = statSync(join(repo, "DESIGN.md")).mtimeMs;
+      const res = spawnSync(process.execPath, [selfScript, repo, "--fix-order"], { encoding: "utf8" });
+      assert.notEqual(res.status, 2, `${name}: an in-order --fix-order must not be refused: ${res.stderr}`);
+      assert.doesNotMatch(res.stderr, /refused/);
+      assert.equal(readFileSync(join(repo, "DESIGN.md"), "utf8"), text, `${name}: DESIGN.md must stay as it is`);
+      assert.equal(statSync(join(repo, "DESIGN.md")).mtimeMs, before, `${name}: nothing to move, so DESIGN.md is not rewritten`);
+      assert.equal(fixSectionOrderDetailed(text).refused, false);
+    }
 
     const cliDiff = spawnSync(process.execPath, [selfScript, "diff", genFile, failPath, "--json", "--fail-on-regression"], {
       encoding: "utf8",
@@ -1837,12 +1853,18 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(fixSectionOrder(r13Fixed), r13Fixed, "R13: reorder is idempotent");
       assert.equal(parseDesignMd("   ## Colors\nx\n").headings.length, 1, "R13: up to 3 leading spaces is still a heading");
       assert.equal(parseDesignMd("    ## Colors\nx\n").headings.length, 0, "R13: 4 leading spaces is indented code, not a heading");
-      const r13Open = "## Typography\nt\n<!-- open\n## Colors\nc\n";
+      const r13Open = "## Typography\nt\n## Colors\nc\n<!-- open\n";
       const r13OpenRes = fixSectionOrderDetailed(r13Open);
       assert.equal(r13OpenRes.refused, true, "R13: unterminated HTML comment refuses the reorder");
       assert.equal(r13OpenRes.text, r13Open, "R13: refused reorder returns the text unchanged");
-      const r13Fence = "## Typography\nt\n```\n## Colors\nc\n";
+      const r13Fence = "## Typography\nt\n## Colors\nc\n```\nx\n";
       assert.equal(fixSectionOrderDetailed(r13Fence).refused, true, "R13: unterminated code fence refuses the reorder");
+      // Nothing would move (the only out-of-order heading sits inside the open block): not refused, text unchanged.
+      for (const inOrder of ["## Typography\nt\n<!-- open\n## Colors\nc\n", "## Typography\nt\n```\n## Colors\nc\n"]) {
+        const r = fixSectionOrderDetailed(inOrder);
+        assert.equal(r.refused, false, "R13: an in-order DESIGN.md with an open block is not refused");
+        assert.equal(r.text, inOrder, "R13: an in-order DESIGN.md with an open block keeps its text");
+      }
       for (const emptyComment of ["<!-->", "<!--->"]) {
         const r13Empty = `## Colors\nc\n${emptyComment}\n## Typography\nt\n`;
         const r13EmptyRes = fixSectionOrderDetailed(r13Empty);

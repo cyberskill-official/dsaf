@@ -2242,6 +2242,26 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.ok(r13Sum.runtime.needsReview.some((r) => r.ruleId === "dsaf/runtime-check-failed"));
         assert.ok(existsSync(join(r13Out, "audit-summary.json")), "R13: the summary is still written");
         assert.match(renderCheckSummary(r13Sum), /DSAF Check \(INCOMPLETE\)[\s\S]*not analysed: http:\/\/127\.0\.0\.1:9\/b/);
+        // Unanalysed targets alone are coverage, not a failed check: no synthetic Floor finding, no runtime gate failure.
+        assert.equal(r13Sum.ciGate.floor, 0, "R13: an unanalysed target adds no Floor finding");
+        assert.ok(!r13Sum.ciVerdict.gateFailures.includes("runtime"), "R13: an unanalysed target is not a runtime gate failure");
+        assert.ok(!r13Sum.ciFindings.some((f) => f.ruleId === "dsaf/runtime-check-failed"), "R13: no synthetic dsaf/runtime-check-failed finding");
+        assert.equal(r13Sum.ciVerdict.coverageStatus, "incomplete", "R13: ciVerdict.coverageStatus agrees with its status");
+        // Control: an unanalysed target plus a genuine wiring diff failure still adds the finding and the gate failure.
+        const r13Wiring = runAuditPipeline({
+          target: r17TypoDir,
+          url: "http://127.0.0.1:9",
+          routes: "/a,/b",
+          _runSubScriptForTest: () => ({ status: 3, stdout: JSON.stringify(r13Rt({ wiringDiff: { passed: false, dropped: ["#buy"] } })), stderr: "", error: null }),
+        });
+        assert.equal(r13Wiring.ciVerdict.status, "incomplete");
+        assert.equal(r13Wiring.ciVerdict.exitCode, 3);
+        assert.ok(
+          r13Wiring.ciFindings.some((f) => f.ruleId === "dsaf/runtime-check-failed" && f.tier === "floor" && f.file === "runtime"),
+          "R13: a real wiring failure next to an unanalysed target still adds the Floor finding"
+        );
+        assert.ok(r13Wiring.ciGate.floor >= 1);
+        assert.ok(r13Wiring.ciVerdict.gateFailures.includes("runtime"), "R13: a real wiring failure is still a runtime gate failure");
         // A Floor finding on an audited page does not turn exit 3 into 1.
         const r13Floor = runAuditPipeline({
           target: r17TypoDir,

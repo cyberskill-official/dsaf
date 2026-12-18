@@ -916,7 +916,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "finish",
     defaultLevel: "note",
     shortDescription: "DESIGN.md top-level sections appear out of canonical specification order.",
-    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically. Both refuse, and leave the file unchanged, while an HTML comment or code fence is left open: close it first.",
+    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically. When sections would move while an HTML comment or code fence is left open, both refuse and leave the file unchanged: close it first.",
   },
   "dsaf/token-grade-contrast": {
     id: "dsaf/token-grade-contrast",

@@ -3469,7 +3469,12 @@ export function runSelfTest({
         ["r13-4 Vue :disabled moved to the sibling button", "src/C.vue", "@@ -1,5 +1,5 @@\n <template>\n   <div>\n-    <button :disabled=\"x\">a</button>\n-    <button>b</button>\n+    <button>a</button>\n+    <button :disabled=\"x\">b</button>\n   </div>\n", "interaction-affecting"],
         ["r13-4 Svelte disabled moved to the sibling button", "src/C.svelte", "@@ -1,4 +1,4 @@\n <div>\n-  <button disabled={x}>a</button>\n-  <button>b</button>\n+  <button>a</button>\n+  <button disabled={x}>b</button>\n </div>\n", "interaction-affecting"],
         ["r13-4 utility moved from a multi-line opener to a following element", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n   <button\n-    className=\"pointer-events-none\"\n     onClick={x}\n   >Save</button>\n+  <span className=\"pointer-events-none\">hint</span>\n </div>;\n", "interaction-affecting"],
-        ["r13-4 disabled moved to a button nested one level deeper", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n   <section>\n+    <button disabled>Save</button>\n   </section>\n </div>;\n", "interaction-affecting"],
+        ["r13-4 disabled moved to an existing button nested one level deeper", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n   <section>\n-    <button>Save</button>\n+    <button disabled>Save</button>\n   </section>\n </div>;\n", "interaction-affecting"],
+        ["r13-5 control: unchanged disabled button re-nested one level deeper", "src/B.tsx", "@@ -1,6 +1,6 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n   <section>\n+    <button disabled>Save</button>\n   </section>\n </div>;\n", "logic-only"],
+        ["r13-5 bare disabled line moved between multi-line <Button openers with handlers", "src/B.tsx", "@@ -1,11 +1,11 @@\n export const A = () => <div>\n   <Button\n     onClick={save}\n-    disabled\n   />\n   <Button\n     onClick={cancel}\n+    disabled\n   />\n </div>;\n", "interaction-affecting"],
+        ["r13-5 bare aria-hidden line moved between multi-line <div openers", "src/B.tsx", "@@ -1,11 +1,11 @@\n export const A = () => <section>\n   <div\n     id=\"a\"\n-    aria-hidden\n   >A</div>\n   <div\n     id=\"b\"\n+    aria-hidden\n   >B</div>\n </section>;\n", "interaction-affecting"],
+        ["r13-5 control: disabled button wrapped in a new div", "src/B.tsx", "@@ -1,3 +1,5 @@\n export const A = () => <form>\n-  <button disabled={busy}>Save</button>\n+  <div className=\"row\">\n+    <button disabled={busy}>Save</button>\n+  </div>\n </form>;\n", "appearance-only"],
+        ["r13-5 button wrapped in a new div and disabled={busy} -> disabled={!busy}", "src/B.tsx", "@@ -1,3 +1,5 @@\n export const A = () => <form>\n-  <button disabled={busy}>Save</button>\n+  <div className=\"row\">\n+    <button disabled={!busy}>Save</button>\n+  </div>\n </form>;\n", "interaction-affecting"],
         ["r13-4 control: swapped siblings keep their own disabled", "src/B.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Cancel</button>\n+  <button disabled>Save</button>\n </div>;\n", "logic-only"],
         ["r13-4 control: reorder inside a nested &:hover", "src/app.css", "@@ -1,6 +1,6 @@\n .a {\n   &:hover {\n-    pointer-events: none;\n     color: red;\n+    pointer-events: none;\n   }\n }\n", "logic-only"],
         ["r13-4 control: attribute reordered in a multi-line opener with an arrow handler", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <div>\n   <button\n-    disabled\n     onClick={() => {\n       go();\n     }}\n+    disabled\n   >Save</button>\n </div>;\n", "logic-only"],
@@ -3484,6 +3489,16 @@ export function runSelfTest({
       }
       const attrMove = classifyVisualDiff(mk(OWNER_MATRIX[1][1], OWNER_MATRIX[1][2]));
       assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)), "owner matrix: disabled move reports the added side");
+      // Audit r13-5: owner matching is iterative, so a hunk thousands of owners deep (optional end tags never close)
+      // completes instead of overflowing the stack.
+      {
+        const depth = 5000;
+        const removed = Array.from({ length: depth }, (_, i) => `-<tr><td>${i}`).join("\n");
+        const added = Array.from({ length: depth }, (_, i) => `+<tr><td>${i} </td>`).join("\n");
+        const deep = mk("src/page.html", `@@ -1,${depth + 2} +1,${depth + 2} @@\n <table>\n${removed}\n${added}\n </table>\n`);
+        const deepRes = classifyVisualDiff(deep);
+        assert.ok(["logic-only", "appearance-only", "interaction-affecting"].includes(deepRes.bucket), "r13-5: a 5000-level unclosed <tr><td> hunk classifies without a crash");
+      }
     }
 
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);

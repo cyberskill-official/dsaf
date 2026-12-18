@@ -16,6 +16,8 @@ import { installSkills } from "./install-skill.mjs";
 export async function runSelfTest({
   UPDATE_MODULE_URL,
   annualTagCheckEnv,
+  annualTagCheckCommand,
+  annualTagHttpConfigArgs,
   classifyPathMcpEntry,
   collectMcpTargets,
   inspectGuardrails,
@@ -1697,17 +1699,38 @@ export async function runSelfTest({
       const safeOrig = "steps:\n  - uses: cyberskill-official/dsaf@v2020\n";
       const preYear = Number(UPDATE_VERSION.split(".")[0]) + 1;
       const preFetch = async () => ({ ok: true, status: 200, json: async () => ({ version: `${preYear}.1.0-rc.1` }) });
+      // [label, options, notes expected]: an errored or timed-out check (r13-5) prints one note; an absent tag does not.
       const cases = [
-        ["tag missing", { fetchImpl: newerFetch, annualTagExists: async () => false }],
-        ["tag check throws", { fetchImpl: newerFetch, annualTagExists: async () => { throw new Error("network down"); } }],
-        ["tag check not boolean true", { fetchImpl: newerFetch, annualTagExists: async () => "yes" }],
-        ["offline", { offline: true, annualTagExists: async () => true }],
+        ["tag missing", { fetchImpl: newerFetch, annualTagExists: async () => false }, 0],
+        ["tag check throws", { fetchImpl: newerFetch, annualTagExists: async () => { throw new Error("network down"); } }, 1],
+        ["tag check errored or timed out", { fetchImpl: newerFetch, annualTagExists: async () => null }, 1],
+        ["tag check not boolean true", { fetchImpl: newerFetch, annualTagExists: async () => "yes" }, 1],
+        ["offline", { offline: true, annualTagExists: async () => true }, 0],
       ];
-      for (const [i, [label, extra]] of cases.entries()) {
+      for (const [i, [label, extra, noteCount]] of cases.entries()) {
         writeFileSync(safeWf, safeOrig);
-        const res = await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, `r13-3-safe-${i}.json`), ...extra });
+        const notes = [];
+        const res = await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, `r13-3-safe-${i}.json`), onNote: (n) => notes.push(n), ...extra });
         assert.equal(readFileSync(safeWf, "utf8"), safeOrig, `r13-3 (${label}): no rewrite without a confirmed tag`);
         assert.equal(res.workflows[0].status, "up_to_date", `r13-3 (${label}): not reported outdated`);
+        assert.equal(notes.length, noteCount, `r13-5 (${label}): ${noteCount} unconfirmed-line note(s)`);
+        for (const n of notes) {
+          assert.ok(/could not confirm the annual release line v\d{4}/.test(n) && /rewrite was skipped/.test(n), `r13-5 (${label}): note says the rewrite was skipped`);
+          assert.ok(!/\n/.test(n), `r13-5 (${label}): note is one line`);
+        }
+      }
+      // r13-5: the note goes to stderr when no onNote is given.
+      {
+        writeFileSync(safeWf, safeOrig);
+        const origWrite = process.stderr.write;
+        const captured = [];
+        process.stderr.write = (chunk, ...rest) => (captured.push(String(chunk)), true);
+        try {
+          await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, "r13-5-stderr.json"), fetchImpl: newerFetch, annualTagExists: async () => null });
+        } finally {
+          process.stderr.write = origWrite;
+        }
+        assert.equal(captured.filter((c) => /could not confirm the annual release line/.test(c)).length, 1, "r13-5: unconfirmed note printed once on stderr");
       }
       // Prerelease npm `latest` one year ahead: the CLI's own line is the newest, so @v2020 moves only to it.
       writeFileSync(safeWf, `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n`);
@@ -1768,6 +1791,36 @@ export async function runSelfTest({
           assert.equal(env.GIT_CONFIG_GLOBAL, devNull);
           assert.equal(env.GIT_SSH_COMMAND, "ssh -oBatchMode=yes");
           for (const k of ["GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_SSH"]) assert.equal(env[k], undefined, `r13-4: ${k} is dropped`);
+          // r13-5: only the allowed http.* transport keys come back as -c options; url.* and core.* never do.
+          const cfg = [
+            "http.proxy\nhttp://proxy.example:3128",
+            "http.sslcainfo\n/etc/ssl/corp-ca.pem",
+            "http.sslbackend\nschannel",
+            "http.sslverify\nfalse",
+            "http.https://github.com/.proxy\nhttp://gh-proxy.example:8080",
+            "http.extraheader\nAuthorization: secret",
+            "url.git" + "@" + "github.com:.insteadof\nhttps://github.com/",
+            "core.sshcommand\nssh -i key",
+            "http.proxy\nmulti\nline",
+            "http.sslverify",
+            "",
+          ].join("\0");
+          assert.deepEqual(annualTagHttpConfigArgs(cfg), [
+            "-c", "http.proxy=http://proxy.example:3128",
+            "-c", "http.sslcainfo=/etc/ssl/corp-ca.pem",
+            "-c", "http.sslbackend=schannel",
+            "-c", "http.sslverify=false",
+            "-c", "http.https://github.com/.proxy=http://gh-proxy.example:8080",
+            "-c", "http.sslverify",
+          ], "r13-5: http allowlist passed through as -c");
+          const cmd = annualTagCheckCommand("v2026", cfg);
+          const lsAt = cmd.args.indexOf("ls-remote");
+          assert.ok(lsAt > 0, "r13-5: -c options come before ls-remote");
+          assert.deepEqual(cmd.args.slice(lsAt), ["ls-remote", "--tags", "--", "https://github.com/cyberskill-official/dsaf.git", "refs/tags/v2026"]);
+          assert.ok(!cmd.args.some((a) => /^(?:url|core)\./i.test(a) || /extraheader/i.test(a)), "r13-5: url.*, core.* and other http keys are never passed");
+          assert.equal(cmd.options.env.GIT_CONFIG_GLOBAL, devNull, "r13-5: the check itself still ignores global config");
+          assert.equal(cmd.options.env.GIT_CONFIG_NOSYSTEM, "1");
+          assert.deepEqual(annualTagCheckCommand("v2026").args.slice(0, 1), ["ls-remote"], "r13-5: no config, no -c");
         } finally {
           for (const [k, v] of Object.entries(saved)) {
             if (v === undefined) delete process.env[k];

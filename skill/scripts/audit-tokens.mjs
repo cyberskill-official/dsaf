@@ -9267,38 +9267,40 @@ function twUtilityPrefixIsColor(prefix, typeHint) {
   return TW_COLOR_UTILITY_PREFIXES.includes(String(prefix || "").replace(/^-/, "").toLowerCase());
 }
 /**
- * The declaration text before a value: walks back from the end of `head` to the `;` or `{` that opens it, at brace depth
- * 0. Balanced `{...}` / `${...}` spans on the way (`linear-gradient(${dir}, var(--a))`, a nested rule) are blanked and
- * crossed, and so is an unclosed `${` the value sits in (`color: ${(p) => (p.ok ? "var(--a)" : "var(--b)")}`): an
- * interpolation is part of the value. `cut` is the index of the opener (-1 for none).
+ * The declaration text before a value: walks back from the end of `head` to the `;`, `{` or `}` that opens it. Balanced
+ * `${...}` interpolations on the way (`border: ${w}px solid var(--c)`, `linear-gradient(${dir}, var(--a))`) are blanked
+ * and crossed, and so is an unclosed `${` the value sits in (`color: ${(p) => (p.ok ? "var(--a)" : "var(--b)")}`): an
+ * interpolation is part of the value. Any other `}` (a rule, a function body, a JSX expression) ends the look-back, so a
+ * `color:` written before it (`function f(color: string) { ... }`) never names the value. `cut` is the index of the
+ * opener (-1 for none).
  */
 function declarationBefore(head) {
   const out = [];
-  let depth = 0;
+  const done = (cut) => ({ cut, decl: out.reverse().join("") });
   for (let i = head.length - 1; i >= 0; i--) {
     const c = head[i];
     if (c === "}") {
-      depth++;
-      out.push(" ");
-    } else if (c === "{") {
-      const interp = head[i - 1] === "$";
-      if (depth > 0) depth--;
-      else if (interp) out.fill(" ");
-      else return { cut: i, decl: out.reverse().join("") };
-      out.push(" ");
-      if (interp) {
-        out.push(" ");
-        i--;
+      let d = 0;
+      let j = i;
+      for (; j >= 0; j--) {
+        if (head[j] === "}") d++;
+        else if (head[j] === "{" && --d === 0) break;
       }
-    } else if (depth > 0) {
-      out.push(" ");
+      if (j < 1 || head[j - 1] !== "$") return done(i);
+      for (let k = j - 1; k <= i; k++) out.push(" ");
+      i = j - 1;
+    } else if (c === "{") {
+      if (head[i - 1] !== "$") return done(i);
+      out.fill(" ");
+      out.push(" ", " ");
+      i--;
     } else if (c === ";") {
-      return { cut: i, decl: out.reverse().join("") };
+      return done(i);
     } else {
       out.push(c);
     }
   }
-  return { cut: -1, decl: out.reverse().join("") };
+  return done(-1);
 }
 /** The CSS property (or Tailwind utility) that owns the value starting at `idx`, judged from the text before it. */
 function valueAtIsColorBearing(surface, idx) {
