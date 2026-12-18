@@ -1167,6 +1167,24 @@ export function runSelfTest({
       const tRes = scanTarget(tDir);
       assert.equal(tRes.drift.colorTokenRefs, 1, `var() in a colour ternary (${expr}) is a colour ref: ${JSON.stringify(tRes.drift)}`);
     }
+    // Audit r13 round 10: `?.`, `??` and a `?` inside a string are not ternaries; a ternary span never crosses `,`.
+    const r13QCases = [
+      ["optchain", "a.jsx", `export const A = ({ a }) => <div style={{ width: a?.w, color: "var(--b)" }} />;\n`, 1],
+      ["nullish", "a.jsx", `export const A = ({ a }) => <div style={{ width: a ?? 1, color: "var(--b)" }} />;\n`, 1],
+      ["ternary", "a.jsx", `export const A = ({ ok }) => <div style={{ color: ok ? "red" : "var(--b)" }} />;\n`, 1],
+      ["optchain-nullish", "a.jsx", `export const A = ({ a }) => <div style={{ color: a?.c ?? "var(--b)" }} />;\n`, 1],
+      ["ts-optional", "a.jsx", `type P = { color?: string };\nexport const A = () => <div style={{ color: "var(--b)" }} />;\n`, 1],
+      ["url-query", "a.jsx", `export const A = () => <div style={{ backgroundImage: "url(a.png?v=1)", color: "var(--b)" }} />;\n`, 1],
+      ["url-query-css", "a.css", `.a { background: url(x.png?v=1) no-repeat; color: var(--b); }\n`, 1],
+      ["ternary-width", "a.jsx", `export const A = ({ ok }) => <div style={{ width: ok ? 1 : "var(--b)" }} />;\n`, 0],
+    ];
+    for (const [name, file, src, want] of r13QCases) {
+      const qDir = join(scratch, `r13-q-${name}`);
+      mkdirSync(join(qDir, "src"), { recursive: true });
+      writeFileSync(join(qDir, "src", file), src);
+      const qRes = scanTarget(qDir);
+      assert.equal(qRes.drift.colorTokenRefs, want, `${name}: ${want} colour var() ref(s): ${JSON.stringify(qRes.drift)}`);
+    }
     // Audit r13 round 5: only `${...}` is crossed; a plain `}` (a function body here) ends the look-back, so the typed
     // `color:` parameter before it does not make a later non-colour var() a colour ref.
     const r13BodyDir = join(scratch, "r13-body-brace");

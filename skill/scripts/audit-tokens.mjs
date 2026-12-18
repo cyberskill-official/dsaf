@@ -9325,7 +9325,13 @@ function valueAtIsColorBearing(surface, idx) {
   const { cut, decl } = declarationBefore(head);
   let prop = null;
   // A ternary's branch before `:` (`color: ok ? primary : "var(--b)"`) is not a property: `? ... :` spans are dropped.
-  const declNoTernary = decl.replace(/\?[^?:;{}]*:/g, (s) => " ".repeat(s.length));
+  // Only a ternary `?` counts: not optional chaining `?.`, not nullish `??`, not a `?` inside a quoted string
+  // (`url(a.png?v=1)`), and the span never crosses a `,` into the next declaration (`width: a?.w, color: ...`).
+  const declQuotesMasked = decl.replace(/(["'`])(?:(?!\1)[^\\\n]|\\.)*\1/g, (s) => s[0] + " ".repeat(s.length - 2) + s[0]);
+  let declNoTernary = decl;
+  for (const m of declQuotesMasked.matchAll(/(?<!\?)\?(?![.?])[^?:;{},]*:/g)) {
+    declNoTernary = declNoTernary.slice(0, m.index) + " ".repeat(m[0].length) + declNoTernary.slice(m.index + m[0].length);
+  }
   for (const m of declNoTernary.matchAll(/(?<![\w$-])["']?(-?[A-Za-z][\w-]*)["']?\s*:(?![:/])/g)) prop = m[1];
   // A template expression in value position (Svelte `color: {ok ? 'var(--a)' : 'var(--b)'}`): the property precedes the brace.
   if (prop === null && cut >= 0 && head[cut] === "{") prop = /(?<![\w$-])(-?[A-Za-z][\w-]*)\s*:\s*$/.exec(head.slice(0, cut))?.[1] ?? null;
