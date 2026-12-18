@@ -32,7 +32,7 @@ TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), ex
 
 Behavior matches the command-line tool ([Configuration & Policy](configuration.md), [Exit Codes & Coverage](exit-codes.md)):
 
-- `dsaf.config.json` and `.dsaf/waivers.json` are discovered upward from `target`. Pass `config: null` or `waivers: null` to bypass discovery, or `configPath` to supply an explicit configuration file (passing a non-null `waivers` object without a non-empty `dir` string and an `entries` array, or negative/non-integer `maxFileSize`/`maxFileBytes`, throws an `Error`).
+- `dsaf.config.json` and `.dsaf/waivers.json` are discovered upward from `target`. Pass `config: null` or `waivers: null` to bypass discovery, or `configPath` to supply an explicit configuration file (`config` and `configPath` are alternatives: passing both throws an `Error`; passing a non-null `waivers` object without a non-empty `dir` string and an `entries` array, or negative/non-integer `maxFileSize`/`maxFileBytes`, throws an `Error`).
 - **Gate profile precedence:** `options.profile`, then `dsaf.config.json`, then `DSAF_PROFILE` (read at module import time when `DEFAULT_GATE_PROFILE` initializes), then `"wcag22-aa"`.
 - **Gate tier:** `failOn` defaults to `"floor"`.
 - **Side effects:** Zero files are written to disk unless an explicit output path option is passed (`outDir`, `sarifPath`, `junitPath`, `gitlabCodeQualityPath`, `metricsPath`, `wcagSummaryPath`, `htmlPath`, `findingsNdjsonPath`, or `cacheDir`, which writes cache entries and initializes `~/.dsaf/cache-key` when `DSAF_CACHE_KEY` is unset).

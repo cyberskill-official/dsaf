@@ -245,6 +245,13 @@ function resolveWeights(pillars, presets, profile, customWeights) {
   const sum = Object.values(weights).reduce((a, b) => a + b, 0);
   if (Math.abs(sum - 100) > 1e-6) throw new ScorecardError(`Pillar weights must sum strictly to 100; got ${sum}`);
   if (Object.values(weights).some((v) => !Number.isFinite(v) || v < 0)) throw new ScorecardError("Pillar weights must be non-negative numbers.");
+  // custom_weights under a preset's name: report "custom" unless the weights equal that preset, so the label never
+  // claims preset weights that were not used (audit-diff compares profile names).
+  if (hasCustom && Object.prototype.hasOwnProperty.call(presets, name)) {
+    const preset = presets[name];
+    const samePreset = [...expected].every((k) => Math.abs(weights[k] - preset[k]) <= 1e-6);
+    if (!samePreset) return { profileName: "custom", weights };
+  }
   return { profileName: name, weights };
 }
 

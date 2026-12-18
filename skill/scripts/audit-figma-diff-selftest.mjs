@@ -113,6 +113,15 @@ export function runSelfTest({
       const badMd = renderMarkdown(badDiff);
       assert.match(badMd, /## Malformed Figma Variables/);
       assert.doesNotMatch(badMd, /\[object object\]/i, "R13: no [object object] in the report");
+      // An unknown resolvedType (untrusted Figma input) never reaches the report text verbatim.
+      const hostilePath = join(scratch, "r13-hostile-type-vars.json");
+      writeFileSync(
+        hostilePath,
+        JSON.stringify({ meta: { variables: { h: { name: "space/x", resolvedType: "<img src=x onerror=alert(1)>[link](javascript:x)", valuesByMode: { m: [1, 2] } } } } })
+      );
+      const hostileDiff = compareVertices({ figmaPath: hostilePath, tokensArg: badTokensPath });
+      assert.deepEqual(hostileDiff.malformedFigmaVariables?.map((m) => m.reason), ["value is a non-scalar array"]);
+      assert.doesNotMatch(renderMarkdown(hostileDiff), /onerror|javascript:/, "R13: hostile resolvedType must not be echoed into the report");
     }
 
     // 2. Real-world edge cases: @collection prefixes, *_primitives, CSS var() aliases,

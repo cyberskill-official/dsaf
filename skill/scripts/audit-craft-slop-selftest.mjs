@@ -64,6 +64,9 @@ export function runSelfTest({
     assert.equal(radRes.passed, false);
     assert.equal(radRes.violations.length, 2);
     assert.ok(radRes.findings.every((f) => f.ruleId === "dsaf/craft-concentric-radius" && f.tier === "reflex"));
+    // Audit r13-2 (#2): a flush child (padding 0) with the parent's radius is exactly concentric, not a violation.
+    assert.equal(evaluateConcentricRadius([{ parentRadiusPx: 8, childRadiusPx: 8, paddingPx: 0 }]).passed, true, "flush equal-radius child is concentric");
+    assert.equal(evaluateConcentricRadius([{ parentRadiusPx: 8, childRadiusPx: 12, paddingPx: 0 }]).passed, false, "flush child larger than parent still fails");
 
     // 4. evaluateSiblingControlRhythm (positive & negative controls)
     const rhythmRes = evaluateSiblingControlRhythm([
@@ -264,6 +267,20 @@ rounded:
     const parsedCli = JSON.parse(cliBrandFail.stdout);
     assert.equal(parsedCli.grayOnColor.violations.length, 1);
     assert.equal(parsedCli.brandDrift.passed, false);
+    // Audit r13-2 (#1): the text summary's craftFindings counts every craft evaluator, not typography alone.
+    const craftCountSnap = join(scratch, "snap-craft-count.json");
+    writeFileSync(
+      craftCountSnap,
+      JSON.stringify({
+        graySamples: [{ fg: [107, 114, 128], bg: [219, 234, 254], label: "p" }],
+        controlRows: [[{ label: "a", height: 40, top: 0 }, { label: "b", height: 48, top: 0 }]],
+        concentricPairs: [{ parentRadiusPx: 12, childRadiusPx: 16, paddingPx: 8 }],
+      }),
+      "utf8"
+    );
+    const craftCountRun = spawnSync(process.execPath, [selfScript, craftCountSnap], { encoding: "utf8" });
+    assert.equal(craftCountRun.status, 0, craftCountRun.stderr);
+    assert.match(craftCountRun.stdout, /craftFindings=3 /, `craftFindings must count gray-on-color, concentric and rhythm findings: ${craftCountRun.stdout}`);
 
     // 10. Wave 6 computeAccentColorArea unit tests (60-30-10 screen-area budget)
     {

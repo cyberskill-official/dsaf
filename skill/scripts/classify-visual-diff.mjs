@@ -7401,6 +7401,30 @@ function multisetSymmetricDiff(removedItems, addedItems, keyFn) {
   return { netRemoved, netAdded };
 }
 
+/**
+ * Owner identity of each changed line in one side of a hunk: `anchor` is the nearest preceding non-blank context line or
+ * block opener (a line ending in `{`, such as a CSS selector), trimmed; `tag` the first markup tag on the line; `ord` the
+ * line's position among changed lines with the same anchor and tag. Moving `pointer-events: none` to another selector, or
+ * `disabled` from one <button> to its sibling, changes that identity, so the move is not cancelled as a no-op.
+ */
+function annotateChangedLineOwners(stream, hunkContext) {
+  const owners = new Map();
+  const ordCounts = new Map();
+  let anchor = String(hunkContext || "").trim();
+  for (const l of stream) {
+    const t = String(l.text ?? "").trim();
+    if (l.kind !== " ") {
+      const tag = (/<\s*([A-Za-z][\w.:-]*)/.exec(t) || [])[1] || "";
+      const ordKey = `${anchor}\u0000${tag}`;
+      const ord = ordCounts.get(ordKey) || 0;
+      ordCounts.set(ordKey, ord + 1);
+      owners.set(l.line, { anchor, tag, ord });
+    }
+    if (t && (l.kind === " " || /\{\s*$/.test(t))) anchor = t;
+  }
+  return owners;
+}
+
 /* ---------- Main Classifier Engine ---------- */
 
 export function classifyVisualDiff(diffText, opts = {}) {
@@ -7443,30 +7467,38 @@ export function classifyVisualDiff(diffText, opts = {}) {
         .filter((l) => l.kind === " " || l.kind === "+")
         .map((l) => ({ kind: l.kind, line: l.kind === "+" ? l.line : l.newLine, text: l.text }));
 
-      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context);
-      const newEvents = analyzeStream(newStream, fileMeta, hunk.context);
+      const oldOwners = annotateChangedLineOwners(oldStream, hunk.context);
+      const newOwners = annotateChangedLineOwners(newStream, hunk.context);
+      const withOwner = (ev, owners) => {
+        const o = owners.get(ev.line) || { anchor: "", tag: "", ord: 0 };
+        return { ...ev, ownerAnchor: o.anchor, ownerElement: `${o.anchor}\u0000${o.tag}\u0000${o.ord}` };
+      };
+      const oldEvents = analyzeStream(oldStream, fileMeta, hunk.context).map((ev) => withOwner(ev, oldOwners));
+      const newEvents = analyzeStream(newStream, fileMeta, hunk.context).map((ev) => withOwner(ev, newOwners));
 
-      // Cancel lines that are whitespace-only moves inside the same hunk
+      // Cancel lines that are whitespace-only moves inside the same owner (selector / block / context line) of the hunk.
+      // A line moved under a different owner is a real change: `pointer-events: none` moved to another selector.
+      const moveKey = (ev) => `${ev.ownerAnchor}\u0000${ev.rawTrimmed}`;
       const removedTrimmedCounts = new Map();
       for (const ev of oldEvents) {
-        removedTrimmedCounts.set(ev.rawTrimmed, (removedTrimmedCounts.get(ev.rawTrimmed) || 0) + 1);
+        removedTrimmedCounts.set(moveKey(ev), (removedTrimmedCounts.get(moveKey(ev)) || 0) + 1);
       }
       const filteredNewEvents = [];
       const canceledTrimmed = new Map();
       for (const ev of newEvents) {
-        const remCount = removedTrimmedCounts.get(ev.rawTrimmed) || 0;
+        const remCount = removedTrimmedCounts.get(moveKey(ev)) || 0;
         if (remCount > 0) {
-          removedTrimmedCounts.set(ev.rawTrimmed, remCount - 1);
-          canceledTrimmed.set(ev.rawTrimmed, (canceledTrimmed.get(ev.rawTrimmed) || 0) + 1);
+          removedTrimmedCounts.set(moveKey(ev), remCount - 1);
+          canceledTrimmed.set(moveKey(ev), (canceledTrimmed.get(moveKey(ev)) || 0) + 1);
         } else {
           filteredNewEvents.push(ev);
         }
       }
       const filteredOldEvents = [];
       for (const ev of oldEvents) {
-        const canCount = canceledTrimmed.get(ev.rawTrimmed) || 0;
+        const canCount = canceledTrimmed.get(moveKey(ev)) || 0;
         if (canCount > 0) {
-          canceledTrimmed.set(ev.rawTrimmed, canCount - 1);
+          canceledTrimmed.set(moveKey(ev), canCount - 1);
         } else {
           filteredOldEvents.push(ev);
         }
@@ -7517,12 +7549,13 @@ export function classifyVisualDiff(diffText, opts = {}) {
 
       // Compute symmetric difference for interaction-affecting CSS decls, Tailwind utilities & markup attrs
       const oldCssInter = filteredOldEvents.flatMap((e) =>
-        e.cssDecls.filter((d) => INTERACTION_AFFECTING_PROPERTIES.has(d.prop)).map((d) => ({ ...d, line: e.line }))
+        e.cssDecls.filter((d) => INTERACTION_AFFECTING_PROPERTIES.has(d.prop)).map((d) => ({ ...d, line: e.line, owner: e.ownerAnchor }))
       );
       const newCssInter = filteredNewEvents.flatMap((e) =>
-        e.cssDecls.filter((d) => INTERACTION_AFFECTING_PROPERTIES.has(d.prop)).map((d) => ({ ...d, line: e.line }))
+        e.cssDecls.filter((d) => INTERACTION_AFFECTING_PROPERTIES.has(d.prop)).map((d) => ({ ...d, line: e.line, owner: e.ownerAnchor }))
       );
-      const cssInterDiff = multisetSymmetricDiff(oldCssInter, newCssInter, (d) => `${d.prop}:${d.value}`);
+      // Keyed by owning selector/block too: the same declaration moved to another rule is an interaction change.
+      const cssInterDiff = multisetSymmetricDiff(oldCssInter, newCssInter, (d) => `${d.owner}\u0000${d.prop}:${d.value}`);
       for (const decl of cssInterDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,
@@ -7551,9 +7584,9 @@ export function classifyVisualDiff(diffText, opts = {}) {
       }
 
       // Compute symmetric difference for Tailwind interaction utilities & HTML/JSX interaction attrs
-      const oldTw = filteredOldEvents.flatMap((e) => e.interactionTw.map((t) => ({ ...t, line: e.line })));
-      const newTw = filteredNewEvents.flatMap((e) => e.interactionTw.map((t) => ({ ...t, line: e.line })));
-      const twDiff = multisetSymmetricDiff(oldTw, newTw, (t) => `${t.property}:${t.token}`);
+      const oldTw = filteredOldEvents.flatMap((e) => e.interactionTw.map((t) => ({ ...t, line: e.line, owner: e.ownerElement })));
+      const newTw = filteredNewEvents.flatMap((e) => e.interactionTw.map((t) => ({ ...t, line: e.line, owner: e.ownerElement })));
+      const twDiff = multisetSymmetricDiff(oldTw, newTw, (t) => `${t.owner}\u0000${t.property}:${t.token}`);
       for (const t of twDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,
@@ -7581,9 +7614,10 @@ export function classifyVisualDiff(diffText, opts = {}) {
         );
       }
 
-      const oldAttrs = filteredOldEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line })));
-      const newAttrs = filteredNewEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line })));
-      const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => a.raw);
+      // Keyed by element identity (owner, tag, position): `disabled` moved from one <button> to its sibling is a change.
+      const oldAttrs = filteredOldEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line, owner: e.ownerElement })));
+      const newAttrs = filteredNewEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line, owner: e.ownerElement })));
+      const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => `${a.owner}\u0000${a.raw}`);
       for (const a of attrDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,

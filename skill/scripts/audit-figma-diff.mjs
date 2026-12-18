@@ -3003,7 +3003,9 @@ function parseFigmaRestVariablesPayload(raw, out) {
     } else if (typeof curVal === "object") {
       const looksColor =
         !Array.isArray(curVal) && (curResolvedType === "COLOR" || ["r", "g", "b", "a"].some((ch) => hasOwn(curVal, ch)));
-      const problem = looksColor ? restColorProblem(curVal) : `${curResolvedType || "value"} is a non-scalar ${Array.isArray(curVal) ? "array" : "object"}`;
+      // resolvedType comes from the (untrusted) Figma file: only Figma's own type names reach the report text.
+      const typeLabel = ["COLOR", "FLOAT", "STRING", "BOOLEAN"].includes(curResolvedType) ? curResolvedType : "value";
+      const problem = looksColor ? restColorProblem(curVal) : `${typeLabel} is a non-scalar ${Array.isArray(curVal) ? "array" : "object"}`;
       out = problem ? { value: null, isNumeric: false, malformed: problem } : { value: fmtRestColor(curVal), isNumeric: false };
     } else if (curResolvedType === "FLOAT" || typeof curVal === "number") {
       out = {

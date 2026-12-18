@@ -1834,6 +1834,12 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(r13OpenRes.text, r13Open, "R13: refused reorder returns the text unchanged");
       const r13Fence = "## Typography\nt\n```\n## Colors\nc\n";
       assert.equal(fixSectionOrderDetailed(r13Fence).refused, true, "R13: unterminated code fence refuses the reorder");
+      for (const emptyComment of ["<!-->", "<!--->"]) {
+        const r13Empty = `## Colors\nc\n${emptyComment}\n## Typography\nt\n`;
+        const r13EmptyRes = fixSectionOrderDetailed(r13Empty);
+        assert.equal(r13EmptyRes.refused, false, `R13: ${emptyComment} is a complete comment, not an unterminated one`);
+        assert.equal(parseDesignMd(r13Empty).headings.length, 2, `R13: headings after ${emptyComment} are still parsed`);
+      }
 
       const s1006RealFenceMd = [
         "# S10-06 Real Fence Control",

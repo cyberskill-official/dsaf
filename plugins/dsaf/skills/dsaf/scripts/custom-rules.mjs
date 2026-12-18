@@ -18,7 +18,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from "node:url";
 import { attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
 import { setCustomCatalogRules } from "./rule-registry.mjs";
-import { compileLinearGlob } from "./config.mjs";
+import { anchorConfigGlob, compileLinearGlob } from "./config.mjs";
 
 export const CUSTOM_RULES_DOCS_URL = "https://dsaf.cyberskill.world/custom-rules";
 
@@ -331,8 +331,8 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
   const canonBaseDir = baseDir ? canonicalizePathWithAncestor(baseDir) : null;
   const [tier, defaultLevel] = LEVELS[def.level];
   const kind = MATCHERS.find((m) => def[m] !== undefined);
-  const includeFiles = def.files ? def.files.map((g) => compileLinearGlob(g, { dirPrefix: true })) : null;
-  const excludeFiles = def.ignores ? def.ignores.map((g) => compileLinearGlob(g, { dirPrefix: true })) : null;
+  const includeFiles = def.files ? def.files.map((g) => compileLinearGlob(anchorConfigGlob(g), { dirPrefix: true })) : null;
+  const excludeFiles = def.ignores ? def.ignores.map((g) => compileLinearGlob(anchorConfigGlob(g), { dirPrefix: true })) : null;
   const inScope = (displayPath) => {
     if (!includeFiles && !excludeFiles) return true;
     let rel = stripDialectSuffix(displayPath).replace(/\\/g, "/");
@@ -499,10 +499,14 @@ export function syncCustomRules(config) {
   if (config === undefined) return ACTIVE;
   const raw = config && Array.isArray(config.customRules) ? config.customRules : [];
   const baseDir = config && typeof config.path === "string" && config.path ? canonicalizePathWithAncestor(dirname(config.path)) : null;
-  const key = raw.length === 0 ? "" : JSON.stringify([baseDir, raw]);
+  // A rule inherited through `extends` from a config in another directory: `customRules.bases` (config.mjs loadConfig)
+  // holds that directory relative to config.path's, and the rule's files / ignores are relative to it.
+  const bases = baseDir && Array.isArray(raw.bases) && raw.bases.length === raw.length ? raw.bases.map((b) => (typeof b === "string" ? b : "")) : null;
+  const ruleBaseDir = (i) => (bases && bases[i] !== "" ? canonicalizePathWithAncestor(resolve(baseDir, bases[i])) : baseDir);
+  const key = raw.length === 0 ? "" : JSON.stringify([baseDir, raw, bases]);
   if (key === ACTIVE_KEY) return ACTIVE;
   const defs = raw.length === 0 ? [] : validateCustomRules(raw, (msg) => { throw new Error(`${config.path || "config"}: ${msg}`); });
-  const compiled = defs.map((d) => compileCustomRule(d, { baseDir }));
+  const compiled = defs.map((d, i) => compileCustomRule(d, { baseDir: ruleBaseDir(i) }));
   for (const r of ACTIVE) unregisterRule(r.meta.id);
   ACTIVE = [];
   ACTIVE_KEY = "";
@@ -2371,6 +2375,42 @@ async function runSelfTest() {
     ["3:blue:style-block"],
     "S12-03 control: JSX regex literal inside { ... } still parses cleanly"
   );
+
+  // A rule inherited through `extends` keeps the directory of the config that declared it: its files globs are relative
+  // to that directory, not to the extending config's. A leading "/" anchors a glob there, like gitignore.
+  {
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { loadConfig } = await import("./config.mjs");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-custom-rule-bases-")));
+    try {
+      mkdirSync(join(root, ".git"));
+      mkdirSync(join(root, "packages", "web", "src"), { recursive: true });
+      writeFileSync(
+        join(root, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ ...base, files: ["packages/web/src/**"] }, { ...base, id: "custom/anchored", files: ["/packages/web/src/**"] }] })
+      );
+      writeFileSync(join(root, "packages", "web", "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+      const leaf = loadConfig(join(root, "packages", "web"));
+      assert.deepEqual(leaf.customRules.bases, [join("..", ".."), join("..", "..")], "inherited rules carry their config's directory");
+      assert.ok(!JSON.stringify(leaf).includes("\"bases\""), "the bases never reach serialized config");
+      assert.equal(structuredClone(leaf.customRules).bases.length, 2, "worker payloads keep the bases");
+      syncCustomRules(leaf);
+      const inScopeIds = (abs) =>
+        activeCustomRules()
+          .filter((r) => withCustomRuleFile(abs, () => typeof r.create({ filePath: "a.css", report() {} }).declaration === "function"))
+          .map((r) => r.meta.id);
+      assert.deepEqual(inScopeIds(join(root, "packages", "web", "src", "a.css")), ["custom/no-margin-left", "custom/anchored"], "parent globs resolve from the parent's directory");
+      assert.deepEqual(inScopeIds(join(root, "packages", "web", "a.css")), [], "control: a file outside the parent's glob stays out of scope");
+      const rootCfg = loadConfig(root);
+      assert.equal(rootCfg.customRules.bases, undefined, "a single config file gets no bases");
+      syncCustomRules(rootCfg);
+      assert.deepEqual(inScopeIds(join(root, "packages", "web", "src", "a.css")), ["custom/no-margin-left", "custom/anchored"]);
+    } finally {
+      syncCustomRules(null);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 
   console.log("CUSTOM_RULES_SELF_TEST_PASSED (validation, globs, merge, matchers, extraction, activation)");
 }

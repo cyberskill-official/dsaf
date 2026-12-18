@@ -330,6 +330,7 @@ function main() {
     "waivers.mjs",
     "report-formats.mjs",
     "worker-pool.mjs",
+    "js-style-objects.mjs",
     "term-safe.mjs",
     "changed-lines.mjs",
     "rule-api.mjs",

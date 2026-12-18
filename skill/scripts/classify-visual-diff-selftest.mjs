@@ -3437,6 +3437,36 @@ export function runSelfTest({
       );
     }
 
+    // Audit r13: a move between owners (selector / sibling element) is an interaction change, not a no-op.
+    {
+      const mk = (file, body) => `diff --git a/${file} b/${file}\nindex 1111111..2222222 100644\n--- a/${file}\n+++ b/${file}\n${body}`;
+      const cssMove = classifyVisualDiff(
+        mk("src/app.css", "@@ -1,6 +1,6 @@\n .overlay {\n-  pointer-events: none;\n }\n .submit-button {\n+  pointer-events: none;\n }\n")
+      );
+      assert.equal(cssMove.bucket, "interaction-affecting", "r13: pointer-events moved to another selector");
+      const attrMove = classifyVisualDiff(
+        mk(
+          "src/Button.tsx",
+          "@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n-  <button>Cancel</button>\n+  <button>Save</button>\n+  <button disabled>Cancel</button>\n </div>;\n"
+        )
+      );
+      assert.equal(attrMove.bucket, "interaction-affecting", "r13: disabled moved to the sibling button");
+      assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)));
+      // Controls: reorder inside the same rule, a re-indented block, and a text edit on a disabled button stay non-interaction.
+      const sameRule = classifyVisualDiff(
+        mk("src/app.css", "@@ -1,4 +1,4 @@\n .a {\n-  pointer-events: none;\n-  color: red;\n+  color: red;\n+  pointer-events: none;\n }\n")
+      );
+      assert.notEqual(sameRule.bucket, "interaction-affecting", "r13 control: reorder within one rule");
+      const reindent = classifyVisualDiff(
+        mk("src/app.css", "@@ -1,3 +1,3 @@\n-.a {\n-  pointer-events: none;\n-}\n+  .a {\n+    pointer-events: none;\n+  }\n")
+      );
+      assert.notEqual(reindent.bucket, "interaction-affecting", "r13 control: re-indented block");
+      const textEdit = classifyVisualDiff(
+        mk("src/Button.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <div>\n-  <button disabled>Save</button>\n+  <button disabled>Save changes</button>\n </div>;\n")
+      );
+      assert.notEqual(textEdit.bucket, "interaction-affecting", "r13 control: text edit keeps disabled on the same button");
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

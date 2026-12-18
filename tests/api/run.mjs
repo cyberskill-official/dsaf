@@ -139,6 +139,8 @@ test("API validates target, options=null, locked profile, jobs/sarifMaxResults, 
     writeFileSync(join(app, "dsaf.config.json"), JSON.stringify({ profile: "strict", locked: ["profile"] }));
     writeFileSync(join(app, "lax.json"), JSON.stringify({ profile: "wcag22-aa" }));
     assert.throws(() => api.audit(app, { configPath: join(app, "lax.json") }), /locked/i, "R11-ENG-H1: api.audit configPath must respect workspace locked policy");
+    assert.throws(() => api.audit(app, { config: null, configPath: join(app, "lax.json") }), /alternatives/, "R13: config and configPath together must throw, not silently drop configPath");
+    assert.throws(() => api.audit(app, { config: {}, configPath: join(app, "lax.json") }), /alternatives/, "R13: config object plus configPath must throw");
     assert.throws(() => api.audit(app, { config: null }), /locked/i, "R12-ENG-M5: api.audit config: null must not bypass locked workspace policy");
     assert.throws(() => api.audit(app, { config: { profile: "wcag22-aa" } }), /locked/i, "R12-ENG-M5: api.audit inline config must not bypass locked workspace policy");
     const fbNewPath = join(app, "fb-new.json");

@@ -537,7 +537,8 @@ export function evaluateConcentricRadius(pairs) {
 
     const expectedRadiusPx = Math.max(0, parentRadiusPx - paddingPx);
     const deltaPx = Number(Math.abs(childRadiusPx - expectedRadiusPx).toFixed(2));
-    const childExceedsParent = childRadiusPx >= parentRadiusPx;
+    // A flush child (padding 0) with the parent's radius is exactly concentric: only flag growth past R_outer - padding.
+    const childExceedsParent = childRadiusPx >= parentRadiusPx && childRadiusPx > expectedRadiusPx + 0.5;
     const severeDivergence = deltaPx > 6;
     if (!childExceedsParent && !severeDivergence) continue;
 
@@ -2178,9 +2179,12 @@ function main() {
     findings,
   };
 
+  // Every craft evaluator counts, not typography alone (gray-on-color, concentric radius and control rhythm too).
+  const craftFindingCount =
+    typographyCraft.counts.total + grayOnColor.findings.length + concentricRadius.findings.length + controlRhythm.findings.length;
   const outStr = values.json
     ? JSON.stringify(report, null, 2) + "\n"
-    : `DSAF Craft & Slop (v${CRAFT_SLOP_VERSION}): ${report.passed ? "PASS" : "FAIL"} | craftFindings=${typographyCraft.counts.total} slopScore=${aiSlop.slopScore} (${aiSlop.grade})${brandDrift ? ` brand=${brandDrift.passed ? "PASS" : "FAIL"} (${brandDrift.brandScore})` : ""}\n`;
+    : `DSAF Craft & Slop (v${CRAFT_SLOP_VERSION}): ${report.passed ? "PASS" : "FAIL"} | craftFindings=${craftFindingCount} slopScore=${aiSlop.slopScore} (${aiSlop.grade})${brandDrift ? ` brand=${brandDrift.passed ? "PASS" : "FAIL"} (${brandDrift.brandScore})` : ""}\n`;
 
   if (values.out) {
     try {

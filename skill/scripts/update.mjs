@@ -649,11 +649,54 @@ export function stripYamlComments(raw) {
     .join("\n");
 }
 
-function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
+/**
+ * The newest annual release line (CalVer year) this run knows about: the year of this CLI's own version, or of npm
+ * `latest` when the registry answered. Offline it falls back to this CLI's year (fail open: never guesses ahead). A year
+ * more than one past the current calendar year is ignored, since no floating `v<year>` tag can exist for it yet.
+ */
+function newestAnnualLine(cli, nowYear = new Date().getUTCFullYear()) {
+  const yearOf = (v) => {
+    const p = parseSemver(String(v || ""));
+    return p && p.major >= 2000 && p.major <= nowYear + 1 ? p.major : null;
+  };
+  const years = [yearOf(UPDATE_VERSION), cli?.latestVersion ? yearOf(cli.latestVersion) : null].filter((y) => y !== null);
+  return years.length > 0 ? Math.max(...years) : null;
+}
+
+/** Floating annual Action tags (`@v2026`) behind `annualLine` move forward; any other floating major tag is left alone. */
+function isOlderAnnualTag(ref, annualLine) {
+  const m = /^v(\d{4})$/.exec(String(ref || ""));
+  return Boolean(m && annualLine && Number(m[1]) >= 2000 && Number(m[1]) < annualLine);
+}
+
+/** Marks workflows whose floating `@vYYYY` channel is behind the newest annual line as outdated (in place). */
+function applyAnnualLineToWorkflows(workflows, annualLine) {
+  for (const wf of workflows) {
+    const older = [...new Set((wf.floatingRefs || []).filter((r) => isOlderAnnualTag(r, annualLine)))];
+    wf.floatingOlder = older;
+    wf.annualLine = older.length > 0 ? annualLine : null;
+    if (older.length === 0) continue;
+    wf.status = "outdated";
+    const parts = [];
+    if (wf.pinnedOlder.length > 0) parts.push(`Pinned older action/CLI ref(s): ${wf.pinnedOlder.join(", ")}`);
+    parts.push(`Floating annual tag ${older.map((r) => `@${r}`).join(", ")} is behind the newer release line @v${annualLine}`);
+    wf.note = parts.join("; ");
+  }
+  return workflows;
+}
+
+function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION, annualLine = null) {
   const entries = splitYamlDocumentLines(raw);
   const out = [];
   for (const { code, comment, eol } of entries) {
-    let nextCode = code.replace(
+    let nextCode = code;
+    if (annualLine) {
+      nextCode = nextCode.replace(
+        /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@(v\d{4})(?=[\s"'\\#,;:)\]}\`&|]|$)/g,
+        (full, sub, ref) => (isOlderAnnualTag(ref, annualLine) ? `cyberskill-official/dsaf${sub || ""}@v${annualLine}` : full)
+      );
+    }
+    nextCode = nextCode.replace(
       /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'\\#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'\\#&|]|$)|$)/g,
       (full, sub, ref) => (isOlderSemver(ref, targetVersion) ? `cyberskill-official/dsaf${sub || ""}@v${targetVersion}` : full)
     );
@@ -764,9 +807,11 @@ function collectWorkflowTargets(absTarget) {
 
     const pinnedOlder = [];
     let hasFloatingV0 = false;
+    const floatingRefs = [];
     for (const ref of actionRefs) {
       if (/^v\d+$/.test(ref)) {
         hasFloatingV0 = true;
+        floatingRefs.push(ref);
         continue;
       }
       if (isOlderSemver(ref, UPDATE_VERSION)) {
@@ -784,6 +829,7 @@ function collectWorkflowTargets(absTarget) {
       fullPath: full,
       refs,
       hasFloatingV0,
+      floatingRefs,
       pinnedOlder,
       status: pinnedOlder.length > 0 ? "outdated" : "up_to_date",
       note: pinnedOlder.length > 0
@@ -1143,7 +1189,8 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
     }
   }
   for (const wf of before.workflows) {
-    if (wf.status !== "outdated") continue;
+    // A floating `@vYYYY` ref may become outdated once npm reports a newer annual line: validate it up front as well.
+    if (wf.status !== "outdated" && !(wf.floatingRefs || []).length) continue;
     assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
     if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
       throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
@@ -1201,6 +1248,7 @@ export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
     fetchImpl: opts.fetchImpl,
   });
 
+  applyAnnualLineToWorkflows(local.workflows, newestAnnualLine(cli));
   const outdatedCount = (cli.outdated ? 1 : 0) + countLocalOutdated(local);
 
   return {
@@ -1234,6 +1282,8 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
   });
+  const annualLine = newestAnnualLine(cli);
+  applyAnnualLineToWorkflows(localBefore.workflows, annualLine);
   const before = {
     schema: "dsaf-update/1",
     version: UPDATE_VERSION,
@@ -1295,18 +1345,24 @@ export async function runUpdate(targetDir = ".", opts = {}) {
 
     // 4. Refresh explicit semver workflow pins (keep the floating major-tag channel untouched!)
     for (const wf of before.workflows) {
-      if (wf.hasFloatingV0 && wf.pinnedOlder.length === 0) {
+      const floatingOlder = wf.floatingOlder || [];
+      if (wf.hasFloatingV0 && wf.pinnedOlder.length === 0 && floatingOlder.length === 0) {
         preserved.push(`${wf.file} (floating major tag)`);
       }
       if (wf.status !== "outdated") continue;
       const raw = readBoundedUtf8(wf.fullPath, wf.file, 2_000_000, { stripBom: false });
-      const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION);
+      const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION, floatingOlder.length > 0 ? wf.annualLine : null);
       if (nextRaw !== raw) {
         if (!dryRun) {
           assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
           writeValidatedOutputFile(wf.fullPath, nextRaw, { label: wf.file, rootDir: absTarget });
         }
-        updated.push(`${wf.file} (${wf.pinnedOlder.join(",")} -> v${UPDATE_VERSION})`);
+        const changes = [];
+        if (wf.pinnedOlder.length > 0) changes.push(`${wf.pinnedOlder.join(",")} -> v${UPDATE_VERSION}`);
+        if (floatingOlder.length > 0) {
+          changes.push(`floating ${floatingOlder.map((r) => `@${r}`).join(",")} -> @v${wf.annualLine} (newer annual release line)`);
+        }
+        updated.push(`${wf.file} (${changes.join("; ")})`);
       }
     }
 
@@ -1395,6 +1451,11 @@ function renderUpdateText(res) {
   }
   if (res.workflows.length > 0) {
     lines.push(`Workflows: ${res.workflows.map((w) => `${w.file} [${w.status}]`).join(", ")}`);
+    for (const w of res.workflows) {
+      if ((w.floatingOlder || []).length > 0) {
+        lines.push(`Workflow ${w.file}: floating ${w.floatingOlder.map((r) => `@${r}`).join(", ")} is behind the newer annual release line @v${w.annualLine}`);
+      }
+    }
   }
   if (res.mcpConfigs.length > 0) {
     lines.push(`MCP Configs: ${res.mcpConfigs.map((m) => `${m.displayPath} (${m.launch === "path" ? `node ${m.binPath} ` : ""}${m.packageSpec}:${m.status})`).join(", ")}`);

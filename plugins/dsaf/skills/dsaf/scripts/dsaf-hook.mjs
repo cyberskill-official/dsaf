@@ -16774,7 +16774,13 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
 
   while (pos < endLimit) {
     while (pos < endLimit && isA11yWsCode(src.charCodeAt(pos))) pos++;
-    if (pos >= endLimit || src[pos] === "/" || src[pos] === ">") break;
+    if (pos >= endLimit || src[pos] === ">") break;
+    // `/` ends the tag only as `/>`; elsewhere (a stray slash between attributes) it is skipped, as HTML does.
+    if (src[pos] === "/") {
+      if (pos + 1 >= endLimit || src[pos + 1] === ">") break;
+      pos++;
+      continue;
+    }
 
     if (src[pos] === "{") {
       const closeB = findBalancedDelimEndSimple(src, pos, "{", "}", allowJsx);
@@ -16902,7 +16908,8 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
         };
       } else {
         const uStart = pos;
-        while (pos < endLimit && !/[\s/>]/.test(src[pos])) pos++;
+        // An unquoted value ends at whitespace or `>` only: `/` is legal inside it (`src=/a.png`, `href=a/b`).
+        while (pos < endLimit && !/[\s>]/.test(src[pos])) pos++;
         const rawVal = src.slice(uStart, pos);
         entry = {
           rawName,
@@ -26568,27 +26575,40 @@ export function runHookStdin(rawStdin, options = {}) {
     stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores) || Boolean(stdinFileKind);
   const stdinScanTier = stdinHasTierTransform ? "all" : (options.tier || "floor");
 
+  // Applies an Edit the way the agent's Edit tool resolves it, so the scan sees the full proposed file. Tried in order:
+  // exact; old/new converted to CRLF (agents see CRLF files with LF endings); file and old/new normalised to LF (mixed
+  // line endings); and that plus curly-to-straight quote matching (the file has ‘’“”, old_string has '"). The LF
+  // results are scanned as LF text: line numbers do not change. null when old_string matches none of these.
   const applySingleEdit = (baseStr, oldS, newS, replaceAll = false) => {
     if (typeof newS !== "string") return null;
     if (baseStr === null) return null;
-    if (typeof oldS === "string" && oldS.length > 0) {
-      const apply = (o, n) => (replaceAll ? baseStr.split(o).join(n) : baseStr.replace(o, () => n));
-      if (baseStr.includes(oldS)) return apply(oldS, newS);
-      // Agents see CRLF files with LF line endings, so their old_string has LF: retry with CRLF on both sides.
-      if (baseStr.includes("\r\n") && oldS.includes("\n")) {
-        const toCrlf = (s) => s.replace(/\r?\n/g, "\r\n");
-        const oldC = toCrlf(oldS);
-        if (baseStr.includes(oldC)) return apply(oldC, toCrlf(newS));
-      }
-      return null;
+    if (typeof oldS !== "string" || oldS.length === 0) return null;
+    const applyTo = (base, o, n) => (replaceAll ? base.split(o).join(n) : base.replace(o, () => n));
+    if (baseStr.includes(oldS)) return applyTo(baseStr, oldS, newS);
+    if (baseStr.includes("\r\n") && oldS.includes("\n")) {
+      const toCrlf = (s) => s.replace(/\r?\n/g, "\r\n");
+      const oldC = toCrlf(oldS);
+      if (baseStr.includes(oldC)) return applyTo(baseStr, oldC, toCrlf(newS));
     }
-    return null;
+    const toLf = (s) => s.replace(/\r\n/g, "\n");
+    const baseLf = toLf(baseStr);
+    const oldLf = toLf(oldS);
+    const newLf = toLf(newS);
+    if (baseLf.includes(oldLf)) return applyTo(baseLf, oldLf, newLf);
+    // Quote straightening maps one UTF-16 unit to one, so match offsets in the straightened text are offsets in baseLf:
+    // the matched span is replaced and the rest of the file keeps its curly quotes.
+    const straighten = (s) => s.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"');
+    const baseQ = straighten(baseLf);
+    const oldQ = straighten(oldLf);
+    if (!baseQ.includes(oldQ)) return null;
+    let out = "";
+    let from = 0;
+    for (let at = baseQ.indexOf(oldQ); at !== -1; at = replaceAll ? baseQ.indexOf(oldQ, from) : -1) {
+      out += baseLf.slice(from, at) + newLf;
+      from = at + oldQ.length;
+    }
+    return out + baseLf.slice(from);
   };
-  // An edit whose non-empty old_string is not in the existing file cannot be applied: scanning only the new_string
-  // fragment would lose the surrounding rule, so the pre-edit gate fails closed. A new file (no disk text) or an edit
-  // without old_string keeps the fragment fallback.
-  const isUnappliedEdit = (baseStr, oldS) => baseStr !== null && typeof oldS === "string" && oldS.length > 0;
-  const unappliedEditErr = () => new Error("Could not apply edit for pre-edit scan: old_string was not found in the current file");
 
   // dsaf/no-outline-none-naked: companion classes from the stylesheets of the file's project root, as `dsaf hook check
   // <file>` and a scan of that root read them (buildFileProjectCompanionIndex, bounded for a per-edit hook).
@@ -26654,7 +26674,7 @@ export function runHookStdin(rawStdin, options = {}) {
       proposedContent = ti.content;
     } else if (typeof ti.new_string === "string") {
       const edited = applySingleEdit(diskText, ti.old_string, ti.new_string, Boolean(ti.replace_all));
-      if (edited === null && isUnappliedEdit(diskText, ti.old_string)) return emitHookAnalysisError(unappliedEditErr());
+      // No match: scan the new_string fragment. The agent's Edit tool fails on an absent old_string, so nothing unscanned is written.
       proposedContent = edited !== null ? edited : ti.new_string;
     } else if (Array.isArray(ti.edits) && ti.edits.length > 0) {
       let cur = diskText;
@@ -26666,7 +26686,6 @@ export function runHookStdin(rawStdin, options = {}) {
         }
         const nxt = applySingleEdit(cur, ed.old_string, ed.new_string ?? ed.new_content ?? ed.content, Boolean(ed.replace_all));
         if (nxt === null) {
-          if (isUnappliedEdit(cur, ed.old_string)) return emitHookAnalysisError(unappliedEditErr());
           ok = false;
           break;
         }

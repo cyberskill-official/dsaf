@@ -3044,6 +3044,26 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       }
     }
 
+    // Audit r13: a hook in .claude/settings.local.json or the user-scope ~/.claude/settings.json is an active hook too.
+    {
+      const hookJson = JSON.stringify({
+        hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf hook stdin" }] }] },
+      });
+      const localDir = join(scratch, "r13-hook-local");
+      mkdirSync(join(localDir, ".claude"), { recursive: true });
+      writeFileSync(join(localDir, ".claude/settings.local.json"), hookJson);
+      const localHook = runDoctor(localDir, { offline: true }).checks.find((c) => c.id === "edit_time_hook");
+      assert.equal(localHook?.status, "OK", "r13: settings.local.json hook must count");
+      assert.match(localHook.detail, /settings\.local\.json/);
+      const userProj = join(scratch, "r13-hook-user-proj");
+      const userHome = join(scratch, "r13-hook-user-home");
+      mkdirSync(userProj, { recursive: true });
+      mkdirSync(join(userHome, ".claude"), { recursive: true });
+      writeFileSync(join(userHome, ".claude/settings.json"), hookJson);
+      assert.equal(runDoctor(userProj, { offline: true, home: userHome }).checks.find((c) => c.id === "edit_time_hook")?.status, "OK", "r13: user-scope hook must count");
+      assert.equal(runDoctor(userProj, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "r13: no home, no user hook");
+    }
+
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
     return 0;
   } finally {

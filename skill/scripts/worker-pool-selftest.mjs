@@ -267,6 +267,24 @@ w.on("exit", (code) => process.exit(code));`,
   assert.equal(permFilteredRun.status, 0, `C9-19: Worker must accept filtered permission + arraybuffer flags: ${permFilteredRun.stderr}`);
 
   assert.ok(!ids(3).collect().some((id) => idsA.includes(id)), "a later batch gets fresh threads");
+
+  // The exit event of a torn-down supervisor arrives at the next event-loop turn. A batch started in the same tick as the
+  // teardown and collected after an await must not see its own threads marked as gone by that stale event.
+  const staleExitRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const { startWorkers } = await import(${JSON.stringify(WORKER_POOL_MODULE_URL)});
+const moduleUrl = "data:text/javascript," + encodeURIComponent("export function slow(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); return 'done'; }");
+startWorkers({ moduleUrl, exportName: "slow", jobs: 2, payload: 10 }).collect();
+const b = startWorkers({ moduleUrl, exportName: "slow", jobs: 2, payload: 1500 });
+await new Promise((r) => setTimeout(r, 100));
+try { console.log("STALE_EXIT_OK " + b.collect().join(",")); } catch (e) { console.log("STALE_EXIT_FAILED " + e.code); }`,
+    ],
+    { encoding: "utf8", timeout: 30_000 }
+  );
+  assert.match(staleExitRun.stdout, /STALE_EXIT_OK done,done/, `a stale supervisor exit must not fail a new batch: ${staleExitRun.stdout}${staleExitRun.stderr}`);
   console.log("WORKER_POOL_SELF_TEST_PASSED");
   return 0;
 }

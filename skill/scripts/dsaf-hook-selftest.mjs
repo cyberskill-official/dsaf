@@ -8224,8 +8224,7 @@ export function runSelfTest({
       assert.equal(preDenyEdit.hookSpecificOutput?.permissionDecision, "deny");
       assert.match(preDenyEdit.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked/);
 
-      // A CRLF file edited with an LF old_string (what agents see) is applied with CRLF, not scanned as a bare fragment;
-      // an old_string that is not in the file at all fails closed.
+      // A CRLF file edited with an LF old_string (what agents see) is applied with CRLF, not scanned as a bare fragment.
       const preCrlfFile = join(preProj, "crlf-focus.css");
       writeFileSync(preCrlfFile, ".btn:focus {\r\n  color: red;\r\n  border: 0;\r\n}\r\n");
       const crlfEdit = { old_string: "  color: red;\n  border: 0;", new_string: "  color: red;\n  outline: none;" };
@@ -8239,15 +8238,58 @@ export function runSelfTest({
         { tier: "floor" }
       );
       assert.notEqual(crlfClean.hookSpecificOutput?.permissionDecision, "deny", "a clean CRLF edit is not denied");
+      // An old_string that is not in the file at all is not denied for that alone: the new_string fragment is scanned
+      // (the agent's Edit tool fails on an absent old_string, so nothing unscanned is written).
       for (const ti of [
         { file_path: preCrlfFile, old_string: "not\nthere", new_string: "a" },
         { file_path: preCrlfFile, edits: [{ old_string: "not\nthere", new_string: "a" }] },
       ]) {
         const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
-        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "an unappliable pre-edit edit fails closed");
-        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /Could not apply edit for pre-edit scan/);
+        assert.notEqual(out.hookSpecificOutput?.permissionDecision, "deny", "an unappliable clean edit falls back to the fragment scan");
+        assert.doesNotMatch(String(out.hookSpecificOutput?.permissionDecisionReason ?? ""), /Could not apply edit/);
+      }
+      for (const ti of [
+        { file_path: preCrlfFile, old_string: "not\nthere", new_string: ".x:focus { outline: none; }" },
+        { file_path: preCrlfFile, edits: [{ old_string: "not\nthere", new_string: ".x:focus { outline: none; }" }] },
+      ]) {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
+        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "the fallback fragment scan still catches a violation");
+        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked/);
       }
       rmSync(preCrlfFile);
+
+      // Mixed line endings: an LF old_string spanning a CRLF and an LF line matches the LF-normalised file.
+      const preMixedFile = join(preProj, "mixed-focus.css");
+      writeFileSync(preMixedFile, "/* focus */\r\n.btn:focus {\r\n  color: red;\n  border: 0;\r\n}\n");
+      const mixedEdit = { old_string: "{\n  color: red;\n  border: 0;", new_string: "{\n  color: red;\n  outline: none;" };
+      for (const ti of [{ file_path: preMixedFile, ...mixedEdit }, { file_path: preMixedFile, edits: [mixedEdit] }]) {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
+        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "mixed-ending pre-edit Edit/MultiEdit is applied and denied");
+        // Line 4 of the full file (the bare fragment would put it on line 3).
+        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked \(line 4\)/);
+      }
+      const mixedClean = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: { file_path: preMixedFile, old_string: "{\n  color: red;\n  border: 0;", new_string: "{\n  color: blue;\n  border: 0;" } }),
+        { tier: "floor" }
+      );
+      assert.notEqual(mixedClean.hookSpecificOutput?.permissionDecision, "deny", "a clean mixed-ending edit is not denied");
+      rmSync(preMixedFile);
+
+      // Curly quotes in the file, straight quotes in old_string: matched after quote normalisation, full file scanned.
+      const preCurlyFile = join(preProj, "curly-focus.css");
+      writeFileSync(preCurlyFile, '.btn:focus {\n  content: \u201cGo\u201d;\n  border: 0;\n}\n.note::after { content: \u2018ok\u2019; }\n');
+      const curlyEdit = { old_string: '  content: "Go";\n  border: 0;', new_string: '  content: "Go";\n  outline: none;' };
+      for (const ti of [{ file_path: preCurlyFile, ...curlyEdit }, { file_path: preCurlyFile, edits: [curlyEdit] }]) {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
+        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "curly-quote pre-edit Edit/MultiEdit is applied and denied");
+        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked \(line 3\)/);
+      }
+      const curlyClean = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: { file_path: preCurlyFile, old_string: '  content: "Go";', new_string: '  content: "Next";' } }),
+        { tier: "floor" }
+      );
+      assert.notEqual(curlyClean.hookSpecificOutput?.permissionDecision, "deny", "a clean curly-quote edit is not denied");
+      rmSync(preCurlyFile);
 
       const preAllowReflex = runHookStdin(
         JSON.stringify({

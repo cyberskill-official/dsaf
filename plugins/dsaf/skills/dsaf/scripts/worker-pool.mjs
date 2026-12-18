@@ -273,10 +273,17 @@ export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
       if (!supervisor) {
         const { port1, port2 } = new MessageChannel();
         const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafSupervisor: { control: port2 } }, transferList: [port2], stdout: false, stderr: false, execArgv: workerExecArgv() });
-        const sup = { worker, control: port1 };
+        // `workers`: the task threads this supervisor started. Its exit (an error, or the terminate() of a pool that was
+        // torn down) marks only those as gone: an exit event that arrives after a new supervisor took over must not fail
+        // the new batch's threads.
+        const sup = { worker, control: port1, workers: [] };
         const wakeDead = () => {
-          if (supervisor === sup) supervisor = null;
-          for (const w of liveWorkers) Atomics.store(w.gone, 0, 1);
+          if (supervisor !== sup) {
+            for (const w of sup.workers) Atomics.store(w.gone, 0, 1);
+            return;
+          }
+          supervisor = null;
+          for (const w of sup.workers) Atomics.store(w.gone, 0, 1);
           for (const sig of activeSignals) {
             Atomics.add(sig, 0, 1);
             Atomics.notify(sig, 0);
@@ -291,7 +298,9 @@ export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
       const { port1, port2 } = new MessageChannel();
       const gone = new Int32Array(new SharedArrayBuffer(4));
       supervisor.control.postMessage({ tasks: port2, gone }, [port2]);
-      liveWorkers.push({ tasks: port1, gone });
+      const entry = { tasks: port1, gone };
+      supervisor.workers.push(entry);
+      liveWorkers.push(entry);
     }
     const mine = liveWorkers.slice(0, jobs);
     for (let index = 0; index < jobs; index++) {

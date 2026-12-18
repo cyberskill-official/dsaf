@@ -1109,7 +1109,8 @@ function scanMarkdownHeadingLines(lines) {
     if (inFence) continue;
     const cm = /^ {0,3}<!--/.exec(line);
     if (cm) {
-      if (!line.slice(cm[0].length).includes("-->")) inComment = true;
+      // The dashes of the opener can close it too: "<!-->" and "<!--->" are complete (empty) comments in CommonMark.
+      if (!line.slice(cm[0].length - 2).includes("-->")) inComment = true;
       continue;
     }
     const hm = /^ {0,3}(#{1,6})[ \t]+(\S.*)$/.exec(line);

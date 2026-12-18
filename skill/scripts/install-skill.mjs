@@ -140,7 +140,31 @@ function isSameOrWithin(outerPath, innerPath) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function validateInstallTarget(destPath, projectRoot = null) {
+/**
+ * True when `dir` is empty or already holds a DSAF skill install (its SKILL.md frontmatter says `name: dsaf`).
+ * Anything else is user content that an install would replace, so it needs --force.
+ */
+function isReplaceableInstallDir(dir) {
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return true;
+  }
+  if (entries.length === 0) return true;
+  const skillMd = join(dir, "SKILL.md");
+  try {
+    const st = statSync(skillMd);
+    if (!st.isFile() || st.size > 2_000_000) return false;
+    const head = readFileSync(skillMd, "utf8").replace(/^\uFEFF/, "").slice(0, 4096);
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
+    return Boolean(fm && /^name:\s*["']?dsaf["']?\s*$/m.test(fm[1]));
+  } catch {
+    return false;
+  }
+}
+
+function validateInstallTarget(destPath, projectRoot = null, { force = false } = {}) {
   const dest = resolve(destPath);
   if (dirname(dest) === dest) {
     throw new Error(`Refusing to overwrite filesystem root directory: ${dest}`);
@@ -218,6 +242,11 @@ function validateInstallTarget(destPath, projectRoot = null) {
   if (projectRoot) {
     assertPathWithinRoot(projectRoot, dest, dest, { allowEqual: false });
   }
+  if (!force && existsSync(dest) && !isReplaceableInstallDir(dest)) {
+    throw new Error(
+      `Refusing to replace non-empty directory that is not a DSAF skill install (no SKILL.md with 'name: dsaf'): ${dest}. Pick an empty or new directory, or pass --force to replace its contents.`
+    );
+  }
   for (const rel of TIER1_ITEMS) {
     if (!existsSync(join(srcRoot, rel))) {
       throw new Error(`Missing required skill payload entry: ${rel}`);
@@ -226,8 +255,8 @@ function validateInstallTarget(destPath, projectRoot = null) {
   return dest;
 }
 
-function installSkillTo(destPath, { dryRun = false, projectRoot = null } = {}) {
-  const dest = validateInstallTarget(destPath, projectRoot);
+function installSkillTo(destPath, { dryRun = false, projectRoot = null, force = false } = {}) {
+  const dest = validateInstallTarget(destPath, projectRoot, { force });
   const srcRoot = resolve(SKILL_SRC);
   if (!dryRun) {
     const parentDir = dirname(dest);
@@ -293,13 +322,14 @@ function installSkills(opts = {}) {
     }
   }
   for (const t of targets) {
-    validateInstallTarget(t.path, t.scope === "project" ? projectRoot : null);
+    validateInstallTarget(t.path, t.scope === "project" ? projectRoot : null, { force: Boolean(opts.force) });
   }
   const results = [];
   for (const t of targets) {
     const installed = installSkillTo(t.path, {
       dryRun: Boolean(opts.dryRun),
       projectRoot: t.scope === "project" ? projectRoot : null,
+      force: Boolean(opts.force),
     });
     results.push({ agent: t.agent, scope: t.scope, ...installed });
   }
@@ -307,7 +337,7 @@ function installSkills(opts = {}) {
 }
 
 function printUsage() {
-  console.log("Usage: dsaf install-skill [--agent claude|cursor|codex|antigravity|agents|all] [--scope user|project] [--cwd <dir>] [--dir <path>] [--dry-run] [--json] [--self-test] [--help]");
+  console.log("Usage: dsaf install-skill [--agent claude|cursor|codex|antigravity|agents|all] [--scope user|project] [--cwd <dir>] [--dir <path>] [--force] [--dry-run] [--json] [--self-test] [--help]");
 }
 
 function runSelfTest() {
@@ -444,6 +474,30 @@ function runSelfTest() {
       assert.equal(existsSync(join(r146Cwd, "--json")), false);
     }
 
+    // Audit r13: --dir onto an existing non-DSAF directory must refuse (exit 2) and leave every file in place; --force opts in.
+    {
+      const userProj = join(scratch, "user-project");
+      mkdirSync(join(userProj, "src"), { recursive: true });
+      writeFileSync(join(userProj, "src", "app.js"), "precious\n");
+      assert.throws(() => installSkills({ dir: userProj }), /not a DSAF skill install.*--force/);
+      assert.equal(readFileSync(join(userProj, "src", "app.js"), "utf8"), "precious\n");
+      const cliRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--dir", userProj], { encoding: "utf8" });
+      assert.equal(cliRes.status, 2, cliRes.stderr);
+      assert.ok(existsSync(join(userProj, "src", "app.js")), "CLI refusal must keep user files");
+      // A foreign SKILL.md (another skill) is not a DSAF install either.
+      const otherSkill = join(scratch, "other-skill");
+      mkdirSync(otherSkill, { recursive: true });
+      writeFileSync(join(otherSkill, "SKILL.md"), "---\nname: other\n---\n");
+      assert.throws(() => installSkills({ dir: otherSkill }), /not a DSAF skill install/);
+      // Re-installing over a DSAF install and an empty directory both stay allowed.
+      assert.equal(installSkills({ dir: customDir }).length, 1);
+      const emptyDir = join(scratch, "empty-target");
+      mkdirSync(emptyDir);
+      assert.equal(installSkills({ dir: emptyDir }).length, 1);
+      installSkills({ dir: userProj, force: true });
+      assert.ok(existsSync(join(userProj, "SKILL.md")) && !existsSync(join(userProj, "src")), "--force replaces the directory");
+    }
+
     // R-21 & R-35: project scope succeeds with empty HOME/USERPROFILE, and stderr/stdout escape control chars
     {
       const selfPath = fileURLToPath(import.meta.url);
@@ -477,6 +531,7 @@ function main() {
       dir: { type: "string" },
       cwd: { type: "string" },
       "dry-run": { type: "boolean", default: false },
+      force: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "self-test": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -497,6 +552,7 @@ function main() {
     dir: values.dir,
     cwd: values.cwd !== undefined ? values.cwd : process.cwd(),
     dryRun: values["dry-run"],
+    force: values.force,
   });
 
   if (values.json) {

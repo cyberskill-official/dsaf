@@ -47,7 +47,7 @@ Any key not listed below fails validation with exit code `2`.
 | `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Controls which Floor rules block the gate. `strict` blocks on all Floor rules plus `axe-core` best-practice rules. |
 | `ruleSet` | version string (`"2026.12"`, `"2026.12.1"`) | none | Pins gating rules to a release version; newer rules report at `Finish` and never fail the gate. |
 | `rules` | object (`<rule-id>`: `"off"` \| `"warn"` \| `"error"`) | `{}` | Overrides individual rules after the gate profile is applied (`off` suppresses, `warn` sets `Reflex`, `error` sets `Floor`). |
-| `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the configuration file's directory. |
+| `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the directory of the configuration file that declares them. A leading `/` is optional and anchors the glob at that directory, as in `.gitignore` (`/dist/**` equals `dist/**`). `*` does not cross `/`: `*.css` matches only files directly in that directory, and `**/*.css` matches at any depth. |
 | `failOnUnanalysed` | boolean | `false` | Fails with exit code `1` when zero files are analyzed or any file is skipped. Equivalent to `--fail-on-unanalysed`. |
 | `vendored` | array of glob patterns | `[]` | Vendored or generated paths, matched like `ignores`. Their files are still analysed; their findings are reported at `Finish`. See [Vendored and generated files](#vendored-and-generated-files). |
 | `gateVendored` | boolean | `false` | `true` makes vendored and generated files gate like authored code. Equivalent to `--gate-vendored`. |
@@ -67,6 +67,7 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 - For auto-discovered `dsaf.config.json` files, both the configuration file itself and any `extends` targets (relative paths, symlinks, or `node_modules` walks) must stay within the repository root. Pass `--config <file>` to extend shared policy files outside the repository.
 - When given an array, later parents override earlier parents, and the child configuration overrides all parents.
 - `rules` merges key by key; `ignores`, `vendored` and `locked` concatenate; all other keys replace parent values.
+- Inherited `ignores` globs and custom rules' `files` and `ignores` globs stay relative to the directory of the parent file that declares them. A parent at the repository root with `"ignores": ["packages/web/legacy/**"]` excludes `legacy/` when the child in `packages/web` runs. Because the same glob text from two directories names different paths, the effective `ignores` list can repeat a glob, and the config hash of such an `extends` chain differs from earlier releases.
 - Circular references, inheritance chains deeper than 8 levels, or missing parents exit with code `2`.
 
 ## Policy locks (`locked`)

@@ -45,6 +45,9 @@ export function audit(target = ".", options = {}) {
   if (opts.jobs !== undefined && opts.jobs !== null) resolveJobs(opts.jobs);
   if (opts.sarifMaxResults !== undefined && opts.sarifMaxResults !== null) parseSarifMaxResults(opts.sarifMaxResults);
 
+  if (opts.config !== undefined && opts.configPath !== undefined && opts.configPath !== null) {
+    throw new Error("Options 'config' and 'configPath' are alternatives: pass one of them, not both.");
+  }
   if (opts.config !== undefined && opts.config !== null) {
     if (typeof opts.config !== "object" || Array.isArray(opts.config)) {
       throw new Error("Audit option 'config' must be null or a loaded config object.");
