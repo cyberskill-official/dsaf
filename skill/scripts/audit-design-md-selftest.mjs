@@ -387,6 +387,19 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
     const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
     assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Typography"), "--fix-order must still reorder a regular DESIGN.md");
+    {
+      // Audit r13-8: a BOM + CRLF DESIGN.md without frontmatter keeps its BOM (and CRLF) on disk after --fix-order.
+      const bomRepo = join(scratch, "order-bom-repo");
+      mkdirSync(bomRepo);
+      writeFileSync(join(bomRepo, "DESIGN.md"), Buffer.from("\uFEFF# Notes\r\n## Typography\r\nt\r\n## Colors\r\nc\r\n", "utf8"));
+      const bomRes = spawnSync(process.execPath, [selfScript, bomRepo, "--fix-order"], { encoding: "utf8" });
+      assert.ok(bomRes.status === 0 || bomRes.status === 1, `--fix-order on a BOM file must not error: ${bomRes.stderr}`);
+      const bomBytes = readFileSync(join(bomRepo, "DESIGN.md"));
+      assert.deepEqual([...bomBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], "--fix-order must keep the leading UTF-8 BOM on disk");
+      const bomText = bomBytes.toString("utf8");
+      assert.ok(bomText.indexOf("## Colors") < bomText.indexOf("## Typography"), "--fix-order must reorder a BOM + CRLF DESIGN.md");
+      assert.ok(!/[^\r]\n/.test(bomText), "--fix-order must keep CRLF line endings");
+    }
     // A refused reorder (unterminated comment, sections out of order) says so on stderr, exits 2 and leaves the file untouched.
     const refuseRepo = join(scratch, "order-refuse-repo");
     mkdirSync(refuseRepo);

@@ -4269,6 +4269,10 @@ function scanJsxOpenTagLine(code, state, collectAttrs = false, scanAngles = null
   // an earlier line (the line's owner either way, so a Prettier reflow keeps it), 1+ for later tags on the line. An
   // attribute moved between two elements written on one line is then a change (audit r13-7).
   let tagOrdinal = state.inOpenTag ? 0 : -1;
+  // Stripped identity of each element by ordinal ("^" for the opener continued from an earlier line), so the keys can
+  // pair a line's elements across the two sides by identity rather than by position (audit r13-8).
+  const tagIdents = state.inOpenTag ? ["^"] : [];
+  if (attrs) attrs.tagIdents = tagIdents;
   const pushAttr = (normName, rawVal, rawName = normName) => {
     if (!collectAttrs) return;
     if (INTERACTION_ATTR_NAMES.has(normName)) {
@@ -4329,6 +4333,7 @@ function scanJsxOpenTagLine(code, state, collectAttrs = false, scanAngles = null
       state.quoteAttrName = null;
       state.tplStack = new CowStack();
       tagOrdinal++;
+      if (collectAttrs) tagIdents.push(markupTagIdentityAt(s, tagStart));
       i = afterIdx;
       continue;
     }
@@ -7033,7 +7038,7 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
         }
       }
       const interactionTw = twTokens.map(classifyTailwindToken).filter(Boolean);
-      if (interactionTw.length > 0) assignUtilityTagOrdinals(interactionTw, code);
+      if (interactionTw.length > 0) assignUtilityTagOrdinals(interactionTw, code, jsxTagState.inOpenTag);
       const interactionAttrs =
         !fileMeta.isStylesheet && !inStyleTagForEval && !inAstroFrontmatter && (jsxTagState.inOpenTag || isLineOpeningTag)
           ? extractInteractionAttrsOnTag(
@@ -7464,13 +7469,15 @@ const OWNER_STRIP_ATTR_RE =
   /(^|\s)(?:(?:v-bind:|bind:|:)?(?:disabled|aria-disabled|aria-hidden|aria-readonly|tabindex|inert|hidden|readonly|style|sx|css)|(?:v-on:|on:|@)[\w.:-]+|on[A-Za-z]+(?=\s*=))(?:\s*=\s*(?:"[^"]*"|'[^']*'|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}|[^\s>]+))?(?=[\s/>]|$)/gi;
 
 /**
- * Audit r13-7: tags each interaction utility with the ordinal of its element on the line (0 = the line's first tag or an
- * element opened on an earlier line, as for attributes), so a utility moved between two elements written on one line is a change. Repeated tokens
- * are located left to right.
+ * Audit r13-7 / r13-8: tags each interaction utility with the ordinal of its element on the line (0 = the line's first
+ * tag, or the opener continued from an earlier line when `inOpenTag`, as for attributes) and records each ordinal's
+ * stripped identity on `utilities.tagIdents`, so a utility moved between two elements written on one line is a change
+ * while a sibling inserted before them is not. Repeated tokens are located left to right.
  */
-function assignUtilityTagOrdinals(utilities, lineText) {
+function assignUtilityTagOrdinals(utilities, lineText, inOpenTag = false) {
   const text = String(lineText || "");
   const tagStarts = markupTagsOnLine(text).map((m) => m.index);
+  utilities.tagIdents = [...(inOpenTag ? ["^"] : []), ...tagStarts.map((st) => markupTagIdentityAt(text, st))];
   const from = new Map();
   for (const u of utilities) {
     const tok = String(u.token || "");
@@ -7479,7 +7486,110 @@ function assignUtilityTagOrdinals(utilities, lineText) {
     if (pos === -1) pos = text.indexOf(tok);
     if (pos === -1) continue;
     from.set(tok, pos + tok.length);
-    u.tag = Math.max(0, tagStarts.filter((st) => st < pos).length - 1);
+    let lo = 0;
+    let hi = tagStarts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tagStarts[mid] < pos) lo = mid + 1;
+      else hi = mid;
+    }
+    u.tag = Math.max(0, lo - (inOpenTag ? 0 : 1));
+  }
+}
+
+/**
+ * Audit r13-8: the stripped identity of the element whose opener starts at `start`: its opener (to the `>` outside
+ * quotes and braces) plus the text before the next tag, without interaction attributes and utilities.
+ */
+function markupTagIdentityAt(lineText, start) {
+  const s = String(lineText || "");
+  let depth = 0;
+  let quote = null;
+  // Bounded, so a line of thousands of nested tags stays linear: a longer opener is identified by its first 256 chars.
+  const end = Math.min(s.length, start + 256);
+  let i = start + 1;
+  for (; i < end; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if (ch === "{") depth++;
+    else if (ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === ">" && depth === 0 && s[i - 1] !== "=") break;
+  }
+  const textEnd = Math.min(s.length, i + 1 + 256);
+  const next = s.indexOf("<", i + 1);
+  return stripInteractionForIdentity(s.slice(start, next === -1 || next > textEnd ? textEnd : next));
+}
+
+/**
+ * Audit r13-8: gives every item a `slot` naming its element within the owner. The owner element itself ("self": a
+ * line's first tag, the opener continued from an earlier line, or a line with no tag) and the later elements of the
+ * owner's lines are paired across the two sides by stripped identity, in order among identical ones (the ordinal only
+ * breaks those ties), so a sibling inserted before them shifts nothing. Then the two selves pair (the owner match
+ * already says they are one element), then the rest by tag name when both sides hold as many of that name. Anything
+ * still unpaired gets a slot of its own, so its items are reported (fail-safe).
+ */
+function assignTagSlots(oldItems, newItems) {
+  const byOwner = new Map();
+  const nameOf = (ident) => (/^<([^\s/>]*)/.exec(ident) || [, ident])[1];
+  const collect = (items, side) => {
+    for (const it of items) {
+      let o = byOwner.get(it.owner);
+      if (!o) byOwner.set(it.owner, (o = { old: new Map(), new: new Map() }));
+      const m = o[side];
+      const idents = it.tagIdents || [];
+      // Every element of the line takes part, not only those carrying items: `disabled` moved between two identical
+      // siblings must not pair the one that had it with the one that has it.
+      const count = Math.max(idents.length, (it.tag ?? 0) + 1);
+      // Each line's elements are registered once (a line can carry thousands of items).
+      const lineKey = `${it.line}\u0000${count}`;
+      (o.lines ||= { old: new Set(), new: new Set() });
+      const firstVisit = !o.lines[side].has(lineKey);
+      o.lines[side].add(lineKey);
+      for (let j = firstVisit ? 0 : count; j < count; j++) {
+        const real = idents[j] && idents[j] !== "^" ? idents[j] : null;
+        const key = j === 0 ? "self" : `${it.line}\u0000${j}`;
+        let inst = m.get(key);
+        if (!inst) m.set(key, (inst = { self: j === 0, line: j === 0 ? -Infinity : it.line, k: j, ident: real || (j === 0 ? "^" : "?"), items: [] }));
+        else if (j === 0 && real && inst.ident === "^") inst.ident = real;
+      }
+      const k = it.tag ?? 0;
+      m.get(k === 0 ? "self" : `${it.line}\u0000${k}`).items.push(it);
+    }
+  };
+  collect(oldItems, "old");
+  collect(newItems, "new");
+  let n = 0;
+  const order = (m) => [...m.values()].sort((a, b) => a.line - b.line || a.k - b.k);
+  const pairBy = (olds, news, keyOf, requireEqual) => {
+    const og = new Map();
+    const ng = new Map();
+    const add = (g, t) => {
+      const key = keyOf(t);
+      if (key === null) return;
+      if (!g.has(key)) g.set(key, []);
+      g.get(key).push(t);
+    };
+    for (const x of olds) if (!x.slot) add(og, x);
+    for (const y of news) if (!y.slot) add(ng, y);
+    for (const [key, xs] of og) {
+      const ys = ng.get(key);
+      if (!ys || (requireEqual && xs.length !== ys.length)) continue;
+      for (let i = 0; i < Math.min(xs.length, ys.length); i++) xs[i].slot = ys[i].slot = `p${++n}`;
+    }
+  };
+  for (const o of byOwner.values()) {
+    const olds = order(o.old);
+    const news = order(o.new);
+    pairBy(olds, news, (t) => (t.ident === "?" || t.ident === "^" ? null : t.ident), false);
+    pairBy(olds, news, (t) => (t.self ? "self" : null), false);
+    pairBy(olds, news, (t) => (t.self || t.ident === "?" ? null : nameOf(t.ident)), true);
+    for (const t of [...olds, ...news]) {
+      if (!t.slot) t.slot = `u${++n}`;
+      for (const it of t.items) it.slot = t.slot;
+    }
   }
 }
 
@@ -7757,6 +7867,42 @@ function pairUnchangedMovedOwners(pools, nextId) {
     y.unpaired = false;
     matchOwnerChildren(x.children, y.children, nextId, null);
   }
+  // Audit r13-8: an element that could not be paired because identical copies exist (`<li>Item</li>` twice) is still a
+  // move when its opener changed on one side and no unpaired copy on the other side sits in the same interaction
+  // context. Without copies on the other side it was added or removed, which its own lines report.
+  const seen = new Set(contextMoves.map((mv) => `${mv.oldLine}\u0000${mv.newLine}`));
+  const reported = new Set(contextMoves.flatMap((mv) => [`o${mv.oldLine}`, `n${mv.newLine}`]));
+  const leftover = (pool) => pool.filter((c) => c.unpaired && c.kind === "markup");
+  const oldLeft = leftover(pools.old);
+  const newLeft = leftover(pools.new);
+  const ctxOf = (c) => (c.ctx ??= ancestorInteractionContext(c));
+  const check = (mine, theirList, mineIsNew) => {
+    const theirs = new Map();
+    for (const c of theirList) {
+      if (!theirs.has(c.text)) theirs.set(c.text, { copies: [], ctxs: null });
+      theirs.get(c.text).copies.push(c);
+    }
+    for (const e of mine) {
+      if (!e.changed || reported.has(`${mineIsNew ? "n" : "o"}${e.line}`)) continue;
+      const group = theirs.get(e.text);
+      if (!group) continue;
+      const ctx = ctxOf(e);
+      group.ctxs ??= new Set(group.copies.map(ctxOf));
+      if (group.ctxs.has(ctx)) continue;
+      const other = group.copies.find((c) => c.changed) || group.copies[0];
+      const otherCtx = ctxOf(other);
+      const mv = mineIsNew
+        ? { oldLine: other.line, newLine: e.line, from: otherCtx, to: ctx }
+        : { oldLine: e.line, newLine: other.line, from: ctx, to: otherCtx };
+      const key = `${mv.oldLine}\u0000${mv.newLine}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);
+      contextMoves.push(mv);
+    }
+  };
+  check(newLeft, oldLeft, true);
+  check(oldLeft, newLeft, false);
   return contextMoves;
 }
 
@@ -7948,9 +8094,12 @@ export function classifyVisualDiff(diffText, opts = {}) {
       }
 
       // Compute symmetric difference for Tailwind interaction utilities & HTML/JSX interaction attrs
-      const oldTw = filteredOldEvents.flatMap((e) => e.interactionTw.map((t) => ({ ...t, line: e.line, owner: e.ownerElement })));
-      const newTw = filteredNewEvents.flatMap((e) => e.interactionTw.map((t) => ({ ...t, line: e.line, owner: e.ownerElement })));
-      const twDiff = multisetSymmetricDiff(oldTw, newTw, (t) => `${t.owner}\u0000${t.tag ?? 0}\u0000${t.property}:${t.token}`);
+      // Keyed by element: the owner, then the element within the owner's lines (assignTagSlots, audit r13-8).
+      const withTagIdents = (e, list) => list.map((t) => ({ ...t, line: e.line, owner: e.ownerElement, tagIdents: list.tagIdents }));
+      const oldTw = filteredOldEvents.flatMap((e) => withTagIdents(e, e.interactionTw));
+      const newTw = filteredNewEvents.flatMap((e) => withTagIdents(e, e.interactionTw));
+      assignTagSlots(oldTw, newTw);
+      const twDiff = multisetSymmetricDiff(oldTw, newTw, (t) => `${t.owner}\u0000${t.slot}\u0000${t.property}:${t.token}`);
       for (const t of twDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,
@@ -7979,9 +8128,10 @@ export function classifyVisualDiff(diffText, opts = {}) {
       }
 
       // Keyed by element identity: `disabled` moved from one <button> to its sibling is a change.
-      const oldAttrs = filteredOldEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line, owner: e.ownerElement })));
-      const newAttrs = filteredNewEvents.flatMap((e) => e.interactionAttrs.map((a) => ({ ...a, line: e.line, owner: e.ownerElement })));
-      const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => `${a.owner}\u0000${a.tag ?? 0}\u0000${a.raw}`);
+      const oldAttrs = filteredOldEvents.flatMap((e) => withTagIdents(e, e.interactionAttrs));
+      const newAttrs = filteredNewEvents.flatMap((e) => withTagIdents(e, e.interactionAttrs));
+      assignTagSlots(oldAttrs, newAttrs);
+      const attrDiff = multisetSymmetricDiff(oldAttrs, newAttrs, (a) => `${a.owner}\u0000${a.slot}\u0000${a.raw}`);
       for (const a of attrDiff.netRemoved) {
         interactionProperties.push({
           file: fileMeta.path,

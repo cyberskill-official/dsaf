@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher, loadConfig, lockSourcesOf } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isAncestorBase, loadConfig, lockSourcesOf } from "./config.mjs";
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
 import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
@@ -1761,7 +1761,7 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
   const bases = config?.path && canonCfgDir && Array.isArray(globs.bases) && globs.bases.length === globs.length ? globs.bases : null;
   const byGlob = globs.map((g, i) => {
     const one = [g];
-    if (bases && typeof bases[i] === "string" && bases[i] !== "") one.bases = [bases[i]];
+    if (bases && bases[i] !== "" && isAncestorBase(bases[i])) one.bases = [bases[i]];
     return { g, match: ignoreMatcher(one.bases ? { ignores: one, path: join(canonCfgDir, "dsaf.config.json") } : { ignores: one }) };
   });
   for (const f of files) {

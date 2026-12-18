@@ -18,7 +18,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from "node:url";
 import { attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
 import { setCustomCatalogRules } from "./rule-registry.mjs";
-import { anchorConfigGlob, compileLinearGlob } from "./config.mjs";
+import { anchorConfigGlob, compileLinearGlob, isAncestorBase } from "./config.mjs";
 
 export const CUSTOM_RULES_DOCS_URL = "https://dsaf.cyberskill.world/custom-rules";
 
@@ -502,7 +502,8 @@ export function syncCustomRules(config) {
   // A rule inherited through `extends` from a config in another directory: `customRules.bases` (config.mjs loadConfig)
   // holds that directory relative to config.path's, and the rule's files / ignores are relative to it.
   const bases = baseDir && Array.isArray(raw.bases) && raw.bases.length === raw.length ? raw.bases.map((b) => (typeof b === "string" ? b : "")) : null;
-  const ruleBaseDir = (i) => (bases && bases[i] !== "" ? canonicalizePathWithAncestor(resolve(baseDir, bases[i])) : baseDir);
+  // Only an ancestor base (config.mjs isAncestorBase) moves a rule's globs; any other resolves from config.path's directory.
+  const ruleBaseDir = (i) => (bases && bases[i] !== "" && isAncestorBase(bases[i]) ? canonicalizePathWithAncestor(resolve(baseDir, bases[i])) : baseDir);
   const key = raw.length === 0 ? "" : JSON.stringify([baseDir, raw, bases]);
   if (key === ACTIVE_KEY) return ACTIVE;
   const defs = raw.length === 0 ? [] : validateCustomRules(raw, (msg) => { throw new Error(`${config.path || "config"}: ${msg}`); });
@@ -2406,6 +2407,21 @@ async function runSelfTest() {
       assert.equal(rootCfg.customRules.bases, undefined, "a single config file gets no bases");
       syncCustomRules(rootCfg);
       assert.deepEqual(inScopeIds(join(root, "packages", "web", "src", "a.css")), ["custom/no-margin-left", "custom/anchored"]);
+      // An npm preset's rules are not in an ancestor directory: their files globs apply from the project, as before.
+      const proj = join(root, "proj");
+      mkdirSync(join(proj, ".git"), { recursive: true });
+      mkdirSync(join(proj, "node_modules", "@org", "cfg"), { recursive: true });
+      writeFileSync(join(proj, "node_modules", "@org", "cfg", "dsaf.config.json"), JSON.stringify({ customRules: [{ ...base, files: ["src/**"] }] }));
+      writeFileSync(join(proj, "dsaf.config.json"), JSON.stringify({ extends: "@org/cfg" }));
+      const preset = loadConfig(proj);
+      assert.equal(preset.customRules.bases, undefined, "an npm preset's rules get no base");
+      syncCustomRules(preset);
+      assert.deepEqual(inScopeIds(join(proj, "src", "a.css")), ["custom/no-margin-left"], "an npm preset's files globs apply to the project");
+      assert.deepEqual(inScopeIds(join(proj, "lib", "a.css")), [], "control");
+      // A non-ancestor base passed in by hand is not honoured either.
+      const handRules = Object.assign([{ ...base, files: ["src/**"] }], { bases: [join("node_modules", "@org", "cfg")] });
+      syncCustomRules({ path: join(proj, "dsaf.config.json"), customRules: handRules });
+      assert.deepEqual(inScopeIds(join(proj, "src", "a.css")), ["custom/no-margin-left"]);
     } finally {
       syncCustomRules(null);
       rmSync(root, { recursive: true, force: true });

@@ -3848,7 +3848,11 @@ function main() {
     try {
       // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
       const dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
-      const originalText = readDesignMdBounded(dmFile);
+      // readDesignMdBounded drops a leading UTF-8 BOM; the rewrite keeps it (fixSectionOrderDetailed preserves it).
+      const decodedText = readDesignMdBounded(dmFile);
+      const head = readFileSync(dmFile).subarray(0, 3);
+      const hadBom = head.length === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf;
+      const originalText = hadBom ? "\uFEFF" + decodedText : decodedText;
       const reorder = fixSectionOrderDetailed(originalText);
       // An unterminated HTML comment or code fence: moving sections would hide or swallow the ones after it, so the
       // file is left as it is and the run fails as an input error (exit 2).

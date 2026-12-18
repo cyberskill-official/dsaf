@@ -13,6 +13,7 @@ import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -7292,6 +7293,38 @@ export function runSelfTest({
           assert.deepEqual(v.get("vendor/c.css"), { path: "vendor/c.css", marker: "config", pattern: "vendor/**" });
           assert.deepEqual(v.get("src/new.ts"), { path: "src/new.ts", marker: "do-not-edit", line: 2 });
           assert.equal(detectVendoredFiles(files, { config: { ...cfg, gateVendored: true }, readHead }).size, 0, "gateVendored turns detection off");
+          // Inherited vendored globs: a monorepo root parent keeps its directory as the base; an npm preset in node_modules
+          // and a sibling ../org-policy parent apply their globs to the extending config's directory.
+          {
+            const vr = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-vendored-bases-")));
+            try {
+              const wj = (rel, obj) => {
+                mkdirSync(dirname(join(vr, rel)), { recursive: true });
+                writeFileSync(join(vr, rel), JSON.stringify(obj));
+              };
+              mkdirSync(join(vr, "proj", ".git"), { recursive: true });
+              wj("proj/node_modules/@org/cfg/dsaf.config.json", { vendored: ["gen/**"] });
+              wj("proj/dsaf.config.json", { extends: "@org/cfg", vendored: ["packages/web/legacy/**"] });
+              wj("proj/packages/web/dsaf.config.json", { extends: "../.." });
+              wj("org-policy/dsaf.config.json", { vendored: ["gen/**"] });
+              wj("sib/dsaf.config.json", { extends: "../org-policy/dsaf.config.json" });
+              const filesIn = (dir, rels) => rels.map((rel) => ({ rel, full: join(dir, rel) }));
+              const noHead = () => "";
+              const web = join(vr, "proj", "packages", "web");
+              const leafV = detectVendoredFiles(filesIn(web, ["gen/a.css", "legacy/b.css", "src/c.css"]), { config: loadConfig(web), readHead: noHead });
+              assert.deepEqual([...leafV.keys()].sort(), ["gen/a.css", "legacy/b.css"], "root parent keeps its base; the preset applies from the leaf");
+              const projV = detectVendoredFiles(filesIn(join(vr, "proj"), ["gen/a.css", "src/c.css"]), { config: loadConfig(join(vr, "proj")), readHead: noHead });
+              assert.deepEqual([...projV.keys()], ["gen/a.css"], "an npm preset's vendored globs apply to the project");
+              const sibDir = join(vr, "sib");
+              const sibV = detectVendoredFiles(filesIn(sibDir, ["gen/a.css", "src/c.css"]), {
+                config: loadConfig(sibDir, { configPath: join(sibDir, "dsaf.config.json") }),
+                readHead: noHead,
+              });
+              assert.deepEqual([...sibV.keys()], ["gen/a.css"], "a sibling parent's vendored globs apply to the extending config's directory");
+            } finally {
+              rmSync(vr, { recursive: true, force: true });
+            }
+          }
           // --changed-lines: a marker added in the diff (or a new file) does not exempt the change that adds it.
           // The decision is read from the file at the merge base, not from which lines the diff touched.
           const baseHeads = { "src/gen/a.ts": "// @generated\nexport {};\n", "src/new.ts": "x;\n" };

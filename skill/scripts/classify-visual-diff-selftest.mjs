@@ -3443,7 +3443,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3508,6 +3508,15 @@ export function runSelfTest({
         ["r13-7 plain button moved out of a disabled fieldset", "src/A.html", "@@ -1,6 +1,6 @@\n <form>\n   <fieldset disabled>\n-    <button>Save</button>\n   </fieldset>\n+  <button>Save</button>\n </form>\n", "interaction-affecting"],
         ["r13-7 control: Prettier collapses a multi-line opener with expression attributes", "src/B.tsx", "@@ -1,9 +1,3 @@\n export const A = () => <form>\n-  <button\n-    disabled={busy}\n-    tabIndex={-1}\n-    onClick={go}\n-  >\n-    Save\n-  </button>\n+  <button disabled={busy} tabIndex={-1} onClick={go}>Save</button>\n </form>;\n", "appearance-only"],
         ["r13-7 control: Prettier expands a single-line opener with expression attributes", "src/B.tsx", "@@ -1,3 +1,9 @@\n export const A = () => <form>\n-  <button disabled={busy} aria-hidden={true} onClick={go}>Save</button>\n+  <button\n+    disabled={busy}\n+    aria-hidden={true}\n+    onClick={go}\n+  >\n+    Save\n+  </button>\n </form>;\n", "appearance-only"],
+        ["r13-8 control: <Icon /> inserted before a button with a handler on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <ul>\n-  <li><button onClick={go}>Save</button></li>\n+  <li><Icon /><button onClick={go}>Save</button></li>\n </ul>;\n", "appearance-only"],
+        ["r13-8 control: <Icon /> inserted before a cursor-pointer link on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <ul>\n-  <li><a className=\"cursor-pointer\">Go</a></li>\n+  <li><Icon /><a className=\"cursor-pointer\">Go</a></li>\n </ul>;\n", "appearance-only"],
+        ["r13-8 control: text and a tag inserted before a disabled button on one line", "src/A.html", "@@ -1,3 +1,3 @@\n <div>\n-  <p>Hi <b>x</b> <button disabled>Go</button></p>\n+  <p>Hi <b>x</b> <i>y</i> <button disabled>Go</button></p>\n </div>\n", "appearance-only"],
+        ["r13-8 control: class renamed on a later element of the line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <ul>\n-  <li><b className=\"a\" disabled>x</b></li>\n+  <li><b className=\"b\" disabled>x</b></li>\n </ul>;\n", "appearance-only"],
+        ["r13-8 disabled moved between identical siblings on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <ul>\n-  <li><b disabled>x</b><b>x</b></li>\n+  <li><b>x</b><b disabled>x</b></li>\n </ul>;\n", "interaction-affecting"],
+        ["r13-8 cursor-pointer moved between identical siblings on one line", "src/B.tsx", "@@ -1,3 +1,3 @@\n export const A = () => <ul>\n-  <li><b className=\"cursor-pointer\">x</b><b>x</b></li>\n+  <li><b>x</b><b className=\"cursor-pointer\">x</b></li>\n </ul>;\n", "interaction-affecting"],
+        ["r13-8 pointer-events-none moved from a continued opener to a child on the same line", "src/B.tsx", "@@ -1,4 +1,4 @@\n export const A = () => <div\n-  className=\"pointer-events-none\"><span className=\"x\">t</span>\n+  className=\"x\"><span className=\"pointer-events-none\">t</span>\n </div>;\n", "interaction-affecting"],
+        ["r13-8 one of two identical links moved into an existing inert container", "src/B.tsx", "@@ -1,7 +1,7 @@\n export const A = () => <main>\n   <div>\n-    <a href=\"/x\">Go</a>\n     <a href=\"/x\">Go</a>\n   </div>\n   <div inert>\n+    <a href=\"/x\">Go</a>\n   </div>\n </main>;\n", "interaction-affecting"],
+        ["r13-8 one of two identical buttons moved out of a disabled fieldset", "src/A.html", "@@ -1,7 +1,7 @@\n <form>\n   <fieldset disabled>\n-    <button>Save</button>\n     <button>Save</button>\n   </fieldset>\n+  <button>Save</button>\n </form>\n", "interaction-affecting"],
       ];
       for (const [label, file, body, expected] of OWNER_MATRIX) {
         const res = classifyVisualDiff(mk(file, body));

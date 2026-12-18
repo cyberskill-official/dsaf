@@ -67,7 +67,7 @@ Custom rules are design-system rules. Under `--profile design-system` and `--pro
 | `element` | object | one matcher | Matches elements and components. |
 | `token` | object | one matcher | Matches references to named tokens. |
 
-`files` and `ignores` use the same globs as the config's top-level `ignores` (`*`, `**`, `?`, a trailing `/` for a directory), resolved relative to the directory of the config file that declares the rule, also when another config inherits the rule through `extends`. A leading `/` anchors a glob at that directory, as in `.gitignore`. `*` does not cross `/`: `*.css` matches only files directly in that directory, and `**/*.css` matches at any depth. Every rule needs exactly one of `declaration`, `element` and `token`.
+`files` and `ignores` use the same globs as the config's top-level `ignores` (`*`, `**`, `?`, a trailing `/` for a directory), resolved relative to the directory of the config file that declares the rule, also when another config inherits the rule through `extends` from a parent directory; a rule inherited from anywhere else (an npm preset in `node_modules`, a sibling `../org-policy`) resolves from the extending config's directory. A leading `/` anchors a glob at that directory, as in `.gitignore`. `*` does not cross `/`: `*.css` matches only files directly in that directory, and `**/*.css` matches at any depth. Every rule needs exactly one of `declaration`, `element` and `token`.
 
 ### Patterns
 

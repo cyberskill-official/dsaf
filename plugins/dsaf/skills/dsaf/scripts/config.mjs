@@ -487,8 +487,13 @@ export function loadConfig(startDir, opts = {}) {
   // entry, that directory relative to this config's directory ("" for this one). JSON (the hash, every report) does not
   // see array properties, and structured clone (worker payloads) keeps them.
   const leafDir = dirname(resolve(file));
+  // Only a config in an ancestor directory (or this one) keeps its own base. A parent anywhere else (an npm preset in
+  // node_modules, a sibling ../org-policy) gets base "": its globs apply to this config's directory, as before.
   const withBases = (arr, dirs) => {
-    const bases = dirs.map((d) => relative(leafDir, d));
+    const bases = dirs.map((d) => {
+      const b = relative(leafDir, d);
+      return isAncestorBase(b) ? b : "";
+    });
     if (bases.every((b) => b === "")) return arr;
     const out = [...arr];
     out.bases = bases;
@@ -679,6 +684,12 @@ export function compileLinearGlob(pattern, opts = {}) {
   };
 }
 
+/**
+ * True when `base` (a `bases` entry: a declaring config's directory relative to the leaf config's) names the leaf's own
+ * directory or one of its ancestors ("", "..", "../.."). Any other base is not honoured: such globs match from the leaf.
+ */
+export const isAncestorBase = (base) => typeof base === "string" && (base === "" || /^\.\.(?:[\\/]\.\.)*[\\/]?$/.test(base));
+
 /** A config glob with its leading `/` removed: like gitignore, `/dist/**` is anchored at the config's directory. */
 export const anchorConfigGlob = (g) => String(g ?? "").replace(/^\/+/, "");
 
@@ -694,7 +705,7 @@ export function ignoreMatcher(config) {
   const leafDir = bases ? dirname(resolve(config.path)) : null;
   const matchers = config.ignores.map((g, i) => ({
     fn: compileLinearGlob(anchorConfigGlob(g), { dirPrefix: true }),
-    base: bases && typeof bases[i] === "string" && bases[i] !== "" ? resolve(leafDir, bases[i]) : null,
+    base: bases && bases[i] !== "" && isAncestorBase(bases[i]) ? resolve(leafDir, bases[i]) : null,
   }));
   return (relPath) => {
     const p = String(relPath).replace(/\\/g, "/");
@@ -965,7 +976,7 @@ function runSelfTest() {
     {
       const vc = loadConfig(join(root, "repo"));
       assert.deepEqual([...vc.vendored], ["vendor/**", "src/gen/**"]);
-      assert.deepEqual(vc.vendored.bases, ["org", ""], "org/dsaf.config.json's glob stays relative to org/");
+      assert.equal(vc.vendored.bases, undefined, "org/ is not an ancestor of repo/: its glob applies from repo/, as before");
       assert.equal(vc.gateVendored, false);
     }
     w("repo/dsaf.config.json", { vendored: "vendor/**" });
@@ -1467,6 +1478,46 @@ function runSelfTest() {
       assert.equal(ignoreMatcher({ ignores: ["/dist/**"] })("dist/a.css"), true, "a leading / anchors at the config directory");
       assert.equal(ignoreMatcher({ ignores: ["*.css"] })("x/a.css"), false, "*.css matches the top level only");
       assert.equal(ignoreMatcher({ ignores: ["**/*.css"] })("x/a.css"), true);
+    }
+    // Only an ancestor config keeps its directory as a glob base. An npm preset (node_modules) or a sibling ../org-policy
+    // parent applies its globs to the extending config's directory, with the same hash as a chain without bases.
+    {
+      assert.equal(isAncestorBase(""), true);
+      assert.equal(isAncestorBase(join("..", "..")), true);
+      assert.equal(isAncestorBase(join("node_modules", "@org", "cfg")), false);
+      assert.equal(isAncestorBase(join("..", "org-policy")), false);
+      const plainHash = (eff) => createHash("sha256").update(JSON.stringify(eff)).digest("hex").slice(0, 12);
+      const pr = join(root, "presetbase");
+      mkdirSync(join(pr, "proj", ".git"), { recursive: true });
+      mkdirSync(join(pr, "proj", "node_modules", "@org", "cfg"), { recursive: true });
+      writeFileSync(join(pr, "proj", "node_modules", "@org", "cfg", "dsaf.config.json"), JSON.stringify({ ignores: ["legacy/**"], vendored: ["gen/**"] }));
+      writeFileSync(join(pr, "proj", "dsaf.config.json"), JSON.stringify({ extends: "@org/cfg" }));
+      const pkg = loadConfig(join(pr, "proj"));
+      assert.equal(pkg.ignores.bases, undefined, "an npm preset's ignores get no base");
+      assert.equal(pkg.vendored.bases, undefined, "an npm preset's vendored globs get no base");
+      assert.equal(ignoreMatcher(pkg)("legacy/a.css"), true, "an npm preset's ignores apply to the project");
+      assert.equal(pkg.hash, plainHash({ rules: {}, ignores: ["legacy/**"], vendored: ["gen/**"], locked: [] }), "npm preset chain keeps the plain hash");
+      // Sibling parent: org-policy next to the project (explicit --config, so the repo boundary does not apply).
+      mkdirSync(join(pr, "org-policy"), { recursive: true });
+      writeFileSync(join(pr, "org-policy", "dsaf.config.json"), JSON.stringify({ ignores: ["legacy/**"] }));
+      mkdirSync(join(pr, "sib"), { recursive: true });
+      writeFileSync(join(pr, "sib", "dsaf.config.json"), JSON.stringify({ extends: "../org-policy/dsaf.config.json", ignores: ["tmp/**"] }));
+      const sib = loadConfig(join(pr, "sib"), { configPath: join(pr, "sib", "dsaf.config.json") });
+      assert.equal(sib.ignores.bases, undefined, "a sibling parent's ignores get no base");
+      assert.equal(ignoreMatcher(sib)("legacy/a.css"), true, "a sibling parent's ignores apply to the extending config's directory");
+      assert.equal(sib.hash, plainHash({ rules: {}, ignores: ["legacy/**", "tmp/**"], locked: [] }), "sibling chain keeps the plain hash");
+      // A root parent plus an npm preset: only the ancestor keeps its base.
+      mkdirSync(join(pr, "proj", "packages", "web"), { recursive: true });
+      writeFileSync(join(pr, "proj", "dsaf.config.json"), JSON.stringify({ extends: "@org/cfg", ignores: ["packages/web/old/**"] }));
+      writeFileSync(join(pr, "proj", "packages", "web", "dsaf.config.json"), JSON.stringify({ extends: "../.." }));
+      const mixed = loadConfig(join(pr, "proj", "packages", "web"));
+      assert.deepEqual([...mixed.ignores], ["legacy/**", "packages/web/old/**"]);
+      assert.deepEqual(mixed.ignores.bases, ["", join("..", "..")], "the monorepo root keeps its base; the preset applies from the leaf");
+      const mixedIg = ignoreMatcher(mixed);
+      assert.equal(mixedIg("old/a.css"), true);
+      assert.equal(mixedIg("legacy/a.css"), true);
+      assert.equal(mixedIg("src/a.css"), false, "control");
+      assert.equal(ignoreMatcher({ ignores: Object.assign(["legacy/**"], { bases: [join("..", "x")] }), path: join(pr, "sib", "dsaf.config.json") })("legacy/a.css"), true, "a non-ancestor base passed in by hand is not honoured");
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
