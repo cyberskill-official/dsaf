@@ -243,7 +243,8 @@ function createBoundedReadTextCache({ maxFileBytes = 2_000_000, maxTotalBytes = 
 
   const readText = (absPath, maxBytes = 5_000_000) => {
     const key = isAbsolute(absPath) ? absPath : resolve(absPath);
-    const limit = typeof maxBytes === "number" && Number.isFinite(maxBytes) ? maxBytes : Infinity;
+    // 0 means "no limit", as in --max-file-size 0 (audit-tokens passes 0 for an explicitly unlimited read).
+    const limit = typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : Infinity;
     const hit = textCache.get(key);
     if (hit !== undefined) {
       if (hit.bytes > limit) return null;
@@ -2055,7 +2056,7 @@ export function runAuditPipeline(optsArg = {}) {
 
     for (const r of extraReports) {
       if (r.kind === "ndjson") writeFindingsNdjson(r.abs, effectiveFindings, outGuardRoots);
-      else writeValidatedOutputFile(r.abs, renderReportFile(r.kind, r.abs, summary, effectiveFindings, target), { label: r.label, rootDirs: outGuardRoots });
+      else writeValidatedOutputFile(r.abs, renderReportFile(r.kind, r.abs, summary, effectiveFindings, target, { failOn: effFailOn }), { label: r.label, rootDirs: outGuardRoots });
     }
     if (outDir) {
       writeValidatedOutputFile(join(outDir, "audit-summary.json"), JSON.stringify(capSummaryFindings(summary, opts.maxFindingsInSummary), null, 2) + "\n", { label: "--out/audit-summary.json", rootDirs: outGuardRoots });

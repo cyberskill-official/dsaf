@@ -15,7 +15,7 @@ Each schema's `$id` resolves to `https://cyberskill-official.github.io/dsaf/sche
 
 Output schemas validate the top three structural levels (required properties, types, and closed enums) across real command outputs tested by `npm run test:schemas`, leaving user-keyed maps (token names, rule identifiers, phase labels) open.
 
-Because output schemas use `$schema`, `$id`, `title`, and `description` metadata plus only `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minimum`, `anyOf`, `deprecated`, `$ref`, and `$defs` (while `dsaf-runtime-actions-1.schema.json` also uses `pattern`, `oneOf`, `minItems`, and `maximum`), any standard JSON Schema Draft 2020-12 validator can verify them. Because Ajv v8 enables strict union-type checks by default while union fields use `"type": [...]`, pass `--strict=false` (or `--allow-union-types`) with `ajv-cli`:
+Because output schemas use `$schema`, `$id`, `title`, and `description` metadata plus only `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minimum`, `anyOf`, `deprecated`, `$ref`, and `$defs` (while `dsaf-runtime-actions-1.schema.json` also uses `pattern`, `oneOf`, `minItems`, and `maximum`, and `dsaf-recon-1.schema.json` also uses `oneOf`), any standard JSON Schema Draft 2020-12 validator can verify them. Because Ajv v8 enables strict union-type checks by default while union fields use `"type": [...]`, pass `--strict=false` (or `--allow-union-types`) with `ajv-cli`:
 
 ```sh
 npx @cyberskill/dsaf audit . --json > dsaf.json

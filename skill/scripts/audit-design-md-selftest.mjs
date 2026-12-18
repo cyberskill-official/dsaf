@@ -23,6 +23,7 @@ export function runSelfTest({
   dtcgColorObjectToCssString,
   exportDesignMd,
   fixSectionOrder,
+  fixSectionOrderDetailed,
   generateContrastVerifiedDesignMd,
   isDtcgLeaf,
   parseDesignMd,
@@ -382,10 +383,10 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     }
     const okRepo = join(scratch, "order-repo");
     mkdirSync(okRepo);
-    writeFileSync(join(okRepo, "DESIGN.md"), "# Notes\n## Zeta\nz\n## Colors\nc\n", "utf8");
+    writeFileSync(join(okRepo, "DESIGN.md"), "# Notes\n## Typography\nt\n## Colors\nc\n", "utf8");
     spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
     const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
-    assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Zeta"), "--fix-order must still reorder a regular DESIGN.md");
+    assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Typography"), "--fix-order must still reorder a regular DESIGN.md");
 
     const cliDiff = spawnSync(process.execPath, [selfScript, "diff", genFile, failPath, "--json", "--fail-on-regression"], {
       encoding: "utf8",
@@ -557,6 +558,13 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       fixSectionOrder(readDesignMdBounded(redosHeadMd));
       auditDesignMd(redosHeadMd);
       assert.ok(performance.now() - tHead0 < 2500, "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
+
+      // R13: the YAML sequence-indicator check before a quote must be linear; the nested-quantifier form took
+      // ~16 s at 26 repetitions of "-  " before "x - 'y'".
+      const redosYamlText = `---\ncolors:\n  ${"-  ".repeat(40)}x - 'y'\n---\n\n## Colors\n`;
+      const tYaml0 = performance.now();
+      parseDesignMd(redosYamlText);
+      assert.ok(performance.now() - tYaml0 < 500, "R13: repeated '-  ' YAML list prefix before a quote must parse in well under a second");
     }
 
     // Reference-linter parity: component textColor/backgroundColor contrast, missing primary, and --spec-only.
@@ -1760,6 +1768,72 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
         `S10-06: fixSectionOrder must reorder Colors before Known Gaps past inline backtick span:\n${s1006Fixed}`
       );
       assert.equal(checkSectionOrder(parseDesignMd(s1006Fixed)).length, 0);
+
+      // R13: headings inside an HTML comment or an indented code block are not section boundaries, a custom section
+      // travels with the canonical section before it, and an unterminated comment or fence refuses the reorder.
+      const r13Md = [
+        "# DS",
+        "",
+        "## Typography",
+        "Fonts here.",
+        "",
+        "## Brand Voice",
+        "Custom section that belongs after typography.",
+        "",
+        "<!--",
+        "## Colors",
+        "old palette, commented out",
+        "-->",
+        "",
+        "## Colors",
+        "Primary red.",
+        "",
+        "    ## Spacing (indented code example)",
+        "",
+        "## Changelog",
+        "v1",
+        "",
+      ].join("\n");
+      const r13Order = checkSectionOrder(parseDesignMd(r13Md));
+      assert.deepEqual(r13Order.map((o) => o.line), [14], "R13: only the real '## Colors' (line 14) is out of order, not the commented one");
+      const r13Fixed = fixSectionOrder(r13Md);
+      assert.equal(
+        r13Fixed,
+        [
+          "# DS",
+          "",
+          "## Colors",
+          "Primary red.",
+          "",
+          "    ## Spacing (indented code example)",
+          "",
+          "## Changelog",
+          "v1",
+          "",
+          "## Typography",
+          "Fonts here.",
+          "",
+          "## Brand Voice",
+          "Custom section that belongs after typography.",
+          "",
+          "<!--",
+          "## Colors",
+          "old palette, commented out",
+          "-->",
+          "",
+        ].join("\n"),
+        `R13: comment and indented code stay inside their sections; custom sections move with their canonical predecessor:\n${r13Fixed}`
+      );
+      assert.equal(checkSectionOrder(parseDesignMd(r13Fixed)).length, 0, "R13: reordered output has no section-order findings");
+      assert.equal(fixSectionOrder(r13Fixed), r13Fixed, "R13: reorder is idempotent");
+      assert.equal(parseDesignMd("   ## Colors\nx\n").headings.length, 1, "R13: up to 3 leading spaces is still a heading");
+      assert.equal(parseDesignMd("    ## Colors\nx\n").headings.length, 0, "R13: 4 leading spaces is indented code, not a heading");
+      const r13Open = "## Typography\nt\n<!-- open\n## Colors\nc\n";
+      const r13OpenRes = fixSectionOrderDetailed(r13Open);
+      assert.equal(r13OpenRes.refused, true, "R13: unterminated HTML comment refuses the reorder");
+      assert.equal(r13OpenRes.text, r13Open, "R13: refused reorder returns the text unchanged");
+      const r13Fence = "## Typography\nt\n```\n## Colors\nc\n";
+      assert.equal(fixSectionOrderDetailed(r13Fence).refused, true, "R13: unterminated code fence refuses the reorder");
 
       const s1006RealFenceMd = [
         "# S10-06 Real Fence Control",

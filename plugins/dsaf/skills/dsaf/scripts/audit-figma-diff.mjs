@@ -2863,6 +2863,16 @@ function parseFigmaRestVariablesPayload(raw, out) {
   }
   if (!(out.__modes instanceof Set)) out.__modes = new Set();
   if (!(out.__numericKeys instanceof Set)) out.__numericKeys = new Set();
+  if (!Array.isArray(out.__malformed)) out.__malformed = [];
+
+  // A COLOR value must carry finite numeric r/g/b channels and, when present, a finite numeric alpha. Anything else
+  // (and any other non-scalar value) is reported as a malformed variable, never compared as "[object Object]".
+  const restColorProblem = (cObj) => {
+    const bad = ["r", "g", "b"].filter((ch) => typeof cObj[ch] !== "number" || !Number.isFinite(cObj[ch]));
+    if (bad.length > 0) return `COLOR value has missing or non-numeric channel(s) ${bad.join(", ")}`;
+    if (hasOwn(cObj, "a") && (typeof cObj.a !== "number" || !Number.isFinite(cObj.a))) return "COLOR value has a non-numeric alpha (a)";
+    return null;
+  };
 
   const fmtRestColor = (cObj) => {
     const to255 = (c) => Math.round(Math.max(0, Math.min(1, c)) * 255);
@@ -2990,16 +3000,11 @@ function parseFigmaRestVariablesPayload(raw, out) {
     let out;
     if (curVal == null) {
       out = { value: null, isNumeric: false };
-    } else if (
-      typeof curVal === "object" &&
-      typeof curVal.r === "number" &&
-      typeof curVal.g === "number" &&
-      typeof curVal.b === "number" &&
-      Number.isFinite(curVal.r) &&
-      Number.isFinite(curVal.g) &&
-      Number.isFinite(curVal.b)
-    ) {
-      out = { value: fmtRestColor(curVal), isNumeric: false };
+    } else if (typeof curVal === "object") {
+      const looksColor =
+        !Array.isArray(curVal) && (curResolvedType === "COLOR" || ["r", "g", "b", "a"].some((ch) => hasOwn(curVal, ch)));
+      const problem = looksColor ? restColorProblem(curVal) : `${curResolvedType || "value"} is a non-scalar ${Array.isArray(curVal) ? "array" : "object"}`;
+      out = problem ? { value: null, isNumeric: false, malformed: problem } : { value: fmtRestColor(curVal), isNumeric: false };
     } else if (curResolvedType === "FLOAT" || typeof curVal === "number") {
       out = {
         value: normalizeTokenValue(String(curVal), isFontWeightKeyName(curNormKeyName), mode),
@@ -3029,6 +3034,7 @@ function parseFigmaRestVariablesPayload(raw, out) {
       const mId = modes[0]?.modeId ?? Object.keys(v.valuesByMode)[0];
       if (!mId || !hasOwn(v.valuesByMode, mId)) continue;
       const resolved = resolveRestValue(v.valuesByMode[mId], v.resolvedType, baseKey, mId, modes[0]?.name || null, null);
+      if (resolved.malformed) out.__malformed.push({ name: v.name, mode: null, reason: resolved.malformed });
       if (resolved.value != null) {
         out.set(baseKey, resolved.value);
         if (resolved.isNumeric && !NON_LENGTH_TOKEN_KEY_RE.test(baseKey)) {
@@ -3060,6 +3066,7 @@ function parseFigmaRestVariablesPayload(raw, out) {
         m.name || normMode,
         isDarkMode ? "dark" : normMode === "light" ? "light" : null
       );
+      if (resolved.malformed) out.__malformed.push({ name: v.name, mode: String(m.name || m.modeId), reason: resolved.malformed });
       if (resolved.value != null) {
         out.set(emitKey, resolved.value);
         if (resolved.isNumeric && !NON_LENGTH_TOKEN_KEY_RE.test(baseKey)) {
@@ -3094,7 +3101,8 @@ export function loadFigmaVariables(figmaPath, { allowSymlink = true } = {}) {
     resolveAliases(out, aliases, new Map(), composites);
   }
   const figmaComponents = hasComps ? raw.components.map(String) : [];
-  return { variables: out, components: figmaComponents };
+  const malformedVariables = Array.isArray(out.__malformed) ? out.__malformed : [];
+  return { variables: out, components: figmaComponents, malformedVariables };
 }
 
 const DARK_SELECTOR_RE =
@@ -7175,6 +7183,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     codeConnect,
     shippedSummary,
     ...(designMdDrift ? { designMdDrift } : {}),
+    ...(figma.malformedVariables?.length > 0 ? { malformedFigmaVariables: figma.malformedVariables.slice(0, 200) } : {}),
   };
 }
 
@@ -7604,6 +7613,13 @@ export function renderMarkdown(res) {
     lines.push("## Value Drift (`Designed` vs `Defined`)", "", "| Token | Figma (`Designed`) | Code (`Defined`) |", "|---|---|---|");
     for (const d of res.valueDrift.slice(0, 40)) {
       lines.push(`| ${mdCodeSpan(d.key, true)} | ${mdCodeSpan(d.figmaValue, true)} | ${mdCodeSpan(d.definedValue, true)} |`);
+    }
+    lines.push("");
+  }
+  if (Array.isArray(res.malformedFigmaVariables) && res.malformedFigmaVariables.length > 0) {
+    lines.push("## Malformed Figma Variables (Not Compared)", "");
+    for (const mv of res.malformedFigmaVariables.slice(0, 40)) {
+      lines.push(`- ${mdCodeSpan(mv.name)}${mv.mode ? ` (mode ${mdCodeSpan(mv.mode)})` : ""}: ${escCtl(String(mv.reason ?? "").replace(/\r?\n+/g, " "))}`);
     }
     lines.push("");
   }

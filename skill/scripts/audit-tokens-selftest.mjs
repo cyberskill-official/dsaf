@@ -3007,6 +3007,11 @@ export function runSelfTest({
       assert.equal(lineOf(["a", 'b"c']), 3);
       assert.equal(lineOf(["a", "d", "0", "e"]), 4);
       assert.equal(lineOf(["nope"]), null);
+      // A repeated key: JSON.parse keeps the last occurrence, so the line index must point there, not at the first.
+      const dupLineOf = jsonKeyLineIndex('{\n  "b": { "x": 1 },\n  "c": 2,\n  "b": { "y": 3 }\n}');
+      assert.equal(dupLineOf(["b"]), 4, "a duplicate key must resolve to its last occurrence");
+      assert.equal(dupLineOf(["b", "y"]), 4);
+      assert.equal(dupLineOf(["b", "x"]), null, "children of an overridden duplicate key must be dropped");
       {
         // Deep nesting: linear time and memory, and keys past the depth cap get no line (callers fall back to line 1).
         const depth = 20000;
@@ -6379,6 +6384,18 @@ export function runSelfTest({
       assert.ok(performance.now() - tExt0 < 5000, "R8-SEC-H1: exponential $extends DAG must abort in <5000ms");
       assert.ok(extIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R8-SEC-H1: must report extends_budget_exceeded");
       assert.throws(() => exportDtcgTokens(extBombDoc, "css"), /extends_budget_exceeded/, "R8-SEC-H1: exportDtcgTokens must reject $extends bombs");
+
+      // A large flat token file with no $extends is not fan-out: it must keep every token and export cleanly.
+      {
+        const bigFlat = { color: {} };
+        for (let i = 0; i < 20000; i++) bigFlat.color[`c${i}`] = { $type: "color", $value: "#aabbcc" };
+        const bigIssues = [];
+        const bigRes = resolveDtcgExtends(bigFlat, bigIssues);
+        assert.deepEqual(bigIssues, [], `a 20,000-token file without $extends must not trip the budget: ${JSON.stringify(bigIssues.slice(0, 2))}`);
+        assert.equal(Object.keys(bigRes.color).length, 20000);
+        const bigCss = exportDtcgTokens(bigFlat, "css");
+        assert.match(bigCss, /--color-c19999: #aabbcc;/, "exporting 20,000 literal tokens must not exhaust the alias budget");
+      }
 
       // R8-SEC-H2: Deeply nested CSS expressions must return null cleanly without throwing stack overflow
       assert.equal(evalCssNumericExpr("(".repeat(4000) + "1" + ")".repeat(4000)), null, "R8-SEC-H2: deep parens must return null");

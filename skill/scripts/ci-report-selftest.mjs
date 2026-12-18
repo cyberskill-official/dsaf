@@ -943,6 +943,30 @@ export function runSelfTest({
       );
       assert.match(r27GhSym, /^::error file=page\.html,/);
     }
+    {
+      // A root file whose name looks like a URI scheme (`ab:c.css`) in a target below the git root keeps the target's
+      // path from the git root in --github annotations, as it does in SARIF.
+      const colonRepo = mkdtempSync(join(tmpdir(), "dsaf-gh-colon-"));
+      try {
+        mkdirSync(join(colonRepo, ".git"));
+        mkdirSync(join(colonRepo, "app"));
+        const colonFindings = [
+          { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "ab:c.css", line: 1, message: "x" },
+          { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "plain.css", line: 1, message: "x" },
+          { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "https://example.com/a.css", line: 1, message: "x" },
+        ];
+        const colonGh = formatGithubAnnotations(colonFindings, { repoRoot: join(colonRepo, "app") }).split("\n");
+        assert.match(colonGh[0], /^::warning file=app\/ab%3Ac\.css,/);
+        assert.match(colonGh[1], /^::warning file=app\/plain\.css,/);
+        assert.match(colonGh[2], /^::warning file=https%3A\/\/example\.com\/a\.css,/);
+        const colonSarif = formatSarif(colonFindings, { repoRoot: join(colonRepo, "app") });
+        assert.equal(colonSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "app/ab%3Ac.css");
+        // At the git root itself there is no prefix to add.
+        assert.match(formatGithubAnnotations(colonFindings.slice(0, 1), { repoRoot: colonRepo }), /^::warning file=ab%3Ac\.css,/);
+      } finally {
+        rmSync(colonRepo, { recursive: true, force: true });
+      }
+    }
 
     // Round 28 regressions (A2-H1 open-markup /* and // with balanced children and >8KB prose; A2-L1 <style> /* comment */ consistency)
     const r28BalancedSlashStar = 'export const Card = () => (\n  <div>\n    Pattern: foo/*\n    <span className="transition-all outline-none">Danger</span>\n    Pattern: bar*/\n  </div>\n);';

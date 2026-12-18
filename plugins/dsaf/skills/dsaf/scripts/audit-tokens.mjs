@@ -163,6 +163,26 @@ const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
 const MAX_EXTENDS_NODES = 100_000;
 const MAX_EXTENDS_DEPTH = 64;
+// Per-input-entry allowance for the $extends budget. The budget guards against inheritance fan-out, so it must
+// grow with the size of the file itself: a plain copy of a large token tree is not fan-out.
+const EXTENDS_NODES_PER_INPUT_ENTRY = 16;
+
+// Counts object keys and array items in a JSON-like tree, iteratively, stopping once `cap` is reached.
+function countDtcgEntries(root, cap) {
+  let n = 0;
+  const stack = [root];
+  const seen = new Set();
+  while (stack.length && n < cap) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) {
+      n++;
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+  return n;
+}
 
 export function cloneSafeDtcgValue(val, budget = null, depth = 0) {
   if (budget && (budget.exceeded || ++budget.nodes > budget.limit)) {
@@ -397,7 +417,12 @@ export function resolveDtcgExtends(root, issuesOut = null) {
   const partialInherited = new WeakMap();
   const resolvedExtendsTypes = new WeakMap();
   const seenIssueKeys = new Set();
-  const budget = { nodes: 0, limit: MAX_EXTENDS_NODES, exceeded: false };
+  const inputEntries = countDtcgEntries(root, 10_000_000);
+  const budget = {
+    nodes: 0,
+    limit: Math.max(MAX_EXTENDS_NODES, inputEntries * EXTENDS_NODES_PER_INPUT_ENTRY),
+    exceeded: false,
+  };
   const recordExtendsIssue = (type, path, target) => {
     if (!Array.isArray(issuesOut)) return;
     const key = `${type}\0${path}\0${target}`;
@@ -1299,7 +1324,11 @@ export function jsonKeyLineIndex(text) {
     if (!e) {
       e = { line: keyLine, kids: null };
       node.set(key, e);
-    } else if (e.line == null && keyLine != null) e.line = keyLine;
+    } else if (keyLine != null) {
+      // A repeated object key: JSON.parse keeps the last occurrence, so the index must point there too.
+      e.line = keyLine;
+      e.kids = null;
+    }
     return e;
   };
   // The Map that will hold the keys of a container opening at the current position, or null past the depth cap.
@@ -13616,6 +13645,8 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
 
   const resolveValue = (rawVal, mode = null, stack = [], callerPath = "", exprDepth = 0) => {
     if (rawVal == null) return null;
+    // The step budget bounds alias fan-out for one exported token, so each top-level resolution starts afresh.
+    if (exprDepth === 0) exportSteps = 0;
     if (stack.length > MAX_EXPORT_DEPTH || exprDepth > MAX_EXPORT_DEPTH * 2) {
       throw new Error(`Token alias nesting depth exceeded (${MAX_EXPORT_DEPTH}) near '${callerPath}'`);
     }

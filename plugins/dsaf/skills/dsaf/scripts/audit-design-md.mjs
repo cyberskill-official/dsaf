@@ -87,7 +87,8 @@ function isYamlQuoteStart(str, idx, opts = {}) {
   }
   if (prev === "-") {
     if (inFlow || p + 1 >= idx) return false;
-    return /^(?:[ \t]*-[ \t]+)*[ \t]*$/.test(str.slice(0, p));
+    // Linear-time form of /^(?:[ \t]*-[ \t]+)*[ \t]*$/ (same language; the nested form backtracks exponentially).
+    return /^[ \t]*(?:-[ \t]+)*$/.test(str.slice(0, p));
   }
   if (inFlow && (prev === "," || prev === "[" || prev === "{")) return true;
   return false;
@@ -1071,16 +1072,21 @@ function stripTrailingHeadingHashes(s) {
   return end === 0 ? s.trim()[0] || "" : s.slice(0, end).trim();
 }
 
-function parseMarkdownSections(bodyText, bodyStartLine = 1) {
-  const lines = String(bodyText || "").split("\n");
-  const headings = [];
-  const numberedSections = [];
+// Classifies each Markdown line as an ATX heading or not. A heading has at most 3 leading spaces (4+ is indented
+// code), and lines inside a fenced code block or an HTML comment block (a line starting `<!--`, up to the line
+// holding `-->`) are never headings. Reports a comment or fence left open at the end, which swallows the rest.
+function scanMarkdownHeadingLines(lines) {
+  const headingAt = new Array(lines.length).fill(null);
   let inFence = false;
   let fenceMarker = "";
   let fenceLen = 0;
-
+  let inComment = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    if (inComment) {
+      if (line.includes("-->")) inComment = false;
+      continue;
+    }
     const trimmed = line.trim();
     const fenceM = /^(`{3,}|~{3,})/.exec(trimmed);
     if (fenceM) {
@@ -1101,10 +1107,28 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
       }
     }
     if (inFence) continue;
-    const hm = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    const cm = /^ {0,3}<!--/.exec(line);
+    if (cm) {
+      if (!line.slice(cm[0].length).includes("-->")) inComment = true;
+      continue;
+    }
+    const hm = /^ {0,3}(#{1,6})[ \t]+(\S.*)$/.exec(line);
+    if (hm) headingAt[i] = { level: hm[1].length, text: hm[2] };
+  }
+  return { headingAt, unterminatedComment: inComment, unterminatedFence: inFence };
+}
+
+function parseMarkdownSections(bodyText, bodyStartLine = 1) {
+  const lines = String(bodyText || "").split("\n");
+  const headings = [];
+  const numberedSections = [];
+  const { headingAt } = scanMarkdownHeadingLines(lines);
+
+  for (let i = 0; i < lines.length; i++) {
+    const hm = headingAt[i];
     if (hm) {
-      const level = hm[1].length;
-      const rawTitle = stripTrailingHeadingHashes(hm[2]);
+      const level = hm.level;
+      const rawTitle = stripTrailingHeadingHashes(hm.text);
       const lineNo = bodyStartLine + i;
       const entry = { level, title: rawTitle, line: lineNo, startIdx: i, endIdx: lines.length };
       if (headings.length > 0) headings[headings.length - 1].endIdx = i;
@@ -2695,60 +2719,56 @@ function checkSectionOrder(parsed) {
 /**
  * Deterministically reorder out-of-order top-level `##` sections in `DESIGN.md`
  * to match canonical specification order, preserving frontmatter, preamble, and custom sections.
+ * A custom (non-canonical) section travels with the canonical section before it. Returns `refused: true`
+ * and the text unchanged when an HTML comment or code fence is left open, since moving the section that
+ * opens it would hide or swallow the sections after it.
  */
-export function fixSectionOrder(markdownText) {
+export function fixSectionOrderDetailed(markdownText) {
   const rawText = String(markdownText || "");
   const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
   const src = rawText.replace(/\r\n/g, "\n");
   const { hasFrontmatter, yamlLines, bodyText } = splitFrontmatter(src);
   const lines = bodyText.split("\n");
-  const sections = [];
+  const { headingAt, unterminatedComment, unterminatedFence } = scanMarkdownHeadingLines(lines);
+  if (unterminatedComment || unterminatedFence) {
+    return {
+      text: rawText,
+      refused: true,
+      reason: unterminatedComment ? "unterminated HTML comment" : "unterminated code fence",
+    };
+  }
+  const groups = [];
   const preamble = [];
   let current = null;
-  let inFence = false;
-  let fenceCh = "";
-  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const tr = line.trim();
-    const fm = /^(`{3,}|~{3,})/.exec(tr);
-    if (fm) {
-      if (!inFence) {
-        if (!fm[1].startsWith("`") || !tr.slice(fm[1].length).includes("`")) {
-          inFence = true;
-          fenceCh = fm[1][0];
-          fenceLen = fm[1].length;
-        }
-      } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
-        inFence = false;
-        fenceCh = "";
-        fenceLen = 0;
+    const hm = headingAt[i];
+    if (hm && hm.level === 2) {
+      const rank = classifySectionRank(stripTrailingHeadingHashes(hm.text));
+      if (rank !== null || !current) {
+        // A custom section before any canonical one keeps its place at the front (rank -1).
+        current = { rank: rank === null ? -1 : rank, idx: groups.length, lines: [line] };
+        groups.push(current);
+        continue;
       }
     }
-    const hm = !inFence ? /^##\s+(.+)$/.exec(tr) : null;
-    if (hm) {
-      if (current) sections.push(current);
-      const headingTitle = stripTrailingHeadingHashes(hm[1]);
-      const rank = classifySectionRank(headingTitle);
-      current = { title: headingTitle, rank: rank === null ? 999 : rank, idx: sections.length, lines: [line] };
-    } else if (current) {
-      current.lines.push(line);
-    } else {
-      preamble.push(line);
-    }
+    if (current) current.lines.push(line);
+    else preamble.push(line);
   }
-  if (current) sections.push(current);
 
-  const sorted = [...sections].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  const sorted = [...groups].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
   const bodyOut = [...preamble, ...sorted.flatMap((s) => s.lines)].join("\n");
-  if (!hasFrontmatter) {
-    const out = bodyOut.endsWith("\n") ? bodyOut : bodyOut + "\n";
+  const finish = (txt) => {
+    const out = txt.endsWith("\n") ? txt : txt + "\n";
     return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
-  }
-  const rebuilt = ["---", ...yamlLines, "---", bodyOut].join("\n");
-  const out = rebuilt.endsWith("\n") ? rebuilt : rebuilt + "\n";
-  return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
+  };
+  if (!hasFrontmatter) return { text: finish(bodyOut), refused: false, reason: null };
+  return { text: finish(["---", ...yamlLines, "---", bodyOut].join("\n")), refused: false, reason: null };
+}
+
+export function fixSectionOrder(markdownText) {
+  return fixSectionOrderDetailed(markdownText).text;
 }
 
 export function resolveDesignMdTarget(targetPath, opts = {}) {
@@ -3648,6 +3668,7 @@ async function runSelfTest() {
     dtcgColorObjectToCssString,
     exportDesignMd,
     fixSectionOrder,
+    fixSectionOrderDetailed,
     generateContrastVerifiedDesignMd,
     isDtcgLeaf,
     parseDesignMd,

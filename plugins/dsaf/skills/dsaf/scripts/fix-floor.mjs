@@ -14,7 +14,7 @@
 import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
+import { auditDesignMd, fixSectionOrderDetailed } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -415,6 +415,14 @@ function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo, sliceRawSeg = null)
     }
   }
   return remInfo.relFocusPrefix;
+}
+
+// The heading title of a dsaf/design-md-section-order finding, taken from its message
+// ("DESIGN.md section '## <title>' appears out of canonical order.").
+function sectionOrderTitle(finding) {
+  const msg = String(finding?.message ?? "");
+  const m = /section '## (.*)' appears out of canonical order\.?$/.exec(msg);
+  return m ? m[1] : msg;
 }
 
 function applyReplacements(src, edits) {
@@ -4275,12 +4283,23 @@ export function planFloorFixes(target = ".", options = {}) {
           });
         }
       } else {
-        const reorderedDm = fixSectionOrder(dmState.origDm);
+        const reorderRes = fixSectionOrderDetailed(dmState.origDm);
+        const reorderedDm = reorderRes.text;
+        if (reorderRes.refused) {
+          for (const of of plannableOrder) {
+            manualSkipped.push({
+              file: dmState.dmRel,
+              ruleId: of.ruleId,
+              line: of.line || 1,
+              reason: `section reorder refused: ${reorderRes.reason} would hide or swallow later sections — reorder by hand`,
+            });
+          }
+        }
         const fixedDm =
           dmState.origDm.startsWith("\uFEFF") && !reorderedDm.startsWith("\uFEFF")
             ? `\uFEFF${reorderedDm}`
             : reorderedDm;
-        if (fixedDm !== dmState.origDm) {
+        if (!reorderRes.refused && fixedDm !== dmState.origDm) {
           if (filePlans.length < maxFiles) {
             filePlans.push({
               file: dmState.dmAbs,
@@ -4290,7 +4309,7 @@ export function planFloorFixes(target = ".", options = {}) {
               patches: plannableOrder.map((of) => ({
                 ruleId: "dsaf/design-md-section-order",
                 line: of.line || 1,
-                summary: `Reordered section '${of.message}' to canonical DESIGN.md order`,
+                summary: `Reordered section '## ${sectionOrderTitle(of)}' to canonical DESIGN.md order`,
               })),
               skipped: [],
               newContent: fixedDm,

@@ -3105,6 +3105,49 @@ export function runSelfTest({
       assert.equal(dmApply.filesModified, 1);
       const dmAfter = readFileSync(dmPath, "utf8");
       assert.ok(dmAfter.indexOf("## Colors") < dmAfter.indexOf("## Known Gaps"), "Colors must reorder ahead of Known Gaps");
+      assert.equal(
+        dmPlan.files[0].patches[0].summary,
+        "Reordered section '## Colors' to canonical DESIGN.md order",
+        "section-order patch summary names the heading, not the whole finding message"
+      );
+
+      // R13: a heading inside an HTML comment or indented code is not a section boundary, so the reorder keeps the
+      // comment and the code inside their sections and moves custom sections with their canonical predecessor.
+      const r13Dir = join(scratch, "r13-dm-comment");
+      mkdirSync(r13Dir, { recursive: true });
+      const r13Path = join(r13Dir, "DESIGN.md");
+      writeFileSync(
+        r13Path,
+        [
+          "# DS", "", "## Typography", "Fonts here.", "", "## Brand Voice", "Custom section that belongs after typography.", "",
+          "<!--", "## Colors", "old palette, commented out", "-->", "", "## Colors", "Primary red.", "",
+          "    ## Spacing (indented code example)", "", "## Changelog", "v1", "",
+        ].join("\n"),
+        "utf8"
+      );
+      const r13Plan = planFloorFixes(r13Dir, {});
+      assert.equal(r13Plan.patchesPlanned, 1, "R13: the commented '## Colors' must not produce a second section-order patch");
+      const r13Apply = applyFloorFixes(r13Dir, {});
+      assert.equal(r13Apply.filesModified, 1);
+      assert.equal(
+        readFileSync(r13Path, "utf8"),
+        [
+          "# DS", "", "## Colors", "Primary red.", "", "    ## Spacing (indented code example)", "", "## Changelog", "v1", "",
+          "## Typography", "Fonts here.", "", "## Brand Voice", "Custom section that belongs after typography.", "",
+          "<!--", "## Colors", "old palette, commented out", "-->", "",
+        ].join("\n"),
+        "R13: reorder keeps the HTML comment and indented code intact"
+      );
+      assert.equal(planFloorFixes(r13Dir, {}).filesPlanned, 0, "R13: reorder is idempotent");
+      const r13OpenText = "## Typography\nt\n\n## Colors\nc\n<!-- open\n";
+      writeFileSync(r13Path, r13OpenText, "utf8");
+      const r13OpenApply = applyFloorFixes(r13Dir, {});
+      assert.equal(r13OpenApply.filesModified, 0, "R13: unterminated HTML comment refuses the reorder");
+      assert.equal(readFileSync(r13Path, "utf8"), r13OpenText, "R13: refused reorder leaves DESIGN.md untouched");
+      assert.ok(
+        r13OpenApply.manualSkipped.some((m) => m.ruleId === "dsaf/design-md-section-order" && /unterminated HTML comment/.test(m.reason)),
+        "R13: refused reorder is reported in manualSkipped"
+      );
 
       // R9-ENG-M8 & R9-ENG-M7: DESIGN.md ordering respects central waivers, config warn/rules, and ..bad filename safety
       const dmWaivedDir = join(scratch, "r9-dm-waived");

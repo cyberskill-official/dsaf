@@ -16385,6 +16385,14 @@ function escapeGithubProp(str) {
 
 export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
   const gitRoot = repoRoot ? findGitRoot(repoRoot) : null;
+  const ghRootPrefix = gitRoot ? relative(gitRoot, resolve(repoRoot)).split(sep).join("/") : "";
+  const isTargetRelativeGhPath = (p) =>
+    p !== "unknown" &&
+    !/^(?:https?:\/\/|data:|cdp:\/\/)/i.test(p) &&
+    !p.startsWith("/") &&
+    !/^[A-Za-z]:[\\/]/.test(p) &&
+    p !== ".." &&
+    !p.startsWith("../");
   const gitRootReal = gitRoot ? canonPathLossless(gitRoot) : null;
   const repoRootCanon = repoRoot ? canonPathLossless(repoRoot) : null;
   const isCentralWaiverRaw = (p) => {
@@ -16422,6 +16430,9 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
         }
       } else {
         ghPath = toPosixPath(f.file, repoRoot);
+        // As in formatSarif: a target-relative path that the URI-scheme test sent here (a root file named `ab:c.css`)
+        // still has to be given from the git root, or the annotation does not attach to the file.
+        if (ghRootPrefix && isTargetRelativeGhPath(ghPath)) ghPath = ghPath === "." ? ghRootPrefix : `${ghRootPrefix}/${ghPath}`;
       }
       const file = escapeGithubProp(ghPath);
       const rawLine = Number(f.line);

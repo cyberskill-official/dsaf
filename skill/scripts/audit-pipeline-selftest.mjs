@@ -96,6 +96,31 @@ export function runSelfTest({
     assert.ok(trFinding && trFinding.personaIds.length >= 1, "Must map finding to impacted personas");
     assert.match(renderCheckSummary(floorSummary), /Floor blockers: 1/);
     {
+      // --max-file-size 0 means "no limit" in every phase: the shared readText must not read it as a 0-byte cap,
+      // or the tokens phase silently drops every code file (hardcoded colors 0, compliance N/A).
+      assert.ok(floorSummary.tokens.drift.hardcodedColorHits >= 1);
+      const unlimited = runAuditPipeline({ target: floorApp, maxFileBytes: 0 });
+      assert.equal(unlimited.tokens.drift.hardcodedColorHits, floorSummary.tokens.drift.hardcodedColorHits, "maxFileBytes 0 must not hide code files from the tokens phase");
+      assert.equal(unlimited.tokens.drift.tokenCompliancePct, floorSummary.tokens.drift.tokenCompliancePct);
+    }
+    {
+      // JUnit <failure> follows the --fail-on gate, so the report agrees with the exit code.
+      const junitCount = (failOn) => {
+        const junitPath = join(scratch, `floor-junit-${failOn}.xml`);
+        const s = runAuditPipeline({ target: floorApp, junitPath, failOn });
+        const xml = readFileSync(junitPath, "utf8");
+        return { passed: s.passed, failures: Number(/<testsuites [^>]*failures="(\d+)"/.exec(xml)[1]), reflex: s.ciGate.reflex, floor: s.ciGate.floor };
+      };
+      const fl = junitCount("floor");
+      assert.equal(fl.failures, fl.floor);
+      const rf = junitCount("reflex");
+      assert.ok(rf.reflex >= 1);
+      assert.equal(rf.failures, rf.floor + rf.reflex, "--fail-on reflex: Reflex findings are JUnit failures");
+      const none = junitCount("none");
+      assert.equal(none.passed, true);
+      assert.equal(none.failures, 0, "--fail-on none: nothing gates, so JUnit reports no failures");
+    }
+    {
       // The check summary shows each listed finding's message on its line, says how many findings it hides and how to
       // list them, and suggests `fix --dry-run` only when a reported finding has an automatic fix.
       const floorText = renderCheckSummary(floorSummary);

@@ -125,7 +125,8 @@ As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a pub
 | `DSAF_PROFILE` | Sets the default gate profile when `--profile` and `dsaf.config.json` do not specify one. |
 | `DSAF_OFFLINE=1` | Disables all npm registry version checks across every command, including `dsaf update` and `dsaf doctor`. |
 | `DSAF_NO_UPDATE_CHECK=1` | Suppresses interactive post-command update notices and `dsaf doctor` / GitHub Action registry lookups. |
-| `DSAF_MAX_FILE_BYTES` | Overrides the per-file byte size limit (default `1000000`). |
+| `DSAF_MAX_FILE_BYTES` | Overrides the per-file byte size limit (default `1000000`), including in the generated `check-design-discipline.mjs` guardrail checker, where `0` disables the limit. |
+| `DSAF_FAIL_ON_SKIPPED=1` | Makes the generated `check-design-discipline.mjs` checker exit `1` when it skips an in-scope file. Every skipped file is listed on `DSAF_DISCIPLINE_SKIPPED` output with its path and reason (too large, binary, minified, or unreadable) whether or not this is set. |
 | `DSAF_FILE_TIMEOUT_MS` | Overrides the per-file analysis timeout in milliseconds (default `10000`). |
 | `DSAF_NO_SANDBOX=1` | Starts Chromium without its operating system sandbox (equivalent to `--no-sandbox`). |
 | `DSAF_CACHE_KEY` | Explicit cache namespace key for sharing `--cache` entries across Continuous Integration runners. |

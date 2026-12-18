@@ -76,6 +76,44 @@ export function runSelfTest({
     assert.equal(diff.codeConnect.codeConnectFiles, 1);
     assert.deepEqual(diff.codeConnect.mappedComponents, ["Button"]);
     assert.match(renderMarkdown(diff), /Value Drift/);
+    assert.equal(diff.malformedFigmaVariables, undefined, "well-formed Figma input reports no malformed variables");
+
+    // R13: a REST COLOR value with missing/non-numeric r/g/b or a non-numeric alpha is a malformed variable,
+    // not value drift against "[object object]".
+    {
+      const badFigmaPath = join(scratch, "r13-bad-color-vars.json");
+      const badTokensPath = join(scratch, "r13-bad-color.tokens.json");
+      writeFileSync(
+        badFigmaPath,
+        JSON.stringify({
+          meta: {
+            variables: {
+              a: { name: "color/primary", resolvedType: "COLOR", valuesByMode: { m: { r: "x", g: null, b: 2 } } },
+              z: { name: "color/bg", resolvedType: "COLOR", valuesByMode: { m: { r: 1, g: 0, b: 0, a: "y" } } },
+              ok: { name: "color/ink", resolvedType: "COLOR", valuesByMode: { m: { r: 0, g: 0, b: 0, a: 1 } } },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        badTokensPath,
+        JSON.stringify({ color: { primary: { $type: "color", $value: "#ff0000" }, bg: { $type: "color", $value: "#ff0000" }, ink: { $type: "color", $value: "#000000" } } })
+      );
+      const badDiff = compareVertices({ figmaPath: badFigmaPath, tokensArg: badTokensPath });
+      assert.equal(badDiff.summary.valueDriftCount, 0, "R13: malformed COLOR values must not be reported as value drift");
+      assert.equal(badDiff.summary.matchedCount, 1, "R13: the well-formed color/ink still matches");
+      assert.deepEqual(
+        badDiff.malformedFigmaVariables,
+        [
+          { name: "color/primary", mode: null, reason: "COLOR value has missing or non-numeric channel(s) r, g" },
+          { name: "color/bg", mode: null, reason: "COLOR value has a non-numeric alpha (a)" },
+        ],
+        "R13: malformed COLOR variables are listed with the reason"
+      );
+      const badMd = renderMarkdown(badDiff);
+      assert.match(badMd, /## Malformed Figma Variables/);
+      assert.doesNotMatch(badMd, /\[object object\]/i, "R13: no [object object] in the report");
+    }
 
     // 2. Real-world edge cases: @collection prefixes, *_primitives, CSS var() aliases,
     //    prefers-color-scheme: dark preservation, auto --prefix, px<->rem, font stacks,

@@ -6005,6 +6005,65 @@ export const Logo = () => (
       writeFileSync(r1FileTarget, "not a dir\n");
       assert.equal(spawnSync(process.execPath, [r1SelfFile, r1FileTarget, "--out", r1DotOut], { encoding: "utf8" }).status, 2, "#19-11b: regular file target must exit 2");
       assert.equal(spawnSync(process.execPath, [r1SelfFile, r1DotTarget, "--plugin", "--llms-txt"], { encoding: "utf8" }).status, 2, "#19-11c: --plugin + --llms-txt must exit 2");
+      // Flags the selected output would ignore are refused with exit 2, not dropped.
+      for (const extra of [
+        ["--llms-txt", "--stack", "css"],
+        ["--llms-full", "--mode", "P"],
+        ["--llms-txt", "--design-md"],
+        ["--llms-txt", "--plugin-name", "x"],
+        ["--plugin", "--design-md", "--out", join(scratch, "ign-plugin-out")],
+        ["--out", join(scratch, "ign-pn-out"), "--plugin-name", "x"],
+      ]) {
+        const ignRun = spawnSync(process.execPath, [r1SelfFile, r1DotTarget, ...extra], { encoding: "utf8" });
+        assert.equal(ignRun.status, 2, `ignored flag combination must exit 2: ${extra.join(" ")}`);
+        assert.match(ignRun.stderr, /cannot be combined|requires --plugin/);
+      }
+
+      // The generated workflow and rules call the checker in the actual --out directory (relative to the target,
+      // POSIX separators); an --out outside the target keeps the default .dsaf-guardrails.
+      {
+        const wfTarget = join(scratch, "wf-out-target");
+        mkdirSync(wfTarget, { recursive: true });
+        for (const [outRel, expectRun, expectDoc] of [
+          [".dsaf-guardrails", "run: node .dsaf-guardrails/check-design-discipline.mjs .", "`node .dsaf-guardrails/check-design-discipline.mjs`"],
+          [join("tools", "guard"), "run: node tools/guard/check-design-discipline.mjs .", "`node tools/guard/check-design-discipline.mjs`"],
+          ["my guard", "run: |\n          node 'my guard/check-design-discipline.mjs' .", "`node 'my guard/check-design-discipline.mjs'`"],
+        ]) {
+          generateGuardrails({ targetDir: wfTarget, outDir: join(wfTarget, outRel) });
+          const wfYml = readFileSync(join(wfTarget, outRel, "dsaf-regression-gate.yml"), "utf8");
+          assert.ok(wfYml.includes(expectRun), `workflow uses the --out path (${outRel}): ${wfYml}`);
+          assert.ok(readFileSync(join(wfTarget, outRel, "AGENTS-dsaf-rules.md"), "utf8").includes(expectDoc), `rules use the --out path (${outRel})`);
+        }
+        const wfOutside = join(scratch, "wf-out-outside");
+        generateGuardrails({ targetDir: wfTarget, outDir: wfOutside });
+        assert.ok(readFileSync(join(wfOutside, "dsaf-regression-gate.yml"), "utf8").includes("run: node .dsaf-guardrails/check-design-discipline.mjs ."), "an --out outside the target keeps the default path");
+      }
+
+      // The generated checker lists every in-scope file it did not analyse, and DSAF_FAIL_ON_SKIPPED=1 makes that fail.
+      {
+        const skDir = join(scratch, "skip-report");
+        const skOut = join(scratch, "skip-report-out");
+        mkdirSync(skDir, { recursive: true });
+        writeFileSync(join(skDir, "big.css"), ".a{color:#ff0000}\n/*" + "x".repeat(1_100_000) + "*/\n");
+        writeFileSync(join(skDir, "min.css"), ".a{color:#ff0000}" + ".b{margin:0}".repeat(10_000) + "\n");
+        writeFileSync(join(skDir, "bin.css"), Buffer.concat([Buffer.from(".a{color:#ff0000}\n"), Buffer.alloc(3), Buffer.from("x".repeat(9000))]));
+        generateGuardrails({ targetDir: skDir, outDir: skOut, stack: "css" });
+        const skChecker = join(skOut, "check-design-discipline.mjs");
+        const skRun = runGate(skChecker, skDir);
+        assert.equal(skRun.status, 0, "skips alone do not fail the gate by default");
+        assert.match(skRun.stdout, /DSAF_DISCIPLINE_SKIPPED: 3 file\(s\) not analysed/);
+        assert.match(skRun.stdout, /~ big\.css: too-large \(\d+ bytes > 1000000, DSAF_MAX_FILE_BYTES\)/, "default size cap matches the documented 1000000");
+        assert.match(skRun.stdout, /~ min\.css: minified/);
+        assert.match(skRun.stdout, /~ bin\.css: binary-content/);
+        const skFail = runGate(skChecker, skDir, { DSAF_FAIL_ON_SKIPPED: "1" });
+        assert.equal(skFail.status, 1, "DSAF_FAIL_ON_SKIPPED=1 fails the gate on skipped files");
+        assert.match(skFail.stderr, /DSAF_DISCIPLINE_GATE_FAILED/);
+        writeFileSync(join(skDir, "ok.css"), ".a{color:var(--c)}\n");
+        for (const f of ["big.css", "min.css", "bin.css"]) rmSync(join(skDir, f));
+        const skClean = runGate(skChecker, skDir, { DSAF_FAIL_ON_SKIPPED: "1" });
+        assert.equal(skClean.status, 0, "nothing skipped: DSAF_FAIL_ON_SKIPPED=1 passes");
+        assert.doesNotMatch(skClean.stdout, /DSAF_DISCIPLINE_SKIPPED/);
+      }
 
       const r1CssStackDir = join(scratch, "r1-css-stack");
       const r1CssStackOut = join(scratch, "r1-css-stack-out");
@@ -7107,13 +7166,13 @@ export const Logo = () => (
       const r9Checker = join(r9Out, "check-design-discipline.mjs");
       const r9CheckerSrc = readFileSync(r9Checker, "utf8");
 
-      const runR9File = (name, fname, body) => {
+      const runR9File = (name, fname, body, env = {}) => {
         const sub = join(scratch, "r9-" + name);
         mkdirSync(sub, { recursive: true });
         const fp = join(sub, fname);
         writeFileSync(fp, body);
         const t0 = performance.now();
-        const res = spawnSync(process.execPath, [r9Checker, fp], { encoding: "utf8" });
+        const res = spawnSync(process.execPath, [r9Checker, fp], { encoding: "utf8", env: { ...process.env, ...env } });
         return { ...res, dt: performance.now() - t0 };
       };
 
@@ -7277,7 +7336,8 @@ export const Logo = () => (
         assert.equal(cnt07, 64000);
         assert.ok(dt07 <= 5000, `C9-07: in-process 32k hex+rgb pairs took ${dt07.toFixed(1)}ms (> 5000ms)`);
 
-        const r907 = runR9File("c907-32k", "HexRgb32k.css", hexRgb32k);
+        // 1.66 MB: above the default 1 MB cap, so the perf check raises it to have the file analysed.
+        const r907 = runR9File("c907-32k", "HexRgb32k.css", hexRgb32k, { DSAF_MAX_FILE_BYTES: "2000000" });
         assert.equal(r907.status, 1);
         assert.match(r907.stdout, /styleColors=64000\b/);
         assert.ok(r907.dt <= 15000, `C9-07 child took ${r907.dt.toFixed(1)}ms (> 15000ms)`);

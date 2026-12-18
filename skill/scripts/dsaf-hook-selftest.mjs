@@ -8224,6 +8224,31 @@ export function runSelfTest({
       assert.equal(preDenyEdit.hookSpecificOutput?.permissionDecision, "deny");
       assert.match(preDenyEdit.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked/);
 
+      // A CRLF file edited with an LF old_string (what agents see) is applied with CRLF, not scanned as a bare fragment;
+      // an old_string that is not in the file at all fails closed.
+      const preCrlfFile = join(preProj, "crlf-focus.css");
+      writeFileSync(preCrlfFile, ".btn:focus {\r\n  color: red;\r\n  border: 0;\r\n}\r\n");
+      const crlfEdit = { old_string: "  color: red;\n  border: 0;", new_string: "  color: red;\n  outline: none;" };
+      for (const ti of [{ file_path: preCrlfFile, ...crlfEdit }, { file_path: preCrlfFile, edits: [crlfEdit] }]) {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
+        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "CRLF pre-edit Edit/MultiEdit is denied");
+        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /dsaf\/no-outline-none-naked \(line 3\)/);
+      }
+      const crlfClean = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: { file_path: preCrlfFile, old_string: "  color: red;\n  border: 0;", new_string: "  color: blue;\n  border: 0;" } }),
+        { tier: "floor" }
+      );
+      assert.notEqual(crlfClean.hookSpecificOutput?.permissionDecision, "deny", "a clean CRLF edit is not denied");
+      for (const ti of [
+        { file_path: preCrlfFile, old_string: "not\nthere", new_string: "a" },
+        { file_path: preCrlfFile, edits: [{ old_string: "not\nthere", new_string: "a" }] },
+      ]) {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: preProj, tool_input: ti }), { tier: "floor" });
+        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", "an unappliable pre-edit edit fails closed");
+        assert.match(out.hookSpecificOutput?.permissionDecisionReason, /Could not apply edit for pre-edit scan/);
+      }
+      rmSync(preCrlfFile);
+
       const preAllowReflex = runHookStdin(
         JSON.stringify({
           hook_event_name: "PreToolUse",

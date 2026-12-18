@@ -26572,11 +26572,23 @@ export function runHookStdin(rawStdin, options = {}) {
     if (typeof newS !== "string") return null;
     if (baseStr === null) return null;
     if (typeof oldS === "string" && oldS.length > 0) {
-      if (!baseStr.includes(oldS)) return null;
-      return replaceAll ? baseStr.split(oldS).join(newS) : baseStr.replace(oldS, () => newS);
+      const apply = (o, n) => (replaceAll ? baseStr.split(o).join(n) : baseStr.replace(o, () => n));
+      if (baseStr.includes(oldS)) return apply(oldS, newS);
+      // Agents see CRLF files with LF line endings, so their old_string has LF: retry with CRLF on both sides.
+      if (baseStr.includes("\r\n") && oldS.includes("\n")) {
+        const toCrlf = (s) => s.replace(/\r?\n/g, "\r\n");
+        const oldC = toCrlf(oldS);
+        if (baseStr.includes(oldC)) return apply(oldC, toCrlf(newS));
+      }
+      return null;
     }
     return null;
   };
+  // An edit whose non-empty old_string is not in the existing file cannot be applied: scanning only the new_string
+  // fragment would lose the surrounding rule, so the pre-edit gate fails closed. A new file (no disk text) or an edit
+  // without old_string keeps the fragment fallback.
+  const isUnappliedEdit = (baseStr, oldS) => baseStr !== null && typeof oldS === "string" && oldS.length > 0;
+  const unappliedEditErr = () => new Error("Could not apply edit for pre-edit scan: old_string was not found in the current file");
 
   // dsaf/no-outline-none-naked: companion classes from the stylesheets of the file's project root, as `dsaf hook check
   // <file>` and a scan of that root read them (buildFileProjectCompanionIndex, bounded for a per-edit hook).
@@ -26642,6 +26654,7 @@ export function runHookStdin(rawStdin, options = {}) {
       proposedContent = ti.content;
     } else if (typeof ti.new_string === "string") {
       const edited = applySingleEdit(diskText, ti.old_string, ti.new_string, Boolean(ti.replace_all));
+      if (edited === null && isUnappliedEdit(diskText, ti.old_string)) return emitHookAnalysisError(unappliedEditErr());
       proposedContent = edited !== null ? edited : ti.new_string;
     } else if (Array.isArray(ti.edits) && ti.edits.length > 0) {
       let cur = diskText;
@@ -26653,6 +26666,7 @@ export function runHookStdin(rawStdin, options = {}) {
         }
         const nxt = applySingleEdit(cur, ed.old_string, ed.new_string ?? ed.new_content ?? ed.content, Boolean(ed.replace_all));
         if (nxt === null) {
+          if (isUnappliedEdit(cur, ed.old_string)) return emitHookAnalysisError(unappliedEditErr());
           ok = false;
           break;
         }

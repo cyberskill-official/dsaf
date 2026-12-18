@@ -7,7 +7,7 @@ Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.13`, ar
 | Flag | Generated artifact |
 |---|---|
 | `--sarif <file>` | Static Analysis Results Interchange Format (SARIF 2.1.0) with `partialFingerprints`, rule `helpUri` links, and taxonomy tags. |
-| `--junit <file>` | JUnit XML report with one test case per active finding. |
+| `--junit <file>` | JUnit XML report with one test case per active finding. A test case is a `<failure>` when its tier gates under `--fail-on` (default `floor`), so the failure count agrees with the exit code. |
 | `--gitlab-codequality <file>` | GitLab Code Quality JSON report. |
 | `--metrics <file>` | `dsaf-metrics/1` JSON summary (verdict, file coverage, finding counts without source paths). |
 | `--wcag-summary <file.json\|file.md>` | Breakdown by Web Content Accessibility Guidelines (WCAG) success criterion, noting untested criteria explicitly. |
