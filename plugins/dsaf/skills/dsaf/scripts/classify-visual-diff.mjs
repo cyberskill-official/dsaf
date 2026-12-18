@@ -8356,6 +8356,9 @@ function interactivityTextFlips(olds, news, reported) {
         (e.aoffs ||= new Map()).set(ak, (e.aoffs.get(ak) || 0) + 1);
         const qk = `${x.name}\u0002${x.aqid}`;
         (e.qoffs ||= new Map()).set(qk, (e.qoffs.get(qk) || 0) + 1);
+        const ap = (e.aParents ||= new Map());
+        if (!ap.has(x.apid)) ap.set(x.apid, new Set());
+        ap.get(x.apid).add(String(x.fpid));
       }
     }
     return m;
@@ -8408,6 +8411,7 @@ function interactivityTextFlips(olds, news, reported) {
         if (!m.has(k)) m.set(k, { count: 0, texts: new Set() });
         const e = m.get(k);
         e.count++;
+        e.el = x;
         e.texts.add(textOf(x));
       }
       return m;
@@ -8442,6 +8446,13 @@ function interactivityTextFlips(olds, news, reported) {
       if (b.texts.has(t)) return false;
       if (KEYS[i].strict) {
         if (a.count !== b.count || (KEYS[i].one && a.count !== 1)) return false;
+        // Audit r13-21: unpaired siblings share an anchor, so every same-text non-interactive element under it must sit
+        // in x's own parent on its side and in the counterpart's parent on the other: a span that moved between two
+        // renamed wrappers (or own-line list items) did not stay in place.
+        if (KEYS[i].one) {
+          const only = (idx, z) => { const s = idx.get(t).aParents?.get(z.apid); return !s || (s.size === 1 && s.has(String(z.fpid))); };
+          if (!only(mineIdx, x) || !only(theirIdx, b.el)) return false;
+        }
         return stayedFor(t, dir, mineIdx, theirIdx, KEYS[i].offs);
       }
       if (a.count === b.count) return true;
