@@ -7940,7 +7940,12 @@ function isContextUtility(tok) {
 // hidden or collapse, display none. The keyword may sit anywhere in the value up to the next top-level `,`, `;` or `}`,
 // so a ternary (`busy ? 'none' : 'auto'`) or a breakpoint object (`{ xs: 'none', md: 'block' }`) counts.
 const CONTEXT_STYLE_KEY_RE = /(?<![\w-])(pointer-?events|visibility|display)['"]?\s*:/gi;
-function styleHasContext(value) {
+/**
+ * Audit r13-12: the context declarations of a style value (`display: open ? 'block' : 'none'`), normalised, so the
+ * context token names only them and a color or padding edit beside them leaves the context unchanged.
+ */
+function styleContextDecls(value) {
+  const out = [];
   const v = String(value);
   CONTEXT_STYLE_KEY_RE.lastIndex = 0;
   for (const m of v.matchAll(CONTEXT_STYLE_KEY_RE)) {
@@ -7961,9 +7966,9 @@ function styleHasContext(value) {
     }
     const val = v.slice(m.index + m[0].length, i);
     const re = /^visibility$/i.test(m[1]) ? /\b(?:hidden|collapse)\b/i : /\bnone\b/i;
-    if (re.test(val)) return true;
+    if (re.test(val)) out.push(`${m[1].toLowerCase().replace("-", "")}: ${normalizeOwnerText(val).replace(/["'`]/g, "'")}`);
   }
-  return false;
+  return out;
 }
 
 /**
@@ -8001,7 +8006,7 @@ function attrValueAt(s, from) {
 
 /**
  * The context attribute tokens of `text`: a style / sx / css attribute counts only when its value holds a context
- * declaration (styleHasContext), or when the value is cut short or empty here (fail-safe: its body is not visible).
+ * declaration (styleContextDecls), or when the value is cut short or empty here (fail-safe: its body is not visible).
  */
 function contextAttrTokens(text, push) {
   const s = String(text);
@@ -8014,8 +8019,10 @@ function contextAttrTokens(text, push) {
       if (!/^\s*=/.test(s.slice(at))) continue;
       const { value, complete } = attrValueAt(s, at);
       const blank = /^\{[\s{}]*\}$/.test(value);
-      if (complete && !blank && !styleHasContext(value)) continue;
-      push(`a:${normalizeOwnerText(`${styleAttr[1]}=${value}`).toLowerCase()}`);
+      const decls = complete && !blank ? styleContextDecls(value) : null;
+      if (decls && decls.length === 0) continue;
+      // Only the context declarations name the token; a value cut short or empty here keeps its whole text (fail-safe).
+      push(`a:${decls ? `${styleAttr[1]}={${[...new Set(decls)].sort().join("; ")}}` : normalizeOwnerText(`${styleAttr[1]}=${value}`)}`.toLowerCase());
       continue;
     }
     push(`a:${normalizeOwnerText(m[0]).toLowerCase()}`);
@@ -8120,6 +8127,41 @@ function openerInteractionContext(node) {
  * interaction context its ancestors give it: the line's own element takes its parent's, a later element on the line
  * adds the openers on that line still open before it (`<p inert><button>`).
  */
+/**
+ * Audit r13-12 (fail-safe): the classifier works from the diff text alone (it never reads the work tree or a git blob),
+ * so a hunk that starts inside a multi-line `style={{` / `sx={{` / `:style="{` object cannot see the attribute that owns
+ * its lines. A side whose braces close below the hunk's start, on a line that ends such an object (`}}`, `}}>` or a Vue
+ * `}"`), before any markup opener, began inside one: a changed line above that close setting display, visibility or
+ * pointer-events is reported, whatever its value.
+ */
+function styleObjectAboveHunk(stream) {
+  let depth = 0;
+  const changed = [];
+  for (const l of stream) {
+    const t = String(l.text ?? "").trim();
+    if (/^<[A-Za-z]/.test(t)) return null;
+    let quote = null;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (quote) {
+        if (ch === "\\") i++;
+        else if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === "`" || (ch === '"' && !/^\}"/.test(t.slice(i - 1)))) quote = ch;
+      else if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+    }
+    if (depth < 0) {
+      if (!/^\}(?:\}|\s*["'])(?=[\s/>]|$)/.test(t)) return null;
+      return changed[0] || null;
+    }
+    if (l.kind !== " ") {
+      const m = /(?:^|[\s{,'"])(pointer-?events|visibility|display)['"]?\s*:/i.exec(t);
+      if (m) changed.push({ line: l.line, side: l.kind === "-" ? "removed" : "added", property: m[1], text: t });
+    }
+  }
+  return null;
+}
+
 function changedLineElements(stream, tree) {
   const out = [];
   const tagRe = /<(\/?)([A-Za-z][\w.:-]*)/g;
@@ -8155,7 +8197,17 @@ function changedLineElements(stream, tree) {
       const ident = markupTagIdentityAt(t, m.index);
       // Audit r13-11: the identity without its tag name, so `<a href="/x">Go` and `<Link href="/x">Go` match.
       const sident = ident.replace(/^<[A-Za-z][\w.:-]*/, "<");
-      out.push({ name: m[2], ident, sident, ctx: ctx.join("\u0001"), line: l.line, interactive: elementInteractivity(m[2], opener) });
+      out.push({
+        name: m[2],
+        ident,
+        sident,
+        ctx: ctx.join("\u0001"),
+        line: l.line,
+        interactive: elementInteractivity(m[2], opener),
+        editable: CONTENT_EDITABLE_RE.test(opener),
+        // Audit r13-12: the owner identity of the line's parent, shared across the sides when the parent paired.
+        pid: node.parent?.id ?? "",
+      });
       const selfClosing = t[end - 1] === "/" || OWNER_VOID_TAGS.has(m[2].toLowerCase());
       if (!selfClosing) {
         const own = openerContextTokens(t.slice(m.index, end + 1));
@@ -8184,11 +8236,14 @@ function changedLineElements(stream, tree) {
  * whose behaviour is unknown.
  */
 const INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "summary", "details", "label"]);
+const CONTENT_EDITABLE_RE = /(?:^|\s)(?::|v-bind:)?content[Ee]ditable(?!\s*=\s*(?:["']false["']|\{\s*false\s*\}|false\b))(?=[\s=/>]|$)/;
+// Audit r13-12: tags whose built-in interactivity turns on an attribute's presence (href, controls).
+const ATTR_INTERACTIVE_TAGS = new Set(["a", "area", "video", "audio"]);
 const HREF_ATTR_RE = /(?:^|\s)(?::|v-bind:)?(?:xlink:href|xlinkHref|href)\b/;
 function elementInteractivity(name, opener) {
   const o = String(opener || "");
   if (/(?:^|[\s<])(?:on[A-Z][A-Za-z]*|onclick|onkeydown|onkeyup|onchange|oninput|onsubmit|@[\w.:-]+|v-on:[\w.:-]+|on:[\w.:-]+|tabindex|tabIndex)\s*=/.test(o)) return true;
-  if (/(?:^|\s)(?::|v-bind:)?content[Ee]ditable(?!\s*=\s*(?:["']false["']|\{\s*false\s*\}|false\b))(?=[\s=/>]|$)/.test(o)) return true;
+  if (CONTENT_EDITABLE_RE.test(o)) return true;
   if (!/^[a-z]/.test(name) || name.includes("-")) return null;
   const n = name.toLowerCase();
   if (INTERACTIVE_TAGS.has(n)) return true;
@@ -8201,6 +8256,55 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
   const olds = changedLineElements(oldStream, oldTree);
   const news = changedLineElements(newStream, newTree);
   if (olds.length === 0 || news.length === 0) return [];
+  const moves = pairChangedElements(olds, news, reported);
+  moves.push(...interactivityTextFlips(olds, news, reported));
+  return moves;
+}
+
+/**
+ * Audit r13-12 (fail-safe backstop, after every pairing pass): the changed elements of each side by their text content
+ * (the identity's text, interaction attributes already stripped) to their built-in interactivity. A text present on both
+ * sides that only interactive elements carried on one side and only non-interactive ones on the other flipped, however
+ * the passes above paired it: `href` moved from one link to its sibling, a button and a div that swapped, a link turned
+ * span while a same-text span is deleted elsewhere. Components (unknown) count for neither; an empty text is skipped.
+ * Reported once per text, unless a role change already names both of its lines.
+ */
+function interactivityTextFlips(olds, news, reported) {
+  const textOf = (x) => {
+    const gt = x.sident.indexOf(">");
+    return gt === -1 ? "" : normalizeOwnerText(x.sident.slice(gt + 1).replace(/<[^>]*>/g, " ")).trim();
+  };
+  const roleOf = (x) => (x.editable ? true : x.interactive);
+  const index = (list) => {
+    const m = new Map();
+    for (const x of list) {
+      const t = textOf(x);
+      const r = roleOf(x);
+      if (t === "" || r === null) continue;
+      if (!m.has(t)) m.set(t, { on: null, off: null });
+      const e = m.get(t);
+      if (r) e.on ||= x;
+      else e.off ||= x;
+    }
+    return m;
+  };
+  const om = index(olds);
+  const nm = index(news);
+  const out = [];
+  for (const [t, o] of om) {
+    const n = nm.get(t);
+    if (!n) continue;
+    let mv = null;
+    if (o.on && !n.on && n.off) mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
+    else if (n.on && !o.on && o.off) mv = { oldLine: o.off.line, newLine: n.on.line, gains: true, fromTag: o.off.name, toTag: n.on.name };
+    if (!mv || (reported.has(`o${mv.oldLine}`) && reported.has(`n${mv.newLine}`))) continue;
+    reported.add(`o${mv.oldLine}`).add(`n${mv.newLine}`);
+    out.push({ ...mv, role: true, flip: true, text: t.length > 60 ? `${t.slice(0, 57)}...` : t });
+  }
+  return out;
+}
+
+function pairChangedElements(olds, news, reported) {
   const anyCtx = [...olds, ...news].some((e) => e.ctx !== "");
   const cancel = (keyOf) => {
     const pool = new Map();
@@ -8219,15 +8323,17 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
       }
     }
   };
-  cancel((e) => `${e.ident}\u0000${e.ctx}`);
-  // Audit r13-11: an `<a>` that gains or loses its href is not the same element by name alone.
-  cancel((e) => `${e.name}\u0000${e.ctx}\u0000${e.name === "a" ? e.interactive : ""}`);
+  // Audit r13-11 / r13-12: an `<a>` or `<area>` that gains or loses its href, a `<video>` / `<audio>` that gains or loses
+  // controls, or any element that becomes or stops being contenteditable is not the same element by identity or name.
+  const roleKey = (e) => `${ATTR_INTERACTIVE_TAGS.has(e.name.toLowerCase()) ? e.interactive : ""}\u0000${e.editable}`;
+  cancel((e) => `${e.ident}\u0000${e.ctx}\u0000${roleKey(e)}`);
+  cancel((e) => `${e.name}\u0000${e.ctx}\u0000${roleKey(e)}`);
   const moves = [];
   // Audit r13-10 / r13-11: an element whose tag changed in one context, between an interactive one (button, a[href],
   // input, a handler or tabindex) and a non-interactive HTML tag (div, span), or an `<a>` that gained or lost its href.
-  // Leftovers in one context pair first by identity without the tag name, then in order only when both sides hold as
-  // many; a component (`Link`, interactivity unknown) takes part, so `a` -> `Link` consumes the `a`, but is not reported.
-  // An element deleted or added with no counterpart is not a tag change.
+  // Leftovers in one context pair first by identity without the tag name, then in order up to the shorter side; a
+  // component (`Link`, interactivity unknown) takes part, so `a` -> `Link` consumes the `a`, but is not reported. An
+  // element deleted or added when the other side has no leftover in its context is not a tag change.
   {
     const groupByCtx = (list) => {
       const m = new Map();
@@ -8247,10 +8353,19 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
     const pair = (o, e) => {
       o.done = true;
       e.done = true;
-      if (o.interactive === null || e.interactive === null || o.interactive === e.interactive) return;
+      report(o, e);
+    };
+    // Whether pairing `o` with `e` changes built-in interactivity (contenteditable counts even on a component).
+    const changes = (o, e) =>
+      o.editable !== e.editable || (o.interactive !== null && e.interactive !== null && o.interactive !== e.interactive);
+    const report = (o, e, gains) => {
+      if (gains === undefined) {
+        if (!changes(o, e)) return;
+        gains = o.editable !== e.editable ? e.editable : e.interactive;
+      }
       if (reported.has(`o${o.line}`) && reported.has(`n${e.line}`)) return;
       reported.add(`o${o.line}`).add(`n${e.line}`);
-      moves.push({ oldLine: o.line, newLine: e.line, role: true, gains: e.interactive, fromTag: o.name, toTag: e.name });
+      moves.push({ oldLine: o.line, newLine: e.line, role: true, gains, fromTag: o.name, toTag: e.name });
     };
     for (const [ctx, ol] of oG) {
       const nl = nG.get(ctx);
@@ -8260,15 +8375,66 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
         if (!pool.has(o.sident)) pool.set(o.sident, { list: [], at: 0 });
         pool.get(o.sident).list.push(o);
       }
+      // Leftovers by parent and role, each with a cursor past taken ones, so the fail-safe lookup below stays linear.
+      const byRole = (list) => {
+        const m = new Map();
+        for (const x of list) {
+          const k = `${x.pid}\u0000${x.interactive}\u0000${x.editable}`;
+          if (!m.has(k)) m.set(k, { list: [], at: 0 });
+          m.get(k).list.push(x);
+        }
+        return m;
+      };
+      const oR = byRole(ol);
+      const nR = byRole(nl);
+      const changing = (idx, pid, ref) => {
+        for (const interactive of [true, false, null]) {
+          for (const editable of [false, true]) {
+            if (!changes(ref, { interactive, editable })) continue;
+            const b = idx.get(`${pid}\u0000${interactive}\u0000${editable}`);
+            if (!b) continue;
+            while (b.at < b.list.length && b.list[b.at].done) b.at++;
+            if (b.at < b.list.length) return b.list[b.at];
+          }
+        }
+        return null;
+      };
       for (const e of nl) {
+        if (e.done) continue;
         const b = pool.get(e.sident);
         if (!b) continue;
         while (b.at < b.list.length && b.list[b.at].done) b.at++;
-        if (b.at < b.list.length) pair(b.list[b.at], e);
+        if (b.at >= b.list.length) continue;
+        const o = b.list[b.at];
+        // Audit r13-12 (fail-safe): an identity match across two parents loses to a leftover in the same parent whose
+        // pairing changes interactivity (a button turned div while a copy of the div's text is deleted elsewhere).
+        if (o.pid !== e.pid && !changes(o, e)) {
+          const o2 = changing(oR, e.pid, e);
+          if (o2) {
+            pair(o2, e);
+            continue;
+          }
+          const e2 = changing(nR, o.pid, o);
+          if (e2) {
+            pair(o, e2);
+            continue;
+          }
+        }
+        pair(o, e);
       }
       const ro = ol.filter((x) => !x.done && !nS.has(x.sident));
       const rn = nl.filter((x) => !x.done && !oS.has(x.sident));
-      if (ro.length === rn.length) for (let k = 0; k < ro.length; k++) pair(ro[k], rn[k]);
+      const k0 = Math.min(ro.length, rn.length);
+      for (let k = 0; k < k0; k++) pair(ro[k], rn[k]);
+      // Audit r13-12 (fail-safe): past the in-order pairs, an interactive leftover on the longer side reports the
+      // interactivity its context lost or gained (two buttons replaced by one div, a link by two spans).
+      if (k0 > 0 && ro.length !== rn.length) {
+        const live = (list) => list.reduce((c, x) => c + (x.interactive === true ? 1 : 0), 0);
+        const lost = live(ol) > live(nl);
+        if (ro.length > rn.length) {
+          if (lost) for (const x of ro.slice(k0)) if (x.interactive === true) report(x, rn[k0 - 1], false);
+        } else if (!lost && live(nl) > live(ol)) for (const x of rn.slice(k0)) if (x.interactive === true) report(ro[k0 - 1], x, true);
+      }
     }
   }
   // Nothing in the hunk sets an interaction context: no element can have moved between two.
@@ -8519,6 +8685,17 @@ export function classifyVisualDiff(diffText, opts = {}) {
         .filter((l) => l.kind === " " || l.kind === "+")
         .map((l) => ({ kind: l.kind, line: l.kind === "+" ? l.line : l.newLine, text: l.text }));
 
+      // Audit r13-12 (fail-safe): see styleObjectAboveHunk.
+      if (fileMeta.isJsLikeFile || fileMeta.isMarkupFile || fileMeta.isVueFile || fileMeta.isSvelteFile) {
+        const hit = styleObjectAboveHunk(oldStream) || styleObjectAboveHunk(newStream);
+        if (hit) {
+          interactionProperties.push({ file: fileMeta.path, line: hit.line, side: hit.side, kind: "style-object", property: hit.property, value: hit.text });
+          interactionAffectingReasons.push(
+            `${fileMeta.path}:${hit.line} '${hit.property}' changed inside a style object whose opener is above the hunk (fail-safe)`
+          );
+          fileHasActiveSignal = true;
+        }
+      }
       // One identity per owning rule, block or element, matched across the two sides (see buildOwnerTree).
       const { oldOwnerId, newOwnerId, oldOwnerCtx, newOwnerCtx, contextMoves } = annotateChangedLineOwners(oldStream, newStream, hunk.context);
       // Audit r13-7: an unchanged element moved into or out of an inert / aria-hidden / hidden / disabled /
@@ -8534,9 +8711,13 @@ export function classifyVisualDiff(diffText, opts = {}) {
             value: `${mv.fromTag} -> ${mv.toTag}`,
           });
           interactionAffectingReasons.push(
-            `${fileMeta.path}:${mv.newLine} element changed from <${mv.fromTag}> (line ${mv.oldLine}) to <${mv.toTag}>, ${
-              mv.gains ? "gaining" : "losing"
-            } built-in interactivity`
+            mv.flip
+              ? `${fileMeta.path}:${mv.newLine} the element with text "${mv.text}" ${mv.gains ? "gained" : "lost"} built-in interactivity (<${
+                  mv.fromTag
+                }> on line ${mv.oldLine} -> <${mv.toTag}>)`
+              : `${fileMeta.path}:${mv.newLine} element changed from <${mv.fromTag}> (line ${mv.oldLine}) to <${mv.toTag}>, ${
+                  mv.gains ? "gaining" : "losing"
+                } built-in interactivity`
           );
           fileHasActiveSignal = true;
           continue;

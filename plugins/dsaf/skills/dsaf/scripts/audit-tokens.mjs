@@ -9313,6 +9313,28 @@ function declarationBefore(head) {
   }
   return done(-1);
 }
+/**
+ * Svelte `style:prop={expr}` (also `style:prop|important={...}` and `style:prop="{...}"`): the property when `head` ends
+ * inside the still-open expression, for example in a string branch of `{x ?? "var(--c)"}`, else null. Quoted strings are
+ * skipped while braces are counted, so `{fn({ a: 1 }) ?? "var(--c)"}` stays open and `{x} style:padding=...` does not.
+ */
+function svelteStyleDirectiveExprProp(head) {
+  let last = null;
+  for (const m of head.matchAll(/(?<![\w-])style:([\w-]+)(?:\|important)?\s*=\s*["']?\{/g)) last = m;
+  if (!last) return null;
+  let depth = 1;
+  let quote = null;
+  for (let i = last.index + last[0].length; i < head.length; i++) {
+    const c = head[i];
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'" || c === "`") quote = c;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return null;
+  }
+  return last[1];
+}
 /** The CSS property (or Tailwind utility) that owns the value starting at `idx`, judged from the text before it. */
 function valueAtIsColorBearing(surface, idx) {
   const head = String(surface || "").slice(Math.max(0, idx - 240), idx);
@@ -9322,6 +9344,8 @@ function valueAtIsColorBearing(surface, idx) {
   if (twProp) return isColorBearingCssProp(twProp[1]);
   const svelteDir = /(?<![\w-])style:([\w-]+)(?:\|important)?\s*=\s*["'{]?[^"'{}=]*$/.exec(head);
   if (svelteDir) return isColorBearingCssProp(svelteDir[1]);
+  const svelteExprProp = svelteStyleDirectiveExprProp(head);
+  if (svelteExprProp !== null) return isColorBearingCssProp(svelteExprProp);
   const { cut, decl } = declarationBefore(head);
   let prop = null;
   // A ternary's branch before `:` (`color: ok ? primary : "var(--b)"`) is not a property: `? ... :` spans are dropped.

@@ -78,7 +78,7 @@ Files DSAF wrote itself never count as project source or as a token source, but 
 
 ### Source file types
 
-The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `.htm`, `.js`, `.jsx`, `.ts`, `.tsx`, `.vue`, `.svelte`, `.astro` and `.mdx` files. Three of them are read through the scanner of a language they resemble, with every line and column kept:
+The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `.htm`, `.js`, `.jsx`, `.ts`, `.tsx`, `.vue`, `.svelte`, `.astro` and `.mdx` files. The token scan (`dsaf tokens` and the `drift` figures such as `tokenCompliancePct`) audits the same set except plain `.js` and `.ts` modules, which it reads only to find custom-property consumers. Three of them are read through the scanner of a language they resemble, with every line and column kept:
 
 | Type | Read as | What is checked | What is not |
 |---|---|---|---|

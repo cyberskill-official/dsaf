@@ -1221,6 +1221,27 @@ export function runSelfTest({
       const tqRes = scanTarget(tqDir);
       assert.equal(tqRes.drift.colorTokenRefs, want, `${name}: ${want} colour var() ref(s): ${JSON.stringify(tqRes.drift)}`);
     }
+    // Audit r13 round 12: a colour var() inside a Svelte `style:prop={expr}` counts when prop is a colour property.
+    const r13SvCases = [
+      ["quoted", `<span style:color="var(--c)">x</span>`, 1],
+      ["expr-string", `<span style:color={"var(--c)"}>x</span>`, 1],
+      ["nullish", `<span style:background-color={x ?? "var(--c)"}>x</span>`, 1],
+      ["ternary", `<span style:color={ok ? "var(--a)" : "var(--b)"}>x</span>`, 2],
+      ["important", `<span style:color|important={x ?? "var(--c)"}>x</span>`, 1],
+      ["quoted-expr", `<span style:color="{x ?? 'var(--c)'}">x</span>`, 1],
+      ["nested-brace", `<span style:color={fn({ a: 1 }) ?? "var(--c)"}>x</span>`, 1],
+      ["padding-nullish", `<span style:padding={x ?? "var(--c)"}>x</span>`, 0],
+      ["padding-quoted", `<span style:margin="var(--c)">x</span>`, 0],
+      ["padding-after-closed-color", `<span style:color={x} style:padding={y ?? "var(--c)"}>x</span>`, 0],
+      ["padding-nested-brace", `<span style:padding={fn({ a: 1 }) ?? "var(--c)"}>x</span>`, 0],
+    ];
+    for (const [name, src, want] of r13SvCases) {
+      const svDir = join(scratch, `r13-sv-${name}`);
+      mkdirSync(join(svDir, "src"), { recursive: true });
+      writeFileSync(join(svDir, "src", "a.svelte"), `${src}\n`);
+      const svRes = scanTarget(svDir);
+      assert.equal(svRes.drift.colorTokenRefs, want, `svelte ${name}: ${want} colour var() ref(s): ${JSON.stringify(svRes.drift)}`);
+    }
     // Audit r13 round 5: only `${...}` is crossed; a plain `}` (a function body here) ends the look-back, so the typed
     // `color:` parameter before it does not make a later non-colour var() a colour ref.
     const r13BodyDir = join(scratch, "r13-body-brace");
