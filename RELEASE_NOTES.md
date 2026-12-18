@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.14 (2026-12-18)
+
 ### Behaviour change
 
 - `--brand` checks theme scopes and the real body color: colors inside a dark or light scope (`data-theme`, `data-uxs-theme`, `data-mode`, `.dark`/`.light`, or a computed `color-scheme` switch, or an opaque panel whose surface and text flip the page theme) are compared against that theme's `DESIGN.md` palette instead of the page theme's, and the ink role is read from the running text (the default text color when it carries at least a quarter of it, else the most used color) instead of the first paragraph. Dark-scoped cards on a light page no longer drift against the light palette, and light colors inside a named dark scope now do. A panel recognised only by its surface (no theme attribute, class or `color-scheme`) accepts either palette, so an inverse band in light-palette colors (ink surface, canvas text) stays on brand; snapshot `scopedColors` entries for such panels carry `inferred: true`.

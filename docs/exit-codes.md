@@ -149,7 +149,7 @@ A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, 
 
 ```bash
 set +e
-npx -y @cyberskill/dsaf@2026.12.13 check . --sarif dsaf.sarif
+npx -y @cyberskill/dsaf@2026.12.14 check . --sarif dsaf.sarif
 code=$?
 set -e
 case "$code" in
