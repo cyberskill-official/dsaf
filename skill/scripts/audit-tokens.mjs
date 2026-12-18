@@ -9321,24 +9321,32 @@ function declarationBefore(head) {
  * and the directive must sit inside an open start tag: a `>` outside quotes and braces between the last `<tag` and the
  * directive (`<p>Use style:color={ ...`, a `<script>` body) means it is text, not an attribute. The expression itself may
  * span lines and hold `>` (`n > 5 ? ...`, `() => ...`), so neither stops the scan; the 240-char head is the cap.
+ * A tag start is a `<letter` at the head's start or after whitespace, `>` or `}`, so `a<b`, `fn<Bar>` and `"<b>` are not
+ * one. With no tag start in the head (a start tag longer than the head) the check is skipped and the directive counts.
+ * An arrow `=>` and a `>` inside `[...]` (Tailwind `[&>svg]:size-4`) do not close the tag.
  */
 function svelteStyleDirectiveExprProp(head) {
   let last = null;
   for (const m of head.matchAll(/(?<![\w-])style:(-{0,2}[a-z][a-z0-9-]*)(?:\|important)?\s*=\s*["']?\{/g)) last = m;
   if (!last) return null;
   let tagStart = -1;
-  for (const t of head.slice(0, last.index).matchAll(/<[A-Za-z]/g)) tagStart = t.index;
-  let quoteT = null;
-  let depthT = 0;
-  for (let i = tagStart + 1; i < last.index; i++) {
-    const c = head[i];
-    if (quoteT) {
-      if (c === "\\") i++;
-      else if (c === quoteT) quoteT = null;
-    } else if (c === '"' || c === "'" || (c === "`" && depthT > 0)) quoteT = c;
-    else if (c === "{") depthT++;
-    else if (c === "}") depthT = Math.max(0, depthT - 1);
-    else if (c === ">" && depthT === 0) return null;
+  for (const t of head.slice(0, last.index).matchAll(/(?<![^\s>}])<[A-Za-z]/g)) tagStart = t.index;
+  if (tagStart >= 0) {
+    let quoteT = null;
+    let depthT = 0;
+    let bracketT = 0;
+    for (let i = tagStart + 1; i < last.index; i++) {
+      const c = head[i];
+      if (quoteT) {
+        if (c === "\\") i++;
+        else if (c === quoteT) quoteT = null;
+      } else if (c === '"' || c === "'" || (c === "`" && depthT > 0)) quoteT = c;
+      else if (c === "{") depthT++;
+      else if (c === "}") depthT = Math.max(0, depthT - 1);
+      else if (c === "[") bracketT++;
+      else if (c === "]") bracketT = Math.max(0, bracketT - 1);
+      else if (c === ">" && depthT === 0 && bracketT === 0 && head[i - 1] !== "=") return null;
+    }
   }
   let depth = 1;
   let quote = null;

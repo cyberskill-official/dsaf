@@ -3443,7 +3443,7 @@ export function runSelfTest({
       );
     }
 
-    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11, r13-12, r13-13). Every historical case lives here, one row each:
+    // Owner identity regression matrix (audits r13, r13-3, r13-4, r13-5, r13-6, r13-7, r13-8, r13-9, r13-10, r13-11, r13-12, r13-13, r13-14). Every historical case lives here, one row each:
     // [case, file, hunk, expected bucket]. A declaration, attribute or utility moved to another rule, block or element
     // is interaction-affecting; a reorder, re-indent or text edit inside the same owner is not. When siblings are added
     // or removed and an element cannot be paired uniquely by its text without interaction attributes and utilities, the
@@ -3625,6 +3625,15 @@ export function runSelfTest({
         ["r13-13 control: button relabelled to the text of a restyled paragraph","src/B.tsx","@@ -1,4 +1,4 @@\n export const A = () => <div>\n-  <button onClick={s}>Submit</button>\n+  <button onClick={s}>OK</button>\n-  <p>OK</p>\n+  <p className=\"m\">OK</p>\n </div>;\n","appearance-only"],
         ["r13-13 control: hunk starts inside an inline Chart.js options object: grid display toggled","src/B.tsx","@@ -20,7 +20,7 @@\n       scales: {\n         x: {\n-          grid: { display: true },\n+          grid: { display: false },\n         },\n       },\n     }}\n   />\n","logic-only"],
         ["r13-13 hunk starts inside an sx object: pointerEvents changed under '&:hover'","src/B.tsx","@@ -20,6 +20,6 @@\n     p: 2,\n     '&:hover': {\n-      pointerEvents: 'auto',\n+      pointerEvents: 'none',\n     },\n   }}>\n     <Button onClick={go}>Go</Button>\n","interaction-affecting"],
+        ["r13-14 link turned span while a same-text span is deleted, a same-text Tooltip restyled","src/B.tsx","@@ -1,9 +1,8 @@\n export const A = () => <div>\n   <nav>\n-    <a href=\"/s\">Save</a>\n+    <span>Save</span>\n   </nav>\n   <p>\n-    <span>Save</span>\n   </p>\n-  <Tooltip a=\"1\">Save</Tooltip>\n+  <Tooltip a=\"2\">Save</Tooltip>\n </div>;\n","interaction-affecting"],
+        ["r13-14 href moved to a sibling link, same-text Badges restyled","src/B.tsx","@@ -1,6 +1,6 @@\n export const A = () => <nav>\n-  <a href=\"/x\">One</a>\n-  <a>Two</a>\n+  <a>One</a>\n+  <a href=\"/y\">Two</a>\n-  <Badge>One</Badge>\n-  <Badge>Two</Badge>\n+  <Badge v>One</Badge>\n+  <Badge v>Two</Badge>\n </nav>;\n","interaction-affecting"],
+        ["r13-14 button and div swapped, same-text Kbd restyled","src/B.tsx","@@ -1,6 +1,6 @@\n export const A = () => <main>\n-  <button>A</button>\n-  <div>B</div>\n+  <span>A</span>\n+  <button>B</button>\n-  <Kbd>A</Kbd>\n+  <Kbd x>A</Kbd>\n-  <Kbd>B</Kbd>\n+  <Kbd x>B</Kbd>\n </main>;\n","interaction-affecting"],
+        ["r13-14 <button> changed to <div> while a same-text span is deleted and an unrelated button added","src/B.tsx","@@ -1,8 +1,8 @@\n export const A = () => <div>\n   <main>\n-    <button type=\"button\">Save</button>\n+    <div className=\"x\">Save</div>\n   </main>\n   <aside>\n-    <span className=\"x\">Save</span>\n   </aside>\n+  <button>Help</button>\n </div>;\n","interaction-affecting"],
+        ["r13-14 hunk starts inside an sx object: display changed in a ...(collapsed && { block","src/B.tsx","@@ -20,6 +20,6 @@\n     p: 2,\n     ...(collapsed && {\n-      display: 'block',\n+      display: 'none',\n     }),\n   }}>\n     <Button onClick={go}>Go</Button>\n","interaction-affecting"],
+        ["r13-14 hunk starts inside an sx object: display changed in a one-line ...(open ? {...} : {...})","src/B.tsx","@@ -20,4 +20,4 @@\n     p: 2,\n-    ...(open ? { display: 'flex' } : {}),\n+    ...(open ? { display: 'flex' } : { display: 'none' }),\n   }}>\n     <Button onClick={go}>Go</Button>\n","interaction-affecting"],
+        ["r13-14 hunk starts inside an sx object: pointerEvents changed under '&:hover': open ? {","src/B.tsx","@@ -20,6 +20,6 @@\n     p: 2,\n     '&:hover': open ? {\n-      pointerEvents: 'auto',\n+      pointerEvents: 'none',\n     } : {},\n   }}>\n     <Button onClick={go}>Go</Button>\n","interaction-affecting"],
+        ["r13-14 control: hunk starts inside an onClick handler: setStyle({ display }) value changed","src/B.tsx","@@ -20,6 +20,6 @@\n       setOpen(false);\n-      setStyle({ display: 'flex' });\n+      setStyle({ display: 'grid' });\n     }}\n   >\n     Close\n   </button>\n","logic-only"],
+        ["r13-14 control: hunk starts inside Chart.js v2 options: xAxes[0].display toggled","src/B.tsx","@@ -20,7 +20,7 @@\n       scales: {\n         xAxes: [{\n-          display: true,\n+          display: false,\n         }],\n       },\n     }}\n   />\n","logic-only"],
       ];
       for (const [label, file, body, expected] of OWNER_MATRIX) {
         const res = classifyVisualDiff(mk(file, body));

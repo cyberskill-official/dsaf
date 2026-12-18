@@ -1244,6 +1244,12 @@ export function runSelfTest({
       ["ts-annotation-tsx", `const style:Theme = { color: "var(--c)" };\nexport const A = () => <div style={style} />;`, 1, "a.tsx"],
       // A directive-like phrase in text is not a directive.
       ["prose", `<p>Use style:color={ to set it</p>\n<div style="padding: var(--s)">x</div>`, 0],
+      // A `<` or `>` inside attribute values, or a start tag longer than the 240-char head, does not end the tag.
+      ["long-tag-tw-variant", `<button class="${"inline-flex items-center rounded-md text-sm [&>svg]:size-4 ".repeat(5)}" style:color={x ?? "var(--c)"}>x</button>`, 1],
+      ["long-handler", `<button onclick={() => { a = "${"x".repeat(200)}"; b => b > 1; }} style:color={x ?? "var(--c)"}>x</button>`, 1],
+      ["class-dir-lt-gt", `<span class:x={a<b && c>d} style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["generic-attr", `<span use:act={fn<Bar>} style:color={x ?? "var(--c)"}>x</span>`, 1],
+      ["title-markup", `<span title="<b>hi</b>" style:color={x ?? "var(--c)"}>x</span>`, 1],
     ];
     for (const [name, src, want, file = "a.svelte"] of r13SvCases) {
       const svDir = join(scratch, `r13-sv-${name}`);

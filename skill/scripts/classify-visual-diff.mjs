@@ -8164,9 +8164,13 @@ function styleObjectAboveHunk(stream) {
         depth++;
         // A bounded look-back keeps a line of many braces linear.
         // A computed key (`[theme.breakpoints.up('md')]: {`) is a breakpoint and counts as selector-like.
-        const key = /(?:^|[\s{,])(?:(['"`])([^'"`]*)\1|([\w$-]+)|(\[.*\]))\s*:\s*$/.exec(t.slice(Math.max(0, i - 200), i));
+        const before = t.slice(Math.max(0, i - 200), i);
+        const key = /(?:^|[\s{,])(?:(['"`])([^'"`]*)\1|([\w$-]+)|(\[.*\]))\s*:\s*$/.exec(before);
         const name = key ? (key[2] ?? key[3] ?? key[4]) : "";
-        const sel = /^\s*(?:&|:|@|\.|#|\[|>|~|\+)/.test(name) || name.includes("&");
+        // Audit r13-14: a keyless conditional object (`...(open && {`, `cond ? {`, `: {`) merges into its parent, so it
+        // is transparent like a selector. A bare call argument (`setStyle({`) is not.
+        const sel =
+          (!key && /(?:\?|&&|\|\||:)\s*$/.test(before)) || /^\s*(?:&|:|@|\.|#|\[|>|~|\+)/.test(name) || name.includes("&");
         stack.push(sel);
         if (!sel) plain++;
       } else if (ch === "}") {
@@ -8301,12 +8305,14 @@ function interactivityTextFlips(olds, news, reported) {
       const t = textOf(x);
       const r = roleOf(x);
       if (t === "") continue;
-      if (!m.has(t)) m.set(t, { on: null, off: null, unknown: false });
+      if (!m.has(t)) m.set(t, { on: null, off: null, unknown: 0 });
       const e = m.get(t);
       // Audit r13-13: a component (`<Button>`, `<Link>`) carrying the text may keep its interactivity, so the text
       // cannot be said to flip (`<button>` -> `<Button>` beside a restyled same-text heading).
+      // Audit r13-14: counted per side; only a component that appears or disappears can absorb the role, so a restyled
+      // same-text `<Tooltip>` on both sides does not hide a link that turned span.
       if (r === null) {
-        e.unknown = true;
+        e.unknown++;
         continue;
       }
       if (r) e.on ||= x;
@@ -8318,12 +8324,30 @@ function interactivityTextFlips(olds, news, reported) {
   const nm = index(news);
   // Audit r13-13: when the interactive side also holds a same-text non-interactive element, the text flipped only if
   // the side's count of interactive changed elements differs (a button relabelled to a restyled paragraph's text has not).
-  const live = (list) => list.reduce((c, x) => c + (roleOf(x) === true ? 1 : 0), 0);
-  const sameCount = live(olds) === live(news);
+  // Audit r13-14: a relabel, not a global count: an old and a new interactive element with one tag, parent and opener
+  // but different text. An unrelated button added elsewhere no longer balances a button that turned div.
+  const opener = (x) => x.sident.slice(0, x.sident.indexOf(">") + 1);
+  const relabelKey = (x) => `${x.name}\u0002${x.pid}\u0002${opener(x)}`;
+  const oldLive = new Map();
+  for (const x of olds) {
+    if (roleOf(x) !== true) continue;
+    const k = relabelKey(x);
+    if (!oldLive.has(k)) oldLive.set(k, new Set());
+    oldLive.get(k).add(textOf(x));
+  }
+  let sameCount = false;
+  for (const y of news) {
+    if (roleOf(y) !== true) continue;
+    const ts = oldLive.get(relabelKey(y));
+    if (ts && (ts.size > 1 || !ts.has(textOf(y)))) {
+      sameCount = true;
+      break;
+    }
+  }
   const out = [];
   for (const [t, o] of om) {
     const n = nm.get(t);
-    if (!n || o.unknown || n.unknown) continue;
+    if (!n || o.unknown !== n.unknown) continue;
     let mv = null;
     if (o.on && !n.on && n.off && !(o.off && sameCount))
       mv = { oldLine: o.on.line, newLine: n.off.line, gains: false, fromTag: o.on.name, toTag: n.off.name };
