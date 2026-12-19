@@ -1019,6 +1019,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
           '    $type: "color"',
           "    $value:",
           "      components: [0.55, 0.2, 260]",
+          "  hexComp:",
+          '    $type: "color"',
+          "    $value:",
+          '      components: "#123456"',
+          "  strComp:",
+          '    $type: "color"',
+          "    $value:",
+          '      components: "0.55 0.2 260"',
           "---",
           "# Components Role",
           "",
@@ -1028,6 +1036,12 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const s72bInvalid = s72bAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
       assert.ok(!s72bInvalid.includes("colors.dark"), `S-72b: a components role must not turn colors.dark into one DTCG color: ${JSON.stringify(s72bInvalid)}`);
       assert.ok(s72bInvalid.includes("colors.noSpace.$value"), `S-72b control: a components array without colorSpace is still an invalid DTCG color: ${JSON.stringify(s72bInvalid)}`);
+      // Under $value a map is always a color value, so a non-array components is a malformed color, not a role.
+      for (const role of ["hexComp", "strComp"]) {
+        assert.ok(s72bInvalid.includes(`colors.${role}.$value`), `S-72b: ${role}.$value is reported as one invalid color: ${JSON.stringify(s72bInvalid)}`);
+        assert.ok(!s72bInvalid.some((p) => p.startsWith(`colors.${role}.$value.`)), `S-72b: ${role}.$value is not walked as a group: ${JSON.stringify(s72bInvalid)}`);
+      }
+      assert.doesNotMatch(exportDesignMd(s72bPath, "css"), /--color-(?:hexcomp|strcomp)-components/, "S-72b: a malformed $value is not exported as a components role");
       assert.ok(
         s72bAudit.contrast.checks.some((c) => c.mode === "dark"),
         `S-72b: the dark roles stay in the contrast palette: ${JSON.stringify(s72bAudit.contrast.checks.map((c) => [c.pair, c.mode]))}`
