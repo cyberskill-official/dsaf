@@ -4,6 +4,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Fixes
+
+- `dsaf design-md` reads a color group whose role is named `components` (holding a color string) as a group of roles. Before, it took the whole group for one DTCG color object, so a `colors.dark` map with such a role lost every dark role from the contrast palette and the CSS export. A DTCG color is now recognised by its `colorSpace` or a `components` array; an object with a `components` array and no `colorSpace` is still reported as an invalid color.
+
 ## v2026.12.14 (2026-12-18)
 
 ### Behaviour change

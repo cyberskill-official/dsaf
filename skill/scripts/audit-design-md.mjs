@@ -1919,7 +1919,9 @@ const CSS_COLOR_KEYWORDS_OK = new Set(["currentcolor", "inherit", "initial", "un
  * embed a `{ref}` or var() are left to the alias rules). Non-string, non-number values are the caller's business.
  */
 export function isDtcgColorObject(val) {
-  return Boolean(val && typeof val === "object" && !Array.isArray(val) && (hasOwn(val, "colorSpace") || hasOwn(val, "components")));
+  // A DTCG color has a colorSpace or a components array. A palette group whose role happens to be named
+  // `components` holds a color string, not an array, and stays a group of roles.
+  return Boolean(val && typeof val === "object" && !Array.isArray(val) && (hasOwn(val, "colorSpace") || Array.isArray(val.components)));
 }
 
 function designMdColorProblem(val) {

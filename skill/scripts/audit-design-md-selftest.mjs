@@ -999,6 +999,40 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const s72Invalid = auditDesignMd(s72Path).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
       assert.deepEqual(s72Invalid.map((f) => f.path), ["colors.badDtcg.$value"], `S-72: valid oklch object passes, invalid colorSpace fails on $value not .colorSpace: ${JSON.stringify(s72Invalid)}`);
 
+      // S-72b: a palette role named `components` (a color string) keeps its group a group of roles; only a
+      // components array marks a DTCG color, so a malformed DTCG object without colorSpace is still flagged.
+      const s72bPath = join(scratch, "s72b-components-role-DESIGN.md");
+      writeFileSync(
+        s72bPath,
+        [
+          "---",
+          "colors:",
+          '  primary: "#14243D"',
+          '  background: "#F7F8FA"',
+          '  foreground: "#0F1B2D"',
+          "  dark:",
+          '    primary: "#E6ECF5"',
+          '    background: "#0A111D"',
+          '    foreground: "#E9EEF6"',
+          '    components: "#123456"',
+          "  noSpace:",
+          '    $type: "color"',
+          "    $value:",
+          "      components: [0.55, 0.2, 260]",
+          "---",
+          "# Components Role",
+          "",
+        ].join("\n")
+      );
+      const s72bAudit = auditDesignMd(s72bPath);
+      const s72bInvalid = s72bAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
+      assert.ok(!s72bInvalid.includes("colors.dark"), `S-72b: a components role must not turn colors.dark into one DTCG color: ${JSON.stringify(s72bInvalid)}`);
+      assert.ok(s72bInvalid.includes("colors.noSpace.$value"), `S-72b control: a components array without colorSpace is still an invalid DTCG color: ${JSON.stringify(s72bInvalid)}`);
+      assert.ok(
+        s72bAudit.contrast.checks.some((c) => c.mode === "dark"),
+        `S-72b: the dark roles stay in the contrast palette: ${JSON.stringify(s72bAudit.contrast.checks.map((c) => [c.pair, c.mode]))}`
+      );
+
       // S-73: diffDesignMd regression parity with auditDesignMd.passed (blocking floor vs experimental floor)
       const s73ExpPath = join(scratch, "s73-exp-DESIGN.md");
       const s73BlkPath = join(scratch, "s73-blk-DESIGN.md");
