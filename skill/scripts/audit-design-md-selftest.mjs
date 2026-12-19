@@ -1051,6 +1051,49 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       // A group of roles that happens to be keyed `value` is still a group, in the audit and the export alike.
       assert.ok(!s72bInvalid.some((p) => p === "colors.value" || p.startsWith("colors.value.")), `S-72b: colors.value is a group of roles: ${JSON.stringify(s72bInvalid)}`);
       assert.match(exportDesignMd(s72bPath, "css"), /--color-value-background:\s*#000000;/i, "S-72b: the colors.value group is exported as roles");
+      // A colors map holding only `value` (plus metadata) is not unwrapped, so colors.value is a group there too.
+      const s72cPath = join(scratch, "s72c-root-value-DESIGN.md");
+      writeFileSync(
+        s72cPath,
+        [
+          "---",
+          "colors:",
+          '  description: "palette"',
+          "  value:",
+          '    primary: "#14243D"',
+          '    background: "#F7F8FA"',
+          '    foreground: "#0F1B2D"',
+          '    components: "#123456"',
+          "---",
+          "# Root Value Group",
+          "",
+        ].join("\n")
+      );
+      const s72cInvalid = auditDesignMd(s72cPath).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
+      assert.deepEqual(s72cInvalid, [], `S-72c: colors.value under the root is a group in the audit as in the export: ${JSON.stringify(s72cInvalid)}`);
+      assert.match(exportDesignMd(s72cPath, "css"), /--color-value-components:\s*#123456;/i, "S-72c: the root colors.value group is exported as roles");
+      // isDtcgLeaf: a light palette with a `components` role is a palette, so light/dark parity still runs.
+      const s72dPath = join(scratch, "s72d-parity-DESIGN.md");
+      writeFileSync(
+        s72dPath,
+        [
+          "---",
+          "colors:",
+          "  light:",
+          '    primary: "#14243D"',
+          '    background: "#F7F8FA"',
+          '    foreground: "#0F1B2D"',
+          '    components: "#123456"',
+          "  dark:",
+          '    primary: "#E6ECF5"',
+          '    background: "#0A111D"',
+          "---",
+          "# Parity",
+          "",
+        ].join("\n")
+      );
+      const s72dMsgs = auditDesignMd(s72dPath).findings.map((f) => f.message).join("\n");
+      assert.match(s72dMsgs, /Dark palette missing keys:[^\n]*components/, `S-72d: parity names components as missing from the dark palette:\n${s72dMsgs}`);
       assert.doesNotMatch(exportDesignMd(s72bPath, "css"), /--color-(?:hexcomp|strcomp)-components/, "S-72b: a malformed $value is not exported as a components role");
       assert.ok(
         s72bAudit.contrast.checks.some((c) => c.mode === "dark"),

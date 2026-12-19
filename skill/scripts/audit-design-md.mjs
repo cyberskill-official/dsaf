@@ -2024,8 +2024,9 @@ function detectInvalidColors(parsed, allLines) {
       if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k) || Array.isArray(v) || v === null) continue;
       const path = `${prefix}.${k}`;
       const resV = isMap(resNode) ? resNode[k] : undefined;
-      // Value position: under $value, or the value of an unprefixed DTCG leaf (as unwrapDtcgLeaf reads it).
-      const inValue = k === "$value" || (k === "value" && isUnprefixedDtcgLeafCandidate(rawNode));
+      // Value position: under $value, or the value of an unprefixed DTCG leaf below the colors root (as
+      // flattenTokenLeaves/unwrapDtcgLeaf read it; the colors map itself is never unwrapped).
+      const inValue = k === "$value" || (k === "value" && depth > 0 && isUnprefixedDtcgLeafCandidate(rawNode));
       const colorValue = inValue ? isDtcgColorObject(v) : isDtcgColorInGroup(v);
       if (isMap(v) && Object.keys(v).length > 0 && !colorValue) walkColors(v, resV, path, depth + 1);
       else check(path, v, resV, null);
