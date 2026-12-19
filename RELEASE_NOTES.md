@@ -6,7 +6,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ### Fixes
 
-- `dsaf design-md` reads a color group whose role is named `components` (holding a color string) as a group of roles. Before, it took the whole group for one DTCG color object, so a `colors.dark` map with such a role lost every dark role from the contrast palette and the CSS export. Where a map could be a group of roles, it is now a DTCG color only when it has a `colorSpace` or a `components` array; a map under `$value` is always read as a color, so a malformed one is still reported as an invalid color.
+- `dsaf design-md` reads a color group whose role is named `components` (holding a color string) as a group of roles. Before, it took the whole group for one DTCG color object: a `colors.dark` map with such a role got a false `dsaf/design-md-invalid-color` error and lost every dark role from the contrast palette and the CSS and DTCG exports. Where a map could be a group of roles, it is now a DTCG color only when it has a `colorSpace` or a `components` array; a map under `$value`, or the `value` of a DTCG leaf, is always read as a color, so a malformed one is still reported as an invalid color.
 
 ## v2026.12.14 (2026-12-18)
 

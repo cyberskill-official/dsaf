@@ -1027,6 +1027,13 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
           '    $type: "color"',
           "    $value:",
           '      components: "0.55 0.2 260"',
+          "  uComp:",
+          "    value:",
+          '      components: "#123456"',
+          "  value:",
+          '    background: "#000000"',
+          '    foreground: "#EEEEEE"',
+          '    components: "#DDDDDD"',
           "---",
           "# Components Role",
           "",
@@ -1037,10 +1044,13 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.ok(!s72bInvalid.includes("colors.dark"), `S-72b: a components role must not turn colors.dark into one DTCG color: ${JSON.stringify(s72bInvalid)}`);
       assert.ok(s72bInvalid.includes("colors.noSpace.$value"), `S-72b control: a components array without colorSpace is still an invalid DTCG color: ${JSON.stringify(s72bInvalid)}`);
       // Under $value a map is always a color value, so a non-array components is a malformed color, not a role.
-      for (const role of ["hexComp", "strComp"]) {
-        assert.ok(s72bInvalid.includes(`colors.${role}.$value`), `S-72b: ${role}.$value is reported as one invalid color: ${JSON.stringify(s72bInvalid)}`);
-        assert.ok(!s72bInvalid.some((p) => p.startsWith(`colors.${role}.$value.`)), `S-72b: ${role}.$value is not walked as a group: ${JSON.stringify(s72bInvalid)}`);
+      for (const at of ["hexComp.$value", "strComp.$value", "uComp.value"]) {
+        assert.ok(s72bInvalid.includes(`colors.${at}`), `S-72b: ${at} is reported as one invalid color: ${JSON.stringify(s72bInvalid)}`);
+        assert.ok(!s72bInvalid.some((p) => p.startsWith(`colors.${at}.`)), `S-72b: ${at} is not walked as a group: ${JSON.stringify(s72bInvalid)}`);
       }
+      // A group of roles that happens to be keyed `value` is still a group, in the audit and the export alike.
+      assert.ok(!s72bInvalid.some((p) => p === "colors.value" || p.startsWith("colors.value.")), `S-72b: colors.value is a group of roles: ${JSON.stringify(s72bInvalid)}`);
+      assert.match(exportDesignMd(s72bPath, "css"), /--color-value-background:\s*#000000;/i, "S-72b: the colors.value group is exported as roles");
       assert.doesNotMatch(exportDesignMd(s72bPath, "css"), /--color-(?:hexcomp|strcomp)-components/, "S-72b: a malformed $value is not exported as a components role");
       assert.ok(
         s72bAudit.contrast.checks.some((c) => c.mode === "dark"),
