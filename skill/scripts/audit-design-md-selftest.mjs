@@ -1064,14 +1064,22 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
           '    background: "#F7F8FA"',
           '    foreground: "#0F1B2D"',
           '    components: "#123456"',
+          "  $value:",
+          '    components: "#111111"',
+          "  arrNoSpace:",
+          "    components: [0.1, 0.2, 0.3]",
           "---",
           "# Root Value Group",
           "",
         ].join("\n")
       );
       const s72cInvalid = auditDesignMd(s72cPath).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
-      assert.deepEqual(s72cInvalid, [], `S-72c: colors.value under the root is a group in the audit as in the export: ${JSON.stringify(s72cInvalid)}`);
-      assert.match(exportDesignMd(s72cPath, "css"), /--color-value-components:\s*#123456;/i, "S-72c: the root colors.value group is exported as roles");
+      // Under the root, value and $value are groups in the audit as in the export; a components array without
+      // colorSpace in group position is still one invalid DTCG color.
+      assert.deepEqual(s72cInvalid, ["colors.arrNoSpace"], `S-72c: root value/$value are groups, arrNoSpace is invalid: ${JSON.stringify(s72cInvalid)}`);
+      const s72cCss = exportDesignMd(s72cPath, "css");
+      assert.match(s72cCss, /--color-value-components:\s*#123456;/i, "S-72c: the root colors.value group is exported as roles");
+      assert.match(s72cCss, /components:\s*#111111;/i, "S-72c: the root colors.$value group is exported as roles");
       // isDtcgLeaf: a light palette with a `components` role is a palette, so light/dark parity still runs.
       const s72dPath = join(scratch, "s72d-parity-DESIGN.md");
       writeFileSync(
