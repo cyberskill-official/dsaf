@@ -999,6 +999,140 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const s72Invalid = auditDesignMd(s72Path).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
       assert.deepEqual(s72Invalid.map((f) => f.path), ["colors.badDtcg.$value"], `S-72: valid oklch object passes, invalid colorSpace fails on $value not .colorSpace: ${JSON.stringify(s72Invalid)}`);
 
+      // S-72b: a palette role named `components` (a color string) keeps its group a group of roles; only a
+      // components array marks a DTCG color, so a malformed DTCG object without colorSpace is still flagged.
+      const s72bPath = join(scratch, "s72b-components-role-DESIGN.md");
+      writeFileSync(
+        s72bPath,
+        [
+          "---",
+          "colors:",
+          '  primary: "#14243D"',
+          '  background: "#F7F8FA"',
+          '  foreground: "#0F1B2D"',
+          "  dark:",
+          '    primary: "#E6ECF5"',
+          '    background: "#0A111D"',
+          '    foreground: "#E9EEF6"',
+          '    components: "#123456"',
+          "  noSpace:",
+          '    $type: "color"',
+          "    $value:",
+          "      components: [0.55, 0.2, 260]",
+          "  hexComp:",
+          '    $type: "color"',
+          "    $value:",
+          '      components: "#123456"',
+          "  strComp:",
+          '    $type: "color"',
+          "    $value:",
+          '      components: "0.55 0.2 260"',
+          "  uComp:",
+          "    value:",
+          '      components: "#123456"',
+          "  value:",
+          '    background: "#000000"',
+          '    foreground: "#EEEEEE"',
+          '    components: "#DDDDDD"',
+          "---",
+          "# Components Role",
+          "",
+        ].join("\n")
+      );
+      const s72bAudit = auditDesignMd(s72bPath);
+      const s72bInvalid = s72bAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
+      assert.ok(!s72bInvalid.includes("colors.dark"), `S-72b: a components role must not turn colors.dark into one DTCG color: ${JSON.stringify(s72bInvalid)}`);
+      assert.ok(s72bInvalid.includes("colors.noSpace.$value"), `S-72b control: a components array without colorSpace is still an invalid DTCG color: ${JSON.stringify(s72bInvalid)}`);
+      // Under $value a map is always a color value, so a non-array components is a malformed color, not a role.
+      for (const at of ["hexComp.$value", "strComp.$value", "uComp.value"]) {
+        assert.ok(s72bInvalid.includes(`colors.${at}`), `S-72b: ${at} is reported as one invalid color: ${JSON.stringify(s72bInvalid)}`);
+        assert.ok(!s72bInvalid.some((p) => p.startsWith(`colors.${at}.`)), `S-72b: ${at} is not walked as a group: ${JSON.stringify(s72bInvalid)}`);
+      }
+      // A group of roles that happens to be keyed `value` is still a group, in the audit and the export alike.
+      assert.ok(!s72bInvalid.some((p) => p === "colors.value" || p.startsWith("colors.value.")), `S-72b: colors.value is a group of roles: ${JSON.stringify(s72bInvalid)}`);
+      assert.match(exportDesignMd(s72bPath, "css"), /--color-value-background:\s*#000000;/i, "S-72b: the colors.value group is exported as roles");
+      // A colors map holding only `value` (plus metadata) is not unwrapped, so colors.value is a group there too.
+      const s72cPath = join(scratch, "s72c-root-value-DESIGN.md");
+      writeFileSync(
+        s72cPath,
+        [
+          "---",
+          "colors:",
+          '  description: "palette"',
+          "  value:",
+          '    primary: "#14243D"',
+          '    background: "#F7F8FA"',
+          '    foreground: "#0F1B2D"',
+          '    components: "#123456"',
+          "  $value:",
+          '    components: "#111111"',
+          "  arrNoSpace:",
+          "    components: [0.1, 0.2, 0.3]",
+          "---",
+          "# Root Value Group",
+          "",
+        ].join("\n")
+      );
+      const s72cInvalid = auditDesignMd(s72cPath).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
+      // Under the root, value and $value are groups in the audit as in the export; a components array without
+      // colorSpace in group position is still one invalid DTCG color.
+      assert.deepEqual(s72cInvalid, ["colors.arrNoSpace"], `S-72c: root value/$value are groups, arrNoSpace is invalid: ${JSON.stringify(s72cInvalid)}`);
+      const s72cCss = exportDesignMd(s72cPath, "css");
+      assert.match(s72cCss, /--color-value-components:\s*#123456;/i, "S-72c: the root colors.value group is exported as roles");
+      assert.match(s72cCss, /components:\s*#111111;/i, "S-72c: the root colors.$value group is exported as roles");
+      // isDtcgLeaf: a light palette with a `components` role is a palette, so light/dark parity still runs.
+      const s72dPath = join(scratch, "s72d-parity-DESIGN.md");
+      writeFileSync(
+        s72dPath,
+        [
+          "---",
+          "colors:",
+          "  light:",
+          '    primary: "#14243D"',
+          '    background: "#F7F8FA"',
+          '    foreground: "#0F1B2D"',
+          '    components: "#123456"',
+          "  dark:",
+          '    primary: "#E6ECF5"',
+          '    background: "#0A111D"',
+          "---",
+          "# Parity",
+          "",
+        ].join("\n")
+      );
+      const s72dMsgs = auditDesignMd(s72dPath).findings.map((f) => f.message).join("\n");
+      assert.match(s72dMsgs, /Dark palette missing keys:[^\n]*components/, `S-72d: parity names components as missing from the dark palette:\n${s72dMsgs}`);
+      assert.doesNotMatch(exportDesignMd(s72bPath, "css"), /--color-(?:hexcomp|strcomp)-components/, "S-72b: a malformed $value is not exported as a components role");
+      assert.ok(
+        s72bAudit.contrast.checks.some((c) => c.mode === "dark"),
+        `S-72b: the dark roles stay in the contrast palette: ${JSON.stringify(s72bAudit.contrast.checks.map((c) => [c.pair, c.mode]))}`
+      );
+
+      // S-72e: pin each group/value decision with one input apiece (an invalid-color list per case: present / absent).
+      const s72eBase = ['  primary: "#14243D"', '  background: "#F7F8FA"', '  foreground: "#0F1B2D"'];
+      const s72eCases = [
+        // value is value position only under an unprefixed DTCG leaf; here brand.value has a sibling, so it is a group.
+        { name: "brand-value-group", lines: [...s72eBase, "  brand:", "    value:", '      components: "#111111"', '      x: "#222222"', '    other: "#333333"'], absent: ["colors.brand.value"] },
+        // value directly under a colors root of only value is never unwrapped, so it is a group.
+        { name: "root-value-only", lines: ["  value:", '    primary: "#14243D"', '    background: "#F7F8FA"', '    components: "#111111"'], absent: ["colors.value"] },
+        // a components map or number is not an array: the dark palette stays a group of roles.
+        { name: "dark-components-map", lines: [...s72eBase, "  dark:", "    components:", '      primary: "#E6ECF5"', '    background: "#0A111D"'], absent: ["colors.dark", "colors.dark.components"], exported: "#E6ECF5" },
+        { name: "dark-components-number", lines: [...s72eBase, "  dark:", "    components: 4", '    background: "#0A111D"'], absent: ["colors.dark"], present: ["colors.dark.components"] },
+      ];
+      for (const c of s72eCases) {
+        const cPath = join(scratch, `s72e-${c.name}-DESIGN.md`);
+        writeFileSync(cPath, ["---", "colors:", ...c.lines, "---", `# ${c.name}`, ""].join("\n"));
+        const inv = auditDesignMd(cPath).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path);
+        for (const p of c.absent) assert.ok(!inv.includes(p), `S-72e ${c.name}: no invalid color at ${p}: ${JSON.stringify(inv)}`);
+        for (const p of c.present || []) assert.ok(inv.includes(p), `S-72e ${c.name}: invalid color at ${p}: ${JSON.stringify(inv)}`);
+        if (c.exported) assert.match(exportDesignMd(cPath, "css"), new RegExp(c.exported, "i"), `S-72e ${c.name}: the nested role ${c.exported} is exported`);
+      }
+      // isDtcgLeaf: a dark DTCG color object (colorSpace + components array) is one color, not a palette missing keys.
+      const s72ePar = join(scratch, "s72e-parity-object-DESIGN.md");
+      writeFileSync(s72ePar, ["---", "colors:", "  light:", '    primary: "#14243D"', '    background: "#F7F8FA"', "  dark:", '    colorSpace: "srgb"', "    components: [0.1, 0.1, 0.1]", "---", "# Parity Object", ""].join("\n"));
+      const s72eParMsgs = auditDesignMd(s72ePar).findings.map((f) => f.message).join("\n");
+      assert.doesNotMatch(s72eParMsgs, /Dark palette missing keys/, `S-72e: a dark DTCG color object is not a palette for parity:\n${s72eParMsgs}`);
+
       // S-73: diffDesignMd regression parity with auditDesignMd.passed (blocking floor vs experimental floor)
       const s73ExpPath = join(scratch, "s73-exp-DESIGN.md");
       const s73BlkPath = join(scratch, "s73-blk-DESIGN.md");

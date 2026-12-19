@@ -1551,7 +1551,7 @@ function isUnprefixedDtcgLeafCandidate(obj) {
 
 export function isDtcgLeaf(val) {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
-  if (isDtcgColorObject(val) || isDtcgDimensionObject(val)) return true;
+  if (isDtcgColorInGroup(val) || isDtcgDimensionObject(val)) return true;
   if (hasOwn(val, "$value")) return true;
   if (isUnprefixedDtcgLeafCandidate(val)) {
     const cand = val.value;
@@ -1651,7 +1651,7 @@ export function flattenTokenLeaves(obj, opts = {}, prefix = "", out = [], depth 
       v !== null &&
       typeof v === "object" &&
       !Array.isArray(v) &&
-      !(stopOnDtcgColor && isDtcgColorObject(v)) &&
+      !(stopOnDtcgColor && (v === rawV ? isDtcgColorInGroup(v) : isDtcgColorObject(v))) &&
       !isDtcgDimensionObject(v)
     ) {
       flattenTokenLeaves(v, opts, path, out, depth + 1);
@@ -1922,6 +1922,12 @@ export function isDtcgColorObject(val) {
   return Boolean(val && typeof val === "object" && !Array.isArray(val) && (hasOwn(val, "colorSpace") || hasOwn(val, "components")));
 }
 
+// Where a map could be a group of roles (not under $value), it is a DTCG color only with a colorSpace or a
+// components array: a role named `components` holding a color string keeps its group a group of roles.
+export function isDtcgColorInGroup(val) {
+  return isDtcgColorObject(val) && (hasOwn(val, "colorSpace") || Array.isArray(val.components));
+}
+
 function designMdColorProblem(val) {
   if (typeof val === "number") return `the number ${val} is not a color; quote a hex value and give it a leading #`;
   if (typeof val === "boolean") return `${val} is not a color`;
@@ -2018,7 +2024,11 @@ function detectInvalidColors(parsed, allLines) {
       if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k) || Array.isArray(v) || v === null) continue;
       const path = `${prefix}.${k}`;
       const resV = isMap(resNode) ? resNode[k] : undefined;
-      if (isMap(v) && Object.keys(v).length > 0 && !isDtcgColorObject(v)) walkColors(v, resV, path, depth + 1);
+      // Value position: under $value, or the value of an unprefixed DTCG leaf, below the colors root (as
+      // flattenTokenLeaves/unwrapDtcgLeaf read it; the colors map itself is never unwrapped).
+      const inValue = depth > 0 && (k === "$value" || (k === "value" && isUnprefixedDtcgLeafCandidate(rawNode)));
+      const colorValue = inValue ? isDtcgColorObject(v) : isDtcgColorInGroup(v);
+      if (isMap(v) && Object.keys(v).length > 0 && !colorValue) walkColors(v, resV, path, depth + 1);
       else check(path, v, resV, null);
     }
   };
