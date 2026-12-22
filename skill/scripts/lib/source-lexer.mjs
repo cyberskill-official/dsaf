@@ -11,6 +11,61 @@ import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTok
 import { openTagSelfCloses } from "./markup-core.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./tailwind-core.mjs";
 
+/**
+ * A small Map keyed by whole source texts, for the caches of this module. The hash of a long string is its length, so a
+ * Map compares the texts of one length in full on every lookup: a file and its copy with the comments blanked cost their
+ * whole common beginning each time. This one remembers where two kept texts of one length differ and looks there first.
+ */
+class TextMap {
+  entries = []; // { s, v }, oldest first
+  marks = [];
+  get size() {
+    return this.entries.length;
+  }
+  find(s) {
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const t = this.entries[i].s;
+      if (t.length === s.length && this.marks.every((p) => t[p] === s[p]) && t === s) return i;
+    }
+    return -1;
+  }
+  has(s) {
+    return this.find(s) !== -1;
+  }
+  get(s) {
+    return this.entries[this.find(s)]?.v;
+  }
+  set(s, v) {
+    const at = this.find(s);
+    if (at !== -1) {
+      this.entries[at].v = v;
+      return;
+    }
+    for (const { s: t } of this.entries) {
+      if (t.length !== s.length || this.marks.some((p) => t[p] !== s[p])) continue;
+      let lo = 0;
+      let hi = s.length;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >>> 1;
+        if (t.slice(lo, mid) === s.slice(lo, mid)) lo = mid;
+        else hi = mid;
+      }
+      this.marks = [lo, ...this.marks].slice(0, 8);
+    }
+    this.entries.push({ s, v });
+  }
+  delete(s) {
+    const at = this.find(s);
+    if (at !== -1) this.entries.splice(at, 1);
+  }
+  clear() {
+    this.entries = [];
+  }
+  keys() {
+    return this.entries.map((e) => e.s).values();
+  }
+}
+
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
 export function classifyCtrlParenAt(
   src,
@@ -607,60 +662,97 @@ export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = l
   const fsRel = str.slice(fsFrom, Math.max(0, lineEnd + 1)).indexOf("//");
   const firstSlash = fsRel === -1 ? -1 : fsFrom + fsRel;
   if (firstSlash === -1 || firstSlash >= lineEnd) return -1;
-  const btIdx = str.indexOf("`", lineStart);
-  const hasBt = btIdx !== -1 && btIdx < lineEnd;
-  const bcCloseIdx = str.indexOf("*/", lineStart);
-  const hasBlockClose = bcCloseIdx !== -1 && bcCloseIdx < lineEnd;
-  const prevBlockOpen = str.lastIndexOf("/*", lineStart);
-  const prevBlockClose = str.lastIndexOf("*/", lineStart);
-  const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevBlockClose;
-  const hasStyleClose = allowJsx && /<\/style\s*>/i.test(str.slice(lineStart, lineEnd));
-  const prevStyleOpen = hasStyleClose ? str.slice(minStart, lineStart).toLowerCase().lastIndexOf("<style") : -1;
-  const prevStyleOpenAbs = prevStyleOpen !== -1 ? minStart + prevStyleOpen : -1;
-  const hasPriorBt = lineStart > minStart && str.lastIndexOf("`", lineStart - 1) >= minStart;
-  const hasPriorJsx = allowJsx && lineStart > minStart && str.lastIndexOf("<", lineStart - 1) >= minStart;
-  const singleSlashIdx = lineStart > minStart ? str.indexOf("/", lineStart) : -1;
-  const hasSlashBeforeComment = singleSlashIdx !== -1 && singleSlashIdx < firstSlash;
   let scanStart = lineStart;
-  if (hasBt || hasBlockClose || maybeInBlock || prevStyleOpenAbs !== -1 || hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
-    if (hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
-      scanStart = minStart;
-    } else {
-      let anchor = Math.max(minStart, lineStart - 4096);
-      if (maybeInBlock && prevBlockOpen < anchor) {
-        anchor = prevBlockOpen;
+  if (lineStart > minStart) {
+    const btIdx = str.indexOf("`", lineStart);
+    const hasBt = btIdx !== -1 && btIdx < lineEnd;
+    const bcCloseIdx = str.indexOf("*/", lineStart);
+    const hasBlockClose = bcCloseIdx !== -1 && bcCloseIdx < lineEnd;
+    const prevBlockOpen = str.lastIndexOf("/*", lineStart);
+    const prevBlockClose = str.lastIndexOf("*/", lineStart);
+    const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevBlockClose;
+    const hasStyleClose = allowJsx && /<\/style\s*>/i.test(str.slice(lineStart, lineEnd));
+    const prevStyleOpen = hasStyleClose ? str.slice(minStart, lineStart).toLowerCase().lastIndexOf("<style") : -1;
+    const prevStyleOpenAbs = prevStyleOpen !== -1 ? minStart + prevStyleOpen : -1;
+    const hasPriorBt = lineStart > minStart && str.lastIndexOf("`", lineStart - 1) >= minStart;
+    const hasPriorJsx = allowJsx && lineStart > minStart && str.lastIndexOf("<", lineStart - 1) >= minStart;
+    const singleSlashIdx = lineStart > minStart ? str.indexOf("/", lineStart) : -1;
+    const hasSlashBeforeComment = singleSlashIdx !== -1 && singleSlashIdx < firstSlash;
+    if (hasBt || hasBlockClose || maybeInBlock || prevStyleOpenAbs !== -1 || hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
+      if (hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
+        scanStart = minStart;
+      } else {
+        let anchor = Math.max(minStart, lineStart - 4096);
+        if (maybeInBlock && prevBlockOpen < anchor) {
+          anchor = prevBlockOpen;
+        }
+        if (prevStyleOpenAbs !== -1 && prevStyleOpenAbs < anchor) {
+          anchor = prevStyleOpenAbs;
+        }
+        if (anchor > minStart) {
+          const prevNl = str.lastIndexOf("\n", anchor);
+          scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
+        } else {
+          scanStart = minStart;
+        }
       }
-      if (prevStyleOpenAbs !== -1 && prevStyleOpenAbs < anchor) {
-        anchor = prevStyleOpenAbs;
-      }
-      if (anchor > minStart) {
-        const prevNl = str.lastIndexOf("\n", anchor);
+    }
+    while (scanStart > minStart) {
+      let prevEnd = scanStart - 1;
+      if (str[prevEnd] === "\n") prevEnd--;
+      if (prevEnd >= minStart && str[prevEnd] === "\r") prevEnd--;
+      if (prevEnd >= minStart && str[prevEnd] === "\\") {
+        const prevNl = str.lastIndexOf("\n", prevEnd);
         scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
       } else {
-        scanStart = minStart;
+        break;
       }
     }
   }
-  while (scanStart > minStart) {
-    let prevEnd = scanStart - 1;
-    if (str[prevEnd] === "\n") prevEnd--;
-    if (prevEnd >= minStart && str[prevEnd] === "\r") prevEnd--;
-    if (prevEnd >= minStart && str[prevEnd] === "\\") {
-      const prevNl = str.lastIndexOf("\n", prevEnd);
-      scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
-    } else {
-      break;
-    }
+  if (lineEnd - scanStart <= 2 * LINE_COMMENT_CP_STEP) return scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx);
+  // The scan from `scanStart` is the same for every end of the line, so a caller that asks about place after place of one
+  // long line would repeat it each time. It is done once, with its state kept every LINE_COMMENT_CP_STEP characters, and a
+  // call goes on from the last state before its own end.
+  let runs = LINE_COMMENT_RUNS_CACHE.get(str);
+  if (!runs) pushLru(LINE_COMMENT_RUNS_CACHE, str, (runs = new Map()));
+  const runKey = allowJsx ? scanStart : -1 - scanStart;
+  let run = runs.get(runKey);
+  if (!run) pushLru(runs, runKey, (run = { scannedTo: scanStart, states: [], comments: [] }));
+  if (lineEnd - run.scannedTo > LINE_COMMENT_CP_STEP) {
+    scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx, run.states.at(-1), run);
+    run.scannedTo = Math.max(run.scannedTo, lineEnd);
   }
-  let q = null;
-  let qInJsxAttr = false;
-  let lastSig = "";
-  const pStack = [];
-  const stack = [];
-  let lastIdent = "";
-  let prevIdent = "";
-  let lastIdentIsMember = false;
-  let sawNewline = false;
+  const from = run.states[countUpTo(run.states, lineEnd, (x) => x.k) - 1];
+  const found = from && run.comments[countUpTo(run.comments, lineStart - 1)];
+  if (found < from?.k) return found;
+  return scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx, from);
+}
+
+const LINE_COMMENT_CP_STEP = 2048;
+const LINE_COMMENT_RUNS_CACHE = new TextMap();
+/** How many entries of a sorted list are at most `max`. */
+function countUpTo(list, max, at = (x) => x) {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (at(list[mid]) <= max) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * The scan of findLineCommentStartOnLine: from `scanStart`, or from the state `from`, to `endAt`. With `run` it answers
+ * nothing: it records the start of every line comment and a copy of its state every LINE_COMMENT_CP_STEP characters, and
+ * takes tokens whole (`lineEnd` is the end of the text), so that a state holds for every end behind it.
+ */
+function scanForLineComment(str, scanStart, lineStart, endAt, allowJsx, from = null, run = null) {
+  const lineEnd = run ? str.length : endAt;
+  let { q, qInJsxAttr, lastSig, lastIdent, prevIdent, lastIdentIsMember, sawNewline } =
+    from || { q: null, qInJsxAttr: false, lastSig: "", lastIdent: "", prevIdent: "", lastIdentIsMember: false, sawNewline: false };
+  const pStack = from ? from.pStack.slice() : [];
+  const stack = from ? from.stack.map((x) => ({ ...x })) : [];
   const resetIdent = () => {
     lastIdent = "";
     prevIdent = "";
@@ -699,7 +791,16 @@ export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = l
     resetIdent();
     sawNewline = false;
   };
-  for (let k = scanStart; k < lineEnd; k++) {
+  const isLineCommentHere = (k) => {
+    if (!run) return k >= lineStart;
+    if (!(run.comments.at(-1) >= k)) run.comments.push(k);
+    return false;
+  };
+  for (let k = from ? from.k : scanStart; k < endAt; k++) {
+    // A state with a very deep stack is not kept: copies of it would cost more than they save.
+    if (run && k - (run.states.at(-1)?.k ?? scanStart) >= LINE_COMMENT_CP_STEP && pStack.length + stack.length <= LINE_COMMENT_CP_STEP) {
+      run.states.push({ k, q, qInJsxAttr, lastSig, lastIdent, prevIdent, lastIdentIsMember, sawNewline, pStack: pStack.slice(), stack: stack.map((x) => ({ ...x })) });
+    }
     const ch = str[k];
     if (q) {
       if (!qInJsxAttr && ch === "\\" && k + 1 < lineEnd) {
@@ -749,7 +850,7 @@ export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = l
         continue;
       }
       if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "/") {
-        if (k >= lineStart) return k;
+        if (isLineCommentHere(k)) return k;
         const nl = str.indexOf("\n", k + 2);
         if (nl === -1 || nl >= lineEnd) return -1;
         sawNewline = true;
@@ -896,7 +997,7 @@ export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = l
       }
     }
     if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "/") {
-      if (k >= lineStart) return k;
+      if (isLineCommentHere(k)) return k;
       const nl = str.indexOf("\n", k + 2);
       if (nl === -1 || nl >= lineEnd) return -1;
       sawNewline = true;
@@ -1001,7 +1102,7 @@ export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = l
 // R14-scanner-4: the index pays off for a source that is asked about many times. The backtick checks ask once about a
 // fresh window of up to 8192 characters before each backtick, and building and caching an index for every window was
 // most of the scan of a file of backticks; such a string takes the direct path of skipWsAndJsCommentsBack (same result).
-const SRC_LINE_SLASH_CACHE = new Map();
+const SRC_LINE_SLASH_CACHE = new TextMap();
 function getLineSlashIndex(s) {
   if (!s || s.length <= 8192) return null;
   let cached = SRC_LINE_SLASH_CACHE.get(s);
@@ -1100,7 +1201,7 @@ function findRcdataCloseRaw(src, bodyStart, tagName) {
   return { closeStart: m.index, closeEnd: m.index + m[0].length };
 }
 
-const TS_BANG_PARENS_CACHE = new Map();
+const TS_BANG_PARENS_CACHE = new TextMap();
 
 function skipTsBangBack(s, pos, minStart, skipLineComments, allowNewlines, allowJsx) {
   if (!Array.isArray(s)) {
@@ -1591,7 +1692,7 @@ function isJsxTagCloseGt(src, gtIdx, minStart = 0) {
   );
 }
 
-const JS_REGEX_FAIL_CACHE = new Map();
+const JS_REGEX_FAIL_CACHE = new TextMap();
 
 function getJsRegexLineFailContext(s, idx, allowJsx) {
   if (typeof s !== "string" || s.length < 128) {
@@ -4819,10 +4920,10 @@ function findInnermostOpenTagAt(markupCtx, idx) {
   return k !== -1 ? { cache, k, tag: sorted[k] } : null;
 }
 
-const CLOSE_SCOPE_CACHE = new Map();
+const CLOSE_SCOPE_CACHE = new TextMap();
 const MAX_CLOSE_SCAN_STEPS = 200_000;
 
-const CLOSE_TAG_MAX_INDEX_CACHE = new Map();
+const CLOSE_TAG_MAX_INDEX_CACHE = new TextMap();
 function hasCloseTagAfter(src, rawTag, afterPos) {
   if (!src || afterPos >= src.length) return false;
   const tagKey = String(rawTag || "").toLowerCase();
@@ -5278,7 +5379,7 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
   return chars.join("");
 }
 
-const OBJ_KEY_POS_CACHE = new Map();
+const OBJ_KEY_POS_CACHE = new TextMap();
 
 function pushLru(map, key, val, limit = 8) {
   if (map.has(key)) map.delete(key);
@@ -6706,9 +6807,28 @@ function isSingleColorFnTokenized(fnName, inner) {
 
 // A Sass or Less value that is no literal, inside a colour function: `$ink`, `colors.$ink`, `@ink`, `@{ink}`, `theme('x')`.
 const PREPROCESSOR_REF_RE = /(?:[\w-]+\.)?\$[A-Za-z_][\w-]*|(?<![\w@])@\{?[A-Za-z_][\w-]*\}?|\btheme\([^()]*\)/g;
+// So is what a project's own Sass or Less function returns for a name: `theme-color("primary")`, `tokens.color(ink)`,
+// `.colors()[ink]`. The functions of CSS, Sass and Less compute with the values they are given, so they are none.
+const PREPROCESSOR_CALL_RE = /(?<![\w.#-])[.#]?[A-Za-z_][\w-]*(?:\.[\w-]+)*\(([^()]*)\)(?:\[[\w-]*\])?/g;
+const BUILT_IN_FN_RE =
+  /^(?:(?:color|math)\.[\w-]+|var|env|attr|url|if|calc|min|max|clamp|round|floor|ceil|abs|sign|mod|rem|pow|sqrt|hypot|log|exp|sin|cos|tan|asin|acos|atan2?|percentage|random|unit|rgba?|hsla?|hsva?|hwb|(?:ok)?(?:lab|lch)|color-mix|light-dark|device-cmyk|gr[ae]y|(?:repeating-)?(?:linear|radial|conic)-gradient|(?:ie-hex-str|argb)|darken|lighten|(?:de)?saturate|spin|adjust-hue|(?:adjust|scale|change|mix|tint|shade|shift|invert)-color|mix|tint|shade|invert|gr[ae]yscale|complement|transparentize|opacify|fade(?:-?in|-?out)?|contrast|multiply|screen|overlay|softlight|hardlight|difference|exclusion|average|negation|red|green|blue|hue|(?:hsv)?(?:saturation|lightness|value)|luma|luminance|alpha|opacity|channel)$/i;
+function replaceTokenCalls(text) {
+  for (let before = null; before !== text; ) {
+    before = text;
+    text = text.replace(PREPROCESSOR_CALL_RE, (call, args, at) => {
+      const name = call.slice(0, call.indexOf("("));
+      // `color(srgb 1 0 0)` is CSS, `color("ink")` is not.
+      const isBuiltIn = BUILT_IN_FN_RE.test(name) || (/^color$/i.test(name) && /^\s*[\w-]+\s+[^\s,]/.test(args));
+      const head = text.slice(0, at);
+      const isArgument = head.split("(").length > head.split(")").length;
+      return isBuiltIn || !isArgument || /#[0-9a-f]{3,8}\b/i.test(args) ? call : "var(--_)";
+    });
+  }
+  return text;
+}
 
 export function isTokenizedColorFn(fnText) {
-  const s = String(fnText || "").replace(PREPROCESSOR_REF_RE, "var(--_)");
+  const s = replaceTokenCalls(String(fnText || "").replace(PREPROCESSOR_REF_RE, "var(--_)"));
   if (!/\bvar\(\s*--/i.test(s)) return false;
   const topBare = replaceBalancedCssVarCalls(maskCssUrlsPreservingLines(s, { onlyWithHash: false }));
   if (/(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(topBare)) {
@@ -6815,9 +6935,8 @@ export const tooDeeplyNestedError = () =>
   Object.assign(new Error(`too-deeply-nested (> ${MAX_MARKUP_NEST_DEPTH} levels)`), { code: "DSAF_TOO_DEEP" });
 
 // A JSX attribute expression that holds a tag is matched again by each enclosing attribute, which doubled the work per
-// level (24 levels did not finish). Nested calls (nestDepth > 0) remember their result for the string being scanned;
-// top-level calls, which is every call in ordinary code, skip the cache.
-const BALANCED_DELIM_CACHE = new Map();
+// level (24 levels did not finish), so results are remembered for the string being scanned.
+const BALANCED_DELIM_CACHE = new TextMap();
 export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = false, stopOnUnmatchedCloseTag = false, isCss = false, nestDepth = 0) {
   let srcEntry = null;
   let modeMap = null;
@@ -7110,7 +7229,7 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
   return failAll();
 }
 
-const JSX_SKIP_CACHE = new Map();
+const JSX_SKIP_CACHE = new TextMap();
 
 export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig = "", minStart = 0) {
   if (s[ltIdx] !== "<" || !isJsxStartAllowedAt(s, ltIdx, lastSig, minStart)) return -1;
@@ -10286,7 +10405,7 @@ export function unwrapStaticJsPropKey(rawKey, findBalFn = null) {
   return k;
 }
 
-const TS_CAST_HINT_CACHE = new Map();
+const TS_CAST_HINT_CACHE = new TextMap();
 
 export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   let l = start;
@@ -11958,7 +12077,7 @@ export function stripTokenBlocksPreservingLines(cssText) {
 
 // C2: callers ask once per finding/rule, so counting newlines from offset 0 each time was quadratic on big files.
 // Large texts get a newline-offset index (kept for the last few texts) and a binary search.
-const LINE_INDEX_CACHE = new Map();
+const LINE_INDEX_CACHE = new TextMap();
 export function offsetToLineAndColumn(text, offset) {
   const s = typeof text === "string" ? text : String(text || "");
   const limit = Math.max(0, Math.min(offset, s.length));

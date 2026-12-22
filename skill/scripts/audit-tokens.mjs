@@ -12135,6 +12135,7 @@ export function scanTarget(targetPath, options = {}) {
             isStyle,
             isSvelte: lowerCf.endsWith(".svelte"),
             allowJsx: allowJsxFile,
+            source: commentFreeRaw,
           });
           if (dynColor.tokenized) {
             if (depth === 0) unresolvedDynamicCount++;

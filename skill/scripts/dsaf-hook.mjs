@@ -9526,6 +9526,8 @@ function pickWorstCaseColorExprValue(innerExpr, allowJsx = false) {
 
 export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
   if (!m || typeof m.text !== "string") return { tokenized: false, displayText: "" };
+  // `rgba(hex("#f00"), .5)`: the strings of a style text are blanked, so the colour in one is read from the source.
+  if (options.source && /[(,]\s*[.#]?[\w.-]+\([^()]*(["'])#(?:[0-9a-f]{3,4}){1,2}\1/i.test(options.source.slice(m.index, m.index + m.text.length))) return { tokenized: false, displayText: m.text };
   if (options.isStyle || !rawSource || m.index < 0 || m.index + m.text.length > rawSource.length) {
     return { tokenized: isTokenizedColorFn(m.text), displayText: m.text };
   }
@@ -21133,21 +21135,50 @@ function blankTemplateEngineComments(raw) {
 // A new inline check goes into the phase that already scans the same surface and tier; see docs/writing-a-rule.md.
 const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'](?:class|style)\s*=\s*[^\s"'>{<=]|\[(?:class|style|ngClass|ngStyle)[\].]/i;
 /**
+ * `style="{% if a == "x" %}…{% endif %}"`: a server template can use the quotes of the attribute in its own tags, where an
+ * HTML reader ends the value. Written with the other quotes in a class or style value; the length stays the same.
+ */
+function requoteTemplateTags(src) {
+  if (!/\{%|\{\{|<%|<\?/.test(src)) return src;
+  const attrRe = /[\s"'](?:class|style)\s*=\s*(["'])/gi;
+  const partRe = /(\{%[^%]{0,300}%\}|\{\{[^{}]{0,300}\}\}|<%[^%]{0,300}%>|<\?(?:(?!\?>)[\s\S]){0,300}\?>)|[^<>]/y;
+  const parts = [];
+  let done = 0;
+  for (let m = attrRe.exec(src); m; m = attrRe.exec(src)) {
+    const from = attrRe.lastIndex;
+    let value = "";
+    let at = from;
+    while (src[at] && src[at] !== m[1]) {
+      partRe.lastIndex = at;
+      const part = partRe.exec(src);
+      if (!part) break;
+      value += part[1] ? part[1].replaceAll(m[1], m[1] === '"' ? "'" : '"') : part[0];
+      at = partRe.lastIndex;
+    }
+    attrRe.lastIndex = Math.max(from, at);
+    if (src[at] !== m[1]) continue;
+    parts.push(src.slice(done, from), value);
+    done = at;
+  }
+  return parts.join("") + src.slice(done);
+}
+/**
  * The attribute forms of a `.html` or `.vue` text that the style rules do not read, written as the ones they do: a value
  * without quotes (`class=p-4`), and Angular's bindings, which are Vue's under other names: `[class]` and `[ngClass]` as
  * `:class`, `[style]` and `[ngStyle]` as `:style`, `[style.color]="x"` as `:style="{color:x}"`. Lines stay the same;
  * `columnOf` gives the column in the original line. In a script with `@Component(`, each text of `styles` becomes a
- * css`…` template. Null when there is nothing to write.
+ * css`…` template, whatever its tag. Null when there is nothing to write.
  */
 export function projectSourceForms(raw, filePath) {
-  const src = String(raw || "");
   const isHtml = isHtmlPath(filePath);
+  const src = isHtml ? requoteTemplateTags(String(raw || "")) : String(raw || "");
+  const isRequoted = src !== String(raw || "");
   const isScript = /\.[cm]?[jt]s$/i.test(String(filePath || ""));
-  if (isScript ? !src.includes("@Component(") : (!isHtml && !/\.vue$/i.test(String(filePath || ""))) || !MARKUP_ATTR_PROJECTION_HINT_RE.test(src)) return null;
+  if (isScript ? !src.includes("@Component(") : (!isHtml && !/\.vue$/i.test(String(filePath || ""))) || (!isRequoted && !MARKUP_ATTR_PROJECTION_HINT_RE.test(src))) return null;
   const edits = []; // { from, to, text } in source order
   if (isScript) {
     // Comments, strings and templates come first, so that text in `template: `…`` is not read as code.
-    const stylesRe = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|@Component\(|(?<![\w$.])styles\s*:\s*(?=[["'`])/g;
+    const stylesRe = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|@Component\(|(?<![\w$.])styles\s*:\s*(?=[["'`]|[\w$.]+`)/g;
     const itemRe = /(?:[\s,[\w$.]|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*(?:`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")/y;
     let inComponent = false;
     for (let m = stylesRe.exec(src); m; m = stylesRe.exec(src)) {
@@ -21163,8 +21194,10 @@ export function projectSourceForms(raw, filePath) {
         const end = itemRe.lastIndex;
         const quote = src[end - 1];
         const from = end - /(`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")$/.exec(it[0])[0].length;
-        if (quote === "`") edits.push({ from, to: from, text: "css" });
-        else if (!/`|\$\{/.test(src.slice(from, end))) edits.push({ from, to: from + 1, text: "css`" }, { from: end - 1, to: end, text: "`" });
+        // A tag that is there (`scss`, `String.raw`) is written as `css`.
+        const tag = /[\w$.]*$/.exec(src.slice(stylesRe.lastIndex, from))[0];
+        if (quote === "`" && tag !== "css") edits.push({ from: from - tag.length, to: from, text: "css" });
+        else if (quote !== "`" && !/`|\$\{/.test(src.slice(from, end))) edits.push({ from, to: from + 1, text: "css`" }, { from: end - 1, to: end, text: "`" });
         stylesRe.lastIndex = end;
       }
     }
@@ -21187,12 +21220,13 @@ export function projectSourceForms(raw, filePath) {
       const prop = whole ? null : /^\[style\.([a-z-]+)\]$/.exec(name)?.[1];
       if (whole) edits.push({ from: at, to: at + a[1].length, text: `:${whole[1]}`.padEnd(a[1].length) });
       else if (prop) {
-        const key = prop.replace(/-([a-z])/g, (m, c) => c.toUpperCase());
+        const q = a[3][0] === '"' ? "'" : '"';
+        const key = prop.startsWith("--") ? q + prop + q : prop.replace(/-([a-z])/g, (m, c) => c.toUpperCase());
         edits.push({ from: at, to: valueAt + 1, text: `:style${a[2]}${a[3][0]}{${key}:` }, { from: end - 1, to: end - 1, text: "}" });
       }
     }
   }
-  if (edits.length === 0) return null;
+  if (edits.length === 0 && !isRequoted) return null;
   const parts = [];
   let old = 0;
   let len = 0;
@@ -26576,6 +26610,7 @@ function scanReflexChecks(ctx) {
         isStyle,
         isSvelte: ext === ".svelte",
         allowJsx: allowJsxForFile,
+        source: cleanComments,
       });
       if (dynColor.tokenized) continue;
       if (hasContainedHexSpan(absIndex, absEnd)) {

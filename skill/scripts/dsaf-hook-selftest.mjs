@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { stableInstallPath } from "./command-manifest.mjs";
-import { findSvgBlockRanges } from "./lib/source-lexer.mjs";
+import { findLineCommentStartOnLine, findSvgBlockRanges } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
@@ -14225,6 +14225,100 @@ export function runSelfTest({
           for (const n of i % 6 === 0 ? [300, 4000] : [300]) scan(source.slice(0, index) + " ".repeat(n) + source.slice(index), file, source.slice(Math.max(0, index - 30), index));
         });
       }
+    }
+  });
+  section("r14-checker-10", () => {
+    // R14-checker-10: on a long line a waiver covers a whole class list, style object or declaration, whatever it holds
+    // (expressions, template tags, strings, url()), and nothing of the next one.
+    {
+      const tw = "dsaf-ignore dsaf/tailwind-arbitrary -- the partner widget has a fixed; pixel <frame>";
+      const hc = "dsaf-ignore dsaf/hardcoded-color -- legacy brand colour; kept for <Partner>";
+      const pad = "flex items-center rounded-md justify-between gap-4";
+      const tsx = (line) => `const a = (<div>\n{/* ${tw} */}\n${line}\n</div>);`;
+      const html = (line) => `<!-- ${tw} -->\n${line}`;
+      const left = (source, file) => {
+        const { active, waived } = scanUiContent(source, file, { tier: "all" });
+        const of = (list) => list.filter((f) => /tailwind-arbitrary|hardcoded-color/.test(f.ruleId)).map((f) => /#\w{6}|\w+-\[[^\]]*\]/.exec(source.split("\n")[f.line - 1].slice(f.column - 1))[0]).join(" ");
+        return `${of(waived)} | ${of(active)}`;
+      };
+      for (const [what, file, source, expected] of [
+        ["cn() object", "a.tsx", tsx(`<div className={cn("${pad} w-[1px]", { "w-[2px]": a, "w-[3px]": b })}><b className="w-[4px]" /></div>`), "w-[1px] w-[2px] w-[3px] | w-[4px]"],
+        ["template", "a.tsx", tsx(`<div className={\`${pad} w-[1px] \${a ? "w-[2px]" : "w-[3px]"}\`}><b className="w-[4px]" /></div>`), "w-[1px] w-[2px] w-[3px] | w-[4px]"],
+        ["two attributes", "a.tsx", tsx(`<Box className={cn("${pad} w-[1px]", { "w-[2px]": a })} iconClassName={cn("w-[3px]", { "w-[4px]": a })} />`), "w-[1px] w-[2px] | w-[3px] w-[4px]"],
+        ["two calls", "a.ts", `// ${tw}\nconst a = cn("${pad} w-[1px]", { "w-[2px]": x }), b = cn("w-[3px]");`, "w-[1px] w-[2px] | w-[3px]"],
+        ["map of class lists", "a.ts", `const b = cva("p-4", { variants: { size: {\n// ${tw}\nsm: "${pad} w-[1px]", lg: "${pad} w-[2px]"\n} } });`, "w-[1px] | w-[2px]"],
+        ["comment after the list", "a.tsx", `const a = <Box className={cn("${pad} w-[1px]", { "w-[2px]": a })} /* ${tw} */ iconClassName={cn("w-[3px]")} />;`, "w-[1px] w-[2px] | w-[3px]"],
+        ["Svelte", "a.svelte", html(`<div class="${pad} w-[1px] {a ? 'w-[2px]' : "w-[3px]"}"><b class="w-[4px]"></b></div>`), "w-[1px] w-[2px] w-[3px] | w-[4px]"],
+        ["Vue", "a.vue", `<template>\n${html(`<div :class="['${pad} w-[1px]', { 'w-[2px]': a < b }]" class="w-[3px]"></div>`)}\n</template>`, "w-[1px] w-[2px] | w-[3px]"],
+        ["Jinja", "a.html", html(`<div class="${pad} w-[1px] {% if a == "x" %}w-[2px]{% endif %}"><b class="w-[3px]"></b></div>`), "w-[1px] w-[2px] | w-[3px]"],
+        ["Sass", "a.scss", `/* ${hc} */\n.a { background: linear-gradient(to right, #111111, #{$x}, #222222), url("data:image/svg+xml;utf8,<svg>"), #333333; color: #444444; }`, "#111111 #222222 #333333 | #444444"],
+        ["styled", "a.tsx", `const A = styled.div\`\n  /* ${hc} */\n  background: linear-gradient(to right, #111111, \${(p) => p.c}, #222222, \${({ a }) => a.b}); color: #333333;\n\`;`, "#111111 #222222 | #333333"],
+        ["style object", "a.tsx", `const a = (<div>\n{/* ${hc} */}\n<b title="padding padding" style={{ color: a ? "#111111" : "#222222", ...(b ? { background: "#333333" } : {}) }}><i style={{ color: "#444444" }} /></b></div>);`, "#111111 #222222 #333333 | #444444"],
+      ]) assert.equal(left(source, file), expected, `R14-checker-10 ${what}`);
+    }
+  });
+  section("r14-checker-11", () => {
+    // R14-checker-11: a tag that `styles` of an Angular component has already is not written twice (`csscss`).
+    {
+      const css = "button { outline: none; color: #111111 }";
+      for (const styles of [`[css\`${css}\`]`, `[S, scss\`${css}\`]`, `[String.raw\`${css}\`]`, `String.raw\`${css}\``, `css\`${css}\``, `[/* css */ \`${css}\`]`, `[\`${css}\`]`]) {
+        const source = `@Component({ selector: "a", styles: ${styles} }) class A {}`;
+        const got = scanUiContent(source, "a.component.ts", { tier: "all" }).active.map((f) => `${f.ruleId} ${source.slice(f.column - 1, f.column + 6)}`).sort();
+        assert.deepEqual(got, ["dsaf/hardcoded-color #111111", "dsaf/no-outline-none-naked outline"], `R14-checker-11 ${styles}`);
+      }
+    }
+  });
+  section("r14-checker-12", () => {
+    // R14-checker-12: a project's own color function is a reference; a literal in it, or in a built-in function, is not.
+    {
+      const count = (value, file = "a.scss") => scanUiContent(`.a { box-shadow: 0 0 0 1px ${value}; }`, file, { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length;
+      for (const value of ['rgba(theme-color("primary"), .5)', "rgba(color('gray-500'), .5)", "rgba(tokens.color(ink), .5)", "rgba(palette(blue, 500), .5)", "rgba(theme-color(map.get(a, 'x')), .5)", "rgba(darken(theme-color('x'), 5%), .5)"]) assert.equal(count(value), 0, `R14-checker-12 ${value}`);
+      for (const value of ["rgba(.colors()[ink], .5)", "rgba(#ns.colors()[ink], .5)"]) assert.equal(count(value, "a.less"), 0, `R14-checker-12 ${value}`);
+      for (const value of ["rgba(darken(#f00, 5%), .5)", "rgba(darken(red, 5%), .5)", "rgba(color(srgb 1 0 0), .5)", "rgba(theme-color(#ff0000), .5)", 'rgba(hex("#f00"), .5)', "rgba(foo(rgb(1, 2, 3)), .5)", "rgba(255, 0, 0, alpha-of('x'))", "rgba(calc(1 + 2), 0, 0, 1)", "rgba(red, .5)"]) assert.equal(count(value), 1, `R14-checker-12 literal: ${value}`);
+    }
+  });
+  section("r14-checker-13", () => {
+    // R14-checker-13: Angular's `[style.--brand]` sets a custom property, as Vue's `:style="{'--brand': …}"` does.
+    {
+      const count = (source, file) => scanUiContent(source, file, { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length;
+      assert.equal(count(`<p [style.--brand]="'#111111'">x</p>`, "a.component.html"), 0, "R14-checker-13");
+      assert.equal(count(`<p [style.--brand]='"#111111"'>x</p>`, "a.component.html"), 0, "R14-checker-13 other quotes");
+      assert.equal(count(`<p [style.background-color]="'#111111'">x</p>`, "a.component.html"), 1, "R14-checker-13 property");
+    }
+  });
+  section("r14-checker-14", () => {
+    // R14-checker-14: a template tag in a style value can use the quotes of the attribute, as in a class value.
+    {
+      const at = (source) => scanUiContent(source, "a.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => source.slice(f.column - 1, f.column + 6)).join(" ");
+      assert.equal(at(`<p style="{% if a == "x" %}color:#111111{% else %}color:#222222{% endif %}; background:#333333">x</p>`), "#111111 #222222 #333333", "R14-checker-14 Jinja");
+      assert.equal(at(`<p style='{% if a == 'x' %}color:#111111{% endif %}'>x</p>`), "#111111", "R14-checker-14 single quotes");
+      assert.equal(at(`<p style="{{#if (eq a "x")}}color:#111111{{/if}}">x</p>`), "#111111", "R14-checker-14 Handlebars");
+      assert.equal(at(`<p class="{% if a == "x" %}b{% endif %}" style="color:#111111">x</p>`), "#111111", "R14-checker-14 after a class");
+      assert.equal(at(`<p title="style=" data-a="{% if a == "x" %}color:#111111{% endif %}">x</p>`), "", "R14-checker-14 another attribute");
+    }
+  });
+  section("r14-checker-15", () => {
+    // R14-checker-15: the search for a line comment went back to the start of a one-line file from place after place.
+    {
+      const minified = (n, tag) => `var u="https://example.com/${tag}";${Array.from({ length: n }, (_, i) => `function f${i}(e,t){return e<t?{a:!e,b:"x"}:/a/.test(e)?t(e[${i}]):null}`).join("")}`;
+      assertGrowth("R14-checker-15 one-line script", (n, attempt) => {
+        const source = minified(n, attempt);
+        return () => scanUiContent(source, "a.js", { tier: "all" });
+      }, 150, 1200);
+      // The same answer as a scan from the start, also behind a place where the scan was resumed.
+      const line = `${minified(200, "a")}// end "x" // y`;
+      const start = line.indexOf("// end");
+      for (const end of [500, 5000, start, start + 1, start + 2, line.length]) assert.equal(findLineCommentStartOnLine(line, 0, end), end > start + 1 ? start : -1, `R14-checker-15 at ${end}`);
+    }
+  });
+  section("r14-checker-16", () => {
+    // R14-checker-16: two texts of one length (a file and its copy without comments) are compared in full on every lookup.
+    {
+      const list = (n, tag) => `export function L${tag}({ t }) {\n  return (\n  <section>\n${Array.from({ length: n }, (_, i) => `    <Card key={${i}} title={t("card.${i}")} onClick={() => open({ id: ${i} })} />\n`).join("")}  </section>\n  );\n}\nexport const X = "a";\n// end\n`;
+      assertGrowth("R14-checker-16 markup with a comment at the end", (n, attempt) => {
+        const source = list(n, attempt);
+        return () => scanUiContent(source, "a.tsx", { tier: "all" });
+      }, 1500, 12000);
     }
   });
 

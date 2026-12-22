@@ -1655,15 +1655,8 @@ export function isBoilerplateReason(reason) {
   return new Set(trimmed.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")).size < 4;
 }
 
-export function parseInlineIgnores(raw, options = {}) {
-  const s = String(raw || "");
-  const filePathStr = String(options?.filePath || "");
-  const hasScriptJsxTag = hasJsxScriptTag(s);
-  const allowJsxBraces =
-    (!/\.(?:css|scss|sass|less|html?|vue)$/i.test(filePathStr) ||
-      (/\.(?:vue|html?)$/i.test(filePathStr) && hasScriptJsxTag)) &&
-    !isNonJsxTypeScriptPath(filePathStr);
-  const directives = [];
+/** How the comments of a file are read, by its extension. */
+function commentScanOptions(filePathStr, options) {
   const lowerFp = filePathStr.toLowerCase();
   const isCssOnlyFile = /\.(?:css|scss|sass|less|pcss|postcss)$/i.test(lowerFp);
   const sfcScanOpts = /\.(?:html?|htm)$/i.test(lowerFp)
@@ -1681,6 +1674,19 @@ export function parseInlineIgnores(raw, options = {}) {
         ...(options?.allowJsx !== undefined ? { allowJsx: Boolean(options.allowJsx) } : {}),
         filePath: filePathStr,
       };
+  return { lowerFp, isCssOnlyFile, sfcScanOpts };
+}
+
+export function parseInlineIgnores(raw, options = {}) {
+  const s = String(raw || "");
+  const filePathStr = String(options?.filePath || "");
+  const hasScriptJsxTag = hasJsxScriptTag(s);
+  const allowJsxBraces =
+    (!/\.(?:css|scss|sass|less|html?|vue)$/i.test(filePathStr) ||
+      (/\.(?:vue|html?)$/i.test(filePathStr) && hasScriptJsxTag)) &&
+    !isNonJsxTypeScriptPath(filePathStr);
+  const directives = [];
+  const { lowerFp, isCssOnlyFile, sfcScanOpts } = commentScanOptions(filePathStr, options);
   const { cleaned, tokens } = scanCommentsPreservingLines(s, true, false, sfcScanOpts);
   const allTokens = [...(tokens || [])];
   const seenStarts = new Set(allTokens.map((t) => t.start));
@@ -2734,6 +2740,131 @@ function normalizeRuleId(rawRuleId) {
 }
 
 const LONG_WAIVER_LINE_CHARS = 80;
+const CLASS_OR_STYLE_NAME_RE = /(?:^|[:.[])(?:ng)?(?:[cC]lass(?:Name|:list)?|([sS]tyle))\]?$|[a-z](?:Class(?:Name)?|(Style))\]?$/;
+const CLASS_HELPER_BEFORE_RE = /(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)$/;
+const KEYWORD_BEFORE_RE = /(?:^|[^\w$.])(?:return|case|default|else|typeof|in|of|new|await|yield|void|delete|throw|from|import)$/;
+const TEMPLATE_TAG_ENDS = { "${": "}", "#{": "}", "@{": "}", "{%": "%}", "{{": "}}", "<%": "%>", "<?": "?>" };
+/**
+ * Where a declaration, a style object or a class list ends in a source with its comments blanked: at the `;` `{` `}` `<` of
+ * the text. What is nested has a scope of its own: a string, a `url(…)`, an interpolation, a template tag, and the value of a
+ * class or style attribute or of a class helper call (a "list"), in which braces end nothing. An end counts between two
+ * places only when its scope holds one of them. Returns `endsBetween(a, b)`, the ends that count from a up to b. Two kinds
+ * are marked, for the caller to skip: `edge`, where a list begins or ends, and `entry`, the `,` before the next key of an
+ * object (a map of class lists).
+ */
+function scanUnitEnds(code) {
+  const ends = []; // { at, scope, kind }, in source order
+  const stack = [{ kind: "root", start: -1, end: Infinity, list: "" }];
+  let top = stack[0];
+  const mark = (at, kind = "", scope = top) => ends.push({ at, scope, kind });
+  const open = (kind, start, props) => {
+    const isList = !top.list && props?.list;
+    stack.push((top = { kind, start, end: Infinity, list: top.list, ...props }));
+    if (isList) mark(start, "edge");
+  };
+  // Closes the scope at this depth and what is open in it.
+  const close = (depth, at) => {
+    while (stack.length > depth) {
+      const scope = stack.pop();
+      scope.end = at;
+      if (scope.list && !stack[stack.length - 1].list) mark(at, "edge", scope);
+    }
+    top = stack[depth - 1];
+  };
+  const tokenRe =
+    /\\[\s\S]|(?<=[=(,:!&|?;{}]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[<])+\/|&(?:amp|quot|apos|lt|gt|nbsp|#\w+);|[$#@]\{|\{[%{]|<[%?]|[%?]>|%\}|\}\}|\burl\(\s*["']?|["'`{}();<=,\n]/g;
+  const nextEntryRe = /,\s*(?:[\w$]+|"[\w-]+"|'[\w-]+')\s*:/y;
+  // An expression in a class or style value in quotes; it can hold the same quotes (Svelte, Handlebars).
+  const quotedExprRe = /\{[^{}<\n]*(?:\{[^{}<\n]*\}[^{}<\n]*)*\}/y;
+  const before = (at, n) => code.slice(Math.max(0, at - n), at);
+  for (let m = tokenRe.exec(code); m; m = tokenRe.exec(code)) {
+    const at = m.index;
+    if (m[0][0] === "\\") continue;
+    if (top.kind === "tag" || top.kind === "url") {
+      if (m[0].startsWith(top.close) || (top.kind === "url" && m[0] === "\n")) {
+        // The `)` after the quote of `url("…")` belongs to it.
+        const rest = top.kind === "url" && top.close !== ")" ? /^\s*\)/.exec(code.slice(at + 1, at + 20)) : null;
+        tokenRe.lastIndex = at + top.close.length + (rest ? rest[0].length : 0);
+        close(stack.length - 1, at);
+      } else tokenRe.lastIndex = at + 1;
+      continue;
+    }
+    const inText = top.kind === "text";
+    if (m[0][0] === "&" || m[0] === "%}" || m[0] === "%>" || m[0] === "?>") continue;
+    if (m[0][0] === "/") {
+      if (inText) tokenRe.lastIndex = at + 1;
+      continue;
+    }
+    if (m[0].startsWith("url(")) {
+      open("url", at, { close: /["']$/.exec(m[0])?.[0] || ")" });
+      continue;
+    }
+    // `style={{ … }}` and `=> {{` are code; any other `{{` is a template tag.
+    const tagEnd = m[0] === "{{" && !inText && /[=>){};]\s*$/.test(before(at, 8)) ? null : TEMPLATE_TAG_ENDS[m[0]];
+    if (tagEnd) {
+      if (tagEnd === "}") open("{", at, { interpolation: true });
+      else open("tag", at, { close: tagEnd });
+      continue;
+    }
+    const ch = m[0][0];
+    tokenRe.lastIndex = at + 1;
+    if (inText && ch === top.close) close(stack.length - 1, at);
+    else if (ch === "\n") {
+      if (inText && top.close !== "`" && !top.isValue) close(stack.length - 1, at);
+    } else if (ch === "=") {
+      const value = /^=\s*([^\s=>])/.exec(code.slice(at, at + 40));
+      const name = value && /[\w$[\]:.@-]+\s*$/.exec(before(at, 80));
+      if (!name || !/["'`{]/.test(value[1]) || (inText && value[1] === top.close)) continue;
+      const known = CLASS_OR_STYLE_NAME_RE.exec(name[0].trim());
+      const from = at + value[0].length - 1;
+      if (value[1] === "{" && !known && !top.list) mark(from);
+      open(value[1] === "{" ? "{" : "text", from, { close: value[1], isValue: true, ...(known && !top.list ? { list: known[1] || known[2] ? "style" : "class" } : {}) });
+      tokenRe.lastIndex = from + 1;
+    } else if (ch === ",") {
+      nextEntryRe.lastIndex = at;
+      if (top.kind === "{" && !top.list && nextEntryRe.test(code)) mark(at, "entry");
+    } else if (ch === ";" || ch === "<") {
+      if (!top.list || (ch === ";" && top.list === "style")) mark(at);
+    } else if (inText) {
+      if ((ch === "{" || ch === "}") && !top.list) mark(at);
+      quotedExprRe.lastIndex = at;
+      if (ch === "{" && top.list && quotedExprRe.test(code)) tokenRe.lastIndex = quotedExprRe.lastIndex;
+    } else if (ch === "{") {
+      if (!top.list) mark(at);
+      open("{", at);
+    } else if (ch === "}") {
+      let d = stack.length - 1;
+      while (stack[d].kind === "(") d--;
+      const { interpolation, list } = stack[d];
+      if (d > 0) close(d, at);
+      if (!interpolation && !list) mark(at);
+    } else if (ch === "(") {
+      const isHelper = !top.list && CLASS_HELPER_BEFORE_RE.test(before(at, 12));
+      open("(", at, isHelper ? { list: "class" } : {});
+    } else if (ch === ")") {
+      if (top.kind === "(") close(stack.length - 1, at);
+    } else if (ch !== "'" || !/\w$/.test(before(at, 1)) || !/\w/.test(code[at + 1] || "") || KEYWORD_BEFORE_RE.test(before(at, 10))) {
+      // (An apostrophe within a word is text.)
+      open("text", at, { close: ch });
+    }
+  }
+  return (a, b) => {
+    let lo = 0;
+    let hi = ends.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ends[mid].at < a) lo = mid + 1;
+      else hi = mid;
+    }
+    const out = [];
+    for (; lo < ends.length && ends[lo].at < b; lo++) {
+      const { scope } = ends[lo];
+      if (scope.start <= a || scope.end >= b) out.push(ends[lo]);
+    }
+    return out;
+  };
+}
+
 export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const directives = parseInlineIgnores(rawContent, { filePath });
   const evaluatedRules = options.evaluatedRules
@@ -2829,10 +2960,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     eslintDirs.length > 0 && Number.isInteger(line) ? eslintDirs.find((d) => d.ruleId === ruleId && line >= d.from && line <= d.to) || null : null;
   // A directive waives by line, which on a minified line reached every selector and tag of the file. On a line with more
   // than LONG_WAIVER_LINE_CHARS characters of code (directive comments not counted) it reaches one declaration, style object
-  // or class list instead: the findings of one rule form groups, two neighbours being in one group when the source between
-  // their columns has none of `;` `{` `}` `<`. A directive on the line waives the first group after the comment (the last
-  // one, for a trailing comment); a directive above the line waives the first group. Shorter lines, a line with one group,
-  // and a finding without a column keep the whole-line rule. docs/configuration.md states the number.
+  // or class list instead: the findings of one rule form groups, two neighbours being in one group when scanUnitEnds has no
+  // end between their columns. A directive on the line waives the first group after the comment (the last one, for a trailing
+  // comment); a directive above the line waives the first group. Shorter lines, a line with one group, and a finding without a
+  // column keep the whole-line rule. docs/configuration.md states the number.
   const findingLine = (f) => {
     const parsedLine = typeof f.line === "string" && /^\s*\d+\s*$/.test(f.line) ? Number(f.line.trim()) : f.line;
     return Number.isInteger(parsedLine) && parsedLine >= 1 ? parsedLine : f.line;
@@ -2844,32 +2975,28 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       if (hasColumn(f)) pushDirSlot(colsByRuleLine, `${normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "")}:${findingLine(f)}`, f.column);
     }
   }
-  let rawLines = null;
-  let commentsByLine = null;
-  // The text of a line with the directive comments on it blanked, so that a reason holding `;` or `<` splits no group.
-  const codeOfLine = (line) => {
-    if (!rawLines) {
-      rawLines = String(rawContent || "").split(/\r?\n/);
-      commentsByLine = new Map();
-      for (const d of directives) {
-        pushDirSlot(commentsByLine, d.line, d);
-        if (d.endLine !== d.line) pushDirSlot(commentsByLine, d.endLine, d);
+  // The source with the directive comments in it blanked, so that a reason holding `;` or `<` ends nothing. `code` has the
+  // other comments blanked too.
+  let source = null;
+  const readSource = () => {
+    const raw = String(rawContent || "");
+    const starts = [0];
+    for (let p = raw.indexOf("\n"); p !== -1; p = raw.indexOf("\n", p + 1)) starts.push(p + 1);
+    const spans = mergeSortedSpans(directives.map((d) => [starts[d.line - 1] + d.startCol - 1, starts[d.endLine - 1] + d.endCol - 1]).sort((x, y) => x[0] - y[0]));
+    const blankDirectives = (text) => {
+      const parts = [];
+      let at = 0;
+      for (const [a, b] of spans) {
+        parts.push(text.slice(at, a), text.slice(a, b).replace(/[^\n]/g, " "));
+        at = b;
       }
-    }
-    const text = rawLines[line - 1] || "";
-    const parts = [];
-    let at = 0;
-    for (const d of [...(commentsByLine.get(line) || [])].sort((x, y) => x.startCol - y.startCol)) {
-      const a = Math.max(at, line === d.line ? d.startCol - 1 : 0);
-      const b = Math.min(text.length, line === d.endLine ? d.endCol - 1 : text.length);
-      if (b <= a) continue;
-      parts.push(text.slice(at, a), " ".repeat(b - a));
-      at = b;
-    }
-    return parts.length > 0 ? parts.join("") + text.slice(at) : text;
+      return parts.join("") + text.slice(at);
+    };
+    const text = blankDirectives(raw);
+    const code = blankDirectives(scanCommentsPreservingLines(raw, true, false, commentScanOptions(String(filePath || ""), {}).sfcScanOpts).cleaned);
+    return { text, starts, code, endsBetween: null };
   };
   const groupsCache = new Map();
-  const waivedGroup = new Map(); // directive, rule and line -> the group it waives
   const findingGroups = (ruleId, line) => {
     const key = `${ruleId}:${line}`;
     let groups = groupsCache.get(key);
@@ -2877,40 +3004,57 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     groups = [];
     const cols = [...new Set(colsByRuleLine.get(key) || [])].sort((a, b) => a - b);
     if (cols.length > 1) {
-      const text = codeOfLine(line);
-      if (text.replace(/\s+/g, " ").length > LONG_WAIVER_LINE_CHARS) for (const col of cols) {
-        const last = groups[groups.length - 1];
-        if (last && !/[;{}<]/.test(text.slice(last[1] - 1, col - 1))) last[1] = col;
-        else groups.push([col, col]);
+      source ??= readSource();
+      const lineStart = source.starts[line - 1] ?? source.text.length;
+      const text = source.text.slice(lineStart, (source.starts[line] ?? source.text.length + 1) - 1);
+      if (text.trim().replace(/\s+/g, " ").length > LONG_WAIVER_LINE_CHARS) {
+        const isClassRule = ruleId.includes("tailwind");
+        source.endsBetween ??= scanUnitEnds(source.code);
+        for (const col of cols) {
+          const last = groups[groups.length - 1];
+          const ends = last && source.endsBetween(lineStart + last[1] - 1, lineStart + col - 1);
+          if (ends && !ends.some((e) => e.kind !== "entry" || isClassRule)) last[1] = col;
+          else groups.push([col, col]);
+        }
       }
     }
     groupsCache.set(key, groups);
     return groups;
   };
-  const directiveCovers = (d, ruleId, line, f) => {
-    if (!hasColumn(f)) return true;
-    const groups = findingGroups(ruleId, line);
-    if (groups.length < 2) return true;
-    const key = `${dirOrder.get(d)}:${ruleId}:${line}`;
-    let group = waivedGroup.get(key);
-    if (!group) {
-      const commentEnd = line === d.endLine ? d.endCol : Infinity;
-      // Directly after a declaration (`color: #fff; /* … */`) or a style object (`style={{ color: "#fff" }} /* … */`), with
-      // nothing but its end in between, the comment is about that one; anywhere else it is about the next.
-      const before = d.isInline && line === d.line ? groups.findLast((g) => g[1] < d.startCol) : null;
-      const isAfter = before && /^[^;{}<]*(?:;|["'`]\s*,?\s*\}\})?\s*\{?$/.test((rawLines[line - 1] || "").slice(before[1] - 1, d.startCol - 1));
-      group = (d.isInline ? (isAfter && before) || groups.find((g) => g[1] >= commentEnd) || groups.at(-1) : null) || groups[0];
-      waivedGroup.set(key, group);
+  // The group that a directive waives on a line with more than one.
+  const groupOf = (d, line, groups) => {
+    const commentEnd = line === d.endLine ? d.endCol : Infinity;
+    // Directly after a declaration (`color: #fff; /* … */`) or a style object (`style={{ color: "#fff" }} /* … */`), with
+    // nothing but its end in between, the comment is about that one; anywhere else it is about the next.
+    const before = d.isInline && line === d.line ? groups.findLast((g) => g[1] < d.startCol) : null;
+    let isAfter = false;
+    if (before) {
+      const from = source.starts[line - 1] + before[1] - 1;
+      const to = source.starts[line - 1] + d.startCol - 1;
+      const ends = new Set(source.endsBetween(from, to).filter((e) => !e.kind).map((e) => e.at - from));
+      const between = source.text.slice(from, to).replace(/[;{}<]/g, (c, at) => (ends.has(at) ? c : " "));
+      isAfter = /^[^;{}<]*(?:;|["'`]\s*,?\s*\}\})?\s*\{?$/.test(between);
     }
-    return f.column >= group[0] && f.column <= group[1];
+    return (d.isInline ? (isAfter && before) || groups.find((g) => g[1] >= commentEnd) || groups.at(-1) : null) || groups[0];
   };
+  const waivedGroups = new Map(); // groups of a line -> each directive asked about -> its group
   const findMatchingDirective = (ruleId, line, f) => {
     const exact = dirByRuleLine.get(`${ruleId}:${line}`);
-    let best = (exact && exact.find((d) => directiveCovers(d, ruleId, line, f))) || null;
     const longCands = longDirsByRule.get(ruleId);
+    if (!exact && !longCands) return null;
+    const groups = hasColumn(f) ? findingGroups(ruleId, line) : [];
+    let byDirective = waivedGroups.get(groups);
+    if (!byDirective) waivedGroups.set(groups, (byDirective = new Map()));
+    const covers = (d) => {
+      if (groups.length < 2) return true;
+      let group = byDirective.get(d);
+      if (!group) byDirective.set(d, (group = groupOf(d, line, groups)));
+      return f.column >= group[0] && f.column <= group[1];
+    };
+    let best = (exact && exact.find(covers)) || null;
     if (longCands) {
       for (const d of longCands) {
-        if (((line >= d.line && line <= d.endLine) || d.targetLine === line) && directiveCovers(d, ruleId, line, f)) {
+        if (((line >= d.line && line <= d.endLine) || d.targetLine === line) && covers(d)) {
           if (!best || dirOrder.get(d) < dirOrder.get(best)) best = d;
           break;
         }
