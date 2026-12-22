@@ -7210,7 +7210,7 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
       });
       if (!res.passed) {
         violations.push({ label: t.label, ...res });
-        findings.push(...res.findings);
+        for (const item of res.findings) findings.push(item);
       }
     }
   } finally {
@@ -9807,7 +9807,7 @@ export async function auditFocusNotObscured(page, opts = {}) {
           obscuredPct: res.obscuredPct,
           coveringElements: res.coveringElements,
         });
-        findings.push(...res.findings.map((f) => ({ ...f, engine: "dsaf", selector: rec.selector, message: rec.how === "focus" ? f.message : `${f.message} Seen when the control is ${rec.how} with nearest-edge scrolling (Firefox, Safari).` })));
+        for (const item of res.findings.map((f) => ({ ...f, engine: "dsaf", selector: rec.selector, message: rec.how === "focus" ? f.message : `${f.message} Seen when the control is ${rec.how} with nearest-edge scrolling (Firefox, Safari).` }))) findings.push(item);
       }
     }
   } finally {
@@ -14252,7 +14252,7 @@ async function main() {
           throw new Error(`Storybook index file not found: ${absSb}`);
         }
         const sbUrls = await resolveStorybookUrls(args.storybook, args.maxStories, args.shard);
-        targets.push(...sbUrls);
+        for (const item of sbUrls) targets.push(item);
       }
     }
     const isCdpAttachedArg = Boolean(args.cdp);
@@ -14321,7 +14321,7 @@ async function main() {
   if (args.storybook && /^https?:\/\//i.test(args.storybook)) {
     try {
       const sbUrls = await resolveStorybookUrls(args.storybook, args.maxStories, args.shard);
-      targets.push(...sbUrls);
+      for (const item of sbUrls) targets.push(item);
       urlsOrFiles = Boolean(args.cdp) ? ["cdp://attached-target"] : collectHtmlFiles(targets);
     } catch (err) {
       console.error(`Error: ${runtimeErr(err)}`);
@@ -15192,8 +15192,8 @@ async function main() {
             hoverFails.length === 0 &&
             axeViolations.every((v) => v.gate === false);
           const chan = stateChannelFindings({ state: m.name, geom, hoverFails, axeViolations, axeIncomplete });
-          stateFindings.push(...chan.findings);
-          stateNeedsReview.push(...chan.needsReview);
+          for (const item of chan.findings) stateFindings.push(item);
+          for (const item of chan.needsReview) stateNeedsReview.push(item);
 
           if (!ok) {
             fileRes.passed = false;
@@ -15263,7 +15263,7 @@ async function main() {
         if (resolvedBrandPath) {
           const brandDrift = evaluateBrandAgainstDesignMd(craftBrandRes.brandSnapshot, resolvedBrandPath);
           fileRes.brandDrift = brandDrift;
-          fileRes.findings.push(...brandDrift.findings);
+          for (const item of brandDrift.findings) fileRes.findings.push(item);
           if (!brandDrift.passed) {
             fileRes.passed = false;
             report.allPassed = false;

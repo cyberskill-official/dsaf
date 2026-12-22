@@ -3055,15 +3055,28 @@ function selfTestGateNotices(root) {
     const viaHook = spawnSync(process.execPath, [hook, "check", join(root, dir), "--sarif", at("h.sarif"), ...flags], { encoding: "utf8" });
     assert.equal(viaHook.status, status, `${dir}: ${viaHook.stderr}`);
     const junit = readFileSync(at("j.xml"), "utf8");
+    // R14-release-9: --github and the Markdown report give the same reason, before any finding, and the way out.
+    const github = [[pipeline], [hook, "check"]].map((cmd) => spawnSync(process.execPath, [...cmd, join(root, dir), "--github", ...flags], { encoding: "utf8" }).stdout);
     const docs = [readFileSync(at("p.sarif"), "utf8"), viaStdout.stdout, readFileSync(at("h.sarif"), "utf8")].map((t) => JSON.parse(t).runs[0]);
     if (!notice) {
       assert.match(junit, /tests="1" failures="0">\n.*\n\s*<testcase classname="DSAF" name="no findings"\/>/);
       for (const run of docs) assert.equal(run.invocations, undefined);
+      for (const out of github) assert.doesNotMatch(out, /DSAF gate/);
+      assert.doesNotMatch(res.stdout, /not analysed/);
       continue;
     }
     const [id, kind, message] = notice;
     assert.match(junit, kind === "error" ? /<testsuites [^>]*failures="0" errors="1">/ : /<testsuites [^>]*failures="1">/, `R14-gate-9: ${dir} JUnit counts`);
     assert.doesNotMatch(junit, /no findings/);
+    for (const out of github) {
+      assert.ok(out.startsWith(`::error title=DSAF gate%3A ${id}::`), `R14-release-9: ${dir} --github: ${out.slice(0, 300)}`);
+      assert.match(out.split("\n")[0], message);
+    }
+    if (dir === "big") {
+      assert.match(github[0], /--max-file-size/);
+      assert.match(res.stdout, /\*\*Files not analysed:\*\* 1 \(1 analysed, 1 skipped, 0 failed\)\n {2}- `b\.css` \(too-large .*\n- \*\*Way out:\*\* .*--max-file-size/, "R14-release-9");
+    }
+    if (dir === "broken") assert.match(res.stdout, /\*\*Files not analysed:\*\* 1 .*\n {2}- `b\.css` \(broken-symlink\)/, "R14-release-9");
     assert.match(junit, new RegExp(`<testcase classname="DSAF gate" name="${id}">\\n\\s*<${kind} message="[^"]+" type="dsaf/${id}"/>`));
     for (const run of docs) {
       const [inv] = run.invocations;
@@ -3080,6 +3093,18 @@ function selfTestGateNotices(root) {
       assert.deepEqual(codes, [3, 3], `R14-gate-16: check and hook check ${flags}`);
     }
   }
+  // R14-release-9: files that do not fail the gate cannot push the one that does off the shortened list.
+  for (let i = 0; i < 6; i++) put(`crowd/a${i}.styl`, "a\n  color inherit\n");
+  put("crowd/z.css", `.b { color: inherit; }\n${" ".repeat(1_050_000)}`);
+  const crowd = spawnSync(process.execPath, [pipeline, join(root, "crowd"), "--github"], { encoding: "utf8" });
+  assert.match(crowd.stdout, /^::error title=DSAF gate%3A unanalysed-files::7 file\(s\).*: z\.css \(too-large/, "R14-release-9");
+  // R14-release-10 (was: Maximum call stack size exceeded): more findings in one file than a call takes arguments.
+  put("many/a.css", "a{color:red}\n".repeat(150_000));
+  for (const cmd of [[pipeline], [join(dirname(pipeline), "audit-tokens.mjs")]]) {
+    const many = spawnSync(process.execPath, [...cmd, join(root, "many"), "--sarif", join(root, "many.sarif")], { encoding: "utf8" });
+    assert.ok([0, 1].includes(many.status), `R14-release-10: ${many.stderr.slice(0, 300)}`);
+    assert.ok(!/call stack/.test(many.stderr + many.stdout), "R14-release-10");
+  }
   // R14-gate-12: dsaf tokens gives the reason too.
   put("tokens/bad.tokens.json", "{ not json");
   put("tokens/a.css", ".a { color: inherit; }\n");
@@ -3087,6 +3112,8 @@ function selfTestGateNotices(root) {
   const [tokensRun] = JSON.parse(tokens.stdout).runs[0].invocations;
   assert.deepEqual([tokens.status, tokensRun.exitCode, tokensRun.executionSuccessful], [3, 3, false], "R14-gate-12");
   assert.match(tokensRun.toolExecutionNotifications[0].message.text, /could not be analysed: bad\.tokens\.json \(invalid-json/);
+  const tokensGithub = spawnSync(process.execPath, [join(dirname(pipeline), "audit-tokens.mjs"), join(root, "tokens"), "--github"], { encoding: "utf8" });
+  assert.match(tokensGithub.stdout, /^::error title=DSAF gate%3A analysis-incomplete::.*bad\.tokens\.json/, "R14-release-9: tokens --github");
 }
 
 /** R14-gate-10/11: what a missing, crashing, hanging or abandoned browser audit does to `check`, with a stub Playwright. */

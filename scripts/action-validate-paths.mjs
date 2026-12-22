@@ -74,10 +74,74 @@ if (process.argv[2] === "--self-test") {
       assert.equal(runCase("audit", { ...baseEnv, DSAF_SARIF_CATEGORY: bad }).status, 2, `sarif-category '${bad}' must be refused`);
     }
 
+    if (process.platform !== "win32") checkActionSteps(tmp);
+
     console.log("ACTION_VALIDATE_PATHS_SELFTEST_PASSED");
     process.exit(0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** Runs the shell of action.yml's own steps on made-up results: which inputs stop the run, and when the gate fails. */
+function checkActionSteps(tmp) {
+  const yml = fs.readFileSync(fileURLToPath(new URL("../action.yml", import.meta.url)), "utf8");
+  assert.doesNotMatch(yml, /^ +if:.*\binputs\.[\w-]+ == /m, "R14-release-7: an if: reads a raw input; use the checked output of the audit step");
+  const stepScript = (name) => {
+    const step = yml.split(/^    - (?=name: )/m).find((s) => s.startsWith(`name: ${name}\n`));
+    return step.split("      run: |\n")[1].replace(/^        /gm, "");
+  };
+  const runStep = (name, env) => {
+    const out = path.join(tmp, "step-output");
+    fs.writeFileSync(out, "");
+    const res = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", stepScript(name)], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: out, ...env },
+    });
+    return { code: res.status, text: res.stdout + res.stderr, outputs: fs.readFileSync(out, "utf8") };
+  };
+
+  // R14-release-7: every true/false input is checked; an empty one is its default, never "off".
+  const auditStep = "Run DSAF Audit Pipeline";
+  const bools = [...stepScript(auditStep).matchAll(/^bool_input \w+ ([\w-]+) "\$\{(\w+):-\}"/gm)];
+  assert.equal(bools.length, 10);
+  for (const [, input, variable] of bools) {
+    const res = runStep(auditStep, { [variable]: "yes" });
+    assert.equal(res.code, 2, `R14-release-7: ${input} 'yes' stops the run`);
+    assert.ok(res.text.includes(`::error::Input '${input}' must be`), res.text);
+  }
+  const defaults = runStep(auditStep, { DSAF_FAIL_ON_FLOOR: "", DSAF_UPLOAD_SARIF: " FALSE " }).outputs; // the audit itself cannot start here
+  for (const line of ["fail-on-floor=true", "fail-on-new=false", "fail-on-doctor=false", "run-doctor=false", "upload-sarif=false", "comment-pr=true"]) {
+    assert.ok(defaults.split("\n").includes(line), `R14-release-7: ${line} in ${defaults}`);
+  }
+
+  // R14-release-8: the CLI's exit code is the verdict, except for an old CLI that counts baselined findings in it.
+  const summary = path.join(tmp, "gate-summary.json");
+  const gate = (data, env = {}) => {
+    fs.writeFileSync(summary, JSON.stringify(data));
+    return runStep("Enforce Floor Gate", { FAIL_ON_FLOOR: "true", FAIL_ON_DOCTOR: "false", FAIL_ON_NEW: "false", AUDIT_EXIT: "0", FLOOR_COUNT: "0", SUMMARY_JSON: summary, ...env }).code;
+  };
+  const verdict = { status: "complete", gateFailures: [] };
+  const baseline = { passed: true, baselinedCount: 3, newFindings: [] };
+  const scoped = { AUDIT_EXIT: "1", FAIL_ON_NEW: "true", SCOPE_NEW_APPLIED: "true" };
+  const old = { AUDIT_EXIT: "1", FAIL_ON_NEW: "true", FLOOR_COUNT: "3" };
+  for (const [want, label, data, env] of [
+    [0, "pass", { ciVerdict: verdict }, {}],
+    [0, "accepted Floor findings (exit 0) with a verdict", { ciVerdict: verdict }, { FLOOR_COUNT: "2" }],
+    [1, "exit 1", { ciVerdict: verdict }, { AUDIT_EXIT: "1" }],
+    [1, "exit 1 under fail-on-new although no new finding is listed", { ciVerdict: verdict, findingBaselineDiff: baseline }, scoped],
+    [1, "exit 1 and no readable summary", null, scoped],
+    [0, "old CLI, only baselined findings", { ciVerdict: verdict, findingBaselineDiff: baseline }, old],
+    [1, "old CLI, nothing baselined explains exit 1", { ciVerdict: verdict, findingBaselineDiff: { ...baseline, baselinedCount: 0 } }, old],
+    [1, "old CLI, another gate failed", { ciVerdict: { ...verdict, gateFailures: ["unanalysed-files"] }, findingBaselineDiff: baseline }, old],
+    [1, "CLI without ciVerdict and Floor findings", {}, { FLOOR_COUNT: "2" }],
+    [0, "fail-on-floor false", { ciVerdict: verdict }, { AUDIT_EXIT: "1", FAIL_ON_FLOOR: "false" }],
+    [1, "fail-on-floor false, new findings", { ciVerdict: verdict, findingBaselineDiff: { ...baseline, passed: false } }, { ...scoped, FAIL_ON_FLOOR: "false" }],
+    [1, "exit 3 with fail-on-floor false", { ciVerdict: verdict }, { AUDIT_EXIT: "3", FAIL_ON_FLOOR: "false" }],
+    [1, "doctor", { ciVerdict: verdict }, { FAIL_ON_DOCTOR: "true", DOCTOR_EXIT: "1" }],
+  ]) {
+    assert.equal(gate(data, env), want, `R14-release-8: ${label}`);
   }
 }
 

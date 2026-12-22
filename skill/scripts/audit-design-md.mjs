@@ -1042,8 +1042,8 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
       for (const [kp, ln] of parsed.keyLineMap.entries()) {
         if (!mergedLines.has(kp)) mergedLines.set(kp, ln);
       }
-      duplicateKeys.push(...parsed.duplicateKeys);
-      unquotedHex.push(...parsed.unquotedHex);
+      for (const item of parsed.duplicateKeys) duplicateKeys.push(item);
+      for (const item of parsed.unquotedHex) unquotedHex.push(item);
     } else {
       const headingCat = inferHeadingYamlCategory(enclosing?.title);
       const targetCat = headingCat || "colors";

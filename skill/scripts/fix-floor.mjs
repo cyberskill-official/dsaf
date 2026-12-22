@@ -1924,7 +1924,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
                 }
                 inheritedFindings += entry.edit.findingCount;
                 if (Array.isArray(entry.edit.coveredLines) && entry.edit.coveredLines.length > 0) {
-                  inheritedLines.push(...entry.edit.coveredLines);
+                  for (const item of entry.edit.coveredLines) inheritedLines.push(item);
                 } else if (entry.edit.findingCount > 0) {
                   for (let k = 0; k < entry.edit.findingCount; k++) inheritedLines.push(entry.edit.line);
                 }
@@ -2490,8 +2490,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const tokenSkipped = [];
   if (tokenFindings.length > 0) {
     const tok = buildTokenFixEdits(raw, absFile, tokenFindings, { allowNear: Boolean(fixOpts.allowNear) });
-    edits.push(...tok.edits);
-    tokenSkipped.push(...tok.skipped);
+    for (const item of tok.edits) edits.push(item);
+    for (const item of tok.skipped) tokenSkipped.push(item);
     if (ruleFilter) {
       for (const f of tokenFindings) {
         if (f.tokenFix) continue;
@@ -3300,8 +3300,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         blockSliceMeta,
         hasAnyBgDeclInBlocks: sliceHasBgDecl.get(slice),
       });
-      edits.push(...fPlan.edits);
-      skipped.push(...fPlan.skipped);
+      for (const item of fPlan.edits) edits.push(item);
+      for (const item of fPlan.skipped) skipped.push(item);
     }
 
     if (hoverDisLines.size > 0 && docHasDisabledCss) {
@@ -3503,7 +3503,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const sameExpr = new Set(spansIn.get(span.exprGroup));
         for (const other of new Set([...(spansIn.get(unit) || []), ...sameExpr])) {
           if (other !== span && (other.unconditional === false || (!sameExpr.has(other) && !unit.isTag))) {
-            tokens.push(...scanTwTokensWithOffsets(decodeTwSpan(other.content, other.isJsString).text).map((x) => x.tok));
+            for (const item of scanTwTokensWithOffsets(decodeTwSpan(other.content, other.isJsString).text).map((x) => x.tok)) tokens.push(item);
           }
         }
         return tokens;
@@ -4211,10 +4211,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         }
       }
       skipped.length = 0;
-      skipped.push(...keptSkipped);
+      for (const item of keptSkipped) skipped.push(item);
     }
   }
-  skipped.push(...tokenSkipped);
+  for (const item of tokenSkipped) skipped.push(item);
   const changed = newContent !== raw;
   return {
     file: absFile,
@@ -4799,7 +4799,7 @@ export function writeFilePlans(plan, { backup = false } = {}) {
   // Preflight all targets for symlinks/hardlinks before creating any backup or mutating earlier files
   const present = plan.files.filter((fp) => {
     if (!pathExistsAnyType(fp.file)) {
-      stale.push(...staleEntries(fp, "file removed"));
+      for (const item of staleEntries(fp, "file removed")) stale.push(item);
       return false;
     }
     const fpLst = lstatSync(fp.file);
@@ -4825,7 +4825,7 @@ export function writeFilePlans(plan, { backup = false } = {}) {
       closeSync(bFd);
     }
     if (!origBuf.equals(fp[PLANNED_FROM])) {
-      stale.push(...staleEntries(fp, "file changed"));
+      for (const item of staleEntries(fp, "file changed")) stale.push(item);
       return;
     }
     let bakPath = null;

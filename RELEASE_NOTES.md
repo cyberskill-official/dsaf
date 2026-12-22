@@ -24,6 +24,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - An MCP call stops after 120 seconds. Set `DSAF_MCP_CALL_TIMEOUT_MS` to change this.
 - `dsaf update <project> --all-agents` changes that project only. Use `--scope user`, or leave out the target, to update installs in your home directory.
 - Running `dsaf setup` again no longer resets an edited hook entry. Only the pinned version changes.
+- GitHub Action: the exit code of the audit decides the gate. A run with `finding-baseline` and `fail-on-new` that exited `1` for another reason, such as a changed policy file, used to pass and now fails.
+- GitHub Action: true/false inputs accept `true` and `false` in any case. An empty value is the default (it used to switch `fail-on-floor` off), and any other value stops the run with exit code `2`.
 - GitHub Action: `fail-on-unanalysed` is empty by default, so your config or the CLI default decides. `"true"` still fails on any skipped file. `"false"` passes `--no-fail-on-unanalysed`, so no skipped file fails the gate.
 - `--rule-set`: a rule that was experimental in the pinned release no longer starts to block when a later release makes it stable. `--profile strict` is unchanged.
 - Running `dsaf hook install` again keeps the matcher, timeout and arguments of an existing DSAF hook, and keeps a pre-edit gate when `--gate` is not given. Only the pinned version moves. Before, the entry was reset.
@@ -71,7 +73,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf setup` lists every file it creates, updates or skips, also with `--dry-run`. The network documentation lists every request DSAF makes.
 - A `|` in a file name no longer adds fields to dense output.
 - GitHub Action: new `sarif-category` input. Without it, two runs of the action on one commit replace each other's Code Scanning results. Setting or changing it moves the alerts to the new category; the old ones stay open until you delete the old analyses.
-- GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed (missing permission, or a pull request from a fork) prints a warning; the update notice names the exact release tag to pin.
+- GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed prints a warning; exit `3` has its own message, and a gate failure names its reason; the update notice names the exact release tag to pin.
 - Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`).
 - Docs: `--rule-set` freezes which rules may block, not what they detect; fork pull requests and `pull_request_target` are explained.
 - `dsaf hook install --local` keeps the arguments of an existing hook, such as `--tier all`.
@@ -82,6 +84,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - New rule `dsaf/policy-changed` (experimental, Finish): with `--changed-lines`, DSAF reports edits to `dsaf.config.json`, the files it extends, `.dsaf/waivers.json` and the finding baseline. `docs/ci-recipes.md` shows how to take the policy from the base branch.
 - `check` and the Markdown report say what the policy took out: rules that are off, ignored paths and waived findings, with the Floor count.
 - New `--target-timeout` on `dsaf check` and `dsaf audit`. The SARIF file of `dsaf tokens` says why the run stopped when it exits `3`. A flag that conflicts with a locked setting gives the same message in every command, the API and the MCP tools.
+- `--github` (`check`, `audit`, `hook check`, `tokens`) prints an error annotation for each reason a run failed or stopped besides its findings. The Markdown report names files that were not analysed and the way out, and `files.skipped` lists the files that fail the gate first.
+- A file with more than about 120,000 findings no longer ends `check`, `audit` or `tokens` with "Maximum call stack size exceeded".
 - The report heading says PARTIAL or NO FILES instead of PASS when files in scope were not analysed. JUnit and SARIF say why a run failed when no finding did.
 - Ending `check` with a signal also ends its browser audit.
 - A fix to the scanner reaches the generated checker without a second change, and `dsaf guardrails` stops with an error rather than write an incomplete checker. The checker names the line of every waiver whose reason it does not accept.

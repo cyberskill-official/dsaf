@@ -18,6 +18,7 @@ import { CLI_COMMANDS, cliUsage, MANIFEST_VERSION, MCP_TOOL_DEFINITIONS } from "
 import { renderHtmlReport } from "../skill/scripts/generate-html-report.mjs";
 import { validate as validateJsonSchema } from "../tests/schemas/validate.mjs";
 import { createSections } from "../skill/scripts/sections-selftest.mjs";
+import { budgetMs } from "../skill/scripts/timing-budget-selftest.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
@@ -115,6 +116,15 @@ export async function checkSelfTestSections() {
   }
   assert.deepEqual((await run([], { DSAF_SELFTEST_FILTER: "beta" })).order, ["beta-fails"]);
   assert.deepEqual((await run(["--filter", "alpha"], { DSAF_SELFTEST_FILTER: "beta" })).order, ["alpha-one"], "the flag wins over the environment");
+  // An async section nobody awaits settles after finish(): it must count as a failure, not as nothing.
+  const lines = [];
+  const late = createSections({ argv: [], env: {}, out: (l) => lines.push(l), err: (l) => lines.push(l) });
+  late.section("late", async () => {
+    await null;
+    throw new Error("too late");
+  });
+  assert.equal(late.finish(), 1, "R14-release-6: an async section that was not awaited fails");
+  assert.match(lines.join("\n"), /FAIL late: async section not awaited/);
   const none = await run(["--filter", "nosuch"]);
   assert.equal(none.failed, 1, "a filter that matches nothing fails");
   assert.match(none.text, /no self-test section matches 'nosuch'/);
@@ -1277,8 +1287,10 @@ async function main() {
         for (const [cmdName, cmdCfg] of Object.entries(cfg.commands || {})) {
           const stdinInput = Array.isArray(cmdCfg.stdinNdjson) ? cmdCfg.stdinNdjson.join("\n") + "\n" : undefined;
           // Best of three: one slow process start on a loaded runner is not a regression, three in a row are.
+          // budgetMs: the written number under DSAF_TIMING_STRICT=1, four times it (at least two seconds) elsewhere.
+          const maxMs = budgetMs(cmdCfg.maxColdStartMs);
           let elapsedMs = Infinity;
-          for (let attempt = 0; attempt < 3 && elapsedMs > cmdCfg.maxColdStartMs; attempt++) {
+          for (let attempt = 0; attempt < 3 && elapsedMs > maxMs; attempt++) {
             const t0 = performance.now();
             const res = spawnSync(process.execPath, [join(REPO_ROOT, entryRel), ...(cmdCfg.args || [])], {
               cwd: REPO_ROOT,
@@ -1291,8 +1303,8 @@ async function main() {
               throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' failed (status=${res.status}): ${res.stderr}`);
             }
           }
-          if (elapsedMs > cmdCfg.maxColdStartMs) {
-            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' cold start ${elapsedMs}ms > ${cmdCfg.maxColdStartMs}ms (best of three)`);
+          if (elapsedMs > maxMs) {
+            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' cold start ${elapsedMs}ms > ${maxMs}ms (best of three)`);
           }
           if (typeof cmdCfg.maxRuntimeModules === "number") {
             const modLog = join(rtProbeDir, `${cmdName.replace(/[^A-Za-z0-9_-]/g, "_")}.log`);

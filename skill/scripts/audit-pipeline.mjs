@@ -24,7 +24,7 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { personaGroupsByRuleName } from "./rule-registry.mjs";
@@ -1492,7 +1492,7 @@ export function runAuditPipeline(optsArg = {}) {
       const skippedNow = Array.isArray(hookRes.files.skipped) ? hookRes.files.skipped : [];
       const known = new Set(skippedNow.map((x) => x && x.path));
       const added = generatedUnanalysedInScope.filter((rel) => !known.has(rel)).map((rel) => ({ path: rel, reason: "dsaf-output" }));
-      hookRes.files.skipped = [...skippedNow, ...added].sort((a, b) => String(a.path).localeCompare(String(b.path), "en")).slice(0, 200);
+      hookRes.files.skipped = [...skippedNow, ...added].sort(cmpSkipped).slice(0, 200);
       hookRes.files.skippedCount = (hookRes.files.skippedCount || 0) + added.length;
       hookRes.files.generatedUnanalysedCount = generatedUnanalysedInScope.length;
     }
@@ -2259,7 +2259,7 @@ export function renderCheckSummary(summary) {
     );
     for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
-    for (const line of unanalysedWayOut(cov, summary.ciVerdict?.unanalysedPolicy === "off" ? false : undefined)) lines.push(`  ${line}`);
+    for (const line of unanalysedWayOut(cov, unanalysedModeOf(summary))) lines.push(`  ${line}`);
     // Vendored and generated files: one line, so moving their findings to Finish is never silent.
     if (cov.vendoredCount > 0) lines.push(formatVendoredSummary(cov));
     if (formatFileKindSummary(cov)) lines.push(formatFileKindSummary(cov));
@@ -2338,6 +2338,25 @@ function policyLine(summary) {
 /** Paths of the policy files that the diff of a --changed-lines run touches (dsaf/policy-changed). */
 const changedPolicyFiles = (summary) => (summary.ciFindings || []).filter((f) => f.ruleId === "dsaf/policy-changed").map((f) => f.file);
 
+/** The mode unanalysedWayOut takes: false when the run accepts unanalysed files (--no-fail-on-unanalysed). */
+const unanalysedModeOf = (summary) => (summary.ciVerdict?.unanalysedPolicy === "off" ? false : undefined);
+
+/** Markdown bullets for the files the run did not judge, and the way out; none when every file in scope was analysed. */
+function unanalysedMarkdown(summary) {
+  const cov = summary.files;
+  if (!cov) return [];
+  const listed = [...(cov.failed || []), ...(cov.skipped || [])];
+  const total = (cov.failedCount || 0) + (cov.skippedCount || 0);
+  if (total === 0) return cov.analysed === 0 ? ["- **Files:** no UI file was analysed; this is not a pass on your code."] : [];
+  const shown = listed.slice(0, 10);
+  return [
+    `- **Files not analysed:** ${total} (${cov.analysed} analysed, ${cov.skippedCount || 0} skipped, ${cov.failedCount || 0} failed)`,
+    ...shown.map((x) => `  - ${formatMdCodeSpan(String(x.path ?? ""), false)} (${escMdInline(String(x.reason ?? ""))})`),
+    ...(total > shown.length ? [`  - and ${total - shown.length} more; \`files\` in audit-summary.json lists them`] : []),
+    ...unanalysedWayOut(cov, unanalysedModeOf(summary)).map((line) => `- **Way out:** ${escMdInline(line)}`),
+  ];
+}
+
 export function renderAuditMarkdown(summary) {
   const d = summary.tokens.drift;
   const r = summary.recon;
@@ -2352,6 +2371,7 @@ export function renderAuditMarkdown(summary) {
     ...(summary.runtime?.unanalysedTargets?.length > 0
       ? [`- **Runtime targets not analysed:** ${summary.runtime.unanalysedTargets.map((u) => `${formatMdCodeSpan(String(u.target ?? ""), false)} (${escMdInline(String(u.reason ?? ""))})`).join(", ")}`]
       : []),
+    ...unanalysedMarkdown(summary),
     ...(summary.unknownValues?.count > 0 ? [`- **Unknown values:** ${formatUnknownValues(summary.unknownValues)}`] : []),
     `- **CI Gate & Waivers:** Floor=${cg.floor} · Reflex=${cg.reflex} · Finish=${cg.finish} · Waived=${cg.waived} (expired waivers=${cg.waiversExpired ?? 0}, expiring within 30 days=${cg.waiversExpiringSoon ?? 0}) · Unused Ignores=${cg.unusedIgnores}`,
     ...(policyLine(summary) ? [`- **Policy:** ${escMdInline(policyLine(summary))}`] : []),
@@ -2837,8 +2857,10 @@ function main() {
     const portable = portableTargetPath(summary.target);
     process.stdout.write(JSON.stringify({ ...capSummaryFindings(summary, maxFindingsInSummary), target: portable, tokens: summary.tokens ? { ...summary.tokens, target: portableTargetPath(summary.tokens.target) } : summary.tokens }, null, 2) + "\n");
   } else if (values.github) {
+    // The reasons first: GitHub shows a limited number of annotations per step.
+    const notices = formatGithubNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets, mode: unanalysedModeOf(summary) });
     const ann = formatGithubAnnotations(summary.ciFindings || [], { repoRoot: summary.target });
-    if (ann) process.stdout.write(ann + "\n");
+    if (notices || ann) process.stdout.write([notices, ann].filter(Boolean).join("\n") + "\n");
   } else if (values.compact) {
     process.stdout.write(renderCheckSummary(summary));
   } else {

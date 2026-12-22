@@ -8427,7 +8427,7 @@ export function extractDangerouslySetInnerHtmlExprSpans(openTagStr) {
         if (ec === "{") {
           const be = findBalancedDelimEndSimple(srcTag, ei, "{", "}", true);
           if (be === -1 || be >= outerEnd) break;
-          outSpans.push(...collectHtmlPropValSpansFromObj(srcTag.slice(ei + 1, be), ei + 1));
+          for (const item of collectHtmlPropValSpansFromObj(srcTag.slice(ei + 1, be), ei + 1)) outSpans.push(item);
           eLastSig = "}";
           ei = be + 1;
           continue;

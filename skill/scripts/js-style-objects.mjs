@@ -409,7 +409,7 @@ export function extractJsStyleObjectDeclarations(src, { jsxAttrs = false } = {})
       }
     }
     if (!ok || !(inline || cssKeys >= 2 || (cssKeys >= 1 && nestedKeys >= 1))) continue;
-    out.push(...emitted);
+    for (const item of emitted) out.push(item);
   }
   return out.sort((a, b) => a.valueStart - b.valueStart);
 }

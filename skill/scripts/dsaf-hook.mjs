@@ -43,6 +43,7 @@ import {
   exitAfterStdoutFlush,
   formatDenseOutput,
   formatGithubAnnotations,
+  formatGithubNotices,
   formatSarif,
   isDirectCliEntry,
   applyGateProfile,
@@ -64,6 +65,7 @@ import {
   isOgTemplateFile,
   assertEnvPolicy,
   isUnjudgedSkip,
+  cmpSkipped,
   resolveUnanalysedMode,
   unanalysedWayOut,
   assertGateProfile,
@@ -2370,8 +2372,8 @@ function evalConstCssLengthExpr(expr, depth = 0) {
       const units = new Set(vals.filter((v) => v.v !== 0).map((v) => v.u).filter(Boolean));
       if (units.size > 1) return null;
       const unit = units.size === 1 ? [...units][0] : vals.find((v) => v.u)?.u || "";
-      if (fn === "min") return { v: Math.min(...vals.map((v) => v.v)), u: unit };
-      if (fn === "max") return { v: Math.max(...vals.map((v) => v.v)), u: unit };
+      if (fn === "min") return { v: vals.reduce((a, v) => Math.min(a, v.v), Infinity), u: unit };
+      if (fn === "max") return { v: vals.reduce((a, v) => Math.max(a, v.v), -Infinity), u: unit };
       if (vals.length !== 3) return null;
       return { v: Math.max(vals[0].v, Math.min(vals[1].v, vals[2].v)), u: unit };
     }
@@ -11839,7 +11841,7 @@ export function buildProjectCompanionIndex(files, { readText = null, maxFileByte
         cur[1] += e[1];
         cur[2] += e[2];
         cur[3] = cur[3] || e[3];
-        cur[4].push(...e[4]);
+        for (const x of e[4]) cur[4].push(x);
       }
     }
   }
@@ -13193,7 +13195,7 @@ function createFocusSiblingRules(focusScan) {
     for (const t of new Set([targetSel, targetFocusWithinSel, targetPlainFocusSel])) {
       if (t) candLists.push((/focus/i.test(t) ? sibIdx : getSiblingIndex(true)).byNorm.get(t) || []);
     }
-    if (allowBaseCoverage && pMeta.base) candLists.push(...focusEntryListsFor(sibIdx, pMeta.base));
+    if (allowBaseCoverage && pMeta.base) for (const item of focusEntryListsFor(sibIdx, pMeta.base)) candLists.push(item);
     const coversFromEntry = ({ other, rawOsSpec, rec }) => {
       if (other === blk) return false;
       if (!conditionsCover(other, blk)) return false;
@@ -18028,7 +18030,7 @@ function a11yIsSpaMountShell(body, src) {
     if (ch.byBase.has("id") && ch.children.length === 0) mount = true;
     mask(ch.start, ch.end);
     if (ch.closeEnd > ch.closeStart) mask(ch.closeStart, ch.closeEnd);
-    stack.push(...ch.children);
+    for (const item of ch.children) stack.push(item);
   }
   return mount && chars.join("").trim() === "";
 }
@@ -21042,7 +21044,7 @@ function scanTailwindFloor(ctx) {
       if (!e) continue;
       for (let i = 0; i < 3; i++) sum[i] += e[i];
       if (e[3] === 1) sum[3] = 1;
-      if (Array.isArray(e[4])) sum[4].push(...e[4]);
+      if (Array.isArray(e[4])) for (const x of e[4]) sum[4].push(x);
     }
     return sum;
   };
@@ -22190,7 +22192,7 @@ function createJsStyleObjectParsers(styleScan) {
                     re++;
                   }
                   if (re > rs) {
-                    outRets.push(...unwrapStyledInterpolationExpr(cur.slice(rs, re), curOff + rs, depth + 1));
+                    for (const item of unwrapStyledInterpolationExpr(cur.slice(rs, re), curOff + rs, depth + 1)) outRets.push(item);
                   }
                   k = re;
                   rLast = ";";
@@ -22213,7 +22215,7 @@ function createJsStyleObjectParsers(styleScan) {
     let hasNonFocusCondFalsy = false;
     for (const { expr, offset } of unwrapStyledInterpolationExpr(rhsStr, valOffset)) {
       const r = extractJsStyleExprValues(expr, offset, outlineCssProp, exprOpts);
-      allValues.push(...r.values);
+      for (const item of r.values) allValues.push(item);
       if (r.condHasVisibleOutline) condHasVisibleOutline = true;
       if (r.hasConditionalFalsy) hasConditionalFalsy = true;
       if (r.hasNonFocusCondFalsy) hasNonFocusCondFalsy = true;
@@ -22632,7 +22634,7 @@ function createJsStyleObjectParsers(styleScan) {
         else if (c === "{") { br++; lastSigArr = c; }
         else if (c === "}") { br = Math.max(0, br - 1); lastSigArr = c; }
         else if (c === "," && p === 0 && b === 0 && br === 0) {
-          outEnts.push(...collectStyleSpanEntries(elemStart, k, false, { inCondBranch }));
+          for (const item of collectStyleSpanEntries(elemStart, k, false, { inCondBranch })) outEnts.push(item);
           elemStart = k + 1;
           lastSigArr = "";
         } else if (!/\s/.test(c)) {
@@ -22640,7 +22642,7 @@ function createJsStyleObjectParsers(styleScan) {
         }
         k++;
       }
-      outEnts.push(...collectStyleSpanEntries(elemStart, r - 1, false, { inCondBranch }));
+      for (const item of collectStyleSpanEntries(elemStart, r - 1, false, { inCondBranch })) outEnts.push(item);
       return outEnts;
     }
     const directTernEnts = tryParseFocusSpreadTernary(l, r, inCondBranch);
@@ -22723,16 +22725,16 @@ function createJsStyleObjectParsers(styleScan) {
         const opIdx = logicSplits[0];
         const focusKind = classifyFocusCondition(styleScan.nonStyleClean.slice(l, opIdx));
         const rhsBranch = focusKind === "positive" ? "focused" : focusKind === "negative" ? "unfocused" : "none";
-        outEnts.push(...collectStyleSpanEntries(l, opIdx, false, { inCondBranch: true }));
-        outEnts.push(...collectStyleSpanEntries(opIdx + 2, r, false, { inCondBranch: true, spreadFocusBranch: rhsBranch }));
+        for (const item of collectStyleSpanEntries(l, opIdx, false, { inCondBranch: true })) outEnts.push(item);
+        for (const item of collectStyleSpanEntries(opIdx + 2, r, false, { inCondBranch: true, spreadFocusBranch: rhsBranch })) outEnts.push(item);
         return outEnts;
       }
       let segS = l;
       for (const opIdx of logicSplits) {
-        outEnts.push(...collectStyleSpanEntries(segS, opIdx, false, { inCondBranch: true }));
+        for (const item of collectStyleSpanEntries(segS, opIdx, false, { inCondBranch: true })) outEnts.push(item);
         segS = opIdx + 2;
       }
-      outEnts.push(...collectStyleSpanEntries(segS, r, false, { inCondBranch: true }));
+      for (const item of collectStyleSpanEntries(segS, r, false, { inCondBranch: true })) outEnts.push(item);
       return outEnts;
     }
 
@@ -22800,7 +22802,7 @@ function createJsStyleObjectParsers(styleScan) {
     if (objRanges.length === 0 && allowBareSpanFallback) objRanges.push([l, r]);
     const outEnts = [];
     for (const [os, oe] of objRanges) {
-      outEnts.push(...parseJsObjectEntries(os, oe, ++styleObjSeq, inCondBranch, spreadFocusBranch));
+      for (const item of parseJsObjectEntries(os, oe, ++styleObjSeq, inCondBranch, spreadFocusBranch)) outEnts.push(item);
     }
     return outEnts;
   };
@@ -23030,10 +23032,10 @@ function createCssInJsObjectScanners(styleScan) {
         const spans = [];
         let curS = l;
         for (const opIdx of logicSplits) {
-          spans.push(...collectNestedObjSpans(curS, opIdx, true));
+          for (const item of collectNestedObjSpans(curS, opIdx, true)) spans.push(item);
           curS = opIdx + 2;
         }
-        spans.push(...collectNestedObjSpans(curS, r, true));
+        for (const item of collectNestedObjSpans(curS, r, true)) spans.push(item);
         return spans;
       }
       if (styleScan.nonStyleClean[l] === "{" && findBal(styleScan.nonStyleClean, l, "{", "}") === r - 1) {
@@ -23497,7 +23499,7 @@ function createCssTemplateScanner(styleScan) {
       };
       if (childTr) {
         const childBlocks = scanCssTemplateSpanFloor(childTr, { emitFindings: false, _visitedTpls: visitedTpls, _skipTpl: scanOpts._skipTpl });
-        interpSafetyBlocks.push(...rebaseStyledBlocksOnto(childBlocks, effSel, containingBlk, computeInterpOrder()));
+        for (const item of rebaseStyledBlocksOnto(childBlocks, effSel, containingBlk, computeInterpOrder())) interpSafetyBlocks.push(item);
         continue;
       }
       const childPc =
@@ -23513,7 +23515,7 @@ function createCssTemplateScanner(styleScan) {
           allowExternal,
           { emitFindings: false }
         );
-        interpSafetyBlocks.push(...rebaseStyledBlocksOnto(callBlocks, effSel, containingBlk, computeInterpOrder()));
+        for (const item of rebaseStyledBlocksOnto(callBlocks, effSel, containingBlk, computeInterpOrder())) interpSafetyBlocks.push(item);
         continue;
       }
       if (!/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+|\s*\()|css\s*(?:\(|`)|createGlobalStyle\s*(?:\(|`)|keyframes\s*(?:\(|`))/.test(rawExpr)) {
@@ -23528,7 +23530,7 @@ function createCssTemplateScanner(styleScan) {
               const subPre = `${effSel}{`;
               const rawSubBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
               for (const sb of rawSubBlocks) sb.bodyStart += itemVal.offset - subPre.length;
-              interpSafetyBlocks.push(...rawSubBlocks.map((sb) => inheritEnclosingBlockContext(sb, containingBlk)));
+              for (const item of rawSubBlocks.map((sb) => inheritEnclosingBlockContext(sb, containingBlk))) interpSafetyBlocks.push(item);
             } else {
               interpSafetyBlocks.push({
                 ...containingBlk,
@@ -24547,12 +24549,12 @@ function scanStyledCallsFloor(styleScan) {
       const endObj = findBal(styleScan.nonStyleClean, cur, "(", ")");
       if (endObj !== -1 && !(isBareHelper && isNonCallHelperDecl(styleScan.nonStyleClean, m.index, cur, endObj, findBal))) {
         pendingStyledCalls.push({ callStart: m.index, argsStart: cur + 1, argsEnd: endObj, callEnd: endObj + 1, isKeyframesCall });
-        pendingAttrsCalls.push(...localAttrsCalls);
+        for (const item of localAttrsCalls) pendingAttrsCalls.push(item);
       }
       continue;
     }
     if (styleScan.nonStyleClean[cur] !== "`") continue;
-    pendingAttrsCalls.push(...localAttrsCalls);
+    for (const item of localAttrsCalls) pendingAttrsCalls.push(item);
     const tStart = cur + 1;
     let ti = tStart;
     const exprSpans = [];
@@ -26147,7 +26149,7 @@ function scanMarkupWave1AndA11y(ctx) {
         lockedRules: lockedSet,
       });
       colLastLine = 0;
-      findings.push(...a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex)));
+      for (const item of a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex))) findings.push(item);
     }
   }
   ctx.followedImports = followedImports;
@@ -28650,7 +28652,7 @@ function parseFlagArgs(argv) {
     if (parts.some((s) => !s)) {
       throw new Error("Option '--ds-css' contains an empty file path.");
     }
-    dsCss.push(...parts);
+    for (const item of parts) dsCss.push(item);
   }
   if (values["rule-set"] !== undefined && !String(values["rule-set"]).trim()) {
     throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
@@ -29097,9 +29099,9 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     if (outcome.skipped) return void skipped.push(outcome.skipped);
     if (outcome.failed) return void failed.push(outcome.failed);
     analysed++;
-    allActive.push(...outcome.r.active);
-    allWaived.push(...outcome.r.waived);
-    allUnused.push(...outcome.r.unusedIgnores);
+    for (const item of outcome.r.active) allActive.push(item);
+    for (const item of outcome.r.waived) allWaived.push(item);
+    for (const item of outcome.r.unusedIgnores) allUnused.push(item);
     for (const f of outcome.r.off || []) offFindings.push(f);
     for (const [rid, n] of Object.entries(outcome.r.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
   };
@@ -29217,7 +29219,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     // How many of the excluded paths the config's "ignores" took out (present only when there are some).
     ...(ignoredCount > 0 ? { ignoredCount } : {}),
     skippedCount: skipped.length,
-    skipped: skipped.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
+    skipped: skipped.sort(cmpSkipped).slice(0, CAP),
     // Supported files left out for size or content (present only when there are some): they fail the gate by default.
     ...(skipped.some((x) => isUnjudgedSkip(x.reason)) ? { unjudgedCount: skipped.filter((x) => isUnjudgedSkip(x.reason)).length } : {}),
     failedCount: failed.length,
@@ -29763,8 +29765,10 @@ function main() {
     coverage.projectStylesheets?.status === "file-only" &&
     [...allActive, ...(Array.isArray(displayWaived) ? displayWaived : [])].some((f) => f?.ruleId === "dsaf/no-outline-none-naked");
   if (flags.github) {
+    // The reasons first: GitHub shows a limited number of annotations per step.
+    const notices = formatGithubNotices(verdict, { files: coverage, mode: flags.failOnUnanalysed });
     const ann = formatGithubAnnotations(outputFindings, { repoRoot });
-    if (ann) console.log(ann);
+    if (notices || ann) console.log([notices, ann].filter(Boolean).join("\n"));
   } else if (flags.format === "dense") {
     const densePayload = {
       schema: "dsaf-hook/1",

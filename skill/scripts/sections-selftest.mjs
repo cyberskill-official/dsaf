@@ -24,11 +24,12 @@ export function createSections({ argv = process.argv, env = process.env, out = c
   const wanted = String(raw).toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
   const seen = new Set();
   const failed = [];
+  const pending = new Set(); // async sections that have not settled
   let ran = 0;
   let finished = false;
-  // A suite that forgets finish() must not exit 0 with a failed section.
+  // A suite that forgets finish() must not exit 0 with a failed or unfinished section.
   process.on("exit", () => {
-    if (!finished && failed.length > 0) process.exitCode = 1;
+    if (!finished && failed.length + pending.size > 0) process.exitCode = 1;
   });
 
   function section(id, fn) {
@@ -37,6 +38,7 @@ export function createSections({ argv = process.argv, env = process.env, out = c
     if (wanted.length > 0 && !wanted.some((w) => id.toLowerCase().includes(w))) return undefined;
     const started = performance.now();
     const done = (error) => {
+      pending.delete(id);
       const ms = Math.round(performance.now() - started);
       ran++;
       if (error === undefined) return out(`  ok   ${id} (${ms} ms)`);
@@ -45,7 +47,8 @@ export function createSections({ argv = process.argv, env = process.env, out = c
     };
     try {
       const result = fn();
-      if (result && typeof result.then === "function") return result.then(() => done(), (error) => done(error ?? new Error("rejected")));
+      if (result && typeof result.then === "function") pending.add(id);
+      if (pending.has(id)) return result.then(() => done(), (error) => done(error ?? new Error("rejected")));
       done();
     } catch (error) {
       done(error ?? new Error("threw"));
@@ -56,6 +59,11 @@ export function createSections({ argv = process.argv, env = process.env, out = c
   /** Prints the totals and returns the number of failed sections; a filter that matches no section counts as a failure. */
   function finish() {
     finished = true;
+    // Its result would arrive after the verdict, so a section nobody awaited fails here.
+    for (const id of pending) {
+      failed.push(id);
+      err(`  FAIL ${id}: async section not awaited (write: await section(...))`);
+    }
     if (wanted.length > 0) {
       out(`  filter '${wanted.join(",")}': ran ${ran} of ${seen.size} sections; the others did not run`);
       if (ran === 0) {
@@ -63,7 +71,7 @@ export function createSections({ argv = process.argv, env = process.env, out = c
         return 1;
       }
     }
-    if (failed.length > 0) err(`ERROR: ${failed.length} of ${ran} self-test sections failed: ${failed.join(", ")}`);
+    if (failed.length > 0) err(`ERROR: ${failed.length} of ${ran + pending.size} self-test sections failed: ${failed.join(", ")}`);
     return failed.length;
   }
 

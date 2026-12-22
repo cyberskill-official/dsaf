@@ -244,6 +244,9 @@ export const EXIT_CODES_HELP = "Exit codes: 0 pass | 1 gate failed (--fail-on fl
  */
 export const isUnjudgedSkip = (reason) => /^(?:too-large|binary-content)\b/.test(String(reason || ""));
 
+/** Order of `files.skipped`: the files that fail the gate first, so that a shortened list still names them; then by path. */
+export const cmpSkipped = (a, b) => isUnjudgedSkip(b.reason) - isUnjudgedSkip(a.reason) || String(a.path).localeCompare(String(b.path), "en");
+
 /** How a caller names the option it was given in a lock conflict: the CLI flag, the API option or the MCP parameter. */
 const LOCK_CONFLICT_LABEL = {
   cli: (key, value) =>
@@ -3843,6 +3846,20 @@ function escapeGithubData(str) {
 
 function escapeGithubProp(str) {
   return escapeGithubData(str).replaceAll(":", "%3A").replaceAll(",", "%2C");
+}
+
+/**
+ * GitHub error annotations for what stopped or failed a run besides its findings (gateNotices), one per notice, with the
+ * way out. Without them a run that fails on files it did not analyse shows a red job and no reason. "" when there is none.
+ */
+export function formatGithubNotices(verdict, { files = null, unanalysedTargets = [], mode = undefined } = {}) {
+  const wayOut = unanalysedWayOut(files, mode);
+  return gateNotices(verdict, { files, unanalysedTargets })
+    .map((n) => {
+      const hints = n.id === "analysis-incomplete" || n.id === "unanalysed-files" ? wayOut.splice(0) : [];
+      return `::error title=${escapeGithubProp(`DSAF gate: ${n.id}`)}::${escapeGithubData([n.message, ...hints].join(" "))}`;
+    })
+    .join("\n");
 }
 
 export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {

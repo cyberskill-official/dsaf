@@ -56,6 +56,7 @@ import {
   formatGithubAnnotations,
   formatSarif,
   gateNotices,
+  formatGithubNotices,
   isDirectCliEntry,
   vendoredFilesSection,
   writeValidatedOutputFile,
@@ -2912,8 +2913,8 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar", vars 
         return null;
       }
       if (fn === "calc" && args.length === 1) return args[0];
-      if (fn === "min" && args.length >= 1) return Math.min(...args);
-      if (fn === "max" && args.length >= 1) return Math.max(...args);
+      if (fn === "min" && args.length >= 1) return args.reduce((a, b) => Math.min(a, b));
+      if (fn === "max" && args.length >= 1) return args.reduce((a, b) => Math.max(a, b));
       if (fn === "clamp" && args.length === 3) return Math.max(args[0], Math.min(args[2], args[1]));
       return null;
     }
@@ -10376,11 +10377,11 @@ export function scanTarget(targetPath, options = {}) {
     }
   } else {
     const primaryRes = collectFromDir(resolved, { jsonOnly: false });
-    tokenJsonEntries.push(...primaryRes.tokenEntries);
-    tokenJsonFiles.push(...primaryRes.tokenEntries.map((e) => e.path));
-    codeFiles.push(...primaryRes.codeFiles);
-    scriptConsumerFiles.push(...primaryRes.scriptFiles);
-    demoFilesSkipped.push(...primaryRes.demoFilesSkipped);
+    for (const item of primaryRes.tokenEntries) tokenJsonEntries.push(item);
+    for (const item of primaryRes.tokenEntries.map((e) => e.path)) tokenJsonFiles.push(item);
+    for (const item of primaryRes.codeFiles) codeFiles.push(item);
+    for (const item of primaryRes.scriptFiles) scriptConsumerFiles.push(item);
+    for (const item of primaryRes.demoFilesSkipped) demoFilesSkipped.push(item);
 
     const fbRootRaw = options.fallbackTokenRoot ?? (cleanScope ? targetRoot : null);
     if (cleanScope && tokenJsonFiles.length === 0 && fbRootRaw) {
@@ -11121,7 +11122,7 @@ export function scanTarget(targetPath, options = {}) {
   const c5ApplyDelta = (d) => {
     c5Sets.forEach((s, k) => d.sets[k].forEach((v) => s.add(v)));
     c5FirstMaps.forEach((m, k) => d.firstMaps[k].forEach(([name, v]) => m.has(name) || m.set(name, v)));
-    c5ListMaps.forEach((m, k) => d.listMaps[k].forEach(([name, vals]) => (m.has(name) ? m.get(name).push(...vals) : m.set(name, vals))));
+    c5ListMaps.forEach((m, k) => d.listMaps[k].forEach(([name, vals]) => (m.has(name) ? vals.forEach((v) => m.get(name).push(v)) : m.set(name, vals))));
     c5Lists.forEach((l, k) => d.lists[k].forEach((v) => (l !== sampleViolations || l.length < 25) && l.push(v)));
     for (const name of d.extDeleted) externalOnlyDsCssVars.delete(name);
     for (const [util, n] of d.twCounts) twUtilityClassCounts.set(util, (twUtilityClassCounts.get(util) || 0) + n);
@@ -12940,9 +12941,9 @@ export function scanTarget(targetPath, options = {}) {
   const tailwindScaleExtra = { fontSizes: [], radii: [], spacing: [] };
   for (const [cfgFile, cfgText] of tailwindConfigTexts) {
     const sc = tailwindConfigScales(cfgText, basename(cfgFile));
-    tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
-    tailwindScaleExtra.radii.push(...sc.radii);
-    tailwindScaleExtra.spacing.push(...sc.spacing);
+    for (const item of sc.fontSizes) tailwindScaleExtra.fontSizes.push(item);
+    for (const item of sc.radii) tailwindScaleExtra.radii.push(item);
+    for (const item of sc.spacing) tailwindScaleExtra.spacing.push(item);
   }
   const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra, cssVarDefMeta, frameworkScaleDefs);
   const scaleClassification = {
@@ -13178,9 +13179,9 @@ export function scanTarget(targetPath, options = {}) {
       config: options.config,
       onOff: options.onOff,
     });
-    ciActive.push(...ignored.active);
-    ciWaived.push(...ignored.waived);
-    ciUnusedIgnores.push(...ignored.unusedIgnores);
+    for (const item of ignored.active) ciActive.push(item);
+    for (const item of ignored.waived) ciWaived.push(item);
+    for (const item of ignored.unusedIgnores) ciUnusedIgnores.push(item);
   }
   const unusedOff = options.config?.rules?.["dsaf/unused-ignore"] === "off";
   const malformedOff = options.config?.rules?.["dsaf/waiver-malformed"] === "off";
@@ -14975,8 +14976,8 @@ function main() {
     } else if (cleanFmt === "dense") {
       process.stdout.write(formatDenseOutput(result, { repoRoot: baseTarget }));
     } else if (values.github) {
-      const ann = formatGithubAnnotations(sarifFindings, { repoRoot });
-      if (ann) process.stdout.write(ann + "\n");
+      const lines = [formatGithubNotices(verdict, { files }), formatGithubAnnotations(sarifFindings, { repoRoot })].filter(Boolean);
+      if (lines.length > 0) process.stdout.write(lines.join("\n") + "\n");
     } else if (values.json || cleanFmt === "json") {
       process.stdout.write(outJson);
     } else {

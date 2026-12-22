@@ -1583,7 +1583,7 @@ function insertFailedSpan(spans, start, end) {
     }
   }
   spans.length = 0;
-  spans.push(...merged);
+  for (const item of merged) spans.push(item);
 }
 
 function shouldSkipFailedBracketRegex(str, idx, spans, scanLimit = str.length) {
@@ -2301,7 +2301,7 @@ function extractInlineStyleObjectSpans(text, nonCodeMask = null) {
           lastEnd = (attrClose !== -1 ? attrClose : closeObj) + 1;
         }
       } else if (arrSpans !== null) {
-        spans.push(...arrSpans);
+        for (const item of arrSpans) spans.push(item);
         if (attrClose === -1) break;
         lastEnd = attrClose + 1;
       } else if (attrClose !== -1) {
@@ -2323,7 +2323,7 @@ function extractInlineStyleObjectSpans(text, nonCodeMask = null) {
       } else if (p < scanEnd && text[p] === "[") {
         const closeArr = extractBalancedDelim(text, p, "[", "]", scanEnd);
         const arrEnd = closeArr !== -1 && closeArr <= scanEnd ? closeArr : scanEnd;
-        spans.push(...extractArrayStyleObjectSpans(text, p, arrEnd));
+        for (const item of extractArrayStyleObjectSpans(text, p, arrEnd)) spans.push(item);
       }
       if (attrCloseQuote === -1) break;
       lastEnd = attrCloseQuote + 1;
@@ -2598,7 +2598,7 @@ function extractReturnStyleObjectDecls(stmt, depth, isVanillaExtract) {
       if (stmt[j] === "{") {
         const closeB = extractBalancedDelim(stmt, j, "{", "}");
         const inner = stmt.slice(j + 1, closeB !== -1 ? closeB : stmt.length).trim();
-        if (inner) out.push(...extractCssDeclsFromJsStyleObjText(inner, depth, isVanillaExtract));
+        if (inner) for (const item of extractCssDeclsFromJsStyleObjText(inner, depth, isVanillaExtract)) out.push(item);
         i = closeB !== -1 ? closeB : stmt.length - 1;
         if (closeB !== -1) {
           st.lastSig = "}";
@@ -2935,11 +2935,11 @@ function extractCssDeclsFromJsStyleObjText(
   if (depth === 0) {
     const spans = [];
     if (Array.isArray(extraDirectSpans) && extraDirectSpans.length > 0) {
-      spans.push(...extraDirectSpans);
+      for (const item of extraDirectSpans) spans.push(item);
     }
     if (rawText.includes("{")) {
-      spans.push(...extractInlineStyleObjectSpans(rawText, nonCodeMask));
-      spans.push(...extractStyleCallObjectSpans(rawText, isVanillaExtract, scanAngles, extraCallOpenParens, nonCodeMask));
+      for (const item of extractInlineStyleObjectSpans(rawText, nonCodeMask)) spans.push(item);
+      for (const item of extractStyleCallObjectSpans(rawText, isVanillaExtract, scanAngles, extraCallOpenParens, nonCodeMask)) spans.push(item);
     }
     if (spans.length > 0) {
       spans.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -2983,7 +2983,7 @@ function extractCssDeclsFromJsStyleObjText(
           if (sp) {
             const slice = rawText.slice(sp.start, sp.end).trim();
             if (slice) {
-              out.push(...extractCssDeclsFromJsStyleObjText(slice, 1, isVanillaExtract, scanAngles));
+              for (const item of extractCssDeclsFromJsStyleObjText(slice, 1, isVanillaExtract, scanAngles)) out.push(item);
             }
             const endCh = rawText[sp.end];
             if ((sp.start === 0 && endCh === "}") || endCh === '"' || endCh === "'") {
@@ -2997,7 +2997,7 @@ function extractCssDeclsFromJsStyleObjText(
       for (const sp of nonOverlapping) {
         const slice = rawText.slice(sp.start, sp.end).trim();
         if (slice) {
-          out.push(...extractCssDeclsFromJsStyleObjText(slice, 1, isVanillaExtract, scanAngles));
+          for (const item of extractCssDeclsFromJsStyleObjText(slice, 1, isVanillaExtract, scanAngles)) out.push(item);
         }
       }
       return out;
@@ -3026,7 +3026,7 @@ function extractCssDeclsFromJsStyleObjText(
       if (!entry || entry.startsWith("...")) continue;
       const colonIdx = findTopLevelColon(entry, stmtLex);
       if (colonIdx <= 0) {
-        out.push(...extractReturnStyleObjectDecls(entry, depth + 1, isVanillaExtract));
+        for (const item of extractReturnStyleObjectDecls(entry, depth + 1, isVanillaExtract)) out.push(item);
         continue;
       }
       let rawKey = entry.slice(0, colonIdx).trim();
@@ -3050,10 +3050,10 @@ function extractCssDeclsFromJsStyleObjText(
               if (body.startsWith("{")) {
                 const bClose = extractBalancedDelim(body, 0, "{", "}");
                 const innerBody = bClose !== -1 ? body.slice(1, bClose).trim() : body.slice(1).trim();
-                if (innerBody) out.push(...extractCssDeclsFromJsStyleObjText(innerBody, depth + 1, isVanillaExtract));
+                if (innerBody) for (const item of extractCssDeclsFromJsStyleObjText(innerBody, depth + 1, isVanillaExtract)) out.push(item);
               }
             } else {
-              out.push(...extractReturnStyleObjectDecls(afterArrow, depth + 1, isVanillaExtract));
+              for (const item of extractReturnStyleObjectDecls(afterArrow, depth + 1, isVanillaExtract)) out.push(item);
             }
           } else {
             const inner = closeB !== -1 ? rawVal.slice(1, closeB).trim() : rawVal.slice(1).trim();
@@ -3096,7 +3096,7 @@ function extractCssDeclsFromJsStyleObjText(
           } else if (condKey && enclosingCssProp && rawVal && !isTsTypeValue(rawVal)) {
             out.push({ prop: enclosingCssProp, value: rawVal });
           } else {
-            out.push(...extractReturnStyleObjectDecls(entry, depth + 1, isVanillaExtract));
+            for (const item of extractReturnStyleObjectDecls(entry, depth + 1, isVanillaExtract)) out.push(item);
           }
         }
         continue;
@@ -3117,7 +3117,7 @@ function extractCssDeclsFromJsStyleObjText(
           ? extractCssDeclsFromJsStyleObjText(inner, depth + 1, isVanillaExtract, null, null, false, null, null, nextEnclosing)
           : [];
         if (innerDecls.length > 0) {
-          out.push(...innerDecls);
+          for (const item of innerDecls) out.push(item);
         } else if (
           prop &&
           isKnownCssPropertyName(prop) &&
@@ -6824,7 +6824,7 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
       vueAttrWasOpen = true;
       const vAdv = advanceVueStyleAttrOnLine(code, pendingVueStyleAttr, 0);
       if (vAdv.spans.length > 0) {
-        extraDirectSpans.push(...vAdv.spans);
+        for (const item of vAdv.spans) extraDirectSpans.push(item);
         vueAttrHadObj = true;
       }
       if (vAdv.closedAt !== -1) {
@@ -6991,18 +6991,18 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
       if (cssModeForLine || cssDeclLookahead) {
         if (fileMeta.isStylesheet || hasOpenStyleTagCss) {
           for (const sl of styleTagCssSlices) {
-            if (sl) cssDecls.push(...extractCssDeclsFromCssText(sl, fileMeta.isSassIndented));
+            if (sl) for (const item of extractCssDeclsFromCssText(sl, fileMeta.isSassIndented)) cssDecls.push(item);
           }
         }
         if (!fileMeta.isStylesheet && !inStyleTagForEval && (inStyledTemplate || opensStyledTpl)) {
           if (inStyledTemplate && openTplCssSlice.length > 0) {
-            cssDecls.push(...extractCssDeclsFromCssText(openTplCssSlice, fileMeta.isSassIndented));
+            for (const item of extractCssDeclsFromCssText(openTplCssSlice, fileMeta.isSassIndented)) cssDecls.push(item);
           }
           for (const sl of newTplSlices) {
-            cssDecls.push(...extractCssDeclsFromCssText(sl, fileMeta.isSassIndented));
+            for (const item of extractCssDeclsFromCssText(sl, fileMeta.isSassIndented)) cssDecls.push(item);
           }
         } else if (!fileMeta.isStylesheet && !hasOpenStyleTagCss) {
-          cssDecls.push(...extractCssDeclsFromCssText(code, fileMeta.isSassIndented));
+          for (const item of extractCssDeclsFromCssText(code, fileMeta.isSassIndented)) cssDecls.push(item);
         }
       }
       if (objStyleModeForLine) {
@@ -7024,7 +7024,7 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
         );
       }
       if (!fileMeta.isStylesheet && !inStyleTagForEval && !isLineTsNonJsx) {
-        cssDecls.push(...extractInlineHtmlStyleDecls(markupCodeForCheck, markupNonCodeMask));
+        for (const item of extractInlineHtmlStyleDecls(markupCodeForCheck, markupNonCodeMask)) cssDecls.push(item);
       }
 
       const tokenRefs = findTokenRefsOnLine(code, fileMeta);
@@ -8307,7 +8307,7 @@ function changedElementContextMoves(oldStream, newStream, oldTree, newTree, repo
   const news = changedLineElements(newStream, newTree);
   if (olds.length === 0 || news.length === 0) return [];
   const moves = pairChangedElements(olds, news, reported);
-  moves.push(...interactivityTextFlips(olds, news, reported));
+  for (const item of interactivityTextFlips(olds, news, reported)) moves.push(item);
   return moves;
 }
 
@@ -8840,7 +8840,7 @@ function annotateChangedLineOwners(oldStream, newStream, hunkContext) {
   matchOwnerChildren(oldTree.root.children, newTree.root.children, nextId, pools);
   const contextMoves = pairUnchangedMovedOwners(pools, nextId);
   const reportedLines = new Set(contextMoves.flatMap((mv) => [`o${mv.oldLine}`, `n${mv.newLine}`]));
-  contextMoves.push(...changedElementContextMoves(oldStream, newStream, oldTree, newTree, reportedLines));
+  for (const item of changedElementContextMoves(oldStream, newStream, oldTree, newTree, reportedLines)) contextMoves.push(item);
   const idOf = (tree) => (line) => tree.lineOwners.get(line)?.id ?? tree.root.id;
   // Audit r13-9: the interaction context of a line's owner element ("self", its ancestors) and of the elements written
   // inside it on its lines ("inner", the owner itself included), so elements paired across owners stay in one context.

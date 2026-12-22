@@ -992,8 +992,8 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
   const ignored = [];
   for (const r of regions) {
     const res = collectColorLiteralSites(raw, r.start, r.end, r.dialect);
-    sites.push(...res.sites);
-    ignored.push(...res.ignored);
+    for (const item of res.sites) sites.push(item);
+    for (const item of res.ignored) ignored.push(item);
   }
   const siteByStart = new Map(sites.map((s) => [s.start, s]));
   const mergedIgnored = mergeSortedSpans(ignored);

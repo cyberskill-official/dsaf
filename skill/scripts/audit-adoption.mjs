@@ -3149,7 +3149,7 @@ export function scanAdoption(targetPath, opts = {}) {
             attr.valueKind === "expr" ||
             (ext === ".vue" && (attr.rawName === ":class" || attr.rawName === "v-bind:class"));
           const strCandidates = isClassExpr ? extractStringLiteralsFromExpr(attr.valueText) : [attr.valueText];
-          tagClassOverrideTokens.push(...findMatchingClassOverrideTokens(strCandidates));
+          for (const item of findMatchingClassOverrideTokens(strCandidates)) tagClassOverrideTokens.push(item);
         }
 
         if (norm.propName) {
@@ -3234,9 +3234,9 @@ export function scanAdoption(targetPath, opts = {}) {
         config: opts?.config,
         onOff: opts?.onOff,
       });
-      allActiveFindings.push(...applied.active);
-      allWaivedFindings.push(...applied.waived);
-      if (applied.unusedIgnores?.length) allUnusedIgnores.push(...applied.unusedIgnores);
+      for (const item of applied.active) allActiveFindings.push(item);
+      for (const item of applied.waived) allWaivedFindings.push(item);
+      if (applied.unusedIgnores?.length) for (const item of applied.unusedIgnores) allUnusedIgnores.push(item);
     }
   }
 
@@ -3393,7 +3393,7 @@ export function scanAdoption(targetPath, opts = {}) {
     maxFileBytes: effectiveMaxFileBytes,
   });
   if (engineeringDiscipline.findings.length > 0) {
-    allActiveFindings.push(...engineeringDiscipline.findings);
+    for (const item of engineeringDiscipline.findings) allActiveFindings.push(item);
   }
 
   let vendored = new Map();
@@ -3458,7 +3458,7 @@ export function scanAdoption(targetPath, opts = {}) {
       });
       gated = cw.active;
       if (cw.waived.length > 0) {
-        gatedWaived.push(...cw.waived);
+        for (const item of cw.waived) gatedWaived.push(item);
         if (vendored && vendored.size > 0) {
           for (const wf of cw.waived) {
             if (typeof wf?.demotedBy === "string" && wf.demotedBy.startsWith("vendored:")) {
@@ -3471,9 +3471,9 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
     allActiveFindings.length = 0;
-    allActiveFindings.push(...gated);
+    for (const item of gated) allActiveFindings.push(item);
     allWaivedFindings.length = 0;
-    allWaivedFindings.push(...gatedWaived);
+    for (const item of gatedWaived) allWaivedFindings.push(item);
   }
   const unusedOff = opts.config?.rules?.["dsaf/unused-ignore"] === "off";
   const malformedOff = opts.config?.rules?.["dsaf/waiver-malformed"] === "off";
@@ -3805,7 +3805,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       } catch {
         continue;
       }
-      if (ent.isDirectory()) out.push(...walk(full, depth + 1, skipBuild));
+      if (ent.isDirectory()) for (const item of walk(full, depth + 1, skipBuild)) out.push(item);
       else if (ent.isFile()) out.push(full);
     }
     return out;
