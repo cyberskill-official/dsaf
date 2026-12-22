@@ -1707,6 +1707,8 @@ export function runSelfTest({
         mkdirSync(join(c1213Dir, ".pnpm-store/Build/components"), { recursive: true });
         mkdirSync(join(c1213Dir, ".pnpm-store/sub/build/components"), { recursive: true });
         mkdirSync(join(c1213Dir, "src/components"), { recursive: true });
+        writeFileSync(join(c1213Dir, "sub/package.json"), "{}"); // build/ is output at the top of a package only (default-exclusions.mjs)
+        writeFileSync(join(c1213Dir, ".pnpm-store/sub/package.json"), "{}");
         writeFileSync(join(c1213Dir, "Build/components/Btn.tsx"), "export const Btn = () => null;\n");
         writeFileSync(join(c1213Dir, "sub/build/components/LowerSkip.tsx"), "export const LowerSkip = () => null;\n");
         writeFileSync(join(c1213Dir, ".pnpm-store/Build/components/SymBtn.tsx"), "export const SymBtn = () => null;\n");
@@ -1726,7 +1728,7 @@ export function runSelfTest({
           expectedWalkComponents,
           `C12-13: collectFiles must keep Build/ and symlink to .pnpm-store/Build/ while excluding build/ (got ${walkRes.counts.components})`
         );
-        assert.equal(walkRes.filesScanned, expectedWalkComponents);
+        assert.equal(walkRes.filesScanned, expectedWalkComponents + 1, "the components and sub/package.json");
 
         const preAll = [
           join(c1213Dir, "Build/components/Btn.tsx"),
@@ -1756,6 +1758,7 @@ export function runSelfTest({
           const c1213LowerDisk = join(scratch, "c12-13-lower-disk");
           mkdirSync(join(c1213LowerDisk, "sub/build/components"), { recursive: true });
           writeFileSync(join(c1213LowerDisk, "sub/build/components/DiskLower.tsx"), "export const DiskLower = () => null;\n");
+          writeFileSync(join(c1213LowerDisk, "sub/package.json"), "{}");
           const bypassProbe = analyzeDirectory(c1213LowerDisk, {
             precollectedFiles: [join(c1213LowerDisk, "sub/Build/components/DiskLower.tsx")],
           });

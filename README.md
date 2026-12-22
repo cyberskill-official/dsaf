@@ -232,7 +232,7 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Cap SARIF results (default `5000`; `0` for unlimited) with explicit truncation metadata. |
 | `--actions <file.json>` | `runtime` | Audit interactive UI states (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`) with `action:<name>` tagging; `--fail-on-unreachable-action` fails unreachable states. |
 | `--concurrency <n>` | `runtime` | Audit up to `n` rendered pages concurrently (forced to `1` with `--cdp` or `--lighthouse`). |
-| `--target-timeout <seconds>` (or `DSAF_TARGET_TIMEOUT`) | `runtime`, `inspect` | Time limit for one page (default `120`, `0` = none). A page that has not finished is closed and reported as not analysed, exit `3`. |
+| `--target-timeout <seconds>` (or `DSAF_TARGET_TIMEOUT`) | `runtime`, `inspect`, `check`, `audit` | Time limit for one page (default `120`, `0` = none). A page that has not finished is closed and reported as not analysed, exit `3`. |
 | `--no-sandbox` (or `DSAF_NO_SANDBOX=1`) | `runtime`, `inspect` | Disable the Chromium operating system sandbox inside root containers. |
 | `--same-origin-only` | `runtime`, `inspect` | Block navigation outside the initial landing origin (non-web schemes and popups are always blocked). |
 | `--shard <i/n>` | `runtime` | Partition `--storybook` audits into `n` deterministic slices across `--max-stories` (default `8`). |

@@ -93,6 +93,7 @@ import {
   applyVendoredDemotion,
   detectVendoredFiles,
   formatExcluded,
+  assertFlagsRespectLocks,
   gateNotices,
   portableConfigPath,
   formatVendoredSummary,
@@ -108,13 +109,12 @@ import {
   assertEnvPolicy,
   isUnjudgedSkip,
   resolveUnanalysedMode,
-  unanalysedGateFails,
   unanalysedWayOut,
   assertGateProfile,
   parseRuleSet,
   DEFAULT_GATE_PROFILE,
   assertFailOn,
-  failOnBlockingCount,
+  computeCiVerdict,
   parseSarifMaxResults,
   portableTargetPath,
   scanStaticImportsLinear,
@@ -27052,22 +27052,7 @@ export function runHookStdin(rawStdin, options = {}) {
         cfg = loadEffectiveConfig(cfgLookupDir, { fallbackDir: cfgFallbackDir });
       }
     }
-    if (cfg?.locked?.includes("profile") && options.profile && options.profile !== cfg.profile) {
-      throw new Error(`--profile ${options.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("ruleSet") && reqStdinRuleSet) {
-      const reqRs = reqStdinRuleSet.join(".");
-      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-      }
-    }
-    if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
-      throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
-      throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
-    }
+    assertFlagsRespectLocks(cfg, { profile: options.profile, ruleSet: reqStdinRuleSet, maxFileSize: options.maxFileBytes, gateVendored: options.gateVendored }, "cli");
   } catch (err) {
     if (isPreEdit) return emitHookAnalysisError(err, "dsaf.config.json");
     throw err;
@@ -29066,12 +29051,7 @@ export function startCheckTarget(target, options = {}) {
     const num = Number(raw);
     return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
   };
-  if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
-    throw new Error(`maxFileSize '${options.maxFileBytes}' conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-  }
-  if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
-    throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
-  }
+  assertFlagsRespectLocks(cfg, { profile: options.profile, ruleSet: options.ruleSet, maxFileSize: options.maxFileBytes, gateVendored: options.gateVendored });
   const maxSizeLockedUnset = Boolean(cfg?.locked?.includes("maxFileSize")) && cfg?.maxFileSize == null;
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? (maxSizeLockedUnset ? 1_000_000 : envNum("DSAF_MAX_FILE_BYTES", 1_000_000));
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
@@ -29081,18 +29061,8 @@ export function startCheckTarget(target, options = {}) {
   if (options.onlyFiles) {
     for (let i = files.length - 1; i >= 0; i--) if (!options.onlyFiles.has(files[i].full)) files.splice(i, 1);
   }
-  if (cfg?.locked?.includes("profile") && options.profile !== undefined && options.profile !== null && options.profile !== cfg.profile) {
-    throw new Error(`profile '${options.profile}' conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || cfg.lockedBy || "config"}`);
-  }
   const effectiveProfile = options.profile || cfg?.profile || options.defaultProfile || "strict";
   const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
-  if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
-    const reqRs = reqRuleSet.join(".");
-    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-    if (reqRs !== cfgRs) {
-      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-  }
   const effectiveRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
   const hasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
   // Story and example files lower their findings one level (applyFileKindDemotion), so their files are scanned at every tier.
@@ -29355,6 +29325,70 @@ function readBoundedStdin(maxBytes = 20_000_000) {
 }
 
 let changedLinesModule = null;
+
+/**
+ * What `dsaf hook check` and the MCP tool dsaf_hook_check do with a target: scan it at the tiers the gate and the list
+ * need, mark the findings `changedLines` (`{ module: changed-lines.mjs, map: gitChangedLines(...) }`) leaves out of the
+ * gate, and take the verdict from computeCiVerdict. `tier`: the tier to list, and without `failOn` also the tier that
+ * gates (default "floor"; "reflex" gates on Reflex findings only). `scan`: further checkTarget options.
+ */
+export function judgeTarget(absTarget, { tier, failOn, reportUnusedIgnores = false, failOnUnusedIgnores = false, failOnUnanalysed, changedLines = null, config = null, waivers = null, ...scan }) {
+  // failOn reflex|finish has to see every tier; `tier` then says which findings are listed (default: the gated ones).
+  const gateNeedsAll = failOn === "reflex" || failOn === "finish";
+  const listTier = tier || (gateNeedsAll ? "all" : "floor");
+  const analysisTier = failOn === undefined && !reportUnusedIgnores ? listTier : gateNeedsAll || reportUnusedIgnores || listTier !== "floor" ? "all" : "floor";
+  const result = checkTarget(absTarget, {
+    ...scan,
+    tier: analysisTier,
+    reportUnusedIgnores,
+    config,
+    waivers,
+    stylesheetCustomRules: true,
+    ...(changedLines ? { vendoredChangedLines: changedLines.map } : {}),
+  });
+  const { counts, waived: allWaived, unusedIgnores } = result;
+  // changedLines: mark every finding; pre-existing ones stay listed but are left out of the gate counts.
+  let gateCounts = counts;
+  let changedLinesSummary = null;
+  if (changedLines) {
+    const { module: cl, map } = changedLines;
+    const baseDir = statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+    const policyChanges = cl.policyChangeFindings(map, baseDir, { config, paths: [waivers?.path] });
+    result.active.unshift(...policyChanges); // first, so the text list cannot cut them off
+    counts.finish += policyChanges.length;
+    cl.classifyFindingsByChangedLines(result.active, map, baseDir);
+    cl.classifyFindingsByChangedLines(unusedIgnores, map, baseDir);
+    const pre = cl.preExistingTierCounts(result.active);
+    gateCounts = { floor: counts.floor - pre.floor, reflex: counts.reflex - pre.reflex, finish: counts.finish - pre.finish };
+    changedLinesSummary = cl.summarizeChangedLines(result.active, map);
+  }
+  const active =
+    listTier === analysisTier
+      ? result.active
+      : result.active.filter((f) => f.tier === listTier || f.ruleId === "dsaf/policy-changed" || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
+  const countsReflectAllTiers = listTier === analysisTier || gateNeedsAll || (failOn === "floor" && listTier === "reflex");
+  const waived = countsReflectAllTiers ? allWaived : allWaived.filter((f) => f.tier === listTier);
+  const inTier = (t) => active.filter((f) => f.tier === t).length;
+  const verdict = computeCiVerdict({
+    floorCount: failOn === undefined && listTier === "reflex" ? 0 : gateCounts.floor,
+    reflexCount: gateCounts.reflex,
+    finishCount: gateCounts.finish,
+    failOn: failOn ?? (listTier === "floor" ? "floor" : "reflex"),
+    files: result.files,
+    failOnUnanalysed,
+    gateFailures: [failOnUnusedIgnores && unusedIgnores.some((f) => f.scope !== "pre-existing") && "unused-ignores"],
+  });
+  return {
+    result,
+    verdict,
+    listTier,
+    active,
+    waived,
+    waivers: countsReflectAllTiers ? result.waivers : { ...result.waivers, waived: waived.length },
+    counts: countsReflectAllTiers ? counts : { ...counts, floor: inTier("floor"), reflex: inTier("reflex"), finish: inTier("finish"), waived: waived.length },
+    changedLines: changedLinesSummary,
+  };
+}
 
 function main() {
   const argv = process.argv.slice(2);
@@ -29676,55 +29710,34 @@ function main() {
       process.exit(2);
     }
   }
-  let checkRes;
+  let judged;
   let cfg = null;
   let loadedWaivers = null;
-  let changedLineMap = null;
-  // --fail-on reflex|finish has to see every tier; --tier then says which findings are listed (default: the gated ones).
-  const gateNeedsAll = flags.failOn === "reflex" || flags.failOn === "finish";
-  const listTier = flags.failOn === undefined || flags.tierExplicit ? flags.tier : gateNeedsAll ? "all" : "floor";
-  const analysisTier =
-    flags.failOn === undefined && !flags.reportUnusedIgnores
-      ? flags.tier
-      : gateNeedsAll || flags.reportUnusedIgnores || listTier !== "floor"
-      ? "all"
-      : "floor";
   try {
     cfg = loadEffectiveConfig(absTarget, { configPath: flags.configPath });
-    if (cfg?.locked.includes("profile") && flags.profile && flags.profile !== cfg.profile) {
-      throw new Error(`--profile ${flags.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path}`);
-    }
-    if (cfg?.locked.includes("ruleSet") && flags.ruleSet) {
-      const reqRs = flags.ruleSet.join(".");
-      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path}`);
-      }
-    }
-    if (cfg?.locked.includes("maxFileSize") && flags.maxFileSize !== undefined && flags.maxFileSize !== cfg.maxFileSize) {
-      throw new Error(`--max-file-size ${flags.maxFileSize} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path}`);
-    }
     if (flags.unanalysedFlagClash) throw new Error("--fail-on-unanalysed and --no-fail-on-unanalysed are opposites: pass one of them.");
-    if (cfg?.locked.includes("gateVendored") && flags.gateVendored && cfg.gateVendored !== true) {
-      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path}`);
-    }
+    assertFlagsRespectLocks(cfg, flags, "cli");
     const explicitProfile = flags.profile;
     flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
-    flags.failOnUnanalysed = resolveUnanalysedMode(flags.failOnUnanalysed, cfg, flags.failOnUnanalysed ? "--fail-on-unanalysed" : "--no-fail-on-unanalysed");
+    flags.failOnUnanalysed = resolveUnanalysedMode(flags.failOnUnanalysed, cfg);
     syncCustomRules(cfg ?? null);
     const waiverCustomRules = collectWaiverCustomRules([absTarget], cfg?.customRules);
     loadedWaivers = loadWaivers(absTarget, { customRules: waiverCustomRules });
     // --changed-lines: computed before the scan, so a bad ref or a non-git target exits 2 without scanning.
-    if (flags.changedLines !== undefined) {
-      changedLineMap = changedLinesModule.gitChangedLines(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changedLines);
-    }
-    checkRes = checkTarget(target, {
-      config: cfg,
-      stylesheetCustomRules: true,
-      waivers: loadedWaivers,
-      tier: analysisTier,
+    const changedLines =
+      flags.changedLines !== undefined
+        ? { module: changedLinesModule, map: changedLinesModule.gitChangedLines(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changedLines) }
+        : null;
+    judged = judgeTarget(absTarget, {
+      tier: flags.tierExplicit ? flags.tier : undefined,
+      failOn: flags.failOn,
       reportUnusedIgnores: flags.reportUnusedIgnores,
+      failOnUnusedIgnores: flags.failOnUnusedIgnores,
+      failOnUnanalysed: flags.failOnUnanalysed,
+      changedLines,
+      config: cfg,
+      waivers: loadedWaivers,
       dsCss: flags.dsCss,
       rtl: flags.rtl,
       profile: explicitProfile,
@@ -29733,7 +29746,6 @@ function main() {
       jobs: flags.jobs,
       cacheDir: flags.cacheDir,
       ...(flags.gateVendored ? { gateVendored: true } : {}),
-      ...(changedLineMap ? { vendoredChangedLines: changedLineMap } : {}),
       ...(flags.changed !== undefined ? { onlyFiles: gitChangedFiles(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changed) } : {}),
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
@@ -29741,57 +29753,9 @@ function main() {
     console.error(`ERROR: ${safeErr(err)}`);
     process.exit(errorExitCode(err));
   }
-  const { filesScanned, files: coverage, counts, waived: allWaived, unusedIgnores: allUnused } = checkRes;
-  // --changed-lines: mark every finding; pre-existing ones stay listed but are left out of the gate counts.
-  let gateCounts = counts;
-  let changedLinesSummary = null;
-  if (changedLineMap) {
-    const baseDir = statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
-    const policyChanges = changedLinesModule.policyChangeFindings(changedLineMap, baseDir, { config: cfg, paths: [loadedWaivers?.path] });
-    checkRes.active.unshift(...policyChanges); // first, so the text list cannot cut them off
-    counts.finish += policyChanges.length;
-    changedLinesModule.classifyFindingsByChangedLines(checkRes.active, changedLineMap, baseDir);
-    const pre = changedLinesModule.preExistingTierCounts(checkRes.active);
-    gateCounts = { ...counts, floor: counts.floor - pre.floor, reflex: counts.reflex - pre.reflex, finish: counts.finish - pre.finish };
-    changedLinesSummary = changedLinesModule.summarizeChangedLines(checkRes.active, changedLineMap);
-    changedLinesModule.classifyFindingsByChangedLines(allUnused, changedLineMap, baseDir);
-  }
-  const allActive =
-    listTier === analysisTier
-      ? checkRes.active
-      : checkRes.active.filter(
-          (f) => f.tier === listTier || f.ruleId === "dsaf/policy-changed" || ((flags.reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f))
-        );
-  const countsReflectAllTiers = gateNeedsAll || (flags.failOn === "floor" && listTier === "reflex");
-  const displayWaived =
-    listTier === analysisTier || countsReflectAllTiers
-      ? allWaived
-      : allWaived.filter((f) => f.tier === listTier);
-  const displayWaivers =
-    listTier === analysisTier || countsReflectAllTiers
-      ? checkRes.waivers
-      : { ...checkRes.waivers, waived: displayWaived.length };
-  const displayCounts =
-    listTier === analysisTier || countsReflectAllTiers
-      ? counts
-      : {
-          ...counts,
-          floor: allActive.filter((x) => x.tier === "floor").length,
-          reflex: allActive.filter((x) => x.tier === "reflex").length,
-          finish: allActive.filter((x) => x.tier === "finish").length,
-          waived: displayWaived.length,
-        };
-  // Exit contract: 0 pass, 1 gate findings (or unanalysed/unused-ignores gate failures), 3 analysis incomplete.
-  const coverageStatus = coverage.failedCount > 0 ? "incomplete" : coverage.analysed === 0 ? "no_files" : coverage.skippedCount > 0 ? "partial" : "complete";
-  const blocking = flags.failOn !== undefined ? failOnBlockingCount(flags.failOn, gateCounts) : flags.tier === "all" ? gateCounts.floor + gateCounts.reflex : flags.tier === "reflex" ? gateCounts.reflex : gateCounts.floor;
-  const gatingUnused = changedLineMap ? allUnused.filter((f) => f.scope !== "pre-existing") : allUnused;
-  const gateFailed = blocking > 0 || unanalysedGateFails(coverage, flags.failOnUnanalysed) || (flags.failOnUnusedIgnores && gatingUnused.length > 0);
-  const passed = !gateFailed && coverage.failedCount === 0;
-  const exitCode = gateFailed ? 1 : coverage.failedCount > 0 ? 3 : 0;
-  const gateFailures = [
-    unanalysedGateFails(coverage, flags.failOnUnanalysed) && "unanalysed-files",
-    flags.failOnUnusedIgnores && gatingUnused.length > 0 && "unused-ignores",
-  ].filter(Boolean);
+  const { result: checkRes, verdict, listTier, active: allActive, waived: displayWaived, waivers: displayWaivers, counts: displayCounts, changedLines: changedLinesSummary } = judged;
+  const { filesScanned, files: coverage, unusedIgnores: allUnused } = checkRes;
+  const { exitCode, passed, coverageStatus } = verdict;
 
   const isFileTarget = existsSync(absTarget) && statSync(absTarget).isFile();
   const repoRoot = isFileTarget ? dirname(absTarget) : absTarget;
@@ -29809,7 +29773,7 @@ function main() {
   if (flags.sarif) {
     writeValidatedOutputFile(
       flags.sarif,
-      JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults, notices: gateNotices({ exitCode, coverageStatus, gateFailures }, { files: coverage }), exitCode }), null, 2) + "\n",
+      JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults, notices: gateNotices(verdict, { files: coverage }), exitCode }), null, 2) + "\n",
       { label: "--sarif", rootDir: repoRoot }
     );
   }

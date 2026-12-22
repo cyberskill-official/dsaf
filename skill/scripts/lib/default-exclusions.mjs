@@ -1,7 +1,8 @@
 /**
  * The paths a scan leaves out by default. One rule for the static scan (dsaf-hook.mjs), the token scan (audit-tokens.mjs),
- * the adoption scan (audit-adoption.mjs), the pipeline that feeds them, and the checker that `dsaf guardrails` writes
- * (discipline-checker.mjs, which reads no config). The list is documented in docs/exit-codes.md
+ * the adoption scan (audit-adoption.mjs), the pipeline that feeds them, recon, ds-manifest, doctor, the figma-diff token
+ * directory, and the checker that `dsaf guardrails` writes (discipline-checker.mjs, which reads no config). The list is
+ * documented in docs/exit-codes.md
  * ("Default exclusions"); config "defaultIgnores": false turns it off except for ALWAYS_SKIPPED and dot-directories.
  */
 import { existsSync } from "node:fs";
@@ -38,7 +39,8 @@ function gitIgnoredPaths(rootAbs) {
 /**
  * Returns `classify(relPath, isDir = false)` for paths relative to `root` ("/"-separated): "" when the path is in scope,
  * else why it is left out: "output" (build and tool output, dependencies, dot-directories), "vendor", "test" or "demo".
- * A path that is a demo and something else gets the other class, so a caller that includes demos still leaves it out.
+ * A path with two classes gets "output" before "vendor" and "test", and "demo" last, so a caller that keeps tests or
+ * demos still leaves out the dependencies inside them.
  * `keepDirs`: dot-directory names to keep in scope. git runs at most once, and only when a generic name sits below the top.
  */
 export function defaultExclusions(root, { config = null, keepDirs = [] } = {}) {
@@ -69,7 +71,7 @@ export function defaultExclusions(root, { config = null, keepDirs = [] } = {}) {
     const name = rel.slice(slash + 1);
     const parent = classifyDir(parentRel);
     let { cls, pending } = parent;
-    if (cls === "" || cls === "demo") {
+    if (cls !== "output") {
       let own = ALWAYS_SKIPPED.has(name) || (name.startsWith(".") && !keep.has(name)) ? "output" : "";
       if (!own && enabled) {
         own = ANYWHERE.get(name.toLowerCase()) || (ANYWHERE_PATH_RE.test(rel) ? "output" : TEST_NAME_RE.test(`${rel}/`) ? "test" : "");
@@ -78,7 +80,7 @@ export function defaultExclusions(root, { config = null, keepDirs = [] } = {}) {
         else if (generic && (!pending || pending === "demo")) pending = generic;
         if (!own && pending && isGitIgnored(rel)) own = pending;
       }
-      if (own && (own !== "demo" || cls === "")) cls = own;
+      if (own && (cls === "" || own === "output" || (cls === "demo" && own !== "demo"))) cls = own;
     }
     const out = { cls, pending };
     dirs.set(rel, out);
@@ -95,4 +97,13 @@ export function defaultExclusions(root, { config = null, keepDirs = [] } = {}) {
     if (BUNDLE_NAME_RE.test(rel)) return "output";
     return cls || (pending && isGitIgnored(rel) ? pending : "");
   };
+}
+
+/**
+ * The same rule for a scan that takes stock of a repository (recon, ds-manifest): returns `(relPath, isDir) => boolean`,
+ * true for output, dependencies and vendored code. Tests, demos and stories stay in: there they are evidence, not noise.
+ */
+export function inventoryExclusions(root, { config = null, keepDirs = [] } = {}) {
+  const classify = defaultExclusions(root, { config, keepDirs: [".storybook", ...keepDirs] });
+  return (relPath, isDir = false) => ["output", "vendor"].includes(classify(relPath, isDir));
 }

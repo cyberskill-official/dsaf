@@ -38,6 +38,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - An invalid `DSAF_PROFILE`, `DSAF_MAX_FILE_BYTES`, `DSAF_FILE_TIMEOUT_MS` or `DSAF_RUNTIME_TIMEOUT_MS` is an error (exit `2`) instead of being ignored.
 - `--allow-soft-skip` accepts only a missing browser; a browser that crashes fails the run. Soft skips are refused on pull requests into `main`, `master` or `release/...`, as they already were on those branches.
 - The browser audit started by `check` or `audit` stops after 30 minutes (exit `3`). Set `DSAF_RUNTIME_TIMEOUT_MS` to change this.
+- `dsaf hook check` exits `3`, not `1`, when a file could not be read and the run also fails because files were not analysed. This matches `dsaf check`.
+- `dsaf recon`, `ds-manifest`, `doctor` and `figma-diff` leave out the same build output and dependency directories as the scanner. Their file counts can change.
 - `config.path` in the JSON of `check`, `audit`, `hook check` and the MCP tools is relative to the repository, not an absolute path.
 - The `check-design-discipline.mjs` that `dsaf guardrails` writes is generated from the file scan itself instead of a separate copy, so it reports the same hardcoded colors, `!important` and Tailwind arbitrary values as `dsaf hook check`. On unusual source its counts can differ from the earlier checker, and it lists a file nested over 256 levels as skipped. Run `dsaf update` to get the new file.
 - Angular, Jinja and Astro templates are read, so their real findings appear and false ones on bound attributes do not. More code is read too: `Style="…"` in any letter case (.vue, .html), `<script lang=tsx>` without quotes, Svelte attributes that use the same quote inside `{…}`, code after the comment forms `--!>`, `<!-->` and `<!--->`, rules after a brace or comment opener inside an unquoted `url()`, and class helpers inside a JSX argument.
@@ -74,6 +76,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix` plans Tailwind transitions in large files in linear time: 12,000 elements take 1.5 s instead of 6.9 s.
 - New rule `dsaf/policy-changed` (experimental, Finish): with `--changed-lines`, DSAF reports edits to `dsaf.config.json`, the files it extends, `.dsaf/waivers.json` and the finding baseline. `docs/ci-recipes.md` shows how to take the policy from the base branch.
 - `check` and the Markdown report say what the policy took out: rules that are off, ignored paths and waived findings, with the Floor count.
+- New `--target-timeout` on `dsaf check` and `dsaf audit`. The SARIF file of `dsaf tokens` says why the run stopped when it exits `3`. A flag that conflicts with a locked setting gives the same message in every command, the API and the MCP tools.
 - The report heading says PARTIAL or NO FILES instead of PASS when files in scope were not analysed. JUnit and SARIF say why a run failed when no finding did.
 - Ending `check` with a signal also ends its browser audit.
 - A fix to the scanner reaches the generated checker without a second change, and `dsaf guardrails` stops with an error rather than write an incomplete checker. The checker names the line of every waiver whose reason it does not accept.

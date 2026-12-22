@@ -87,7 +87,7 @@ A symbolic link that stays inside the scanned directory is followed, and its tar
 
 ### Default exclusions
 
-`check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped.
+`check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped. `doctor` (token files), `figma-diff` (`--tokens` directory), `recon` and `ds-manifest` use the same list, with the difference noted below.
 
 The `check-design-discipline.mjs` checker that `dsaf guardrails` writes leaves the same paths out. It reads no `dsaf.config.json`, so `defaultIgnores` and `ignores` do not change what it reads.
 
@@ -96,7 +96,7 @@ The `check-design-discipline.mjs` checker that `dsaf guardrails` writes leaves t
 | Anywhere | `node_modules/`; every directory whose name starts with a dot; `__tests__/`, `__fixtures__/`; `*.test.*`, `*.spec.*`; `*.min.css`, `*.min.js`, `*.bundle.css`, `*.bundle.js`, `*.bundle.mjs`; `storybook-static/`, `_audit/`, `_vendor/`, `_site/`, `src-tauri/`, `playwright-report/`, `test-results/`, `audit-output/`, `dsaf-audit-output/`, `__pycache__/`; `docs/status/`, `public/assets/`, `static/chunks/`, `ios/App/App/public/`, `android/app/src/main/assets/public/` |
 | Directly in the scanned directory, directly in a directory that has a `package.json`, or ignored by Git and not tracked | `build/`, `dist/`, `coverage/`, `draft/`, `test/`, `tests/`, `fixtures/`, `vendor/`, `sample/`, `samples/`, `example/`, `examples/`, `demo/`, `demos/`, `demo1/` (any number) |
 
-The second row holds ordinary words that also name product code, so `src/app/coverage/page.tsx` is analysed. `--include-demos` analyses the `demo`, `example` and `sample` directories. `dsaf adoption` counts usage in demos, and reports test and vendor files as skipped. To analyse everything except `node_modules` and dot-directories, set [`"defaultIgnores": false`](configuration.md#configuration-keys).
+The second row holds ordinary words that also name product code, so `src/app/coverage/page.tsx` is analysed. `--include-demos` analyses the `demo`, `example` and `sample` directories. `dsaf adoption` counts usage in demos, and reports test and vendor files as skipped. `recon`, `ds-manifest`, the Mode S parity checks and the `--code-connect` scan keep test, story and demo files, because there they are part of the answer; they leave out only output, dependencies and `vendor/`. To analyse everything except `node_modules` and dot-directories, set [`"defaultIgnores": false`](configuration.md#configuration-keys).
 
 ## 4. Runtime-only attribute expressions (`unknownValues`)
 
@@ -122,7 +122,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `no_files`, `partial` | Zero files analyzed, or some files skipped. `ciVerdict.unanalysedPolicy` is `default`, `strict` (`--fail-on-unanalysed`) or `off` (`--no-fail-on-unanalysed`). | `default`: `1` when a supported file was skipped as `too-large` or `binary-content` (`ciVerdict.files.unjudged`), else `0`. `strict`: `1`. `off`: `0`. When these files fail the gate, `gateFailures` holds `unanalysed-files` and the row applies ahead of `soft_skip`. |
 | `success` | Clean, complete pass. | `0` |
 
-`dsaf hook check --json` reports top-level `passed`, `coverageStatus`, and the process exit code instead of `ciVerdict`. If a worker process terminates unexpectedly under `--json`, DSAF prints a valid `dsaf-error/1` JSON envelope (`exitCode: 3`).
+`dsaf hook check --json` reports top-level `passed`, `coverageStatus`, and the process exit code instead of `ciVerdict`; the priority order is the same. If a worker process terminates unexpectedly under `--json`, DSAF prints a valid `dsaf-error/1` JSON envelope (`exitCode: 3`).
 
 ## 6. Exit codes for `dsaf runtime`, `dsaf tokens`, and utility commands
 
@@ -146,9 +146,9 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 | `dsaf <command> --self-test` | Self-test passed | Self-test failed | Usage error, or the command's self-test suite is not installed: the suites are not part of the published package, so run them from a repository checkout | - |
 
-A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed, page crashed) or that has not finished within `--target-timeout` (default 120 seconds; `DSAF_TARGET_TIMEOUT` sets it, also for `dsaf check` and `dsaf audit`) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code; only the `--target-timeout` limit is reported as an unanalysed target there too. A runtime run with an unanalysed target always has `allPassed: false`.
+A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed, page crashed) or that has not finished within `--target-timeout` (default 120 seconds; or `DSAF_TARGET_TIMEOUT`) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code; only the `--target-timeout` limit is reported as an unanalysed target there too. A runtime run with an unanalysed target always has `allPassed: false`.
 
-`dsaf check` and `dsaf audit` with `--url`, `--routes` or `--storybook` follow the same rule: when a runtime target cannot be loaded, the run exits `3` with `ciVerdict.status: "incomplete"`, ahead of a gate failure (`1`). Every report is still written, and `summary.runtime.unanalysedTargets`, `summary.runtime.coverageStatus` and `summary.runtime.needsReview` name what was not analysed. The text output reads `DSAF Check (INCOMPLETE)` and `audit-summary.md` reads `Pipeline Status: INCOMPLETE`.
+`dsaf check` and `dsaf audit` with `--url`, `--routes` or `--storybook` follow the same rule: when a runtime target cannot be loaded or does not finish within `--target-timeout`, the run exits `3` with `ciVerdict.status: "incomplete"`, ahead of a gate failure (`1`). Every report is still written, and `summary.runtime.unanalysedTargets`, `summary.runtime.coverageStatus` and `summary.runtime.needsReview` name what was not analysed. The text output reads `DSAF Check (INCOMPLETE)` and `audit-summary.md` reads `Pipeline Status: INCOMPLETE`. The browser audit as a whole, all pages together, has a second limit of 30 minutes ([`DSAF_RUNTIME_TIMEOUT_MS`](cli-reference.md#_7-environment-variables)). Past it the browser audit is stopped and the command exits `3` with an error message. `audit-summary.*`, `--sarif`, `--junit` and the other report files are then not written, because no page result was handed over.
 
 ## 7. Verified exit code behavior matrix
 

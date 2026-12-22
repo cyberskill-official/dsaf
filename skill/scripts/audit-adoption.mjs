@@ -18,6 +18,7 @@ import {
   applyGateProfile,
   applyIgnores,
   applyVendoredDemotion,
+  assertFlagsRespectLocks,
   assertGateProfile,
   assertWritableOutputFile,
   collectWaiverCustomRules,
@@ -2619,16 +2620,7 @@ export function scanAdoption(targetPath, opts = {}) {
   if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
     throw new Error("Option 'gateVendored' must be a boolean when provided.");
   }
-  if (
-    opts.config?.locked?.includes("gateVendored") &&
-    opts.gateVendored !== undefined &&
-    opts.gateVendored !== null &&
-    Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)
-  ) {
-    throw new Error(
-      `gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`
-    );
-  }
+  assertFlagsRespectLocks(opts.config, { gateVendored: opts.gateVendored });
   const readTextFn = typeof opts.readText === "function" ? opts.readText : null;
   const effectiveMaxFileBytes =
     typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
@@ -2652,12 +2644,7 @@ export function scanAdoption(targetPath, opts = {}) {
   let reconResult = opts.recon || null;
   if (!explicitMode && !reconResult && !isSingleFile) {
     try {
-      reconResult = analyzeDirectory(
-        absRoot,
-        opts.precollectedFiles || readTextFn
-          ? { precollectedFiles: opts.precollectedFiles, readText: readTextFn }
-          : undefined
-      );
+      reconResult = analyzeDirectory(absRoot, { precollectedFiles: opts.precollectedFiles, readText: readTextFn, config: opts.config });
     } catch {
       reconResult = null;
     }
@@ -4373,22 +4360,7 @@ function main() {
       configPath: values.config !== undefined ? resolve(values.config) : null,
       fallbackDir: realRootDir,
     });
-    if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
-      throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("ruleSet") && values["rule-set"] !== undefined) {
-      const reqRs = parseRuleSet(values["rule-set"])?.join(".");
-      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-      }
-    }
-    if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
-      throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("gateVendored") && values["gate-vendored"] && cfg.gateVendored !== true) {
-      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
+    assertFlagsRespectLocks(cfg, { profile: values.profile, ruleSet: values["rule-set"], maxFileSize: reqMaxBytes, gateVendored: values["gate-vendored"] || undefined }, "cli");
     syncCustomRules(cfg);
     const waiverCustomRules = collectWaiverCustomRules([cfgBaseDir, realRootDir], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};

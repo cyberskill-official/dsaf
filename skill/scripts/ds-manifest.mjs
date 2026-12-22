@@ -28,6 +28,7 @@ import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { inventoryExclusions } from "./lib/default-exclusions.mjs";
 
 const {
   RULE_CATALOG,
@@ -42,30 +43,6 @@ const {
 
 export const DS_MANIFEST_VERSION = DSAF_VERSION;
 
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".vercel",
-  ".vercel-static",
-  ".storybook-public",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
 
 const FILE_RTL_SIGNAL_RE =
   /(?:dir\s*=\s*(?:["']rtl["']|\{\s*["']rtl["']\s*\})|:dir\(\s*rtl\s*\)|\[\s*dir\s*=\s*["']?rtl["']?\s*\]|(?<![a-zA-Z0-9_-])rtl:|(?:^|[^a-zA-Z0-9_$])i18n(?:[A-Z0-9_]|[^a-zA-Z0-9_$])|\b(?:useTranslation|react-i18next|next-intl|react-intl|vue-i18n|@lingui)\b)/;
@@ -201,6 +178,7 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
   const visitedFiles = new Set();
   const relFiles = [];
   const queue = [{ dir: absRoot, real: rootReal }];
+  const isExcluded = inventoryExclusions(absRoot);
 
   while (queue.length > 0 && relFiles.length < maxFiles) {
     const { dir } = queue.shift();
@@ -212,9 +190,6 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
     }
     for (const entry of entries) {
       if (relFiles.length >= maxFiles) break;
-      if (SKIP_DIRS.has(entry.name)) continue;
-      if (entry.isDirectory() && entry.name.startsWith(".") && entry.name !== ".storybook") continue;
-
       const full = join(dir, entry.name);
       const isSym = entry.isSymbolicLink();
       let isDir = entry.isDirectory();
@@ -234,6 +209,7 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
         realEntry = safeReal(full);
       }
       const rel = relative(absRoot, full).replace(/\\/g, "/");
+      if (isExcluded(rel, isDir) || (isSym && isExcluded(relative(rootReal, realEntry).replace(/\\/g, "/"), isDir))) continue;
       if (isDir) {
         const key = normCmp(realEntry);
         if (!visitedDirs.has(key)) {
@@ -1143,7 +1119,7 @@ export function auditComponentParity(rootDir, opts = {}) {
     return { applicable: false, mode, totalComponents: 0, fullParityCount: 0, components: [], findings: [], passed: true };
   }
 
-  const PARITY_SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "coverage"]);
+  const isExcluded = inventoryExclusions(absRoot, { config: opts.config });
   const allFiles = [];
   if (Array.isArray(opts.precollectedFiles)) {
     for (const item of opts.precollectedFiles) {
@@ -1157,7 +1133,7 @@ export function auditComponentParity(rootDir, opts = {}) {
       const rel = relRaw.replace(/\\/g, "/");
       const segs = rel.split("/");
       if (segs.length > 9) continue;
-      if (segs.slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
+      if (isExcluded(rel)) continue;
       try {
         if (!statSync(real).isFile()) continue;
       } catch {
@@ -1167,7 +1143,7 @@ export function auditComponentParity(rootDir, opts = {}) {
       if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
       const realRel = realRelRaw.replace(/\\/g, "/");
       if (normCmp(rel) !== normCmp(realRel)) continue;
-      if (realRel.split("/").slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
+      if (isExcluded(realRel)) continue;
       allFiles.push(rel);
     }
   } else {
@@ -1180,8 +1156,9 @@ export function auditComponentParity(rootDir, opts = {}) {
         return;
       }
       for (const ent of entries) {
-        if (PARITY_SKIP_DIRS.has(ent.name)) continue;
         const full = join(dirAbs, ent.name);
+        const rel = relative(absRoot, full).replace(/\\/g, "/");
+        if (isExcluded(rel, ent.isDirectory())) continue;
         try {
           const real = (realpathSync.native || realpathSync)(full);
           if (!isWithinRootDir(rootReal, real)) continue;
@@ -1189,7 +1166,7 @@ export function auditComponentParity(rootDir, opts = {}) {
           continue;
         }
         if (ent.isDirectory()) walk(full, depth + 1);
-        else if (ent.isFile()) allFiles.push(relative(absRoot, full).replace(/\\/g, "/"));
+        else if (ent.isFile()) allFiles.push(rel);
       }
     };
     walk(absRoot);
@@ -1513,7 +1490,7 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
     }
     return null;
   }
-  const skip = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", "out"]);
+  const isExcluded = inventoryExclusions(absRoot);
   const walk = (dirAbs, depth) => {
     if (depth > 8) return null;
     const dirReal = safeRealStrict(dirAbs);
@@ -1525,8 +1502,9 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
       return null;
     }
     for (const ent of entries) {
-      if (!ent.isDirectory() || ent.isSymbolicLink() || skip.has(ent.name)) continue;
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
       const full = join(dirAbs, ent.name);
+      if (isExcluded(relative(absRoot, full).replace(/\\/g, "/"), true)) continue;
       if (/^llms(?:-full)?\.txt$/i.test(ent.name)) {
         const route = ["route.ts", "route.js", "route.mts", "route.mjs", "route.tsx", "route.jsx"].find((f) =>
           isSafeRegularFileWithinRoot(absRoot, rootReal, join(full, f))

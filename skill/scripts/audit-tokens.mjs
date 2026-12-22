@@ -26,7 +26,8 @@ import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
-import { errorExitCode,
+import { assertFlagsRespectLocks,
+  errorExitCode,
   applyFileKindDemotion,
   applyVendoredDemotion,
   dropOgTemplateStyleFindings,
@@ -40,7 +41,7 @@ import { errorExitCode,
   detectVendoredFiles,
   EXIT_CODES_HELP,
   exitAfterStdoutFlush,
-  failOnBlockingCount,
+  computeCiVerdict,
   formatVendoredSummary,
   loadWaivers,
   parseRuleSet,
@@ -65,6 +66,7 @@ import { errorExitCode,
   formatDenseOutput,
   formatGithubAnnotations,
   formatSarif,
+  gateNotices,
   hasSortedSpanAt,
   isCtrlParenAt,
   isDirectCliEntry,
@@ -13113,9 +13115,7 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
-  if (options.config?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(options.config.gateVendored)) {
-    throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${options.config.gateVendored ?? "unset"}, locked by ${options.config.path || options.config.lockedBy || "config"}`);
-  }
+  assertFlagsRespectLocks(options.config, { gateVendored: options.gateVendored });
   let finalCiActive = ciActive;
   let finalCiWaived = ciWaived;
   let vendoredMap = null;
@@ -14845,22 +14845,7 @@ function main() {
     const reqProfile = values.profile !== undefined ? assertGateProfile(String(values.profile)) : undefined;
     const reqRuleSet = values["rule-set"] !== undefined ? parseRuleSet(String(values["rule-set"])) : null;
     const reqMaxBytes = values["max-file-size"] !== undefined ? Number(values["max-file-size"]) : undefined;
-    if (cfg?.locked?.includes("profile") && reqProfile !== undefined && reqProfile !== cfg.profile) {
-      throw new Error(`--profile ${reqProfile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
-      const reqRs = reqRuleSet.join(".");
-      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-      }
-    }
-    if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
-      throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("gateVendored") && values["gate-vendored"] && cfg.gateVendored !== true) {
-      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
+    assertFlagsRespectLocks(cfg, { profile: reqProfile, ruleSet: reqRuleSet, maxFileSize: reqMaxBytes, gateVendored: values["gate-vendored"] || undefined }, "cli");
     const effProfile = reqProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     const effRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
     const scanned = scanTarget(target, {
@@ -14896,7 +14881,13 @@ function main() {
         ? (isAbsolute(f.file) ? f.file : join(baseTarget, f.file))
         : f.file,
     }));
-    const sarifObj = formatSarif(sarifFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: sarifMaxResults });
+    // A token file that could not be read makes the run incomplete (exit 3); --fail-on defaults to none here.
+    const { floor: floorCount, reflex: reflexCount, finish: finishCount } = result.ciFindings.counts;
+    const files = { failed: result.invalidTokenFiles, failedCount: result.invalidTokenFiles.length };
+    const verdict = computeCiVerdict({ floorCount, reflexCount, finishCount, failOn, files });
+    const { exitCode } = verdict;
+    const notices = gateNotices(verdict, { files });
+    const sarifObj = formatSarif(sarifFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: sarifMaxResults, notices, exitCode });
     if (values.sarif) {
       writeValidatedOutputFile(values.sarif, JSON.stringify(sarifObj, null, 2) + "\n", { label: "--sarif", rootDir: targetRoot });
     }
@@ -14948,8 +14939,7 @@ function main() {
       if (vendLine) console.log(vendLine);
       for (const bad of result.invalidTokenFiles) console.log(notAnalysedLine(bad));
     }
-    // Exit contract: 1 gate findings (--fail-on), 3 a token file could not be analysed, else 0.
-    return exitAfterStdoutFlush(failOnBlockingCount(failOn, result.ciFindings.counts) > 0 ? 1 : result.invalidTokenFiles.length > 0 ? 3 : 0);
+    return exitAfterStdoutFlush(exitCode);
   } catch (err) {
     console.error(`ERROR: ${safeErr(err)}`);
     process.exit(errorExitCode(err));

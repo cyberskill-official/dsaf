@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, assertFlagsRespectLocks, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
@@ -7648,10 +7648,35 @@ export function runSelfTest({
       assert.doesNotMatch(unanalysedWayOut(cov({ skippedCount: 1, unjudgedCount: 1, skipped: [{ path: "b", reason: "binary-content" }] })).join("\n"), /max-file-size/, "a size limit is no way out for binary content");
       assert.deepEqual(unanalysedWayOut(unjudged, false), []);
       assert.match(unanalysedWayOut(cov({ failedCount: 1, failed: [{ path: "x.tsx", reason: "timeout (> 10000 ms)" }] })).join("\n"), /DSAF_FILE_TIMEOUT_MS.*"ignores"/);
+      assert.deepEqual([{}, { files: benign }].map((o) => computeCiVerdict({ ...o, floorCount: 1, runtimeIncomplete: true })).map((v) => [v.status, v.exitCode, v.passed, v.coverageStatus]), [["incomplete", 3, false, undefined], ["incomplete", 3, false, "incomplete"]], "R14-gate-16: a page that was not analysed comes before the findings");
       const lockedOn = { failOnUnanalysed: true, locked: ["failOnUnanalysed"], path: "dsaf.config.json" };
       assert.deepEqual([resolveUnanalysedMode(undefined, null), resolveUnanalysedMode(null, { failOnUnanalysed: false }), resolveUnanalysedMode(true, { failOnUnanalysed: false }), resolveUnanalysedMode(undefined, lockedOn), resolveUnanalysedMode(true, lockedOn)], [undefined, false, true, true, true]);
-      assert.throws(() => resolveUnanalysedMode(false, lockedOn, "--no-fail-on-unanalysed"), /--no-fail-on-unanalysed conflicts with "failOnUnanalysed": true, locked by dsaf\.config\.json/);
-      assert.throws(() => resolveUnanalysedMode(false, { locked: ["failOnUnanalysed"] }), /"failOnUnanalysed": unset, locked by/, "R14-gate-5: a locked default cannot be switched off");
+      assert.throws(() => assertFlagsRespectLocks(lockedOn, { failOnUnanalysed: false }, "cli"), /--no-fail-on-unanalysed conflicts with "failOnUnanalysed": true, locked by dsaf\.config\.json/);
+      assert.throws(() => assertFlagsRespectLocks({ locked: ["failOnUnanalysed"] }, { failOnUnanalysed: false }), /"failOnUnanalysed": unset, locked by/, "R14-gate-5: a locked default cannot be switched off");
+      // R14-gate-15: the one lock check, with the words of the CLI, the API and the MCP server.
+      const locked = { profile: "design-system", ruleSet: "2026.12", maxFileSize: 5000, gateVendored: false, locked: ["profile", "ruleSet", "maxFileSize", "gateVendored"], path: "c.json" };
+      const conflict = (cfg, asked, via) => {
+        try {
+          assertFlagsRespectLocks(cfg, asked, via);
+          return null;
+        } catch (err) {
+          return err.message;
+        }
+      };
+      for (const [cfg, asked, via, message] of [
+        [locked, { profile: "strict" }, "cli", '--profile strict conflicts with "profile": "design-system", locked by c.json'],
+        [locked, { ruleSet: [2026, 11] }, "cli", '--rule-set 2026.11 conflicts with "ruleSet": "2026.12", locked by c.json'],
+        [locked, { maxFileSize: 9 }, "cli", '--max-file-size 9 conflicts with "maxFileSize": 5000, locked by c.json'],
+        [locked, { gateVendored: true }, "cli", '--gate-vendored conflicts with "gateVendored": false, locked by c.json'],
+        [locked, { maxFileBytes: 9, maxFileSize: 5000 }, "api", "maxFileSize '9' conflicts with \"maxFileSize\": 5000, locked by c.json"],
+        [locked, { gateVendored: true }, "mcp", "'gateVendored' true conflicts with \"gateVendored\": false, locked by c.json"],
+        [locked, { profile: "design-system", ruleSet: "2026.12", maxFileSize: 5000, gateVendored: false }, "cli", null],
+        [locked, { profile: undefined, ruleSet: null, maxFileSize: null, gateVendored: undefined }, "cli", null],
+        [{ locked: ["profile", "gateVendored"], lockedBy: "org.json" }, { profile: "strict" }, "api", "profile 'strict' conflicts with \"profile\": \"unset\", locked by org.json"],
+        [{ locked: ["gateVendored"] }, { gateVendored: true }, "cli", '--gate-vendored conflicts with "gateVendored": unset, locked by config'],
+        [{ ...locked, locked: [] }, { profile: "strict", maxFileSize: 9 }, "cli", null],
+        [null, { profile: "strict" }, "cli", null],
+      ]) assert.equal(conflict(cfg, asked, via), message, "R14-gate-15");
       assert.match(formatGithubStepSummary(computeCiVerdict({ files: benign })), /PARTIAL \(some files in scope were not analysed\)/, "R14-gate-5: a partial run is not a hard_fail badge");
       assert.match(formatGithubStepSummary(computeCiVerdict({ files: none })), /NO FILES \(no file was analysed\)/);
       assert.match(formatGithubStepSummary(computeCiVerdict({ files: cov({ failedCount: 1 }) })), /INCOMPLETE/);

@@ -14,31 +14,8 @@ import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
+import { inventoryExclusions } from "./lib/default-exclusions.mjs";
 
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".vercel",
-  ".vercel-static",
-  ".storybook-public",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
 
 function safeReadText(filePath, maxBytes = 250_000) {
   try {
@@ -180,23 +157,13 @@ function relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp) {
   return out;
 }
 
-function isExcludedReconRelPath(relPosix, targetIsDir, { isSymlinkTarget = false } = {}) {
-  if (!relPosix) return false;
-  if (/(^|\/)(ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(\/|$)/i.test(relPosix)) return true;
-  const segs = relPosix.split("/").filter(Boolean);
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i];
-    if (SKIP_DIRS.has(seg)) return true;
-    const segIsDir = i < segs.length - 1 || targetIsDir;
-    if (segIsDir && seg.startsWith(".") && seg !== ".storybook") {
-      if (isSymlinkTarget && (seg === ".pnpm-store" || seg === ".pnpm")) continue;
-      return true;
-    }
-  }
-  return false;
+function reconExclusions(rootDir, config) {
+  const inPlace = inventoryExclusions(rootDir, { config });
+  const linked = inventoryExclusions(rootDir, { config, keepDirs: [".pnpm-store", ".pnpm"] }); // where a link to a package may lead
+  return (rel, isDir, { isSymlinkTarget = false } = {}) => (isSymlinkTarget ? linked : inPlace)(rel, isDir);
 }
 
-function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
+function filterPrecollectedFiles(rootDir, precollectedFiles, isExcludedRelPath, maxFiles = 3500) {
   const files = [];
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const safeReal = (p) => (realpathSync.native || realpathSync)(p);
@@ -296,7 +263,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
       rel = fbRel;
       full = join(rootDir, rel);
     }
-    if (isExcludedReconRelPath(rel, false)) continue;
+    if (isExcludedRelPath(rel, false)) continue;
     if (!ensureReal() || !isWithinRoot(real)) continue;
     let isFile = false;
     try {
@@ -321,7 +288,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
       }
     }
     const realRel = relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp);
-    if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: isSym || normCmp(rel) !== normCmp(realRel) })) {
+    if (isExcludedRelPath(realRel, false, { isSymlinkTarget: isSym || normCmp(rel) !== normCmp(realRel) })) {
       continue;
     }
     if (isSym) {
@@ -344,7 +311,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
  * Breadth-first directory traversal prioritizing shallow config, token, package,
  * and source entrypoints before deep fixture/audit/cache trees hit maxFiles.
  */
-function collectFiles(rootDir, maxFiles = 3500) {
+function collectFiles(rootDir, isExcludedRelPath, maxFiles = 3500) {
   const files = [];
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const safeReal = (p) => (realpathSync.native || realpathSync)(p);
@@ -360,7 +327,6 @@ function collectFiles(rootDir, maxFiles = 3500) {
     const r = relative(normCmp(rootReal), normCmp(candReal));
     return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
   };
-  const isExcludedRelPath = isExcludedReconRelPath;
   const visitedDirs = new Set([normCmp(rootReal)]);
   const visitedFiles = new Set();
   const symFiles = [];
@@ -386,7 +352,6 @@ function collectFiles(rootDir, maxFiles = 3500) {
     const symSubDirs = [];
     for (const entry of entries) {
       if (files.length >= maxFiles) break;
-      if (SKIP_DIRS.has(entry.name)) continue;
       const full = join(dir, entry.name);
       const isSym = entry.isSymbolicLink();
       let isFile = entry.isFile();
@@ -405,7 +370,6 @@ function collectFiles(rootDir, maxFiles = 3500) {
           continue;
         }
       }
-      if (isDir && entry.name.startsWith(".") && entry.name !== ".storybook") continue;
       const rel = relative(rootDir, full).replace(/\\/g, "/");
       if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
@@ -915,9 +879,10 @@ export function analyzeDirectory(inputDir, options = {}) {
     }
   };
 
+  const isExcludedRelPath = reconExclusions(root, options.config);
   const allFiles = Array.isArray(options.precollectedFiles)
-    ? filterPrecollectedFiles(root, options.precollectedFiles)
-    : collectFiles(root);
+    ? filterPrecollectedFiles(root, options.precollectedFiles, isExcludedRelPath)
+    : collectFiles(root, isExcludedRelPath);
   const relFiles = allFiles.map((f) => relative(root, f).replace(/\\/g, "/"));
 
   const rootPkg = relFiles.includes("package.json") ? readJson(join(root, "package.json")) : null;

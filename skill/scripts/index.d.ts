@@ -288,6 +288,8 @@ export interface AuditOptions {
   brandPath?: string | null;
   mask?: string | null;
   maxAccentArea?: number | string | null;
+  /** Seconds one page may take in a browser check (default 120, or DSAF_TARGET_TIMEOUT); 0 turns the limit off. */
+  targetTimeout?: number | string | null;
   lighthouse?: boolean;
   zeroJs?: boolean;
   focusAaa?: boolean;

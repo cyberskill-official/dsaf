@@ -528,7 +528,7 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
   const reqGateVendored = optBoolOptional(args, "gateVendored");
-  const [{ assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, resolveUnanalysedMode }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
+  const [{ assertFlagsRespectLocks, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, resolveUnanalysedMode }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
     import("./custom-rules.mjs"),
@@ -576,30 +576,12 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   } else {
     syncCustomRules(null);
   }
-  if (cfg?.locked?.includes("profile") && rawProfile !== undefined && rawProfile !== cfg.profile) {
-    throw new Error(`'profile' is locked to '${cfg.profile ?? "unset"}' by ${cfg.path || "config"}`);
-  }
-  if (rawRuleSet !== undefined) {
-    if (!rawRuleSet.trim()) throw new Error("Parameter 'ruleSet' cannot be empty. Expected a version such as 2026.12.");
-    const parsedReq = parseRuleSet(rawRuleSet);
-    if (cfg?.locked?.includes("ruleSet")) {
-      const normReq = parsedReq?.join(".");
-      const normCfg = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (normReq && normReq !== normCfg) {
-        throw new Error(`'ruleSet' is locked to '${normCfg ?? "unset"}' by ${cfg.path || "config"}`);
-      }
-    }
-  }
-  if (cfg?.locked?.includes("maxFileSize") && reqMaxFileSize !== undefined && reqMaxFileSize !== cfg.maxFileSize) {
-    throw new Error(`'maxFileSize' is locked to '${cfg.maxFileSize ?? "unset"}' by ${cfg.path || "config"}`);
-  }
+  if (rawRuleSet !== undefined && !rawRuleSet.trim()) throw new Error("Parameter 'ruleSet' cannot be empty. Expected a version such as 2026.12.");
+  parseRuleSet(rawRuleSet);
+  assertFlagsRespectLocks(cfg, { profile: rawProfile, ruleSet: rawRuleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed: reqFailOnUnanalysed, gateVendored: reqGateVendored }, "mcp");
   const profile = rawProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const ruleSet = rawRuleSet !== undefined ? rawRuleSet : cfg?.ruleSet;
-  // true, false, or undefined for the default (ci-report.mjs resolveUnanalysedMode; throws on a locked value).
-  const failOnUnanalysed = resolveUnanalysedMode(reqFailOnUnanalysed, cfg, `'failOnUnanalysed' ${reqFailOnUnanalysed}`);
-  if (cfg?.locked?.includes("gateVendored") && reqGateVendored !== undefined && reqGateVendored !== Boolean(cfg.gateVendored)) {
-    throw new Error(`'gateVendored' is locked to '${Boolean(cfg.gateVendored)}' by ${cfg.path || "config"}`);
-  }
+  const failOnUnanalysed = resolveUnanalysedMode(reqFailOnUnanalysed, cfg); // true, false, or undefined for the default
   // gateVendored: findings in vendored or generated files gate like authored code (default: reported at Finish).
   return { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed, reqFailOnUnanalysed, reqGateVendored };
 }
@@ -754,7 +736,7 @@ async function executeTool(name, args = {}) {
       const failOnUnusedIgnores = optBool(args, "failOnUnusedIgnores");
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores") || failOnUnusedIgnores;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed, reqGateVendored }, { checkTarget }, { assertFailOn, failOnBlockingCount, portableConfigPath, portableTargetPath, unanalysedGateFails }] = await Promise.all([
+      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed, reqGateVendored }, { judgeTarget }, { assertFailOn, portableConfigPath, portableTargetPath }] = await Promise.all([
         resolveMcpGatePolicy(absTarget, args),
         import("./dsaf-hook.mjs"),
         import("./ci-report.mjs"),
@@ -762,102 +744,45 @@ async function executeTool(name, args = {}) {
       const failOn = rawFailOn !== undefined ? assertFailOn(rawFailOn) : undefined;
       // changedLines: the CLI's --changed-lines; changed-lines.mjs is loaded only when it is given.
       const rawChangedLines = optString(args, "changedLines");
-      let changedLinesMod = null;
-      let changedLineMap = null;
-      const hookBaseDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+      let changedLines = null;
       if (rawChangedLines !== undefined) {
-        changedLinesMod = await import("./changed-lines.mjs");
-        changedLineMap = changedLinesMod.gitChangedLines(hookBaseDir, changedLinesMod.assertSafeGitRef(rawChangedLines, "changedLines"));
+        const module = await import("./changed-lines.mjs");
+        const baseDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+        changedLines = { module, map: module.gitChangedLines(baseDir, module.assertSafeGitRef(rawChangedLines, "changedLines")) };
       }
-      const gateNeedsAll = failOn === "reflex" || failOn === "finish";
-      const listTier = failOn === undefined || rawTier !== undefined ? (rawTier || "floor") : gateNeedsAll ? "all" : "floor";
-      const analysisTier =
-        failOn === undefined && !reportUnusedIgnores
-          ? rawTier || "floor"
-          : gateNeedsAll || reportUnusedIgnores || listTier !== "floor"
-          ? "all"
-          : "floor";
-      const hookRes = checkTarget(absTarget, {
-        tier: analysisTier,
-        dsCss: safeDsCss,
+      const judged = judgeTarget(absTarget, {
+        tier: rawTier,
+        failOn,
         reportUnusedIgnores,
+        failOnUnusedIgnores,
+        failOnUnanalysed,
+        changedLines,
         config: cfg,
-        stylesheetCustomRules: true, // custom stylesheet rules run here too, as in `dsaf hook check`
         waivers,
+        dsCss: safeDsCss,
         profile: rawProfile,
         defaultProfile: profile,
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
-        ...(changedLineMap ? { vendoredChangedLines: changedLineMap } : {}),
       });
-      const isUnusedOrUnknownIgnore = (f) => Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
-      let gateCounts = hookRes.counts;
-      let changedLinesSummary = null;
-      if (changedLineMap) {
-        const policyChanges = changedLinesMod.policyChangeFindings(changedLineMap, hookBaseDir, { config: cfg, paths: [waivers?.path] });
-        hookRes.active.unshift(...policyChanges);
-        hookRes.counts.finish += policyChanges.length;
-        changedLinesMod.classifyFindingsByChangedLines(hookRes.active, changedLineMap, hookBaseDir);
-        changedLinesMod.classifyFindingsByChangedLines(hookRes.unusedIgnores || [], changedLineMap, hookBaseDir);
-        const pre = changedLinesMod.preExistingTierCounts(hookRes.active);
-        gateCounts = { ...hookRes.counts, floor: hookRes.counts.floor - pre.floor, reflex: hookRes.counts.reflex - pre.reflex, finish: hookRes.counts.finish - pre.finish };
-        changedLinesSummary = changedLinesMod.summarizeChangedLines(hookRes.active, changedLineMap);
-      }
-      const allActive =
-        listTier === analysisTier
-          ? hookRes.active
-          : hookRes.active.filter((f) => f.tier === listTier || f.ruleId === "dsaf/policy-changed" || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
-      const countsReflectAllTiers = gateNeedsAll || (failOn === "floor" && listTier === "reflex");
-      const allWaived = hookRes.waived || [];
-      const displayWaived =
-        listTier === analysisTier || countsReflectAllTiers
-          ? allWaived
-          : allWaived.filter((f) => f.tier === listTier);
-      const displayWaivers =
-        listTier === analysisTier || countsReflectAllTiers
-          ? hookRes.waivers
-          : { ...hookRes.waivers, waived: displayWaived.length };
-      const displayCounts =
-        listTier === analysisTier || countsReflectAllTiers
-          ? hookRes.counts
-          : {
-              ...hookRes.counts,
-              floor: allActive.filter((x) => x.tier === "floor").length,
-              reflex: allActive.filter((x) => x.tier === "reflex").length,
-              finish: allActive.filter((x) => x.tier === "finish").length,
-              waived: displayWaived.length,
-            };
-      const cov = hookRes.files;
-      const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
-      const blocking =
-        failOn !== undefined
-          ? failOnBlockingCount(failOn, gateCounts)
-          : listTier === "all"
-          ? gateCounts.floor + gateCounts.reflex
-          : listTier === "reflex"
-          ? gateCounts.reflex
-          : gateCounts.floor;
-      const gatingUnusedCount = (hookRes.unusedIgnores || []).filter((f) => f.scope !== "pre-existing").length;
-      const gateFailed = blocking > 0 || unanalysedGateFails(cov, failOnUnanalysed) || (failOnUnusedIgnores && gatingUnusedCount > 0);
-      const passed = !gateFailed && cov.failedCount === 0;
       return {
         schema: "dsaf-hook/1",
         target: portableTargetPath(absTarget),
-        tier: listTier,
+        tier: judged.listTier,
         ...(failOn !== undefined ? { failOn } : {}),
         profile,
         ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash } } : {}),
-        coverageStatus,
-        ...hookRes,
-        counts: displayCounts,
-        passed,
+        coverageStatus: judged.verdict.coverageStatus,
+        ...judged.result,
+        counts: judged.counts,
+        passed: judged.verdict.passed,
         // One list, not the CLI's two identical ones (`active` and `findings`): the copy doubled every result.
         active: undefined,
-        findings: allActive,
-        waived: displayWaived,
-        waivers: displayWaivers,
-        ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
+        findings: judged.active,
+        waived: judged.waived,
+        waivers: judged.waivers,
+        ...(judged.changedLines ? { changedLines: judged.changedLines } : {}),
       };
     }
     case "dsaf_figma_diff": {

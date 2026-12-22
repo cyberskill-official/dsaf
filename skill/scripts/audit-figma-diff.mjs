@@ -18,6 +18,7 @@ import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, fi
 import { parseDesignMd, readDesignMdBounded, walkTokenNodes } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { defaultExclusions, inventoryExclusions } from "./lib/default-exclusions.mjs";
 
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_TOKEN_DEPTH = 64;
@@ -4772,43 +4773,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     } catch {
       return;
     }
-    const skip = new Set([
-      ".git",
-      "node_modules",
-      "dist",
-      "build",
-      ".next",
-      "coverage",
-      "playwright-report",
-      "test-results",
-      "audit-output",
-      "dsaf-audit-output",
-      "draft",
-      "storybook-static",
-      "_audit",
-      "_vendor",
-      "_site",
-      "src-tauri",
-      "__pycache__",
-      ".venv",
-    ]);
-    const isExcludedDefinedRel = (relPath, isDirEntry = false) => {
-      const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-      if (!norm || norm === ".") return false;
-      const segs = norm.split("/").filter(Boolean);
-      const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
-      if (dirSegs.some((seg) => skip.has(seg) || seg.startsWith("."))) return true;
-      if (skip.has(segs[segs.length - 1])) return true;
-      if (/(^|\/)(?:tests?|__tests__|fixtures|__fixtures__|storybook-static|_audit|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(?:\/|$)/i.test(norm)) {
-        return true;
-      }
-      if (!isDirEntry) {
-        if (/(?:\.test\.|\.spec\.|\.min\.|\.bundle\.)/i.test(norm)) return true;
-        const base = basename(norm).toLowerCase();
-        if (/(?:^|[._-])(?:test|mock|fixture)(?:$|[._-])/i.test(base)) return true;
-      }
-      return false;
-    };
+    const exclusionClass = defaultExclusions(dir);
+    const isExcludedDefinedRel = (relPath, isDirEntry = false) =>
+      exclusionClass(relPath, isDirEntry) !== "" || (!isDirEntry && /(?:^|[._-])(?:test|mock|fixture)(?:$|[._-])/i.test(basename(relPath)));
     const isHardAuthJsonTarget = (fileNameLow, relPath) =>
       fileNameLow.endsWith(".json") &&
       (/(?:^|[/_.-])(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer|snooze|reset|verify|invite)[/_.-]?tokens?(?:[._-][^/]*)?\.json$/i.test(
@@ -4842,7 +4809,6 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
         return;
       }
       for (const e of entries) {
-        if (skip.has(e.name)) continue;
         const full = join(cur, e.name);
         let isDir = e.isDirectory();
         let isFile = e.isFile();
@@ -4860,7 +4826,6 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           }
         }
         if (isDir) {
-          if (e.name.startsWith(".")) continue;
           const dirRel = relative(dir, full).replace(/\\/g, "/");
           let realEntryDir = resolvedEntry;
           if (!realEntryDir) {
@@ -5502,26 +5467,6 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
     existsTarget = true;
   } catch {}
   if (!existsTarget) throw new Error(`Code Connect directory not found: ${abs}`);
-  const skip = new Set([
-    ".git",
-    "node_modules",
-    "dist",
-    "build",
-    ".next",
-    "coverage",
-    "playwright-report",
-    "test-results",
-    "audit-output",
-    "dsaf-audit-output",
-    "draft",
-    "storybook-static",
-    "_audit",
-    "_vendor",
-    "_site",
-    "src-tauri",
-    "__pycache__",
-    ".venv",
-  ]);
   const files = [];
   const mappedComponents = new Set();
   let batchEntriesCount = 0;
@@ -5799,17 +5744,9 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
       scanFile(abs, abs.split(/[/\\]/).pop() || abs);
     }
   } else if (rootSt.isDirectory()) {
-    const isExcludedCcRel = (relPath, isDirEntry = false, checkDotDirs = false) => {
-      const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-      if (!norm || norm === ".") return false;
-      const segs = norm.split("/").filter(Boolean);
-      if (segs.some((seg) => skip.has(seg))) return true;
-      if (checkDotDirs) {
-        const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
-        if (dirSegs.some((seg) => seg.startsWith("."))) return true;
-      }
-      return false;
-    };
+    const isExcludedCcRel = inventoryExclusions(abs);
+    // Different on purpose from the other scans: a link may lead into a dot-directory (shared files kept out of the tree).
+    const isExcludedCcTarget = (rel, isDirEntry) => isExcludedCcRel(rel.replace(/(^|\/)\.+/g, "$1"), isDirEntry);
     const visitedDirs = new Set();
     const walk = (dir) => {
       let realDir;
@@ -5828,7 +5765,6 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
         return;
       }
       for (const e of dirEntries) {
-        if (skip.has(e.name)) continue;
         const full = join(dir, e.name);
         let isDir = e.isDirectory();
         let isFile = e.isFile();
@@ -5846,7 +5782,6 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
           }
         }
         if (isDir) {
-          if (e.name.startsWith(".")) continue;
           const dirRel = relative(abs, full).replace(/\\/g, "/");
           let realEntryDir = resolvedEntry;
           if (!realEntryDir) {
@@ -5858,7 +5793,7 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
           }
           if (!isWithinRoot(realEntryDir, rootReal)) continue;
           const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
-          if (isExcludedCcRel(dirRel, true, true) || isExcludedCcRel(realDirRel, true, false)) continue;
+          if (isExcludedCcRel(dirRel, true) || isExcludedCcTarget(realDirRel, true)) continue;
           walk(full);
           continue;
         }
@@ -5874,7 +5809,7 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
           }
           if (!isWithinRoot(realFile, rootReal)) continue;
           const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
-          if (isExcludedCcRel(realRel, false, false) || visitedFiles.has(realFile)) continue;
+          if (isExcludedCcTarget(realRel, false) || visitedFiles.has(realFile)) continue;
           visitedFiles.add(realFile);
           scanFile(full, relative(abs, full));
         }

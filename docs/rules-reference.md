@@ -4507,7 +4507,6 @@ The gate's own policy (config, waivers or finding baseline) changed in the same 
 - **Maturity:** experimental · **Since:** 2026.12.16 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A pull request can switch a rule off, ignore a path or waive a finding next to the code it hides. The gate then passes and its report does not say why. Emitted with --changed-lines when the config, the waiver file or the finding baseline is in the diff. Rule levels, ignores, waivers and baselines do not remove it, because they are what changed.
 - **Fix:** Review the change to the policy file on its own merits. To keep policy out of a pull request's reach, run with --config &lt;file outside the checkout>.
-- **Configure:** `"rules": { "dsaf/policy-changed": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** cannot be waived (it reports on the tool or on waivers).
 
 <a id="provenance-stale"></a>

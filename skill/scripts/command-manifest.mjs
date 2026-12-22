@@ -214,6 +214,7 @@ export const CHECK_VALUE_FLAGS = new Set([
   "--mask",
   "--browser",
   "--max-accent-area",
+  "--target-timeout",
   "--finding-baseline",
   "--ratchet-tolerance",
   "--changed",

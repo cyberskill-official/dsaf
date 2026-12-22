@@ -22,7 +22,7 @@ import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
@@ -33,33 +33,10 @@ import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-ch
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
 
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "_site",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vite",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
 
 const AUTH_OR_TEST_TOKEN_RE = /(?:^|[._-])(?:auth|csrf|jwt|oauth|session|refresh|access|api|secret|bearer|test|mock|fixture)(?:$|[._-])/i;
 
@@ -74,7 +51,6 @@ function isTokenFileRel(rel, isTokenRootDir = false) {
       /(^|\/)(?:design[-_]?)?(?:tokens?|variables)(?:[._-][^/]*)?\.(?:css|scss|json)$/i.test(rel) ||
       /(^|\/)(?:tokens|design-tokens)\/(?:.+\/)?[^/]+\.(?:css|scss|json)$/i.test(rel) ||
       (isTokenRootDir && /\.(?:css|scss|json)$/i.test(rel))) &&
-    !/(^|\/)(?:tests?|fixtures|__fixtures__|_audit|storybook-static)\//i.test(rel) &&
     !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(rel)
   );
 }
@@ -136,6 +112,7 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
   const isWithinRoot = withinRootFn(rootReal);
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const seenDirs = new Set([ciFs ? rootReal.toLowerCase() : rootReal]);
+  const isExcluded = defaultExclusions(root); // what `dsaf tokens` leaves out is not a token file here either
   const queue = [root];
   let visitedDirs = 0;
   let qi = 0;
@@ -150,7 +127,6 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
     }
     for (const e of entries) {
       if (matches.length >= maxMatches) break;
-      if (SKIP_DIRS.has(e.name)) continue;
       const full = join(dir, e.name);
       let isDir = e.isDirectory();
       let isFile = e.isFile();
@@ -169,33 +145,11 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
           continue;
         }
       }
-      if (isDir && e.name.startsWith(".") && ![".claude", ".cursor", ".codex", ".github", ".dsaf-guardrails"].includes(e.name)) {
-        continue;
-      }
       const rel = relative(root, full).replace(/\\/g, "/");
-      if (/(^|\/)(?:ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\//i.test(rel)) continue;
+      if (isExcluded(rel, isDir)) continue;
       if (symTargetReal) {
         const realRel = relative(rootReal, symTargetReal).replace(/\\/g, "/");
-        const segs = realRel.split("/").filter(Boolean);
-        const dirSegs = isDir ? segs : segs.slice(0, -1);
-        if (
-          dirSegs.some(
-            (seg) =>
-              SKIP_DIRS.has(seg) ||
-              (seg.startsWith(".") && !seg.startsWith("..") && ![".claude", ".cursor", ".codex", ".github", ".dsaf-guardrails"].includes(seg))
-          )
-        ) {
-          continue;
-        }
-        const checkRelPath = isDir ? realRel : dirSegs.join("/");
-        if (
-          checkRelPath &&
-          /(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(?:\/|$)/i.test(
-            checkRelPath
-          )
-        ) {
-          continue;
-        }
+        if (isExcluded(realRel, isDir)) continue;
       }
       if (isDir) {
         const realKey = ciFs ? (dirReal || safeRealpath(full)).toLowerCase() : (dirReal || safeRealpath(full));
@@ -1877,19 +1831,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   const reqProfile = options.profile ? assertGateProfile(String(options.profile)) : undefined;
   const reqRuleSet = options.ruleSet ? parseRuleSet(options.ruleSet) : null;
   const reqMaxFileBytes = options.maxFileBytes !== undefined && options.maxFileBytes !== null ? options.maxFileBytes : undefined;
-  if (cfg?.locked?.includes("profile") && reqProfile !== undefined && reqProfile !== cfg.profile) {
-    throw new Error(`--profile ${reqProfile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-  }
-  if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
-    const reqRs = reqRuleSet.join(".");
-    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-    if (reqRs !== cfgRs) {
-      throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-  }
-  if (cfg?.locked?.includes("maxFileSize") && reqMaxFileBytes !== undefined && reqMaxFileBytes !== cfg.maxFileSize) {
-    throw new Error(`--max-file-size ${reqMaxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-  }
+  assertFlagsRespectLocks(cfg, { profile: reqProfile, ruleSet: reqRuleSet, maxFileSize: reqMaxFileBytes }, "cli");
   const profile = reqProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const ruleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
   const effMaxFileBytes = reqMaxFileBytes !== undefined ? reqMaxFileBytes : cfg?.maxFileSize;

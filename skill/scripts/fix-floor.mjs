@@ -23,6 +23,7 @@ import {
   applyCentralWaivers,
   applyGateProfile,
   applyVendoredDemotion,
+  assertFlagsRespectLocks,
   assertGateProfile,
   cleanStyleBlockTextPreservingLines,
   cleanStyleBlockTextWithMapPreservingLines,
@@ -4985,26 +4986,14 @@ async function runCli() {
       throw new Error(`Invalid --config value '${values.config}'.`);
     }
     const cfg = loadEffectiveConfig(absCliTarget, values.config !== undefined ? { configPath: resolve(values.config) } : undefined);
-    if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
-      throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path}`);
-    }
-    if (cfg?.locked?.includes("ruleSet") && values["rule-set"] !== undefined) {
-      const reqRs = parseRuleSet(values["rule-set"])?.join(".");
-      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (reqRs && reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-      }
-    }
     let reqMaxFileBytes;
     if (values["max-file-size"] !== undefined) {
       if (!/^\d+$/.test(values["max-file-size"].trim())) {
         throw new Error(`Invalid --max-file-size '${values["max-file-size"]}'. Expected a non-negative integer.`);
       }
       reqMaxFileBytes = Number.parseInt(values["max-file-size"].trim(), 10);
-      if (cfg?.locked?.includes("maxFileSize") && reqMaxFileBytes !== cfg.maxFileSize) {
-        throw new Error(`--max-file-size ${reqMaxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-      }
     }
+    assertFlagsRespectLocks(cfg, { profile: values.profile, ruleSet: values["rule-set"], maxFileSize: reqMaxFileBytes }, "cli");
     if (values.apply && values["dry-run"]) {
       throw new Error("Options '--apply' and '--dry-run' cannot be used together.");
     }

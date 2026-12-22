@@ -200,7 +200,8 @@ export function renderRuleDocsMarkdown({ fixturesDir = FIXTURES_DIR } = {}) {
     lines.push(`- **Maturity:** ${r.maturity ?? "unknown"} · **Since:** ${r.since ?? "unknown"}${r.stableSince ? ` · **Stable since:** ${r.stableSince}` : ""} · **Auto-fix (\`dsaf fix\`):** ${r.fixable ? "yes" : "no"}`);
     lines.push(`- **Why:** ${escProse(r.rationale) || "_not recorded_"}`);
     lines.push(`- **Fix:** ${escProse(r.help)}`);
-    lines.push(`- **Configure:** \`"rules": { "${r.id}": "off" }\` (or \`"warn"\` / \`"error"\`)`);
+    // A changed policy must not hide its own change: config levels do not apply to this rule (changed-lines.mjs policyChangeFindings).
+    if (r.id !== "dsaf/policy-changed") lines.push(`- **Configure:** \`"rules": { "${r.id}": "off" }\` (or \`"warn"\` / \`"error"\`)`);
     lines.push(
       `- **Waive:** ${
         r.basis === "meta"

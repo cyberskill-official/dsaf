@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
-import { compareVertices } from "./audit-figma-diff.mjs";
+import { compareVertices, loadDefinedTokens } from "./audit-figma-diff.mjs";
 import { checkTarget } from "./dsaf-hook.mjs";
 import { DSAF_DOCUMENT_REQUIRED_KEYS, isDsafReportHtmlShape, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { loadWaivers } from "./ci-report.mjs";
@@ -22,6 +22,9 @@ import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
 import { buildFindingKey, writeFindingBaseline } from "./audit-diff.mjs";
+import { runDoctor } from "./doctor.mjs";
+import { buildDsManifest } from "./ds-manifest.mjs";
+import { analyzeDirectory } from "./recon.mjs";
 
 export function runSelfTest({
   PIPELINE_MODULE_URL,
@@ -2683,7 +2686,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });
     selfTestDefaultExclusions(join(scratch, "r14-exclusions"), runAuditPipeline);
-    selfTestRuntimeChild(join(scratch, "r14-runtime"));
+    selfTestRuntimeChild(join(scratch, "r14-runtime"), { buildRuntimeArgs });
     selfTestGateNotices(join(scratch, "r14-notices"));
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
@@ -2916,6 +2919,16 @@ function selfTestDefaultExclusions(root, runAuditPipeline) {
   for (const n of ["build", "coverage", "vendor", "tests"]) rmSync(join(root, `app/${n}/Raw.jsx`));
   rmSync(join(root, "coverage/Raw.jsx"));
 
+  // R14-gate-14: recon, ds-manifest, doctor and figma-diff use the same rule. Product code in app/coverage is seen, the
+  // coverage report at the top is not, and dependencies inside a test directory are dependencies.
+  const tokens = join(root, "tokens-app");
+  for (const [rel, name] of [["src/coverage", "seen"], ["coverage", "report"], ["public/assets", "copied"], ["tests/node_modules/m", "dependency"], ["vendor/lib", "vendored"]]) put(`tokens-app/${rel}/tokens.css`, `:root { --${name}-ink: #123456; }\n`);
+  assert.deepEqual(analyzeDirectory(tokens).samples.tokenFiles, ["src/coverage/tokens.css"], "R14-gate-14: recon");
+  assert.deepEqual(buildDsManifest(tokens).tokens.files, ["src/coverage/tokens.css"], "R14-gate-14: ds-manifest");
+  assert.deepEqual([...loadDefinedTokens(tokens).keys()], ["seen.ink", "seen-ink"], "R14-gate-14: figma-diff");
+  assert.match(JSON.stringify(runDoctor(tokens, { offline: true }).checks), /"1 token file\(s\)/, "R14-gate-14: doctor");
+  rmSync(tokens, { recursive: true });
+
   // R14-gate-7: check lists the links its own walk does not follow (the reasons have their own test in dsaf-hook --self-test).
   const linkRoot = join(root, "links");
   put("links/ok.html");
@@ -3058,10 +3071,26 @@ function selfTestGateNotices(root) {
       assert.match(inv.toolExecutionNotifications[0].message.text, message);
     }
   }
+  // R14-gate-16: one order of precedence. A file that could not be read (3) comes before one that was too large (1).
+  if (linkOk) {
+    put("both/b.css", `.b { color: inherit; }\n${" ".repeat(1_050_000)}`);
+    trySymlink("gone.css", join(root, "both/c.css"), "file", true);
+    for (const flags of [[], ["--fail-on-unanalysed"]]) {
+      const codes = [[pipeline], [hook, "check"]].map((cmd) => spawnSync(process.execPath, [...cmd, join(root, "both"), ...flags], { encoding: "utf8" }).status);
+      assert.deepEqual(codes, [3, 3], `R14-gate-16: check and hook check ${flags}`);
+    }
+  }
+  // R14-gate-12: dsaf tokens gives the reason too.
+  put("tokens/bad.tokens.json", "{ not json");
+  put("tokens/a.css", ".a { color: inherit; }\n");
+  const tokens = spawnSync(process.execPath, [join(dirname(pipeline), "audit-tokens.mjs"), join(root, "tokens"), "--format", "sarif"], { encoding: "utf8" });
+  const [tokensRun] = JSON.parse(tokens.stdout).runs[0].invocations;
+  assert.deepEqual([tokens.status, tokensRun.exitCode, tokensRun.executionSuccessful], [3, 3, false], "R14-gate-12");
+  assert.match(tokensRun.toolExecutionNotifications[0].message.text, /could not be analysed: bad\.tokens\.json \(invalid-json/);
 }
 
 /** R14-gate-10/11: what a missing, crashing, hanging or abandoned browser audit does to `check`, with a stub Playwright. */
-function selfTestRuntimeChild(root) {
+function selfTestRuntimeChild(root, { buildRuntimeArgs }) {
   const pipeline = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
   const pidFile = join(root, "runtime.pid");
   mkdirSync(join(root, "playwright"), { recursive: true });
@@ -3084,6 +3113,12 @@ module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch }
   const args = [pipeline, join(root, "app"), "--url", "http://127.0.0.1:9/", "--json", "--allow-soft-skip"];
   const run = (STUB_PW, extra = {}) => spawnSync(process.execPath, args, { encoding: "utf8", env: { ...env, STUB_PW, ...extra }, timeout: 120_000 });
   const verdict = (res) => [res.status, JSON.parse(res.stdout).ciVerdict?.status];
+  // R14-gate-13: check and audit take --target-timeout and hand it to the browser audit, with the check of dsaf runtime.
+  assert.deepEqual(buildRuntimeArgs({ targetTimeout: "5" }).slice(0, 2), ["--target-timeout", "5"], "R14-gate-13");
+  assert.deepEqual(buildRuntimeArgs({ targetTimeout: 0 }).slice(0, 2), ["--target-timeout", "0"]);
+  assert.ok(!buildRuntimeArgs({}).includes("--target-timeout"), "DSAF_TARGET_TIMEOUT and the default stay in force");
+  const soon = spawnSync(process.execPath, [pipeline, join(root, "app"), "--target-timeout", "soon"], { encoding: "utf8" });
+  assert.deepEqual([soon.status, /Invalid --target-timeout 'soon'/.test(soon.stderr)], [2, true], "R14-gate-13");
   assert.deepEqual(verdict(run("Executable doesn't exist at /x/chrome")), [0, "soft_skip"], "R14-gate-10: no browser installed");
   assert.deepEqual(verdict(run("Host system is missing dependencies to run browsers.")), [0, "soft_skip"]);
   const crash = run("Target page, context or browser has been closed");

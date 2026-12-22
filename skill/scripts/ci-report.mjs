@@ -336,18 +336,45 @@ export const EXIT_CODES_HELP = "Exit codes: 0 pass | 1 gate failed (--fail-on fl
  */
 export const isUnjudgedSkip = (reason) => /^(?:too-large|binary-content)\b/.test(String(reason || ""));
 
+/** How a caller names the option it was given in a lock conflict: the CLI flag, the API option or the MCP parameter. */
+const LOCK_CONFLICT_LABEL = {
+  cli: (key, value) =>
+    key === "gateVendored" ? "--gate-vendored" : key === "failOnUnanalysed" ? (value ? "--fail-on-unanalysed" : "--no-fail-on-unanalysed") : `--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} ${value}`,
+  api: (key, value) => `${key} '${value}'`,
+  mcp: (key, value) => `'${key}' ${value}`,
+};
+
+/**
+ * The one check that a flag, API option or MCP parameter does not change a setting the config locks: profile, ruleSet,
+ * maxFileSize (or its alias maxFileBytes), failOnUnanalysed, gateVendored. `requested` holds what the caller was given;
+ * undefined, null and an empty string mean "not given" (pass the raw request, not a value resolved from the config).
+ * Throws on the first conflict.
+ */
+export function assertFlagsRespectLocks(config, requested, via = "api") {
+  if (!config?.locked?.length) return;
+  const bool = (v) => (v === undefined || v === null ? undefined : Boolean(v));
+  const ruleSet = (v) => parseRuleSet(v)?.join(".");
+  for (const [key, asked, set] of [
+    ["profile", requested.profile, config.profile],
+    ["ruleSet", ruleSet(requested.ruleSet), ruleSet(config.ruleSet)],
+    ["maxFileSize", requested.maxFileBytes ?? requested.maxFileSize, config.maxFileSize],
+    ["failOnUnanalysed", bool(requested.failOnUnanalysed), config.failOnUnanalysed], // unset is a third policy: asking for either value changes it
+    ["gateVendored", bool(requested.gateVendored), Boolean(config.gateVendored)],
+  ]) {
+    if (asked === undefined || asked === null || asked === "" || asked === set || !config.locked.includes(key)) continue;
+    const shown = key === "profile" || key === "ruleSet" ? `"${set ?? "unset"}"` : config[key] ?? "unset";
+    throw new Error(`${LOCK_CONFLICT_LABEL[via](key, asked)} conflicts with "${key}": ${shown}, locked by ${config.path || config.lockedBy || "config"}`);
+  }
+}
+
 /**
  * The "failOnUnanalysed" policy of a run: true (zero files analysed or any skipped file fails the gate), false (no
  * unanalysed file does), undefined (the default: files skipped for size or content fail). `requested` is the flag or
- * API option, `config` the loaded dsaf.config.json. Throws when the request would change a locked config value.
+ * API option, `config` the loaded dsaf.config.json; assertFlagsRespectLocks has checked the one against the other.
  */
-export function resolveUnanalysedMode(requested, config = null, label = "failOnUnanalysed") {
-  const cfgVal = typeof config?.failOnUnanalysed === "boolean" ? config.failOnUnanalysed : undefined;
-  if (requested === undefined || requested === null) return cfgVal;
-  if (config?.locked?.includes("failOnUnanalysed") && Boolean(requested) !== cfgVal) {
-    throw new Error(`${label} conflicts with "failOnUnanalysed": ${cfgVal ?? "unset"}, locked by ${config.path || config.lockedBy || "config"}`);
-  }
-  return Boolean(requested);
+export function resolveUnanalysedMode(requested, config = null) {
+  if (requested !== undefined && requested !== null) return Boolean(requested);
+  return typeof config?.failOnUnanalysed === "boolean" ? config.failOnUnanalysed : undefined;
 }
 
 /** Whether the files a run left unanalysed fail its gate under `mode` (resolveUnanalysedMode). `cov` is the `files` block. */
@@ -394,8 +421,9 @@ export function verdictLabel(verdict, passed = verdict?.passed) {
 }
 
 /**
- * Compute CI Honesty Verdict (`dsaf-ci-verdict/1`), preventing soft-skipped checks
- * from silently masquerading as green passes on protected branches.
+ * The one gate decision (`dsaf-ci-verdict/1`): status and exit code from the findings that gate (after profile, config,
+ * waivers, baseline and --changed-lines), the files coverage, the skipped checks and the policy flags. `check`, `audit`,
+ * `hook check`, `tokens` and the MCP tools all take theirs from here; the priority order is in docs/exit-codes.md.
  */
 export function computeCiVerdict({
   floorCount = 0,
@@ -409,6 +437,7 @@ export function computeCiVerdict({
   files = null,
   failOnUnanalysed = undefined, // true | false | undefined: see resolveUnanalysedMode
   failOn = "floor",
+  runtimeIncomplete = false, // a page of the browser audit was not analysed: exit 3 ahead of the gate's 1, as in `dsaf runtime`
 } = {}) {
   const blockingFindings = failOnBlockingCount(failOn, { floor: floorCount, reflex: reflexCount, finish: finishCount });
   // Coverage (A4): "0 findings" is only a pass for files that were actually analysed.
@@ -416,7 +445,7 @@ export function computeCiVerdict({
   const otherFails = Array.isArray(gateFailures) ? gateFailures.filter(Boolean) : [];
   const unanalysedFails = unanalysedGateFails(cov, failOnUnanalysed);
   const gateFails = unanalysedFails ? [...otherFails, "unanalysed-files"] : otherFails;
-  const coverageStatus = !cov
+  let coverageStatus = !cov
     ? null
     : cov.failedCount > 0
     ? "incomplete"
@@ -456,6 +485,11 @@ export function computeCiVerdict({
     }
   } else if (coverageStatus === "no_files" || coverageStatus === "partial") {
     status = coverageStatus;
+  }
+  if (runtimeIncomplete) {
+    status = "incomplete";
+    exitCode = 3;
+    if (cov) coverageStatus = "incomplete";
   }
 
   return {
@@ -15568,6 +15602,14 @@ export function parseSarifMaxResults(value) {
   if (value === undefined || value === null) return undefined;
   if (!/^\d+$/.test(String(value).trim())) throw new Error(`Invalid --sarif-max-results '${value}'. Expected a whole number (0 disables the cap).`);
   return Number(value);
+}
+
+/** --target-timeout / DSAF_TARGET_TIMEOUT: whole seconds one page may take in a browser run, 0 = no limit; null when not set. */
+export function parseTargetTimeout(value) {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!/^\d{1,6}$/.test(raw)) throw new Error(`Invalid --target-timeout '${raw}'. Expected whole seconds >= 0 (0 turns the limit off).`);
+  return Number(raw);
 }
 
 export function formatSarif(findings, opts = {}) {

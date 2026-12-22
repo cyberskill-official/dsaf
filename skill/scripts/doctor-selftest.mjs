@@ -602,7 +602,7 @@ export function runSelfTest({
     const r56OkBad = trySymlink(join(r56DotRepo, "..bad.css"), join(r56DotRepo, "bad.css"), "file");
     const r56TokMatches = findTokenFiles(r56DotRepo);
     if (r56OkTok) assert.ok(r56TokMatches.includes("tokens.css"), "R56 A1-L1: findTokenFiles must include symlink to root ..tokens.css");
-    if (r56OkDir) assert.ok(r56TokMatches.includes("linked-theme/tokens.css"), "R56 A1-L1: findTokenFiles must traverse symlink to root ..theme");
+    if (r56OkDir) assert.ok(!r56TokMatches.includes("linked-theme/tokens.css"), "R14-gate-14: a dot-directory is out of scope through a link too, as in dsaf tokens");
     if (r56OkBad) {
       const r56DocHygiene = runDoctor(r56DotRepo, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "waiver_and_floor_hygiene");
       assert.equal(r56DocHygiene?.status, "ACTION", "R56 A1-L1: runDoctor Check 6 must scan symlink to root ..bad.css");

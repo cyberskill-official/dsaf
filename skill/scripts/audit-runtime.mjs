@@ -28,7 +28,7 @@ import {
   resolveSafeBrandDesignMd,
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
-import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
+import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, parseTargetTimeout, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { colorKit, withColorKit } from "./lib/color-kit.mjs";
@@ -1213,11 +1213,7 @@ export function parseArgs(argv) {
     concurrency = Number.parseInt(rawConcurrency, 10);
   }
   // A page that never finishes (a blocked main thread, an endless probe) is closed after this many seconds; 0 = no limit.
-  const rawTargetTimeout = reqVal("target-timeout") ?? (process.env.DSAF_TARGET_TIMEOUT || null);
-  if (rawTargetTimeout !== null && !/^\d{1,6}$/.test(rawTargetTimeout)) {
-    throw new Error(`Invalid --target-timeout '${rawTargetTimeout}'. Expected whole seconds >= 0 (0 turns the limit off).`);
-  }
-  const targetTimeoutMs = (rawTargetTimeout === null ? DEFAULT_TARGET_TIMEOUT_S : Number.parseInt(rawTargetTimeout, 10)) * 1000;
+  const targetTimeoutMs = (parseTargetTimeout(reqVal("target-timeout") ?? (process.env.DSAF_TARGET_TIMEOUT || null)) ?? DEFAULT_TARGET_TIMEOUT_S) * 1000;
   let shard = null;
   const rawShard = reqVal("shard");
   if (rawShard !== null) {
