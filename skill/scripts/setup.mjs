@@ -19,6 +19,7 @@ import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const SETUP_VERSION = DSAF_VERSION;
 
@@ -382,7 +383,7 @@ export function runSetup(options = {}) {
           skipped.push(previewPath);
         } else {
           const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest });
-          const relHook = relative(cwd, hr.file).replace(/\\/g, "/");
+          const relHook = slashPath(relative(cwd, hr.file));
           (!existedBefore ? created : updated).push(relHook);
         }
       }

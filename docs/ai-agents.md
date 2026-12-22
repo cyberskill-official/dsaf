@@ -140,6 +140,8 @@ npx @cyberskill/dsaf rules --diff origin/main --format dense
 npx @cyberskill/dsaf classify-diff --base origin/main --json
 ```
 
+Dense output of `check`, `audit`, `hook check` and `tokens` has a `GATE|<id>|<reason>` line for every reason a run fails other than its findings, and `check`, `audit` and `hook check` a `NOT_ANALYSED|<file>|<reason>` line for each file they did not judge (the first 50, then a count).
+
 ## 6. Compile standalone design system plugins (`dsaf guardrails --plugin`)
 
 For organizations shipping an internal design system to dozens of product teams, compile your repository's tokens and `DESIGN.md` into an installable agent plugin:

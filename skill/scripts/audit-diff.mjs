@@ -16,7 +16,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -383,10 +383,10 @@ function findingFileOf(finding) {
 function normalizeRelPosixPath(rawFile, repoRoot) {
   const raw = typeof rawFile === "string" ? rawFile.trim() : "";
   if (!raw) return "unknown";
-  const slashRaw = raw.replace(/\\/g, "/");
+  const slashRaw = /^(?:[A-Za-z]:|\\\\)/.test(raw) ? raw.replace(/\\/g, "/") : slashPath(raw); // also a Windows path read elsewhere
   if (/^[A-Za-z]:\//.test(slashRaw) && process.platform !== "win32") {
     if (repoRoot && typeof repoRoot === "string" && repoRoot.trim()) {
-      const normRootSlash = resolve(repoRoot).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      const normRootSlash = slashPath(resolve(repoRoot)).replace(/\/+$/, "").toLowerCase();
       const idx = slashRaw.toLowerCase().indexOf(normRootSlash + "/");
       if (idx !== -1) {
         const sub = slashRaw.slice(idx + normRootSlash.length + 1);
@@ -402,11 +402,11 @@ function normalizeRelPosixPath(rawFile, repoRoot) {
       const absFile = resolve(raw);
       const realFile = resolveWithExistingAncestor(absFile);
       if (isWithinDir(realRoot, realFile)) {
-        const rel = relative(realRoot, realFile).replace(/\\/g, "/");
+        const rel = slashPath(relative(realRoot, realFile));
         return rel ? posix.normalize(rel).replace(/^(?:\.\/)+/, "") || "." : ".";
       }
       if (isWithinDir(absRoot, absFile)) {
-        const rel = relative(absRoot, absFile).replace(/\\/g, "/");
+        const rel = slashPath(relative(absRoot, absFile));
         return rel ? posix.normalize(rel).replace(/^(?:\.\/)+/, "") || "." : ".";
       }
     }

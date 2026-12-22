@@ -302,7 +302,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | Command | Purpose |
 |---|---|
 | `dsaf config [directory]` | Resolve and print the effective `dsaf.config.json` (including `extends`, `locked`, path, and SHA-256 hash). |
-| `dsaf waivers list [directory]` | List `.dsaf/waivers.json` entries as `active`, `expiring`, or `expired` (`--expiring`, `--days`). |
+| `dsaf waivers list [directory]` | List `.dsaf/waivers.json` entries as `active`, `expiring`, `expired`, or `rejected` (`--expiring`, `--days`). |
 | `dsaf baseline write` / `baseline prune` | Create churn-proof `dsaf-finding-baseline/2` snapshots keyed without line numbers and prune resolved entries. |
 | `dsaf diff` | Compare two scorecards (`dsaf-scores/2`) or check findings against a baseline (`--fail-on-new`) to enforce regression gates. |
 | `dsaf classify-diff` | Classify a unified Git diff into `logic-only`, `appearance-only`, or `interaction-affecting` verification scopes. |

@@ -128,6 +128,7 @@ import {
   mergeSortedSpans,
   hardcodedColorExemption,
 } from "./lib/source-lexer.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
   Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
@@ -11929,7 +11930,7 @@ export function buildFileProjectCompanionIndex(absFile, { config = null, maxFile
   const root = findProjectRootDir(dirname(file));
   const fileOnly = (reason) => ({ rows: [], note: { status: "file-only", reason } });
   if (!root) return fileOnly("no project root (dsaf.config.json, package.json or .git) above the file");
-  const rootRel = relative(dirname(file), root).replace(/\\/g, "/") || ".";
+  const rootRel = slashPath(relative(dirname(file), root)) || ".";
   const walk = { config, onlyExts: COMPANION_STYLESHEET_EXTS, maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
   let sheets;
   try {
@@ -11942,7 +11943,7 @@ export function buildFileProjectCompanionIndex(absFile, { config = null, maxFile
     const isIgnored = ignoreMatcher(config);
     const cfgDir = canonicalizePathWithAncestor(config.path ? dirname(config.path) : root);
     sheets = sheets.filter((f) => {
-      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(f.full)).replace(/\\/g, "/");
+      const relFromCfg = slashPath(relative(cfgDir, canonicalizePathWithAncestor(f.full)));
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg));
     });
   }
@@ -26659,7 +26660,7 @@ function scanJsObjectDeclarationsReflex(ctx) {
     !sfcCommentOpts.isMarkupSfc &&
     !options.litProjection &&
     !/\.d\.[cm]?ts$/i.test(filePath) &&
-    !JS_STYLE_DEFINITION_FILE_RE.test(String(filePath).replace(/\\/g, "/"))
+    !JS_STYLE_DEFINITION_FILE_RE.test(slashPath(String(filePath)))
   ) {
     const jsDeclFindings = [];
     const tierFilter = includeReflex ? undefined : (r) => r.meta.tier === "floor";
@@ -26969,9 +26970,22 @@ function linkIssue(full, real, isDir) {
   return extname(to) ? null : { reason: "broken-symlink", failed: false };
 }
 
+/** Why a link at a path in scope is listed as not analysed when a default exclusion or an "ignores" glob covers its target. */
+const LINK_TO_EXCLUDED = "symlink-to-excluded";
+
+/** Whether a directory holds a file DSAF reads, at any depth. A directory with more than `budget.left` entries counts as one that does. */
+function holdsUiFile(dir, budget = { left: 5000 }) {
+  let entries = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {}
+  return entries.some((e) => (budget.left -= 1) < 0 || (e.isDirectory() ? holdsUiFile(join(dir, e.name), budget) : UI_EXTS.has(extname(e.name).toLowerCase())));
+}
+
 /**
  * The UI files under `targetPath` (or the file itself). `options.config` is read for "defaultIgnores" only: the caller
- * applies "ignores". The arrays `excluded`, `skipped`, `failed` and `generated` collect what was left out.
+ * applies "ignores". The arrays `excluded`, `skipped`, `failed` and `generated` collect what was left out; `links`
+ * collects { path, real, isDir } for the links in scope whose target is inside too and scanned under its own path.
  */
 export function collectUiFiles(targetPath, options = {}) {
   const abs = resolve(targetPath);
@@ -26993,7 +27007,7 @@ export function collectUiFiles(targetPath, options = {}) {
     }
     // A single file is listed by its name; its path in the repository says whether it is a story or example file.
     const gitRoot = findGitRoot(dirname(abs));
-    const repoRel = gitRoot ? relative(gitRoot, abs).replace(/\\/g, "/") : "";
+    const repoRel = gitRoot ? slashPath(relative(gitRoot, abs)) : "";
     const kindPath = repoRel && !repoRel.startsWith("../") && !isAbsolute(repoRel) && repoRel !== relFile && fileKindOf(repoRel) ? repoRel : null;
     return [{ full: abs, rel: relFile, ...(kindPath ? { kindPath } : {}) }];
   }
@@ -27024,6 +27038,12 @@ export function collectUiFiles(targetPath, options = {}) {
     const issue = linkIssue(full, real, isDir);
     if (issue && !isExcludedRelPath(rel, isDir)) (issue.failed ? noteFailed : noteSkipped)(rel, issue.reason);
   };
+  // A link inside the target to a directory inside it: its files are found under their own path, or not at all.
+  const noteDirLink = (rel, real) => {
+    if (isExcludedRelPath(rel, true)) return;
+    if (!isExcludedRelPath(slashPath(relative(rootReal, real)), true)) options.links?.push({ path: rel, real, isDir: true });
+    else if (holdsUiFile(real)) noteSkipped(rel, LINK_TO_EXCLUDED);
+  };
   const visitedFiles = new Set();
   const normKey = (p) => (ciFs ? p.toLowerCase() : p);
   if (Array.isArray(options.precollectedFiles)) {
@@ -27053,33 +27073,35 @@ export function collectUiFiles(targetPath, options = {}) {
     const isBadRel = (r) => !r || r === ".." || r.startsWith("../") || isAbsolute(r);
     // Links the caller's walk did not follow (audit-pipeline.mjs walkWorkspace), or followed to outside this directory.
     for (const link of options.precollectedFiles.__links || []) {
-      const rel = relative(abs, link.full).replace(/\\/g, "/");
-      if (!isBadRel(rel) && !(link.real && isInsideRoot(link.real))) noteLink(link.full, rel, link.real, link.isDir);
+      const rel = slashPath(relative(abs, link.full));
+      if (isBadRel(rel)) continue;
+      if (!(link.real && isInsideRoot(link.real))) noteLink(link.full, rel, link.real, link.isDir);
+      else if (link.isDir) noteDirLink(rel, link.real);
     }
     for (const entry of options.precollectedFiles) {
       const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
       if (!rawPath) continue;
       let full = isAbsolute(rawPath) ? resolve(rawPath) : resolve(abs, rawPath);
       const ext = (typeof entry === "object" && entry && typeof entry.ext === "string" ? entry.ext : extname(full)).toLowerCase();
-      let rel = relative(abs, full).replace(/\\/g, "/");
+      let rel = slashPath(relative(abs, full));
       if (isBadRel(rel)) {
         let fbRel = null;
         if (ciFs && normKey(full).startsWith(normKey(absPref))) {
-          fbRel = full.slice(absPref.length).replace(/\\/g, "/");
+          fbRel = slashPath(full.slice(absPref.length));
         } else if (abs !== rootReal) {
-          const rDirect = relative(rootReal, full).replace(/\\/g, "/");
+          const rDirect = slashPath(relative(rootReal, full));
           if (!isBadRel(rDirect)) {
             fbRel = rDirect;
           } else if (ciFs && normKey(full).startsWith(normKey(rootRealPref))) {
-            fbRel = full.slice(rootRealPref.length).replace(/\\/g, "/");
+            fbRel = slashPath(full.slice(rootRealPref.length));
           } else {
             const candidateReal = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : safeReal(full);
             if (candidateReal && isInsideRoot(candidateReal)) {
-              const rReal = relative(rootReal, candidateReal).replace(/\\/g, "/");
+              const rReal = slashPath(relative(rootReal, candidateReal));
               if (!isBadRel(rReal)) {
                 fbRel = rReal;
               } else if (ciFs && normKey(candidateReal).startsWith(normKey(rootRealPref))) {
-                fbRel = candidateReal.slice(rootRealPref.length).replace(/\\/g, "/");
+                fbRel = slashPath(candidateReal.slice(rootRealPref.length));
               }
             }
           }
@@ -27127,25 +27149,29 @@ export function collectUiFiles(targetPath, options = {}) {
         if (isSym) noteLink(full, rel, realFile, false);
         continue;
       }
-      let realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+      let realRel = slashPath(relative(rootReal, realFile));
       if (ciFs && isBadRel(realRel) && normKey(realFile).startsWith(normKey(rootRealPref))) {
-        realRel = realFile.slice(rootRealPref.length).replace(/\\/g, "/");
+        realRel = slashPath(realFile.slice(rootRealPref.length));
       }
       if (isExcludedRelPath(realRel, false)) {
-        noteExcluded(rel);
+        if (isSym) noteSkipped(rel, LINK_TO_EXCLUDED);
+        else noteExcluded(rel);
         continue;
       }
       if (isGenerated(full, rel)) continue;
       const fileKey = normKey(realFile);
       if (isSymOrAnc) {
-        symFiles.push({ full, rel, fileKey });
+        symFiles.push({ full, rel, fileKey, real: realFile });
       } else if (!visitedFiles.has(fileKey)) {
         visitedFiles.add(fileKey);
         out.push({ full, rel });
       }
     }
     for (const sf of symFiles.sort((a, b) => cmpPath(a.rel, b.rel))) {
-      if (visitedFiles.has(sf.fileKey)) continue;
+      if (visitedFiles.has(sf.fileKey)) {
+        options.links?.push({ path: sf.rel, real: sf.real });
+        continue;
+      }
       visitedFiles.add(sf.fileKey);
       out.push({ full: sf.full, rel: sf.rel });
     }
@@ -27174,7 +27200,7 @@ export function collectUiFiles(targetPath, options = {}) {
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => cmpPath(a.name, b.name));
     } catch (err) {
-      noteFailed(relative(abs, dir).replace(/\\/g, "/") || ".", `unreadable-directory (${err?.code || "error"})`);
+      noteFailed(slashPath(relative(abs, dir)) || ".", `unreadable-directory (${err?.code || "error"})`);
       continue;
     }
     for (const e of entries) {
@@ -27194,20 +27220,21 @@ export function collectUiFiles(targetPath, options = {}) {
           resolvedEntry = null;
         }
         if (!isInsideRoot(resolvedEntry)) {
-          noteLink(full, relative(abs, full).replace(/\\/g, "/"), resolvedEntry, isDir);
+          noteLink(full, slashPath(relative(abs, full)), resolvedEntry, isDir);
           continue;
         }
       }
       if (isDir) {
         if (e.name.startsWith(".")) continue;
-        const dirRel = relative(abs, full).replace(/\\/g, "/");
+        const dirRel = slashPath(relative(abs, full));
         if (isExcludedRelPath(dirRel, true)) {
           noteExcluded(`${dirRel}/`);
           continue;
         }
         const realEntryDir = resolvedEntry || safeReal(full);
         if (!isInsideRoot(realEntryDir)) continue;
-        const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+        if (isSym) noteDirLink(dirRel, realEntryDir);
+        const realDirRel = slashPath(relative(rootReal, realEntryDir));
         if (isExcludedRelPath(realDirRel, true)) continue;
         if (isSym) symQueue.push({ dir: full });
         else queue.push({ dir: full });
@@ -27216,28 +27243,32 @@ export function collectUiFiles(targetPath, options = {}) {
       if (!isFile) continue;
       if (onlyExts && !onlyExts.has(extname(e.name).toLowerCase())) continue;
       if (UI_EXTS.has(extname(e.name).toLowerCase())) {
-        const rel = relative(abs, full).replace(/\\/g, "/");
+        const rel = slashPath(relative(abs, full));
         const realFile = isSym ? resolvedEntry : join(realDir, e.name);
         if (isSym && !isInsideRoot(realFile)) continue;
-        const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
-        if (isExcludedRelPath(rel, false) || isExcludedRelPath(realRel, false)) noteExcluded(rel);
+        const realRel = slashPath(relative(rootReal, realFile));
+        if (isExcludedRelPath(rel, false)) noteExcluded(rel);
+        else if (isExcludedRelPath(realRel, false)) isSym ? noteSkipped(rel, LINK_TO_EXCLUDED) : noteExcluded(rel);
         else if (!isGenerated(full, rel)) {
           const fileKey = normKey(realFile);
           if (isSym) {
-            symFiles.push({ full, rel, fileKey });
+            symFiles.push({ full, rel, fileKey, real: realFile });
           } else if (!visitedFiles.has(fileKey)) {
             visitedFiles.add(fileKey);
             out.push({ full, rel });
           }
         }
       } else if (UNSUPPORTED_UI_EXTS.has(extname(e.name).toLowerCase())) {
-        const relU = relative(abs, full).replace(/\\/g, "/");
+        const relU = slashPath(relative(abs, full));
         if (!isExcludedRelPath(relU, false)) noteSkipped(relU, "unsupported-extension");
       }
     }
   }
   for (const sf of symFiles.sort((a, b) => cmpPath(a.rel, b.rel))) {
-    if (visitedFiles.has(sf.fileKey)) continue;
+    if (visitedFiles.has(sf.fileKey)) {
+      options.links?.push({ path: sf.rel, real: sf.real });
+      continue;
+    }
     visitedFiles.add(sf.fileKey);
     out.push({ full: sf.full, rel: sf.rel });
   }
@@ -27592,7 +27623,7 @@ export function runHookStdin(rawStdin, options = {}) {
   const canonCfg = cfg?.path ? withLockSources({ ...cfg, path: canonicalizePathWithAncestor(cfg.path) }, cfg) : cfg;
   if (canonCfg && canonCfg.ignores && canonCfg.ignores.length > 0) {
     const cfgDir = canonCfg.path ? dirname(canonCfg.path) : canonCfgBaseDir;
-    const relFromCfg = relative(cfgDir, canonFilePath).replace(/\\/g, "/");
+    const relFromCfg = slashPath(relative(cfgDir, canonFilePath));
     if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && ignoreMatcher(canonCfg)(relFromCfg)) {
       return {};
     }
@@ -27619,7 +27650,7 @@ export function runHookStdin(rawStdin, options = {}) {
   const stdinKindPath = (() => {
     if (!filePath) return "";
     const root = findGitRoot(dirname(canonFilePath)) || (payloadCwd ? canonicalizePathWithAncestor(payloadCwd) : null);
-    const rel = root ? relative(root, canonFilePath).replace(/\\/g, "/") : "";
+    const rel = root ? slashPath(relative(root, canonFilePath)) : "";
     return rel && !rel.startsWith("../") && !isAbsolute(rel) ? rel : basename(filePath);
   })();
   const stdinFileKind = fileKindOf(stdinKindPath);
@@ -29427,23 +29458,6 @@ function toolBuildStamp() {
   return parts.join("|");
 }
 
-/** C6: UI files changed since `ref` (committed, staged or not) plus untracked ones, as absolute paths under `dir`. */
-export function gitChangedFiles(dir, ref) {
-  const cleanRef = String(ref ?? "").trim();
-  if (!cleanRef || cleanRef.startsWith("-") || cleanRef.includes("\0") || /\s/.test(cleanRef)) {
-    throw new Error(`Invalid --changed ref '${escCtl(String(ref ?? ""))}'.`);
-  }
-  const git = (args) => {
-    const res = runSafeGit(dir, args, { maxBuffer: 256 * 1024 * 1024 });
-    if (res.error || res.status !== 0) {
-      throw new Error(`--changed ${cleanRef}: git ${args[0]} failed (${safeErr(res.error || res.stderr || `exit ${res.status}`)})`);
-    }
-    return String(res.stdout || "").split("\0").filter(Boolean);
-  };
-  const names = [...git(["diff", "--name-only", "--relative", "-z", cleanRef, "--", "."]), ...git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])];
-  return new Set(names.map((n) => resolve(dir, n)));
-}
-
 /** C5 worker entry (worker-pool.mjs): pull file indexes from the shared cursor until the list is exhausted. */
 export function checkTargetFilesWorker({ files, ctx, next }) {
   if (ctx.endWorkerForTest) process.exit(0); // self-test only: a thread that ends without an answer
@@ -29478,6 +29492,7 @@ export function startCheckTarget(target, options = {}) {
   const failed = [];
   const generated = [];
   const cfg = options.config || null;
+  const links = [];
   const files = collectUiFiles(target, {
     config: cfg,
     includeDemos: Boolean(options.includeDemos),
@@ -29486,6 +29501,7 @@ export function startCheckTarget(target, options = {}) {
     skipped,
     failed,
     generated,
+    links,
   });
   // D4: `ignores` from dsaf.config.json, matched against paths relative to the config file's directory.
   syncCustomRules(cfg); // catalogs and gate of this thread see the config's custom rules (workers compile their own)
@@ -29495,9 +29511,19 @@ export function startCheckTarget(target, options = {}) {
     const isIgnored = ignoreMatcher(cfg);
     const cfgDir = canonicalizePathWithAncestor(cfg.path ? dirname(cfg.path) : options.configBaseDir ? resolve(options.configBaseDir) : startDir);
     const isIgnoredAbs = (absPath, maybeDir) => {
-      const relFromCfg = relative(cfgDir, absPath).replace(/\\/g, "/");
+      const relFromCfg = slashPath(relative(cfgDir, absPath));
       return Boolean(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg)) && (isIgnored(relFromCfg) || (maybeDir && isIgnored(`${relFromCfg}/`)));
     };
+    // "ignores" is matched against what a link leads to. A link whose own path it does not cover is not analysed, and said so.
+    const rootCanon = canonicalizePathWithAncestor(startDir);
+    const ownPathIgnored = (rel, isDir) => rel.split("/").some((_, i, all) => isIgnoredAbs(join(rootCanon, ...all.slice(0, i + 1)), i < all.length - 1 || isDir));
+    for (let i = files.length - 1; i >= 0; i--) {
+      const f = files[i];
+      if (!isIgnoredAbs(canonicalizePathWithAncestor(f.full)) || ownPathIgnored(f.rel, false) || !isSymlink(f.full)) continue;
+      skipped.push({ path: f.rel, reason: LINK_TO_EXCLUDED });
+      files.splice(i, 1);
+    }
+    for (const l of links) if (isIgnoredAbs(l.real, l.isDir) && !ownPathIgnored(l.path, l.isDir) && (!l.isDir || holdsUiFile(l.real))) skipped.push({ path: l.path, reason: LINK_TO_EXCLUDED });
     const dropIgnored = (list, absOf, relOf, maybeDir = false) => {
       for (let i = list.length - 1; i >= 0; i--) {
         if (!isIgnoredAbs(absOf(list[i]), maybeDir)) continue;
@@ -29823,6 +29849,27 @@ export function judgeTarget(absTarget, { tier, failOn, reportUnusedIgnores = fal
     counts.finish += policyChanges.length;
     cl.classifyFindingsByChangedLines(result.active, map, baseDir);
     cl.classifyFindingsByChangedLines(unusedIgnores, map, baseDir);
+    const base = cl.openBaseTree(map, baseDir, [result.active, unusedIgnores]);
+    if (base) {
+      try {
+        const target = baseDir === absTarget ? base.dir : [...base.files][0];
+        const was = checkTarget(target, {
+          ...scan,
+          tier: analysisTier,
+          reportUnusedIgnores,
+          config: base.config(config),
+          stylesheetCustomRules: true,
+          dsCss: base.dsCss(scan.dsCss),
+          onlyFiles: base.files,
+          jobs: 1,
+          cacheDir: null,
+        });
+        cl.confirmPreExisting(result.active, was.active, map, baseDir, base);
+        cl.confirmPreExisting(unusedIgnores, was.unusedIgnores, map, baseDir, base);
+      } finally {
+        base.close();
+      }
+    }
     const pre = cl.preExistingTierCounts(result.active);
     gateCounts = { floor: counts.floor - pre.floor, reflex: counts.reflex - pre.reflex, finish: counts.finish - pre.finish };
     changedLinesSummary = cl.summarizeChangedLines(result.active, map);
@@ -30112,7 +30159,7 @@ function main() {
 
   // --changed-lines: changed-lines.mjs is loaded only when the flag is given, then main() runs again from the top
   // (nothing has been printed or scanned yet), so a plain `hook check` never loads it.
-  if (flags.changedLines !== undefined && !changedLinesModule) {
+  if ((flags.changedLines ?? flags.changed) !== undefined && !changedLinesModule) {
     import("./changed-lines.mjs").then(
       (mod) => {
         changedLinesModule = mod;
@@ -30211,7 +30258,7 @@ function main() {
       jobs: flags.jobs,
       cacheDir: flags.cacheDir,
       ...(flags.gateVendored ? { gateVendored: true } : {}),
-      ...(flags.changed !== undefined ? { onlyFiles: gitChangedFiles(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changed) } : {}),
+      ...(flags.changed !== undefined ? { onlyFiles: changedLinesModule.changedFilesFilter(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changed, changedLines?.map) } : {}),
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
   } catch (err) {
@@ -30225,7 +30272,7 @@ function main() {
   const isFileTarget = existsSync(absTarget) && statSync(absTarget).isFile();
   const repoRoot = isFileTarget ? dirname(absTarget) : absTarget;
   const isCentralWaiverPath = (p) => {
-    const n = String(p || "").replace(/\\/g, "/");
+    const n = slashPath(String(p || ""));
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
   const outputFindings = allActive.map((f) => {
@@ -30271,9 +30318,10 @@ function main() {
       active: allActive,
       waived: displayWaived,
       unusedIgnores: allUnused,
+      files: coverage,
       ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
     };
-    process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
+    process.stdout.write(formatDenseOutput(densePayload, { repoRoot, notices: gateNotices(verdict, { files: coverage }) }));
     if (projectStylesheetsNote) console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (formatFileKindSummary(coverage)) console.error(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);

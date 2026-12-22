@@ -3700,6 +3700,11 @@ export function runSelfTest({
         assert.equal(rDeep.bucket, "interaction-affecting", "r13-11: 16k links moved into an inert container");
         assert.ok(performance.now() - tDeep < budgetMs(10000), "r13-11: 16k renamed and deeply nested elements must classify in <10000ms (was 71 s when quadratic; the wide margin keeps loaded CI runners from flaking)");
       }
+      // R14-gate-30: a moved submodule and a repointed link are one-line diffs that say nothing about what is shown now.
+      for (const [mode, line, what] of [["160000", "Subproject commit ", "submodule"], ["120000", "../shared/", "symbolic link"]]) {
+        const res = classifyVisualDiff(`diff --git a/ui b/ui\nindex 1111111..2222222 ${mode}\n--- a/ui\n+++ b/ui\n@@ -1 +1 @@\n-${line}1\n+${line}2\n`);
+        assert.deepEqual([res.bucket, res.interactionAffectingReasons.some((r) => r.includes(`a ${what} changed`))], ["interaction-affecting", true], "R14-gate-30");
+      }
       const attrMove = classifyVisualDiff(mk(OWNER_MATRIX[1][1], OWNER_MATRIX[1][2]));
       assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)), "owner matrix: disabled move reports the added side");
       // Audit r13-5: owner matching is iterative, so a hunk thousands of owners deep (optional end tags never close)

@@ -30,7 +30,7 @@ import {
 } from "./audit-craft-slop.mjs";
 import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, parseTargetTimeout, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl } from "./term-safe.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { colorKit, withColorKit } from "./lib/color-kit.mjs";
 import { LIBRARY_VAR_RE } from "./lib/css-core.mjs";
 import { loadEffectiveConfig } from "./config.mjs";
@@ -16057,7 +16057,7 @@ async function main() {
   const deterministic = args.noTimestamp || Boolean(process.env.SOURCE_DATE_EPOCH);
   const toPortablePath = (p, baseDir = process.cwd()) => {
     if (!p) return p;
-    const rel = relative(baseDir, resolve(p)).replace(/\\/g, "/");
+    const rel = slashPath(relative(baseDir, resolve(p)));
     return rel || ".";
   };
   const annBase = args.outFile ? dirname(resolve(args.outFile)) : process.cwd();

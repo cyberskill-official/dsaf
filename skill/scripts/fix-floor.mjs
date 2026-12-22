@@ -18,7 +18,7 @@ import { auditDesignMd, fixSectionOrderDetailed } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { canonPathSimple, decodeSourceBytes, isWithinDirCaseSafe } from "./lib/fs-safe.mjs";
+import { canonPathSimple, decodeSourceBytes, isWithinDirCaseSafe, slashPath } from "./lib/fs-safe.mjs";
 import {
   applyCentralWaivers,
   applyGateProfile,
@@ -218,9 +218,9 @@ function isProtectedPath(absFile, rulesCtx) {
     throw new Error(`Invalid .dsaf/rules.json in ${rulesCtx.rootDir}: protectedFiles must be an array of strings.`);
   }
   const candidates = [];
-  const rawRel = relative(rulesCtx.rootDir, absFile).replace(/\\/g, "/");
+  const rawRel = slashPath(relative(rulesCtx.rootDir, absFile));
   candidates.push(rawRel);
-  const realRel = relative(canonPathSimple(rulesCtx.rootDir), canonPathSimple(absFile)).replace(/\\/g, "/");
+  const realRel = slashPath(relative(canonPathSimple(rulesCtx.rootDir), canonPathSimple(absFile)));
   if (realRel !== rawRel) candidates.push(realRel);
   for (const pat of rulesCtx.rules.protectedFiles) {
     const cleanPat = pat.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -4268,7 +4268,7 @@ function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
   const absRoot = resolve(rootDir);
   const absCand = resolve(candidatePath);
   const relRaw = relative(ciFs ? absRoot.toLowerCase() : absRoot, ciFs ? absCand.toLowerCase() : absCand);
-  const relNorm = relRaw.replace(/\\/g, "/");
+  const relNorm = slashPath(relRaw);
   if (!relNorm || relNorm === ".." || relNorm.startsWith("../") || isAbsolute(relNorm)) return false;
   const relSegCount = relRaw.split(sep).filter(Boolean).length;
   if (relSegCount === 0) return false;
@@ -4347,11 +4347,11 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
     if (seenDmCanon.has(dmKey)) continue;
     seenDmCanon.add(dmKey);
     if (dmIgnorePred) {
-      const relCfg = relative(dmCfgDir, dmReal).replace(/\\/g, "/");
+      const relCfg = slashPath(relative(dmCfgDir, dmReal));
       if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && dmIgnorePred(relCfg)) continue;
     }
     const dmLst = lstatSync(dmAbs);
-    const dmRel = targetIsDir ? relative(absTarget, dmAbs).replace(/\\/g, "/") : basename(dmAbs);
+    const dmRel = targetIsDir ? slashPath(relative(absTarget, dmAbs)) : basename(dmAbs);
     const escapes = targetIsDir && !isWithinRootDir(rootCheckBase, dmReal);
     const sym = dmLst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, dmAbs));
     if (escapes || sym) {
@@ -4416,7 +4416,7 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
 }
 
 function isCentralWaiverRel(p) {
-  const n = String(p || "").replace(/\\/g, "/");
+  const n = slashPath(String(p || ""));
   return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
 }
 

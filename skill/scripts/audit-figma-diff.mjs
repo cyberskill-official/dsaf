@@ -18,7 +18,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, findBalancedCssParenEndSkippingComments, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, stripCssComments, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded, walkTokenNodes } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { defaultExclusions, inventoryExclusions } from "./lib/default-exclusions.mjs";
 
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -4757,7 +4757,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const safeParsed = cloneSafeDtcgValue(parsed);
-    const modeTarget = String(relForMode || "").replace(/\\/g, "/");
+    const modeTarget = slashPath(String(relForMode || ""));
     const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
     const hasDarkSeg = /(?:^|[/_.-])dark(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
     const hasLeadingRootMode = Object.keys(safeParsed).some((k) => /^(light|dark)$/i.test(k));
@@ -4827,7 +4827,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           }
         }
         if (isDir) {
-          const dirRel = relative(dir, full).replace(/\\/g, "/");
+          const dirRel = slashPath(relative(dir, full));
           let realEntryDir = resolvedEntry;
           if (!realEntryDir) {
             try {
@@ -4837,7 +4837,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
             }
           }
           if (!isWithinRoot(realEntryDir, rootReal)) continue;
-          const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+          const realDirRel = slashPath(relative(rootReal, realEntryDir));
           if (isExcludedDefinedRel(dirRel, true) || isExcludedDefinedRel(realDirRel, true)) continue;
           walk(full);
           continue;
@@ -4854,8 +4854,8 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           }
           if (!isWithinRoot(realFile, rootReal)) continue;
           if (canonExcludes.has(canonFsPath(full)) || canonExcludes.has(canonFsPath(realFile))) continue;
-          const rel = relative(dir, full).replace(/\\/g, "/");
-          const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+          const rel = slashPath(relative(dir, full));
+          const realRel = slashPath(relative(rootReal, realFile));
           if (isExcludedDefinedRel(rel, false) || isExcludedDefinedRel(realRel, false)) continue;
           const low = e.name.toLowerCase();
           const realLow = basename(realFile).toLowerCase();
@@ -5736,7 +5736,7 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
 
     const list = [...found].sort();
     for (const comp of list) mappedComponents.add(comp);
-    files.push({ file: relDisplay.replace(/\\/g, "/"), connections: list });
+    files.push({ file: slashPath(relDisplay), connections: list });
   };
 
   if (rootSt.isFile()) {
@@ -5783,7 +5783,7 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
           }
         }
         if (isDir) {
-          const dirRel = relative(abs, full).replace(/\\/g, "/");
+          const dirRel = slashPath(relative(abs, full));
           let realEntryDir = resolvedEntry;
           if (!realEntryDir) {
             try {
@@ -5793,7 +5793,7 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
             }
           }
           if (!isWithinRoot(realEntryDir, rootReal)) continue;
-          const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+          const realDirRel = slashPath(relative(rootReal, realEntryDir));
           if (isExcludedCcRel(dirRel, true) || isExcludedCcTarget(realDirRel, true)) continue;
           walk(full);
           continue;
@@ -5809,7 +5809,7 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
             }
           }
           if (!isWithinRoot(realFile, rootReal)) continue;
-          const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+          const realRel = slashPath(relative(rootReal, realFile));
           if (isExcludedCcTarget(realRel, false) || visitedFiles.has(realFile)) continue;
           visitedFiles.add(realFile);
           scanFile(full, relative(abs, full));

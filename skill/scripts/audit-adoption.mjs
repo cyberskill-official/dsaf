@@ -62,6 +62,7 @@ import { syncCustomRules } from "./custom-rules.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const ADOPTION_VERSION = DSAF_VERSION;
 
@@ -179,7 +180,7 @@ function relFromRootPreservingCase(rootPath, targetPath) {
 }
 
 function toPosix(p) {
-  return String(p || "").replace(/\\/g, "/");
+  return slashPath(String(p || ""));
 }
 
 function isPlainObject(v) {

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, assertFlagsRespectLocks, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, assertFlagsRespectLocks, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, programPath, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { blankCssCustomPropDeclsPreservingLines, blankStyledTemplateCustomPropsPreservingLines, canStartJsTemplateLiteral, classifyOpenMarkupEnd, cleanStyleBlockTextPreservingLines, computeJsOuterStringSpans, computeMarkupJsOuterStringSpans, endsWithGenericTaggedTemplate, extractDangerouslySetInnerHtmlExprSpans, extractImportantStyleSurfacePreservingLines, extractRealStyleBlocks, extractStyledAttrsStyleValueSpans, extractTwArbitraryBracket, findAstroFrontmatterEnd, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findHardcodedColorFunctions, findLineCommentStartOnLine, findScriptCloseRaw, findStyleCloseRaw, findStyleJsxSingleLineStringSpans, findSvelteStyleDirectives, findSvgBlockRanges, isCtrlParenAt, isNonCallHelperDecl, isTokenDefinitionHeader, isTokenizedColorFn, isTokenizedTwArbitraryColor, isValidJsObjKeyPos, isWsChar, maskCssQuotedStringsInTemplatePreservingLines, maskCssQuotedStringsPreservingLines, maskCssUrlsPreservingLines, maskedCharsStr, maskMarkupProsePreservingLines, maskProseAndDocStringsPreservingLines, maskRangePreservingLines, MAX_MARKUP_NEST_DEPTH, normalizeJsCssQuoteEscapesPreservingOffsets, normalizeJsCssQuoteEscapesWithMap, offsetToLineAndColumn, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, stripCommentsPreservingLines, stripCssCommentsInTemplatePreservingLines, stripRawCssCommentsPreservingLines, stripTokenBlocksPreservingLines, stripTrailingTsCastEnd, transformStyleJsxCssSpansPreservingJs, unwrapStaticJsPropKey } from "./lib/source-lexer.mjs";
@@ -128,6 +128,17 @@ export function runSelfTest({
 
     const outSarif = join(scratch, "out.sarif");
     writeFileSync(outSarif, JSON.stringify(sarif, null, 2), "utf8");
+  });
+
+  section("git-program", () => {
+    // R14-gate-29: Windows looks for `git` in the current directory (the audited repository) first; an absolute path does not.
+    const seen = [];
+    const exists = (p) => (seen.push(p), p === "C:\\Git\\cmd\\git.exe");
+    const env = { Path: '; .;tools;\\evil;C:evil;"C:\\Program Files\\x";C:\\Git\\cmd;D:\\later' };
+    assert.equal(programPath("git", { platform: "win32", env, exists }), "C:\\Git\\cmd\\git.exe", "R14-gate-29");
+    assert.deepEqual(seen, ["C:\\Program Files\\x\\git.exe", "C:\\Git\\cmd\\git.exe"], "R14-gate-29: empty and relative PATH entries are skipped");
+    assert.equal(programPath("git", { platform: "win32", env: { PATH: "." }, exists: () => true }), null, "R14-gate-29: no git, not the one in the current directory");
+    assert.equal(programPath("git", { platform: "linux" }), "git");
   });
 
   section("r1", () => {

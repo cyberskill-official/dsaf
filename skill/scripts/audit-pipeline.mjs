@@ -34,7 +34,7 @@ import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
-import { classifyFindingsByChangedLines, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
+import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, openBaseTree, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc } from "./audit-diff.mjs";
@@ -43,7 +43,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { deterministicNowIso, writeFileAtomicSafe, slashPath } from "./lib/fs-safe.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PIPELINE_VERSION = DSAF_VERSION;
@@ -94,10 +94,10 @@ export function resolveScopedDir(target, rawScope) {
   if (!relScope) {
     return { normScope: "", scopedDir: target };
   }
-  const canonicalRel = relative(realTarget, realScoped).replace(/\\/g, "/");
+  const canonicalRel = slashPath(relative(realTarget, realScoped));
   const safeRel =
     canonicalRel === ".." || canonicalRel.startsWith("../") || isAbsolute(canonicalRel)
-      ? relScope.replace(/\\/g, "/")
+      ? slashPath(relScope)
       : canonicalRel;
   if (!safeRel) {
     return { normScope: "", scopedDir: target };
@@ -1213,7 +1213,7 @@ export function runAuditPipeline(optsArg = {}) {
     const cfgDirEarly = opts.config?.path ? dirname(opts.config.path) : target;
     const isCfgIgnoredRelTarget = (fileOrRel) => {
       if (!opts.config?.ignores?.length || !fileOrRel) return false;
-      const relCfg = relative(cfgDirEarly, resolve(target, String(fileOrRel))).replace(/\\/g, "/");
+      const relCfg = slashPath(relative(cfgDirEarly, resolve(target, String(fileOrRel))));
       return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnoredEarly(relCfg));
     };
     const subScanFiles = workspaceFiles.filter((wf) => !isCfgIgnoredRelTarget(wf.abs || wf.full || wf.rel));
@@ -1240,6 +1240,7 @@ export function runAuditPipeline(optsArg = {}) {
       gateVendored,
       vendoredDetectOnly: true,
       ...(reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null ? { maxFileBytes: reqMaxBytesEarly } : {}),
+      ...(opts.onlyFiles ? { onlyFiles: opts.onlyFiles } : {}), // the scan of the merge base below
     };
     // C5: with --jobs > 1 the per-file hook phase starts now in worker threads and runs while this thread does the
     // whole-repo phases (tokens, adoption, parity, ...); it is collected where the sequential scan used to run.
@@ -1463,7 +1464,7 @@ export function runAuditPipeline(optsArg = {}) {
     finishHookWorkers = null;
     const defaultExclusionOf = defaultExclusions(target, { config: opts.config });
     for (const badDir of workspaceFiles.__failed || []) {
-      const relStr = String(badDir.path || ".").replace(/\\/g, "/");
+      const relStr = slashPath(String(badDir.path || "."));
       if (defaultExclusionOf(relStr, true) || isCfgIgnoredRelTarget(relStr) || isCfgIgnoredRelTarget(`${relStr}/`)) continue; // out of scope anyway
       if (!normScope || relStr === "." || relStr === normScope || relStr.startsWith(`${normScope}/`)) {
         hookRes.files.failed.push(badDir);
@@ -1502,7 +1503,7 @@ export function runAuditPipeline(optsArg = {}) {
       const s = String(f || "");
       if (!s) return "";
       const abs = isAbsolute(s) ? s : resolve(hookTarget, s);
-      return relative(target, abs).replace(/\\/g, "/");
+      return slashPath(relative(target, abs));
     };
     const tokenActive = (tokens.ciFindings?.active || [])
       .filter((f) => reportUnused || f.ruleId !== "dsaf/unused-ignore")
@@ -1621,7 +1622,7 @@ export function runAuditPipeline(optsArg = {}) {
       for (const rf of runtime.files || []) {
         let rtFile = rf.file || "runtime";
         if (rf.sourcePath) {
-          const relSrc = relative(target, rf.sourcePath).replace(/\\/g, "/");
+          const relSrc = slashPath(relative(target, rf.sourcePath));
           if (relSrc === "") rtFile = ".";
           else if (relSrc !== ".." && !relSrc.startsWith("../") && !isAbsolute(relSrc)) rtFile = relSrc;
         }
@@ -1677,7 +1678,7 @@ export function runAuditPipeline(optsArg = {}) {
         .find(Boolean);
       let regFile = "audit-diff.md";
       if (regressionDiff.reportFile) {
-        const relReg = relative(target, regressionDiff.reportFile).replace(/\\/g, "/");
+        const relReg = slashPath(relative(target, regressionDiff.reportFile));
         if (relReg && relReg !== ".." && !relReg.startsWith("../") && !isAbsolute(relReg)) {
           regFile = relReg;
         }
@@ -1692,7 +1693,7 @@ export function runAuditPipeline(optsArg = {}) {
       });
     }
     if (designMdReport) {
-      const dmRel = relative(target, resolvedDesignMdPath).replace(/\\/g, "/");
+      const dmRel = slashPath(relative(target, resolvedDesignMdPath));
       const dmFileDisplay = dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport.file;
       for (const df of designMdReport.findings || []) {
         rawFindings.push({
@@ -1742,7 +1743,7 @@ export function runAuditPipeline(optsArg = {}) {
       (f) => offKeys.add(dedupKey(f))
     ).filter((f) => {
       if (!f.file || !cfg?.ignores?.length) return true;
-      const relCfg = relative(cfgDir, resolve(target, String(f.file))).replace(/\\/g, "/");
+      const relCfg = slashPath(relative(cfgDir, resolve(target, String(f.file))));
       return !(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
     });
     // Vendored and generated files (found by the hook phase, keyed relative to the scanned directory): every scanner's
@@ -1794,6 +1795,33 @@ export function runAuditPipeline(optsArg = {}) {
       classifyFindingsByChangedLines(rawFindingsWithPersonas, changedLineMap, target, {
         isProjectFinding: (f) => rtKeys.has(rtKey(f)),
       });
+      const base = openBaseTree(changedLineMap, target, [rawFindingsWithPersonas]);
+      if (base) {
+        try {
+          const inScope = normScope && [...base.files].every((f) => isSameOrUnder(join(base.dir, normScope), f));
+          const was = runAuditPipeline({
+            target: base.dir,
+            config: base.config(cfg),
+            profile: opts.profile,
+            defaultProfile: opts.defaultProfile,
+            ruleSet: opts.ruleSet,
+            maxFileBytes: opts.maxFileBytes,
+            maxFileSize: opts.maxFileSize,
+            gateVendored: opts.gateVendored,
+            reportUnusedIgnores: reportUnused,
+            includeDemos: opts.includeDemos,
+            rtl: opts.rtl,
+            jobs: opts.jobs,
+            dsCss: base.dsCss(normalizedDsCss),
+            ...(opts.designMdPath ? { designMdPath: base.map(opts.designMdPath) } : {}),
+            ...(inScope ? { scope: normScope } : {}),
+            onlyFiles: base.files,
+          });
+          confirmPreExisting(rawFindingsWithPersonas, was.ciFindings, changedLineMap, target, base);
+        } finally {
+          base.close();
+        }
+      }
     }
     const isGating = (f) => f.scope !== "pre-existing";
 
@@ -1842,7 +1870,7 @@ export function runAuditPipeline(optsArg = {}) {
       // so a baseline can neither hide it nor match it; any gate it could fail is already failed by the findings it counts.
       const drift = bDiff.newFindings.filter((f) => (f.tier === "floor" || f.tier === "reflex") && isGating(f));
       if (drift.length > 0) {
-        const fbRel = relative(target, resolve(opts.findingBaselinePath)).replace(/\\/g, "/");
+        const fbRel = slashPath(relative(target, resolve(opts.findingBaselinePath)));
         const [driftSummary] = applyConfigRules(
           applyGateProfile(
             [
@@ -2053,7 +2081,7 @@ export function runAuditPipeline(optsArg = {}) {
       designMd: designMdReport
         ? {
             file: (() => {
-              const dmRel = relative(target, resolvedDesignMdPath).replace(/\\/g, "/");
+              const dmRel = slashPath(relative(target, resolvedDesignMdPath));
               return dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport.file;
             })(),
             format: designMdReport.designMdFormat,
@@ -2851,7 +2879,7 @@ function main() {
     const sarifDoc = formatSarif(summary.ciFindings || [], { toolVersion: CI_REPORT_VERSION, repoRoot: summary.target, maxResults: sarifMaxResults, notices: gateNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets }), exitCode: summary.ciVerdict?.exitCode });
     process.stdout.write(JSON.stringify(sarifDoc, null, 2) + "\n");
   } else if (format === "dense") {
-    process.stdout.write(formatDenseOutput(summary, { repoRoot: summary.target }));
+    process.stdout.write(formatDenseOutput(summary, { repoRoot: summary.target, notices: gateNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets }) }));
   } else if (format === "json") {
     // A6: no machine path in the JSON document — the target is given from the git root ("." outside a checkout).
     const portable = portableTargetPath(summary.target);

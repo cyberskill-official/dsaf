@@ -190,7 +190,7 @@ With the Warnings Next Generation plugin installed, add `recordIssues tool: sari
 
 ## Pull request gating on changed lines
 
-`--changed-lines <git-ref>` gates only findings whose element or declaration the pull request touches (added, modified or deleted lines); every other finding is still reported, marked `pre-existing` ([details](cli-reference.md#changed-lines-gating)). It needs the base branch and enough history to compute the merge base, so set `fetch-depth: 0` (a shallow clone fails with exit `2` instead of gating nothing).
+`--changed-lines <git-ref>` gates only findings whose element or declaration the pull request touches (added, modified or deleted lines); a finding elsewhere in a changed file gates too when the merge base did not have it, and every other finding is still reported, marked `pre-existing` ([details](cli-reference.md#changed-lines-gating)). It needs the base branch and enough history to compute the merge base, so set `fetch-depth: 0` (a shallow clone fails with exit `2` instead of gating nothing).
 
 ```yaml
 name: DSAF changed lines
@@ -228,7 +228,7 @@ The composite Action takes the same option as its `changed-lines` input. It pass
 
 Under `--changed-lines`, a changed file is treated as vendored only when it already carried its `DO NOT EDIT` or `@generated` marker comment at the merge base (a new file never is), so a pull request cannot exempt its own change by adding a marker ([details](configuration.md#vendored-and-generated-files)).
 
-For a pre-commit or agent hook, `dsaf hook check <dir> --changed <git-ref> --changed-lines <git-ref>` is the fast path: `--changed` scans only the changed files and `--changed-lines` gates only on the changed lines inside them.
+For a pre-commit or agent hook, `dsaf hook check <dir> --changed <git-ref> --changed-lines <git-ref>` is the fast path: `--changed` scans only the changed files (and what a changed link or a moved submodule now leads to), and `--changed-lines` gates in them what it gates in a full run.
 
 On GitLab CI, set `GIT_DEPTH: 0` and pass `--changed-lines "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"`. The flag combines with `--finding-baseline <file> --scope-new --fail-on-new`: a finding then gates only when it is on a changed line and not baselined.
 

@@ -13,7 +13,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { parseArgs } from "node:util";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { COLOR_PROPERTIES, findBalancedCssParenEnd, LIBRARY_VAR_RE, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { colorKit } from "./lib/color-kit.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
@@ -10132,11 +10132,11 @@ export function scanTarget(targetPath, options = {}) {
   const cfgBaseDirReal = canonClosestPath(cfgBaseDir);
   const isConfigIgnoredAbs = (absPath) => {
     if (!cfgIgnorePred || !absPath) return false;
-    const relCfg = relative(cfgBaseDir, absPath).replace(/\\/g, "/");
+    const relCfg = slashPath(relative(cfgBaseDir, absPath));
     if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg)) {
       return true;
     }
-    const relReal = relative(cfgBaseDirReal, canonParentPath(absPath)).replace(/\\/g, "/");
+    const relReal = slashPath(relative(cfgBaseDirReal, canonParentPath(absPath)));
     return Boolean(relReal && relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal) && cfgIgnorePred(relReal));
   };
   const normKey = (p) => (ciFsGlobal ? p.toLowerCase() : p);
@@ -10158,7 +10158,7 @@ export function scanTarget(targetPath, options = {}) {
       if (cls !== "demo") return cls !== "";
       // Demo directories are walked, and their files counted, so the report can name them.
       if (isDirEntry || options.includeDemos) return false;
-      if (countDemoSkip) foundDemoSkipped.push(String(relPath).replace(/\\/g, "/"));
+      if (countDemoSkip) foundDemoSkipped.push(slashPath(String(relPath)));
       return true;
     };
     const visitedNormalDirs = new Set();
@@ -10222,7 +10222,7 @@ export function scanTarget(targetPath, options = {}) {
           const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
           if (!rawPath) return false;
           const full = isAbsolute(rawPath) ? rawPath : resolve(scanBase, rawPath);
-          const relFromResolved = relative(resolved, full).replace(/\\/g, "/");
+          const relFromResolved = slashPath(relative(resolved, full));
           return relFromResolved === ".." || relFromResolved.startsWith("../") || isAbsolute(relFromResolved);
         }));
     if (canUsePrecollected) {
@@ -10237,7 +10237,7 @@ export function scanTarget(targetPath, options = {}) {
         const isCandJson = lowerName.endsWith(".json");
         const isCandCode = !jsonOnly && !isCandJson && (CODE_EXTS.has(extname(lowerName)) || SCRIPT_CONSUMER_EXT_RE.test(lowerName));
         if (!isCandJson && !isCandCode) continue;
-        const rel = relative(scanBase, full).replace(/\\/g, "/");
+        const rel = slashPath(relative(scanBase, full));
         if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
         let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
         if (isSym === null) {
@@ -10263,7 +10263,7 @@ export function scanTarget(targetPath, options = {}) {
         }
         if (!isInsideRoot(realFile)) continue;
         if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
-        const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+        const realRel = slashPath(relative(rootReal, realFile));
         if (isExcludedTokenRel(rel, false, true) || isExcludedTokenRel(realRel, false, false)) {
           continue;
         }
@@ -10319,11 +10319,11 @@ export function scanTarget(targetPath, options = {}) {
         }
         if (isDir) {
           if (entry.name.startsWith(".")) continue;
-          const dirRel = relative(scanBase, full).replace(/\\/g, "/");
+          const dirRel = slashPath(relative(scanBase, full));
           if (isExcludedTokenRel(dirRel, true, false)) continue;
           const realEntryDir = resolvedEntry || safeReal(full);
           if (!isInsideRoot(realEntryDir)) continue;
-          const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+          const realDirRel = slashPath(relative(rootReal, realEntryDir));
           if (isExcludedTokenRel(realDirRel, true, false)) continue;
           const dirIsDemo = !options.includeDemos && exclusionClass(dirRel, true) === "demo";
           const realDirIsDemo = !options.includeDemos && exclusionClass(realDirRel, true) === "demo";
@@ -10336,11 +10336,11 @@ export function scanTarget(targetPath, options = {}) {
           continue;
         }
         if (!isFile) continue;
-        const rel = relative(scanBase, full).replace(/\\/g, "/");
+        const rel = slashPath(relative(scanBase, full));
         const realFile = isSym ? resolvedEntry : join(realDir, entry.name);
         if (isSym && !isInsideRoot(realFile)) continue;
         if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
-        const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+        const realRel = slashPath(relative(rootReal, realFile));
         if (!options.includeDemos && inDemoCtx && isSym && exclusionClass(realRel) !== "demo") {
           continue;
         }
@@ -10388,7 +10388,7 @@ export function scanTarget(targetPath, options = {}) {
       const fbRootAbs = resolve(fbRootRaw);
       if (fbRootAbs !== resolved && existsSync(fbRootAbs) && statSync(fbRootAbs).isDirectory()) {
         const isSharedFallbackRel = (relPath) => {
-          const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+          const norm = slashPath(String(relPath || "")).replace(/^\.\//, "");
           if (!norm || !norm.includes("/")) return true;
           return /^(?:tokens|design-tokens|src\/(?:tokens|design-tokens)|styles\/tokens|(?:packages|libs)\/[^/]*(?:token|design[-_]?system|theme|foundation)[^/]*)\//i.test(
             norm
@@ -10436,7 +10436,7 @@ export function scanTarget(targetPath, options = {}) {
   };
   for (const tfEntry of tokenJsonEntries.sort((a, b) => a.path.localeCompare(b.path, "en"))) {
     const tf = tfEntry.path;
-    const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
+    const relTf = slashPath((st.isDirectory() ? relative(resolved, tf) : basename(tf)));
     try {
       const rawTokText = readText(tf, 5_000_000);
       if (typeof rawTokText !== "string") {
@@ -10456,7 +10456,7 @@ export function scanTarget(targetPath, options = {}) {
         }
         continue;
       }
-      const modeTarget = (tfEntry.relForMode || relTf).replace(/\\/g, "/");
+      const modeTarget = slashPath((tfEntry.relForMode || relTf));
       const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
       const hasDarkSeg = /(?:^|[/_.-])dark(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
       const hasLeadingRootMode = Object.keys(json).some((k) => /^(light|dark)$/i.test(k));
@@ -11207,7 +11207,7 @@ export function scanTarget(targetPath, options = {}) {
     if (/\.less$/i.test(cf)) raw = projectLessAsScss(raw).text;
     else if (isMdx) raw = projectMdxAsAstro(raw);
     else raw = projectSourceForms(raw, cf)?.text ?? raw;
-    const rel = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
+    const rel = st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
     // Skip server-side raster OG/icon generators (e.g. next/og ImageResponse) that cannot read CSS var()
@@ -13096,7 +13096,7 @@ export function scanTarget(targetPath, options = {}) {
   }
 
   if (themeVars.size > 0) {
-    const relOf = (cf) => (st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf));
+    const relOf = (cf) => (st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf));
     for (const g of findTailwindThemeContractGaps({
       themeVars,
       themeFacts,
@@ -13158,7 +13158,7 @@ export function scanTarget(targetPath, options = {}) {
     scriptVarDefs,
     absOfRel: (() => {
       const m = new Map();
-      for (const cf of c5Files) m.set(st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf), cf);
+      for (const cf of c5Files) m.set(st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf), cf);
       return (rel) => m.get(rel) || null;
     })(),
     readCodeText,
@@ -13219,11 +13219,11 @@ export function scanTarget(targetPath, options = {}) {
       const analyzedRelSet = new Set(fileRecords.map((r) => r.rel));
       const vendoredCandidates = [];
       for (const cf of c5Files) {
-        const r = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
+        const r = st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf);
         if (analyzedRelSet.has(r)) vendoredCandidates.push({ rel: r, full: canonParentPath(cf) });
       }
       for (const te of tokenJsonEntries) {
-        const r = st.isDirectory() ? relative(resolved, te.path).replace(/\\/g, "/") : basename(te.path);
+        const r = st.isDirectory() ? slashPath(relative(resolved, te.path)) : basename(te.path);
         vendoredCandidates.push({ rel: r, full: canonParentPath(te.path) });
       }
       const vendoredConfig = options.config?.path
@@ -13633,21 +13633,21 @@ function collectDtcgEntriesForExport(absRoot, opts = {}) {
       }
       if (isDir) {
         if (entry.name.startsWith(".")) continue;
-        const dirRel = relative(absRoot, full).replace(/\\/g, "/");
+        const dirRel = slashPath(relative(absRoot, full));
         if (isExcluded(dirRel, true)) continue;
         const realEntryDir = resolvedEntry || safeReal(full);
         if (!isInsideRoot(realEntryDir)) continue;
-        const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+        const realDirRel = slashPath(relative(rootReal, realEntryDir));
         if (isExcluded(realDirRel, true)) continue;
         if (isSym) symQueue.push(full);
         else queue.push(full);
         continue;
       }
       if (!isFile) continue;
-      const rel = relative(absRoot, full).replace(/\\/g, "/");
+      const rel = slashPath(relative(absRoot, full));
       const realFile = resolvedEntry || safeReal(full);
       if (!isInsideRoot(realFile)) continue;
-      const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+      const realRel = slashPath(relative(rootReal, realFile));
       if (isExcluded(rel, false) || isExcluded(realRel, false)) continue;
       const fileKey = normKey(realFile);
       if (isSym) symFiles.push({ full, entryName: entry.name, rel, fileKey });
@@ -13687,7 +13687,7 @@ function buildMergedTokensForExport(rawObjOrEntries, isSingleSource) {
   for (const tfEntry of [...rawObjOrEntries].sort((a, b) => a.path.localeCompare(b.path, "en"))) {
     const json = tfEntry.json;
     const flat = flattenTokensFromExpanded(json, []);
-    const modeTarget = (tfEntry.relForMode || tfEntry.path).replace(/\\/g, "/");
+    const modeTarget = slashPath((tfEntry.relForMode || tfEntry.path));
     const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
     const hasDarkSeg = /(?:^|[/_.-])dark(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
     const hasLeadingRootMode = Object.keys(json).some((k) => /^(light|dark)$/i.test(k));
@@ -14951,7 +14951,7 @@ function main() {
     const repoRoot = statSync(resolve(target)).isDirectory() ? resolve(target) : dirname(resolve(target));
     const baseTarget = cleanCliScope ? resolve(repoRoot, cleanCliScope) : repoRoot;
     const isCentralWaiverPath = (p) => {
-      const n = String(p || "").replace(/\\/g, "/");
+      const n = slashPath(String(p || ""));
       return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
     };
     const sarifFindings = (result.ciFindings.active || []).map((f) => ({
@@ -14976,7 +14976,7 @@ function main() {
     if (cleanFmt === "sarif") {
       process.stdout.write(JSON.stringify(sarifObj, null, 2) + "\n");
     } else if (cleanFmt === "dense") {
-      process.stdout.write(formatDenseOutput(result, { repoRoot: baseTarget }));
+      process.stdout.write(formatDenseOutput(result, { repoRoot: baseTarget, notices }));
     } else if (values.github) {
       const lines = [formatGithubNotices(verdict, { files }), formatGithubAnnotations(sarifFindings, { repoRoot })].filter(Boolean);
       if (lines.length > 0) process.stdout.write(lines.join("\n") + "\n");

@@ -21,9 +21,9 @@ import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
-import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
 import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
@@ -32,7 +32,7 @@ import { DSAF_VERSION } from "./version.mjs";
 export const UPDATE_VERSION = DSAF_VERSION;
 
 function relPath(base, target) {
-  return relative(base, target).replace(/\\/g, "/") || ".";
+  return slashPath(relative(base, target)) || ".";
 }
 
 function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { stripBom = true } = {}) {
@@ -748,7 +748,7 @@ function readUserGitHttpConfig() {
   return new Promise((resolvePromise) => {
     try {
       execFile(
-        "git",
+        programPath("git"), // null (no git on a Windows PATH) throws: caught below
         ["config", "--null", "--get-regexp", "^http\\."],
         { timeout: 5_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: { ...env, GIT_TERMINAL_PROMPT: "0" } },
         (err, stdout) => resolvePromise(err ? "" : String(stdout || ""))
@@ -768,7 +768,7 @@ async function defaultAnnualTagExists(tag) {
   const { args, options } = annualTagCheckCommand(tag, await readUserGitHttpConfig());
   return new Promise((resolvePromise) => {
     try {
-      execFile("git", args, options, (err, stdout) => {
+      execFile(programPath("git"), args, options, (err, stdout) => {
         if (err) return resolvePromise(null);
         resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
       });

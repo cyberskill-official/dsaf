@@ -18,6 +18,7 @@ import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInli
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const DESIGN_MD_VERSION = DSAF_VERSION;
 
@@ -2523,7 +2524,7 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
   while (queue.length > 0 && inspectedCount < MAX_EXTERNAL_FILES) {
     const cur = queue.shift();
     inspectedCount++;
-    const curRel = relative(rootReal, cur.abs).replace(/\\/g, "/") || basename(cur.abs);
+    const curRel = slashPath(relative(rootReal, cur.abs)) || basename(cur.abs);
     for (const lnk of extractLinksOutsideFences(cur.text)) {
       const href = lnk.href;
       if (!href || /^(?:https?:|mailto:|tel:|data:|javascript:|\/\/)/i.test(href)) continue;
@@ -2923,7 +2924,7 @@ export function auditDesignMd(targetPath, opts = {}) {
     }
   };
   const displayFile = opts.rootDir
-    ? relative(canonForDisplay(opts.rootDir), canonForDisplay(fileAbs)).replace(/\\/g, "/") || basename(fileAbs)
+    ? slashPath(relative(canonForDisplay(opts.rootDir), canonForDisplay(fileAbs))) || basename(fileAbs)
     : fileAbs;
 
   const findings = [];

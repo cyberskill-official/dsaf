@@ -8,6 +8,7 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runSafeGit } from "../ci-report.mjs";
+import { slashPath } from "./fs-safe.mjs";
 
 const ALWAYS_SKIPPED = new Set(["node_modules"]); // and every directory whose name starts with "."
 /** Directory names that only tools write or that only hold tests: excluded wherever they are. */
@@ -87,7 +88,7 @@ export function defaultExclusions(root, { config = null, keepDirs = [] } = {}) {
     return out;
   };
   return (relPath, isDir = false) => {
-    const rel = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const rel = slashPath(String(relPath || "")).replace(/\/+$/, "");
     if (!rel || rel === ".") return "";
     if (isDir) return classifyDir(rel).cls;
     const slash = rel.lastIndexOf("/");

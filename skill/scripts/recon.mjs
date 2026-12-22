@@ -14,7 +14,7 @@ import { scanStaticImportsLinear, stripCommentsPreservingLines } from "./lib/sou
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
-import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { inventoryExclusions } from "./lib/default-exclusions.mjs";
 
 
@@ -148,11 +148,11 @@ export function hasDesignTokenEvidence(raw) {
 }
 
 function relPreservingRealCase(rootReal, rootRealPref, real, ciFs, normCmp) {
-  let out = relative(rootReal, real).replace(/\\/g, "/");
+  let out = slashPath(relative(rootReal, real));
   if (ciFs && (out === ".." || out.startsWith("../") || isAbsolute(out))) {
     if (normCmp(real) === normCmp(rootReal)) return "";
     if (normCmp(real).startsWith(normCmp(rootRealPref))) {
-      out = real.slice(rootRealPref.length).replace(/\\/g, "/");
+      out = slashPath(real.slice(rootRealPref.length));
     }
   }
   return out;
@@ -223,7 +223,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, isExcludedRelPath, 
     const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
     if (!rawPath) continue;
     let full = isAbsolute(rawPath) ? resolve(rawPath) : resolve(rootDir, rawPath);
-    let rel = relative(rootDir, full).replace(/\\/g, "/");
+    let rel = slashPath(relative(rootDir, full));
     let real = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : null;
     const ensureReal = () => {
       if (real) return real;
@@ -238,9 +238,9 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, isExcludedRelPath, 
       if (!ensureReal() || !isWithinRoot(real)) continue;
       let fbRel = null;
       if (ciFs && normCmp(full).startsWith(normCmp(rootDirPref))) {
-        fbRel = full.slice(rootDirPref.length).replace(/\\/g, "/");
+        fbRel = slashPath(full.slice(rootDirPref.length));
       } else if (normCmp(full).startsWith(normCmp(rootRealPref))) {
-        fbRel = full.slice(rootRealPref.length).replace(/\\/g, "/");
+        fbRel = slashPath(full.slice(rootRealPref.length));
       } else {
         const parsedFull = parse(full);
         const segs = full.slice(parsedFull.root.length).split(sep).filter(Boolean);
@@ -371,7 +371,7 @@ function collectFiles(rootDir, isExcludedRelPath, maxFiles = 3500) {
           continue;
         }
       }
-      const rel = relative(rootDir, full).replace(/\\/g, "/");
+      const rel = slashPath(relative(rootDir, full));
       if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
         if (isDsafGeneratedFile(full) || (symReal && symReal !== full && isDsafGeneratedFile(symReal))) continue; // DSAF's own report or artifact is not project content
@@ -884,7 +884,7 @@ export function analyzeDirectory(inputDir, options = {}) {
   const allFiles = Array.isArray(options.precollectedFiles)
     ? filterPrecollectedFiles(root, options.precollectedFiles, isExcludedRelPath)
     : collectFiles(root, isExcludedRelPath);
-  const relFiles = allFiles.map((f) => relative(root, f).replace(/\\/g, "/"));
+  const relFiles = allFiles.map((f) => slashPath(relative(root, f)));
 
   const rootPkg = relFiles.includes("package.json") ? readJson(join(root, "package.json")) : null;
   const { globs: wsGlobs, ordered: wsOrdered } = extractWorkspaceGlobsFromRoot((rf) =>

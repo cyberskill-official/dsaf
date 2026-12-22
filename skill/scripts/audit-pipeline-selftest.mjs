@@ -22,6 +22,7 @@ import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
 import { buildFindingKey, writeFindingBaseline } from "./audit-diff.mjs";
+import { gitChangedLines, openBaseTree, policyChangeFindings } from "./changed-lines.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -2688,6 +2689,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     selfTestDefaultExclusions(join(scratch, "r14-exclusions"), runAuditPipeline);
     selfTestRuntimeChild(join(scratch, "r14-runtime"), { buildRuntimeArgs });
     selfTestGateNotices(join(scratch, "r14-notices"));
+    selfTestMergeBase(join(scratch, "r14-base"));
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5 + changed-lines)");
@@ -3174,4 +3176,218 @@ module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch }
     };
     tick();`;
   assert.equal(spawnSync(process.execPath, ["-e", orphanTest], { encoding: "utf8", env }).stdout.trim(), "ended", "R14-gate-10: no orphaned browser audit");
+}
+
+/**
+ * R14-gate-18..27: "pre-existing" is never said of a finding the merge base did not have. One repository, one commit on
+ * main and one on the branch; `check`, `hook check` and `hook check --changed` have to agree on every file.
+ */
+function selfTestMergeBase(root) {
+  const scripts = dirname(fileURLToPath(import.meta.url));
+  const repo = join(root, "repo");
+  const at = (rel) => join(repo, rel);
+  const put = (rel, text) => (mkdirSync(dirname(at(rel)), { recursive: true }), writeFileSync(at(rel), text));
+  const link = (rel, to, type) => (rmSync(at(rel), { force: true, recursive: true }), mkdirSync(dirname(at(rel)), { recursive: true }), trySymlink(to, at(rel), type));
+  const git = (...args) => {
+    const res = spawnSync("git", ["-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", ...args], { encoding: "utf8" });
+    assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  const env = { ...process.env, TMPDIR: join(root, "tmp"), GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
+  mkdirSync(env.TMPDIR, { recursive: true });
+  const run = (script, ...args) => spawnSync(process.execPath, [join(scripts, script), ...args], { cwd: repo, encoding: "utf8", env });
+  const page = (...body) => `<!doctype html><html lang="en"><head><title>t</title></head><body><main>\n${body.join("\n")}\n</main></body></html>\n`;
+  const BAD = '<img src="a.png">';
+  const ring = (...body) => `.b:focus-visible {\n${body.join("\n")}\n}\n`;
+
+  // main
+  put("dsaf.config.json", JSON.stringify({ ignores: ["legacy/**"] }));
+  put("untouched.html", page("<p>x</p>", BAD));
+  put("shifted.html", page(BAD));
+  put("renamed-from.html", page(...Array.from({ length: 12 }, (_, i) => `<p>${i}</p>`), BAD));
+  put("same-block.css", ring("  outline: none;", "  color: red;"));
+  put("ring.css", ring("  outline: none;", "  box-shadow: 0 0 0 3px blue;"));
+  put("button.html", page('<button type="button">', "  <span>Close</span>", "</button>"));
+  put("swapped.html", page("<p>x</p>", BAD, "<p>y</p>", '<img src="a.png" alt="">'));
+  put("src/__fixtures__/moved-in.html", page(BAD));
+  put("legacy/moved-in.html", page(BAD));
+  put("typed.html", page("<p>x</p>"));
+  put("one.tmpl", page("<p>x</p>"));
+  put("two.tmpl", page("<p>y</p>", BAD));
+  put("dir-ok/page.tmpl", page("<p>x</p>"));
+  const links = link("target-changed.html", "one.tmpl", "file") && link("repointed.html", "one.tmpl", "file") && link("chain.html", "chain.tmpl", "file") && link("chain.tmpl", "one.tmpl", "file") && link("same-link.html", "old.tmpl", "file");
+  put("old.tmpl", page(BAD, "<p>z</p>"));
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-qm", "init");
+  const sub = join(root, "sub");
+  mkdirSync(sub);
+  const gitSub = (...args) => spawnSync("git", ["-C", sub, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+  gitSub("init", "-q", "-b", "main");
+  writeFileSync(join(sub, "page.html"), page("<p>x</p>"));
+  gitSub("add", "."), gitSub("commit", "-qm", "one");
+  git("submodule", "--quiet", "add", sub, "sub");
+  git("commit", "-qam", "sub");
+
+  // the branch
+  git("checkout", "-q", "-b", "pr");
+  put("shifted.html", page("<p>new</p>", "<p>new</p>", BAD));
+  git("mv", "renamed-from.html", "renamed.html");
+  put("renamed.html", page("<p>new</p>", ...Array.from({ length: 12 }, (_, i) => `<p>${i}</p>`), BAD));
+  put("same-block.css", ring("  outline: none;", "  color: blue;"));
+  put("ring.css", ring("  outline: none;"));
+  put("button.html", page('<button type="button">', "</button>"));
+  put("swapped.html", page("<p>x</p>", "<p>y</p>", BAD));
+  git("mv", "src/__fixtures__/moved-in.html", "src/moved-in.html");
+  git("mv", "legacy/moved-in.html", "from-legacy.html");
+  put("one.tmpl", page("<p>x</p>", BAD));
+  if (links) {
+    link("typed.html", "one.tmpl", "file");
+    link("repointed.html", "two.tmpl", "file");
+    put("old.tmpl", page("<p>new</p>", BAD, "<p>z</p>"));
+    put(".hidden/page.html", page(BAD));
+    put(".hidden/dir/page.html", page(BAD));
+    link("to-hidden.html", ".hidden/page.html", "file");
+    link("to-hidden-dir", ".hidden/dir", "dir");
+    put("legacy/page.html", page(BAD));
+    link("to-ignored.html", "legacy/page.html", "file");
+  }
+  writeFileSync(join(sub, "page.html"), page("<p>x</p>", BAD));
+  gitSub("commit", "-qam", "two");
+  git("-C", "sub", "pull", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "pr");
+
+  const want = {
+    "shifted.html": "pre-existing",
+    "renamed.html": "pre-existing",
+    "same-block.css": "pre-existing",
+    "ring.css": "changed",
+    "button.html": "changed",
+    "swapped.html": "changed",
+    "src/moved-in.html": "changed",
+    "from-legacy.html": "changed",
+    "sub/page.html": "changed",
+    ...(links ? { "same-link.html": "pre-existing", "chain.html": "changed" } : {}),
+  };
+  const RULES = ["dsaf/a11y-image-alt", "dsaf/no-outline-none-naked", "dsaf/a11y-button-name"];
+  const scopes = (res) => {
+    const doc = JSON.parse(res.stdout);
+    return { doc, map: Object.fromEntries((doc.ciFindings || doc.active).filter((f) => RULES.includes(f.ruleId)).map((f) => [f.file, f.scope])) };
+  };
+  // one.tmpl and two.tmpl are read once, under the first name in order; every other link to them is the same content.
+  const oneOf = (map, names, id) => assert.deepEqual(names.filter((n) => map[n]).map((n) => map[n]), links ? ["changed"] : [], id);
+  const runs = [
+    ["check", run("audit-pipeline.mjs", repo, "--json", "--changed-lines", "main")],
+    ["hook check", run("dsaf-hook.mjs", "check", repo, "--json", "--changed-lines", "main")],
+    ["hook check --changed", run("dsaf-hook.mjs", "check", repo, "--json", "--changed", "main", "--changed-lines", "main")],
+  ];
+  for (const [name, res] of runs) {
+    assert.equal(res.status, 1, `${name}: ${res.stderr}`);
+    const { doc, map } = scopes(res);
+    for (const [file, scope] of Object.entries(want)) if (file !== "chain.html") assert.equal(map[file], scope, `R14-gate-19, 20, 21 and 24 ${name}: ${file}`);
+    assert.equal(map["untouched.html"], name.endsWith("--changed") ? undefined : "pre-existing", "a file the change leaves alone stays pre-existing");
+    oneOf(map, ["chain.html", "target-changed.html", "typed.html"], `R14-gate-18 ${name}: a link whose target changed, a chain of links, a page that becomes a link`);
+    oneOf(map, ["repointed.html"], `R14-gate-18 ${name}: a repointed link`);
+    // R14-gate-22: a link in scope to what the scan leaves out is listed. It is not a failure without --fail-on-unanalysed.
+    if (links) assert.deepEqual(doc.files.skipped.filter((x) => x.path.startsWith("to-")), ["to-hidden-dir", "to-hidden.html", "to-ignored.html"].map((path) => ({ path, reason: "symlink-to-excluded" })), `R14-gate-22 ${name}`);
+  }
+  assert.deepEqual(readdirSync(env.TMPDIR).filter((n) => n.startsWith("dsaf-base-")), [], "the copy of the merge base is removed");
+
+  // The merge base is scanned under the same narrowing: a --scope, a single file, --jobs.
+  const scoped = scopes(run("audit-pipeline.mjs", repo, "--json", "--changed-lines", "main", "--scope", "src"));
+  assert.deepEqual(scoped.map, { "src/moved-in.html": "changed" }, "--scope");
+  for (const [file, scope] of [["shifted.html", "pre-existing"], ["button.html", "changed"], ["renamed.html", "pre-existing"]]) {
+    assert.equal(scopes(run("dsaf-hook.mjs", "check", at(file), "--json", "--changed-lines", "main")).map[file], scope, `hook check ${file}`);
+  }
+  assert.deepEqual(scopes(run("audit-pipeline.mjs", repo, "--json", "--changed-lines", "main", "--jobs", "2")).map, scopes(runs[0][1]).map, "--jobs 2");
+
+  // A tree made by hand can hold names no checkout would write: ".." , ".git", and files below a link that leaves the repository.
+  const crafted = join(root, "crafted/repo");
+  mkdirSync(join(root, "crafted/outside"), { recursive: true });
+  mkdirSync(crafted);
+  const plumb = (input, ...args) => {
+    const res = spawnSync("git", ["-C", crafted, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { input, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  plumb("", "init", "-q", "-b", "main");
+  const blob = (text) => plumb(text, "hash-object", "-w", "--stdin");
+  const tree = (...rows) => plumb(rows.map(([mode, id, name]) => `${mode} ${mode === "40000" ? "tree" : "blob"} ${id}\t${name}\n`).join(""), "mktree");
+  const below = tree(["100644", blob("x"), "evil.html"]);
+  const top = tree(["40000", below, ".."], ["40000", below, ".git"], ["100644", blob("<p>x</p>\n" + BAD), "a.html"], ["120000", blob("../outside"), "l"], ["40000", below, "l"]);
+  plumb("", "update-ref", "HEAD", plumb("", "commit-tree", "-m", "x", top));
+  writeFileSync(join(crafted, "a.html"), "<p>y</p>\n" + BAD);
+  const craftedDiff = gitChangedLines(crafted, "HEAD");
+  const baseTree = openBaseTree(craftedDiff, crafted, [[{ file: "a.html", line: 2, scope: "pre-existing" }]]);
+  try {
+    assert.deepEqual([existsSync(join(baseTree.dir, "a.html")), existsSync(join(baseTree.dir, "../evil.html")), readdirSync(join(baseTree.dir, ".git")), readdirSync(join(root, "crafted/outside"))], [true, false, [], []], "R14-gate-20: nothing is written outside the copy");
+  } finally {
+    baseTree.close();
+  }
+  assert.equal(existsSync(baseTree.dir), false);
+
+  // R14-gate-26: dense output says why a run fails, and names the files it did not judge.
+  put("big/huge.html", page("<p>x</p>", "x".repeat(3000)));
+  for (const res of [run("audit-pipeline.mjs", at("big"), "--format", "dense", "--max-file-size", "2000"), run("dsaf-hook.mjs", "check", at("big"), "--format", "dense", "--max-file-size", "2000")]) {
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stdout, /^GATE\|unanalysed-files\|1 file\(s\) in scope were not analysed: huge\.html/m, "R14-gate-26");
+    assert.match(res.stdout, /^NOT_ANALYSED\|huge\.html\|/m, "R14-gate-26");
+  }
+  rmSync(at("big"), { recursive: true });
+
+  // R14-gate-31: only a policy file is a policy change, however the target is spelled (Windows CI: a short 8.3 name).
+  const policyOf = (res) => (JSON.parse(res.stdout).active || []).filter((f) => f.ruleId === "dsaf/policy-changed").map((f) => f.file);
+  assert.deepEqual(policyChangeFindings(gitChangedLines(repo, "main"), sub), [], "R14-gate-31: a directory outside the repository has no policy file in its diff");
+  put("src/dsaf.config.json/page.html", page("<p>x</p>"));
+  const spellings = [repo, ...(existsSync(join(root, "REPO")) ? [join(root, "REPO")] : []), ...(trySymlink(repo, join(root, "repo-link"), "dir") ? [join(root, "repo-link")] : [])];
+  for (const dir of spellings) assert.deepEqual(policyOf(run("dsaf-hook.mjs", "check", join(dir, "src"), "--json", "--changed-lines", "main")), [], `R14-gate-31: ${relative(root, dir)}`);
+  rmSync(at("src/dsaf.config.json"), { recursive: true });
+  put("src/dsaf.config.json", "{}");
+  for (const dir of spellings) assert.deepEqual(policyOf(run("dsaf-hook.mjs", "check", join(dir, "src"), "--json", "--changed-lines", "main")), ["dsaf.config.json"], `R14-gate-31: ${relative(root, dir)}`);
+  rmSync(at("src/dsaf.config.json"));
+
+  // R14-gate-27: settings of the repository and the user do not change the verdict.
+  const plain = scopes(runs[1][1]).map;
+  const attrs = at(".git/info/attributes");
+  mkdirSync(dirname(attrs), { recursive: true });
+  writeFileSync(join(root, "order"), "*.css\n");
+  for (const [k, v] of Object.entries({
+    "diff.interHunkContext": "99", "diff.context": "0", "diff.algorithm": "patience", "diff.renames": "false", "diff.renameLimit": "1", "diff.noprefix": "true", "diff.mnemonicPrefix": "true", "diff.srcPrefix": "x/", "diff.dstPrefix": "y/",
+    "diff.relative": "true", "diff.orderFile": join(root, "order"), "diff.external": "false", "diff.wsErrorHighlight": "all", "diff.colorMoved": "zebra", "diff.suppressBlankEmpty": "true", "diff.ignoreSubmodules": "all", "diff.submodule": "log", "color.ui": "always", "color.diff": "always",
+    "core.quotePath": "false", "core.attributesFile": join(root, "order"), "core.fsmonitor": "false", "core.untrackedCache": "true", "core.checkStat": "minimal", "status.showUntrackedFiles": "no", "submodule.sub.ignore": "all",
+  })) git("config", k, v);
+  assert.deepEqual(scopes(run("dsaf-hook.mjs", "check", repo, "--json", "--changed-lines", "main")).map, plain, "R14-gate-27");
+
+  // R14-gate-23: a ref that names two commits is an error, and so is one that is an option; a commit id is not looked up as a name.
+  const base = git("rev-parse", "main");
+  git("tag", "main", "pr");
+  for (const args of [["--changed-lines", "main"], ["--changed", "main"], ["--changed", "main", "--changed-lines", base]]) {
+    const res = run("dsaf-hook.mjs", "check", repo, ...args);
+    assert.deepEqual([res.status, /ambiguous.*refs\/tags\/main.*refs\/heads\/main/s.test(res.stderr)], [2, true], `R14-gate-23 hook check ${args.join(" ")}: ${res.stderr}`);
+  }
+  for (const args of [["--changed-lines", "main"], ["--changed", "main"]]) {
+    const res = run("audit-pipeline.mjs", repo, ...args);
+    assert.deepEqual([res.status, /ambiguous/.test(res.stderr)], [2, true], `R14-gate-23 check ${args.join(" ")}: ${res.stderr}`);
+  }
+  for (const [script, ...args] of [["classify-visual-diff.mjs", "--base", "main"], ["ds-manifest.mjs", "--mode", "rules", "--diff", "main", "--target", repo]]) {
+    assert.match(run(script, ...args).stderr, /ambiguous/, `R14-gate-23 ${script}`);
+  }
+  assert.equal(run("dsaf-hook.mjs", "check", repo, "--changed-lines=--output=x").status, 2, "R14-gate-23: an option is not a ref");
+  assert.deepEqual(scopes(run("dsaf-hook.mjs", "check", repo, "--json", "--changed-lines", "refs/heads/main")).map, plain, "R14-gate-23: the full name is not ambiguous");
+  git("tag", "-f", "main", base);
+  assert.deepEqual(scopes(run("dsaf-hook.mjs", "check", repo, "--json", "--changed-lines", "main")).map, plain, "R14-gate-23: two names of one commit");
+  git("branch", "-q", base.slice(0, 8), "pr");
+  assert.equal(run("dsaf-hook.mjs", "check", repo, "--changed-lines", base.slice(0, 8)).status, 2, "R14-gate-23: a branch named like a short commit id");
+  assert.deepEqual(scopes(run("dsaf-hook.mjs", "check", repo, "--json", "--changed-lines", base)).map, plain, "R14-gate-23: a full commit id");
+
+  // R14-gate-25: "\\" is a character of the name where it is no separator.
+  if (process.platform !== "win32") {
+    const names = join(root, "names");
+    mkdirSync(join(names, "src"), { recursive: true });
+    for (const n of ["dist\\page.html", "src\\page.html", "src/page.html"]) writeFileSync(join(names, n), page(n === "src/page.html" ? "<p>x</p>" : BAD));
+    for (const res of [run("audit-pipeline.mjs", names, "--json"), run("dsaf-hook.mjs", "check", names, "--json")]) {
+      assert.deepEqual(Object.keys(scopes(res).map).sort(), ["dist\\page.html", "src\\page.html"], "R14-gate-25");
+    }
+  }
 }

@@ -27,7 +27,7 @@ import { compileCustomRule, validateCustomRules } from "./custom-rules.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { inventoryExclusions } from "./lib/default-exclusions.mjs";
 import { stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 
@@ -37,6 +37,8 @@ const {
   assertWritableOutputFile,
   errorExitCode,
   isDirectCliEntry,
+  assertSafeGitRef,
+  resolveGitRef,
   runSafeGit,
   writeValidatedOutputFile,
 } = ciReport;
@@ -208,8 +210,8 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
       } else {
         realEntry = safeReal(full);
       }
-      const rel = relative(absRoot, full).replace(/\\/g, "/");
-      if (isExcluded(rel, isDir) || (isSym && isExcluded(relative(rootReal, realEntry).replace(/\\/g, "/"), isDir))) continue;
+      const rel = slashPath(relative(absRoot, full));
+      if (isExcluded(rel, isDir) || (isSym && isExcluded(slashPath(relative(rootReal, realEntry)), isDir))) continue;
       if (isDir) {
         const key = normCmp(realEntry);
         if (!visitedDirs.has(key)) {
@@ -442,7 +444,7 @@ function inspectComponents(relFiles, recon, hookCtx) {
     if (!isExplicitCompZone && !matchesSourcePrefix) continue;
 
     compFiles.push(r);
-    const parent = dirname(r).replace(/\\/g, "/");
+    const parent = slashPath(dirname(r));
     if (parent && parent !== ".") zonesSet.add(parent);
     const base = basename(r, extname(r));
     if (base && !/^index$/i.test(base)) {
@@ -600,7 +602,7 @@ function gatherRepoSnapshot(targetPath) {
  * `css`, `jsx`, `tokens`, `design-md`, `html`, `config`.
  */
 export function classifyFilePath(relPath) {
-  const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  const norm = slashPath(String(relPath || "")).replace(/^\.\//, "");
   const base = basename(norm);
   const lowerBase = base.toLowerCase();
   const lowerNorm = norm.toLowerCase();
@@ -765,14 +767,11 @@ export function buildDsManifest(targetPath = ".", opts = {}) {
 }
 
 function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
-  const ref = String(diffBase ?? "").trim();
-  if (!ref || ref.startsWith("-") || ref.includes("\0") || /\s/.test(ref)) {
-    throw new Error(`Invalid git base ref: ${JSON.stringify(diffBase)}`);
-  }
+  const ref = assertSafeGitRef(diffBase, "git base");
 
   const primary = runSafeGit(
     absRoot,
-    ["-c", "core.quotepath=false", "diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", ref, "--", "."],
+    ["-c", "core.quotepath=false", "diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", resolveGitRef(absRoot, ref, "git base") || ref, "--", "."],
     { maxBuffer: 10 * 1024 * 1024 }
   );
   if (!primary.error && primary.status === 0) {
@@ -816,7 +815,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
   if (!statusRes.error && statusRes.status === 0) {
     const prefixRes = runSafeGit(absRoot, ["rev-parse", "--show-prefix"], { maxBuffer: 1024 * 1024 });
     const showPrefix =
-      !prefixRes.error && prefixRes.status === 0 ? String(prefixRes.stdout || "").trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
+      !prefixRes.error && prefixRes.status === 0 ? slashPath(String(prefixRes.stdout || "").trim()).replace(/^\/+/, "") : "";
     const files = [];
     for (const line of String(statusRes.stdout || "").split(/\r?\n/)) {
       if (!line || line.length < 4) continue;
@@ -824,7 +823,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
       const arrowIdx = p.indexOf(" -> ");
       if (arrowIdx !== -1) p = p.slice(arrowIdx + 4).trim();
       if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
-      p = p.replace(/\\/g, "/");
+      p = slashPath(p);
       if (showPrefix && p.startsWith(showPrefix)) p = p.slice(showPrefix.length);
       if (p && p !== ".." && !p.startsWith("../")) files.push(p);
     }
@@ -859,7 +858,7 @@ function validateAndNormalizeInputPaths(absRoot, rootReal, rawPaths) {
       if (/escapes repository root/.test(String(err?.message))) throw new Error(`Path '${trimmed}' escapes the target repository root: ${candidate}`);
       throw err;
     }
-    const relPosix = relative(rootReal, canonFile).replace(/\\/g, "/");
+    const relPosix = slashPath(relative(rootReal, canonFile));
     if (!relPosix || relPosix === "." || relPosix === ".." || relPosix.startsWith("../")) {
       throw new Error(`Path escapes target repository root: ${trimmed}`);
     }
@@ -1130,7 +1129,7 @@ export function auditComponentParity(rootDir, opts = {}) {
       if (!real || !isWithinRootDir(rootReal, real)) continue;
       const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
       if (!relRaw) continue;
-      const rel = relRaw.replace(/\\/g, "/");
+      const rel = slashPath(relRaw);
       const segs = rel.split("/");
       if (segs.length > 9) continue;
       if (isExcluded(rel)) continue;
@@ -1141,7 +1140,7 @@ export function auditComponentParity(rootDir, opts = {}) {
       }
       const realRelRaw = relFromRootPreservingCase(rootReal, real);
       if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
-      const realRel = realRelRaw.replace(/\\/g, "/");
+      const realRel = slashPath(realRelRaw);
       if (normCmp(rel) !== normCmp(realRel)) continue;
       if (isExcluded(realRel)) continue;
       allFiles.push(rel);
@@ -1157,7 +1156,7 @@ export function auditComponentParity(rootDir, opts = {}) {
       }
       for (const ent of entries) {
         const full = join(dirAbs, ent.name);
-        const rel = relative(absRoot, full).replace(/\\/g, "/");
+        const rel = slashPath(relative(absRoot, full));
         if (isExcluded(rel, ent.isDirectory())) continue;
         try {
           const real = (realpathSync.native || realpathSync)(full);
@@ -1395,7 +1394,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (!parsed) continue;
           const loc = ent.name.replace(/\.json$/i, "");
           const keys = flattenKeys(parsed);
-          const existing = localeMap.get(loc) || { file: relative(absRoot, fp).replace(/\\/g, "/"), keys: new Set() };
+          const existing = localeMap.get(loc) || { file: slashPath(relative(absRoot, fp)), keys: new Set() };
           for (const k of keys) existing.keys.add(k);
           localeMap.set(loc, existing);
         } else if (ent.isDirectory()) {
@@ -1404,7 +1403,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (subLst.isSymbolicLink() || !subLst.isDirectory()) continue;
           const subReal = (realpathSync.native || realpathSync)(subDir);
           if (!isWithinRootDir(rootReal, subReal)) continue;
-          const existing = localeMap.get(ent.name) || { file: relative(absRoot, subDir).replace(/\\/g, "/"), keys: new Set() };
+          const existing = localeMap.get(ent.name) || { file: slashPath(relative(absRoot, subDir)), keys: new Set() };
           for (const sf of readdirSync(subReal)) {
             if (!sf.endsWith(".json")) continue;
             const fp = join(subReal, sf);
@@ -1471,9 +1470,9 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
       const real = (typeof item === "object" && item?.real) || safeRealStrict(rawAbs);
       if (!real || !isWithinRootDir(rootReal, real)) continue;
       const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
-      const rel = relRaw ? relRaw.replace(/\\/g, "/") : "";
+      const rel = relRaw ? slashPath(relRaw) : "";
       const realRelRaw = relFromRootPreservingCase(rootReal, real);
-      const realRel = realRelRaw ? realRelRaw.replace(/\\/g, "/") : "";
+      const realRel = realRelRaw ? slashPath(realRelRaw) : "";
       if (
         rel &&
         rel !== "." &&
@@ -1504,12 +1503,12 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
     for (const ent of entries) {
       if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
       const full = join(dirAbs, ent.name);
-      if (isExcluded(relative(absRoot, full).replace(/\\/g, "/"), true)) continue;
+      if (isExcluded(slashPath(relative(absRoot, full)), true)) continue;
       if (/^llms(?:-full)?\.txt$/i.test(ent.name)) {
         const route = ["route.ts", "route.js", "route.mts", "route.mjs", "route.tsx", "route.jsx"].find((f) =>
           isSafeRegularFileWithinRoot(absRoot, rootReal, join(full, f))
         );
-        if (route) return relative(absRoot, join(full, route)).replace(/\\/g, "/");
+        if (route) return slashPath(relative(absRoot, join(full, route)));
       }
       const hit = walk(full, depth + 1);
       if (hit) return hit;

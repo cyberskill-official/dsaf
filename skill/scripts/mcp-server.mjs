@@ -1125,7 +1125,7 @@ async function executeTool(name, args = {}) {
       const absBase = resolve(args.base);
       const absHead = resolve(args.head);
       const rootDir = optString(args, "rootDir");
-      const [{ diffDesignMd, resolveDesignMdTarget }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
+      const [{ diffDesignMd, resolveDesignMdTarget }, { findGitRoot }, { slashPath }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs"), import("./lib/fs-safe.mjs")]);
       const defaultRootOf = (p) => safeDesignMdCeiling(p, findGitRoot);
       const rootA = defaultRootOf(absBase);
       const rootB = defaultRootOf(absHead);
@@ -1147,7 +1147,7 @@ async function executeTool(name, args = {}) {
       }
       const diffRes = diffDesignMd(absBase, absHead, { baseContainmentRoot: rootA, headContainmentRoot: rootB });
       const relDisplay = (root, fileAbs) => {
-        const r = relative(resolve(root), resolve(fileAbs)).replace(/\\/g, "/");
+        const r = slashPath(relative(resolve(root), resolve(fileAbs)));
         return r && !r.startsWith("..") && !isAbsolute(r) ? r : basename(fileAbs);
       };
       return {

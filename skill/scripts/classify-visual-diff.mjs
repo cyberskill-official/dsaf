@@ -10,9 +10,9 @@
 import { existsSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, runSafeGit, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertSafeGitRef, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, resolveGitRef, runSafeGit, writeValidatedOutputFile } from "./ci-report.mjs";
 import { skipJsRegexInExpr } from "./lib/source-lexer.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -474,8 +474,7 @@ const CONFIG_FILE_RE = /(?:^|\/)(?:package(?:-lock)?|tsconfig(?:\.[^/]*)?|jsconf
 /* ---------- Path & Unified Diff Parsing Helpers ---------- */
 
 function normalizePosixPath(rawPath) {
-  return String(rawPath || "")
-    .replace(/\\/g, "/")
+  return slashPath(rawPath || "")
     .replace(/^(?:\.\/)+/, "")
     .trim();
 }
@@ -810,6 +809,8 @@ export function parseUnifiedDiff(diffText) {
       } else if (line.startsWith("Binary files ") || line === "GIT binary patch") {
         currentFile.isBinary = true;
       }
+      const mode = /^(?:new file mode|deleted file mode|new mode|index [0-9a-f]+\.\.[0-9a-f]+) (120000|160000)$/.exec(line);
+      if (mode) currentFile.pointsTo = mode[1] === "120000" ? "symbolic link" : "submodule";
     }
   }
 
@@ -834,11 +835,9 @@ export function runGitDiff(repoRoot = ".", baseRef = "HEAD") {
   if (!existsSync(rootAbs) || !statSync(rootAbs).isDirectory()) {
     throw new Error(`Target repository directory not found: ${rootAbs}`);
   }
-  const ref = String(baseRef || "HEAD").trim();
-  if (!ref || ref.startsWith("-") || ref.includes("\0") || /\s/.test(ref)) {
-    throw new Error(`Invalid git base ref: ${JSON.stringify(baseRef)}`);
-  }
-  const res = runSafeGit(rootAbs, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", ref, "--"], {
+  const ref = assertSafeGitRef(String(baseRef || "HEAD"), "git base");
+  // --ignore-submodules=dirty: a submodule that moved is listed (classifyVisualDiff); git starts nothing inside it.
+  const res = runSafeGit(rootAbs, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--unified=3", resolveGitRef(rootAbs, ref, "git base") || ref, "--"], {
     maxBuffer: 50 * 1024 * 1024,
   });
   if (res.error) {
@@ -854,7 +853,7 @@ export function runGitDiff(repoRoot = ".", baseRef = "HEAD") {
 
 function compileUserPattern(pat) {
   if (pat instanceof RegExp) return pat;
-  const raw = normalizePosixPath(String(pat || ""));
+  const raw = normalizePosixPath(String(pat || "").replace(/\\/g, "/"));
   if (!raw) return null;
   const dirOnly = raw.endsWith("/");
   const trimmed = raw.replace(/\/+$/, "");
@@ -8882,6 +8881,9 @@ export function classifyVisualDiff(diffText, opts = {}) {
 
   for (const fileEntry of parsedFiles) {
     const fileMeta = classifyFileMetadata(fileEntry.path, opts);
+    if (fileEntry.pointsTo) {
+      interactionAffectingReasons.push(`${fileMeta.path}: a ${fileEntry.pointsTo} changed; what it now leads to is not in the diff (fail-safe)`);
+    }
     if (fileMeta.ignored) {
       ignoredFiles.push({ path: fileMeta.path, reason: fileMeta.ignoredReason });
       continue;

@@ -34,6 +34,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
 
@@ -145,10 +146,10 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
           continue;
         }
       }
-      const rel = relative(root, full).replace(/\\/g, "/");
+      const rel = slashPath(relative(root, full));
       if (isExcluded(rel, isDir)) continue;
       if (symTargetReal) {
-        const realRel = relative(rootReal, symTargetReal).replace(/\\/g, "/");
+        const realRel = slashPath(relative(rootReal, symTargetReal));
         if (isExcluded(realRel, isDir)) continue;
       }
       if (isDir) {
@@ -201,10 +202,10 @@ function resolveDoctorScope(root, rawScope) {
   if (!relScope) {
     return { cleanScope: "", scopedRoot: root };
   }
-  const canonicalRel = relative(realRoot, realScoped).replace(/\\/g, "/");
+  const canonicalRel = slashPath(relative(realRoot, realScoped));
   const cleanScope =
     canonicalRel === ".." || canonicalRel.startsWith("../") || isAbsolute(canonicalRel)
-      ? relScope.replace(/\\/g, "/")
+      ? slashPath(relScope)
       : canonicalRel;
   if (!cleanScope) {
     return { cleanScope: "", scopedRoot: root };
@@ -354,18 +355,18 @@ function validateReceiptParent(root, rootReal, absFilePath, isWithinRoot) {
     if (check.exists) {
       if (!check.valid) return check.reason || "Invalid parent directory.";
       if (!check.isDir) {
-        const rawRel = relative(absRoot, cur).replace(/\\/g, "/");
+        const rawRel = slashPath(relative(absRoot, cur));
         let parentDisplay = rawRel;
         if (rawRel === ".." || rawRel.startsWith("../") || isAbsolute(rawRel)) {
           const curReal = safeRealpath(cur);
-          const realRel = relative(rootReal, curReal).replace(/\\/g, "/");
+          const realRel = slashPath(relative(rootReal, curReal));
           if (realRel === "" || (realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel))) {
             parentDisplay = realRel;
           } else if (ciFs) {
-            const ciRel = relative(rootReal.toLowerCase(), curReal.toLowerCase()).replace(/\\/g, "/");
+            const ciRel = slashPath(relative(rootReal.toLowerCase(), curReal.toLowerCase()));
             if (ciRel === "" || (ciRel !== ".." && !ciRel.startsWith("../") && !isAbsolute(ciRel))) {
               const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
-              parentDisplay = curReal.length >= rootPref.length ? curReal.slice(rootPref.length).replace(/\\/g, "/") : "";
+              parentDisplay = curReal.length >= rootPref.length ? slashPath(curReal.slice(rootPref.length)) : "";
             }
           }
         }
@@ -397,9 +398,9 @@ function collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, option
     candidates.push(entry);
   };
   const displayRelFor = (absPath, canonPath, fallbackName) => {
-    const rawRel = relative(root, absPath).replace(/\\/g, "/");
+    const rawRel = slashPath(relative(root, absPath));
     if (rawRel && rawRel !== ".." && !rawRel.startsWith("../") && !isAbsolute(rawRel)) return rawRel;
-    const realRel = relative(rootReal, canonPath).replace(/\\/g, "/");
+    const realRel = slashPath(relative(rootReal, canonPath));
     if (realRel && realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel)) return realRel;
     return rawRel || fallbackName;
   };
@@ -1839,7 +1840,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       waiversError = err instanceof Error ? safeErr(err) : escCtl(String(err));
       waivers = null;
       const failedWaiverAbs = typeof err?.waiverFile === "string" ? err.waiverFile : join(curWaiverDir, ".dsaf", "waivers.json");
-      waiversErrorPath = relative(root, failedWaiverAbs).replace(/\\/g, "/") || ".dsaf/waivers.json";
+      waiversErrorPath = slashPath(relative(root, failedWaiverAbs)) || ".dsaf/waivers.json";
     }
   }
   const reqProfile = options.profile ? assertGateProfile(String(options.profile)) : undefined;
@@ -1850,7 +1851,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   const ruleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
   const effMaxFileBytes = reqMaxFileBytes !== undefined ? reqMaxFileBytes : cfg?.maxFileSize;
   const isRootWaiverFile = (f) => {
-    const n = String(f || "").replace(/\\/g, "/");
+    const n = slashPath(String(f || ""));
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
   const rootCanon = canonicalizePathWithAncestor(root);
@@ -1858,16 +1859,16 @@ export function runDoctor(targetDir = ".", options = {}) {
   const relFromScoped = (f) => {
     if (isRootWaiverFile(f)) {
       const waiverAbs = canonicalizePathWithAncestor(resolve(waivers?.dir || root, ".dsaf/waivers.json"));
-      const rel = relative(rootCanon, waiverAbs).replace(/\\/g, "/");
-      const relCmp = ciRelFs ? relative(rootCanon.toLowerCase(), waiverAbs.toLowerCase()).replace(/\\/g, "/") : rel;
+      const rel = slashPath(relative(rootCanon, waiverAbs));
+      const relCmp = ciRelFs ? slashPath(relative(rootCanon.toLowerCase(), waiverAbs.toLowerCase())) : rel;
       if (!relCmp || relCmp === ".." || relCmp.startsWith("../") || isAbsolute(relCmp)) return ".dsaf/waivers.json";
       if (ciRelFs && (rel === ".." || rel.startsWith("../") || isAbsolute(rel))) {
         const rootPref = rootCanon.endsWith(sep) ? rootCanon : rootCanon + sep;
-        return (waiverAbs.length >= rootPref.length ? waiverAbs.slice(rootPref.length).replace(/\\/g, "/") : "") || ".dsaf/waivers.json";
+        return (waiverAbs.length >= rootPref.length ? slashPath(waiverAbs.slice(rootPref.length)) : "") || ".dsaf/waivers.json";
       }
       return rel || ".dsaf/waivers.json";
     }
-    return relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+    return slashPath(relative(root, resolve(scopedRoot, String(f || "")))) || ".";
   };
   const hookRes = checkTarget(scopedRoot, {
     tier: "all",
@@ -1902,7 +1903,7 @@ export function runDoctor(targetDir = ".", options = {}) {
     const scopedCanon = canonicalizePathWithAncestor(scopedRoot);
     const keepTok = (item) => {
       if (isRootWaiverFile(item?.file)) return true;
-      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(scopedCanon, String(item?.file || "")))).replace(/\\/g, "/");
+      const relFromCfg = slashPath(relative(cfgDir, canonicalizePathWithAncestor(resolve(scopedCanon, String(item?.file || "")))));
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnoredTok(relFromCfg));
     };
     tokActive = tokActive.filter(keepTok);
@@ -2215,7 +2216,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         return false;
       }
     });
-  const baseRel = filterOpts?.baseRel ? String(filterOpts.baseRel).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+  const baseRel = filterOpts?.baseRel ? slashPath(String(filterOpts.baseRel)).replace(/^\/+|\/+$/g, "") : "";
   const isSafeSubRel = (p) => typeof p === "string" && p.length > 0 && !isAbsolute(p) && !p.split(/[\\/]/).includes("..");
   const withBase = (p) => (baseRel && isSafeSubRel(p) ? `${baseRel}/${p.replace(/^\.\//, "")}` : p);
   let checked = 0;
@@ -2411,7 +2412,7 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
         return false;
       }
     });
-  const baseRel = filterOpts?.baseRel ? String(filterOpts.baseRel).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+  const baseRel = filterOpts?.baseRel ? slashPath(String(filterOpts.baseRel)).replace(/^\/+|\/+$/g, "") : "";
   const withBase = (rel) => (baseRel ? `${baseRel}/${rel}` : rel);
   const manifestRel = ["_ds_manifest.json", ".dsaf/ds-manifest.json"].find(
     (rel) => isReg(join(rootAbs, rel)) && !filterOpts?.isIgnoredRel?.(withBase(rel))
@@ -2471,7 +2472,7 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
         if (/^index\./i.test(e.name)) continue;
         const full = join(dirAbs, e.name);
         if (isWithinRootFn && !isWithinRootFn(safeRealpath(full))) continue;
-        const relLocal = relative(rootAbs, full).replace(/\\/g, "/");
+        const relLocal = slashPath(relative(rootAbs, full));
         if (filterOpts?.isShippedExcluded?.(withBase(relLocal), relLocal)) continue;
         shipped.push(relLocal);
       }
@@ -2494,14 +2495,14 @@ function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularF
   const rootCanon = canonicalizePathWithAncestor(root);
   const isIgnoredRootRel = (relPath) => {
     if (!cfgIgnored || !relPath) return false;
-    const raw = String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
+    const raw = slashPath(String(relPath)).replace(/^\.\//, "");
     if (!raw || isAbsolute(raw) || raw.split(/[\\/]/).includes("..")) return false;
-    const relCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(rootCanon, raw))).replace(/\\/g, "/");
+    const relCfg = slashPath(relative(cfgDir, canonicalizePathWithAncestor(resolve(rootCanon, raw))));
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
   };
   const inScopeRel = (relPath) => {
     if (!cleanScope) return true;
-    const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+    const norm = slashPath(String(relPath || "")).replace(/^\.\//, "");
     return norm === cleanScope || norm.startsWith(`${cleanScope}/`);
   };
   const filterReceiptList = (list) =>

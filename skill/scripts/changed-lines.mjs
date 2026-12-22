@@ -4,30 +4,27 @@
  * (dsaf-hook.mjs, loaded only when the flag is given) and the MCP `dsaf_audit` / `dsaf_hook_check` tools.
  *
  * `gitChangedLines(dir, ref)` lists the lines added or modified since the merge base of `ref` and HEAD, working tree and
- * untracked files included, with six git calls whatever the repository size. `classifyFindingsByChangedLines` then sets
- * `scope` on each finding: "changed" and "project" gate, "pre-existing" is reported but does not gate.
+ * untracked files included, with a fixed number of git calls whatever the repository size.
+ * `classifyFindingsByChangedLines` then sets `scope` on each finding: "changed" and "project" gate, "pre-existing" is
+ * reported but does not gate. Which lines changed is only a guess at what a change causes: `openBaseTree` writes out the
+ * merge base, the caller scans the touched files there, and `confirmPreExisting` keeps "pre-existing" in a touched file
+ * only for a finding that the merge base had too.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDirectCliEntry, runSafeGit } from "./ci-report.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { assertSafeGitRef, isDirectCliEntry, resolveGitRef, runSafeGit } from "./ci-report.mjs";
+import { withLockSources } from "./config.mjs";
+import { canonPathSimple, decodeSourceBytes, isWithinDirCaseSafe, slashPath } from "./lib/fs-safe.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const CHANGED_LINES_VERSION = DSAF_VERSION;
 
-/** The ref rule of the CLI: non-empty, no leading '-', no whitespace or NUL. Returns the trimmed ref or throws. */
-export function assertSafeGitRef(ref, label = "--changed-lines") {
-  const clean = typeof ref === "string" ? ref.trim() : "";
-  if (!clean || clean.startsWith("-") || clean.includes("\0") || /\s/.test(clean)) {
-    throw new Error(`Invalid ${label} ref: ${JSON.stringify(String(ref ?? ""))}`);
-  }
-  return clean;
-}
+export { assertSafeGitRef };
 
 /**
  * Decodes a git C-quoted path ("a\tb\303\251") without trimming, so a name that ends in a space stays intact.
@@ -67,8 +64,9 @@ export function unquoteGitPathExact(raw) {
  * ("+++ b/x") is never read as one. CR before LF is ignored, and the TAB git appends to a "+++" path with a space is
  * dropped. With `binaryOut` (a Set), the new paths of files git gave no text diff for ("Binary files … differ": NUL
  * bytes, UTF-16, or a `-diff` / `binary` attribute) are added to it; a marker line is read outside hunk bodies only.
+ * With `hunksOut` (a Map), each new path gets its hunks as [new start, new count, old count].
  */
-export function parseChangedLines(patchText, binaryOut = null) {
+export function parseChangedLines(patchText, binaryOut = null, hunksOut = null) {
   const out = new Map();
   const lines = String(patchText ?? "").split("\n");
   let cur = null;
@@ -105,6 +103,7 @@ export function parseChangedLines(patchText, binaryOut = null) {
       const count = hm[3] === undefined ? 1 : Number(hm[3]);
       if (cur !== null) {
         const set = out.get(cur);
+        if (hunksOut) hunksOut.set(cur, [...(hunksOut.get(cur) || []), [start, count, oldCount]]);
         for (let n = start; n < start + count; n++) set.add(n);
         if (count === 0 && oldCount > 0) {
           // Pure deletion after new line `start` (0: at the top of the file).
@@ -129,37 +128,41 @@ export function parseChangedLines(patchText, binaryOut = null) {
 
 /**
  * Lines added or modified since `baseRef`: the merge base of `baseRef` and HEAD against the working tree (committed,
- * staged and unstaged changes) plus untracked files, all under `dir`. Six git calls per run.
+ * staged and unstaged changes) plus untracked files, all under `dir`. `label` is the option the ref came from; with
+ * `fromRef` the comparison starts at the ref itself, not at the merge base (`hook check --changed`).
  * Returns { baseRef, mergeBase, files: Map<posixPathRelativeToDir, { status, from?, lines: Set<number> | "all" }> }.
  * A modified or renamed file git has no text diff for (binary content, UTF-16, a `-diff` attribute) has lines "all":
- * the changed lines are unknown, so every finding in it gates. `inBase(path)` (not enumerable) says if a path that is
- * not in `files` is as it was at the merge base: a tracked file, or a file of a submodule whose pointer did not move.
+ * the changed lines are unknown, so every finding in it gates; so does one that changed its type (file to link or back).
+ * `entryFor(path)` (not enumerable, like all functions of the result) is the entry that says what happened to the
+ * content read at a path: its own, or through links that did not change the one of the file they lead to. It is null for
+ * a path that is as it was at the merge base (a tracked file, or a file of a submodule whose pointer did not move), and
+ * has lines "all" for one that was not there or was reached another way (git-ignored output, a repointed link).
  * Throws when `dir` is not in a git work tree, the ref is unknown, or no merge base is reachable (shallow clone).
  */
-export function gitChangedLines(dir, baseRef) {
+export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromRef = false } = {}) {
   const rootAbs = resolve(String(dir || "."));
   if (!existsSync(rootAbs) || !statSync(rootAbs).isDirectory()) {
-    throw new Error(`--changed-lines: target directory not found: ${rootAbs}`);
+    throw new Error(`${label}: target directory not found: ${rootAbs}`);
   }
-  const ref = assertSafeGitRef(baseRef);
+  const ref = assertSafeGitRef(baseRef, label);
   const git = (args) => {
     const res = runSafeGit(rootAbs, ["-c", "core.quotePath=false", ...args], { maxBuffer: 256 * 1024 * 1024 });
-    if (res.error) throw new Error(`--changed-lines ${ref}: failed to run git (${safeErr(res.error)})`);
+    if (res.error) throw new Error(`${label} ${ref}: failed to run git (${safeErr(res.error)})`);
     return { ok: res.status === 0, out: String(res.stdout || ""), err: String(res.stderr || res.stdout || "").trim() };
   };
   const top = git(["rev-parse", "--show-toplevel"]);
   if (!top.ok) {
-    throw new Error(`--changed-lines ${ref}: the target is not inside a git work tree (${safeErr(top.err) || "git rev-parse failed"}). Run it from a git checkout or drop --changed-lines.`);
+    throw new Error(`${label} ${ref}: the target is not inside a git work tree (${safeErr(top.err) || "git rev-parse failed"}). Run it from a git checkout or drop ${label}.`);
   }
-  const mb = git(["merge-base", ref, "HEAD"]);
+  const commit = resolveGitRef(rootAbs, ref, label);
+  const mb = fromRef ? { ok: Boolean(commit), out: commit } : commit ? git(["merge-base", commit, "HEAD"]) : { ok: false };
   if (!mb.ok) {
-    const known = git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).ok;
     const shallow = git(["rev-parse", "--is-shallow-repository"]).out.trim() === "true";
-    if (!known) {
-      throw new Error(`--changed-lines ${ref}: unknown git ref (not a commit in this repository${shallow ? "; the clone is shallow, fetch the base branch first" : ""}).`);
+    if (!commit) {
+      throw new Error(`${label} ${ref}: unknown git ref (not a commit in this repository${shallow ? "; the clone is shallow, fetch the base branch first" : ""}).`);
     }
     throw new Error(
-      `--changed-lines ${ref}: no merge base between '${ref}' and HEAD${shallow ? " (the clone is shallow: fetch full history, for example actions/checkout with fetch-depth: 0)" : ""}.`
+      `${label} ${ref}: no merge base between '${ref}' and HEAD${shallow ? " (the clone is shallow: fetch full history, for example actions/checkout with fetch-depth: 0)" : ""}.`
     );
   }
   const mergeBase = mb.out.trim();
@@ -172,17 +175,18 @@ export function gitChangedLines(dir, baseRef) {
   // not seen.
   const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--relative", "--no-color", "-M", "--ignore-cr-at-eol", "--src-prefix=a/", "--dst-prefix=b/", mergeBase];
   const ns = git([...diffArgs.slice(0, 1), "-z", "--name-status", ...diffArgs.slice(1), "--", "."]);
-  if (!ns.ok) throw new Error(`--changed-lines ${ref}: git diff failed (${safeErr(ns.err)})`);
+  if (!ns.ok) throw new Error(`${label} ${ref}: git diff failed (${safeErr(ns.err)})`);
   const patch = git([...diffArgs, "--unified=0", "--", "."]);
-  if (!patch.ok) throw new Error(`--changed-lines ${ref}: git diff failed (${safeErr(patch.err)})`);
+  if (!patch.ok) throw new Error(`${label} ${ref}: git diff failed (${safeErr(patch.err)})`);
   const untracked = git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
-  if (!untracked.ok) throw new Error(`--changed-lines ${ref}: git ls-files failed (${safeErr(untracked.err)})`);
+  if (!untracked.ok) throw new Error(`${label} ${ref}: git ls-files failed (${safeErr(untracked.err)})`);
 
   const tracked = git(["ls-files", "--cached", "-z", "--", "."]);
-  if (!tracked.ok) throw new Error(`--changed-lines ${ref}: git ls-files failed (${safeErr(tracked.err)})`);
+  if (!tracked.ok) throw new Error(`${label} ${ref}: git ls-files failed (${safeErr(tracked.err)})`);
 
   const binary = new Set();
-  const added = parseChangedLines(patch.out, binary);
+  const hunks = new Map();
+  const added = parseChangedLines(patch.out, binary, hunks);
   const linesOf = (p) => (binary.has(p) ? "all" : added.get(p) || new Set());
   const files = new Map();
   const tok = ns.out.split("\0");
@@ -204,6 +208,7 @@ export function gitChangedLines(dir, baseRef) {
     i += 2;
     if (!p || code === "D") continue;
     if (code === "A" || code === "U") files.set(p, { status: code === "A" ? "added" : "unmerged", lines: "all" });
+    else if (code === "T") files.set(p, { status: "modified", lines: "all" });
     else files.set(p, { status: "modified", lines: linesOf(p) });
   }
   for (const p of untracked.out.split("\0")) if (p) files.set(p, { status: "untracked", lines: "all" });
@@ -213,17 +218,30 @@ export function gitChangedLines(dir, baseRef) {
   // directory (a submodule pointer, which is in `files` when it moved or the submodule is dirty). Anything else is
   // git-ignored: it was not in the base commit, so nothing says its findings are old.
   const index = new Set(tracked.out.split("\0"));
-  Object.defineProperty(result, "inBase", {
-    enumerable: false,
-    value: (relPath) => {
-      const rel = String(relPath || "");
-      if (index.has(rel)) return true;
-      for (let at = rel.lastIndexOf("/"); at > 0; at = rel.lastIndexOf("/", at - 1)) {
-        const dir = rel.slice(0, at);
-        if (index.has(dir)) return !files.has(dir);
-      }
-      return false;
-    },
+  const inBase = (rel) => {
+    if (index.has(rel)) return true;
+    for (let at = rel.lastIndexOf("/"); at > 0; at = rel.lastIndexOf("/", at - 1)) {
+      const dir = rel.slice(0, at);
+      if (index.has(dir)) return !files.has(dir);
+    }
+    return false;
+  };
+  const unknown = Object.freeze({ status: "modified", lines: "all" });
+  const rootReal = canonPathSimple(rootAbs);
+  const define = (name, value) => Object.defineProperty(result, name, { enumerable: false, value });
+  define("entryFor", (relPath) => {
+    const { links, rel } = followLinks(rootReal, String(relPath || ""));
+    if (rel === null || links.some((l) => files.has(l) || !inBase(l))) return unknown;
+    return files.get(rel) || (inBase(rel) ? null : unknown);
+  });
+  // Where the content now read at a path was at the merge base: { path, line(n) }. Only for a path whose entry has a
+  // set of changed lines. Line n of the new file was line(n) of the old one, for a line the diff did not add.
+  define("baseOf", (relPath) => {
+    const { rel } = followLinks(rootReal, String(relPath || ""));
+    return {
+      path: files.get(rel)?.from ?? rel,
+      line: (n) => (hunks.get(rel) || []).reduce((at, [start, count, oldCount]) => (n >= start + Math.max(count, 1) ? at + oldCount - count : at), n),
+    };
   });
   // The first `maxBytes` bytes of a file as it was at the merge base (path as in `files`, or a renamed file's `from`),
   // or null when it did not exist there or cannot be read. Not enumerable: it never reaches a serialised report.
@@ -239,6 +257,156 @@ export function gitChangedLines(dir, baseRef) {
     },
   });
   return result;
+}
+
+/**
+ * The symbolic links on the way to `relPath` under `rootReal` and where they lead: { links, rel }, paths relative to
+ * `rootReal`; `rel` is null when the way leaves it. Every link of a chain is listed, not only the first.
+ */
+function followLinks(rootReal, relPath) {
+  const links = [];
+  let at = rootReal;
+  let todo = relPath.split("/");
+  while (todo.length > 0) {
+    const next = resolve(at, todo.shift());
+    let to = null;
+    try {
+      if (lstatSync(next).isSymbolicLink()) to = readlinkSync(next);
+    } catch {}
+    if (to === null) {
+      at = next;
+      continue;
+    }
+    if (links.push(posixRel(rootReal, next)) > 40) return { links, rel: null };
+    // The target is walked from the scanned directory again: a directory on its way can be a link too.
+    const real = resolve(at, to);
+    if (!isWithinDirCaseSafe(rootReal, real)) return { links, rel: null };
+    todo = [...posixRel(rootReal, real).split("/").filter(Boolean), ...todo];
+    at = rootReal;
+  }
+  return { links, rel: isWithinDirCaseSafe(rootReal, at) ? posixRel(rootReal, at) : null };
+}
+
+const posixRel = (from, to) => relative(from, to).split(sep).join("/");
+
+/** What a scan can read of a commit: the sources, the token, message and settings files, and no image or font. */
+const BASE_TREE_EXT_RE = /^\.(?:html?|xhtml|css|scss|sass|less|styl|pcss|postcss|[cm]?[jt]sx?|vue|svelte|astro|mdx?|json|ya?ml|hbs|erb|php|twig|cshtml|razor|txt)$/i;
+const BASE_TREE_MAX_FILE_BYTES = 20_000_000;
+
+/**
+ * The merge base written to a temporary directory, for a second scan under the rules of this run; null when no touched
+ * file has a "pre-existing" finding in `lists`. The files are read with `git cat-file`, which runs no filter, textconv
+ * or hook, and links that lead out of the repository are left out. `files` holds the touched files with such findings as
+ * absolute paths there (a renamed file under its old name). `close()` removes the directory.
+ * ponytail: writes every source file of the repository, a few seconds per 10,000; read them from git on demand if that hurts.
+ */
+export function openBaseTree(changed, baseDir, lists) {
+  const root = canonPathSimple(changed.repoRoot);
+  const target = canonPathSimple(baseDir);
+  const wanted = new Map();
+  for (const f of lists.flat()) {
+    if (f.scope !== "pre-existing" || wanted.has(f.file)) continue;
+    const rel = findingRel(f, baseDir);
+    if (changed.entryFor(rel)) wanted.set(f.file, changed.baseOf(rel));
+  }
+  if (wanted.size === 0) return null;
+  const git = (args, opts = {}) => {
+    const res = runSafeGit(root, args, { maxBuffer: 1024 * 1024 * 1024, ...opts });
+    if (res.error || res.status !== 0) throw new Error(`--changed-lines ${changed.baseRef}: the merge base cannot be read (git ${args[0]}: ${safeErr(res.error || res.stderr)})`);
+    return res.stdout;
+  };
+  const dir = canonPathSimple(mkdtempSync(join(tmpdir(), "dsaf-base-")));
+  const close = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    mkdirSync(join(dir, ".git")); // marks the repository root for the scan; empty, so git does not use it
+    const blobs = [];
+    const linkBlobs = [];
+    for (const line of git(["ls-tree", "-r", "-l", "-z", "--full-tree", changed.mergeBase]).split("\0")) {
+      const m = /^(\d+) blob ([0-9a-f]+) +(\d+)\t([\s\S]+)$/.exec(line);
+      if (!m || m[4].split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git") || (sep === "\\" && /[\\:]/.test(m[4]))) continue;
+      const file = { id: m[2], size: Number(m[3]), full: join(dir, m[4]) };
+      if (m[1] === "120000") linkBlobs.push(file);
+      else if (file.size <= BASE_TREE_MAX_FILE_BYTES) blobs.push(file);
+      mkdirSync(dirname(file.full), { recursive: true });
+    }
+    const readBlobs = (list, each) => {
+      for (let i = 0; i < list.length; ) {
+        const part = [];
+        for (let bytes = 0; i < list.length && (part.length === 0 || bytes + list[i].size < 64 * 1024 * 1024); i++) {
+          part.push(list[i]);
+          bytes += list[i].size;
+        }
+        const out = git(["cat-file", "--batch"], { encoding: null, input: part.map((b) => `${b.id}\n`).join("") });
+        let at = 0;
+        for (const b of part) {
+          const start = out.indexOf(10, at) + 1;
+          if (!/ blob \d+$/.test(out.toString("latin1", at, start - 1))) throw new Error(`--changed-lines ${changed.baseRef}: the merge base cannot be read (object ${b.id} is missing; a partial clone needs the full history)`);
+          each(b, out.subarray(start, start + b.size));
+          at = start + b.size + 1;
+        }
+      }
+    };
+    const linked = new Set(); // read under the name of the link, so whatever its own extension
+    readBlobs(linkBlobs, (b, bytes) => {
+      const to = resolve(dirname(b.full), bytes.toString("utf8"));
+      if (!isWithinDirCaseSafe(dir, to)) return;
+      linked.add(to);
+      try {
+        symlinkSync(relative(dirname(b.full), to), b.full);
+      } catch {} // Windows without the right to make links: the base has no such file, so its findings gate
+    });
+    readBlobs(blobs.filter((b) => linked.has(b.full) || BASE_TREE_EXT_RE.test(extname(b.full))), (b, bytes) => writeFileSync(b.full, bytes));
+  } catch (err) {
+    close();
+    throw err;
+  }
+  /** The path in the base tree for a path of the repository; another path stays as it is. */
+  const map = (p) => {
+    const real = canonPathSimple(p);
+    return isWithinDirCaseSafe(root, real) ? join(dir, relative(root, real)) : p;
+  };
+  return {
+    dir: join(dir, relative(root, target)),
+    files: new Set([...wanted].flatMap(([file, b]) => [b.path, posixRel(baseDir, resolve(baseDir, file))].map((p) => join(dir, relative(root, target), p)))),
+    map,
+    /** --ds-css for the second scan: each file as it was, or as it is when the merge base had none (a package). */
+    dsCss: (list) => {
+      if (!list) return list;
+      return [list].flat().flatMap((p) => String(p).split(",")).map((p) => {
+        const now = [baseDir, "."].map((d) => resolve(d, p.trim())).find((x) => existsSync(x)) || resolve(baseDir, p.trim());
+        return existsSync(map(now)) ? map(now) : now;
+      });
+    },
+    config: (cfg) => (cfg?.path ? withLockSources({ ...cfg, path: map(cfg.path) }, cfg) : cfg),
+    close,
+  };
+}
+
+const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
+
+/**
+ * Compare the "pre-existing" findings of `findings` in touched files with `baseFindings`, what the same scan reports in
+ * `base` (openBaseTree): one stays "pre-existing" only when the merge base had a finding of the same rule on the line it
+ * comes from, at the same tier or a more severe one. Each base finding answers for one finding. The others become "changed".
+ */
+export function confirmPreExisting(findings, baseFindings, changed, baseDir, base) {
+  const lineOf = (f) => (Number.isInteger(Number(f.line)) && Number(f.line) >= 1 ? Number(f.line) : 0);
+  const had = new Map();
+  for (const f of baseFindings) {
+    const key = `${posixRel(base.dir, canonPathSimple(resolve(base.dir, String(f.file || ""))))}\0${f.ruleId}\0${lineOf(f)}`;
+    had.set(key, [...(had.get(key) || []), TIER_RANK[f.tier] ?? 9]);
+  }
+  for (const f of findings) {
+    if (f.scope !== "pre-existing") continue;
+    const rel = findingRel(f, baseDir);
+    if (!changed.entryFor(rel)) continue;
+    const from = changed.baseOf(rel);
+    const tiers = had.get(`${from.path}\0${f.ruleId}\0${lineOf(f) && from.line(lineOf(f))}`) || [];
+    // The least severe one that is severe enough, so that a more severe one is left for a more severe finding.
+    const rank = Math.max(...tiers.filter((t) => t <= (TIER_RANK[f.tier] ?? 9)));
+    if (rank >= 0) tiers.splice(tiers.indexOf(rank), 1);
+    else f.scope = "changed";
+  }
 }
 
 /** Longest span, in lines, given to one element or declaration. */
@@ -307,6 +475,9 @@ export function findingLineSpan(src, line, { column, stylesheet = false } = {}) 
   return [line, declEndIdx(src, idx, lastIdx, stylesheet) + 1];
 }
 
+/** The path of a finding relative to `baseDir` with "/", as in `changed.files`; "" when it names no file. */
+const findingRel = (f, baseDir) => (f.file ? posixRel(baseDir, resolve(baseDir, String(f.file))) : "");
+
 /** Findings about the project rather than a source line. They are never demoted to pre-existing. */
 export const CHANGED_LINES_PROJECT_RULES = new Set([
   "dsaf/policy-changed",
@@ -346,8 +517,8 @@ export const CHANGED_LINES_JSON_FILE_LEVEL_RULES = new Set([
 /**
  * Sets `scope` on every finding, in place. "changed": a changed line (added, modified, or next to removed lines) falls
  * inside the finding's span (findingLineSpan: its element's opening tag or its declaration), the file is new, or it is
- * a file-level finding in an edited file, or the file is neither in the diff nor in the base commit (`changed.inBase`:
- * git-ignored output, a file of a submodule whose pointer moved); "pre-existing": anywhere else in a file that exists; "project": not tied to a source line (project-level
+ * a file-level finding in an edited file, or the file is neither in the diff nor in the base commit (`changed.entryFor`:
+ * git-ignored output, a file of a submodule whose pointer moved, one behind a link that changed); "pre-existing": anywhere else in a file that exists; "project": not tied to a source line (project-level
  * rules, `isProjectFinding`, central waivers, paths that are not a file under `baseDir`). File-level findings: no line,
  * line 1 of a .json file (a finding about the whole token file), or a CHANGED_LINES_JSON_FILE_LEVEL_RULES finding in a
  * .json file. Finding paths are resolved against `baseDir`, the
@@ -385,9 +556,8 @@ export function classifyFindingsByChangedLines(findings, changed, baseDir, { isP
     return false;
   };
   for (const f of findings) {
-    const raw = String(f.file || "").replace(/\\/g, "/");
-    const abs = raw ? resolve(baseDir, raw) : "";
-    const rel = abs ? relative(baseDir, abs).replace(/\\/g, "/") : "";
+    const rel = findingRel(f, baseDir);
+    const abs = rel ? resolve(baseDir, rel) : "";
     let scope;
     if (
       CHANGED_LINES_PROJECT_RULES.has(f.ruleId) ||
@@ -402,11 +572,11 @@ export function classifyFindingsByChangedLines(findings, changed, baseDir, { isP
     ) {
       scope = "project";
     } else {
-      const entry = changed.files.get(rel);
+      const entry = typeof changed.entryFor === "function" ? changed.entryFor(rel) : changed.files.get(rel);
       const line = Number(f.line);
       const fileLevel =
         !Number.isInteger(line) || line < 1 || (/\.json$/i.test(rel) && (line === 1 || CHANGED_LINES_JSON_FILE_LEVEL_RULES.has(f.ruleId)));
-      if (!entry) scope = typeof changed.inBase !== "function" || changed.inBase(rel) ? "pre-existing" : "changed";
+      if (!entry) scope = "pre-existing";
       else if (entry.lines === "all") scope = "changed";
       else if (fileLevel) scope = entry.lines.size > 0 ? "changed" : "pre-existing";
       else if (entry.lines.size === 0) scope = "pre-existing";
@@ -437,15 +607,16 @@ export function classifyFindingsByChangedLines(findings, changed, baseDir, { isP
 export function policyChangeFindings(changed, dir, { config = null, paths = [] } = {}) {
   const real = (p) => {
     try {
-      return realpathSync(p);
+      return realpathSync.native(p); // as git spells it: long names on Windows, the case on disk
     } catch {
       return null;
     }
   };
   const root = real(changed.repoRoot);
   const start = real(resolve(dir));
+  if (!root || !start) return [];
   const relOf = (abs) => {
-    const rel = relative(root, abs).replace(/\\/g, "/");
+    const rel = slashPath(relative(root, abs));
     return rel && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) ? rel : null;
   };
   const rels = new Set();
@@ -475,21 +646,22 @@ export function policyChangeFindings(changed, dir, { config = null, paths = [] }
   nearest(".dsaf", "waivers.json");
   for (const p of [...(config?.sources || []), ...paths]) add(p);
 
+  if (rels.size === 0) return []; // without a path the git commands below would list every file
   const git = (args) => {
     const res = runSafeGit(root, ["-c", "core.quotePath=false", ...args, "--", ...[...rels].map((r) => `:(top,literal)${r}`)]);
     if (res.error || res.status !== 0) throw new Error(`--changed-lines ${changed.baseRef}: git ${args[0]} failed for the policy files (${safeErr(res.error || res.stderr)})`);
     return String(res.stdout || "").split("\0").filter(Boolean);
   };
-  const status = new Map();
+  const status = new Map(); // only paths of `rels`: a pathspec that names a directory lists what is in it
   const ns = git(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--no-renames", "-z", "--name-status", changed.mergeBase]);
-  for (let i = 0; i + 1 < ns.length; i += 2) status.set(ns[i + 1], { A: "added", D: "deleted" }[ns[i][0]] || "changed");
-  for (const p of git(["ls-files", "--others", "--exclude-standard", "-z"])) status.set(p, "added");
+  for (let i = 0; i + 1 < ns.length; i += 2) if (rels.has(ns[i + 1])) status.set(ns[i + 1], { A: "added", D: "deleted" }[ns[i][0]] || "changed");
+  for (const p of git(["ls-files", "--others", "--exclude-standard", "-z"])) if (rels.has(p)) status.set(p, "added");
   const EFFECT = {
     "dsaf.config.json": "It sets rule levels, ignored paths and the gate profile",
     "waivers.json": "It takes findings out of the gate",
   };
   return [...status].sort(([a], [b]) => (a < b ? -1 : 1)).map(([rel, what]) => ({
-    file: relative(start, join(root, rel)).replace(/\\/g, "/"),
+    file: slashPath(relative(start, join(root, rel))),
     line: 1,
     ruleId: "dsaf/policy-changed",
     tier: "finish",
@@ -497,6 +669,16 @@ export function policyChangeFindings(changed, dir, { config = null, paths = [] }
     message: `${rel} was ${what} in this diff. ${EFFECT[basename(rel)] || "It decides which findings this gate reports"}: review it as a policy change.`,
     scope: "project",
   }));
+}
+
+/**
+ * The files `hook check --changed <ref>` scans: `has(absPath)` is true for a file under `dir` that differs from `ref` or
+ * is untracked, for one behind a link that does, and for a file of a moved submodule. With `changedLines` (the result of
+ * --changed-lines) also for every file that one judges by its changes, so that together they gate what it gates alone.
+ */
+export function changedFilesFilter(dir, ref, changedLines = null) {
+  const sets = [gitChangedLines(dir, ref, { label: "--changed", fromRef: true }), changedLines].filter(Boolean);
+  return { has: (abs) => sets.some((c) => c.entryFor(posixRel(resolve(dir), abs)) !== null) };
 }
 
 /** The `changedLines` summary block (dsaf-audit/1, dsaf-hook/1) for findings already classified. */
@@ -639,7 +821,7 @@ function selfTestGitUnseenChanges() {
     assert.equal(changed.files.has("plain.html"), false);
     assert.equal(changed.files.has("moved"), true, "R14-gate-1: a moved submodule pointer is in the diff");
     assert.equal(changed.files.has("still"), false);
-    assert.equal(Object.keys(changed).includes("inBase"), false, "inBase is not serialised");
+    assert.equal(Object.keys(changed).includes("entryFor"), false, "entryFor is not serialised");
     const findings = ["attr.html", "u16.html", "plain.html", "out/gen.html", "moved/page.html", "still/page.html"].map((file) => ({ ruleId: "dsaf/a11y-image-alt", tier: "floor", file, line: 2 }));
     classifyFindingsByChangedLines(findings, changed, repo);
     assert.deepEqual(
@@ -654,7 +836,7 @@ function selfTestGitUnseenChanges() {
       ],
       "R14-gate-1"
     );
-    // A hand-built map (no inBase) keeps the earlier rule: a file without an entry is pre-existing.
+    // A hand-built map (no entryFor) keeps the earlier rule: a file without an entry is pre-existing.
     const bare = [{ ruleId: "dsaf/x", tier: "floor", file: "out/gen.html", line: 2 }];
     classifyFindingsByChangedLines(bare, { baseRef: "HEAD", mergeBase: changed.mergeBase, files: new Map() }, repo);
     assert.equal(bare[0].scope, "pre-existing");

@@ -13796,12 +13796,12 @@ export function runSelfTest({
         assert.deepEqual(s1216Generated, ["src/real-report.html"], "S12-16: symlinks outside root / into dist must NOT trigger isGenerated");
         assert.deepEqual(
           s1216Skipped,
-          // R14-gate-7: the link out of the root is now listed too
-          [{ path: "src/real-report.html", reason: "dsaf-output" }, ...(symOutsideOk ? [{ path: "src/outside-gen.html", reason: "symlink-outside-target" }] : [])],
+          // R14-gate-7 and R14-gate-22: the links out of the root and into dist/ are listed too
+          [{ path: "src/real-report.html", reason: "dsaf-output" }, ...(symOutsideOk ? [{ path: "src/outside-gen.html", reason: "symlink-outside-target" }] : []), ...(symDistOk ? [{ path: "src/dist-gen.html", reason: "symlink-to-excluded" }] : [])],
           "S12-16: only real-report.html hits dsaf-output in skipped; outside/dist symlinks do not trigger isGenerated"
         );
         if (symDistOk) {
-          assert.ok(s1216Excluded.includes("src/dist-gen.html"), "S12-16: dist symlink recorded as excluded before isGenerated");
+          assert.equal(s1216Excluded.includes("src/dist-gen.html"), false, "R14-gate-22 (was: counted as excluded): the dist link is listed as skipped, before isGenerated");
         }
       }
     }

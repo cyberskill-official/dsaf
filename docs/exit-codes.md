@@ -35,7 +35,7 @@ A file DSAF supports but did not read is not a pass on that file. By default the
 
 | Setting | Effect |
 |---|---|
-| Default (no flag, `failOnUnanalysed` unset) | Exit `1` when a supported file is skipped as `too-large` or `binary-content`. Other skipped files (`unsupported-extension`, `dsaf-output`, `symlink-outside-target`) and a run that analysed zero files exit `0`, under a `PARTIAL` or `NO FILES` heading. |
+| Default (no flag, `failOnUnanalysed` unset) | Exit `1` when a supported file is skipped as `too-large` or `binary-content`. Other skipped files (`unsupported-extension`, `dsaf-output`, `symlink-outside-target`, `symlink-to-excluded`) and a run that analysed zero files exit `0`, under a `PARTIAL` or `NO FILES` heading. |
 | `--fail-on-unanalysed` or `"failOnUnanalysed": true` | Stricter: exit `1` when zero files were analysed or any file was skipped, whatever the reason. |
 | `--no-fail-on-unanalysed` or `"failOnUnanalysed": false` | No skipped file fails the gate. The heading still says `PARTIAL` or `NO FILES`, and `files.skipped` still lists them. |
 
@@ -54,7 +54,7 @@ Opt-in conditions operate independently of `--fail-on`: passing `--fail-on none`
 
 Passing `--finding-baseline` without `--scope-new` still fails on baselined `Floor` findings under `--fail-on floor`. To gate strictly on newly introduced findings, pass `--finding-baseline <file> --scope-new --fail-on-new` ([Continuous Integration Recipes](ci-recipes.md)).
 
-With `--changed-lines <git-ref>` (`check`, `audit`), findings on lines the change did not touch are marked `pre-existing` and do not count toward `--fail-on`, `--fail-on-unused-ignores` or `--fail-on-new`; project-level findings still count. The mode exits `2` before scanning when the target is not in a Git work tree, the reference is unknown, or the clone is too shallow to reach the merge base ([Changed-lines gating](cli-reference.md#changed-lines-gating)).
+With `--changed-lines <git-ref>` (`check`, `audit`), findings on lines the change did not touch, and that the merge base had too, are marked `pre-existing` and do not count toward `--fail-on`, `--fail-on-unused-ignores` or `--fail-on-new`; project-level findings still count. The mode exits `2` before scanning when the target is not in a Git work tree, the reference is unknown or names two different commits (a tag and a branch of one name), or the clone is too shallow to reach the merge base ([Changed-lines gating](cli-reference.md#changed-lines-gating)).
 
 A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` matching `main`, `master`, or `release/...`), and on pull requests into such a branch (`GITHUB_BASE_REF`).
 
@@ -83,7 +83,7 @@ The text heading of `check` and the `Pipeline Status` of the Markdown report fol
 
 ### Links
 
-A symbolic link that stays inside the scanned directory is followed, and its target is analysed once. A link to a UI file or a directory outside the scanned directory is not followed: it is listed in `files.skipped` with `symlink-outside-target`, so coverage is `partial`. A broken link named like a UI file is listed in `files.failed` with `broken-symlink` (exit `3`); a broken link without a file extension may stand for a directory and is listed as skipped. Broken links with other names, and links to outside files DSAF does not read, are not reported. To accept a link, list it in `ignores`.
+A symbolic link that stays inside the scanned directory is followed, and its target is analysed once. A link to a UI file or a directory outside the scanned directory is not followed: it is listed in `files.skipped` with `symlink-outside-target`, so coverage is `partial`. A link whose own path is in scope, but whose target a default exclusion or an `ignores` entry leaves out, is not analysed either and is listed with `symlink-to-excluded`. A broken link named like a UI file is listed in `files.failed` with `broken-symlink` (exit `3`); a broken link without a file extension may stand for a directory and is listed as skipped. Broken links with other names, and links to outside files DSAF does not read, are not reported. To accept a link, list it in `ignores`.
 
 ### Default exclusions
 
@@ -178,7 +178,7 @@ A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, 
 | `--changed HEAD` on a `logic-only` diff | — | `0` (classifies diff without skipping files) |
 | `--changed-lines main` with Floor findings only on untouched lines | Not applicable | `0` (findings reported as `pre-existing`) |
 | `--changed-lines main` with a Floor finding on an added line | Not applicable | `1` |
-| `--changed-lines` outside a Git work tree, with an unknown reference, or without a reachable merge base | Not applicable | `2` |
+| `--changed-lines` outside a Git work tree, with an unknown or ambiguous reference, or without a reachable merge base | Not applicable | `2` |
 | `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`status: "soft_skip"`) (`dsaf runtime`: `2`) |
 
 ## 8. Handling exit codes in shell scripts

@@ -33,7 +33,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
-import { decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, trySymlink, slashPath } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { mergeCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -81,7 +81,7 @@ function canonClosestRealpath(targetPath) {
     cur = parent;
   }
   try {
-    return join(realpathSync(cur), ...tail);
+    return join(realpathSync.native(cur), ...tail);
   } catch {
     return resolve(targetPath);
   }
@@ -105,7 +105,7 @@ export function findConfig(startDir) {
   const { chain, repoRoot } = resolveRepoChain(startDir);
   let repoReal;
   try {
-    repoReal = realpathSync(repoRoot);
+    repoReal = realpathSync.native(repoRoot);
   } catch {
     repoReal = resolve(repoRoot);
   }
@@ -484,7 +484,7 @@ export function loadConfig(startDir, opts = {}) {
   if (!hasExplicit || containInRepo) {
     const { repoRoot } = resolveRepoChain(startDir);
     try {
-      boundaryReal = realpathSync(repoRoot);
+      boundaryReal = realpathSync.native(repoRoot);
     } catch {
       boundaryReal = resolve(repoRoot);
     }
@@ -766,7 +766,7 @@ export function ignoreMatcher(config) {
     base: bases && bases[i] !== "" && isAncestorBase(bases[i]) ? resolve(leafDir, bases[i]) : null,
   }));
   return (relPath) => {
-    const p = String(relPath).replace(/\\/g, "/");
+    const p = slashPath(String(relPath));
     return matchers.some(({ fn, base }) => {
       if (!base) return fn(p);
       const r = relative(base, resolve(leafDir, p)).split(sep).join("/");

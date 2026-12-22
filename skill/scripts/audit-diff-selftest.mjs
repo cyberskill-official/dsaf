@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
@@ -458,7 +458,7 @@ export function runSelfTest({
       snippet: ".btn {\n  color: #ff00aa;\n}",
     };
     const fShiftedAndFormatted = {
-      file: "./src\\components\\Button.tsx",
+      file: `.${sep}${join("src", "components", "Button.tsx")}`,
       line: 84,
       ruleId: "DSAF/HARDCODED-COLOR",
       tier: "reflex",
@@ -469,6 +469,9 @@ export function runSelfTest({
     const kOrig = buildFindingKey(fOrig, repoDir);
     const kShifted = buildFindingKey(fShiftedAndFormatted, repoDir);
     assert.equal(kOrig, kShifted, "Line shift, path separator, and CSS formatting changes must keep identical key");
+    // R14-gate-17: only Windows has "\\" as a separator. Elsewhere `src\\Button.tsx` is a file of its own, and a baseline entry for src/Button.tsx must not cover it.
+    const asSlash = { file: "src/Button.tsx", ruleId: "dsaf/hardcoded-color", snippet: "x" };
+    assert.equal(buildFindingKey({ ...asSlash, file: "src\\Button.tsx" }, repoDir) === buildFindingKey(asSlash, repoDir), sep === "\\");
     assert.ok(!kOrig.includes(":10") && !kOrig.includes(":84"), "Key must never embed line numbers");
     assert.ok(kOrig.startsWith("src/components/Button.tsx::dsaf/hardcoded-color::"));
 

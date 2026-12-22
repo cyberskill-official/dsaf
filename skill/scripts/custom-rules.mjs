@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
 import { setCustomCatalogRules } from "./rule-registry.mjs";
 import { anchorConfigGlob, compileLinearGlob, isAncestorBase } from "./config.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const CUSTOM_RULES_DOCS_URL = "https://dsaf.cyberskill.world/custom-rules";
 
@@ -335,7 +336,7 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
   const excludeFiles = def.ignores ? def.ignores.map((g) => compileLinearGlob(anchorConfigGlob(g), { dirPrefix: true })) : null;
   const inScope = (displayPath) => {
     if (!includeFiles && !excludeFiles) return true;
-    let rel = stripDialectSuffix(displayPath).replace(/\\/g, "/");
+    let rel = slashPath(stripDialectSuffix(displayPath));
     if (CURRENT_FILE && canonBaseDir) {
       const r = relative(canonBaseDir, CURRENT_FILE);
       rel = r && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? stripDialectSuffix(r).split(sep).join("/") : null;

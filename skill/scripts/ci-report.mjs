@@ -9,14 +9,14 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMainThread } from "node:worker_threads";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { attachCustomCatalog, buildCatalog, catalogEntryOf, customCatalogEntryOf } from "./rule-registry.mjs";
 import { applyConfigRules, ignoreMatcher, isAncestorBase, loadConfig, lockSourcesOf } from "./config.mjs";
-import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, writeFileAtomicSafe, slashPath } from "./lib/fs-safe.mjs";
 import { advanceTemplateEscapeInsideQuote, advanceTemplateEscapeOutsideQuote, computeJsOuterStringSpans, extractStyledAttrsStyleValueSpans, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findRawNonJsxStyleSpans, findStyleJsxCssStringSpans, findStyleJsxTemplateRanges, findTemplateBlockCommentEnd, findTemplateLineCommentEnd, hasJsxScriptTag, hasSortedSpanAt, htmlCommentCloseAt, isCtrlParenAt, isNonCallHelperDecl, isNonJsxTypeScriptPath, isTemplateCssLineCommentStart, isValidJsObjKeyPos, maskRangePreservingLines, mergeSortedSpans, normalizeJsCssQuoteEscapesWithMap, offsetToLine, quotedEscLen, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, skipTemplateCssUnquotedUrl, skipTsGenericArgsInSrc, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -59,12 +59,63 @@ const GIT_SAFE_CONFIG = [
   "diff.ignoreSubmodules=all", // a submodule's own config (filters, fsmonitor) is read by a child git
   "diff.submodule=short", // "diff" or "log" starts a git inside a moved submodule, which runs that submodule's diff drivers
   "log.showSignature=false", // gpg.program on a commit shown with its signature
+  // Settings that change what `git diff` prints, at git's own defaults: the verdict must not depend on .git/config.
+  // (core.precomposeUnicode, core.ignoreCase and core.symlinks describe the file system and stay as they are.)
+  "diff.context=3",
+  "diff.interHunkContext=0",
+  "diff.algorithm=myers",
+  "diff.indentHeuristic=true",
+  "diff.renames=true",
+  "diff.renameLimit=1000",
+  "diff.noprefix=false",
+  "diff.mnemonicPrefix=false",
+  "diff.srcPrefix=a/",
+  "diff.dstPrefix=b/",
+  "diff.relative=false",
+  `diff.orderFile=${GIT_NULL_DEV}`,
+  "diff.suppressBlankEmpty=false",
+  "diff.wsErrorHighlight=none",
+  "diff.colorMoved=no",
+  "diff.colorMovedWS=no",
+  "color.ui=false",
+  "color.diff=false",
+  "color.status=false",
+  `core.attributesFile=${GIT_NULL_DEV}`,
+  "core.ignoreStat=false", // true hides edits in the work tree
+  "core.checkStat=default",
+  "core.trustctime=true",
+  "core.untrackedCache=false",
+  "core.bigFileThreshold=512m",
+  "core.useReplaceRefs=false", // refs/replace shows another commit or file under the same id
   "protocol.ext.allow=never",
   "protocol.file.allow=user",
 ];
 // Subcommands that read work-tree files (or may invoke filters/textconv), which runs `filter=<driver>` or `diff.<driver>`.
 const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status", "show"]);
 const GIT_DIFF_READERS = new Set(["diff", "diff-files", "diff-index", "diff-tree", "show", "log", "whatchanged"]);
+
+/**
+ * The program a bare command name starts on win32, as an absolute path from PATH, or null. Windows looks in the current
+ * directory first, so `git` run inside an audited repository would start a git.exe committed there. Empty and relative
+ * PATH entries are skipped for the same reason. On other platforms the name is returned: only PATH is searched there.
+ */
+export function programPath(name, { platform = process.platform, env = process.env, exists = existsSync } = {}) {
+  if (platform !== "win32") return name;
+  const path = Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1] || "";
+  for (const raw of path.split(";")) {
+    const dir = raw.trim().replace(/^"(.*)"$/, "$1");
+    if (!/^(?:[a-z]:[\\/]|\\\\)/i.test(dir)) continue;
+    const file = win32Path.join(dir, `${name}.exe`);
+    if (exists(file)) return file;
+  }
+  return null;
+}
+/** spawnSync for git, without the Windows lookup in the current directory. */
+function spawnGit(args, options) {
+  const git = programPath("git");
+  if (git) return spawnSync(git, args, options);
+  return { status: null, signal: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync git ENOENT"), { code: "ENOENT" }) };
+}
 
 const gitSafeDirCache = new Map();
 /**
@@ -79,7 +130,7 @@ function inheritedSafeDirectories(env) {
   for (const k of GIT_SCRUB_ENV_KEYS) if (k !== "GIT_CONFIG_SYSTEM") delete probeEnv[k];
   const out = [];
   for (const scope of env.GIT_CONFIG_NOSYSTEM ? ["--global"] : ["--system", "--global"]) {
-    const res = spawnSync("git", ["config", scope, "--includes", "-z", "--get-all", "safe.directory"], { encoding: "utf8", env: probeEnv, cwd: tmpdir() });
+    const res = spawnGit(["config", scope, "--includes", "-z", "--get-all", "safe.directory"], { encoding: "utf8", env: probeEnv, cwd: tmpdir() });
     if (res.error || res.status !== 0) continue;
     for (const v of String(res.stdout || "").split("\0").slice(0, -1)) if (!/[\r\n]/.test(v)) out.push(v);
   }
@@ -132,7 +183,7 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   if (subCmd === "diff") {
     // Outside a work tree (including a bare-shaped directory git refused to use) `git diff a b` silently turns into
     // `git diff --no-index`, comparing two paths on disk: never that.
-    const wt = spawnSync("git", [...base, "rev-parse", "--is-inside-work-tree"], spawnOpts);
+    const wt = spawnGit([...base, "rev-parse", "--is-inside-work-tree"], spawnOpts);
     if (wt.error) return wt;
     if (wt.status !== 0 || String(wt.stdout).trim() !== "true") {
       return { status: 128, signal: null, stdout: "", stderr: String(wt.stderr || "").trim() || "fatal: not inside a git work tree", error: undefined };
@@ -141,7 +192,7 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   if (GIT_WORKTREE_READERS.has(subCmd)) {
     // The driver names come from the repository, so they cannot be listed in advance: read them (reading config runs
     // nothing) and empty each one. A name git cannot take as `-c` (it contains "=") stops the command instead.
-    const cfg = spawnSync("git", [...base, "config", "-z", "--get-regexp", "^filter\\."], spawnOpts);
+    const cfg = spawnGit([...base, "config", "-z", "--get-regexp", "^filter\\."], spawnOpts);
     if (cfg.error) return cfg;
     if (cfg.signal || (cfg.status !== 0 && cfg.status !== 1)) {
       return {
@@ -167,7 +218,7 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
     }
   }
   if (GIT_DIFF_READERS.has(subCmd)) {
-    const dcfg = spawnSync("git", [...base, "config", "-z", "--get-regexp", "^diff\\."], spawnOpts);
+    const dcfg = spawnGit([...base, "config", "-z", "--get-regexp", "^diff\\."], spawnOpts);
     if (dcfg.error) return dcfg;
     if (dcfg.signal || (dcfg.status !== 0 && dcfg.status !== 1)) {
       return {
@@ -191,8 +242,48 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
       base.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`, "-c", `diff.${name}.external=`);
     }
   }
-  const finalSpawnOpts = opts.encoding !== undefined ? { ...spawnOpts, encoding: opts.encoding } : spawnOpts;
-  return spawnSync("git", [...base, ...args], finalSpawnOpts);
+  const finalSpawnOpts = { ...spawnOpts, ...(opts.encoding !== undefined ? { encoding: opts.encoding } : {}), ...(opts.input !== undefined ? { input: opts.input } : {}) };
+  return spawnGit([...base, ...args], finalSpawnOpts);
+}
+
+/** The ref rule of every option that takes one: non-empty, no leading '-', no whitespace or NUL. Returns the trimmed ref or throws. */
+export function assertSafeGitRef(ref, label = "--changed-lines") {
+  const clean = typeof ref === "string" ? ref.trim() : "";
+  if (!clean || clean.startsWith("-") || clean.includes("\0") || /\s/.test(clean)) {
+    throw new Error(`Invalid ${label} ref: ${JSON.stringify(String(ref ?? ""))}`);
+  }
+  return clean;
+}
+
+/**
+ * The commit id a ref names, or null when it names none. Every caller passes the id on, so that one run never resolves a
+ * name twice. git reads `origin/main` as refs/tags/origin/main before the branch, with a warning at most: a tag with the
+ * name of the base branch would then choose what a gate compares with. So a name that stands for different commits throws.
+ */
+export function resolveGitRef(dir, ref, label = "--changed-lines") {
+  const clean = assertSafeGitRef(ref, label);
+  const git = (args) => {
+    const res = runSafeGit(dir, args);
+    if (res.error) throw new Error(`${label} ${escCtl(clean)}: failed to run git (${escCtl(res.error.message)})`);
+    return res.status === 0 ? String(res.stdout || "").trim() : "";
+  };
+  const commit = git(["rev-parse", "--verify", "--quiet", `${clean}^{commit}`]);
+  // The name before ~1, ^2 or @{u}. A full object id is never read as a name, and HEAD, FETCH_HEAD and the like come from .git itself.
+  const name = /^(?:[^~^:@]|@(?!\{))+/.exec(clean)?.[0] || "";
+  if (!commit || !name || name === "@" || name.startsWith("refs/") || /^(?:[A-Z_]*HEAD|[0-9a-f]{40}|[0-9a-f]{64})$/.test(name)) return commit || null;
+  const found = new Map();
+  for (const full of [`refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`, `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`]) {
+    const id = git(["rev-parse", "--verify", "--quiet", `${full}^{commit}`]);
+    if (id) found.set(full, id);
+  }
+  // A tag can also have the name of an abbreviated commit id.
+  if (found.size > 0 && /^[0-9a-f]{4,63}$/.test(name)) {
+    for (const id of git(["rev-parse", `--disambiguate=${name}`]).split("\n")) if (id && git(["cat-file", "-t", id]) === "commit") found.set(id, id);
+  }
+  if (new Set(found.values()).size > 1) {
+    throw new Error(`${label} ${escCtl(clean)}: '${escCtl(name)}' is ambiguous, it names ${[...found].map(([full, id]) => `${escCtl(full)} (${id.slice(0, 12)})`).join(" and ")}. Pass the full name (for example ${escCtl([...found.keys()].at(-1))}) or a commit id.`);
+  }
+  return commit;
 }
 
 export const CI_REPORT_VERSION = DSAF_VERSION;
@@ -240,7 +331,8 @@ export const EXIT_CODES_HELP = "Exit codes: 0 pass | 1 gate failed (--fail-on fl
 
 /**
  * A skipped file that DSAF supports and should have judged: left out for its size or its bytes. These fail the gate
- * unless the policy accepts them; `unsupported-extension`, `dsaf-output` and `symlink-outside-target` do not.
+ * unless the policy accepts them; `unsupported-extension`, `dsaf-output`, `symlink-outside-target` and
+ * `symlink-to-excluded` do not.
  */
 export const isUnjudgedSkip = (reason) => /^(?:too-large|binary-content)\b/.test(String(reason || ""));
 
@@ -768,10 +860,10 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
     return { g, match: ignoreMatcher(one.bases ? { ignores: one, path: join(canonCfgDir, "dsaf.config.json") } : { ignores: one }) };
   });
   for (const f of files) {
-    const rel = String(f?.rel ?? "").replace(/\\/g, "/");
+    const rel = slashPath(String(f?.rel ?? ""));
     if (!rel || out.has(rel)) continue;
     if (byGlob.length > 0 && f.full) {
-      const relCfg = canonCfgDir ? relative(canonCfgDir, canonicalizePathWithAncestor(f.full)).replace(/\\/g, "/") : rel;
+      const relCfg = canonCfgDir ? slashPath(relative(canonCfgDir, canonicalizePathWithAncestor(f.full))) : rel;
       if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg)) {
         const hit = byGlob.find((x) => x.match(relCfg));
         if (hit) {
@@ -932,12 +1024,12 @@ export function formatVendoredSummary(files) {
  * repository). Page URLs and routes of the runtime audit are not files. Nothing else counts: not `*.demo.*`, not
  * `sample/`, not `playground/`.
  */
-const STORY_FILE_KIND_RE = /\.(?:stories|story)\.[^\\/]+$|(?:^|[\\/])(?:stories|__stories__)[\\/]/i;
-const EXAMPLE_FILE_KIND_RE = /\.examples?\.[^\\/]+$|(?:^|[\\/])(?:examples|demos?)[\\/]/i;
+const STORY_FILE_KIND_RE = /\.(?:stories|story)\.[^/]+$|(?:^|\/)(?:stories|__stories__)\//i;
+const EXAMPLE_FILE_KIND_RE = /\.examples?\.[^/]+$|(?:^|\/)(?:examples|demos?)\//i;
 
 /** "story", "example" or null for a file path (see STORY_FILE_KIND_RE and EXAMPLE_FILE_KIND_RE). */
 export function fileKindOf(filePath) {
-  const p = typeof filePath === "string" ? filePath : "";
+  const p = typeof filePath === "string" ? slashPath(filePath) : "";
   // Only source files: not a page URL or route of the runtime audit.
   if (!p || p === "." || p.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(p)) return null;
   if (STORY_FILE_KIND_RE.test(p)) return "story";
@@ -1046,15 +1138,15 @@ export function formatFileKindSummary(files) {
  * it (dsaf-hook.mjs), and neither do the token, spacing, typography and scale rules (OG_TEMPLATE_STYLE_RULES): the
  * renderer has no access to the page's design tokens, so the literals are the template's own.
  */
-export const OG_TEMPLATE_FILE_RE = /(?:^|[\\/])(?:(?:opengraph|twitter|open-graph|og)-image(?:\.[\w-]+)*\.[cm]?[jt]sx?|[^\\/]+\.(?:satori|takumi)\.(?:vue|[cm]?[jt]sx?))$|(?:^|[\\/])OgImage[\\/][^\\/]+\.vue$/i;
+export const OG_TEMPLATE_FILE_RE = /(?:^|\/)(?:(?:opengraph|twitter|open-graph|og)-image(?:\.[\w-]+)*\.[cm]?[jt]sx?|[^/]+\.(?:satori|takumi)\.(?:vue|[cm]?[jt]sx?))$|(?:^|\/)OgImage\/[^/]+\.vue$/i;
 
 export function isOgTemplateFile(filePath) {
-  return OG_TEMPLATE_FILE_RE.test(typeof filePath === "string" ? filePath : "");
+  return OG_TEMPLATE_FILE_RE.test(typeof filePath === "string" ? slashPath(filePath) : "");
 }
 
 export function hasOgRasterizerEvidence(raw, filePath = "") {
   const s = typeof raw === "string" ? raw : "";
-  if (!s.trim()) return /\.(?:satori|takumi)\.|(?:^|[\\/])OgImage[\\/]/i.test(String(filePath || ""));
+  if (!s.trim()) return /\.(?:satori|takumi)\.|(?:^|\/)OgImage\//i.test(slashPath(filePath || ""));
   const clean = stripCommentsPreservingLines(s, { allowJsx: true });
   return /\b(?:ImageResponse|defineOgImage)\b|\bsatori\b|\btakumi\b|next\/og|@vercel\/og|nuxt-og-image/i.test(clean);
 }
@@ -3254,14 +3346,24 @@ export function collectWaiverCustomRules(startDirs, initialCustomRules = []) {
   return out;
 }
 
+/** Why the gate does not accept entry `e` for a Floor finding, or "" when it does. `today` is YYYY-MM-DD. */
+export function floorWaiverRejection(e, { allowFloorWaivers = false, today = waiverToday() } = {}) {
+  const sameParty = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+  const latest = new Date(Date.parse(`${today}T00:00:00Z`) + MAX_FLOOR_WAIVER_DAYS * 86_400_000).toISOString().slice(0, 10);
+  if (!allowFloorWaivers) return `the policy file does not set "allowFloorWaivers": true (dsaf.config.json)`;
+  if (!e.approvedBy) return `the entry has no "approvedBy"`;
+  if (sameParty(e.approvedBy, e.owner)) return `its "approvedBy" is the same as its "owner" (a Floor exception needs a second person or team)`;
+  if (!e.expires) return `the entry has no "expires"`;
+  if (e.expires > latest) return `its "expires" (${e.expires}) is more than ${MAX_FLOOR_WAIVER_DAYS} days away (latest allowed today: ${latest})`;
+  return "";
+}
+
 export function applyCentralWaivers(findings, waivers, opts = {}) {
   const summary = { waived: 0, expired: 0, expiringSoon: 0 };
   if (!waivers || !Array.isArray(waivers.entries) || waivers.entries.length === 0) return { active: findings, waived: [], summary };
   const today = opts.today || waiverToday();
   const dayAfter = (n) => new Date(Date.parse(`${today}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
   const soon = dayAfter(30);
-  const floorLatest = dayAfter(MAX_FLOOR_WAIVER_DAYS);
-  const sameParty = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
   const absPath = opts.absPath || ((f) => resolve(waivers.dir, String(f.file || "")));
   const who = (e) => `owner ${e.owner}${e.ticket ? `, ticket ${e.ticket}` : ""}`;
   const trail = (e) => ({
@@ -3275,7 +3377,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const waiverFile =
     opts.waiverFile ||
     (opts.reportRoot && waivers.dir
-      ? relative(canonPathLossless(opts.reportRoot), resolve(waiversDirReal, WAIVERS_FILE)).replace(/\\/g, "/") || WAIVERS_FILE
+      ? slashPath(relative(canonPathLossless(opts.reportRoot), resolve(waiversDirReal, WAIVERS_FILE))) || WAIVERS_FILE
       : WAIVERS_FILE);
   const extra = [];
   const report = (e, ruleId, message, tier = "floor") =>
@@ -3323,8 +3425,8 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const located = findings.map((f) => {
     const abs = absPath(f);
     const absReal = canonPathLossless(abs);
-    const rel = relative(waiversDirReal, absReal).replace(/\\/g, "/");
-    const relCmp = ciFs ? relative(baseDirCmp, absReal.toLowerCase()).replace(/\\/g, "/") : rel;
+    const rel = slashPath(relative(waiversDirReal, absReal));
+    const relCmp = ciFs ? slashPath(relative(baseDirCmp, absReal.toLowerCase())) : rel;
     const insideWaiverDir = relCmp === "" || (relCmp !== ".." && !relCmp.startsWith("../") && !isAbsolute(relCmp));
     const normRule = normalizeRuleId(typeof f?.ruleId === "string" ? f.ruleId : "");
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
@@ -3373,17 +3475,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     }
     const e = hit.e;
     if (normTier === "floor") {
-      const why = !opts.allowFloorWaivers
-        ? `the policy file does not set "allowFloorWaivers": true (dsaf.config.json)`
-        : !e.approvedBy
-        ? `the entry has no "approvedBy"`
-        : sameParty(e.approvedBy, e.owner)
-        ? `its "approvedBy" is the same as its "owner" (a Floor exception needs a second person or team)`
-        : !e.expires
-        ? `the entry has no "expires"`
-        : e.expires > floorLatest
-        ? `its "expires" (${e.expires}) is more than ${MAX_FLOOR_WAIVER_DAYS} days away (latest allowed today: ${floorLatest})`
-        : "";
+      const why = floorWaiverRejection(e, { allowFloorWaivers: opts.allowFloorWaivers, today });
       if (why) {
         active.push(f);
         if (!rejected.has(e)) {
@@ -3442,6 +3534,9 @@ function relativeToRepoRoot(filePath, repoRoot) {
   return relRaw;
 }
 
+/** slashPath, and on other platforms also for an absolute Windows path in a report made there. */
+const anySlashPath = (p) => (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(String(p)) ? String(p).replace(/\\/g, "/") : slashPath(p));
+
 function toPosixPath(filePath, repoRoot) {
   if (!filePath) return "unknown";
   let raw = String(filePath);
@@ -3459,7 +3554,7 @@ function toPosixPath(filePath, repoRoot) {
   }
   const skipRel = process.platform !== "win32" && raw.startsWith("//") && !raw.startsWith("///");
   const absOrRel = skipRel ? raw : repoRoot ? relativeToRepoRoot(raw, repoRoot) : raw;
-  const posix = String(absOrRel).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const posix = anySlashPath(absOrRel).replace(/^(?:\.\/)+/, "");
   return posix || ".";
 }
 
@@ -3495,7 +3590,7 @@ function toPosixUri(filePath, repoRoot) {
   }
   const skipRel = process.platform !== "win32" && raw.startsWith("//") && !raw.startsWith("///");
   const absOrRel = skipRel ? raw : repoRoot ? relativeToRepoRoot(raw, repoRoot) : raw;
-  const posix = String(absOrRel).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const posix = anySlashPath(absOrRel).replace(/^(?:\.\/)+/, "");
   if (!posix) return ".";
   if (/^[a-zA-Z]:\//.test(posix)) {
     const drive = posix.slice(0, 2);
@@ -3680,7 +3775,7 @@ export function formatSarif(findings, opts = {}) {
   const repoRootCanon = repoRoot ? canonPathLossless(repoRoot) : null;
   const rootPrefix = gitRoot ? relative(gitRoot, resolve(repoRoot)).split(sep).map((seg) => encodeURIComponent(seg)).join("/") : "";
   const isCentralWaiverRaw = (p) => {
-    const n = String(p || "").replace(/\\/g, "/");
+    const n = slashPath(String(p || ""));
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
   const isForeignOrUri = (p) =>
@@ -3879,7 +3974,7 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
   const gitRootReal = gitRoot ? canonPathLossless(gitRoot) : null;
   const repoRootCanon = repoRoot ? canonPathLossless(repoRoot) : null;
   const isCentralWaiverRaw = (p) => {
-    const n = String(p || "").replace(/\\/g, "/");
+    const n = slashPath(String(p || ""));
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
   const isForeignOrUri = (p) =>
@@ -4287,6 +4382,14 @@ export function formatDenseOutput(payload, opts = {}) {
   const lines = [
     `DSAF v${CI_REPORT_VERSION}|${schema}|${verdict}|floor=${floorCount}|reflex=${reflexCount}|finish=${finishCount}|waived=${waivedCount}|unused=${unusedCount}${targetStr}`,
   ];
+
+  // Why the gate failed besides the findings, and every file it did not judge: without them such a FAIL has no reason.
+  for (const n of opts.notices || []) lines.push(`GATE|${n.id}|${denseOneLine(n.message)}`);
+  const cov = Array.isArray(payload.files?.skipped) ? payload.files : null;
+  const notAnalysed = cov ? [...(cov.failed || []), ...cov.skipped] : [];
+  for (const x of notAnalysed.slice(0, 50)) lines.push(`NOT_ANALYSED|${densePath(denseOneLine(x.path))}|${denseOneLine(x.reason)}`);
+  const unlisted = cov ? (cov.failedCount || 0) + (cov.skippedCount || 0) - Math.min(notAnalysed.length, 50) : 0;
+  if (unlisted > 0) lines.push(`NOT_ANALYSED|+${unlisted} more|see files in --json`);
 
   if (!Array.isArray(payload)) {
     appendDensePayloadSections(lines, payload);

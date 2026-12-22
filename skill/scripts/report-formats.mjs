@@ -15,7 +15,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif, gateNotices } from "./ci-report.mjs";
 import { compileLinearGlob } from "./config.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const REPORT_FORMATS_VERSION = DSAF_VERSION;
@@ -96,7 +96,7 @@ export function compileCodeowners(codeownersText) {
 }
 
 export function ownersFor(path, codeownersText) {
-  const p = String(path || "").replace(/\\/g, "/").replace(/^(?:\/+|\.\/)+/, "");
+  const p = slashPath(String(path || "")).replace(/^(?:\/+|\.\/)+/, "");
   const rules = Array.isArray(codeownersText) ? codeownersText : compileCodeowners(codeownersText);
   for (let i = rules.length - 1; i >= 0; i--) {
     if (rules[i].match(p)) return rules[i].owners;
