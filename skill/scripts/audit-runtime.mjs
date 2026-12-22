@@ -1152,6 +1152,7 @@ export function parseArgs(argv) {
       storybook: { type: "string" },
       "max-stories": { type: "string" },
       concurrency: { type: "string" },
+      "target-timeout": { type: "string" },
       shard: { type: "string" },
       screenshot: { type: "string" },
       "screenshot-diff": { type: "string" },
@@ -1226,6 +1227,12 @@ export function parseArgs(argv) {
     }
     concurrency = Number.parseInt(rawConcurrency, 10);
   }
+  // A page that never finishes (a blocked main thread, an endless probe) is closed after this many seconds; 0 = no limit.
+  const rawTargetTimeout = reqVal("target-timeout") ?? (process.env.DSAF_TARGET_TIMEOUT || null);
+  if (rawTargetTimeout !== null && !/^\d{1,6}$/.test(rawTargetTimeout)) {
+    throw new Error(`Invalid --target-timeout '${rawTargetTimeout}'. Expected whole seconds >= 0 (0 turns the limit off).`);
+  }
+  const targetTimeoutMs = (rawTargetTimeout === null ? DEFAULT_TARGET_TIMEOUT_S : Number.parseInt(rawTargetTimeout, 10)) * 1000;
   let shard = null;
   const rawShard = reqVal("shard");
   if (rawShard !== null) {
@@ -1313,6 +1320,7 @@ export function parseArgs(argv) {
     cdpTarget: reqVal("target"),
     extendedViewports: Boolean(values["extended-viewports"]),
     concurrency,
+    targetTimeoutMs,
     shard,
     noHideOverlays: Boolean(values["no-hide-overlays"]),
     skipShellCheck: Boolean(values["skip-shell-check"]),
@@ -1602,6 +1610,17 @@ export function discoverWebkitFallbackPaths(getHomedir = homedir) {
     } catch {}
   }
   return paths;
+}
+
+/**
+ * An installed browser that does not start is an incomplete run (exit 3), not a wrong invocation. A browser that is not
+ * there (not installed, wrong --executable-path) stays exit 2, like a missing Playwright. audit-pipeline recognises both
+ * by message for --allow-soft-skip.
+ */
+export function markLaunchFailure(err) {
+  const m = String(err?.message || "");
+  if (/browserType\.launch/i.test(m) && !/executable doesn't exist/i.test(m)) err.exitCode = 3;
+  return err;
 }
 
 async function launchBrowser(pw, browserName = "chromium", explicitPath = null, noSandbox = false) {
@@ -1995,10 +2014,24 @@ export function cleanBrowserErrorMessage(message) {
 
 export const AXE_MISSING_NOTE = "axe-core not installed";
 
-/** "incomplete" (a target was not loaded), "partial" (axe-core missing, so its checks did not run) or "complete". */
+export const DEFAULT_TARGET_TIMEOUT_S = 120;
+
+/** The reasons a file's probes could not run at all in this browser or on this page (`skipped[].unavailable`). */
+export function unavailableProbeNotes(file = {}) {
+  return (Array.isArray(file.probeCoverage) ? file.probeCoverage : []).flatMap((c) =>
+    (c.skipped || []).filter((x) => x && x.unavailable).map((x) => `${c.probe}: ${x.reason}`)
+  );
+}
+
+/**
+ * "incomplete" (a target was not analysed), "partial" (every target ran but a probe could not: axe-core missing or
+ * unable to run on the page, or a probe this browser engine cannot drive) or "complete".
+ */
 export function runtimeCoverageStatus(report = {}) {
   if (Array.isArray(report.unanalysedTargets) && report.unanalysedTargets.length > 0) return "incomplete";
-  if (report.axeLoaded === false && Array.isArray(report.files) && report.files.length > 0) return "partial";
+  const files = Array.isArray(report.files) ? report.files : [];
+  if (report.axeLoaded === false && files.length > 0) return "partial";
+  if (files.some((f) => unavailableProbeNotes(f).length > 0)) return "partial";
   return "complete";
 }
 
@@ -2024,8 +2057,13 @@ export function isTargetNavigationError(err) {
  * Runs `auditOne(target, index)` over `targets` with at most `concurrency` at a time. A target that fails with a
  * navigation error (isTargetNavigationError) is returned as { index, target, reason } and the others still run;
  * any other error is rethrown. With `isolate: false` (one attached --cdp tab) every error is rethrown.
+ *
+ * `deadlineMs > 0` bounds each target: when it passes, `ctl.expired` is set, `ctl.onExpire()` runs (the caller closes
+ * the page there) and the target is returned as not analysed without waiting for `auditOne`, which may never settle
+ * when the page's main thread is blocked. `auditOne` receives `ctl` as its third argument and must not publish a
+ * result once `ctl.expired` is true.
  */
-export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, isolate = true } = {}) {
+export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, isolate = true, deadlineMs = 0 } = {}) {
   const unanalysed = [];
   let next = 0;
   const workers = Math.max(1, Math.min(concurrency, targets.length));
@@ -2033,11 +2071,32 @@ export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, i
     Array.from({ length: workers }, async () => {
       while (next < targets.length) {
         const i = next++;
+        const ctl = { expired: false, onExpire: null };
+        let timer = null;
         try {
-          await auditOne(targets[i], i);
+          const run = auditOne(targets[i], i, ctl);
+          if (deadlineMs > 0) {
+            run.catch(() => {}); // after the deadline nobody awaits it any more
+            await Promise.race([
+              run,
+              new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                  ctl.expired = true;
+                  try {
+                    ctl.onExpire?.();
+                  } catch {}
+                  reject(Object.assign(new Error(`not finished after ${Math.round(deadlineMs / 1000)}s (--target-timeout)`), { dsafTargetDeadline: true }));
+                }, deadlineMs);
+              }),
+            ]);
+          } else {
+            await run;
+          }
         } catch (err) {
-          if (!isolate || !isTargetNavigationError(err)) throw err;
+          if (!err?.dsafTargetDeadline && (!isolate || !isTargetNavigationError(err))) throw err;
           unanalysed.push({ index: i, target: targets[i], reason: cleanBrowserErrorMessage(err.message) || "navigation failed" });
+        } finally {
+          clearTimeout(timer);
         }
       }
     })
@@ -5796,30 +5855,36 @@ const PAINT_DIFF_PROPS = [
  */
 export async function auditDisabledHoverViaCdp(page) {
   const ctx = typeof page?.context === "function" ? page.context() : null;
-  if (!ctx || typeof ctx.newCDPSession !== "function") {
-    return {
-      available: false,
-      reason: "CDP session unavailable (non-Chromium browser)",
-      testedCount: 0,
-      skippedPointerEventsNone: 0,
-      violations: [],
-      findings: [],
-      passed: true,
-    };
-  }
+  // ponytail: a plain count (no shadow roots, no subtree pointer-events test), only to say whether anything went untested.
+  const unavailable = async (reason) => ({
+    available: false,
+    reason,
+    eligibleCount:
+      typeof page?.evaluate === "function"
+        ? await page
+            .evaluate(
+              () =>
+                [...document.querySelectorAll(':disabled, [aria-disabled="true"]')].filter((el) => {
+                  if (/^(FIELDSET|OPTGROUP|OPTION)$/.test(el.tagName) && el.getAttribute("aria-disabled") !== "true") return false;
+                  const cs = getComputedStyle(el);
+                  const r = el.getBoundingClientRect();
+                  return cs.display !== "none" && cs.visibility !== "hidden" && cs.pointerEvents !== "none" && r.width > 0 && r.height > 0;
+                }).length
+            )
+            .catch(() => null)
+        : null,
+    testedCount: 0,
+    skippedPointerEventsNone: 0,
+    violations: [],
+    findings: [],
+    passed: true,
+  });
+  if (!ctx || typeof ctx.newCDPSession !== "function") return unavailable("CDP session unavailable (non-Chromium browser)");
   let client = null;
   try {
     client = await ctx.newCDPSession(page);
   } catch (err) {
-    return {
-      available: false,
-      reason: err instanceof Error ? err.message : "CDP session unavailable",
-      testedCount: 0,
-      skippedPointerEventsNone: 0,
-      violations: [],
-      findings: [],
-      passed: true,
-    };
+    return unavailable(err instanceof Error ? err.message : "CDP session unavailable");
   }
 
   const violations = [];
@@ -6731,7 +6796,7 @@ export async function auditModalEscapeStack(page, opts = {}) {
               if (open.isModal && !top.isTopLayer && first.count > 0) {
                 await probeFocus(true);
                 for (let i = 0; i < Math.min(first.count + 1, 10) && !open.tabEscaped; i++) {
-                  await page.keyboard.press("Tab").catch(() => {});
+                  await page.keyboard.press(tabKeyFor(page)).catch(() => {});
                   const cur = await probeFocus(false);
                   if (cur?.outside) {
                     open.tabEscaped = true;
@@ -10860,6 +10925,18 @@ export function evaluateKeyboardTrap(snap = {}) {
 }
 
 /**
+ * The key that moves focus to the next tabbable element. Safari, and Playwright's WebKit on macOS, skip links and
+ * buttons on a plain Tab unless "Press Tab to highlight each item" is on; Option+Tab reaches every element.
+ */
+export function tabKeyFor(page, platform = process.platform) {
+  let engine = "";
+  try {
+    engine = page.context().browser()?.browserType().name() || "";
+  } catch {}
+  return engine === "webkit" && platform === "darwin" ? "Alt+Tab" : "Tab";
+}
+
+/**
  * B5 probe: WCAG 2.1.2 No Keyboard Trap (`dsaf/runtime-keyboard-trap`). Tabs forward from the first tabbable
  * element until the order repeats, then checks Shift+Tab and Escape (see evaluateKeyboardTrap). Bounded by
  * KEYBOARD_TRAP_MAX_TABBABLES; restores focus, scroll and its marker attributes.
@@ -10878,8 +10955,9 @@ export async function auditKeyboardTrap(page, opts = {}) {
         return a.getAttribute("data-dsaf-kt");
       })
       .catch(() => "body");
+  const tabKey = tabKeyFor(page);
   const press = async (key) => {
-    await page.keyboard.press(key).catch(() => {});
+    await page.keyboard.press(key.replace("Tab", tabKey)).catch(() => {});
     res.steps++;
     await page.waitForTimeout(25); // traps that refocus from a blur handler act a tick later
     return readActive();
@@ -10949,6 +11027,9 @@ export async function auditKeyboardTrap(page, opts = {}) {
       else seq.push(cur);
     }
     if (!cycle) return { ...res, skippedReason: "the Tab order did not repeat within the step cap" };
+    // Focus left the page on Tab and never came back to any element: this browser does not walk the page's Tab
+    // order for the probe, so nothing was tested (which is not "no trap").
+    if (cycle.every((k) => k === "body")) return { ...res, unavailable: true, skippedReason: "the Tab key did not move focus between the page's tabbable elements in this browser" };
     res.testedCount = count;
     const inCycle = new Set(cycle.filter((k) => k !== "body"));
     const info = await page.evaluate((keys) => {
@@ -11128,12 +11209,22 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
   const states = (fileRes.checks || []).length;
 
   add("geometry", "dsaf/runtime-overflow", null, null, states ? [] : [{ reason: "no viewport state was audited" }]);
-  add("axe", "axe/*", null, null, ctx.axeAvailable === false ? [{ reason: AXE_MISSING_NOTE }] : []);
+  add(
+    "axe",
+    "axe/*",
+    null,
+    null,
+    ctx.axeAvailable === false ? [{ reason: AXE_MISSING_NOTE }] : ctx.axeError ? [{ reason: `axe-core could not run on this page (${ctx.axeError})`, unavailable: true }] : []
+  );
 
   const dh = fileRes.disabledAudit?.hoverViaCdp;
-  if (dh) add("disabledHover", "dsaf/runtime-disabled-hover", dh.testedCount || 0, dh.testedCount || 0, [
+  // Forcing :hover needs a CDP session (Chromium). Elsewhere the disabled controls on the page go untested: say so.
+  if (dh && dh.available === false) {
+    add("disabledHover", "dsaf/runtime-disabled-hover", dh.eligibleCount ?? null, 0, dh.eligibleCount === 0 ? [] : [
+      { reason: "forcing :hover needs a CDP session, which only Chromium provides", ...(dh.eligibleCount ? { count: dh.eligibleCount } : {}), unavailable: true },
+    ]);
+  } else if (dh) add("disabledHover", "dsaf/runtime-disabled-hover", dh.testedCount || 0, dh.testedCount || 0, [
     { reason: "pointer-events: none (cannot be hovered, not applicable)", count: dh.skippedPointerEventsNone || 0 },
-    dh.available === false ? { reason: "CDP session unavailable" } : null,
   ]);
   const dc = fileRes.disabledAudit?.cursorHitTest;
   if (dc) add("disabledCursor", "dsaf/runtime-disabled-cursor", dc.testedCount || 0, dc.testedCount || 0, [
@@ -11150,7 +11241,7 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
   }
   if (w.keyboardTrap) {
     const p = w.keyboardTrap;
-    add("keyboardTrap", "dsaf/runtime-keyboard-trap", p.readOnlySkipped ? null : p.eligibleCount, p.testedCount, p.skippedReason ? [{ reason: p.skippedReason }] : []);
+    add("keyboardTrap", "dsaf/runtime-keyboard-trap", p.readOnlySkipped ? null : p.eligibleCount, p.testedCount, p.skippedReason ? [{ reason: p.skippedReason, ...(p.unavailable ? { unavailable: true } : {}) }] : []);
   }
   if (w.pointerCancellation) {
     const p = w.pointerCancellation;
@@ -11213,7 +11304,7 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
 export function probeCoverageNeedsReview(probeCoverage = [], file = "runtime") {
   return probeCoverage
     // A probe whose engine did not run at all (tested null with a skip reason, e.g. axe-core not installed) is not a pass either.
-    .filter((c) => (c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible"))) || (c.tested === null && c.skipped.length > 0))
+    .filter((c) => (c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible"))) || (c.tested === null && c.skipped.length > 0) || c.skipped.some((x) => x.unavailable))
     .map((c) => ({
       ruleId: c.ruleId,
       engine: "dsaf",
@@ -13801,6 +13892,9 @@ async function runSelfTest() {
     isTargetNavigationError,
     runTargetsIsolated,
     runtimeCoverageStatus,
+    markLaunchFailure,
+    tabKeyFor,
+    unavailableProbeNotes,
     runtimeErr,
     auditDisabledHoverViaCdp,
     auditReflow400,
@@ -14026,8 +14120,8 @@ async function main() {
   }
   if (args.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
-        EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--target-timeout <seconds>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+        EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin; a page still not finished after --target-timeout seconds (default 120, DSAF_TARGET_TIMEOUT, 0 = no limit) is closed and reported as not analysed, exit 3)"
     ));
     process.exit(0);
   }
@@ -14358,7 +14452,9 @@ async function main() {
   const { chromium } = pw;
   const browser = isCdpAttached
     ? await chromium.connectOverCDP(normalizeCdpEndpoint(args.cdp))
-    : await launchBrowser(pw, args.browser, args.executablePath, args.noSandbox);
+    : await launchBrowser(pw, args.browser, args.executablePath, args.noSandbox).catch((err) => {
+        throw markLaunchFailure(err);
+      });
   const cleanupSignalHandlers = (() => {
     let closed = false;
     const onSignal = (sig) => {
@@ -14381,10 +14477,11 @@ async function main() {
 
   if (args.inspect) {
     let inspRes;
-    try {
+    const inspectOnce = async (_target, _index, ctl) => {
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
         : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+      if (!isCdpAttached) ctl.onExpire = () => page.close().catch(() => {});
       const inspNavNotes = [];
       let inspNav = null;
       try {
@@ -14424,6 +14521,10 @@ async function main() {
         }
         for (const n of inspNavNotes) console.error(escCtl(n));
       }
+    };
+    try {
+      const [late] = await runTargetsIsolated([urlsOrFiles[0] || "about:blank"], inspectOnce, { isolate: false, deadlineMs: args.targetTimeoutMs });
+      if (late) throw Object.assign(new Error(`${formatRuntimeTargetLabel(late.target)} ${late.reason}`), { exitCode: 3 });
     } finally {
       cleanupSignalHandlers();
       await browser.close().catch(() => {});
@@ -14444,6 +14545,7 @@ async function main() {
     console.error(`Warning: ${AXE_MISSING_NOTE}: the axe-core WCAG checks do not run, so a PASS is incomplete. Install axe-core (npm install --save-dev axe-core) or pass --axe <path>.`);
   }
   let unanalysedTargets = [];
+  let axeSource = null;
   const report = {
     schema: "dsaf-runtime/2",
     browser: args.browser,
@@ -14477,13 +14579,16 @@ async function main() {
 
     // C7: one target = one page in its own browser context. --concurrency N runs N of them at a time; every result
     // is stored by input index, so the report is the same as a sequential run.
-    const auditTarget = async (target, targetIndex) => {
+    const auditTarget = async (target, targetIndex, ctl = {}) => {
       const effReadOnly = Boolean(isCdpAttached || args.readOnly);
       const pageErrors = [];
       const consoleErrors = [];
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
         : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+      // --target-timeout: closing the page ends a pending evaluate even when the page's main thread is blocked. An
+      // attached --cdp tab belongs to the user and is left open.
+      if (!isCdpAttached) ctl.onExpire = () => page.close().catch(() => {});
       const onPageError = (err) => pageErrors.push(err.message || String(err));
       const onConsole = (msg) => {
         if (msg.type && msg.type() === "error") {
@@ -14493,6 +14598,7 @@ async function main() {
           consoleErrors.push(txt || "console.error");
         }
       };
+      let axeError = null;
       let needsAxeInject = true;
       let skipAxeUntilNav = false;
       const onFrameNavigated = (frame) => {
@@ -15164,17 +15270,16 @@ async function main() {
                 if (prep?.saved) cdpAxeStateSaved = true;
                 if (prep?.skip) {
                   skipAxeUntilNav = true;
+                  axeError = "the page defines a window.axe that cannot be replaced";
                 } else if (!prep && isCdpAttached) {
                   throw new Error("Failed to snapshot window.axe before CDP injection.");
                 } else {
-                  const tagHandle = await page.addScriptTag({ path: axePath });
+                  // Evaluated through the browser protocol, not a <script> tag: a page Content-Security-Policy
+                  // (script-src without 'unsafe-inline') blocks an injected tag but not this.
+                  axeSource ??= readFileSync(axePath, "utf8");
+                  await page.evaluate(axeSource);
                   needsAxeInject = false;
-                  if (isCdpAttached) {
-                    cdpInjectedAxe = true;
-                    if (tagHandle) {
-                      await tagHandle.evaluate((el) => el.setAttribute("data-dsaf-injected-axe", "1")).catch(() => {});
-                    }
-                  }
+                  if (isCdpAttached) cdpInjectedAxe = true;
                 }
               }
               if (!skipAxeUntilNav) {
@@ -15200,7 +15305,10 @@ async function main() {
                 axeViolations = axeViolations.violations;
               }
             } catch (axeErr) {
-              axeViolations = [{ id: "axe-execution-error", impact: "serious", count: 1, detail: axeErr?.message || String(axeErr) }];
+              // axe-core could not run here: that is missing coverage (needsReview, coverageStatus "partial"), not an
+              // accessibility failure of the page. A closed or crashed page is the target's failure, not axe's.
+              if (isTargetNavigationError(axeErr)) throw axeErr;
+              axeError = cleanBrowserErrorMessage(axeErr?.message || axeErr).split("\n")[0].slice(0, 300) || "unknown error";
             }
           }
 
@@ -15476,7 +15584,7 @@ async function main() {
 
         fileRes.needsReview = mergeStateFindings(stateNeedsReview).map((f) => ({ ...f, file: fileRes.file }));
         // B6: what every probe really exercised; "recognised but not tested" is surfaced for review, never as a pass.
-        fileRes.probeCoverage = buildProbeCoverage(fileRes, { axeAvailable: Boolean(axePath), readOnly: effReadOnly });
+        fileRes.probeCoverage = buildProbeCoverage(fileRes, { axeAvailable: Boolean(axePath), axeError, readOnly: effReadOnly });
         fileRes.needsReview.push(
           ...probeCoverageNeedsReview(fileRes.probeCoverage, fileRes.file),
           ...keyboardTrapRes.needsReview.map((n) => ({ ...n, file: fileRes.file })),
@@ -15632,6 +15740,8 @@ async function main() {
             )
           );
         }
+        // Past the deadline the page is closed and most probes above swallowed that: what they returned is not a result.
+        if (ctl.expired) return;
         report.files[targetIndex] = fileRes;
         if (pendingRouteSnapshot !== undefined) routeSnapshots[targetIndex] = pendingRouteSnapshot;
         if (pendingAnnotated) annotatedByTarget[targetIndex] = pendingAnnotated;
@@ -15797,7 +15907,6 @@ async function main() {
           if (cdpInjectedAxe || cdpAxeStateSaved) {
             await page
               .evaluate(() => {
-                for (const el of document.querySelectorAll('script[data-dsaf-injected-axe="1"]')) el.remove();
                 const sym = Symbol.for("__dsafPrevAxe");
                 const prev = Object.getOwnPropertyDescriptor(window, sym)?.value;
                 try {
@@ -15842,17 +15951,20 @@ async function main() {
     const workers = isCdpAttached || args.lighthouse ? 1 : Math.min(args.concurrency, urlsOrFiles.length);
     // A target that cannot be loaded (refused, timed out, closed) is reported as not analysed; the others still run.
     unanalysedTargets = (
-      await runTargetsIsolated(urlsOrFiles, auditTarget, { concurrency: workers, isolate: !isCdpAttached })
+      await runTargetsIsolated(urlsOrFiles, auditTarget, { concurrency: workers, isolate: !isCdpAttached, deadlineMs: args.targetTimeoutMs })
     ).map((u) => ({ target: formatRuntimeTargetLabel(u.target), reason: u.reason }));
     report.files = report.files.filter(Boolean);
     report.annotatedScreenshots = annotatedByTarget.filter(Boolean);
 
-    if (args.wiringBefore && args.wiringAfter) {
+    // The wiring pages get the same deadline; any other error there still fails the run (isolate: false).
+    const auditWiring = async (_label, _index, ctl) => {
       const page = await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+      ctl.onExpire = () => page.close().catch(() => {});
       try {
         const wiringNotes = [];
         const b = await captureWiringInventory(page, args.wiringBefore, args.sameOriginOnly, wiringNotes);
         const a = b?.blocked ? null : await captureWiringInventory(page, args.wiringAfter, args.sameOriginOnly, wiringNotes);
+        if (ctl.expired) return;
         if (b?.blocked || a?.blocked) {
           wiringBlockedNotes = wiringNotes;
         } else {
@@ -15861,6 +15973,12 @@ async function main() {
       } finally {
         await page.close();
       }
+    };
+    if (args.wiringBefore && args.wiringAfter) {
+      const label = `wiring diff ${formatRuntimeTargetLabel(args.wiringBefore)} -> ${formatRuntimeTargetLabel(args.wiringAfter)}`;
+      unanalysedTargets.push(
+        ...(await runTargetsIsolated([label], auditWiring, { isolate: false, deadlineMs: args.targetTimeoutMs })).map(({ target, reason }) => ({ target, reason }))
+      );
     }
   } finally {
     cleanupSignalHandlers();
@@ -16042,7 +16160,8 @@ export function formatInspectTextLine(inspRes) {
 export function formatRuntimeTextLines(report) {
   const out = [];
   for (const f of report.files) {
-    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? (report.axeLoaded === false ? `PASS (incomplete: ${AXE_MISSING_NOTE})` : "PASS") : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+    const partialWhy = report.axeLoaded === false ? AXE_MISSING_NOTE : unavailableProbeNotes(f)[0];
+    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? (partialWhy ? `PASS (incomplete: ${escCtl(partialWhy)})` : "PASS") : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
     for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) out.push(`  ${escCtl(n)}`);
     if (f.shell) out.push(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
     if (f.interactions) out.push(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
@@ -16082,6 +16201,7 @@ export function formatRuntimeTextLines(report) {
     const why = [
       (report.unanalysedTargets || []).length ? `${report.unanalysedTargets.length} target(s) not analysed` : "",
       report.axeLoaded === false ? AXE_MISSING_NOTE : "",
+      ...new Set((report.files || []).flatMap(unavailableProbeNotes).map(escCtl)),
     ].filter(Boolean);
     out.push(`AUDIT_RUNTIME_INCOMPLETE (${why.join("; ")})`);
   }
@@ -16094,6 +16214,6 @@ export function formatRuntimeTextLines(report) {
 if (isDirectCliEntry(import.meta.url)) {
   main().catch((err) => {
     console.error("ERROR:", runtimeErr(err));
-    process.exit(errorExitCode(err));
+    process.exit(err?.exitCode ?? errorExitCode(err));
   });
 }

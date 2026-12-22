@@ -29,7 +29,7 @@ See [Network and Privacy](network-and-privacy.md) for navigation policies and [E
 | Flag | Purpose |
 |---|---|
 | `--live` | Verify a running HTTP(S) application URL across viewports and themes. |
-| `--browser <chromium\|firefox\|webkit>` | Choose the rendering engine (defaults to Chromium; WebKit validates Safari-specific form zoom and dialog behavior). |
+| `--browser <chromium\|firefox\|webkit>` | Choose the rendering engine (defaults to Chromium). See [Browser engines](#browser-engines) for what each engine covers. |
 | `--routes </a,/b>` | Audit multiple routes and evaluate cross-page color, typography, radius, and spacing consistency (`dsaf/multipage-inconsistency`). |
 | `--brand <DESIGN.md>` | Compare live rendered colors, font families, and border radii against `DESIGN.md` tokens (`dsaf/brand-drift-fail`). |
 | `--actions <file.json>` | Execute declarative interaction scripts (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`) to audit open dialogs, menus, and tabs; see [Action States](configuration.md#action-states-for-dsaf-runtime). |
@@ -37,6 +37,7 @@ See [Network and Privacy](network-and-privacy.md) for navigation policies and [E
 | `--storybook <url\|index.json>` | Audit rendered Storybook stories with deterministic readiness checks rather than fixed sleeps. |
 | `--max-stories <n>`, `--shard <i/n>` | Cap story count (default `8`) and split Storybook audits deterministically across parallel Continuous Integration workers. |
 | `--concurrency <n>` | Audit up to `n` pages concurrently (forced to `1` when using `--cdp` or `--lighthouse`). |
+| `--target-timeout <seconds>` | Time limit for one page (default `120`, or `DSAF_TARGET_TIMEOUT`; `0` turns it off). A page that has not finished by then, for example because its script blocks the main thread, is closed and listed under `unanalysedTargets`; the other pages still run and the command exits `3`. An attached `--cdp` tab is reported the same way and left open. |
 | `--cdp <port-or-url> [--target <match>]` | Attach to an already-running Chrome DevTools Protocol instance without reloading or mutating tabs. |
 | `--mask <selectors>` | Mask dynamic regions (timestamps, avatars, counters) before screenshot comparison (`--screenshot-diff`). |
 | `--lighthouse` | Collect Lighthouse category scores on HTTP(S) targets attached via `--cdp` when `lighthouse` is installed. |
@@ -45,6 +46,16 @@ See [Network and Privacy](network-and-privacy.md) for navigation policies and [E
 | `--same-origin-only` | Block navigation away from the starting origin (cross-scheme navigation to `file:` or `data:` and popups are always blocked). |
 | `--extended-viewports` | Add extra viewports (`320x640` narrow mobile and `1920x1080` wide desktop) beyond default desktop (`1440px`), 200% zoom (`720x450`), and mobile (`375px`). |
 
+### Browser engines
+
+Chromium is the engine DSAF is developed and measured on: the self-tests, the browser comparison and the forensic runtime benchmark run in Chromium, and the forensic runtime benchmark also runs in WebKit (`node benchmarks/accuracy/run-forensic-runtime.mjs --browser webkit`, see [Benchmarks](benchmarks.md)). `--browser firefox` is accepted, but no test or benchmark in this repository runs the probes in Firefox, so treat a Firefox result as unverified.
+
+A probe that an engine cannot run is never counted as a pass. It is listed for that page under `needsReview` and in `probeCoverage` (with `"unavailable": true`), and the report has `coverageStatus: "partial"`:
+
+- **Disabled control hover (`dsaf/runtime-disabled-hover`)** forces `:hover` through the Chrome DevTools Protocol, which only Chromium provides. In WebKit and Firefox, a page that has a visible disabled control reports this probe as untested.
+- **Keyboard trap (`dsaf/runtime-keyboard-trap`)** walks the Tab order. WebKit on macOS, like Safari, moves to links and buttons only with Option+Tab, so the probe presses that there. If the Tab key still does not move focus between the page's elements, the probe reports that it tested nothing.
+- **axe-core** is evaluated through the browser's automation protocol and not as a `<script>` element, so a page Content-Security-Policy does not block it. If axe-core still cannot run on a page (for example the page locks `window.axe`), the axe checks are reported as untested for that page, not as an accessibility failure.
+
 ## 3. Zero-tolerance browser and accessibility probes
 
 Across every audited viewport, light/dark theme, and `forced-colors: active` state, `dsaf runtime` executes specialized checks beyond standard DOM linters:
@@ -52,7 +63,7 @@ Across every audited viewport, light/dark theme, and `forced-colors: active` sta
 ### Rendering, contrast, and layout probes
 
 - **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and boundary contrast (`>= 3.0:1` on form inputs and icon-only controls per WCAG `1.4.11`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds; text-labeled buttons and link buttons rely on their text label and emit an advisory `Finish`-tier note when border/fill contrast is below `3.0:1`.
-- **Disabled control hover and cursor checks (`dsaf/runtime-disabled-hover`, `dsaf/runtime-disabled-cursor`):** Forces `:hover` on `:disabled` and `[aria-disabled="true"]` controls via Chrome DevTools Protocol (`CSS.forcePseudoState`) to confirm zero painted style changes, and hit-tests coordinates via `document.elementFromPoint` to catch misleading `cursor: pointer` styling on disabled controls.
+- **Disabled control hover and cursor checks (`dsaf/runtime-disabled-hover`, `dsaf/runtime-disabled-cursor`):** Forces `:hover` on `:disabled` and `[aria-disabled="true"]` controls via Chrome DevTools Protocol (`CSS.forcePseudoState`, Chromium only) to confirm zero painted style changes, and hit-tests coordinates via `document.elementFromPoint` to catch misleading `cursor: pointer` styling on disabled controls.
 - **Windows High Contrast / Forced Colors (`dsaf/runtime-forced-colors`):** Emulates `forced-colors: active` to confirm interactive controls and focus indicators retain visible boundaries and outlines.
 - **Zoom, 400% reflow, RTL, and mobile target checks:** Tests `200%` text scaling (`720x450`) and `375px` mobile checks by default, opt-in `320px` 400% reflow (`--reflow-400`) and extended viewports (`--extended-viewports` adding `320x640` and `1920x1080`), automatic right-to-left directional layout checks when a page sets `dir="rtl"` (static checking uses `--rtl` on `dsaf check`/`audit`/`hook check`), `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
 - **One-off inconsistent component variants (`N-of-1` clusters):** Collects rendered button and input signatures (`height`, `borderRadius`, `fontSize`, `borderWidth`) across pages to surface fragmented one-off implementations.

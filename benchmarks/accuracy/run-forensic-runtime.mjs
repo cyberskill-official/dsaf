@@ -2,22 +2,32 @@
 // Run the runtime (browser) verifier on the hand-labelled forensic cases and write the
 // "forensicRuntime" section of the scorecard. Needs Playwright (and axe-core for the
 // axe/* expectations) resolvable from the repo or NODE_PATH.
-//   node benchmarks/accuracy/run-forensic-runtime.mjs [--check]
-// --check writes nothing and exits 1 if fewer defects are detected with the expected rule, or fewer clean controls
-// pass, than in the committed scorecard.
+//   node benchmarks/accuracy/run-forensic-runtime.mjs [--browser chromium|webkit|firefox] [--check]
+// --browser picks the engine (default chromium); every engine but chromium has its own scorecard section
+// ("forensicRuntimeWebkit", ...), because a probe that needs Chromium's DevTools protocol is expected to miss there.
+// --check writes nothing and exits 1 if a defect detected with the expected rule, or a passing clean control, in the
+// committed scorecard is not one now.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HERE, REPO, dsafVersion, readScorecard, writeSection } from "./lib.mjs";
+import { HERE, REPO, caseRegressions, dsafVersion, readScorecard, writeSection } from "./lib.mjs";
 
 const argv = process.argv.slice(2);
 let check = false;
-for (const a of argv) {
+let browser = "chromium";
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
   if (a === "--check") {
     check = true;
+  } else if (a === "--browser") {
+    browser = argv[++i];
+    if (!["chromium", "webkit", "firefox"].includes(browser)) {
+      console.error("--browser needs chromium, webkit or firefox");
+      process.exit(2);
+    }
   } else if (a === "-h" || a === "--help") {
-    console.log("Usage: node benchmarks/accuracy/run-forensic-runtime.mjs [--check] [--help]");
+    console.log("Usage: node benchmarks/accuracy/run-forensic-runtime.mjs [--browser chromium|webkit|firefox] [--check] [--help]");
     process.exit(0);
   } else {
     console.error(`Unknown argument: ${a}`);
@@ -33,7 +43,7 @@ const probe = spawnSync(
 if (probe.status !== 0) {
   console.error(
     "run-forensic-runtime: Playwright or axe-core is not installed (require.resolve failed from the repo root).\n" +
-      "Install them (npm i -D playwright axe-core && npx playwright install chromium) or point NODE_PATH at a node_modules that has both.",
+      `Install them (npm i -D playwright axe-core && npx playwright install ${browser}) or point NODE_PATH at a node_modules that has both.`,
   );
   process.exit(2);
 }
@@ -51,7 +61,7 @@ for (const b of new Set(labels.map((c) => c.runtimeBaseline).filter(Boolean))) {
   const png = join(shots, `${baselines.size}.png`);
   const res = spawnSync(
     process.execPath,
-    [join(REPO, "bin", "dsaf.mjs"), "runtime", inForensic(b), "--screenshot", png, "--fail-on", "none"],
+    [join(REPO, "bin", "dsaf.mjs"), "runtime", inForensic(b), "--browser", browser, "--screenshot", png, "--fail-on", "none"],
     { encoding: "utf8", env: { ...process.env, DSAF_PROFILE: "", DSAF_NO_UPDATE_CHECK: "1" } }
   );
   if (res.status !== 0 || !existsSync(png)) {
@@ -70,7 +80,7 @@ function runtime(path, profile) {
   return new Promise((resolve, reject) => {
     const p = spawn(
       process.execPath,
-      [join(REPO, "bin", "dsaf.mjs"), "runtime", inForensic(path), "--json", "--profile", profile, ...extraArgs.get(path)],
+      [join(REPO, "bin", "dsaf.mjs"), "runtime", inForensic(path), "--browser", browser, "--json", "--profile", profile, ...extraArgs.get(path)],
       { env: { ...process.env, DSAF_NO_UPDATE_CHECK: "1" } }
     );
     activeChildren.add(p);
@@ -205,12 +215,13 @@ const line = (t) =>
   `${t.detected}/${t.defectCases} detected with the expected rule, ${t.otherRule} by another rule, ${t.missed} missed; ` +
   `clean controls passing ${t.cleanPassingStrict}/${t.clean} (strict), ${t.cleanPassingDefault}/${t.clean} (default)`;
 
+const section = browser === "chromium" ? "forensicRuntime" : `forensicRuntime${browser[0].toUpperCase()}${browser.slice(1)}`;
 if (!check) {
-  writeSection("forensicRuntime", { dsafVersion: dsafVersion(), totals, cases });
-  console.log(`Forensic runtime: ${line(totals)}`);
+  writeSection(section, { dsafVersion: dsafVersion(), browser, totals, cases });
+  console.log(`Forensic runtime (${browser}): ${line(totals)}`);
   console.log("Wrote benchmarks/accuracy/scorecard.json and SCORECARD.md");
 } else {
-  const old = readScorecard().forensicRuntime;
+  const old = readScorecard()[section];
   if (
     !old ||
     !Number.isFinite(old.totals?.detected) ||
@@ -224,7 +235,7 @@ if (!check) {
     old.totals.clean <= 0 ||
     !Array.isArray(old.cases)
   ) {
-    console.error("--check: scorecard.json is missing valid numeric 'forensicRuntime.totals' fields or 'cases' array. Run without --check first.");
+    console.error(`--check: scorecard.json is missing valid numeric '${section}.totals' fields or 'cases' array. Run without --check first.`);
     process.exit(1);
   }
   console.log(`committed: ${line(old.totals)}`);
@@ -241,8 +252,15 @@ if (!check) {
   if (totals.clean > 0 && old.totals.clean > 0 && totals.cleanPassingDefault / totals.clean < old.totals.cleanPassingDefault / old.totals.clean) {
     worse.push(`cleanPassingDefault rate ${old.totals.cleanPassingDefault}/${old.totals.clean} -> ${totals.cleanPassingDefault}/${totals.clean}`);
   }
+  worse.push(
+    ...caseRegressions(old.cases, cases, [
+      ["no longer detected with the expected rule", (c) => c.expected === "fail" && c.result === "detected"],
+      ["clean control no longer passes at strict", (c) => c.expected === "clean" && c.strict === "pass"],
+      ["clean control no longer passes at the default profile", (c) => c.expected === "clean" && c.default === "pass"],
+    ]),
+  );
   if (worse.length) {
-    console.error(`ACCURACY REGRESSION: ${worse.join("; ")}`);
+    console.error(`ACCURACY REGRESSION (${browser}):\n${worse.map((w) => `  - ${w}`).join("\n")}`);
     for (const c of cases) {
       const o = old.cases.find((x) => x.path === c.path);
       if (c.expected === "fail" && c.result !== "detected" && o?.result === "detected") console.error(`  ${c.path}: expected ${c.rules.join(",")}, reported ${c.reported.join(",") || "nothing"}`);
@@ -251,5 +269,5 @@ if (!check) {
     process.exit(1);
   }
   const same = JSON.stringify(totals) === JSON.stringify(old.totals);
-  console.log(same ? "Matches the committed scorecard." : "Result differs from the committed scorecard and is not worse. Refresh it: node benchmarks/accuracy/run-forensic-runtime.mjs");
+  console.log(same ? "Matches the committed scorecard." : `Result differs from the committed scorecard and is not worse. Refresh it: node benchmarks/accuracy/run-forensic-runtime.mjs${browser === "chromium" ? "" : ` --browser ${browser}`}`);
 }

@@ -50,9 +50,9 @@ A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROT
 
 | Command | Result without Playwright |
 |---|---|
-| `dsaf runtime`, `dsaf inspect` | Exits `2` with `Playwright not found`. |
-| `dsaf runtime` without `axe-core` | Runs the other probes and prints a warning on stderr. The axe-core WCAG checks do not run, so the report is `coverageStatus: "partial"`, each page lists the `axe` probe under `needsReview`, and a passing page reads `PASS (incomplete: axe-core not installed)`. The exit code does not change. |
-| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` with `--fail-on-soft-skip` or on protected branches). |
+| `dsaf runtime`, `dsaf inspect` | Exits `2` with `Playwright not found`, or when the browser is not installed. A browser that is installed but fails to start (for example a sandbox or profile error) exits `3`: nothing was audited, and the invocation is not at fault. |
+| `dsaf runtime` without `axe-core` | Runs the other probes and prints a warning on stderr. The axe-core WCAG checks do not run, so the report is `coverageStatus: "partial"`, each page lists the `axe` probe under `needsReview`, and a passing page reads `PASS (incomplete: axe-core not installed)`. The exit code does not change. The same holds, per page, when axe-core is installed but cannot run on a page, or when a probe needs a browser engine other than the one in use. |
+| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` (`3` when the browser is installed but fails to start) unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` with `--fail-on-soft-skip` or on protected branches). |
 
 ## 3. Coverage reporting (`files` and `coverageStatus`)
 
@@ -95,8 +95,8 @@ Expressions resolved only at runtime (props, component state, function calls, co
 
 | Command | Exit `0` | Exit `1` | Exit `2` | Exit `3` |
 |---|---|---|---|---|
-| `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error, Playwright missing, or the browser cannot be launched or the `--cdp` endpoint reached | Incomplete execution, including a target that could not be loaded (see below) |
-| `dsaf inspect <target>` | Element inspected cleanly | Target element not found | Usage/input error or Playwright missing | Incomplete execution |
+| `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error, Playwright or the browser not installed, or the `--cdp` endpoint not reachable | Incomplete execution: the browser failed to start, or a target could not be loaded or did not finish in time (see below) |
+| `dsaf inspect <target>` | Element inspected cleanly | Target element not found | Usage/input error, or Playwright or the browser not installed | Incomplete execution: the browser failed to start, or the page did not finish within `--target-timeout` |
 | `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input, I/O, or config policy error | Internal runtime error |
 | `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input or I/O error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) or internal runtime error |
 | `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input or I/O error | Internal runtime error |
@@ -113,7 +113,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 | `dsaf <command> --self-test` | Self-test passed | Self-test failed | Usage error, or the command's self-test suite is not installed: the suites are not part of the published package, so run them from a repository checkout | - |
 
-A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed, page crashed) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code. A runtime run with an unanalysed target always has `allPassed: false`.
+A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, navigation timeout, page closed, page crashed) or that has not finished within `--target-timeout` (default 120 seconds; `DSAF_TARGET_TIMEOUT` sets it, also for `dsaf check` and `dsaf audit`) does not stop the run: the other targets are still audited and the report is still written. The failed target is listed in `unanalysedTargets` with its `reason`, appears under `needsReview` as `dsaf/runtime-check-failed`, and the report has `coverageStatus: "incomplete"`. The run then exits `3`, even when the pages that were audited passed or failed the gate. With `--cdp` the single attached tab is the whole run, so its errors keep their usual exit code; only the `--target-timeout` limit is reported as an unanalysed target there too. A runtime run with an unanalysed target always has `allPassed: false`.
 
 `dsaf check` and `dsaf audit` with `--url`, `--routes` or `--storybook` follow the same rule: when a runtime target cannot be loaded, the run exits `3` with `ciVerdict.status: "incomplete"`, ahead of a gate failure (`1`). Every report is still written, and `summary.runtime.unanalysedTargets`, `summary.runtime.coverageStatus` and `summary.runtime.needsReview` name what was not analysed. The text output reads `DSAF Check (INCOMPLETE)` and `audit-summary.md` reads `Pipeline Status: INCOMPLETE`.
 

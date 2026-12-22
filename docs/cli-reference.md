@@ -31,7 +31,7 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 
 | Command | Usage & description |
 |---|---|
-| `runtime` | `dsaf runtime (<target-or-url>... \| --cdp <port\|url> [--target <match>] \| --storybook <url\|index.json> \| --wiring-before <a> --wiring-after <b>) [options]` — Launches Playwright verification across Chromium, Firefox, or WebKit (`--browser`), viewports (`--extended-viewports`), `--actions`, `--brand`, `--routes`, `--mask`, `--shard`, `--concurrency`, `--lighthouse`, `--no-sandbox`, and `--same-origin-only` (`<target-or-url>` and `--cdp` are mutually exclusive). |
+| `runtime` | `dsaf runtime (<target-or-url>... \| --cdp <port\|url> [--target <match>] \| --storybook <url\|index.json> \| --wiring-before <a> --wiring-after <b>) [options]` — Launches Playwright verification in Chromium, or in WebKit or Firefox with `--browser` ([what each engine covers](browser-verification.md#browser-engines)), viewports (`--extended-viewports`), `--actions`, `--brand`, `--routes`, `--mask`, `--shard`, `--concurrency`, `--target-timeout`, `--lighthouse`, `--no-sandbox`, and `--same-origin-only` (`<target-or-url>` and `--cdp` are mutually exclusive). |
 | `inspect` | `dsaf inspect (<target-or-url> \| --cdp <port\|url> [--target <match>]) [--selector <selector>] [--patch <css>] [--interactive] [--json]` — Inspects a single live DOM element or primary landmark/control (piercing open Shadow DOM) for box model, typography, WCAG contrast, CSS variables, and ARIA state (`<target-or-url>` and `--cdp` are mutually exclusive). |
 | `craft-slop` | `dsaf craft-slop <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json]` — Evaluates deterministic visual craft checks (concentric radii, sibling control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
@@ -128,6 +128,7 @@ As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a pub
 | `DSAF_MAX_FILE_BYTES` | Overrides the per-file byte size limit (default `1000000`), including in the generated `check-design-discipline.mjs` guardrail checker, where `0` disables the limit. |
 | `DSAF_FAIL_ON_SKIPPED=1` | Makes the generated `check-design-discipline.mjs` checker exit `1` when it skips an in-scope file. Every skipped file is listed on `DSAF_DISCIPLINE_SKIPPED` output with its path and reason (too large, binary, minified, or unreadable) whether or not this is set. |
 | `DSAF_FILE_TIMEOUT_MS` | Overrides the per-file analysis timeout in milliseconds (default `10000`). |
+| `DSAF_TARGET_TIMEOUT=<seconds>` | Time limit for one page in a browser run (default `120`, `0` turns it off; `--target-timeout` on `dsaf runtime` and `dsaf inspect`). Also applies to the browser part of `dsaf check` and `dsaf audit`. |
 | `DSAF_NO_SANDBOX=1` | Starts Chromium without its operating system sandbox (equivalent to `--no-sandbox`). |
 | `DSAF_CACHE_KEY` | Explicit cache namespace key for sharing `--cache` entries across Continuous Integration runners. |
 | `DSAF_UPDATE_CACHE`, `DSAF_UPDATE_CACHE_DIR` | Overrides the file or directory path for `~/.dsaf/update-check.json`. |

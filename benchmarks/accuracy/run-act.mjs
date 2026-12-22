@@ -3,8 +3,7 @@
 //   node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check]
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ACT_ASSETS as ASSETS, ACT_COMMIT, ACT_REPO, HERE, dsafVersion, fetchCorpus, readScorecard, staticCheck, writeSection } from "./lib.mjs";
-
+import { ACT_ASSETS as ASSETS, ACT_COMMIT, ACT_REPO, HERE, dsafVersion, fetchCorpus, notIn, readScorecard, staticCheck, writeSection } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 let check = false;
@@ -54,6 +53,8 @@ const rules = Object.keys(map)
     const r = byRule.get(act);
     if (!r) throw new Error(`act-map.json names ACT rule ${act}, which has no HTML test case`);
     const hit = (c) => c.rules.some((id) => map[act].dsaf.includes(id));
+    // Detected by a mapped rule at Floor, the only tier that blocks the default gate. `hit` counts any tier.
+    const gateHit = (c) => c.gating.some((id) => map[act].dsaf.includes(id));
     const failed = r.cases.filter((c) => c.expected === "failed");
     const clean = r.cases.filter((c) => c.expected !== "failed");
     const detected = failed.filter(hit);
@@ -69,29 +70,31 @@ const rules = Object.keys(map)
       basis: map[act].basis,
       verdict,
       failedDetected: detected.length,
+      failedDetectedGating: failed.filter(gateHit).length,
       failedTotal: failed.length,
       falsePositives: fp.length,
       cleanTotal: clean.length,
       missedCases: failed.filter((c) => !hit(c)).map((c) => c.testcaseTitle).sort(),
+      gateMissedCases: failed.filter((c) => !gateHit(c)).map((c) => c.testcaseTitle).sort(),
       falsePositiveCases: fp.map((c) => c.testcaseTitle).sort(),
     };
   });
 
 const tally = (rs) => {
-  const t = { mapped: rs.length, consistent: 0, partial: 0, inconsistent: 0, inconsistentGating: 0, none: 0, failedDetected: 0, failedTotal: 0, falsePositives: 0, cleanTotal: 0 };
+  const t = { mapped: rs.length, consistent: 0, partial: 0, inconsistent: 0, inconsistentGating: 0, none: 0, failedDetected: 0, failedDetectedGating: 0, failedTotal: 0, falsePositives: 0, cleanTotal: 0 };
   for (const r of rs) {
     t[r.verdict]++;
     if (r.verdict === "inconsistent" && r.gates) t.inconsistentGating++;
-    for (const k of ["failedDetected", "failedTotal", "falsePositives", "cleanTotal"]) t[k] += r[k];
+    for (const k of ["failedDetected", "failedDetectedGating", "failedTotal", "falsePositives", "cleanTotal"]) t[k] += r[k];
   }
   return t;
 };
 
-const all = cases.map((t, i) => ({ expected: t.expected, ...results[i] }));
+const all = cases.map((t, i) => ({ expected: t.expected, id: `${t.ruleId} ${t.testcaseTitle}`, ...results[i] }));
 const cleanPages = all.filter((c) => c.expected !== "failed");
 const blockers = new Map();
-// Counts every rule reported on a clean page that does not pass (Finish-tier rules included).
-for (const c of cleanPages.filter((c) => !c.passed)) for (const id of c.rules) blockers.set(id, (blockers.get(id) || 0) + 1);
+// Only the Floor rules on a clean page that does not pass: a Reflex or Finish rule reported there blocks nothing.
+for (const c of cleanPages.filter((c) => !c.passed)) for (const id of c.gating) blockers.set(id, (blockers.get(id) || 0) + 1);
 const count = (e) => all.filter((c) => c.expected === e).length;
 const cleanPagesPassing = cleanPages.filter((c) => c.passed).length;
 
@@ -104,6 +107,7 @@ const act = {
     cleanPassShare: cleanPages.length > 0 ? +(cleanPagesPassing / cleanPages.length).toFixed(4) : 0,
     allPagesPassing: all.filter((c) => c.passed).length,
     topBlockers: [...blockers].map(([rule, pages]) => ({ rule, pages })).sort((a, b) => b.pages - a.pages || (a.rule < b.rule ? -1 : 1)).slice(0, 5),
+    blockedCleanPages: cleanPages.filter((c) => !c.passed).map((c) => c.id).sort(),
   },
   totals: tally(rules),
   byBasis: { name: tally(rules.filter((r) => r.basis === "name")), meaning: tally(rules.filter((r) => r.basis === "meaning")) },
@@ -161,12 +165,25 @@ if (!check) {
     );
   }
   if (act.gate.cleanPassShare < old.gate.cleanPassShare) worse.push(`clean-page pass share ${old.gate.cleanPassShare} -> ${act.gate.cleanPassShare}`);
+  // Per case, so a detection lost on one page cannot hide behind one gained on another (totals unchanged).
+  const unscored = notIn(old.rules.map((r) => r.act), rules.map((r) => r.act));
+  if (unscored.length) worse.push(`ACT rules no longer scored: ${unscored.join(", ")}`);
+  for (const r of rules) {
+    const o = old.rules.find((x) => x.act === r.act);
+    if (!o || !Array.isArray(o.missedCases) || !Array.isArray(o.falsePositiveCases)) continue;
+    const lost = notIn(r.missedCases, o.missedCases);
+    if (lost.length) worse.push(`${r.act} ${r.dsafRules.join(",")}: no longer detected: ${lost.join(", ")}`);
+    const lostGate = Array.isArray(o.gateMissedCases) ? notIn(notIn(r.gateMissedCases, o.gateMissedCases), lost) : [];
+    if (lostGate.length) worse.push(`${r.act} ${r.dsafRules.join(",")}: no longer detected at Floor: ${lostGate.join(", ")}`);
+    const newFp = notIn(r.falsePositiveCases, o.falsePositiveCases);
+    if (newFp.length) worse.push(`${r.act} ${r.dsafRules.join(",")}: new false positive: ${newFp.join(", ")}`);
+  }
+  if (Array.isArray(old.gate.blockedCleanPages)) {
+    const newBlocked = notIn(act.gate.blockedCleanPages, old.gate.blockedCleanPages);
+    if (newBlocked.length) worse.push(`clean pages newly blocked by the gate: ${newBlocked.slice(0, 20).join(", ")}${newBlocked.length > 20 ? ` and ${newBlocked.length - 20} more` : ""}`);
+  }
   if (worse.length) {
-    console.error(`ACCURACY REGRESSION: ${worse.join("; ")}`);
-    for (const r of rules) {
-      const o = old.rules.find((x) => x.act === r.act);
-      if (r.verdict === "inconsistent" && o?.verdict !== "inconsistent") console.error(`  ${r.act} ${r.dsafRules.join(",")}: false positives on ${r.falsePositiveCases.join(", ")}`);
-    }
+    console.error(`ACCURACY REGRESSION:\n${worse.map((w) => `  - ${w}`).join("\n")}`);
     process.exit(1);
   }
   if (JSON.stringify(act) !== JSON.stringify(old)) console.log("Result differs from the committed scorecard and is not worse. Refresh it: node benchmarks/accuracy/run-act.mjs");

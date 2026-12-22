@@ -40,7 +40,7 @@ hero:
 <article class="dsaf-feature">
 <p class="dsaf-overline">Browsers</p>
 <h3><a href="/browser-verification.html">Browser verification</a></h3>
-<p>Audit live pages and Storybook stories in Chromium, Firefox and WebKit for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts and visual craft.</p>
+<p>Audit live pages and Storybook stories in a real browser (Chromium by default, WebKit or Firefox on request) for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts and visual craft.</p>
 </article>
 <article class="dsaf-feature">
 <p class="dsaf-overline">Policy</p>
@@ -191,6 +191,8 @@ DSAF's rendered browser verification engine (`dsaf runtime`) is evaluated reprod
 | QualWeb 0.9.5 | 20 | 6 | 0.563 |
 | HTML_CodeSniffer 2.5.1 (1 page not scored) | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
+
+The 21 forensic pages decide this ranking, and they are not a blind test: they come from a benchmark of DSAF `0.18.0`, and the rules were later fixed against them. The label notes show that `0.18.0` missed the expected rule on at least 5 of the 21 and wrongly reported at least 2 of the 5 clean pages of that set. On the 47 ACT pages alone DSAF ranks third of eight by F1.
 
 See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, strict-versus-loose tables, static scorecard results, and methodology limits.
 

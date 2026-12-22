@@ -1,0 +1,195 @@
+{
+  "date": "2026-12-22",
+  "corpus": [
+    {
+      "repo": "gothinkster/react-redux-realworld-example-app",
+      "commit": "ee72eba4056392c95a27bc48d385d3f54ba38a18",
+      "framework": "react",
+      "license": "MIT",
+      "paths": ["public/index.html","src"],
+      "files": {
+        "analysed": 39,
+        "excluded": 0,
+        "skipped": 0,
+        "failed": 0
+      },
+      "floorFindings": 3
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "commit": "d461064469586211b0d9c87457e47093e8e6116e",
+      "framework": "vue",
+      "license": "MIT",
+      "paths": ["index.html","src"],
+      "files": {
+        "analysed": 33,
+        "excluded": 0,
+        "skipped": 0,
+        "failed": 0
+      },
+      "floorFindings": 9
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "commit": "a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c",
+      "framework": "angular",
+      "license": "MIT",
+      "paths": ["src"],
+      "files": {
+        "analysed": 54,
+        "excluded": 6,
+        "skipped": 0,
+        "failed": 0
+      },
+      "floorFindings": 4
+    },
+    {
+      "repo": "sveltejs/realworld",
+      "commit": "df796708040f5200ec572b28ab7f88ecee5794dd",
+      "framework": "svelte",
+      "license": "MIT",
+      "paths": ["src","static"],
+      "files": {
+        "analysed": 42,
+        "excluded": 0,
+        "skipped": 0,
+        "failed": 0
+      },
+      "floorFindings": 1
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "commit": "59c77d038f47758417119c28d840025caa9aac6d",
+      "framework": "vue",
+      "license": "MIT",
+      "paths": ["resources/css","resources/js"],
+      "files": {
+        "analysed": 31,
+        "excluded": 0,
+        "skipped": 0,
+        "failed": 0
+      },
+      "floorFindings": 16
+    }
+  ],
+  "totals": {
+    "findings": 33,
+    "tp": 28,
+    "fp": 4,
+    "unsure": 1,
+    "unlabelled": 0,
+    "precision": 0.875
+  },
+  "rules": {
+    "dsaf/a11y-button-name": {
+      "findings": 2,
+      "tp": 2,
+      "fp": 0,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 1
+    },
+    "dsaf/a11y-click-events-have-key-events": {
+      "findings": 7,
+      "tp": 4,
+      "fp": 3,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 0.571
+    },
+    "dsaf/a11y-html-has-lang": {
+      "findings": 1,
+      "tp": 1,
+      "fp": 0,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 1
+    },
+    "dsaf/a11y-image-alt": {
+      "findings": 11,
+      "tp": 11,
+      "fp": 0,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 1
+    },
+    "dsaf/a11y-label": {
+      "findings": 6,
+      "tp": 5,
+      "fp": 1,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 0.833
+    },
+    "dsaf/a11y-link-name": {
+      "findings": 1,
+      "tp": 1,
+      "fp": 0,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 1
+    },
+    "dsaf/a11y-select-name": {
+      "findings": 4,
+      "tp": 4,
+      "fp": 0,
+      "unsure": 0,
+      "unlabelled": 0,
+      "precision": 1
+    },
+    "dsaf/no-outline-none-naked": {
+      "findings": 1,
+      "tp": 0,
+      "fp": 0,
+      "unsure": 1,
+      "unlabelled": 0,
+      "precision": null
+    }
+  },
+  "falsePositives": [
+    {
+      "repo": "gothinkster/react-redux-realworld-example-app",
+      "file": "src/components/ListPagination.js",
+      "line": 41,
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<li",
+      "reason": "The <li> only catches the click that bubbles from its child <a class=\"page-link\" href=\"\">, which is focusable and fires click on Enter, so paging works by keyboard."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/Dropdown.vue",
+      "line": 7,
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<div ref=\"dropdown\" style=\"position: absolute; z-index: 99999\" @click.stop=\"show = !autoClose\">",
+      "reason": "The wrapper of the menu content is not a control: it stops propagation and closes the menu when a click bubbles from the links or form controls slotted inside, which are keyboard-operable themselves."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/Dropdown.vue",
+      "line": 6,
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "background: black; opacity: 0.2\" @click=\"show = false\" />",
+      "reason": "A click-outside backdrop: the same action has a keyboard path, because the component closes on Escape through a document keydown listener."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/FileInput.vue",
+      "line": 5,
+      "ruleId": "dsaf/a11y-label",
+      "match": "<input ref=\"file\" type=\"file\" :accept=\"accept\" class=\"hidden\" @change=\"change\" />",
+      "reason": "The input has the Tailwind class hidden (display: none), so it is not focusable and not exposed to assistive technology; the visible Browse button opens it."
+    }
+  ],
+  "unsure": [
+    {
+      "repo": "sveltejs/realworld",
+      "file": "static/conduit-theme.css",
+      "line": 144,
+      "ruleId": "dsaf/no-outline-none-naked",
+      "match": "outline: none;",
+      "reason": "The selector is a:not([href]):focus from a Bootstrap 4 reset; the app has no anchor without href and no tabindex, so nothing focusable matches today, but a focusable placeholder anchor would lose its ring."
+    }
+  ],
+  "unlabelled": [],
+  "staleLabels": ["realworld-apps/angular-realworld-example-app src/app/features/article/pages/editor/editor.component.html dsaf/a11y-click-events-have-key-events | <i class=\"ion-close-round\" (click)=\"removeTag(tag)\"></i>"]
+}

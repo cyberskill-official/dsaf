@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import { evaluateBrandAgainstDesignMd, evaluateConcentricRadius, evaluateGrayOnColor, evaluateMultiPageConsistency, evaluateSiblingControlRhythm, evaluateTypographyCraft, scoreAiSlop } from "./audit-craft-slop.mjs";
 import { RULE_CATALOG } from "./ci-report.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export async function runSelfTest({
   RUNTIME_MODULE_URL,
@@ -115,6 +116,9 @@ export async function runSelfTest({
   isTargetNavigationError,
   runTargetsIsolated,
   runtimeCoverageStatus,
+  markLaunchFailure,
+  tabKeyFor,
+  unavailableProbeNotes,
   runtimeErr,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
@@ -392,6 +396,73 @@ export async function runSelfTest({
       await assert.rejects(runTargetsIsolated(["a", "bug"], async (t) => { if (t === "bug") throw new TypeError("x is undefined"); }), TypeError);
       await assert.rejects(runTargetsIsolated(["down"], fakeAudit, { isolate: false }), /ERR_CONNECTION_REFUSED/, "--cdp keeps failing the whole run");
     }
+    // R14-runtime-1: axe-core that could not run on a page is missing coverage (review + "partial"), never a Floor finding.
+    {
+      const pc = buildProbeCoverage({ checks: [{}] }, { axeAvailable: true, axeError: "page.evaluate: boom" });
+      const axe = pc.find((c) => c.probe === "axe");
+      assert.deepEqual(axe.skipped, [{ reason: "axe-core could not run on this page (page.evaluate: boom)", unavailable: true }], "R14-runtime-1");
+      const review = probeCoverageNeedsReview(pc, "a.html");
+      assert.ok(review.some((r) => r.ruleId === "axe/*" && /could not run/.test(r.message) && /not a pass/.test(r.message)), "R14-runtime-1: surfaced for review");
+      const file = { file: "a.html", passed: true, pageErrors: [], consoleErrors: [], webVitals: null, hiddenOverlaysCount: 0, pixelBehind: [], checks: [], probeCoverage: pc };
+      assert.deepEqual(unavailableProbeNotes(file), ["axe: axe-core could not run on this page (page.evaluate: boom)"]);
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [file] }), "partial", "R14-runtime-1: coverage is partial");
+      const lines = formatRuntimeTextLines({ axeLoaded: true, coverageStatus: "partial", files: [file], allPassed: true });
+      assert.ok(lines[0].includes("PASS (incomplete: axe: axe-core could not run on this page"), lines[0]);
+      assert.ok(lines.some((l) => l.startsWith("AUDIT_RUNTIME_INCOMPLETE (axe: axe-core could not run")), lines.join("\n"));
+    }
+    // R14-runtime-2: a probe the browser engine cannot drive is reported, with what went untested, and is never a silent pass.
+    {
+      const noCdp = (eligibleCount) => buildProbeCoverage({ disabledAudit: { hoverViaCdp: { available: false, eligibleCount, testedCount: 0 } } }, {}).find((c) => c.probe === "disabledHover");
+      assert.deepEqual(noCdp(2).skipped, [{ reason: "forcing :hover needs a CDP session, which only Chromium provides", count: 2, unavailable: true }], "R14-runtime-2");
+      assert.equal(probeCoverageNeedsReview([noCdp(2)], "a.html").length, 1, "R14-runtime-2: disabled controls nobody hovered go to review");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{ probeCoverage: [noCdp(2)] }] }), "partial");
+      assert.equal(noCdp(null).skipped.length, 1, "R14-runtime-2: an unknown count is not treated as nothing to test");
+      assert.deepEqual(noCdp(0).skipped, [], "R14-runtime-2: no disabled control on the page means nothing went untested");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{ probeCoverage: [noCdp(0)] }] }), "complete");
+      const kt = buildProbeCoverage({ wcag22Probes: { keyboardTrap: { eligibleCount: 5, testedCount: 0, unavailable: true, skippedReason: "the Tab key did not move focus" } } }, {}).find((c) => c.probe === "keyboardTrap");
+      assert.equal(kt.skipped[0].unavailable, true, "R14-runtime-2: a Tab order the browser would not walk is untested");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{ probeCoverage: [kt] }] }), "partial");
+      const pageOn = (name) => ({ context: () => ({ browser: () => ({ browserType: () => ({ name: () => name }) }) }) });
+      assert.equal(tabKeyFor(pageOn("webkit"), "darwin"), "Alt+Tab", "R14-runtime-2: Safari reaches links and buttons with Option+Tab only");
+      assert.equal(tabKeyFor(pageOn("webkit"), "linux"), "Tab");
+      assert.equal(tabKeyFor(pageOn("chromium"), "darwin"), "Tab");
+      assert.equal(tabKeyFor({}, "darwin"), "Tab");
+    }
+    // R14-runtime-3: a target past its deadline is closed and reported as not analysed, even when its audit never settles.
+    {
+      let closed = 0;
+      const done = [];
+      const hangAudit = (t, i, ctl) => {
+        if (t !== "hang") return Promise.resolve(done.push(t));
+        ctl.onExpire = () => closed++;
+        return new Promise(() => {}); // a blocked main thread: no evaluate ever returns
+      };
+      for (const isolate of [true, false]) {
+        closed = 0;
+        done.length = 0;
+        const t0 = Date.now();
+        const un = await runTargetsIsolated(["a", "hang", "b"], hangAudit, { concurrency: 1, isolate, deadlineMs: 200 });
+        assert.ok(Date.now() - t0 < budgetMs(2000), "R14-runtime-3: the deadline bounds the run");
+        assert.deepEqual(un.map((u) => [u.index, u.target]), [[1, "hang"]], "R14-runtime-3");
+        assert.match(un[0].reason, /not finished after 0s \(--target-timeout\)/);
+        assert.equal(closed, 1, "R14-runtime-3: the page is closed once");
+        assert.deepEqual(done, ["a", "b"], "R14-runtime-3: the other targets still run");
+      }
+      let expiredSeen = null;
+      await runTargetsIsolated(["slow"], async (t, i, ctl) => { await new Promise((r) => setTimeout(r, 120)); expiredSeen = ctl.expired; }, { deadlineMs: 20 });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(expiredSeen, true, "R14-runtime-3: a late audit can see that it must not publish a result");
+      assert.deepEqual(await runTargetsIsolated(["a"], hangAudit, { deadlineMs: 60_000 }), [], "a finished target leaves no timer behind");
+      assert.equal(parseArgs(["page.html"]).targetTimeoutMs, 120_000, "R14-runtime-3: default deadline");
+      assert.equal(parseArgs(["page.html", "--target-timeout", "5"]).targetTimeoutMs, 5000);
+      assert.equal(parseArgs(["page.html", "--target-timeout", "0"]).targetTimeoutMs, 0, "0 turns the deadline off");
+      assert.throws(() => parseArgs(["page.html", "--target-timeout", "soon"]), /Invalid --target-timeout/);
+      assert.throws(() => parseArgs(["page.html", "--target-timeout", "-1"]), /Invalid --target-timeout|target-timeout/);
+    }
+    // R14-runtime-6: a browser that is there but does not start is an incomplete run (3); a missing one is a setup error (2).
+    assert.equal(markLaunchFailure(new Error("browserType.launch: Failed to launch the browser process.")).exitCode, 3, "R14-runtime-6");
+    assert.equal(markLaunchFailure(new Error("browserType.launch: Executable doesn't exist at x")).exitCode, undefined, "R14-runtime-6: not installed keeps exit 2");
+    assert.equal(markLaunchFailure(new Error("Playwright Firefox engine is unavailable")).exitCode, undefined);
     // B4b/B4c (0.18.1): reversible down-event effects pass, undecidable ones go to review; UA-painted inputs keep their boundary.
     {
       const pcRes = evaluatePointerCancellation([
@@ -2414,6 +2485,69 @@ export async function runSelfTest({
           assert.equal(allDown.files.length, 0);
           assert.equal(allDown.allPassed, false, "no page analysed is never a pass");
           assert.ok(!/AUDIT_RUNTIME_ALL_PASSED/.test(allDownRes.stdout), allDownRes.stdout);
+        }
+      }
+      if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        // R14-runtime-4: a page Content-Security-Policy does not keep axe-core out, and an axe-core that cannot run is
+        // missing coverage, not an accessibility failure. A stub stands in for axe-core so the test needs no install.
+        const cspDir = join(scratch, "r14-csp");
+        mkdirSync(cspDir, { recursive: true });
+        const cspHtml = join(cspDir, "index.html");
+        writeFileSync(
+          cspHtml,
+          `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self'"><title>CSP</title></head><body><main><h1 style="color:#0f172a;">CSP</h1></main></body></html>\n`
+        );
+        const stubAxe = join(cspDir, "stub-axe.js");
+        writeFileSync(stubAxe, 'window.axe = { run: async () => ({ violations: [{ id: "r14-stub", impact: "serious", help: "stub", helpUrl: "", tags: ["wcag2a"], nodes: [{ target: ["h1"] }] }], incomplete: [] }) };\n');
+        const brokenAxe = join(cspDir, "broken-axe.js");
+        writeFileSync(brokenAxe, 'throw new Error("r14 broken axe");\n');
+        const cspRun = (axeFile, out) => spawnSync(process.execPath, [rtSelfPath, cspHtml, "--skip-shell-check", "--no-timestamp", "--axe", axeFile, "--out", join(cspDir, out)], { encoding: "utf8" });
+        const cspRes = cspRun(stubAxe, "csp.json");
+        if (!/Executable doesn't exist|Playwright not found|browserType\.launch/i.test(cspRes.stderr || "")) {
+          const cspJson = JSON.parse(readFileSync(join(cspDir, "csp.json"), "utf8"));
+          const cspRules = cspJson.findings.map((f) => f.ruleId);
+          assert.ok(cspRules.includes("axe/r14-stub"), `R14-runtime-4: axe-core runs on a page whose CSP forbids inline scripts: ${JSON.stringify(cspRules)}`);
+          assert.ok(!cspRules.includes("axe/axe-execution-error"), "R14-runtime-4");
+          assert.equal(cspJson.coverageStatus, "complete");
+          const brokenRes = cspRun(brokenAxe, "broken.json");
+          const brokenJson = JSON.parse(readFileSync(join(cspDir, "broken.json"), "utf8"));
+          assert.equal(brokenRes.status, 0, `R14-runtime-4: axe-core failing to run does not fail the gate: ${brokenRes.stderr}`);
+          assert.ok(!brokenJson.findings.some((f) => f.tier === "floor"), `R14-runtime-4: no Floor finding: ${JSON.stringify(brokenJson.findings)}`);
+          assert.equal(brokenJson.coverageStatus, "partial", "R14-runtime-4: but coverage is partial");
+          assert.ok(brokenJson.needsReview.some((r) => r.ruleId === "axe/*" && /r14 broken axe/.test(r.message)), JSON.stringify(brokenJson.needsReview));
+          assert.match(brokenRes.stdout, /AUDIT_RUNTIME_INCOMPLETE \(axe: axe-core could not run/);
+
+          // R14-runtime-5: a page whose main thread never yields is closed at the deadline and reported as not analysed (exit 3).
+          const hangHtml = join(cspDir, "hang.html");
+          writeFileSync(hangHtml, '<!doctype html><html lang="en"><head><title>Hang</title></head><body><main><h1 style="color:#0f172a;">Hang</h1></main><script>addEventListener("load", () => setTimeout(() => { for (;;) {} }, 50));</script></body></html>\n');
+          const hangT0 = Date.now();
+          const hangRes = spawnSync(process.execPath, [rtSelfPath, hangHtml, "--skip-shell-check", "--no-timestamp", "--target-timeout", "2", "--out", join(cspDir, "hang.json")], { encoding: "utf8", timeout: 120_000 });
+          assert.equal(hangRes.status, 3, `R14-runtime-5: a blocked page exits 3: ${hangRes.status} ${hangRes.signal} ${hangRes.stderr}`);
+          assert.ok(Date.now() - hangT0 < budgetMs(15_000), "R14-runtime-5: the run ends at the deadline, not when the page yields");
+          const hangJson = JSON.parse(readFileSync(join(cspDir, "hang.json"), "utf8"));
+          assert.equal(hangJson.files.length, 0);
+          assert.equal(hangJson.coverageStatus, "incomplete");
+          assert.match(hangJson.unanalysedTargets[0].reason, /not finished after 2s \(--target-timeout\)/);
+          assert.equal(hangJson.allPassed, false);
+
+          // R14-runtime-7: the inspector and the wiring diff load pages of their own; the same deadline ends them.
+          const blockedHtml = join(cspDir, "blocked.html");
+          writeFileSync(blockedHtml, '<!doctype html><html lang="en"><head><title>Blocked</title></head><body><h1>Blocked</h1><script>for (;;) {}</script></body></html>\n');
+          for (const [args, expected] of [
+            [["--inspect", blockedHtml], /not finished after 2s \(--target-timeout\)/],
+            [["--wiring-before", cspHtml, "--wiring-after", blockedHtml], /TARGET wiring diff .*: NOT ANALYSED \(not finished after 2s/],
+          ]) {
+            const r = spawnSync(process.execPath, [rtSelfPath, ...args, "--target-timeout", "2"], { encoding: "utf8", timeout: 120_000 });
+            assert.equal(r.status, 3, `R14-runtime-7: ${args[0]}: ${r.status} ${r.signal} ${r.stderr}`);
+            assert.match(r.stdout + r.stderr, expected, "R14-runtime-7");
+          }
+
+          // R14-runtime-8: a browser binary that dies at launch exits 3, a path with no file exits 2.
+          const launchRun = (exe) => spawnSync(process.execPath, [rtSelfPath, cspHtml, "--json", "--executable-path", exe], { encoding: "utf8" });
+          const dead = launchRun(process.execPath); // node rejects the browser flags and exits
+          assert.equal(dead.status, 3, `R14-runtime-8: ${dead.stderr}`);
+          assert.equal(JSON.parse(dead.stdout).error.exitCode, 3, "R14-runtime-8");
+          assert.equal(launchRun(join(cspDir, "no-such-browser")).status, 2, "R14-runtime-8");
         }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {

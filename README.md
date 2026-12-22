@@ -33,7 +33,7 @@ DSAF unifies four pillars in one framework:
 
 1. **Design Token and Contract Governance:** Validates W3C Design Tokens, light and dark theme parity, role-specific contrast pairs, `DESIGN.md` specifications, and up to 4-way design-to-code triangulation.
 2. **Component Architecture and Adoption Telemetry:** Measures design system component adoption weighted by usage opportunity, property overrides, deprecated property usage, React Server Component barrel safety, and Storybook story coverage.
-3. **Forensic Browser Verification and Visual Craft:** Audits live pages and Storybook stories across Chromium, Firefox, and WebKit for Web Content Accessibility Guidelines (WCAG) 2.2 Level AA compliance, WAI-ARIA behavioral patterns, interactive action states, concentric radii, and control alignment.
+3. **Forensic Browser Verification and Visual Craft:** Audits live pages and Storybook stories in a real browser (Chromium by default, WebKit or Firefox with `--browser`) for Web Content Accessibility Guidelines (WCAG) 2.2 Level AA compliance, WAI-ARIA behavioral patterns, interactive action states, concentric radii, and control alignment.
 4. **Three-Tier Policy Gates and Agent Guardrails:** Enforces blocking (`Floor`), reviewable (`Reflex`), and advisory (`Finish`) tiers via inherited `dsaf.config.json` policies, churn-proof baselines, cryptographic SHA-256 receipts, edit-time hooks, and installable design system agent plugins.
 
 ---
@@ -232,6 +232,7 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Cap SARIF results (default `5000`; `0` for unlimited) with explicit truncation metadata. |
 | `--actions <file.json>` | `runtime` | Audit interactive UI states (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`) with `action:<name>` tagging; `--fail-on-unreachable-action` fails unreachable states. |
 | `--concurrency <n>` | `runtime` | Audit up to `n` rendered pages concurrently (forced to `1` with `--cdp` or `--lighthouse`). |
+| `--target-timeout <seconds>` (or `DSAF_TARGET_TIMEOUT`) | `runtime`, `inspect` | Time limit for one page (default `120`, `0` = none). A page that has not finished is closed and reported as not analysed, exit `3`. |
 | `--no-sandbox` (or `DSAF_NO_SANDBOX=1`) | `runtime`, `inspect` | Disable the Chromium operating system sandbox inside root containers. |
 | `--same-origin-only` | `runtime`, `inspect` | Block navigation outside the initial landing origin (non-web schemes and popups are always blocked). |
 | `--shard <i/n>` | `runtime` | Partition `--storybook` audits into `n` deterministic slices across `--max-stories` (default `8`). |
@@ -256,7 +257,7 @@ While DSAF spans design tokens, component adoption, visual craft, and policy gov
 | HTML_CodeSniffer 2.5.1 (1 page not scored) | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 
-**Scope and limits:** DSAF achieves the highest overall recall and F1 across all 78 pages primarily because the 21 forensic defect pages test rendered interaction and layout behaviors that static or DOM-only scanners do not attempt. On the 47 W3C ACT snippets alone, DSAF detects 24 of 24 defects and ranks third of eight by F1 because additional rendered-page rules fire on minimal fragment HTML. Full methodology, strict vs. loose scoring tables, and reproduction scripts live in [Benchmarks & Accuracy](docs/benchmarks.md), [benchmarks/accuracy/COMPARISON.md](benchmarks/accuracy/COMPARISON.md), [benchmarks/comparison/](benchmarks/comparison/), and the 1,195-case static [accuracy scorecard](benchmarks/accuracy/SCORECARD.md).
+**Scope and limits:** DSAF achieves the highest overall recall and F1 across all 78 pages primarily because the 21 forensic defect pages test rendered interaction and layout behaviors that static or DOM-only scanners do not attempt. These 21 pages are not a blind test: they come from a benchmark of DSAF `0.18.0`, and the rules were later fixed against them. The label notes show that `0.18.0` missed the expected rule on at least 5 of the 21 and wrongly reported at least 2 of the 5 clean pages of that set. On the 47 W3C ACT snippets alone, DSAF detects 24 of 24 defects and ranks third of eight by F1 because additional rendered-page rules fire on minimal fragment HTML. Full methodology, strict vs. loose scoring tables, and reproduction scripts live in [Benchmarks & Accuracy](docs/benchmarks.md), [benchmarks/accuracy/COMPARISON.md](benchmarks/accuracy/COMPARISON.md), [benchmarks/comparison/](benchmarks/comparison/), and the 1,195-case static [accuracy scorecard](benchmarks/accuracy/SCORECARD.md).
 
 Design-system drift detection (token drift, Tailwind arbitrary values, DTCG token files, component adoption, DESIGN.md) has its own labelled benchmark and CI ratchet in [benchmarks/design-system/](benchmarks/design-system/), with a comparison against other design-system tools, including the tasks where DSAF trails, in [Benchmarks & Accuracy](docs/benchmarks.md).
 
@@ -292,7 +293,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 
 | Command | Purpose |
 |---|---|
-| `dsaf runtime (<target-or-url> \| --cdp <endpoint> \| --storybook <src> \| --wiring-before <a> --wiring-after <b>)` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
+| `dsaf runtime (<target-or-url> \| --cdp <endpoint> \| --storybook <src> \| --wiring-before <a> --wiring-after <b>)` | Audit rendered pages and Storybook builds in Chromium (default), WebKit or Firefox for WCAG contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
 | `dsaf inspect (<target-or-url> \| --cdp <endpoint> [--target <match>])` | Inspect a live element or primary landmark (box model, typography, WCAG contrast, CSS variables, ARIA state) via a positional target/URL or mutually exclusive `--cdp` endpoint (`--selector`, non-destructive `--patch`). |
 | `dsaf craft-slop <snapshot.json>` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
