@@ -60,6 +60,11 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf doctor` warns about hooks and MCP entries (project and user scope) that start a path that no longer exists.
 - The main landmark, page title, page language and heading order rules no longer report something as missing when an include, slot, component or other template output in that place can supply it. Two `<nav>` elements in the branches of one condition no longer need different names.
 - `dsaf inspect` gives `wcagContrast: null` with a reason in more cases where it used to give a wrong number: another layer behind the text that is off screen, has `pointer-events: none`, is inert, or is a `::before` or `::after`; a colour that an animation keeps changing; an element that is not visible at its centre.
+- `--changed-lines` gates a finding in a changed file unless the merge base had it too. This now includes pages that became links, links whose target changed, findings caused by a deletion, and files moved into scope. `hook check --changed` also scans moved submodules and pages behind a changed link.
+- A base ref that names two different commits, such as a tag and a branch of the same name, is an error (exit `2`) for `--changed`, `--changed-lines`, `rules --diff` and `classify-diff --base`. `classify-diff` treats a moved submodule or a changed link as interaction-affecting.
+- A link into an excluded or ignored place is listed as skipped (`symlink-to-excluded`), and fails the run with `--fail-on-unanalysed`.
+- On Linux and macOS a backslash is part of the file name. Such files are now scanned and reported under their own name.
+- `waivers list` shows Floor waivers that the gate does not accept as `rejected`.
 
 ### Hardening and fixes
 
@@ -102,6 +107,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf baseline write` and `--finding-baseline` take linear time on a file with very many findings (80,000 findings: 43 s to 4 s). Existing baselines stay valid. Stylesheets that repeat the same selector thousands of times are checked much faster.
 - MCP tool calls run in their own process whose output goes to stderr, so nothing a tool or its child processes print can corrupt the JSON-RPC stream.
 - `dsaf inspect --patch` measures the state after CSS transitions end; an element with a `transition` used to show no change. `dsaf inspect` waits up to 1.5 seconds for an entrance animation to end, and puts the inline style back under a strict Content Security Policy.
+- Dense output says why a run fails (`GATE|…`) and names the files it did not judge (`NOT_ANALYSED|…`).
+- Git settings in the audited repository no longer change the verdict. On Windows, a `git.exe` committed in the audited repository is not started.
 
 ## v2026.12.15 (2026-12-19)
 
