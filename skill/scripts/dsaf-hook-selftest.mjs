@@ -23,6 +23,7 @@ import { registeredRules } from "./rule-api.mjs";
 import { namedColorsInValue } from "./rules/named-color.mjs";
 import { colorLiteralIn } from "./rules/style-object-color.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { createSections } from "./sections-selftest.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
@@ -81,7 +82,10 @@ export function runSelfTest({
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-hook-test-"));
   process.env.DSAF_CACHE_KEY = "self-test-cache-key"; // keeps the self-test (and the CLIs it spawns) from creating the per-user key file
-  try {
+  process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  // Sections: every one runs even after a failure, and `--filter <id>` runs a part (sections-selftest.mjs).
+  const { section, finish } = createSections();
+  section("dialects", () => {
     // Dialects: Less is scanned as its SCSS projection, PostCSS as CSS, MDX as Astro-style markup. The projections keep
     // every offset, so findings keep their line and column; unsupported types stay "skipped".
     {
@@ -160,20 +164,22 @@ export function runSelfTest({
       assert.deepEqual(collectUiFiles(dialectDir, { skipped: dialectSkipped }).map((f) => f.rel), ["a.less", "b.pcss", "c.postcss", "d.mdx"]);
       assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension"]);
     }
+  });
 
-    // 1. Floor violations & safe non-violations (line-height, :focus:not(:focus-visible))
-    const badCss = join(scratch, "bad.css");
-    writeFileSync(
-      badCss,
-      [
-        ".ok { transition: opacity 150ms ease; line-height: 1.5; max-width: 100%; }",
-        ".ok:focus:not(:focus-visible) { outline: none; }",
-        "/* dsaf-ignore dsaf/no-transition-all -- trying to ignore floor */",
-        ".card { transition: all 200ms; width: 100vw; }",
-        ".btn:focus-visible { outline: 0; }",
-        ".reveal { opacity: 0; }",
-      ].join("\n")
-    );
+  // 1. Floor violations & safe non-violations (line-height, :focus:not(:focus-visible))
+  const badCss = join(scratch, "bad.css");
+  writeFileSync(
+    badCss,
+    [
+      ".ok { transition: opacity 150ms ease; line-height: 1.5; max-width: 100%; }",
+      ".ok:focus:not(:focus-visible) { outline: none; }",
+      "/* dsaf-ignore dsaf/no-transition-all -- trying to ignore floor */",
+      ".card { transition: all 200ms; width: 100vw; }",
+      ".btn:focus-visible { outline: 0; }",
+      ".reveal { opacity: 0; }",
+    ].join("\n")
+  );
+  section("core", () => {
     const badRes = checkFile(badCss, { tier: "floor", displayPath: "bad.css" });
     const ids = new Set(badRes.active.map((f) => f.ruleId));
     assert.ok(ids.has("dsaf/no-transition-all"), "Must flag transition: all");
@@ -364,7 +370,9 @@ export function runSelfTest({
     assert.equal(iTrack.hooks.PostToolUse.length, 1, "Switching to --track-latest must replace the pinned hook entry");
     assert.equal(iTrack.hooks.PostToolUse[0].hooks[0].command, "npx -y @cyberskill/dsaf hook stdin");
     assert.equal(agentHookCommand("cursor"), `npx -y @cyberskill/dsaf@${CI_REPORT_VERSION} hook stdin --format cursor`);
+  });
 
+  section("r14-agent-10", () => {
     // R14-agent-10: `hook install` run again keeps an edited entry like `dsaf setup`: only the pin, a new gate or --local changes it.
     for (const [ag, rel, make] of [
       ["claude", ".claude/settings.json", (post, pre) => ({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: post, timeout: 30 }, { type: "command", command: "echo other" }] }], ...(pre ? { PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: pre, timeout: 9 }] }] } : {}) } })],
@@ -417,7 +425,9 @@ export function runSelfTest({
       assert.deepEqual(read(), three(CI_REPORT_VERSION), `R14-agent-15 ${ag}: both entries stay`);
       assert.equal(inspectDsafHookState(file, ag).configured, true);
     }
+  });
 
+  section("r14-agent-12", () => {
     // R14-agent-12: under pnpm the link in node_modules is written, not the versioned directory it points at.
     {
       const nm = join(scratch, "r14-pnpm/node_modules");
@@ -430,12 +440,16 @@ export function runSelfTest({
       assert.equal(stableInstallPath(join(real, "x.mjs")), join(nm, "@cyberskill/dsaf/x.mjs"));
       assert.equal(stableInstallPath(join(scratch, "x.mjs")), join(scratch, "x.mjs"));
     }
+  });
 
+  section("r14-agent-13", () => {
     // R14-agent-13: vm refuses a fractional limit and one of 2^32 or more, so the scan failed instead of being limited.
     for (const fileTimeoutMs of [2 ** 31, 2 ** 40, 1e300, 60_000.5]) {
       assert.deepEqual(checkTarget(badCss, { tier: "floor", fileTimeoutMs }).counts, checkTarget(badCss, { tier: "floor" }).counts, `R14-agent-13: ${fileTimeoutMs}`);
     }
+  });
 
+  section("r1", () => {
     // 6. Round 1 regressions: nested outline line offset, --btn-transition / border-width: 100vw,
     // static border / box-shadow: none / outline-0, nested .js .reveal, JSX <video> expressions, --tier=all
     const regHookCss = join(scratch, "reg-hook.css");
@@ -477,7 +491,9 @@ export function runSelfTest({
     assert.equal(regTsxRes.counts.reflex, 1, "Must catch hover:bg-[#ef4444] under --tier all");
     assert.equal(parseFlagArgs(["check", ".", "--tier=all"]).flags.tier, "all");
     assert.deepEqual(runHookStdin(JSON.stringify({ tool_input: { file_path: scratch } })), {}, "Directory path in stdin hook must fail open");
+  });
 
+  section("r2", () => {
     // 7. Round 2 regressions: quoted braces, custom-prop & cascade focus order, outline: 0px, nested :has(:is),
     // BEM --tier all, bare focus-visible:ring, transition-all-fast, url(#fade), Array hooks, bare --sarif validation
     const r2Css = join(scratch, "r2-hook.css");
@@ -523,7 +539,9 @@ export function runSelfTest({
     writeFileSync(join(arrHookProj, ".claude/settings.json"), JSON.stringify({ hooks: [] }));
     installAgentHook({ agent: "claude", dir: arrHookProj });
     assert.ok(Array.isArray(JSON.parse(readFileSync(join(arrHookProj, ".claude/settings.json"), "utf8")).hooks.PostToolUse));
+  });
 
+  section("r3", () => {
     // 8. Round 3 regressions: outline shorthand/outline-color, quoted video attrs, &--primary, multiline transition,
     // reveal variants, template className, skips/has boundary, quoted header/url("#fade"), single-file SARIF path
     const r3HookDir = join(scratch, "r3-hook/sub");
@@ -568,6 +586,8 @@ export function runSelfTest({
     assert.equal(r3HookTsxRes.counts.floor, 2);
     assert.equal(r3HookTsxRes.active.find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.line, 4);
     assert.equal(checkTarget(join(scratch, "r3-hook")).filesScanned, 2, "Must skip dsaf-audit-output");
+  });
+  section("story-files", () => {
     {
       // Story and example files stay in scope. Their Reflex findings are reported one level lower (Finish); a Floor
       // finding keeps gating unless the reviewed config sets lowerStoryFloor, because a file's name or place is part of
@@ -627,6 +647,8 @@ export function runSelfTest({
       assert.deepEqual(runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: sDir, tool_input: { file_path: "src/stories/Plain.tsx" } })), {}, "the stdin hook follows the config and the repository path");
       rmSync(join(sDir, "dsaf.config.json"));
     }
+  });
+  section("eslint-disable", () => {
     {
       // eslint-disable comments naming the equivalent ESLint rule are waivers under the dsaf-ignore policy: never for a
       // Floor finding (floor-waiver-rejected), only with a concrete `-- reason` (waiver-reason-weak), and only in real
@@ -677,6 +699,8 @@ export function runSelfTest({
       assert.deepEqual(rejected.map((f) => [f.line, f.tier, f.waiverSource]), [1, 3, 11, 15].map((l) => [l, "floor", "eslint-disable"]));
       assert.match(rejected[0].message, /via eslint-disable-next-line jsx-a11y\/click-events-have-key-events/);
     }
+  });
+  section("vendored", () => {
     {
       // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored. A marker
       // in the file lowers Reflex findings only; its Floor findings move when the config vouches for the file
@@ -740,7 +764,9 @@ export function runSelfTest({
       assert.notEqual(cliLocked.status, 0);
       assert.match(cliLocked.stdout + cliLocked.stderr, /"trustVendoredMarkers" is locked/);
     }
+  });
 
+  section("r4", () => {
     // 9. Round 4 regressions: :has() tag boundary, template/quoted className & offset/transparent TW, outline-style/width/transparent & reverse order,
     // nested color-mix, <video> JSX expr strings, .transition:not(.all) vs @apply & !tw, url("/icons/#fade"), .js-animate.reveal
     const r4CleanCss = [
@@ -787,7 +813,9 @@ export function runSelfTest({
     ].join("\n");
     const r4TsxRes = scanUiContent(r4Tsx, "App.tsx");
     assert.equal(r4TsxRes.counts.floor, 9, "Must catch template/quoted className, non-visible ring/outline offset/transparent, !tw utilities, and JSX video expr masking");
+  });
 
+  section("r5", () => {
     // 10. Round 5 regressions: focus-gated box-shadow, independent outline longhands, reordered outline & transparent color,
     // !important sibling override, bare-tag :has() safety boundary, <style> @apply non-duplication, cn()/variants/outline-hidden/! tw,
     // SCSS $vars, negative/! tw spacing, multiline CSS custom properties
@@ -833,7 +861,9 @@ export function runSelfTest({
     const r5TsxRes = scanUiContent(r5Tsx, "R5.tsx", { tier: "all" });
     assert.equal(r5TsxRes.counts.floor, 6, "Must catch cn(), variant prefixes, outline-hidden, focus-visible conflict, and trailing !");
     assert.equal(r5TsxRes.counts.reflex, 3, "Must catch !bg-[#...], !p-[13px], and -mt-[13px]");
+  });
 
+  section("r6", () => {
     // 11. Round 6 regressions: SCSS #{} selector & gradient hex, sibling focus-visible missing width/style, descendant .popup button:focus,
     // conditional variant dark:focus-visible:ring-2, nested-bracket arbitrary variant, className concat/cn sibling, var(--dur_all), evaluatedRules
     const r6CssBad = [
@@ -871,7 +901,9 @@ export function runSelfTest({
     ].join("\n");
     const r6TsxRes = scanUiContent(r6Tsx, "R6.tsx", { tier: "all" });
     assert.equal(r6TsxRes.counts.floor, 6, "Must catch concat/conditional cn/conditional replacement/nested-bracket variants while allowing paired cn() and matching dark: variants");
+  });
 
+  section("r7", () => {
     // Round 7 regressions: container/modifier/important TW variants, operator precedence, Vue :class & :muted, Svelte {muted},
     // :has() direct vs descendant, sibling combinators, sibling @apply & :focus-visible { @apply ring-2 }, scoped !important
     const r7SafeTsx = [
@@ -923,7 +955,9 @@ export function runSelfTest({
     ].join("\n");
     const r7BadCssRes = scanUiContent(r7BadCss, "r7bad.css", { tier: "all" });
     assert.equal(r7BadCssRes.counts.floor, 5, "Must flag @md:transition-all, group-hover/item:w-[100vw], indirect :has(.card .input:focus-visible), sibling .header + button:focus, and dark-only @apply ring-2");
+  });
 
+  section("r8", () => {
     // Round 8 regressions: scoped :has() subject check, base descendant :focus-within, @apply outline pairing/importance,
     // quoted data-[state='open'], :focus:hover sibling, template ${cn(...)} unconditional args
     const r8Safe = [
@@ -966,7 +1000,9 @@ export function runSelfTest({
       '.bad-tw { @apply data-[state="open"]:transition-all; }',
     ].join("\n");
     assert.equal(scanUiContent(r8BadCss, "r8bad.css", { tier: "all" }).counts.floor, 6);
+  });
 
+  section("r9", () => {
     // Round 9 regressions (R9-A2-03, R9-A2-06, R9-A2-07, R9-A2-08, R9-A2-09, R9-A2-15):
     // @apply cascade/sibling order, HTML fragment string before real JSX button, nested @keyframes,
     // :not(:focus-visible), multi-modifier focus-visible:dark:ring-2, escaped newline in template expr, data-style exclusion
@@ -1001,7 +1037,9 @@ export function runSelfTest({
     const r9TplAttrs = extractClassAttributes('const x = <button className={`${"a\\\nb"} outline-none`}>T</button>;');
     assert.equal(r9TplAttrs.length, 2, "Template wrapper + nested expr literal produce 2 spans");
     assert.equal(r9TplAttrs[0].content.split("\n").length, 2, "Escaped newline inside template expr must preserve line count");
+  });
 
+  section("r10", () => {
     // Round 10 regressions (R10-A2-03..06, R10-A2-11): focus-visible:!ring-2, @apply focus-visible:outline-none + resting outline:,
     // !outline-none / outline-none! vs focus-visible:outline-2, *: / **: child/descendant variants,
     // Svelte conditional class="{...}", multiline template HTML fragment, data-class exclusion, ancestor :not(:focus-visible)
@@ -1049,7 +1087,9 @@ export function runSelfTest({
       0,
       "data-class must not trigger outline-none"
     );
+  });
 
+  section("r11", () => {
     // Round 11 regressions (R11-A2-02..05, R11-A2-10..12, R11-A2-21):
     assert.equal(scanUiContent('<button className="outline-none! focus-visible:outline-2!">Go</button>', "A.tsx").counts.floor, 0);
     assert.equal(scanUiContent('.btn { @apply !outline-none focus-visible:outline-2!; }', "a.css").counts.floor, 0);
@@ -1075,7 +1115,9 @@ export function runSelfTest({
     assert.equal(scanUiContent(".btn:focus-visible { @apply outline-none outline-2; }", "a.css").counts.floor, 0);
     assert.equal(scanUiContent(".btn:focus-visible { @apply outline-2 outline-none; }", "a.css").counts.floor, 1);
     assert.equal(scanUiContent(".card > button:focus { outline: none; }\n.card>button:focus-visible { outline: 2px solid var(--ring); }\n", "a.css").counts.floor, 0);
+  });
 
+  section("r12", () => {
     // Round 12 regressions (R12-A2-01..06, R12-A2-08..10, R12-A2-13, R12-A2-14, R12-A2-17, R12-A2-18):
     assert.equal(
       scanUiContent(".nav:not(:focus-visible) a { outline: none; }\n.nav:not(:focus-visible) a:focus-visible { outline: 2px solid var(--ring); }", "r12.css").counts.floor,
@@ -1138,7 +1180,9 @@ export function runSelfTest({
     trySymlink(join(r12BrokenSymDir, "src/nonexistent.css"), join(r12BrokenSymDir, "src/broken.css"), "file", true);
     const r12SymRes = checkTarget(r12BrokenSymDir);
     assert.equal(r12SymRes.counts.floor, 1, "Broken symlink must be skipped gracefully in collectUiFiles");
+  });
 
+  section("r13", () => {
     // Round 13 regressions (R13-A2-01..05, R13-A2-10..13):
     assert.equal(scanUiContent('export const B = ({ v }: { v: string }) => <button className={v === "outline-none" ? "px-4" : "py-2"}>Go</button>;', "r13cond.tsx").counts.floor, 0);
     assert.equal(scanUiContent('export const B = ({ v }: { v: string }) => <button className={v === "outline-none" && "px-4"}>Go</button>;', "r13and.tsx").counts.floor, 0);
@@ -1168,7 +1212,9 @@ export function runSelfTest({
     writeFileSync(join(r13ExtDsDir, "ds.css"), "@media (prefers-color-scheme: dark) {\n  .ds-field:focus-within { outline: 2px solid #93c5fd; }\n}\n");
     writeFileSync(join(r13ExtDsDir, "app.css"), ".ds-field input:focus { outline: none; }\n");
     assert.equal(checkTarget(join(r13ExtDsDir, "app.css"), { dsCss: [join(r13ExtDsDir, "ds.css")] }).counts.floor, 1, "Conditional @media external DS CSS must not suppress unconditional consumer Floor error");
+  });
 
+  section("r14", () => {
     // Round 14 regressions (R14-A2-02..11, R14-A2-14, R14-A2-17):
     assert.equal(
       scanUiContent(
@@ -1305,7 +1351,9 @@ export function runSelfTest({
       0,
       ":not(.reveal) and :not([data-reveal]) must not false-positive dsaf/no-hidden-at-rest"
     );
+  });
 
+  section("r15", () => {
     // Round 15 regressions (R15-A2-01, R15-A2-04, R15-A2-05, R15-A2-06, R15-A2-07, R15-A2-10, R15-A2-11):
     assert.equal(
       scanUiContent(
@@ -1400,7 +1448,9 @@ export function runSelfTest({
       3,
       "Svelte interpolated style=... and class:transition-all must catch all 3 Floor violations"
     );
+  });
 
+  section("r16", () => {
     // Round 16 regressions (R16-A2-01..06, R16-A2-08, R16-A2-10, R16-A2-11, R16-A2-14, R16-A2-19):
     const r16SvgSelfClosing = [
       "export function Chart() {",
@@ -1512,7 +1562,9 @@ export function runSelfTest({
       ).counts.floor,
       0
     );
+  });
 
+  section("r17", () => {
     // Round 17 regressions (R17-A2 H1-H9):
     assert.equal(
       scanUiContent('.badge::after { content: "transition: all 200ms; width: 100vw; outline: none;"; }\n', "r17h1.css").counts.floor,
@@ -1627,7 +1679,9 @@ export function runSelfTest({
     );
     assert.throws(() => parseFlagArgs(["check", ".", "--ds-css", ""]), /non-empty/);
     assert.throws(() => discoverExternalDsCss(".", [""]), /cannot be empty/);
+  });
 
+  section("r18", () => {
     // Round 18 regressions (A2 #2,#3,#4,#5,#6,#11,#14,#15,#19)
     assert.equal(
       scanUiContent(`<div tabIndex={0} style="--c: {/'/.test(x) ? '1' : '2'}; width: 100vw; transition: all 200ms; outline: none;" />\n`, "r18a.svelte").counts.floor,
@@ -1697,7 +1751,9 @@ export function runSelfTest({
     writeFileSync(join(scratch, "r18empty.css"), ".a { color: red; }\n");
     assert.throws(() => checkFile(join(scratch, "r18empty.css"), { dsCss: "" }), /empty/i);
     assert.throws(() => checkTarget(join(scratch, "r18empty.css"), { dsCss: "" }), /empty/i);
+  });
 
+  section("r19", () => {
     // Round 19 regressions (R19-A2-01,03,04,05,06,14):
     assert.equal(
       scanUiContent('<div style={{ "--x": `hello ${world}` }} />', "r19var.tsx", { tier: "all" }).counts.floor,
@@ -1734,7 +1790,9 @@ export function runSelfTest({
       1,
       "R19 #14: non-whitelisted tagged template unclosed quote must not swallow later outline-none"
     );
+  });
 
+  section("r20", () => {
     // Round 20 regression (R20-A4-M2): --tier reflex scans and gates strictly on Reflex rules without running Floor rules
     const r20RefDir = join(scratch, "r20-reflex-tier");
     mkdirSync(r20RefDir, { recursive: true });
@@ -1788,7 +1846,9 @@ export function runSelfTest({
       scanUiContent('const B = styled.div`--custom: #ff00aa !important; color: var(--fg);`;', "r20l14.tsx", { tier: "all" }).counts.reflex,
       0
     );
+  });
 
+  section("r21", () => {
     // Round 21 regressions (R21-A2-H1, R21-A2-H2, R21-A2-M1, R21-A2-M3, R21-A2-M5, R21-A2-L1):
     assert.equal(scanUiContent('<button aria-label="Test" style={{ outline: !!isFocused ? "2px solid blue" : "none" }} />', "r21h1a.tsx").counts.floor, 0);
     assert.equal(scanUiContent('<button aria-label="Test" style={{ ...(!!isFocused ? { outline: "2px solid blue" } : { outline: "none" }) }} />', "r21h1b.tsx").counts.floor, 0);
@@ -1821,7 +1881,9 @@ export function runSelfTest({
       scanUiContent('const H = styled.div`--custom: "${y ? \'a"\' : \'c\'}"; color: #ff00aa !important;`;', "r21m3b.tsx", { tier: "reflex" }).counts.reflex,
       2
     );
+  });
 
+  section("r22", () => {
     // Round 22 regressions (R22-A2-H1, R22-A2-H2, R22-A2-M1, R22-A2-M2, R22-A2-M3, R22-A2-M5):
     // H1: leading negation in compound logical guard (!loading && isFocused) must not flip arm polarity
     assert.equal(scanUiContent('<button aria-label="Test" style={{ outline: !loading && isFocused ? "2px solid blue" : "none" }} />', "r22h1a.tsx").counts.floor, 0);
@@ -1866,11 +1928,15 @@ export function runSelfTest({
       scanUiContent('const B = styled.div`${(p) => p.hot ? css`color: red !important;` : ""}`;', "r22m5b.tsx", { tier: "reflex" }).counts.reflex,
       1
     );
+  });
 
-    const hookSelfPath = fileURLToPath(HOOK_MODULE_URL);
+  const hookSelfPath = fileURLToPath(HOOK_MODULE_URL);
+  section("r22-cli", () => {
     assert.equal(spawnSync(process.execPath, [hookSelfPath, "--bogus"], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--bogus"], { encoding: "utf8" }).status, 2);
+  });
 
+  section("r23", () => {
     // Round 23 regressions (#15, #16, #18, #23, #24, #25, #26, #39)
     assert.equal(scanUiContent(".popup-trigger:focus { outline: none; }\n", "r23pop.css").counts.floor, 1);
     assert.equal(
@@ -1898,7 +1964,9 @@ export function runSelfTest({
     ]) {
       assert.equal(spawnSync(process.execPath, [hookSelfPath, ...cliBad], { encoding: "utf8" }).status, 2);
     }
+  });
 
+  section("r24", () => {
     // Round 24 regressions (A2-H1/H4/M3/M5/M6/L1)
     assert.equal(scanUiContent('export const A = ({ cls }: any) => <button className={cls === "transition-all" ? "px-2" : "py-2"}>Ok</button>;', "r24h1a.tsx").counts.floor, 0);
     assert.equal(scanUiContent(`<button className="before:content-['transition-all'] after:content-['w-[100vw]'] before:content-['outline-none'] px-2">Ok</button>`, "r24h1b.tsx").counts.floor, 0);
@@ -1918,7 +1986,9 @@ export function runSelfTest({
     assert.equal(scanUiContent('<><video autoplay={0} /><video autoplay="" src="a.mp4" /></>\n', "r24l1a.tsx").counts.floor, 1);
     assert.equal(scanUiContent('<template><video autoplay :muted="0" /></template>\n', "r24l1b.vue").counts.floor, 1);
     assert.equal(scanUiContent('<template><video :autoplay="0" /></template>\n', "r24l1c.vue").counts.floor, 0);
+  });
 
+  section("r25", () => {
     // Round 25 regressions (A2-H1..H5, A2-M1..M4, A2-L1, A4-H1/L1)
     assert.equal(scanUiContent('<div className="w-[min(100%,_100vw)]" />\n', "r25h1.tsx").counts.floor, 1);
     assert.equal(scanUiContent(".a { @apply [inline-size:calc(100vw_-_8px)]; }\n", "r25h1.css").counts.floor, 1);
@@ -1981,7 +2051,9 @@ export function runSelfTest({
     if (trySymlink(hookSelfPath, r25HookCliSym)) {
       assert.equal(spawnSync(process.execPath, [r25HookCliSym, "--help"], { encoding: "utf8" }).status, 0);
     }
+  });
 
+  section("r26", () => {
     // Round 26 regressions (A2-H4 TW v4 variants, A2-M5 cva/cn outline-none, A2-M6 compound :focus-within, A2-M7 .125rem, A2-M8 opacity: .0, A2-M10 content-[...], A2-M11 Vue :style '--x')
     assert.equal(
       scanUiContent('<div className="supports-(display:grid):transition-all has-(>input):w-[100vw] supports-(outline-style:auto):outline-none group-hover/MyCard:transition-all" /><button aria-label="Test" className="group/MyCard:outline-none" />', "r26h4.tsx").counts.floor,
@@ -2010,7 +2082,9 @@ export function runSelfTest({
       scanUiContent('<template><div :style="{ \'--x\': \'#ff00aa !important\' }" /></template>', "r26m11.vue", { tier: "all" }).counts.reflex,
       0
     );
+  });
 
+  section("r27", () => {
     // Round 27 regressions (A2-H1..H3, A2-H5..H7)
     assert.equal(
       scanUiContent('export const A = () => <div><span>/*</span><button aria-label="Test" className="outline-none" /></div>;\nexport const B = () => <div><span>path // note</span> <button aria-label="Test" className="outline-none" /></div>;', "r27h1.tsx").counts.floor,
@@ -2054,7 +2128,9 @@ export function runSelfTest({
       scanUiContent('const v = cva("px-2", { variants: { tone: { danger: "bg-[#ff00aa] p-[13px]" } } });', "r27h7b.tsx", { tier: "all" }).counts.reflex,
       2
     );
+  });
 
+  section("r28", () => {
     // Round 28 regressions (A2-H2 cva variant Floor rules, A2-M2 --sarif rootDir confinement)
     const r28CvaFloor = scanUiContent(
       'export const btn = cva("px-4 py-2", {\n  variants: {\n    variant: { bad: "transition-all w-[100vw] outline-none" },\n    size: { sm: "p-[13px] bg-[#ff00aa]" },\n  },\n});',
@@ -2078,7 +2154,9 @@ export function runSelfTest({
       );
       assert.equal(existsSync(join(r28SarifOutside, "evil.sarif")), false);
     }
+  });
 
+  section("r29", () => {
     // Round 29 regressions (A2-H1, A2-H2, A2-M4, A2-M5, A2-M6, A2-M7)
     assert.equal(
       scanUiContent(
@@ -2139,7 +2217,9 @@ export function runSelfTest({
       2,
       "R29 A2-M7: ! important whitespace and case variants must be caught"
     );
+  });
 
+  section("r30", () => {
     // Round 30 regressions (A2-H1 fn JSX //, A2-M2 SVG strings, A2-L6 multi-<style> focus check)
     assert.equal(
       scanUiContent(
@@ -2175,7 +2255,9 @@ export function runSelfTest({
       1,
       "R30 A2-L6: <style scoped> must NOT cover unscoped <style> focus removal"
     );
+  });
 
+  section("r31", () => {
     // Round 31 regressions (A2-H1 async generic, A2-M4 masked tw tpl comparison, A2-M6 cross-<style> docBodyStart, A2-M8 non-zero ring-opacity)
     assert.equal(
       scanUiContent(
@@ -2227,7 +2309,9 @@ export function runSelfTest({
       1,
       "R31 A2-M6: .btn:focus in second <style> must still override long first <style>"
     );
+  });
 
+  section("r32", () => {
     // Round 32 regressions (A2-H1 @apply arbitrary syntax, A2-H2 Windows backslash HTML attrs, A2-M3 SFC <style> @theme/@property, A2-M4 url("#..."), A2-M5 TSX call-sig & style prose)
     const r32ApplyRes = scanUiContent(
       ".card { @apply [width:100vw] [transition:all] [outline:none]; }\n",
@@ -2289,7 +2373,9 @@ export function runSelfTest({
       1,
       "R32 A2-M5: interface call signature and prose style= / style:--y= text must not confuse TSX Reflex scanner"
     );
+  });
 
+  section("r33", () => {
     // Round 33 regressions (A2-H2 transition-[all] + [transition:all] + _all_, A2-H3 @layer cascade, A2-M6 not-(:focus-visible) & shadow-[...])
     assert.equal(
       scanUiContent(
@@ -2345,7 +2431,9 @@ export function runSelfTest({
       5,
       "R33 A2-M6: parent-guarded target selectors & invisible/cancelled shadow focus rings must still fail Floor"
     );
+  });
 
+  section("r34", () => {
     // Round 34 (A2-M1 hierarchical CSS @layer sub-layers/parent-child, A2-M2 Vue :class & Astro class:list siblings, A2-L3 extended tailwind-arbitrary & [color:#...], A2-L4 w-screen):
     assert.equal(
       scanUiContent(
@@ -2411,7 +2499,9 @@ export function runSelfTest({
       3,
       "R34 A2-L4: w-screen, min-w-screen, max-w-screen fail Floor while w-screen-md passes"
     );
+  });
 
+  section("r36", () => {
     // Round 36 (R35-A2-H1..H4 & M2 focus/layer/box-shadow/variant-kill regressions):
     assert.equal(
       scanUiContent(
@@ -2483,7 +2573,9 @@ export function runSelfTest({
       1,
       "R36 A2-M2: external DS @layer reset must NOT outrank local @layer components"
     );
+  });
 
+  section("r37", () => {
     // Round 37 (R36-A2-M2 @layer/sibling :focus-visible override + R36-A2-M1 Vue TS cast):
     assert.equal(
       scanUiContent(
@@ -2542,7 +2634,9 @@ export function runSelfTest({
       { surfaceMode: "operate" }
     );
     assert.equal(r37VueRes.counts.floor, 2, "R37 A2-M1: SFC <script lang='ts'> cast must not mask styled.button Floor violations");
+  });
 
+  section("r38", () => {
     // Round 38 (R37-A2-H1 @apply ring killers + R37-A2-M1 box-shadow/border unaffected by :focus outline:none):
     assert.equal(
       scanUiContent(".btn { @apply outline-none focus-visible:ring-2 !ring-0; }", "r38-h1-imp.css", { surfaceMode: "operate" }).counts.floor,
@@ -2579,7 +2673,9 @@ export function runSelfTest({
       0,
       "R38 A2-M1: base .btn { box-shadow: none } overridden by :focus-visible box-shadow satisfies :focus { outline: none }"
     );
+  });
 
+  section("r39", () => {
     // Round 39 (R38-A2-H1 @apply border/shadow resets & R38-A2-H2 later/higher-spec/important suppressions):
     assert.equal(
       scanUiContent(".btn { border: 0 !important; outline: none; }\n.btn:focus-visible { @apply border-2 border-blue-500; }\n", "r39-h1a.css", { surfaceMode: "operate" }).counts.floor,
@@ -2636,7 +2732,9 @@ export function runSelfTest({
       0,
       "R39 A2-H2: mouse-only :focus:not(:focus-visible) box-shadow: none must not suppress :focus-visible"
     );
+  });
 
+  section("r40", () => {
     // Round 40 (R39-A2-H1 quoted @apply strings, H2 comma-selector branch order, M3 non-trailing :focus*, M4 bracket/alpha '/', M5 focusRank > media):
     assert.equal(
       scanUiContent('.btn { outline: none; @apply before:content-["a focus-visible:ring-2 b"]; }\n', "r40-h1-ring.css", { surfaceMode: "operate" }).counts.floor,
@@ -2698,7 +2796,9 @@ export function runSelfTest({
       true,
       "R40 A2-M5: important md:!ring-0 must still override focus-visible:ring-2"
     );
+  });
 
+  section("r41", () => {
     // Round 41 (R40-A2-H1 outline alpha-0 utilities, R40-A2-H2 external DS :focus-visible/:focus cascade, R40-A2-L1 $& in nested parent):
     assert.equal(analyzeTailwindOutline("outline-blue-500/0").naked, true, "R41 A2-H1: outline-blue-500/0 must fail naked outline check");
     assert.equal(analyzeTailwindOutline("focus:outline-red-500/0%").naked, true, "R41 A2-H1: focus:outline-red-500/0% must fail");
@@ -2725,7 +2825,9 @@ export function runSelfTest({
       r41DollarNest.some((b) => b.resolvedSelector === '[data-price="$&"]:focus'),
       "R41 A2-L1: literal $& in parent selector must not expand replace pattern"
     );
+  });
 
+  section("r42", () => {
     // Round 42 (R41-A2-M1 :focus + :not(:focus-visible) border suppression, R41-A2-M2 comma-branch specificity, R41-A2-M3 external partial @layer topo order):
     assert.equal(
       scanUiContent(
@@ -2754,7 +2856,9 @@ export function runSelfTest({
       0,
       "R42 A2-M3: app @layer base, components must outrank external @layer components even when DS omits base"
     );
+  });
 
+  section("r43", () => {
     // Round 43 (R42-A2-H3 compareCascadeLayerOrder, R42-A2-M9 broader base border suppression, R42-A2-H4 @apply CSS box-shadow suppression, R42-A3-M12 includeDemos):
     assert.equal(
       scanUiContent(
@@ -2807,7 +2911,9 @@ export function runSelfTest({
     assert.equal(checkTarget(r43DemoDir).counts.floor, 0, "R43 A3-M12: default checkTarget must skip demos/");
     const r43Demos = checkTarget(r43DemoDir, { includeDemos: true, tier: "all" });
     assert.deepEqual([r43Demos.counts.floor, r43Demos.active[0]?.fileKind], [1, "example"], "R43 A3-M12: includeDemos: true must scan demos/ (an example directory: Floor findings keep gating)");
+  });
 
+  section("r44", () => {
     // Round 44 (R43-A2-H5 shadow vs ring, R43-A2-H6 @apply border/shadow suppression, R43-A2-H7 [outline:...], R43-A2-M8 focus-visible:[border:...]):
     assert.equal(analyzeTailwindOutline("shadow-none outline-none focus-visible:ring-2").naked, false, "R44 A2-H5: base shadow-none overridden by focus-visible:ring-2 must remain valid");
     assert.equal(analyzeTailwindOutline("!shadow-none outline-none focus-visible:ring-2").naked, true, "R44 A2-H5: !shadow-none cancels focus-visible:ring-2");
@@ -2883,7 +2989,9 @@ export function runSelfTest({
       1,
       "R44 A2-M8: focus-visible:[border:2px_solid_transparent] must still fail Floor"
     );
+  });
 
+  section("r45", () => {
     // Round 45 (TW v4 untyped (--var) color classification + statement-level @apply ... !important + base-rule @apply outline-none):
     for (const [label, twSnippet] of [
       ["outline-(--brand)", '<button className="outline-none focus-visible:outline-(--brand)">Go</button>\n'],
@@ -2929,7 +3037,9 @@ export function runSelfTest({
       0,
       "R45 A2-H2: statement-level !important applying to both outline-none and focus-visible:outline-2 must pass Floor"
     );
+  });
 
+  section("r46", () => {
     // Round 46 (A2-H1 color-mix/light-dark zero-alpha focus ring + A2-M3 TW arbitrary color/color-mix/light-dark):
     for (const [label, fname, snippet, expFloor] of [
       ["color-mix 0% transparent outline", "r46-cm-outline.css", ".b:focus { outline: none; }\n.b:focus-visible { outline: 2px solid color-mix(in srgb, red 0%, transparent); }\n", 2],
@@ -2954,7 +3064,9 @@ export function runSelfTest({
     );
     assert.equal(r46TwArbRes.counts.reflex, 4, "R46 A2-M3: color()/color-mix()/light-dark() TW arbitrary utils must emit 4 findings");
     assert.ok(r46TwArbRes.active.every((f) => f.ruleId === "dsaf/tailwind-arbitrary"));
+  });
 
+  section("r47", () => {
     // Round 47 (A2-H1 @apply focus suppression, A2-H2 arbitrary TW focus variants, A2-H3 inset-ring, A2-M5 sibling base @apply / :where coverage):
     for (const [label, fname, snippet, expFloor] of [
       ["@apply focus-visible:border-2 suppressed by :focus border:0 !important", "r47-h1-border.css", ".btn { @apply outline-none focus-visible:border-2 focus-visible:border-blue-500; }\n.btn:focus { border: 0 !important; }\n", 1],
@@ -2985,7 +3097,9 @@ export function runSelfTest({
     ]) {
       assert.equal(scanUiContent(snippet, fname, { tier: "floor" }).counts.floor, 0, `R47: ${label} must pass Floor`);
     }
+  });
 
+  section("r48", () => {
     // Round 48 regressions (A1-M1, A2-H1..H5, A2-M1..M2):
     const r48Tmp = mkdtempSync(join(tmpdir(), "dsaf-r48-hook-"));
     try {
@@ -3082,7 +3196,9 @@ export function runSelfTest({
     );
     assert.equal(r48WaivedColor.counts.reflex, 0);
     assert.equal(r48WaivedColor.unusedIgnores.length, 0);
+  });
 
+  section("r49", () => {
     // Round 49 regressions (R49-A2-H2, R49-A2-M1, R49-A2-M2):
     const r49Tmp = mkdtempSync(join(tmpdir(), "dsaf-r49-hook-"));
     try {
@@ -3123,7 +3239,9 @@ export function runSelfTest({
       assert.equal(scanUiContent(`<div className="${cls}"><input aria-label="Test" /></div>`, "r49m2.tsx").counts.floor, 0, `R49 A2-M2: ${label} must pass Floor`);
     }
     assert.equal(scanUiContent('<button className="outline-none has-focus-visible:ring-2">Go</button>', "r49m2-neg.tsx").counts.floor, 1, "R49 A2-M2: has-focus-visible must NOT cover self outline-none");
+  });
 
+  section("r50", () => {
     // Round 50 regressions (R50-A2-M3 cumulative :is/:where split-branch coverage + R50-A2-M4 sx={{}} / css={{}} Floor & Reflex):
     for (const [label, src] of [
       ["same-rule split", ":is(button, a):focus { outline: none; }\nbutton:focus-visible, a:focus-visible { outline: 2px solid var(--ring); }\n"],
@@ -3194,7 +3312,9 @@ export function runSelfTest({
       0,
       "R50 A2-M4: #ace selector key inside sx={{}} must not trigger dsaf/hardcoded-color"
     );
+  });
 
+  section("r51", () => {
     // Round 51 regressions (R51-A2-H1 comments before interpolated decl in CSS-in-JS tpl + R51-A2-M1 @apply shadow-none order):
     assert.equal(
       scanUiContent('const Btn = styled.button`/* focus */ outline: ${({ f }) => f ? "2px solid blue" : "2px solid red"};`;\n', "r51h1a.tsx").counts.floor,
@@ -3247,7 +3367,9 @@ export function runSelfTest({
       1,
       "R51 A2-M1: earlier higher-specificity focus-visible:shadow-none must beat focus:ring-2"
     );
+  });
 
+  section("r52", () => {
     // Round 52 regressions (R52-A2-M1 same-rule @apply focus-visible vs base reset, R52-A2-M2 separate base rule vs effBlkSpec, R52-A2-M3 partial !important outline):
     assert.equal(
       scanUiContent('.btn { @apply outline-none focus-visible:ring-2; box-shadow: none; }\n', "r52m1a.css").counts.floor,
@@ -3316,7 +3438,9 @@ export function runSelfTest({
       1,
       "R52 A2-M3: normal outline-style: solid must NOT override .btn:focus { outline: none }"
     );
+  });
 
+  section("r53", () => {
     // Round 53 regressions (R53-A2-H1 conditional @apply outline variants + R53-A2-M1 has-focus / has-[...] focus replacement):
     assert.equal(
       scanUiContent('.btn { @apply dark:focus:outline-none dark:focus-visible:ring-2; }\n', "r53h1a.css").counts.floor,
@@ -3418,7 +3542,9 @@ export function runSelfTest({
       1,
       "R53 A2-M1: pointer-gated :hover inside has-[...] must NOT cover has-focus"
     );
+  });
 
+  section("r54", () => {
     // Round 54 (#4, #5, #9):
     const r54DsProj = join(scratch, "r54-ds-proj");
     mkdirSync(join(r54DsProj, "src/components"), { recursive: true });
@@ -3507,7 +3633,9 @@ export function runSelfTest({
       0,
       "R54 #9: CSS @apply group-focus-visible pair must pass"
     );
+  });
 
+  section("r55", () => {
     // Round 55 (#3 TW v4 group-has/peer-has/in-focus + #7 HTML/TSX comment lexer options + #8 case-insensitivity):
     for (const [label, cls] of [
       ["group-has-[:focus]", "group-has-[:focus]:outline-none group-has-[:focus-visible]:ring-2"],
@@ -3558,7 +3686,9 @@ export function runSelfTest({
       const hitRules = scanUiContent(`<button className="${tok}">Go</button>\n`, "App.tsx", { tier: "all" }).active.map((f) => f.ruleId);
       assert.ok(hitRules.includes(expRule), `R55 #8: uppercase/mixed-case ${tok} must emit ${expRule}`);
     }
+  });
 
+  section("r56", () => {
     // R56 A2-H4: outline removal + focus:*-transparent / focus:border-none + width-only focus-visible:* must flag Floor
     for (const cls of [
       "outline-none focus:ring-transparent focus-visible:ring-2",
@@ -3637,7 +3767,9 @@ export function runSelfTest({
       ),
       "R56 A4-H1: PascalCase <Link> children must not let literal /* comment out nested JSX attributes",
     );
+  });
 
+  section("r57", () => {
     // R57 (A2-H2 focus/target order, A2-H3 uppercase @apply arbitrary outline regexes, A4-H3 .ts cast):
     {
       for (const badCls of [
@@ -3677,7 +3809,9 @@ export function runSelfTest({
       const tsCast = scanUiContent('export const f = (x: unknown) => { const el = <HTMLElement>x; return "outline: none"; };\n', "Helper.ts", { tier: "all" });
       assert.equal(tsCast.active.length, 0, "R57 A4-H3: .ts angle-bracket type assertion must not corrupt JSX scanner");
     }
+  });
 
+  section("r58", () => {
     // R58: multi-token TW arbitrary colors, zero calc/min/max/clamp lengths, border shorthand <line-style>,
     // logical border-inline/block, & inside attr strings, Less @var, opacity cascade, and dsCssBaseDir
     {
@@ -3770,7 +3904,9 @@ export function runSelfTest({
       });
       assert.equal(r58BaseRes.counts.floor, 0, "R58 #18: checkTarget dsCssBaseDir must resolve repo-root-relative dsCss for scoped targets");
     }
+  });
 
+  section("r59", () => {
     // R59 #7: partial-var color-mix/light-dark with hardcoded component must flag; purely tokenized must pass
     {
       const cssMixBad = ':root { --a: #1d4ed8; }\n.x { color: color-mix(in srgb, var(--a) 50%, oklch(0.6 0.2 30)); }\n';
@@ -5401,7 +5537,9 @@ export function runSelfTest({
       assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/tailwind-arbitrary" && f.message.includes("bg-[#aa00bb]")));
       assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#bb00cc")));
     }
+  });
 
+  section("r87", () => {
     // Round 87 regressions: [A3 M-1] var(--100vw)/var(--all), [A3 M-2] same-@apply focus ordering + !,
     // [A3 M-3] preserve co-located PostToolUse hooks, [A2 L-3] @import supports(...), [A4 L-3] Custom Style=
     {
@@ -5503,7 +5641,9 @@ export function runSelfTest({
       assert.ok(r87HtmlRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color"));
       assert.ok(r87HtmlRes.active.some((f) => f.ruleId === "dsaf/important-override"));
     }
+  });
 
+  section("r89", () => {
     // Round 89 regressions: combinator/descendant implicit-* :focus-visible selectors + color(from ...) end-to-end
     {
       for (const [label, cssSrc] of [
@@ -5563,7 +5703,9 @@ export function runSelfTest({
         `R89 A4-M1 hook color(from): ${JSON.stringify(r89HookColor.active)}`
       );
     }
+  });
 
+  section("r90", () => {
     // Round 90 regressions: nested CSS-in-JS calls, attrs custom-prop blanking, dynamic box-shadow focus layers, and tokenized TW arbitrary colors
     {
       // R90 A3-H2: nested css()/keyframes() inside styled templates and outer styled/css calls + .attrs with object call
@@ -6247,7 +6389,9 @@ export function runSelfTest({
         "R105 A3-M2: template LineContinuation in focus-visible:ring-2 must not emit false positive"
       );
     }
+  });
 
+  section("r106", () => {
     // R106 regression tests (Area 3 A3-1, A3-2, A3-3, A3-4, A3-6)
     {
       // A3-1: nested :is()/:where() in stripPureFocusWrappers must be O(N)
@@ -6375,7 +6519,9 @@ export function runSelfTest({
         }
       }
     }
+  });
 
+  section("r107", () => {
     // R107 regression tests (Area 3 A3-2: sibling combinators +/~ in has-[...] focus coverage)
     {
       for (const [label, src] of [
@@ -6405,7 +6551,9 @@ export function runSelfTest({
         );
       }
     }
+  });
 
+  section("r108", () => {
     // R108 regression tests (Area 3: nested JSX elements inside braced className/class expressions)
     {
       assert.equal(
@@ -6440,7 +6588,9 @@ export function runSelfTest({
         "R108 A3: colon inside nested JSX child prose must not break ternary fallback class extraction"
       );
     }
+  });
 
+  section("r110", () => {
     // R110 regression tests (Area 3: decodeJsTwEscapesWithMap non-hex & identity escapes)
     {
       assert.equal(
@@ -6462,7 +6612,9 @@ export function runSelfTest({
         assert.equal(res.counts.reflex, expReflex, `R110 A3 (${label}) reflex mismatch`);
       }
     }
+  });
 
+  section("r111", () => {
     // R111 regression tests (Area 3: JSX/prose in class expressions & astral escape masker offset alignment)
     {
       for (const [label, src, expFloor, expReflex] of [
@@ -6515,7 +6667,9 @@ export function runSelfTest({
         "R111 A3: end-to-end astral content-[outline-none] must not false-positive Floor"
       );
     }
+  });
 
+  section("r112", () => {
     // R112 regression tests (Area 3: quoted Tailwind arbitrary attribute variants in Floor/outline & Reflex)
     {
       for (const [label, src, file, expFloor, expReflex] of [
@@ -6549,7 +6703,9 @@ export function runSelfTest({
         assert.equal(res.counts.reflex, expReflex, `R112 A3 (${label}) reflex mismatch`);
       }
     }
+  });
 
+  section("r113", () => {
     // R113 regression tests (Area 3: cascade-aware outline checks in scanJsStyleObjectSpan & dynamic inline style="...")
     {
       for (const [label, src, file, checkFn] of [
@@ -6578,7 +6734,9 @@ export function runSelfTest({
         assert.ok(checkFn(res.counts.floor), `R113 A3 (${label}): unexpected floor=${res.counts.floor}`);
       }
     }
+  });
 
+  section("r116", () => {
     // R116 regression tests (Area 3: Stylis // line comments & // dsaf-ignore in <style jsx> and styled/css templates)
     {
       const sJsx1 = [
@@ -6665,7 +6823,9 @@ export function runSelfTest({
       const rUrl2 = scanUiContent(sUrlProto, "r116-url2.tsx", { tier: "all" });
       assert.equal(rUrl2.counts.reflex, 1, `R116 url(//...) negative must still flag color`);
     }
+  });
 
+  section("r117", () => {
     // R117 regression tests (Area 3: CSS-in-JS object mixed outline conditionals & composed template outline conditionals)
     {
       for (const [label, src] of [
@@ -6733,7 +6893,9 @@ export function runSelfTest({
         assert.ok(res.counts.floor >= 1, `R117 (${label}): expected floor >= 1, got ${res.counts.floor}`);
       }
     }
+  });
 
+  section("r120", () => {
     {
       // R120 regression tests (CSS-in-JS conditional spread nested selector blocks & declarations)
       for (const [label, src] of [
@@ -6775,7 +6937,9 @@ export function runSelfTest({
         assert.equal(res.counts.floor, 0, `R120 (${label}): expected floor=0, got ${JSON.stringify(res.active)}`);
       }
     }
+  });
 
+  section("r142", () => {
     // R142: Tailwind & CSS :focus-within and descendant :has(:focus) coverage
     {
       for (const [label, cls, expFloor] of [
@@ -6816,7 +6980,9 @@ export function runSelfTest({
         assert.equal(res.counts.floor, expFloor, `R142 CSS (${label}): ${JSON.stringify(res.active)}`);
       }
     }
+  });
 
+  section("r143", () => {
     // R143: Nested callback / helper / class / object-method return isolation in JS/CSS-in-JS blocks
     {
       for (const [label, src] of [
@@ -6862,7 +7028,9 @@ export function runSelfTest({
         assert.ok(res.counts.floor >= 1, `R143 neg (${label}): expected floor >= 1, got ${res.counts.floor}`);
       }
     }
+  });
 
+  section("r144", () => {
     // R144: Nested :is()/:where() focus & :has(:focus*) stripping in splitTailwindVariants + analyzeTailwindOutline
     {
       for (const [tok, expConds, expKind, expTargets] of [
@@ -6914,7 +7082,9 @@ export function runSelfTest({
       assert.equal(deepInfo.focusKind, "focus-visible");
       assert.deepEqual([...deepInfo.condPrefixes], ["[&.active]"]);
     }
+  });
 
+  section("r145", () => {
     // R145: collectUiFiles symlink deduplication/canonical priority & Tailwind arbitrary outline/border shorthand widths
     {
       const r145Dir = join(scratch, "r145");
@@ -6959,7 +7129,9 @@ export function runSelfTest({
         assert.equal(res.counts.floor, 1, `R145 negative arbitrary '${badArbCls}' must fail Floor`);
       }
     }
+  });
 
+  section("r146", () => {
     // R146: Reflex markup-aware --* custom property blanking (Vue :style / JSX & Astro prose apostrophes), size-screen, and --dir/--sarif flag guards
     {
       const r146Vue = '<template><div :style="{ color: \'red\', \'--x\': \'#222\', \'--y\': \'1px !important\' }" /></template>\n';
@@ -6995,7 +7167,9 @@ export function runSelfTest({
       assert.equal(existsSync(join(r146CliCwd, "-h")), false);
       assert.equal(existsSync(join(r146CliCwd, "--json")), false);
     }
+  });
 
+  section("r147", () => {
     // Round 147: Vue <style scoped> adds +[0, 1, 0] specificity (except pure :global(...))
     {
       assert.equal(
@@ -7074,7 +7248,9 @@ export function runSelfTest({
         "R147: scoped ancestor before :global(...) still receives +[0,1,0]"
       );
     }
+  });
 
+  section("r148", () => {
     // Round 148: Reflex #hex matching for SCSS interpolation, unspaced value tokens, and negative guards
     {
       for (const [src, fname] of [
@@ -7110,7 +7286,9 @@ export function runSelfTest({
         "R148 priv.tsx private field #abc must not be flagged"
       );
     }
+  });
 
+  section("r150", () => {
     // Round 150: rawNumeric in template/+ concat (no bogus px) & JS escape decoding in style expressions
     {
       assert.equal(
@@ -7188,7 +7366,9 @@ export function runSelfTest({
         "R150 standalone numeric outlineWidth: 2 must remain 2px visible"
       );
     }
+  });
 
+  section("r151", () => {
     // Round 151: single-argument & compound :where(...) / :is(...) expansion and specificity preservation
     {
       for (const [css, fn, desc] of [
@@ -7254,7 +7434,9 @@ export function runSelfTest({
         assert.equal(res.active[0]?.ruleId, "dsaf/no-outline-none-naked");
       }
     }
+  });
 
+  section("r152", () => {
     // Round 152: skip TS generic call arguments in hasComparisonOp / scanFallbackLiterals / hasTopComp
     {
       const repro = [
@@ -7311,7 +7493,9 @@ export function runSelfTest({
         "R152 sister hasTopComp must skip TS generic in style expression"
       );
     }
+  });
 
+  section("r153", () => {
     // Round 153: preserve case-sensitive CSS class/ID/attr selectors and Tailwind arbitrary/named-group variants
     {
       for (const [src, fn, desc] of [
@@ -7363,7 +7547,9 @@ export function runSelfTest({
         "R153 TW [&_.Active] vs [&_.active] must remain flagged"
       );
     }
+  });
 
+  section("r154", () => {
     // Round 154: preserve var(--*) inside sibling color functions during color-mix/light-dark recursion & preserve inStartingStyle in discoverExternalDsCss
     {
       const r154a = scanUiContent(".a { color: light-dark(rgb(var(--a) / 0.5), #ff0000); }\n", "r154-a.css", { tier: "reflex" });
@@ -7417,7 +7603,9 @@ export function runSelfTest({
       const ssPass = checkTarget(ssBtn, { tier: "floor", dsCss: [ssOkTokens] });
       assert.equal(ssPass.counts.floor, 0, `R154 positive external :focus-visible must pass: ${JSON.stringify(ssPass)}`);
     }
+  });
 
+  section("r156", () => {
     // Round 156: sibling focus-conditioned boxShadow/borderColor + JS hex/unicode escapes across Floor & Reflex
     {
       for (const [src, fn, desc] of [
@@ -7550,7 +7738,9 @@ export function runSelfTest({
         );
       }
     }
+  });
 
+  section("r157", () => {
     // Round 157: Exhaustive ternary Tailwind focus siblings (JSX, helpers, Vue, Svelte, objects) + fail-safe negatives
     {
       for (const [src, fn, desc] of [
@@ -7696,7 +7886,9 @@ export function runSelfTest({
         assert.equal(res.active[0]?.ruleId, "dsaf/no-outline-none-naked", `R157 negative (${desc}) ruleId`);
       }
     }
+  });
 
+  section("focus-background", () => {
     // dsaf/no-outline-none-naked: a CSS focus background change is a replacement indicator (as focus:bg-* is on the
     // Tailwind path), and a ring supplied by a companion on the same element or next to it in the template counts.
     {
@@ -7943,7 +8135,9 @@ export function runSelfTest({
         rmSync(idxDir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("r159", () => {
     // Round 159: single zero-length box-shadow, dynamic box-shadow/border* interpolations, and same-file :focus sibling coverage
     {
       for (const [src, fn, desc] of [
@@ -8031,7 +8225,9 @@ export function runSelfTest({
         assert.equal(res.counts.floor, 0, `R159 pass expected (${desc}): ${JSON.stringify(res.active)}`);
       }
     }
+  });
 
+  section("r160", () => {
     // Round 160: sibling <style jsx> isolation vs <style jsx global>
     {
       const r160IsoFail = scanUiContent(
@@ -8068,7 +8264,9 @@ export function runSelfTest({
       );
       assert.equal(r160GlobalOk.counts.floor, 0, `R160 <style jsx global> must still cover component <style jsx>: ${JSON.stringify(r160GlobalOk.active)}`);
     }
+  });
 
+  section("wave-1c", () => {
     // Wave 1C: 11 new deterministic hook rules + --rtl + --gate pre-edit
     {
       // 1a. dsaf/no-unguarded-ime-keydown
@@ -8496,7 +8694,9 @@ export function runSelfTest({
         }
       }
     }
+  });
 
+  section("wave-4", () => {
     // Wave 4: --format dense CLI check + subcommand format validation
     {
       const denseHookDir = join(scratch, "w4-dense-hook");
@@ -8538,7 +8738,9 @@ export function runSelfTest({
         "stdin --format dense must exit 2"
       );
     }
+  });
 
+  section("open-tag-lookup", () => {
     // C2: the indexed innermost-open-tag lookup must pick what the linear scan picks (nested, tied and unsorted tags),
     // and a semantic-token marker must survive the raw-text prefilter.
     {
@@ -8574,7 +8776,9 @@ export function runSelfTest({
         ["\n<img :src=\"a\" :hidden=\"h\" @click=\"f\" :class=\"`x ${c}`\">{{ 0 }}"]
       );
     }
+  });
 
+  section("act-guards", () => {
     // B2: W3C ACT false-positive guards. Per rule: one input that must fire, one that must not.
     {
       const fires = (src, rule) => scanUiContent(src, "b2.html", { tier: "all" }).active.some((f) => f.ruleId === rule);
@@ -8624,7 +8828,9 @@ export function runSelfTest({
         assert.ok(!fires(ok, rule), `B2 ${rule} must not fire on: ${ok}`);
       }
     }
+  });
 
+  section("wave-7", () => {
     // Wave 7: Context-gated motion recipe guard (dsaf/motion-raw-timing)
     {
       const noMotionTok = scanUiContent(
@@ -8646,7 +8852,9 @@ export function runSelfTest({
       assert.equal(motionHits.length, 1, `Expected 1 dsaf/motion-raw-timing hit when motion tokens exist, got ${motionHits.length}`);
       assert.equal(motionHits[0].line, 2);
     }
+  });
 
+  section("coverage", () => {
     // 0.19 A4/C1: coverage accounting, encoding detection and per-file guards
     {
       assert.equal(decodeSourceBytes(Buffer.from("\ufeffa{}", "utf16le")), "a{}");
@@ -8671,7 +8879,9 @@ export function runSelfTest({
         rmSync(covDir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("wave-8", () => {
     // Wave 8: Shadow DOM ::part() static linter (dsaf/shadow-part-drift + floor outline-none)
     {
       const badPart = scanUiContent(
@@ -8691,7 +8901,9 @@ export function runSelfTest({
       );
       assert.equal(cleanPart.active.filter((f) => f.ruleId === "dsaf/shadow-part-drift").length, 0);
     }
+  });
 
+  section("a11y-static", () => {
     // R2: Static HTML & JSX A11y (all 26 rules, zero clean FPs, --json findings alias) & R3.2 scale cache hook
     {
       const badHtmlDoc = [
@@ -8892,7 +9104,9 @@ export function runSelfTest({
       assert.deepEqual(cachedTargetRes, baseTargetRes, "R3.2 precollectedFiles/readText checkTarget must match baseline exactly");
       assert.equal(readCalls.size, 2, "R3.2 readText cache hook must be invoked once per UI file");
     }
+  });
 
+  section("central-waivers", () => {
     {
       // D5: central .dsaf/waivers.json through the CLI — honoured, expiry fails with the owner, Floor needs policy, bad file exits 2.
       const d5Dir = join(scratch, "d5-waivers");
@@ -8930,7 +9144,9 @@ export function runSelfTest({
       assert.equal(d5Bad.status, 2, "D5: an invalid waiver file is a config error");
       assert.match(d5Bad.stderr, /waivers\[0\] \(dsaf\/important-override\): unknown key "ruleId"/);
     }
+  });
 
+  section("jobs", () => {
     // C5: --jobs N gives the sequential result finding for finding, per-file guards included. C8: in-process dispatch.
     {
       const c5Dir = mkdtempSync(join(tmpdir(), "dsaf-jobs-"));
@@ -9175,7 +9391,9 @@ export function runSelfTest({
         rmSync(c5Dir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("static-values", () => {
     // B7(b): bounded static following of attribute values (same-file const, one-hop named import, unknown tally)
     {
       const b7Dir = mkdtempSync(join(tmpdir(), "dsaf-hook-b7-"));
@@ -10178,7 +10396,9 @@ export function runSelfTest({
         const r24Help = spawnSync(process.execPath, [hookSelfPath, "--help"], { encoding: "utf8" }).stdout;
         assert.match(r24Help, /--gate post-edit\|pre-edit\|both.*\[--help\]/, "R24-DOC-M3: stdin --help must include both and [--help]");
       }
+  });
 
+  section("custom-rules", () => {
     // Project custom rules (custom-rules.mjs, docs/custom-rules.md): compiled from the config into module rules, so the
     // element visitor (custom components too), js-object declarations, dsaf-ignore, unused-ignore bookkeeping, `rules`
     // overrides, gate profiles, --jobs and the result cache treat them like built-in rules; `stylesheetCustomRules` adds
@@ -10282,7 +10502,9 @@ export function runSelfTest({
       rmSync(crCss);
       checkFile(join(crDir, "src", "b.tsx"), { tier: "all", config: null }); // leaves no custom rule active for the rest of the run
     }
+  });
 
+  section("hostile-nesting", () => {
     // Hostile nesting: rule blocks past CSS_RULE_MAX_NESTING stay in the deepest block kept, and nested selector lists past
     // CSS_NESTED_SELECTOR_MAX_BRANCHES resolve to a placeholder parent, so depth costs linear time and a deep removal is
     // still reported. Before the bounds, 200 levels of `a{` took 15 s and 400 levels over four minutes. The time bounds
@@ -10351,7 +10573,9 @@ export function runSelfTest({
         rmSync(fp);
       }
     }
+  });
 
+  section("audit-1", () => {
     // Round 1 audit hardening regressions (S-01..S-92 + C-04):
     {
       // S-01 & C-04: custom Floor js-object rules run under tier:"floor", coexist with hardcoded-color on same line,
@@ -10843,7 +11067,9 @@ export function runSelfTest({
       assert.equal(fsReports.length, 1);
       assert.equal(fsReports[0].scale?.scaleClass, "near", "S-92: component font-size var excluded from reported scaleClass");
     }
+  });
 
+  section("audit-2", () => {
     // Round 2 audit hardening regressions (S2-01..S2-13, S2-23, S2-24, R2-10):
     {
       // S2-01: linear time on unclosed url( in extractCssRuleBlocks and extractAtApplyStatements
@@ -11082,7 +11308,9 @@ export function runSelfTest({
         "R2-10: Cursor postToolUse deduplicates DSAF entries and keeps user hook"
       );
     }
+  });
 
+  section("audit-3", () => {
     // Round 3 audit regressions (S3-05, S3-06, S3-07, S3-12, R3-17):
     {
       const dirSymType = process.platform === "win32" ? "junction" : "dir";
@@ -11324,7 +11552,9 @@ export function runSelfTest({
         "R3-17: backtick-quoted PostToolUse entry is updated cleanly"
       );
     }
+  });
 
+  section("audit-4", () => {
     // Round 4 audit regressions (S4-03, S4-04, S4-05, S4-06, S4-07, S4-13, S4-14):
     {
       const dirSymType = process.platform === "win32" ? "junction" : "dir";
@@ -11615,7 +11845,9 @@ export function runSelfTest({
         "S4-14 clean control: UTF-8 BOM stdin payload with logical properties allows"
       );
     }
+  });
 
+  section("audit-5", () => {
     // Round 5 audit regressions (S5-02, S5-03, S5-09, S5-12, C5-07):
     {
       // S5-02: TW_SHADOW_VIS_BODY and isInvisibleTwFocusUtility handle shadow-[...]/<alpha> and [box-shadow:...]/<alpha>
@@ -11971,7 +12203,9 @@ export function runSelfTest({
         "C5-07 clean control: comparison < in export still blanks export and scans <Y>"
       );
     }
+  });
 
+  section("audit-6", () => {
     // Round 6 audit regressions (S6-03, S6-04, S6-05, S6-06, S6-07, S6-08, S6-18, S6-20):
     {
       // S6-03: shared collectWaiverCustomRules tolerates malformed ancestor dsaf.config.json and dedupes via normalizeRuleId
@@ -12244,7 +12478,9 @@ export function runSelfTest({
         "S6-20 clean control: focus:ring-2 covers outline-none after CRLF escaped string"
       );
     }
+  });
 
+  section("audit-7", () => {
     // Round 7 audit regressions (S7-04, S7-05, S7-06, S7-13, S7-15):
     {
       // S7-04: Named shadows & wrapper/target alt indicators in TW_SHADOW_VIS_BODY, TW_FOCUS_REP_CORE_RE,
@@ -12462,7 +12698,9 @@ export function runSelfTest({
       assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "S7-15 clean control: 4-byte BOM-less UTF-16LE decodes");
       assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "S7-15 clean control: 4-byte BOM-less UTF-16BE decodes");
     }
+  });
 
+  section("audit-8", () => {
     // Round 8 audit regressions (S8-02, S8-06, S8-07, S8-08, S8-09, S8-10/C8-05, S8-20, S8-21, S8-23, S8-24):
     {
       // S8-02: maskTailwindQuotedContentPreservingLines O(N) EOF unclosed bracket caching & nested content-[...] masking
@@ -12683,7 +12921,9 @@ export function runSelfTest({
         );
       }
     }
+  });
 
+  section("audit-9", () => {
     // Round 9 audit regressions (S9-03, S9-04, S9-05, S9-06, S9-14, S9-16):
     {
       // S9-03: CRLF line continuations (\\\r\n) inside JS string/template literals never terminate strings early
@@ -13572,7 +13812,9 @@ export function runSelfTest({
         }
       }
     }
+  });
 
+  section("r14-stdin-text", () => {
     // R14 scanner: the text `hook stdin` hands to the agent, and the budget of its scan.
     {
       const r14Dir = join(scratch, "r14-scanner");
@@ -13619,7 +13861,9 @@ export function runSelfTest({
       const smallOk = checkTarget(smallDir, { tier: "all" });
       assert.deepEqual([smallOk.files.failed.length, new Set(smallOk.active.map((f) => f.file)).size], [0, 2], "R14-scanner-4c clean control: within the budget both files are analysed, in one run");
     }
+  });
 
+  section("r14-scanner-12", () => {
     // R14-scanner-12: on a long (minified) line one dsaf-ignore waives one declaration, not every selector of the file.
     {
       const D = "dsaf-ignore dsaf/hardcoded-color -- legacy brand colour; kept for <Partner>";
@@ -13641,7 +13885,9 @@ export function runSelfTest({
       const longClass = `export const A = () => <div className="${"flex ".repeat(50)}" style={{ color: "#ff0000", background: "#00ff00" }} />; // ${D}\n`;
       assert.equal(lit(longClass, "a.tsx"), "#00ff00 #ff0000 | ", "R14-scanner-12g clean control: one style object on a long line is one unit");
     }
+  });
 
+  section("r14-scanner-2", () => {
     // R14-scanner-2: inputs whose scan was quadratic or worse. Each is far over its budget without the fix (seconds to
     // minutes) and takes a small part of it with the fix. The counts pin that the findings did not change.
     {
@@ -13665,7 +13911,9 @@ export function runSelfTest({
       timed("700 css templates nested in one", 3000, `const A = styled.div\`${"${c ? css`a: ${x};` : ''}".repeat(700)}outline: none;\`;\n`, "i.tsx", [outline, 1]);
       timed("100 css() calls nested in one", 1500, `const A = styled.div\`${".a:focus { ${css({ outline: 'none' })} }\n".repeat(100)}\`;\n`, "j.tsx", [outline, 100]);
     }
+  });
 
+  section("r14-gate-7", () => {
     // R14-gate-7: links that leave the target, and broken links, are listed instead of vanishing.
     {
       const root = join(scratch, "r14-links");
@@ -13698,7 +13946,9 @@ export function runSelfTest({
         assert.deepEqual([ign.files.skipped, ign.files.failed, ign.files.ignoredCount], [[want.skipped[2]], [], 3], "R14-gate-7: \"ignores\" is the way out");
       }
     }
+  });
 
+  section("r14-scanner-20", () => {
     // R14-scanner-20: ways to write markup that hid what follows from the scanner. [file, source, "line:column rule" …]
     for (const [file, source, ...want] of [
       // A browser also ends a comment at `--!>`, and `<!-->` and `<!--->` are whole comments.
@@ -13724,6 +13974,8 @@ export function runSelfTest({
       const got = scanUiContent(source, file, { tier: "all" }).active.filter((f) => /hardcoded-color|tailwind-arbitrary|important-override/.test(f.ruleId));
       assert.deepEqual(got.map((f) => `${f.line}:${f.column} ${f.ruleId.slice(5)}`).sort(), [...want].sort(), `R14-scanner-20 ${file}: ${source}`);
     }
+  });
+  section("r14-scanner-21", () => {
     // R14-scanner-21: 8,000 <svg> tags without an end took about 2 s for each call.
     {
       const started = performance.now();
@@ -13732,7 +13984,9 @@ export function runSelfTest({
       const nested = "<svg><svg></svg><p><svg><g></g></svg>";
       assert.deepEqual(findSvgBlockRanges(nested, { filePath: "a.html" }), [{ start: 5, end: 16 }, { start: 19, end: 37 }], "R14-scanner-21: a closed <svg> inside an unclosed one is still found");
     }
+  });
 
+  section("r14-scanner-22", () => {
     // R14-scanner-22: "not known" is no Floor finding, and an exemption needs proof. Each pair is [file, source, rules reported].
     {
       const page = (rest) => `<html lang="en"><head><title>T</title></head><body><main><button aria-labelledby="gone"></button></main>${rest}</body></html>\n`;
@@ -13759,7 +14013,9 @@ export function runSelfTest({
       scanUiContent(`${"{{ ".repeat(20000)}${'{% if a %}<p id="x">1</p>'.repeat(3000)}`, "a.html", { tier: "all" });
       assert.ok(performance.now() - started < budgetMs(1500), "R14-scanner-22: template branches are read in linear time");
     }
+  });
 
+  section("r14-scanner-23", () => {
     // R14-scanner-23: columns point into the source, not into the form that the scan reads.
     {
       const at = (source, file) => scanUiContent(source, file, { tier: "all" }).active.filter((f) => /hardcoded-color|tailwind-arbitrary/.test(f.ruleId)).map((f) => `${f.line}:${source.split("\n")[f.line - 1].slice(f.column - 1, f.column + 6)}`).sort();
@@ -13767,6 +14023,8 @@ export function runSelfTest({
       assert.deepEqual(at("<i [ngClass]=\"{'p-[3px]': a}\" [style.color]\n =\"'#111111'\" style=\"color:#222222\">x</i>\n", "a.component.html"), ["1:p-[3px]", "2:#111111", "2:#222222"], "R14-scanner-23 bindings");
       assert.deepEqual(at("@Component({ styles: ['a{color:#111111}', `b{color:#222222}`] }) class A {}\n", "a.component.ts"), ["1:#111111", "1:#222222"], "R14-scanner-23 component styles");
     }
+  });
+  section("r14-scanner-24", () => {
     // R14-scanner-24: on a long line a waiver directly after its declaration, or style object, covers that one, else the next.
     {
       const w = "/* dsaf-ignore dsaf/hardcoded-color -- brand mark per legal guidance */";
@@ -13782,6 +14040,8 @@ export function runSelfTest({
         assert.deepEqual(got, [left], `R14-scanner-24 ${file}: ${source}`);
       }
     }
+  });
+  section("r14-scanner-25", () => {
     // R14-scanner-25: the brace depth of 20,000 Sass variables was counted from the start of the file for each.
     {
       const vars = Array.from({ length: 20000 }, (_, i) => `$c-${i}: #112233;`).join("\n");
@@ -13789,10 +14049,9 @@ export function runSelfTest({
       assert.equal(scanUiContent(vars, "a.scss", { tier: "all" }).active.length, 0, "R14-scanner-25");
       assert.ok(performance.now() - started < budgetMs(2000), "R14-scanner-25: colour exemptions are linear");
     }
+  });
 
-    console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  if (finish() !== 0) return 1;
+  console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
+  return 0;
 }

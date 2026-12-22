@@ -16,6 +16,7 @@ import { checkTarget, scanUiContent, splitTailwindVariants } from "./dsaf-hook.m
 import { scanTarget } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { findingFixPlannable, isTokenFixPlannable } from "./token-fix.mjs";
+import { createSections } from "./sections-selftest.mjs";
 
 export function runSelfTest({
   FIX_MODULE_URL,
@@ -28,37 +29,40 @@ export function runSelfTest({
   writeFilePlans,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-fix-test-"));
-  try {
-    mkdirSync(join(scratch, ".dsaf"), { recursive: true });
-    mkdirSync(join(scratch, "src"), { recursive: true });
-    writeFileSync(
-      join(scratch, ".dsaf/rules.json"),
-      JSON.stringify({ protectedFiles: ["src/protected.css"] }),
-      "utf8"
-    );
+  process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  // Sections: every one runs even after a failure, and `--filter <id>` runs a part (sections-selftest.mjs).
+  const { section, finish } = createSections();
+  mkdirSync(join(scratch, ".dsaf"), { recursive: true });
+  mkdirSync(join(scratch, "src"), { recursive: true });
+  writeFileSync(
+    join(scratch, ".dsaf/rules.json"),
+    JSON.stringify({ protectedFiles: ["src/protected.css"] }),
+    "utf8"
+  );
 
-    const protectedCss = join(scratch, "src/protected.css");
-    const appCss = join(scratch, "src/app.css");
-    const appTsx = join(scratch, "src/App.tsx");
-    const heroHtml = join(scratch, "src/hero.html");
+  const protectedCss = join(scratch, "src/protected.css");
+  const appCss = join(scratch, "src/app.css");
+  const appTsx = join(scratch, "src/App.tsx");
+  const heroHtml = join(scratch, "src/hero.html");
 
-    writeFileSync(protectedCss, ".lock { transition: all 200ms; }\n", "utf8");
-    writeFileSync(
-      appCss,
-      [
-        ".card { transition: all 150ms ease; width: 100vw; } .card.is-on { color: red; }",
-        ".btn:focus { outline: none; }",
-        ".pair-a:focus, .pair-b:focus { outline: 0; }",
-      ].join("\n"),
-      "utf8"
-    );
-    writeFileSync(
-      appTsx,
-      'export function App() { return <button className="transition-all w-[100vw] outline-none open:bg-primary">Go</button>; }\n',
-      "utf8"
-    );
-    writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
+  writeFileSync(protectedCss, ".lock { transition: all 200ms; }\n", "utf8");
+  writeFileSync(
+    appCss,
+    [
+      ".card { transition: all 150ms ease; width: 100vw; } .card.is-on { color: red; }",
+      ".btn:focus { outline: none; }",
+      ".pair-a:focus, .pair-b:focus { outline: 0; }",
+    ].join("\n"),
+    "utf8"
+  );
+  writeFileSync(
+    appTsx,
+    'export function App() { return <button className="transition-all w-[100vw] outline-none open:bg-primary">Go</button>; }\n',
+    "utf8"
+  );
+  writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
 
+  section("dry-run-and-apply", () => {
     // 1. Dry-run must not modify files and must respect protectedFiles
     const dryRes = planFloorFixes(scratch);
     assert.equal(dryRes.dryRun, true);
@@ -81,7 +85,9 @@ export function runSelfTest({
     // Clean check without protected file confirms 0 Floor left in editable files
     rmSync(protectedCss);
     assert.equal(checkTarget(scratch, { tier: "floor" }).counts.floor, 0);
+  });
 
+  section("r1", () => {
     // 3. Round 1 regressions: nested CSS outline, :focus-within/:is() untouched, leading comment comma preserved,
     // transition: all !important valid, --rule bare prefix, TSX <video> playsInline, --max-files 0, deep protected path
     const regFix = join(scratch, "reg-fix");
@@ -124,7 +130,9 @@ export function runSelfTest({
     assert.match(patchedCss, /:is\(a, button\):focus \{ outline: none; \}/, "Must leave :is() untouched");
     assert.match(patchedCss, /transform 200ms ease !important;/, "!important must appear once at end");
     assert.match(readFileSync(tsxVid, "utf8"), /<video muted playsInline autoPlay onEnded/, "TSX <video> must receive camelCase playsInline");
+  });
 
+  section("r2", () => {
     // 4. Round 2 regressions: ? wildcard in protectedFiles, !important/comment `;` on :focus-visible,
     // multiline transition + multiline comment preservation, bare focus-visible:ring & transition-all-fast
     const r2Fix = join(scratch, "r2-fix");
@@ -157,7 +165,9 @@ export function runSelfTest({
     assert.match(r2Patched, /\.multi-ln \{\n  transition: all\n    200ms ease;\n\}/, "Multiline transition must stay uncorrupted");
     assert.match(r2Patched, /transform 200ms \/\* multi\n  line comment \*\/;/, "Multiline comment after transition must stay intact");
     assert.equal(readFileSync(r2Tsx, "utf8"), `<div className="transition-all-fast outline-none focus-visible:ring" />\n`, "Unflagged classes must stay untouched");
+  });
 
+  section("r3", () => {
     // 5. Round 3 regressions: quoted video attrs, \nw-[100vw], multiline/template outline-none, multi outline resets, ::backdrop
     const r3Fix = join(scratch, "r3-fix");
     mkdirSync(join(r3Fix, "src"), { recursive: true });
@@ -194,7 +204,9 @@ export function runSelfTest({
     assert.match(r3TsxAfter, /<video muted playsInline autoplay poster="\/img\/muted\.jpg"/, "Quoted muted filename must still receive muted playsInline");
     assert.match(r3TsxAfter, /\bw-full\b/, "w-[100vw] after leading newline must fix to w-full");
     assert.match(r3TsxAfter, /outline-none focus-visible:ring-2/, "Template className outline-none must receive ring");
+  });
 
+  section("r4", () => {
     // 5. Round 4 regressions: compound outline without semicolon, same-line safe/bad focus split, non-outline :focus body preserved, template/offset TW
     const r4Fix = join(scratch, "r4-fix");
     mkdirSync(join(r4Fix, "src"), { recursive: true });
@@ -231,7 +243,9 @@ export function runSelfTest({
     const r4TsxAfter = readFileSync(r4Tsx, "utf8");
     assert.match(r4TsxAfter, /!transition(?!-)/, "!transition-all must fix to !transition(?!-)");
     assert.match(r4TsxAfter, /!w-full/, "!w-[100vw] must fix to !w-full");
+  });
 
+  section("r5", () => {
     // 6. Round 5 regressions: @supports/@media untouched, @apply fixed, !important skipped cleanly on base selector,
     // trailing ! tailwind & cn() fixed, monorepo nested protectedFiles honored
     const r5Fix = join(scratch, "r5-fix");
@@ -274,7 +288,9 @@ export function runSelfTest({
     const r5TsxAfter = readFileSync(r5Tsx, "utf8");
     assert.match(r5TsxAfter, /className="outline-none! focus-visible:ring-2 focus-visible:ring-offset-2"/);
     assert.match(r5TsxAfter, /cn\("px-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2"/);
+  });
 
+  section("r6", () => {
     // 7. Round 6 regressions: cubic-bezier transition + ! important, multiline @apply, nested-bracket variant,
     // single-colon :before, multiline no-semi outline, base selector no phantom no-op patch,
     // package .dsaf/rules.json never shadows repo-root protectedFiles
@@ -313,7 +329,9 @@ export function runSelfTest({
     assert.match(r6After, /@apply \[&\[data-state=open\]\]:transition(?!-);/);
     assert.match(r6After, /\.nosemi:focus:not\(:focus-visible\)\s*\{\s*outline: none\s*\}/);
     assert.match(r6After, /\.nosemi:focus-visible\s*\{[\s\S]*outline: 2px solid/);
+  });
 
+  section("r7", () => {
     // 8. Round 7 regressions: container/named-group @apply variants, sibling @apply focus-visible:ring-2, Vue :muted="false" manual skip
     const r7Fix = join(scratch, "r7-fix");
     mkdirSync(join(r7Fix, "src"), { recursive: true });
@@ -331,7 +349,9 @@ export function runSelfTest({
     const r7CssAfter = readFileSync(join(r7Fix, "src/comp.css"), "utf8");
     assert.match(r7CssAfter, /\.r7-a \{ @apply @md:transition(?!-) @\[600px\]:w-full; \}/);
     assert.match(r7CssAfter, /\.r7-b \{ @apply outline-none; @apply focus-visible:ring-2; \}/);
+  });
 
+  section("r8", () => {
     // 9. Round 8 regressions: Svelte {playsinline}, Vue :playsinline, SCSS #{$dur}, :focus:hover idempotency, quoted data-[state="open"]
     const r8Fix = join(scratch, "r8-fix");
     mkdirSync(join(r8Fix, "src"), { recursive: true });
@@ -359,7 +379,9 @@ export function runSelfTest({
     assert.match(r8ScssAfter, /@apply outline-2 outline-none focus-visible:ring-2 focus-visible:ring-offset-2;/);
     const r8Applied2 = applyFloorFixes(r8Fix);
     assert.equal(r8Applied2.patchesApplied, 0, "fix-floor must be idempotent after Round 8 fixes");
+  });
 
+  section("r9", () => {
     // 10. Round 9 regressions (R9-A2-09, R9-A2-14): :not(:focus-visible) comma safety & reverse-cascade preservation without duplicate rule
     const r9Fix = join(scratch, "r9-fix");
     mkdirSync(join(r9Fix, "src"), { recursive: true });
@@ -378,7 +400,9 @@ export function runSelfTest({
     assert.match(r9CssAfter, /\.btn:focus:not\(:focus-visible\) \{ outline: none; \}/);
     assert.match(r9CssAfter, /\.a:not\(:focus-visible\), \.b:focus:not\(:focus-visible\) \{ outline: none; \}/);
     assert.match(r9CssAfter, /\.b:focus-visible \{ outline: 2px solid/);
+  });
 
+  section("r10", () => {
     // 11. Round 10 regressions (R10-A2-07, R10-A2-12, R10-A2-18): inline-comment selector skip, mixed comma per-branch fv dedupe, multiline !important outline
     const r10Fix = join(scratch, "r10-fix");
     mkdirSync(join(r10Fix, "src"), { recursive: true });
@@ -407,7 +431,9 @@ export function runSelfTest({
       ".btn/* primary */:focus { outline: none; }\n",
       "Selector containing inline comment must not be corrupted into descendant combinator"
     );
+  });
 
+  section("r11", () => {
     // Round 11 regressions (R11-A2-03, R11-A2-12, R11-A2-13, R11-A2-21):
     const r11Fix = join(scratch, "r11-fix");
     mkdirSync(join(r11Fix, "src"), { recursive: true });
@@ -434,7 +460,9 @@ export function runSelfTest({
     assert.equal((readFileSync(join(r11Fix, "src/app.css"), "utf8").match(/\.btn:focus-visible/g) || []).length, 2, "Nested .card .btn:focus-visible must not be duplicated");
     assert.equal(r11Applied.afterFloor, 1, "Only manual-skip [&_button]:outline-none remains in Floor after applying safe fixes");
     assert.equal(planFloorFixes(r11Fix).patchesPlanned, 0, "Zero remaining auto-fix patches after apply");
+  });
 
+  section("r12", () => {
     // Round 12 regressions (R12-A2-01, R12-A2-05, R12-A2-09, R12-A2-10):
     const r12Fix = join(scratch, "r12-fix");
     mkdirSync(join(r12Fix, "src"), { recursive: true });
@@ -459,7 +487,9 @@ export function runSelfTest({
     assert.equal(r12Pass2.patchesApplied, 0, "Second pass of fix-floor must be 100% idempotent");
     assert.equal(r12Pass1.afterFloor, 1, "Only manual [&_button]:outline-none remains in Floor; multi.tsx and notfv.css converge in 1 pass");
     assert.equal(readFileSync(join(r12Fix, "src/vid.svelte"), "utf8"), '<video autoplay bind:muted src="clip.mp4"></video>\n');
+  });
 
+  section("r13", () => {
     // Round 13 regressions (R13-A2-01, R13-A2-13, R13-A2-14):
     const r13Fix = join(scratch, "r13-fix");
     mkdirSync(join(r13Fix, "src"), { recursive: true });
@@ -490,7 +520,9 @@ export function runSelfTest({
     );
     assert.match(readFileSync(join(r13Fix, "src/Helper.tsx"), "utf8"), /transition(?!-) w-full/);
     assert.match(readFileSync(join(r13Fix, "src/Mixed.css"), "utf8"), /\.btn:focus-visible,\s*\.other:focus-visible/);
+  });
 
+  section("r14", () => {
     // Round 14 regressions (R14-A2-02, R14-A2-03, R14-A2-05, R14-A2-11):
     const r14Fix = join(scratch, "r14-fix");
     mkdirSync(join(r14Fix, "src"), { recursive: true });
@@ -522,7 +554,9 @@ export function runSelfTest({
       r14Applied.manualSkipped.some((s) => s.file === "src/TwChildSk.css" && /\[&_button\]:outline-none/.test(s.reason)),
       "Arbitrary [&_button]:outline-none under parent :focus-visible must be reported in manualSkipped"
     );
+  });
 
+  section("r15", () => {
     // Round 15 regression (R15-A2-04): outline: revert on :focus-visible must leave zero fixes and untouched file
     const r15RevertDir = join(scratch, "r15-revert");
     mkdirSync(join(r15RevertDir, "src"), { recursive: true });
@@ -532,7 +566,9 @@ export function runSelfTest({
     assert.equal(r15Plan.patchesPlanned, 0, "outline: revert on :focus-visible must produce 0 planned fixes");
     applyFloorFixes(r15RevertDir, { dryRun: false });
     assert.equal(readFileSync(join(r15RevertDir, "src/Revert.css"), "utf8"), revertCss, "outline: revert file must remain untouched");
+  });
 
+  section("r16", () => {
     // Round 16 regressions (R16-A2-04, R16-A2-06, R16-A2-11, R16-A2-14):
     const r16SafeDir = join(scratch, "r16-safe");
     mkdirSync(join(r16SafeDir, "src"), { recursive: true });
@@ -546,14 +582,18 @@ export function runSelfTest({
       '.btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--ring) 80%, rgba(0, 0, 0, 0)); }\n'
     );
     assert.equal(planFloorFixes(r16SafeDir).patchesPlanned, 0, "<Video />, arbitrary content-[...], focus:ring-2, and color-mix() must not produce edits");
+  });
 
+  section("r17", () => {
     // Round 17 regressions (R17-A2-F1, R17-A2-F2):
     // F1: content: "transition: all 200ms; width: 100vw; outline: none;" must never be rewritten
     const r17StrDir = join(scratch, "r17-string-literal");
     mkdirSync(join(r17StrDir, "src"), { recursive: true });
     writeFileSync(join(r17StrDir, "src/badge.css"), '.badge::after { content: "transition: all 200ms; width: 100vw; outline: none;"; }\n');
     assert.equal(planFloorFixes(r17StrDir).patchesPlanned, 0, "F1 CSS quoted content strings must never be rewritten");
+  });
 
+  section("f2", () => {
     // F2: multi-branch rule .a, .b { outline: none; } when .a:focus-visible already exists must only emit .b:focus-visible
     const r17FvDir = join(scratch, "r17-fv-dup");
     mkdirSync(join(r17FvDir, "src"), { recursive: true });
@@ -567,7 +607,9 @@ export function runSelfTest({
     assert.match(r17PatchedCss, /\.a:focus-visible \{ outline: 2px solid var\(--ring\); \}/);
     assert.doesNotMatch(r17PatchedCss, /\.a:focus-visible, \.b:focus-visible/);
     assert.match(r17PatchedCss, /\.b:focus-visible \{ outline: 2px solid/);
+  });
 
+  section("r18", () => {
     // Round 18 regressions (R18-A2-07, R18-A2-19): reverse-cascade :focus with sibling declarations must patch; dsCss: "" must reject
     const r18RevDir = join(scratch, "r18-rev-cascade");
     mkdirSync(join(r18RevDir, "src"), { recursive: true });
@@ -579,7 +621,9 @@ export function runSelfTest({
     assert.equal(r18RevPlan.beforeFloor, 1);
     assert.equal(r18RevPlan.patchesPlanned, 1);
     assert.throws(() => planFloorFixes(r18RevDir, { dsCss: "" }), /cannot be empty/);
+  });
 
+  section("r19", () => {
     // Round 19 regression (R19-A2-07): conflicting Tailwind focus-visible:ring-0 skips duplicate patch cleanly
     const r19Ring0Dir = join(scratch, "r19-ring0");
     mkdirSync(join(r19Ring0Dir, "src"), { recursive: true });
@@ -588,7 +632,9 @@ export function runSelfTest({
     assert.equal(r19Ring0Plan.patchesPlanned, 0, "Conflicting focus-visible:ring-0 must skip focus-visible:ring-2 patch");
     assert.equal(r19Ring0Plan.manualSkipped.length >= 1, true);
     assert.equal(readFileSync(join(r19Ring0Dir, "src/Btn.tsx"), "utf8").includes("focus-visible:ring-2"), false);
+  });
 
+  section("r20", () => {
     // Round 20 regression (R20-A2-M10): @apply focus-visible:ring-0 and focus-visible:ring-[color:transparent] skip conflicting patches cleanly
     const r20RingDir = join(scratch, "r20-ring-cancel");
     mkdirSync(join(r20RingDir, "src"), { recursive: true });
@@ -597,7 +643,9 @@ export function runSelfTest({
     const r20RingPlan = planFloorFixes(r20RingDir);
     assert.equal(r20RingPlan.patchesPlanned, 0);
     assert.equal(r20RingPlan.manualSkipped.length >= 2, true);
+  });
 
+  section("r22+r23", () => {
     // Round 22 regression (R22-A2-L1): quote- and paren-aware declaration end scan handles ';' inside CSS string values on :focus-visible
     const r22SemiDir = join(scratch, "r22-semi-fv");
     mkdirSync(join(r22SemiDir, "src"), { recursive: true });
@@ -649,7 +697,9 @@ export function runSelfTest({
     ]) {
       assert.equal(spawnSync(process.execPath, [fixSelfPath, ...badFixCli], { encoding: "utf8" }).status, 2);
     }
+  });
 
+  section("r24", () => {
     // Round 24 regressions (A2-H1 quoted Tw strings, A2-H2 basename protectedFiles, A1-M2 invalid protectedFiles, A2-M5 [outline:none])
     const r24FixDir = join(scratch, "r24-fix");
     mkdirSync(join(r24FixDir, ".dsaf"), { recursive: true });
@@ -668,7 +718,9 @@ export function runSelfTest({
     assert.match(r24CmpAfter, /\[outline:none\] focus-visible:ring-2 focus-visible:ring-offset-2/, "R24 A2-M5: [outline:none] must be paired cleanly");
     writeFileSync(join(r24FixDir, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: "not-an-array" }));
     assert.throws(() => planFloorFixes(r24FixDir), /protectedFiles must be an array of strings/);
+  });
 
+  section("r25", () => {
     // Round 25 regressions (A2-H3 bind:muted={false}, A2-H5 <style> in string, A2-M1 Svelte sibling class:focus-visible:ring-2, A4-L1 isDirectCliEntry)
     const r25FixDir = join(scratch, "r25-fix");
     mkdirSync(r25FixDir, { recursive: true });
@@ -687,8 +739,10 @@ export function runSelfTest({
       true,
       "R25 A2-H3: bind:muted={false} must be skipped cleanly instead of duplicating muted attr"
     );
-    const dirSymType = process.platform === "win32" ? "junction" : "dir";
-    const isWinSymPerm = (err) => process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
+  });
+  const dirSymType = process.platform === "win32" ? "junction" : "dir";
+  const isWinSymPerm = (err) => process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
+  section("r25-cli", () => {
     const r25FixSelfPath = fileURLToPath(FIX_MODULE_URL);
     const fixSymCli = join(scratch, "fix-sym.mjs");
     let fixCliSymOk = true;
@@ -701,7 +755,9 @@ export function runSelfTest({
     if (fixCliSymOk) {
       assert.equal(spawnSync(process.execPath, [fixSymCli, "--help"], { encoding: "utf8" }).status, 0);
     }
+  });
 
+  section("r26", () => {
     // Round 26 regressions (A2-H4 TW v4 functional/uppercase variants, A2-M5 cva/cn outline-none, A2-L16 inline-size: 100vw)
     const r26FixDir = join(scratch, "r26-fix");
     mkdirSync(r26FixDir, { recursive: true });
@@ -714,7 +770,9 @@ export function runSelfTest({
     assert.equal(r26FixPlan.afterFloor, 0, "R26 fix-floor must resolve cva/cn outline-none, TW v4 variants, and inline-size: 100vw");
     assert.match(readFileSync(join(r26FixDir, "style.css"), "utf8"), /inline-size:\s*100%/);
     assert.match(readFileSync(join(r26FixDir, "comp.tsx"), "utf8"), /supports-\(display:grid\):transition(?!-)/);
+  });
 
+  section("r27", () => {
     // Round 27 (A2-H4 symlink escape / protectedFiles bypass / dangling .dsaf.bak symlink; A2-L1 manualSkipped for CSS-in-JS & inline style)
     const r27SymProj = join(scratch, "r27-sym-proj");
     const r27OutVictim = join(scratch, "r27-outside-victim.css");
@@ -753,7 +811,9 @@ export function runSelfTest({
     assert.equal(r27ManualPlan.beforeFloor, 9);
     assert.equal(r27ManualPlan.filesPlanned, 0);
     assert.equal(r27ManualPlan.manualSkipped.length, 9, "Un-autofixable inline/CSS-in-JS Floor findings must populate manualSkipped");
+  });
 
+  section("dialects", () => {
     // Dialects: Less and MDX are checked but never edited (each fixable finding is listed with the reason); PostCSS is
     // fixed as CSS.
     const dialectFixDir = join(scratch, "dialect-fix");
@@ -772,7 +832,9 @@ export function runSelfTest({
       ]
     );
     assert.equal(dialectPlan.patchesPlanned, 1, "the PostCSS transition is fixed as CSS");
+  });
 
+  section("r28", () => {
     // Round 28 regressions (A2-H2 cva variants remediation, A2-L2 same-line size-[100vw] manualSkipped accounting)
     const r28Dir = join(scratch, "r28-fix");
     mkdirSync(r28Dir, { recursive: true });
@@ -788,7 +850,9 @@ export function runSelfTest({
     const r28Applied = applyFloorFixes(r28Dir, { dryRun: false });
     assert.match(readFileSync(join(r28Dir, "cva.tsx"), "utf8"), /transition(?!-) w-full outline-none focus-visible:ring-2 focus-visible:ring-offset-2 open:bg-primary/, "R28 A2-H2: cva variants must be patched cleanly");
     assert.equal(r28Applied.afterFloor, 1, "Only manual size-[100vw] remains unpatched");
+  });
 
+  section("r29", () => {
     // Round 29 (A2-M3, A2-M6, A2-H2)
     const r29Dir = join(scratch, "r29-fix");
     mkdirSync(r29Dir, { recursive: true });
@@ -808,7 +872,9 @@ export function runSelfTest({
     assert.match(combCssOut, /\.btn:focus-visible > \.label \{/, "R29 A2-M6: must emit reachable .btn:focus-visible > .label");
     assert.match(readFileSync(join(r29Dir, "Btn.svelte"), "utf8"), /transition(?!-)/, "R29 A2-H2: Svelte chained modifiers element patched");
     assert.equal(r29Applied.afterFloor, 1, "Only manual inline style='outline: none' in mix.html remains");
+  });
 
+  section("r30", () => {
     // Round 30 (A2-L6): multi-<style> focus check across unscoped styles (0 edits), while <style scoped> must not cover unscoped <style>
     const r30Dir = join(scratch, "r30-fix");
     mkdirSync(r30Dir, { recursive: true });
@@ -824,7 +890,9 @@ export function runSelfTest({
     assert.equal(r30Plan.beforeFloor, 1, "R30 A2-L6: only Scoped.vue unscoped <style> must fail");
     assert.equal(r30Plan.filesPlanned, 1);
     assert.ok(r30Plan.files[0].rel.endsWith("Scoped.vue"));
+  });
 
+  section("r31", () => {
     // Round 31 regressions (A2-H2 nested :focus ancestor, A2-M5 border:none base, A2-M6 cross-<style>, A2-M7 multi-decl ruleLine, A2-M8 non-zero ring-opacity-75)
     const r31Dir = join(scratch, "r31-fix");
     mkdirSync(r31Dir, { recursive: true });
@@ -879,7 +947,9 @@ export function runSelfTest({
     assert.match(opOut, /outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus:ring-opacity-75/, "R31 A2-M8: ring-opacity-75 must patch");
     assert.match(opOut, /outline-none focus:ring-opacity-0/, "R31 A2-M8: ring-opacity-0 must stay skipped");
     assert.equal(r31Apply.afterFloor, 2, "R31: only nested .btn:focus { .label } + focus:ring-opacity-0 remain Floor");
+  });
 
+  section("r32", () => {
     // Round 32 regressions (A2-H1 @apply arbitrary utilities must patch validly without duplicate CSS collision)
     const r32Dir = join(scratch, "r32-fix");
     mkdirSync(r32Dir, { recursive: true });
@@ -895,7 +965,9 @@ export function runSelfTest({
       /@apply \[width:100%\] \[min-width:100%\] transition \[outline:none\] focus-visible:ring-2 focus-visible:ring-offset-2;/,
       "R32 A2-H1: @apply [width:100vw]/[min-width:100vw]/[transition:all]/[outline:none] must patch without corrupting bracket syntax"
     );
+  });
 
+  section("r33", () => {
     // Round 33 regressions (A2-H2 & A2-L8: markup transition-[all] + [width:100vw] + safe skip for complex variants)
     const r33Dir = join(scratch, "r33-fix");
     mkdirSync(r33Dir, { recursive: true });
@@ -908,7 +980,9 @@ export function runSelfTest({
     assert.match(r33Out, /hover:transition \[width:100%\] transition-\[all_200ms\]/, "R33 A2-H2/L8: exact transition-[all]/[width:100vw] patched while complex transition-[all_200ms] skipped");
     assert.equal(r33Apply.afterFloor, 1, "R33 A2-H2/M6/L8: only skipped transition-[all_200ms] remains Floor (shadow-[...] focus ring accepted)");
     assert.ok(r33Apply.manualSkipped.some((sk) => sk.ruleId === "dsaf/no-transition-all" && /transition-\[all_200ms\]/.test(sk.reason)));
+  });
 
+  section("r34", () => {
     // Round 34 (A2-M5 cross-file --ds-css @layer order & hierarchical sub-layers, A2-L4 w-screen, A2-L6 @apply transition-[all]):
     const r34DsCssDir = join(scratch, "r34-dscss");
     mkdirSync(r34DsCssDir, { recursive: true });
@@ -939,7 +1013,9 @@ export function runSelfTest({
     const r34PageApply = applyFloorFixes(join(r34DsCssDir, "Page.tsx"), { dryRun: false });
     assert.equal(r34PageApply.afterFloor, 0, "R34 A2-L4: markup w-screen variants fix cleanly while w-screen-md stays untouched");
     assert.match(readFileSync(join(r34DsCssDir, "Page.tsx"), "utf8"), /sm:w-full min-w-full max-w-full w-screen-md/);
+  });
 
+  section("r36", () => {
     // Round 36 (R35-A2-H1 lower-layer unrelated !important & R35-A2-H4 conditional ring killer conflict):
     const r36FixDir = join(scratch, "r36-fix");
     mkdirSync(r36FixDir, { recursive: true });
@@ -958,7 +1034,9 @@ export function runSelfTest({
     const r36RingPlan = planFloorFixes(join(r36FixDir, "RingKill.tsx"));
     assert.equal(r36RingPlan.patchesPlanned, 0, "R36 A2-H4: dark:focus-visible:ring-0 must skip auto-patching incomplete focus-visible:ring-2");
     assert.ok(r36RingPlan.manualSkipped.some((s) => /conflicting focus ring suppression/i.test(s.reason)));
+  });
 
+  section("r38+r39", () => {
     // Round 38 (R37-A2-M2 @apply dark:focus-visible:ring-0 + ring-transparent + R37-A2-M1 earlier box-shadow):
     const r38FixDir = join(scratch, "r38-fix");
     mkdirSync(r38FixDir, { recursive: true });
@@ -989,7 +1067,9 @@ export function runSelfTest({
     );
     const r39ApplyBorder = applyFloorFixes(join(r38FixDir, "apply-border-imp.css"), { dryRun: false });
     assert.equal(r39ApplyBorder.afterFloor, 0, "R39 A2-H1: fix-floor must patch .btn:focus-visible blocked by base border: 0 !important");
+  });
 
+  section("r41+r42+r43+r44+r46", () => {
     // Round 41 (R40-A2-M1 case-insensitive protectedFiles prefix + R40-A2-M2 direct !important preservation & sibling dedup):
     const r41FixDir = join(scratch, "r41-fix");
     mkdirSync(join(r41FixDir, ".dsaf"), { recursive: true });
@@ -1092,7 +1172,9 @@ export function runSelfTest({
     const r46ZeroMixRes = applyFloorFixes(r46ZeroMixCss, { dryRun: false });
     assert.ok(r46ZeroMixRes.patchesApplied >= 1, "R46 A2-H1: invisible light-dark focus outline must be remediated");
     assert.equal(r46ZeroMixRes.afterFloor, 0, "R46 A2-H1: remediated light-dark focus outline must pass Floor");
+  });
 
+  section("r47", () => {
     // Round 47 (A2-M6 externalCssBlocks merged into allCandidateBlocks in buildFocusReplacementEdits):
     const r47ExtDir = join(scratch, "r47-ext-ds");
     mkdirSync(r47ExtDir, { recursive: true });
@@ -1117,7 +1199,9 @@ export function runSelfTest({
     const r47CompAfter = readFileSync(r47CompCss, "utf8");
     assert.doesNotMatch(r47CompAfter, /\.ext-btn:focus-visible/, "R47 A2-M6: must not insert duplicate .ext-btn:focus-visible already provided by --ds-css");
     assert.match(r47CompAfter, /\.ext-imp:focus-visible\s*\{[^}]*!important/, "R47 A2-M6: must emit !important when --ds-css has .ext-imp:focus { outline: none !important }");
+  });
 
+  section("r48", () => {
     // Round 48 (A2-H1 external suppression rules in --ds-css without visible focus indicator):
     const r48ExtDir = join(scratch, "r48-ext-supp");
     mkdirSync(r48ExtDir, { recursive: true });
@@ -1145,7 +1229,9 @@ export function runSelfTest({
     assert.equal(r48ExtRes.afterFloor, 0, "R48 A2-H1: fix-floor with external suppression --ds-css must remediate to 0 Floor violations");
     const r48CompAfter = readFileSync(r48CompCss, "utf8");
     assert.match(r48CompAfter, /\.ext-only-imp:focus-visible\s*\{[^}]*outline:[^;]*!important/, "R48 A2-H1: must emit !important against external .ext-only-imp:focus { outline: none !important }");
+  });
 
+  section("r50", () => {
     // Round 50 (R50-A2-M5 compound 100vw arithmetic must skip cleanly while plain / !important / commented 100vw rewrite):
     const r50VwDir = join(scratch, "r50-vw");
     mkdirSync(r50VwDir, { recursive: true });
@@ -1160,7 +1246,9 @@ export function runSelfTest({
     const r50VwOkRes = applyFloorFixes(r50VwOkCss, { dryRun: false });
     assert.equal(r50VwOkRes.afterFloor, 0, "R50 A2-M5: standalone 100vw !important and commented 100vw must remediate cleanly");
     assert.equal(readFileSync(r50VwOkCss, "utf8"), ".b { width: 100% !important; }\n.c { inline-size: 100% /* full */; }\n");
+  });
 
+  section("r52", () => {
     // Round 52 (R52-A2-M4 @apply autofix must re-evaluate border/box-shadow suppression for candidate focus-visible:ring-2):
     const r52AppDir = join(scratch, "r52-apply-boximp");
     mkdirSync(r52AppDir, { recursive: true });
@@ -1171,7 +1259,9 @@ export function runSelfTest({
     const r52AppAfter = readFileSync(r52AppCss, "utf8");
     assert.doesNotMatch(r52AppAfter, /focus-visible:ring-2/, "R52 A2-M4: must NOT insert focus-visible:ring-2 when box-shadow is !important-suppressed");
     assert.match(r52AppAfter, /focus-visible:outline-/, "R52 A2-M4: must insert outline focus recovery when box-shadow is !important-suppressed");
+  });
 
+  section("r53+r54+r55", () => {
     // Round 53 (R53-A2-H1 conditional @apply focus recovery + R53-A2-M1 has-focus pairing):
     const r53Dir = join(scratch, "r53-fixes");
     mkdirSync(r53Dir, { recursive: true });
@@ -1266,7 +1356,9 @@ export function runSelfTest({
     assert.match(r55FixedTsx, /focus-visible:ring-2/);
     assert.match(r55FixedTsx, /\bw-full\b/);
     assert.match(r55FixedTsx, /\btransition(?!-)\b/);
+  });
 
+  section("r56", () => {
     // Round 56 (A2-H1 quoted Tailwind variants uncorrupted, A2-H2 valid ! modifier order, A2-H3 skip @keyframes):
     const r56Dir = join(scratch, "r56-h1-h2-h3");
     mkdirSync(r56Dir, { recursive: true });
@@ -1305,7 +1397,9 @@ export function runSelfTest({
     const fixedKfHtml = readFileSync(r56KfHtml, "utf8");
     assert.doesNotMatch(fixedKfHtml, /(?:0%|100%):focus-visible/, "R56 A2-H3: must not corrupt @keyframes with 0%:focus-visible rules");
     assert.match(fixedKfHtml, /\.btn:focus-visible\b/, "R56 A2-H3: sibling .btn still gets :focus-visible patch");
+  });
 
+  section("r57", () => {
     // R57 A2-H2: focusTargetOrder preservation in fix-floor (focus-visible:*:outline-none & @apply)
     const r57Dir = join(scratch, "r57-a2-h2");
     mkdirSync(r57Dir, { recursive: true });
@@ -1318,7 +1412,9 @@ export function runSelfTest({
     assert.equal(r57Res.afterFloor, 0, "R57 A2-H2: both TSX and CSS must remediate to 0 Floor");
     assert.match(readFileSync(r57Tsx, "utf8"), /focus-visible:\*:ring-2 focus-visible:\*:ring-offset-2/);
     assert.match(readFileSync(r57Css, "utf8"), /focus-visible:\*:ring-2 focus-visible:\*:ring-offset-2/);
+  });
 
+  section("r60", () => {
     // R60 parity (#9 CSS --icon-hint: <svg> & #3 <style jsx> comment safety):
     const r60Dir = join(scratch, "r60-css-jsx");
     mkdirSync(r60Dir, { recursive: true });
@@ -1345,7 +1441,9 @@ export function runSelfTest({
     const r60TsxAfter = readFileSync(r60Tsx, "utf8");
     assert.match(r60TsxAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #3: <style jsx> comment must stay untouched");
     assert.match(r60TsxAfter, /\.btn \{ transition: color 200ms, background-color 200ms, border-color 200ms, box-shadow 200ms, opacity 200ms, transform 200ms; \}/, "R60 #3: <style jsx> live .btn transition: all must be patched");
+  });
 
+  section("r61", () => {
     // R61 (#1 single-line quoted <style jsx> focus insert, #2 <style jsx> template interpolation, #8 cascade !important block):
     {
       const r61Dir = join(scratch, "r61-fixes");
@@ -1383,7 +1481,9 @@ export function runSelfTest({
       assert.equal(impRes.manualSkipped.length, 1, "R61 #8: cascade !important block must record manualSkipped");
       assert.equal(readFileSync(appImpFile, "utf8"), appImpOrig, "R61 #8: app.css must stay unmodified when skipped");
     }
+  });
 
+  section("r62", () => {
     // R62 #6 (dead :focus-visible before unfixable override), #7 (sibling covered manualSkipped), #8 (.htm uppercase <VIDEO>):
     {
       const r62Dir = join(scratch, "r62-tests");
@@ -1433,7 +1533,9 @@ export function runSelfTest({
       assert.equal(r62HtmRes.afterFloor, 0, "R62 #8: .htm uppercase <VIDEO autoplay> must pass Floor after fix");
       assert.match(readFileSync(r62HtmFile, "utf8"), /<VIDEO muted playsinline autoplay src="hero\.mp4"><\/VIDEO>/);
     }
+  });
 
+  section("r63", () => {
     // R63 #1 (preserve cva compoundVariants discriminators), #2 (fix TS generic helpers), #4 (fix uppercase HTML CLASS=):
     {
       const r63Dir = join(scratch, "r63-tests");
@@ -1602,7 +1704,7 @@ export function runSelfTest({
       const r68DirectSymDir = join(r67Dir, "direct-sym");
       mkdirSync(join(r68DirectSymDir, "src"), { recursive: true });
       const directSymCss = join(r68DirectSymDir, "src/sym.css");
-      if (trySymFile(aliasTargetCss, directSymCss)) {
+      if (trySymlink(aliasTargetCss, directSymCss)) {
         const r68DirectDirRes = applyFloorFixes(r68DirectSymDir, { dryRun: false });
         assert.equal(r68DirectDirRes.filesModified, 0, "R68 #3: escaping symlink inside target root must be refused");
         const r68DirectFileRes = applyFloorFixes(directSymCss, { dryRun: false });
@@ -2370,7 +2472,9 @@ export function runSelfTest({
         assert.equal(pass2.patchesApplied, 0, `R102 A3-H2 (${label}) pass2 must be idempotent: ${readFileSync(fp, "utf8")}`);
       }
     }
+  });
 
+  section("r103", () => {
     // R103 A3-M1 (JS hex/unicode escape mapping in Tailwind Floor remediation) & A3-M2 (buildOrderedFocusRingPrefix target preservation)
     {
       const r103OutEsc = join(scratch, "r103-esc-out.tsx");
@@ -2430,7 +2534,9 @@ export function runSelfTest({
         "R103 A3-M2: arbitrary target outline removal still stays skipped for manual review"
       );
     }
+  });
 
+  section("r107", () => {
     // R107 A3-3 (sibling has-[+...]/has-[~...] preservation) & A3-4 (combined [&.cond:focus] predicate preservation)
     {
       const r107SibTsx = join(scratch, "r107-sib.tsx");
@@ -2482,7 +2588,9 @@ export function runSelfTest({
         '<div className="[&.open:has(+input:focus)]:outline-none [&.open:has(+input:focus)]:ring-2 [&.open:has(+input:focus)]:ring-offset-2" />'
       );
     }
+  });
 
+  section("r109", () => {
     // R109 A3-1 (isBlockUnfixableOutlineRemoval alignment with unfixable @apply, split :focus/:focus-visible, and JSX dynamic/escaped selectors & bodies)
     {
       for (const [fn, src] of [
@@ -2512,7 +2620,9 @@ export function runSelfTest({
       assert.equal(r109FixRes.afterFloor, 0, "R109 positive control afterFloor must drop to 0");
       assert.equal(r109FixRes.manualSkipped.length, 0, "R109 positive control must have no manual skips");
     }
+  });
 
+  section("r110", () => {
     // R110 A3 (all CSS-suppressed @apply outline removals paired + JS identity-escaped Tailwind utilities)
     {
       const r110MultiSup = join(scratch, "r110-multi-sup.css");
@@ -2561,7 +2671,9 @@ export function runSelfTest({
       assert.equal(r110EscRes.afterFloor, 0, "R110 JS identity-escaped Floor classes afterFloor must drop to 0");
       assert.equal(r110EscRes.manualSkipped.length, 0, "R110 JS identity-escaped Floor classes must auto-fix cleanly");
     }
+  });
 
+  section("r112", () => {
     // R112 regression tests (Area 3: quoted Tailwind arbitrary attribute variants auto-remediation)
     {
       const r112Dir = join(scratch, "r112-quoted-tw");
@@ -2731,7 +2843,9 @@ export function runSelfTest({
       assert.equal(r116JsVidRes.afterFloor, 0, "R116 .js JSX <video autoPlay /> must have afterFloor=0");
       assert.equal(readFileSync(r116JsVid, "utf8"), "export const V = () => <video muted playsInline autoPlay />;\n");
     }
+  });
 
+  section("r144", () => {
     // R144: Nested :is()/:where() focus & :has(:focus*) arbitrary variants emit clean non-focus prefixes
     {
       const r144Dir = join(scratch, "r144");
@@ -2779,7 +2893,9 @@ export function runSelfTest({
         "R144 target-is-fv: arbitrary target outline removal remains skipped for manual review"
       );
     }
+  });
 
+  section("r145", () => {
     // R145: file & dir symlink deduplication lets canonical real files get remediated cleanly
     {
       const r145Dir = join(scratch, "r145");
@@ -2822,7 +2938,9 @@ export function runSelfTest({
         assert.equal(daRes.protectedSkipped.length, 0);
       }
     }
+  });
 
+  section("r147", () => {
     // R147: Vue <style scoped> specificity handling in fix-floor
     {
       const r147Dir = join(scratch, "r147-scoped");
@@ -2863,7 +2981,9 @@ export function runSelfTest({
       const case3ScopedPart = case3After.slice(case3After.indexOf("<style scoped>"));
       assert.match(case3ScopedPart, /button:focus-visible\s*\{/, "R147 case3 must insert button:focus-visible inside <style scoped>");
     }
+  });
 
+  section("r153", () => {
     // R153: case-sensitive CSS & Tailwind focus selector matching in fix-floor
     {
       const r153Dir = join(scratch, "r153-case");
@@ -2889,7 +3009,9 @@ export function runSelfTest({
       assert.equal(twPlan.beforeFloor, 2, `R153 TW case mismatch expected beforeFloor=2: ${JSON.stringify(twPlan)}`);
       assert.equal(twPlan.patchesPlanned, 2, `R153 TW case mismatch expected patchesPlanned=2: ${JSON.stringify(twPlan)}`);
     }
+  });
 
+  section("r154", () => {
     // R154: external @starting-style focus rules must not suppress Floor planning in fix-floor
     {
       const r154Dir = join(scratch, "r154-starting-style");
@@ -2902,7 +3024,9 @@ export function runSelfTest({
       assert.equal(ssPlan.beforeFloor, 1, `R154 external @starting-style must leave beforeFloor=1: ${JSON.stringify(ssPlan)}`);
       assert.equal(ssPlan.filesPlanned, 1, `R154 external @starting-style must plan remediation: ${JSON.stringify(ssPlan)}`);
     }
+  });
 
+  section("r157", () => {
     // R157: Exhaustive ternary Tailwind focus siblings in fix-floor
     {
       const r157Dir = join(scratch, "r157-ternary");
@@ -2946,7 +3070,9 @@ export function runSelfTest({
       assert.doesNotMatch(mixedAfter, /outline-none focus-visible:ring-2/, "must not modify already-covered self outline-none");
       assert.match(mixedAfter, /\*:outline-none \*:focus-visible:ring-2/, "must fix uncovered *:outline-none");
     }
+  });
 
+  section("r160", () => {
     // Round 160: <style jsx> isolation + JS escape offset mapping + group-[&:focus[data-x=\"a b\"]] preservation
     {
       const r160Dir = join(scratch, "r160");
@@ -3004,7 +3130,9 @@ export function runSelfTest({
         "R160 stripRawCondFromFocusArbitrary must support group-[...] with quoted spaces and escaped quotes"
       );
     }
+  });
 
+  section("wave-1c", () => {
     // Wave 1C: auto-fixes for no-hover-on-disabled, disabled-cursor, focus-outline-keyboard-only
     {
       const w1cDir = join(scratch, "w1c-fixes");
@@ -3079,7 +3207,9 @@ export function runSelfTest({
       assert.equal(secondRun.patchesApplied, 0, `Second pass must be idempotent: ${JSON.stringify(secondRun)}`);
       assert.ok(readFileSync(lockedTsx, "utf8").includes("hover:bg-surface disabled:cursor-pointer"), "protectedFiles must never be touched");
     }
+  });
 
+  section("wave-5", () => {
     // Wave 5: fix-floor support for dsaf/design-md-section-order
     {
       const dmFixDir = join(scratch, "w5-design-md-order");
@@ -3201,7 +3331,9 @@ export function runSelfTest({
       const dotBadPlan = planFloorFixes(dotBadDir, { config: { ignores: ["ignored/**"] } });
       assert.equal(dotBadPlan.filesPlanned, 1, "R9-ENG-M7: ..bad.css inside target must not be skipped by ignore check");
     }
+  });
 
+  section("r4.4", () => {
     // R4.4: Plain CSS no-hover-on-disabled + HTML/JSX a11y Floor auto-fixes (autofocus, positive-tabindex, html-has-lang)
     {
       const r44Dir = join(scratch, "r44-safe-floor");
@@ -3418,7 +3550,9 @@ export function runSelfTest({
       assert.equal(onlyLang.afterFloor, 0);
       assert.equal(readFileSync(scopedHtml, "utf8"), '<html lang="en"><head><title>S</title></head><body><main><input aria-label="Q" tabindex="0"></main></body></html>\n');
     }
+  });
 
+  section("malformed-rules", () => {
     // Security: repo file names and a malformed .dsaf/rules.json never reach the terminal with raw control characters.
     {
       const ctlRe = /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m;
@@ -3450,7 +3584,9 @@ export function runSelfTest({
       assert.doesNotMatch(ctlFatal.stderr.trimEnd(), ctlRe, "fatal printer must escape control characters");
       assert.equal(ctlFatal.stderr.trimEnd().split("\n").length, 1, "fatal error must stay on one line");
     }
+  });
 
+  section("r10-eng-m4", () => {
     // R10-ENG-M4 & R10-SEC-M9: --max-file-size & --rule warn/demotion lock respect in fix-floor
     {
       const r10Fix = join(scratch, "r10-fix");
@@ -3535,7 +3671,9 @@ export function runSelfTest({
       writeFileSync(join(r21RulesDir, ".dsaf/rules.json"), `{"protectedFiles":[${'"x",'.repeat(600_000)}"z"]}`);
       assert.throws(() => planFloorFixes(r21RulesDir), /2 MB/i, "R21-SEC-L1: >2 MB .dsaf/rules.json must throw 2 MB limit error");
     }
+  });
 
+  section("token-replacement", () => {
     // Token replacement (token-fix.mjs): each safety rule is one case; the hint predicate must agree with the planner.
     {
       const tk = join(scratch, "token-fix");
@@ -3681,7 +3819,9 @@ export function runSelfTest({
       assert.equal(tkAgain.patchesPlanned, 0, "idempotent: a second run plans zero patches");
       assert.equal(planFloorFixes(tk, { dsCss: false, maxFiles: 0, allowNear: true }).filesPlanned, 0, "--max-files 0 caps token fixes too");
     }
+  });
 
+  section("r14-tokens-24", () => {
     // R14-tokens-24: a value that JavaScript imports stays a literal, and a `:root` or `html` that a component's scoping changes defines no token
     {
       const tkScope = join(scratch, "token-fix-scope");
@@ -3699,7 +3839,9 @@ export function runSelfTest({
       files["open.vue"] = files["open.vue"].replace("color: #11aa33", "color: var(--two)");
       for (const [name, text] of Object.entries(files)) assert.equal(readFileSync(join(tkScope, name), "utf8"), text, `R14-tokens-24: ${name}`);
     }
+  });
 
+  section("r14-tokens-5", () => {
     // R14-tokens-5: a token of another file may not be loaded on the same page, so the literal stays as its fallback; a
     // :host token is only visible in the component that defines it. A second run plans nothing and flags nothing new.
     {
@@ -3717,7 +3859,9 @@ export function runSelfTest({
       const scTok = spawnSync(process.execPath, [join(dirname(fileURLToPath(FIX_MODULE_URL)), "audit-tokens.mjs"), sc, "--json"], { encoding: "utf8" });
       assert.deepEqual(JSON.parse(scTok.stdout).ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.file), ["site/site.css"], "only the #c0ffee stays reported");
     }
+  });
 
+  section("tabindex-autofocus", () => {
     // JSX tabIndex/autoFocus: a rule named with --rule is planned even when the default profile reports it at Reflex.
     {
       const jx = join(scratch, "jsx-tab");
@@ -3731,7 +3875,9 @@ export function runSelfTest({
       assert.match(jxAf.files[0].patches[0].summary, /Remove autoFocus attribute/);
       assert.equal(planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["a11y-positive-tabindex"], config: { rules: { "dsaf/a11y-positive-tabindex": "warn" } } }).patchesPlanned, 0, "config warn still excludes");
     }
+  });
 
+  section("hardening", () => {
     // Hardening regressions: applyGatePolicy on tokens, shared exemptions, CRLF, encoding, HTML autofocus="false", --apply --dry-run, --rule exit
     {
       const hr = join(scratch, "hardening-reg");
@@ -4820,10 +4966,9 @@ export function runSelfTest({
         assert.equal(ctrlPlan.patchesPlanned, 1, "C12-03 clean control: unrelated unfixable .other must not block .btn");
       }
     }
+  });
 
-    console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  if (finish() !== 0) return 1;
+  console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
+  return 0;
 }

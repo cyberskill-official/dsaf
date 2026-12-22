@@ -5027,6 +5027,7 @@ async function runCli() {
         config: { type: "string" },
         json: { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
+        ...(process.argv.includes("--self-test") ? { filter: { type: "string" } } : {}), // read by sections-selftest.mjs
         help: { type: "boolean", short: "h", default: false },
       },
     }));

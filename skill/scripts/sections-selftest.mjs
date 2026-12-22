@@ -2,7 +2,8 @@
  * Named sections for the self-test suites (development asset, not in the published package).
  *
  * A suite that is one long function stops at its first failed assertion and can only be run whole. Wrapped in
- * sections, it runs every section, prints the id and the time of each, lists all the failures, and can run a part:
+ * sections, it runs every section, prints the id and the time of each failed one, and can run a part, for which it
+ * prints the passed sections too:
  *
  *   const { section, finish } = createSections();
  *   const shared = buildFixture();                      // what several sections read stays outside them
@@ -41,7 +42,7 @@ export function createSections({ argv = process.argv, env = process.env, out = c
       pending.delete(id);
       const ms = Math.round(performance.now() - started);
       ran++;
-      if (error === undefined) return out(`  ok   ${id} (${ms} ms)`);
+      if (error === undefined) return wanted.length > 0 ? out(`  ok   ${id} (${ms} ms)`) : undefined;
       failed.push(id);
       err(`  FAIL ${id} (${ms} ms)\n${error?.stack || error}`);
     };

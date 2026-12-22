@@ -4389,6 +4389,7 @@ async function main() {
       allowPositionals: false,
       options: {
         "self-test": { type: "boolean", default: false },
+        ...(process.argv.includes("--self-test") ? { filter: { type: "string" } } : {}), // read by sections-selftest.mjs
         help: { type: "boolean", short: "h", default: false },
       },
     }));

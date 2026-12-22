@@ -28993,6 +28993,7 @@ function parseFlagArgs(argv) {
       config: { type: "string" },
       "max-file-size": { type: "string" },
       "self-test": { type: "boolean", default: false },
+      ...(argv.includes("--self-test") ? { filter: { type: "string" } } : {}), // read by sections-selftest.mjs
       help: { type: "boolean", short: "h", default: false },
     },
   });

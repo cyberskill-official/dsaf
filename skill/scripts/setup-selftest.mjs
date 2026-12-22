@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { installAgentHook } from "./dsaf-hook.mjs";
 import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { isStableInstallPath } from "./mcp-server.mjs";
+import { createSections } from "./sections-selftest.mjs";
 
 export function runSelfTest({
   SETUP_MODULE_URL,
@@ -24,14 +25,17 @@ export function runSelfTest({
   SETUP_VERSION,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-setup-test-"));
-  try {
-    const fakeHome = join(scratch, "home");
-    const repoDir = join(scratch, "app");
-    mkdirSync(fakeHome, { recursive: true });
-    mkdirSync(join(repoDir, "src"), { recursive: true });
-    writeFileSync(join(repoDir, "package.json"), JSON.stringify({ name: "demo", dependencies: { react: "^19.0.0" } }));
-    writeFileSync(join(repoDir, "src/Button.tsx"), "export function Button() { return <button type=\"button\">Save</button>; }\n");
+  process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  // Sections: every one runs even after a failure, and `--filter <id>` runs a part (sections-selftest.mjs).
+  const { section, finish } = createSections();
+  const fakeHome = join(scratch, "home");
+  const repoDir = join(scratch, "app");
+  mkdirSync(fakeHome, { recursive: true });
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  writeFileSync(join(repoDir, "package.json"), JSON.stringify({ name: "demo", dependencies: { react: "^19.0.0" } }));
+  writeFileSync(join(repoDir, "src/Button.tsx"), "export function Button() { return <button type=\"button\">Save</button>; }\n");
 
+  section("dry-run", () => {
     const dryRes = runSetup({ targetDir: repoDir, home: fakeHome, agent: "claude", scope: "user", withHook: true, withCi: true, dryRun: true });
     assert.equal(dryRes.dryRun, true);
     assert.equal(dryRes.skills.length, 1);
@@ -39,7 +43,9 @@ export function runSelfTest({
     assert.ok(dryRes.ci && dryRes.ci.created.includes(".claude/settings.json"));
     assert.equal(existsSync(join(fakeHome, ".claude/skills/dsaf/SKILL.md")), false);
     assert.equal(existsSync(join(repoDir, ".github/workflows/dsaf-gate.yml")), false);
+  });
 
+  section("mcp-entry+ci-version-pin", () => {
     // User-scope MCP entry: a stable install is launched by absolute path, never resolved from the opened project.
     const stableBin = join(scratch, "inst/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
     const npxBin = join(scratch, "_npx/abc123/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
@@ -113,11 +119,15 @@ export function runSelfTest({
     assert.ok(readFileSync(join(trackRepo, ".claude/settings.json"), "utf8").includes('"npx -y @cyberskill/dsaf hook stdin"'));
     assert.equal(existsSync(join(repoDir, ".dsaf/STRATEGY.md")), false, "Auto-evolve STRATEGY.md must not be created");
     assert.throws(() => runSetup({ targetDir: repoDir, home: fakeHome, scope: "projct" }), /Unsupported --scope/);
+  });
 
+  section("scope-case", () => {
     // Case-normalized --scope
     const caseRes = runSetup({ targetDir: repoDir, home: fakeHome, agent: "claude", scope: "USER", dryRun: true });
     assert.equal(caseRes.scope, "user");
+  });
 
+  section("agents-and-ci", () => {
     // Multi-agent hook + CI setup
     const agCursorDir = join(scratch, "ag-cursor");
     mkdirSync(join(agCursorDir, "src"), { recursive: true });
@@ -222,7 +232,9 @@ export function runSelfTest({
       () => runSetup({ targetDir: r22BlockedRepo, agent: "claude", scope: "project" }),
       /non-directory ancestor/
     );
+  });
 
+  section("r24", () => {
     // Round 24 (A1 HIGH-2): project-scope symlink escape via .agents -> outside must fail before writing outside
     const r24Proj = join(scratch, "r24-symlink-proj");
     const r24Ext = join(scratch, "r24-ext");
@@ -234,7 +246,9 @@ export function runSelfTest({
       /escapes/i
     );
     assert.equal(existsSync(join(r24Ext, "skills")), false, "Project-scope .agents symlink escape must not write outside targetDir");
+  });
 
+  section("r27", () => {
     // Round 27 (A1-L1): partial .dsaf-guardrails/* reports pre-existing files in ci.skipped for both dryRun=true and dryRun=false
     const r27PartialCiRepo = join(scratch, "r27-partial-ci");
     mkdirSync(join(r27PartialCiRepo, ".dsaf-guardrails"), { recursive: true });
@@ -243,7 +257,9 @@ export function runSelfTest({
     const r27CiApply = runSetup({ targetDir: r27PartialCiRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withCi: true, dryRun: false });
     assert.deepEqual(r27CiDry.ci.skipped, [".dsaf-guardrails/check-design-discipline.mjs"]);
     assert.deepEqual(r27CiApply.ci.skipped, [".dsaf-guardrails/check-design-discipline.mjs"]);
+  });
 
+  section("r28", () => {
     // Round 28 (A1-M1): intra-repo symlinked hook config must fail upfront in both --dry-run and apply before mutating HOME or earlier hooks
     const r28SymProj = join(scratch, "r28-sym-proj");
     const r28Home = join(scratch, "r28-sym-home");
@@ -264,7 +280,9 @@ export function runSelfTest({
     );
     assert.equal(existsSync(join(r28Home, ".claude/skills/dsaf/SKILL.md")), false, "R28 A1-M1: HOME must stay clean on pre-flight failure");
     assert.equal(existsSync(join(r28SymProj, ".claude/settings.json")), false, "R28 A1-M1: earlier hook config must not be written on pre-flight failure");
+  });
 
+  section("r30", () => {
     // R30 (A1-M1 & A1-L2): intra-repo leaf symlink at .mcp.json and intra-repo directory symlink at .dsaf-guardrails must fail upfront in dryRun and apply
     const r30SymMcpProj = join(scratch, "r30-sym-mcp-proj");
     mkdirSync(r30SymMcpProj, { recursive: true });
@@ -290,7 +308,9 @@ export function runSelfTest({
       );
     }
     assert.equal(existsSync(join(r30SymGuardProj, "src/check-design-discipline.mjs")), false);
+  });
 
+  section("r43", () => {
     // Round 43 (R42-A1-L3): setup --dry-run text output must say 'would be created'
     const r43DryProj = join(scratch, "r43-dry-proj");
     mkdirSync(r43DryProj, { recursive: true });
@@ -303,7 +323,9 @@ export function runSelfTest({
     assert.equal(r43DryCli.status, 0, r43DryCli.stderr);
     assert.match(r43DryCli.stdout, /would be created/);
     assert.doesNotMatch(r43DryCli.stdout, /\bfiles created\b/);
+  });
 
+  section("r57+hook-version-pin+r160+r14-agent-5+r14-agent-8+r14-agent-7", () => {
     // Round 57 & R159 (A1-L1/R159 existing hook without DSAF -> updated, existing hook with DSAF -> skipped, A1-M2, A1-M4):
     const r57HookRepo = join(scratch, "r57-existing-hook");
     mkdirSync(join(r57HookRepo, ".claude"), { recursive: true });
@@ -452,7 +474,9 @@ export function runSelfTest({
     assert.throws(() => runSetup({ targetDir: r57HookRepo, home: "", agent: "claude", scope: "user" }), /HOME is empty/, "R57 A1-M4: user scope must reject empty home");
     const r57ProjNoHome = runSetup({ targetDir: r57HookRepo, home: "", agent: "claude", scope: "project", noSkill: true, noMcp: true, dryRun: true });
     assert.equal(r57ProjNoHome.scope, "project");
+  });
 
+  section("malformed-repo-hooks", () => {
     // Security: a malformed repo hook config never reaches the terminal with raw control characters.
     {
       const ctlRepo = join(scratch, "ctl-hook-repo");
@@ -484,7 +508,9 @@ export function runSelfTest({
       assert.equal(bigHookRun.status, 2, "R21-SEC-L1: >2 MB hook config must fail closed with exit 2");
       assert.match(bigHookRun.stderr, /2 MB/);
     }
+  });
 
+  section("codex-config", () => {
     // Codex reads MCP servers from config.toml ([mcp_servers.<name>]), never from mcp.json; Antigravity from
     // ~/.gemini/config/mcp_config.json and <workspace>/.agents/mcp_config.json.
     {
@@ -542,7 +568,9 @@ export function runSelfTest({
       assert.equal(cliRun.status, 0, cliRun.stderr);
       assert.ok(cliRun.stdout.includes(`stale entry in ${join(cxHome, ".codex/mcp.json")}`), cliRun.stdout);
     }
+  });
 
+  section("r-20", () => {
     // R-20: Cursor pre-edit / both hook preservation & outdated preToolUse detection
     {
       const curPreRepo = join(scratch, "r20-cursor-pre");
@@ -589,7 +617,9 @@ export function runSelfTest({
       assert.equal(afterBoth.hooks.preToolUse.length, 1);
       assert.match(afterBoth.hooks.preToolUse[0].command, new RegExp(`@cyberskill/dsaf@${SETUP_VERSION.replaceAll(".", "\\.")}`));
     }
+  });
 
+  section("r-34", () => {
     // R-34: Quoted "@cyberskill/dsaf@<ver>" hook detection & duplicate stale slot rejection
     {
       const qRepo = join(scratch, "r34-quoted-dup");
@@ -691,7 +721,9 @@ export function runSelfTest({
       const curQSkip = runSetup({ targetDir: qRepo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true });
       assert.deepEqual(curQSkip.ci.skipped, [".cursor/hooks.json"]);
     }
+  });
 
+  section("r2-11", () => {
     // R2-11: setup --scope user must validate npx-prefix dir in dry-run & pre-flight before writing skills
     {
       const r211NpxDir = join(scratch, "_npx", "pkg", "bin");
@@ -717,7 +749,9 @@ export function runSelfTest({
       const okDry = runSetup({ targetDir: r211Repo, home: r211GoodHome, agent: "claude", scope: "user", dryRun: true, dsafBin: r211NpxBin });
       assert.equal(okDry.mcp[0].launch, "npx-prefix");
     }
+  });
 
+  section("r-22", () => {
     // R-22: Hardlink pre-flight rejection in --dry-run and apply before mutating earlier targets
     {
       const hlRepo = join(scratch, "r22-hardlink");
@@ -735,7 +769,9 @@ export function runSelfTest({
       }
       assert.equal(existsSync(join(hlRepo, ".cursor/skills/dsaf/SKILL.md")), false, "R-22: skill must not be written when hook pre-flight fails");
     }
+  });
 
+  section("r5-18", () => {
     // R5-18: UTF-8 BOM on existing .claude/settings.json must parse cleanly in validateHookConfigFiles & inspectDsafHookState
     {
       const bomHookRepo = join(scratch, "r518-bom-hook");
@@ -750,7 +786,9 @@ export function runSelfTest({
       const bomSkip = runSetup({ targetDir: bomHookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
       assert.deepEqual(bomSkip.ci.skipped, [".claude/settings.json"], "R5-18 control: subsequent runSetup reports skipped when hook is already configured");
     }
+  });
 
+  section("c7-05", () => {
     // C7-05 / R7-13: isDsafCmd recognizes \[nrt], \\\n, and optional `--` before hook in inspectDsafHookState / hasDsafHookConfigured
     {
       const c7SetupRepo = join(scratch, "c7-05-setup-hooks");
@@ -884,7 +922,9 @@ export function runSelfTest({
         assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".cursor/hooks.json"), "cursor"), true, `R8-11 cursor: literal escapes/@ver subpath must not match isDsafCmd: ${nonDsafCmd}`);
       }
     }
+  });
 
+  section("s9-06", () => {
     // S9-06 + R9-10: Single SSOT isDsafHookCmd parity across Claude/Cursor/Codex (-- hook, ""..."" + \\\n, ''...'', evil prefix, printf preservation)
     {
       const r9Repo = join(scratch, "r9-hook-parity");
@@ -961,7 +1001,9 @@ export function runSelfTest({
       assert.equal(r9CodexCfg.hooks.PostToolUse[1].hooks[0].command, evilCmd);
       assert.equal(hasDsafHookConfigured(join(r9Repo, ".codex/hooks.json"), "codex"), true);
     }
+  });
 
+  section("r9-12", () => {
     // R9-12[setup]: UTF-16LE/BE BOM hook configs decode via decodeSourceBytes; binary NUL content fails cleanly
     {
       const r9BomRepo = join(scratch, "r912-utf16-hooks");
@@ -1010,7 +1052,9 @@ export function runSelfTest({
         "R9-12 control: binary hook config must be rejected"
       );
     }
+  });
 
+  section("r12-08", () => {
     // R12-08 / C12-11 / S12-06: installAgentHook deduplicates timeout 5 / sh -ce while preserving sh -C / timeout (no duration)
     {
       const r12HookRepo = join(scratch, "r12-hook-dedup");
@@ -1091,10 +1135,9 @@ export function runSelfTest({
         "R12-08 codex: timeout 5 and sh -ce are DSAF hooks and get the current pin; sh -C and timeout-no-dur are not"
       );
     }
+  });
 
-    console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  if (finish() !== 0) return 1;
+  console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
+  return 0;
 }

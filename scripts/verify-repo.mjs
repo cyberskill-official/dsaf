@@ -106,12 +106,13 @@ export async function checkSelfTestSections() {
   const all = await run(["node", "x", "--self-test"]);
   assert.deepEqual(all.order, ["alpha-one", "beta-fails", "gamma-async"], "a failed section does not stop the ones after it");
   assert.equal(all.failed, 2);
-  assert.match(all.text, /  ok   alpha-one \(\d+ ms\)/);
+  assert.doesNotMatch(all.text, /  ok   /, "a full run lists failures only");
   assert.match(all.text, /  FAIL beta-fails \(\d+ ms\)\n[\s\S]*expected failure/);
   assert.match(all.text, /2 of 4 self-test sections failed: beta-fails, delta-async-fails/);
   for (const argv of [["--filter", "ALPHA,gamma"], ["--filter=alpha, gamma"]]) {
     const part = await run(argv);
     assert.deepEqual([part.order, part.failed], [["alpha-one", "gamma-async"], 0], `filter ${argv.join(" ")}`);
+    assert.match(part.text, /  ok   alpha-one \(\d+ ms\)/);
     assert.match(part.text, /ran 2 of 4 sections/);
   }
   assert.deepEqual((await run([], { DSAF_SELFTEST_FILTER: "beta" })).order, ["beta-fails"]);
