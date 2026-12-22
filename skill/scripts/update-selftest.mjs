@@ -1054,6 +1054,7 @@ export async function runSelfTest({
       const r518Up = await runUpdate(r518Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
       assert.equal(r518Up.outdatedCount, 0, "R5-18: BOM .mcp.json and BOM hook JSON must update cleanly");
       const r518HookRaw = readFileSync(join(r518Repo, ".claude/settings.json"), "utf8");
+      assert.doesNotMatch(r518HookRaw, /\n$/, "R14-agent-19: a file without a final line break gets none");
       assert.equal(r518HookRaw.startsWith("\uFEFF"), true, "R5-18 control: rewriting BOM hook JSON preserves leading BOM");
       assert.equal(
         JSON.parse(r518HookRaw.replace(/^\uFEFF/, "")).hooks.PostToolUse[0].hooks[0].command,

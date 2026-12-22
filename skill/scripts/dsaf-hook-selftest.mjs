@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,6 +61,7 @@ export function runSelfTest({
   innermostOpenTagAt,
   installAgentHook,
   isDsafHookCmd,
+  parseDsafHooks,
   isDynamicColorFnMatchTokenized,
   isInvisibleTwFocusUtility,
   isStaticallyFalsySvelteExpr,
@@ -439,6 +440,165 @@ export function runSelfTest({
       symlinkSync(real, join(nm, "@cyberskill/dsaf"), process.platform === "win32" ? "junction" : "dir");
       assert.equal(stableInstallPath(join(real, "x.mjs")), join(nm, "@cyberskill/dsaf/x.mjs"));
       assert.equal(stableInstallPath(join(scratch, "x.mjs")), join(scratch, "x.mjs"));
+    }
+    // R14-agent-20: the same for the global installs of pnpm up to 10, and from 11 on.
+    const pnpmHome = join(scratch, "r14-pnpm-home");
+    const dirLink = (to, at) => symlinkSync(to, at, process.platform === "win32" ? "junction" : "dir");
+    const packageAt = (dir) => {
+      mkdirSync(join(dir, "@cyberskill/dsaf"), { recursive: true });
+      writeFileSync(join(dir, "@cyberskill/dsaf/x.mjs"), "");
+      return join(dir, "@cyberskill/dsaf");
+    };
+    const real10 = packageAt(join(pnpmHome, "global/5/.pnpm/@cyberskill+dsaf@2026.1.1/node_modules"));
+    mkdirSync(join(pnpmHome, "global/5/node_modules/@cyberskill"), { recursive: true });
+    dirLink(real10, join(pnpmHome, "global/5/node_modules/@cyberskill/dsaf"));
+    assert.equal(stableInstallPath(join(real10, "x.mjs")), join(pnpmHome, "global/5/node_modules/@cyberskill/dsaf/x.mjs"), "R14-agent-20: pnpm 10");
+    const real11 = packageAt(join(pnpmHome, "store/v11/links/@cyberskill/dsaf/2026.1.1/abc/node_modules"));
+    assert.equal(stableInstallPath(join(real11, "x.mjs"), {}), join(real11, "x.mjs"), "not a global install: the path stays");
+    const installDir = join(pnpmHome, "global/v11/1a-2b-0");
+    mkdirSync(join(installDir, "node_modules/@cyberskill"), { recursive: true });
+    dirLink(real11, join(installDir, "node_modules/@cyberskill/dsaf"));
+    dirLink(installDir, join(pnpmHome, "global/v11/0123abcd"));
+    assert.equal(stableInstallPath(join(real11, "x.mjs"), {}), join(pnpmHome, "global/v11/0123abcd/node_modules/@cyberskill/dsaf/x.mjs"), "R14-agent-20: pnpm 11 and later");
+  });
+
+  section("r14-agent-18", () => {
+    // R14-agent-18: one reading of an existing hook command decides what is DSAF's, what is dead and how it is rewritten.
+    const dir = join(scratch, "r14-forms");
+    const file = join(dir, ".claude/settings.json");
+    mkdirSync(join(file, ".."), { recursive: true });
+    const here = fileURLToPath(HOOK_MODULE_URL);
+    const now = `@cyberskill/dsaf@${CI_REPORT_VERSION}`;
+    const old = "@cyberskill/dsaf@0.9.1";
+    const gone = join(scratch, "gone").replaceAll("\\", "/");
+    const commands = () => JSON.parse(readFileSync(file, "utf8")).hooks.PostToolUse.flatMap((e) => e.hooks.map((h) => h.command));
+    const installOver = (command, options) => {
+      writeFileSync(file, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command }] }] } }));
+      const res = installAgentHook({ agent: "claude", dir, ...options });
+      const after = commands();
+      const again = readFileSync(file, "utf8");
+      installAgentHook({ agent: "claude", dir, ...options });
+      assert.equal(readFileSync(file, "utf8"), again, `a second install changes nothing: ${command}`);
+      return { after, stuck: res.stuck };
+    };
+    const bin = join(scratch, "r14-stub-bin");
+    mkdirSync(bin, { recursive: true });
+    for (const name of ["npx", "node", "bunx", "pnpm", "deno", "dsaf"]) writeFileSync(join(bin, name), `#!/bin/sh\nprintf '<%s>' "${name}" "$@"\n`, { mode: 0o755 });
+    // What a shell starts for a command: each stub prints its arguments. Asked once, for all of them, at the end.
+    const expected = new Map();
+    const L = JSON.stringify(here);
+    // [command, plain, --local, --track-latest]; `%` stands for the arguments, which stay as they are.
+    const tail = `stdin --tier all --ds-css "src/my ds.css" || true`;
+    const packageForms = ["npx -y PKG hook", "npx PKG hook", "npx --yes PKG hook", "npx -y -p PKG dsaf hook", "pnpm dlx PKG hook", "bunx PKG hook"];
+    for (const [form, plain, local, latest] of [
+      ...packageForms.map((f) => [f.replace("PKG", old), f.replace("PKG", now), `node ${L}`, f.replace("PKG", "@cyberskill/dsaf")]),
+      [`node ${gone}/dsaf-hook.mjs`, null, `node ${L}`],
+      [`node --no-warnings ${gone}/dsaf-hook.mjs`, null, `node --no-warnings ${L}`],
+      [`node -r ./x.cjs "${gone}/my dir/dsaf-hook.mjs"`, null, `node -r ./x.cjs ${L}`],
+      [`node '${gone}/my dir/dsaf-hook.mjs'`, null, `node ${L}`],
+      [`deno run -A ${gone}/dsaf-hook.mjs`, null, `deno run -A ${L}`],
+      [`"${gone}/my bin/node" --no-warnings ${L}`, null, `node ${L}`],
+      [`node "${gone}/my dir/bin/dsaf.mjs" hook`, null, `node ${L}`],
+      [`${gone}/bin/dsaf hook`, null, `node ${L}`],
+      [`cd . && X=1 node --no-warnings ${gone}/dsaf-hook.mjs`, `cd . && X=1 npx -y ${now} hook`, `cd . && X=1 node --no-warnings ${L}`, "cd . && X=1 npx -y @cyberskill/dsaf hook"],
+      ["dsaf hook", "dsaf hook", `node ${L}`],
+      [`node ${L}`, `node ${L}`, `node ${L}`],
+      [`node --no-warnings ${L}`, `node --no-warnings ${L}`, `node --no-warnings ${L}`],
+      ['node "$CLAUDE_PROJECT_DIR/my dir/dsaf-hook.mjs"', 'node "$CLAUDE_PROJECT_DIR/my dir/dsaf-hook.mjs"', `node ${L}`],
+    ]) {
+      const command = `${form} ${tail}`;
+      assert.ok(isDsafHookCmd(command), command);
+      for (const [options, launcher] of [[{}, plain ?? `npx -y ${now} hook`], [{ local: true }, local], [{ trackLatest: true }, latest ?? "npx -y @cyberskill/dsaf hook"]]) {
+        const { after, stuck } = installOver(command, options);
+        assert.deepEqual([after, stuck], [[`${launcher} ${tail}`], undefined], `R14-agent-18: ${command} ${JSON.stringify(options)}`);
+        expected.set(after[0], "<stdin><--tier><all><--ds-css><src/my ds.css>");
+      }
+    }
+    // Inside a quoted payload.
+    for (const [command, plain] of [
+      [`sh -c 'node "${gone}/a b/dsaf-hook.mjs" stdin --tier all'`, `sh -c 'npx -y ${now} hook stdin --tier all'`],
+      [`sh -c "node \\"${gone}/a b/dsaf-hook.mjs\\" stdin --tier all"`, `sh -c "npx -y ${now} hook stdin --tier all"`],
+    ]) {
+      assert.deepEqual(installOver(command, {}).after, [plain]);
+      expected.set(installOver(command, { local: true }).after[0], `<node><${here}><stdin><--tier><all>`);
+    }
+    if (process.platform !== "win32") {
+      const all = [...expected];
+      const run = spawnSync("/bin/sh", ["-c", all.map(([command]) => `(${command})\necho`).join("\n")], { encoding: "utf8", cwd: scratch, env: { PATH: `${bin}:/usr/bin:/bin` } });
+      const lines = run.stdout.split("\n");
+      all.forEach(([command, args], i) => assert.ok(lines[i]?.startsWith("<") && lines[i].endsWith(args), `${command}: ${lines[i]} ${run.stderr}`));
+    }
+    // Windows paths, as cmd.exe and as a POSIX shell are given them. Whether they exist is only known on Windows.
+    for (const command of [
+      'node "C:\\Users\\First Last\\dsaf-hook.mjs" stdin --tier all',
+      "node C:\\Users\\x\\dsaf-hook.mjs stdin --tier all",
+      '"C:\\Program Files\\nodejs\\node.exe" --no-warnings "C:\\Users\\First Last\\dsaf-hook.mjs" stdin --tier all',
+      'node "C:\\Users\\First Last\\bin\\dsaf.mjs" hook stdin --tier all',
+    ]) {
+      assert.ok(isDsafHookCmd(command), command);
+      assert.deepEqual(installOver(command, { trackLatest: true }).after, ["npx -y @cyberskill/dsaf hook stdin --tier all"], command);
+      assert.match(installOver(command, { local: true }).after[0], /dsaf-hook\.mjs" stdin --tier all$/);
+    }
+    assert.equal(parseDsafHooks("node C:\\Users\\x\\dsaf-hook.mjs stdin")[0].path, "C:\\Users\\x\\dsaf-hook.mjs");
+    // Not understood: the entry stays, is named, and one that runs is added once.
+    for (const command of [`node --max-old-space-size 4096 ${gone}/dsaf-hook.mjs stdin`, `npx tsx ${gone}/dsaf-hook.mjs stdin`]) {
+      assert.deepEqual(installOver(command, {}), { after: [command, `npx -y ${now} hook stdin`], stuck: [command] });
+      assert.deepEqual(inspectDsafHookState(file, "claude").stuck, [command]);
+    }
+    // Hooks of others.
+    for (const command of ["npx dsaf hook stdin", "node node_modules/@other/dsaf/bin/dsaf.mjs hook stdin", "echo dsaf hook stdin", "dsaf hook check src", `node -e 1 "${gone}/a b/dsaf-hook.mjs"`]) {
+      assert.deepEqual(installOver(command, {}).after, [command, `npx -y ${now} hook stdin`]);
+    }
+
+    // DSAF in a directory with a space and characters that a shell expands: installing again adds nothing, for every agent,
+    // and the command runs.
+    const copy = join(scratch, "r14 it's a $HOME dir/skill");
+    cpSync(dirname(dirname(here)), copy, { recursive: true, filter: (p) => !p.endsWith("-selftest.mjs") });
+    const cli = join(copy, "scripts/dsaf-hook.mjs");
+    for (const [agent, rel, keys] of [["claude", ".claude/settings.json", ["PostToolUse", "PreToolUse"]], ["codex", ".codex/hooks.json", ["PostToolUse", "PreToolUse"]], ["cursor", ".cursor/hooks.json", ["postToolUse", "preToolUse"]]]) {
+      const project = join(scratch, `r14-spaced-${agent}`);
+      mkdirSync(project);
+      const install = (...args) => {
+        const run = spawnSync(process.execPath, [cli, "install", "--agent", agent, "--dir", project, ...args], { encoding: "utf8" });
+        assert.deepEqual([run.status, run.stderr], [0, ""]);
+        const { hooks } = JSON.parse(readFileSync(join(project, rel), "utf8"));
+        return keys.map((key) => (hooks[key] ?? []).flatMap((e) => (agent === "cursor" ? [e.command] : e.hooks.map((h) => h.command))));
+      };
+      install("--local");
+      const [post, pre] = install("--local", "--gate", "both");
+      assert.deepEqual([post.length, pre.length], [1, 1], `R14-agent-18 ${agent}: ${post}`);
+      assert.deepEqual(install("--local", "--gate", "pre-edit").map((c) => c.length), [0, 1], `${agent}: the gate switches`);
+      if (process.platform !== "win32") {
+        const run = spawnSync("/bin/sh", ["-c", pre[0]], { encoding: "utf8", input: "{}", env: { ...process.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` } });
+        assert.equal(run.status, 0, `${pre[0]}: ${run.stderr}`);
+      }
+      assert.match(install("--track-latest")[1][0], /^npx -y @cyberskill\/dsaf hook stdin/, `R14-agent-18 ${agent}: --track-latest changes a local hook`);
+    }
+  });
+
+  section("r14-agent-19", () => {
+    // R14-agent-19: another program's config keeps its layout, and a number that JavaScript cannot hold is not changed.
+    const dir = join(scratch, "r14-layout");
+    const file = join(dir, ".claude/settings.json");
+    mkdirSync(join(file, ".."), { recursive: true });
+    const body = (indent, eol, n) => `{${eol}${indent}"n": ${n},${eol}${indent}"list": [${eol}${indent}${indent}1${eol}${indent}]${eol}}`;
+    for (const [indent, eol, end, bom] of [["\t", "\n", "\n", ""], ["    ", "\r\n", "\r\n", ""], ["  ", "\n", "", "\uFEFF"]]) {
+      const before = bom + body(indent, eol, 1) + end;
+      writeFileSync(file, before);
+      installAgentHook({ agent: "claude", dir });
+      const after = readFileSync(file, "utf8");
+      assert.ok(after.startsWith(before.slice(0, before.lastIndexOf("]") + 1)), `R14-agent-19: ${JSON.stringify(after)}`);
+      assert.ok(after.endsWith(`}${end}`) && (eol === "\r\n") === /\r\n/.test(after) && !/[^\r]\n/.test(eol === "\r\n" ? after : ""));
+    }
+    for (const n of ["12345678901234567890", "1e400", "0.1234567890123456789"]) {
+      writeFileSync(file, body("\t", "\n", n));
+      assert.throws(() => installAgentHook({ agent: "claude", dir }), (e) => e.message.includes(n) && e.message.includes("settings.json"), n);
+      assert.equal(readFileSync(file, "utf8"), body("\t", "\n", n), "the file stays");
+    }
+    for (const n of ["1.0", "10e-1", "-0", "1E3", "9007199254740991", "0.10", '"12345678901234567890"']) {
+      writeFileSync(file, body("\t", "\n", n));
+      installAgentHook({ agent: "claude", dir });
+      assert.ok(readFileSync(file, "utf8").includes("dsaf"), n);
     }
   });
 

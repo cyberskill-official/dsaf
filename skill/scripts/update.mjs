@@ -22,6 +22,7 @@ import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
+import { jsonTextLike } from "./command-manifest.mjs";
 import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
 import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -1569,7 +1570,6 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
       const raw = readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false });
-      const hasUtf8Bom = raw.startsWith("\uFEFF");
       const parsed = readJsonObjectStrict(hk.fullPath, hk.file);
       let changed = false;
       walkHookCommandSlots(parsed, (obj, key, cmdStr) => {
@@ -1585,7 +1585,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
         }
       });
       if (!changed) continue;
-      const nextRaw = `${hasUtf8Bom ? "\uFEFF" : ""}${JSON.stringify(parsed, null, 2)}\n`;
+      const nextRaw = jsonTextLike(raw, parsed, hk.file);
       if (!dryRun) {
         assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
         writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });

@@ -25,7 +25,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, deadHookPath, decodeSourceBytes, discoverExternalDsCss, isDsafHookCmd, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
+import { checkTarget, deadHookPath, decodeSourceBytes, discoverExternalDsCss, isDsafHookCmd, keptHookCommand, parseDsafHooks } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -37,7 +37,6 @@ import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
-
 
 const AUTH_OR_TEST_TOKEN_RE = /(?:^|[._-])(?:auth|csrf|jwt|oauth|session|refresh|access|api|secret|bearer|test|mock|fixture)(?:$|[._-])/i;
 
@@ -1132,16 +1131,6 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
 }
 
 const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const DOCTOR_HOOK_PKG_RUNNERS = new Set([
-  "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
-  "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
-  "nice", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
-]);
-const DOCTOR_HOOK_SCRIPT_RUNNERS = new Set([
-  "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
-  "pnpx", "bunx", "command", "exec", "nohup", "nice", "time",
-  "sudo", "doas", "dotenv", "dotenvx", "direnv",
-]);
 
 function extractHookCommandStrings(parsed) {
   const cmds = [];
@@ -1168,40 +1157,11 @@ function extractHookCommandStrings(parsed) {
   return cmds;
 }
 
+/** A command that starts DSAF's edit hook from a path that belongs to DSAF. */
 function isValidDoctorHookCommand(command) {
-  if (typeof command !== "string" || !command.trim()) return false;
-  return walkParsedDsafHookCommands(command, (words, ci) => {
-    if (matchDsafHookPkgTargets(words, ci).length > 0) return true;
-    const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
-    const isPkgRunner = DOCTOR_HOOK_PKG_RUNNERS.has(headBase);
-    for (let wi = ci; wi < words.length; wi++) {
-      const w = words[wi];
-      const next1 = words[wi + 1];
-      const next2 = words[wi + 2];
-      const hasHookArg =
-        (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
-        (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
-      const candidate = w.unquotedBackslash && (process.platform === "win32" || !w.raw.includes("/")) ? w.raw : w.val;
-      if (!candidate || /[\s\r\n]/.test(candidate)) continue;
-      const hookScriptM = /(?:^|[\\/])(dsaf-hook\.mjs)$/i.exec(candidate);
-      if (hookScriptM) {
-        if (
-          (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase)) &&
-          hasValidDsafCommandPrefix(candidate, candidate.length - hookScriptM[1].length, false, false, true, true)
-        ) {
-          return true;
-        }
-        continue;
-      }
-      const binM = /(?:^|[\\/])(dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)$/i.exec(candidate);
-      if (binM && hasHookArg && (wi === ci || (DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase) && !(isPkgRunner && wi > ci && candidate === binM[1])))) {
-        if (hasValidDsafCommandPrefix(candidate, candidate.length - binM[1].length, false, false, false, true)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  });
+  return parseDsafHooks(command).some(
+    ({ kind, path }) => kind === "package" || hasValidDsafCommandPrefix(path, path.length - basename(path.replaceAll("\\", "/")).length, false, false, kind === "script", true)
+  );
 }
 
 function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
@@ -1677,8 +1637,9 @@ export function runDoctor(targetDir = ".", options = {}) {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       const cmds = extractHookCommandStrings(parsed);
       for (const cmd of new Set(cmds)) {
-        const repairable = isDsafHookCmd(cmd); // `hook install` knows this form and replaces the command
-        const path = repairable || isValidDoctorHookCommand(cmd) ? deadHookPath(cmd) : null;
+        const own = isDsafHookCmd(cmd);
+        const repairable = own && !keptHookCommand(cmd, {}).stuck; // by `hook install`
+        const path = own || isValidDoctorHookCommand(cmd) ? deadHookPath(cmd) : null;
         if (path) deadHooks.push({ hc, path, fix: repairable && hookAgentOf[hc] ? `npx @cyberskill/dsaf hook install --agent ${hookAgentOf[hc]}` : `Correct the hook command in ${hc}` });
       }
       if (cmds.some((cmd) => isValidDoctorHookCommand(cmd) && !deadHookPath(cmd))) installedHooks.push(hc);

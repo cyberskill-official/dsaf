@@ -1175,8 +1175,18 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const liveScript = join(dirname(dirname(meInstall("me-cur", DOCTOR_VERSION))), "skill/scripts/dsaf-hook.mjs");
       mkdirSync(dirname(liveScript), { recursive: true });
       writeFileSync(liveScript, "");
-      writeFileSync(join(deadRepo, ".claude/settings.json"), JSON.stringify({ command: `node ${JSON.stringify(join(scratch, "gone/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"))} hook stdin` }));
+      writeFileSync(join(deadRepo, ".claude/settings.json"), JSON.stringify({ command: `node --max-old-space-size 4096 ${join(scratch, "gone/dsaf-hook.mjs")} stdin` }));
       assert.deepEqual([hookCheck().status, hookCheck().fix], ["WARN", "Correct the hook command in .claude/settings.json"], "a form `hook install` does not replace");
+      // R14-agent-18: a path with a space, runner flags and the `dsaf hook stdin` form are recognised too.
+      for (const command of [`node --no-warnings "${join(scratch, "gone dir/dsaf-hook.mjs")}" stdin`, `node "${join(scratch, "gone/node_modules/@cyberskill/dsaf/bin/dsaf.mjs")}" hook stdin`]) {
+        writeFileSync(join(deadRepo, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command }] }] } }));
+        assert.equal(hookCheck().fix, "npx @cyberskill/dsaf hook install --agent claude --dir .", command);
+      }
+      const spaced = join(scratch, "live dir/node_modules/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs");
+      mkdirSync(dirname(spaced), { recursive: true });
+      writeFileSync(spaced, "");
+      hookOf(deadRepo, spaced);
+      assert.equal(hookCheck().status, "OK", "R14-agent-18: a live path with a space is an active hook");
       hookOf(deadRepo, liveScript);
       assert.equal(hookCheck().status, "OK", "control: the script is there");
       hookOf(deadHome, join(scratch, "gone/dsaf-hook.mjs"));

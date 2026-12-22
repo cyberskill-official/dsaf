@@ -12,7 +12,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
-import { decodeSourceBytes, inspectDsafHookState, installAgentHook } from "./dsaf-hook.mjs";
+import { decodeSourceBytes, inspectDsafHookState, installAgentHook, stuckHookNote } from "./dsaf-hook.mjs";
 import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
@@ -377,6 +377,7 @@ export function runSetup(options = {}) {
         const existedBefore = existsSync(absHook);
         const hookState = existedBefore ? inspectDsafHookState(absHook, ha, trackLatest) : null;
         const alreadyConfigured = Boolean(hookState?.configured);
+        for (const command of hookState?.stuck ?? []) hookNotes.push(`Hook note: ${stuckHookNote(previewPath, command)}`);
         if (dryRun) {
           (!existedBefore ? created : alreadyConfigured ? skipped : updated).push(previewPath);
         } else if (alreadyConfigured) {

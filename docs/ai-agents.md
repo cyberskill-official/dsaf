@@ -93,7 +93,7 @@ Some desktop clients start servers in your home directory or in `/` and list no 
 
 - Results are compact JSON sized for a model's context. The tools that list findings take `maxFindings` (default 50, `0` = no limit): every longer list is cut, findings Floor first, and `truncated` (a `TRUNCATED|` line in dense output) names each list with its full length. `counts` and `passed` always cover every finding. A string longer than 500 characters is shortened and says by how much, except the document `dsaf_design_md_export` returns and the help text of DSAF's own rules.
 - `dsaf_hook_check` returns its findings once, as `findings`; the command line's JSON also carries the same list as `active`.
-- Tool calls run one at a time in a process of their own, whose output goes to stderr, so nothing they print reaches the JSON-RPC stream, `ping` is answered while a call runs and `notifications/cancelled` stops it. A call that runs longer than 2 minutes is stopped and returns an error; `DSAF_MCP_CALL_TIMEOUT_MS` changes the limit (whole milliseconds, `0` = no limit). The server does not start with a value that is not a whole number of 0 or more.
+- Tool calls run one at a time beside the protocol loop, so `ping` is answered while a call runs and `notifications/cancelled` stops it. A call that runs longer than 2 minutes is stopped and returns an error; `DSAF_MCP_CALL_TIMEOUT_MS` changes the limit (whole milliseconds, `0` = no limit). The server does not start with a value that is not a whole number of 0 or more.
 - An argument the tool does not know changes nothing. The result then carries a second text item that names it and lists the arguments the tool takes.
 
 ### Report output directories
@@ -115,7 +115,7 @@ npx @cyberskill/dsaf hook install --agent claude --local
 npx @cyberskill/dsaf hook check src/ --changed origin/main --tier floor
 ```
 
-- **Running it again:** Every existing DSAF entry keeps its matcher, timeout and arguments; only the pinned version moves. An entry that starts a file that no longer exists gets a working command with the same arguments, and an exact duplicate is removed. `dsaf doctor` reports an entry whose file is gone. `--gate` adds or removes the pre-edit and post-edit entries, and `--local` or `--track-latest` changes how the command starts. To start over, delete the entry first.
+- **Running it again:** Every existing DSAF entry keeps its matcher, timeout and arguments; only the pinned version moves. An entry that starts a file that no longer exists gets a working command with the same arguments, and an exact duplicate is removed. `dsaf doctor` reports an entry whose file is gone. `--gate` adds or removes the pre-edit and post-edit entries, and `--local` or `--track-latest` changes how the command starts. An entry that DSAF recognises but cannot rewrite safely stays as it is and is named in a note. The rest of the file keeps its indentation, line ends and values; DSAF refuses to write a JSON config that holds a number JavaScript cannot represent exactly. To start over, delete the entry first.
 - **Pre-edit gating (`pre-edit`):** Blocks edits introducing Floor accessibility or layout failures before they are written.
 - **Post-edit warnings (`post-edit`):** Reports Reflex and Finish drift inline while letting edits proceed.
 

@@ -424,6 +424,15 @@ export function runSelfTest({
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf@${SETUP_VERSION} ${tail}`), `R14-agent-12 ${ag}: the dead path goes, the rest stays`);
       assert.deepEqual(again({ trackLatest: true }).updated, [rel]);
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf ${tail}`), `R14-agent-5 ${ag}: --track-latest only drops the pin`);
+      // R14-agent-18: --track-latest also changes a hook that starts a local file; one that is not understood is named.
+      const live = JSON.stringify(join(dirname(fileURLToPath(SETUP_MODULE_URL)), "dsaf-hook.mjs"));
+      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`node --no-warnings ${live} ${tail.slice(5)}`)));
+      assert.deepEqual(again().skipped, [rel], `R14-agent-18 ${ag}: a local hook that runs is left alone`);
+      assert.deepEqual(again({ trackLatest: true }).updated, [rel]);
+      assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf ${tail}`), `R14-agent-18 ${ag}: --track-latest changes a local hook`);
+      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`node --max-old-space-size 99 ${gone} ${tail.slice(5)}`)));
+      assert.equal(again().notes.filter((n) => n.includes("cannot change safely")).length, 1, `R14-agent-18 ${ag}: named in a note`);
+      assert.deepEqual(again().skipped, [rel], `R14-agent-18 ${ag}: a working entry was added once`);
     }
 
     // R14-agent-8: the text output names every file that --dry-run reports, not only how many there are.

@@ -50,7 +50,6 @@ const REQUIRED_FILES = [
   "scripts/lib/color-kit.mjs",
   "scripts/lib/default-exclusions.mjs",
   "scripts/lib/parent-watch.mjs",
-  "scripts/lib/mcp-tool-process.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",
