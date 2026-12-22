@@ -25,6 +25,7 @@ export function runSelfTest({
   isWithinRootDir,
   planFloorFixes,
   stripRawCondFromFocusArbitrary,
+  writeFilePlans,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-fix-test-"));
   try {
@@ -45,7 +46,7 @@ export function runSelfTest({
     writeFileSync(
       appCss,
       [
-        ".card { transition: all 150ms ease; width: 100vw; }",
+        ".card { transition: all 150ms ease; width: 100vw; } .card.is-on { color: red; }",
         ".btn:focus { outline: none; }",
         ".pair-a:focus, .pair-b:focus { outline: 0; }",
       ].join("\n"),
@@ -53,7 +54,7 @@ export function runSelfTest({
     );
     writeFileSync(
       appTsx,
-      'export function App() { return <button className="transition-all w-[100vw] outline-none">Go</button>; }\n',
+      'export function App() { return <button className="transition-all w-[100vw] outline-none open:bg-primary">Go</button>; }\n',
       "utf8"
     );
     writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
@@ -106,7 +107,7 @@ export function runSelfTest({
         ".act:focus { outline: none; }",
         ".keep:focus-within { outline: none; }",
         ":is(a, button):focus { outline: none; }",
-        ".imp { transition: all 200ms ease !important; }",
+        ".imp { transition: all 200ms ease !important; } .imp.is-on { transform: none; }",
       ].join("\n")
     );
     const tsxVid = join(regFix, "a/b/c/d/e/f/Vid.tsx");
@@ -142,7 +143,7 @@ export function runSelfTest({
         ".cmt-fv:focus-visible { outline: none /* fix; later */ }",
         ".zero-fv:focus-visible { outline: 0px; }",
         ".multi-ln {\n  transition: all\n    200ms ease;\n}",
-        ".multi-cmt {\n  transition: all 200ms /* multi\n  line comment */;\n}",
+        ".multi-cmt {\n  transition: all 200ms /* multi\n  line comment */;\n}\n.multi-cmt.is-on { transform: none; }",
       ].join("\n")
     );
     const r2Tsx = join(r2Fix, "src/Edge.tsx");
@@ -212,7 +213,7 @@ export function runSelfTest({
       r4Tsx,
       [
         '<button className={`px-4 ${active ? "bg-blue" : ""} outline-none focus-visible:ring-offset-2`}>Go</button>',
-        "<div className=\"!transition-all !w-[100vw]\" />",
+        "<div className=\"!transition-all !w-[100vw] open:bg-primary\" />",
       ].join("\n")
     );
     const r4Res = applyFloorFixes(r4Fix);
@@ -247,9 +248,9 @@ export function runSelfTest({
     writeFileSync(
       r5Css,
       [
-        "@supports (transition: all 1s) { .sup-a { transition: all 200ms; } }",
+        "@supports (transition: all 1s) { .sup-a { transition: all 200ms; } .sup-a.is-on { color: red; background: blue; } }",
         "@media (min-width: 100vw) { .hero { width: 100vw; } }",
-        ".apply-btn { @apply transition-all w-[100vw] outline-none; }",
+        ".apply-btn { @apply transition-all w-[100vw] outline-none; } .apply-btn.is-on { color: red; }",
         ".imp-base { outline: none !important; }",
       ].join("\n")
     );
@@ -267,7 +268,7 @@ export function runSelfTest({
     assert.equal(r5Res.manualSkipped.length, 1, "!important on base .imp-base must be skipped manually");
     assert.equal(r5Res.afterFloor, 2, "Only protected tokens.css and manual .imp-base may remain");
     const r5CssAfter = readFileSync(r5Css, "utf8");
-    assert.match(r5CssAfter, /^@supports \(transition: all 1s\) \{ \.sup-a \{ transition: color 200ms,/m);
+    assert.match(r5CssAfter, /^@supports \(transition: all 1s\) \{ \.sup-a \{ transition: color 200ms, background 200ms; \}/m);
     assert.match(r5CssAfter, /^@media \(min-width: 100vw\) \{ \.hero \{ width: 100%; \} \}/m);
     assert.match(r5CssAfter, /\.apply-btn \{ @apply transition-colors w-full outline-none focus-visible:ring-2 focus-visible:ring-offset-2; \}/);
     const r5TsxAfter = readFileSync(r5Tsx, "utf8");
@@ -288,9 +289,9 @@ export function runSelfTest({
     writeFileSync(
       r6Css,
       [
-        ".cb { transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1) ! important; }",
-        ".ml { @apply flex\n  transition-all\n  w-[100vw]; }",
-        ".nv { @apply [&[data-state=open]]:transition-all; }",
+        ".cb { transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1) ! important; } .cb.is-on { color: red; }",
+        ".ml { @apply flex\n  transition-all\n  w-[100vw]; } .ml.is-on { color: red; }",
+        ".nv { @apply [&[data-state=open]]:transition-all; } .nv.is-on { color: red; }",
         ".nosemi:focus {\n  outline: none\n}",
         ".base-btn { outline: none; }",
         ".pseudo:before { outline: none; }",
@@ -319,7 +320,7 @@ export function runSelfTest({
     writeFileSync(
       join(r7Fix, "src/comp.css"),
       [
-        ".r7-a { @apply @md:transition-all @[600px]:w-[100vw]; }",
+        ".r7-a { @apply @md:transition-all @[600px]:w-[100vw]; } .r7-a.is-on { color: red; }",
         ".r7-b { @apply outline-none; @apply focus-visible:ring-2; }",
       ].join("\n")
     );
@@ -339,9 +340,9 @@ export function runSelfTest({
     writeFileSync(
       join(r8Fix, "src/r8.scss"),
       [
-        ".card { transition: all #{$dur} ease; }",
+        ".card { transition: all #{$dur} ease; } .card.is-on { color: red; background-color: blue; }",
         ".hov:focus:hover { outline: none; }",
-        '.q { @apply data-[state="open"]:transition-all; }',
+        '.q { @apply data-[state="open"]:transition-all; } .q.is-on { color: red; }',
         ".app-pair:focus-visible { @apply outline-2 outline-none; }",
       ].join("\n") + "\n"
     );
@@ -352,7 +353,7 @@ export function runSelfTest({
     assert.equal(svelteAfter.match(/playsinline/gi).length, 1, "Svelte {playsinline} must not receive duplicate playsinline");
     assert.equal(vueAfter.match(/playsinline/gi).length, 1, "Vue :playsinline=\"true\" must not receive duplicate playsinline");
     const r8ScssAfter = readFileSync(join(r8Fix, "src/r8.scss"), "utf8");
-    assert.match(r8ScssAfter, /\.card \{ transition: color #\{\$dur\} ease, background-color #\{\$dur\} ease,/);
+    assert.match(r8ScssAfter, /\.card \{ transition: color #\{\$dur\} ease, background-color #\{\$dur\} ease; \}/);
     assert.match(r8ScssAfter, /\.hov:focus-visible:hover \{/);
     assert.match(r8ScssAfter, /@apply data-\[state="open"\]:transition-colors;/);
     assert.match(r8ScssAfter, /@apply outline-2 outline-none focus-visible:ring-2 focus-visible:ring-offset-2;/);
@@ -471,7 +472,7 @@ export function runSelfTest({
     );
     writeFileSync(
       join(r13Fix, "src/Helper.tsx"),
-      'export const Helper = () => <div className={cn("px-4", "transition-all w-[100vw]")} />;\n'
+      'export const Helper = () => <div className={cn("px-4", "transition-all w-[100vw] open:bg-primary")} />;\n'
     );
     writeFileSync(
       join(r13Fix, "src/Mixed.css"),
@@ -706,7 +707,7 @@ export function runSelfTest({
     mkdirSync(r26FixDir, { recursive: true });
     writeFileSync(
       join(r26FixDir, "comp.tsx"),
-      'export const b = cva("inline-flex outline-none");\nexport const c = cn("px-4 outline-none");\nexport const d = () => <div className="supports-(display:grid):transition-all group-hover/MyCard:transition-all group/MyCard:outline-none" />;\n'
+      'export const b = cva("inline-flex outline-none");\nexport const c = cn("px-4 outline-none");\nexport const d = () => <div className="supports-(display:grid):transition-all group-hover/MyCard:transition-all group/MyCard:outline-none open:bg-primary" />;\n'
     );
     writeFileSync(join(r26FixDir, "style.css"), ".hero { inline-size: 100vw; }\n");
     const r26FixPlan = applyFloorFixes(r26FixDir, { dryRun: false });
@@ -724,7 +725,7 @@ export function runSelfTest({
     writeFileSync(r27OutVictim, ".v { outline: none; }\n");
     writeFileSync(join(r27SymProj, "protected-dir/tokens.css"), ".t { outline: none; }\n");
     writeFileSync(join(r27SymProj, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["protected-dir/**"] }));
-    writeFileSync(join(r27SymProj, "src/ok.css"), ".ok { transition: all 200ms; }\n");
+    writeFileSync(join(r27SymProj, "src/ok.css"), ".ok { transition: all 200ms; } .ok.is-on { color: red; }\n");
     const trySymFile = (target, link) => {
       try {
         symlinkSync(target, link, "file");
@@ -759,7 +760,7 @@ export function runSelfTest({
     mkdirSync(dialectFixDir, { recursive: true });
     writeFileSync(join(dialectFixDir, "b.less"), "@w: 100vw;\n.b { outline: none; transition: all 200ms; width: 100vw; }\n");
     writeFileSync(join(dialectFixDir, "c.mdx"), '<button style={{ outline: "none" }}>Go</button>\n');
-    writeFileSync(join(dialectFixDir, "d.pcss"), ".c { transition: all 200ms; }\n");
+    writeFileSync(join(dialectFixDir, "d.pcss"), ".c { transition: all 200ms; } .c.is-on { color: red; }\n");
     const dialectPlan = planFloorFixes(dialectFixDir, { dryRun: true });
     assert.deepEqual(
       dialectPlan.manualSkipped.map((sk) => `${sk.file}:${sk.line}:${sk.ruleId}:${sk.reason}`).sort(),
@@ -777,7 +778,7 @@ export function runSelfTest({
     mkdirSync(r28Dir, { recursive: true });
     writeFileSync(
       join(r28Dir, "cva.tsx"),
-      'export const btn = cva("px-4 py-2", { variants: { variant: { bad: "transition-all w-[100vw] outline-none" } } });\nexport const M = () => <div className="w-[100vw] size-[100vw]" />;\n'
+      'export const btn = cva("px-4 py-2", { variants: { variant: { bad: "transition-all w-[100vw] outline-none open:bg-primary" } } });\nexport const M = () => <div className="w-[100vw] size-[100vw]" />;\n'
     );
     const r28Plan = applyFloorFixes(r28Dir, { dryRun: true });
     assert.equal(r28Plan.beforeFloor, 5, "R28 A2-H2/L2: 3 cva Floor + 2 same-line 100vw Floor findings");
@@ -785,7 +786,7 @@ export function runSelfTest({
     assert.equal(r28Plan.manualSkipped[0].ruleId, "dsaf/no-100vw");
     assert.equal(r28Plan.manualSkipped[0].line, 2);
     const r28Applied = applyFloorFixes(r28Dir, { dryRun: false });
-    assert.match(readFileSync(join(r28Dir, "cva.tsx"), "utf8"), /transition-colors w-full outline-none focus-visible:ring-2 focus-visible:ring-offset-2/, "R28 A2-H2: cva variants must be patched cleanly");
+    assert.match(readFileSync(join(r28Dir, "cva.tsx"), "utf8"), /transition-colors w-full outline-none focus-visible:ring-2 focus-visible:ring-offset-2 open:bg-primary/, "R28 A2-H2: cva variants must be patched cleanly");
     assert.equal(r28Applied.afterFloor, 1, "Only manual size-[100vw] remains unpatched");
 
     // Round 29 (A2-M3, A2-M6, A2-H2)
@@ -793,7 +794,7 @@ export function runSelfTest({
     mkdirSync(r29Dir, { recursive: true });
     writeFileSync(join(r29Dir, "mix.html"), '<style>button:focus { outline: none; }</style><div style="outline: none;">X</div>\n');
     writeFileSync(join(r29Dir, "comb.css"), ".btn:focus > .label { outline: none; }\n.guard:focus:not(:focus-visible) > .label { outline: none; }\n");
-    writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="transition-all">Go</button>\n');
+    writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="transition-all open:bg-primary">Go</button>\n');
     const r29Plan = planFloorFixes(r29Dir, { dryRun: true });
     assert.equal(r29Plan.beforeFloor, 4, "R29: 2 mix.html + 1 .btn:focus > .label + 1 Btn.svelte (guarded combinator ignored)");
     const mixPlan = r29Plan.files.find((p) => p.rel.endsWith("mix.html"));
@@ -884,7 +885,7 @@ export function runSelfTest({
     mkdirSync(r32Dir, { recursive: true });
     writeFileSync(
       join(r32Dir, "apply-arb.css"),
-      ".card { @apply [width:100vw] [min-width:100vw] [transition:all] [outline:none]; }\n"
+      ".card { @apply [width:100vw] [min-width:100vw] [transition:all] [outline:none]; } .card.is-on { color: red; }\n"
     );
     const r32Apply = applyFloorFixes(r32Dir, { dryRun: false });
     const r32CssOut = readFileSync(join(r32Dir, "apply-arb.css"), "utf8");
@@ -900,11 +901,11 @@ export function runSelfTest({
     mkdirSync(r33Dir, { recursive: true });
     writeFileSync(
       join(r33Dir, "card.tsx"),
-      '<button aria-label="Card" className="hover:transition-[all] [width:100vw] transition-[all_200ms] outline-none focus-visible:shadow-[0_0_0_2px_#005fcc]" />\n'
+      '<button aria-label="Card" className="hover:transition-[all] [width:100vw] transition-[all_200ms] outline-none focus-visible:shadow-[0_0_0_2px_#005fcc] open:opacity-50" />\n'
     );
     const r33Apply = applyFloorFixes(r33Dir, { dryRun: false });
     const r33Out = readFileSync(join(r33Dir, "card.tsx"), "utf8");
-    assert.match(r33Out, /hover:transition-colors \[width:100%\] transition-\[all_200ms\]/, "R33 A2-H2/L8: exact transition-[all]/[width:100vw] patched while complex transition-[all_200ms] skipped");
+    assert.match(r33Out, /hover:transition \[width:100%\] transition-\[all_200ms\]/, "R33 A2-H2/L8: exact transition-[all]/[width:100vw] patched while complex transition-[all_200ms] skipped");
     assert.equal(r33Apply.afterFloor, 1, "R33 A2-H2/M6/L8: only skipped transition-[all_200ms] remains Floor (shadow-[...] focus ring accepted)");
     assert.ok(r33Apply.manualSkipped.some((sk) => sk.ruleId === "dsaf/no-transition-all" && /transition-\[all_200ms\]/.test(sk.reason)));
 
@@ -926,7 +927,7 @@ export function runSelfTest({
 
     writeFileSync(
       join(r34DsCssDir, "utils.css"),
-      ".a { @apply transition-[all] w-screen min-w-screen max-w-screen; }\n"
+      ".a { @apply transition-[all] w-screen min-w-screen max-w-screen; } .a.is-on { color: red; }\n"
     );
     writeFileSync(
       join(r34DsCssDir, "Page.tsx"),
@@ -1052,12 +1053,12 @@ export function runSelfTest({
     assert.ok(r43UnrecovPlan.manualSkipped.length >= 1, "R43 A2-H4: unrecoverable @apply suppression must report manualSkipped");
 
     const r43TransImp = join(r41FixDir, "trans-imp.css");
-    writeFileSync(r43TransImp, ".card { transition: all!important; }\n.chip { transition: all 0.2s ease!important; }\n");
+    writeFileSync(r43TransImp, ".card { transition: all!important; } .card.is-on { color: red; }\n.chip { transition: all 0.2s ease!important; } .chip.is-on { color: red; }\n");
     const r43TransRes = applyFloorFixes(r43TransImp, { dryRun: false });
     assert.equal(r43TransRes.patchesApplied, 2, "R43 A2-M10: transition: all!important and timed all!important must both patch");
     assert.doesNotMatch(readFileSync(r43TransImp, "utf8"), /\btransition(?:-property)?:\s*all/i);
     const implicitAll = join(r41FixDir, "trans-implicit.css");
-    writeFileSync(implicitAll, ".card { transition: 0.2s ease; }\n");
+    writeFileSync(implicitAll, ".card { transition: 0.2s ease; } .card.is-on { color: red; background-color: blue; }\n");
     assert.equal(applyFloorFixes(implicitAll, { dryRun: false }).patchesApplied, 1, "implicit-all transition must patch like the scanner flags it");
     assert.match(readFileSync(implicitAll, "utf8"), /transition: color 0\.2s ease, background-color 0\.2s ease/);
 
@@ -1257,7 +1258,7 @@ export function runSelfTest({
     assert.doesNotMatch(r55FixedV4, /in-focus-visible:focus-visible:/);
 
     const r55TsxText = join(r53Dir, "TsxTextCmt.tsx");
-    writeFileSync(r55TsxText, 'export const X = () => (<><p>/* note</p>\n<button className="outline-none w-[100VW] transition-[ALL]">Go</button>\n<p>*/</p></>);\n');
+    writeFileSync(r55TsxText, 'export const X = () => (<><p>/* note</p>\n<button className="outline-none w-[100VW] transition-[ALL] open:bg-primary">Go</button>\n<p>*/</p></>);\n');
     const r55TsxTextRes = applyFloorFixes(r55TsxText, { dryRun: false });
     assert.equal(r55TsxTextRes.beforeFloor, 3, "R55 #7/#8: TSX JSX text /* + uppercase w-[100VW]/transition-[ALL] must detect all 3 Floor findings");
     assert.equal(r55TsxTextRes.afterFloor, 0, "R55 #7/#8: must repair to 0 Floor");
@@ -1325,25 +1326,25 @@ export function runSelfTest({
     const r60Tsx = join(r60Dir, "R60Hero.tsx");
     writeFileSync(
       r60Css,
-      ":root { --icon-hint: <svg>; }\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; }\n"
+      ":root { --icon-hint: <svg>; }\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; } .btn.is-on { color: red; }\n"
     );
     const r60CssRes = applyFloorFixes(r60Css, { dryRun: false });
     assert.equal(r60CssRes.beforeFloor, 1, "R60 #9: CSS --icon-hint: <svg> must not disable comment stripping before transition fix");
     assert.equal(r60CssRes.afterFloor, 0, "R60 #9: CSS transition: all must remediate cleanly to 0 Floor");
     const r60CssAfter = readFileSync(r60Css, "utf8");
     assert.match(r60CssAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #9: CSS comment must stay untouched");
-    assert.match(r60CssAfter, /\.btn \{ transition: color 200ms,/, "R60 #9: live .btn transition: all must be patched");
+    assert.match(r60CssAfter, /\.btn \{ transition: color 200ms; \}/, "R60 #9: live .btn transition: all must be patched");
 
     writeFileSync(
       r60Tsx,
-      "export const H = () => <style jsx>{`\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; }\n`}</style>;\n"
+      "export const H = () => <style jsx>{`\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; } .btn.is-on { color: red; }\n`}</style>;\n"
     );
     const r60TsxRes = applyFloorFixes(r60Tsx, { dryRun: false });
     assert.equal(r60TsxRes.beforeFloor, 1, "R60 #3: <style jsx> commented transition must be skipped");
     assert.equal(r60TsxRes.afterFloor, 0, "R60 #3: <style jsx> live .btn transition: all must remediate to 0 Floor");
     const r60TsxAfter = readFileSync(r60Tsx, "utf8");
     assert.match(r60TsxAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #3: <style jsx> comment must stay untouched");
-    assert.match(r60TsxAfter, /\.btn \{ transition: color 200ms,/, "R60 #3: <style jsx> live .btn transition: all must be patched");
+    assert.match(r60TsxAfter, /\.btn \{ transition: color 200ms; \}/, "R60 #3: <style jsx> live .btn transition: all must be patched");
 
     // R61 (#1 single-line quoted <style jsx> focus insert, #2 <style jsx> template interpolation, #8 cascade !important block):
     {
@@ -1450,14 +1451,14 @@ export function runSelfTest({
       const r63GenFile = join(r63Dir, "gen-helpers.tsx");
       writeFileSync(
         r63GenFile,
-        'export const a = cva<Props>("outline-none transition-all w-[100vw]");\nexport const b = cn<string>("outline-none");\n'
+        'export const a = cva<Props>("outline-none transition-all w-[100vw] open:bg-primary");\nexport const b = cn<string>("outline-none");\n'
       );
       const r63GenRes = applyFloorFixes(r63GenFile, { dryRun: false });
       assert.equal(r63GenRes.beforeFloor, 4, "R63 #2: cva<Props> and cn<string> must detect 4 Floor issues");
       assert.equal(r63GenRes.afterFloor, 0, "R63 #2: generic TW helpers must be cleanly remediated");
 
       const r63HtmlFile = join(r63Dir, "upper.html");
-      writeFileSync(r63HtmlFile, '<button CLASS="outline-none transition-all w-[100vw]">Go</button>\n');
+      writeFileSync(r63HtmlFile, '<button CLASS="outline-none transition-all w-[100vw] open:bg-primary">Go</button>\n');
       const r63HtmlRes = applyFloorFixes(r63HtmlFile, { dryRun: false });
       assert.equal(r63HtmlRes.beforeFloor, 3, "R63 #4: uppercase HTML CLASS= must detect 3 Floor issues");
       assert.equal(r63HtmlRes.afterFloor, 0, "R63 #4: uppercase HTML CLASS= must be cleanly remediated");
@@ -1505,7 +1506,7 @@ export function runSelfTest({
       assert.equal(r66SkipRes.manualSkipped[0].line, 4, "R66 #7: remaining skip must report post-patch line 4");
 
       const r66LessVars = join(r63Dir, "less-vars.css");
-      writeFileSync(r66LessVars, ".box { @width: 100vw; width: 100vw; @transition: all 0.2s; transition: all 0.2s; }\n");
+      writeFileSync(r66LessVars, ".box { @width: 100vw; width: 100vw; @transition: all 0.2s; transition: all 0.2s; } .box.is-on { color: red; }\n");
       const r66LessRes = applyFloorFixes(r66LessVars, { dryRun: false });
       assert.equal(r66LessRes.patchesApplied, 2, "R66 #9: Less @width/@transition variables must not be counted or rewritten");
       const r66LessContent = readFileSync(r66LessVars, "utf8");
@@ -1527,18 +1528,18 @@ export function runSelfTest({
       assert.equal(readFileSync(r67EscClean, "utf8"), escCleanSrc);
 
       const r67EscReal = join(r67Dir, "esc-real.tsx");
-      writeFileSync(r67EscReal, 'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-all"} />;\n');
+      writeFileSync(r67EscReal, 'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-all open:bg-primary"} />;\n');
       const r67EscRealRes = applyFloorFixes(r67EscReal, { dryRun: false });
       assert.equal(r67EscRealRes.beforeFloor, 1, "R67 #1: real transition-all after escaped content-[...] must be caught");
       assert.equal(r67EscRealRes.afterFloor, 0, "R67 #1: real transition-all after escaped content-[...] must be remediated");
       assert.equal(
         readFileSync(r67EscReal, "utf8"),
-        'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-colors"} />;\n',
+        'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-colors open:bg-primary"} />;\n',
         "R67 #1: patch must rewrite only real utility without touching escaped content-[...] payload"
       );
 
       const r67UrlBraceCss = join(r67Dir, "url-brace.css");
-      writeFileSync(r67UrlBraceCss, ".a { background: url(/api?x=}); transition: all 0.2s; width: 100vw; outline: none; }\n");
+      writeFileSync(r67UrlBraceCss, ".a { background: url(/api?x=}); transition: all 0.2s; width: 100vw; outline: none; } .a.is-on { color: red; }\n");
       const r67UrlRes = applyFloorFixes(r67UrlBraceCss, { dryRun: false });
       assert.equal(r67UrlRes.beforeFloor, 3, "R67 #2: } inside unquoted url() must not truncate CSS rule before Floor decls");
       assert.equal(r67UrlRes.afterFloor, 0, "R67 #2: all 3 Floor decls after url(/api?x=}) must be remediated");
@@ -1553,7 +1554,7 @@ export function runSelfTest({
       assert.equal(r67VueRes.afterFloor, 0, "R67 #4: Vue :class entry after comment must be remediated");
 
       const r67NonSvelte = join(r67Dir, "brace-class.html");
-      writeFileSync(r67NonSvelte, '<div class="btn { transition-all }">x</div>\n');
+      writeFileSync(r67NonSvelte, '<div class="btn { transition-all open:bg-primary }">x</div>\n');
       const r67NsRes = applyFloorFixes(r67NonSvelte, { dryRun: false });
       assert.equal(r67NsRes.beforeFloor, 1, "R67 #5: non-Svelte quoted class containing { must not drop utilities");
       assert.equal(r67NsRes.afterFloor, 0);
@@ -1565,7 +1566,7 @@ export function runSelfTest({
       const vendorUiCss = join(r68VendorSymDir, "node_modules/pkg/ui.css");
       const srcOkCss = join(r68VendorSymDir, "src/ok.css");
       writeFileSync(vendorUiCss, ".a { transition: all 0.2s; }\n");
-      writeFileSync(srcOkCss, ".b { transition: all 0.2s; }\n");
+      writeFileSync(srcOkCss, ".b { transition: all 0.2s; } .b.is-on { color: red; }\n");
       let r68VendorSymOk = true;
       try {
         symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"), dirSymType);
@@ -1582,7 +1583,7 @@ export function runSelfTest({
       const r68AliasDir = join(r67Dir, "alias-sym");
       mkdirSync(join(r68AliasDir, "src/real"), { recursive: true });
       const aliasTargetCss = join(r68AliasDir, "src/real/sub.css");
-      writeFileSync(aliasTargetCss, ".r { transition: all 0.2s; }\n");
+      writeFileSync(aliasTargetCss, ".r { transition: all 0.2s; } .r.is-on { color: red; }\n");
       let r68AliasSymOk = true;
       try {
         symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"), dirSymType);
@@ -1608,14 +1609,14 @@ export function runSelfTest({
         assert.equal(r68DirectFileRes.filesModified, 0, "R68 #3: direct file symlink target must be refused");
         assert.equal(r68DirectFileRes.protectedSkipped.length, 1);
         assert.match(r68DirectFileRes.protectedSkipped[0].reason, /symlink/i);
-        assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
+        assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; } .r.is-on { color: red; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
       }
 
       const r68AliasRes = applyFloorFixes(r68AliasDir, { dryRun: false });
       assert.equal(r68AliasRes.filesModified, 1, "R68 #3: canonical src/real/sub.css must be patched without shadowing by src/a-alias");
       assert.equal(r68AliasRes.afterFloor, 0);
       assert.equal(r68AliasRes.protectedSkipped.length, 0);
-      assert.notEqual(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: canonical target file must be updated");
+      assert.notEqual(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; } .r.is-on { color: red; }\n", "R68 #3: canonical target file must be updated");
 
       // Round 69 (#2 @apply !outline-none / outline-none! / outline-none !important cascade awareness)
       const r69Dir = join(scratch, "r69-tests");
@@ -1695,13 +1696,13 @@ export function runSelfTest({
       const r72Dir = join(scratch, "r72-apply-tw");
       mkdirSync(r72Dir, { recursive: true });
       const r72BraceCss = join(r72Dir, "brace-apply.css");
-      writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all w-[100vw] outline-none; }\n");
+      writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all w-[100vw] outline-none; } .btn.is-on { color: red; }\n");
       const r72BraceRes = applyFloorFixes(r72BraceCss, { dryRun: false });
       assert.equal(r72BraceRes.beforeFloor, 3, "R72 #1: @apply [&_svg{stroke:red}] must not swallow following utilities");
       assert.equal(r72BraceRes.afterFloor, 0);
 
       const r72DataUrlCss = join(r72Dir, "dataurl-apply.css");
-      writeFileSync(r72DataUrlCss, ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] transition-all w-[100vw] outline-none; }\n");
+      writeFileSync(r72DataUrlCss, ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] transition-all w-[100vw] outline-none; } .btn.is-on { color: red; }\n");
       const r72DataUrlRes = applyFloorFixes(r72DataUrlCss, { dryRun: false });
       assert.equal(r72DataUrlRes.beforeFloor, 3, "R72 #1: @apply url(data:...;...) must not truncate at semicolon");
       assert.equal(r72DataUrlRes.afterFloor, 0);
@@ -1715,14 +1716,14 @@ export function runSelfTest({
       const r72DeepVarTsx = join(r72Dir, "deep-variant.tsx");
       writeFileSync(
         r72DeepVarTsx,
-        '<div className="supports-(selector(:has(*))):transition-all supports-(selector(:has(*))):w-[100vw] [a[b[c]]]:transition-all" />\n'
+        '<div className="supports-(selector(:has(*))):transition-all supports-(selector(:has(*))):w-[100vw] [a[b[c]]]:transition-all open:bg-primary" />\n'
       );
       const r72DeepRes = applyFloorFixes(r72DeepVarTsx, { dryRun: false });
       assert.equal(r72DeepRes.beforeFloor, 3, "R72 #2: 3-level Tailwind v4 variants must all be detected");
       assert.equal(r72DeepRes.afterFloor, 0);
       assert.equal(
         readFileSync(r72DeepVarTsx, "utf8"),
-        '<div className="supports-(selector(:has(*))):transition-colors supports-(selector(:has(*))):w-full [a[b[c]]]:transition-colors" />\n'
+        '<div className="supports-(selector(:has(*))):transition-colors supports-(selector(:has(*))):w-full [a[b[c]]]:transition-colors open:bg-primary" />\n'
       );
 
       const r72DeepFocusSafeTsx = join(r72Dir, "deep-focus-safe.tsx");
@@ -1754,7 +1755,7 @@ export function runSelfTest({
       const r73JsEscDirty = join(r72Dir, "r73-js-esc-dirty.tsx");
       writeFileSync(
         r73JsEscDirty,
-        'export const D = () => <style>{".b {\\ntransition: all 200ms;\\nwidth: 100vw;\\n}\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
+        'export const D = () => <style>{".b {\\ntransition: all 200ms;\\nwidth: 100vw;\\n}\\n.b.is-on { color: red; }\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
       );
       const r73JsEscDirtyRes = applyFloorFixes(r73JsEscDirty, { dryRun: false });
       assert.equal(r73JsEscDirtyRes.beforeFloor, 3, "R73 #1: JS \\n escapes inside single-line <style>{...} must detect all 3 Floor violations");
@@ -1777,7 +1778,7 @@ export function runSelfTest({
       assert.equal(readFileSync(r73JsEscSafe, "utf8"), r73JsEscSafeSrc);
 
       const r73ApostropheTw = join(r72Dir, "r73-apostrophe-tw.tsx");
-      writeFileSync(r73ApostropheTw, 'export const A = () => <div className="a\'b transition-all w-screen outline-none" />;\n');
+      writeFileSync(r73ApostropheTw, 'export const A = () => <div className="a\'b transition-all w-screen outline-none open:bg-primary" />;\n');
       const r73ApostropheRes = applyFloorFixes(r73ApostropheTw, { dryRun: false });
       assert.equal(r73ApostropheRes.beforeFloor, 3, "R73 #2: apostrophe in Tailwind className must not mask trailing utilities");
       assert.equal(r73ApostropheRes.afterFloor, 0);
@@ -1905,8 +1906,8 @@ export function runSelfTest({
         r75CvaFixTsx,
         [
           "export const b = cva({",
-          '  base: "transition-all",',
-          '  variants: { s: { sm: "w-[100vw]" } },',
+          '  base: "w-[100vw]",',
+          '  variants: { s: { sm: "transition-all open:bg-primary" } },',
           '  defaultVariants: { s: "transition-all" },',
           "});",
           "",
@@ -1919,13 +1920,13 @@ export function runSelfTest({
 
       // Round 76 #1: Tailwind autofix must slice raw source to preserve ${...} interpolations and JS escapes
       const r76TplTrans = join(r72Dir, "r76-tpl-trans.tsx");
-      writeFileSync(r76TplTrans, "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-all`} />;\n");
+      writeFileSync(r76TplTrans, "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-all open:bg-primary`} />;\n");
       const r76TplTransRes = applyFloorFixes(r76TplTrans, { dryRun: false });
       assert.equal(r76TplTransRes.beforeFloor, 1);
       assert.equal(r76TplTransRes.afterFloor, 0);
       assert.equal(
         readFileSync(r76TplTrans, "utf8"),
-        "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-colors`} />;\n",
+        "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-colors open:bg-primary`} />;\n",
         "R76 #1: transition-all fix must preserve ${id} inside template literal"
       );
 
@@ -1952,53 +1953,53 @@ export function runSelfTest({
       );
 
       const r76EscTrans = join(r72Dir, "r76-esc-trans.tsx");
-      writeFileSync(r76EscTrans, 'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-all"} />;\n');
+      writeFileSync(r76EscTrans, 'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-all open:bg-primary"} />;\n');
       const r76EscTransRes = applyFloorFixes(r76EscTrans, { dryRun: false });
       assert.equal(r76EscTransRes.beforeFloor, 1);
       assert.equal(r76EscTransRes.afterFloor, 0);
       assert.equal(
         readFileSync(r76EscTrans, "utf8"),
-        'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-colors"} />;\n',
+        'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-colors open:bg-primary"} />;\n',
         "R76 #1: transition-all fix must preserve JS \\t escape inside string literal"
       );
 
       // Round 78 #1: @apply autofixes in <style jsx> / <style dangerouslySetInnerHTML> must preserve JS quote escapes and ${...} interpolations
       const r78QuoteEscape = join(r72Dir, "r78-quote-escape.tsx");
-      writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-all; }\'}</style>;\n');
+      writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-all; } .btn.is-on { color: red; }\'}</style>;\n');
       const r78QeRes = applyFloorFixes(r78QuoteEscape, { dryRun: false });
       assert.equal(r78QeRes.beforeFloor, 1);
       assert.equal(r78QeRes.afterFloor, 0);
       assert.equal(
         readFileSync(r78QuoteEscape, "utf8"),
-        'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-colors; }\'}</style>;\n',
+        'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-colors; } .btn.is-on { color: red; }\'}</style>;\n',
         "R78 #1: @apply fix in single-quoted <style jsx> must preserve \\' escape"
       );
 
       const r78Interp = join(r72Dir, "r78-interp.tsx");
       writeFileSync(
         r78Interp,
-        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-all data-[y='${id}']:w-[100vw] data-[z='${id}']:outline-none; }`}</style>;\n"
+        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; } .btn.is-on { color: red; } .p { @apply data-[y='${id}']:w-[100vw]; }`}</style>;\n"
       );
       const r78InterpRes = applyFloorFixes(r78Interp, { dryRun: false });
       assert.equal(r78InterpRes.beforeFloor, 3);
       assert.equal(r78InterpRes.afterFloor, 0);
       assert.equal(
         readFileSync(r78Interp, "utf8"),
-        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-colors data-[y='${id}']:w-full data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; }`}</style>;\n",
+        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-colors data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; } .btn.is-on { color: red; } .p { @apply data-[y='${id}']:w-full; }`}</style>;\n",
         "R78 #1: @apply fix in <style jsx> template must preserve ${id} interpolations"
       );
 
       const r78Danger = join(r72Dir, "r78-danger.tsx");
       writeFileSync(
         r78Danger,
-        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; }` }} />;\n"
+        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; } .btn.is-on { color: red; }` }} />;\n"
       );
       const r78DangerRes = applyFloorFixes(r78Danger, { dryRun: false });
       assert.equal(r78DangerRes.beforeFloor, 2);
       assert.equal(r78DangerRes.afterFloor, 0);
       assert.equal(
         readFileSync(r78Danger, "utf8"),
-        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-colors data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; }` }} />;\n",
+        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-colors data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; } .btn.is-on { color: red; }` }} />;\n",
         "R78 #1: @apply fix in <style dangerouslySetInnerHTML> must preserve ${id}"
       );
 
@@ -2040,13 +2041,13 @@ export function runSelfTest({
 
       // Round 81 #1: template literal ${...} inside Tailwind [...] / (...) must preserve Floor scanning & fix-floor accuracy
       const r81TwTrans = join(r72Dir, "r81-tw-trans.tsx");
-      writeFileSync(r81TwTrans, "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-all`} />;\n");
+      writeFileSync(r81TwTrans, "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-all open:bg-primary`} />;\n");
       const r81TwTransRes = applyFloorFixes(r81TwTrans, { dryRun: false });
       assert.equal(r81TwTransRes.beforeFloor, 1, "R81 #1: min-[${bp}]:transition-all must trigger dsaf/no-transition-all");
       assert.equal(r81TwTransRes.afterFloor, 0);
       assert.equal(
         readFileSync(r81TwTrans, "utf8"),
-        "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-colors`} />;\n"
+        "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-colors open:bg-primary`} />;\n"
       );
 
       const r81TwFvOk = join(r72Dir, "r81-tw-fv-ok.tsx");
@@ -2108,7 +2109,7 @@ export function runSelfTest({
       assert.equal(readFileSync(r90DynTransFile, "utf8"), r90DynTransSrc);
 
       const r90StaticTransFile = join(r72Dir, "r90-static-trans.tsx");
-      writeFileSync(r90StaticTransFile, 'export const S = () => (<style jsx>{`.t3 { transition: all 200ms; }`}</style>);\n');
+      writeFileSync(r90StaticTransFile, 'export const S = () => (<style jsx>{`.t3 { transition: all 200ms; } .t3.is-on { color: red; }`}</style>);\n');
       const r90StaticRes = applyFloorFixes(r90StaticTransFile, { dryRun: false });
       assert.equal(r90StaticRes.patchesApplied, 1);
       assert.equal(r90StaticRes.afterFloor, 0);
@@ -2379,7 +2380,7 @@ export function runSelfTest({
       assert.equal(r103OutRes.patchesApplied, 1);
 
       const r103TwEsc = join(scratch, "r103-esc-tw.tsx");
-      writeFileSync(r103TwEsc, 'export const B = () => <button className={"hover\\x3atransition\\x2dall w\\x2dscreen [width\\x3a100vw]"}>x</button>;\n');
+      writeFileSync(r103TwEsc, 'export const B = () => <button className={"hover\\x3atransition\\x2dall w\\x2dscreen [width\\x3a100vw] open:bg-primary"}>x</button>;\n');
       const r103TwRes = applyFloorFixes(r103TwEsc, { dryRun: false });
       const r103TwFixed = readFileSync(r103TwEsc, "utf8");
       assert.equal(r103TwRes.afterFloor, 0, `R103 A3-M1a transition/100vw escapes must remediate cleanly: ${r103TwFixed}`);
@@ -2553,7 +2554,7 @@ export function runSelfTest({
       const r110JsEsc = join(scratch, "r110-js-esc.tsx");
       writeFileSync(
         r110JsEsc,
-        '<div className={"transition\\-all w\\-[100vw]"} />\n<button aria-label="Esc" className={"outline\\-none"} />\n'
+        '<div className={"transition\\-all w\\-[100vw] open:bg-primary"} />\n<button aria-label="Esc" className={"outline\\-none"} />\n'
       );
       const r110EscRes = applyFloorFixes(r110JsEsc, { dryRun: false, dsCss: false });
       assert.equal(r110EscRes.beforeFloor, 3, "R110 JS identity-escaped Floor classes beforeFloor must be 3");
@@ -2974,7 +2975,7 @@ export function runSelfTest({
       const escJsxFile = join(r160Dir, "EscJsx.tsx");
       writeFileSync(
         escJsxFile,
-        "export const EscJsx = () => <style jsx>{`.btn\\u003afocus { outline\\x3a 0; } .box { transition\\x3a all; }`}</style>;\n"
+        "export const EscJsx = () => <style jsx>{`.btn\\u003afocus { outline\\x3a 0; } .box { transition\\x3a all; } .box.is-on { color: red; }`}</style>;\n"
       );
       const escJsxRes = applyFloorFixes(escJsxFile, { dryRun: false, dsCss: false });
       const escJsxAfter = readFileSync(escJsxFile, "utf8");
@@ -3196,7 +3197,7 @@ export function runSelfTest({
       assert.equal(dmWarnPlan.filesPlanned, 0, "R9-ENG-M8: config warn downgrade on design-md-section-order skips implicit fix");
       const dotBadDir = join(scratch, "r9-dotbad-fix");
       mkdirSync(dotBadDir, { recursive: true });
-      writeFileSync(join(dotBadDir, "..bad.css"), ".a { transition: all 0.2s; }\n");
+      writeFileSync(join(dotBadDir, "..bad.css"), ".a { transition: all 0.2s; } .a.is-on { color: red; }\n");
       const dotBadPlan = planFloorFixes(dotBadDir, { config: { ignores: ["ignored/**"] } });
       assert.equal(dotBadPlan.filesPlanned, 1, "R9-ENG-M7: ..bad.css inside target must not be skipped by ignore check");
     }
@@ -3318,11 +3319,11 @@ export function runSelfTest({
           "",
         ].join("\n")
       );
-      const htmlRes1 = applyFloorFixes(pageHtml, { dryRun: false, dsCss: false });
+      const htmlRes1 = applyFloorFixes(pageHtml, { dryRun: false, dsCss: false, lang: "vi" });
       assert.equal(htmlRes1.beforeFloor, 5, `R4.4 page.html expected beforeFloor=5: ${JSON.stringify(htmlRes1)}`);
       assert.equal(htmlRes1.afterFloor, 0, `R4.4 page.html expected afterFloor=0: ${JSON.stringify(htmlRes1)}`);
       const pageHtmlOut = readFileSync(pageHtml, "utf8");
-      assert.match(pageHtmlOut, /<html lang="en" class="light">/);
+      assert.match(pageHtmlOut, /<html lang="vi" class="light">/);
       assert.match(pageHtmlOut, /<input id="q" type="text">/);
       assert.doesNotMatch(pageHtmlOut, /autofocus/i);
       assert.match(pageHtmlOut, /<button tabindex="0">Go<\/button>/);
@@ -3335,15 +3336,15 @@ export function runSelfTest({
       // Empty lang="" / bare lang on <html> must fix cleanly without duplicate lang
       const emptyLangHtml = join(r44Dir, "empty-lang.html");
       writeFileSync(emptyLangHtml, '<html lang=""><head><title>E</title></head><body><main>Ok</main></body></html>\n');
-      const emptyLangRes = applyFloorFixes(emptyLangHtml, { dryRun: false, dsCss: false });
+      const emptyLangRes = applyFloorFixes(emptyLangHtml, { dryRun: false, dsCss: false, lang: "en" });
       assert.equal(emptyLangRes.afterFloor, 0);
       assert.equal(readFileSync(emptyLangHtml, "utf8"), '<html lang="en"><head><title>E</title></head><body><main>Ok</main></body></html>\n');
 
       const bareLangHtml = join(r44Dir, "bare-lang.html");
       writeFileSync(bareLangHtml, '<html lang><head><title>B</title></head><body><main>Ok</main></body></html>\n');
-      const bareLangRes = applyFloorFixes(bareLangHtml, { dryRun: false, dsCss: false });
+      const bareLangRes = applyFloorFixes(bareLangHtml, { dryRun: false, dsCss: false, lang: "pt-br" });
       assert.equal(bareLangRes.afterFloor, 0);
-      assert.equal(readFileSync(bareLangHtml, "utf8"), '<html lang="en"><head><title>B</title></head><body><main>Ok</main></body></html>\n');
+      assert.equal(readFileSync(bareLangHtml, "utf8"), '<html lang="pt-BR"><head><title>B</title></head><body><main>Ok</main></body></html>\n');
 
       const xmlLangHtml = join(r44Dir, "xml-lang.html");
       const xmlLangOrig = '<html xml:lang="de"><head><title>X</title></head><body><main>Ok</main></body></html>\n';
@@ -3403,7 +3404,16 @@ export function runSelfTest({
       const onlyAf = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-no-autofocus"] });
       assert.equal(onlyAf.patchesApplied, 1);
       assert.equal(readFileSync(scopedHtml, "utf8"), '<html><head><title>S</title></head><body><main><input aria-label="Q" tabindex="0"></main></body></html>\n');
-      const onlyLang = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-html-has-lang"] });
+      // R14-tokens-6: the page language is not guessed; without --lang the finding stays and is listed as manual
+      const noLang = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-html-has-lang"] });
+      assert.equal(noLang.patchesApplied, 0);
+      assert.equal(noLang.afterFloor, 1);
+      assert.match(noLang.manualSkipped[0].reason, /--lang <tag>/);
+      assert.match(readFileSync(scopedHtml, "utf8"), /^<html><head>/);
+      for (const bad of ["", "e", 'en" onload="x', "--apply"]) {
+        assert.throws(() => planFloorFixes(scopedHtml, { dsCss: false, lang: bad }), /Invalid --lang/, `lang ${JSON.stringify(bad)}`);
+      }
+      const onlyLang = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-html-has-lang"], lang: "en" });
       assert.equal(onlyLang.patchesApplied, 1);
       assert.equal(onlyLang.afterFloor, 0);
       assert.equal(readFileSync(scopedHtml, "utf8"), '<html lang="en"><head><title>S</title></head><body><main><input aria-label="Q" tabindex="0"></main></body></html>\n');
@@ -3462,7 +3472,7 @@ export function runSelfTest({
       mkdirSync(join(extParentRules, ".dsaf"), { recursive: true });
       mkdirSync(join(extParentRules, "child"), { recursive: true });
       writeFileSync(join(extParentRules, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["app.css"] }));
-      writeFileSync(join(extParentRules, "child/app.css"), ".x { transition: all 200ms; }\n");
+      writeFileSync(join(extParentRules, "child/app.css"), ".x { transition: all 200ms; } .x.is-on { color: red; }\n");
       const noGitChildPlan = planFloorFixes(join(extParentRules, "child"));
       assert.equal(noGitChildPlan.protectedSkipped.length, 0, "R10-SEC-M9: non-git target must not read .dsaf/rules.json from unenclosed parent");
       assert.equal(noGitChildPlan.filesPlanned, 1);
@@ -3590,8 +3600,8 @@ export function runSelfTest({
         ["src/app.scss:14", "src/app.scss:18", "src/app.scss:2", "src/app.scss:9", "src/app.scss:9"].sort(),
         `token fix: unexpected app.scss patches ${JSON.stringify(tkPatches)}`
       );
-      assert.ok(tkPatches.some((x) => x === "src/Card.vue:5:Replace #1d4ed8 with var(--color-brand) (exact token match)"), "token fix: Vue <style> block");
-      assert.ok(tkPatches.some((x) => x.startsWith("src/Card.svelte:3:Replace #e11d48 with var(--color-accent)")), "token fix: Svelte <style> block");
+      assert.ok(tkPatches.some((x) => x === "src/Card.vue:5:Replace #1d4ed8 with var(--color-brand, #1d4ed8) (exact token match)"), "token fix: Vue <style> block");
+      assert.ok(tkPatches.some((x) => x.startsWith("src/Card.svelte:3:Replace #e11d48 with var(--color-accent, #e11d48)")), "token fix: Svelte <style> block");
       const tkSkip = (file, line) =>
         tkPlan.manualSkipped.filter((m) => m.file === file && m.line === line && String(m.reason).startsWith("token fix: ")).map((m) => m.reason).join(" | ");
       assert.match(tkSkip("src/app.scss", 3), /near match .*--allow-near/, "rule 1: near matches are listed with the flag that applies them");
@@ -3644,7 +3654,7 @@ export function runSelfTest({
       // --allow-near adds the near match; --rule hardcoded-color lists novel colors too.
       const nearPlan = planFloorFixes(tk, { dsCss: false, allowNear: true });
       assert.ok(
-        nearPlan.files.some((f) => f.rel === "src/app.scss" && f.patches.some((p) => p.line === 3 && /#1e4ed9 with var\(--color-brand\) \(near/.test(p.summary))),
+        nearPlan.files.some((f) => f.rel === "src/app.scss" && f.patches.some((p) => p.line === 3 && /#1e4ed9 with var\(--color-brand, #1e4ed9\) \(near/.test(p.summary))),
         "--allow-near applies the near match"
       );
       const rulePlan = planFloorFixes(tk, { dsCss: false, rules: ["hardcoded-color"] });
@@ -3656,9 +3666,9 @@ export function runSelfTest({
       assert.equal(tkApplied.patchesApplied, tkPatches.length);
       assert.ok(existsSync(`${tkScss}.dsaf.bak`) && readFileSync(`${tkScss}.dsaf.bak`, "utf8") === tkScssSrc, "backup keeps the original");
       const tkOut = readFileSync(tkScss, "utf8");
-      assert.match(tkOut, /^ {2}color: var\(--color-brand\);$/m);
-      assert.match(tkOut, /linear-gradient\(var\(--color-brand\), var\(--color-accent\)\)/);
-      assert.match(tkOut, /content: "#1d4ed8"; color: var\(--color-accent\);/, "rule 4: string untouched");
+      assert.match(tkOut, /^ {2}color: var\(--color-brand, #1d4ed8\);$/m);
+      assert.match(tkOut, /linear-gradient\(var\(--color-brand, #1d4ed8\), var\(--color-accent, #e11d48\)\)/);
+      assert.match(tkOut, /content: "#1d4ed8"; color: var\(--color-accent, #E11D48\);/, "rule 4: string untouched");
       assert.match(tkOut, /\/\* legacy #1d4ed8 \*\//, "rule 4: comment untouched");
       assert.match(tkOut, /var\(--ring, #1d4ed8\)/);
       assert.match(tkOut, /darken\(#1d4ed8, 10%\)/);
@@ -3670,6 +3680,24 @@ export function runSelfTest({
       const tkAgain = planFloorFixes(tk, { dsCss: false });
       assert.equal(tkAgain.patchesPlanned, 0, "idempotent: a second run plans zero patches");
       assert.equal(planFloorFixes(tk, { dsCss: false, maxFiles: 0, allowNear: true }).filesPlanned, 0, "--max-files 0 caps token fixes too");
+    }
+
+    // R14-tokens-5: a token of another file may not be loaded on the same page, so the literal stays as its fallback; a
+    // :host token is only visible in the component that defines it. A second run plans nothing and flags nothing new.
+    {
+      const sc = join(scratch, "token-scope");
+      for (const d of [".git", "admin", "widget", "site"]) mkdirSync(join(sc, d), { recursive: true });
+      writeFileSync(join(sc, "admin/admin.css"), ":root { --admin-accent: #bada55; }\n.a { color: #bada55; }\n");
+      writeFileSync(join(sc, "widget/shadow.css"), ":host { --widget-accent: #c0ffee; }\n.w { color: #c0ffee; }\n");
+      writeFileSync(join(sc, "site/site.css"), ".banner { background: #c0ffee; color: #BADA55; }\n");
+      const scRun = applyFloorFixes(sc, { dryRun: false, dsCss: false, rules: ["hardcoded-color"] });
+      assert.equal(readFileSync(join(sc, "admin/admin.css"), "utf8").split("\n")[1], ".a { color: var(--admin-accent); }");
+      assert.equal(readFileSync(join(sc, "widget/shadow.css"), "utf8").split("\n")[1], ".w { color: var(--widget-accent); }");
+      assert.equal(readFileSync(join(sc, "site/site.css"), "utf8"), ".banner { background: #c0ffee; color: var(--admin-accent, #BADA55); }\n");
+      assert.ok(scRun.manualSkipped.some((m) => m.file === "site/site.css" && /--widget-accent is defined under :host in widget\/shadow\.css/.test(m.reason)));
+      assert.equal(planFloorFixes(sc, { dsCss: false, rules: ["hardcoded-color"] }).patchesPlanned, 0);
+      const scTok = spawnSync(process.execPath, [join(dirname(fileURLToPath(FIX_MODULE_URL)), "audit-tokens.mjs"), sc, "--json"], { encoding: "utf8" });
+      assert.deepEqual(JSON.parse(scTok.stdout).ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.file), ["site/site.css"], "only the #c0ffee stays reported");
     }
 
     // JSX tabIndex/autoFocus: a rule named with --rule is planned even when the default profile reports it at Reflex.
@@ -3691,7 +3719,7 @@ export function runSelfTest({
       const hr = join(scratch, "hardening-reg");
       mkdirSync(join(hr, ".git"), { recursive: true });
       writeFileSync(join(hr, "tokens.css"), ":root { --color-brand: #ff0000; }\n");
-      writeFileSync(join(hr, "app.css"), ".bad { color: #ff0000; }\n.ok { transition: 80ms ease; transition-property: color; } .badtr { transition: 80ms ease; }\n.layer { position: fixed; width: 100vw; } .badvw { width: 100vw; }\n");
+      writeFileSync(join(hr, "app.css"), ".bad { color: #ff0000; }\n.ok { transition: 80ms ease; transition-property: color; } .badtr { transition: 80ms ease; } .badtr.is-on { color: red; }\n.layer { position: fixed; width: 100vw; } .badvw { width: 100vw; }\n");
       writeFileSync(join(hr, "page.html"), '<!doctype html><html lang="en"><head><title>T</title></head><body><input autofocus="false" aria-label="N" /></body></html>\n');
       writeFileSync(join(hr, "modal.tsx"), 'export const M = () => <><dialog><input autoFocus aria-label="D" /></dialog><input autoFocus aria-label="B" /></>;\n');
       writeFileSync(join(hr, "cr.css"), ".btn:focus { outline: none; }\r\n");
@@ -3749,7 +3777,7 @@ export function runSelfTest({
       const r1VueDir = join(scratch, "r1-vue-lang");
       mkdirSync(join(r1VueDir, ".git"), { recursive: true });
       writeFileSync(join(r1VueDir, "App.vue"), '<template><html :lang="\'\'"><head><title>T</title></head><body><main>hi</main></body></html></template>\n');
-      const r1VueRes = applyFloorFixes(r1VueDir, { dryRun: false, dsCss: false });
+      const r1VueRes = applyFloorFixes(r1VueDir, { dryRun: false, dsCss: false, lang: "en" });
       assert.equal(r1VueRes.afterFloor, 0, "C-18: Vue :lang=\"''\" fix must yield afterFloor=0");
       assert.equal(readFileSync(join(r1VueDir, "App.vue"), "utf8"), '<template><html :lang="\'en\'"><head><title>T</title></head><body><main>hi</main></body></html></template>\n');
 
@@ -3776,15 +3804,90 @@ export function runSelfTest({
       assert.equal(r1ZeroApplied.filesModified, 1, "CI-2: applyFloorFixes must forward fileTimeoutMs and fix >10MB file");
       assert.equal(r1ZeroApplied.afterFloor, 0, "CI-2: fixed >10MB file must yield afterFloor=0");
 
-      // C-21 / #23-5: hardlinked second file aborts preflight before modifying first file
+      // C-21 / #23-5: a hardlinked file is listed as manual, in the plan and in the run alike; the others are fixed
       const r1HlDir = join(scratch, "r1-hardlink-atomic");
       mkdirSync(join(r1HlDir, ".git"), { recursive: true });
       writeFileSync(join(r1HlDir, "a.css"), ".a { width: 100vw; }\n");
       const r1HlOutside = join(scratch, "r1-hl-outside.css");
       writeFileSync(r1HlOutside, ".b { width: 100vw; }\n");
       linkSync(r1HlOutside, join(r1HlDir, "b.css"));
-      assert.throws(() => applyFloorFixes(r1HlDir, { dryRun: false, dsCss: false }), /hardlinked file/i);
-      assert.equal(readFileSync(join(r1HlDir, "a.css"), "utf8"), ".a { width: 100vw; }\n", "C-21: a.css must remain unmodified when b.css fails hardlink preflight");
+      const hlSkips = (res) => res.manualSkipped.map((sk) => `${sk.file}:${/hardlinked file/.test(sk.reason)}`);
+      const r1HlPlan = planFloorFixes(r1HlDir, { dsCss: false });
+      assert.deepEqual(r1HlPlan.files.map((f) => f.rel), ["a.css"], "R14-tokens-9: the dry run does not plan a hardlinked file");
+      assert.deepEqual(hlSkips(r1HlPlan), ["b.css:true"]);
+      const r1HlApplied = applyFloorFixes(r1HlDir, { dryRun: false, dsCss: false });
+      assert.deepEqual(hlSkips(r1HlApplied), ["b.css:true"]);
+      assert.equal(readFileSync(join(r1HlDir, "a.css"), "utf8"), ".a { width: 100%; }\n");
+      assert.equal(readFileSync(r1HlOutside, "utf8"), ".b { width: 100vw; }\n", "C-21: the other name of the file is untouched");
+
+      // R14-tokens-9: Stylus, indented Sass and Less blocks are not edited, and one run removes every copy of an attribute
+      const smallDir = join(scratch, "r14-small");
+      mkdirSync(join(smallDir, ".git"), { recursive: true });
+      const langVue = ["stylus", "sass", "less", "scss"].map((l) => `<style lang="${l}">\n.${l} { width: 100vw; }\n</style>\n`).join("");
+      writeFileSync(join(smallDir, "a.vue"), langVue);
+      const langRes = applyFloorFixes(join(smallDir, "a.vue"), { dryRun: false, dsCss: false, rules: ["no-100vw"] });
+      assert.equal(readFileSync(join(smallDir, "a.vue"), "utf8"), langVue.replace(".scss { width: 100vw; }", ".scss { width: 100%; }"));
+      assert.deepEqual(langRes.manualSkipped.map((sk) => sk.reason), ["stylus", "sass", "less"].map((l) => `dsaf fix does not edit <style lang="${l}">; fix by hand`));
+      const dupAttr = (attrs) => `<!doctype html><html lang="en"><head><title>t</title></head><body><main><input${attrs} aria-label="a"></main></body></html>\n`;
+      writeFileSync(join(smallDir, "d.html"), dupAttr(' autofocus AUTOFOCUS  autofocus="x" tabindex="3" tabindex="4"'));
+      const dupOpts = { dryRun: false, dsCss: false, rules: ["a11y-no-autofocus", "a11y-positive-tabindex"] };
+      applyFloorFixes(join(smallDir, "d.html"), dupOpts);
+      assert.equal(readFileSync(join(smallDir, "d.html"), "utf8"), dupAttr(' tabindex="0" tabindex="0"'));
+      const dupAgain = applyFloorFixes(join(smallDir, "d.html"), dupOpts);
+      assert.deepEqual([dupAgain.patchesApplied, dupAgain.manualSkipped], [0, []]);
+
+      // R14-tokens-7: a file edited, or removed, between the plan and the write keeps the edit
+      const staleDir = join(scratch, "r14-stale");
+      mkdirSync(join(staleDir, ".git"), { recursive: true });
+      for (const n of ["a", "b", "c"]) writeFileSync(join(staleDir, `${n}.css`), ".a { width: 100vw; }\n");
+      const stalePlan = planFloorFixes(staleDir, { dsCss: false });
+      writeFileSync(join(staleDir, "b.css"), ".a { width: 100vw; color: red; }\n");
+      rmSync(join(staleDir, "c.css"));
+      const staleRes = writeFilePlans(stalePlan, { backup: true });
+      assert.equal(readFileSync(join(staleDir, "a.css"), "utf8"), ".a { width: 100%; }\n");
+      assert.equal(readFileSync(join(staleDir, "b.css"), "utf8"), ".a { width: 100vw; color: red; }\n", "an edit made after planning must survive");
+      assert.equal(existsSync(join(staleDir, "c.css")), false, "a removed file must not come back");
+      assert.deepEqual(staleRes.stale.map((sk) => `${sk.file}: ${sk.reason.split(";")[0]}`).sort(), ["b.css: file changed since planning", "c.css: file removed since planning"]);
+      assert.equal(existsSync(join(staleDir, "b.css.dsaf.bak")), false);
+
+      // R14-tokens-8: a fix keeps the layout of a full-bleed box and the motion that the state rules show
+      const keepDir = join(scratch, "r14-keep");
+      mkdirSync(join(keepDir, ".git"), { recursive: true });
+      const keepCases = [
+        ["css", ".f { width: 100vw; margin-left: calc(50% - 50vw); }", null],
+        ["css", ".f { position: relative; left: 50%; width: 100vw; transform: translateX(-50%); }", null],
+        ["css", ".f { width: 100vw; margin: 0 auto; left: 0; }", ".f { width: 100%; margin: 0 auto; left: 0; }"],
+        ["css", ".c { transition: all .2s; } .c:focus-within { box-shadow: none; max-height: 9px; }", ".c { transition: box-shadow .2s, max-height .2s; } .c:focus-within { box-shadow: none; max-height: 9px; }"],
+        ["css", ".g:focus-within .k { opacity: 0; } .k { transition-property: all; }", ".g:focus-within .k { opacity: 0; } .k { transition-property: opacity; }"],
+        ["css", ".c { transition: all .2s; } .other:focus-within { color: red; }", null],
+        ["css", ".c { transition: all .2s; } .c.is-open { width: 9px; }", null],
+        ["css", ".c { transition: all .2s; } .c.is-open { --size: 9px; }", null],
+        ["css", ".c::before { transition: all .2s; } .c.is-open { color: red; }", null],
+        ["css", ".c { @apply transition-all; } .c.is-open { opacity: 0; }", ".c { @apply transition; } .c.is-open { opacity: 0; }"],
+        ["tsx", '<p className="w-screen -ml-4" />', null],
+        ["tsx", '<p className="relative left-1/2 w-screen -translate-x-1/2" />', null],
+        ["tsx", '<p className="transition-all" />', null],
+        ["tsx", '<p className="transition-all open:bg-red-500" />', '<p className="transition-colors open:bg-red-500" />'],
+        ["tsx", '<p className="transition-all open:shadow-lg open:bg-red-500" />', '<p className="transition open:shadow-lg open:bg-red-500" />'],
+        ["tsx", '<p className="transition-all open:max-h-40 open:bg-red-500" />', null],
+        ["tsx", '<p className={cn("transition-all open:bg-red-500", on && "max-h-40")} />', null],
+        ["tsx", '<p className={cn("transition-all open:bg-red-500", on && "opacity-0")} />', '<p className={cn("transition open:bg-red-500", on && "opacity-0")} />'],
+        ["tsx", '<p className="transition-all open:bg-red-500" style={{ width: pct }} />', null],
+        ["tsx", 'const b = cva("transition-all open:bg-red-500", { variants: { v: { a: "h-8" } } });', null],
+        ["tsx", 'const b = cva("transition-all", { variants: { v: { a: "open:shadow-lg" } } });', 'const b = cva("transition", { variants: { v: { a: "open:shadow-lg" } } });'],
+        ["tsx", '<p className="before:transition-all open:before:opacity-0 open:h-4" />', '<p className="before:transition open:before:opacity-0 open:h-4" />'],
+        ["tsx", '<p className="transition-all open:bg-red-500 open:[&_svg]:h-4" />', '<p className="transition-colors open:bg-red-500 open:[&_svg]:h-4" />'],
+        ["vue", `<template><p :class="{ 'max-h-40': on }" class="transition-all open:bg-red-500" /></template>`, null],
+        ["svelte", '<p class="transition-all open:bg-red-500" class:h-40={on}></p>', null],
+      ];
+      for (const [ext, before, after] of keepCases) {
+        const fp = join(keepDir, `case.${ext}`);
+        writeFileSync(fp, `${before}\n`);
+        const res = applyFloorFixes(fp, { dryRun: false, dsCss: false, rules: ["no-100vw", "no-transition-all"] });
+        assert.equal(readFileSync(fp, "utf8"), `${after || before}\n`, `R14-tokens-8 (${ext}): ${before}`);
+        assert.equal(res.manualSkipped.length, after ? 0 : 1, `R14-tokens-8 (${ext}): ${before} -> ${JSON.stringify(res.manualSkipped)}`);
+        rmSync(fp);
+      }
 
       // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset
       const r1LockMaxDir = join(scratch, "r1-lock-maxsize");
@@ -3930,7 +4033,7 @@ export function runSelfTest({
         const c304CliTokDoc = JSON.parse(c304CliTok.stdout);
         assert.equal(c304CliTokDoc.beforeFloor, 1);
         assert.equal(c304CliTokDoc.afterFloor, 0);
-        assert.match(readFileSync(join(c304Tok, "a.css"), "utf8"), /var\(--danger\)/);
+        assert.match(readFileSync(join(c304Tok, "a.css"), "utf8"), /var\(--danger, red\)/);
 
         const c304Dedup = join(scratch, "c3-04-named-floor-dedup");
         mkdirSync(join(c304Dedup, ".git"), { recursive: true });

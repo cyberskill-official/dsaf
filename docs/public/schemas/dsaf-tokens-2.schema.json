@@ -183,7 +183,12 @@
               "description": "Deprecated: DSAF no longer computes APCA contrast, so this is always 0. The key will be removed in the next schema major version."
             },
             "failingPairs": {
-              "type": "array"
+              "type": "array",
+              "description": "Pairs below 4.5:1 that their names or a declaration show to be used together (dsaf/dtcg-contrast-fail)."
+            },
+            "possiblePairs": {
+              "type": "array",
+              "description": "Pairs below 4.5:1 that nothing shows to be used together (dsaf/dtcg-contrast-possible); not counted in wcagFailures."
             },
             "samplePairs": {
               "type": "array"

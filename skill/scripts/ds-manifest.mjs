@@ -88,6 +88,7 @@ export const LEGACY_RULE_DOMAIN_META = {
   "dsaf/dtcg-circular-ref": { domains: ["tokens", "design-md"] },
   "dsaf/dtcg-unresolved-ref": { domains: ["tokens", "design-md"] },
   "dsaf/dtcg-contrast-fail": { domains: ["tokens"] },
+  "dsaf/dtcg-contrast-possible": { domains: ["tokens"] },
   "dsaf/dtcg-invalid-color": { domains: ["tokens"] },
   "dsaf/dtcg-invalid-dimension": { domains: ["tokens"] },
   "dsaf/dtcg-type-mismatch": { domains: ["tokens"] },

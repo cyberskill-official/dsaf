@@ -1,7 +1,11 @@
 {
   "invalid/alias-resolved.tokens.json": [17],
+  "invalid/declared-pair.tokens.json": [13],
   "invalid/light-gray-on-white.tokens.json": [7],
+  "invalid/on-role.tokens.json": [16],
+  "invalid/page-text-among-surfaces.tokens.json": [10],
   "invalid/ratio-4.48-gray-on-white.tokens.json": [7],
   "invalid/ratio-4.49.tokens.json": [7],
-  "invalid/ratio-4.4995-rounds-up.tokens.json": [7]
+  "invalid/ratio-4.4995-rounds-up.tokens.json": [7],
+  "invalid/same-component.tokens.json": [44]
 }

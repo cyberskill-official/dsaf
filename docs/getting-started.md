@@ -10,7 +10,7 @@ DSAF requires **Node.js 20 or later** and ships with **zero npm runtime dependen
 npx @cyberskill/dsaf check .
 ```
 
-Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.15` includes **172 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
+Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.15` includes **173 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
 
 ## 1. Run a quick repository check
 
@@ -94,13 +94,17 @@ Which forms each fixable rule patches:
 | Rule | Patched | Listed as manual |
 |---|---|---|
 | `dsaf/a11y-positive-tabindex`, `dsaf/a11y-no-autofocus` | Static attributes in HTML, JSX/TSX (`tabIndex={5}`, `tabIndex="5"`, `autoFocus`, `autoFocus={true}`), Vue and Svelte templates | Dynamic bindings (`autoFocus={open}`) |
-| `dsaf/a11y-html-has-lang` | `<html>` without `lang` in HTML and in JSX/TSX layouts (`lang="en"` is added) | `<html {...props}>` |
-| `dsaf/no-transition-all`, `dsaf/no-100vw`, `dsaf/no-outline-none-naked`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor` | Stylesheets, `<style>` blocks, `@apply` and Tailwind classes in HTML, JSX/TSX, Vue and Svelte | Inline style objects and CSS-in-JS |
+| `dsaf/a11y-html-has-lang` | With `--lang <tag>` (for example `--lang vi`): `<html>` without `lang` in HTML and in JSX/TSX layouts gets that language | Without `--lang`, because the language of the page is not guessed; `<html {...props}>` |
+| `dsaf/no-transition-all` | Stylesheets, `<style>` blocks, `@apply` and Tailwind classes. `all` becomes the properties that the state rules of the same file change (`.card:hover { box-shadow: … }` gives `transition: box-shadow .2s`); `transition-all` becomes `transition-colors` when the state variants (`hover:`, `data-[state=open]:`) change only colors, and `transition` when they also change opacity, shadow, transform or filter | No state rule or variant shows what the transition animates; a state changes a size, a custom property or another property the replacement would not animate; inline style objects and CSS-in-JS |
+| `dsaf/no-100vw` | `100vw` widths in stylesheets, `<style>` blocks, `@apply` and Tailwind classes (`w-screen`) | A full-bleed box (`100vw` with a negative or `calc()` margin, an offset, a transform or absolute position), where `100%` would move or shrink it; inline style objects and CSS-in-JS |
+| `dsaf/no-outline-none-naked`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor` | Stylesheets, `<style>` blocks, `@apply` and Tailwind classes in HTML, JSX/TSX, Vue and Svelte | Inline style objects and CSS-in-JS |
 | `dsaf/focus-outline-keyboard-only` | Tailwind `focus:ring-*` classes and `@apply` (rewritten to `focus-visible:`) | CSS `:focus` rules and other `focus:` utilities |
 | `dsaf/no-autoplay-unmuted` | `<video autoplay>` in HTML, JSX/TSX, Vue and Svelte | Reactive `muted` bindings |
 | `dsaf/hardcoded-color`, `dsaf/named-color` | See below | Every candidate that fails a safety rule |
 
 The "Next: run fix" hint that `dsaf check` prints counts a finding only when `dsaf fix` would patch it. For `dsaf/focus-outline-keyboard-only`, `dsaf/hardcoded-color` and `dsaf/named-color` that is decided per finding, with the same check the planner uses, so a CSS `:focus` rule or a color without a safe token match is not counted. For the other rules the hint goes by the rule, because one message covers both their patched and their manual forms, so it can count an inline style object that the dry run then lists as manual.
+
+A file that changes, or is removed, between the plan and the write is left as it is and listed with "changed since planning"; run `dsaf fix` again. A hardlinked file, a `.less` or `.mdx` file and a `<style lang="stylus">`, `lang="sass"` or `lang="less"` block are never edited, in the dry run and with `--apply` alike; their findings are listed as manual.
 
 ### Replacing hardcoded colors with tokens
 
@@ -108,7 +112,7 @@ A plain `dsaf fix <target> --dry-run` also plans replacing a hardcoded color (`d
 
 1. The literal equals the token's value (`scaleClass: "exact"`, see [Scale-aware drift](concepts.md#scale-aware-drift-exact-near-novel)). A `near` match changes the rendered color, so it is applied only with `--allow-near`; without the flag the dry run lists it as skipped and names the flag.
 2. Exactly one token has that value. When `--text-color`, `--spinner-color` and `--back-color` are all white, the literal is skipped as ambiguous.
-3. The token is a CSS custom property defined once in the scanned project, at `:root`, `html`, `:host` or in a Tailwind `@theme` block, to a static color. A token that a theme block (`[data-theme="dark"]`), media query, other file, inline style, style object, CSS-in-JS template or `setProperty` call redefines can equal the literal in one theme and differ in another, so it is skipped, as is a token whose value is `var()` or `light-dark()`. Sass variables and tokens that exist only in a DTCG file are not written.
+3. The token is a CSS custom property defined once in the scanned project, at `:root`, `html`, `:host` or in a Tailwind `@theme` block, to a static color. A token that a theme block (`[data-theme="dark"]`), media query, other file, inline style, style object, CSS-in-JS template or `setProperty` call redefines can equal the literal in one theme and differ in another, so it is skipped, as is a token whose value is `var()` or `light-dark()`. Sass variables and tokens that exist only in a DTCG file are not written. In the file that defines the token the replacement is `var(--token)`; in any other file it is `var(--token, <literal>)`, because nothing shows that a page loads both files, and a token defined under `:host` is used only in the file that defines it.
 4. The literal is a plain property value in a `.css`, `.scss`, `.pcss` or `.postcss` file or in a `<style>` block of a `.vue`, `.svelte` or `.html` file. Strings (`content: "#fff"`), comments, `url()`, `var(--x, #fff)` fallbacks, token or theme blocks (a block that defines custom properties), `@theme`, `@mixin` and other at-rule bodies, and arguments of functions other than CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` are never touched, so Sass or Less `darken(#fff, 10%)`, `rgba(#fff, 0.5)`, `mix()` and `color.adjust()` keep the literal they need at compile time. Less and MDX files are checked but never edited: their findings are listed as skipped with that reason.
 
 JSX/TSX, CSS-in-JS templates, inline style attributes and objects, and Tailwind arbitrary values (`bg-[#fff]`) are not edited. Definitions DSAF does not scan (packages in `node_modules`, ignored paths, colors set at runtime from other sources) are not seen, so review the dry run before `--apply`. The same check runs inside `dsaf check`: a color finding carries a `tokenFix` object in `--json` output, and the `Next:` line suggests `dsaf fix --dry-run` only when a reported finding would be planned. After `--apply`, a second run plans nothing.

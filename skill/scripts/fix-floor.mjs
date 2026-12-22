@@ -5,7 +5,7 @@
  * (`dsaf/no-transition-all`, `dsaf/no-100vw`, `dsaf/no-outline-none-naked`,
  * `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
  * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`,
- * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang`) and replaces hardcoded colors
+ * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang` with `--lang`) and replaces hardcoded colors
  * with their token (`dsaf/hardcoded-color`, `dsaf/named-color`; safety rules in token-fix.mjs)
  * while respecting `.dsaf/rules.json` protectedFiles, config/profile locks, and dry-run previews.
  * Zero external dependencies.
@@ -101,12 +101,25 @@ import {
   stripFocusFromArbitrarySelector,
   stripNotPseudo,
   stripQuotedAttrValues,
+  topLevelCssDeclText,
 } from "./dsaf-hook.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
-import { buildTokenFixEdits, findingFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
+import { buildTokenFixEdits, extractStyleOpenTagLang, findingFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const FIX_VERSION = DSAF_VERSION;
+
+// A guessed language would make a screen reader read the page with the wrong speech rules, and the finding would be gone.
+const HTML_LANG_REASON = "the language of the page is not known; pass --lang <tag> (for example --lang vi) or set lang by hand";
+/** The `lang` option as a well-formed BCP 47 tag, undefined when it is not set. */
+function resolveLangOption(lang) {
+  if (lang === undefined || lang === null) return undefined;
+  try {
+    return Intl.getCanonicalLocales(String(lang).trim())[0];
+  } catch {
+    throw new Error(`Invalid --lang '${lang}'. Expected a BCP 47 language tag such as en, vi or pt-BR.`);
+  }
+}
 
 const ALLOWED_FIXED_RULES = new Set([
   "dsaf/no-transition-all",
@@ -444,6 +457,160 @@ function applyReplacements(src, edits) {
   }
   return { content: out, applied: nonOverlapping.reverse(), droppedOverlap: droppedOverlap.reverse() };
 }
+
+// ---- What a `transition: all` animates, read from the rules that change the element's state -------------------------
+
+// Properties whose change is not a visible transition.
+const UNTRANSITIONED_PROP_RE = /^(?:-(?:webkit|moz|ms)-)?(?:transition|animation|cursor|content|pointer-events|user-select|will-change)(?:-|$)/;
+const TW_COLOR_PROPS = new Set(["color", "background", "background-color", "border-color", "text-decoration-color", "fill", "stroke"]);
+// What Tailwind's `transition` utility animates besides the colors.
+const TW_DEFAULT_PROPS = new Set([...TW_COLOR_PROPS, "opacity", "box-shadow", "transform", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
+
+/** The properties a rule body sets, or null when it sets some that cannot be named (a custom property, a mixin, `@apply`). */
+function declaredCssProps(body) {
+  const text = topLevelCssDeclText(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body)));
+  if (/@(?:apply|include|extend)\b|#\{|\$\{/.test(text)) return null;
+  const props = [];
+  for (const decl of text.split(";")) {
+    const m = /^\s*([\w-]+)\s*:/.exec(decl);
+    if (!m) continue;
+    const prop = m[1].toLowerCase();
+    if (prop.startsWith("--") || prop === "all") return null;
+    if (!UNTRANSITIONED_PROP_RE.test(prop)) props.push(prop);
+  }
+  return props;
+}
+
+const PSEUDO_ELEMENT_RE = /::[\w-]+|:(?:before|after|first-line|first-letter)\b/gi;
+/** The last compound of a selector branch, as its simple selectors without pseudo-classes, and its pseudo-element. */
+function selectorSubject(branch) {
+  const subject = extractSubjectSelector(branch.trim());
+  const pseudoElement = (subject.match(PSEUDO_ELEMENT_RE) || []).join("").replace(/^:(?!:)/, "::");
+  const bare = subject.replace(PSEUDO_ELEMENT_RE, "").replace(/:[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?/g, "");
+  return { simples: bare.match(/[.#][\w-]+|\[[^\]]*\]|^[a-z][\w-]*/gi) || [], pseudoElement };
+}
+
+const normSelector = (sel) => sel.trim().replace(/\s+/g, " ");
+/** Every selector branch of `blocks` under each simple selector of its last compound: `.card:hover` under `.card`. */
+function indexCssSubjects(blocks) {
+  const index = new Map();
+  blocks.forEach((block, order) => {
+    if (block.inKeyframes) return;
+    for (const branch of splitTopLevelCommas(block.resolvedSelector || block.selector || "")) {
+      const entry = { block, order, text: normSelector(branch), ...selectorSubject(branch) };
+      for (const simple of new Set(entry.simples)) {
+        if (!index.has(simple)) index.set(simple, []);
+        index.get(simple).push(entry);
+      }
+    }
+  });
+  return index;
+}
+
+/**
+ * The properties that the state rules of a rule's element change (`.card:hover`, `.card.is-open`, `.nav:hover .card`),
+ * as `{ props }`, or `{ reason }` when they do not tell what `transition: all` animates.
+ * ponytail: rules of this file and the design system CSS only; a state set in another stylesheet is not seen, so the
+ * dry run is worth a look. Reading every stylesheet of the target would close it.
+ */
+function cssStateProps(blk, index) {
+  const states = new Map();
+  for (const branch of splitTopLevelCommas(blk.resolvedSelector || blk.selector)) {
+    const base = selectorSubject(branch);
+    const text = normSelector(branch);
+    const rarest = base.simples.map((x) => index.get(x) || []).sort((x, y) => x.length - y.length)[0] || [];
+    for (const e of rarest) {
+      if (e.text !== text && e.pseudoElement === base.pseudoElement && base.simples.every((x) => e.simples.includes(x))) states.set(e.order, e.block);
+    }
+  }
+  const props = new Set();
+  for (const [, state] of [...states].sort((x, y) => x[0] - y[0])) {
+    const own = declaredCssProps(state.body);
+    if (!own) return { reason: "a state rule sets a custom property or a mixin, so what the transition animates is not known; list the properties by hand" };
+    for (const p of own) props.add(p);
+  }
+  if (props.size === 0) return { reason: "no state rule in this file shows what the transition animates; list the properties by hand" };
+  return { props };
+}
+
+const TW_NON_STATE_VARIANT_RE = /^(?:(?:max-|min-)?(?:sm|md|lg|xl|2xl|3xl)|(?:min|max)-\[.*|@.*|supports-.*|print|portrait|landscape|rtl|ltr|motion-(?:safe|reduce)|contrast-(?:more|less))$/i;
+// Variants that style something else than the element: a pseudo-element or a descendant.
+const TW_TARGET_VARIANT_RE = /^(?:before|after|placeholder|file|marker|selection|first-letter|first-line|backdrop|details-content|\*{1,2})$|^\[&(?:_|\s|>|\+|~|:?:(?:before|after))/i;
+const TW_IGNORED_CORE_RE = /^(?:transition|duration|ease|delay|animate|cursor|pointer-events|select|will-change|underline|no-underline|outline-none|outline-hidden)(?:-|$)/;
+const TW_COLOR_PREFIX_PROPS = { bg: "background-color", text: "color", border: "border-color", decoration: "text-decoration-color", fill: "fill", stroke: "stroke" };
+// Values of those prefixes that are a size, a side, a style, an alignment or an image, not a color.
+const TW_NON_COLOR_VALUE_RE =
+  /^(?:\d.*|(?:x|y|t|r|b|l|s|e)(?:-.*)?|xs|sm|base|lg|\d?xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip.*|solid|dashed|dotted|double|wavy|hidden|none|auto|cover|contain|fixed|local|scroll|top|bottom|(?:no-)?repeat.*|origin-.*|blend-.*|gradient-.*|linear-.*|radial.*|conic.*|spacing-.*|collapse|separate|from-font|opacity-.*)$/i;
+
+/** The CSS property a Tailwind utility changes; "" when it does not matter to a transition, null when not known. */
+function twCoreProp(core) {
+  const c = core.replace(/^!|!$/g, "").replace(/^-/, "");
+  if (TW_IGNORED_CORE_RE.test(c)) return "";
+  const arb = /^\[([a-z-]+):/.exec(c);
+  if (arb) return arb[1].startsWith("--") ? null : UNTRANSITIONED_PROP_RE.test(arb[1]) ? "" : arb[1];
+  const colored = /^(bg|text|border|decoration|fill|stroke)-(.+)$/.exec(c);
+  if (colored) {
+    const isColor = colored[2].startsWith("[") ? /^\[(?:color:|#|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\()/i.test(colored[2]) : !TW_NON_COLOR_VALUE_RE.test(colored[2]);
+    return isColor ? TW_COLOR_PREFIX_PROPS[colored[1]] : null;
+  }
+  if (/^opacity-/.test(c)) return "opacity";
+  if (/^(?:shadow|ring)(?:-|$)/.test(c)) return "box-shadow";
+  const moved = /^(translate|scale|rotate|skew)-/.exec(c);
+  if (moved) return moved[1] === "skew" ? "transform" : moved[1];
+  if (/^(?:blur|brightness|contrast|grayscale|hue-rotate|invert|saturate|sepia|drop-shadow)(?:-|$)/.test(c)) return "filter";
+  return /^backdrop-/.test(c) ? "backdrop-filter" : null;
+}
+
+/**
+ * The Tailwind utility that animates what the element's states change, as `{ utility }`, or `{ reason }`. `tokens` are
+ * the classes the element always has, of which only the state variants (`hover:`) count; `switched` those a condition
+ * or a variant turns on, so each of them counts; `cssProps` what CSS state rules change (for `@apply`).
+ */
+function twTransitionUtility(transitionToken, tokens, switched = [], cssProps = []) {
+  const props = new Set(cssProps);
+  const variantsOf = (tok) => {
+    const parts = splitTwTokenParts(tok);
+    return parts.variantCount > 0 ? splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, parts.coreStart - 1))) : [];
+  };
+  const targetOf = (tok) => variantsOf(tok).flatMap((v) => (TW_TARGET_VARIANT_RE.test(v.seg) ? [v.seg] : [])).join(":");
+  const isState = (tok) => variantsOf(tok).some((v) => !TW_NON_STATE_VARIANT_RE.test(v.seg) && !TW_TARGET_VARIANT_RE.test(v.seg));
+  const target = targetOf(transitionToken);
+  for (const tok of [...tokens.filter(isState), ...switched]) {
+    if (targetOf(tok) !== target) continue;
+    const prop = twCoreProp(splitTwTokenParts(tok).core);
+    if (prop === null) return { reason: `${tok} may change what the transition animates; replace transition-all by hand` };
+    if (prop) props.add(prop);
+  }
+  if (props.size === 0) return { reason: "no state variant (hover:, data-[state]: ...) shows what the transition animates; replace transition-all by hand" };
+  if ([...props].every((p) => TW_COLOR_PROPS.has(p))) return { utility: "transition-colors" };
+  const other = [...props].find((p) => !TW_DEFAULT_PROPS.has(p));
+  return other ? { reason: `a state changes ${other}, which neither transition-colors nor transition animates; list the properties by hand` } : { utility: "transition" };
+}
+
+// A box that is `100vw` wide and moved sideways reaches out of its parent on purpose: `100%` would leave it off-center.
+const FULL_BLEED_REASON = "full-bleed box (100vw with an offset, a transform or absolute position): 100% would move or shrink it; fix by hand";
+function isFullBleedCss(bodies) {
+  return bodies.some((body) =>
+    topLevelCssDeclText(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body)))
+      .split(";")
+      .some((decl) => {
+        const m = /^\s*([\w-]+)\s*:\s*([^]*)$/.exec(decl);
+        if (!m) return false;
+        const [prop, val] = [m[1].toLowerCase(), m[2].trim().toLowerCase()];
+        if (/^(?:min-|max-)?(?:width|inline-size)$/.test(prop)) return false;
+        if (/\d(?:d|s|l)?v(?:w|i)\b/.test(val)) return true;
+        if (/^margin/.test(prop)) return /(?:^|[\s(])-|calc\(/.test(val);
+        if (/^(?:left|right|inset|inset-inline.*|transform|translate)$/.test(prop)) return !/^(?:0(?:px)?|none|auto|\s)+$/.test(val);
+        return prop === "position" && val.startsWith("absolute");
+      })
+  );
+}
+const isFullBleedTw = (tokens) =>
+  tokens.some((tok) => {
+    const core = splitTwTokenParts(tok).core;
+    if (isTw100vwCore(core)) return false;
+    return /^(?:-(?:m|mx|ml|mr|ms|me|left|right|start|end|inset|inset-x)-|(?:left|right|start|end|inset|inset-x)-(?!0$|auto$)|-?translate-(?!y-)|absolute$)/.test(core) || /\dvw\b/.test(core);
+  });
 
 function isSimpleFocusSelector(sel) {
   if (!sel || sel.includes("{") || sel.includes("}") || sel.includes("#{") || sel.startsWith("@")) return false;
@@ -2228,6 +2395,17 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     cssSlices.push({ text: cleanComments, baseOffset: 0, isScoped: false });
   } else {
     for (const blk of extractRealStyleBlocks(cleanComments, null, markupOpts)) {
+      const styleLang = blk.isJsxStyle || blk.isDangerousHtml ? "css" : extractStyleOpenTagLang(raw.slice(blk.openStart, blk.openEnd), markupOpts);
+      if (!["css", "scss", "postcss", "pcss"].includes(styleLang)) {
+        // As with .less files: this fixer reads CSS and SCSS only.
+        const [from, to] = [offsetToLine(raw, blk.bodyStart), offsetToLine(raw, blk.bodyEnd)];
+        for (const f of wantedFindings) {
+          if (f.line < from || f.line > to || TOKEN_FIX_RULES.has(f.ruleId)) continue;
+          skipped.push({ line: f.line, ruleId: f.ruleId, reason: `dsaf fix does not edit <style lang="${styleLang}">; fix by hand` });
+        }
+        styleRanges.push([blk.openStart, blk.closeEnd]);
+        continue;
+      }
       const jsxStyleTrim = blk.isJsxStyle ? blk.text.replace(/^\s*\{\s*/, "") : "";
       const isSingleLineJsString = Boolean(blk.isJsxStyle && (jsxStyleTrim.startsWith('"') || jsxStyleTrim.startsWith("'")));
       const jsStringSpans = blk.isJsxStyle ? findStyleJsxSingleLineStringSpans(blk.text) : [];
@@ -2277,6 +2455,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     })),
   }));
   const allDocBlocks = parsedSlices.flatMap((p) => p.cssBlocks);
+  let cssSubjectIndex = null;
+  const cssSubjects = () => (cssSubjectIndex ??= indexCssSubjects([...allDocBlocks, ...(externalCssBlocks || [])]));
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
@@ -2392,21 +2572,28 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
           const val = blk.body.slice(m.index + m[0].indexOf(m[2]), m.index + m[0].length).trim();
           let replacement = null;
+          let stateReason = null;
           if (!hasDynamicInterp && terminatedHere) {
             const impM = /\s*!\s*important$/i.exec(val);
             const imp = impM ? " !important" : "";
             const cleanVal = (impM ? val.slice(0, impM.index) : val).trim();
-            if (prop === "transition-property" && /^all$/i.test(cleanVal)) {
-              replacement = `${m[1]}: color, background-color, border-color, opacity, transform${imp}`;
+            const states = cssStateProps(blk, cssSubjects());
+            const layoutProp = [...(states.props || [])].find((p) => /^(?:width|height|top|left)$/.test(p));
+            stateReason = states.reason || (layoutProp && `a state rule changes ${layoutProp}, which should not be animated; fix by hand`) || null;
+            const names = [...(states.props || [])];
+            if (stateReason) {
+              // Listed as manual below.
+            } else if (prop === "transition-property" && /^all$/i.test(cleanVal)) {
+              replacement = `${m[1]}: ${names.join(", ")}${imp}`;
             } else if (prop === "transition") {
               // Implicit all (`transition: 0.2s ease`, no property named) is the same defect: the scanner flags it too.
               const allMatch = /^all(?:\s+(.+))?$/i.exec(cleanVal) || (!/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(stripCssParens(cleanVal)) ? [cleanVal, cleanVal] : null);
               if (allMatch) {
                 const rest = allMatch[1] ? allMatch[1].trim() : "";
                 if (!rest) {
-                  replacement = `transition-property: color, background-color, border-color, opacity, transform${imp}`;
+                  replacement = `transition-property: ${names.join(", ")}${imp}`;
                 } else if (splitTopLevelCommas(rest).length === 1) {
-                  replacement = `transition: color ${rest}, background-color ${rest}, border-color ${rest}, opacity ${rest}, transform ${rest}${imp}`;
+                  replacement = `transition: ${names.map((n) => `${n} ${rest}`).join(", ")}${imp}`;
                 }
               }
             }
@@ -2418,7 +2605,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               replacement,
               ruleId: "dsaf/no-transition-all",
               line: ln,
-              summary: `Replace transition all with explicit composited/color properties`,
+              summary: "Replace transition all with the properties its state rules change",
             });
           } else {
             skipped.push({
@@ -2426,6 +2613,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               ruleId: "dsaf/no-transition-all",
               reason: hasDynamicInterp
                 ? "dynamic template interpolation in transition — review manually"
+                : stateReason
+                ? stateReason
                 : terminatedHere
                 ? "multi-value transition shorthand"
                 : "multiline transition declaration — review manually",
@@ -2444,7 +2633,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const tailTrim = (m[3] || "").trim();
           const rawMatchSlice = raw.slice(mAbsStart, mAbsEndFull);
           const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
-          if (!hasDynamicInterp && (tailTrim === "" || /^!\s*important$/i.test(tailTrim))) {
+          if (isFullBleedCss(allDocBlocks.filter((b) => (b.resolvedSelector || b.selector) === effSel).map((b) => b.body))) {
+            skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: FULL_BLEED_REASON });
+          } else if (!hasDynamicInterp && (tailTrim === "" || /^!\s*important$/i.test(tailTrim))) {
             edits.push({
               start: mAbsStart,
               end: vwAbsEnd,
@@ -2558,13 +2749,20 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               const rawCore = raw.slice(rcS, rcE);
               const rawSuf = raw.slice(rsS, rsE);
               if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
+                const states = cssStateProps(blk, cssSubjects());
+                const applied = scanTwTokensWithOffsets(`${prevApplyText} ${appText} ${afterApplyText}`).map((x) => x.tok);
+                const { utility, reason } = twTransitionUtility(tok, applied, [], states.props || []);
+                if (!utility) {
+                  skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason: /custom property or a mixin/.test(states.reason || "") ? states.reason : reason });
+                  continue;
+                }
                 edits.push({
                   start: tokStart,
                   end: tokEnd,
-                  replacement: `${rawPref}transition-colors${rawSuf}`,
+                  replacement: `${rawPref}${utility}${rawSuf}`,
                   ruleId: "dsaf/no-transition-all",
                   line: ln,
-                  summary: `Replace @apply ${rawCore} with transition-colors`,
+                  summary: `Replace @apply ${rawCore} with ${utility}`,
                 });
               } else {
                 skipped.push({
@@ -2590,7 +2788,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               const rawSuf = raw.slice(rsS, rsE);
               const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
               const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
-              if (stdM) {
+              const sameSelBodies = allDocBlocks.filter((b) => (b.resolvedSelector || b.selector) === effSel).map((b) => b.body);
+              if (isFullBleedTw(appTokens.map((x) => x.tok)) || isFullBleedCss(sameSelBodies)) {
+                skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: FULL_BLEED_REASON });
+              } else if (stdM) {
                 edits.push({
                   start: tokStart,
                   end: tokEnd,
@@ -3135,11 +3336,45 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       transLines.size > 0 || vwLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
         ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })
         : [];
+    const siblingTokens = (span) =>
+      scanTwTokensWithOffsets(maskTailwindQuotedContentPreservingLines(span.siblingClasses || "", "j", false, { preserveBracketQuotes: true })).map((x) => x.tok);
     if (transLines.size > 0) {
       const seenTrans = new Set();
+      // The open tags and the cva()/tv() calls: the classes inside one of them belong to one element.
+      const classUnits = (scanMarkupContexts(nonStyleClean, markupOpts)?.openTags || []).map((t) => ({ start: t.start, end: t.end, isTag: true }));
+      for (const m of nonStyleClean.matchAll(/(?<![\w$.])(?:cva|tv)\b[^("'`]{0,200}\(/g)) {
+        const open = m.index + m[0].length - 1;
+        const close = findBalancedDelimEndSimple(nonStyleClean, open, "(", ")", false);
+        if (close !== -1) classUnits.push({ start: m.index, end: close + 1, isTag: false });
+      }
+      const holds = (u, pos) => pos >= u.start && pos < u.end;
+      /** Classes that a condition or a variant can switch on the element of `span`; null when a style set at run time may change too. */
+      const switchedClassesOf = (span) => {
+        let unit = null;
+        for (const u of classUnits) if (holds(u, span.contentStart) && (!unit || u.start > unit.start)) unit = u;
+        const nested = unit ? classUnits.filter((u) => u.start > unit.start && u.end <= unit.end) : [];
+        const inUnit = (pos) => unit !== null && holds(unit, pos) && !nested.some((u) => holds(u, pos));
+        const tokens = [];
+        if (unit?.isTag) {
+          let own = nonStyleClean.slice(unit.start, unit.end);
+          for (const u of nested) own = own.slice(0, u.start - unit.start) + " ".repeat(u.end - u.start) + own.slice(u.end - unit.start);
+          if (/\s(?:style\s*=\s*\{|:style\s*=|v-bind:style\s*=|style:[\w-])/.test(own)) return null;
+          if (markupOpts.isMarkupSfc) for (const m of own.matchAll(/\sclass:([\w-]+)/g)) tokens.push(m[1]);
+        }
+        for (const other of tailwindSpans) {
+          if (other === span) continue;
+          const sameExpr = other.exprGroup !== undefined && other.exprGroup === span.exprGroup;
+          if (!sameExpr && !inUnit(other.contentStart)) continue;
+          if (other.unconditional === false || (!sameExpr && !unit.isTag)) {
+            tokens.push(...scanTwTokensWithOffsets(decodeTwSpan(other.content, other.isJsString).text).map((x) => x.tok));
+          }
+        }
+        return tokens;
+      };
       for (const span of tailwindSpans) {
         const decMap = decodeTwSpan(span.content, span.isJsString);
-        for (const { tok, index, end } of scanTwTokensWithOffsets(decMap.text)) {
+        const spanToks = scanTwTokensWithOffsets(decMap.text);
+        for (const { tok, index, end } of spanToks) {
           const parts = splitTwTokenParts(tok);
           if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
           const [rawTokStart, rawTokEnd] = mapDecRange(decMap, index, end);
@@ -3156,13 +3391,22 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const rawCore = raw.slice(span.contentStart + rawCoreStart, span.contentStart + rawCoreEnd);
           const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
           if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(parts.core)) {
+            const always = [...spanToks.map((x) => x.tok), ...siblingTokens(span)];
+            const switched = switchedClassesOf(span)?.filter((x) => !always.includes(x));
+            const { utility, reason } = switched
+              ? twTransitionUtility(tok, always, switched)
+              : { reason: "a style set at run time may change what the transition animates; replace transition-all by hand" };
+            if (!utility) {
+              skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason });
+              continue;
+            }
             edits.push({
               start: absOff,
               end: absEnd,
-              replacement: `${rawPref}transition-colors${rawSuf}`,
+              replacement: `${rawPref}${utility}${rawSuf}`,
               ruleId: "dsaf/no-transition-all",
               line: ln,
-              summary: `Replace Tailwind ${rawPref}${rawCore}${rawSuf} with ${rawPref}transition-colors${rawSuf}`,
+              summary: `Replace Tailwind ${rawPref}${rawCore}${rawSuf} with ${rawPref}${utility}${rawSuf}`,
             });
           } else {
             skipped.push({
@@ -3197,7 +3441,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
           const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(parts.core);
           const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(parts.core);
-          if (stdM) {
+          if (isFullBleedTw([...scanTwTokensWithOffsets(decMap.text).map((x) => x.tok), ...siblingTokens(span)])) {
+            skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: FULL_BLEED_REASON });
+          } else if (stdM) {
             edits.push({
               start: absOff,
               end: absEnd,
@@ -3557,8 +3803,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const parsed = parseMarkupTagAttrsForFix(nonStyleClean, tagObj, allowJsxForFile);
 
         if (autoFocusLines.size > 0 && !transientTagStarts?.has(tagObj.start)) {
-          const autoFocusAttr = parsed.byBase.get("autofocus");
-          if (autoFocusAttr) {
+          // Every copy: with one of two left, the control still takes the focus.
+          let removedEnd = 0;
+          for (const autoFocusAttr of parsed.attrs.filter((x) => x.baseName === "autofocus")) {
             const afLine = offsetToLine(nonStyleClean, autoFocusAttr.offset);
             if (autoFocusLines.has(afLine)) {
               const isExplicitlyFalse =
@@ -3585,13 +3832,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 } else {
                   const [delStart, delEnd] = computeAttrRemovalSpan(raw, autoFocusAttr.attrStart, autoFocusAttr.attrEnd);
                   edits.push({
-                    start: delStart,
+                    start: Math.max(delStart, removedEnd),
                     end: delEnd,
                     replacement: "",
                     ruleId: "dsaf/a11y-no-autofocus",
                     line: afLine,
+                    ...(removedEnd > 0 ? { findingCount: 0 } : {}),
                     summary: `Remove ${autoFocusAttr.rawName} attribute`,
                   });
+                  removedEnd = delEnd;
                 }
               }
             }
@@ -3599,8 +3848,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         }
 
         if (posTabLines.size > 0) {
-          const tabIdxAttr = parsed.byBase.get("tabindex");
-          if (tabIdxAttr && !tabIdxAttr.isDynamic) {
+          // Every copy: HTML reads the first of two, JSX the last.
+          let tabFixed = false;
+          for (const tabIdxAttr of parsed.attrs.filter((x) => x.baseName === "tabindex" && !x.isDynamic)) {
             const tiLine = offsetToLine(nonStyleClean, tabIdxAttr.offset);
             if (posTabLines.has(tiLine)) {
               let parsedTab = null;
@@ -3617,8 +3867,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   replacement: "0",
                   ruleId: "dsaf/a11y-positive-tabindex",
                   line: tiLine,
+                  ...(tabFixed ? { findingCount: 0 } : {}),
                   summary: `Replace positive ${tabIdxAttr.rawName}=${parsedTab} with 0`,
                 });
+                tabFixed = true;
               }
             }
           }
@@ -3639,36 +3891,39 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   a.staticType !== "nullish" &&
                   a.staticVal !== false &&
                   String(a.staticVal ?? "").trim().length > 0));
+            const lang = fixOpts.lang;
             if (!hasVal(langAttr) && !hasVal(xmlLangAttr)) {
-              if (langAttr && !langAttr.isDynamic) {
+              if (!lang) {
+                skipped.push({ line: htmlLine, ruleId: "dsaf/a11y-html-has-lang", reason: HTML_LANG_REASON });
+              } else if (langAttr && !langAttr.isDynamic) {
                 if (langAttr.kind === "boolean") {
                   edits.push({
                     start: langAttr.attrStart,
                     end: langAttr.attrEnd,
-                    replacement: 'lang="en"',
+                    replacement: `lang="${lang}"`,
                     ruleId: "dsaf/a11y-html-has-lang",
                     line: htmlLine,
-                    summary: 'Replace bare lang attribute on <html> with lang="en"',
+                    summary: `Replace bare lang attribute on <html> with lang="${lang}"`,
                   });
                 } else if (langAttr.kind === "string" && langAttr.valStart !== null) {
                   edits.push({
                     start: langAttr.valStart,
                     end: langAttr.valEnd,
-                    replacement: "en",
+                    replacement: lang,
                     ruleId: "dsaf/a11y-html-has-lang",
                     line: htmlLine,
-                    summary: 'Fill empty lang attribute on <html> with "en"',
+                    summary: `Fill empty lang attribute on <html> with "${lang}"`,
                   });
                 } else if (langAttr.kind === "expr" && langAttr.valStart !== null) {
                   const outerQuote = raw[langAttr.valStart - 1];
-                  const exprReplacement = outerQuote === '"' ? "'en'" : outerQuote === "'" ? '"en"' : '"en"';
+                  const exprReplacement = outerQuote === '"' ? `'${lang}'` : `"${lang}"`;
                   edits.push({
                     start: langAttr.valStart,
                     end: langAttr.valEnd,
                     replacement: exprReplacement,
                     ruleId: "dsaf/a11y-html-has-lang",
                     line: htmlLine,
-                    summary: 'Replace empty lang expression on <html> with "en"',
+                    summary: `Replace empty lang expression on <html> with "${lang}"`,
                   });
                 }
               } else if (!langAttr) {
@@ -3676,10 +3931,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 edits.push({
                   start: insPos,
                   end: insPos,
-                  replacement: ' lang="en"',
+                  replacement: ` lang="${lang}"`,
                   ruleId: "dsaf/a11y-html-has-lang",
                   line: htmlLine,
-                  summary: 'Add lang="en" to <html>',
+                  summary: `Add lang="${lang}" to <html>`,
                 });
               }
             }
@@ -3825,6 +4080,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     skipped,
     changed,
     newContent: changed && hasUtf8Bom ? "\ufeff" + newContent : newContent,
+    ...plannedFrom(rawBuf),
   };
 }
 
@@ -4076,6 +4332,12 @@ function resolveFloorOptions(absTarget, options = {}) {
   };
 }
 
+const HARDLINK_SKIP_REASON = "hardlinked file: writing it would change its other names too; fix by hand";
+
+// The bytes a plan was made from, for writeFilePlans. Under a symbol, so that a dry run's JSON does not carry them.
+const PLANNED_FROM = Symbol("plannedFrom");
+const plannedFrom = (buf) => ({ [PLANNED_FROM]: buf });
+
 export function planFloorFixes(target = ".", options = {}) {
   const rawAbsTarget = resolve(target);
   const absTarget = canonicalizeSingleFileLeafCase(rawAbsTarget);
@@ -4091,6 +4353,7 @@ export function planFloorFixes(target = ".", options = {}) {
     dirRulesCache.set(dir, ctxs);
     return ctxs;
   };
+  const lang = resolveLangOption(options.lang);
   const normalizedRules = [];
   if (Array.isArray(options.rules)) {
     for (const r of options.rules) {
@@ -4222,6 +4485,7 @@ export function planFloorFixes(target = ".", options = {}) {
     }
     const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, {
       allowNear: Boolean(options.allowNear),
+      lang,
       companionIndex: baseline.companionIndex,
       config: options.config,
       profile: options.profile,
@@ -4229,6 +4493,10 @@ export function planFloorFixes(target = ".", options = {}) {
       rtl: Boolean(options.rtl),
     });
     if (!plan) continue;
+    if (plan.changed && lst.nlink > 1) {
+      for (const p of plan.patches) manualSkipped.push({ file: relOrPath, line: p.line, ruleId: p.ruleId, reason: HARDLINK_SKIP_REASON });
+      continue;
+    }
     if (plan.skipped.length > 0) {
       const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
       for (const s of plan.skipped) {
@@ -4309,8 +4577,11 @@ export function planFloorFixes(target = ".", options = {}) {
             ? `\uFEFF${reorderedDm}`
             : reorderedDm;
         if (!reorderRes.refused && fixedDm !== dmState.origDm) {
-          if (filePlans.length < maxFiles) {
+          if (lstatSync(dmState.dmAbs).nlink > 1) {
+            for (const of of plannableOrder) manualSkipped.push({ file: dmState.dmRel, ruleId: of.ruleId, line: of.line || 1, reason: HARDLINK_SKIP_REASON });
+          } else if (filePlans.length < maxFiles) {
             filePlans.push({
+              ...plannedFrom(Buffer.from(dmState.origDm, "utf8")),
               file: dmState.dmAbs,
               rel: dmState.dmRel,
               changed: true,
@@ -4357,17 +4628,14 @@ export function planFloorFixes(target = ".", options = {}) {
   };
 }
 
-export function applyFloorFixes(target = ".", options = {}) {
-  const rawAbsTarget = resolve(target);
-  const absTarget = canonicalizeSingleFileLeafCase(rawAbsTarget);
-  const effectiveTarget = absTarget !== rawAbsTarget ? absTarget : target;
-  const effOptions = resolveFloorOptions(absTarget, options);
-  options = effOptions;
-  const plan = planFloorFixes(effectiveTarget, options);
-  if (options.dryRun) return plan;
-
+/**
+ * Writes the files of a plan. A file whose bytes are no longer the ones the plan was made from (an editor saved it in
+ * the meantime) is left alone and returned in `stale`: writing the planned text would drop that edit.
+ */
+export function writeFilePlans(plan, { backup = false } = {}) {
   const modified = [];
   const backups = [];
+  const stale = [];
   const pathExistsAnyType = (p) => {
     try {
       lstatSync(p);
@@ -4379,8 +4647,13 @@ export function applyFloorFixes(target = ".", options = {}) {
   };
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
+  const staleEntries = (fp, what) => fp.patches.map((p) => ({ file: fp.rel, ruleId: p.ruleId, line: p.line, reason: `${what} since planning; run dsaf fix again` }));
   // Preflight all targets for symlinks/hardlinks before creating any backup or mutating earlier files
-  for (const fp of plan.files) {
+  const present = plan.files.filter((fp) => {
+    if (!pathExistsAnyType(fp.file)) {
+      stale.push(...staleEntries(fp, "file removed"));
+      return false;
+    }
     const fpLst = lstatSync(fp.file);
     if (fpLst.isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
       throw new Error(`Refusing to overwrite symlinked file: ${fp.file}`);
@@ -4388,9 +4661,26 @@ export function applyFloorFixes(target = ".", options = {}) {
     if (fpLst.nlink > 1) {
       throw new Error(`Refusing to overwrite hardlinked file: ${fp.file}`);
     }
-  }
-  for (const fp of plan.files) {
-    if (options.backup) {
+    return true;
+  });
+  for (const fp of present) {
+    let origBuf;
+    let origMode = 0o644;
+    const bFd = openSync(fp.file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+    try {
+      const bSt = fstatSync(bFd);
+      if (!bSt.isFile()) throw new Error(`Refusing to overwrite non-regular file: ${fp.file}`);
+      if (bSt.nlink > 1) throw new Error(`Refusing to overwrite hardlinked file: ${fp.file}`);
+      origMode = bSt.mode & 0o777;
+      origBuf = readFileSync(bFd);
+    } finally {
+      closeSync(bFd);
+    }
+    if (!origBuf.equals(fp[PLANNED_FROM])) {
+      stale.push(...staleEntries(fp, "file changed"));
+      continue;
+    }
+    if (backup) {
       let bakPath = `${fp.file}.dsaf.bak`;
       if (pathExistsAnyType(bakPath)) {
         const stamp = Date.now();
@@ -4400,28 +4690,31 @@ export function applyFloorFixes(target = ".", options = {}) {
           n++;
         } while (pathExistsAnyType(bakPath));
       }
-      let origBuf;
-      let origMode = 0o644;
-      const bFd = openSync(fp.file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
-      try {
-        const bSt = fstatSync(bFd);
-        if (!bSt.isFile()) throw new Error(`Refusing non-regular file for backup: ${fp.file}`);
-        if (bSt.nlink > 1) throw new Error(`Refusing hardlinked file for backup: ${fp.file}`);
-        origMode = bSt.mode & 0o777;
-        origBuf = readFileSync(bFd);
-      } finally {
-        closeSync(bFd);
-      }
       writeFileSync(bakPath, origBuf, { flag: "wx", mode: origMode });
       backups.push(bakPath);
     }
     writeValidatedOutputFile(fp.file, fp.newContent, { label: fp.rel, rootDir: rootCheckBase });
     modified.push({ file: fp.rel, patchesApplied: fp.patchCount, patches: fp.patches });
   }
+  return { modified, backups, stale };
+}
+
+export function applyFloorFixes(target = ".", options = {}) {
+  const rawAbsTarget = resolve(target);
+  const absTarget = canonicalizeSingleFileLeafCase(rawAbsTarget);
+  const effectiveTarget = absTarget !== rawAbsTarget ? absTarget : target;
+  const effOptions = resolveFloorOptions(absTarget, options);
+  options = effOptions;
+  const plan = planFloorFixes(effectiveTarget, options);
+  if (options.dryRun) return plan;
+
+  const { modified, backups, stale } = writeFilePlans(plan, { backup: options.backup });
+  const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
+  const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
 
   const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
   const modifiedSet = new Set(modified.map((m) => m.file));
-  const postManualSkipped = plan.manualSkipped.map((m) => ({
+  const postManualSkipped = [...plan.manualSkipped, ...stale].map((m) => ({
     ...m,
     line: modifiedSet.has(m.file) ? m[postLineSym] ?? m.line : m.line,
   }));
@@ -4543,6 +4836,7 @@ async function runSelfTest() {
     isWithinRootDir,
     planFloorFixes,
     stripRawCondFromFocusArbitrary,
+    writeFilePlans,
   });
 }
 
@@ -4562,6 +4856,7 @@ async function runCli() {
         "max-files": { type: "string" },
         "ignore-protected": { type: "boolean", default: false },
         "allow-near": { type: "boolean", default: false },
+        lang: { type: "string" },
         "ds-css": { type: "string", multiple: true, default: [] },
         profile: { type: "string" },
         "rule-set": { type: "string" },
@@ -4582,7 +4877,7 @@ async function runCli() {
       [
         `DSAF v${FIX_VERSION} — Safe Floor Auto-Remediator`,
         "Usage:",
-        "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--allow-near] [--max-files <n>] [--max-file-size <bytes>] [--ignore-protected] [--ds-css <path>] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--json] [--help]",
+        "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--allow-near] [--lang <tag>] [--max-files <n>] [--max-file-size <bytes>] [--ignore-protected] [--ds-css <path>] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--json] [--help]",
         "  dsaf fix --self-test",
         "",
         "Plans Floor fixes, every non-demoted finding of a fixable rule, and token replacements: a hardcoded color",
@@ -4593,6 +4888,8 @@ async function runCli() {
         "  --rule <id>     Plan only this rule (repeatable), e.g. --rule hardcoded-color. A named rule is planned even",
         "                  when the gate profile reports it at Reflex.",
         `  ${TOKEN_FIX_NEAR_FLAG}    Also replace near color matches (the color changes slightly to the token's value).`,
+        "  --lang <tag>    The language of the pages (en, vi, pt-BR ...): <html> without a lang gets it. Without this",
+        "                  option dsaf/a11y-html-has-lang is listed as manual.",
       ].join("\n")
     );
     process.exit(0);
@@ -4698,6 +4995,7 @@ async function runCli() {
           backup: values.backup,
           rules: values.rule,
           allowNear: values["allow-near"],
+          lang: values.lang,
           maxFiles,
           ...(reqMaxFileBytes !== undefined ? { maxFileBytes: reqMaxFileBytes } : {}),
           ignoreProtected: values["ignore-protected"],
@@ -4711,6 +5009,7 @@ async function runCli() {
       : planFloorFixes(target, {
           rules: values.rule,
           allowNear: values["allow-near"],
+          lang: values.lang,
           maxFiles,
           ...(reqMaxFileBytes !== undefined ? { maxFileBytes: reqMaxFileBytes } : {}),
           ignoreProtected: values["ignore-protected"],

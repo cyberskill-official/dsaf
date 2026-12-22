@@ -11523,7 +11523,7 @@ const FOCUS_BG_NO_DRAW_RE = /^(?:transparent|inherit|initial|unset|revert|revert
 const FOCUS_BG_NON_COLOR_KW_RE =
   /^(?:none|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|top|bottom|left|right|center|auto|cover|contain|border-box|padding-box|content-box|text|[-+]?[\d.]+[a-z%]*)$/i;
 const FOCUS_BG_COLOR_FN_RE = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|var)\(/i;
-function topLevelCssDeclText(body) {
+export function topLevelCssDeclText(body) {
   const masked = maskCssQuotedStringsPreservingLines(String(body || ""));
   let out = "";
   let depth = 0;

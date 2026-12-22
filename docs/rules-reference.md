@@ -7,7 +7,7 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework
 
-This page is generated directly from the rule catalog in code. It lists 172 rules across three enforcement tiers: 91 Floor (blocking), 63 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 173 rules across three enforcement tiers: 91 Floor (blocking), 63 Reflex (warning), and 19 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
 ## Floor rules — blocking gate failures (91)
 
@@ -59,9 +59,9 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/design-md-contrast-fail`](#design-md-contrast-fail) | `error` | `design-md` | `always` | DESIGN.md semantic color pair fails WCAG 2.2 AA contrast. **Fix:** Fix DESIGN.md token contrast pairs so body text >= 4.5:1 and large/UI pairs >= 3.0:1 in Light and Dark modes. |
 | [`dsaf/design-md-invalid-color`](#design-md-invalid-color) | `error` | `design-md` | `always` | DESIGN.md color value cannot be parsed as a color. **Fix:** Use a quoted 3/4/6/8-digit hex such as "#1d4ed8", a CSS color function (rgb(), hsl(), oklch() ...), a named color, or a {colors.x} reference. |
 | [`dsaf/dtcg-circular-ref`](#dtcg-circular-ref) | `error` | `tokens`, `design-md` | `always` | Circular DTCG token reference detected. **Fix:** Break alias/$ref cycles in your W3C DTCG token graph. |
-| [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1. |
+| [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1. A pair counts when its names or a declaration show it is used: on-&lt;role> text on that role, the same component, text for the page on the page or a plain surface, or $extensions "world.cyberskill.dsaf".contrastWith. |
 | [`dsaf/dtcg-invalid-color`](#dtcg-invalid-color) | `error` | `tokens` | `always` | DTCG color token value cannot be parsed as a color. **Fix:** Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex. |
-| [`dsaf/dtcg-invalid-composite`](#dtcg-invalid-composite) | `error` | `tokens` | `always` | DTCG composite token has a missing or wrongly typed sub-value. **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type. |
+| [`dsaf/dtcg-invalid-composite`](#dtcg-invalid-composite) | `error` | `tokens` | `always` | DTCG composite, duration, cubicBezier, number or fontFamily token has a missing or wrongly typed value. **Fix:** Give duration tokens a number with the unit ms or s, cubicBezier tokens four numbers (the first and third from 0 to 1), number tokens a JSON number. Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type. |
 | [`dsaf/dtcg-invalid-dimension`](#dtcg-invalid-dimension) | `error` | `tokens` | `always` | DTCG dimension token value is not a dimension. **Fix:** Use a number with a unit ("16px", "1rem"), 0, or a DTCG dimension object { value: &lt;number>, unit: "px" \| "rem" }. |
 | [`dsaf/dtcg-invalid-font-weight`](#dtcg-invalid-font-weight) | `error` | `tokens` | `always` | DTCG font weight is outside 1-1000 or not a DTCG weight keyword. **Fix:** Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight. |
 | [`dsaf/dtcg-type-mismatch`](#dtcg-type-mismatch) | `error` | `tokens` | `always` | DTCG alias points at a token of a different $type. **Fix:** Point the alias at a token of the same $type, or change the token's $type to match its target. |
@@ -177,7 +177,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/waiver-reason-weak`](#waiver-reason-weak) | `warning` | `css`, `jsx`, `html`, `config` | `always` | dsaf-ignore waiver missing concrete justification (>= 12 chars). **Fix:** Add `-- <project-specific rationale>` (at least 12 characters, non-boilerplate). |
 | [`dsaf/waiver-receipt-drift`](#waiver-receipt-drift) | `warning` | `config` | `always` | SHA-256 waiver or N/A evidence receipt drifted from source bytes. **Fix:** Re-verify the waived/N/A target file and refresh evidence receipts (`dsaf doctor --refresh-receipts`) or resolve the finding. |
 
-## Finish rules — advisory craft and hygiene notes (18)
+## Finish rules — advisory craft and hygiene notes (19)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Note (except dsaf/unused-ignore: warning)**
 
@@ -194,6 +194,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Not
 | [`dsaf/design-md-incomplete`](#design-md-incomplete) | `note` | `design-md` | `always` | DESIGN.md omits required state parity, accessibility, or design-intent sections. **Fix:** Complete Light/Dark parity, state tokens, motion/RTL/focus contracts, and all 7 design-intent sections in DESIGN.md. |
 | [`dsaf/design-md-orphan-token`](#design-md-orphan-token) | `note` | `design-md` | `always` | Color token defined in DESIGN.md has zero references across components, aliases, or prose. **Fix:** Bind the token in components/aliases or prune unused non-MD3-family tokens. |
 | [`dsaf/design-md-section-order`](#design-md-section-order) | `note` | `design-md` | `always` | DESIGN.md top-level sections appear out of canonical specification order. **Fix:** Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically. When sections would move while an HTML comment or code fence is left open, both refuse and leave the file unchanged: close it first. |
+| [`dsaf/dtcg-contrast-possible`](#dtcg-contrast-possible) | `note` | `tokens` | `always` | Text token is below 4.5:1 on surface tokens that nothing shows it is used on. **Fix:** Check whether the text is drawn on the listed surfaces. Declare a pair that is: name the text on-&lt;role>, or list the surface under $extensions "world.cyberskill.dsaf".contrastWith; it is then checked as dsaf/dtcg-contrast-fail. |
 | [`dsaf/llms-txt-missing`](#llms-txt-missing) | `note` | `design-md`, `config` | `modeS` | Design system repository lacks a root llms.txt or docs/llms.txt agent index. **Fix:** Generate llms.txt with `dsaf guardrails --llms-txt` to index DESIGN.md, tokens, and components for coding agents. |
 | [`dsaf/manifest-coverage-gap`](#manifest-coverage-gap) | `note` | `config`, `jsx` | `always` | Shipped component or template file is omitted from _ds_manifest.json / .dsaf/ds-manifest.json. **Fix:** Register shipped UI files in the DS manifest or add a documented allowlist entry. |
 | [`dsaf/semantic-orphan-var`](#semantic-orphan-var) | `note` | `tokens`, `css` | `always` | Unused semantic CSS custom property. **Fix:** Consume the token in components or prune dead semantic tokens. |
@@ -725,7 +726,7 @@ Valid (`tests/rules/a11y-heading-order/valid/aria-hidden-heading-skipped.html`):
 - **Blocks the gate in profiles:** `wcag22-aa`, `wcag21-aa`, `design-system`, `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 3.1.1 (Level A)
-- **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** yes
+- **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Without a page language, screen readers pronounce the content with the wrong speech rules.
 - **Fix:** Set a valid BCP 47 language code on &lt;html> (e.g. &lt;html lang='en'>).
 - **Configure:** `"rules": { "dsaf/a11y-html-has-lang": "off" }` (or `"warn"` / `"error"`)
@@ -3049,7 +3050,7 @@ Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1).
 - **Success criteria:** WCAG 2.2 1.4.3 (Level AA)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Text drawn with this semantic text/surface token pair is below 4.5:1, so low-vision users cannot read it wherever the pair is used.
-- **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1.
+- **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1. A pair counts when its names or a declaration show it is used: on-&lt;role> text on that role, the same component, text for the page on the page or a plain surface, or $extensions "world.cyberskill.dsaf".contrastWith.
 - **Configure:** `"rules": { "dsaf/dtcg-contrast-fail": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
@@ -3084,22 +3085,84 @@ Invalid (`tests/rules/dtcg-contrast-fail/invalid/alias-resolved.tokens.json`):
 ... (2 more lines in tests/rules/dtcg-contrast-fail/invalid/alias-resolved.tokens.json)
 ```
 
-Valid (`tests/rules/dtcg-contrast-fail/valid/ink-on-white.tokens.json`):
+Valid (`tests/rules/dtcg-contrast-fail/valid/foreground-of-another-role.tokens.json`):
 
 ```json
 {
-  "$description": "#111827 on white = 17.7:1.",
+  "$description": "primary-foreground is text on primary, not on the page: white on white is not a pair.",
   "color": {
+    "$type": "color",
+    "background": {
+      "$value": "#ffffff"
+    },
+    "foreground": {
+      "$value": "#0a0a0a"
+    },
+    "primary": {
+      "$value": "#1d4ed8"
+    },
+    "primary-foreground": {
+      "$value": "#ffffff"
+    }
+  }
+}
+```
+
+<a id="dtcg-contrast-possible"></a>
+
+### `dsaf/dtcg-contrast-possible`
+
+Text token is below 4.5:1 on surface tokens that nothing shows it is used on.
+
+- **Tier:** Finish (default level `note`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.16 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A text colour below 4.5:1 on some surface of the palette is a trap for whoever combines the two later, even when no one does today.
+- **Fix:** Check whether the text is drawn on the listed surfaces. Declare a pair that is: name the text on-&lt;role>, or list the surface under $extensions "world.cyberskill.dsaf".contrastWith; it is then checked as dsaf/dtcg-contrast-fail.
+- **Configure:** `"rules": { "dsaf/dtcg-contrast-possible": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/dtcg-contrast-possible -- <reason>` or a central waiver.
+
+Invalid (`tests/rules/dtcg-contrast-possible/invalid/component-surface-without-text.tokens.json`):
+
+```json
+{
+  "$description": "The tooltip has a surface but no text of its own; page text on it is only a possible pair.",
+  "color": {
+    "$type": "color",
+    "bg": {
+      "$value": "#ffffff"
+    },
     "text": {
-      "default": {
-        "$type": "color",
-        "$value": "#111827"
+      "$value": "#111111"
+    },
+    "tooltip": {
+      "bg": {
+        "$value": "#111111"
+      }
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-contrast-possible/valid/page-text-on-page.tokens.json`):
+
+```json
+{
+  "$description": "A failing pair that the names show to be used is dsaf/dtcg-contrast-fail, not a possible pair.",
+  "color": {
+    "$type": "color",
+    "text": {
+      "muted": {
+        "$value": "#9ca3af"
       }
     },
     "surface": {
       "default": {
-        "$type": "color",
         "$value": "#ffffff"
+      },
+      "raised": {
+        "$value": "#f9fafb"
       }
     }
   }
@@ -3145,50 +3208,39 @@ Invalid (`tests/rules/dtcg-invalid-color/invalid/bad-strings.tokens.json`):
 }
 ```
 
-Valid (`tests/rules/dtcg-invalid-color/valid/composite-types.tokens.json`):
+Valid (`tests/rules/dtcg-invalid-color/valid/component-range.tokens.json`):
 
 ```json
 {
-  "$description": "Composite and non-color types are not color-validated.",
-  "shadow": {
-    "$type": "shadow",
-    "card": {
-      "$value": {
-        "color": "#00000033",
-        "offsetX": "0px",
-        "offsetY": "1px",
-        "blur": "2px",
-        "spread": "0px"
-      }
-    }
+  "$description": "R14-tokens-4 control: a converter's rounding, a hue past 360 and open-ended axes are in range.",
+  "white": {
+    "$type": "color",
+    "$value": { "colorSpace": "srgb", "components": [1.0000001, 1, 1] }
   },
-  "font": {
-    "family": {
-      "$type": "fontFamily",
-      "$value": [
-        "Inter",
-        "sans-serif"
-      ]
-    },
-    "weight": {
-      "$type": "fontWeight",
-      "$value": 600
-... (18 more lines in tests/rules/dtcg-invalid-color/valid/composite-types.tokens.json)
+  "teal": {
+    "$type": "color",
+    "$value": { "colorSpace": "hsl", "components": [540, 100, 40] }
+  },
+  "vivid": {
+    "$type": "color",
+    "$value": { "colorSpace": "lab", "components": [60, -130, 140] }
+  }
+}
 ```
 
 <a id="dtcg-invalid-composite"></a>
 
 ### `dsaf/dtcg-invalid-composite`
 
-DTCG composite token has a missing or wrongly typed sub-value.
+DTCG composite, duration, cubicBezier, number or fontFamily token has a missing or wrongly typed value.
 
 - **Tier:** Floor (default level `error`)
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
-- **Why:** A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.
-- **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.
+- **Why:** A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value, or a duration, easing or number token that is not one, cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.
+- **Fix:** Give duration tokens a number with the unit ms or s, cubicBezier tokens four numbers (the first and third from 0 to 1), number tokens a JSON number. Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.
 - **Configure:** `"rules": { "dsaf/dtcg-invalid-composite": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 

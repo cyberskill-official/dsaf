@@ -164,6 +164,14 @@ export function runSelfTest({
     assert.equal(drift.drift.tailwind.arbitrarySpacing, 1);
     assert.equal(drift.drift.tailwind.primitiveColors, 1);
 
+    // R14-tokens-3: `externalVarPrefixes` adds a project's own external libraries, in worker threads too; Bootstrap, Material
+    // Components and Swiper are built in with their hyphen, so --bsize is still the project's.
+    const extDir = join(scratch, "ext-prefix");
+    mkdirSync(extDir);
+    writeFileSync(join(extDir, "a.css"), ":root { --bs-body-bg: #fff; --mdc-theme-primary: #1d4ed8; --swiper-theme-color: #1d4ed8; --acme-ink: #111; --bsize: 4px; --acmeish: 4px; }");
+    writeFileSync(join(extDir, "b.css"), ":root { --acme-page: #222; }");
+    assert.deepEqual([scanTarget(extDir), scanTarget(extDir, { jobs: 2, config: { externalVarPrefixes: ["--acme-"] } }), scanTarget(extDir)].map((r) => r.drift.orphanCssVariableCount), [4, 2, 4]);
+
     // 5. Tailwind v4 @theme utility consumption, JS var lookup, & Capacitor mobile bundle exclusion
     const twDir = join(scratch, "tw-app");
     mkdirSync(join(twDir, "ios/App/App/public/assets"), { recursive: true });
@@ -975,7 +983,7 @@ export function runSelfTest({
 
     // Round 12 regressions (R12-A2-07, R12-A2-08, R12-A2-15..18):
     const bigSurfaces = {};
-    for (let si = 1; si <= 8; si++) bigSurfaces[`s${si}`] = { $type: "color", $value: "#ffffff" };
+    for (let si = 1; si <= 8; si++) bigSurfaces[`base${si}`] = { $type: "color", $value: "#ffffff" };
     const bigTexts = {};
     for (let ti = 1; ti <= 5; ti++) bigTexts[`t${ti}`] = { $type: "color", $value: "#111827" };
     bigTexts.broken = { $type: "color", $value: "#cccccc" };
@@ -5727,7 +5735,8 @@ export function runSelfTest({
           },
         })
       );
-      assert.equal(scanTarget(unpairDir).dtcgModes.contrast.wcagFailures, 1, "R158 unpaired container bg without container fg must still pair with page text");
+      const unpaired = scanTarget(unpairDir).dtcgModes.contrast;
+      assert.deepEqual([unpaired.wcagFailures, unpaired.possiblePairs.map((p) => `${p.fg} on ${p.bg}`)], [0, ["color.text on color.tooltip.bg"]], "R158/R14: a container bg without its own text is only a possible pair with page text");
 
       const authDtcgDir = join(r158Dir, "auth-dtcg");
       mkdirSync(join(authDtcgDir, "tokens"), { recursive: true });
@@ -5950,13 +5959,60 @@ export function runSelfTest({
         },
         text: {
           primary: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkInk})" },
-          darkFailing: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkBadInk})" },
+          badInk: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkBadInk})" },
         },
       });
       assert.equal(ldWideDtcg.parity.hasModes, true);
-      assert.equal(ldWideDtcg.contrast.wcagFailures, 1, `Expected only dark mode darkFailing to fail: ${JSON.stringify(ldWideDtcg.contrast.failingPairs)}`);
+      assert.equal(ldWideDtcg.contrast.wcagFailures, 1, `Expected only text.badInk to fail, in dark mode: ${JSON.stringify(ldWideDtcg.contrast.failingPairs)}`);
       assert.equal(ldWideDtcg.contrast.failingPairs[0].mode, "dark");
-      assert.equal(ldWideDtcg.contrast.failingPairs[0].fg, "text.darkFailing");
+      assert.equal(ldWideDtcg.contrast.failingPairs[0].fg, "text.badInk");
+
+      // R14-tokens-1: only a pair with evidence fails; the rest is one possible-pair note per text token.
+      {
+        const col = (v, contrastWith) => ({ $type: "color", $value: v, ...(contrastWith ? { $extensions: { "world.cyberskill.dsaf": { contrastWith } } } : {}) });
+        const surfaces = { page: col("#ffffff"), primary: col("#2563eb"), danger: col("#dc2626"), tooltip: col("#111827") };
+        const contrastOf = (tokens) => analyzeDtcgModesAndContrast(tokens).contrast;
+        const names = (list) => list.map((p) => `${p.fg} on ${p.bg}`).sort();
+        const base = contrastOf({ text: { primary: col("#111827"), link: col("#2563eb") }, bg: surfaces });
+        assert.deepEqual(names(base.failingPairs), [], "R14-tokens-1: nobody declared text.link on bg.danger");
+        assert.equal(base.wcagFailures, 0, "R14-tokens-1: possible pairs are not failures");
+        assert.deepEqual(names(base.possiblePairs).slice(0, 3), ["text.link on bg.danger", "text.link on bg.primary", "text.link on bg.tooltip"], "R14-tokens-1: they are listed");
+        assert.deepEqual(names(contrastOf({ text: { primary: col("#9ca3af") }, bg: surfaces }).failingPairs), ["text.primary on bg.page"], "R14-tokens-1: page text on the page still fails");
+        for (const on of ["on-primary", "onPrimary"]) {
+          assert.deepEqual(names(contrastOf({ text: { [on]: col("#93c5fd") }, bg: surfaces }).failingPairs), [`text.${on} on bg.primary`], `R14-tokens-1: ${on} names its surface`);
+        }
+        assert.deepEqual(names(contrastOf({ text: { tooltip: col("#374151") }, bg: surfaces }).failingPairs), ["text.tooltip on bg.tooltip"], "R14-tokens-1: the same component on both sides is a pair");
+        assert.deepEqual(names(contrastOf({ text: { white: col("#ffffff") }, bg: surfaces }).failingPairs), [], "R14-tokens-1: white text is not for the white page");
+        assert.deepEqual(names(contrastOf({ text: { "on-surface": col("#d1d5db") }, bg: surfaces }).failingPairs), ["text.on-surface on bg.page"], "R14-tokens-1: on-surface is text on plain surfaces only");
+        assert.deepEqual(names(contrastOf({ text: { link: col("#2563eb", ["{bg.tooltip}"]) }, bg: surfaces }).failingPairs), ["text.link on bg.tooltip"], "R14-tokens-1: declared on the text");
+        assert.deepEqual(names(contrastOf({ text: { link: col("#2563eb") }, action: { fill: col("#1d4ed8", "{text.link}") } }).failingPairs), ["text.link on action.fill"], "R14-tokens-1: declared on a surface whose name is no surface name");
+        assert.deepEqual(
+          validateDtcgTokens({ text: col("#111827", ["{bg.nope}"]) }).blockingIssues.map((i) => `${i.type}:${i.target}`),
+          ["unresolved_reference:bg.nope"],
+          "R14-tokens-1: a declared surface must exist"
+        );
+        const dark = contrastOf({
+          text: { ...col("#111827"), $extensions: { mode: { light: "#111827", dark: "#374151" } } },
+          bg: { ...col("#ffffff"), $extensions: { mode: { light: "#ffffff", dark: "#0a0a0a" } } },
+        });
+        assert.deepEqual(dark.failingPairs.map((p) => p.mode), ["dark"], "R14-tokens-1: the same decision holds per mode");
+        assert.equal(contrastOf({ syntax: { punctuation: col("#6b7280") }, bg: surfaces }).roleFindings.filter((f) => f.ruleId === "dsaf/token-syntax-contrast").length, 0, "R14-tokens-1: syntax colours are not drawn on bg.danger either");
+      }
+
+      // R14-tokens-2: a colour outside sRGB is measured by its luminance, not by its clipped hex.
+      for (const [css, over, want, hex] of [
+        ["color(display-p3 0 0.533 0)", "#000000", 4.4, [0, 139, 0]],
+        ["color(display-p3 1 0 0)", "#ffffff", 3.76, [255, 0, 0]],
+        ["oklch(0.55 0.3 145)", "#000000", 4.85, null],
+        ["color(display-p3 1 0 0 / 50%)", "#ffffff", 2.36, [255, 0, 0]],
+        ["#767676", "#ffffff", 4.54, [118, 118, 118]],
+      ]) {
+        const [fgC, bgC] = [parseCssColorToRgba(css), parseCssColorToRgba(over)];
+        const got = analyzeDtcgModesAndContrast({ text: { $type: "color", $value: css }, bg: { $type: "color", $value: over } }).contrast;
+        assert.equal([...got.failingPairs, ...got.samplePairs][0].wcagRatio, want, `R14-tokens-2: ${css} on ${over}`);
+        if (hex) assert.deepEqual(fgC.slice(0, 3), hex, `R14-tokens-2: the display value of ${css} stays clipped to sRGB`);
+        assert.equal(bgC.length, 4);
+      }
 
       // C. Role-specific contrast matrix (skeleton 0.925 >= 1.2:1, syntax-punctuation >= 4.5:1, badge/toast/status & muted/subtle/selected)
       const roleMatrixDtcgDir = join(w1bDir, "role-matrix");

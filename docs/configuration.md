@@ -53,6 +53,7 @@ Any key not listed below fails validation with exit code `2`.
 | `gateVendored` | boolean | `false` | `true` makes vendored and generated files gate like authored code. Equivalent to `--gate-vendored`. |
 | `trustVendoredMarkers` | boolean | `false` | `true` lets a marker a file carries (`DO NOT EDIT`, `@generated`) move its `Floor` findings to `Finish` too. By default a marker moves `Reflex` findings only. No command-line flag: the decision belongs in the reviewed config. |
 | `lowerStoryFloor` | boolean | `false` | `true` lets a story or example file's name or place lower its `Floor` findings to `Reflex` too. By default only `Reflex` findings in those files are lowered (to `Finish`). No command-line flag: the decision belongs in the reviewed config. |
+| `externalVarPrefixes` | array of strings | `[]` | Prefixes of CSS custom properties that a stylesheet outside the project defines or reads, such as `["--acme-"]` for a CDN theme. The token audit does not count them as orphans or as primitive tokens. Each entry starts with `--` and ends with `-` or `_`. Tailwind (`--tw-`), Radix, Chakra, MUI, Mantine, Ant Design, WordPress, VitePress, Shiki, Bootstrap (`--bs-`), Material Components (`--mdc-`) and Swiper are built in. |
 | `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. `0` disables the limit. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
@@ -74,7 +75,7 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 
 Organizations can lock baseline standards in a shared parent configuration:
 
-- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"` or `"lowerStoryFloor"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
+- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"`, `"lowerStoryFloor"` or `"externalVarPrefixes"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
 - Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`.
 
 Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.

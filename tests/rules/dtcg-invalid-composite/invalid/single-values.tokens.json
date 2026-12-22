@@ -1,0 +1,21 @@
+{
+  "$description": "R14-tokens-4: a duration, cubicBezier, number or fontFamily token is checked like the same value inside a composite.",
+  "motion": {
+    "slow": {
+      "$type": "duration",
+      "$value": { "value": 1, "unit": "min" }
+    },
+    "ease": {
+      "$type": "cubicBezier",
+      "$value": [0.4, 0, 1.2, 1]
+    }
+  },
+  "ratio": {
+    "$type": "number",
+    "$value": "12"
+  },
+  "font": {
+    "$type": "fontFamily",
+    "$value": []
+  }
+}

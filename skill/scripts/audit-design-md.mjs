@@ -10,8 +10,8 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { cvdIndistinctMessage, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
-import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { cvdIndistinctMessage, evaluateCvdPaletteDistinctness } from "./audit-runtime.mjs";
+import { blendOver, contrastRatio, dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
 import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
@@ -63,15 +63,7 @@ function rgbaToHex([r, g, b, a = 1]) {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-function compositeOver(fgRgba, bgRgba) {
-  const a = Math.max(0, Math.min(1, fgRgba[3] ?? 1));
-  if (a >= 0.999) return [fgRgba[0], fgRgba[1], fgRgba[2]];
-  return [
-    Math.round(fgRgba[0] * a + bgRgba[0] * (1 - a)),
-    Math.round(fgRgba[1] * a + bgRgba[1] * (1 - a)),
-    Math.round(fgRgba[2] * a + bgRgba[2] * (1 - a)),
-  ];
-}
+const compositeOver = (fgRgba, bgRgb) => blendOver(fgRgba, fgRgba[3], bgRgb);
 
 function isYamlQuoteStart(str, idx, opts = {}) {
   const allowLineStart = opts.allowLineStart !== false;
@@ -692,6 +684,13 @@ function lookupPathInObj(rootObj, dotPath) {
   return walk(rootObj, 0);
 }
 
+/** The node a `{ref}` names. A token stands for its value and metadata, not for stray roles beside its `$value`. */
+function lookupTokenInObj(rootObj, dotPath) {
+  const hit = lookupPathInObj(rootObj, dotPath);
+  const strays = hit.found ? classifyTokenNode(hit.value).strays.filter((s) => s.keys.length === 1).map((s) => s.keys[0]) : [];
+  return strays.length ? { found: true, value: Object.fromEntries(Object.entries(hit.value).filter(([k]) => !strays.includes(k))) } : hit;
+}
+
 function resolveFrontmatterAliases(rootObj, keyLineMap) {
   const resolvedAliases = [];
   const unresolvedAliases = [];
@@ -758,7 +757,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
           }
           return val;
         }
-        const hit = lookupPathInObj(rootObj, refPath);
+        const hit = lookupTokenInObj(rootObj, refPath);
         if (!hit.found) {
           const sig = `${currentPath}->${refPath}`;
           if (!seenUnresolved.has(sig)) {
@@ -799,7 +798,7 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
             }
             return full;
           }
-          const hit = lookupPathInObj(rootObj, refPath);
+          const hit = lookupTokenInObj(rootObj, refPath);
           if (!hit.found) {
             const sig = `${currentPath}->${refPath}`;
             if (!seenUnresolved.has(sig)) {
@@ -812,7 +811,8 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
             }
             return full;
           }
-          const resolved = resolveMemoized(refPath, hit.value, refStack);
+          const token = unwrapDtcgLeaf(resolveMemoized(refPath, hit.value, refStack)).value;
+          const resolved = dtcgColorObjectToCssString(token) ?? token;
           if (typeof resolved === "object" && resolved !== null) return full;
           const strVal = safeToString(resolved);
           outLen += strVal.length - full.length;
@@ -921,6 +921,10 @@ function deepMergeYamlInto(target, source, depth = 0) {
   for (const [k, v] of Object.entries(source)) {
     if (DANGEROUS_KEYS.has(k)) continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
+      if (depth >= MAX_TOKEN_NESTING_DEPTH) {
+        target[k] = v; // Deeper than any reader goes: kept whole, so that walkTokenNodes can report it.
+        continue;
+      }
       if (!target[k] || typeof target[k] !== "object" || Array.isArray(target[k])) target[k] = {};
       deepMergeYamlInto(target[k], v, depth + 1);
     } else if (Array.isArray(v)) {
@@ -1414,21 +1418,27 @@ export function parseDesignMd(markdownText) {
   // dsaf/design-md-unquoted-hex: where a color is expected (a `colors` entry, a color-typed component property), an
   // unquoted hex that strict YAML reads as a comment is read as the color it spells. Every occurrence is reported; the
   // last one of a key gives the value, as the last duplicate does elsewhere in this parser.
+  const keysOf = (u) => (Array.isArray(u.pathParts) && u.pathParts.length > 0 ? u.pathParts : u.path.split("."));
+  const parentOf = (u) => {
+    let node = rawFm;
+    for (const k of keysOf(u).slice(0, -1)) node = node && typeof node === "object" && !Array.isArray(node) && hasOwn(node, k) ? node[k] : undefined;
+    return node && typeof node === "object" && !Array.isArray(node) ? node : null;
+  };
+  // In a token, `label: #0f172a` is metadata; in a group it is a role (walkTokenNodes).
+  const isTokenPath = (u) => keysOf(u).length > 2 && isDtcgLeaf(parentOf(u));
   const unquotedHexColors = [];
   const unquotedHexLast = new Map();
   for (const u of [...fmUnquotedHex, ...interleaved.unquotedHex]) {
-    const last = Array.isArray(u.pathParts) && u.pathParts.length > 0 ? u.pathParts[u.pathParts.length - 1] : u.path.split(".").pop();
-    const isColorPath = /^colors\./.test(u.path) ? !COLOR_META_KEY_RE.test(last) : /^components\./.test(u.path) && COMPONENT_COLOR_PROPS.has(last);
+    const last = keysOf(u).at(-1);
+    const isColorPath = /^colors\./.test(u.path) ? !(TOKEN_META_KEY_RE.test(last) && (last.startsWith("$") || isTokenPath(u))) : /^components\./.test(u.path) && COMPONENT_COLOR_PROPS.has(last);
     if (!isColorPath) continue;
     unquotedHexColors.push(u);
     unquotedHexLast.set(u.path, u);
   }
   for (const u of unquotedHexLast.values()) {
-    const keys = Array.isArray(u.pathParts) && u.pathParts.length > 0 ? u.pathParts : u.path.split(".");
-    let node = rawFm;
-    for (const k of keys.slice(0, -1)) node = node && typeof node === "object" && !Array.isArray(node) && hasOwn(node, k) ? node[k] : undefined;
-    const leaf = keys[keys.length - 1];
-    if (node && typeof node === "object" && !Array.isArray(node) && node[leaf] === "") node[leaf] = u.value;
+    const node = parentOf(u);
+    const leaf = keysOf(u).at(-1);
+    if (node && node[leaf] === "") node[leaf] = u.value;
   }
 
   const { resolved: fm, resolvedAliases, unresolvedAliases, circularAliases } = resolveFrontmatterAliases(rawFm, keyLineMap);
@@ -1535,69 +1545,70 @@ export function isDtcgDimensionObject(val) {
   );
 }
 
-// Keys that describe a token rather than hold its value (`primary: { value: "#...", title: "..." }`).
-const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|alias(?:es)?)$/i;
+// Names that can describe a token rather than be one (`primary: { value: "#...", title: "..." }`). See walkTokenNodes for
+// where they do.
+const TOKEN_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|alias(?:es)?)$/i;
+const TOKEN_VALUE_RE =
+  /^(?:#[\w-]*|\{[^{}]+\}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|var|calc|clamp|min|max)\((?:.*\)|[^)]*)|[-+]?(?:\d+\.?\d*|\.\d+)(?:px|r?em|%|pt|vh|vw|ch|ex|ms|s)?)$/i;
 
-function isUnprefixedDtcgLeafCandidate(obj) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj) || hasOwn(obj, "$value") || !hasOwn(obj, "value")) {
-    return false;
+/** True when a value is a design value (color, size, reference, or a map holding one) and not prose about a token. */
+function holdsTokenValue(v, depth = 0) {
+  if (typeof v === "number") return true;
+  if (typeof v === "string") return TOKEN_VALUE_RE.test(v.trim()) || Boolean(parseCssColorToRgba(v.trim()));
+  if (Array.isArray(v)) return v.some((x) => holdsTokenValue(x, depth + 1));
+  if (!v || typeof v !== "object" || depth > MAX_TOKEN_NESTING_DEPTH) return false;
+  // An empty map is `label: #zzzzzz` unquoted: YAML read the value as a comment, so the source line decides.
+  const entries = Object.entries(v);
+  return entries.length === 0 || entries.some(([k, x]) => /^font/i.test(k) || holdsTokenValue(x, depth + 1));
+}
+
+/**
+ * The one decision, for every reader of a DESIGN.md token map (validation, palette, contrast, export, alias
+ * resolution, audit-figma-diff), of what a node is:
+ * - `leaf`: a token. `value` is unwrapped from `$value`, or from `value` next to nothing but metadata; `suffix` is the
+ *   path of that value under the node.
+ * - `group`: a map of roles, in `value`.
+ * - `empty`: a map without keys.
+ * `strays` are the keys next to `$value` that are neither metadata nor `$`-prefixed: a token cannot hold roles.
+ */
+export function classifyTokenNode(node) {
+  const isMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const strays = [];
+  let cur = node;
+  let suffix = "";
+  // Where a run of plain `value` keys began: when it ends in a map of roles, `value` was the name of a group.
+  let valueRun = null;
+  while (isMap(cur)) {
+    if (hasOwn(cur, "$value")) {
+      for (const k of Object.keys(cur)) {
+        if (!k.startsWith("$") && !DANGEROUS_KEYS.has(k) && !TOKEN_META_KEY_RE.test(k)) strays.push({ keys: [...suffix.split(".").slice(1), k], value: cur[k] });
+      }
+      suffix += ".$value";
+      cur = cur.$value;
+      valueRun = null;
+      continue;
+    }
+    // Under a value key a map with `components` is a (malformed) color; elsewhere it can be a group with that role.
+    if (isDtcgDimensionObject(cur) || (suffix ? isDtcgColorObject(cur) : isDtcgColorInGroup(cur))) break;
+    if (!hasOwn(cur, "value") || Object.keys(cur).some((k) => k !== "value" && !TOKEN_META_KEY_RE.test(k))) break;
+    valueRun ||= { value: cur, suffix };
+    suffix += ".value";
+    cur = cur.value;
   }
-  if (isDtcgDimensionObject(obj)) return true;
-  for (const k of Object.keys(obj)) {
-    if (k !== "value" && !COLOR_META_KEY_RE.test(k)) return false;
-  }
-  return true;
+  const isValue = !isMap(cur) || isDtcgDimensionObject(cur) || (suffix ? isDtcgColorObject(cur) : isDtcgColorInGroup(cur));
+  if (isValue) return { kind: "leaf", value: cur, suffix, strays };
+  if (Object.keys(cur).length === 0) return { kind: "empty", value: cur, suffix, strays };
+  return { kind: "group", value: cur, suffix, ...valueRun, strays };
 }
 
 export function isDtcgLeaf(val) {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
-  if (isDtcgColorInGroup(val) || isDtcgDimensionObject(val)) return true;
-  if (hasOwn(val, "$value")) return true;
-  if (isUnprefixedDtcgLeafCandidate(val)) {
-    const cand = val.value;
-    if (
-      cand === null ||
-      typeof cand !== "object" ||
-      isDtcgColorObject(cand) ||
-      isDtcgDimensionObject(cand) ||
-      hasOwn(cand, "$value") ||
-      isUnprefixedDtcgLeafCandidate(cand)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return hasOwn(val, "$value") || classifyTokenNode(val).kind === "leaf";
 }
 
 export function unwrapDtcgLeaf(val) {
-  let cur = val;
-  let suffix = "";
-  for (let i = 0; i < 8; i++) {
-    if (!cur || typeof cur !== "object" || Array.isArray(cur)) break;
-    if (hasOwn(cur, "$value")) {
-      suffix += ".$value";
-      cur = cur.$value;
-      continue;
-    }
-    if (isDtcgDimensionObject(cur)) break;
-    if (isUnprefixedDtcgLeafCandidate(cur)) {
-      const cand = cur.value;
-      if (
-        cand === null ||
-        typeof cand !== "object" ||
-        isDtcgColorObject(cand) ||
-        isDtcgDimensionObject(cand) ||
-        hasOwn(cand, "$value") ||
-        isUnprefixedDtcgLeafCandidate(cand)
-      ) {
-        suffix += ".value";
-        cur = cand;
-        continue;
-      }
-    }
-    break;
-  }
-  return { value: cur, suffix };
+  const { value, suffix } = classifyTokenNode(val);
+  return { value, suffix };
 }
 
 export function dtcgColorObjectToCssString(val) {
@@ -1640,64 +1651,78 @@ export function dtcgColorObjectToCssString(val) {
   return `color(${cssSpace} ${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
 }
 
-export function flattenTokenLeaves(obj, opts = {}, prefix = "", out = [], depth = 0) {
-  const stopOnDtcgColor = opts.stopOnDtcgColor !== false;
-  if (!obj || typeof obj !== "object" || Array.isArray(obj) || depth > MAX_TOKEN_NESTING_DEPTH) return out;
-  for (const [k, rawV] of Object.entries(obj)) {
-    if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
-    const path = prefix ? `${prefix}.${k}` : k;
-    const { value: v, suffix } = unwrapDtcgLeaf(rawV);
-    if (
-      v !== null &&
-      typeof v === "object" &&
-      !Array.isArray(v) &&
-      !(stopOnDtcgColor && (v === rawV ? isDtcgColorInGroup(v) : isDtcgColorObject(v))) &&
-      !isDtcgDimensionObject(v)
-    ) {
-      flattenTokenLeaves(v, opts, path, out, depth + 1);
-    } else {
-      out.push({ key: path, value: v, lineSuffix: suffix });
+/**
+ * Every node of a token map that is not a group, as `{ kind, key, keys, value }`: `key` is the token's name, `keys` are
+ * the source keys down to its value (with `$value` / `value`), `kind` is `leaf`, `empty` or `invalid` (with a
+ * `reason`). In a group, metadata is a `$`-prefixed name, `extensions`, or a metadata name that holds prose; a role
+ * called `title` or `label` that holds a color is a role. The map itself is always a group.
+ */
+export function walkTokenNodes(obj, key = "", keys = [], out = [], depth = 0) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+  if (depth > MAX_TOKEN_NESTING_DEPTH) {
+    out.push({ kind: "invalid", key, keys, value: obj, reason: `nested deeper than ${MAX_TOKEN_NESTING_DEPTH} levels, which DSAF does not read` });
+    return out;
+  }
+  for (const [k, raw] of Object.entries(obj)) {
+    if (DANGEROUS_KEYS.has(k)) continue;
+    if (TOKEN_META_KEY_RE.test(k) && (k.startsWith("$") || /^extensions$/i.test(k) || !holdsTokenValue(raw))) continue;
+    const name = key ? `${key}.${k}` : k;
+    const node = classifyTokenNode(raw);
+    const valueKeys = [...keys, k, ...node.suffix.split(".").slice(1)];
+    if (node.kind === "group") walkTokenNodes(node.value, name, valueKeys, out, depth + 1);
+    else out.push({ kind: node.kind, key: name, keys: valueKeys, value: node.value });
+    for (const s of node.strays) {
+      out.push({
+        kind: "invalid",
+        key: `${name}.${s.keys.join(".")}`,
+        keys: [...keys, k, ...s.keys],
+        value: s.value,
+        reason: `next to $value, where only metadata can stand, so no token is read from it; move it out of ${name}`,
+      });
     }
   }
   return out;
 }
 
+export const flattenTokenLeaves = (obj) => walkTokenNodes(obj).filter((n) => n.kind === "leaf");
+
 function buildModeColorEntries(colorsObj, keyLineMap) {
-  const flatEntries = flattenTokenLeaves(colorsObj, { stopOnDtcgColor: true });
+  const flatEntries = flattenTokenLeaves(colorsObj);
   const lightEntries = new Map();
   const darkEntries = new Map();
   const defaultEntries = new Map();
 
   let hasLightOrDark = false;
-  for (const { key: k, value: rawItem, lineSuffix } of flatEntries) {
+  for (const { key: k, value: rawItem, keys } of flatEntries) {
     const rawVal = isDtcgColorObject(rawItem) ? dtcgColorObjectToCssString(rawItem) : rawItem;
     if (typeof rawVal !== "string") continue;
-    const val = rawVal.trim();
-    if (!val) continue;
+    const raw = rawVal.trim();
+    if (!raw) continue;
     const lowK = k.toLowerCase();
-    const line = keyLineMap.get(`colors.${k}${lineSuffix}`) || keyLineMap.get(`colors.${k}`) || 1;
+    const line = keyLineMap.get(["colors", ...keys].join(".")) || keyLineMap.get(`colors.${k}`) || 1;
+    const entry = { key: k, raw, line, problem: designMdColorProblem(raw) };
 
-    if (/\blight-dark\s*\(/i.test(val)) {
+    if (/\blight-dark\s*\(/i.test(raw)) {
       hasLightOrDark = true;
-      lightEntries.set(lowK, { key: k, raw: val, line });
-      darkEntries.set(lowK, { key: k, raw: val, line });
+      lightEntries.set(lowK, entry);
+      darkEntries.set(lowK, entry);
       continue;
     }
 
     if (lowK.startsWith("dark.")) {
       hasLightOrDark = true;
-      darkEntries.set(lowK.slice(5), { key: k, raw: val, line });
+      darkEntries.set(lowK.slice(5), entry);
     } else if (lowK.startsWith("dark-")) {
       hasLightOrDark = true;
-      darkEntries.set(lowK.slice(5), { key: k, raw: val, line });
+      darkEntries.set(lowK.slice(5), entry);
     } else if (lowK.startsWith("light.")) {
       hasLightOrDark = true;
-      lightEntries.set(lowK.slice(6), { key: k, raw: val, line });
+      lightEntries.set(lowK.slice(6), entry);
     } else if (lowK.startsWith("light-")) {
       hasLightOrDark = true;
-      lightEntries.set(lowK.slice(6), { key: k, raw: val, line });
+      lightEntries.set(lowK.slice(6), entry);
     } else {
-      defaultEntries.set(lowK, { key: k, raw: val, line });
+      defaultEntries.set(lowK, entry);
     }
   }
 
@@ -1723,7 +1748,7 @@ function lookupColorCandidate(modeMap, candidates, mode) {
         const entry = modeMap.get(v);
         // An invalid color (dsaf/design-md-invalid-color) holds this role: skip the pair rather than measure garbage or
         // silently fall through to another candidate the author did not mean.
-        if (designMdColorProblem(entry.raw)) return { ...entry, invalid: true };
+        if (entry.problem) return { ...entry, invalid: true };
         const rgba = parseCssColorToRgba(entry.raw, mode === "default" ? null : mode);
         if (rgba) return { ...entry, rgba, hex: rgbaToHex(rgba) };
       }
@@ -1815,9 +1840,9 @@ function evaluateContrastPairs(parsed) {
       if (seenPairs.has(sig)) continue;
       seenPairs.add(sig);
 
-      const bgRgb = (bg.rgba[3] ?? 1) >= 0.999 ? [bg.rgba[0], bg.rgba[1], bg.rgba[2]] : compositeOver(bg.rgba, baseFallbackBg);
+      const bgRgb = compositeOver(bg.rgba, baseFallbackBg);
       const fgRgb = compositeOver(fg.rgba, bgRgb);
-      const wcagRatio = Math.floor(wcagContrast(fgRgb, bgRgb) * 100 + 1e-9) / 100;
+      const wcagRatio = contrastRatio(fgRgb, bgRgb);
       const wcagPassNormal = wcagRatio >= 4.5;
       const wcagPassLargeOrUi = wcagRatio >= 3.0;
       const passed = wcagRatio >= spec.minWcag;
@@ -1882,9 +1907,9 @@ function evaluateComponentContrastPairs(parsed) {
       const bgRgba = parseCssColorToRgba(bgRaw, mode === "default" ? null : mode);
       if (!fgRgba || !bgRgba) continue;
       const baseFallbackBg = mode === "dark" ? [11, 17, 32] : [255, 255, 255];
-      const bgRgb = (bgRgba[3] ?? 1) >= 0.999 ? [bgRgba[0], bgRgba[1], bgRgba[2]] : compositeOver(bgRgba, baseFallbackBg);
+      const bgRgb = compositeOver(bgRgba, baseFallbackBg);
       const fgRgb = compositeOver(fgRgba, bgRgb);
-      const wcagRatio = Math.floor(wcagContrast(fgRgb, bgRgb) * 100 + 1e-9) / 100;
+      const wcagRatio = contrastRatio(fgRgb, bgRgb);
       checks.push({
         pair: `component:${name}`,
         label: `Component ${name}`,
@@ -1998,7 +2023,8 @@ function detectInvalidColors(parsed, allLines) {
       }
       const exact = ALIAS_EXACT_RE.exec(s);
       if (exact) {
-        if (/^colors\./.test(exact[1])) return;
+        // A color is judged where it is defined; prose about one (`{colors.description}`) is not judged anywhere else.
+        if (/^colors\./.test(exact[1]) && !(TOKEN_META_KEY_RE.test(exact[1].split(".").pop()) && !holdsTokenValue(resolvedVal))) return;
         if (typeof resolvedVal === "string" && resolvedVal.trim() === s) return; // unresolved: dsaf/dtcg-unresolved-ref
         const unwrappedResolved = unwrapDtcgLeaf(resolvedVal).value;
         const reason =
@@ -2018,21 +2044,15 @@ function detectInvalidColors(parsed, allLines) {
     if (reason) out.push({ path, line: lineOf(linePath, path), value: rawVal, reason });
   };
 
-  const walkColors = (rawNode, resNode, prefix, depth) => {
-    if (depth > MAX_TOKEN_NESTING_DEPTH) return;
-    for (const [k, v] of Object.entries(rawNode)) {
-      if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k) || Array.isArray(v) || v === null) continue;
-      const path = `${prefix}.${k}`;
-      const resV = isMap(resNode) ? resNode[k] : undefined;
-      // Value position: under $value, or the value of an unprefixed DTCG leaf, below the colors root (as
-      // flattenTokenLeaves/unwrapDtcgLeaf read it; the colors map itself is never unwrapped).
-      const inValue = depth > 0 && (k === "$value" || (k === "value" && isUnprefixedDtcgLeafCandidate(rawNode)));
-      const colorValue = inValue ? isDtcgColorObject(v) : isDtcgColorInGroup(v);
-      if (isMap(v) && Object.keys(v).length > 0 && !colorValue) walkColors(v, resV, path, depth + 1);
-      else check(path, v, resV, null);
+  for (const n of isMap(raw.colors) ? walkTokenNodes(raw.colors) : []) {
+    const path = ["colors", ...n.keys].join(".");
+    if (n.kind === "invalid") {
+      out.push({ path, line: lineOf(path), value: n.value, reason: n.reason });
+      continue;
     }
-  };
-  if (isMap(raw.colors)) walkColors(raw.colors, resolvedRoot.colors, "colors", 0);
+    const resolved = classifyTokenNode(n.keys.reduce((node, k) => (isMap(node) && hasOwn(node, k) ? node[k] : undefined), resolvedRoot.colors)).value;
+    check(path, n.value, resolved, null);
+  }
 
   const walkComponent = (rawNode, resNode, prefix, depth) => {
     if (depth > 4) return;
@@ -2062,7 +2082,7 @@ function detectInvalidColors(parsed, allLines) {
 function detectMissingPrimaryColor(parsed) {
   const fmColors = parsed.frontmatter?.colors;
   if (!fmColors || typeof fmColors !== "object" || Array.isArray(fmColors)) return null;
-  const keys = flattenTokenLeaves(fmColors, { stopOnDtcgColor: true }).map((e) => e.key);
+  const keys = flattenTokenLeaves(fmColors).map((e) => e.key);
   if (keys.length === 0) return null;
   if (keys.some((k) => k.split(".").pop().trim().toLowerCase() === "primary")) return null;
   return { line: parsed.keyLineMap.get("colors") || 1, keys };
@@ -2100,7 +2120,7 @@ const OMITTED_ALIASES = {
 };
 
 function evaluateCompleteness(parsed, rawText) {
-  const flatColorEntries = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true });
+  const flatColorEntries = flattenTokenLeaves(parsed.colors);
   const flatColorKeys = flatColorEntries.map((e) => e.key.toLowerCase());
   const flatColorVals = flatColorEntries.map((e) => {
     const v = isDtcgColorObject(e.value) ? dtcgColorObjectToCssString(e.value) : e.value;
@@ -2134,14 +2154,14 @@ function evaluateCompleteness(parsed, rawText) {
         !isDtcgLeaf(parsed.colors.dark)
     );
     const lightFlat = hasLightObj
-      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.light, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
+      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.light).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
       : Object.fromEntries(
           flatColorEntries
             .filter((e) => !/^dark(?:[._-]|$)/i.test(e.key) && !/^light(?:[._-]|$)/i.test(e.key) && !isPrimKey(e.key))
             .map((e) => [e.key, e.value])
         );
     const darkFlat = hasDarkObj
-      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.dark, { stopOnDtcgColor: true }).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
+      ? Object.fromEntries(flattenTokenLeaves(parsed.colors.dark).filter((e) => !isPrimKey(e.key)).map((e) => [e.key, e.value]))
       : Object.fromEntries(
           flatColorEntries
             .filter((e) => /^dark[._-]/i.test(e.key) && !isPrimKey(e.key.replace(/^dark[._-]/i, "")))
@@ -2616,7 +2636,7 @@ const CORE_SEMANTIC_ROLES = new Set([
 
 function detectOrphanedTokens(parsed, rawText) {
   if (!parsed.colors || typeof parsed.colors !== "object" || Object.keys(parsed.colors).length === 0) return [];
-  const flatColors = flattenTokenLeaves(parsed.colors, { stopOnDtcgColor: true });
+  const flatColors = flattenTokenLeaves(parsed.colors);
   const isPrimKey = (k) => /(?:^|[._-])(?:primitives?|palettes?|scales?|raw)(?:$|[._-])/i.test(k);
 
   const referencedFams = new Set(CORE_SEMANTIC_ROLES);
@@ -2643,7 +2663,7 @@ function detectOrphanedTokens(parsed, rawText) {
   const orphans = [];
   const seenKeys = new Set();
 
-  for (const { key: k, value: rawVal, lineSuffix } of flatColors) {
+  for (const { key: k, value: rawVal, keys } of flatColors) {
     const isColorLeaf = typeof rawVal === "string" || (isDtcgColorObject(rawVal) && !dtcgColorValueProblem(rawVal));
     if (!isColorLeaf || isPrimKey(k)) continue;
     const stripped = k.replace(/^(?:dark|light)\./i, "");
@@ -2658,7 +2678,7 @@ function detectOrphanedTokens(parsed, rawText) {
     ) {
       continue;
     }
-    const line = parsed.keyLineMap.get(`colors.${k}${lineSuffix}`) || parsed.keyLineMap.get(`colors.${k}`) || 1;
+    const line = parsed.keyLineMap.get(["colors", ...keys].join(".")) || parsed.keyLineMap.get(`colors.${k}`) || 1;
     orphans.push({ key: k, family: fam, line });
   }
   return orphans;
@@ -2691,24 +2711,26 @@ function detectTokenLikeIgnored(rawFm, keyLineMap) {
   return hits;
 }
 
+// The canonical subject opens the title, after words that only qualify it: `## Discolored print proofs` and
+// `## Migrating old components` are custom sections, which must not be moved as if they were Colors or Components.
+const canonicalTitleRe = (subject) =>
+  new RegExp(`^(?:(?:a|the|our|note|on|core|base|brand|design|global|semantic|verified|visual|light|dark|mode|theme|ui|system|product)\\s+)*(?:${subject})\\b`, "i");
 const CANONICAL_SECTION_RANKS = [
-  { rank: 0, re: /(?:contrast\s+matrix|visual\s+theme|atmosphere|overview|colors?|palette)/i },
-  { rank: 1, re: /(?:light\s*&?\s*dark|state\s+contract|surface\s+roles?)/i },
-  { rank: 2, re: /(?:font\s+substitutes?|typography)/i },
-  { rank: 3, re: /(?:photography\s+geometry|imagery|media\s+geometry)/i },
-  { rank: 4, re: /(?:whitespace\s+philosophy|spacing|spatial)/i },
-  { rank: 5, re: /(?:collapsing\s+strategy|responsive|breakpoints?)/i },
-  { rank: 6, re: /(?:signature\s+components?|components?)/i },
-  { rank: 7, re: /(?:known\s+gaps?)/i },
-  { rank: 8, re: /(?:iteration\s+guide|agent\s+prompt\s+guide)/i },
+  { rank: 0, re: canonicalTitleRe("contrast\\s+(?:matrix|audit)|visual\\s+theme|atmosphere|overview|colors?|palette") },
+  { rank: 1, re: canonicalTitleRe("light\\s*&?\\s*dark|(?:interactive\\s+)?state\\s+contract|surface\\s+roles?") },
+  { rank: 2, re: canonicalTitleRe("font\\s+substitutes?|typography") },
+  { rank: 3, re: canonicalTitleRe("photography\\s+geometry|imagery|media\\s+geometry") },
+  { rank: 4, re: canonicalTitleRe("whitespace\\s+philosophy|spacing|spatial") },
+  { rank: 5, re: canonicalTitleRe("collapsing\\s+strategy|responsive|breakpoints?") },
+  { rank: 6, re: canonicalTitleRe("signature\\s+components?|components?") },
+  { rank: 7, re: canonicalTitleRe("known\\s+gaps?") },
+  { rank: 8, re: canonicalTitleRe("iteration\\s+guide|agent\\s+prompt\\s+guide") },
 ];
 
 function classifySectionRank(title) {
-  const clean = String(title || "").replace(/^\d+[.)]\s+/, "").trim();
-  for (const spec of CANONICAL_SECTION_RANKS) {
-    if (spec.re.test(clean)) return spec.rank;
-  }
-  return null;
+  // Numbering, emoji or other decoration before the first letter is not part of the subject.
+  const clean = String(title || "").replace(/^[^\p{L}]+/u, "");
+  return CANONICAL_SECTION_RANKS.find((spec) => spec.re.test(clean))?.rank ?? null;
 }
 
 function checkSectionOrder(parsed) {
@@ -2741,7 +2763,7 @@ export function fixSectionOrderDetailed(markdownText) {
   // A leading BOM is kept through a reorder (and must not hide frontmatter from splitFrontmatter).
   const bom = rawText.startsWith("\uFEFF") ? "\uFEFF" : "";
   const src = rawText.slice(bom.length).replace(/\r\n/g, "\n");
-  const { hasFrontmatter, yamlLines, bodyText } = splitFrontmatter(src);
+  const { bodyText } = splitFrontmatter(src);
   const lines = bodyText.split("\n");
   const { headingAt, unterminatedComment, unterminatedFence } = scanMarkdownHeadingLines(lines);
   const groups = [];
@@ -2780,8 +2802,8 @@ export function fixSectionOrderDetailed(markdownText) {
     const out = txt.endsWith("\n") ? txt : txt + "\n";
     return bom + (eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out);
   };
-  if (!hasFrontmatter) return { text: finish(bodyOut), refused: false, reason: null };
-  return { text: finish(["---", ...yamlLines, "---", bodyOut].join("\n")), refused: false, reason: null };
+  // The frontmatter is copied as written, with its own terminator (`---` or `...`).
+  return { text: finish(src.slice(0, src.length - bodyText.length) + bodyOut), refused: false, reason: null };
 }
 
 export function fixSectionOrder(markdownText) {
@@ -2881,7 +2903,7 @@ export function auditDesignMd(targetPath, opts = {}) {
   const cvdInputs = [];
   for (const bucket of buildModeColorEntries(parsed.colors, parsed.keyLineMap)) {
     for (const [lowK, entry] of bucket.map.entries()) {
-      if (designMdColorProblem(entry.raw)) continue;
+      if (entry.problem) continue;
       const rgba = parseCssColorToRgba(entry.raw, bucket.mode === "default" ? null : bucket.mode);
       if (rgba && (rgba[3] ?? 1) >= 0.85) {
         cvdInputs.push({ key: lowK, rgb: [rgba[0], rgba[1], rgba[2]], hex: rgbaToHex(rgba), line: entry.line || 1, mode: bucket.mode });
@@ -3309,9 +3331,7 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
       const fgRgba = parseCssColorToRgba(palette[fgKey], modeLabel);
       const bgRgba = parseCssColorToRgba(palette[bgKey], modeLabel);
       if (!fgRgba || !bgRgba) continue;
-      const bgRgb = [bgRgba[0], bgRgba[1], bgRgba[2]];
-      const fgRgb = compositeOver(fgRgba, bgRgb);
-      const ratio = wcagContrast(fgRgb, bgRgb).toFixed(2);
+      const ratio = contrastRatio(compositeOver(fgRgba, bgRgba), bgRgba).toFixed(2);
       verifyRows.push(
         `| ${label} | ${modeLabel} | \`${palette[fgKey]}\` | \`${palette[bgKey]}\` | ${ratio}:1 (req ${req}) |`
       );
@@ -3448,6 +3468,30 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
   return lines.join("\n");
 }
 
+/** Why an entry of buildModeColorEntries cannot be exported, or null. */
+const colorExportProblem = (entry) => entry.problem || (/\{[^{}]+\}/.test(entry.raw) ? "a reference that does not resolve" : null);
+
+/** The `colors` entries an export leaves out, with the reason: a build must not ship them, nor lose them unnoticed. */
+function listUnexportedColors(parsed, rawText) {
+  const sourceReasons = new Map(detectInvalidColors(parsed, String(rawText).replace(/\r\n/g, "\n").split("\n")).map((ic) => [ic.path, ic.reason]));
+  const out = [];
+  for (const n of walkTokenNodes(parsed.colors)) {
+    const path = ["colors", ...n.keys].join(".");
+    const isColor = typeof n.value === "string" || isDtcgColorObject(n.value);
+    const raw = typeof n.value === "string" ? n.value.trim() : "";
+    const reason =
+      n.kind === "invalid"
+        ? n.reason
+        : n.kind === "empty"
+        ? sourceReasons.get(path) || (TOKEN_META_KEY_RE.test(n.key.split(".").pop()) ? null : "it has no value")
+        : isColor
+        ? colorExportProblem({ raw, problem: designMdColorProblem(n.value) })
+        : designMdColorProblem(n.value) || "not a single color value";
+    if (reason) out.push({ path, value: safeToString(n.value).slice(0, 80), reason });
+  }
+  return out;
+}
+
 function buildDesignMdExportObj(parsed) {
   const buckets = buildModeColorEntries(parsed.colors, parsed.keyLineMap);
   const lightBucket = buckets.find((b) => b.mode === "light") || buckets.find((b) => b.mode === "default");
@@ -3474,7 +3518,9 @@ function buildDesignMdExportObj(parsed) {
   const colorGroup = {};
   if (lightBucket) {
     for (const [lowK, entry] of lightBucket.map.entries()) {
-      const darkEntry = darkBucket?.map?.get(lowK);
+      if (colorExportProblem(entry)) continue;
+      const darkCand = darkBucket?.map?.get(lowK);
+      const darkEntry = darkCand && !colorExportProblem(darkCand) ? darkCand : null;
       const tokenObj = {
         $type: "color",
         $value: safeToString(entry.raw),
@@ -3485,7 +3531,7 @@ function buildDesignMdExportObj(parsed) {
   }
   if (darkBucket) {
     for (const [lowK, darkEntry] of darkBucket.map.entries()) {
-      if (lightBucket?.map?.has(lowK)) continue;
+      if (colorExportProblem(darkEntry) || lightBucket?.map?.has(lowK)) continue;
       setNested(colorGroup, normalizeKeySegs(lowK), {
         $type: "color",
         $value: safeToString(darkEntry.raw),
@@ -3494,21 +3540,21 @@ function buildDesignMdExportObj(parsed) {
     }
   }
   const spacingGroup = {};
-  for (const { key: k, value: v } of flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.spacing)) {
     setNested(spacingGroup, normalizeKeySegs(k), {
       $type: "dimension",
       $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
     });
   }
   const roundedGroup = {};
-  for (const { key: k, value: v } of flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.rounded)) {
     setNested(roundedGroup, normalizeKeySegs(k), {
       $type: "dimension",
       $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
     });
   }
   const typoGroup = {};
-  for (const { key: k, value: v } of flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })) {
+  for (const { key: k, value: v } of flattenTokenLeaves(parsed.typography)) {
     const low = k.toLowerCase();
     const $type = low.includes("weight") ? "fontWeight" : low.includes("font") ? "fontFamily" : "dimension";
     setNested(typoGroup, normalizeKeySegs(k), {
@@ -3527,9 +3573,14 @@ function buildDesignMdExportObj(parsed) {
 
 /**
  * Compile `DESIGN.md` tokens into W3C DTCG JSON (`dtcg`), CSS Custom Properties (`css`),
- * or Tailwind CSS v4 `@theme` (`tailwind-v4`).
+ * or Tailwind CSS v4 `@theme` (`tailwind-v4`). Colors that are not usable are left out; exportDesignMdDetailed names them.
  */
 export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {}) {
+  return exportDesignMdDetailed(targetPathOrMarkdown, format, opts).content;
+}
+
+/** `exportDesignMd` as `{ content, skipped }`, where `skipped` lists each color left out as `{ path, value, reason }`. */
+export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", opts = {}) {
   const effFormat = format === undefined || format === null ? "dtcg" : format;
   const cleanFmt = String(effFormat).trim().toLowerCase();
   if (!["dtcg", "css", "tailwind-v4"].includes(cleanFmt)) {
@@ -3539,9 +3590,10 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
     ? String(targetPathOrMarkdown || "")
     : readDesignMdBounded(resolveDesignMdTarget(targetPathOrMarkdown, opts));
   const parsed = parseDesignMd(rawText);
+  const skipped = listUnexportedColors(parsed, rawText);
 
   if (cleanFmt === "dtcg") {
-    return JSON.stringify(buildDesignMdExportObj(parsed), null, 2) + "\n";
+    return { content: JSON.stringify(buildDesignMdExportObj(parsed), null, 2) + "\n", skipped };
   }
 
   const buckets = buildModeColorEntries(parsed.colors, parsed.keyLineMap);
@@ -3569,19 +3621,21 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
     }
     return rawStr.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\${ch.charCodeAt(0).toString(16)} `);
   };
-  const lightColorLines = lightBucket
-    ? [...lightBucket.map.entries()].map(([lowK, e]) => `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`)
-    : [];
-  const darkColorLines = darkBucket
-    ? [...darkBucket.map.entries()].map(([lowK, e]) => `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`)
-    : [];
-  const spacingLines = flattenTokenLeaves(parsed.spacing, { stopOnDtcgColor: true })
+  // cssVal runs on every color first, so an unsafe value still stops the export.
+  const colorLines = (bucket) =>
+    [...(bucket?.map.entries() || [])]
+      .map(([lowK, e]) => [e, `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`])
+      .filter(([e]) => !colorExportProblem(e))
+      .map(([, line]) => line);
+  const lightColorLines = colorLines(lightBucket);
+  const darkColorLines = colorLines(darkBucket);
+  const spacingLines = flattenTokenLeaves(parsed.spacing)
     .filter((e) => isCssExportScalar(e.value))
     .map((e) => `  --spacing-${toSlug(e.key)}: ${cssVal(e.value)};`);
-  const radiusLines = flattenTokenLeaves(parsed.rounded, { stopOnDtcgColor: true })
+  const radiusLines = flattenTokenLeaves(parsed.rounded)
     .filter((e) => isCssExportScalar(e.value))
     .map((e) => `  --radius-${toSlug(e.key)}: ${cssVal(e.value)};`);
-  const typoLines = flattenTokenLeaves(parsed.typography, { stopOnDtcgColor: true })
+  const typoLines = flattenTokenLeaves(parsed.typography)
     .filter((e) => isCssExportScalar(e.value))
     .map((e) => {
       const slug = toSlug(e.key);
@@ -3602,7 +3656,7 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
     if (darkColorLines.length > 0) {
       out.push("", '[data-theme="dark"], .dark {', ...darkColorLines, "}");
     }
-    return out.join("\n") + "\n";
+    return { content: out.join("\n") + "\n", skipped };
   }
 
   // tailwind-v4
@@ -3618,7 +3672,7 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
   if (darkColorLines.length > 0) {
     out.push("", '[data-theme="dark"], .dark {', ...darkColorLines, "}");
   }
-  return out.join("\n") + "\n";
+  return { content: out.join("\n") + "\n", skipped };
 }
 
 /**
@@ -3702,10 +3756,12 @@ async function runSelfTest() {
     DESIGN_MD_MODULE_URL: import.meta.url,
     auditDesignMd,
     checkSectionOrder,
+    classifyTokenNode,
     DESIGN_MD_VERSION,
     diffDesignMd,
     dtcgColorObjectToCssString,
     exportDesignMd,
+    exportDesignMdDetailed,
     fixSectionOrder,
     fixSectionOrderDetailed,
     generateContrastVerifiedDesignMd,
@@ -3722,6 +3778,7 @@ function main() {
     "  node skill/scripts/audit-design-md.mjs <file-or-dir> [--spec-only] [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]",
     "    --spec-only  Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes).",
     "  node skill/scripts/audit-design-md.mjs export <file> [--format dtcg|css|tailwind-v4] [--out <file>] [--help|-h]",
+    "    Colors that are not usable are left out of the export, named on stderr, and make it exit 1.",
     "  node skill/scripts/audit-design-md.mjs diff <base.md> <head.md> [--json] [--fail-on-regression] [--out <file>] [--help|-h]",
     EXIT_CODES_HELP,
   ].join("\n"));
@@ -3767,13 +3824,14 @@ function main() {
         if (values.out !== undefined) {
           assertWritableOutputFile(values.out, "--out", { rootDir });
         }
-        const outText = exportDesignMd(positionals[0], values.format ?? "dtcg", { containmentRoot: rootDir });
+        const { content: outText, skipped } = exportDesignMdDetailed(positionals[0], values.format ?? "dtcg", { containmentRoot: rootDir });
         if (values.out) {
           writeValidatedOutputFile(values.out, outText, { label: "--out", rootDir });
         } else {
           process.stdout.write(outText);
         }
-        process.exit(0);
+        for (const sk of skipped) console.error(`Error: not exported: ${escCtl(sk.path)} = ${escCtl(sk.value)} (${escCtl(sk.reason)}).`);
+        process.exit(skipped.length > 0 ? 1 : 0);
       } catch (err) {
         console.error(`ERROR: ${safeErr(err)}`);
         process.exit(errorExitCode(err));

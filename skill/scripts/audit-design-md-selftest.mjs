@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseCssColorToRgba } from "./audit-tokens.mjs";
+import { contrastRatio, parseCssColorToRgba } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
@@ -19,10 +19,12 @@ export function runSelfTest({
   DESIGN_MD_MODULE_URL,
   auditDesignMd,
   checkSectionOrder,
+  classifyTokenNode,
   DESIGN_MD_VERSION,
   diffDesignMd,
   dtcgColorObjectToCssString,
   exportDesignMd,
+  exportDesignMdDetailed,
   fixSectionOrder,
   fixSectionOrderDetailed,
   generateContrastVerifiedDesignMd,
@@ -360,14 +362,16 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     );
     for (const fmt of ["css", "tailwind-v4"]) {
       const ctlExp = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", fmt], { encoding: "utf8" });
-      assert.equal(ctlExp.status, 0, `ctl export failed: ${ctlExp.stderr}`);
-      assert.match(ctlExp.stdout, /::error::/, "fixture must reach the export");
+      // The color is not a color, so it is left out and named (R14-tokens-11); the spacing value carries the check.
+      assert.equal(ctlExp.status, 1, `ctl export names the unusable color: ${ctlExp.stderr}`);
+      assert.match(ctlExp.stderr, /^Error: not exported: colors\.primary = [^\n\u001b]*::error::x/m);
+      assert.match(ctlExp.stdout, /::warning::/, "fixture must reach the export");
       assert.doesNotMatch(ctlExp.stdout, /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m, `${fmt} export must not emit raw control characters`);
     }
     const ctlOut = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", "css", "--out", join(ctlDir, "o.css")], { encoding: "utf8" });
-    assert.equal(ctlOut.status, 0, `export --out failed: ${ctlOut.stderr}`);
+    assert.equal(ctlOut.status, 1, `export --out names the unusable color: ${ctlOut.stderr}`);
     assert.equal(ctlOut.stdout, "", "export --out must not echo the export to stdout");
-    assert.match(readFileSync(join(ctlDir, "o.css"), "utf8"), /--color-primary: #ffffff\\a ::error::x \\1b \[31mRED;/);
+    assert.match(readFileSync(join(ctlDir, "o.css"), "utf8"), /--spacing-sm: 4px\\a ::warning::y;/);
 
     // Security: --fix-order and the standalone audit refuse a DESIGN.md symlink that resolves outside the workspace.
     const linkRepo = join(scratch, "link-repo");
@@ -1133,6 +1137,78 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(s72ePar, ["---", "colors:", "  light:", '    primary: "#14243D"', '    background: "#F7F8FA"', "  dark:", '    colorSpace: "srgb"', "    components: [0.1, 0.1, 0.1]", "---", "# Parity Object", ""].join("\n"));
       const s72eParMsgs = auditDesignMd(s72ePar).findings.map((f) => f.message).join("\n");
       assert.doesNotMatch(s72eParMsgs, /Dark palette missing keys/, `S-72e: a dark DTCG color object is not a palette for parity:\n${s72eParMsgs}`);
+
+      // R14-tokens-10: one decision on what a node is. In a group a metadata name that holds a design value is a role; it is
+      // metadata when it holds prose, in a token, or with a `$`. Nothing but metadata stands next to $value.
+      const r14Dm = (name, yaml, body = "# T\n") => {
+        const p = join(scratch, `r14-${name}-DESIGN.md`);
+        writeFileSync(p, ["---", ...yaml, "---", body].join("\n"));
+        const invalid = auditDesignMd(p).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
+        return { p, invalid: invalid.map((f) => f.path), findings: invalid, css: exportDesignMdDetailed(p, "css"), dtcg: exportDesignMdDetailed(p, "dtcg") };
+      };
+      const r14Meta = r14Dm("meta-roles", [
+        "colors:",
+        '  description: "Our palette"',
+        '  canvas: "#FFFFFF"',
+        '  title: "#EEEEEE"',
+        '  label: "#zzzzzz"',
+        "  role: #112233",
+        "  type:",
+        '    primary: "#222222"',
+        "  extensions:",
+        '    vendor: "#010101"',
+        "  ink:",
+        '    value: "#0F172A"',
+        '    label: "#ABCDEF"',
+      ]);
+      assert.deepEqual(r14Meta.invalid, ["colors.label"], "R14-tokens-10: a bad color under a metadata name in a group is reported");
+      assert.match(r14Meta.css.content, /--color-title: #EEEEEE;\n {2}--color-role: #112233;\n {2}--color-type-primary: #222222;\n {2}--color-ink: #0F172A;/);
+      assert.doesNotMatch(r14Meta.css.content, /description|vendor|label|ABCDEF/i, "R14-tokens-10 control: prose and a token's metadata are not roles");
+      assert.deepEqual(r14Meta.css.skipped.map((s) => s.path), ["colors.label"]);
+      const r14TitleContrast = r14Dm("title-contrast", ["typography:", "  title:", "    fontSize: 20px", "colors:", '  canvas: "#FFFFFF"', '  on-surface: "{colors.title}"', '  title: "#EEEEEE"']);
+      assert.match(r14TitleContrast.css.content, /--color-title: #EEEEEE;[^]*--typography-title-fontsize: 20px;/, "R14-tokens-10: a typography role named title is exported");
+      assert.ok(auditDesignMd(r14TitleContrast.p).contrast.checks.some((c) => c.fgHex === "#eeeeee" && !c.passed), "R14-tokens-10: an alias to it is contrast-checked");
+
+      const r14Stray = r14Dm("stray", ["colors:", '  canvas: "#FFFFFF"', "  on-surface:", '    $value: "#0F172A"', '    title: "Ink"', '    muted: "#EEEEEE"', '  copy: "{colors.on-surface}"']);
+      assert.deepEqual(r14Stray.invalid, ["colors.on-surface.muted"], "R14-tokens-10: a role next to $value is reported where it stands, and only there");
+      assert.match(r14Stray.findings[0].message, /next to \$value/);
+      assert.match(r14Stray.css.content, /--color-on-surface: #0F172A;\n {2}--color-copy: #0F172A;/);
+      assert.deepEqual(r14Stray.css.skipped.map((s) => s.path), ["colors.on-surface.muted"]);
+      assert.deepEqual(r14Dm("prose-ref", ["colors:", '  description: "Our palette"', '  primary: "{colors.description}"']).invalid, ["colors.primary"], "R14-tokens-10: a reference to prose is not a color");
+
+      // Depth counts groups, for validation and export alike, and a level too deep is reported instead of dropped.
+      const nest = (n, leaf) => ["colors:", ...Array.from({ length: n }, (_, i) => `${"  ".repeat(i + 1)}g:`), ...leaf.map((l) => "  ".repeat(n + 1) + l)];
+      const deepOk = r14Dm("depth-ok", nest(12, ["$value:", "  $value:", '    $value: "#zzzzzz"']));
+      assert.equal(deepOk.invalid.length, 1, "R14-tokens-10: $value levels do not use up the depth");
+      const deepBad = r14Dm("depth-over", nest(24, ['ink: "#0F172A"']));
+      assert.equal(deepBad.invalid.length, 1);
+      assert.equal(deepBad.css.skipped.length, 1);
+      assert.match(deepBad.css.skipped[0].reason, /nested deeper than 20 levels/);
+      assert.equal(classifyTokenNode(Array.from({ length: 60 }).reduce((v) => ({ value: v }), { a: "#fff" })).kind, "group", "R14-tokens-10: a long value chain is read in linear time");
+
+      // R14-tokens-11: a value the audit rejects is never written; the export says what it left out and exits 1.
+      const r14Bad = r14Dm("export-bad", ["colors:", '  canvas: "#FFFFFF"', '  on-surface: "#zzzzzz"', "  dark:", '    canvas: "#12"']);
+      assert.doesNotMatch(r14Bad.dtcg.content + r14Bad.css.content, /zzzzzz|#12\b/);
+      assert.deepEqual(r14Bad.dtcg.skipped.map((s) => s.path), ["colors.on-surface", "colors.dark.canvas"]);
+      const r14Lost = exportDesignMdDetailed('---\ncolors:\n  lost: "{colors.nope}"\n---\n', "dtcg", { markdown: true });
+      assert.deepEqual([r14Lost.content.trim(), r14Lost.skipped.map((s) => s.reason)], ["{}", ["a reference that does not resolve"]]);
+      const r14BadCli = spawnSync(process.execPath, [selfScript, "export", r14Bad.p, "--format", "dtcg"], { encoding: "utf8" });
+      assert.equal(r14BadCli.status, 1);
+      assert.match(r14BadCli.stderr, /not exported: colors\.on-surface = #zzzzzz/);
+      assert.equal(JSON.parse(r14BadCli.stdout).color.canvas.$value, "#FFFFFF");
+
+      // R14-tokens-12: only a title that opens with a canonical subject is a canonical section, and the frontmatter keeps
+      // its own terminator.
+      const r14Order = ["---", "name: X", "...", "# X", "", "## Overview", "o", "", "## Spacing", "s", "", "## Discolored print proofs", "d", "", "## 🎨 Typography", "t", "", "## Webcomponents release notes", "w", ""].join("\n");
+      assert.equal(
+        fixSectionOrder(r14Order),
+        ["---", "name: X", "...", "# X", "", "## Overview", "o", "", "## 🎨 Typography", "t", "", "## Webcomponents release notes", "w", "", "## Spacing", "s", "", "## Discolored print proofs", "d", ""].join("\n"),
+        "R14-tokens-12: custom sections travel with the section before them"
+      );
+
+      // R14-tokens-2: DESIGN.md contrast measures a wide-gamut color by its luminance, not by its clipped hex.
+      const r14Wide = r14Dm("wide", ["colors:", '  canvas: "#ffffff"', '  ink: "color(display-p3 0 0.533 0)"']);
+      assert.equal(auditDesignMd(r14Wide.p).contrast.checks.find((c) => c.pair === "body-ink-on-canvas").wcagRatio, contrastRatio(parseCssColorToRgba("color(display-p3 0 0.533 0)"), [255, 255, 255]));
 
       // S-73: diffDesignMd regression parity with auditDesignMd.passed (blocking floor vs experimental floor)
       const s73ExpPath = join(scratch, "s73-exp-DESIGN.md");

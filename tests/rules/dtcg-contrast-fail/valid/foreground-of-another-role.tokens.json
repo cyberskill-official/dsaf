@@ -1,0 +1,18 @@
+{
+  "$description": "primary-foreground is text on primary, not on the page: white on white is not a pair.",
+  "color": {
+    "$type": "color",
+    "background": {
+      "$value": "#ffffff"
+    },
+    "foreground": {
+      "$value": "#0a0a0a"
+    },
+    "primary": {
+      "$value": "#1d4ed8"
+    },
+    "primary-foreground": {
+      "$value": "#ffffff"
+    }
+  }
+}

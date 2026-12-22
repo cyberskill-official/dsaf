@@ -7,7 +7,9 @@
  *   2. exactly one token has that value (no guessing between tokens that share it);
  *   3. the token is a CSS custom property defined once in the project, at global scope (`:root`, `html`, `:host`,
  *      Tailwind `@theme`), to a static color: a token that a theme block, media query, inline style or script
- *      redefines can equal the literal in one theme and differ in another;
+ *      redefines can equal the literal in one theme and differ in another. A token of another file is written as
+ *      `var(--token, <literal>)`, since that file may not be loaded on the same page, and a `:host` token only counts
+ *      in the file that defines it;
  *   4. the literal is a value component of a real property declaration in a stylesheet or a `<style>` block, outside
  *      strings, comments, `url()`, `var()` fallbacks, token or theme blocks, and arguments of functions other than
  *      CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` (Sass/Less functions such as `darken()`,
@@ -262,7 +264,7 @@ function skipBraceExprInTag(s, openIdx) {
   return s.length;
 }
 
-function extractStyleOpenTagLang(openTag, { braceExprs = false, mustacheExprs = false } = {}) {
+export function extractStyleOpenTagLang(openTag, { braceExprs = false, mustacheExprs = false } = {}) {
   const s = String(openTag || "");
   let i = 0;
   while (i < s.length && s[i] !== "<") i++;
@@ -1074,12 +1076,13 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
 /**
  * Token-level verdict (rules 1 to 3) for one color finding.
  *   names:       token names with the finding's value (exact candidates, or the near token and its equal-valued twins)
- *   defsOf(name) -> [{ value, scope }]  CSS custom-property definitions found in stylesheets and <style> blocks
+ *   literal, file                       the literal to replace and the file it is in
+ *   defsOf(name) -> [{ value, scope, file }]  CSS custom-property definitions found in stylesheets and <style> blocks
  *   scriptDefsOf(name) -> number        definitions set from markup or script (inline style, style objects, CSS-in-JS)
  *   dtcgModesOf(path) -> number         distinct values a DTCG token has across modes
  *   isStaticColor(value) -> boolean
  */
-export function tokenFixTokenVerdict({ names, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor }) {
+export function tokenFixTokenVerdict({ names, literal, file, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor }) {
   const cssNames = new Map();
   const cssByLower = new Map();
   const others = [];
@@ -1129,7 +1132,13 @@ export function tokenFixTokenVerdict({ names, defsOf, scriptDefsOf, dtcgModesOf,
   if (!isStaticColor(def.value)) {
     return { safe: false, token, reason: `${token} is not a static color (${String(def.value).slice(0, 40)})` };
   }
-  return { safe: true, token, replacement: `var(${token})` };
+  if (def.file === file) return { safe: true, token, replacement: `var(${token})` };
+  // Another file: nothing shows that a page loads both (two bundles, two packages), so the literal stays as the fallback.
+  // A `:host` token exists only inside its own shadow tree.
+  if (def.scope.split("\u0001").at(-1).split(",").every((sel) => /^:host$/i.test(sel.trim()))) {
+    return { safe: false, token, reason: `${token} is defined under :host in ${def.file || "another file"}, so only that component can read it` };
+  }
+  return { safe: true, token, replacement: `var(${token}, ${literal})` };
 }
 
 /** `:root`, `html`, `:host` (also inside `@layer`) or Tailwind `@theme` / `@theme static`. */

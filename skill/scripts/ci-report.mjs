@@ -310,7 +310,14 @@ export const LEGACY_RULE_CATALOG = {
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1).",
-    help: "Adjust light/dark semantic token contrast to >= 4.5:1.",
+    help: "Adjust light/dark semantic token contrast to >= 4.5:1. A pair counts when its names or a declaration show it is used: on-<role> text on that role, the same component, text for the page on the page or a plain surface, or $extensions \"world.cyberskill.dsaf\".contrastWith.",
+  },
+  "dsaf/dtcg-contrast-possible": {
+    id: "dsaf/dtcg-contrast-possible",
+    tier: "finish",
+    defaultLevel: "note",
+    shortDescription: "Text token is below 4.5:1 on surface tokens that nothing shows it is used on.",
+    help: "Check whether the text is drawn on the listed surfaces. Declare a pair that is: name the text on-<role>, or list the surface under $extensions \"world.cyberskill.dsaf\".contrastWith; it is then checked as dsaf/dtcg-contrast-fail.",
   },
   "dsaf/dtcg-invalid-color": {
     id: "dsaf/dtcg-invalid-color",
@@ -344,8 +351,8 @@ export const LEGACY_RULE_CATALOG = {
     id: "dsaf/dtcg-invalid-composite",
     tier: "floor",
     defaultLevel: "error",
-    shortDescription: "DTCG composite token has a missing or wrongly typed sub-value.",
-    help: "Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.",
+    shortDescription: "DTCG composite, duration, cubicBezier, number or fontFamily token has a missing or wrongly typed value.",
+    help: "Give duration tokens a number with the unit ms or s, cubicBezier tokens four numbers (the first and third from 0 to 1), number tokens a JSON number. Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.",
   },
   "dsaf/no-transition-all": {
     id: "dsaf/no-transition-all",
@@ -16841,6 +16848,7 @@ function appendDensePayloadSections(lines, payload) {
     for (const rawLine of content.split(/\r?\n/)) {
       if (rawLine) lines.push(`EXPORT|${denseOneLine(rawLine)}`);
     }
+    for (const sk of payload.skipped || []) lines.push(`NOT_EXPORTED|${denseOneLine(sk.path)}|${denseOneLine(sk.reason)}`);
   }
   if (payload.schema === "dsaf-design-md-diff/1") {
     const t = payload.tokens || {};

@@ -6,7 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
-import { assertConfigRespectsLocks, effectiveConfigHash, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
+import { assertConfigRespectsLocks, effectiveConfigHash, EXTERNAL_VAR_PREFIXES_EXPECTED, isExternalVarPrefixList, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
@@ -94,6 +94,9 @@ export function audit(target = ".", options = {}) {
     }
     if (opts.config.trustVendoredMarkers !== undefined && typeof opts.config.trustVendoredMarkers !== "boolean") {
       throw new Error("Audit option 'config.trustVendoredMarkers' must be a boolean when provided.");
+    }
+    if (opts.config.externalVarPrefixes !== undefined && !isExternalVarPrefixList(opts.config.externalVarPrefixes)) {
+      throw new Error(`Audit option 'config.externalVarPrefixes' ${EXTERNAL_VAR_PREFIXES_EXPECTED} when provided.`);
     }
     if (opts.config.lowerStoryFloor !== undefined && typeof opts.config.lowerStoryFloor !== "boolean") {
       throw new Error("Audit option 'config.lowerStoryFloor' must be a boolean when provided.");

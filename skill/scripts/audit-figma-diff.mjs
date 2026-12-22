@@ -15,7 +15,7 @@ import { hasDesignTokenEvidence } from "./recon.mjs";
 import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, findBalancedCssParenEndSkippingComments, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, stripCssComments, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
-import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
+import { parseDesignMd, readDesignMdBounded, walkTokenNodes } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
@@ -6189,50 +6189,14 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
   return null;
 }
 
-const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
-
-function flattenDesignMdSection(obj, prefix = "", out = []) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
-  for (const [k, v] of Object.entries(obj)) {
-    if (DANGEROUS_OBJ_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
-    const nextPath = prefix ? `${prefix}.${k}` : k;
-    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-      if (isW3cStructuredValueObj(v)) {
-        out.push({ rawKey: nextPath, value: v });
-        continue;
-      }
-      if (hasOwn(v, "$value") || hasOwn(v, "value")) {
-        const unwrapped = hasOwn(v, "$value") ? v.$value : v.value;
-        if (unwrapped !== null && typeof unwrapped === "object" && !Array.isArray(unwrapped)) {
-          if (isW3cStructuredValueObj(unwrapped)) {
-            out.push({ rawKey: nextPath, value: unwrapped });
-          } else {
-            flattenDesignMdSection(unwrapped, nextPath, out);
-          }
-        } else if (unwrapped !== undefined && unwrapped !== null && String(unwrapped).trim() !== "") {
-          out.push({ rawKey: nextPath, value: String(unwrapped) });
-        }
-        for (const [sk, sv] of Object.entries(v)) {
-          if (
-            DANGEROUS_OBJ_KEYS.has(sk) ||
-            COLOR_META_KEY_RE.test(sk) ||
-            sk === "$value" ||
-            sk === "value" ||
-            sk.startsWith("$")
-          ) {
-            continue;
-          }
-          flattenDesignMdSection({ [sk]: sv }, nextPath, out);
-        }
-        continue;
-      }
-      flattenDesignMdSection(v, nextPath, out);
-    } else if (v !== undefined && v !== null && String(v).trim() !== "") {
-      out.push({ rawKey: nextPath, value: String(v) });
-    }
-  }
-  return out;
-}
+// The DESIGN.md audit decides what is a token, a group or metadata (walkTokenNodes). A role next to a `$value`, which that
+// audit reports, is still compared here.
+const flattenDesignMdSection = (obj) =>
+  walkTokenNodes(obj).flatMap(({ key, value }) => {
+    if (isW3cStructuredValueObj(value)) return [{ rawKey: key, value }];
+    if (value === undefined || value === null || (typeof value === "object" && !Array.isArray(value)) || String(value).trim() === "") return [];
+    return [{ rawKey: key, value: String(value) }];
+  });
 
 function isComparableColorRadiusSpacingKey(keyStr, valStr = null) {
   const ck = canonKey(normalizeKey(keyStr));

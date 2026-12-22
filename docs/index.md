@@ -200,7 +200,7 @@ See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, stric
 
 | Version | Scope | Channel |
 |---|---|---|
-| **v2026.12.15** | **172 audit rules** (`91` Floor, `63` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Latest (`latest`) |
+| **v2026.12.15** | **173 audit rules** (`91` Floor, `63` Reflex, `19` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Latest (`latest`) |
 
 <p class="dsaf-link-row"><a href="https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md">Read the full changelog in Release Notes</a></p>
 

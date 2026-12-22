@@ -74,7 +74,7 @@ This is a regression check, not an accuracy estimate for pages DSAF has not seen
 
 The suites above measure accessibility. This one measures design-system drift detection, the main thing DSAF is for. `benchmarks/design-system/` holds a labelled corpus of one-defect fixture files and clean controls, a zero-dependency runner that scores the working-tree CLI on it, and a ratchet (`run.mjs --check`, in the `accuracy` CI job) that fails when a task detects fewer defects, a detected case is missed, or a clean control starts being flagged. The rubric, the label rules and the corpus limits are in [benchmarks/design-system/README.md](https://github.com/cyberskill-official/dsaf/blob/main/benchmarks/design-system/README.md).
 
-Tasks: T1 hard-coded color, spacing, type size, radius, z-index and `!important` in stylesheets and CSS-in-JS (28 defects, 18 clean controls); T2 Tailwind arbitrary values (7, 4); T3 static accessibility in JSX, HTML, Vue and Svelte (40, 26); T4 W3C DTCG token file validation (8, 4); T5 counting design-system component instances against raw HTML elements; T7 DESIGN.md lint (6, 1). Strict scoring counts warning-level findings and above (DSAF Floor and Reflex); loose scoring also counts notes.
+Tasks: T1 hard-coded color, spacing, type size, radius, z-index and `!important` in stylesheets and CSS-in-JS (28 defects, 18 clean controls); T2 Tailwind arbitrary values (7, 4); T3 static accessibility in JSX, HTML, Vue and Svelte (40, 26); T4 W3C DTCG token file validation (8, 5); T5 counting design-system component instances against raw HTML elements; T7 DESIGN.md lint (6, 1). Strict scoring counts warning-level findings and above (DSAF Floor and Reflex); loose scoring also counts notes.
 
 ### DSAF on this release line
 
@@ -85,7 +85,7 @@ From `benchmarks/design-system/scorecard.json`, strict scoring:
 | T1 token drift | 27 of 28 | 0 of 18 | `t1-e05` (negative off-scale margin) |
 | T2 Tailwind arbitrary values | 7 of 7 | 0 of 4 | none |
 | T3 static accessibility | 40 of 40 | 0 of 26 | none |
-| T4 DTCG token files | 8 of 8 | 0 of 4 | none |
+| T4 DTCG token files | 8 of 8 | 0 of 5 (1 of 5 loose) | none; the loose one is a `dsaf/dtcg-contrast-possible` note on `t4-c05` |
 | T5 component adoption | 9 of 9 instances, 7 of 7 raw elements | n/a | none |
 | T7 DESIGN.md lint | 4 of 6 (6 of 6 loose) | 0 of 1 | `t7-d04`, `t7-d05` (section order and duplicate sections are reported as notes) |
 

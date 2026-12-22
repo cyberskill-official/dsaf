@@ -297,6 +297,7 @@ export const CHANGED_LINES_JSON_FILE_LEVEL_RULES = new Set([
   "dsaf/dtcg-invalid-font-weight",
   "dsaf/dtcg-invalid-composite",
   "dsaf/dtcg-contrast-fail",
+  "dsaf/dtcg-contrast-possible",
   "dsaf/token-skeleton-contrast",
   "dsaf/token-syntax-contrast",
   "dsaf/token-cvd-indistinct",

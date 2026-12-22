@@ -5741,6 +5741,10 @@ spacing:
         );
         const s58DangerMissing = s58Cmp.designMdDrift.missingInDesignMd.filter((x) => /color\.danger$/.test(x.key));
         assert.equal(s58DangerMissing.length, 1, "S-58 control: truly missing color.danger must be reported once");
+        // R14-tokens-10: the DESIGN.md audit's classifier reads the file, so a role named `title` is compared and prose is not.
+        writeFileSync(s58Dm, '---\ncolors:\n  description: "Palette"\n  title: "#123456"\n  primary: "#1d4ed8"\n---\n');
+        const r14Drift = compareVertices({ figmaPath: s58Fig, tokensArg: join(s58Dir, "tokens"), designMdPath: s58Dm }).designMdDrift;
+        assert.deepEqual([r14Drift.checkedCount, r14Drift.missingInCode.map((x) => x.key)], [2, ["colors.title"]]);
       }
 
       // S-59: wrapper prefix (semantic/theme/primitive) on Defined vs unprefixed Figma & Shipped

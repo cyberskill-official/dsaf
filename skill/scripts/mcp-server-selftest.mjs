@@ -769,7 +769,7 @@ export async function runMcpSelfTest({
       assert.ok(nearDefault.manualSkipped.some((m) => /near match .*--allow-near/.test(m.reason)), "near match is listed with the opt-in");
       const nearOn = await previewNear({ allowNear: true });
       assert.equal(nearPatches(nearOn).length, 1, "allowNear: true plans the near match");
-      assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand\) \(near token match\)/);
+      assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand, #1e4ed9\) \(near token match\)/);
       assert.equal(readFileSync(join(nearDir, "app.css"), "utf8"), nearCss, "dsaf_fix_preview never writes");
     }
 

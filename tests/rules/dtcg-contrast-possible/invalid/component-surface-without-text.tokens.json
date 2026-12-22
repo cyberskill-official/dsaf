@@ -1,0 +1,17 @@
+{
+  "$description": "The tooltip has a surface but no text of its own; page text on it is only a possible pair.",
+  "color": {
+    "$type": "color",
+    "bg": {
+      "$value": "#ffffff"
+    },
+    "text": {
+      "$value": "#111111"
+    },
+    "tooltip": {
+      "bg": {
+        "$value": "#111111"
+      }
+    }
+  }
+}

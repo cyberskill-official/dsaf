@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-15",
+  "date": "2026-12-22",
   "corpusLabelled": "2026-12-12",
   "tasks": {
     "T1": {
@@ -167,7 +167,7 @@
         "detected": 8,
         "locatable": 8,
         "located": 6,
-        "clean": 4,
+        "clean": 5,
         "falsePositives": 0,
         "noise": 0,
         "detectedCases": ["t4-d01","t4-d02","t4-d03","t4-d04","t4-d05","t4-d06","t4-d07","t4-d08"],
@@ -178,7 +178,7 @@
           "core": {
             "defects": 8,
             "detected": 8,
-            "clean": 4,
+            "clean": 5,
             "falsePositives": 0
           }
         }
@@ -188,19 +188,19 @@
         "detected": 8,
         "locatable": 8,
         "located": 6,
-        "clean": 4,
-        "falsePositives": 0,
-        "noise": 0,
+        "clean": 5,
+        "falsePositives": 1,
+        "noise": 3,
         "detectedCases": ["t4-d01","t4-d02","t4-d03","t4-d04","t4-d05","t4-d06","t4-d07","t4-d08"],
         "missed": [],
-        "falsePositiveCases": [],
+        "falsePositiveCases": ["t4-c05"],
         "contested": [],
         "sets": {
           "core": {
             "defects": 8,
             "detected": 8,
-            "clean": 4,
-            "falsePositives": 0
+            "clean": 5,
+            "falsePositives": 1
           }
         }
       },

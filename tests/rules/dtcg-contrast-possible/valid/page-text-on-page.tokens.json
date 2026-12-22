@@ -1,0 +1,19 @@
+{
+  "$description": "A failing pair that the names show to be used is dsaf/dtcg-contrast-fail, not a possible pair.",
+  "color": {
+    "$type": "color",
+    "text": {
+      "muted": {
+        "$value": "#9ca3af"
+      }
+    },
+    "surface": {
+      "default": {
+        "$value": "#ffffff"
+      },
+      "raised": {
+        "$value": "#f9fafb"
+      }
+    }
+  }
+}

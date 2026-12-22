@@ -14,6 +14,7 @@
  *   "gateVendored": false,                  // true: vendored and generated files gate like authored code
  *   "trustVendoredMarkers": false,          // true: a marker a file carries (DO NOT EDIT, @generated) lowers its Floor findings too
  *   "lowerStoryFloor": false,               // true: Floor findings in story and example files are reported at Reflex too
+ *   "externalVarPrefixes": ["--acme-"],     // CSS custom properties that a stylesheet outside the project defines
  *   "maxFileSize": 2000000,
  *   "locked": ["profile", "dsaf/a11y-image-alt"],  // a config that extends this one may not change these
  *   "customRules": [ { "id": "custom/no-margin-left", "message": "...", "level": "warn",
@@ -38,7 +39,10 @@ import { DSAF_VERSION } from "./version.mjs";
 
 export const CONFIG_VERSION = DSAF_VERSION;
 export const CONFIG_FILE = "dsaf.config.json";
-const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"];
+/** `externalVarPrefixes`: whole name segments (`--acme-`), so that `--b` cannot hide every `--brand-*` token. */
+export const isExternalVarPrefixList = (v) => Array.isArray(v) && v.every((x) => typeof x === "string" && /^--\w[\w-]*[-_]$/.test(x));
+export const EXTERNAL_VAR_PREFIXES_EXPECTED = 'must be an array of custom property prefixes such as "--acme-" (starting with "--" and ending with "-" or "_")';
+const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 const LEVELS = ["off", "warn", "error"];
 
@@ -161,6 +165,7 @@ function readOne(file) {
   if (json.gateVendored !== undefined && typeof json.gateVendored !== "boolean") fail(file, `"gateVendored" must be true or false`);
   if (json.trustVendoredMarkers !== undefined && typeof json.trustVendoredMarkers !== "boolean") fail(file, `"trustVendoredMarkers" must be true or false`);
   if (json.lowerStoryFloor !== undefined && typeof json.lowerStoryFloor !== "boolean") fail(file, `"lowerStoryFloor" must be true or false`);
+  if (json.externalVarPrefixes !== undefined && !isExternalVarPrefixList(json.externalVarPrefixes)) fail(file, `"externalVarPrefixes" ${EXTERNAL_VAR_PREFIXES_EXPECTED}`);
   if (json.maxFileSize !== undefined && !(Number.isInteger(json.maxFileSize) && json.maxFileSize >= 0)) fail(file, `"maxFileSize" must be a whole number of bytes`);
   if (json.customRules !== undefined) json.customRules = validateCustomRules(json.customRules, (msg) => fail(file, msg));
   return json;
@@ -208,7 +213,7 @@ function assertLocks(cand, base, file) {
   for (const name of base.locked) {
     const by = Object.prototype.hasOwnProperty.call(base.lockedBy || {}, name) ? base.lockedBy[name] : "config";
     if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
-    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "vendored"]) {
+    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes", "vendored"]) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
     const baseCustom = Array.isArray(base.customRules) ? base.customRules : [];
@@ -267,7 +272,7 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
       }
       continue;
     }
-    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "vendored"].includes(name)) {
+    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes", "vendored"].includes(name)) {
       const valOf = (obj) => (name === "ignores" || name === "vendored" ? (Array.isArray(obj?.[name]) ? obj[name] : []) : obj?.[name]);
       if (JSON.stringify(valOf(candidateCfg)) !== JSON.stringify(valOf(lockedBaseCfg))) {
         fail(label, `"${name}" is locked by ${by}`);
@@ -290,7 +295,7 @@ function siblingView(a, b) {
   const extra = (a.ignores || []).filter((g) => !(b.ignores || []).includes(g));
   const extraVendored = (a.vendored || []).filter((g) => !(b.vendored || []).includes(g));
   return {
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
+    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
     rules: a.rules,
     ignores: extra.length > 0 ? extra : undefined,
     vendored: extraVendored.length > 0 ? extraVendored : undefined,
@@ -405,7 +410,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     // earlier parent set does not survive under a later parent's lock unless that parent sets the name itself.
     assertLocks(siblingView(parent, merged), merged, file);
     const survives = siblingView(merged, parent);
-    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"]) if (parent[k] !== undefined) delete survives[k];
+    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"]) if (parent[k] !== undefined) delete survives[k];
     survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => !Object.prototype.hasOwnProperty.call(parent.rules, id)));
     assertLocks(survives, parent, file);
     // Custom rules merge by id; a later parent may not redefine one an earlier parent locked.
@@ -439,7 +444,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   const allVendored = appendUniqueGlobs(merged.vendored, merged.vendoredDirs, ownVendored, ownVendored.map(() => ownDir));
   const out = {
     ...merged,
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
+    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
     rules: { ...merged.rules, ...(own.rules || {}) },
     customRules: allCustom,
     customRuleDirs: customRuleDirsOf(allCustom, [merged.customRules, merged.customRuleDirs], [ownCustom, ownCustom.map(() => ownDir)]),
@@ -512,6 +517,7 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
+    ...(c.externalVarPrefixes?.length > 0 ? { externalVarPrefixes: [...c.externalVarPrefixes] } : {}),
     locked: [...c.locked].sort(),
     // Present only when some config declares custom rules, so the hash of every other config is unchanged.
     ...(c.customRules.length > 0 ? { customRules: withBases(c.customRules, c.customRuleDirs) } : {}),
@@ -718,6 +724,7 @@ export function effectiveConfigHash(config) {
     ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
+    ...(c.externalVarPrefixes?.length > 0 ? { externalVarPrefixes: [...c.externalVarPrefixes] } : {}),
     locked: [...(c.locked || [])].sort(),
     ...(Array.isArray(c.customRules) && c.customRules.length > 0 ? { customRules: [...c.customRules] } : {}),
   };
@@ -1038,6 +1045,18 @@ function runSelfTest() {
     assert.throws(() => loadConfig(join(root, "repo")), /"trustVendoredMarkers" is locked/);
     w("repo/org/dsaf.config.json", { trustVendoredMarkers: false, locked: ["trustVendoredMarkers"] });
     assert.throws(() => assertConfigRespectsLocks({ trustVendoredMarkers: true }, loadConfig(join(root, "repo", "org")), "explicit.json"), /"trustVendoredMarkers" is locked/);
+    // externalVarPrefixes (R14-tokens-3): validated, inherited, replaced by a child and lock-able like the scalar keys.
+    for (const bad of ["--acme-", ["acme-"], ["--acme"], ["--"], [""], [1]]) {
+      w("repo/dsaf.config.json", { externalVarPrefixes: bad });
+      assert.throws(() => loadConfig(join(root, "repo")), /"externalVarPrefixes" must be an array of custom property prefixes/, JSON.stringify(bad));
+    }
+    w("repo/org/dsaf.config.json", { externalVarPrefixes: ["--acme-"], locked: ["externalVarPrefixes"] });
+    w("repo/dsaf.config.json", { extends: "./org" });
+    assert.deepEqual(loadConfig(join(root, "repo")).externalVarPrefixes, ["--acme-"]);
+    assert.notEqual(effectiveConfigHash({ externalVarPrefixes: ["--acme-"] }), effectiveConfigHash({}));
+    assert.equal(effectiveConfigHash({ externalVarPrefixes: [] }), effectiveConfigHash({}));
+    w("repo/dsaf.config.json", { extends: "./org", externalVarPrefixes: ["--acme-", "--more-"] });
+    assert.throws(() => loadConfig(join(root, "repo")), /"externalVarPrefixes" is locked/);
     w("repo/org/dsaf.config.json", { gateVendored: true, locked: ["gateVendored"] });
     w("repo/dsaf.config.json", { extends: "./org", gateVendored: false });
     assert.throws(() => loadConfig(join(root, "repo")), /"gateVendored" is locked/);

@@ -174,6 +174,8 @@ export interface Config {
   trustVendoredMarkers?: boolean;
   /** true: Floor findings in story and example files are reported at Reflex too (default: only Reflex findings are lowered). */
   lowerStoryFloor?: boolean;
+  /** Prefixes (such as `--acme-`) of CSS custom properties that a stylesheet outside the project defines and reads. */
+  externalVarPrefixes?: string[];
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];

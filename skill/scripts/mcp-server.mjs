@@ -1030,14 +1030,15 @@ async function executeTool(name, args = {}) {
         throw new Error("Parameter 'exportFormat' must be 'dtcg', 'css', or 'tailwind-v4'.");
       }
       const rootDir = optString(args, "rootDir");
-      const [{ exportDesignMd }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
+      const [{ exportDesignMdDetailed }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
       const effRoot = resolveMcpDesignMdRoot(absTarget, rootDir, findGitRoot);
-      const content = exportDesignMd(absTarget, rawExpFmt, { rootDir: effRoot });
+      const { content, skipped } = exportDesignMdDetailed(absTarget, rawExpFmt, { rootDir: effRoot });
       return {
         schema: "dsaf-design-md-export/1",
         version: MCP_SERVER_VERSION,
         exportFormat: rawExpFmt,
         content,
+        ...(skipped.length ? { skipped } : {}),
       };
     }
     case "dsaf_design_md_diff": {

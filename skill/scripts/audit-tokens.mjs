@@ -19,7 +19,7 @@ import {
   cvdIndistinctMessage,
   evaluateCvdPaletteDistinctness,
   rgbHexString,
-  wcagContrast,
+  wcagContrast as srgb8Contrast,
 } from "./audit-runtime.mjs";
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
@@ -131,9 +131,12 @@ const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
 const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
 const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".mdx", ".html", ".htm"]);
 
-// VitePress (`--vp-*`) and Shiki (`--shiki-*`) read their variables from stylesheets outside the scanned tree.
+// Custom properties that a stylesheet outside the scanned tree defines or reads: VitePress (`--vp-*`), Shiki, Bootstrap,
+// Material Components and Swiper among others, plus the config's `externalVarPrefixes`, which scanTarget sets.
+let externalVarPrefixes = [];
 const isFrameworkInternalVar = (v) =>
-  /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--(?:vp|shiki)-|^--[a-z]{1,2}_/i.test(v);
+  /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--(?:vp|shiki|bs|mdc|swiper)-|^--[a-z]{1,2}_/i.test(v) ||
+  externalVarPrefixes.some((p) => v.startsWith(p));
 
 // Properties dsaf/off-grid-spacing reads: padding, margin, gap and border radii (a radius off the 4px grid is reported
 // here; dsaf/off-scale-radius covers grid-aligned radii that miss the project's radius scale and stays silent on these).
@@ -1147,6 +1150,24 @@ function inferPointerTargetType(parentTypeRaw, rest) {
   return { known: false, type: null };
 }
 
+// Component ranges of the DTCG color module, as [min, max] per component. Hue, xyz and the open-ended axes are not limited.
+const UNIT_RANGE = [[0, 1], [0, 1], [0, 1]];
+const PERCENT_TAIL_RANGE = [null, [0, 100], [0, 100]];
+const DTCG_COMPONENT_RANGES = {
+  srgb: UNIT_RANGE,
+  "srgb-linear": UNIT_RANGE,
+  "display-p3": UNIT_RANGE,
+  "a98-rgb": UNIT_RANGE,
+  "prophoto-rgb": UNIT_RANGE,
+  rec2020: UNIT_RANGE,
+  hsl: PERCENT_TAIL_RANGE,
+  hwb: PERCENT_TAIL_RANGE,
+  lab: [[0, 100]],
+  lch: [[0, 100], [0, Infinity]],
+  oklab: [[0, 1]],
+  oklch: [[0, 1], [0, Infinity]],
+};
+
 /** Returns null when `val` is a well-formed DTCG color value, otherwise a short reason. Aliases are handled by the caller. */
 export function dtcgColorValueProblem(val) {
   if (typeof val === "string") {
@@ -1191,6 +1212,13 @@ export function dtcgColorValueProblem(val) {
     }
     const badComp = comps.find((c) => !(typeof c === "number" && Number.isFinite(c)) && c !== "none" && !(typeof c === "string" && aliasTarget(c)) && !isDtcgRefObj(c));
     if (badComp !== undefined) return `non-numeric component ${fmtDtcgVal(badComp)}`;
+    // A thousandth of slack: converters write 1.0000001 for white.
+    const ranges = DTCG_COMPONENT_RANGES[cs.trim().toLowerCase()] || [];
+    const over = comps.findIndex((c, i) => typeof c === "number" && ranges[i] && (c < ranges[i][0] - 0.001 || c > ranges[i][1] + 0.001));
+    if (over !== -1) {
+      const [min, max] = ranges[over];
+      return `component ${comps[over]} is ${max === Infinity ? "below 0" : `outside ${min}-${max}`} for ${cs.trim()}`;
+    }
     if (hasOwn(val, "alpha") && !(typeof val.alpha === "number" && val.alpha >= 0 && val.alpha <= 1) && !(typeof val.alpha === "string" && aliasTarget(val.alpha)) && !isDtcgRefObj(val.alpha)) {
       return `alpha ${fmtDtcgVal(val.alpha)} must be a number from 0 to 1`;
     }
@@ -1537,6 +1565,14 @@ const withInsetCheck = (val, problems) => {
     }
   }
   return problems;
+};
+// Single-value types without a rule of their own, keyed by lowercase $type: the check a composite runs on the same kind.
+const DTCG_SINGLE_KINDS = Object.assign(Object.create(null), { duration: "duration", cubicbezier: "cubicBezier", number: "number", fontfamily: "fontFamily" });
+const DTCG_SINGLE_EXPECTED = {
+  duration: 'a number with the unit "ms" or "s"',
+  cubicbezier: "four numbers, the first and third from 0 to 1",
+  number: "a JSON number",
+  fontfamily: "a font name or an array of font names",
 };
 // Keyed by lowercase $type. Each returns a list of problems (empty when the composite is well formed).
 const DTCG_COMPOSITE_CHECKS = Object.assign(Object.create(null), {
@@ -1886,6 +1922,12 @@ export function validateDtcgTokens(source) {
     }
   }
 
+  for (const t of tokens) {
+    for (const target of declaredContrastTargets(t)) {
+      if (resolveRefTargets(target, t.path).length === 0) issues.push({ type: "unresolved_reference", path: t.path, target });
+    }
+  }
+
   function runCycleCheck(graphRefs, activeMode = null, extModeOverridePaths = null) {
     const fullyExplored = new Set();
     const inStack = new Set();
@@ -2046,6 +2088,9 @@ export function validateDtcgTokens(source) {
       } else if (ty === "fontweight") {
         const reason = dtcgFontWeightValueProblem(val);
         if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, ...modeField, value: val, reason });
+      } else if (ty && hasOwn(DTCG_SINGLE_KINDS, ty)) {
+        const reason = typeof val === "string" && hasEmbeddedRef(val) ? null : DTCG_SUB_KINDS[DTCG_SINGLE_KINDS[ty]].check(val);
+        if (reason) valueIssues.push({ type: "invalid_composite", path: t.path, ...modeField, compositeType: literalTypeRaw, value: val, problems: [reason], single: true });
       } else if (ty && hasOwn(DTCG_COMPOSITE_CHECKS, ty)) {
         // dsaf/dtcg-invalid-composite: missing or wrongly typed sub-values; a typography fontWeight that is present but
         // not a font weight is dsaf/dtcg-invalid-font-weight instead, so the two rules never report the same defect.
@@ -2219,9 +2264,47 @@ function oklabToLinSrgb(L, a, b) {
   ];
 }
 
+// An 8-bit `[r, g, b]` clips a colour outside sRGB (display-p3 red, a saturated oklch green), which is right for a hex
+// but changes its luminance. Such a colour carries its linear sRGB channels (below 0 or above 1) under this
+// non-enumerable key; contrastRatio and blendOver read them.
+const UNCLIPPED = Symbol("unclippedLinearSrgb");
+const withUnclipped = (rgb, lin) => (lin ? Object.defineProperty(rgb, UNCLIPPED, { value: lin }) : rgb);
+
+/** Linear sRGB (any range) to 8-bit sRGB, keeping the unclipped channels when the colour is outside the sRGB gamut. */
+function linSrgbToRgb255(lin) {
+  return withUnclipped(lin.map(linearSrgbChannelToSrgb255), lin.some((c) => c < -0.0005 || c > 1.0005) ? lin : null);
+}
+
+/** `[...rgb, alpha]` that keeps the unclipped channels. */
+const withAlpha = (rgb, alpha) => withUnclipped([rgb[0], rgb[1], rgb[2], alpha], rgb[UNCLIPPED]);
+/** The `[r, g, b]` of an rgba array, with the unclipped channels. */
+const rgbOf = (rgba) => withUnclipped([rgba[0], rgba[1], rgba[2]], rgba[UNCLIPPED]);
+const linOf = (rgb) => rgb[UNCLIPPED] || [0, 1, 2].map((i) => linSrgbChannelInv(rgb[i] / 255));
+
+/**
+ * `fg` at `alpha` over an opaque `bg`. Browsers mix the gamma-encoded channels of the screen's own colour space: sRGB, or
+ * display-p3 on the screens that can show a colour outside sRGB.
+ */
+export function blendOver(fg, alpha, bg) {
+  const a = clamp01(alpha ?? 1);
+  if (a >= 1) return rgbOf(fg);
+  if (!fg[UNCLIPPED] && !bg[UNCLIPPED]) return [0, 1, 2].map((i) => Math.round(fg[i] * a + bg[i] * (1 - a)));
+  const [f, b] = [fg, bg].map((c) => xyzD65ToSpace("display-p3", ...linSrgbToXyzD65(...linOf(c))));
+  return linSrgbToRgb255(colorSpaceComponentsToLinSrgb("display-p3", ...[0, 1, 2].map((i) => f[i] * a + b[i] * (1 - a))));
+}
+
+/**
+ * WCAG contrast of two opaque colours, floored to 2 decimals so that 4.4995 never reads as a passing 4.5. A colour
+ * outside sRGB is measured by its real luminance (Y), not by its clipped hex.
+ */
+export function contrastRatio(a, b) {
+  const [l1, l2] = [a, b].map((c) => clamp01(linSrgbToXyzD65(...linOf(c))[1]));
+  const ratio = !a[UNCLIPPED] && !b[UNCLIPPED] ? srgb8Contrast(a, b) : (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  return Math.floor(ratio * 100 + 1e-9) / 100;
+}
+
 function oklabToSrgb(L, a, b) {
-  const [lr, lg, lb] = oklabToLinSrgb(L, a, b);
-  return [linearSrgbChannelToSrgb255(lr), linearSrgbChannelToSrgb255(lg), linearSrgbChannelToSrgb255(lb)];
+  return linSrgbToRgb255(oklabToLinSrgb(L, a, b));
 }
 
 function oklchToSrgb(L, C, hueDeg) {
@@ -2308,8 +2391,7 @@ function xyzD65ToLinSrgb(X, Y, Z) {
 }
 
 function xyzD65ToSrgb(X, Y, Z) {
-  const [lr, lg, lb] = xyzD65ToLinSrgb(X, Y, Z);
-  return [linearSrgbChannelToSrgb255(lr), linearSrgbChannelToSrgb255(lg), linearSrgbChannelToSrgb255(lb)];
+  return linSrgbToRgb255(xyzD65ToLinSrgb(X, Y, Z));
 }
 
 function xyzD50ToD65(X, Y, Z) {
@@ -2508,11 +2590,11 @@ export function wideColorInSrgbGamutToRgba(csName, c0, c1, c2, alpha = 1) {
 
 export function colorSpaceComponentsToSrgb(csName, c0, c1, c2) {
   const cs = String(csName || "srgb").toLowerCase();
-  if (cs === "srgb" || (cs === "display-p3" && c0 === c1 && c1 === c2)) {
+  if ((cs === "srgb" && [c0, c1, c2].every((c) => c >= 0 && c <= 1)) || (cs === "display-p3" && c0 === c1 && c1 === c2)) {
     return [Math.round(clamp01(c0) * 255), Math.round(clamp01(c1) * 255), Math.round(clamp01(c2) * 255)];
   }
   const lin = colorSpaceComponentsToLinSrgb(cs, c0, c1, c2);
-  return lin ? [linearSrgbChannelToSrgb255(lin[0]), linearSrgbChannelToSrgb255(lin[1]), linearSrgbChannelToSrgb255(lin[2])] : null;
+  return lin ? linSrgbToRgb255(lin) : null;
 }
 
 const CSS_NAMED_COLORS = Object.freeze({
@@ -3326,20 +3408,17 @@ export function parseCssColorToRgba(trimmed, mode = null) {
   const c1 = Number.isNaN(sp.comps[1]) ? 0 : sp.comps[1];
   const c2 = Number.isNaN(sp.comps[2]) ? 0 : sp.comps[2];
   const cs = sp.cs;
-  if (cs === "srgb") {
-    return [Math.round(clamp01(c0) * 255), Math.round(clamp01(c1) * 255), Math.round(clamp01(c2) * 255), alpha];
-  }
-  if (cs === "oklch") return [...oklchToSrgb(c0, c1, c2), alpha];
-  if (cs === "oklab") return [...oklabToSrgb(c0, c1, c2), alpha];
-  if (cs === "lab") return [...labToSrgb(c0, c1, c2), alpha];
+  if (cs === "oklch") return withAlpha(oklchToSrgb(c0, c1, c2), alpha);
+  if (cs === "oklab") return withAlpha(oklabToSrgb(c0, c1, c2), alpha);
+  if (cs === "lab") return withAlpha(labToSrgb(c0, c1, c2), alpha);
   if (cs === "lch") {
     const hr = (c2 * Math.PI) / 180;
-    return [...labToSrgb(c0, Math.max(0, c1) * Math.cos(hr), Math.max(0, c1) * Math.sin(hr)), alpha];
+    return withAlpha(labToSrgb(c0, Math.max(0, c1) * Math.cos(hr), Math.max(0, c1) * Math.sin(hr)), alpha);
   }
-  if (cs === "hsl") return [...hslToSrgb(c0, c1 / 100, c2 / 100), alpha];
-  if (cs === "hwb") return [...hwbToSrgb(c0, c1 / 100, c2 / 100), alpha];
+  if (cs === "hsl") return withAlpha(hslToSrgb(c0, c1 / 100, c2 / 100), alpha);
+  if (cs === "hwb") return withAlpha(hwbToSrgb(c0, c1 / 100, c2 / 100), alpha);
   const rgb = colorSpaceComponentsToSrgb(cs, c0, c1, c2);
-  return rgb ? [...rgb, alpha] : null;
+  return rgb ? withAlpha(rgb, alpha) : null;
 }
 
 const modePrefixCache = new WeakMap();
@@ -3914,19 +3993,19 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null, b
       const alpha = hasNoneAlpha ? 0 : resolvedAlphaNum !== null ? clamp01(resolvedAlphaNum) : 1;
       const nums = val.components.slice(0, 3).map((n) => resolveCompNum(n));
       if (!nums.every((n) => typeof n === "number" && Number.isFinite(n))) return null;
-      if (cs === "oklch") return [...oklchToSrgb(nums[0], nums[1], nums[2]), alpha];
-      if (cs === "oklab") return [...oklabToSrgb(nums[0], nums[1], nums[2]), alpha];
-      if (cs === "hsl") return [...hslToSrgb(nums[0], nums[1] / 100, nums[2] / 100), alpha];
-      if (cs === "hwb") return [...hwbToSrgb(nums[0], nums[1] / 100, nums[2] / 100), alpha];
-      if (cs === "lab") return [...labToSrgb(nums[0], nums[1], nums[2]), alpha];
+      if (cs === "oklch") return withAlpha(oklchToSrgb(nums[0], nums[1], nums[2]), alpha);
+      if (cs === "oklab") return withAlpha(oklabToSrgb(nums[0], nums[1], nums[2]), alpha);
+      if (cs === "hsl") return withAlpha(hslToSrgb(nums[0], nums[1] / 100, nums[2] / 100), alpha);
+      if (cs === "hwb") return withAlpha(hwbToSrgb(nums[0], nums[1] / 100, nums[2] / 100), alpha);
+      if (cs === "lab") return withAlpha(labToSrgb(nums[0], nums[1], nums[2]), alpha);
       if (cs === "lch") {
         const cPos = Math.max(0, nums[1]);
         const hr = (nums[2] * Math.PI) / 180;
-        return [...labToSrgb(nums[0], cPos * Math.cos(hr), cPos * Math.sin(hr)), alpha];
+        return withAlpha(labToSrgb(nums[0], cPos * Math.cos(hr), cPos * Math.sin(hr)), alpha);
       }
       if (cs !== "srgb") {
         const converted = colorSpaceComponentsToSrgb(cs, nums[0], nums[1], nums[2]);
-        if (converted) return [...converted, alpha];
+        if (converted) return withAlpha(converted, alpha);
         if (typeof val.hex === "string" && val.hex.trim()) {
           const hexRgba = parseHexToRgba(val.hex.trim()) || parseCssColorToRgba(val.hex.trim());
           if (hexRgba) {
@@ -3949,6 +4028,57 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null, b
     }
   }
   return null;
+}
+
+// dsaf/dtcg-contrast-fail gates a text/surface pair only with evidence that the two are used together; that both exist
+// ("text.primary" and "bg.danger") is none. Words that may stand before a text role in the name of text for the page
+// ("link.text", "muted-foreground"); any other word there names what the text belongs to ("tooltip.text").
+const TEXT_ROLE_WORD_RE = /^(?:text|fg|foreground|ink|title|heading|subtitle|caption|copy)$/;
+const PAGE_TEXT_WORDS = new Set(
+  ("default base main neutral body paragraph label content primary secondary tertiary quaternary muted subtle subtlest subdued weak faint strong emphasis " +
+    "link links hover visited accent brand danger error critical destructive warning warn success positive negative info notice help helper hint placeholder").split(" ")
+);
+// Words that tie text to another surface than the page wherever they stand ("text.tooltip", "text.white", "text.selected").
+const OTHER_SURFACE_TEXT_RE = /^(?:inverse|inversed|inverted|contrast|knockout|white|light|dark|selected)$/;
+// The page and its plain surfaces: every other word in a surface name ("primary", "danger", "muted") is a fill of its own.
+const PAGE_SURFACE_WORDS = new Set(
+  ("bg background surface canvas card panel default base main page body app root screen site content paper " +
+    "raised sunken elevated elevation overlay container lowest lower low high higher highest variant dim bright").split(" ")
+);
+// Words that name one component: a text and a surface sharing one ("text.tooltip" on "bg.tooltip") belong together.
+const COMPONENT_WORD_RE =
+  /^(?:button|btn|badge|toast|tooltip|popover|dialog|modal|drawer|chip|pill|tag|input|field|select|tab|tabs|menu|dropdown|table|row|nav|navbar|navigation|sidebar|header|footer|banner|alert|callout|code|terminal|hero|avatar|switch|checkbox|radio|slider|progress|calendar|card|panel)$/;
+const NAMESPACE_WORDS = new Set(
+  "color colors colour colours semantic semantics theme themes token tokens sys system alias aliases core global ui ds ref foundation foundations".split(" ")
+);
+const colorNameWords = (path) => splitCamelDtcg(path).split(/[^a-z0-9]+/).map((w) => w.replace(/\d+$/, "")).filter(Boolean);
+
+/**
+ * True when the names of `fg` and `bg` say they are drawn together without an `on-<role>` name: the same prefix or the
+ * same component on both sides, or text for the page on the page or one of its plain surfaces. `namedColors` holds the
+ * names of all colours, so that "primary-foreground" next to a "primary" colour is read as text on `primary`.
+ */
+function isNamedContrastPair(fgPath, bgPath, namedColors) {
+  let fg = colorNameWords(fgPath);
+  let bg = colorNameWords(bgPath);
+  const owner = /^(?:foreground|fg)$/.test(fg.at(-1)) ? fg.slice(0, -1) : [];
+  const ownsSurface = owner.length > 0 && owner.at(-1) !== "muted" && namedColors.has(owner.join(" "));
+  let shared = 0;
+  while (shared < fg.length - 1 && shared < bg.length - 1 && fg[shared] === bg[shared]) shared++;
+  fg = fg.slice(shared).filter((w) => !NAMESPACE_WORDS.has(w));
+  bg = bg.slice(shared).filter((w) => !NAMESPACE_WORDS.has(w));
+  if (ownsSurface && fg.length > 1) return false;
+  const inBoth = new Set(fg.filter((w) => bg.includes(w) && (OTHER_SURFACE_TEXT_RE.test(w) || COMPONENT_WORD_RE.test(w))));
+  if (bg.some((w) => !inBoth.has(w) && !PAGE_SURFACE_WORDS.has(w))) return false;
+  const roleAt = fg.findIndex((w) => TEXT_ROLE_WORD_RE.test(w));
+  return fg.every((w, i) => inBoth.has(w) || (i < roleAt ? PAGE_TEXT_WORDS.has(w) : !OTHER_SURFACE_TEXT_RE.test(w) && !COMPONENT_WORD_RE.test(w)));
+}
+
+/** The surfaces (or texts) a token declares it is drawn with: `"$extensions": { "world.cyberskill.dsaf": { "contrastWith": ["{color.bg.primary}"] } }`. */
+function declaredContrastTargets(tok) {
+  const ext = tok?.rawExtensions?.["world.cyberskill.dsaf"];
+  const raw = ext && typeof ext === "object" ? ext.contrastWith : null;
+  return (Array.isArray(raw) ? raw : [raw]).map((r) => (typeof r === "string" ? aliasTarget(r) ?? r.trim() : null)).filter(Boolean);
 }
 
 export function analyzeDtcgModesAndContrast(source) {
@@ -4073,7 +4203,7 @@ export function analyzeDtcgModesAndContrast(source) {
       if (!rgba) return;
       const roleBasePath =
         explicitRoleBasePath ?? (!isInv && pathModeName && modeName === pathModeName ? modeKeyPath : tok.path);
-      resolvedColors.push({ path: tok.path, roleBasePath, mode: modeName, rgb: [rgba[0], rgba[1], rgba[2]], alpha: rgba[3], isInvariant: isInv });
+      resolvedColors.push({ path: tok.path, roleBasePath, mode: modeName, rgb: rgbOf(rgba), alpha: rgba[3], isInvariant: isInv });
     };
     if (extModes) {
       for (const mk of Object.keys(extModes)) {
@@ -4183,7 +4313,7 @@ export function analyzeDtcgModesAndContrast(source) {
   for (const tok of invariantTokens) {
     const baseVal = tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
     const pushResolved = (modeName, rgba, isInv, roleBasePath = tok.path) => {
-      if (rgba) resolvedColors.push({ path: tok.path, roleBasePath, mode: modeName, rgb: [rgba[0], rgba[1], rgba[2]], alpha: rgba[3], isInvariant: isInv });
+      if (rgba) resolvedColors.push({ path: tok.path, roleBasePath, mode: modeName, rgb: rgbOf(rgba), alpha: rgba[3], isInvariant: isInv });
     };
     if (hasModes) {
       const inLight = lightKeys.has(tok.path);
@@ -4245,7 +4375,7 @@ export function analyzeDtcgModesAndContrast(source) {
         path: tok.path,
         roleBasePath: tok.path,
         mode: cm,
-        rgb: [cmRgba[0], cmRgba[1], cmRgba[2]],
+        rgb: rgbOf(cmRgba),
         alpha: cmRgba[3],
         isInvariant: !differsFromBase && !cmHit.modeHit,
       });
@@ -4371,6 +4501,25 @@ export function analyzeDtcgModesAndContrast(source) {
   const pairs = [];
   const modeCounts = new Map();
   let contrastPairEvals = 0;
+  const namedColors = new Set(resolvedColors.map((c) => colorNameWords(c.roleBasePath ?? c.path).join(" ")));
+  // A pair nothing shows to be used is still measured, but marked `possible`: it never counts as a failure.
+  const hasPairEvidence = (fg, bg) => {
+    const onM = onRoleRe.exec(splitCamel(fg.path));
+    const onRole = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
+    if (onRole && !/^(?:surface|background|bg|canvas)$/.test(onRole)) return true;
+    const [fgRole, bgRole] = [stripModePath(fg), stripModePath(bg)];
+    if (onRole) return isNamedContrastPair("text", bgRole, namedColors);
+    const comp = extractCompSlug(fgRole);
+    return Boolean(comp && extractCompSlug(bgRole) === comp) || isNamedContrastPair(fgRole, bgRole, namedColors);
+  };
+  const asPair = (mode, fg, bg, wcagRatio, evidence) => ({
+    mode,
+    fg: fg.path,
+    bg: bg.path,
+    wcagRatio,
+    wcagPassAA: wcagRatio >= 4.5,
+    ...(evidence ? {} : { possible: true }),
+  });
   outerFgLoop: for (const fg of resolvedColors) {
     if (!isFgPath(fg.path)) continue;
     if (primitiveNamespaceRe.test(fg.path)) continue;
@@ -4476,37 +4625,28 @@ export function analyzeDtcgModesAndContrast(source) {
       const mCount = modeCounts.get(fg.mode) || 0;
       if (mCount >= 5000) continue;
       modeCounts.set(fg.mode, mCount + 1);
-      const fgAlpha = fg.alpha ?? 1;
-      const effFgRgb =
-        fgAlpha >= 1
-          ? fg.rgb
-          : [
-              Math.round(fg.rgb[0] * fgAlpha + bg.rgb[0] * (1 - fgAlpha)),
-              Math.round(fg.rgb[1] * fgAlpha + bg.rgb[1] * (1 - fgAlpha)),
-              Math.round(fg.rgb[2] * fgAlpha + bg.rgb[2] * (1 - fgAlpha)),
-            ];
-      const wcagRatio = Math.floor(wcagContrast(effFgRgb, bg.rgb) * 100 + 1e-9) / 100;
-      pairs.push({
-        mode: fg.mode,
-        fg: fg.path,
-        bg: bg.path,
-        wcagRatio,
-        wcagPassAA: wcagRatio >= 4.5,
-      });
+      const wcagRatio = contrastRatio(blendOver(fg.rgb, fg.alpha, bg.rgb), bg.rgb);
+      pairs.push(asPair(fg.mode, fg, bg, wcagRatio, hasPairEvidence(fg, bg)));
+    }
+  }
+
+  // Declared pairs count whatever the names say. The declaration may sit on the text or on the surface token.
+  for (const tok of tokens) {
+    for (const target of declaredContrastTargets(tok)) {
+      for (const list of resolvedByMode.values()) {
+        const [own, other] = [tok.path, target].map((p) => list.find((c) => c.path === p) ?? list.find((c) => c.roleBasePath === p));
+        if (!own || !other || own === other) continue;
+        const [fg, bg] = isFgPath(other.path) && !isFgPath(own.path) ? [other, own] : [own, other];
+        if ((bg.alpha ?? 1) < 1) continue;
+        const pair = asPair(fg.mode, fg, bg, contrastRatio(blendOver(fg.rgb, fg.alpha, bg.rgb), bg.rgb), true);
+        const at = pairs.findIndex((p) => p.mode === pair.mode && p.fg === pair.fg && p.bg === pair.bg);
+        if (at === -1) pairs.push(pair);
+        else pairs[at] = pair;
+      }
     }
   }
 
   const existingPairKeys = new Set(pairs.map((p) => `${p.mode}\0${p.fg}\0${p.bg}`));
-  const blendOverRgb = (fgRgb, fgAlpha, bgRgb) => {
-    const a = clamp01(fgAlpha ?? 1);
-    return a >= 1
-      ? fgRgb
-      : [
-          Math.round(fgRgb[0] * a + bgRgb[0] * (1 - a)),
-          Math.round(fgRgb[1] * a + bgRgb[1] * (1 - a)),
-          Math.round(fgRgb[2] * a + bgRgb[2] * (1 - a)),
-        ];
-  };
   const isBodySurfaceCardPath = (np) => /(?:^|[._-])(?:body|surface|card)(?:\d+)?(?:$|[._-])/.test(np);
   const isCodeSurfacePath = (np) =>
     /(?:^|[._-])(?:code|syntax|editor|pre|terminal)(?:[._-]+[a-z0-9]+)*[._-](?:bg|background|surface|canvas|card|panel|fill)(?:\d+)?(?:$|[._-])|(?:^|[._-])(?:bg|background|surface|canvas)(?:[._-]+[a-z0-9]+)*[._-](?:code|syntax|editor)(?:\d+)?(?:$|[._-])|(?:^|[._-])(?:code|syntax|editor)[._-]?(?:surface|bg|background)(?:\d+)?(?:$|[._-])/.test(
@@ -4598,8 +4738,8 @@ export function analyzeDtcgModesAndContrast(source) {
       }
       for (const surf of targets) {
         const effAlpha = clamp01((skel.alpha ?? 1) * 0.925);
-        const effRgb = blendOverRgb(skel.rgb, effAlpha, surf.rgb);
-        const wcagRatio = Math.floor(wcagContrast(effRgb, surf.rgb) * 100 + 1e-9) / 100;
+        const effRgb = blendOver(skel.rgb, effAlpha, surf.rgb);
+        const wcagRatio = contrastRatio(effRgb, surf.rgb);
         const pass = wcagRatio >= 1.2;
         skeletonPairs.push({
           mode: modeName,
@@ -4631,19 +4771,18 @@ export function analyzeDtcgModesAndContrast(source) {
       const np = splitCamel(c.path);
       return bgRe.test(np) && !isWidgetOnlySurfacePath(np);
     });
+    // Without a code surface, code sits on the page: "bg.danger" is no more evidence here than for body text.
     const synBaseTargets =
       codeSurfaceTargets.length > 0
         ? codeSurfaceTargets
-        : pageSurfaceTargets.length > 0
-        ? pageSurfaceTargets
-        : fallbackBgTargets;
+        : pageSurfaceTargets.filter((c) => isNamedContrastPair("text", stripModePath(c), namedColors));
     for (const syn of nonPrimList) {
       const synNorm = splitCamel(syn.path);
       if (!isSyntaxPunctuationPath(synNorm) || (syn.alpha ?? 1) <= 0) continue;
       const targets = synBaseTargets.filter((bg) => bg.path !== syn.path && passesPolarityGuards(syn, bg, mFlags));
       for (const surf of targets) {
-        const effRgb = blendOverRgb(syn.rgb, syn.alpha ?? 1, surf.rgb);
-        const wcagRatio = Math.floor(wcagContrast(effRgb, surf.rgb) * 100 + 1e-9) / 100;
+        const effRgb = blendOver(syn.rgb, syn.alpha ?? 1, surf.rgb);
+        const wcagRatio = contrastRatio(effRgb, surf.rgb);
         const pass = wcagRatio >= 4.5;
         syntaxPairs.push({
           mode: modeName,
@@ -4712,24 +4851,20 @@ export function analyzeDtcgModesAndContrast(source) {
               return bgInfo.status === fgSem && (bgInfo.kind === "status" || bgInfo.kind === null);
             });
       for (const bg of fallbackSemFills) {
-        const effBgRgb = (bg.alpha ?? 1) < 1 ? blendOverRgb(bg.rgb, bg.alpha, defaultModeCanvas) : bg.rgb;
-        const effFgRgb = blendOverRgb(fg.rgb, fg.alpha ?? 1, effBgRgb);
-        const wcagRatio = Math.floor(wcagContrast(effFgRgb, effBgRgb) * 100 + 1e-9) / 100;
-        const wcagPassAA = wcagRatio >= 4.5;
-        const entry = {
-          mode: modeName,
-          fg: fg.path,
-          bg: bg.path,
-          wcagRatio,
-          wcagPassAA,
-        };
+        const effBgRgb = (bg.alpha ?? 1) < 1 ? blendOver(bg.rgb, bg.alpha, defaultModeCanvas) : bg.rgb;
+        const effFgRgb = blendOver(fg.rgb, fg.alpha ?? 1, effBgRgb);
+        const wcagRatio = contrastRatio(effFgRgb, effBgRgb);
+        // Same badge/toast/status kind, or an on-<status> text on that status: used together by name.
+        const sameKind = Boolean(fgInfo.kind) && extractStatusAndKind(splitCamel(bg.path)).kind === fgInfo.kind;
+        const entry = asPair(modeName, fg, bg, wcagRatio, sameKind || hasPairEvidence(fg, bg));
+        const wcagPassAA = entry.wcagPassAA;
         semanticStatusPairs.push(entry);
         const pKey = `${modeName}\0${fg.path}\0${bg.path}`;
         if (!existingPairKeys.has(pKey)) {
           existingPairKeys.add(pKey);
           pairs.push(entry);
         }
-        if (!wcagPassAA) {
+        if (!wcagPassAA && !entry.possible) {
           pushRoleFinding({
             ruleId: "dsaf/dtcg-contrast-fail",
             tier: "floor",
@@ -4757,7 +4892,7 @@ export function analyzeDtcgModesAndContrast(source) {
       if (matchedExisting.length > 0) {
         for (const mp of matchedExisting) {
           textRolePairs.push(mp);
-          if (!mp.wcagPassAA) {
+          if (!mp.wcagPassAA && !mp.possible) {
             pushRoleFinding({
               ruleId: "dsaf/dtcg-contrast-fail",
               tier: "floor",
@@ -4790,23 +4925,16 @@ export function analyzeDtcgModesAndContrast(source) {
               (bg) => bg.path !== tr.path && passesPolarityGuards(tr, bg, mFlags)
             );
       for (const bg of bgTargets) {
-        const effFgRgb = blendOverRgb(tr.rgb, tr.alpha ?? 1, bg.rgb);
-        const wcagRatio = Math.floor(wcagContrast(effFgRgb, bg.rgb) * 100 + 1e-9) / 100;
-        const wcagPassAA = wcagRatio >= 4.5;
-        const entry = {
-          mode: modeName,
-          fg: tr.path,
-          bg: bg.path,
-          wcagRatio,
-          wcagPassAA,
-        };
+        const effFgRgb = blendOver(tr.rgb, tr.alpha ?? 1, bg.rgb);
+        const wcagRatio = contrastRatio(effFgRgb, bg.rgb);
+        const entry = asPair(modeName, tr, bg, wcagRatio, hasPairEvidence(tr, bg));
         textRolePairs.push(entry);
         const pKey = `${modeName}\0${tr.path}\0${bg.path}`;
         if (!existingPairKeys.has(pKey)) {
           existingPairKeys.add(pKey);
           pairs.push(entry);
         }
-        if (!wcagPassAA) {
+        if (!entry.wcagPassAA && !entry.possible) {
           pushRoleFinding({
             ruleId: "dsaf/dtcg-contrast-fail",
             tier: "floor",
@@ -4822,7 +4950,8 @@ export function analyzeDtcgModesAndContrast(source) {
     }
   }
 
-  const failingPairs = pairs.filter((p) => !p.wcagPassAA);
+  const failingPairs = pairs.filter((p) => !p.wcagPassAA && !p.possible);
+  const possiblePairs = pairs.filter((p) => !p.wcagPassAA && p.possible);
   const sortedForSample = [...failingPairs, ...pairs.filter((p) => p.wcagPassAA)];
 
   // E. Machado 2009 CVD distinctness across semantic status & chart series palettes
@@ -4874,6 +5003,7 @@ export function analyzeDtcgModesAndContrast(source) {
       // Deprecated in dsaf-tokens/2: APCA is no longer computed; kept at 0 until the next schema major removes the key.
       apcaWarnings: 0,
       failingPairs,
+      possiblePairs,
       samplePairs: sortedForSample.slice(0, 12),
       cvdDistinctness,
       tonalGradeChecks,
@@ -4890,12 +5020,12 @@ export function analyzeDtcgModesAndContrast(source) {
         },
         semanticStatus: {
           pairsEvaluated: semanticStatusPairs.length,
-          failures: semanticStatusPairs.filter((p) => !p.wcagPassAA).length,
+          failures: semanticStatusPairs.filter((p) => !p.wcagPassAA && !p.possible).length,
           pairs: semanticStatusPairs,
         },
         textRoles: {
           pairsEvaluated: textRolePairs.length,
-          failures: textRolePairs.filter((p) => !p.wcagPassAA).length,
+          failures: textRolePairs.filter((p) => !p.wcagPassAA && !p.possible).length,
           pairs: textRolePairs,
         },
       },
@@ -4956,7 +5086,7 @@ export function evaluateTonalGradeScale(colorEntries = []) {
         if (diff < uiDiff) continue;
         const requiredWcag = diff >= aaDiff ? 4.5 : 3.0;
         pairsChecked++;
-        const ratio = Math.floor(wcagContrast(a.rgb, b.rgb) * 100 + 1e-9) / 100;
+        const ratio = contrastRatio(a.rgb, b.rgb);
         if (ratio < requiredWcag) {
           violations.push({
             mode: a.mode,
@@ -7554,7 +7684,7 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null) {
+function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, file = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
   let quote = null;
@@ -7586,7 +7716,7 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       cssVarDefs.get(name).push(val);
       if (cssVarDefMeta) {
         if (!cssVarDefMeta.has(name)) cssVarDefMeta.set(name, []);
-        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001") });
+        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001"), file });
       }
     } else if (isScss && stmt.startsWith("$")) {
       const colonIdx = stmt.indexOf(":");
@@ -8565,6 +8695,8 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
       }
       const verdict = tokenFixTokenVerdict({
         names: names.filter(Boolean),
+        literal,
+        file: rec.rel,
         defsOf: (n) => cssVarDefMeta.get(n) || [],
         scriptDefsOf: (n) => (scriptVarDefs.get(n) || []).length,
         dtcgModesOf: (n) => (entriesByName.get(n) || []).length,
@@ -9801,7 +9933,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   return out;
 }
 
-export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes, lockedMaxFileSizeUnset, customRulesConfig }) {
+export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes, lockedMaxFileSizeUnset, customRulesConfig, externalVarPrefixes: prefixes }) {
   // The project's custom rules decide which declarations the census collects (declarationPropertyFilter), so the worker
   // compiles them from the plain-JSON config the caller passed.
   if (customRulesConfig) syncCustomRules(customRulesConfig);
@@ -9819,12 +9951,13 @@ export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedR
     scope: scope || undefined,
     __c5Part: { files, next },
     ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
-    ...(lockedMaxFileSizeUnset ? { config: { locked: ["maxFileSize"] } } : {}),
+    config: { externalVarPrefixes: prefixes, ...(lockedMaxFileSizeUnset ? { locked: ["maxFileSize"] } : {}) },
     ...(boundedRead ? { readText } : {}),
   });
 }
 
 export function scanTarget(targetPath, options = {}) {
+  externalVarPrefixes = Array.isArray(options.config?.externalVarPrefixes) ? options.config.externalVarPrefixes : [];
   if (!options.__c5Part) syncCustomRules(options.config); // project custom rules join the declaration surface
   const cleanScope = options.scope ? String(options.scope).trim() : "";
   const targetRoot = resolve(targetPath);
@@ -10846,7 +10979,9 @@ export function scanTarget(targetPath, options = {}) {
           ruleId: "dsaf/dtcg-invalid-composite",
           tier: "floor",
           severity: "error",
-          message: `Invalid ${issue.compositeType} composite on token '${issue.path}'${modeNote}: ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,
+          message: issue.single
+            ? `Invalid ${issue.compositeType} value on token '${issue.path}'${modeNote}: ${shown} (${issue.problems[0]}). Expected ${DTCG_SINGLE_EXPECTED[String(issue.compositeType).trim().toLowerCase()]}.`
+            : `Invalid ${issue.compositeType} composite on token '${issue.path}'${modeNote}: ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,
         });
       }
     }
@@ -10895,6 +11030,26 @@ export function scanTarget(targetPath, options = {}) {
         message: rf.message,
       });
     }
+  }
+
+  // dsaf/dtcg-contrast-possible: one note per text token, however many surfaces and modes it fails on.
+  const possibleByFg = new Map();
+  for (const p of dtcgModes?.contrast?.possiblePairs || []) {
+    if (!possibleByFg.has(p.fg)) possibleByFg.set(p.fg, new Map());
+    const seenBg = possibleByFg.get(p.fg);
+    if (!(seenBg.get(p.bg)?.wcagRatio <= p.wcagRatio)) seenBg.set(p.bg, p);
+  }
+  for (const [fg, byBg] of possibleByFg) {
+    const list = [...byBg.values()].map((p) => `${p.bg}${p.mode === "default" ? "" : ` (${p.mode})`} ${p.wcagRatio}:1`);
+    const file = dtcgFileByPath.get(fg) || dtcgReports[0]?.file || "tokens.json";
+    ciActive.push({
+      file,
+      line: dtcgValueLineOf(file, fg),
+      ruleId: "dsaf/dtcg-contrast-possible",
+      tier: "finish",
+      severity: "note",
+      message: `Possible contrast pair: ${fg} is below 4.5:1 on ${list.slice(0, 5).join(", ")}${list.length > 5 ? ` and ${list.length - 5} more` : ""}. Nothing shows that these are used together, so this does not gate. Declare a pair that is used: name the text on-<role>, or list the surface under $extensions "world.cyberskill.dsaf".contrastWith.`,
+    });
   }
 
   // C5: the loop below only ever ADDS to the state named here (the one read, `varDefLocations.has`, is first-wins and
@@ -10969,6 +11124,7 @@ export function scanTarget(targetPath, options = {}) {
         files: c5Files,
         next: new SharedArrayBuffer(4),
         boundedRead: typeof options.readText === "function",
+        externalVarPrefixes,
         ...(effectiveMaxCodeBytes > 0 || explicitUnlimited
           ? { maxFileBytes: effectiveMaxCodeBytes }
           : maxSizeLockedUnset
@@ -11090,7 +11246,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasCssCustomPropHint || hasScssVarHint) {
-        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs);
+        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
       }
       analyzeCssCensusChunk(commentFreeRaw, rel, 0, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
@@ -11163,7 +11319,7 @@ export function scanTarget(targetPath, options = {}) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
-          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs);
+          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,

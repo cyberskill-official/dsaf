@@ -61,6 +61,14 @@ export const LEGACY_RULE_METADATA = {
     maturity: "stable",
     since: "2026.12.1",
   },
+  "dsaf/dtcg-contrast-possible": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A text colour below 4.5:1 on some surface of the palette is a trap for whoever combines the two later, even when no one does today.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.16",
+  },
   "dsaf/dtcg-invalid-color": {
     basis: "design-system",
     standards: [],
@@ -96,7 +104,7 @@ export const LEGACY_RULE_METADATA = {
   "dsaf/dtcg-invalid-composite": {
     basis: "design-system",
     standards: [],
-    rationale: "A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.",
+    rationale: "A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value, or a duration, easing or number token that is not one, cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.",
     fixable: false,
     maturity: "experimental",
     since: "2026.12.7",
@@ -1057,7 +1065,7 @@ export const LEGACY_RULE_METADATA = {
     basis: "wcag-failure",
     standards: [{ spec: "WCAG 2.2", sc: "3.1.1", level: "A" }],
     rationale: "Without a page language, screen readers pronounce the content with the wrong speech rules.",
-    fixable: true,
+    fixable: false,
     maturity: "stable",
     since: "2026.12.1",
   },
