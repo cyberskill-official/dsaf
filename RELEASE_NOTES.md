@@ -39,6 +39,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `--allow-soft-skip` accepts only a missing browser; a browser that crashes fails the run. Soft skips are refused on pull requests into `main`, `master` or `release/...`, as they already were on those branches.
 - The browser audit started by `check` or `audit` stops after 30 minutes (exit `3`). Set `DSAF_RUNTIME_TIMEOUT_MS` to change this.
 - `config.path` in the JSON of `check`, `audit`, `hook check` and the MCP tools is relative to the repository, not an absolute path.
+- The `check-design-discipline.mjs` that `dsaf guardrails` writes is generated from the file scan itself instead of a separate copy, so it reports the same hardcoded colors, `!important` and Tailwind arbitrary values as `dsaf hook check`. On unusual source its counts can differ from the earlier checker, and it lists a file nested over 256 levels as skipped. Run `dsaf update` to get the new file.
 
 ### Hardening and fixes
 
@@ -67,6 +68,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `check` and the Markdown report say what the policy took out: rules that are off, ignored paths and waived findings, with the Floor count.
 - The report heading says PARTIAL or NO FILES instead of PASS when files in scope were not analysed. JUnit and SARIF say why a run failed when no finding did.
 - Ending `check` with a signal also ends its browser audit.
+- A fix to the scanner reaches the generated checker without a second change, and `dsaf guardrails` stops with an error rather than write an incomplete checker. The checker names the line of every waiver whose reason it does not accept.
 
 ## v2026.12.15 (2026-12-19)
 
