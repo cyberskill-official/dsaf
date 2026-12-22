@@ -14043,6 +14043,30 @@ export function runSelfTest({
       assert.ok(performance.now() - started < budgetMs(2000), "R14-scanner-25: colour exemptions are linear");
     }
   });
+  section("r14-markup-blanks", () => {
+    // R14-markup-blanks: comments and style blocks are blanked before the accessibility scan, so any two tokens can have
+    // hundreds of blanks between them. A pattern with optional `\s*` parts next to each other then backtracks for minutes.
+    {
+      const files = {
+        "a.svelte": '<h1>a</h1>\n{#if a}<p id="x">1</p>{:else}<p id="x">2</p>{/if}<Card title="x" /><button on:click={() => a++}>{a}</button>\n',
+        "a.astro": '<main>{a ? <h1>a</h1> : <h3>b</h3>}<Card /><div set:html={a} /></main>\n',
+        "a.tsx": 'const f = (e) => { if (e.target.matches(".a")) { g(e); } };\nfunction A({ m }: P) {\n  if (m) return <p id="x">1</p>;\n  return m ? <Field label="a"><input /></Field> : (<ul onClick={f}><li className={cn("a", m && "b")}>2</li></ul>);\n}\n',
+        "a.vue": '<template><p v-if="a">1</p><p v-else>2</p><b role="switch" @click.self="(e) => { e.stopPropagation() }">{{ x }}</b></template>\n',
+        "a.html": '<h1 {{#if a}}id="b"{{/if}}>a</h1><% if a %><nav>1</nav><% else %><nav>2</nav><% end %>{{ if .A }}<p th:if="${ a }">@RenderBody()</p>{{ end }}<?php if ($a) : ?><i></i><?php endif; ?>\n@if (a) { <b *ngIf="a; else b" (click)="c()">x</b> } @else { <u></u> }\n',
+      };
+      const scan = (source, file, at) => {
+        const started = performance.now();
+        scanUiContent(source, file, { tier: "all" });
+        assert.ok(performance.now() - started < budgetMs(1000), `R14-markup-blanks ${file}: slow after ${JSON.stringify(at)}`);
+      };
+      scan(`<h1>Billing</h1>\n<!-- ${"The usage table is rendered by the server. ".repeat(8)}-->\n<UsageTable />\n`, "a.svelte", "a long comment");
+      for (const [file, source] of Object.entries(files)) {
+        [...source.matchAll(/[\w$-]+|\s+|[^\s\w$-]/g)].forEach(({ index }, i) => {
+          for (const n of i % 6 === 0 ? [300, 4000] : [300]) scan(source.slice(0, index) + " ".repeat(n) + source.slice(index), file, source.slice(Math.max(0, index - 30), index));
+        });
+      }
+    }
+  });
 
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
