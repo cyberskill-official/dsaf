@@ -48,8 +48,8 @@ export const RULE_DOMAINS = Object.freeze(["tokens", "design-md", "css", "jsx", 
 /** Repository context a rule needs before `dsaf rules` lists it (`meta.requiresContext`, each flag `true`). */
 export const RULE_CONTEXT_FLAGS = Object.freeze(["rtl", "semanticTokens", "dsComponents", "dsComponentsOrConfig", "modeS", "designMdOrDomain"]);
 /**
- * Persona groups of mapFindingToPersonas (audit-pipeline.mjs), in the order their rule-id patterns are tried. A rule whose
- * id no pattern matches (or matches the wrong group) names its group in `meta.personaGroup`.
+ * Persona groups of mapFindingToPersonas (audit-pipeline.mjs), the values of `personaGroup`. A module rule that sets none is
+ * routed by the start of its name (PERSONA_GROUP_BY_PREFIX in rule-registry.mjs).
  */
 export const RULE_PERSONA_GROUPS = Object.freeze([
   "runtime", "tables", "language", "motion-media", "zoom", "forms", "a11y", "theme-runtime", "i18n-text", "regression", "brand",

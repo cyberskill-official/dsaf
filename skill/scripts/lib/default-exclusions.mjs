@@ -1,6 +1,7 @@
 /**
  * The paths a scan leaves out by default. One rule for the static scan (dsaf-hook.mjs), the token scan (audit-tokens.mjs),
- * the adoption scan (audit-adoption.mjs) and the pipeline that feeds them. The list is documented in docs/exit-codes.md
+ * the adoption scan (audit-adoption.mjs), the pipeline that feeds them, and the checker that `dsaf guardrails` writes
+ * (discipline-checker.mjs, which reads no config). The list is documented in docs/exit-codes.md
  * ("Default exclusions"); config "defaultIgnores": false turns it off except for ALWAYS_SKIPPED and dot-directories.
  */
 import { existsSync } from "node:fs";

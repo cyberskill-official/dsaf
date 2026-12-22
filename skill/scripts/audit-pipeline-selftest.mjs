@@ -28,7 +28,7 @@ export function runSelfTest({
   buildRuntimeArgs,
   capSummaryFindings,
   mapFindingToPersonas,
-  PERSONA_GROUP_PATTERNS,
+  PERSONA_TEXT_BY_GROUP,
   personaGroupOf,
   PIPELINE_VERSION,
   renderAuditMarkdown,
@@ -946,13 +946,17 @@ export function runSelfTest({
       );
       assert.equal(existsSync(r37AbortOut), false, "R36 A1-L1: mismatched weights must not create --out");
 
-      // Persona groups: the pattern table names exactly RULE_PERSONA_GROUPS (the values meta.personaGroup accepts), in order,
-      // and module rules route by meta.personaGroup (dsaf/a11y-meta-viewport matches no rule-id pattern).
+      // Persona groups: the text table names exactly RULE_PERSONA_GROUPS (the values personaGroup accepts), in order, and
+      // module rules route by meta.personaGroup.
       {
-        assert.deepEqual(PERSONA_GROUP_PATTERNS.map(([name]) => name), [...RULE_PERSONA_GROUPS]);
+        assert.deepEqual([...PERSONA_TEXT_BY_GROUP.keys()], [...RULE_PERSONA_GROUPS]);
         assert.equal(personaGroupOf("dsaf/a11y-meta-viewport"), "zoom");
         assert.equal(personaGroupOf("DSAF/Named-Color"), "color-token");
         assert.equal(personaGroupOf("dsaf/a11y-area-alt"), "a11y", "a module rule without personaGroup routes by its id");
+        // R14-checker-7: browser findings that reached no persona.
+        const lowVision = [{ id: "P04", axis: "Contrast, Zoom 200% & Motion Sensitivity" }, { id: "P02", axis: "Keyboard Navigation & Focus Discipline" }];
+        assert.deepEqual(mapFindingToPersonas({ ruleId: "dsaf/runtime-contrast" }, lowVision), ["P04"]);
+        assert.deepEqual(mapFindingToPersonas({ ruleId: "dsaf/runtime-keyboard-trap" }, lowVision), ["P02"]);
       }
       // Round 42 (R41-A3-M4 mapFindingToPersonas coverage for guardrail & waiver rules):
       const r42Personas = [

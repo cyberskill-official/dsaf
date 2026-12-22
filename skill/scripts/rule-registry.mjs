@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 /**
- * Built-in module rules as catalog entries (docs/writing-a-rule.md).
+ * The built-in rules as catalog entries (docs/writing-a-rule.md).
  *
- * A rule written with defineRule() in skill/scripts/rules/ and listed in rules/index.mjs is the single source of its
- * catalog entries. The catalogs build them from `meta` when they load:
+ * Every rule has one record: the `meta` of a module in rules/ (defineRule(), listed in rules/index.mjs), or an entry of
+ * legacy-rules.mjs for the rules that are still inline in a scanner. The catalogs are built from the records on load:
  *   RULE_CATALOG      (ci-report.mjs)      id, tier, defaultLevel, shortDescription, help
  *   RULE_METADATA     (rule-metadata.mjs)  basis, standards, rationale, fixable, maturity, since (and stableSince, when set)
  *   RULE_DOMAIN_META  (ds-manifest.mjs)    domains, requiresContext
- *   persona groups    (audit-pipeline.mjs) personaGroup, when no rule-id pattern decides it
- *   evaluated rules   (dsaf-hook.mjs)      element rules and js-object declaration rules (fileScanRuleIds in rule-api.mjs)
- * Legacy inline rules keep their hand-written entries in those catalogs; a module rule must not have one
- * (mergeModuleEntries throws, so the catalogs fail to load).
+ *   persona groups    (audit-pipeline.mjs) personaGroup
+ *   evaluated rules   (dsaf-hook.mjs, audit-tokens.mjs)  evaluatedBy; for a module rule, its handlers (fileScanRuleIds in rule-api.mjs)
+ * A rule without file domains or persona group, or with two records, stops the catalogs from loading.
  */
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { LEGACY_RULES } from "./legacy-rules.mjs";
+import { RULE_DOMAINS, RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { BUILTIN_RULES } from "./rules/index.mjs";
 
 /** The registered built-in module rules, in registration order (the same array as rules/index.mjs exports). */
@@ -25,9 +26,9 @@ export const METADATA_FIELDS = Object.freeze(["basis", "standards", "rationale",
 const copy = (value) => (Array.isArray(value) ? value.map(copy) : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, copy(v)])) : value);
 const pick = (meta, fields) => Object.fromEntries(fields.map((k) => [k, copy(meta[k])]));
 
-/** RULE_CATALOG entry of a module rule (a fresh, mutable object). */
+/** RULE_CATALOG entry of a rule (a fresh, mutable object). */
 export const catalogEntryOf = (rule) => pick(rule.meta, CATALOG_FIELDS);
-/** RULE_METADATA entry of a module rule: the required fields, plus `stableSince` when the rule declares it. */
+/** RULE_METADATA entry of a rule: the required fields, plus `stableSince` when the rule declares it. */
 export const metadataEntryOf = (rule) => ({ ...pick(rule.meta, METADATA_FIELDS), ...(rule.meta.stableSince !== undefined ? { stableSince: rule.meta.stableSince } : {}) });
 
 /**
@@ -46,11 +47,17 @@ export function checkStableSince(id, meta) {
   const later = [1, 2, 3].map((i) => Number(stable[i]) - Number(since[i])).find((d) => d !== 0) ?? 0;
   if (later <= 0) throw new Error(`${id}: stableSince ${meta.stableSince} must be a later release than since ${meta.since} (a rule that was stable in its first release has no stableSince)`);
 }
-/** RULE_DOMAIN_META entry of a module rule; built-in rules must declare meta.domains. */
+/** RULE_DOMAIN_META entry of a rule. */
 export function domainEntryOf(rule) {
-  const { id, domains, requiresContext } = rule.meta;
-  if (!Array.isArray(domains)) throw new Error(`${id}: built-in rules must declare meta.domains (docs/writing-a-rule.md)`);
+  const { domains, requiresContext } = rule.meta;
   return { domains: [...domains], ...(requiresContext ? { requiresContext: { ...requiresContext } } : {}) };
+}
+
+/** Throws when a built-in rule lacks what routes it. */
+function checkRouting(meta) {
+  const { id, domains } = meta;
+  if (!Array.isArray(domains) || domains.length === 0 || domains.some((d) => !RULE_DOMAINS.includes(d))) throw new Error(`${id}: a built-in rule must declare domains, from ${RULE_DOMAINS.join(", ")} (docs/writing-a-rule.md)`);
+  if (!RULE_PERSONA_GROUPS.includes(personaGroupOfMeta(meta))) throw new Error(`${id}: a built-in rule must declare personaGroup, one of ${RULE_PERSONA_GROUPS.join(", ")} (docs/writing-a-rule.md)`);
 }
 
 /**
@@ -79,28 +86,59 @@ const PLACEMENT = [
   ["dsaf/a11y-aria-hidden-body", "dsaf/a11y-td-headers-attr"],
 ];
 
-/**
- * `legacy` (hand-written entries keyed by rule id) plus `entryOf(rule)` for every module rule, as a new object.
- * Throws when a module rule also has a hand-written entry or two module rules share an id.
- */
-export function mergeModuleEntries(legacy, rules, entryOf, catalogName) {
+/** Where a catalog lists legacy rules in another place than legacy-rules.mjs does, as [id, ids that follow it]: only the order. */
+const LEGACY_ORDER = {
+  RULE_METADATA: [
+    ["dsaf/tailwind-theme-contract", "dsaf/waiver-expired"],
+    ["dsaf/waiver-malformed", "dsaf/waiver-reason-weak"],
+  ],
+  RULE_DOMAIN_META: [
+    ["dsaf/dtcg-type-mismatch", "dsaf/dtcg-missing-type", "dsaf/dtcg-legacy-key"],
+    ["dsaf/dtcg-invalid-composite", "dsaf/dtcg-invalid-name"],
+    ["dsaf/runtime-check-failed", "dsaf/runtime-overflow", "dsaf/runtime-layout-clip", "dsaf/runtime-target-size", "dsaf/runtime-contrast", "dsaf/runtime-focus-leak", "dsaf/runtime-keyboard-trap", "dsaf/runtime-disabled-contrast", "dsaf/runtime-covered-text", "dsaf/runtime-rtl", "dsaf/runtime-shell-contract", "dsaf/runtime-interaction-fail", "dsaf/runtime-screenshot-diff", "dsaf/runtime-wiring-diff"],
+    ["dsaf/waiver-reason-weak", "dsaf/waiver-expired"],
+    ["dsaf/story-coverage-gap", "dsaf/design-md-broken-ref"],
+    ["dsaf/design-md-orphan-token", "dsaf/design-md-token-like-ignored", "dsaf/design-md-missing-primary", "dsaf/design-md-invalid-color", "dsaf/design-md-duplicate-key", "dsaf/design-md-unquoted-hex"],
+    ["dsaf/design-md-section-order", "dsaf/token-cvd-indistinct"],
+    ["dsaf/token-grade-contrast", "dsaf/ci-soft-skip", "dsaf/provenance-stale"],
+  ],
+};
+
+/** Every built-in rule as `{ meta }`, by id: the legacy records, then the module rules. Throws on a rule with two records. */
+function builtInRules(legacy = LEGACY_RULES, modules = MODULE_RULES) {
   const byId = new Map();
-  for (const rule of rules) {
-    const id = rule.meta.id;
-    if (Object.hasOwn(legacy, id)) throw new Error(`${catalogName}: ${id} is a module rule and also has a hand-written entry; delete the hand-written entry (the module's meta is the source)`);
-    if (byId.has(id)) throw new Error(`${catalogName}: module rule ${id} is registered twice`);
-    byId.set(id, rule);
+  for (const rule of [...legacy.map((meta) => ({ meta })), ...modules]) {
+    if (byId.has(rule.meta.id)) throw new Error(`${rule.meta.id} has two records (legacy-rules.mjs, rules/index.mjs); a rule has one`);
+    checkRouting(rule.meta);
+    byId.set(rule.meta.id, rule);
   }
-  const order = Object.keys(legacy);
-  const placed = new Set();
-  for (const [id, after] of PLACEMENT) {
-    if (!byId.has(id)) continue;
-    const at = order.indexOf(after);
-    order.splice(at < 0 ? order.length : at + 1, 0, id);
-    placed.add(id);
+  return byId;
+}
+
+/** The catalog `name`: `entryOf(rule)` by rule id, for every built-in rule. */
+export function buildCatalog(name, entryOf) {
+  const byId = builtInRules();
+  const order = LEGACY_RULES.map((r) => r.id);
+  for (const [after, ...ids] of LEGACY_ORDER[name] || []) {
+    for (const id of ids) order.splice(order.indexOf(id), 1);
+    order.splice(order.indexOf(after) + 1, 0, ...ids);
   }
-  for (const id of byId.keys()) if (!placed.has(id)) order.push(id);
-  return Object.fromEntries(order.map((id) => [id, byId.has(id) ? entryOf(byId.get(id)) : legacy[id]]));
+  for (const [id, after] of PLACEMENT) order.splice(order.indexOf(after) + 1, 0, id);
+  return Object.fromEntries([...new Set([...order, ...byId.keys()])].map((id) => [id, entryOf(byId.get(id))]));
+}
+
+/** Ids of the legacy rules that `scan` ("file-scan" or "token-scan") always looks for, of one tier or of all. */
+export function legacyRuleIds(scan, tier) {
+  return LEGACY_RULES.filter((r) => r.evaluatedBy?.includes(scan) && (!tier || r.tier === tier)).map((r) => r.id);
+}
+
+// The group of a module rule that sets no `meta.personaGroup`, by the start of its name.
+const PERSONA_GROUP_BY_PREFIX = [["a11y-", "a11y"], ["off-scale-", "token-drift"]];
+const personaGroupOfMeta = (meta) => meta.personaGroup ?? PERSONA_GROUP_BY_PREFIX.find(([prefix]) => meta.id.startsWith(`dsaf/${prefix}`))?.[1];
+
+/** Persona group by rule name without the namespace, so `dsaf/<name>` and the same name from another engine route alike. */
+export function personaGroupsByRuleName() {
+  return new Map([...builtInRules().values()].map(({ meta }) => [meta.id.slice(meta.id.indexOf("/") + 1), personaGroupOfMeta(meta)]));
 }
 
 /**
@@ -143,7 +181,7 @@ export function customCatalogEntryOf(rule) {
 
 /**
  * Self-test: registers a synthetic module rule before the catalogs load and checks that every derived catalog
- * (and the consumers that read them) picks it up exactly once, with no hand-written entry for any module rule.
+ * (and the consumers that read them) picks it up exactly once, and that a rule with two records, no domains or no persona group is refused.
  */
 async function runSelfTest() {
   const assert = (await import("node:assert/strict")).default;
@@ -174,7 +212,7 @@ async function runSelfTest() {
     create: (ctx) => ({ element: (node) => node.tag === "kbd" && ctx.report({ node, message: "synthetic" }) }),
   });
   const syntheticDecl = defineRule({
-    meta: { ...synthetic.meta, id: "dsaf/zz-synthetic-decl", tier: "reflex", defaultLevel: "warning", basis: "design-system", standards: [], domains: ["jsx"], requiresContext: undefined, personaGroup: undefined },
+    meta: { ...synthetic.meta, id: "dsaf/zz-synthetic-decl", tier: "reflex", defaultLevel: "warning", basis: "design-system", standards: [], domains: ["jsx"], requiresContext: undefined, personaGroup: "token-drift" },
     properties: ["color"],
     sources: ["js-object"],
     create: () => ({ declaration() {} }),
@@ -185,27 +223,31 @@ async function runSelfTest() {
   }
   const ids = MODULE_RULES.map((r) => r.meta.id);
 
-  const { LEGACY_RULE_CATALOG, RULE_CATALOG, applyGateProfile, formatSarif, parseRuleSet, ruleIsNewerThan } = await import("./ci-report.mjs");
-  const { LEGACY_RULE_METADATA, RULE_METADATA, ruleHelpUri } = await import("./rule-metadata.mjs");
-  const { LEGACY_RULE_DOMAIN_META, RULE_DOMAIN_META } = await import("./ds-manifest.mjs");
+  const { RULE_CATALOG, applyGateProfile, formatSarif, parseRuleSet, ruleIsNewerThan } = await import("./ci-report.mjs");
+  const { RULE_METADATA, ruleHelpUri } = await import("./rule-metadata.mjs");
+  const { RULE_DOMAIN_META } = await import("./ds-manifest.mjs");
   const { mapFindingToPersonas } = await import("./audit-pipeline.mjs");
 
-  for (const [name, legacy, merged] of [["RULE_CATALOG", LEGACY_RULE_CATALOG, RULE_CATALOG], ["RULE_METADATA", LEGACY_RULE_METADATA, RULE_METADATA], ["RULE_DOMAIN_META", LEGACY_RULE_DOMAIN_META, RULE_DOMAIN_META]]) {
-    assert.deepEqual(ids.filter((id) => Object.hasOwn(legacy, id)), [], `${name}: module rules with a hand-written entry`);
-    const keys = Object.keys(merged);
-    assert.equal(keys.length, new Set(keys).size);
-    assert.equal(keys.length, Object.keys(legacy).length + ids.length, `${name}: legacy entries plus each module rule once`);
+  for (const [name, catalog] of [["RULE_CATALOG", RULE_CATALOG], ["RULE_METADATA", RULE_METADATA], ["RULE_DOMAIN_META", RULE_DOMAIN_META]]) {
+    const keys = Object.keys(catalog);
+    assert.deepEqual([...keys].sort(), [...LEGACY_RULES.map((r) => r.id), ...ids].sort(), `${name}: every legacy record and every module rule once`);
     assert.deepEqual(keys.slice(-2), ["dsaf/zz-synthetic-floor", "dsaf/zz-synthetic-decl"], `${name}: new module rules follow the legacy entries`);
-    assert.throws(() => mergeModuleEntries({ ...legacy, [ids[0]]: {} }, MODULE_RULES, () => ({}), name), /also has a hand-written entry/);
   }
-  assert.throws(() => mergeModuleEntries({}, [synthetic, synthetic], catalogEntryOf, "X"), /registered twice/);
-  assert.throws(() => domainEntryOf({ meta: { id: "dsaf/x" } }), /must declare meta\.domains/);
+  // R14-checker-6: one complete record per rule.
+  const [first] = LEGACY_RULES;
+  assert.throws(() => builtInRules([...LEGACY_RULES, { ...first, id: ids[0] }]), /has two records/);
+  assert.throws(() => builtInRules([first, first], []), /has two records/);
+  assert.throws(() => builtInRules([], [synthetic, synthetic]), /has two records/);
+  for (const domains of [undefined, [], ["everywhere"]]) assert.throws(() => builtInRules([{ ...first, domains }], []), /must declare domains/);
+  // R14-checker-7: a rule no persona is routed to.
+  for (const personaGroup of [undefined, "everyone"]) assert.throws(() => builtInRules([{ ...first, personaGroup }], []), /must declare personaGroup/);
+  assert.throws(() => builtInRules([], [{ meta: { ...synthetic.meta, personaGroup: undefined } }]), /must declare personaGroup/);
 
-  // Every module rule: the catalog entry is its meta (plus the derived helpUri), field for field and in catalog key order.
-  for (const rule of MODULE_RULES) {
+  // Every rule: the catalog entry is its record (plus the derived helpUri), field for field and in catalog key order.
+  for (const rule of builtInRules().values()) {
     const { id } = rule.meta;
     const entry = RULE_CATALOG[id];
-    assert.deepEqual(Object.keys(entry), [...CATALOG_FIELDS, ...METADATA_FIELDS, "helpUri"], `${id}: catalog key order`);
+    assert.deepEqual(Object.keys(entry), [...CATALOG_FIELDS, ...METADATA_FIELDS, ...(rule.meta.stableSince ? ["stableSince"] : []), "helpUri"], `${id}: catalog key order`);
     for (const k of [...CATALOG_FIELDS, ...METADATA_FIELDS]) assert.deepEqual(entry[k], rule.meta[k], `${id}: RULE_CATALOG.${k}`);
     assert.equal(entry.helpUri, ruleHelpUri(id));
     assert.deepEqual(RULE_METADATA[id], metadataEntryOf(rule));
@@ -253,7 +295,7 @@ async function runSelfTest() {
   assert.equal(descriptor?.shortDescription?.text, "Synthetic <kbd> element.");
   assert.equal(descriptor?.helpUri, ruleHelpUri("dsaf/zz-synthetic-floor"));
 
-  // Persona routing: meta.personaGroup decides the group ("zoom" has no rule-id pattern of its own).
+  // Persona routing: personaGroup decides the group.
   const personas = [{ id: "P-zoom", axis: "low-vision" }, { id: "P-token", axis: "token drift" }];
   assert.deepEqual(mapFindingToPersonas({ ruleId: "dsaf/zz-synthetic-floor" }, personas), ["P-zoom"]);
   assert.deepEqual(mapFindingToPersonas({ ruleId: "dsaf/a11y-meta-viewport" }, personas), ["P-zoom"]);
@@ -285,7 +327,7 @@ async function runSelfTest() {
     const { renderRuleDocsMarkdown, ruleCounts } = await import(pathToFileURL(docsGen).href); // a bare absolute path is not importable on Windows
     const md = renderRuleDocsMarkdown();
     assert.ok(md.includes('<a id="zz-synthetic-floor"></a>') && md.includes("Synthetic &lt;kbd> element."), "rules reference lists the synthetic rule");
-    assert.equal(ruleCounts().total, Object.keys(LEGACY_RULE_CATALOG).length + ids.length);
+    assert.equal(ruleCounts().total, LEGACY_RULES.length + ids.length);
   }
   // Custom rules join the attached catalogs at run time and leave them again; a built-in id is never shadowed.
   const customRule = defineRule({ meta: { ...syntheticDecl.meta, id: "custom/zz-house", source: "custom", helpUri: "https://example.invalid/house" }, create: () => ({}) });
@@ -301,7 +343,7 @@ async function runSelfTest() {
   assert.throws(() => setCustomCatalogRules([defineRule({ meta: { ...customRule.meta, id: "dsaf/named-color" }, create: () => ({}) })]), /collides with a built-in rule id/);
   assert.ok(Object.hasOwn(RULE_CATALOG, "dsaf/named-color"), "a rejected custom rule leaves the built-in entry alone");
 
-  console.log(`RULE_REGISTRY_SELF_TEST_PASSED (${realIds.length} module rules, ${Object.keys(LEGACY_RULE_CATALOG).length} legacy catalog entries)`);
+  console.log(`RULE_REGISTRY_SELF_TEST_PASSED (${realIds.length} module rules, ${LEGACY_RULES.length} legacy records)`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

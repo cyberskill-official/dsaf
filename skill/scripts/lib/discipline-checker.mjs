@@ -9,47 +9,18 @@
  * scanner to keep in step. Run in place, it uses the whole scanner and must report the same.
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { extractImportantStyleSurfacePreservingLines, findSvgBlockRanges, hasSortedSpanAt, maskRangePreservingLines, mergeSortedSpans, scanMarkupContexts, stripCommentsPreservingLines } from "../ci-report.mjs";
 import { decodeSourceBytes, projectMdxAsAstro, scanUiContent } from "../dsaf-hook.mjs";
 import { escCtl } from "../term-safe.mjs";
+import { defaultExclusions } from "./default-exclusions.mjs";
 
 // false with `--stack css`: Tailwind arbitrary values are then not counted.
 const CHECK_TAILWIND = true;
 
-const SKIP = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vite",
-  "coverage",
-  "draft",
-  "audit-output",
-  "dsaf-audit-output",
-  "playwright-report",
-  "test-results",
-  "_site",
-  "src-tauri",
-  ".vercel-static",
-  ".storybook-public",
-  "__pycache__",
-  ".venv",
-]);
+// The extensions of the file scan, and .mjs and .cjs.
 const EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".ts", ".js", ".mjs", ".cjs", ".mdx", ".vue", ".svelte", ".html", ".htm", ".astro"]);
-const EXCLUDED_REL_RE =
-  /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:\.git|node_modules|dist|build|\.next|\.nuxt|\.svelte-kit|\.turbo|\.vite|coverage|draft|demos?|demo\d+|examples?|samples?|docs\/status|audit-output|dsaf-audit-output|playwright-report|test-results|_site|src-tauri|\.vercel-static|\.storybook-public|__pycache__|\.venv|tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static)\/|\.min\.(?:css|js)$|\.bundle\.(?:css|js|mjs)$|(^|\/)(?:public\/assets|static\/chunks|vendor|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\/)/i;
-
-const hasSkippedDirSegment = (p) =>
-  String(p || "")
-    .split(/[\\/]+/)
-    .filter(Boolean)
-    .some((seg) => SKIP.has(seg) || (seg !== "." && seg !== ".." && seg.startsWith(".")));
+const isUiFile = (name) => EXTS.has(extname(name).toLowerCase());
 
 function safeReal(p) {
   try {
@@ -59,155 +30,70 @@ function safeReal(p) {
   }
 }
 
-function findNearestRepoRoot(startDir) {
-  let cur = resolve(startDir);
-  while (true) {
-    if (existsSync(join(cur, ".git")) || existsSync(join(cur, "package.json"))) return safeReal(cur);
-    const parent = dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
-  }
-}
-
-function isRelWithin(relPath) {
-  return relPath === "" || (relPath !== ".." && !relPath.startsWith("../") && !isAbsolute(relPath));
-}
-
-function walk(dir, root, out = [], seenDirs = new Set(), realRootDir = safeReal(root), seenFiles = new Set()) {
+/** The UI files under `root`, without the default exclusions of every DSAF scan. A link is followed inside `root` only. */
+function walk(root) {
+  const isExcluded = defaultExclusions(root);
+  const realRoot = safeReal(root);
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const normKey = (p) => (ciFs ? p.toLowerCase() : p);
-  const queue = [dir];
+  const relTo = (from, p) => relative(from, p).replace(/\\/g, "/");
+  const out = [];
+  const seenDirs = new Set();
+  const seenFiles = new Set();
+  // Real directories and files first, so that what is reached both ways is listed under its own name.
+  const queue = [root];
   const symQueue = [];
   const symFiles = [];
   while (queue.length > 0 || symQueue.length > 0) {
-    const curDir = queue.length > 0 ? queue.shift() : symQueue.shift();
-    const realDir = safeReal(curDir);
-    const dirKey = normKey(realDir);
+    const dir = queue.length > 0 ? queue.shift() : symQueue.shift();
+    const dirKey = normKey(safeReal(dir));
     if (seenDirs.has(dirKey)) continue;
     seenDirs.add(dirKey);
     let entries;
     try {
-      entries = readdirSync(curDir, { withFileTypes: true }).sort(
-        (a, b) => Number(a.isSymbolicLink()) - Number(b.isSymbolicLink()) || a.name.localeCompare(b.name, "en")
-      );
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
     } catch (err) {
       if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) continue;
-      const relDir = relative(root, curDir).replace(/\\/g, "/") || ".";
-      console.error("ERROR: Failed to read directory " + escCtl(relDir) + ": " + escCtl(err && err.message ? err.message : String(err)));
+      console.error("ERROR: Failed to read directory " + escCtl(relTo(root, dir) || ".") + ": " + escCtl(err && err.message ? err.message : String(err)));
       process.exit(2);
     }
     for (const e of entries) {
-      if (SKIP.has(e.name)) continue;
-      const full = join(curDir, e.name);
-      const isSym = e.isSymbolicLink();
-      let st;
-      let realT;
-      if (isSym) {
+      const full = join(dir, e.name);
+      const rel = relTo(root, full);
+      let st = e;
+      if (e.isSymbolicLink()) {
         try {
           st = statSync(full);
-          realT = realpathSync(full);
         } catch {
           continue;
         }
-      } else {
-        st = e.isDirectory() ? { isDirectory: () => true, isFile: () => false } : e.isFile() ? { isDirectory: () => false, isFile: () => true } : null;
-        if (!st) {
-          try {
-            st = statSync(full);
-          } catch {
-            continue;
-          }
-        }
-        realT = safeReal(full);
       }
       const isDir = st.isDirectory();
-      if (isDir && e.name.startsWith(".")) continue;
-      const entryRel = relative(root, full).replace(/\\/g, "/");
-      if (isDir) {
-        if (entryRel && (hasSkippedDirSegment(entryRel) || EXCLUDED_REL_RE.test(entryRel + "/"))) continue;
-      } else if (entryRel && EXCLUDED_REL_RE.test(entryRel)) {
-        continue;
+      if (!isDir && !(st.isFile() && isUiFile(e.name))) continue;
+      if (isExcluded(rel, isDir)) continue;
+      const real = safeReal(full);
+      if (e.isSymbolicLink()) {
+        const realRel = relTo(realRoot, real);
+        if (realRel === ".." || realRel.startsWith("../") || isAbsolute(realRel) || isExcluded(realRel, isDir)) continue;
       }
-      if (SKIP.has(basename(realT)) || (isDir && basename(realT).startsWith("."))) continue;
-      const realRel = relative(realRootDir, realT).replace(/\\/g, "/");
-      if (!isRelWithin(realRel)) continue;
-      if (isDir) {
-        if (realRel && (hasSkippedDirSegment(realRel) || EXCLUDED_REL_RE.test(realRel + "/"))) continue;
-      } else {
-        const dirPart = dirname(realRel);
-        if (EXCLUDED_REL_RE.test(realRel) || (dirPart !== "." && hasSkippedDirSegment(dirPart))) continue;
-      }
-      if (isDir) {
-        if (seenDirs.has(normKey(realT))) continue;
-        if (isSym) symQueue.push(full);
-        else queue.push(full);
-      } else if (st.isFile() && EXTS.has(extname(e.name).toLowerCase())) {
-        const rel = entryRel;
-        if (!EXCLUDED_REL_RE.test(rel)) {
-          const fileKey = normKey(realT);
-          if (isSym) {
-            symFiles.push({ rel, full, fileKey });
-          } else if (!seenFiles.has(fileKey)) {
-            seenFiles.add(fileKey);
-            out.push({ rel, full });
-          }
-        }
-      }
+      if (isDir) (e.isSymbolicLink() ? symQueue : queue).push(full);
+      else (e.isSymbolicLink() ? symFiles : out).push({ rel, full, key: normKey(real) });
     }
   }
-  for (const sf of symFiles.sort((a, b) => a.rel.localeCompare(b.rel, "en"))) {
-    if (seenFiles.has(sf.fileKey)) continue;
-    seenFiles.add(sf.fileKey);
-    out.push({ rel: sf.rel, full: sf.full });
+  for (const f of out) seenFiles.add(f.key);
+  for (const f of symFiles.sort((a, b) => a.rel.localeCompare(b.rel, "en"))) {
+    if (seenFiles.has(f.key)) continue;
+    seenFiles.add(f.key);
+    out.push(f);
   }
   return out.sort((a, b) => a.rel.localeCompare(b.rel, "en"));
 }
 
-/** The scanned files, relative to `root`. A target that is itself in an excluded place of its repository gives none. */
+/** The files to check. What is named on the command line is checked wherever it lies, as in `dsaf hook check`. */
 function collectTargets(root) {
-  const realRoot = safeReal(root);
-  const realCwd = safeReal(process.cwd());
-  const rawArgRel = relative(realCwd, realRoot).replace(/\\/g, "/");
-  const insideCwd = isRelWithin(rawArgRel);
-  const rootSt = statSync(root);
-  if (rootSt.isFile()) {
-    const bName = basename(root);
-    let skipFile = !EXTS.has(extname(bName).toLowerCase());
-    if (!skipFile) {
-      if (insideCwd && rawArgRel) {
-        const dPart = dirname(rawArgRel);
-        skipFile = EXCLUDED_REL_RE.test(rawArgRel) || (dPart !== "." && hasSkippedDirSegment(dPart));
-      } else {
-        const repoR = findNearestRepoRoot(dirname(realRoot));
-        const relR = repoR ? relative(repoR, realRoot).replace(/\\/g, "/") : "";
-        if (repoR && relR && isRelWithin(relR)) {
-          const dPart = dirname(relR);
-          skipFile = EXCLUDED_REL_RE.test(relR) || (dPart !== "." && hasSkippedDirSegment(dPart));
-        } else {
-          const parentB = basename(dirname(realRoot));
-          skipFile = EXCLUDED_REL_RE.test(bName) || SKIP.has(parentB) || EXCLUDED_REL_RE.test(parentB + "/");
-        }
-      }
-    }
-    return skipFile ? [] : [{ rel: bName, full: root }];
-  }
-  if (rootSt.isDirectory()) {
-    let skipDir;
-    if (insideCwd) {
-      skipDir = Boolean(rawArgRel) && (hasSkippedDirSegment(rawArgRel) || EXCLUDED_REL_RE.test(rawArgRel + "/"));
-    } else {
-      const repoR = findNearestRepoRoot(realRoot);
-      const relR = repoR ? relative(repoR, realRoot).replace(/\\/g, "/") : "";
-      if (repoR && relR && isRelWithin(relR)) {
-        skipDir = hasSkippedDirSegment(relR) || EXCLUDED_REL_RE.test(relR + "/");
-      } else {
-        const bReal = basename(realRoot);
-        skipDir = SKIP.has(bReal) || (!repoR && EXCLUDED_REL_RE.test(bReal + "/"));
-      }
-    }
-    return skipDir ? [] : walk(root, root);
-  }
-  return [];
+  const st = statSync(root);
+  if (st.isDirectory()) return walk(root);
+  return st.isFile() && isUiFile(root) ? [{ rel: basename(root), full: root }] : [];
 }
 
 const HEX = "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])";

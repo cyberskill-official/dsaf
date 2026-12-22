@@ -21,6 +21,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
 import { extractStylesheetDeclarations, onCustomRulesChange, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import "./rules/index.mjs";
+import { legacyRuleIds } from "./rule-registry.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
@@ -3586,61 +3587,9 @@ export const TW_ARB_FONT_SIZE_RE =
 const REFLEX_HEX_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const REFLEX_IMP_RE = /!\s*important\b/gi;
 // Shared linear-time scanTwHashVariantSpans imported from ./lib/tailwind-core.mjs.
-// Legacy inline Floor rules of the file scan; module rules (rules/index.mjs) are added from the registry.
-const FLOOR_EVALUATED_RULES = [
-  "dsaf/no-transition-all",
-  "dsaf/no-layout-transition",
-  "dsaf/no-100vw",
-  "dsaf/no-outline-none-naked",
-  "dsaf/no-autoplay-unmuted",
-  "dsaf/no-hidden-at-rest",
-  "dsaf/no-hover-on-disabled",
-  "dsaf/a11y-image-alt",
-  "dsaf/a11y-html-has-lang",
-  "dsaf/a11y-document-title",
-  "dsaf/a11y-label",
-  "dsaf/a11y-select-name",
-  "dsaf/a11y-click-events-have-key-events",
-  "dsaf/a11y-interactive-supports-focus",
-  "dsaf/a11y-positive-tabindex",
-  "dsaf/a11y-no-autofocus",
-  "dsaf/a11y-aria-roles",
-  "dsaf/a11y-aria-props",
-  "dsaf/a11y-aria-valid-attr-value",
-  "dsaf/a11y-aria-required-attr",
-  "dsaf/a11y-aria-hidden-focus",
-  "dsaf/a11y-media-has-caption",
-  "dsaf/a11y-frame-title",
-  "dsaf/a11y-no-duplicate-id",
-  "dsaf/a11y-nested-interactive",
-  "dsaf/a11y-button-name",
-  "dsaf/a11y-link-name",
-  "dsaf/a11y-anchor-is-valid",
-  "dsaf/a11y-autocomplete-valid",
-  "dsaf/a11y-table-headers",
-  "dsaf/a11y-landmark-unique",
-  "dsaf/a11y-heading-order",
-  ...fileScanRuleIds("floor"),
-];
-// (dsaf/a11y-landmark-main is Reflex: see REFLEX rule lists / RULE_CATALOG)
-const REFLEX_EVALUATED_RULES_BASE = [
-  "dsaf/hardcoded-color",
-  "dsaf/important-override",
-  "dsaf/tailwind-arbitrary",
-  "dsaf/no-unguarded-ime-keydown",
-  "dsaf/disabled-cursor",
-  "dsaf/no-physical-properties",
-  "dsaf/focus-outline-keyboard-only",
-  "dsaf/no-classname-clobber",
-  "dsaf/no-dark-variant-override",
-  "dsaf/no-spectral-tailwind-color",
-  "dsaf/token-role-mismatch",
-  "dsaf/no-useless-hover",
-  "dsaf/no-component-color-override",
-  "dsaf/shadow-part-drift",
-  "dsaf/a11y-landmark-main",
-  ...fileScanRuleIds("reflex"),
-];
+// The rules the file scan always looks for: `evaluatedBy` in legacy-rules.mjs, and the module rules (rules/index.mjs).
+const FLOOR_EVALUATED_RULES = [...legacyRuleIds("file-scan", "floor"), ...fileScanRuleIds("floor")];
+const REFLEX_EVALUATED_RULES_BASE = [...legacyRuleIds("file-scan", "reflex"), ...fileScanRuleIds("reflex")];
 const REFLEX_EVALUATED_RULES_MOTION = [...REFLEX_EVALUATED_RULES_BASE, "dsaf/motion-raw-timing"];
 const ALL_EVALUATED_RULES_BASE = [...FLOOR_EVALUATED_RULES, ...REFLEX_EVALUATED_RULES_BASE];
 const ALL_EVALUATED_RULES_MOTION = [...FLOOR_EVALUATED_RULES, ...REFLEX_EVALUATED_RULES_MOTION];

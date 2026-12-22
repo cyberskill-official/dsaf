@@ -89,6 +89,8 @@ A symbolic link that stays inside the scanned directory is followed, and its tar
 
 `check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped.
 
+The `check-design-discipline.mjs` checker that `dsaf guardrails` writes leaves the same paths out. It reads no `dsaf.config.json`, so `defaultIgnores` and `ignores` do not change what it reads.
+
 | Where | Names |
 |---|---|
 | Anywhere | `node_modules/`; every directory whose name starts with a dot; `__tests__/`, `__fixtures__/`; `*.test.*`, `*.spec.*`; `*.min.css`, `*.min.js`, `*.bundle.css`, `*.bundle.js`, `*.bundle.mjs`; `storybook-static/`, `_audit/`, `_vendor/`, `_site/`, `src-tauri/`, `playwright-report/`, `test-results/`, `audit-output/`, `dsaf-audit-output/`, `__pycache__/`; `docs/status/`, `public/assets/`, `static/chunks/`, `ios/App/App/public/`, `android/app/src/main/assets/public/` |

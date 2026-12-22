@@ -27,7 +27,7 @@ import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffecti
 import { agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
-import { MODULE_RULES } from "./rule-registry.mjs";
+import { personaGroupsByRuleName } from "./rule-registry.mjs";
 import { activeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
@@ -385,44 +385,42 @@ function loadOrGeneratePersonas(target, recon) {
 }
 
 /**
- * Persona groups as [name, rule-id pattern, persona-text pattern], in the order the rule-id patterns are tried (names:
- * RULE_PERSONA_GROUPS in rule-api.mjs). A built-in module rule that sets `meta.personaGroup` takes that group instead.
+ * The persona text that each persona group matches (names: RULE_PERSONA_GROUPS in rule-api.mjs). A rule names its group in its
+ * record (`personaGroup` in legacy-rules.mjs, `meta.personaGroup` of a module rule).
  */
-export const PERSONA_GROUP_PATTERNS = [
-  ["runtime", /(runtime-check|runtime-disabled-hover|runtime-disabled-cursor|runtime-modal-stack|runtime-forced-colors|runtime-focus-obscured|runtime-label-in-name|runtime-pointer-cancellation|runtime-wai-aria-fail|runtime-broken-image|runtime-script-error|runtime-focus-pixel-fail|runtime-text-spacing-clip|runtime-zoom-200-clip|runtime-reflow-400-overflow|runtime-ios-input-zoom|runtime-invalid-disabled-distinction|runtime-zero-js-fail)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/],
-  ["tables", /(runtime-table-headers|a11y-table-headers)/, /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/],
-  ["language", /a11y-html-has-lang/, /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/],
-  ["motion-media", /a11y-media-has-caption/, /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/],
-  ["zoom", null, /low-vision|mobile|390|responsive|zoom|screen reader|conformance/],
-  ["forms", /(a11y-label|a11y-select-name|a11y-autocomplete-valid)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/],
-  ["a11y", /a11y-/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|cognitive|motor|low-vision|visitor/],
-  ["theme-runtime", /(runtime-dark-light-patch|runtime-theme-scope-leak)/, /contrast|dark|token|conformance|low-vision|theme/],
-  ["i18n-text", /runtime-diacritic-clip|bilingual-parity-gap/, /international|localization|rtl|diacritic|typography|conformance/],
-  ["regression", /regression-detected/, /maintainer|governance|conformance|consumer|visual|keyboard/],
-  ["brand", /(design-md-contrast-fail|design-md-broken-ref|design-md-invalid-color|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
-  ["craft", /(craft-|slop-ai-tell|multipage-inconsistency)/, /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
-  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|design-md-unquoted-hex|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
-  ["keyboard", /(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
-  ["overflow", /no-100vw/, /mobile|390|responsive|table|overflow|hybrid/],
-  ["rtl", /no-physical-properties/, /international|localization|rtl|diacritic|conformance/],
-  ["color-token", /(hardcoded-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/, /contrast|dark|token|conformance|low-vision|theme/],
-  ["adoption", /(adoption-low|deprecated-prop-used|manifest-coverage-gap|rsc-barrel-use-client|registry-schema-invalid|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)/, /adoption|consumer|conformance|drift|maintainer|governance|token/],
-  ["stories", /(story-coverage-gap|component-parity-gap)/, /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/],
-  ["governance", /(waiver-receipt-drift|new-drift-finding|policy-changed|ci-soft-skip|provenance-stale)/, /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
-  ["token-drift", /(important|off-grid|off-scale-|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/, /token|conformance|drift|consumer|visual|maintainer|governance/],
-  ["motion", /(transition|layout-transition|autoplay|hidden-at-rest|motion)/, /motion|low-vision|keyboard|visitor|resilience/],
-];
-const PERSONA_TEXT_BY_GROUP = new Map(PERSONA_GROUP_PATTERNS.map(([name, , textRe]) => [name, textRe]));
-// Keyed by the rule name without its namespace, so `dsaf/<name>` and the same name from another engine route alike.
-const MODULE_PERSONA_GROUP = new Map(MODULE_RULES.filter((r) => r.meta.personaGroup).map((r) => [r.meta.id.slice(r.meta.id.indexOf("/") + 1), r.meta.personaGroup]));
+export const PERSONA_TEXT_BY_GROUP = new Map([
+  ["runtime", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/],
+  ["tables", /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/],
+  ["language", /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/],
+  ["motion-media", /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/],
+  ["zoom", /low-vision|mobile|390|responsive|zoom|screen reader|conformance/],
+  ["forms", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/],
+  ["a11y", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|cognitive|motor|low-vision|visitor/],
+  ["theme-runtime", /contrast|dark|token|conformance|low-vision|theme/],
+  ["i18n-text", /international|localization|rtl|diacritic|typography|conformance/],
+  ["regression", /maintainer|governance|conformance|consumer|visual|keyboard/],
+  ["brand", /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
+  ["craft", /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
+  ["design-md-contract", /maintainer|governance|conformance|motion|rtl|focus|contrast/],
+  ["keyboard", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
+  ["overflow", /mobile|390|responsive|table|overflow|hybrid/],
+  ["rtl", /international|localization|rtl|diacritic|conformance/],
+  ["color-token", /contrast|dark|token|conformance|low-vision|theme/],
+  ["adoption", /adoption|consumer|conformance|drift|maintainer|governance|token/],
+  ["stories", /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/],
+  ["governance", /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
+  ["token-drift", /token|conformance|drift|consumer|visual|maintainer|governance/],
+  ["motion", /motion|low-vision|keyboard|visitor|resilience/],
+]);
+const PERSONA_GROUP_BY_RULE = personaGroupsByRuleName();
 
-/** Persona group of a rule id: the module rule's `meta.personaGroup`, else the first group whose rule-id pattern matches; or null. */
+/** Persona group of a rule id, or null when no rule has that name. */
 export function personaGroupOf(ruleId) {
   const rule = String(ruleId || "").toLowerCase();
   // An active project custom rule routes by its own full id (its name may repeat a built-in rule's name).
   const custom = activeCustomRules().find((r) => r.meta.id === rule);
   if (custom) return custom.meta.personaGroup;
-  return MODULE_PERSONA_GROUP.get(rule.slice(rule.lastIndexOf("/") + 1)) ?? PERSONA_GROUP_PATTERNS.find(([, ruleRe]) => ruleRe && ruleRe.test(rule))?.[0] ?? null;
+  return PERSONA_GROUP_BY_RULE.get(rule.slice(rule.lastIndexOf("/") + 1)) ?? null;
 }
 
 export function mapFindingToPersonas(finding, personas = []) {
@@ -2507,7 +2505,7 @@ async function runSelfTest() {
     buildRuntimeArgs,
     capSummaryFindings,
     mapFindingToPersonas,
-    PERSONA_GROUP_PATTERNS,
+    PERSONA_TEXT_BY_GROUP,
     personaGroupOf,
     PIPELINE_VERSION,
     renderAuditMarkdown,

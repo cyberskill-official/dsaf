@@ -142,10 +142,10 @@ function testBundler(scratch) {
 /** The checker without the scanner's drift: bundle = source program = `dsaf hook check`, on everything there is to scan. */
 function testScannerAgreement(scratch, checkers) {
   const cases = JSON.parse(readFileSync(join(REPO_ROOT, "tests/guardrails/cases.json"), "utf8"));
-  // Only what both read: the checker leaves out every fixtures/, tests/ and dist/, `dsaf hook check` those next to a package.json.
+  // Neutral directory names: both skip a fixtures/ or tests/ directly under the scanned directory.
   const root = join(scratch, "symmetry");
   cpSync(join(REPO_ROOT, "fixtures"), join(root, "fx"), { recursive: true });
-  cpSync(join(REPO_ROOT, "tests/rules"), join(root, "rules"), { recursive: true, filter: (p) => basename(p) !== "dist" });
+  cpSync(join(REPO_ROOT, "tests/rules"), join(root, "rules"), { recursive: true });
   tree(root, Object.fromEntries(cases.map(([name, source], i) => [`cases/${i}/${name}`, source])));
 
   // The checker prints its first 20 files only; the comparison needs all of them.
@@ -207,7 +207,6 @@ function testScannerAgreement(scratch, checkers) {
 
 function testChecker(scratch, checker) {
   const BAD = ".x { color: #ff00aa; }\n";
-  const elsewhere = tree(join(scratch, "elsewhere"), {});
   const styleColors = (res) => Number(/styleColors=(\d+)/.exec(res.stdout)?.[1] ?? NaN);
 
   // --- Limits, exit codes and output lines ---
@@ -280,28 +279,41 @@ export const Logo = () => (
   const kinds = runGate(checker, tree(join(scratch, "kinds"), { ...Object.fromEntries(everyExt), "f.md": BAD, "f.txt": BAD, "f.json": BAD }), { DSAF_MAX_HARDCODED_COLORS: "99" });
   assert.deepEqual([...perFile(kinds.stdout).keys()].sort(), everyExt.map(([f]) => f).sort(), "every UI file type is read, others are not");
 
+  // One rule with the other scans (lib/default-exclusions.mjs, tested by dsaf-hook): tool output, tests and bundles
+  // anywhere; build/, dist/, test/, examples/ ... at the top of a package or when git ignores them.
   const skippedPlaces = [
-    ".git/a.css", "node_modules/p/a.css", "dist/a.css", "build/a.css", ".next/a.css", "coverage/a.css", "playwright-report/a.css", ".vercel-static/a.css", ".storybook-public/a.css",
-    ".hidden/a.css", "demo/a.css", "examples/a.css", "test/a.css", "tests/a.css", "src/__tests__/a.css", "fixtures/a.css", "vendor/a.css", "public/assets/a.css", "src/a.min.css", "src/Btn.test.tsx", "src/Btn.spec.tsx",
+    ".git/a.css", "node_modules/p/a.css", "sub/node_modules/a.css", ".next/a.css", ".hidden/a.css", "src/.hidden/a.css", "playwright-report/a.css", "src/__tests__/a.css", "public/assets/a.css",
+    "src/a.min.css", "src/Btn.test.tsx", "src/Btn.spec.tsx", "dist/a.css", "build/a.css", "coverage/a.css", "test/a.css", "fixtures/a.css", "vendor/a.css", "demo/a.css", "examples/a.css", "packages/ui/dist/a.css",
   ];
-  const places = tree(join(scratch, "places"), Object.fromEntries([...skippedPlaces, "src/a.css", "src/my.min.tsx", "src/demolition/a.css"].map((f) => [f, f.endsWith(".tsx") ? jsx : BAD])));
-  assert.deepEqual([...perFile(runGate(checker, places).stdout).keys()].sort(), ["src/a.css", "src/demolition/a.css", "src/my.min.tsx"], "tooling, output, test and vendored places are left out");
-  // The same places stay out when they are named directly, from any working directory.
-  writeFileSync(join(places, "package.json"), "{}");
-  for (const f of skippedPlaces) {
-    for (const cwd of [places, scratch, elsewhere]) {
-      assert.equal(styleColors(run(checker, [join(places, f)], { cwd })), 0, `${f} named directly from ${basename(cwd)}`);
-      if (!f.startsWith("src/")) assert.equal(styleColors(run(checker, [join(places, dirname(f))], { cwd })), 0, `${dirname(f)}/ named directly from ${basename(cwd)}`);
-    }
+  const readPlaces = ["src/a.css", "src/my.min.tsx", "src/demolition/a.css", "src/coverage/a.css", "src/vendor/a.css", "packages/ui/src/draft/a.css"];
+  const gitIgnored = "src/out/dist/a.css";
+  const places = tree(join(scratch, "places"), {
+    ...Object.fromEntries([...skippedPlaces, ...readPlaces, gitIgnored].map((f) => [f, f.endsWith(".tsx") ? jsx : BAD])),
+    "packages/ui/package.json": "{}",
+    ".gitignore": "/src/out/\n",
+  });
+  const hookFiles = (target) => {
+    const res = run(join(SCRIPTS, "dsaf-hook.mjs"), ["check", target, "--tier", "all", "--profile", "strict", "--json"], { env: { DSAF_NO_UPDATE_CHECK: "1" } });
+    return [...new Set(JSON.parse(res.stdout).active.map((f) => f.file))].sort();
+  };
+  const checkerFiles = (target, opts) => [...perFile(run(checker, [target], opts).stdout).keys()].sort();
+  // The .git above is a plain directory, so this is no repository; without git at all the answer is the same.
+  assert.deepEqual(checkerFiles(places), [...readPlaces, gitIgnored].sort(), "R14-checker-5: build output, tests and samples are left out, product code under such a name is not");
+  assert.deepEqual(checkerFiles(places, { env: { PATH: "" } }), [...readPlaces, gitIgnored].sort(), "R14-checker-5: without git");
+  assert.deepEqual(hookFiles(places), checkerFiles(places), "R14-checker-5: the checker and `dsaf hook check` read the same files");
+  rmSync(join(places, ".git"), { recursive: true });
+  if (spawnSync("git", ["init", "-q", places], { encoding: "utf8" }).status === 0) {
+    assert.deepEqual(checkerFiles(places), [...readPlaces].sort(), "R14-checker-5: a build/ or dist/ that git ignores is left out wherever it lies");
+    assert.deepEqual(hookFiles(places), checkerFiles(places));
   }
-  // Only the way from the checked repository counts: one that lives under build/ or test/ is still checked.
+  // What is named is checked, whatever it is called and wherever the repository lies.
+  for (const f of ["dist/a.css", "node_modules/p/a.css", "src/Btn.test.tsx"]) {
+    assert.equal(styleColors(runGate(checker, join(places, f))), 1, `${f} named directly`);
+    assert.deepEqual(hookFiles(join(places, f)), [basename(f)], `${f} named directly, dsaf hook check`);
+  }
+  assert.equal(styleColors(runGate(checker, join(places, "dist"))), 1);
   const nested = tree(join(scratch, "build/test/repo"), { "package.json": "{}", "src/a.css": BAD });
   assert.equal(styleColors(run(checker, ["."], { cwd: nested })), 1, "R21 H1: a repository under build/ is checked");
-  assert.equal(styleColors(run(checker, ["src/a.css"], { cwd: nested })), 1);
-  assert.equal(styleColors(run(checker, [nested], { cwd: scratch })), 0, "named from above, build/ is on the way");
-  assert.equal(styleColors(run(checker, [nested], { cwd: elsewhere })), 1, "from elsewhere the repository's own root decides");
-  // No repository around it: the parent directory's name decides.
-  assert.equal(styleColors(run(checker, [join(tree(join(scratch, "lone/fixtures"), { "a.css": BAD }), "a.css")], { cwd: elsewhere })), 0, "R24 A3-L6: standalone file inside fixtures/");
 
   // --- Symbolic links ---
   const links = tree(join(scratch, "links"), { "src/ok.css": ".ok { color: var(--c); }\n", "dist/bundle.css": BAD, ".hidden/sub/deep.css": BAD, "node_modules/a.css": BAD });
@@ -438,7 +450,7 @@ function testGenerator(scratch, { GUARDRAILS_MODULE_URL, compileLlmsTxt, generat
     const src = readFileSync(file, "utf8");
     assert.equal(src === checkerSrc, stack !== "css", `--stack ${stack}: only css leaves Tailwind out`);
     assert.ok(Buffer.byteLength(src) < 1_000_000, `the ${stack} checker is ${Buffer.byteLength(src)} bytes; more than 1 MB is too much to add to a repository`);
-    assert.deepEqual([...new Set([...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]))].sort(), ["node:fs", "node:path", "node:vm"], "the checker needs the file system and nothing else (`vm` only because the scanner has a local variable of that name)");
+    assert.deepEqual([...new Set([...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]))].sort(), ["node:child_process", "node:fs", "node:os", "node:path", "node:vm"], "node builtins only: the file system, and git for the ignored paths (`vm` only because the scanner has a local variable of that name)");
     assert.equal(/\bawait import\(|\bfetch\(|\bgetBuiltinModule\b/.exec(src), null, "the checker loads and fetches nothing at run time");
   }
   // R14-checker-4: from a directory that holds only skill/, without the self-test suites, as installed.

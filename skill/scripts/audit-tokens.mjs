@@ -23,6 +23,7 @@ import {
 } from "./audit-runtime.mjs";
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
+import { legacyRuleIds } from "./rule-registry.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
@@ -13081,16 +13082,7 @@ export function scanTarget(targetPath, options = {}) {
     readCodeText,
   });
 
-  const tokensEvaluatedRules = [
-    "dsaf/hardcoded-color",
-    "dsaf/important-override",
-    "dsaf/off-grid-spacing",
-    "dsaf/tailwind-arbitrary",
-    "dsaf/semantic-orphan-var",
-    "dsaf/css-proliferation",
-    "dsaf/tailwind-theme-contract",
-    ...declRuleIds,
-  ];
+  const tokensEvaluatedRules = [...legacyRuleIds("token-scan"), ...declRuleIds];
   const effectivePolicyProfile =
     options.profile || options.config?.profile || options.defaultProfile || (options.applyGatePolicy ? DEFAULT_GATE_PROFILE : undefined);
   for (const rec of fileRecords) {

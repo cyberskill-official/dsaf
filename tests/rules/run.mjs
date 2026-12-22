@@ -7,6 +7,8 @@
  *   tests/rules/<rule-id-without-dsaf-prefix>/known-bugs/<file>  named valid-* or invalid-*: scanner bugs, reported as todo
  *   tests/rules/<rule-id-without-dsaf-prefix>/_context/          optional repo context (.dsaf/rules.json, tokens.css, package.json ...)
  *   tests/rules/NOT_STATIC.json                                  rule ids without fixtures, with a one-line reason (needs a browser)
+ *   tests/rules/FINDINGS_ORDER.json                              every finding, in report order, of each fixture that gets two or more.
+ *                                                                After an intended change: node tests/rules/run.mjs --update-order
  *
  *   tests/rules/<rule-id-without-dsaf-prefix>/_scanner           optional, one word: which scanner emits the rule (default: hook)
  *   tests/rules/<rule-id-without-dsaf-prefix>/_lines.json        optional, the lines the rule must report, per fixture:
@@ -34,7 +36,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { test } from "node:test";
@@ -124,19 +126,21 @@ const filesIn = (dir, allowDirs = false) =>
         .sort()
     : [];
 
-function findingsOf(ruleDir, kind, name) {
+// Every finding of a fixture, of any rule, in the order the scanner reports them.
+const scanned = new Map();
+function allFindingsOf(ruleDir, kind, name) {
   const abs = join(ruleDir, kind, name);
-  const ctxDir = join(ruleDir, "_context");
-  const ctx = existsSync(ctxDir) ? { repoContext: discoverRepoHookContext(ctxDir), dsCssBaseDir: ctxDir } : {};
-  const ruleId = `dsaf/${ruleDir.slice(HERE.length + 1)}`;
-  const scanner = scannerOf(ruleDir);
-  if (scanner !== "hook") {
-    assert.ok(SCANNERS[scanner], `unknown scanner '${scanner}' in _scanner`);
-    return SCANNERS[scanner](abs, ruleDir).filter((f) => f.ruleId === ruleId);
+  if (!scanned.has(abs)) {
+    const ctxDir = join(ruleDir, "_context");
+    const ctx = existsSync(ctxDir) ? { repoContext: discoverRepoHookContext(ctxDir), dsCssBaseDir: ctxDir } : {};
+    const scanner = scannerOf(ruleDir);
+    if (scanner !== "hook") assert.ok(SCANNERS[scanner], `unknown scanner '${scanner}' in _scanner`);
+    // displayPath is the bare file name so that no rule sees the `tests/` path segment.
+    scanned.set(abs, scanner !== "hook" ? SCANNERS[scanner](abs, ruleDir) : checkFile(abs, { tier: "all", reportUnusedIgnores: true, displayPath: name, ...ctx }).active);
   }
-  // displayPath is the bare file name so that no rule sees the `tests/` path segment.
-  return checkFile(abs, { tier: "all", reportUnusedIgnores: true, displayPath: name, ...ctx }).active.filter((f) => f.ruleId === ruleId);
+  return scanned.get(abs);
 }
+const findingsOf = (ruleDir, kind, name) => allFindingsOf(ruleDir, kind, name).filter((f) => f.ruleId === `dsaf/${ruleDir.slice(HERE.length + 1)}`);
 const countFindings = (ruleDir, kind, name) => findingsOf(ruleDir, kind, name).length;
 
 // _lines.json: the lines a fixture's findings must carry (numbers), or `file:line` strings for a directory fixture.
@@ -205,4 +209,21 @@ test("coverage: every catalog rule is static-with-fixtures or listed in NOT_STAT
   if (below.length > 0) console.log(`below 3 + 3: ${below.join(", ")}`);
   // Every static rule has at least 3 valid + 3 invalid fixtures, and a new one must too (this replaced a hand-bumped count).
   assert.deepEqual(below, [], "static rule with fewer than 3 valid + 3 invalid fixtures");
+});
+
+test("order: the findings of each fixture come in the recorded order (FINDINGS_ORDER.json)", () => {
+  const order = {};
+  for (const rule of ruleDirs) {
+    const ruleDir = join(HERE, rule);
+    for (const kind of ["valid", "invalid"]) {
+      for (const name of filesIn(join(ruleDir, kind), scannerOf(ruleDir) !== "hook")) {
+        const isDir = statSync(join(ruleDir, kind, name)).isDirectory();
+        const found = allFindingsOf(ruleDir, kind, name).map((f) => `${isDir ? `${f.file}:` : ""}${f.line} ${f.ruleId.replace(/^dsaf\//, "")}`);
+        if (found.length > 1) order[`${rule}/${kind}/${name}`] = found.join(", ");
+      }
+    }
+  }
+  const golden = join(HERE, "FINDINGS_ORDER.json");
+  if (process.argv.includes("--update-order")) writeFileSync(golden, `${JSON.stringify(order, null, 2)}\n`);
+  assert.deepEqual(order, JSON.parse(readFileSync(golden, "utf8")), "after an intended change: node tests/rules/run.mjs --update-order");
 });

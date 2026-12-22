@@ -34,6 +34,7 @@ const REQUIRED_FILES = [
   "scripts/version.mjs",
   "scripts/ds-manifest.mjs",
   "scripts/rule-metadata.mjs",
+  "scripts/legacy-rules.mjs",
   "scripts/config.mjs",
   "scripts/waivers.mjs",
   "scripts/report-formats.mjs",
