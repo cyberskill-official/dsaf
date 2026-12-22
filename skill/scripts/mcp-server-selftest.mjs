@@ -1307,13 +1307,13 @@ export async function runMcpSelfTest({
         JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
         JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
       ].join("\n") + "\n";
-      // R14-agent-6: a tool call runs in a worker, so the ping and tools/list sent after it are answered while it runs.
+      // R14-agent-6: a tool call runs in its own process, so the ping and tools/list sent after it are answered while it runs.
       const ndRun = spawnSync(process.execPath, [mcpServerFile], { input: ndjsonBatch, encoding: "utf8", cwd: w4Dir });
       assert.equal(ndRun.status, 0);
       const ndOut = ndRun.stdout.trim().split("\n").map((line) => JSON.parse(line));
       assert.deepEqual(ndOut.map((m) => m.id), [1, 3, 4, 2], "R14-agent-6: replies that need no tool are not queued behind a running call");
       assert.equal(ndOut[3].result.isError, false, ndOut[3].result.content[0].text);
-      assert.equal(ndRun.stderr, "", "R14-agent-6: the tool worker prints nothing");
+      assert.equal(ndRun.stderr, "", "R14-agent-6: the tool process prints nothing");
 
       const clReqs = [
         { jsonrpc: "2.0", id: 11, method: "initialize", params: {} },
@@ -2650,10 +2650,55 @@ export async function runMcpSelfTest({
         assert.deepEqual(got, ids, `R14-agent-9: ${JSON.stringify(chunks)}`);
         assert.deepEqual(errs, ["Invalid Content-Length: abc"]);
       }
-      // A stray console.log in server code goes to stderr, never into the JSON-RPC stream.
-      const stray = spawnSync(process.execPath, ["--import", `data:text/javascript,setImmediate(()=>{console.log("stray");console.info("stray2")})`, mcpServerFile], { input: pingLine(5), encoding: "utf8" });
-      assert.deepEqual(stray.stdout.trim().split("\n").map((l) => JSON.parse(l).id), [5], "R14-agent-9: stdout carries JSON-RPC only");
-      assert.match(stray.stderr, /stray\n.*stray2/);
+      // R14-agent-17: whatever tool code prints, in whichever way and at whatever time, reaches stderr and never the JSON-RPC
+      // stream; the same for console and stdout output of the server process. The preload (also run by the tool process and
+      // its worker threads) only prints in a process that has a server at work, not while Node is still loading it.
+      const strayDir = mkdtempSync(join(tmpdir(), "dsaf-mcp-stray-"));
+      try {
+        const preload = join(strayDir, "stray.mjs");
+        writeFileSync(
+          preload,
+          `import { writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { Worker, isMainThread } from "node:worker_threads";
+const inTool = String(process.argv[1]).endsWith("mcp-tool-process.mjs");
+const print = (at) => {
+  console.log("stray-console-" + at);
+  process.stdout.write("stray-write-" + at + "\\n");
+  if (!inTool) return;
+  writeSync(1, "stray-fd-" + at + "\\n");
+  spawnSync(process.execPath, ["-e", "console.log('stray-child-" + at + "')"], { stdio: "inherit", env: { ...process.env, NODE_OPTIONS: "" } });
+};
+if (isMainThread && inTool) {
+  print("load");
+  const thread = new Worker("console.log('stray-console-thread'); require('fs').writeSync(1, 'stray-fd-thread' + require('os').EOL)", { eval: true, env: {}, execArgv: [] });
+  await new Promise((done) => thread.once("exit", done));
+  process.on("newListener", function add(event) {
+    if (event !== "message") return; // an earlier listener would take the call before the tool process listens
+    process.off("newListener", add);
+    process.once("message", () => {
+      print("call");
+      if (process.env.STRAY_EXIT) process.exit(7);
+    });
+  });
+}
+if (isMainThread) process.on("exit", () => print(inTool ? "tool-exit" : "server-exit"));
+`
+        );
+        const NODE_OPTIONS = `${process.env.NODE_OPTIONS || ""} --import ${pathToFileURL(preload).href}`;
+        const recon = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: "." } } });
+        for (const STRAY_EXIT of ["", "1"]) {
+          const stray = spawnSync(process.execPath, [mcpServerFile], { cwd: strayDir, input: `${recon}\n${pingLine(6)}`, encoding: "utf8", env: { ...process.env, NODE_OPTIONS, STRAY_EXIT } });
+          const replies = stray.stdout.trim().split("\n").map((l) => JSON.parse(l)).sort((a, b) => a.id - b.id);
+          assert.deepEqual(replies.map((m) => m.id), [5, 6], "R14-agent-17: stdout carries JSON-RPC only");
+          assert.equal(replies[0].result.isError, STRAY_EXIT !== "", replies[0].result.content[0].text);
+          if (STRAY_EXIT) assert.equal(replies[0].result.content[0].text, "dsaf_recon stopped before it finished: tool process ended with code 7");
+          const expected = ["load", "call", ...(STRAY_EXIT ? ["tool-exit"] : [])].flatMap((at) => ["console", "write", "fd", "child"].map((kind) => `stray-${kind}-${at}`));
+          for (const line of [...expected, "stray-console-thread", "stray-fd-thread", "stray-console-server-exit", "stray-write-server-exit"]) assert.ok(stray.stderr.includes(`${line}\n`), `R14-agent-17: ${line} is missing in ${stray.stderr}`);
+        }
+      } finally {
+        rmSync(strayDir, { recursive: true, force: true });
+      }
     }
   });
 
@@ -2767,7 +2812,7 @@ export async function runMcpSelfTest({
   });
 
   await section("r14-agent-6", async () => {
-    // R14-agent-6: tool calls run in a worker that the server can stop.
+    // R14-agent-6: tool calls run in a process that the server can stop.
     {
       const workDir = mkdtempSync(join(tmpdir(), "dsaf-mcp-worker-"));
       const runner = createToolWorkerRunner();
@@ -2845,6 +2890,32 @@ export async function runMcpSelfTest({
         for (let i = 0; i < 20; i++) say({ id: 100 + i, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: workDir } } });
         await new Promise((r) => flood.on("close", r));
         assert.deepEqual([answers.length, answers.filter((a) => a.isError).length], [20, 0], "R14-agent-14: 20 calls before the roots answer all run");
+
+        // R14-agent-17: a server that is told to stop takes a running tool call with it. The tool process reports its pid
+        // through the preload and is busy for much longer than the test waits.
+        if (process.platform !== "win32") {
+          const busy = join(workDir, "busy.mjs");
+          writeFileSync(busy, `if (String(process.argv[1]).endsWith("mcp-tool-process.mjs")) { process.stderr.write("pid=" + process.pid + "\\n"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000); }`);
+          const stopped = spawn(process.execPath, ["--import", pathToFileURL(busy).href, mcpServerFile], { cwd: workDir, stdio: ["pipe", "ignore", "pipe"] });
+          const closed = new Promise((r) => stopped.once("exit", (code, signal) => r(signal)));
+          stopped.stdin.write(callLine(1, "dsaf_recon"));
+          const toolPid = await new Promise((r) => {
+            let text = "";
+            stopped.stderr.setEncoding("utf8").on("data", (chunk) => /pid=(\d+)\n/.test((text += chunk)) && r(Number(/pid=(\d+)\n/.exec(text)[1])));
+          });
+          stopped.kill("SIGTERM");
+          assert.equal(await closed, "SIGTERM", "R14-agent-17: the server still ends by the signal");
+          const gone = () => {
+            try {
+              return !process.kill(toolPid, 0);
+            } catch {
+              return true;
+            }
+          };
+          const until = Date.now() + budgetMs(5000);
+          while (!gone() && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+          assert.ok(gone(), "R14-agent-17: the tool process ends with the server");
+        }
 
         // R14-agent-14: an MCP inspect never loads playwright from the target, so the advice must not send the user there.
         writeFileSync(join(workDir, "a.html"), "<h1>x</h1>");

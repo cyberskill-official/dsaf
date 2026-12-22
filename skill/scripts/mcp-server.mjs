@@ -10,14 +10,14 @@
  * plus `dsaf mcp install` to wire Claude, Cursor, Antigravity (JSON) or Codex (config.toml) MCP config.
  */
 
-import { spawn } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { isMainThread } from "node:worker_threads";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS, stableInstallPath } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -586,9 +586,12 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   return { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed, reqFailOnUnanalysed, reqGateVendored };
 }
 
+let reportChild = null;
+export const reportToolChildren = (fn) => (reportChild = fn);
+
 /**
- * spawnSync's result shape from an async child, so the thread stays stoppable while the child runs. In the tool
- * worker the child's pid is reported to the main thread, which kills it when the call is cancelled or times out.
+ * spawnSync's result shape from an async child. In the tool process the child's pid is reported to the server, which
+ * kills it when the call is cancelled or times out.
  */
 function runChild(file, argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = process.env, stderr = "pipe" } = {}) {
   return new Promise((done) => {
@@ -602,7 +605,7 @@ function runChild(file, argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = pro
       done({ status: null, stdout: out, stderr: errOut, error: err });
       return;
     }
-    if (child.pid) parentPort?.postMessage({ childPid: child.pid });
+    if (child.pid) reportChild?.({ childPid: child.pid });
     const stop = (code, message) => {
       error ||= Object.assign(new Error(message), { code });
       child.kill();
@@ -618,7 +621,7 @@ function runChild(file, argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = pro
     child.once("error", (err) => (error ||= err));
     child.once("close", (status) => {
       clearTimeout(timer);
-      if (child.pid) parentPort?.postMessage({ childPid: child.pid, exited: true });
+      if (child.pid) reportChild?.({ childPid: child.pid, exited: true });
       done({ status, stdout: out, stderr: errOut, error });
     });
   });
@@ -1302,7 +1305,7 @@ export function shapeMcpResult(result, maxFindings = MCP_DEFAULT_MAX_FINDINGS, {
 }
 
 /** One tool call from validated arguments to the reply text. Runs in the tool worker (stdio server) or in-thread. */
-async function runToolCall(toolName, toolArgs, rootInfo) {
+export async function runToolCall(toolName, toolArgs, rootInfo) {
   try {
     const format = optString(toolArgs, "format");
     if (format !== undefined && format !== "json" && format !== "dense") {
@@ -1351,8 +1354,8 @@ export function mcpCallTimeoutMs(env = process.env) {
 }
 
 /**
- * Runs tool calls one at a time in a worker thread, so the stdio loop stays free to answer `ping` and to act on
- * `notifications/cancelled` while a call runs. A cancelled or overdue call is stopped by ending the worker (and any
+ * Runs tool calls one at a time in a process of their own, so the stdio loop stays free to answer `ping` and to act on
+ * `notifications/cancelled` while a call runs. A cancelled or overdue call is stopped by ending that process (and any
  * child process it started); the next call starts a fresh one. `run()` resolves to `null` for a cancelled call.
  */
 export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT } = {}) {
@@ -1373,7 +1376,7 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
     worker = null;
     if (w) {
       w.removeAllListeners();
-      // A child started just before the stop is reported after it: messages still in the port arrive until the thread ends.
+      // A child started just before the stop is reported after it: messages still in the pipe arrive until it closes.
       w.on("message", (m) => {
         if (!m.childPid || m.exited) return;
         try {
@@ -1381,7 +1384,7 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
         } catch {}
       });
       w.on("error", () => {});
-      w.terminate().catch(() => {});
+      w.kill("SIGKILL");
     }
   };
   const settle = (job, out) => {
@@ -1392,9 +1395,9 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
     pump();
   };
   const startWorker = () => {
-    // stdout: true keeps anything tool code prints out of the JSON-RPC stream; it goes to stderr instead.
-    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafMcpToolWorker: true }, stdout: true, execArgv });
-    w.stdout.on("data", (chunk) => process.stderr.write(chunk));
+    // fd 1 of the process is our stderr: a worker thread shares the real stdout, where a write to fd 1 or a child that
+    // inherits it would end up in the JSON-RPC stream.
+    const w = fork(fileURLToPath(new URL("./lib/mcp-tool-process.mjs", import.meta.url)), [], { stdio: ["ignore", 2, 2, "ipc"], execArgv, windowsHide: true });
     w.on("message", (m) => {
       if (m.childPid) {
         if (m.exited) childPids.delete(m.childPid);
@@ -1408,8 +1411,8 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
       stopWorker();
       if (job) settle(job, { text: `${job.name} stopped before it finished: ${why}`, isError: true });
     };
-    w.on("error", (err) => died(err?.message || "worker error"));
-    w.on("exit", (code) => died(`worker exited with code ${code}`));
+    w.on("error", (err) => died(err?.message || "tool process error"));
+    w.on("exit", (code, signal) => died(`tool process ended with ${signal ? `signal ${signal}` : `code ${code}`}`));
     return w;
   };
   async function pump() {
@@ -1426,7 +1429,7 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
       execArgv ??= (await import("./worker-pool.mjs")).workerExecArgv();
       if (current !== job) return; // cancelled while loading; settle() already started the next call
       worker ||= startWorker();
-      worker.postMessage({ seq: job.seq, name: job.name, args: job.args, rootInfo: job.rootInfo });
+      worker.send({ seq: job.seq, name: job.name, args: job.args, rootInfo: job.rootInfo });
     } catch (err) {
       stopWorker();
       settle(job, { text: `${job.name} could not start: ${err instanceof Error ? err.message : String(err)}`, isError: true });
@@ -1459,12 +1462,6 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
       return { promise, cancel };
     },
   };
-}
-
-if (!isMainThread && workerData?.dsafMcpToolWorker) {
-  parentPort.on("message", async ({ seq, name, args, rootInfo }) => {
-    parentPort.postMessage({ seq, ...(await runToolCall(name, args, rootInfo)) });
-  });
 }
 
 const MCP_ROOTS_WAIT_MS = 2000;
@@ -3721,6 +3718,8 @@ function writeConfigTextAtomic(targetPath, text, { projectRoot = null, defaultMo
   }
 }
 
+let writeProtocol = (chunk, done) => process.stdout.write(chunk, done);
+
 function writeStdout(chunk) {
   return new Promise((resolveWrite) => {
     if (!process.stdout || process.stdout.destroyed || process.stdout.writableEnded || !process.stdout.writable) {
@@ -3734,7 +3733,7 @@ function writeStdout(chunk) {
     const onWriteError = () => done();
     process.stdout.once("error", onWriteError);
     try {
-      process.stdout.write(chunk, done);
+      writeProtocol(chunk, done);
     } catch {
       done();
     }
@@ -3742,8 +3741,19 @@ function writeStdout(chunk) {
 }
 
 function runStdioServer() {
-  globalThis.console = new console.Console(process.stderr); // stdout carries JSON-RPC only: a stray console.log goes to stderr
+  // stdout carries JSON-RPC only: anything else this process prints goes to stderr (tool code runs in its own process).
+  globalThis.console = new console.Console(process.stderr);
+  writeProtocol = process.stdout.write.bind(process.stdout);
+  process.stdout.write = process.stderr.write.bind(process.stderr);
   const runner = createToolWorkerRunner({ timeoutMs: mcpCallTimeoutMs() });
+  process.once("exit", runner.close);
+  // A busy tool process would notice that the server is gone only between two steps of its work.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.once(signal, () => {
+      runner.close();
+      process.kill(process.pid, signal);
+    });
+  }
   let writes = Promise.resolve();
   let lastMode = "ndjson";
   const write = (res, mode) => (writes = writes.then(() => writeStdout(formatMcpResponse(res, mode))));
@@ -3824,7 +3834,7 @@ function runStdioServer() {
   });
 }
 
-// A tool worker loads this file with the parent's argv: only the main thread is the CLI.
+// A worker thread has the argv of its process: only the main thread is the CLI.
 const isEntrypoint = isMainThread && isDirectCliEntry(import.meta.url);
 if (isEntrypoint) {
   (async () => {
