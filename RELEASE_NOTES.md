@@ -30,6 +30,15 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf tokens` recognizes a library's variables only by the exact prefix the library emits. Names such as `--twitter-blue` or `--nextStep` are audited as project variables; the `--ant-` variables of Ant Design no longer are.
 - `dsaf design-md` reports a list or `null` where a color is expected (`dsaf/design-md-invalid-color`). The export already left these out.
 - `dsaf runtime` reads `externalVarPrefixes` from the project's `dsaf.config.json`, or from `--config <file>`; an invalid config file stops the run with exit code `2`.
+- A supported UI file skipped for its size or binary content fails the gate (exit `1`). `--no-fail-on-unanalysed` or `"failOnUnanalysed": false` restores the old result. A file that runs past the per-file time limit makes the run incomplete (exit `3`).
+- Directories named `build`, `dist`, `coverage`, `draft`, `test(s)`, `fixtures`, `vendor`, `sample(s)`, `example(s)` and `demo(s)` are left out only at the top of the target, next to a `package.json`, or when Git ignores them. Elsewhere they are analysed, so new findings can appear. `"defaultIgnores": false` turns the default exclusions off.
+- A broken symbolic link named like a UI file makes the run incomplete (exit `3`). A link to UI code outside the target is listed as skipped. List a link in `ignores` to accept it.
+- Under `--changed-lines`, findings gate in files Git shows no line diff for (binary or `-diff` attribute, UTF-16), in a submodule whose pointer moved, and in git-ignored build output.
+- Waivers expire by the system date; `SOURCE_DATE_EPOCH` no longer affects them. A Floor waiver needs an `approvedBy` other than its `owner` and an expiry at most 365 days away.
+- An invalid `DSAF_PROFILE`, `DSAF_MAX_FILE_BYTES`, `DSAF_FILE_TIMEOUT_MS` or `DSAF_RUNTIME_TIMEOUT_MS` is an error (exit `2`) instead of being ignored.
+- `--allow-soft-skip` accepts only a missing browser; a browser that crashes fails the run. Soft skips are refused on pull requests into `main`, `master` or `release/...`, as they already were on those branches.
+- The browser audit started by `check` or `audit` stops after 30 minutes (exit `3`). Set `DSAF_RUNTIME_TIMEOUT_MS` to change this.
+- `config.path` in the JSON of `check`, `audit`, `hook check` and the MCP tools is relative to the repository, not an absolute path.
 
 ### Hardening and fixes
 
@@ -54,6 +63,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf inspect` reports the right contrast for elements with `oklch()`, `lab()` or `color()` colors.
 - The `dsaf_fix_preview` MCP tool accepts `lang`, like `dsaf fix --lang`.
 - `dsaf fix` plans Tailwind transitions in large files in linear time: 12,000 elements take 1.5 s instead of 6.9 s.
+- New rule `dsaf/policy-changed` (experimental, Finish): with `--changed-lines`, DSAF reports edits to `dsaf.config.json`, the files it extends, `.dsaf/waivers.json` and the finding baseline. `docs/ci-recipes.md` shows how to take the policy from the base branch.
+- `check` and the Markdown report say what the policy took out: rules that are off, ignored paths and waived findings, with the Floor count.
+- The report heading says PARTIAL or NO FILES instead of PASS when files in scope were not analysed. JUnit and SARIF say why a run failed when no finding did.
+- Ending `check` with a signal also ends its browser audit.
 
 ## v2026.12.15 (2026-12-19)
 
