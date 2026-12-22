@@ -46,6 +46,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Custom rules also check number values and inline JSX `style`, `sx` and `css` objects.
 - `outline: none` is no longer reported on elements that cannot take keyboard focus, or for `peer-*`, `group-*` and ancestor focus variants. The click rule no longer reports a container whose content is only native controls, a bare Vue click modifier, a full-screen backdrop, or a handler that only tests `event.target`. A hidden file input no longer needs a label.
 - Small files have a time limit too. A file that exceeds it is listed as failed.
+- The `check-design-discipline.mjs` checker leaves out the same files as every other scan (see the default directory names above), so product code such as `src/app/coverage/page.tsx` is checked. A file or directory named on its command line is checked wherever it lies. The checker reads no `dsaf.config.json`, so `defaultIgnores` does not affect it.
+- Findings of 13 browser rules, such as `runtime-overflow`, `runtime-contrast` and `runtime-keyboard-trap`, list the personas they concern in audit reports. They listed none before.
 
 ### Hardening and fixes
 
@@ -78,6 +80,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - The edit-time hook has a time budget and says "not checked" when it runs out. Its messages are escaped and capped.
 - Large minified stylesheets and deeply repeated markup or templates are analysed in seconds, not minutes.
 - The initial value of a registered `@property` in a styled template is no longer reported as a hardcoded color, and `{{!value}}` is no longer read as a template comment.
+- Each rule has one record, from which the catalogs, the rule reference, persona routing and the lists of evaluated rules are built. DSAF refuses to load a built-in rule without file domains or a persona group.
 
 ## v2026.12.15 (2026-12-19)
 
