@@ -75,6 +75,27 @@ To register only the Model Context Protocol entry without copying skill files:
 npx @cyberskill/dsaf mcp install --agent cursor --scope project
 ```
 
+### Workspace roots: which paths a tool call may name
+
+Every argument that names a file or directory (`target`, `scope`, `outDir`, `tokens`, `figma`, `base`, `head`, `dsCss`, `configPath` and the rest) must lie inside a workspace root, with symlinks resolved. Anything else is refused as a tool error before a file is read, and the error names the root and how to change it. The roots are, in this order:
+
+1. `DSAF_MCP_ROOTS`, when set: one or more directories separated by `:` (`;` on Windows).
+2. The roots the client lists (the `roots` capability of the Model Context Protocol). The server asks again when the client says they changed.
+3. The directory the server was started in. Claude Code starts it in your project.
+
+Some desktop clients start servers in your home directory or in `/` and list no roots. Neither is a project, so DSAF does not open it up: a tool call may then only name paths inside a git repository below your home directory that is not under a hidden directory. To allow exactly the projects you want, set the variable in the client's configuration (DSAF keeps `env` when it updates the entry):
+
+```json
+{ "mcpServers": { "dsaf": { "command": "node", "args": ["/path/to/dsaf.mjs", "mcp"], "env": { "DSAF_MCP_ROOTS": "/path/to/project-a:/path/to/project-b" } } } }
+```
+
+### Result size, time limit and cancellation
+
+- Results are compact JSON sized for a model's context. The tools that list findings take `maxFindings` (default 50, `0` = no limit): every longer list is cut, findings Floor first, and `truncated` (a `TRUNCATED|` line in dense output) names each list with its full length. `counts` and `passed` always cover every finding. A string longer than 500 characters is shortened and says by how much, except the document `dsaf_design_md_export` returns.
+- `dsaf_hook_check` returns its findings once, as `findings`; the command line's JSON also carries the same list as `active`.
+- Tool calls run one at a time beside the protocol loop, so `ping` is answered while a call runs and `notifications/cancelled` stops it. A call that runs longer than 2 minutes is stopped and returns an error; `DSAF_MCP_CALL_TIMEOUT_MS` changes the limit.
+- An argument the tool does not know changes nothing. The result then carries a second text item that names it and lists the arguments the tool takes.
+
 ### Report output directories
 
 `dsaf_audit` writes its reports only when `outDir` is passed, and only inside `target`. The reports quote the audited repository (paths, names, messages), so the tool refuses an `outDir` that is, or lies inside, a directory coding agents or editors load instructions, rules, commands, skills or settings from: `.agent`, `.agents`, `.aider`, `.amazonq`, `.augment`, `.claude`, `.clinerules`, `.codex`, `.continue`, `.cursor`, `.gemini`, `.git`, `.github`, `.goose`, `.idea`, `.junie`, `.kilocode`, `.kiro`, `.opencode`, `.qwen`, `.roo`, `.trae`, `.vscode`, `.windsurf` and `.zed`. Every segment of the absolute path is compared case-insensitively, both as given and with symlinks resolved, so a `target` that is itself such a directory, or a link into one, is refused too. Two places count as checkouts rather than configuration: an agent's own git worktree (`.claude/worktrees/<name>` holding `.git`, checked again from inside), and a `.github` directory that is the top of a repository with none above it (an organisation's `.github` repository). In an existing `outDir`, the tool also refuses to replace a report file DSAF did not write: a Markdown report must open with a `# DSAF` heading on its first line, and a JSON report must carry a `schema` starting with `dsaf-`. Pick a plain directory such as `dsaf-report`. The CLI (`dsaf audit --out`) only warns for the same locations; see the [CLI reference](cli-reference.md#_6-key-global-and-pipeline-flags).

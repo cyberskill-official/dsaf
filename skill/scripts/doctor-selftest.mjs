@@ -1649,7 +1649,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
             params: { name: "dsaf_doctor", arguments: { target: r408Dir, scope: "src", offline: true } },
           }),
         ].join("\n") + "\n";
-      const r408McpRun = spawnSync(process.execPath, [r408McpPath], { input: r408McpInput, encoding: "utf8" });
+      const r408McpRun = spawnSync(process.execPath, [r408McpPath], { cwd: r408Dir, input: r408McpInput, encoding: "utf8" });
       assert.equal(r408McpRun.status, 0, `R4-08: dsaf_doctor stdio run must exit 0: ${r408McpRun.stderr}`);
       const r408McpLines = r408McpRun.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
       const r408Mcp = r408McpLines.find((m) => m.id === 4081);

@@ -14,7 +14,6 @@
     "files",
     "counts",
     "waivers",
-    "active",
     "findings",
     "waived",
     "unusedIgnores"
@@ -237,6 +236,7 @@
       }
     },
     "active": {
+      "description": "The same list as `findings`. The MCP tool dsaf_hook_check leaves it out to save context.",
       "type": "array",
       "items": {
         "type": "object",
@@ -320,6 +320,16 @@
             ]
           }
         }
+      }
+    },
+    "truncated": {
+      "description": "MCP results only: present when lists were cut to maxFindings. `lists` names each one with its total and included length; `total` and `included` are their sums.",
+      "type": "object",
+      "required": ["total", "included", "lists"],
+      "properties": {
+        "total": { "type": "integer" },
+        "included": { "type": "integer" },
+        "lists": { "type": "object" }
       }
     },
     "findings": {

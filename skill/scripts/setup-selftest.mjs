@@ -9,9 +9,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installAgentHook } from "./dsaf-hook.mjs";
+import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { isStableInstallPath } from "./mcp-server.mjs";
 
 export function runSelfTest({
@@ -368,13 +369,70 @@ export function runSelfTest({
         },
       })
     );
-    const legacyDry = runSetup({ targetDir: legacyHookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: true });
-    assert.deepEqual(legacyDry.ci.updated, [".claude/settings.json"], "R160: hook with matcher='Write' and missing statusMessage must be reported updated");
-    const legacyApply = runSetup({ targetDir: legacyHookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: false });
-    assert.deepEqual(legacyApply.ci.updated, [".claude/settings.json"]);
-    const upgradedCfg = JSON.parse(readFileSync(join(legacyHookRepo, ".claude/settings.json"), "utf8"));
-    assert.equal(upgradedCfg.hooks.PostToolUse[0].matcher, "Edit|Write");
-    assert.equal(upgradedCfg.hooks.PostToolUse[0].hooks[0].statusMessage, "DSAF edit-time Floor check");
+    // R14-agent-5: one DSAF entry is the user's. An unpinned command has no version to move, so the file is left alone.
+    const legacyText = readFileSync(join(legacyHookRepo, ".claude/settings.json"), "utf8");
+    const legacyApply = runSetup({ targetDir: legacyHookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+    assert.deepEqual([legacyApply.ci.updated, legacyApply.ci.skipped], [[], [".claude/settings.json"]]);
+    assert.equal(readFileSync(join(legacyHookRepo, ".claude/settings.json"), "utf8"), legacyText, "R14-agent-5: an edited matcher and a missing statusMessage are not reset");
+    // R14-agent-5: re-running setup moves the version pin and nothing else.
+    for (const [ag, rel, make, cmdOf] of [
+      ["claude", ".claude/settings.json", (command) => ({ model: "x", hooks: { PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command, timeout: 30, statusMessage: "mine" }, { type: "command", command: "echo other" }] }] } }), (c) => c.hooks.PostToolUse[0].hooks[0].command],
+      ["codex", ".codex/hooks.json", (command) => ({ hooks: { PreToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command, timeout: 30 }] }] } }), (c) => c.hooks.PreToolUse[0].hooks[0].command],
+      ["cursor", ".cursor/hooks.json", (command) => ({ version: 1, hooks: { postToolUse: [{ type: "command", command, matcher: "Write|Edit", timeout: 30 }] } }), (c) => c.hooks.postToolUse[0].command],
+    ]) {
+      const editedRepo = join(scratch, `r14-edited-hook-${ag}`);
+      mkdirSync(dirname(join(editedRepo, rel)), { recursive: true });
+      const tail = "hook stdin --tier all --ds-css src/ds.css";
+      const read = () => JSON.parse(readFileSync(join(editedRepo, rel), "utf8"));
+      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`npx -y @cyberskill/dsaf@0.9.1 ${tail}`)));
+      const again = (extra) => runSetup({ targetDir: editedRepo, home: fakeHome, agent: ag, scope: "project", noSkill: true, noMcp: true, withHook: true, ...extra }).ci;
+      assert.deepEqual(again({ dryRun: true }).updated, [rel]);
+      assert.equal(cmdOf(read()).includes("@0.9.1"), true, "R14-agent-5: --dry-run writes nothing");
+      assert.deepEqual(again().updated, [rel]);
+      assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf@${SETUP_VERSION} ${tail}`), `R14-agent-5 ${ag}: tier, timeout, matcher and other hooks stay`);
+      assert.deepEqual(again().skipped, [rel], `R14-agent-5 ${ag}: a current pin is left alone`);
+      assert.deepEqual(again({ trackLatest: true }).updated, [rel]);
+      assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf ${tail}`), `R14-agent-5 ${ag}: --track-latest only drops the pin`);
+    }
+
+    // R14-agent-8: the text output names every file that --dry-run reports, not only how many there are.
+    {
+      const pathRepo = join(scratch, "r14-dry-paths");
+      mkdirSync(pathRepo);
+      const args = [fileURLToPath(SETUP_MODULE_URL), pathRepo, "--scope", "project", "--with-hook", "--with-ci", "--with-auto-update", "--dry-run"];
+      const run = (...extra) => spawnSync(process.execPath, [...args, ...extra], { cwd: scratch, encoding: "utf8", env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome } }).stdout;
+      const text = run();
+      const { ci, skills, mcp } = JSON.parse(run("--json"));
+      assert.ok(ci.created.includes(".github/workflows/dsaf-auto-update.yml"));
+      for (const p of ci.created) assert.ok(text.includes(`    create ${p}\n`), `R14-agent-8: ${p} is listed`);
+      for (const { path } of [...skills, ...mcp]) assert.ok(text.includes(path), `R14-agent-8: ${path} is listed`);
+    }
+
+    // R14-agent-7: generated workflows leave no token in .git/config, hand it to the push step only, run no install
+    // scripts and use the action commits this repository uses itself.
+    {
+      const guardOut = join(scratch, "r14-guard-out");
+      generateGuardrails({ targetDir: legacyHookRepo, outDir: guardOut, stack: "css", mode: "P" });
+      const auto = buildAutoUpdateWorkflowYml();
+      const generated = { gate: buildCiWorkflowYml(), auto, guard: readFileSync(join(guardOut, "dsaf-regression-gate.yml"), "utf8") };
+      for (const [name, yml] of Object.entries(generated)) {
+        const uses = [...yml.matchAll(/uses:\s*(\S+)@(\S+)/g)].filter((m) => m[1] !== "cyberskill-official/dsaf");
+        assert.ok(uses.length > 0 && uses.every((m) => /^[0-9a-f]{40}$/.test(m[2])), `R14-agent-7 ${name}: actions are pinned by commit`);
+        assert.equal(yml.split("actions/checkout@").length, yml.split("persist-credentials: false").length, `R14-agent-7 ${name}: every checkout drops its credentials`);
+      }
+      const [, updateStep, pushStep] = auto.split("      - name: ");
+      assert.match(updateStep, /npm_config_ignore_scripts: "true"\n        run: npx -y @cyberskill\/dsaf@latest update \. /);
+      assert.equal(/GH_TOKEN|secrets\./.test(updateStep), false, "R14-agent-7: the step that runs the package sees no token");
+      assert.match(pushStep, /GH_TOKEN[\s\S]*gh auth setup-git[\s\S]*git push -u origin/);
+      const repoRoot = resolve(dirname(fileURLToPath(SETUP_MODULE_URL)), "../..");
+      const ownFiles = [".github/workflows/ci.yml", ".github/workflows/publish.yml", "action.yml"].map((f) => join(repoRoot, f)).filter((f) => existsSync(f));
+      const own = ownFiles.map((f) => readFileSync(f, "utf8")).join("\n");
+      if (ownFiles.length === 3) {
+        for (const spec of Object.values(WORKFLOW_ACTIONS)) {
+          assert.ok(own.includes(spec.split(" ")[0]), `R14-agent-7: ${spec} is not what this repository uses: update WORKFLOW_ACTIONS in generate-guardrails.mjs`);
+        }
+      }
+    }
 
     assert.match(buildAutoUpdateWorkflowYml(), /! git check-ignore -q -- "\$p"/, "R57 A1-M2: auto-update workflow must skip gitignored paths before git add");
     assert.throws(() => runSetup({ targetDir: r57HookRepo, home: "", agent: "claude", scope: "user" }), /HOME is empty/, "R57 A1-M4: user scope must reject empty home");
@@ -720,7 +778,7 @@ export function runSelfTest({
       assert.deepEqual(c7Apply.ci.updated, [".claude/settings.json"]);
       const claudeCfg = JSON.parse(readFileSync(join(c7SetupRepo, ".claude/settings.json"), "utf8"));
       assert.ok(Array.isArray(claudeCfg.hooks.PreToolUse) && claudeCfg.hooks.PreToolUse.length === 1, "C7-05: PreToolUse gate must be preserved via hasPre without duplicating");
-      assert.equal(claudeCfg.hooks.PreToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --gate pre-edit`);
+      assert.equal(claudeCfg.hooks.PreToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} \\\n  -- hook stdin --gate pre-edit`);
       assert.equal(hasDsafHookConfigured(join(c7SetupRepo, ".claude/settings.json"), "claude"), true, "C7-05: upgraded Claude -- hook config must report configured");
 
       // Control: non-matching --hook flag does not trigger false DSAF hook recognition
@@ -841,7 +899,7 @@ export function runSelfTest({
       assert.deepEqual(r9ClaudeRes.ci.updated, [".claude/settings.json"]);
       const r9ClaudeCfg = JSON.parse(readFileSync(join(r9Repo, ".claude/settings.json"), "utf8"));
       assert.equal(r9ClaudeCfg.hooks.PostToolUse.length, 3, "R9-10 claude: updated DSAF hook + preserved evil & printf custom hooks");
-      assert.equal(r9ClaudeCfg.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`);
+      assert.equal(r9ClaudeCfg.hooks.PostToolUse[0].hooks[0].command, `npx -y ""@cyberskill/dsaf@${SETUP_VERSION}"" \\\n  -- hook stdin`);
       assert.equal(r9ClaudeCfg.hooks.PostToolUse[1].hooks[0].command, evilCmd);
       assert.equal(r9ClaudeCfg.hooks.PostToolUse[2].hooks[0].command, printfCmd);
       assert.equal(hasDsafHookConfigured(join(r9Repo, ".claude/settings.json"), "claude"), true, "R9-10 claude: configured after update while ignoring custom evil/printf hooks");
@@ -864,7 +922,7 @@ export function runSelfTest({
       assert.deepEqual(r9CursorRes.ci.updated, [".cursor/hooks.json"]);
       const r9CursorCfg = JSON.parse(readFileSync(join(r9Repo, ".cursor/hooks.json"), "utf8"));
       assert.equal(r9CursorCfg.hooks.postToolUse.length, 2, "R9-10 cursor: collapsed DSAF entry + preserved printf entry");
-      assert.equal(r9CursorCfg.hooks.postToolUse[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`);
+      assert.equal(r9CursorCfg.hooks.postToolUse[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} -- hook stdin --format cursor`);
       assert.equal(r9CursorCfg.hooks.postToolUse[1].command, printfCmd);
       assert.equal(hasDsafHookConfigured(join(r9Repo, ".cursor/hooks.json"), "cursor"), true);
 
@@ -885,7 +943,7 @@ export function runSelfTest({
       assert.deepEqual(r9CodexRes.ci.updated, [".codex/hooks.json"]);
       const r9CodexCfg = JSON.parse(readFileSync(join(r9Repo, ".codex/hooks.json"), "utf8"));
       assert.equal(r9CodexCfg.hooks.PostToolUse.length, 2, "R9-10 codex: replaced ''...'' entry + preserved evil prefix entry");
-      assert.equal(r9CodexCfg.hooks.PostToolUse[0].hooks[0].command, `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`);
+      assert.equal(r9CodexCfg.hooks.PostToolUse[0].hooks[0].command, `npx -y ''@cyberskill/dsaf@${SETUP_VERSION}'' hook stdin`);
       assert.equal(r9CodexCfg.hooks.PostToolUse[1].hooks[0].command, evilCmd);
       assert.equal(hasDsafHookConfigured(join(r9Repo, ".codex/hooks.json"), "codex"), true);
     }

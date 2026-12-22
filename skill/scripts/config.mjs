@@ -806,7 +806,7 @@ export const DSAF_DOCUMENT_REQUIRED_KEYS = Object.freeze({
   "dsaf-figma-diff/1": ["generated","triangulationStatus","summary","matchedTokens","valueDrift","designOnlyTokens","codeOnlyTokens","codeConnect","shippedSummary"],
   "dsaf-adoption/1": ["version","target","scope","mode","passed","filesScanned","componentAdoptionPct","dsInstances","rawHtmlInstances","totalOpportunities","components","rawHtmlBreakdown","propCensus","propsSpreadCount","inlineStyleOverrides","classNameColorSpacingOverrides","deprecatedPropHits","storyCoverage","storyCoveragePct","exportedComponentsCount","coveredComponentsCount","missingStories","protectedFilesSkipped","engineeringDiscipline","rulesConfig","summary","findings","waivedFindings"],
   "dsaf-design-md/1": ["version","file","designMdFormat","hasFrontmatter","hasInterleavedYaml","hasNumberedSections","metadata","tokens","aliases","agentPromptGuideColors","contrast","externalRefs","orphanTokens","ignoredTokenLikes","sectionOrderViolations","completeness","findings","summary","passed"],
-  "dsaf-hook/1": ["target","tier","passed","profile","coverageStatus","files","counts","waivers","active","findings","waived","unusedIgnores"],
+  "dsaf-hook/1": ["target","tier","passed","profile","coverageStatus","files","counts","waivers","findings","waived","unusedIgnores"],
   "dsaf-metrics/1": ["toolVersion","generated","profile","passed","verdict","files","findings"],
   "dsaf-wcag-summary/1": ["toolVersion","standard","disclaimer","evidence","totals","criteria"],
   "dsaf-craft-slop/1": ["version","passed","grayOnColor","concentricRadius","controlRhythm","typographyCraft","aiSlop","multiPageConsistency","brandDrift","findings"],

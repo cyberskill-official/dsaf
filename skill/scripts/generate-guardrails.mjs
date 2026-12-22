@@ -15532,6 +15532,16 @@ function checkerShellWord(relDir) {
   return /^[A-Za-z0-9._\/@+-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Actions the generated workflows use, by commit (a tag can be moved). The one list for `dsaf setup` and
+ * `dsaf guardrails`; setup-selftest.mjs fails when it differs from this repository's own workflows and action.yml.
+ */
+export const WORKFLOW_ACTIONS = {
+  checkout: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+  setupNode: "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
+  uploadSarif: "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4",
+};
+
 function buildWorkflowYml(mode, relDir = DEFAULT_GUARDRAILS_REL_DIR) {
   const word = checkerShellWord(relDir);
   // A plain word is safe as a YAML plain scalar; anything quoted goes in a literal block so YAML leaves it alone.
@@ -15552,8 +15562,10 @@ jobs:
   design-discipline:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: ${WORKFLOW_ACTIONS.checkout}
+        with:
+          persist-credentials: false
+      - uses: ${WORKFLOW_ACTIONS.setupNode}
         with:
           node-version: 22
       - name: Run zero-dep DSAF discipline scanner
@@ -15564,11 +15576,13 @@ jobs:
         ${runLine}
       # Optional native GitHub Code Scanning SARIF & unused waiver audit:
       # - name: Run DSAF SARIF token & hook audit
+      #   env:
+      #     npm_config_ignore_scripts: "true"
       #   run: |
       #     npx -y @cyberskill/dsaf@${GENERATOR_VERSION} tokens . --sarif dsaf.sarif --report-unused-ignores
       # - name: Upload SARIF to GitHub Code Scanning
       #   if: always()
-      #   uses: github/codeql-action/upload-sarif@v4
+      #   uses: ${WORKFLOW_ACTIONS.uploadSarif}
       #   with:
       #     sarif_file: dsaf.sarif
 `;

@@ -5,27 +5,40 @@ DSAF is designed for offline-first execution in strict enterprise and Continuous
 ## Summary
 
 - **Zero telemetry:** DSAF includes no analytics, crash reporting, or usage telemetry.
-- **Static audits are 100% local:** `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf design-md`, `dsaf figma-diff`, `dsaf doctor`, and the Model Context Protocol tools read local files only and transmit nothing over the network (`figma-diff` reads a Figma export JSON file from disk rather than calling the Figma API).
-- **Single autonomous request:** Without an explicit URL target, DSAF performs at most one lookup: checking the latest package version on the npm registry (Section 1).
+- **Static audits are 100% local:** `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf design-md`, `dsaf figma-diff`, and 14 of the 16 Model Context Protocol tools read local files only and transmit nothing over the network (`figma-diff` reads a Figma export JSON file from disk rather than calling the Figma API). The other two tools are `dsaf_doctor`, which like `dsaf doctor` may look up the latest version (Section 1), and `dsaf_inspect`, which opens the URL you give it in a browser (Section 2).
+- **Two autonomous requests:** Without an explicit URL target, DSAF contacts a server for two reasons only: the latest package version on the npm registry, and, during `dsaf update`, whether a DSAF release tag exists on GitHub (Section 1). The `gh` and `git push` commands in a generated workflow run on your own runner (Section 3).
 - **Explicit browser targets:** Browser audits navigate strictly to the URLs or Storybook indexes you provide (Section 2).
 - **No listening sockets:** `dsaf mcp` communicates exclusively over standard input and output (`stdio`).
-- **Disable all update lookups globally:** Set `DSAF_OFFLINE=1`.
+- **Disable all update lookups globally:** Set `DSAF_OFFLINE=1`. It stops both.
 - **Privacy redaction:** `CODEOWNERS` email addresses are masked in exported reports (Section 5).
 - **Git runs isolated:** Git commands on the audited repository do not run anything its own config, hooks, filters or submodules set, and a bare-shaped directory is never used as a repository (Section 7).
 
-## 1. npm version lookup
+## 1. Version lookups
+
+### npm registry
 
 Implementation: `checkLatestVersion` in `skill/scripts/update-check.mjs`.
 
 | Property | Value |
 |---|---|
 | Request | `GET https://registry.npmjs.org/%40cyberskill%2Fdsaf/latest` |
-| Headers / body | Request URL and `accept: application/json` header only. No request body, repository path, file name, finding, or host identifier is sent. |
+| Headers / body | DSAF sets `accept: application/json`. Node's built-in `fetch` adds its own fixed headers: `host`, `connection`, `accept-language: *`, `accept-encoding`, `sec-fetch-mode: cors` and `user-agent: node`. No request body, cookie, credential, repository path, file name, finding, or host identifier is sent. |
 | Response parsed | Only the `version` field. |
 | Timeout | `1.2s` for post-command notices and `dsaf doctor`; `1.5s` for `dsaf update`. Timeouts and errors fail silently without blocking execution. |
-| Cache | Cached for 24 hours in `~/.dsaf/update-check.json` (`latestVersion`, `checkedAt`, `registryUrl`). |
+| Cache | Cached for 24 hours in `~/.dsaf/update-check.json` (`latestVersion`, `checkedAt`, `registryUrl`). A failed lookup is remembered for 10 minutes (`failedAt`): during that time only `dsaf update` asks the same registry again, and the last known version stays in use. A user name or password in the registry URL is not stored. |
 
-### When lookups trigger
+### Release tag on GitHub
+
+Implementation: `resolveAnnualLine` in `skill/scripts/update.mjs`.
+
+| Property | Value |
+|---|---|
+| Request | `git ls-remote --tags -- https://github.com/cyberskill-official/dsaf.git refs/tags/vYYYY`, run by your `git` without credentials or a prompt. Of your git configuration only proxy and certificate settings are used. |
+| When | Only in `dsaf update` (with or without `--check` or `--dry-run`), and only when a workflow of the project uses an older floating `cyberskill-official/dsaf@vYYYY` line. It confirms that the new line exists before the workflow is changed. |
+| Timeout | `10s`. On an error or timeout the workflow is left as it is and the command says so. |
+| Off | `--offline` or `DSAF_OFFLINE=1`. |
+
+### When registry lookups trigger
 
 | Context | Behavior |
 |---|---|
@@ -40,10 +53,10 @@ Every variable accepts `1` or `true`:
 
 | Switch | Effect |
 |---|---|
-| `DSAF_OFFLINE=1` | Disables all registry requests across every command, including `dsaf update` and `dsaf doctor` (reads local cache only). Does not block explicit browser URLs in Section 2. |
+| `DSAF_OFFLINE=1` | Disables all registry requests and the release tag request across every command, including `dsaf update` and `dsaf doctor` (reads local cache only). Does not block explicit browser URLs in Section 2. |
 | `DSAF_NO_UPDATE_CHECK=1` | Suppresses post-command notices, `dsaf doctor`, and GitHub Action update checks (`dsaf update` still connects unless `--offline` or `DSAF_OFFLINE=1` is set). |
 | `CI=true` (or `CI=1`) | Equivalent to `DSAF_NO_UPDATE_CHECK=1` for notices and `doctor`. GitHub Actions and GitLab CI set this automatically; Azure DevOps and Jenkins require `DSAF_OFFLINE=1`. |
-| `--offline` | Disables registry lookups for a single `dsaf update` or `dsaf doctor` invocation. |
+| `--offline` | Disables these lookups for a single `dsaf update` or `dsaf doctor` invocation. |
 
 ### Private registries and proxies
 
@@ -80,8 +93,11 @@ Generated repository configurations pin exact installed versions so updates occu
 | `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.15 mcp` when invoked via `npx`). |
 | `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.15 hook stdin` |
 | `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.15` |
-| `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | Weekly `npx -y @cyberskill/dsaf@latest update . --all-agents --json` opening a pull request via `gh` (never modifies `.github/workflows/`). |
+| `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | Weekly `npx -y @cyberskill/dsaf@latest update . --all-agents --json` opening a pull request via `gh` (never modifies `.github/workflows/`). The step that runs the package has no token and runs no npm install scripts; only the push step gets `GH_TOKEN`. |
 
+- Generated workflows pin GitHub's own actions by commit and check out with `persist-credentials: false`.
+- Running `dsaf setup`, `dsaf mcp install` or `dsaf update` again keeps what you added: in an MCP entry only `command` and `args` are written, and in a hook entry only the pinned version is moved.
+- `dsaf update <target>` changes that project only, also with `--all-agents`. Installs in your home directory are updated with `--scope user`, or by `dsaf update --all-agents` without a target.
 - `--track-latest` writes unpinned `@latest` / `@v2026` references instead.
 - `dsaf update` updates pinned repository configurations to match the running CLI version while leaving unpinned references untouched and validating path-based user-scope Model Context Protocol entries.
 - **Air-gapped environments:** Install `@cyberskill/dsaf` as a dev dependency from your internal npm mirror, run `dsaf hook install --local`, and point your Model Context Protocol configuration directly to the local package binary.
@@ -92,7 +108,7 @@ The GitHub Action defaults to `dsaf-version: bundled` (executing the action chec
 
 | Path | Created by | Contents |
 |---|---|---|
-| `~/.dsaf/update-check.json` | Version lookup | Latest version, timestamp, registry URL (skipped when `HOME` is unset). |
+| `~/.dsaf/update-check.json` | Version lookup | Latest version, timestamp, registry URL, time of the last failed lookup (skipped when `HOME` is unset). |
 | Home agent skill directories | `dsaf setup` / `dsaf install-skill` (`--scope user`) | Copy of the `dsaf` skill bundle. |
 | `~/.dsaf/npx/` | `dsaf setup` / `mcp install` (`--scope user` via `npx`) | Empty prefix directory targeted by fallback `npx` entries. |
 | `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` | `dsaf setup` / `mcp install` (`--scope user`) | Single `mcpServers.dsaf` entry in the JSON files, single `[mcp_servers.dsaf]` table in Codex `config.toml` (preserves existing servers and every other line). |
@@ -100,7 +116,7 @@ The GitHub Action defaults to `dsaf-version: bundled` (executing the action chec
 | `~/.dsaf/cache-key` | First `--cache` or `--cache-dir` run without `DSAF_CACHE_KEY` | Random `0600` cache namespace key preventing pre-seeded repository caches from affecting verdicts. |
 | `.dsaf/cache/` (or `--cache-dir`) | `hook check`, `check`, `audit` with `--cache` | Keyed per-file scan cache. |
 
-Pass `--scope project` to contain skill and Model Context Protocol files within the repository, and `--dry-run` to preview every path prior to writing.
+Pass `--scope project` to contain skill and Model Context Protocol files within the repository, and `--dry-run` to list every path before anything is written.
 
 ## 5. Report contents and redaction
 

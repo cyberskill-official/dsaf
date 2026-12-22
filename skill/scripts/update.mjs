@@ -785,8 +785,8 @@ function annualLineUnconfirmedNote(line) {
 
 /**
  * The annual line to move older floating `@vYYYY` refs to, or null. Fail safe: a rewrite happens only after the tag
- * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline,
- * on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten. An error or timeout (any
+ * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline
+ * (`--offline` or DSAF_OFFLINE), on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten. An error or timeout (any
  * answer but true or false) also prints one note on stderr (`opts.onNote` receives it instead when given).
  */
 async function resolveAnnualLine(cli, workflows, opts = {}) {
@@ -794,7 +794,9 @@ async function resolveAnnualLine(cli, workflows, opts = {}) {
   if (!line) return null;
   const needsMove = (workflows || []).some((wf) => (wf.floatingRefs || []).some((r) => isOlderAnnualTag(r, line)));
   if (!needsMove) return line;
-  if (opts.offline) return null;
+  // DSAF_OFFLINE means no network for every DSAF command: the tag check (`git ls-remote`) obeys it like the registry check.
+  const env = opts.env || process.env;
+  if (opts.offline || env.DSAF_OFFLINE === "1" || env.DSAF_OFFLINE === "true") return null;
   const check = typeof opts.annualTagExists === "function" ? opts.annualTagExists : defaultAnnualTagExists;
   let result;
   try {
@@ -1410,6 +1412,7 @@ export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
     forceRefresh: !opts.offline && Boolean(opts.refresh),
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
+    retryFailed: true, // the user asked for this lookup
   });
 
   applyAnnualLineToWorkflows(local.workflows, await resolveAnnualLine(cli, local.workflows, opts));
@@ -1445,6 +1448,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     forceRefresh: !opts.offline && Boolean(opts.refresh),
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
+    retryFailed: true, // the user asked for this lookup
   });
   const annualLine = await resolveAnnualLine(cli, localBefore.workflows, opts);
   applyAnnualLineToWorkflows(localBefore.workflows, annualLine);
@@ -1709,7 +1713,8 @@ if (isEntry) {
 
     if (values.help) {
       console.log(
-        "Usage: dsaf update [target] [--check] [--fail-if-outdated] [--all-agents] [--scope project|user] [--dry-run] [--offline] [--json] [--self-test] [--help]"
+        "Usage: dsaf update [target] [--check] [--fail-if-outdated] [--all-agents] [--scope project|user] [--dry-run] [--offline] [--json] [--self-test] [--help]\n" +
+          "  A [target] means that project only. Skills and MCP entries in the home directory are updated with --scope user, or by `dsaf update --all-agents` without a target."
       );
       process.exit(0);
     }
@@ -1724,6 +1729,8 @@ if (isEntry) {
         process.exit(2);
       }
       cliScope = normScope;
+    } else if (positionals.length > 0) {
+      cliScope = "project"; // naming a project never touches the installs in HOME
     }
     if (positionals.length > 1) {
       console.error(`ERROR: Unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single [target].`);

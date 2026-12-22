@@ -16596,13 +16596,16 @@ function denseOneLine(value) {
   );
 }
 
+/** A path in a `|`-separated dense line: `|` is legal in a file name and would forge extra fields. */
+const densePath = (path) => String(path).replace(/\|/g, "\\x7c");
+
 function formatDenseFindingLine(f, repoRoot, opts = {}) {
   const { ruleId, cat } = resolveCatalogRule(f?.ruleId);
   const tier = resolveFindingTier(f, cat);
   const locFile = f?.file ? toPosixPath(f.file, repoRoot) : f?.storyId || f?.route || f?.url || "global";
   const rawLine = Number(f?.line);
   const line = Number.isFinite(rawLine) && rawLine >= 1 ? Math.floor(rawLine) : 1;
-  const loc = f?.file ? `${locFile}:${line}` : locFile;
+  const loc = densePath(f?.file ? `${locFile}:${line}` : locFile);
 
   const measured =
     f?.measured !== undefined
@@ -16917,7 +16920,7 @@ export function formatDenseOutput(payload, opts = {}) {
     if (rel && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) return rel;
     return basename(absTarget) || ".";
   };
-  const targetStr = !Array.isArray(payload) && payload.target ? `|target=${denseOneLine(formatDenseTarget(payload.target))}` : "";
+  const targetStr = !Array.isArray(payload) && payload.target ? `|target=${densePath(denseOneLine(formatDenseTarget(payload.target)))}` : "";
 
   const lines = [
     `DSAF v${CI_REPORT_VERSION}|${schema}|${verdict}|floor=${floorCount}|reflex=${reflexCount}|finish=${finishCount}|waived=${waivedCount}|unused=${unusedCount}${targetStr}`,
@@ -16933,13 +16936,13 @@ export function formatDenseOutput(payload, opts = {}) {
   }
   for (const w of waived) {
     const { ruleId } = resolveCatalogRule(w?.ruleId);
-    const loc = w?.file ? `${toPosixPath(w.file, repoRoot)}:${Math.max(1, Math.floor(Number(w.line) || 1))}` : "global";
+    const loc = w?.file ? `${densePath(toPosixPath(w.file, repoRoot))}:${Math.max(1, Math.floor(Number(w.line) || 1))}` : "global";
     lines.push(`W|${ruleId}|${loc}|${denseOneLine(w?.waiverReason || w?.reason || w?.message || "waived")}`);
   }
   for (const u of unused) {
     if (activeSet.has(u)) continue;
     const { ruleId } = resolveCatalogRule(u?.ruleId);
-    const loc = u?.file ? `${toPosixPath(u.file, repoRoot)}:${Math.max(1, Math.floor(Number(u.line) || 1))}` : "global";
+    const loc = u?.file ? `${densePath(toPosixPath(u.file, repoRoot))}:${Math.max(1, Math.floor(Number(u.line) || 1))}` : "global";
     if (
       active.some(
         (f) =>

@@ -12,8 +12,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
-import { agentHookCommand, decodeSourceBytes, installAgentHook, isDsafHookCmd } from "./dsaf-hook.mjs";
-import { generateGuardrails } from "./generate-guardrails.mjs";
+import { decodeSourceBytes, findDsafHookPinMatches, installAgentHook, isDsafHookCmd } from "./dsaf-hook.mjs";
+import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -24,79 +24,54 @@ export const SETUP_VERSION = DSAF_VERSION;
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
 
-function matchesHookSlot(entries, expectedCmd, expectedMsg, isDsafCmd) {
-  const matchingEntries = Array.isArray(entries)
-    ? entries.filter((entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafCmd(h?.command)))
-    : [];
-  if (matchingEntries.length === 0) return { present: false, valid: false };
-  if (matchingEntries.length !== 1) return { present: true, valid: false };
-  const firstEntry = matchingEntries[0];
-  const dsafHooks = firstEntry.hooks.filter((h) => isDsafCmd(h?.command));
-  if (dsafHooks.length !== 1) return { present: true, valid: false };
-  const h = dsafHooks[0];
-  const valid =
-    h?.type === "command" &&
-    h?.command === expectedCmd &&
-    h?.timeout === 5 &&
-    h?.statusMessage === expectedMsg &&
-    (dsafHooks.length !== firstEntry.hooks.length || firstEntry.matcher === "Edit|Write");
-  return { present: true, valid };
-}
-
+/**
+ * DSAF's hook entries in an agent hook config. One DSAF entry per slot belongs to the user once it is there: tier,
+ * timeout, matcher and wording stay, and only a version pin in its command is kept current (`moveHookPins`).
+ * `reinstall` marks what the installer has to repair: several DSAF entries in a slot, or a layout the client does not read.
+ */
 function inspectDsafHookState(filePath, agent, trackLatest = false) {
-  let rawCfg;
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size > 2_000_000) return { configured: false, hasPre: false, hasPost: false };
-    const decoded = decodeSourceBytes(readFileSync(filePath));
-    if (decoded === null) return { configured: false, hasPre: false, hasPost: false };
-    rawCfg = decoded.trim();
-  } catch {
-    return { configured: false, hasPre: false, hasPost: false };
-  }
-  if (!rawCfg) return { configured: false, hasPre: false, hasPost: false };
+  const none = { configured: false, hasPre: false, hasPost: false, reinstall: true, cfg: null, hooks: [] };
   let cfg;
   try {
-    cfg = JSON.parse(rawCfg);
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > 2_000_000) return none;
+    const decoded = decodeSourceBytes(readFileSync(filePath));
+    cfg = decoded === null ? null : JSON.parse(decoded.trim());
   } catch {
-    return { configured: false, hasPre: false, hasPost: false };
+    return none;
   }
-  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return { configured: false, hasPre: false, hasPost: false };
-  if (agent === "cursor") {
-    const hasLegacyMatch = (slotKey) =>
-      Array.isArray(cfg?.hooks?.[slotKey]) &&
-      cfg.hooks[slotKey].some((entry) => Array.isArray(entry?.hooks) && entry.hooks.length > 0 && entry.hooks.every((h) => isDsafHookCmd(h?.command)));
-    const hasLegacyPost = hasLegacyMatch("PostToolUse");
-    const hasLegacyPre = hasLegacyMatch("PreToolUse");
-    const postCmd = agentHookCommand("cursor", { trackLatest });
-    const preCmd = `${postCmd} --gate pre-edit`;
-    const inspectCursorSlot = (entries, expectedCmd) => {
-      const dsafEntries = Array.isArray(entries) ? entries.filter((entry) => isDsafHookCmd(entry?.command)) : [];
-      if (dsafEntries.length === 0) return { present: false, valid: false };
-      if (dsafEntries.length !== 1) return { present: true, valid: false };
-      const entry = dsafEntries[0];
-      const valid =
-        entry?.type === "command" &&
-        entry?.command === expectedCmd &&
-        entry?.matcher === "Write" &&
-        entry?.timeout === 5;
-      return { present: true, valid };
-    };
-    const post = inspectCursorSlot(cfg?.hooks?.postToolUse, postCmd);
-    const pre = inspectCursorSlot(cfg?.hooks?.preToolUse, preCmd);
-    const configured =
-      !hasLegacyPost &&
-      !hasLegacyPre &&
-      typeof cfg.version === "number" &&
-      (pre.present ? pre.valid && (!post.present || post.valid) : post.valid);
-    return { configured, hasPre: pre.present || hasLegacyPre, hasPost: post.present || hasLegacyPost };
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return none;
+  const cursor = agent === "cursor";
+  const slot = (key) => (Array.isArray(cfg.hooks?.[key]) ? cfg.hooks[key] : []);
+  const nested = (key) => slot(key).flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : []));
+  const own = (list) => list.filter((h) => isDsafHookCmd(h?.command));
+  const post = own(cursor ? slot("postToolUse") : nested("PostToolUse"));
+  const pre = own(cursor ? slot("preToolUse") : nested("PreToolUse"));
+  // Cursor does not read the nested Claude layout that older releases wrote.
+  const legacy = (key) => (cursor ? slot(key).filter((e) => Array.isArray(e?.hooks) && e.hooks.length > 0 && own(e.hooks).length === e.hooks.length).length : 0);
+  const legacyPost = legacy("PostToolUse");
+  const legacyPre = legacy("PreToolUse");
+  const hooks = [...post, ...pre];
+  const reinstall =
+    hooks.length === 0 || post.length > 1 || pre.length > 1 || legacyPost + legacyPre > 0 || (cursor && typeof cfg.version !== "number");
+  return {
+    configured: !reinstall && hooks.every((h) => moveHookPins(h.command, trackLatest) === h.command),
+    hasPre: pre.length + legacyPre > 0,
+    hasPost: post.length + legacyPost > 0,
+    reinstall,
+    cfg,
+    hooks,
+  };
+}
+
+/** The command with each `@cyberskill/dsaf@<version>` pin moved to this version (or unpinned for --track-latest). */
+function moveHookPins(command, trackLatest) {
+  let next = command;
+  for (const m of findDsafHookPinMatches(command).sort((a, b) => b.start - a.start)) {
+    if (!trackLatest && m.version === SETUP_VERSION) continue;
+    next = trackLatest ? next.slice(0, m.start - 1) + next.slice(m.end) : next.slice(0, m.start) + SETUP_VERSION + next.slice(m.end);
   }
-  const postCmd = agentHookCommand(agent, { trackLatest });
-  const preCmd = `${postCmd} --gate pre-edit`;
-  const post = matchesHookSlot(cfg?.hooks?.PostToolUse, postCmd, "DSAF edit-time Floor check", isDsafHookCmd);
-  const pre = matchesHookSlot(cfg?.hooks?.PreToolUse, preCmd, "DSAF pre-edit Floor blocking gate", isDsafHookCmd);
-  const configured = pre.present ? pre.valid && (!post.present || post.valid) : post.valid;
-  return { configured, hasPre: pre.present, hasPost: post.present };
+  return next;
 }
 
 function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
@@ -237,7 +212,9 @@ function buildCiWorkflowYml(trackLatest = false) {
     "  dsaf:",
     "    runs-on: ubuntu-latest",
     "    steps:",
-    "      - uses: actions/checkout@v7",
+    `      - uses: ${WORKFLOW_ACTIONS.checkout}`,
+    "        with:",
+    "          persist-credentials: false",
     `      - uses: cyberskill-official/dsaf@${trackLatest ? `v${SETUP_VERSION.split(".")[0]}` : `v${SETUP_VERSION}`}`,
     "        with:",
     "          target: .",
@@ -265,12 +242,16 @@ function buildAutoUpdateWorkflowYml() {
     "  dsaf-update:",
     "    runs-on: ubuntu-latest",
     "    steps:",
-    "      - uses: actions/checkout@v7",
-    "      - uses: actions/setup-node@v7",
+    `      - uses: ${WORKFLOW_ACTIONS.checkout}`,
+    "        with:",
+    "          persist-credentials: false # the package run below must not find a token in .git/config",
+    `      - uses: ${WORKFLOW_ACTIONS.setupNode}`,
     "        with:",
     '          node-version: "22"',
     "      # The one place that follows the registry on purpose: `update` rewrites the pinned @cyberskill/dsaf@<version> in hook, MCP and workflow configs.",
     "      - name: Check and apply DSAF guardrail, persona, skill & version-pin updates",
+    "        env:",
+    '          npm_config_ignore_scripts: "true"',
     "        run: npx -y @cyberskill/dsaf@latest update . --all-agents --json",
     "      - name: Open or update pull request if DSAF files changed",
     "        env:",
@@ -296,6 +277,7 @@ function buildAutoUpdateWorkflowYml() {
     "            exit 0",
     "          fi",
     '          git commit -m "chore(dsaf): update DSAF guardrails, personas & skills"',
+    "          gh auth setup-git # git uses GH_TOKEN, in this step only",
     '          git fetch origin "$BRANCH" 2>/dev/null || true',
     '          git push -u origin "$BRANCH" --force-with-lease',
     '          if [ -n "$(gh pr list --state open --head "$BRANCH" --json number --jq \'.[0].number\')" ]; then',
@@ -448,6 +430,10 @@ export function runSetup(options = {}) {
           (!existedBefore ? created : alreadyConfigured ? skipped : updated).push(previewPath);
         } else if (alreadyConfigured) {
           skipped.push(previewPath);
+        } else if (hookState && !hookState.reinstall) {
+          for (const h of hookState.hooks) h.command = moveHookPins(h.command, trackLatest);
+          writeValidatedOutputFile(absHook, `${JSON.stringify(hookState.cfg, null, 2)}\n`, { label: previewPath, rootDir: cwd });
+          updated.push(previewPath);
         } else {
           const gate = hookState?.hasPre ? (hookState.hasPost ? "both" : "pre-edit") : "post-edit";
           const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest, gate });
@@ -640,7 +626,7 @@ async function runCli() {
         for (const st of m.stale || []) console.log(`  MCP note: stale entry in ${escCtl(st.path)}. ${escCtl(st.fix)}`);
       }
       if (res.mcp.some((m) => m.launch === "npx-prefix")) {
-        console.log("  MCP note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run `dsaf setup` to get an entry that starts the installed copy by path.");
+        console.log("  MCP note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx, with the empty directory ~/.dsaf/npx as its prefix. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run `dsaf setup` to get an entry that starts the installed copy by path.");
       }
       if (res.ci) {
         const updateNote = (res.ci.updated?.length || 0) > 0
@@ -648,6 +634,9 @@ async function runCli() {
           : "";
         const skipNote = res.ci.skipped.length > 0 ? `, ${res.ci.skipped.length} skipped` : "";
         console.log(`  CI & hooks: Mode ${res.ci.mode} (${res.ci.created.length} files ${res.dryRun ? "would be created" : "created"}${updateNote}${skipNote})`);
+        for (const [verb, list] of [["create", res.ci.created], ["update", res.ci.updated], ["skip", res.ci.skipped]]) {
+          for (const p of list || []) console.log(`    ${verb} ${escCtl(p)}`);
+        }
         for (const n of res.ci.notes || []) console.log(`  ${escCtl(n)}`);
       }
       console.log("Next: run `npx @cyberskill/dsaf check` inside your project directory.");

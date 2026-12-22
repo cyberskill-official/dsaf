@@ -12,6 +12,7 @@
  *   NODE_PATH=...        if `playwright` resolves, the browser cases run; if `ajv` resolves, every output is cross-checked with it
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -81,6 +82,26 @@ for (const { label, ws, golden } of workspaces) {
     });
   }
 }
+
+test("MCP tool results match the schema they name, also when lists are cut", () => {
+  const repo = join(workspaces[0].ws.tmp, "repo");
+  assert.ok(existsSync(repo), repo);
+  const tools = ["dsaf_recon", "dsaf_audit", "dsaf_tokens", "dsaf_adoption", "dsaf_design_md", "dsaf_hook_check", "dsaf_personas", "dsaf_ds_manifest", "dsaf_rules_for", "dsaf_doctor"];
+  const cut = new Set(["dsaf_audit", "dsaf_tokens", "dsaf_adoption", "dsaf_design_md", "dsaf_hook_check"]);
+  const input = tools
+    .map((name, id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { target: repo, ...(cut.has(name) ? { maxFindings: 1 } : {}), ...(name === "dsaf_hook_check" ? { tier: "all" } : {}), ...(name === "dsaf_doctor" ? { offline: true } : {}), ...(name === "dsaf_rules_for" ? { paths: ["styles.css"] } : {}) } } }))
+    .map((r) => `${JSON.stringify(r)}\n`)
+    .join("");
+  const res = spawnSync(process.execPath, [join(REPO_ROOT, "bin/dsaf.mjs"), "mcp"], { cwd: repo, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const replies = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(replies.length, tools.length, res.stderr);
+  for (const { id, result } of replies) {
+    assert.equal(result.isError, false, `${tools[id]}: ${result.content[0].text}`);
+    const doc = JSON.parse(result.content[0].text);
+    check(doc.schema.replace("/", "-"), doc);
+    if (tools[id] === "dsaf_hook_check") assert.ok(doc.truncated.lists.findings.total > 1 && doc.findings.length === 1, "the cut list is named");
+  }
+});
 
 test("every schema is well-formed, inside the validator's subset, and exercised by a case", () => {
   for (const [name, schema] of Object.entries(schemas)) {

@@ -27,6 +27,8 @@ Out of scope: defect findings that DSAF reports about audited target codebases, 
 
 Static audits read local repository files only and send nothing over the network. Generated reports write solely to stdout or explicit output paths. A small number of user-configured files write outside the repository, including the update-check cache in `~/.dsaf/` and agent skill or Model Context Protocol configurations installed by `dsaf setup`.
 
-Without a user-supplied URL, DSAF makes only one kind of outbound network request: checking the latest package version on the npm registry. Setting `DSAF_NO_UPDATE_CHECK=1` suppresses update notices, and `DSAF_OFFLINE=1` disables all registry checks across every command. Browser verification launches local browsers via Playwright only when installed and navigates solely to supplied targets.
+Without a user-supplied URL, DSAF makes two kinds of outbound network request: checking the latest package version on the npm registry, and, during `dsaf update`, checking with `git ls-remote` that a DSAF release tag exists on GitHub. Setting `DSAF_NO_UPDATE_CHECK=1` suppresses update notices, and `DSAF_OFFLINE=1` disables both requests across every command. Browser verification launches local browsers via Playwright only when installed and navigates solely to supplied targets.
+
+The MCP server accepts only paths inside its workspace roots: `DSAF_MCP_ROOTS` when set, else the roots the client lists, else the directory it was started in. Every path a tool call names is compared with symlinks resolved, and a path outside is refused. Started in the home directory or `/` without roots, it allows only git repositories below the home directory that are not under a hidden directory. See [Workspace roots](docs/ai-agents.md#workspace-roots-which-paths-a-tool-call-may-name). A way around this limit is in scope for a report.
 
 See [Network and Privacy](docs/network-and-privacy.md) for every request and external file path.

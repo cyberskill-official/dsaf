@@ -292,6 +292,12 @@ const FORMAT_SCHEMA_PROP = {
   description: "Output format: 'json' (default) or 'dense' (lossless agent-compressed lines).",
 };
 
+const MAX_FINDINGS_SCHEMA_PROP = {
+  type: "integer",
+  minimum: 0,
+  description: "Longest list in the result (default 50, findings Floor first; 0 = no limit). Counts and the verdict always cover everything, and `truncated` names each list that was cut.",
+};
+
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: "dsaf_recon",
@@ -320,6 +326,7 @@ export const MCP_TOOL_DEFINITIONS = [
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         gateVendored: { type: "boolean", description: "Gate vendored/generated files like authored code." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -363,6 +370,7 @@ export const MCP_TOOL_DEFINITIONS = [
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         changedLines: { type: "string", description: "Optional git ref (for example 'origin/main'). Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD (working tree and untracked files included) gate; the others are reported with scope 'pre-existing'. Same rule as the CLI --changed-lines: non-empty, no leading '-', no whitespace." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -379,6 +387,7 @@ export const MCP_TOOL_DEFINITIONS = [
         runtime: { type: "string", description: "Optional audit-runtime --json report path." },
         codeConnect: { type: "string", description: "Optional Code Connect directory." },
         prefix: { type: "string", description: "Optional CSS variable prefix override." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["tokens"],
@@ -413,6 +422,7 @@ export const MCP_TOOL_DEFINITIONS = [
         scopeNew: { type: "boolean", description: "Gate only new findings vs baseline." },
         failOnNew: { type: "boolean", description: "Fail on new/moved findings vs baseline." },
         jobs: { type: ["integer", "string"], description: "Worker threads (>=1 or 'auto')." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -435,6 +445,7 @@ export const MCP_TOOL_DEFINITIONS = [
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         gateVendored: { type: "boolean", description: "Include vendored/generated files." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -464,6 +475,7 @@ export const MCP_TOOL_DEFINITIONS = [
         target: { type: "string", description: "Path to DESIGN.md file or workspace directory containing DESIGN.md." },
         rootDir: { type: "string", description: "Optional workspace root directory for path containment and relative reporting." },
         specOnly: { type: "boolean", description: "Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes); same as --spec-only." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -482,6 +494,7 @@ export const MCP_TOOL_DEFINITIONS = [
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -522,6 +535,7 @@ export const MCP_TOOL_DEFINITIONS = [
         target: { type: "string", description: "Target Git repository directory (used when diffText is omitted)." },
         diffBase: { type: "string", description: "Optional Git base reference (default: 'HEAD')." },
         diffText: { type: "string", description: "Optional raw unified diff text to classify directly." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       anyOf: [{ required: ["target"] }, { required: ["diffText"] }],
@@ -554,6 +568,7 @@ export const MCP_TOOL_DEFINITIONS = [
         base: { type: "string", description: "Baseline DESIGN.md file or directory." },
         head: { type: "string", description: "Head/current DESIGN.md file or directory." },
         rootDir: { type: "string", description: "Optional workspace root containment directory." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["base", "head"],

@@ -8031,6 +8031,12 @@ export function runSelfTest({
       assert.equal(denseOneLine("hi\u001b[31m\u009b!"), "hi\\x1b[31m\\x9b!", "R16-SEC-M6: denseOneLine escapes ANSI and C1");
       assert.equal(denseOneLine({ msg: "ok\u007f\u009b" }), '{"msg":"ok\\x7f\\x9b"}', "R16-SEC-M6: denseOneLine escapes DEL/C1 inside objects");
       assert.equal(denseOneLine("tab\there"), "tab\there", "R16-SEC-M6: denseOneLine preserves clean tabs");
+      // R14-agent-9: a "|" in a file name stays inside its own field.
+      const pathWithPipe = "src/floor|dsaf|fake|evil.css";
+      const pathDense = formatDenseOutput({ target: pathWithPipe, findings: [{ ruleId: "motion/transition-all", file: pathWithPipe, line: 3, message: "x" }], waived: [{ ruleId: "motion/transition-all", file: pathWithPipe, line: 4, waiverReason: "y" }] }).split("\n");
+      assert.match(pathDense[0], /\|target=src\/floor\\x7cdsaf\\x7cfake\\x7cevil\.css$/);
+      for (const l of pathDense.slice(1).filter(Boolean)) assert.match(l, /\|src\/floor\\x7cdsaf\\x7cfake\\x7cevil\.css:[34]\|/, `R14-agent-9: ${l}`);
+      assert.equal(pathDense.filter((l) => l.includes("evil.css:")).length, 2);
 
       // R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE & stripTokenBlocksPreservingLines stay linear on repeated .dark/[data-theme]
       const badSel = "html" + ".dark".repeat(40_000) + "! { color: #fff; }";

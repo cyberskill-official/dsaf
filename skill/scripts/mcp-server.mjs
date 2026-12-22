@@ -4,17 +4,20 @@
  * Exposes 16 audit, inspect, manifest, rule-routing, diff-classification & dry-run preview tools
  * (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`)
- * over async queued JSON-RPC 2.0 stdio (Content-Length & NDJSON),
+ * over async queued JSON-RPC 2.0 stdio (Content-Length & NDJSON). Every path argument must lie inside a workspace root
+ * (DSAF_MCP_ROOTS, else the client's `roots`, else the start directory); tool calls run in a worker thread with a
+ * deadline, so `ping` is answered and `notifications/cancelled` stops a call while it runs,
  * plus `dsaf mcp install` to wire Claude, Cursor, Antigravity (JSON) or Codex (config.toml) MCP config.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -86,6 +89,112 @@ export function safeHomedir() {
     return String(homedir() || "").trim();
   } catch {
     return "";
+  }
+}
+
+const PATH_CI = process.platform === "darwin" || process.platform === "win32";
+
+function isWithinDir(rootCanon, pathCanon) {
+  const rel = relative(PATH_CI ? rootCanon.toLowerCase() : rootCanon, PATH_CI ? pathCanon.toLowerCase() : pathCanon);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+const MCP_ROOTS_HINT = `Set DSAF_MCP_ROOTS to the project directories this server may read (separated by '${delimiter}') in the server's MCP config "env", or start the server inside the project.`;
+
+/**
+ * The directories MCP tool arguments may name, as canonical paths (symlinks resolved): DSAF_MCP_ROOTS when set, else
+ * the roots the client listed, else the directory the server was started in. A start directory that is the
+ * filesystem root, the home directory or a parent of it is not a project (desktop clients start servers there), so it
+ * is not a root: `roots` is empty and only git repositories below the home directory are allowed (see assertInMcpRoots).
+ */
+export function resolveMcpRoots({ env = process.env, cwd = process.cwd(), home = safeHomedir(), clientRoots = null } = {}) {
+  const canonList = (list) => [...new Set(list.map((d) => canonPathSimple(resolve(cwd, d))))];
+  const fromEnv = String(env.DSAF_MCP_ROOTS || "")
+    .split(delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  if (fromEnv.length > 0) return { roots: canonList(fromEnv), source: "env" };
+  const fromClient = (clientRoots || []).filter((d) => typeof d === "string" && d.trim() && isAbsolute(d));
+  if (fromClient.length > 0) return { roots: canonList(fromClient), source: "client" };
+  const cwdCanon = canonPathSimple(cwd);
+  const homeCanon = home ? canonPathSimple(home) : "";
+  if (dirname(cwdCanon) === cwdCanon || (homeCanon && isWithinDir(cwdCanon, homeCanon))) {
+    return { roots: [], source: "home-repos", home: homeCanon, startedIn: cwdCanon };
+  }
+  return { roots: [cwdCanon], source: "cwd" };
+}
+
+/** Directory paths from a client's `roots/list` result: local file URIs only, anything else is ignored. */
+export function clientRootDirs(result) {
+  const out = [];
+  for (const r of Array.isArray(result?.roots) ? result.roots : []) {
+    try {
+      if (typeof r?.uri === "string" && /^file:/i.test(r.uri)) out.push(fileURLToPath(r.uri));
+    } catch {}
+  }
+  return out;
+}
+
+function assertInMcpRoots(rootInfo, absPath, label, raw) {
+  if (rootInfo === null) return; // no confinement asked for (a caller that passed `roots: null`)
+  const canon = canonPathSimple(absPath);
+  if (rootInfo.source !== "home-repos") {
+    if (rootInfo.roots.some((r) => isWithinDir(r, canon))) return;
+    throw new Error(
+      `Parameter '${label}' is outside the workspace root${rootInfo.roots.length > 1 ? "s" : ""} (${rootInfo.roots.join(", ")}): ${raw}. ${MCP_ROOTS_HINT}`
+    );
+  }
+  // No project to anchor on: allow a path only inside a git repository that lies below the home directory and under
+  // no hidden directory, so dotfiles, ~/Library and the rest of the machine stay out of reach.
+  const home = rootInfo.home;
+  if (home) {
+    for (let dir = canon; isWithinDir(home, dir) && !isWithinDir(dir, home); dir = dirname(dir)) {
+      if (!existsSync(join(dir, ".git"))) continue;
+      if (!relative(home, dir).split(sep).some((seg) => seg.startsWith("."))) return;
+      break;
+    }
+  }
+  throw new Error(
+    `Parameter '${label}' is not allowed: ${raw}. The server was started in ${rootInfo.startedIn}, which is not a project, and the client listed no roots, so only paths inside a git repository below the home directory (and under no hidden directory) can be read. ${MCP_ROOTS_HINT}`
+  );
+}
+
+// Arguments that name a file or directory. `target`, `tokens`, `base`, `head` and `rootDir` resolve against the
+// start directory; the others against the directory of the tool's main path, as the handlers resolve them.
+const MCP_AUX_PATH_ARGS = ["figma", "runtime", "codeConnect", "figmaPath", "outDir", "designMdPath", "findingBaselinePath", "configPath", "customPath", "scope"];
+
+/** Every path a tool call names must lie inside a workspace root, symlinks resolved; checked before any tool code runs. */
+function assertMcpArgsInRoots(name, args, rootInfo) {
+  if (rootInfo === null) return;
+  const check = (abs, label, raw) => assertInMcpRoots(rootInfo, abs, label, raw);
+  const str = (k) => (typeof args[k] === "string" && args[k].trim() ? args[k] : null);
+  const mainKey = name === "dsaf_figma_diff" ? "tokens" : "target";
+  let main = str(mainKey);
+  if (name === "dsaf_inspect") {
+    // With `cdp`, `target` picks a browser tab; a scheme means a URL (a Windows drive letter is a path). `sample` reads nothing.
+    const isUrl = main !== null && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(main) && !/^[a-zA-Z]:[\\/]/.test(main);
+    if (str("cdp") || isUrl || (args.sample !== undefined && args.sample !== null)) main = null;
+  }
+  let baseDir = process.cwd();
+  if (main !== null) {
+    const absMain = resolve(main);
+    check(absMain, mainKey, main);
+    baseDir = existsSync(absMain) && statSync(absMain).isFile() ? dirname(absMain) : absMain;
+  }
+  for (const k of ["base", "head", "rootDir"]) {
+    if (str(k)) check(resolve(args[k]), k, args[k]);
+  }
+  for (const k of MCP_AUX_PATH_ARGS) {
+    if (str(k)) check(resolve(baseDir, args[k]), k, args[k]);
+  }
+  for (const k of ["dsCss", "paths"]) {
+    if (!Array.isArray(args[k])) continue;
+    for (const entry of args[k]) {
+      if (typeof entry !== "string") continue;
+      for (const part of k === "dsCss" ? entry.split(",") : [entry]) {
+        if (part.trim()) check(resolve(baseDir, part.trim()), k, part.trim());
+      }
+    }
   }
 }
 
@@ -497,6 +606,44 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   return { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed, reqFailOnUnanalysed, reqGateVendored };
 }
 
+/**
+ * spawnSync's result shape from an async child, so the thread stays stoppable while the child runs. In the tool
+ * worker the child's pid is reported to the main thread, which kills it when the call is cancelled or times out.
+ */
+function runChild(file, argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = process.env, stderr = "pipe" } = {}) {
+  return new Promise((done) => {
+    let out = "";
+    let errOut = "";
+    let error = null;
+    let child;
+    try {
+      child = spawn(file, argv, { env, stdio: ["ignore", "pipe", stderr] });
+    } catch (err) {
+      done({ status: null, stdout: out, stderr: errOut, error: err });
+      return;
+    }
+    if (child.pid) parentPort?.postMessage({ childPid: child.pid });
+    const stop = (code, message) => {
+      error ||= Object.assign(new Error(message), { code });
+      child.kill();
+    };
+    const timer = setTimeout(() => stop("ETIMEDOUT", "timed out"), timeout);
+    const take = (chunk, isErr) => {
+      if (out.length + errOut.length + chunk.length > maxBuffer) return stop("ENOBUFS", "output exceeded the buffer limit");
+      if (isErr) errOut += chunk;
+      else out += chunk;
+    };
+    child.stdout.setEncoding("utf8").on("data", (c) => take(c, false));
+    child.stderr?.setEncoding("utf8").on("data", (c) => take(c, true));
+    child.once("error", (err) => (error ||= err));
+    child.once("close", (status) => {
+      clearTimeout(timer);
+      if (child.pid) parentPort?.postMessage({ childPid: child.pid, exited: true });
+      done({ status, stdout: out, stderr: errOut, error });
+    });
+  });
+}
+
 async function executeTool(name, args = {}) {
   switch (name) {
     case "dsaf_recon": {
@@ -572,11 +719,7 @@ async function executeTool(name, args = {}) {
         if (cached.ok && !cached.stale) {
           updateStatus = cached;
         } else {
-          const probe = spawnSync(
-            process.execPath,
-            [fileURLToPath(new URL("./update-check.mjs", import.meta.url)), "--json"],
-            { encoding: "utf8", timeout: 2200, stdio: ["ignore", "pipe", "ignore"] }
-          );
+          const probe = await runChild(process.execPath, [fileURLToPath(new URL("./update-check.mjs", import.meta.url)), "--json"], { timeout: 2200, stderr: "ignore" });
           if (probe.status === 0 && probe.stdout) {
             try {
               const parsed = JSON.parse(probe.stdout);
@@ -709,7 +852,8 @@ async function executeTool(name, args = {}) {
         ...hookRes,
         counts: displayCounts,
         passed,
-        active: allActive,
+        // One list, not the CLI's two identical ones (`active` and `findings`): the copy doubled every result.
+        active: undefined,
         findings: allActive,
         waived: displayWaived,
         waivers: displayWaivers,
@@ -1159,10 +1303,8 @@ async function executeTool(name, args = {}) {
       const rtPath = join(dirname(fileURLToPath(import.meta.url)), "audit-runtime.mjs");
       // An MCP call asks to inspect a document, not to run code shipped next to it: the child never loads
       // playwright / axe-core / lighthouse from the target's node_modules.
-      const res = spawnSync(process.execPath, [rtPath, ...rtArgs], {
-        encoding: "utf8",
+      const res = await runChild(process.execPath, [rtPath, ...rtArgs], {
         timeout: 60_000,
-        maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, DSAF_NO_TARGET_PEERS: "1", DSAF_BLOCK_PRIVATE_HOSTS: "1" },
       });
       if (res.error?.code === "ETIMEDOUT") {
@@ -1196,8 +1338,221 @@ function isValidJsonRpcId(id) {
   return typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
 }
 
-export function createMcpDispatcher() {
+const MCP_DEFAULT_MAX_FINDINGS = 50;
+const MCP_MAX_STRING_CHARS = 500;
+const MCP_TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
+
+/**
+ * A tool result sized for a model's context: every list is cut to `maxFindings` (findings Floor first; 0 = no limit)
+ * and every string to MCP_MAX_STRING_CHARS, so text taken from an audited file cannot flood the reply. Counts and
+ * verdicts are untouched; what was cut is named in `truncated`, in the shape `dsaf-audit/1` already uses.
+ */
+export function shapeMcpResult(result, maxFindings = MCP_DEFAULT_MAX_FINDINGS, { capStrings = true } = {}) {
+  const lists = {};
+  const json = JSON.stringify(result, (key, v) => {
+    if (capStrings && typeof v === "string" && v.length > MCP_MAX_STRING_CHARS) {
+      return `${v.slice(0, MCP_MAX_STRING_CHARS)}… [${v.length - MCP_MAX_STRING_CHARS} more characters]`;
+    }
+    if (maxFindings > 0 && Array.isArray(v) && v.length > maxFindings) {
+      const prev = lists[key] || { total: 0, included: 0 };
+      lists[key] = { total: prev.total + v.length, included: prev.included + maxFindings };
+      return [...v].sort((a, b) => (MCP_TIER_RANK[a?.tier] ?? 3) - (MCP_TIER_RANK[b?.tier] ?? 3)).slice(0, maxFindings);
+    }
+    return v;
+  });
+  const shaped = json === undefined ? null : JSON.parse(json);
+  const cut = Object.values(lists);
+  if (cut.length > 0 && shaped && typeof shaped === "object" && !Array.isArray(shaped)) {
+    shaped.truncated = { total: cut.reduce((n, l) => n + l.total, 0), included: cut.reduce((n, l) => n + l.included, 0), lists };
+  }
+  return shaped;
+}
+
+/** One tool call from validated arguments to the reply text. Runs in the tool worker (stdio server) or in-thread. */
+async function runToolCall(toolName, toolArgs, rootInfo) {
+  try {
+    const format = optString(toolArgs, "format");
+    if (format !== undefined && format !== "json" && format !== "dense") {
+      throw new Error("Parameter 'format' must be 'json' or 'dense'.");
+    }
+    // Only the tools that list findings or files per finding take the limit; a contract (rules, manifest) is never cut.
+    const hasLimit = Object.hasOwn(TOOL_DEFINITIONS.find((t) => t.name === toolName).inputSchema.properties, "maxFindings");
+    const maxFindings = hasLimit ? optNonNegInt(toolArgs, "maxFindings") ?? MCP_DEFAULT_MAX_FINDINGS : 0;
+    assertMcpArgsInRoots(toolName, toolArgs, rootInfo);
+    // A DESIGN.md export is a document the caller asked for whole; every other string is a label, message or value.
+    const result = shapeMcpResult(await executeTool(toolName, toolArgs), maxFindings, { capStrings: toolName !== "dsaf_design_md_export" });
+    if (format !== "dense") return { text: JSON.stringify(result), isError: false };
+    const { formatDenseOutput } = await import("./ci-report.mjs");
+    let repoRootHint;
+    if (typeof toolArgs.target === "string" && toolArgs.target.trim()) {
+      const absHint = resolve(toolArgs.target);
+      const baseHint = existsSync(absHint) && statSync(absHint).isFile() ? dirname(absHint) : absHint;
+      if ((toolName === "dsaf_tokens" || toolName === "dsaf_adoption") && typeof toolArgs.scope === "string" && toolArgs.scope.trim() && existsSync(baseHint) && statSync(baseHint).isDirectory()) {
+        const { resolveScopedDir } = await import("./audit-pipeline.mjs");
+        repoRootHint = resolveScopedDir(baseHint, toolArgs.scope).scopedDir;
+      } else {
+        repoRootHint = baseHint;
+      }
+    }
+    const cutLines = Object.entries(result?.truncated?.lists || {}).map(([k, l]) => `TRUNCATED|${k}|included=${l.included}|total=${l.total}\n`);
+    return { text: formatDenseOutput(result, { repoRoot: repoRootHint }) + cutLines.join(""), isError: false };
+  } catch (err) {
+    return { text: err instanceof Error ? err.message : String(err), isError: true };
+  }
+}
+
+const MCP_CALL_TIMEOUT_MS_DEFAULT = 120_000;
+const MCP_MAX_QUEUED_CALLS = 64;
+
+/**
+ * Runs tool calls one at a time in a worker thread, so the stdio loop stays free to answer `ping` and to act on
+ * `notifications/cancelled` while a call runs. A cancelled or overdue call is stopped by ending the worker (and any
+ * child process it started); the next call starts a fresh one. `run()` resolves to `null` for a cancelled call.
+ */
+export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT } = {}) {
+  const queue = [];
+  const childPids = new Set();
+  let worker = null;
+  let current = null;
+  let execArgv = null;
+  let seq = 0;
+  const stopWorker = () => {
+    for (const pid of childPids) {
+      try {
+        process.kill(pid);
+      } catch {}
+    }
+    childPids.clear();
+    const w = worker;
+    worker = null;
+    if (w) {
+      w.removeAllListeners();
+      w.terminate().catch(() => {});
+    }
+  };
+  const settle = (job, out) => {
+    if (current !== job) return;
+    clearTimeout(job.timer);
+    current = null;
+    job.resolve(out);
+    pump();
+  };
+  const startWorker = () => {
+    // stdout: true keeps anything tool code prints out of the JSON-RPC stream; it goes to stderr instead.
+    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafMcpToolWorker: true }, stdout: true, execArgv });
+    w.stdout.on("data", (chunk) => process.stderr.write(chunk));
+    w.on("message", (m) => {
+      if (m.childPid) {
+        if (m.exited) childPids.delete(m.childPid);
+        else childPids.add(m.childPid);
+      } else if (current && m.seq === current.seq) {
+        settle(current, { text: m.text, isError: m.isError });
+      }
+    });
+    const died = (why) => {
+      const job = current;
+      stopWorker();
+      if (job) settle(job, { text: `${job.name} stopped before it finished: ${why}`, isError: true });
+    };
+    w.on("error", (err) => died(err?.message || "worker error"));
+    w.on("exit", (code) => died(`worker exited with code ${code}`));
+    return w;
+  };
+  async function pump() {
+    if (current || queue.length === 0) return;
+    const job = (current = queue.shift());
+    job.timer = setTimeout(() => {
+      stopWorker();
+      settle(job, {
+        text: `${job.name} was stopped after ${timeoutMs} ms. Narrow the call (a sub-directory as 'target', 'scope' or 'paths'), run the CLI for a full audit, or raise DSAF_MCP_CALL_TIMEOUT_MS.`,
+        isError: true,
+      });
+    }, timeoutMs);
+    try {
+      execArgv ??= (await import("./worker-pool.mjs")).workerExecArgv();
+      if (current !== job) return; // cancelled while loading; settle() already started the next call
+      worker ||= startWorker();
+      worker.postMessage({ seq: job.seq, name: job.name, args: job.args, rootInfo: job.rootInfo });
+    } catch (err) {
+      stopWorker();
+      settle(job, { text: `${job.name} could not start: ${err instanceof Error ? err.message : String(err)}`, isError: true });
+    }
+  }
+  return {
+    /** Calls waiting or running. */
+    load: () => queue.length + (current ? 1 : 0),
+    close: stopWorker,
+    run(name, args, rootInfo) {
+      if (queue.length >= MCP_MAX_QUEUED_CALLS) {
+        return { promise: Promise.resolve({ text: `DSAF is busy: ${queue.length} tool calls are already waiting. Retry when one has finished.`, isError: true }), cancel() {} };
+      }
+      let job;
+      const promise = new Promise((resolveJob) => {
+        job = { seq: ++seq, name, args, rootInfo, resolve: resolveJob, timer: null };
+        queue.push(job);
+        pump();
+      });
+      const cancel = () => {
+        const at = queue.indexOf(job);
+        if (at !== -1) {
+          queue.splice(at, 1);
+          job.resolve(null);
+        } else if (current === job) {
+          stopWorker();
+          settle(job, null);
+        }
+      };
+      return { promise, cancel };
+    },
+  };
+}
+
+if (!isMainThread && workerData?.dsafMcpToolWorker) {
+  parentPort.on("message", async ({ seq, name, args, rootInfo }) => {
+    parentPort.postMessage({ seq, ...(await runToolCall(name, args, rootInfo)) });
+  });
+}
+
+const MCP_ROOTS_WAIT_MS = 2000;
+
+/**
+ * `roots`: `undefined` confines path arguments to the workspace roots (see resolveMcpRoots); `null` turns the check
+ * off for a caller that confines paths itself. `runTool` runs a call (default: in this thread); `send` writes a
+ * request to the client and is what lets the dispatcher ask it for its roots.
+ */
+export function createMcpDispatcher({ roots, runTool, send } = {}) {
+  const runCall = runTool || ((name, args, rootInfo) => ({ promise: runToolCall(name, args, rootInfo), cancel() {} }));
+  const calls = new Map();
+  let clientHasRoots = false;
+  let clientRoots = null;
+  let rootsSeq = 0;
+  let rootsAnswered = null; // resolver of the wait below
+  let rootsReady = null; // tool calls wait for this while a roots/list request is open
+  const requestClientRoots = () => {
+    if (!clientHasRoots || !send) return;
+    rootsAnswered?.();
+    let timer;
+    const ready = new Promise((r) => {
+      rootsAnswered = r;
+      // A client that never answers must not hold tool calls back: after the wait they use the start directory.
+      timer = setTimeout(r, MCP_ROOTS_WAIT_MS);
+    }).then(() => {
+      clearTimeout(timer);
+      if (rootsReady === ready) rootsReady = null;
+    });
+    rootsReady = ready;
+    send({ jsonrpc: "2.0", id: `dsaf-roots-${++rootsSeq}`, method: "roots/list" });
+  };
+
   async function dispatchSingle(msg) {
+    // A response from the client (to `roots/list`, the only request this server sends) is consumed, never answered.
+    if (msg && typeof msg === "object" && !Array.isArray(msg) && msg.jsonrpc === "2.0" && msg.method === undefined && isValidJsonRpcId(msg.id) && (Object.hasOwn(msg, "result") || Object.hasOwn(msg, "error"))) {
+      if (rootsSeq > 0 && msg.id === `dsaf-roots-${rootsSeq}`) {
+        if (msg.result && typeof msg.result === "object") clientRoots = clientRootDirs(msg.result);
+        rootsAnswered?.();
+      }
+      return null;
+    }
     if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method) {
       return {
         jsonrpc: "2.0",
@@ -1219,7 +1574,7 @@ export function createMcpDispatcher() {
       msg.params !== undefined &&
       (!msg.params || typeof msg.params !== "object" || Array.isArray(msg.params));
 
-    if (msg.method === "notifications/initialized" || msg.method === "notifications/cancelled") {
+    if (msg.method === "notifications/initialized" || msg.method === "notifications/cancelled" || msg.method === "notifications/roots/list_changed") {
       if (hasId) {
         return {
           jsonrpc: "2.0",
@@ -1227,6 +1582,8 @@ export function createMcpDispatcher() {
           error: { code: -32600, message: "Notifications must not include an id" },
         };
       }
+      if (msg.method === "notifications/cancelled") calls.get(msg.params?.requestId)?.();
+      else requestClientRoots();
       return null;
     }
 
@@ -1239,6 +1596,7 @@ export function createMcpDispatcher() {
           error: { code: -32602, message: "Invalid params: expected object" },
         };
       }
+      clientHasRoots = Boolean(msg.params?.capabilities?.roots);
       return {
         jsonrpc: "2.0",
         id: msg.id,
@@ -1304,48 +1662,35 @@ export function createMcpDispatcher() {
         };
       }
       const toolArgs = rawArgs || {};
+      let call = null;
+      let cancelled = false;
+      calls.set(msg.id, () => {
+        cancelled = true;
+        call?.cancel();
+      });
+      let out = null;
       try {
-        const format = optString(toolArgs, "format");
-        if (format !== undefined && format !== "json" && format !== "dense") {
-          throw new Error("Parameter 'format' must be 'json' or 'dense'.");
+        while (rootsReady) await rootsReady;
+        if (!cancelled) {
+          call = runCall(toolName, toolArgs, roots === null ? null : roots || resolveMcpRoots({ clientRoots }));
+          out = await call.promise;
         }
-        const result = await executeTool(toolName, toolArgs);
-        let text;
-        if (format === "dense") {
-          const { formatDenseOutput } = await import("./ci-report.mjs");
-          let repoRootHint;
-          if (typeof toolArgs.target === "string" && toolArgs.target.trim()) {
-            const absHint = resolve(toolArgs.target);
-            const baseHint = existsSync(absHint) && statSync(absHint).isFile() ? dirname(absHint) : absHint;
-            if ((toolName === "dsaf_tokens" || toolName === "dsaf_adoption") && typeof toolArgs.scope === "string" && toolArgs.scope.trim() && existsSync(baseHint) && statSync(baseHint).isDirectory()) {
-              const { resolveScopedDir } = await import("./audit-pipeline.mjs");
-              repoRootHint = resolveScopedDir(baseHint, toolArgs.scope).scopedDir;
-            } else {
-              repoRootHint = baseHint;
-            }
-          }
-          text = formatDenseOutput(result, { repoRoot: repoRootHint });
-        } else {
-          text = JSON.stringify(result, null, 2);
-        }
-        return {
-          jsonrpc: "2.0",
-          id: msg.id,
-          result: {
-            content: [{ type: "text", text }],
-            isError: false,
-          },
-        };
-      } catch (err) {
-        return {
-          jsonrpc: "2.0",
-          id: msg.id,
-          result: {
-            content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-            isError: true,
-          },
-        };
+      } finally {
+        calls.delete(msg.id);
       }
+      if (out === null) return null; // cancelled: the client asked for no reply
+      // An argument the tool does not know changes nothing, so say so: a misspelt 'scope' must not pass for a scoped result.
+      const known = TOOL_DEFINITIONS.find((t) => t.name === toolName).inputSchema.properties;
+      const unknown = Object.keys(toolArgs).filter((k) => !Object.hasOwn(known, k));
+      const note = unknown.length > 0 ? `Note: ${toolName} ignored unknown argument(s): ${unknown.join(", ")}. It takes: ${Object.keys(known).join(", ")}.` : null;
+      return {
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          content: [{ type: "text", text: out.text }, ...(note ? [{ type: "text", text: note }] : [])],
+          isError: out.isError,
+        },
+      };
     }
 
     if (!hasId) return null;
@@ -2070,6 +2415,22 @@ export function createFrameReader(onMessage, onError) {
           }
         }
         if (!hdrMatch) {
+          // The first line after a rejected header is that header's body and is dropped. When it is one whole JSON-RPC
+          // message, the lines after it lie outside the body, so a client that sends NDJSON is served again.
+          const bodyNl = buf[0] === 0x7b ? buf.indexOf(0x0a) : -1;
+          if (bodyNl !== -1 && bodyNl <= MAX_FRAME_BYTES && !discardingOversizedLine) {
+            let body = null;
+            try {
+              body = JSON.parse(buf.subarray(0, bodyNl).toString("utf8"));
+            } catch {}
+            if (body?.jsonrpc === "2.0") {
+              buf = buf.subarray(bodyNl + 1);
+              resyncAtBoundary = true;
+              awaitingHeaderResync = false;
+              detectedMode = "ndjson";
+              continue;
+            }
+          }
           if (buf.length > MAX_FRAME_BYTES) {
             const tailStart = Math.max(0, buf.length - 32);
             const tail = buf.subarray(tailStart).toString("latin1");
@@ -3218,11 +3579,13 @@ export function installMcpConfig(opts = {}) {
       throw new Error(`Target path is not a directory: ${projectRoot}`);
     }
   }
-  const planned = [];
-  for (const t of targets) {
+  // What `t` should hold: `text` is null when the file already says it. `bytes` is the content the plan was made from.
+  const planTarget = (t) => {
     assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
+    const entry = t.scope === "user" ? userEntry : serverEntry;
     let existing = {};
     let existingRaw = null;
+    let bytes = null;
     if (existsSync(t.path)) {
       const cfgStat = statSync(t.path);
       if (!cfgStat.isFile()) {
@@ -3231,14 +3594,14 @@ export function installMcpConfig(opts = {}) {
       if (cfgStat.size > 2_000_000) {
         throw new Error(`Existing MCP config exceeds 2 MB safety limit (${cfgStat.size} bytes): ${t.path}`);
       }
-      const decoded = decodeTextBytes(readFileSync(t.path));
+      bytes = readFileSync(t.path);
+      const decoded = decodeTextBytes(bytes);
       if (decoded === null) {
         throw new Error(`Existing MCP config is not valid text (binary NUL bytes): ${t.path}`);
       }
       existingRaw = decoded;
     }
     if (t.format === "toml") {
-      const entry = t.scope === "user" ? userEntry : serverEntry;
       let edit;
       try {
         edit = upsertMcpServerEntry(existingRaw ?? "", entry, "dsaf");
@@ -3250,8 +3613,7 @@ export function installMcpConfig(opts = {}) {
             `[mcp_servers.dsaf]\ncommand = ${tomlString(entry.command)}\nargs = ${tomlStringArray(entry.args)}`
         );
       }
-      planned.push({ t, toml: edit });
-      continue;
+      return { t, bytes, text: edit.changed ? edit.text : null };
     }
     if (existingRaw !== null) {
       const raw = existingRaw.replace(/^\uFEFF/, "").trim();
@@ -3274,15 +3636,19 @@ export function installMcpConfig(opts = {}) {
         existing = parsed;
       }
     }
+    // Only `command` and `args` are DSAF's: `env`, `disabled` and any other key the user added to the entry stay.
+    const own = existing.mcpServers?.dsaf;
     const merged = {
       ...existing,
       mcpServers: {
         ...(existing.mcpServers || {}),
-        dsaf: t.scope === "user" ? userEntry : serverEntry,
+        dsaf: { ...(own && typeof own === "object" && !Array.isArray(own) ? own : {}), command: entry.command, args: entry.args },
       },
     };
-    planned.push({ t, merged });
-  }
+    const unchanged = existingRaw !== null && JSON.stringify(merged) === JSON.stringify(existing);
+    return { t, bytes, text: unchanged ? null : JSON.stringify(merged, null, 2) + "\n" };
+  };
+  const planned = targets.map(planTarget);
   const results = [];
   const ensureSafePrefixDir = (dirPath, create = true) => {
     const parent = dirname(dirPath);
@@ -3312,16 +3678,18 @@ export function installMcpConfig(opts = {}) {
   if (prefixDir && planned.some(({ t }) => t.scope === "user" && userLaunch === "npx-prefix")) {
     ensureSafePrefixDir(prefixDir, !opts.dryRun);
   }
-  for (const { t, merged, toml } of planned) {
+  for (const first of planned) {
+    const { t } = first;
     const launch = t.scope === "user" ? userLaunch : null;
-    if (!opts.dryRun && toml) {
-      if (toml.changed) {
-        mkdirSync(dirname(t.path), { recursive: true });
-        writeConfigTextAtomic(t.path, toml.text, t.scope === "project" ? projectRoot : null);
-      }
-    } else if (!opts.dryRun) {
+    let plan = first;
+    if (!opts.dryRun && plan.text !== null) {
       mkdirSync(dirname(t.path), { recursive: true });
-      writeConfigTextAtomic(t.path, JSON.stringify(merged, null, 2) + "\n", t.scope === "project" ? projectRoot : null, 0o666);
+      // A running client rewrites its own config (Claude Code keeps session state in ~/.claude.json): when the file
+      // changed since it was read, merge into the new content instead of putting the old one back.
+      for (let tries = 0; plan.text !== null && !writeConfigTextAtomic(t.path, plan.text, { projectRoot: t.scope === "project" ? projectRoot : null, defaultMode: t.format === "toml" ? 0o600 : 0o666, expected: plan.bytes }); tries++) {
+        if (tries >= 4) throw new Error(`${t.path} keeps changing while DSAF updates it; close the client that writes it, then re-run.`);
+        plan = planTarget(t);
+      }
     }
     const stale =
       t.scope === "custom"
@@ -3339,7 +3707,7 @@ export function installMcpConfig(opts = {}) {
       dryRun: Boolean(opts.dryRun),
       serverKey: "dsaf",
       packageSpec: pkgSpec,
-      ...(t.format === "toml" ? { format: "toml", unchanged: !toml.changed } : {}),
+      ...(t.format === "toml" ? { format: "toml", unchanged: first.text === null } : first.text === null ? { unchanged: true } : {}),
       ...(launch ? { launch } : {}),
       ...(launch === "path" ? { binPath } : {}),
       ...(stale.length > 0 ? { stale } : {}),
@@ -3351,7 +3719,9 @@ export function installMcpConfig(opts = {}) {
 // Replaces a config file through a temporary sibling and a rename, so a reader never sees half a file and a
 // symlink planted at the target is replaced, never followed. The path is checked (no symlinked target, parents are
 // directories, inside the project for project scope) before and after the temporary file is written.
-function writeConfigTextAtomic(targetPath, text, projectRoot = null, defaultMode = 0o600) {
+// `expected` is the content the text was made from (null: no file): when the file holds something else just before the
+// rename, nothing is written and the result is false.
+function writeConfigTextAtomic(targetPath, text, { projectRoot = null, defaultMode = 0o600, expected = null } = {}) {
   assertWritableMcpPath(targetPath, projectRoot);
   const abs = resolve(targetPath);
   let realParent = dirname(abs);
@@ -3380,8 +3750,11 @@ function writeConfigTextAtomic(targetPath, text, projectRoot = null, defaultMode
       closeSync(fd);
     }
     assertWritableMcpPath(dest, projectRoot);
+    const now = existsSync(dest) ? readFileSync(dest) : null;
+    if (now === null ? expected !== null : expected === null || !now.equals(expected)) return false;
     renameSync(tmp, dest);
     renamed = true;
+    return true;
   } finally {
     if (!renamed) {
       try {
@@ -3412,10 +3785,18 @@ function writeStdout(chunk) {
 }
 
 function runStdioServer() {
-  const dispatch = createMcpDispatcher();
-  let queue = Promise.resolve();
-  let pendingCount = 0;
+  globalThis.console = new console.Console(process.stderr); // stdout carries JSON-RPC only: a stray console.log goes to stderr
+  const envTimeout = Number(process.env.DSAF_MCP_CALL_TIMEOUT_MS);
+  const runner = createToolWorkerRunner(Number.isInteger(envTimeout) && envTimeout > 0 ? { timeoutMs: envTimeout } : {});
+  let writes = Promise.resolve();
+  let lastMode = "ndjson";
+  const write = (res, mode) => (writes = writes.then(() => writeStdout(formatMcpResponse(res, mode))));
+  const dispatch = createMcpDispatcher({ runTool: runner.run, send: (req) => write(req, lastMode) });
+  let pending = 0;
   let stdinEnded = false;
+  const exitWhenDone = () => {
+    if (stdinEnded && pending === 0) writes.then(() => writeStdout("")).then(() => process.exit(0));
+  };
   process.stdout.on("error", (err) => {
     if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
       process.exit(0);
@@ -3423,13 +3804,14 @@ function runStdioServer() {
   });
   process.stdin.on("error", () => {
     stdinEnded = true;
-    queue.then(() => process.exit(0));
+    exitWhenDone();
   });
-  const enqueue = (task) => {
-    pendingCount++;
-    if (pendingCount >= 16) process.stdin.pause();
-    queue = queue
-      .then(task)
+  // Messages are handled as they arrive, so a ping or a cancellation is not queued behind a running tool call (the
+  // runner queues those). Reading pauses only when replies other than waiting tool calls pile up.
+  const track = (task) => {
+    pending++;
+    if (pending - runner.load() >= 16) process.stdin.pause();
+    task()
       .catch(async (err) => {
         try {
           const { safeErr } = await import("./term-safe.mjs");
@@ -3437,19 +3819,20 @@ function runStdioServer() {
         } catch {}
       })
       .finally(() => {
-        pendingCount--;
-        if (pendingCount < 8 && !stdinEnded) process.stdin.resume();
+        pending--;
+        if (pending - runner.load() < 8 && !stdinEnded) process.stdin.resume();
+        exitWhenDone();
       });
-    return queue;
   };
 
   const push = createFrameReader(
     (msg, mode) => {
-      enqueue(async () => {
+      lastMode = mode || lastMode;
+      track(async () => {
         try {
           const res = await dispatch(msg);
           if (res) {
-            await writeStdout(formatMcpResponse(res, mode));
+            await write(res, mode);
           }
         } catch (err) {
           const hasId =
@@ -3460,19 +3843,19 @@ function runStdioServer() {
               id: isValidJsonRpcId(msg.id) ? msg.id : null,
               error: { code: -32603, message: err instanceof Error ? err.message : "Internal error" },
             };
-            await writeStdout(formatMcpResponse(errResp, mode));
+            await write(errResp, mode);
           }
         }
       });
     },
     (err, mode) => {
-      enqueue(async () => {
+      track(async () => {
         const errResp = {
           jsonrpc: "2.0",
           id: null,
           error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" },
         };
-        await writeStdout(formatMcpResponse(errResp, mode || "ndjson"));
+        await write(errResp, mode || "ndjson");
       });
     }
   );
@@ -3480,11 +3863,12 @@ function runStdioServer() {
   process.stdin.on("end", () => {
     stdinEnded = true;
     if (typeof push.flush === "function") push.flush();
-    queue.then(() => writeStdout("")).then(() => process.exit(0));
+    exitWhenDone();
   });
 }
 
-const isEntrypoint = isDirectCliEntry(import.meta.url);
+// A tool worker loads this file with the parent's argv: only the main thread is the CLI.
+const isEntrypoint = isMainThread && isDirectCliEntry(import.meta.url);
 if (isEntrypoint) {
   (async () => {
     const argv = process.argv.slice(2);
@@ -3529,8 +3913,12 @@ if (isEntrypoint) {
         process.exit(
           await runMcpSelfTest({
             canonPathSimple,
+            clientRootDirs,
             createFrameReader,
             createMcpDispatcher,
+            createToolWorkerRunner,
+            resolveMcpRoots,
+            shapeMcpResult,
             formatMcpResponse,
             installMcpConfig,
             isDisallowedInspectHost,
@@ -3574,7 +3962,7 @@ if (isEntrypoint) {
             for (const st of r.stale || []) console.log(`Note: stale DSAF MCP entry in ${escCtl(st.path)}. ${escCtl(st.fix)}`);
           }
           if (results.some((r) => r.launch === "npx-prefix")) {
-            console.log("Note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run this command to get an entry that starts the installed copy by path.");
+            console.log("Note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx, with the empty directory ~/.dsaf/npx as its prefix. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run this command to get an entry that starts the installed copy by path.");
           }
           console.log("DSAF_MCP_INSTALL_COMPLETE");
         }
