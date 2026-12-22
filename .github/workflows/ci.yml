@@ -91,7 +91,7 @@ jobs:
         run: |
           mkdir -p /tmp/dsaf-pw
           npm install --prefix /tmp/dsaf-pw --no-save playwright@1.65.1 axe-core@4.14.1 ajv@8.17.1
-          /tmp/dsaf-pw/node_modules/.bin/playwright install chromium --with-deps
+          /tmp/dsaf-pw/node_modules/.bin/playwright install chromium webkit --with-deps
       - name: Verify Canonical Preview Shell, Live Report, Storybook Static, Product App & Defect Detection
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules
@@ -166,6 +166,7 @@ jobs:
           cat /tmp/dsaf-runtime-self-test.log
           grep -E '^RUNTIME_RULE_COVERAGE: [0-9]+/[0-9]+ rule ids asserted' /tmp/dsaf-runtime-self-test.log
           node benchmarks/accuracy/run-forensic-runtime.mjs --check
+          node benchmarks/accuracy/run-forensic-runtime.mjs --browser webkit --check
       - name: Type-check the public API (index.d.ts) with a pinned TypeScript installed outside the repo
         env:
           DSAF_TSC: /tmp/dsaf-tsc/node_modules/typescript/bin/tsc

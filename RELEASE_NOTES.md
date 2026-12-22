@@ -22,6 +22,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - An MCP call stops after 120 seconds. Set `DSAF_MCP_CALL_TIMEOUT_MS` to change this.
 - `dsaf update <project> --all-agents` changes that project only. Use `--scope user`, or leave out the target, to update installs in your home directory.
 - Running `dsaf setup` again no longer resets an edited hook entry. Only the pinned version changes.
+- GitHub Action: `fail-on-unanalysed` is empty by default, so your config or the CLI default decides. `"true"` still fails on any skipped file. `"false"` passes `--no-fail-on-unanalysed`, so no skipped file fails the gate.
+- `--rule-set`: a rule that was experimental in the pinned release no longer starts to block when a later release makes it stable. `--profile strict` is unchanged.
 
 ### Hardening and fixes
 
@@ -37,6 +39,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Generated workflows pin actions by commit, keep the token out of `.git/config` and give it only to the pull-request step. Existing workflow files are not rewritten: delete them and run `dsaf setup` again to get this.
 - `dsaf setup` lists every file it creates, updates or skips, also with `--dry-run`. The network documentation lists every request DSAF makes.
 - A `|` in a file name no longer adds fields to dense output.
+- GitHub Action: new `sarif-category` input. Without it, two runs of the action on one commit replace each other's Code Scanning results. Setting or changing it moves the alerts to the new category; the old ones stay open until you delete the old analyses.
+- GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed (missing permission, or a pull request from a fork) prints a warning; the update notice names the exact release tag to pin.
+- Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`).
+- Docs: `--rule-set` freezes which rules may block, not what they detect; fork pull requests and `pull_request_target` are explained.
 
 ## v2026.12.15 (2026-12-19)
 
