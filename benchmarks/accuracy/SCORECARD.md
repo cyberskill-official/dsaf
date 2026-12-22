@@ -8,15 +8,15 @@ dsaf 2026.12.15, `hook check --tier all`. Corpus: `w3c/wcag-act-rules` at `aa98c
 
 | | Mapped rules | Consistent | Partial | Inconsistent | None | Failed cases detected, any tier | Failed cases detected at Floor | False positives |
 |---|---|---|---|---|---|---|---|---|
-| Mapped by rule name | 19 | 10 | 9 | 0 | 0 | 82/104 | 61/104 | 0/193 |
+| Mapped by rule name | 19 | 10 | 9 | 0 | 0 | 84/104 | 63/104 | 0/193 |
 | Mapped by meaning | 10 | 2 | 2 | 5 | 1 | 26/36 | 4/36 | 9/72 |
-| **All mapped** | 29 | 12 | 11 | 5 | 1 | 108/140 | 65/140 | 9/265 |
+| **All mapped** | 29 | 12 | 11 | 5 | 1 | 110/140 | 67/140 | 9/265 |
 
-**What is scored:** 140 of the 393 failed cases belong to an ACT rule with a mapped dsaf rule; the other 253 are not scored. Of those 140, a mapped rule reports 108 at any tier (`--tier all`) and 65 at Floor, the only tier that blocks the default gate. The false-positive column counts a mapped rule reported at any tier on a passed or inapplicable case of its ACT rule.
+**What is scored:** 140 of the 393 failed cases belong to an ACT rule with a mapped dsaf rule; the other 253 are not scored. Of those 140, a mapped rule reports 110 at any tier (`--tier all`) and 67 at Floor, the only tier that blocks the default gate. The false-positive column counts a mapped rule reported at any tier on a passed or inapplicable case of its ACT rule.
 
 **Gating rules:** 0 of the 5 inconsistent ACT rules involve a dsaf rule that blocks the default gate (profile `wcag22-aa`). The release criterion is 0.
 
-**Gate on clean pages:** 513 of 802 ACT pages with no expected failure pass the default static gate (no Floor finding): **64.0%**. Over all 1195 pages, 701 pass.
+**Gate on clean pages:** 513 of 802 ACT pages with no expected failure pass the default static gate (no Floor finding): **64.0%**. Over all 1195 pages, 697 pass.
 
 Floor rules that most often block a clean page: `dsaf/a11y-document-title` (186), `dsaf/a11y-html-has-lang` (58), `dsaf/a11y-interactive-supports-focus` (29), `dsaf/a11y-frame-title` (10), `dsaf/a11y-click-events-have-key-events` (8).
 
@@ -36,7 +36,7 @@ Floor rules that most often block a clean page: `dsaf/a11y-document-title` (186)
 | 7d6734 | SVG element with explicit role has non-empty accessible name | `dsaf/a11y-role-img-name` | meaning | partial | 3/4 | 0/4 | 0/6 |
 | 80f0bf | Audio or video element avoids automatically playing audio | `dsaf/no-autoplay-unmuted` | meaning | inconsistent | 1/2 | 0/2 | 2/6 |
 | 8fc3b6 | Object element rendering non-text content has non-empty accessible name | `dsaf/a11y-object-alt` | name | partial | 3/6 | 0/6 | 0/12 |
-| 97a4e1 | Button has non-empty accessible name | `dsaf/a11y-button-name` | name | partial | 3/5 | 3/5 | 0/12 |
+| 97a4e1 | Button has non-empty accessible name | `dsaf/a11y-button-name` | name | partial | 4/5 | 4/5 | 0/12 |
 | a25f45 | Headers attribute specified on a cell refers to cells in the same table element | `dsaf/a11y-table-headers`, `dsaf/a11y-td-headers-attr` | meaning | consistent | 4/4 | 2/4 | 0/15 |
 | aaa1bf | Audio or video element that plays automatically has no audio that lasts more than 3 seconds | `dsaf/no-autoplay-unmuted` | meaning | inconsistent | 1/2 | 0/2 | 1/5 |
 | b4f0c3 | Meta viewport allows for zoom | `dsaf/a11y-meta-viewport` | name | consistent | 7/7 | 0/7 | 0/9 |
@@ -46,7 +46,7 @@ Floor rules that most often block a clean page: `dsaf/a11y-document-title` (186)
 | c487ae | Link has non-empty accessible name | `dsaf/a11y-link-name` | name | partial | 7/11 | 7/11 | 0/17 |
 | cae760 | Iframe element has non-empty accessible name | `dsaf/a11y-frame-title` | name | consistent | 4/4 | 4/4 | 0/7 |
 | d0f69e | Table header cell has assigned cells | `dsaf/a11y-table-headers` | meaning | none | 0/3 | 0/3 | 0/13 |
-| e086e5 | Form field has non-empty accessible name | `dsaf/a11y-label`, `dsaf/a11y-select-name` | name | partial | 6/9 | 6/9 | 0/13 |
+| e086e5 | Form field has non-empty accessible name | `dsaf/a11y-label`, `dsaf/a11y-select-name` | name | partial | 7/9 | 7/9 | 0/13 |
 | eac66b | Video element auditory content has accessible alternative | `dsaf/a11y-media-has-caption` | meaning | inconsistent | 2/2 | 0/2 | 2/4 |
 | f51b46 | Video element auditory content has captions | `dsaf/a11y-media-has-caption` | meaning | inconsistent | 3/4 | 0/4 | 2/4 |
 | ffd0e9 | Heading has non-empty accessible name | `dsaf/a11y-heading-has-content` | meaning | partial | 6/8 | 0/8 | 0/7 |

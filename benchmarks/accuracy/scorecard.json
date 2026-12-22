@@ -14,7 +14,7 @@
       "cleanPages": 802,
       "cleanPagesPassing": 513,
       "cleanPassShare": 0.6397,
-      "allPagesPassing": 701,
+      "allPagesPassing": 697,
       "topBlockers": [
         {
           "rule": "dsaf/a11y-document-title",
@@ -336,8 +336,8 @@
       "inconsistent": 5,
       "inconsistentGating": 0,
       "none": 1,
-      "failedDetected": 108,
-      "failedDetectedGating": 65,
+      "failedDetected": 110,
+      "failedDetectedGating": 67,
       "failedTotal": 140,
       "falsePositives": 9,
       "cleanTotal": 265
@@ -350,8 +350,8 @@
         "inconsistent": 0,
         "inconsistentGating": 0,
         "none": 0,
-        "failedDetected": 82,
-        "failedDetectedGating": 61,
+        "failedDetected": 84,
+        "failedDetectedGating": 63,
         "failedTotal": 104,
         "falsePositives": 0,
         "cleanTotal": 193
@@ -700,17 +700,15 @@
         ],
         "basis": "name",
         "verdict": "partial",
-        "failedDetected": 3,
-        "failedDetectedGating": 3,
+        "failedDetected": 4,
+        "failedDetectedGating": 4,
         "failedTotal": 5,
         "falsePositives": 0,
         "cleanTotal": 12,
         "missedCases": [
-          "Failed Example 3",
           "Failed Example 5"
         ],
         "gateMissedCases": [
-          "Failed Example 3",
           "Failed Example 5"
         ],
         "falsePositiveCases": []
@@ -938,18 +936,16 @@
         ],
         "basis": "name",
         "verdict": "partial",
-        "failedDetected": 6,
-        "failedDetectedGating": 6,
+        "failedDetected": 7,
+        "failedDetectedGating": 7,
         "failedTotal": 9,
         "falsePositives": 0,
         "cleanTotal": 13,
         "missedCases": [
-          "Failed Example 4",
           "Failed Example 6",
           "Failed Example 7"
         ],
         "gateMissedCases": [
-          "Failed Example 4",
           "Failed Example 6",
           "Failed Example 7"
         ],
