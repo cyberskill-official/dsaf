@@ -77,7 +77,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A `|` in a file name no longer adds fields to dense output.
 - GitHub Action: new `sarif-category` input. Without it, two runs of the action on one commit replace each other's Code Scanning results. Setting or changing it moves the alerts to the new category; the old ones stay open until you delete the old analyses.
 - GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed prints a warning; exit `3` has its own message, and a gate failure names its reason; the update notice names the exact release tag to pin.
-- Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`).
+- Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`), and `--jobs <n>` sets how many run at the same time.
 - Docs: `--rule-set` freezes which rules may block, not what they detect; fork pull requests and `pull_request_target` are explained.
 - `dsaf hook install --local` keeps the arguments of an existing hook, such as `--tier all`.
 - The workflow examples in the documentation pin third-party actions by commit.

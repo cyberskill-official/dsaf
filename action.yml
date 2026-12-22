@@ -763,7 +763,7 @@ runs:
               others.length === 0 &&
               !verdict?.softSkipOnProtected &&
               !["no_files", "partial"].includes(verdict?.status);
-            if (!excused) fail(others.length > 0 ? others.join(", ") : verdict?.softSkipOnProtected ? "skipped checks" : `findings at or above fail-on ${verdict?.failOn || env.DSAF_FAIL_ON || "floor"}`);
+            if (!excused) fail(others.length > 0 ? others.join(", ") : verdict?.softSkipOnProtected ? "skipped checks" : ["no_files", "partial"].includes(verdict?.status) ? `files that were not analysed (${Number(verdict.files?.skipped) || 0} skipped)` : `findings at or above fail-on ${verdict?.failOn || env.DSAF_FAIL_ON || "floor"}`);
           } else if (!verdict && findingsGate && floorCount > 0 && !(failOnNew && baseline)) {
             fail("Floor findings");
           }

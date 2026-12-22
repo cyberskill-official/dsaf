@@ -120,7 +120,7 @@ function checkActionSteps(tmp) {
   const summary = path.join(tmp, "gate-summary.json");
   const gate = (data, env = {}) => {
     fs.writeFileSync(summary, JSON.stringify(data));
-    return runStep("Enforce Floor Gate", { FAIL_ON_FLOOR: "true", FAIL_ON_DOCTOR: "false", FAIL_ON_NEW: "false", AUDIT_EXIT: "0", FLOOR_COUNT: "0", SUMMARY_JSON: summary, ...env }).code;
+    return runStep("Enforce Floor Gate", { FAIL_ON_FLOOR: "true", FAIL_ON_DOCTOR: "false", FAIL_ON_NEW: "false", AUDIT_EXIT: "0", FLOOR_COUNT: "0", SUMMARY_JSON: summary, ...env });
   };
   const verdict = { status: "complete", gateFailures: [] };
   const baseline = { passed: true, baselinedCount: 3, newFindings: [] };
@@ -141,8 +141,12 @@ function checkActionSteps(tmp) {
     [1, "exit 3 with fail-on-floor false", { ciVerdict: verdict }, { AUDIT_EXIT: "3", FAIL_ON_FLOOR: "false" }],
     [1, "doctor", { ciVerdict: verdict }, { FAIL_ON_DOCTOR: "true", DOCTOR_EXIT: "1" }],
   ]) {
-    assert.equal(gate(data, env), want, `R14-release-8: ${label}`);
+    assert.equal(gate(data, env).code, want, `R14-release-8: ${label}`);
   }
+  // R14-release-12: an older CLI reports skipped files by the status only, not in gateFailures; that is not a finding.
+  const skippedFiles = gate({ ciVerdict: { status: "partial", gateFailures: [], files: { skipped: 2 } } }, { AUDIT_EXIT: "1" });
+  assert.match(skippedFiles.text, /gate failed: files that were not analysed \(2 skipped\)/, "R14-release-12");
+  assert.equal(skippedFiles.code, 1);
 }
 
 const isTrueInput = (val) => String(val ?? "").trim().toLowerCase() === "true";

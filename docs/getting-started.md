@@ -38,7 +38,7 @@ npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-outpu
 
 ## 3. Read the verdict and exit codes
 
-The terminal summary prints the gate verdict (`PASS` or `FAIL`) (`INCOMPLETE` when a runtime target of `--url`, `--routes` or `--storybook` was not analysed; `audit-summary.md` then reads `Pipeline Status: INCOMPLETE`), active blocking (`Floor`) and warning (`Reflex`) finding counts, a `Files:` coverage summary showing how many files were analyzed, and the top five findings with their messages. When more findings exist, the summary says how many are hidden and prints the `--format dense` command that lists them all. The `Next:` line suggests `dsaf fix --dry-run` only when a reported finding has an automatic fix, and otherwise points to the [rule reference](rules-reference.md). Pass `--json` for full structured output or `--format dense` for compact agent-ready text.
+The terminal summary prints the gate verdict (`PASS` or `FAIL`; `PARTIAL` or `NO FILES` when files were left out; `INCOMPLETE` when a runtime target of `--url`, `--routes` or `--storybook` was not analysed; `audit-summary.md` then reads `Pipeline Status: INCOMPLETE`), active blocking (`Floor`) and warning (`Reflex`) finding counts, a `Files:` coverage summary showing how many files were analyzed, and the top five findings with their messages. When more findings exist, the summary says how many are hidden and prints the `--format dense` command that lists them all. The `Next:` line suggests `dsaf fix --dry-run` only when a reported finding has an automatic fix, and otherwise points to the [rule reference](rules-reference.md). Pass `--json` for full structured output or `--format dense` for compact agent-ready text.
 
 | Exit code | Meaning |
 |---|---|
