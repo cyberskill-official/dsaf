@@ -145,7 +145,7 @@ These numbers have clear limits. The verdicts were made by the maintainers' own 
 From a clone of the repository:
 
 ```bash
-# Static W3C ACT + forensic scorecard ratchets
+# Static W3C ACT + forensic scorecard ratchets (the ACT run fetches about 8 MB of test cases from GitHub on the first run)
 node benchmarks/accuracy/run-act.mjs --check
 node benchmarks/accuracy/run-forensic.mjs --check
 
@@ -158,6 +158,8 @@ node benchmarks/accuracy/run-forensic-runtime.mjs --browser webkit --check
 
 # Field precision ratchet (fetches about 2 MB of open-source code on the first run)
 node benchmarks/field/run.mjs --check
+
+# With DSAF_OFFLINE=1 the ACT and field runners never fetch: they use their cached copy, or stop if there is none
 
 # Full 8-tool comparison harness (~21 minutes)
 cd benchmarks/comparison

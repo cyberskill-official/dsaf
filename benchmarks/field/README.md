@@ -57,7 +57,7 @@ node benchmarks/field/run.mjs              # print the summary, write nothing
 node benchmarks/field/run.mjs --write      # rewrite scorecard.json and SCORECARD.md
 node benchmarks/field/run.mjs --check      # ratchet against the committed scorecard.json
 node benchmarks/field/run.mjs --json       # print the scorecard JSON
-node benchmarks/field/run.mjs --offline    # never fetch; fail if a pinned commit is not in .cache/
+node benchmarks/field/run.mjs --offline    # never fetch (as DSAF_OFFLINE=1); fail if a pinned commit is not in .cache/
 node benchmarks/field/run.mjs --corpus-dir <dir>   # read <dir>/<owner>__<name>/ instead of .cache/
 node benchmarks/field/run.mjs --self-test  # check the matcher, scorer and ratchet on made-up findings; no corpus
 ```

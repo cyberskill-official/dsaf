@@ -142,7 +142,7 @@
             },
             "wcagContrastReason": {
               "type": "string",
-              "description": "Why wcagContrast is null: an image, a gradient, a filter or another element is behind the text."
+              "description": "Why wcagContrast is null: for example, an image, a gradient, a filter or another element is behind the text, or the element is not visible at its center."
             },
             "apcaLc": {
               "type": [

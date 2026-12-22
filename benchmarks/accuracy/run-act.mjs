@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Score dsaf's static checker against the official W3C ACT rules test cases.
 //   node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check]
+// The first run fetches the test cases from GitHub; later runs use .cache/. DSAF_OFFLINE=1: never fetch.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ACT_ASSETS as ASSETS, ACT_COMMIT, ACT_REPO, HERE, dsafVersion, fetchCorpus, notIn, readScorecard, staticCheck, writeSection } from "./lib.mjs";
@@ -11,7 +12,7 @@ let actDirArg = null;
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === "--help" || a === "-h") {
-    console.log("Usage: node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check] [--help]");
+    console.log("Usage: node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check] [--help]\n\nThe first run fetches the pinned W3C ACT test cases from GitHub (about 8 MB, needs git) into benchmarks/accuracy/.cache/; later runs use that copy.\nWith DSAF_OFFLINE=1 nothing is fetched, and the run stops with exit code 2 if there is no copy.");
     process.exit(0);
   } else if (a === "--check") {
     check = true;
@@ -32,7 +33,13 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
-const actDir = actDirArg || fetchCorpus();
+let actDir;
+try {
+  actDir = actDirArg || fetchCorpus();
+} catch (err) {
+  console.error(err.message);
+  process.exit(2);
+}
 const map = JSON.parse(readFileSync(join(HERE, "act-map.json"), "utf8")).rules;
 // SVG/XML cases are left out: the static checker only reads HTML documents.
 const cases = JSON.parse(readFileSync(join(actDir, ASSETS, "testcases.json"), "utf8"))

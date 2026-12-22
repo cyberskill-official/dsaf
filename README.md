@@ -218,7 +218,7 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 |---|---|---|
 | `--fail-on <floor\|reflex\|finish\|none>` | `check`, `audit`, `hook check`, `tokens`, `runtime` | Fail with exit `1` when findings at or above this tier are active (default `floor`; `tokens` defaults to `none`). |
 | `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`, `runtime`, `baseline write`, `baseline prune`, `diff` | Select the gate profile and rule-set compatibility pin; baselines record both values. |
-| `--config <file>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Use an explicit `dsaf.config.json` path instead of upward discovery. |
+| `--config <file>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`, `runtime` (only for `externalVarPrefixes`) | Use an explicit `dsaf.config.json` path instead of upward discovery. |
 | `--fail-on-unanalysed`, `--no-fail-on-unanalysed` | `check`, `audit`, `hook check` | Stricter: exit `1` if zero files were analyzed or any file was skipped. Looser: no skipped file fails the gate. Default: a supported file skipped for size or binary content fails. |
 | `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Run per-file static and token scans across worker threads (`auto` = one worker per 200 files, at most 4 and at most CPU cores minus one; sequential fallback on worker heap exhaustion). |
 | `--findings-ndjson <file>` | `check`, `audit` | Stream the complete, uncapped finding list as newline-delimited JSON. |

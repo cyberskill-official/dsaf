@@ -14,7 +14,7 @@ import { createRequire } from "node:module";
 import { arch, cpus, platform, release, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACT_ASSETS, ACT_COMMIT, ACT_REPO, REPO, dsafVersion, fetchCorpus } from "../accuracy/lib.mjs";
+import { ACT_ASSETS, ACT_COMMIT, ACT_REPO, REPO, dsafVersion, fetchCorpus, isOffline } from "../accuracy/lib.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FORENSIC = join(REPO, "benchmarks", "accuracy", "forensic");
@@ -461,6 +461,7 @@ async function runTools(only) {
   if (only !== undefined && only !== null && !Object.hasOwn(TOOLS, only)) {
     throw new Error(`--only needs one of: ${Object.keys(TOOLS).join(", ")}`);
   }
+  if (isOffline() && (!only || only === "ibm")) throw new Error("DSAF_OFFLINE is set and the ibm tool downloads its rule archive. Run without DSAF_OFFLINE, or one other tool with --only.");
   if (!existsSync(join(MODULES, "playwright"))) throw new Error("benchmarks/comparison/node_modules is missing. Run `npm ci` in benchmarks/comparison first.");
   const { chromium } = require("playwright");
   const cases = readCases();

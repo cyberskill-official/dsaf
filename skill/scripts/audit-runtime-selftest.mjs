@@ -2633,6 +2633,70 @@ export async function runSelfTest({
               assert.deepEqual([patchPreview.before.wcagContrast, patchPreview.after.wcagContrast], [2.84, 12.63], "R14-tokens-27: --patch");
               const { patchPreview: toGradient } = await inspected("alpha", { patch: "background: linear-gradient(red, blue)" });
               assert.deepEqual([toGradient.after.wcagContrast, toGradient.after.wcagContrastReason, toGradient.delta.wcagContrast], [null, "a gradient on <p> is behind the text", null], "R14-tokens-27: --patch");
+
+              // R14-runtime-9: --patch measures the end of a transition, not its first moment, and leaves no trace
+              const patched = async (id, patch) => {
+                const { before, after } = (await inspected(id, { patch })).patchPreview;
+                return [before.wcagContrast, after.wcagContrast ?? after.wcagContrastReason, after.fontSizePx];
+              };
+              await page.setContent(
+                '<style>body{background:#fff}@keyframes pulse{from{opacity:.2}to{opacity:1}}@keyframes fade{from{opacity:0}}p{font-size:16px}#moves{color:#aaa;transition:all .3s}</style>' +
+                  '<p id="moves" style="margin: 1px">x</p><p id="pulse" style="animation:pulse 1s infinite alternate">x</p><p id="fade" style="animation:fade .3s">x</p>'
+              );
+              const moving = "an animation or a transition on <p> is changing the colors";
+              assert.deepEqual(
+                [await patched("moves", "color: #000; font-size: 40px"), await patched("moves", "color: #000; transition: color 2s"), await patched("moves", "animation: pulse 1s infinite")],
+                [[2.32, 21, 40], [2.32, 21, 16], [2.32, moving, 16]],
+                "R14-runtime-9"
+              );
+              assert.deepEqual(
+                await page.evaluate(() => [document.getElementById("moves").getAnimations().length, document.getElementById("moves").getAttribute("style"), getComputedStyle(document.getElementById("moves")).color]),
+                [0, "margin: 1px", "rgb(170, 170, 170)"],
+                "R14-runtime-9: no transition runs on the way back, and the style is as before"
+              );
+              const contrastOf = async (id) => {
+                const { wcagContrast, wcagContrastReason } = (await inspected(id)).element.colors;
+                return wcagContrast ?? wcagContrastReason;
+              };
+              assert.deepEqual([await contrastOf("pulse"), await contrastOf("fade")], [moving, 21], "R14-runtime-9: an endless animation has no one contrast, an entrance ends first");
+
+              // R14-runtime-10: the backdrop is found off screen, through pointer-events: none, and in ::before and ::after.
+              // Where nothing is behind the text there is still a number, and the page is as before.
+              const layer = "position:absolute;inset:0;background:#000";
+              const inBox = (id, back) => `<div class="box">${back}<p id="${id}">x</p></div>`;
+              await page.setContent(
+                `<style>html{scroll-behavior:smooth}body{margin:0;background:#fff}.box,.box p{position:relative}.none{pointer-events:none!important}@layer u{.layered{pointer-events:none!important}}` +
+                  `.over::before,.own::before{content:"";${layer};z-index:-1}.box.over,.own{z-index:0}.link::after{content:"";position:absolute;inset:0}.dot::after{content:"";position:absolute;top:0;right:0;width:4px;height:4px;background:red}` +
+                  `#scroller{height:90px;overflow:auto}</style><x-card><p id="slotted" style="position:relative">x</p></x-card>` +
+                  inBox("none", `<div class="none" style="${layer}"></div>`) + inBox("layered", `<div class="layered" style="${layer}"></div>`) + inBox("inert", `<div inert style="${layer}"></div>`) +
+                  `<button id="covered" style="position:relative"><span style="${layer}"></span><span style="position:relative">x</span></button><p id="outside" style="position:absolute;left:-9999px">x</p>` +
+                  inBox("solid", `<div style="${layer}"></div>`).replace("<p ", '<p style="background:#fff" ') + inBox("clear", `<div class="none" style="${layer};opacity:0"></div>`) + inBox("link", "").replace('class="box"', 'class="box link"') + inBox("dot", "").replace('class="box"', 'class="box dot"') +
+                  `<div style="height:3000px"></div><p id="far">x</p>` + inBox("below", `<div style="${layer}"></div>`) + inBox("before", "").replace('class="box"', 'class="box over"') + `<p class="box own" id="own">x</p>` +
+                  `<div id="scroller"><div style="height:600px"></div>${inBox("inner", `<div style="${layer}"></div>`)}</div>`
+              );
+              await page.evaluate((css) => {
+                document.querySelector("x-card").attachShadow({ mode: "open" }).innerHTML = `<div style="position:relative"><div style="${css}"></div><slot></slot></div>`;
+                scrollTo({ top: 150, behavior: "instant" });
+                document.getElementById("scroller").scrollTop = 40;
+              }, layer);
+              const pageState = () => page.evaluate(() => [scrollY, document.getElementById("scroller").scrollTop, document.adoptedStyleSheets.length, document.documentElement.outerHTML]);
+              const untouched = await pageState();
+              assert.deepEqual(untouched.slice(0, 3), [150, 40, 0], "R14-runtime-10: the page is scrolled");
+              const seenBehind = {};
+              for (const id of ["none", "layered", "inert", "covered", "outside", "slotted", "below", "before", "own", "inner", "solid", "clear", "link", "dot", "far"]) seenBehind[id] = await contrastOf(id);
+              const behind = "<div> is behind the text and is not one of its ancestors";
+              const perhaps = "<div> is in the same place as the text and may be behind it";
+              assert.deepEqual(
+                seenBehind,
+                {
+                  none: behind, layered: perhaps, inert: perhaps, covered: "<span> covers <button> and is behind or over the text",
+                  outside: "<p> is not visible at its center, so what is behind the text is not known", slotted: behind, below: behind,
+                  before: "::before of <div> is in the same place as the text", own: "::before of <p> is in the same place as the text", inner: behind,
+                  solid: 21, clear: 21, link: 21, dot: 21, far: 21,
+                },
+                "R14-runtime-10"
+              );
+              assert.deepEqual(await pageState(), untouched, "R14-runtime-10: scroll positions, styles and markup are as before");
             }
           } finally {
             await kitBrowser?.close();

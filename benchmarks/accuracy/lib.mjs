@@ -16,9 +16,14 @@ export const ACT_REPO = "w3c/wcag-act-rules";
 export const ACT_COMMIT = "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d";
 export const ACT_ASSETS = "content-assets/wcag-act-rules";
 
-/** Shallow, blob-less fetch of the pinned commit; only the test cases and the small shared assets they load (images, frame documents) are checked out (~8 MB). */
-export function fetchCorpus() {
-  const dir = join(HERE, ".cache", "wcag-act-rules");
+/** `DSAF_OFFLINE`, read as the CLI reads it: use what is in a cache, never fetch. */
+export const isOffline = () => process.env.DSAF_OFFLINE === "1" || process.env.DSAF_OFFLINE === "true";
+
+/**
+ * The pinned commit from the cache. Without a copy there: a shallow, blob-less fetch from GitHub; only the test cases and
+ * the small shared assets they load (images, frame documents) are checked out (~8 MB). `DSAF_OFFLINE=1` throws instead.
+ */
+export function fetchCorpus(dir = join(HERE, ".cache", "wcag-act-rules")) {
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: ["ignore", "ignore", "inherit"] });
   const needClone = !existsSync(join(dir, ACT_ASSETS, "testcases.json")) || !existsSync(join(dir, ACT_ASSETS, "test-assets", "shared"));
   const headMatches = (() => {
@@ -30,8 +35,9 @@ export function fetchCorpus() {
     }
   })();
   if (needClone || !headMatches) {
+    if (isOffline()) throw new Error(`DSAF_OFFLINE is set and ${ACT_REPO}@${ACT_COMMIT.slice(0, 7)} is not in benchmarks/accuracy/.cache/. Run once without DSAF_OFFLINE to fetch it from GitHub (about 8 MB).`);
     if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
-    console.error(`Fetching ${ACT_REPO}@${ACT_COMMIT.slice(0, 7)} into benchmarks/accuracy/.cache/ ...`);
+    console.error(`Fetching ${ACT_REPO}@${ACT_COMMIT.slice(0, 7)} from GitHub into benchmarks/accuracy/.cache/ (about 8 MB) ...`);
     mkdirSync(dir, { recursive: true });
     git("init", "-q");
     git("fetch", "-q", "--depth", "1", "--filter=blob:none", `https://github.com/${ACT_REPO}.git`, ACT_COMMIT);

@@ -35,7 +35,7 @@ node benchmarks/accuracy/run-forensic-runtime.mjs --check  # Ratchet: fail if br
 node benchmarks/accuracy/run-forensic-runtime.mjs --browser webkit [--check]  # The same in WebKit, with its own scorecard section
 ```
 
-Requires **Node.js 20 or later** and `git`. The initial ACT run downloads the pinned `w3c/wcag-act-rules` commit (`~8 MB`) into `.cache/`; pass `--act-dir <path>` to use an existing local checkout.
+Requires **Node.js 20 or later** and `git`. The initial ACT run downloads the pinned `w3c/wcag-act-rules` commit (`~8 MB`) from GitHub into `.cache/`, and later runs use that copy. With `DSAF_OFFLINE=1` nothing is fetched and a run without that copy stops with exit code `2`; pass `--act-dir <path>` to use an existing local checkout.
 
 `--check` compares case by case with `scorecard.json` and exits `1` when a defect that was detected no longer is (at any tier, or at Floor), a clean case is newly reported, or a clean page is newly blocked, even when another case improved and the totals are the same. It also fails on worse totals.
 

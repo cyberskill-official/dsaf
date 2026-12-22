@@ -34,7 +34,7 @@ The output reports `path`, `sources` (every configuration in the inheritance cha
 - Directories above the repository root are never read. Outside a Git repository, only the target directory itself is searched.
 - Pass `--config <file>` on `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, or `dsaf doctor` to specify a file explicitly.
 - Only one discovered `dsaf.config.json` applies; parent files are not merged implicitly unless referenced through `extends`.
-- `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf config`, and repository scans in `dsaf baseline write` / `dsaf baseline prune` (`--findings <file>` uses that precomputed file instead) read `dsaf.config.json`. `dsaf runtime` does not read it; pass `--profile` and `--rule-set` on the command line instead.
+- `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf config`, and repository scans in `dsaf baseline write` / `dsaf baseline prune` (`--findings <file>` uses that precomputed file instead) read `dsaf.config.json`. `dsaf runtime` reads it too, searching upward from `--root-dir` (default: the current directory) or taking `--config <file>`, but uses only `externalVarPrefixes`: pass `--profile` and `--rule-set` on the command line. An invalid file, such as one with an unknown `profile`, stops `dsaf runtime` with exit code `2`.
 
 ## Configuration keys
 
@@ -260,7 +260,7 @@ When `--finding-baseline` is active and unbaselined Floor or Reflex findings app
 
 ## Action states for `dsaf runtime`
 
-Use `dsaf runtime <target> --actions <file.json>` to verify interactive UI states that only exist after user input (such as open dialogs, expanded dropdown menus, or switched tabs). Schema: `schemas/dsaf-runtime-actions-1.schema.json`. (`dsaf runtime` does not read `dsaf.config.json`.)
+Use `dsaf runtime <target> --actions <file.json>` to verify interactive UI states that only exist after user input (such as open dialogs, expanded dropdown menus, or switched tabs). Schema: `schemas/dsaf-runtime-actions-1.schema.json`. (Actions have no key in `dsaf.config.json`: `dsaf runtime` uses only `externalVarPrefixes` from that file, and an invalid file stops it with exit code `2`.)
 
 ```json
 {

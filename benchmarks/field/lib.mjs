@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isOffline } from "../accuracy/lib.mjs";
 
 export { stableJson } from "../design-system/lib.mjs";
 
@@ -57,7 +58,7 @@ const head = (dir) => {
 /**
  * Directory holding the scanned paths of one corpus repository at its pinned commit.
  * Default: shallow, blob-less, sparse fetch into .cache/<owner>__<name>/ (only the scanned paths are checked out).
- * @param {{offline?: boolean, corpusDir?: string|null}} opts offline: never fetch. corpusDir: read <corpusDir>/<owner>__<name>/ instead of the cache.
+ * @param {{offline?: boolean, corpusDir?: string|null}} opts offline: never fetch (DSAF_OFFLINE=1 does the same). corpusDir: read <corpusDir>/<owner>__<name>/ instead of the cache.
  * @returns {{dir: string, verified: boolean}} verified is false for a --corpus-dir copy that is not a git checkout.
  */
 export function fetchRepo(c, { offline = false, corpusDir = null } = {}) {
@@ -70,10 +71,10 @@ export function fetchRepo(c, { offline = false, corpusDir = null } = {}) {
     return { dir, verified: true };
   }
   if (present && existsSync(join(dir, ".git")) && head(dir) === c.commit) return { dir, verified: true };
-  if (offline) throw new Error(`--offline: ${c.repo}@${c.commit.slice(0, 7)} is not in benchmarks/field/.cache/. Run once without --offline.`);
+  if (offline || isOffline()) throw new Error(`Offline: ${c.repo}@${c.commit.slice(0, 7)} is not in benchmarks/field/.cache/. Run once without --offline and DSAF_OFFLINE to fetch it from GitHub.`);
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: ["ignore", "ignore", "inherit"] });
   rmSync(dir, { recursive: true, force: true });
-  console.error(`Fetching ${c.repo}@${c.commit.slice(0, 7)} into benchmarks/field/.cache/ ...`);
+  console.error(`Fetching ${c.repo}@${c.commit.slice(0, 7)} from GitHub into benchmarks/field/.cache/ ...`);
   mkdirSync(dir, { recursive: true });
   git("init", "-q");
   git("fetch", "-q", "--depth", "1", "--filter=blob:none", `https://github.com/${c.repo}.git`, c.commit);

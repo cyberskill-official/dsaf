@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HERE, fetchRepo, judge, labelId, loadCorpus, loadLabels, scan, score, stableJson } from "./lib.mjs";
+import { fetchCorpus } from "../accuracy/lib.mjs";
 
 const USAGE = `Usage: node benchmarks/field/run.mjs [--check] [--write] [--json] [--offline] [--corpus-dir <dir>] [--self-test] [--help]
 
@@ -17,6 +18,7 @@ scores them against the hand-made verdicts in labels.json. The first run needs n
                  fp appears that the committed scorecard does not list, or a Floor finding has no label.
   --json         Print the scorecard JSON to stdout instead of the summary.
   --offline      Never fetch: use benchmarks/field/.cache/ as it is and fail if a pinned commit is missing.
+                 DSAF_OFFLINE=1 does the same.
   --corpus-dir   Read the repositories from <dir>/<owner>__<name>/ instead of the cache. Never fetches.
   --self-test    Check the label matcher, the scorer and the ratchet on made-up findings. No corpus, no network.
   --help, -h     Show this help.`;
@@ -178,6 +180,10 @@ function selfTest() {
   assert.equal(compare({ ...base, unlabelled: [fp] }, base).regressions.length, 1);
   assert.deepEqual(compare({ rules: rule(3, 0), falsePositives: [], unlabelled: [] }, base).regressions, []);
   assert.equal(compare({ rules: rule(3, 0), falsePositives: [], unlabelled: [] }, base).improvements.length, 2);
+  // DSAF_OFFLINE=1 stops both corpus fetches before they delete or download anything.
+  process.env.DSAF_OFFLINE = "1";
+  assert.throws(() => fetchRepo({ repo: "o/r", commit: "0".repeat(40), paths: ["src"] }), /^Error: Offline: o\/r@0000000 is not in/);
+  assert.throws(() => fetchCorpus(join(HERE, ".cache", "o__r")), /^Error: DSAF_OFFLINE is set and w3c\/wcag-act-rules@/);
   console.log("OK: field benchmark self-test");
 }
 
@@ -186,7 +192,14 @@ if (opts.selfTest) {
   process.exit(0);
 }
 
-const { card, verified } = measure();
+let measured;
+try {
+  measured = measure();
+} catch (err) {
+  console.error(err.message);
+  process.exit(2);
+}
+const { card, verified } = measured;
 
 if (opts.check) {
   if (!existsSync(SCORECARD_JSON)) {

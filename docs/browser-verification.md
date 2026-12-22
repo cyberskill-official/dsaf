@@ -86,8 +86,8 @@ npx @cyberskill/dsaf inspect http://localhost:3000 --selector ".card-title" --pa
 npx @cyberskill/dsaf inspect --cdp 9222 --interactive
 ```
 
-- `wcagContrast` is the contrast that the page paints: alpha, `opacity` and translucent ancestors are composited. It is `null`, with the reason in `wcagContrastReason`, when an image, a gradient, a filter, a blend mode or another element is behind the text.
-- `--patch "<declarations>"` previews the contrast and layout impact of CSS changes non-destructively without modifying source files.
+- `wcagContrast` is the contrast that the page paints: alpha, `opacity` and translucent ancestors are composited. It is `null`, with the reason in `wcagContrastReason`, when an image, a gradient, a filter, a blend mode, a `::before` or `::after`, or another element is behind the text, when an animation keeps changing the colors, or when the element is not visible at its center, where DSAF looks. An element outside the viewport is scrolled into view for the measurement, and the page is scrolled back.
+- `--patch "<declarations>"` previews the contrast and layout impact of CSS changes non-destructively without modifying source files. It measures the state after the element's transitions end.
 - `--interactive` attaches a click-to-inspect overlay to an already-open tab when paired with `--cdp` (without `--cdp`, `dsaf inspect` launches headless Chromium and closes once inspection completes; CLI only, disabled over Model Context Protocol for security).
 
 ## 5. Visual craft and advisory AI-slop engine (`dsaf craft-slop`)

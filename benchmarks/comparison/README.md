@@ -19,7 +19,7 @@ node run.mjs --self-test            # Unit-test scoring logic offline without br
 
 Available `--only` identifiers: `dsaf`, `axe-core`, `pa11y`, `htmlcs`, `ibm`, `qualweb`, `alfa`, `lighthouse`.
 
-Requires **Node.js 20 or later**, `git`, and network access during initial ACT test download and IBM accessibility-checker rule archive initialization. Pages serve locally over `127.0.0.1`. Failures to start or page errors are logged under `"Not scored"` rather than penalized as misses or credited as passes.
+Requires **Node.js 20 or later**, `git`, and network access during initial ACT test download and IBM accessibility-checker rule archive initialization. With `DSAF_OFFLINE=1`, a run that includes the `ibm` tool stops before it starts, because that tool always downloads its rule archive. Pages serve locally over `127.0.0.1`. Failures to start or page errors are logged under `"Not scored"` rather than penalized as misses or credited as passes.
 
 ## Page corpus (`cases.json`, 78 pages)
 

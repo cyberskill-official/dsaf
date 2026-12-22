@@ -11433,7 +11433,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 export async function inspectElement(page, selector = "", opts = {}) {
   const targetSel = String(selector || "").trim() || 'button, a[href], h1, input:not([type="hidden"]), [role="button"]';
   const parsedDecls = opts.patch ? parseCssPatchDeclarations(opts.patch) : null;
-  const res = await page.evaluate(withColorKit(({ sel, decls }) => {
+  const res = await page.evaluate(withColorKit(async ({ sel, decls }) => {
     const queryAllDeep = (q, root = document) => {
       const out = [];
       const seen = new Set();
@@ -11473,10 +11473,74 @@ export async function inspectElement(page, selector = "", opts = {}) {
     const canvasRgb = parseCol(getComputedStyle(canvasProbe).color);
     canvasProbe.remove();
 
+    // The element and its ancestors, inside out.
+    const nodes = [];
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.().host || null) nodes.push(cur);
+    const running = (n) => (n.getAnimations?.() || []).filter((a) => a.playState === "running");
+    // An entrance animation ends first; what still runs after 1.5 s is a reason for no contrast (see `readBackdrop`).
+    const ending = nodes.flatMap(running).filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime));
+    if (ending.length > 0) await Promise.race([Promise.allSettled(ending.map((a) => a.finished)), new Promise((done) => setTimeout(done, 1500))]);
+
+    const isShown = (n) => n.checkVisibility?.({ opacityProperty: true, checkOpacity: true, visibilityProperty: true, checkVisibilityCSS: true }) !== false;
+    const paintsLayer = (c) => (c.backgroundImage !== "none" && c.backgroundImage !== "") || parseCol(c.backgroundColor)[3] > 0;
+    const paints = (n) => isShown(n) && (/^(?:img|picture|video|canvas|svg|iframe|object)$/i.test(n.tagName) || Boolean(n.ownerSVGElement) || paintsLayer(getComputedStyle(n)));
+    const paintedPseudo = (n) =>
+      isShown(n) &&
+      ["::before", "::after"].find((p) => {
+        const c = getComputedStyle(n, p);
+        return !/^(?:none|normal)$/.test(c.content) && c.visibility !== "hidden" && Number.parseFloat(c.opacity) > 0 && (paintsLayer(c) || /url\(|gradient\(/.test(c.content));
+      });
+
+    /**
+     * What lies at the center of the element, topmost first, and which of it has a `::before` or `::after` there.
+     * `pointer-events` hides nothing from it. The page is as before when it returns: no frame is drawn and no attribute
+     * changes meanwhile, the styles are constructed sheets (a CSP does not block them).
+     */
+    const hitTest = () => {
+      const roots = [document, ...queryAllDeep("*").flatMap((n) => n.shadowRoot || [])];
+      const scrolls = nodes.map((n) => [n, n.scrollLeft, n.scrollTop]);
+      const sheets = roots.map((root) => [...(root.adoptedStyleSheets || [])]);
+      const stackAt = (root, x, y) =>
+        root.elementsFromPoint(x, y).filter((n) => n.getRootNode() === root).flatMap((n) => (n.shadowRoot ? [...stackAt(n.shadowRoot, x, y), n] : n));
+      const top = ":not(#_#_#_)"; // more specific than the page's own `!important`
+      const withRules = (css, read) => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(css);
+        roots.forEach((root, i) => (root.adoptedStyleSheets = [...sheets[i], sheet]));
+        return read();
+      };
+      try {
+        let x, y;
+        const stackAtCenter = () => {
+          // The first line of an inline element: the center of its whole box can be outside its text.
+          const r = [...el.getClientRects()].find((b) => b.width > 0 && b.height > 0) || el.getBoundingClientRect();
+          [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
+          return stackAt(document, x, y);
+        };
+        const holds = (n) => {
+          const b = n.getBoundingClientRect();
+          return b.left <= x && x <= b.right && b.top <= y && y <= b.bottom;
+        };
+        const [stack, unseen] = withRules(`${top},${top}::before,${top}::after{pointer-events:auto!important}`, () => {
+          let found = stackAtCenter();
+          if (!found.includes(el)) {
+            // Only what is in the viewport can be hit.
+            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+            found = stackAtCenter();
+          }
+          // Still not hit: an inert layer, or `pointer-events: none !important` in a cascade layer or a style attribute.
+          return [found, queryAllDeep("*").filter((n) => (getComputedStyle(n).pointerEvents === "none" || n.closest("[inert]")) && holds(n) && paints(n))];
+        });
+        const pseudos = withRules(`${top}{pointer-events:none!important}${top}::before,${top}::after{pointer-events:auto!important}`, () => new Set(stackAt(document, x, y)));
+        return { stack, unseen, pseudos };
+      } finally {
+        roots.forEach((root, i) => (root.adoptedStyleSheets = sheets[i]));
+        for (const [n, left, topPx] of scrolls) if (n.scrollLeft !== left || n.scrollTop !== topPx) n.scrollTo({ left, top: topPx, behavior: "instant" });
+      }
+    };
+
     /** The backgrounds and opacities from the root to the element, and why their colors do not give the contrast, or null. */
     const readBackdrop = (ownCs) => {
-      const nodes = [];
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.().host || null) nodes.push(cur);
       const styles = nodes.map((n) => getComputedStyle(n));
       const layers = styles.map((c) => ({ bg: parseCol(c.backgroundColor), op: Number.parseFloat(c.opacity) }));
       const nameOf = (n) => `<${n.tagName.toLowerCase()}>`;
@@ -11489,25 +11553,44 @@ export async function inspectElement(page, selector = "", opts = {}) {
         else if (c.mixBlendMode !== "normal") why = `mix-blend-mode on ${nameOf(nodes[i])} changes the colors`;
       }
       // Nothing behind a solid layer shows, unless an ancestor's opacity lets all of it through.
+      const solidAt = layers.findIndex((l, i) => isSolid(l) && layers.slice(i).every((o) => o.op >= 0.999));
+      const last = solidAt === -1 ? nodes.length - 1 : solidAt;
       for (let i = 0; i < nodes.length && !why; i++) {
-        if (paintsImage(styles[i])) why = `${/gradient\(/.test(styles[i].backgroundImage) ? "a gradient" : "an image"} on ${nameOf(nodes[i])} is behind the text`;
-        else if (isSolid(layers[i]) && layers.slice(i).every((l) => l.op >= 0.999)) break;
-        else if (layers[i].bg[3] > 0 && (styles[i].backdropFilter || "none") !== "none") why = `a backdrop-filter on ${nameOf(nodes[i])} changes the colors`;
+        const shown = (prop) => /^(?:opacity|filter|mixBlendMode)$/.test(prop) || (/^(?:color|webkitTextFillColor)$/.test(prop) ? styles[i].color === ownCs.color : i <= last && /^back/.test(prop));
+        if (running(nodes[i]).some((a) => a.effect?.getKeyframes().some((k) => Object.keys(k).some(shown)))) why = `an animation or a transition on ${nameOf(nodes[i])} is changing the colors`;
+        else if (i > last) continue;
+        else if (paintsImage(styles[i])) why = `${/gradient\(/.test(styles[i].backgroundImage) ? "a gradient" : "an image"} on ${nameOf(nodes[i])} is behind the text`;
+        else if (i !== solidAt && layers[i].bg[3] > 0 && (styles[i].backdropFilter || "none") !== "none") why = `a backdrop-filter on ${nameOf(nodes[i])} changes the colors`;
+        else if (i !== solidAt && nodes[i].matches(":is(:modal)")) why = `${nameOf(nodes[i])} is a modal without a solid background, over its backdrop and the page`;
       }
-      const r = el.getBoundingClientRect();
-      const stack = why ? [] : el.getRootNode().elementsFromPoint?.(r.left + r.width / 2, r.top + r.height / 2) || [];
-      // An element that is no ancestor but lies behind: a positioned image, or a colored layer.
-      for (const n of stack.slice(stack.indexOf(el) + 1 || stack.length)) {
-        const at = nodes.indexOf(n);
-        if (at !== -1) {
-          if (isSolid(layers[at])) break;
-          continue;
+      if (!why) {
+        const { stack, unseen, pseudos } = hitTest();
+        const at = stack.indexOf(el);
+        const pseudoOn = (n) => {
+          const pseudo = pseudos.has(n) && paintedPseudo(n);
+          return pseudo ? `${pseudo} of ${nameOf(n)} is in the same place as the text` : null;
+        };
+        if (at === -1) why = `${nameOf(el)} is not visible at its center, so what is behind the text is not known`;
+        for (let i = 0; i <= last && !why; i++) why = pseudoOn(nodes[i]);
+        // An element that is no ancestor but lies behind: a positioned image, or a colored layer.
+        for (const n of why ? [] : stack.slice(at)) {
+          const own = nodes.indexOf(n);
+          if (own >= last && solidAt !== -1) break;
+          if (own !== -1) continue;
+          why = paints(n) ? `${nameOf(n)} is behind the text and is not one of its ancestors` : pseudoOn(n);
+          if (why) break;
         }
-        const c = getComputedStyle(n);
-        if (/^(?:img|picture|video|canvas|svg|iframe|object)$/i.test(n.tagName) || n.ownerSVGElement || paintsImage(c) || parseCol(c.backgroundColor)[3] > 0) {
-          why = `${nameOf(n)} is behind the text and is not one of its ancestors`;
-          break;
-        }
+        // A layer without text inside the element that covers all of it, within its border: the text is in front of it, or cannot be read.
+        const box = el.getBoundingClientRect();
+        const covers = (n) => {
+          const b = n.getBoundingClientRect();
+          const edge = (side) => Number.parseFloat(ownCs[`border${side}Width`]) + 1;
+          return b.left <= box.left + edge("Left") && b.right >= box.right - edge("Right") && b.top <= box.top + edge("Top") && b.bottom >= box.bottom - edge("Bottom");
+        };
+        const cover = why || !el.textContent.trim() ? null : stack.slice(0, at).find((n) => el.contains(n) && !n.textContent.trim() && covers(n) && paints(n));
+        if (cover) why = `${nameOf(cover)} covers ${nameOf(el)} and is behind or over the text`;
+        const hidden = why ? null : unseen.find((n) => !nodes.includes(n) && !el.contains(n) && (solidAt === -1 || nodes[solidAt].contains(n)));
+        if (hidden) why = `${nameOf(hidden)} is in the same place as the text and may be behind it`;
       }
       return { bgChain: layers.reverse(), contrastUnknown: why };
     };
@@ -11562,15 +11645,27 @@ export async function inspectElement(page, selector = "", opts = {}) {
     let patchSample = null;
     if (Array.isArray(decls) && decls.length > 0) {
       const origStyleAttr = el.getAttribute("style");
+      const origCss = el.style.cssText;
+      const restoreStyle = () => {
+        if (origStyleAttr === null) el.removeAttribute("style");
+        else el.setAttribute("style", origStyleAttr);
+        if (el.style.cssText !== origCss) el.style.cssText = origCss; // a CSP can block the attribute, not the CSSOM
+      };
+      // A transition would show the old values first, and would run again on the way back. After the patch: it can set one too.
+      const noTransition = () => {
+        el.style.setProperty("transition", "none", "important");
+        void el.offsetHeight;
+      };
       try {
         for (const d of decls) {
           el.style.setProperty(d.property, d.value, "important");
         }
-        void el.offsetHeight;
+        noTransition();
         patchSample = captureSample();
       } finally {
-        if (origStyleAttr === null) el.removeAttribute("style");
-        else el.setAttribute("style", origStyleAttr);
+        restoreStyle();
+        noTransition();
+        restoreStyle();
         void el.offsetHeight;
       }
     }
