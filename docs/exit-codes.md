@@ -89,7 +89,7 @@ A symbolic link that stays inside the scanned directory is followed, and its tar
 
 `check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped. `doctor` (token files), `figma-diff` (`--tokens` directory), `recon` and `ds-manifest` use the same list, with the difference noted below.
 
-The `check-design-discipline.mjs` checker that `dsaf guardrails` writes leaves the same paths out. It reads no `dsaf.config.json`, so `defaultIgnores` and `ignores` do not change what it reads.
+The `check-design-discipline.mjs` checker that `dsaf guardrails` writes leaves the same paths out. It reads no `dsaf.config.json`, so `defaultIgnores` and `ignores` do not change what it reads. See [what else differs](cli-reference.md#the-generated-guardrail-checker).
 
 | Where | Names |
 |---|---|

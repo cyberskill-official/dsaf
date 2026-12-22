@@ -62,6 +62,15 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 | `version` | `dsaf version` (`-v`, `--version`) — Prints the installed DSAF version string. |
 | `help` | `dsaf help` (`-h`, `--help`) — Prints the command summary. |
 
+### The generated guardrail checker
+
+`check-design-discipline.mjs` is the file scan of `dsaf hook check`, reduced to `dsaf/hardcoded-color`, `dsaf/important-override` and `dsaf/tailwind-arbitrary`. It reads the same files and gives each the same result: findings in story and example files and in files with a vendored or generated marker do not count toward the `DSAF_MAX_*` limits (they are listed on `DSAF_DISCIPLINE_NOT_COUNTED` output), and a file that could not be judged fails the gate. These differences are intended, because the checker is one file that runs without DSAF:
+
+- It reads no `dsaf.config.json` and no `.dsaf/waivers.json`. Rule levels, `ignores`, `vendored`, `gateVendored`, `lowerStoryFloor` and `maxFileSize` do not affect it. `dsaf-ignore` comments do.
+- It has no time limit per file, so `DSAF_FILE_TIMEOUT_MS` does not affect it.
+- A file nested over 256 levels and a broken link named like a UI file exit `1`, and an unreadable file or directory exits `2`. `dsaf hook check` exits `3` for all of them.
+- It does not list unsupported file types and links that lead outside the target. `dsaf hook check` lists them, and by default they fail neither.
+
 ## 6. Key global and pipeline flags
 
 | Flag | Applies to | Description |
@@ -128,7 +137,7 @@ As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a pub
 | `DSAF_OFFLINE=1` | Disables all npm registry version checks and the `git ls-remote` release tag check across every command, including `dsaf update` and `dsaf doctor`. |
 | `DSAF_NO_UPDATE_CHECK=1` | Suppresses interactive post-command update notices and `dsaf doctor` / GitHub Action registry lookups. |
 | `DSAF_MAX_FILE_BYTES` | Overrides the per-file byte size limit (default `1000000`), including in the generated `check-design-discipline.mjs` guardrail checker, where `0` disables the limit. |
-| `DSAF_FAIL_ON_SKIPPED=1` | Makes the generated `check-design-discipline.mjs` checker exit `1` when it skips an in-scope file. Every skipped file is listed on `DSAF_DISCIPLINE_SKIPPED` output with its path and reason (too large, binary, minified, nested over 256 levels, or unreadable) whether or not this is set. |
+| `DSAF_FAIL_ON_SKIPPED=0` | Lets the generated `check-design-discipline.mjs` checker pass with files it could not judge. By default such a file fails the checker (exit `1`), as in `dsaf hook check`; `1` is the same as the default. The files are always listed on `DSAF_DISCIPLINE_SKIPPED` output with their path and reason (too large, binary, nested over 256 levels, or a broken link named like a UI file). |
 | `DSAF_FILE_TIMEOUT_MS` | Overrides the per-file analysis timeout in milliseconds (default `10000`; a file of up to 8 KB always gets at least `1000`). `dsaf hook stdin` stops after `3500` at most, because the agent waits 5 seconds, and its answer then says that the file was not checked. Like `DSAF_MAX_FILE_BYTES`, a value that is not a number of 0 or more is an error (exit `2`), in every command. |
 | `DSAF_TARGET_TIMEOUT=<seconds>` | Time limit in seconds for one page in a browser run of `dsaf runtime`, `dsaf inspect`, `dsaf check` and `dsaf audit` (default `120`, `0` turns it off). `--target-timeout` takes precedence. A page that runs past it is reported as not analysed, the other pages still run, and the command exits `3`. A value that is not a whole number of 0 or more is an error (exit `2`) when a page is audited. |
 | `DSAF_RUNTIME_TIMEOUT_MS` | Time limit in milliseconds for the whole browser audit, all pages together, that `dsaf check` and `dsaf audit` start (default `1800000`, 30 minutes; `0` turns it off). It applies whatever `--target-timeout` is. A browser audit that runs past it is stopped, the audit report is not written and the command exits `3`. A value that is not a number of 0 or more is an error (exit `2`). |

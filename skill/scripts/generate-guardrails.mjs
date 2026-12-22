@@ -44,9 +44,13 @@ const CHECKER_REPLACEMENTS = {
     ["FLOOR_EVALUATED_RULES", "const FLOOR_EVALUATED_RULES = [];"],
     ["REFLEX_EVALUATED_RULES_BASE", "const REFLEX_EVALUATED_RULES_BASE = [];"],
   ]),
-  "config.mjs": Object.fromEntries(absentFunctions("applyConfigRules")),
+  "config.mjs": Object.fromEntries(absentFunctions("applyConfigRules", "ignoreMatcher", "loadConfig")),
   "custom-rules.mjs": Object.fromEntries(absentFunctions("syncCustomRules")),
-  "ci-report.mjs": { RULE_CATALOG: `const RULE_CATALOG = ${JSON.stringify(Object.fromEntries(CHECKER_RULES.map((id) => [id, RULE_CATALOG[id]])))};` },
+  "ci-report.mjs": {
+    RULE_CATALOG: `const RULE_CATALOG = ${JSON.stringify(Object.fromEntries(CHECKER_RULES.map((id) => [id, RULE_CATALOG[id]])))};`,
+    // Vendored files by config glob or under --changed: the checker has neither.
+    ...Object.fromEntries(absentFunctions("canonicalizePathWithAncestor", "markVendoredInDiff")),
+  },
 };
 
 /** The standalone checker: lib/discipline-checker.mjs bundled with the scanner source it reaches. */

@@ -7,94 +7,19 @@
  * scanner itself and compares the counts with the DSAF_MAX_* limits. generate-guardrails.mjs bundles this module with
  * the scanner source it reaches (bundle-module.mjs), so the written file needs no DSAF install and there is no second
  * scanner to keep in step. Run in place, it uses the whole scanner and must report the same.
+ *
+ * Which files are read, which are lowered and which cannot be judged is the scanner's answer too. Not read: the
+ * repository's dsaf.config.json and .dsaf/waivers.json (docs/cli-reference.md lists what differs from `dsaf hook check`).
  */
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, resolve } from "node:path";
+import { detectVendoredFiles, fileKindOf } from "../ci-report.mjs";
 import { extractImportantStyleSurfacePreservingLines, findSvgBlockRanges, hasSortedSpanAt, maskRangePreservingLines, mergeSortedSpans, scanMarkupContexts, stripCommentsPreservingLines } from "./source-lexer.mjs";
-import { decodeSourceBytes, projectMdxAsAstro, scanUiContent } from "../dsaf-hook.mjs";
+import { collectUiFiles, decodeSourceBytes, projectMdxAsAstro, scanUiContent } from "../dsaf-hook.mjs";
 import { escCtl } from "../term-safe.mjs";
-import { defaultExclusions } from "./default-exclusions.mjs";
 
 // false with `--stack css`: Tailwind arbitrary values are then not counted.
 const CHECK_TAILWIND = true;
-
-// The extensions of the file scan, and .mjs and .cjs.
-const EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".ts", ".js", ".mjs", ".cjs", ".mdx", ".vue", ".svelte", ".html", ".htm", ".astro"]);
-const isUiFile = (name) => EXTS.has(extname(name).toLowerCase());
-
-function safeReal(p) {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-}
-
-/** The UI files under `root`, without the default exclusions of every DSAF scan. A link is followed inside `root` only. */
-function walk(root) {
-  const isExcluded = defaultExclusions(root);
-  const realRoot = safeReal(root);
-  const ciFs = process.platform === "darwin" || process.platform === "win32";
-  const normKey = (p) => (ciFs ? p.toLowerCase() : p);
-  const relTo = (from, p) => relative(from, p).replace(/\\/g, "/");
-  const out = [];
-  const seenDirs = new Set();
-  const seenFiles = new Set();
-  // Real directories and files first, so that what is reached both ways is listed under its own name.
-  const queue = [root];
-  const symQueue = [];
-  const symFiles = [];
-  while (queue.length > 0 || symQueue.length > 0) {
-    const dir = queue.length > 0 ? queue.shift() : symQueue.shift();
-    const dirKey = normKey(safeReal(dir));
-    if (seenDirs.has(dirKey)) continue;
-    seenDirs.add(dirKey);
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
-    } catch (err) {
-      if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) continue;
-      console.error("ERROR: Failed to read directory " + escCtl(relTo(root, dir) || ".") + ": " + escCtl(err && err.message ? err.message : String(err)));
-      process.exit(2);
-    }
-    for (const e of entries) {
-      const full = join(dir, e.name);
-      const rel = relTo(root, full);
-      let st = e;
-      if (e.isSymbolicLink()) {
-        try {
-          st = statSync(full);
-        } catch {
-          continue;
-        }
-      }
-      const isDir = st.isDirectory();
-      if (!isDir && !(st.isFile() && isUiFile(e.name))) continue;
-      if (isExcluded(rel, isDir)) continue;
-      const real = safeReal(full);
-      if (e.isSymbolicLink()) {
-        const realRel = relTo(realRoot, real);
-        if (realRel === ".." || realRel.startsWith("../") || isAbsolute(realRel) || isExcluded(realRel, isDir)) continue;
-      }
-      if (isDir) (e.isSymbolicLink() ? symQueue : queue).push(full);
-      else (e.isSymbolicLink() ? symFiles : out).push({ rel, full, key: normKey(real) });
-    }
-  }
-  for (const f of out) seenFiles.add(f.key);
-  for (const f of symFiles.sort((a, b) => a.rel.localeCompare(b.rel, "en"))) {
-    if (seenFiles.has(f.key)) continue;
-    seenFiles.add(f.key);
-    out.push(f);
-  }
-  return out.sort((a, b) => a.rel.localeCompare(b.rel, "en"));
-}
-
-/** The files to check. What is named on the command line is checked wherever it lies, as in `dsaf hook check`. */
-function collectTargets(root) {
-  const st = statSync(root);
-  if (st.isDirectory()) return walk(root);
-  return st.isFile() && isUiFile(root) ? [{ rel: basename(root), full: root }] : [];
-}
 
 const HEX = "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])";
 // Not a color: an escaped or entity hash, `url(#id)`, and an id selector (`#beef { ... }`).
@@ -164,40 +89,29 @@ function parseNumCap(name, fallback = null) {
 }
 
 /** One file: its counts and weak waivers, or the reason it was not analysed. */
-function checkOne(rel, full, maxFileBytes) {
-  let size;
-  try {
-    const st = statSync(full);
-    if (!st.isFile()) return { skipped: "not a regular file" };
-    size = st.size;
-  } catch (err) {
-    return { skipped: `unreadable (${err?.code || "error"})` };
-  }
-  if (size > maxFileBytes) return { skipped: `too-large (${size} bytes > ${maxFileBytes}, DSAF_MAX_FILE_BYTES)` };
+function checkOne({ rel, full, kindPath }, maxFileBytes) {
   let raw;
   try {
+    const { size } = statSync(full);
+    if (size > maxFileBytes) return { skipped: `too-large (${size} bytes > ${maxFileBytes}, DSAF_MAX_FILE_BYTES)` };
     raw = decodeSourceBytes(readFileSync(full));
   } catch (err) {
     console.error("ERROR: Failed to read " + escCtl(rel) + ": " + escCtl(err?.message ?? err));
     process.exit(2);
   }
   if (raw === null) return { skipped: "binary-content" };
-  raw = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (raw.length > 100_000 && raw.split("\n").length < 5) return { skipped: "minified (over 100000 characters on fewer than 5 lines)" };
-  // The file scan reads .js; .mjs and .cjs are the same language under another name.
-  const path = /\.[mc]js$/i.test(rel) ? `${rel}.js` : rel;
   const counts = { styleColors: 0, important: 0, twArbitrary: 0 };
   const weak = [];
   try {
     // Every rule at its own tier: no profile, config or repository context lowers what this gate counts. The two token
     // facts only steer rules that are not counted here; giving them saves reading the repository for them.
-    const scan = scanUiContent(raw, path, { tier: "reflex", profile: "strict", hasSemanticTokens: true, hasMotionTokens: true });
+    const scan = scanUiContent(raw, rel, { tier: "reflex", profile: "strict", hasSemanticTokens: true, hasMotionTokens: true, ...(kindPath ? { fileKindPath: kindPath } : {}) });
     for (const f of scan.active) {
       const key = RULE_COUNTS[f.ruleId];
       if (key && (CHECK_TAILWIND || key !== "twArbitrary")) counts[key]++;
       else if (f.ruleId === "dsaf/waiver-reason-weak" && RULE_COUNTS[f.targetRuleId]) weak.push({ line: f.line, ruleId: f.targetRuleId });
     }
-    const literals = countLiteralColors(raw, path);
+    const literals = countLiteralColors(raw.replace(/\r\n?/g, "\n"), rel);
     return { counts: { ...counts, svgColors: literals.svg, swatchColors: literals.swatch }, weak };
   } catch (err) {
     if (err?.code === "DSAF_TOO_DEEP") return { skipped: String(err.message) };
@@ -218,23 +132,40 @@ function main() {
     svgColors: parseNumCap("DSAF_MAX_SVG_COLORS", null),
     swatchColors: parseNumCap("DSAF_MAX_SWATCH_COLORS", null),
   };
-  const targets = collectTargets(root);
+  const unread = [];
+  const targets = collectUiFiles(root, { skipped: [], failed: unread });
+  // A directory that cannot be read leaves an unknown number of files unchecked.
+  const noDir = unread.find((x) => x.reason.startsWith("unreadable-directory"));
+  if (noDir) {
+    console.error("ERROR: Failed to read directory " + escCtl(noDir.path) + ": " + escCtl(noDir.reason));
+    process.exit(2);
+  }
   const maxFileBytes = parseNumCap("DSAF_MAX_FILE_BYTES", 1_000_000) || Infinity;
 
   const total = { styleColors: 0, important: 0, twArbitrary: 0, svgColors: 0, swatchColors: 0 };
   const findings = [];
   const weakWaivers = [];
-  // Files in scope that were not analysed: always listed, and a gate failure with DSAF_FAIL_ON_SKIPPED=1.
-  const skippedFiles = [];
-  for (const { rel, full } of targets) {
-    const res = checkOne(rel, full, maxFileBytes);
+  // Files in scope that were not analysed. They fail the gate, as in `dsaf hook check`, unless DSAF_FAIL_ON_SKIPPED=0.
+  const skippedFiles = unread.map((x) => ({ file: x.path, reason: x.reason }));
+  // The scanner lowers these findings to Finish, which gates nothing: story and example files, files with a vendored marker.
+  const lowered = [];
+  const vendored = detectVendoredFiles(targets);
+  for (const target of targets) {
+    const { rel } = target;
+    const res = checkOne(target, maxFileBytes);
     if (res.skipped) {
       skippedFiles.push({ file: rel, reason: res.skipped });
       continue;
     }
-    for (const k of Object.keys(total)) total[k] += res.counts[k];
-    for (const w of res.weak) weakWaivers.push({ file: rel, ...w });
     const c = res.counts;
+    const why = vendored.has(rel) ? "vendored or generated" : fileKindOf(target.kindPath || rel);
+    if (why) {
+      const n = c.styleColors + c.important + c.twArbitrary;
+      if (n > 0) lowered.push({ file: rel, why, n });
+      continue;
+    }
+    for (const k of Object.keys(total)) total[k] += c[k];
+    for (const w of res.weak) weakWaivers.push({ file: rel, ...w });
     if (c.styleColors || c.important || c.twArbitrary || (max.svgColors !== null && c.svgColors) || (max.swatchColors !== null && c.swatchColors)) {
       findings.push({ file: rel, ...c });
     }
@@ -251,11 +182,15 @@ function main() {
       `  ! ${escCtl(w.file)}:${w.line}: dsaf-ignore ${escCtl(w.ruleId)} not honoured, the finding stays active: the reason must be a concrete justification (at least 12 characters, not boilerplate)`
     );
   }
+  if (lowered.length > 0) {
+    console.log("DSAF_DISCIPLINE_NOT_COUNTED: " + lowered.reduce((n, f) => n + f.n, 0) + " finding(s) in " + lowered.length + " file(s) that DSAF does not gate");
+    for (const f of lowered.slice(0, 20)) console.log(`  = ${escCtl(f.file)}: ${f.n} (${f.why} file)`);
+  }
   if (skippedFiles.length > 0) {
     console.log("DSAF_DISCIPLINE_SKIPPED: " + skippedFiles.length + " file(s) not analysed");
     for (const sk of skippedFiles) console.log("  ~ " + escCtl(sk.file) + ": " + escCtl(sk.reason));
   }
-  const failOnSkipped = String(process.env.DSAF_FAIL_ON_SKIPPED ?? "").trim() === "1";
+  const failOnSkipped = String(process.env.DSAF_FAIL_ON_SKIPPED ?? "").trim() !== "0";
   const failed = (failOnSkipped && skippedFiles.length > 0) || Object.keys(total).some((k) => max[k] !== null && total[k] > max[k]);
 
   // Set the exit code and let the process end by itself: process.exit() right after a long listing loses what a pipe
