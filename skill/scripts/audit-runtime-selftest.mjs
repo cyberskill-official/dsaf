@@ -2610,6 +2610,29 @@ export async function runSelfTest({
               await page.setContent('<html style="background:oklch(0.2 0.02 260)"><body><section style="width:300px;height:200px;background:oklch(0.98 0 0)"><button id="b" style="color:oklch(0.62 0.3 265);background:oklch(1 0 0)">Go</button></section></body></html>');
               assert.equal((await auditThemeScopeAndDarkPatches(page)).passed, false, "R14-tokens-14: a light patch on an oklch() dark page");
               assert.equal((await inspectElement(page, "#b")).element.colors.wcagContrast, 3.97, "R14-tokens-14: dsaf inspect");
+
+              // R14-tokens-27: dsaf inspect measures what the page paints, or says why it cannot
+              await page.setContent(
+                '<html style="background:#fff"><body><p id="alpha" style="color:rgba(0,0,0,.4)">x</p><p id="op" style="color:#000;opacity:.4">x</p>' +
+                  '<div style="background:rgba(0,0,0,.5)"><p id="tint" style="color:#fff">x</p></div><div style="opacity:.5"><p id="group" style="color:#000;background:#fff">x</p></div>' +
+                  '<div style="background:linear-gradient(red,blue)"><p id="grad">x</p><p id="solid" style="color:#fff;background:#000">x</p></div>' +
+                  '<div style="position:relative"><svg style="position:absolute;inset:0;width:100%;height:100%"></svg><p id="over" style="position:relative">x</p></div></body></html>'
+              );
+              const inspected = (id, opts) => inspectElement(page, `#${id}`, opts);
+              const seenInspect = {};
+              for (const id of ["alpha", "op", "tint", "group", "grad", "solid", "over"]) {
+                const { wcagContrast, wcagContrastReason } = (await inspected(id)).element.colors;
+                seenInspect[id] = wcagContrast ?? wcagContrastReason;
+              }
+              assert.deepEqual(
+                seenInspect,
+                { alpha: 2.84, op: 2.84, tint: 3.94, group: 3.94, grad: "a gradient on <div> is behind the text", solid: 21, over: "<svg> is behind the text and is not one of its ancestors" },
+                "R14-tokens-27"
+              );
+              const { patchPreview } = await inspected("alpha", { patch: "color: rgba(0,0,0,.8)" });
+              assert.deepEqual([patchPreview.before.wcagContrast, patchPreview.after.wcagContrast], [2.84, 12.63], "R14-tokens-27: --patch");
+              const { patchPreview: toGradient } = await inspected("alpha", { patch: "background: linear-gradient(red, blue)" });
+              assert.deepEqual([toGradient.after.wcagContrast, toGradient.after.wcagContrastReason, toGradient.delta.wcagContrast], [null, "a gradient on <p> is behind the text", null], "R14-tokens-27: --patch");
             }
           } finally {
             await kitBrowser?.close();
@@ -3433,6 +3456,7 @@ export async function runSelfTest({
       assert.equal(inspReport.element.colors.apcaLc, null, "apcaLc is deprecated and always null");
       assert.equal(inspReport.hints.length, 0);
 
+      assert.equal(buildInspectReport({ found: true, fgRgb: [0, 0, 0, 0.4], bgRgb: [255, 255, 255] }).element.colors.wcagContrast, 2.84, "R14-tokens-27: a sample with alpha");
       const missInsp = buildInspectReport({ found: false }, { selector: ".missing" });
       assert.equal(missInsp.schema, "dsaf-inspect/1");
       assert.equal(missInsp.found, false);

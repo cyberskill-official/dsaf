@@ -4030,6 +4030,9 @@ const NAMESPACE_WORDS = new Set(
 );
 const colorNameWords = (path) => splitCamelDtcg(path).split(/[^a-z0-9]+/).map((w) => w.replace(/\d+$/, "")).filter(Boolean);
 
+const STATUS_FILL_RE = /^(?:primary|secondary|accent|brand|danger|error|critical|destructive|warning|warn|success|positive|negative|info|notice)$/;
+const FILL_WORDS = new Set(["bg", "background", "surface", "fill"]);
+
 /**
  * True when the names of `fg` and `bg` say they are drawn together without an `on-<role>` name: the same prefix or the
  * same component on both sides, or text for the page on the page or one of its plain surfaces. `namedColors` holds the
@@ -4042,6 +4045,8 @@ function isNamedContrastPair(fgPath, bgPath, namedColors) {
   const ownsSurface = owner.length > 0 && owner.at(-1) !== "muted" && namedColors.has(owner.join(" "));
   let shared = 0;
   while (shared < fg.length - 1 && shared < bg.length - 1 && fg[shared] === bg[shared]) shared++;
+  // Bootstrap: "danger-text-emphasis" is the text of "danger-bg-subtle".
+  if (shared > 0 && STATUS_FILL_RE.test(fg[shared - 1]) && TEXT_ROLE_WORD_RE.test(fg[shared]) && FILL_WORDS.has(bg[shared])) return true;
   fg = fg.slice(shared).filter((w) => !NAMESPACE_WORDS.has(w));
   bg = bg.slice(shared).filter((w) => !NAMESPACE_WORDS.has(w));
   if (ownsSurface && fg.length > 1) return false;
@@ -4049,6 +4054,41 @@ function isNamedContrastPair(fgPath, bgPath, namedColors) {
   if (bg.some((w) => !inBoth.has(w) && !PAGE_SURFACE_WORDS.has(w))) return false;
   const roleAt = fg.findIndex((w) => TEXT_ROLE_WORD_RE.test(w));
   return fg.every((w, i) => inBoth.has(w) || (i < roleAt ? PAGE_TEXT_WORDS.has(w) : !OTHER_SURFACE_TEXT_RE.test(w) && !COMPONENT_WORD_RE.test(w)));
+}
+
+const FILL_SUFFIXES = new Set([...FILL_WORDS, "default", "base", "main", "solid", "rest"]);
+const TIER_WORDS = new Set("primary secondary tertiary quaternary default base muted subtle strong emphasis".split(" "));
+const ownNameWords = (path) => {
+  const words = colorNameWords(path);
+  const from = words.findIndex((w) => !NAMESPACE_WORDS.has(w));
+  return from > 0 ? words.slice(from) : words;
+};
+/** The names a fill goes by, with how it says so: "card", "card.DEFAULT" and "palette.card.main" are exactly "card", "background.card" is prefixed, "card-bg" suffixed. */
+function namesOfFill(path) {
+  const words = ownNameWords(path);
+  const names = new Map([[words.join(" "), "exact"]]);
+  if (words.length > 1 && FILL_WORDS.has(words[0])) names.set(words.slice(1).join(" "), "prefixed");
+  if (words.length > 1 && FILL_SUFFIXES.has(words.at(-1))) names.set(words.slice(0, -1).join(" "), FILL_WORDS.has(words.at(-1)) ? "suffixed" : "exact");
+  return names;
+}
+/** The names of the fills that a text says it belongs to, best first: "card-foreground", "cardFg", "on-card" and "card.contrastText" name "card", "card-color" and "card-text-hover" name "card-bg" and "card-bg-hover". */
+function ownersOfText(path) {
+  const words = ownNameWords(path);
+  const on = words.lastIndexOf("on");
+  if (on !== -1 && on < words.length - 1) {
+    const owner = [...words.slice(0, on).filter((w) => !TEXT_ROLE_WORD_RE.test(w)), ...words.slice(on + 1)];
+    // Material's "on-primary-fixed-variant" is a second text on "primary-fixed".
+    return [owner.join(" "), ...(owner.length > 1 && owner.at(-1) === "variant" ? [owner.slice(0, -1).join(" ")] : [])];
+  }
+  const owners = [];
+  const at = words.findLastIndex((w, i) => i > 0 && /^(?:text|fg|foreground|color)$/.test(w) && !(w === "color" && words[i - 1] === "fg"));
+  if (at !== -1 && (at === words.length - 1 || words[at] === "color" || COMPONENT_WORD_RE.test(words[at - 1]))) {
+    owners.push(...["bg", "background"].map((w) => words.with(at, w).join(" ")));
+  }
+  const m = /^(.+?) (foreground|fg|content|contrast text|contrast|text)$/.exec(words.join(" "));
+  // "danger-text" next to "danger" is as often danger-colored text for the page; "badge-text" next to "badge" is not.
+  if (m && (m[2] !== "text" || COMPONENT_WORD_RE.test(m[1].split(" ").at(-1)))) owners.push(m[1]);
+  return owners;
 }
 
 /** The surfaces (or texts) a token declares it is drawn with: `"$extensions": { "world.cyberskill.dsaf": { "contrastWith": ["{color.bg.primary}"] } }`. */
@@ -4129,9 +4169,19 @@ export function analyzeDtcgModesAndContrast(source) {
     }
     return null;
   };
+  // "card-color" next to "card-bg" (Bootstrap, Carbon), "success-content" or "accent-contrast" next to the fill it names.
+  const fillNames = new Set(tokens.map((t) => ownNameWords(t.path).join(" ")));
+  const isTextByItsFill = (p) => {
+    const words = ownNameWords(p);
+    return /^(?:.+ color(?: .+)?|.+ (?:content|contrast))$/.test(words.join(" ")) && !FILL_WORDS.has(words[0]) && ownersOfText(p).some((o) => fillNames.has(o));
+  };
+  const fgPathMemo = new Map();
   const isFgPath = (p) => {
-    const roleSlice = stripCompSlug(splitCamel(p));
-    return fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice);
+    if (!fgPathMemo.has(p)) {
+      const roleSlice = stripCompSlug(splitCamel(p));
+      fgPathMemo.set(p, fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice) || isTextByItsFill(p));
+    }
+    return fgPathMemo.get(p);
   };
 
   const lightColorKeys = new Set();
@@ -4378,7 +4428,7 @@ export function analyzeDtcgModesAndContrast(source) {
   const isNonFillPath = (p) => nonFillRe.test(stripCompSlug(splitCamel(p)));
   const primitiveNamespaceRe = /(?:^|\.)(?:primitives?|palettes?|raw|scales?)(?:\.|$)/i;
   const numericScaleStepRe = /(?:^|[._-])(?:25|50|75|[1-9]00|950)(?:$|[._-])/;
-  const subRoleRe = /(?:^|[._-])(container|subtle|soft|muted|tint|wash|lighter|darker|light|dark)(?=$|[._-])/gi;
+  const subRoleRe = /(?:^|[._-])(container|fixed|subtle|soft|muted|tint|wash|lighter|darker|light|dark)(?=$|[._-])/gi;
   const stripModePath = (entry) => splitCamel(entry.roleBasePath ?? entry.path);
   const sameStrSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
   const modeFlags = new Map();
@@ -4485,9 +4535,17 @@ export function analyzeDtcgModesAndContrast(source) {
     const onRole = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
     if (onRole && !/^(?:surface|background|bg|canvas)$/.test(onRole)) return true;
     const [fgRole, bgRole] = [stripModePath(fg), stripModePath(bg)];
+    // A component's text with a fill of its own ("btn-hover-color", "btn-hover-bg") is not drawn on the other fills.
+    if (!onRole && ownersOfText(fgRole).some((o) => exactFills.has(o) && COMPONENT_WORD_RE.test(o.split(" ")[0]))) return false;
     if (onRole) return isNamedContrastPair("text", bgRole, namedColors);
     const comp = extractCompSlug(fgRole);
     return Boolean(comp && extractCompSlug(bgRole) === comp) || isNamedContrastPair(fgRole, bgRole, namedColors);
+  };
+  const addPair = (fg, bg, evidence) => {
+    const mCount = modeCounts.get(fg.mode) || 0;
+    if (mCount >= 5000) return;
+    modeCounts.set(fg.mode, mCount + 1);
+    pairs.push(asPair(fg.mode, fg, bg, contrastRatio(blendOver(fg.rgb, fg.alpha, bg.rgb), bg.rgb), evidence));
   };
   const asPair = (mode, fg, bg, wcagRatio, evidence) => ({
     mode,
@@ -4497,6 +4555,17 @@ export function analyzeDtcgModesAndContrast(source) {
     wcagPassAA: wcagRatio >= 4.5,
     ...(evidence ? {} : { possible: true }),
   });
+  const exactFills = new Set(resolvedColors.filter((c) => !isFgPath(c.path)).flatMap((c) => [...namesOfFill(c.roleBasePath ?? c.path)].filter(([, form]) => form === "exact").map(([name]) => name)));
+  /** True when `bg` is the fill that the name of a text with these `owners` belongs to. */
+  const isOwnFill = (owners, bg) => {
+    const best = owners.find((o) => exactFills.has(o));
+    for (const [name, form] of namesOfFill(bg.roleBasePath ?? bg.path)) {
+      if (best === undefined ? !owners.includes(name) : name !== best) continue;
+      // "background.primary" is as often the first page background as the fill "primary".
+      if (form === "prefixed" ? !TIER_WORDS.has(name.split(" ").at(-1)) : form === "exact" || best === undefined) return true;
+    }
+    return false;
+  };
   outerFgLoop: for (const fg of resolvedColors) {
     if (!isFgPath(fg.path)) continue;
     if (primitiveNamespaceRe.test(fg.path)) continue;
@@ -4506,6 +4575,8 @@ export function analyzeDtcgModesAndContrast(source) {
     if (/(?:^|[._-])(?:disabled|inactive|transparent)(?:$|[._-])/.test(fgNormPath)) continue;
     const fgRolePath = stripModePath(fg);
     const fgComp = extractCompSlug(fgRolePath);
+    const fgOwners = ownersOfText(fg.roleBasePath ?? fg.path);
+    const fgIsContrast = /(?:^|[._-])contrast$/.test(fgNormPath);
     if (isNonFillPath(fg.path) || numericScaleStepRe.test(fgNormPath)) continue;
     const onM = onRoleRe.exec(fgNormPath);
     const onRoleRaw = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
@@ -4535,6 +4606,12 @@ export function analyzeDtcgModesAndContrast(source) {
       if (primitiveNamespaceRe.test(bg.path)) continue;
       const bgNormPath = splitCamel(bg.path);
       if (isNonFillPath(bg.path)) continue;
+      if (fgOwners.length > 0 && !numericScaleStepRe.test(bgNormPath) && isOwnFill(fgOwners, bg)) {
+        // Radix: step 9 is the solid fill that the contrast text is made for; the other steps are not.
+        if (/[a-z][._-]?\d+$/.test(bgNormPath) && !/9$/.test(bgNormPath) && fgIsContrast) continue;
+        addPair(fg, bg, true);
+        continue;
+      }
       if (numericScaleStepRe.test(bgNormPath)) {
         const bgStepM = numericScaleStepRe.exec(bgNormPath);
         if (!onRoleRaw || !bgStepM || !onRoleRaw.includes(bgStepM[0].replace(/^[._-]+|[._-]+$/g, ""))) continue;
@@ -4599,11 +4676,7 @@ export function analyzeDtcgModesAndContrast(source) {
         if (fgHasDark && mFlags.hasExplicitDark && !bgHasDark) continue;
         if (fgHasLight && mFlags.hasExplicitLight && !bgHasLight) continue;
       }
-      const mCount = modeCounts.get(fg.mode) || 0;
-      if (mCount >= 5000) continue;
-      modeCounts.set(fg.mode, mCount + 1);
-      const wcagRatio = contrastRatio(blendOver(fg.rgb, fg.alpha, bg.rgb), bg.rgb);
-      pairs.push(asPair(fg.mode, fg, bg, wcagRatio, hasPairEvidence(fg, bg)));
+      addPair(fg, bg, hasPairEvidence(fg, bg));
     }
   }
 
@@ -11287,7 +11360,9 @@ export function scanTarget(targetPath, options = {}) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
-          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
+          // Vue compiles `:root` in a scoped block to `[data-v-...]:root`, which matches nothing: no global definition.
+          const defText = blk.isScoped && /\.vue$/i.test(rel) ? `<style scoped>{${cleanBlkTxt}}` : cleanBlkTxt;
+          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,

@@ -36,7 +36,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { test } from "node:test";
@@ -51,6 +51,7 @@ const { scanTarget } = await import("../../skill/scripts/audit-tokens.mjs");
 const { auditDesignMd } = await import("../../skill/scripts/audit-design-md.mjs");
 const craft = await import("../../skill/scripts/audit-craft-slop.mjs");
 const { audit } = await import("../../skill/scripts/index.mjs");
+const { applyFloorFixes } = await import("../../skill/scripts/fix-floor.mjs");
 const { auditModeSEngineeringDiscipline } = await import("../../skill/scripts/audit-adoption.mjs");
 
 const optionsOf = (abs) => {
@@ -195,6 +196,29 @@ for (const rule of ruleDirs) {
     });
   }
 }
+
+// R14-tokens-23: what `dsaf fix --apply` leaves, the next run lists as manual. It does not edit the same place again.
+test("fix: a second --apply changes nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsaf-fix-twice-"));
+  mkdirSync(join(dir, ".git"));
+  let applied = 0;
+  for (const rule of ruleDirs) {
+    for (const kind of ["valid", "invalid"]) {
+      for (const name of filesIn(join(HERE, rule, kind), false)) {
+        const file = join(dir, basename(name));
+        cpSync(join(HERE, rule, kind, name), file);
+        const first = applyFloorFixes(file, { dryRun: false, dsCss: false });
+        if (first.patchesApplied > 0) {
+          applied++;
+          assert.equal(applyFloorFixes(file, { dryRun: false, dsCss: false }).patchesApplied, 0, `${rule} ${kind}/${name}`);
+        }
+        rmSync(file);
+      }
+    }
+  }
+  rmSync(dir, { recursive: true });
+  assert.ok(applied > 60, `only ${applied} fixtures were fixed`);
+});
 
 test("coverage: every catalog rule is static-with-fixtures or listed in NOT_STATIC.json", () => {
   const ids = Object.keys(RULE_CATALOG).map((id) => id.replace(/^dsaf\//, ""));

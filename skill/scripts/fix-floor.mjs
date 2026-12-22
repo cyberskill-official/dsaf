@@ -11,7 +11,7 @@
  * Zero external dependencies.
  */
 
-import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrderDetailed } from "./audit-design-md.mjs";
@@ -468,14 +468,17 @@ function applyReplacements(src, edits) {
 
 // Properties whose change is not a visible transition.
 const UNTRANSITIONED_PROP_RE = /^(?:-(?:webkit|moz|ms)-)?(?:transition|animation|cursor|content|pointer-events|user-select|will-change)(?:-|$)/;
-const TW_COLOR_PROPS = new Set(["color", "background", "background-color", "border-color", "text-decoration-color", "fill", "stroke"]);
-// What Tailwind's `transition` utility animates besides the colors.
-const TW_DEFAULT_PROPS = new Set([...TW_COLOR_PROPS, "opacity", "box-shadow", "transform", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
+// What usually changes in a state. Always part of the list, because a script or a page can add a state that no rule shows.
+const USUAL_STATE_PROPS = ["color", "background-color", "border-color", "box-shadow", "opacity", "transform"];
+// What Tailwind's `transition` utility animates.
+const TW_DEFAULT_PROPS = new Set([...USUAL_STATE_PROPS, "background", "text-decoration-color", "fill", "stroke", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
 
 /** The properties a rule body sets, or null when it sets some that cannot be named (a custom property, a mixin, `@apply`). */
 function declaredCssProps(body) {
-  const text = topLevelCssDeclText(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body)));
-  if (/@(?:apply|include|extend)\b|#\{|\$\{/.test(text)) return null;
+  const unquoted = maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body));
+  if (/[#$@]\{/.test(unquoted)) return null;
+  const text = topLevelCssDeclText(unquoted);
+  if (/@(?:apply|include|extend)\b/.test(text)) return null;
   const props = [];
   for (const decl of text.split(";")) {
     const m = /^\s*([\w-]+)\s*:/.exec(decl);
@@ -513,31 +516,123 @@ function indexCssSubjects(blocks) {
   return index;
 }
 
+const STATE_PSEUDO_RE =
+  /:(?:hover|focus(?:-visible|-within)?|active|checked|disabled|enabled|target|open|popover-open|modal|fullscreen|invalid|valid|user-invalid|user-valid|placeholder-shown|indeterminate|autofill|read-only|required|state|has)(?![\w-])/i;
+const STATE_CLASS_RE =
+  /\.(?:(?:is|has|was)-[\w-]+|(?:[\w-]*[-_])?(?:open(?:ed)?|closed?|(?:in)?active|show(?:n|ing)?|visible|invisible|hid(?:e|den)|expanded|collaps(?:e|ed|ing)|selected|checked|disabled|enabled|current|pressed|toggled|dragging|loading|loaded|enter(?:ing|ed)?|exit(?:ing|ed)?|leav(?:e|ing)|in|out|on|off|scrolled|sticky|stuck|hover(?:ed)?|focus(?:ed)?|dark|light|error|success))(?![\w-])/i;
+
+/** The last compound of every branch of a rule's selector, with the branch itself. */
+const cssSubjectsOf = (blk) => splitTopLevelCommas(blk.resolvedSelector || blk.selector || "").map((branch) => ({ text: normSelector(branch), ...selectorSubject(branch) }));
+
 /**
- * The properties that the state rules of a rule's element change (`.card:hover`, `.card.is-open`, `.nav:hover .card`),
- * as `{ props }`, or `{ reason }` when they do not tell what `transition: all` animates.
- * ponytail: rules of this file and the design system CSS only; a state set in another stylesheet is not seen, so the
- * dry run is worth a look. Reading every stylesheet of the target would close it.
+ * The rules that may style the element of `subject` too. `sure`: the subject holds everything `subject` names
+ * (`.card:hover`, `.nav .card.wide`). The others share a class with it, are a variant by name (`.btn-primary`,
+ * `.menu--open` for `.btn`, `.menu`) or by a class list of the markup.
  */
-function cssStateProps(blk, index) {
-  const states = new Map();
-  for (const branch of splitTopLevelCommas(blk.resolvedSelector || blk.selector)) {
-    const base = selectorSubject(branch);
-    const text = normSelector(branch);
-    const rarest = base.simples.map((x) => index.get(x) || []).sort((x, y) => x.length - y.length)[0] || [];
-    for (const e of rarest) {
-      if (e.text !== text && e.pseudoElement === base.pseudoElement && base.simples.every((x) => e.simples.includes(x))) states.set(e.order, e.block);
+function sameElementRules(subject, css) {
+  const { simples, pseudoElement } = subject;
+  const names = simples.filter((x) => !/^[a-z]/i.test(x));
+  const tag = simples.find((x) => /^[a-z]/i.test(x));
+  const keys = new Set(names.length > 0 ? names : simples);
+  for (const name of names) {
+    if (!name.startsWith(".")) continue;
+    for (const key of css.index.keys()) if (key.startsWith(name) && /^(?:-|_(?!_))/.test(key.slice(name.length))) keys.add(key);
+    for (const co of css.coClasses.get(name) || []) keys.add(co);
+  }
+  const found = new Map();
+  for (const key of keys) {
+    for (const e of css.index.get(key) || []) {
+      const eTag = e.simples.find((x) => /^[a-z]/i.test(x));
+      if (e.pseudoElement !== pseudoElement || (tag && eTag && tag !== eTag)) continue;
+      found.set(e, { ...e, sure: simples.every((x) => e.simples.includes(x)) });
     }
   }
+  return [...found.values()].sort((a, b) => a.order - b.order);
+}
+
+/**
+ * The properties that change in the states of the elements of `subjects` (`.card:hover`, `.card.is-open`,
+ * `.nav:hover .card`, `.card--open`, `@starting-style`), as `{ props }`, or `{ reason }` when the rules do not tell
+ * what `transition: all` animates.
+ * ponytail: reads the stylesheets of the target and the design system CSS; for one file as the target, the others are
+ * not seen. A state that only a script sets is never seen, which is why USUAL_STATE_PROPS is always in the list.
+ */
+function cssStateProps(subjects, css) {
   const props = new Set();
-  for (const [, state] of [...states].sort((x, y) => x[0] - y[0])) {
-    const own = declaredCssProps(state.body);
-    if (!own) return { reason: "a state rule sets a custom property or a mixin, so what the transition animates is not known; list the properties by hand" };
-    for (const p of own) props.add(p);
+  let hasState = false;
+  for (const subject of subjects) {
+    for (const e of sameElementRules(subject, css)) {
+      const isOwn = e.text === subject.text;
+      const extraClass = e.sure && !isOwn && e.simples.length > subject.simples.length;
+      const isState = e.block.inStartingStyle || extraClass || STATE_PSEUDO_RE.test(e.text) || STATE_CLASS_RE.test(e.text) || /\[/.test(e.text) || e.simples.some((x) => /--/.test(x) && !subject.simples.includes(x));
+      // A rule for the same element in another place (`.toolbar .card`) may be a state or not: counted, but no evidence.
+      if (!isState && (isOwn || !e.sure)) continue;
+      const own = declaredCssProps(e.block.body);
+      if (!own) {
+        if (!isState) continue;
+        return { reason: "a state rule sets a custom property or a mixin, so what the transition animates is not known; list the properties by hand" };
+      }
+      hasState ||= isState && own.length > 0;
+      for (const p of own) props.add(p);
+    }
   }
-  if (props.size === 0) return { reason: "no state rule in this file shows what the transition animates; list the properties by hand" };
+  const layoutProp = [...props].find((p) => /^(?:width|height|top|left)$/.test(p));
+  if (layoutProp) return { reason: `a state rule changes ${layoutProp}, which should not be animated; fix by hand` };
+  if (!hasState) return { props, reason: "no state rule shows what the transition animates; list the properties by hand" };
   return { props };
 }
+
+/** The usual properties and those the state rules change, without a longhand that a shorthand in the list covers. */
+function transitionPropList(props) {
+  const names = [...new Set([...USUAL_STATE_PROPS, ...props])];
+  return names.filter((n) => !["background", "border"].some((short) => n === `${short}-color` && props.has(short)));
+}
+
+/** The CSS rules of the files of the target, by the last compound of their selectors, and the classes its markup uses together. */
+function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
+  const blocks = [...externalCssBlocks];
+  const classLists = new Set();
+  for (const { full } of uiFiles) {
+    let raw = null;
+    try {
+      if (maxFileBytes > 0 && statSync(full).size > maxFileBytes) continue;
+      raw = decodeSourceBytes(readFileSync(full));
+    } catch {
+      continue; // The scan reports a file that cannot be read.
+    }
+    if (raw === null) continue;
+    if (/\.(?:css|scss|pcss|postcss|less)$/i.test(full)) {
+      blocks.push(...extractCssRuleBlocks(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true })));
+      continue;
+    }
+    const opts = markupOptsFor(full);
+    if (/<style\b/i.test(raw)) {
+      for (const blk of extractRealStyleBlocks(maskCommentPositions(raw, opts), null, opts)) {
+        blocks.push(...extractCssRuleBlocks(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text));
+      }
+    }
+    for (const m of raw.matchAll(/\bclass(?:Name)?\s*=\s*\{?\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)/g)) {
+      classLists.add(m[1] ?? m[2] ?? m[3]);
+    }
+  }
+  const index = indexCssSubjects(blocks);
+  const coClasses = new Map();
+  for (const text of classLists) {
+    const list = text.split(/\s+/).map((c) => `.${c}`).filter((c) => index.has(c));
+    for (const c of list) {
+      if (!coClasses.has(c)) coClasses.set(c, new Set());
+      for (const other of list) if (other !== c) coClasses.get(c).add(other);
+    }
+  }
+  return { index, coClasses };
+}
+
+/** Appends the comments of `rawSlice` that `replacement` lost. */
+const keepComments = (rawSlice, replacement) => [replacement, ...(rawSlice.match(/\/\*[^]*?\*\//g) || [])].join(" ");
+
+// A style that an expression sets, or a size in the style attribute, which a script is likely to change (a progress bar).
+const RUN_TIME_STYLE_RE =
+  /\s(?:style\s*=\s*(?:\{|"[^"]*[{<]|'[^']*[{<]|"(?:[^"]*[;\s])?(?:max-|min-)?(?:width|height|top|left|right|bottom)\s*:|'(?:[^']*[;\s])?(?:max-|min-)?(?:width|height|top|left|right|bottom)\s*:)|(?:v-bind|x-bind)?:style\b|(?:v-bind|x-bind)\s*=\s*["'][^"'>]*\bstyle\b|style:[\w-]|\{\s*style\s*\}|\[(?:style|ngStyle)\b)/;
 
 const TW_NON_STATE_VARIANT_RE = /^(?:(?:max-|min-)?(?:sm|md|lg|xl|2xl|3xl)|(?:min|max)-\[.*|@.*|supports-.*|print|portrait|landscape|rtl|ltr|motion-(?:safe|reduce)|contrast-(?:more|less))$/i;
 // Variants that style something else than the element: a pseudo-element or a descendant.
@@ -554,9 +649,11 @@ function twCoreProp(core) {
   if (TW_IGNORED_CORE_RE.test(c)) return "";
   const arb = /^\[([a-z-]+):/.exec(c);
   if (arb) return arb[1].startsWith("--") ? null : UNTRANSITIONED_PROP_RE.test(arb[1]) ? "" : arb[1];
+  if (/^text-shadow(?:-|$)/.test(c)) return "text-shadow";
+  if (/^bg-(?:size|position)-/.test(c)) return null;
   const colored = /^(bg|text|border|decoration|fill|stroke)-(.+)$/.exec(c);
   if (colored) {
-    const isColor = colored[2].startsWith("[") ? /^\[(?:color:|#|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\()/i.test(colored[2]) : !TW_NON_COLOR_VALUE_RE.test(colored[2]);
+    const isColor = /^[[(]/.test(colored[2]) ? /^[[(](?:color:|#|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\()/i.test(colored[2]) : !TW_NON_COLOR_VALUE_RE.test(colored[2]);
     return isColor ? TW_COLOR_PREFIX_PROPS[colored[1]] : null;
   }
   if (/^opacity-/.test(c)) return "opacity";
@@ -588,13 +685,14 @@ function twTransitionUtility(transitionToken, tokens, switched = [], cssProps = 
     if (prop) props.add(prop);
   }
   if (props.size === 0) return { reason: "no state variant (hover:, data-[state]: ...) shows what the transition animates; replace transition-all by hand" };
-  if ([...props].every((p) => TW_COLOR_PROPS.has(p))) return { utility: "transition-colors" };
   const other = [...props].find((p) => !TW_DEFAULT_PROPS.has(p));
-  return other ? { reason: `a state changes ${other}, which neither transition-colors nor transition animates; list the properties by hand` } : { utility: "transition" };
+  return other ? { reason: `a state changes ${other}, which the transition utility does not animate; list the properties by hand` } : { utility: "transition" };
 }
 
 // A box that is `100vw` wide and moved sideways reaches out of its parent on purpose: `100%` would leave it off-center.
-const FULL_BLEED_REASON = "full-bleed box (100vw with an offset, a transform or absolute position): 100% would move or shrink it; fix by hand";
+// So does a slide, whose parent is a track wider than the page.
+const FULL_BLEED_REASON = "full-bleed box or slide (100vw with an offset, a transform, absolute position or no shrinking): 100% would move or resize it; fix by hand";
+const WIDE_TRACK_RE = /(?<![\w.])(?:[2-9]\d\d|\d{4,})(?:\.\d+)?[dsl]?v(?:w|i)\b|(?:^|[\s;{"'])(?:min-)?width\s*:\s*(?:[2-9]\d\d|\d{4,})(?:\.\d+)?%|100vw\s*\*|\*\s*100vw/i;
 function isFullBleedCss(bodies) {
   return bodies.some((body) =>
     topLevelCssDeclText(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body)))
@@ -607,6 +705,11 @@ function isFullBleedCss(bodies) {
         if (/\d(?:d|s|l)?v(?:w|i)\b/.test(val)) return true;
         if (/^margin/.test(prop)) return /(?:^|[\s(])-|calc\(/.test(val);
         if (/^(?:left|right|inset|inset-inline.*|transform|translate)$/.test(prop)) return !/^(?:0(?:px)?|none|auto|\s)+$/.test(val);
+        if (prop === "flex-shrink") return /^0(?:\.0+)?(?![\d.])/.test(val);
+        if (prop === "flex") return /^(?:none|[\d.]+\s+0(?![\d.]))/.test(val);
+        if (prop === "scroll-snap-align") return !val.startsWith("none");
+        if (prop === "float") return !val.startsWith("none");
+        if (prop === "display") return val.startsWith("inline");
         return prop === "position" && val.startsWith("absolute");
       })
   );
@@ -615,7 +718,7 @@ const isFullBleedTw = (tokens) =>
   tokens.some((tok) => {
     const core = splitTwTokenParts(tok).core;
     if (isTw100vwCore(core)) return false;
-    return /^(?:-(?:m|mx|ml|mr|ms|me|left|right|start|end|inset|inset-x)-|(?:left|right|start|end|inset|inset-x)-(?!0$|auto$)|-?translate-(?!y-)|absolute$)/.test(core) || /\dvw\b/.test(core);
+    return /^(?:-(?:m|mx|ml|mr|ms|me|left|right|start|end|inset|inset-x)-|(?:left|right|start|end|inset|inset-x)-(?!0$|auto$)|-?translate-(?!y-)|absolute$|(?:flex-)?shrink-0$|flex-none$|flex-\[(?:none|[\d.]+_0_)|snap-(?:start|center|end)$|float-(?!none$)|inline-(?:block|flex|grid)$)/.test(core) || /\dvw\b/.test(core);
   });
 
 function isSimpleFocusSelector(sel) {
@@ -1216,6 +1319,8 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isCachedSafeForOutlineNone(oEff, other)) {
       return true;
     }
+    // `.btn:focus { outline: 0; background: #eee }` is not reported, so its outline removal stays and wins over an added rule.
+    if (/background/i.test(other.body) && hasFocusBackgroundIndicator(other.body, oEff, sliceBlkSet.has(other) ? blocks : allCandidateBlocks, other)) return true;
     return isBlockUnfixableOutlineRemoval(other);
   };
   const persistentOverrideCache =
@@ -2320,6 +2425,18 @@ function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
   return [attrStart, wsRightEnd];
 }
 
+const memo = (make) => {
+  let value;
+  return () => (value ??= make());
+};
+const markupOptsFor = (absFile) => ({
+  filePath: absFile,
+  isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(absFile),
+  braceExprs: !/\.(?:html?|vue)$/i.test(absFile),
+  mustacheExprs: /\.vue$/i.test(absFile),
+  isAstro: /\.astro$/i.test(absFile),
+});
+
 function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000, fixOpts = {}) {
   const fileCap = maxFileBytes === 0 ? Infinity : typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
   const fileSt = statSync(absFile);
@@ -2353,15 +2470,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const raw = decodedRaw;
   const ext = extname(absFile).toLowerCase();
   const isStyle = ext === ".css" || ext === ".scss" || ext === ".pcss" || ext === ".postcss";
-  const markupOpts = isStyle
-    ? null
-    : {
-        filePath: absFile,
-        isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(absFile),
-        braceExprs: !/\.(?:html?|vue)$/i.test(absFile),
-        mustacheExprs: /\.vue$/i.test(absFile),
-        isAstro: /\.astro$/i.test(absFile),
-      };
+  const markupOpts = isStyle ? null : markupOptsFor(absFile);
   const cleanComments = maskCommentPositions(raw, isStyle ? { filePath: absFile, allowJsx: false, isCssOnly: true } : markupOpts || {});
 
   // Less and MDX are checked through a projection (Less as SCSS, MDX as Astro markup) but never edited.
@@ -2461,8 +2570,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     })),
   }));
   const allDocBlocks = parsedSlices.flatMap((p) => p.cssBlocks);
-  let cssSubjectIndex = null;
-  const cssSubjects = () => (cssSubjectIndex ??= indexCssSubjects([...allDocBlocks, ...(externalCssBlocks || [])]));
+  const { targetCss } = fixOpts;
+  const inWideTrack = memo(() => WIDE_TRACK_RE.test(cleanComments));
+  const isFullBleed = (subjects) => inWideTrack() || isFullBleedCss(subjects.flatMap((x) => sameElementRules(x, targetCss())).map((e) => e.block.body));
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
@@ -2583,10 +2693,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const impM = /\s*!\s*important$/i.exec(val);
             const imp = impM ? " !important" : "";
             const cleanVal = (impM ? val.slice(0, impM.index) : val).trim();
-            const states = cssStateProps(blk, cssSubjects());
-            const layoutProp = [...(states.props || [])].find((p) => /^(?:width|height|top|left)$/.test(p));
-            stateReason = states.reason || (layoutProp && `a state rule changes ${layoutProp}, which should not be animated; fix by hand`) || null;
-            const names = [...(states.props || [])];
+            const states = cssStateProps(cssSubjectsOf(blk), targetCss());
+            stateReason = states.reason || null;
+            const names = transitionPropList(states.props || new Set());
             if (stateReason) {
               // Listed as manual below.
             } else if (prop === "transition-property" && /^all$/i.test(cleanVal)) {
@@ -2595,7 +2704,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               // Implicit all (`transition: 0.2s ease`, no property named) is the same defect: the scanner flags it too.
               const allMatch = /^all(?:\s+(.+))?$/i.exec(cleanVal) || (!/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(stripCssParens(cleanVal)) ? [cleanVal, cleanVal] : null);
               if (allMatch) {
-                const rest = allMatch[1] ? allMatch[1].trim() : "";
+                const rest = allMatch[1] ? allMatch[1].trim().replace(/\s+/g, " ") : "";
                 if (!rest) {
                   replacement = `transition-property: ${names.join(", ")}${imp}`;
                 } else if (splitTopLevelCommas(rest).length === 1) {
@@ -2608,10 +2717,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             edits.push({
               start: mAbsStart,
               end: mAbsTrimEnd,
-              replacement,
+              replacement: keepComments(raw.slice(mAbsStart, mAbsTrimEnd), replacement),
               ruleId: "dsaf/no-transition-all",
               line: ln,
-              summary: "Replace transition all with the properties its state rules change",
+              summary: "Replace transition all with the usual properties and those its state rules change",
             });
           } else {
             skipped.push({
@@ -2639,13 +2748,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const tailTrim = (m[3] || "").trim();
           const rawMatchSlice = raw.slice(mAbsStart, mAbsEndFull);
           const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
-          if (isFullBleedCss(allDocBlocks.filter((b) => (b.resolvedSelector || b.selector) === effSel).map((b) => b.body))) {
+          if (isFullBleed(cssSubjectsOf(blk))) {
             skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: FULL_BLEED_REASON });
           } else if (!hasDynamicInterp && (tailTrim === "" || /^!\s*important$/i.test(tailTrim))) {
             edits.push({
               start: mAbsStart,
               end: vwAbsEnd,
-              replacement: `${m[2]}: 100%`,
+              replacement: keepComments(raw.slice(mAbsStart, vwAbsEnd), `${m[2]}: 100%`),
               ruleId: "dsaf/no-100vw",
               line: ln,
               summary: `Replace ${m[2]}: 100vw with ${m[2]}: 100%`,
@@ -2755,11 +2864,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               const rawCore = raw.slice(rcS, rcE);
               const rawSuf = raw.slice(rsS, rsE);
               if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
-                const states = cssStateProps(blk, cssSubjects());
+                const states = cssStateProps(cssSubjectsOf(blk), targetCss());
                 const applied = scanTwTokensWithOffsets(`${prevApplyText} ${appText} ${afterApplyText}`).map((x) => x.tok);
-                const { utility, reason } = twTransitionUtility(tok, applied, [], states.props || []);
+                const { utility, reason } = states.reason && !states.props ? states : twTransitionUtility(tok, applied, [], states.props);
                 if (!utility) {
-                  skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason: /custom property or a mixin/.test(states.reason || "") ? states.reason : reason });
+                  skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason });
                   continue;
                 }
                 edits.push({
@@ -2794,8 +2903,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               const rawSuf = raw.slice(rsS, rsE);
               const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
               const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
-              const sameSelBodies = allDocBlocks.filter((b) => (b.resolvedSelector || b.selector) === effSel).map((b) => b.body);
-              if (isFullBleedTw(appTokens.map((x) => x.tok)) || isFullBleedCss(sameSelBodies)) {
+              if (isFullBleedTw(appTokens.map((x) => x.tok)) || isFullBleed(cssSubjectsOf(blk))) {
                 skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: FULL_BLEED_REASON });
               } else if (stdM) {
                 edits.push({
@@ -3344,10 +3452,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         : [];
     const siblingTokens = (span) =>
       scanTwTokensWithOffsets(maskTailwindQuotedContentPreservingLines(span.siblingClasses || "", "j", false, { preserveBracketQuotes: true })).map((x) => x.tok);
+    const openTags = memo(() => scanMarkupContexts(nonStyleClean, markupOpts)?.openTags || []);
     if (transLines.size > 0) {
       const seenTrans = new Set();
       // The open tags and the cva()/tv() calls: the classes inside one of them belong to one element.
-      const classUnits = (scanMarkupContexts(nonStyleClean, markupOpts)?.openTags || []).map((t) => ({ start: t.start, end: t.end, isTag: true }));
+      const classUnits = openTags().map((t) => ({ start: t.start, end: t.end, isTag: true }));
       for (const m of nonStyleClean.matchAll(/(?<![\w$.])(?:cva|tv)\b[^("'`]{0,200}\(/g)) {
         const open = m.index + m[0].length - 1;
         const close = findBalancedDelimEndSimple(nonStyleClean, open, "(", ")", false);
@@ -3388,7 +3497,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             from = u.end;
           }
           own += nonStyleClean.slice(from, unit.end);
-          if (/\s(?:style\s*=\s*\{|:style\s*=|v-bind:style\s*=|style:[\w-])/.test(own)) return null;
+          if (RUN_TIME_STYLE_RE.test(own)) return null;
           if (markupOpts.isMarkupSfc) for (const m of own.matchAll(/\sclass:([\w-]+)/g)) tokens.push(m[1]);
         }
         const sameExpr = new Set(spansIn.get(span.exprGroup));
@@ -3421,8 +3530,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(parts.core)) {
             const always = [...spanToks.map((x) => x.tok), ...siblingTokens(span)];
             const switched = switchedClassesOf(span)?.filter((x) => !always.includes(x));
+            const states = cssStateProps(always.filter((x) => targetCss().index.has(`.${x}`)).map((x) => ({ text: `.${x}`, simples: [`.${x}`], pseudoElement: "" })), targetCss());
             const { utility, reason } = switched
-              ? twTransitionUtility(tok, always, switched)
+              ? states.reason && !states.props ? states : twTransitionUtility(tok, always, switched, states.props)
               : { reason: "a style set at run time may change what the transition animates; replace transition-all by hand" };
             if (!utility) {
               skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason });
@@ -3469,7 +3579,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
           const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(parts.core);
           const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(parts.core);
-          if (isFullBleedTw([...scanTwTokensWithOffsets(decMap.text).map((x) => x.tok), ...siblingTokens(span)])) {
+          const classes = [...scanTwTokensWithOffsets(decMap.text).map((x) => x.tok), ...siblingTokens(span)];
+          const ownStyle = openTags().findLast((t) => t.start <= absOff && absOff < t.end);
+          if (
+            isFullBleedTw(classes) ||
+            isFullBleed(classes.filter((x) => targetCss().index.has(`.${x}`)).map((x) => ({ simples: [`.${x}`], pseudoElement: "" }))) ||
+            (ownStyle && /\sstyle\s*=[^]*\b(?:margin|left|right|inset|transform|translate)/i.test(nonStyleClean.slice(ownStyle.start, ownStyle.end)))
+          ) {
             skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: FULL_BLEED_REASON });
           } else if (stdM) {
             edits.push({
@@ -4475,6 +4591,7 @@ export function planFloorFixes(target = ".", options = {}) {
     }
   }
 
+  const targetCss = memo(() => readTargetCss(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000));
   const filePlans = [];
   const protectedSkipped = [];
   const manualSkipped = [];
@@ -4519,6 +4636,7 @@ export function planFloorFixes(target = ".", options = {}) {
       profile: options.profile,
       ruleSet: options.ruleSet,
       rtl: Boolean(options.rtl),
+      targetCss,
     });
     if (!plan) continue;
     if (plan.changed && lst.nlink > 1) {
@@ -4664,6 +4782,7 @@ export function writeFilePlans(plan, { backup = false } = {}) {
   const modified = [];
   const backups = [];
   const stale = [];
+  const failed = [];
   const pathExistsAnyType = (p) => {
     try {
       lstatSync(p);
@@ -4675,7 +4794,8 @@ export function writeFilePlans(plan, { backup = false } = {}) {
   };
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
-  const staleEntries = (fp, what) => fp.patches.map((p) => ({ file: fp.rel, ruleId: p.ruleId, line: p.line, reason: `${what} since planning; run dsaf fix again` }));
+  const unwritten = (fp, reason) => fp.patches.map((p) => ({ file: fp.rel, ruleId: p.ruleId, line: p.line, reason }));
+  const staleEntries = (fp, what) => unwritten(fp, `${what} since planning; run dsaf fix again`);
   // Preflight all targets for symlinks/hardlinks before creating any backup or mutating earlier files
   const present = plan.files.filter((fp) => {
     if (!pathExistsAnyType(fp.file)) {
@@ -4691,7 +4811,7 @@ export function writeFilePlans(plan, { backup = false } = {}) {
     }
     return true;
   });
-  for (const fp of present) {
+  const writeOne = (fp) => {
     let origBuf;
     let origMode = 0o644;
     const bFd = openSync(fp.file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
@@ -4706,10 +4826,11 @@ export function writeFilePlans(plan, { backup = false } = {}) {
     }
     if (!origBuf.equals(fp[PLANNED_FROM])) {
       stale.push(...staleEntries(fp, "file changed"));
-      continue;
+      return;
     }
+    let bakPath = null;
     if (backup) {
-      let bakPath = `${fp.file}.dsaf.bak`;
+      bakPath = `${fp.file}.dsaf.bak`;
       if (pathExistsAnyType(bakPath)) {
         const stamp = Date.now();
         let n = 0;
@@ -4719,12 +4840,25 @@ export function writeFilePlans(plan, { backup = false } = {}) {
         } while (pathExistsAnyType(bakPath));
       }
       writeFileSync(bakPath, origBuf, { flag: "wx", mode: origMode });
-      backups.push(bakPath);
     }
-    writeValidatedOutputFile(fp.file, fp.newContent, { label: fp.rel, rootDir: rootCheckBase });
+    try {
+      writeValidatedOutputFile(fp.file, fp.newContent, { label: fp.rel, rootDir: rootCheckBase });
+    } catch (err) {
+      if (bakPath) rmSync(bakPath, { force: true }); // A copy of a file that did not change.
+      throw err;
+    }
+    if (bakPath) backups.push(bakPath);
     modified.push({ file: fp.rel, patchesApplied: fp.patchCount, patches: fp.patches });
+  };
+  // A file that cannot be written (read-only directory, full disk) must not hide which files were, nor stop the rest.
+  for (const fp of present) {
+    try {
+      writeOne(fp);
+    } catch (err) {
+      failed.push(...unwritten(fp, `not written: ${err?.code || safeErr(err)}${backup ? " (the file or its backup)" : ""}`));
+    }
   }
-  return { modified, backups, stale };
+  return { modified, backups, stale, failed };
 }
 
 export function applyFloorFixes(target = ".", options = {}) {
@@ -4736,13 +4870,13 @@ export function applyFloorFixes(target = ".", options = {}) {
   const plan = planFloorFixes(effectiveTarget, options);
   if (options.dryRun) return plan;
 
-  const { modified, backups, stale } = writeFilePlans(plan, { backup: options.backup });
+  const { modified, backups, stale, failed } = writeFilePlans(plan, { backup: options.backup });
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
 
   const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
   const modifiedSet = new Set(modified.map((m) => m.file));
-  const postManualSkipped = [...plan.manualSkipped, ...stale].map((m) => ({
+  const postManualSkipped = [...plan.manualSkipped, ...stale, ...failed].map((m) => ({
     ...m,
     line: modifiedSet.has(m.file) ? m[postLineSym] ?? m.line : m.line,
   }));
@@ -4840,6 +4974,7 @@ export function applyFloorFixes(target = ".", options = {}) {
     manualSkipped: postManualSkipped,
     files: modified,
   };
+  if (failed.length > 0) resObj.filesNotWritten = [...new Set(failed.map((f) => f.file))];
   if (typeof requestedRemaining === "number") {
     Object.defineProperty(resObj, "requestedRemaining", { value: requestedRemaining, enumerable: false });
   }
@@ -5051,6 +5186,11 @@ async function runCli() {
       console.log(`DSAF_FIX v${FIX_VERSION} (APPLIED): beforeFloor=${out.beforeFloor} afterFloor=${out.afterFloor} filesModified=${out.filesModified} patchesApplied=${out.patchesApplied}`);
       printManualSkips(out.manualSkipped);
       printTokenFixSkips(out.manualSkipped);
+    }
+    if (out.filesNotWritten) {
+      console.error(`ERROR: ${out.filesNotWritten.length} file(s) could not be written: ${escCtl(out.filesNotWritten.join(", "))}. The other fixes were applied.`);
+      exitAfterStdoutFlush(3);
+      return;
     }
     const exitFailCount = values.rule?.length > 0 && typeof out.requestedRemaining === "number" ? out.requestedRemaining : out.afterFloor;
     exitAfterStdoutFlush(out.dryRun || exitFailCount === 0 ? 0 : 1);

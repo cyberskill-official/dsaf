@@ -1192,6 +1192,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.deepEqual(r14Bad.dtcg.skipped.map((s) => s.path), ["colors.on-surface", "colors.dark.canvas"]);
       const r14Lost = exportDesignMdDetailed('---\ncolors:\n  lost: "{colors.nope}"\n---\n', "dtcg", { markdown: true });
       assert.deepEqual([r14Lost.content.trim(), r14Lost.skipped.map((s) => s.reason)], ["{}", ["a reference that does not resolve"]]);
+      // R14-tokens-25: a reference that does not resolve is left out and named in each format and each category; an unsafe value still stops
+      const r14Ref = '---\nname: A\ncolors:\n  primary: "#3b82f6"\n  bad: "{colors.missing}"\nspacing: { sm: 8px, x: "{spacing.nope}" }\nrounded: { m: "calc({rounded.nope} * 2)" }\ntypography:\n  body: { fontSize: "{sizes.none}" }\n---\n# A\n';
+      for (const format of ["dtcg", "css", "tailwind-v4"]) {
+        const { content, skipped } = exportDesignMdDetailed(r14Ref, format, { markdown: true });
+        assert.deepEqual(skipped.map((s) => s.path), ["colors.bad", "spacing.x", "rounded.m", "typography.body.fontSize"], `R14-tokens-25: ${format}`);
+        assert.ok(content.includes("#3b82f6") && content.includes("8px") && !/nope|none|missing/.test(content), `R14-tokens-25: ${format}: ${content}`);
+      }
+      assert.throws(() => exportDesignMdDetailed(r14Ref.replace("{spacing.nope}", "{spacing.nope}; } body { color: red"), "css", { markdown: true }), /unsafe CSS delimiters/);
       const r14BadCli = spawnSync(process.execPath, [selfScript, "export", r14Bad.p, "--format", "dtcg"], { encoding: "utf8" });
       assert.equal(r14BadCli.status, 1);
       assert.match(r14BadCli.stderr, /not exported: colors\.on-surface = #zzzzzz/);

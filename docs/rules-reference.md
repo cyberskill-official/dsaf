@@ -1208,10 +1208,13 @@ autoFocus / autofocus attribute unexpectedly moves user focus on mount.
 - **Configure:** `"rules": { "dsaf/a11y-no-autofocus": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/a11y-no-autofocus/invalid/dynamic.jsx`):
+Invalid (`tests/rules/a11y-no-autofocus/invalid/beside-popover.html`):
 
-```jsx
-export const A = ({ first }) => <input aria-label="Name" autoFocus={first} />;
+```html
+<!-- expect: 1 -->
+<button popovertarget="find">Find</button>
+<div id="find" popover><p>Results</p></div>
+<label>Search <input autofocus></label>
 ```
 
 Valid (`tests/rules/a11y-no-autofocus/valid/bound-false.vue`):

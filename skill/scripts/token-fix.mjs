@@ -9,7 +9,7 @@
  *      Tailwind `@theme`), to a static color: a token that a theme block, media query, inline style or script
  *      redefines can equal the literal in one theme and differ in another. A token of another file is written as
  *      `var(--token, <literal>)`, since that file may not be loaded on the same page, and a `:host` token only counts
- *      in the file that defines it;
+ *      in the file that defines it. A `:root` in a Vue `<style scoped>` matches nothing and does not count;
  *   4. the literal is a value component of a real property declaration in a stylesheet or a `<style>` block, outside
  *      strings, comments, `url()`, `var()` fallbacks, token or theme blocks, and arguments of functions other than
  *      CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` (Sass/Less functions such as `darken()`,
@@ -560,6 +560,9 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       if (b.prelude.startsWith("@") && !TRANSPARENT_AT_RULE_RE.test(b.prelude)) {
         return `inside ${b.prelude.split(/[\s({]/)[0]}`;
       }
+      // CSS Modules: JavaScript receives these values as text and cannot use a var().
+      const icss = /^:(?:export|import)\b/i.exec(b.prelude);
+      if (icss) return `inside ${icss[0]}, whose values JavaScript reads`;
     }
     if (!stack.some((b) => !b.prelude.startsWith("@"))) return "not inside a style rule";
     if (/:\s*$/.test(stack[stack.length - 1].prelude)) return "Sass nested property";
@@ -1128,6 +1131,10 @@ export function tokenFixTokenVerdict({ names, literal, file, defsOf, scriptDefsO
   if (!isGlobalTokenScope(def.scope)) {
     const shownScope = String(def.scope || "").split("\u0001").join(" > ") || "(top level)";
     return { safe: false, token, reason: `${token} is defined only under \`${shownScope}\`, not :root` };
+  }
+  // Svelte adds its scoping class to `html`, so the rule matches nothing; it leaves `:root` alone.
+  if (/\.svelte$/i.test(def.file || "") && /(?:^|[,\u0001])\s*html\s*(?:,|$)/i.test(def.scope)) {
+    return { safe: false, token, reason: `${token} is defined under html in a Svelte style block, which does not reach the page` };
   }
   if (!isStaticColor(def.value)) {
     return { safe: false, token, reason: `${token} is not a static color (${String(def.value).slice(0, 40)})` };

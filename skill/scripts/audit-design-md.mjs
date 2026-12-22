@@ -3470,8 +3470,20 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
   return lines.join("\n");
 }
 
+const UNRESOLVED_REF_RE = /\{[^{};\\]+\}/g;
+const hasUnresolvedRef = (v) => (Array.isArray(v) ? v : [v]).some((x) => typeof x === "string" && x.search(UNRESOLVED_REF_RE) !== -1);
 /** Why an entry of buildModeColorEntries cannot be exported, or null. */
-const colorExportProblem = (entry) => entry.problem || (/\{[^{}]+\}/.test(entry.raw) ? "a reference that does not resolve" : null);
+const colorExportProblem = (entry) => entry.problem || (hasUnresolvedRef(entry.raw) ? "a reference that does not resolve" : null);
+
+/** The leaves of `spacing`, `rounded` or `typography` that an export writes. */
+const exportableLeaves = (category) => flattenTokenLeaves(category).filter((e) => !hasUnresolvedRef(e.value));
+/** The entries of those that it leaves out. */
+const listUnexportedLeaves = (parsed) =>
+  ["spacing", "rounded", "typography"].flatMap((name) =>
+    flattenTokenLeaves(parsed[name])
+      .filter((e) => hasUnresolvedRef(e.value))
+      .map((e) => ({ path: `${name}.${e.key}`, value: safeToString(e.value).slice(0, 80), reason: "a reference that does not resolve" }))
+  );
 
 /** The `colors` entries an export leaves out, with the reason: a build must not ship them, nor lose them unnoticed. */
 function listUnexportedColors(parsed, rawText) {
@@ -3542,21 +3554,21 @@ function buildDesignMdExportObj(parsed) {
     }
   }
   const spacingGroup = {};
-  for (const { key: k, value: v } of flattenTokenLeaves(parsed.spacing)) {
+  for (const { key: k, value: v } of exportableLeaves(parsed.spacing)) {
     setNested(spacingGroup, normalizeKeySegs(k), {
       $type: "dimension",
       $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
     });
   }
   const roundedGroup = {};
-  for (const { key: k, value: v } of flattenTokenLeaves(parsed.rounded)) {
+  for (const { key: k, value: v } of exportableLeaves(parsed.rounded)) {
     setNested(roundedGroup, normalizeKeySegs(k), {
       $type: "dimension",
       $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
     });
   }
   const typoGroup = {};
-  for (const { key: k, value: v } of flattenTokenLeaves(parsed.typography)) {
+  for (const { key: k, value: v } of exportableLeaves(parsed.typography)) {
     const low = k.toLowerCase();
     const $type = low.includes("weight") ? "fontWeight" : low.includes("font") ? "fontFamily" : "dimension";
     setNested(typoGroup, normalizeKeySegs(k), {
@@ -3575,13 +3587,13 @@ function buildDesignMdExportObj(parsed) {
 
 /**
  * Compile `DESIGN.md` tokens into W3C DTCG JSON (`dtcg`), CSS Custom Properties (`css`),
- * or Tailwind CSS v4 `@theme` (`tailwind-v4`). Colors that are not usable are left out; exportDesignMdDetailed names them.
+ * or Tailwind CSS v4 `@theme` (`tailwind-v4`). Colors that are not usable and references that do not resolve are left out; exportDesignMdDetailed names them.
  */
 export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {}) {
   return exportDesignMdDetailed(targetPathOrMarkdown, format, opts).content;
 }
 
-/** `exportDesignMd` as `{ content, skipped }`, where `skipped` lists each color left out as `{ path, value, reason }`. */
+/** `exportDesignMd` as `{ content, skipped }`, where `skipped` lists each value left out as `{ path, value, reason }`. */
 export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", opts = {}) {
   const effFormat = format === undefined || format === null ? "dtcg" : format;
   const cleanFmt = String(effFormat).trim().toLowerCase();
@@ -3592,7 +3604,7 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
     ? String(targetPathOrMarkdown || "")
     : readDesignMdBounded(resolveDesignMdTarget(targetPathOrMarkdown, opts));
   const parsed = parseDesignMd(rawText);
-  const skipped = listUnexportedColors(parsed, rawText);
+  const skipped = [...listUnexportedColors(parsed, rawText), ...listUnexportedLeaves(parsed)];
 
   if (cleanFmt === "dtcg") {
     return { content: JSON.stringify(buildDesignMdExportObj(parsed), null, 2) + "\n", skipped };
@@ -3623,21 +3635,24 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
     }
     return rawStr.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\${ch.charCodeAt(0).toString(16)} `);
   };
-  // cssVal runs on every color first, so an unsafe value still stops the export.
+  // cssVal runs on every value first, also on one that is left out, so an unsafe value still stops the export.
+  const checkSkipped = (v) => hasUnresolvedRef(v) && cssVal(safeToString(v).replace(UNRESOLVED_REF_RE, ""));
+  for (const name of ["spacing", "rounded", "typography"]) for (const e of flattenTokenLeaves(parsed[name])) checkSkipped(e.value);
   const colorLines = (bucket) =>
     [...(bucket?.map.entries() || [])]
+      .filter(([, e]) => checkSkipped(e.raw) === false)
       .map(([lowK, e]) => [e, `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`])
       .filter(([e]) => !colorExportProblem(e))
       .map(([, line]) => line);
   const lightColorLines = colorLines(lightBucket);
   const darkColorLines = colorLines(darkBucket);
-  const spacingLines = flattenTokenLeaves(parsed.spacing)
+  const spacingLines = exportableLeaves(parsed.spacing)
     .filter((e) => isCssExportScalar(e.value))
     .map((e) => `  --spacing-${toSlug(e.key)}: ${cssVal(e.value)};`);
-  const radiusLines = flattenTokenLeaves(parsed.rounded)
+  const radiusLines = exportableLeaves(parsed.rounded)
     .filter((e) => isCssExportScalar(e.value))
     .map((e) => `  --radius-${toSlug(e.key)}: ${cssVal(e.value)};`);
-  const typoLines = flattenTokenLeaves(parsed.typography)
+  const typoLines = exportableLeaves(parsed.typography)
     .filter((e) => isCssExportScalar(e.value))
     .map((e) => {
       const slug = toSlug(e.key);

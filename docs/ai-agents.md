@@ -55,7 +55,7 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 | `dsaf_tokens` | W3C Design Tokens validation, contrast parity, hardcoded colors, and grid drift | `target` |
 | `dsaf_adoption` | Design system component adoption percentage, property overrides, deprecated properties, and story coverage | `target` |
 | `dsaf_design_md` | Validate `DESIGN.md` frontmatter tokens, accessibility contrast, and 7-section completeness (pass `specOnly: true` to skip the DSAF extension checks) | `target` |
-| `dsaf_design_md_export` | Export `DESIGN.md` tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 `@theme`; `skipped` lists each color left out, with the reason | `target` |
+| `dsaf_design_md_export` | Export `DESIGN.md` tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 `@theme`; `skipped` lists each value left out (a color that is not usable, a reference that does not resolve), with the reason | `target` |
 | `dsaf_design_md_diff` | Semantically diff two `DESIGN.md` files for token and contrast regressions | `base`, `head` |
 | `dsaf_figma_diff` | Compare Defined tokens, Designed Figma variables, and Shipped runtime CSS | `tokens` + (`figma` or `runtime`) |
 | `dsaf_hook_check` | Fast Floor and Reflex static scanner (focus outlines, unnamed controls, ARIA mismatches); the token-scan rules (`dsaf/named-color`, `dsaf/off-grid-spacing`, `dsaf/off-scale-*`, `dsaf/tailwind-theme-contract`) run only in `dsaf_audit` and `dsaf_tokens` | `target` |

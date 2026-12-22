@@ -140,6 +140,10 @@
                 "null"
               ]
             },
+            "wcagContrastReason": {
+              "type": "string",
+              "description": "Why wcagContrast is null: an image, a gradient, a filter or another element is behind the text."
+            },
             "apcaLc": {
               "type": [
                 "number",

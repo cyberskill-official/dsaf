@@ -11329,9 +11329,14 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       hints: [`No visible element matched selector '${selector}'.`],
     };
   }
-  const fg = Array.isArray(s.fgRgb) && s.fgRgb.length >= 3 ? s.fgRgb : null;
-  const bg = Array.isArray(s.bgRgb) && s.bgRgb.length >= 3 ? s.bgRgb : null;
-  const contrastRatio = fg && bg ? colorKit.floor2(wcagContrast(fg, bg)) : null;
+  const fg = Array.isArray(s.fgRgb) && s.fgRgb.length >= 3 ? kitColor(s.fgRgb) : null;
+  const bg = Array.isArray(s.bgRgb) && s.bgRgb.length >= 3 ? kitColor(s.bgRgb) : null;
+  // What the page paints: the colors of the element and its ancestors with their alpha and opacity (`bgChain`, outermost first).
+  const chain = Array.isArray(s.bgChain) ? s.bgChain.map((n) => ({ bg: kitColor(n.bg), op: n.op })) : null;
+  const under = chain ? compositeIsolatedChain(chain, kitColor(s.canvasRgb || [255, 255, 255])) : bg;
+  const text = chain && fg ? compositeIsolatedChain(chain, kitColor(s.canvasRgb || [255, 255, 255]), (n) => colorKit.over(fg, n.bg)) : fg && bg && colorKit.over(fg, bg);
+  const contrastReason = s.contrastUnknown || null;
+  const contrastRatio = text && under && !contrastReason ? colorKit.floor2(colorKit.ratio(text, under)) : null;
   const fs = Number(s.fontSizePx) || 0;
   const lh = Number(s.lineHeightPx) || 0;
   const isLargeText = fs >= 24 || (fs >= 18.66 && Number(s.fontWeight || 400) >= 700);
@@ -11360,6 +11365,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       declarations: parsedDecls,
       before: {
         wcagContrast: beforeWcag,
+        ...(contrastReason ? { wcagContrastReason: contrastReason } : {}),
         fontSizePx: fs || null,
         lineHeightPx: lh || null,
         bbox: s.bbox || null,
@@ -11367,6 +11373,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       },
       after: {
         wcagContrast: afterWcag,
+        ...(opts.patchSample.contrastUnknown ? { wcagContrastReason: opts.patchSample.contrastUnknown } : {}),
         fontSizePx: afterRep.element?.typography?.fontSizePx ?? null,
         lineHeightPx: afterRep.element?.typography?.lineHeightPx ?? null,
         bbox: afterRep.element?.bbox || null,
@@ -11404,6 +11411,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
         color: s.color || null,
         backgroundColor: s.backgroundColor || null,
         wcagContrast: contrastRatio,
+        ...(contrastReason ? { wcagContrastReason: contrastReason } : {}),
         // Deprecated in dsaf-inspect/1: APCA is no longer computed; kept null until the next schema major removes the key.
         apcaLc: null,
       },
@@ -11458,21 +11466,57 @@ export async function inspectElement(page, selector = "", opts = {}) {
     }) || candidates[0];
     if (!el) return { raw: { found: false, selector: sel }, patchSample: null };
 
+    // The color that the browser paints behind a page without a background: it follows `color-scheme`.
+    const canvasProbe = document.createElement("span");
+    canvasProbe.style.cssText = "color:Canvas !important;display:none";
+    document.documentElement.appendChild(canvasProbe);
+    const canvasRgb = parseCol(getComputedStyle(canvasProbe).color);
+    canvasProbe.remove();
+
+    /** The backgrounds and opacities from the root to the element, and why their colors do not give the contrast, or null. */
+    const readBackdrop = (ownCs) => {
+      const nodes = [];
+      for (let cur = el; cur && cur.nodeType === 1; cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.().host || null) nodes.push(cur);
+      const styles = nodes.map((n) => getComputedStyle(n));
+      const layers = styles.map((c) => ({ bg: parseCol(c.backgroundColor), op: Number.parseFloat(c.opacity) }));
+      const nameOf = (n) => `<${n.tagName.toLowerCase()}>`;
+      const paintsImage = (c) => c.backgroundImage !== "none" && c.backgroundImage !== "";
+      const isSolid = (l) => l.bg[3] >= 0.999 && l.op >= 0.999;
+      let why = /\btext\b/.test(ownCs.webkitBackgroundClip || ownCs.backgroundClip || "") ? "the background is clipped to the text" : null;
+      for (let i = 0; i < nodes.length && !why; i++) {
+        const c = styles[i];
+        if (/(?:^|\s)(?!drop-shadow)[a-z-]+\(/.test(c.filter)) why = `a filter on ${nameOf(nodes[i])} changes the colors`;
+        else if (c.mixBlendMode !== "normal") why = `mix-blend-mode on ${nameOf(nodes[i])} changes the colors`;
+      }
+      // Nothing behind a solid layer shows, unless an ancestor's opacity lets all of it through.
+      for (let i = 0; i < nodes.length && !why; i++) {
+        if (paintsImage(styles[i])) why = `${/gradient\(/.test(styles[i].backgroundImage) ? "a gradient" : "an image"} on ${nameOf(nodes[i])} is behind the text`;
+        else if (isSolid(layers[i]) && layers.slice(i).every((l) => l.op >= 0.999)) break;
+        else if (layers[i].bg[3] > 0 && (styles[i].backdropFilter || "none") !== "none") why = `a backdrop-filter on ${nameOf(nodes[i])} changes the colors`;
+      }
+      const r = el.getBoundingClientRect();
+      const stack = why ? [] : el.getRootNode().elementsFromPoint?.(r.left + r.width / 2, r.top + r.height / 2) || [];
+      // An element that is no ancestor but lies behind: a positioned image, or a colored layer.
+      for (const n of stack.slice(stack.indexOf(el) + 1 || stack.length)) {
+        const at = nodes.indexOf(n);
+        if (at !== -1) {
+          if (isSolid(layers[at])) break;
+          continue;
+        }
+        const c = getComputedStyle(n);
+        if (/^(?:img|picture|video|canvas|svg|iframe|object)$/i.test(n.tagName) || n.ownerSVGElement || paintsImage(c) || parseCol(c.backgroundColor)[3] > 0) {
+          why = `${nameOf(n)} is behind the text and is not one of its ancestors`;
+          break;
+        }
+      }
+      return { bgChain: layers.reverse(), contrastUnknown: why };
+    };
     const captureSample = () => {
       const cs = getComputedStyle(el);
       const r = el.getBoundingClientRect();
-      let cur = el;
-      let resolvedBg = null;
-      while (cur && cur.nodeType === 1) {
-        const bg = parseCol(getComputedStyle(cur).backgroundColor);
-        if (bg && bg[3] >= 0.8) {
-          resolvedBg = [bg[0], bg[1], bg[2]];
-          break;
-        }
-        cur = cur.parentElement || (cur.getRootNode?.() instanceof ShadowRoot ? cur.getRootNode().host : null);
-      }
-      if (!resolvedBg) resolvedBg = [255, 255, 255];
-      const fg = parseCol(cs.color);
+      const { bgChain, contrastUnknown } = readBackdrop(cs);
+      const fill = cs.webkitTextFillColor;
+      const fg = parseCol(fill && fill !== "currentcolor" ? fill : cs.color);
       const customProps = {};
       for (let i = 0; i < cs.length && Object.keys(customProps).length < 24; i++) {
         const name = cs[i];
@@ -11503,8 +11547,10 @@ export async function inspectElement(page, selector = "", opts = {}) {
         fontWeight: cs.fontWeight,
         color: cs.color,
         backgroundColor: cs.backgroundColor,
-        fgRgb: fg ? [fg[0], fg[1], fg[2]] : null,
-        bgRgb: resolvedBg,
+        fgRgb: fg,
+        bgChain,
+        canvasRgb,
+        contrastUnknown,
         cssCustomProperties: customProps,
         ariaStates,
         isInteractive,
@@ -15958,11 +16004,12 @@ async function main() {
 /** The one-line `dsaf runtime --inspect` text summary; the selector and tag are escaped like the runtime report lines. */
 export function formatInspectTextLine(inspRes) {
   if (!inspRes?.found) return escCtl(`DSAF INSPECT ${escCtl(inspRes?.selector)}: NOT FOUND`);
-  const patchNote = inspRes.patchPreview
-    ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
-    : "";
+  const delta = inspRes.patchPreview?.delta.wcagContrast;
+  const patchNote = inspRes.patchPreview ? ` patchDeltaWCAG=${delta === null ? "n/a" : `${delta >= 0 ? "+" : ""}${delta}`}` : "";
+  const { wcagContrast, wcagContrastReason } = inspRes.element.colors;
+  const contrast = wcagContrast === null ? `n/a${wcagContrastReason ? ` (${escCtl(wcagContrastReason)})` : ""}` : `${wcagContrast}:1`;
   return escCtl(
-    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 hints=${inspRes.hints.length}${patchNote}`
+    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${contrast} hints=${inspRes.hints.length}${patchNote}`
   );
 }
 

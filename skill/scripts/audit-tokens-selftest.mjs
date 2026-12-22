@@ -6012,6 +6012,59 @@ export function runSelfTest({
         assert.equal(contrastOf({ syntax: { punctuation: col("#6b7280") }, bg: surfaces }).roleFindings.filter((f) => f.ruleId === "dsaf/token-syntax-contrast").length, 0, "R14-tokens-1: syntax colours are not drawn on bg.danger either");
       }
 
+      // R14-tokens-19: a text and the fill its name belongs to are always a pair, in the naming of each design system. Every
+      // text here is #ccc and every fill #fff, so the failing pairs are the pairs with evidence.
+      {
+        const pairsOf = (texts, fills) => {
+          const all = (names, value) => names.split(" ").map((path) => ({ path, value, type: "color" }));
+          const { failingPairs } = analyzeDtcgModesAndContrast([...all(texts, "#cccccc"), ...all(fills, "#ffffff")]).contrast;
+          return failingPairs.map((p) => `${p.fg}@${p.bg}`).sort();
+        };
+        const own = (names, fillOf) => names.split(" ").map((n) => `${n}@${fillOf(n)}`);
+        const page = (names, fills) => names.split(" ").flatMap((n) => fills.split(" ").map((f) => `${n}@${f}`));
+        const shad = "card popover primary secondary muted accent destructive sidebar sidebar-primary sidebar-accent";
+        const shadText = shad.replace(/\S+/g, "$&-foreground");
+        const camel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        const shadPage = page("foreground muted-foreground", "background card");
+        const m3 = "primary secondary tertiary error";
+        const m3Text = m3.replace(/\S+/g, "on-$& on-$&-container");
+        const surfaces = "surface surface-dim surface-bright surface-container-lowest surface-container-low surface-container surface-container-high surface-container-highest background";
+        for (const [system, texts, fills, want] of [
+          ["shadcn/ui", `foreground ${shadText}`, `background ${shad} border input ring chart-1 chart-2 sidebar-border sidebar-ring`, [...shadPage, ...own(shadText, (n) => n.replace("-foreground", ""))]],
+          ["shadcn/ui camelCase", camel(`foreground ${shadText}`), camel(`background ${shad}`), [...shadPage, ...own(shadText, (n) => n.replace("-foreground", ""))].map(camel)],
+          ["shadcn/ui nested", "card.foreground primary.foreground", "card.DEFAULT primary.DEFAULT", ["card.foreground@card.DEFAULT", "primary.foreground@primary.DEFAULT"]],
+          [
+            "Material 3",
+            `${m3Text} on-primary-fixed on-primary-fixed-variant on-surface on-surface-variant on-background inverse-on-surface`,
+            `${m3} ${m3.replace(/\S+/g, "$&-container")} primary-fixed primary-fixed-dim ${surfaces} surface-variant inverse-surface inverse-primary outline outline-variant scrim shadow`,
+            [
+              ...own(m3Text, (n) => n.slice(3)),
+              ...page("on-primary-fixed", "primary-fixed primary-fixed-dim"),
+              ...page("on-surface on-background", surfaces),
+              "on-primary-fixed-variant@primary-fixed", "on-surface-variant@surface-variant", "inverse-on-surface@inverse-surface",
+            ],
+          ],
+          ["Radix Themes", "accent-contrast gray-contrast", "accent-1 accent-3 accent-9 accent-10 gray-1 gray-9 accent-surface color-background color-panel-solid", ["accent-contrast@accent-9", "gray-contrast@gray-9"]],
+          [
+            "Primer",
+            "fgColor.default fgColor.muted fgColor.danger fgColor.onEmphasis button.danger.fgColor.rest",
+            "bgColor.default bgColor.inset bgColor.emphasis bgColor.danger-emphasis bgColor.danger-muted button.danger.bgColor.rest",
+            [...page("fgColor.default fgColor.muted fgColor.danger", "bgColor.default"), ...page("fgColor.onEmphasis", "bgColor.emphasis bgColor.danger-emphasis"), "button.danger.fgColor.rest@button.danger.bgColor.rest"],
+          ],
+          ["Carbon", "text-primary text-error text-inverse tag-color-red", "background background-inverse background-brand layer-01 tag-background-red tag-background-blue", ["text-primary@background", "text-error@background", "text-inverse@background-inverse", "tag-color-red@tag-background-red"]],
+          [
+            "Bootstrap",
+            "body-color secondary-color danger-text-emphasis card-color btn-color btn-hover-color",
+            "body-bg secondary-bg danger-bg-subtle card-bg btn-bg btn-hover-bg danger danger-border-subtle",
+            [...page("body-color secondary-color danger-text-emphasis", "body-bg card-bg"), "secondary-color@secondary-bg", "danger-text-emphasis@danger-bg-subtle", "card-color@card-bg", "btn-color@btn-bg", "btn-hover-color@btn-hover-bg"],
+          ],
+          ["MUI and others", "primary.contrastText success-content button-text on-badge brand-fg danger-text", "primary.main success button badge brand brand-bg danger", ["primary.contrastText@primary.main", "success-content@success", "button-text@button", "on-badge@badge", "brand-fg@brand-bg"]],
+          ["prefixed fill", "accentForeground primary-foreground", "background.accent accent primary background.primary", ["accentForeground@accent", "accentForeground@background.accent", "primary-foreground@primary"]],
+        ]) {
+          assert.deepEqual(pairsOf(texts, fills), want.sort(), `R14-tokens-19: ${system}`);
+        }
+      }
+
       // R14-tokens-2: a colour outside sRGB is measured by its luminance, not by its clipped hex.
       for (const [css, over, want, hex] of [
         ["color(display-p3 0 0.533 0)", "#000000", 4.4, [0, 139, 0]],

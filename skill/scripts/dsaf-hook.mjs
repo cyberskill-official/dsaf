@@ -17910,7 +17910,7 @@ function a11yGuardChain(nd) {
 function a11yInTransientSurface(nd) {
   for (let cur = nd; cur; cur = cur.parent) {
     if (cur.isNative) {
-      if (cur.tag === "dialog") return true;
+      if (cur.tag === "dialog" || cur.byBase.has("popover")) return true;
       const role = (getStaticStringAttr(cur.byBase.get("role")) || "").trim().toLowerCase();
       if (role === "dialog" || role === "alertdialog") return true;
       if (isAttrAriaTrue(cur.byBase.get("aria-modal"))) return true;
