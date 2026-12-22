@@ -11535,6 +11535,9 @@ export function topLevelCssDeclText(body) {
   return out;
 }
 function lastTopLevelBackgroundDecl(body) {
+  return memoSelectorCall(lastTopLevelBackgroundDeclUncached, String(body || ""));
+}
+function lastTopLevelBackgroundDeclUncached(body) {
   let win = null;
   for (const m of topLevelCssDeclText(body).matchAll(/(?<![a-zA-Z0-9_$@-])(background|background-color)\s*:\s*([^;{}]+)/gi)) {
     const imp = /!\s*important\b/i.test(m[2]);
@@ -12371,7 +12374,7 @@ function createFocusSelectorHelpers(focusScan) {
 // createFocusSafetyChecker helper: whether a later or covering rule replaces a suppressed outline with a visible
 // border, box-shadow or background indicator for one selector branch.
 function createBorderSuppressionResolver(focusScan) {
-  const { collapseFocusFv, collectOutlineTupleFromRawBody, combinedFocusBlocks, compareBlockOrder, compareCascadeLayerOrder, conditionsCover, createOutlineTupleState, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderBranchRecords, getTwFocusApplyKinds, notClausesCover, parseFocusMeta, selectorCoversBranchChain } = focusScan;
+  const { collapseFocusFv, collectOutlineTupleFromRawBody, combinedFocusBlocks, compareBlockOrder, compareCascadeLayerOrder, conditionsCover, createOutlineTupleState, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderBranchRecords, getTwFocusApplyKinds, notClausesCover, parseFocusMeta, selectorCoversBranchChain, externalBlockSet } = focusScan;
   // Candidate index for the cover search below. A candidate branch can only take part through its base selector equal to
   // the rule's base, or through selectorCoversBranchChain in either direction, and both directions first require
   // branchSubjectsCoversTarget between the two subject compounds. For two plain subjects (no :is()/:where(), not empty
@@ -12544,6 +12547,27 @@ function createBorderSuppressionResolver(focusScan) {
     for (const bi of [...out.keys()].sort((a, b) => a - b)) sorted.set(bi, [...out.get(bi)].sort((a, b) => a - b));
     return sorted;
   };
+  // A rule written twice in the same words (same selector, body, conditions and layer): the earlier copy sets nothing that
+  // the later one does not set again, as long as the rule in question is not between them. Without this, a stylesheet that
+  // repeats one selector n times reads n * n bodies.
+  let nextCopy = null;
+  const isRepeatedLater = (pos, blk) => {
+    if (!nextCopy) {
+      nextCopy = new Map();
+      const lastByKey = new Map();
+      const treeIds = new Map();
+      const inOrder = combinedFocusBlocks.map((b, i) => i).sort((a, b) => compareBlockOrder(combinedFocusBlocks[a], combinedFocusBlocks[b]) || a - b);
+      for (const i of inOrder) {
+        const { selectorStart, bodyStart, bodyEnd, docBodyStart, layerTree, ...same } = combinedFocusBlocks[i];
+        if (!treeIds.has(layerTree)) treeIds.set(layerTree, treeIds.size);
+        const key = JSON.stringify([externalBlockSet.has(combinedFocusBlocks[i]), treeIds.get(layerTree), same]);
+        if (lastByKey.has(key)) nextCopy.set(lastByKey.get(key), combinedFocusBlocks[i]);
+        lastByKey.set(key, i);
+      }
+    }
+    const next = nextCopy.get(pos);
+    return next !== undefined && next !== blk && next !== blk?._origBlk && compareBlockOrder(combinedFocusBlocks[pos], blk) > 0 === compareBlockOrder(next, blk) > 0;
+  };
   const getBorderSuppressionForRule = (selBranch, blk = null, srcBlk = null, isSubgroupCheck = false, opts = {}) => {
     const blkMeta = parseFocusMeta(selBranch, blk);
     const base = blkMeta.base;
@@ -12568,6 +12592,7 @@ function createBorderSuppressionResolver(focusScan) {
     }
     for (const candPos of candPositions) {
       const cand = combinedFocusBlocks[candPos];
+      if (!srcBlk && !excludeCandBlk && isRepeatedLater(candPos, blk)) continue;
       if (!conditionsCover(cand, blk)) continue;
       if (cand === blk || (blk?._origBlk && cand === blk._origBlk)) continue;
       if (excludeCandBlk && (cand === excludeCandBlk || (excludeCandBlk._origBlk && cand === excludeCandBlk._origBlk))) continue;
@@ -17034,7 +17059,8 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       const inner = src.slice(pos + 1, closeB).trim();
       // `<button {{ attrs }}>` (Jinja, Django, Handlebars, Liquid): the template writes attributes this file does not show.
       // So does a tag that writes text (`{% include "attrs.html" %}`, `{% render %}`), but not a condition or a loop.
-      if (inner.startsWith("...") || (!allowJsx && ((inner.startsWith("{") && inner.endsWith("}")) || TEMPLATE_WRITER_TAG_RE.test(inner)))) {
+      // So does `${attrs}` in a template literal or a FreeMarker page.
+      if (inner.startsWith("...") || src[pos - 1] === "$" || (!allowJsx && ((inner.startsWith("{") && inner.endsWith("}")) || TEMPLATE_WRITER_TAG_RE.test(inner)))) {
         hasSpread = true;
       } else if (A11Y_IDENT_EXPR_RE.test(inner)) {
         const lowerName = inner.toLowerCase();
@@ -18488,7 +18514,9 @@ function checkA11yNodes(a11yScan) {
 
     // 2. dsaf/a11y-html-has-lang
     if (tag === "html" && !hasSpread) {
-      if (!hasNonEmptyOrDynamicAttr(byBase.get("lang")) && !hasNonEmptyOrDynamicAttr(byBase.get("xml:lang"))) {
+      // `<html @Model.Attrs>`, `<html @Html.Raw(x)>`: Razor writes attributes here. `@click="…"` has a value.
+      const isWritten = isHtmlDocFile && nd.attrs.some((a) => a.kind === "boolean" && a.rawName[0] === "@");
+      if (!isWritten && !hasNonEmptyOrDynamicAttr(byBase.get("lang")) && !hasNonEmptyOrDynamicAttr(byBase.get("xml:lang"))) {
         pushA11y(nd, "dsaf/a11y-html-has-lang", "`<html>` element is missing a non-empty `lang` attribute.");
       }
     }
@@ -18862,7 +18890,8 @@ function checkA11yNodes(a11yScan) {
           a11yScan.prevHeadingScope = scopeKey;
           a11yScan.prevHeadingLevel = 0;
         }
-        if (a11yScan.prevHeadingLevel > 0 && headingLevel - a11yScan.prevHeadingLevel > 1) {
+        const from = a11yScan.prevHeadingEnd;
+        if (a11yScan.prevHeadingLevel > 0 && headingLevel - a11yScan.prevHeadingLevel > 1 && !a11yScan.contentFromElsewhere().some((w) => w.at >= from && w.at < nd.start)) {
           pushA11y(
             nd,
             "dsaf/a11y-heading-order",
@@ -18870,6 +18899,7 @@ function checkA11yNodes(a11yScan) {
           );
         }
         a11yScan.prevHeadingLevel = headingLevel;
+        a11yScan.prevHeadingEnd = Math.max(nd.end, nd.closeEnd);
       }
     }
   }
@@ -18940,36 +18970,79 @@ function isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDo
   return checkStrippedTextOrExpr(chars.join(""));
 }
 
+// Text in these gets no landmark or heading from what is written into it.
+const A11Y_TEXT_PARENT_RE = /^(?:h[1-6]|p|span|a|button|label|li|dt|dd|td|th|option|title|em|strong|b|i|small|code|pre|svg)$/;
+const A11Y_LEAF_RE = /^(?:img|iframe|video|audio|picture|canvas|object|input|select|textarea)$/;
+const A11Y_NO_MAIN_PARENT_RE = /^(?:head|header|footer|nav|aside)$/;
+// Components that render their children only.
+const A11Y_WRAPPER_COMPONENT_RE = /^(?:(?:React\.)?(?:Fragment|Suspense|StrictMode|Profiler)|.*Provider|ng-container|ng-template|transition|keep-?alive|teleport)$/i;
+const A11Y_CHILD_SLOT_EXPR_RE = /\{\s*(?:[\w$.]*\b(?:children|slots?)\b|[\w$.]*\brender\w*|@(?:render|html)\b)/g;
+// What is left of a server template once its conditions and loops are gone writes text or markup.
+const A11Y_TEMPLATE_OUTPUT_RE = /\{[^\s{}]|\{\{|\[[[%]|<[%#@]|<\?(?!xml)|%[A-Za-z_][\w.]*%|(?<![\w."'])@@?[A-Za-z_(]/g;
+const A11Y_TEMPLATE_CONTROL_RE = /^(?:<%|<\?(?:php)?)[-_]?\s*(?:if|else|elsif|elseif|unless|for|foreach|while|case|switch|when|end\w*|\})/i;
+/**
+ * The places where content that this file does not show comes into the page: a component, a slot, `{children}`, an include
+ * or another output of a server template, an element that the server or a library fills. A page-level rule reports what is
+ * missing, so it has to leave these out. Sorted: { at, parent }, `parent` being the element around the place.
+ */
+function a11yContentFromElsewhere({ nodes, src, isServerHtml, includeAt }) {
+  const out = [];
+  for (const nd of nodes) {
+    if (nd.inRawScript || nd.inSvg) continue;
+    // `<body {{ attrs }}>` writes a class or a handler, not the role of the page's content.
+    const isRoleUnknown = !/^(?:html|head|body)$/.test(nd.tag) && (nd.hasSpread || nd.byBase.get("role")?.isDynamic);
+    const isFilled = isServerHtml && !nd.isVoid && !A11Y_LEAF_RE.test(nd.tag) && !A11Y_TEXT_PARENT_RE.test(nd.tag) && (isRoleUnknown || nd.attrs.some((a) => DOC_FILLED_ATTR_RE.test(a.lowerName)));
+    const isOpaque = nd.isCustomComponent && !A11Y_ICON_COMPONENT_RE.test(nd.rawTag) && !A11Y_WRAPPER_COMPONENT_RE.test(nd.rawTag);
+    if (isFilled || isOpaque || nd.tag === "slot") out.push({ at: nd.start, parent: nd.parent });
+  }
+  const parts = [];
+  let at = 0;
+  for (const nd of nodes) {
+    if (nd.start < at) continue;
+    const end = nd.isRawScriptTag ? Math.max(nd.end, nd.closeStart) : nd.end;
+    parts.push(src.slice(at, nd.start), " ".repeat(end - nd.start));
+    at = end;
+  }
+  let text = (parts.join("") + src.slice(at)).replace(/<\/[a-z][\w:.-]*\s*>|<body\b(?:[^<>]|<([?%])(?:(?!\1>)[\s\S])*\1>){0,2000}>/gi, (m) => " ".repeat(m.length));
+  if (isServerHtml) text = text.replace(TEMPLATE_STATEMENT_RE, (m) => ((m.startsWith("{%") ? TEMPLATE_WRITER_TAG_RE.test(m.slice(1)) : m[0] === "<" && !A11Y_TEMPLATE_CONTROL_RE.test(m)) ? m : " ".repeat(m.length)));
+  const places = [...(isServerHtml ? includeAt : []), ...[...text.matchAll(isServerHtml ? A11Y_TEMPLATE_OUTPUT_RE : A11Y_CHILD_SLOT_EXPR_RE)].map((m) => m.index)];
+  for (const pos of places) {
+    let lo = 0;
+    let hi = nodes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (nodes[mid].start <= pos) lo = mid + 1;
+      else hi = mid;
+    }
+    let parent = nodes[lo - 1] || null;
+    while (parent && !(pos >= parent.end && pos < parent.closeStart)) parent = parent.parent;
+    out.push({ at: pos, parent });
+  }
+  return out.filter(({ parent }) => !a11yHasAncestorTag(parent, A11Y_TEXT_PARENT_RE)).sort((a, b) => a.at - b.at);
+}
+function a11yHasAncestorTag(nd, tagRe) {
+  for (let p = nd; p; p = p.parent) if (p.isNative && tagRe.test(p.tag)) return true;
+  return false;
+}
+
 // dsaf/a11y-landmark-unique over one page's `<nav>` landmarks: flag the first unlabelled-or-duplicate one after the first.
 function reportNavLandmarkNames(navNodes, pushA11y) {
-  if (navNodes.length > 1) {
-    const seenNavLabels = new Set();
-    let flaggedNav = false;
-    for (const nav of navNodes) {
-      const lblAttr = nav.byBase.get("aria-label");
-      const lblByAttr = nav.byBase.get("aria-labelledby");
-      if (lblAttr?.isDynamic || lblByAttr?.isDynamic) continue;
-      const lbl = getStaticStringAttr(lblAttr);
-      const lblBy = getStaticStringAttr(lblByAttr);
-      const nameKey = lbl && lbl.trim() ? `l:${lbl.trim().toLowerCase()}` : lblBy && lblBy.trim() ? `id:${lblBy.trim()}` : "";
-      if (!nameKey || seenNavLabels.has(nameKey)) {
-        if (!flaggedNav) {
-          // Flag the 2nd+ unlabeled/duplicate navigation landmark
-          if (!nameKey && seenNavLabels.size === 0 && nav === navNodes[0]) {
-            seenNavLabels.add("");
-            continue;
-          }
-          pushA11y(
-            nav,
-            "dsaf/a11y-landmark-unique",
-            "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names."
-          );
-          flaggedNav = true;
-        }
-      } else {
-        seenNavLabels.add(nameKey);
-      }
+  const seen = [];
+  for (const nav of navNodes) {
+    const lblAttr = nav.byBase.get("aria-label");
+    const lblByAttr = nav.byBase.get("aria-labelledby");
+    const isDynamic = lblAttr?.isDynamic || lblByAttr?.isDynamic;
+    const lbl = isDynamic ? "" : (getStaticStringAttr(lblAttr) || "").trim().toLowerCase();
+    const lblBy = isDynamic ? "" : (getStaticStringAttr(lblByAttr) || "").trim();
+    const nameKey = lbl ? `l:${lbl}` : lblBy ? `id:${lblBy}` : "";
+    const guards = a11yGuardChain(nav);
+    // Of the branches of one condition only one is in the page, so they do not need different names.
+    const isWithNav = (n) => (!nameKey || n.nameKey === nameKey) && !n.guards.some((g) => guards.some((h) => a11yGuardsExclusive(g, h)));
+    if (!isDynamic && seen.some(isWithNav)) {
+      pushA11y(nav, "dsaf/a11y-landmark-unique", "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names.");
+      return;
     }
+    seen.push({ nameKey, guards });
   }
 }
 
@@ -19249,6 +19322,9 @@ const DOC_TEMPLATE_RE = /[{}]|\[\[|<[%#@]|<\?(?!xml)|%[A-Za-z_][\w.]*%|(?<![\w."
 const DOC_INCLUDE_COMMENT_RE = /<!--\s*(?:[#@]|(?:include|inject|partial|ssr|app)\b)/i;
 // Attributes that make the server or a library write the content of an element.
 const DOC_INCLUDE_ATTR_RE = /^(?:(?:data-)?(?:th|hx|ng|v|x|up|w3)[-:]|data-(?:include|src|load|turbo|remote|html|content)\b|include)/;
+// Of those, the ones that fill the element (`x-data` or `ng-class` do not).
+const DOC_FILLED_ATTR_RE =
+  /^(?:(?:data-)?th[:-](?:replace|insert|include|utext)|(?:data-)?hx-(?:get|post)|(?:data-)?ng-(?:include|view|bind-html)|ui-view|v-html|x-html|w3-include|data-(?:include|src|load|turbo|remote|html|content)\b|include)/;
 // An inline script that can add elements whose ids it does not spell out.
 const DOC_WRITER_SCRIPT_RE = /\b(?:import|fetch|XMLHttpRequest|createElement|cloneNode|innerHTML|outerHTML|insertAdjacentHTML|document\.write|appendChild)\b/;
 /**
@@ -19584,6 +19660,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     else if (!docBodyNode && nd.tag === "body") docBodyNode = nd;
   }
   const navNodes = [];
+  let elsewhere = null;
+  // In an Angular template `{{ }}` is text and `@if` a condition, so only its components count.
+  const contentFromElsewhere = () => (elsewhere ||= a11yContentFromElsewhere({ nodes, src: nonStyleClean, isServerHtml: isHtmlDocFile && !/\.component\.html$/i.test(filePath), includeAt }));
   // Vue attribute fallthrough: a component passes the attributes written on it on to its root, unless it sets
   // `inheritAttrs: false`.
   const vueFallthroughRoots = mustacheExprs && !/\binheritAttrs\s*:\s*false\b/.test(nonStyleClean) ? vueRootElements(nodes) : [];
@@ -19617,6 +19696,8 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     isHtmlDocFile,
     prevHeadingScope: null,
     prevHeadingLevel: 0,
+    prevHeadingEnd: 0,
+    contentFromElsewhere,
     hasMainLandmark: false,
   };
 
@@ -19626,7 +19707,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   if (docHtmlNode || docHeadNode) {
     const titleNodes = nodes.filter((nd) => !nd.inRawScript && !nd.inSvg && nd.isNative && nd.tag === "title");
     const hasValidTitle = titleNodes.some((tn) => tn.hasSpread || tn.byBase.has("innerhtml") || hasNonEmptyTextOrExpr(tn));
-    const headIncludes = Boolean(docHeadNode) && includeAt.some((at) => at >= docHeadNode.end && at < docHeadNode.closeStart);
+    // Without a <head>, one can come in between <html> and <body>.
+    const [headFrom, headTo] = docHeadNode ? [docHeadNode.end, docHeadNode.closeStart] : [docHtmlNode.end, docBodyNode?.start ?? docHtmlNode.closeStart];
+    const headIncludes = includeAt.some((at) => at >= headFrom && at < headTo) || (isHtmlDocFile && !docHeadNode && contentFromElsewhere().some((w) => w.at >= headFrom && w.at < headTo));
     if (!hasValidTitle && !headIncludes && !isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDocFile, allowJsxForFile, checkStrippedTextOrExpr })) {
       const targetNode = titleNodes[0] || docHeadNode || docHtmlNode;
       pushA11y(targetNode, "dsaf/a11y-document-title", "HTML document is missing a non-empty `<title>` element.");
@@ -19639,7 +19722,11 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       docBodyNode &&
       ((braceExprs || allowJsxForFile) && /\{[^}]*[A-Za-z0-9_$][^}]*\}/.test(getInnerRawSlice(docBodyNode)) ||
         hasDescendant(docBodyNode, (ch) => ch.isCustomComponent || ch.tag === "slot"));
-    if (!bodyHasDynChildren) {
+    // The first part of a page (header.html) leaves its elements open for the parts that follow.
+    const isFirstPart = isHtmlDocFile && !/<\/(?:body|html)\s*>/i.test(nonStyleClean) && nodes.some((n) => /^(?:div|section|article)$/.test(n.tag) && n.closeStart === n.closeEnd && !n.inRawScript);
+    const scope = docBodyNode || docHtmlNode;
+    const mainFromElsewhere = () => contentFromElsewhere().some((w) => w.at >= scope.start && w.at < scope.closeEnd && !a11yHasAncestorTag(w.parent, A11Y_NO_MAIN_PARENT_RE));
+    if (!bodyHasDynChildren && !isFirstPart && !(isHtmlDocFile && mainFromElsewhere())) {
       // B3 (0.19): a missing <main> is advice (axe: best-practice), not a WCAG failure -> Reflex, own rule id.
       findings.push({
         file: filePath,
