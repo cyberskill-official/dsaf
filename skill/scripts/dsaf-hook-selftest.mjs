@@ -24,7 +24,7 @@ import { namedColorsInValue } from "./rules/named-color.mjs";
 import { colorLiteralIn } from "./rules/style-object-color.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { createSections } from "./sections-selftest.mjs";
-import { budgetMs } from "./timing-budget-selftest.mjs";
+import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   HOOK_MODULE_URL,
@@ -8098,7 +8098,7 @@ export function runSelfTest({
         rmSync(modeDir, { recursive: true, force: true });
       }
 
-      // The project index is built in one pass per file: inputs four times as large must take about four times as long,
+      // The project index is built in one pass per file: the time grows with the size of the input, not with its square,
       // also for pathological text (nesting up to the depth cap, @apply without a semicolon, very long selectors).
       const companionCss = (n) => {
         const parts = [];
@@ -8106,17 +8106,10 @@ export function runSelfTest({
         parts.push(`.${"x".repeat(n)} { @apply ring-2; }\n`, `${".n {".repeat(30)}@apply focus-visible:ring-2;${"}".repeat(30)}\n`, "@apply focus-visible:ring-2 ".repeat(n));
         return parts.join("");
       };
-      const timeDefs = (n) => {
-        const txt = companionCss(n);
-        const t0 = process.hrtime.bigint();
-        const defs = companionDefsOfCssText(txt, "big.css");
-        return [Number(process.hrtime.bigint() - t0) / 1e6, defs];
-      };
-      timeDefs(500); // warm-up
-      const [tSmall] = timeDefs(2000);
-      const [tLarge, largeDefs] = timeDefs(8000);
-      assert.ok(largeDefs.size >= 8000, "large stylesheet: every class definition is indexed");
-      assert.ok(tLarge < 10_000 && tLarge < Math.max(50, tSmall) * 8, `companion index must grow linearly (${tSmall.toFixed(1)} ms for 2000 rules, ${tLarge.toFixed(1)} ms for 8000)`);
+      assertGrowth("companion index", (n, attempt) => {
+        const txt = " ".repeat(attempt) + companionCss(n);
+        return () => assert.ok(companionDefsOfCssText(txt, "big.css").size >= n, "large stylesheet: every class definition is indexed");
+      }, 2000, 16000);
       // Unclosed openers nest deeper than the cap: the parser would resolve every nested selector against its parent
       // (quadratic), so the stylesheet is left out of the index instead.
       const deepT0 = process.hrtime.bigint();

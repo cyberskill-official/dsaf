@@ -639,18 +639,35 @@ function scanSnippetUnits(text, cssLike) {
   return units;
 }
 
-function sourceSnippetAt(src, line) {
+/** The units that overlap [a, b), in source order: `units` is sorted by start, and `reach` is the furthest end up to a unit. */
+function unitsIn(units, a, b) {
+  let lo = 0;
+  let hi = units.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (units[mid].start < b) lo = mid + 1;
+    else hi = mid;
+  }
+  const hit = [];
+  for (let i = lo - 1; i >= 0 && units[i].reach > a; i--) if (units[i].end > a) hit.push(units[i]);
+  return hit.reverse();
+}
+
+/** What the snippets need to know about a line, worked out once per line (a minified file has all its findings on one); null for a blank one. */
+function lineInfoAt(src, line) {
+  if (src.lineInfo.has(line)) return src.lineInfo.get(line);
+  let info = null;
   const ls = src.lineStarts[line - 1];
-  if (ls === undefined) return "";
-  const lineText = src.text.slice(ls, (src.lineStarts[line] ?? src.text.length + 1) - 1);
-  if (!lineText.trim()) return "";
-  const a = ls + lineText.length - lineText.trimStart().length;
-  const b = ls + lineText.trimEnd().length;
-  const hit = src.units
-    .filter((u) => u.start < b && u.end > a)
-    .map((u) => normalizeSnippet(src.text.slice(u.start, u.end)))
-    .filter(Boolean);
-  return hit.length > 0 ? hit.join(";") : normalizeSnippet(lineText);
+  const lineText = ls === undefined ? "" : src.text.slice(ls, (src.lineStarts[line] ?? src.text.length + 1) - 1);
+  if (lineText.trim()) {
+    const a = ls + lineText.length - lineText.trimStart().length;
+    const b = ls + lineText.trimEnd().length;
+    const units = unitsIn(src.units, a, b);
+    const parts = units.map((u) => normalizeSnippet(src.text.slice(u.start, u.end))).filter(Boolean);
+    info = { ls, a, b, unitCount: units.length, snippet: parts.length > 0 ? parts.join(";") : normalizeSnippet(lineText) };
+  }
+  src.lineInfo.set(line, info);
+  return info;
 }
 
 /**
@@ -659,16 +676,11 @@ function sourceSnippetAt(src, line) {
  * (the hook's "offset unknown" fallback, which says nothing about which unit the finding belongs to).
  */
 function preciseSnippetAt(src, line, column) {
-  const ls = src.lineStarts[line - 1];
-  if (ls === undefined) return "";
-  const lineText = src.text.slice(ls, (src.lineStarts[line] ?? src.text.length + 1) - 1);
-  const a = ls + lineText.length - lineText.trimStart().length;
-  const b = ls + lineText.trimEnd().length;
-  const off = ls + column - 1;
-  if (off <= a || off >= b) return "";
-  const hit = src.units.filter((u) => u.start < b && u.end > a);
-  if (hit.length < 2) return "";
-  const unit = hit.filter((u) => u.start <= off && off < u.end).pop(); // innermost when tags nest in JSX braces
+  const info = lineInfoAt(src, line);
+  if (!info || info.unitCount < 2) return "";
+  const off = info.ls + column - 1;
+  if (off <= info.a || off >= info.b) return "";
+  const unit = unitsIn(src.units, off, off + 1).pop(); // innermost when tags nest in JSX braces
   return unit ? normalizeSnippet(src.text.slice(unit.start, unit.end)) : "";
 }
 
@@ -696,7 +708,10 @@ function buildV2Records(list, repoRoot) {
           const text = decoded.replace(/\r\n?/g, "\n");
           const lineStarts = [0];
           for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-          src = { text, lineStarts, units: scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel)) };
+          const units = scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel));
+          let reach = 0;
+          for (const u of units) u.reach = reach = Math.max(reach, u.end);
+          src = { text, lineStarts, units, lineInfo: new Map() };
         }
       }
     } catch {
@@ -704,6 +719,11 @@ function buildV2Records(list, repoRoot) {
     }
     sources.set(rel, src);
     return src;
+  };
+  const hashes = new Map(); // one line's snippet can be as long as the file: hash it once, not once per finding
+  const hash16 = (snippet) => {
+    if (!hashes.has(snippet)) hashes.set(snippet, createHash("sha256").update(snippet).digest("hex").slice(0, 16));
+    return hashes.get(snippet);
   };
   const seen = new Map();
   return list.map((finding) => {
@@ -728,18 +748,18 @@ function buildV2Records(list, repoRoot) {
       file = isAbsolute(rel) || /^[A-Za-z]:\//.test(rel) ? posix.basename(rel) : rel; // never store absolute paths
       const src = Number.isInteger(finding.line) && finding.line > 0 ? loadSource(rel) : null;
       // Source unreadable (findings JSON without the repo): fall back to the finding's own prop/value/snippet fields, never the message.
-      snippet = (src && sourceSnippetAt(src, finding.line)) || normalizeSnippet(extractNormalizedFindingValue(finding, false));
+      snippet = (src && lineInfoAt(src, finding.line)?.snippet) || normalizeSnippet(extractNormalizedFindingValue(finding, false));
       if (src && Number.isInteger(finding.column) && finding.column >= 1) precise = preciseSnippetAt(src, finding.line, finding.column);
       // Token rules reported line 1 of a JSON token file until they got real lines: an entry written then hashes line 1.
-      if (src && hasLegacyLineOneKey(finding)) legacyLineOne = sourceSnippetAt(src, 1);
+      if (src && hasLegacyLineOneKey(finding)) legacyLineOne = lineInfoAt(src, 1)?.snippet ?? "";
     }
-    const snippetHash = createHash("sha256").update(snippet).digest("hex").slice(0, 16);
+    const snippetHash = hash16(snippet);
     const seenKey = `${file}\0${ruleId}\0${snippetHash}`;
     const occurrence = seen.get(seenKey) ?? 0;
     seen.set(seenKey, occurrence + 1);
     // `occurrence` counts within the line hash only; precise matching is by bucket count, so it needs no index of its own.
-    const preciseHash = precise ? createHash("sha256").update(precise).digest("hex").slice(0, 16) : undefined;
-    const legacyHash = legacyLineOne ? createHash("sha256").update(legacyLineOne).digest("hex").slice(0, 16) : undefined;
+    const preciseHash = precise ? hash16(precise) : undefined;
+    const legacyHash = legacyLineOne ? hash16(legacyLineOne) : undefined;
     return { ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(legacyHash ? { legacyHash } : {}), finding };
   });
 }
@@ -956,7 +976,11 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     }
   }
   const take = (bucket) => {
-    const item = bucket?.find((it) => !it.used);
+    if (!bucket) return undefined;
+    // Used entries stay used, so the search goes on from the last one found instead of from the start.
+    bucket.next ??= 0;
+    while (bucket[bucket.next]?.used) bucket.next++;
+    const item = bucket[bucket.next];
     if (item) item.used = true;
     return item;
   };

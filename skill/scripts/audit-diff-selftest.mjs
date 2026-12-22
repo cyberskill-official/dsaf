@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { assertGrowth } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   DIFF_MODULE_URL,
@@ -1285,6 +1286,21 @@ export function runSelfTest({
         const bomBadCli = spawnSync(process.execPath, [r1DiffSelf, "--baseline", bomBroken, "--current", bomCur], { encoding: "utf8" });
         assert.equal(bomBadCli.status, 2, "C5-01 control: malformed BOM JSON must still exit 2");
       }
+
+      // R14-release-11: the records of one large file take linear time, on many lines and on one line.
+      for (const [label, eol] of [["lines", "\n"], ["one line", ""]]) {
+        assertGrowth(`R14-release-11: finding baseline, ${label}`, (n) => {
+          const rule = `a{color:red;top:1px}${eol}`;
+          writeFileSync(join(d6Tmp, "growth.css"), rule.repeat(n));
+          const list = Array.from({ length: n }, (_, i) => ({ ruleId: "dsaf/named-color", tier: "reflex", file: "growth.css", line: eol ? i + 1 : 1, column: (eol ? 0 : i * rule.length) + 4 }));
+          return () => assert.equal(buildV2Records(list, d6Tmp).filter((r) => r.preciseHash).length, n);
+        }, 2000, 16000);
+      }
+      assertGrowth("R14-release-11: matching equal findings", (n) => {
+        const list = Array.from({ length: n }, () => ({ ruleId: "dsaf/named-color", tier: "reflex", file: "gone.css", line: 1, value: "red" }));
+        const entries = buildV2Records(list, d6Tmp).map(({ finding: _finding, ...entry }) => entry);
+        return () => assert.equal(diffFindingsAgainstBaseline(list, { schema: BASELINE_SCHEMA_V2, entries }, { repoRoot: d6Tmp }).baselinedCount, n);
+      }, 4000, 32000);
 
       // C6-04: buildV2Records decodes UTF-16LE CRLF sources cleanly and skips binary sources safely
       {

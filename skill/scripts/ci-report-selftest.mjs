@@ -19,7 +19,7 @@ import { blankCssCustomPropDeclsPreservingLines, blankStyledTemplateCustomPropsP
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { createSections } from "./sections-selftest.mjs";
-import { budgetMs } from "./timing-budget-selftest.mjs";
+import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   CI_REPORT_MODULE_URL,
@@ -9069,30 +9069,13 @@ export function runSelfTest({
 
       // C12-01: O(N) memoized regex body scan across skipJsRegexInExpr, scanCommentsPreservingLinesCore, extractRealStyleBlocks, and findBalancedDelimEndSimple
       {
-        const c1201Plain4k = "a = /[ ".repeat(4000);
-        const c1201Plain16k = "a = /[ ".repeat(16000);
         const c1201Style8k = `<style data-x={${"a = /[ ".repeat(8000)}}></style>\n`;
         const c1201UnclosedStyle8k = `<style data-x={${"a = /[ ".repeat(8000)}`;
 
-        // Best of three runs on distinct inputs (a leading-space prefix defeats the memo cache), so one GC pause or
-        // JIT warm-up on a loaded CI runner cannot fail the scaling ratio. A quadratic scan still fails it by far.
-        const c1201Best = (body) => {
-          let best = Infinity;
-          for (let i = 0; i < 3; i++) {
-            const src = " ".repeat(i) + body;
-            const t0 = performance.now();
-            assert.equal(stripCommentsPreservingLines(src, { filePath: "c1201.js" }), src);
-            best = Math.min(best, performance.now() - t0);
-          }
-          return best;
-        };
-        const tPlain4k = c1201Best(c1201Plain4k);
-        const tPlain16k = c1201Best(c1201Plain16k);
-        assert.ok(tPlain16k < 2500, `C12-01: 16k plain .js unclosed /[ must finish in <2500ms, got ${tPlain16k.toFixed(1)}ms`);
-        assert.ok(
-          tPlain16k < 8 * Math.max(tPlain4k, 10),
-          `C12-01 linear scaling (plain .js): 16k (${tPlain16k.toFixed(1)}ms) vs 4k (${tPlain4k.toFixed(1)}ms)`
-        );
+        assertGrowth("C12-01 (plain .js)", (n, attempt) => {
+          const src = " ".repeat(attempt) + "a = /[ ".repeat(n); // the leading spaces defeat the memo cache
+          return () => assert.equal(stripCommentsPreservingLines(src, { filePath: "c1201.js" }), src);
+        }, 2000, 16000);
 
         const tStyle0 = performance.now();
         assert.equal(stripCommentsPreservingLines(c1201Style8k, { filePath: "C1201.tsx" }), c1201Style8k);
@@ -9104,7 +9087,7 @@ export function runSelfTest({
           "C12-01: unclosed <style data-x={a = /[...> must return -1 cleanly"
         );
         const tStyle = performance.now() - tStyle0;
-        assert.ok(tStyle < 2500, `C12-01: 8k <style data-x={a = /[}> scans must finish in <2500ms, got ${tStyle.toFixed(1)}ms`);
+        assert.ok(tStyle < budgetMs(2500), `C12-01: 8k <style data-x={a = /[}> scans must finish in <2500ms, got ${tStyle.toFixed(1)}ms`);
 
         // Clean control: failed inClass scan across line must NOT poison valid /ok/ regexes at !inClass on the same line,
         // and allowJsx cache partitions + exported isCtrlParenAt signature remain intact.

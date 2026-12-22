@@ -15,6 +15,7 @@ import { loadWaivers } from "./ci-report.mjs";
 import { checkTarget, scanUiContent, splitTailwindVariants } from "./dsaf-hook.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 import { findingFixPlannable, isTokenFixPlannable } from "./token-fix.mjs";
 import { createSections } from "./sections-selftest.mjs";
 
@@ -4141,20 +4142,12 @@ export function runSelfTest({
         rmSync(twoDir, { recursive: true });
       }
 
-      // R14-tokens-18: the time to plan grows with the number of elements, not with its square. Processor time, so that
-      // a busy machine matters little: linear code measures 5 to 8, the quadratic plan this guards against 16 to 27.
-      {
-        const rows = (n) => {
-          const fp = join(keepDir, `rows${n}.tsx`);
-          writeFileSync(fp, `const A = () => (<div>\n${'<p className={cn("transition-all open:bg-red-500", on && "opacity-0")} />\n'.repeat(n)}</div>);\n`);
-          const t0 = process.cpuUsage().user;
-          assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-transition-all"] }).patchesPlanned, n);
-          return process.cpuUsage().user - t0;
-        };
-        rows(500);
-        const [small, large] = [rows(1500), rows(12000)];
-        assert.ok(large < small * 12, `R14-tokens-18: 8 times the elements took ${(large / small).toFixed(1)} times as long`);
-      }
+      // R14-tokens-18: the time to plan grows with the number of elements, not with its square.
+      assertGrowth("R14-tokens-18", (n, attempt) => {
+        const fp = join(keepDir, `rows${n}-${attempt}.tsx`);
+        writeFileSync(fp, `const A${attempt} = () => (<div>\n${'<p className={cn("transition-all open:bg-red-500", on && "opacity-0")} />\n'.repeat(n)}</div>);\n`);
+        return () => assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-transition-all"] }).patchesPlanned, n);
+      }, 400, 6400, 22); // measured: 10 to 14, and 35 to 38 with the quadratic plan
 
       // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset
       const r1LockMaxDir = join(scratch, "r1-lock-maxsize");
@@ -4905,16 +4898,9 @@ export function runSelfTest({
           ".c1203-safe:focus-visible { outline: none; box-shadow: 0 0 0 2px blue; }\n" +
           ".c1203-unfix:focus-visible { @apply outline-none ring-0; }\n";
 
-        // Warm up JIT on the full code path before timing t100/t400 so cold startup does not skew t100.
-        const fWarm = join(c1203Dir, "warm10.css");
-        writeFileSync(fWarm, mkFocusBlocks(10) + c1203Suffix);
-        planFloorFixes(fWarm, { dsCss: false });
-
         const f100 = join(c1203Dir, "b100.css");
         writeFileSync(f100, mkFocusBlocks(100) + c1203Suffix);
-        const t100_0 = performance.now();
         const r100 = planFloorFixes(f100, { dsCss: false });
-        const t100 = performance.now() - t100_0;
         assert.equal(r100.patchesPlanned, 100, "C12-03: all 100 fixable blocks must be planned alongside unrelated safe/unfixable blocks");
         assert.equal(r100.manualSkipped.length, 1, "C12-03: only the unrelated unfixable @apply block is skipped in 100-block fixture");
 
@@ -4925,11 +4911,13 @@ export function runSelfTest({
         const t400 = performance.now() - t400_0;
         assert.equal(r400.patchesPlanned, 400, "C12-03: all 400 fixable blocks must be planned alongside unrelated safe/unfixable blocks");
         assert.equal(r400.manualSkipped.length, 1, "C12-03: only the unrelated unfixable @apply block is skipped");
-        assert.ok(t400 < 10000, `C12-03: 400-block focus remediation must finish in <10000ms, got ${t400.toFixed(1)}ms`);
-        assert.ok(
-          t400 < 25 * Math.max(t100, 15),
-          `C12-03 scaling: 400 blocks (${t400.toFixed(1)}ms) vs 100 blocks (${t100.toFixed(1)}ms) must not blow up cubically`
-        );
+        assert.ok(t400 < budgetMs(10000), `C12-03: 400-block focus remediation must finish in <10000ms, got ${t400.toFixed(1)}ms`);
+        // Growth with the square of the blocks (16) is accepted here, with the cube (64) not. Measured: 6, and 24 to 30 with a cubic step.
+        assertGrowth("C12-03", (n, attempt) => {
+          const fp = join(c1203Dir, `grow${n}-${attempt}.css`);
+          writeFileSync(fp, "\n".repeat(attempt) + mkFocusBlocks(n) + c1203Suffix);
+          return () => planFloorFixes(fp, { dsCss: false });
+        }, 100, 400, 16);
 
         // Regression & clean controls: universal *, :is(...) wrapper, broader shared-atom base, and unfixedAtApplyBlocks still block via getSynthOverrideChecker
         for (const [name, css] of [
