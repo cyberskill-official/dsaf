@@ -59,6 +59,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf mcp` does not start (exit `2`) when `DSAF_MCP_CALL_TIMEOUT_MS` is not a whole number of 0 or more; `0` means no limit. With an invalid `DSAF_PROFILE`, `DSAF_MAX_FILE_BYTES`, `DSAF_FILE_TIMEOUT_MS` or `DSAF_RUNTIME_TIMEOUT_MS`, every MCP tool returns an error that names the variable.
 - `dsaf doctor` warns about hooks and MCP entries (project and user scope) that start a path that no longer exists.
 - The main landmark, page title, page language and heading order rules no longer report something as missing when an include, slot, component or other template output in that place can supply it. Two `<nav>` elements in the branches of one condition no longer need different names.
+- `dsaf inspect` gives `wcagContrast: null` with a reason in more cases where it used to give a wrong number: another layer behind the text that is off screen, has `pointer-events: none`, is inert, or is a `::before` or `::after`; a colour that an animation keeps changing; an element that is not visible at its centre.
 
 ### Hardening and fixes
 
@@ -100,6 +101,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Fractional and very large time limits no longer fail the scan or stop MCP calls at once. `dsaf_inspect` names the right place to install Playwright.
 - `dsaf baseline write` and `--finding-baseline` take linear time on a file with very many findings (80,000 findings: 43 s to 4 s). Existing baselines stay valid. Stylesheets that repeat the same selector thousands of times are checked much faster.
 - MCP tool calls run in their own process whose output goes to stderr, so nothing a tool or its child processes print can corrupt the JSON-RPC stream.
+- `dsaf inspect --patch` measures the state after CSS transitions end; an element with a `transition` used to show no change. `dsaf inspect` waits up to 1.5 seconds for an entrance animation to end, and puts the inline style back under a strict Content Security Policy.
 
 ## v2026.12.15 (2026-12-19)
 
