@@ -21,7 +21,7 @@ import {
   evaluateCvdPaletteDistinctness,
   rgbHexString,
 } from "./audit-runtime.mjs";
-import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, projectSourceForms, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
@@ -11206,6 +11206,7 @@ export function scanTarget(targetPath, options = {}) {
     // MDX is projected onto Astro markup (blanking markdown prose/fences while keeping JSX & <style>).
     if (/\.less$/i.test(cf)) raw = projectLessAsScss(raw).text;
     else if (isMdx) raw = projectMdxAsAstro(raw);
+    else raw = projectSourceForms(raw, cf)?.text ?? raw;
     const rel = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;

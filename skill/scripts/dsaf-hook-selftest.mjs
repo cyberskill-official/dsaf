@@ -13733,6 +13733,63 @@ export function runSelfTest({
       assert.deepEqual(findSvgBlockRanges(nested, { filePath: "a.html" }), [{ start: 5, end: 16 }, { start: 19, end: 37 }], "R14-scanner-21: a closed <svg> inside an unclosed one is still found");
     }
 
+    // R14-scanner-22: "not known" is no Floor finding, and an exemption needs proof. Each pair is [file, source, rules reported].
+    {
+      const page = (rest) => `<html lang="en"><head><title>T</title></head><body><main><button aria-labelledby="gone"></button></main>${rest}</body></html>\n`;
+      for (const [file, source, ...want] of [
+        ["a.html", page(""), "a11y-button-name"],
+        ["a.html", page("<!-- build: x --><p>meet @ 9, 100% of it</p>"), "a11y-button-name"],
+        ...["<my-el></my-el>", '<div th:replace="x :: y"></div>', '<!--#include virtual="x.html" -->', "@Html.Partial(\"x\")", "[[ x ]]", "${x}", "<slot></slot>", '<div hx-get="/x"></div>', "<?php include 'x.php' ?>", '<script src="a.js"></script>', "<script>document.body.appendChild(x)</script>"].map((rest) => ["a.html", page(rest)]),
+        // A minified style or script opens no template comment; a real one still hides its content.
+        ["a.html", "{% load x %}<style>@media print{#nav{color:#ff0000}}</style><button></button><p>#}</p>\n", "a11y-button-name", "hardcoded-color"],
+        ["a.html", '<script>if(x){{!y&&(z="<b>");w()}</script><button></button>{{ x }}\n', "a11y-button-name"],
+        ["a.html", "{% load x %}{# <button></button> #}<style>{# #ff0000 #}</style>{{! <button></button> }}\n"],
+        // A value or a name that the template writes.
+        ["a.html", '<p id="{{ x }}">1</p><p id="{{ x }}">2</p><div role="{{ r }}" aria-{{ n }}="a">x</div><label>{{ form.email }}</label>\n'],
+        ["a.html", '<p id="x">1</p><p id="x">2</p><div role="nope">x</div>\n', "a11y-aria-roles", "a11y-no-duplicate-id"],
+        // A delegated click on a link is not judged; on text it is.
+        ["a.jsx", 'const A = () => <ul onClick={(e) => { if (e.target.matches("li a")) { go(e); } }}><li>x</li></ul>;\n'],
+        ["a.jsx", 'const A = () => <ul onClick={(e) => { if (e.target.matches("a, li")) { go(e); } }}><li>x</li></ul>;\n', "a11y-click-events-have-key-events"],
+        ["a.html", "<video autoplay {{ attrs }}></video>\n"],
+      ]) {
+        const got = scanUiContent(source, file, { tier: "all" }).active.filter((f) => f.ruleId !== "dsaf/a11y-landmark-main").map((f) => f.ruleId.slice(5));
+        assert.deepEqual([...new Set(got)].sort(), want, `R14-scanner-22 ${file}: ${source}`);
+      }
+      const started = performance.now();
+      scanUiContent(`${"{{ ".repeat(20000)}${'{% if a %}<p id="x">1</p>'.repeat(3000)}`, "a.html", { tier: "all" });
+      assert.ok(performance.now() - started < budgetMs(1500), "R14-scanner-22: template branches are read in linear time");
+    }
+
+    // R14-scanner-23: columns point into the source, not into the form that the scan reads.
+    {
+      const at = (source, file) => scanUiContent(source, file, { tier: "all" }).active.filter((f) => /hardcoded-color|tailwind-arbitrary/.test(f.ruleId)).map((f) => `${f.line}:${source.split("\n")[f.line - 1].slice(f.column - 1, f.column + 6)}`).sort();
+      assert.deepEqual(at('<p>a</p>\n<p class=p-[3px] style=color:#111111><b style="color:#222222">x</b></p>\n', "a.html"), ["2:#111111", "2:#222222", "2:p-[3px]"], "R14-scanner-23 unquoted");
+      assert.deepEqual(at("<i [ngClass]=\"{'p-[3px]': a}\" [style.color]\n =\"'#111111'\" style=\"color:#222222\">x</i>\n", "a.component.html"), ["1:p-[3px]", "2:#111111", "2:#222222"], "R14-scanner-23 bindings");
+      assert.deepEqual(at("@Component({ styles: ['a{color:#111111}', `b{color:#222222}`] }) class A {}\n", "a.component.ts"), ["1:#111111", "1:#222222"], "R14-scanner-23 component styles");
+    }
+    // R14-scanner-24: on a long line a waiver directly after its declaration, or style object, covers that one, else the next.
+    {
+      const w = "/* dsaf-ignore dsaf/hardcoded-color -- brand mark per legal guidance */";
+      const pad = "margin:0;padding:0;display:flex;align-items:center;justify-content:center;";
+      for (const [file, source, left] of [
+        ["a.css", `.a{color:#111111;${w}background:#222222;${pad}}`, "#222222"],
+        ["a.css", `.a{color:#111111;${w}}.b{background:#222222;${pad}}`, "#222222"],
+        ["a.css", `.a{color:#111111;margin:0;${w}background:#222222;${pad}}`, "#111111"],
+        ["a.css", `.a{color:#111111;${pad}}.b{${w}background:#222222}`, "#111111"],
+        ["a.tsx", `const A = () => <div style={{ color: "#111111" }} ${w} className="flex items-center justify-between gap-2"><b style={{ color: "#222222" }} /></div>;`, "#222222"],
+      ]) {
+        const got = scanUiContent(source, file, { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => source.slice(f.column - 1).match(/#\d+/)[0]);
+        assert.deepEqual(got, [left], `R14-scanner-24 ${file}: ${source}`);
+      }
+    }
+    // R14-scanner-25: the brace depth of 20,000 Sass variables was counted from the start of the file for each.
+    {
+      const vars = Array.from({ length: 20000 }, (_, i) => `$c-${i}: #112233;`).join("\n");
+      const started = performance.now();
+      assert.equal(scanUiContent(vars, "a.scss", { tier: "all" }).active.length, 0, "R14-scanner-25");
+      assert.ok(performance.now() - started < budgetMs(2000), "R14-scanner-25: colour exemptions are linear");
+    }
+
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
     return 0;
   } finally {

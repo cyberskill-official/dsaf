@@ -6406,14 +6406,16 @@ function hcDeclarationAt(text, start) {
     else if (c === ")") d = Math.max(0, d - 1);
     else if ((c === ";" || c === "}" || c === "{" || c === "\n") && d === 0) break;
   }
-  const openBrace = k >= 0 && text[k] === "{" ? k : text.lastIndexOf("{", k);
-  const selectorStart = Math.max(text.lastIndexOf("}", openBrace - 1), text.lastIndexOf(";", openBrace - 1)) + 1;
   return {
     segStart,
-    statement: seg,
     property,
     value: colonAt === -1 ? "" : text.slice(colonAt, end),
-    selector: openBrace > 0 ? text.slice(selectorStart, openBrace) : "",
+    // Read on demand: without a brace before it, the search goes back to the start of the file.
+    get selector() {
+      const openBrace = k >= 0 && text[k] === "{" ? k : text.lastIndexOf("{", k);
+      const selectorStart = Math.max(text.lastIndexOf("}", openBrace - 1), text.lastIndexOf(";", openBrace - 1)) + 1;
+      return openBrace > 0 ? text.slice(selectorStart, openBrace) : "";
+    },
   };
 }
 function hcInVarFallback(text, start) {
@@ -6439,9 +6441,43 @@ function hcInVarFallback(text, start) {
   }
   return false;
 }
+// The braces of the last text asked about, and its preprocessor <style> blocks: one pass for all colours of a file.
+let hcLayout = { text: null };
+function hcLayoutOf(text) {
+  if (hcLayout.text === text) return hcLayout;
+  const at = [];
+  const depth = [];
+  for (const m of text.matchAll(/#\{[^{}]*\}|[{}]/g)) {
+    if (m[0][0] === "#") continue;
+    at.push(m.index);
+    depth.push((depth.at(-1) || 0) + (m[0] === "{" ? 1 : -1));
+  }
+  const styles = [...text.matchAll(/<style\b([^<>]*)>/gi)].map((m) => ({ body: m.index + m[0].length, lang: /\blang\s*=\s*["']?(scss|sass|less)\b/i.exec(m[1])?.[1] }));
+  return (hcLayout = { text, at, depth, styles });
+}
 function hcBraceDepthAt(text, pos) {
-  const t = text.slice(0, pos).replace(/#\{[^{}]*\}/g, "");
-  return (t.match(/\{/g) || []).length - (t.match(/\}/g) || []).length;
+  const { at, depth } = hcLayoutOf(text);
+  let lo = 0;
+  let hi = at.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (at[mid] < pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 ? depth[lo - 1] : 0;
+}
+/** A colour in a top-level Sass variable of a .scss file, or a Sass or Less one of `<style lang="scss">`. */
+function hcInTopLevelVariable(text, start, segStart, filePath) {
+  let body = 0;
+  let lang = /\.(scss|sass)$/i.exec(filePath || "")?.[1];
+  if (!lang) {
+    const block = hcLayoutOf(text).styles.findLast((b) => b.body <= start);
+    if (!block?.lang) return false;
+    ({ body, lang } = block);
+  }
+  const from = Math.max(body, segStart);
+  const name = /^less$/i.test(lang) ? /^\s*@[\w-]+\s*:/ : /^\s*\$[\w-]+\s*:/;
+  return name.test(text.slice(from, start)) && hcBraceDepthAt(text, from) === hcBraceDepthAt(text, body);
 }
 function hcColorLiterals(value) {
   const out = [];
@@ -6470,7 +6506,7 @@ export function hardcodedColorExemption(text, start, end, options = {}) {
   const decl = hcDeclarationAt(src, start);
   if (decl.property === "initial-value") return "registered-property"; // only valid in @property, which defines a token
   if (decl.property && /^(?:-webkit-)?mask(?:-image|-border(?:-source)?)?$/.test(decl.property)) return "mask";
-  if (/\.(?:scss|sass)$/i.test(options.filePath || "") && /^\s*\$[\w-]+\s*:/.test(decl.statement) && hcBraceDepthAt(src, decl.segStart) === 0) return "sass-variable";
+  if (hcInTopLevelVariable(src, start, decl.segStart, options.filePath)) return "sass-variable";
   if (decl.property && /^background(?:-image)?$/.test(decl.property) && HC_PICKER_CONTEXT_RE.test(`${options.filePath || ""} ${decl.selector}`) && hcIsPickerSpectrum(decl.value)) {
     return "color-picker";
   }
@@ -6668,8 +6704,11 @@ function isSingleColorFnTokenized(fnName, inner) {
   return /\bvar\(\s*--/i.test(normInner);
 }
 
+// A Sass or Less value that is no literal, inside a colour function: `$ink`, `colors.$ink`, `@ink`, `@{ink}`, `theme('x')`.
+const PREPROCESSOR_REF_RE = /(?:[\w-]+\.)?\$[A-Za-z_][\w-]*|(?<![\w@])@\{?[A-Za-z_][\w-]*\}?|\btheme\([^()]*\)/g;
+
 export function isTokenizedColorFn(fnText) {
-  const s = String(fnText || "");
+  const s = String(fnText || "").replace(PREPROCESSOR_REF_RE, "var(--_)");
   if (!/\bvar\(\s*--/i.test(s)) return false;
   const topBare = replaceBalancedCssVarCalls(maskCssUrlsPreservingLines(s, { onlyWithHash: false }));
   if (/(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(topBare)) {

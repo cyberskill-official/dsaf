@@ -2803,7 +2803,11 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     let group = waivedGroup.get(key);
     if (!group) {
       const commentEnd = line === d.endLine ? d.endCol : Infinity;
-      group = (d.isInline ? groups.find((g) => g[1] >= commentEnd) || groups.at(-1) : null) || groups[0];
+      // Directly after a declaration (`color: #fff; /* … */`) or a style object (`style={{ color: "#fff" }} /* … */`), with
+      // nothing but its end in between, the comment is about that one; anywhere else it is about the next.
+      const before = d.isInline && line === d.line ? groups.findLast((g) => g[1] < d.startCol) : null;
+      const isAfter = before && /^[^;{}<]*(?:;|["'`]\s*,?\s*\}\})?\s*\{?$/.test((rawLines[line - 1] || "").slice(before[1] - 1, d.startCol - 1));
+      group = (d.isInline ? (isAfter && before) || groups.find((g) => g[1] >= commentEnd) || groups.at(-1) : null) || groups[0];
       waivedGroup.set(key, group);
     }
     return f.column >= group[0] && f.column <= group[1];

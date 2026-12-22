@@ -86,6 +86,11 @@ The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `
 | PostCSS (`.pcss`, `.postcss`) | CSS | Everything a `.css` file gets. | Plugin syntax that is not CSS (such as `$var` from postcss-simple-vars) is read as plain CSS. |
 | MDX (`.mdx`) | Astro-style markup | The JSX and HTML elements and their attributes: accessibility rules, inline `style` objects and attributes, and `class`/`className` Tailwind checks. | Markdown is not code: frontmatter, `import`/`export` blocks, fenced, indented and inline code, the content of `<code>` elements, autolinks and escapes are skipped, so a code sample showing `<img src="x">` or `color: #fff` is not a finding. `dsaf fix` does not edit MDX. |
 
+Two kinds of markup need more than the plain HTML attributes:
+
+- **Angular:** in `.html` templates, `[class]`, `[ngClass]`, `[style]`, `[ngStyle]` and `[style.color]` are read like Vue's `:class` and `:style`. The file scan also reads the inline CSS of `@Component({ styles: [...] })`; the token scan does not, because it skips plain `.ts` modules. Not read: an inline `template:`, `[class.name]`, a binding with a unit (`[style.width.px]`), and a value that comes from a component property. `dsaf fix` does not edit these bindings.
+- **Server templates in `.html`** (Jinja, Django, Liquid, Handlebars, ERB, PHP): a class next to a statement (`{% if a %}p-4{% endif %}`) is a class of its own; inside a word (`btn-{% if a %}red{% endif %}`) it is not judged. An attribute, a value or a text that the template writes counts as unknown, not as missing.
+
 Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons, which the scanners rely on, so they are reported as skipped (`unsupported-extension`), as are template languages such as `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor` and `.xhtml`.
 
 ## 5. Deterministic scorecards, maturity ladder, and anti-prose cap

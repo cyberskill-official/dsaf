@@ -1,4 +1,4 @@
 /* Headings and paragraphs cannot take focus, so there is no focus outline to lose (VitePress resets its h1-h6 like this). */
 .vp-doc h1, .vp-doc h2 { outline: none; }
-.lead > p.intro:first-child { outline: 0; }
+.lead > p:first-child { outline: 0; }
 a:hover strong { outline: none; }
