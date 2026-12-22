@@ -10,8 +10,13 @@
  * neutral. Anything else (`id`, `label`, `status`, `type`, `x`, methods, TS optional members) disqualifies the object, so
  * data objects such as `{ label: "red" }`, `{ status: "green" }` or element records stay out.
  *
- * Only string literal values are emitted (a template literal without `${}` counts); the caller decides which properties
- * and values matter. Offsets are into the text given, which must have comments blanked with offsets kept.
+ * Only literal values are emitted: strings (a template literal without `${}` counts) and plain decimal numbers
+ * (`zIndex: 9999`, `marginLeft: -4`, `opacity: 0.5`), the number as written, with no unit added. The caller decides which
+ * properties and values matter. Offsets are into the text given, which must have comments blanked with offsets kept.
+ *
+ * With `{ jsxAttrs: true }` the object of an inline JSX `style={{ ... }}`, `sx={{ ... }}` or `css={{ ... }}` attribute is read
+ * too. The attribute says it is a style object, so one CSS property is enough and other keys (`"--gap"`, sx shorthands such
+ * as `p`) are passed over instead of disqualifying it. Those declarations carry `inline: true`.
  */
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -157,7 +162,7 @@ function scanJs(src) {
       if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; sawNl = false; continue; }
     }
     if (ch === "{") {
-      stack.push({ kind: "brace", open: i, commas: [], prevSig: lastSig, prevWord: lastWord, inParen: brackets[brackets.length - 1] === "(", jsxAttr: lastSig === "{" && stack[stack.length - 1]?.prevSig === "=" });
+      stack.push({ kind: "brace", open: i, commas: [], prevSig: lastSig, prevWord: lastWord, inParen: brackets[brackets.length - 1] === "(", jsxAttr: lastSig === "{" && stack[stack.length - 1]?.prevSig === "=", outerOpen: stack[stack.length - 1]?.open });
       brackets.push("{");
       lastSig = "{";
       lastWord = "";
@@ -181,7 +186,7 @@ function scanJs(src) {
           start = c + 1;
         }
         entries.push({ start, end: i });
-        braces.push({ open: top.open, close: i, prevSig: top.prevSig, prevWord: top.prevWord, inParen: top.inParen, jsxAttr: top.jsxAttr, entries });
+        braces.push({ open: top.open, close: i, prevSig: top.prevSig, prevWord: top.prevWord, inParen: top.inParen, jsxAttr: top.jsxAttr, outerOpen: top.outerOpen, entries });
       }
       lastSig = "}";
       lastWord = "";
@@ -326,18 +331,25 @@ function matchEntryHeader(entry) {
 
 const ENTRY_KEY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"((?:\\(?:\r\n|[\s\S])|[^"\\\n])*)"|'((?:\\(?:\r\n|[\s\S])|[^'\\\n])*)')/;
 
+const NUMBER_VALUE_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:\s+as\s+const)?$/;
+const INLINE_STYLE_ATTR_RE = /(?<![\w$.:-])(?:style|sx|css)\s*=\s*$/;
+
 /**
- * Returns [{ property, rawProperty, value, valueStart, quote }] for string-literal values of CSS property keys in
- * style objects. `property` is kebab-case lowercase; `valueStart` is the offset of the first character inside the quotes.
+ * Returns [{ property, rawProperty, value, valueStart, quote, inline? }] for string-literal and number-literal values of
+ * CSS property keys in style objects. `property` is kebab-case lowercase; `valueStart` is the offset of the first character
+ * inside the quotes, or of the number, whose `quote` is "" and whose `value` is its text as written (`"9999"`, `"-1"`).
+ * `jsxAttrs: true` adds the objects of inline JSX `style` / `sx` / `css` attributes, marked `inline: true`.
  */
-export function extractJsStyleObjectDeclarations(src) {
+export function extractJsStyleObjectDeclarations(src, { jsxAttrs = false } = {}) {
   const text = String(src || "");
   const out = [];
   for (const b of scanJs(text)) {
     // `) {` and `=> {` open function bodies; a word other than these keywords before `{` is a statement block or a type.
     // `(opts = { ... })` is a parameter default: configuration passed in, not a style applied here.
-    // `attr={{ ... }}` is a JSX prop: style={{}} and sx={{}} belong to dsaf/hardcoded-color, other props are not styles.
-    if (b.jsxAttr) continue;
+    // `attr={{ ... }}` is a JSX prop: style={{}}, sx={{}} and css={{}} belong to dsaf/hardcoded-color (the caller asks for
+    // them with `jsxAttrs`), other props are not styles.
+    const inline = b.jsxAttr && jsxAttrs && INLINE_STYLE_ATTR_RE.test(text.slice(Math.max(0, b.outerOpen - 40), b.outerOpen));
+    if (b.jsxAttr && !inline) continue;
     // `expect(el).toHaveStyle({ ... })`: the expected value of an assertion, not a style applied to UI (any file name).
     if (/\.\s*toHaveStyle(?:Rule)?\s*\(\s*(?:[^(){};]*,\s*)?$/.test(text.slice(Math.max(0, b.open - 300), b.open))) continue;
     if (b.prevSig === ")" || b.prevSig === "control)" || b.prevSig === ">" || b.prevSig === "=>" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
@@ -356,6 +368,7 @@ export function extractJsStyleObjectDeclarations(src) {
         // shorthand `{ color }` keeps the object a style object; anything else (methods, statements) does not
         const sh = /^\s*([A-Za-z_$][\w$]*)\s*$/.exec(entry);
         if (sh && isCssPropertyKey(sh[1], false)) { cssKeys++; continue; }
+        if (inline) continue;
         ok = false;
         break;
       }
@@ -365,12 +378,12 @@ export function extractJsStyleObjectDeclarations(src) {
       const quoted = m[2] !== undefined || m[3] !== undefined;
       const key = m[1] ?? m[2] ?? m[3] ?? m[4];
       if (m[4] !== undefined || (quoted && isNestedSelectorKey(key))) {
-        if (value.startsWith("{")) { nestedKeys++; continue; }
+        if (value.startsWith("{") || inline) { nestedKeys++; continue; }
         ok = false;
         break;
       }
       if (!isCssPropertyKey(key, quoted)) {
-        if (value.startsWith("{") && !quoted) continue; // `root: { ... }`: a named style group, judged on its own
+        if ((value.startsWith("{") && !quoted) || inline) continue; // `root: { ... }`: a named style group, judged on its own
         ok = false;
         break;
       }
@@ -378,6 +391,7 @@ export function extractJsStyleObjectDeclarations(src) {
       const lit = value.startsWith("`")
         ? /^(`)((?:\\[\s\S]|[^\\`])*)\1(?:\s+as\s+const)?$/.exec(value)
         : /^(["'])((?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\n])*)\1(?:\s+as\s+const)?$/.exec(value);
+      const flag = inline ? { inline: true } : {};
       if (lit && !(lit[1] === "`" && lit[2].includes("${"))) {
         const rel = text.indexOf(lit[0], valueOff);
         emitted.push({
@@ -386,10 +400,15 @@ export function extractJsStyleObjectDeclarations(src) {
           value: lit[2],
           valueStart: rel + 1,
           quote: lit[1],
+          ...flag,
         });
+      } else if (NUMBER_VALUE_RE.test(value)) {
+        // The number as written: React reads a bare number as px for lengths and as a plain number for zIndex, opacity,
+        // flex, lineHeight or fontWeight, so no unit is added here.
+        emitted.push({ property: toKebabProperty(key).toLowerCase(), rawProperty: key, value: /^\S+/.exec(value)[0], valueStart: text.indexOf(value, valueOff), quote: "", ...flag });
       }
     }
-    if (!ok || !(cssKeys >= 2 || (cssKeys >= 1 && nestedKeys >= 1))) continue;
+    if (!ok || !(inline || cssKeys >= 2 || (cssKeys >= 1 && nestedKeys >= 1))) continue;
     out.push(...emitted);
   }
   return out.sort((a, b) => a.valueStart - b.valueStart);
@@ -397,7 +416,9 @@ export function extractJsStyleObjectDeclarations(src) {
 
 async function runSelfTest() {
   const assert = (await import("node:assert/strict")).default;
-  const props = (src) => extractJsStyleObjectDeclarations(src).map((d) => `${d.property}=${d.value}`);
+  // `props`: the string-literal declarations, which is what every assertion written before numbers were emitted is about.
+  const props = (src) => extractJsStyleObjectDeclarations(src).filter((d) => d.quote).map((d) => `${d.property}=${d.value}`);
+  const all = (src, opts) => extractJsStyleObjectDeclarations(src, opts).map((d) => `${d.property}=${d.value}${d.inline ? " inline" : ""}`);
   assert.deepEqual(props('export const styles = { root: { backgroundColor: "#f1f5f9", borderRadius: 8 } } as const;'), ["background-color=#f1f5f9"]);
   assert.deepEqual(props("const s = { color: '#fff', '&:hover': { color: 'red', opacity: 1 } };"), ["color=#fff", "color=red"]);
   assert.deepEqual(props('const s = { WebkitTextFillColor: "#000", "border-top-color": "#111" };'), ["-webkit-text-fill-color=#000", "border-top-color=#111"]);
@@ -530,6 +551,37 @@ async function runSelfTest() {
     ["color=#cc00dd"],
     "S8-11: CRLF line continuation inside quoted nested selector key"
   );
+  // R14-scanner-9a: number literals are emitted as written, with no unit; anything computed is not
+  assert.deepEqual(all('const s = { position: "fixed", zIndex: 9999 };'), ["position=fixed", "z-index=9999"], "R14-scanner-9a: a numeric value is a declaration");
+  assert.deepEqual(
+    all("const s = StyleSheet.create({ box: { marginLeft: 11, padding: 4 }, off: { zIndex: -1, opacity: .5, lineHeight: 1.25 as const, flex: 1. } });"),
+    ["margin-left=11", "padding=4", "z-index=-1", "opacity=.5", "line-height=1.25", "flex=1."],
+    "R14-scanner-9a: negative numbers, decimals and `as const`; no px is appended"
+  );
+  assert.deepEqual(
+    all("const s = { zIndex: 10 + 1, margin: -x, top: 1e3, width: 0x10, height: 1_000, opacity: NaN, order: 1n, padding: 4 };"),
+    ["padding=4"],
+    "R14-scanner-9a clean control: expressions and non-decimal number forms are not literals"
+  );
+  assert.deepEqual(all("const one = { zIndex: 9999 };"), [], "R14-scanner-9a clean control: a single property is still not enough evidence");
+  assert.deepEqual(all('const el = { type: "rectangle", x: 0, width: 10, height: 20 };'), [], "R14-scanner-9a clean control: a data object stays out");
+  const num = "x = { zIndex:   -42, width: 1 }";
+  const numDecl = extractJsStyleObjectDeclarations(num)[0];
+  assert.deepEqual([num.slice(numDecl.valueStart, numDecl.valueStart + 3), numDecl.quote], ["-42", ""], "R14-scanner-9a: valueStart is the offset of the number");
+  // R14-scanner-9b: inline JSX style / sx / css objects are read on request only, flagged, and need no second property
+  const jsx = '<div style={{ zIndex: 9999 }} /><Box sx={{ p: 2, "--gap": "4px", marginLeft: "11px", "&:hover": { color: "#abc", opacity: 1 } }} css={{ top: 0 }} />';
+  assert.deepEqual(all(jsx), ["color=#abc", "opacity=1"], "R14-scanner-9b clean control: by default only the nested object is read, as before");
+  assert.deepEqual(
+    all(jsx, { jsxAttrs: true }),
+    ["z-index=9999 inline", "margin-left=11px inline", "color=#abc", "opacity=1", "top=0 inline"],
+    "R14-scanner-9b: a one-property inline object counts, and non-CSS keys are passed over"
+  );
+  assert.deepEqual(
+    all('<Custom Style={{ color: "#dead00", background: "#bad123" }} data-style={{ color: "red", top: 0 }} options={{ color: "red", width: 2 }} />', { jsxAttrs: true }),
+    [],
+    "R14-scanner-9b clean control: only the style, sx and css attributes are style objects"
+  );
+  assert.deepEqual(all("<div style={cond ? { zIndex: 5 } : { zIndex: 6, top: 0 }} />", { jsxAttrs: true }), ["z-index=6", "top=0"], "R14-scanner-9b clean control: an object in a style expression is judged as a plain object");
   console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
 }
 

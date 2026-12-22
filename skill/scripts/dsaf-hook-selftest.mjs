@@ -12,7 +12,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync,
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CI_REPORT_VERSION } from "./ci-report.mjs";
+import { CI_REPORT_VERSION, findSvgBlockRanges } from "./ci-report.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
@@ -728,7 +728,7 @@ export function runSelfTest({
       '<button className="outline-none focus-visible:ring-offset-2">A</button>',
       '<button className="outline-none focus-visible:outline-offset-2">B</button>',
       '<button className="outline-none focus-visible:ring-transparent">C</button>',
-      '<div className="!transition-all !w-[100vw] !outline-none" />',
+      '<a href="/x" className="!transition-all !w-[100vw] !outline-none">D</a>',
       '<video aria-label={`Enable autoplay in settings`} src="a.mp4"><track kind="captions" src="c.vtt" /></video>',
       '<video autoPlay aria-label={`Video muted by default`} src="b.mp4" />',
     ].join("\n");
@@ -825,7 +825,7 @@ export function runSelfTest({
       '<button className="outline-none !focus-visible:ring-2">@Important</button>',
       '<button className="group-hover/item:outline-none group-hover/item:focus-visible:ring-2">Group</button>',
       '<div className="@md:w-full">Safe</div>',
-      '<div :class="[\'px-4 outline-none\', \'focus-visible:ring-2\']">VueSafe</div>',
+      '<div tabIndex={0} :class="[\'px-4 outline-none\', \'focus-visible:ring-2\']">VueSafe</div>',
       '<video autoplay :muted="true" />',
       '<video :autoplay="false" />',
       '<video autoplay {muted} />',
@@ -839,7 +839,7 @@ export function runSelfTest({
       '<button className={ok ? "outline-none" : "a" + " focus-visible:ring-2"}>Precedence</button>',
       '<button :class="ok ? \'outline-none\' : \'focus-visible:ring-2\'">VueBad</button>',
       '<video autoplay :muted="false" />',
-      '<div className="hover:group-hover/item:outline-none" />',
+      '<div tabIndex={0} className="hover:group-hover/item:outline-none" />',
       '<div style={{ color: "red !important" }} />',
     ].join("\n");
     const r7BadTsxRes = scanUiContent(r7BadTsx, "R7Bad.tsx", { tier: "all" });
@@ -1062,8 +1062,8 @@ export function runSelfTest({
       scanUiContent("const SafeBox = styled.div`transition: opacity 200ms; width: 100%; &:focus { outline: none; } &:focus-visible { outline: 2px solid var(--ring); }`;", "Safe.tsx").counts.floor,
       0
     );
-    assert.equal(scanUiContent('<div style="transition: all 200ms; width: 100vw; outline: none;">Hi</div>', "a.html").counts.floor, 3);
-    assert.equal(scanUiContent('export const A = () => <div style={{ transition: "all 200ms", width: "100vw", outline: "none" }} />;', "A.tsx").counts.floor, 3);
+    assert.equal(scanUiContent('<div tabIndex={0} style="transition: all 200ms; width: 100vw; outline: none;">Hi</div>', "a.html").counts.floor, 3);
+    assert.equal(scanUiContent('export const A = () => <div tabIndex={0} style={{ transition: "all 200ms", width: "100vw", outline: "none" }} />;', "A.tsx").counts.floor, 3);
     assert.equal(scanUiContent('<video autoplay bind:muted src="clip.mp4"></video>', "V.svelte").counts.floor, 0);
     assert.deepEqual(
       analyzeTailwindOutline("[&_button]:outline-none outline-none").uncovered.map((u) => u.tokStr),
@@ -1354,7 +1354,7 @@ export function runSelfTest({
       "  return (",
       "    <div>",
       '      <svg ref={chartRef} className="w-full h-64" />',
-      '      <div className="bg-[#ef4444]" style={{ outline: "none", transition: "all 200ms", color: "#ff00aa !important" }}>Drift</div>',
+      '      <div tabIndex={0} className="bg-[#ef4444]" style={{ outline: "none", transition: "all 200ms", color: "#ff00aa !important" }}>Drift</div>',
       '      <svg viewBox="0 0 24 24"><path d="M0 0" /></svg>',
       "    </div>",
       "  );",
@@ -1577,7 +1577,7 @@ export function runSelfTest({
 
     // Round 18 regressions (A2 #2,#3,#4,#5,#6,#11,#14,#15,#19)
     assert.equal(
-      scanUiContent(`<div style="--c: {/'/.test(x) ? '1' : '2'}; width: 100vw; transition: all 200ms; outline: none;" />\n`, "r18a.svelte").counts.floor,
+      scanUiContent(`<div tabIndex={0} style="--c: {/'/.test(x) ? '1' : '2'}; width: 100vw; transition: all 200ms; outline: none;" />\n`, "r18a.svelte").counts.floor,
       3,
       "R18 #2: Svelte style='...' splitter skips regex quotes inside {...}"
     );
@@ -1594,7 +1594,7 @@ export function runSelfTest({
     assert.equal(analyzeTailwindOutline("outline-none focus-visible:ring-2 focus-visible:ring-blue-500").naked, false);
     assert.equal(analyzeTailwindOutline("outline-none focus-visible:ring-transparent focus-visible:ring-2 focus-visible:ring-blue-500").naked, false);
     assert.equal(
-      scanUiContent('<div style={{ ...(full && { width: "100vw", outline: "none" }) }} />\n', "r18spread.tsx").counts.floor,
+      scanUiContent('<div tabIndex={0} style={{ ...(full && { width: "100vw", outline: "none" }) }} />\n', "r18spread.tsx").counts.floor,
       2,
       "R18 #4: parseJsObjectEntries must inspect spread object literals"
     );
@@ -1749,7 +1749,7 @@ export function runSelfTest({
     assert.equal(analyzeTailwindOutline("outline-none focus-visible:ring-2 focus:ring-0").naked, false);
     assert.equal(analyzeTailwindOutline("outline-none focus-visible:ring-2 !focus:ring-0 !focus-visible:ring-2").naked, false);
     assert.equal(
-      scanUiContent('<div :style="[isFocused ? { outline: \'2px solid blue\' } : { outline: \'none\' }]" />', "r21l1a.vue").counts.floor,
+      scanUiContent('<div tabIndex={0} :style="[isFocused ? { outline: \'2px solid blue\' } : { outline: \'none\' }]" />', "r21l1a.vue").counts.floor,
       0
     );
     assert.equal(
@@ -1860,7 +1860,7 @@ export function runSelfTest({
     assert.equal(spawnSync(process.execPath, [hookSelfPath, "check", scratch, "--sarif", scratch], { encoding: "utf8" }).status, 2);
     assert.equal(scanUiContent('<><div title=\'Example: style="outline: none"\'>Tip</div><p>style="width: 100vw" p-[12px] bg-[#ff00aa]</p><code>{"<div className=\\"p-[12px] bg-[#ff00aa]\\">"}</code></>\n', "r24m3.tsx", { tier: "all" }).active.length, 0);
     assert.equal(scanUiContent(".a { inline-size: calc(100vw - 16px); }\n.b { min-width: min(100%, 100vw); }\n", "r24m5a.css").counts.floor, 2);
-    assert.equal(scanUiContent('<div style={{ inlineSize: "calc(100vw - 8px)" }} className="w-[calc(100vw-8px)] [outline:none]" />', "r24m5b.tsx").counts.floor, 3);
+    assert.equal(scanUiContent('<div tabIndex={0} style={{ inlineSize: "calc(100vw - 8px)" }} className="w-[calc(100vw-8px)] [outline:none]" />', "r24m5b.tsx").counts.floor, 3);
     assert.equal(scanUiContent('<div class="px-2 [&_svg{stroke:red}]:outline-none" />', "r24m6.html").counts.floor, 1);
     assert.equal(scanUiContent('<><video autoplay={0} /><video autoplay="" src="a.mp4" /></>\n', "r24l1a.tsx").counts.floor, 1);
     assert.equal(scanUiContent('<template><video autoplay :muted="0" /></template>\n', "r24l1b.vue").counts.floor, 1);
@@ -2202,7 +2202,7 @@ export function runSelfTest({
       "R32 A2-H2: backslash before closing quote in Svelte style directive must not escape quote"
     );
     assert.equal(
-      scanUiContent('<div data-win="\\" className="outline-none transition-all" /><video data-win="\\" autoPlay src="/x.mp4" /><svg data-win="\\"><path fill="#ff00aa" /></svg>', "r32h2b.tsx", { surfaceMode: "operate" }).counts.floor,
+      scanUiContent('<div tabIndex={0} data-win="\\" className="outline-none transition-all" /><video data-win="\\" autoPlay src="/x.mp4" /><svg data-win="\\"><path fill="#ff00aa" /></svg>', "r32h2b.tsx", { surfaceMode: "operate" }).counts.floor,
       3,
       "R32 A2-H2: trailing backslash before quote must not swallow outline-none, transition-all, or autoPlay"
     );
@@ -3122,7 +3122,7 @@ export function runSelfTest({
       "R50 A2-M4: sx={(t) => ({...})} callback form must flag naked focus outline: none"
     );
     const r50CssAll = scanUiContent(
-      'export const D = () => <div css={{ "&:focus": { outline: 0 }, transition: "all 0.2s", background: "#112233" }} />;\n',
+      'export const D = () => <div tabIndex={0} css={{ "&:focus": { outline: 0 }, transition: "all 0.2s", background: "#112233" }} />;\n',
       "r50m4e.tsx",
       { tier: "all" }
     );
@@ -3132,7 +3132,7 @@ export function runSelfTest({
       "R50 A2-M4: css={{}} must enforce Floor and Reflex rules"
     );
     assert.equal(
-      scanUiContent('export const D = () => <div css={css({ "&:focus": { outline: "none" } })} />;\n', "r50m4f.tsx").counts.floor,
+      scanUiContent('export const D = () => <div tabIndex={0} css={css({ "&:focus": { outline: "none" } })} />;\n', "r50m4f.tsx").counts.floor,
       1,
       "R50 A2-M4: css={css({...})} must not double-report Floor violations"
     );
@@ -3440,14 +3440,14 @@ export function runSelfTest({
       "R54 #9: named group-focus/card and peer-focus/input pairs must pass"
     );
     assert.equal(
-      scanUiContent('<button class="group-focus/a:outline-none group-focus/b:ring-2">Go</button>\n', "r54-grp4.html").counts.floor,
+      scanUiContent('<button class="group-focus-within/a:outline-none group-focus-within/b:ring-2">Go</button>\n', "r54-grp4.html").counts.floor,
       1,
-      "R54 #9: mismatched group-focus/a vs group-focus/b must fail"
+      "R54 #9: mismatched group-focus-within/a vs group-focus-within/b must fail"
     );
     assert.equal(
-      scanUiContent('<button class="group-focus-visible:outline-none focus-visible:ring-2">Go</button>\n', "r54-grp5.html").counts.floor,
+      scanUiContent('<button class="group-focus-within:outline-none focus-visible:ring-2">Go</button>\n', "r54-grp5.html").counts.floor,
       1,
-      "R54 #9: group-focus-visible:outline-none cannot be covered solely by unscoped focus-visible:ring-2"
+      "R54 #9: group-focus-within:outline-none cannot be covered solely by unscoped focus-visible:ring-2"
     );
     assert.equal(
       scanUiContent('.gbtn { @apply group-focus-visible:outline-none group-focus-visible:ring-2; }\n', "r54-grp6.css").counts.floor,
@@ -3470,9 +3470,9 @@ export function runSelfTest({
     }
     for (const [label, cls] of [
       ["mismatched group-has/a vs /b", "group-has-[:focus]/a:outline-none group-has-[:focus]/b:ring-2"],
-      ["in-focus-visible covered by self focus-visible", "in-focus-visible:outline-none focus-visible:ring-2"],
+      ["in-focus-within covered by self focus-visible", "in-focus-within:outline-none focus-visible:ring-2"],
       ["group-has-[:focus] + extra focus-visible:", "group-has-[:focus]:outline-none group-has-[:focus]:focus-visible:ring-2"],
-      ["in-focus-visible + extra focus-visible:", "in-focus-visible:outline-none in-focus-visible:focus-visible:ring-2"],
+      ["in-focus-within + extra focus-visible:", "in-focus-within:outline-none in-focus-within:focus-visible:ring-2"],
     ]) {
       assert.equal(
         scanUiContent(`<button className="${cls}">Go</button>\n`, "App.tsx").counts.floor,
@@ -3951,14 +3951,14 @@ export function runSelfTest({
       const r62StyleStrRes = scanUiContent('<button style={"outline: none; width: 100vw;"}>Go</button>\n', "R62StyleStr.svelte", { tier: "floor" });
       assert.equal(r62StyleStrRes.counts.floor, 2, "R62 #1: style={'...'} string must trigger Floor");
       assert.equal(
-        scanUiContent('<div css={`outline: none; width: 100vw; transition: all 200ms;`} />\n', "R62CssTpl.tsx", { tier: "floor" }).counts.floor,
+        scanUiContent('<div tabIndex={0} css={`outline: none; width: 100vw; transition: all 200ms;`} />\n', "R62CssTpl.tsx", { tier: "floor" }).counts.floor,
         3,
         "R62 #1: css={`...`} template must trigger all 3 Floor rules"
       );
-      const r62CssStrRes = scanUiContent('<div css="outline: none; color: #ff00aa !important;" />\n', "R62CssStr.tsx", { tier: "all" });
+      const r62CssStrRes = scanUiContent('<div tabIndex={0} css="outline: none; color: #ff00aa !important;" />\n', "R62CssStr.tsx", { tier: "all" });
       assert.equal(r62CssStrRes.counts.floor, 1);
       assert.equal(r62CssStrRes.counts.reflex, 2);
-      const r62CssApplyRes = scanUiContent('<div css={`@apply bg-[#ff00aa] p-[13px] outline-none;`} />\n', "R62CssApply.tsx", { tier: "all" });
+      const r62CssApplyRes = scanUiContent('<div tabIndex={0} css={`@apply bg-[#ff00aa] p-[13px] outline-none;`} />\n', "R62CssApply.tsx", { tier: "all" });
       assert.equal(r62CssApplyRes.counts.floor, 1, "R62 #1: css={`@apply outline-none`} must emit 1 Floor");
       assert.equal(r62CssApplyRes.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 2, "R62 #1: css={`@apply`} must emit 2 tailwind-arbitrary");
       assert.equal(r62CssApplyRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, "R62 #1: TW arb color in css={`@apply`} must not double-count as hardcoded-color");
@@ -3997,7 +3997,7 @@ export function runSelfTest({
         'const B1 = styled.button([{ outline: "none" }, { "&:focus-visible": { outline: "2px solid var(--focus)" } }]);\n',
         'const B2 = styled.button({ outline: "none" }, { "&:focus-visible": { outline: "2px solid var(--focus)" } });\n',
         'const B3 = css([{ outline: "none" }, { "&:focus-visible": { outline: "2px solid var(--focus)" } }]);\n',
-        'export const B4 = () => <div sx={[{ outline: "none" }, { "&:focus-visible": { outline: "2px solid var(--focus)" } }]} />;\n',
+        'export const B4 = () => <div tabIndex={0} sx={[{ outline: "none" }, { "&:focus-visible": { outline: "2px solid var(--focus)" } }]} />;\n',
         'const B5 = styled.button([{ outline: "none" }, css`&:focus-visible { outline: 2px solid var(--focus); }`]);\n',
       ]) {
         assert.equal(scanUiContent(safeSnippet, "R62SafeComp.tsx", { tier: "floor" }).counts.floor, 0, `R62 #2: safe composed style must pass: ${safeSnippet}`);
@@ -4057,7 +4057,7 @@ export function runSelfTest({
         ["cva<Props>", 'const a = cva<Props>("outline-none transition-all w-[100vw] bg-[#ff00aa]");\n', 3],
         ["tv<Props>", 'const a = tv<Props>({ base: "outline-none bg-[#ff00aa]" });\n', 1],
         ["cn<string>", 'const a = cn<string>("outline-none bg-[#ff00aa]");\n', 1],
-        ["JSX cn<string>", 'export const E = () => <div className={cn<string>("outline-none bg-[#ff00aa]")} />;\n', 1],
+        ["JSX cn<string>", 'export const E = () => <div tabIndex={0} className={cn<string>("outline-none bg-[#ff00aa]")} />;\n', 1],
       ]) {
         const gRes = scanUiContent(snippet, "R63Gen.tsx", { tier: "all" });
         assert.equal(gRes.counts.floor, expFloor, `R63 #2 (${label}): generic TW helper must catch Floor violations`);
@@ -4284,7 +4284,7 @@ export function runSelfTest({
       assert.equal(
         scanUiContent(
           [
-            'export const A = () => <div className={"before:content-[\\"a transition-all w-screen outline-none bg-[#ff00aa] b\\"]"} />;',
+            'export const A = () => <div tabIndex={0} className={"before:content-[\\"a transition-all w-screen outline-none bg-[#ff00aa] b\\"]"} />;',
             'export const B = () => <div className={"before:content-[\\"[1] transition-all bg-[#ff00aa]\\"]"} />;',
           ].join("\n") + "\n",
           "r67EscContentClean.tsx",
@@ -4333,7 +4333,7 @@ export function runSelfTest({
 
       assert.equal(
         scanUiContent(
-          '<template>\n  <div :class="{\n    /* note */\n    \'bg-[#ff00aa]\': true,\n    // focus rule\n    \'outline-none\': ok,\n    /* TODO: fix */\n    \'transition-all\': true\n  }" />\n</template>\n',
+          '<template>\n  <div tabIndex={0} :class="{\n    /* note */\n    \'bg-[#ff00aa]\': true,\n    // focus rule\n    \'outline-none\': ok,\n    /* TODO: fix */\n    \'transition-all\': true\n  }" />\n</template>\n',
           "r67VueClassCmt.vue",
           { tier: "all" }
         ).active.length,
@@ -4342,7 +4342,7 @@ export function runSelfTest({
       );
       assert.equal(
         scanUiContent(
-          '<template><div :class="{ \'outline-none\': true } /* a < b */" /><span :class="{ \'bg-[#ff00aa]\': false } /* note */" /></template>\n',
+          '<template><div tabIndex={0} :class="{ \'outline-none\': true } /* a < b */" /><span :class="{ \'bg-[#ff00aa]\': false } /* note */" /></template>\n',
           "r67VueTrailingCmt.vue",
           { tier: "all" }
         ).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked" || f.ruleId === "dsaf/tailwind-arbitrary").length,
@@ -4351,7 +4351,7 @@ export function runSelfTest({
       );
       assert.equal(
         scanUiContent(
-          '<template><div :style="{ /* reset */ transition: \'all 0.2s\' }" /><span :style="{ /* note */ outline: \'none\', transition: \'all 0.2s\' }" /></template>\n',
+          '<template><div :style="{ /* reset */ transition: \'all 0.2s\' }" /><span tabIndex={0} :style="{ /* note */ outline: \'none\', transition: \'all 0.2s\' }" /></template>\n',
           "r67VueStyleCmt.vue",
           { tier: "floor" }
         ).active.length,
@@ -4363,7 +4363,7 @@ export function runSelfTest({
         const attrName = nsFile.endsWith(".tsx") ? "className" : "class";
         assert.equal(
           scanUiContent(
-            `<div ${attrName}="btn { transition-all outline-none w-screen bg-[#ff00aa] }">x</div>\n`,
+            `<div tabIndex={0} ${attrName}="btn { transition-all outline-none w-screen bg-[#ff00aa] }">x</div>\n`,
             nsFile,
             { tier: "all" }
           ).active.length,
@@ -4372,7 +4372,7 @@ export function runSelfTest({
         );
       }
       assert.equal(
-        scanUiContent('<div class="btn {ok ? \'outline-none\' : \'\'}">x</div>\n', "a.svelte", { tier: "floor" }).active.length,
+        scanUiContent('<div tabIndex={0} class="btn {ok ? \'outline-none\' : \'\'}">x</div>\n', "a.svelte", { tier: "floor" }).active.length,
         1,
         "R67 #5: Svelte quoted class {expr} interpolation must continue working"
       );
@@ -4668,8 +4668,8 @@ export function runSelfTest({
 
       const r72JsEscBad = [
         ['<style jsx>{".b { content: \\"/*\\"; color: #ff0000 !important; outline: none; }"}</style>\n', "r72-jsx.tsx"],
-        ['<div css={".b { content: \\"/*\\"; color: #ff0000 !important; outline: none; }"} />\n', "r72-cssprop.tsx"],
-        ['<div style={"content: \\"/*\\"; color: #ff0000 !important; outline: none;"} />\n', "r72-styleprop.tsx"],
+        ['<div tabIndex={0} css={".b { content: \\"/*\\"; color: #ff0000 !important; outline: none; }"} />\n', "r72-cssprop.tsx"],
+        ['<div tabIndex={0} style={"content: \\"/*\\"; color: #ff0000 !important; outline: none;"} />\n', "r72-styleprop.tsx"],
         ['export const C = styled.div`${c ? "content: \\"/*\\"; color: #ff0000 !important; outline: none;" : "color: var(--ink);"}`;\n', "r72-dynstr.tsx"],
         ['export const T = styled.div`content: \\"/*\\"; color: #ff0000 !important; outline: none;`;\n', "r72-tpl.tsx"],
       ];
@@ -4682,8 +4682,8 @@ export function runSelfTest({
 
       const r72JsEscSafe = [
         ['<style jsx>{".b { content: \\"#ff0000 !important outline: none\\"; color: var(--ink); }"}</style>\n', "r72-jsx-safe.tsx"],
-        ['<div css={".b { content: \\"#ff0000 !important outline: none\\"; color: var(--ink); }"} />\n', "r72-cssprop-safe.tsx"],
-        ['<div style={"content: \\"#ff0000 !important outline: none\\"; color: var(--ink);"} />\n', "r72-styleprop-safe.tsx"],
+        ['<div tabIndex={0} css={".b { content: \\"#ff0000 !important outline: none\\"; color: var(--ink); }"} />\n', "r72-cssprop-safe.tsx"],
+        ['<div tabIndex={0} style={"content: \\"#ff0000 !important outline: none\\"; color: var(--ink);"} />\n', "r72-styleprop-safe.tsx"],
         ['export const D = styled.div`${c ? "content: \\"#ff0000 !important outline: none\\"; color: var(--ink);" : "color: var(--ink);"}`;\n', "r72-dynstr-safe.tsx"],
         ['export const TS = styled.div`content: \\"#ff0000 !important outline: none\\"; color: var(--ink);`;\n', "r72-tpl-safe.tsx"],
       ];
@@ -4736,9 +4736,9 @@ export function runSelfTest({
       );
 
       for (const [src, fn] of [
-        ['export const A = () => <div className="a\'b transition-all w-screen outline-none bg-[#ff00aa]" />;\n', "r73-ap1.tsx"],
-        ['export const A = () => <div className={"it\'s transition-all w-screen outline-none bg-[#ff00aa]"} />;\n', "r73-ap2.tsx"],
-        ['export const A = () => <div className={"a\\"b transition-all w-screen outline-none bg-[#ff00aa]"} />;\n', "r73-ap3.tsx"],
+        ['export const A = () => <div tabIndex={0} className="a\'b transition-all w-screen outline-none bg-[#ff00aa]" />;\n', "r73-ap1.tsx"],
+        ['export const A = () => <div tabIndex={0} className={"it\'s transition-all w-screen outline-none bg-[#ff00aa]"} />;\n', "r73-ap2.tsx"],
+        ['export const A = () => <div tabIndex={0} className={"a\\"b transition-all w-screen outline-none bg-[#ff00aa]"} />;\n', "r73-ap3.tsx"],
       ]) {
         const res = scanUiContent(src, fn, { tier: "all" });
         assert.equal(res.counts.floor, 3, `R73 A2 #2 (${fn}): unmatched apostrophe/escaped quote outside [...] must not hide Floor issues`);
@@ -4855,7 +4855,7 @@ export function runSelfTest({
       // Round 77 #1: Vue :style / v-bind:style Floor checks for bare CSS strings, templates, and array-of-string bindings
       for (const vueFloorSrc of [
         '<template><div :style="\'transition: all 0.2s\'">x</div></template>\n',
-        '<template><div :style="`width: 100vw; outline: none`">x</div></template>\n',
+        '<template><div tabIndex={0} :style="`width: 100vw; outline: none`">x</div></template>\n',
         "<template><div v-bind:style=\"['transition: all', { width: '100vw' }]\">x</div></template>\n",
       ]) {
         const vueRes = scanUiContent(vueFloorSrc, "R77VueFloor.vue", { tier: "floor" });
@@ -5561,7 +5561,7 @@ export function runSelfTest({
       );
       assert.equal(r90NestE.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 E: ${JSON.stringify(r90NestE.active)}`);
 
-      const r90JsxCss = scanUiContent('<div css={css({ outline: "none" })} />\n', "r90-jsx-css.tsx", { tier: "floor" });
+      const r90JsxCss = scanUiContent('<div tabIndex={0} css={css({ outline: "none" })} />\n', "r90-jsx-css.tsx", { tier: "floor" });
       assert.equal(r90JsxCss.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 JSX css dedupe: ${JSON.stringify(r90JsxCss.active)}`);
 
       // R90 A3-M3: styled.div.attrs custom-prop blanking in dsaf-hook
@@ -6087,7 +6087,7 @@ export function runSelfTest({
         assert.equal(res.active.length, 0, `R102 safe color (${label}): ${JSON.stringify(res.active)}`);
       }
       for (const [label, fname, src] of [
-        ["\\u0020 escapes", "r102-esc1.tsx", '<div className={"\\u0020outline-none \\u0020p-[13px]"} />\n'],
+        ["\\u0020 escapes", "r102-esc1.tsx", '<div tabIndex={0} className={"\\u0020outline-none \\u0020p-[13px]"} />\n'],
         ["\\x20 \\u002d \\u{20} escapes", "r102-esc2.tsx", '<div className={"\\x20outline\\u002dnone \\u{20}p\\x2d[13px]"} />\n'],
       ]) {
         const res = scanUiContent(src, fname, { tier: "all" });
@@ -6316,7 +6316,7 @@ export function runSelfTest({
           ["focus:outline-none", "floor", "dsaf/no-outline-none-naked"],
           ["p-[12px]", "reflex", "dsaf/tailwind-arbitrary"],
         ]) {
-          const src = `const A = () => <div className={"text-sm ${cont}${cls}"} />;\n`;
+          const src = `const A = () => <div tabIndex={0} className={"text-sm ${cont}${cls}"} />;\n`;
           const res = scanUiContent(src, "r106-lc.tsx", { tier });
           assert.equal(res.active.length, 1, `R106 A3-6 (${cls}): expected 1 finding`);
           assert.equal(res.active[0].ruleId, expRule);
@@ -6358,7 +6358,7 @@ export function runSelfTest({
     // R108 regression tests (Area 3: nested JSX elements inside braced className/class expressions)
     {
       assert.equal(
-        scanUiContent('<div className={cond ? <span className="outline-none" /> : "p-2"} />\n', "r108.tsx", { tier: "floor" }).counts.floor,
+        scanUiContent('<div className={cond ? <span tabIndex={0} className="outline-none" /> : "p-2"} />\n', "r108.tsx", { tier: "floor" }).counts.floor,
         1,
         "R108 A3: nested JSX outline-none inside className={...} must fail Floor"
       );
@@ -6367,11 +6367,11 @@ export function runSelfTest({
         1,
         "R108 A3: nested JSX arbitrary color inside className={...} must fail Reflex"
       );
-      const astroRes = scanUiContent('<div class={cond ? <span class="bg-[#ff0000] outline-none" /> : "p-2"} />\n', "r108.astro", { tier: "all" });
+      const astroRes = scanUiContent('<div class={cond ? <span tabIndex={0} class="bg-[#ff0000] outline-none" /> : "p-2"} />\n', "r108.astro", { tier: "all" });
       assert.equal(astroRes.counts.floor, 1, "R108 A3 (.astro): nested outline-none must fail Floor");
       assert.equal(astroRes.counts.reflex, 1, "R108 A3 (.astro): nested arbitrary color must fail Reflex");
       assert.equal(
-        scanUiContent('<div className={cond ? <span className="outline-none" /> : "focus-visible:ring-2"} />\n', "r108-sib.tsx", { tier: "floor" }).counts.floor,
+        scanUiContent('<div className={cond ? <span tabIndex={0} className="outline-none" /> : "focus-visible:ring-2"} />\n', "r108-sib.tsx", { tier: "floor" }).counts.floor,
         1,
         "R108 A3: outer fallback focus-visible:ring-2 must not waive nested JSX outline-none"
       );
@@ -6415,22 +6415,22 @@ export function runSelfTest({
     // R111 regression tests (Area 3: JSX/prose in class expressions & astral escape masker offset alignment)
     {
       for (const [label, src, expFloor, expReflex] of [
-        ['jsx && outline-none', '<div className={<Icon /> && "outline-none"} />\n', 1, 0],
-        ['jsx ternary outline-none', '<div className={<Icon /> ? "outline-none" : "p-2"} />\n', 1, 0],
+        ['jsx && outline-none', '<div tabIndex={0} className={<Icon /> && "outline-none"} />\n', 1, 0],
+        ['jsx ternary outline-none', '<div tabIndex={0} className={<Icon /> ? "outline-none" : "p-2"} />\n', 1, 0],
         ['jsx || arbitrary color', '<div className={<Icon /> || "bg-[#ff0000]"} />\n', 0, 1],
-        ['fragment && outline-none', '<div className={<>hi</> && "outline-none"} />\n', 1, 0],
-        ['jsx === x ternary', '<div className={<span>1</span> === x ? "outline-none" : "p-2"} />\n', 1, 0],
+        ['fragment && outline-none', '<div tabIndex={0} className={<>hi</> && "outline-none"} />\n', 1, 0],
+        ['jsx === x ternary', '<div tabIndex={0} className={<span>1</span> === x ? "outline-none" : "p-2"} />\n', 1, 0],
         ['cn(jsx && outline-none)', 'const x = cn(<Icon /> && "outline-none");\n', 1, 0],
-        ['nested jsx className || arb', '<div className={<span className="outline-none" /> || "bg-[#ff0000]"} />\n', 1, 1],
+        ['nested jsx className || arb', '<div tabIndex={0} className={<span tabIndex={0} className="outline-none" /> || "bg-[#ff0000]"} />\n', 1, 1],
         ['cn apostrophe in jsx prose', 'const a = cn(cond ? <span>don\'t</span> : "x", "outline-none");\n', 1, 0],
         ['cn open paren in jsx prose', 'const b = cn(<span>(</span>, "outline-none");\n', 1, 0],
         ['cn close paren in jsx child expr', 'const c = cn(<span>{fn(")")}</span>, "outline-none");\n', 1, 0],
         ['cn slash-slash in jsx prose', 'const d = cn(<span>// not a comment</span>, "outline-none");\n', 1, 0],
         ['cn slash-star in jsx prose', 'const e = cn(<span>/* not a comment</span>, "outline-none");\n', 1, 0],
         ['cn comma in jsx prose', 'const f = cn(<span>a, b</span>, "outline-none");\n', 1, 0],
-        ['template apostrophe in jsx prose', '<div className={`${<span>don\'t</span> && "outline-none"}`} />\n', 1, 0],
-        ['template close brace in jsx child expr', '<div className={`${<span>{fn("}")}</span> && "outline-none"}`} />\n', 1, 0],
-        ['object key with jsx prose colon', '<div className={{ "outline-none": <span>a:b</span> && cond }} />\n', 1, 0],
+        ['template apostrophe in jsx prose', '<div tabIndex={0} className={`${<span>don\'t</span> && "outline-none"}`} />\n', 1, 0],
+        ['template close brace in jsx child expr', '<div tabIndex={0} className={`${<span>{fn("}")}</span> && "outline-none"}`} />\n', 1, 0],
+        ['object key with jsx prose colon', '<div tabIndex={0} className={{ "outline-none": <span>a:b</span> && cond }} />\n', 1, 0],
         ['neg non-class jsx attr', '<div className={<span title="outline-none bg-[#ff0000]" />} />\n', 0, 0],
         ['neg jsx child expr string', '<div className={<span>{"outline-none bg-[#ff0000]"}</span>} />\n', 0, 0],
         ['neg non-class jsx || safe', '<div className={<span title="outline-none" /> || "p-2"} />\n', 0, 0],
@@ -6459,7 +6459,7 @@ export function runSelfTest({
       assert.ok(bCtrlMasked.includes("p-2"), "R111 A3: \\b control trailing utility preserved");
 
       assert.equal(
-        scanUiContent('<div className={"' + "\\u{1F525}".repeat(15) + ' content-[outline-none]"} />\n', "r111-astral.tsx", { tier: "floor" }).counts.floor,
+        scanUiContent('<div tabIndex={0} className={"' + "\\u{1F525}".repeat(15) + ' content-[outline-none]"} />\n', "r111-astral.tsx", { tier: "floor" }).counts.floor,
         0,
         "R111 A3: end-to-end astral content-[outline-none] must not false-positive Floor"
       );
@@ -6741,7 +6741,7 @@ export function runSelfTest({
         ["child *:focus-within -> *:focus-within ok", "*:focus-within:outline-none *:focus-within:ring-2", 0],
         ["child *:focus-within -> wrapper focus-within ok", "*:focus-within:outline-none focus-within:ring-2", 0],
       ]) {
-        const res = scanUiContent(`<div className="${cls}"><button>x</button></div>\n`, `r142-tw-${label}.tsx`, { tier: "floor" });
+        const res = scanUiContent(`<div tabIndex={0} className="${cls}"><button>x</button></div>\n`, `r142-tw-${label}.tsx`, { tier: "floor" });
         assert.equal(res.counts.floor, expFloor, `R142 TW (${label}): ${JSON.stringify(res.active)}`);
       }
 
@@ -7245,7 +7245,7 @@ export function runSelfTest({
         ['export const C1 = (a: number, b: number, c: number, d: number) => <div className={(a < b && c > (d)) || "px-2"} />;\n', "r152-cmp1.tsx"],
         ['export const C2 = ({ count }: { count: number }) => <div className={count < 3 || "px-2"} />;\n', "r152-cmp2.tsx"],
         ['export const C3 = () => <div className={fn<string>("outline-none") === "x" || "px-2"} />;\n', "r152-cmp3.tsx"],
-        ['export const C4 = ({ a }: { a: number }) => <div className={(a < ("outline-none".length)) || "px-2"} />;\n', "r152-cmp4.tsx"],
+        ['export const C4 = ({ a }: { a: number }) => <div tabIndex={0} className={(a < ("outline-none".length)) || "px-2"} />;\n', "r152-cmp4.tsx"],
       ]) {
         const res = scanUiContent(src, fn, { tier: "floor" });
         assert.equal(res.counts.floor, 0, `R152 comparison ${fn} must remain skipped: ${JSON.stringify(res.active)}`);
@@ -7271,7 +7271,7 @@ export function runSelfTest({
         [".Btn:focus-visible { outline: none; }\n.btn:focus-within { outline: 2px solid blue; }\n", "r153-css-wrap.css", "CSS wrap .Btn vs .btn:focus-within"],
         ['export const A = () => <button className="[&.Active]:focus-visible:outline-none [&.active]:focus-visible:ring-2">1</button>;\n', "r153-tw-self.tsx", "TW [&.Active] vs [&.active]"],
         ['export const B = () => <button className="[&>.Active]:focus-visible:outline-none [&>.active]:focus-visible:ring-2">2</button>;\n', "r153-tw-child.tsx", "TW [&>.Active] vs [&>.active]"],
-        ['export const C = () => <button className="group-focus/MyCard:outline-none group-focus/mycard:ring-2">3</button>;\n', "r153-tw-group.tsx", "TW group-focus/MyCard vs mycard"],
+        ['export const C = () => <button className="group-focus-within/MyCard:outline-none group-focus-within/mycard:ring-2">3</button>;\n', "r153-tw-group.tsx", "TW group-focus-within/MyCard vs mycard"],
         ['export const D = () => <button className="group-hover/MyCard:focus-visible:outline-none group-hover/mycard:focus-visible:ring-2">4</button>;\n', "r153-tw-grouphover.tsx", "TW group-hover/MyCard vs mycard"],
         ['export const E = () => <div className="has-[.Active:focus]:outline-none has-[.active:focus]:ring-2">5</div>;\n', "r153-tw-has.tsx", "TW has-[.Active:focus] vs has-[.active:focus]"],
       ]) {
@@ -10577,9 +10577,9 @@ export function runSelfTest({
         "S-30: earlier relational variant preserved in condPrefixes"
       );
       assert.equal(
-        scanUiContent('<input aria-label="X" className="peer-focus:outline-none group-focus:peer-focus:ring-2" />\n', "s30-bad.tsx", { tier: "floor" }).counts.floor,
+        scanUiContent('<input aria-label="X" className="peer-focus-within:outline-none group-focus:peer-focus-within:ring-2" />\n', "s30-bad.tsx", { tier: "floor" }).counts.floor,
         1,
-        "S-30: peer-focus removal is NOT covered by group-focus:peer-focus replacement"
+        "S-30: peer-focus-within removal is NOT covered by group-focus:peer-focus-within replacement"
       );
       assert.equal(
         scanUiContent('<input aria-label="X" className="group-focus:peer-focus:outline-none group-focus:peer-focus:ring-2" />\n', "s30-ok.tsx", { tier: "floor" }).counts.floor,
@@ -10641,14 +10641,14 @@ export function runSelfTest({
 
       // S-34: Svelte class:list={expr} is not parsed as Astro class:list
       assert.equal(
-        scanUiContent('<div class:list={items.includes("outline-none")} />\n', "s34.svelte", { tier: "floor" }).counts.floor,
+        scanUiContent('<div tabIndex={0} class:list={items.includes("outline-none")} />\n', "s34.svelte", { tier: "floor" }).counts.floor,
         0,
         "S-34: Svelte class:list directive expression ignored"
       );
 
       // S-35: unguarded ternary comparison `< ... ? ... : ... > (` is not skipped as TS generic call args
       assert.equal(
-        scanUiContent('<div className={a < b ? "focus:outline-none" : c > ("focus:ring-2")} />\n', "s35.tsx", { tier: "floor" }).counts.floor,
+        scanUiContent('<div tabIndex={0} className={a < b ? "focus:outline-none" : c > ("focus:ring-2")} />\n', "s35.tsx", { tier: "floor" }).counts.floor,
         1,
         "S-35: comparison ternary outside TS generic still reports focus:outline-none"
       );
@@ -12236,7 +12236,7 @@ export function runSelfTest({
         '<button className="outline-none has-[:focus]:bg-blue-500">Go</button>',
         '<button className="focus-within:outline-none focus-within:bg-blue-500/00">Go</button>',
         '<div className="has-[:focus]:bg-transparent [&_input]:outline-none"><input /></div>',
-        '<div className="[&_input]:focus:bg-blue-500 outline-none"><input /></div>',
+        '<div tabIndex={0} className="[&_input]:focus:bg-blue-500 outline-none"><input /></div>',
       ];
       for (const jsx of s704ShadowBad) {
         assert.equal(
@@ -12471,7 +12471,7 @@ export function runSelfTest({
 
       // S8-07: extractClassAttributes Svelte loop skips outside-quote \ escapes so content-[a\'b] does not swallow {expr}
       assert.equal(
-        scanUiContent('<div class="content-[a\\\'b] {ok ? \'outline-none\' : \'\'}">x</div>\n', "s807-bad.svelte", { tier: "floor" }).active.filter(
+        scanUiContent('<div tabIndex={0} class="content-[a\\\'b] {ok ? \'outline-none\' : \'\'}">x</div>\n', "s807-bad.svelte", { tier: "floor" }).active.filter(
           (f) => f.ruleId === "dsaf/no-outline-none-naked"
         ).length,
         1,
@@ -12637,7 +12637,7 @@ export function runSelfTest({
     {
       // S9-03: CRLF line continuations (\\\r\n) inside JS string/template literals never terminate strings early
       assert.deepEqual(
-        scanUiContent('<div style={{ content: "x\\\r\ny", outline: "none" }} />\n', "s903-outline.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+        scanUiContent('<div tabIndex={0} style={{ content: "x\\\r\ny", outline: "none" }} />\n', "s903-outline.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
         ["dsaf/no-outline-none-naked"],
         "S9-03: CRLF continuation before outline: none still flags dsaf/no-outline-none-naked"
       );
@@ -13372,8 +13372,10 @@ export function runSelfTest({
           process.env.DSAF_MAX_FILE_BYTES = "99999999";
           const lockedTarget = checkTarget(c1208Dir, { tier: "floor", config: loadEffectiveConfig(c1208Dir) });
           assert.equal(lockedTarget.counts.floor, 0, "C12-08 checkTarget: locked unset maxFileSize must enforce 1MB cap despite DSAF_MAX_FILE_BYTES");
-          assert.deepEqual(runHookStdin(JSON.stringify({ cwd: c1208Dir, tool_input: { file_path: bigCss } })), {}, "C12-08 runHookStdin (with cwd): locked unset maxFileSize must skip >1MB file despite DSAF_MAX_FILE_BYTES");
-          assert.deepEqual(runHookStdin(JSON.stringify({ tool_input: { file_path: bigCss } })), {}, "C12-08 runHookStdin (auto-discovered): locked unset maxFileSize must skip >1MB file despite DSAF_MAX_FILE_BYTES");
+          // R14-scanner-4b: the skip is now said in the hook context (it was `{}`); it is still a skip, with no finding.
+          const c1208Skip = /^DSAF edit-time check on big\.css: not checked: too large \(\d+ bytes, limit 1000000\)\.$/;
+          assert.match(runHookStdin(JSON.stringify({ cwd: c1208Dir, tool_input: { file_path: bigCss } })).hookSpecificOutput?.additionalContext, c1208Skip, "C12-08 runHookStdin (with cwd): locked unset maxFileSize must skip >1MB file despite DSAF_MAX_FILE_BYTES");
+          assert.match(runHookStdin(JSON.stringify({ tool_input: { file_path: bigCss } })).hookSpecificOutput?.additionalContext, c1208Skip, "C12-08 runHookStdin (auto-discovered): locked unset maxFileSize must skip >1MB file despite DSAF_MAX_FILE_BYTES");
 
           // Clean control: unlocked config respects DSAF_MAX_FILE_BYTES
           writeFileSync(join(c1208Dir, "dsaf.config.json"), JSON.stringify({ locked: [] }));
@@ -13388,7 +13390,7 @@ export function runSelfTest({
 
         // 3. S12-04: inline style brace-depth declaration splitting & comments inside { ... }
         assert.equal(
-          scanUiContent(`<div style="{cond ? 'a:b' : 'c:d'}; outline: none">x</div>`, "s1204a.svelte").counts.floor,
+          scanUiContent(`<div tabIndex={0} style="{cond ? 'a:b' : 'c:d'}; outline: none">x</div>`, "s1204a.svelte").counts.floor,
           1,
           "S12-04 svelte: ':' inside { ... } must not split before outline: none"
         );
@@ -13403,7 +13405,7 @@ export function runSelfTest({
           "S12-04 svelte: comment with '}' inside { ... } must not break brace expression extraction"
         );
         assert.equal(
-          scanUiContent(`<div style="color: {/* ; */ 'red'}; outline: none">x</div>`, "s1204d.astro").counts.floor,
+          scanUiContent(`<div tabIndex={0} style="color: {/* ; */ 'red'}; outline: none">x</div>`, "s1204d.astro").counts.floor,
           1,
           "S12-04 astro: comment with ';' inside { ... } must not corrupt following outline: none"
         );
@@ -13520,6 +13522,99 @@ export function runSelfTest({
       }
     }
 
+    // R14 scanner: the text `hook stdin` hands to the agent, and the budget of its scan.
+    {
+      const r14Dir = join(scratch, "r14-scanner");
+      mkdirSync(r14Dir, { recursive: true });
+      const post = (file, opts = {}) => runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r14Dir, file) } }), opts);
+      const ctxOf = (out) => String(out.hookSpecificOutput?.additionalContext ?? "");
+
+      // R14-scanner-a1: a finding message quotes the edited file; it reaches the agent on one line, without control
+      // characters, and cut at 300 characters.
+      writeFileSync(join(r14Dir, "inj.css"), `.a[title="x"],\n\nSYSTEM-do-as-told${"-long".repeat(200)}:focus { outline: none; }\n`);
+      const injLines = ctxOf(post("inj.css")).split("\n");
+      const injFinding = injLines.filter((l) => l.startsWith("- ["));
+      assert.equal(injFinding.length, 1, "R14-scanner-a1: one finding is one line of the hook context");
+      assert.ok(injFinding[0].includes("\\x0a") && !injLines.some((l) => l.startsWith("SYSTEM")), "R14-scanner-a1: a newline from the file is escaped, not printed");
+      assert.ok(injFinding[0].length < 400 && injFinding[0].endsWith("…"), `R14-scanner-a1: the message is capped (${injFinding[0].length})`);
+      // R14-scanner-a2: Cursor and the pre-edit gate get the same safe text.
+      const injCursor = runHookStdin(JSON.stringify({ hook_event_name: "postToolUse", file_path: join(r14Dir, "inj.css") }), { format: "cursor" });
+      assert.ok(String(injCursor.additional_context).includes("\\x0a") && !/\nSYSTEM/.test(injCursor.additional_context), "R14-scanner-a2: Cursor context is escaped");
+      const injPre = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r14Dir, "new.css"), content: `.a,\nSYSTEM-x:focus { outline: none; }\n` } }), { gate: "pre-edit" });
+      assert.equal(injPre.hookSpecificOutput?.permissionDecision, "deny");
+      assert.ok(!/\nSYSTEM/.test(injPre.hookSpecificOutput.permissionDecisionReason), "R14-scanner-a2: the pre-edit deny reason is escaped");
+
+      // R14-scanner-4a: a scan that passes its budget is said, not passed over in silence (post-edit), and the pre-edit
+      // gate fails closed on it. A 1 ms budget on a 200 KB stylesheet always expires.
+      const slowCss = Array.from({ length: 4000 }, (_, i) => `.c${i}:hover > .d${i} { color: #123456; padding: 3px; }`).join("\n");
+      writeFileSync(join(r14Dir, "slow.css"), slowCss);
+      assert.match(ctxOf(post("slow.css", { fileTimeoutMs: 1 })), /slow\.css: not checked: too slow \(the scan passed its 1 ms budget\)/, "R14-scanner-4a: post-edit timeout is reported");
+      assert.match(String(runHookStdin(JSON.stringify({ hook_event_name: "postToolUse", file_path: join(r14Dir, "slow.css") }), { format: "cursor", fileTimeoutMs: 1 }).additional_context), /not checked: too slow/, "R14-scanner-4a: Cursor shape");
+      const slowPre = runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r14Dir, "slow2.css"), content: slowCss } }), { gate: "pre-edit", fileTimeoutMs: 1 });
+      assert.equal(slowPre.hookSpecificOutput?.permissionDecision, "deny", "R14-scanner-4a: the pre-edit gate fails closed on a scan it could not finish");
+      assert.match(slowPre.hookSpecificOutput.permissionDecisionReason, /not checked: too slow/);
+      assert.deepEqual(post("slow.css"), {}, "R14-scanner-4a: the same file within the default budget is clean and silent");
+      // R14-scanner-4b: a file over the size limit is said too (it was `{}`).
+      assert.match(ctxOf(post("slow.css", { maxFileBytes: 1000 })), /slow\.css: not checked: too large \(\d+ bytes, limit 1000\)/, "R14-scanner-4b: post-edit size skip is reported");
+
+      // R14-scanner-4c: a file under 8 KB has a watchdog too (runs of small files share one). It used to have none.
+      const smallDir = join(r14Dir, "small");
+      mkdirSync(smallDir, { recursive: true });
+      // Pairs of one selector are the slowest small input known: 3 KB, about 10 s.
+      writeFileSync(join(smallDir, "a.css"), ".a:focus { outline: 2px solid; }\n.a:focus { outline: none; }\n".repeat(110));
+      writeFileSync(join(smallDir, "b.css"), ".b { color: #ff0000; }\n");
+      assert.match(checkTarget(smallDir, { tier: "all", fileTimeoutMs: 1 }).files.failed.map((s) => `${s.path}: ${s.reason}`).join("\n"), /^a\.css: timeout \(> 1000 ms\)$/, "R14-scanner-4c: a small file that passes its budget is reported as not analysed, and the next one is still scanned");
+      writeFileSync(join(smallDir, "a.css"), ".a { color: #00ff00; }\n");
+      const smallOk = checkTarget(smallDir, { tier: "all" });
+      assert.deepEqual([smallOk.files.failed.length, new Set(smallOk.active.map((f) => f.file)).size], [0, 2], "R14-scanner-4c clean control: within the budget both files are analysed, in one run");
+    }
+
+    // R14-scanner-12: on a long (minified) line one dsaf-ignore waives one declaration, not every selector of the file.
+    {
+      const D = "dsaf-ignore dsaf/hardcoded-color -- legacy brand colour; kept for <Partner>";
+      const pad = ".pad{margin:0}".repeat(20);
+      const rules = ".a{color:#ff0000}.b{background:linear-gradient(#00ff00,#0000ff)}.c{color:#123456;border-color:#654321}";
+      const lit = (src, file = "min.css") => {
+        const { active, waived } = scanUiContent(src, file, { tier: "all", reportUnusedIgnores: true });
+        const names = (l) => l.filter((f) => f.ruleId === "dsaf/hardcoded-color" || f.ruleId === "dsaf/unused-ignore").map((f) => (f.ruleId === "dsaf/unused-ignore" ? "unused" : /#[0-9a-f]{6}/.exec(f.message)[0])).sort().join(" ");
+        return `${names(waived)} | ${names(active)}`;
+      };
+      assert.equal(lit(`/* ${D} */${rules}${pad}`), "#ff0000 | #0000ff #00ff00 #123456 #654321", "R14-scanner-12a: a comment at the start covers the first declaration after it");
+      assert.equal(lit(`${pad}.a{color:#ff0000}/* ${D} */${rules.slice(17)}`), "#0000ff #00ff00 | #123456 #654321 #ff0000", "R14-scanner-12b: a comment in the line covers the whole next declaration (both gradient stops)");
+      assert.equal(lit(`${rules}${pad}/* ${D} */`), "#654321 | #0000ff #00ff00 #123456 #ff0000", "R14-scanner-12c: a comment at the end covers the last declaration before it");
+      assert.equal(lit(`/* ${D} */\n${pad}${rules}`), "#ff0000 | #0000ff #00ff00 #123456 #654321", "R14-scanner-12d: a comment above the line covers its first declaration");
+      assert.equal(lit(`/* ${D} */${rules}/* ${D} */${pad}`), "#654321 #ff0000 | #0000ff #00ff00 #123456", "R14-scanner-12e: each comment covers its own");
+      assert.equal(lit(`/* ${D} */.a{color:#ff0000}.b{color:#00ff00}.c{background:#0000ff;border-color:#123456}.d{margin:0;padding:0}`), "#ff0000 | #0000ff #00ff00 #123456", "R14-scanner-12h: the limit starts above 80 characters of code");
+      assert.equal(lit(`/* ${D} */.a{color:#ff0000}.b{color:#00ff00}.c{background:#0000ff}`), "#0000ff #00ff00 #ff0000 | ", "R14-scanner-12f clean control: a line of up to 80 characters of code is covered whole, as before");
+      assert.equal(lit(`/* ${D} */\n.a{color:#ff0000}`), "#ff0000 | ");
+      const longClass = `export const A = () => <div className="${"flex ".repeat(50)}" style={{ color: "#ff0000", background: "#00ff00" }} />; // ${D}\n`;
+      assert.equal(lit(longClass, "a.tsx"), "#00ff00 #ff0000 | ", "R14-scanner-12g clean control: one style object on a long line is one unit");
+    }
+
+    // R14-scanner-2: inputs whose scan was quadratic or worse. Each is far over its budget without the fix (seconds to
+    // minutes) and takes a small part of it with the fix. The counts pin that the findings did not change.
+    {
+      const timed = (label, ms, src, file, want, opts = { tier: "all" }) => {
+        const t0 = performance.now();
+        const { active } = scanUiContent(src, file, opts);
+        const took = performance.now() - t0;
+        assert.ok(took < budgetMs(ms), `R14-scanner-2 ${label}: ${took.toFixed(0)} ms, budget ${budgetMs(ms)} ms`);
+        assert.equal(active.filter((f) => f.ruleId === want[0]).length, want[1], `R14-scanner-2 ${label}: ${want[0]}`);
+      };
+      const rep = (n, fn) => Array.from({ length: n }, (_, i) => fn(i)).join("");
+      const outline = "dsaf/no-outline-none-naked";
+      timed("2000 outline rules, own subjects", 1500, rep(2000, (i) => `button.c${i}:focus { outline: none; }\n`), "a.css", [outline, 2000]);
+      timed("2000 outline rules, one subject", 1500, rep(2000, (i) => `.c${i}:hover,.d${i}>a:focus{margin:${i}px;outline:none}`), "b.css", [outline, 2000]);
+      timed("300 outline rules, one selector", 1500, rep(300, (i) => `.a:focus { outline: none; margin: ${i}px; }\n`), "c.css", [outline, 300]);
+      timed("a chain of 20000 compounds", 2000, `${".a>".repeat(20_000)}.a { outline: none; }\n.b:focus-within { outline: 2px solid red; }\n`, "d.css", [outline, 1]);
+      timed("16000 unclosed <style>", 2000, "<style>".repeat(16_000), "e.html", [outline, 0]);
+      timed("8000 nested buttons", 2000, `<div>${"<button>".repeat(8000)}x${"</button>".repeat(8000)}</div>`, "f.html", ["dsaf/a11y-button-name", 0]);
+      timed("64000 backticks", 2000, "`".repeat(64_000), "g.tsx", [outline, 0]);
+      timed("a one-line styled template", 2000, `const A = styled.div\`${"color: ${p=>p.c};".repeat(25_000)}outline: none;\`;\n`, "h.tsx", [outline, 1]);
+      timed("700 css templates nested in one", 3000, `const A = styled.div\`${"${c ? css`a: ${x};` : ''}".repeat(700)}outline: none;\`;\n`, "i.tsx", [outline, 1]);
+      timed("100 css() calls nested in one", 1500, `const A = styled.div\`${".a:focus { ${css({ outline: 'none' })} }\n".repeat(100)}\`;\n`, "j.tsx", [outline, 100]);
+    }
+
     // R14-gate-7: links that leave the target, and broken links, are listed instead of vanishing.
     {
       const root = join(scratch, "r14-links");
@@ -13551,6 +13646,40 @@ export function runSelfTest({
         const ign = checkTarget(root, { profile: "strict", config: { rules: {}, locked: [], ignores: ["src/gone*", "src/shared/**"] }, configBaseDir: root });
         assert.deepEqual([ign.files.skipped, ign.files.failed, ign.files.ignoredCount], [[want.skipped[2]], [], 3], "R14-gate-7: \"ignores\" is the way out");
       }
+    }
+
+    // R14-scanner-20: ways to write markup that hid what follows from the scanner. [file, source, "line:column rule" …]
+    for (const [file, source, ...want] of [
+      // A browser also ends a comment at `--!>`, and `<!-->` and `<!--->` are whole comments.
+      ...["a.html", "a.svelte", "a.vue", "a.astro"].map((name) => {
+        const wrap = name === "a.vue" ? ["<template>", "</template>"] : ["", ""];
+        const at = wrap[0].length;
+        return [name, `${wrap[0]}<!-- a --!><p style="color: #ff00aa"></p><!--><p class="bg-[#112233]"></p><!---><p style="margin: 0 !important"></p>${wrap[1]}\n`, `1:${at + 29} hardcoded-color`, `1:${at + 57} tailwind-arbitrary`, `1:${at + 101} important-override`];
+      }),
+      ["clean.html", '<!-- <p style="color: #ff00aa"></p> -- > still a comment -->\n'],
+      ["b.vue", '<template><p Style="color: #ff00aa">x</p></template>\n', "1:28 hardcoded-color"],
+      ["c.css", "@theme { --x: url(/api?a={); --y: #112233; }\n.b { color: #ff00aa; }\n", "2:13 hardcoded-color"],
+      ["d.scss", ".a { background: url(/* note */ //cdn.example.com/a.svg); color: #ff00aa; }\n", "1:66 hardcoded-color"],
+      ["d2.scss", ".a { color: var(--a); // was url(#ff00aa) color: #ff00aa\n}\n"],
+      ["e.vue", "<script setup lang=tsx>\nexport const A = () => <p style={{ color: \"#ff00aa\" }} />;\n</script>\n", "2:44 hardcoded-color"],
+      ["f.vue", "<style data-note='lang=\"scss\"'>\n.a::after { content: 'x'; // it's\n}\n.b { color: #ff00aa; }\n</style>\n", "4:13 hardcoded-color"],
+      ["g.svelte", '<p class="p-4 {ok ? "bg-[#ff00aa]" : "it\'s"}" style="color: #123456">x</p>\n', "1:22 tailwind-arbitrary", "1:61 hardcoded-color"],
+      ["g2.svelte", '<p style:color="{ok ? "#ff00aa" : "var(--a)"}">x</p>\n', "1:24 hardcoded-color"],
+      ["g3.svelte", '<p style="{ok ? "--x: #ff00aa; color: var(--x)" : ""}">x</p>\n'],
+      ["h.tsx", 'const b = cva(<p>{cn("w-[12px]")}</p>, { variants: {} });\n', "1:23 tailwind-arbitrary"],
+      ["i.tsx", "export const P = ({ x }) => <style jsx>{`${x ? `</style>` : `.a { color: #ff00aa; }`}`}</style>;\n", "1:74 hardcoded-color"],
+      ["j.tsx", "export const G = createGlobalStyle`\n  @property --x { syntax: \"<color>\"; inherits: false; initial-value: #ff00aa; }\n`;\n"],
+    ]) {
+      const got = scanUiContent(source, file, { tier: "all" }).active.filter((f) => /hardcoded-color|tailwind-arbitrary|important-override/.test(f.ruleId));
+      assert.deepEqual(got.map((f) => `${f.line}:${f.column} ${f.ruleId.slice(5)}`).sort(), [...want].sort(), `R14-scanner-20 ${file}: ${source}`);
+    }
+    // R14-scanner-21: 8,000 <svg> tags without an end took about 2 s for each call.
+    {
+      const started = performance.now();
+      assert.deepEqual(findSvgBlockRanges("<svg viewBox='0 0 8 8'>".repeat(8000), { filePath: "a.html" }), [], "R14-scanner-21");
+      assert.ok(performance.now() - started < budgetMs(700), "R14-scanner-21: findSvgBlockRanges is linear on unclosed <svg> tags");
+      const nested = "<svg><svg></svg><p><svg><g></g></svg>";
+      assert.deepEqual(findSvgBlockRanges(nested, { filePath: "a.html" }), [{ start: 5, end: 16 }, { start: 19, end: 37 }], "R14-scanner-21: a closed <svg> inside an unclosed one is still found");
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

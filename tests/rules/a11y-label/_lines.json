@@ -1,0 +1,17 @@
+{
+  "invalid/ng-no-label.component.html": [2],
+  "invalid/input-without-label.astro": [5],
+  "invalid/bare-input.html": [9],
+  "invalid/bare-input.svelte": [3],
+  "invalid/bare-textarea.html": [9],
+  "invalid/checkbox-placeholder.html": [2],
+  "invalid/document-empty-label.html": [4, 5, 6],
+  "invalid/hidden-field-shown-later.vue": [4, 5, 6, 7],
+  "invalid/jinja-bare-input.html": [3],
+  "invalid/label-for-wrong-id.html": [10],
+  "invalid/orphan-label.html": [9],
+  "invalid/resolved-type-text.jsx": [3],
+  "invalid/style-display-conditional.tsx": [2],
+  "invalid/style-opacity-zero.tsx": [2],
+  "invalid/two-inputs.html": [10, 11]
+}

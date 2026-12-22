@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><title>t</title></head><body><main>
+<button aria-labelledby="missing">Save</button>
+<button aria-labelledby="missing name"></button><span id="name">Close</span>
+<button aria-labelledby="icon"></button><span id="icon"><img src="a.png" alt="Search"></span>
+<button aria-labelledby="count"></button><span id="count"></span>
+<button aria-labelledby="live"></button><span id="live" role="status"></span>
+<button aria-labelledby="i18n"></button><span id="i18n" data-i18n="save"></span>
+<input type="submit"><input type="reset"><input type="submit" value="Send">
+<div role="button" tabindex="0">Open</div>
+<div role="button" tabindex="0" class="js-toggle"></div>
+<script>document.getElementById("count").textContent = "3 new"; document.querySelector(".js-toggle").textContent = "Toggle";</script>
+</main></body></html>

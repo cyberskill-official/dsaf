@@ -36,7 +36,7 @@ const CHECKER_REPLACEMENTS = {
     ["extractCssRuleBlocks", "function extractCssRuleBlocks() { return []; }"], // read by those phases
     // Not called with the options the checker passes (tier reflex, no config, repository facts given).
     ...absentFunctions(
-      "scanCssSlicesFloor", "scanTailwindFloor", "scanSvelteClassFloor", "scanStyleSurfacesFloor", "scanVideoAutoplayFloor",
+      "scanCssSlicesFloor", "scanTailwindFloor", "scanSvelteClassFloor", "scanStyleSurfacesFloor", "dropUnfocusableOutlineFindings", "scanVideoAutoplayFloor",
       "hasCssSemanticTokensText", "hasCssMotionTokensText", "hasExternalSemanticCssFromPaths"
     ),
     // Read only to report unused dsaf-ignore comments, which the checker does not.

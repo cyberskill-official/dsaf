@@ -58,6 +58,9 @@ import {
   formatDenseOutput,
   formatGithubAnnotations,
   formatSarif,
+  hasJsxScriptTag,
+  htmlCommentCloseAt,
+  normalizeSvelteAttrQuotes,
   isCtrlParenAt,
   isDirectCliEntry,
   isRealOpenTagAttrPos as ciIsRealOpenTagAttrPos,
@@ -834,7 +837,7 @@ export function projectMdxAsAstro(raw) {
     }
     if (ch === "<") {
       if (s.startsWith("<!--", i)) {
-        const e = s.indexOf("-->", i + 4);
+        const e = htmlCommentCloseAt(s, i);
         i = e === -1 ? n : e + 3;
         continue;
       }
@@ -954,6 +957,16 @@ function readDecodedFileHead(absPath, maxBytes = 8192) {
     }
   }
 }
+
+// The watchdog of runWithBudget starts a thread per call: measured 0.13 to 0.4 ms, which is 15 to 67 percent of the scan
+// of a file under 8 KB and noise above it. So checkTarget gives each file over WATCHDOG_MIN_BYTES its own budget and
+// scans runs of smaller files under one (scanTargetFiles); `hook stdin` scans one file and always has one.
+const WATCHDOG_MIN_BYTES = 8192;
+// A budget under one second is meant for big files: the first small files of a run take tens of ms while the code warms up.
+const SMALL_FILE_MIN_BUDGET_MS = 1000;
+// Budget of one `dsaf hook stdin` scan. The installed hooks give the client 5 s (installAgentHook `timeout: 5`), and
+// starting node (and npx) takes part of that, so the scan stops early enough to still answer.
+export const HOOK_STDIN_BUDGET_MS = 3500;
 
 /** Run a synchronous function under a wall-clock budget (0 = no budget). Throws ERR_SCRIPT_EXECUTION_TIMEOUT. */
 function runWithBudget(fn, ms) {
@@ -1696,7 +1709,7 @@ function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null
     return stripTokenBlocksPreservingLines(clean);
   }
   const ctx = markupCtx || scanMarkupContexts(clean, markupOpts || {});
-  const hasStyleBlock = (clean.includes("<style") || clean.includes("<STYLE")) ? extractRealStyleBlocks(clean, ctx, markupOpts || {}) : [];
+  const hasStyleBlock = /<style/i.test(clean) ? extractRealStyleBlocks(clean, ctx, markupOpts || {}) : [];
   const hasSvg = clean.includes("<svg") || clean.includes("<SVG");
   if (hasStyleBlock.length === 0 && !hasSvg) {
     return clean;
@@ -3969,6 +3982,10 @@ function normalizeCssSelectorCaseUncached(sel, opts = {}) {
     const valOut = flag === "i" ? valTok.toLowerCase() : valTok;
     return `[${attrName}${op}${valOut}${flag ? `${compact ? "_" : " "}${flag}` : ""}]`;
   };
+  // `out` is the text since the last combinator and `head` everything before it: the two tail tests below then read one
+  // compound, not the whole result so far (a 100 KB selector chain re-read it at every combinator). `out` is only
+  // empty while `head` is, and `head` never ends in a space that a tail test would have to see.
+  let head = "";
   let out = "";
   let i = 0;
   while (i < str.length) {
@@ -3976,18 +3993,20 @@ function normalizeCssSelectorCaseUncached(sel, opts = {}) {
     if (/\s/.test(ch)) {
       while (i < str.length && /\s/.test(str[i])) i++;
       if (out && !/[>+~(\s]$/.test(out) && i < str.length && !/[>+~)]/.test(str[i])) {
-        out += " ";
+        head += out;
+        out = " ";
       }
       continue;
     }
     if (ch === ">" || ch === "+" || ch === "~") {
-      out = out.replace(/ +$/, "");
+      head += out.replace(/ +$/, "");
+      out = "";
       if (compact) {
         out += ch;
         i++;
         while (i < str.length && /\s/.test(str[i])) i++;
       } else {
-        out += out ? ` ${ch}` : ch;
+        out += head ? ` ${ch}` : ch;
         i++;
         while (i < str.length && /\s/.test(str[i])) i++;
         if (i < str.length && str[i] !== ")") out += " ";
@@ -4138,7 +4157,7 @@ function normalizeCssSelectorCaseUncached(sel, opts = {}) {
     out += ch;
     i++;
   }
-  return out.trim();
+  return (head + out).trim();
 }
 
 function parseSimpleCompoundAtoms(rawSel) {
@@ -5534,7 +5553,10 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     }
     return true;
   };
-  const activeRemovals = removals.filter((rem) => !rem.isSafeNotFocusVisible);
+  // `peer-focus:`, `group-focus:` and `in-focus:outline-none` apply while ANOTHER element (the peer, an ancestor) has focus,
+  // and only one element has focus at a time: they never hide this element's own focus ring. `*-focus-within` can match
+  // while this element itself is focused, so it stays a removal.
+  const activeRemovals = removals.filter((rem) => !rem.isSafeNotFocusVisible && !/^(?:peer|group|in)-focus(?:-visible)?(?:\/[\w-]+)?$/.test(rem.relFocusPrefix || ""));
   let uncovered = activeRemovals.filter((rem) => !replacements.some((rep) => coversRemoval(rep, rem)));
   if (uncovered.length > 0) {
     const altIndicators = collectTwAltFocusIndicators([prevSameRuleClasses, s, extraReplacementClasses]);
@@ -8033,8 +8055,9 @@ function scanClassHelperCalls(attrScan) {
       return keys;
     };
     let helperCursor = 0;
+    let jsxArgs = []; // arguments of the last helper call that are JSX: its own literals are not read there, a nested call's are
     for (const hm of attrScan.s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|cx|twMerge|twJoin|classNames|classnames|cva|tv)\b/g)) {
-      if (hm.index < helperCursor || insideAttr(hm.index) || isHelperBlockedPos(hm.index)) continue;
+      if ((hm.index < helperCursor && !jsxArgs.some(([a, b]) => hm.index > a && hm.index < b)) || insideAttr(hm.index) || isHelperBlockedPos(hm.index)) continue;
       if (/\bfunction\s*\*?\s*$/.test(attrScan.s.slice(Math.max(0, hm.index - 24), hm.index))) continue;
       const openP = skipOptionalTsGenericAt(hm.index + hm[0].length);
       if (openP === -1 || attrScan.s[openP] !== "(") continue;
@@ -8042,6 +8065,7 @@ function scanClassHelperCalls(attrScan) {
       if (closeP === -1) continue;
       if (isNonCallHelperDecl(attrScan.s, hm.index, openP, closeP, (str, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc))) continue;
       const args = splitTopLevelSpan(openP + 1, closeP, ",");
+      if (closeP >= helperCursor) jsxArgs = args.filter(([a, b]) => /^[\s(]*<[A-Za-z>]/.test(attrScan.s.slice(a, b)));
       const isCva = hm[1] === "cva";
       const isTv = hm[1] === "tv";
       if ((isTv || (isCva && args.length === 1)) && args.length > 0) {
@@ -8135,7 +8159,7 @@ function scanClassHelperCalls(attrScan) {
           }
         }
       }
-      helperCursor = closeP + 1;
+      helperCursor = Math.max(helperCursor, closeP + 1);
     }
   }
 }
@@ -9980,6 +10004,20 @@ function collectBorderTupleState(maskedBody, initTuple = null, baseOffset = 0, i
   return borderTuple;
 }
 
+// The border, shadow and ring declarations of a rule body, in order. They depend on the body and on three flags only, and
+// the focus checks read the same bodies once per pair of rules, so the lists are kept (bounded like memoSelectorCall).
+const borderShadowEventMemo = new Map();
+function borderShadowEventsOf(rawStr, allowFocusVariants, treatFocusMatch, applyKillersOnly) {
+  const flags = (allowFocusVariants ? 1 : 0) + (treatFocusMatch ? 2 : 0) + (applyKillersOnly ? 4 : 0);
+  let memo = borderShadowEventMemo.get(flags);
+  if (!memo) borderShadowEventMemo.set(flags, (memo = new Map()));
+  let events = memo.get(rawStr);
+  if (events) return events;
+  events = readBorderShadowEvents(rawStr, allowFocusVariants, treatFocusMatch, applyKillersOnly);
+  if (memo.size >= 5000) memo.clear();
+  memo.set(rawStr, events);
+  return events;
+}
 function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
   const {
     borderTuple = collectBorderTupleState(""),
@@ -9993,8 +10031,6 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
     applyKillersOnly = false,
   } = options;
   const rawStr = String(rawBody || "");
-  const masked = maskCssQuotedStringsPreservingLines(rawStr);
-  const cssDeclOnly = maskAtApplyDeclsPreservingLines(masked);
   const setTargetComp = (targetObj, comp, state, imp, off, spec = 0) => {
     if (impFilter === "normal-only" && imp) return;
     if (impFilter === "important-only" && !imp) return;
@@ -10027,29 +10063,82 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
     setTargetComp(targetTuple, comp, state, imp, off, spec);
   };
 
-  const SIDE_WORD_MAP = BORDER_SIDE_WORD_MAP;
+  const boxDecls = [];
+  for (const ev of borderShadowEventsOf(rawStr, allowFocusVariants, treatFocusMatch, applyKillersOnly)) {
+    if ((impFilter === "normal-only" && ev.imp) || (impFilter === "important-only" && !ev.imp)) continue;
+    const offset = baseOffset + ev.offset;
+    if (ev.kind === "box") {
+      boxDecls.push({ vis: ev.vis, imp: ev.imp, offset, spec: ev.spec ?? 0, candWinsImportant, fromRingFamily: ev.fromRingFamily || null });
+      continue;
+    }
+    if (ev.kind === "css-border") {
+      borderTuple.sawBorder = true;
+      const { bProp, bInfo, side, spec } = ev;
+      if (bProp === "border-style") setBorderComp("style", bInfo.state, bInfo.isImportant, offset, side, spec);
+      else if (bProp === "border-width") setBorderComp("width", bInfo.state, bInfo.isImportant, offset, side, spec);
+      else if (bProp === "border-color") setBorderComp("color", bInfo.state, bInfo.isImportant, offset, side, spec);
+      else {
+        const bSup = new Set(bInfo.suppressedProps);
+        setBorderComp("style", bSup.has("style") ? "invisible" : "visible", bInfo.isImportant, offset, side, spec);
+        setBorderComp("width", bSup.has("width") ? "invisible" : "visible", bInfo.isImportant, offset, side, spec);
+        setBorderComp("color", bSup.has("color") ? "invisible" : "visible", bInfo.isImportant, offset, side, spec);
+      }
+      continue;
+    }
+    if (ev.kind === "tw-border") {
+      borderTuple.sawBorder = true;
+      const { rb, imp, spec } = ev;
+      if (rb.killsStyle) setBorderComp("style", "invisible", imp, offset, rb.side, spec);
+      else if (!applyKillersOnly && rb.setsStyle) setBorderComp("style", "visible", imp, offset, rb.side, spec);
+      if (rb.killsWidth) setBorderComp("width", "invisible", imp, offset, rb.side, spec);
+      else if (!applyKillersOnly && rb.setsWidth) setBorderComp("width", "visible", imp, offset, rb.side, spec);
+      if (rb.killsColor) setBorderComp("color", "invisible", imp, offset, rb.side, spec);
+      else if (!applyKillersOnly && rb.setsColor) setBorderComp("color", "visible", imp, offset, rb.side, spec);
+      continue;
+    }
+    if (ev.kind === "tw-ring") {
+      const { rb, imp, spec } = ev;
+      const tgt = rb.family === "inset-ring" ? insetRingTuple : ringTuple;
+      if (rb.killsWidth || rb.killsStyle) setRingComp(tgt, "width", "invisible", imp, offset, spec);
+      else if (!applyKillersOnly && rb.setsWidth) setRingComp(tgt, "width", "visible", imp, offset, spec);
+      if (rb.killsColor) setRingComp(tgt, "color", "invisible", imp, offset, spec);
+      else if (!applyKillersOnly && rb.setsColor) setRingComp(tgt, "color", "visible", imp, offset, spec);
+    }
+  }
+  for (const comp of ["style", "width", "color"]) {
+    const sideStates = ["t", "r", "b", "l"].map((sCh) => borderTuple.sides[sCh][comp]);
+    if (sideStates.every((st) => st.state === "invisible")) {
+      const allImp = sideStates.every((st) => st.imp);
+      const maxOff = Math.max(...sideStates.map((st) => st.offset));
+      const minSpec = Math.min(...sideStates.map((st) => st.spec ?? 0));
+      setTargetComp(borderTuple, comp, "invisible", allImp, maxOff, minSpec);
+    }
+  }
+  return { borderTuple, boxDecls, ringTuple, insetRingTuple };
+}
+function readBorderShadowEvents(rawStr, allowFocusVariants, treatFocusMatch, applyKillersOnly) {
   const events = [];
+  if (!/border|shadow|@apply/i.test(rawStr)) return events;
+  const masked = maskCssQuotedStringsPreservingLines(rawStr);
+  const cssDeclOnly = maskAtApplyDeclsPreservingLines(masked);
+  const SIDE_WORD_MAP = BORDER_SIDE_WORD_MAP;
   const cssDeclSpec = treatFocusMatch ? 2 : 0;
   for (const bm of cssDeclOnly.matchAll(/(?<![a-zA-Z0-9_$@-])border(?:-(inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block))?(?:-(style|width|color))?\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
     const side = bm[1] ? SIDE_WORD_MAP[bm[1].toLowerCase()] || "" : "";
     const sub = bm[2] ? bm[2].toLowerCase() : "";
     const bProp = sub ? `border-${sub}` : "border";
     const bInfo = classifyBorderDecl(bProp, bm[3]);
-    if (impFilter === "normal-only" && bInfo.isImportant) continue;
-    if (impFilter === "important-only" && !bInfo.isImportant) continue;
-    events.push({ kind: "css-border", offset: baseOffset + bm.index, side, bProp, bInfo, spec: cssDeclSpec });
+    events.push({ kind: "css-border", offset: bm.index, imp: Boolean(bInfo.isImportant), side, bProp, bInfo, spec: cssDeclSpec });
   }
   for (const bm of cssDeclOnly.matchAll(/(?<![a-zA-Z0-9_$@-])box-shadow\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
     const imp = /!\s*important\b/i.test(bm[1]);
-    if (impFilter === "normal-only" && imp) continue;
-    if (impFilter === "important-only" && !imp) continue;
     const cleanBox = bm[1].replace(/!\s*important\b/gi, "").trim();
     const vis = Boolean(
       cleanBox &&
         !/^(?:none|0|initial|inherit|unset)$/i.test(cleanBox) &&
         splitTopLevelCommas(cleanBox).some((layer) => isBoxShadowLayerVisible(layer))
     );
-    events.push({ kind: "box", offset: baseOffset + bm.index, imp, vis, fromRingFamily: null, spec: cssDeclSpec });
+    events.push({ kind: "box", offset: bm.index, imp, vis, fromRingFamily: null, spec: cssDeclSpec });
   }
 
   for (const st of extractAtApplyStatements(rawStr)) {
@@ -10069,9 +10158,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
       const rb = classifyTwRingOrBorder(rawTok);
       if (!rb) continue;
       const tokImp = stmtImp || /(?:^|:)!|!$/.test(rawTok);
-      if (impFilter === "normal-only" && tokImp) continue;
-      if (impFilter === "important-only" && !tokImp) continue;
-      const off = baseOffset + appStart + tokIdx;
+      const off = appStart + tokIdx;
       const evSpec = treatFocusMatch ? 2 : twFocusVariantRank(info.focusKind);
       if (rb.family === "border") {
         const isKiller = rb.killsWidth || rb.killsStyle || rb.killsColor;
@@ -10100,57 +10187,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
     }
   }
 
-  events.sort((a, b) => a.offset - b.offset);
-  const boxDecls = [];
-  for (const ev of events) {
-    if (ev.kind === "box") {
-      boxDecls.push({ vis: ev.vis, imp: ev.imp, offset: ev.offset, spec: ev.spec ?? 0, candWinsImportant, fromRingFamily: ev.fromRingFamily || null });
-      continue;
-    }
-    if (ev.kind === "css-border") {
-      borderTuple.sawBorder = true;
-      const { bProp, bInfo, offset, side, spec } = ev;
-      if (bProp === "border-style") setBorderComp("style", bInfo.state, bInfo.isImportant, offset, side, spec);
-      else if (bProp === "border-width") setBorderComp("width", bInfo.state, bInfo.isImportant, offset, side, spec);
-      else if (bProp === "border-color") setBorderComp("color", bInfo.state, bInfo.isImportant, offset, side, spec);
-      else {
-        const bSup = new Set(bInfo.suppressedProps);
-        setBorderComp("style", bSup.has("style") ? "invisible" : "visible", bInfo.isImportant, offset, side, spec);
-        setBorderComp("width", bSup.has("width") ? "invisible" : "visible", bInfo.isImportant, offset, side, spec);
-        setBorderComp("color", bSup.has("color") ? "invisible" : "visible", bInfo.isImportant, offset, side, spec);
-      }
-      continue;
-    }
-    if (ev.kind === "tw-border") {
-      borderTuple.sawBorder = true;
-      const { rb, imp, offset, spec } = ev;
-      if (rb.killsStyle) setBorderComp("style", "invisible", imp, offset, rb.side, spec);
-      else if (!applyKillersOnly && rb.setsStyle) setBorderComp("style", "visible", imp, offset, rb.side, spec);
-      if (rb.killsWidth) setBorderComp("width", "invisible", imp, offset, rb.side, spec);
-      else if (!applyKillersOnly && rb.setsWidth) setBorderComp("width", "visible", imp, offset, rb.side, spec);
-      if (rb.killsColor) setBorderComp("color", "invisible", imp, offset, rb.side, spec);
-      else if (!applyKillersOnly && rb.setsColor) setBorderComp("color", "visible", imp, offset, rb.side, spec);
-      continue;
-    }
-    if (ev.kind === "tw-ring") {
-      const { rb, imp, offset, spec } = ev;
-      const tgt = rb.family === "inset-ring" ? insetRingTuple : ringTuple;
-      if (rb.killsWidth || rb.killsStyle) setRingComp(tgt, "width", "invisible", imp, offset, spec);
-      else if (!applyKillersOnly && rb.setsWidth) setRingComp(tgt, "width", "visible", imp, offset, spec);
-      if (rb.killsColor) setRingComp(tgt, "color", "invisible", imp, offset, spec);
-      else if (!applyKillersOnly && rb.setsColor) setRingComp(tgt, "color", "visible", imp, offset, spec);
-    }
-  }
-  for (const comp of ["style", "width", "color"]) {
-    const sideStates = ["t", "r", "b", "l"].map((sCh) => borderTuple.sides[sCh][comp]);
-    if (sideStates.every((st) => st.state === "invisible")) {
-      const allImp = sideStates.every((st) => st.imp);
-      const maxOff = Math.max(...sideStates.map((st) => st.offset));
-      const minSpec = Math.min(...sideStates.map((st) => st.spec ?? 0));
-      setTargetComp(borderTuple, comp, "invisible", allImp, maxOff, minSpec);
-    }
-  }
-  return { borderTuple, boxDecls, ringTuple, insetRingTuple };
+  return events.sort((a, b) => a.offset - b.offset);
 }
 
 export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
@@ -11250,6 +11287,7 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
   // `:focus-within` / `:has(:focus)` hosts, as compound lists joined by one space, and their last compound alone. Each
   // maps to what the focused descendant must be: "" for any, or the compound named inside `:has(input:focus)`.
   const hostKeys = new Map();
+  let hostKeyMaxSpaces = -1; // the most spaces in one hostKeys key: a longer compound prefix cannot be a key
   const hostSingle = new Map();
   const hostReqs = (subject) => {
     const m = /:has\(([^]*)\)/i.exec(subject);
@@ -11363,6 +11401,7 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
           const reqEntries = hostReqs(subjectNoNot).map((req) => ({ req, blk: b }));
           for (const k of new Set([base, looseKeyOf(base)])) {
             addTo(hostKeys, k, ...reqEntries);
+            hostKeyMaxSpaces = Math.max(hostKeyMaxSpaces, k.split(" ").length - 1);
             addTo(hostSingle, splitSelectorCompounds(k).pop() || "", ...reqEntries);
           }
         }
@@ -11444,7 +11483,8 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
     const subject = comps[comps.length - 1] || "";
     const ok = (entries) => (entries || []).some((e) => condCover(e.blk, targetBlk) && reqMatches(e.req, subject));
     for (let i = from; i < comps.length - (selfToo ? 0 : 1); i++) {
-      if (ok(hostKeys.get(comps.slice(0, i + 1).join(" "))) || ok(hostSingle.get(comps[i]))) return true;
+      // i + 1 compounds joined hold at least i spaces, so prefixes past the longest key are not built (quadratic in a long chain).
+      if ((i <= hostKeyMaxSpaces && ok(hostKeys.get(comps.slice(0, i + 1).join(" ")))) || ok(hostSingle.get(comps[i]))) return true;
     }
     for (const m of subject.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) {
       const c = m[1];
@@ -11589,6 +11629,27 @@ export function focusBackgroundColorKey(val) {
   };
   return key(hue(hDeg + 1 / 3) * 255, hue(hDeg) * 255, hue(hDeg - 1 / 3) * 255, alphaOf(parts[3]));
 }
+// Per sibling-array index for hasFocusBackgroundIndicator (rebuilt when the array changes length): the blocks by their
+// sorted branch list and by each normalised branch, so N focus rules do not each rescan and renormalise N blocks.
+const focusBgSiblingIndexCache = new WeakMap();
+function getFocusBgSiblingIndex(siblings) {
+  let idx = focusBgSiblingIndexCache.get(siblings);
+  if (idx && idx.len === siblings.length) return idx;
+  idx = { len: siblings.length, has: new Set(siblings), bySelKey: new Map(), byBranch: new Map() };
+  const add = (map, key, v) => {
+    const list = map.get(key);
+    if (list) list.push(v);
+    else map.set(key, [v]);
+  };
+  siblings.forEach((o, i) => {
+    if (!o || o.inKeyframes || o.inStartingStyle) return;
+    const norm = splitTopLevelCommas(String(o.resolvedSelector || o.selector || "")).map((s) => normalizeCssSelectorCase(s.trim()));
+    for (const b of new Set(norm)) add(idx.byBranch, b, i);
+    add(idx.bySelKey, norm.filter(Boolean).sort().join(","), o);
+  });
+  focusBgSiblingIndexCache.set(siblings, idx);
+  return idx;
+}
 export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks = [], blk = null) {
   const FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/gi;
   const branches = splitTopLevelCommas(String(selector || "")).map((s) => s.trim()).filter(Boolean);
@@ -11600,7 +11661,8 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
   // is what shows on focus, and one of them that sets a background drawing nothing (under any condition) defeats it.
   const selKey = (sel) => splitTopLevelCommas(String(sel || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean).sort().join(",");
   const ownKey = selKey(selector);
-  const sameSel = blk && siblings.includes(blk) ? siblings.filter((o) => o && !o.inKeyframes && !o.inStartingStyle && selKey(o.resolvedSelector || o.selector) === ownKey) : [];
+  const sibIdx = siblings.length > 0 ? getFocusBgSiblingIndex(siblings) : null;
+  const sameSel = blk && sibIdx?.has.has(blk) ? sibIdx.bySelKey.get(ownKey) || [] : [];
   let decl = null;
   for (const o of sameSel.length > 0 ? sameSel : [null]) {
     const oConds = Array.isArray(o?.conditions) ? o.conditions : [];
@@ -11615,12 +11677,14 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
   if (!decl || !backgroundDeclDrawsColor(decl)) return false;
   const baseKeys = new Set(branches.map((b) => normalizeCssSelectorCase(b.replace(FOCUS_RE, "").trim())).filter(Boolean));
   let baseVal = null;
-  for (const other of Array.isArray(siblingBlocks) ? siblingBlocks : []) {
-    if (!other || other === blk || other.inKeyframes || other.inStartingStyle) continue;
+  // Only blocks with a branch equal to a base key, in document order.
+  const basePositions = new Set();
+  for (const k of baseKeys) for (const i of sibIdx?.byBranch.get(k) || []) basePositions.add(i);
+  for (const i of [...basePositions].sort((a, b) => a - b)) {
+    const other = siblings[i];
+    if (other === blk) continue;
     const otherConds = Array.isArray(other.conditions) ? other.conditions : [];
     if (!otherConds.every((c) => focusConds.has(c))) continue;
-    const otherBranches = splitTopLevelCommas(String(other.resolvedSelector || other.selector || "")).map((s) => normalizeCssSelectorCase(s.trim()));
-    if (!otherBranches.some((ob) => baseKeys.has(ob))) continue;
     const od = lastTopLevelBackgroundDecl(other.body);
     if (od) baseVal = od.val;
   }
@@ -11946,6 +12010,12 @@ function createFocusSelectorHelpers(focusScan) {
   // containers (a modal moves focus to itself when it holds no focusable child).
   const SKIP_FOCUS_RE =
     /(?:^|[\s,])(?:#(?:main|content|main-content|app)|main|dialog|\[tabindex\s*=\s*["']?-1["']?\]|(?:[a-z][\w-]*)?\[role\s*=\s*["']?(?:alert)?dialog["']?(?:\s+[is])?\])(?::focus(?:-visible)?)?$/i;
+  // Text elements that no style sheet makes focusable: `.doc h1 { outline: none }` hides no focus indicator. A branch that
+  // names `:focus`, or a subject with `[tabindex]`, `[contenteditable]` or `[role]`, says that the element does take focus.
+  // `p` and headings only by tag name; `div`, `li`, `pre`, `img` and `label` are left out, authors make those focusable.
+  const TEXT_SUBJECT_RE = /^(?:h[1-6]|p|blockquote|figure|figcaption|caption|dt|hr|br|strong|em|b|small)(?![\w-])/i;
+  const isTextSubject = (branch, subj) =>
+    TEXT_SUBJECT_RE.test(subj) && !/(?<!\\):focus/i.test(branch) && !/\[\s*(?:tabindex|contenteditable|role)\b/i.test(subj);
   const WRAPPER_FOCUS_RE =
     /(?:^|[._-])(?:positioner|popup|listbox|menu-list|combobox-list|select-list|time-picker-list)(?=$|[^A-Za-z0-9_-])/i;
   const hasVisibleBackgroundDecl = (body) => {
@@ -12209,17 +12279,16 @@ function createFocusSelectorHelpers(focusScan) {
     width: { state: null, candWinsImportant: false },
     color: { state: null, candWinsImportant: false },
   });
-  const collectOutlineTupleFromRawBody = (rawBody, { outlineTuple, impFilter = "all", candWinsImportant = false }) => {
-    const body = String(rawBody || "");
-    const maskedBody = maskCssQuotedStringsPreservingLines(body);
+  const outlineEventMemo = new Map();
+  const readOutlineEvents = (body) => {
     const applyEvents = [];
+    if (!/outline|@apply/i.test(body)) return applyEvents;
+    const maskedBody = maskCssQuotedStringsPreservingLines(body);
     const rawNoApply = maskAtApplyDeclsPreservingLines(maskedBody);
     for (const m of rawNoApply.matchAll(/(?<![a-zA-Z0-9_$@-])(outline|outline-style|outline-width|outline-color)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
       const prop = m[1].toLowerCase();
       const info = classifyOutlineDecl(prop, m[2]);
-      if (impFilter === "normal-only" && info.isImportant) continue;
-      if (impFilter === "important-only" && !info.isImportant) continue;
-      applyEvents.push({ offset: m.index, kind: "css", prop, info });
+      applyEvents.push({ offset: m.index, kind: "css", isImp: Boolean(info.isImportant), prop, info });
     }
     const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(body, "j", { preserveBracketQuotes: true });
     for (const am of extractAtApplyStatements(applyMaskedBody)) {
@@ -12232,13 +12301,12 @@ function createFocusSelectorHelpers(focusScan) {
         if (info.condPrefixes.size > 0 || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
         if (info.focusKind !== null && info.focusKind !== "focus" && info.focusKind !== "focus-visible") continue;
         const isImp = stmtImp || /(?:^|:)!|!$/.test(tok);
-        if (impFilter === "normal-only" && isImp) continue;
-        if (impFilter === "important-only" && !isImp) continue;
         const rb = classifyTwRingOrBorder(tok);
         if (isTwOutlineRemoval(tok)) {
           applyEvents.push({
             offset: appStart + tokPos,
             kind: "tw",
+            isImp,
             state: "invisible",
             styleFlag: rb ? rb.killsStyle : true,
             widthFlag: rb ? rb.killsWidth : true,
@@ -12250,6 +12318,7 @@ function createFocusSelectorHelpers(focusScan) {
             applyEvents.push({
               offset: appStart + tokPos,
               kind: "tw",
+              isImp,
               state: "visible",
               styleFlag: rb ? rb.setsStyle : true,
               widthFlag: rb ? rb.setsWidth : true,
@@ -12259,7 +12328,12 @@ function createFocusSelectorHelpers(focusScan) {
         }
       }
     }
-    applyEvents.sort((a, b) => a.offset - b.offset);
+    return applyEvents.sort((a, b) => a.offset - b.offset);
+  };
+  const collectOutlineTupleFromRawBody = (rawBody, { outlineTuple, impFilter = "all", candWinsImportant = false }) => {
+    const body = String(rawBody || "");
+    let applyEvents = outlineEventMemo.get(body);
+    if (!applyEvents) outlineEventMemo.set(body, (applyEvents = readOutlineEvents(body)));
     const setComp = (comp, st) => {
       outlineTuple[comp] = {
         state: st,
@@ -12267,6 +12341,7 @@ function createFocusSelectorHelpers(focusScan) {
       };
     };
     for (const ev of applyEvents) {
+      if ((impFilter === "normal-only" && ev.isImp) || (impFilter === "important-only" && !ev.isImp)) continue;
       if (ev.kind === "tw") {
         if (ev.styleFlag) setComp("style", ev.state);
         if (ev.widthFlag) setComp("width", ev.state);
@@ -12297,7 +12372,7 @@ function createFocusSelectorHelpers(focusScan) {
     }
     return recs;
   };
-  return { SKIP_FOCUS_RE, WRAPPER_FOCUS_RE, hasVisibleBackgroundDecl, conditionsCover, getBlockBranches, normSel, collapseFocusFv, getBlkOutlineSuppression, getBlockOrder, compareBlockOrder, splitSelectorCompounds, selectorCoversBranchChain, getTwFocusApplyKinds, hasTwFocusApply, computeScopedSpecificity, parseFocusMeta, notClausesCover, createOutlineTupleState, collectOutlineTupleFromRawBody, getBorderBranchRecords };
+  return { SKIP_FOCUS_RE, WRAPPER_FOCUS_RE, isTextSubject, hasVisibleBackgroundDecl, conditionsCover, getBlockBranches, normSel, collapseFocusFv, getBlkOutlineSuppression, getBlockOrder, compareBlockOrder, splitSelectorCompounds, selectorCoversBranchChain, getTwFocusApplyKinds, hasTwFocusApply, computeScopedSpecificity, parseFocusMeta, notClausesCover, createOutlineTupleState, collectOutlineTupleFromRawBody, getBorderBranchRecords };
 }
 
 // createFocusSafetyChecker helper: whether a later or covering rule replaces a suppressed outline with a visible
@@ -12310,19 +12385,15 @@ function createBorderSuppressionResolver(focusScan) {
   // or "*") that holds only when the normalised subjects are equal or one atom list contains the other, so the pair
   // shares an atom. Branches are therefore indexed by base text, subject text and subject atoms; anything else
   // (complex or universal subjects) is kept in an always-scanned list. A rule whose own subject is not plain scans every
-  // branch, as before. Lookups return block and branch positions in their original order, so the scan sees the same
+  // branch, as before.
+  // Subjects alone do not tell `.d1 > a` from `.d2 > a`, so the same argument is made for the whole chain: a broad chain
+  // covers a narrow one only when each of its compounds covers some compound of the narrow one, so every key (atom, or
+  // text for a compound without an atom list) of the broad chain is a key of the narrow one, unless the narrow chain has
+  // an :is()/:where() compound ("open"). Of the two sets of candidates, by subject and by chain, the smaller is scanned.
+  // Lookups return block and branch positions in their original order, so the scan sees the same
   // candidates in the same order as the full scan, minus pairs that cannot cover.
   const COVER_WILD = Symbol("cover-wild");
   const PLAIN_BRANCH_RE = /^[A-Za-z0-9_.#:*\s>+~-]*$/;
-  // The last run of non-combinator characters of a plain branch (a backwards scan; an anchored regex backtracks).
-  const isCombinatorChar = (ch) => ch === ">" || ch === "+" || ch === "~" || /\s/.test(ch);
-  const plainLastSegment = (str) => {
-    let end = str.length;
-    while (end > 0 && isCombinatorChar(str[end - 1])) end--;
-    let start = end;
-    while (start > 0 && !isCombinatorChar(str[start - 1])) start--;
-    return start < end ? str.slice(start, end) : null;
-  };
   const coverSubjectKey = (baseSel) => {
     const segs = splitSelectorChain(baseSel).segs;
     if (segs.length === 0) return null;
@@ -12345,13 +12416,43 @@ function createBorderSuppressionResolver(focusScan) {
     const atoms = parseSimpleCompoundAtoms(clean);
     return { clean, atoms: atoms && atoms.length > 0 ? atoms : null };
   };
+  const coverChainKeys = (segs) => {
+    const keys = new Set();
+    let open = false;
+    for (const seg of segs) {
+      const k = coverSegKey(seg);
+      if (k !== COVER_WILD) {
+        if (k.atoms) for (const a of k.atoms) keys.add(a);
+        else keys.add(`text:${k.clean}`);
+      } else if (!/^\*?$/.test(memoSelectorCall(stripFocusAndNormalizeSubject, String(seg)))) {
+        open = true;
+      }
+    }
+    return { keys: [...keys], open };
+  };
+  // The atom of a subject that the fewest indexed branches carry (`.c7` of `input.c7`, not `tag:input`).
+  const rarestCoverAtom = (atoms, byAtom) => {
+    let best = atoms[0];
+    let bestN = byAtom.get(best)?.length ?? 0;
+    for (let i = 1; i < atoms.length && bestN > 0; i++) {
+      const n = byAtom.get(atoms[i])?.length ?? 0;
+      if (n < bestN) {
+        best = atoms[i];
+        bestN = n;
+      }
+    }
+    return best;
+  };
   let coverIndex = null;
   const getCoverIndex = () => {
     if (coverIndex) return coverIndex;
     const byBase = new Map();
     const byClean = new Map();
     const byAtom = new Map();
+    const byKeyAtom = new Map();
+    const keyed = [];
     const wild = [];
+    const chain = { byKey: new Map(), byRarest: new Map(), keyless: [], open: [], all: [] };
     const add = (map, key, pos) => {
       const list = map.get(key);
       if (list) {
@@ -12372,19 +12473,20 @@ function createBorderSuppressionResolver(focusScan) {
           // and collapseFocusFv / stripFocusFromCompound only delete text inside one compound, so the last segment
           // of parseFocusMeta's base is the mapped last raw segment. A base equal to another base has the same
           // last segment, hence the same key, so these branches need no byBase entry.
-          const lastSeg = plainLastSegment(cbRaw);
-          if (lastSeg === null) return;
-          let subjSeg = subjectSegMemo.get(lastSeg);
-          if (subjSeg === undefined) {
-            subjSeg = stripFocusFromCompound(collapseFocusFv(lastSeg)) || "*";
-            subjectSegMemo.set(lastSeg, subjSeg);
-          }
-          key = coverSegKey(subjSeg);
+          const segs = cbRaw.split(/[\s>+~]+/).filter(Boolean).map((seg) => {
+            let out = subjectSegMemo.get(seg);
+            if (out === undefined) subjectSegMemo.set(seg, (out = stripFocusFromCompound(collapseFocusFv(seg)) || "*"));
+            return out;
+          });
+          if (segs.length === 0) return;
+          key = coverSegKey(segs[segs.length - 1]);
+          chain.all.push([coverChainKeys(segs), pos]);
         } else {
           const cbBase = parseFocusMeta(rec.cbRaw, cand).base;
           if (!cbBase) return;
           add(byBase, cbBase, pos);
           key = coverSubjectKey(cbBase);
+          chain.all.push([coverChainKeys(splitSelectorChain(cbBase).segs), pos]);
         }
         if (key === null) return;
         if (key === COVER_WILD) {
@@ -12392,10 +12494,22 @@ function createBorderSuppressionResolver(focusScan) {
           return;
         }
         add(byClean, key.clean, pos);
-        if (key.atoms) for (const a of key.atoms) add(byAtom, a, pos);
+        if (key.atoms) {
+          for (const a of key.atoms) add(byAtom, a, pos);
+          keyed.push([key.atoms, pos]);
+        }
       });
     });
-    coverIndex = { byBase, byClean, byAtom, wild, total };
+    for (const [atoms, pos] of keyed) add(byKeyAtom, rarestCoverAtom(atoms, byAtom), pos);
+    for (const [{ keys, open }, pos] of chain.all) {
+      for (const k of keys) add(chain.byKey, k, pos);
+      if (open) chain.open.push(pos);
+    }
+    for (const [{ keys }, pos] of chain.all) {
+      if (keys.length === 0) chain.keyless.push(pos);
+      else add(chain.byRarest, rarestCoverAtom(keys, chain.byKey), pos);
+    }
+    coverIndex = { byBase, byClean, byAtom, byKeyAtom, wild, total, chain };
     return coverIndex;
   };
   // Returns null to scan every candidate branch, or Map(block position -> sorted branch positions).
@@ -12403,15 +12517,28 @@ function createBorderSuppressionResolver(focusScan) {
     if (!base) return new Map();
     const idx = getCoverIndex();
     const key = coverSubjectKey(base);
-    if (key === COVER_WILD) return null;
-    const lists = [idx.byBase.get(base) || []];
-    if (key !== null) {
-      lists.push(idx.wild, idx.byClean.get(key.clean) || []);
-      if (key.atoms) for (const a of key.atoms) lists.push(idx.byAtom.get(a) || []);
+    const rule = coverChainKeys(splitSelectorChain(base).segs);
+    let chainLists = null;
+    if (!rule.open && rule.keys.length > 0) {
+      // Candidates that cover the rule (filed under one of their keys, all of which the rule carries), then those the rule
+      // covers (they carry its rarest key, or have an open compound), then the same base text.
+      chainLists = rule.keys.map((k) => idx.chain.byRarest.get(k) || []);
+      chainLists.push(idx.chain.keyless, idx.chain.open, idx.chain.byKey.get(rarestCoverAtom(rule.keys, idx.chain.byKey)) || [], idx.byBase.get(base) || []);
     }
-    let size = 0;
-    for (const l of lists) size += l.length;
-    if (size * 2 >= idx.total) return null;
+    if (key === COVER_WILD && !chainLists) return null;
+    let lists = [idx.byBase.get(base) || []];
+    if (key !== null && key !== COVER_WILD) {
+      lists.push(idx.wild, idx.byClean.get(key.clean) || []);
+      if (key.atoms) {
+        // A candidate covers the rule when all its atoms are the rule's, so the one it is filed under is among them;
+        // the rule covers a candidate when that candidate carries every atom of the rule, the rarest one included.
+        for (const a of key.atoms) lists.push(idx.byKeyAtom.get(a) || []);
+        lists.push(idx.byAtom.get(rarestCoverAtom(key.atoms, idx.byAtom)) || []);
+      }
+    }
+    const sizeOf = (ls) => ls.reduce((n, l) => n + l.length, 0);
+    if (chainLists && (key === COVER_WILD || sizeOf(chainLists) < sizeOf(lists))) lists = chainLists;
+    if (sizeOf(lists) * 2 >= idx.total) return null;
     const out = new Map();
     for (const l of lists) {
       for (const [bi, ri] of l) {
@@ -12855,13 +12982,13 @@ function createBorderSuppressionResolver(focusScan) {
       extraOutlineUnrecoverable,
     };
   };
-  return { getBorderSuppressionForRule };
+  return { getBorderSuppressionForRule, COVER_WILD, coverSubjectKey, coverChainKeys, rarestCoverAtom };
 }
 
 // createFocusSafetyChecker helpers: :not(:focus-visible) guards, sibling focus-visible rules, item highlight rules,
 // ancestor segments and pointer-gated candidates.
 function createFocusSiblingRules(focusScan) {
-  const { collapseFocusFv, combinedFocusBlocks, compareCascadeLayerOrder, computeScopedSpecificity, conditionsCover, externalBlockSet, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderSuppressionForRule, hasTwFocusApply, hasVisibleBackgroundDecl, normSel, notClausesCover, parseFocusMeta, selectorCoversBranchChain, splitSelectorCompounds } = focusScan;
+  const { COVER_WILD, collapseFocusFv, combinedFocusBlocks, compareCascadeLayerOrder, computeScopedSpecificity, conditionsCover, coverChainKeys, coverSubjectKey, externalBlockSet, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderSuppressionForRule, hasTwFocusApply, hasVisibleBackgroundDecl, normSel, notClausesCover, parseFocusMeta, rarestCoverAtom, selectorCoversBranchChain, splitSelectorCompounds } = focusScan;
   const replaceFocusOutsideNot = (part, repSuffix) => {
     const str = String(part || "");
     let out = "";
@@ -12959,8 +13086,67 @@ function createFocusSiblingRules(focusScan) {
         }
       }
     }
-    siblingIndexes[unfiltered ? 1 : 0] = { byNorm, focusEntries };
+    siblingIndexes[unfiltered ? 1 : 0] = { byNorm, focusEntries, focusCover: null };
     return siblingIndexes[unfiltered ? 1 : 0];
+  };
+  // Base coverage in hasBranchSiblingFocusVisible needs the entry's base equal to the rule's base or
+  // selectorCoversBranchChain(entry base, rule base), which first requires branchSubjectsCoversTarget between the two
+  // subject compounds (see the candidate index of createBorderSuppressionResolver). So the focus entries are filed by
+  // subject: always-scanned ones, by subject text (no atom list), and by the rarest of their atoms, all of which the
+  // rule's subject must carry. Entries without a base never cover. A rule whose own subject is not plain scans them all.
+  // The entries are filed by the keys of their whole chain as well, and the smaller of the two sets is returned.
+  const focusEntryListsFor = (idx, base) => {
+    const bySubject = focusEntryListsBySubject(idx, base);
+    const rule = coverChainKeys(splitSelectorCompounds(base));
+    if (rule.open || rule.keys.length === 0) return bySubject;
+    if (!idx.focusChain) {
+      const ch = (idx.focusChain = { byRarest: new Map(), keyless: [] });
+      const push = (map, k, entry) => (map.has(k) ? map.get(k).push(entry) : map.set(k, [entry]));
+      const byKey = new Map();
+      const all = [];
+      for (const entry of idx.focusEntries) {
+        if (!entry.rec.meta.base) continue;
+        const { keys } = coverChainKeys(splitSelectorCompounds(entry.rec.meta.base));
+        for (const k of keys) push(byKey, k, entry);
+        all.push([keys, entry]);
+      }
+      for (const [keys, entry] of all) keys.length === 0 ? ch.keyless.push(entry) : push(ch.byRarest, rarestCoverAtom(keys, byKey), entry);
+    }
+    const byChain = [idx.focusChain.keyless, ...rule.keys.map((k) => idx.focusChain.byRarest.get(k) || [])];
+    const sizeOf = (ls) => ls.reduce((n, l) => n + l.length, 0);
+    return sizeOf(byChain) < sizeOf(bySubject) ? byChain : bySubject;
+  };
+  const focusEntryListsBySubject = (idx, base) => {
+    const key = coverSubjectKey(base);
+    if (key === COVER_WILD) return [idx.focusEntries];
+    if (!idx.focusCover) {
+      const fc = (idx.focusCover = { byBase: new Map(), byClean: new Map(), byKeyAtom: new Map(), wild: [] });
+      const add = (map, k, entry) => {
+        const list = map.get(k);
+        if (list) list.push(entry);
+        else map.set(k, [entry]);
+      };
+      const atomCount = new Map();
+      const keyed = [];
+      for (const entry of idx.focusEntries) {
+        const entryBase = entry.rec.meta.base;
+        if (!entryBase) continue;
+        const eKey = coverSubjectKey(entryBase);
+        if (eKey === null) add(fc.byBase, entryBase, entry);
+        else if (eKey === COVER_WILD) fc.wild.push(entry);
+        else if (!eKey.atoms) add(fc.byClean, eKey.clean, entry);
+        else {
+          for (const a of new Set(eKey.atoms)) add(atomCount, a, entry);
+          keyed.push([eKey.atoms, entry]);
+        }
+      }
+      for (const [atoms, entry] of keyed) add(fc.byKeyAtom, rarestCoverAtom(atoms, atomCount), entry);
+    }
+    const fc = idx.focusCover;
+    if (key === null) return [fc.byBase.get(base) || []];
+    const lists = [fc.wild, fc.byClean.get(key.clean) || []];
+    if (key.atoms) for (const a of new Set(key.atoms)) lists.push(fc.byKeyAtom.get(a) || []);
+    return lists;
   };
   // Candidate branches by normSel text, for the exact-text matches of hasBranchItemHighlightRule. Every target there is
   // a [data-*] or [aria-selected] selector, and normSel only lowercases and respaces, so blocks without "data-" or
@@ -12983,6 +13169,14 @@ function createFocusSiblingRules(focusScan) {
       }
     }
     return normBranchIndex;
+  };
+  const noIndicatorMemo = new WeakMap(); // block -> Map(selector branch -> true when its body shows no focus indicator)
+  const showsNoIndicator = (other, trimSel) => {
+    let bySel = noIndicatorMemo.get(other);
+    if (!bySel) noIndicatorMemo.set(other, (bySel = new Map()));
+    let none = bySel.get(trimSel);
+    if (none === undefined) bySel.set(trimSel, (none = !/@apply/i.test(other.body || "") && !hasVisibleFocusIndicator(other.body, trimSel)));
+    return none;
   };
   const hasBranchSiblingFocusVisible = (p, blk = null, specOverride = null) => {
     const rawSubj = extractSubjectSelector(p);
@@ -13046,7 +13240,7 @@ function createFocusSiblingRules(focusScan) {
     for (const t of new Set([targetSel, targetFocusWithinSel, targetPlainFocusSel])) {
       if (t) candLists.push((/focus/i.test(t) ? sibIdx : getSiblingIndex(true)).byNorm.get(t) || []);
     }
-    if (allowBaseCoverage && pMeta.base) candLists.push(sibIdx.focusEntries);
+    if (allowBaseCoverage && pMeta.base) candLists.push(...focusEntryListsFor(sibIdx, pMeta.base));
     const coversFromEntry = ({ other, rawOsSpec, rec }) => {
       if (other === blk) return false;
       if (!conditionsCover(other, blk)) return false;
@@ -13101,6 +13295,10 @@ function createFocusSiblingRules(focusScan) {
       } else {
         return false;
       }
+      // Suppression by other rules only takes a declared indicator away: a body that shows none by itself cannot cover, and
+      // what suppresses it need not be worked out (N rules with one selector did that N times each). Bodies with @apply are
+      // left to the full check.
+      if (showsNoIndicator(other, trimSel)) return false;
       const specCmp = compareSpecificity(effOtherSpec, effPSpec);
       const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
       const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
@@ -13592,7 +13790,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
   // Per-checker state for the rule-group factories below; every property is set once here or by a factory.
   const focusScan = { cssBlocks, externalBlocks, combinedFocusBlocks, externalBlockSet, externalOrderMap, compareCascadeLayerOrder };
   Object.assign(focusScan, createFocusSelectorHelpers(focusScan));
-  const { SKIP_FOCUS_RE, WRAPPER_FOCUS_RE, computeScopedSpecificity } = focusScan;
+  const { SKIP_FOCUS_RE, WRAPPER_FOCUS_RE, computeScopedSpecificity, isTextSubject } = focusScan;
   Object.assign(focusScan, createBorderSuppressionResolver(focusScan));
   const { getBorderSuppressionForRule } = focusScan;
   Object.assign(focusScan, createFocusSiblingRules(focusScan));
@@ -13609,7 +13807,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       const rawSubj = extractSubjectSelector(p);
       const pSubj = stripNotPseudo(rawSubj);
       const hasDirectFvOnSubj = /(?<!\\):focus-visible(?![a-z-])/i.test(pSubj);
-      if (isBranchGuardedNotFocusVisible(p) || SKIP_FOCUS_RE.test(p)) {
+      if (isBranchGuardedNotFocusVisible(p) || SKIP_FOCUS_RE.test(p) || isTextSubject(p, pSubj)) {
         return true;
       }
       if (!hasDirectFvOnSubj && WRAPPER_FOCUS_RE.test(rawSubj)) return true;
@@ -16743,11 +16941,22 @@ const A11Y_EXEMPT_INPUT_TYPE_RE = /^(?:hidden|submit|reset|button)$/;
 const A11Y_HEADING_TAG_RE = /^h([1-6])$/;
 const A11Y_INT_RE = /^-?\d+$/;
 const A11Y_NUM_RE = /^[+-]?\d+$/;
-const A11Y_RAW_SCRIPT_LANG_RE = /\blang\s*=\s*["'](?:jsx|tsx)["']/i;
+const A11Y_RAW_SCRIPT_LANG_RE = /\blang\s*=\s*["']?(?:jsx|tsx)(?![\w-])/i;
 const A11Y_NATIVE_TAG_RE = /^[a-z][a-z0-9]*$/;
 const A11Y_HTML_TAG_RE = /^[a-z][a-z0-9-]*$/;
 const A11Y_IDENT_EXPR_RE = /^[A-Za-z_:$][A-Za-z0-9_.:$-]*$/;
 const A11Y_MUSTACHE_RE = /\{\{([\s\S]*?)\}\}/g;
+
+// Angular template attribute names: `[prop]`, `[attr.name]`, `[(model)]`, `(event)`, `*directive`. Groups: 1 two-way,
+// 2 property / attribute binding, 3 event, 4 structural directive.
+const A11Y_NG_ATTR_NAME_RE = /^(?:\[\(([\w.$-]+)\)\]|\[([@\w.$%-]+)\]|\(([@\w.:$-]+)\)|\*([A-Za-z][\w-]*))/;
+// DOM properties Angular binds that are an HTML attribute under another name (`[htmlFor]`, `[ariaLabel]`, `[tabIndex]`).
+function ngPropertyBaseName(prop) {
+  if (/^attr\./i.test(prop)) return prop.slice(5).toLowerCase();
+  if (/^aria[A-Z]/.test(prop)) return `aria-${prop.slice(4).toLowerCase()}`;
+  const lower = prop.toLowerCase();
+  return lower === "htmlfor" ? "for" : lower === "classname" ? "class" : lower;
+}
 
 function isA11yAttrNameStart(c) {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 58 || c === 64;
@@ -16829,7 +17038,8 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       const closeB = findBalancedDelimEndSimple(src, pos, "{", "}", allowJsx);
       if (closeB === -1 || closeB >= tagObj.end) break;
       const inner = src.slice(pos + 1, closeB).trim();
-      if (inner.startsWith("...")) {
+      // `<button {{ attrs }}>` (Jinja, Django, Handlebars, Liquid): the template writes attributes this file does not show.
+      if (inner.startsWith("...") || (!allowJsx && inner.startsWith("{") && inner.endsWith("}"))) {
         hasSpread = true;
       } else if (A11Y_IDENT_EXPR_RE.test(inner)) {
         const lowerName = inner.toLowerCase();
@@ -16852,13 +17062,19 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       continue;
     }
 
-    if (!isA11yAttrNameStart(src.charCodeAt(pos))) {
+    // Angular bindings are read like the Vue and Svelte ones: the value is an expression, so it is judged only when it
+    // is a literal. JSX has no attribute name that starts with `[`, `(` or `*`.
+    const ngName = !allowJsx && (src[pos] === "[" || src[pos] === "(" || src[pos] === "*") ? A11Y_NG_ATTR_NAME_RE.exec(src.slice(pos, Math.min(endLimit, pos + 160))) : null;
+    if (!ngName && !isA11yAttrNameStart(src.charCodeAt(pos))) {
       pos++;
       continue;
     }
     const attrOff = pos;
-    pos++;
-    while (pos < endLimit && isA11yAttrNameChar(src.charCodeAt(pos))) pos++;
+    if (ngName) pos += ngName[0].length;
+    else {
+      pos++;
+      while (pos < endLimit && isA11yAttrNameChar(src.charCodeAt(pos))) pos++;
+    }
     const rawName = src.slice(attrOff, pos);
     const lowerName = rawName.toLowerCase();
     while (pos < endLimit && isA11yWsCode(src.charCodeAt(pos))) pos++;
@@ -16866,7 +17082,16 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     let baseName = lowerName;
     let isBoundDirective = false;
     let isEventDirective = false;
-    if (lowerName === "v-bind") {
+    if (ngName) {
+      if (ngName[1] || ngName[2]) {
+        baseName = ngPropertyBaseName(ngName[1] || ngName[2]);
+        isBoundDirective = true;
+      } else if (ngName[3] && !ngName[3].includes(":") && !ngName[3].startsWith("@")) {
+        // `(keydown.enter)` is a keydown handler; `(window:resize)` and `(@anim.done)` are not handlers of this element.
+        baseName = `on${ngName[3].split(".")[0].toLowerCase()}`;
+        isEventDirective = true;
+      }
+    } else if (lowerName === "v-bind") {
       isBoundDirective = true;
     } else if (lowerName.startsWith("v-bind:")) {
       baseName = lowerName.slice(7);
@@ -16886,6 +17111,10 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     } else if (lowerName.startsWith("on:")) {
       baseName = `on${lowerName.slice(3).split("|")[0]}`;
       isEventDirective = true;
+    } else if (lowerName === "set:html") {
+      baseName = "innerhtml"; // Astro: the element's content comes from the expression
+    } else if (lowerName === "set:text") {
+      baseName = "textcontent";
     }
 
     let entry;
@@ -17741,6 +17970,67 @@ function a11yInTransientSurface(nd) {
   return false;
 }
 
+/**
+ * A click handler that a container only receives from its controls: every bit of its content is in a native control that
+ * fires `click` on Enter or Space and has no click handler of its own, so the keyboard reaches the same handler.
+ */
+function a11yOnlyBubbledClicks(nd, src) {
+  if (nd.children.length === 0) return false;
+  let at = nd.end;
+  for (const ch of nd.children) {
+    const type = (getStaticStringAttr(ch.byBase.get("type")) || "").trim().toLowerCase();
+    const activates = ch.tag === "button" || (ch.tag === "a" && ch.byBase.has("href")) || (ch.tag === "input" && /^(?:checkbox|radio|button|submit|reset|image)$/.test(type));
+    if (!ch.isNative || !activates || ch.hasSpread || ch.notRendered) return false;
+    if (["onclick", "disabled", "tabindex", "aria-hidden", "ref"].some((a) => ch.byBase.has(a))) return false;
+    if (src.slice(at, ch.start).trim() !== "") return false;
+    at = Math.max(ch.end, ch.closeEnd);
+  }
+  return src.slice(at, nd.closeStart).trim() === "";
+}
+
+/** An empty element that covers the viewport (`position: fixed` with every offset 0): the backdrop of an open surface. */
+function a11yIsBackdrop(nd, src) {
+  if (nd.children.length > 0 || (!nd.isVoid && src.slice(nd.end, nd.closeStart).trim() !== "")) return false;
+  if (["role", "tabindex", "aria-label", "aria-labelledby", "title"].some((a) => nd.byBase.has(a))) return false;
+  const cls = (getStaticStringAttr(nd.byBase.get("class") || nd.byBase.get("classname")) || "").split(/\s+/);
+  if (cls.includes("fixed") && cls.includes("inset-0")) return true;
+  const styleAttr = nd.byBase.get("style");
+  const style = String(getStaticStringAttr(styleAttr) ?? styleAttr?.expr ?? "").toLowerCase();
+  const has = (prop, val) => new RegExp(`(?:^|[;,{\\s])["']?${prop}["']?\\s*:\\s*["']?${val}["']?\\s*(?:[;,}]|$)`).test(style);
+  return has("position", "fixed") && (has("inset", "0(?:px)?") || ["top", "right", "bottom", "left"].every((p) => has(p, "0(?:px)?")));
+}
+
+const A11Y_HANDLER_DECL_RE =
+  /(?<![\w$.])(?:function\s+([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)[^()]{0,200}\)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\(?\s*([A-Za-z_$][\w$]*)[^()=]{0,200}\)?\s*=>)\s*(?=\{)/g;
+/**
+ * Event delegation: the whole handler is one `if` on what `event.target` is (`e.target.classList.contains("x")`,
+ * `e.target.matches(".x")`, `e.target.tagName === "A"`), so a click on the element itself does nothing. Which element is
+ * meant, and if the keyboard reaches it, is not known here. Reads an inline arrow function or a function of the file.
+ */
+function a11yDelegatesClick(nd, src, functionsOf) {
+  const expr = String(getStaticStringAttr(nd.byBase.get("onclick")) ?? nd.byBase.get("onclick").expr ?? "").trim();
+  let fn = /^(?:\(\s*([A-Za-z_$][\w$]*)[^)]*\)|([A-Za-z_$][\w$]*))\s*=>\s*\{([\s\S]*)\}$/.exec(expr);
+  if (!fn && /^[A-Za-z_$][\w$]*$/.test(expr)) {
+    const decls = functionsOf().get(expr);
+    if (decls?.length !== 1) return false;
+    const { param, open } = decls[0];
+    const close = findBalancedDelimEndSimple(src, open, "{", "}", false);
+    if (close === -1) return false;
+    fn = [null, param, null, src.slice(open + 1, close)];
+  }
+  const body = fn ? fn[3].trim() : "";
+  if (!/^if\s*\(/.test(body)) return false;
+  const condEnd = findBalancedDelimEndSimple(body, body.indexOf("("), "(", ")", false);
+  const blockAt = condEnd === -1 ? -1 : body.indexOf("{", condEnd);
+  if (blockAt === -1 || body.slice(condEnd + 1, blockAt).trim() !== "" || findBalancedDelimEndSimple(body, blockAt, "{", "}", false) !== body.length - 1) return false;
+  const target = `\\(?\\s*${escapeRegExpA11y(fn[1] || fn[2])}\\.target(?:\\s+as\\s+\\w+\\s*\\))?\\s*\\)?\\??`;
+  const m = new RegExp(`^\\s*${target}\\.(?:(?:classList\\.contains|matches)\\(\\s*(["'])([^"']+)\\1\\s*\\)|(?:tagName|nodeName|localName)\\s*===?\\s*(["'])(\\w+)\\3)\\s*$`).exec(body.slice(body.indexOf("(") + 1, condEnd));
+  if (!m) return false;
+  if (m[4]) return m[4].toLowerCase() !== nd.tag;
+  const own = [nd.tag, ...["class", "classname", "id"].flatMap((a) => String(getStaticStringAttr(nd.byBase.get(a)) ?? nd.byBase.get(a)?.expr ?? "").split(/[^\w-]+/))];
+  return !m[2].split(/[^\w-]+/).filter(Boolean).some((w) => own.includes(w));
+}
+
 /** An inline click handler that only cancels the default action or propagation (`e => { if (...) e.preventDefault() }`). */
 function a11yClickOnlyCancels(attr) {
   if (!attr || !attr.isDynamic || typeof attr.expr !== "string") return false;
@@ -17793,7 +18083,18 @@ function a11yIsSpaMountShell(body, src) {
 // scanStaticA11yFindings driver: the per-element static a11y checks over the node tree, in document order (inline
 // rules and rule-module element visitors). Updates prevHeadingScope, prevHeadingLevel and hasMainLandmark on a11yScan.
 function checkA11yNodes(a11yScan) {
-  const { allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement } = a11yScan;
+  let functions = null; // name -> [{ param, open }], read once, when the first handler name is looked up
+  const functionsOf = () => {
+    if (functions) return functions;
+    functions = new Map();
+    for (const m of a11yScan.nonStyleClean.matchAll(A11Y_HANDLER_DECL_RE)) {
+      const name = m[1] || m[3];
+      if (!functions.has(name)) functions.set(name, []);
+      functions.get(name).push({ param: m[2] || m[4], open: m.index + m[0].length });
+    }
+    return functions;
+  };
+  const { allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement, vueFallthroughRoots, docNames } = a11yScan;
   for (const nd of nodes) {
     if (nd.inRawScript || nd.tag === "" || nd.inOgTemplate) continue;
     const { tag, byBase, hasSpread, isNative } = nd;
@@ -17987,6 +18288,16 @@ function checkA11yNodes(a11yScan) {
       continue;
     }
 
+    const labelledBy = hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby"));
+    const hasLabelledby = labelledBy && (!docNames || byBase.get("aria-labelledby").isDynamic || docNames.names(nd));
+    // Says why an element that does have a name reference is reported.
+    const refNote =
+      labelledBy && !hasLabelledby
+        ? " Its `aria-labelledby` points to no element with text in this document."
+        : staticId !== null && docNames?.emptyLabelFor.has(staticId.trim())
+          ? " Its `<label for>` is empty."
+          : "";
+
     // 1. dsaf/a11y-image-alt
     if (tag === "img" && !hasSpread && !isAriaHidden && !isPresRole && !roleUnknown && !notRendered) {
       const altAttr = byBase.get("alt");
@@ -17994,10 +18305,10 @@ function checkA11yNodes(a11yScan) {
       if (
         !hasAlt &&
         !hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) &&
-        !hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) &&
+        !hasLabelledby &&
         !hasNonEmptyOrDynamicAttr(byBase.get("title"))
       ) {
-        pushA11y(nd, "dsaf/a11y-image-alt", "`<img>` element is missing an `alt` attribute.");
+        pushA11y(nd, "dsaf/a11y-image-alt", `\`<img>\` element is missing an \`alt\` attribute.${refNote}`);
       }
     }
 
@@ -18014,7 +18325,7 @@ function checkA11yNodes(a11yScan) {
       const staticType = tag === "input" ? (getStaticStringAttr(typeAttr) || "").trim().toLowerCase() : "";
       const hasAriaName =
         hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
-        hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
+        hasLabelledby ||
         hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
         // placeholder is the last accessible-name fallback for text fields (HTML-AAM), not checkboxes/radios/selects/buttons.
         (tag !== "select" && staticType !== "checkbox" && staticType !== "radio" && staticType !== "button" && hasNonEmptyOrDynamicAttr(byBase.get("placeholder"))) ||
@@ -18022,17 +18333,23 @@ function checkA11yNodes(a11yScan) {
       const hasIdMatch =
         (staticId !== null && staticId.trim() && labelForStaticIds.has(staticId.trim())) ||
         (idAttr && idAttr.isDynamic && (labelForDynamicExprs.has(idAttr.expr.trim()) || hasAnyDynamicLabelFor));
-      if (tag === "input" && !typeUnknown && staticType === "button") {
+      // A submit or reset button without `value` has a default name; an empty `value` takes it away.
+      const isEmptySubmit = docNames && tag === "input" && /^(?:submit|reset)$/.test(staticType) && byBase.has("value") && !docNames.scripted(nd);
+      if (tag === "input" && !typeUnknown && (staticType === "button" || isEmptySubmit)) {
         if (!hasAriaName && !hasNonEmptyOrDynamicAttr(byBase.get("value")) && !nd.inLabel && !hasIdMatch) {
-          pushA11y(nd, "dsaf/a11y-button-name", '`<input type="button">` element has no accessible name (add `value`, `aria-label`, or `aria-labelledby`).');
+          pushA11y(nd, "dsaf/a11y-button-name", `\`<input type="${staticType}">\` element has no accessible name (add \`value\`, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
         }
       } else {
-        const isExemptInputType = tag === "input" && (typeUnknown || /^(?:hidden|submit|reset)$/.test(staticType));
+        // `<input type="file" class="hidden">` (display: none in every utility framework) is opened by a visible button. Other
+        // hidden fields are shown by a script later, so they are judged.
+        const cls = byBase.get("class") || byBase.get("classname");
+        const isHiddenFile = staticType === "file" && /(?:^|\s)hidden(?:\s|$)/.test(getStaticStringAttr(cls) || "") && !/:(?:block|inline|flex|grid|contents)/.test(getStaticStringAttr(cls)) && nd.attrs.filter((a) => a.baseName === cls.baseName).length === 1;
+        const isExemptInputType = tag === "input" && (typeUnknown || isHiddenFile || /^(?:hidden|submit|reset)$/.test(staticType));
         if (!isExemptInputType && !hasAriaName && !nd.inLabel && !hasIdMatch) {
           if (tag === "select") {
-            pushA11y(nd, "dsaf/a11y-select-name", "`<select>` element is missing an accessible label (`<label>`, `aria-label`, or `aria-labelledby`).");
+            pushA11y(nd, "dsaf/a11y-select-name", `\`<select>\` element is missing an accessible label (\`<label>\`, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
           } else {
-            pushA11y(nd, "dsaf/a11y-label", `Form \`<${tag}>\` element lacks an accessible label (\`<label>\`, \`aria-label\`, or \`aria-labelledby\`).`);
+            pushA11y(nd, "dsaf/a11y-label", `Form \`<${tag}>\` element lacks an accessible label (\`<label>\`, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
           }
         }
       }
@@ -18077,10 +18394,14 @@ function checkA11yNodes(a11yScan) {
     // 6. dsaf/a11y-click-events-have-key-events
     if (A11Y_NON_INTERACTIVE_TAGS.has(tag) && !hasSpread && !isAriaHidden && !isPresRole) {
       // A handler that only cancels navigation or propagation (`e => { if (...) e.preventDefault() }`) activates nothing.
-      const hasClick = Boolean(byBase.get("onclick")) && !a11yClickOnlyCancels(byBase.get("onclick"));
-      if (hasClick) {
+      // So does a directive with modifiers and no expression (Vue `@click.stop`, `@click.prevent`): it runs no code.
+      const hasClick = Boolean(byBase.get("onclick")) && byBase.get("onclick").kind !== "boolean" && !a11yClickOnlyCancels(byBase.get("onclick"));
+      if (hasClick && !a11yOnlyBubbledClicks(nd, nonStyleClean)) {
         const hasKey = Boolean(byBase.get("onkeydown") || byBase.get("onkeyup") || byBase.get("onkeypress"));
-        if (!hasKey) {
+        if (!hasKey && (a11yIsBackdrop(nd, nonStyleClean) || a11yDelegatesClick(nd, nonStyleClean, functionsOf))) {
+          // The mouse needs this element, the keyboard may have a way of its own (Escape, a focusable child): not judged.
+          if (unknown) unknown["dsaf/a11y-click-events-have-key-events"] = (unknown["dsaf/a11y-click-events-have-key-events"] || 0) + 1;
+        } else if (!hasKey) {
           pushA11y(
             nd,
             "dsaf/a11y-click-events-have-key-events",
@@ -18128,7 +18449,11 @@ function checkA11yNodes(a11yScan) {
         (primaryRole === "meter" && tag === "meter");
       if (!nativeSatisfied) {
         const missing = reqs.filter((r) => !byBase.has(r));
-        if (missing.length > 0) {
+        if (missing.length > 0 && vueFallthroughRoots.includes(nd)) {
+          // The state attribute of a component's root (`aria-checked` of `<button role="switch">`) is what the caller
+          // writes on the component: Vue passes it on. Not judged from this file.
+          if (unknown) unknown["dsaf/a11y-aria-required-attr"] = (unknown["dsaf/a11y-aria-required-attr"] || 0) + 1;
+        } else if (missing.length > 0) {
           pushA11y(
             nd,
             "dsaf/a11y-aria-required-attr",
@@ -18198,9 +18523,9 @@ function checkA11yNodes(a11yScan) {
       if (
         !hasNonEmptyOrDynamicAttr(byBase.get("title")) &&
         !hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) &&
-        !hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby"))
+        !hasLabelledby
       ) {
-        pushA11y(nd, "dsaf/a11y-frame-title", "`<iframe>` element is missing a non-empty `title` attribute.");
+        pushA11y(nd, "dsaf/a11y-frame-title", `\`<iframe>\` element is missing a non-empty \`title\` attribute.${refNote}`);
       }
     }
 
@@ -18226,7 +18551,7 @@ function checkA11yNodes(a11yScan) {
     if (tag === "button" && !hasSpread && !isAriaHidden && !isPresRole && !notRendered) {
       const hasAttrName =
         hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
-        hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
+        hasLabelledby ||
         hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("children")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("dangerouslysetinnerhtml")) ||
@@ -18240,13 +18565,19 @@ function checkA11yNodes(a11yScan) {
         hasNonEmptyOrDynamicAttr(byBase.get("x-html")) ||
         byBase.has("ref");
       if (!hasAttrName && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
-        pushA11y(nd, "dsaf/a11y-button-name", "`<button>` element has no accessible name (add text, `aria-label`, or `aria-labelledby`).");
+        pushA11y(nd, "dsaf/a11y-button-name", `\`<button>\` element has no accessible name (add text, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
+      }
+    }
+    if (docNames && primaryRole === "button" && A11Y_NON_INTERACTIVE_TAGS.has(tag) && tag !== "img" && !hasSpread && !isAriaHidden && !nd.hasHiddenAncestor && !notRendered && !docNames.scripted(nd)) {
+      if (!hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) && !hasLabelledby && !hasNonEmptyOrDynamicAttr(byBase.get("title")) && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
+        pushA11y(nd, "dsaf/a11y-button-name", `\`<${tag} role="button">\` element has no accessible name (add text, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
       }
     }
 
     // 21 & 22. dsaf/a11y-link-name & dsaf/a11y-anchor-is-valid
     if (tag === "a" && !nd.inSvg && !hasSpread && !isAriaHidden && !isPresRole && !notRendered) {
-      const hrefAttr = byBase.get("href");
+      // Angular's RouterLink directive writes the `href` of the anchor it sits on.
+      const hrefAttr = byBase.get("href") || byBase.get("routerlink");
       const staticHref = getStaticStringAttr(hrefAttr);
       const hasKeyboardHandler = Boolean(byBase.get("onkeydown") || byBase.get("onkeyup") || byBase.get("onkeypress"));
       const isButtonRoleWithKeys = (primaryRole === "button" || roleUnknown) && hasKeyboardHandler;
@@ -18254,7 +18585,8 @@ function checkA11yNodes(a11yScan) {
       if (hrefAttr) {
         if (staticHref !== null) {
           const trimmedHref = staticHref.trim().toLowerCase();
-          if ((trimmedHref === "" || trimmedHref === "#" || trimmedHref.startsWith("javascript:")) && !isButtonRoleWithKeys) {
+          // `routerLink=""` is a link to the current route.
+          if (((trimmedHref === "" && hrefAttr.baseName === "href") || trimmedHref === "#" || trimmedHref.startsWith("javascript:")) && !isButtonRoleWithKeys) {
             pushA11y(
               nd,
               "dsaf/a11y-anchor-is-valid",
@@ -18265,7 +18597,7 @@ function checkA11yNodes(a11yScan) {
         }
         const hasAttrName =
           hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
+          hasLabelledby ||
           hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("children")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("dangerouslysetinnerhtml")) ||
@@ -18279,7 +18611,7 @@ function checkA11yNodes(a11yScan) {
           hasNonEmptyOrDynamicAttr(byBase.get("x-html")) ||
           byBase.has("ref");
         if (!hasAttrName && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
-          pushA11y(nd, "dsaf/a11y-link-name", "`<a>` element has no accessible link text (add text or `aria-label`).");
+          pushA11y(nd, "dsaf/a11y-link-name", `\`<a>\` element has no accessible link text (add text or \`aria-label\`).${refNote}`);
         }
       } else if (!byBase.has("id") && !byBase.has("name") && !isButtonRoleWithKeys) {
         pushA11y(nd, "dsaf/a11y-anchor-is-valid", "`<a>` element is missing a valid `href` attribute; use `<button type=\"button\">` for actions.");
@@ -18694,6 +19026,57 @@ function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath
   return { openTags, nodes, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
 }
 
+/** The element a Vue component renders as its root: the only child of `<template>`, or each arm of one v-if/v-else chain. */
+function vueRootElements(nodes) {
+  const templates = nodes.filter((n) => n.tag === "template" && !n.parent);
+  const roots = templates.length === 1 ? templates[0].children : [];
+  return roots.slice(1).every((n) => n.byBase.has("v-else") || n.byBase.has("v-else-if")) ? roots : [];
+}
+
+/**
+ * Name references of a complete HTML document (a `.html` file with an `<html>` root and no template syntax or custom
+ * element): every id is in the file, so a reference that gives no name is provable. `names(nd)` is false when every id in
+ * the element's static `aria-labelledby` is missing or provably empty; `emptyLabelFor` holds the ids whose only labels are
+ * empty. An element is provably empty when it has no content, only inert attributes, is no live region, and no script
+ * can fill it: an inline script that mentions its id or class, or any external script, leaves it unjudged.
+ * Null for every other file: a fragment or component does not show what the page around it holds.
+ */
+function readDocumentNameRefs({ nodes, isHtmlDocFile, src, hasText, inlineScriptText }) {
+  if (!isHtmlDocFile || !nodes.some((n) => n.isNative && n.tag === "html" && !n.inRawScript) || /\{%|\{\{|<%|<\?(?:php|=)|%sveltekit\./.test(src)) return null;
+  if (nodes.some((n) => n.isCustomComponent && !n.inRawScript && !n.inSvg)) return null;
+  const hasExternalScript = nodes.some((n) => n.isRawScriptTag && n.byBase.has("src"));
+  let scriptWords = null;
+  const inScript = (name) => {
+    scriptWords ||= new Set(inlineScriptText().match(/[\w-]+/g));
+    return (name.match(/[\w-]+/g) || []).some((w) => scriptWords.has(w));
+  };
+  const scripted = (nd) => ["id", "class"].some((a) => inScript(getStaticStringAttr(nd.byBase.get(a)) || ""));
+  const isEmpty = (nd) =>
+    !hasExternalScript && nd.isNative && nd.tag !== "output" && nd.children.length === 0 && nd.attrs.every((a) => /^(?:id|class|style|for|hidden)$/.test(a.baseName)) && !hasText(nd) && !scripted(nd);
+  const byId = new Map();
+  const labels = new Map();
+  for (const nd of nodes) {
+    if (nd.inRawScript) continue;
+    const id = (getStaticStringAttr(nd.byBase.get("id")) || "").trim();
+    if (id) byId.has(id) ? byId.get(id).push(nd) : byId.set(id, [nd]);
+    const forId = nd.tag === "label" ? (getStaticStringAttr(nd.byBase.get("for")) || "").trim() : "";
+    if (forId) labels.has(forId) ? labels.get(forId).push(nd) : labels.set(forId, [nd]);
+  }
+  const gives = new Map(); // id -> whether a reference to it can give a name
+  const givesName = (id) => {
+    if (!gives.has(id)) gives.set(id, byId.has(id) ? !byId.get(id).every(isEmpty) : inScript(id));
+    return gives.get(id);
+  };
+  return {
+    scripted,
+    emptyLabelFor: new Set([...labels].filter(([, ls]) => ls.every(isEmpty)).map(([id]) => id)),
+    names(nd) {
+      const ids = (getStaticStringAttr(nd.byBase.get("aria-labelledby")) || "").trim().split(/\s+/).filter(Boolean);
+      return ids.some(givesName);
+    },
+  };
+}
+
 export function collectTransientSurfaceTagStarts(nonStyleClean, markupCtx, filePath, allowJsxForFile) {
   const rawOpenTags = markupCtx?.openTags || [];
   if (rawOpenTags.length === 0) return new Set();
@@ -18763,11 +19146,22 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     return false;
   };
 
+  // Answers already known for nodes with children. One call masks and reads the whole subtree, so a page of elements
+  // nested thousands deep paid that once per level. A call now also settles every descendant it walked: the text an
+  // inner element is judged on is the same masked text, cut to that element, when the walked tags are properly nested
+  // (checked below; an odd tree settles nothing and each node is computed as before). The verdict on a piece of masked
+  // text is whether a non-space character is left once the non-breaking-space entities are blanked: a mustache or
+  // brace expression needs its `{`, which is such a character.
+  const textOrExprMemo = new Map();
   const hasNonEmptyTextOrExpr = (nd) => {
     if (nd.isVoid || nd.closeStart <= nd.end) return false;
     if (nd.children.length === 0) {
       return checkStrippedTextOrExpr(nonStyleClean.slice(nd.end, nd.closeStart));
     }
+    const known = textOrExprMemo.get(nd);
+    if (known !== undefined) return known;
+    const walked = [];
+    let nested = true;
     const inner = nonStyleClean.slice(nd.end, nd.closeStart);
     const chars = inner.split("");
     const base = nd.end;
@@ -18779,8 +19173,19 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     const walkStack = [nd];
     while (walkStack.length > 0) {
       const node = walkStack.pop();
+      let nextStart = node.closeStart;
       for (let i = node.children.length - 1; i >= 0; i--) {
         const ch = node.children[i];
+        // Inside the parent's content and before the next sibling; a tag closed by the parent's own end tag shares it.
+        if (
+          ch.start < node.end ||
+          ch.closeStart < ch.end ||
+          ch.closeStart > node.closeStart ||
+          (ch.closeEnd > nextStart && !(nextStart === node.closeStart && ch.closeStart === node.closeStart))
+        ) {
+          nested = false;
+        }
+        nextStart = ch.start;
         maskLocal(ch.start, ch.end);
         if (!ch.isVoid && ch.closeEnd > ch.closeStart) maskLocal(ch.closeStart, ch.closeEnd);
         if ((ch.isNative && isAttrAriaTrue(ch.byBase.get("aria-hidden"))) || ch.notRendered) {
@@ -18788,26 +19193,56 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
           continue;
         }
         walkStack.push(ch);
+        if (ch.children.length > 0) walked.push(ch);
       }
     }
-    return checkStrippedTextOrExpr(chars.join(""));
+    const masked = chars.join("");
+    const res = checkStrippedTextOrExpr(masked);
+    textOrExprMemo.set(nd, res);
+    if (nested && walked.length > 0) {
+      if (!res) {
+        for (const d of walked) textOrExprMemo.set(d, false);
+      } else {
+        const vis = masked.replace(A11Y_NBSP_RE, (m) => " ".repeat(m.length));
+        const textBefore = new Int32Array(vis.length + 1);
+        for (let i = 0; i < vis.length; i++) {
+          const c = vis.charCodeAt(i);
+          textBefore[i + 1] = textBefore[i] + ((c > 32 && c < 127) || (c !== 32 && !/\s/.test(vis[i])) ? 1 : 0);
+        }
+        for (const d of walked) textOrExprMemo.set(d, d.closeStart > d.end && textBefore[d.closeStart - base] > textBefore[d.end - base]);
+      }
+    }
+    return res;
   };
 
+  // Answers already known, per node: a walk that finds nothing settles every node it went through, and one that finds
+  // a name settles the chain of parents above it, so deep nesting is not walked again from every level.
+  const childNameMemo = new Map();
   const hasAccessibleChildName = (nd) => {
+    const known = childNameMemo.get(nd);
+    if (known !== undefined) return known;
+    const walked = [nd];
+    const named = findAccessibleChildName(nd, walked);
+    if (!named) for (const w of walked) childNameMemo.set(w, false);
+    for (let a = named?.parent; a; a = a === nd ? null : a.parent) childNameMemo.set(a, true);
+    return Boolean(named);
+  };
+  // The first rendered descendant that gives a name (itself, or through descendants already known to), or null.
+  const findAccessibleChildName = (nd, walked) => {
     const stack = [];
     for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
     while (stack.length > 0) {
       const ch = stack.pop();
       if (isAttrAriaTrue(ch.byBase.get("aria-hidden")) || ch.notRendered) continue;
-      if (ch.hasSpread) return true;
+      if (ch.hasSpread) return ch;
       // A component (`<FormattedMessage id="..." />`, `<Trans>`, a Vue or Svelte component) or a slot can render the
       // text, so the name cannot be judged from this file; an icon component (`<GithubIcon />`, `<Icon name="x" />`)
       // is treated like an unnamed `<svg>`, as is a component marked `aria-hidden` (skipped above).
-      if (ch.isNative && ch.tag === "slot") return true;
-      if (!ch.isNative && ch.tag !== "" && !A11Y_ICON_COMPONENT_RE.test(String(ch.rawTag || ch.tag).split(/[.:]/).pop())) return true;
+      if (ch.isNative && ch.tag === "slot") return ch;
+      if (!ch.isNative && ch.tag !== "" && !A11Y_ICON_COMPONENT_RE.test(String(ch.rawTag || ch.tag).split(/[.:]/).pop())) return ch;
       if (ch.isNative && ch.tag === "img") {
         const alt = ch.byBase.get("alt");
-        if (hasNonEmptyOrDynamicAttr(alt)) return true;
+        if (hasNonEmptyOrDynamicAttr(alt)) return ch;
       }
       if (
         hasNonEmptyOrDynamicAttr(ch.byBase.get("aria-label")) ||
@@ -18825,15 +19260,19 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
         hasNonEmptyOrDynamicAttr(ch.byBase.get("x-html")) ||
         ch.byBase.has("ref")
       ) {
-        return true;
+        return ch;
       }
       if (ch.isNative && ch.tag === "svg") {
         const hasTitleChild = ch.children.some((g) => g.isNative && g.tag === "title" && hasNonEmptyTextOrExpr(g));
-        if (hasTitleChild) return true;
+        if (hasTitleChild) return ch;
       }
+      const sub = childNameMemo.get(ch);
+      if (sub === true) return ch;
+      if (sub === false) continue;
+      walked.push(ch);
       for (let i = ch.children.length - 1; i >= 0; i--) stack.push(ch.children[i]);
     }
-    return false;
+    return null;
   };
 
   const hasDescendant = (nd, pred) => {
@@ -18847,6 +19286,14 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     return false;
   };
 
+  let inlineScripts = null;
+  const inlineScriptText = () =>
+    (inlineScripts ??= nodes
+      .filter((s) => s.isRawScriptTag)
+      .map((s) => nonStyleClean.slice(s.end, s.closeStart))
+      .join("\n"));
+  const docNames = readDocumentNameRefs({ nodes, isHtmlDocFile, src: nonStyleClean, hasText: hasNonEmptyTextOrExpr, inlineScriptText });
+
   // Pre-collect <label for/htmlFor> and static IDs across the file
   const labelForStaticIds = new Set();
   const labelForDynamicExprs = new Set();
@@ -18857,7 +19304,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       const fAttr = nd.byBase.get("for") || nd.byBase.get("htmlfor");
       if (fAttr) {
         const sVal = getStaticStringAttr(fAttr);
-        if (sVal !== null && sVal.trim()) labelForStaticIds.add(sVal.trim());
+        if (sVal !== null && sVal.trim() && !docNames?.emptyLabelFor.has(sVal.trim())) labelForStaticIds.add(sVal.trim());
         else if (fAttr.isDynamic) {
           hasAnyDynamicLabelFor = true;
           if (fAttr.expr) labelForDynamicExprs.add(fAttr.expr.trim());
@@ -18879,20 +19326,13 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 
   // A focusable element whose own focus event is handled (e.g. a focus sentinel that passes focus on)
   // cannot be judged without running the script, so aria-hidden-focus leaves it unreported.
-  let inlineScriptText = null;
   const hasFocusHandler = (nd, staticId) => {
     if (nd.byBase.has("onfocus") || nd.byBase.has("onfocusin")) return true;
     const id = staticId === null ? "" : staticId.trim();
     if (!id) return false;
-    if (inlineScriptText === null) {
-      inlineScriptText = nodes
-        .filter((s) => s.isRawScriptTag)
-        .map((s) => nonStyleClean.slice(s.end, s.closeStart))
-        .join("\n");
-    }
     return (
-      /(?:addEventListener\(\s*|\bon\(\s*)["'`]focus(?:in)?["'`]|\.onfocus(?:in)?\s*=/.test(inlineScriptText) &&
-      new RegExp("[\"'`#]" + id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[\"'`]").test(inlineScriptText)
+      /(?:addEventListener\(\s*|\bon\(\s*)["'`]focus(?:in)?["'`]|\.onfocus(?:in)?\s*=/.test(inlineScriptText()) &&
+      new RegExp("[\"'`#]" + id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[\"'`]").test(inlineScriptText())
     );
   };
 
@@ -18912,6 +19352,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     else if (!docBodyNode && nd.tag === "body") docBodyNode = nd;
   }
   const navNodes = [];
+  // Vue attribute fallthrough: a component passes the attributes written on it on to its root, unless it sets
+  // `inheritAttrs: false`.
+  const vueFallthroughRoots = mustacheExprs && !/\binheritAttrs\s*:\s*false\b/.test(nonStyleClean) ? vueRootElements(nodes) : [];
   // State for the per-node rule driver (checkA11yNodes): its inputs, all final at this point, and the three values
   // the driver updates (prevHeadingScope, prevHeadingLevel, hasMainLandmark), which are always read through the object.
   const a11yScan = {
@@ -18936,6 +19379,8 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     storyScoped,
     unknown,
     visitRuleElement,
+    vueFallthroughRoots,
+    docNames,
     prevHeadingScope: null,
     prevHeadingLevel: 0,
     hasMainLandmark: false,
@@ -20076,6 +20521,52 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
   return checkCssDeclsFloor;
 }
 
+/**
+ * Comments of the server template languages that are written in `.html` files, blanked with offsets and lines kept:
+ * `{# ... #}` and `{% comment %} ... {% endcomment %}` (Jinja, Django, Nunjucks, Twig, Liquid; only in a file that has
+ * a `{% ... %}` tag, since `{#` alone can be CSS nesting) and `{{! ... }}` / `{{!-- ... --}}` (Handlebars, Mustache).
+ * Markup inside them is not rendered. `{{!open}}` can also be a negated Angular or Vue expression, so that form counts
+ * only when it holds a tag. Each scan stops at the first opener without a closer, so it is linear.
+ */
+function blankTemplateEngineComments(raw) {
+  const src = String(raw || "");
+  const hasTags = src.includes("{%") && src.includes("%}");
+  if (!src.includes("{{!") && !hasTags) return src;
+  const spans = [];
+  const collect = (open, closeOf, isComment = () => true) => {
+    for (let i = src.indexOf(open); i !== -1; ) {
+      const close = closeOf(i);
+      const end = src.indexOf(close, i + open.length);
+      if (end === -1) break;
+      if (isComment(src.slice(i, end))) spans.push([i, end + close.length]);
+      i = src.indexOf(open, end + close.length);
+    }
+  };
+  collect("{{!", (i) => (src.startsWith("{{!--", i) ? "--}}" : "}}"), (text) => text.startsWith("{{!--") || /<[a-zA-Z]/.test(text));
+  if (hasTags) {
+    collect("{#", () => "#}");
+    const openRe = /\{%-?\s*comment\b[^%]*%\}/g;
+    const closeRe = /\{%-?\s*endcomment\s*-?%\}/g;
+    for (let m = openRe.exec(src); m; m = openRe.exec(src)) {
+      closeRe.lastIndex = openRe.lastIndex;
+      const c = closeRe.exec(src);
+      if (!c) break;
+      spans.push([m.index, c.index + c[0].length]);
+      openRe.lastIndex = c.index + c[0].length;
+    }
+  }
+  if (spans.length === 0) return src;
+  spans.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let at = 0;
+  for (const [a, b] of spans) {
+    if (a < at) continue;
+    out += src.slice(at, a) + src.slice(a, b).replace(/[^\n]/g, " ");
+    at = b;
+  }
+  return out + src.slice(at);
+}
+
 // scanUiContent: the static file scan, written as an orchestrator over phase functions.
 //
 // Preamble (in this function): dialect hand-off, tier/profile resolution, comment stripping, the findings sink,
@@ -20136,7 +20627,8 @@ export function scanUiContent(raw, filePath, options = {}) {
     : ext === ".svelte" || ext === ".astro"
     ? { filePath, isMarkupSfc: true, braceExprs: true }
     : { filePath };
-  const cleanComments = stripCommentsPreservingLines(raw, sfcCommentOpts);
+  if (ext === ".svelte") raw = normalizeSvelteAttrQuotes(raw);
+  const cleanComments = stripCommentsPreservingLines(ext === ".html" || ext === ".htm" ? blankTemplateEngineComments(raw) : raw, sfcCommentOpts);
   const findings = columnTracked([]);
   const unknownByRule = {};
   let followedImports = false;
@@ -20145,7 +20637,7 @@ export function scanUiContent(raw, filePath, options = {}) {
   const allowJsxForFile =
     !isStyle &&
     !/\.m?ts$/i.test(filePath) &&
-    (!sfcCommentOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
+    (!sfcCommentOpts.isMarkupSfc || hasJsxScriptTag(raw));
   const {
     findBal,
     skipTsGen,
@@ -20304,7 +20796,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       if (ext === ".svelte") scanSvelteClassFloor(ctx);
       // 5b. CSS-in-JS templates, HTML style="...", JSX/Vue style={{...}} / :style, and Svelte style:* Floor checks
       scanStyleSurfacesFloor(ctx); // may update ctx.nonStyleClean; later phases read it from ctx
-      dropNegativeTabindexOutlineFindings(ctx, markupFloorStart);
+      dropUnfocusableOutlineFindings(ctx, markupFloorStart);
       // 5. Floor: <video autoplay> without muted
       scanVideoAutoplayFloor(ctx);
     }
@@ -20341,9 +20833,18 @@ export function scanUiContent(raw, filePath, options = {}) {
 // focus. A removal finding is dropped when every tag on its line that removes the outline (class or inline style) is
 // such a tag. Native controls (a, button, input, select, textarea, summary), contenteditable and a computed tabindex
 // (`tabIndex={active ? 0 : -1}`, roving focus) keep the finding.
+// The same holds for an element that cannot take focus at all: a literal non-interactive tag (`<div>`, `<h1>`) whose
+// attributes are all ones that neither make it focusable nor let another file do so. A tabindex, role, contenteditable,
+// event handler, ref, directive, spread or unknown attribute keeps the finding, and so does the root element of a Vue
+// component, which receives the attributes its caller writes.
 const NEG_TABINDEX_RE = /(?<![\w-])tab[iI]ndex\s*=\s*(?:"\s*-1\s*"|'\s*-1\s*'|\{\s*-1\s*\}|-1(?![\w.]))/;
 const TAG_OUTLINE_REMOVAL_RE = /(?<![\w-])outline-(?:none|0|hidden)(?![\w-])|(?<![\w-])outline(?:-style|-width)?["']?\s*:\s*["'`]?\s*(?:none|0)(?![\w.%])/i;
-function dropNegativeTabindexOutlineFindings(ctx, fromIdx) {
+const INERT_ATTR_RE = /^(?:class|classname|style|id|key|title|lang|dir|hidden|slot|v-(?:if|else|else-if|for|show)|ngclass|ngstyle|\*ng(?:if|for)|data-.*|aria-(?!activedescendant).*)$/;
+// `[&_a]:outline-none` and `*:outline-none` remove the outline of other elements.
+const DESCENDANT_OUTLINE_REMOVAL_RE = /(?:&[^\s"'\`\]]*\]|\*):[^\s"'\`]*outline-/;
+// A wrapper with these classes stands in for the control inside it, as a `<label>` around a hidden input does.
+const FOCUS_PROXY_CLASS_RE = /(?<!group-|peer-)focus-within:|(?<![\w-])has-(?:focus|\[[^\]]*:focus)/;
+function dropUnfocusableOutlineFindings(ctx, fromIdx) {
   const { findings } = ctx;
   const tags = ctx.markupCtx?.openTags;
   if (!Array.isArray(tags) || tags.length === 0) return;
@@ -20361,15 +20862,23 @@ function dropNegativeTabindexOutlineFindings(ctx, fromIdx) {
     }
     return lo + 1;
   };
+  const { nodes } = buildA11yNodeTree({ nonStyleClean: text, markupCtx: ctx.markupCtx, allowJsxForFile: ctx.allowJsxForFile, filePath: ctx.filePath, follow: false });
+  const vueRoots = new Set(/\.vue$/i.test(ctx.filePath) ? vueRootElements(nodes) : []);
+  const inert = new Set();
+  for (const nd of nodes) {
+    if (nd.isNative && A11Y_NON_INTERACTIVE_TAGS.has(nd.tag) && nd.tag !== "label" && !nd.hasSpread && !vueRoots.has(nd) && nd.attrs.every((a) => INERT_ATTR_RE.test(a.baseName))) inert.add(nd.start);
+  }
   const perLine = new Map(); // line -> { neg, other }
   for (const t of tags) {
     if (!t || !(t.end > t.start)) continue;
     const tagText = text.slice(t.start, t.end);
     if (!TAG_OUTLINE_REMOVAL_RE.test(tagText)) continue;
     const neg =
-      NEG_TABINDEX_RE.test(tagText) &&
-      !/^(?:a|button|input|select|textarea|summary|iframe)$/i.test(String(t.tag || t.rawTag || "")) &&
-      !/contenteditable/i.test(tagText);
+      !DESCENDANT_OUTLINE_REMOVAL_RE.test(tagText) &&
+      ((inert.has(t.start) && !FOCUS_PROXY_CLASS_RE.test(tagText)) ||
+        (NEG_TABINDEX_RE.test(tagText) &&
+          !/^(?:a|button|input|select|textarea|summary|iframe)$/i.test(String(t.tag || t.rawTag || "")) &&
+          !/contenteditable/i.test(tagText)));
     for (let l = lineOf(t.start), last = lineOf(t.end - 1); l <= last; l++) {
       const e = perLine.get(l) || { neg: 0, other: 0 };
       if (neg) e.neg++;
@@ -22831,17 +23340,16 @@ function createCssTemplateScanner(styleScan) {
     const commentFreeRaw = stripCssCommentsInTemplatePreservingLines(styleScan.nonStyleClean.slice(tr.start, tr.end), allowJsxForFile);
     const innerChars = commentFreeRaw.split("");
     const tplExprMeta = [];
-    const tplSpanRel = (tr.exprSpans || []).map(([s0, e0]) => [s0 - tr.start, e0 - tr.start]);
+    const tplSpanRel = new Map((tr.exprSpans || []).map(([s0, e0]) => [s0 - tr.start, e0 - tr.start]));
     const readDeclStaticSuffix = (fromRel) => {
       let k = fromRel;
       const parts = [];
       while (k < commentFreeRaw.length) {
         const c = commentFreeRaw[k];
         if (c === "{" || c === "}" || c === ";") break;
-        const nestedSpan = tplSpanRel.find(([spS, spE]) => k === spS && spE > spS && commentFreeRaw[spS] === "$");
-        if (nestedSpan) {
+        if (c === "$" && tplSpanRel.get(k) > k) {
           parts.push("var(--_)");
-          k = nestedSpan[1];
+          k = tplSpanRel.get(k);
           continue;
         }
         parts.push(c);
@@ -22849,22 +23357,44 @@ function createCssTemplateScanner(styleScan) {
       }
       return parts.join("");
     };
+    // Each interpolation is judged on the text between the last `{`, `}` or `;` and itself. That text is read once, not
+    // again for every interpolation in it: `segHead` holds its start with whitespace runs collapsed, until the start is
+    // known to be a declaration (`color:`) or known not to be one.
+    let lastDelim = -1;
+    let segRead = 0;
+    let segHead = "";
+    let segInDecl = null;
+    let nextNlRel = -2;
     for (const [es, ee] of tr.exprSpans || []) {
       const sRel = es - tr.start;
       const eRel = ee - tr.start;
       if (commentFreeRaw[sRel] !== "$") continue;
-      let lastDelim = sRel - 1;
-      while (lastDelim >= 0 && innerChars[lastDelim] !== "{" && innerChars[lastDelim] !== "}" && innerChars[lastDelim] !== ";") {
-        lastDelim--;
+      let delim = sRel - 1;
+      while (delim >= segRead && innerChars[delim] !== "{" && innerChars[delim] !== "}" && innerChars[delim] !== ";") delim--;
+      if (delim >= segRead) {
+        lastDelim = delim;
+        segRead = delim + 1;
+        segHead = "";
+        segInDecl = null;
       }
-      const segBefore = innerChars.slice(lastDelim + 1, sRel).join("");
-      const inDeclVal = /^\s*(?:--[a-zA-Z0-9_-]+|[a-zA-Z][a-zA-Z0-9-]*)\s*:\s*(?!:|hover\b|focus\b|focus-visible\b|focus-within\b|active\b|disabled\b|visited\b|checked\b|has\(|is\(|where\(|not\()/i.test(
-        segBefore
-      );
-      const nlRel = innerChars.indexOf("\n", sRel);
+      if (segInDecl === null) {
+        segHead = (segHead + innerChars.slice(segRead, sRel).join("")).replace(/\s+/g, " ");
+        if (
+          /^\s*(?:--[a-zA-Z0-9_-]+|[a-zA-Z][a-zA-Z0-9-]*)\s*:\s*(?!:|hover\b|focus\b|focus-visible\b|focus-within\b|active\b|disabled\b|visited\b|checked\b|has\(|is\(|where\(|not\()/i.test(segHead)
+        ) {
+          segInDecl = true;
+        } else if (!/^\s*(?:-|--[a-zA-Z0-9_-]*\s*|[a-zA-Z][a-zA-Z0-9-]*\s*)?$/.test(segHead)) {
+          segInDecl = false;
+        }
+      }
+      segRead = sRel;
+      const inDeclVal = segInDecl === true;
+      if (nextNlRel !== -1 && nextNlRel < sRel) nextNlRel = commentFreeRaw.indexOf("\n", sRel);
+      const nlRel = nextNlRel;
       const segEnd = nlRel === -1 || nlRel > eRel ? eRel : nlRel;
       maskRangePreservingLines(innerChars, sRel, eRel);
       if (inDeclVal) {
+        const segBefore = /^\s*(?:box-shadow|border)/i.test(segHead) ? innerChars.slice(lastDelim + 1, sRel).join("") : "";
         const isBoxShadowDecl = /^\s*box-shadow\s*:/i.test(segBefore);
         const borderDeclM = !isBoxShadowDecl
           ? /^\s*border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block))?(?:-(style|width|color))?\s*:/i.exec(
@@ -23069,8 +23599,6 @@ function createCssTemplateScanner(styleScan) {
     }
     for (const meta of tplExprMeta) {
       const rawExpr = styleScan.nonStyleClean.slice(meta.es + 2, meta.ee - 1);
-      const containingBlk = findContainingTplBlock(meta.sRel);
-      const effSel = containingBlk.resolvedSelector || containingBlk.selector;
       if (meta.inDeclVal) {
         let declStart = meta.sRel - 1;
         while (declStart >= 0 && commentFreeTpl[declStart] !== "{" && commentFreeTpl[declStart] !== "}" && commentFreeTpl[declStart] !== ";") {
@@ -23090,7 +23618,10 @@ function createCssTemplateScanner(styleScan) {
         const isTransProp = propName === "transition" || propName === "transition-property";
         const isWidthProp = VW_WIDTH_KEYS.has(propName);
         const cssOutlineProp = normalizeOutlineCssProp(propName);
-        if (!isTransProp && !isWidthProp && (!cssOutlineProp || containingBlk.inKeyframes)) continue;
+        if (!isTransProp && !isWidthProp && !cssOutlineProp) continue;
+        const containingBlk = findContainingTplBlock(meta.sRel);
+        const effSel = containingBlk.resolvedSelector || containingBlk.selector;
+        if (!isTransProp && !isWidthProp && containingBlk.inKeyframes) continue;
         const staticPlaceholderVal = `${staticPrefix} var(--_) ${staticSuffix}`;
         const staticTransAll = isTransProp && cssTransitionTargetsAll(staticPlaceholderVal, propName === "transition");
         const staticLayoutTrans = isTransProp && /(?<![a-zA-Z0-9_$-])(width|height|top|left)(?![a-zA-Z0-9_-])/i.test(stripCssParens(staticPlaceholderVal));
@@ -23175,6 +23706,8 @@ function createCssTemplateScanner(styleScan) {
           }
         }
       } else if (!/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+|\s*\()|css\s*(?:\(|`)|createGlobalStyle\s*(?:\(|`)|keyframes\s*(?:\(|`))/.test(rawExpr)) {
+        const containingBlk = findContainingTplBlock(meta.sRel);
+        const effSel = containingBlk.resolvedSelector || containingBlk.selector;
         for (const { expr, offset } of unwrapStyledInterpolationExpr(rawExpr, meta.es + 2)) {
           const { values } = extractJsStyleExprValues(expr, offset, null);
           for (const item of values) {
@@ -24296,7 +24829,7 @@ function createInlineStyleAttrContext(styleScan) {
   const stripInlineAttrComments = (attrVal, allowBraces, sanitizeBraces = Boolean(styleScan.markupOpts?.braceExprs)) =>
     stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal, sanitizeBraces);
   const isHtmlCaseInsensitiveStyle = /\.(?:html?|htm|vue)$/i.test(String(filePath || ""));
-  const hasStyleWord = styleScan.nonStyleClean.includes("style") || (isHtmlCaseInsensitiveStyle && styleScan.nonStyleClean.includes("STYLE"));
+  const hasStyleWord = (isHtmlCaseInsensitiveStyle ? /style/i : /style/).test(styleScan.nonStyleClean);
   const hasCssWord = styleScan.nonStyleClean.includes("css");
   const hasSxWord = styleScan.nonStyleClean.includes("sx");
   const inlineStyleAttrRe = isHtmlCaseInsensitiveStyle
@@ -24931,8 +25464,8 @@ function scanReflexChecks(ctx) {
     nonVars = surface.includes("--") ? blankCssCustomPropDeclsPreservingLines(surface) : surface;
   } else {
     reflexSurfCtx = surface === cleanComments ? fullMarkupCtx : scanMarkupContexts(surface, markupOpts);
-    const hasSurfaceStyleBlock = (surface.includes("<style") || surface.includes("<STYLE")) ? extractRealStyleBlocks(surface, reflexSurfCtx, markupOpts) : [];
-    const hasSurfaceInlineStyle = surface.includes("style") || (ext === ".html" || ext === ".htm" || ext === ".vue") && surface.includes("STYLE");
+    const hasSurfaceStyleBlock = /<style/i.test(surface) ? extractRealStyleBlocks(surface, reflexSurfCtx, markupOpts) : [];
+    const hasSurfaceInlineStyle = (/^\.(?:html?|vue)$/.test(ext) ? /style/i : /style/).test(surface);
     const rawAttrRanges = collectReflexRawCssAttrRanges(surface, reflexSurfCtx);
     const callAttrRanges = collectReflexCssInJsCallRanges(surface, reflexSurfCtx);
     const hasSvelteDir = ext === ".svelte" && surface.includes("style:");
@@ -25042,7 +25575,7 @@ function scanReflexChecks(ctx) {
     }
   }
   const styleTagRanges = [];
-  if (!isStyle && (surface.includes("<style") || surface.includes("<STYLE") || surface.includes("styled") || surface.includes("css") || surface.includes("createGlobalStyle") || surface.includes("keyframes") || surface.includes("style") || surface.includes("sx"))) {
+  if (!isStyle && /style|css|keyframes|sx/i.test(surface)) {
     const twSurfCtx = reflexSurfCtx || (surface === cleanComments ? fullMarkupCtx : scanMarkupContexts(surface, markupOpts));
     for (const blk of extractRealStyleBlocks(surface, twSurfCtx, markupOpts)) {
       styleTagRanges.push([blk.bodyStart, blk.bodyEnd, Boolean(blk.isJsxStyle)]);
@@ -25276,17 +25809,7 @@ function scanReflexChecks(ctx) {
   if (isStyle) {
     declColorSurface = maskCssQuotedStringsPreservingLines(maskCssUrlsAndHeaders(nonTwHex, true));
   } else if (
-    nonTwHex.includes("<style") ||
-    nonTwHex.includes("<STYLE") ||
-    nonTwHex.includes("style") ||
-    nonTwHex.includes("STYLE") ||
-    nonTwHex.includes("css") ||
-    nonTwHex.includes("CSS") ||
-    nonTwHex.includes("sx") ||
-    nonTwHex.includes("SX") ||
-    nonTwHex.includes("styled") ||
-    nonTwHex.includes("createGlobalStyle") ||
-    nonTwHex.includes("keyframes")
+    /style|css|sx|keyframes/i.test(nonTwHex)
   ) {
     const nonTwCtx = nonTwHex === cleanComments ? fullMarkupCtx : scanMarkupContexts(nonTwHex, markupOpts || {});
     const impStyleOnly = extractImportantStyleSurfacePreservingLines(nonTwHex, false, { ...(markupOpts || {}), markupCtx: nonTwCtx });
@@ -25682,7 +26205,8 @@ function scanJsObjectDeclarationsReflex(ctx) {
   const { cleanComments, filePath, findings, fullMarkupCtx, includeFloor, includeReflex, isStyle, options, sfcCommentOpts } = ctx;
   // rule-api `declaration` surface, file-scan side: plain JS/TS style objects (rules that read "js-object" declarations).
   // Token and theme modules define the values; a line that already has a dsaf/hardcoded-color finding (style={{}}, sx,
-  // styled, css) is not reported twice.
+  // styled, css) is not reported twice. The object of an inline JSX style={{}} / sx={{}} / css={{}} attribute goes to the
+  // project's custom rules only: the built-in rules for those attributes are inline in this file.
   if (
     (includeFloor || includeReflex) &&
     !isStyle &&
@@ -25692,13 +26216,10 @@ function scanJsObjectDeclarationsReflex(ctx) {
     !JS_STYLE_DEFINITION_FILE_RE.test(String(filePath).replace(/\\/g, "/"))
   ) {
     const jsDeclFindings = [];
-    const visitJsDecl = declarationVisitor({
-      filePath,
-      findings: jsDeclFindings,
-      lineOf: (o) => offsetToLine(cleanComments, o),
-      sources: ["js-object"],
-      ruleFilter: includeReflex ? undefined : (r) => r.meta.tier === "floor",
-    });
+    const tierFilter = includeReflex ? undefined : (r) => r.meta.tier === "floor";
+    const jsDeclHost = { filePath, findings: jsDeclFindings, lineOf: (o) => offsetToLine(cleanComments, o), sources: ["js-object"] };
+    const visitJsDecl = declarationVisitor({ ...jsDeclHost, ruleFilter: tierFilter });
+    let visitInlineDecl = null;
     if (visitJsDecl.ruleIds.length > 0 && cleanComments.includes(":")) {
       let objSurface = cleanComments;
       const prose = fullMarkupCtx?.proseSpans || [];
@@ -25707,8 +26228,15 @@ function scanJsObjectDeclarationsReflex(ctx) {
         for (const [a, b] of prose) for (let k = a; k < b && k < chars.length; k++) if (chars[k] !== "\n") chars[k] = " ";
         objSurface = chars.join("");
       }
-      for (const d of extractJsStyleObjectDeclarations(objSurface)) {
-        visitJsDecl({ property: d.property, rawProperty: d.rawProperty, value: d.value, important: false, start: d.valueStart, line: offsetToLine(cleanComments, d.valueStart), source: "js-object" });
+      // A finding takes the column of its own value (it used to take that of the last value read in the file).
+      for (const d of extractJsStyleObjectDeclarations(objSurface, { jsxAttrs: true })) {
+        const line = offsetToLine(cleanComments, d.valueStart);
+        const column = colLastLine === line ? colLastCol : undefined;
+        const decl = { property: d.property, rawProperty: d.rawProperty, value: d.value, important: false, start: d.valueStart, line, source: "js-object" };
+        const seen = jsDeclFindings.length;
+        if (!d.inline) visitJsDecl(decl);
+        else (visitInlineDecl ||= declarationVisitor({ ...jsDeclHost, ruleFilter: (r) => r.meta.source === "custom" && (!tierFilter || tierFilter(r)) }))(decl);
+        if (column !== undefined) for (let k = seen; k < jsDeclFindings.length; k++) if (jsDeclFindings[k].line === line) jsDeclFindings[k].column = column;
       }
       if (jsDeclFindings.length > 0) {
         const colorLines = new Set(findings.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line));
@@ -26393,6 +26921,13 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
   return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget), inCwd: false };
 }
 
+export const HOOK_CONTEXT_MESSAGE_MAX = 300;
+/** One finding message (or file name) as it may appear in the text a hook hands to the agent: one line, no control characters, capped. */
+export function hookContextMessage(value) {
+  const safe = escCtl(String(value ?? ""));
+  return safe.length > HOOK_CONTEXT_MESSAGE_MAX ? `${safe.slice(0, HOOK_CONTEXT_MESSAGE_MAX - 1)}…` : safe;
+}
+
 export function runHookStdin(rawStdin, options = {}) {
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
@@ -26638,6 +27173,14 @@ export function runHookStdin(rawStdin, options = {}) {
   };
   const maxSizeLockedUnset = Boolean(cfg?.locked?.includes("maxFileSize")) && cfg?.maxFileSize == null;
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? (maxSizeLockedUnset ? 1_000_000 : envNum("DSAF_MAX_FILE_BYTES", 1_000_000));
+  // DSAF_FILE_TIMEOUT_MS can lower the budget of the edit-time scan, never raise it past what the client waits for.
+  const stdinBudgetMs = options.fileTimeoutMs ?? Math.min(envNum("DSAF_FILE_TIMEOUT_MS", HOOK_STDIN_BUDGET_MS) || HOOK_STDIN_BUDGET_MS, HOOK_STDIN_BUDGET_MS);
+  // A file the hook did not check is said, not passed over in silence: the agent must not read "no findings" into it.
+  const emitNotChecked = (why) => {
+    const msg = `DSAF edit-time check on ${hookContextMessage(basename(filePath))}: not checked: ${why}.`;
+    return isCursorPayload ? { additional_context: msg } : { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: msg } };
+  };
+  const tooSlow = `too slow (the scan passed its ${stdinBudgetMs} ms budget)`;
   const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
   const stdinHasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
@@ -26828,10 +27371,16 @@ export function runHookStdin(rawStdin, options = {}) {
         companionIndexLoader: () => loadProjectStylesheets().rows,
         ...(stdinKindPath ? { fileKindPath: stdinKindPath } : {}),
       };
-      res = withCustomRuleFile(canonFilePath, () =>
-        appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
+      res = runWithBudget(
+        () =>
+          withCustomRuleFile(canonFilePath, () =>
+            appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
+          ),
+        stdinBudgetMs
       );
     } catch (err) {
+      // The pre-edit gate fails closed on what it cannot check, as it does for a file over the size limit.
+      if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return emitHookAnalysisError(new Error(`not checked: ${tooSlow}`));
       return emitHookAnalysisError(err);
     }
   } else {
@@ -26853,7 +27402,9 @@ export function runHookStdin(rawStdin, options = {}) {
         return {};
       }
     }
-    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && postLst.size > maxFileBytes) return {};
+    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && postLst.size > maxFileBytes) {
+      return emitNotChecked(`too large (${postLst.size} bytes, limit ${maxFileBytes})`);
+    }
 
     try {
       const postDsDirs = payloadCwd && !inWorkspaceCwd ? [payloadCwd] : payloadCwd ? [payloadCwd, dirname(filePath)] : [dirname(filePath)];
@@ -26868,7 +27419,7 @@ export function runHookStdin(rawStdin, options = {}) {
         payloadCwd && !inWorkspaceCwd
           ? discoverRepoHookContext(payloadCwd, { dsCss: options.dsCss, dsCssBaseDirs: postDsDirs })
           : undefined;
-      res = checkFile(filePath, {
+      res = runWithBudget(() => checkFile(filePath, {
         tier: stdinScanTier,
         displayPath: basename(filePath),
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
@@ -26883,9 +27434,10 @@ export function runHookStdin(rawStdin, options = {}) {
           ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
         ...(postRepoCtx !== undefined ? { repoContext: postRepoCtx } : {}),
-      });
+      }), stdinBudgetMs);
     } catch (err) {
       if (err?.code === "ENOENT") return {};
+      if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return emitNotChecked(tooSlow);
       return emitHookAnalysisError(err);
     }
   }
@@ -26929,7 +27481,9 @@ export function runHookStdin(rawStdin, options = {}) {
   });
   if (blocking.length === 0) return {};
 
-  const lines = blocking.slice(0, 10).map((f) => `- [${f.tier.toUpperCase()}] ${f.ruleId} (line ${f.line}): ${f.message}`);
+  // Messages quote the edited file (selectors, attribute values, custom-rule text), and this string is read by the agent
+  // as hook output: one finding stays one line, without control characters, and is cut at HOOK_CONTEXT_MESSAGE_MAX.
+  const lines = blocking.slice(0, 10).map((f) => `- [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.ruleId)} (line ${escCtl(f.line)}): ${hookContextMessage(f.message)}`);
   const more = blocking.length > 10 ? `\n  (+${blocking.length - 10} more)` : "";
   const hasFloor = blocking.some((f) => f.tier === "floor");
   const hasReflex = blocking.some((f) => f.tier === "reflex");
@@ -26951,9 +27505,9 @@ export function runHookStdin(rawStdin, options = {}) {
   // defined in another stylesheet might have covered.
   const projNote =
     blocking.some((f) => f.ruleId === "dsaf/no-outline-none-naked") && loadProjectStylesheets().note?.status === "file-only"
-      ? `\nNote: project stylesheets were not read for companion classes (${loadProjectStylesheets().note.reason}); only this file and --ds-css were.`
+      ? `\nNote: project stylesheets were not read for companion classes (${escCtl(loadProjectStylesheets().note.reason)}); only this file and --ds-css were.`
       : "";
-  const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${projNote}`;
+  const additionalMsg = `${prefixLabel} on ${hookContextMessage(basename(filePath))}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${projNote}`;
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -28243,7 +28797,39 @@ function parseFlagArgs(argv) {
  * Per-file phase of checkTarget for one file: size cap, time budget, scan. Shared by the sequential loop and the
  * `--jobs` workers so both produce the same outcome: `{ r }`, `{ skipped }` or `{ failed }`.
  */
-function scanOneTargetFile(f, ctx, state) {
+/**
+ * Scan the files that `next()` hands out (`[index, file]`, null at the end) and return [index, outcome] pairs. No file
+ * runs without a watchdog, however small: runs of files up to WATCHDOG_MIN_BYTES share one, which is renewed every half
+ * budget. When it fires, the file it interrupted is scanned again with the full budget to itself.
+ */
+function scanTargetFiles(next, ctx, state) {
+  const runBudgetMs = ctx.fileTimeoutMs > 0 ? Math.max(ctx.fileTimeoutMs, SMALL_FILE_MIN_BUDGET_MS) : 0;
+  const out = [];
+  let cur = next();
+  while (cur) {
+    try {
+      runWithBudget(() => {
+        const t0 = performance.now();
+        while (cur) {
+          const outcome = scanOneTargetFile(cur[1], ctx, state, true);
+          if (!outcome) return; // needs a budget of its own
+          out.push([cur[0], outcome]);
+          cur = next();
+          if (performance.now() - t0 > runBudgetMs / 2) return;
+        }
+      }, runBudgetMs);
+    } catch (err) {
+      if (err?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw err;
+    }
+    if (cur && out.at(-1)?.[0] !== cur[0]) {
+      out.push([cur[0], scanOneTargetFile(cur[1], ctx, state)]);
+      cur = next();
+    }
+  }
+  return out;
+}
+
+function scanOneTargetFile(f, ctx, state, smallOnly = false) {
   const fDir = dirname(f.full);
   let repoContext = state.repoCtxByDir.get(fDir);
   if (!repoContext) {
@@ -28256,6 +28842,9 @@ function scanOneTargetFile(f, ctx, state) {
   } catch (err) {
     return { failed: { path: f.rel, reason: `unreadable (${err?.code || "error"})` } };
   }
+  const isSmall = size <= WATCHDOG_MIN_BYTES;
+  if (smallOnly && !isSmall) return null;
+  const budgetMs = isSmall && ctx.fileTimeoutMs > 0 ? Math.max(ctx.fileTimeoutMs, SMALL_FILE_MIN_BUDGET_MS) : ctx.fileTimeoutMs;
   if (ctx.maxFileBytes > 0 && size > ctx.maxFileBytes) {
     return { skipped: { path: f.rel, reason: `too-large (${size} bytes > ${ctx.maxFileBytes})` } };
   }
@@ -28290,7 +28879,7 @@ function scanOneTargetFile(f, ctx, state) {
   }
   const off = [];
   try {
-    // The watchdog costs a thread per call, so only files big enough to matter get one.
+    // A small file of a run is already under the watchdog of the run (scanTargetFiles).
     const r = runWithBudget(
       () =>
         checkFile(f.full, {
@@ -28312,7 +28901,7 @@ function scanOneTargetFile(f, ctx, state) {
           onOff: (x) => off.push({ file: f.rel, line: x.line, ruleId: x.ruleId, tier: x.tier, message: "off" }),
           ...(ctx.stylesheetCustomRules ? { stylesheetCustomRules: true } : {}),
         }),
-      size > 32_768 ? ctx.fileTimeoutMs : 0
+      smallOnly ? 0 : budgetMs
     );
     const out = { active: r.active, waived: r.waived, unusedIgnores: r.unusedIgnores, ...(off.length > 0 ? { off } : {}), ...(r.unknownValues ? { unknownValues: r.unknownValues } : {}) };
     // B7(b): a result that read another module is not a function of this file's bytes, so it is not cached.
@@ -28338,7 +28927,7 @@ function scanOneTargetFile(f, ctx, state) {
   } catch (err) {
     if (err?.code === "DSAF_BINARY") return { skipped: { path: f.rel, reason: "binary-content" } };
     // The analyser gave up on a file it supports: that is not a verdict on the file, so the run is incomplete (exit 3).
-    if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return { failed: { path: f.rel, reason: `timeout (> ${ctx.fileTimeoutMs} ms)` } };
+    if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return { failed: { path: f.rel, reason: `timeout (> ${budgetMs} ms)` } };
     if (["EACCES", "EPERM", "ENOENT", "EISDIR"].includes(err?.code)) return { failed: { path: f.rel, reason: `unreadable (${err.code})` } };
     // C1: the scanners' own nesting limit (ci-report.mjs MAX_MARKUP_NEST_DEPTH); the message is the whole reason.
     if (err?.code === "DSAF_TOO_DEEP") return { failed: { path: f.rel, reason: String(err.message) } };
@@ -28461,9 +29050,10 @@ export function checkTargetFilesWorker({ files, ctx, next }) {
   if (ctx.endWorkerForTest) process.exit(0); // self-test only: a thread that ends without an answer
   const cursor = new Int32Array(next);
   const state = { repoCtxByDir: new Map(), extSemCache: new Map() };
-  const out = [];
-  for (let i = Atomics.add(cursor, 0, 1); i < files.length; i = Atomics.add(cursor, 0, 1)) out.push([i, scanOneTargetFile(files[i], ctx, state)]);
-  return out;
+  return scanTargetFiles(() => {
+    const i = Atomics.add(cursor, 0, 1);
+    return i < files.length ? [i, files[i]] : null;
+  }, ctx, state);
 }
 
 export function checkTarget(target, options = {}) {
@@ -28623,6 +29213,11 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     for (const f of outcome.r.off || []) offFindings.push(f);
     for (const [rid, n] of Object.entries(outcome.r.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
   };
+  const scanHere = () => {
+    let i = 0;
+    const next = () => (i < files.length ? [i, files[i++]] : null);
+    for (const [, outcome] of scanTargetFiles(next, { ...ctx, readText: options.readText }, { repoCtxByDir: new Map(), extSemCache: new Map() })) merge(outcome);
+  };
   if (pool) {
     const byIndex = new Array(files.length);
     let parts = null;
@@ -28636,14 +29231,10 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       for (const part of parts) for (const [i, outcome] of part) byIndex[i] = outcome;
       for (const outcome of byIndex) merge(outcome);
     } else {
-      const state = { repoCtxByDir: new Map(), extSemCache: new Map() };
-      const seqCtx = { ...ctx, readText: options.readText };
-      for (const f of files) merge(scanOneTargetFile(f, seqCtx, state));
+      scanHere();
     }
   } else {
-    const state = { repoCtxByDir: new Map(), extSemCache: new Map() };
-    const seqCtx = { ...ctx, readText: options.readText };
-    for (const f of files) merge(scanOneTargetFile(f, seqCtx, state));
+    scanHere();
   }
   // ponytail: library default stays "strict" (every Floor rule plus axe best-practice rules) so programmatic callers are unchanged; every CLI passes its --profile.
   const profile = effectiveProfile || "strict";

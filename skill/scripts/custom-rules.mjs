@@ -1560,8 +1560,10 @@ function maskStyleBlockNonTargets(src) {
   const handleHtmlComment = () => {
     const endStd = src.indexOf("-->", i + 4);
     const endBang = src.indexOf("--!>", i + 4);
-    const closeEnd =
-      endStd !== -1 && endBang !== -1
+    const empty = /^<!---?>/.exec(src.slice(i, i + 6)); // `<!-->` and `<!--->` are whole comments
+    const closeEnd = empty
+      ? i + empty[0].length
+      : endStd !== -1 && endBang !== -1
         ? Math.min(endStd + 3, endBang + 4)
         : endStd !== -1
         ? endStd + 3
@@ -2425,6 +2427,81 @@ async function runSelfTest() {
     } finally {
       syncCustomRules(null);
       rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // R14-scanner-9: number values and inline JSX style objects reach a declaration rule through the file scan, and the
+  // docs' z-index example works as written (docs/custom-rules.md).
+  {
+    const { scanUiContent } = await import("./dsaf-hook.mjs");
+    const zRule = { id: "custom/z-index-token", message: "Take z-index from the --z-* scale.", level: "warn", declaration: { property: "z-index", valueNot: ["auto", "0", "-1"], requireToken: true } };
+    const config = { customRules: [zRule, base, { id: "custom/no-color", message: "No literal color.", level: "warn", declaration: { property: "color", sources: ["js-object"] } }] };
+    const scan = (code, file = "a.tsx", opts = {}) => scanUiContent(code, file, { tier: "all", config, ...opts }).active;
+    const hits = (code, file, opts) => scan(code, file, opts).filter((f) => f.source === "custom").map((f) => `${f.line}:${f.column}:${f.ruleId}:${/\(`(.*)`\)$/.exec(f.message)?.[1]}`);
+    // "line:column" of the nth occurrence of `needle`: a finding points at its own value.
+    const at = (code, needle, nth = 1) => {
+      let i = -1;
+      for (let k = 0; k < nth; k++) i = code.indexOf(needle, i + 1);
+      return `${code.slice(0, i).split("\n").length}:${i - code.lastIndexOf("\n", i - 1)}`;
+    };
+    try {
+      const numeric = 'export const modal = { position: "fixed", zIndex: 9999 };\n';
+      assert.deepEqual(hits(numeric, "a.ts"), [`${at(numeric, "9999")}:custom/z-index-token:z-index: 9999`], "R14-scanner-9c: a numeric value is matched");
+      const quotedZ = 'export const modal = { position: "fixed", zIndex: "9999" };\n';
+      assert.deepEqual(hits(quotedZ, "a.ts"), [`${at(quotedZ, "9999")}:custom/z-index-token:z-index: 9999`], "R14-scanner-9c control: a string value still is");
+      const rn = "export const s = StyleSheet.create({ box: { marginLeft: 11, padding: 4 } });\n";
+      assert.deepEqual(hits(rn, "a.ts"), [`${at(rn, "11")}:custom/no-margin-left:margin-left: 11`], "R14-scanner-9c: a unitless number is passed as written, without px");
+      assert.deepEqual(
+        hits('const a = { position: "fixed", zIndex: 0 };\nconst b = { position: "fixed", zIndex: -1 };\nconst c = { position: "fixed", zIndex: "var(--z-modal)" };\nconst d = { position: "fixed", zIndex: tokens.z };\n', "a.ts"),
+        [],
+        "R14-scanner-9c clean control: valueNot and requireToken apply to numbers, and a computed value is not read"
+      );
+      assert.deepEqual(hits("export const layer = { zIndex: 9999 };\n", "a.ts"), [], "R14-scanner-9c clean control: one property does not make a plain object a style object");
+      const jsx = 'export const M = () => (\n  <div style={{ position: "fixed", zIndex: "9999" }}>\n    <i style={{ zIndex: 9999 }} />\n    <Box sx={{ p: 2, zIndex: 7 }} css={{ marginLeft: 11 }} />\n  </div>\n);\n';
+      assert.deepEqual(
+        hits(jsx),
+        [`${at(jsx, "9999")}:custom/z-index-token:z-index: 9999`, `${at(jsx, "9999", 2)}:custom/z-index-token:z-index: 9999`, `${at(jsx, "7")}:custom/z-index-token:z-index: 7`, `${at(jsx, "11")}:custom/no-margin-left:margin-left: 11`],
+        "R14-scanner-9d: inline JSX style, sx and css objects are js-object declarations, also with a single property"
+      );
+      assert.deepEqual(hits(jsx).map((h) => h.split(":")[0]), ["2", "3", "4", "4"]);
+      assert.deepEqual(hits('export const M = () => <Chart options={{ zIndex: 9999, top: 1 }} data-style={{ zIndex: 9999 }} />;\n'), [], "R14-scanner-9d clean control: other JSX props are not style objects");
+      assert.deepEqual(
+        hits('export const M = () => (\n  <div>\n    {/* dsaf-ignore custom/z-index-token -- reason: the modal layer is set by the host page */}\n    <i style={{ zIndex: 9999 }} />\n  </div>\n);\n'),
+        [],
+        "R14-scanner-9d: a dsaf-ignore comment waives an inline finding"
+      );
+      assert.deepEqual(
+        hits('export const M = () => <i style={{ zIndex: 9999 }} />;\n', "a.tsx", { tier: "floor", profile: "design-system", config: { customRules: [{ ...zRule, level: "error" }] } }).map((h) => h.replace(/^1:\d+:/, "")),
+        ["custom/z-index-token:z-index: 9999"],
+        "R14-scanner-9d: an error-level rule reads inline objects in a Floor-only scan"
+      );
+      // R14-scanner-20: `<!-->` and `<!--->` are whole comments, and what follows them is markup.
+      for (const open of ["<!-->", "<!--->", "<!-- a --!>", "<!-- a -->"]) {
+        assert.deepEqual(extractStylesheetDeclarations(`${open}<style>.a { margin-left: 3px; }</style>\n`, { styleBlocks: true }).map((d) => d.property), ["margin-left"], `R14-scanner-20: ${open}`);
+      }
+      // R14-scanner-9e: inline objects go to custom rules only; dsaf/style-object-color still reads plain objects alone.
+      const inlineColors = scan('export const M = () => (\n  <div style={{ color: "red" }}>\n    <i style={{ color: "#ff0000", top: 0 }} />\n  </div>\n);\nconst plain = { color: "#00ff00", top: 0 };\n');
+      assert.deepEqual(
+        inlineColors.filter((f) => f.ruleId === "dsaf/style-object-color" || f.ruleId === "custom/no-color").map((f) => `${f.line}:${f.ruleId}`).sort(),
+        ["2:custom/no-color", "3:custom/no-color", "6:custom/no-color", "6:dsaf/style-object-color"],
+        "R14-scanner-9e: dsaf/style-object-color does not fire on an inline style object"
+      );
+      // The line-level dedupe against dsaf/hardcoded-color would hide a leak on line 3, so prove the routing with a rule
+      // that is not a custom rule: it must see the plain object's declarations and none of the inline ones.
+      const seenByBuiltIn = [];
+      rawRegRule({
+        meta: { id: "probe/any-js-object", tier: "reflex", defaultLevel: "warning", shortDescription: "x", help: "x", basis: "design-system", standards: [], rationale: "x", fixable: false, maturity: "stable", since: "custom", domains: ["jsx"] },
+        sources: ["js-object"],
+        create: () => ({ declaration: (d) => seenByBuiltIn.push(`${d.line}:${d.property}=${d.value}`) }),
+      });
+      try {
+        scan('const plain = { color: "#00ff00", top: 0 };\nexport const M = () => <i style={{ color: "#ff0000", top: 0 }} sx={{ zIndex: 2 }} />;\n');
+      } finally {
+        rawUnregRule("probe/any-js-object");
+      }
+      assert.deepEqual(seenByBuiltIn, ["1:color=#00ff00", "1:top=0"], "R14-scanner-9e: a rule that is not a custom rule is not fed inline style objects");
+    } finally {
+      syncCustomRules(null);
     }
   }
 

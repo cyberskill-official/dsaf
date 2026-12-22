@@ -67,7 +67,7 @@ A declaration rule also sets two top-level fields next to `meta` and `create`. `
 | `stylesheet` | Every declaration of a `.css`, `.scss`, `.less` (read as SCSS), `.pcss` or `.postcss` file, in the token scan of `dsaf check` and `dsaf tokens` (after custom properties, `$` variables, `@theme`, `@property`, keyframes and font-face blocks are left out). | Yes |
 | `style-block` | Declarations of `<style>` blocks in HTML, Vue, Svelte and Astro files, in the same scan. | Yes |
 | `css-template` | Declarations of CSS-in-JS tagged templates (styled-components and emotion: `` styled.button`...` ``, `` css`...` ``) in JS/TS files, in the same token scan. `${...}` interpolations are blanked, so a declaration whose value is an interpolation reads as empty; comments are left out. `dsaf/named-color` and the `dsaf/off-scale-*` rules read it. | Yes |
-| `js-object` | String values of CSS-property keys in plain JS/TS style objects (`const styles = { root: { backgroundColor: "#f1f5f9" } }`), in the file scan of `dsaf check` and `dsaf hook check`. Token and theme modules, `.d.ts` files, type positions, parameter defaults and JSX props are skipped. | No |
+| `js-object` | String and number values of CSS-property keys in plain JS/TS style objects (`const styles = { root: { backgroundColor: "#f1f5f9", borderRadius: 8 } }`; a number is passed as written, `"8"`), in the file scan of `dsaf check` and `dsaf hook check`. Token and theme modules, `.d.ts` files, type positions, parameter defaults and JSX props are skipped (the project's custom rules also read inline `style`, `sx` and `css` objects). | No |
 
 A scanner counts a rule as evaluated (for `dsaf/unused-ignore`) only when it feeds one of the rule's sources. Declarations in inline `style` attributes are not fed, and CSS-in-JS templates only to the rules that list `css-template`.
 
@@ -125,7 +125,7 @@ If a check has to stay inline in the edit-time file scan, put it in the phase fu
 
 ## 3. Add test fixtures
 
-Create `tests/rules/<id-without-dsaf-prefix>/valid/` and `invalid/` with **at least three cases each**. Valid fixtures must emit zero findings of the rule; invalid fixtures must emit at least one (or exactly `N` when line 1 contains `expect: N`). Use descriptive bare filenames (such as `marquee.jsx` and `component-name.jsx`).
+Create `tests/rules/<id-without-dsaf-prefix>/valid/` and `invalid/` with **at least three cases each**. Valid fixtures must emit zero findings of the rule; invalid fixtures must emit at least one (or exactly `N` when line 1 contains `expect: N`), and each finding must have the tier the rule catalog gives the rule. An optional `_lines.json` in the rule's fixture directory pins the lines (`{ "invalid/two.html": [10, 12] }`). Use descriptive bare filenames (such as `marquee.jsx` and `component-name.jsx`).
 
 - Rules emitted by scanners outside `dsaf hook check` declare their scanner (`tokens`, `design-md`, `craft`, `pipeline`, and so on — see `tests/rules/run.mjs`) in a one-word `_scanner` file inside the rule fixture directory.
 - Browser-only rules list a one-line justification in `tests/rules/NOT_STATIC.json` and assert detection inside `skill/scripts/audit-runtime.mjs --self-test`.

@@ -1,0 +1,8 @@
+{% load static %}
+{# <img src="old-logo.png"> #}
+{% comment %}
+<img src="draft.png">
+{% endcomment %}
+{{!-- <img src="handlebars.png"> --}}
+<img {{ image_attrs }}>
+<img src="{% static 'logo.png' %}" alt="{% trans 'Logo' %}">

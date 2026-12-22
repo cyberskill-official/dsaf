@@ -1,0 +1,5 @@
+---
+const { label, html } = Astro.props;
+---
+<button set:html={html}></button>
+<button set:text={label}></button>

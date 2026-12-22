@@ -1796,7 +1796,7 @@ function vendoredHeadComments(head, filePath) {
   }
   if (style === "markup" || style === "mixed") {
     for (let i = head.indexOf("<!--"); i !== -1; i = head.indexOf("<!--", i)) {
-      const end = head.indexOf("-->", i + 4);
+      const end = htmlCommentCloseAt(head, i);
       out.push({ text: head.slice(i + 4, end === -1 ? n : end), start: i + 4 });
       if (end === -1) break;
       i = end + 3;
@@ -2574,7 +2574,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
       }
       if (ch === "<") {
         if (s.startsWith("<!--", k)) {
-          const ce = s.indexOf("-->", k + 4);
+          const ce = htmlCommentCloseAt(s, k);
           if (ce === -1 || ce + 3 > closeSlashIdx) break;
           k = ce + 3;
           continue;
@@ -3212,9 +3212,12 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   return -1;
 }
 
+// R14-scanner-4: the index pays off for a source that is asked about many times. The backtick checks ask once about a
+// fresh window of up to 8192 characters before each backtick, and building and caching an index for every window was
+// most of the scan of a file of backticks; such a string takes the direct path of skipWsAndJsCommentsBack (same result).
 const SRC_LINE_SLASH_CACHE = new Map();
 function getLineSlashIndex(s) {
-  if (!s || s.length < 2048) return null;
+  if (!s || s.length <= 8192) return null;
   let cached = SRC_LINE_SLASH_CACHE.get(s);
   if (cached) {
     SRC_LINE_SLASH_CACHE.delete(s);
@@ -3231,6 +3234,14 @@ function getLineSlashIndex(s) {
   }
   SRC_LINE_SLASH_CACHE.set(s, cached);
   return cached;
+}
+
+// R14-scanner-4: `s.lastIndexOf("\n", pos)`. lastIndexOf reads backwards one character at a time, about ten times slower
+// than the forward search, and the backtick checks ask it about a window of up to 8192 characters that, in a minified
+// file, has no newline at all: ask the forward search first.
+function lastNewlineAtOrBefore(s, pos) {
+  const first = s.indexOf("\n");
+  return first === -1 || first > pos ? -1 : s.lastIndexOf("\n", pos);
 }
 
 function skipWsAndJsCommentsBack(s, pos, minStart = 0, allowJsx = true) {
@@ -3269,7 +3280,7 @@ function skipWsAndJsCommentsBack(s, pos, minStart = 0, allowJsx = true) {
       }
       break;
     }
-    lineStart = Math.max(minStart, s.lastIndexOf("\n", cur) + 1);
+    lineStart = Math.max(minStart, lastNewlineAtOrBefore(s, cur) + 1);
     const lc = findLineCommentStartOnLine(s, lineStart, cur + 1, minStart, allowJsx);
     if (lc !== -1) {
       cur = lc - 1;
@@ -3615,7 +3626,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
         }
         if (fc === "<") {
           if (s.startsWith("<!--", fk)) {
-            const ce = s.indexOf("-->", fk + 4);
+            const ce = htmlCommentCloseAt(s, fk);
             fk = ce === -1 || ce + 3 > q ? q + 1 : ce + 3;
             continue;
           }
@@ -4048,21 +4059,32 @@ export function findSvgBlockRanges(src, options = {}) {
     return null;
   };
   const ctx = options.markupCtx || scanMarkupContexts(s, options);
-  const inJsStr = (idx) => ctx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
+  const jsStrMerged = mergeSortedSpans(ctx.jsStringSpans);
+  const inJsStr = (idx) => hasSortedSpanAt(jsStrMerged, idx);
   const realOpenTagsByStart = new Map(ctx.openTags.map((t) => [t.start, t]));
   const svgRawHtmlCaseSens = Boolean(allowBraceExprs || allowMustacheExprs || allowSvgJsx);
   const svgOpenTags = ctx.openTags.filter((t) => isRawHtmlTag(t, "svg", svgRawHtmlCaseSens)).sort((a, b) => a.start - b.start);
   const svgCloseRe = svgRawHtmlCaseSens ? /^<\/svg(?=[\s/>])/ : /^<\/svg(?=[\s/>])/i;
   const svgOpenRe = svgRawHtmlCaseSens ? /^<svg(?=[\s/>])/ : /^<svg(?=[\s/>])/i;
   let cursor = 0;
+  // Start of an <svg> inside a scan that reached the end of the file unclosed -> its own end, or -1. The scan of that tag
+  // would read the same text again, so a file of unclosed tags is read once.
+  const innerEnds = new Map();
   for (const tag of svgOpenTags) {
     if (tag.start < cursor) continue;
+    if (innerEnds.has(tag.start)) {
+      const end = innerEnds.get(tag.start);
+      if (end !== -1) ranges.push({ start: tag.start, end });
+      cursor = end === -1 ? tag.end : end;
+      continue;
+    }
     if (tag.selfClosing) {
       ranges.push({ start: tag.start, end: tag.end });
       cursor = tag.end;
       continue;
     }
     let depth = 1;
+    const open = [tag.start];
     let scan = tag.end;
     let matchedEnd = -1;
     while (scan < s.length && depth > 0) {
@@ -4086,7 +4108,7 @@ export function findSvgBlockRanges(src, options = {}) {
       }
       if (s[scan] === "<") {
         if (s.startsWith("<!--", scan)) {
-          const ce = s.indexOf("-->", scan + 4);
+          const ce = htmlCommentCloseAt(s, scan);
           scan = ce === -1 ? s.length : ce + 3;
           continue;
         }
@@ -4095,6 +4117,7 @@ export function findSvgBlockRanges(src, options = {}) {
           if (gt === -1) break;
           depth--;
           scan = gt + 1;
+          innerEnds.set(open.pop(), scan);
           if (depth === 0) {
             matchedEnd = scan;
             break;
@@ -4103,14 +4126,16 @@ export function findSvgBlockRanges(src, options = {}) {
         }
         const knownTag = realOpenTagsByStart.get(scan);
         if (knownTag) {
-          if (isRawHtmlTag(knownTag, "svg", svgRawHtmlCaseSens) && !knownTag.selfClosing) depth++;
-          else if (!knownTag.selfClosing && isRawHtmlTag(knownTag, "style", svgRawHtmlCaseSens)) {
-            const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(knownTag.start, knownTag.end));
+          if (isRawHtmlTag(knownTag, "svg", svgRawHtmlCaseSens) && !knownTag.selfClosing) {
+            depth++;
+            open.push(scan);
+          } else if (!knownTag.selfClosing && isRawHtmlTag(knownTag, "style", svgRawHtmlCaseSens)) {
+            const isScssTag = RAW_TAG_SCSS_RE.test(rawTagLang(s.slice(knownTag.start, knownTag.end)));
             const ci = findStyleCloseRaw(s, knownTag.end, isScssTag);
             scan = ci ? ci.closeEnd : knownTag.end;
             continue;
           } else if (!knownTag.selfClosing && isRawHtmlTag(knownTag, "script", svgRawHtmlCaseSens)) {
-            const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(knownTag.start, knownTag.end));
+            const allowScriptJsx = RAW_TAG_JSX_RE.test(rawTagLang(s.slice(knownTag.start, knownTag.end)));
             const ci = findScriptCloseRaw(s, knownTag.end, allowScriptJsx);
             scan = ci ? ci.closeEnd : knownTag.end;
             continue;
@@ -4128,20 +4153,23 @@ export function findSvgBlockRanges(src, options = {}) {
             scan += 4;
             continue;
           }
-          if (!innerOpen.selfClosing) depth++;
+          if (!innerOpen.selfClosing) {
+            depth++;
+            open.push(scan);
+          }
           scan = innerOpen.end;
           continue;
         }
         const innerTag = parseMarkupOpenTagCore(s, scan, allowBraceExprs, !allowBraceExprs);
         if (innerTag) {
           if (!innerTag.selfClosing && isRawHtmlTag(innerTag, "style", svgRawHtmlCaseSens)) {
-            const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(innerTag.start, innerTag.end));
+            const isScssTag = RAW_TAG_SCSS_RE.test(rawTagLang(s.slice(innerTag.start, innerTag.end)));
             const ci = findStyleCloseRaw(s, innerTag.end, isScssTag);
             scan = ci ? ci.closeEnd : innerTag.end;
             continue;
           }
           if (!innerTag.selfClosing && isRawHtmlTag(innerTag, "script", svgRawHtmlCaseSens)) {
-            const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(innerTag.start, innerTag.end));
+            const allowScriptJsx = RAW_TAG_JSX_RE.test(rawTagLang(s.slice(innerTag.start, innerTag.end)));
             const ci = findScriptCloseRaw(s, innerTag.end, allowScriptJsx);
             scan = ci ? ci.closeEnd : innerTag.end;
             continue;
@@ -4161,6 +4189,7 @@ export function findSvgBlockRanges(src, options = {}) {
       ranges.push({ start: tag.start, end: matchedEnd });
       cursor = matchedEnd;
     } else {
+      for (const start of open) innerEnds.set(start, -1);
       cursor = tag.end;
     }
   }
@@ -4256,7 +4285,7 @@ function isHtmlAttrAssign(chars, quoteIdx) {
         lastSig = "{";
       } else if (c === "<") {
         if (tail.startsWith("<!--", k)) {
-          const ce = tail.indexOf("-->", k + 4);
+          const ce = htmlCommentCloseAt(tail, k);
           k = ce === -1 ? tail.length : ce + 2;
           lastSig = ">";
         } else if (tail[k + 1] === "/") {
@@ -4562,6 +4591,47 @@ function findOpenHtmlAttrQuote(candBody) {
   return inTag && attrQ && (brace === 0 || (brace === 1 && exprFromEq)) ? attrQ : null;
 }
 
+const RAW_TAG_SCSS_RE = /^s[ca]ss$/;
+const RAW_TAG_JSX_RE = /^(?:jsx|tsx)$/;
+/** The `lang` attribute of an open tag, quoted or not, in lower case; "" without one. `data-note='lang="scss"'` is no `lang`. */
+function rawTagLang(openTagText) {
+  const attrs = String(openTagText).replace(/^<[^\s/>]+/, "");
+  if (!/lang/i.test(attrs)) return "";
+  for (const m of attrs.matchAll(/([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+    if (m[1].toLowerCase() === "lang") return (m[2] ?? m[3] ?? m[4] ?? "").trim().toLowerCase();
+  }
+  return "";
+}
+/** Whether a markup file holds a `<script lang="tsx">` (or `jsx`). */
+export function hasJsxScriptTag(src) {
+  return /<script\b[^>]*\blang\s*=\s*["']?(?:jsx|tsx)(?![\w-])/i.test(src);
+}
+
+const HTML_COMMENT_CLOSE_RE = /--!?>/g;
+/**
+ * Where the HTML comment that opens at `i` ends: the index of the last three characters of its end, or -1. HTML5 also
+ * ends a comment at `--!>`, and `<!-->` and `<!--->` are whole comments; a browser renders what follows them.
+ */
+export function htmlCommentCloseAt(s, i) {
+  if (s[i + 4] === ">") return i + 2;
+  if (s.startsWith("->", i + 4)) return i + 3;
+  HTML_COMMENT_CLOSE_RE.lastIndex = i + 4;
+  const m = HTML_COMMENT_CLOSE_RE.exec(s);
+  return m ? m.index + m[0].length - 3 : -1;
+}
+
+/**
+ * Length of an Angular event binding name at `j` (`(click)`, `(keydown.enter)`, `(@fade.done)`), or 0. Elsewhere in an
+ * open tag `(` means the text is an expression, not a tag, so the name counts only after whitespace and before `="` or
+ * `='`: `a <b (c)="x"` is not an expression any language accepts.
+ */
+const NG_EVENT_ATTR_NAME_RE = /^\([@A-Za-z][\w.:$-]*\)(?==["'])/;
+function ngEventAttrNameLen(s, j) {
+  if (s[j] !== "(" || !/\s/.test(s[j - 1] || "")) return 0;
+  const m = NG_EVENT_ATTR_NAME_RE.exec(s.slice(j, j + 96));
+  return m ? m[0].length : 0;
+}
+
 /**
  * Strip block comments (`/* ... *\/`), HTML comments (`<!-- ... -->`), and JS line
  * comments (`// ...` outside strings, regex literals, and CSS `url(...)`) while preserving exact lines.
@@ -4776,6 +4846,12 @@ function inspectIncompleteOpenTagRange(s, ltIdx = 0, allowGenerics = true, allow
     }
     if (c === "<" || c === ";") {
       return { failPos: j, exprSpans };
+    }
+    const ngEventLen = c === "(" && !inSfcBracket ? ngEventAttrNameLen(s, j) : 0;
+    if (ngEventLen > 0) {
+      pushNonExpr(s.slice(j, j + ngEventLen));
+      j += ngEventLen;
+      continue;
     }
     if (!inSfcBracket && (c === ">" || c === "," || c === "&" || c === "?" || c === "(" || c === ")" || c === "[" || c === "`")) {
       return { failPos: j, exprSpans };
@@ -5047,7 +5123,7 @@ const isTemplatePrefixOp = (str, allowJsx = true) => {
 };
 
 function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen, hasTrimmedNewline = false, allowJsx = true) {
-  const effLsIdx = effCtx.lastIndexOf("\n") + 1;
+  const effLsIdx = lastNewlineAtOrBefore(effCtx, effCtx.length) + 1;
   const lPfx = effCtx.slice(effLsIdx);
   const rawLineIsWsOnly = (() => {
     for (let rk = backtickIdx - 1; rk >= 0; rk--) {
@@ -5104,7 +5180,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
         }
         if (ch === "<") {
           if (t.startsWith("<!--", i)) {
-            const ce = t.indexOf("-->", i + 4);
+            const ce = htmlCommentCloseAt(t, i);
             if (ce === -1) return -1;
             i = ce + 3;
             continue;
@@ -5165,7 +5241,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
                 while (afterOpen < t.length && /\s/.test(t[afterOpen])) afterOpen++;
                 if (t[afterOpen] !== "{") {
                   const openTagText = t.slice(i, tagRes.end);
-                  const isScss = /\blang\s*=\s*["']s[ca]ss["']/i.test(openTagText);
+                  const isScss = RAW_TAG_SCSS_RE.test(rawTagLang(openTagText));
                   const closeInfo = findStyleCloseRaw(t, tagRes.end, isScss, false);
                   if (!closeInfo) return -1;
                   i = closeInfo.closeEnd;
@@ -5222,7 +5298,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
           (lastSig.length === 1 && /[=([,{}:?+&|!~;><*/%^+-]/.test(lastSig));
         if (canJsxHere) {
           if (t.startsWith("<!--", i)) {
-            const ce = t.indexOf("-->", i + 4);
+            const ce = htmlCommentCloseAt(t, i);
             if (ce !== -1) {
               i = ce + 3;
               continue;
@@ -5253,7 +5329,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
               while (afterOpen < t.length && /\s/.test(t[afterOpen])) afterOpen++;
               if (t[afterOpen] !== "{") {
                 const openTagText = t.slice(i, tagRes.end);
-                const isScss = /\blang\s*=\s*["']s[ca]ss["']/i.test(openTagText);
+                const isScss = RAW_TAG_SCSS_RE.test(rawTagLang(openTagText));
                 const closeInfo = findStyleCloseRaw(t, tagRes.end, isScss, false);
                 if (!closeInfo) return -1;
                 if (closeInfo.closeEnd === t.length) lastClosedStart = i;
@@ -5398,7 +5474,10 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
     return isTemplatePrefixOp(before, allowJsx);
   }
   if (isJsOpPfx || isGenericTpl) return true;
-  if (/[\])][ \t]*$/.test(lPfx)) {
+  // `/[\])][ \t]*$/.test(lPfx)`, read from the end (the regex tried every `]` and `)` of the line)
+  let lPfxLast = lPfx.length - 1;
+  while (lPfxLast >= 0 && (lPfx[lPfxLast] === " " || lPfx[lPfxLast] === "\t")) lPfxLast--;
+  if (lPfxLast >= 0 && (lPfx[lPfxLast] === "]" || lPfx[lPfxLast] === ")")) {
     const trailLen = lPfx.length - lPfx.trimEnd().length;
     const bEnd = effCtx.length - 1 - trailLen;
     const closeCh = effCtx[bEnd];
@@ -5423,7 +5502,14 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
       }
     }
   }
-  const tagM = /(?:(?:^|[^\w$<>#])#?[A-Za-z_$][\w$]*(?:\??\.\s*#?[A-Za-z_$][\w$]*)*|\))([ \t]*)$/.exec(lPfx);
+  // R14-scanner-4: the two tag regexes are anchored at the end of the line prefix, and were tried from every character of
+  // it (once per backtick of a long line). After its first character a match holds only [\w$#?.)\s], so none starts
+  // before the last character outside that set, and that character can only be the `[^\w$<>#]` in front of a tag.
+  let tagTailStart = lPfx.length - 1;
+  while (tagTailStart >= 0 && /[\w$#?.)\s]/.test(lPfx[tagTailStart])) tagTailStart--;
+  if (tagTailStart < 0) tagTailStart = 0;
+  const lPfxTagTail = lPfx.slice(tagTailStart);
+  const tagM = /(?:(?:^|[^\w$<>#])#?[A-Za-z_$][\w$]*(?:\??\.\s*#?[A-Za-z_$][\w$]*)*|\))([ \t]*)$/.exec(lPfxTagTail);
   if (!tagM) return false;
   const lPfxTrim = lPfx.trimEnd();
   const kwTagM = /(?:^|[^\w$])(if|else|for|while|with|do|try|finally)$/.exec(lPfxTrim);
@@ -5438,7 +5524,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
     if (!isMemberTag) return false;
   }
   if (tagM[1].length === 0 && cleanCtxEnd === ctxLen && rawLineNoTrailingWs) return true;
-  const rawStrippedTag = lPfx.replace(/(?:#?[A-Za-z_$][\w$]*(?:\??\.\s*#?[A-Za-z_$][\w$]*)*|\))[ \t]*$/, "");
+  const rawStrippedTag = lPfx.slice(0, tagTailStart) + lPfxTagTail.replace(/(?:#?[A-Za-z_$][\w$]*(?:\??\.\s*#?[A-Za-z_$][\w$]*)*|\))[ \t]*$/, "");
   const strippedTagEnd = skipWsAndJsCommentsBack(rawStrippedTag, rawStrippedTag.length - 1, 0, allowJsx);
   const strippedTag = strippedTagEnd >= 0 ? rawStrippedTag.slice(0, strippedTagEnd + 1).trimEnd() : "";
   if (strippedTag.endsWith(".") && !strippedTag.endsWith("...")) {
@@ -5558,7 +5644,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
   let scriptJsxDepth = 0;
   const enterScriptOrStyleTag = (tagRes, openTagText, bodyStartPos, allowJsxStyle = !isMarkupSfc) => {
     if (tagRes.tag === "script") enteredScriptBodies.add(bodyStartPos);
-    if (tagRes.tag === "script" && /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(openTagText)) {
+    if (tagRes.tag === "script" && RAW_TAG_JSX_RE.test(rawTagLang(openTagText))) {
       const closeInfo = findScriptCloseRaw(rawSrc, bodyStartPos, true);
       scriptJsxDepth++;
       ctxStack.push({
@@ -5570,7 +5656,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
       return true;
     }
     inRawTag = tagRes.tag;
-    const isScssRaw = tagRes.tag === "style" && /\blang\s*=\s*["']s[ca]ss["']/i.test(openTagText);
+    const isScssRaw = tagRes.tag === "style" && RAW_TAG_SCSS_RE.test(rawTagLang(openTagText));
     const closeInfo =
       tagRes.tag === "script"
         ? findScriptCloseRaw(rawSrc, bodyStartPos)
@@ -5690,7 +5776,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
             return { inOpenTag: true, isAttrTag: false, exprStart: -1 };
           }
           if (rawSrc.startsWith("<!--", i)) {
-            const ce = rawSrc.indexOf("-->", i + 4);
+            const ce = htmlCommentCloseAt(rawSrc, i);
             const cEnd = ce === -1 ? rawSrc.length : ce + 3;
             if (pos < cEnd) {
               i = pos;
@@ -6430,7 +6516,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
       const isNonMarkupCodeFile = isCssOnlyScan || /\.(?:[cm]?[jt]s)$/i.test(lowerFp);
       const looksLikeJsLtNotDec =
         /[A-Za-z0-9_$)\]]/.test(lastSig) &&
-        (/^\s*[A-Za-z_$]/.test(s.slice(i + 4, i + 24)) || s.indexOf("-->", i + 4) === -1);
+        (/^\s*[A-Za-z_$]/.test(s.slice(i + 4, i + 24)) || htmlCommentCloseAt(s, i) === -1);
       const canStartHtmlComment =
         !isNonMarkupCodeFile &&
         (isInOpenMarkupAt(i) ||
@@ -6439,7 +6525,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
             !isInOpenMarkupAt.inCodeContext(i) &&
             (lastSig === "" || lastSig === ">" || !looksLikeJsLtNotDec)));
       if (canStartHtmlComment) {
-        const end = s.indexOf("-->", i + 4);
+        const end = htmlCommentCloseAt(s, i);
         const stop = end === -1 ? s.length : end + 3;
         if (collectTokens && end !== -1) {
           tokens.push({ kind: "html", text: s.slice(i, stop), start: i, end: stop });
@@ -6541,6 +6627,14 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
           while (validCssUrl && j < s.length && /\s/.test(s[j])) j++;
           if (validCssUrl && j < s.length && s[j] === ")") {
             i = j + 1;
+            lastSig = ")";
+            continue;
+          }
+          // In a stylesheet, white space or a comment opener inside an unquoted url() starts no comment: the browser reads on
+          // to the ")", so the `//` of `url(/* note */ //cdn…)` must not hide the rest of the line.
+          const badUrl = isCssOnlyScan ? /^[^"'(){};\\\n]*\)/.exec(s.slice(k, k + 2048)) : null;
+          if (badUrl) {
+            i = k + badUrl[0].length;
             lastSig = ")";
             continue;
           }
@@ -7825,7 +7919,7 @@ function createClassifyOpenMarkupCursor(src, startIdx = 0, fullSrc = null, baseO
           if (ch === "<") {
             if (i + 1 >= pos) return finishState();
             if (s.startsWith("<!--", i) && i + 3 < pos) {
-              const ce = s.indexOf("-->", i + 4);
+              const ce = htmlCommentCloseAt(s, i);
               const cEnd = ce === -1 ? -1 : ce + 3;
               if (cEnd === -1 || cEnd > pos) {
                 pausedRaw = { resumeAt: cEnd, res: { inChildren: true, inOpenTagAttr: false } };
@@ -8588,6 +8682,7 @@ export function hardcodedColorExemption(text, start, end, options = {}) {
   if (colorLiteralAlpha(lit) === 0) return "alpha-zero";
   if (hcInVarFallback(src, start)) return "var-fallback";
   const decl = hcDeclarationAt(src, start);
+  if (decl.property === "initial-value") return "registered-property"; // only valid in @property, which defines a token
   if (decl.property && /^(?:-webkit-)?mask(?:-image|-border(?:-source)?)?$/.test(decl.property)) return "mask";
   if (/\.(?:scss|sass)$/i.test(options.filePath || "") && /^\s*\$[\w-]+\s*:/.test(decl.statement) && hcBraceDepthAt(src, decl.segStart) === 0) return "sass-variable";
   if (decl.property && /^background(?:-image)?$/.test(decl.property) && HC_PICKER_CONTEXT_RE.test(`${options.filePath || ""} ${decl.selector}`) && hcIsPickerSpectrum(decl.value)) {
@@ -9015,7 +9110,7 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
         }
       }
       if (ch === "<" && s.startsWith("<!--", i)) {
-        const ce = s.indexOf("-->", i + 4);
+        const ce = htmlCommentCloseAt(s, i);
         if (ce === -1) return failAll();
         i = ce + 2;
         continue;
@@ -9095,7 +9190,7 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
       s.startsWith("<!--", i) &&
       isJsxStartAllowedAt(s, i, lastSig, openIdx + 1)
     ) {
-      const ce = s.indexOf("-->", i + 4);
+      const ce = htmlCommentCloseAt(s, i);
       if (ce === -1) return failAll();
       i = ce + 2;
       continue;
@@ -9255,7 +9350,7 @@ export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig =
       }
     }
     if (ch === "<" && s.startsWith("<!--", i)) {
-      const ce = s.indexOf("-->", i + 4);
+      const ce = htmlCommentCloseAt(s, i);
       if (ce === -1 || ce + 3 > endLimit) return failJsx();
       i = ce + 3;
       continue;
@@ -10026,7 +10121,7 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
         }
       }
       if (ch === "<" && s.startsWith("<!--", i)) {
-        const ce = s.indexOf("-->", i + 4);
+        const ce = htmlCommentCloseAt(s, i);
         if (ce === -1) return fallbackClose;
         i = ce + 3;
         lastSig = ">";
@@ -10154,6 +10249,31 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
   return fallbackClose;
 }
 
+// R14-scanner-4: with no close tag ahead, every unclosed `<style>` made findStyleCloseRaw read to the end of the source
+// (quadratic for a run of them). Every result it returns starts at a `</style`, so the offset of the last one in the
+// source says when there is nothing left to find. Remembered for the last few sources, most recent first. `===` is a
+// pointer check for the same string object and a text comparison for an equal copy, so a hit keeps the object it was
+// asked with: the next call from the same loop is the pointer check again.
+const STYLE_CLOSE_MRU = [];
+function lastStyleCloseIndex(s) {
+  for (let k = 0; k < STYLE_CLOSE_MRU.length; k++) {
+    const hit = STYLE_CLOSE_MRU[k];
+    if (hit.src !== s) continue;
+    hit.src = s;
+    if (k > 0) {
+      STYLE_CLOSE_MRU.splice(k, 1);
+      STYLE_CLOSE_MRU.unshift(hit);
+    }
+    return hit.last;
+  }
+  let last = -1;
+  const re = /<\/style/gi;
+  for (let m = re.exec(s); m; m = re.exec(s)) last = m.index;
+  STYLE_CLOSE_MRU.unshift({ src: s, last });
+  if (STYLE_CLOSE_MRU.length > 4) STYLE_CLOSE_MRU.pop();
+  return last;
+}
+
 export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = undefined) {
   const s = String(src || "");
   let firstNonWs = bodyStart;
@@ -10162,7 +10282,14 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
   let i = bodyStart;
   let q = null;
   let fallbackClose = null;
+  // Asked once, after 256 characters without a close (a nearby close never pays for the lookup): see lastStyleCloseIndex.
+  // Not for a JSX `<style>{…}` body, whose brace matching can throw DSAF_TOO_DEEP further on.
+  let askLastCloseAt = !effJsxStyle && s.length >= 2048 ? bodyStart + 256 : Infinity;
   while (i < s.length) {
+    if (i >= askLastCloseAt) {
+      if (lastStyleCloseIndex(s) < i) return fallbackClose;
+      askLastCloseAt = Infinity;
+    }
     const ch = s[i];
     const next = s[i + 1];
     if (q) {
@@ -10562,7 +10689,7 @@ export function extractRealStyleBlocks(src, markupCtx = null, scanOptions = {}) 
   for (const tag of ctx.openTags) {
     if (!isRawHtmlTag(tag, "style", styleCaseSens)) continue;
     const openTagRaw = s.slice(tag.start, tag.end);
-    const isScss = /\blang\s*=\s*["']s[ca]ss["']/i.test(openTagRaw);
+    const isScss = RAW_TAG_SCSS_RE.test(rawTagLang(openTagRaw));
     const isScoped = /\bscoped\b/i.test(openTagRaw);
     const isJsxTagAttr = /(?<![a-zA-Z0-9_-])jsx(?![a-zA-Z0-9_-])(?:\s*=\s*(?:\{\s*true\s*\}|["']true["']))?(?!\s*=\s*(?:\{\s*false\s*\}|["']false["']))/i.test(openTagRaw);
     const isGlobalAttr = /(?<![a-zA-Z0-9_-])global(?![a-zA-Z0-9_-])(?:\s*=\s*(?:\{\s*true\s*\}|["']true["']))?(?!\s*=\s*(?:\{\s*false\s*\}|["']false["']))/i.test(openTagRaw);
@@ -10870,7 +10997,48 @@ export function cleanStyleBlockTextWithMapPreservingLines(blkText, isJsxStyle = 
 }
 
 export function cleanStyleBlockTextPreservingLines(blkText, isJsxStyle = false, maskCssStrings = false) {
-  return cleanStyleBlockTextWithMapPreservingLines(blkText, isJsxStyle, maskCssStrings).text;
+  const text = cleanStyleBlockTextWithMapPreservingLines(blkText, isJsxStyle, maskCssStrings).text;
+  // Text from a nested template literal is no close tag, and must not end the block when the cleaned file is read again.
+  return isJsxStyle ? text.replace(/<\/style\s*>/gi, (m) => m.replace(/[^\n]/g, " ")) : text;
+}
+/**
+ * Svelte allows `class="p-4 {ok ? "a" : ""}"`: the quote of the attribute inside its own `{…}`. Every reader here ends an
+ * attribute at its quote, so the strings of such an expression get the other quote. `style="{…}"` is `style={…}`, and is
+ * read as that. Offsets and lines stay the same.
+ */
+export function normalizeSvelteAttrQuotes(src) {
+  const s = String(src || "");
+  if (!/=["'][^"'{]*\{/.test(s)) return s;
+  const raw = [...s.matchAll(/<(script|style)(?=[\s>])[\s\S]*?<\/\1\s*>|<!---?>|<!--[\s\S]*?--!?>/gi)].map((m) => [m.index, m.index + m[0].length]);
+  const parts = [];
+  let at = 0;
+  const re = /(?<=\s[\w:|.-]+=)["']/g;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    if (hasSortedSpanAt(raw, m.index)) continue;
+    const q = m[0];
+    const other = q === '"' ? "'" : '"';
+    let k = m.index + 1;
+    const wholeEnd = s[k] === "{" && s.endsWith(" style=", k - 1) ? findBalancedDelimEndSimple(s, k, "{", "}") : -1;
+    if (wholeEnd !== -1 && s[wholeEnd + 1] === q) {
+      parts.push(s.slice(at, m.index), " ", s.slice(k, wholeEnd + 1), " ");
+      at = wholeEnd + 2;
+      re.lastIndex = at;
+      continue;
+    }
+    while (k < s.length && s[k] !== q) {
+      const end = s[k] === "{" ? findBalancedDelimEndSimple(s, k, "{", "}") : -1;
+      if (end !== -1 && s.slice(k, end).includes(q)) {
+        const expr = s.slice(k, end).replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, (lit) =>
+          lit[0] === q ? other + lit.slice(1, -1).replaceAll(other, "_") + other : lit.replaceAll(q, "_")
+        );
+        parts.push(s.slice(at, k), expr);
+        at = end;
+      }
+      k = end === -1 ? k + 1 : end + 1;
+    }
+    re.lastIndex = k + 1;
+  }
+  return parts.length > 0 ? parts.join("") + s.slice(at) : s;
 }
 
 export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
@@ -13265,6 +13433,13 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
     }
     if (c === "<" || c === ";") return null;
     if (c === "`" && !inSfcBracket) return null;
+    const ngEventLen = c === "(" && !inSfcBracket ? ngEventAttrNameLen(s, j) : 0;
+    if (ngEventLen > 0) {
+      pushNonExpr(s.slice(j, j + ngEventLen));
+      lastSigTagChar = ")";
+      j += ngEventLen;
+      continue;
+    }
     if (!inSfcBracket && (c === "," || c === "&" || c === "?" || c === "(" || c === ")" || c === "[")) return null;
     const isSvelteModifierPipe =
       c === "|" &&
@@ -13715,7 +13890,7 @@ export function scanMarkupContexts(src, options = {}) {
       if (jsxStack.length > 0) {
         if (ch === "<" && s.startsWith("<!--", i)) {
           flushProse(i);
-          const endC = s.indexOf("-->", i + 4);
+          const endC = htmlCommentCloseAt(s, i);
           i = endC === -1 || endC + 3 > endIdx ? endIdx : endC + 3;
           proseStart = i;
           continue;
@@ -13766,7 +13941,7 @@ export function scanMarkupContexts(src, options = {}) {
             if (!tagObj.selfClosing && !isVoidHtml) {
               const jsRawCaseSens = allowJsx || braceExprs || mustacheExprs;
               if (isRawHtmlTag(tagObj, "script", jsRawCaseSens)) {
-                const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
+                const allowScriptJsx = RAW_TAG_JSX_RE.test(rawTagLang(s.slice(tagObj.start, tagObj.end)));
                 const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
                 const scrEnd = closeInfo && closeInfo.closeStart <= endIdx ? closeInfo.closeStart : endIdx;
                 scanJsRange(tagObj.end, scrEnd, "", allowScriptJsx);
@@ -13775,7 +13950,7 @@ export function scanMarkupContexts(src, options = {}) {
                 continue;
               }
               if (isRawHtmlTag(tagObj, "style", jsRawCaseSens)) {
-                const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
+                const isScssTag = RAW_TAG_SCSS_RE.test(rawTagLang(s.slice(tagObj.start, tagObj.end)));
                 const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag);
                 i = closeInfo && closeInfo.closeEnd <= endIdx ? closeInfo.closeEnd : endIdx;
                 if (jsxStack.length > 0) proseStart = i;
@@ -13874,7 +14049,7 @@ export function scanMarkupContexts(src, options = {}) {
             if (!tagObj.selfClosing && !isVoidHtml) {
               const jsRawCaseSens = allowJsx || braceExprs || mustacheExprs;
               if (isRawHtmlTag(tagObj, "script", jsRawCaseSens)) {
-                const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
+                const allowScriptJsx = RAW_TAG_JSX_RE.test(rawTagLang(s.slice(tagObj.start, tagObj.end)));
                 const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
                 const scrEnd = closeInfo && closeInfo.closeStart <= endIdx ? closeInfo.closeStart : endIdx;
                 scanJsRange(tagObj.end, scrEnd, "", allowScriptJsx);
@@ -13883,7 +14058,7 @@ export function scanMarkupContexts(src, options = {}) {
                 continue;
               }
               if (isRawHtmlTag(tagObj, "style", jsRawCaseSens)) {
-                const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
+                const isScssTag = RAW_TAG_SCSS_RE.test(rawTagLang(s.slice(tagObj.start, tagObj.end)));
                 const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag);
                 i = closeInfo && closeInfo.closeEnd <= endIdx ? closeInfo.closeEnd : endIdx;
                 lastSig = ">";
@@ -13939,7 +14114,7 @@ export function scanMarkupContexts(src, options = {}) {
     while (i < s.length) {
       if (s.startsWith("<!--", i)) {
         flushText(i);
-        const end = s.indexOf("-->", i + 4);
+        const end = htmlCommentCloseAt(s, i);
         i = end === -1 ? s.length : end + 3;
         textStart = i;
         continue;
@@ -13995,7 +14170,7 @@ export function scanMarkupContexts(src, options = {}) {
           }
           const sfcCaseSens = Boolean(braceExprs || mustacheExprs);
           if (!tagObj.selfClosing && isRawHtmlTag(tagObj, "script", sfcCaseSens)) {
-            const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
+            const allowScriptJsx = RAW_TAG_JSX_RE.test(rawTagLang(s.slice(tagObj.start, tagObj.end)));
             const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
             if (closeInfo) {
               scanJsRange(tagObj.end, closeInfo.closeStart, "", allowScriptJsx);
@@ -14005,7 +14180,7 @@ export function scanMarkupContexts(src, options = {}) {
               i = s.length;
             }
           } else if (!tagObj.selfClosing && isRawHtmlTag(tagObj, "style", sfcCaseSens)) {
-            const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
+            const isScssTag = RAW_TAG_SCSS_RE.test(rawTagLang(s.slice(tagObj.start, tagObj.end)));
             const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag, false);
             i = closeInfo ? closeInfo.closeEnd : tagObj.end;
           } else if (!tagObj.selfClosing && isRcdataHtmlTag(tagObj, sfcCaseSens)) {
@@ -14158,6 +14333,8 @@ export function stripTokenBlocksPreservingLines(cssText) {
   let inCustomPropDecl = false;
   let varParenDepth = 0;
   let stmtOutStart = 0;
+  // A brace inside an unquoted `url(/api?a={)` opens no block.
+  const urlMasked = /url\(/i.test(cleaned) ? maskCssUrlsPreservingLines(cleaned) : cleaned;
   const topMode = () => (skipStack.length > 0 ? skipStack[skipStack.length - 1].mode : "none");
   const isBlanking = () => {
     const mode = topMode();
@@ -14226,7 +14403,7 @@ export function stripTokenBlocksPreservingLines(cssText) {
       idx++;
       continue;
     }
-    if (ch === "{") {
+    if (urlMasked[idx] === "{") {
       const hdr = curHeader.trim();
       const topFrame = skipStack.length > 0 ? skipStack[skipStack.length - 1] : null;
       const parentMode = topFrame ? topFrame.mode : "none";
@@ -14248,7 +14425,7 @@ export function stripTokenBlocksPreservingLines(cssText) {
       skipStack.push({ mode: nextMode, keepNestedAll: nextKeepNested });
       out.push(ch);
       resetStmt(out.length);
-    } else if (ch === "}") {
+    } else if (urlMasked[idx] === "}") {
       skipStack.pop();
       out.push(ch);
       resetStmt(out.length);
@@ -14390,7 +14567,7 @@ export function isBoilerplateReason(reason) {
 export function parseInlineIgnores(raw, options = {}) {
   const s = String(raw || "");
   const filePathStr = String(options?.filePath || "");
-  const hasScriptJsxTag = /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s);
+  const hasScriptJsxTag = hasJsxScriptTag(s);
   const allowJsxBraces =
     (!/\.(?:css|scss|sass|less|html?|vue)$/i.test(filePathStr) ||
       (/\.(?:vue|html?)$/i.test(filePathStr) && hasScriptJsxTag)) &&
@@ -15258,6 +15435,9 @@ export function parseInlineIgnores(raw, options = {}) {
       reason: rawReason,
       line: startLineIdx + 1,
       endLine: endLineIdx + 1,
+      // the comment's 1-based columns: its first character on `line`, and the one after its last character on `endLine`
+      startCol: tok.start - lineRanges[startLineIdx].start + 1,
+      endCol: (typeof tok.end === "number" ? tok.end : tok.start + tok.text.length) - lineRanges[endLineIdx].start + 1,
       isInline: lineIsInline,
       multiContainer: tokenToMultiContainer.get(tok) || null,
       scopeStart: tok.scopeStart,
@@ -15462,6 +15642,7 @@ function normalizeRuleId(rawRuleId) {
   return clean.includes("/") ? clean : `dsaf/${clean}`;
 }
 
+const LONG_WAIVER_LINE_CHARS = 80;
 export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const directives = parseInlineIgnores(rawContent, { filePath });
   const evaluatedRules = options.evaluatedRules
@@ -15555,13 +15736,86 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       : [];
   const findEslintDirective = (ruleId, line) =>
     eslintDirs.length > 0 && Number.isInteger(line) ? eslintDirs.find((d) => d.ruleId === ruleId && line >= d.from && line <= d.to) || null : null;
-  const findMatchingDirective = (ruleId, line) => {
+  // A directive waives by line, which on a minified line reached every selector and tag of the file. On a line with more
+  // than LONG_WAIVER_LINE_CHARS characters of code (directive comments not counted) it reaches one declaration, style object
+  // or class list instead: the findings of one rule form groups, two neighbours being in one group when the source between
+  // their columns has none of `;` `{` `}` `<`. A directive on the line waives the first group after the comment (the last
+  // one, for a trailing comment); a directive above the line waives the first group. Shorter lines, a line with one group,
+  // and a finding without a column keep the whole-line rule. docs/configuration.md states the number.
+  const findingLine = (f) => {
+    const parsedLine = typeof f.line === "string" && /^\s*\d+\s*$/.test(f.line) ? Number(f.line.trim()) : f.line;
+    return Number.isInteger(parsedLine) && parsedLine >= 1 ? parsedLine : f.line;
+  };
+  const hasColumn = (f) => Number.isInteger(f.column) && f.column >= 1;
+  const colsByRuleLine = new Map();
+  if (directives.length > 0) {
+    for (const f of findings) {
+      if (hasColumn(f)) pushDirSlot(colsByRuleLine, `${normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "")}:${findingLine(f)}`, f.column);
+    }
+  }
+  let rawLines = null;
+  let commentsByLine = null;
+  // The text of a line with the directive comments on it blanked, so that a reason holding `;` or `<` splits no group.
+  const codeOfLine = (line) => {
+    if (!rawLines) {
+      rawLines = String(rawContent || "").split(/\r?\n/);
+      commentsByLine = new Map();
+      for (const d of directives) {
+        pushDirSlot(commentsByLine, d.line, d);
+        if (d.endLine !== d.line) pushDirSlot(commentsByLine, d.endLine, d);
+      }
+    }
+    const text = rawLines[line - 1] || "";
+    const parts = [];
+    let at = 0;
+    for (const d of [...(commentsByLine.get(line) || [])].sort((x, y) => x.startCol - y.startCol)) {
+      const a = Math.max(at, line === d.line ? d.startCol - 1 : 0);
+      const b = Math.min(text.length, line === d.endLine ? d.endCol - 1 : text.length);
+      if (b <= a) continue;
+      parts.push(text.slice(at, a), " ".repeat(b - a));
+      at = b;
+    }
+    return parts.length > 0 ? parts.join("") + text.slice(at) : text;
+  };
+  const groupsCache = new Map();
+  const waivedGroup = new Map(); // directive, rule and line -> the group it waives
+  const findingGroups = (ruleId, line) => {
+    const key = `${ruleId}:${line}`;
+    let groups = groupsCache.get(key);
+    if (groups) return groups;
+    groups = [];
+    const cols = [...new Set(colsByRuleLine.get(key) || [])].sort((a, b) => a - b);
+    if (cols.length > 1) {
+      const text = codeOfLine(line);
+      if (text.replace(/\s+/g, " ").length > LONG_WAIVER_LINE_CHARS) for (const col of cols) {
+        const last = groups[groups.length - 1];
+        if (last && !/[;{}<]/.test(text.slice(last[1] - 1, col - 1))) last[1] = col;
+        else groups.push([col, col]);
+      }
+    }
+    groupsCache.set(key, groups);
+    return groups;
+  };
+  const directiveCovers = (d, ruleId, line, f) => {
+    if (!hasColumn(f)) return true;
+    const groups = findingGroups(ruleId, line);
+    if (groups.length < 2) return true;
+    const key = `${dirOrder.get(d)}:${ruleId}:${line}`;
+    let group = waivedGroup.get(key);
+    if (!group) {
+      const commentEnd = line === d.endLine ? d.endCol : Infinity;
+      group = (d.isInline ? groups.find((g) => g[1] >= commentEnd) || groups.at(-1) : null) || groups[0];
+      waivedGroup.set(key, group);
+    }
+    return f.column >= group[0] && f.column <= group[1];
+  };
+  const findMatchingDirective = (ruleId, line, f) => {
     const exact = dirByRuleLine.get(`${ruleId}:${line}`);
-    let best = exact ? exact[0] : null;
+    let best = (exact && exact.find((d) => directiveCovers(d, ruleId, line, f))) || null;
     const longCands = longDirsByRule.get(ruleId);
     if (longCands) {
       for (const d of longCands) {
-        if ((line >= d.line && line <= d.endLine) || d.targetLine === line) {
+        if (((line >= d.line && line <= d.endLine) || d.targetLine === line) && directiveCovers(d, ruleId, line, f)) {
           if (!best || dirOrder.get(d) < dirOrder.get(best)) best = d;
           break;
         }
@@ -15580,13 +15834,11 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     const tier = resolveFindingTier(f, meta);
     const rawSev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
     const severity = tier === "floor" ? "error" : rawSev || meta?.defaultLevel || "warning";
-    const parsedLine = typeof f.line === "string" && /^\s*\d+\s*$/.test(f.line) ? Number(f.line.trim()) : f.line;
-    const normLine = Number.isInteger(parsedLine) && parsedLine >= 1 ? parsedLine : f.line;
-    const norm = { ...f, ruleId, file: f.file || filePath, line: normLine, tier, severity };
+    const norm = { ...f, ruleId, file: f.file || filePath, line: findingLine(f), tier, severity };
     const effPol = resolveEffectivePolicy(norm);
     const effectiveTier = effPol.tier;
 
-    const matchingDir = findMatchingDirective(norm.ruleId, norm.line) || findEslintDirective(norm.ruleId, norm.line);
+    const matchingDir = findMatchingDirective(norm.ruleId, norm.line, norm) || findEslintDirective(norm.ruleId, norm.line);
     const via = matchingDir?.source === "eslint-disable" ? matchingDir.text : "dsaf-ignore";
 
     if (!matchingDir) {

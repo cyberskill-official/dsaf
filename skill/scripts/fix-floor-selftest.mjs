@@ -747,7 +747,7 @@ export function runSelfTest({
     const r27ManualDir = join(scratch, "r27-manual-dir");
     mkdirSync(r27ManualDir, { recursive: true });
     writeFileSync(join(r27ManualDir, "styled.tsx"), "export const B = styled.div`outline: none; transition: all 200ms; width: 100vw;`;\n");
-    writeFileSync(join(r27ManualDir, "inline.tsx"), 'export const I = () => <div style={{ outline: "none", transition: "all 200ms", width: "100vw" }} />;\n');
+    writeFileSync(join(r27ManualDir, "inline.tsx"), 'export const I = () => <div tabIndex={0} style={{ outline: "none", transition: "all 200ms", width: "100vw" }} />;\n');
     writeFileSync(join(r27ManualDir, "page.html"), '<button style="outline: none; transition: all 200ms; width: 100vw;">Go</button>\n');
     const r27ManualPlan = planFloorFixes(r27ManualDir, { dryRun: true });
     assert.equal(r27ManualPlan.beforeFloor, 9);
@@ -792,7 +792,7 @@ export function runSelfTest({
     // Round 29 (A2-M3, A2-M6, A2-H2)
     const r29Dir = join(scratch, "r29-fix");
     mkdirSync(r29Dir, { recursive: true });
-    writeFileSync(join(r29Dir, "mix.html"), '<style>button:focus { outline: none; }</style><div style="outline: none;">X</div>\n');
+    writeFileSync(join(r29Dir, "mix.html"), '<style>button:focus { outline: none; }</style><div tabindex="0" style="outline: none;">X</div>\n');
     writeFileSync(join(r29Dir, "comb.css"), ".btn:focus > .label { outline: none; }\n.guard:focus:not(:focus-visible) > .label { outline: none; }\n");
     writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="transition-all open:bg-primary">Go</button>\n');
     const r29Plan = planFloorFixes(r29Dir, { dryRun: true });
@@ -1229,12 +1229,12 @@ export function runSelfTest({
     }
 
     const r54NakedRel = join(r53Dir, "RelNaked.html");
-    writeFileSync(r54NakedRel, '<button class="group-focus:outline-none dark:group-focus/card:outline-none">Go</button>\n');
+    writeFileSync(r54NakedRel, '<button class="group-focus-within:outline-none dark:group-focus-within/card:outline-none">Go</button>\n');
     const r54NakedRelRes = applyFloorFixes(r54NakedRel, { dryRun: false });
-    assert.equal(r54NakedRelRes.afterFloor, 0, "R54 #9: naked group-focus/named removals must fix to 0 Floor");
+    assert.equal(r54NakedRelRes.afterFloor, 0, "R54 #9: naked group-focus-within/named removals must fix to 0 Floor");
     const r54FixedRel = readFileSync(r54NakedRel, "utf8");
-    assert.match(r54FixedRel, /group-focus:ring-2 group-focus:ring-offset-2/);
-    assert.match(r54FixedRel, /dark:group-focus\/card:ring-2 dark:group-focus\/card:ring-offset-2/);
+    assert.match(r54FixedRel, /group-focus-within:ring-2 group-focus-within:ring-offset-2/);
+    assert.match(r54FixedRel, /dark:group-focus-within\/card:ring-2 dark:group-focus-within\/card:ring-offset-2/);
     assert.doesNotMatch(r54FixedRel, /:focus-visible:ring-2/);
 
     // Round 55 (#3 group-has/peer-has/in-focus + #7 TSX braceExprs + #8 uppercase Tailwind):
@@ -1247,15 +1247,15 @@ export function runSelfTest({
     assert.equal(readFileSync(r55ValidV4, "utf8"), r55ValidV4Src);
 
     const r55NakedV4 = join(r53Dir, "V4Naked.tsx");
-    writeFileSync(r55NakedV4, '<button className="group-has-[:focus]:outline-none peer-has-focus:outline-none in-focus-visible:outline-none">Go</button>\n');
+    writeFileSync(r55NakedV4, '<button className="group-has-[:focus]:outline-none peer-has-focus:outline-none in-focus-within:outline-none">Go</button>\n');
     const r55NakedV4Res = applyFloorFixes(r55NakedV4, { dryRun: false });
     assert.equal(r55NakedV4Res.afterFloor, 0, "R55 #3: naked TW v4 relational removals must fix to 0 Floor");
     const r55FixedV4 = readFileSync(r55NakedV4, "utf8");
     assert.match(r55FixedV4, /group-has-\[:focus\]:ring-2 group-has-\[:focus\]:ring-offset-2/);
     assert.match(r55FixedV4, /peer-has-focus:ring-2 peer-has-focus:ring-offset-2/);
-    assert.match(r55FixedV4, /in-focus-visible:ring-2 in-focus-visible:ring-offset-2/);
+    assert.match(r55FixedV4, /in-focus-within:ring-2 in-focus-within:ring-offset-2/);
     assert.doesNotMatch(r55FixedV4, /group-has-\[:focus\]:focus-visible:/);
-    assert.doesNotMatch(r55FixedV4, /in-focus-visible:focus-visible:/);
+    assert.doesNotMatch(r55FixedV4, /in-focus-within:focus-visible:/);
 
     const r55TsxText = join(r53Dir, "TsxTextCmt.tsx");
     writeFileSync(r55TsxText, 'export const X = () => (<><p>/* note</p>\n<button className="outline-none w-[100VW] transition-[ALL] open:bg-primary">Go</button>\n<p>*/</p></>);\n');
@@ -1778,7 +1778,7 @@ export function runSelfTest({
       assert.equal(readFileSync(r73JsEscSafe, "utf8"), r73JsEscSafeSrc);
 
       const r73ApostropheTw = join(r72Dir, "r73-apostrophe-tw.tsx");
-      writeFileSync(r73ApostropheTw, 'export const A = () => <div className="a\'b transition-all w-screen outline-none open:bg-primary" />;\n');
+      writeFileSync(r73ApostropheTw, 'export const A = () => <div tabIndex={0} className="a\'b transition-all w-screen outline-none open:bg-primary" />;\n');
       const r73ApostropheRes = applyFloorFixes(r73ApostropheTw, { dryRun: false });
       assert.equal(r73ApostropheRes.beforeFloor, 3, "R73 #2: apostrophe in Tailwind className must not mask trailing utilities");
       assert.equal(r73ApostropheRes.afterFloor, 0);
@@ -2670,18 +2670,18 @@ export function runSelfTest({
       );
 
       const r114DecoyTsx = join(r114Dir, "quoted-decoy-group-focus.tsx");
-      writeFileSync(r114DecoyTsx, '<button aria-label="Open" className={"[data-x=\\"group\\u002dfocus\\"]:group-focus:outline-none"} />\n');
+      writeFileSync(r114DecoyTsx, '<button aria-label="Open" className={"[data-x=\\"group\\u002dfocus-within\\"]:group-focus-within:outline-none"} />\n');
       const r114DecoyTsxRes = applyFloorFixes(r114DecoyTsx, { dryRun: false, dsCss: false });
       assert.equal(r114DecoyTsxRes.beforeFloor, 1, "R114 quoted-decoy-group-focus.tsx beforeFloor must be 1");
       assert.equal(r114DecoyTsxRes.afterFloor, 0, "R114 quoted-decoy-group-focus.tsx afterFloor must be 0");
       assert.equal(r114DecoyTsxRes.manualSkipped.length, 0, "R114 quoted-decoy-group-focus.tsx must not skip");
       const r114DecoyOut = readFileSync(r114DecoyTsx, "utf8");
       assert.ok(
-        r114DecoyOut.includes('[data-x=\\"group\\u002dfocus\\"]:group-focus:ring-2'),
-        "R114 quoted-decoy-group-focus.tsx must emit real :group-focus:ring-2"
+        r114DecoyOut.includes('[data-x=\\"group\\u002dfocus-within\\"]:group-focus-within:ring-2'),
+        "R114 quoted-decoy-group-focus.tsx must emit real :group-focus-within:ring-2"
       );
       assert.equal(
-        r114DecoyOut.includes(':group\\u002dfocus:ring-2'),
+        r114DecoyOut.includes(':group\\u002dfocus-within:ring-2'),
         false,
         "R114 quoted-decoy-group-focus.tsx must not slice quoted unicode-escaped decoy as focus segment"
       );
@@ -2882,7 +2882,7 @@ export function runSelfTest({
         twCaseFile,
         [
           'export const C1 = () => <button className="[&.Active]:focus-visible:outline-none [&.active]:focus-visible:ring-2">1</button>;',
-          'export const C3 = () => <button className="group-focus/MyCard:outline-none group-focus/mycard:ring-2">3</button>;',
+          'export const C3 = () => <button className="group-focus-within/MyCard:outline-none group-focus-within/mycard:ring-2">3</button>;',
         ].join("\n") + "\n"
       );
       const twPlan = planFloorFixes(twCaseFile, { dsCss: false });

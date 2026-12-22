@@ -176,6 +176,8 @@ for (const rule of ruleDirs) {
       const want = expectedCount(ruleDir, "invalid", name);
       if (want === null) assert.ok(n >= 1, "expected at least one finding, got 0");
       else assert.equal(n, want);
+      const tier = RULE_CATALOG[`dsaf/${rule}`]?.tier;
+      assert.deepEqual(found.filter((f) => f.tier !== tier).map((f) => `line ${f.line}: ${f.tier}`), [], `every finding has the tier of the rule catalog (${tier})`);
       const wantLines = expectedLines[`invalid/${name}`];
       if (wantLines) assert.deepEqual(linesOf(found, wantLines), wantLines, "finding lines (_lines.json)");
     });

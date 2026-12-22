@@ -1,0 +1,3 @@
+{% for p in photos %}
+<img src="{{ p.url }}" {% if p.wide %}class="wide"{% endif %}>
+{% endfor %}
