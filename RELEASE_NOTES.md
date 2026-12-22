@@ -15,10 +15,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf tokens` also checks single `duration`, `cubicBezier`, `number` and `fontFamily` tokens, and the range of color components.
 - `DESIGN.md` audit, export and Figma diff agree on what is a token: a role named `title`, `label` or `type` is a color again, and a role beside `$value` is checked and exported. An export, in every format, leaves out values that are not valid or not resolved, names each one on stderr and exits `1` (MCP: `skipped`).
 - `dsaf fix` no longer writes `lang="en"`. Pass `--lang <tag>` to set the page language; without it, a missing `lang` is listed as manual.
-- `dsaf fix` replaces `transition: all` with the usual state properties plus every property that your state rules change, and Tailwind `transition-all` with `transition`. When it cannot know the properties, it lists the finding as manual. It no longer changes `100vw` on full-bleed boxes, slides or boxes that another rule moves; they are listed as manual.
+- `dsaf fix` replaces `transition: all` with the usual state properties plus every property that your state rules and state classes change, and Tailwind `transition-all` with `transition`. When it does not know every class of the element (a `className` prop, a variable, a spread, a component, a shared `cva()` string), or a rule uses `@include` or `@extend`, it lists the finding as manual. It no longer changes `100vw` on full-bleed boxes, slides, boxes with a `max-width`, boxes that another rule moves, or boxes in a parent that takes its width from its content; they are listed as manual.
 - `dsaf fix` lists a focus outline reset that it cannot repair, instead of adding a rule on every run. It does not replace colors in `:export` and `:import` blocks, or with tokens defined only in a Vue `<style scoped>` or under `html` in a Svelte style block.
 - `dsaf fix --apply` finishes the other files when one cannot be written, lists it in `filesNotWritten` and exits `3` (was `2`).
-- When a color is replaced with a token from another file, `dsaf fix` keeps the literal as the fallback: `var(--token, #hex)`. Tokens defined at `:host` are used only in their own file.
+- When a color is replaced with a token from another file, `dsaf fix` keeps the literal as the fallback: `var(--token, #hex)`. Tokens defined at `:host` are used only in their own file. Tailwind `@theme` tokens also keep the literal. A token is not used when Sass interpolation, a generated name (`--#{$name}`) or a script (`setProperty`) can give it another value, or when Tailwind `prefix()` renames it.
 - MCP tools accept only paths inside the workspace: `DSAF_MCP_ROOTS`, else the roots your client lists, else the directory the server started in. Started in `/` or the home directory without roots, the server accepts only Git repositories below home. A call outside the workspace returns an error that names the root and the setting.
 - MCP results are compact JSON and hold at most 50 findings by default. Pass `maxFindings` for more; `truncated` says what was left out. `dsaf_hook_check` over MCP no longer repeats `findings` as `active`; the `dsaf-hook/1` schema no longer requires `active`, and the CLI still writes it.
 - An MCP call stops after 120 seconds. Set `DSAF_MCP_CALL_TIMEOUT_MS` to change this.
@@ -68,6 +68,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A Vue component whose root has a role such as `switch` and no required state attribute is reported only when that root handles its own events. Otherwise the caller may pass the state.
 - An element whose only content is a template condition around an icon is reported as nameless.
 - Text from ngx-translate and Transloco directives is recognized, and Angular templates are recognized without the `.component.html` suffix.
+- `dsaf fix` guards CSS hover rules with `:where(:not(:disabled):not([aria-disabled="true"]))`, which does not change the specificity, so `:active`, selected and variant styles still win. The older guard form is still accepted. It adds `enabled:hover:` only to elements that can be disabled and whose classes are all known. Links, components, `cva()` strings and `@apply` are listed as manual.
+- `dsaf fix` draws the focus ring in `currentColor`, and uses `var(--focus)` only when every definition of `--focus` is an opaque color.
+- `dsaf figma-diff` counts a mode value that equals the base value in code as a match. Before, it was listed as missing in code, and the coverage was too low.
 
 ### Hardening and fixes
 
@@ -113,6 +116,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Git settings in the audited repository no longer change the verdict. On Windows, a `git.exe` committed in the audited repository is not started.
 - `dsaf setup`, `dsaf mcp install`, `dsaf hook install` and `dsaf update` keep the indentation, line ends, final line break and byte order mark of a JSON config, and refuse to write one that holds a number JavaScript cannot represent exactly.
 - Minified files that are not named `.min.js` are scanned in about a second instead of 8 to 18, so they no longer reach the time limit per file. Large generated TSX files are scanned up to 16 times faster.
+- `dsaf tokens --export` writes `gradient`, `transition` and dashed `strokeStyle` tokens as CSS text. Before, a valid gradient or transition stopped the CSS and Tailwind exports with exit `2`, and the Swift and Android files contained JSON.
 
 ## v2026.12.15 (2026-12-19)
 
