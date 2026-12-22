@@ -10,11 +10,22 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A browser that is installed but fails to start exits `3` instead of `2`. A browser that is not installed still exits `2`.
 - `dsaf runtime` runs axe-core on pages with a strict Content-Security-Policy, so such a page can show findings that were hidden before. If axe-core cannot run on a page, its checks are listed under `needsReview` with `coverageStatus: "partial"` instead of failing the run with `axe/axe-execution-error`.
 - In WebKit and Firefox, a page with a visible disabled control has `partial` coverage, because the disabled-hover check needs Chromium. Before, the check was skipped without a word.
+- Token contrast (`dsaf/dtcg-contrast-fail`) gates only text and background pairs that something shows are used together: the same component, `on-<role>` names, page text on the page surface, or a pair declared in `$extensions["world.cyberskill.dsaf"].contrastWith`. Other failing pairs are reported at Finish as `dsaf/dtcg-contrast-possible`.
+- Contrast of Display P3, Rec. 2020, OKLCH and other wide-gamut colors is computed without clipping to sRGB, in token files and in `DESIGN.md`. Ratios can go down, so a pair that just passed can now fail.
+- `dsaf tokens` also checks single `duration`, `cubicBezier`, `number` and `fontFamily` tokens, and the range of color components.
+- `DESIGN.md` audit, export and Figma diff agree on what is a token: a role named `title`, `label` or `type` is a color again, and a role beside `$value` is checked and exported. An export leaves out colors that are not valid, names each one on stderr and exits `1` (MCP: `skipped`).
+- `dsaf fix` no longer writes `lang="en"`. Pass `--lang <tag>` to set the page language; without it, a missing `lang` is listed as manual.
+- `dsaf fix` replaces `transition: all` with the properties the element's state rules change, and `transition-all` with `transition-colors` or `transition`. When nothing shows what is animated, the finding is listed as manual. It no longer changes `100vw` on full-bleed boxes; they are listed as manual.
+- When a color is replaced with a token from another file, `dsaf fix` keeps the literal as the fallback: `var(--token, #hex)`. Tokens defined at `:host` are used only in their own file.
 
 ### Hardening and fixes
 
 - The keyboard-trap check works in WebKit on macOS.
 - The accuracy ratchets compare case by case, so a lost detection can no longer hide behind a gained one, and the ACT scorecard shows detections at Floor next to detections at any tier. A new field benchmark reports the precision of Floor findings on five open-source apps. The benchmark pages say which numbers are not a blind test and which competitor results cannot be reproduced.
+- New config key `externalVarPrefixes` for CSS variables that come from a library. Bootstrap, Material and Swiper prefixes are built in.
+- `dsaf fix --apply` does not overwrite a file that changed after it was planned; the file is listed instead. A hardlinked file no longer stops the whole run; it is listed as manual, as in the dry run.
+- `dsaf fix` does not edit `<style lang="stylus">`, `lang="sass"` or `lang="less"` blocks, and handles every copy of a duplicated `autofocus` or `tabindex` in one run.
+- Reordering `DESIGN.md` sections no longer moves headings that only contain a known word, and keeps a `...` front matter end marker.
 
 ## v2026.12.15 (2026-12-19)
 
