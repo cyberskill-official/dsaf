@@ -99,6 +99,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf hook install` and `dsaf setup` keep several DSAF entries in one slot and remove only exact duplicates. They replace a hook command whose path is gone and keep its arguments, timeout and matcher. Under pnpm, paths written to configs survive an upgrade.
 - Fractional and very large time limits no longer fail the scan or stop MCP calls at once. `dsaf_inspect` names the right place to install Playwright.
 - `dsaf baseline write` and `--finding-baseline` take linear time on a file with very many findings (80,000 findings: 43 s to 4 s). Existing baselines stay valid. Stylesheets that repeat the same selector thousands of times are checked much faster.
+- MCP tool calls run in their own process whose output goes to stderr, so nothing a tool or its child processes print can corrupt the JSON-RPC stream.
 
 ## v2026.12.15 (2026-12-19)
 
