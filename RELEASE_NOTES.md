@@ -17,6 +17,11 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix` no longer writes `lang="en"`. Pass `--lang <tag>` to set the page language; without it, a missing `lang` is listed as manual.
 - `dsaf fix` replaces `transition: all` with the properties the element's state rules change, and `transition-all` with `transition-colors` or `transition`. When nothing shows what is animated, the finding is listed as manual. It no longer changes `100vw` on full-bleed boxes; they are listed as manual.
 - When a color is replaced with a token from another file, `dsaf fix` keeps the literal as the fallback: `var(--token, #hex)`. Tokens defined at `:host` are used only in their own file.
+- MCP tools accept only paths inside the workspace: `DSAF_MCP_ROOTS`, else the roots your client lists, else the directory the server started in. Started in `/` or the home directory without roots, the server accepts only Git repositories below home. A call outside the workspace returns an error that names the root and the setting.
+- MCP results are compact JSON and hold at most 50 findings by default. Pass `maxFindings` for more; `truncated` says what was left out. `dsaf_hook_check` over MCP no longer repeats `findings` as `active`; the `dsaf-hook/1` schema no longer requires `active`, and the CLI still writes it.
+- An MCP call stops after 120 seconds. Set `DSAF_MCP_CALL_TIMEOUT_MS` to change this.
+- `dsaf update <project> --all-agents` changes that project only. Use `--scope user`, or leave out the target, to update installs in your home directory.
+- Running `dsaf setup` again no longer resets an edited hook entry. Only the pinned version changes.
 
 ### Hardening and fixes
 
@@ -26,6 +31,12 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix --apply` does not overwrite a file that changed after it was planned; the file is listed instead. A hardlinked file no longer stops the whole run; it is listed as manual, as in the dry run.
 - `dsaf fix` does not edit `<style lang="stylus">`, `lang="sass"` or `lang="less"` blocks, and handles every copy of a duplicated `autofocus` or `tabindex` in one run.
 - Reordering `DESIGN.md` sections no longer moves headings that only contain a known word, and keeps a `...` front matter end marker.
+- `dsaf setup`, `dsaf mcp install` and `dsaf update` keep `env`, `disabled` and other keys you added to the DSAF MCP entry, and merge again when another program changes the file during the install.
+- The MCP server answers `ping` and accepts cancellation during a call, and reports unknown arguments.
+- `DSAF_OFFLINE=1` also stops the `git ls-remote` check in `dsaf update`. An unreachable npm registry slows one command every 10 minutes, not every command, and registry credentials are no longer written to the update cache or printed.
+- Generated workflows pin actions by commit, keep the token out of `.git/config` and give it only to the pull-request step. Existing workflow files are not rewritten: delete them and run `dsaf setup` again to get this.
+- `dsaf setup` lists every file it creates, updates or skips, also with `--dry-run`. The network documentation lists every request DSAF makes.
+- A `|` in a file name no longer adds fields to dense output.
 
 ## v2026.12.15 (2026-12-19)
 
