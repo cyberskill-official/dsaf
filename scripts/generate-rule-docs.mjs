@@ -67,7 +67,7 @@ const escProse = (val) =>
   String(val ?? "")
     .trim()
     .split(/(`[^`]*`)/)
-    .map((part, i) => (i % 2 ? part : part.replace(/&/g, "&amp;").replace(/</g, "&lt;")))
+    .map((part, i) => (i % 2 ? part : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\{\{/g, "&#123;&#123;")))
     .join("");
 
 function escCell(val) {

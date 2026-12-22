@@ -36,7 +36,17 @@ export default defineConfig({
   // Disabled because Pages builds from shallow git checkouts without per-file history.
   lastUpdated: false,
   // High-contrast themes preserve >= 4.5:1 comment and punctuation contrast on code blocks.
-  markdown: { theme: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' } },
+  markdown: {
+    theme: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' },
+    // Vue evaluates {{ }} in inline code too (VitePress marks only fenced blocks v-pre): show it as written.
+    config: (md) => {
+      const codeInline = md.renderer.rules.code_inline;
+      md.renderer.rules.code_inline = (tokens, i, ...rest) => {
+        tokens[i].attrSet('v-pre', '');
+        return codeInline(tokens, i, ...rest);
+      };
+    },
+  },
   vite: {
     resolve: {
       alias: [

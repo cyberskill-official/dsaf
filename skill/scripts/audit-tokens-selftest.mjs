@@ -6018,10 +6018,10 @@ export function runSelfTest({
         const pairsOf = (texts, fills) => {
           const all = (names, value) => names.split(" ").map((path) => ({ path, value, type: "color" }));
           const { failingPairs } = analyzeDtcgModesAndContrast([...all(texts, "#cccccc"), ...all(fills, "#ffffff")]).contrast;
-          return failingPairs.map((p) => `${p.fg}@${p.bg}`).sort();
+          return failingPairs.map((p) => `${p.fg} on ${p.bg}`).sort();
         };
-        const own = (names, fillOf) => names.split(" ").map((n) => `${n}@${fillOf(n)}`);
-        const page = (names, fills) => names.split(" ").flatMap((n) => fills.split(" ").map((f) => `${n}@${f}`));
+        const own = (names, fillOf) => names.split(" ").map((n) => `${n} on ${fillOf(n)}`);
+        const page = (names, fills) => names.split(" ").flatMap((n) => fills.split(" ").map((f) => `${n} on ${f}`));
         const shad = "card popover primary secondary muted accent destructive sidebar sidebar-primary sidebar-accent";
         const shadText = shad.replace(/\S+/g, "$&-foreground");
         const camel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -6032,7 +6032,7 @@ export function runSelfTest({
         for (const [system, texts, fills, want] of [
           ["shadcn/ui", `foreground ${shadText}`, `background ${shad} border input ring chart-1 chart-2 sidebar-border sidebar-ring`, [...shadPage, ...own(shadText, (n) => n.replace("-foreground", ""))]],
           ["shadcn/ui camelCase", camel(`foreground ${shadText}`), camel(`background ${shad}`), [...shadPage, ...own(shadText, (n) => n.replace("-foreground", ""))].map(camel)],
-          ["shadcn/ui nested", "card.foreground primary.foreground", "card.DEFAULT primary.DEFAULT", ["card.foreground@card.DEFAULT", "primary.foreground@primary.DEFAULT"]],
+          ["shadcn/ui nested", "card.foreground primary.foreground", "card.DEFAULT primary.DEFAULT", ["card.foreground on card.DEFAULT", "primary.foreground on primary.DEFAULT"]],
           [
             "Material 3",
             `${m3Text} on-primary-fixed on-primary-fixed-variant on-surface on-surface-variant on-background inverse-on-surface`,
@@ -6041,25 +6041,25 @@ export function runSelfTest({
               ...own(m3Text, (n) => n.slice(3)),
               ...page("on-primary-fixed", "primary-fixed primary-fixed-dim"),
               ...page("on-surface on-background", surfaces),
-              "on-primary-fixed-variant@primary-fixed", "on-surface-variant@surface-variant", "inverse-on-surface@inverse-surface",
+              "on-primary-fixed-variant on primary-fixed", "on-surface-variant on surface-variant", "inverse-on-surface on inverse-surface",
             ],
           ],
-          ["Radix Themes", "accent-contrast gray-contrast", "accent-1 accent-3 accent-9 accent-10 gray-1 gray-9 accent-surface color-background color-panel-solid", ["accent-contrast@accent-9", "gray-contrast@gray-9"]],
+          ["Radix Themes", "accent-contrast gray-contrast", "accent-1 accent-3 accent-9 accent-10 gray-1 gray-9 accent-surface color-background color-panel-solid", ["accent-contrast on accent-9", "gray-contrast on gray-9"]],
           [
             "Primer",
             "fgColor.default fgColor.muted fgColor.danger fgColor.onEmphasis button.danger.fgColor.rest",
             "bgColor.default bgColor.inset bgColor.emphasis bgColor.danger-emphasis bgColor.danger-muted button.danger.bgColor.rest",
-            [...page("fgColor.default fgColor.muted fgColor.danger", "bgColor.default"), ...page("fgColor.onEmphasis", "bgColor.emphasis bgColor.danger-emphasis"), "button.danger.fgColor.rest@button.danger.bgColor.rest"],
+            [...page("fgColor.default fgColor.muted fgColor.danger", "bgColor.default"), ...page("fgColor.onEmphasis", "bgColor.emphasis bgColor.danger-emphasis"), "button.danger.fgColor.rest on button.danger.bgColor.rest"],
           ],
-          ["Carbon", "text-primary text-error text-inverse tag-color-red", "background background-inverse background-brand layer-01 tag-background-red tag-background-blue", ["text-primary@background", "text-error@background", "text-inverse@background-inverse", "tag-color-red@tag-background-red"]],
+          ["Carbon", "text-primary text-error text-inverse tag-color-red", "background background-inverse background-brand layer-01 tag-background-red tag-background-blue", ["text-primary on background", "text-error on background", "text-inverse on background-inverse", "tag-color-red on tag-background-red"]],
           [
             "Bootstrap",
             "body-color secondary-color danger-text-emphasis card-color btn-color btn-hover-color",
             "body-bg secondary-bg danger-bg-subtle card-bg btn-bg btn-hover-bg danger danger-border-subtle",
-            [...page("body-color secondary-color danger-text-emphasis", "body-bg card-bg"), "secondary-color@secondary-bg", "danger-text-emphasis@danger-bg-subtle", "card-color@card-bg", "btn-color@btn-bg", "btn-hover-color@btn-hover-bg"],
+            [...page("body-color secondary-color danger-text-emphasis", "body-bg card-bg"), "secondary-color on secondary-bg", "danger-text-emphasis on danger-bg-subtle", "card-color on card-bg", "btn-color on btn-bg", "btn-hover-color on btn-hover-bg"],
           ],
-          ["MUI and others", "primary.contrastText success-content button-text on-badge brand-fg danger-text", "primary.main success button badge brand brand-bg danger", ["primary.contrastText@primary.main", "success-content@success", "button-text@button", "on-badge@badge", "brand-fg@brand-bg"]],
-          ["prefixed fill", "accentForeground primary-foreground", "background.accent accent primary background.primary", ["accentForeground@accent", "accentForeground@background.accent", "primary-foreground@primary"]],
+          ["MUI and others", "primary.contrastText success-content button-text on-badge brand-fg danger-text", "primary.main success button badge brand brand-bg danger", ["primary.contrastText on primary.main", "success-content on success", "button-text on button", "on-badge on badge", "brand-fg on brand-bg"]],
+          ["prefixed fill", "accentForeground primary-foreground", "background.accent accent primary background.primary", ["accentForeground on accent", "accentForeground on background.accent", "primary-foreground on primary"]],
         ]) {
           assert.deepEqual(pairsOf(texts, fills), want.sort(), `R14-tokens-19: ${system}`);
         }
