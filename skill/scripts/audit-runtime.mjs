@@ -1475,7 +1475,11 @@ function loadPlaywright(targetPaths = []) {
   const { mod, loadError } = loadPeer(["playwright", "@playwright/test"], targetPaths, (m) => m?.chromium);
   if (mod) return mod;
   if (loadError) throw new Error(`Playwright was found but failed to load (${loadError}).`);
-  throw new Error("Playwright not found. Install playwright in your target project or set NODE_PATH to its node_modules.");
+  throw new Error(
+    process.env.DSAF_NO_TARGET_PEERS === "1"
+      ? "Playwright not found. This run does not load packages of the target project: install playwright where dsaf itself is installed (a global dsaf: npm i -g playwright), or start it with NODE_PATH set to a node_modules directory that holds playwright."
+      : "Playwright not found. Install playwright in your target project or set NODE_PATH to its node_modules."
+  );
 }
 
 export function safeHomedir(getHomedir = homedir) {

@@ -18,7 +18,7 @@ import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolv
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
+import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS, stableInstallPath } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const MCP_SERVER_VERSION = DSAF_VERSION;
@@ -1272,20 +1272,26 @@ const MCP_TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
 /**
  * A tool result sized for a model's context: every list is cut to `maxFindings` (findings Floor first; 0 = no limit)
  * and every string to MCP_MAX_STRING_CHARS, so text taken from an audited file cannot flood the reply. Counts and
- * verdicts are untouched; what was cut is named in `truncated`, in the shape `dsaf-audit/1` already uses.
+ * verdicts are untouched; what was cut is named in `truncated`, in the shape `dsaf-audit/1` already uses. A string in
+ * `wholeStrings` (DSAF's own rule help) is never cut. A list inside a list goes by the name of the outer one.
  */
-export function shapeMcpResult(result, maxFindings = MCP_DEFAULT_MAX_FINDINGS, { capStrings = true } = {}) {
+export function shapeMcpResult(result, maxFindings = MCP_DEFAULT_MAX_FINDINGS, { capStrings = true, wholeStrings } = {}) {
   const lists = {};
-  const json = JSON.stringify(result, (key, v) => {
-    if (capStrings && typeof v === "string" && v.length > MCP_MAX_STRING_CHARS) {
+  const names = new Map(); // array -> its property name
+  const json = JSON.stringify(result, function (prop, v) {
+    if (capStrings && typeof v === "string" && v.length > MCP_MAX_STRING_CHARS && !wholeStrings?.has(v)) {
       return `${v.slice(0, MCP_MAX_STRING_CHARS)}… [${v.length - MCP_MAX_STRING_CHARS} more characters]`;
     }
-    if (maxFindings > 0 && Array.isArray(v) && v.length > maxFindings) {
+    if (!Array.isArray(v)) return v;
+    const key = names.get(this) ?? prop;
+    let out = v;
+    if (maxFindings > 0 && v.length > maxFindings) {
       const prev = lists[key] || { total: 0, included: 0 };
       lists[key] = { total: prev.total + v.length, included: prev.included + maxFindings };
-      return [...v].sort((a, b) => (MCP_TIER_RANK[a?.tier] ?? 3) - (MCP_TIER_RANK[b?.tier] ?? 3)).slice(0, maxFindings);
+      out = [...v].sort((a, b) => (MCP_TIER_RANK[a?.tier] ?? 3) - (MCP_TIER_RANK[b?.tier] ?? 3)).slice(0, maxFindings);
     }
-    return v;
+    names.set(out, key);
+    return out;
   });
   const shaped = json === undefined ? null : JSON.parse(json);
   const cut = Object.values(lists);
@@ -1305,11 +1311,16 @@ async function runToolCall(toolName, toolArgs, rootInfo) {
     // Only the tools that list findings or files per finding take the limit; a contract (rules, manifest) is never cut.
     const hasLimit = Object.hasOwn(TOOL_DEFINITIONS.find((t) => t.name === toolName).inputSchema.properties, "maxFindings");
     const maxFindings = hasLimit ? optNonNegInt(toolArgs, "maxFindings") ?? MCP_DEFAULT_MAX_FINDINGS : 0;
+    const { RULE_CATALOG, assertEnvPolicy, formatDenseOutput } = await import("./ci-report.mjs");
+    assertEnvPolicy(); // every tool, so an invalid DSAF_PROFILE never passes for the default one
     assertMcpArgsInRoots(toolName, toolArgs, rootInfo);
-    // A DESIGN.md export is a document the caller asked for whole; every other string is a label, message or value.
-    const result = shapeMcpResult(await executeTool(toolName, toolArgs), maxFindings, { capStrings: toolName !== "dsaf_design_md_export" });
+    // A DESIGN.md export is a document the caller asked for whole, and rule help is DSAF's own; every other string is a
+    // label, message or value.
+    const result = shapeMcpResult(await executeTool(toolName, toolArgs), maxFindings, {
+      capStrings: toolName !== "dsaf_design_md_export",
+      wholeStrings: new Set(Object.entries(RULE_CATALOG).filter(([id]) => !id.startsWith("custom/")).map(([, rule]) => rule.help)),
+    });
     if (format !== "dense") return { text: JSON.stringify(result), isError: false };
-    const { formatDenseOutput } = await import("./ci-report.mjs");
     let repoRootHint;
     if (typeof toolArgs.target === "string" && toolArgs.target.trim()) {
       const absHint = resolve(toolArgs.target);
@@ -1330,6 +1341,14 @@ async function runToolCall(toolName, toolArgs, rootInfo) {
 
 const MCP_CALL_TIMEOUT_MS_DEFAULT = 120_000;
 const MCP_MAX_QUEUED_CALLS = 64;
+
+/** DSAF_MCP_CALL_TIMEOUT_MS: whole milliseconds, 0 = no limit. Capped at what setTimeout can hold (24.8 days). */
+export function mcpCallTimeoutMs(env = process.env) {
+  const raw = String(env.DSAF_MCP_CALL_TIMEOUT_MS ?? "").trim();
+  if (raw === "") return MCP_CALL_TIMEOUT_MS_DEFAULT;
+  if (!/^\d+$/.test(raw)) throw new Error(`Invalid DSAF_MCP_CALL_TIMEOUT_MS ${JSON.stringify(raw)}. Expected whole milliseconds, 0 or more (0 = no limit), or unset it.`);
+  return Math.min(Number(raw), 2 ** 31 - 1);
+}
 
 /**
  * Runs tool calls one at a time in a worker thread, so the stdio loop stays free to answer `ping` and to act on
@@ -1354,6 +1373,14 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
     worker = null;
     if (w) {
       w.removeAllListeners();
+      // A child started just before the stop is reported after it: messages still in the port arrive until the thread ends.
+      w.on("message", (m) => {
+        if (!m.childPid || m.exited) return;
+        try {
+          process.kill(m.childPid);
+        } catch {}
+      });
+      w.on("error", () => {});
       w.terminate().catch(() => {});
     }
   };
@@ -1388,7 +1415,7 @@ export function createToolWorkerRunner({ timeoutMs = MCP_CALL_TIMEOUT_MS_DEFAULT
   async function pump() {
     if (current || queue.length === 0) return;
     const job = (current = queue.shift());
-    job.timer = setTimeout(() => {
+    if (timeoutMs > 0) job.timer = setTimeout(() => {
       stopWorker();
       settle(job, {
         text: `${job.name} was stopped after ${timeoutMs} ms. Narrow the call (a sub-directory as 'target', 'scope' or 'paths'), run the CLI for a full audit, or raise DSAF_MCP_CALL_TIMEOUT_MS.`,
@@ -1628,7 +1655,7 @@ export function createMcpDispatcher({ roots, runTool, send } = {}) {
     };
   }
 
-  return async function dispatchMessage(msg) {
+  async function dispatchMessage(msg) {
     if (Array.isArray(msg)) {
       if (msg.length === 0) {
         return {
@@ -1664,7 +1691,10 @@ export function createMcpDispatcher({ roots, runTool, send } = {}) {
       return batchOut.length > 0 ? batchOut : null;
     }
     return dispatchSingle(msg);
-  };
+  }
+  /** True while a roots/list request is open: its answer comes on stdin, so the caller must keep reading. */
+  dispatchMessage.waitsForClient = () => rootsReady !== null;
+  return dispatchMessage;
 }
 
 const MAX_FRAME_BYTES = 10 * 1024 * 1024;
@@ -3480,7 +3510,7 @@ export function installMcpConfig(opts = {}) {
     args: ["-y", pkgSpec, "mcp"],
   };
   // Pinned user-scope entries only: project scope (committed, shared) and unpinned specs (--track-latest, dist-tags) keep the form above.
-  const binPath = opts.dsafBin || DSAF_BIN;
+  const binPath = stableInstallPath(opts.dsafBin || DSAF_BIN);
   const userLaunch = !/^@cyberskill\/dsaf@v?\d/.test(pkgSpec) ? null : isStableInstallPath(binPath, opts.tmpRoots) ? "path" : "npx-prefix";
   const hasUserTarget = targets.some((t) => t.scope === "user");
   const userHome = hasUserTarget ? (opts.home !== undefined ? opts.home : safeHomedir()) : null;
@@ -3713,8 +3743,7 @@ function writeStdout(chunk) {
 
 function runStdioServer() {
   globalThis.console = new console.Console(process.stderr); // stdout carries JSON-RPC only: a stray console.log goes to stderr
-  const envTimeout = Number(process.env.DSAF_MCP_CALL_TIMEOUT_MS);
-  const runner = createToolWorkerRunner(Number.isInteger(envTimeout) && envTimeout > 0 ? { timeoutMs: envTimeout } : {});
+  const runner = createToolWorkerRunner({ timeoutMs: mcpCallTimeoutMs() });
   let writes = Promise.resolve();
   let lastMode = "ndjson";
   const write = (res, mode) => (writes = writes.then(() => writeStdout(formatMcpResponse(res, mode))));
@@ -3737,8 +3766,9 @@ function runStdioServer() {
   // runner queues those). Reading pauses only when replies other than waiting tool calls pile up.
   const track = (task) => {
     pending++;
-    if (pending - runner.load() >= 16) process.stdin.pause();
-    task()
+    const done = task();
+    if (pending - runner.load() >= 16 && !dispatch.waitsForClient()) process.stdin.pause();
+    done
       .catch(async (err) => {
         try {
           const { safeErr } = await import("./term-safe.mjs");
@@ -3844,6 +3874,7 @@ if (isEntrypoint) {
             createFrameReader,
             createMcpDispatcher,
             createToolWorkerRunner,
+            mcpCallTimeoutMs,
             resolveMcpRoots,
             shapeMcpResult,
             formatMcpResponse,

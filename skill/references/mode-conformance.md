@@ -22,7 +22,7 @@ node ./scripts/audit-adoption.mjs <app-src-dir> [--scope apps/web] --json --out 
 node ./scripts/ds-manifest.mjs <app-src-dir> --json
 node ./scripts/ds-manifest.mjs --for src/styles.css,src/Button.tsx --target <app-src-dir> --format dense
 ```
-*(Pass `--format dense` to `audit-tokens.mjs`, `audit-pipeline.mjs`, `dsaf-hook.mjs`, `ds-manifest.mjs`, or Model Context Protocol `format: "dense"` for lossless compressed output cutting payload size by `>= 50%`.)*
+*(Pass `--format dense` to `audit-tokens.mjs`, `audit-pipeline.mjs`, `dsaf-hook.mjs`, `ds-manifest.mjs`, or Model Context Protocol `format: "dense"` for lossless compressed output.)*
 
 Capture exact objective drift metrics (never estimate counts):
 - **Token Compliance Ratio & Scale-Aware Drift Classification (`exact` / `near` / `novel` / `unresolved`):** Percentage of color references using semantic `var(--*)` tokens vs. raw hardcoded `#hex`, `rgb()`, `hsl()`, `hwb()`, `lch()`, `lab()`, `oklab()`, `oklch()`, `color()` literals, or Tailwind arbitrary color classes (`bg-[#...]`) outside token definition blocks, plus `opportunityWeightedCompliancePct` and `drift.scaleClassification` (distinguishing `exact` token matches, `near` misses within OKLab `Delta E <= 0.04` or `<= 2px`, `novel` values, and non-drift `unresolved` expressions).

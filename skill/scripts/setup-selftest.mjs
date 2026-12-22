@@ -394,6 +394,12 @@ export function runSelfTest({
       writeFileSync(join(editedRepo, rel), JSON.stringify(make(`npx -y \`@cyberskill/dsaf\` ${tail}`)));
       assert.deepEqual(again().updated, [rel]);
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf@${SETUP_VERSION} ${tail}`), `R14-agent-10 ${ag}: a backtick-quoted package name, which no shell can run, is repaired`);
+      // R14-agent-12: a hook whose script is gone is not "already configured": it is reported and gets a command that runs.
+      const gone = join(editedRepo, "gone/2026.1.1/dsaf-hook.mjs");
+      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`node ${JSON.stringify(gone)} ${tail.slice(5)}`)));
+      assert.deepEqual(again({ dryRun: true }).updated, [rel]);
+      assert.deepEqual(again().updated, [rel]);
+      assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf@${SETUP_VERSION} ${tail}`), `R14-agent-12 ${ag}: the dead path goes, the rest stays`);
       assert.deepEqual(again({ trackLatest: true }).updated, [rel]);
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf ${tail}`), `R14-agent-5 ${ag}: --track-latest only drops the pin`);
     }
@@ -1067,22 +1073,22 @@ export function runSelfTest({
       const claudeAfter = JSON.parse(readFileSync(join(r12HookRepo, ".claude/settings.json"), "utf8"));
       assert.deepEqual(
         claudeAfter.hooks.PostToolUse.map((e) => e.hooks[0].command),
-        [`npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, keepNoClobber, keepTimeoutNoDur],
-        "R12-08 claude: timeout 5 and sh -ce deduplicated into current hook; sh -C and timeout-no-dur preserved"
+        [dupTimeout5, dupShCe].map((c) => c.replace("0.9.1", SETUP_VERSION)).concat(keepNoClobber, keepTimeoutNoDur),
+        "R12-08 claude: timeout 5 and sh -ce are DSAF hooks and get the current pin; sh -C and timeout-no-dur are not"
       );
 
       const cursorAfter = JSON.parse(readFileSync(join(r12HookRepo, ".cursor/hooks.json"), "utf8"));
       assert.deepEqual(
         cursorAfter.hooks.postToolUse.map((e) => e.command),
-        [`npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`, keepNoClobber, keepTimeoutNoDur],
-        "R12-08 cursor: timeout 5 and sh -ce deduplicated into current hook; sh -C and timeout-no-dur preserved"
+        [dupCursorTimeout5, dupCursorShCe].map((c) => c.replace("0.9.1", SETUP_VERSION)).concat(keepNoClobber, keepTimeoutNoDur),
+        "R12-08 cursor: timeout 5 and sh -ce are DSAF hooks and get the current pin; sh -C and timeout-no-dur are not"
       );
 
       const codexAfter = JSON.parse(readFileSync(join(r12HookRepo, ".codex/hooks.json"), "utf8"));
       assert.deepEqual(
         codexAfter.hooks.PostToolUse.map((e) => e.hooks[0].command),
-        [`npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, keepNoClobber, keepTimeoutNoDur],
-        "R12-08 codex: timeout 5 and sh -ce deduplicated into current hook; sh -C and timeout-no-dur preserved"
+        [dupTimeout5, dupShCe].map((c) => c.replace("0.9.1", SETUP_VERSION)).concat(keepNoClobber, keepTimeoutNoDur),
+        "R12-08 codex: timeout 5 and sh -ce are DSAF hooks and get the current pin; sh -C and timeout-no-dur are not"
       );
     }
 

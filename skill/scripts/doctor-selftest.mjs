@@ -1146,6 +1146,43 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     assert.equal(meGone.status, "WARN");
     assert.match(meGone.detail, /broken \(no dsaf install at /);
     assert.equal(meGone.fix, "dsaf setup");
+    // R14-agent-12: any path of the entry that is gone, in project configs and for the other clients too.
+    for (const [rel, entry, fix] of [
+      [".mcp.json", { command: "node", args: [join(scratch, "me-gone/bin/dsaf.mjs"), "mcp"] }, "dsaf setup --scope project"],
+      [".cursor/mcp.json", { command: "node", args: [join(scratch, "me-gone/skill/scripts/mcp-server.mjs")] }, "dsaf setup --agent cursor --scope project"],
+      [".mcp.json", { command: join(scratch, "me-gone/node"), args: [meInstall("me-cur", DOCTOR_VERSION), "mcp"] }, "dsaf setup --scope project"],
+    ]) {
+      const projRepo = mkdtempSync(join(scratch, "me-proj-"));
+      mkdirSync(join(projRepo, ".cursor"));
+      writeFileSync(join(projRepo, rel), JSON.stringify({ mcpServers: { dsaf: entry } }));
+      const res = runDoctor(projRepo, { offline: true, cachePath: join(scratch, "no-cache.json") }).checks.find((c) => c.id === "mcp_entry");
+      assert.deepEqual([res?.status, res?.fix], ["WARN", fix], `R14-agent-12: ${JSON.stringify(entry)}`);
+      assert.ok(res.detail.includes(join(scratch, "me-gone")), res.detail);
+    }
+    // R14-agent-12: a hook that starts a path that is gone does not count as active.
+    {
+      const deadRepo = mkdtempSync(join(scratch, "dead-hook-"));
+      const deadHome = mkdtempSync(join(scratch, "dead-home-"));
+      const hookOf = (dir, script, more = []) => {
+        mkdirSync(join(dir, ".claude"), { recursive: true });
+        writeFileSync(join(dir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: `node ${JSON.stringify(script)} stdin` }, ...more] }] } }));
+      };
+      const hookCheck = () => runDoctor(deadRepo, { home: deadHome, offline: true, cachePath: join(scratch, "no-cache.json") }).checks.find((c) => c.id === "edit_time_hook");
+      hookOf(deadRepo, join(scratch, "gone/dsaf-hook.mjs"));
+      assert.equal(hookCheck().status, "WARN");
+      assert.match(hookCheck().detail, /^Edit-time hook cannot run: \.claude\/settings\.json starts .*gone.dsaf-hook\.mjs, which does not exist\.$/);
+      assert.equal(hookCheck().fix, "npx @cyberskill/dsaf hook install --agent claude --dir .");
+      const liveScript = join(dirname(dirname(meInstall("me-cur", DOCTOR_VERSION))), "skill/scripts/dsaf-hook.mjs");
+      mkdirSync(dirname(liveScript), { recursive: true });
+      writeFileSync(liveScript, "");
+      writeFileSync(join(deadRepo, ".claude/settings.json"), JSON.stringify({ command: `node ${JSON.stringify(join(scratch, "gone/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"))} hook stdin` }));
+      assert.deepEqual([hookCheck().status, hookCheck().fix], ["WARN", "Correct the hook command in .claude/settings.json"], "a form `hook install` does not replace");
+      hookOf(deadRepo, liveScript);
+      assert.equal(hookCheck().status, "OK", "control: the script is there");
+      hookOf(deadHome, join(scratch, "gone/dsaf-hook.mjs"));
+      assert.equal(hookCheck().fix, "npx @cyberskill/dsaf hook install --agent claude --dir ~");
+      assert.match(hookCheck().detail, / Active in \.claude\/settings\.json\.$/);
+    }
 
     // Round 2 regression: doctor Check 6 honors config.ignores on scanTarget token findings
     const r2DocIgn = join(scratch, "r2-doc-ign");
@@ -1981,6 +2018,9 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
 
       // C6-05 / R6-11 & C6-14 / R6-18: Windows backslashes, pnpm/.pnpm & scoped ancestors, JSON \\\n/\\\r\n continuations, and ""..."" doubled quotes
       {
+        const scopedBin = join(scratch, "workspace/@acme/web/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+        mkdirSync(dirname(scopedBin), { recursive: true });
+        writeFileSync(scopedBin, "");
         for (const [label, hookCmd, ciYml] of [
           [
             "pnpm-forward",
@@ -1989,7 +2029,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           ],
           [
             "scoped-workspace-ancestor",
-            JSON.stringify({ command: "node /workspace/@acme/web/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            JSON.stringify({ command: `node ${JSON.stringify(scopedBin)} hook stdin` }),
             "jobs:\n  t:\n    steps:\n      - run: node /workspace/@acme/web/node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
           ],
           [
@@ -2155,6 +2195,9 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
 
       // C7-04 / R7-12, C7-05 / R7-13, C7-15 / R7-19, L5: deep path prefix validation, JSON \[nrt]/--, lowercase design.md, findTokenFiles cursor
       {
+        const deepBin = join(scratch, "workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs"); // doctor checks that it exists
+        mkdirSync(dirname(deepBin), { recursive: true });
+        writeFileSync(deepBin, "");
         const c7PosCases = [
           [
             "dot-bin",
@@ -2173,7 +2216,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           ],
           [
             "deep-cyberskill-workspace",
-            JSON.stringify({ command: "node /workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs hook stdin" }),
+            JSON.stringify({ command: `node ${JSON.stringify(deepBin)} hook stdin` }),
             "jobs:\n  t:\n    steps:\n      - run: node /workspace/@acme/web/node_modules/@cyberskill/dsaf/dist/a/b/c/d/dsaf.mjs check .\n",
           ],
           [

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
+import { stableInstallPath } from "./command-manifest.mjs";
 import { findSvgBlockRanges } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
@@ -26,6 +27,8 @@ import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   HOOK_MODULE_URL,
+  deadHookPath,
+  inspectDsafHookState,
   agentHookCommand,
   analyzeTailwindOutline,
   buildFileProjectCompanionIndex,
@@ -382,6 +385,55 @@ export function runSelfTest({
       const { command: localCmd } = installAgentHook({ agent: ag, dir: keepRepo, local: true });
       assert.match(localCmd, /^node ".*dsaf-hook\.mjs" stdin --tier all --ds-css src\/ds\.css$/);
       assert.deepEqual(read(), make(localCmd), `R14-agent-10 ${ag}: --local changes the launcher and keeps the arguments`);
+
+      // R14-agent-12: a command whose script (or own node) is gone is replaced; arguments, timeout and matcher stay.
+      installAgentHook({ agent: ag, dir: keepRepo });
+      assert.deepEqual(read(), make(localCmd), "control: a path that is there is left alone");
+      const gone = JSON.stringify(join(keepRepo, "gone/dsaf@2026.1.1/dsaf-hook.mjs"));
+      const args = 'stdin --tier all --ds-css "src/my ds.css" || true';
+      const here = JSON.stringify(fileURLToPath(HOOK_MODULE_URL));
+      for (const dead of [`node ${gone} ${args}`, `cd . && DSAF_X=1 node ${gone} ${args}`, `${JSON.stringify(join(keepRepo, "gone/bin/node"))} ${here} ${args}`]) {
+        writeFileSync(file, JSON.stringify(make(dead)));
+        assert.ok(deadHookPath(dead), dead);
+        const { command } = installAgentHook({ agent: ag, dir: keepRepo });
+        assert.ok(command.endsWith(`npx -y @cyberskill/dsaf@${CI_REPORT_VERSION} hook ${args}`), command);
+        assert.equal(command.startsWith("cd ."), dead.startsWith("cd ."), "what comes before the hook stays");
+        assert.deepEqual(read(), make(command), `R14-agent-12 ${ag}: ${dead}`);
+        writeFileSync(file, JSON.stringify(make(dead)));
+        assert.ok(installAgentHook({ agent: ag, dir: keepRepo, local: true }).command.endsWith(`node ${here} ${args}`), "--local gives the current local path");
+      }
+
+      // R14-agent-15: two different DSAF entries in one slot both stay and get the pin; an exact duplicate goes.
+      const slotKey = ag === "cursor" ? "postToolUse" : "PostToolUse";
+      const three = (v) => {
+        const [a, b] = [make(cmdOf(v, "--tier all")), make(cmdOf(v, "--tier floor"))];
+        return { ...a, hooks: { [slotKey]: [...a.hooks[slotKey], ...b.hooks[slotKey]] } };
+      };
+      const twice = three("0.9.1");
+      if (ag === "cursor") twice.hooks[slotKey].push(twice.hooks[slotKey][0]);
+      else twice.hooks[slotKey][1].hooks.push(twice.hooks[slotKey][0].hooks[0]);
+      writeFileSync(file, JSON.stringify(twice));
+      installAgentHook({ agent: ag, dir: keepRepo });
+      assert.deepEqual(read(), three(CI_REPORT_VERSION), `R14-agent-15 ${ag}: both entries stay`);
+      assert.equal(inspectDsafHookState(file, ag).configured, true);
+    }
+
+    // R14-agent-12: under pnpm the link in node_modules is written, not the versioned directory it points at.
+    {
+      const nm = join(scratch, "r14-pnpm/node_modules");
+      const real = join(nm, ".pnpm/@cyberskill+dsaf@2026.1.1/node_modules/@cyberskill/dsaf");
+      mkdirSync(real, { recursive: true });
+      writeFileSync(join(real, "x.mjs"), "");
+      assert.equal(stableInstallPath(join(real, "x.mjs")), join(real, "x.mjs"), "no link: the path stays");
+      mkdirSync(join(nm, "@cyberskill"));
+      symlinkSync(real, join(nm, "@cyberskill/dsaf"), process.platform === "win32" ? "junction" : "dir");
+      assert.equal(stableInstallPath(join(real, "x.mjs")), join(nm, "@cyberskill/dsaf/x.mjs"));
+      assert.equal(stableInstallPath(join(scratch, "x.mjs")), join(scratch, "x.mjs"));
+    }
+
+    // R14-agent-13: vm refuses a fractional limit and one of 2^32 or more, so the scan failed instead of being limited.
+    for (const fileTimeoutMs of [2 ** 31, 2 ** 40, 1e300, 60_000.5]) {
+      assert.deepEqual(checkTarget(badCss, { tier: "floor", fileTimeoutMs }).counts, checkTarget(badCss, { tier: "floor" }).counts, `R14-agent-13: ${fileTimeoutMs}`);
     }
 
     // 6. Round 1 regressions: nested outline line offset, --btn-transition / border-width: 100vw,
@@ -5423,10 +5475,8 @@ export function runSelfTest({
         const after = JSON.parse(readFileSync(instRes.file, "utf8"));
         assert.equal(after.hooks.PostToolUse.length, 2, `R87 A3-M3 (${agent}): must preserve unrelated matchers`);
         const ewHooks = after.hooks.PostToolUse[0].hooks;
-        assert.equal(ewHooks.length, 3, `R87 A3-M3 (${agent}): expected prettier + single DSAF + eslint`);
-        assert.equal(ewHooks[0].command, "npx prettier --write");
-        assert.ok(ewHooks[1].command.includes("dsaf-hook.mjs") || DSAF_NPX_HOOK_RE.test(ewHooks[1].command));
-        assert.equal(ewHooks[2].command, "npx eslint --fix");
+        // R14-agent-15: different DSAF entries are the user's: each stays in its place.
+        assert.deepEqual(ewHooks.map((h) => h.command), ["npx prettier --write", "node old/dsaf-hook.mjs", "npx eslint --fix", "npx @cyberskill/dsaf hook"], `R87 A3-M3 (${agent})`);
       }
 
       const r87ImportCss = [
@@ -11008,7 +11058,7 @@ export function runSelfTest({
       assert.equal(r210Claude.hooks.PostToolUse.length, 1, "R2-10: Claude PostToolUse deduplicated to 1 entry");
       assert.deepEqual(
         r210Claude.hooks.PostToolUse[0].hooks.map((h) => h.command),
-        [agentHookCommand("claude"), "echo user-hook"],
+        [`npx -y "@cyberskill/dsaf@${CI_REPORT_VERSION}" hook stdin`, "echo user-hook"],
         "R2-10: Claude PostToolUse updates quoted spec and preserves user hook"
       );
       writeFileSync(
@@ -11028,7 +11078,7 @@ export function runSelfTest({
       const r210Cursor = JSON.parse(readFileSync(join(r210Dir, ".cursor", "hooks.json"), "utf8"));
       assert.deepEqual(
         r210Cursor.hooks.postToolUse.map((e) => e.command),
-        [agentHookCommand("cursor"), "echo cursor-user"],
+        [`npx -y "@cyberskill/dsaf@${CI_REPORT_VERSION}" hook stdin --format cursor`, "echo cursor-user"],
         "R2-10: Cursor postToolUse deduplicates DSAF entries and keeps user hook"
       );
     }

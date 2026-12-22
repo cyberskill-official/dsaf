@@ -22,6 +22,15 @@ function canonPathSimple(p) {
   }
 }
 
+/**
+ * pnpm keeps a package in `node_modules/.pnpm/<name>@<version>/node_modules/<name>` and links it from `node_modules/<name>`.
+ * A path written to a config must be the link: the other one is gone after the next upgrade.
+ */
+export function stableInstallPath(path) {
+  const m = /^(.*[\\/]node_modules)[\\/]\.pnpm[\\/][^\\/]+[\\/]node_modules([\\/]@cyberskill[\\/]dsaf[\\/].*)$/.exec(path);
+  return m && canonPathSimple(m[1] + m[2]) === canonPathSimple(path) ? m[1] + m[2] : path;
+}
+
 export function isDirectCliEntry(metaUrl, argv1 = process.argv[1]) {
   if (!argv1) return false;
   const direct = canonPathSimple(argv1) === canonPathSimple(fileURLToPath(metaUrl));

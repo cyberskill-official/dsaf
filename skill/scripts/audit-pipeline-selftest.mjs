@@ -3127,7 +3127,7 @@ module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch }
   // R14-gate-11: a pull request into a protected branch does not accept a soft skip.
   assert.deepEqual(verdict(run("Executable doesn't exist", { GITHUB_REF_NAME: "12/merge", GITHUB_BASE_REF: "main" })), [1, "hard_fail"], "R14-gate-11");
   assert.deepEqual(verdict(run("Executable doesn't exist", { GITHUB_REF_NAME: "12/merge", GITHUB_BASE_REF: "develop" })), [0, "soft_skip"]);
-  const hung = run("hang", { DSAF_RUNTIME_TIMEOUT_MS: "4000" });
+  const hung = run("hang", { DSAF_RUNTIME_TIMEOUT_MS: "3999.5" }); // R14-agent-13: spawnSync refuses a fraction, so it is rounded up
   assert.equal(hung.status, 3, "R14-gate-10: a hung browser audit ends the run");
   assert.match(hung.stdout + hung.stderr, /did not finish within 4000 ms/);
 

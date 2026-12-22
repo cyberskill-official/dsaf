@@ -26,6 +26,7 @@ import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
+import { stableInstallPath } from "./command-manifest.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import {
   applyCentralWaivers,
@@ -977,7 +978,8 @@ function runWithBudget(fn, ms) {
   const key = "__dsafBudgetFn";
   globalThis[key] = fn;
   try {
-    return vm.runInThisContext(`globalThis.${key}()`, { timeout: ms });
+    // vm takes whole milliseconds below 2^32 only.
+    return vm.runInThisContext(`globalThis.${key}()`, { timeout: Math.min(Math.ceil(ms), 2 ** 31 - 1) });
   } finally {
     delete globalThis[key];
   }
@@ -28260,11 +28262,42 @@ export function agentHookCommand(agent = "claude", { trackLatest = false } = {})
   return `npx -y ${spec} hook stdin${agent === "cursor" ? " --format cursor" : ""}`;
 }
 
+/** The absolute path a DSAF hook command starts (its script, or its own `node`) when no file is there; null otherwise. */
+export function deadHookPath(command) {
+  let dead = null;
+  walkParsedDsafHookCommands(command, (words, ci) => {
+    const script = words.slice(ci).find((w) => /(?:^|[\\/])dsaf(?:-hook\.mjs|\.(?:mjs|cjs|cmd|ps1|bat))?$/i.test(w.val));
+    dead = script ? [words[ci].val, script.val].find((path) => isAbsolute(path) && !existsSync(path)) ?? null : null;
+    return dead !== null;
+  });
+  return dead;
+}
+
 /**
- * DSAF's hook entries in an agent hook config. One DSAF entry per slot belongs to the user once it is there: tier,
- * timeout, matcher and wording stay, and only a version pin in its command is kept current (`moveHookPins`).
- * `configured` is false when `installAgentHook` has something to do: no entry, an old pin, several DSAF entries in a slot,
- * or a layout the client does not read.
+ * The hook entries of one slot after an install. A DSAF entry belongs to the user once it is there: tier, timeout, matcher
+ * and wording stay, `commandOf` gives its new command, and an exact duplicate goes. Other hooks are not touched.
+ */
+function keepDsafHooks(entries, cursor, commandOf) {
+  const seen = new Set();
+  const keep = (hook, entry) => {
+    if (!isDsafHookCmd(hook?.command)) return [hook];
+    const next = { ...hook, command: commandOf(hook.command) };
+    const id = JSON.stringify([{ ...next, command: next.command.replace(/["']/g, "") }, entry && { ...entry, hooks: null }]);
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [next];
+  };
+  return entries.flatMap((entry) => {
+    if (cursor) return keep(entry);
+    if (!Array.isArray(entry?.hooks) || entry.hooks.length === 0) return [entry];
+    const hooks = entry.hooks.flatMap((hook) => keep(hook, entry));
+    return hooks.length > 0 ? [{ ...entry, hooks }] : [];
+  });
+}
+
+/**
+ * What an agent hook config holds of DSAF's. `configured` is false when `installAgentHook` has something to do: no entry, an
+ * old pin, a command whose path is gone, an exact duplicate, or a layout the client does not read.
  */
 export function inspectDsafHookState(filePath, agent, trackLatest = false) {
   const none = { configured: false, hasPre: false, hasPost: false };
@@ -28280,21 +28313,19 @@ export function inspectDsafHookState(filePath, agent, trackLatest = false) {
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return none;
   const cursor = agent === "cursor";
   const slot = (key) => (Array.isArray(cfg.hooks?.[key]) ? cfg.hooks[key] : []);
-  const nested = (key) => slot(key).flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : []));
-  const own = (list) => list.filter((h) => isDsafHookCmd(h?.command));
-  const post = own(cursor ? slot("postToolUse") : nested("PostToolUse"));
-  const pre = own(cursor ? slot("preToolUse") : nested("PreToolUse"));
+  const isOwn = (h) => isDsafHookCmd(h?.command);
+  const holds = (key) => slot(key).some((e) => (cursor ? isOwn(e) : Array.isArray(e?.hooks) && e.hooks.some(isOwn)));
   // Cursor does not read the nested Claude layout that older releases wrote.
-  const legacy = (key) => (cursor ? slot(key).filter((e) => Array.isArray(e?.hooks) && e.hooks.length > 0 && own(e.hooks).length === e.hooks.length).length : 0);
+  const legacy = (key) => cursor && slot(key).some((e) => Array.isArray(e?.hooks) && e.hooks.length > 0 && e.hooks.every(isOwn));
+  const [postKey, preKey] = cursor ? ["postToolUse", "preToolUse"] : ["PostToolUse", "PreToolUse"];
   const legacyPost = legacy("PostToolUse");
   const legacyPre = legacy("PreToolUse");
-  const hooks = [...post, ...pre];
-  const reinstall =
-    hooks.length === 0 || post.length > 1 || pre.length > 1 || legacyPost + legacyPre > 0 || (cursor && typeof cfg.version !== "number");
+  const current = (key) => JSON.stringify(keepDsafHooks(slot(key), cursor, (c) => keptHookCommand(c, "", { trackLatest }))) === JSON.stringify(slot(key));
   return {
-    configured: !reinstall && hooks.every((h) => moveHookPins(h.command, trackLatest) === h.command),
-    hasPre: pre.length + legacyPre > 0,
-    hasPost: post.length + legacyPost > 0,
+    configured:
+      (holds(postKey) || holds(preKey)) && !legacyPost && !legacyPre && !(cursor && typeof cfg.version !== "number") && current(postKey) && current(preKey),
+    hasPre: holds(preKey) || legacyPre,
+    hasPost: holds(postKey) || legacyPost,
   };
 }
 
@@ -28309,18 +28340,24 @@ function moveHookPins(command, trackLatest) {
   return next;
 }
 
-/** The command of an existing DSAF hook entry after an install: `--local` changes the launcher and keeps plain arguments. */
+// What starts the hook in a command, up to `stdin`: `npx -y @cyberskill/dsaf@<version> hook`, or a runner and the script.
+const HOOK_LAUNCHER_RE =
+  /(?<![^\s;&|('])(?:npx -y @cyberskill\/dsaf\S{0,80} hook|(?:(?:"[^"]{0,400}[\\/]node(?:\.exe)?"|(?:[^\s"';&|]{0,400}[\\/])?(?:node|nodejs|bun|tsx)(?:\.exe)?)\s+)?(?:"[^"]{0,400}dsaf-hook\.mjs"|'[^']{0,400}dsaf-hook\.mjs'|[^\s"']{0,400}dsaf-hook\.mjs))(?=\s+stdin\b)/;
+
+/**
+ * The command of an existing DSAF hook entry after an install: its pin moves. With `--local`, or when the path it starts is
+ * gone, the launcher is replaced by the one of `slotCmd` and the arguments stay.
+ */
 function keptHookCommand(command, slotCmd, { local, trackLatest }) {
-  if (!local) return moveHookPins(command, trackLatest);
-  const at = command.lastIndexOf(" stdin");
-  const args = at < 0 ? "" : command.slice(at + 6);
-  return /^(?:\s+[\w@.,:/=-]+)+\s*$/.test(args) ? slotCmd.slice(0, slotCmd.lastIndexOf(" stdin") + 6) + args : slotCmd;
+  if (!local && !deadHookPath(command)) return moveHookPins(command, trackLatest);
+  const launcher = slotCmd.slice(0, slotCmd.lastIndexOf(" stdin"));
+  return HOOK_LAUNCHER_RE.test(command) ? command.replace(HOOK_LAUNCHER_RE, () => launcher) : slotCmd;
 }
 
 /** Without `gate`, the slots that already hold a DSAF entry stay as they are; a first install is post-edit. */
 export function installAgentHook({ agent = "claude", dir = ".", local = false, gate, trackLatest = false } = {}) {
   const projectDir = resolve(dir);
-  const scriptPath = fileURLToPath(import.meta.url);
+  const scriptPath = stableInstallPath(fileURLToPath(import.meta.url));
   let cmd =
     agent === "cursor"
       ? local
@@ -28373,6 +28410,18 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     }
   }
 
+  // Keeps the DSAF entries of a slot, or adds `fresh` when it has none; the result is the command of the first one.
+  const upsertSlot = (slotKey, slotCmd, fresh) => {
+    let first = null;
+    const kept = keepDsafHooks(Array.isArray(cfg.hooks[slotKey]) ? cfg.hooks[slotKey] : [], agent === "cursor", (command) => {
+      const next = keptHookCommand(command, slotCmd, { local, trackLatest });
+      first ??= next;
+      return next;
+    });
+    cfg.hooks[slotKey] = first === null ? [...kept, fresh] : kept;
+    return first ?? slotCmd;
+  };
+
   if (agent === "cursor") {
     if (typeof cfg.version !== "number") cfg.version = 1;
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
@@ -28389,35 +28438,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
       }
     }
 
-    const upsertCursorSlot = (slotKey, slotCmd) => {
-      if (!Array.isArray(cfg.hooks[slotKey])) cfg.hooks[slotKey] = [];
-      const own = cfg.hooks[slotKey].filter(isDsafCursorEntry);
-      if (own.length === 1) {
-        own[0].command = keptHookCommand(own[0].command, slotCmd, { local, trackLatest });
-        return own[0].command;
-      }
-      const newCursorEntry = {
-        type: "command",
-        command: slotCmd,
-        matcher: "Write",
-        timeout: 5,
-      };
-      let replaced = false;
-      const nextEntries = [];
-      for (const entry of cfg.hooks[slotKey]) {
-        if (isDsafCursorEntry(entry)) {
-          if (!replaced) {
-            nextEntries.push(newCursorEntry);
-            replaced = true;
-          }
-        } else {
-          nextEntries.push(entry);
-        }
-      }
-      if (!replaced) nextEntries.push(newCursorEntry);
-      cfg.hooks[slotKey] = nextEntries;
-      return slotCmd;
-    };
+    const freshEntry = (command) => ({ type: "command", command, matcher: "Write", timeout: 5 });
     const removeCursorDsafSlot = (slotKey) => {
       if (!Array.isArray(cfg.hooks[slotKey])) return;
       const remaining = cfg.hooks[slotKey].filter((entry) => !isDsafCursorEntry(entry));
@@ -28425,69 +28446,15 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
       else cfg.hooks[slotKey] = remaining;
     };
 
-    if (wantPost) cmd = upsertCursorSlot("postToolUse", cmd);
+    if (wantPost) cmd = upsertSlot("postToolUse", cmd, freshEntry(cmd));
     else removeCursorDsafSlot("postToolUse");
 
-    if (wantPre) preCmd = upsertCursorSlot("preToolUse", preCmd);
+    if (wantPre) preCmd = upsertSlot("preToolUse", preCmd, freshEntry(preCmd));
     else removeCursorDsafSlot("preToolUse");
   } else {
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
 
-    const isDsafMatcher = (entry) =>
-      Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafHookCmd(h?.command));
-
-    const upsertSlot = (slotKey, slotCmd, statusMessage) => {
-      if (!Array.isArray(cfg.hooks[slotKey])) cfg.hooks[slotKey] = [];
-      const own = cfg.hooks[slotKey].filter(isDsafMatcher).flatMap((entry) => entry.hooks.filter((h) => isDsafHookCmd(h?.command)));
-      if (own.length === 1) {
-        own[0].command = keptHookCommand(own[0].command, slotCmd, { local, trackLatest });
-        return own[0].command;
-      }
-      const newDsafHook = {
-        type: "command",
-        command: slotCmd,
-        timeout: 5,
-        statusMessage,
-      };
-      const newEntry = {
-        matcher: "Edit|Write",
-        hooks: [newDsafHook],
-      };
-      let replaced = false;
-      const nextEntries = [];
-      for (const entry of cfg.hooks[slotKey]) {
-        if (!isDsafMatcher(entry)) {
-          nextEntries.push(entry);
-          continue;
-        }
-        if (!replaced) {
-          replaced = true;
-          if (entry.hooks.every((h) => isDsafHookCmd(h?.command))) {
-            nextEntries.push(newEntry);
-          } else {
-            let hookReplaced = false;
-            const nextHooks = [];
-            for (const h of entry.hooks) {
-              if (isDsafHookCmd(h?.command)) {
-                if (!hookReplaced) {
-                  nextHooks.push(newDsafHook);
-                  hookReplaced = true;
-                }
-              } else {
-                nextHooks.push(h);
-              }
-            }
-            nextEntries.push({ ...entry, hooks: nextHooks });
-          }
-        } else {
-          const kept = entry.hooks.filter((h) => !isDsafHookCmd(h?.command));
-          if (kept.length > 0) nextEntries.push({ ...entry, hooks: kept });
-        }
-      }
-      if (!replaced) nextEntries.push(newEntry);
-      cfg.hooks[slotKey] = nextEntries;
-      return slotCmd;
-    };
+    const freshEntry = (command, statusMessage) => ({ matcher: "Edit|Write", hooks: [{ type: "command", command, timeout: 5, statusMessage }] });
     const removeDsafSlot = (slotKey) => {
       if (!Array.isArray(cfg.hooks[slotKey])) return;
       const nextEntries = [];
@@ -28503,10 +28470,10 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
       else cfg.hooks[slotKey] = nextEntries;
     };
 
-    if (wantPost) cmd = upsertSlot("PostToolUse", cmd, "DSAF edit-time Floor check");
+    if (wantPost) cmd = upsertSlot("PostToolUse", cmd, freshEntry(cmd, "DSAF edit-time Floor check"));
     else removeDsafSlot("PostToolUse");
 
-    if (wantPre) preCmd = upsertSlot("PreToolUse", preCmd, "DSAF pre-edit Floor blocking gate");
+    if (wantPre) preCmd = upsertSlot("PreToolUse", preCmd, freshEntry(preCmd, "DSAF pre-edit Floor blocking gate"));
     else removeDsafSlot("PreToolUse");
   }
 
@@ -28531,6 +28498,8 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     HOOK_MODULE_URL: import.meta.url,
+    deadHookPath,
+    inspectDsafHookState,
     agentHookCommand,
     analyzeTailwindOutline,
     buildFileProjectCompanionIndex,

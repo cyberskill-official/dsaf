@@ -25,7 +25,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, decodeSourceBytes, discoverExternalDsCss, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
+import { checkTarget, deadHookPath, decodeSourceBytes, discoverExternalDsCss, isDsafHookCmd, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -1665,6 +1665,8 @@ export function runDoctor(targetDir = ".", options = {}) {
     }
   };
   const installedHooks = [];
+  const deadHooks = [];
+  const hookAgentOf = { ".claude/settings.json": "claude --dir .", "~/.claude/settings.json": "claude --dir ~", ".cursor/hooks.json": "cursor --dir .", ".codex/hooks.json": "codex --dir ." };
   for (const { label: hc, abs, user } of hookCandidates) {
     if (!user && !isRegularFile(abs)) continue;
     try {
@@ -1673,13 +1675,23 @@ export function runDoctor(targetDir = ".", options = {}) {
       const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       const cmds = extractHookCommandStrings(parsed);
-      if (cmds.some((cmd) => isValidDoctorHookCommand(cmd))) {
-        installedHooks.push(hc);
+      for (const cmd of new Set(cmds)) {
+        const repairable = isDsafHookCmd(cmd); // `hook install` knows this form and replaces the command
+        const path = repairable || isValidDoctorHookCommand(cmd) ? deadHookPath(cmd) : null;
+        if (path) deadHooks.push({ hc, path, fix: repairable && hookAgentOf[hc] ? `npx @cyberskill/dsaf hook install --agent ${hookAgentOf[hc]}` : `Correct the hook command in ${hc}` });
       }
+      if (cmds.some((cmd) => isValidDoctorHookCommand(cmd) && !deadHookPath(cmd))) installedHooks.push(hc);
     } catch {}
   }
   checks.push(
-    installedHooks.length > 0
+    deadHooks.length > 0
+      ? {
+          id: "edit_time_hook",
+          status: "WARN",
+          detail: `Edit-time hook cannot run: ${deadHooks.map(({ hc, path }) => `${hc} starts ${path}, which does not exist`).join("; ")}.${installedHooks.length > 0 ? ` Active in ${installedHooks.join(", ")}.` : ""}`,
+          fix: deadHooks[0].fix,
+        }
+      : installedHooks.length > 0
       ? {
           id: "edit_time_hook",
           status: "OK",
@@ -1694,12 +1706,14 @@ export function runDoctor(targetDir = ".", options = {}) {
         }
   );
 
-  // 3b. User-scope MCP entry that starts dsaf by path (`node <abs>/bin/dsaf.mjs mcp`, written by `dsaf setup`):
+  // 3b. MCP entry that starts dsaf by path (`node <abs>/bin/dsaf.mjs mcp`, written by `dsaf setup` in user scope):
   // reported only when such an entry exists; is the install it points at still there, and how old is it?
-  let pathMcp = [];
-  try {
-    if (options.home) pathMcp = collectMcpTargets({ absTarget: root, scope: "user", home: options.home }).filter((m) => m.launch === "path");
-  } catch {}
+  const pathMcp = [];
+  for (const scope of ["project", "user"]) {
+    try {
+      pathMcp.push(...collectMcpTargets({ absTarget: root, scope, home: options.home }).filter((m) => m.launch === "path"));
+    } catch {}
+  }
   if (pathMcp.length > 0) {
     const badMcp = pathMcp.filter((m) => m.status !== "up_to_date");
     checks.push({
@@ -1711,7 +1725,7 @@ export function runDoctor(targetDir = ".", options = {}) {
               .map((m) => `${m.displayPath} is ${m.status === "broken" ? `broken (no dsaf install at ${m.binPath})` : `outdated (starts v${m.installedVersion} at ${m.binPath})`}`)
               .join("; ")}.`
           : `MCP entry starts the installed dsaf by path in ${pathMcp.map((m) => m.displayPath).join(", ")}.`,
-      fix: badMcp.length === 0 ? null : badMcp.some((m) => m.status === "broken") ? "dsaf setup" : badMcp[0].fix,
+      fix: badMcp.length === 0 ? null : (badMcp.find((m) => m.status === "broken") || badMcp[0]).fix.replace(/^re-run `([^`]+)`$/, "$1"),
     });
   }
 

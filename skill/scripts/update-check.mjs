@@ -32,7 +32,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
+import { CLI_COMMANDS, emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -546,6 +546,16 @@ async function runSelfTest() {
   assert.equal(registryUrlFromEnv({ npm_config_registry: "https://npm.corp.example/repo/" }), "https://npm.corp.example/repo/%40cyberskill%2Fdsaf/latest");
   assert.equal(registryUrlFromEnv({ npm_config_registry: "ftp://x" }), DEFAULT_REGISTRY_URL);
   assert.equal(shouldSuppressUpdateCheck({ command: "check", argv: ["."], env: {} }), false);
+  // R14-agent-16: the documented lists of commands that trigger and skip the lookup are the ones the code uses (repository only).
+  const privacyDoc = fileURLToPath(new URL("../../docs/network-and-privacy.md", import.meta.url));
+  if (existsSync(privacyDoc)) {
+    const [, runs, skips] = /^\| Post-command update notice .*? Runs after (.*?), with every subcommand.*? Skipped for (.*?);/m.exec(readFileSync(privacyDoc, "utf8"));
+    const names = (list) => [...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    const suppressed = (command) => shouldSuppressUpdateCheck({ command, argv: [], env: {} });
+    assert.deepEqual(names(runs), Object.keys(CLI_COMMANDS).filter((c) => !suppressed(c)));
+    assert.deepEqual(names(skips).filter((c) => !suppressed(c)), []);
+    assert.deepEqual(Object.keys(CLI_COMMANDS).filter((c) => suppressed(c) && c !== "figma-diff" && !names(skips).includes(c)), []);
+  }
 
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-update-check-"));
   try {

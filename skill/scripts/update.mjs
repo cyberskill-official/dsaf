@@ -1002,10 +1002,13 @@ function collectWorkflowTargets(absTarget) {
 
 // Path-based entry written by `dsaf setup` for user scope: `node <absolute .../bin/dsaf.mjs> mcp`. It follows the install
 // it points at, so `update` never rewrites it; it only reports whether that install is there and how old it is.
-function classifyPathMcpEntry(dsafCfg) {
+function classifyPathMcpEntry(dsafCfg, { agent, scope } = { agent: "claude", scope: "user" }) {
+  const setupFix = `re-run \`dsaf setup${agent === "claude" ? "" : ` --agent ${agent}`}${scope === "project" ? " --scope project" : ""}\``;
+  // Any program or script of the entry that is named by path and is gone: the client cannot start the server.
+  const dead = [dsafCfg.command, ...dsafCfg.args.filter((a) => /\.[cm]?js$/.test(a))].find((a) => typeof a === "string" && isAbsolute(a) && !existsSync(a));
+  if (dead) return { binPath: dead, installedVersion: null, status: "broken", fix: setupFix };
   const binPath = dsafCfg.args.find((a) => typeof a === "string" && isAbsolute(a) && /[\\/]bin[\\/]dsaf\.mjs$/.test(a));
   if (!binPath) return null;
-  const setupFix = "re-run `dsaf setup`";
   const pkgPath = join(dirname(dirname(binPath)), "package.json");
   let pkg = null;
   try {
@@ -1089,7 +1092,7 @@ export function collectMcpTargets({ absTarget, scope, allAgents, home }) {
         dsafCfg = parsed?.mcpServers?.dsaf;
       }
       if (!dsafCfg || !Array.isArray(dsafCfg.args)) continue;
-      const pathEntry = classifyPathMcpEntry(dsafCfg);
+      const pathEntry = classifyPathMcpEntry(dsafCfg, entry);
       if (pathEntry) {
         items.push({
           agent: entry.agent,

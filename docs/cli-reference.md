@@ -134,7 +134,7 @@ As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a pub
 | `DSAF_RUNTIME_TIMEOUT_MS` | Time limit in milliseconds for the whole browser audit, all pages together, that `dsaf check` and `dsaf audit` start (default `1800000`, 30 minutes; `0` turns it off). It applies whatever `--target-timeout` is. A browser audit that runs past it is stopped, the audit report is not written and the command exits `3`. A value that is not a number of 0 or more is an error (exit `2`). |
 | `DSAF_NO_SANDBOX=1` | Starts Chromium without its operating system sandbox (equivalent to `--no-sandbox`). |
 | `DSAF_MCP_ROOTS` | Directories the Model Context Protocol server may read, separated by `:` (`;` on Windows). Replaces the roots the client lists and the start directory ([Workspace roots](ai-agents.md#workspace-roots-which-paths-a-tool-call-may-name)). |
-| `DSAF_MCP_CALL_TIMEOUT_MS` | Time limit of one Model Context Protocol tool call in milliseconds (default `120000`). |
+| `DSAF_MCP_CALL_TIMEOUT_MS` | Time limit of one Model Context Protocol tool call in milliseconds (default `120000`, `0` = no limit, at most `2147483647`, about 24 days). With a value that is not a whole number of 0 or more, `dsaf mcp` does not start (exit `2`). |
 | `DSAF_CACHE_KEY` | Explicit cache namespace key for sharing `--cache` entries across Continuous Integration runners. |
 | `DSAF_UPDATE_CACHE`, `DSAF_UPDATE_CACHE_DIR` | Overrides the file or directory path for `~/.dsaf/update-check.json`. |
 | `DSAF_DEBUG=1` | Prints full stack traces on exit code `3` internal failures. |

@@ -13,6 +13,7 @@ export async function runMcpSelfTest({
   createFrameReader,
   createMcpDispatcher,
   createToolWorkerRunner,
+  mcpCallTimeoutMs,
   formatMcpResponse,
   installMcpConfig,
   isDisallowedInspectHost,
@@ -2668,6 +2669,16 @@ export async function runMcpSelfTest({
         // The rules that apply to a path are a contract, not a list of findings: never cut.
         const rulesRes = JSON.parse((await sizeCall("dsaf_rules_for", { paths: ["many.css", "a.tsx"] })).content[0].text);
         assert.ok(rulesRes.applicableRules.length > 50 && !("truncated" in rulesRes), `R14-agent-4: dsaf_rules_for lists every rule (${rulesRes.applicableRules.length})`);
+        // R14-agent-14: DSAF's own rule help is whole, however long; a finding that quotes it too.
+        const { RULE_CATALOG } = await import("./ci-report.mjs");
+        for (const rule of rulesRes.applicableRules) assert.equal(rule.help, RULE_CATALOG[rule.id].help, `R14-agent-14: ${rule.id}`);
+        assert.ok(rulesRes.applicableRules.some((rule) => rule.help.length > 500), "R14-agent-14: the case is covered");
+        // R14-agent-14: a list inside a list is reported under the name of the outer list.
+        assert.deepEqual(shapeMcpResult({ clusters: [["a", "b", "c"], ["d", "e", "f"], ["g"]], b: [{ in: [1, 2, 3] }] }, 2).truncated, {
+          total: 12,
+          included: 8,
+          lists: { clusters: { total: 9, included: 6 }, in: { total: 3, included: 2 } },
+        });
         // Text taken from an audited file cannot flood the reply.
         const long = "x".repeat(10_500);
         writeFileSync(join(sizeDir, "DESIGN.md"), `---\nname: "${long}"\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n---\n# Spec\n`);
@@ -2713,6 +2724,59 @@ export async function runMcpSelfTest({
         assert.equal(await cancelling({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "call-7", reason: "user" } }), null);
         assert.equal(await doomed, null, "R14-agent-6: notifications/cancelled stops the call and no reply is sent");
         assert.equal(await cancelling({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "unknown" } }), null, "R14-agent-6: cancelling an unknown call is a no-op");
+
+        // R14-agent-13: setTimeout fires at once above 2^31 - 1, so the limit is capped; 0 means none; the rest is refused at start.
+        const limit = (v) => mcpCallTimeoutMs({ DSAF_MCP_CALL_TIMEOUT_MS: v });
+        assert.deepEqual([limit(undefined), limit(" "), limit("900"), limit("0"), limit("2147483648"), limit("9".repeat(40))], [120_000, 120_000, 900, 0, 2 ** 31 - 1, 2 ** 31 - 1]);
+        for (const bad of ["-1", "1.5", "2m", "Infinity"]) assert.throws(() => limit(bad), /^Error: Invalid DSAF_MCP_CALL_TIMEOUT_MS/);
+        const endless = createToolWorkerRunner({ timeoutMs: 0 });
+        assert.equal((await endless.run("dsaf_recon", { target: workDir }, null).promise).isError, false, "R14-agent-13: 0 = no limit");
+        endless.close();
+        const serve = (env, input) => spawnSync(process.execPath, [mcpServerFile], { cwd: workDir, input, encoding: "utf8", env: { ...process.env, ...env } });
+        const refusedStart = serve({ DSAF_MCP_CALL_TIMEOUT_MS: "soon" }, "");
+        assert.equal(refusedStart.status, 2);
+        assert.match(refusedStart.stderr, /^ERROR: Invalid DSAF_MCP_CALL_TIMEOUT_MS "soon"/);
+
+        // R14-agent-14: an invalid policy variable is named in the tool error; the worker used to exit without the reason.
+        const callLine = (id, name) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { target: "." } } }) + "\n";
+        for (const [name, value] of [["DSAF_PROFILE", "STRICT"], ["DSAF_MAX_FILE_BYTES", "big"], ["DSAF_FILE_TIMEOUT_MS", "-1"]]) {
+          const replies = serve({ [name]: value }, callLine(1, "dsaf_hook_check") + callLine(2, "dsaf_recon")).stdout.trim().split("\n").map((l) => JSON.parse(l));
+          assert.equal(replies.length, 2);
+          for (const { result } of replies) {
+            assert.equal(result.isError, true);
+            assert.ok(result.content[0].text.startsWith(`Invalid ${name} '${value}'.`), result.content[0].text);
+          }
+        }
+
+        // R14-agent-14: calls that wait for the client's roots do not stop the server from reading the answer.
+        const elsewhere = join(workDir, "elsewhere"); // the fallback root does not hold the target
+        mkdirSync(elsewhere);
+        const flood = spawn(process.execPath, [mcpServerFile], { cwd: elsewhere, stdio: ["pipe", "pipe", "ignore"] });
+        const say = (m) => flood.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
+        let seen = "";
+        const answers = [];
+        flood.stdout.setEncoding("utf8").on("data", (chunk) => {
+          const lines = (seen + chunk).split("\n");
+          seen = lines.pop();
+          for (const m of lines.map((l) => JSON.parse(l))) {
+            if (m.method === "roots/list") setTimeout(() => say({ id: m.id, result: { roots: [{ uri: pathToFileURL(workDir).href }] } }), 100);
+            else if (m.id >= 100) answers.push(m.result);
+            if (answers.length === 20) flood.stdin.end();
+          }
+        });
+        say({ id: 1, method: "initialize", params: { capabilities: { roots: {} } } });
+        say({ method: "notifications/initialized" });
+        for (let i = 0; i < 20; i++) say({ id: 100 + i, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: workDir } } });
+        await new Promise((r) => flood.on("close", r));
+        assert.deepEqual([answers.length, answers.filter((a) => a.isError).length], [20, 0], "R14-agent-14: 20 calls before the roots answer all run");
+
+        // R14-agent-14: an MCP inspect never loads playwright from the target, so the advice must not send the user there.
+        writeFileSync(join(workDir, "a.html"), "<h1>x</h1>");
+        const inspected = await runner.run("dsaf_inspect", { target: join(workDir, "a.html") }, null).promise;
+        if (inspected.text.includes("Playwright not found")) {
+          assert.match(inspected.text, /where dsaf itself is installed/);
+          assert.doesNotMatch(inspected.text, /in your target project/);
+        }
       } finally {
         runner.close();
         hasty.close();

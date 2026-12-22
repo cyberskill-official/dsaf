@@ -11,6 +11,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isMainThread } from "node:worker_threads";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { attachCustomCatalog, buildCatalog, catalogEntryOf, customCatalogEntryOf } from "./rule-registry.mjs";
@@ -1345,8 +1346,9 @@ function installCliErrorContract() {
   process.on("unhandledRejection", onFatal);
   process.stdout.on("error", (err) => (err && err.code === "EPIPE" ? process.exit(0) : onFatal(err)));
 }
-// Only when a dsaf script is the program being run (not when this module is imported as a library).
-if (process.argv[1] && !process.argv.includes("--self-test") && canonPathSimple(dirname(process.argv[1])) === canonPathSimple(dirname(fileURLToPath(import.meta.url)))) {
+// Only when a dsaf script is the program being run: not when this module is imported as a library, and not in a worker
+// thread (same argv), where process.exit would end the thread without the reason.
+if (isMainThread && process.argv[1] && !process.argv.includes("--self-test") && canonPathSimple(dirname(process.argv[1])) === canonPathSimple(dirname(fileURLToPath(import.meta.url)))) {
   installCliErrorContract();
   try {
     assertEnvPolicy();
