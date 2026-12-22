@@ -41,15 +41,17 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf hook check` exits `3`, not `1`, when a file could not be read and the run also fails because files were not analysed. This matches `dsaf check`.
 - `dsaf recon`, `ds-manifest`, `doctor` and `figma-diff` leave out the same build output and dependency directories as the scanner. Their file counts can change.
 - `config.path` in the JSON of `check`, `audit`, `hook check` and the MCP tools is relative to the repository, not an absolute path.
-- The `check-design-discipline.mjs` that `dsaf guardrails` writes is generated from the file scan itself instead of a separate copy, so it reports the same hardcoded colors, `!important` and Tailwind arbitrary values as `dsaf hook check`. On unusual source its counts can differ from the earlier checker, and it lists a file nested over 256 levels as skipped. Run `dsaf update` to get the new file.
+- The `check-design-discipline.mjs` that `dsaf guardrails` writes is generated from the file scan itself instead of a separate copy. It reads the same files as `dsaf hook check` and gives them the same result for its three rules (hardcoded colors, `!important`, Tailwind arbitrary values), so its counts can differ from the earlier checker. Findings in story and example files and in files with a vendored or generated marker no longer count toward the `DSAF_MAX_*` limits; they are listed under `DSAF_DISCIPLINE_NOT_COUNTED`. Minified files and product code such as `src/app/coverage/page.tsx` are checked; `.mjs` and `.cjs` files are not read, as in every other scan. Run `dsaf update` to get the new file.
+- The generated checker fails (exit `1`) when it could not judge a file: too large, binary, nested over 256 levels, or a broken link named like a UI file. Set `DSAF_FAIL_ON_SKIPPED=0` to accept such files, or raise `DSAF_MAX_FILE_BYTES`. It reads no `dsaf.config.json` or `.dsaf/waivers.json`; the command-line reference lists all deliberate differences from `dsaf hook check`.
 - Angular, Jinja and Astro templates are read, so their real findings appear and false ones on bound attributes do not. More code is read too: `Style="…"` in any letter case (.vue, .html), `<script lang=tsx>` without quotes, Svelte attributes that use the same quote inside `{…}`, code after the comment forms `--!>`, `<!-->` and `<!--->`, rules after a brace or comment opener inside an unquoted `url()`, and class helpers inside a JSX argument.
 - In a complete HTML document, a control whose `aria-labelledby` or label points to a missing or empty element is reported at Floor.
 - On a line with more than 80 characters of code, an inline waiver covers one declaration, style object or class list, not the whole line.
 - Custom rules also check number values and inline JSX `style`, `sx` and `css` objects.
 - `outline: none` is no longer reported on elements that cannot take keyboard focus, or for `peer-*`, `group-*` and ancestor focus variants. The click rule no longer reports a container whose content is only native controls, a bare Vue click modifier, a full-screen backdrop, or a handler that only tests `event.target`. A hidden file input no longer needs a label.
 - Small files have a time limit too. A file that exceeds it is listed as failed.
-- The `check-design-discipline.mjs` checker leaves out the same files as every other scan (see the default directory names above), so product code such as `src/app/coverage/page.tsx` is checked. A file or directory named on its command line is checked wherever it lies. The checker reads no `dsaf.config.json`, so `defaultIgnores` does not affect it.
 - Findings of 13 browser rules, such as `runtime-overflow`, `runtime-contrast` and `runtime-keyboard-trap`, list the personas they concern in audit reports. They listed none before.
+- `dsaf mcp` does not start (exit `2`) when `DSAF_MCP_CALL_TIMEOUT_MS` is not a whole number of 0 or more; `0` means no limit. With an invalid `DSAF_PROFILE`, `DSAF_MAX_FILE_BYTES`, `DSAF_FILE_TIMEOUT_MS` or `DSAF_RUNTIME_TIMEOUT_MS`, every MCP tool returns an error that names the variable.
+- `dsaf doctor` warns about hooks and MCP entries (project and user scope) that start a path that no longer exists.
 
 ### Hardening and fixes
 
@@ -84,6 +86,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Large minified stylesheets and deeply repeated markup or templates are analysed in seconds, not minutes.
 - The initial value of a registered `@property` in a styled template is no longer reported as a hardcoded color, and `{{!value}}` is no longer read as a template comment.
 - Each rule has one record, from which the catalogs, the rule reference, persona routing and the lists of evaluated rules are built. DSAF refuses to load a built-in rule without file domains or a persona group.
+- `dsaf hook install` and `dsaf setup` keep several DSAF entries in one slot and remove only exact duplicates. They replace a hook command whose path is gone and keep its arguments, timeout and matcher. Under pnpm, paths written to configs survive an upgrade.
+- Fractional and very large time limits no longer fail the scan or stop MCP calls at once. `dsaf_inspect` names the right place to install Playwright.
 
 ## v2026.12.15 (2026-12-19)
 
