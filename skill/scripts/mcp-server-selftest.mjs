@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export async function runMcpSelfTest({
   canonPathSimple,
@@ -1829,7 +1830,7 @@ export async function runMcpSelfTest({
       const fastReader = createFrameReader((m) => received.push(m), (e) => { throw e; });
       const t0 = performance.now();
       for (const c of bigChunks) fastReader(c);
-      assert.ok(performance.now() - t0 < 1500, "R-17: ~4000 x 512B chunks must decode in < 1500ms");
+      assert.ok(performance.now() - t0 < budgetMs(1500), "R-17: ~4000 x 512B chunks must decode in < 1500ms");
       assert.equal(received.length, 1);
       assert.equal(received[0].id, 777);
     }

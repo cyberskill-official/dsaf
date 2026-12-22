@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   RECON_MODULE_URL,
@@ -1323,13 +1324,13 @@ export function runSelfTest({
       writeFileSync(join(redosWs, "a".repeat(30), "index.js"), "export const x = 1;\n");
       const t0 = Date.now();
       analyzeDirectory(redosWs);
-      assert.ok(Date.now() - t0 < 5000, "recon workspace globs must complete in linear time without ReDoS");
+      assert.ok(Date.now() - t0 < budgetMs(5000), "recon workspace globs must complete in linear time without ReDoS");
       const unbWs = join(scratch, "r10-unb-braces");
       mkdirSync(unbWs, { recursive: true });
       writeFileSync(join(unbWs, "package.json"), JSON.stringify({ name: "ws-unb", workspaces: ["{".repeat(40_000)] }));
       const tBr0 = performance.now();
       analyzeDirectory(unbWs);
-      assert.ok(performance.now() - tBr0 < 2500, "R10-SEC-M8: 40k unclosed workspace braces must expand in <2500ms");
+      assert.ok(performance.now() - tBr0 < budgetMs(2500), "R10-SEC-M8: 40k unclosed workspace braces must expand in <2500ms");
 
       // R12-SEC-M8: pathological repeated `import` without ReDoS completes linearly (<250ms)
       const redosImp = join(scratch, "r12-redos-imp");
@@ -1338,7 +1339,7 @@ export function runSelfTest({
       writeFileSync(join(redosImp, "src/App.tsx"), `${"import a b ".repeat(8000)}from "x"\nexport const App = () => null;\n`);
       const tImp0 = performance.now();
       analyzeDirectory(redosImp);
-      assert.ok(performance.now() - tImp0 < 2500, "R12-SEC-M8: adversarial import clause must finish in <2500ms");
+      assert.ok(performance.now() - tImp0 < budgetMs(2500), "R12-SEC-M8: adversarial import clause must finish in <2500ms");
 
       // Round 1 regressions (C-22, C-34, C-35)
       // C-22 / #23-7: type-only specifiers and TS generic type-arg syntax must not trigger Mode C

@@ -12,6 +12,7 @@ import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installSkills } from "./install-skill.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export async function runSelfTest({
   UPDATE_MODULE_URL,
@@ -680,13 +681,13 @@ export async function runSelfTest({
       const t0 = performance.now();
       stripYamlComments(redosLine);
       const elapsedMs = performance.now() - t0;
-      assert.ok(elapsedMs < 2500, `R6-SEC-M1: stripYamlComments ReDoS guard took ${elapsedMs.toFixed(1)}ms on 30k dash prefixes`);
+      assert.ok(elapsedMs < budgetMs(2500), `R6-SEC-M1: stripYamlComments ReDoS guard took ${elapsedMs.toFixed(1)}ms on 30k dash prefixes`);
 
       const redosBlock = "- ".repeat(30000) + "|\n  value\n";
       const t1 = performance.now();
       stripYamlComments(redosBlock);
       const elapsedBlockMs = performance.now() - t1;
-      assert.ok(elapsedBlockMs < 2500, `R6-SEC-M1: stripYamlComments block scalar ReDoS guard took ${elapsedBlockMs.toFixed(1)}ms`);
+      assert.ok(elapsedBlockMs < budgetMs(2500), `R6-SEC-M1: stripYamlComments block scalar ReDoS guard took ${elapsedBlockMs.toFixed(1)}ms`);
 
       const hdrSample = [
         "- run: |2",
@@ -725,7 +726,7 @@ export async function runSelfTest({
       writeFileSync(join(grDosRepo, ".dsaf-guardrails/dsaf-regression-gate.yml"), `name: gate\n# DSAF v${UPDATE_VERSION}\n`);
       const tGr0 = performance.now();
       await inspectProjectUpdates(grDosRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
-      assert.ok(performance.now() - tGr0 < 2500, "R7-SEC-M2: inspectGuardrails must run in linear time");
+      assert.ok(performance.now() - tGr0 < budgetMs(2500), "R7-SEC-M2: inspectGuardrails must run in linear time");
 
       // R18-SEC-L2: oversized >2MB files are refused or safely skipped by bounded reads
       const hugeRepo = join(scratch, "r18-huge-read");

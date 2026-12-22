@@ -13,6 +13,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isBoilerplateReason } from "./ci-report.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
@@ -4564,7 +4565,7 @@ export const Logo = () => (
       const dosRes = runGate(checker, dosFp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
       const dosMs = performance.now() - dosT0;
       assert.equal(dosRes.status, 0, `R105 A3-H1 DoS repro failed: ${dosRes.stdout}`);
-      assert.ok(dosMs < 15000, `R105 A3-H1 expected linear time (< 15000ms incl. spawn), took ${dosMs.toFixed(1)}ms`);
+      assert.ok(dosMs < budgetMs(15000), `R105 A3-H1 expected linear time (< 15000ms incl. spawn), took ${dosMs.toFixed(1)}ms`);
 
       for (const [label, fn, src, expStatus, env, expRe] of [
         [
@@ -5686,7 +5687,7 @@ export const Logo = () => (
       writeFileSync(join(r16RepoDir, ansiFilenameSupported ? "ok\x1b[31m.css" : "ok.css"), ".a { color: #ff00aa; }\n");
       const tChk0 = performance.now();
       const chkOut = spawnSync(process.execPath, [checkerPath, r16RepoDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tChk0 < 15000, "R16-SEC-H4: generated checker handles 2k generics + >2MB multiline file fast");
+      assert.ok(performance.now() - tChk0 < budgetMs(15000), "R16-SEC-H4: generated checker handles 2k generics + >2MB multiline file fast");
       assert.equal(chkOut.status, 1);
       if (ansiFilenameSupported) {
         assert.match(chkOut.stdout, /\\x1b\[31m/, "R16-SEC-H4/M6: generated checker escapes ANSI sequences in logged filenames");
@@ -5717,7 +5718,7 @@ export const Logo = () => (
       );
       const tR170 = performance.now();
       const r17ChkOut = spawnSync(process.execPath, [checkerPath, r17PerfDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR170 < 15000, "R17-SEC-H3/ENG-M2: 4k <A>()=>1; before </A> and 16k swatch attrs finish in <15000ms");
+      assert.ok(performance.now() - tR170 < budgetMs(15000), "R17-SEC-H3/ENG-M2: 4k <A>()=>1; before </A> and 16k swatch attrs finish in <15000ms");
       assert.equal(r17ChkOut.status, 0, "R17-SEC-H3/ENG-M2: clean perf fixtures should pass");
 
       // R18-SEC-H1 + R18-SEC-H2 + R18-SEC-M3 regressions
@@ -5734,7 +5735,7 @@ export const Logo = () => (
       );
       const tR18Gen = performance.now();
       const r18ChkOut = spawnSync(process.execPath, [checkerPath, r18PerfDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR18Gen < 15000, "R18-SEC-H1/H2: 8k unclosed <T>( + 8k nested parens must finish in <15000ms");
+      assert.ok(performance.now() - tR18Gen < budgetMs(15000), "R18-SEC-H1/H2: 8k unclosed <T>( + 8k nested parens must finish in <15000ms");
       assert.equal(r18ChkOut.status, 1, "R18-SEC-H1/H2: p-[13px] in NestedParens.tsx still flags");
 
       const r18SlashRepo = join(scratch, "r18-slash-repo");
@@ -5742,7 +5743,7 @@ export const Logo = () => (
       writeFileSync(join(r18SlashRepo, "package.json"), JSON.stringify({ name: "/".repeat(40_000) + "*".repeat(40_000) }));
       const tR18Slash = performance.now();
       const r18SlashFiles = generateGuardrails({ targetDir: r18SlashRepo, outDir: join(scratch, "r18-slash-out"), plugin: true });
-      assert.ok(performance.now() - tR18Slash < 2500, "R18-SEC-M3: 40k /* seam in package.json name must finish in <2500ms");
+      assert.ok(performance.now() - tR18Slash < budgetMs(2500), "R18-SEC-M3: 40k /* seam in package.json name must finish in <2500ms");
       const r18Header = readFileSync(r18SlashFiles.find((p) => p.endsWith("tokens.css")), "utf8").split("\n")[0];
       assert.equal(r18Header.slice(2, -2).includes("/*"), false);
       assert.equal(r18Header.slice(2, -2).includes("*/"), false);
@@ -5768,7 +5769,7 @@ export const Logo = () => (
       );
       const tR19Gen = performance.now();
       const r19GenOut = spawnSync(process.execPath, [checkerPath, r19GenDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR19Gen < 15000, "R19-SEC-H2/M2/M3: generated checker finishes interleaved Svelte casts, 4k helpers, deep ops & unclosed /* in <15000ms");
+      assert.ok(performance.now() - tR19Gen < budgetMs(15000), "R19-SEC-H2/M2/M3: generated checker finishes interleaved Svelte casts, 4k helpers, deep ops & unclosed /* in <15000ms");
       assert.equal(r19GenOut.status, 0, `R19-SEC/ENG-M3: expected pass on clean R19 perf fixtures, got ${r19GenOut.status}`);
 
       // R20-SEC-L1 + R20-SEC-M1 + R20-SEC-M2 + R20-SEC-M5 regressions
@@ -5788,7 +5789,7 @@ export const Logo = () => (
       );
       const tR20Gen = performance.now();
       const r20GenOut = spawnSync(process.execPath, [checkerPath, r20GenDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR20Gen < 15000, `R20-SEC-M1/M2/M5: generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR20Gen)}ms`);
+      assert.ok(performance.now() - tR20Gen < budgetMs(15000), `R20-SEC-M1/M2/M5: generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR20Gen)}ms`);
       assert.equal(r20GenOut.status, 0, `R20-SEC-L1/M1/M2/M5: expected clean pass on R20 Svelte falsy paren + perf fixtures, got ${r20GenOut.status}: ${r20GenOut.stdout}`);
 
       // R21-SEC-M1 / M4: deep nested ${...} / object literals in className + 1500 div className elements scan cleanly
@@ -5804,7 +5805,7 @@ export const Logo = () => (
       );
       const tR21Gen = performance.now();
       const r21GenOut = spawnSync(process.execPath, [checkerPath, r21GenDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR21Gen < 15000, `R21-SEC-M1/M4: generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR21Gen)}ms`);
+      assert.ok(performance.now() - tR21Gen < budgetMs(15000), `R21-SEC-M1/M4: generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR21Gen)}ms`);
       assert.equal(r21GenOut.status, 0, `R21-SEC-M1/M4: expected clean pass, got ${r21GenOut.status}: ${r21GenOut.stdout}`);
 
       // R22-SEC-M2: wrapper open-tag + dense SVG/ignore containers stay linear
@@ -5822,7 +5823,7 @@ export const Logo = () => (
       );
       const tR22Gen = performance.now();
       const r22GenOut = spawnSync(process.execPath, [checkerPath, r22GenDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR22Gen < 15000, `R22-SEC-M2: generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR22Gen)}ms`);
+      assert.ok(performance.now() - tR22Gen < budgetMs(15000), `R22-SEC-M2: generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR22Gen)}ms`);
       assert.equal(r22GenOut.status, 0, `R22-SEC-M2: expected clean pass, got ${r22GenOut.status}: ${r22GenOut.stdout}`);
 
       // R23-SEC-M1: 8k stacked JSX + JS comment waiver containers stay O(N) linear time (<600ms)
@@ -5846,7 +5847,7 @@ export const Logo = () => (
       );
       const tR23Gen = performance.now();
       const r23GenOut = spawnSync(process.execPath, [checkerPath, r23GenDir], { encoding: "utf8" });
-      assert.ok(performance.now() - tR23Gen < 15000, `R23-SEC-M1: 8k stacked + single-line waiver containers in generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR23Gen)}ms`);
+      assert.ok(performance.now() - tR23Gen < budgetMs(15000), `R23-SEC-M1: 8k stacked + single-line waiver containers in generated checker must finish in <15000ms, got ${Math.round(performance.now() - tR23Gen)}ms`);
       assert.equal(r23GenOut.status, 0, `R23-SEC-M1: expected clean pass on R23 stacked containers, got ${r23GenOut.status}: ${r23GenOut.stdout}`);
 
       // R24-ENG-L1: multi-line { /* dsaf-ignore ... */ } above inline { /* dsaf-ignore ... */ } <span /> waives that <span />
@@ -7152,7 +7153,7 @@ export const Logo = () => (
       const tLlms0 = performance.now();
       generateGuardrails({ targetDir: llmsTarget, outFile: llmsFullOut, llmsFull: true });
       const llmsDt = performance.now() - tLlms0;
-      assert.ok(llmsDt <= 5000, `R8 #323-7: llms-full generation took ${llmsDt.toFixed(1)}ms (> 5000ms)`);
+      assert.ok(llmsDt <= budgetMs(5000), `R8 #323-7: llms-full generation took ${llmsDt.toFixed(1)}ms (> 5000ms)`);
       const llmsBody = readFileSync(llmsFullOut, "utf8");
       assert.match(llmsBody, /--brand: #abcdef/, "R8 #323-7: llms-full.txt must embed DESIGN.md");
       assert.ok(llmsBody.includes(`v${GENERATOR_VERSION}`), "R8 #323-7: expected GENERATOR_VERSION parity in llms-full.txt");

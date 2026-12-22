@@ -12,7 +12,7 @@ Thank you for helping improve DSAF. Please review the guidelines below before su
 DSAF has zero npm runtime dependencies in the root package and requires **Node.js 20 or later**.
 
 ```bash
-npm test                                    # Full repository integrity and test suite (~8 minutes)
+npm test                                    # Full repository integrity and test suite (~4 minutes)
 node skill/scripts/<script>.mjs --self-test # Run a single script's self-test suite
 node benchmarks/accuracy/run-act.mjs --check # Verify W3C ACT accuracy does not regress
 node benchmarks/accuracy/run-forensic.mjs --check # Verify forensic static accuracy does not regress

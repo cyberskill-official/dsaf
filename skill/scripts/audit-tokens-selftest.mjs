@@ -16,6 +16,7 @@ import { buildTokenFixEdits, collectColorLiteralSites, tokenFixLiteral, tokenFix
 import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { loadConfig } from "./config.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   TOKENS_MODULE_URL,
@@ -726,7 +727,7 @@ export function runSelfTest({
       const deepTw = `module.exports = { theme: { colors: { a: ${"{ a: ".repeat(5000)}"var(--x)"${" }".repeat(5000)} } } };\n`;
       const twStarted = Date.now();
       assert.deepEqual([...tailwindConfigVarUses(deepTw, () => false, ["bg-"])], ["--x"], "a var() below the Tailwind nesting cap counts as a use");
-      assert.ok(Date.now() - twStarted < 2000, "tailwindConfigVarUses must stay linear on 5,000 nested objects");
+      assert.ok(Date.now() - twStarted < budgetMs(2000), "tailwindConfigVarUses must stay linear on 5,000 nested objects");
       const shallowTw =
         'module.exports = { theme: { extend: { colors: { primary: { DEFAULT: "hsl(var(--primary))", fg: "var(--pfg)", x: "var(--nope)" }, ...spread("var(--sp)") }, borderRadius: { DEFAULT: "var(--r)", lg: "var(--rlg)" } } }, plugins: [x("var(--pl)")] };';
       assert.deepEqual(
@@ -743,7 +744,7 @@ export function runSelfTest({
       writeFileSync(join(farDir, "Far.tsx"), `export const t = 1 < 2;\n${"export const pad = 0;\n".repeat(45000)}export const o = {\n${farKeys}};\n`);
       const farStarted = Date.now();
       scanTarget(farDir);
-      assert.ok(Date.now() - farStarted < 12000, "custom-property keys far from a `<` must not rescan the file back to it");
+      assert.ok(Date.now() - farStarted < budgetMs(12000), "custom-property keys far from a `<` must not rescan the file back to it");
     }
 
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
@@ -1562,7 +1563,7 @@ export function runSelfTest({
     );
     const t0Ms = Date.now();
     const r18Scan = scanTarget(r18TokDir);
-    assert.ok(Date.now() - t0Ms < 2000, "Linear balanced-paren color scanner must not suffer ReDoS");
+    assert.ok(Date.now() - t0Ms < budgetMs(2000), "Linear balanced-paren color scanner must not suffer ReDoS");
     assert.equal(r18Scan.drift.hardcodedColorHits, 1, "Only nested oklch(calc(min(...))) should trigger hardcoded color; prose/JS color() and CSS content strings must not");
     assert.equal(r18Scan.drift.importantOverrides, 0, "CSS content !important must not trigger importantOverrides");
     assert.equal(r18Scan.drift.offGridSpacingHits, 5, "Regex quote skips + generics + .attrs() + Svelte style regex must catch all 5 off-grid hits");
@@ -3217,7 +3218,7 @@ export function runSelfTest({
         const depth = 20000;
         const started = Date.now();
         const deepLineOf = jsonKeyLineIndex(`{"t":{"$value":"#fff","$type":"color"},\n"a":${'{"a":'.repeat(depth)}1${"}".repeat(depth)}}`);
-        assert.ok(Date.now() - started < 1000, "jsonKeyLineIndex must stay linear on 20,000 nested objects");
+        assert.ok(Date.now() - started < budgetMs(1000), "jsonKeyLineIndex must stay linear on 20,000 nested objects");
         assert.equal(deepLineOf(["t", "$value"]), 1);
         assert.equal(deepLineOf(Array(100).fill("a")), 2, "a key above the depth cap keeps its line");
         assert.equal(deepLineOf(Array(1000).fill("a")), null, "a key below the depth cap gets no line");
@@ -6546,7 +6547,7 @@ export function runSelfTest({
       );
       const t0 = Date.now();
       scanTarget(redosTokDir);
-      assert.ok(Date.now() - t0 < 5000, "token path classifiers must run without ReDoS");
+      assert.ok(Date.now() - t0 < budgetMs(5000), "token path classifiers must run without ReDoS");
 
       // R7-SEC-H1: Billion Laughs diamond/exponential color-mix & export alias DAGs must complete linearly
       const expandDosDir = mkdtempSync(join(scratch, "r7-expand-dos-"));
@@ -6558,7 +6559,7 @@ export function runSelfTest({
       const tDag0 = performance.now();
       const dagScan = scanTarget(expandDosDir);
       assert.ok(dagScan.dtcg.tokenCount === 27);
-      assert.ok(performance.now() - tDag0 < 5000, "R7-SEC-H1: 26-level color-mix DAG must resolve in bounded time");
+      assert.ok(performance.now() - tDag0 < budgetMs(5000), "R7-SEC-H1: 26-level color-mix DAG must resolve in bounded time");
 
       const expBombs = { e0: { $type: "color", $value: "#0f172a" } };
       for (let i = 1; i <= 10; i++) {
@@ -6568,7 +6569,7 @@ export function runSelfTest({
       writeFileSync(expBombsPath, JSON.stringify(expBombs));
       const tExp0 = performance.now();
       assert.throws(() => exportDtcgTokens(expBombsPath, "css"), /exceeded/i, "R7-SEC-H1: exportDtcgTokens must bound string expansion bombs");
-      assert.ok(performance.now() - tExp0 < 2500, "R7-SEC-H1: export expansion bomb must abort immediately");
+      assert.ok(performance.now() - tExp0 < budgetMs(2500), "R7-SEC-H1: export expansion bomb must abort immediately");
 
       // R8-SEC-H1: Exponential $extends (Billion Laughs) cloning DoS must abort linearly within budget
       const extBombDoc = {
@@ -6584,7 +6585,7 @@ export function runSelfTest({
       const extIssues = [];
       const tExt0 = performance.now();
       resolveDtcgExtends(extBombDoc, extIssues);
-      assert.ok(performance.now() - tExt0 < 5000, "R8-SEC-H1: exponential $extends DAG must abort in <5000ms");
+      assert.ok(performance.now() - tExt0 < budgetMs(5000), "R8-SEC-H1: exponential $extends DAG must abort in <5000ms");
       assert.ok(extIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R8-SEC-H1: must report extends_budget_exceeded");
       assert.throws(() => exportDtcgTokens(extBombDoc, "css"), /extends_budget_exceeded/, "R8-SEC-H1: exportDtcgTokens must reject $extends bombs");
 
@@ -6615,7 +6616,7 @@ export function runSelfTest({
       const primIssues = [];
       const tPrim0 = performance.now();
       resolveDtcgExtends(primBomb, primIssues);
-      assert.ok(performance.now() - tPrim0 < 5000, "R9-SEC-H1: primitive array $extends bomb must abort in <5000ms");
+      assert.ok(performance.now() - tPrim0 < budgetMs(5000), "R9-SEC-H1: primitive array $extends bomb must abort in <5000ms");
       assert.ok(primIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R9-SEC-H1: must report extends_budget_exceeded on primitive fan-out");
 
       // R9-SEC-H4: Deep light-dark() & 15,000-node alias chains must not trigger RangeError
@@ -6677,7 +6678,7 @@ export function runSelfTest({
       };
       const tModes0 = performance.now();
       const modeRes = validateDtcgTokens(flattenTokens(modeBomb));
-      assert.ok(performance.now() - tModes0 < 5000, "R10-SEC-H2: many-mode contrast check must stay <5000ms");
+      assert.ok(performance.now() - tModes0 < budgetMs(5000), "R10-SEC-H2: many-mode contrast check must stay <5000ms");
       assert.ok(modeRes.tokenCount > 0);
 
       const unbalLd = {
@@ -6686,7 +6687,7 @@ export function runSelfTest({
       };
       const tUnbal0 = performance.now();
       validateDtcgTokens(flattenTokens(unbalLd));
-      assert.ok(performance.now() - tUnbal0 < 2500, "R10-SEC-H3: unbalanced light-dark( calls must finish in <2500ms");
+      assert.ok(performance.now() - tUnbal0 < budgetMs(2500), "R10-SEC-H3: unbalanced light-dark( calls must finish in <2500ms");
 
       let deepJson = { $type: "color", $value: "#111111" };
       for (let i = 0; i < 6000; i++) deepJson = { n: deepJson };
@@ -6834,14 +6835,14 @@ export function runSelfTest({
       writeFileSync(join(r17TwDir, "page.tsx"), `export const C = () => <div className="${"@".repeat(32_000)} md:p-wide" />;\n`);
       const tTw0 = performance.now();
       const r17TwRes = scanTarget(r17TwDir, { applyGatePolicy: true });
-      assert.ok(performance.now() - tTw0 < 2500, "R17-SEC-H1: Tailwind @theme contract scan must avoid ReDoS on 32k @");
+      assert.ok(performance.now() - tTw0 < budgetMs(2500), "R17-SEC-H1: Tailwind @theme contract scan must avoid ReDoS on 32k @");
       assert.ok(r17TwRes.ciFindings.active.some((f) => f.ruleId === "dsaf/tailwind-theme-contract" && f.message.includes("md:p-wide")), "R17-SEC-H1: still detects md:p-wide");
 
       const r17CssWhere = join(r17TwDir, "where.css");
       writeFileSync(r17CssWhere, `.card ${":where(a)".repeat(8_000)} { color: #112233; }\n`);
       const tWhere0 = performance.now();
       scanTarget(r17CssWhere);
-      assert.ok(performance.now() - tWhere0 < 2500, "R17-SEC-M2: 8k :where() selector masking must finish in <2500ms");
+      assert.ok(performance.now() - tWhere0 < budgetMs(2500), "R17-SEC-M2: 8k :where() selector masking must finish in <2500ms");
 
       const r17LdDir = join(scratch, "r17-ld");
       mkdirSync(r17LdDir, { recursive: true });
@@ -6851,12 +6852,12 @@ export function runSelfTest({
       );
       const tLd0 = performance.now();
       scanTarget(r17LdDir);
-      assert.ok(performance.now() - tLd0 < 2500, "R17-SEC-M2: 8k light-dark() refs must finish in <2500ms");
+      assert.ok(performance.now() - tLd0 < budgetMs(2500), "R17-SEC-M2: 8k light-dark() refs must finish in <2500ms");
 
       const r17ParenExpr = `${"(".repeat(4_000)}'13px' as const${")".repeat(4_000)}`;
       const tParen0 = performance.now();
       const r17SpRes = extractSpacingValueBranches(r17ParenExpr, { includeUnitlessPx: true });
-      assert.ok(performance.now() - tParen0 < 2500, "R17-SEC-M2: 4k nested paren trimming must finish in <2500ms");
+      assert.ok(performance.now() - tParen0 < budgetMs(2500), "R17-SEC-M2: 4k nested paren trimming must finish in <2500ms");
       assert.equal(r17SpRes.trim(), "'13px'", "R17-SEC-M2: 4k nested paren still extracts 13px");
 
       // R18-SEC-M1 + R18-SEC-M2 + R18-ENG-M3 regressions
@@ -6873,7 +6874,7 @@ export function runSelfTest({
       );
       const tR18Ld = performance.now();
       scanTarget(r18LdDir);
-      assert.ok(performance.now() - tR18Ld < 2500, "R18-SEC-M1: 8k 1-arg light-dark( must finish in <2500ms");
+      assert.ok(performance.now() - tR18Ld < budgetMs(2500), "R18-SEC-M1: 8k 1-arg light-dark( must finish in <2500ms");
 
       const r18ApplyDir = join(scratch, "r18-tw-apply");
       mkdirSync(r18ApplyDir, { recursive: true });
@@ -6881,7 +6882,7 @@ export function runSelfTest({
       writeFileSync(join(r18ApplyDir, "many.tsx"), `//1\n//2\n//3\n//4\n<div className="${"p-wide ".repeat(32_000)}" />\n`);
       const tR18Tw = performance.now();
       scanTarget(r18ApplyDir);
-      assert.ok(performance.now() - tR18Tw < 2500, "R18-SEC-M2: 32k prefixless utilities in multiline file must finish in <2500ms");
+      assert.ok(performance.now() - tR18Tw < budgetMs(2500), "R18-SEC-M2: 32k prefixless utilities in multiline file must finish in <2500ms");
 
       const r18MalOffCss = join(r18ApplyDir, "mal.css");
       writeFileSync(r18MalOffCss, "/* dsaf-ignore dsaf/no-such-rule -- typo */\n.ok { color: inherit; }\n");
@@ -6908,7 +6909,7 @@ export function runSelfTest({
       const deepParenPx = `${"(".repeat(400)}"px"${")".repeat(400)}`;
       const tR20Tok = performance.now();
       const extracted = extractSpacingValueBranches(`${deepSpacingTern} + (n + ${deepParenPx})`);
-      assert.ok(performance.now() - tR20Tok < 5000, "R20-SEC-M2: 1800-arm ternary spacing + 400 nested parens must extract in <5000ms");
+      assert.ok(performance.now() - tR20Tok < budgetMs(5000), "R20-SEC-M2: 1800-arm ternary spacing + 400 nested parens must extract in <5000ms");
       assert.ok(extracted.includes("0px") && extracted.includes("8px"), "R20-SEC-M2: flattened ternary arms still extract spacing values");
 
       const rawCss = Array.from({ length: 120 }, () => "{ const fn = () => { return ").join("") + "'8px'" + " }; }".repeat(120);
@@ -6917,12 +6918,12 @@ export function runSelfTest({
       writeFileSync(join(r21CssDir, "deep.tsx"), `const x = ${rawCss};\n`);
       const tR21Span = performance.now();
       scanTarget(r21CssDir);
-      assert.ok(performance.now() - tR21Span < 2500, "R21-SEC-M1: 120-deep JS return block chain must be bounded and finish in <2500ms");
+      assert.ok(performance.now() - tR21Span < budgetMs(2500), "R21-SEC-M1: 120-deep JS return block chain must be bounded and finish in <2500ms");
 
       const r21DeepTernParens = Array.from({ length: 400 }, (_, i) => `${"(".repeat(4)}c${i} ? "${(i % 4) * 4}px" : "8px"${")".repeat(4)}`).join(" + ");
       const tR21Parens = performance.now();
       extractSpacingValueBranches(r21DeepTernParens);
-      assert.ok(performance.now() - tR21Parens < 2500, "R21-SEC-M3: hoisted localParens avoids repeated expr scans in trimExpr");
+      assert.ok(performance.now() - tR21Parens < budgetMs(2500), "R21-SEC-M3: hoisted localParens avoids repeated expr scans in trimExpr");
 
       const r21WaiverDir = join(r20TokDir, "r21-central-waiver");
       mkdirSync(join(r21WaiverDir, ".dsaf"), { recursive: true });
@@ -7425,7 +7426,7 @@ export function runSelfTest({
       const tVar0 = performance.now();
       const unclosedVarIn = "var(".repeat(10_000);
       const unclosedVarRes = replaceCssVarCallsWithTokenMarker(unclosedVarIn);
-      assert.ok(performance.now() - tVar0 < 5000, "S3-01: replaceCssVarCallsWithTokenMarker must stay linear on 10k unclosed var(");
+      assert.ok(performance.now() - tVar0 < budgetMs(5000), "S3-01: replaceCssVarCallsWithTokenMarker must stay linear on 10k unclosed var(");
       assert.equal(unclosedVarRes.hasVar, false);
       assert.equal(unclosedVarRes.masked, unclosedVarIn);
       assert.deepEqual(replaceCssVarCallsWithTokenMarker("var(--a, var(--b)"), { masked: "var(--a,  __TOKEN__ ", hasVar: true });
@@ -7440,7 +7441,7 @@ export function runSelfTest({
       writeFileSync(join(s302Dir, "ok.css"), ".ok { color: #ff0000; }\n");
       const tBrace0 = performance.now();
       const s302Scan = scanTarget(s302Dir);
-      assert.ok(performance.now() - tBrace0 < 5000, "S3-02: scanTarget must stay linear on 5k unclosed #{, ${, and Svelte {");
+      assert.ok(performance.now() - tBrace0 < budgetMs(5000), "S3-02: scanTarget must stay linear on 5k unclosed #{, ${, and Svelte {");
       assert.equal(s302Scan.ciFindings.active.some((f) => f.file === "ok.css" && f.ruleId === "dsaf/hardcoded-color"), true, "S3-02 control: real hardcoded color in ok.css still detected");
 
       // S3-03: --scope under symlinked root preserves config.vendored and ignores
@@ -7470,7 +7471,7 @@ export function runSelfTest({
       const tFix0 = performance.now();
       const s308Parens = `.a { color: ${"(".repeat(10_000)} red; }\n`;
       const s308ParenRes = collectColorLiteralSites(s308Parens);
-      assert.ok(performance.now() - tFix0 < 5000, "S3-08: collectColorLiteralSites must stay linear on 10k unclosed (");
+      assert.ok(performance.now() - tFix0 < budgetMs(5000), "S3-08: collectColorLiteralSites must stay linear on 10k unclosed (");
       assert.equal(s308ParenRes.sites.length, 1);
       assert.match(String(s308ParenRes.sites[0].reason || ""), /inside parentheses/);
 
@@ -7479,7 +7480,7 @@ export function runSelfTest({
       const s308RgbPlan = buildTokenFixEdits(s308Rgb, "a.css", [
         { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c)" } },
       ]);
-      assert.ok(performance.now() - tFixRgb0 < 5000, "S3-08: buildTokenFixEdits must stay linear on 5k unclosed rgb(");
+      assert.ok(performance.now() - tFixRgb0 < budgetMs(5000), "S3-08: buildTokenFixEdits must stay linear on 5k unclosed rgb(");
       assert.equal(s308RgbPlan.edits.length, 0);
       assert.equal(s308RgbPlan.skipped.length, 1);
       assert.match(s308RgbPlan.skipped[0].reason, /argument of rgb\(\)/);
@@ -7563,18 +7564,18 @@ export function runSelfTest({
       writeFileSync(join(s401Dir, "tailwind.config.js"), `module.exports = { ${"spacing:{".repeat(6000)} };\n`);
       const tS401 = performance.now();
       const s401Scan = scanTarget(s401Dir, { color: "off" });
-      assert.ok(performance.now() - tS401 < 5000, "S4-01: scanTarget must stay linear on 6k unclosed @theme/@supports/@import/@container/JS/TW constructs");
+      assert.ok(performance.now() - tS401 < budgetMs(5000), "S4-01: scanTarget must stay linear on 6k unclosed @theme/@supports/@import/@container/JS/TW constructs");
       assert.equal(s401Scan.filesScanned.uiAndStyle, 6);
 
       const tAt0 = performance.now();
       const s401Theme = extractAtThemeVars("@theme {\n".repeat(8000));
-      assert.ok(performance.now() - tAt0 < 5000, "S4-01: extractAtThemeVars must stay linear");
+      assert.ok(performance.now() - tAt0 < budgetMs(5000), "S4-01: extractAtThemeVars must stay linear");
       assert.equal(s401Theme.size, 0);
       assert.deepEqual([...extractAtThemeVars("@theme { --a: 1px; }\n@theme inline { --b: 2px; }")].sort(), ["--a", "--b"], "S4-01 control: valid @theme blocks still extract vars");
 
       const tTw0 = performance.now();
       const s401Tw = tailwindConfigScales(`module.exports = { ${"spacing:{".repeat(8000)} };\n`);
-      assert.ok(performance.now() - tTw0 < 5000, "S4-01: tailwindConfigScales must stay linear on unclosed spacing:{");
+      assert.ok(performance.now() - tTw0 < budgetMs(5000), "S4-01: tailwindConfigScales must stay linear on unclosed spacing:{");
       assert.equal(s401Tw.spacing.length, 0);
       const s401TwClean = tailwindConfigScales('// spacing: {\nmodule.exports = { theme: { spacing: { sm: "4px" } } };\n');
       assert.equal(s401TwClean.spacing.length, 1, "S4-01 control: commented spacing:{ must not block real theme.spacing");
@@ -7602,7 +7603,7 @@ export function runSelfTest({
       writeFileSync(join(s402Dir, "Svg.tsx"), `export const I = () => (<path ${"{".repeat(4000)}${" ".repeat(20000)}/>);\n`);
       const tS402 = performance.now();
       const s402Scan = scanTarget(s402Dir, { color: "off" });
-      assert.ok(performance.now() - tS402 < 5000, "S4-02: scanTarget must stay linear across all uncached findBalIdx paths");
+      assert.ok(performance.now() - tS402 < budgetMs(5000), "S4-02: scanTarget must stay linear across all uncached findBalIdx paths");
       assert.equal(s402Scan.filesScanned.uiAndStyle, 9);
 
       const s402CtrlDir = join(r4Dir, "s402-ctrl");
@@ -7679,7 +7680,7 @@ export function runSelfTest({
       const s416Css = `.a { color: ${"color-mix(".repeat(6000)} ${"#ff0000 ".repeat(6000)}; }`;
       const tS416 = performance.now();
       const s416Res = collectColorLiteralSites(s416Css, 0, s416Css.length, "css");
-      assert.ok(performance.now() - tS416 < 5000, "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
+      assert.ok(performance.now() - tS416 < budgetMs(5000), "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
       assert.equal(s416Res.sites.length, 6000);
       assert.equal(s416Res.sites[5999].reason, null);
       const s416Ctrl = collectColorLiteralSites(".a { color: darken(#ff0000, 10%); background: color-mix(in srgb, #112233, #445566); }");
@@ -7742,7 +7743,7 @@ export function runSelfTest({
       writeFileSync(join(s501PerfDir, "UnclosedTpl.tsx"), `export const T = ${"styled(`${".repeat(2000)}<div>\n`);
       const tS501 = performance.now();
       const s501PerfScan = scanTarget(s501PerfDir, { color: "off" });
-      assert.ok(performance.now() - tS501 < 5000, "S5-01: scanTarget must stay linear on unclosed JSX tags, fragments, and <!-- comments");
+      assert.ok(performance.now() - tS501 < budgetMs(5000), "S5-01: scanTarget must stay linear on unclosed JSX tags, fragments, and <!-- comments");
       assert.equal(s501PerfScan.filesScanned.uiAndStyle, 5);
 
       const s501CtrlDir = join(r5Dir, "s501-ctrl");
@@ -8268,7 +8269,7 @@ export function runSelfTest({
       );
       const tS804Perf = performance.now();
       const s804PerfRes = scanTarget(s804PerfDir);
-      assert.ok(performance.now() - tS804Perf < 5000, "S8-04 perf: findTailwindThemeContractGaps must finish in <5000ms");
+      assert.ok(performance.now() - tS804Perf < budgetMs(5000), "S8-04 perf: findTailwindThemeContractGaps must finish in <5000ms");
       assert.equal(s804PerfRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length, 1);
 
       // S8-22: findBalancedCssParenEnd and replaceCssVarCallsWithTokenMarker skip unquoted backslash escapes (\x and \\\r\n)
@@ -8305,7 +8306,7 @@ export function runSelfTest({
       const s822PerfIn = `var(--x, ${"\\)".repeat(10_000)})`;
       assert.equal(findBalancedCssParenEnd(s822PerfIn, 3), s822PerfIn.length - 1);
       assert.deepEqual(replaceCssVarCallsWithTokenMarker(s822PerfIn), { masked: " __TOKEN__ ", hasVar: true });
-      assert.ok(performance.now() - tS822Perf < 5000, "S8-22 perf: 10k escaped parens must stay linear (<5000ms)");
+      assert.ok(performance.now() - tS822Perf < budgetMs(5000), "S8-22 perf: 10k escaped parens must stay linear (<5000ms)");
 
       const s822Dir = join(r8Dir, "s822-css-esc");
       mkdirSync(s822Dir, { recursive: true });
@@ -8423,7 +8424,7 @@ export function runSelfTest({
       const s1008SingleFindings = s1008Hexes.map((h) => ({ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
       const tS1008Single = performance.now();
       const s1008SingleVerdicts = tokenFixPositionVerdicts(s1008SingleCss, "single.css", s1008SingleFindings);
-      assert.ok(performance.now() - tS1008Single < 5000, "S10-08 perf: 16k single-line unique hexes must finish <= 5000ms");
+      assert.ok(performance.now() - tS1008Single < budgetMs(5000), "S10-08 perf: 16k single-line unique hexes must finish <= 5000ms");
       assert.equal(s1008SingleVerdicts.size, 16000);
       for (let i = 0; i < s1008SingleFindings.length; i += 997) {
         const f = s1008SingleFindings[i];
@@ -8436,7 +8437,7 @@ export function runSelfTest({
       const s1008MultiFindings = s1008Hexes.map((h, i) => ({ line: i + 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
       const tS1008Multi = performance.now();
       const s1008MultiVerdicts = tokenFixPositionVerdicts(s1008MultiCss, "multi.css", s1008MultiFindings);
-      assert.ok(performance.now() - tS1008Multi < 5000, "S10-08 perf: 16k multi-line unique hexes must finish <= 5000ms");
+      assert.ok(performance.now() - tS1008Multi < budgetMs(5000), "S10-08 perf: 16k multi-line unique hexes must finish <= 5000ms");
       assert.equal(s1008MultiVerdicts.size, 16000);
       for (let i = 0; i < s1008MultiFindings.length; i += 997) {
         const f = s1008MultiFindings[i];
@@ -8586,7 +8587,7 @@ export function runSelfTest({
         [],
         "S11-12 perf: 8k unclosed = /[ in brace expr still parses lang='less'"
       );
-      assert.ok(performance.now() - tS1112Perf < 5000, "S11-12 perf: 8k = /[ in skipBraceExprInTag must run <= 5000ms");
+      assert.ok(performance.now() - tS1112Perf < budgetMs(5000), "S11-12 perf: 8k = /[ in skipBraceExprInTag must run <= 5000ms");
       assert.deepEqual(
         tokenFixStyleRegions('<style data-x={typeof /}/} lang="css">\n.a { color: #ff0000; }\n</style>\n', "S1112Ctrl.svelte").regions.map((r) => r.dialect),
         ["css"],

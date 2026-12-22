@@ -21,6 +21,7 @@ import { registeredRules } from "./rule-api.mjs";
 import { namedColorsInValue } from "./rules/named-color.mjs";
 import { colorLiteralIn } from "./rules/style-object-color.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   HOOK_MODULE_URL,
@@ -6095,7 +6096,7 @@ export function runSelfTest({
       const r104RedosRes = scanUiContent(".card:has(****************************div) { outline: none; }\n", "r104-redos.css", { tier: "floor" });
       const r104RedosMs = performance.now() - r104RedosT0;
       assert.equal(r104RedosRes.counts.floor, 1, "R104 A3-M1: adversarial :has(**...**div) must still detect missing focus indicator");
-      assert.ok(r104RedosMs < 500, `R104 A3-M1: expected linear scan (< 500ms), took ${r104RedosMs.toFixed(1)}ms`);
+      assert.ok(r104RedosMs < budgetMs(500), `R104 A3-M1: expected linear scan (< 500ms), took ${r104RedosMs.toFixed(1)}ms`);
 
       const r104ApplyOk = scanUiContent(
         ".card { @apply [&_#bad]:p-4 [&:is(#bad)]:p-4 has-[#bad,_#bed]:flex [&:has(>a[data-x]):is(#bad)]:p-4; }\n",
@@ -6181,7 +6182,7 @@ export function runSelfTest({
       const tNest = performance.now();
       const nestRes = scanUiContent(nestSrc, "r106-nest.css", { tier: "floor" });
       const nestMs = performance.now() - tNest;
-      assert.ok(nestMs < 100, `R106 A3-1: deep :is() nesting must be O(N) (< 100ms), took ${nestMs.toFixed(1)}ms`);
+      assert.ok(nestMs < budgetMs(100), `R106 A3-1: deep :is() nesting must be O(N) (< 100ms), took ${nestMs.toFixed(1)}ms`);
       assert.deepEqual(nestRes.active.map((f) => f.ruleId), ["dsaf/no-outline-none-naked"]);
       assert.equal(
         scanUiContent(".btn:is(:is(:focus)) { outline: none; }\n.btn:focus-visible { outline: 2px solid red; }\n", "r106-nest-restore.css", { tier: "floor" }).counts.floor,
@@ -8212,7 +8213,7 @@ export function runSelfTest({
         const started = Date.now();
         collectTwThemeColorNames("colors: { a: { ".repeat(40000));
         collectTwThemeColorNames("@theme { --color-a: red; ".repeat(40000));
-        assert.ok(Date.now() - started < 5000, "collectTwThemeColorNames must stay linear on unclosed blocks");
+        assert.ok(Date.now() - started < budgetMs(5000), "collectTwThemeColorNames must stay linear on unclosed blocks");
       }
 
       // 1i: role from the last name segment (text-surface-foreground is a text token); translucent tints, inverted pairs,
@@ -9289,7 +9290,7 @@ export function runSelfTest({
           componentSources: ["************x"],
         });
         scanUiContent(`.x:disabled { opacity: 0.5; }\n.btn${"_a".repeat(30)}!:hover { color: var(--c); }\n`, "redos.css", { tier: "all" });
-        assert.ok(Date.now() - t0 < 5000, "componentSources and CONTROL_CSS_SELECTOR_RE must run without ReDoS");
+        assert.ok(Date.now() - t0 < budgetMs(5000), "componentSources and CONTROL_CSS_SELECTOR_RE must run without ReDoS");
 
         // Round 5: hook stdin --config "" must fail exit 2 (consistent with hook check --config "")
         const emptyCfgStdin = spawnSync(
@@ -9373,7 +9374,7 @@ export function runSelfTest({
         // R10-SEC-H4/M9 & R10-ENG-H6/M3: :is(a) DoS, non-UI locked policy enforcement, oversized pre-edit disk read skip, single-file SARIF .dsaf/waivers.json
         const tIs0 = performance.now();
         const isBranches = expandTopLevelIsWhereBranches(`${":is(a)".repeat(4000)}.btn`);
-        assert.ok(Array.isArray(isBranches) && performance.now() - tIs0 < 200, "R10-SEC-H4: unclosed :is(a) must stay <200ms");
+        assert.ok(Array.isArray(isBranches) && performance.now() - tIs0 < budgetMs(200), "R10-SEC-H4: unclosed :is(a) must stay <200ms");
 
         const r10HookDir = join(scratch, "r10-hook-sec");
         mkdirSync(join(r10HookDir, ".dsaf"), { recursive: true });
@@ -9427,7 +9428,7 @@ export function runSelfTest({
         const tHookLin0 = Date.now();
         const linTsx = `${"// pad\n".repeat(40_000)}${"import x\n".repeat(10_000)}export function App(){ return <button>ok</button>; }\n`;
         const linHookRes = scanUiContent(linTsx, join(r10HookDir, "linear-redos.tsx"), { tier: "all" });
-        assert.ok(Date.now() - tHookLin0 < 5000, "R12-SEC: comment-stripped blank lines + incomplete imports must scan linearly in <5000ms");
+        assert.ok(Date.now() - tHookLin0 < budgetMs(5000), "R12-SEC: comment-stripped blank lines + incomplete imports must scan linearly in <5000ms");
         assert.ok(linHookRes && linHookRes.counts, "linear ReDoS regression scan should return counts");
 
         // R12-ENG-H1/M7/L9 & R12-SEC-L10: subdir/single-file git-root SARIF waivers, unused-ignore off config, negative envNum guard, post-edit symlink rejection
@@ -9475,7 +9476,7 @@ export function runSelfTest({
           `export function List() { return <div>${"<a onKeyDown={guardedKey} />".repeat(8000)}</div>; }\n`;
         const tIme0 = performance.now();
         const imeBombRes = scanUiContent(imeBombTsx, "List.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tIme0 < 5000, "R15-SEC-M1: 8k onKeyDown={guardedKey} refs must scan linearly (<5000ms)");
+        assert.ok(performance.now() - tIme0 < budgetMs(5000), "R15-SEC-M1: 8k onKeyDown={guardedKey} refs must scan linearly (<5000ms)");
         assert.equal(imeBombRes.active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"), false, "R15-SEC-M1: guarded handler should pass");
         const imeUnguardedTsx =
           `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <div onKeyDown={badKey} />; }\n`;
@@ -9520,13 +9521,13 @@ export function runSelfTest({
         const col2kCss = Array.from({ length: 2000 }, (_, i) => `.c${i} { color: #123456; }`).join("\n") + "\n";
         const tCol0 = performance.now();
         const col2kRes = scanUiContent(col2kCss, "col2k.css", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tCol0 < 2500, "R16-ENG-H1: 2000-finding column tracking must finish in <2500ms");
+        assert.ok(performance.now() - tCol0 < budgetMs(2500), "R16-ENG-H1: 2000-finding column tracking must finish in <2500ms");
         assert.equal(col2kRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 2000);
 
         const deepLit = "html`" + "<div a=${html`".repeat(90) + "<span>x</span>" + "`}></div>`".repeat(90);
         const tLit0 = performance.now();
         const litOut = projectLitHtmlTemplates(deepLit);
-        assert.ok(performance.now() - tLit0 < 2500, "R16-SEC-M3: >80-level nested lit-html must bound safely in <2500ms");
+        assert.ok(performance.now() - tLit0 < budgetMs(2500), "R16-SEC-M3: >80-level nested lit-html must bound safely in <2500ms");
         assert.ok(Array.isArray(litOut) && litOut.length >= 1);
 
         const ovTsx =
@@ -9536,7 +9537,7 @@ export function runSelfTest({
           "</div>; }\n";
         const tOv0 = performance.now();
         scanUiContent(ovTsx, "Overloads.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tOv0 < 2500, "R16-SEC-M4: 1000 TS overloads + 500 openTags must scan in <2500ms");
+        assert.ok(performance.now() - tOv0 < budgetMs(2500), "R16-SEC-M4: 1000 TS overloads + 500 openTags must scan in <2500ms");
 
         const r16StaleCss = join(scratch, "r16-stale-floor.css");
         writeFileSync(r16StaleCss, "/* dsaf-ignore dsaf/hardcoded-color -- stale reflex waiver */\n.ok { color: inherit; }\n");
@@ -9599,7 +9600,7 @@ export function runSelfTest({
           " }} />;\n";
         const tR17M1 = performance.now();
         scanUiContent(r17CssInJsBomb, "R17Perf.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR17M1 < 5000, "R17-SEC-M1: 4k styled templates + 4k jsx css`` + 2k parens must scan in <5000ms");
+        assert.ok(performance.now() - tR17M1 < budgetMs(5000), "R17-SEC-M1: 4k styled templates + 4k jsx css`` + 2k parens must scan in <5000ms");
 
         // R18-ENG-H1: CLI displayCounts matches listed tier when reportUnusedIgnores forces analysisTier='all'
         const r18ReflexOnlyCss = join(r17UnusedDir, "reflex-only.css");
@@ -9679,7 +9680,7 @@ export function runSelfTest({
           "};`;\n";
         const tR18Perf = performance.now();
         scanUiContent(r18PerfBomb, "R18Perf.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR18Perf < 5000, "R18-SEC-H1/H3: 2k nested cn/styled parens + 4k styled object calls + nested outer call must scan in <5000ms");
+        assert.ok(performance.now() - tR18Perf < budgetMs(5000), "R18-SEC-H1/H3: 2k nested cn/styled parens + 4k styled object calls + nested outer call must scan in <5000ms");
 
         // R19-SEC-H1: 2,000-arm chained ternary + 200-level deep parens/ternaries scan linearly without stack overflow
         const r19ChainSrc =
@@ -9687,7 +9688,7 @@ export function runSelfTest({
           "<div className={" + "c ? (".repeat(200) + '"p-4"' + ' : "p-6")'.repeat(200) + "} />\n";
         const tR19Chain = performance.now();
         scanUiContent(r19ChainSrc, "R19Chain.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR19Chain < 5000, "R19-SEC-H1: 2k-arm ternary chain + 200-deep nested ternaries must finish in <5000ms");
+        assert.ok(performance.now() - tR19Chain < budgetMs(5000), "R19-SEC-H1: 2k-arm ternary chain + 200-deep nested ternaries must finish in <5000ms");
 
         // R19-SEC-H2: 2,000-deep nested parens + as any casts in Svelte falsy expression
         const tR19Falsy = performance.now();
@@ -9696,7 +9697,7 @@ export function runSelfTest({
           true,
           "R19-SEC-H2: deeply nested parenthesized/cast falsy Svelte expression must evaluate to true"
         );
-        assert.ok(performance.now() - tR19Falsy < 2500, "R19-SEC-H2: 2k nested Svelte casts must finish in <2500ms");
+        assert.ok(performance.now() - tR19Falsy < budgetMs(2500), "R19-SEC-H2: 2k nested Svelte casts must finish in <2500ms");
 
         // R19-SEC-M2: 2k unclosed generic call probes + 2k tags/helpers + 2k sibling styled calls in outer call
         const r19M2Src =
@@ -9712,7 +9713,7 @@ export function runSelfTest({
           " } });\n";
         const tR19M2 = performance.now();
         scanUiContent(r19M2Src, "R19M2.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR19M2 < 5000, "R19-SEC-M2: 2k unclosed generics + 2k tags/helpers + 2k sibling styled calls must scan in <5000ms");
+        assert.ok(performance.now() - tR19M2 < budgetMs(5000), "R19-SEC-M2: 2k unclosed generics + 2k tags/helpers + 2k sibling styled calls must scan in <5000ms");
 
         // R19-ENG-M1: inline HTML dsaf-ignore inside Lit html`` waives, detects unused, and respects floor tier filtering
         const r19LitInline =
@@ -9771,7 +9772,7 @@ export function runSelfTest({
           `export const View = () => <div className={cls}>${"<p>text</p>".repeat(400)}</div>;\n`;
         const tR20 = performance.now();
         scanUiContent(r20PerfSrc, "R20Perf.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR20 < 5000, "R20-SEC-M2/M3/M4: pathological ternary/generic/cn/prose inputs must scan in <5000ms");
+        assert.ok(performance.now() - tR20 < budgetMs(5000), "R20-SEC-M2/M3/M4: pathological ternary/generic/cn/prose inputs must scan in <5000ms");
 
         // R20-ENG-M1 / L1: profile promotions/demotions stamp final tier on waived findings consistently with active findings
         const r20TransCss = join(r18CfgOffDir, "r20-waived-trans.css");
@@ -9809,7 +9810,7 @@ export function runSelfTest({
           `export const El = () => <div style={{ margin: ${r21StyleBomb}, padding: ${"`${".repeat(70)}"0px"${"}`".repeat(70)} }} />;\n`;
         const tR21Style = performance.now();
         scanUiContent(r21StyleSrc, "R21StyleBomb.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR21Style < 5000, "R21-SEC-M1/M3: deep style attrs/expr/paren ternaries must scan in <5000ms without stack overflow");
+        assert.ok(performance.now() - tR21Style < budgetMs(5000), "R21-SEC-M1/M3: deep style attrs/expr/paren ternaries must scan in <5000ms without stack overflow");
 
         // R21-ENG-L2: scanUiContent(tier='floor', reportUnusedIgnores=true, profile='wcag22-aa') filters demoted rules from active
         const r21DirectDemote = scanUiContent(
@@ -9896,7 +9897,7 @@ export function runSelfTest({
           "\n] }} />\n";
         const tR22Tags = performance.now();
         scanUiContent(r22WrapSrc, "R22Wrap.tsx", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR22Tags < 5000, "R22-SEC-M2: 16k tags inside single open tag must finish in <5000ms via sweep-line index");
+        assert.ok(performance.now() - tR22Tags < budgetMs(5000), "R22-SEC-M2: 16k tags inside single open tag must finish in <5000ms via sweep-line index");
 
         const r22DirectAct = scanUiContent(".a { transition: all 0.2s; }\n", "r22-l1.css", { tier: "floor", profile: "wcag22-aa", dsCss: false });
         assert.equal(r22DirectAct.active.length, 0, "R22-ENG-L1: direct scanUiContent(tier='floor', profile='wcag22-aa') must filter demoted active");
@@ -10019,7 +10020,7 @@ export function runSelfTest({
           "\n</Wrapper>\n";
         const tR23Svelte = performance.now();
         scanUiContent(r23SvelteSrc, "R23Perf.svelte", { tier: "all", dsCss: false });
-        assert.ok(performance.now() - tR23Svelte < 5000, "R23-ENG: 8k Svelte class: directives must finish in <5000ms via innermostOpenTagAt");
+        assert.ok(performance.now() - tR23Svelte < budgetMs(5000), "R23-ENG: 8k Svelte class: directives must finish in <5000ms via innermostOpenTagAt");
 
         // R24-ENG-M1 / SEC-M2 / SEC-L2..L4 / DOC-M3 regressions
         if (process.platform === "darwin") {
@@ -10251,7 +10252,7 @@ export function runSelfTest({
         const t0 = Date.now();
         const res = checkFile(fp, { tier: "all", config: null });
         const ms = Date.now() - t0;
-        assert.ok(ms < 8000, `${name}: hostile nesting checked in ${ms} ms`);
+        assert.ok(ms < budgetMs(8000), `${name}: hostile nesting checked in ${ms} ms`);
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `${name}: the deep removal is still reported`);
         rmSync(fp);
       }
@@ -10266,7 +10267,7 @@ export function runSelfTest({
         const t0 = Date.now();
         const res = checkFile(fp, { tier: "all", config: null });
         const ms = Date.now() - t0;
-        assert.ok(ms < 15000, `wide-deep.css: hostile nesting checked in ${ms} ms`);
+        assert.ok(ms < budgetMs(15000), `wide-deep.css: hostile nesting checked in ${ms} ms`);
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 100, "wide-deep.css: every rule's removal is reported");
         rmSync(fp);
       }
@@ -10437,7 +10438,7 @@ export function runSelfTest({
       const s07t0 = Date.now();
       assert.deepEqual(scanTwHashVariantSpans("# " + "![[]".repeat(16000)), []);
       assert.deepEqual(scanTwHashVariantSpans('[[:x "y"'.repeat(2000)), []);
-      assert.ok(Date.now() - s07t0 < 500, "S-07: scanTwHashVariantSpans stays linear");
+      assert.ok(Date.now() - s07t0 < budgetMs(500), "S-07: scanTwHashVariantSpans stays linear");
       assert.deepEqual(scanTwHashVariantSpans("foo[:[#x]:"), [[5, 10]]);
       assert.deepEqual(scanTwHashVariantSpans("group-[:has(#x)]/card:text-red-500"), [[0, 22]]);
 
@@ -10476,7 +10477,7 @@ export function runSelfTest({
       const s24t0 = Date.now();
       scanUiContent(`.btn:not([aria-disabled=true${" ".repeat(35000)}:hover { color: red; }\n`, "s24-css.css", { tier: "all" });
       scanUiContent(`export const metadata: Metadata${" ".repeat(30000)}\n<html><head></head></html>\n`, "s24-meta.tsx", { tier: "floor" });
-      assert.ok(Date.now() - s24t0 < 1500, "S-24: adversarial whitespace does not trigger O(N^2) backtracking");
+      assert.ok(Date.now() - s24t0 < budgetMs(1500), "S-24: adversarial whitespace does not trigger O(N^2) backtracking");
 
       // S-25: no false positives on ternaries or quoted strings in JSX style={{}}
       const s25Code = [
@@ -10770,7 +10771,7 @@ export function runSelfTest({
       const s201t0 = Date.now();
       assert.deepEqual(extractCssRuleBlocks("url(".repeat(15000)), []);
       assert.equal(extractAtApplyStatements(".a { @apply " + "url(".repeat(10000)).length, 1);
-      assert.ok(Date.now() - s201t0 < 1000, "S2-01: unclosed url( scans in linear time");
+      assert.ok(Date.now() - s201t0 < budgetMs(1000), "S2-01: unclosed url( scans in linear time");
       assert.deepEqual(
         extractCssRuleBlocks(".a { background: url(foo; }\n.b { background: url(bar); }\n.c:focus { outline: none; }").map((b) => b.resolvedSelector),
         [".a", ".b", ".c:focus"],
@@ -12371,7 +12372,7 @@ export function runSelfTest({
       const s706Proj = projectMdxAsAstro(s706Unclosed);
       const s706Elapsed = performance.now() - s706PerfT0;
       assert.equal(s706Proj.length, s706Unclosed.length, "S7-06: unclosed <code> preserves length");
-      assert.ok(s706Elapsed < 5000, `S7-06: 60k unclosed <code> must finish in <5000ms (got ${s706Elapsed.toFixed(1)}ms)`);
+      assert.ok(s706Elapsed < budgetMs(5000), `S7-06: 60k unclosed <code> must finish in <5000ms (got ${s706Elapsed.toFixed(1)}ms)`);
 
       // S7-15: decodeSourceBytes requires head.length >= 4 and >= 2 NULs for BOM-less UTF-16 heuristic.
       assert.equal(decodeSourceBytes(Buffer.from([0x00])), null, "S7-15: 1-byte [0x00] returns null");
@@ -12392,7 +12393,7 @@ export function runSelfTest({
       const s802Elapsed = performance.now() - s802T0;
       assert.equal(s802MaskedPerf, s802PerfSrc, "S8-02: unclosed content-[ leaves input unchanged in O(N)");
       assert.equal(s802ScanPerf.active.length, 0);
-      assert.ok(s802Elapsed < 5000, `S8-02: 16k unclosed content-[ must finish in <5000ms (got ${s802Elapsed.toFixed(1)}ms)`);
+      assert.ok(s802Elapsed < budgetMs(5000), `S8-02: 16k unclosed content-[ must finish in <5000ms (got ${s802Elapsed.toFixed(1)}ms)`);
       const s802Nested = "content-[unclosed content-[bg-[#ff00aa]] outline-none";
       assert.equal(
         maskTailwindQuotedContentPreservingLines(s802Nested).replace(/\s+/g, " ").trim(),
@@ -12408,7 +12409,7 @@ export function runSelfTest({
       assert.equal(s802NestedScan.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
       const s802TailT0 = performance.now();
       const s802TailRes = maskTailwindQuotedContentPreservingLines("content-[ ".repeat(16_000) + "content-[x] outline-none");
-      assert.ok(performance.now() - s802TailT0 < 5000, "S8-02: 16k unclosed content-[ + trailing content-[x] finishes in <5000ms");
+      assert.ok(performance.now() - s802TailT0 < budgetMs(5000), "S8-02: 16k unclosed content-[ + trailing content-[x] finishes in <5000ms");
       assert.equal(s802TailRes.slice(-24).trim(), "outline-none", "S8-02: trailing content-[x] after 16k unclosed content-[ still masks");
 
       // S8-06: splitTwColonSegmentsRaw skips outside-quote \ escapes
@@ -12531,7 +12532,7 @@ export function runSelfTest({
       const s810Proj = projectMdxAsAstro(s810MixedUnclosed);
       const s810Elapsed = performance.now() - s810PerfT0;
       assert.equal(s810Proj.length, s810MixedUnclosed.length);
-      assert.ok(s810Elapsed < 5000, `S8-10: 30k unclosed <code> + trailing valid <code> must finish in <5000ms (got ${s810Elapsed.toFixed(1)}ms)`);
+      assert.ok(s810Elapsed < budgetMs(5000), `S8-10: 30k unclosed <code> + trailing valid <code> must finish in <5000ms (got ${s810Elapsed.toFixed(1)}ms)`);
       assert.deepEqual(scanUiContent(s810MixedUnclosed, "s810-tail.mdx", { tier: "floor" }).active, [], "S8-10: trailing closed <code> after unclosed <code> still masks");
 
       // S8-20: namedColorsInValue skips unquoted \ escapes inside skipBalanced and outer loop
@@ -12744,7 +12745,7 @@ export function runSelfTest({
       const s916Bad = isDynamicColorFnMatchTokenized(s916Match, s916Raw);
       const s916Elapsed = performance.now() - s916T0;
       assert.equal(s916Bad.tokenized, false, "S9-16: 2000 chained ternaries ending in literal 255, 0, 0 must detect untokenized color");
-      assert.ok(s916Elapsed <= 5000, `S9-16: 2000 chained ternaries must complete in <= 5000ms (got ${s916Elapsed.toFixed(1)}ms)`);
+      assert.ok(s916Elapsed <= budgetMs(5000), `S9-16: 2000 chained ternaries must complete in <= 5000ms (got ${s916Elapsed.toFixed(1)}ms)`);
 
       const s916TokExpr = Array.from({ length: 2000 }, (_, i) => `c${i} ? "var(--r), var(--g), var(--b)"`).join(" : ") + ' : "var(--r2), var(--g2), var(--b2)"';
       const s916TokRaw = `rgb(\${${s916TokExpr}})`;

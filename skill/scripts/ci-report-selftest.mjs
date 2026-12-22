@@ -17,6 +17,7 @@ import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   CI_REPORT_MODULE_URL,
@@ -4499,7 +4500,7 @@ export function runSelfTest({
       const wsOut = stripCommentsPreservingLines(" ".repeat(16000), { filePath: "a.ts" });
       const wsMs = performance.now() - tWs;
       assert.equal(wsOut.length, 16000, "R106 A4-M1: whitespace length must be preserved");
-      assert.ok(wsMs < 200, `R106 A4-M1: whitespace scan must be linear (< 200ms), took ${wsMs.toFixed(1)}ms`);
+      assert.ok(wsMs < budgetMs(200), `R106 A4-M1: whitespace scan must be linear (< 200ms), took ${wsMs.toFixed(1)}ms`);
 
       // C4: window slicing, the recent-results cache, the ASCII whitespace test and the bounded `//` search match the plain versions
       {
@@ -4577,7 +4578,7 @@ export function runSelfTest({
       const tRec = performance.now();
       scanMarkupContexts("<T>(x)=>".repeat(24) + "</T>", { filePath: "a.tsx" });
       const recMs = performance.now() - tRec;
-      assert.ok(recMs < 200, `R106 A4-M2: repeated <T>(x)=> scan must not blow up (< 200ms), took ${recMs.toFixed(1)}ms`);
+      assert.ok(recMs < budgetMs(200), `R106 A4-M2: repeated <T>(x)=> scan must not blow up (< 200ms), took ${recMs.toFixed(1)}ms`);
 
       // A4-L1: <script lang="tsx"> inside SFC must report inCodeContext() === true
       const r106Sfc1 = "<script lang=\"tsx\">\nfoo()\n'90s \\\n  // keep'; const secret = '#123456';\n</script>";
@@ -5436,7 +5437,7 @@ export function runSelfTest({
         const attr60 = "const x = (" + "<a b={".repeat(60) + "1" + "}/>".repeat(60) + ");";
         const attr60Start = Date.now();
         assert.equal(scanMarkupContexts(stripCommentsPreservingLines(attr60, { filePath: "A.tsx" }), { filePath: "A.tsx" }).openTags.length, 60, "C1: 60 nested JSX attribute expressions scan");
-        assert.ok(Date.now() - attr60Start < 5000, "C1: nested JSX attribute expressions must scan in polynomial time");
+        assert.ok(Date.now() - attr60Start < budgetMs(5000), "C1: nested JSX attribute expressions must scan in polynomial time");
         const deepAttr = "<a b={".repeat(300) + "1" + "}/>".repeat(300);
         assert.throws(() => findBalancedDelimEndSimple(`(${deepAttr})`, 0, "(", ")", true), { code: "DSAF_TOO_DEEP" }, "C1: nested JSX attribute expressions stop at the limit");
       }
@@ -7987,12 +7988,12 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         stripCommentsPreservingLines(srcTxt, { filePath: ext });
-        assert.ok(performance.now() - t0 < 2500, `R15-SEC-H1: 2k-attr ${ext} stripCommentsPreservingLines must finish in <2500ms`);
+        assert.ok(performance.now() - t0 < budgetMs(2500), `R15-SEC-H1: 2k-attr ${ext} stripCommentsPreservingLines must finish in <2500ms`);
       }
       const attr16k = `<div ${'a="1" '.repeat(16000)}/>`;
       const tCtx0 = performance.now();
       const ctx16k = scanMarkupContexts(attr16k, { filePath: "Test.html" });
-      assert.ok(performance.now() - tCtx0 < 2500, "R15-SEC-H1: 16k-attr scanMarkupContexts must finish in <2500ms");
+      assert.ok(performance.now() - tCtx0 < budgetMs(2500), "R15-SEC-H1: 16k-attr scanMarkupContexts must finish in <2500ms");
       assert.equal(ctx16k.openTags.length, 1);
 
       // R16-ENG-H1 + R16-SEC-H3 + R16-ENG-M1 + R16-SEC-M2 + R16-SEC-M6 regressions & perf bounds
@@ -8003,18 +8004,18 @@ export function runSelfTest({
       const bang2k = "const f = () => " + "(a)! / 2 + ".repeat(2000) + "1;\n";
       const tBang = performance.now();
       stripCommentsPreservingLines(bang2k, { filePath: "Bang2k.tsx" });
-      assert.ok(performance.now() - tBang < 2500, "R16-SEC-H3: 2k (a)! / 2 must finish in <2500ms");
+      assert.ok(performance.now() - tBang < budgetMs(2500), "R16-SEC-H3: 2k (a)! / 2 must finish in <2500ms");
 
       const gen2k = "export const g = " + "<T>(x: T) => x;\n".repeat(2000);
       const tGen = performance.now();
       const gen2kCtx = scanMarkupContexts(gen2k, { filePath: "Gen2k.tsx" });
-      assert.ok(performance.now() - tGen < 2500, "R16-SEC-H3: 2k <T>(x: T) => x must finish in <2500ms");
+      assert.ok(performance.now() - tGen < budgetMs(2500), "R16-SEC-H3: 2k <T>(x: T) => x must finish in <2500ms");
       assert.equal(gen2kCtx.openTags.length, 0);
 
       const nestedExpr2k = `<div prop={${"<span ".repeat(1)}${"data-a='1' ".repeat(2000)}/>}/>`;
       const tExpr2k = performance.now();
       stripCommentsPreservingLines(nestedExpr2k, { filePath: "Expr2k.tsx" });
-      assert.ok(performance.now() - tExpr2k < 2500, "R16-SEC-H3/M1: 2k attrs inside JSX attr expr must finish in <2500ms");
+      assert.ok(performance.now() - tExpr2k < budgetMs(2500), "R16-SEC-H3/M1: 2k attrs inside JSX attr expr must finish in <2500ms");
 
       const deepUnclosed = "<a b={".repeat(60) + "'1'";
       assert.deepEqual(classifyOpenMarkupEnd(deepUnclosed), { inChildren: false, inOpenTagAttr: false }, "R16-SEC-H3: depth>=32 classifyOpenMarkupEnd bounded");
@@ -8025,7 +8026,7 @@ export function runSelfTest({
       extractImportantStyleSurfacePreservingLines(styleBig, false, { filePath: "BigStyle.vue", markupCtx: surfCtx });
       maskProseAndDocStringsPreservingLines(styleBig, { filePath: "BigStyle.vue", markupCtx: surfCtx });
       computeMarkupJsOuterStringSpans(styleBig, { filePath: "BigStyle.vue", isMarkupSfc: true }, surfCtx);
-      assert.ok(performance.now() - tSurf < 2500, "R16-SEC-M2: surface/mask/span helpers on 3k-attr tag must finish in <2500ms");
+      assert.ok(performance.now() - tSurf < budgetMs(2500), "R16-SEC-M2: surface/mask/span helpers on 3k-attr tag must finish in <2500ms");
 
       assert.equal(denseOneLine("hi\u001b[31m\u009b!"), "hi\\x1b[31m\\x9b!", "R16-SEC-M6: denseOneLine escapes ANSI and C1");
       assert.equal(denseOneLine({ msg: "ok\u007f\u009b" }), '{"msg":"ok\\x7f\\x9b"}', "R16-SEC-M6: denseOneLine escapes DEL/C1 inside objects");
@@ -8036,18 +8037,18 @@ export function runSelfTest({
       const tSel0 = performance.now();
       assert.equal(isTokenDefinitionHeader("html" + ".dark".repeat(40_000) + "!"), false);
       stripTokenBlocksPreservingLines(badSel);
-      assert.ok(performance.now() - tSel0 < 2500, "R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE must run in linear time");
+      assert.ok(performance.now() - tSel0 < budgetMs(2500), "R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE must run in linear time");
 
       // R17-SEC-H3: hasCloseTagInSameScope stays bounded/linear on repeated <A>()=>1 before </A> and distinct closed tags
       const repGenWithClose = "const f = <A>()=>1;\n".repeat(2000) + "</A>";
       const tRep0 = performance.now();
       scanMarkupContexts(repGenWithClose, { filePath: "RepGenClose.tsx" });
-      assert.ok(performance.now() - tRep0 < 2500, "R17-SEC-H3: 2k <A>()=>1 + trailing </A> must finish in <2500ms");
+      assert.ok(performance.now() - tRep0 < budgetMs(2500), "R17-SEC-H3: 2k <A>()=>1 + trailing </A> must finish in <2500ms");
 
       const repDistinct = Array.from({ length: 2000 }, (_, i) => `const f${i} = <T${i}>()=>1; </T${i}>`).join("\n");
       const tDist0 = performance.now();
       scanMarkupContexts(repDistinct, { filePath: "RepDistinct.tsx" });
-      assert.ok(performance.now() - tDist0 < 2500, "R17-SEC-H3: 2k distinct <Ti>()=>1 </Ti> must finish in <2500ms");
+      assert.ok(performance.now() - tDist0 < budgetMs(2500), "R17-SEC-H3: 2k distinct <Ti>()=>1 </Ti> must finish in <2500ms");
 
       // R17-SEC-M1: CSS-in-JS span lookups stay fast with 4k openTags + 4k styled templates
       const cssInJsBig = '<div a="1" />'.repeat(4000) + " const x = styled.div`color:red`;".repeat(4000);
@@ -8056,19 +8057,19 @@ export function runSelfTest({
       const tplRanges = findCssInJsTemplateRanges(cssInJsBig, bigMarkupCtx, { filePath: "BigCssInJs.tsx" });
       assert.equal(tplRanges.length, 4000);
       blankStyledTemplateCustomPropsPreservingLines(cssInJsBig, bigMarkupCtx, { filePath: "BigCssInJs.tsx" });
-      assert.ok(performance.now() - tCssInJs0 < 2500, "R17-SEC-M1: 4k tags + 4k styled templates must finish in <2500ms");
+      assert.ok(performance.now() - tCssInJs0 < budgetMs(2500), "R17-SEC-M1: 4k tags + 4k styled templates must finish in <2500ms");
 
       // R18-SEC-H1 + R18-SEC-H2 + R18-ENG-M3 regressions
       const attrsNested = "(".repeat(16_000) + "() => (" + "(".repeat(16_000) + '{ style: { color: "#112233" } }' + ")".repeat(16_000) + ")" + ")".repeat(16_000);
       const tAttr0 = performance.now();
       const attrSpans = extractStyledAttrsStyleValueSpans(attrsNested, 0, attrsNested.length);
-      assert.ok(performance.now() - tAttr0 < 2500, "R18-SEC-H1: 16k nested parens in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tAttr0 < budgetMs(2500), "R18-SEC-H1: 16k nested parens in extractStyledAttrsStyleValueSpans must finish in <2500ms");
       assert.equal(attrSpans.length, 1);
 
       const unclosedGen = "<T>(\n".repeat(8000);
       const tUnclosed0 = performance.now();
       scanMarkupContexts(unclosedGen, { filePath: "UnclosedGen.tsx" });
-      assert.ok(performance.now() - tUnclosed0 < 2500, "R18-SEC-H2: 8k unclosed <T>( must finish in <2500ms");
+      assert.ok(performance.now() - tUnclosed0 < budgetMs(2500), "R18-SEC-H2: 8k unclosed <T>( must finish in <2500ms");
 
       const malOffRes = applyIgnores(
         [],
@@ -8090,23 +8091,23 @@ export function runSelfTest({
         ") as any".repeat(4000);
       const tCastAttrs = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(castInterleavedAttrs, 0, castInterleavedAttrs.length).length, 1);
-      assert.ok(performance.now() - tCastAttrs < 2500, "R19-SEC-H2: 4k interleaved (...) as any in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tCastAttrs < budgetMs(2500), "R19-SEC-H2: 4k interleaved (...) as any in extractStyledAttrsStyleValueSpans must finish in <2500ms");
 
       const castPropKey = "[" + "(".repeat(4000) + '"color"' + ") as any".repeat(4000) + "]";
       const tPropKey = performance.now();
       assert.equal(unwrapStaticJsPropKey(castPropKey), "color", "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must unwrap to color");
-      assert.ok(performance.now() - tPropKey < 2500, "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must finish in <2500ms");
+      assert.ok(performance.now() - tPropKey < budgetMs(2500), "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must finish in <2500ms");
 
       const unclosedJsxAttrs = "(0" + ",<a>".repeat(4000) + ")";
       const tUnclosedJsx = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(unclosedJsxAttrs, 0, unclosedJsxAttrs.length).length, 0);
-      assert.ok(performance.now() - tUnclosedJsx < 2500, "R19-SEC-M1: 4k unclosed ,<a> in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tUnclosedJsx < budgetMs(2500), "R19-SEC-M1: 4k unclosed ,<a> in extractStyledAttrsStyleValueSpans must finish in <2500ms");
 
       // R20-SEC-M2: 5k-arm ternary chain in extractStyledAttrsStyleValueSpans without RangeError
       const ternaryAttrs5k = "a ? {} : ".repeat(5000) + "{ style: { color: '#ff00aa' } }";
       const tTernAttrs = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(ternaryAttrs5k, 0, ternaryAttrs5k.length).length, 1);
-      assert.ok(performance.now() - tTernAttrs < 2500, "R20-SEC-M2: 5k ternary arms in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tTernAttrs < budgetMs(2500), "R20-SEC-M2: 5k ternary arms in extractStyledAttrsStyleValueSpans must finish in <2500ms");
 
       // R20-ENG-M1 + R20-ENG-L1: applyIgnores stamps post-profile/ruleSet tier on waived entries and respects off rules for waiver meta
       const r20WaiveWcag = applyIgnores(
@@ -8159,7 +8160,7 @@ export function runSelfTest({
       const tParseIg0 = performance.now();
       const parsed2500 = parseInlineIgnores(jsx2500, { filePath: "ManyJsx.tsx" });
       assert.equal(parsed2500.length, 1);
-      assert.ok(performance.now() - tParseIg0 < 2500, "R21-SEC-M2: 2.5k JSX comment containers must parse in <2500ms");
+      assert.ok(performance.now() - tParseIg0 < budgetMs(2500), "R21-SEC-M2: 2.5k JSX comment containers must parse in <2500ms");
 
       const deepStyleJsx = `<div style={${"`${".repeat(80)}1${"}`".repeat(80)}} />{/* dsaf-ignore dsaf/off-grid-spacing -- bounded */}\n`;
       assert.equal(parseInlineIgnores(deepStyleJsx, { filePath: "DeepStyle.tsx" }).length, 1, "R21-SEC-M1: deep nested template style expr does not overflow");
@@ -8236,7 +8237,7 @@ export function runSelfTest({
       const r23JsDirs = parseInlineIgnores(r23JsStacked, { filePath: "R23JsStack.tsx" });
       const r23SingleDirs = parseInlineIgnores(r23SingleLine, { filePath: "R23Line.tsx" });
       const r23VueDirs = parseInlineIgnores(r23CssStacked, { filePath: "R23Scope.vue" });
-      assert.ok(performance.now() - tR23Parse < 5000, "R23-SEC-M1: 4x 8k container parseInlineIgnores must finish in <5000ms");
+      assert.ok(performance.now() - tR23Parse < budgetMs(5000), "R23-SEC-M1: 4x 8k container parseInlineIgnores must finish in <5000ms");
       assert.equal(r23JsxDirs[0]?.targetLine, 8004, "R23-SEC-M1: stacked JSX ignores must point to <span /> line");
       assert.equal(r23JsDirs[0]?.targetLine, 8001, "R23-SEC-M1: stacked JS comments must point to const line");
       assert.equal(r23SingleDirs.length, 8000, "R23-SEC-M1: single-line 8k JSX containers must all parse");
@@ -8254,7 +8255,7 @@ export function runSelfTest({
       const tR24Scoped = performance.now();
       const r24CssDirs = parseInlineIgnores(r24SingleCss, { filePath: "R24Css.tsx" });
       const r24StyleDirs = parseInlineIgnores(r24SingleStyle, { filePath: "R24Style.tsx" });
-      assert.ok(performance.now() - tR24Scoped < 2500, "R24-SEC-M1: single-line scoped css`` (8k) + style='' (4k) must finish in <2500ms");
+      assert.ok(performance.now() - tR24Scoped < budgetMs(2500), "R24-SEC-M1: single-line scoped css`` (8k) + style='' (4k) must finish in <2500ms");
       assert.equal(r24CssDirs.length, 8000, "R24-SEC-M1: single-line css`` 8k directives must all parse");
       assert.equal(r24StyleDirs.length, 4000, "R24-SEC-M1: single-line style='' 4k directives must all parse");
     }
@@ -8539,16 +8540,16 @@ export function runSelfTest({
       // #97: maskCssUrlsPreservingLines stays O(N) linear on repeated unclosed url(
       const tUrl0 = performance.now();
       maskCssUrlsPreservingLines("url(".repeat(15_000));
-      assert.ok(performance.now() - tUrl0 < 1000, "#97: unclosed url( must scan in linear time (<1000ms)");
+      assert.ok(performance.now() - tUrl0 < budgetMs(1000), "#97: unclosed url( must scan in linear time (<1000ms)");
 
       // C3-01: scanCommentsPreservingLinesCore stays O(N) on unclosed url( / unclosed ${ interpolation
       const tC301a = performance.now();
       assert.deepEqual(parseInlineIgnores("url(".repeat(10_000), { filePath: "a.css" }), [], "C3-01: repeated unclosed url( emits no waivers");
-      assert.ok(performance.now() - tC301a < 5000, "C3-01: 10k unclosed url( must scan in linear time (<5000ms)");
+      assert.ok(performance.now() - tC301a < budgetMs(5000), "C3-01: 10k unclosed url( must scan in linear time (<5000ms)");
 
       const tC301b = performance.now();
       assert.deepEqual(parseInlineIgnores("(url(${".repeat(5_000), { filePath: "a.scss" }), [], "C3-01: repeated unclosed url(${ emits no waivers");
-      assert.ok(performance.now() - tC301b < 5000, "C3-01: 5k unclosed url(${ must scan in linear time (<5000ms)");
+      assert.ok(performance.now() - tC301b < budgetMs(5000), "C3-01: 5k unclosed url(${ must scan in linear time (<5000ms)");
 
       const tC301c = performance.now();
       assert.deepEqual(
@@ -8556,7 +8557,7 @@ export function runSelfTest({
         [],
         "C3-01: nested balanced ${} without closing ) must scan in linear time"
       );
-      assert.ok(performance.now() - tC301c < 5000, "C3-01: 5k balanced url(${...} without ) must scan in linear time (<5000ms)");
+      assert.ok(performance.now() - tC301c < budgetMs(5000), "C3-01: 5k balanced url(${...} without ) must scan in linear time (<5000ms)");
 
       assert.equal(
         parseInlineIgnores(
@@ -8711,7 +8712,7 @@ export function runSelfTest({
         const strippedPerf = stripCssCommentsInTemplatePreservingLines(perfHtmlCmtInput);
         const blankedPerf1 = blankStyledTemplateCustomPropsPreservingLines(perfHtmlCmtInput);
         const elapsed1 = Date.now() - t0;
-        assert.equal(elapsed1 <= 5000, true, `C6-02/S6-01: nested styled(\`\${ + unclosed <!-- took ${elapsed1}ms (> 5000ms)`);
+        assert.equal(elapsed1 <= budgetMs(5000), true, `C6-02/S6-01: nested styled(\`\${ + unclosed <!-- took ${elapsed1}ms (> 5000ms)`);
         assert.equal(strippedPerf, perfHtmlCmtInput);
         assert.equal(blankedPerf1, perfHtmlCmtInput);
 
@@ -8720,7 +8721,7 @@ export function runSelfTest({
         const blankedPerf2 = blankStyledTemplateCustomPropsPreservingLines(perfDivInput);
         const strippedPerf2 = stripCssCommentsInTemplatePreservingLines(perfDivInput);
         const elapsed2 = Date.now() - t1;
-        assert.equal(elapsed2 <= 5000, true, `C6-02/S6-02: nested styled(\`\${ + unclosed <div> took ${elapsed2}ms (> 5000ms)`);
+        assert.equal(elapsed2 <= budgetMs(5000), true, `C6-02/S6-02: nested styled(\`\${ + unclosed <div> took ${elapsed2}ms (> 5000ms)`);
         assert.equal(blankedPerf2, perfDivInput);
         assert.equal(strippedPerf2, perfDivInput);
 
@@ -8735,7 +8736,7 @@ export function runSelfTest({
         const tImp0 = Date.now();
         const perfImpOut = extractImportantStyleSurfacePreservingLines(perfImpInput, false, { filePath: "a.tsx" });
         const elapsedImp = Date.now() - tImp0;
-        assert.equal(elapsedImp < 5000, true, `C7-01: 8000x unclosed styled.div\`\${ took ${elapsedImp}ms (>= 5000ms)`);
+        assert.equal(elapsedImp < budgetMs(5000), true, `C7-01: 8000x unclosed styled.div\`\${ took ${elapsedImp}ms (>= 5000ms)`);
         assert.doesNotMatch(perfImpOut, /!important/, "C7-01: comment // !important before 8000x unclosed styled.div`${ must remain stripped");
 
         const nestedAfterUnclosed = 'const A = styled.div`${unclosed;\nconst B = styled.div`color: red !important;`;';

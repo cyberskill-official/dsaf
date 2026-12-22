@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   DESIGN_MD_MODULE_URL,
@@ -516,7 +517,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const tBomb = performance.now();
       const bombAudit = auditDesignMd(bombMdPath);
       assert.equal(bombAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tBomb < 2500, "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <2500ms");
+      assert.ok(performance.now() - tBomb < budgetMs(2500), "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <2500ms");
 
       const hopCyclePath = join(scratch, "object-hop-cycle.md");
       writeFileSync(
@@ -569,7 +570,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const tRedos0 = performance.now();
       const redosAudit = auditDesignMd(redosMdPath);
       assert.equal(redosAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tRedos0 < 2500, "R8-SEC-H3: adversarial Markdown lines must parse in <2500ms");
+      assert.ok(performance.now() - tRedos0 < budgetMs(2500), "R8-SEC-H3: adversarial Markdown lines must parse in <2500ms");
 
       // R9-SEC-H2: Repeated unclosed Markdown links `[a](` must stay O(N) during default validation
       const unclosedLinksPath = join(scratch, "r9-links.md");
@@ -580,7 +581,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const tLnk0 = performance.now();
       const lnkAudit = auditDesignMd(unclosedLinksPath);
       assert.equal(lnkAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tLnk0 < 2500, "R9-SEC-H2: repeated unclosed `[a](` links must scan linearly in <2500ms");
+      assert.ok(performance.now() - tLnk0 < budgetMs(2500), "R9-SEC-H2: repeated unclosed `[a](` links must scan linearly in <2500ms");
 
       // R9-SEC-H5: Deep YAML flow arrays & deep indented block mappings must not overflow the call stack
       const deepFlowParsed = parseDesignMd(`---\ntokens: ${"[".repeat(5000)}1${"]".repeat(5000)}\n---\n# Flow\n`);
@@ -596,7 +597,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(hexParensMd, `---\nname: ReDoS2\n---\n# Colors\n${"foo ( ".repeat(15_000)}#ffffff\n`);
       const tHex0 = performance.now();
       auditDesignMd(hexParensMd);
-      assert.ok(performance.now() - tHex0 < 2500, "R12-SEC-M6: repeated `foo (` + #hex must scan in <2500ms");
+      assert.ok(performance.now() - tHex0 < budgetMs(2500), "R12-SEC-M6: repeated `foo (` + #hex must scan in <2500ms");
 
       // R12-SEC-M7: Unbounded Levenshtein CPU DoS on many long unresolved alias refs must stay bounded (<250ms)
       const levLines = ["---", "colors:"];
@@ -608,7 +609,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(levMd, levLines.join("\n"));
       const tLev0 = performance.now();
       auditDesignMd(levMd);
-      assert.ok(performance.now() - tLev0 < 2500, "R12-SEC-M7: many unresolved alias refs must finish within bounded Levenshtein budget (<2500ms)");
+      assert.ok(performance.now() - tLev0 < budgetMs(2500), "R12-SEC-M7: many unresolved alias refs must finish within bounded Levenshtein budget (<2500ms)");
 
       // R12-SEC-M9: exportDesignMd & diffDesignMd must refuse > 5 MB files
       const bigDm = join(scratch, "r12-big-DESIGN.md");
@@ -624,14 +625,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       parseDesignMd(readDesignMdBounded(redosHeadMd));
       fixSectionOrder(readDesignMdBounded(redosHeadMd));
       auditDesignMd(redosHeadMd);
-      assert.ok(performance.now() - tHead0 < 2500, "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
+      assert.ok(performance.now() - tHead0 < budgetMs(2500), "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
 
       // R13: the YAML sequence-indicator check before a quote must be linear; the nested-quantifier form took
       // ~16 s at 26 repetitions of "-  " before "x - 'y'".
       const redosYamlText = `---\ncolors:\n  ${"-  ".repeat(40)}x - 'y'\n---\n\n## Colors\n`;
       const tYaml0 = performance.now();
       parseDesignMd(redosYamlText);
-      assert.ok(performance.now() - tYaml0 < 500, "R13: repeated '-  ' YAML list prefix before a quote must parse in well under a second");
+      assert.ok(performance.now() - tYaml0 < budgetMs(500), "R13: repeated '-  ' YAML list prefix before a quote must parse in well under a second");
     }
 
     // Reference-linter parity: component textColor/backgroundColor contrast, missing primary, and --spec-only.
@@ -1428,7 +1429,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const flowMs = performance.now() - tFlow0;
       assert.equal(flowParsed.frontmatter.tokens.length, 8000, "S8-13: multiline flow list must parse all 8000 items");
       assert.equal(flowParsed.frontmatter.tokens[7999], "v7999");
-      assert.ok(flowMs < 5000, `S8-13: N=8000 multiline YAML flow list must parse in <5000ms (got ${flowMs.toFixed(1)}ms)`);
+      assert.ok(flowMs < budgetMs(5000), `S8-13: N=8000 multiline YAML flow list must parse in <5000ms (got ${flowMs.toFixed(1)}ms)`);
 
       // S8-14: nested ```yaml inside outer ````markdown / ~~~markdown fences must be ignored
       const nestedFencePath = join(scratch, "s814-nested-fence-DESIGN.md");

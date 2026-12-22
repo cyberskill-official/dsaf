@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { splitTopLevelCommas } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   FIGMA_DIFF_MODULE_URL,
@@ -5286,7 +5287,7 @@ spacing:
       const tStr = performance.now();
       const loadedStrBomb = loadDefinedTokens(join(bombDir, "str-bomb.tokens.json"));
       assert.ok(loadedStrBomb.size > 0);
-      assert.ok(performance.now() - tStr < 2500, "R7-SEC-H3: string expansion bomb must be length-bounded without OOM");
+      assert.ok(performance.now() - tStr < budgetMs(2500), "R7-SEC-H3: string expansion bomb must be length-bounded without OOM");
 
       const ptrDag = { t0: { $type: "shadow", $value: { sub: "#1d4ed8" } } };
       for (let i = 1; i <= 25; i++) {
@@ -5299,7 +5300,7 @@ spacing:
       const tPtr = performance.now();
       const loadedPtrDag = loadDefinedTokens(join(bombDir, "ptr-dag.tokens.json"));
       assert.ok(loadedPtrDag.size > 0);
-      assert.ok(performance.now() - tPtr < 2500, "R7-SEC-H3: 25-level binary $ref subpath DAG must complete linearly with memoization");
+      assert.ok(performance.now() - tPtr < budgetMs(2500), "R7-SEC-H3: 25-level binary $ref subpath DAG must complete linearly with memoization");
 
       // R9-SEC-H6: Deep alias chains (DTCG/REST) and deeply nested template interpolations must not stack-overflow
       const chain15k = {};
@@ -5343,10 +5344,10 @@ spacing:
       // R10-SEC-H3 & R10-SEC-M8: unbalanced light-dark(/rgb( stay linear, deep light-dark( never RangeErrors
       const tUnbLd = performance.now();
       assert.equal(typeof normalizeValue("light-dark(".repeat(20_000), "dark"), "string");
-      assert.ok(performance.now() - tUnbLd < 2500, "R10-SEC-H3: 20k unbalanced light-dark( must finish in <2500ms");
+      assert.ok(performance.now() - tUnbLd < budgetMs(2500), "R10-SEC-H3: 20k unbalanced light-dark( must finish in <2500ms");
       const tUnbRgb = performance.now();
       assert.equal(typeof normalizeValue(`calc(${"rgb(".repeat(8_000)}`, "light"), "string");
-      assert.ok(performance.now() - tUnbRgb < 2500, "R10-SEC-M8: 8k unbalanced rgb( must finish in <2500ms");
+      assert.ok(performance.now() - tUnbRgb < budgetMs(2500), "R10-SEC-M8: 8k unbalanced rgb( must finish in <2500ms");
       const deepLdExpr = `${"light-dark(#111111, ".repeat(5000)}#222222${")".repeat(5000)}`;
       assert.doesNotThrow(() => resolveEmbeddedLightDark(deepLdExpr, "dark"), "R10-SEC-H3: 5k-nested light-dark must not throw RangeError");
 
@@ -5393,7 +5394,7 @@ spacing:
       );
       const tCc0 = performance.now();
       scanCodeConnect(ccBombDir);
-      assert.ok(performance.now() - tCc0 < 2500, "R14-SEC-M2: nested figma.connect/export default must scan linearly (<2500ms)");
+      assert.ok(performance.now() - tCc0 < budgetMs(2500), "R14-SEC-M2: nested figma.connect/export default must scan linearly (<2500ms)");
 
       // R14-SEC-M3: directory-symlink containment bypass for --design-md must be rejected
       const outDirDm = join(scratch, "r14-out-dm-dir");
@@ -5432,7 +5433,7 @@ spacing:
       );
       const tCycRest0 = performance.now();
       const loadedCycRest = loadFigmaVariables(cycRestPath);
-      assert.ok(performance.now() - tCycRest0 < 5000, "R15-SEC-M1: 15k REST alias chain into cycle must finish in <5000ms");
+      assert.ok(performance.now() - tCycRest0 < budgetMs(5000), "R15-SEC-M1: 15k REST alias chain into cycle must finish in <5000ms");
       assert.equal(loadedCycRest.variables.size, 0, "R15-SEC-M1: cyclic alias chain must resolve 0 concrete tokens");
 
       // R15-SEC-M2: 20k unclosed figma.connect< and 20k figma.connect<T> without ( stay linear (<1000ms)
@@ -5444,7 +5445,7 @@ spacing:
       );
       const tAngle0 = performance.now();
       const ccAngleRes = scanCodeConnect(ccAngleDir);
-      assert.ok(performance.now() - tAngle0 < 5000, "R15-SEC-M2: 20k unclosed/non-call figma.connect generics must finish in <5000ms");
+      assert.ok(performance.now() - tAngle0 < budgetMs(5000), "R15-SEC-M2: 20k unclosed/non-call figma.connect generics must finish in <5000ms");
       assert.ok(ccAngleRes.mappedComponents.includes("Button"), "R15-SEC-M2: legitimate generic figma.connect<Props>(Button) must still map");
 
       // R15-SEC-L2: external repo with its own .git behind symlink must still be refused
@@ -5497,7 +5498,7 @@ spacing:
       );
       const tMm0 = performance.now();
       const loadedMm = loadFigmaVariables(mmRestPath);
-      assert.ok(performance.now() - tMm0 < 5000, "R15-SEC-H2: 5600x3000 cross-collection alias chain must finish in <5000ms without Map OOM");
+      assert.ok(performance.now() - tMm0 < budgetMs(5000), "R15-SEC-H2: 5600x3000 cross-collection alias chain must finish in <5000ms without Map OOM");
       assert.equal(loadedMm.variables.get("custom-5599.c.mm-entry"), "#1d4ed8", "R15-SEC-H2: all 5600 modes must resolve to target color");
 
       const twoModePath = join(bombDir, "rest-multimode-branch.json");
@@ -5541,14 +5542,14 @@ spacing:
       }
       const tProp0 = performance.now();
       propagateModeAffectedTokens(chainOut, chainAliases, chainComps);
-      assert.ok(performance.now() - tProp0 < 5000, "R16-SEC-H1: 2000-node alias chain mode propagation must finish in <5000ms");
+      assert.ok(performance.now() - tProp0 < budgetMs(5000), "R16-SEC-H1: 2000-node alias chain mode propagation must finish in <5000ms");
       assert.equal(chainAliases.get("dark.t_1999"), "t_1998", "R16-SEC-H1: 2000-node dark alias chain propagated");
 
       let deepObj = { $value: "#112233", $type: "color" };
       for (let i = 0; i < 300; i++) deepObj = { [`n_${i}`]: deepObj };
       const tDeep0 = performance.now();
       const deepOut = flattenGenericTokens(deepObj);
-      assert.ok(performance.now() - tDeep0 < 2500, "R16-SEC-H2: 300-deep nested token object must bound safely in <2500ms");
+      assert.ok(performance.now() - tDeep0 < budgetMs(2500), "R16-SEC-H2: 300-deep nested token object must bound safely in <2500ms");
       assert.ok(deepOut instanceof Map, "R16-SEC-H2: bounded flattenGenericTokens returns Map without RangeError");
 
       // R17-SEC-L5: resolveCssVarsInComposite output cap & single-file --tokens symlink rejection
@@ -6002,7 +6003,7 @@ spacing:
         writeFileSync(s411Css, `${":not(".repeat(8000)}{ --a: #112233; }\n@media (prefers-color-scheme: dark) {\n  :root:not(.light) { --fg: #f8fafc; }\n  .light { --fg: #0f172a; }\n}\n`);
         const tS411 = performance.now();
         const s411Def = loadDefinedTokens(s411Css);
-        assert.ok(performance.now() - tS411 < 5000, "S4-11: loadDefinedTokens must stay linear on 8k unclosed :not(");
+        assert.ok(performance.now() - tS411 < budgetMs(5000), "S4-11: loadDefinedTokens must stay linear on 8k unclosed :not(");
         assert.equal(s411Def.get("a"), "#112233");
         assert.equal(s411Def.__darkCssTokens.get("fg"), "#f8fafc", "S4-11 control: :not(.light) inside dark @media preserved while .light ignored");
 
@@ -6243,7 +6244,7 @@ spacing:
         );
         const tS7Dos = performance.now();
         const s7DosDef = loadDefinedTokens(s7DosCss);
-        assert.ok(performance.now() - tS7Dos < 5000, "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
+        assert.ok(performance.now() - tS7Dos < budgetMs(5000), "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
         assert.equal(s7DosDef.get("dos.b"), "#223344");
 
         // Round 8 Audit Fixes: S8-01 & S8-03
@@ -6263,7 +6264,7 @@ spacing:
         );
         const tS801 = performance.now();
         const s801Def = loadDefinedTokens(s801Css);
-        assert.ok(performance.now() - tS801 < 5000, "S8-01 perf: 4000-deep nested :where(:root) must stay linear without RangeError (<5000ms)");
+        assert.ok(performance.now() - tS801 < budgetMs(5000), "S8-01 perf: 4000-deep nested :where(:root) must stay linear without RangeError (<5000ms)");
         assert.equal(s801Def.get("s8.light.ok"), "#ffffff");
         assert.equal(s801Def.get("s8.d33.dark"), undefined, "S8-01: depth-33 :where(...:root.dark) must never leak into light root CSS");
         assert.equal(s801Def.__darkCssTokens?.get("s8.d33.dark"), "#abcdef", "S8-01: depth-33 :where(...:root.dark) routes to dark tokens");

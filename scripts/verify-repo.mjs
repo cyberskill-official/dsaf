@@ -1371,12 +1371,12 @@ function main() {
     console.error("ERROR: sync-claude-plugin.mjs --bogus must exit 2");
     process.exit(1);
   }
-  runNode(syncPluginPath, ["--check"]);
+  // plugins/dsaf/ is regenerated in the release commit only (the marketplace serves it from main, so it must hold
+  // released code): the release preflight in publish.yml runs `sync-claude-plugin.mjs --check`, not this suite.
   // The release script only runs at release time, so its own suite runs here: it covers how --release-notes
   // turns the Unreleased section into the section of the version being released.
   runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--self-test"]);
   runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--check"]);
-  runNode(join(REPO_ROOT, "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"));
   const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
   const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");
   for (const [label, p] of [["skill/resources/preview-shell.html", skillPreviewPath], ["docs/public/demo/preview-shell.html", docsPreviewPath]]) {

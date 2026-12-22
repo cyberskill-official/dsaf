@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { computeFileReceipt } from "./audit-diff.mjs";
 import { loadWaivers } from "./ci-report.mjs";
 import { installAgentHook } from "./dsaf-hook.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
@@ -1092,7 +1093,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       writeFileSync(join(docDosRepo, "_ds_bundle.js"), `/* @ds-bundle: {${" ".repeat(50000)}\n`);
       const tDocDos = performance.now();
       runDoctor(docDosRepo, { cachePath: cacheUp, offline: true });
-      assert.ok(performance.now() - tDocDos < 2500, "R7-SEC-M2: doctor regexes must execute in linear time without ReDoS");
+      assert.ok(performance.now() - tDocDos < budgetMs(2500), "R7-SEC-M2: doctor regexes must execute in linear time without ReDoS");
     }
 
     // mcp_stale_config: a dsaf entry left in ~/.codex/mcp.json (Codex reads config.toml) or an old Antigravity path
@@ -2062,7 +2063,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(dDos, ".github/workflows/ci.yml"), `run: ${"@other/".repeat(5000)}dsaf${"\\".repeat(20000)} nope\n`);
         const tCmd0 = performance.now();
         const dosRes = runDoctor(dDos, { offline: true });
-        assert.ok(performance.now() - tCmd0 < 2500, "C6-05: doctor command matchers must run in linear time");
+        assert.ok(performance.now() - tCmd0 < budgetMs(2500), "C6-05: doctor command matchers must run in linear time");
         assert.equal(dosRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN");
         assert.equal(dosRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN");
       }

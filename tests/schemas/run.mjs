@@ -8,7 +8,7 @@
  * `golden/<case>.json` (paths, temp dir and package version masked).
  *
  *   UPDATE_GOLDEN=1      rewrite the golden files instead of comparing
- *   DSAF_SCHEMA_SLOW=1   also run the slow cases (`dsaf integrity --json` re-runs every self-test, about 2 minutes)
+ *   DSAF_SCHEMA_SLOW=1   also run the slow cases (`dsaf integrity --json` re-runs every self-test, about 3 minutes)
  *   NODE_PATH=...        if `playwright` resolves, the browser cases run; if `ajv` resolves, every output is cross-checked with it
  */
 import assert from "node:assert/strict";
