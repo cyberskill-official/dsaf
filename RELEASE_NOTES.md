@@ -4,6 +4,18 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Behaviour change
+
+- `dsaf runtime`, `dsaf inspect` and the browser part of `dsaf check` and `dsaf audit` give each page 120 seconds. A page that has not finished by then is reported as not analysed and the run exits `3`; before, a page that blocked its main thread hung the run. Change the limit with `--target-timeout <seconds>` or `DSAF_TARGET_TIMEOUT`; `0` turns it off.
+- A browser that is installed but fails to start exits `3` instead of `2`. A browser that is not installed still exits `2`.
+- `dsaf runtime` runs axe-core on pages with a strict Content-Security-Policy, so such a page can show findings that were hidden before. If axe-core cannot run on a page, its checks are listed under `needsReview` with `coverageStatus: "partial"` instead of failing the run with `axe/axe-execution-error`.
+- In WebKit and Firefox, a page with a visible disabled control has `partial` coverage, because the disabled-hover check needs Chromium. Before, the check was skipped without a word.
+
+### Hardening and fixes
+
+- The keyboard-trap check works in WebKit on macOS.
+- The accuracy ratchets compare case by case, so a lost detection can no longer hide behind a gained one, and the ACT scorecard shows detections at Floor next to detections at any tier. A new field benchmark reports the precision of Floor findings on five open-source apps. The benchmark pages say which numbers are not a blind test and which competitor results cannot be reproduced.
+
 ## v2026.12.15 (2026-12-19)
 
 ### Fixes
