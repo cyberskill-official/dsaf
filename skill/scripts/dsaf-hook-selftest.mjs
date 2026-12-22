@@ -530,16 +530,16 @@ export function runSelfTest({
     }
     // Windows paths, as cmd.exe and as a POSIX shell are given them. Whether they exist is only known on Windows.
     for (const command of [
-      'node "C:\\Users\\First Last\\dsaf-hook.mjs" stdin --tier all',
-      "node C:\\Users\\x\\dsaf-hook.mjs stdin --tier all",
-      '"C:\\Program Files\\nodejs\\node.exe" --no-warnings "C:\\Users\\First Last\\dsaf-hook.mjs" stdin --tier all',
-      'node "C:\\Users\\First Last\\bin\\dsaf.mjs" hook stdin --tier all',
+      'node "D:\\Dev Tools\\dsaf-hook.mjs" stdin --tier all',
+      "node C:\\tools\\dsaf-hook.mjs stdin --tier all",
+      '"C:\\Program Files\\nodejs\\node.exe" --no-warnings "D:\\Dev Tools\\dsaf-hook.mjs" stdin --tier all',
+      'node "D:\\Dev Tools\\bin\\dsaf.mjs" hook stdin --tier all',
     ]) {
       assert.ok(isDsafHookCmd(command), command);
       assert.deepEqual(installOver(command, { trackLatest: true }).after, ["npx -y @cyberskill/dsaf hook stdin --tier all"], command);
       assert.match(installOver(command, { local: true }).after[0], /dsaf-hook\.mjs" stdin --tier all$/);
     }
-    assert.equal(parseDsafHooks("node C:\\Users\\x\\dsaf-hook.mjs stdin")[0].path, "C:\\Users\\x\\dsaf-hook.mjs");
+    assert.equal(parseDsafHooks("node C:\\tools\\dsaf-hook.mjs stdin")[0].path, "C:\\tools\\dsaf-hook.mjs");
     // Not understood: the entry stays, is named, and one that runs is added once.
     for (const command of [`node --max-old-space-size 4096 ${gone}/dsaf-hook.mjs stdin`, `npx tsx ${gone}/dsaf-hook.mjs stdin`]) {
       assert.deepEqual(installOver(command, {}), { after: [command, `npx -y ${now} hook stdin`], stuck: [command] });
