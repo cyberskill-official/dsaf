@@ -12,7 +12,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync,
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CI_REPORT_VERSION, findSvgBlockRanges } from "./ci-report.mjs";
+import { CI_REPORT_VERSION } from "./ci-report.mjs";
+import { findSvgBlockRanges } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";

@@ -10,7 +10,7 @@
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
-import { extractImportantStyleSurfacePreservingLines, findSvgBlockRanges, hasSortedSpanAt, maskRangePreservingLines, mergeSortedSpans, scanMarkupContexts, stripCommentsPreservingLines } from "../ci-report.mjs";
+import { extractImportantStyleSurfacePreservingLines, findSvgBlockRanges, hasSortedSpanAt, maskRangePreservingLines, mergeSortedSpans, scanMarkupContexts, stripCommentsPreservingLines } from "./source-lexer.mjs";
 import { decodeSourceBytes, projectMdxAsAstro, scanUiContent } from "../dsaf-hook.mjs";
 import { escCtl } from "../term-safe.mjs";
 import { defaultExclusions } from "./default-exclusions.mjs";

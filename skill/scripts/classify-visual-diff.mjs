@@ -10,7 +10,8 @@
 import { existsSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, runSafeGit, skipJsRegexInExpr, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, runSafeGit, writeValidatedOutputFile } from "./ci-report.mjs";
+import { skipJsRegexInExpr } from "./lib/source-lexer.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";

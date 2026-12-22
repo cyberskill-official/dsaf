@@ -26,7 +26,8 @@ import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
-import { assertFlagsRespectLocks,
+import {
+  assertFlagsRespectLocks,
   errorExitCode,
   applyFileKindDemotion,
   applyVendoredDemotion,
@@ -50,9 +51,18 @@ import { assertFlagsRespectLocks,
   portableTargetPath,
   applyIgnores,
   assertWritableOutputFile,
+  CI_REPORT_VERSION,
+  formatDenseOutput,
+  formatGithubAnnotations,
+  formatSarif,
+  gateNotices,
+  isDirectCliEntry,
+  vendoredFilesSection,
+  writeValidatedOutputFile,
+} from "./ci-report.mjs";
+import {
   blankCssCustomPropDeclsPreservingLines,
   blankStyledTemplateCustomPropsPreservingLines,
-  CI_REPORT_VERSION,
   cleanStyleBlockTextPreservingLines,
   computeJsOuterStringSpans,
   computeMarkupJsOuterStringSpans,
@@ -63,13 +73,8 @@ import { assertFlagsRespectLocks,
   findHardcodedColorFunctions,
   findSvelteStyleDirectives,
   findSvgBlockRanges,
-  formatDenseOutput,
-  formatGithubAnnotations,
-  formatSarif,
-  gateNotices,
   hasSortedSpanAt,
   isCtrlParenAt,
-  isDirectCliEntry,
   isNonCallHelperDecl,
   isNonJsxPath,
   isRealOpenTagAttrPos,
@@ -95,10 +100,8 @@ import { assertFlagsRespectLocks,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
-  vendoredFilesSection,
-  writeValidatedOutputFile,
   hardcodedColorExemption,
-} from "./ci-report.mjs";
+} from "./lib/source-lexer.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";

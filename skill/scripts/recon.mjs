@@ -9,7 +9,8 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { scanStaticImportsLinear, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";

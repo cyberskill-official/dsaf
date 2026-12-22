@@ -21,7 +21,7 @@
  * Zero external dependencies.
  */
 
-import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
 import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
 

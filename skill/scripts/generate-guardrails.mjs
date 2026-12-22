@@ -9,7 +9,8 @@ import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readF
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, isDirectCliEntry, RULE_CATALOG, writeValidatedOutputFile } from "./ci-report.mjs";
+import { stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { bundleModule } from "./lib/bundle-module.mjs";
 import { generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";

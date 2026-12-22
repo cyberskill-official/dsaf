@@ -46,6 +46,7 @@ const REQUIRED_FILES = [
   "scripts/lib/css-core.mjs",
   "scripts/lib/bundle-module.mjs",
   "scripts/lib/discipline-checker.mjs",
+  "scripts/lib/source-lexer.mjs",
   "scripts/lib/color-kit.mjs",
   "scripts/lib/default-exclusions.mjs",
   "scripts/lib/parent-watch.mjs",

@@ -29,6 +29,7 @@ import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
 import { inventoryExclusions } from "./lib/default-exclusions.mjs";
+import { stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 
 const {
   RULE_CATALOG,
@@ -37,7 +38,6 @@ const {
   errorExitCode,
   isDirectCliEntry,
   runSafeGit,
-  stripCommentsPreservingLines,
   writeValidatedOutputFile,
 } = ciReport;
 
