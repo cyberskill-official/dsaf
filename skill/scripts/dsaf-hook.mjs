@@ -28834,7 +28834,7 @@ function scanOneTargetFile(f, ctx, state, smallOnly = false) {
     // The analyser gave up on a file it supports: that is not a verdict on the file, so the run is incomplete (exit 3).
     if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return { failed: { path: f.rel, reason: `timeout (> ${budgetMs} ms)` } };
     if (["EACCES", "EPERM", "ENOENT", "EISDIR"].includes(err?.code)) return { failed: { path: f.rel, reason: `unreadable (${err.code})` } };
-    // C1: the scanners' own nesting limit (ci-report.mjs MAX_MARKUP_NEST_DEPTH); the message is the whole reason.
+    // C1: the scanners' own nesting limit (lib/source-lexer.mjs MAX_MARKUP_NEST_DEPTH); the message is the whole reason.
     if (err?.code === "DSAF_TOO_DEEP") return { failed: { path: f.rel, reason: String(err.message) } };
     return { failed: { path: f.rel, reason: `internal-error (${String(err?.message || err).slice(0, 120)})` } };
   }
