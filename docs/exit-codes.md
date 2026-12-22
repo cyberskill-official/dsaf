@@ -6,10 +6,10 @@ Every DSAF command distinguishes cleanly between a passing check, a policy gate 
 
 | Code | Meaning | Recommended pipeline action |
 |---|---|---|
-| `0` | **Pass.** Zero findings active at or above the gated tier. | Continue pipeline. Inspect `coverageStatus` if strict coverage is required. |
-| `1` | **Gate failed.** Active findings at or above the gated tier, or an opt-in failure condition triggered. | Fail the job and inspect the findings report. |
+| `0` | **No gate failure.** Zero findings active at or above the gated tier, and no supported file was left out for its size or content. The text heading says `PASS` only when every file in scope was judged; otherwise it says `PARTIAL` or `NO FILES` ([section 3](#_3-coverage-reporting-files-and-coveragestatus)). | Continue pipeline. Inspect `coverageStatus` if strict coverage is required. |
+| `1` | **Gate failed.** Active findings at or above the gated tier, a supported file skipped for its size or binary content, or an opt-in failure condition triggered. | Fail the job and inspect the findings report. |
 | `2` | **Usage, configuration, or input error.** Unknown flag, invalid flag value, missing target, malformed `dsaf.config.json` or `.dsaf/waivers.json`, overridden lock, or `--fail-on-new` without `--finding-baseline`. Zero files analyzed. | Fail the job and fix the invocation or policy file. |
-| `3` | **Incomplete execution.** An in-scope file was unreadable, crashed the parser, nested deeper than 256 levels, contained invalid token JSON, or terminated a worker process, or a runtime target of `--url`, `--routes` or `--storybook` could not be loaded. Analyzed files are still reported, but the run is not a pass. | Fail the job. Inspect `files.failed` or run with `DSAF_DEBUG=1` for stack traces. |
+| `3` | **Incomplete execution.** An in-scope file was unreadable, crashed the parser, ran past the per-file time limit, nested attribute expressions deeper than 256 levels, contained invalid token JSON, or terminated a worker process, or a runtime target of `--url`, `--routes` or `--storybook` could not be loaded. Analyzed files are still reported, but the run is not a pass. | Fail the job. Inspect `files.failed` or run with `DSAF_DEBUG=1` for stack traces. |
 | `129`, `130`, `143` | **Interrupted** by `SIGHUP`, `SIGINT`, or `SIGTERM` (forwarded to worker processes). | Treat as canceled run. |
 
 A gate failure takes precedence over an incomplete static run: active gated findings alongside an unreadable file exit with `1`. A runtime target that could not be loaded is the exception: it exits `3` even when findings fail the gate (see [section 6](#_6-exit-codes-for-dsaf-runtime-dsaf-tokens-and-utility-commands)).
@@ -29,12 +29,24 @@ With `--json`, runs exiting `2` or `3` prior to producing results print `{ "sche
 
 Which rules count as `Floor` depends on `--profile` (default `wcag22-aa`) and `rules` in [`dsaf.config.json`](configuration.md). On `dsaf hook check` without `--fail-on`, the `--tier` flag determines the gate (`floor` by default).
 
+### Files that were not analysed
+
+A file DSAF supports but did not read is not a pass on that file. By default the gate fails (exit `1`) when a file with a supported extension is skipped because it is over the size limit (`too-large`) or holds binary content (`binary-content`); the message names the ways out.
+
+| Setting | Effect |
+|---|---|
+| Default (no flag, `failOnUnanalysed` unset) | Exit `1` when a supported file is skipped as `too-large` or `binary-content`. Other skipped files (`unsupported-extension`, `dsaf-output`, `symlink-outside-target`) and a run that analysed zero files exit `0`, under a `PARTIAL` or `NO FILES` heading. |
+| `--fail-on-unanalysed` or `"failOnUnanalysed": true` | Stricter: exit `1` when zero files were analysed or any file was skipped, whatever the reason. |
+| `--no-fail-on-unanalysed` or `"failOnUnanalysed": false` | No skipped file fails the gate. The heading still says `PARTIAL` or `NO FILES`, and `files.skipped` still lists them. |
+
+A flag overrides the config value unless the config locks `failOnUnanalysed`; passing both flags is a usage error (exit `2`). Ways out for a file that should not be analysed: raise the limit (`--max-file-size`, `maxFileSize`), list the file in `ignores`, or accept unanalysed files as above. A file that ran past the per-file time limit (`DSAF_FILE_TIMEOUT_MS`, default 10 seconds) is a failed file, not a skipped one: the run is incomplete and exits `3` under every setting.
+
 ### Opt-in failure conditions (also exit `1`)
 
 | Flag / configuration | Trigger condition |
 |---|---|
 | `--fail-on-unused-ignores` (`check`, `audit`, `hook check`) | An inline `dsaf-ignore` comment suppresses zero findings (implies `--report-unused-ignores`). |
-| `--fail-on-unanalysed` (`check`, `audit`, `hook check`; or `failOnUnanalysed: true`) | Zero files were analyzed, or at least one file was skipped (size limit, binary, unsupported type). |
+| `--fail-on-unanalysed` (`check`, `audit`, `hook check`; or `failOnUnanalysed: true`) | Zero files were analyzed, or at least one file was skipped for any reason (see [Files that were not analysed](#files-that-were-not-analysed)). |
 | `--fail-on-new` with `--finding-baseline <file>` (`check`, `audit`) | One or more active findings are absent from the baseline (`--fail-on-new` alone exits `2`). |
 | `--fail-on-soft-skip` (`check`, `audit`) | Browser checks were requested with `--allow-soft-skip` while Playwright was missing (`soft_skip`). |
 
@@ -44,7 +56,9 @@ Passing `--finding-baseline` without `--scope-new` still fails on baselined `Flo
 
 With `--changed-lines <git-ref>` (`check`, `audit`), findings on lines the change did not touch are marked `pre-existing` and do not count toward `--fail-on`, `--fail-on-unused-ignores` or `--fail-on-new`; project-level findings still count. The mode exits `2` before scanning when the target is not in a Git work tree, the reference is unknown, or the clone is too shallow to reach the merge base ([Changed-lines gating](cli-reference.md#changed-lines-gating)).
 
-A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` matching `main`, `master`, or `release/...`).
+A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` matching `main`, `master`, or `release/...`), and on pull requests into such a branch (`GITHUB_BASE_REF`).
+
+Only a missing browser is a soft skip: Playwright or the browser is not installed, or the system libraries it needs are missing. A browser that is installed and crashes, or a browser audit that fails or runs past its time limit, stops the run with exit `2` or `3` even with `--allow-soft-skip`.
 
 ## 2. Behavior when Playwright is absent
 
@@ -61,9 +75,26 @@ JSON outputs include a `files` object with exact counts and lists (`discovered`,
 | `coverageStatus` | Meaning | Default exit code |
 |---|---|---|
 | `complete` | Every in-scope file was analyzed. | `0` |
-| `partial` | One or more files were skipped (for example exceeding the 1 MB default limit). | `0` (`1` with `--fail-on-unanalysed`) |
-| `no_files` | Zero files in scope were analyzed. | `0` (`1` with `--fail-on-unanalysed`) |
-| `incomplete` | A file was unreadable, crashed analysis, or exceeded 256 nesting levels (`too-deeply-nested (> 256 levels)`). | `3` |
+| `partial` | One or more files were skipped. `files.unjudgedCount` (present when above zero) counts the supported files skipped as `too-large` or `binary-content`. | `1` when `files.unjudgedCount` is above zero, unless `--no-fail-on-unanalysed`; otherwise `0` (`1` with `--fail-on-unanalysed`) |
+| `no_files` | Zero files in scope were analyzed. | `0` (`1` with `--fail-on-unanalysed`, or when a supported file was skipped as above) |
+| `incomplete` | A file was unreadable, crashed analysis, ran past the per-file time limit (`timeout (> 10000 ms)`), or nested attribute expressions or `${...}` ranges more than 256 levels deep (`too-deeply-nested (> 256 levels)`; the depth of elements is not limited). | `3` |
+
+The text heading of `check` and the `Pipeline Status` of the Markdown report follow the same states: `PASS` (gate passed, coverage `complete`), `PARTIAL`, `NO FILES`, `FAIL` (exit `1`), `INCOMPLETE` (exit `3`). `dsaf hook check` ends its text output with `DSAF_HOOK_PASSED`, `DSAF_HOOK_PARTIAL`, `DSAF_HOOK_NO_FILES` or `DSAF_HOOK_FAILED`.
+
+### Links
+
+A symbolic link that stays inside the scanned directory is followed, and its target is analysed once. A link to a UI file or a directory outside the scanned directory is not followed: it is listed in `files.skipped` with `symlink-outside-target`, so coverage is `partial`. A broken link named like a UI file is listed in `files.failed` with `broken-symlink` (exit `3`); a broken link without a file extension may stand for a directory and is listed as skipped. Broken links with other names, and links to outside files DSAF does not read, are not reported. To accept a link, list it in `ignores`.
+
+### Default exclusions
+
+`check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped.
+
+| Where | Names |
+|---|---|
+| Anywhere | `node_modules/`; every directory whose name starts with a dot; `__tests__/`, `__fixtures__/`; `*.test.*`, `*.spec.*`; `*.min.css`, `*.min.js`, `*.bundle.css`, `*.bundle.js`, `*.bundle.mjs`; `storybook-static/`, `_audit/`, `_vendor/`, `_site/`, `src-tauri/`, `playwright-report/`, `test-results/`, `audit-output/`, `dsaf-audit-output/`, `__pycache__/`; `docs/status/`, `public/assets/`, `static/chunks/`, `ios/App/App/public/`, `android/app/src/main/assets/public/` |
+| Directly in the scanned directory, directly in a directory that has a `package.json`, or ignored by Git and not tracked | `build/`, `dist/`, `coverage/`, `draft/`, `test/`, `tests/`, `fixtures/`, `vendor/`, `sample/`, `samples/`, `example/`, `examples/`, `demo/`, `demos/`, `demo1/` (any number) |
+
+The second row holds ordinary words that also name product code, so `src/app/coverage/page.tsx` is analysed. `--include-demos` analyses the `demo`, `example` and `sample` directories. `dsaf adoption` counts usage in demos, and reports test and vendor files as skipped. To analyse everything except `node_modules` and dot-directories, set [`"defaultIgnores": false`](configuration.md#configuration-keys).
 
 ## 4. Runtime-only attribute expressions (`unknownValues`)
 
@@ -86,7 +117,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `hard_fail` | Active findings at or above the gated tier, or an opt-in `gateFailures` trigger. | `1` |
 | `incomplete` | One or more in-scope files failed analysis. A runtime target of `--url`, `--routes` or `--storybook` that could not be loaded also sets `incomplete`, ahead of `hard_fail`. | `3` |
 | `soft_skip` | Browser verification skipped under `--allow-soft-skip`. | `0` (`1` as `hard_fail` with `--fail-on-soft-skip` or on protected branches) |
-| `no_files`, `partial` | Zero files analyzed, or some files skipped. | `0` (`1` with `--fail-on-unanalysed`) |
+| `no_files`, `partial` | Zero files analyzed, or some files skipped. `ciVerdict.unanalysedPolicy` is `default`, `strict` (`--fail-on-unanalysed`) or `off` (`--no-fail-on-unanalysed`). | `default`: `1` when a supported file was skipped as `too-large` or `binary-content` (`ciVerdict.files.unjudged`), else `0`. `strict`: `1`. `off`: `0`. When these files fail the gate, `gateFailures` holds `unanalysed-files` and the row applies ahead of `soft_skip`. |
 | `success` | Clean, complete pass. | `0` |
 
 `dsaf hook check --json` reports top-level `passed`, `coverageStatus`, and the process exit code instead of `ciVerdict`. If a worker process terminates unexpectedly under `--json`, DSAF prints a valid `dsaf-error/1` JSON envelope (`exitCode: 3`).
@@ -121,17 +152,20 @@ A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, 
 
 | Scenario | `hook check` | `check` / `audit` |
 |---|---|---|
-| Empty directory | `0`, `coverageStatus: "no_files"` | `0`, `status: "no_files"` |
+| Empty directory | `0`, `coverageStatus: "no_files"`, `DSAF_HOOK_NO_FILES` | `0`, `status: "no_files"`, heading `NO FILES` |
 | Empty directory with `--fail-on-unanalysed` | `1` | `1` |
 | HTML `<img>` missing `alt` (`Floor`) | `1` | `1`, `status: "hard_fail"` |
 | Same input with `--fail-on none` | `0` | `0` |
 | Unknown flag | `2` (`dsaf-error/1` under `--json`) | `2` (`dsaf-error/1` under `--json`) |
 | Invalid `--fail-on` / `--profile`, missing target, unknown configuration key, malformed waiver | `2` | `2` |
-| 1.68 MB stylesheet next to a clean page | `0`, `partial`, `too-large (1680000 bytes > 1000000)` | `0`, `status: "partial"` |
+| 1.68 MB stylesheet next to a clean page | `1`, `partial`, `too-large (1680000 bytes > 1000000)` | `1`, `status: "partial"` |
+| Same input with `--no-fail-on-unanalysed` | `0`, `DSAF_HOOK_PARTIAL` | `0`, heading `PARTIAL` |
 | Same input with `--fail-on-unanalysed` | `1` | `1` |
+| A `.sass` file (unsupported type) next to a clean page | `0`, `partial` | `0`, heading `PARTIAL` (`1` with `--fail-on-unanalysed`) |
+| A file that ran past the per-file time limit | `3`, `incomplete`, `timeout (> 10000 ms)` | `3`, `status: "incomplete"` |
 | File lacking read permission | `3`, `incomplete`, `unreadable (EACCES)` | `3`, `status: "incomplete"` |
 | Floor finding alongside unreadable file | `1` | `1` |
-| `.jsx` nested > 256 levels | `3`, `too-deeply-nested (> 256 levels)` (other files still analyzed) | `3`, `status: "incomplete"` |
+| `.jsx` with attribute expressions nested > 256 levels (`<a b={<a b={...}/>}/>`) | `3`, `too-deeply-nested (> 256 levels)` (other files still analyzed) | `3`, `status: "incomplete"` |
 | Unused `dsaf-ignore` comment | `0` | `0` |
 | Same input with `--fail-on-unused-ignores` (even with `--fail-on none`) | `1` | `1`, `gateFailures: ["unused-ignores"]` |
 | `--fail-on-new` without `--finding-baseline` | `2` (unsupported flag) | `2` |

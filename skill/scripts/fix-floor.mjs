@@ -4417,7 +4417,7 @@ export function planFloorFixes(target = ".", options = {}) {
     ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
     ...(options.fileTimeoutMs !== undefined ? { fileTimeoutMs: options.fileTimeoutMs } : {}),
   });
-  const uiFiles = collectUiFiles(effectiveTarget);
+  const uiFiles = collectUiFiles(effectiveTarget, { config: options.config });
   const absByRel = new Map(uiFiles.map((f) => [f.rel, f.full]));
 
   const floorFiles = new Set();

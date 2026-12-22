@@ -98,33 +98,9 @@ import { errorExitCode,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { startWorkers, workerCount } from "./worker-pool.mjs";
 import { cliUsage } from "./command-manifest.mjs";
-
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "_site",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vite",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
 
 // `.less` is read through its SCSS projection (projectLessAsScss), `.pcss`/`.postcss` as CSS.
 const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
@@ -10096,22 +10072,14 @@ export function scanTarget(targetPath, options = {}) {
       const relPath = relative(ciFsGlobal ? rootReal.toLowerCase() : rootReal, ciFsGlobal ? candidateReal.toLowerCase() : candidateReal);
       return relPath === "" || (!(relPath === ".." || relPath.startsWith(`..${sep}`)) && !isAbsolute(relPath));
     };
-    const testVendorSkipRe =
-      /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|src-tauri\/target)\/|\.min\.(css|js)$|\.bundle\.(css|js|mjs)$|(^|\/)(public\/assets|static\/chunks|vendor|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\/)/i;
-    const demoSkipRe = /(^|\/)(?:demos?|demo\d+|examples?|samples?|docs\/status)\//i;
+    const exclusionClass = defaultExclusions(scanBase, { config: options.config });
     const isExcludedTokenRel = (relPath, isDirEntry = false, countDemoSkip = false) => {
-      const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-      if (!norm || norm === ".") return false;
-      const segs = norm.split("/").filter(Boolean);
-      const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
-      if (dirSegs.some((seg) => SKIP_DIRS.has(seg) || seg.startsWith("."))) return true;
-      const probe = isDirEntry ? `${norm}/` : norm;
-      if (testVendorSkipRe.test(probe)) return true;
-      if (!isDirEntry && !options.includeDemos && demoSkipRe.test(probe)) {
-        if (countDemoSkip) foundDemoSkipped.push(norm);
-        return true;
-      }
-      return false;
+      const cls = exclusionClass(relPath, isDirEntry);
+      if (cls !== "demo") return cls !== "";
+      // Demo directories are walked, and their files counted, so the report can name them.
+      if (isDirEntry || options.includeDemos) return false;
+      if (countDemoSkip) foundDemoSkipped.push(String(relPath).replace(/\\/g, "/"));
+      return true;
     };
     const visitedNormalDirs = new Set();
     const visitedDemoDirs = new Set();
@@ -10191,7 +10159,6 @@ export function scanTarget(targetPath, options = {}) {
         if (!isCandJson && !isCandCode) continue;
         const rel = relative(scanBase, full).replace(/\\/g, "/");
         if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
-        if (SKIP_DIRS.has(entryName)) continue;
         let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
         if (isSym === null) {
           try {
@@ -10253,7 +10220,7 @@ export function scanTarget(targetPath, options = {}) {
         continue;
       }
       for (const entry of entries) {
-        if (SKIP_DIRS.has(entry.name)) continue;
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
         const full = join(dir, entry.name);
         const isSym = entry.isSymbolicLink();
         let isDir = entry.isDirectory();
@@ -10278,8 +10245,8 @@ export function scanTarget(targetPath, options = {}) {
           if (!isInsideRoot(realEntryDir)) continue;
           const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
           if (isExcludedTokenRel(realDirRel, true, false)) continue;
-          const dirIsDemo = !options.includeDemos && demoSkipRe.test(`${dirRel.replace(/\/+$/, "")}/`);
-          const realDirIsDemo = !options.includeDemos && demoSkipRe.test(`${realDirRel.replace(/\/+$/, "")}/`);
+          const dirIsDemo = !options.includeDemos && exclusionClass(dirRel, true) === "demo";
+          const realDirIsDemo = !options.includeDemos && exclusionClass(realDirRel, true) === "demo";
           if (!options.includeDemos && (inDemoCtx || dirIsDemo) && isSym && !realDirIsDemo) {
             continue;
           }
@@ -10294,7 +10261,7 @@ export function scanTarget(targetPath, options = {}) {
         if (isSym && !isInsideRoot(realFile)) continue;
         if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
         const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
-        if (!options.includeDemos && inDemoCtx && isSym && !demoSkipRe.test(realRel)) {
+        if (!options.includeDemos && inDemoCtx && isSym && exclusionClass(realRel) !== "demo") {
           continue;
         }
         if (isExcludedTokenRel(rel, false, true) || isExcludedTokenRel(realRel, false, false)) {
@@ -13137,6 +13104,7 @@ export function scanTarget(targetPath, options = {}) {
       profile: effectivePolicyProfile,
       ruleSet: options.ruleSet,
       config: options.config,
+      onOff: options.onOff,
     });
     ciActive.push(...ignored.active);
     ciWaived.push(...ignored.waived);
@@ -13510,19 +13478,10 @@ function collectDtcgEntriesForExport(absRoot, opts = {}) {
     const relP = relative(ciFsGlobal ? rootReal.toLowerCase() : rootReal, ciFsGlobal ? cand.toLowerCase() : cand);
     return relP === "" || (!(relP === ".." || relP.startsWith(`..${sep}`)) && !isAbsolute(relP));
   };
-  const testVendorSkipRe =
-    /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|src-tauri\/target)\/|\.min\.(css|js)$|\.bundle\.(css|js|mjs)$|(^|\/)(public\/assets|static\/chunks|vendor|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\/)/i;
-  const demoSkipRe = /(^|\/)(?:demos?|demo\d+|examples?|samples?|docs\/status)\//i;
+  const exclusionClass = defaultExclusions(absRoot, { config: opts.config });
   const isExcluded = (relPath, isDirEntry = false) => {
-    const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    if (!norm || norm === ".") return false;
-    const segs = norm.split("/").filter(Boolean);
-    const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
-    if (dirSegs.some((seg) => SKIP_DIRS.has(seg) || seg.startsWith("."))) return true;
-    const probe = isDirEntry ? `${norm}/` : norm;
-    if (testVendorSkipRe.test(probe)) return true;
-    if (!isDirEntry && !opts.includeDemos && demoSkipRe.test(probe)) return true;
-    return false;
+    const cls = exclusionClass(relPath, isDirEntry);
+    return cls === "demo" ? !isDirEntry && !opts.includeDemos : cls !== "";
   };
   const foundTokens = [];
   const visitedDirs = new Set();
@@ -13583,7 +13542,7 @@ function collectDtcgEntriesForExport(absRoot, opts = {}) {
       continue;
     }
     for (const entry of entries) {
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
       const full = join(dir, entry.name);
       const isSym = entry.isSymbolicLink();
       let isDir = entry.isDirectory();

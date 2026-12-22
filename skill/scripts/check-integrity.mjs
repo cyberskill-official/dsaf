@@ -44,6 +44,8 @@ const REQUIRED_FILES = [
   "scripts/lib/tailwind-core.mjs",
   "scripts/lib/css-core.mjs",
   "scripts/lib/color-kit.mjs",
+  "scripts/lib/default-exclusions.mjs",
+  "scripts/lib/parent-watch.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",

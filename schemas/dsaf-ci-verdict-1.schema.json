@@ -92,6 +92,11 @@
     "gateFailures": {
       "type": "array"
     },
+    "unanalysedPolicy": {
+      "type": "string",
+      "enum": ["default", "strict", "off"],
+      "description": "Optional. What files left unanalysed do to the gate: strict (--fail-on-unanalysed: any skipped file or zero files fails), off (--no-fail-on-unanalysed: none does), default (supported files skipped for size or content fail)."
+    },
     "coverageStatus": {
       "type": "string",
       "enum": [
@@ -124,6 +129,11 @@
         },
         "skipped": {
           "type": "number"
+        },
+        "unjudged": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. files.unjudgedCount of the run."
         },
         "failed": {
           "type": "number"

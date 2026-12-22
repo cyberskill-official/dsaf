@@ -8,7 +8,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, verdictLabel, writeValidatedOutputFile } from "./ci-report.mjs";
 import { dsafGeneratorMetaTag } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
@@ -103,8 +103,8 @@ export function renderHtmlReport(summary, opts = {}) {
   const personas = (Array.isArray(s.personas?.items) ? s.personas.items : []).filter((p) => p && typeof p === "object" && !Array.isArray(p));
   const rawComp = d.tokenCompliancePct;
   const compliance = typeof rawComp === "number" && Number.isFinite(rawComp) ? rawComp : "N/A";
-  const statusLabel = s.passed ? "PASS" : s.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL";
-  const statusClass = s.passed ? "pill--pass" : "pill--fail";
+  const statusLabel = verdictLabel(s.ciVerdict, Boolean(s.passed));
+  const statusClass = !s.passed ? "pill--fail" : statusLabel === "PASS" ? "pill--pass" : "pill--warn";
   const regDiff = s.regressionDiff && typeof s.regressionDiff === "object" && !Array.isArray(s.regressionDiff) ? s.regressionDiff : null;
   const regBanner = regDiff
     ? (() => {

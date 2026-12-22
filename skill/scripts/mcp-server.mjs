@@ -528,7 +528,7 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
   const reqGateVendored = optBoolOptional(args, "gateVendored");
-  const [{ assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
+  const [{ assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, resolveUnanalysedMode }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
     import("./custom-rules.mjs"),
@@ -593,12 +593,10 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   if (cfg?.locked?.includes("maxFileSize") && reqMaxFileSize !== undefined && reqMaxFileSize !== cfg.maxFileSize) {
     throw new Error(`'maxFileSize' is locked to '${cfg.maxFileSize ?? "unset"}' by ${cfg.path || "config"}`);
   }
-  if (cfg?.locked?.includes("failOnUnanalysed") && reqFailOnUnanalysed !== undefined && reqFailOnUnanalysed !== Boolean(cfg.failOnUnanalysed)) {
-    throw new Error(`'failOnUnanalysed' is locked to '${Boolean(cfg.failOnUnanalysed)}' by ${cfg.path || "config"}`);
-  }
   const profile = rawProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const ruleSet = rawRuleSet !== undefined ? rawRuleSet : cfg?.ruleSet;
-  const failOnUnanalysed = reqFailOnUnanalysed !== undefined ? reqFailOnUnanalysed : Boolean(cfg?.failOnUnanalysed);
+  // true, false, or undefined for the default (ci-report.mjs resolveUnanalysedMode; throws on a locked value).
+  const failOnUnanalysed = resolveUnanalysedMode(reqFailOnUnanalysed, cfg, `'failOnUnanalysed' ${reqFailOnUnanalysed}`);
   if (cfg?.locked?.includes("gateVendored") && reqGateVendored !== undefined && reqGateVendored !== Boolean(cfg.gateVendored)) {
     throw new Error(`'gateVendored' is locked to '${Boolean(cfg.gateVendored)}' by ${cfg.path || "config"}`);
   }
@@ -756,7 +754,7 @@ async function executeTool(name, args = {}) {
       const failOnUnusedIgnores = optBool(args, "failOnUnusedIgnores");
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores") || failOnUnusedIgnores;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed, reqGateVendored }, { checkTarget }, { assertFailOn, failOnBlockingCount, portableTargetPath }] = await Promise.all([
+      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed, reqGateVendored }, { checkTarget }, { assertFailOn, failOnBlockingCount, portableConfigPath, portableTargetPath, unanalysedGateFails }] = await Promise.all([
         resolveMcpGatePolicy(absTarget, args),
         import("./dsaf-hook.mjs"),
         import("./ci-report.mjs"),
@@ -797,6 +795,9 @@ async function executeTool(name, args = {}) {
       let gateCounts = hookRes.counts;
       let changedLinesSummary = null;
       if (changedLineMap) {
+        const policyChanges = changedLinesMod.policyChangeFindings(changedLineMap, hookBaseDir, { config: cfg, paths: [waivers?.path] });
+        hookRes.active.unshift(...policyChanges);
+        hookRes.counts.finish += policyChanges.length;
         changedLinesMod.classifyFindingsByChangedLines(hookRes.active, changedLineMap, hookBaseDir);
         changedLinesMod.classifyFindingsByChangedLines(hookRes.unusedIgnores || [], changedLineMap, hookBaseDir);
         const pre = changedLinesMod.preExistingTierCounts(hookRes.active);
@@ -806,7 +807,7 @@ async function executeTool(name, args = {}) {
       const allActive =
         listTier === analysisTier
           ? hookRes.active
-          : hookRes.active.filter((f) => f.tier === listTier || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
+          : hookRes.active.filter((f) => f.tier === listTier || f.ruleId === "dsaf/policy-changed" || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
       const countsReflectAllTiers = gateNeedsAll || (failOn === "floor" && listTier === "reflex");
       const allWaived = hookRes.waived || [];
       const displayWaived =
@@ -829,7 +830,6 @@ async function executeTool(name, args = {}) {
             };
       const cov = hookRes.files;
       const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
-      const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;
       const blocking =
         failOn !== undefined
           ? failOnBlockingCount(failOn, gateCounts)
@@ -839,7 +839,7 @@ async function executeTool(name, args = {}) {
           ? gateCounts.reflex
           : gateCounts.floor;
       const gatingUnusedCount = (hookRes.unusedIgnores || []).filter((f) => f.scope !== "pre-existing").length;
-      const gateFailed = blocking > 0 || (failOnUnanalysed && unanalysed) || (failOnUnusedIgnores && gatingUnusedCount > 0);
+      const gateFailed = blocking > 0 || unanalysedGateFails(cov, failOnUnanalysed) || (failOnUnusedIgnores && gatingUnusedCount > 0);
       const passed = !gateFailed && cov.failedCount === 0;
       return {
         schema: "dsaf-hook/1",
@@ -847,7 +847,7 @@ async function executeTool(name, args = {}) {
         tier: listTier,
         ...(failOn !== undefined ? { failOn } : {}),
         profile,
-        ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}),
+        ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash } } : {}),
         coverageStatus,
         ...hookRes,
         counts: displayCounts,

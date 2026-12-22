@@ -67,8 +67,12 @@ export interface Coverage {
   analysed: number;
   excludedCount: number;
   excluded: string[];
+  /** How many of `excluded` the config's `ignores` took out. Present only when there are some. */
+  ignoredCount?: number;
   skippedCount: number;
   skipped: SkippedFile[];
+  /** Supported files skipped as `too-large` or `binary-content`; they fail the gate unless `failOnUnanalysed` is false. Present only when there are some. */
+  unjudgedCount?: number;
   failedCount: number;
   failed: SkippedFile[];
   /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
@@ -122,9 +126,12 @@ export interface Verdict {
   isProtectedBranch: boolean;
   failOnSoftSkip: boolean;
   softSkipOnProtected: boolean;
+  /** Gate failures other than findings: "runtime", "regression", "fail-on-new", "unused-ignores", "unanalysed-files". */
   gateFailures: unknown[];
   coverageStatus: "complete" | "partial" | "incomplete" | "no_files";
-  files: { discovered: number; analysed: number; excluded: number; skipped: number; failed: number };
+  /** "strict": any skipped file or zero files fails (`failOnUnanalysed: true`); "off": none does (`false`); "default": supported files skipped for size or content fail. */
+  unanalysedPolicy?: "default" | "strict" | "off";
+  files: { discovered: number; analysed: number; excluded: number; skipped: number; unjudged?: number; failed: number };
   [key: string]: unknown;
 }
 
@@ -178,6 +185,8 @@ export interface Config {
   lowerStoryFloor?: boolean;
   /** Prefixes (such as `--acme-`) of CSS custom properties that a stylesheet outside the project defines and reads. */
   externalVarPrefixes?: string[];
+  /** false: only node_modules and dot-directories are left out by default (docs/exit-codes.md, "Default exclusions"). */
+  defaultIgnores?: boolean;
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];
@@ -227,6 +236,10 @@ export interface AuditOptions {
   profile?: GateProfile | null;
   /** Lowest tier that fails the gate. Default "floor". */
   failOn?: FailOn | null;
+  /**
+   * true: zero analysed files or any skipped file fails the gate. false: no skipped file does. Unset: the config value,
+   * else only supported files skipped as `too-large` or `binary-content` fail.
+   */
   failOnUnanalysed?: boolean | null;
   /**
    * Gate findings in files that declare themselves vendored or generated like authored code. Default (false or unset,
@@ -316,7 +329,18 @@ export interface AuditResult {
   passed: boolean;
   profile: GateProfile;
   ruleSet?: string;
-  config?: { path: string; hash: string; [key: string]: unknown };
+  config?: {
+    /** From the git root of the target; the bare file name for a file outside it, "inline" for a config object. */
+    path: string;
+    hash: string;
+    /** Rule ids the config sets to "off". */
+    rulesOff?: string[];
+    /** Findings removed because their rule is off (present with `rulesOff`). */
+    offFindingsCount?: number;
+    /** Number of `ignores` globs in force. */
+    ignoreGlobs?: number;
+    [key: string]: unknown;
+  };
   waivers?: {
     waived?: number;
     expired?: number;
@@ -350,6 +374,8 @@ export interface AuditResult {
     reflex: number;
     finish: number;
     waived: number;
+    /** Floor findings among the waived ones. Present only when there are some. */
+    waivedFloor?: number;
     waiversExpired: number;
     waiversExpiringSoon: number;
     unusedIgnores: number;

@@ -213,6 +213,7 @@ export function runSelfTest({
     // 6. Fixture HTML & Server ImageResponse OG exclusion (FB-20261126-007)
     const ogRoot = join(scratch, "og-root");
     mkdirSync(join(ogRoot, "crawler/fixtures"), { recursive: true });
+    writeFileSync(join(ogRoot, "crawler/package.json"), "{}"); // R14-gate-6: fixtures/ is left out at a package root
     mkdirSync(join(ogRoot, "app"), { recursive: true });
     writeFileSync(join(ogRoot, "crawler/fixtures/sample.html"), `<div style="color:#ff0000;padding:13px;">snapshot</div>`);
     writeFileSync(

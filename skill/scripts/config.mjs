@@ -9,6 +9,7 @@
  *   "ruleSet": "2026.12",                   // pin the gate to the rules of a version
  *   "rules": { "dsaf/hardcoded-color": "error", "dsaf/craft-tiny-text": "off" },   // off | warn | error
  *   "ignores": ["legacy/**", "**\/*.generated.css"],
+ *   "defaultIgnores": true,                 // false: only node_modules and dot-directories are left out by default
  *   "failOnUnanalysed": true,
  *   "vendored": ["src/lib/registry/styles/**"],  // vendored or generated paths: their findings are reported at Finish
  *   "gateVendored": false,                  // true: vendored and generated files gate like authored code
@@ -42,7 +43,11 @@ export const CONFIG_FILE = "dsaf.config.json";
 /** `externalVarPrefixes`: whole name segments (`--acme-`), so that `--b` cannot hide every `--brand-*` token. */
 export const isExternalVarPrefixList = (v) => Array.isArray(v) && v.every((x) => typeof x === "string" && /^--\w[\w-]*[-_]$/.test(x));
 export const EXTERNAL_VAR_PREFIXES_EXPECTED = 'must be an array of custom property prefixes such as "--acme-" (starting with "--" and ending with "-" or "_")';
-const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"];
+const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "defaultIgnores", "externalVarPrefixes"];
+// Keys with one value per config: the nearest config that sets one wins.
+const SCALAR_KEYS = ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "defaultIgnores", "externalVarPrefixes"];
+// Keys that "locked" pins to their exact value ("profile", rule ids and custom rules have their own checks).
+const LOCKABLE_KEYS = [...SCALAR_KEYS.filter((k) => k !== "profile"), "ignores", "vendored"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 const LEVELS = ["off", "warn", "error"];
 
@@ -166,6 +171,7 @@ function readOne(file) {
   if (json.trustVendoredMarkers !== undefined && typeof json.trustVendoredMarkers !== "boolean") fail(file, `"trustVendoredMarkers" must be true or false`);
   if (json.lowerStoryFloor !== undefined && typeof json.lowerStoryFloor !== "boolean") fail(file, `"lowerStoryFloor" must be true or false`);
   if (json.externalVarPrefixes !== undefined && !isExternalVarPrefixList(json.externalVarPrefixes)) fail(file, `"externalVarPrefixes" ${EXTERNAL_VAR_PREFIXES_EXPECTED}`);
+  if (json.defaultIgnores !== undefined && typeof json.defaultIgnores !== "boolean") fail(file, `"defaultIgnores" must be true or false`);
   if (json.maxFileSize !== undefined && !(Number.isInteger(json.maxFileSize) && json.maxFileSize >= 0)) fail(file, `"maxFileSize" must be a whole number of bytes`);
   if (json.customRules !== undefined) json.customRules = validateCustomRules(json.customRules, (msg) => fail(file, msg));
   return json;
@@ -213,7 +219,7 @@ function assertLocks(cand, base, file) {
   for (const name of base.locked) {
     const by = Object.prototype.hasOwnProperty.call(base.lockedBy || {}, name) ? base.lockedBy[name] : "config";
     if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
-    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes", "vendored"]) {
+    for (const k of LOCKABLE_KEYS) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
     const baseCustom = Array.isArray(base.customRules) ? base.customRules : [];
@@ -272,7 +278,7 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
       }
       continue;
     }
-    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes", "vendored"].includes(name)) {
+    if (LOCKABLE_KEYS.includes(name)) {
       const valOf = (obj) => (name === "ignores" || name === "vendored" ? (Array.isArray(obj?.[name]) ? obj[name] : []) : obj?.[name]);
       if (JSON.stringify(valOf(candidateCfg)) !== JSON.stringify(valOf(lockedBaseCfg))) {
         fail(label, `"${name}" is locked by ${by}`);
@@ -295,7 +301,7 @@ function siblingView(a, b) {
   const extra = (a.ignores || []).filter((g) => !(b.ignores || []).includes(g));
   const extraVendored = (a.vendored || []).filter((g) => !(b.vendored || []).includes(g));
   return {
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
+    ...Object.fromEntries(SCALAR_KEYS.filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
     rules: a.rules,
     ignores: extra.length > 0 ? extra : undefined,
     vendored: extraVendored.length > 0 ? extraVendored : undefined,
@@ -410,7 +416,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     // earlier parent set does not survive under a later parent's lock unless that parent sets the name itself.
     assertLocks(siblingView(parent, merged), merged, file);
     const survives = siblingView(merged, parent);
-    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"]) if (parent[k] !== undefined) delete survives[k];
+    for (const k of SCALAR_KEYS) if (parent[k] !== undefined) delete survives[k];
     survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => !Object.prototype.hasOwnProperty.call(parent.rules, id)));
     assertLocks(survives, parent, file);
     // Custom rules merge by id; a later parent may not redefine one an earlier parent locked.
@@ -444,7 +450,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   const allVendored = appendUniqueGlobs(merged.vendored, merged.vendoredDirs, ownVendored, ownVendored.map(() => ownDir));
   const out = {
     ...merged,
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "externalVarPrefixes"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
+    ...Object.fromEntries(SCALAR_KEYS.filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
     rules: { ...merged.rules, ...(own.rules || {}) },
     customRules: allCustom,
     customRuleDirs: customRuleDirsOf(allCustom, [merged.customRules, merged.customRuleDirs], [ownCustom, ownCustom.map(() => ownDir)]),
@@ -518,6 +524,7 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
     ...(c.externalVarPrefixes?.length > 0 ? { externalVarPrefixes: [...c.externalVarPrefixes] } : {}),
+    ...(c.defaultIgnores !== undefined ? { defaultIgnores: c.defaultIgnores } : {}),
     locked: [...c.locked].sort(),
     // Present only when some config declares custom rules, so the hash of every other config is unchanged.
     ...(c.customRules.length > 0 ? { customRules: withBases(c.customRules, c.customRuleDirs) } : {}),
@@ -725,6 +732,7 @@ export function effectiveConfigHash(config) {
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
     ...(c.externalVarPrefixes?.length > 0 ? { externalVarPrefixes: [...c.externalVarPrefixes] } : {}),
+    ...(c.defaultIgnores !== undefined ? { defaultIgnores: c.defaultIgnores } : {}),
     locked: [...(c.locked || [])].sort(),
     ...(Array.isArray(c.customRules) && c.customRules.length > 0 ? { customRules: [...c.customRules] } : {}),
   };
@@ -952,7 +960,7 @@ export function isDsafGeneratedFile(absPath, options = {}) {
 }
 
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
-export function applyConfigRules(findings, config) {
+export function applyConfigRules(findings, config, onOff = null) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
   const lockedList = Array.isArray(config.locked) ? config.locked : [];
   const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
@@ -968,7 +976,10 @@ export function applyConfigRules(findings, config) {
         continue;
       }
     }
-    if (lvl === "off") continue;
+    if (lvl === "off") {
+      onOff?.(f);
+      continue;
+    }
     // A finding lowered for its story or example file (ci-report.mjs applyFileKindDemotion) had its config level applied
     // before it was lowered: applying it again would undo the lowering.
     if (f?.fileKind) out.push(f);
@@ -1401,6 +1412,14 @@ function runSelfTest() {
       assert.equal(bomCfg.trustVendoredMarkers, true, "S4-14: BOM parent config trustVendoredMarkers preserved");
       assert.equal(bomCfg.lowerStoryFloor, true, "S4-14: BOM child config lowerStoryFloor preserved");
       assert.deepEqual(bomCfg.locked, ["lowerStoryFloor", "profile", "trustVendoredMarkers"], "S4-14: BOM locked keys merged");
+      // R14-gate-6: defaultIgnores is validated, inherited and lockable; a config without it keeps its hash.
+      const diDir = join(bomRoot, "r14-default-ignores");
+      const diWrite = (name, json) => (mkdirSync(join(diDir, name), { recursive: true }), writeFileSync(join(diDir, name, "dsaf.config.json"), JSON.stringify(json)), join(diDir, name));
+      diWrite("org", { defaultIgnores: true, locked: ["defaultIgnores"] });
+      assert.equal(loadConfig(diWrite("child", { extends: "../org" })).defaultIgnores, true);
+      assert.throws(() => loadConfig(diWrite("weaker", { extends: "../org", defaultIgnores: false })), /defaultIgnores/);
+      assert.throws(() => loadConfig(diWrite("bad", { defaultIgnores: "no" })), /"defaultIgnores" must be true or false/);
+      assert.notEqual(loadConfig(diWrite("on", { defaultIgnores: false })).hash, loadConfig(diWrite("off", {})).hash);
       const bomSources = lockSourcesOf(bomCfg);
       assert.ok(bomSources?.profile?.some((p) => p.endsWith("s4-bom-parent/dsaf.config.json") || p.endsWith("s4-bom-parent\\dsaf.config.json")));
       const bomEff = loadEffectiveConfig(bomRoot);

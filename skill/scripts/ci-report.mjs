@@ -16,7 +16,7 @@ import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
 import { applyConfigRules, ignoreMatcher, isAncestorBase, loadConfig, lockSourcesOf } from "./config.mjs";
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
-import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { escCtl } from "./term-safe.mjs";
@@ -58,6 +58,7 @@ const GIT_SAFE_CONFIG = [
   "core.pager=cat",
   "diff.external=",
   "diff.ignoreSubmodules=all", // a submodule's own config (filters, fsmonitor) is read by a child git
+  "diff.submodule=short", // "diff" or "log" starts a git inside a moved submodule, which runs that submodule's diff drivers
   "log.showSignature=false", // gpg.program on a commit shown with its signature
   "protocol.ext.allow=never",
   "protocol.file.allow=user",
@@ -755,6 +756,13 @@ export const LEGACY_RULE_CATALOG = {
     shortDescription: "New unbaselined design system or UI drift finding introduced relative to baseline.",
     help: "Resolve the newly introduced drift finding or review and update the finding baseline.",
   },
+  "dsaf/policy-changed": {
+    id: "dsaf/policy-changed",
+    tier: "finish",
+    defaultLevel: "note",
+    shortDescription: "The gate's own policy (config, waivers or finding baseline) changed in the same diff (--changed-lines).",
+    help: "Review the change to the policy file on its own merits. To keep policy out of a pull request's reach, run with --config <file outside the checkout>.",
+  },
   "dsaf/token-cvd-indistinct": {
     id: "dsaf/token-cvd-indistinct",
     tier: "reflex",
@@ -1413,6 +1421,69 @@ export function failOnBlockingCount(failOn, { floor = 0, reflex = 0, finish = 0 
 export const EXIT_CODES_HELP = "Exit codes: 0 pass | 1 gate failed (--fail-on floor|reflex|finish|none) | 2 usage, config or input error | 3 the tool could not finish";
 
 /**
+ * A skipped file that DSAF supports and should have judged: left out for its size or its bytes. These fail the gate
+ * unless the policy accepts them; `unsupported-extension`, `dsaf-output` and `symlink-outside-target` do not.
+ */
+export const isUnjudgedSkip = (reason) => /^(?:too-large|binary-content)\b/.test(String(reason || ""));
+
+/**
+ * The "failOnUnanalysed" policy of a run: true (zero files analysed or any skipped file fails the gate), false (no
+ * unanalysed file does), undefined (the default: files skipped for size or content fail). `requested` is the flag or
+ * API option, `config` the loaded dsaf.config.json. Throws when the request would change a locked config value.
+ */
+export function resolveUnanalysedMode(requested, config = null, label = "failOnUnanalysed") {
+  const cfgVal = typeof config?.failOnUnanalysed === "boolean" ? config.failOnUnanalysed : undefined;
+  if (requested === undefined || requested === null) return cfgVal;
+  if (config?.locked?.includes("failOnUnanalysed") && Boolean(requested) !== cfgVal) {
+    throw new Error(`${label} conflicts with "failOnUnanalysed": ${cfgVal ?? "unset"}, locked by ${config.path || config.lockedBy || "config"}`);
+  }
+  return Boolean(requested);
+}
+
+/** Whether the files a run left unanalysed fail its gate under `mode` (resolveUnanalysedMode). `cov` is the `files` block. */
+export function unanalysedGateFails(cov, mode) {
+  if (!cov || mode === false) return false;
+  if (mode === true) return cov.analysed === 0 || cov.skippedCount > 0;
+  return (cov.unjudgedCount || 0) > 0;
+}
+
+/** Lines for a text report that name the way out for each kind of unanalysed file that fails or stops the run. */
+export function unanalysedWayOut(cov, mode) {
+  const out = [];
+  if (!cov) return out;
+  if ((cov.failed || []).some((x) => /^timeout\b/.test(String(x?.reason || "")))) {
+    out.push('A file ran past the per-file time limit, so the run is incomplete (exit 3): raise DSAF_FILE_TIMEOUT_MS (milliseconds) or leave the file out with "ignores" in dsaf.config.json.');
+  }
+  if (mode !== false && (cov.unjudgedCount || 0) > 0) {
+    out.push(
+      `${cov.unjudgedCount} supported file${cov.unjudgedCount === 1 ? " was" : "s were"} skipped for size or content, which fails the gate (exit 1): ${
+        (cov.skipped || []).some((x) => /^too-large\b/.test(String(x?.reason || ""))) ? 'raise --max-file-size ("maxFileSize"), ' : ""
+      }leave the file out with "ignores" in dsaf.config.json, or accept unanalysed files with --no-fail-on-unanalysed ("failOnUnanalysed": false).`
+    );
+  }
+  return out;
+}
+
+/** "12 excluded by default patterns, 3 by config \"ignores\"": who left the files.excluded paths out. */
+export const formatExcluded = (files) => {
+  const ignored = files.ignoredCount || 0;
+  return `${files.excludedCount - ignored} excluded by default patterns${ignored > 0 ? `, ${ignored} by config "ignores"` : ""}`;
+};
+
+/**
+ * The word a report heads its result with. "PASS" only when the gate passed and every file in scope was judged.
+ * `passed` is the run's own result when it covers more than the verdict (the `passed` of a dsaf-audit/1 summary).
+ */
+export function verdictLabel(verdict, passed = verdict?.passed) {
+  const v = verdict || {};
+  if (v.status === "incomplete") return "INCOMPLETE";
+  if (passed === false) return "FAIL";
+  if (v.coverageStatus === "no_files") return "NO FILES";
+  if (v.coverageStatus === "partial") return "PARTIAL";
+  return "PASS";
+}
+
+/**
  * Compute CI Honesty Verdict (`dsaf-ci-verdict/1`), preventing soft-skipped checks
  * from silently masquerading as green passes on protected branches.
  */
@@ -1426,13 +1497,15 @@ export function computeCiVerdict({
   failOnSoftSkip = false,
   gateFailures = [],
   files = null,
-  failOnUnanalysed = false,
+  failOnUnanalysed = undefined, // true | false | undefined: see resolveUnanalysedMode
   failOn = "floor",
 } = {}) {
   const blockingFindings = failOnBlockingCount(failOn, { floor: floorCount, reflex: reflexCount, finish: finishCount });
-  const gateFails = Array.isArray(gateFailures) ? gateFailures.filter(Boolean) : [];
   // Coverage (A4): "0 findings" is only a pass for files that were actually analysed.
   const cov = files && typeof files === "object" ? files : null;
+  const otherFails = Array.isArray(gateFailures) ? gateFailures.filter(Boolean) : [];
+  const unanalysedFails = unanalysedGateFails(cov, failOnUnanalysed);
+  const gateFails = unanalysedFails ? [...otherFails, "unanalysed-files"] : otherFails;
   const coverageStatus = !cov
     ? null
     : cov.failedCount > 0
@@ -1451,13 +1524,17 @@ export function computeCiVerdict({
   if (dryRun) {
     status = "dry_run";
     exitCode = 0;
-  } else if (blockingFindings > 0 || gateFails.length > 0) {
+  } else if (blockingFindings > 0 || otherFails.length > 0) {
     status = "hard_fail";
     exitCode = 1;
   } else if (coverageStatus === "incomplete") {
     // An in-scope file could not be read or crashed the analyser: fail closed, with its own exit code.
     status = "incomplete";
     exitCode = 3;
+  } else if (unanalysedFails) {
+    // Ahead of the soft skip: an accepted missing browser does not accept files that were never judged.
+    status = coverageStatus;
+    exitCode = 1;
   } else if (skipped.length > 0) {
     if (protectedPolicy) {
       status = "hard_fail";
@@ -1469,7 +1546,6 @@ export function computeCiVerdict({
     }
   } else if (coverageStatus === "no_files" || coverageStatus === "partial") {
     status = coverageStatus;
-    exitCode = failOnUnanalysed ? 1 : 0;
   }
 
   return {
@@ -1488,8 +1564,48 @@ export function computeCiVerdict({
     failOnSoftSkip: Boolean(failOnSoftSkip),
     softSkipOnProtected,
     gateFailures: gateFails,
-    ...(cov ? { coverageStatus, files: { discovered: cov.discovered, analysed: cov.analysed, excluded: cov.excludedCount, skipped: cov.skippedCount, failed: cov.failedCount } } : {}),
+    // What unanalysed files do to the gate: "strict" (any skipped file or zero files fails), "off" (none does),
+    // "default" (supported files skipped for size or content fail).
+    ...(cov ? { unanalysedPolicy: failOnUnanalysed === true ? "strict" : failOnUnanalysed === false ? "off" : "default" } : {}),
+    ...(cov
+      ? { coverageStatus, files: { discovered: cov.discovered, analysed: cov.analysed, excluded: cov.excludedCount, skipped: cov.skippedCount, ...(cov.unjudgedCount > 0 ? { unjudged: cov.unjudgedCount } : {}), failed: cov.failedCount } }
+      : {}),
   };
+}
+
+const GATE_FAILURE_TEXT = {
+  runtime: "The browser audit failed.",
+  regression: "The scorecard regressed against the baseline (dsaf/regression-detected).",
+  "fail-on-new": "New findings are not in the finding baseline (--fail-on-new).",
+  "unused-ignores": "Unused or malformed dsaf-ignore directives (--fail-on-unused-ignores).",
+};
+
+/**
+ * What stopped or failed a run besides its blocking findings: [{ id, kind: "error" | "failure", message }]. JUnit and
+ * SARIF carry only findings otherwise, so a run that exits 3, or 1 for one of these reasons, would read as clean.
+ * `files` is the run's coverage block, `unanalysedTargets` the runtime targets that could not be loaded.
+ */
+export function gateNotices(verdict, { files = null, unanalysedTargets = [] } = {}) {
+  const v = verdict || {};
+  const cov = files || {};
+  const list = (items) => items.slice(0, 5).map((x) => `${x.path ?? x.target} (${x.reason})`).join(", ");
+  const out = [];
+  if (v.exitCode === 3 || v.coverageStatus === "incomplete") {
+    const bad = [...(cov.failed || []), ...(unanalysedTargets || [])];
+    const total = (cov.failedCount || 0) + (unanalysedTargets?.length || 0);
+    out.push({ id: "analysis-incomplete", kind: "error", message: `Analysis incomplete: ${total} file(s) or page(s) could not be analysed${bad.length ? `: ${list(bad)}${total > 5 ? ` and ${total - 5} more` : ""}` : ""}. The findings do not cover them.` });
+  }
+  for (const id of v.gateFailures || []) {
+    const message =
+      id === "unanalysed-files"
+        ? cov.analysed === 0 && !cov.skippedCount
+          ? "No file was analysed (--fail-on-unanalysed)."
+          : `${cov.skippedCount || 0} file(s) in scope were not analysed${cov.skipped?.length ? `: ${list(cov.skipped)}${cov.skippedCount > 5 ? ` and ${cov.skippedCount - 5} more` : ""}` : ""}.`
+        : GATE_FAILURE_TEXT[id] || `The ${id} gate failed.`;
+    out.push({ id, kind: "failure", message });
+  }
+  if (v.softSkipOnProtected) out.push({ id: "soft-skip", kind: "failure", message: `Skipped checks are not accepted here: ${(v.skippedChecks || []).map((s) => (typeof s === "string" ? s : s.check || "unknown")).join(", ")}.` });
+  return out;
 }
 
 /**
@@ -1505,6 +1621,25 @@ if (process.argv.includes("--self-test") && !process.env.DSAF_PROFILE) process.e
 // Same for the result-cache key (dsaf-hook.mjs cacheSecret): a self-test must not create the per-user key file in the home directory.
 if (process.argv.includes("--self-test") && !process.env.DSAF_CACHE_KEY) process.env.DSAF_CACHE_KEY = "self-test-cache-key";
 export const DEFAULT_GATE_PROFILE = GATE_PROFILES.includes(process.env.DSAF_PROFILE) ? process.env.DSAF_PROFILE : "wcag22-aa";
+
+/**
+ * The DSAF_* variables that set gate policy: DSAF_PROFILE, DSAF_MAX_FILE_BYTES, DSAF_FILE_TIMEOUT_MS. A value that is set
+ * but not valid throws (CLI: exit 2). It used to fall back to the default without a word, so DSAF_PROFILE=STRICT gated
+ * with wcag22-aa. Unset and empty mean "not set". Every dsaf CLI checks this at start; runAuditPipeline and checkTarget
+ * check it for API callers.
+ */
+export function assertEnvPolicy(env = process.env) {
+  const profile = env.DSAF_PROFILE;
+  if (profile !== undefined && profile !== "" && !GATE_PROFILES.includes(profile)) {
+    throw new Error(`Invalid DSAF_PROFILE '${escCtl(String(profile))}'. Expected one of: ${GATE_PROFILES.join(", ")} (or unset it).`);
+  }
+  for (const [name, unit] of [["DSAF_MAX_FILE_BYTES", "bytes"], ["DSAF_FILE_TIMEOUT_MS", "milliseconds"], ["DSAF_RUNTIME_TIMEOUT_MS", "milliseconds"]]) {
+    const raw = String(env[name] ?? "").trim();
+    if (raw !== "" && !(Number.isFinite(Number(raw)) && Number(raw) >= 0)) {
+      throw new Error(`Invalid ${name} '${escCtl(raw)}'. Expected a number of ${unit}, 0 or more (or unset it).`);
+    }
+  }
+}
 const WCAG22_ONLY_SC = new Set(["2.4.11", "2.4.12", "2.4.13", "2.5.7", "2.5.8", "3.2.6", "3.3.7", "3.3.8", "3.3.9"]);
 
 export function assertGateProfile(profile) {
@@ -2155,6 +2290,10 @@ export function formatGithubStepSummary(verdict, opts = {}) {
       ? "WARN (soft_skip — checks skipped)"
       : v.softSkipOnProtected
       ? "FAIL (hard_fail — soft_skip forbidden on protected branch)"
+      : v.status === "incomplete"
+      ? "INCOMPLETE (the tool could not analyse every file or page)"
+      : v.status === "partial" || v.status === "no_files"
+      ? `${verdictLabel(v)} (${v.status === "partial" ? "some files in scope were not analysed" : "no file was analysed"})`
       : "FAIL (hard_fail)";
   const skippedText =
     v.skippedChecks.length > 0
@@ -12298,6 +12437,12 @@ function installCliErrorContract() {
 // Only when a dsaf script is the program being run (not when this module is imported as a library).
 if (process.argv[1] && !process.argv.includes("--self-test") && canonPathSimple(dirname(process.argv[1])) === canonPathSimple(dirname(fileURLToPath(import.meta.url)))) {
   installCliErrorContract();
+  try {
+    assertEnvPolicy();
+  } catch (err) {
+    process.stderr.write(`ERROR: ${err.message}\n`);
+    process.exit(2);
+  }
 }
 
 export function isDirectCliEntry(metaUrl, argv1 = process.argv[1]) {
@@ -15435,7 +15580,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
 
   for (const f of findings) {
     const ruleId = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
-    if (cfgRuleLevel(ruleId) === "off" && !(ruleId === "dsaf/floor-waiver-rejected" && floorRejectedLocked)) continue;
+    if (cfgRuleLevel(ruleId) === "off" && !(ruleId === "dsaf/floor-waiver-rejected" && floorRejectedLocked)) {
+      options.onOff?.({ ...f, ruleId, file: f.file || filePath });
+      continue;
+    }
     const meta = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
     const tier = resolveFindingTier(f, meta);
     const rawSev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
@@ -15589,9 +15737,24 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
 export const WAIVERS_FILE = ".dsaf/waivers.json";
 const WAIVER_KEYS = ["rule", "files", "file", "snippetHash", "reason", "owner", "expires", "ticket", "approvedBy"];
 
-/** Today as YYYY-MM-DD (UTC); SOURCE_DATE_EPOCH pins it for reproducible runs and tests. */
+/** Longest a Floor waiver may run: its `expires` is at most this many days after today. */
+export const MAX_FLOOR_WAIVER_DAYS = 365;
+
+let waiverClockNoted = false;
+/**
+ * Today as YYYY-MM-DD (UTC), from the system clock. SOURCE_DATE_EPOCH is not read: a variable set for reproducible
+ * timestamps must not bring an expired waiver back. DSAF_TEST_TODAY=YYYY-MM-DD pins the day for DSAF's own tests; the
+ * run says so on stderr once, and any other value is an error (exit 2).
+ */
 export function waiverToday(env = process.env) {
-  return deterministicNowDate(env).toISOString().slice(0, 10);
+  const pinned = env?.DSAF_TEST_TODAY;
+  if (pinned === undefined || pinned === "") return new Date().toISOString().slice(0, 10);
+  if (!isIsoDay(pinned)) throw new Error(`Invalid DSAF_TEST_TODAY '${escCtl(String(pinned))}'. Expected YYYY-MM-DD; unset it outside DSAF's own tests.`);
+  if (!waiverClockNoted && env === process.env) {
+    waiverClockNoted = true;
+    process.stderr.write(`dsaf: waiver expiry is judged as of ${pinned} (DSAF_TEST_TODAY is set; unset it outside DSAF's own tests)\n`);
+  }
+  return pinned;
 }
 
 /**
@@ -15848,7 +16011,10 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const summary = { waived: 0, expired: 0, expiringSoon: 0 };
   if (!waivers || !Array.isArray(waivers.entries) || waivers.entries.length === 0) return { active: findings, waived: [], summary };
   const today = opts.today || waiverToday();
-  const soon = new Date(Date.parse(`${today}T00:00:00Z`) + 30 * 86_400_000).toISOString().slice(0, 10);
+  const dayAfter = (n) => new Date(Date.parse(`${today}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+  const soon = dayAfter(30);
+  const floorLatest = dayAfter(MAX_FLOOR_WAIVER_DAYS);
+  const sameParty = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
   const absPath = opts.absPath || ((f) => resolve(waivers.dir, String(f.file || "")));
   const who = (e) => `owner ${e.owner}${e.ticket ? `, ticket ${e.ticket}` : ""}`;
   const trail = (e) => ({
@@ -15964,8 +16130,12 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
         ? `the policy file does not set "allowFloorWaivers": true (dsaf.config.json)`
         : !e.approvedBy
         ? `the entry has no "approvedBy"`
+        : sameParty(e.approvedBy, e.owner)
+        ? `its "approvedBy" is the same as its "owner" (a Floor exception needs a second person or team)`
         : !e.expires
         ? `the entry has no "expires"`
+        : e.expires > floorLatest
+        ? `its "expires" (${e.expires}) is more than ${MAX_FLOOR_WAIVER_DAYS} days away (latest allowed today: ${floorLatest})`
         : "";
       if (why) {
         active.push(f);
@@ -16227,6 +16397,18 @@ export function portableTargetPath(targetPath) {
   return root ? relative(root, abs).split(sep).join("/") || "." : ".";
 }
 
+/**
+ * The config file of a run for machine-readable output: relative to the git root of `target` (to `target` outside a
+ * checkout), or the bare file name of a file outside it. "inline" for a config object that came from no file.
+ */
+export function portableConfigPath(configPath, target) {
+  if (!configPath) return "inline";
+  const base = canonPathLossless(resolve(String(target || ".")));
+  const abs = canonPathLossless(resolve(String(configPath)));
+  const rel = relative(findGitRoot(base) || base, abs);
+  return rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel) ? basename(abs) : rel.split(sep).join("/");
+}
+
 export const SARIF_MAX_RESULTS_DEFAULT = 5000;
 export function parseSarifMaxResults(value) {
   if (value === undefined || value === null) return undefined;
@@ -16235,7 +16417,7 @@ export function parseSarifMaxResults(value) {
 }
 
 export function formatSarif(findings, opts = {}) {
-  const { toolVersion = CI_REPORT_VERSION, repoRoot = null, maxResults = SARIF_MAX_RESULTS_DEFAULT } = opts ?? {};
+  const { toolVersion = CI_REPORT_VERSION, repoRoot = null, maxResults = SARIF_MAX_RESULTS_DEFAULT, notices = [], exitCode } = opts ?? {};
   const findingList = Array.isArray(findings) ? findings.filter((f) => f && typeof f === "object") : [];
   // A7: finding paths are relative to the audit target; code scanning wants them from the repository root.
   const gitRoot = repoRoot ? findGitRoot(repoRoot) : null;
@@ -16364,17 +16546,24 @@ export function formatSarif(findings, opts = {}) {
     runs: [
       {
         originalUriBaseIds: { "%SRCROOT%": { description: { text: "Repository root (git top-level); the audit target when it is not inside a git checkout." } } },
-        ...(dropped
+        ...(dropped || notices.length > 0
           ? {
               invocations: [
                 {
-                  executionSuccessful: true,
+                  executionSuccessful: notices.length === 0,
+                  ...(notices.length > 0 && Number.isInteger(exitCode) ? { exitCode } : {}),
                   toolExecutionNotifications: [
-                    {
-                      descriptor: { id: "dsaf/sarif-results-truncated" },
-                      level: "warning",
-                      message: { text: `${dropped} of ${results.length} results were dropped by the SARIF result cap (${cap}); the most severe were kept. Raise it with --sarif-max-results <n> (0 = no cap).` },
-                    },
+                    // gateNotices: why the run failed or stopped although its results may be empty
+                    ...notices.map((n) => ({ descriptor: { id: `dsaf/${n.id}` }, level: "error", message: { text: n.message } })),
+                    ...(dropped
+                      ? [
+                          {
+                            descriptor: { id: "dsaf/sarif-results-truncated" },
+                            level: "warning",
+                            message: { text: `${dropped} of ${results.length} results were dropped by the SARIF result cap (${cap}); the most severe were kept. Raise it with --sarif-max-results <n> (0 = no cap).` },
+                          },
+                        ]
+                      : []),
                   ],
                 },
               ],

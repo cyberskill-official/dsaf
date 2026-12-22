@@ -408,8 +408,8 @@ export function runSelfTest({
       writeFileSync(join(sameLineDir, ".dsaf/waivers.json"), JSON.stringify({ waivers: [{ ...d5Entry, expires }] }));
       return runAuditPipeline({ target: sameLineDir, waivers: loadWaivers(sameLineDir) });
     };
-    const d5SavedEpoch = process.env.SOURCE_DATE_EPOCH;
-    process.env.SOURCE_DATE_EPOCH = "1781481600"; // 2026-06-15
+    const d5SavedToday = process.env.DSAF_TEST_TODAY;
+    process.env.DSAF_TEST_TODAY = "2026-06-15";
     try {
       const d5Live = d5Audit("2026-07-01");
       assert.equal(d5Live.ciGate.waived, 2, "D5: inline waiver + central waiver");
@@ -423,8 +423,8 @@ export function runSelfTest({
       assert.match(d5Dead.ciFindings.find((f) => f.ruleId === "dsaf/waiver-expired").message, /owner web-platform, ticket WEB-42/);
       assert.ok(d5Dead.ciFindings.some((f) => f.ruleId === "dsaf/off-grid-spacing"), "D5: the finding behind an expired waiver is active again");
     } finally {
-      if (d5SavedEpoch === undefined) delete process.env.SOURCE_DATE_EPOCH;
-      else process.env.SOURCE_DATE_EPOCH = d5SavedEpoch;
+      if (d5SavedToday === undefined) delete process.env.DSAF_TEST_TODAY;
+      else process.env.DSAF_TEST_TODAY = d5SavedToday;
       rmSync(join(sameLineDir, ".dsaf"), { recursive: true, force: true });
       rmSync(join(sameLineDir, "src/grid.css"));
     }
@@ -1755,6 +1755,13 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.deepEqual(JSON.parse(gateErr.stdout).error.exitCode, 2, "A5: --json errors are a dsaf-error/1 envelope on stdout");
         assert.equal(JSON.parse(gateErr.stdout).schema, "dsaf-error/1");
         assert.match(gateErr.stderr, /Invalid --fail-on/);
+        // R14-gate-4: a DSAF_* policy variable that is set but not valid ends the run with exit 2 (it used to gate with the default).
+        for (const [name, value] of [["DSAF_PROFILE", "STRICT"], ["DSAF_MAX_FILE_BYTES", "abc"], ["DSAF_FILE_TIMEOUT_MS", "-5"]]) {
+          const envErr = spawnSync(process.execPath, [plSelf, gateDir, "--json", "--fail-on", "none"], { encoding: "utf8", cwd: scratch, env: { ...process.env, [name]: value } });
+          assert.equal(envErr.status, 2, `R14-gate-4: ${name}=${value} must exit 2`);
+          assert.equal(JSON.parse(envErr.stdout).schema, "dsaf-error/1");
+          assert.match(envErr.stderr, new RegExp(`Invalid ${name} '${value}'`));
+        }
         // hook check: with --fail-on the gate sees every tier and --tier only filters the listing.
         const hookSelf = join(dirname(plSelf), "dsaf-hook.mjs");
         const hookRun = (extra) => spawnSync(process.execPath, [hookSelf, "check", gateDir, "--json", ...extra], { encoding: "utf8", cwd: scratch });
@@ -1996,7 +2003,15 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.ok(!scopedPipeRes.ciFindings.some((f) => String(f.file).includes("locales")), `R10-ENG-H4: --scope must not pull root locales or fabricate packages/web/locales: ${JSON.stringify(scopedPipeRes.ciFindings)}`);
 
         const cliMaxSzRes = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), r9PipeRepo, "--max-file-size", "8", "--json"], { encoding: "utf8" });
-        assert.equal(cliMaxSzRes.status, 0, `R10-ENG-M6: --max-file-size CLI flag failed: ${cliMaxSzRes.stderr}`);
+        // R14-gate-5 (was exit 0): the oversized file is skipped, and a supported file left out for its size fails the gate.
+        assert.equal(cliMaxSzRes.status, 1, `R10-ENG-M6: --max-file-size CLI flag failed: ${cliMaxSzRes.stderr}`);
+        assert.equal(JSON.parse(cliMaxSzRes.stdout).ciVerdict.status, "no_files", "every file is over 8 bytes");
+        assert.ok(JSON.parse(cliMaxSzRes.stdout).files.unjudgedCount > 0);
+        const cliMaxSzOff = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), r9PipeRepo, "--max-file-size", "8", "--no-fail-on-unanalysed", "--compact"], { encoding: "utf8" });
+        assert.equal(cliMaxSzOff.status, 0, `R14-gate-5: --no-fail-on-unanalysed accepts the skipped files: ${cliMaxSzOff.stderr}`);
+        assert.match(cliMaxSzOff.stdout, /^DSAF Check \(NO FILES\)/, "R14-gate-5: a run that judged nothing never heads its summary PASS");
+        const cliMaxSzClash = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), r9PipeRepo, "--fail-on-unanalysed", "--no-fail-on-unanalysed"], { encoding: "utf8" });
+        assert.equal(cliMaxSzClash.status, 2, "R14-gate-5: both flags is a usage error");
         assert.ok(!JSON.parse(cliMaxSzRes.stdout).ciFindings.some((f) => f.file === "packages/ds/src/..bad.css"), "R10-ENG-M6: --max-file-size CLI flag must skip oversized file");
 
         const dedupMd = renderAuditMarkdown({
@@ -2663,6 +2678,10 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     }
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });
+    selfTestDefaultExclusions(join(scratch, "r14-exclusions"), runAuditPipeline);
+    selfTestRuntimeChild(join(scratch, "r14-runtime"));
+    selfTestGateNotices(join(scratch, "r14-notices"));
+    selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5 + changed-lines)");
     return 0;
@@ -2856,4 +2875,237 @@ function selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, 
     for (const dir of [fx.bareSelf, join(fx.embeddedBare, "refs")]) assert.equal(runOn(dir, "--changed-lines", "HEAD").status, 2, "a bare repository is not a work tree");
     assert.deepEqual(fx.markers(), [], `the pipeline runs no repository setting: ${fx.markers()}`);
   }
+}
+
+/** R14-gate-6: generic directory names are left out at a package root or when git ignores them, and judged elsewhere; one rule for every scan. */
+function selfTestDefaultExclusions(root, runAuditPipeline) {
+  const bad = '<main><img src="a.png"><button style="color:#ff0000">x</button></main>\n';
+  const put = (rel, text = bad) => {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), text);
+  };
+  const GENERIC = ["build", "dist", "coverage", "draft", "test", "tests", "fixtures", "vendor", "sample", "samples", "example", "examples", "demo", "demos", "demo2"];
+  put("package.json", "{}");
+  put("packages/ui/package.json", "{}");
+  put(".gitignore", "/app/generated/build/\n");
+  for (const n of GENERIC) {
+    put(`${n}/page.html`); // top of the target
+    put(`packages/ui/${n}/page.html`); // package root
+    put(`app/${n}/page.html`); // product code
+  }
+  put("app/generated/build/page.html"); // git-ignored
+  for (const p of ["app/page.test.html", "app/page.spec.html", "app/__tests__/page.html", "app/node_modules/m/page.html", "app/.cache/page.html", "app/storybook-static/page.html", "app/site.min.css"]) put(p);
+  assert.equal(spawnSync("git", ["-C", root, "init", "-q"]).status, 0);
+  const judged = GENERIC.map((n) => `app/${n}/page.html`).sort();
+  const filesOf = (findings, ruleId) => [...new Set(findings.filter((f) => f.ruleId === ruleId).map((f) => f.file))].sort();
+  const cfg = loadConfig(root);
+  assert.deepEqual(filesOf(checkTarget(root, { tier: "all" }).active, "dsaf/a11y-image-alt"), judged, "R14-gate-6: hook check, own walk");
+  const tok = scanTarget(root);
+  assert.equal(tok.filesScanned.uiAndStyle, judged.length, "R14-gate-6: token scan, own walk");
+  const audit = runAuditPipeline({ target: root, config: cfg });
+  assert.deepEqual(filesOf(audit.ciFindings, "dsaf/a11y-image-alt"), judged, "R14-gate-6: check, the pipeline's walk");
+  assert.equal(audit.tokens.filesScanned.uiAndStyle, judged.length);
+  assert.equal("ignoredCount" in audit.files, false);
+  for (const n of ["build", "coverage", "vendor", "tests"]) put(`app/${n}/Raw.jsx`, "export const A = () => <button>x</button>;\n");
+  put("coverage/Raw.jsx", "export const A = () => <button>x</button>;\n");
+  assert.equal(scanAdoption(root, { mode: "C" }).rawHtmlInstances, 4, "R14-gate-6: adoption scan");
+  for (const n of ["build", "coverage", "vendor", "tests"]) rmSync(join(root, `app/${n}/Raw.jsx`));
+  rmSync(join(root, "coverage/Raw.jsx"));
+
+  // R14-gate-7: check lists the links its own walk does not follow (the reasons have their own test in dsaf-hook --self-test).
+  const linkRoot = join(root, "links");
+  put("links/ok.html");
+  put("outside/x.html");
+  if (trySymlink(join(root, "outside"), join(linkRoot, "shared"), "dir") && trySymlink(join(root, "outside/x.html"), join(linkRoot, "x.html")) && trySymlink("gone.css", join(linkRoot, "gone.css"), "file", true)) {
+    const cov = runAuditPipeline({ target: linkRoot, config: cfg }).files;
+    assert.deepEqual([cov.skipped, cov.failed], [
+      [{ path: "shared", reason: "symlink-outside-target" }, { path: "x.html", reason: "symlink-outside-target" }],
+      [{ path: "gone.css", reason: "broken-symlink" }],
+    ], "R14-gate-7: check");
+  }
+  for (const p of ["links", "outside"]) rmSync(join(root, p), { recursive: true });
+
+  // defaultIgnores: false leaves out node_modules and dot-directories only.
+  const off = { path: join(root, "dsaf.config.json"), rules: {}, ignores: [], locked: [], defaultIgnores: false };
+  const offFiles = filesOf(checkTarget(root, { tier: "all", config: off }).active, "dsaf/a11y-image-alt");
+  assert.ok(["build/page.html", "packages/ui/tests/page.html", "app/page.test.html", "app/generated/build/page.html", "app/storybook-static/page.html"].every((f) => offFiles.includes(f)), "R14-gate-6: defaultIgnores false");
+  assert.equal(offFiles.some((f) => /node_modules|\.cache/.test(f)), false);
+
+  // A pull request cannot take product code out with .gitignore: a tracked file is not an ignored one.
+  put(".gitignore", "build/\ncoverage/\n");
+  assert.equal(spawnSync("git", ["-C", root, "add", "-f", "app/coverage"]).status, 0);
+  const tracked = filesOf(checkTarget(root, { tier: "all" }).active, "dsaf/a11y-image-alt");
+  assert.deepEqual([tracked.includes("app/coverage/page.html"), tracked.includes("app/build/page.html")], [true, false], "R14-gate-6: tracked files stay in scope");
+}
+
+/** R14-gate-8: a policy edit in the same diff is reported, and `check` says what the policy took out. */
+function selfTestPolicyChanges(root, { renderAuditMarkdown, renderCheckSummary, runAuditPipeline }) {
+  const pipeline = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
+  const hook = join(dirname(pipeline), "dsaf-hook.mjs");
+  const app = join(root, "repo/app");
+  mkdirSync(join(app, "src"), { recursive: true });
+  const put = (rel, value) => (mkdirSync(dirname(join(root, rel)), { recursive: true }), writeFileSync(join(root, rel), typeof value === "string" ? value : JSON.stringify(value)));
+  const git = (...args) => {
+    const res = spawnSync("git", ["-C", join(root, "repo"), "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+  };
+  const run = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+  const policyOf = (list) => list.filter((f) => f.ruleId === "dsaf/policy-changed").map((f) => [f.file, f.tier, f.scope, /was (\w+) in/.exec(f.message)[1]]);
+  put("repo/policy/base.json", { rules: {} });
+  put("repo/dsaf.config.json", { extends: "./policy/base.json" });
+  put("repo/app/src/a.html", '<img src="a.png">\n<img src="b.png">\n<div style="color:#ff0000">x</div>\n');
+  put("repo/app/src/skip.html", '<img src="a.png">\n');
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  git("commit", "-qm", "init");
+
+  // Clean: product code changes, the policy does not.
+  put("repo/app/src/a.html", '<img src="a.png">\n<img src="b.png">\n<div style="color:#ff0000">x</div>\n<p>y</p>\n');
+  const cleanRun = run(pipeline, app, "--changed-lines", "HEAD", "--json");
+  assert.deepEqual(policyOf(JSON.parse(cleanRun.stdout).ciFindings), [], "R14-gate-8: no policy change, no finding");
+
+  // The policy hides the findings, and tries to hide the notice too.
+  put("repo/dsaf.config.json", { extends: "./policy/base.json", rules: { "dsaf/a11y-image-alt": "off", "dsaf/policy-changed": "off" }, ignores: ["app/src/skip.html", "dsaf.config.json"] });
+  put("repo/policy/base.json", { profile: "wcag22-aa" });
+  put("repo/app/.dsaf/waivers.json", { waivers: [] });
+  const want = [
+    ["../dsaf.config.json", "finish", "project", "changed"],
+    ["../policy/base.json", "finish", "project", "changed"],
+    [".dsaf/waivers.json", "finish", "project", "added"],
+  ];
+  const sorted = (rows) => [...rows].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  const jsonRun = run(pipeline, app, "--changed-lines", "HEAD", "--json");
+  const doc = JSON.parse(jsonRun.stdout);
+  assert.deepEqual(sorted(policyOf(doc.ciFindings)), want, "R14-gate-8: --json");
+  assert.equal(jsonRun.status, 0, "R14-gate-8: advisory, it does not fail the gate");
+  assert.deepEqual([doc.config.rulesOff, doc.config.offFindingsCount, doc.config.ignoreGlobs, doc.files.ignoredCount], [["dsaf/a11y-image-alt", "dsaf/policy-changed"], 2, 2, 1], "R14-gate-8: what the config took out");
+  assert.equal(doc.config.path, "dsaf.config.json", "R14-gate-10: no host path in --json");
+  const text = renderCheckSummary(doc);
+  assert.match(renderAuditMarkdown(doc), /- \*\*Policy changed in this diff:\*\* .*`\.\.\/dsaf\.config\.json`/);
+  assert.match(text, /Policy: 2 rule\(s\) off \(dsaf\/a11y-image-alt, dsaf\/policy-changed; 2 finding\(s\) removed\) · 2 ignore glob\(s\) \(1 path\(s\) left out\)/);
+  assert.match(text, /Policy changed in this diff: .*dsaf\.config\.json/);
+  const hookRun = run(hook, "check", app, "--changed-lines", "HEAD", "--json");
+  assert.deepEqual(sorted(policyOf(JSON.parse(hookRun.stdout).active)), want, "R14-gate-8: hook check");
+  assert.equal(hookRun.status, 0);
+  assert.equal(JSON.parse(hookRun.stdout).config.path, "dsaf.config.json", "R14-gate-10: hook check");
+  assert.match(run(hook, "check", app, "--changed-lines", "HEAD").stdout, /\[FINISH\] \.\.\/dsaf\.config\.json:1 dsaf\/policy-changed/);
+
+  // A deleted policy file changes the policy as much as an edited one.
+  rmSync(join(root, "repo/dsaf.config.json"));
+  assert.ok(policyOf(JSON.parse(run(pipeline, app, "--changed-lines", "HEAD", "--json").stdout).ciFindings).some(([file, , , what]) => file === "../dsaf.config.json" && what === "deleted"), "R14-gate-8: deletion");
+
+  // With the policy outside the repository, the repository's own config is not in force.
+  put("org.json", { profile: "wcag22-aa" });
+  put("repo/dsaf.config.json", { rules: { "dsaf/a11y-image-alt": "off" } });
+  const ext = run(pipeline, app, "--changed-lines", "HEAD", "--json", "--config", join(root, "org.json"));
+  assert.deepEqual(policyOf(JSON.parse(ext.stdout).ciFindings).map(([f]) => f), [".dsaf/waivers.json"], "R14-gate-8: --config outside the repository");
+
+  assert.equal(JSON.parse(ext.stdout).config.path, "org.json", "R14-gate-10: a file outside the repository goes by its name");
+
+  // Waived Floor findings are counted on the same line.
+  const waivedDir = join(root, "waived");
+  put("waived/a.html", '<!-- dsaf-ignore dsaf/token-role-mismatch -- x -->\n<p>x</p>\n');
+  put("waived/dsaf.config.json", { allowFloorWaivers: true });
+  put("waived/.dsaf/waivers.json", { waivers: [{ rule: "dsaf/a11y-image-alt", files: ["b.html"], reason: "Vendor banner replaced in the next release", owner: "web", approvedBy: "design", expires: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10) }] });
+  put("waived/b.html", '<img src="a.png">\n');
+  const w = runAuditPipeline({ target: waivedDir, config: loadConfig(waivedDir), waivers: loadWaivers(waivedDir) });
+  assert.deepEqual([w.ciGate.waived, w.ciGate.waivedFloor], [1, 1], "R14-gate-8: waived Floor findings are counted");
+}
+
+/** R14-gate-9: JUnit and SARIF agree with the exit code when the run stops, or fails a gate, without a blocking finding. */
+function selfTestGateNotices(root) {
+  const pipeline = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
+  const hook = join(dirname(pipeline), "dsaf-hook.mjs");
+  const put = (rel, text) => (mkdirSync(dirname(join(root, rel)), { recursive: true }), writeFileSync(join(root, rel), text));
+  put("clean/a.css", ".a { color: inherit; }\n");
+  put("big/a.css", ".a { color: inherit; }\n");
+  put("big/b.css", `.b { color: inherit; }\n${" ".repeat(1_050_000)}`);
+  put("ignore/a.css", "/* dsaf-ignore dsaf/no-transition-all -- nothing here uses a transition any more */\n.a { color: inherit; }\n");
+  mkdirSync(join(root, "broken"), { recursive: true });
+  put("broken/a.css", ".a { color: inherit; }\n");
+  const linkOk = trySymlink("gone.css", join(root, "broken/b.css"), "file", true);
+  const cases = [
+    ["clean", [], 0, null],
+    ["big", [], 1, ["unanalysed-files", "failure", /1 file\(s\) in scope were not analysed: b\.css \(too-large/]],
+    ["ignore", ["--fail-on-unused-ignores"], 1, ["unused-ignores", "failure", /--fail-on-unused-ignores/]],
+    ...(linkOk ? [["broken", [], 3, ["analysis-incomplete", "error", /could not be analysed: b\.css \(broken-symlink\)/]]] : []),
+  ];
+  for (const [dir, flags, status, notice] of cases) {
+    const at = (name) => join(root, `${dir}-${name}`);
+    const res = spawnSync(process.execPath, [pipeline, join(root, dir), "--sarif", at("p.sarif"), "--junit", at("j.xml"), ...flags], { encoding: "utf8" });
+    assert.equal(res.status, status, `${dir}: ${res.stderr}`);
+    const viaStdout = spawnSync(process.execPath, [pipeline, join(root, dir), "--format", "sarif", ...flags], { encoding: "utf8" });
+    const viaHook = spawnSync(process.execPath, [hook, "check", join(root, dir), "--sarif", at("h.sarif"), ...flags], { encoding: "utf8" });
+    assert.equal(viaHook.status, status, `${dir}: ${viaHook.stderr}`);
+    const junit = readFileSync(at("j.xml"), "utf8");
+    const docs = [readFileSync(at("p.sarif"), "utf8"), viaStdout.stdout, readFileSync(at("h.sarif"), "utf8")].map((t) => JSON.parse(t).runs[0]);
+    if (!notice) {
+      assert.match(junit, /tests="1" failures="0">\n.*\n\s*<testcase classname="DSAF" name="no findings"\/>/);
+      for (const run of docs) assert.equal(run.invocations, undefined);
+      continue;
+    }
+    const [id, kind, message] = notice;
+    assert.match(junit, kind === "error" ? /<testsuites [^>]*failures="0" errors="1">/ : /<testsuites [^>]*failures="1">/, `R14-gate-9: ${dir} JUnit counts`);
+    assert.doesNotMatch(junit, /no findings/);
+    assert.match(junit, new RegExp(`<testcase classname="DSAF gate" name="${id}">\\n\\s*<${kind} message="[^"]+" type="dsaf/${id}"/>`));
+    for (const run of docs) {
+      const [inv] = run.invocations;
+      assert.deepEqual([inv.executionSuccessful, inv.exitCode, inv.toolExecutionNotifications.map((n) => [n.descriptor.id, n.level])], [false, status, [[`dsaf/${id}`, "error"]]], `R14-gate-9: ${dir} SARIF`);
+      assert.match(inv.toolExecutionNotifications[0].message.text, message);
+    }
+  }
+}
+
+/** R14-gate-10/11: what a missing, crashing, hanging or abandoned browser audit does to `check`, with a stub Playwright. */
+function selfTestRuntimeChild(root) {
+  const pipeline = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
+  const pidFile = join(root, "runtime.pid");
+  mkdirSync(join(root, "playwright"), { recursive: true });
+  mkdirSync(join(root, "app"), { recursive: true });
+  writeFileSync(join(root, "app/a.html"), "<p>x</p>\n");
+  writeFileSync(join(root, "playwright/package.json"), JSON.stringify({ name: "playwright", version: "1.50.0", main: "index.js" }));
+  writeFileSync(
+    join(root, "playwright/index.js"),
+    `const launch = async () => {
+  if (process.env.STUB_PW !== "hang") throw new Error("browserType.launch: " + process.env.STUB_PW);
+  require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  setInterval(() => {}, 1000);
+  return new Promise(() => {});
+};
+module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch } };
+`
+  );
+  const env = { ...process.env, NODE_PATH: root, GITHUB_REF_NAME: "", GITHUB_BASE_REF: "", GITHUB_REF_PROTECTED: "" };
+  // The stub must be the Playwright that is loaded: neither the app nor DSAF brings its own in this test.
+  const args = [pipeline, join(root, "app"), "--url", "http://127.0.0.1:9/", "--json", "--allow-soft-skip"];
+  const run = (STUB_PW, extra = {}) => spawnSync(process.execPath, args, { encoding: "utf8", env: { ...env, STUB_PW, ...extra }, timeout: 120_000 });
+  const verdict = (res) => [res.status, JSON.parse(res.stdout).ciVerdict?.status];
+  assert.deepEqual(verdict(run("Executable doesn't exist at /x/chrome")), [0, "soft_skip"], "R14-gate-10: no browser installed");
+  assert.deepEqual(verdict(run("Host system is missing dependencies to run browsers.")), [0, "soft_skip"]);
+  const crash = run("Target page, context or browser has been closed");
+  assert.notEqual(crash.status, 0, "R14-gate-10: a browser that crashes is not a missing browser");
+  assert.doesNotMatch(crash.stdout, /soft_skip/);
+  // R14-gate-11: a pull request into a protected branch does not accept a soft skip.
+  assert.deepEqual(verdict(run("Executable doesn't exist", { GITHUB_REF_NAME: "12/merge", GITHUB_BASE_REF: "main" })), [1, "hard_fail"], "R14-gate-11");
+  assert.deepEqual(verdict(run("Executable doesn't exist", { GITHUB_REF_NAME: "12/merge", GITHUB_BASE_REF: "develop" })), [0, "soft_skip"]);
+  const hung = run("hang", { DSAF_RUNTIME_TIMEOUT_MS: "4000" });
+  assert.equal(hung.status, 3, "R14-gate-10: a hung browser audit ends the run");
+  assert.match(hung.stdout + hung.stderr, /did not finish within 4000 ms/);
+
+  // A signal ends the pipeline only (it waits in spawnSync): the browser audit must notice and end too.
+  rmSync(pidFile, { force: true });
+  const orphanTest = `
+    const { spawn } = require("child_process"), fs = require("fs");
+    const child = spawn(process.execPath, ${JSON.stringify(args)}, { stdio: "ignore", env: { ...process.env, STUB_PW: "hang" } });
+    const deadline = Date.now() + 90000;
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    let pid = 0;
+    const tick = () => {
+      if (Date.now() > deadline) { if (pid) process.kill(pid, "SIGKILL"); child.kill("SIGKILL"); console.log("still running"); return; }
+      if (!pid && fs.existsSync(${JSON.stringify(pidFile)})) { pid = Number(fs.readFileSync(${JSON.stringify(pidFile)}, "utf8")); if (pid) child.kill("SIGTERM"); }
+      if (pid && !alive(pid)) return console.log("ended");
+      setTimeout(tick, 100);
+    };
+    tick();`;
+  assert.equal(spawnSync(process.execPath, ["-e", orphanTest], { encoding: "utf8", env }).stdout.trim(), "ended", "R14-gate-10: no orphaned browser audit");
 }

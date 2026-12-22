@@ -90,6 +90,16 @@
         "skipped": {
           "type": "array"
         },
+        "ignoredCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the excluded paths the config's \"ignores\" took out; the others are default exclusions."
+        },
+        "unjudgedCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the skipped files have a supported extension and were left out for their size (too-large) or bytes (binary-content). They fail the gate unless failOnUnanalysed is false. Present only when there are some."
+        },
         "failedCount": {
           "type": "integer",
           "minimum": 0

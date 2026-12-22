@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
@@ -24,16 +24,17 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { agentConfigDirIn, applyCentralWaivers, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { MODULE_RULES } from "./rule-registry.mjs";
 import { activeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
-import { classifyFindingsByChangedLines, gitChangedLines, summarizeChangedLines } from "./changed-lines.mjs";
+import { classifyFindingsByChangedLines, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc } from "./audit-diff.mjs";
@@ -107,6 +108,8 @@ export function resolveScopedDir(target, rawScope) {
 // `isRunOutput(absPath)` names this run's own output files; they and every file config.mjs classifyDsafGeneratedFile shows
 // to be DSAF output (`outDirs` are this run's output directories) are left out of discovery and listed, by path relative
 // to the root, in `__generated`. Those of them not under this run's output (`__generatedUnanalysed`) count as not analysed.
+// `__links`: symbolic links to a directory, out of the root or to nothing (`real` null); collectUiFiles (dsaf-hook.mjs)
+// decides which of them are missing coverage.
 function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}) {
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
@@ -131,6 +134,7 @@ function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}
   const failed = [];
   const generated = [];
   const generatedUnanalysed = [];
+  const links = [];
 
   while (queue.length > 0 || symQueue.length > 0) {
     let dir;
@@ -164,15 +168,16 @@ function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}
       const rel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
       if (isSym) {
         resolvedReal = safeReal(full);
-        if (!isWithinRoot(resolvedReal)) continue;
         try {
           const st = statSync(full);
           isDir = st.isDirectory();
           isFile = st.isFile();
         } catch {
-          failed.push({ path: rel, reason: "symlink-stat-failed" });
-          continue;
+          resolvedReal = null;
         }
+        const inside = isWithinRoot(resolvedReal);
+        if (isDir || !inside) links.push({ full, real: resolvedReal, isDir });
+        if (!inside) continue;
       }
       if (isDir) {
         const subReal = resolvedReal || join(dirReal, entry.name);
@@ -207,6 +212,7 @@ function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}
   }
   const combined = files.concat(symFiles);
   Object.defineProperty(combined, "__failed", { value: failed, enumerable: false });
+  Object.defineProperty(combined, "__links", { value: links, enumerable: false });
   Object.defineProperty(combined, "__generated", { value: generated, enumerable: false });
   Object.defineProperty(combined, "__generatedUnanalysed", { value: generatedUnanalysed, enumerable: false });
   return combined;
@@ -297,11 +303,18 @@ function createBoundedReadTextCache({ maxFileBytes = 2_000_000, maxTotalBytes = 
   return { readText, clear };
 }
 
+const SUB_SCRIPT_TIMEOUT_MS = 30 * 60 * 1000;
+
 function runSubScript(scriptName, args) {
-  return spawnSync(process.execPath, [join(SCRIPT_DIR, scriptName), ...args], {
+  const raw = String(process.env.DSAF_RUNTIME_TIMEOUT_MS ?? "").trim(); // validated by assertEnvPolicy; 0 turns it off
+  const timeout = raw === "" ? SUB_SCRIPT_TIMEOUT_MS : Number(raw);
+  const res = spawnSync(process.execPath, ["--import", pathToFileURL(join(SCRIPT_DIR, "lib/parent-watch.mjs")).href, join(SCRIPT_DIR, scriptName), ...args], {
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
+    ...(timeout > 0 ? { timeout, killSignal: "SIGKILL" } : {}), // SIGKILL: a script that hangs may not run its SIGTERM handler
   });
+  if (res.error?.code === "ETIMEDOUT") res.error = new Error(`${scriptName} did not finish within ${timeout} ms (DSAF_RUNTIME_TIMEOUT_MS)`);
+  return res;
 }
 
 function loadOrGeneratePersonas(target, recon) {
@@ -395,7 +408,7 @@ export const PERSONA_GROUP_PATTERNS = [
   ["color-token", /(hardcoded-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/, /contrast|dark|token|conformance|low-vision|theme/],
   ["adoption", /(adoption-low|deprecated-prop-used|manifest-coverage-gap|rsc-barrel-use-client|registry-schema-invalid|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)/, /adoption|consumer|conformance|drift|maintainer|governance|token/],
   ["stories", /(story-coverage-gap|component-parity-gap)/, /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/],
-  ["governance", /(waiver-receipt-drift|new-drift-finding|ci-soft-skip|provenance-stale)/, /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
+  ["governance", /(waiver-receipt-drift|new-drift-finding|policy-changed|ci-soft-skip|provenance-stale)/, /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
   ["token-drift", /(important|off-grid|off-scale-|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/, /token|conformance|drift|consumer|visual|maintainer|governance/],
   ["motion", /(transition|layout-transition|autoplay|hidden-at-rest|motion)/, /motion|low-vision|keyboard|visitor|resilience/],
 ];
@@ -503,6 +516,7 @@ function canonicalizeOutputPath(absPath) {
 }
 
 export function runAuditPipeline(optsArg = {}) {
+  assertEnvPolicy();
   const opts = optsArg ?? {};
   if (typeof opts !== "object" || Array.isArray(opts)) {
     throw new Error("Audit options must be an object or null.");
@@ -1136,9 +1150,7 @@ export function runAuditPipeline(optsArg = {}) {
   if (opts.config?.locked?.includes("maxFileSize") && reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null && reqMaxBytesEarly !== opts.config.maxFileSize) {
     throw new Error(`maxFileSize '${reqMaxBytesEarly}' conflicts with "maxFileSize": ${opts.config.maxFileSize ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
   }
-  if (opts.config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && Boolean(opts.failOnUnanalysed) !== Boolean(opts.config.failOnUnanalysed)) {
-    throw new Error(`failOnUnanalysed '${Boolean(opts.failOnUnanalysed)}' conflicts with "failOnUnanalysed": ${Boolean(opts.config.failOnUnanalysed)}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-  }
+  const unanalysedMode = resolveUnanalysedMode(opts.failOnUnanalysed, opts.config, `failOnUnanalysed '${Boolean(opts.failOnUnanalysed)}'`);
   if (opts.config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)) {
     throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
   }
@@ -1220,6 +1232,8 @@ export function runAuditPipeline(optsArg = {}) {
     };
     const subScanFiles = workspaceFiles.filter((wf) => !isCfgIgnoredRelTarget(wf.abs || wf.full || wf.rel));
     if (Array.isArray(workspaceFiles.__failed)) subScanFiles.__failed = workspaceFiles.__failed;
+    const offFindings = []; // what config "off" removed in the token and adoption scans (the hook lists its own)
+    const onOff = (f) => offFindings.push(f);
     const hookOptions = {
       tier: "all",
       dsCss: normalizedDsCss,
@@ -1257,6 +1271,7 @@ export function runAuditPipeline(optsArg = {}) {
         precollectedFiles: subScanFiles,
         readText,
         config: opts.config || null,
+        onOff,
         profile: opts.profile,
         defaultProfile: earlyProfile,
         ruleSet: earlyRuleSet,
@@ -1272,6 +1287,7 @@ export function runAuditPipeline(optsArg = {}) {
       precollectedFiles: subScanFiles,
       readText,
       config: opts.config || null,
+      onOff,
       profile: opts.profile,
       defaultProfile: earlyProfile,
       ruleSet: earlyRuleSet,
@@ -1358,7 +1374,8 @@ export function runAuditPipeline(optsArg = {}) {
           writeFileSync(runtimeFileForDiff, rawRt, "utf8");
         }
       } else if (!runtimePassed) {
-        const missingPlaywright = /Playwright not found|Executable doesn't exist|browserType\.launch/i.test(`${rtRes.stderr || ""}\n${rtErrorEnvelope ? rawRt : ""}`);
+        // Only an environment without a usable browser: a browser that starts and crashes is a failed check, not a skipped one.
+        const missingPlaywright = /Playwright not found|Executable doesn't exist|Chromium distribution '[^']*' is not found|Host system is missing dependencies/i.test(`${rtRes.stderr || ""}\n${rtErrorEnvelope ? rawRt : ""}`);
         if (missingPlaywright && opts.allowSoftSkip) {
           runtimePassed = true;
           skippedChecks.push({ check: "runtime", reason: "Playwright/browser unavailable" });
@@ -1457,8 +1474,10 @@ export function runAuditPipeline(optsArg = {}) {
 
     const hookRes = finishHookWorkers ? finishHookWorkers() : checkTarget(hookTarget, hookOptions);
     finishHookWorkers = null;
+    const defaultExclusionOf = defaultExclusions(target, { config: opts.config });
     for (const badDir of workspaceFiles.__failed || []) {
       const relStr = String(badDir.path || ".").replace(/\\/g, "/");
+      if (defaultExclusionOf(relStr, true) || isCfgIgnoredRelTarget(relStr) || isCfgIgnoredRelTarget(`${relStr}/`)) continue; // out of scope anyway
       if (!normScope || relStr === "." || relStr === normScope || relStr.startsWith(`${normScope}/`)) {
         hookRes.files.failed.push(badDir);
         hookRes.files.failedCount++;
@@ -1555,24 +1574,33 @@ export function runAuditPipeline(optsArg = {}) {
       rawFindings.push(hf);
     }
 
+    let waivedFloor = 0;
+    const isFloor = (f) => String(f?.tier || "").toLowerCase() === "floor";
+    const floorWaivedKeys = new Set();
     const tokenWaivedCounts = new Map();
     for (const w of tokenWaived) {
       if (isCfgIgnoredRelTarget(w.file)) continue;
       const k = `${w.file}:${w.line}:${w.ruleId}`;
+      if (isFloor(w)) floorWaivedKeys.add(k);
       tokenWaivedCounts.set(k, (tokenWaivedCounts.get(k) || 0) + 1);
     }
     const hookWaivedCounts = new Map();
     for (const w of hookWaived) {
       const k = `${w.file}:${w.line}:${w.ruleId}`;
+      if (isFloor(w)) floorWaivedKeys.add(k);
       hookWaivedCounts.set(k, (hookWaivedCounts.get(k) || 0) + 1);
     }
     let waivedTotal = 0;
     for (const k of new Set([...tokenWaivedCounts.keys(), ...hookWaivedCounts.keys()])) {
-      waivedTotal += Math.max(tokenWaivedCounts.get(k) || 0, hookWaivedCounts.get(k) || 0);
+      const n = Math.max(tokenWaivedCounts.get(k) || 0, hookWaivedCounts.get(k) || 0);
+      waivedTotal += n;
+      if (floorWaivedKeys.has(k)) waivedFloor += n;
     }
     if (adoption) {
       const mapAdoptionFile = (f) => (f === (normScope || ".") ? f : relScopedFile(f) || f || ".");
-      waivedTotal += (adoption.waivedFindings || []).filter((w) => !isCfgIgnoredRelTarget(w?.file ? mapAdoptionFile(w.file) : "")).length;
+      const adoptionWaived = (adoption.waivedFindings || []).filter((w) => !isCfgIgnoredRelTarget(w?.file ? mapAdoptionFile(w.file) : ""));
+      waivedTotal += adoptionWaived.length;
+      waivedFloor += adoptionWaived.filter(isFloor).length;
       const emittedRawKeys = new Set(rawFindings.map(dedupKey));
       for (const af of adoption.findings || []) {
         if (!af || !af.ruleId) continue;
@@ -1719,9 +1747,12 @@ export function runAuditPipeline(optsArg = {}) {
     const gateProfile = opts.profile || cfg?.profile || opts.defaultProfile || "strict";
     const cfgIgnored = ignoreMatcher(cfg);
     const cfgDir = cfg?.path ? dirname(cfg.path) : target;
+    // What config "off" removed. Two scanners can report one finding: count it once, by the key the merge above uses.
+    const offKeys = new Set([...offFindings, ...hookRes.offFindings].map((f) => dedupKey({ ...f, file: relScopedFile(f.file) || f.file })));
     let profiled = applyConfigRules(
       applyGateProfile(rawFindings, gateProfile, { ruleSet: earlyRuleSet }),
-      cfg
+      cfg,
+      (f) => offKeys.add(dedupKey(f))
     ).filter((f) => {
       if (!f.file || !cfg?.ignores?.length) return true;
       const relCfg = relative(cfgDir, resolve(target, String(f.file))).replace(/\\/g, "/");
@@ -1755,6 +1786,7 @@ export function runAuditPipeline(optsArg = {}) {
       absPath: (f) => resolve(target, String(f.file || "")),
     });
     waivedTotal += centralWaivers.waived.length;
+    waivedFloor += centralWaivers.waived.filter(isFloor).length;
     const ciFindingsList = [...centralWaivers.active].sort((a, b) => {
       const ra = TIER_RANK[a.tier] ?? 9;
       const rb = TIER_RANK[b.tier] ?? 9;
@@ -1855,6 +1887,13 @@ export function runAuditPipeline(optsArg = {}) {
       }
     }
 
+    // --changed-lines: a policy file changed by the same diff is always reported, first, so no cut list drops it.
+    const policyChanges = changedLineMap
+      ? policyChangeFindings(changedLineMap, target, { config: cfg, paths: [opts.waivers?.path, opts.findingBaselinePath] })
+      : [];
+    for (const f of policyChanges) f.personaIds = []; // for the reviewer, not a persona's experience of the page
+    if (policyChanges.length > 0) effectiveFindings = [...policyChanges, ...effectiveFindings];
+
     const effFailOn = opts.failOn !== undefined && opts.failOn !== null ? assertFailOn(String(opts.failOn)) : "floor";
     const blocksByFailOn = (tier) =>
       effFailOn === "none"
@@ -1884,6 +1923,7 @@ export function runAuditPipeline(optsArg = {}) {
       reflex: gatingFindings.filter((f) => f.tier === "reflex").length,
       finish: gatingFindings.filter((f) => f.tier === "finish").length,
       waived: waivedTotal,
+      ...(waivedFloor > 0 ? { waivedFloor } : {}),
       waiversExpired: centralWaivers.summary.expired,
       waiversExpiringSoon: centralWaivers.summary.expiringSoon,
       unusedIgnores: gatingFindings.filter(
@@ -1897,7 +1937,8 @@ export function runAuditPipeline(optsArg = {}) {
       opts.isProtectedBranch !== undefined
         ? Boolean(opts.isProtectedBranch)
         : process.env.GITHUB_REF_PROTECTED === "true" ||
-          /^(?:main|master|release\/.+)$/i.test(String(process.env.GITHUB_REF_NAME || ""));
+          // On a pull request GITHUB_REF_NAME is "<number>/merge"; GITHUB_BASE_REF is the branch it would merge into.
+          [process.env.GITHUB_REF_NAME, process.env.GITHUB_BASE_REF].some((ref) => /^(?:main|master|release\/.+)$/i.test(String(ref || "")));
     const ciVerdict = computeCiVerdict({
       floorCount: ciGate.floor,
       reflexCount: ciGate.reflex,
@@ -1906,10 +1947,7 @@ export function runAuditPipeline(optsArg = {}) {
       isProtectedBranch,
       failOnSoftSkip: Boolean(opts.failOnSoftSkip),
       files: hookRes.files,
-      failOnUnanalysed:
-        opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null
-          ? Boolean(opts.failOnUnanalysed)
-          : Boolean(opts.config?.failOnUnanalysed),
+      failOnUnanalysed: unanalysedMode,
       failOn: effFailOn,
       gateFailures: [
         !runtimePassed && "runtime",
@@ -1937,7 +1975,7 @@ export function runAuditPipeline(optsArg = {}) {
     if (absSarif) {
       writeValidatedOutputFile(
         absSarif,
-        JSON.stringify(formatSarif(effectiveFindings, { toolVersion: CI_REPORT_VERSION, repoRoot: target, maxResults: opts.sarifMaxResults }), null, 2) + "\n",
+        JSON.stringify(formatSarif(effectiveFindings, { toolVersion: CI_REPORT_VERSION, repoRoot: target, maxResults: opts.sarifMaxResults, notices: gateNotices(ciVerdict, { files: hookRes.files, unanalysedTargets: runtimeUnanalysed }), exitCode: ciVerdict.exitCode }), null, 2) + "\n",
         { label: "--sarif", rootDirs: outGuardRoots }
       );
     }
@@ -1968,7 +2006,7 @@ export function runAuditPipeline(optsArg = {}) {
       profile: gateProfile,
       ...(earlyRuleSet ? { ruleSet: earlyRuleSet.join(".") } : {}),
       ...(opts.waivers ? { waivers: { ...centralWaivers.summary, waived: waivedTotal, findings: centralWaivers.waived } } : {}),
-      ...(cfg ? { config: { path: cfg.path || "inline", hash: cfg.hash || "inline" } } : {}),
+      ...(cfg ? { config: { path: portableConfigPath(cfg.path, target), hash: cfg.hash || "inline", ...policyEffect(cfg, offKeys.size) } } : {}),
       files: hookRes.files,
       unknownValues: hookRes.unknownValues,
       recon: {
@@ -2205,7 +2243,7 @@ export function renderCheckSummary(summary) {
   const cg = summary.ciGate || { floor: 0, reflex: 0 };
   const r = summary.recon || {};
   const d = summary.tokens?.drift || {};
-  const status = summary.passed ? "PASS" : summary.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL";
+  const status = verdictLabel(summary.ciVerdict, summary.passed);
   const complianceStr = d.tokenCompliancePct == null ? "N/A" : `${d.tokenCompliancePct}%`;
   const adoptPart =
     summary.adoption?.componentAdoptionPct != null ? ` · Adoption: ${summary.adoption.componentAdoptionPct}%` : "";
@@ -2219,6 +2257,8 @@ export function renderCheckSummary(summary) {
     `DSAF Check (${status}) — Mode ${r.recommendedMode || "P"} (${r.surfaceMode || "persuade"}) · Compliance: ${complianceStr}${adoptPart}${diffPart}${basePart}`,
     `Floor blockers: ${cg.floor} · Reflex warnings: ${cg.reflex} · Personas checked: ${summary.personas?.count ?? 0}`,
   ];
+  if (policyLine(summary)) lines.push(`Policy: ${policyLine(summary)}`);
+  if (changedPolicyFiles(summary).length > 0) lines.push(`Policy changed in this diff: ${changedPolicyFiles(summary).join(", ")} — review it: it decides what this gate reports`);
   const cl = summary.changedLines;
   if (cl) {
     lines.push(
@@ -2229,7 +2269,7 @@ export function renderCheckSummary(summary) {
   if (cov) {
     const notAnalysed = [...(cov.failed || []), ...(cov.skipped || [])];
     lines.push(
-      `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${cov.excludedCount} excluded by default patterns` +
+      `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${formatExcluded(cov)}` +
         (cov.generatedCount > 0
           ? ` · ${cov.generatedCount} DSAF report file${cov.generatedCount === 1 ? "" : "s"} ignored` +
             (cov.generatedUnanalysedCount > 0 ? ` (${cov.generatedUnanalysedCount} outside this run's output, counted as not analysed)` : "")
@@ -2238,6 +2278,7 @@ export function renderCheckSummary(summary) {
     );
     for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
+    for (const line of unanalysedWayOut(cov, summary.ciVerdict?.unanalysedPolicy === "off" ? false : undefined)) lines.push(`  ${line}`);
     // Vendored and generated files: one line, so moving their findings to Finish is never silent.
     if (cov.vendoredCount > 0) lines.push(formatVendoredSummary(cov));
     if (formatFileKindSummary(cov)) lines.push(formatFileKindSummary(cov));
@@ -2292,6 +2333,30 @@ export function renderCheckSummary(summary) {
   return lines.map(escCtl).join("\n") + "\n";
 }
 
+/** What a config takes out of the gate, for `config` in dsaf-audit/1; {} when it takes nothing out. */
+function policyEffect(cfg, removed) {
+  const rulesOff = Object.keys(cfg.rules || {}).filter((id) => cfg.rules[id] === "off").sort();
+  return {
+    ...(rulesOff.length > 0 ? { rulesOff, offFindingsCount: removed } : {}),
+    ...(cfg.ignores?.length > 0 ? { ignoreGlobs: cfg.ignores.length } : {}),
+  };
+}
+
+/** The one line that says what the project's policy took out of this result, or null when it took out nothing. */
+function policyLine(summary) {
+  const c = summary.config || {};
+  const waived = summary.ciGate?.waived || 0;
+  const parts = [
+    c.rulesOff && `${c.rulesOff.length} rule(s) off (${c.rulesOff.slice(0, 5).join(", ")}${c.rulesOff.length > 5 ? ", …" : ""}; ${c.offFindingsCount} finding(s) removed)`,
+    c.ignoreGlobs && `${c.ignoreGlobs} ignore glob(s) (${summary.files?.ignoredCount || 0} path(s) left out)`,
+    waived > 0 && `${waived} finding(s) waived (${summary.ciGate.waivedFloor || 0} Floor)`,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** Paths of the policy files that the diff of a --changed-lines run touches (dsaf/policy-changed). */
+const changedPolicyFiles = (summary) => (summary.ciFindings || []).filter((f) => f.ruleId === "dsaf/policy-changed").map((f) => f.file);
+
 export function renderAuditMarkdown(summary) {
   const d = summary.tokens.drift;
   const r = summary.recon;
@@ -2302,12 +2367,16 @@ export function renderAuditMarkdown(summary) {
     "",
     `- **Target:** ${formatMdCodeSpan(portableTargetPath(summary.target), false)}`,
     `- **Topology / Surface / Maturity:** \`Mode ${escCell(r.recommendedMode)}\` (${escCell(String(r.topologyLabel || "").replace(/^Mode\s+[SCP]\s+[—-]\s+/i, ""))}) | Surface: ${formatMdCodeSpan(r.surfaceMode || "persuade", false)} | ${formatMdCodeSpan(r.estimatedMaturity, false)} | \`T2-Mock required: ${Boolean(r.t2MockRequired)}\``,
-    `- **Pipeline Status:** ${summary.passed ? "PASS" : summary.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL"}`,
+    `- **Pipeline Status:** ${verdictLabel(summary.ciVerdict, summary.passed)}`,
     ...(summary.runtime?.unanalysedTargets?.length > 0
       ? [`- **Runtime targets not analysed:** ${summary.runtime.unanalysedTargets.map((u) => `${formatMdCodeSpan(String(u.target ?? ""), false)} (${escMdInline(String(u.reason ?? ""))})`).join(", ")}`]
       : []),
     ...(summary.unknownValues?.count > 0 ? [`- **Unknown values:** ${formatUnknownValues(summary.unknownValues)}`] : []),
     `- **CI Gate & Waivers:** Floor=${cg.floor} · Reflex=${cg.reflex} · Finish=${cg.finish} · Waived=${cg.waived} (expired waivers=${cg.waiversExpired ?? 0}, expiring within 30 days=${cg.waiversExpiringSoon ?? 0}) · Unused Ignores=${cg.unusedIgnores}`,
+    ...(policyLine(summary) ? [`- **Policy:** ${escMdInline(policyLine(summary))}`] : []),
+    ...(changedPolicyFiles(summary).length > 0
+      ? [`- **Policy changed in this diff:** ${changedPolicyFiles(summary).map((p) => formatMdCodeSpan(p, false)).join(", ")}. Review it: it decides what this gate reports.`]
+      : []),
     ...(summary.files?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdInline(formatVendoredSummary(summary.files).replace(/^Vendored: /, ""))}`] : []),
     ...(formatFileKindSummary(summary.files) ? [`- **Story and example files:** ${escMdInline(formatFileKindSummary(summary.files).replace(/^Story and example files: /, ""))}`] : []),
     "",
@@ -2492,6 +2561,7 @@ const PIPELINE_CLI_OPTIONS = {
   "fail-on-new": { type: "boolean", default: false },
   "fail-on-soft-skip": { type: "boolean", default: false },
   "fail-on-unanalysed": { type: "boolean", default: false },
+  "no-fail-on-unanalysed": { type: "boolean", default: false },
   "gate-vendored": { type: "boolean", default: false },
   "fail-on-unused-ignores": { type: "boolean", default: false },
   cache: { type: "boolean", default: false },
@@ -2529,7 +2599,7 @@ function main() {
 
   if (values.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--gate-vendored] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed | --no-fail-on-unanalysed] [--gate-vendored] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
         "--findings-ndjson writes every finding, one JSON object per line. JSON summaries (--json, --out) list the first 1000 findings (Floor first) and add `truncated: {total, included}` beyond that; --max-findings-in-summary <n> moves the cap, 0 disables it.\n" +
         "--changed-lines <git-ref> gates only findings on lines added or modified since the merge base of <git-ref> and HEAD (working tree and untracked files included); other findings stay in every output as scope \"pre-existing\" and do not fail the run.\n" +
         "--jobs <n|auto> scans files in n worker threads (auto = one per 200 files, at most 4 and at most cores - 1; default 1); findings are identical to the sequential run.\n" +
@@ -2675,6 +2745,7 @@ function main() {
 
   let cliConfig = null;
   let cliWaivers = null;
+  const cliUnanalysed = values["fail-on-unanalysed"] ? true : values["no-fail-on-unanalysed"] ? false : undefined;
   try {
     const cliTargetAbs = resolve(positionals[0] || ".");
     const cfgLookupDir =
@@ -2699,9 +2770,8 @@ function main() {
     if (cliConfig?.locked.includes("maxFileSize") && cliMaxFileBytes !== undefined && cliMaxFileBytes !== cliConfig.maxFileSize) {
       throw new Error(`--max-file-size ${cliMaxFileBytes} conflicts with "maxFileSize": ${cliConfig.maxFileSize ?? "unset"}, locked by ${cliConfig.path}`);
     }
-    if (cliConfig?.locked.includes("failOnUnanalysed") && values["fail-on-unanalysed"] && !cliConfig.failOnUnanalysed) {
-      throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cliConfig.path}`);
-    }
+    if (values["fail-on-unanalysed"] && values["no-fail-on-unanalysed"]) throw new Error("--fail-on-unanalysed and --no-fail-on-unanalysed are opposites: pass one of them.");
+    resolveUnanalysedMode(cliUnanalysed, cliConfig, cliUnanalysed ? "--fail-on-unanalysed" : "--no-fail-on-unanalysed");
     if (cliConfig?.locked.includes("gateVendored") && values["gate-vendored"] && !cliConfig.gateVendored) {
       throw new Error(`--gate-vendored conflicts with "gateVendored": false, locked by ${cliConfig.path}`);
     }
@@ -2768,7 +2838,7 @@ function main() {
     findingBaselinePath: values["finding-baseline"],
     failOnNew: values["fail-on-new"],
     failOnSoftSkip: values["fail-on-soft-skip"],
-    failOnUnanalysed: values["fail-on-unanalysed"] ? true : undefined,
+    failOnUnanalysed: cliUnanalysed,
     gateVendored: values["gate-vendored"] ? true : undefined,
     failOn,
     sarifMaxResults,
@@ -2790,7 +2860,7 @@ function main() {
   });
 
   if (format === "sarif") {
-    const sarifDoc = formatSarif(summary.ciFindings || [], { toolVersion: CI_REPORT_VERSION, repoRoot: summary.target, maxResults: sarifMaxResults });
+    const sarifDoc = formatSarif(summary.ciFindings || [], { toolVersion: CI_REPORT_VERSION, repoRoot: summary.target, maxResults: sarifMaxResults, notices: gateNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets }), exitCode: summary.ciVerdict?.exitCode });
     process.stdout.write(JSON.stringify(sarifDoc, null, 2) + "\n");
   } else if (format === "dense") {
     process.stdout.write(formatDenseOutput(summary, { repoRoot: summary.target }));

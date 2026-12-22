@@ -25,12 +25,15 @@
  *              (profile strict). It is copied to a temp dir on top of the rule's _context/ (shared base repo) first.
  *   mode-s     a directory run through auditModeSEngineeringDiscipline (audit-adoption.mjs) as Mode S; only for
  *              bundle-gzip-budget, whose byte budgets the pipeline cannot lower (default 30 KB gzip would need big fixtures)
+ *   git-diff   a directory with before/ and after/: before/ is committed in a new git repository, after/ is copied over it, and
+ *              audit() runs with `changedLines: "HEAD"` (`dsaf check . --changed-lines HEAD`)
  * Top-level entries of a directory fixture named `_*` are runner inputs, not project files: `_options.json` holds options
  * for pipeline / mode-s (keys ending in `Path` are resolved against the fixture, `$`-keys are comments).
- * "Today" is pinned to 2026-06-15 (SOURCE_DATE_EPOCH) so waiver expiry fixtures do not rot.
+ * "Today" is pinned to 2026-06-15 (DSAF_TEST_TODAY) so waiver expiry fixtures do not rot.
  * `expect: N` works for file fixtures whose first line can carry a comment. JSON fixtures explain themselves in a "$description" key.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
@@ -38,7 +41,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 process.env.DSAF_PROFILE = "strict";
-process.env.SOURCE_DATE_EPOCH = "1781481600"; // 2026-06-15
+process.env.DSAF_TEST_TODAY = "2026-06-15";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const { checkFile, discoverRepoHookContext } = await import("../../skill/scripts/dsaf-hook.mjs");
 const { RULE_CATALOG } = await import("../../skill/scripts/ci-report.mjs");
@@ -90,6 +93,20 @@ const SCANNERS = {
       return audit(dir, { profile: "strict", ...optionsOf(abs) }).ciFindings;
     } finally {
       if (!inPlace) rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  "git-diff": (abs) => {
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-rule-"));
+    const git = (...args) => assert.equal(spawnSync("git", ["-C", dir, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]).status, 0);
+    try {
+      cpSync(join(abs, "before"), dir, { recursive: true });
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-qm", "before");
+      cpSync(join(abs, "after"), dir, { recursive: true });
+      return audit(dir, { profile: "strict", changedLines: "HEAD", ...optionsOf(abs) }).ciFindings;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   },
   "mode-s": (abs) => auditModeSEngineeringDiscipline(abs, { mode: "S", ...optionsOf(abs) }).findings,

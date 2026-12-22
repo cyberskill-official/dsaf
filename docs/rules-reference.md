@@ -7,7 +7,7 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework
 
-This page is generated directly from the rule catalog in code. It lists 173 rules across three enforcement tiers: 91 Floor (blocking), 63 Reflex (warning), and 19 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 174 rules across three enforcement tiers: 91 Floor (blocking), 63 Reflex (warning), and 20 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
 ## Floor rules — blocking gate failures (91)
 
@@ -177,7 +177,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/waiver-reason-weak`](#waiver-reason-weak) | `warning` | `css`, `jsx`, `html`, `config` | `always` | dsaf-ignore waiver missing concrete justification (>= 12 chars). **Fix:** Add `-- <project-specific rationale>` (at least 12 characters, non-boilerplate). |
 | [`dsaf/waiver-receipt-drift`](#waiver-receipt-drift) | `warning` | `config` | `always` | SHA-256 waiver or N/A evidence receipt drifted from source bytes. **Fix:** Re-verify the waived/N/A target file and refresh evidence receipts (`dsaf doctor --refresh-receipts`) or resolve the finding. |
 
-## Finish rules — advisory craft and hygiene notes (19)
+## Finish rules — advisory craft and hygiene notes (20)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Note (except dsaf/unused-ignore: warning)**
 
@@ -197,6 +197,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Not
 | [`dsaf/dtcg-contrast-possible`](#dtcg-contrast-possible) | `note` | `tokens` | `always` | Text token is below 4.5:1 on surface tokens that nothing shows it is used on. **Fix:** Check whether the text is drawn on the listed surfaces. Declare a pair that is: name the text on-&lt;role>, or list the surface under $extensions "world.cyberskill.dsaf".contrastWith; it is then checked as dsaf/dtcg-contrast-fail. |
 | [`dsaf/llms-txt-missing`](#llms-txt-missing) | `note` | `design-md`, `config` | `modeS` | Design system repository lacks a root llms.txt or docs/llms.txt agent index. **Fix:** Generate llms.txt with `dsaf guardrails --llms-txt` to index DESIGN.md, tokens, and components for coding agents. |
 | [`dsaf/manifest-coverage-gap`](#manifest-coverage-gap) | `note` | `config`, `jsx` | `always` | Shipped component or template file is omitted from _ds_manifest.json / .dsaf/ds-manifest.json. **Fix:** Register shipped UI files in the DS manifest or add a documented allowlist entry. |
+| [`dsaf/policy-changed`](#policy-changed) | `note` | `config` | `always` | The gate's own policy (config, waivers or finding baseline) changed in the same diff (--changed-lines). **Fix:** Review the change to the policy file on its own merits. To keep policy out of a pull request's reach, run with --config &lt;file outside the checkout>. |
 | [`dsaf/semantic-orphan-var`](#semantic-orphan-var) | `note` | `tokens`, `css` | `always` | Unused semantic CSS custom property. **Fix:** Consume the token in components or prune dead semantic tokens. |
 | [`dsaf/slop-ai-tell`](#slop-ai-tell) | `note` | `css`, `jsx`, `html` | `always` | Advisory AI-slop aesthetic tell detected (non-Floor guidance). **Fix:** Replace generic template tells (rounded-box accent borders, nested cards, gradient text, dark glows, marquee, em-dash overuse) with domain-authentic craft. |
 | [`dsaf/story-coverage-gap`](#story-coverage-gap) | `note` | `jsx` | `modeS` | Storybook story coverage for exported DS components is below 80%. **Fix:** Add *.stories.(js\|jsx\|ts\|tsx\|mdx) coverage for exported design system components. |
@@ -4493,6 +4494,21 @@ Core DS entrypoint statically imports a peerDependenciesMeta optional package wi
 - **Fix:** Lazy-import or isolate optional peer dependencies in dedicated sub-path adapters so core consumers never bundle unused peers.
 - **Configure:** `"rules": { "dsaf/optional-peer-leak": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/optional-peer-leak -- <reason>` or a central waiver.
+
+<a id="policy-changed"></a>
+
+### `dsaf/policy-changed`
+
+The gate's own policy (config, waivers or finding baseline) changed in the same diff (--changed-lines).
+
+- **Tier:** Finish (default level `note`)
+- **Basis:** `meta`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.16 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A pull request can switch a rule off, ignore a path or waive a finding next to the code it hides. The gate then passes and its report does not say why. Emitted with --changed-lines when the config, the waiver file or the finding baseline is in the diff. Rule levels, ignores, waivers and baselines do not remove it, because they are what changed.
+- **Fix:** Review the change to the policy file on its own merits. To keep policy out of a pull request's reach, run with --config &lt;file outside the checkout>.
+- **Configure:** `"rules": { "dsaf/policy-changed": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** cannot be waived (it reports on the tool or on waivers).
 
 <a id="provenance-stale"></a>
 

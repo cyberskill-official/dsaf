@@ -263,11 +263,14 @@ export function runSelfTest({
 
   section("runtime-incomplete", () => {
     // R13: an unloaded runtime target reads INCOMPLETE, like the text and Markdown outputs; any other failure stays FAIL.
-    const r13IncHtml = renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: false, runtime: { allPassed: false, coverageStatus: "incomplete", unanalysedTargets: [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }] } });
+    const r13IncHtml = renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: false, ciVerdict: { status: "incomplete" }, runtime: { allPassed: false, coverageStatus: "incomplete", unanalysedTargets: [{ target: "http://127.0.0.1:9/b", reason: "net::ERR_CONNECTION_REFUSED" }] } });
     assert.match(r13IncHtml, /<span class="pill pill--fail">INCOMPLETE<\/span>/);
     const r13FailHtml = renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: false, runtime: { allPassed: false, coverageStatus: "complete" } });
     assert.match(r13FailHtml, /<span class="pill pill--fail">FAIL<\/span>/);
     assert.match(renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: true }), /<span class="pill pill--pass">PASS<\/span>/);
+    // R14-gate-5: a passing run that left files out, or analysed none, does not read PASS.
+    assert.match(renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: true, ciVerdict: { status: "partial", passed: true, coverageStatus: "partial" } }), /<span class="pill pill--warn">PARTIAL<\/span>/);
+    assert.match(renderHtmlReport({ target: "/workspace/my-dsaf-app", passed: true, ciVerdict: { status: "no_files", passed: true, coverageStatus: "no_files" } }), /<span class="pill pill--warn">NO FILES<\/span>/);
   });
 
   section("runtime-craft", () => {

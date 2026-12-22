@@ -48,13 +48,14 @@ Any key not listed below fails validation with exit code `2`.
 | `ruleSet` | version string (`"2026.12"`, `"2026.12.1"`) | none | Pins gating rules to a release version; newer rules report at `Finish` and never fail the gate. |
 | `rules` | object (`<rule-id>`: `"off"` \| `"warn"` \| `"error"`) | `{}` | Overrides individual rules after the gate profile is applied (`off` suppresses, `warn` sets `Reflex`, `error` sets `Floor`). |
 | `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the directory of the configuration file that declares them. A leading `/` is optional and anchors the glob at that directory, as in `.gitignore` (`/dist/**` equals `dist/**`). `*` does not cross `/`: `*.css` matches only files directly in that directory, and `**/*.css` matches at any depth. |
-| `failOnUnanalysed` | boolean | `false` | Fails with exit code `1` when zero files are analyzed or any file is skipped. Equivalent to `--fail-on-unanalysed`. |
+| `defaultIgnores` | boolean | `true` | `false` turns the [default exclusions](exit-codes.md#default-exclusions) off: only `node_modules` and directories whose name starts with a dot are still left out. List what you do not want analysed in `ignores`. |
+| `failOnUnanalysed` | boolean | unset | Unset: exit `1` when a supported file is skipped for its size or binary content. `true`: exit `1` when zero files are analyzed or any file is skipped (`--fail-on-unanalysed`). `false`: no skipped file fails the gate (`--no-fail-on-unanalysed`). See [Files that were not analysed](exit-codes.md#files-that-were-not-analysed). |
 | `vendored` | array of glob patterns | `[]` | Vendored or generated paths, matched like `ignores`. Their files are still analysed; their findings are reported at `Finish`. See [Vendored and generated files](#vendored-and-generated-files). |
 | `gateVendored` | boolean | `false` | `true` makes vendored and generated files gate like authored code. Equivalent to `--gate-vendored`. |
 | `trustVendoredMarkers` | boolean | `false` | `true` lets a marker a file carries (`DO NOT EDIT`, `@generated`) move its `Floor` findings to `Finish` too. By default a marker moves `Reflex` findings only. No command-line flag: the decision belongs in the reviewed config. |
 | `lowerStoryFloor` | boolean | `false` | `true` lets a story or example file's name or place lower its `Floor` findings to `Reflex` too. By default only `Reflex` findings in those files are lowered (to `Finish`). No command-line flag: the decision belongs in the reviewed config. |
 | `externalVarPrefixes` | array of strings | `[]` | Prefixes of CSS custom properties that a stylesheet outside the project defines or reads, such as `["--acme-"]` for a CDN theme. The token audit does not count them as orphans or as primitive tokens, and the runtime audit leaves them out of the root variables it captures. Each entry starts with `--` and ends with `-` or `_`. Tailwind (`--tw-`), Radix, Chakra, MUI, Mantine, Ant Design, WordPress, VitePress, Shiki, Bootstrap (`--bs-`), Material Components (`--mdc-`) and Swiper are built in, each by the exact prefix it emits: `--twitter-blue` is a project variable. |
-| `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. `0` disables the limit. |
+| `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed, which fails the gate unless `failOnUnanalysed` is `false`. `0` disables the limit. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
 | `customRules` | array of rule objects | `[]` | Project rules declared as data (experimental): a CSS declaration, element or token matcher with a message and a level. Never code. See [Custom rules](custom-rules.md). Lock them with `"customRules"` or a rule id in `locked`. |
@@ -75,7 +76,7 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 
 Organizations can lock baseline standards in a shared parent configuration:
 
-- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"`, `"lowerStoryFloor"` or `"externalVarPrefixes"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
+- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"defaultIgnores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"`, `"lowerStoryFloor"` or `"externalVarPrefixes"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
 - Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`.
 
 Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.
@@ -88,7 +89,7 @@ Highest precedence first:
 |---|---|---|---|---|
 | Profile | `--profile` flag | `profile` in `dsaf.config.json` | `DSAF_PROFILE` environment variable | `wcag22-aa` |
 | Rule set | `--rule-set` flag | `ruleSet` in `dsaf.config.json` | none | — |
-| Fail on unanalyzed files | Enabled if either `--fail-on-unanalysed` or `failOnUnanalysed` is `true` | — | — | — |
+| Unanalyzed files | `--fail-on-unanalysed` or `--no-fail-on-unanalysed` flag (API and MCP `failOnUnanalysed`) | `failOnUnanalysed` in `dsaf.config.json` | Default: supported files skipped for size or binary content fail | — |
 | Gate vendored files | `--gate-vendored` flag (MCP and API `gateVendored`) | `gateVendored` in `dsaf.config.json` | `false` | - |
 | File size limit | `--max-file-size` (`check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`) | `maxFileSize` in `dsaf.config.json` | `DSAF_MAX_FILE_BYTES` | `1000000` (`0` disables the limit) |
 
@@ -200,8 +201,8 @@ Rules with no exact ESLint equivalent are not waived by any ESLint comment, for 
 
 Every central waiver entry requires `rule`, `reason`, `owner`, and either `files` (a glob or array of globs) or `file` + `snippetHash` (SHA-256 of the trimmed source line). `expires`, `ticket`, and `approvedBy` are optional. Unknown keys, unknown rule identifiers, or boilerplate reasons exit with code `2`. DTCG token findings in `.json` files reported line 1 in earlier releases and now report the line of their token; a `file` + `snippetHash` entry written for one of them against line 1 still waives that rule's findings in that file, and an entry hashed from the token's own line waives only that token.
 
-- Expired waivers suppress nothing and emit `dsaf/waiver-expired` (`Reflex`).
-- Waiving a `Floor` rule requires both `"allowFloorWaivers": true` in `dsaf.config.json` and `owner`, `approvedBy`, and non-expired `expires` (`YYYY-MM-DD >= today`) on the waiver entry.
+- Expired waivers suppress nothing and emit `dsaf/waiver-expired` (`Reflex`). "Today" is the UTC date of the system clock; `SOURCE_DATE_EPOCH` does not change it.
+- Waiving a `Floor` rule requires `"allowFloorWaivers": true` in `dsaf.config.json` and, on the waiver entry, `owner`, an `approvedBy` that is not the same name as `owner` (compared without case or surrounding spaces), and an `expires` between today and 365 days from today. An entry that misses any of these waives nothing and reports `dsaf/floor-waiver-rejected` with the reason. A Floor exception that is still needed after a year is renewed by editing `expires`, which shows in review.
 - Integrity rules with basis `meta` cannot be waived.
 
 ## Integrity receipts, provenance, and manifest coverage

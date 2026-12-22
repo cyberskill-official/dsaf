@@ -8,7 +8,7 @@
  */
 
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ import "./rules/index.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import {
   applyCentralWaivers,
@@ -87,6 +88,9 @@ import {
   applyGateProfile,
   applyVendoredDemotion,
   detectVendoredFiles,
+  formatExcluded,
+  gateNotices,
+  portableConfigPath,
   formatVendoredSummary,
   vendoredFilesSection,
   applyFileKindDemotion,
@@ -97,6 +101,11 @@ import {
   hasOgRasterizerEvidence,
   imageResponseSpans,
   isOgTemplateFile,
+  assertEnvPolicy,
+  isUnjudgedSkip,
+  resolveUnanalysedMode,
+  unanalysedGateFails,
+  unanalysedWayOut,
   assertGateProfile,
   parseRuleSet,
   DEFAULT_GATE_PROFILE,
@@ -958,34 +967,6 @@ function runWithBudget(fn, ms) {
   }
 }
 
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "_site",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vite",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
-const SKIP_UI_RE_NO_DEMOS =
-  /(\.test\.|\.spec\.|__tests__\/|(?:^|\/)(?:tests?|fixtures|__fixtures__|storybook-static|_audit|_vendor|vendor|docs\/status|public\/assets|static\/chunks|demos?|demo\d+|examples?|samples?|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public|src-tauri\/target)\/|\.min\.(?:css|js)$|\.bundle\.(?:css|js|mjs)$)/i;
-const SKIP_UI_RE_WITH_DEMOS =
-  /(\.test\.|\.spec\.|__tests__\/|(?:^|\/)(?:tests?|fixtures|__fixtures__|storybook-static|_audit|_vendor|vendor|docs\/status|public\/assets|static\/chunks|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public|src-tauri\/target)\/|\.min\.(?:css|js)$|\.bundle\.(?:css|js|mjs)$)/i;
 
 function replaceTopLevelAmpersand(sel, parentSel) {
   const s = String(sel || "");
@@ -11903,7 +11884,7 @@ export function buildFileProjectCompanionIndex(absFile, { config = null, maxFile
   const fileOnly = (reason) => ({ rows: [], note: { status: "file-only", reason } });
   if (!root) return fileOnly("no project root (dsaf.config.json, package.json or .git) above the file");
   const rootRel = relative(dirname(file), root).replace(/\\/g, "/") || ".";
-  const walk = { onlyExts: COMPANION_STYLESHEET_EXTS, maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
+  const walk = { config, onlyExts: COMPANION_STYLESHEET_EXTS, maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
   let sheets;
   try {
     sheets = collectUiFiles(root, walk);
@@ -25806,6 +25787,7 @@ function finalizeScanResult(ctx) {
     profile: effectiveProfile,
     ruleSet: effectiveRuleSet,
     config: options.config,
+    onOff: options.onOff,
     ...(options.fileKindPath ? { fileKindPath: options.fileKindPath } : {}),
   });
   if (litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
@@ -25837,7 +25819,7 @@ function finalizeScanResult(ctx) {
       applied.waived = applyGateProfile(applied.waived, effectiveProfile, { ruleSet: effectiveRuleSet || null });
     }
     if (options.config) {
-      applied.active = applyConfigRules(applied.active, options.config);
+      applied.active = applyConfigRules(applied.active, options.config, options.onOff);
       applied.waived = applyConfigRules(applied.waived, options.config);
       const dropUnusedRule = options.config.rules?.["dsaf/unused-ignore"] === "off";
       const dropMalformedRule = options.config.rules?.["dsaf/waiver-malformed"] === "off";
@@ -25950,7 +25932,7 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
     }
   }
   if (found.length === 0) return res;
-  const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config });
+  const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config, onOff: options.onOff });
   const own = new Set(visit.ruleIds);
   // A dsaf-ignore this pass waived or rejected is not unused, although the main scan (which lists the custom rule as
   // evaluated but saw no stylesheet finding for it) reported it so; its rejection notice is kept, as in `dsaf check`.
@@ -25972,7 +25954,7 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
     waived = applyGateProfile(waived, profile, { ruleSet: options.ruleSet || null });
   }
   if (options.config) {
-    active = applyConfigRules(active, options.config);
+    active = applyConfigRules(active, options.config, options.onOff);
     waived = applyConfigRules(waived, options.config);
   }
   const tier = options.tier || "floor";
@@ -25993,6 +25975,30 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   return out;
 }
 
+/**
+ * What a symbolic link that leads out of the scanned directory (`real` is its target), or nowhere (`real` null), hides
+ * from a scan: { reason, failed } for files.skipped / files.failed, or null when nothing DSAF reads can be behind it.
+ * A broken link named like a UI file is a UI file that cannot be read (failed). Without an extension it may be a
+ * directory, so it is listed as skipped. Any other name (`.env`, `notes.md`) and an editor's `.#file` lock are ignored.
+ */
+function linkIssue(full, real, isDir) {
+  const name = basename(full);
+  const ext = extname(name).toLowerCase();
+  if (name.startsWith(".#")) return null;
+  if (real) return isDir || UI_EXTS.has(ext) ? { reason: "symlink-outside-target", failed: false } : null;
+  if (UI_EXTS.has(ext)) return { reason: "broken-symlink", failed: true };
+  if (ext || name.startsWith(".")) return null;
+  let to = "";
+  try {
+    to = readlinkSync(full);
+  } catch {}
+  return extname(to) ? null : { reason: "broken-symlink", failed: false };
+}
+
+/**
+ * The UI files under `targetPath` (or the file itself). `options.config` is read for "defaultIgnores" only: the caller
+ * applies "ignores". The arrays `excluded`, `skipped`, `failed` and `generated` collect what was left out.
+ */
 export function collectUiFiles(targetPath, options = {}) {
   const abs = resolve(targetPath);
   if (!existsSync(abs)) throw new Error(`Target not found: ${abs}`);
@@ -26035,14 +26041,14 @@ export function collectUiFiles(targetPath, options = {}) {
     const relPath = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candidateReal.toLowerCase() : candidateReal);
     return relPath === "" || (!(relPath === ".." || relPath.startsWith(`..${sep}`)) && !isAbsolute(relPath));
   };
-  const skipRe = includeDemos ? SKIP_UI_RE_WITH_DEMOS : SKIP_UI_RE_NO_DEMOS;
+  const exclusionClass = defaultExclusions(abs, { config: options.config });
   const isExcludedRelPath = (relPath, isDirEntry = false) => {
-    const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    if (!norm || norm === ".") return false;
-    const segs = norm.split("/").filter(Boolean);
-    const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
-    if (dirSegs.some((seg) => SKIP_DIRS.has(seg) || seg.startsWith("."))) return true;
-    return isDirEntry ? skipRe.test(`${norm}/`) : skipRe.test(norm);
+    const cls = exclusionClass(relPath, isDirEntry);
+    return cls !== "" && !(cls === "demo" && includeDemos);
+  };
+  const noteLink = (full, rel, real, isDir) => {
+    const issue = linkIssue(full, real, isDir);
+    if (issue && !isExcludedRelPath(rel, isDir)) (issue.failed ? noteFailed : noteSkipped)(rel, issue.reason);
   };
   const visitedFiles = new Set();
   const normKey = (p) => (ciFs ? p.toLowerCase() : p);
@@ -26071,6 +26077,11 @@ export function collectUiFiles(targetPath, options = {}) {
     const absPref = abs.endsWith(sep) ? abs : abs + sep;
     const rootRealPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
     const isBadRel = (r) => !r || r === ".." || r.startsWith("../") || isAbsolute(r);
+    // Links the caller's walk did not follow (audit-pipeline.mjs walkWorkspace), or followed to outside this directory.
+    for (const link of options.precollectedFiles.__links || []) {
+      const rel = relative(abs, link.full).replace(/\\/g, "/");
+      if (!isBadRel(rel) && !(link.real && isInsideRoot(link.real))) noteLink(link.full, rel, link.real, link.isDir);
+    }
     for (const entry of options.precollectedFiles) {
       const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
       if (!rawPath) continue;
@@ -26138,7 +26149,10 @@ export function collectUiFiles(targetPath, options = {}) {
           realFile = safeReal(full);
         }
       }
-      if (!isInsideRoot(realFile)) continue;
+      if (!isInsideRoot(realFile)) {
+        if (isSym) noteLink(full, rel, realFile, false);
+        continue;
+      }
       let realRel = relative(rootReal, realFile).replace(/\\/g, "/");
       if (ciFs && isBadRel(realRel) && normKey(realFile).startsWith(normKey(rootRealPref))) {
         realRel = realFile.slice(rootRealPref.length).replace(/\\/g, "/");
@@ -26190,10 +26204,7 @@ export function collectUiFiles(targetPath, options = {}) {
       continue;
     }
     for (const e of entries) {
-      if (SKIP_DIRS.has(e.name)) {
-        if (e.name !== ".git" && e.name !== "node_modules") noteExcluded(`${relative(abs, join(dir, e.name)).replace(/\\/g, "/")}/`);
-        continue;
-      }
+      if (e.name === ".git" || e.name === "node_modules") continue;
       const full = join(dir, e.name);
       const isSym = e.isSymbolicLink();
       let isDir = e.isDirectory();
@@ -26201,12 +26212,15 @@ export function collectUiFiles(targetPath, options = {}) {
       let resolvedEntry = null;
       if (isSym) {
         resolvedEntry = safeReal(full);
-        if (!isInsideRoot(resolvedEntry)) continue;
         try {
           const fst = statSync(full);
           isDir = fst.isDirectory();
           isFile = fst.isFile();
         } catch {
+          resolvedEntry = null;
+        }
+        if (!isInsideRoot(resolvedEntry)) {
+          noteLink(full, relative(abs, full).replace(/\\/g, "/"), resolvedEntry, isDir);
           continue;
         }
       }
@@ -28099,6 +28113,7 @@ function parseFlagArgs(argv) {
       github: { type: "boolean", default: false },
       "report-unused-ignores": { type: "boolean", default: false },
       "fail-on-unanalysed": { type: "boolean", default: false },
+      "no-fail-on-unanalysed": { type: "boolean", default: false },
       "gate-vendored": { type: "boolean", default: false },
       "fail-on-unused-ignores": { type: "boolean", default: false },
       "fail-on": { type: "string" },
@@ -28199,7 +28214,9 @@ function parseFlagArgs(argv) {
       github: Boolean(values.github),
       reportUnusedIgnores: Boolean(values["report-unused-ignores"] || values["fail-on-unused-ignores"]),
       failOnUnusedIgnores: Boolean(values["fail-on-unused-ignores"]),
-      failOnUnanalysed: Boolean(values["fail-on-unanalysed"]),
+      // true: any skipped file or zero files fails; false: none does; unset: the config value, else the default.
+      failOnUnanalysed: values["fail-on-unanalysed"] ? true : values["no-fail-on-unanalysed"] ? false : undefined,
+      unanalysedFlagClash: Boolean(values["fail-on-unanalysed"] && values["no-fail-on-unanalysed"]),
       gateVendored: values["gate-vendored"] ? true : undefined,
       // A5: with --fail-on the gate is decoupled from --tier, which then only filters what is listed.
       failOn: values["fail-on"] === undefined ? undefined : assertFailOn(values["fail-on"]),
@@ -28271,6 +28288,7 @@ function scanOneTargetFile(f, ctx, state) {
       cacheFile = null; // unreadable source or damaged entry: scan normally, which reports the real error
     }
   }
+  const off = [];
   try {
     // The watchdog costs a thread per call, so only files big enough to matter get one.
     const r = runWithBudget(
@@ -28291,11 +28309,12 @@ function scanOneTargetFile(f, ctx, state) {
           profile: ctx.profile,
           ruleSet: ctx.ruleSet,
           config: ctx.config,
+          onOff: (x) => off.push({ file: f.rel, line: x.line, ruleId: x.ruleId, tier: x.tier, message: "off" }),
           ...(ctx.stylesheetCustomRules ? { stylesheetCustomRules: true } : {}),
         }),
       size > 32_768 ? ctx.fileTimeoutMs : 0
     );
-    const out = { active: r.active, waived: r.waived, unusedIgnores: r.unusedIgnores, ...(r.unknownValues ? { unknownValues: r.unknownValues } : {}) };
+    const out = { active: r.active, waived: r.waived, unusedIgnores: r.unusedIgnores, ...(off.length > 0 ? { off } : {}), ...(r.unknownValues ? { unknownValues: r.unknownValues } : {}) };
     // B7(b): a result that read another module is not a function of this file's bytes, so it is not cached.
     if (cacheFile && !r.followedImports) {
       let tmp = null;
@@ -28318,7 +28337,8 @@ function scanOneTargetFile(f, ctx, state) {
     return { r: out };
   } catch (err) {
     if (err?.code === "DSAF_BINARY") return { skipped: { path: f.rel, reason: "binary-content" } };
-    if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return { skipped: { path: f.rel, reason: `timeout (> ${ctx.fileTimeoutMs} ms)` } };
+    // The analyser gave up on a file it supports: that is not a verdict on the file, so the run is incomplete (exit 3).
+    if (err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return { failed: { path: f.rel, reason: `timeout (> ${ctx.fileTimeoutMs} ms)` } };
     if (["EACCES", "EPERM", "ENOENT", "EISDIR"].includes(err?.code)) return { failed: { path: f.rel, reason: `unreadable (${err.code})` } };
     // C1: the scanners' own nesting limit (ci-report.mjs MAX_MARKUP_NEST_DEPTH); the message is the whole reason.
     if (err?.code === "DSAF_TOO_DEEP") return { failed: { path: f.rel, reason: String(err.message) } };
@@ -28348,6 +28368,7 @@ function isCacheEntry(e) {
     e.waived.every(isFinding) &&
     Array.isArray(e.unusedIgnores) &&
     e.unusedIgnores.every(isObj) &&
+    (e.off === undefined || (Array.isArray(e.off) && e.off.every(isFinding))) &&
     (e.unknownValues === undefined || (isObj(e.unknownValues) && Object.values(e.unknownValues).every(Number.isFinite)))
   );
 }
@@ -28455,6 +28476,7 @@ export function checkTarget(target, options = {}) {
  * Whatever the job count, outcomes are merged in discovery order, so the result is the sequential one.
  */
 export function startCheckTarget(target, options = {}) {
+  assertEnvPolicy();
   const tier = options.tier || "floor";
   const reportUnusedIgnores = Boolean(options.reportUnusedIgnores);
   const absTarget = resolve(target);
@@ -28466,7 +28488,9 @@ export function startCheckTarget(target, options = {}) {
   const skipped = [];
   const failed = [];
   const generated = [];
+  const cfg = options.config || null;
   const files = collectUiFiles(target, {
+    config: cfg,
     includeDemos: Boolean(options.includeDemos),
     precollectedFiles: options.precollectedFiles,
     excluded,
@@ -28475,18 +28499,27 @@ export function startCheckTarget(target, options = {}) {
     generated,
   });
   // D4: `ignores` from dsaf.config.json, matched against paths relative to the config file's directory.
-  const cfg = options.config || null;
   syncCustomRules(cfg); // catalogs and gate of this thread see the config's custom rules (workers compile their own)
+  // They also cover what discovery could not take: an ignored link, directory or unsupported file is not missing coverage.
+  let ignoredCount = 0;
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const isIgnored = ignoreMatcher(cfg);
     const cfgDir = canonicalizePathWithAncestor(cfg.path ? dirname(cfg.path) : options.configBaseDir ? resolve(options.configBaseDir) : startDir);
-    for (let i = files.length - 1; i >= 0; i--) {
-      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(files[i].full)).replace(/\\/g, "/");
-      if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg)) {
-        excluded.push(files[i].rel);
-        files.splice(i, 1);
+    const isIgnoredAbs = (absPath, maybeDir) => {
+      const relFromCfg = relative(cfgDir, absPath).replace(/\\/g, "/");
+      return Boolean(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg)) && (isIgnored(relFromCfg) || (maybeDir && isIgnored(`${relFromCfg}/`)));
+    };
+    const dropIgnored = (list, absOf, relOf, maybeDir = false) => {
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (!isIgnoredAbs(absOf(list[i]), maybeDir)) continue;
+        excluded.push(relOf(list[i]));
+        ignoredCount++;
+        list.splice(i, 1);
       }
-    }
+    };
+    dropIgnored(files, (f) => canonicalizePathWithAncestor(f.full), (f) => f.rel);
+    // By the link's own path, not its target's: canonicalize the directory, keep the name.
+    for (const list of [skipped, failed]) dropIgnored(list, (x) => join(canonicalizePathWithAncestor(dirname(resolve(startDir, x.path))), basename(x.path)), (x) => x.path, true);
   }
   // C1 per-file guards: one oversized, undecodable or pathological file must not stall or kill the whole run.
   const envNum = (name, dflt) => {
@@ -28570,14 +28603,15 @@ export function startCheckTarget(target, options = {}) {
     jobs > 1
       ? startWorkers({ moduleUrl: import.meta.url, exportName: "checkTargetFilesWorker", jobs, payload: { files, ctx, next: new SharedArrayBuffer(4) } })
       : null;
-  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated, ctx, pool, hasTierTransform, projectStylesheets });
+  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, ignoredCount, skipped, failed, generated, ctx, pool, hasTierTransform, projectStylesheets });
 }
 
-function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated = [], ctx, pool, hasTierTransform, projectStylesheets = null }) {
+function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, ignoredCount = 0, skipped, failed, generated = [], ctx, pool, hasTierTransform, projectStylesheets = null }) {
   let analysed = 0;
   let allActive = [];
   let allWaived = [];
   const allUnused = [];
+  const offFindings = []; // removed by config "off"; one finding can be here twice
   const unknownByRule = {};
   const merge = (outcome) => {
     if (outcome.skipped) return void skipped.push(outcome.skipped);
@@ -28586,6 +28620,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     allActive.push(...outcome.r.active);
     allWaived.push(...outcome.r.waived);
     allUnused.push(...outcome.r.unusedIgnores);
+    for (const f of outcome.r.off || []) offFindings.push(f);
     for (const [rid, n] of Object.entries(outcome.r.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
   };
   if (pool) {
@@ -28618,7 +28653,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     allWaived = applyGateProfile(allWaived, profile, { ruleSet: effectiveRuleSet || null });
   }
   if (cfg) {
-    allActive = applyConfigRules(allActive, cfg);
+    allActive = applyConfigRules(allActive, cfg, (f) => offFindings.push(f));
     allWaived = applyConfigRules(allWaived, cfg);
     const dropUnusedRule = cfg.rules?.["dsaf/unused-ignore"] === "off";
     const dropMalformedRule = cfg.rules?.["dsaf/waiver-malformed"] === "off";
@@ -28698,8 +28733,12 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     analysed,
     excludedCount: excluded.length,
     excluded: excluded.sort(cmpPath).slice(0, CAP),
+    // How many of the excluded paths the config's "ignores" took out (present only when there are some).
+    ...(ignoredCount > 0 ? { ignoredCount } : {}),
     skippedCount: skipped.length,
     skipped: skipped.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
+    // Supported files left out for size or content (present only when there are some): they fail the gate by default.
+    ...(skipped.some((x) => isUnjudgedSkip(x.reason)) ? { unjudgedCount: skipped.filter((x) => isUnjudgedSkip(x.reason)).length } : {}),
     failedCount: failed.length,
     failed: failed.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
     // DSAF's own reports found in the target (present only when there are some, so other output stays unchanged).
@@ -28728,6 +28767,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     },
   };
   Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  Object.defineProperty(result, "offFindings", { value: offFindings, enumerable: false });
   if (ctx.companionIndex) Object.defineProperty(result, "companionIndex", { value: ctx.companionIndex, enumerable: false });
   return result;
 }
@@ -28886,7 +28926,7 @@ function main() {
       [
         `DSAF v${CI_REPORT_VERSION} — Edit-Time Design Hook`,
         "Usage:",
-        "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--gate-vendored] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--changed-lines <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
+        "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed | --no-fail-on-unanalysed] [--gate-vendored] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--changed-lines <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
         "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit|both] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>] [--help]",
         "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest] [--help]",
         "  dsaf hook --self-test",
@@ -28913,6 +28953,7 @@ function main() {
       "json",
       "github",
       "fail-on-unanalysed",
+      "no-fail-on-unanalysed",
       "gate-vendored",
       "fail-on-unused-ignores",
       "fail-on",
@@ -28993,6 +29034,7 @@ function main() {
       "github",
       "report-unused-ignores",
       "fail-on-unanalysed",
+      "no-fail-on-unanalysed",
       "gate-vendored",
       "fail-on-unused-ignores",
       "fail-on",
@@ -29122,16 +29164,14 @@ function main() {
     if (cfg?.locked.includes("maxFileSize") && flags.maxFileSize !== undefined && flags.maxFileSize !== cfg.maxFileSize) {
       throw new Error(`--max-file-size ${flags.maxFileSize} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path}`);
     }
-    if (cfg?.locked.includes("failOnUnanalysed") && flags.failOnUnanalysed && !cfg.failOnUnanalysed) {
-      throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cfg.path}`);
-    }
+    if (flags.unanalysedFlagClash) throw new Error("--fail-on-unanalysed and --no-fail-on-unanalysed are opposites: pass one of them.");
     if (cfg?.locked.includes("gateVendored") && flags.gateVendored && cfg.gateVendored !== true) {
       throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path}`);
     }
     const explicitProfile = flags.profile;
     flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
-    flags.failOnUnanalysed = flags.failOnUnanalysed || Boolean(cfg?.failOnUnanalysed);
+    flags.failOnUnanalysed = resolveUnanalysedMode(flags.failOnUnanalysed, cfg, flags.failOnUnanalysed ? "--fail-on-unanalysed" : "--no-fail-on-unanalysed");
     syncCustomRules(cfg ?? null);
     const waiverCustomRules = collectWaiverCustomRules([absTarget], cfg?.customRules);
     loadedWaivers = loadWaivers(absTarget, { customRules: waiverCustomRules });
@@ -29167,6 +29207,9 @@ function main() {
   let changedLinesSummary = null;
   if (changedLineMap) {
     const baseDir = statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+    const policyChanges = changedLinesModule.policyChangeFindings(changedLineMap, baseDir, { config: cfg, paths: [loadedWaivers?.path] });
+    checkRes.active.unshift(...policyChanges); // first, so the text list cannot cut them off
+    counts.finish += policyChanges.length;
     changedLinesModule.classifyFindingsByChangedLines(checkRes.active, changedLineMap, baseDir);
     const pre = changedLinesModule.preExistingTierCounts(checkRes.active);
     gateCounts = { ...counts, floor: counts.floor - pre.floor, reflex: counts.reflex - pre.reflex, finish: counts.finish - pre.finish };
@@ -29177,7 +29220,7 @@ function main() {
     listTier === analysisTier
       ? checkRes.active
       : checkRes.active.filter(
-          (f) => f.tier === listTier || ((flags.reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f))
+          (f) => f.tier === listTier || f.ruleId === "dsaf/policy-changed" || ((flags.reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f))
         );
   const countsReflectAllTiers = gateNeedsAll || (flags.failOn === "floor" && listTier === "reflex");
   const displayWaived =
@@ -29199,13 +29242,16 @@ function main() {
           waived: displayWaived.length,
         };
   // Exit contract: 0 pass, 1 gate findings (or unanalysed/unused-ignores gate failures), 3 analysis incomplete.
-  const unanalysed = coverage.analysed === 0 || coverage.skippedCount > 0;
   const coverageStatus = coverage.failedCount > 0 ? "incomplete" : coverage.analysed === 0 ? "no_files" : coverage.skippedCount > 0 ? "partial" : "complete";
   const blocking = flags.failOn !== undefined ? failOnBlockingCount(flags.failOn, gateCounts) : flags.tier === "all" ? gateCounts.floor + gateCounts.reflex : flags.tier === "reflex" ? gateCounts.reflex : gateCounts.floor;
   const gatingUnused = changedLineMap ? allUnused.filter((f) => f.scope !== "pre-existing") : allUnused;
-  const gateFailed = blocking > 0 || (flags.failOnUnanalysed && unanalysed) || (flags.failOnUnusedIgnores && gatingUnused.length > 0);
+  const gateFailed = blocking > 0 || unanalysedGateFails(coverage, flags.failOnUnanalysed) || (flags.failOnUnusedIgnores && gatingUnused.length > 0);
   const passed = !gateFailed && coverage.failedCount === 0;
   const exitCode = gateFailed ? 1 : coverage.failedCount > 0 ? 3 : 0;
+  const gateFailures = [
+    unanalysedGateFails(coverage, flags.failOnUnanalysed) && "unanalysed-files",
+    flags.failOnUnusedIgnores && gatingUnused.length > 0 && "unused-ignores",
+  ].filter(Boolean);
 
   const isFileTarget = existsSync(absTarget) && statSync(absTarget).isFile();
   const repoRoot = isFileTarget ? dirname(absTarget) : absTarget;
@@ -29223,13 +29269,18 @@ function main() {
   if (flags.sarif) {
     writeValidatedOutputFile(
       flags.sarif,
-      JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults }), null, 2) + "\n",
+      JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults, notices: gateNotices({ exitCode, coverageStatus, gateFailures }, { files: coverage }), exitCode }), null, 2) + "\n",
       { label: "--sarif", rootDir: repoRoot }
     );
   }
 
   if (checkRes.unknownValues.count > 0) {
     console.error(`DSAF_HOOK_UNKNOWN: ${escCtl(formatUnknownValues(checkRes.unknownValues))}`);
+  }
+  // --github and --format dense keep stdout for their own format; why unanalysed files fail or stop the run goes to stderr.
+  if (coverageStatus !== "complete" && (flags.github || flags.format === "dense")) {
+    console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
+    for (const line of unanalysedWayOut(coverage, flags.failOnUnanalysed)) console.error(`  ${line}`);
   }
   // The fallback is said only where it can matter: when the run reports a focus outline finding that a companion class
   // in another stylesheet might have covered. `files.projectStylesheets` in --json is always there.
@@ -29255,9 +29306,8 @@ function main() {
     if (projectStylesheetsNote) console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (formatFileKindSummary(coverage)) console.error(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);
-    if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
-    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
+    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
   } else {
     console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${displayCounts.floor} reflex=${displayCounts.reflex} waived=${displayCounts.waived} unusedIgnores=${displayCounts.unusedIgnores}`);
     console.log(`DSAF_HOOK_WAIVERS: waived=${displayWaivers.waived} expired=${displayWaivers.expired} expiringWithin30Days=${displayWaivers.expiringSoon}`);
@@ -29270,7 +29320,7 @@ function main() {
     for (const f of textList.slice(0, 30)) {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.fileKindFrom ? ` (${escCtl(f.fileKind)} file: lowered from ${escCtl(f.fileKindFrom)})` : ""}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
     }
-    if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
+    if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${formatExcluded(coverage)}; list in --json files.excluded`);
     if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (formatFileKindSummary(coverage)) console.log(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);
     if (projectStylesheetsNote) console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
@@ -29279,8 +29329,10 @@ function main() {
     if (coverageStatus !== "complete") {
       console.log(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
       for (const x of [...coverage.failed, ...coverage.skipped].slice(0, 10)) console.log(`  [NOT ANALYSED] ${escCtl(x.path)} — ${escCtl(x.reason)}`);
+      for (const line of unanalysedWayOut(coverage, flags.failOnUnanalysed)) console.log(`  ${line}`);
     }
-    console.log(passed ? "DSAF_HOOK_PASSED" : "DSAF_HOOK_FAILED");
+    // PASSED only when every file in scope was judged: a run that analysed nothing, or left files out, says so.
+    console.log(!passed ? "DSAF_HOOK_FAILED" : coverageStatus === "no_files" ? "DSAF_HOOK_NO_FILES" : coverageStatus === "partial" ? "DSAF_HOOK_PARTIAL" : "DSAF_HOOK_PASSED");
   }
 
   return exitAfterStdoutFlush(exitCode);

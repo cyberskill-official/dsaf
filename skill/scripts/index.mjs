@@ -5,7 +5,7 @@
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
-import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
+import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults, resolveUnanalysedMode } from "./ci-report.mjs";
 import { assertConfigRespectsLocks, effectiveConfigHash, EXTERNAL_VAR_PREFIXES_EXPECTED, isExternalVarPrefixList, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
@@ -97,6 +97,9 @@ export function audit(target = ".", options = {}) {
     }
     if (opts.config.externalVarPrefixes !== undefined && !isExternalVarPrefixList(opts.config.externalVarPrefixes)) {
       throw new Error(`Audit option 'config.externalVarPrefixes' ${EXTERNAL_VAR_PREFIXES_EXPECTED} when provided.`);
+    }
+    if (opts.config.defaultIgnores !== undefined && typeof opts.config.defaultIgnores !== "boolean") {
+      throw new Error("Audit option 'config.defaultIgnores' must be a boolean when provided.");
     }
     if (opts.config.lowerStoryFloor !== undefined && typeof opts.config.lowerStoryFloor !== "boolean") {
       throw new Error("Audit option 'config.lowerStoryFloor' must be a boolean when provided.");
@@ -208,9 +211,7 @@ export function audit(target = ".", options = {}) {
   if (opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && typeof opts.failOnUnanalysed !== "boolean") {
     throw new Error("Audit option 'failOnUnanalysed' must be a boolean when provided.");
   }
-  if (config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && opts.failOnUnanalysed !== Boolean(config.failOnUnanalysed)) {
-    throw new Error(`failOnUnanalysed '${opts.failOnUnanalysed}' conflicts with "failOnUnanalysed": ${Boolean(config.failOnUnanalysed)}, locked by ${config.path || config.lockedBy || "config"}`);
-  }
+  resolveUnanalysedMode(opts.failOnUnanalysed, config, `failOnUnanalysed '${opts.failOnUnanalysed}'`);
   if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
     throw new Error("Audit option 'gateVendored' must be a boolean when provided.");
   }

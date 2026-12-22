@@ -10,7 +10,7 @@ DSAF requires **Node.js 20 or later** and ships with **zero npm runtime dependen
 npx @cyberskill/dsaf check .
 ```
 
-Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.15` includes **173 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
+Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.15` includes **174 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
 
 ## 1. Run a quick repository check
 
@@ -42,8 +42,8 @@ The terminal summary prints the gate verdict (`PASS` or `FAIL`) (`INCOMPLETE` wh
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Gate passed. Inspect `Files:` (or `files` in `--json`): `no_files` and `partial` statuses pass unless `--fail-on-unanalysed` is set. |
-| `1` | Gate failed: an active `Floor` finding, runtime failure, regression, `--fail-on-new` match, or unanalyzed files under `--fail-on-unanalysed`. |
+| `0` | No gate failure. The heading says `PASS` only when every file in scope was judged; `PARTIAL` and `NO FILES` mean files were left out (see `Files:` or `files` in `--json`). |
+| `1` | Gate failed: an active `Floor` finding, runtime failure, regression, `--fail-on-new` match, a supported file skipped for its size or binary content (allow with `--no-fail-on-unanalysed`), or any unanalyzed file under `--fail-on-unanalysed`. |
 | `2` | Usage, configuration, or input error (unknown flag, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, unwritable output). |
 | `3` | Incomplete execution: an in-scope file failed to read or analyze, a token JSON file failed to parse, or analysis crashed, exceeded nesting limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
 

@@ -8615,6 +8615,7 @@ export function runSelfTest({
           ["big.css:too-large", "bin.css:binary-content", "legacy.styl:unsupported-extension"]
         );
         assert.equal(cov.files.failedCount, 0);
+        assert.equal(cov.files.unjudgedCount, 2, "R14-gate-5: the two supported files left out for size or content are counted; the .styl file is not");
       } finally {
         rmSync(covDir, { recursive: true, force: true });
       }
@@ -8855,7 +8856,7 @@ export function runSelfTest({
         else rmSync(join(d5Dir, "dsaf.config.json"), { force: true });
         const r = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", d5Dir, "--tier", "all", "--profile", "strict", "--json"], {
           encoding: "utf8",
-          env: { ...process.env, SOURCE_DATE_EPOCH: "1781481600" }, // 2026-06-15
+          env: { ...process.env, DSAF_TEST_TODAY: "2026-06-15" },
         });
         return { status: r.status, stderr: r.stderr, out: r.status === 2 ? null : JSON.parse(r.stdout) };
       };
@@ -8899,11 +8900,14 @@ export function runSelfTest({
         assert.deepEqual(checkTarget(c5Dir, { ...c5Opts, jobs: 2, endWorkerForTest: true }), c5Seq, "C5: lost worker threads fall back to the sequential scan");
         // `auto` is sized by the file count (worker-pool.mjs autoJobs): this 27-file fixture runs sequentially, same result.
         assert.deepEqual(checkTarget(c5Dir, { ...c5Opts, jobs: "auto" }), c5Seq, "C5: jobs 'auto' must equal jobs=1");
+        // R14-gate-5 (was: slow.css listed under skipped): a file that runs past the time budget is a failed file.
         assert.deepEqual(
-          c5Par.files.skipped.map((x) => `${x.path}:${x.reason.split(" ")[0]}`),
+          [...c5Par.files.skipped, ...c5Par.files.failed].map((x) => `${x.path}:${x.reason.split(" ")[0]}`),
           ["big.css:too-large", "bin.css:binary-content", "slow.css:timeout"],
           "C5: size cap, binary check and time budget apply inside workers"
         );
+        assert.deepEqual(c5Par.files.failed, [{ path: "slow.css", reason: "timeout (> 1 ms)" }], "R14-gate-5: the analyser giving up on a file makes the run incomplete");
+        assert.equal(c5Par.passed, false);
         const c5Self = fileURLToPath(HOOK_MODULE_URL);
         const c5Cli = (...extra) => spawnSync(process.execPath, [c5Self, "check", c5Dir, "--tier", "all", "--profile", "strict", "--json", ...extra], { encoding: "utf8" });
         const c5One = c5Cli();
@@ -9368,7 +9372,7 @@ export function runSelfTest({
                 snippetHash: `sha256:${createHash("sha256").update(newCssLine).digest("hex")}`,
                 owner: "team-ui",
                 approvedBy: "lead-reviewer",
-                expires: "2099-01-01",
+                expires: new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10), // a Floor waiver ends within 365 days
                 reason: "Pre-edit approved transition migration step",
               },
             ],
@@ -9522,8 +9526,10 @@ export function runSelfTest({
         try {
           const bigIgnored = join(r12HookGit, "sub/over1m.css");
           writeFileSync(bigIgnored, `.x { transition: all 1s; }\n${" ".repeat(1_050_000)}`);
-          const negEnvChk = checkTarget(bigIgnored);
-          assert.equal(negEnvChk.files.skippedCount, 1, "R12-ENG-L9: negative DSAF_MAX_FILE_BYTES must fall back to default 1MB limit");
+          // R14-gate-4 (was: a negative value falls back to the default limit, R12-ENG-L9)
+          assert.throws(() => checkTarget(bigIgnored), /Invalid DSAF_MAX_FILE_BYTES '-5'/, "R14-gate-4: a negative limit is an error");
+          delete process.env.DSAF_MAX_FILE_BYTES;
+          assert.equal(checkTarget(bigIgnored).files.skippedCount, 1, "the default is 1 MB");
         } finally {
           if (prevMaxEnv === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
           else process.env.DSAF_MAX_FILE_BYTES = prevMaxEnv;
@@ -10369,7 +10375,7 @@ export function runSelfTest({
               reason: "Legacy spacing migrated in next release",
               owner: "web-platform",
               approvedBy: "design-lead",
-              expires: "2028-12-31",
+              expires: new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10), // a Floor waiver ends within 365 days
             },
           ],
         })
@@ -11608,6 +11614,7 @@ export function runSelfTest({
       mkdirSync(join(s503Mono, ".dsaf"), { recursive: true });
       mkdirSync(join(s503Mono, "apps/web/src"), { recursive: true });
       mkdirSync(join(s503Mono, "apps/web/dist"), { recursive: true });
+      writeFileSync(join(s503Mono, "apps/web/package.json"), "{}"); // R14-gate-6: dist/ is left out at a package root
       mkdirSync(join(s503Mono, "apps/root-waived/src"), { recursive: true });
       writeFileSync(
         join(s503Mono, "dsaf.config.json"),
@@ -13503,12 +13510,46 @@ export function runSelfTest({
         assert.deepEqual(s1216Generated, ["src/real-report.html"], "S12-16: symlinks outside root / into dist must NOT trigger isGenerated");
         assert.deepEqual(
           s1216Skipped,
-          [{ path: "src/real-report.html", reason: "dsaf-output" }],
+          // R14-gate-7: the link out of the root is now listed too
+          [{ path: "src/real-report.html", reason: "dsaf-output" }, ...(symOutsideOk ? [{ path: "src/outside-gen.html", reason: "symlink-outside-target" }] : [])],
           "S12-16: only real-report.html hits dsaf-output in skipped; outside/dist symlinks do not trigger isGenerated"
         );
         if (symDistOk) {
           assert.ok(s1216Excluded.includes("src/dist-gen.html"), "S12-16: dist symlink recorded as excluded before isGenerated");
         }
+      }
+    }
+
+    // R14-gate-7: links that leave the target, and broken links, are listed instead of vanishing.
+    {
+      const root = join(scratch, "r14-links");
+      const out = join(scratch, "r14-links-out");
+      for (const d of [join(root, "src"), join(root, "vendor"), join(out, "shared")]) mkdirSync(d, { recursive: true });
+      writeFileSync(join(root, "src/ok.css"), ".a { color: inherit; }\n");
+      writeFileSync(join(out, "theme.css"), ".b { color: inherit; }\n");
+      writeFileSync(join(out, "notes.md"), "x\n");
+      const linked = [
+        [join(out, "theme.css"), "src/theme.css"],
+        [join(out, "shared"), "src/shared", "dir"],
+        [join(out, "notes.md"), "src/notes.md"], // not a UI file: no coverage lost
+        [join(out, "theme.css"), "vendor/theme.css"], // default exclusion
+        ["ok.css", "src/alias.css"], // stays inside: scanned once under its real name
+        ["gone.css", "src/gone.css"],
+        ["gone-dir", "src/gone-dir"], // may be a directory
+        ["gone.txt", "src/NOTES"], // the target's name says it is not one
+        ["gone.env", "src/.env"],
+        ["user@host.1", "src/.#ok.css"], // an editor's lock on ok.css
+      ].map(([to, at, type]) => trySymlink(to, join(root, at), type || "file", true));
+      if (linked.every(Boolean)) {
+        const want = {
+          skipped: [{ path: "src/gone-dir", reason: "broken-symlink" }, { path: "src/shared", reason: "symlink-outside-target" }, { path: "src/theme.css", reason: "symlink-outside-target" }],
+          failed: [{ path: "src/gone.css", reason: "broken-symlink" }],
+        };
+        const res = checkTarget(root, { profile: "strict" });
+        assert.deepEqual({ skipped: res.files.skipped, failed: res.files.failed }, want, "R14-gate-7");
+        assert.equal(res.passed, false, "R14-gate-7: a UI file behind a broken link could not be read");
+        const ign = checkTarget(root, { profile: "strict", config: { rules: {}, locked: [], ignores: ["src/gone*", "src/shared/**"] }, configBaseDir: root });
+        assert.deepEqual([ign.files.skipped, ign.files.failed, ign.files.ignoredCount], [[want.skipped[2]], [], 3], "R14-gate-7: \"ignores\" is the way out");
       }
     }
 

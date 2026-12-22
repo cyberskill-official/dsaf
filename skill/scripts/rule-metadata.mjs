@@ -567,6 +567,14 @@ export const LEGACY_RULE_METADATA = {
     maturity: "experimental",
     since: "2026.12.1",
   },
+  "dsaf/policy-changed": {
+    basis: "meta",
+    standards: [],
+    rationale: "A pull request can switch a rule off, ignore a path or waive a finding next to the code it hides. The gate then passes and its report does not say why. Emitted with --changed-lines when the config, the waiver file or the finding baseline is in the diff. Rule levels, ignores, waivers and baselines do not remove it, because they are what changed.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.16",
+  },
   "dsaf/token-cvd-indistinct": {
     basis: "best-practice",
     standards: [],

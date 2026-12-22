@@ -6,8 +6,8 @@ Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.15`, ar
 
 | Flag | Generated artifact |
 |---|---|
-| `--sarif <file>` | Static Analysis Results Interchange Format (SARIF 2.1.0) with `partialFingerprints`, rule `helpUri` links, and taxonomy tags. |
-| `--junit <file>` | JUnit XML report with one test case per active finding. A test case is a `<failure>` when its tier gates under `--fail-on` (default `floor`), so the failure count agrees with the exit code. |
+| `--sarif <file>` | Static Analysis Results Interchange Format (SARIF 2.1.0) with `partialFingerprints`, rule `helpUri` links, and taxonomy tags. For the same reasons as the `DSAF gate` suite of `--junit`, `invocations` has `executionSuccessful: false`, the exit code and one `toolExecutionNotifications` entry per reason. |
+| `--junit <file>` | JUnit XML report with one test case per active finding. A test case is a `<failure>` when its tier gates under `--fail-on` (default `floor`), so the failure count agrees with the exit code. A run that stops or fails for another reason adds a `DSAF gate` suite: an `<error>` when the analysis is incomplete (exit `3`), a `<failure>` for each gate that is not a finding (files not analysed, `--fail-on-new`, unused ignores, a failed browser audit, a refused soft skip). |
 | `--gitlab-codequality <file>` | GitLab Code Quality JSON report. |
 | `--metrics <file>` | `dsaf-metrics/1` JSON summary (verdict, file coverage, finding counts without source paths). |
 | `--wcag-summary <file.json\|file.md>` | Breakdown by Web Content Accessibility Guidelines (WCAG) success criterion, noting untested criteria explicitly. |
@@ -232,6 +232,30 @@ For a pre-commit or agent hook, `dsaf hook check <dir> --changed <git-ref> --cha
 
 On GitLab CI, set `GIT_DEPTH: 0` and pass `--changed-lines "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"`. The flag combines with `--finding-baseline <file> --scope-new --fail-on-new`: a finding then gates only when it is on a changed line and not baselined.
 
+## Keep the policy outside the pull request
+
+A pull request can edit `dsaf.config.json`, `.dsaf/waivers.json` and the finding baseline next to the code they apply to. DSAF shows such an edit in two ways:
+
+- With `--changed-lines`, every policy file in the diff is reported as [`dsaf/policy-changed`](rules-reference.md#policy-changed) (`Finish`, so it does not fail the gate at the default `--fail-on floor`). This covers the configuration in force, the files it extends inside the repository, the waiver file and the `--finding-baseline` file. Rule levels, `ignores`, waivers and baselines cannot remove the finding.
+- `dsaf check` and the Markdown report of `dsaf audit` have a `Policy` line: the rules that are off and how many findings that removed, the `ignores` globs and how many paths they left out, and the waived findings with their `Floor` count.
+
+To enforce a policy that the pull request cannot change, read it from outside the checked-out branch and pass it with `--config`. The configuration in the branch is then not used, except for its `locked` settings, which can only make the run fail. This example reads the policy from the base branch:
+
+```yaml
+      - name: DSAF check (policy from the base branch)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git show "origin/$BASE_REF:dsaf.config.json" > "$RUNNER_TEMP/dsaf.config.json"
+          npx -y @cyberskill/dsaf@2026.12.15 check . --changed-lines "origin/$BASE_REF" --config "$RUNNER_TEMP/dsaf.config.json"
+```
+
+A few limits apply:
+
+- Relative `extends` paths and the globs in `ignores` and `vendored` are resolved from the directory of the file passed with `--config`. A configuration outside the repository therefore cannot ignore paths inside it, so keep it to `profile`, `ruleSet`, `rules` and the boolean keys.
+- `.dsaf/waivers.json` and `dsaf-ignore` comments are still read from the branch. `Floor` findings stay out of their reach while `"allowFloorWaivers"` is not `true` in the policy you pass.
+- Protect the workflow file itself, for example with a `CODEOWNERS` entry or an organization ruleset that requires the workflow.
+
 ## Common pipeline enhancements
 
 | Goal | Recommended flag or command |
@@ -246,9 +270,9 @@ On GitLab CI, set `GIT_DEPTH: 0` and pass `--changed-lines "origin/$CI_MERGE_REQ
 | Speed up large monorepos | Pass `--jobs auto` (one worker per 200 files, at most 4 and at most cores minus one; each worker adds about 80 to 100 MB of memory) or `--jobs <n>`. |
 | Cache per-file scan results between runs | Pass `--cache`, persist `.dsaf/cache` in your CI cache step (never commit it), and set a secret `DSAF_CACHE_KEY` across runners. |
 | Scope fast hooks to changed files | Run `dsaf hook check . --changed origin/main` (requires sufficient Git fetch depth). On `check`/`audit`, `--changed <baseRef>` scans all files and reports visual-impact diff classification. |
-| Fail on skipped or zero analyzed files | Add `--fail-on-unanalysed`. |
+| Fail on any skipped file or zero analyzed files | Add `--fail-on-unanalysed`. Without it, only supported files skipped for size or binary content fail the gate. |
 | Gate on warnings as well as blockers | Add `--fail-on reflex`. |
-| Reproducible timestamps | Set `SOURCE_DATE_EPOCH=<unix-seconds>`. |
+| Reproducible timestamps | Set `SOURCE_DATE_EPOCH=<unix-seconds>`. Waiver expiry still uses the real date. |
 | Enable browser verification | Install `playwright` (and `axe-core`), run `npx playwright install chromium`, and pass `--url <dir-or-url>` (add `--allow-soft-skip` if Playwright is optional). |
 | Audit interactive UI states | Run `dsaf runtime <target> --actions states.json` ([Action States](configuration.md#action-states-for-dsaf-runtime)); add `--fail-on-unreachable-action` to fail unreachable steps. |
 | Run browser checks inside root containers | Set `DSAF_NO_SANDBOX=1` or pass `--no-sandbox` to `dsaf runtime`. |

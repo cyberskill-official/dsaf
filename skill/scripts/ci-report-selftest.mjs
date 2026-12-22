@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
@@ -1343,7 +1343,21 @@ export function runSelfTest({
       return applyCentralWaivers(findings, loadWaivers(join(d5Root, "src")), { today: "2026-06-15", ...opts });
     };
     assert.equal(loadWaivers(scratch), null, "D5: no waiver file means no waivers");
-    assert.equal(waiverToday({ SOURCE_DATE_EPOCH: "1781481600" }), "2026-06-15", "D5: SOURCE_DATE_EPOCH pins today");
+    // R14-gate-4: DSAF_* policy variables: unset and empty are fine, anything else must be valid.
+    for (const ok of [{}, { DSAF_PROFILE: "" }, { DSAF_PROFILE: "strict", DSAF_MAX_FILE_BYTES: " 0 ", DSAF_FILE_TIMEOUT_MS: "2500" }, { DSAF_MAX_FILE_BYTES: "" }]) assert.doesNotThrow(() => assertEnvPolicy(ok));
+    for (const [bad, why] of [
+      [{ DSAF_PROFILE: "STRICT" }, /Invalid DSAF_PROFILE 'STRICT'/],
+      [{ DSAF_PROFILE: "strict " }, /Invalid DSAF_PROFILE/],
+      [{ DSAF_MAX_FILE_BYTES: "1MB" }, /Invalid DSAF_MAX_FILE_BYTES '1MB'/],
+      [{ DSAF_FILE_TIMEOUT_MS: "-5" }, /Invalid DSAF_FILE_TIMEOUT_MS '-5'/],
+      [{ DSAF_RUNTIME_TIMEOUT_MS: "30m" }, /Invalid DSAF_RUNTIME_TIMEOUT_MS '30m'/],
+    ]) {
+      assert.throws(() => assertEnvPolicy(bad), why, "R14-gate-4");
+    }
+    // R14-gate-2 (was "D5: SOURCE_DATE_EPOCH pins today"): the reproducible-build variable no longer moves the waiver clock.
+    assert.equal(waiverToday({ SOURCE_DATE_EPOCH: "1781481600" }), new Date().toISOString().slice(0, 10), "R14-gate-2: SOURCE_DATE_EPOCH does not pin the waiver clock");
+    assert.equal(waiverToday({ DSAF_TEST_TODAY: "2026-06-15" }), "2026-06-15", "R14-gate-2: the test pin");
+    for (const bad of ["2026-02-30", "tomorrow", "1781481600"]) assert.throws(() => waiverToday({ DSAF_TEST_TODAY: bad }), /Invalid DSAF_TEST_TODAY/, "R14-gate-2: a bad pin is an error, not today");
 
     const d5Valid = d5Run([{ ...d5Ok, expires: "2026-07-01", ticket: "WEB-42" }], [d5Reflex, d5Other]);
     assert.deepEqual(d5Valid.active, [d5Other], "D5: the glob is matched from the directory that holds .dsaf/");
@@ -1365,10 +1379,17 @@ export function runSelfTest({
 
     const d5FloorEntry = { ...d5Ok, rule: "dsaf/no-transition-all", approvedBy: "a11y-lead", expires: "2026-12-31" };
     assert.equal(d5Run([d5FloorEntry], [d5Floor], { allowFloorWaivers: true }).waived[0].approvedBy, "a11y-lead", "D5: approved, dated Floor exception under policy");
+    assert.equal(MAX_FLOOR_WAIVER_DAYS, 365);
+    assert.equal(d5Run([{ ...d5FloorEntry, expires: "2027-06-15" }], [d5Floor], { allowFloorWaivers: true }).waived.length, 1, "R14-gate-3: the last allowed day is accepted");
+    assert.equal(d5Run([{ ...d5Ok, expires: "9999-12-31", approvedBy: "web-platform" }], [d5Reflex]).waived.length, 1, "R14-gate-3: the cap and the second-party rule are for Floor only");
     for (const [entry, allow, why] of [
       [d5FloorEntry, false, /allowFloorWaivers/],
       [{ ...d5FloorEntry, approvedBy: undefined }, true, /no "approvedBy"/],
       [{ ...d5FloorEntry, expires: undefined }, true, /no "expires"/],
+      // R14-gate-3: a Floor exception ends within MAX_FLOOR_WAIVER_DAYS and is approved by someone other than its owner.
+      [{ ...d5FloorEntry, expires: "9999-12-31" }, true, /more than 365 days away \(latest allowed today: 2027-06-15\)/],
+      [{ ...d5FloorEntry, expires: "2027-06-16" }, true, /more than 365 days away/],
+      [{ ...d5FloorEntry, approvedBy: " Web-Platform " }, true, /"approvedBy" is the same as its "owner"/],
     ]) {
       const r = d5Run([JSON.parse(JSON.stringify(entry))], [d5Floor], { allowFloorWaivers: allow });
       assert.equal(r.waived.length, 0);
@@ -7597,6 +7618,43 @@ export function runSelfTest({
       assert.equal(protV.softSkipOnProtected, true);
       assert.equal(protV.exitCode, 1);
       assert.match(formatGithubStepSummary(protV), /soft_skip forbidden on protected branch/);
+      // R14-gate-5: files left unanalysed. Default: a supported file skipped for size or content fails the gate; other
+      // skips and zero files pass with a heading that is not PASS. true: any skip or zero files fails. false: none does.
+      const unjudged = cov({ skippedCount: 2, unjudgedCount: 1, skipped: [{ path: "a.sass", reason: "unsupported-extension" }, { path: "b.tsx", reason: "too-large (9 bytes > 1)" }] });
+      const benign = cov({ skippedCount: 1, skipped: [{ path: "a.sass", reason: "unsupported-extension" }] });
+      const none = cov({ analysed: 0 });
+      const row = (files, failOnUnanalysed) => {
+        const v = computeCiVerdict({ files, failOnUnanalysed });
+        return [v.status, v.exitCode, verdictLabel(v), v.unanalysedPolicy];
+      };
+      assert.deepEqual(row(unjudged, undefined), ["partial", 1, "FAIL", "default"], "R14-gate-5: skipped for size or content fails by default");
+      assert.deepEqual(row(unjudged, false), ["partial", 0, "PARTIAL", "off"], "R14-gate-5: the opt-out passes, and does not say PASS");
+      assert.deepEqual(row(unjudged, true), ["partial", 1, "FAIL", "strict"]);
+      assert.deepEqual(row(benign, undefined), ["partial", 0, "PARTIAL", "default"], "R14-gate-5: an unsupported extension stays benign");
+      assert.deepEqual(row(benign, true), ["partial", 1, "FAIL", "strict"]);
+      assert.deepEqual(row(none, undefined), ["no_files", 0, "NO FILES", "default"], "R14-gate-5: zero files is exit 0 but never PASS");
+      assert.deepEqual(row(none, true), ["no_files", 1, "FAIL", "strict"]);
+      assert.deepEqual(row(cov(), undefined), ["success", 0, "PASS", "default"]);
+      assert.deepEqual(row(cov({ failedCount: 1 }), false), ["incomplete", 3, "INCOMPLETE", "off"], "R14-gate-5: the opt-out does not cover a failed file");
+      assert.equal(computeCiVerdict({ files: unjudged }).files.unjudged, 1);
+      assert.equal("unjudged" in computeCiVerdict({ files: benign }).files, false);
+      assert.deepEqual(computeCiVerdict({ files: unjudged }).gateFailures, ["unanalysed-files"], "R14-gate-5: the failed gate is named");
+      assert.deepEqual([computeCiVerdict({ files: unjudged, floorCount: 1 })].map((v) => [v.status, v.gateFailures]), [["hard_fail", ["unanalysed-files"]]], "R14-gate-5: also next to a blocking finding (a baseline may hide that one)");
+      assert.deepEqual([computeCiVerdict({ files: unjudged, skippedChecks: ["runtime"] })].map((v) => [v.status, v.exitCode]), [["partial", 1]], "R14-gate-5: --allow-soft-skip does not cover unjudged files");
+      assert.equal(verdictLabel(computeCiVerdict({ files: cov() }), false), "FAIL", "the run's own result counts");
+      assert.deepEqual(["too-large (9 bytes > 1)", "binary-content", "unsupported-extension", "dsaf-output", "symlink-outside-target", ""].map(isUnjudgedSkip), [true, true, false, false, false, false]);
+      assert.deepEqual([unanalysedGateFails(null, true), unanalysedGateFails(unjudged, undefined), unanalysedGateFails(benign, undefined), unanalysedGateFails(unjudged, false)], [false, true, false, false]);
+      assert.match(unanalysedWayOut(unjudged, undefined).join("\n"), /raise --max-file-size.*"ignores".*--no-fail-on-unanalysed \("failOnUnanalysed": false\)/, "R14-gate-5: the message names the ways out");
+      assert.doesNotMatch(unanalysedWayOut(cov({ skippedCount: 1, unjudgedCount: 1, skipped: [{ path: "b", reason: "binary-content" }] })).join("\n"), /max-file-size/, "a size limit is no way out for binary content");
+      assert.deepEqual(unanalysedWayOut(unjudged, false), []);
+      assert.match(unanalysedWayOut(cov({ failedCount: 1, failed: [{ path: "x.tsx", reason: "timeout (> 10000 ms)" }] })).join("\n"), /DSAF_FILE_TIMEOUT_MS.*"ignores"/);
+      const lockedOn = { failOnUnanalysed: true, locked: ["failOnUnanalysed"], path: "dsaf.config.json" };
+      assert.deepEqual([resolveUnanalysedMode(undefined, null), resolveUnanalysedMode(null, { failOnUnanalysed: false }), resolveUnanalysedMode(true, { failOnUnanalysed: false }), resolveUnanalysedMode(undefined, lockedOn), resolveUnanalysedMode(true, lockedOn)], [undefined, false, true, true, true]);
+      assert.throws(() => resolveUnanalysedMode(false, lockedOn, "--no-fail-on-unanalysed"), /--no-fail-on-unanalysed conflicts with "failOnUnanalysed": true, locked by dsaf\.config\.json/);
+      assert.throws(() => resolveUnanalysedMode(false, { locked: ["failOnUnanalysed"] }), /"failOnUnanalysed": unset, locked by/, "R14-gate-5: a locked default cannot be switched off");
+      assert.match(formatGithubStepSummary(computeCiVerdict({ files: benign })), /PARTIAL \(some files in scope were not analysed\)/, "R14-gate-5: a partial run is not a hard_fail badge");
+      assert.match(formatGithubStepSummary(computeCiVerdict({ files: none })), /NO FILES \(no file was analysed\)/);
+      assert.match(formatGithubStepSummary(computeCiVerdict({ files: cov({ failedCount: 1 }) })), /INCOMPLETE/);
     }
 
     // Wave 6: Forensic Browser 2.0 RULE_CATALOG parity & tier checks (76 -> 86 rules)
@@ -8926,7 +8984,7 @@ export function runSelfTest({
  *   `core.bare = false` and the same keys, so git would treat it as a work tree.
  * - `embeddedBare`: a project, not a repository, holding such a bare repository at vendor/evil.git.
  * - `superproject`: a checkout whose submodule's own config carries a filter and fsmonitor, with
- *   `submodule.sub.ignore = none` in the superproject's config.
+ *   `submodule.sub.ignore = none` and `diff.submodule = diff` (git diffs inside the submodule) in the superproject's config.
  * - `unborn`: a repository without a commit (DSAF falls back to `git status`).
  * - `oddFilter`: a checkout whose filter driver name contains "=", which `-c` cannot override.
  */
@@ -9008,6 +9066,9 @@ export function buildHostileGitFixtures(root) {
   git(superproject, "commit", "-q", "-m", "a");
   git(superproject, "submodule", "add", "-q", fwd(subSource), "sub");
   git(superproject, "commit", "-q", "-m", "sub");
+  // R14-gate-1: a moved pointer (which --changed-lines has to see) and uncommitted edits on top of it.
+  write(join(superproject, "sub/s.css"), ".s { color: green; }\n");
+  git(join(superproject, "sub"), "commit", "-q", "-am", "bump");
   write(join(superproject, "sub/s.css"), ".s { color: blue; }\n");
 
   const unborn = join(root, "unborn");
@@ -9029,7 +9090,7 @@ export function buildHostileGitFixtures(root) {
   writeFileSync(join(normal, ".git/config"), `${readFileSync(join(normal, ".git/config"), "utf8")}${hostileConfig()}`);
   writeFileSync(join(unborn, ".git/config"), `${readFileSync(join(unborn, ".git/config"), "utf8")}${hostileConfig()}`);
   writeFileSync(join(oddFilter, ".git/config"), `${readFileSync(join(oddFilter, ".git/config"), "utf8")}[filter "a=b"]\n\tclean = "${cmd.clean}"\n`);
-  writeFileSync(join(superproject, ".git/config"), `${readFileSync(join(superproject, ".git/config"), "utf8")}[submodule "sub"]\n\tignore = none\n`);
+  writeFileSync(join(superproject, ".git/config"), `${readFileSync(join(superproject, ".git/config"), "utf8")}[submodule "sub"]\n\tignore = none\n[diff]\n\tsubmodule = diff\n`);
   const subGitDir = join(superproject, ".git/modules/sub");
   writeFileSync(join(subGitDir, "config"), `${readFileSync(join(subGitDir, "config"), "utf8")}${hostileConfig()}`);
 

@@ -166,6 +166,7 @@ export const LEGACY_RULE_DOMAIN_META = {
   "dsaf/deprecated-prop-used": { domains: ["jsx", "config"], requiresContext: { dsComponentsOrConfig: true } },
   "dsaf/waiver-receipt-drift": { domains: ["config"] },
   "dsaf/new-drift-finding": { domains: ["config"] },
+  "dsaf/policy-changed": { domains: ["config"] },
   "dsaf/semantic-orphan-var": { domains: ["tokens", "css"] },
   "dsaf/unused-ignore": { domains: ["css", "jsx", "html", "config"] },
   "dsaf/design-md-incomplete": { domains: ["design-md"] },
