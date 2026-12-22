@@ -1548,9 +1548,15 @@ export function parseRuleSet(value) {
   return m.slice(1).filter((p) => p !== undefined).map(Number);
 }
 
-export function ruleIsNewerThan(ruleId, ruleSet) {
+/**
+ * True when the rule could not block in the pinned release. That is the release that introduced it (`since`), or for a
+ * rule that shipped as experimental the release that made it stable (`stableSince`): an experimental rule blocks only
+ * under --profile strict, so strict compares `since`.
+ */
+export function ruleIsNewerThan(ruleId, ruleSet, profile = null) {
   const normId = normalizeRuleId(typeof ruleId === "string" ? ruleId : "");
-  const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normId) ? RULE_CATALOG[normId].since : null;
+  const entry = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normId) ? RULE_CATALOG[normId] : null;
+  const since = entry ? (profile !== "strict" && entry.stableSince) || entry.since : null;
   const m = since ? /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(since) : null;
   if (!m) return false;
   // Numeric, part by part; a part the pin leaves out matches any value (pin 2026.12 includes since 2026.12.5).
@@ -1573,7 +1579,7 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   // A finding lowered for its file kind (applyFileKindDemotion) already went through the profile: leave it as it is.
   if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && !f.fileKind && tierLow(f) !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
+      f && !f.fileKind && tierLow(f) !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet, profile)
         ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );

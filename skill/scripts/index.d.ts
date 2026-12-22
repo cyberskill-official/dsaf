@@ -143,6 +143,8 @@ export interface RuleMetadata {
   maturity: "stable" | "experimental" | "deprecated";
   /** DSAF version that introduced the rule. */
   since: string;
+  /** Only on a rule that shipped as experimental: the release that made it stable (`--rule-set` compares it). */
+  stableSince?: string;
 }
 
 export interface RuleCatalogEntry extends RuleMetadata {

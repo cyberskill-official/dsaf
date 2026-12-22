@@ -1984,8 +1984,8 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         for (const [label, hookCmd, ciYml] of [
           [
             "pnpm-forward",
-            JSON.stringify({ command: "node ./node_modules/.pnpm/@cyberskill+dsaf@2026.12.16/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
-            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.pnpm/@cyberskill+dsaf@2026.12.16/node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
+            JSON.stringify({ command: "node ./node_modules/.pnpm/@cyberskill+dsaf@2026.12.3/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/.pnpm/@cyberskill+dsaf@2026.12.3/node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n",
           ],
           [
             "scoped-workspace-ancestor",

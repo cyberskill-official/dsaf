@@ -66,6 +66,14 @@ if (process.argv[2] === "--self-test") {
     });
     assert.equal(upperExtraCollision.status, 2);
 
+    // R14-release-2: sarif-category is the 7th value, without a trailing slash; anything that is not a plain category is refused.
+    const baseEnv = { DSAF_TARGET: ".", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" };
+    assert.equal(JSON.parse(runCase("audit", baseEnv).stdout)[6], "");
+    assert.equal(JSON.parse(runCase("audit", { ...baseEnv, DSAF_SARIF_CATEGORY: " dsaf/apps-web/ " }).stdout)[6], "dsaf/apps-web");
+    for (const bad of ["../x", "a//b", "a b", "/a", "a\nb", "a%0Ab", "-a"]) {
+      assert.equal(runCase("audit", { ...baseEnv, DSAF_SARIF_CATEGORY: bad }).status, 2, `sarif-category '${bad}' must be refused`);
+    }
+
     console.log("ACTION_VALIDATE_PATHS_SELFTEST_PASSED");
     process.exit(0);
   } finally {
@@ -85,6 +93,7 @@ const rawSarif = (process.env.DSAF_SARIF_FILE || "").trim();
 const rawVer = (process.env.DSAF_VERSION || "").trim();
 const rawConfig = (process.env.DSAF_CONFIG || "").trim();
 const rawFindingBaseline = (process.env.DSAF_FINDING_BASELINE || "").trim();
+const rawSarifCategory = (process.env.DSAF_SARIF_CATEGORY || "").trim();
 
 const ci = process.platform === "darwin" || process.platform === "win32";
 const norm = (p) => (ci ? p.toLowerCase() : p);
@@ -248,6 +257,11 @@ const resolveExistingRepoFile = (rawSpec, label) => {
 if (rawVer && rawVer !== "bundled" && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawVer)) {
   fail(`ERROR: Input 'dsaf-version' (${rawVer}) must be 'bundled' or a valid npm version/dist-tag.`);
 }
+// The category becomes runs[].automationDetails.id in the SARIF ("<category>/"), which Code Scanning keys uploads on.
+if (rawSarifCategory && !/^[A-Za-z0-9](?:[A-Za-z0-9._-]|\/(?!\/))*$/.test(rawSarifCategory.replace(/\/+$/, ""))) {
+  fail(`ERROR: Input 'sarif-category' (${rawSarifCategory}) must start with a letter or digit and hold only letters, digits, '.', '_', '-' and single '/'.`);
+}
+const sarifCategory = rawSarifCategory.replace(/\/+$/, "");
 if (!rawOutDir) {
   fail("ERROR: Input 'out-dir' must be a non-empty path.");
 }
@@ -381,4 +395,4 @@ for (const fname of OUT_RESERVED) {
 
 const canonBaselineRel = resolveExistingRepoFile(rawFindingBaseline, "finding-baseline");
 
-process.stdout.write(JSON.stringify([".", cliScope, canonOutRel, canonSarifRel, canonConfigRel, canonBaselineRel]));
+process.stdout.write(JSON.stringify([".", cliScope, canonOutRel, canonSarifRel, canonConfigRel, canonBaselineRel, sarifCategory]));

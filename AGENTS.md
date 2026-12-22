@@ -7,17 +7,17 @@
 | Path | Role | Edit Rule |
 |---|---|---|
 | `skill/` | **Canonical SSOT** for skill, rules, checks, MCP server, and `resources/preview-shell.html` | Author changes here (zero npm dependencies allowed) |
-| `plugins/dsaf/` & `.claude-plugin/marketplace.json` | Claude plugin bundle mirrored from `skill/` | **Auto-generated** via `node scripts/sync-claude-plugin.mjs` — never hand-edit |
+| `plugins/dsaf/` & `.claude-plugin/marketplace.json` | Claude plugin bundle mirrored from `skill/` | **Auto-generated** via `node scripts/sync-claude-plugin.mjs` — never hand-edit. Regenerated in the release commit only (`scripts/bump-version.mjs` runs the sync): do not run the sync in a feature or fix pull request, and expect the mirror to lag `skill/` between releases |
 | `docs/rules-reference.md` | Generated rule catalog | **Auto-generated** via `node scripts/generate-rule-docs.mjs` from `skill/scripts/rule-metadata.mjs` |
 | `docs/public/demo/preview-shell.html` | Live VitePress preview demo | Must stay byte-identical to `skill/resources/preview-shell.html` |
 | `bin/`, `schemas/`, `tests/`, `benchmarks/` | CLI entrypoint, JSON schemas, test suite, W3C ACT & forensic accuracy ratchets | Keep `tests/rules/`, `tests/schemas/`, `tests/api/`, and accuracy ratchets green |
-| `.github/workflows/` | `ci.yml`, `cla.yml`, `pages.yml`, `publish.yml` | Keep `publish.yml` & `pages.yml` free of `push` triggers; use `actions/signed-commit@main` |
+| `.github/workflows/` | `ci.yml`, `cla.yml`, `pages.yml`, `publish.yml` | Keep `publish.yml` & `pages.yml` free of `push` triggers; use `actions/signed-commit@main`; keep `release-npm-publish` (it runs with `id-token: write`) pinned to a full commit SHA |
 
 ## Hard Invariants & Forbidden Edits
 
 1. **Zero root runtime dependencies:** Keep root `package.json` dependency-free and keep `package.json#files` strictly whitelisted (`bin/`, `skill/`, `schemas/`, `README.md`, `RELEASE_NOTES.md`, `LICENSE`) so `docs/`, `scripts/`, `tests/`, `plugins/`, and `action.yml` never leak into `npm pack`.
 2. **Public leak guard (`PRIVATE_LEAK_RE`):** Never commit host user paths, file-scheme URIs, internal emails, or `.DS_Store` files anywhere in the repo (`scripts/verify-repo.mjs` fails hard).
-3. **Rule change requirements:** New gating rules ship with `maturity: "experimental"` first, include at least one failing fixture and one clean control fixture, put the metadata in the rule module's `meta` and register it with one line in `skill/scripts/rules/index.mjs` (legacy inline rules: `skill/scripts/rule-metadata.mjs` / `RULE_CATALOG` / `RULE_DOMAIN_META`), and regenerate `docs/rules-reference.md` and the quoted rule counts (`node scripts/generate-rule-docs.mjs`).
+3. **Rule change requirements:** New gating rules ship with `maturity: "experimental"` first, include at least one failing fixture and one clean control fixture, put the metadata in the rule module's `meta` and register it with one line in `skill/scripts/rules/index.mjs` (legacy inline rules: `skill/scripts/rule-metadata.mjs` / `RULE_CATALOG` / `RULE_DOMAIN_META`), and regenerate `docs/rules-reference.md` and the quoted rule counts (`node scripts/generate-rule-docs.mjs`). The release that promotes a rule to `maturity: "stable"` also sets `stableSince: "<that release>"` in its metadata, so that `--rule-set` pins written before the promotion do not start to block on it.
 4. **Release, CLA & Version Parity:** Follow Monotonic CalVer (`YYYY.M.INT`) and `RELEASE_NOTES.md` parity (`node scripts/bump-version.mjs --check`). Merging to `main` never ships releases (`publish.yml` is manual `workflow_dispatch`; `pages.yml` is `workflow_call` / `workflow_dispatch`). All PRs use merge commits only (`--merge`, never `--squash` or `--rebase`) so original signed commit SHAs remain verifiable on `main`. Keep `.github/workflows/cla.yml` read-only (`cla-check.yml@main`) and keep the CLA checkbox in `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ## Local Verification Commands
@@ -28,7 +28,7 @@ node benchmarks/accuracy/run-act.mjs --check
 node benchmarks/accuracy/run-forensic.mjs --check
 node benchmarks/design-system/run.mjs --check
 node scripts/bump-version.mjs --check
-node scripts/sync-claude-plugin.mjs --check
+node scripts/sync-claude-plugin.mjs --check        # Release preflight only: fails between releases, when skill/ is ahead of the mirror
 npm --prefix docs ci && npm --prefix docs run build
 ```
 

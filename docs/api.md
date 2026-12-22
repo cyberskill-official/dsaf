@@ -24,7 +24,7 @@ process.exitCode = result.ciVerdict.exitCode; // 0 pass, 1 gate failed, 3 incomp
 | `formatSarif(findings, { repoRoot?, maxResults?, toolVersion? })` | Generates a Static Analysis Results Interchange Format (SARIF 2.1.0) log object for a list of findings. |
 | `loadConfig(startDir, { configPath?, containInRepo? })` | Resolves the effective `dsaf.config.json` policy for a directory, or returns `null` when absent. Throws an `Error` if configuration, containment (`containInRepo`), or lock validation fails. |
 | `RULE_CATALOG` | Lookup object keyed by rule identifier: `tier`, `defaultLevel`, `shortDescription`, `help`, `helpUri`, and rule metadata. |
-| `RULE_METADATA` | Metadata lookup keyed by rule identifier: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`. |
+| `RULE_METADATA` | Metadata lookup keyed by rule identifier: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`, and `stableSince` on a rule that shipped as experimental and became stable later. |
 
 TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), exporting `Tier`, `Severity` (`"error" | "warning" | "note" | "info"`), `GateProfile`, `FailOn`, `Finding`, `SkippedFile`, `VendoredFile`, `Verdict`, `Coverage`, `Standard`, `Config`, `InlineConfig`, `CustomRule`, `Waivers`, `AuditOptions`, `AuditResult`, `SarifOptions`, `RuleCatalogEntry`, and `RuleMetadata`.
 

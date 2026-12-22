@@ -198,7 +198,9 @@ function checkLinks(mdFiles) {
 function runSuite(script) {
   return new Promise((done) => {
     const started = performance.now();
-    const child = spawn(process.execPath, [join(SCRIPT_DIR, script), "--self-test"], { stdio: ["ignore", "pipe", "pipe"] });
+    // A section filter left in the environment (sections-selftest.mjs) must not make the integrity gate run a part.
+    const { DSAF_SELFTEST_FILTER: _filter, ...env } = process.env;
+    const child = spawn(process.execPath, [join(SCRIPT_DIR, script), "--self-test"], { stdio: ["ignore", "pipe", "pipe"], env });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d) => (stdout += d));
@@ -395,12 +397,14 @@ async function main() {
         const res = await runSuite(script);
         results.set(script, res);
         if (!values.json) process.stdout.write(`${res.stdout}  ${script}: ${(res.ms / 1000).toFixed(1)}s\n`);
+        // --json keeps stdout for the one document, so what a failing suite printed goes to stderr with its error.
+        if (values.json && res.status !== 0) process.stderr.write(res.stdout);
         process.stderr.write(res.stderr);
         if (res.status !== 0) console.error(`ERROR: ${script} --self-test failed with exit ${res.status}`);
       }
     })
   );
-  selfTests.push(...suites.filter((script) => results.has(script)).map((script) => ({ script, passed: results.get(script).status === 0 })));
+  selfTests.push(...suites.filter((script) => results.has(script)).map((script) => ({ script, passed: results.get(script).status === 0, ms: Math.round(results.get(script).ms) })));
   if (selfTests.some((t) => !t.passed)) process.exit(1);
 
   if (selfTestsSkipped.length > 0) {

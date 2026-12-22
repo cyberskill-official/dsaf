@@ -5,7 +5,7 @@
  * A rule written with defineRule() in skill/scripts/rules/ and listed in rules/index.mjs is the single source of its
  * catalog entries. The catalogs build them from `meta` when they load:
  *   RULE_CATALOG      (ci-report.mjs)      id, tier, defaultLevel, shortDescription, help
- *   RULE_METADATA     (rule-metadata.mjs)  basis, standards, rationale, fixable, maturity, since
+ *   RULE_METADATA     (rule-metadata.mjs)  basis, standards, rationale, fixable, maturity, since (and stableSince, when set)
  *   RULE_DOMAIN_META  (ds-manifest.mjs)    domains, requiresContext
  *   persona groups    (audit-pipeline.mjs) personaGroup, when no rule-id pattern decides it
  *   evaluated rules   (dsaf-hook.mjs)      element rules and js-object declaration rules (fileScanRuleIds in rule-api.mjs)
@@ -27,8 +27,25 @@ const pick = (meta, fields) => Object.fromEntries(fields.map((k) => [k, copy(met
 
 /** RULE_CATALOG entry of a module rule (a fresh, mutable object). */
 export const catalogEntryOf = (rule) => pick(rule.meta, CATALOG_FIELDS);
-/** RULE_METADATA entry of a module rule. */
-export const metadataEntryOf = (rule) => pick(rule.meta, METADATA_FIELDS);
+/** RULE_METADATA entry of a module rule: the required fields, plus `stableSince` when the rule declares it. */
+export const metadataEntryOf = (rule) => ({ ...pick(rule.meta, METADATA_FIELDS), ...(rule.meta.stableSince !== undefined ? { stableSince: rule.meta.stableSince } : {}) });
+
+/**
+ * `stableSince` is the release that made a rule stable, for a rule that shipped as experimental in `since`. It is what
+ * `--rule-set` compares (ruleIsNewerThan in ci-report.mjs), so a rule that could not block in the pinned release does
+ * not start to block when a later release promotes it. A rule that was stable in its first release has none.
+ * Throws on a value that would make a pin compare the wrong release; rule-metadata.mjs calls it for every entry on load.
+ */
+export function checkStableSince(id, meta) {
+  if (meta.stableSince === undefined) return;
+  const release = /^(\d+)\.(\d+)\.(\d+)$/;
+  const stable = release.exec(String(meta.stableSince));
+  const since = release.exec(String(meta.since));
+  if (!stable || !since) throw new Error(`${id}: stableSince '${meta.stableSince}' and since '${meta.since}' must both be a release such as 2026.12.1`);
+  if (meta.maturity !== "stable") throw new Error(`${id}: stableSince is set but maturity is '${meta.maturity}'; set it in the release that changes maturity to "stable"`);
+  const later = [1, 2, 3].map((i) => Number(stable[i]) - Number(since[i])).find((d) => d !== 0) ?? 0;
+  if (later <= 0) throw new Error(`${id}: stableSince ${meta.stableSince} must be a later release than since ${meta.since} (a rule that was stable in its first release has no stableSince)`);
+}
 /** RULE_DOMAIN_META entry of a module rule; built-in rules must declare meta.domains. */
 export function domainEntryOf(rule) {
   const { id, domains, requiresContext } = rule.meta;
@@ -168,7 +185,7 @@ async function runSelfTest() {
   }
   const ids = MODULE_RULES.map((r) => r.meta.id);
 
-  const { LEGACY_RULE_CATALOG, RULE_CATALOG, formatSarif } = await import("./ci-report.mjs");
+  const { LEGACY_RULE_CATALOG, RULE_CATALOG, applyGateProfile, formatSarif, parseRuleSet, ruleIsNewerThan } = await import("./ci-report.mjs");
   const { LEGACY_RULE_METADATA, RULE_METADATA, ruleHelpUri } = await import("./rule-metadata.mjs");
   const { LEGACY_RULE_DOMAIN_META, RULE_DOMAIN_META } = await import("./ds-manifest.mjs");
   const { mapFindingToPersonas } = await import("./audit-pipeline.mjs");
@@ -196,6 +213,39 @@ async function runSelfTest() {
   }
   assert.deepEqual(RULE_DOMAIN_META["dsaf/zz-synthetic-floor"], { domains: ["jsx", "html"], requiresContext: { modeS: true } });
   assert.notEqual(RULE_CATALOG["dsaf/zz-synthetic-floor"].standards, synthetic.meta.standards, "catalog entries are copies, not the frozen meta");
+
+  // R14-release-3: stableSince. Far-future releases: scripts/bump-version.mjs rewrites the current version wherever it appears.
+  const base = { maturity: "stable", since: "2031.5.3" };
+  assert.doesNotThrow(() => checkStableSince("dsaf/x", base));
+  assert.doesNotThrow(() => checkStableSince("dsaf/x", { ...base, stableSince: "2031.7.1" }));
+  assert.doesNotThrow(() => checkStableSince("dsaf/x", { ...base, stableSince: "2031.5.10" }), "releases compare as numbers, part by part");
+  assert.throws(() => checkStableSince("dsaf/x", { ...base, maturity: "experimental", stableSince: "2031.7.1" }), /maturity is 'experimental'/);
+  assert.throws(() => checkStableSince("dsaf/x", { ...base, stableSince: "2031.7" }), /must both be a release/);
+  assert.throws(() => checkStableSince("dsaf/x", { ...base, stableSince: "2031.5.3" }), /must be a later release/);
+  assert.throws(() => checkStableSince("dsaf/x", { ...base, stableSince: "2031.4.9" }), /must be a later release/);
+  for (const [id, meta] of Object.entries(RULE_METADATA)) assert.doesNotThrow(() => checkStableSince(id, meta), `${id}: stableSince`);
+  assert.deepEqual(Object.keys(metadataEntryOf({ meta: { ...synthetic.meta, ...base, stableSince: "2031.7.1" } })), [...METADATA_FIELDS, "stableSince"]);
+  // A rule that shipped experimental in 2031.5.3 and became stable in 2031.7.1 could not block under a 2031.6 pin when
+  // that pin was written (outside --profile strict), so the release that promotes it must not make it block there.
+  const promoted = RULE_CATALOG["dsaf/zz-synthetic-floor"];
+  const promotedBefore = { maturity: promoted.maturity, since: promoted.since };
+  try {
+    Object.assign(promoted, base, { stableSince: "2031.7.1" });
+    const finding = { ruleId: promoted.id, tier: "floor", severity: "error", file: "a.html", line: 1, message: "synthetic" };
+    const tierUnder = (profile, ruleSet) => applyGateProfile([finding], profile, { ruleSet })[0].tier;
+    for (const pin of ["2031.5", "2031.6", "2031.7.0"]) assert.equal(tierUnder("wcag22-aa", pin), "finish", `promoted in 2031.7.1: must not block under --rule-set ${pin}`);
+    for (const pin of ["2031.7", "2031.7.1", "2031.8"]) assert.equal(tierUnder("wcag22-aa", pin), "floor", `promoted in 2031.7.1: blocks under --rule-set ${pin}`);
+    // --profile strict blocked on the rule from 2031.5.3, while it was experimental: a pin keeps that too.
+    for (const pin of ["2031.5", "2031.6"]) assert.equal(tierUnder("strict", pin), "floor", `strict blocked on it since 2031.5.3: still blocks under --rule-set ${pin}`);
+    assert.equal(tierUnder("strict", "2031.5.2"), "finish");
+    assert.equal(ruleIsNewerThan(promoted.id, parseRuleSet("2031.6")), true);
+    assert.equal(ruleIsNewerThan(promoted.id, parseRuleSet("2031.6"), "strict"), false);
+    delete promoted.stableSince;
+    assert.equal(tierUnder("wcag22-aa", "2031.6"), "floor", "without stableSince the pin compares since, as before");
+  } finally {
+    delete promoted.stableSince;
+    Object.assign(promoted, promotedBefore);
+  }
 
   // SARIF reads the derived catalog: the rule descriptor carries the module's text and help URI.
   const sarif = formatSarif([{ ruleId: "dsaf/zz-synthetic-floor", tier: "floor", severity: "error", file: "a.html", line: 1, message: "synthetic" }]);

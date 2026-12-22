@@ -14,9 +14,11 @@
  * fixable:   true only when `fix-floor.mjs` rewrites the rule automatically.
  * maturity:  "stable" | "experimental" | "deprecated" (deprecated = catalogued but no emitter exists).
  * since:     first release whose catalog contains the id.
+ * stableSince: only for a rule that shipped as experimental: the release that made it stable (later than `since`).
+ *            `--rule-set` compares it, so the promotion does not make the rule block under an older pin.
  */
 
-import { MODULE_RULES, attachCustomCatalog, mergeModuleEntries, metadataEntryOf } from "./rule-registry.mjs";
+import { MODULE_RULES, attachCustomCatalog, checkStableSince, mergeModuleEntries, metadataEntryOf } from "./rule-registry.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const RULE_METADATA_VERSION = DSAF_VERSION;
@@ -1266,4 +1268,5 @@ export const LEGACY_RULE_METADATA = {
 };
 
 export const RULE_METADATA = mergeModuleEntries(LEGACY_RULE_METADATA, MODULE_RULES, metadataEntryOf, "RULE_METADATA");
+for (const [id, meta] of Object.entries(RULE_METADATA)) checkStableSince(id, meta);
 attachCustomCatalog(RULE_METADATA, metadataEntryOf);

@@ -945,6 +945,7 @@ function runCli() {
         title: { type: "string" },
         "inline-screenshots": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
+        filter: { type: "string" }, // with --self-test: the sections to run (sections-selftest.mjs reads it)
         help: { type: "boolean", short: "h", default: false },
       },
     }));

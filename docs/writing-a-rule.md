@@ -33,6 +33,7 @@ export default defineRule({
     fixable: false,
     maturity: "stable",            // Use "experimental" for newly introduced rules
     since: "2026.12.1",            // Release introducing the rule
+    // stableSince: "2027.1.2",    // Only for a rule that shipped as experimental: the release that made it stable
     domains: ["jsx", "html"],      // tokens | design-md | css | jsx | html | config (where `dsaf rules --for` routes it)
     personaGroup: "motion-media",  // Optional; see "What the catalogs take from meta"
   },

@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  # No push trigger for chore/release-*: the release PR already runs this workflow as a pull request, and the release
+  # run (publish.yml, workflow_call) repeats it on the merge commit before anything is published.
   push:
-    branches: [main, "chore/release-*"]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_call:
@@ -23,9 +25,15 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
+      # Pull requests: every OS on the oldest supported Node, plus the newest Node on Linux (4 jobs). A push to main
+      # and the release run (workflow_call from publish.yml) run every OS on every Node (12 jobs). On the full matrix
+      # the include entry names a combination that already exists, so it adds nothing there.
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [20, 22, 24, 26]
+        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[20]' || '[20, 22, 24, 26]') }}
+        include:
+          - os: ubuntu-latest
+            node-version: 26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -33,7 +41,17 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
-      - run: npm test
+      - name: npm test (one Linux job enforces the written wall-clock budgets, one suite at a time)
+        env:
+          # Everywhere else a budget is four times the written number (skill/scripts/timing-budget-selftest.mjs), so a
+          # loaded runner cannot fail the build; this job keeps the written numbers honest.
+          DSAF_TIMING_STRICT: ${{ matrix.os == 'ubuntu-latest' && matrix.node-version == 20 && '1' || '' }}
+        run: |
+          if [ "$DSAF_TIMING_STRICT" = "1" ]; then
+            npm test -- --jobs 1
+          else
+            npm test
+          fi
       - run: node bin/dsaf.mjs version
       - name: Verify live Preview Shell demo matches canonical skill shell
         run: cmp -s skill/resources/preview-shell.html docs/public/demo/preview-shell.html
@@ -44,9 +62,8 @@ jobs:
           node -e '
             const { execFileSync } = require("node:child_process");
             const out = JSON.parse(execFileSync(process.execPath, ["bin/dsaf.mjs", "tokens", "docs/.vitepress/theme", "--json"], { encoding: "utf8" }));
-            const { hardcodedColorHits, offGridSpacingHits, orphanCssVariablesSample, importantOverrides } = out.drift;
-            // --vp-* variables are overrides read by the VitePress default theme, which is not in the scanned directory.
-            const orphans = orphanCssVariablesSample.filter((name) => !name.startsWith("--vp-"));
+            // dsaf tokens itself leaves out the --vp-* overrides the VitePress default theme reads, so every orphan counts.
+            const { hardcodedColorHits, offGridSpacingHits, orphanCssVariablesSample: orphans, importantOverrides } = out.drift;
             if (hardcodedColorHits !== 0 || offGridSpacingHits !== 0 || orphans.length !== 0 || importantOverrides !== 0) {
               console.error("ERROR: token drift in docs/.vitepress/theme:", JSON.stringify({ hardcodedColorHits, offGridSpacingHits, orphans, importantOverrides }));
               process.exit(1);
@@ -133,7 +150,8 @@ jobs:
           NODE_PATH: /tmp/dsaf-pw/node_modules
           DSAF_REQUIRE_AJV: "1"
           DSAF_REQUIRE_PLAYWRIGHT: "1"
-          DSAF_SCHEMA_SLOW: "1"
+        # dsaf integrity --json is validated against its schema by npm test, from the run every verify job already
+        # makes (scripts/verify-repo.mjs), so this job does not set DSAF_SCHEMA_SLOW to run every self-test again.
         run: |
           node --test tests/schemas/run.mjs
       - name: Runtime rules asserted by id (coverage) & forensic runtime accuracy ratchet
@@ -164,16 +182,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          # Not the action's own default (22): with `node-version: ""` below the action must leave this one on PATH.
+          node-version: 20
       - name: Run local composite GitHub Action against the site's custom theme
         uses: ./
+        # No DSAF_CLI_BIN: the action runs its default, the bundled CLI (dsaf-version: bundled).
         env:
-          DSAF_CLI_BIN: bin/dsaf.mjs
           DSAF_OFFLINE: "1"
         with:
           target: docs/.vitepress/theme
           out-dir: .tmp-action-smoke
           sarif-file: .tmp-action-smoke/dsaf.sarif
+          # This job covers the two opt-in inputs; the Windows job below keeps every default.
+          sarif-category: dsaf/docs-theme
+          node-version: ""
           extra-reports: "true"
           fail-on-floor: "true"
           run-doctor: "true"
@@ -186,6 +208,8 @@ jobs:
           test -f .tmp-action-smoke/dsaf.sarif
           test -f .tmp-action-smoke/doctor.json
           for f in junit.xml gl-code-quality-report.json metrics.json wcag-summary.md; do test -s ".tmp-action-smoke/$f"; done
+          node -e 'const ids=JSON.parse(require("node:fs").readFileSync(".tmp-action-smoke/dsaf.sarif","utf8")).runs.map((r)=>r.automationDetails&&r.automationDetails.id); if(ids.length!==1||ids[0]!=="dsaf/docs-theme/"){console.error("ERROR: SARIF category is "+JSON.stringify(ids)+", expected dsaf/docs-theme/");process.exit(1)}'
+          node -e 'if(!process.versions.node.startsWith("20.")){console.error("ERROR: node-version \"\" must leave the Node.js of the job on PATH, found "+process.versions.node);process.exit(1)}'
           node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(".tmp-action-smoke/audit-summary.json","utf8")); if((s.ciGate?.floor ?? s.ci?.counts?.floor ?? 0)!==0) process.exit(1); const d=JSON.parse(fs.readFileSync(".tmp-action-smoke/doctor.json","utf8")); if(d.schema!=="dsaf-doctor/1") process.exit(1); console.log("ACTION_SMOKE_PASSED");'
 
   action-smoke-windows:
@@ -203,8 +227,8 @@ jobs:
           node-version: 22
       - name: Run local composite GitHub Action on Windows against the site's custom theme
         uses: ./
+        # No DSAF_CLI_BIN: the action runs its default, the bundled CLI (dsaf-version: bundled).
         env:
-          DSAF_CLI_BIN: bin/dsaf.mjs
           DSAF_OFFLINE: "1"
         with:
           target: docs/.vitepress/theme
@@ -222,6 +246,7 @@ jobs:
           test -f .tmp-action-smoke/dsaf.sarif
           test -f .tmp-action-smoke/doctor.json
           for f in junit.xml gl-code-quality-report.json metrics.json wcag-summary.md; do test -s ".tmp-action-smoke/$f"; done
+          node -e 'const ids=JSON.parse(require("node:fs").readFileSync(".tmp-action-smoke/dsaf.sarif","utf8")).runs.map((r)=>r.automationDetails&&r.automationDetails.id); if(ids.length!==1||ids[0]!=="dsaf/"){console.error("ERROR: SARIF category is "+JSON.stringify(ids)+", expected dsaf/");process.exit(1)}'
           node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(".tmp-action-smoke/audit-summary.json","utf8")); if((s.ciGate?.floor ?? s.ci?.counts?.floor ?? 0)!==0) process.exit(1); const d=JSON.parse(fs.readFileSync(".tmp-action-smoke/doctor.json","utf8")); if(d.schema!=="dsaf-doctor/1") process.exit(1); console.log("ACTION_SMOKE_WINDOWS_PASSED");'
 
   accuracy:
