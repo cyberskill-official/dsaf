@@ -88,7 +88,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed prints a warning; exit `3` has its own message, and a gate failure names its reason; the update notice names the exact release tag to pin.
 - Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`), and `--jobs <n>` sets how many run at the same time.
 - Docs: `--rule-set` freezes which rules may block, not what they detect; fork pull requests and `pull_request_target` are explained.
-- `dsaf hook install --local` keeps the arguments of an existing hook, such as `--tier all`.
+- `dsaf hook install --local` keeps the arguments of an existing hook, such as `--tier all`, for every way to start the package (`npx`, `pnpm dlx`, `bunx`, `-p`), and `--track-latest` now also changes a hook that starts a local file.
 - The workflow examples in the documentation pin third-party actions by commit.
 - `dsaf inspect` includes transparency, opacity and all backgrounds behind the text, and reads `oklch()`, `lab()` and `color()`. When an image, gradient or filter makes contrast unknown, it reports `null` and `wcagContrastReason`.
 - The `dsaf_fix_preview` MCP tool accepts `lang`, like `dsaf fix --lang`.
@@ -105,12 +105,13 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Large minified stylesheets and deeply repeated markup or templates are analysed in seconds, not minutes.
 - The initial value of a registered `@property` in a styled template is no longer reported as a hardcoded color, and `{{!value}}` is no longer read as a template comment.
 - Each rule has one record, from which the catalogs, the rule reference, persona routing and the lists of evaluated rules are built. DSAF refuses to load a built-in rule without file domains or a persona group.
-- `dsaf hook install` and `dsaf setup` keep several DSAF entries in one slot and remove only exact duplicates. They replace a hook command whose path is gone and keep its arguments, timeout and matcher. Under pnpm, paths written to configs survive an upgrade.
+- `dsaf hook install` and `dsaf setup` keep several DSAF entries in one slot and remove only exact duplicates. They replace a hook command whose path is gone and keep its arguments, timeout and matcher. Hooks with a space in the path, with runner flags, or written as `dsaf hook stdin` are recognized, so installing again adds no second entry. A command that DSAF cannot change safely is left as it is and named. Under pnpm, paths written to configs survive an upgrade, also for global installs.
 - Fractional and very large time limits no longer fail the scan or stop MCP calls at once. `dsaf_inspect` names the right place to install Playwright.
 - `dsaf baseline write` and `--finding-baseline` take linear time on a file with very many findings (80,000 findings: 43 s to 4 s). Existing baselines stay valid. Stylesheets that repeat the same selector thousands of times are checked much faster.
 - `dsaf inspect --patch` measures the state after CSS transitions end; an element with a `transition` used to show no change. `dsaf inspect` waits up to 1.5 seconds for an entrance animation to end, and puts the inline style back under a strict Content Security Policy.
 - Dense output says why a run fails (`GATE|…`) and names the files it did not judge (`NOT_ANALYSED|…`).
 - Git settings in the audited repository no longer change the verdict. On Windows, a `git.exe` committed in the audited repository is not started.
+- `dsaf setup`, `dsaf mcp install`, `dsaf hook install` and `dsaf update` keep the indentation, line ends, final line break and byte order mark of a JSON config, and refuse to write one that holds a number JavaScript cannot represent exactly.
 
 ## v2026.12.15 (2026-12-19)
 
