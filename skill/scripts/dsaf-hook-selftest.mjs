@@ -361,6 +361,28 @@ export function runSelfTest({
     assert.equal(iTrack.hooks.PostToolUse[0].hooks[0].command, "npx -y @cyberskill/dsaf hook stdin");
     assert.equal(agentHookCommand("cursor"), `npx -y @cyberskill/dsaf@${CI_REPORT_VERSION} hook stdin --format cursor`);
 
+    // R14-agent-10: `hook install` run again keeps an edited entry like `dsaf setup`: only the pin, a new gate or --local changes it.
+    for (const [ag, rel, make] of [
+      ["claude", ".claude/settings.json", (post, pre) => ({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: post, timeout: 30 }, { type: "command", command: "echo other" }] }], ...(pre ? { PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: pre, timeout: 9 }] }] } : {}) } })],
+      ["cursor", ".cursor/hooks.json", (post, pre) => ({ version: 1, hooks: { postToolUse: [{ type: "command", command: post, matcher: "Edit", timeout: 30 }], ...(pre ? { preToolUse: [{ type: "command", command: pre, matcher: "Edit", timeout: 9 }] } : {}) } })],
+    ]) {
+      const keepRepo = join(scratch, `r14-keep-${ag}`);
+      const file = join(keepRepo, rel);
+      mkdirSync(join(file, ".."), { recursive: true });
+      const read = () => JSON.parse(readFileSync(file, "utf8"));
+      const cmdOf = (v, tail) => `npx -y @cyberskill/dsaf@${v} hook stdin ${tail}`;
+      const [postTail, preTail] = ["--tier all --ds-css src/ds.css", "--gate pre-edit --tier all"];
+      writeFileSync(file, JSON.stringify(make(cmdOf("0.9.1", postTail), cmdOf("0.9.1", preTail))));
+      const res = installAgentHook({ agent: ag, dir: keepRepo });
+      assert.deepEqual(read(), make(cmdOf(CI_REPORT_VERSION, postTail), cmdOf(CI_REPORT_VERSION, preTail)), `R14-agent-10 ${ag}: both slots stay, only the pin moves`);
+      assert.deepEqual([res.gate, res.command, res.preCommand], ["both", cmdOf(CI_REPORT_VERSION, postTail), cmdOf(CI_REPORT_VERSION, preTail)], "the printed command is the one in the file");
+      installAgentHook({ agent: ag, dir: keepRepo, gate: "post-edit" });
+      assert.deepEqual(read(), make(cmdOf(CI_REPORT_VERSION, postTail)), `R14-agent-10 ${ag}: an explicit gate removes the other slot and keeps this one`);
+      const { command: localCmd } = installAgentHook({ agent: ag, dir: keepRepo, local: true });
+      assert.match(localCmd, /^node ".*dsaf-hook\.mjs" stdin --tier all --ds-css src\/ds\.css$/);
+      assert.deepEqual(read(), make(localCmd), `R14-agent-10 ${ag}: --local changes the launcher and keeps the arguments`);
+    }
+
     // 6. Round 1 regressions: nested outline line offset, --btn-transition / border-width: 100vw,
     // static border / box-shadow: none / outline-0, nested .js .reveal, JSX <video> expressions, --tier=all
     const regHookCss = join(scratch, "reg-hook.css");

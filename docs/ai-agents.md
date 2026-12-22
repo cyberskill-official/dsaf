@@ -115,6 +115,7 @@ npx @cyberskill/dsaf hook install --agent claude --local
 npx @cyberskill/dsaf hook check src/ --changed origin/main --tier floor
 ```
 
+- **Running it again:** An existing DSAF entry keeps its matcher, timeout and arguments; only the pinned version moves. `--gate` adds or removes the pre-edit and post-edit entries, and `--local` or `--track-latest` changes how the command starts. To start over, delete the entry first.
 - **Pre-edit gating (`pre-edit`):** Blocks edits introducing Floor accessibility or layout failures before they are written.
 - **Post-edit warnings (`post-edit`):** Reports Reflex and Finish drift inline while letting edits proceed.
 

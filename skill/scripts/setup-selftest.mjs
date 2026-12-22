@@ -391,6 +391,9 @@ export function runSelfTest({
       assert.deepEqual(again().updated, [rel]);
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf@${SETUP_VERSION} ${tail}`), `R14-agent-5 ${ag}: tier, timeout, matcher and other hooks stay`);
       assert.deepEqual(again().skipped, [rel], `R14-agent-5 ${ag}: a current pin is left alone`);
+      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`npx -y \`@cyberskill/dsaf\` ${tail}`)));
+      assert.deepEqual(again().updated, [rel]);
+      assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf@${SETUP_VERSION} ${tail}`), `R14-agent-10 ${ag}: a backtick-quoted package name, which no shell can run, is repaired`);
       assert.deepEqual(again({ trackLatest: true }).updated, [rel]);
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf ${tail}`), `R14-agent-5 ${ag}: --track-latest only drops the pin`);
     }
@@ -430,6 +433,11 @@ export function runSelfTest({
       if (ownFiles.length === 3) {
         for (const spec of Object.values(WORKFLOW_ACTIONS)) {
           assert.ok(own.includes(spec.split(" ")[0]), `R14-agent-7: ${spec} is not what this repository uses: update WORKFLOW_ACTIONS in generate-guardrails.mjs`);
+        }
+        for (const f of ["README.md", "docs/index.md", "docs/ci-recipes.md"]) {
+          const uses = [...readFileSync(join(repoRoot, f), "utf8").matchAll(/^[ \t#-]*uses: *(.+?)\r?$/gm)].map((m) => m[1]).filter((u) => !/^(?:cyberskill-official\/|\.\/)/.test(u));
+          assert.ok(uses.length > 0, `R14-agent-11: ${f} has examples to check`);
+          for (const u of uses) assert.ok(Object.values(WORKFLOW_ACTIONS).includes(u), `R14-agent-11: ${f} shows '${u}'; use the entry of WORKFLOW_ACTIONS in generate-guardrails.mjs`);
         }
       }
     }

@@ -12,7 +12,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
-import { decodeSourceBytes, findDsafHookPinMatches, installAgentHook, isDsafHookCmd } from "./dsaf-hook.mjs";
+import { decodeSourceBytes, inspectDsafHookState, installAgentHook } from "./dsaf-hook.mjs";
 import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
@@ -23,56 +23,6 @@ import { DSAF_VERSION } from "./version.mjs";
 export const SETUP_VERSION = DSAF_VERSION;
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
-
-/**
- * DSAF's hook entries in an agent hook config. One DSAF entry per slot belongs to the user once it is there: tier,
- * timeout, matcher and wording stay, and only a version pin in its command is kept current (`moveHookPins`).
- * `reinstall` marks what the installer has to repair: several DSAF entries in a slot, or a layout the client does not read.
- */
-function inspectDsafHookState(filePath, agent, trackLatest = false) {
-  const none = { configured: false, hasPre: false, hasPost: false, reinstall: true, cfg: null, hooks: [] };
-  let cfg;
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size > 2_000_000) return none;
-    const decoded = decodeSourceBytes(readFileSync(filePath));
-    cfg = decoded === null ? null : JSON.parse(decoded.trim());
-  } catch {
-    return none;
-  }
-  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return none;
-  const cursor = agent === "cursor";
-  const slot = (key) => (Array.isArray(cfg.hooks?.[key]) ? cfg.hooks[key] : []);
-  const nested = (key) => slot(key).flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : []));
-  const own = (list) => list.filter((h) => isDsafHookCmd(h?.command));
-  const post = own(cursor ? slot("postToolUse") : nested("PostToolUse"));
-  const pre = own(cursor ? slot("preToolUse") : nested("PreToolUse"));
-  // Cursor does not read the nested Claude layout that older releases wrote.
-  const legacy = (key) => (cursor ? slot(key).filter((e) => Array.isArray(e?.hooks) && e.hooks.length > 0 && own(e.hooks).length === e.hooks.length).length : 0);
-  const legacyPost = legacy("PostToolUse");
-  const legacyPre = legacy("PreToolUse");
-  const hooks = [...post, ...pre];
-  const reinstall =
-    hooks.length === 0 || post.length > 1 || pre.length > 1 || legacyPost + legacyPre > 0 || (cursor && typeof cfg.version !== "number");
-  return {
-    configured: !reinstall && hooks.every((h) => moveHookPins(h.command, trackLatest) === h.command),
-    hasPre: pre.length + legacyPre > 0,
-    hasPost: post.length + legacyPost > 0,
-    reinstall,
-    cfg,
-    hooks,
-  };
-}
-
-/** The command with each `@cyberskill/dsaf@<version>` pin moved to this version (or unpinned for --track-latest). */
-function moveHookPins(command, trackLatest) {
-  let next = command;
-  for (const m of findDsafHookPinMatches(command).sort((a, b) => b.start - a.start)) {
-    if (!trackLatest && m.version === SETUP_VERSION) continue;
-    next = trackLatest ? next.slice(0, m.start - 1) + next.slice(m.end) : next.slice(0, m.start) + SETUP_VERSION + next.slice(m.end);
-  }
-  return next;
-}
 
 function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
   return inspectDsafHookState(filePath, agent, trackLatest).configured;
@@ -430,13 +380,8 @@ export function runSetup(options = {}) {
           (!existedBefore ? created : alreadyConfigured ? skipped : updated).push(previewPath);
         } else if (alreadyConfigured) {
           skipped.push(previewPath);
-        } else if (hookState && !hookState.reinstall) {
-          for (const h of hookState.hooks) h.command = moveHookPins(h.command, trackLatest);
-          writeValidatedOutputFile(absHook, `${JSON.stringify(hookState.cfg, null, 2)}\n`, { label: previewPath, rootDir: cwd });
-          updated.push(previewPath);
         } else {
-          const gate = hookState?.hasPre ? (hookState.hasPost ? "both" : "pre-edit") : "post-edit";
-          const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest, gate });
+          const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest });
           const relHook = relative(cwd, hr.file).replace(/\\/g, "/");
           (!existedBefore ? created : updated).push(relHook);
         }

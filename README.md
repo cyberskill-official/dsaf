@@ -135,7 +135,7 @@ jobs:
   dsaf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cyberskill-official/dsaf@v2026.12.15
         with:
           target: .

@@ -96,7 +96,7 @@ Generated repository configurations pin exact installed versions so updates occu
 | `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | Weekly `npx -y @cyberskill/dsaf@latest update . --all-agents --json` opening a pull request via `gh` (never modifies `.github/workflows/`). The step that runs the package has no token and runs no npm install scripts; only the push step gets `GH_TOKEN`. |
 
 - Generated workflows pin GitHub's own actions by commit and check out with `persist-credentials: false`.
-- Running `dsaf setup`, `dsaf mcp install` or `dsaf update` again keeps what you added: in an MCP entry only `command` and `args` are written, and in a hook entry only the pinned version is moved.
+- Running `dsaf setup`, `dsaf mcp install`, `dsaf hook install` or `dsaf update` again keeps what you added: in an MCP entry only `command` and `args` are written, and in a hook entry only the pinned version is moved.
 - `dsaf update <target>` changes that project only, also with `--all-agents`. Installs in your home directory are updated with `--scope user`, or by `dsaf update --all-agents` without a target.
 - `--track-latest` writes unpinned `@latest` / `@v2026` references instead.
 - `dsaf update` updates pinned repository configurations to match the running CLI version while leaving unpinned references untouched and validating path-based user-scope Model Context Protocol entries.

@@ -15533,13 +15533,15 @@ function checkerShellWord(relDir) {
 }
 
 /**
- * Actions the generated workflows use, by commit (a tag can be moved). The one list for `dsaf setup` and
- * `dsaf guardrails`; setup-selftest.mjs fails when it differs from this repository's own workflows and action.yml.
+ * Actions the generated workflows use, by commit (a tag can be moved). The one list for `dsaf setup`, `dsaf guardrails`
+ * and the examples in README.md and docs/; setup-selftest.mjs fails when one of them, or this repository's own workflows
+ * and action.yml, differs.
  */
 export const WORKFLOW_ACTIONS = {
   checkout: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
   setupNode: "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
   uploadSarif: "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4",
+  uploadArtifact: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
 };
 
 function buildWorkflowYml(mode, relDir = DEFAULT_GUARDRAILS_REL_DIR) {

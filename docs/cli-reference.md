@@ -51,7 +51,7 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 | Command | Usage & description |
 |---|---|
 | `setup` | `dsaf setup [target] [--agent claude\|cursor\|codex\|antigravity\|agents\|all] [--scope user\|project] [--with-hook] [--with-ci] [--with-auto-update] [--track-latest] [--no-skill] [--no-mcp] [--dry-run] [--json]` — Installs skills, Model Context Protocol server entries, hooks, and Continuous Integration workflows. |
-| `update` | `dsaf update [target] [--check --fail-if-outdated] [--all-agents] [--scope project\|user] [--dry-run] [--offline] [--json]` — Refreshes installed skills, personas, guardrails, pinned workflows, and Model Context Protocol/hook pins. |
+| `update` | `dsaf update [target] [--check --fail-if-outdated] [--all-agents] [--scope project\|user] [--dry-run] [--offline] [--json]` — Refreshes installed skills, personas, guardrails, pinned workflows, and Model Context Protocol/hook pins. A `target` means that project only, also with `--all-agents`; installs in the home directory need `--scope user`, or `--all-agents` without a target. |
 | `upgrade` | `dsaf upgrade [target] [flags]` — Alias for `dsaf update`. |
 | `guardrails` | `dsaf guardrails [target] [--out <dir>] [--stack <stack>] [--mode S\|C\|P] [--design-md] [--llms-txt] [--llms-full] [--plugin [--plugin-name <slug>]] [--json]` — Generates executable CI checks, agent rule files, `llms.txt`, starter `DESIGN.md`, or standalone plugins. The generated workflow and `AGENTS-dsaf-rules.md` call the checker in the `--out` directory (`.dsaf-guardrails` when `--out` lies outside the target). Flags the chosen output would ignore exit `2`: `--stack`, `--mode`, `--design-md` or `--plugin-name` with `--llms-txt` / `--llms-full`, `--design-md` with `--plugin`, and `--plugin-name` without `--plugin`. |
 | `hook` | `dsaf hook check <file-or-dir> [--tier floor\|reflex\|all] [--changed <ref>] [--jobs <n\|auto>] [--cache] [--sarif <file>]` / `hook stdin [--format claude\|cursor\|codex] [--report-unused-ignores]` / `hook install [--agent claude\|cursor\|codex] [--gate post-edit\|pre-edit\|both] [--dir <project>] [--local] [--track-latest]` — Runs fast static rules on files or live editor edits and installs client hooks. The hook runs the per-file source rules; `dsaf/named-color`, `dsaf/off-grid-spacing`, `dsaf/off-scale-font-size`, `dsaf/off-scale-radius`, `dsaf/off-scale-spacing`, `dsaf/off-scale-z-index` and `dsaf/tailwind-theme-contract` run only in the project token scan of `dsaf check` and `dsaf tokens`, as do the DTCG token-file rules and the project-level, DESIGN.md and craft rules. |
@@ -123,13 +123,15 @@ As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a pub
 | Variable | Effect |
 |---|---|
 | `DSAF_PROFILE` | Sets the default gate profile when `--profile` and `dsaf.config.json` do not specify one. |
-| `DSAF_OFFLINE=1` | Disables all npm registry version checks across every command, including `dsaf update` and `dsaf doctor`. |
+| `DSAF_OFFLINE=1` | Disables all npm registry version checks and the `git ls-remote` release tag check across every command, including `dsaf update` and `dsaf doctor`. |
 | `DSAF_NO_UPDATE_CHECK=1` | Suppresses interactive post-command update notices and `dsaf doctor` / GitHub Action registry lookups. |
 | `DSAF_MAX_FILE_BYTES` | Overrides the per-file byte size limit (default `1000000`), including in the generated `check-design-discipline.mjs` guardrail checker, where `0` disables the limit. |
 | `DSAF_FAIL_ON_SKIPPED=1` | Makes the generated `check-design-discipline.mjs` checker exit `1` when it skips an in-scope file. Every skipped file is listed on `DSAF_DISCIPLINE_SKIPPED` output with its path and reason (too large, binary, minified, or unreadable) whether or not this is set. |
 | `DSAF_FILE_TIMEOUT_MS` | Overrides the per-file analysis timeout in milliseconds (default `10000`). |
 | `DSAF_TARGET_TIMEOUT=<seconds>` | Time limit for one page in a browser run (default `120`, `0` turns it off; `--target-timeout` on `dsaf runtime` and `dsaf inspect`). Also applies to the browser part of `dsaf check` and `dsaf audit`. |
 | `DSAF_NO_SANDBOX=1` | Starts Chromium without its operating system sandbox (equivalent to `--no-sandbox`). |
+| `DSAF_MCP_ROOTS` | Directories the Model Context Protocol server may read, separated by `:` (`;` on Windows). Replaces the roots the client lists and the start directory ([Workspace roots](ai-agents.md#workspace-roots-which-paths-a-tool-call-may-name)). |
+| `DSAF_MCP_CALL_TIMEOUT_MS` | Time limit of one Model Context Protocol tool call in milliseconds (default `120000`). |
 | `DSAF_CACHE_KEY` | Explicit cache namespace key for sharing `--cache` entries across Continuous Integration runners. |
 | `DSAF_UPDATE_CACHE`, `DSAF_UPDATE_CACHE_DIR` | Overrides the file or directory path for `~/.dsaf/update-check.json`. |
 | `DSAF_DEBUG=1` | Prints full stack traces on exit code `3` internal failures. |
