@@ -40,6 +40,12 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - The browser audit started by `check` or `audit` stops after 30 minutes (exit `3`). Set `DSAF_RUNTIME_TIMEOUT_MS` to change this.
 - `config.path` in the JSON of `check`, `audit`, `hook check` and the MCP tools is relative to the repository, not an absolute path.
 - The `check-design-discipline.mjs` that `dsaf guardrails` writes is generated from the file scan itself instead of a separate copy, so it reports the same hardcoded colors, `!important` and Tailwind arbitrary values as `dsaf hook check`. On unusual source its counts can differ from the earlier checker, and it lists a file nested over 256 levels as skipped. Run `dsaf update` to get the new file.
+- Angular, Jinja and Astro templates are read, so their real findings appear and false ones on bound attributes do not. More code is read too: `Style="…"` in any letter case (.vue, .html), `<script lang=tsx>` without quotes, Svelte attributes that use the same quote inside `{…}`, code after the comment forms `--!>`, `<!-->` and `<!--->`, rules after a brace or comment opener inside an unquoted `url()`, and class helpers inside a JSX argument.
+- In a complete HTML document, a control whose `aria-labelledby` or label points to a missing or empty element is reported at Floor.
+- On a line with more than 80 characters of code, an inline waiver covers one declaration, style object or class list, not the whole line.
+- Custom rules also check number values and inline JSX `style`, `sx` and `css` objects.
+- `outline: none` is no longer reported on elements that cannot take keyboard focus, or for `peer-*`, `group-*` and ancestor focus variants. The click rule no longer reports a container whose content is only native controls, a bare Vue click modifier, a full-screen backdrop, or a handler that only tests `event.target`. A hidden file input no longer needs a label.
+- Small files have a time limit too. A file that exceeds it is listed as failed.
 
 ### Hardening and fixes
 
@@ -69,6 +75,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - The report heading says PARTIAL or NO FILES instead of PASS when files in scope were not analysed. JUnit and SARIF say why a run failed when no finding did.
 - Ending `check` with a signal also ends its browser audit.
 - A fix to the scanner reaches the generated checker without a second change, and `dsaf guardrails` stops with an error rather than write an incomplete checker. The checker names the line of every waiver whose reason it does not accept.
+- The edit-time hook has a time budget and says "not checked" when it runs out. Its messages are escaped and capped.
+- Large minified stylesheets and deeply repeated markup or templates are analysed in seconds, not minutes.
+- The initial value of a registered `@property` in a styled template is no longer reported as a hardcoded color, and `{{!value}}` is no longer read as a template comment.
 
 ## v2026.12.15 (2026-12-19)
 
