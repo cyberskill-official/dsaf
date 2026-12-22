@@ -86,24 +86,6 @@ const PLACEMENT = [
   ["dsaf/a11y-aria-hidden-body", "dsaf/a11y-td-headers-attr"],
 ];
 
-/** Where a catalog lists legacy rules in another place than legacy-rules.mjs does, as [id, ids that follow it]: only the order. */
-const LEGACY_ORDER = {
-  RULE_METADATA: [
-    ["dsaf/tailwind-theme-contract", "dsaf/waiver-expired"],
-    ["dsaf/waiver-malformed", "dsaf/waiver-reason-weak"],
-  ],
-  RULE_DOMAIN_META: [
-    ["dsaf/dtcg-type-mismatch", "dsaf/dtcg-missing-type", "dsaf/dtcg-legacy-key"],
-    ["dsaf/dtcg-invalid-composite", "dsaf/dtcg-invalid-name"],
-    ["dsaf/runtime-check-failed", "dsaf/runtime-overflow", "dsaf/runtime-layout-clip", "dsaf/runtime-target-size", "dsaf/runtime-contrast", "dsaf/runtime-focus-leak", "dsaf/runtime-keyboard-trap", "dsaf/runtime-disabled-contrast", "dsaf/runtime-covered-text", "dsaf/runtime-rtl", "dsaf/runtime-shell-contract", "dsaf/runtime-interaction-fail", "dsaf/runtime-screenshot-diff", "dsaf/runtime-wiring-diff"],
-    ["dsaf/waiver-reason-weak", "dsaf/waiver-expired"],
-    ["dsaf/story-coverage-gap", "dsaf/design-md-broken-ref"],
-    ["dsaf/design-md-orphan-token", "dsaf/design-md-token-like-ignored", "dsaf/design-md-missing-primary", "dsaf/design-md-invalid-color", "dsaf/design-md-duplicate-key", "dsaf/design-md-unquoted-hex"],
-    ["dsaf/design-md-section-order", "dsaf/token-cvd-indistinct"],
-    ["dsaf/token-grade-contrast", "dsaf/ci-soft-skip", "dsaf/provenance-stale"],
-  ],
-};
-
 /** Every built-in rule as `{ meta }`, by id: the legacy records, then the module rules. Throws on a rule with two records. */
 function builtInRules(legacy = LEGACY_RULES, modules = MODULE_RULES) {
   const byId = new Map();
@@ -115,14 +97,10 @@ function builtInRules(legacy = LEGACY_RULES, modules = MODULE_RULES) {
   return byId;
 }
 
-/** The catalog `name`: `entryOf(rule)` by rule id, for every built-in rule. */
-export function buildCatalog(name, entryOf) {
+/** A catalog: `entryOf(rule)` by rule id, for every built-in rule. */
+export function buildCatalog(entryOf) {
   const byId = builtInRules();
   const order = LEGACY_RULES.map((r) => r.id);
-  for (const [after, ...ids] of LEGACY_ORDER[name] || []) {
-    for (const id of ids) order.splice(order.indexOf(id), 1);
-    order.splice(order.indexOf(after) + 1, 0, ...ids);
-  }
   for (const [id, after] of PLACEMENT) order.splice(order.indexOf(after) + 1, 0, id);
   return Object.fromEntries([...new Set([...order, ...byId.keys()])].map((id) => [id, entryOf(byId.get(id))]));
 }

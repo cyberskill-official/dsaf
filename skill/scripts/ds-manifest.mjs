@@ -84,7 +84,7 @@ const CONFIG_BASENAME_RE =
  * Each rule specifies the file domains where it applies and optional repo context guards.
  * Built from `domains` and `requiresContext` in legacy-rules.mjs and in the `meta` of the module rules.
  */
-export const RULE_DOMAIN_META = buildCatalog("RULE_DOMAIN_META", domainEntryOf);
+export const RULE_DOMAIN_META = buildCatalog(domainEntryOf);
 attachCustomCatalog(RULE_DOMAIN_META, domainEntryOf);
 
 const TIER_ORDER = { floor: 0, reflex: 1, finish: 2 };

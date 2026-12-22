@@ -37,6 +37,6 @@ export function ruleHelpUri(ruleId) {
   return `${RULE_DOCS_URL}#${ruleDocsAnchor(ruleId)}`;
 }
 
-export const RULE_METADATA = buildCatalog("RULE_METADATA", metadataEntryOf);
+export const RULE_METADATA = buildCatalog(metadataEntryOf);
 for (const [id, meta] of Object.entries(RULE_METADATA)) checkStableSince(id, meta);
 attachCustomCatalog(RULE_METADATA, metadataEntryOf);

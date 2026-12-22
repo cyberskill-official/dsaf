@@ -290,7 +290,7 @@ export function quotedEscLen(str, idx, limit = str.length) {
 }
 
 /** Every built-in rule by id, built by rule-registry.mjs from legacy-rules.mjs and the `meta` of the module rules. */
-export const RULE_CATALOG = buildCatalog("RULE_CATALOG", catalogEntryOf);
+export const RULE_CATALOG = buildCatalog(catalogEntryOf);
 
 // Merge rule-metadata.mjs (basis, standards, rationale, fixable, maturity, since) + derived helpUri into every entry.
 for (const rule of Object.values(RULE_CATALOG)) {
