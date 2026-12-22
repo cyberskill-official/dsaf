@@ -24,6 +24,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Running `dsaf setup` again no longer resets an edited hook entry. Only the pinned version changes.
 - GitHub Action: `fail-on-unanalysed` is empty by default, so your config or the CLI default decides. `"true"` still fails on any skipped file. `"false"` passes `--no-fail-on-unanalysed`, so no skipped file fails the gate.
 - `--rule-set`: a rule that was experimental in the pinned release no longer starts to block when a later release makes it stable. `--profile strict` is unchanged.
+- Running `dsaf hook install` again keeps the matcher, timeout and arguments of an existing DSAF hook, and keeps a pre-edit gate when `--gate` is not given. Only the pinned version moves. Before, the entry was reset.
 
 ### Hardening and fixes
 
@@ -43,6 +44,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed (missing permission, or a pull request from a fork) prints a warning; the update notice names the exact release tag to pin.
 - Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`).
 - Docs: `--rule-set` freezes which rules may block, not what they detect; fork pull requests and `pull_request_target` are explained.
+- `dsaf hook install --local` keeps the arguments of an existing hook, such as `--tier all`.
+- The workflow examples in the documentation pin third-party actions by commit.
 
 ## v2026.12.15 (2026-12-19)
 
