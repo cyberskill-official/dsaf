@@ -240,3 +240,12 @@ export function replaceCssVarCallsWithTokenMarker(valStr) {
   }
   return { masked: out + s.slice(pos), hasVar: true };
 }
+
+/**
+ * Custom properties that a library, and not the project, defines or reads. Every entry is the prefix the library really
+ * emits, with its hyphen, so that `--twitter-blue` or `--nextStep` stays a project variable: Tailwind (`--tw-`), Next
+ * (`--next-`, `--nextjs-`), Ant Design (`--ant-`), WordPress (`--wp--preset--*`, `--wpds-*`), VitePress (`--vp-`),
+ * Bootstrap (`--bs-`), Material Components (`--mdc-`) and so on. `--_x` and `--a_x` are private by convention.
+ */
+export const LIBRARY_VAR_RE =
+  /^--(?:(?:tw|radix|next|nextjs|vite|sb|storybook|chakra|mui|mantine|ant|antd|wp|wpds|vp|shiki|bs|mdc|swiper)-|_|[a-z]{1,2}_)/i;

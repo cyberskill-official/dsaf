@@ -1956,6 +1956,8 @@ export function isDtcgColorInGroup(val) {
 function designMdColorProblem(val) {
   if (typeof val === "number") return `the number ${val} is not a color; quote a hex value and give it a leading #`;
   if (typeof val === "boolean") return `${val} is not a color`;
+  if (val === null) return "it has no value";
+  if (Array.isArray(val)) return "a list is not a color; give the role one value, or one role for each color";
   if (isDtcgColorObject(val)) return dtcgColorValueProblem(val);
   if (typeof val !== "string") return null;
   const s = val.trim();
@@ -2057,7 +2059,7 @@ function detectInvalidColors(parsed, allLines) {
   const walkComponent = (rawNode, resNode, prefix, depth) => {
     if (depth > 4) return;
     for (const [k, v] of Object.entries(rawNode)) {
-      if (DANGEROUS_KEYS.has(k) || v === null || Array.isArray(v)) continue;
+      if (DANGEROUS_KEYS.has(k) || v === null || (Array.isArray(v) && !COMPONENT_COLOR_PROPS.has(k))) continue;
       const path = `${prefix}.${k}`;
       const resV = isMap(resNode) ? resNode[k] : undefined;
       if (COMPONENT_COLOR_PROPS.has(k)) {
@@ -2949,7 +2951,7 @@ export function auditDesignMd(targetPath, opts = {}) {
   }
   const showVal = (v) => {
     if (typeof v === "string") return JSON.stringify(v.length > 80 ? `${v.slice(0, 77)}...` : v);
-    const s = safeToString(v);
+    const s = Array.isArray(v) ? `[${v.map(showVal).join(", ")}]` : safeToString(v);
     return s.length > 80 ? `${s.slice(0, 77)}...` : s;
   };
   for (const ic of invalidColors) {

@@ -3877,6 +3877,11 @@ export function runSelfTest({
         ["tsx", 'const b = cva("transition-all", { variants: { v: { a: "open:shadow-lg" } } });', 'const b = cva("transition", { variants: { v: { a: "open:shadow-lg" } } });'],
         ["tsx", '<p className="before:transition-all open:before:opacity-0 open:h-4" />', '<p className="before:transition open:before:opacity-0 open:h-4" />'],
         ["tsx", '<p className="transition-all open:bg-red-500 open:[&_svg]:h-4" />', '<p className="transition-colors open:bg-red-500 open:[&_svg]:h-4" />'],
+        // R14-tokens-18: the element inside the open tag of another keeps its own style, classes and transition.
+        ["tsx", '<A className="transition-all open:bg-red-500" icon={<b style={{ width: pct }} />} />', '<A className="transition-colors open:bg-red-500" icon={<b style={{ width: pct }} />} />'],
+        ["tsx", '<A className="transition-all open:bg-red-500" icon={<b className={on && "h-4"} />} />', '<A className="transition-colors open:bg-red-500" icon={<b className={on && "h-4"} />} />'],
+        ["tsx", '<A icon={<b className={on && "h-4"} />} className={cn("transition-all open:bg-red-500", on && "opacity-0")} />', '<A icon={<b className={on && "h-4"} />} className={cn("transition open:bg-red-500", on && "opacity-0")} />'],
+        ["tsx", '<A style={{ width: pct }} icon={<b className="transition-all open:bg-red-500" />} />', '<A style={{ width: pct }} icon={<b className="transition-colors open:bg-red-500" />} />'],
         ["vue", `<template><p :class="{ 'max-h-40': on }" class="transition-all open:bg-red-500" /></template>`, null],
         ["svelte", '<p class="transition-all open:bg-red-500" class:h-40={on}></p>', null],
       ];
@@ -3887,6 +3892,21 @@ export function runSelfTest({
         assert.equal(readFileSync(fp, "utf8"), `${after || before}\n`, `R14-tokens-8 (${ext}): ${before}`);
         assert.equal(res.manualSkipped.length, after ? 0 : 1, `R14-tokens-8 (${ext}): ${before} -> ${JSON.stringify(res.manualSkipped)}`);
         rmSync(fp);
+      }
+
+      // R14-tokens-18: the time to plan grows with the number of elements, not with its square. Processor time, so that
+      // a busy machine does not matter.
+      {
+        const rows = (n) => {
+          const fp = join(keepDir, `rows${n}.tsx`);
+          writeFileSync(fp, `const A = () => (<div>\n${'<p className={cn("transition-all open:bg-red-500", on && "opacity-0")} />\n'.repeat(n)}</div>);\n`);
+          const t0 = process.cpuUsage().user;
+          assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-transition-all"] }).patchesPlanned, n);
+          return process.cpuUsage().user - t0;
+        };
+        rows(500);
+        const [small, large] = [rows(1500), rows(12000)];
+        assert.ok(large < small * 8, `R14-tokens-18: 8 times the elements took ${(large / small).toFixed(1)} times as long`);
       }
 
       // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset

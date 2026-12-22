@@ -777,6 +777,13 @@ export async function runMcpSelfTest({
       assert.equal(nearPatches(nearOn).length, 1, "allowNear: true plans the near match");
       assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand, #1e4ed9\) \(near token match\)/);
       assert.equal(readFileSync(join(nearDir, "app.css"), "utf8"), nearCss, "dsaf_fix_preview never writes");
+      // R14-tokens-17: `lang`, like `dsaf fix --lang`, plans the missing <html lang>.
+      writeFileSync(join(nearDir, "page.html"), "<!DOCTYPE html>\n<html><head><title>T</title></head><body></body></html>\n");
+      const langPatches = (plan) => plan.files.flatMap((f) => f.patches).filter((p) => p.ruleId === "dsaf/a11y-html-has-lang").map((p) => p.summary);
+      assert.deepEqual(langPatches(await previewNear({})), []);
+      assert.match(langPatches(await previewNear({ lang: "pt-br" })).join("|"), /pt-BR/, "R14-tokens-17");
+      const badLang = await dispatch({ jsonrpc: "2.0", id: 927, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, lang: "not a tag" } } });
+      assert.equal(badLang.result.isError, true, "R14-tokens-17: an invalid tag is refused");
     }
 
     // R16-A1-01/02

@@ -172,6 +172,18 @@ export function runSelfTest({
     writeFileSync(join(extDir, "b.css"), ":root { --acme-page: #222; }");
     assert.deepEqual([scanTarget(extDir), scanTarget(extDir, { jobs: 2, config: { externalVarPrefixes: ["--acme-"] } }), scanTarget(extDir)].map((r) => r.drift.orphanCssVariableCount), [4, 2, 4]);
 
+    // R14-tokens-13: a library is matched by the prefix it emits, with the hyphen, so a project name that starts with the
+    // same letters is still the project's.
+    const prefixDir = join(scratch, "library-prefix");
+    mkdirSync(prefixDir);
+    const orphansOf = (names) => {
+      writeFileSync(join(prefixDir, "a.css"), `:root { ${names.map((n) => `${n}: 1px;`).join(" ")} }`);
+      return scanTarget(prefixDir).drift.orphanCssVariableCount;
+    };
+    const projectNames = ["--twitter-blue", "--nextStep", "--sbar-width", "--wpm", "--muiting", "--vitesse", "--antique", "--radixes", "--chakras"];
+    assert.equal(orphansOf(projectNames), projectNames.length, "R14-tokens-13");
+    assert.equal(orphansOf(["--tw-ring", "--radix-select-content-available-height", "--next-error-bg", "--nextjs-dev-tools-scale", "--sb-sidebar", "--chakra-empty", "--mui-palette-primary-main", "--mantine-color-text", "--ant-color-primary", "--wp--preset--color--black", "--wp-admin-theme-color", "--wpds-border-radius-sm", "--vite-x", "--_private", "--__x"]), 0, "R14-tokens-13: real library names");
+
     // 5. Tailwind v4 @theme utility consumption, JS var lookup, & Capacitor mobile bundle exclusion
     const twDir = join(scratch, "tw-app");
     mkdirSync(join(twDir, "ios/App/App/public/assets"), { recursive: true });

@@ -43,6 +43,7 @@ const REQUIRED_FILES = [
   "scripts/lib/fs-safe.mjs",
   "scripts/lib/tailwind-core.mjs",
   "scripts/lib/css-core.mjs",
+  "scripts/lib/color-kit.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",

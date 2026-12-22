@@ -1197,6 +1197,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.match(r14BadCli.stderr, /not exported: colors\.on-surface = #zzzzzz/);
       assert.equal(JSON.parse(r14BadCli.stdout).color.canvas.$value, "#FFFFFF");
 
+      // R14-tokens-16: what the export leaves out, the audit reports: a list or a null is not a color.
+      const r14List = r14Dm("list", ["colors:", '  primary: ["#1d4ed8", "#111111"]', "  accent: null", '  ink: "#111111"', "components:", "  button:", '    backgroundColor: ["#1d4ed8"]', '    fonts: ["Inter"]']);
+      assert.deepEqual(r14List.css.skipped.map((s) => s.path), ["colors.primary", "colors.accent"]);
+      assert.deepEqual(r14List.invalid, ["colors.primary", "colors.accent", "components.button.backgroundColor"], "R14-tokens-16");
+      const r14ListMsgs = auditDesignMd(r14List.p).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.message);
+      assert.match(r14ListMsgs[0], /'colors\.primary': \["#1d4ed8", "#111111"\] \(a list is not a color;/);
+      assert.match(r14ListMsgs[1], /'colors\.accent': null \(it has no value\)/);
+
       // R14-tokens-12: only a title that opens with a canonical subject is a canonical section, and the frontmatter keeps
       // its own terminator.
       const r14Order = ["---", "name: X", "...", "# X", "", "## Overview", "o", "", "## Spacing", "s", "", "## Discolored print proofs", "d", "", "## 🎨 Typography", "t", "", "## Webcomponents release notes", "w", ""].join("\n");

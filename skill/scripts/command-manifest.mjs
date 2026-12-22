@@ -439,6 +439,7 @@ export const MCP_TOOL_DEFINITIONS = [
         maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
         ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
         allowNear: { type: "boolean", description: "Also plan near token matches for hardcoded colors (like `dsaf fix --allow-near`); they change the rendered color slightly. Default false: near matches are listed in manualSkipped." },
+        lang: { type: "string", description: "BCP 47 language of the pages, such as en or pt-BR (like `dsaf fix --lang`): plans a missing <html lang>. Without it that finding is listed in manualSkipped." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },

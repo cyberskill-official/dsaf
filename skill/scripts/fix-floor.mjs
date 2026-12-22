@@ -451,11 +451,14 @@ function applyReplacements(src, edits) {
       droppedOverlap.push(ed);
     }
   }
-  let out = src;
-  for (const ed of nonOverlapping) {
-    out = out.slice(0, ed.start) + ed.replacement + out.slice(ed.end);
+  const applied = nonOverlapping.reverse();
+  let content = "";
+  let from = 0;
+  for (const ed of applied) {
+    content += src.slice(from, ed.start) + ed.replacement;
+    from = ed.end;
   }
-  return { content: out, applied: nonOverlapping.reverse(), droppedOverlap: droppedOverlap.reverse() };
+  return { content: content + src.slice(from), applied, droppedOverlap: droppedOverlap.reverse() };
 }
 
 // ---- What a `transition: all` animates, read from the rules that change the element's state -------------------------
@@ -3347,25 +3350,47 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const close = findBalancedDelimEndSimple(nonStyleClean, open, "(", ")", false);
         if (close !== -1) classUnits.push({ start: m.index, end: close + 1, isTag: false });
       }
-      const holds = (u, pos) => pos >= u.start && pos < u.end;
+      // Units nest. The innermost one around every span is looked up once, so that a span is compared only with the spans
+      // of its own element or expression and not with every span of the file.
+      classUnits.sort((a, b) => a.start - b.start || b.end - a.end);
+      const enclosing = (u, pos) => {
+        while (u && u.end <= pos) u = u.parent;
+        return u;
+      };
+      classUnits.forEach((u, i) => {
+        u.inner = [];
+        u.parent = enclosing(classUnits[i - 1], u.start);
+        u.parent?.inner.push(u);
+      });
+      const unitOf = new Map();
+      const spansIn = new Map();
+      const addTo = (key, span) => (spansIn.has(key) ? spansIn.get(key).push(span) : spansIn.set(key, [span]));
+      let started = 0;
+      for (const span of [...tailwindSpans].sort((a, b) => a.contentStart - b.contentStart)) {
+        while (started < classUnits.length && classUnits[started].start <= span.contentStart) started++;
+        const unit = enclosing(classUnits[started - 1], span.contentStart);
+        unitOf.set(span, unit);
+        if (unit) addTo(unit, span);
+        if (span.exprGroup !== undefined) addTo(span.exprGroup, span);
+      }
       /** Classes that a condition or a variant can switch on the element of `span`; null when a style set at run time may change too. */
       const switchedClassesOf = (span) => {
-        let unit = null;
-        for (const u of classUnits) if (holds(u, span.contentStart) && (!unit || u.start > unit.start)) unit = u;
-        const nested = unit ? classUnits.filter((u) => u.start > unit.start && u.end <= unit.end) : [];
-        const inUnit = (pos) => unit !== null && holds(unit, pos) && !nested.some((u) => holds(u, pos));
+        const unit = unitOf.get(span);
         const tokens = [];
         if (unit?.isTag) {
-          let own = nonStyleClean.slice(unit.start, unit.end);
-          for (const u of nested) own = own.slice(0, u.start - unit.start) + " ".repeat(u.end - u.start) + own.slice(u.end - unit.start);
+          let own = "";
+          let from = unit.start;
+          for (const u of unit.inner) {
+            own += `${nonStyleClean.slice(from, u.start)} `;
+            from = u.end;
+          }
+          own += nonStyleClean.slice(from, unit.end);
           if (/\s(?:style\s*=\s*\{|:style\s*=|v-bind:style\s*=|style:[\w-])/.test(own)) return null;
           if (markupOpts.isMarkupSfc) for (const m of own.matchAll(/\sclass:([\w-]+)/g)) tokens.push(m[1]);
         }
-        for (const other of tailwindSpans) {
-          if (other === span) continue;
-          const sameExpr = other.exprGroup !== undefined && other.exprGroup === span.exprGroup;
-          if (!sameExpr && !inUnit(other.contentStart)) continue;
-          if (other.unconditional === false || (!sameExpr && !unit.isTag)) {
+        const sameExpr = new Set(spansIn.get(span.exprGroup));
+        for (const other of new Set([...(spansIn.get(unit) || []), ...sameExpr])) {
+          if (other !== span && (other.unconditional === false || (!sameExpr.has(other) && !unit.isTag))) {
             tokens.push(...scanTwTokensWithOffsets(decodeTwSpan(other.content, other.isJsString).text).map((x) => x.tok));
           }
         }

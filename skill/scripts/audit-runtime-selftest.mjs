@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import { evaluateBrandAgainstDesignMd, evaluateConcentricRadius, evaluateGrayOnColor, evaluateMultiPageConsistency, evaluateSiblingControlRhythm, evaluateTypographyCraft, scoreAiSlop } from "./audit-craft-slop.mjs";
 import { RULE_CATALOG } from "./ci-report.mjs";
+import { withColorKit } from "./lib/color-kit.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export async function runSelfTest({
@@ -2548,6 +2549,71 @@ export async function runSelfTest({
           assert.equal(dead.status, 3, `R14-runtime-8: ${dead.stderr}`);
           assert.equal(JSON.parse(dead.stdout).error.exitCode, 3, "R14-runtime-8");
           assert.equal(launchRun(join(cspDir, "no-such-browser")).status, 2, "R14-runtime-8");
+
+          // R14-tokens-15: the captured root variables are the project's: not a library's, nor one of `externalVarPrefixes`
+          // of the config of the project or of --config.
+          const varsDir = join(scratch, "r14-vars");
+          mkdirSync(varsDir);
+          const varsHtml = join(varsDir, "index.html");
+          writeFileSync(varsHtml, '<!doctype html><html lang="en"><head><title>V</title><style>:root{--brand:#111;--twitter-blue:#1d9bf0;--nextStep:1;--mantine-color-text:#000;--bs-body-bg:#fff;--tw-ring:0;--acme-ink:#111;--more-ink:#111}</style></head><body><main><h1 style="color:#0f172a;">V</h1></main></body></html>\n');
+          const varsOf = (...extra) => {
+            const r = spawnSync(process.execPath, [rtSelfPath, varsHtml, "--skip-shell-check", "--skip-interactions", "--root-dir", varsDir, ...extra, "--out", join(varsDir, "o.json")], { encoding: "utf8" });
+            return r.status === 2 ? r.stderr : Object.keys(JSON.parse(readFileSync(join(varsDir, "o.json"), "utf8")).files[0].computedVars);
+          };
+          assert.deepEqual(varsOf(), ["--acme-ink", "--brand", "--more-ink", "--nextStep", "--twitter-blue"], "R14-tokens-15");
+          writeFileSync(join(varsDir, "dsaf.config.json"), '{ "externalVarPrefixes": ["--acme-"] }');
+          assert.deepEqual(varsOf(), ["--brand", "--more-ink", "--nextStep", "--twitter-blue"], "R14-tokens-15: the project's config");
+          writeFileSync(join(varsDir, "other.json"), '{ "externalVarPrefixes": ["--more-"] }');
+          assert.deepEqual(varsOf("--config", join(varsDir, "other.json")), ["--acme-ink", "--brand", "--nextStep", "--twitter-blue"], "R14-tokens-15: --config");
+          writeFileSync(join(varsDir, "dsaf.config.json"), '{ "externalVarPrefixes": ["acme"] }');
+          assert.match(varsOf(), /"externalVarPrefixes" must be/, "R14-tokens-15: an invalid config is an error");
+
+          // R14-tokens-14: a colour outside sRGB is measured by its luminance in the browser too, with the numbers of the
+          // token audit, and a computed value that is not rgb() is read, not taken for transparent.
+          const { mod: kitPw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+          const kitBrowser = kitPw?.chromium ? await launchChromium(kitPw.chromium, null, process.env.DSAF_NO_SANDBOX === "1") : null;
+          try {
+            if (kitBrowser) {
+              const { blendOver, contrastRatio, parseCssColorToRgba } = await import("./audit-tokens.mjs");
+              const { auditThemeScopeAndDarkPatches, inspectElement } = await import(RUNTIME_MODULE_URL);
+              const page = await kitBrowser.newPage({ viewport: { width: 1000, height: 700 } });
+              const pairs = [
+                ["color(display-p3 1 0 0)", "rgb(255 255 255)", 3.76],
+                ["oklch(0.62 0.3 265)", "rgb(255 255 255)", 3.97],
+                ["oklch(0.7 0.3 150)", "rgb(15 23 42)", 7.49],
+                ["color(display-p3 1 0 0 / 0.5)", "rgb(255 255 255)", 2.36],
+                ["rgb(119 119 119)", "rgb(255 255 255)", 4.47],
+              ];
+              await page.setContent('<p id="x">x</p>');
+              const inPage = await page.evaluate(
+                withColorKit((list) => {
+                  const cs = getComputedStyle(document.getElementById("x"));
+                  return list.map(([fg, bg]) => {
+                    Object.assign(document.getElementById("x").style, { color: fg, backgroundColor: bg });
+                    const under = colorKit.parse(cs.backgroundColor);
+                    return colorKit.floor2(colorKit.ratio(colorKit.over(colorKit.parse(cs.color), under), under));
+                  });
+                }),
+                pairs
+              );
+              const inNode = pairs.map(([fg, bg]) => {
+                const [f, b] = [fg, bg].map((c) => parseCssColorToRgba(c));
+                return contrastRatio(blendOver(f, f[3], b), b);
+              });
+              assert.deepEqual([inPage, inNode], [pairs.map((p) => p[2]), pairs.map((p) => p[2])], "R14-tokens-14: page and token audit agree");
+
+              await page.setContent('<body style="background:#fff"><p data-pixel-behind style="color:oklch(0.62 0.3 265)">Blue</p><p data-pixel-behind style="color:color(display-p3 0.9 0 0)">Red</p><p data-pixel-behind style="background:color(display-p3 1 0 0);color:#fff">On red</p></body>');
+              const seen = await probePixelBehindElements(page);
+              assert.deepEqual(seen.map((p) => [p.ratio, p.pass]), [[3.97, false], [4.56, true], [3.76, false]], `R14-tokens-14: ${JSON.stringify(seen)}`);
+              assert.ok(seen.every((p) => p.fg.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)), "R14-tokens-14: the report keeps an sRGB value");
+
+              await page.setContent('<html style="background:oklch(0.2 0.02 260)"><body><section style="width:300px;height:200px;background:oklch(0.98 0 0)"><button id="b" style="color:oklch(0.62 0.3 265);background:oklch(1 0 0)">Go</button></section></body></html>');
+              assert.equal((await auditThemeScopeAndDarkPatches(page)).passed, false, "R14-tokens-14: a light patch on an oklch() dark page");
+              assert.equal((await inspectElement(page, "#b")).element.colors.wcagContrast, 3.97, "R14-tokens-14: dsaf inspect");
+            }
+          } finally {
+            await kitBrowser?.close();
+          }
         }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {

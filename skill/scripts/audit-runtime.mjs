@@ -31,6 +31,9 @@ import {
 import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { colorKit, withColorKit } from "./lib/color-kit.mjs";
+import { LIBRARY_VAR_RE } from "./lib/css-core.mjs";
+import { loadEffectiveConfig } from "./config.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -206,19 +209,11 @@ export function computeImagePixelDiffRatio(imgA, imgB, channelThreshold = 16) {
 
 /* ---------- WCAG 2.2 Contrast Pure Math ---------- */
 
-export function wcagLuminance([r, g, b]) {
-  const f = (v) => {
-    const s = v / 255;
-    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-}
+const kitColor = ([r, g, b, a = 1]) => ({ r, g, b, a });
 
-export function wcagContrast(rgb1, rgb2) {
-  const l1 = wcagLuminance(rgb1);
-  const l2 = wcagLuminance(rgb2);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
+export const wcagLuminance = (rgb) => colorKit.lum(kitColor(rgb));
+
+export const wcagContrast = (rgb1, rgb2) => colorKit.ratio(kitColor(rgb1), kitColor(rgb2));
 
 /* ---------- Pure Zero-Dep OKLab & Machado 2009 CVD Math ---------- */
 
@@ -237,9 +232,7 @@ function linearToSrgbChannel(lin) {
  * Convert sRGB `[r, g, b]` (0..255) to Björn Ottosson OKLab coordinates `{ L, a, b }`.
  */
 export function srgbToOklab([r, g, b]) {
-  const lr = srgbChannelToLinear(r);
-  const lg = srgbChannelToLinear(g);
-  const lb = srgbChannelToLinear(b);
+  const [lr, lg, lb] = colorKit.linearOf({ r: Number(r) || 0, g: Number(g) || 0, b: Number(b) || 0 });
 
   const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
   const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
@@ -459,18 +452,7 @@ export function cvdIndistinctMessage(cf) {
  * Composite a DOM ancestor chain (outermost html -> innermost element) per W3C CSS
  * isolated stacking-group `opacity` rules over an opaque `canvasBase`.
  */
-export function sourceOverRgba(src, dst) {
-  const sa = Math.max(0, Math.min(1, Number(src?.a ?? 0)));
-  const da = Math.max(0, Math.min(1, Number(dst?.a ?? 0)));
-  const outA = sa + da * (1 - sa);
-  if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-  return {
-    r: (Number(src.r) * sa + Number(dst.r) * da * (1 - sa)) / outA,
-    g: (Number(src.g) * sa + Number(dst.g) * da * (1 - sa)) / outA,
-    b: (Number(src.b) * sa + Number(dst.b) * da * (1 - sa)) / outA,
-    a: outA,
-  };
-}
+export const sourceOverRgba = colorKit.over;
 
 export function compositeIsolatedChain(chain, canvasBase, leafPaint = null) {
   const base = {
@@ -499,7 +481,21 @@ export function compositeIsolatedChain(chain, canvasBase, leafPaint = null) {
   return sourceOverRgba(renderNode(0), base);
 }
 
+/** A screenshot holds sRGB pixels, so a surface outside sRGB is compared with it as the pixel it is painted as. */
+const paintedLike = (c, median) =>
+  [c.r, c.g, c.b].every((v, i) => Math.abs(Math.max(0, Math.min(255, v)) - median[i]) <= 3);
+
+/** The background to measure against: the median pixel, or the real colour of a surface outside sRGB that paints it. */
+function resolvePixelBehindBg(t, medianBg) {
+  if (!t.chain?.length || t.chain.some((n) => n.hasBgImg ?? n.hasComplex)) return medianBg;
+  const chain = t.chain.map((n) => ({ bg: kitColor(n.bg || [0, 0, 0, 0]), op: n.op ?? 1 }));
+  const bg = compositeIsolatedChain(chain, t.canvasBase || { r: 255, g: 255, b: 255, a: 1 });
+  return colorKit.isWide(bg) && paintedLike(bg, medianBg) ? [bg.r, bg.g, bg.b] : medianBg;
+}
+
 export function resolvePixelBehindFg(t, medianBg) {
+  // A text colour outside sRGB keeps its channels; any other result is the painted pixel.
+  const painted = (c) => (colorKit.isWide(c) ? [c.r, c.g, c.b] : colorKit.toRgb(c));
   const rawFg = { r: t.fg[0], g: t.fg[1], b: t.fg[2], a: t.fg.length >= 4 ? t.fg[3] : 1 };
   const chain = Array.isArray(t.chain)
     ? t.chain.map((n) => ({
@@ -549,12 +545,7 @@ export function resolvePixelBehindFg(t, medianBg) {
     }
     if (!calibrated) {
       const predictedBg = compositeIsolatedChain(chain, canvasBase);
-      const maxDiff = Math.max(
-        Math.abs(medianBg[0] - predictedBg.r),
-        Math.abs(medianBg[1] - predictedBg.g),
-        Math.abs(medianBg[2] - predictedBg.b)
-      );
-      if (maxDiff > 3) {
+      if (!paintedLike(predictedBg, medianBg)) {
         const trySolveAt = (idx) => {
           const sr = solveChannel(idx, "r", medianBg[0]);
           const sg = solveChannel(idx, "g", medianBg[1]);
@@ -592,22 +583,15 @@ export function resolvePixelBehindFg(t, medianBg) {
               { r: rawFg.r, g: rawFg.g, b: rawFg.b, a: rawFg.a * effOp },
               { r: medianBg[0], g: medianBg[1], b: medianBg[2], a: 1 }
             );
-            return [Math.round(direct.r), Math.round(direct.g), Math.round(direct.b)];
+            return painted(direct);
           }
         }
       }
     }
     const out = compositeIsolatedChain(resolvedChain, resolvedCanvas, (n) => sourceOverRgba(rawFg, n.bg));
-    return [Math.round(out.r), Math.round(out.g), Math.round(out.b)];
+    return painted(out);
   }
-  const fgAlpha = rawFg.a;
-  return fgAlpha < 0.999
-    ? [
-        Math.round(rawFg.r * fgAlpha + medianBg[0] * (1 - fgAlpha)),
-        Math.round(rawFg.g * fgAlpha + medianBg[1] * (1 - fgAlpha)),
-        Math.round(rawFg.b * fgAlpha + medianBg[2] * (1 - fgAlpha)),
-      ]
-    : [Math.round(rawFg.r), Math.round(rawFg.g), Math.round(rawFg.b)];
+  return painted(sourceOverRgba(rawFg, kitColor(medianBg)));
 }
 
 /**
@@ -1183,6 +1167,7 @@ export function parseArgs(argv) {
       "max-accent-area": { type: "string" },
       "annotate-failures": { type: "boolean", default: false },
       "root-dir": { type: "string" },
+      config: { type: "string" },
       inspect: { type: "boolean", default: false },
       selector: { type: "string" },
       patch: { type: "string" },
@@ -1344,6 +1329,7 @@ export function parseArgs(argv) {
     maxAccentArea,
     annotateFailures: Boolean(values["annotate-failures"]),
     rootDir: reqVal("root-dir"),
+    config: reqVal("config"),
     inspect: Boolean(values.inspect),
     selector: reqVal("selector"),
     patch: patchVal,
@@ -2828,7 +2814,7 @@ export function collectHtmlFiles(targets) {
 }
 
 async function probePixelBehindElements(page) {
-  const targets = await page.evaluate(() => {
+  const targets = await page.evaluate(withColorKit(() => {
     const DEV_OVERLAY_SEL =
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
     const nextParent = (el) => {
@@ -2862,29 +2848,9 @@ async function probePixelBehindElements(page) {
       }
       return false;
     };
-    let colorCtx = null;
     const parseColor = (str, allowZeroAlpha = false) => {
-      const m = (str || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (m) {
-        const a = m[4] === undefined ? 1 : Number(m[4]);
-        if (a === 0 && !allowZeroAlpha) return null;
-        return [Number(m[1]), Number(m[2]), Number(m[3]), a];
-      }
-      if (!str) return null;
-      if (str === "transparent") return allowZeroAlpha ? [0, 0, 0, 0] : null;
-      if (!colorCtx) {
-        const c = document.createElement("canvas");
-        c.width = 1;
-        c.height = 1;
-        colorCtx = c.getContext("2d", { willReadFrequently: true });
-      }
-      colorCtx.globalCompositeOperation = "copy";
-      colorCtx.fillStyle = "rgba(0,0,0,0)";
-      colorCtx.fillStyle = str;
-      colorCtx.fillRect(0, 0, 1, 1);
-      const d = colorCtx.getImageData(0, 0, 1, 1).data;
-      if (d[3] === 0 && !allowZeroAlpha) return null;
-      return [d[0], d[1], d[2], d[3] / 255];
+      const c = colorKit.parse(str);
+      return c.a === 0 && !allowZeroAlpha ? null : [c.r, c.g, c.b, c.a];
     };
 
     const found = [];
@@ -3064,7 +3030,7 @@ async function probePixelBehindElements(page) {
       });
     }
     return found;
-  });
+  }));
 
   const results = [];
   try {
@@ -3161,10 +3127,10 @@ async function probePixelBehindElements(page) {
       const medianBg = [med(rs), med(gs), med(bs)];
       const effFg = resolvePixelBehindFg(t, medianBg);
 
-      const ratio = Number(wcagContrast(effFg, medianBg).toFixed(2));
+      const ratio = colorKit.floor2(wcagContrast(effFg, resolvePixelBehindBg(t, medianBg)));
       const isLarge = t.fontSize >= 24 || (t.fontSize >= 18.66 && t.fontWeight >= 700);
       const threshold = isLarge ? 3.0 : 4.5;
-      results.push({ label: t.label, fg: effFg, medianBg, ratio, threshold, pass: ratio >= threshold });
+      results.push({ label: t.label, fg: colorKit.toRgb(kitColor(effFg)), medianBg, ratio, threshold, pass: ratio >= threshold });
     }
   } finally {
     await page.evaluate(() => {
@@ -3930,37 +3896,8 @@ async function auditFilledButtonHoverContrast(page) {
     const stepTransMs = Math.max(preHover.restTransMs || 0, hoverTransMs || 0);
     maxReturnWaitMs = Math.max(maxReturnWaitMs, stepTransMs);
     await waitForSettled(page, Math.min(1200, Math.max(180, stepTransMs + 40)));
-    const res = await btn.evaluate((el, restingAlpha) => {
-      let colorCtx = null;
-      const parseRgba = (str) => {
-        const m = (str || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-        if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-        if (!str || str === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-        if (!colorCtx) {
-          const c = document.createElement("canvas");
-          c.width = 1;
-          c.height = 1;
-          colorCtx = c.getContext("2d", { willReadFrequently: true });
-        }
-        colorCtx.globalCompositeOperation = "copy";
-        colorCtx.fillStyle = "rgba(0,0,0,0)";
-        colorCtx.fillStyle = str;
-        colorCtx.fillRect(0, 0, 1, 1);
-        const d = colorCtx.getImageData(0, 0, 1, 1).data;
-        return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-      };
-      const sourceOver = (src, dst) => {
-        const sa = Math.max(0, Math.min(1, Number(src?.a ?? 0)));
-        const da = Math.max(0, Math.min(1, Number(dst?.a ?? 0)));
-        const outA = sa + da * (1 - sa);
-        if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-        return {
-          r: (src.r * sa + dst.r * da * (1 - sa)) / outA,
-          g: (src.g * sa + dst.g * da * (1 - sa)) / outA,
-          b: (src.b * sa + dst.b * da * (1 - sa)) / outA,
-          a: outA,
-        };
-      };
+    const res = await btn.evaluate(withColorKit((el, restingAlpha) => {
+      const { parse: parseRgba, over: sourceOver } = colorKit;
       const resolveCanvasBase = () => {
         const rootEl = document.documentElement;
         const bodyEl = document.body;
@@ -4026,13 +3963,6 @@ async function auditFilledButtonHoverContrast(page) {
         };
         return sourceOver(render(0), canvasBase);
       };
-      const lum = ({ r, g, b }) => {
-        const f = (v) => {
-          const s = v / 255;
-          return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-      };
       const effectiveOpacity = (node) => {
         let op = 1;
         let cur = node;
@@ -4077,8 +4007,7 @@ async function auditFilledButtonHoverContrast(page) {
         if (hasVisibleComplex(chain, chain.length - 1)) continue;
         const bg = resolveIsolated(chain, canvasBase);
         const effFg = resolveIsolated(chain, canvasBase, (n) => sourceOver(tfg, n.bg));
-        const l1 = lum(effFg), l2 = lum(bg);
-        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        const ratio = colorKit.ratio(effFg, bg);
         const fs = parseFloat(tcs.fontSize) || 14;
         const fw = parseInt(tcs.fontWeight, 10) || 400;
         const isLarge = fs >= 24 || (fs >= 18.66 && fw >= 700);
@@ -4088,13 +4017,13 @@ async function auditFilledButtonHoverContrast(page) {
           worstNorm = norm;
           worst = {
             text: (tel.textContent || el.textContent || "").trim().slice(0, 30),
-            ratio: Number(ratio.toFixed(2)),
+            ratio: colorKit.floor2(ratio),
             threshold,
           };
         }
       }
       return worst;
-    }, preHover.restingBgAlpha || 0);
+    }), preHover.restingBgAlpha || 0);
     if (res && res.ratio < res.threshold) hoverFails.push(res);
   }
   } finally {
@@ -4198,7 +4127,7 @@ export function mergeStateFindings(list) {
 }
 
 async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
-  const raw = await page.evaluate((mobile) => {
+  const raw = await page.evaluate(withColorKit((mobile) => {
     // Shortest stable CSS path for a finding: #id when unique, else tag:nth-of-type chain (max 5 levels per root; pierces Shadow DOM with >>>).
     const selOf = (el) => {
       const segs = [];
@@ -4305,24 +4234,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       }
       return false;
     };
-    let colorCtx = null;
-    const parseColorToRgba = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-      if (!str || String(str).trim().toLowerCase() === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-      if (!colorCtx) {
-        const c = document.createElement("canvas");
-        c.width = 1;
-        c.height = 1;
-        colorCtx = c.getContext("2d", { willReadFrequently: true });
-      }
-      colorCtx.globalCompositeOperation = "copy";
-      colorCtx.fillStyle = "rgba(0,0,0,0)";
-      colorCtx.fillStyle = str;
-      colorCtx.fillRect(0, 0, 1, 1);
-      const d = colorCtx.getImageData(0, 0, 1, 1).data;
-      return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-    };
+    const { parse: parseColorToRgba, over: sourceOver, ratio } = colorKit;
     const extractGradientColorTokens = (bgImg, includeTransparent = false) => {
       const s = String(bgImg || "");
       const tokens = [];
@@ -4376,29 +4288,6 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
         i++;
       }
       return tokens;
-    };
-    const sourceOver = (src, dst) => {
-      const sa = Math.max(0, Math.min(1, Number(src?.a ?? 0)));
-      const da = Math.max(0, Math.min(1, Number(dst?.a ?? 0)));
-      const outA = sa + da * (1 - sa);
-      if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-      return {
-        r: (src.r * sa + dst.r * da * (1 - sa)) / outA,
-        g: (src.g * sa + dst.g * da * (1 - sa)) / outA,
-        b: (src.b * sa + dst.b * da * (1 - sa)) / outA,
-        a: outA,
-      };
-    };
-    const lum = ({ r, g, b }) => {
-      const f = (v) => {
-        const s = v / 255;
-        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-    };
-    const ratio = (c1, c2) => {
-      const l1 = lum(c1), l2 = lum(c2);
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     };
     const resolveCanvasBase = () => {
       const rootEl = document.documentElement;
@@ -4883,7 +4772,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
               // B4: WCAG 1.4.11 asks for boundary contrast only where the boundary is what identifies the control.
               // A control with its own text label is identified by that text (1.4.3), so its faint border is advice.
               const hasTextLabel = !/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) && (el.innerText || "").trim().length > 0;
-              (hasTextLabel ? labelledBorderLows : borderFails).push({ selector: selOf(el), tag: el.tagName.toLowerCase(), text: shape.label, ratio: Number(bestBorderCr.toFixed(2)) });
+              (hasTextLabel ? labelledBorderLows : borderFails).push({ selector: selOf(el), tag: el.tagName.toLowerCase(), text: shape.label, ratio: colorKit.floor2(bestBorderCr) });
             }
           }
         }
@@ -4898,7 +4787,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
           if (hasVisibleComplex(elChain, elChain.length - 1)) disabledContrastUndecided.push(item);
           else {
             const cr = ratio(resolveIsolated(elChain, canvasBase, (n) => sourceOver(fg, n.bg)), resolveIsolated(elChain, canvasBase));
-            if (cr < 3.0) disabledLowContrast.push({ ...item, ratio: Number(cr.toFixed(2)) });
+            if (cr < 3.0) disabledLowContrast.push({ ...item, ratio: colorKit.floor2(cr) });
           }
         }
       }
@@ -5671,7 +5560,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       buttonShapes,
       inputShapes,
     };
-  }, isMobile);
+  }), isMobile);
 
   // B4 (ACT 6cfa84 passed 4): a focus sentinel inside aria-hidden that hands focus straight to visible content is not a
   // leak. Focus each candidate and keep it only if focus stays hidden. Read-only (CDP) runs keep every candidate.
@@ -5768,8 +5657,10 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
   };
 }
 
-async function captureComputedRootVars(page) {
-  return page.evaluate(() => {
+/** The page's root custom properties, without those of a library or of the config's `externalVarPrefixes`. */
+async function captureComputedRootVars(page, externalVarPrefixes = []) {
+  return page.evaluate(({ libraryVarSrc, prefixes }) => {
+    const libraryVarRe = new RegExp(libraryVarSrc, "i");
     const names = new Set();
     const visitedSheets = new Set();
     const visit = (rules, inRoot = false) => {
@@ -5791,7 +5682,7 @@ async function captureComputedRootVars(page) {
         if (rule.cssRules) visit(rule.cssRules, effectiveRoot);
         if (!rule.style || !effectiveRoot) continue;
         for (const prop of Array.from(rule.style)) {
-          if (prop.startsWith("--") && !/^--(?:(?:tw|radix|next|vite|sb|storybook)-|_+)/i.test(prop)) {
+          if (prop.startsWith("--") && !libraryVarRe.test(prop) && !prefixes.some((p) => prop.startsWith(p))) {
             names.add(prop);
           }
         }
@@ -5815,7 +5706,7 @@ async function captureComputedRootVars(page) {
       if (val) out[n] = val;
     }
     return out;
-  });
+  }, { libraryVarSrc: LIBRARY_VAR_RE.source, prefixes: externalVarPrefixes });
 }
 
 /* ---------- Wave 2: 5 Zero-Tolerance Browser Probes ---------- */
@@ -8209,19 +8100,8 @@ export function evaluateDarkLightPatches(snap = {}, opts = {}) {
 }
 
 export async function auditThemeScopeAndDarkPatches(page, opts = {}) {
-  const snap = await page.evaluate(() => {
-    const parseCol = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      if (!m) return { r: 0, g: 0, b: 0, a: 0 };
-      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-    };
-    const lum = ({ r, g, b }) => {
-      const ch = (v) => {
-        const s = v / 255;
-        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
-    };
+  const snap = await page.evaluate(withColorKit(() => {
+    const { parse: parseCol, lum } = colorKit;
     const rootBg = parseCol(getComputedStyle(document.documentElement).backgroundColor);
     const bodyBg = document.body ? parseCol(getComputedStyle(document.body).backgroundColor) : { r: 0, g: 0, b: 0, a: 0 };
     const effectiveBg = bodyBg.a >= 0.5 ? bodyBg : rootBg.a >= 0.5 ? rootBg : null;
@@ -8281,7 +8161,7 @@ export async function auditThemeScopeAndDarkPatches(page, opts = {}) {
       }
     }
     return { isDarkTheme, patches, scopeMismatches };
-  });
+  }));
 
   return evaluateDarkLightPatches(snap, { file: opts.file || "runtime" });
 }
@@ -8366,10 +8246,10 @@ export function evaluateDiacriticAndInputHealth(snap = {}, opts = {}) {
 export async function auditDiacriticsIosAndStates(page, opts = {}) {
   const mode = opts.mode || "desktop";
   const isReadOnly = Boolean(opts.readOnly);
-  const snap = await page.evaluate(({ m, readOnly }) => {
+  const snap = await page.evaluate(withColorKit(({ m, readOnly }) => {
     const parseCol = (str) => {
-      const mm = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      return mm ? [Number(mm[1]), Number(mm[2]), Number(mm[3])] : null;
+      const c = colorKit.parse(str);
+      return [c.r, c.g, c.b];
     };
     const isVisible = (el) => {
       if (!el || el.nodeType !== 1 || el.closest('[hidden], [inert], [aria-hidden="true"], details:not([open])')) return false;
@@ -8552,7 +8432,7 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
       }
     }
     return { diacritics, iosInputs, statePairs, invMeta };
-  }, { m: mode, readOnly: isReadOnly });
+  }), { m: mode, readOnly: isReadOnly });
 
   if (snap.invMeta && !opts.readOnly) {
     const ctx = typeof page?.context === "function" ? page.context() : null;
@@ -8568,20 +8448,20 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
         if (qRes?.nodeId) {
           nodeId = qRes.nodeId;
           await cdpClient.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover"] });
-          const hovColors = await page.evaluate(() => {
+          const hovColors = await page.evaluate(withColorKit(() => {
             const el = document.querySelector('[data-dsaf-inv-hover="1"]');
             if (!el) return null;
             const cs = getComputedStyle(el);
             const parseCol = (str) => {
-              const mm = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-              return mm ? [Number(mm[1]), Number(mm[2]), Number(mm[3])] : null;
+              const c = colorKit.parse(str);
+              return [c.r, c.g, c.b];
             };
             return {
               bg: parseCol(cs.backgroundColor),
               border: parseCol(cs.borderColor),
               color: parseCol(cs.color),
             };
-          });
+          }));
           if (hovColors) {
             if (snap.invMeta.disabledBg || snap.invMeta.disabledBorder || snap.invMeta.disabledColor) {
               snap.statePairs.push({
@@ -11451,7 +11331,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   }
   const fg = Array.isArray(s.fgRgb) && s.fgRgb.length >= 3 ? s.fgRgb : null;
   const bg = Array.isArray(s.bgRgb) && s.bgRgb.length >= 3 ? s.bgRgb : null;
-  const contrastRatio = fg && bg ? Number(wcagContrast(fg, bg).toFixed(2)) : null;
+  const contrastRatio = fg && bg ? colorKit.floor2(wcagContrast(fg, bg)) : null;
   const fs = Number(s.fontSizePx) || 0;
   const lh = Number(s.lineHeightPx) || 0;
   const isLargeText = fs >= 24 || (fs >= 18.66 && Number(s.fontWeight || 400) >= 700);
@@ -11545,7 +11425,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 export async function inspectElement(page, selector = "", opts = {}) {
   const targetSel = String(selector || "").trim() || 'button, a[href], h1, input:not([type="hidden"]), [role="button"]';
   const parsedDecls = opts.patch ? parseCssPatchDeclarations(opts.patch) : null;
-  const res = await page.evaluate(({ sel, decls }) => {
+  const res = await page.evaluate(withColorKit(({ sel, decls }) => {
     const queryAllDeep = (q, root = document) => {
       const out = [];
       const seen = new Set();
@@ -11567,8 +11447,8 @@ export async function inspectElement(page, selector = "", opts = {}) {
       return out;
     };
     const parseCol = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null;
+      const c = colorKit.parse(str);
+      return [c.r, c.g, c.b, c.a];
     };
     const candidates = queryAllDeep(sel);
     const el = candidates.find((n) => {
@@ -11649,7 +11529,7 @@ export async function inspectElement(page, selector = "", opts = {}) {
       }
     }
     return { raw, patchSample };
-  }, { sel: targetSel, decls: parsedDecls });
+  }), { sel: targetSel, decls: parsedDecls });
 
   let interactiveOverlayInjected = false;
   if (opts.interactive) {
@@ -13073,7 +12953,7 @@ export async function runOptionalLighthouse(targetUrl, opts = {}) {
  * DOM snapshots from the active Playwright page.
  */
 export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
-  const domSnap = await page.evaluate(() => {
+  const domSnap = await page.evaluate(withColorKit(() => {
     const DEV_SEL =
       "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
     const isHiddenSubtree = (el) => {
@@ -13098,36 +12978,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     };
     const isDisabledControl = (el) =>
       Boolean(el?.disabled) || el?.getAttribute?.("aria-disabled") === "true" || Boolean(el?.closest?.("fieldset[disabled], [aria-disabled='true']"));
-    let colorCtx = null;
-    const parseColor = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-      if (!str || String(str).trim().toLowerCase() === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-      if (!colorCtx) {
-        const c = document.createElement("canvas");
-        c.width = 1;
-        c.height = 1;
-        colorCtx = c.getContext("2d", { willReadFrequently: true });
-      }
-      colorCtx.globalCompositeOperation = "copy";
-      colorCtx.fillStyle = "rgba(0,0,0,0)";
-      colorCtx.fillStyle = str;
-      colorCtx.fillRect(0, 0, 1, 1);
-      const d = colorCtx.getImageData(0, 0, 1, 1).data;
-      return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-    };
-    const sourceOver = (src, dst) => {
-      const sa = Math.max(0, Math.min(1, src.a));
-      const da = Math.max(0, Math.min(1, dst.a));
-      const outA = sa + da * (1 - sa);
-      if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-      return {
-        r: (src.r * sa + dst.r * da * (1 - sa)) / outA,
-        g: (src.g * sa + dst.g * da * (1 - sa)) / outA,
-        b: (src.b * sa + dst.b * da * (1 - sa)) / outA,
-        a: outA,
-      };
-    };
+    const { parse: parseColor, over: sourceOver } = colorKit;
     const rootEl = document.documentElement;
     const bodyEl = document.body;
     const explicitDark =
@@ -13168,8 +13019,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       };
       return chain.length ? sourceOver(render(0), canvasBase) : canvasBase;
     };
-    const toHex = (c) =>
-      `#${[c.r, c.g, c.b].map((n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0")).join("")}`;
+    const toHex = (c) => `#${colorKit.toRgb(c).map((n) => n.toString(16).padStart(2, "0")).join("")}`;
     const hasDirectText = (el) =>
       Array.from(el?.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || "").trim().length > 0);
     const vw = window.innerWidth;
@@ -13201,8 +13051,8 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         if (fg.a > 0.05 && bg) {
           graySamples.push({
             label: `${el.tagName.toLowerCase()}("${txt.slice(0, 24)}")`,
-            fg: [Math.round(fg.r), Math.round(fg.g), Math.round(fg.b), fg.a],
-            bg: [Math.round(bg.r), Math.round(bg.g), Math.round(bg.b), bg.a],
+            fg: [...colorKit.toRgb(fg), fg.a],
+            bg: [...colorKit.toRgb(bg), bg.a],
             isDisabled: false,
           });
         }
@@ -13555,13 +13405,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     // palette, since a light system's inverse band (ink surface, canvas text) is still on brand.
     const scopeInferredCache = new Map();
     const surfaceSkipSel = "button, a, input, select, textarea, option, label, [role='button'], [role='link'], [role='tab']";
-    const relLum = (c) => {
-      const ch = (v) => {
-        const x = v / 255;
-        return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
-    };
+    const relLum = colorKit.lum;
     // The mode an element names itself: a theme attribute, a `.dark`/`.light` class, or a color-scheme that differs from
     // its parent's. Returns "" when it names none.
     const namedModeOf = (node) => {
@@ -13755,7 +13599,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         spacing: Array.from(spacingSet),
       },
     };
-  });
+  }));
 
   const fileLabel = ctx.file || "runtime";
   const coveredText = Array.isArray(ctx.coveredText) ? ctx.coveredText : [];
@@ -14120,7 +13964,7 @@ async function main() {
   }
   if (args.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--target-timeout <seconds>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--target-timeout <seconds>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
         EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin; a page still not finished after --target-timeout seconds (default 120, DSAF_TARGET_TIMEOUT, 0 = no limit) is closed and reported as not analysed, exit 3)"
     ));
     process.exit(0);
@@ -14139,6 +13983,7 @@ async function main() {
   let preDecodedDiffImg = null;
   let resolvedBrandPath = null;
   let actionStates = [];
+  let externalVarPrefixes = [];
   const validateUrlOrDataTarget = (rawTarget, label) => {
     if (/^data:/i.test(rawTarget)) {
       if (!/^data:[^,]*,/i.test(rawTarget)) {
@@ -14180,6 +14025,7 @@ async function main() {
   try {
     if (args.outFile) assertWritableOutputFile(args.outFile, "--out");
     if (args.screenshot) assertWritableOutputFile(args.screenshot, "--screenshot");
+    externalVarPrefixes = loadEffectiveConfig(resolve(args.rootDir || "."), { configPath: args.config })?.externalVarPrefixes || [];
     const validateWiringTarget = (rawTarget, label) => {
       if (!rawTarget) return;
       if (/^(?:https?|file|data):/i.test(rawTarget)) {
@@ -14741,7 +14587,7 @@ async function main() {
           hiddenOverlaysCount,
           storyReadiness,
           webVitals: navBlocked ? null : await captureWebVitals(page),
-          computedVars: navBlocked ? null : await captureComputedRootVars(page),
+          computedVars: navBlocked ? null : await captureComputedRootVars(page, externalVarPrefixes),
           shell: null,
           interactions: null,
           screenshot: null,
@@ -15093,7 +14939,7 @@ async function main() {
               continue;
             }
           } else if (args.themeToggle) {
-            const curTheme = await page.evaluate(() => {
+            const curTheme = await page.evaluate(withColorKit(() => {
               const rootEl = document.documentElement;
               const bodyEl = document.body;
               const explicitDark =
@@ -15116,39 +14962,7 @@ async function main() {
                 bodyEl?.getAttribute("data-uxs-theme") === "light" ||
                 bodyEl?.getAttribute("data-mode") === "light";
               if (explicitLight) return "light";
-              const parseBg = (bgStr) => {
-                const m = String(bgStr || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-                if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-                if (!bgStr || String(bgStr).trim().toLowerCase() === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-                const c = document.createElement("canvas");
-                c.width = 1;
-                c.height = 1;
-                const ctx = c.getContext("2d", { willReadFrequently: true });
-                ctx.fillStyle = "rgba(0,0,0,0)";
-                ctx.fillStyle = bgStr;
-                ctx.fillRect(0, 0, 1, 1);
-                const d = ctx.getImageData(0, 0, 1, 1).data;
-                return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-              };
-              const over = (fg, bg) => {
-                const sa = Math.max(0, Math.min(1, fg.a));
-                const da = Math.max(0, Math.min(1, bg.a));
-                const oa = sa + da * (1 - sa);
-                if (oa <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-                return {
-                  r: (fg.r * sa + bg.r * da * (1 - sa)) / oa,
-                  g: (fg.g * sa + bg.g * da * (1 - sa)) / oa,
-                  b: (fg.b * sa + bg.b * da * (1 - sa)) / oa,
-                  a: oa,
-                };
-              };
-              const lum = ({ r, g, b }) => {
-                const f = (v) => {
-                  const s = v / 255;
-                  return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-                };
-                return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-              };
+              const { parse: parseBg, over, lum } = colorKit;
               let effBg = parseBg(getComputedStyle(rootEl).backgroundColor);
               if (bodyEl) effBg = over(parseBg(getComputedStyle(bodyEl).backgroundColor), effBg);
               if (effBg.a < 0.5) {
@@ -15204,7 +15018,7 @@ async function main() {
               if (hasDark && !hasLight) return "dark";
               if (hasDark && hasLight && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
               return "light";
-            });
+            }));
             if (curTheme !== m.theme) {
               const tog = !effReadOnly ? await findVisibleEl(args.themeToggle) : null;
               const res = tog ? await safeThemeClick(tog) : { ok: false, domChanged: false };

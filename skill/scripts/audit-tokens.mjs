@@ -12,14 +12,14 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
-import { COLOR_PROPERTIES, findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { COLOR_PROPERTIES, findBalancedCssParenEnd, LIBRARY_VAR_RE, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { colorKit } from "./lib/color-kit.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   cvdIndistinctMessage,
   evaluateCvdPaletteDistinctness,
   rgbHexString,
-  wcagContrast as srgb8Contrast,
 } from "./audit-runtime.mjs";
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
@@ -131,12 +131,10 @@ const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
 const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
 const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".mdx", ".html", ".htm"]);
 
-// Custom properties that a stylesheet outside the scanned tree defines or reads: VitePress (`--vp-*`), Shiki, Bootstrap,
-// Material Components and Swiper among others, plus the config's `externalVarPrefixes`, which scanTarget sets.
+// Custom properties that a stylesheet outside the scanned tree defines or reads: those of the libraries in
+// LIBRARY_VAR_RE, plus the config's `externalVarPrefixes`, which scanTarget sets.
 let externalVarPrefixes = [];
-const isFrameworkInternalVar = (v) =>
-  /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--(?:vp|shiki|bs|mdc|swiper)-|^--[a-z]{1,2}_/i.test(v) ||
-  externalVarPrefixes.some((p) => v.startsWith(p));
+const isFrameworkInternalVar = (v) => LIBRARY_VAR_RE.test(v) || externalVarPrefixes.some((p) => v.startsWith(p));
 
 // Properties dsaf/off-grid-spacing reads: padding, margin, gap and border radii (a radius off the 4px grid is reported
 // here; dsaf/off-scale-radius covers grid-aligned radii that miss the project's radius scale and stays silent on these).
@@ -2279,7 +2277,7 @@ function linSrgbToRgb255(lin) {
 const withAlpha = (rgb, alpha) => withUnclipped([rgb[0], rgb[1], rgb[2], alpha], rgb[UNCLIPPED]);
 /** The `[r, g, b]` of an rgba array, with the unclipped channels. */
 const rgbOf = (rgba) => withUnclipped([rgba[0], rgba[1], rgba[2]], rgba[UNCLIPPED]);
-const linOf = (rgb) => rgb[UNCLIPPED] || [0, 1, 2].map((i) => linSrgbChannelInv(rgb[i] / 255));
+const toKit = (rgb, a = 1) => (rgb[UNCLIPPED] ? colorKit.fromLinear(rgb[UNCLIPPED], a) : { r: rgb[0], g: rgb[1], b: rgb[2], a });
 
 /**
  * `fg` at `alpha` over an opaque `bg`. Browsers mix the gamma-encoded channels of the screen's own colour space: sRGB, or
@@ -2289,8 +2287,7 @@ export function blendOver(fg, alpha, bg) {
   const a = clamp01(alpha ?? 1);
   if (a >= 1) return rgbOf(fg);
   if (!fg[UNCLIPPED] && !bg[UNCLIPPED]) return [0, 1, 2].map((i) => Math.round(fg[i] * a + bg[i] * (1 - a)));
-  const [f, b] = [fg, bg].map((c) => xyzD65ToSpace("display-p3", ...linSrgbToXyzD65(...linOf(c))));
-  return linSrgbToRgb255(colorSpaceComponentsToLinSrgb("display-p3", ...[0, 1, 2].map((i) => f[i] * a + b[i] * (1 - a))));
+  return linSrgbToRgb255(colorKit.linearOf(colorKit.over(toKit(fg, a), toKit(bg))));
 }
 
 /**
@@ -2298,9 +2295,7 @@ export function blendOver(fg, alpha, bg) {
  * outside sRGB is measured by its real luminance (Y), not by its clipped hex.
  */
 export function contrastRatio(a, b) {
-  const [l1, l2] = [a, b].map((c) => clamp01(linSrgbToXyzD65(...linOf(c))[1]));
-  const ratio = !a[UNCLIPPED] && !b[UNCLIPPED] ? srgb8Contrast(a, b) : (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-  return Math.floor(ratio * 100 + 1e-9) / 100;
+  return colorKit.floor2(colorKit.ratio(toKit(a), toKit(b)));
 }
 
 function oklabToSrgb(L, a, b) {

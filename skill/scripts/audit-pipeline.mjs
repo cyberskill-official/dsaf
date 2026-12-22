@@ -473,6 +473,7 @@ export function buildRuntimeArgs(opts = {}, rtPath = null) {
   }
   if (opts.annotateFailures) rtArgs.push("--annotate-failures");
   if (opts.rootDir) rtArgs.push("--root-dir", opts.rootDir);
+  if (opts.config?.path) rtArgs.push("--config", opts.config.path);
   if (rtPath) {
     rtArgs.push("--out", rtPath);
   } else {

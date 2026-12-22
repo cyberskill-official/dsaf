@@ -1066,6 +1066,7 @@ async function executeTool(name, args = {}) {
       const maxFiles = optPosInt(args, "maxFiles");
       const ignoreProtected = optBool(args, "ignoreProtected");
       const allowNear = optBool(args, "allowNear");
+      const lang = optString(args, "lang");
       const dsCss = optStringArray(args, "dsCss");
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
       const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqGateVendored }, { planFloorFixes }] = await Promise.all([
@@ -1077,6 +1078,7 @@ async function executeTool(name, args = {}) {
         maxFiles,
         ignoreProtected,
         allowNear,
+        lang,
         dsCss: safeDsCss,
         config: cfg,
         waivers,
