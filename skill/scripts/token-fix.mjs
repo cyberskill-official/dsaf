@@ -6,10 +6,11 @@
  *      are applied only with `--allow-near`;
  *   2. exactly one token has that value (no guessing between tokens that share it);
  *   3. the token is a CSS custom property defined once in the project, at global scope (`:root`, `html`, `:host`,
- *      Tailwind `@theme`), to a static color: a token that a theme block, media query, inline style or script
- *      redefines can equal the literal in one theme and differ in another. A token of another file is written as
+ *      Tailwind `@theme`), to a static color: a token that a theme block, media query, inline style, script or
+ *      generated name (`--#{$name}`, `--${name}`) may redefine can equal the literal in one theme and differ in another. A token of another file is written as
  *      `var(--token, <literal>)`, since that file may not be loaded on the same page, and a `:host` token only counts
- *      in the file that defines it. A `:root` in a Vue `<style scoped>` matches nothing and does not count;
+ *      in the file that defines it; an `@theme` token always keeps the literal as fallback, and is not used under a
+ *      Tailwind `prefix()`. A `:root` in a Vue `<style scoped>` matches nothing and does not count;
  *   4. the literal is a value component of a real property declaration in a stylesheet or a `<style>` block, outside
  *      strings, comments, `url()`, `var()` fallbacks, token or theme blocks, and arguments of functions other than
  *      CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` (Sass/Less functions such as `darken()`,
@@ -1084,8 +1085,9 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
  *   scriptDefsOf(name) -> number        definitions set from markup or script (inline style, style objects, CSS-in-JS)
  *   dtcgModesOf(path) -> number         distinct values a DTCG token has across modes
  *   isStaticColor(value) -> boolean
+ *   themePrefixed                       a Tailwind v4 `prefix(tw)` renames the `@theme` variables
  */
-export function tokenFixTokenVerdict({ names, literal, file, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor }) {
+export function tokenFixTokenVerdict({ names, literal, file, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor, themePrefixed = false }) {
   const cssNames = new Map();
   const cssByLower = new Map();
   const others = [];
@@ -1124,7 +1126,7 @@ export function tokenFixTokenVerdict({ names, literal, file, defsOf, scriptDefsO
     return {
       safe: false,
       token,
-      reason: `${token} is defined ${defs.length + scriptDefs} times (theme block, media query, inline style or another file); replacing could change another theme`,
+      reason: `${token} is defined ${defs.length + scriptDefs} times (theme block, media query, generated name, inline style, script or another file); replacing could change another theme`,
     };
   }
   const def = defs[0];
@@ -1139,7 +1141,10 @@ export function tokenFixTokenVerdict({ names, literal, file, defsOf, scriptDefsO
   if (!isStaticColor(def.value)) {
     return { safe: false, token, reason: `${token} is not a static color (${String(def.value).slice(0, 40)})` };
   }
-  if (def.file === file) return { safe: true, token, replacement: `var(${token})` };
+  // Tailwind decides whether and under which name an `@theme` variable reaches the page.
+  const inTheme = /(?:^|\u0001)\s*@theme\b/i.test(def.scope);
+  if (inTheme && themePrefixed) return { safe: false, token, reason: `${token} is a Tailwind theme variable and prefix() changes its name` };
+  if (def.file === file && !inTheme) return { safe: true, token, replacement: `var(${token})` };
   // Another file: nothing shows that a page loads both (two bundles, two packages), so the literal stays as the fallback.
   // A `:host` token exists only inside its own shadow tree.
   if (def.scope.split("\u0001").at(-1).split(",").every((sel) => /^:host$/i.test(sel.trim()))) {

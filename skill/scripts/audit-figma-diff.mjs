@@ -6379,6 +6379,9 @@ function computeDesignMdDrift({
   if (figmaVariables && figmaVariables.size > 0) {
     for (const [fKey, fVal] of [...figmaVariables.entries()].sort((a, b) => a[0].localeCompare(b[0], "en"))) {
       if (matchedFigmaKeys.has(fKey)) continue;
+      // A mode with the value of the base: DESIGN.md has nothing to say about it beyond the base token.
+      const dot = fKey.indexOf(".");
+      if (dot > 0 && (figmaVariables.__modes?.has(fKey.slice(0, dot)) || /^dark\./i.test(fKey)) && figmaVariables.get(fKey.slice(dot + 1)) === fVal) continue;
       recordMissingFromDm(fKey, fVal, "figma", figmaPrefix);
     }
   }
@@ -6724,8 +6727,28 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   const isNonLengthKey = (map, k) => NON_LENGTH_TOKEN_KEY_RE.test(k) || hasKeyOrCanonInSet(map, "__nonLengthKeys", "__nonLengthCanons", k);
   const isFontWeightKey = (map, k) => isFontWeightKeyName(k) || hasKeyOrCanonInSet(map, "__fontWeightKeys", "__fontWeightCanons", k);
 
+  // Figma exports a value for every mode, also when it is the same in all. Code that has no value of its own for the
+  // mode uses the base value there, so an equal base value is a match.
+  const figmaModes = new Set(["light", "dark", ...(figma.variables.__modes || [])]);
+  const baseKeyOf = (fKey) => {
+    const { mode, rest } = extractFigmaModeInfo(fKey);
+    if (mode) return rest;
+    const dot = fKey.indexOf(".");
+    return dot > 0 && figmaModes.has(fKey.slice(0, dot)) ? fKey.slice(dot + 1) : null;
+  };
+  const compareOptions = (fKey, definedKey) => ({
+    allowUnitlessLength: isNumericLengthKey(figma.variables, fKey) || isNumericLengthKey(defined, definedKey),
+    disallowNumericLength: isNonLengthKey(figma.variables, fKey) || isNonLengthKey(defined, definedKey),
+    allowFontWeightCoercion: isFontWeightKey(figma.variables, fKey) || isFontWeightKey(defined, definedKey),
+  });
+  const resolveEqualBase = (fKey, fVal) => {
+    const baseKey = baseKeyOf(fKey);
+    const base = baseKey && resolveDefinedEntry(baseKey, fVal);
+    return base && valuesMatch(fVal, base.value, null, compareOptions(fKey, base.key)) ? base : null;
+  };
+
   for (const [fKey, fVal] of [...figma.variables.entries()].sort((a, b) => a[0].localeCompare(b[0], "en"))) {
-    const found = resolveDefinedEntry(fKey, fVal);
+    const found = resolveDefinedEntry(fKey, fVal) || resolveEqualBase(fKey, fVal);
     if (!found) {
       designOnlyTokens.push({ key: fKey, figmaValue: fVal });
     } else {
@@ -6733,10 +6756,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       allResolvedPairs.push({ figmaKey: fKey, definedKey: found.key, value: found.value, fromDarkCss: Boolean(found.fromDarkCss) });
       const fModeInfo = extractFigmaModeInfo(fKey);
       const cmpMode = fModeInfo.mode === "dark" || found.fromDarkCss ? "dark" : fModeInfo.mode === "light" ? "light" : null;
-      const allowUnitlessLength = isNumericLengthKey(figma.variables, fKey) || isNumericLengthKey(defined, found.key);
-      const disallowNumericLength = isNonLengthKey(figma.variables, fKey) || isNonLengthKey(defined, found.key);
-      const allowFontWeightCoercion = isFontWeightKey(figma.variables, fKey) || isFontWeightKey(defined, found.key);
-      if (valuesMatch(fVal, found.value, cmpMode, { allowUnitlessLength, disallowNumericLength, allowFontWeightCoercion })) {
+      if (valuesMatch(fVal, found.value, cmpMode, compareOptions(fKey, found.key))) {
         matchedTokens.push({ key: fKey, value: found.value });
         matchedPairs.push({ figmaKey: fKey, definedKey: found.key, value: found.value });
       } else {

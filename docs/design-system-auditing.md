@@ -65,6 +65,8 @@ npx @cyberskill/dsaf tokens tokens/ --export android-xml --out android/tokens.xm
 
 Supported export targets: `dtcg`, `css`, `tailwind-v4`, `ios-swift`, and `android-xml`. Control characters inside token values are rejected with exit code `2` to prevent stylesheet or markup injection.
 
+In the CSS, Tailwind, Swift and Android targets, a `transition` token becomes the shorthand `<duration> <timing function> <delay>`. A `gradient` token has no direction, so it becomes its list of stops, for use as `linear-gradient(90deg, var(--your-gradient))`. A `strokeStyle` with a dash pattern becomes `dashed`.
+
 ## 2. Auditing `DESIGN.md` intent specifications (`dsaf design-md`)
 
 A root `DESIGN.md` file captures architectural intent that raw color tokens cannot express alone. `dsaf design-md` supports both YAML frontmatter (Schema A) and structured Markdown tables with an Agent Prompt Guide (Schema B).

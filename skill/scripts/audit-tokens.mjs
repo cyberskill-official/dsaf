@@ -7735,6 +7735,30 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
+const pushToList = (map, key, value) => (map.has(key) ? map.get(key).push(value) : map.set(key, [value]));
+/** `--color-#{$name}` or `--color-${name}` as the pattern `--color-*`; null when the name has no interpolation. */
+function cssVarNamePattern(name) {
+  const pattern = String(name).replace(/[#$@]\{[^]*?\}/g, "*");
+  return pattern.includes("*") && /^--[\w*-]*$/.test(pattern) ? pattern : null;
+}
+
+/**
+ * Token fix (token-fix.mjs): the custom properties that a script or the markup may set: an object key, `setProperty`, a
+ * `[name, value]` pair, a Svelte `style:--x`, an Angular `[style.--x]`, Astro `define:vars`, CSS text in a plain script.
+ * A name that is put together (`--color-${key}`) is recorded as a pattern (`--color-*`).
+ * ponytail: a name that arrives from elsewhere (JSON, an API, another module's variable) is not followed.
+ */
+function scriptSetCssVars(text, isPlainScript) {
+  const names = [];
+  for (const m of text.matchAll(/(["'`])(--[a-zA-Z0-9_-]+)\1\]?\s*:|setProperty\(\s*["'`](--[a-zA-Z0-9_-]+)["'`]|\[\s*["'`](--[a-zA-Z0-9_-]+)["'`]\s*,\s*(?!["'`]--)|\bstyle[:.](--[a-zA-Z0-9_-]+)/g)) names.push(m[2] || m[3] || m[4] || m[5]);
+  // `"--" + name` builds a CLI flag as often as a custom property, so the file must have to do with styles.
+  if (/setProperty|cssText|\bstyles?\b|:root/i.test(text)) for (const m of text.matchAll(/(?<!getPropertyValue\(\s*)["'`](--[\w-]*)(?:\$\{[^}]*\}([\w-]*)|["']\s*\+)/g)) names.push(`${m[1]}*${m[2] || ""}`);
+  for (const m of text.matchAll(/define:vars=\{\{([^}]*)\}/g)) for (const k of m[1].matchAll(/(?:^|,)\s*["']?([\w-]+)/g)) names.push(`--${k[1]}`);
+  if (/setProperty\(\s*[A-Za-z_$]/.test(text)) for (const m of text.matchAll(/(["'`])(--[a-zA-Z0-9_-]+)\1/g)) names.push(m[2]);
+  if (isPlainScript) for (const m of text.matchAll(/(?<![\w-])(--[a-zA-Z][\w-]*)\s*:(?!:)/g)) names.push(m[1]);
+  return new Set(names);
+}
+
 function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, file = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
@@ -7750,7 +7774,12 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       const colonIdx = stmt.indexOf(":");
       if (colonIdx === -1) return;
       const name = stmt.slice(0, colonIdx).trim();
-      if (!/^--[a-zA-Z0-9_-]+$/.test(name)) return;
+      if (!/^--[a-zA-Z0-9_-]+$/.test(name)) {
+        // `--#{$name}: ...` (a Sass loop or mixin): any token that fits the pattern may be redefined here.
+        const pattern = cssVarNamePattern(name);
+        if (pattern && cssVarDefMeta) pushToList(cssVarDefMeta, pattern, { value: "", scope: preludeStack.join("\u0001"), file });
+        return;
+      }
       if (isFrameworkInternalVar(name)) {
         // The type scale a framework declares at the root (`--mantine-font-size-sm`, `--mantine-scale`) is kept apart
         // for dsaf/off-scale-font-size only: in the framework's own repo it is the project's type scale.
@@ -7794,6 +7823,12 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
     if (ch === '"' || ch === "'") {
       quote = ch;
       i++;
+      continue;
+    }
+    // Interpolation (Sass `#{...}`, projected Less `${...}`) belongs to the statement around it and opens no block.
+    if ((ch === "#" || ch === "$" || ch === "@") && s[i + 1] === "{") {
+      const close = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+      i = close === -1 ? i + 2 : close + 1;
       continue;
     }
     if (ch === "(") {
@@ -8717,7 +8752,13 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
   return "novel";
 }
 
-function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, scriptVarDefs, absOfRel, readCodeText }) {
+function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, scriptVarDefs, themePrefixed, absOfRel, readCodeText }) {
+  // Definitions of a token by name, and those whose name is a pattern that fits it (`--color-*`).
+  const withPatterns = (map) => {
+    const patterns = [...map.keys()].filter((k) => k.includes("*")).map((k) => [new RegExp(`^${k.replace(/\*+/g, "[\\w-]+")}$`), map.get(k)]);
+    return (n) => [...(map.get(n) || []), ...patterns.flatMap(([re, defs]) => (re.test(n) ? defs : []))];
+  };
+  const [cssDefsOf, scriptDefsOf] = [withPatterns(cssVarDefMeta), withPatterns(scriptVarDefs)];
   const isStaticColor = (v) => {
     const val = String(v || "").trim();
     if (!val || /\b(?:var|env|attr|light-dark)\s*\(/i.test(val)) return false;
@@ -8748,8 +8789,9 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
         names: names.filter(Boolean),
         literal,
         file: rec.rel,
-        defsOf: (n) => cssVarDefMeta.get(n) || [],
-        scriptDefsOf: (n) => (scriptVarDefs.get(n) || []).length,
+        defsOf: cssDefsOf,
+        scriptDefsOf: (n) => scriptDefsOf(n).length,
+        themePrefixed,
         dtcgModesOf: (n) => (entriesByName.get(n) || []).length,
         isStaticColor,
       });
@@ -11278,6 +11320,7 @@ export function scanTarget(targetPath, options = {}) {
       if (commentFreeRaw.includes("@theme")) {
         for (const tv of extractAtThemeVars(commentFreeRaw, themeFacts)) themeVars.add(tv);
       }
+      if (/@import\b[^;{}]*\bprefix\(/.test(commentFreeRaw)) themeFacts.add("prefix");
       if (commentFreeRaw.includes("@source")) {
         // Tailwind v4 safelist: classes named in `@source inline("...")` are generated, so they count as used.
         // ponytail: brace expansion (`bg-red-{50,100}`) is not expanded; such tokens are skipped.
@@ -11313,16 +11356,12 @@ export function scanTarget(targetPath, options = {}) {
         // Token fix (token-fix.mjs): a custom property set from markup or script (CSS-in-JS template, inline style,
         // style object key, setProperty, Svelte style: directive) is a second definition the token may take.
         const noteScriptDef = (name) => {
-          if (isFrameworkInternalVar(name)) return;
-          if (!scriptVarDefs.has(name)) scriptVarDefs.set(name, []);
-          scriptVarDefs.get(name).push(rel);
+          if (!isFrameworkInternalVar(name)) pushToList(scriptVarDefs, name, rel);
         };
         for (const tr of rawCssInJsRanges) {
           for (const m of commentFreeRaw.slice(tr.start, tr.end).matchAll(/(?<![\w-])(--[a-zA-Z0-9_-]+)\s*:(?!:)/g)) noteScriptDef(m[1]);
         }
-        for (const m of commentFreeRaw.matchAll(/(["'`])(--[a-zA-Z0-9_-]+)\1\s*:|setProperty\(\s*["'`](--[a-zA-Z0-9_-]+)|\bstyle:(--[a-zA-Z0-9_-]+)/g)) {
-          noteScriptDef(m[2] || m[3] || m[4]);
-        }
+        for (const name of scriptSetCssVars(commentFreeRaw, false)) noteScriptDef(name);
         for (const m of commentFreeRaw.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
           for (const d of String(m[1] ?? m[2] ?? "").matchAll(/(?<![\w-])(--[a-zA-Z0-9_-]+)\s*:/g)) noteScriptDef(d[1]);
         }
@@ -13150,6 +13189,19 @@ export function scanTarget(targetPath, options = {}) {
   cssCensusAcc.declarations.length = 0;
   pushZIndexSpikeNotes();
 
+  // Plain scripts (a theme switcher) can set a token too.
+  if (scriptConsumerFiles.length > 0 && fileRecords.some((r) => r.ciFindings.some((f) => TOKEN_FIX_RULES.has(f.ruleId)))) {
+    for (const file of scriptConsumerFiles) {
+      let raw = null;
+      try {
+        raw = readText(file, 2_000_000);
+      } catch {}
+      if (typeof raw !== "string" || !raw.includes("--")) continue;
+      for (const name of scriptSetCssVars(stripCommentsPreservingLines(raw, { filePath: file, allowJsx: false }), true)) {
+        if (!isFrameworkInternalVar(name)) pushToList(scriptVarDefs, name, file);
+      }
+    }
+  }
   // Token fix marker (token-fix.mjs): computed here, where the token match is, so `dsaf check` and `dsaf fix` agree.
   annotateTokenFixes({
     fileRecords,
@@ -13157,6 +13209,7 @@ export function scanTarget(targetPath, options = {}) {
     repoScales,
     cssVarDefMeta,
     scriptVarDefs,
+    themePrefixed: themeFacts.has("prefix"),
     absOfRel: (() => {
       const m = new Map();
       for (const cf of c5Files) m.set(st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf), cf);
@@ -13937,6 +13990,11 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       if (tLow === "shadow" || tLow === "boxshadow" || tLow === "box-shadow") {
         return val.map((layer) => formatCssVal(layer, "shadow", mode)).filter(Boolean).join(", ");
       }
+      // A DTCG gradient has stops but no kind or direction, so it becomes a stop list: `linear-gradient(90deg, var(--x))`.
+      if (val.length > 0 && val.every((stop) => stop && typeof stop === "object" && hasOwn(stop, "color") && hasOwn(stop, "position"))) {
+        const percent = (pos) => (typeof pos === "number" ? `${fmtCleanNum(clamp01(pos) * 100, 4)}%` : safeScalarStr(pos));
+        return val.map((stop) => `${formatCssVal(stop.color, "color", mode)} ${percent(stop.position)}`).join(", ");
+      }
       return val.map((item) => (typeof item === "string" && /\s/.test(item) && !/^["']/.test(item) ? JSON.stringify(item) : safeScalarStr(item))).join(", ");
     }
     if (val && typeof val === "object") {
@@ -13953,12 +14011,17 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       if (Object.prototype.hasOwnProperty.call(val, "width") && Object.prototype.hasOwnProperty.call(val, "color")) {
         return [
           formatCssVal(val.width, "dimension", mode),
-          typeof val.style === "string" ? (val.style || "solid") : val.style == null ? "solid" : safeScalarStr(val.style),
+          typeof val.style === "string" ? (val.style || "solid") : val.style == null ? "solid" : formatCssVal(val.style, "strokeStyle", mode),
           formatCssVal(val.color, "color", mode),
         ]
           .filter(Boolean)
           .join(" ");
       }
+      if (hasOwn(val, "timingFunction")) {
+        return [formatCssVal(val.duration, "duration", mode), formatCssVal(val.timingFunction, "cubicBezier", mode), formatCssVal(val.delay, "duration", mode)].filter(Boolean).join(" ");
+      }
+      // CSS has no custom dash pattern; `dashed` is the nearest style.
+      if (Array.isArray(val.dashArray)) return "dashed";
       return JSON.stringify(val);
     }
     return safeScalarStr(val);

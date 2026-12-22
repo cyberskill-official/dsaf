@@ -9331,6 +9331,28 @@ export function runSelfTest({
     }
   });
 
+  section("r14-tokens-36", () => {
+    // R14-tokens-36: a valid gradient, transition or dashed stroke exports as CSS text, not as JSON or as an error.
+    const px = (value, unit = "px") => ({ value, unit });
+    const dash = { dashArray: [px(2), px(4)], lineCap: "round" };
+    const tree = {
+      brand: { $type: "color", $value: "#0055cc" },
+      ease: { $type: "cubicBezier", $value: [0.4, 0, 0.2, 1] },
+      fade: { $type: "gradient", $value: [{ color: "{brand}", position: 0 }, { color: "#ffffff", position: 1.5 }] },
+      move: { $type: "transition", $value: { duration: px(200, "ms"), delay: px(0, "ms"), timingFunction: "{ease}" } },
+      dash: { $type: "strokeStyle", $value: dash },
+      edge: { $type: "border", $value: { color: "{brand}", width: px(1), style: dash } },
+    };
+    const expected = { fade: "#0055cc 0%, #ffffff 100%", move: "200ms cubic-bezier(0.4, 0, 0.2, 1) 0ms", dash: "dashed", edge: "1px dashed #0055cc" };
+    for (const format of ["css", "tailwind-v4", "ios-swift", "android-xml"]) {
+      const out = exportDtcgTokens(tree, format);
+      for (const text of Object.values(expected)) assert.ok(out.includes(text), `R14-tokens-36 (${format}): ${text} in ${out}`);
+      assert.doesNotMatch(out, /"(?:position|duration|dashArray)/, `R14-tokens-36 (${format})`);
+    }
+    const unsafe = { fade: { $type: "gradient", $value: [{ color: "red; } a {", position: 0 }, { color: "#fff", position: 1 }] } };
+    assert.throws(() => exportDtcgTokens(unsafe, "css"), /unsafe CSS delimiters/, "R14-tokens-36: control");
+  });
+
   if (finish() !== 0) return 1;
   console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
   return 0;

@@ -19214,7 +19214,7 @@ function reportNavLandmarkNames(navNodes, pushA11y) {
   }
 }
 
-function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir = null, follow = true }) {
+export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir = null, follow = true }) {
   const rawOpenTags = markupCtx?.openTags || [];
   let openTags = rawOpenTags;
   for (let i = 1; i < rawOpenTags.length; i++) {

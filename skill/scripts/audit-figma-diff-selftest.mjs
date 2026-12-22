@@ -6612,6 +6612,34 @@ spacing:
       }
     }
 
+    {
+      // R14-tokens-35: Figma exports a value for every mode; one that equals the base value of the code is not missing.
+      const dir = join(scratch, "r14-35");
+      mkdirSync(dir);
+      const byMode = (light, dark, contrast) => ({ 1: light, 2: dark, 3: contrast });
+      const variable = (name, resolvedType, valuesByMode) => ({ name, resolvedType, valuesByMode, variableCollectionId: "c1" });
+      const black = { r: 0, g: 0, b: 0, a: 1 };
+      const variables = {
+        v1: { id: "v1", ...variable("space/1", "FLOAT", byMode(4, 4, 4)) },
+        v2: { id: "v2", ...variable("color/title", "COLOR", byMode(black, black, black)) },
+        v3: { id: "v3", ...variable("space/2", "FLOAT", byMode(8, 8, 12)) },
+        v4: { id: "v4", ...variable("color/text", "COLOR", byMode(black, { r: 1, g: 1, b: 1, a: 1 }, black)) },
+      };
+      const modes = ["Light", "Dark", "High Contrast"].map((name, k) => ({ modeId: String(k + 1), name }));
+      writeFileSync(join(dir, "figma.json"), JSON.stringify({ meta: { variableCollections: { c1: { id: "c1", name: "Base", modes, defaultModeId: "1" } }, variables } }));
+      const dim = (value) => ({ $type: "dimension", $value: { value, unit: "rem" } });
+      const color = { $type: "color", $value: "#000000" };
+      writeFileSync(join(dir, "tokens.json"), JSON.stringify({ space: { 1: dim(0.25), 2: dim(0.5) }, color: { title: color, text: color } }));
+      writeFileSync(join(dir, "DESIGN.md"), '---\nname: X\ncolors:\n  title: "#000000"\n  text: "#000000"\nspacing:\n  "1": "4px"\n  "2": "8px"\n---\n## Colors\nx\n');
+      const run = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", "tokens.json", "--figma", "figma.json", "--design-md", "DESIGN.md", "--json"], { cwd: dir, encoding: "utf8" });
+      const report = JSON.parse(run.stdout);
+      const missing = ["dark.color.text", "high.contrast.space.2"];
+      const canon = (list) => list.map((t) => t.key.replaceAll("-", ".")).sort();
+      assert.deepEqual(canon(report.designOnlyTokens), missing, `R14-tokens-35: ${JSON.stringify(report.designOnlyTokens)}`);
+      assert.deepEqual(canon(report.designMdDrift.missingInDesignMd), missing, `R14-tokens-35: ${JSON.stringify(report.designMdDrift)}`);
+      assert.deepEqual(report.valueDrift, [], "R14-tokens-35");
+    }
+
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");
     return 0;
   } finally {
