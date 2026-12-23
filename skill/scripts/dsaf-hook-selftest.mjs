@@ -14230,7 +14230,10 @@ export function runSelfTest({
       scan(`<h1>Billing</h1>\n<!-- ${"The usage table is rendered by the server. ".repeat(8)}-->\n<UsageTable />\n`, "a.svelte", "a long comment");
       for (const [file, source] of Object.entries(files)) {
         [...source.matchAll(/[\w$-]+|\s+|[^\s\w$-]/g)].forEach(({ index }, i) => {
-          for (const n of i % 6 === 0 ? [300, 4000] : [300]) scan(source.slice(0, index) + " ".repeat(n) + source.slice(index), file, source.slice(Math.max(0, index - 30), index));
+          const at = source.slice(Math.max(0, index - 30), index);
+          for (const n of i % 6 === 0 ? [300, 4000] : [300]) scan(source.slice(0, index) + " ".repeat(n) + source.slice(index), file, at);
+          // Many comments: one that costs 50 ms goes unseen alone.
+          if (i % 6 === 0) scan((source.slice(0, index) + " ".repeat(380) + source.slice(index)).repeat(40), file, `${at} x40`);
         });
       }
     }

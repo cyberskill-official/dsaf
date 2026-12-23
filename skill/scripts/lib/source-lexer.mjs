@@ -10829,11 +10829,18 @@ function hasArrowAfterReturnType(str, startAfterRp) {
   return classifyAfterReturnType(str, startAfterRp) === "arrow";
 }
 
+/**
+ * Any tag of a server template: `{% %}`, `{{ }}`, `<% %>`, `<? ?>`, with whatever is in it (`%`, `>`, braces, quotes). A tag
+ * ends before the next opener of its kind, so a text of openers without an end is read once.
+ */
+export const TEMPLATE_TAG_RE =
+  /\{%(?:(?!%\}|\{%)[\s\S])*%\}|\{\{(?:(?!\}\}|\{\{)[\s\S])*\}\}\}?|<%(?:(?!%>|<%)[\s\S])*%>|<\?(?!xml)(?:(?!\?>|<\?)[\s\S])*\?>/gi;
+const SERVER_TAG_RE = /<([%?])(?:(?!\1>|<\1)[\s\S])*\1>/y;
 /** The end of the PHP or ERB tag (`<?php … ?>`, `<%= … %>`) that starts at `at`, or -1. */
 export function serverTagEnd(s, at) {
   if (s[at] !== "<" || (s[at + 1] !== "?" && s[at + 1] !== "%")) return -1;
-  const close = s.slice(at + 2, at + 2000).indexOf(`${s[at + 1]}>`);
-  return close === -1 ? -1 : at + close + 4;
+  SERVER_TAG_RE.lastIndex = at;
+  return SERVER_TAG_RE.test(s) ? SERVER_TAG_RE.lastIndex : -1;
 }
 
 function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAttr = !allowGenerics, fullCtx = null) {

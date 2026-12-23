@@ -41,11 +41,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { cases as a11yTable } from "./a11y-table.mjs";
 
 process.env.DSAF_PROFILE = "strict";
 process.env.DSAF_TEST_TODAY = "2026-06-15";
 const HERE = dirname(fileURLToPath(import.meta.url));
-const { checkFile, discoverRepoHookContext } = await import("../../skill/scripts/dsaf-hook.mjs");
+const { checkFile, discoverRepoHookContext, scanUiContent } = await import("../../skill/scripts/dsaf-hook.mjs");
 const { RULE_CATALOG } = await import("../../skill/scripts/ci-report.mjs");
 const { scanTarget } = await import("../../skill/scripts/audit-tokens.mjs");
 const { auditDesignMd } = await import("../../skill/scripts/audit-design-md.mjs");
@@ -196,6 +197,16 @@ for (const rule of ruleDirs) {
     });
   }
 }
+
+test("a11y-table.mjs: every template engine, statement form and place, and every value of a return", () => {
+  const wrong = [];
+  for (const [name, expected, source] of a11yTable) {
+    const got = new Set(scanUiContent(source, name, { tier: "all" }).active.map((f) => f.ruleId.replace(/^dsaf\//, "")));
+    for (const e of expected.split(" ")) if (got.has(e.slice(1)) !== (e[0] === "+")) wrong.push(`${name}: expected ${e}\n${source}`);
+  }
+  assert.ok(a11yTable.length > 1000);
+  assert.deepEqual(wrong, []);
+});
 
 // R14-tokens-23: what `dsaf fix --apply` leaves, the next run lists as manual. It does not edit the same place again.
 test("fix: a second --apply changes nothing", () => {
