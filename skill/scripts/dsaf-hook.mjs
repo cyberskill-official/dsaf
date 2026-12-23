@@ -24,7 +24,7 @@ import "./rules/index.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
-import { badBranches, countBadBranches, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { badBranches, countBadBranches, keepBadBranches, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { assignedNames, callForms, endsAsSmallComponent, fieldRead, isFilled, isGivenComment, isGivenElement, isGivenValue, tagForms } from "./lib/a11y-given.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
@@ -27302,14 +27302,19 @@ function createInlineStyleAttrContext(styleScan) {
 
 /** After a scan of the texts of templateAlternatives(): each finding once, and no gap in a message where a template tag was. */
 function dropRepeatedFindings(findings) {
-  const seen = new Set();
+  const seen = new Map();
   let kept = 0;
   for (const f of [...findings]) {
     f.message = f.message.replace(/\s{2,}/g, " ");
     // A custom rule can name several values or tokens of one declaration.
     const key = `${f.line}:${f.column} ${f.ruleId} ${f.ruleId.startsWith("dsaf/") ? "" : f.message}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const same = seen.get(key);
+    if (same) {
+      keepBadBranches(same, f);
+      if (f.defectCount > same.defectCount) same.defectCount = f.defectCount;
+      continue;
+    }
+    seen.set(key, f);
     findings[kept++] = f;
   }
   findings.length = kept;

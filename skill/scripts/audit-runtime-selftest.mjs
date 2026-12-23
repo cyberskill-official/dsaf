@@ -3481,6 +3481,14 @@ export async function runSelfTest({
                 [`<article style="display:flex;padding:2px">${`<button style="padding:4px 12px;border:0;height:44px">Day</button>`.repeat(3)}</article>`, ""],
                 [`<article style="display:flex"><button style="padding:4px 6px;border:0;height:44px">Save</button></article>`, ""],
                 [`<article><div style="padding:16px">${words}</div><button style="width:100%;padding:6px;border:0">Buy it now and <b>pay for it later</b> in three <b>equal parts</b> of the price</button></article>`, ""],
+                // R14-checker-55: the space that a line height makes above and below a text is not text.
+                [`<article><h2 style="padding:0 16px;margin:0;font-size:16px;line-height:48px">Open orders</h2><div style="padding:16px">${words}</div></article>`, ""],
+                [`<article>${`<div style="padding:0 12px;line-height:40px">Billing</div>`.repeat(3)}</article>`, ""],
+                [`<article><span style="display:inline-block;padding:0 16px;line-height:48px">Open orders</span></article>`, ""],
+                [`<article style="writing-mode:vertical-rl;height:200px;width:200px"><p style="padding:16px 0;line-height:56px">Open orders</p></article>`, ""],
+                [`<article><h2 style="padding:0 16px;margin:0;font-size:24px;line-height:1.5">Open orders</h2><div style="padding:16px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><h2 style="margin:0;font-size:16px;line-height:48px">Open orders</h2><div style="padding:16px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article style="writing-mode:vertical-rl;height:200px;width:200px;padding:0 16px"><p>Open orders</p></article>`, "craft-cramped-padding"],
                 [`<article><p style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:16px 0">${long}</p></article>`, "craft-cramped-padding"],
               ]) {
                 await scopeTab.setContent(`<!doctype html><html lang="en"><head><title>Page</title><style>${css}</style></head><body>${html}</body></html>`, { waitUntil: "domcontentloaded" });

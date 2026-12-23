@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { addedFindings } from "./lib/added-findings.mjs";
-import { BAD_BRANCHES, selectorBranches } from "./lib/css-core.mjs";
+import { BAD_BRANCHES, countBadBranches, selectorBranches } from "./lib/css-core.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
 import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines, TEMPLATE_TAG_RE } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
@@ -16036,10 +16036,13 @@ export function runSelfTest({
       const more = Array.from({ length: 9 }, (_, i) => button(`{% if c${i} %}outline-none ${ring}{% else %}focus:ring-2 outline-none{% endif %}`)).join("\n");
       assert.equal(naked(`${more}${button(`{% if a %}outline-none{% endif %} {% if b %}${ring}{% endif %}`)}`), 1, "R14-checker-43 a tag among many");
       for (const [source, count] of pages) assert.equal(naked(`${more}${source}`), count, `R14-checker-43 among many: ${source}`);
-      // Each branch of a longer chain is read, and the number of texts stays small.
-      const chain = `${button(`outline-none {% if k == 0 %}p-[1px]${Array.from({ length: 40 }, (_, i) => `{% elif k == ${i + 1} %}p-[${i + 2}px]`).join("")}{% endif %}`)}`;
-      assert.equal(scanUiContent(chain, "a.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 41, "R14-checker-43 each branch");
-      assert.equal(templateAlternatives(chain, "a.html").length, 17, "R14-checker-43 texts");
+      // Each branch of a longer chain is read, in a text of its own as far as the size of the page allows it.
+      const chain = (n) => button(`outline-none {% if k == 0 %}p-[1px]${Array.from({ length: n }, (_, i) => `{% elif k == ${i + 1} %}p-[${i + 2}px]`).join("")}{% endif %}`);
+      const arbitrary = (n) => scanUiContent(chain(n), "a.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length;
+      assert.equal(arbitrary(40), 41, "R14-checker-43 each branch");
+      assert.equal(templateAlternatives(chain(40), "a.html").length, 41, "R14-checker-43 texts");
+      assert.equal(arbitrary(1500), 1501, "R14-checker-43 each of very many branches");
+      assert.ok(templateAlternatives(chain(1500), "a.html").length < 50, "R14-checker-43 texts of a very long chain");
       // Conditions that no rule depends on do not add a text.
       const plain = "<a href=\"{% if a %}/a{% else %}/b{% endif %}\" class=\"outline-none focus:ring\" {% if b %}aria-current=\"page\"{% endif %}>x</a><p class=\"p-2 {% if c %}m-2{% endif %}\">x</p><style>{% if d %}.a { color: red }{% endif %}</style>";
       assert.equal(templateAlternatives(plain, "a.html").length, 1, "R14-checker-43 nothing to compare");
@@ -16183,6 +16186,95 @@ export function runSelfTest({
       ["a.css", ".go { @nest .bar:hover &:focus { outline: none; } }\n.bar:hover .go:focus-visible { outline: 2px solid; }\n", "no-outline-none-naked", false],
       ["a.scss", ".btn:disabled { opacity: .5; }\n.card { @at-root .btn:hover { color: red; } }\n", "no-hover-on-disabled", true],
     ]) assert.equal(scanUiContent(css, file, { tier: "all" }).active.some((f) => f.ruleId === `dsaf/${rule}`), isFound, `R14-tokens-69: ${css}`);
+  });
+  section("r14-checker-52", () => {
+    // R14-checker-52: with more than 16 texts, each text is what one set of answers gives, and each branch that can be there is in one.
+    {
+      const button = (classes) => `<button type="button" class="btn ${classes}">x</button>`;
+      const ring = "focus-visible:ring-2";
+      const more = ["tab == 'a'", "sale", "cart"].map((c) => button(`{% if ${c} %}outline-none ${ring}{% else %}underline{% endif %}`)).join("\n");
+      const rules = (sheet, classes) => scanUiContent(`<style>{% if ${sheet} %}.hero:hover { color: var(--accent) }{% endif %}</style>\n${button(classes)}\n${more}`, "a.html", { tier: "all" }).active.filter((f) => /outline|hover/.test(f.ruleId)).map((f) => f.ruleId);
+      assert.deepEqual(rules("theme == 'dark'", `{% if theme == 'light' %}${ring}{% elif theme == 'sepia' %}outline-none{% endif %}`), ["dsaf/no-outline-none-naked"], "R14-checker-52 a third value");
+      assert.deepEqual(rules("user.is_staff", `{% if user %}${ring}{% else %}outline-none{% endif %}`), ["dsaf/no-outline-none-naked"], "R14-checker-52 no user");
+      assert.deepEqual(rules("user.is_staff", "{% if user %}hover:bg-accent{% else %}disabled:opacity-50{% endif %}"), [], "R14-checker-52 branches apart");
+
+      const themes = ["dark", "light", "sepia", "other"];
+      const flags = ["user", "cart", "sale", "tab"];
+      const worlds = themes.flatMap((theme) => Array.from({ length: 16 }, (_, bits) => ({ theme, ...Object.fromEntries(flags.map((f, i) => [f, Boolean((bits >> i) & 1)])) })));
+      const conditions = [
+        ...flags.map((f) => [f, (w) => w[f]]),
+        ...themes.slice(0, 3).map((t) => [`theme == '${t}'`, (w) => w.theme === t]),
+        ["not user", (w) => !w.user],
+        ["user and theme == 'dark'", (w) => w.user && w.theme === "dark"],
+        ["sale or theme == 'light'", (w) => w.sale || w.theme === "light"],
+      ];
+      let state = 7;
+      const below = (n) => (state = (Math.imul(state, 48271) >>> 0) % 2147483647) % n;
+      for (let page = 0; page < 150; page++) {
+        let marks = 0;
+        const chain = (leaf) => ({ arms: Array.from({ length: 1 + below(3) }, () => [conditions[below(conditions.length)], leaf(marks++)]), no: below(2) ? leaf(marks++) : "" });
+        const parts = [["<style>", chain((i) => `.m${i}_:hover { gap: 1px }`), chain((i) => `.m${i}_:hover { gap: 1px }`), "</style>"]];
+        for (let i = 3 + below(4); i > 0; i--) {
+          const tag = ['<b class="', ...Array.from({ length: 1 + below(2) }, () => chain((n) => ` hover:m${n}_ `)), '">x</b>'];
+          parts.push(below(3) > 0 ? tag : [{ arms: [[conditions[below(conditions.length)], tag]], no: "" }]);
+        }
+        const write = (part, w) => {
+          if (typeof part === "string") return part;
+          if (Array.isArray(part)) return part.map((x) => write(x, w)).join("");
+          if (w) return write(part.arms.find(([[, holds]]) => holds(w))?.[1] ?? part.no, w);
+          return `${part.arms.map(([[text], body], i) => `{% ${i > 0 ? "elif" : "if"} ${text} %}${write(body)}`).join("")}{% else %}${write(part.no)}{% endif %}`;
+        };
+        const marksOf = (text) => (text.match(/m\d+_/g) ?? []).join(" ");
+        const rendered = new Set(worlds.map((w) => marksOf(write(parts, w))));
+        const read = templateAlternatives(write(parts), "a.html").map(marksOf);
+        assert.deepEqual(read.filter((text) => !rendered.has(text)), [], `R14-checker-52 a text that no answers give: ${write(parts)}`);
+        const all = (texts) => [...new Set([...texts].flatMap((text) => text.split(" ")))].filter(Boolean).sort();
+        assert.deepEqual(all(read), all(rendered), `R14-checker-52 a branch that no text has: ${write(parts)}`);
+      }
+      for (const [what, make] of [
+        ["a value for each tag", (n) => `<style>{% if theme == 'dark' %}.b:hover { gap: 1px }{% endif %}</style>${Array.from({ length: n }, (_, i) => button(`{% if theme == 't${i}' %}${ring}{% elif x${i} %}outline-none{% endif %}`)).join("\n")}`],
+        ["many conditions in a sheet", (n) => `<style>${Array.from({ length: n }, (_, i) => `{% if a${i} %}.a:focus { gap: 1px }{% else %}.b:hover { gap: 1px }{% endif %}`).join("\n")}</style>`],
+      ]) assertGrowth(`R14-checker-52 ${what}`, (n) => { const source = make(n); return () => templateAlternatives(source, "a.html"); }, 100, 800, 24);
+    }
+  });
+  section("r14-checker-53", () => {
+    // R14-checker-53: the number of defects of a finding does not depend on which branch of a condition is read first.
+    {
+      const count = (css) => {
+        const found = scanUiContent(css, "a.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked");
+        countBadBranches(found);
+        return found.map((f) => f.defectCount);
+      };
+      const none = ".tab:focus, .chip:focus, .old:focus { outline: none }";
+      const [tab, chip] = ["tab", "chip"].map((name) => `.${name}:focus-visible { outline: 2px solid var(--focus) }`);
+      for (const is of ["help", "not help"]) {
+        assert.deepEqual(count(`<style>${none} {% if ${is} %}${tab} ${chip}{% endif %}</style>`), [3], `R14-checker-53 ${is}`);
+        assert.deepEqual(count(`<style>${none} {% if ${is} %}${tab}{% else %}${chip}{% endif %}</style>`), [3], `R14-checker-53 one each, ${is}`);
+        assert.deepEqual(count(`<style>${none}</style>{% if ${is} %}<style>${tab} ${chip}</style>{% endif %}`), [3], `R14-checker-53 two blocks, ${is}`);
+        assert.deepEqual(count(`<style>.old:focus{% if ${is} %}, .tab:focus{% else %}, .chip:focus, .x:focus{% endif %} { outline: none }</style>`), [4], `R14-checker-53 the list, ${is}`);
+      }
+      assert.deepEqual(count(`<style>${none} ${tab} ${chip} {% if help %}.x:hover { gap: 1px }{% endif %}</style>`), [1], "R14-checker-53 control");
+    }
+  });
+  section("r14-checker-54", () => {
+    // R14-checker-54: a focus style that a rule also gives to the element at rest does not show the focus.
+    {
+      const count = (css) => {
+        const found = scanUiContent(css, "a.css", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked");
+        countBadBranches(found);
+        return found.map((f) => f.defectCount);
+      };
+      const ring = "box-shadow: 0 0 0 2px var(--ring); outline: 0";
+      const reset = "box-shadow: none; border-color: var(--line); outline: 0";
+      for (const [css, expected] of [
+        [`.wrap .field:focus, .field { ${reset} } .field:focus { ${ring} }`, [1]],
+        [`.field, .wrap .field:focus, .select { ${reset} } .field:focus, .select:focus { ${ring} }`, [1]],
+        [".item.on, .item:focus { border-color: var(--line); outline: 0 }", [1]],
+        [`.other, .wrap .field:focus { ${reset} } .other:focus { ${ring} }`, []],
+        [`.wrap .field:focus { box-shadow: none } .wrap:focus-within, .field:focus { background: var(--bg); ${ring} }`, []],
+        [`.a:focus-visible, .b:focus { ${ring} }`, []],
+      ]) assert.deepEqual(count(css), expected, `R14-checker-54 ${css}`);
+    }
   });
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

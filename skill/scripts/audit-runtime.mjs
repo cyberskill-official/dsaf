@@ -13536,11 +13536,17 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       if (!lineBoxes.has(node)) {
         const range = document.createRange();
         range.selectNodeContents(node);
-        const lh = parseFloat(getComputedStyle(node.parentElement).lineHeight);
+        const cs = getComputedStyle(node.parentElement);
+        const lh = parseFloat(cs.lineHeight);
+        const isVertical = /^(?:vertical|sideways)/.test(cs.writingMode);
         lineBoxes.set(node, Array.from(range.getClientRects()).filter((b) => b.width > 0 && b.height > 0).map((b) => {
-          const half = (lh > 0 ? lh : b.height) / 2;
-          const middle = (b.top + b.bottom) / 2;
-          return { left: b.left, right: b.right, top: middle - half, bottom: middle + half, width: b.width };
+          const [start, end] = isVertical ? [b.left, b.right] : [b.top, b.bottom];
+          const height = lh > 0 ? lh : end - start;
+          const middle = (start + end) / 2;
+          // The line as it is written, `length` long, and the text in it: space that a large line-height makes is not text.
+          const text = Math.min(height, (parseFloat(cs.fontSize) || 16) * 1.5) / 2;
+          const edges = isVertical ? { left: middle - text, right: middle + text, top: b.top, bottom: b.bottom } : { left: b.left, right: b.right, top: middle - text, bottom: middle + text };
+          return { ...edges, from: middle - height / 2, to: middle + height / 2, length: isVertical ? b.height : b.width };
         }));
       }
       return lineBoxes.get(node);
@@ -13762,15 +13768,15 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       const fs = parseFloat(cs.fontSize) || 16;
       const lh = cs.lineHeight === "normal" ? fs * 1.2 : parseFloat(cs.lineHeight) || fs * 1.2;
       const r = box.getBoundingClientRect();
-      const lines = []; // { top, bottom, chars }
+      const lines = []; // { from, to, chars }
       for (const n of own.nodes) {
         const boxes = linesOf(n);
-        const size = n.nodeValue.replace(/\s+/g, " ").length / boxes.reduce((sum, b) => sum + b.width, 0);
+        const size = n.nodeValue.replace(/\s+/g, " ").length / boxes.reduce((sum, b) => sum + b.length, 0);
         for (const b of boxes) {
           const last = lines.at(-1);
-          const isSame = last && Math.min(last.bottom, b.bottom) - Math.max(last.top, b.top) > Math.min(last.bottom - last.top, b.bottom - b.top) / 2;
-          if (isSame) last.chars += b.width * size;
-          else lines.push({ top: b.top, bottom: b.bottom, chars: b.width * size });
+          const isSame = last && Math.min(last.to, b.to) - Math.max(last.from, b.from) > Math.min(last.to - last.from, b.to - b.from) / 2;
+          if (isSame) last.chars += b.length * size;
+          else lines.push({ from: b.from, to: b.to, chars: b.length * size });
         }
       }
       const breaks = box.querySelectorAll("br").length + (/^pre/.test(cs.whiteSpace) ? own.nodes.map((n) => n.nodeValue).join("").trim().split("\n").length - 1 : 0);

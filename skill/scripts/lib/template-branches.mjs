@@ -12,6 +12,8 @@ const MAX_TRIES = 512; // of a search for answers
 const MAX_ARMS = 100; // of a chain before a branch that is searched for
 const MAX_READS = 5000; // of answers in one search: a try at the end of a long chain reads all of it
 const MAX_WORK = 100_000; // searches for the ways of a page
+const MAX_LEFT_READS = 2_000_000; // of answers, for the branches that the first MAX_WAYS texts do not show
+const MAX_LEFT_CHARS = 1_000_000; // in the texts for these, when they are more than MAX_WAYS
 const MAX_DEPTH = 50;
 const MAX_WRITER_LENGTH = 2000;
 
@@ -433,8 +435,8 @@ function fillPlaces(places, nodes) {
  * ranges in it that are not there, and `key` is the same for the same ranges. No way: the page has one text.
  *
  * Ways count when their texts differ. Up to MAX_WAYS of them are all read. With more, up to MAX_WAYS are chosen, in which each
- * opening tag has each of its own ways, with each way of the style sheets, when these are MAX_WAYS or fewer; of a place with more
- * ways each branch is read. The branches that are left then are read together, in one more text.
+ * opening tag has each of its own ways, with each way of the style sheets, when these are MAX_WAYS or fewer. Then come ways with
+ * the branches that are not in one of these. Only what is left when there are too many of those is read together, in one more text.
  */
 export function readWays(src, allPlaces, nodes) {
   fillPlaces(allPlaces, nodes);
@@ -494,7 +496,7 @@ export function readWays(src, allPlaces, nodes) {
 
   // Answers. A name has one value for each combination of answers to what is asked about it, by the page or by one place.
   const variable = (of, questions) => {
-    const known = knownOf(of, questions) ?? page.names.get(of);
+    const known = knownOf(of, questions) ?? questions.rest?.names.get(of) ?? page.names.get(of);
     if (known.values) return known;
     const facts = [...known.facts.values()];
     const values = new Map();
@@ -510,8 +512,8 @@ export function readWays(src, allPlaces, nodes) {
     return known;
   };
   // Tries the answers that `base` leaves open, only those that `visit(read, answers)` asks for, until it returns true. Gives these
-  // answers, null when there are none, undefined when there are too many to try.
-  const search = (base, visit, questions = page) => {
+  // answers, null when there are none, undefined when there are too many to try. What `guess` answers is not tried otherwise.
+  const search = (base, visit, questions = page, guess = null) => {
     const picks = []; // [name, the number of its value]
     let reads = 0;
     for (let n = 0; n < MAX_TRIES && reads < MAX_READS; n++) {
@@ -521,6 +523,7 @@ export function readWays(src, allPlaces, nodes) {
         const { values, up } = variable(of, questions);
         if (up && !read(up)) return undefined;
         if (answers.has(of) || base.has(of)) return answers.has(of) ? answers.get(of) : base.get(of);
+        if (guess?.has(of)) return answers.set(of, guess.get(of)).get(of);
         picks.push([of, 0]);
         answers.set(of, values[0]);
         return values[0];
@@ -590,11 +593,15 @@ export function readWays(src, allPlaces, nodes) {
     // So far down a chain every answer costs a read of all branches before it: taken as possible, like a search that gives up.
     for (let a = arm; a; a = a.up) if (a.index > MAX_ARMS) return true;
     const test = (read) => isOn(arm, read, place);
-    return Boolean(search(wantedBy(arm), test, place.questions)) || search(new Map(), test, place.questions) !== null;
+    return Boolean(search(new Map(), test, place.questions, wantedBy(arm))) || search(new Map(), test, place.questions) !== null;
   };
 
   // Under conditions that never hold together, as far as they could be read: judged as if it was there.
-  for (const place of places) if (place.up && !canBeOn(place.up, place)) place.up = null;
+  for (const place of places) {
+    if (!place.up || canBeOn(place.up, place)) continue;
+    place.up = null;
+    for (const node of place.nodes) for (const arm of node.arms) arm.up = null;
+  }
   const varies = (place) => branchesOf(place).some(({ node }) => !isAlways(node, place));
   const hasSheetWays = places.some((place) => place.isSheet && !place.isPlain && (place.up || varies(place)));
   const kept = places.filter((place) => !place.isPlain && (varies(place) || (place.up && hasSheetWays)));
@@ -606,12 +613,14 @@ export function readWays(src, allPlaces, nodes) {
   if (kept.length === 0) return plain.length > 0 ? [plain] : [];
 
   /**
-   * The ways of some places, by key, or null when there are too many. Chain after chain: two sets of answers that gave the same
-   * text so far are one, unless a later chain asks for an answer in which they differ. So only the texts count, not how many
-   * combinations of conditions give them.
+   * Answers for each text of some places, as { id, answers } with an `id` for each text, or null when there are too many texts.
+   * Chain after chain: two sets of answers that gave the same text so far are one, unless a later chain, or the caller (`keep`),
+   * asks for an answer in which they differ. So only the texts count, not how many combinations of conditions give them. With
+   * `start`, the texts go on from those of other places.
    */
-  const waysOf = (list, base = new Map()) => {
-    const questions = list.length === 1 ? list[0].questions : page;
+  let lastId = 0;
+  let work = 0;
+  const statesOf = (list, questions, { start = [{ id: 0, answers: new Map() }], keep = [] } = {}) => {
     // The places and the chains in them that show something, in order: `at` and `end` are the first and the last number in each.
     const steps = [];
     const addStep = (step, fill) => {
@@ -622,7 +631,7 @@ export function readWays(src, allPlaces, nodes) {
     };
     const stepsIn = (nodes, place) => nodes.filter((node) => !node.arms.every(isBlank)).map((node) => addStep({ node, place }, () => node.arms.map((arm) => stepsIn(arm.nodes, place))));
     const all = list.map((place) => addStep({ place }, () => [stepsIn(place.nodes, place)]));
-    const lastUse = new Map(); // a name -> the last step that asks for it
+    const lastUse = new Map(keep.map((of) => [of, Infinity])); // a name -> the last step that asks for it
     const seenAround = new Set();
     for (const { node, place, at } of steps.toReversed()) {
       const use = (of) => {
@@ -640,12 +649,12 @@ export function readWays(src, allPlaces, nodes) {
     const ids = new Map(); // a text so far and what comes next -> the number of the longer text
     const longer = (state, next) => {
       const key = `${state.id} ${next}`;
-      if (!ids.has(key)) ids.set(key, ids.size + 1);
+      if (!ids.has(key)) ids.set(key, ++lastId);
       return { ...state, id: ids.get(key) };
     };
     const latest = [...lastUse.keys()].sort((a, b) => lastUse.get(b) - lastUse.get(a));
     const openAfter = steps.map(() => 0); // how many of them a later step asks for
-    for (let k = steps.length - 2, n = 0; k >= 0; k--) {
+    for (let k = steps.length - 1, n = 0; k >= 0; k--) {
       while (n < latest.length && lastUse.get(latest[n]) > k) n++;
       openAfter[k] = n;
     }
@@ -658,7 +667,7 @@ export function readWays(src, allPlaces, nodes) {
       }
       if (!found.has(key)) found.set(key, more?.size > 0 ? { ...state, answers: new Map([...state.answers, ...more]) } : state);
     };
-    let work = 0;
+    work = 0;
     const through = (some, states) => some.reduce((now, step) => now && pass(step, now), states);
     const pass = ({ node, place, at, end, inner }, states) => {
       const byBranch = new Map();
@@ -687,34 +696,14 @@ export function readWays(src, allPlaces, nodes) {
       const after = [...left.values()];
       return after.length > MAX_TRIES || new Set(after.map(({ id }) => id)).size > MAX_WAYS ? null : after;
     };
-    const ends = through(all, [{ id: 0, answers: base }]);
-    if (!ends) return null;
-    const found = new Map();
-    for (const { answers } of ends) search(answers, (read) => found.set(keysAt(list, read), answers));
-    return found;
+    return through(all, start);
   };
-  /** Ways in which each branch of the places is there at least once. */
-  const branchWaysOf = (list) => {
+  /** The ways of some places, by key, or null when there are too many. */
+  const waysOf = (list) => {
+    const states = statesOf(list, list.length === 1 ? list[0].questions : page);
+    if (!states) return null;
     const found = new Map();
-    const todo = new Map(list.flatMap((place) => [...(place.up ? [place.up] : []), ...armsIn(place.nodes)].map((arm) => [arm, place])));
-    while (todo.size > 0 && found.size < MAX_WAYS) {
-      const answers = new Map();
-      let count = 0;
-      const extend = (more) => more?.forEach((value, of) => answers.set(of, value));
-      for (const [arm, place] of todo) {
-        const more = search(answers, (read) => isOn(arm, read, place), place.questions);
-        if (more) count++;
-        else if (more === null && count === 0) todo.delete(arm);
-        extend(more);
-      }
-      if (count === 0) break;
-      extend(search(answers, (read) => {
-        const seen = new Set();
-        found.set(keysAt(list, read, seen), answers);
-        for (const [arm, place] of todo) if (seen.has(arm) || (place.up === arm && isOn(arm, read, place))) todo.delete(arm);
-        return true;
-      }));
-    }
+    for (const { answers } of states) search(answers, (read) => found.set(keysAt(list, read), answers));
     return found;
   };
 
@@ -727,21 +716,53 @@ export function readWays(src, allPlaces, nodes) {
     [...all.values()].forEach((answers, i) => keys.some((other) => isIn(keys[i], other)) || chosen.push(answers));
   } else {
     const sheets = kept.filter((place) => place.isSheet);
-    const sheetWays = waysOf(sheets);
-    let units = sheets.length > 0 ? [{ places: sheets, todo: sheetWays ?? branchWaysOf(sheets) }] : [];
+    const sheetIds = new Map(); // the key of the sheets -> a number for it
+    const sheetIdOf = (read) => {
+      const key = keysAt(sheets, read);
+      if (!sheetIds.has(key)) sheetIds.set(key, sheetIds.size);
+      return sheetIds.get(key);
+    };
+    const upOf = (of, questions) => variable(of, questions).up;
+    const withUps = (names, questions) => {
+      const out = new Set();
+      for (let of of names) for (; of && !out.has(of); of = upOf(of, questions)) out.add(of);
+      return out;
+    };
+    const sheetNames = withUps(inSheets.names.keys(), inSheets);
+    const askedBy = new Map(); // the questions of a place or a chain -> the names of the sheets in them
+    const askedIn = (questions) => {
+      if (!questions || sheetNames.size === 0) return [];
+      if (!askedBy.has(questions)) askedBy.set(questions, [...new Set([...withUps(questions.names.keys(), questions)].filter((of) => sheetNames.has(of)).concat(askedIn(questions.up)))]);
+      return askedBy.get(questions);
+    };
+    // The ways of the sheets, apart also for each answer to what a tag asks too: "not dark" is "light" for one tag and "sepia" for
+    // the next. Tags that ask the same share them.
+    const shared = new Map();
+    let sheetWork = 0;
+    const sheetStates = (names, questions) => {
+      const key = names.map((of) => `${of}\u0001${variable(of, questions).values.join("\u0001")}`).join("\u0002");
+      if (!shared.has(key)) {
+        const states = sheetWork > MAX_WORK ? null : statesOf(sheets, questions, { keep: names });
+        sheetWork += work;
+        for (const state of states ?? []) search(state.answers, (read) => (state.sheet = sheetIdOf(read), true), questions);
+        shared.set(key, states);
+      }
+      return shared.get(key);
+    };
+    const sheetWays = sheetStates([], inSheets);
+    let units = sheets.length > 0 && sheetWays ? [{ places: sheets, todo: new Map(sheetWays.map(({ sheet, answers }) => [sheet, answers])) }] : [];
     for (const tag of kept.filter((place) => !place.isSheet)) {
-      let todo = new Map();
-      for (const [key, base] of sheetWays ?? []) {
-        const own = todo && waysOf([tag], base);
-        if (!own || todo.size + own.size > MAX_WAYS) todo = null;
-        else for (const [ownKey, answers] of own) if (ownKey !== "-") todo.set(`${key}|${ownKey}`, new Map([...base, ...answers]));
-      }
-      if (todo && sheetWays) units.push({ places: [tag], isWithSheets: true, todo });
-      else {
-        todo = waysOf([tag]) ?? branchWaysOf([tag]);
-        todo.delete("-");
-        units.push({ places: [tag], todo });
-      }
+      const names = askedIn(tag.questions);
+      const questions = { ...newQuestions(tag.questions), rest: inSheets };
+      for (const of of names) if (inSheets.names.has(of)) questions.names.set(of, inSheets.names.get(of));
+      const start = sheetWays && sheetStates(names, questions);
+      const states = start && statesOf([tag], questions, { start });
+      const todo = new Map();
+      if (states) {
+        for (const { sheet, answers } of states) search(answers, (read) => todo.set(`${sheet}|${keyAt(tag, read)}`, answers), questions);
+      } else for (const [key, answers] of waysOf([tag]) ?? []) todo.set(key, answers);
+      for (const key of todo.keys()) if (/^(?:\d+\|)?-$/.test(key)) todo.delete(key);
+      units.push({ places: [tag], isWithSheets: Boolean(states), todo });
     }
     while (chosen.length < MAX_WAYS && (units = units.filter((unit) => unit.todo.size > 0)).length > 0) {
       // One way of each that fits those before it; what found none is first the next time.
@@ -754,8 +775,8 @@ export function readWays(src, allPlaces, nodes) {
         (way ? rest : late).push(unit);
       }
       const more = search(answers, (read) => {
-        const sheetKey = keysAt(sheets, read);
-        for (const { places: [place], isWithSheets, todo } of units) todo.delete(isWithSheets ? `${sheetKey}|${keyAt(place, read)}` : place.isSheet ? sheetKey : keyAt(place, read));
+        const sheet = sheetIdOf(read);
+        for (const { places: [place], isWithSheets, todo } of units) todo.delete(place.isSheet ? sheet : isWithSheets ? `${sheet}|${keyAt(place, read)}` : keyAt(place, read));
         return true;
       });
       chosen.push(new Map([...answers, ...more]));
@@ -763,10 +784,11 @@ export function readWays(src, allPlaces, nodes) {
     }
   }
 
-  const seen = new Set();
+  const seen = new Set(); // the branches that a text shows, and the places that are in one
   const goneIn = (list, read, place, isLeft) =>
     list.flatMap((node) => {
-      const [first, last] = read ? takenOf(node, read, place) : [-1, -1];
+      const isOpen = isLeft && node.arms.some(isLeft); // then not what is taken: that is in another text
+      const [first, last] = read && !isOpen ? takenOf(node, read, place) : [-1, -1];
       return node.arms.flatMap((arm, i) => {
         const isTaken = i >= first && i <= last;
         // In a branch that is there only because it was left, so are the others.
@@ -775,14 +797,45 @@ export function readWays(src, allPlaces, nodes) {
       });
     });
   const out = [];
-  for (const answers of chosen) {
-    search(answers, (read) => out.push(kept.map((place) => ({ place, key: keyAt(place, read, seen), gone: isOn(place.up, read, place) ? goneIn(place.nodes, read, place) : null }))));
-  }
+  const addWay = (answers) =>
+    search(answers, (read) => out.push(kept.map((place) => {
+      const key = keyAt(place, read, seen);
+      if (key !== "-") seen.add(place);
+      return { place, key, gone: key === "-" ? null : goneIn(place.nodes, read, place) };
+    })));
+  chosen.forEach(addWay);
   if (!all) {
-    let left = kept.flatMap((place) => branchesOf(place).filter((arm) => !seen.has(arm)).map((arm) => [arm, place]));
-    if (left.length <= 100) left = left.filter(([arm, place]) => canBeOn(arm, place));
+    // What to show: { arm, place }, a branch in a place or the one around it.
+    let left = kept.flatMap((place) => [...(place.up ? [{ arm: place.up, place, shows: place }] : []), ...branchesOf(place).map((arm) => ({ arm, place, shows: arm }))]);
+    const stuck = [];
+    const isLeftOver = ({ shows }) => !seen.has(shows);
+    const maxTexts = out.length + Math.max(MAX_WAYS, Math.floor(MAX_LEFT_CHARS / src.length));
+    let reads = 0;
+    while ((left = left.filter(isLeftOver)).length > 0 && out.length < maxTexts && reads < MAX_LEFT_READS) {
+      const answers = new Map();
+      const taken = new Map(); // a chain -> its branch in this text
+      for (const item of left) {
+        const { arm, place } = item;
+        let isFree = true;
+        for (let a = arm; a && isFree; a = a.up) isFree = !taken.has(a.node) || taken.get(a.node) === a;
+        if (!isFree) continue;
+        const test = (read) => isOn(arm, (of) => (reads++, read(of)), place);
+        const more = search(answers, test, place.questions, wantedBy(arm)) || search(answers, test, place.questions);
+        if (more) {
+          for (const [of, value] of more) answers.set(of, value);
+          for (let a = arm; a; a = a.up) taken.set(a.node, a);
+        } else if (answers.size === 0) {
+          item.isDone = true;
+          if (more === undefined) stuck.push(item);
+        }
+        if (reads > MAX_LEFT_READS) break;
+      }
+      if (answers.size > 0) addWay(answers);
+      left = left.filter(({ isDone }) => !isDone);
+    }
+    left = [...left, ...stuck].filter(isLeftOver);
     if (left.length > 0) {
-      const set = new Set(left.map(([arm]) => arm));
+      const set = new Set(left.map(({ shows }) => shows));
       const isLeft = (arm) => set.has(arm) || arm.nodes.some((node) => node.arms.some(isLeft));
       out.push(kept.map((place) => {
         let gone;
