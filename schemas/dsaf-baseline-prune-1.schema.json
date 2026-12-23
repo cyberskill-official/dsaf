@@ -33,6 +33,11 @@
       "type": "integer",
       "minimum": 0
     },
+    "notAnalysedCount": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Part of keptCount: entries kept because their file was not analysed in this run. Present only when there are any; the command then exits 3."
+    },
     "prunedEntries": {
       "type": "array"
     },
