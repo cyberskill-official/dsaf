@@ -1905,7 +1905,7 @@ function vwCalcSubtractsGutter(inner) {
   }
   return gutter >= 24 || layoutVar;
 }
-export function cssMaxWidth100vwIsGutterCap(prop, val) {
+function cssMaxWidth100vwIsGutterCap(prop, val) {
   if (!/^max-(?:width|inline-size)$|^maxwidth$|^maxinlinesize$/i.test(String(prop || "").trim())) return false;
   const v = String(val || "").replace(/!\s*important\s*$/i, "");
   // Every 100vw must be inside a calc() that subtracts a gutter.
@@ -1924,7 +1924,7 @@ export function cssMaxWidth100vwIsGutterCap(prop, val) {
 }
 // dsaf/no-100vw: a `position: fixed` box (declared in the same rule) or a `<dialog>` in the top layer is laid out
 // against the viewport and does not add to the document's scrollable overflow.
-export function cssBlockIsViewportLayer(body, selector) {
+function cssBlockIsViewportLayer(body, selector) {
   if (/(?<![\w-])position\s*:\s*fixed\b/i.test(topLevelCssDeclText(body))) return true;
   return splitTopLevelCommas(String(selector || "")).every((b) => /^dialog(?![\w-])/i.test(stripNotPseudo(extractSubjectSelector(b.trim()))));
 }
