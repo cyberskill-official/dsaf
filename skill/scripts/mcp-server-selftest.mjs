@@ -818,6 +818,20 @@ export async function runMcpSelfTest({
       // R14-agent-29: a preview scans nothing after the fix, so its dense line does not claim 0 findings are left.
       const dense = await dispatch({ jsonrpc: "2.0", id: 928, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, format: "dense" } } });
       assert.match(dense.result.content[0].text, /^FIX\|dryRun=true\|beforeFloor=\d+\|files=\d+$/m, "R14-agent-29");
+      // R14-agent-60: dense names every patch and every finding left to a person, and no planned file is "skipped".
+      writeFileSync(join(nearDir, "bare.html"), "<!doctype html><html><head><title>t</title></head><body><main>x</main></body></html>\n");
+      writeFileSync(join(nearDir, "ring.vue"), '<template><button class="outline-none">x</button></template>\n');
+      const previewArgs = { target: nearDir, profile: "strict" };
+      const asJson = await dispatch({ jsonrpc: "2.0", id: 929, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: previewArgs } });
+      const asDense = await dispatch({ jsonrpc: "2.0", id: 930, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { ...previewArgs, format: "dense" } } });
+      const planJson = JSON.parse(asJson.result.content[0].text);
+      const denseLines = asDense.result.content[0].text.split("\n");
+      assert.ok(planJson.manualSkipped.some((m) => m.ruleId === "dsaf/a11y-html-has-lang") && planJson.files.some((f) => f.patches.length > 0), "R14-agent-60: the sample has both kinds");
+      for (const f of planJson.files) {
+        assert.ok(denseLines.includes(`FP|${f.rel}|patches=${f.patchCount}|skipped=${f.skipped.length}`), `R14-agent-60: ${f.rel}`);
+        for (const p of f.patches) assert.ok(denseLines.includes(`PATCH|${f.rel}|${p.line}|${p.ruleId}|${p.summary}`), `R14-agent-60: patch ${p.ruleId}`);
+      }
+      for (const m of planJson.manualSkipped) assert.ok(denseLines.some((l) => l.startsWith(`MANUAL|${m.file}|${m.line}|${m.ruleId}|`)), `R14-agent-60: manual ${m.ruleId}`);
     }
   });
 

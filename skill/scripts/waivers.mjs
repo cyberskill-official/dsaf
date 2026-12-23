@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { applyGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, floorWaiverRejection, isDirectCliEntry, loadWaivers, RULE_CATALOG, waiverToday } from "./ci-report.mjs";
-import { applyConfigRules, loadEffectiveConfig } from "./config.mjs";
+import { collectWaiverCustomRules, DEFAULT_GATE_PROFILE, isDirectCliEntry, loadWaivers, waiverEntryRejection, waiverToday } from "./ci-report.mjs";
+import { loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
@@ -38,11 +38,8 @@ export function listWaivers(target = ".", { days = 30, today = waiverToday(), ex
   const soonDate = new Date(baseMs + days * 86_400_000);
   const soon = Number.isNaN(soonDate.getTime()) || soonDate.getUTCFullYear() > 9999 ? "9999-12-31" : soonDate.toISOString().slice(0, 10);
   // The gate accepts a waiver of a rule at Floor only on conditions; the tier is the one the config's profile and rules give it.
-  const rejection = (e) => {
-    const finding = { ruleId: e.rule, tier: RULE_CATALOG[e.rule]?.tier || "floor" };
-    const [f] = applyConfigRules(applyGateProfile([finding], cfg?.profile || DEFAULT_GATE_PROFILE, { ruleSet: cfg?.ruleSet || null }), cfg ?? null);
-    return f?.tier === "floor" ? floorWaiverRejection(e, { allowFloorWaivers: Boolean(cfg?.allowFloorWaivers), today }) : "";
-  };
+  const rejection = (e) =>
+    waiverEntryRejection(e, { profile: cfg?.profile || DEFAULT_GATE_PROFILE, ruleSet: cfg?.ruleSet || null, config: cfg ?? null, allowFloorWaivers: Boolean(cfg?.allowFloorWaivers), today });
   const waivers = (loaded?.entries || [])
     .map(({ index, ...e }) => {
       if (e.expires && e.expires < today) return { ...e, state: "expired" };

@@ -3513,6 +3513,13 @@ export function floorWaiverRejection(e, { allowFloorWaivers = false, today = wai
   return "";
 }
 
+/** The same for an entry without a finding: its rule gets the tier that the profile, the rule set and the config give it. */
+export function waiverEntryRejection(e, { profile, ruleSet = null, config = null, allowFloorWaivers = false, today } = {}) {
+  const finding = { ruleId: e.rule, tier: RULE_CATALOG[e.rule]?.tier || "floor" };
+  const [f] = applyConfigRules(applyGateProfile([finding], profile, { ruleSet }), config);
+  return f?.tier === "floor" ? floorWaiverRejection(e, { allowFloorWaivers, today }) : "";
+}
+
 export function applyCentralWaivers(findings, waivers, opts = {}) {
   const summary = { waived: 0, expired: 0, expiringSoon: 0 };
   if (!waivers || !Array.isArray(waivers.entries) || waivers.entries.length === 0) return { active: findings, waived: [], summary };
@@ -3537,6 +3544,10 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const extra = [];
   const report = (e, ruleId, message, tier = "floor") =>
     extra.push({ file: waiverFile, line: 1, ruleId, tier, severity: tier === "floor" ? "error" : "warning", targetRuleId: e.rule, message, ...trail(e) });
+  const effProfile = opts.profile || opts.config?.profile || "strict";
+  const effRuleSet = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet || null;
+  const entryRejection = (e) =>
+    waiverEntryRejection(e, { profile: effProfile, ruleSet: effRuleSet, config: opts.config ?? null, allowFloorWaivers: opts.allowFloorWaivers, today });
   const live = [];
   const expired = [];
   for (const e of waivers.entries) {
@@ -3544,7 +3555,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
       summary.expired++;
       expired.push({ e, match: e.files ? ignoreMatcher({ ignores: e.files }) : null });
     } else {
-      if (e.expires && e.expires <= soon) summary.expiringSoon++;
+      if (e.expires && e.expires <= soon && !entryRejection(e)) summary.expiringSoon++;
       live.push({ e, match: e.files ? ignoreMatcher({ ignores: e.files }) : null });
     }
   }
@@ -3646,8 +3657,6 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   if (gatedExtra.length > 0) {
     const lockedList = Array.isArray(opts.config?.locked) ? opts.config.locked : [];
     const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
-    const effProfile = opts.profile || opts.config?.profile || "strict";
-    const effRuleSet = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet || null;
     if (effProfile !== "strict" || effRuleSet) {
       const keepLocked = (f) => floorRejectedLocked && f?.ruleId === "dsaf/floor-waiver-rejected";
       const profiled = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
@@ -4448,8 +4457,12 @@ function appendDensePayloadSections(lines, payload) {
       `FIX|dryRun=${Boolean(payload.dryRun)}|beforeFloor=${payload.beforeFloor ?? 0}${payload.afterFloor === undefined ? "" : `|afterFloor=${payload.afterFloor}`}|files=${payload.files.length}`
     );
     for (const f of payload.files) {
-      lines.push(`FP|${f.rel || f.file}|patches=${f.patchCount ?? 0}|skipped=${Boolean(f.skipped)}`);
+      const rel = denseOneLine(f.rel || f.file);
+      lines.push(`FP|${rel}|patches=${f.patchCount ?? 0}|skipped=${f.skipped?.length ?? 0}`);
+      for (const p of f.patches || []) lines.push(`PATCH|${rel}|${p.line ?? "-"}|${p.ruleId}|${denseOneLine(p.summary || "")}`);
     }
+    for (const k of payload.manualSkipped || []) lines.push(`MANUAL|${denseOneLine(k.file)}|${k.line ?? "-"}|${k.ruleId || "-"}|${denseOneLine(k.reason || "")}`);
+    for (const k of payload.protectedSkipped || []) lines.push(`PROTECTED|${denseOneLine(k.file)}|findings=${k.findingsCount ?? 0}|${denseOneLine(k.reason || "")}`);
   }
   if (payload.ciVerdict && payload.ciVerdict.schema === "dsaf-ci-verdict/1") {
     const cv = payload.ciVerdict;

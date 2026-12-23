@@ -1404,6 +1404,14 @@ export function runSelfTest({
     );
     assert.deepEqual(d5Valid.summary, { waived: 1, expired: 0, expiringSoon: 1 }, "D5: 2026-07-01 is within 30 days of 2026-06-15");
 
+    // R14-gate-70: an entry the gate rejects is not "expiring soon"; the count is the one of `dsaf waivers list`.
+    const d5Gate = { ...d5Ok, rule: "dsaf/a11y-image-alt", expires: "2026-07-01", approvedBy: "design-lead" };
+    const d5Soon = (entry, opts) => d5Run([entry], [d5Other], opts).summary.expiringSoon;
+    assert.equal(d5Soon(d5Gate, { allowFloorWaivers: true }), 1, "R14-gate-70: accepted");
+    assert.equal(d5Soon({ ...d5Gate, approvedBy: d5Gate.owner }, { allowFloorWaivers: true }), 0, "R14-gate-70: same approver and owner");
+    assert.equal(d5Soon(d5Gate, {}), 0, "R14-gate-70: no allowFloorWaivers");
+    assert.equal(d5Soon(d5Gate, { config: { rules: { "dsaf/a11y-image-alt": "warn" } } }), 1, "R14-gate-70: the config lowered the rule");
+
     const d5Expired = d5Run([{ ...d5Ok, expires: "2026-06-14", ticket: "WEB-42" }], [d5Reflex]);
     assert.deepEqual(d5Expired.summary, { waived: 0, expired: 1, expiringSoon: 0 });
     assert.equal(d5Expired.active[0], d5Reflex, "D5: an expired waiver no longer waives");
