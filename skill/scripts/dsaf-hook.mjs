@@ -24,7 +24,7 @@ import "./rules/index.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
-import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { BAD_BRANCHES, badBranches, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { callForms, endsAsSmallComponent, givenAttr, isGivenComment, isGivenElement, isGivenValue, tagForms } from "./lib/a11y-given.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
@@ -16250,7 +16250,9 @@ function checkCssBlocksWave1({
       const docHeaderOffset = slice.baseOffset + selStart + (nonWsRel >= 0 ? nonWsRel : 0);
 
       // 1b (Floor): CSS :hover on button/control lacking :not(:disabled) when disabled styling exists in file
-      if (includeFloor && isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss, pointerOffSubjects) && !(hoverDisabledCoverage ||= createHoverDisabledCoverage(allDocBlocks))(blk, effSelector)) {
+      const isUnguardedHover = (selector) => isCssControlHoverWithoutDisabledGuard(selector, docHasDisabledCss, pointerOffSubjects) && !(hoverDisabledCoverage ||= createHoverDisabledCoverage(allDocBlocks))(blk, selector);
+      const unguarded = includeFloor && badBranches(effSelector, isUnguardedHover);
+      if (unguarded) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, docHeaderOffset),
@@ -16258,6 +16260,7 @@ function checkCssBlocksWave1({
           tier: "floor",
           severity: "error",
           message: `CSS \`:hover\` selector \`${effSelector.trim()}\` lacks \`:not(:disabled)\` / \`:not([aria-disabled="true"])\` guard.`,
+          ...unguarded,
         });
       }
 
@@ -16312,6 +16315,7 @@ function checkCssBlocksWave1({
                 tier: "reflex",
                 severity: "warning",
                 message: "Disabled selector declares `cursor: pointer`; use `cursor: default` or `cursor: not-allowed`.",
+                ...badBranches(effSelector, (branch) => isCssDisabledSelector(branch)),
               });
             }
           }
@@ -16347,7 +16351,7 @@ function checkCssBlocksWave1({
       }
 
       // 1e (Reflex): CSS :focus setting visible outline/box-shadow without :focus-visible sibling
-      const focusBranchesNeedingFv = splitTopLevelCommas(effSelector).filter((br) => {
+      const needsFocusVisible = (list) => splitTopLevelCommas(list).some((br) => {
         if (/(?<!\\):not\(\s*:focus-visible\s*\)/i.test(br)) return false;
         const outerNoNot = maskSelectorBrackets(stripNotPseudo(br));
         if (/(?<!\\):focus-visible(?![a-zA-Z0-9_-])/i.test(outerNoNot)) return false;
@@ -16359,7 +16363,7 @@ function checkCssBlocksWave1({
         // to `[data-focus-ring='auto']`:focus-visible) covers the branch: the attribute picks the policy on purpose.
         return !looseFocusKeys(fvKeys).has(loosenFocusKey(baseKey));
       });
-      if (focusBranchesNeedingFv.length > 0 && hasVisibleCssFocusOutlineOrShadow(blk.body)) {
+      if (needsFocusVisible(effSelector) && hasVisibleCssFocusOutlineOrShadow(blk.body)) {
         const absOff = docHeaderOffset;
         if (!seenFocusOffsets.has(absOff)) {
           seenFocusOffsets.add(absOff);
@@ -16370,6 +16374,7 @@ function checkCssBlocksWave1({
             tier: "reflex",
             severity: "warning",
             message: `CSS \`:focus\` sets visible focus styling on \`${displayCssSelector(effSelector.trim())}\` without a \`:focus-visible\` sibling.`,
+            ...badBranches(effSelector, needsFocusVisible),
           });
         }
       }
@@ -22451,59 +22456,64 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
       const appUncovered = appTwOutline.uncovered || (appTwOutline.firstRemoval ? [appTwOutline.firstRemoval] : []);
       if (appTwOutline.hasRemoval) {
         if (appTwOutline.naked && appUncovered.length > 0) {
-          const ignoreApplyOutline = !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(effSelector));
-          const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
-          const selfSafe = isSelectorSafeForOutlineNone(effSelector, blk);
-          const targetCovered = isSelectorSafeForOutlineNone(effSelector, blk, { targetOnly: true });
-          const effectiveUncovered = appUncovered.filter((u) => {
-            if (u.targetPrefixes && u.targetPrefixes.size > 0) return !targetCovered;
-            const uCovered =
-              selfSafe ||
-              hasVisibleFocusIndicator(focusBody, effSelector, {
-                ignoreApplyOutline,
-                requiredCondPrefixes: u.condPrefixes,
-                requiredRemovalTok: u.tokStr,
-                ...borderSupp,
-              });
-            return !uCovered;
-          });
-          if (effectiveUncovered.length > 0 && isTwFocusUtilityDefinitionWithRing(effSelector, blk, [prevApplyText, cleanAppText, afterApplyText])) {
-            effectiveUncovered.length = 0;
-          }
-          if (effectiveUncovered.length > 0) {
+          const uncoveredFor = (selector) => {
+            if (isTwFocusUtilityDefinitionWithRing(selector, blk, [prevApplyText, cleanAppText, afterApplyText])) return [];
+            const ignoreApplyOutline = !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(selector));
+            const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(selector, blk) : {};
+            const selfSafe = isSelectorSafeForOutlineNone(selector, blk);
+            const targetCovered = isSelectorSafeForOutlineNone(selector, blk, { targetOnly: true });
+            return appUncovered.filter((u) => {
+              if (u.targetPrefixes && u.targetPrefixes.size > 0) return !targetCovered;
+              const uCovered =
+                selfSafe ||
+                hasVisibleFocusIndicator(focusBody, selector, {
+                  ignoreApplyOutline,
+                  requiredCondPrefixes: u.condPrefixes,
+                  requiredRemovalTok: u.tokStr,
+                  ...borderSupp,
+                });
+              return !uCovered;
+            });
+          };
+          const bad = badBranches(effSelector, (selector) => uncoveredFor(selector).length > 0);
+          if (bad) {
             findings.push({
               file: filePath,
-              line: offsetToLine(cleanComments, appBase + effectiveUncovered[0].tokIdx),
+              line: offsetToLine(cleanComments, appBase + uncoveredFor(effSelector)[0].tokIdx),
               ruleId: "dsaf/no-outline-none-naked",
               tier: "floor",
               severity: "error",
               message: "Tailwind `@apply outline-none`/`outline-0` without paired `focus-visible:ring-*` or focus `outline-*`.",
+              ...bad,
             });
           }
         } else if (!appTwOutline.naked && appTwOutline.firstRemoval) {
-          const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
-          const selfSafe = isSelectorSafeForOutlineNone(effSelector, blk);
           const activeNonTargetRems = (appTwOutline.removals || [appTwOutline.firstRemoval]).filter(
             (r) => r && !(r.targetPrefixes?.size > 0)
           );
-          const suppressedRem = activeNonTargetRems.find(
-            (rem) =>
-              !selfSafe &&
-              !hasVisibleFocusIndicator(focusBody, effSelector, {
-                ignoreApplyOutline: false,
-                requiredCondPrefixes: rem.condPrefixes,
-                requiredRemovalTok: rem.tokStr,
-                ...borderSupp,
-              })
-          );
-          if (suppressedRem) {
+          const suppressedFor = (selector) => {
+            if (isSelectorSafeForOutlineNone(selector, blk)) return undefined;
+            const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(selector, blk) : {};
+            return activeNonTargetRems.find(
+              (rem) =>
+                !hasVisibleFocusIndicator(focusBody, selector, {
+                  ignoreApplyOutline: false,
+                  requiredCondPrefixes: rem.condPrefixes,
+                  requiredRemovalTok: rem.tokStr,
+                  ...borderSupp,
+                })
+            );
+          };
+          const bad = badBranches(effSelector, (selector) => Boolean(suppressedFor(selector)));
+          if (bad) {
             findings.push({
               file: filePath,
-              line: offsetToLine(cleanComments, appBase + suppressedRem.tokIdx),
+              line: offsetToLine(cleanComments, appBase + suppressedFor(effSelector).tokIdx),
               ruleId: "dsaf/no-outline-none-naked",
               tier: "floor",
               severity: "error",
               message: "Tailwind `@apply outline-none`/`outline-0` paired ring is suppressed by CSS `box-shadow`/`border` declaration.",
+              ...bad,
             });
           }
         }
@@ -22514,14 +22524,18 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
     const outRemovals = !inKeyframes ? findOutlineRemovals(cssDeclBody) : [];
     if (outRemovals.length > 0) {
       const outMatch = outRemovals[outRemovals.length - 1];
-      const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
-      const hasReplacement =
-        hasVisibleFocusIndicator(focusBody, effSelector, borderSupp) ||
-        hasFocusBackgroundIndicator(focusBody, effSelector, checkOpts?.siblingBlocks, blk) ||
-        (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(effSelector, blk)) ||
-        isHcmTransparentOutline(outRemovals, effSelector, blk) ||
-        (typeof checkOpts?.relatedFocusIndicator === "function" && checkOpts.relatedFocusIndicator(effSelector, blk));
-      if (!hasReplacement && !isSelectorSafeForOutlineNone(effSelector, blk)) {
+      const isNaked = (selector) => {
+        const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(selector, blk) : {};
+        const hasReplacement =
+          hasVisibleFocusIndicator(focusBody, selector, borderSupp) ||
+          hasFocusBackgroundIndicator(focusBody, selector, checkOpts?.siblingBlocks, blk) ||
+          (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(selector, blk)) ||
+          isHcmTransparentOutline(outRemovals, selector, blk) ||
+          (typeof checkOpts?.relatedFocusIndicator === "function" && checkOpts.relatedFocusIndicator(selector, blk));
+        return !hasReplacement && !isSelectorSafeForOutlineNone(selector, blk);
+      };
+      const bad = badBranches(effSelector, isNaked);
+      if (bad) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, baseOff + outMatch.index),
@@ -22529,21 +22543,21 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
           tier: "floor",
           severity: "error",
           message: `Focus \`${outMatch.matchText}\` on \`${displayCssSelector(effSelector || "(rule)")}\` without visible focus ring/border replacement.`,
+          ...bad,
         });
       }
     }
 
     // 6. Floor: hidden reveal containers at rest without `.js` gate or `@starting-style`
     if (effSelector) {
-      const selectorBranches = splitTopLevelCommas(effSelector);
-      const hasUncoveredReveal = selectorBranches.some((b) => {
+      const hasUncoveredReveal = (list) => splitTopLevelCommas(list).some((b) => {
         const cleanB = stripNotPseudo(b);
         return (
           /(?:\.reveal(?![a-z0-9_-])|\[data-reveal(?:[\]=~|^$*\s]))/i.test(cleanB) &&
           !/\.js(?![a-z0-9_-])/i.test(cleanB)
         );
       });
-      if (hasUncoveredReveal && !blk?.inStartingStyle && !inKeyframes) {
+      if (hasUncoveredReveal(effSelector) && !blk?.inStartingStyle && !inKeyframes) {
         let winOp = null;
         for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])opacity\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
           const valRaw = m[1].trim();
@@ -22562,6 +22576,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
             tier: "floor",
             severity: "error",
             message: `Selector \`${effSelector}\` sets \`opacity: 0\` at rest without a \`.js\` scope or \`@starting-style\`.`,
+            ...badBranches(effSelector, hasUncoveredReveal),
           });
         }
       }
@@ -25600,15 +25615,17 @@ function createCssInJsObjectScanners(styleScan) {
                 ent.isCondEntry && ent.ownerObjId != null && typeof group.objNodeToCssBody === "function"
                   ? group.objNodeToCssBody(node.decls, ent.ownerObjId)
                   : selfBody;
-              const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
-              if (
-                hasVisibleFocusIndicator(entSelfBody, node.selector, borderSupp) ||
-                hasFocusBackgroundIndicator(entSelfBody, node.selector, group.objBlocks, blkObj) ||
-                safeFromTree(node.selector, blkObj) ||
-                hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
-              ) {
-                continue;
-              }
+              const isNaked = (selector) => {
+                const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(selector, blkObj) : {};
+                return !(
+                  hasVisibleFocusIndicator(entSelfBody, selector, borderSupp) ||
+                  hasFocusBackgroundIndicator(entSelfBody, selector, group.objBlocks, blkObj) ||
+                  safeFromTree(selector, blkObj) ||
+                  hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
+                );
+              };
+              const bad = badBranches(node.selector, isNaked);
+              if (!bad) continue;
               findings.push({
                 file: filePath,
                 line: offsetToLine(cleanComments, item.offset),
@@ -25616,6 +25633,7 @@ function createCssInJsObjectScanners(styleScan) {
                 tier: "floor",
                 severity: "error",
                 message: `Focus \`${cssProp}: ${item.val.trim()}\` on \`${displayCssSelector(node.selector)}\` without visible focus ring/border replacement.`,
+                ...bad,
               });
             }
           }
@@ -26066,8 +26084,9 @@ function createCssTemplateScanner(styleScan) {
                     ? `${rawBody.slice(0, relDeclStart)}${propName}: ${composedVal}${rawBody.slice(relDeclEnd)}`
                     : `${propName}: ${composedVal};`;
                 const evalBlk = { ...containingBlk, body: evalBody };
-                const borderSupp = safeFocus.getBorderSuppression ? safeFocus.getBorderSuppression(effSel, evalBlk) : {};
-                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel, cBlocks, containingBlk) && !safeFocus(effSel, evalBlk)) {
+                const isNaked = (selector) => !hasVisibleFocusIndicator(evalBody, selector, safeFocus.getBorderSuppression ? safeFocus.getBorderSuppression(selector, evalBlk) : {}) && !hasFocusBackgroundIndicator(evalBody, selector, cBlocks, containingBlk) && !safeFocus(selector, evalBlk);
+                const bad = badBranches(effSel, isNaked);
+                if (bad) {
                   findings.push({
                     file: filePath,
                     line: offsetToLine(cleanComments, item.offset),
@@ -26075,6 +26094,7 @@ function createCssTemplateScanner(styleScan) {
                     tier: "floor",
                     severity: "error",
                     message: `Focus \`${cssOutlineProp}: ${composedVal.trim()}\` on \`${displayCssSelector(effSel)}\` without visible focus ring/border replacement.`,
+                    ...bad,
                   });
                 }
               }
@@ -29379,10 +29399,10 @@ function readPreEditText(filePath, lst, maxFileBytes) {
 }
 
 /** The text a hook hands to the agent about `findings`. `where` names the file of a finding when there is more than one. */
-function hookFindingsMessage(findings, { isPreEdit, tier, on, note = "", where = () => "" }) {
+function hookFindingsMessage(findings, { isPreEdit, tier, on, note = "", where = () => "", added }) {
   // Messages quote the edited file (selectors, attribute values, custom-rule text), and this string is read by the agent
   // as hook output: one finding stays one line, without control characters, and is cut at HOOK_CONTEXT_MESSAGE_MAX.
-  const lines = findings.slice(0, 10).map((f) => `- [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.ruleId)} (${where(f)}line ${escCtl(f.line)}): ${hookContextMessage(f.message)}`);
+  const lines = findings.slice(0, 10).map((f) => `- [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.ruleId)} (${where(f)}line ${escCtl(f.line)}): ${hookContextMessage(f.message)}${added?.get(f)?.isChange ? ` In: ${escCtl(added.get(f).code.slice(0, 120))}` : ""}`);
   const more = findings.length > 10 ? `\n  (+${findings.length - 10} more)` : "";
   const hasFloor = findings.some((f) => f.tier === "floor");
   const hasReflex = findings.some((f) => f.tier === "reflex");
@@ -29391,9 +29411,12 @@ function hookFindingsMessage(findings, { isPreEdit, tier, on, note = "", where =
     : hasReflex
     ? "Resolve or document Reflex warnings with concrete dsaf-ignore rationale."
     : "Remove obsolete dsaf-ignore directives to keep waivers honest.";
+  // `added`: from addedFindings, `isChange`: a finding of the same rule went away with the edit. Whether an element with the finding changed, or one was fixed and another one added, nobody can tell.
+  const changed = [...new Set(findings.filter((f) => added?.get(f)?.isChange).map((f) => escCtl(f.ruleId)))];
+  const old = changed.length > 0 ? `\nThe code already had ${changed.join(", ")} on an element or a declaration that this edit changes or takes out. When you change one that has a finding, fix it in the same edit, or leave it as it is${hasFloor ? ', or waive it in .dsaf/waivers.json (a Floor rule needs "allowFloorWaivers")' : ", or waive it"}.` : "";
   const tierLabel = hasFloor || hasReflex ? (tier === "all" ? "Floor/Reflex" : tier === "reflex" ? "Reflex" : "Floor") : "Unused-Ignore";
   const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
-  return `${prefixLabel} on ${on}: ${findings.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${note}`;
+  return `${prefixLabel} on ${on}: ${findings.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${old}${note}`;
 }
 
 /**
@@ -29604,20 +29627,20 @@ function runPatchHook(payload, isPreEdit, options) {
     after.set(to, kind === "delete" ? { ...next, why: undefined, gone: true } : next);
   }
 
+  const added = new Map();
   /** Checks `files` (as `after`) in `view`, and leaves the findings that none of them had before. */
   const judge = (files, view) => {
-    const results = view(() => [...files].filter(([path, file]) => isUi(path) && !file.gone).map(([path, file]) => ({ file, res: file.why ? { notChecked: file.why } : check(path, file.text) })));
+    const results = view(() => [...files].filter(([path, file]) => isUi(path) && !file.gone).map(([path, file]) => ({ path, file, res: file.why ? { notChecked: file.why } : check(path, file.text) })));
     if (!isPreEdit || !results.some(({ res }) => res.findings)) return results;
     const old = new Map();
     for (const { origin, before } of files.values()) if (before !== null && isUi(origin) && !old.has(origin)) old.set(origin, { origin, text: before, res: check(origin, before) });
     for (const result of results) if (result.res.findings && old.get(result.file.origin)?.res.notChecked) result.res = old.get(result.file.origin).res;
-    const added = addedFindings(
-      results.map(({ file, res }) => ({ origin: file.origin, text: file.text, findings: res.findings })),
-      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings })),
-      isStylesheet,
-      Math.max(end - performance.now(), PAIRING_MIN_MS)
+    const isNew = addedFindings(
+      results.map(({ path, file, res }) => ({ origin: file.origin, path, text: file.text, findings: res.findings })),
+      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings }))
     );
-    for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => added.has(f));
+    for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => isNew.has(f));
+    for (const [f, about] of isNew) added.set(f, about);
     return results;
   };
 
@@ -29657,7 +29680,7 @@ function runPatchHook(payload, isPreEdit, options) {
   const parts = [];
   if (findings.length > 0) {
     const on = names.length === 1 ? hookContextMessage(names[0]) : `${names.length} files`;
-    parts.push(hookFindingsMessage(findings, { isPreEdit, tier: String(options.tier || "floor").toLowerCase(), on, note: [...notes].join(""), where: (f) => `${hookContextMessage(fileOf.get(f))}, ` }));
+    parts.push(hookFindingsMessage(findings, { isPreEdit, tier: String(options.tier || "floor").toLowerCase(), on, note: [...notes].join(""), added, where: (f) => `${hookContextMessage(fileOf.get(f))}, ` }));
   }
   if (notChecked.length > 0) parts.push(`DSAF edit-time check: not checked: ${notChecked.slice(0, 10).join("; ")}${notChecked.length > 10 ? ` (+${notChecked.length - 10} more)` : ""}.`);
   if (parts.length === 0) return {};
@@ -29665,9 +29688,6 @@ function runPatchHook(payload, isPreEdit, options) {
   // Codex counts a hook that says "allow" as failed, so without a denial there is only the context.
   return answer(message, isPreEdit && findings.some((f) => f.tier === "floor") ? { permissionDecision: "deny", permissionDecisionReason: message } : {});
 }
-
-/** What the comparison with the old findings gets when the scan has used up the time budget. */
-const PAIRING_MIN_MS = 250;
 
 /** Is this a kind of file that DSAF checks? Before the edit a link counts as what it leads to too. */
 const isCheckedKind = (path, isPreEdit) => [path, ...(isPreEdit ? [canonicalizePathWithAncestor(path)] : [])].some((p) => UI_EXTS.has(extname(p).toLowerCase()));
@@ -30189,12 +30209,12 @@ export function runHookStdin(rawStdin, options = {}) {
     if (includeUnusedIgnores && isUnusedOrUnknownIgnore(f)) return true;
     return optTier === "all" ? f.tier === "floor" || f.tier === "reflex" : optTier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
   });
+  let added;
   if (isPreEdit && !options.raw && diskText !== null && blocking.length > 0) {
     // Only what the edit adds is held against it. Without an answer for the file as it is now, every finding counts as added.
     const left = stdinBudgetMs > 0 ? stdinBudgetMs - (performance.now() - startedAt) : Infinity;
     const old = left <= 0 ? {} : runHookStdin(JSON.stringify({ ...payload, tool_input: { file_path: filePath, content: diskText } }), { ...options, raw: true, gate: "pre-edit", fileTimeoutMs: left === Infinity ? 0 : left });
-    const rest = stdinBudgetMs > 0 ? Math.max(stdinBudgetMs - (performance.now() - startedAt), PAIRING_MIN_MS) : Infinity;
-    const added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }], isStylesheet, rest);
+    added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }]);
     blocking = blocking.filter((f) => added.has(f));
   }
   if (blocking.length === 0) return {};
@@ -30207,7 +30227,7 @@ export function runHookStdin(rawStdin, options = {}) {
       ? `\nNote: project stylesheets were not read for companion classes (${escCtl(loadProjectStylesheets().note.reason)}); only this file and --ds-css were.`
       : "";
   if (options.raw) return { findings: blocking, note: projNote };
-  const additionalMsg = hookFindingsMessage(blocking, { isPreEdit, tier: optTier, on: hookContextMessage(basename(filePath)), note: projNote });
+  const additionalMsg = hookFindingsMessage(blocking, { isPreEdit, tier: optTier, on: hookContextMessage(basename(filePath)), note: projNote, added });
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -32182,6 +32202,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     if (outcome.failed) return void failed.push(outcome.failed);
     analysed++;
     if (outcome.r.templateUnread) skipped.push({ path: files[i].rel, reason: "unsupported-template-language" });
+    for (const item of [...outcome.r.active, ...outcome.r.waived, ...(outcome.r.off || [])]) delete item[BAD_BRANCHES]; // only for the pre-edit gate; a worker does not send it
     for (const item of outcome.r.active) allActive.push(item);
     for (const item of outcome.r.waived) allWaived.push(item);
     for (const item of outcome.r.unusedIgnores) allUnused.push(item);

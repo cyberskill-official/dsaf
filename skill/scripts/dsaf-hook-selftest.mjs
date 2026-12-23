@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { addedFindings } from "./lib/added-findings.mjs";
+import { BAD_BRANCHES, selectorBranches } from "./lib/css-core.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
 import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines, TEMPLATE_TAG_RE } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
@@ -845,7 +846,7 @@ export function runSelfTest({
       ["one moves, with a copy", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, "<p>b</p>"), ...add("b.html", `${image}\n<p>c</p>\n${image}`)], denied("a11y-image-alt", "b.html")],
       ["one moves to two files", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, "<p>b</p>"), ...add("b.html", image), ...add("c.html", image)], denied("a11y-image-alt", "c.html")],
       ["one moves, and its file gets another one", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, '<img src="z.png">'), ...add("b.html", image)], denied("a11y-image-alt", "a.html")],
-      ["one is edited where it is", { "a.html": `<p>a</p>\n${image}\n` }, swap("a.html", image, '<img src="z.png">'), []],
+      ["one is changed where it is", { "a.html": `<p>a</p>\n${image}\n` }, swap("a.html", image, '<img src="z.png">'), denied("a11y-image-alt", "a.html")],
       // Only the file that uses the class is a reason to look outside the patch.
       ["other names hold the name of the class", { ...both, "src/Other.tsx": 'export const O = () => <a className="btn-2 xbtn outline-none" href="/">x</a>;' }, swap("src/Button.css", ring("btn"), ".x { color: inherit; }"), [`${naked} src/Button.tsx`]],
     ]) {
@@ -901,7 +902,7 @@ export function runSelfTest({
     for (const [name, tool, input, denied] of [
       ["an edit beside it", "Edit", { old_string: "one", new_string: "1" }, false],
       ["a line above it", "Edit", { old_string: "<p>one</p>", new_string: "<p>one</p>\n<p>more</p>" }, false],
-      ["it is edited and stays", "Edit", { old_string: "a.png", new_string: "b.png" }, false],
+      ["it is changed and not fixed", "Edit", { old_string: "a.png", new_string: "b.png" }, true],
       ["it is fixed", "Edit", { old_string: image, new_string: '<img src="a.png" alt="">' }, false],
       ["a second one", "Edit", { old_string: "<p>two</p>", new_string: image }, true],
       ["the whole file, unchanged findings", "Write", { content: `${start}<p>three</p>\n` }, false],
@@ -922,113 +923,369 @@ export function runSelfTest({
   });
 
   section("r14-agent-37", () => {
-    // R14-agent-37: which old finding a new one continues, the same for every kind of edit: one that is fixed does not excuse one
-    // that is added, and code that moves, is wrapped or gets another name is not new.
-    const dir = join(scratch, "r14-continues");
+    // R14-agent-46: a finding is new when it stands on code that the file did not have, with that finding, in the same form before.
+    const dir = join(scratch, "r14-added");
     mkdirSync(dir);
     writeFileSync(join(dir, "package.json"), "{}");
     const page = (...lines) => `export const P = () => (\n  <main>\n${lines.map((l) => `    ${l}\n`).join("")}  </main>\n);\n`;
+    const html = (body, head = '<html lang="en"><head><title>T</title></head>') => `<!doctype html>\n${head}\n<body><main>\n${body}\n</main></body></html>\n`;
+    const vue = (css, attributes = "scoped") => `<template><p>x</p></template>\n<style ${attributes}>\n${css}</style>\n`;
     const [bad, good, other, text] = ['<img src="/a.png" />', '<img src="/a.png" alt="A" />', '<img src="/chart.png" />', "<p>x</p>"];
-    const naked = (sel) => `${sel}:focus { outline: none; }\n`;
-    const css = ".y { color: inherit; }\n";
-    const none = "{ outline: none; }";
+    const [none, ink, ring] = ["{ outline: none; }", "{ color: inherit; }", "{ outline: 2px solid var(--ring); }"];
+    const naked = (sel) => `${sel}:focus ${none}\n`;
+    const css = `.y ${ink}\n`;
     const styled = (...parts) => parts.map(([name, tag, body]) => `export const ${name} = styled.${tag}\`\n  ${body}\n\`;\n`).join("");
     const button = (classes, label) => `<button className="${classes}">${label}</button>`;
+    const svg = '<svg viewBox="0 0 24 24"><path d="M5 5h14" /></svg>';
+    const save = (content, more = "") => `<button id="save" onClick={onSave}${more}>${content}</button>`;
+    const [del, share] = ["del", "share"].map((id) => (content) => `<button id="${id}" onClick={on${id}}>${content}</button>`);
+    const [table, headed] = [(name) => `<table><tbody><tr><td>${name}</td><td>1</td></tr></tbody></table>`, (name) => `<table><tbody><tr><th>${name}</th><td>1</td></tr></tbody></table>`];
+    const card = (content, more = "") => `<div className="card" onClick={open}${more}>${content}</div>`;
+    const keyed = ' role="button" tabIndex={0} onKeyDown={onKey}';
+    const P = (...rows) => ({ "P.tsx": page(...rows) });
+    const [C, Z, S, T, H] = ["a.css", "a.scss", "S.tsx", "c.ts", "a.html"].map((path) => (...parts) => ({ [path]: parts.join("") }));
+    const go = button("p-2 outline-none", "Go");
+    const cancel = button("p-2", "Cancel");
+    const carriers = {
+      // Everything that leaves the code as it is, and clean code.
+      "elements stay": [
+        ["one goes lower", P(bad, text), P(text, bad), false],
+        ["one is indented and wrapped", P(bad, text), P("<div>", `  ${bad}`, "</div>", text), false],
+        ["it is written on several lines", P(save(svg, ' className="p-2 outline-none"')), P('<button\n      id="save"\n      onClick={onSave}\n      className={"p-2 outline-none"}\n    >\n      <svg viewBox="0 0 24 24">\n        <path d="M5 5h14" />\n      </svg>\n    </button>'), false],
+        ["a comment in it", P(go), P('<button /* main */ className="p-2 outline-none">{/* label */}Go</button>'), false],
+        ["a clean one comes above", P(go), P(cancel, go), false],
+        ["a clean one with its source comes below", P(bad), P(bad, good), false],
+        ["a clean one with its tag comes below", P(`<button>${svg}</button>`), P(`<button>${svg}</button>`, "<button>Save</button>"), false],
+        ["a clean one is changed", P(bad, cancel), P(bad, button("p-4", "Close")), false],
+        ["a clean one goes", P(bad, cancel), P(bad), false],
+        ["one of two goes", P(bad, other), P(other), false],
+        ["it goes to a component of its own", P(bad, text), { ...P("<Pic />", text), "Pic.tsx": `export const Pic = () => ${bad};\n` }, false],
+        ["the same, after a return", P(go), { ...P("<Go />"), "Go.tsx": `export function Go() {\n  return ${go};\n}\n` }, false],
+        ["a function with one goes to a file of its own and is exported", { "L.jsx": `function Logo() { return ${bad}; }\nexport const L = Logo;\n` }, { "L.jsx": 'export { Logo as L } from "./Logo";\n', "Logo.jsx": `export function Logo() { return ${bad}; }\n` }, false],
+        ["two equal ones, and a heading comes above", P(bad, bad), P("<h2>Gallery</h2>", bad, bad), false],
+        ["a comment with a finding moves", { "a/X.jsx": readFileSync(fileURLToPath(new URL("../../tests/rules/a11y-click-events-have-key-events/invalid/eslint-disable-block-floor.jsx", HOOK_MODULE_URL)), "utf8") }, { "a/X.jsx": null, "b/X.jsx": "same" }, false],
+      ],
+      "elements change": [
+        ["another source", P(bad, text), P(other, text), true],
+        ["a class", P(bad), P('<img src="/a.png" className="rounded" />'), true],
+        ["a class, and a clean one comes above", P(go), P(cancel, button("p-4 outline-none", "Go")), true],
+        ["the text, and a clean one comes below", P(go), P(button("p-2 outline-none", "Submit"), cancel), true],
+        ["a type", P('<input name="q" type="text" />'), P('<input name="q" type="search" />'), true],
+        ["a handler", P(button("m-3 outline-none", "Send")), P('<button className="m-3 outline-none" onClick={send}>Send</button>'), true],
+        ["one of two equal ones", P(bad, bad), P("<h2>Gallery</h2>", bad, '<img src="/a.png" className="wide" />'), true],
+        ["another tag", P(go), P('<a href="/go" className="p-2 outline-none">Go</a>'), true],
+        ["it goes away", P(bad, text), P(text), false],
+        ["it is fixed and changed", P(go), P(button("p-4 focus-visible:ring-2", "Submit")), false],
+      ],
+      "elements are added": [
+        ["one is fixed, another one is added", P(bad, text), P(good, text, other), true],
+        ["the same, above it", P(text, bad), P(other, text, good), true],
+        ["a copy", P(bad, text), P(bad, text, bad), true],
+        ["one is deleted, another one is added", P(bad, text, text), P(text, text, other), true],
+        ["one is fixed with another source, and the next one looks more like it", P('<img className="hero big" src="/a.png" />'), P('<img src="/a.webp" alt="A" />', '<img className="hero big" src="/b.png" />'), true],
+        ["one is fixed, and one with its classes is added", P(go), P(button("p-4 focus-visible:ring-2", "Go"), button("p-2 outline-none", "Save")), true],
+        ["the same with a component", P(go.replaceAll("button", "Link")), P(button("p-4 focus-visible:ring-2", "Go").replaceAll("button", "Link"), button("p-2 outline-none", "Save").replaceAll("button", "Link")), true],
+        ["the clean one gets the defect, and the bad one goes", P(go, cancel), P(button("p-2 outline-none", "Cancel")), true],
+        ["it goes, and another one comes in another file", P(bad, text), { ...P(good, text), "Pic.tsx": `export const Pic = () => ${other};\n` }, true],
+        ["a label goes from one field to another", P('<input name="a" type="text" aria-label="Field" />', '<input name="b" type="text" />'), P('<input name="a" type="text" />', '<input name="b" type="text" aria-label="Field" />'), true],
+        ["a link without a name gets another icon", P('<a href="/x"><i className="a" /></a>'), P('<a href="/x"><i className="b" /></a>'), true],
+        // A name can come from the content.
+        ["one gets a text, another one without a name is added", P(save(svg), del("Delete")), P(save("Save"), share(svg), del("Delete")), true],
+        ["one gets a text, and another one loses it", P(save(svg), del("Delete")), P(save("Save"), del(svg)), true],
+        ["one goes, and another one loses its text", P(save(svg), del("Delete")), P(del(svg)), true],
+        ["the same with one tag", P(`<button>${svg}</button>`, "<button>Delete</button>"), P("<button>Save</button>", `<button>${svg.replace("5 5", "6 6")}</button>`), true],
+        ["the same with links", P(`<a href="/home">${svg}</a>`, '<a href="/cart">Cart</a>'), P('<a href="/home">Home</a>', `<a href="/cart">${svg}</a>`), true],
+        ["one gets an icon by another name", P(save('<i className="i-save" />')), P(save('<i className="i-disk" />')), true],
+      ],
+      // An element that holds others is known by its tag, unless the tag does not tell which one it is.
+      containers: [
+        ["a row in a table", P(table("a")), P(table("a").replace("</tbody>", "<tr><td>b</td><td>2</td></tr></tbody>")), false],
+        ["the text in a table", P(table("a")), P(table("b")), false],
+        ["a paragraph in a card", P(card("<h3>Hello</h3>")), P(card("<h3>Hello</h3><p>More</p>")), false],
+        ["a paragraph goes from a card", P(card("<h3>Hello</h3><p>More</p>")), P(card("<h3>Hello</h3>")), false],
+        ["another title in a card, and a clean one below", P(card("<h3>Hello</h3>")), P(card("<h3>Hi</h3>"), text), false],
+        ["the class of a card", P(card("<h3>Hello</h3>")), P(card("<h3>Hello</h3>").replace("card", "tile")), true],
+        ["the headers go from one table to another", P(table("a"), headed("b")), P(headed("a"), table("b")), true],
+        ["one gets headers, another one without is added", P(table("a")), P(headed("a"), table("b")), true],
+        ["a table with headers comes below", P(table("a")), P(table("a"), headed("b")), false],
+        ["one card is fixed, another one is added", P(card("<h3>Hello</h3>")), P(card("<h3>Hello</h3>", keyed), card("<h3>Bye</h3>")), true],
+        ["a field goes from a wrapper into another file", P('<div onClick={open}><input type="text" aria-label="Q" /></div>'), { ...P("<div onClick={open}><Q /></div>"), "Q.tsx": 'export const Q = () => <input type="text" aria-label="Q" />;\n' }, false],
+        ["a button with an icon is fixed, another one is added", P(button("p-2 outline-none", svg)), P(button("p-2", svg), button("p-2 outline-none", "Go")), true],
+        ["the same with a text in an element", P(button("p-2 outline-none", "<b>Go</b>")), P(button("p-2", "<b>Go now</b>"), button("p-2 outline-none", "<b>Save</b>")), true],
+        ["the title of a link that is a card", P('<a href="/x" className="outline-none"><h3>T</h3><p>a</p></a>'), P('<a href="/x" className="outline-none"><h3>T</h3><p>b</p></a>'), false],
+        ["a clean card loses its keys, and the bad one goes", P(card("<h3>Hello</h3>"), card("<h3>Bye</h3>", keyed)), P(card("<h3>Bye</h3>")), true],
+        ["two cards become three", P(card("<h3>a</h3>"), card("<h3>b</h3>")), P(card("<h3>a</h3>"), card("<h3>b</h3>"), card("<h3>c</h3>")), true],
+      ],
+      pages: [
+        ["the content of a page without a title", H(html("<p>x</p>", '<html lang="en"><head></head>')), H(html("<p>y</p><p>z</p>", '<html lang="en"><head><meta charset="utf-8"></head>')), false],
+        ["a class for a page without a language", H(html("<p>x</p>", "<html><head><title>T</title></head>")), H(html("<p>x</p>", '<html class="dark"><head><title>T</title></head>')), false],
+        ["a page loses its title", H(html("<p>x</p>")), H(html("<p>x</p>", '<html lang="en"><head></head>')), true],
+        ["a page gets a title and loses its language", H(html("<p>x</p>", '<html lang="en"><head></head>')), H(html("<p>x</p>", "<html><head><title>T</title></head>")), true],
+        ["a page without a title moves", H(html("<p>x</p>", '<html lang="en"><head></head>')), { "a.html": null, "b/a.html": "same" }, false],
+        ["another page without a title", H(html("<p>x</p>", '<html lang="en"><head></head>')), { ...H(html("<p>x</p>")), "b.html": html("<p>x</p>", '<html lang="en"><head></head>') }, true],
+        ["an old heading after another one", H(html("<h1>a</h1>\n<h3>b</h3>")), H(html("<h1>a</h1>\n<p>x</p>\n<h4>c</h4>")), false, { tier: "all" }],
+        ["one more heading skips a level", H(html("<h1>a</h1>\n<h3>b</h3>")), H(html("<h1>a</h1>\n<h3>b</h3>\n<h5>c</h5>")), true, { tier: "all" }],
+        ["the two elements with one id change places", H(html('<p id="a">x</p>\n<i id="a">y</i>')), H(html('<i id="a">y</i>\n<p id="a">x</p>')), false, { tier: "all" }],
+        ["another id is there twice", H(html('<p id="a">x</p>\n<i id="a">y</i>')), H(html('<p id="a">x</p>\n<i id="b">y</i>\n<b id="b">z</b>')), true, { tier: "all" }],
+      ],
+      "style rules stay": [
+        ["one goes lower", C(naked(".x"), css), C(css, naked(".x")), false],
+        ["it is written on one line", C(".x:focus {\n  outline: none;\n}\n"), C(".x:focus{outline:none}\n"), false],
+        ["a clean declaration beside it", C(naked(".x")), C(".x:focus { margin: 0; outline: none; }\n"), false],
+        ["a clean rule beside it", C(naked(".x")), C(naked(".x"), css), false],
+        ["a clean rule gets another name", C(naked(".x"), css), C(naked(".x"), css.replace("y", "z")), false],
+        ["a list is split", C(`.x:focus,\n.z:focus ${none}\n`), C(naked(".x"), naked(".z")), false],
+        ["two rules become one", C(naked(".x"), css, naked(".z")), C(`.x:focus, .z:focus ${none}\n`, css), false],
+        ["one of a list goes", C(`.x:focus, .z:focus ${none}\n`), C(naked(".z")), false],
+        [":is() is written out", C(naked(":is(.x, .z)")), C(naked(".x"), naked(".z")), false],
+        ["a nested rule is written out", Z(`.x { &:focus, .z:focus, > .q:focus, &:not(.on) .w:focus ${none} }\n`), Z(naked(".x"), naked(".x .z"), naked(".x>.q"), naked(".x:not(.on) .w")), false],
+        ["the same with @apply", Z(".x { > a { @apply px-2 outline-none; } }\n"), Z(".x > a { @apply px-2 outline-none; }\n"), false],
+        ["the same with a media query", Z(`.x { @media (min-width: 40rem) { &:focus ${none} } }\n`), Z(`@media (min-width:40rem) {\n  ${naked(".x")}}\n`), false],
+        ["the same with @at-root", Z(`.x { @at-root .z { &:focus ${none} } }\n`), Z(naked(".z")), false],
+        ["it goes to another file", C(naked(".x"), css), { ...C(css), "b.css": naked(".x") }, false],
+        ["in a Vue file", { "V.vue": vue(naked(".x")) }, { "V.vue": vue(css + `.x:focus\n${none}\n`) }, false],
+      ],
+      "style rules change": [
+        ["another name", C(naked(".x"), css), C(naked(".z"), css), true],
+        ["a narrower one", C(naked(".x")), C(naked(".x.on")), true],
+        ["another combinator", C(".x > a:focus { outline: none; }\n"), C(".x a:focus { outline: none; }\n"), true],
+        ["another value", C(naked(".x")), C(".x:focus { outline: 0; }\n"), true],
+        ["a media query around it", C(css, naked(".x")), C(css, `@media (min-width: 40rem) {\n  ${naked(".x")}}\n`), true],
+        ["one of a list gets another name", C(`.x:focus, .z:focus ${none}\n`), C(`.x:focus, .q:focus ${none}\n`), true],
+        ["the rule around it gets another name", Z(`.x { &:focus ${none} }\n`), Z(`.q { &:focus ${none} }\n`), true],
+      ],
+      "style rules are added": [
+        ["one is fixed, another one is added", C(naked(".x"), css), C(`.x:focus ${ring}\n`, css, naked(".z")), true],
+        ["a declaration goes, another selector gets one", C(naked(".x")), C(`.x:focus ${ink}\n`, naked(".z")), true],
+        ["a declaration goes and leaves an empty rule", C(naked(".x")), C(".x:focus { }\n", naked(".z")), true],
+        ["a selector gets the name of a clean one", C(naked(".x"), `.z ${ink}\n`), C(naked(".z"), `.z ${ink}\n`), true],
+        ["a selector list gets longer", C(naked("button")), C(`button:focus,\na:focus,\ninput:focus ${none}\n`), true],
+        ["the same inside :is()", C(naked(".x")), C(naked(":is(.x, .z)")), true],
+        ["the same with @apply", C(".x { @apply focus:outline-none; }\n"), C(".x, .z { @apply focus:outline-none; }\n"), true],
+        ["the same for the rule around it", Z(`.x { &:focus ${none} }\n`), Z(`.x, .z { &:focus ${none} }\n`), true],
+        ["a list is split, and one more is added", C(`.x:focus, .z:focus ${none}\n`), C(naked(".x"), naked(".z"), naked(".q")), true],
+        ["a clean selector takes the place of one in a list", C(`.x:focus, .z:focus ${none}\n.q:focus ${ink}\n`), C(`.x:focus, .q:focus ${none}\n`), true],
+        ["the bodies of two rules are swapped", Z(`.x {\n  &:focus ${none}\n}\n.z ${ink}\n`), Z(`.x ${ink}\n.z {\n  &:focus ${none}\n}\n`), true],
+        ["with a combinator", Z(".card {\n  > .link {\n    outline: none;\n  }\n}\n"), Z(".card {\n  > .link {\n    outline: 2px solid red;\n  }\n  > .btn {\n    outline: none;\n  }\n}\n"), true],
+        ["with :not()", C(`.nav:not(.open) .link ${none}\n`), C(`.nav:not(.open) .link ${ring}\n.nav:not(.open) .btn ${none}\n`), true],
+        ["with :deep()", { "V.vue": vue(`.a :deep(.link) ${none}\n`) }, { "V.vue": vue(`.a :deep(.link) ${ring}\n.a :deep(.btn) ${none}\n`) }, true],
+        ["with @at-root", Z(`.a { @at-root .z { &:focus ${none} } }\n`), Z(`.a { @at-root .z { &:focus ${ring} &:active ${none} } }\n`), true],
+        ["one is deleted, and a clean rule gets it", Z(naked(".chip"), `.nav { > a ${ink} }\n`), Z(".nav { > a { color: inherit; outline: none; } }\n"), true],
+        ["in the SCSS of a Vue file", { "V.vue": vue(`.x { &:focus ${none} }\n.z ${ink}\n`, 'lang="scss"') }, { "V.vue": vue(`.x ${ink}\n.z { &:focus ${none} }\n`, 'lang="scss"') }, true],
+      ],
+      "CSS-in-JS": [
+        ["two components change places", S(styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"])), S(styled(["B", "a", "color: inherit;"], ["A", "button", `&:focus ${none}`])), false],
+        ["what is filled in beside it", S(styled(["A", "button", "color: ${(p) => p.a};\n  &:focus { outline: none; }"])), S(styled(["A", "button", "color: ${({ t }) => t.b};\n  &:focus { outline: none; }"])), false],
+        ["an object is written on several lines", S('const s = css({ a: { "&:focus": { outline: "none" } } });\n'), S("const s = css({\n  a: {\n    '&:focus': {\n      outline: 'none',\n    },\n  },\n});\n"), false],
+        ["a component goes to another file", S(styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"])), { ...S(styled(["B", "a", "color: inherit;"])), "A.tsx": styled(["A", "button", `&:focus ${none}`]).replace("export ", "") }, false],
+        ["a list in <style jsx> is split", P("<style jsx>{`", `.x:focus, .z:focus ${none}`, "`}</style>"), P("<style jsx>{`", naked(".x") + naked(".z"), "`}</style>"), false],
+        ["a longer list in <style jsx>", P("<style jsx>{`", naked(".x"), "`}</style>"), P("<style jsx>{`", `.x:focus, .z:focus ${none}`, "`}</style>"), true],
+        ["another name", S(styled(["A", "button", `&:focus ${none}`])), S(styled(["C", "button", `&:focus ${none}`])), true],
+        ["a longer list", S(styled(["A", "button", `&:focus ${none}`])), S(styled(["A", "button", `&:focus,\n  a:focus ${none}`])), true],
+        ["a longer list in an object", S('const s = css({ "&:focus": { outline: "none" } });\n'), S('const s = css({ "&:focus, & b:focus": { outline: "none" } });\n'), true],
+        ["a longer list in the style object of an element", P(`<a href="/" sx={{ "&:focus": { outline: "none" } }}>x</a>`), P(`<a href="/" sx={{ "&:focus, & b:focus": { outline: "none" } }}>x</a>`), true],
+        ["the bodies of two components are swapped", S(styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"])), S(styled(["A", "button", "color: inherit;"], ["B", "a", `&:focus ${none}`])), true],
+        ["the same without a rule around it", S(styled(["A", "button", "outline: none;"], ["B", "a", "color: inherit;"])), S(styled(["A", "button", "color: inherit;"], ["B", "a", "outline: none;"])), true],
+        ["one component is fixed, and a new one gets it", S(styled(["A", "button", `&:focus ${none}`])), S(styled(["A", "button", "color: inherit;"], ["B", "a", `&:focus ${none}`])), true],
+        ["the same with a type over several lines", S(styled(["A", "button<{\n  on: string;\n}>", `&:focus ${none}`], ["B", "a<{\n  on: string;\n}>", "color: inherit;"])), S(styled(["A", "button<{\n  on: string;\n}>", "color: inherit;"], ["B", "a<{\n  on: string;\n}>", `&:focus ${none}`])), true],
+        ["the same in functions that give an object", S('const A = styled.button(({ t }) => ({ "&:focus": { outline: "none" } }));\nconst B = styled.a(({ t }) => ({ color: "inherit" }));\n'), S('const A = styled.button(({ t }) => ({ color: "inherit" }));\nconst B = styled.a(({ t }) => ({ "&:focus": { outline: "none" } }));\n'), true],
+        ["the same between two keys", S('const s = css({ a: { "&:focus": { outline: "none" } }, b: { color: "inherit" } });\n'), S('const s = css({ a: { color: "inherit" }, b: { "&:focus": { outline: "none" } } });\n'), true],
+        ["the same with a combinator", S(styled(["A", "nav", `.chip:focus ${none}\n  > a ${ink}`])), S(styled(["A", "nav", "> a { color: inherit; outline: none; }"])), true],
+      ],
+      "class strings": [
+        ["cn() on several lines", T('const input = cn("px-2 outline-none", className);\n'), T('const input = cn(\n  "px-2 outline-none",\n  className,\n);\n'), false],
+        ["cva() on several lines", T('const b = cva("inline-flex outline-none", { variants: { size: { sm: "h-8" } } });\n'), T('const b = cva(\n  "inline-flex outline-none",\n  {\n    variants: {\n      size: { sm: "h-8", lg: "h-10" },\n    },\n  },\n);\n'), false],
+        ["cva() on one line again", T('const b = cva(\n  "inline-flex outline-none",\n  { variants: {} },\n);\n'), T('const b = cva("inline-flex outline-none", { variants: {} });\n'), false],
+        ["tv() with the string on the next line", T('const t = tv({ base: "inline-flex outline-none" });\n'), T('const t = tv({\n  base:\n    "inline-flex outline-none",\n});\n'), false],
+        ["clsx() with a condition", T('const c = clsx(on ? "p-2 outline-none" : "p-2", more);\n'), T("const c = clsx(\n  on\n    ? 'p-2 outline-none'\n    : 'p-3',\n  more,\n);\n"), false],
+        ["a function that is broken after its arrow", T('const c = (x) => cn("p-2 outline-none", x);\n'), T('const c = (x) =>\n  cn("p-2 outline-none", x);\n'), false],
+        ["a string goes to a file of its own", { ...T('const c = cn("p-2 outline-none");\nconst d = 1;\n') }, { ...T("const d = 1;\n"), "d.ts": 'export const c = cn("p-2 outline-none");\n' }, false],
+        ["another class in the string", T('const c = cn("px-2 outline-none", x);\n'), T('const c = cn("px-4 outline-none", x);\n'), true],
+        ["another name", T('const c = cn("px-2 outline-none", x);\n'), T('const d = cn("px-2 outline-none", x);\n'), true],
+        ["one is fixed, and the next one gets it", T('const c = cn("p-2 outline-none");\nconst d = cn("p-2");\n'), T('const c = cn("p-2");\nconst d = cn("p-2 outline-none");\n'), true],
+        ["the same between two keys", T('const c = tv({ slots: { a: "p-2 outline-none", b: "p-2" } });\n'), T('const c = tv({ slots: { a: "p-2", b: "p-2 outline-none" } });\n'), true],
+      ],
+      // R14-agent-51: a list has the finding for the selectors without a focus style of their own.
+      "a focus style goes": [
+        ["from one of a list", C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n`), C(`.a:focus, .b:focus ${none}\n`), true],
+        ["from one to the other", C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n`), C(`.a:focus, .b:focus ${none}\n.b:focus-visible ${ring}\n`), true],
+        ["one of two gets one", C(`.a:focus, .b:focus ${none}\n`), C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n`), false],
+        ["the selector with one leaves the list", C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n`), C(`.b:focus ${none}\n.a:focus-visible ${ring}\n`), false],
+        ["a selector with one comes to the list", C(`.b:focus ${none}\n.a:focus-visible ${ring}\n`), C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n`), false],
+        ["a selector with one of another kind comes", C(`.b:focus ${none}\n`), C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n.b:focus::after { content: ""; border: 2px solid red; }\n`), false],
+        ["from one whose neighbour has one of another kind", C(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n.b:focus::after { content: ""; border: 2px solid red; }\n.c:focus ${none}\n`), C(`.a:focus, .b:focus ${none}\n.b:focus::after { content: ""; border: 2px solid red; }\n.c:focus ${none}\n`), true],
+        ["from one in :is()", C(`:is(.a, .b):focus ${none}\n.a:focus-visible ${ring}\n`), C(`:is(.a, .b):focus ${none}\n`), true],
+        ["from one in :where()", C(`:where(.a, .b):focus ${none}\n.a:focus-visible ${ring}\n`), C(`:where(.a, .b):focus ${none}\n`), true],
+        ["from one in :where(), above it", C(`.a:focus-visible ${ring}\n:where(.a, .b):focus ${none}\n`), C(`:where(.a, .b):focus ${none}\n`), true],
+        ["a :where() is written out", C(`:where(.a, .b):focus ${none}\n`), C(`.a:focus, .b:focus ${none}\n`), false],
+        ["an :is() comes that is stronger than the focus style", C(`.x:focus ${none}\n`), C(`.x:focus ${none}\n:is(#a, b):focus ${none}\n#a:focus-visible ${ring}\nb:focus-visible ${ring}\n`), true],
+        ["one of two in :is() gets one", C(`:is(.a, .b):focus ${none}\n`), C(`:is(.a, .b):focus ${none}\n.a:focus-visible ${ring}\n`), false],
+        ["from one in an :is() in a :where()", C(`:where(:is(.a, .b), .c):focus ${none}\n.a:focus-visible ${ring}\n`), C(`:where(:is(.a, .b), .c):focus ${none}\n`), true],
+        ["from one with @apply", C(".a, .b { @apply px-2 outline-none; }\n.a:focus-visible { @apply ring-2; }\n"), C(".a, .b { @apply px-2 outline-none; }\n"), true],
+        ["from one whose ring another declaration hides", C(".a, .b { @apply outline-none focus-visible:ring-2; box-shadow: none !important; }\n.a:focus-visible { outline: 2px solid red !important; }\n"), C(".a, .b { @apply outline-none focus-visible:ring-2; box-shadow: none !important; }\n"), true],
+        ["from one in a template value", S(styled(["A", "nav", `& a:focus, & b:focus { outline: \${(p) => (p.x ? "none" : "0")}; }\n  & a:focus-visible ${ring}`])), S(styled(["A", "nav", '& a:focus, & b:focus { outline: ${(p) => (p.x ? "none" : "0")}; }'])), true],
+        ["one of a long nested list goes", ...[9, 8].map((n) => C(`${Array.from({ length: n }, (_, i) => `.p${i}`).join(", ")} {\n  .q, .r, .s, .t {\n    &:focus, &:active ${none}\n  }\n}\n`)), false],
+        ["a selector without the finding changes", C(".js .a.reveal, .b.reveal { opacity: 0; }\n"), C(".js .c.reveal, .b.reveal { opacity: 0; }\n"), false],
+        ["the same, for a cursor", C(".a, .b:disabled { cursor: pointer; }\n"), C(".c, .b:disabled { cursor: pointer; }\n"), false, { tier: "all" }],
+        ["from one in a nested rule", Z(`.a, .b {\n  &:focus ${none}\n}\n.a { &:focus-visible ${ring} }\n`), Z(`.a, .b {\n  &:focus ${none}\n}\n`), true],
+        ["from one in a Vue file", { "V.vue": vue(`.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n`) }, { "V.vue": vue(`.a:focus, .b:focus ${none}\n`) }, true],
+        ["from one in a component", S(styled(["A", "nav", `& a:focus, & b:focus ${none}\n  & a:focus-visible ${ring}`])), S(styled(["A", "nav", `& a:focus, & b:focus ${none}`])), true],
+        ["from one in an object", S('const s = css({ "& a:focus, & b:focus": { outline: "none" }, "& a:focus-visible": { outline: "2px solid red" } });\n'), S('const s = css({ "& a:focus, & b:focus": { outline: "none" } });\n'), true],
+        ["from one, in another file of the patch", { ...C(`.a, .b ${none}\n`), "b.css": `.a:focus-visible ${ring}\n` }, { ...C(`.a, .b ${none}\n.y ${ink}\n`), "b.css": css }, true, { dsCss: [join(dir, "b.css")] }],
+        ["from the class of an element", H(html(`<style>.a:focus-visible ${ring}</style>\n<button class="a outline-none">A</button>\n<button class="b outline-none">B</button>`)), H(html('<button class="a outline-none">A</button>\n<button class="b outline-none">B</button>')), true],
+        ["from one element to another", H(html(`<style>.a:focus-visible ${ring}</style>\n<button class="a outline-none">A</button>\n<button class="b outline-none">B</button>`)), H(html(`<style>.b:focus-visible ${ring}</style>\n<button class="a outline-none">A</button>\n<button class="b outline-none">B</button>`)), true],
+        ["from the classes of one element to another", P(button("outline-none focus-visible:ring-2", "A"), button("outline-none", "B")), P(button("outline-none", "A"), button("outline-none focus-visible:ring-2", "B")), true],
+        ["the disabled style of one of a list", C(".btn-a:hover, .btn-b:hover { color: red; }\n.btn-a:disabled:hover { color: gray; }\n.btn-b:disabled { cursor: default; }\n"), C(".btn-a:hover, .btn-b:hover { color: red; }\n.btn-a:disabled { cursor: default; }\n.btn-b:disabled { cursor: default; }\n"), true],
+        ["the :focus-visible of one of a list", C(`.a:focus, .b:focus ${ring}\n.a:focus-visible ${ring}\n`), C(`.a:focus, .b:focus ${ring}\n`), true, { tier: "all" }],
+      ],
+      // An old Reflex finding does not stand for a Floor finding.
+      tiers: [["a story becomes a component", { "a/Card.stories.tsx": page(bad), "dsaf.config.json": '{"lowerStoryFloor":true}' }, { "a/Card.stories.tsx": null, "a/Card.tsx": "same" }, true, { tier: "all" }]],
+    };
     const lines = (sign, s) => s.trimEnd().split("\n").map((l) => sign + l);
     const answer = (tool, input, options = {}) => runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: tool, tool_input: input }), { gate: "pre-edit", fileTimeoutMs: 0, ...options });
-    for (const [name, before, after, isDenied, options] of [
-      ["one is fixed, another one is added", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text, other) }, true],
-      ["the same, above it", { "P.tsx": page(text, bad) }, { "P.tsx": page(other, text, good) }, true],
-      ["one is fixed, a copy of it is added", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text, bad) }, true],
-      ["one is fixed with another source, and the next one looks more like it", { "P.tsx": page('<img className="hero big" src="/a.png" />') }, { "P.tsx": page('<img src="/a.webp" alt="A" />', '<img className="hero big" src="/b.png" />') }, true],
-      ["one is deleted, another one is added", { "P.tsx": page(bad, text, text) }, { "P.tsx": page(text, text, other) }, true],
-      ["one selector is fixed, another one is added", { "a.css": `${naked(".x")}${css}` }, { "a.css": `.x:focus { outline: 2px solid var(--ring); }\n${css}${naked(".z")}` }, true],
-      ["a declaration goes, another selector gets one", { "a.css": naked(".x") }, { "a.css": `.x:focus { color: inherit; }\n${naked(".z")}` }, true],
-      ["a declaration goes and leaves an empty rule, another selector gets one", { "a.css": naked(".x") }, { "a.css": `.x:focus { }\n${naked(".z")}` }, true],
-      ["one is taken out, another one with the same text in it comes above", { "P.tsx": page("<hr />", '<button className="outline-none">Go</button>') }, { "P.tsx": page('<button className="p-4 outline-none" type="submit">Go</button>', "<hr />") }, true],
-      ["it stands lower", { "P.tsx": page(bad, text) }, { "P.tsx": page(text, bad) }, false],
-      ["it is indented and wrapped", { "P.tsx": page(bad, text) }, { "P.tsx": page("<div>", `  ${bad}`, "</div>", text) }, false],
-      ["its source changes", { "P.tsx": page(bad, text) }, { "P.tsx": page(other, text) }, false],
-      ["a selector gets another name", { "a.css": `${naked(".x")}${css}` }, { "a.css": `${naked(".z")}${css}` }, false],
-      ["a selector gets another name, with others beside it", { "a.css": `${naked(".x")}.x { color: inherit; }\n${naked(".q")}` }, { "a.css": `${naked(".z")}.z { color: inherit; }\n${naked(".q")}` }, false],
-      ["a rule goes into a media query", { "a.css": `${css}${naked(".x")}` }, { "a.css": `${css}@media (min-width: 40rem) {\n  ${naked(".x")}}\n` }, false],
-      ["a clean element is added beside it", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, bad, text) }, false],
-      // The rest of the line of an element is not a part of it.
-      ["it goes to a component of its own", { "P.tsx": page(bad, text) }, { "P.tsx": page("<Pic />", text), "Pic.tsx": `export const Pic = () => ${bad};\n` }, false],
-      ["the same, after a return", { "P.tsx": page('<button className="outline-none">Go</button>') }, { "P.tsx": page("<Go />"), "Go.tsx": 'export function Go() {\n  return <button className="outline-none">Go</button>;\n}\n' }, false],
-      ["it goes, and another one comes in another file", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text), "Pic.tsx": `export const Pic = () => ${other};\n` }, true],
-      ["a comment with a finding moves", { "a/X.jsx": readFileSync(fileURLToPath(new URL("../../tests/rules/a11y-click-events-have-key-events/invalid/eslint-disable-block-floor.jsx", HOOK_MODULE_URL)), "utf8") }, { "a/X.jsx": null, "b/X.jsx": "same" }, false],
-      // R14-agent-41: a finding about a selector counts for each selector of the list.
-      ["a selector list gets longer", { "a.css": naked("button") }, { "a.css": `button:focus,\na:focus,\ninput:focus ${none}\n` }, true],
-      ["the same inside :is()", { "a.css": naked(".x") }, { "a.css": naked(":is(.x, .z)") }, true],
-      ["the same with @apply", { "a.css": ".x { @apply focus:outline-none; }\n" }, { "a.css": ".x, .z { @apply focus:outline-none; }\n" }, true],
-      ["the same for the rule around it", { "a.scss": `.x { &:focus ${none} }\n` }, { "a.scss": `.x, .z { &:focus ${none} }\n` }, true],
-      ["the same in a CSS literal", { "S.tsx": styled(["A", "button", `&:focus ${none}`]) }, { "S.tsx": styled(["A", "button", `&:focus,\n  a:focus ${none}`]) }, true],
-      ["the same in a style object of an element", { "P.tsx": page(`<a href="/" sx={{ "&:focus": { outline: "none" } }}>x</a>`) }, { "P.tsx": page(`<a href="/" sx={{ "&:focus, & b:focus": { outline: "none" } }}>x</a>`) }, true],
-      ["a list is split, and one more is added", { "a.css": `.x:focus, .z:focus ${none}\n` }, { "a.css": naked(".x") + naked(".z") + naked(".q") }, true],
-      ["a clean selector takes the place of one in a list", { "a.css": `.x:focus, .z:focus ${none}\n.q:focus { color: inherit; }\n` }, { "a.css": `.x:focus, .q:focus ${none}\n` }, true],
-      ["a selector list is split", { "a.css": `.x:focus,\n.z:focus ${none}\n` }, { "a.css": naked(".x") + naked(".z") }, false],
-      ["two rules become one", { "a.css": naked(".x") + css + naked(".z") }, { "a.css": `.x:focus, .z:focus ${none}\n${css}` }, false],
-      ["one of a list gets another name", { "a.css": `.x:focus, .z:focus ${none}\n` }, { "a.css": `.x:focus, .q:focus ${none}\n` }, false],
-      ["a selector gets the name of a class that is there", { "a.css": `${naked(".x")}.z { color: inherit; }\n` }, { "a.css": `${naked(".z")}.z { color: inherit; }\n` }, true],
-      ["a selector gets narrower", { "a.css": `${naked(".x")}.x.on { color: inherit; }\n` }, { "a.css": `${naked(".x.on")}.x.on { color: inherit; }\n` }, false],
-      ["a nested rule is written out", { "a.scss": `.x { &:focus, .z:focus ${none} }\n` }, { "a.scss": naked(".x") + naked(".x .z") }, false],
-      // R14-agent-42: a declaration stays with its component.
-      ["the bodies of two styled components are swapped", { "S.tsx": styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, { "S.tsx": styled(["A", "button", "color: inherit;"], ["B", "a", `&:focus ${none}`]) }, true],
-      ["one component is fixed, and a new one gets it", { "S.tsx": styled(["A", "button", `&:focus ${none}`]) }, { "S.tsx": styled(["A", "button", "color: inherit;"], ["B", "a", `&:focus ${none}`]) }, true],
-      ["the same with attributes", { "S.tsx": styled(["A", "button.attrs({ type: 'x' })", `&:focus ${none}`], ["B", "a.attrs({ type: 'x' })", "color: inherit;"]) }, { "S.tsx": styled(["A", "button.attrs({ type: 'x' })", "color: inherit;"], ["B", "a.attrs({ type: 'x' })", `&:focus ${none}`]) }, true],
-      ["the same with a type over several lines", { "S.tsx": styled(["A", "button<{\n  on: string;\n}>", `&:focus ${none}`], ["B", "a<{\n  on: string;\n}>", "color: inherit;"]) }, { "S.tsx": styled(["A", "button<{\n  on: string;\n}>", "color: inherit;"], ["B", "a<{\n  on: string;\n}>", `&:focus ${none}`]) }, true],
-      ["the same in functions that give an object", { "S.tsx": 'const A = styled.button(({ t }) => ({ "&:focus": { outline: "none" } }));\nconst B = styled.a(({ t }) => ({ color: "inherit" }));\n' }, { "S.tsx": 'const A = styled.button(({ t }) => ({ color: "inherit" }));\nconst B = styled.a(({ t }) => ({ "&:focus": { outline: "none" } }));\n' }, true],
-      ["the same between two keys of a style object", { "S.tsx": 'const s = css({ a: { "&:focus": { outline: "none" } }, b: { color: "inherit" } });\n' }, { "S.tsx": 'const s = css({ a: { color: "inherit" }, b: { "&:focus": { outline: "none" } } });\n' }, true],
-      ["the same between two nested rules", { "a.scss": `.x {\n  &:focus ${none}\n}\n.z {\n  color: inherit;\n}\n` }, { "a.scss": `.x {\n  color: inherit;\n}\n.z {\n  &:focus ${none}\n}\n` }, true],
-      ["two styled components change places", { "S.tsx": styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, { "S.tsx": styled(["B", "a", "color: inherit;"], ["A", "button", `&:focus ${none}`]) }, false],
-      ["a styled component gets another name", { "S.tsx": styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, { "S.tsx": styled(["C", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, false],
-      // R14-agent-43: a clean element beside a bad one that changes adds nothing; one that takes its place does.
-      ["a class changes, a clean one comes above", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page(button("p-2", "Cancel"), button("p-4 outline-none", "Go")) }, false],
-      ["the text changes, a clean one comes below", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page(button("p-2 outline-none", "Submit"), button("p-2", "Cancel")) }, false],
-      ["an image gets a class, a clean one comes above", { "P.tsx": page(bad) }, { "P.tsx": page('<img src="/logo.svg" alt="Acme" />', '<img src="/a.png" className="rounded" />') }, false],
-      ["an input gets another type, a clean one comes below", { "P.tsx": page('<input name="q" type="text" />') }, { "P.tsx": page('<input name="q" type="search" />', '<input name="r" type="text" aria-label="R" />') }, false],
-      ["the text changes in a new wrapper, a clean one comes above", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page("<div>", button("p-2", "Cancel"), button("p-2 outline-none", "Save"), "</div>") }, false],
-      ["a clean one above it goes, and it gets a handler", { "P.tsx": page(button("p-3", "Open"), button("m-3 outline-none", "Send")) }, { "P.tsx": page('<button className="m-3 outline-none" onClick={send}>Send</button>') }, false],
-      ["two labelled fields change places in their label", { "P.tsx": page('<input name="a" type="text" aria-label="Field" />', '<input name="b" type="text" />') }, { "P.tsx": page('<input name="a" type="text" />', '<input name="b" type="text" aria-label="Field" />') }, true],
-      ["both change, and only the clean one keeps a class", { "P.tsx": page('<img src="/a.png" className="hero" />', '<img src="/b.png" className="hero" alt="B" />') }, { "P.tsx": page('<img src="/c.png" className="wide" />', '<img src="/b.png" className="hero" alt="B" width="9" />') }, false],
-      ["one is fixed, and one with its classes is added", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page(button("p-4 focus-visible:ring-2", "Go"), button("p-2 outline-none", "Save")) }, true],
-      ["the clean one gets the defect, and the bad one goes", { "P.tsx": page(button("p-2 outline-none", "Go"), button("p-2", "Cancel")) }, { "P.tsx": page(button("p-2 outline-none", "Cancel")) }, true],
-      // An old Reflex finding does not excuse a Floor finding.
-      ["a story becomes a component", { "a/Card.stories.tsx": page(bad), "dsaf.config.json": '{"lowerStoryFloor":true}' }, { "a/Card.stories.tsx": null, "a/Card.tsx": "same" }, true, { tier: "all" }],
-    ]) {
-      const [path] = Object.keys(before);
-      const next = Object.fromEntries(Object.entries(after).map(([p, s]) => [p, s === "same" ? before[path] : s]));
-      for (const [p, s] of Object.entries(before)) {
-        mkdirSync(dirname(join(dir, p)), { recursive: true });
-        writeFileSync(join(dir, p), s);
+    const told = (out) => out.hookSpecificOutput?.additionalContext ?? "";
+    const wrong = [];
+    for (const [carrier, rows] of Object.entries(carriers)) {
+      for (const [name, before, after, isDenied, options] of rows) {
+        const [path] = Object.keys(before);
+        const next = Object.fromEntries(Object.entries(after).map(([p, s]) => [p, s === "same" ? before[path] : s]));
+        for (const [p, s] of Object.entries(before)) {
+          mkdirSync(dirname(join(dir, p)), { recursive: true });
+          writeFileSync(join(dir, p), s);
+        }
+        if (told(answer("Write", { file_path: join(dir, "new", path), content: before[path] }, options)) === "" && !/loses its title/.test(name)) wrong.push(`${carrier}: ${name}: no finding before the edit`);
+        const patch = Object.entries(next).flatMap(([p, s]) => (s === null ? [`*** Delete File: ${p}`] : before[p] !== undefined ? [`*** Update File: ${p}`, "@@", ...lines("-", before[p]), ...lines("+", s)] : [`*** Add File: ${p}`, ...lines("+", s)]));
+        const answers = { Codex: answer("apply_patch", { command: ["*** Begin Patch", ...patch, "*** End Patch"].join("\n") }, options) };
+        if (Object.keys(next).length === 1) {
+          const file_path = join(dir, path);
+          const edit = { old_string: before[path], new_string: next[path] };
+          Object.assign(answers, { Write: answer("Write", { file_path, content: next[path] }, options), Edit: answer("Edit", { file_path, ...edit }, options), MultiEdit: answer("MultiEdit", { file_path, edits: [edit] }, options) });
+        }
+        for (const [tool, out] of Object.entries(answers)) if ((told(out) !== "") !== isDenied) wrong.push(`${carrier}: ${tool}: ${name}: ${told(out) || "passes"}`);
+        for (const p of Object.keys(before)) rmSync(join(dir, p));
       }
-      const patch = Object.entries(next).flatMap(([p, s]) => (s === null ? [`*** Delete File: ${p}`] : before[p] !== undefined ? [`*** Update File: ${p}`, "@@", ...lines("-", before[p]), ...lines("+", s)] : [`*** Add File: ${p}`, ...lines("+", s)]));
-      const answers = { Codex: answer("apply_patch", { command: ["*** Begin Patch", ...patch, "*** End Patch"].join("\n") }, options) };
-      if (Object.keys(next).length === 1) {
-        const file_path = join(dir, path);
-        const edit = { old_string: before[path], new_string: next[path] };
-        Object.assign(answers, { Write: answer("Write", { file_path, content: next[path] }, options), Edit: answer("Edit", { file_path, ...edit }, options), MultiEdit: answer("MultiEdit", { file_path, edits: [edit] }, options) });
-      }
-      for (const [tool, out] of Object.entries(answers)) assert.equal(out.hookSpecificOutput?.permissionDecision === "deny", isDenied, `R14-agent-37: ${tool}: ${name}: ${JSON.stringify(out)}`);
-      rmSync(join(dir, path));
-      if (before["dsaf.config.json"]) rmSync(join(dir, "dsaf.config.json"));
     }
+    assert.deepEqual(wrong, [], "R14-agent-46");
 
-    // The same for every fixture with a finding, with edits made up from a seed: one that adds nothing adds no finding, and one that
-    // adds a defect adds one, whatever else it fixes. `DSAF_FUZZ_SEED` takes another seed.
+    // R14-agent-51: a list has no finding when each of its selectors has a focus style, of whatever kind.
+    const kinds = `.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n.b:focus::after { content: ""; border: 2px solid red; }\n`;
+    assert.deepEqual([kinds, kinds.replace(/^.a.*$/gm, (rule) => (rule.includes("visible") ? "" : rule))].map((css) => scanUiContent(css, "k.css").counts.floor), [0, 1], "R14-agent-51");
+
+    // The parts of a selector with several lists multiply: that ends at 1024 branches.
+    assert.equal(selectorBranches(Array.from({ length: 6 }, (_, n) => `:is(${Array.from({ length: 30 }, (_, i) => `.c${n}-${i}`)})`).join(" ")).length, 900, "R14-agent-51");
+
+    // R14-agent-47: for code that can be changed code the answer names the element and says what to do.
+    writeFileSync(join(dir, "P.tsx"), page(bad));
+    const said = [[other], [bad, '<input name="q" />']].map((rows) => told(answer("Write", { file_path: join(dir, "P.tsx"), content: page(...rows) })));
+    assert.match(said[0], /a11y-image-alt \(line 3\): .* In: <img src="\/chart\.png" \/>\n[^]*already had dsaf\/a11y-image-alt [^]*fix it in the same edit, or leave it as it is, or waive it/, "R14-agent-47");
+    assert.match(said[1], /a11y-label \(line 4\): /, "R14-agent-47");
+    assert.doesNotMatch(said[1], / In: |already had/, "R14-agent-47");
+    rmSync(join(dir, "P.tsx"));
+
+    // R14-agent-48: random edits of random files. The model knows the form of every defect, so it knows the answer. Each side is
+    // written in a layout of its own. `DSAF_FUZZ_SEED` takes another seed.
     const seed = Number(process.env.DSAF_FUZZ_SEED ?? 1);
     let state = seed;
     const random = (n) => Math.floor(((state = (Math.imul(state, 1103515245) + 12345) >>> 0) / 2 ** 32) * n);
-    const isSheet = (name) => /\.(?:css|scss|less)$/.test(name);
+    const pick = (list) => list[random(list.length)];
     const scan = (origin, content) => ({ origin, text: content, findings: runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_input: { file_path: join(dir, origin), content } }), { raw: true, gate: "pre-edit", tier: "all", fileTimeoutMs: 0 }).findings ?? [] });
-    const countOf = (files) => files.flatMap((f) => f.findings).reduce((all, f) => all.set(`${f.ruleId} ${f.tier}`, (all.get(`${f.ruleId} ${f.tier}`) ?? 0) + 1), new Map());
+    let id = 0;
+    const word = () => `${pick(["go", "save", "send", "open"])}${id++}`;
+    const gap = () => pick([" ", "\n      "]);
+    const Q = () => pick(["'", '"']);
+    // For each kind of file: `make` an item, `change` it, and `print` it; `forms`: those of its defect.
+    const models = {
+      "R.tsx": {
+        make: () => ({ tag: pick(["button", "a", "img", "input", "icon", "Link"]), cls: `p-${random(3)}`, on: "", text: word() }),
+        change: (x) => Object.assign(x, pick([{ cls: `m-${id++}` }, { on: word() }, { text: word() }])),
+        print: ({ tag, cls, on, text: t, bad: isBad }) => {
+          const attributes = (list) => list.filter(Boolean).map((a) => gap() + a).join("") + pick(["", "\n    "]);
+          const handler = on && (tag === "img" ? `data-on="${on}"` : `onClick={${on}}`);
+          if (tag === "img") return `<img${attributes([`className="${cls}"`, `src="/${t}.png"`, handler, !isBad && 'alt="A picture"'])}/>`;
+          if (tag === "input") return `<input${attributes([`className=${pick([`"${cls}"`, `{"${cls}"}`])}`, `name="${t}"`, handler, !isBad && 'aria-label="Field"'])} />`;
+          const [name, look, content] = tag === "icon" ? ["button", cls, isBad ? `<svg viewBox="0 0 9 9">${gap()}<path d="${t}"${pick([" ", ""])}/></svg>` : t] : [tag, `${cls} ${isBad ? "outline-none" : "focus-visible:ring-2"}`, t];
+          return `<${name}${attributes([`className="${look}"`, handler, name !== "button" && 'href="/x"'])}>${pick(["", "\n        "])}${content}${pick(["", "\n      "])}</${name}>`;
+        },
+        forms: (x) => [[x.tag, x.cls, x.on, x.text]],
+        file: (parts) => `export const P = () => (\n  <main>\n${parts.map((p) => (random(4) === 0 ? `    <section>\n      ${p}\n    </section>` : `    ${p}`)).join("\n")}\n  </main>\n);\n`,
+      },
+      ...Object.fromEntries(["R.css", "R.scss", "R.vue"].map((name) => [name, {
+        make: () => ({ list: Array.from({ length: 1 + random(3) }, () => [`.${word()}`, pick(["", " ", ">", ":not(.on) ", "+"]), `.${word()}`, random(4) === 0]), value: "none", media: 0 }),
+        change: (x) => pick([() => (pick(x.list)[2] = `.${word()}`), () => (pick(x.list)[0] = `.${word()}`), () => (x.value = x.value === "none" ? "0" : "none"), () => (x.media ^= 1), () => x.list.push([".q", " ", `.${word()}`, false]), () => x.list.length > 1 && x.list.pop()])(),
+        cover: (x) => { const one = pick(x.list); one[3] = !one[3]; },
+        print: ({ list, value, media, bad: isBad }) => {
+          const body = pick([[`margin: 0;`], []]).concat(isBad ? `outline: ${value};` : "color: inherit;", pick([[], ["padding: 0;"]]));
+          const rule = (head) => `${head}${pick([" ", ""])}{${gap()}${body.join(gap())}${gap()}}`;
+          const flatOne = ([up, by, x]) => `${up}${by === ">" || by === "+" ? pick([by, ` ${by} `]) : by}${x}:focus`;
+          const nested = ([up, by, x]) => `${up} { ${rule(`${by === "" ? "&" : by.startsWith(":") ? `&${by}` : by === " " ? "" : `${by}${pick(["", " "])}`}${x}:focus`)} }`;
+          const isSplit = random(3) === 0;
+          const wrap = (s) => (media ? `@media (min-width:${pick(["", " "])}40rem) {\n${s}\n}` : s);
+          return (isSplit ? list.map((one) => [one]) : [list]).map((some) => wrap(name === "R.scss" && some.length === 1 && random(2) ? nested(some[0]) : rule(some.map(flatOne).join(pick([", ", ",\n"]))))).concat(list.filter((one) => one[3]).map((one) => `${flatOne(one)}-visible ${ring}`)).join("\n");
+        },
+        // A selector with a ring of its own has no defect.
+        forms: (x) => x.list.filter((one) => !one[3]).map((one) => [one.slice(0, 3).join(""), x.value, x.media]),
+        file: (parts) => (name === "R.vue" ? vue(`${parts.join("\n")}\n`, 'scoped lang="scss"') : `${parts.join("\n")}\n`),
+      }])),
+      "R2.tsx": {
+        make: () => ({ name: word(), list: ["&:focus", ...pick([[], [`& .${word()}:focus`], [`> .${word()}:focus`]])], isObject: random(2) === 1, rings: [] }),
+        change: (x) => pick([() => (x.name = word()), () => x.list.push(`& .${word()}:focus`)])(),
+        cover: (x) => { const one = pick(x.list); x.rings = x.rings.includes(one) ? x.rings.filter((y) => y !== one) : [...x.rings, one]; },
+        print: ({ name, list, isObject, rings, bad: isBad }) => {
+          const heads = random(3) === 0 ? list.map((one) => [one]) : [list];
+          if (!isObject) return `${pick(["", "export "])}const ${name} = styled.button\`${gap()}padding: 0;${heads.map((some) => `${gap()}${some.join(pick([", ", ",\n"]))} {${gap()}${isBad ? "outline: none" : "color: inherit"};${gap()}}`).join("")}${rings.map((one) => `${gap()}${one}-visible ${ring}`).join("")}\n\`;`;
+          const q = Q();
+          return `${pick(["", "export "])}const ${name} = css({${gap()}padding: 0,${heads.map((some) => `${gap()}${q}${some.join(", ")}${q}: {${gap()}${isBad ? `outline: ${q}none${q}` : `color: ${q}inherit${q}`}${pick([",", ""])}${gap()}}`).concat(rings.map((one) => `${gap()}${q}${one}-visible${q}: { outline: ${q}2px solid red${q} }`)).join(",")}${pick([",", ""])}${gap()}});`;
+        },
+        forms: (x) => x.list.filter((one) => !x.rings.includes(one)).map((one) => [x.name, one]),
+        file: (parts) => `${parts.join("\n")}\n`,
+      },
+      "R.ts": {
+        make: () => ({ name: word(), key: pick(["", "sm", "lg"]), cls: `p-${random(3)}` }),
+        change: (x) => pick([() => (x.name = word()), () => (x.cls = `m-${id++}`), () => (x.key = x.key === "sm" ? "lg" : "sm")])(),
+        print: ({ name, key, cls, bad: isBad }) => {
+          const q = Q();
+          const string = `${q}${cls} ${isBad ? "outline-none" : "flex"}${q}`;
+          const last = pick([",", ""]);
+          return `${pick(["", "export "])}const ${name} = ${key ? `cva(${gap()}"inline-flex",${gap()}{ variants: { size: {${gap()}${key}:${gap()}${string}${last}${gap()}} } }${last}${gap()})` : `cn(${gap()}${string},${gap()}className${last}${gap()})`};`;
+        },
+        forms: (x) => [[x.name, x.key, x.cls]],
+        file: (parts) => `${parts.join("\n")}\n`,
+      },
+    };
+    const seen = { passes: 0, denied: 0, other: 0 };
+    for (let round = 0; round < 1200; round++) {
+      const file = pick(Object.keys(models));
+      const { make, change, print, forms, cover, file: whole } = models[file];
+      const old = Array.from({ length: 2 + random(4) }, () => ({ ...make(), bad: random(2) === 1 }));
+      const now = structuredClone(old);
+      const put = (x) => now.splice(random(now.length + 1), 0, x);
+      const edits = {
+        change: () => change(pick(now)), cover: () => (cover ?? change)(pick(now)),
+        add: () => put({ ...make(), bad: false }), addBad: () => put({ ...make(), bad: true }), move: () => put(now.splice(random(now.length), 1)[0]), fix: () => (pick(now).bad = false), break: () => (pick(now).bad = true),
+        swap: () => ([now[0].bad, now.at(-1).bad] = [now.at(-1).bad, now[0].bad]), remove: () => now.length > 1 && now.splice(random(now.length), 1), layout: () => {},
+      };
+      const names = Array.from({ length: 1 + random(3) }, () => pick(["change", "cover", "cover", "add", "addBad", "move", "fix", "break", "swap", "remove", "layout"]));
+      for (const name of names) edits[name]();
+      const formsOf = (items) => items.filter((x) => x.bad).flatMap(forms).map(String).sort();
+      const [had, has] = [formsOf(old), formsOf(now)];
+      const [before, after] = [old, now].map((items) => scan(file, whole(items.map(print))));
+      // The two files are only a test when DSAF sees the defects that the model has.
+      if (before.findings.some((f) => f.tier !== "floor") || (before.findings.length > 0) !== (had.length > 0) || (after.findings.length > 0) !== (has.length > 0)) {
+        seen.other++;
+        continue;
+      }
+      const isNew = has.some((x) => { const i = had.indexOf(x); return i === -1 || had.splice(i, 1).length === 0; });
+      seen[isNew ? "denied" : "passes"]++;
+      if (addedFindings([after], [before]).size > 0 !== isNew) wrong.push(`${file}: ${names.join(", ")}: ${isNew ? "nothing" : "a defect"} counts as new\n${before.text}\n>>>\n${after.text}`);
+    }
+    assert.deepEqual(wrong.slice(0, 3), [], `R14-agent-48: ${wrong.length} wrong, seed ${seed}`);
+    assert.ok(seen.passes > 300 && seen.denied > 300 && seen.other < 60, JSON.stringify(seen));
+
+    // R14-agent-49: the same for every fixture with a finding: another layout, another place and clean code beside it add nothing; an
+    // attribute more on an element with a finding does, and so does a defect that comes while another one is fixed or goes.
+    const isSheet = (name) => /\.(?:css|scss|less)$/.test(name);
     const fixtures = fileURLToPath(new URL("../../tests/rules", HOOK_MODULE_URL));
-    const wrong = [];
-    const seen = { nothing: 0, defect: 0, longer: 0, split: 0, swapped: 0, beside: 0 };
-    const isNaked = (f) => f.ruleId === "dsaf/no-outline-none-naked";
-    // The selectors of all outline findings, sorted.
-    const nakedOnes = ({ findings }) => findings.filter(isNaked).flatMap((f) => (/ on `([^`]+)`/.exec(f.message)?.[1] ?? "").split(",").map((x) => x.replace(/\s+/g, " ").trim())).sort().join();
+    const count = { same: 0, changed: 0, uncovered: 0, defect: 0 };
     for (const rule of readdirSync(fixtures)) {
       const from = join(fixtures, rule, "invalid");
       for (const name of existsSync(from) ? readdirSync(from).filter((f) => /\.(?:css|scss|less|html|jsx|tsx|vue|svelte|astro|mdx)$/.test(f)) : []) {
@@ -1036,108 +1293,81 @@ export function runSelfTest({
         const was = scan(name, source);
         if (was.findings.length === 0) continue;
         const rows = source.split("\n");
-        const without = (i) => rows.toSpliced(i, 1).join("\n");
-        const words = [...source.matchAll(/(?:class(?:Name)?="|[{};\s]\.|^\.|const |function )([A-Za-z_][\w-]{2,})/g)].map((m) => m[1]).filter((w) => !/^(?:outline|focus|ring|hover)/.test(w));
-        const word = words[random(words.length)];
         const element = was.findings.map((f) => f.line - 1).find((i) => /^\s*<([a-z]+)\b[^<>]*(?:>[^<>]*<\/\1>|\/>)\s*$/.test(rows[i] ?? ""));
-        const same = [
-          () => [[name, `\n${source}`]],
-          () => [[name, rows.map((l) => (l ? `    ${l}` : l)).join("\n")]],
-          () => [[name, source.replace(/\r?\n/g, "\r\n")]],
-          () => [[`New${name}`, source]],
-          () => (isSheet(name) ? [[name, `@media (min-width: 1px) {\n${source}\n}`]] : null),
-          () => (word ? [[name, source.replace(new RegExp(`(?<![\\w-])${word}(?![\\w-])`, "g"), "renamed")]] : null),
-          () => (element === undefined ? null : [[name, without(element)], [`New${name}`, `${rows[element].trim()}\n`]]),
-        ];
-        for (const [at, edit] of [random(same.length), 5, 6].map((i) => [i, same[i]()])) {
-          if (!edit) continue;
-          const now = edit.map(([origin, content]) => scan(origin, content));
-          // An edit can take a rule's reason away or give it one, so only the ones that have no more findings than before count.
-          if ([...countOf(now)].some(([k, n]) => n > (countOf([was]).get(k) ?? 0))) continue;
-          seen.nothing++;
-          for (const f of addedFindings(now, [was], isSheet)) wrong.push(`${rule}/${name}: edit ${at} adds nothing, but ${f.ruleId} (line ${f.line}) counts as new`);
-        }
-        // R14-agent-41: a rule with a defect gets one more selector, which is a new defect; to split the list, or to join it, is none.
-        // R14-agent-42: the bodies of a rule or a CSS literal with a defect and of a clean one are swapped.
-        const report = (what, next, old, isNew) => {
-          seen[what]++;
-          const found = [...addedFindings([next], [old], isSheet)].filter(isNaked);
-          if (found.length > 0 !== isNew) wrong.push(`${rule}/${name}: ${what}: ${isNew ? "nothing" : found[0].message} counts as new`);
+        const same = {
+          "a line above": [[name, `\n${source}`]],
+          "another indent": [[name, rows.map((l) => (l ? `    ${l}` : l)).join("\n")]],
+          CRLF: [[name, source.replace(/\r?\n/g, "\r\n")]],
+          "another file": [[`New${name}`, source]],
+          "clean code below": isSheet(name) ? [[name, `${source}\n.qa { gap: 0; }\n`]] : null,
+          "clean code above": isSheet(name) ? [[name, `.qa { gap: 0; }\n${source}`]] : null,
+          "a clean element below": element === undefined ? null : [[name, rows.toSpliced(element + 1, 0, '<span title="Qa">Qa</span>').join("\n")]],
+          "an element in another file": element === undefined ? null : [[name, rows.toSpliced(element, 1).join("\n")], [`New${name}`, `${rows[element].trim()}\n`]],
         };
-        for (const f of was.findings.filter(isNaked)) {
-          const at = rows.slice(0, f.line - 1).join("\n").length + (f.line > 1 ? 1 : 0) + f.column - 1;
-          const block = isSheet(name) ? [...source.matchAll(/(?<=^|\n)([^\s@{}/][^{};/]*?)\s*(\{[^{}]*\})/g)] : [...source.matchAll(/(?<=\b(?:const|let) \w+ = styled[.(][^`;]*`)()([^`$]*)(?=`)/g)];
-          const own = block.find((m) => m.index <= at && at < m.index + m[0].length);
-          if (!own) continue;
-          const [whole, list, body] = own;
-          const put = (text) => scan(name, source.slice(0, own.index) + text + source.slice(own.index + whole.length));
-          if (isSheet(name)) {
-            const [longer, split] = [put(`${list},\n.qa:focus ${body}`), put(`${list} ${body}\n.qa:focus ${body}`)];
-            if (nakedOnes(longer) !== nakedOnes(was) && longer.findings.length === was.findings.length) report("longer", longer, was, true);
-            if (nakedOnes(longer) === nakedOnes(split)) for (const [next, old] of [[longer, split], [split, longer]]) report("split", next, old, false);
-          }
-          const [mine, theirs] = isSheet(name) ? [body, "{ color: inherit; }"] : [body, "\n  color: inherit;\n"];
-          const two = (a, b) => put(isSheet(name) ? `${list} ${a}\n.qa:focus ${b}` : `${a}\`;\nexport const Qa = styled.a\`${b}`);
-          const [old, next] = [two(mine, theirs), two(theirs, mine)];
-          if (nakedOnes(old) === nakedOnes(was) && next.findings.filter(isNaked).length === was.findings.filter(isNaked).length) report("swapped", next, old, true);
+        const numberOf = (files) => files.flatMap((f) => f.findings).map((f) => `${f.ruleId} ${f.tier}`).sort().join();
+        for (const [what, edit] of Object.entries(same)) {
+          const now = edit?.map(([origin, content]) => scan(origin, content));
+          // An edit can take a rule's reason away or give it one, so only the ones with the same findings count.
+          if (!now || numberOf(now) !== numberOf([was])) continue;
+          count.same++;
+          for (const f of addedFindings(now, [was]).keys()) wrong.push(`${rule}/${name}: ${what}: ${f.ruleId} (line ${f.line}) counts as new`);
         }
-        if (isSheet(name)) {
-          for (const [, body] of source.matchAll(/(\{[^{}]*\boutline:[^{}]*\})/g)) {
-            const [bad, clean] = [`&:focus ${body}`, "color: inherit;"];
-            const [old, next] = [[bad, clean], [clean, bad]].map(([a, b]) => scan("S.tsx", styled(["A", "button", a], ["B", "a", b])));
-            if (old.findings.some(isNaked)) report("swapped", next, old, true);
+        if (element !== undefined) {
+          const next = scan(name, rows.toSpliced(element, 1, rows[element].replace(/^(\s*<[a-z]+)/, '$1 data-q="1"')).join("\n"));
+          const isThere = (f) => f.line === element + 1 && !/html-|heading-order|landmark-|document-title|duplicate-id/.test(f.ruleId);
+          if (numberOf([next]) === numberOf([was]) && next.findings.some(isThere)) {
+            count.changed++;
+            if (![...addedFindings([next], [was]).keys()].some(isThere)) wrong.push(`${rule}/${name}: a changed element passes`);
           }
         }
-        // R14-agent-43: an element with a defect changes, and a clean one with the same tag comes above or below it.
-        const line = element === undefined ? "" : rows[element];
-        const [open, tag, attributes, end] = /^\s*<([a-z]+)\b([^<>]*?)(\/?>)/.exec(line) ?? [];
-        for (const edited of open ? [line.replace(/^(\s*<[a-z]+)/, '$1 data-q="1"'), line.replace(/ (class(?:Name)?)="/, ' $1="qa ')].filter((x) => x !== line) : []) {
-          for (const more of ["", ...(/ (?:class(?:Name)?|type|role)=(?:"[^"]*")/.exec(attributes) ?? [])]) {
-            const clean = end === "/>" || !line.includes(`</${tag}>`) ? `<${tag}${more} src="/qz.svg" alt="Qz" aria-label="Qz" ${end}` : `<${tag}${more} aria-label="Qz">Qz</${tag}>`;
-            for (const pair of [[clean, edited], [edited, clean]]) {
-              const next = scan(name, rows.toSpliced(element, 1, ...pair).join("\n"));
-              const own = element + 1 + pair.indexOf(clean);
-              if (next.findings.some((f) => f.line === own) || [...countOf([next])].some(([k, n]) => n > (countOf([was]).get(k) ?? 0))) continue;
-              seen.beside++;
-              for (const f of addedFindings([next], [was], isSheet)) wrong.push(`${rule}/${name}: ${clean} beside ${edited}: ${f.ruleId} (line ${f.line}) counts as new`);
-            }
-          }
+        // R14-agent-51: the focus style that covers a selector of a list, or an element, goes. The other one can get it.
+        const classes = /\.[jt]sx$/.test(name) ? "className" : "class";
+        const pair = isSheet(name)
+          ? (a, b) => [".qa:focus, .qb:focus { outline: none; }", a && `.qa:focus-visible ${ring}`, b && `.qb:focus-visible ${ring}`].filter(Boolean).join("\n")
+          : (a, b) => [a, b].map((has, n) => `<button ${classes}="outline-none ${has ? "focus-visible:ring-2" : "p-2"}">Q${n}</button>`).join("\n");
+        const place = random(rows.length + 1);
+        const [both, covered, bare, moved] = [[true, true], [true, false], [false, false], [false, true]].map((has) => scan(name, rows.toSpliced(place, 0, pair(...has)).join("\n")));
+        const nakedIn = (file) => file.findings.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length;
+        // Only where the scan sees the two and their focus styles: not in a comment, or inside another focus rule.
+        if (nakedIn(both) === nakedIn(was) && nakedIn(covered) > nakedIn(was) && nakedIn(moved) > nakedIn(was) && nakedIn(bare) === nakedIn(was) + (isSheet(name) ? 1 : 2)) {
+          count.uncovered++;
+          for (const next of [bare, moved]) if (![...addedFindings([next], [covered]).keys()].some((f) => f.ruleId === "dsaf/no-outline-none-naked")) wrong.push(`${rule}/${name}: a focus style that goes at line ${place + 1} counts as nothing`);
+          if (isSheet(name)) for (const next of [covered, both]) if (addedFindings([next], [bare]).size > 0) wrong.push(`${rule}/${name}: a focus style that comes at line ${place + 1} counts as a defect`);
         }
         // A defect stands somewhere in the file. The edit fixes it, or takes it out, and adds one with the same message elsewhere.
         const [broken, fixed, added] = isSheet(name)
           ? [".qa:focus { outline: none; }", ".qa:focus { outline: 2px solid var(--ring); }", ".qb:focus { outline: none; }"]
           : ['<img src="/qa.png" />', '<img src="/qa.png" alt="A" />', '<img src="/qb.png" />'];
-        const isTheirs = (f) => (isSheet(name) ? f.ruleId === "dsaf/no-outline-none-naked" && /\.q[ab]/.test(f.message) : f.ruleId === "dsaf/a11y-image-alt" && /q[ab]\.png/.test(f.snippet));
+        const theirs = (file, sign) => file.findings.find((f) => (isSheet(name) ? f.ruleId === "dsaf/no-outline-none-naked" && f.message.includes(`.q${sign}`) : f.ruleId === "dsaf/a11y-image-alt" && file.text.split("\n")[f.line - 1].includes(`/q${sign}.png`)));
         for (let round = 0; round < 3; round++) {
           const [i, j] = [random(rows.length + 1), random(rows.length + 1)];
           const old = scan(name, rows.toSpliced(i, 0, broken).join("\n"));
-          if (!old.findings.some(isTheirs)) continue;
-          const place = j > i ? j + 1 : j;
-          for (const repair of [[fixed], ...(rows.slice(Math.min(i, j), Math.max(i, j)).some((l) => /\w{3}/.test(l)) ? [[]] : [])]) {
-            const now = rows.toSpliced(i, 0, ...repair).toSpliced(repair.length === 1 ? place : j, 0, added).join("\n");
-            const next = scan(name, now);
-            if (!next.findings.some((f) => isTheirs(f) && !old.findings.some((o) => buildFindingKey({ ...o, file: "x" }) === buildFindingKey({ ...f, file: "x" })))) continue;
-            seen.defect++;
-            if (![...addedFindings([next], [old], isSheet)].some(isTheirs)) wrong.push(`${rule}/${name}: the new defect at line ${j + 1} counts as the old one of line ${i + 1} (${repair.length === 1 ? "fixed" : "taken out"})`);
+          if (!theirs(old, "a")) continue;
+          for (const repair of [[fixed], []]) {
+            const next = scan(name, rows.toSpliced(i, 0, ...repair).toSpliced(j > i ? j + repair.length : j, 0, added).join("\n"));
+            if (!theirs(next, "b")) continue;
+            count.defect++;
+            if (!addedFindings([next], [old]).has(theirs(next, "b"))) wrong.push(`${rule}/${name}: the defect at line ${j + 1} counts as the old one of line ${i + 1}`);
           }
         }
       }
     }
-    assert.deepEqual(wrong, [], `R14-agent-37: seed ${seed}`);
-    assert.ok(seen.nothing > 500 && seen.defect > 300 && seen.longer > 20 && seen.split > 40 && seen.swapped > 40 && seen.beside > 60, JSON.stringify(seen));
+    assert.deepEqual(wrong, [], `R14-agent-49: seed ${seed}`);
+    assert.ok(count.same > 1200 && count.changed > 60 && count.uncovered > 60 && count.defect > 500, JSON.stringify(count));
 
-    // R14-agent-45: past its time budget the comparison counts by rule and message, so it still finds what comes on top. The table of
-    // the pairs of a stylesheet with 8,000 changed rules stays within the time that the client waits.
-    const many = (name, extra = "") => {
-      const rules = Array.from({ length: 8000 }, (_, i) => `.${name}-${i}:focus{outline:none}`);
-      return { origin: "m.css", text: rules.join("\n") + extra, findings: [...rules, ...(extra ? [extra.trim()] : [])].map((rule, i) => ({ ruleId: "dsaf/no-outline-none-naked", tier: "floor", line: i + 1, column: rule.indexOf("{") + 2, message: `Focus \`outline: none\` on \`${rule.split("{")[0]}\` without visible focus ring/border replacement.`, snippet: rule })) };
-    };
+    // R14-agent-50: a large file with a finding on every line stays within the time that the client waits.
+    const many = (n, line, message) => Array.from({ length: n }, (_, i) => line(i)).reduce((file, row, i) => ({ ...file, text: file.text + row + "\n", findings: [...file.findings, { ruleId: "dsaf/no-outline-none-naked", tier: "floor", line: i + 1, column: row.indexOf("outline") + 1, message, snippet: row }] }), { origin: "m.css", text: "", findings: [] });
+    const [first, second] = [0, 1].map((n) => many(4000 + n, (i) => `.qa-${i}:focus{outline:none}`, "m"));
     const started = performance.now();
-    assert.equal(addedFindings([many("qb")], [many("qa")], isSheet).size, 0, "R14-agent-45: 8,000 selectors with another name");
-    assert.deepEqual([...addedFindings([many("qb", "\n.qc:focus{outline:none}")], [many("qa")], isSheet)].length, 1, "R14-agent-45: and one more");
-    assert.ok(performance.now() - started < budgetMs(6000), `R14-agent-45: ${performance.now() - started} ms`);
-    assert.equal(addedFindings([many("qa")], [many("qa")], isSheet, 0).size, 0, "R14-agent-45: no time, the same findings");
-    assert.deepEqual([...addedFindings([many("qa", "\n.qc:focus{outline:none}")], [many("qa")], isSheet, 0)].map((f) => f.line), [8001], "R14-agent-45: no time, one more finding");
+    assert.deepEqual([...addedFindings([second], [first]).keys()].map((f) => f.line), [4001], "R14-agent-50");
+    assert.ok(performance.now() - started < budgetMs(2000), `R14-agent-50: ${performance.now() - started} ms`);
+    // R14-agent-51: past 1000 selectors in lists nobody judges them one by one.
+    let judged = 0;
+    const inLists = (n) => ({ ...first, findings: first.findings.slice(0, n).map((f) => ({ ...f, [BAD_BRANCHES]: { size: 2, get: () => [`.${judged++}`] } })) });
+    addedFindings([inLists(251)], [inLists(251)]);
+    assert.equal(judged, 0, "R14-agent-51");
+    addedFindings([inLists(250)], [inLists(250)]);
+    assert.equal(judged, 500, "R14-agent-51");
   });
 
   section("r14-agent-38", () => {

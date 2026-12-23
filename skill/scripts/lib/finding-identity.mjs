@@ -17,7 +17,7 @@ const INDENTED_RE = /\.(?:sass|styl)$/i;
 const MARKUP_RE = /\.(?:html?|vue|svelte|astro|mdx)$/i;
 const SCRIPT_RE = /\.[cm]?[jt]sx?$/i;
 const JSON_RE = /\.json[c5]?$/i;
-const VOID_TAG_RE = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
+export const VOID_TAG_RE = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
 const MAX_TAG_LENGTH = 4000;
 
 const blank = (s) => s.replace(/[^\n]/g, " ");
@@ -106,9 +106,10 @@ function holdsStyles(s, at) {
 
 /**
  * The parts of a stylesheet, a page or a script, `{ start, end, holes?, kind? }`: sorted by start, the outer one first.
- * `comments`: takes the comments in templates, which the lexer leaves in the text.
+ * `comments`: takes the comments in templates, which the lexer leaves in the text. `blocks`: takes the blocks of the styles,
+ * from the selector to the end, `{ start, open, end }`.
  */
-function scanUnits(text, file, spans, comments) {
+function scanUnits(text, file, spans, comments, blocks) {
   const units = [];
   const codeTemplates = new Map(); // those that hold styles or elements: start -> end
   // `s`: the text that is scanned, `at`: where it starts in the file. `holes`: parts that are units of their own.
@@ -131,8 +132,10 @@ function scanUnits(text, file, spans, comments) {
     let start = 0;
     let commas = [];
     let parens = []; // where the items of a map start, or -1 in any other bracket
+    const open = [];
+    let head = 0;
     const next = (i) => {
-      start = i;
+      start = head = i;
       commas = [];
       parens = [];
     };
@@ -153,6 +156,8 @@ function scanUnits(text, file, spans, comments) {
           start = end + 1;
         }
         push(at, s, start, i, undefined, c === "{" ? "selector" : undefined);
+        if (c === "{") blocks.push(open[open.push({ start: at + head, open: at + i, end: at + s.length }) - 1]);
+        else if (c === "}" && open.length > 0) open.pop().end = at + i;
         next(i + 1);
       }
     }
@@ -399,25 +404,29 @@ export const normalizeUnit = (raw) =>
       .replace(/#([0-9a-f])\1([0-9a-f])\2([0-9a-f])\3(?:([0-9a-f])\4)?\b/g, "#$1$2$3$4")
   );
 
-/** A source file, prepared for `aboutOf`. `raw` has "\n" line breaks. */
+/** A source file, prepared for `aboutOf`. `raw` has "\n" line breaks. `blocks`: those of the styles, see scanUnits. */
 export function readSource(raw, file) {
   let clean = raw;
   let units = [];
+  const blocks = [];
   if (JSON_RE.test(file)) {
     clean = scanCommentsPreservingLines(raw, false, false, { filePath: file }).cleaned;
     units = scanJson(clean);
   } else if (STYLESHEET_RE.test(file) || MARKUP_RE.test(file) || SCRIPT_RE.test(file)) {
     const { cleaned, stringSpans } = scanCommentsPreservingLines(raw, false, true, { filePath: file });
     const comments = [];
-    units = scanUnits(cleaned, file, stringSpans ?? [], comments);
+    units = scanUnits(cleaned, file, stringSpans ?? [], comments, blocks);
     clean = cleaned;
     for (const [a, b] of comments.sort((x, y) => y[0] - x[0])) clean = clean.slice(0, a) + blank(clean.slice(a, b)) + clean.slice(b);
   } else if (/\.md$/i.test(file)) clean = raw.replace(/<!--[^]*?-->/g, blank);
-  let reach = 0;
-  for (const u of units) u.reach = reach = Math.max(reach, u.end);
+  blocks.sort((x, y) => x.start - y.start || y.end - x.end);
+  for (const list of [units, blocks]) {
+    let reach = 0;
+    for (const u of list) u.reach = reach = Math.max(reach, u.end);
+  }
   const lineStarts = [0];
   for (let i = raw.indexOf("\n"); i !== -1; i = raw.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-  return { file, raw, clean, units, lineStarts };
+  return { file, raw, clean, units, blocks, lineStarts };
 }
 
 /** The units that overlap [a, b), in source order: `reach` is the furthest end up to a unit. */
@@ -536,7 +545,8 @@ function tokenOf(src, names, line) {
 
 /**
  * What a finding is about: `text`, and `unit`, the part of its file that it stands on (normalised), when it has one. null
- * when that is not certain, so that the finding is known by its message and file alone. `src`: its file, or null.
+ * when that is not certain, so that the finding is known by its message and file alone. `part`: the entry of `src.units` for
+ * `unit`. `src`: its file, or null.
  */
 export function aboutOf(src, finding, { kind, subject } = {}) {
   const message = String(finding.message ?? "");
@@ -567,7 +577,7 @@ export function aboutOf(src, finding, { kind, subject } = {}) {
   if (kind !== "place") return null;
   const unit = unitUnder(src, finding, line);
   // One attribute can hold many utilities, and the theme decides which of them work.
-  return unit && known(normalizeUnit(textOf(src, unit)), ...(finding.ruleId === "dsaf/tailwind-theme-contract" ? [/`([^`]+)`/.exec(message)?.[1] ?? ""] : []));
+  return unit && { ...known(normalizeUnit(textOf(src, unit)), ...(finding.ruleId === "dsaf/tailwind-theme-contract" ? [/`([^`]+)`/.exec(message)?.[1] ?? ""] : [])), part: unit };
 }
 
 /** What `aboutOf` says of a place with this text alone. */

@@ -171,6 +171,56 @@ export function findBalancedCssParenEnd(str, openIdx) {
   return -1;
 }
 
+/**
+ * The branches of a selector list, with those of each `:is(…)` and `:where(…)` as branches of their own: `:is(.a, .b):focus` is
+ * `.a:focus` and `.b:focus`. One of a `:where(…)` keeps it, for its specificity.
+ */
+export function selectorBranches(list) {
+  const written = (branch) => {
+    for (const at of branch.length > 4096 ? [] : branch.matchAll(/:(is|where|matches)\(/gi)) {
+      const from = at.index + at[0].length;
+      const end = findBalancedCssParenEnd(branch, from - 1);
+      const inner = end === -1 ? [] : splitTopLevelCommas(branch.slice(from, end));
+      if (inner.length < 2) continue;
+      return inner.map((x) => branch.slice(0, at.index) + (at[1].toLowerCase() === "where" ? `:where(${x})` : x) + branch.slice(end + 1));
+    }
+    return [branch];
+  };
+  let all = splitTopLevelCommas(list);
+  for (let next = all, depth = 0; depth < 9; depth++, all = next) {
+    next = all.flatMap(written);
+    if (next.length === all.length || next.length > 1024) break;
+  }
+  return all;
+}
+
+/**
+ * The key, in a finding about a selector list, of `{ size, get }`: `get()` gives the selectors that have the defect, `.a:focus` alone
+ * when `.b:focus` has a ring, and judges `size` selectors for that. Only the pre-edit gate asks. A symbol, so it goes with a copy of
+ * the finding and no report prints it.
+ */
+export const BAD_BRANCHES = Symbol("dsaf.badBranches");
+const MAX_JUDGED_BRANCHES = 64;
+/**
+ * `{ [BAD_BRANCHES] }` for a finding about `list` when `isBad` holds for it. Null when it holds for the list only: two selectors
+ * with a focus style each, of two kinds, have no defect, just as in two rules. A whole `:is(…)` has it when none of its selectors
+ * has it alone, for they all have the specificity of the strongest one.
+ */
+export function badBranches(list, isBad) {
+  if (!isBad(list)) return null;
+  const branches = splitTopLevelCommas(String(list || "")).map((branch) => branch.trim()).filter(Boolean);
+  const all = branches.map((branch) => selectorBranches(branch));
+  const size = all.flat().length;
+  if (size === 0 || size > MAX_JUDGED_BRANCHES || list.includes(".dsaf-nested-parent-")) return {}; // not judged one by one
+  if (branches.length > 1 && !branches.some(isBad)) return null;
+  const get = () =>
+    all.filter((_, i) => branches.length === 1 || isBad(branches[i])).flatMap((inner) => {
+      const bad = inner.length > 1 ? inner.filter(isBad) : inner;
+      return bad.length > 0 ? bad : inner;
+    });
+  return { [BAD_BRANCHES]: { size: size > 1 ? size : 0, get } };
+}
+
 /** Replace balanced `var(...)` calls with ` __TOKEN__ ` in a single O(N) stack pass. */
 export function replaceCssVarCallsWithTokenMarker(valStr) {
   const s = String(valStr || "");
