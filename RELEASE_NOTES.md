@@ -80,6 +80,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A button or link whose only content is an icon inside a Svelte or Angular `if` or loop is reported as unnamed.
 - `dsaf/a11y-aria-required-attr` no longer reports native inputs that supply the state themselves, such as `<input type="checkbox" role="switch">` and `<input type="range" role="slider">`.
 - `--changed-lines` follows moves of up to 5,000 files that share their names (before: 1,000) and prints a notice above that.
+- `dsaf figma-diff` compares the default value of a CSS custom property. A value from a conditional block (`@media (prefers-reduced-motion: reduce)`, `@media print`, a width, `@supports`, `@container`) counts only for a token that has no other value. Rules outside cascade layers win over layers and over Tailwind's `@theme`. Before, the last declaration in the files won, which gave false drift.
+- `dsaf tokens export` and `dsaf design-md export` write a font weight name as its number (`semi-bold` becomes `600`) in CSS and Tailwind, and `tokens export` also in Swift (`Int`) and Android (`integer`). Before, the name was written, and CSS ignored the declaration.
+- `dsaf design-md export --format dtcg` gives each `typography`, `spacing` and `rounded` value its right type. Before, `fontSize` was a `fontFamily` and a unitless `lineHeight` a `dimension`. Values without a DTCG type get `string`.
 
 ### Hardening and fixes
 
@@ -133,6 +136,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - An old rejected `dsaf-ignore` comment no longer gates when a line below it changes.
 - On macOS, a file with a decomposed name no longer counts as new.
 - `dsaf runtime` and `dsaf inspect` wait up to 5 seconds for a popup that the page has opened before they finish the page, so that it is closed and noted. Before, a popup that the browser reported late could be missing from the notes, most often in `dsaf inspect`. In Chromium, popups to `data:`, `javascript:` and `mailto:` addresses are noted too. Each page takes about 0.1 seconds longer in WebKit and Firefox.
+- `dsaf figma-diff` reads a Figma number next to a duration as milliseconds, so `150` matches `150ms`. It also knows every DTCG font weight name in any spelling (`Demi Bold`, `heavy`).
+- The CSS and Tailwind exports quote a font name that CSS cannot read without quotes (`Exo 2`).
 
 ## v2026.12.15 (2026-12-19)
 
