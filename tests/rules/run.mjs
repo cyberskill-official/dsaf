@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { boundary } from "./a11y-boundary.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
 
 process.env.DSAF_PROFILE = "strict";
@@ -207,6 +208,12 @@ test("a11y-table.mjs: every template engine, statement form and place, and every
   }
   assert.ok(a11yTable.length > 1000);
   assert.deepEqual(wrong, []);
+});
+
+test("a11y-boundary.mjs: what is next to an exemption is reported, as 6a797cd reports it", () => {
+  const silent = boundary.filter(([name, rule, source]) => !scanUiContent(source, name, { tier: "all" }).active.some((f) => f.ruleId === `dsaf/${rule}`));
+  assert.ok(boundary.length > 5000);
+  assert.deepEqual(silent, []);
 });
 
 // R14-tokens-23: what `dsaf fix --apply` leaves, the next run lists as manual. It does not edit the same place again.

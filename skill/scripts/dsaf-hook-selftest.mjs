@@ -14812,7 +14812,7 @@ export function runSelfTest({
         ["a.html", '<script>if(x){{!y&&(z="<b>");w()}</script><button></button>{{ x }}\n', "a11y-button-name"],
         ["a.html", "{% load x %}{# <button></button> #}<style>{# #ff0000 #}</style>{{! <button></button> }}\n"],
         // A value or a name that the template writes.
-        ["a.html", '<p id="{{ x }}">1</p><p id="{{ x }}">2</p><div role="{{ r }}" aria-{{ n }}="a">x</div><label>{{ form.email }}</label>\n'],
+        ["a.html", '<p id="{{ x }}">1</p><p id="{{ x }}">2</p><div role="{{ r }}" aria-{{ n }}="a">x</div><label>{% render_field form.email %}</label>\n'],
         ["a.html", '<p id="x">1</p><p id="x">2</p><div role="nope">x</div>\n', "a11y-aria-roles", "a11y-no-duplicate-id"],
         // A delegated click on a link is not judged; on text it is.
         ["a.jsx", 'const A = () => <ul onClick={(e) => { if (e.target.matches("li a")) { go(e); } }}><li>x</li></ul>;\n'],

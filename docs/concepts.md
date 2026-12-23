@@ -48,6 +48,30 @@ A file that declares itself vendored or generated (a `DO NOT EDIT`, `@generated`
 
 Findings in Storybook stories and usage examples (`*.stories.*`, `*.story.*`, `*.example.*`, `*.examples.*`, and files under `stories/`, `__stories__/`, `examples/`, `demo/` or `demos/`) are still reported. Their `Reflex` findings are reported one level lower, at `Finish`; their `Floor` findings keep gating, because a file's name and place are part of the change, unless the reviewed config sets `"lowerStoryFloor": true` (then `Floor` becomes `Reflex`). Each finding carries `fileKind`, a lowered one also `fileKindFrom`, and the gate follows the reported tier in every output. See [Story and example files](configuration.md#story-and-example-files).
 
+### What the static accessibility rules take as given
+
+The static rules read one file at a time. When something is missing in the file, these are the only things that excuse it. Everything else is reported, also when a person can see that it is fine, and can be [waived](configuration.md).
+
+| Rules | What excuses the element | Where |
+|---|---|---|
+| `a11y-heading-order`, `a11y-document-title`, `a11y-landmark-main`, `a11y-table-headers`, `a11y-td-headers-attr`, `a11y-media-has-caption`, `a11y-role-img-name` (an `<svg>` without a `<title>`), `a11y-label` (a `<label>` without a control) | A component, a `<slot>`, or `{children}`, `{slots.name}`, `{@render name()}` and `{renderName()}` as the whole value | React, Vue, Svelte, Astro, Lit |
+| The same | `{% include %}`, `extends`, `block`, `embed`, `render`, `partial`, `component`, `slot`, `section`; `{{ include() }}`, `block()`, `component()`, `render()`, also with `\|raw` | Jinja, Django, Nunjucks, Twig, Liquid |
+| The same | `{{> name}}`, `{{yield}}`, `{{outlet}}`; `{{ template "name" }}`, `block "name"`, `partial "name"` | Handlebars, Mustache, Ember; Go, Hugo |
+| The same | `<%= render %>`, `yield`, `content_for`, `partial`; `<%- include() %>`; `<%@ include %>`, `<jsp:include>`, `<c:import>`, `<tiles:insertAttribute>` | ERB; EJS; JSP |
+| The same | `include`, `require`, `get_header()`, `get_footer()`, `get_sidebar()`, `get_template_part()`, `$view->render()`, `->include()`, `->partial()` | PHP |
+| The same | `@include()` and its variants, `@yield()`, `@extends()`, `@component()`, `@livewire()`, `{{ $slot }}`; `@RenderBody()`, `@RenderSection()`, `@RenderPage()`, `@Html.Partial()`, `@await Component.InvokeAsync()`, `<partial>`, `<vc:name>` | Blade; Razor |
+| The same | `{include file=…}`, `extends`, `block`; `<#include>`, `<#nested>`; `<!--#include -->`, `<!-- @include -->`, `@@include()` | Smarty; FreeMarker; server-side includes and build tools |
+| The same | `th:replace`, `th:insert`, `th:include`, `layout:decorate`, `layout:fragment`, `ng-include`, `ng-view`, `ui-view`, `w3-include-html`, and `hx-get` with `hx-trigger="load"` | Thymeleaf, AngularJS, htmx |
+| `a11y-label` (a `<label>` without a control) | Also `{% render_field %}`, `{{ form_widget() }}`, `Form::text()` and the other field helpers of Laravel, `f.text_field` and the other field helpers of Rails, `form_input()` of CodeIgniter, `$form->field()`, `@Html.TextBoxFor()` and the other field helpers of Razor | Server templates |
+| `a11y-table-headers`, `a11y-td-headers-attr`, `a11y-media-has-caption`, `a11y-role-img-name` (an `<svg>`), `a11y-label` | An attribute or tag that writes HTML into the element or an element in it (`v-html`, `x-html`, `innerHTML`, `dangerouslySetInnerHTML`, `th:utext`, `ng-bind-html`; `{@html}`), but not on a `<tbody>` | React, Vue, Svelte, Astro, Alpine, Thymeleaf, AngularJS |
+| `a11y-table-headers`, `a11y-td-headers-attr` | A value directly in `<table>`, `<thead>` or `<tr>` (`<tr>{cells}</tr>`); a call for a text such as `{t("x")}` is none | React, Astro, Lit |
+| `a11y-label` (a `<label>` without a control) | Any value that is not only a written text (`{field}`, `{t("x")}`) | React, Svelte, Astro, Lit |
+| `a11y-click-events-have-key-events` | A handler that starts with a test that the click came from a control of the element (`if (!event.target.closest("button")) return;`, `=== null`, `.matches()`, `.classList.contains()`, `.tagName`), or does nothing but `if (…) { … }` or `… && f()` with the opposite test, or only moves the focus to a field in the element. The handler is in the attribute or is a function of the same file; in Lit, it is in the template | All |
+| `a11y-no-duplicate-id`, `a11y-landmark-unique`, `a11y-heading-order` | Two branches that exclude each other, unless a statement between them mentions a name of the condition (a condition, a loop head and an output without a call do not count), or both are in one loop. A block that gets a value (`find_each do \|user\|`, `{{#list users}}`) is a loop | Server templates in `.html` |
+| `a11y-heading-order`, `a11y-landmark-unique` | The inside of a closed dialog (`aria-hidden="true"`) is not compared with the page | All |
+
+An output such as `{{ title }}`, `{!! $html !!}`, `<%= t("x") %>` or `{{ x \| safe }}`, a condition and any other call or directive give a button, a link or a heading its text, but stand for none of the missing things above. What is in a table cell or a `<caption>` cannot be the header row, and what is in a `<p>`, `<a>`, `<span>` or `<div>` of a `<video>` cannot be its track.
+
 ## 4. Four-vertex design system triangulation
 
 Design systems break silently when design tools, token packages, documentation, and production stylesheets drift apart. DSAF verifies alignment across up to four vertices using `dsaf figma-diff` and `dsaf design-md`:

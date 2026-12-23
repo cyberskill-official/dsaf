@@ -9,6 +9,7 @@
  * Part 5: "missing": content and attributes from elsewhere, and hidden elements, times every rule that asks for a name.
  * Part 6: another element has the focus, reads the keys or gives the label.
  * Part 7: the clean side of a11y-still-reported.mjs, and defects that 6a797cd did not report.
+ * Part 8: every form that the rules take as given; a11y-boundary.mjs: random forms next to them, which are defects.
  * a11y-patterns.mjs: public UI patterns that no rule may report. a11y-still-reported.mjs: real defects that a rule must report.
  */
 import { patterns } from "./a11y-patterns.mjs";
@@ -159,6 +160,8 @@ const ENGINES = {
   },
 };
 const single = (tag) => tag.replace(/"/g, "'"); // for use in a value with double quotes
+// Of the outputs only these bring a heading, a landmark or a title; the others can be a text (a11y-boundary.mjs).
+const isInclude = (tag) => /\binclude\b.*'|\{\{>|\{\{ template|<%= render/.test(tag);
 for (const [engine, { conds, loops, defs, outs }] of Object.entries(ENGINES)) {
   const t = (name, expected, source) => add(`${engine}-${name}.html`, expected, source);
   for (const [name, open, other, close] of conds) {
@@ -189,10 +192,10 @@ for (const [engine, { conds, loops, defs, outs }] of Object.entries(ENGINES)) {
     t(`def-${i}-in-tag`, `+${LABEL}`, `<input type="text" ${tag} name="q">`);
   });
   outs.forEach((tag, i) => {
-    t(`out-${i}-page`, `-${HEADING} -${MAIN}`, page(`<div><h1>a</h1>${tag}<h3>x</h3></div>`));
+    t(`out-${i}-page`, isInclude(tag) ? `-${HEADING} -${MAIN}` : `+${HEADING} +${MAIN}`, page(`<div><h1>a</h1>${tag}<h3>x</h3></div>`));
     t(`out-${i}-only-content`, `-${BUTTON} -${LINK}`, `<button>${tag}</button><a href="/a"><i class="x"></i>${tag}</a>`);
     t(`out-${i}-in-tag`, `-${LABEL} -${BUTTON}`, `<input type="text" ${tag}><button ${tag}></button>`);
-    t(`out-${i}-head`, `-${TITLE}`, page("<main><h1>a</h1></main>", tag));
+    t(`out-${i}-head`, `${isInclude(tag) ? "-" : "+"}${TITLE}`, page("<main><h1>a</h1></main>", tag));
     t(`out-${i}-in-value`, `-${LABEL} -${ID}`, `<input type="text" aria-label="${single(tag)}"><p id="a${single(tag)}"></p><p id="a${single(tag)}"></p>`);
   });
 }
@@ -217,7 +220,7 @@ const thymeleaf = (name, expected, body) => add(`thymeleaf-${name}.html`, expect
 });
 ['th:replace="~{a :: b}"', 'th:insert="~{a}"', 'th:include="a"', 'th:attr="aria-label=${x}"', 'data-th-replace="a"'].forEach((attr, i) => {
   thymeleaf(`writes-${i}-names`, `-${BUTTON} -${ALT} -${LABEL}`, `<main><button ${attr}></button><img ${attr}><input type="text" ${attr}></main>`);
-  thymeleaf(`writes-${i}-page`, `-${HEADING} -${MAIN}`, `<h1>a</h1><div ${attr}></div><h4>x</h4>`);
+  thymeleaf(`writes-${i}-page`, attr.startsWith("th:attr") ? `+${HEADING} +${MAIN}` : `-${HEADING} -${MAIN}`, `<h1>a</h1><div ${attr}></div><h4>x</h4>`);
 });
 thymeleaf("text", `-${BUTTON}`, '<main><button th:text="${a}"></button><button><i></i><b th:text="#{a}"></b></button></main>');
 thymeleaf("ids-if-unless", `-${ID}`, '<main><p th:if="${a}" id="x">1</p><p th:unless="${a}" id="x">2</p></main>');
@@ -264,7 +267,7 @@ add("angular-loops.component.html", `+${HEADING}`, '<h1>a</h1>@for (i of b; trac
 add("svelte-loops.svelte", `+${HEADING}`, "<h1>a</h1>{#each b as { c, d }, i (c)}{@const e = c % 2}<p>{e}</p>{:else}<p>r</p>{/each}<h3>x</h3>");
 add("svelte-await.svelte", `-${ID}`, '{#await p}<p id="x">1</p>{:then v}<p id="x">2</p>{:catch e}<p id="x">3</p>{/await}');
 add("svelte-render.svelte", `-${HEADING}`, "<h1>a</h1>{@render children()}<h3>x</h3>");
-add("svelte-html.svelte", `-${HEADING}`, "<h1>a</h1><div>{@html a}</div><h3>x</h3>");
+add("svelte-html.svelte", `+${HEADING}`, "<h1>a</h1><div>{@html a}</div><h3>x</h3>");
 // An Angular value can have the name of a Go or Handlebars statement.
 ["range", "block", "template", "with", "if", "range | date", "range ? 1 : 2", "range.start"].forEach((value, i) => add(`angular-value-${i}.html`, `+${HEADING}`, `<h1>a</h1><p [title]="t" (click)="f()">{{ ${value} }}</p><h3>x</h3>`));
 add("angular-like-go.html", `-${HEADING}`, '<h1>a</h1><p [title]="t">b</p>{{ template "x" . }}<h3>x</h3>');
@@ -370,7 +373,8 @@ for (const text of [" #page ", " #include note ", " app header ", " app-header "
   add(`note${text.replace(/\W+/g, "-")}.html`, `+${HEADING} +${MAIN} +${TITLE} +${BUTTON}`, page(`<h1>a</h1><!--${text}--><h4>b</h4><button><!--${text}--><i></i></button>`, `<!--${text}-->`));
 }
 ['#include virtual="x.html" ', '#echo var="x" ', " @include x.html ", " partial:x.partial.html ", " INCLUDE overall_header.html ", "app-html", "ssr-outlet", ' include file="x" '].forEach((text, i) =>
-  add(`directive-${i}.html`, `-${HEADING} -${MAIN} -${TITLE} -${BUTTON}`, page(`<h1>a</h1><!--${text}--><h4>b</h4><button><!--${text}--><i></i></button>`, `<!--${text}-->`))
+  // `#echo` writes a value: a name, and no heading.
+  add(`directive-${i}.html`, text.startsWith("#echo") ? `+${HEADING} +${MAIN} +${TITLE} -${BUTTON}` : `-${HEADING} -${MAIN} -${TITLE} -${BUTTON}`, page(`<h1>a</h1><!--${text}--><h4>b</h4><button><!--${text}--><i></i></button>`, `<!--${text}-->`))
 );
 const MARKUP = { "a.tsx": (s) => component(`  return <main>${s}</main>;`), "a.jsx": (s) => `export const A = () => <main>${s}</main>;`, "a.astro": (s) => `<main>${s}</main>`, "a.svelte": (s) => `<main>${s}</main>` };
 for (const [file, wrap] of Object.entries(MARKUP)) {
@@ -383,7 +387,7 @@ for (const [file, wrap] of Object.entries(MARKUP)) {
   );
 }
 
-add("head-razor-output.html", `-${TITLE}`, page("<main><h1>a</h1></main>", "<meta name='a'>\n@* the head *@\n@vite('app.js')\n@inertiaHead"));
+add("head-razor-output.html", `+${TITLE}`, page("<main><h1>a</h1></main>", "<meta name='a'>\n@* the head *@\n@vite('app.js')\n@inertiaHead"));
 
 add("chain-ends-in-and.tsx", "-a11y-no-duplicate-id", `export const A = ({ s }) => <T empty={s === S.Loading ? <p id="e">1</p> : s === S.Error && <p id="e">2</p>} />;\n`);
 add("ternary-next-to-and.tsx", "+a11y-no-duplicate-id", `export const A = ({ a, b }) => <T items={[a ? <p id="e">1</p> : null, b && <p id="e">2</p>]} />;\n`);
@@ -688,11 +692,11 @@ const HOLDERS = {
   "header-ids": ["a11y-td-headers-attr", (s) => `<table>${s}<tbody><tr><td headers="a">1</td><td>2</td></tr></tbody></table>`],
   object: [OBJECT, (s) => `<object data="a.svg">${s}</object>`],
 };
-// A text (`{{ x }}` is escaped, `<?= $x ?>` and Lit's `${x}` say nothing) gives a name, and no `<th>`, `<title>`, `<track>` or control.
-// Where HTML allows no text, in `<table>`, `<thead>` and `<tr>`, PHP and Lit can only write elements.
+// An output that is no include, block, slot or component gives a name, and stands for no `<th>`, `<title>`, `<track>` or control, as
+// in 6a797cd. Where HTML allows no text, in `<table>`, `<thead>` and `<tr>`, a value of JSX, Astro and Lit can only be elements.
 const isOnlyText = (s, holder) =>
   /^(?:label|table|thead|tbody|row|video|role-img|header-ids)/.test(holder) &&
-  (/^(?:\{% if a %\})?\{\{ \.?[Hh]ead \}\}/.test(s) || (/^(?:tbody|video|role-img|label)$/.test(holder) && /^<\?(?:=|php the_)/.test(s)) || (/^(?:tbody|video|role-img)$/.test(holder) && s.startsWith("${")));
+  (/^(?:\{% if a %\})?\{\{\{? (?:\.?[Hh]ead|super\(\)) \}/.test(s) || /^(?:<\?(?:=|php the_)|\{!!)/.test(s) || (/^(?:tbody|video|role-img)$/.test(holder) && /^(?:\$\{|\{head\}|\{p\.a && head\})/.test(s)));
 const inJsxNames = (s) => s.replace(/\bclass="/g, 'className="');
 for (const [syntax, [ext, wrap, open, closed]] of Object.entries(CONTENT)) {
   const form = ext === "tsx" ? (s) => wrap(inJsxNames(s)) : wrap;
@@ -985,7 +989,8 @@ tsx("label-render", `-${LABEL}`, 'const renderLabel = () => { return <Label html
   ["and", 'return <div>{form}{form && <p id="a">y</p>}</div>;'],
 ].forEach(([name, body]) => tsx(`value-${name}`, `+${ID}`, `const form = p.a ? <p id="a">x</p> : null; ${body}`));
 tsx("value-label-in-other-arm", `+${LABEL}`, 'const form = p.a ? <div><label htmlFor="a">x</label></div> : null; return form ?? <div><input id="a" type="text" /></div>;');
-["{{ form.name }} A", '{{ field|add_class:"x" }}', '{% render_field form.name class="x" %}', '<%= check_box_tag "a" %> a', "<?= form_input('a') ?>", "<?php echo $form->field($m, 'a') ?>", "@Html.TextBoxFor(m => m.Name) Name", "@Html.EditorFor(m => m.Name) Name", "<%= f.check_box :a %>", "{{ option.tag }} {{ option.label }}"].forEach((out, i) => html(`label-control-${i}`, `-${LABEL}`, `<label>${out}</label>`));
+['{% render_field form.name class="x" %}', '<%= check_box_tag "a" %> a', "<?= form_input('a') ?>", "<?php echo $form->field($m, 'a') ?>", "@Html.TextBoxFor(m => m.Name) Name", "@Html.EditorFor(m => m.Name) Name", "<%= f.check_box :a %>", "{{ form_widget(form.a) }} a", "{!! Form::checkbox('a', 1) !!} a", "{{ Form::text('a') }} a"].forEach((out, i) => html(`label-control-${i}`, `-${LABEL}`, `<label>${out}</label>`));
+["{{ form.name }} A", '{{ field|add_class:"x" }}', "{{ option.tag }} {{ option.label }}", "<%= f.label :a %>", "<%= f.text_field(:a).size %>", "{% render_fields a %}", "@Html.DisplayFor(m => m.Name)"].forEach((out, i) => html(`label-no-control-${i}`, `+${LABEL}`, `<label>${out}</label>`));
 // Several statements in one tag: X and Y exclude each other.
 [
   "<?php foo(); if ($a): ?>X<?php else: ?>Y<?php endif; ?>",
@@ -1073,7 +1078,140 @@ html("dialog-plain", `-${FOCUSABLE_HIDDEN}`, '<div x-data="{}"><div role="dialog
 tsx("dialog-plain", `-${FOCUSABLE_HIDDEN}`, 'return <div className="modal fade" ref={p.r} aria-hidden="true" tabIndex={-1}><button>x</button></div>;');
 html("knockout-names", "-a11y", "<img data-bind=\"attr: { src: url, alt: t }\"><button data-bind=\"attr: { 'aria-label': t }\"><i></i></button><button data-bind=\"text: t\"></button><img data-bind=\"attr: a\">");
 ['hx-get="/x" hx-trigger="load"', 'data-hx-get="/x" data-hx-trigger="every 2s"', 'data-i18n-title="x"', 'data-i18n="x"', 'x-bind="{ \':aria-label\': go }"'].forEach((attrs, i) => html(`button-filled-${i}`, `-${BUTTON}`, `<button ${attrs}><i class="x"></i></button>`));
-["{{ body|safe }}", "{{ x|date|safe }}", "{{ grid }}", "{{ account }}", "{{ count ? a : b }}", "<%= post.body %>", "{!! $post->date !!}", "By {{{ author }}}", "By <%- a %>", "@Model.Body", "{{ date_widget }}", "<%= date_select(:a) %>", 'Text {% include "a" %}', "<?php foo(); ?>", "@if($a) {{ $body }} @endif", "@if($a)\n{{ $body }}\n@endif", "@if($a) {!! $body !!} @endif", "{{ body }}&nbsp;", "{if $a} {{ body }} {/if}"].forEach((out, i) => html(`heading-output-${i}`, `-${HEADING}`, `<main><h1>a</h1><div>${out}</div><h3>x</h3></main>`));
-["<%= csrf_meta_tags %><%= yield :head %>", "@vite('a')\n@inertiaHead", "{{ seo }}", "<%= title_tag %>"].forEach((out, i) => html(`title-output-${i}`, `-${TITLE}`, page("<main>x</main>", out)));
+["{{ body|safe }}", "{{ x|date|safe }}", "{{ grid }}", "{{ account }}", "{{ count ? a : b }}", "<%= post.body %>", "{!! $post->date !!}", "By {{{ author }}}", "By <%- a %>", "@Model.Body", "{{ date_widget }}", "<%= date_select(:a) %>", "<?php foo(); ?>", "@if($a) {{ $body }} @endif", "@if($a)\n{{ $body }}\n@endif", "@if($a) {!! $body !!} @endif", "{{ body }}&nbsp;", "{if $a} {{ body }} {/if}"].forEach((out, i) => html(`heading-output-${i}`, `+${HEADING}`, `<main><h1>a</h1><div>${out}</div><h3>x</h3></main>`));
+["<%= csrf_meta_tags %><%= yield :head %>", "<c:if test='a'><jsp:include page='a.jsp' /></c:if>", "<partial name='_Head' />"].forEach((out, i) => html(`title-include-${i}`, `-${TITLE}`, page("<main>x</main>", out)));
+["@vite('a')\n@inertiaHead", "{{ seo }}", "<%= title_tag %>", "<c:if test='a'><link rel='a'></c:if>", '<style>{% include "a.css" %}</style>'].forEach((out, i) => html(`title-output-${i}`, `+${TITLE}`, page("<main>x</main>", out)));
 ['cardTitle={p.t}', 'titleText="x"', "header={<b>a</b>}", 'heading="A"'].forEach((prop, i) => tsx(`heading-prop-${i}`, `-${HEADING}`, `return <main><h1>a</h1><Card ${prop}><h3>b</h3></Card></main>;`));
 [["{!p.open ? null : IT}", "-"], ["{p.open && IT}", "-"], ["{!p.open && IT}", "+"], ["{p.open ? null : IT}", "+"]].forEach(([wrap, sign], i) => tsx(`autofocus-${i}`, `${sign}a11y-no-autofocus`, `return <div>${wrap.replace("IT", '<input aria-label="x" autoFocus />')}</div>;`));
+
+// ---- Part 8: what the rules take as given, one case for each form (docs/concepts.md); a11y-boundary.mjs has what is next to them ----
+["{% include 'a' %}", "{%- include 'a' with a=b only -%}", "{% extends 'a' %}", "{% block a %}{% endblock %}", "{% embed 'a' %}{% endembed %}", "{% render 'a', b: c %}", "{% partial a %}", "{% component 'a' %}{% endcomponent %}", "{% slot a %}{% endslot %}", "{% section 'a' %}", "{{ include('a', {b: c(1)}) }}", "{{ block('a')|raw }}", "{{ component('a') }}", "{{ render(controller('a')) }}", "{{> a}}", "{{#> a b=c}}x{{/a}}", '{{ template "a" . }}', '{{- block "a" .B -}}{{ end }}', '{{ partial "a" (dict "b" .) }}', "{{yield}}", "{{outlet}}", "{{ $slot }}", "<%= render 'a', b: c %>", "<%= render(A.new) do %><% end %>", "<%= render @posts %>", "<%= yield %>", "<%= yield :a %>", "<%= yield(:a) if a %>", "<%= content_for :a %>", "<%= partial 'a' %>", "<%- include('a', { b: c }) %>", "<%- await include('a') -%>", '<%@ include file="a.jsp" %>', "<?php include 'a.php'; ?>", "<?php if ($a): require_once __DIR__ . '/a.php'; endif; ?>", "<?php get_header(); ?>", "<?php get_template_part('a', 'b'); ?>", "<?= $this->render('a', [$b]) ?>", "@include('a', ['b' => 1])", "@includeWhen($a, 'b')", "@@include('a.html')", "@yield('a')", "@extends('a')", "@component('a')", "@livewire('a')", "@RenderBody()", '@RenderSection("a", false)', '@await RenderSectionAsync("a")', '@Html.Partial("a")', '@await Html.PartialAsync("a")', '@await Component.InvokeAsync("a")', '<partial name="a" />', "<vc:a></vc:a>", "{include file='a.tpl'}", "{block name=a}{/block}", '<#include "a.ftl">', "<#nested>", '<jsp:include page="a.jsp" />', '<c:import url="a" />', '<tiles:insertAttribute name="a" />'].forEach((out, i) => {
+  html(`include-${i}-heading`, `-${HEADING}`, `<main><h1>a</h1>${out}<h4>b</h4></main>`);
+  html(`include-${i}-title`, `-${TITLE}`, page("<main>x</main>", out));
+  html(`include-${i}-table`, "-a11y-table-headers", `<table>${out}<tr><td>1</td><td>2</td></tr></table>`);
+});
+["<c:out value='a' />", "<fmt:message key='a' />", "<c:if test='a'><i></i></c:if>", "<div {{ attrs }}></div>", '<div role="{{ r }}"></div>', '<div v-html="a"></div>', "<!--#exec cmd='a' -->"].forEach((out, i) => html(`no-include-${i}`, `+${HEADING}`, `<main><h1>a</h1>${out}<h4>b</h4></main>`));
+html("no-include-video", `+${CAPTION}`, "<video controls src='a.mp4'><c:if test='a'><p>x</p></c:if><fmt:message key='a' /></video>");
+html("include-video", `-${CAPTION}`, "<video controls src='a.mp4'><jsp:include page='a.jsp' /></video>");
+["{children}", "{p.children}", "{slots.head}", "{slots.head?.(1)}", "{this.renderHead({ a: f(1) })}", "<Head />"].forEach((out, i) => tsx(`slot-${i}`, `-${HEADING}`, `return <main><h1>a</h1>${out}<h4>b</h4></main>;`));
+["{children.length}", "{p.children && 1}", "{slotted}", "{slot === 1}", "{renderPrice() + 1}", "{head}"].forEach((out, i) => tsx(`no-slot-${i}`, `+${HEADING}`, `return <main><h1>a</h1>${out}<h4>b</h4></main>;`));
+
+// The click of a delegated control: every form of the grammar, and what it does not accept.
+const inRow = (handler, before = "") => `${before}export const Row = (p) => <div className="card" onClick={${handler}}><span>{p.name}</span><button type="button" onClick={p.remove}>x</button></div>;`;
+[
+  '(e) => { if (e.target.closest("button") !== null) open(); }',
+  '(e) => { if (e.target.closest("button") === null) return; go(); }',
+  '(e) => { if (!e.target.closest("button")) return; go(); }',
+  '(e) => { const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button"); if (!b) return; go(b); }',
+  '(e) => { const b = e.target.closest("button"); if (!b || b.disabled) return; go(b); }',
+  '(e) => { const b = e.target.closest("button"); if (b) go(b); }',
+  '(e) => e.target.matches("button") && go()',
+  '(e) => e.target.tagName === "BUTTON" && go()',
+  '(e) => { if (e.target.tagName !== "BUTTON") return; go(); }',
+  '(e) => { const { target } = e; if (!target.closest("button")) return; go(); }',
+  '({ target }) => { if (!target.closest("button")) { return; } go(); }',
+  '(e) => { e.preventDefault(); const t = e.target as HTMLElement; const b = t.closest("button"); if (b === null) return; go(); }',
+  '(e) => { if (e.target.closest("button") && a) { go(); } }',
+  '(e) => { const b: HTMLElement | null = (e.target as Element).closest("button") as HTMLElement; if (b == null) return; go(); }',
+  '(e) => { if (e.target.closest("button") != undefined) go(); }',
+  '(e) => { const { target: t } = e; if (!t.matches("button")) return; go(); }',
+].forEach((handler, i) => add(`delegate-${i}.tsx`, `-${CLICK}`, inRow(handler)));
+[
+  '(e) => { if (e.target.closest("button") === null) open(); }',
+  '(e) => { const b = e.target.closest("button"); if (b === null) go() }',
+  '(e) => { const b = e.target.closest("button"); if (null === b) go() }',
+  '(e) => { const o = e.target.closest("button") === null; if (o) go() }',
+  '(e) => e.target.closest("button") === null && go()',
+  '(e) => { if (!(e.target.closest("button"))) go() }',
+  '(e) => { if (Boolean(e.target.closest("button")) === false) go() }',
+  '(e) => { if (e.target.matches("button") === false) go() }',
+  '(e) => { if (!!e.target.closest("button")) return; go() }',
+  '(e) => { const id = e.target.closest("button")?.dataset.id; if (id !== "x") go() }',
+  '(e) => { const a = e.target.closest("button") ?? e.currentTarget; if (!a) return; go(a) }',
+  '(e) => { const a = e.target.closest("button") || e.currentTarget; if (!a) return; go(a) }',
+  '(e) => { if (e.target.closest("button")) return; go(); }',
+  '(e) => { if (!e.target.closest("button") && a) return; go(); }',
+  '(e) => { if (e.target.closest("button") || a) go(); }',
+  '(e) => { if (e.target.closest("button")) a(); else go(); }',
+  '(e) => { if (e.target.closest("button")) a(); go(); }',
+  '(e) => { e.target.closest("button") && a(); go(); }',
+  '(e) => { e.target.closest("button") && a()\n go(); }',
+  '(e) => e.target.closest("button") ? 0 : go()',
+  '(e) => { e.target.closest("button") && a(), go() }',
+  '(e) => { if (go() || !e.target.closest("button")) return; }',
+  '(e) => { go(); if (!e.target.closest("button")) return; }',
+  '(e) => { if (!e.target.closest("div")) return; go(); }',
+  '(e) => { if (!e.target.closest("button").disabled) return; go(); }',
+  '(e) => { if (e.target.tagName !== "BUTTON") go(); }',
+  '(e) => { if (!e.target.tagName === "BUTTON") return; go(); }',
+  '(e) => { if (!e.target.closest("button")) return a && go(); }',
+  '(e) => { if (e.target.closest("button") == a) go(); }',
+  '(e) => { if (!e.currentTarget.closest("button")) return; go(); }',
+  '(e) => { if (e.target.closest("button") !== null) return; go(); }',
+  '(e) => { if (!e.target.closest("button") !== null) go(); }',
+  '(e) => { const b = e.target.closest("button"); const c = go(); if (!b) return; }',
+  '(e) => { if (e.target.matches("button") !== null) go(); }',
+].forEach((handler, i) => add(`no-delegate-${i}.tsx`, `+${CLICK}`, inRow(handler)));
+["const on: MouseEventHandler<HTMLDivElement> = (e) =>", "const on: React.MouseEventHandler = async (e: React.MouseEvent<HTMLDivElement>) =>", "function on(e) "].forEach((head, i) => {
+  add(`delegate-named-${i}.tsx`, `-${CLICK}`, inRow("on", `${head} { if (!e.target.closest("button")) return; go(); };\n`));
+  add(`no-delegate-named-${i}.tsx`, `+${CLICK}`, inRow("on", `${head} { if (e.target.closest("button")) return; go(); };\n`));
+});
+add("no-delegate-around.tsx", `+${CLICK}`, 'export const Row = () => <label className="x"><div onClick={(e) => { if (!e.target.closest("label")) return; go(); }}><b>a</b></div></label>;');
+
+// What stands between two branches, and what a loop is: + is a duplicate id.
+{
+  const X = '<p id="r">1</p>';
+  const Y = '<p id="r">2</p>';
+  const php = (m, c = "$a") => `<?php if (${c}): ?>${X}<?php endif; ?>\n${m}\n<?php if (!${c}): ?>${Y}<?php endif; ?>`;
+  const erb = (m) => `<% if a %>${X}<% end %>\n${m}\n<% unless a %>${Y}<% end %>`;
+  const ejs = (m) => `<% if (a) { %>${X}<% } %>\n${m}\n<% if (!a) { %>${Y}<% } %>`;
+  const jin = (m) => `{% if a %}${X}{% endif %}\n${m}\n{% if not a %}${Y}{% endif %}`;
+  const hb = (m) => `{{#if a}}${X}{{/if}}\n${m}\n{{#unless a}}${Y}{{/unless}}`;
+  const go = (m) => `{{ if $a }}${X}{{ end }}\n${m}\n{{ if not $a }}${Y}{{ end }}`;
+  const sm = (m) => `{if $a}${X}{/if}\n${m}\n{if !$a}${Y}{/if}`;
+  const ftl = (m) => `<#if a>${X}</#if>\n${m}\n<#if !a>${Y}</#if>`;
+  const bl = (m) => `@if($a)\n${X}\n@endif\n${m}\n@if(!$a)\n${Y}\n@endif`;
+  const loop = (o, c) => `${o}<% if u.admin? %>${X}<% else %>${Y}<% end %>${c}`;
+  [
+    ...["", "<?= $b ?>", "<?= $a ?>", "<?= $a->name ?>", "<?php $b = 1; ?>", "<?php foreach ($l as $i): ?><i></i><?php endforeach; ?>", "<?php foreach ($a as $i): ?><i></i><?php endforeach; ?>", "<?php if ($a): ?>x<?php endif; ?>", "<?php if (count($a) > 0) { ?>x<?php } ?>", "<?= $a ? 'x' : 'y' ?>", "<?php foo($b); ?>", "<?php $b['a'] = 1; ?>"].map((m) => [false, php(m)]),
+    ...["<?php $b = $a; ?>", "<?php $a = 1; ?>", "<?php $a++; ?>", "<?php ++$a; ?>", "<?php $a += 1; ?>", "<?php $a .= 'x'; ?>", "<?php $a[] = 1; ?>", "<?php $a['x'] = 1; ?>", "<?php $a->b = 1; ?>", "<?php foo($a); ?>", "<?php $a->next(); ?>", "<?= array_shift($a) ?>", "<?php [$a, $b] = $c; ?>", "<?php list($a) = $c; ?>", "<?php foreach ($l as $a): ?><i></i><?php endforeach; ?>", "<?php foreach ($l as $k => $a) { ?><i></i><?php } ?>", "<?php if ($x) $a = 1; ?>", "<?php if ($x): $a = 1; endif; ?>", "<?php $b = &$a; ?>", "<?php while ($a = next()) { ?><i></i><?php } ?>", "<?php $a ??= 1; ?>", "<?php\nfoo(\n $a\n);\n?>", "<?php unset($a); ?>"].map((m) => [true, php(m)]),
+    [true, `<?php if ($a): ?>${X}<?php endif; ?>\n<?php\n$a = f();\nif (!$a): ?>${Y}<?php endif ?>`],
+    [true, `<?php if ($n == 1): ?>${X}<?php endif; $n++; if ($n == 2): ?>${Y}<?php endif ?>`],
+    [true, `<?php if ($n == 1): ?>${X}<?php endif; $n += 1; ?><?php if ($n == 2): ?>${Y}<?php endif ?>`],
+    [false, `<?php if ($n == 1): ?>${X}<?php endif; if ($n == 2): ?>${Y}<?php endif ?>`],
+    ...["", "<%= a %>", "<%= b.name %>", "<% b.each do |i| %><i></i><% end %>", "<% if a %>x<% end %>"].map((m) => [false, erb(m)]),
+    ...["<% a = nil %>", "<% a ||= 1 %>", "<% a << 1 %>", "<% a.shift %>", "<%= a.shift %>", "<% foo a %>", "<% foo(a) %>", "<% a += 1 %>", "<% a, b = 1, 2 %>", "<% b, a = 1, 2 %>"].map((m) => [true, erb(m)]),
+    [true, `<% if a %>${X}<% end; a = nil; unless a %>${Y}<% end %>`],
+    [true, `@if (a) { ${X} }\n@{ a = f(new { b = 1 }); }\n@if (!a) { ${Y} }`],
+    ...["", "<%= a %>", "<%= a.b %>", "<% b.forEach((i) => { %><i></i><% }) %>"].map((m) => [false, ejs(m)]),
+    ...["<% a = false %>", "<% a++ %>", "<% i = 0; a -= 1; %>", "<% foo(a) %>", "<% a.pop() %>", "<%= a.pop() %>", "<% ({ a } = b) %>", "<% let { a } = b; %>"].map((m) => [true, ejs(m)]),
+    [true, `<% if (a) { %>${X}<% } %><% a = false; if (!a) { %>${Y}<% } %>`],
+    ...["", "{{ a }}", "{{ a.b }}", "{{ a|date }}", "{% for i in a %}<i></i>{% endfor %}", "{% if a.b %}x{% endif %}", "{% url 'x' b %}"].map((m) => [false, jin(m)]),
+    ...["{% set a = 1 %}", "{% assign a = 1 %}", "{% capture a %}x{% endcapture %}", "{% do a.append(1) %}", "{{ a.pop() }}", "{% foo a %}", "{% foo as a %}", "{% set a, b = c %}"].map((m) => [true, jin(m)]),
+    ...["", "{{a}}", "{{foo b}}", "{{a.b}}"].map((m) => [false, hb(m)]),
+    ...["", "{{ $a }}", "{{ $b := 1 }}", "{{ range $i := .L }}<i></i>{{ end }}"].map((m) => [false, go(m)]),
+    ...["{{ $a = 1 }}", "{{- $a = 1 }}"].map((m) => [true, go(m)]),
+    ...["", "{$b = 1}", "{$a}", "{foreach $a as $b}<i></i>{/foreach}"].map((m) => [false, sm(m)]),
+    ...["{$a = 1}", "{assign var='a' value=1}", "{assign var=a value=1}", "{$a++}", "{assign 'a' 1}"].map((m) => [true, sm(m)]),
+    ...["", "<#list a as b><i></i></#list>"].map((m) => [false, ftl(m)]),
+    ...["<#assign b = a>", "<#assign a = 1>", "<#local a = 1>", "<@foo a/>"].map((m) => [true, ftl(m)]),
+    ...["", "{{ $a }}", "{{ $b }}", "{{ $a->name }}"].map((m) => [false, bl(m)]),
+    ...["{{ $a = 1 }}", "@php $a = 1; @endphp", "@php($a = 1)", "@php\n$a++;\n@endphp"].map((m) => [true, bl(m)]),
+    ...["@users.find_each do |u|", "@users.find_in_batches do |u|", "@l.in_groups_of(3) do |u|", "@l.reverse_each do |u|", "f.fields_for :a do |u|", "f.simple_fields_for :a do |u|", "@l.anything do |u|", "@l.each do |u|"].map((o) => [true, loop(`<% ${o} %>`,"<% end %>")]),
+    [true, loop(`<%= collection_check_boxes(:a) do |u| %>`,"<% end %>")],
+    ...["form_with(model: a) do |u|", "form_for a do |u|", "simple_form_for a do |u|", "content_tag :div do"].map((o) => [false, loop(`<%= ${o} %>`,"<% end %>")]),
+    ...["array_map(function ($u) {", "array_walk($l, function ($u) {", "$l->each(function ($u) {"].map((o) => [true, `<?php ${o} ?><?php if ($u) { ?>${X}<?php } else { ?>${Y}<?php } ?><?php }, $l); ?>`]),
+    [true, `<?php foreach ($l as $u) if ($u) { ?>${X}<?php } else { ?>${Y}<?php } ?>`],
+    [false, `<?php foreach ($l as $u) f($u); if ($v) { ?>${X}<?php } else { ?>${Y}<?php } ?>`],
+    ...["#each-in l as |k v|", "#list l", "#x as |u|", "#each l"].map((o) => [true, `{{${o}}}{{#if u}}${X}{{else}}${Y}{{/if}}{{/${o.slice(1).split(" ")[0]}}}`]),
+    [false, `{{#if l}}{{#if u}}${X}{{else}}${Y}{{/if}}{{/if}}`],
+    [false, `{{#with l as |u|}}{{#if u}}${X}{{else}}${Y}{{/if}}{{/with}}`],
+  ].forEach(([isDuplicate, source], i) => html(`between-${i}`, `${isDuplicate ? "+" : "-"}${ID}`, source));
+}
+
+// A closed dialog takes no part in the headings and landmarks of the page; its controls are judged.
+for (const [name, dialog] of [["modal", 'class="modal fade" id="m" aria-hidden="true"'], ["role", 'role="dialog" aria-hidden="true"']]) {
+  html(`dialog-${name}`, `-${HEADING} -${NAV} +${BUTTON}`, `<main><h1>a</h1><nav>x</nav><div ${dialog}><h4>b</h4><nav>y</nav><button><i></i></button></div><h2>c</h2></main>`);
+  html(`dialog-${name}-after`, `+${HEADING}`, `<main><h1>a</h1><div ${dialog}><h2>b</h2></div><h3>c</h3></main>`);
+}
+tsx("dialog-modal", `-${HEADING}`, 'return <main><h1>a</h1><div className="modal fade" aria-hidden="true"><h5 className="modal-title">b</h5></div></main>;');

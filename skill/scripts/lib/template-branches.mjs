@@ -21,7 +21,8 @@ const blank = (text) => text.replace(/[^\n]/g, " ");
 
 // What a tag does, as a list of steps: { open, word, tests, isLoose, subject, labels }, { arm, tests, labels, canFall }, { close }
 // or { leave }. `tests` is a list of [condition, is it true or false]; none means always. `isLoose`: a loop or a section, which
-// counts as there unless its place, what is around it, or a style sheet also asks whether it is.
+// counts as there unless its place, what is around it, or a style sheet also asks whether it is. `isInLoop`: the statement of a loop
+// without braces.
 const iterableOf = (text) => (text.includes(";") ? text : text.replace(/^[\s\S]*?(?:\sin\s|:=)|\s+as\s[\s\S]*$/g, "")).trim();
 /** `'a', 'b' or 'c'` of a `when`. */
 const labelsOf = (text) => {
@@ -92,7 +93,11 @@ function stepsOfCode(tag) {
   const isRuby = !isPhp && (!mask.includes(";") || /\bend\b/.test(mask));
   const steps = [];
   let from = 0; // the start of the statement
-  const open = (to, step) => steps.push({ open: true, at: from, head: mask.slice(from, to), ...step });
+  let loopBefore = -1; // the end of a loop without braces: `foreach ($a as $b) if ($b) {`
+  const open = (to, step) => {
+    steps.push({ open: true, at: from, head: mask.slice(from, to), ...(loopBefore !== -1 && skip(loopBefore) === from ? { isInLoop: true } : {}), ...step });
+    loopBefore = -1;
+  };
   const close = () => {
     const own = steps.findLastIndex((s) => s.open);
     if (own === -1) steps.push({ close: true });
@@ -124,7 +129,10 @@ function stepsOfCode(tag) {
         return after + 1;
       }
       // One statement without braces, there or in the next line. Ruby goes on with an operator: `if (a) && b`.
-      if (isPhp || /^[^\S\n]*(?!(?:and|or|then|do)\b)[$@\w]/.test(mask.slice(stop + 1)) || (!isRuby && after < mask.length && mask.slice(stop, after).includes("\n"))) return stop + 1;
+      if (isPhp || /^[^\S\n]*(?!(?:and|or|then|do)\b)[$@\w]/.test(mask.slice(stop + 1)) || (!isRuby && after < mask.length && mask.slice(stop, after).includes("\n"))) {
+        if (/^(?:for|foreach|while)$/.test(word)) loopBefore = stop + 1;
+        return stop + 1;
+      }
     }
     if (isPhp) return end;
     const stop = lineEnd(end);
