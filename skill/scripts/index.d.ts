@@ -313,7 +313,7 @@ export interface AuditOptions {
   failOnUnusedIgnores?: boolean;
   findingBaselinePath?: string | null;
   changed?: string | null;
-  /** Git ref: gate only findings on lines added or modified since the merge base of this ref and HEAD (`--changed-lines`). */
+  /** Git ref: gate only findings that the changes since the merge base of this ref and HEAD touch or cause (`--changed-lines`). */
   changedLines?: string | null;
   ratchetTolerance?: number | null;
   crossOsRatchet?: boolean;

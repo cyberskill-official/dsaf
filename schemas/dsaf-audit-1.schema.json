@@ -104,7 +104,7 @@
       }
     },
     "changedLines": {
-      "description": "Present only with --changed-lines <git-ref>: findings are compared with the lines added or modified since the merge base of the ref and HEAD (working tree and untracked files included).",
+      "description": "Present only with --changed-lines <git-ref>: findings are compared with the changes since the merge base of the ref and HEAD (working tree and untracked files included).",
       "type": "object",
       "required": [
         "baseRef",
@@ -1142,7 +1142,7 @@
             "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
-            "description": "Present only with --changed-lines. changed: on an added or modified line (or a file-level finding in a new or edited file); pre-existing: elsewhere, reported but not gated; project: not tied to a source line, gates as without the flag.",
+            "description": "Present only with --changed-lines. changed: on an added or modified line, or in a changed file and not there at the merge base; pre-existing: the merge base had it too, reported but not gated; project: not tied to a source line, gates as without the flag.",
             "type": "string",
             "enum": [
               "changed",

@@ -97,7 +97,8 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 | `--axe <path>`, `--executable-path <path>`, `--theme-toggle <sel>`, `--no-hide-overlays` | `check`, `audit`, `runtime` | Configures local `axe-core` script injection, Chromium executable path, dark/light theme switcher selector, and overlay visibility during runtime screenshots. |
 | `--zero-js`, `--focus-aaa`, `--reflow-400`, `--max-accent-area <n>` | `check`, `audit`, `runtime` | Enables zero-JS hydration check, AAA focus visibility check, 400%/320px reflow check, and accent-area craft threshold (`0 < n <= 1`). |
 | `--target-timeout <seconds>` | `check`, `audit`, `runtime`, `inspect` | Time limit for one page in a browser run (default `120`, `0` turns it off). A page that has not finished is closed and reported as not analysed, exit `3`. `check` and `audit` also limit the whole browser audit, see `DSAF_RUNTIME_TIMEOUT_MS` in [Environment variables](#_7-environment-variables). |
-| `--annotate-failures`, `--inline-screenshots` | `check`, `audit`, `runtime` | Captures annotated Playwright element overlays (`--annotate-failures`) and embeds base64 screenshots in HTML reports (`--inline-screenshots`). |
+| `--annotate-failures` | `check`, `audit`, `runtime` | Captures annotated Playwright element overlays. |
+| `--inline-screenshots` | `check`, `audit` | Embeds base64 screenshots in HTML reports. |
 
 ### Changed-lines gating
 
@@ -135,12 +136,12 @@ As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a pub
 
 | Variable | Effect |
 |---|---|
-| `DSAF_PROFILE` | Sets the default gate profile when `--profile` and `dsaf.config.json` do not specify one. One of `wcag22-aa`, `wcag21-aa`, `design-system`, `strict`, exactly as written; any other non-empty value is an error (exit `2`). |
+| `DSAF_PROFILE` | Sets the default gate profile when `--profile` and `dsaf.config.json` do not specify one. One of `wcag22-aa`, `wcag21-aa`, `design-system`, `strict`, exactly as written; any other non-empty value is an error (exit `2`) in every command that scans. |
 | `DSAF_OFFLINE=1` | Disables all npm registry version checks and the `git ls-remote` release tag check across every command, including `dsaf update` and `dsaf doctor`. |
 | `DSAF_NO_UPDATE_CHECK=1` | Suppresses interactive post-command update notices and `dsaf doctor` / GitHub Action registry lookups. |
 | `DSAF_MAX_FILE_BYTES` | Overrides the per-file byte size limit (default `1000000`), including in the generated `check-design-discipline.mjs` guardrail checker, where `0` disables the limit. |
 | `DSAF_FAIL_ON_SKIPPED=0` | Lets the generated `check-design-discipline.mjs` checker pass with files it could not judge. By default such a file fails the checker (exit `1`), as in `dsaf hook check`; `1` is the same as the default. The files are always listed on `DSAF_DISCIPLINE_SKIPPED` output with their path and reason (too large, binary, nested over 256 levels, or a broken link named like a UI file). |
-| `DSAF_FILE_TIMEOUT_MS` | Overrides the per-file analysis timeout in milliseconds (default `10000`; a file of up to 8 KB always gets at least `1000`). `dsaf hook stdin` stops after `3500` at most, because the agent waits 5 seconds, and its answer then says that the file was not checked. Like `DSAF_MAX_FILE_BYTES`, a value that is not a number of 0 or more is an error (exit `2`), in every command. |
+| `DSAF_FILE_TIMEOUT_MS` | Overrides the per-file analysis timeout in milliseconds (default `10000`; a file of up to 8 KB always gets at least `1000`). `dsaf hook stdin` stops after `3500` at most, because the agent waits 5 seconds, and its answer then says that the file was not checked. Like `DSAF_MAX_FILE_BYTES`, a value that is not a number of 0 or more is an error (exit `2`) in every command that scans. |
 | `DSAF_TARGET_TIMEOUT=<seconds>` | Time limit in seconds for one page in a browser run of `dsaf runtime`, `dsaf inspect`, `dsaf check` and `dsaf audit` (default `120`, `0` turns it off). `--target-timeout` takes precedence. A page that runs past it is reported as not analysed, the other pages still run, and the command exits `3`. A value that is not a whole number of 0 or more is an error (exit `2`) when a page is audited. |
 | `DSAF_RUNTIME_TIMEOUT_MS` | Time limit in milliseconds for the whole browser audit, all pages together, that `dsaf check` and `dsaf audit` start (default `1800000`, 30 minutes; `0` turns it off). It applies whatever `--target-timeout` is. A browser audit that runs past it is stopped, the audit report is not written and the command exits `3`. A value that is not a number of 0 or more is an error (exit `2`). |
 | `DSAF_NO_SANDBOX=1` | Starts Chromium without its operating system sandbox (equivalent to `--no-sandbox`). |

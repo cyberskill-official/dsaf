@@ -321,7 +321,7 @@
             "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
-            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, gates), \"pre-existing\" (elsewhere in the file, listed but does not gate) or \"project\" (not tied to a source line, gates).",
+            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, or in a changed file and not there at the merge base; gates), \"pre-existing\" (the merge base had it too; listed but does not gate) or \"project\" (not tied to a source line, gates).",
             "type": "string",
             "enum": [
               "changed",
@@ -417,7 +417,7 @@
             "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
-            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, gates), \"pre-existing\" (elsewhere in the file, listed but does not gate) or \"project\" (not tied to a source line, gates).",
+            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, or in a changed file and not there at the merge base; gates), \"pre-existing\" (the merge base had it too; listed but does not gate) or \"project\" (not tied to a source line, gates).",
             "type": "string",
             "enum": [
               "changed",
@@ -451,7 +451,7 @@
       }
     },
     "changedLines": {
-      "description": "Present only with --changed-lines <git-ref>: findings are compared with the lines added or modified since the merge base of the ref and HEAD (working tree and untracked files included). Findings marked pre-existing are left out of the gate.",
+      "description": "Present only with --changed-lines <git-ref>: findings are compared with the changes since the merge base of the ref and HEAD (working tree and untracked files included). Findings marked pre-existing are left out of the gate.",
       "type": "object",
       "required": [
         "baseRef",

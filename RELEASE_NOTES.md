@@ -15,7 +15,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf tokens` also checks single `duration`, `cubicBezier`, `number` and `fontFamily` tokens, and the range of color components.
 - `DESIGN.md` audit, export and Figma diff agree on what is a token: a role named `title`, `label` or `type` is a color again, and a role beside `$value` is reported as an invalid color and not exported. An export, in every format, leaves out values that are not valid or not resolved, names each one on stderr and exits `1` (MCP: `skipped`).
 - `dsaf fix` no longer writes `lang="en"`. Pass `--lang <tag>` to set the page language; without it, a missing `lang` is listed as manual.
-- `dsaf fix` replaces `transition: all` with the usual state properties plus every property that your state rules and state classes change, and Tailwind `transition-all` with `transition`. When it does not know every class of the element (a `className` prop, a variable, a spread, a component, a shared `cva()` string), or a rule uses `@include` or `@extend`, it lists the finding as manual. It does the same when a script in the project sets a style, such as `el.style.height`, on an element it does not name.
+- `dsaf fix` replaces `transition: all` with the usual state properties plus every property that your state rules and state classes change, and Tailwind `transition-all` with `transition`. When it does not know every class of the element (a `className` prop, a variable, a spread, a component, a shared `cva()` string), or a rule uses `@include` or `@extend`, or no state rule or state class shows what the transition animates, it lists the finding as manual. It does the same when a script in the project sets a style, such as `el.style.height`, on an element it does not name.
 - `dsaf fix` no longer changes `100vw` or `w-screen`. Whether `100%` is right depends on the ancestors of the box, so every `dsaf/no-100vw` finding is listed with advice.
 - `dsaf fix` lists a focus outline reset that it cannot repair, instead of adding a rule on every run. It does not replace colors in `:export` and `:import` blocks, or with tokens defined only in a Vue `<style scoped>` or under `html` in a Svelte style block.
 - `dsaf fix --apply` finishes the other files when one cannot be written, lists it in `filesNotWritten` and exits `3` (was `2`).
@@ -25,7 +25,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - An MCP call stops after 120 seconds. Set `DSAF_MCP_CALL_TIMEOUT_MS` to change this.
 - `dsaf update <project> --all-agents` changes that project only. Use `--scope user`, or leave out the target, to update installs in your home directory.
 - Running `dsaf setup` again no longer resets an edited hook entry. Only the pinned version changes.
-- GitHub Action: the exit code of the audit decides the gate. A run with `finding-baseline` and `fail-on-new` that exited `1` for another reason, such as a changed policy file, used to pass and now fails.
+- GitHub Action: the exit code of the audit decides the gate. This also holds with `finding-baseline` and `fail-on-new`.
 - GitHub Action: true/false inputs accept `true` and `false` in any case. An empty value is the default (it used to switch `fail-on-floor` off), and any other value stops the run with exit code `2`.
 - GitHub Action: `fail-on-unanalysed` is empty by default, so your config or the CLI default decides. `"true"` still fails on any skipped file. `"false"` passes `--no-fail-on-unanalysed`, so no skipped file fails the gate.
 - `--rule-set`: a rule that was experimental in the pinned release no longer starts to block when a later release makes it stable. `--profile strict` is unchanged.
@@ -40,7 +40,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A broken symbolic link named like a UI file makes the run incomplete (exit `3`). A link to UI code outside the target is listed as skipped. List a link in `ignores` to accept it.
 - Under `--changed-lines`, findings gate in files Git shows no line diff for (binary or `-diff` attribute, UTF-16), in a submodule whose pointer moved, and in git-ignored build output.
 - Waivers expire by the system date; `SOURCE_DATE_EPOCH` no longer affects them. A Floor waiver needs an `approvedBy` other than its `owner` and an expiry at most 365 days away.
-- An invalid `DSAF_PROFILE`, `DSAF_MAX_FILE_BYTES`, `DSAF_FILE_TIMEOUT_MS` or `DSAF_RUNTIME_TIMEOUT_MS` is an error (exit `2`) instead of being ignored.
+- An invalid `DSAF_PROFILE`, `DSAF_MAX_FILE_BYTES`, `DSAF_FILE_TIMEOUT_MS` or `DSAF_RUNTIME_TIMEOUT_MS` is an error (exit `2`) in every command that scans, instead of being ignored.
 - `--allow-soft-skip` accepts only a missing browser; a browser that crashes fails the run. Soft skips are refused on pull requests into `main`, `master` or `release/...`, as they already were on those branches.
 - The browser audit started by `check` or `audit` stops after 30 minutes (exit `3`). Set `DSAF_RUNTIME_TIMEOUT_MS` to change this.
 - `dsaf hook check` exits `3`, not `1`, when a file could not be read and the run also fails because files were not analysed. This matches `dsaf check`.
@@ -101,13 +101,12 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A `|` in a file name no longer adds fields to dense output.
 - GitHub Action: new `sarif-category` input. Without it, two runs of the action on one commit replace each other's Code Scanning results. Setting or changing it moves the alerts to the new category; the old ones stay open until you delete the old analyses.
 - GitHub Action: `node-version: ""` uses the Node.js already on `PATH`; a SARIF upload or pull request comment that failed prints a warning; exit `3` has its own message, and a gate failure names its reason; the update notice names the exact release tag to pin.
-- Rule metadata and the rules reference show `stableSince` for rules that shipped as experimental. `dsaf integrity --json` reports the time of each suite (`ms`), and `--jobs <n>` sets how many run at the same time.
+- Rule metadata and the rules reference will show `stableSince` for a rule that is promoted from experimental; none has been yet. `dsaf integrity --json` reports the time of each suite (`ms`), and `--jobs <n>` sets how many run at the same time.
 - Docs: `--rule-set` freezes which rules may block, not what they detect; fork pull requests and `pull_request_target` are explained.
 - `dsaf hook install --local` keeps the arguments of an existing hook that only starts DSAF, such as `--tier all`, for every way to start the package (`npx`, `pnpm dlx`, `bunx`, `-p`), and `--track-latest` now also changes a hook that starts a local file.
 - The workflow examples in the documentation pin third-party actions by commit.
 - `dsaf inspect` includes transparency, opacity and all backgrounds behind the text, and reads `oklch()`, `lab()` and `color()`. When an image, gradient or filter makes contrast unknown, it reports `null` and `wcagContrastReason`.
 - The `dsaf_fix_preview` MCP tool accepts `lang`, like `dsaf fix --lang`.
-- `dsaf fix` plans Tailwind transitions in large files in linear time: 12,000 elements take 1.5 s instead of 6.9 s.
 - New rule `dsaf/policy-changed` (experimental, Finish): with `--changed-lines`, DSAF reports edits to `dsaf.config.json`, the files it extends, `.dsaf/waivers.json` and the finding baseline. `docs/ci-recipes.md` shows how to take the policy from the base branch.
 - `check` and the Markdown report say what the policy took out: rules that are off, ignored paths and waived findings, with the Floor count.
 - New `--target-timeout` on `dsaf check` and `dsaf audit`. The SARIF file of `dsaf tokens` says why the run stopped when it exits `3`. A flag that conflicts with a locked setting gives the same message in every command, the API and the MCP tools.
@@ -118,7 +117,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A fix to the scanner reaches the generated checker without a second change, and `dsaf guardrails` stops with an error rather than write an incomplete checker. The checker names the line of every waiver whose reason it does not accept.
 - The edit-time hook has a time budget and says "not checked" when it runs out. Its messages are escaped and capped.
 - Large minified stylesheets and deeply repeated markup or templates are analysed in seconds, not minutes.
-- The initial value of a registered `@property` in a styled template is no longer reported as a hardcoded color, and `{{!value}}` is no longer read as a template comment.
+- The initial value of a registered `@property` in a styled template is no longer reported as a hardcoded color.
 - Each rule has one record, from which the catalogs, the rule reference, persona routing and the lists of evaluated rules are built. DSAF refuses to load a built-in rule without file domains or a persona group.
 - `dsaf hook install` and `dsaf setup` keep several DSAF entries in one slot and remove only exact duplicates. A command that only starts DSAF is repaired when its path is gone, and keeps its environment, arguments, timeout and matcher. In a command that does more, such as `prettier … && npx … hook stdin` or `sh -c "…"`, only the pinned version moves. When it cannot run, or cannot be switched or removed as asked, it stays, is named, and DSAF adds its own entry. Hooks with a space in the path, with runner flags, inside `if … then …`, or written as `dsaf hook stdin` are recognized, so installing again adds no second entry. Under pnpm, paths written to configs survive an upgrade, also for global installs and workspace packages.
 - Fractional and very large time limits no longer fail the scan or stop MCP calls at once. `dsaf_inspect` names the right place to install Playwright.
@@ -134,7 +133,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf inspect` counts the background of an ancestor only where its box is, so text in a parent of height 0 is measured against what is painted. For an element without text of its own, it measures the first text in it that has the same color.
 - `--changed-lines` compares with the merge base in memory. It writes no temporary files, works with installed packages, generated files and an added or renamed DESIGN.md, and in a partial clone downloads only the old contents of the changed files.
 - An old rejected `dsaf-ignore` comment no longer gates when a line below it changes.
-- On macOS, a file with a decomposed name no longer counts as new.
+- On macOS, `--changed-lines` gates findings on changed lines of a file with a decomposed name (`é` as two characters). Before, they counted as pre-existing.
 - `dsaf runtime` and `dsaf inspect` wait up to 5 seconds for a popup that the page has opened before they finish the page, so that it is closed and noted. Before, a popup that the browser reported late could be missing from the notes, most often in `dsaf inspect`. In Chromium, popups to `data:`, `javascript:` and `mailto:` addresses are noted too. Each page takes about 0.1 seconds longer in WebKit and Firefox.
 - `dsaf figma-diff` reads a Figma number next to a duration as milliseconds, so `150` matches `150ms`. It also knows every DTCG font weight name in any spelling (`Demi Bold`, `heavy`).
 - The CSS and Tailwind exports quote a font name that CSS cannot read without quotes (`Exo 2`).

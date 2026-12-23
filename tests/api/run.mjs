@@ -520,6 +520,14 @@ let tsc = process.env.DSAF_TSC || null;
 try {
   tsc ||= createRequire(join(REPO, "package.json")).resolve("typescript/bin/tsc");
 } catch {}
+test("docs/api.md lists every typed AuditOptions field", () => {
+  const body = /export interface AuditOptions \{\n([\s\S]*?)\n\}/.exec(readFileSync(join(REPO, "skill/scripts/index.d.ts"), "utf8"))[1];
+  const typed = [...body.matchAll(/^ {2}(\w+)\??:/gm)].map((m) => m[1]);
+  const doc = readFileSync(join(REPO, "docs/api.md"), "utf8").split("### Typed `AuditOptions`")[1].split("\n\n")[1];
+  assert.ok(typed.length > 60, `${typed.length} fields read`);
+  assert.deepEqual(typed.filter((name) => !doc.includes(`\`${name}\``)), []);
+});
+
 test("consumer.ts type-checks against the installed package", { skip: tsc ? false : "typescript is not installed (not a dependency of this repo)" }, () => {
   copyFileSync(join(HERE, "consumer.ts"), join(app, "consumer.ts"));
   const res = spawnSync(process.execPath, [tsc, "--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", "consumer.ts"], { cwd: app, encoding: "utf8" });
