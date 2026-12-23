@@ -92,13 +92,14 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A color outside sRGB is no longer an `exact` match for the sRGB value it is clipped to, because the two differ on a wide-gamut screen. Such findings become `near` or `novel`, and `dsaf fix` replaces a `near` one only with `--allow-near`. This affects saturated OKLCH colors such as those in the Tailwind v4 palette.
 - Findings in Lit `` html`…` `` templates have their real column (before: always 1). On a line with more than 80 characters of code, a waiver covers one of them, as everywhere else.
 - `dsaf/runtime-contrast` measures an `h1`, text over an image or gradient, and hovered and disabled controls in the color of their `::first-line` when all of the text is on the first line, so an unreadable one can newly fail. Other text is measured by axe-core, which does not read `::first-line`. `dsaf/runtime-disabled-contrast` (advice) also reports a faint placeholder in a disabled field, and reads `-webkit-text-fill-color`: a faint one is reported, and a readable one no longer is.
-- A lock on a rule id also holds against the profile and the rule set: `profile` and `ruleSet` of a child config, `--profile`, `--rule-set` and `DSAF_PROFILE` no longer lower its findings. Runs that passed that way can now fail. `docs/configuration.md` lists what a rule lock covers.
+- A lock on a rule id, or on `customRules` for every custom rule of the config, also holds against the profile and the rule set: `profile` and `ruleSet` of a child config, `--profile`, `--rule-set` and `DSAF_PROFILE` no longer lower its findings. Runs that passed that way can now fail. `docs/configuration.md` lists what a rule lock covers.
 - `dsaf baseline write` and `dsaf baseline prune` no longer drop the entries of files that were not analysed (time limit, size, unreadable). `write` stops with exit `3` and names the files; `prune` keeps their entries and exits `3`. Before, both exited `0`.
 - What is inside an `aria-hidden="true"` container is not judged by the naming, click and table header rules. The controls of dialogs that a script opens (Bootstrap, Flowbite, Micromodal) are judged by name and no longer reported as focusable but hidden.
 - `dsaf/no-unguarded-ime-keydown` also reads key modifiers on text fields: `@keydown.enter`, `x-on:keydown.enter` and `(keydown.enter)`.
 - A Vue file with `<template lang="pug">` is listed as not analysed (`unsupported-template-language`); its script and styles are still checked. With `--fail-on-unanalysed` it fails the run.
 - The conditions of a template engine inside a `<style>` block are read, and each branch is judged on its own. A custom `token` rule reports every retired token of a value, not only the first.
 - `dsaf fix` leaves a color alone when a browser may drop its declaration (vendor gradients, old gradient syntax, `\9` hacks) or when the block sets the property more than once. A token there would replace the fallback before it.
+- With `"locked": ["customRules"]`, a custom rule with the level `error` blocks under every profile, the default `wcag22-aa` included. Set it to `"warn"` in the `rules` of the locking config to keep it from blocking.
 
 ### Hardening and fixes
 
@@ -168,6 +169,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf check` and `dsaf hook check` read a file in the same way, `<style lang="less">` blocks and custom `declaration` rules included, so they agree on template comments, custom blocks and `inherit`.
 - Options, tree items, cells and menu items managed through `aria-activedescendant`, clicks delegated with `closest()`, and `<Link href><a>` are no longer reported. `x-bind="…"` counts as unknown attributes, like `v-bind="…"`.
 - Files with one very long line are read in linear time: a minified script with 90,000 strings took over 11 seconds, more than the limit for one file.
+- `"locked": ["customRules"]` keeps the tier of custom rules in vendored and story files for every namespace. Before, it did so only for ids that start with `custom/`.
+- MCP results shorten the help text of custom rules in every namespace, not only `custom/`.
 
 ## v2026.12.15 (2026-12-19)
 
