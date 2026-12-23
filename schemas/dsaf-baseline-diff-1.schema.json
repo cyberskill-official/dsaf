@@ -152,7 +152,7 @@
             "minimum": 0
           },
           "column": {
-            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's fingerprint; a finding baseline uses it only to choose the declaration or tag behind the optional preciseHash.",
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's fingerprint; a finding baseline uses it only to choose the declaration or element that the finding stands on.",
             "type": "integer",
             "minimum": 1
           },
@@ -188,7 +188,7 @@
     "movedFindings": {
       "type": "array"
     },
-    "notJudgedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries this run cannot judge: their file is outside --scope, ignored, excluded or not analysed, their page was not opened, or the run did not look for their rule. They are neither resolved nor matched to a finding elsewhere." },
+    "notJudgedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries this run cannot judge: their file is outside --scope, ignored, excluded or not analysed, their page was not opened, the run did not look for their rule, or its scope or its kind of report cannot tell. They are neither resolved nor matched to a finding elsewhere." },
     "notJudgedEntries": { "type": "array", "items": { "type": "object", "properties": { "key": { "type": "string" }, "ruleId": { "type": "string" }, "tier": { "type": "string" }, "file": { "type": "string" }, "snippetHash": { "type": "string" }, "occurrence": { "type": "number" } } }, "description": "Optional, with notJudgedCount: these entries." },
     "waivedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries whose finding is waived now." },
     "waivedEntries": { "type": "array", "items": { "type": "object", "properties": { "key": { "type": "string" }, "ruleId": { "type": "string" }, "tier": { "type": "string" }, "file": { "type": "string" }, "snippetHash": { "type": "string" }, "occurrence": { "type": "number" } } }, "description": "Optional, with waivedCount: these entries." },
@@ -219,14 +219,15 @@
             "type": "string"
           },
           "snippetHash": {
-            "type": "string"
+            "type": "string",
+            "description": "\"s:\" and a hash of the element or the declaration that the finding stands on, without comments and layout. Without \"s:\" it is the hash of the source line, written by an earlier release, or of an element in the browser (see browser)."
           },
           "occurrence": {
             "type": "number"
           },
           "preciseHash": {
             "type": "string",
-            "description": "Optional. Hash of the single declaration or tag under the finding's column, written only when the source line holds two or more of them. Matched before snippetHash; readers that do not know it match by snippetHash."
+            "description": "Optional. Only in entries of earlier releases: hash of the single declaration or tag under the finding's column, on a line that holds two or more of them. Read, and no longer written."
           }
         }
       }

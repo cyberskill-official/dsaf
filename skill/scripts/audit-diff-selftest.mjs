@@ -13,8 +13,12 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
+import { normalizeSnippet as normalizeLine } from "./lib/finding-identity.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { assertGrowth } from "./timing-budget-selftest.mjs";
+
+// What an entry of an earlier release holds for a line, or for one declaration or tag of it.
+const earlierHash = (line) => createHash("sha256").update(normalizeLine(line)).digest("hex").slice(0, 16);
 
 export function runSelfTest({
   DIFF_MODULE_URL,
@@ -793,7 +797,7 @@ export function runSelfTest({
       "src/s.css|dsaf/no-transition-all|0",
     ]);
     assert.ok(!readFileSync(d6Base, "utf8").includes(d6Tmp), "v2 baseline must not contain absolute paths");
-    assert.ok(d6Doc.entries.every((e) => !("key" in e) && !("normalizedValue" in e) && /^[0-9a-f]{16}$/.test(e.snippetHash)));
+    assert.ok(d6Doc.entries.every((e) => !("key" in e) && !("normalizedValue" in e) && /^s:[0-9a-f]{16}$/.test(e.snippetHash)));
 
     // D6 leftover: the baseline records what wrote it; a run with another minor version / profile / rule set warns once
     // on stderr and reports `baselineMismatch`, with the same counts and verdict; a baseline without the fields is silent.
@@ -861,6 +865,7 @@ export function runSelfTest({
       writeFileSync(join(tokRepo, "tokens.json"), ["{", '  "color": {', '    "$type": "color",', '    "a": { "$value": "#12" },', '    "b": { "$value": "#13" },', '    "c": { "$value": "#14" },', '    "t": { "$value": "#777777" }', "  }", "}", ""].join("\r\n"));
       const tok = (ruleId, line, tier = "floor") => ({ file: "tokens.json", line, ruleId, tier, message: `${ruleId} at ${line}` });
       const oldDoc = writeFindingBaseline([tok("dsaf/dtcg-invalid-color", 1), tok("dsaf/dtcg-invalid-color", 1), tok("dsaf/dtcg-contrast-fail", 1), tok("dsaf/hardcoded-color", 1, "reflex")], join(d6Tmp, "tok-old.json"), { repoRoot: tokRepo });
+      for (const e of oldDoc.entries) e.snippetHash = earlierHash("{");
       const now = [tok("dsaf/dtcg-invalid-color", 4), tok("dsaf/dtcg-invalid-color", 5), tok("dsaf/dtcg-contrast-fail", 7), tok("dsaf/dtcg-invalid-color", 6), tok("dsaf/hardcoded-color", 7, "reflex")];
       const tokDiff = diffFindingsAgainstBaseline(now, oldDoc, { repoRoot: tokRepo });
       assert.deepEqual(tokDiff.baselinedFindings.map((f) => `${f.ruleId}:${f.line}`), ["dsaf/dtcg-invalid-color:4", "dsaf/dtcg-invalid-color:5", "dsaf/dtcg-contrast-fail:7"]);
@@ -976,32 +981,36 @@ export function runSelfTest({
     colCss("#f00");
     writeFileSync(join(repoC, "src/s.css"), ".x{}\n.badge { color: #ff00aa; }\n");
     const colBase = join(d6Tmp, "col.json");
-    // line 2: column 3 is the first non-blank character (the hook's "offset unknown" fallback) -> no precise hash
-    const colDoc = writeFindingBaseline([colF(10), colF(27), colF(3, "src/m.css", 2), colF(10, "src/s.css", 2)], colBase, { repoRoot: repoC });
+    const colDoc = writeFindingBaseline([colF(10), colF(27), colF(16, "src/m.css", 2), colF(10, "src/s.css", 2)], colBase, { repoRoot: repoC });
     const colM = colDoc.entries.filter((e) => e.file === "src/m.css");
-    assert.deepEqual(colM.map((e) => [e.occurrence, typeof e.preciseHash]), [[0, "undefined"], [0, "string"], [1, "string"]], "precise hash only on 2+ unit lines with a real column");
-    assert.equal(colM[1].snippetHash, colM[2].snippetHash);
-    assert.notEqual(colM[1].preciseHash, colM[2].preciseHash);
-    assert.ok(!("preciseHash" in colDoc.entries.find((e) => e.file === "src/s.css")), "a single-unit line needs no precise hash");
-    const colLegacyDoc = { ...colDoc, entries: colDoc.entries.map(({ preciseHash, ...e }) => e) }; // what 0.19.0-alpha.1 and older wrote
-    const colCur = [colF(10), colF(27), colF(3, "src/m.css", 2)];
-    assert.deepEqual(counts(diffFindingsAgainstBaseline(colCur, colDoc, { repoRoot: repoC })), [3, 0, 1, 0]);
+    assert.equal(new Set(colM.map((e) => e.snippetHash)).size, 3, "one hash for each declaration");
+    // What earlier releases wrote: the hash of the line, and that of the declaration on a line with several of them.
+    const earlierM = (first, precise = true) => [[first, `color:${first};background:#0f0`], ["#0f0", `color:${first};background:#0f0`], ["#abc", "margin:0;color:#abc"]].map(([value, line], i) => ({
+      ruleId: "dsaf/hardcoded-color", tier: "reflex", file: "src/m.css", snippetHash: earlierHash(line), occurrence: i === 1 ? 1 : 0, ...(precise ? { preciseHash: earlierHash(`${i === 1 ? "background" : "color"}:${value}`) } : {}),
+    }));
+    const colEarlier = { ...colDoc, entries: [...earlierM("#f00"), colDoc.entries.find((e) => e.file === "src/s.css")] };
+    const colLegacyDoc = { ...colEarlier, entries: [...earlierM("#f00", false), colDoc.entries.find((e) => e.file === "src/s.css")] }; // 0.19.0-alpha.1 and older
+    const colCur = [colF(10), colF(27), colF(16, "src/m.css", 2)];
+    for (const doc of [colDoc, colEarlier, colLegacyDoc]) assert.deepEqual(counts(diffFindingsAgainstBaseline(colCur, doc, { repoRoot: repoC })), [3, 0, 1, 0]);
     colCss("#00f");
-    const colEdit = diffFindingsAgainstBaseline(colCur, colDoc, { repoRoot: repoC });
-    assert.deepEqual(counts(colEdit), [2, 1, 2, 0], "edited declaration: 1 new + 1 resolved (+ the removed s.css entry); its line neighbour stays baselined");
-    assert.equal(colEdit.newFindings[0].column, 10);
+    for (const doc of [colDoc, colEarlier]) {
+      const colEdit = diffFindingsAgainstBaseline(colCur, doc, { repoRoot: repoC });
+      assert.deepEqual(counts(colEdit), [2, 1, 2, 0], "edited declaration: 1 new + 1 resolved (+ the removed s.css entry); its line neighbour stays baselined");
+      assert.equal(colEdit.newFindings[0].column, 10);
+    }
     assert.deepEqual(counts(diffFindingsAgainstBaseline(colCur, colLegacyDoc, { repoRoot: repoC })), [1, 2, 3, 0], "a baseline without precise hashes matches by line hash, as before");
-    assert.deepEqual(counts(diffFindingsAgainstBaseline(colCur.map(({ column, ...f }) => f), colDoc, { repoRoot: repoC })), [1, 2, 3, 0], "findings without a column match by line hash");
     assert.throws(() => writeFindingBaseline(colCur, colBase, { repoRoot: repoC }), /Refusing to grow finding baseline .*1 finding\(s\)/, "ratchet counts the one re-keyed finding");
-    assert.equal(writeFindingBaseline(colEdit.baselinedFindings, join(d6Tmp, "col-pruned.json"), { repoRoot: repoC }).entries.length, 2, "prune keeps the neighbour");
-    // renamed file + the same edit: the neighbour is found by its precise hash under the new path -> moved
+    // renamed file + the same edit: the neighbour is found by its own hash under the new path -> moved
     colCss("#00f", "src/n.css");
     assert.deepEqual(counts(diffFindingsAgainstBaseline([colF(10, "src/n.css"), colF(27, "src/n.css")], colDoc, { repoRoot: repoC })), [1, 1, 3, 1]);
-    // unchanged code: old-format and new-format baselines, with and without columns, all give 0 new
+    // An entry of an earlier release answers in its own file, or for a file that is gone; never for a copy.
+    colCss("#f00", "src/n.css");
+    writeFileSync(join(repoC, "src/m.css"), ".a{}\n");
+    const colAsMoved = [colF(10, "src/n.css"), colF(27, "src/n.css")];
+    assert.deepEqual(counts(diffFindingsAgainstBaseline(colAsMoved, colEarlier, { repoRoot: repoC })), [0, 2, 4, 0]);
+    rmSync(join(repoC, "src/m.css"));
+    assert.deepEqual(counts(diffFindingsAgainstBaseline(colAsMoved, colEarlier, { repoRoot: repoC })), [2, 0, 2, 2]);
     colCss("#f00");
-    for (const doc of [colDoc, colLegacyDoc]) {
-      for (const cur of [colCur, colCur.map(({ column, ...f }) => f)]) assert.deepEqual(counts(diffFindingsAgainstBaseline(cur, doc, { repoRoot: repoC })), [3, 0, 1, 0]);
-    }
 
     // Round 1 audit regressions: profile/ruleSet forwarded on CLI --write-baseline/--finding-baseline & --ratchet-tolerance rejected outside scorecard diff
     const r1BaseIn = join(d6Tmp, "r1-findings.json");
@@ -1079,7 +1088,7 @@ export function runSelfTest({
         [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: hostSecret, line: 1, value: "fallback-val" }],
         join(r4SecRepo, "no-root-base.json")
       );
-      const expectedFallbackHash = createHash("sha256").update("fallback-val").digest("hex").slice(0, 16);
+      const expectedFallbackHash = "s:" + createHash("sha256").update("fallback-val").digest("hex").slice(0, 16);
       assert.equal(noRootBase.entries[0].snippetHash, expectedFallbackHash, "R8-SEC-M1: buildV2Records without repoRoot must not read host files");
 
       // R9-SEC-M1: Untrusted parsedFindings.target must not supply repoRoot or outGuardRoot on CLI when --repo-root/--target omitted
@@ -1103,7 +1112,7 @@ export function runSelfTest({
       );
       assert.equal(cliNoRootRes.status, 0, `R9-SEC-M1: ${cliNoRootRes.stderr}`);
       const cliNoRootDoc = JSON.parse(cliNoRootRes.stdout);
-      const expectedNonMatching = createHash("sha256").update("fallback-nonmatching").digest("hex").slice(0, 16);
+      const expectedNonMatching = "s:" + createHash("sha256").update("fallback-nonmatching").digest("hex").slice(0, 16);
       assert.equal(cliNoRootDoc.entries[0].snippetHash, expectedNonMatching, "R9-SEC-M1: untrusted findings.target must not be used as repoRoot");
     }
 
@@ -1291,12 +1300,12 @@ export function runSelfTest({
       }
 
       // R14-release-11: the records of one large file take linear time, on many lines and on one line.
-      for (const [label, eol] of [["lines", "\n"], ["one line", ""]]) {
+      for (const [label, eol, hasColumn = true] of [["lines", "\n"], ["one line", ""], ["one line, no columns", "", false]]) {
         assertGrowth(`R14-release-11: finding baseline, ${label}`, (n) => {
           const rule = `a{color:red;top:1px}${eol}`;
           writeFileSync(join(d6Tmp, "growth.css"), rule.repeat(n));
-          const list = Array.from({ length: n }, (_, i) => ({ ruleId: "dsaf/named-color", tier: "reflex", file: "growth.css", line: eol ? i + 1 : 1, column: (eol ? 0 : i * rule.length) + 4 }));
-          return () => assert.equal(buildV2Records(list, d6Tmp).filter((r) => r.preciseHash).length, n);
+          const list = Array.from({ length: n }, (_, i) => ({ ruleId: "dsaf/named-color", tier: "reflex", file: "growth.css", line: eol ? i + 1 : 1, ...(hasColumn ? { column: (eol ? 0 : i * rule.length) + 4 } : { message: "Named color `red`" }) }));
+          return () => assert.equal(buildV2Records(list, d6Tmp).filter((r) => r.snippetHash === `s:${earlierHash("color:red")}` && r.earlier().length > 0).length, n);
         }, 2000, 16000);
       }
       assertGrowth("R14-release-11: matching equal findings", (n) => {
@@ -1320,7 +1329,6 @@ export function runSelfTest({
         const u8Rec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style.css", line: 2, column: 3 }], c604Dir);
         const u16Rec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 2, column: 3 }], c604Dir);
         assert.equal(u16Rec[0].snippetHash, u8Rec[0].snippetHash, "C6-04: UTF-16LE CRLF snippetHash must match UTF-8 LF");
-        assert.equal(u16Rec[0].preciseHash, u8Rec[0].preciseHash, "C6-04: UTF-16LE CRLF preciseHash must match UTF-8 LF");
 
         const basePath = join(c604Dir, "baseline-u16.json");
         writeFindingBaseline({ findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 2, column: 3 }] }, basePath, { repoRoot: c604Dir });
@@ -1464,7 +1472,7 @@ export function runSelfTest({
         assert.equal(readFileSync(bl, "utf8"), full, "R14-release-12: the baseline is untouched");
         const p = prune();
         assert.equal(p.status, 3, `R14-release-12: prune over an incomplete run exits 3: ${p.stderr}`);
-        assert.match(p.stdout, /Kept entries of files that this run did not analyse: 1\./);
+        assert.match(p.stdout, /Kept entries that this run did not judge: 1\./);
         assert.match(p.stderr, /lib\/b\.jsx \(too-deeply-nested/);
         assert.deepEqual(filesIn(), a === img ? ["a.html", "lib/b.jsx"] : ["lib/b.jsx"], "R14-release-12: resolved entries go, the unanalysed file's stay");
       }
@@ -1575,8 +1583,7 @@ export function runSelfTest({
       assert.deepEqual(count(news(opened(["page.html", "pay.html"], [at("pay.html", ".old")]), seenBefore)), [0, 1, 1, 0, 0], "R14-gate-54: control: the element went to another page");
       assert.deepEqual(count(news(opened([], []), seenBefore)), [0, 0, 0, 0, 1], "R14-gate-54: a run without a browser does not resolve it");
       // an entry of an earlier release: it matches on its own page only, and the result says so
-      const { snippetHash } = writeFindingBaseline([{ ...at("page.html"), ruleId: "dsaf/hardcoded-color", engine: undefined }], join(dir, "line.json"), { repoRoot: dir }).entries[0];
-      const oldDoc = { ...seenBefore, waived: undefined, entries: [{ ruleId: "axe/color-contrast", tier: "floor", file: "page.html", snippetHash, occurrence: 0 }] };
+      const oldDoc = { ...seenBefore, waived: undefined, entries: [{ ruleId: "axe/color-contrast", tier: "floor", file: "page.html", snippetHash: earlierHash("<!doctype html>"), occurrence: 0 }] };
       assert.deepEqual([asBefore, pay].map((r) => count(news(r, oldDoc))), [[0, 1, 0, 0, 0], [1, 0, 0, 0, 1]], "R14-gate-54: old entry");
       assert.match(news(asBefore, oldDoc).notice, /name the page but not the element/);
       assert.equal(count(news(opened(["page.html"], [at("page.html", ".old"), at("page.html", ".terms")]), oldDoc))[0], 1, "R14-gate-54: one old entry, one finding");
@@ -1642,7 +1649,7 @@ export function runSelfTest({
         [report56({ profile: "strict", ruleSet: "2026.12" }), 1],
         [report56({ config: { rulesOff: ["dsaf/hardcoded-color"] } }), 0],
         [report56({ config: { hash: "x" }, optionalChecks: undefined }), 0],
-        [hook("all"), 1],
+        [hook("all"), 0], // the token scan finds this rule too, and can find more
         [hook("floor"), 0],
         [{ schema: "dsaf-runtime/2", files: [{ file: "page.html" }], options: ["chromium"], findings: [] }, 0],
       ]) {

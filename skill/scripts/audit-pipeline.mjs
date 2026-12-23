@@ -24,7 +24,7 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig, policyEffect } from "./config.mjs";
-import { noticeUnknownConfigIds, agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { baselineRestText, noticeUnknownConfigIds, agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { personaGroupsByRuleName } from "./rule-registry.mjs";
@@ -37,7 +37,7 @@ import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
 import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
-import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc } from "./audit-diff.mjs";
+import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, isNewForScopeOnly, withProjectFindings } from "./audit-diff.mjs";
 import { auditBilingualParity, auditComponentParity, checkLlmsTxt } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
@@ -1824,6 +1824,20 @@ export function runAuditPipeline(optsArg = {}) {
     for (const f of ciFindingsList) f.personaIds = mapFindingToPersonas(f, personaLoaded.list);
     const rawFindingsWithPersonas = ciFindingsList;
 
+    // For another run in this one.
+    const sameOptions = {
+      target,
+      config: cfg,
+      profile: opts.profile,
+      defaultProfile: opts.defaultProfile,
+      ruleSet: opts.ruleSet,
+      maxFileBytes: opts.maxFileBytes,
+      maxFileSize: opts.maxFileSize,
+      gateVendored: opts.gateVendored,
+      reportUnusedIgnores: reportUnused,
+      includeDemos: opts.includeDemos,
+      rtl: opts.rtl,
+    };
     // --changed-lines: mark every finding; only "pre-existing" ones are left out of the gate below.
     if (changedLineMap) {
       const rtKey = (f) => `${f.ruleId}\0${f.file || ""}\0${f.line || 0}\0${f.message || ""}`;
@@ -1843,17 +1857,7 @@ export function runAuditPipeline(optsArg = {}) {
         }
         const designMdPath = opts.designMdPath && was(resolvedDesignMdPath); // the file, also when the option names its directory
         const old = runAuditPipeline({
-          target,
-          config: cfg,
-          profile: opts.profile,
-          defaultProfile: opts.defaultProfile,
-          ruleSet: opts.ruleSet,
-          maxFileBytes: opts.maxFileBytes,
-          maxFileSize: opts.maxFileSize,
-          gateVendored: opts.gateVendored,
-          reportUnusedIgnores: reportUnused,
-          includeDemos: opts.includeDemos,
-          rtl: opts.rtl,
+          ...sameOptions,
           jobs: 1,
           dsCss,
           ...(designMdPath ? { designMdPath } : {}),
@@ -1869,28 +1873,37 @@ export function runAuditPipeline(optsArg = {}) {
     let findingBaselineDiff = null;
     let effectiveFindings = rawFindingsWithPersonas;
     if (findingBaselineDoc) {
-      const bDiff = diffFindingsAgainstBaseline(rawFindingsWithPersonas, findingBaselineDoc, {
-        repoRoot: target,
-        crossOsRatchet: Boolean(opts.crossOsRatchet),
-        profile: gateProfile,
-        ruleSet: opts.ruleSet || cfg?.ruleSet,
-        run: {
-          schema: "dsaf-audit/1",
-          files: allFiles,
-          waivedFindings,
-          scope: normScope,
-          ...saysItRan,
-          config: cfg && policyEffect(cfg),
-          designMd: designMdReport && { file: dmFileDisplay },
-          runtime: runtime && { pages: runtimePages, options: runtime.options, needsReview: runtimeNeedsReview },
-          regressionDiff,
-          findingBaselineDiff: true,
-          changedLines: Boolean(changedLineMap),
-          waivers: opts.waivers,
-          ciFindings: rawFindingsWithPersonas,
-        },
-        ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath } : {}),
-      });
+      const run = {
+        schema: "dsaf-audit/1",
+        files: allFiles,
+        waivedFindings,
+        scope: normScope,
+        ...saysItRan,
+        config: cfg && policyEffect(cfg),
+        designMd: designMdReport && { file: dmFileDisplay },
+        runtime: runtime && { pages: runtimePages, options: runtime.options, needsReview: runtimeNeedsReview },
+        regressionDiff,
+        findingBaselineDiff: true,
+        changedLines: Boolean(changedLineMap),
+        waivers: opts.waivers,
+        ciFindings: rawFindingsWithPersonas,
+      };
+      const compare = (run, warnMismatch) =>
+        diffFindingsAgainstBaseline(run.ciFindings, findingBaselineDoc, {
+          repoRoot: target,
+          crossOsRatchet: Boolean(opts.crossOsRatchet),
+          profile: gateProfile,
+          ruleSet: opts.ruleSet || cfg?.ruleSet,
+          run,
+          warnMismatch,
+          ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath, baseTextOf: (file) => changedLineMap.readBaseHead(file, Infinity) } : {}),
+        });
+      let bDiff = compare(run);
+      // A new finding that can come from what --scope leaves out, such as a token of another package: the project decides.
+      if (normScope && isNewForScopeOnly(bDiff)) {
+        const { changedLines, waivers, dsCss, jobs } = opts;
+        bDiff = compare(withProjectFindings(run, runAuditPipeline({ ...sameOptions, changedLines, waivers, dsCss, jobs, maxFindingsInSummary: 0 }), target), false);
+      }
       findingBaselineDiff = {
         schema: bDiff.schema,
         baselineFile: opts.findingBaselinePath,
@@ -2326,7 +2339,7 @@ export function renderCheckSummary(summary) {
     ? ` · Diff: ${summary.diffClassification.bucket} (${summary.diffClassification.score})`
     : "";
   const basePart = summary.findingBaselineDiff
-    ? ` · Baseline: ${summary.findingBaselineDiff.newCount} new / ${summary.findingBaselineDiff.baselinedCount} baselined (${summary.findingBaselineDiff.baselinedByTier?.floor ?? 0} Floor) / ${summary.findingBaselineDiff.movedCount ?? 0} moved / ${summary.findingBaselineDiff.resolvedCount} resolved`
+    ? ` · Baseline: ${summary.findingBaselineDiff.newCount} new / ${summary.findingBaselineDiff.baselinedCount} baselined (${summary.findingBaselineDiff.baselinedByTier?.floor ?? 0} Floor) / ${summary.findingBaselineDiff.movedCount ?? 0} moved / ${summary.findingBaselineDiff.resolvedCount} resolved${baselineRestText(summary.findingBaselineDiff, " / ")}`
     : "";
   const lines = [
     `DSAF Check (${status}) — Mode ${r.recommendedMode || "P"} (${r.surfaceMode || "persuade"}) · Compliance: ${complianceStr}${adoptPart}${diffPart}${basePart}`,
@@ -2560,7 +2573,7 @@ export function renderAuditMarkdown(summary) {
     lines.push(
       "## Churn-Proof Finding Baseline Diff",
       "",
-      `- **Summary:** New=${fb.newCount} · Baselined=${fb.baselinedCount} (Floor=${fb.baselinedByTier?.floor ?? 0} · Reflex=${fb.baselinedByTier?.reflex ?? 0} · Finish=${fb.baselinedByTier?.finish ?? 0}) · Moved=${fb.movedCount ?? 0} · Resolved=${fb.resolvedCount} (scope=${fb.scopeNew ? "new" : "all"})`,
+      `- **Summary:** New=${fb.newCount} · Baselined=${fb.baselinedCount} (Floor=${fb.baselinedByTier?.floor ?? 0} · Reflex=${fb.baselinedByTier?.reflex ?? 0} · Finish=${fb.baselinedByTier?.finish ?? 0}) · Moved=${fb.movedCount ?? 0} · Resolved=${fb.resolvedCount}${fb.notJudgedCount > 0 ? ` · Not judged=${fb.notJudgedCount}` : ""}${fb.waivedCount > 0 ? ` · Waived=${fb.waivedCount}` : ""} (scope=${fb.scopeNew ? "new" : "all"})`,
       ...(fb.notice ? [`- **Note:** ${escMdInline(fb.notice)}`] : []),
       ""
     );

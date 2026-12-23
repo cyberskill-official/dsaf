@@ -46,6 +46,7 @@ import {
   formatVendoredSummary,
   loadWaivers,
   parseRuleSet,
+  portableConfigPath,
   ruleHeldByLock,
   ruleIsNewerThan,
   parseSarifMaxResults,
@@ -109,7 +110,7 @@ import {
   hardcodedColorExemption,
 } from "./lib/source-lexer.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, isDsafOutput, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, isDsafOutput, loadEffectiveConfig, policyEffect } from "./config.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { startWorkers, workerCount } from "./worker-pool.mjs";
 import { cliUsage } from "./command-manifest.mjs";
@@ -10296,6 +10297,9 @@ export function scanTarget(targetPath, options = {}) {
     return Boolean(relReal && relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal) && cfgIgnorePred(relReal));
   };
   const normKey = (p) => (ciFsGlobal ? p.toLowerCase() : p);
+  // Files and directories of the target that the scan does not read, for `leftOut` in the report: a baseline comparison
+  // must not take their findings for fixed.
+  const leftOut = new Set();
 
   const collectFromDir = (scanBase, { jsonOnly = false } = {}) => {
     const foundTokens = [];
@@ -10464,7 +10468,10 @@ export function scanTarget(targetPath, options = {}) {
         let resolvedEntry = null;
         if (isSym) {
           resolvedEntry = safeReal(full);
-          if (!isInsideRoot(resolvedEntry)) continue;
+          if (!isInsideRoot(resolvedEntry)) {
+            leftOut.add(slashPath(relative(scanBase, full)));
+            continue;
+          }
           try {
             const fst = statSync(full);
             isDir = fst.isDirectory();
@@ -10474,9 +10481,11 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         if (isDir) {
-          if (entry.name.startsWith(".")) continue;
           const dirRel = slashPath(relative(scanBase, full));
-          if (isExcludedTokenRel(dirRel, true, false)) continue;
+          if (entry.name.startsWith(".") || isExcludedTokenRel(dirRel, true, false)) {
+            leftOut.add(dirRel);
+            continue;
+          }
           const realEntryDir = resolvedEntry || safeReal(full);
           if (!isInsideRoot(realEntryDir)) continue;
           const realDirRel = slashPath(relative(rootReal, realEntryDir));
@@ -10495,12 +10504,16 @@ export function scanTarget(targetPath, options = {}) {
         const rel = slashPath(relative(scanBase, full));
         const realFile = isSym ? resolvedEntry : join(realDir, entry.name);
         if (isSym && !isInsideRoot(realFile)) continue;
-        if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
+        if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) {
+          leftOut.add(rel);
+          continue;
+        }
         const realRel = slashPath(relative(rootReal, realFile));
         if (!options.includeDemos && inDemoCtx && isSym && exclusionClass(realRel) !== "demo") {
           continue;
         }
         if (isExcludedTokenRel(rel, false, true) || isExcludedTokenRel(realRel, false, false)) {
+          leftOut.add(rel);
           continue;
         }
         const fileKey = normKey(realFile);
@@ -11028,6 +11041,7 @@ export function scanTarget(targetPath, options = {}) {
   let twPrimitiveColors = 0;
   const hardcodedHexSet = new Set();
   const serverImageFiles = [];
+  const unreadFiles = []; // too large, binary, or a bundle
   const sampleViolations = [];
   const fileRecords = [];
   const ciActive = [];
@@ -11255,7 +11269,7 @@ export function scanTarget(targetPath, options = {}) {
   const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts, externalComponentTags, componentVarInputs];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
   const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs];
-  const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
+  const c5Lists = [serverImageFiles, unreadFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
   const c5CensusNums = ["tokenizableDeclarations", "tokenizedDeclarations", "unresolvedDynamicDecls"];
   const c5TakeDelta = () => {
     const d = {
@@ -11354,7 +11368,10 @@ export function scanTarget(targetPath, options = {}) {
   for (const cf of c5Part ? c5PartFiles() : c5Merged ? [] : c5Files) {
     try {
     let raw = readCodeText(cf);
-    if (typeof raw !== "string") continue;
+    if (typeof raw !== "string") {
+      unreadFiles.push(st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf));
+      continue;
+    }
     const isMdx = /\.mdx$/i.test(cf);
     const rawBeforeMdx = isMdx ? raw : null;
     const lessGuards = /\.(?:less|vue|svelte|astro)$/i.test(cf) ? lessGuardRanges(raw) : [];
@@ -11362,7 +11379,10 @@ export function scanTarget(targetPath, options = {}) {
     raw = source.text;
     const rel = st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
-    if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
+    if (raw.length > 100_000 && raw.split("\n").length < 5) {
+      unreadFiles.push(rel);
+      continue;
+    }
     // Skip server-side raster OG/icon generators (e.g. next/og ImageResponse) that cannot read CSS var()
     if (raw.includes("ImageResponse")) {
       const ogRaw = stripCommentsPreservingLines(raw, { filePath: cf, allowJsx: !STYLE_SHEET_FILE_RE.test(cf.toLowerCase()) });
@@ -13444,6 +13464,7 @@ export function scanTarget(targetPath, options = {}) {
     invalidTokenFiles,
     // A4: a token file that could not be read or parsed makes the scan incomplete (CLI exit 3), as in check/audit.
     coverageStatus: invalidTokenFiles.length > 0 ? "incomplete" : "complete",
+    leftOut: [...leftOut, ...unreadFiles, ...serverImageFiles].sort(),
     dtcg: combinedDtcg,
     dtcgModes,
     dtcgFiles: dtcgReports,
@@ -15157,7 +15178,7 @@ function main() {
       ...(reqMaxBytes !== undefined ? { maxFileBytes: reqMaxBytes } : {}),
     });
     // A6: no machine path in the document — the target is given from the git root ("." outside a checkout).
-    const result = { ...scanned, target: portableTargetPath(scanned.target) };
+    const result = { ...scanned, target: portableTargetPath(scanned.target), profile: effProfile, ...(effRuleSet ? { ruleSet: effRuleSet.join(".") } : {}), ...(cfg ? { config: { path: portableConfigPath(cfg.path, targetRoot), hash: cfg.hash, ...policyEffect(cfg) } } : {}) };
     const outJson = JSON.stringify(result, null, 2) + "\n";
     if (values.out) {
       writeValidatedOutputFile(values.out, outJson, { label: "--out", rootDir: targetRoot });

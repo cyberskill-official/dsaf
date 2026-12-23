@@ -3993,6 +3993,10 @@ export function agentConfigDirIn(p) {
   return null;
 }
 
+/** What a comparison with a baseline leaves open, for its text outputs: entries not judged, and entries whose finding is waived. */
+export const baselineRestText = (diff, separator) =>
+  [[diff.notJudgedCount, "not judged"], [diff.waivedCount, "waived"]].map(([n, what]) => (Number(n) > 0 ? `${separator}${Number(n)} ${what}` : "")).join("");
+
 /** A6: a path for machine-readable output — from the git root, or "." for a target outside any checkout; never absolute. */
 export function portableTargetPath(targetPath) {
   const abs = resolve(String(targetPath || "."));
@@ -4462,7 +4466,9 @@ function appendDensePayloadSections(lines, payload) {
   const bd = payload.findingBaselineDiff || (payload.schema === "dsaf-baseline-diff/1" ? payload : null);
   if (bd) {
     lines.push(
-      `BASELINE|pass=${Boolean(bd.passed)}|new=${bd.newCount ?? 0}|baselined=${bd.baselinedCount ?? 0}|resolved=${bd.resolvedCount ?? 0}|total=${bd.totalCurrent ?? 0}`
+      `BASELINE|pass=${Boolean(bd.passed)}|new=${bd.newCount ?? 0}|baselined=${bd.baselinedCount ?? 0}|resolved=${bd.resolvedCount ?? 0}|total=${bd.totalCurrent ?? 0}` +
+        (bd.notJudgedCount > 0 ? `|notJudged=${bd.notJudgedCount}` : "") +
+        (bd.waivedCount > 0 ? `|waived=${bd.waivedCount}` : "")
     );
   }
   const cl = payload.changedLines;

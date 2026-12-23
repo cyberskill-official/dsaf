@@ -19,6 +19,18 @@
     "unusedIgnores"
   ],
   "properties": {
+    "ruleSet": { "type": "string", "description": "Optional. Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version." },
+    "config": {
+      "type": "object",
+      "description": "Optional. Present when a dsaf.config.json applied; the fields of `config` in dsaf-audit/1.",
+      "required": ["path", "hash"],
+      "properties": {
+        "path": { "type": "string" },
+        "hash": { "type": "string" },
+        "rulesOff": { "type": "array", "items": { "type": "string" }, "description": "Optional. Rule ids the config sets to \"off\"." },
+        "ruleLevels": { "type": "object", "additionalProperties": { "type": "string", "enum": ["warn", "error"] }, "description": "Optional, in a report of one tier. Rules that the config sets to \"warn\" (Reflex) or \"error\" (Floor)." }
+      }
+    },
     "optionalChecks": {
       "type": "array",
       "items": { "type": "string", "enum": ["report-unused-ignores", "rtl"] },
@@ -125,7 +137,7 @@
         "generated": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Optional. Paths of those files relative to the scanned directory (first 200)."
+          "description": "Optional. Paths of those files relative to the scanned directory."
         },
         "fileKindLoweredCount": {
           "type": "integer",

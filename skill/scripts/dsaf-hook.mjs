@@ -79,6 +79,7 @@ import {
   portableTargetPath,
   EXIT_CODES_HELP,
   noticeUnknownConfigIds,
+  RULE_CATALOG,
 } from "./ci-report.mjs";
 import {
   blankCssCustomPropDeclsPreservingLines,
@@ -32795,7 +32796,12 @@ function main() {
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (formatFileKindSummary(coverage)) console.error(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);
   } else if (flags.json) {
-    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash, ...policyEffect(cfg) } } : {}), optionalChecks: [...(flags.reportUnusedIgnores ? ["report-unused-ignores"] : []), ...(flags.rtl ? ["rtl"] : [])], coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
+    // Whole lists, for `dsaf baseline` and `dsaf diff --findings`: they have to know which files the run left out.
+    const uncut = Object.fromEntries(Object.entries(checkRes.leftOut).filter(([k]) => coverage[k]));
+    // And of a report of one tier: which rules the config moved to another.
+    const levels = Object.entries(cfg?.rules || {}).filter(([id, level]) => level !== "off" && (Object.hasOwn(RULE_CATALOG, id) || cfg.customRules?.some((r) => r.id === id)));
+    const ruleLevels = listTier !== "all" && levels.length > 0 ? { ruleLevels: Object.fromEntries(levels.sort()) } : {};
+    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(flags.ruleSet ? { ruleSet: [flags.ruleSet].flat().join(".") } : {}), ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash, ...policyEffect(cfg), ...ruleLevels } } : {}), optionalChecks: [...(flags.reportUnusedIgnores ? ["report-unused-ignores"] : []), ...(flags.rtl ? ["rtl"] : [])], coverageStatus, files: { ...coverage, ...uncut }, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
   } else {
     console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${displayCounts.floor} reflex=${displayCounts.reflex} waived=${displayCounts.waived} unusedIgnores=${displayCounts.unusedIgnores}`);
     console.log(`DSAF_HOOK_WAIVERS: waived=${displayWaivers.waived} expired=${displayWaivers.expired} expiringWithin30Days=${displayWaivers.expiringSoon}`);

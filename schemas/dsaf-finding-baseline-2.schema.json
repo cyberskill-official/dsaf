@@ -97,7 +97,8 @@
             "type": "string"
           },
           "snippetHash": {
-            "type": "string"
+            "type": "string",
+            "description": "\"s:\" and a hash of the element or the declaration that the finding stands on, without comments and layout. Without \"s:\" it is the hash of the source line, written by an earlier release, or of an element in the browser (see browser)."
           },
           "occurrence": {
             "type": "number"
@@ -109,7 +110,7 @@
           },
           "preciseHash": {
             "type": "string",
-            "description": "Optional. Hash of the single declaration or tag under the finding's column, written only when the source line holds two or more of them. Matched before snippetHash; readers that do not know it match by snippetHash."
+            "description": "Optional. Only in entries of earlier releases: hash of the single declaration or tag under the finding's column, on a line that holds two or more of them. Read, and no longer written."
           }
         }
       }

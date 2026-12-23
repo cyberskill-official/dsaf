@@ -983,7 +983,7 @@ export function isDsafGeneratedFile(absPath, options = {}) {
   return classifyDsafGeneratedFile(absPath, options) !== null;
 }
 
-/** What a config takes out of the gate, for `config` in dsaf-audit/1; {} when it takes nothing out. */
+/** What a config takes out of the gate, for `config` in the reports; {} when it takes nothing out. */
 export function policyEffect(cfg, removed) {
   const rulesOff = Object.keys(cfg.rules || {}).filter((id) => cfg.rules[id] === "off").sort();
   return {

@@ -53,6 +53,7 @@ const REQUIRED_FILES = [
   "scripts/lib/parent-watch.mjs",
   "scripts/lib/base-view.mjs",
   "scripts/lib/added-findings.mjs",
+  "scripts/lib/finding-identity.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",

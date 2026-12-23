@@ -13,11 +13,14 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } fr
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, isUnjudgedSkip, parseRuleSet, splitConfigNotices, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, baselineRestText, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, isUnjudgedSkip, parseRuleSet, splitConfigNotices, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { LEGACY_RULES } from "./legacy-rules.mjs";
+import { fileScanRuleIds } from "./rule-api.mjs";
+import { MODULE_RULES, legacyRuleIds } from "./rule-registry.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
+import { normalizeSnippet, normalizeUnit, normalizeValuePart, readSource, standsOn, unitsIn, unitTexts } from "./lib/finding-identity.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -416,17 +419,6 @@ function normalizeRelPosixPath(rawFile, repoRoot) {
   return normalized || ".";
 }
 
-function normalizeValuePart(raw) {
-  if (raw === undefined || raw === null) return "";
-  let s = String(raw).trim();
-  if (!s) return "";
-  s = s.replace(/\r\n?/g, "\n").replace(/\s+/g, " ");
-  s = s.replace(/\s*([:;{}(),=[\]])\s*/g, "$1");
-  s = s.replace(/\s*\/>/g, "/>");
-  s = s.replace(/[,;]+(?=[}\])]|$)/g, "");
-  return s.trim();
-}
-
 function extractNormalizedFindingValue(finding, allowMessage = true) {
   if (typeof finding.normalizedValue === "string" && finding.normalizedValue.trim()) {
     return normalizeValuePart(finding.normalizedValue);
@@ -550,11 +542,12 @@ export function buildFindingKey(finding, repoRoot) {
 }
 
 // ───────── Finding-baseline identity v2 (`dsaf-finding-baseline/2`) ─────────
-// Identity = ruleId + sha256(normalised source snippet) + occurrence index of that (rule, snippet) pair in the file.
-// Optional `preciseHash` = hash of the single declaration/tag under the finding's column, written only where a line
-// holds 2+ units; it is tried first so editing one declaration on a line does not re-key its neighbours.
-// NOT part of the identity: message text, engine, line number, absolute path. `file` is stored as a hint only:
-// matching tries the same path first, then any other path with the same (rule, snippet) -> reported as `moved`.
+// Identity = ruleId + hash of what the finding stands on (`standsOn`: one declaration, selector, element, ...) + occurrence
+// index of that pair in the file. NOT part of the identity: message text, engine, line number, absolute path. `file` is a
+// hint only: matching tries the same path first, then any other path with the same identity -> reported as `moved`.
+// Entries of earlier releases hold the hash of the whole line, and for a line with several declarations or tags that of
+// one of them (`preciseHash`). They answer only in their own file: see earlierSnippets.
+export { normalizeSnippet };
 export const BASELINE_SCHEMA_V1 = "dsaf-baseline/1";
 export const BASELINE_SCHEMA_V2 = "dsaf-finding-baseline/2";
 
@@ -562,33 +555,10 @@ export function isFindingBaselineDoc(doc) {
   return isPlainObject(doc) && (doc.schema === BASELINE_SCHEMA_V1 || doc.schema === BASELINE_SCHEMA_V2) && Array.isArray(doc.entries);
 }
 
-/**
- * Snippet normalisation for identity v2. Every rule is a cosmetic edit that must not churn a baseline:
- * drop comments; trim + collapse whitespace (none around `:;{}(),=[]`, none before `>`/`/>`); `'` -> `"`;
- * lower-case hex colours; numbers `0.3` = `.3`, `1.50` = `1.5`, `0px|em|rem|pt` = `0`; strip trailing `;`/`,`.
- */
-export function normalizeSnippet(raw) {
-  let s = normalizeValuePart(String(raw ?? "").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/'/g, '"'));
-  s = s.replace(/\s+>/g, ">");
-  s = s.replace(/#[0-9a-fA-F]{3,8}\b/g, (m) => m.toLowerCase());
-  s = s.replace(/(?<![\w.#])(\d*)\.(\d+)/g, (_, i, f) => {
-    const int = i.replace(/^0+/, "");
-    const frac = f.replace(/0+$/, "");
-    return frac ? `${int}.${frac}` : int || "0";
-  });
-  s = s.replace(/(?<![\w.#])0(?:px|r?em|pt)\b/g, "0");
-  return s;
-}
-
 const CSS_LIKE_FILE_RE = /\.(?:css|scss|sass|less|pcss|postcss|styl)$/i;
 
-/**
- * Reflow-proof "units" a finding line can belong to, so a statement split over several lines hashes the same as
- * its one-line form: CSS-like files -> declarations (selectors excluded); everything else -> opening tags
- * (`<div ...>`, JSX braces and strings respected). A line that touches no unit is hashed as the line itself.
- * ponytail: character scanner, not a parser (no `//` comments, no SCSS `#{}`); ceiling = exotic syntax falls back
- * to line-level hashing, which is still stable under renames and line shifts. Swap in a real parser if that bites.
- */
+// ───────── The identity in baselines of earlier releases: read, never written ─────────
+/** The declarations or opening tags of a file, as earlier releases found them. */
 function scanSnippetUnits(text, cssLike) {
   const units = [];
   if (cssLike) {
@@ -640,20 +610,6 @@ function scanSnippetUnits(text, cssLike) {
   return units;
 }
 
-/** The units that overlap [a, b), in source order: `units` is sorted by start, and `reach` is the furthest end up to a unit. */
-function unitsIn(units, a, b) {
-  let lo = 0;
-  let hi = units.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (units[mid].start < b) lo = mid + 1;
-    else hi = mid;
-  }
-  const hit = [];
-  for (let i = lo - 1; i >= 0 && units[i].reach > a; i--) if (units[i].end > a) hit.push(units[i]);
-  return hit.reverse();
-}
-
 /** What the snippets need to know about a line, worked out once per line (a minified file has all its findings on one); null for a blank one. */
 function lineInfoAt(src, line) {
   if (src.lineInfo.has(line)) return src.lineInfo.get(line);
@@ -671,11 +627,7 @@ function lineInfoAt(src, line) {
   return info;
 }
 
-/**
- * Column-precise snippet: the one unit under a 1-based UTF-16 `column`. Empty (= "use the line snippet only") when the
- * line touches fewer than 2 units (the unit IS the line snippet) or the column is the line's first non-blank character
- * (the hook's "offset unknown" fallback, which says nothing about which unit the finding belongs to).
- */
+/** The one unit under `column`: empty when the line has fewer than two, or the column is that of its first character. */
 function preciseSnippetAt(src, line, column) {
   const info = lineInfoAt(src, line);
   if (!info || info.unitCount < 2) return "";
@@ -683,6 +635,30 @@ function preciseSnippetAt(src, line, column) {
   if (off <= info.a || off >= info.b) return "";
   const unit = unitsIn(src.units, off, off + 1).pop(); // innermost when tags nest in JSX braces
   return unit ? normalizeSnippet(src.text.slice(unit.start, unit.end)) : "";
+}
+
+/** The hashes that an entry of an earlier release can have for a finding: `[field of the entry, snippet]`, the most precise first. */
+function earlierSnippets(src, finding, stood) {
+  // The text with its comments first, as it was hashed; then without them, for a finding that got one since.
+  src.earlier ??= [src.raw, src.clean].map((text) => {
+    const units = scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(src.file));
+    let reach = 0;
+    for (const u of units) u.reach = reach = Math.max(reach, u.end);
+    return { text, lineStarts: src.lineStarts, units, lineInfo: new Map() };
+  });
+  const out = [];
+  for (const one of src.earlier) {
+    if (Number.isInteger(finding.column) && finding.column >= 1) out.push(["preciseHash", preciseSnippetAt(one, finding.line, finding.column)]);
+    const info = lineInfoAt(one, finding.line);
+    const first = src.earlier[0].lineInfo.get(finding.line);
+    // One string for one text: comparing two copies of a minified line for each finding on it takes quadratic time.
+    if (info && !info.isShared && info.snippet === first?.snippet) info.snippet = first.snippet;
+    if (info) info.isShared = true;
+    out.push(["snippetHash", info?.snippet]);
+  }
+  const alone = normalizeSnippet(stood); // the line was split or joined since
+  for (const text of [alone, alone.replace(/\/?>$/, (end) => (end === ">" ? "/>" : ">"))]) out.push(["preciseHash", text], ["snippetHash", text]);
+  return out.filter(([, snippet]) => snippet);
 }
 
 function cmpCodePoint(a, b) {
@@ -699,38 +675,35 @@ function browserElementOf(f) {
   return f.selector || names.join(" ") || /'([^']+)'|"([^"]+)"/.exec(String(f.message ?? ""))?.[0] || "";
 }
 
+// The hash of what a finding stands on in its source starts with this. Without it (and without `browser`) an entry was
+// written by an earlier release.
+const SOURCE_HASH = "s:";
+const sourceHashOf = (unit) => SOURCE_HASH + createHash("sha256").update(unit).digest("hex").slice(0, 16);
+const isEarlierEntry = (entry) => !entry.browser && !entry.snippetHash.startsWith(SOURCE_HASH);
+
+// These speak of a file or of the project, and report line 1 only because a finding has to have a line.
+const isWholeFileFinding = (f, ruleId) =>
+  f.line === 1 && f.column === undefined && !/^dsaf\/(?:dtcg|token|design-md)-/.test(ruleId) && !COMMENT_RULE_RE.test(ruleId) && LEGACY_RULES.some((r) => r.id === ruleId && !r.evaluatedBy?.length);
+
 /**
- * Build v2 identity records (`{ ruleId, tier, file, snippetHash, occurrence, preciseHash?, browser? }` + the source
- * `finding`). `waived`: the list holds waived findings. `browser`: the options of the browser audit they come from.
+ * Build v2 identity records (`{ ruleId, tier, file, snippetHash, occurrence, browser? }` + the source `finding`).
+ * `browser`: the options of the browser audit the findings come from. `earlier()`: the hashes that entries of earlier
+ * releases can have for the finding, `[field, hash]`; `lineOneHash()`: one that names the page or the file only.
  */
-function buildV2Records(list, repoRoot, { waived = false, browser = [] } = {}) {
+function buildV2Records(list, repoRoot, { browser = [] } = {}) {
   const rootReal = repoRoot ? safeResolveReal(repoRoot) : null;
   const sources = new Map();
   const loadSource = (rel) => {
     if (sources.has(rel)) return sources.get(rel);
-    if (!rootReal) {
-      sources.set(rel, null);
-      return null;
-    }
     let src = null;
-    const abs = isAbsolute(rel) ? rel : resolve(repoRoot, rel);
     try {
-      const absReal = safeResolveReal(abs);
+      const abs = isAbsolute(rel) ? rel : resolve(repoRoot, rel);
+      const absReal = rootReal && safeResolveReal(abs);
       if (absReal && isWithinDir(rootReal, absReal) && !lstatSync(abs).isSymbolicLink() && statSync(absReal).isFile() && statSync(absReal).size <= 5 * 1024 * 1024) {
         const decoded = decodeSourceBytes(readFileSync(absReal));
-        if (typeof decoded === "string") {
-          const text = decoded.replace(/\r\n?/g, "\n");
-          const lineStarts = [0];
-          for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-          const units = scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel));
-          let reach = 0;
-          for (const u of units) u.reach = reach = Math.max(reach, u.end);
-          src = { text, lineStarts, units, lineInfo: new Map() };
-        }
+        if (typeof decoded === "string") src = readSource(decoded.replace(/\r\n?/g, "\n"), rel);
       }
-    } catch {
-      src = null;
-    }
+    } catch {}
     sources.set(rel, src);
     return src;
   };
@@ -750,42 +723,36 @@ function buildV2Records(list, repoRoot, { waived = false, browser = [] } = {}) {
     const hasStr = (v) => typeof v === "string" && v.trim().length > 0;
     const isRuntime =
       fileIsUrl || rel === "runtime" || hasStr(finding.storyId) || hasStr(finding.route) || hasStr(finding.url) || (rel === "unknown" && hasStr(finding.selector));
-    let file;
-    let snippet;
-    let precise = "";
-    let legacyLineOne = null;
-    // The browser audit names the element, not a source line: its findings on a local page all say line 1.
-    const isPageFile = !isRuntime && isBrowserFinding(finding);
-    if (isRuntime) {
-      // Runtime findings have no source line: the selector stands in for the snippet, the route/component for the file.
-      file = extractComponentOrRoute(fileIsUrl && !hasStr(finding.url) ? { ...finding, url: rawFile } : finding, rel, repoRoot);
-      legacyLineOne = normalizeSnippet(finding.selector ?? finding.storyId ?? "");
-      snippet = finding.selector ? legacyLineOne : normalizeSnippet(`${finding.storyId ?? ""} ${browserElementOf(finding)}`);
+    const isBrowser = isRuntime || isBrowserFinding(finding);
+    const file = isRuntime
+      ? extractComponentOrRoute(fileIsUrl && !hasStr(finding.url) ? { ...finding, url: rawFile } : finding, rel, repoRoot)
+      : isAbsolute(rel) || /^[A-Za-z]:\//.test(rel)
+      ? posix.basename(rel) // never store absolute paths
+      : rel;
+    const src = !isRuntime && Number.isInteger(finding.line) && finding.line > 0 ? loadSource(rel) : null;
+    // The finding's own prop/value/snippet fields, never the message: findings JSON without the repo, or about a whole file.
+    const ownValue = () => normalizeSnippet(extractNormalizedFindingValue(finding, false));
+    const lineOf = (line) => (src && earlierSnippets(src, { line }, "")[0]?.[1]) || "";
+    let snippetHash;
+    let lineOne = null;
+    let earlier = () => [];
+    const isWholeFile = !isBrowser && isWholeFileFinding(finding, ruleId);
+    if (isBrowser) {
+      // The browser audit names the element, not a source line: its findings on a local page all say line 1.
+      const element = browserElementOf(finding);
+      snippetHash = hash16(!isRuntime || finding.selector ? normalizeSnippet(element) : normalizeSnippet(`${finding.storyId ?? ""} ${element}`));
+      lineOne = () => (isRuntime ? normalizeSnippet(finding.selector ?? finding.storyId ?? "") : lineOf(finding.line) || ownValue());
     } else {
-      file = isAbsolute(rel) || /^[A-Za-z]:\//.test(rel) ? posix.basename(rel) : rel; // never store absolute paths
-      const src = Number.isInteger(finding.line) && finding.line > 0 ? loadSource(rel) : null;
-      const info = src && lineInfoAt(src, finding.line);
-      // A `// dsaf-ignore` on a line without a declaration or tag is part of its text, but not of what it waives.
-      const waivedLine = waived && info?.unitCount === 0 ? normalizeSnippet(src.text.slice(info.a, info.b).replace(/(?:\/\/|<!--|#)\s*dsaf-ignore\b.*$/, "")) : "";
-      // Source unreadable (findings JSON without the repo): fall back to the finding's own prop/value/snippet fields, never the message.
-      snippet = waivedLine || info?.snippet || normalizeSnippet(extractNormalizedFindingValue(finding, false));
-      if (src && Number.isInteger(finding.column) && finding.column >= 1) precise = preciseSnippetAt(src, finding.line, finding.column);
-      // Token rules reported line 1 of a JSON token file until they got real lines: an entry written then hashes line 1.
-      if (src && hasLegacyLineOneKey(finding)) legacyLineOne = lineInfoAt(src, 1)?.snippet || null;
-      if (isPageFile) {
-        legacyLineOne = snippet; // what an entry of an earlier release holds
-        snippet = normalizeSnippet(browserElementOf(finding));
-        precise = "";
-      }
+      const stood = src && !isWholeFile ? standsOn(src, { ...finding, ruleId }) : "";
+      snippetHash = SOURCE_HASH + hash16(normalizeUnit(stood || ownValue()));
+      earlier = () => [...(src ? earlierSnippets(src, finding, stood) : []), ["snippetHash", ownValue()]].map(([field, snippet]) => [field, hash16(snippet)]);
+      // Token rules reported line 1 of a JSON token file until they got real lines.
+      if (src && hasLegacyLineOneKey(finding)) lineOne = () => lineOf(1);
     }
-    const snippetHash = hash16(snippet);
     const seenKey = `${file}\0${ruleId}\0${snippetHash}`;
     const occurrence = seen.get(seenKey) ?? 0;
     seen.set(seenKey, occurrence + 1);
-    // `occurrence` counts within the line hash only; precise matching is by bucket count, so it needs no index of its own.
-    const preciseHash = precise ? hash16(precise) : undefined;
-    const legacyHash = legacyLineOne !== null && legacyLineOne !== snippet ? hash16(legacyLineOne) : undefined;
-    return { ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(legacyHash ? { legacyHash } : {}), ...(isRuntime || isPageFile ? { browser } : {}), finding };
+    return { ruleId, tier, file, snippetHash, occurrence, ...(isBrowser ? { browser } : {}), finding, isWholeFile, earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
   });
 }
 
@@ -923,10 +890,10 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     });
   };
   const browser = browserOptionsOf(run);
-  const entries = sorted([...buildV2Records(list, opts.repoRoot, { browser }), ...keep.entries]);
+  const entries = sorted([...buildV2Records(list.filter((f) => !keep.standIns?.has(f)), opts.repoRoot, { browser }), ...keep.entries]);
   const waived =
     keep.waived || keep.waivedFindings
-      ? sorted([...buildV2Records(keep.waivedFindings || [], opts.repoRoot, { waived: true, browser }), ...(keep.waived || [])])
+      ? sorted([...buildV2Records(keep.waivedFindings || [], opts.repoRoot, { browser }), ...(keep.waived || [])])
       : null;
   const profile =
     typeof opts.profile === "string" && opts.profile.trim()
@@ -964,7 +931,7 @@ const WAY_OUT =
  * Refuses a report that does not hold every finding of its run: none of `diff`, `write` and `prune` can tell a finding
  * that is gone from one that was cut off.
  */
-function assertWholeReport(report, label) {
+function assertWholeReport(report, label, diff) {
   if (!isPlainObject(report)) return;
   const refuse = (what, how) => {
     throw Object.assign(new Error(`The report in ${label} ${what}, so it cannot be compared with a baseline. ${how}`), { exitCode: 2 });
@@ -974,13 +941,17 @@ function assertWholeReport(report, label) {
   for (const [n, what] of [[cut, "findings"], [waived, "waived findings"]]) {
     if (Number(n?.total) > Number(n?.included)) refuse(`is cut: it lists ${n.included} of ${n.total} ${what}`, "Write it with --max-findings-in-summary 0.");
   }
+  if (typeof report.scope === "string" && report.scope && diff && isNewForScopeOnly(diff)) {
+    const f = diff.newFindings.find((x) => needsProject(findingRuleIdOf(x)));
+    refuse(`is of --scope ${report.scope} alone, and ${findingRuleIdOf(f)} at ${findingFileOf(f)} can depend on files outside of it`, "Write it without --scope, or let 'dsaf audit --scope <dir> --finding-baseline <file>' or 'dsaf baseline write --scope <dir>' make the comparison.");
+  }
   if (report.findingBaselineDiff?.scopeNew) refuse("lists only the findings that are not in a baseline (--scope-new)", "Write it without --scope-new.");
 }
 
 /** The waived findings of a report, or null when it does not list them. */
 function waivedOf(report) {
   if (!isPlainObject(report)) return null;
-  for (const list of [report.waivedFindings, report.waived]) if (Array.isArray(list)) return list;
+  for (const list of [report.waivedFindings, report.waived, report.ciFindings?.waived]) if (Array.isArray(list)) return list;
   return report.schema === "dsaf-audit/1" && report.ciGate?.waived === 0 ? [] : null;
 }
 
@@ -1000,18 +971,36 @@ const ON_REQUEST = [
   [null, /(?:^|\/)\.dsaf\/waivers\.json$/, (doc) => doc.waivers],
 ];
 
+// Which rules a report of one scan speaks for. An audit makes every scan.
+const COMMENT_RULE_RE = /^dsaf\/(?:waiver-malformed|waiver-reason-weak|floor-waiver-rejected|unused-ignore)$/;
+const RULES_OF = {
+  "dsaf-hook/1": (id) => FILE_SCAN_RULES.has(id) || COMMENT_RULE_RE.test(id),
+  "dsaf-tokens/2": (id) => TOKEN_SCAN_RULES.has(id) || /^dsaf\/(?:dtcg-|token-(?!role-))/.test(id),
+  "dsaf-adoption/1": (id) => PROJECT_RULE_RE.test(id),
+};
+const FILE_SCAN_RULES = new Set([...legacyRuleIds("file-scan"), ...["floor", "reflex", "finish"].flatMap((tier) => fileScanRuleIds(tier))]);
+const TOKEN_SCAN_RULES = new Set([...legacyRuleIds("token-scan"), ...MODULE_RULES.map((r) => r.meta.id).filter((id) => !FILE_SCAN_RULES.has(id))]);
+// These name the scanned directory: "." in a run over the whole project, the scope with --scope.
+const PROJECT_RULE_RE = /^dsaf\/(?:adoption-low|story-coverage-gap)$/;
+// Rules of the scans that read a project as a whole: what they find in a directory depends on tokens, components and packages
+// outside of it. With --scope they see the scope only, and find more or less there than a run over the project does.
+const needsProject = (ruleId) => /^dsaf\//.test(ruleId) && !FILE_SCAN_RULES.has(ruleId) && !COMMENT_RULE_RE.test(ruleId) && !BROWSER_RULE_RE.test(ruleId) && !ON_REQUEST.some(([rule]) => rule?.test(ruleId));
+export const isNewForScopeOnly = (diff) => diff.newFindings.some((f) => needsProject(findingRuleIdOf(f)));
+const isWithinLabel = (dir, file) => dir === "." || file === dir || file.startsWith(`${dir}/`);
+
 /**
  * What a run can say about a baseline entry that no finding at its own place claims. An entry stands for one finding:
  *   "free"      the finding is gone: its file was judged and has no such finding, or the file no longer exists.
  *   "unjudged"  the run cannot tell: the file is outside --scope, left out by "ignores" or a default exclusion, or was not
  *               analysed; the page was not opened; the report covers only part of the findings; or the run did not look
  *               for the rule (off in the config, a custom rule it does not have, a check nobody asked for). A profile or
- *               a rule set only moves a finding to another tier, so the finding is still there and keeps its entry.
+ *               a rule set only moves a finding to another tier, so the finding is still there and keeps its entry; a report
+ *               of one tier (`dsaf hook check`) speaks for an entry of that tier only when all three are as in the baseline.
  * Only a free entry may answer for a finding at another place, is reported as resolved, and is pruned. A bare list of
  * findings (no report around it) counts as complete. `text` names the files that make the run incomplete (null when there
  * are none: the policy "failOnUnanalysed": false accepts files skipped for size or content, never a failed file).
  */
-function entryStates(report, root) {
+function entryStates(report, root, baselineDoc = {}) {
   const isReport = isPlainObject(report) && (typeof report.schema === "string" || isPlainObject(report.files));
   const doc = isReport ? report : {};
   const cov = isPlainObject(doc.files) ? doc.files : {};
@@ -1024,24 +1013,30 @@ function entryStates(report, root) {
   const scope = typeof doc.scope === "string" ? slashPath(doc.scope).replace(/^\.\/|\/+$/g, "") : "";
   // The report gives paths relative to the scanned directory; entries are relative to the target.
   const paths = new Set([...failed, ...skipped, ...excluded, ...generated].flatMap(({ path }) => (scope ? [`${scope}/${path}`, path] : [path])));
-  const [isHook, isAudit] = [doc.schema === "dsaf-hook/1", doc.schema === "dsaf-audit/1"];
-  // The report does not list every file it left out (at most 200 of each kind), says nothing about its waived findings, or
-  // speaks for the changed files only: then it judged a file only when it has a finding in it.
-  const partial =
-    [[cov.failedCount, failed], [cov.skippedCount, skipped], [cov.excludedCount, excluded], [cov.generatedCount, generated]].some(([n, list]) => (Number(n) || 0) > list.length) ||
-    (isHook && Boolean(doc.changed)) ||
-    (isAudit && !waivedOf(doc));
+  for (const { path } of rows(doc.leftOut)) paths.add(path);
+  const [isHook, isAudit, isTokens] = ["dsaf-hook/1", "dsaf-audit/1", "dsaf-tokens/2"].map((schema) => doc.schema === schema);
+  // The report does not list every file it left out (an audit names 200 of each kind by default), says nothing about its
+  // waived findings, or speaks for the changed files only: then it judged a file only when it has a finding in it.
+  const cutList = [["failed", failed], ["skipped", skipped], ["excluded", excluded], ["generated", generated]].find(([kind, list]) => (Number(cov[`${kind}Count`]) || 0) > list.length);
+  const partial = Boolean(cutList) || (isHook && Boolean(doc.changed)) || (isAudit && !waivedOf(doc)) || doc.schema === "dsaf-adoption/1";
+  let isCut = false; // an entry could not be judged only because a list is cut
   const seen = new Set(partial ? extractFindingsList(doc).map((f) => normalizeRelPosixPath(findingFileOf(f), root)) : []);
   const found = new Set([...(isReport ? extractFindingsList(doc) : []), ...(waivedOf(doc) || [])].map((f) => String(f?.ruleId ?? "").toLowerCase()));
   const rulesOff = new Set((doc.config?.rulesOff || []).map((id) => String(id).toLowerCase()));
   // Whether the run looked for a rule of the file, token and repository scans. A report of one scan does not speak for the
   // others, and a file scan of one tier does not list a finding that a profile moved to another.
-  const lookedFor = ({ ruleId, file }) => {
+  const lookedFor = ({ ruleId, file, tier }) => {
     if (doc.schema === undefined) return true;
-    if (!isAudit && !(isHook && (doc.tier ?? "all") === "all")) return false;
-    if (isHook && LEGACY_RULES.some((r) => r.id === ruleId && !r.evaluatedBy?.includes("file-scan") && ruleId !== "dsaf/unused-ignore")) return false;
-    if (doc.config && !Array.isArray(doc.optionalChecks)) return false; // a report of an earlier release: not said which rules were off
-    if (!/^(?:dsaf|axe)\//.test(ruleId) && !(doc.config?.customRules || []).some((id) => String(id).toLowerCase() === ruleId)) return false;
+    const isCustom = !/^(?:dsaf|axe)\//.test(ruleId);
+    if (!isAudit && !(RULES_OF[doc.schema] && (isCustom || RULES_OF[doc.schema](ruleId)))) return false;
+    // A report of an earlier release does not say which rules were off.
+    if (isTokens ? !doc.leftOut : doc.config && !Array.isArray(doc.optionalChecks)) return false;
+    if (isHook && (doc.tier ?? "all") !== "all") {
+      const level = doc.config?.ruleLevels?.[ruleId];
+      const isSameGate = doc.profile === baselineDoc.profile && effectiveRuleSet(doc.ruleSet) === baselineDoc.ruleSet;
+      if (!isSameGate || tier !== doc.tier || (level && tier !== (level === "error" ? "floor" : "reflex"))) return false;
+    }
+    if (isCustom && !(doc.config?.customRules || []).some((id) => String(id).toLowerCase() === ruleId)) return false;
     const check = ON_REQUEST.find(([rule]) => rule?.test(ruleId)) ?? ON_REQUEST.find(([, path]) => path?.test(file));
     return !check || Boolean(check[2](doc, file, found));
   };
@@ -1054,7 +1049,7 @@ function entryStates(report, root) {
   const undecided = new Set((Array.isArray(runtime?.needsReview) ? runtime.needsReview : []).filter((n) => typeof n?.file === "string").map((n) => `${pageOf(n.file)}\0${String(n.ruleId).toLowerCase()}`));
   // An entry holds the browser and the opt-in checks of the run that found it: a run without them does not judge it.
   const browserJudged = ({ ruleId, file, browser }) =>
-    opened.has(file) && Array.isArray(browser) && browser.every((o) => options?.includes(o)) && !undecided.has(`${file}\0${ruleId}`) && !(ruleId.startsWith("axe/") && undecided.has(`${file}\0axe/*`));
+    (opened.has(file) || (opened.size > 0 && !file.startsWith("/") && /\.\w+$/.test(file) && isGone(file))) && Array.isArray(browser) && browser.every((o) => options?.includes(o)) && !undecided.has(`${file}\0${ruleId}`) && !(ruleId.startsWith("axe/") && undecided.has(`${file}\0axe/*`));
   const isGone = (file) => {
     if (!root) return false;
     try {
@@ -1072,7 +1067,10 @@ function entryStates(report, root) {
     }
     if (paths.has(".")) return "unjudged";
     if (isGone(file)) return "free";
-    return (scope && !file.startsWith(`${scope}/`)) || (partial && !seen.has(file)) ? "unjudged" : "free";
+    if (scope && !isWithinLabel(scope, file)) return "unjudged";
+    if (!partial || seen.has(file)) return "free";
+    isCut ||= Boolean(cutList) && doc.schema !== undefined && cutList[0] !== "failed"; // failed files stop the run anyway
+    return "unjudged";
   };
   return {
     text:
@@ -1081,19 +1079,45 @@ function entryStates(report, root) {
         : pagesFailed.length > 0
         ? `${pagesFailed.length} page(s) could not be opened: ${pagesFailed.slice(0, 10).map((x) => x.path).join(", ")}`
         : null,
+    isGone,
+    hasRead: (file) => stateOfFile(file) === "free",
+    scope: scope || ".",
+    // Two scans find some rules, and neither finds all that both do; others need the files outside --scope. A report of one
+    // scan, or of a scope, does not call an entry of theirs resolved.
+    mayMiss: ({ ruleId }) => (!isAudit && isReport && FILE_SCAN_RULES.has(ruleId) && TOKEN_SCAN_RULES.has(ruleId)) || (Boolean(scope) && needsProject(ruleId)),
+    assertNotCut: () => {
+      if (!isCut) return;
+      const [kind, list] = cutList;
+      const how = isHook ? "Write it with this release of 'dsaf hook check --json'." : "Write it with this release and --max-findings-in-summary 0.";
+      throw Object.assign(new Error(`The report names only ${list.length} of ${cov[`${kind}Count`]} ${kind} files, so it cannot be compared with this baseline. ${how}`), { exitCode: 2 });
+    },
     stateOf: (entry) => {
       const { file, ruleId, browser } = entry;
       if (!isReport) return "free";
       const isBrowser = browser || file.startsWith("/") || BROWSER_RULE_RE.test(ruleId);
-      if (rulesOff.has(ruleId) || !(isBrowser ? browserJudged(entry) : lookedFor(entry))) {
-        const isFile = isBrowser ? !file.startsWith("/") && /\.\w+$/.test(file) : ruleId !== "dsaf/regression-detected"; // that one names a report
-        return isFile && isGone(file) ? "free" : "unjudged";
-      }
+      // Also when the file is gone: it can have another name now.
+      if (rulesOff.has(ruleId) || !(isBrowser ? browserJudged(entry) : lookedFor(entry))) return "unjudged";
       if (isBrowser) return "free";
+      if (PROJECT_RULE_RE.test(ruleId)) return file === (scope || ".") || isGone(file) ? "free" : "unjudged";
       if (!fileStates.has(file)) fileStates.set(file, stateOfFile(file));
       return fileStates.get(file);
     },
   };
+}
+
+/**
+ * The report of a run with --scope, with the findings of `needsProject` rules taken from a run over the whole project
+ * (`whole`). Files that only the scoped run read, as in a directory that is left out by default, keep what it says.
+ */
+export function withProjectFindings(scoped, whole, root) {
+  const { hasRead } = entryStates(whole, root);
+  const isWithin = (f) => isWithinLabel(slashPath(scoped.scope), String(f.file ?? ""));
+  const merge = (list, wholeList) => [
+    ...list.filter((f) => !needsProject(findingRuleIdOf(f)) || !hasRead(String(f.file ?? ""))),
+    ...wholeList.filter((f) => needsProject(findingRuleIdOf(f)) && isWithin(f)),
+  ];
+  const waivedFindings = merge(waivedOf(scoped) ?? [], waivedOf(whole) ?? []);
+  return { ...scoped, waivedFindings, ciFindings: merge(extractFindingsList(scoped), extractFindingsList(whole)) };
 }
 
 const incompleteBaselineError = (text, outPath) =>
@@ -1115,7 +1139,7 @@ function keptOf(diff, outPath) {
     const names = [...new Set(entries.map((e) => String(e.file ?? e.key)))];
     throw incompleteBaselineError(`${filesText(names.length)} with entries in the legacy ${BASELINE_SCHEMA_V1} baseline could not be analysed, or lie outside the scan: ${names.slice(0, 10).join(", ")}`, outPath);
   }
-  return { entries, waived: diff.rewrite.waived };
+  return { entries: [...entries, ...diff.rewrite.standIns.values()], waived: diff.rewrite.waived, standIns: diff.rewrite.standIns };
 }
 
 // The legacy `dsaf-baseline/1` key embeds the message text. The colour-distance label in messages changed from
@@ -1134,6 +1158,7 @@ const legacyMessageKey = (key) => String(key).replace(/ΔE_OK=/g, "ΔE=");
  * `opts.run`: the report the findings come from (default: `findings`): what it left out, and its waived findings.
  * `opts.basePathOf(file)`: the path a file had at the merge base, when the diff renames it. `opts.isNewPath(file)`: the
  * merge base had no file of that name, so an entry with it stands for a finding that has since moved.
+ * `opts.baseTextOf(file)`: a file as it was at the merge base.
  */
 export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   if (!isFindingBaselineDoc(baselineDoc)) {
@@ -1142,7 +1167,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const isV1 = baselineDoc.schema === BASELINE_SCHEMA_V1;
   const currentList = extractFindingsList(findings);
   const run = opts.run ?? findings;
-  const states = entryStates(run, opts.repoRoot);
+  const states = entryStates(run, opts.repoRoot, baselineDoc);
   const basePaths = new Map();
   const pathsOf = (file) => {
     if (!basePaths.has(file)) basePaths.set(file, [...new Set([file, opts.basePathOf?.(file) || file])]);
@@ -1152,20 +1177,27 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     isV1
       ? list.map((finding) => {
           const [key, baseKey = ""] = pathsOf(findingFileOf(finding)).map((file, i) => legacyMessageKey(buildFindingKey(i ? { ...finding, file } : finding, opts.repoRoot)));
-          return { finding, key, lkey: baseKey, fileKey: "" };
+          return { finding, keys: [["key", key]], pageKeys: [["key", baseKey]], fileKey: "" };
         })
-      : buildV2Records(list, opts.repoRoot, options).map((r) => ({
-          finding: r.finding,
-          key: `${r.ruleId}\0${r.snippetHash}`,
-          pkey: r.preciseHash ? `${r.ruleId}\0${r.preciseHash}` : "",
-          // Same path only: the hash of line 1, in an entry written while the finding's rule still reported line 1
-          // (hasLegacyLineOneKey) or a browser finding was identified by it. Rewriting the baseline re-keys it.
-          lkey: r.legacyHash ? `${r.ruleId}\0${r.legacyHash}` : "",
-          fileKey: r.file,
-          browser: r.browser,
-        }));
+      : buildV2Records(list, opts.repoRoot, options).map((r) => {
+          const keyed = (hash) => `${r.ruleId}\0${hash}`;
+          return {
+            finding: r.finding,
+            keys: [["key", keyed(r.snippetHash)]],
+            get earlierKeys() {
+              return (this.earlierOnce ??= r.earlier().map(([field, hash]) => [field === "preciseHash" ? "pkey" : "key", keyed(hash)]));
+            },
+            // The same path only: an entry that names the page or the file, not the finding. Rewriting the baseline re-keys it.
+            get pageKeys() {
+              const hash = r.lineOneHash();
+              return r.isWholeFile ? [["rule", r.ruleId]] : hash ? [["key", keyed(hash)]] : [];
+            },
+            fileKey: r.file,
+            browser: r.browser,
+          };
+        });
   const current = toCurrent(currentList);
-  const waivedNow = toCurrent(waivedOf(run) || [], { waived: true });
+  const waivedNow = toCurrent(waivedOf(run) || []);
 
   const toItem = (entry, idx) => {
     const ok = isPlainObject(entry) && (isV1 ? typeof entry.key === "string" && entry.key.trim() : typeof entry.ruleId === "string" && typeof entry.snippetHash === "string");
@@ -1179,61 +1211,123 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
       : {
           entry,
           key: `${String(entry.ruleId).trim().toLowerCase()}\0${entry.snippetHash}`,
-          // Optional column-precise hash (absent in baselines written before 0.19 -> those match exactly as before).
+          // Written by earlier releases only: see earlierSnippets.
           pkey: typeof entry.preciseHash === "string" && entry.preciseHash ? `${String(entry.ruleId).trim().toLowerCase()}\0${entry.preciseHash}` : "",
           fileKey: typeof entry.file === "string" ? entry.file : "",
+          isEarlier: isEarlierEntry(entry),
+          ...(isEarlierEntry(entry) ? { rule: String(entry.ruleId).trim().toLowerCase() } : {}),
           used: false,
         };
   };
   const items = baselineDoc.entries.map(toItem);
   const waivedItems = !isV1 && Array.isArray(baselineDoc.waived) ? baselineDoc.waived.map(toItem) : null;
-  const isFree = (item) => {
-    const { key, file, ruleId, browser } = item.entry;
+  const subjectOf = ({ entry: { key, file, ruleId, tier, browser } }) => {
     const [keyFile, , keyRule] = isV1 ? key.split("::") : [];
     const rule = isV1 ? /(?:^|::)((?:axe|dsaf)\/[^:]+)/.exec(key)?.[1] ?? keyRule ?? "" : ruleId.trim().toLowerCase();
-    return states.stateOf({ file: String(file ?? keyFile ?? ""), ruleId: rule, browser }) === "free";
+    return { file: String(file ?? keyFile ?? ""), ruleId: rule, tier, browser };
   };
-  // A count match: each finding of `list` without an entry takes an unused one of `from` with its identity, first by the
-  // hash of its declaration or tag (absent in old baselines), then by that of its line. `atOwnPlace`: of its path only.
+  // An entry of the legacy format is of its path only: when the file is gone, so is its finding.
+  const isFree = (item) => states.stateOf(subjectOf(item)) === "free" || (isV1 && states.isGone(subjectOf(item).file));
+  const hasEarlier = !isV1 && [...items, ...(waivedItems ?? [])].some((it) => it.isEarlier);
+  // A count match: each finding of `list` without an entry takes an unused one of `from` with its identity. `atOwnPlace`:
+  // of its own path only. Only there, or when its file no longer exists, does an entry of an earlier release answer.
   const claim = (list, from, atOwnPlace) => {
-    for (const [field, itemField] of [["pkey", "pkey"], ["key", "key"], ...(atOwnPlace ? [["lkey", "key"]] : [])]) {
-      const open = list.filter((cur) => !cur.item && cur[field]);
-      if (open.length === 0) continue;
+    const match = (keysOf, items) => {
+      const open = list.filter((cur) => !cur.item);
+      if (open.length === 0) return;
       const buckets = new Map();
-      const place = (file, key) => (atOwnPlace ? `${file}\0${key}` : key);
-      for (const item of from) {
-        if (item.used || !item[itemField]) continue;
-        const k = place(item.fileKey, item[itemField]);
-        if (buckets.has(k)) buckets.get(k).push(item);
-        else buckets.set(k, [item]);
+      const place = (field, file, key) => `${field}\0${atOwnPlace ? file : ""}\0${key}`;
+      for (const item of items) {
+        for (const field of item.used ? [] : ["key", "pkey", "rule"]) {
+          const k = item[field] && place(field, item.fileKey, item[field]);
+          if (!k) continue;
+          if (buckets.has(k)) buckets.get(k).push(item);
+          else buckets.set(k, [item]);
+        }
       }
+      if (buckets.size === 0) return;
       for (const bucket of buckets.values()) bucket.reverse(); // pop() takes them in the order of the baseline
+      const take = (k) => {
+        const bucket = buckets.get(k);
+        while (bucket?.at(-1)?.used) bucket.pop();
+        return bucket?.pop();
+      };
       for (const cur of open) {
-        for (const file of atOwnPlace && !isV1 ? pathsOf(cur.fileKey) : [""]) cur.item ??= buckets.get(place(file, cur[field]))?.pop();
+        for (const [field, key] of keysOf(cur)) for (const file of atOwnPlace && !isV1 ? pathsOf(cur.fileKey) : [""]) if (key) cur.item ??= take(place(field, file, key));
         if (!cur.item) continue;
         cur.item.used = true;
-        cur.byOldKey = field === "lkey" && !isV1;
+        cur.byPage = keysOf === pageKeysOf && !isV1;
         cur.moved = cur.item.fileKey !== cur.fileKey;
       }
-    }
+    };
+    match((cur) => cur.keys, from);
+    if (hasEarlier) match((cur) => cur.earlierKeys ?? [], from.filter((it) => it.isEarlier && (atOwnPlace || states.isGone(it.fileKey))));
+    if (atOwnPlace) match(pageKeysOf, from);
   };
+  const pageKeysOf = (cur) => cur.pageKeys;
+  const byPlace = (list) => [...list].sort((a, b) => cmpCodePoint(a.fileKey, b.fileKey) || (a.finding.line ?? 0) - (b.finding.line ?? 0) || (a.finding.column ?? 0) - (b.finding.column ?? 0));
+  // Findings that left their file: first the pair of files that share the most, so that a renamed file keeps all of its
+  // entries and a copy in a third file gets none.
+  const claimMoved = (list, from) => {
+    const [openOf, freeOf, filesOf] = [new Map(), new Map(), new Map()];
+    const add = (map, key, value) => (map.has(key) ? map.get(key).push(value) : map.set(key, [value]));
+    for (const it of from) add(freeOf, it.fileKey, it);
+    for (const it of from) if (!filesOf.get(it.key)?.includes(it.fileKey)) add(filesOf, it.key, it.fileKey);
+    const shared = new Map();
+    for (const cur of list) {
+      if (cur.item) continue;
+      add(openOf, cur.fileKey, cur);
+      // ponytail: a finding that 50 files share says nothing about which file moved.
+      const files = filesOf.get(cur.keys[0][1]) ?? [];
+      if (files.length <= 50) for (const file of files) shared.set(`${file}\0${cur.fileKey}`, (shared.get(`${file}\0${cur.fileKey}`) ?? 0) + 1);
+    }
+    const sameName = (pair) => Number(posix.basename(pair[0]) === posix.basename(pair[1]));
+    const pairs = [...shared].map(([pair, n]) => [...pair.split("\0"), n]).sort((a, b) => b[2] - a[2] || sameName(b) - sameName(a));
+    for (const [file, to] of pairs) claim(openOf.get(to), freeOf.get(file), false);
+    claim(list, from, false);
+  };
+  const free = (list) => list.filter((it) => !it.used && isFree(it));
   const old = current.filter((cur) => cur.finding.scope === "pre-existing");
   // What was waived when the baseline was written has no entry. The other waived findings are ones an entry stands for; an
-  // old baseline does not say which, so there the active findings of the file come first.
+  // old baseline does not say which, so there the active findings come first.
   if (waivedItems) {
     claim(waivedNow, waivedItems, true);
-    claim(waivedNow, waivedItems.filter((it) => !it.used && isFree(it)), false);
+    claimMoved(waivedNow, free(waivedItems));
   }
   const waivedSince = waivedNow.filter((cur) => !cur.item);
+  // Active and waived findings of a file in one pass: a copy below an accepted finding gets no entry, waived or not.
+  const judged = waivedItems ? byPlace([...waivedSince, ...current]) : current;
   claim(old, items, true);
-  if (waivedItems) claim(waivedSince, items, true);
   if (opts.isNewPath && !isV1) claim(old, items.filter((it) => !it.used && opts.isNewPath(it.fileKey)), false);
-  claim(current, items, true);
+  claim(judged, items, true);
   if (!waivedItems) claim(waivedSince, items, true);
   if (!isV1) {
-    const free = items.filter((it) => !it.used && isFree(it));
-    claim(old, free, false);
-    claim(current, free, false);
+    const left = free(items);
+    // An entry that the changes since the merge base took its finding from answers for that finding first, not for one that
+    // was elsewhere before.
+    const hashesAtBase = new Map();
+    const wasThere = ({ fileKey, entry }) => {
+      if (!hashesAtBase.has(fileKey)) {
+        const text = opts.baseTextOf?.(fileKey);
+        hashesAtBase.set(fileKey, new Set(text ? [...unitTexts(readSource(text.replace(/\r\n?/g, "\n"), fileKey))].map(sourceHashOf) : []));
+      }
+      return hashesAtBase.get(fileKey).has(entry.snippetHash);
+    };
+    if (old.some((cur) => !cur.item)) claimMoved(old, left.filter((it) => !wasThere(it)));
+    const since = current.filter((cur) => !old.includes(cur));
+    claimMoved(waivedItems ? [...waivedSince, ...since] : since, left);
+    claimMoved(old, left);
+  }
+  // A finding about the whole project, in a run over a part of it, or the other way round: the entry of the other label
+  // answers for it. A run over a part does not rename that entry.
+  const standIns = new Map();
+  for (const cur of [...waivedSince, ...current]) {
+    const ruleId = findingRuleIdOf(cur.finding);
+    if (cur.item || !PROJECT_RULE_RE.test(ruleId)) continue;
+    cur.item = items.find((it) => !it.used && subjectOf(it).ruleId === ruleId && (isWithinLabel(subjectOf(it).file, states.scope) || isWithinLabel(states.scope, subjectOf(it).file)));
+    if (!cur.item) continue;
+    cur.item.used = true;
+    if (states.scope !== "." && current.includes(cur)) standIns.set(cur.finding, cur.item.entry);
   }
 
   const movedCurrent = current.filter((cur) => cur.item && cur.moved);
@@ -1246,9 +1340,11 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     ...(cur.finding.line ? { line: cur.finding.line } : {}),
   }));
   const newFindings = current.filter((cur) => !cur.item).map((cur) => cur.finding);
-  const [resolvedBaselineEntries, notJudgedEntries] = [true, false].map((gone) => items.filter((it) => !it.used && isFree(it) === gone).map((it) => it.entry));
+  const isResolved = (it) => isFree(it) && !states.mayMiss(subjectOf(it));
+  const [resolvedBaselineEntries, notJudgedEntries] = [true, false].map((gone) => items.filter((it) => !it.used && isResolved(it) === gone).map((it) => it.entry));
+  states.assertNotCut();
   const waivedEntries = waivedSince.filter((cur) => cur.item).map((cur) => cur.item.entry);
-  const oldBrowserKeys = current.filter((cur) => cur.byOldKey && cur.browser).length;
+  const oldBrowserKeys = current.filter((cur) => cur.byPage && cur.browser).length;
 
   const newAllowed = opts?.crossOsRatchet
     ? Math.max(2, Math.floor((opts.totalEvaluated ?? Math.max(currentList.length, 1)) * 0.005))
@@ -1319,7 +1415,8 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const waivedKnown = waivedOf(run) !== null;
   const recordedWaived = new Set(waivedItems);
   const rewrite = {
-    waived: waivedKnown ? (waivedItems || []).filter((it) => !it.used && !isFree(it)).map((it) => it.entry) : baselineDoc.waived,
+    standIns,
+    waived: waivedKnown ? (waivedItems || []).filter((it) => !it.used && !isResolved(it)).map((it) => it.entry) : baselineDoc.waived,
     waivedFindings: waivedKnown ? waivedNow.filter((cur) => !cur.item || recordedWaived.has(cur.item)).map((cur) => cur.finding) : null,
   };
   return Object.defineProperty(diff, "rewrite", { value: rewrite, enumerable: false });
@@ -1338,6 +1435,8 @@ export function renderBaselineDiffMarkdown(diff) {
     `| Moved (Renamed File, Still Baselined) | ${diff.movedCount ?? 0} |`,
     `| New Findings | ${diff.newCount} |`,
     `| Resolved Baseline Entries | ${diff.resolvedCount} |`,
+    ...(diff.notJudgedCount > 0 ? [`| Entries This Run Did Not Judge (Kept) | ${diff.notJudgedCount} |`] : []),
+    ...(diff.waivedCount > 0 ? [`| Entries Whose Finding Is Now Waived | ${diff.waivedCount} |`] : []),
     "",
   ];
   if (diff.notice) lines.push(`> **Note:** ${escMdProseInline(diff.notice)}`, "");
@@ -1598,6 +1697,23 @@ function resolveOptionalRepoRoot(rawDir, fallbackTarget) {
   return existsSync(abs) && statSync(abs).isDirectory() ? abs : undefined;
 }
 
+/**
+ * The directory that the paths of a report start from: `flag` (--repo-root), or the target of the report, or the current
+ * directory, whichever holds a file with a finding. Without it no source is read, and all findings look new.
+ */
+function rootOfReport(flag, report) {
+  const git = findGitRoot(process.cwd());
+  const target = git && typeof report?.target === "string" && !isAbsolute(report.target) ? resolve(git, report.target) : null;
+  const files = extractFindingsList(report).map(findingFileOf).filter((f) => f && !isAbsolute(f));
+  const holds = (dir) => files.some((f) => existsSync(join(dir, f)));
+  const root = resolveOptionalRepoRoot(flag);
+  if (!root) return [target, process.cwd()].find((dir) => dir && holds(dir));
+  if (target && target !== root && files.length > 0 && !holds(root) && holds(target)) {
+    throw Object.assign(new Error(`The paths in --findings start at ${report.target}, not at --repo-root. Pass --repo-root ${report.target}, or write the report with 'dsaf audit . --scope ${report.target}'.`), { exitCode: 2 });
+  }
+  return root;
+}
+
 async function main() {
   let values;
   let positionals;
@@ -1724,36 +1840,39 @@ async function main() {
         findingsInput = readJsonFileStrict(absFindings, "--findings");
         assertWholeReport(findingsInput, "--findings");
       } else {
-        const pipelineScript = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
-        const pipeArgs = [pipelineScript, absTarget, "--json", "--max-findings-in-summary", "0"]; // a baseline needs every finding, not the capped summary
-        if (values.scope !== undefined) {
-          const sTrim = String(values.scope || "").trim();
-          if (!sTrim || sTrim.startsWith("--") || sTrim === "-h") {
-            console.error(`Error: invalid --scope '${escCtl(values.scope)}'.`);
-            process.exit(2);
+        const scan = (scopeArgs) => {
+          const pipelineScript = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
+          const pipeArgs = [pipelineScript, absTarget, "--json", "--max-findings-in-summary", "0", ...scopeArgs]; // a baseline needs every finding, not the capped summary
+          // Same gate as the runs that will compare against this baseline (the pipeline validates both values).
+          for (const k of ["profile", "rule-set"]) if (values[k] !== undefined) pipeArgs.push(`--${k}`, String(values[k]));
+          const pipeRes = spawnSync(process.execPath, pipeArgs, { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024 });
+          if (pipeRes.error) {
+            throw Object.assign(new Error(`audit-pipeline failed: ${pipeRes.error.message}`), { exitCode: 3 });
           }
-          pipeArgs.push("--scope", sTrim);
+          const [configNotices, pipeStderr] = splitConfigNotices(pipeRes.stderr);
+          let report;
+          try {
+            report = JSON.parse((pipeRes.stdout || "").replace(/^\uFEFF/, ""));
+          } catch (err) {
+            if (pipeRes.status === 0 || pipeRes.status === 1) {
+              throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
+            }
+          }
+          // Exit 3 with a report is an incomplete run (handled below, from the report's files block, as for exit 1).
+          if (![0, 1].includes(pipeRes.status) && !(pipeRes.status === 3 && isPlainObject(report?.files))) {
+            const reason = pipeStderr || report?.error?.message || (pipeRes.signal ? `ended by ${pipeRes.signal}` : `exit ${pipeRes.status}`);
+            throw Object.assign(new Error(`audit-pipeline failed: ${reason}`), { exitCode: pipeRes.status === 2 ? 2 : 3 });
+          }
+          return { report, configNotices };
+        };
+        const scopeArg = values.scope === undefined ? "" : String(values.scope).trim();
+        if (values.scope !== undefined && (!scopeArg || scopeArg.startsWith("--") || scopeArg === "-h")) {
+          console.error(`Error: invalid --scope '${escCtl(values.scope)}'.`);
+          process.exit(2);
         }
-        // Same gate as the runs that will compare against this baseline (the pipeline validates both values).
-        for (const k of ["profile", "rule-set"]) if (values[k] !== undefined) pipeArgs.push(`--${k}`, String(values[k]));
-        const pipeRes = spawnSync(process.execPath, pipeArgs, { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024 });
-        if (pipeRes.error) {
-          throw Object.assign(new Error(`audit-pipeline failed: ${pipeRes.error.message}`), { exitCode: 3 });
-        }
-        const [configNotices, pipeStderr] = splitConfigNotices(pipeRes.stderr);
+        const { report, configNotices } = scan(scopeArg ? ["--scope", scopeArg] : []);
         for (const line of configNotices) console.error(line);
-        try {
-          findingsInput = JSON.parse((pipeRes.stdout || "").replace(/^\uFEFF/, ""));
-        } catch (err) {
-          if (pipeRes.status === 0 || pipeRes.status === 1) {
-            throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
-          }
-        }
-        // Exit 3 with a report is an incomplete run (handled below, from the report's files block, as for exit 1).
-        if (![0, 1].includes(pipeRes.status) && !(pipeRes.status === 3 && isPlainObject(findingsInput?.files))) {
-          const reason = pipeStderr || findingsInput?.error?.message || (pipeRes.signal ? `ended by ${pipeRes.signal}` : `exit ${pipeRes.status}`);
-          throw Object.assign(new Error(`audit-pipeline failed: ${reason}`), { exitCode: pipeRes.status === 2 ? 2 : 3 });
-        }
+        findingsInput = report.scope && !isPrune ? withProjectFindings(report, scan([]).report, absTarget) : report;
       }
       if (values.scope !== undefined && isPlainObject(findingsInput)) findingsInput.scope ??= slashPath(relative(absTarget, resolve(absTarget, String(values.scope).trim())));
       const incomplete = entryStates(findingsInput, repoRoot).text;
@@ -1771,7 +1890,7 @@ async function main() {
           outLabel: outFlag,
           run: findingsInput,
           allowIncrease: true, // kept findings are a subset of the old baseline by construction
-          keep: { entries: [...kept.entries, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, waivedFindings: pDiff.rewrite.waivedFindings },
+          keep: { entries: [...kept.entries, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, waivedFindings: pDiff.rewrite.waivedFindings, standIns: kept.standIns },
           profile: resolvedProfile,
           ruleSet: resolvedRuleSet,
         });
@@ -1781,7 +1900,7 @@ async function main() {
           keptCount: prunedDoc.entries.length,
           movedCount: pDiff.movedCount,
           notBaselinedCount: pDiff.newCount,
-          ...(kept.entries.length > 0 ? { notAnalysedCount: kept.entries.length } : {}), // part of keptCount: entries this run could not judge
+          ...(pDiff.notJudgedCount ? { notAnalysedCount: pDiff.notJudgedCount } : {}), // part of keptCount: entries this run could not judge
           prunedEntries: pDiff.resolvedBaselineEntries,
           baseline: prunedDoc,
         };
@@ -1791,7 +1910,7 @@ async function main() {
           console.log(
             `[audit-diff] Pruned ${result.prunedCount} resolved entr${result.prunedCount === 1 ? "y" : "ies"}; kept ${result.keptCount} (${result.movedCount} moved) in ${resolve(outRaw)} (schema: ${prunedDoc.schema}).` +
               (result.notBaselinedCount > 0 ? ` ${result.notBaselinedCount} current finding(s) are not in the baseline and were not added.` : "") +
-              (kept.entries.length > 0 ? ` Kept entries of files that this run did not analyse: ${kept.entries.length}.` : "")
+              (pDiff.notJudgedCount ? ` Kept entries that this run did not judge: ${pDiff.notJudgedCount}.` : "")
           );
         }
         if (incomplete) {
@@ -1846,7 +1965,7 @@ async function main() {
       const absFindings = assertReadableRegularFile(values.findings, "--findings");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       assertWholeReport(parsedFindings, "--findings");
-      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
+      const repoRoot = rootOfReport(values["repo-root"] ?? values.target, parsedFindings);
       const incomplete = entryStates(parsedFindings, repoRoot).text;
       if (incomplete) throw incompleteBaselineError(incomplete, resolve(values["write-baseline"]));
       const outGitRoot = findGitRoot(dirname(resolve(values["write-baseline"])));
@@ -1887,7 +2006,7 @@ async function main() {
       const parsedBaseline = readJsonFileStrict(absBaseline, "--finding-baseline");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       assertWholeReport(parsedFindings, "--findings");
-      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
+      const repoRoot = rootOfReport(values["repo-root"] ?? values.target, parsedFindings);
       const incomplete = entryStates(parsedFindings, repoRoot).text;
       if (incomplete) throw Object.assign(new Error(`${incomplete}. New findings there would be missed, so the report was not compared. ${WAY_OUT}`), { exitCode: 3 });
       const outGitRoot = values.out !== undefined ? findGitRoot(dirname(resolve(values.out))) : null;
@@ -1901,6 +2020,7 @@ async function main() {
         profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
         ruleSet: values["rule-set"] !== undefined ? values["rule-set"] : parsedFindings?.ruleSet,
       });
+      assertWholeReport(parsedFindings, "--findings", bDiff);
       const rendered = values.json ? JSON.stringify(bDiff, null, 2) + "\n" : renderBaselineDiffMarkdown(bDiff);
       if (values.out) {
         writeValidatedOutputFile(values.out, rendered, { label: "--out", rootDirs: outGuardRoots });
@@ -1908,12 +2028,12 @@ async function main() {
       process.stdout.write(rendered);
       if (values["fail-on-new"] && !bDiff.passed) {
         console.error(
-          `[audit-diff] Blocked: ${bDiff.newFindings.length} new finding(s) not covered by baseline (${bDiff.baselinedCount} baselined, ${bDiff.resolvedCount} resolved).`
+          `[audit-diff] Blocked: ${bDiff.newFindings.length} new finding(s) not covered by baseline (${bDiff.baselinedCount} baselined, ${bDiff.resolvedCount} resolved${baselineRestText(bDiff, ", ")}).`
         );
         return exitAfterStdoutFlush(1);
       }
       if (!values.json) {
-        console.log(`[audit-diff] PASS (${bDiff.newCount} new, ${bDiff.baselinedCount} baselined, ${bDiff.resolvedCount} resolved).`);
+        console.log(`[audit-diff] PASS (${bDiff.newCount} new, ${bDiff.baselinedCount} baselined, ${bDiff.resolvedCount} resolved${baselineRestText(bDiff, ", ")}).`);
       }
       return exitAfterStdoutFlush(0);
     }
