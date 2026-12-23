@@ -37,7 +37,7 @@ import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
 import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
-import { diffFindingsAgainstBaseline, diffScorecards, isDecidedOutside, isFindingBaselineDoc, withoutOverruled } from "./audit-diff.mjs";
+import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, needsWholeRun, withoutOverruled } from "./audit-diff.mjs";
 import { auditBilingualParity, auditComponentParity, checkLlmsTxt } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
@@ -1887,11 +1887,15 @@ export function runAuditPipeline(optsArg = {}) {
         changedLines: Boolean(changedLineMap),
         waivers: opts.waivers,
         tokens: { leftOut: tokens.leftOut },
+        recon: { recommendedMode: recon.recommendedMode, projectMode: rootRecon?.recommendedMode },
+        adoption: { storyCoverageApplicable: Boolean(adoption.storyCoverage?.applicable) },
         ciFindings: rawFindingsWithPersonas,
       };
-      const compare = (run, warnMismatch) =>
+      const compare = (run, warnMismatch, whole) =>
         diffFindingsAgainstBaseline(run.ciFindings, findingBaselineDoc, {
           repoRoot: target,
+          baselinePath: opts.findingBaselinePath,
+          whole,
           crossOsRatchet: Boolean(opts.crossOsRatchet),
           profile: gateProfile,
           ruleSet: opts.ruleSet || cfg?.ruleSet,
@@ -1900,10 +1904,12 @@ export function runAuditPipeline(optsArg = {}) {
           ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath, baseTextOf: (file) => changedLineMap.readBaseHead(file, Infinity) } : {}),
         });
       let bDiff = compare(run);
-      // A new finding that can come from what --scope leaves out, such as a use of a token in another package: the project decides.
-      if (normScope && isDecidedOutside(bDiff.newFindings)) {
+      // A new finding that can come from what --scope leaves out, such as a use of a token in another package, or an entry that
+      // can have left the scope: the project decides.
+      if (normScope && needsWholeRun(bDiff)) {
         const { changedLines, waivers, dsCss, jobs } = opts;
-        bDiff = compare(withoutOverruled(run, runAuditPipeline({ ...sameOptions, changedLines, waivers, dsCss, jobs, maxFindingsInSummary: 0 }), target), false);
+        const whole = runAuditPipeline({ ...sameOptions, changedLines, waivers, dsCss, jobs, maxFindingsInSummary: 0 });
+        bDiff = compare(withoutOverruled(run, whole, target), false, whole);
       }
       findingBaselineDiff = {
         schema: bDiff.schema,
@@ -2097,6 +2103,7 @@ export function runAuditPipeline(optsArg = {}) {
       unknownValues: hookRes.unknownValues,
       recon: {
         recommendedMode: recon.recommendedMode,
+        ...(rootRecon ? { projectMode: rootRecon.recommendedMode } : {}),
         topologyLabel: recon.topologyLabel,
         surfaceMode: recon.surfaceMode || "persuade",
         estimatedMaturity: recon.estimatedMaturity,

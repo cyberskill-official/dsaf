@@ -14,7 +14,7 @@ import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
 import { aboutOf, normalizeSnippet as normalizeLine, normalizeUnit, readSource } from "./lib/finding-identity.mjs";
-import { identityOfRule } from "./audit-diff.mjs";
+import { identityOfRule, standsAt } from "./audit-diff.mjs";
 import { RULE_CATALOG } from "./ci-report.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { assertGrowth } from "./timing-budget-selftest.mjs";
@@ -1721,8 +1721,43 @@ export function runSelfTest({
       ["margin: 13px", "margin: 1.3px", false],
     ];
     for (const [a, b, isSame = true] of pairs) assert.equal(normalizeUnit(a) === normalizeUnit(b), isSame, `R14-gate-71: ${a} | ${b}`);
+    const about = (file, text, needle, more = {}) => {
+      const lines = text.slice(0, text.indexOf(needle)).split("\n");
+      return aboutOf(readSource(text, file), { ruleId: "dsaf/x", message: "m", line: lines.length, column: lines.at(-1).length + 1, ...more }, { kind: "place" });
+    };
+    // R14-gate-76: what stands at a path is for the names in the directories to say, whatever the disk takes for the same name.
+    const disk = { "": { "Card.css": false, src: false, linked: true, "caf\u00e9.css": false }, src: { "x.css": true, "y.css": false } };
+    const listed = (dir) => (dir === "locked" ? undefined : disk[dir] ? new Map(Object.entries(disk[dir])) : null);
+    for (const [file, expected] of [
+      ["Card.css", "file"], ["./Card.css", "file"], ["src/y.css", "file"], ["src", "file"], [".", "file"],
+      ["card.css", null], ["Src/y.css", null], ["src/none.css", null], ["Card.css/x", null], ["cafe\u0301.css", null],
+      ["src/x.css", "link"], ["linked/y.css", "link"],
+    ]) assert.equal(standsAt(file, listed), expected, `R14-gate-76: ${file}`);
+    assert.equal(standsAt("locked/x.css", (dir) => (dir ? listed(dir) : new Map([["locked", false]]))), undefined, "R14-gate-76: nobody can tell");
+    // R14-gate-73: what carries styles is told by its name, so no separator that may be left out changes the identity.
+    const separators = [
+      ["css`", "`;"], ["styled.a`", "`;"], ["styled(A)`", "`;"], ['styled.a.attrs({ title: ":)" })`', "`;"], ["styled(A)\n  .attrs((p) => ({ a: [p] }))`", "`;"], ["styled.a<{ on: () => void }>`", "`;"],
+      ["styled.a`${(p) => p.on && css`", "`}`;"], ["styled.a`gap: 8px; ${(p) => p.on && css`", "`} margin: 0`;"], ["createGlobalStyle`a { ", " }`;"], ["keyframes`from { ", " }`;"],
+      ["<b css={`", "`}>a</b>;"], ["<b css={css`", "`}>a</b>;"], ["<style jsx>{`a { ", " }`}</style>;"], ["`", "`;"], ["`a { ", " }`;"], ['html`<a style="', '">a</a>`;'],
+    ].map(([a, b]) => ["a.tsx", `export const A = ${a}`, b]);
+    for (const [file, before, after] of [
+      ...separators.map(([file, a, b]) => [a.includes("<b") || a.includes("<style") ? "a.jsx" : file, a, b]),
+      ["a.html", '<a style="', '">a</a>\n'], ["a.vue", '<template><a style="', '">a</a></template>\n'], ["a.svelte", '<a style="', '">a</a>\n'], ["a.astro", '<a style="', '">a</a>\n'],
+      ["a.html", "<style>a { ", " }</style>\n"], ["a.vue", "<style scoped>a { ", " }</style>\n"], ["a.svelte", "<style>a { ", " }</style>\n"], ["a.astro", "<style>a { ", " }</style>\n"],
+      ["a.css", "a { ", " }\n"], ["a.scss", "a { &:focus { ", " } }\n"], ["a.less", "a { ", " }\n"],
+    ]) for (const [d, needle] of [["outline: none", "outline"], ["color: #123456", "#123456"], ...(file.startsWith("a.") && !/[jt]sx$/.test(file) ? [["@apply p-[13px]", "p-["]] : [])]) {
+      const [bare, short, long] = ["", ";", ";\n"].map((end) => about(file, `${before}${end.length > 1 ? "\n  " : ""}${d}${end}${after}`, needle)?.text);
+      assert.ok(bare, `R14-gate-73 control: ${file} ${before}${d}`);
+      assert.deepEqual([short, long], [bare, bare], `R14-gate-73: ${file} ${before}${d}${after}`);
+    }
+    for (const attribute of ["style", "sx"]) {
+      const [a, b] = ["{ color: 'red', margin: 13 }", "{\n  color: \"red\",\n  margin: 13,\n}"].map((value) => about("a.jsx", `const A = () => <a ${attribute}={${value}}>a</a>`, "margin").text);
+      assert.equal(a, b, `R14-gate-73: ${attribute}`);
+    }
+    // Other templates are text, and another text is another finding.
+    assert.notEqual(about("a.js", "f(`Total: 1`);\n", "f(").text, about("a.js", "f(`Total: 2`);\n", "f(").text, "R14-gate-73: a text with a colon");
+    assert.notEqual(about("a.js", "const a = styled.a`outline: none`;\n", "outline").text, about("a.js", "const a = styled.a`outline: 0`;\n", "outline").text, "R14-gate-73: another value");
     // The part under the column, and no answer without one: never the first part of the line.
-    const about = (file, text, needle, more = {}) => aboutOf(readSource(text, file), { ruleId: "dsaf/x", message: "m", line: 1, column: text.indexOf(needle) + 1, ...more }, { kind: "place" });
     const jsx = "export const A = () => { return<div style={{ margin: 27 }} onClick={() => { go }}>a</div>; };\n";
     assert.equal(about("a.jsx", jsx, "27").unit, about("a.jsx", jsx, "<div").unit, "R14-gate-71: a number in an attribute");
     assert.match(about("a.jsx", jsx, "27").unit, /^<div style=/, "R14-gate-71: an element right behind return");

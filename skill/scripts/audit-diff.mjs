@@ -18,7 +18,6 @@ import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { fileScanRuleIds } from "./rule-api.mjs";
 import { MODULE_RULES, legacyRuleIds } from "./rule-registry.mjs";
-import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { aboutOf, identityKindOf, normalizeSnippet, normalizeUnit, normalizeValuePart, placeText, readSource, unitCounts, unitsIn } from "./lib/finding-identity.mjs";
 
@@ -689,12 +688,11 @@ export const identityOfRule = (ruleId) => identityKindOf(ruleId, isScanRule(rule
 
 /**
  * Reads the files of a project for the identities. A file that is not in `repoRoot`, is over 5 MB or is not text gives null.
- * `word`: a file without it, in any case, gives an empty source.
  */
 function sourceReader(repoRoot) {
   const rootReal = repoRoot ? safeResolveReal(repoRoot) : null;
   const sources = new Map();
-  return (rel, word) => {
+  return (rel) => {
     if (sources.has(rel)) return sources.get(rel);
     let src = null;
     try {
@@ -702,7 +700,6 @@ function sourceReader(repoRoot) {
       const absReal = rootReal && safeResolveReal(abs);
       if (absReal && isWithinDir(rootReal, absReal) && !lstatSync(abs).isSymbolicLink() && statSync(absReal).isFile() && statSync(absReal).size <= 5 * 1024 * 1024) {
         const decoded = decodeSourceBytes(readFileSync(absReal));
-        if (word && typeof decoded === "string" && !decoded.toLowerCase().includes(word)) return readSource("", rel);
         if (typeof decoded === "string") src = readSource(decoded.replace(/\r\n?/g, "\n"), rel);
       }
     } catch {}
@@ -854,7 +851,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
   );
   const list = extractFindingsList(findings);
   const run = opts.run ?? findings;
-  const againstOld = (doc) => diffFindingsAgainstBaseline(list, doc, { repoRoot: opts.repoRoot, warnMismatch: false, run });
+  const againstOld = (doc) => diffFindingsAgainstBaseline(list, doc, { repoRoot: opts.repoRoot, warnMismatch: false, run, whole: opts.whole, baselinePath: absOut });
   if (!opts.allowIncrease && existsSync(absOut)) {
     const prevStat = statSync(absOut);
     if (!prevStat.isFile()) {
@@ -895,7 +892,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     }
   }
   const keep = opts.keep ?? { ...keptOf(againstOld(existingBaseline(absOut)), absOut), waivedFindings: waivedOf(run) };
-  const plain = ({ ruleId, tier, file, snippetHash, occurrence, preciseHash, browser }) => ({ ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(browser ? { browser } : {}) });
+  const plain = ({ ruleId, tier, file, snippetHash, occurrence, preciseHash, browser, finding, scope = keep.scopeOf.get(finding) }) => ({ ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(browser ? { browser } : {}), ...(scope ? { scope } : {}) });
   const sorted = (records) => {
     const seen = new Map();
     return records.map(plain).sort((a, b) => cmpCodePoint(a.file, b.file) || cmpCodePoint(a.ruleId, b.ruleId) || cmpCodePoint(a.snippetHash, b.snippetHash) || a.occurrence - b.occurrence).map((e) => {
@@ -956,9 +953,9 @@ function assertWholeReport(report, label, diff) {
   for (const [n, what] of [[cut, "findings"], [waived, "waived findings"]]) {
     if (Number(n?.total) > Number(n?.included)) refuse(`is cut: it lists ${n.included} of ${n.total} ${what}`, "Write it with --max-findings-in-summary 0.");
   }
-  if (typeof report.scope === "string" && report.scope && diff && isDecidedOutside(diff.newFindings)) {
+  if (typeof report.scope === "string" && report.scope && diff && needsWholeRun(diff)) {
     const f = diff.newFindings.find((x) => isDecidedOutside([x]));
-    refuse(`is of --scope ${report.scope} alone, and ${findingRuleIdOf(f)} at ${findingFileOf(f)} can depend on files outside of it`, "Write it without --scope, or let 'dsaf audit --scope <dir> --finding-baseline <file>' or 'dsaf baseline write --scope <dir>' make the comparison.");
+    refuse(`is of --scope ${report.scope} alone, and ${f ? `${findingRuleIdOf(f)} at ${findingFileOf(f)} can depend on files outside of it` : "a file with an entry in the baseline is gone, so its findings can be outside of it now"}`, "Write it without --scope, or let 'dsaf audit --scope <dir> --finding-baseline <file>' or 'dsaf baseline write --scope <dir>' make the comparison.");
   }
   if (report.findingBaselineDiff?.scopeNew) refuse("lists only the findings that are not in a baseline (--scope-new)", "Write it without --scope-new.");
 }
@@ -986,6 +983,9 @@ const ON_REQUEST = [
   [null, /(?:^|\/)\.dsaf\/waivers\.json$/, (doc) => doc.waivers],
 ];
 
+// The checks of a design system as a package. A run makes them only when it takes the scanned directory for one (Mode S).
+const MODE_S_RULE_RE = /^dsaf\/(?:component-parity-gap|llms-txt-missing|registry-schema-invalid|rsc-barrel-use-client|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)$/;
+
 // Which rules a report of one scan speaks for. An audit makes every scan.
 const COMMENT_RULE_RE = /^dsaf\/(?:waiver-malformed|waiver-reason-weak|floor-waiver-rejected|unused-ignore)$/;
 const RULES_OF = {
@@ -1000,7 +1000,30 @@ const PROJECT_RULE_RE = /^dsaf\/(?:adoption-low|story-coverage-gap)$/;
 // Rules of the scans that read a project as a whole: what they find in a directory depends on tokens, components and packages
 // outside of it. With --scope they see the scope only, and find more or less there than a run over the project does.
 const needsProject = (ruleId) => /^dsaf\//.test(ruleId) && !FILE_SCAN_RULES.has(ruleId) && !COMMENT_RULE_RE.test(ruleId) && !BROWSER_RULE_RE.test(ruleId) && !ON_REQUEST.some(([rule]) => rule?.test(ruleId));
+// What a run with --scope can find and the run over the whole project does not: totals of a directory, the checks of a design
+// system in a project that is none, files that DSAF reads from the scanned directory, and tokens whose names several packages
+// use. tests/rules/baseline-scope.mjs holds this list and the one in docs/concepts.md against the rule fixtures.
+const SCOPE_ONLY_RULE_RE = /^dsaf\/(?:css-proliferation|design-md-.+|bilingual-parity-gap|deprecated-prop-used|manifest-coverage-gap|provenance-stale|waiver-receipt-drift|semantic-orphan-var|dtcg-.+|token-(?!role-).+)$/;
+export const isScopeOnlyRule = (ruleId) => [SCOPE_ONLY_RULE_RE, MODE_S_RULE_RE, PROJECT_RULE_RE].some((re) => re.test(ruleId));
 const isWithinLabel = (dir, file) => dir === "." || file === dir || file.startsWith(`${dir}/`);
+
+/**
+ * What stands at a path of a project: "file" (or a directory), "link" when it or a directory above it is one, null when
+ * there is no entry with exactly this name, undefined when nobody can tell. `list(dir)`: the names in a directory, and whether
+ * each is a link; null when there is no such directory, undefined when it cannot be read. A look at the file itself does
+ * not do: a disk that ignores case, or the form of an accent, finds a renamed file under its old name.
+ */
+export function standsAt(file, list) {
+  let dir = "";
+  for (const name of file.split("/").filter((part) => part && part !== ".")) {
+    const names = list(dir);
+    if (!names) return names;
+    if (!names.has(name)) return null;
+    if (names.get(name)) return "link";
+    dir = dir ? `${dir}/${name}` : name;
+  }
+  return "file";
+}
 
 /**
  * What a run can say about a baseline entry that no finding at its own place claims. An entry stands for one finding:
@@ -1025,6 +1048,9 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
   const named = [...failed, ...(accepted ? [] : skipped.filter((x) => isUnjudgedSkip(x.reason)))].slice(0, 10);
   const pagesFailed = rows((doc.runtime ?? doc).unanalysedTargets?.map?.((u) => ({ path: u?.file ?? u?.target, reason: u?.reason })));
   const scope = typeof doc.scope === "string" ? slashPath(doc.scope).replace(/^\.\/|\/+$/g, "") : "";
+  // An entry that a run with --scope wrote for a finding that a run of the project does not have: only a run with the same
+  // scope can say that it is resolved, as long as there is such a directory.
+  const isOfOtherScope = (entry) => typeof entry.scope === "string" && entry.scope !== scope && !isGone(entry.scope);
   // The report gives paths relative to the scanned directory; entries are relative to the target.
   const pathSet = (list) => new Set(list.flatMap(({ path }) => (scope ? [`${scope}/${path}`, path] : [path])));
   const paths = pathSet([...failed, ...skipped, ...excluded, ...generated]);
@@ -1048,6 +1074,8 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
     const isCustom = !/^(?:dsaf|axe)\//.test(ruleId);
     if (!isAudit && !(RULES_OF[doc.schema] && (isCustom || RULES_OF[doc.schema](ruleId)))) return false;
     // A report of an earlier release does not say which rules were off.
+    if (MODE_S_RULE_RE.test(ruleId) && doc.recon?.recommendedMode !== "S" && !found.has(ruleId)) return false;
+    if (ruleId === "dsaf/story-coverage-gap" && !(doc.storyCoverage?.applicable ?? doc.adoption?.storyCoverageApplicable) && !found.has(ruleId)) return false;
     if (isTokens ? !doc.leftOut : doc.config && !Array.isArray(doc.optionalChecks)) return false;
     if (isHook && (doc.tier ?? "all") !== "all") {
       const level = doc.config?.ruleLevels?.[ruleId];
@@ -1068,16 +1096,24 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
   // An entry holds the browser and the opt-in checks of the run that found it: a run without them does not judge it.
   const browserJudged = ({ ruleId, file, browser }) =>
     (opened.has(file) || (opened.size > 0 && !file.startsWith("/") && /\.\w+$/.test(file) && isGone(file))) && Array.isArray(browser) && browser.every((o) => options?.includes(o)) && !undecided.has(`${file}\0${ruleId}`) && !(ruleId.startsWith("axe/") && undecided.has(`${file}\0axe/*`));
-  /** What is at a path of the project; null when there is nothing, undefined when nobody can tell. */
-  const lstatOf = (file) => {
-    if (!root) return undefined;
-    try {
-      return lstatSync(resolve(root, file));
-    } catch (err) {
-      return err?.code === "ENOENT" || err?.code === "ENOTDIR" ? null : undefined;
+  // The project was a design system when its baseline was written and is none now: the run of the package judges its entries.
+  const isOfPackage = ({ ruleId, file }) => MODE_S_RULE_RE.test(ruleId) && isWithinLabel(scope, file) && ![undefined, "S"].includes(doc.recon?.projectMode);
+  const listings = new Map();
+  const listOf = (dir) => {
+    if (!listings.has(dir)) {
+      let list;
+      try {
+        list = new Map(readdirSync(join(root, dir), { withFileTypes: true }).map((e) => [e.name, e.isSymbolicLink()]));
+      } catch (err) {
+        list = err?.code === "ENOENT" || err?.code === "ENOTDIR" ? null : undefined;
+      }
+      listings.set(dir, list);
     }
+    return listings.get(dir);
   };
-  const isGone = (file) => lstatOf(file) === null;
+  const standing = (file) => (root ? standsAt(file, listOf) : undefined);
+  // Also when a link stands there now: the file that it leads to has another name.
+  const isGone = (file) => [null, "link"].includes(standing(file));
   const isV1Doc = baselineDoc.schema === BASELINE_SCHEMA_V1;
   const fileStates = new Map();
   /** Whether one of `list` is the file, or a directory above it that was not read. */
@@ -1089,6 +1125,7 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
     return list.has(".");
   };
   const stateOfFile = (file) => {
+    if (standing(file) === "link") return "free";
     if (holds(paths, file)) return "unjudged";
     if (isGone(file)) return "free";
     if (scope && !isWithinLabel(scope, file)) return "unjudged";
@@ -1101,17 +1138,18 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
     const ext = posix.extname(file).toLowerCase();
     const has = (path, ...exts) => exts.includes(posix.extname(path).toLowerCase());
     // A path without an extension in the list of the file scan is a directory that could not be read.
-    return [...[...paths].filter((path) => has(path, ext, "")), ...[...tokenPaths].filter((path) => has(path, ext))].filter((path) => lstatOf(path)?.isSymbolicLink() === false);
+    return [...[...paths].filter((path) => has(path, ext, "")), ...[...tokenPaths].filter((path) => has(path, ext))].filter((path) => standing(path) === "file");
   };
   /**
    * Whether an entry of a file that is gone can stand for a finding in a file that this run did not read: the file has another
    * name now, outside of --scope, under "ignores", or is too large. Then nobody knows that it is resolved.
    */
-  const canBeUnread = ({ file, ruleId, snippetHash }) => {
+  const canBeUnread = ({ file, ruleId, snippetHash, scope: ownScope }) => {
     if (!isReport || !isGone(file)) return false;
-    if (scope) return true;
     const kind = identityOfRule(ruleId)?.kind;
     if (kind !== "place" && kind !== "token") return false; // the others never move
+    if (standing(file) === "link" && holds(paths, file)) return true; // it leads to a file that the run did not read
+    if (scope && ownScope !== scope) return true;
     return unreadLike(file).some((path) => {
       const src = loadSource(path);
       // The hash of a token, or of an entry of an earlier release, does not say which part of the source it is of.
@@ -1119,39 +1157,6 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
       src.hashes ??= new Set([...unitCounts(src).keys()].map(sourceHashOf));
       return src.hashes.has(snippetHash);
     });
-  };
-  /**
-   * Whether a file outside of --scope has this part of the source, more often than the baseline has entries for it there
-   * (`accepted`): then a finding of a file that is gone can have moved there, and the run of each scope would take it for its own.
-   */
-  const isOutside = (file, unit, accepted) => {
-    if (!scope || !root) return false;
-    const word = (unit.match(/(?<![#\w])[a-z_-]{3,}/g) ?? []).sort((a, b) => b.length - a.length)[0] ?? ""; // most files do not have it
-    return outsideOf(posix.extname(file).toLowerCase()).some((path) => {
-      const src = loadSource(path, word);
-      return !src || (unitCounts(src).get(unit) ?? 0) > accepted(path);
-    });
-  };
-  const outside = new Map();
-  /** The files of the project outside of --scope with an extension, without build output, tests and dependencies. */
-  const outsideOf = (ext) => {
-    if (outside.has(ext)) return outside.get(ext);
-    const isLeftOut = defaultExclusions(root);
-    const list = [];
-    for (let dirs = [""], at; (at = dirs.pop()) !== undefined; ) {
-      let entries = [];
-      try {
-        entries = readdirSync(join(root, at), { withFileTypes: true });
-      } catch {}
-      for (const e of entries) {
-        const path = posix.join(at, e.name);
-        if (path === scope || isLeftOut(path, e.isDirectory())) continue;
-        if (e.isDirectory()) dirs.push(path);
-        else if (e.isFile() && posix.extname(e.name).toLowerCase() === ext) list.push(path);
-      }
-    }
-    outside.set(ext, list);
-    return list;
   };
   return {
     text:
@@ -1161,13 +1166,12 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
         ? `${pagesFailed.length} page(s) could not be opened: ${pagesFailed.slice(0, 10).map((x) => x.path).join(", ")}`
         : null,
     isGone,
-    isOutside,
     /** Whether the token scan of this run read the file. */
     hasRead: (file) => stateOfFile(file) === "free" && !isTokenListCut && !holds(tokenPaths, file),
     scope,
     // Two scans find some rules, and neither finds all that both do; others need the files outside --scope. A report of one
     // scan, or of a scope, does not call an entry of theirs resolved.
-    mayMiss: (entry) => (!isAudit && isReport && FILE_SCAN_RULES.has(entry.ruleId) && TOKEN_SCAN_RULES.has(entry.ruleId)) || (Boolean(scope) && needsProject(entry.ruleId)) || (!isV1Doc && canBeUnread(entry)),
+    mayMiss: (entry) => (!isAudit && isReport && FILE_SCAN_RULES.has(entry.ruleId) && TOKEN_SCAN_RULES.has(entry.ruleId)) || isOfOtherScope(entry) || (Boolean(scope) && entry.scope !== scope && needsProject(entry.ruleId) && !isOfPackage(entry)) || (!isV1Doc && canBeUnread(entry)),
     assertNotCut: () => {
       if (!isCut) return;
       const [kind, list] = cutList ?? [];
@@ -1202,7 +1206,9 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
  *   dtcg-unresolved-ref      another package has the token
  */
 const DECIDED_OUTSIDE_RE = /^dsaf\/(?:semantic-orphan-var|tailwind-theme-contract|off-scale-(?:font-size|spacing|z-index|radius)|dtcg-unresolved-ref)$/;
-export const isDecidedOutside = (findings) => findings.some((f) => DECIDED_OUTSIDE_RE.test(findingRuleIdOf(f)));
+const isDecidedOutside = (findings) => findings.some((f) => DECIDED_OUTSIDE_RE.test(findingRuleIdOf(f)));
+/** Whether a run with --scope needs one of the whole project to be compared: `diff`, the comparison without it. */
+export const needsWholeRun = (diff) => isDecidedOutside(diff.newFindings) || diff.rewrite.needsWhole;
 
 /**
  * The report of a run with --scope, without the findings of those rules that a run over the whole project (`whole`) does not
@@ -1239,26 +1245,33 @@ function keptOf(diff, outPath) {
     const names = [...new Set(entries.map((e) => String(e.file ?? e.key)))];
     throw incompleteBaselineError(`${filesText(names.length)} with entries in the legacy ${BASELINE_SCHEMA_V1} baseline could not be analysed, or lie outside the scan: ${names.slice(0, 10).join(", ")}`, outPath);
   }
-  return { entries, waived: diff.rewrite.waived };
+  return { entries, waived: diff.rewrite.waived, scopeOf: diff.rewrite.scopeOf };
 }
 
 /**
  * Refuses a run of another directory than the baseline is for: there every entry looks as if its file was gone, so a copy of
  * an accepted finding would pass as moved, and `write` and `prune` would drop the entries. The project is the Git root or the
- * current directory above the scanned one.
+ * current directory above the scanned one. One entry proves nothing: a package that lost its src/index.css can stand below a
+ * directory with a file of that name. So it takes entries with the name of the scanned directory in front, or, when the
+ * baseline is not kept in that directory, at least as many entries that fit the directory above only as fit this one only.
  */
-function assertSameRoot(root, entries) {
+function assertSameRoot(root, entries, baselinePath) {
   if (!root) return;
   const at = safeResolveReal(resolve(root));
   const above = [findGitRoot(at), process.cwd()].filter(Boolean).map(safeResolveReal).filter((dir) => dir !== at && isWithinDir(dir, at));
-  const isThere = (dir, file) => existsSync(join(dir, file));
+  if (above.length === 0) return;
+  const files = [...new Set(entries.filter(({ file, browser }) => file && !browser && !file.startsWith("/")).map(({ file }) => file))];
+  const only = (one, other) => files.filter((file) => existsSync(join(one, file)) && !existsSync(join(other, file)));
+  const isKeptHere = Boolean(baselinePath) && isWithinDir(at, resolveWithExistingAncestor(resolve(baselinePath)));
   for (const dir of above) {
-    const stray = entries.find(({ file, browser }) => file && !browser && !file.startsWith("/") && !isThere(at, file) && isThere(dir, file));
-    if (!stray) continue;
     const scope = slashPath(relative(dir, at));
+    const stray = only(dir, at);
+    if (stray.length < Math.max(1, only(at, dir).length)) continue;
+    const named = stray.find((file) => file.startsWith(`${scope}/`));
+    if (!named && isKeptHere) continue;
     throw Object.assign(
       new Error(
-        `The baseline is not for the directory ${scope}: its entry for ${escCtl(stray.file)} is a file of the directory above. Run the audit of the whole directory with '--scope ${scope}' ('dsaf audit . --scope ${scope}'), or pass a baseline that was written for ${scope}.`
+        `The baseline is not for the directory ${scope}: its entry for ${escCtl(named ?? stray[0])} is a file of the directory above. Run the audit of the whole directory with '--scope ${scope}' ('dsaf audit . --scope ${scope}').${named ? "" : ` If the baseline was written for ${scope}, keep it there, as ${scope}/.dsaf/baseline.json.`}`
       ),
       { exitCode: 2 }
     );
@@ -1282,6 +1295,8 @@ const legacyMessageKey = (key) => String(key).replace(/ΔE_OK=/g, "ΔE=");
  * `opts.basePathOf(file)`: the path a file had at the merge base, when the diff renames it. `opts.isNewPath(file)`: the
  * merge base had no file of that name, so an entry with it stands for a finding that has since moved.
  * `opts.baseTextOf(file)`: a file as it was at the merge base.
+ * `opts.baselinePath`: where the baseline is. `opts.whole`: for a run with --scope, the report of a run without it; needed
+ * when `rewrite.needsWhole` of the result says so.
  */
 export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   if (!isFindingBaselineDoc(baselineDoc)) {
@@ -1346,14 +1361,14 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   };
   const items = baselineDoc.entries.map(toItem);
   const waivedItems = !isV1 && Array.isArray(baselineDoc.waived) ? baselineDoc.waived.map(toItem) : null;
-  const subjectOf = ({ entry: { key, file, ruleId, tier, browser, snippetHash } }) => {
+  const subjectOf = ({ entry: { key, file, ruleId, tier, browser, snippetHash, scope } }) => {
     const [keyFile, , keyRule] = isV1 ? key.split("::") : [];
     const rule = isV1 ? /(?:^|::)((?:axe|dsaf)\/[^:]+)/.exec(key)?.[1] ?? keyRule ?? "" : ruleId.trim().toLowerCase();
-    return { file: String(file ?? keyFile ?? ""), ruleId: rule, tier, browser, snippetHash };
+    return { file: String(file ?? keyFile ?? ""), ruleId: rule, tier, browser, snippetHash, scope };
   };
   // An entry of the legacy format is of its path only: when the file is gone, so is its finding.
   const isFree = (item) => states.stateOf(subjectOf(item)) === "free" || (isV1 && states.isGone(subjectOf(item).file));
-  assertSameRoot(opts.repoRoot, items.map(subjectOf));
+  assertSameRoot(opts.repoRoot, items.map(subjectOf), opts.baselinePath);
   const hasEarlier = !isV1 && [...items, ...(waivedItems ?? [])].some((it) => it.isEarlier);
   // A count match: each finding of `list` without an entry takes an unused one of `from` with its identity. `atOwnPlace`:
   // of its own path only. Only there, or when its file no longer exists, does an entry of an earlier release answer.
@@ -1396,15 +1411,22 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   /** How many findings of this run are at a place with an identity. */
   const present = new Map();
   for (const cur of isV1 ? [] : [...waivedNow, ...current]) present.set(`${cur.fileKey}\0${cur.keys[0][1]}`, (present.get(`${cur.fileKey}\0${cur.keys[0][1]}`) ?? 0) + 1);
+  // With --scope, a file that is gone can have another name outside of the scope now, and the run of each scope would take a
+  // copy for the finding. The comparison of the whole project (`opts.whole`) tells which finding has the entry.
+  let needsWhole = false;
+  let placeInWhole;
+  const isMovedOut = (it) => {
+    needsWhole ||= !opts.whole;
+    if (!opts.whole) return true;
+    placeInWhole ??= diffFindingsAgainstBaseline(opts.whole, baselineDoc, { ...opts, run: undefined, whole: undefined, warnMismatch: false }).rewrite.placeOf;
+    return placeInWhole.has(it.entry) && !isWithinLabel(states.scope, placeInWhole.get(it.entry));
+  };
   /**
    * Whether the finding of an entry has left its file, so that it can be `cur`, one with the same identity in another file:
-   * the file is gone, and with --scope no file outside of it has it, or this run read the file, and every part of it with that
-   * text has its own finding.
+   * the file is gone, or this run read it and every part of it with that text has its own finding.
    */
-  const entriesAt = new Map();
-  for (const it of [...items, ...(waivedItems ?? [])]) entriesAt.set(`${it.fileKey}\0${it.key}`, (entriesAt.get(`${it.fileKey}\0${it.key}`) ?? 0) + 1);
   const hasLeft = (it, cur) => {
-    if (states.isGone(it.fileKey)) return !states.isOutside(it.fileKey, cur.unit, (path) => entriesAt.get(`${path}\0${it.key}`) ?? 0);
+    if (states.isGone(it.fileKey)) return !states.scope || !isMovedOut(it);
     const src = loadSource(it.fileKey);
     return Boolean(src) && (unitCounts(src).get(cur.unit) ?? 0) <= (present.get(`${it.fileKey}\0${it.key}`) ?? 0);
   };
@@ -1477,8 +1499,8 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const [resolvedBaselineEntries, notJudgedEntries] = [true, false].map((gone) => items.filter((it) => !it.used && isResolved(it) === gone).map((it) => it.entry));
   states.assertNotCut();
   const waivedEntries = waivedSince.filter((cur) => cur.item).map((cur) => cur.item.entry);
-  // Nobody knows whether the findings about a directory as a whole were there when the baseline was written for another one.
-  const ofScope = newFindings.find((f) => PROJECT_RULE_RE.test(findingRuleIdOf(f)) && items.some((it) => subjectOf(it).ruleId === findingRuleIdOf(f)));
+  // Nobody knows whether these findings were there when the baseline was written for another directory.
+  const ofScope = newFindings.find((f) => (states.scope ? isScopeOnlyRule(findingRuleIdOf(f)) : PROJECT_RULE_RE.test(findingRuleIdOf(f)) && items.some((it) => subjectOf(it).ruleId === findingRuleIdOf(f))));
   const oldBrowserKeys = current.filter((cur) => cur.byPage && cur.browser).length;
 
   const newAllowed = opts?.crossOsRatchet
@@ -1527,8 +1549,10 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
       : ofScope
       ? {
           notice:
-            `${findingRuleIdOf(ofScope)} counts all files of the scanned directory, and the baseline has it for another directory than ${escCtl(findingFileOf(ofScope))}. ` +
-            `To accept it there too, run once 'dsaf baseline write .${states.scope ? ` --scope ${states.scope}` : ""} --allow-increase'.`,
+            (states.scope
+              ? `${findingRuleIdOf(ofScope)} at ${escCtl(findingFileOf(ofScope))} can be a finding that only a run with --scope ${escCtl(states.scope)} has, so a baseline of the whole project does not have it. `
+              : `${findingRuleIdOf(ofScope)} counts all files of the scanned directory, and the baseline has it for another directory than ${escCtl(findingFileOf(ofScope))}. `) +
+            `If it is not new, run once 'dsaf baseline write .${states.scope ? ` --scope ${escCtl(states.scope)}` : ""} --allow-increase' to accept it.`,
         }
       : {}),
     passed,
@@ -1555,9 +1579,19 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   // For `prune`: the waived findings without an entry, and the recorded ones this run cannot judge.
   const waivedKnown = waivedOf(run) !== null;
   const recordedWaived = new Set(waivedItems);
+  // The scope to write down with a finding: that of its entry, and for a new one that of this run when the run over the whole
+  // project does not have it, or, when there was none, can miss it. A run of the project that has it can judge it from now on.
+  const placeOf = ({ fileKey, keys: [[, key]] }) => `${fileKey}\0${key}`;
+  const inWhole = states.scope && opts.whole ? new Set(toCurrent([...extractFindingsList(opts.whole), ...(waivedOf(opts.whole) ?? [])]).map(placeOf)) : null;
+  const isOnlyInScope = (cur) => !cur.browser && (inWhole ? !inWhole.has(placeOf(cur)) : isScopeOnlyRule(findingRuleIdOf(cur.finding)));
+  const hasScope = ({ scope }) => !scope || !states.isGone(scope); // else the package has another name now
+  const scopeFor = (cur) => (cur.item && hasScope(cur.item.entry) ? cur.item.entry.scope : isOnlyInScope(cur) ? states.scope : undefined);
   const rewrite = {
+    needsWhole,
+    placeOf: new Map([...current, ...waivedNow].filter((cur) => cur.item).map((cur) => [cur.item.entry, cur.fileKey])),
     waived: waivedKnown ? (waivedItems || []).filter((it) => !it.used && !isResolved(it)).map((it) => it.entry) : baselineDoc.waived,
     waivedFindings: waivedKnown ? waivedNow.filter((cur) => !cur.item || recordedWaived.has(cur.item)).map((cur) => cur.finding) : null,
+    scopeOf: new Map(states.scope && !isV1 ? [...current, ...waivedNow].map((cur) => [cur.finding, scopeFor(cur)]) : []),
   };
   return Object.defineProperty(diff, "rewrite", { value: rewrite, enumerable: false });
 }
@@ -1989,11 +2023,14 @@ async function main() {
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target, absTarget) || absTarget;
 
       let findingsInput;
+      let whole;
+      const compared = (report) => diffFindingsAgainstBaseline(report, pruneDoc ?? existingBaseline(resolve(outRaw)), { repoRoot, warnMismatch: false, whole, baselinePath: isPrune ? values["finding-baseline"] : outRaw });
       if (values.findings !== undefined) {
         const absFindings = assertReadableRegularFile(values.findings, "--findings");
         findingsInput = readJsonFileStrict(absFindings, "--findings");
         assertWholeReport(findingsInput, "--findings");
         rootOfReport(repoRoot, findingsInput, pruneDoc ?? existingBaseline(resolve(outRaw)));
+        if (findingsInput?.scope) assertWholeReport(findingsInput, "--findings", compared(findingsInput));
       } else {
         const scan = (scopeArgs) => {
           const pipelineScript = join(dirname(fileURLToPath(import.meta.url)), "audit-pipeline.mjs");
@@ -2027,7 +2064,9 @@ async function main() {
         }
         const { report, configNotices } = scan(scopeArg ? ["--scope", scopeArg] : []);
         for (const line of configNotices) console.error(line);
-        findingsInput = report.scope && !isPrune && isDecidedOutside(extractFindingsList(report)) ? withoutOverruled(report, scan([]).report, absTarget) : report;
+        const first = report.scope ? compared(report) : null;
+        if (first && (needsWholeRun(first) || (!isPrune && first.newCount > 0))) whole = scan([]).report;
+        findingsInput = whole ? withoutOverruled(report, whole, absTarget) : report;
       }
       if (values.scope !== undefined && isPlainObject(findingsInput)) findingsInput.scope ??= slashPath(relative(absTarget, resolve(absTarget, String(values.scope).trim())));
       const incomplete = entryStates(findingsInput, repoRoot).text;
@@ -2037,15 +2076,16 @@ async function main() {
       if (isPrune) {
         // Drops only the entries whose finding is gone. What this run cannot judge is taken over as it is, and so are the
         // entries of findings that are waived now; moved findings get their new path. Always rewritten as v2.
-        const pDiff = diffFindingsAgainstBaseline(findingsInput, pruneDoc, { repoRoot, warnMismatch: false });
+        const pDiff = compared(findingsInput);
         const kept = keptOf(pDiff, resolve(outRaw));
         const prunedDoc = writeFindingBaseline(pDiff.baselinedFindings, outRaw, {
           repoRoot,
           rootDir: absTarget,
           outLabel: outFlag,
           run: findingsInput,
+          whole,
           allowIncrease: true, // kept findings are a subset of the old baseline by construction
-          keep: { entries: [...kept.entries, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, waivedFindings: pDiff.rewrite.waivedFindings },
+          keep: { entries: [...kept.entries, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, scopeOf: kept.scopeOf, waivedFindings: pDiff.rewrite.waivedFindings },
           profile: resolvedProfile,
           ruleSet: resolvedRuleSet,
         });
@@ -2082,6 +2122,7 @@ async function main() {
         allowIncrease: Boolean(values["allow-increase"]),
         profile: resolvedProfile,
         ruleSet: resolvedRuleSet,
+        whole,
       });
       if (values.json) {
         process.stdout.write(JSON.stringify(baselineDoc, null, 2) + "\n");
@@ -2171,6 +2212,7 @@ async function main() {
       }
       const bDiff = diffFindingsAgainstBaseline(parsedFindings, parsedBaseline, {
         repoRoot,
+        baselinePath: absBaseline,
         crossOsRatchet: Boolean(values["cross-os-ratchet"]),
         profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
         ruleSet: values["rule-set"] !== undefined ? values["rule-set"] : parsedFindings?.ruleSet,

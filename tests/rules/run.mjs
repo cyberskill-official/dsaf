@@ -44,6 +44,7 @@ import { fileURLToPath } from "node:url";
 import { boundary } from "./a11y-boundary.mjs";
 import { docsTable, given } from "./a11y-given.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
+import "./baseline-scope.mjs";
 
 process.env.DSAF_PROFILE = "strict";
 process.env.DSAF_TEST_TODAY = "2026-06-15";

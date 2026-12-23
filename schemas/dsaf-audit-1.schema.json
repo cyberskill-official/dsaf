@@ -549,6 +549,11 @@
             "P"
           ]
         },
+        "projectMode": {
+          "type": "string",
+          "enum": ["S", "C", "P"],
+          "description": "Optional. Only with --scope: the mode of the whole project. recommendedMode is that of the scope."
+        },
         "topologyLabel": {
           "type": "string"
         },

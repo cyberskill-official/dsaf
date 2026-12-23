@@ -68,6 +68,42 @@ function templatesIn(text, spans) {
   return out;
 }
 
+const STYLE_TAG_RE = /^(?:styled|css|keyframes|createGlobalStyle|injectGlobal)$/;
+/**
+ * Whether the template at `at` holds styles by its name: `css`, `keyframes`, `styled.a`, `styled(A).attrs({...})<Props>`, or
+ * the value of a `css`, `sx` or `style` attribute. `s`: the script without the text of its strings.
+ */
+function holdsStyles(s, at) {
+  const least = Math.max(0, at - MAX_TAG_LENGTH);
+  let i = at;
+  const back = () => {
+    while (i > least && s.charCodeAt(i - 1) <= 32) i--;
+    return s[i - 1];
+  };
+  if (back() === "{") return /(?<![\w$-])(?:css|sx|style)\s*=\s*$/.test(s.slice(Math.max(0, i - 40), i - 1));
+  while (i > least) {
+    const close = back();
+    if (close === ")" || (close === ">" && s[i - 2] !== "=")) {
+      const open = close === ")" ? "(" : "<";
+      let depth = 0;
+      do {
+        i--;
+        if (s[i] === close && (close === ")" || s[i - 1] !== "=")) depth++;
+        else if (s[i] === open) depth--;
+      } while (depth > 0 && i > least);
+      if (depth > 0) return false;
+      continue;
+    }
+    const end = i;
+    while (i > least && /[\w$]/.test(s[i - 1])) i--;
+    if (i === end) return false;
+    if (STYLE_TAG_RE.test(s.slice(i, end))) return true;
+    if (back() !== ".") return false;
+    i--;
+  }
+  return false;
+}
+
 /**
  * The parts of a stylesheet, a page or a script, `{ start, end, holes?, kind? }`: sorted by start, the outer one first.
  * `comments`: takes the comments in templates, which the lexer leaves in the text.
@@ -243,6 +279,12 @@ function scanUnits(text, file, spans, comments) {
   else {
     // Strings and templates are part of what they stand in, except templates that hold styles or elements.
     const templates = templatesIn(text, spans);
+    let bare = ""; // without the text of strings and templates, but with the code in `${...}`
+    for (const [a, b] of spans) {
+      const from = a + (/["'`]/.test(text[a]) ? 1 : 0);
+      if (from >= bare.length && b > from) bare += text.slice(bare.length, from) + fill(text.slice(from, b - 1));
+    }
+    bare += text.slice(bare.length);
     for (const { start, end, holes } of templates) {
       let body = "";
       let a = start + 1;
@@ -251,8 +293,10 @@ function scanUnits(text, file, spans, comments) {
         a = y;
       }
       body += text.slice(a, end - 1);
-      const isPage = /<[A-Za-z][^]*>/.test(body);
-      if (!isPage && !(/[\w-]\s*:/.test(body) && /[;{]/.test(body))) continue;
+      const isStyles = holdsStyles(bare, start);
+      const isPage = !isStyles && /<[A-Za-z][^]*>/.test(body);
+      // Without a name that tells: two declarations or a block. The last `;` says nothing, as a formatter adds it.
+      if (!isPage && !isStyles && !(/[\w-]\s*:/.test(body) && /[;{]/.test(body.replace(/[;\s]+$/, "")))) continue;
       body = body.replace(isPage ? /<!--[^]*?-->/g : /\/\*[^]*?\*\/|(?<=^|[\s;{}])\/\/[^\n]*/g, (m, i) => {
         comments.push([start + 1 + i, start + 1 + i + m.length]);
         return blank(m);
@@ -349,7 +393,7 @@ export const normalizeUnit = (raw) =>
         .replace(/["';]/g, " ")
         .replace(/(?<![\w#.-])[-+]?\.?\d[\w.]*/g, (number) => number.toLowerCase())
     )
-      .replace(/\s*([>+~*/|<?!&%^])\s*/g, "$1")
+      .replace(/\s*([>+~*/|<?!&%^`])\s*/g, "$1")
       .replace(/,?\/?>/g, ">")
       .replace(/!important\b/gi, "!important")
       .replace(/#([0-9a-f])\1([0-9a-f])\2([0-9a-f])\3(?:([0-9a-f])\4)?\b/g, "#$1$2$3$4")
