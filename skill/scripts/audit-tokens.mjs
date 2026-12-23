@@ -105,7 +105,7 @@ import {
   hardcodedColorExemption,
 } from "./lib/source-lexer.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, isDsafOutput, loadEffectiveConfig } from "./config.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { startWorkers, workerCount } from "./worker-pool.mjs";
 import { cliUsage } from "./command-manifest.mjs";
@@ -2280,6 +2280,11 @@ function linSrgbToRgb255(lin) {
   return withUnclipped(lin.map(linearSrgbChannelToSrgb255), lin.some((c) => c < -0.0005 || c > 1.0005) ? lin : null);
 }
 
+/** The same colour on every screen: colours outside sRGB can have the same clipped channels and still differ on a wide-gamut screen. */
+function isSameRgb(a, b) {
+  const [x, y] = [a[UNCLIPPED], b[UNCLIPPED]];
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && (x || y ? Boolean(x && y) && x.every((c, k) => Math.abs(c - y[k]) < 0.0005) : true);
+}
 /** `[...rgb, alpha]` that keeps the unclipped channels. */
 const withAlpha = (rgb, alpha) => withUnclipped([rgb[0], rgb[1], rgb[2], alpha], rgb[UNCLIPPED]);
 /** The `[r, g, b]` of an rgba array, with the unclipped channels. */
@@ -7759,7 +7764,15 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, file = null) {
+/** True when a `<style>` element does not always apply to the whole page: a media, or a place in a <template> or <noscript>. */
+function isLimitedStyle(src, blk) {
+  if (/\s(?:media|title|disabled)(?=[\s=>])/i.test(src.slice(blk.openStart, blk.openEnd))) return true;
+  const depth = { template: 0, noscript: 0 };
+  for (const m of src.slice(0, blk.openStart).matchAll(/<(\/?)(template|noscript)\b/gi)) depth[m[2].toLowerCase()] += m[1] ? -1 : 1;
+  return depth.template > 0 || depth.noscript > 0;
+}
+
+function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, place = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
   let quote = null;
@@ -7791,7 +7804,7 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       cssVarDefs.get(name).push(val);
       if (cssVarDefMeta) {
         if (!cssVarDefMeta.has(name)) cssVarDefMeta.set(name, []);
-        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001"), file });
+        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001"), ...place });
       }
     } else if (isScss && stmt.startsWith("$")) {
       const colonIdx = stmt.indexOf(":");
@@ -7910,7 +7923,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}, cssV
       name,
       source,
       hex,
-      srgb: [rgba[0], rgba[1], rgba[2]],
+      srgb: rgbOf(rgba),
       alpha: rgba[3] ?? 1,
       oklab,
     });
@@ -8645,8 +8658,7 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
     for (const c of repoScales.colors) {
       const alphaDiff = Math.abs(alpha - (c.alpha ?? 1));
       const dE = oklabDeltaE(lab, c.oklab);
-      const exactRgb =
-        c.srgb && parsed.rgba[0] === c.srgb[0] && parsed.rgba[1] === c.srgb[1] && parsed.rgba[2] === c.srgb[2];
+      const exactRgb = c.srgb && isSameRgb(parsed.rgba, c.srgb);
       if ((dE <= 1e-4 || exactRgb) && alphaDiff <= 0.01) {
         if (!exactCandidates.includes(c.name)) exactCandidates.push(c.name);
       } else if (dE <= 0.04 && alphaDiff <= 0.05 && dE < bestNearDelta) {
@@ -8755,15 +8767,24 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
   };
   const sameColor = (a, b) => {
     const [x, y] = [a, b].map((v) => parseCssColorToRgba(String(v).trim(), null));
-    return Boolean(x && y) && x.every((n, k) => n === y[k]);
+    return Boolean(x && y) && isSameRgb(x, y) && x[3] === y[3];
   };
   const entriesByName = new Map();
   for (const c of repoScales.colors) {
     if (!entriesByName.has(c.name)) entriesByName.set(c.name, []);
     entriesByName.get(c.name).push(c);
   }
-  const sameValue = (a, b) => a.srgb && b.srgb && a.srgb.every((x, k) => x === b.srgb[k]) && Math.abs((a.alpha ?? 1) - (b.alpha ?? 1)) <= 0.01;
+  const sameValue = (a, b) => a.srgb && b.srgb && isSameRgb(a.srgb, b.srgb) && Math.abs((a.alpha ?? 1) - (b.alpha ?? 1)) <= 0.01;
+  // A report or preview that DSAF wrote defines no token of the project.
+  const outputFiles = new Map();
+  const isOutputFile = (rel) => {
+    const abs = !outputFiles.has(rel) && /\.html?$/i.test(rel || "") ? absOfRel(rel) : null;
+    if (!outputFiles.has(rel)) outputFiles.set(rel, Boolean(abs) && isDsafOutput(rel, readCodeText(abs)));
+    return outputFiles.get(rel);
+  };
+  const defsOf = (name) => (cssVarDefMeta.get(name) || []).filter((def) => !isOutputFile(def.file));
   const pendingByFile = new Map();
+  const verdictOf = new Map();
   for (const rec of fileRecords) {
     for (const f of rec.ciFindings) {
       if (!TOKEN_FIX_RULES.has(f.ruleId) || (f.scaleClass !== "exact" && f.scaleClass !== "near")) continue;
@@ -8778,16 +8799,18 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
           for (const c of repoScales.colors) if (!names.includes(c.name) && sameValue(c, own[0])) names.push(c.name);
         }
       }
-      const verdict = tokenFixTokenVerdict({
-        names: names.filter(Boolean),
+      verdictOf.set(f, (style) => tokenFixTokenVerdict({
+        style,
+        names: names.filter((n) => n && (!cssVarDefMeta.has(n) || defsOf(n).length > 0)),
         literal,
         file: rec.rel,
-        defsOf: (n) => cssVarDefMeta.get(n) || [],
+        defsOf,
         themePrefixed,
         dtcgModesOf: (n) => (entriesByName.get(n) || []).length,
         isStaticColor,
         sameColor,
-      });
+      }));
+      const verdict = verdictOf.get(f)();
       f.tokenFix = {
         match: f.scaleClass,
         literal,
@@ -8802,7 +8825,7 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
       }
     }
   }
-  const values = new Map([...pendingByFile.values()].flat().map((f) => [f.tokenFix.token, cssVarDefMeta.get(f.tokenFix.token)[0].value]));
+  const values = new Map([...pendingByFile.values()].flat().map((f) => [f.tokenFix.token, defsOf(f.tokenFix.token)[0].value]));
   const otherUses = values.size === 0 ? new Map() : findOtherTokenUses(target, values, sameColor);
   for (const [rel, findings] of pendingByFile) {
     const abs = absOfRel(rel);
@@ -8815,10 +8838,12 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
     const verdicts = typeof raw === "string" ? tokenFixPositionVerdicts(raw, abs, findings) : null;
     for (const f of findings) {
       const pos = verdicts?.get(f);
+      // Only now is it known in which <style> element the literal is.
+      const verdict = pos?.safe && pos.style !== undefined ? verdictOf.get(f)(pos.style) : f.tokenFix;
       const otherUse = pos?.safe && otherUses.get(f.tokenFix.token);
-      if (pos?.safe && !otherUse) continue;
       const { replacement: _r, ...rest } = f.tokenFix;
-      f.tokenFix = { ...rest, safe: false, reason: otherUse || pos?.reason || "file could not be re-read" };
+      if (pos?.safe && !otherUse && verdict.safe) f.tokenFix.replacement = verdict.replacement;
+      else f.tokenFix = { ...rest, safe: false, reason: otherUse || pos?.reason || verdict.reason || "file could not be re-read" };
     }
   }
 }
@@ -11332,7 +11357,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasCssCustomPropHint || hasScssVarHint) {
-        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
+        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel });
       }
       analyzeCssCensusChunk(commentFreeRaw, rel, { line: 1, column: 1 }, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
@@ -11383,13 +11408,13 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasStyleTagHint) {
-        for (const blk of extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts)) {
+        for (const [style, blk] of extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts).entries()) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
           // Vue compiles `:root` in a scoped block to `[data-v-...]:root`, which matches nothing: no global definition.
           const defText = blk.isScoped && /\.vue$/i.test(rel) ? `<style scoped>{${cleanBlkTxt}}` : cleanBlkTxt;
-          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
+          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel, style, isLimited: isLimitedStyle(commentFreeRaw, blk) });
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,

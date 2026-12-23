@@ -9395,6 +9395,32 @@ export function runSelfTest({
     }
   });
 
+  section("r14-tokens-45", () => {
+    // R14-tokens-45: a color outside sRGB is no exact match for the sRGB literal with the same clipped channels: they
+    // differ on a wide-gamut screen. Two such colors are, when they are the same color.
+    const matchOf = (token, literal) => {
+      const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-45-"));
+      try {
+        writeFileSync(join(dir, "a.css"), `:root { --t: ${token}; }\n.a { color: ${literal}; }\n`);
+        const [f] = scanTarget(dir, { config: {} }).ciFindings.active.filter((x) => x.ruleId === "dsaf/hardcoded-color");
+        return f.tokenFix?.match || f.scaleClass;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    for (const [token, literal, isExact] of [
+      ["color(display-p3 1 0 0)", "#ff0000", false],
+      ["#ff0000", "color(display-p3 1 0 0)", false],
+      ["oklch(72.3% 0.219 149.579)", "#00c950", false],
+      ["oklch(72.3% 0.219 149.579)", "oklch(72.3% 0.219 149.579)", true],
+      ["oklch(55.4% 0.046 257.417)", "#62748e", true],
+      ["rgb(255 0 0)", "#f00", true],
+      ["oklch(100% 0 0)", "#fff", true],
+    ]) {
+      assert.equal(matchOf(token, literal) === "exact", isExact, `R14-tokens-45: ${token} and ${literal}`);
+    }
+  });
+
   section("r14-tokens-36", () => {
     // R14-tokens-36: a valid gradient, transition or dashed stroke exports as CSS text, not as JSON or as an error.
     const px = (value, unit = "px") => ({ value, unit });

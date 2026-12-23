@@ -6,12 +6,12 @@
  *      are applied only with `--allow-near`;
  *   2. exactly one token has that value (no guessing between tokens that share it);
  *   3. the token is a CSS custom property defined at global scope (`:root`, `html`, `:host`, Tailwind `@theme`) to a
- *      static color, and its name occurs nowhere else in the project, in any type of text file, except where it is read
- *      or gets the same value (`findOtherTokenUses`). Every other occurrence (a theme block, a template, a script, an
+ *      static color, and its name occurs nowhere else in the project, in any type of text file that DSAF did not write,
+ *      except where it is read or gets the same value (`findOtherTokenUses`). Every other occurrence (a theme block, a template, a script, an
  *      inline style, `@property`, a class) and every generated name that can match (`--#{$name}`, `--${name}`) may give
- *      it another value in some theme or state. A token of another file is written as
- *      `var(--token, <literal>)`, since that file may not be loaded on the same page, and a `:host` token only counts
- *      in the file that defines it; an `@theme` token always keeps the literal as fallback, and is not used under a
+ *      it another value in some theme or state. A token of another file or `<style>` element is written as
+ *      `var(--token, <literal>)`, since that one may not apply on the same page, and a `:host` token only counts
+ *      in the stylesheet or element that defines it; an `@theme` token always keeps the literal as fallback, and is not used under a
  *      Tailwind `prefix()`. A `:root` in a Vue `<style scoped>` matches nothing and does not count;
  *   4. the literal is a value component of a real property declaration in a stylesheet or a `<style>` block, outside
  *      strings, comments, `url()`, `var()` fallbacks, token or theme blocks, and arguments of functions other than
@@ -27,6 +27,7 @@
 import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
+import { isDsafOutput } from "./config.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
@@ -348,12 +349,12 @@ export function tokenFixStyleRegions(raw, filePath) {
   };
   const clean = stripCommentsPreservingLines(raw, markupOpts);
   const regions = [];
-  for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) {
+  for (const [style, blk] of extractRealStyleBlocks(clean, null, markupOpts).entries()) {
     if (blk.isJsxStyle || blk.isDangerousHtml) continue;
     const openTag = raw.slice(blk.openStart, blk.openEnd);
     const lang = extractStyleOpenTagLang(openTag, markupOpts);
     if (!["css", "scss", "postcss", "pcss"].includes(lang)) continue;
-    regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css" });
+    regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css", style });
   }
   return { regions };
 }
@@ -1076,7 +1077,7 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
         } else if (site.reason) {
           out.set(f, { safe: false, reason: site.reason });
         } else {
-          out.set(f, { safe: true, start: site.start, end: site.end });
+          out.set(f, { safe: true, start: site.start, end: site.end, style: regions.find((r) => pos >= r.start && pos < r.end)?.style });
         }
       });
     }
@@ -1087,13 +1088,15 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
 /**
  * Token-level verdict (rules 1 to 3) for one color finding.
  *   names:       token names with the finding's value (exact candidates, or the near token and its equal-valued twins)
- *   literal, file                       the literal to replace and the file it is in
- *   defsOf(name) -> [{ value, scope, file }]  CSS custom-property definitions found in stylesheets and <style> blocks
+ *   literal, file, style                the literal to replace, the file it is in and the number of its <style> element
+ *                                       (undefined in a stylesheet, or before the position is known)
+ *   defsOf(name) -> [{ value, scope, file, style, isLimited }]  CSS custom-property definitions found in stylesheets and
+ *                                       <style> elements (`isLimited`: the element has a media or is in a <template>)
  *   dtcgModesOf(path) -> number         distinct values a DTCG token has across modes
  *   isStaticColor(value) -> boolean, sameColor(a, b) -> boolean
  *   themePrefixed                       a Tailwind v4 `prefix(tw)` renames the `@theme` variables
  */
-export function tokenFixTokenVerdict({ names, literal, file, defsOf, dtcgModesOf, isStaticColor, sameColor, themePrefixed = false }) {
+export function tokenFixTokenVerdict({ names, literal, file, style, defsOf, dtcgModesOf, isStaticColor, sameColor, themePrefixed = false }) {
   const cssNames = new Map();
   const cssByLower = new Map();
   const others = [];
@@ -1132,12 +1135,12 @@ export function tokenFixTokenVerdict({ names, literal, file, defsOf, dtcgModesOf
     return { safe: false, token, reason: `${token} is defined ${defs.length} times with different values; replacing could change another theme` };
   }
   // Equal definitions: take the one that reaches this file best.
-  const verdicts = [...defs].sort((a, b) => Number(b.file === file) - Number(a.file === file)).map((def) => tokenDefinitionVerdict({ token, literal, file, def, isStaticColor, themePrefixed }));
+  const verdicts = [...defs].sort((a, b) => Number(b.file === file && b.style === style) - Number(a.file === file && a.style === style)).map((def) => tokenDefinitionVerdict({ token, literal, isSamePlace: def.file === file && (style === undefined || def.style === style), def, isStaticColor, themePrefixed }));
   return verdicts.find((v) => v.safe) || verdicts[0];
 }
 
-/** Whether one definition reaches `file`, and what the literal becomes. */
-function tokenDefinitionVerdict({ token, literal, file, def, isStaticColor, themePrefixed }) {
+/** Whether one definition reaches the literal, and what the literal becomes. `isSamePlace`: same stylesheet or <style> element. */
+function tokenDefinitionVerdict({ token, literal, isSamePlace, def, isStaticColor, themePrefixed }) {
   if (!isGlobalTokenScope(def.scope)) {
     const shownScope = String(def.scope || "").split("\u0001").join(" > ") || "(top level)";
     return { safe: false, token, reason: `${token} is defined only under \`${shownScope}\`, not :root` };
@@ -1152,17 +1155,18 @@ function tokenDefinitionVerdict({ token, literal, file, def, isStaticColor, them
   // Tailwind decides whether and under which name an `@theme` variable reaches the page.
   const inTheme = /(?:^|\u0001)\s*@theme\b/i.test(def.scope);
   if (inTheme && themePrefixed) return { safe: false, token, reason: `${token} is a Tailwind theme variable and prefix() changes its name` };
-  if (def.file === file && !inTheme) return { safe: true, token, replacement: `var(${token})` };
-  // Another file: nothing shows that a page loads both (two bundles, two packages), so the literal stays as the fallback.
-  // A `:host` token exists only inside its own shadow tree.
-  if (def.scope.split("\u0001").at(-1).split(",").every((sel) => /^:host$/i.test(sel.trim()))) {
+  const hosts = def.scope.split("\u0001").at(-1).split(",").filter((sel) => /^\s*:host\s*$/i.test(sel));
+  if (isSamePlace && !inTheme && (!def.isLimited || hosts.length > 0)) return { safe: true, token, replacement: `var(${token})` };
+  // Another file or <style>: nothing shows that both apply on a page (two bundles, media="print"), so the literal stays
+  // as the fallback. A `:host` token exists only inside its own shadow tree.
+  if (!isSamePlace && hosts.length === def.scope.split("\u0001").at(-1).split(",").length) {
     return { safe: false, token, reason: `${token} is defined under :host in ${def.file || "another file"}, so only that component can read it` };
   }
   return { safe: true, token, replacement: `var(${token}, ${literal})` };
 }
 
 const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|psd|sketch|fig|woff2?|ttf|otf|eot|mp[34]|m4[av]|mov|webm|ogg|wav|flac|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|wasm|exe|dll|so|dylib|node|bin|dat|db|sqlite3?|pyc|class|docx?|xlsx?|pptx?)$/i;
-const PROSE_EXT_RE = /\.(?:md|markdown)$/i;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx)$/i;
 const MAX_PROJECT_FILES = 50_000;
 const MAX_PROJECT_FILE_BYTES = 20_000_000;
 
@@ -1179,9 +1183,10 @@ function projectRootOf(target) {
 }
 
 /**
- * Calls `visit(absPath, text)` for each text file of the project that holds `target`: every type except Markdown, also
- * tests, samples and what the config ignores, without dependencies and build output. Returns why it is not complete, or
- * null: then nothing can be said about what the project does not contain.
+ * Calls `visit(absPath, text)` for each text file of the project that holds `target`, also tests, samples and what the
+ * config ignores, without dependencies, build output and what DSAF wrote. Of Markdown it gives what a page is made of
+ * (`markdownSource`). Returns why it is not complete, or null: then nothing can be said about what the project does not
+ * contain.
  */
 export function visitProjectTexts(target, visit) {
   const root = projectRootOf(target);
@@ -1202,19 +1207,36 @@ export function visitProjectTexts(target, visit) {
         if (classify(rel, true) !== "output") queue.push(rel);
         continue;
       }
-      if (!e.isFile() || BINARY_EXT_RE.test(e.name) || PROSE_EXT_RE.test(e.name)) continue;
+      if (!e.isFile() || BINARY_EXT_RE.test(e.name)) continue;
       if (++count > MAX_PROJECT_FILES) return `the project has more than ${MAX_PROJECT_FILES} files`;
       try {
         const full = join(root, rel);
         if (statSync(full).size > MAX_PROJECT_FILE_BYTES) return `${rel} is too large to read`;
         const text = decodeSourceBytes(readFileSync(full));
-        if (text !== null) visit(full, text, rel);
+        if (text !== null && !isDsafOutput(rel, text)) visit(full, MARKDOWN_EXT_RE.test(rel) ? markdownSource(text, rel) : text, rel);
       } catch {
         return `${rel} cannot be read`;
       }
     }
   }
   return null;
+}
+
+const blankOut = (text) => text.replace(/[^\r\n]/g, " ");
+/**
+ * The part of a Markdown page that reaches the browser as written, at the same place: front matter, tags, <style> and
+ * <script>; of MDX all but the code samples. The prose and the code samples only talk about a token.
+ */
+function markdownSource(text, rel) {
+  const page = text.replace(/^([ \t>]*)(`{3,}|~{3,})[^]*?(?:^[ \t>]*\2[`~]*[ \t]*$|(?![^]))|(`+)(?!`)[^]{0,2000}?[^`]\3(?!`)/gm, (code, _i, fence) => (fence || !/\n\s*\n/.test(code) ? blankOut(code) : code)).replace(/<!--(?:[^]*?-->|[^]*)/g, blankOut);
+  if (/\.mdx$/i.test(rel)) return page;
+  let out = "";
+  let from = 0;
+  for (const m of page.matchAll(/^\ufeff?(?:---[ \t]*\r?\n[^]*?\n---|\+\+\+[ \t]*\r?\n[^]*?\n\+\+\+)[ \t]*(?=\r?\n|$)|<(style|script)\b(?:[^]*?<\/\1\s*>|[^]*)|<[a-z][^<>]*>/gi)) {
+    out += blankOut(page.slice(from, m.index)) + m[0];
+    from = m.index + m[0].length;
+  }
+  return out + blankOut(page.slice(from));
 }
 
 /** The text without its comments, for the file types whose comments the scanner knows; else the text as it is. */
@@ -1238,12 +1260,57 @@ const VALUE_AFTER_NAME_RE = new RegExp(
 );
 // `--x` is only read: `var(--x)`, `theme(--x)`, Tailwind `bg-(--x)` and `bg-[--x]`, `getPropertyValue("--x")`.
 const READ_BEFORE_RE = /(?:\b(?:var|theme)\(\s*|-[([](?:[a-z-]+:)?|\bgetPropertyValue\(\s*["'`])$/;
-const INTERPOLATION_SRC = String.raw`(?:[#$@%]?\{[^{}]*\}|\{\{[^{}]*\}\}|\{%[^%]*%\}|<%[^%]*%>|<\?[^?]*\?>|\$\w+|%s)`;
-// A name that is put together: `--color-#{$k}`, `--${k}-bg`, `--{{ k }}`, `"--color-" + k`, `'--' . $k`.
-const GENERATED_NAME_RE = new RegExp(String.raw`(?<![\w&!-])--([\w-]*)(?:${INTERPOLATION_SRC}([\w-]*)(${INTERPOLATION_SRC})?|[#$@%]?\{|<[%?]|["'\x60]\s*(?:\+|\.(?!\.))|(?<=-)["'\x60])`, "g");
+const INTERPOLATION_SRC = String.raw`(?:[#$@%]?\{[^{}]*\}|\{\{[^{}]*\}\}|\{%[^%]*%\}|<%[^%]*%>|<\?[^?]*\?>|\$\w+|%(?:\d+\$)?s)`;
+// What puts a name together: `--color-#{$k}`, `--${k}-bg`, `--{{ k }}`, `"--color-" + k`, `"--".concat(k)`, `["--", k].join("")`,
+// `k.replace(/^/, "--")`, and in PHP `'--' . $k`.
+const NAME_PART_RE = new RegExp(
+  String.raw`(?<![\w&!-])--([\w-]*)(?:${INTERPOLATION_SRC}([\w-]*)(${INTERPOLATION_SRC})?|([#$@%]?\{|<[%?])|["'\x60]\s*(?:(\+(?!\+)|\.\s*concat\s*\()|(\.)(?!\.)|,[^\]\r\n]{0,200}\]\s*\.\s*join\(\s*["'\x60]-?["'\x60]|(?<=\.replace\(\s*\/\^(?:\\.|[^/\\$\r\n]){0,60}\/\w*\s*,\s*["'\x60]--[\w-]*["'\x60])\)))`,
+  "g"
+);
+// `const PREFIX = "--app-"`: a part of a name when `PREFIX + k` or `${PREFIX}${k}` follows somewhere.
+const PREFIX_NAME_RE = /([\w$]+)\s*(?::\s*string\s*)?[=:]\s*(["'`])(--[\w-]*)\2/g;
+const DOT_JOINS_EXT_RE = /\.(?:php\d?|phtml|inc|pl|pm)$/i;
 const STYLE_TEXT_RE = /setProperty|cssText|\bstyles?\b|:root/i;
+// Here `--x` is rather an option of a command.
+const COMMAND_TEXT_RE = /\bchild_process\b|\bprocess\.argv\b|\bexeca\b|(?<!\.)\b(?:spawn|exec)(?:File)?(?:Sync)?\(|\bcommander\b|\byargs\b|\bparseArgs\b|\bargparse\b|\bsubprocess\b/;
+const COMMAND_EXT_RE = /(?:\.(?:sh|bash|zsh|fish|ps1|bat|cmd|ya?ml|json|toml|mk)|(?:^|\/)(?:Dockerfile|Makefile|Justfile)[\w.-]*)$/i;
 const STYLESHEET_EXT_RE = /\.(?:css|scss|sass|less|styl|pcss|postcss)$/i;
 const ANY_NAME_RE = /(?<![\w&-])--[\w-]+/g;
+
+/**
+ * The custom property names that a file puts together, as `[{ at, start, end }]`: any name with that start and end. Only
+ * a `--` literal that is joined to something counts, and only where the result is a name: in a stylesheet, before a
+ * value (`--${k}: ${v};`), as a key (`vars["--" + k] = v`), or alone in its string in a file about styles.
+ */
+function generatedNames(text, rel) {
+  const out = [];
+  const isStylesheet = STYLESHEET_EXT_RE.test(rel);
+  const isAboutStyles = STYLE_TEXT_RE.test(text);
+  const mayBeAlone = isAboutStyles && !COMMAND_EXT_RE.test(rel) && !COMMAND_TEXT_RE.test(text);
+  for (const m of text.matchAll(NAME_PART_RE)) {
+    const [, start, end = "", second, open, plus, dot] = m;
+    if (dot && !DOT_JOINS_EXT_RE.test(rel)) continue;
+    const before = text.slice(Math.max(0, m.index - 12), m.index);
+    if (/\bvar\(\s*$/.test(before)) continue;
+    const line = /^[^\r\n]*/.exec(text.slice(m.index + m[0].length, m.index + m[0].length + 400))[0];
+    const isJoin = plus || dot;
+    // The colon after the name, not that of `${block}--${modifier}:hover`.
+    const value = (isJoin ? /["'`][\w-]*\s*:(?!:)(.*)/ : new RegExp(String.raw`^(?:${INTERPOLATION_SRC}|[\w-])*\s*:(?!:)${/[})]$/.test(before) ? "(?=[\\s$#{<\"'`])" : ""}(.*)`)).exec(line)?.[1];
+    const isValue = value !== undefined && (isAboutStyles || value.replace(/[\s;)\],}]+$/, "").includes(";"));
+    const isKey = (isJoin ? /^[^\]"'`]*\]\s*[:=](?!=)/ : /^["'`]\s*\]\s*[:=](?!=)/).test(line);
+    const isAlone = /["'`]$/.test(before) && (open || isJoin || /["'`]/.test(m[0]) || /^(?:[\w-]|[#$@%]?\{[^{}]*\})*["'`]/.test(line));
+    if (isValue || isKey || (isStylesheet ? !/[})]$/.test(before) : mayBeAlone && isAlone)) out.push({ at: m.index, start: `--${start}`, end: second ? "" : end });
+  }
+  const isJoined = new Map();
+  for (const m of mayBeAlone ? text.matchAll(PREFIX_NAME_RE) : []) {
+    if (!isJoined.has(m[1])) {
+      const id = m[1].replace(/\$/g, "\\$");
+      isJoined.set(m[1], new RegExp(String.raw`\{\s*(?:[\w$]+\.)*${id}\s*\}(?:[\w-]|[#$]?\{)|(?<![\w$])${id}\s*(?:\+(?!\+|\s*["'\x60][^\w-])|\.\s*concat\()${DOT_JOINS_EXT_RE.test(rel) ? `|${id}\\s*\\.` : ""}`).test(text));
+    }
+    if (isJoined.get(m[1])) out.push({ at: m.index, start: m[3], end: "" });
+  }
+  return out;
+}
 
 /**
  * The tokens that may have another value than their definition, as Map(name -> reason). `values` maps each token to its
@@ -1266,15 +1333,13 @@ export function findOtherTokenUses(target, values, sameColor) {
       if (set && sameColor(set[2] || set[3] || set[4], values.get(name))) continue;
       note(name, m.index, (at) => `${name} also occurs in ${at}, where it may get another value`);
     }
-    for (const m of STYLESHEET_EXT_RE.test(full) || STYLE_TEXT_RE.test(text) ? text.matchAll(GENERATED_NAME_RE) : []) {
-      if (/\bvar\(\s*$/.test(text.slice(Math.max(0, m.index - 12), m.index))) continue;
-      const [start, end] = [`--${m[1]}`, m[3] ? "" : m[2] || ""];
+    for (const { at: pos, start, end } of generatedNames(text, rel)) {
       for (const name of names) {
-        if (name.length > start.length + end.length && name.startsWith(start) && name.endsWith(end)) note(name, m.index, (at) => `a name that is put together in ${at} may be ${name}`);
+        if (name.length > start.length + end.length && name.startsWith(start) && name.endsWith(end)) note(name, pos, (at) => `a name that is put together in ${at} may be ${name}`);
       }
     }
     // The name comes from somewhere else (an object, a request, a helper), so it can be any.
-    const setAny = /\.setProperty\(\s*(?!["'`\s])/.exec(text);
+    const setAny = /(?<!\bSystem)\.setProperty\(\s*(?!["'`\s])/.exec(text);
     if (setAny) for (const name of names) note(name, setAny.index, (at) => `setProperty() in ${at} gets its name from a variable, which may be ${name}`);
     // Astro: define:vars={{ brand }} sets --brand, and define:vars={vars} any name.
     for (const m of text.matchAll(/define:vars=\{(?:\{([^}]*)\})?/g)) {

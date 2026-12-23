@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { loadWaivers } from "./ci-report.mjs";
 import { checkTarget, scanUiContent, splitTailwindVariants } from "./dsaf-hook.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
+import { generateGuardrails } from "./generate-guardrails.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
@@ -47,6 +48,9 @@ export function runSelfTest({
   const appTsx = join(scratch, "src/App.tsx");
   const heroHtml = join(scratch, "src/hero.html");
 
+  // A page with elements of these classes, so that the fix of `transition: all` knows which other rules match them.
+  const writePage = (dir, ...classes) => writeFileSync(join(dir, "seen.html"), classes.map((c) => `<b class="${c} is-on">x</b>\n`).join(""));
+
   writeFileSync(protectedCss, ".lock { transition: all 200ms; }\n", "utf8");
   writeFileSync(
     appCss,
@@ -63,6 +67,8 @@ export function runSelfTest({
     "utf8"
   );
   writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
+
+  writePage(join(scratch, "src"), "card");
 
   section("dry-run-and-apply", () => {
     // 1. Dry-run must not modify files and must respect protectedFiles
@@ -118,6 +124,7 @@ export function runSelfTest({
         ".imp { transition: all 200ms ease !important; } .imp.is-on { transform: none; }",
       ].join("\n")
     );
+    writePage(dirname(nestedFixCss), "imp");
     const tsxVid = join(regFix, "a/b/c/d/e/f/Vid.tsx");
     writeFileSync(tsxVid, `export function V(){ return <video autoPlay onEnded={() => ok()} src="v.mp4" />; }\n`);
     assert.equal(planFloorFixes(nestedFixCss, { maxFiles: 0 }).filesPlanned, 0, "maxFiles=0 must plan 0 files");
@@ -156,6 +163,7 @@ export function runSelfTest({
         ".multi-cmt {\n  transition: all 200ms /* multi\n  line comment */;\n}\n.multi-cmt.is-on { transform: none; }",
       ].join("\n")
     );
+    writePage(join(r2Fix, "src"), "multi-cmt");
     const r2Tsx = join(r2Fix, "src/Edge.tsx");
     writeFileSync(r2Tsx, `<div className="transition-all-fast outline-none focus-visible:ring" />\n`);
     const r2Applied = applyFloorFixes(r2Fix);
@@ -310,6 +318,7 @@ export function runSelfTest({
         ".pseudo:before { outline: none; }",
       ].join("\n")
     );
+    writePage(join(r6Fix, "packages/ui/src"), "cb", "ml", "nv");
     const r6Plan = planFloorFixes(r6Fix);
     const compPlan = r6Plan.files.find((f) => f.rel.endsWith("comp.css"));
     assert.ok(compPlan, "comp.css plan must exist");
@@ -363,6 +372,7 @@ export function runSelfTest({
         ".app-pair:focus-visible { @apply outline-2 outline-none; }",
       ].join("\n") + "\n"
     );
+    writePage(join(r8Fix, "src"), "card", "q");
     const r8Applied1 = applyFloorFixes(r8Fix);
     assert.equal(r8Applied1.afterFloor, 0, "All Round 8 Floor violations must auto-fix cleanly");
     const svelteAfter = readFileSync(join(r8Fix, "src/V.svelte"), "utf8");
@@ -997,6 +1007,7 @@ export function runSelfTest({
     assert.match(readFileSync(join(r34DsCssDir, "app.css"), "utf8"), /\.btn:focus-visible \{ outline: 2px solid/);
 
     writeFileSync(join(r34DsCssDir, "utils.css"), ".a { @apply transition-[all]; } .a.is-on { color: red; }\n");
+    writePage(r34DsCssDir, "a");
     const r34UtilApply = applyFloorFixes(join(r34DsCssDir, "utils.css"), { dryRun: false });
     assert.equal(r34UtilApply.afterFloor, 0, "R34 A2-L6: @apply transition-[all] fixes to 0");
     assert.match(readFileSync(join(r34DsCssDir, "utils.css"), "utf8"), /@apply transition(?!-);/);
@@ -1121,6 +1132,7 @@ export function runSelfTest({
 
     const r43TransImp = join(r41FixDir, "trans-imp.css");
     writeFileSync(r43TransImp, ".card { transition: all!important; } .card.is-on { color: red; }\n.chip { transition: all 0.2s ease!important; } .chip.is-on { color: red; }\n");
+    writePage(r41FixDir, "card", "chip");
     const r43TransRes = applyFloorFixes(r43TransImp, { dryRun: false });
     assert.equal(r43TransRes.patchesApplied, 2, "R43 A2-M10: transition: all!important and timed all!important must both patch");
     assert.doesNotMatch(readFileSync(r43TransImp, "utf8"), /\btransition(?:-property)?:\s*all/i);
@@ -1578,6 +1590,7 @@ export function runSelfTest({
 
       const r66LessVars = join(r63Dir, "less-vars.css");
       writeFileSync(r66LessVars, ".box { @width: 100vw; @transition: all 0.2s; transition: all 0.2s; } .box.is-on { color: red; }\n");
+      writePage(r63Dir, "box");
       const r66LessRes = applyFloorFixes(r66LessVars, { dryRun: false });
       assert.equal(r66LessRes.patchesApplied, 1, "R66 #9: Less @width/@transition variables must not be counted or rewritten");
       const r66LessContent = readFileSync(r66LessVars, "utf8");
@@ -1828,6 +1841,7 @@ export function runSelfTest({
         r73JsEscDirty,
         'export const D = () => <style>{".b {\\ntransition: all 200ms;\\n}\\n.b.is-on { color: red; }\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
       );
+      writePage(r72Dir, "b", "t3");
       const r73JsEscDirtyRes = applyFloorFixes(r73JsEscDirty, { dryRun: false });
       assert.equal(r73JsEscDirtyRes.beforeFloor, 2, "R73 #1: JS \\n escapes inside single-line <style>{...} must detect both Floor violations");
       assert.equal(r73JsEscDirtyRes.afterFloor, 0);
@@ -2024,7 +2038,9 @@ export function runSelfTest({
       );
 
       // Round 78 #1: @apply autofixes in <style jsx> / <style dangerouslySetInnerHTML> must preserve JS quote escapes and ${...} interpolations
-      const r78QuoteEscape = join(r72Dir, "r78-quote-escape.tsx");
+      const r78Dir = join(scratch, "r78-apply-jsx");
+      mkdirSync(r78Dir, { recursive: true });
+      const r78QuoteEscape = join(r78Dir, "r78-quote-escape.tsx");
       writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-all; } .btn.is-on { color: red; }\'}</style>;\n');
       const r78QeRes = applyFloorFixes(r78QuoteEscape, { dryRun: false });
       assert.equal(r78QeRes.beforeFloor, 1);
@@ -2035,7 +2051,7 @@ export function runSelfTest({
         "R78 #1: @apply fix in single-quoted <style jsx> must preserve \\' escape"
       );
 
-      const r78Interp = join(r72Dir, "r78-interp.tsx");
+      const r78Interp = join(r78Dir, "r78-interp.tsx");
       writeFileSync(
         r78Interp,
         "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; } .btn.is-on { color: red; }`}</style>;\n"
@@ -2049,7 +2065,7 @@ export function runSelfTest({
         "R78 #1: @apply fix in <style jsx> template must preserve ${id} interpolations"
       );
 
-      const r78Danger = join(r72Dir, "r78-danger.tsx");
+      const r78Danger = join(r78Dir, "r78-danger.tsx");
       writeFileSync(
         r78Danger,
         "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; } .btn.is-on { color: red; }` }} />;\n"
@@ -2078,13 +2094,13 @@ export function runSelfTest({
         applyFloorFixes(fp, { dryRun: false });
         assert.equal(readFileSync(fp, "utf8"), selCode);
       }
-      const r78SelCmt = join(r72Dir, "r78-sel-cmt.tsx");
+      const r78SelCmt = join(r78Dir, "r78-sel-cmt.tsx");
       writeFileSync(r78SelCmt, "export const C = () => <style jsx>{`.a { color: red; }\n/* ${x} */\n.btn { outline: none; }`}</style>;\n");
       const r78SelCmtRes = applyFloorFixes(r78SelCmt, { dryRun: false });
       assert.equal(r78SelCmtRes.beforeFloor, 1, "R78 #2: ${x} inside leading CSS comment must not suppress floor detection");
       assert.equal(r78SelCmtRes.afterFloor, 0, "R78 #2: ${x} inside leading CSS comment must still allow auto-fix");
       assert.match(readFileSync(r78SelCmt, "utf8"), /\.btn:focus-visible/);
-      const r78SelStrCmt = join(r72Dir, "r78-sel-str-cmt.tsx");
+      const r78SelStrCmt = join(r78Dir, "r78-sel-str-cmt.tsx");
       writeFileSync(r78SelStrCmt, 'export const S = () => <style jsx>{"/* ${x} */ .btn { outline: none; }"}</style>;\n');
       const r78SelStrCmtRes = applyFloorFixes(r78SelStrCmt, { dryRun: false });
       assert.equal(r78SelStrCmtRes.beforeFloor, 1, "R78 #2: literal ${x} inside JS string CSS comment must not suppress detection");
@@ -2092,7 +2108,7 @@ export function runSelfTest({
       assert.match(readFileSync(r78SelStrCmt, "utf8"), /\.btn:focus-visible/);
 
       // Round 78 #4: @starting-style :focus-visible must NOT suppress fixing unconditional .btn { outline: none; }
-      const r78StartStyle = join(r72Dir, "r78-starting-style.css");
+      const r78StartStyle = join(r78Dir, "r78-starting-style.css");
       writeFileSync(r78StartStyle, ".btn { outline: none; }\n@starting-style {\n  .btn:focus-visible { outline: 2px solid blue; }\n}\n");
       const r78SsRes = applyFloorFixes(r78StartStyle, { dryRun: false });
       assert.equal(r78SsRes.beforeFloor, 1, "R78 #4: unconditional .btn outline:none with @starting-style must report 1 floor error");
@@ -3059,6 +3075,7 @@ export function runSelfTest({
         escJsxFile,
         "export const EscJsx = () => <style jsx>{`.btn\\u003afocus { outline\\x3a 0; } .box { transition\\x3a all; } .box.is-on { color: red; }`}</style>;\n"
       );
+      writePage(r160Dir, "box");
       const escJsxRes = applyFloorFixes(escJsxFile, { dryRun: false, dsCss: false });
       const escJsxAfter = readFileSync(escJsxFile, "utf8");
       assert.equal(escJsxRes.beforeFloor, 2, `R160 escaped <style jsx> expected 2 findings: ${JSON.stringify(escJsxRes)}`);
@@ -4013,6 +4030,127 @@ export function runSelfTest({
     ]);
   });
 
+  section("r14-tokens-41", () => {
+    // R14-tokens-41: a `--` that is not joined to anything makes no name, so an ordinary project keeps the fix. In each
+    // case the literal must still be replaced.
+    const colors = { rules: ["hardcoded-color"] };
+    const base = { "src/a.css": ":root { --e: #aa0055; }\n.e { color: #aa0055; }\n" };
+    const styled = 'import styles from "./s.module.css";\n';
+    const bs = "`";
+    for (const more of [
+      { "Price.tsx": `${styled}export const P = ({ v }) => <span className={styles.price}>{v ?? "--"}</span>;\n` },
+      { "a.js": `${styled}const t = v === null ? "--" : v; if (a.startsWith("--") || b === "--") x("--".repeat(20));\n` },
+      { "a.js": `${styled}const EMPTY = "--"; el.textContent = EMPTY + " kg"; s.split("--").join("-");\n` },
+      { "a.jsx": `${styled}export const B = ({ m }) => <b className={cn(styles["btn--" + m], ${bs}\${base}--\${m}${bs})} />;\n` },
+      { "x.sh": '# build the style\nif [ "$1" = "--" ]; then shift; fi\nsass "--${MODE}" style.scss\n' },
+      { "x.mjs": `run(${bs}sass --\${mode} style.scss${bs});\n` },
+      { "x.mjs": `import { spawnSync } from "node:child_process";\nconst style = 1;\nargs.push(${bs}--\${key}${bs}, value, "--" + key);\n` },
+      { "x.scss": ".#{$block}--#{$mod} { color: red; }\n.x { &--#{$mod} { width: var(--#{$p}w); } }\n" },
+      { "docs/a.md": "Set `--e` or --e:\n\n```html\n<style>:root { --e: #000; }</style>\n```\n<!-- <style>:root { --e: #000; }</style> -->\n" },
+      { "docs/a.mdx": "Set `--e`.\n\n```css\n:root { --e: #000; }\n```\n" },
+    ]) {
+      const { after, reasons } = applyTo("r14-41", { ...base, ...more }, colors);
+      assert.equal(after["src/a.css"], ":root { --e: #aa0055; }\n.e { color: var(--e); }\n", `R14-tokens-41: ${JSON.stringify(more)} ${reasons}`);
+    }
+    for (const more of [
+      { "a.js": `${styled}const PRE = "--"; export const n = (k) => ${bs}\${PRE}\${k}${bs};\n` },
+      { "a.js": `export const t = (o) => ({ [${bs}--\${o.k}${bs}]: o.v });\n` },
+      { "a.mjs": `const file = process.argv[2]; out += ${bs}  --\${k}: \${v};\\n${bs};\n` },
+      { "a.js": `${styled}const k = [["--", name].join(""), "--".concat(name)];\n` },
+      { "a.php": "<style>:root { <?php printf('--%1$s: %2$s;', $k, $v); ?> }</style>\n" },
+      { "a.php": "<?php $style = '--' . $k . ':' . $v;\n" },
+      { "a.md": "# Page\n\n<style>\n:root { --e: #000; }\n</style>\n" },
+      { "a.md": '---\ntheme:\n  "--e": "#000"\n---\n\n# Page\n' },
+      { "a.mdx": '<Box style={{ "--e": "#000" }} />\n' },
+    ]) {
+      assert.deepEqual(applyTo("r14-41", { ...base, ...more }, colors).after, { ...base, ...more }, `R14-tokens-41: ${JSON.stringify(more)}`);
+    }
+  });
+
+  section("r14-tokens-42", () => {
+    // R14-tokens-42: what DSAF wrote in the project is no use of a token, whatever its name and place.
+    const colors = { rules: ["hardcoded-color"] };
+    const base = { "src/a.css": ":root { --e: #aa0055; }\n.e { color: #aa0055; }\n" };
+    const own = {
+      "src/a.css.dsaf.bak": ":root { --e: #000; }\n",
+      "dsaf.sarif": '{ "message": "--e" }',
+      "report.json": '{ "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "message": "--e" }',
+      "tokens-report.json": '{ "schema": "dsaf-tokens/2", "message": "--e" }',
+      "out/report.html": '<!doctype html>\n<meta name="generator" content="dsaf 1" />\n--e',
+      "preview.html": '<!doctype html>\n<html lang="en" data-uxs-ambition="L3">\n<style>:root { --e: #000; --uxs-accent: #aa0055; }</style>',
+      "scripts/check-design-discipline.mjs": readFileSync(generateGuardrails({ outDir: join(scratch, "r14-42-guardrails"), targetDir: scratch }).find((f) => /check-design-discipline/.test(f)), "utf8"),
+    };
+    const { after, reasons } = applyTo("r14-42", { ...base, ...own }, colors);
+    assert.match(after["src/a.css"], /color: var\(--e\)/, `R14-tokens-42: ${reasons}`);
+    assert.deepEqual(applyTo("r14-42", { ...base, "tokens-report.json": '{ "message": "--e" }' }, colors).after["src/a.css"], base["src/a.css"], "R14-tokens-42: a file of the project");
+  });
+
+  section("r14-tokens-43", () => {
+    // R14-tokens-43: in markup the bare var() is written only inside the <style> element that defines the token, because
+    // another one may not apply (media="print") or be in another tree; a :host token stays in its own element.
+    const colors = { rules: ["hardcoded-color"] };
+    const use = "<style>.e { color: #aa0055; }</style>";
+    for (const [html, want] of [
+      ["<style>:root { --e: #aa0055; } .e { color: #aa0055; }</style>", "var(--e)"],
+      [`<style media="print">:root { --e: #aa0055; }</style>${use}`, "var(--e, #aa0055)"],
+      [`<style>:root { --e: #aa0055; }</style>${use}`, "var(--e, #aa0055)"],
+      [`<noscript><style>:root { --e: #aa0055; }</style></noscript>${use}`, "var(--e, #aa0055)"],
+      ['<template shadowrootmode="open"><style>:root { --e: #aa0055; } .e { color: #aa0055; }</style></template>', "var(--e, #aa0055)"],
+      ['<template shadowrootmode="open"><style>:host { --e: #aa0055; } .e { color: #aa0055; }</style></template>', "var(--e)"],
+      [`<template shadowrootmode="open"><style>:host { --e: #aa0055; }</style></template>${use}`, "#aa0055"],
+    ]) {
+      const { after } = applyTo("r14-43", { "a.html": html }, colors);
+      assert.equal(after["a.html"], html.replace("color: #aa0055", `color: ${want}`), "R14-tokens-43");
+    }
+  });
+
+  section("r14-tokens-44", () => {
+    // R14-tokens-44: `all` is replaced only when every rule that can match the element in a state is in the list and no
+    // state changes what the element takes over from above.
+    const a = ".a { transition: all .3s; }\n.a:hover { color: red; }\n";
+    const html = '<p class="nav"><b class="a">x</b></p>';
+    const list = (css, more = {}) => /\.a \{ transition: ([^;]*);/.exec(applyTo("r14-44", { "a.css": css, ...more }, { rules: ["no-transition-all"] }).after["a.css"])[1];
+    checkCases("r14-44", "no-transition-all", [
+      // Taken over from an element above: a property, a custom property, a value made from one.
+      [{ "a.css": `${a}.nav:hover { letter-spacing: 2px; }`, "a.html": html }, false],
+      [{ "a.css": `${a}.icon:hover { fill: red; }` }, false],
+      [{ "a.css": `${a}.a { padding-left: var(--w); }\n.nav:hover { --w: 80px; }` }, false],
+      [{ "a.css": `${a}.a { padding-left: var(--p); }\n:root { --p: calc(var(--w) * 2); }\n.nav:hover { --w: 80px; }` }, false],
+      [{ "a.css": `${a}.a { border-radius: inherit; }\n.nav:hover { border-radius: 9px; }`, "a.html": html }, false],
+      [{ "a.css": a, "a.html": '<div class="hover:text-xl"><b class="a">x</b></div>' }, false],
+      [{ "a.css": a, "a.vue": "<template><div :class=\"{ 'tracking-wide': on }\"><b class=\"a\">x</b></div></template>" }, false],
+      [{ "a.html": '<div class="hover:tracking-wide"><b class="transition-all hover:bg-red-500">x</b></div>' }, false],
+      [{ "a.css": `${a}.a { letter-spacing: 1px; }\n.nav:hover { letter-spacing: 2px; }`, "a.html": html }, true],
+      [{ "a.css": `${a}.a { background: var(--b); border: 1px solid var(--l); }\n:root { --b: #fff; --l: 210 40% 8%; }\n.dark { --b: #000; --l: 210 40% 98%; }` }, true],
+      [{ "a.css": `${a}.a { border: 1px solid var(--l); }\n.dark { --l: 210 40% 98%; }` }, false],
+      // Rules that may match the element, or cannot.
+      [{ "a.css": `${a}[data-state="open"] { padding: 9px; }` }, false],
+      [{ "a.css": `${a}.b:focus { padding: 9px; }` }, false],
+      [{ "a.css": `${a}[data-state="open"] { padding: 9px; }\n.b:focus { padding: 9px; }\ni:hover { margin: 9px; }`, "a.html": html }, true],
+      [{ "a.css": `${a}[aria-expanded="true"] { padding: 9px; }`, "a.html": html, "b.js": 'x.setAttribute("aria-expanded", "true");' }, false],
+      // Classes on the page, a class from a variable, a mixin, and files that are not read.
+      [{ "a.css": `${a}.wide .nav { word-spacing: 3px; }`, "a.html": html, "b.js": 'document.body.classList.add("wide");' }, false],
+      [{ "a.css": a, "a.html": html, "b.js": "el.classList.add(name);" }, false],
+      [{ "a.css": a, "b.less": ".b:hover { .lift(); color: red; }" }, false],
+      [{ "a.css": a, "b.sass": ".b:hover\n  padding: 9px\n" }, false],
+      [{ "a.css": a, "b.vue": '<template><b class="a">x</b></template>\n<style lang="sass">\n.b:hover\n  padding: 9px\n</style>\n' }, false],
+    ]);
+    // The rest of the project counts too, when the target is a part of it.
+    const outer = join(scratch, "r14-44-outer");
+    mkdirSync(join(outer, "src"), { recursive: true });
+    for (const [name, text] of Object.entries({ "package.json": "{}", "theme.css": ".nav:hover { font-size: 20px; }\n", "src/a.css": a })) writeFileSync(join(outer, name), text);
+    assert.equal(applyFloorFixes(join(outer, "src"), { dryRun: false, dsCss: false, rules: ["no-transition-all"] }).patchesApplied, 0, "R14-tokens-44: outside the target");
+    for (const [more, prop, files] of [
+      [":is(.a, .link):hover { letter-spacing: 3px; }", "letter-spacing"],
+      [":where(.a):focus { word-spacing: 3px; }", "word-spacing"],
+      ['[aria-expanded="true"] { padding: 9px; }', "padding", { "a.html": '<b class="a" aria-expanded="true">x</b>' }],
+      [".nav:not(.b) :is(p, .a:focus) { margin: 1px; }", "margin"],
+      [".a.md\\:x:hover { gap: 1px; }", "gap"],
+    ]) {
+      assert.match(list(a + more, files), new RegExp(`, ${prop} \\.3s$`), `R14-tokens-44: ${more}`);
+    }
+  });
+
   section("r14-tokens-33", () => {
     // R14-tokens-33: the hover guard adds no specificity, the scanner accepts it, and it accepts the guard of older releases.
     const rule = { rules: ["no-hover-on-disabled"] };
@@ -4095,6 +4233,7 @@ export function runSelfTest({
       writeFileSync(join(hr, "modal.tsx"), 'export const M = () => <><dialog><input autoFocus aria-label="D" /></dialog><input autoFocus aria-label="B" /></>;\n');
       writeFileSync(join(hr, "cr.css"), ".btn:focus { outline: none; }\r\n");
 
+      writePage(hr, "badtr");
       // Config off excludes hardcoded-color even when --rule is not overriding, while shared-line exemptions skip .ok and .layer
       const offTok = applyFloorFixes(join(hr, "app.css"), {
         dryRun: false,
