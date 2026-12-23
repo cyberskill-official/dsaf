@@ -90,7 +90,7 @@ Custom property definitions (`--x: ...`), Sass and Less variable definitions, at
 | Source | Read |
 |---|---|
 | `stylesheet` | Every declaration of a `.css`, `.scss`, `.less`, `.pcss` or `.postcss` file. Indented Sass (`.sass`) and Stylus (`.styl`) files are not analysed. |
-| `style-block` | Every declaration of a `<style>` block in an HTML, Vue, Svelte or Astro file. |
+| `style-block` | Every declaration of a `<style>` block in an HTML, Vue, Svelte or Astro file, `lang="sass"` and `lang="stylus"` included. |
 | `js-object` | In `.js`, `.jsx`, `.ts` and `.tsx` files: the object of an inline JSX `style={{ ... }}`, `sx={{ ... }}` or `css={{ ... }}` attribute, and any other object literal that looks like a style object. |
 
 An object literal outside those three attributes counts as a style object only when every key is a CSS property, a nested selector (`"&:hover"`, `"@media ..."`) or a named group whose value is another object, and it has at least two CSS properties, or one CSS property next to a nested selector. `{ position: "fixed", zIndex: 9999 }` is read; `{ zIndex: 9999 }` on its own is not, and neither is `{ label: "Save", color: "red" }`, because one property, or a key that is not CSS, is what a data object looks like. The objects inside `StyleSheet.create({ box: { ... } })` or `{ root: { ... } }` are each judged on their own. An inline `style`, `sx` or `css` object is a style object whatever it holds, so one property is enough there, and keys that are not CSS properties (`"--gap"`, `sx` shorthands such as `p`) are passed over. An object nested in it (`"&:hover": { ... }`) is judged like any other object literal.

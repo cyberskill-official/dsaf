@@ -89,9 +89,11 @@ The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `
 Two kinds of markup need more than the plain HTML attributes:
 
 - **Angular:** in `.html` templates, `[class]`, `[ngClass]`, `[style]`, `[ngStyle]` and `[style.color]` are read like Vue's `:class` and `:style`. The file scan also reads the inline CSS of `@Component({ styles: [...] })`; the token scan does not, because it skips plain `.ts` modules. Not read: an inline `template:`, `[class.name]`, a binding with a unit (`[style.width.px]`), and a value that comes from a component property. `dsaf fix` does not edit these bindings.
-- **Server templates in `.html`** (Jinja, Django, Liquid, Handlebars, ERB, PHP): a class next to a statement (`{% if a %}p-4{% endif %}`) is a class of its own; inside a word (`btn-{% if a %}red{% endif %}`) it is not judged. An attribute, a value or a text that the template writes counts as unknown, not as missing.
+- **Server templates in `.html`** (Jinja, Django, Liquid, Handlebars, Mustache, ERB, PHP, Go and Hugo): a class next to a condition or a loop (`{% if a %}p-4{% endif %}`, `{{ if .A }}p-4{{ end }}`) is a class of its own; inside a word (`btn-{% if a %}red{% endif %}`) it is not judged. An attribute, a value or a text that the template writes counts as unknown, not as missing.
 
-Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons, which the scanners rely on, so they are reported as skipped (`unsupported-extension`), as are template languages such as `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`, `.jsp`, `.ejs`, `.njk`, `.liquid`, `.mustache`, `.handlebars`, `.pug`, `.haml` and `.slim`.
+Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons, which the scanners rely on, so they are reported as skipped (`unsupported-extension`), as are template languages such as `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`, `.jsp`, `.ejs`, `.njk`, `.liquid`, `.mustache`, `.handlebars`, `.pug`, `.haml`, `.slim`, `.gohtml`, `.ftl`, `.heex`, `.leex`, `.latte`, `.aspx`, `.shtml`, `.jspx`, `.svx` and `.marko`. `.j2`, `.jinja`, `.jinja2`, `.tmpl` and `.tpl` files are not listed: they are templates for any kind of file, not only for pages.
+
+A `<style lang="sass">` or `<style lang="stylus">` block of a Vue, Svelte or Astro file is checked: the scan reads the braces and semicolons from its indentation. `dsaf fix` does not edit these blocks.
 
 ## 5. Deterministic scorecards, maturity ladder, and anti-prose cap
 

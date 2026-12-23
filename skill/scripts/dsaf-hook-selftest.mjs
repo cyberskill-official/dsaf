@@ -40,6 +40,7 @@ export function runSelfTest({
   collectTwThemeColorNames,
   collectUiFiles,
   companionDefsOfCssText,
+  projectSourceForms,
   PROJECT_STYLESHEETS_MAX_FILES,
   createFocusSafetyChecker,
   decodeJsTwEscapesWithMap,
@@ -160,10 +161,10 @@ export function runSelfTest({
 
       const dialectDir = join(scratch, "dialect-coverage");
       mkdirSync(dialectDir, { recursive: true });
-      for (const f of ["a.less", "b.pcss", "c.postcss", "d.mdx", "e.sass", "f.styl", "g.jsp", "h.pug"]) writeFileSync(join(dialectDir, f), "\n");
+      for (const f of ["a.less", "b.pcss", "c.postcss", "d.mdx", "e.sass", "f.styl", "g.jsp", "h.pug", "i.gohtml", "j.marko", "k.tmpl"]) writeFileSync(join(dialectDir, f), "\n");
       const dialectSkipped = [];
       assert.deepEqual(collectUiFiles(dialectDir, { skipped: dialectSkipped }).map((f) => f.rel), ["a.less", "b.pcss", "c.postcss", "d.mdx"]);
-      assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension", "g.jsp:unsupported-extension", "h.pug:unsupported-extension"]);
+      assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension", "g.jsp:unsupported-extension", "h.pug:unsupported-extension", "i.gohtml:unsupported-extension", "j.marko:unsupported-extension"]);
     }
   });
 
@@ -10612,6 +10613,10 @@ export function runSelfTest({
       const interpLines = (f) => checkFile(join(crDir, "src", f), { tier: "all", config: crCfg, stylesheetCustomRules: true }).active.filter((x) => x.ruleId === "custom/no-margin-px").map((x) => x.line);
       assert.deepEqual(interpLines("i.scss"), [5, 9, 12], "declarations after a Sass interpolation inside a block");
       assert.deepEqual(interpLines("i.less"), [3, 4, 6], "declarations after a Less interpolation inside a block");
+      // R14-checker-17: a `<style>` block without braces.
+      writeFileSync(join(crDir, "src", "i.vue"), '<template><p>x</p></template>\n<style lang="sass">\n.a\n  z-index: 13\n  margin-left: 3px\n</style>\n');
+      assert.deepEqual(interpLines("i.vue"), [5], "R14-checker-17: a custom rule reads indented Sass");
+      rmSync(join(crDir, "src", "i.vue"));
       rmSync(join(crDir, "src", "i.scss"));
       rmSync(join(crDir, "src", "i.less"));
 
@@ -14319,6 +14324,99 @@ export function runSelfTest({
         const source = list(n, attempt);
         return () => scanUiContent(source, "a.tsx", { tier: "all" });
       }, 1500, 12000);
+    }
+  });
+  section("r14-checker-17", () => {
+    // R14-checker-17: `<style lang="sass">` and `lang="stylus"` have no braces. A variable at the top hid every color after it,
+    // and no rule that reads a whole declaration block (Floor rules included) saw one.
+    {
+      const at = (lang, css, file = "Card.vue") => {
+        const source = `<div class="card"></div>\n<style lang="${lang}">\n${css}\n</style>\n`;
+        const { active, waived } = scanUiContent(file === "Card.vue" ? `<template>${source.replace("\n", "</template>\n")}` : source, file, { tier: "all" });
+        const of = (list) => list.map((f) => `${f.ruleId.slice(5)} ${source.split("\n")[f.line - 1].slice(f.column - 1).split(/\s/)[0]}`).sort().join(", ");
+        return waived.length > 0 ? `${of(active)} | ${of(waived)}` : of(active);
+      };
+      const both = "hardcoded-color #ff0000, hardcoded-color rgba(0,";
+      for (const file of ["Card.vue", "Card.svelte", "Card.astro"]) assert.equal(at("sass", "$gap: 16px\n\n.card\n  padding: $gap\n  color: #ff0000\n  background: rgba(0, 128, 255, .4)", file), both, `R14-checker-17 a variable first, ${file}`);
+      assert.equal(at("sass", "$ink: #111111\n:root\n  --a: #222222\n.card\n  color: $ink\n  // color: #333333\n  // note\n    color: #444444\n  /* note\n    color: #555555"), "", "R14-checker-17 definitions and comments");
+      assert.equal(at("sass", "button\n  outline: none\n.b\n  color: inherit"), "no-outline-none-naked outline:", "R14-checker-17 a Floor rule");
+      assert.equal(at("sass", "button\n  outline: none\n  &:focus-visible\n    outline: 2px solid currentColor"), "", "R14-checker-17 a focus outline, nested");
+      assert.equal(at("sass", "=ring($a)\n  outline: $a\n.a,\n.b\n  +ring(1px)\n  background: linear-gradient(#111111,\n    #222222)\n  width: calc(1px + #{$x})\n@media (max-width: 3px)\n  .a\n    color: #333333"), "hardcoded-color #111111,, hardcoded-color #222222), hardcoded-color #333333", "R14-checker-17 mixins, continued lines, nesting");
+      assert.equal(at("sass", ".a\n  // dsaf-ignore dsaf/hardcoded-color -- partner brand colour, by contract\n  color: #111111\n  background: #222222"), "hardcoded-color #222222 | hardcoded-color #111111", "R14-checker-17 a waiver");
+      assert.equal(at("stylus", "ink = #111111\n.a\n.b\n  color #222222\n  background rgba(ink, .5)\n  border: 1px solid ink\n  button\n    outline none"), "hardcoded-color #222222, no-outline-none-naked outline", "R14-checker-17 Stylus without punctuation");
+      assert.equal(at("stylus", ".a {\n  color: #111111;\n  button { outline: none; }\n}\n.b { color: #222222 }"), "hardcoded-color #111111;, hardcoded-color #222222, no-outline-none-naked outline:", "R14-checker-17 Stylus with braces");
+      for (const [what, part] of [["open style tags", '<style lang="sass">\n.a\n'], ["open comments", "/* note\n.a\n  color: red\n"]]) {
+        assertGrowth(`R14-checker-17 ${what}`, (n, attempt) => {
+          const source = `<style lang="sass">\n/* ${attempt} */\n${what === "open comments" ? "" : "</style>"}${part.repeat(n)}${what === "open comments" ? "</style>" : ""}`;
+          return () => projectSourceForms(source, "a.vue");
+        }, 10000, 80000);
+      }
+    }
+  });
+  section("r14-checker-18", () => {
+    // R14-checker-18: every template engine that docs/concepts.md names: a class or a style that touches a condition, an else,
+    // a loop or an assignment is judged, also in a value without quotes, and one glued to what the template writes is not.
+    {
+      const engines = {
+        Jinja: [["{% if a %}", "{% endif %}"], ['{%- if a == "x" -%}x{% elif b == "y" %}', "{%- endif -%}"], ["{% for i in a %}", "{% endfor %}"], ["{% with b=1 %}", "{% endwith %}"]],
+        Liquid: [["{% unless a %}", "{% endunless %}"], ["{% case a %}{% when 1 %}", "{% endcase %}"]],
+        Handlebars: [["{{#if a}}", "{{/if}}"], ['{{#if (eq a "x")}}x{{else}}', "{{/if}}"], ["{{~#each a~}}", "{{~/each~}}"], ["{{^a}}", "{{/a}}"]],
+        ERB: [["<% if a %>", "<% end %>"], ['<% if a == "x" %>x<% else %>', "<% end %>"], ["<% a.each do |i| %>", "<% end %>"], ["<% a.forEach((i) => { %>", "<% }) %>"], ["<% b = 1 %>", ""]],
+        PHP: [["<?php if ($a): ?>", "<?php endif; ?>"], ['<?php if ($a == "x") { ?>x<?php } else { ?>', "<?php } ?>"], ["<?php foreach ($a as $b): ?>", "<?php endforeach; ?>"], ["<?php $b = 1; ?>", ""]],
+        Go: [["{{ if .A }}", "{{ end }}"], ['{{- if eq .A "x" -}}x{{- else if .B -}}', "{{- end -}}"], ["{{ range $i, $e := .A }}", "{{ end }}"], ["{{ with .A }}", "{{ end }}"], ["{{ $b := 1 }}", ""], ["{{if(not .A)}}", "{{end}}"]],
+      };
+      const at = (source) => scanUiContent(source, "a.html", { tier: "all" }).active.filter((f) => /tailwind-arbitrary|hardcoded-color|outline-none/.test(f.ruleId)).map((f) => source.slice(f.column - 1).split(/[\s"{<>]/)[0]).join(" ");
+      for (const [engine, forms] of Object.entries(engines)) {
+        for (const [open, close] of forms) {
+          const what = `R14-checker-18 ${engine} ${open}`;
+          assert.equal(at(`<p class="btn ${open}p-[13px]${close} m-1">x</p>`), "p-[13px]", `${what} class`);
+          assert.equal(at(`<button class="btn ${open}outline-none${close}">x</button>`), "outline-none", `${what} Floor rule`);
+          assert.equal(at(`<p class=${open}p-[13px]${close}>x</p>`), "p-[13px]", `${what} class without quotes`);
+          assert.equal(at(`<p style="${open}color:#111111${close}">x</p>`), "#111111", `${what} style`);
+          assert.equal(at(`<p style=${open}color:#111111${close}>x</p>`), "#111111", `${what} style without quotes`);
+          if (close) assert.equal(at(`<p class="btn-${open}p-[13px]${close} m-[7px]">x</p>`), "m-[7px]", `${what} within a word`);
+        }
+      }
+      for (const write of ["{{ a }}", "<%= a %>", "<?= $a ?>", "{{ .A }}"]) {
+        assert.equal(at(`<p class="${write} p-[13px]">x</p>`), "p-[13px]", `R14-checker-18 ${write} is a word of its own`);
+        assert.equal(at(`<p class=${write}p-[13px]>x</p>`), "", `R14-checker-18 ${write} without quotes writes a part of the word`);
+      }
+      assert.equal(at('<script type="text/babel">const a = <p style={{ color: b }} class={{ if: 1 }}>x</p>;</script>'), "", "R14-checker-18 a script");
+    }
+  });
+  section("r14-checker-19", () => {
+    // R14-checker-19: a quote in the text of an element opens no string, and a waiver between two elements covers the second.
+    {
+      const waiver = "dsaf-ignore dsaf/tailwind-arbitrary -- partner tile size fixed by contract";
+      const left = (source, file) => {
+        const { active, waived } = scanUiContent(source, file, { tier: "all" });
+        const of = (list) => list.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").map((f) => /w-\[\d+px\]/.exec(source.slice(f.column - 1))[0]).join(" ");
+        return `${of(waived)} | ${of(active)}`;
+      };
+      for (const text of ['27" monitor', "don't", "the users' page", "5' 6\" tall", "a `b", 'say "hi" (x']) {
+        const list = `<ul><li class="w-[1px] gap-2">${text}</li><!-- ${waiver} --><li class="w-[2px]">K</li><li class="w-[3px]">M</li></ul>`;
+        for (const [file, source] of [
+          ["a.html", list],
+          ["a.vue", `<template>${list}</template>`],
+          ["a.svelte", list],
+          ["a.astro", list],
+          ["a.tsx", `const A = () => ${list.replaceAll("class=", "className=").replace("<!--", "{/*").replace("-->", "*/}")};`],
+        ]) assert.equal(left(source, file), "w-[2px] | w-[1px] w-[3px]", `R14-checker-19 ${file} ${text}`);
+      }
+      const tag = (width, more = "") => `<b title="padding padding padding" className={cn("w-[${width}px]", { "gap-2": a > 1 })}${more} />`;
+      const comment = `{/* ${waiver} */}`;
+      assert.equal(left(`const A = <p>${tag(1)}${comment}${tag(2)}</p>;`, "a.tsx"), "w-[2px] | w-[1px]", "R14-checker-19 between two elements");
+      assert.equal(left(`const A = <p>${tag(1)} text ${comment} ${tag(2)}</p>;`, "a.tsx"), "w-[2px] | w-[1px]", "R14-checker-19 after text");
+      assert.equal(left(`const A = <p>${tag(1, ` /* ${waiver} */`)}${tag(2)}</p>;`, "a.tsx"), "w-[1px] | w-[2px]", "R14-checker-19 in the tag");
+      assert.equal(left(`const A = <p>${tag(1)}${tag(2)}${comment}</p>;`, "a.tsx"), "w-[2px] | w-[1px]", "R14-checker-19 at the end of the line");
+    }
+  });
+  section("r14-checker-20", () => {
+    // R14-checker-20: only the `styles` of the decorator are CSS, not the first `styles` key anywhere after it.
+    {
+      const at = (source) => scanUiContent(source, "a.component.ts", { tier: "all" }).active.map((f) => source.slice(f.column - 1, f.column + 6)).join(" ");
+      assert.equal(at('@Component({ selector: "a", styleUrls: ["./a.css"] }) class A { options = { styles: ["a{color:#111111}"] }; }'), "", "R14-checker-20 after the decorator");
+      assert.equal(at('@Component({ selector: "a", animations: [fade(1)], styles: ["a{color:#111111}"] }) class A {} @Component({ styles: ["b{color:#222222}"] }) class B {}'), "#111111 #222222", "R14-checker-20 in two decorators");
     }
   });
 

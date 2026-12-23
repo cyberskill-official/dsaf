@@ -269,7 +269,7 @@ function fillFindingColumns(raw, lists) {
 const UI_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".astro", ".mdx"]);
 // UI-looking source types the checker does not parse. They are reported as skipped, never silently "passed".
 // `.sass` (indented syntax: no braces or semicolons) and `.styl` need a real parser; the masking scanners assume braces.
-const UNSUPPORTED_UI_EXTS = new Set([".sass", ".styl", ".hbs", ".erb", ".php", ".twig", ".cshtml", ".razor", ".xhtml", ".jsp", ".ejs", ".njk", ".liquid", ".mustache", ".handlebars", ".pug", ".haml", ".slim"]);
+const UNSUPPORTED_UI_EXTS = new Set([".sass", ".styl", ".hbs", ".erb", ".php", ".twig", ".cshtml", ".razor", ".xhtml", ".jsp", ".ejs", ".njk", ".liquid", ".mustache", ".handlebars", ".pug", ".haml", ".slim", ".gohtml", ".ftl", ".heex", ".leex", ".latte", ".aspx", ".shtml", ".jspx", ".svx", ".marko"]);
 
 // Source dialects scanned through an existing path. Each projection keeps every offset (and so every line and column):
 // characters are only swapped one for one or blanked to spaces, and newlines are never touched.
@@ -8122,20 +8122,19 @@ function scanClassHelperCalls(attrScan) {
   }
 }
 
-const TEMPLATE_STATEMENT_RE = /\{%[^%]{0,300}%\}|\{\{~?\s*(?:[#^/]|else\b)[^{}]{0,300}\}\}|<%(?![=#])[^%]{0,300}%>|<\?(?!=|xml)(?:(?!\?>)[\s\S]){0,300}\?>/gi;
 /**
- * A `.html` text whose template statements (`{% if %}`, `{{#if}}`, `<% if %>`, `<?php if ?>`) are spaces, so that a class
- * that touches one is a word of its own: `class="btn {% if a %}p-[3px]{% endif %}"`. A block that starts inside a word
+ * A `.html` text whose template conditions and loops (isTemplateControl) are spaces, so that a class that touches one is a
+ * word of its own: `class="btn {% if a %}p-[3px]{% endif %}"`. A block that starts inside a word
  * (`btn-{% if a %}red{% endif %}`) is filled with `_`, because its branches are parts of that word. A tag that writes text
  * stays as it is.
  */
 function blankTemplateStatements(src) {
   let glued = 0;
-  return src.replace(TEMPLATE_STATEMENT_RE, (tag, at) => {
+  return src.replace(TEMPLATE_TAG_RE, (tag, at) => {
+    if (!isTemplateControl(tag)) return tag;
     const body = tag.replace(/^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*/i, "");
-    if (tag[0] === "{" ? tag[1] === "%" && TEMPLATE_WRITER_TAG_RE.test(tag.slice(1)) : /\b(?:echo|print)\b/.test(body) || (tag.startsWith("<%-") && !/^(?:if|else|elsif|unless|for|case|when|end)\b/.test(body))) return tag;
     const isClose = /^(?:end|\/|\}(?!\s*else))/.test(body);
-    const isOpen = /^(?:if|unless|for|foreach|while|case|switch|with|[#^])/.test(body) || /\bdo\b(?:\s*\|[^|]*\|)?\s*[-%]/.test(body);
+    const isOpen = /^(?:(?:if|unless|for|foreach|while|case|switch|with|range|define)\b|[#^]\s*[^\s}~])/.test(body) || /^[^}].*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$/s.test(body);
     if (isOpen && (glued > 0 || /[-_[(.]/.test(src[at - 1] || ""))) glued++;
     const fill = glued > 0 ? "_" : " ";
     if (isClose && glued > 0) glued--;
@@ -17011,21 +17010,29 @@ function isA11yWsCode(c) {
 const TEMPLATE_WRITER_TAG_RE = /^%[-+~]?\s*(?!(?:end|if|el|unless|for|case|when|switch|set\b|assign|comment|with|spaceless|raw|verbatim|autoescape|csrf|load|extends|import|from|macro))[a-z]/i;
 const TEMPLATE_VALUE_RE = /\{\{|\{%|<%|<\?/;
 // `{{#if a}}`, `{{^a}}`, `{{/if}}`, `{{else}}` (Handlebars, Mustache) and `{{ if .A }}`, `{{ end }}` (Go): these write nothing.
-const MUSTACHE_CONTROL_RE = /^\{\{[~-]?\s*(?:[#^/](?!>)|(?:else|end)\b(?!\s*[.|(])|(?:if|with|range|define)\s+[^\s}]|\$\w+\s*:?=(?!=))/;
+const MUSTACHE_CONTROL_RE = /^\{\{[~-]?\s*(?:[#^/](?!>)|(?:else|end)\b(?!\s*[.|(])|(?:if|with|range|define)(?:\s+[^\s}]|\()|\$\w+\s*:?=(?!=))/;
 const CODE_CONTROL_RE = /^(?:<%|<\?(?:php)?)[-_]?\s*(?:if|else|elsif|elseif|unless|for|foreach|while|case|switch|when|end\w*|\})/i;
 /** A PHP or ERB tag that is only a condition or a loop. `<?php if ($a) echo $b; ?>` and `<?php if ($a) { x(); } ?>` can write. */
 function isCodeControl(tag) {
-  if (!CODE_CONTROL_RE.test(tag) || /\b(?:echo|print\w*)\b/i.test(tag)) return false;
+  if (/^<[%?]=/.test(tag) || /\b(?:echo|print\w*)\b/i.test(tag)) return false;
+  // `<% items.each do |x| %>`, `<% items.forEach((x) => { %>`, `<% a = 1 %>` and `<?php $a = 1; ?>`.
+  if (/^<%[^%]*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$|^(?:<%-?|<\?(?:php)?)\s*[$@]?[\w.]+\s*=(?![=>])[^;]*;?\s*[-?%]+>$/i.test(tag)) return true;
+  if (!CODE_CONTROL_RE.test(tag)) return false;
   if (tag[1] === "%") return true;
   const body = tag.replace(/^<\?(?:php)?|\?>$/gi, "").trim();
   return /^(?:(?:end\w*|\})[\s;)]*)+$/i.test(body) || (/(?:[:{]|\belse)$/i.test(body) && (!body.includes(";") || /^for\b/i.test(body)));
 }
+// A tag of a server template: `{% %}` (Jinja, Django, Liquid), `{{ }}` (those, Handlebars, Mustache, Go), `<% %>` (ERB, EJS)
+// and `<? ?>` (PHP).
+const TEMPLATE_TAG_RE = /\{%[^%]{0,300}%\}|\{\{[^{}]{0,300}\}\}|<%[^%]{0,300}%>|<\?(?!xml)(?:(?!\?>)[\s\S]){0,300}\?>/gi;
+/** A tag that writes nothing itself: a condition, a loop, an assignment. The style rules and the accessibility rules both ask here. */
+function isTemplateControl(tag) {
+  if (tag[0] === "<") return isCodeControl(tag);
+  return tag[1] === "%" ? !TEMPLATE_WRITER_TAG_RE.test(tag.slice(1)) : MUSTACHE_CONTROL_RE.test(tag);
+}
 /** The text with the conditions and loops of its server template as spaces: what is left of the template writes something. */
 function blankTemplateControls(text) {
-  return text.replace(/\{%[^%]{0,300}%\}|\{\{[^{}]{0,300}\}\}|<%[^%]{0,300}%>|<\?(?!=|xml)(?:(?!\?>)[\s\S]){0,300}\?>/gi, (m) => {
-    const isControl = m[0] === "<" ? isCodeControl(m) : m[1] === "%" ? !TEMPLATE_WRITER_TAG_RE.test(m.slice(1)) : MUSTACHE_CONTROL_RE.test(m);
-    return isControl ? " ".repeat(m.length) : m;
-  });
+  return text.replace(TEMPLATE_TAG_RE, (m) => (isTemplateControl(m) ? " ".repeat(m.length) : m));
 }
 const EMPTY_A11Y_ATTRS = Object.freeze({ attrs: Object.freeze([]), byBase: new Map(), hasSpread: false });
 
@@ -21175,57 +21182,175 @@ function blankTemplateEngineComments(raw) {
 // followedImports (scanMarkupWave1AndA11y) and the helpers scanTailwindFloor returns (isRealOpenTagAttrPos,
 // scanTwFloorSpan, extractedAttrs). A phase that changes shared state writes it back to ctx explicitly.
 // A new inline check goes into the phase that already scans the same surface and tier; see docs/writing-a-rule.md.
-const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'>](?:class|style)\s*=\s*[^\s"'>{<=]|\[(?:class|style|ngClass|ngStyle)[\].]/i;
+const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'>](?:class|style)\s*=\s*(?:[^\s"'>{<=]|\{[%{]|<[%?])|\[(?:class|style|ngClass|ngStyle)[\].]/i;
+const UNQUOTED_TEMPLATE_VALUE_RE = new RegExp(`(?<=[\\s"'])((?:class|style)\\s*=\\s*)((?:${TEMPLATE_TAG_RE.source}|[^\\s"'<>=\x60])+)`, "gi");
+/**
+ * A template tag as it can stand in an attribute value between `quote`s, at the same length: with the other quotes, and in a
+ * style value without the braces of `<?php if ($a) { ?>`, which would open a rule there.
+ */
+function tagInValue(tag, quote, name) {
+  const text = tag.replaceAll(quote, quote === '"' ? "'" : '"');
+  return tag[0] === "<" && /^style$/i.test(name) ? text.replace(/[{}]/g, " ") : text;
+}
 /**
  * `style="{% if a == "x" %}…{% endif %}"`: a server template can use the quotes of the attribute in its own tags, where an
  * HTML reader ends the value. Written with the other quotes in a quoted value; the length stays the same.
  */
 function requoteTemplateTags(src) {
   if (!/\{%|\{\{|<%|<\?/.test(src)) return src;
-  const attrRe = /[\s"'>][^\s"'<>=]+\s*=\s*(["'])/g;
-  const partRe = /(\{%[^%]{0,300}%\}|\{\{[^{}]{0,300}\}\}|<%[^%]{0,300}%>|<\?(?:(?!\?>)[\s\S]){0,300}\?>)|[^<>]/y;
+  const attrRe = /[\s"'>]([^\s"'<>=]+)\s*=\s*(["'])/g;
+  const partRe = new RegExp(`(${TEMPLATE_TAG_RE.source})|[^<>]`, "iy");
   const parts = [];
   let done = 0;
   for (let m = attrRe.exec(src); m; m = attrRe.exec(src)) {
     const from = attrRe.lastIndex;
     let value = "";
     let at = from;
-    while (src[at] && src[at] !== m[1]) {
+    while (src[at] && src[at] !== m[2]) {
       partRe.lastIndex = at;
       const part = partRe.exec(src);
       if (!part) break;
-      value += part[1] ? part[1].replaceAll(m[1], m[1] === '"' ? "'" : '"') : part[0];
+      value += part[1] ? tagInValue(part[1], m[2], m[1]) : part[0];
       at = partRe.lastIndex;
     }
     attrRe.lastIndex = Math.max(from, at);
-    if (src[at] !== m[1]) continue;
+    if (src[at] !== m[2]) continue;
     parts.push(src.slice(done, from), value);
     done = at;
   }
   return parts.join("") + src.slice(done);
+}
+const INDENTED_STYLE_RE = /(<style\b[^<>]*\blang\s*=\s*["']?)(sass|styl|stylus)\b([^<>]*>)([\s\S]*?)(?=<\/style)/gi;
+const STYLUS_STATEMENT_RE = /^(?:if|else|unless|for|return|in|not|is|and|or)$/i;
+/**
+ * `<style lang="sass">` and `<style lang="stylus">` written as SCSS: the `{`, `;` and `}` that their indentation stands for,
+ * at the ends of the lines, and for Stylus the `:` and the `$` that it leaves out. Every check of a style block reads the
+ * braces, and one that looks back for the start of a declaration would find the start of the block.
+ */
+function indentedStyleEdits(src) {
+  const edits = [];
+  // Only up to the last end tag: a start tag behind it would be searched to the end of the file.
+  for (const block of src.slice(0, src.toLowerCase().lastIndexOf("</style") + 7).matchAll(INDENTED_STYLE_RE)) {
+    const isStylus = !/^sass$/i.test(block[2]);
+    const langAt = block.index + block[1].length;
+    edits.push({ from: langAt, to: langAt + block[2].length, text: "scss" });
+    // The lines of code: `w` the indentation, `end` the end of the code, `isOpen` when the next line goes on with this one.
+    const lines = [];
+    let at = langAt + block[2].length + block[3].length;
+    let comment = null; // { w, isOpen }: a comment goes on over the lines that are indented deeper, or to its end
+    let depth = 0;
+    const next = { "/*": -1, "*/": -1 }; // where each stands next, or the end of the block
+    const nextOf = (mark, pos) => {
+      if (next[mark] < pos) next[mark] = block[0].indexOf(mark, pos - block.index) + block.index;
+      if (next[mark] < pos) next[mark] = block.index + block[0].length;
+      return next[mark];
+    };
+    for (const text of block[4].split("\n")) {
+      const from = at;
+      at += text.length + 1;
+      const w = /^\s*/.exec(text)[0].length;
+      if (w === text.length) continue;
+      if (comment && (comment.isOpen || w > comment.w)) {
+        if (comment.isOpen) comment.isOpen = !text.includes("*/");
+        else edits.push({ from: from + w, to: from + w, text: "//" });
+        continue;
+      }
+      comment = null;
+      if (text.startsWith("//", w)) {
+        comment = { w, isOpen: false };
+        continue;
+      }
+      if (text.startsWith("/*", w) && !text.includes("*/", w + 2)) {
+        // Closed further down, or by the indentation alone (Sass).
+        const isClosed = nextOf("*/", from + w + 2) < nextOf("/*", from + w + 2);
+        const end = from + text.trimEnd().length;
+        if (!isClosed) edits.push({ from: end, to: end, text: " */" });
+        comment = { w, isOpen: isClosed };
+        continue;
+      }
+      const blank = (m) => (m[0] === "/" ? " " : "_").repeat(m.length);
+      const code = text.replace(/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\burl\([^)]*\)|(?<!:)\/\/.*$/g, blank).trimEnd();
+      if (code.length <= w) continue;
+      const last = lines[lines.length - 1];
+      const isContinued = depth > 0 || Boolean(last?.isOpen);
+      for (const c of code) depth = Math.max(0, depth + (c === "(" ? 1 : c === ")" ? -1 : 0));
+      const isOpen = depth > 0 || /[,\\]$/.test(code);
+      if (isContinued) Object.assign(last, { end: from + code.length, last: code, isOpen });
+      else lines.push({ w, from, code, end: from + code.length, last: code, isOpen });
+    }
+    // Names that Stylus gives a value without a `$`.
+    const stylusNames = new Set(isStylus ? lines.map((l) => /^\s*([\w-]+)\s*\??=(?!=)/.exec(l.code)?.[1]).filter(Boolean) : []);
+    const opened = []; // the indentations of the rules opened here
+    lines.forEach((line, i) => {
+      const next = lines[i + 1];
+      const code = line.code.slice(line.w);
+      const start = line.from + line.w;
+      const hasChildren = Boolean(next && next.w > line.w);
+      if (!isStylus) {
+        // `=name` and `+name` are `@mixin name` and `@include name`.
+        if (/^[=+][\w-]/.test(code)) edits.push({ from: start, to: start + 1, text: code[0] === "=" ? "@mixin " : "@include " });
+      } else {
+        const set = /^\$?([\w-]+)\s*\??=(?!=)/.exec(code);
+        const plain = set ? null : /^(-?[a-z][a-z-]*)\s+[^\s:=]/i.exec(code);
+        const isDeclaration = plain && !hasChildren && line.w > 0 && !STYLUS_STATEMENT_RE.test(plain[1]);
+        if (set) edits.push({ from: start, to: start + set[0].length, text: `$${set[1]}:` });
+        else if (isDeclaration) edits.push({ from: start + plain[1].length, to: start + plain[1].length, text: ":" });
+        const valueFrom = set ? set[0].length : isDeclaration ? plain[1].length : code.indexOf(":") + 1;
+        for (const m of valueFrom > 0 ? code.slice(valueFrom).matchAll(/(?<![\w$.#@-])[a-z_][\w-]*/gi) : []) {
+          if (stylusNames.has(m[0])) edits.push({ from: start + valueFrom + m.index, to: start + valueFrom + m.index, text: "$" });
+        }
+      }
+      const isPunctuated = /[;{]$/.test(line.last) || (/\}$/.test(line.last) && !/(?:#|[\w-])\{[\w$. -]*\}$/.test(line.last));
+      let text = "";
+      if (hasChildren && !isPunctuated) {
+        text = " {";
+        opened.push(line.w);
+      } else if (!isPunctuated) {
+        // Stylus also takes a list of selectors with one on each line.
+        text = isStylus && next?.w === line.w && /^[.#&>*[:]/.test(code) ? "," : ";";
+      }
+      if (!hasChildren) {
+        while (opened.length > 0 && opened[opened.length - 1] >= (next ? next.w : 0)) {
+          opened.pop();
+          text += "}";
+        }
+      }
+      if (text) edits.push({ from: line.end, to: line.end, text });
+    });
+  }
+  return edits;
 }
 /**
  * The attribute forms of a `.html` or `.vue` text that the style rules do not read, written as the ones they do: a value
  * without quotes (`class=p-4`), and Angular's bindings, which are Vue's under other names: `[class]` and `[ngClass]` as
  * `:class`, `[style]` and `[ngStyle]` as `:style`, `[style.color]="x"` as `:style="{color:x}"`. Lines stay the same;
  * `columnOf` gives the column in the original line. In a script with `@Component(`, each text of `styles` becomes a
- * css`…` template, whatever its tag. Null when there is nothing to write.
+ * css`…` template, whatever its tag. In `.vue`, `.svelte` and `.astro`, see also indentedStyleEdits. Null when there is
+ * nothing to write.
  */
 export function projectSourceForms(raw, filePath) {
   const isHtml = isHtmlPath(filePath);
   const src = isHtml ? requoteTemplateTags(String(raw || "")) : String(raw || "");
   const isRequoted = src !== String(raw || "");
   const isScript = /\.[cm]?[jt]s$/i.test(String(filePath || ""));
-  if (isScript ? !src.includes("@Component(") : (!isHtml && !/\.vue$/i.test(String(filePath || ""))) || (!isRequoted && !MARKUP_ATTR_PROJECTION_HINT_RE.test(src))) return null;
-  const edits = []; // { from, to, text } in source order
+  if (isScript && !src.includes("@Component(")) return null;
+  const edits = /\.(?:vue|svelte|astro)$/i.test(String(filePath || "")) ? indentedStyleEdits(src) : []; // { from, to, text }
+  const hasAttrForms = (isHtml || /\.vue$/i.test(String(filePath || ""))) && (isRequoted || MARKUP_ATTR_PROJECTION_HINT_RE.test(src));
   if (isScript) {
     // Comments, strings and templates come first, so that text in `template: `…`` is not read as code.
-    const stylesRe = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|@Component\(|(?<![\w$.])styles\s*:\s*(?=[["'`]|[\w$.]+`)/g;
+    const stylesRe = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|@Component\(|[()]|(?<![\w$.])styles\s*:\s*(?=[["'`]|[\w$.]+`)/g;
     const itemRe = /(?:[\s,[\w$.]|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*(?:`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")/y;
     let inComponent = false;
+    let parens = 0; // open since the decorator, whose own `)` ends the component
     for (let m = stylesRe.exec(src); m; m = stylesRe.exec(src)) {
       if (m[0][0] === "@") {
         inComponent = true;
+        parens = 1;
+        continue;
+      }
+      if (m[0] === "(" || m[0] === ")") {
+        parens += m[0] === "(" ? 1 : -1;
+        if (parens === 0) inComponent = false;
         continue;
       }
       if (!inComponent || m[0][0] !== "s") continue;
@@ -21246,12 +21371,24 @@ export function projectSourceForms(raw, filePath) {
   }
   const tagRe = /<!--[\s\S]*?(?:--!?>|$)|<(script|style)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)|<[a-z][^\s<>/]*((?:"[^"]*"|'[^']*'|[^"'<>])*)>/gi;
   // PHP and ERB tags hold quotes and `>`: a condition is read as blanks, and a tag that writes as a part of its word.
-  const tagText = isHtml && /<[%?]/.test(src) ? src.replace(/<%[^%]{0,300}%>|<\?(?!xml)(?:(?!\?>)[\s\S]){0,300}\?>/gi, (m) => (isCodeControl(m) ? " " : "_").repeat(m.length)) : src;
-  for (const t of isScript ? [] : tagText.matchAll(tagRe)) {
+  const tagText = isHtml && /<[%?]/.test(src) ? src.replace(TEMPLATE_TAG_RE, (m) => (m[0] !== "<" ? m : isCodeControl(m) ? " " : "_").repeat(m[0] === "<" ? m.length : 1)) : src;
+  for (const t of hasAttrForms ? tagText.matchAll(tagRe) : []) {
     if (!t[2]) continue;
     const base = t.index + t[0].length - 1 - t[2].length;
+    // `class={% if a == "x" %}p-4{% endif %}`: the value goes on through the template tags.
+    const wrapped = new Set();
+    for (const a of isHtml ? src.slice(base, base + t[2].length).matchAll(UNQUOTED_TEMPLATE_VALUE_RE) : []) {
+      if (![...a[2].matchAll(TEMPLATE_TAG_RE)].some((m) => isTemplateControl(m[0]))) continue;
+      const from = base + a.index + a[1].length;
+      wrapped.add(base + a.index);
+      edits.push({ from, to: from, text: '"' });
+      const value = a[2].replace(TEMPLATE_TAG_RE, (tag) => tagInValue(tag, '"', a[1].split("=")[0].trim()));
+      for (let k = 0; k < value.length; k++) if (value[k] !== a[2][k]) edits.push({ from: from + k, to: from + k + 1, text: value[k] });
+      edits.push({ from: from + a[2].length, to: from + a[2].length, text: '"' });
+    }
     for (const a of t[2].matchAll(/(?<=[\s"'])([^\s=>"'/]+)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'=<>\x60{][^\s"'=<>\x60]*)/g)) {
       const at = base + a.index;
+      if (wrapped.has(at)) continue;
       const name = a[1].toLowerCase();
       const valueAt = at + a[1].length + a[2].length;
       const end = valueAt + a[3].length;
@@ -21271,6 +21408,7 @@ export function projectSourceForms(raw, filePath) {
     }
   }
   if (edits.length === 0 && !isRequoted) return null;
+  edits.sort((a, b) => a.from - b.from);
   const parts = [];
   let old = 0;
   let len = 0;
@@ -27164,7 +27302,7 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   const found = [];
   const visit = declarationVisitor({ filePath: rel, findings: found, lineOf: () => 1, sources: isSheet ? ["stylesheet"] : ["style-block"], ruleFilter: (r) => r.meta.source === "custom" });
   if (visit.ruleIds.length === 0) return res;
-  const declSrc = isMdx ? projectMdxAsAstro(raw) : raw;
+  const declSrc = isMdx ? projectMdxAsAstro(raw) : (projectSourceForms(raw, rel)?.text ?? raw);
   if (isSheet) {
     for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: false })) visit(d);
   } else {
@@ -29410,6 +29548,7 @@ async function runSelfTest() {
     collectTwThemeColorNames,
     collectUiFiles,
     companionDefsOfCssText,
+    projectSourceForms,
     PROJECT_STYLESHEETS_MAX_FILES,
     createFocusSafetyChecker,
     decodeJsTwEscapesWithMap,

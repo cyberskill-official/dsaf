@@ -2750,9 +2750,9 @@ const TEMPLATE_TAG_ENDS = { "${": "}", "#{": "}", "@{": "}", "{%": "%}", "{{": "
  * class or style attribute or of a class helper call (a "list"), in which braces end nothing. An end counts between two
  * places only when its scope holds one of them. Returns `endsBetween(a, b)`, the ends that count from a up to b. Two kinds
  * are marked, for the caller to skip: `edge`, where a list begins or ends, and `entry`, the `,` before the next key of an
- * object (a map of class lists).
+ * object (a map of class lists). A quote within `prose`, the text of the elements, is a character of that text (`27" monitor`).
  */
-function scanUnitEnds(code) {
+function scanUnitEnds(code, prose = []) {
   const ends = []; // { at, scope, kind }, in source order
   const stack = [{ kind: "root", start: -1, end: Infinity, list: "" }];
   let top = stack[0];
@@ -2843,6 +2843,8 @@ function scanUnitEnds(code) {
       open("(", at, isHelper ? { list: "class" } : {});
     } else if (ch === ")") {
       if (top.kind === "(") close(stack.length - 1, at);
+    } else if (hasSortedSpanAt(prose, at)) {
+      continue;
     } else if (ch !== "'" || !/\w$/.test(before(at, 1)) || !/\w/.test(code[at + 1] || "") || KEYWORD_BEFORE_RE.test(before(at, 10))) {
       // (An apostrophe within a word is text.)
       open("text", at, { close: ch });
@@ -2993,8 +2995,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       return parts.join("") + text.slice(at);
     };
     const text = blankDirectives(raw);
-    const code = blankDirectives(scanCommentsPreservingLines(raw, true, false, commentScanOptions(String(filePath || ""), {}).sfcScanOpts).cleaned);
-    return { text, starts, code, endsBetween: null };
+    const { isCssOnlyFile, sfcScanOpts } = commentScanOptions(String(filePath || ""), {});
+    const code = blankDirectives(scanCommentsPreservingLines(raw, true, false, sfcScanOpts).cleaned);
+    const prose = () => (isCssOnlyFile ? [] : mergeSortedSpans(scanMarkupContexts(code, sfcScanOpts).proseSpans));
+    return { text, starts, code, prose, endsBetween: null };
   };
   const groupsCache = new Map();
   const findingGroups = (ruleId, line) => {
@@ -3009,7 +3013,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       const text = source.text.slice(lineStart, (source.starts[line] ?? source.text.length + 1) - 1);
       if (text.trim().replace(/\s+/g, " ").length > LONG_WAIVER_LINE_CHARS) {
         const isClassRule = ruleId.includes("tailwind");
-        source.endsBetween ??= scanUnitEnds(source.code);
+        source.endsBetween ??= scanUnitEnds(source.code, source.prose());
         for (const col of cols) {
           const last = groups[groups.length - 1];
           const ends = last && source.endsBetween(lineStart + last[1] - 1, lineStart + col - 1);
@@ -3025,15 +3029,20 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const groupOf = (d, line, groups) => {
     const commentEnd = line === d.endLine ? d.endCol : Infinity;
     // Directly after a declaration (`color: #fff; /* … */`) or a style object (`style={{ color: "#fff" }} /* … */`), with
-    // nothing but its end in between, the comment is about that one; anywhere else it is about the next.
+    // nothing but its end in between, the comment is about that one; anywhere else, also after the end of the tag
+    // (`<b className="p-[3px]" /> {/* … */} <b`), it is about the next.
     const before = d.isInline && line === d.line ? groups.findLast((g) => g[1] < d.startCol) : null;
     let isAfter = false;
     if (before) {
       const from = source.starts[line - 1] + before[1] - 1;
       const to = source.starts[line - 1] + d.startCol - 1;
-      const ends = new Set(source.endsBetween(from, to).filter((e) => !e.kind).map((e) => e.at - from));
+      const found = source.endsBetween(from, to);
+      const ends = new Set(found.filter((e) => !e.kind).map((e) => e.at - from));
       const between = source.text.slice(from, to).replace(/[;{}<]/g, (c, at) => (ends.has(at) ? c : " "));
-      isAfter = /^[^;{}<]*(?:;|["'`]\s*,?\s*\}\})?\s*\{?$/.test(between);
+      // Behind the end of the class list or style value, or else behind the quote that ends the value.
+      const valueEnd = found.find((e) => e.kind === "edge" && e.scope.start <= from)?.at - from || between.search(/["'`]/);
+      const isTagClosed = valueEnd >= 0 && /^(?:[^"'`]|"[^"]*"|'[^']*'|`[^`]*`)*?(?<!=)>/.test(between.slice(valueEnd + 1));
+      isAfter = !isTagClosed && /^[^;{}<]*(?:;|["'`]\s*,?\s*\}\})?\s*\{?$/.test(between);
     }
     return (d.isInline ? (isAfter && before) || groups.find((g) => g[1] >= commentEnd) || groups.at(-1) : null) || groups[0];
   };
