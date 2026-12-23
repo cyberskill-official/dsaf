@@ -126,7 +126,7 @@ Attribute names are compared without regard to case; `equals` and `oneOf` compar
 | `name` | pattern(s), required | A CSS custom property (`--color-brand-old`, `--legacy-*`) or a Sass or Less variable (`$brand-old`, `@brand-old`). `$` and `@` match each other. |
 | `replacement` | string | The token to use instead. Shown in the message. |
 
-The token matcher finds `var(--x)` in declarations and style blocks, Tailwind arbitrary values (`bg-[var(--x)]`, `bg-(--x)`) and attribute values in markup, and `$x` / `@x` in SCSS and Less. It does not look inside custom property definitions or CSS-in-JS template strings.
+The token matcher finds `var(--x)` in declarations and style blocks, Tailwind arbitrary values (`bg-[var(--x)]`, `bg-(--x)`) and attribute values in markup, and `$x` / `@x` in SCSS and Less. A value that uses several of the named tokens gets one finding for each. It does not look inside custom property definitions or CSS-in-JS template strings.
 
 ## Merging with extends and locked
 

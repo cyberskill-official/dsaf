@@ -8165,40 +8165,162 @@ function templateControlKind(tag) {
   return /^(?:(?:if|unless|for|foreach|while|case|switch|with|range|define)\b|[#^]\s*[^\s}~])/.test(body) || /^[^}].*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$/s.test(body) ? "open" : "";
 }
 /**
- * The same for the `style` attributes: a tag at the end of a declaration is a `;`
+ * The same for the `style` attributes and the `<style>` blocks: a tag at the end of a declaration is a `;`
  * (`style="{% if a %}width: 100vw{% endif %}"`), and one between two values a `,`
- * (`width: {% if a %}100vw{% else %}50%{% endif %}`), so that each is read. Every offset stays. For the style rules only:
- * whether an element is hidden must not be taken from one branch.
+ * (`width: {% if a %}100vw{% else %}50%{% endif %}`), so that each is read. Of a tag that writes one of its own strings
+ * (`<%= a ? '#333' : '#444' %>`) the strings are left. Every offset stays. For the style rules only: whether an element is
+ * hidden must not be taken from one branch, and a rule that compares two declarations reads styleAlternatives().
  */
 export function blankStyleTemplateTags(src, filePath) {
   if (!isHtmlPath(filePath) || !/\{%|\{\{|<[%?]/.test(src)) return src;
-  return src.replace(/(?<![\w:-])(style\s*=\s*)("[^"]*"|'[^']*')/gi, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1)) + quoted[0]);
+  return src
+    .replace(/(?<![\w:-])(style\s*=\s*)("[^"]*"|'[^']*')/gi, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1)) + quoted[0])
+    .replace(STYLE_BLOCK_RE, (block, open, body, close) => (close ? open + blankStyleValueTags(body, { isSheet: true }) + close : block));
 }
-function blankStyleValueTags(value) {
-  const tags = [...value.matchAll(TEMPLATE_TAG_RE)].filter((m) => isTemplateControl(m[0])).map((m) => ({ at: m.index, end: m.index + m[0].length, text: m[0] }));
+// `$`: an unclosed block ends the search, so that many of them take linear time.
+const STYLE_BLOCK_RE = /(<style\b[^<>]*>)([\s\S]*?)(<\/style|$)/gi;
+// A string that a tag writes: alone, in a branch of `a ? 'x' : 'y'` or `'x' if a else 'y'`. Not the default in `c ?: 'x'`.
+const WRITTEN_STRING_RE = /(?<=(?:^|(?<!\?)[?:]|\b(?:else|then|echo|return))\s*)(?:"([^"\\]*)"|'([^'\\]*)')(?=\s*(?:$|[:;)]|(?:if|else)\b))/g;
+const TEMPLATE_IF_RE = /^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*(?:\^|(?:#\s*)?(?:if|unless|case|switch)\b)/i;
+const TEMPLATE_CONDITION_RE = /^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*(?:#\s*)?(\^|unless\b|if\s+not\b|if\s*\(?\s*!)?(?:if\b)?(.*)$/is;
+/**
+ * The template tags of a style value: `tags` in order, and `nodes`, the conditions with their `branches`, each a range with the
+ * conditions in it. A condition without an `else` has an empty branch. The opposite condition next to it (`{% if not a %}` after
+ * `{% if a %}…{% endif %}`, `{{^a}}` after `{{#a}}…{{/a}}`) is its `else`.
+ */
+function parseStyleTags(value) {
+  const tags = [];
+  const top = { nodes: [] };
+  const open = [];
+  const branchAt = () => open.at(-1)?.branches.at(-1) ?? top;
+  for (const m of value.matchAll(TEMPLATE_TAG_RE)) {
+    const [text] = m;
+    const at = m.index;
+    const end = at + text.length;
+    if (!isTemplateControl(text)) {
+      const from = /^(?:\{\{|\{%|<%[=-]?|<\?(?:php\b|=)?)[-~]?/i.exec(text)[0].length;
+      const strings = [...text.slice(from).replace(/[-~]?(?:\}\}|[%?]>|%\})$/, "").matchAll(WRITTEN_STRING_RE)].map((w) => ({ from: at + from + w.index + 1, to: at + from + w.index + w[0].length - 1, nodes: [] }));
+      if (strings.length === 0 || /[\w.#%-]/.test(value[at - 1] || "") || /[\w.#%-]/.test(value[end] || "")) continue;
+      branchAt().nodes.push({ branches: strings });
+      tags.push({ at, end, text, strings });
+      continue;
+    }
+    const kind = templateControlKind(text);
+    tags.push({ at, end, text, kind });
+    if (kind === "open") {
+      const [, not, rest] = TEMPLATE_CONDITION_RE.exec(text);
+      const branch = { from: end, to: value.length, nodes: [] };
+      const last = branchAt().nodes.at(-1);
+      const node = { branches: [branch], hasEmpty: TEMPLATE_IF_RE.test(text), condition: rest.replace(/[^\w$.]+/g, " ").trim(), isNegated: Boolean(not) };
+      if (last?.condition && last.condition === node.condition && last.isNegated !== node.isNegated && last.branches.length === 1) {
+        last.branches.push(branch);
+        last.hasEmpty = false;
+        open.push(last);
+      } else {
+        branchAt().nodes.push(node);
+        open.push(node);
+      }
+    } else if (kind && open.length > 0) {
+      const node = open.at(-1);
+      node.branches.at(-1).to = at;
+      if (kind === "close") open.pop();
+      else {
+        node.branches.push({ from: end, to: value.length, nodes: [] });
+        if (!/\b(?:if|elif|elsif|elseif|when|case)\b/i.test(text)) node.hasEmpty = false;
+      }
+    }
+    if (open.length > MAX_STYLE_ALTERNATIVES) return { tags, nodes: [] };
+  }
+  return { tags, nodes: top.nodes };
+}
+const MAX_STYLE_ALTERNATIVES = 16;
+const alternativesIn = (branch) => branch.nodes.reduce((n, node) => Math.max(n, node.branches.reduce((sum, b) => sum + alternativesIn(b), node.hasEmpty ? 1 : 0)), 1);
+/**
+ * The texts that a style value with template conditions can give, one for each branch: branches of one condition are never
+ * together, and several conditions take their first branches together, their second ones, and so on. Same offsets as the
+ * value. With more than MAX_STYLE_ALTERNATIVES, the one text that blankStyleTemplateTags gives.
+ */
+function styleAlternatives(value, isSheet = false) {
+  if (!/\{%|\{\{|<[%?]/.test(value)) return [value];
+  const parsed = parseStyleTags(value);
+  const count = alternativesIn(parsed);
+  if (count === 1 || count > MAX_STYLE_ALTERNATIVES) return [blankStyleValueTags(value, { isSheet, parsed })];
+  return Array.from({ length: count }, (_, k) => {
+    const parts = [];
+    let done = 0;
+    const drop = (from, to) => {
+      parts.push(value.slice(done, from), value.slice(from, to).replace(/[^\n]/g, " "));
+      done = to;
+    };
+    const pick = (branch, nth) => {
+      for (const node of branch.nodes) {
+        let left = nth;
+        let isTaken = false;
+        node.branches.forEach((b, i) => {
+          const size = alternativesIn(b);
+          if (!isTaken && (left < size || (i === node.branches.length - 1 && !node.hasEmpty))) {
+            isTaken = true;
+            pick(b, left);
+          } else drop(b.from, b.to);
+          if (!isTaken) left -= size;
+        });
+      }
+    };
+    pick(parsed, k);
+    return blankStyleValueTags(parts.join("") + value.slice(done), { isSheet, parsed, isOneBranch: true });
+  });
+}
+function blankStyleValueTags(value, { isSheet = false, parsed = parseStyleTags(value), isOneBranch = false } = {}) {
+  const { tags } = parsed;
+  if (tags.length === 0) return value;
   // What stands behind the tag and those next to it: another declaration, or nothing, ends the one before.
-  const nextRe = /\s*(?:;|$|[a-z-][\w-]*\s*:)/iy;
+  const nextRe = isSheet ? /\s*(?:[;}]|$|[a-z-][\w-]*\s*:)/iy : /\s*(?:;|$|[a-z-][\w-]*\s*:)/iy;
+  const context = new Map();
   tags.reduceRight((after, tag) => {
+    const between = value.slice(tag.end, after?.at);
     nextRe.lastIndex = tag.end;
-    tag.isEnd = after && !value.slice(tag.end, after.at).trim() ? after.isEnd : nextRe.test(value);
+    context.set(tag, {
+      isEnd: after && !between.trim() ? context.get(after).isEnd : nextRe.test(value),
+      next: /[;{}]/.exec(between)?.[0] ?? (after ? context.get(after).next : ""),
+    });
     return tag;
   }, null);
   const parts = [];
   let done = 0;
   let parens = 0;
   let glued = 0;
-  for (const { at, end, text, isEnd } of tags) {
-    for (const c of value.slice(done, at)) parens = Math.max(0, parens + (c === "(" ? 1 : c === ")" ? -1 : 0));
-    const kind = templateControlKind(text);
+  let isInDeclaration = false; // in a sheet: something stands between the last `;`, `{` or `}` and here
+  for (const tag of tags) {
+    const { at, end, text, kind, strings } = tag;
+    const before = value.slice(done, at);
+    for (const c of before) {
+      if (c === "(") parens++;
+      else if (c === ")") parens = Math.max(0, parens - 1);
+      else if (c === ";" || c === "{" || c === "}") isInDeclaration = false;
+      if (c !== ";" && c !== "{" && c !== "}" && c.trim()) isInDeclaration = true;
+    }
+    done = end;
+    if (strings) {
+      const written = text.replace(/[^\n]/g, " ").split("");
+      strings.forEach((w, i) => {
+        for (let k = w.from; k < w.to; k++) written[k - at] = value[k];
+        if (i > 0 && !isOneBranch) written[strings[i - 1].to - at] = ",";
+      });
+      parts.push(before, written.join(""));
+      isInDeclaration = true;
+      continue;
+    }
+    const { isEnd, next } = context.get(tag);
     const isWordBefore = /[\w.#-]/.test(value[at - 1] || "");
     const isWordAfter = /[\w.%-]/.test(value[end] || "");
-    const first = parens === 0 && isEnd ? ";" : kind === "else" ? "," : " ";
+    const isStatement = isSheet && (!isInDeclaration || next === "{"); // around rules, or in a selector
+    const first = isStatement ? " " : parens === 0 && isEnd ? ";" : kind === "else" && !isOneBranch ? "," : " ";
     // `10{% if a %}0{% endif %}vw`: the parts of one word are not values.
     if (kind === "open" && (glued > 0 || (first !== ";" && isWordBefore && isWordAfter))) glued++;
-    const isGlued = first !== ";" && (glued > 0 || (kind === "close" && isWordAfter));
+    const isGlued = first !== ";" && (glued > 0 || (kind === "close" && isWordAfter && !isStatement));
     if (kind === "close" && glued > 0) glued--;
-    parts.push(value.slice(done, at), isGlued ? text.replace(/[^\n]/g, "_") : first + text.slice(1).replace(/[^\n]/g, " "));
-    done = end;
+    parts.push(before, isGlued ? text.replace(/[^\n]/g, "_") : first + text.slice(1).replace(/[^\n]/g, " "));
+    if (first === ";") isInDeclaration = false;
   }
   return parts.join("") + value.slice(done);
 }
@@ -17216,7 +17338,7 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       // So does a tag that writes text (`{% include "attrs.html" %}`, `{% render %}`), but not a condition or a loop, in any
       // of these languages: what stands between `{{#if a}}` and `{{/if}}` is read like the other attributes.
       // So does `${attrs}` in a template literal or a FreeMarker page.
-      if (inner.startsWith("...") || src[pos - 1] === "$" || (!allowJsx && ((inner.startsWith("{") && inner.endsWith("}") && !MUSTACHE_CONTROL_RE.test(`{${inner}}`)) || TEMPLATE_WRITER_TAG_RE.test(inner)))) {
+      if (inner.startsWith("...") || inner.startsWith("@attach") || src[pos - 1] === "$" || (!allowJsx && ((inner.startsWith("{") && inner.endsWith("}") && !MUSTACHE_CONTROL_RE.test(`{${inner}}`)) || TEMPLATE_WRITER_TAG_RE.test(inner)))) {
         hasSpread = true;
       } else if (A11Y_IDENT_EXPR_RE.test(inner)) {
         const lowerName = inner.toLowerCase();
@@ -20890,8 +21012,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 // `<div ${directive}>` -> `v-bind`; child `${x}` -> `{{ x }}`. Expects comment-stripped source.
 // ponytail: `html\`` is located by regex, so one inside a string literal is scanned too, and a nested template is scanned
 // as its own fragment without its parent. Upgrade path: drive this from the JS lexer if either shows up as noise.
-// `maps` gets, for each projection, the offset in `src` that each of its characters comes from.
-export function projectLitHtmlTemplates(src, maps = []) {
+// A projection starts with the lines before its template, so that its lines are those of `src`. With `maps`, which gets for
+// each projection the offset in `src` that each of its characters comes from, it starts at the template.
+export function projectLitHtmlTemplates(src, maps = null) {
   const s = String(src || "");
   const MAX_LIT_DEPTH = 64;
   const out = [];
@@ -21004,7 +21127,7 @@ export function projectLitHtmlTemplates(src, maps = []) {
       return skipDeepBalanced(from, "tpl");
     }
     const proj = { text: "", at: [] };
-    if (collect) put(proj, "\n".repeat(Math.max(0, ciOffsetToLine(s, from) - 1)), from);
+    if (collect && !maps) put(proj, "\n".repeat(Math.max(0, ciOffsetToLine(s, from) - 1)), from);
     let state = "text"; // text | tag | quoted
     let quote = "";
     let tagAt = 0;
@@ -21099,7 +21222,7 @@ export function projectLitHtmlTemplates(src, maps = []) {
     }
     if (collect) {
       out.push(proj.text);
-      maps.push(proj.at);
+      maps?.push(proj.at);
     }
     return i + 1;
   }
@@ -21113,19 +21236,11 @@ const JS_STYLE_DEFINITION_FILE_RE = /(?:^|\/)(?:design-)?(?:tokens?|themes?|pale
 
 // Scan a dialect file (DIALECT_SCAN_EXT) through the path of the language it is projected onto, under an alias path
 // with that extension appended (so every extension-driven branch takes the right mode), then report the real path.
-function scanDialectContent(raw, filePath, options, ext) {
-  const less = ext === ".less" ? projectLessAsScss(raw, { blankVarDefs: true }) : null;
-  const text = less ? less.text : ext === ".mdx" ? projectMdxAsAstro(raw) : String(raw || "");
+function scanDialectContent(text, filePath, options, ext) {
   const alias = `${filePath}${DIALECT_SCAN_EXT.get(ext)}`;
-  // MDX: the projection blanks the ESM lines, so the a11y component resolver gets the original text for its `import`s.
-  const innerOpts = ext === ".mdx" ? { ...options, mdxRaw: String(raw || ""), _dialectSynced: true } : { ...options, _dialectSynced: true };
-  const res = scanUiContent(text, alias, innerOpts);
+  const res = scanUiContent(text, alias, { ...options, _dialectSynced: true });
   for (const key of ["active", "waived", "unusedIgnores"]) {
-    for (const f of Array.isArray(res[key]) ? res[key] : []) {
-      if (!f || typeof f !== "object") continue;
-      if (f.file === alias) f.file = filePath;
-      if (less && typeof f.message === "string") f.message = less.restoreNames(f.message);
-    }
+    for (const f of Array.isArray(res[key]) ? res[key] : []) if (f?.file === alias) f.file = filePath;
   }
   res.file = filePath;
   return res;
@@ -22462,11 +22577,47 @@ export function projectSourceForms(raw, filePath) {
   return { text, columnOf };
 }
 
+/**
+ * A file as every scan reads it: the file scan, the token scan and the custom stylesheet rules (`dsaf check` runs all three,
+ * `dsaf hook check` the first and the last) start here, so a form of source is known to all of them or to none.
+ * - `text`: Less as SCSS (a `.less` file, a `<style lang="less">`), MDX as Astro, and the forms of projectSourceForms and
+ *   normalizeSvelteAttrQuotes. The lines are those of the file. Comments are in it: a waiver can stand in any of them.
+ * - `rendered`: `text` without what never reaches the page, the comments of a template engine and the custom blocks of a Vue
+ *   file. The rules read this one, after stripCommentsPreservingLines; the style rules, then, blankStyleTemplateTags.
+ * - `columnOf(line, column)`: the column in the file, or null when no column has moved.
+ * - `restoreNames(message)`: Less names in Less spelling.
+ */
+export function readSource(raw, filePath, { blankVarDefs = false } = {}) {
+  const path = String(filePath || "");
+  let src = String(raw || "");
+  const restorers = [];
+  const asScss = (less) => {
+    const { text, restoreNames } = projectLessAsScss(less, { blankVarDefs });
+    restorers.push(restoreNames);
+    return text;
+  };
+  if (/\.less$/i.test(path)) src = asScss(src);
+  else if (/\.mdx$/i.test(path)) src = projectMdxAsAstro(src);
+  else if (/\.(?:vue|svelte|astro)$/i.test(path)) src = src.replace(STYLE_BLOCK_RE, (block, open, body, close) => (close && /\blang\s*=\s*["']?less\b/i.test(open) ? open + asScss(body) + close : block));
+  const forms = projectSourceForms(src, path);
+  let text = forms?.text ?? src;
+  if (/\.svelte$/i.test(path)) text = normalizeSvelteAttrQuotes(text);
+  return {
+    text,
+    rendered: isHtmlPath(path) ? blankTemplateEngineComments(text) : /\.vue$/i.test(path) ? blankVueCustomBlocks(text) : text,
+    columnOf: forms?.columnOf ?? null,
+    restoreNames: (message) => restorers.reduce((m, restore) => restore(m), message),
+  };
+}
+
 export function scanUiContent(raw, filePath, options = {}) {
-  const projection = options._attrsProjected ? null : projectSourceForms(raw, filePath);
-  if (projection) {
-    const res = scanUiContent(projection.text, filePath, { ...options, _attrsProjected: true });
-    for (const f of [...res.active, ...res.waived]) if (Number.isInteger(f.line) && Number.isInteger(f.column)) f.column = projection.columnOf(f.line, f.column);
+  const source = options._source;
+  if (!source) {
+    const read = readSource(raw, filePath, { blankVarDefs: true });
+    // MDX: the projection blanks the ESM lines, so the a11y component resolver gets the original text for its `import`s.
+    const res = scanUiContent(read.text, filePath, { ...options, _source: read, ...(/\.mdx$/i.test(filePath) ? { mdxRaw: String(raw || "") } : {}) });
+    if (read.columnOf) for (const f of [...res.active, ...res.waived]) if (Number.isInteger(f.line) && Number.isInteger(f.column)) f.column = read.columnOf(f.line, f.column);
+    for (const f of [...res.active, ...res.waived, ...res.unusedIgnores]) if (typeof f.message === "string") f.message = read.restoreNames(f.message);
     return res;
   }
   if (options.config !== undefined && !options.litProjection && !options._dialectSynced) {
@@ -22502,8 +22653,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     : ext === ".svelte" || ext === ".astro"
     ? { filePath, isMarkupSfc: true, braceExprs: true }
     : { filePath };
-  if (ext === ".svelte") raw = normalizeSvelteAttrQuotes(raw);
-  const cleanComments = stripCommentsPreservingLines(ext === ".html" || ext === ".htm" ? blankTemplateEngineComments(raw) : ext === ".vue" ? blankVueCustomBlocks(raw) : raw, sfcCommentOpts);
+  const cleanComments = stripCommentsPreservingLines(source.rendered, sfcCommentOpts);
   const findings = columnTracked([]);
   const unknownByRule = {};
   let followedImports = false;
@@ -22562,16 +22712,26 @@ export function scanUiContent(raw, filePath, options = {}) {
 
   const checkCssDeclsFloor = createCssDeclsFloorChecker({ cleanComments, filePath, findings });
 
-  const parsedSlices = cssSlices.map((slice) => ({
-    slice,
-    cssBlocks: extractCssRuleBlocks(slice.text).map((b) => ({
-      ...b,
-      docBodyStart: slice.baseOffset + b.bodyStart,
-      isScoped: Boolean(slice.isScoped),
-    })),
-  }));
-  const allUnscopedDocBlocks = parsedSlices.filter((p) => !p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
-  const allScopedDocBlocks = parsedSlices.filter((p) => p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
+  const parseSlices = (slices) => {
+    const parsedSlices = slices.map((slice) => ({
+      slice,
+      cssBlocks: extractCssRuleBlocks(slice.text).map((b) => ({
+        ...b,
+        docBodyStart: slice.baseOffset + b.bodyStart,
+        isScoped: Boolean(slice.isScoped),
+      })),
+    }));
+    return {
+      parsedSlices,
+      allUnscopedDocBlocks: parsedSlices.filter((p) => !p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks),
+      allScopedDocBlocks: parsedSlices.filter((p) => p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks),
+    };
+  };
+  // The Floor rules compare declarations, so they read each text that the template conditions of the `<style>` blocks give.
+  const sliceTexts = isHtmlPath(filePath) ? cssSlices.map((c) => styleAlternatives(c.text, true)) : [];
+  const sliceAlternatives = Array.from({ length: Math.max(0, ...sliceTexts.map((t) => t.length)) }, (_, k) => cssSlices.map((c, i) => ({ ...c, text: sliceTexts[i][Math.min(k, sliceTexts[i].length - 1)] })));
+  if (isHtmlPath(filePath)) for (const c of cssSlices) c.text = blankStyleValueTags(c.text, { isSheet: true });
+  const { parsedSlices, allUnscopedDocBlocks, allScopedDocBlocks } = parseSlices(cssSlices);
   const externalBlocks = Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
   const markupCtx = !isStyle ? (styleRanges.length > 0 ? scanMarkupContexts(nonStyleClean, markupOpts) : fullMarkupCtx) : null;
   const tailwindSpans = !isStyle ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, markupCtx, includeAllCvaArgs: true }) : [];
@@ -22662,7 +22822,10 @@ export function scanUiContent(raw, filePath, options = {}) {
   };
 
   if (includeFloor) {
-    scanCssSlicesFloor(ctx);
+    if (sliceAlternatives.length > 1) {
+      for (const slices of sliceAlternatives) scanCssSlicesFloor({ ...ctx, ...parseSlices(slices) });
+      dropRepeatedFindings(findings, 0);
+    } else scanCssSlicesFloor(ctx);
 
     // Non-CSS markup / JSX checks (with <style> blocks masked to prevent duplicate findings on @apply)
     if (!isStyle) {
@@ -22713,7 +22876,17 @@ export function scanUiContent(raw, filePath, options = {}) {
 // component, which receives the attributes its caller writes.
 const NEG_TABINDEX_RE = /(?<![\w-])tab[iI]ndex\s*=\s*(?:"\s*-1\s*"|'\s*-1\s*'|\{\s*-1\s*\}|-1(?![\w.]))/;
 const TAG_OUTLINE_REMOVAL_RE = /(?<![\w-])outline-(?:none|0|hidden)(?![\w-])|(?<![\w-])outline(?:-style|-width)?["']?\s*:\s*["'`]?\s*(?:none|0)(?![\w.%])/i;
-const INERT_ATTR_RE = /^(?:class|classname|style|id|key|title|lang|dir|hidden|slot|v-(?:if|else|else-if|for|show)|ngclass|ngstyle|\*ng(?:if|for)|data-.*|aria-(?!activedescendant).*)$/;
+// The attributes of any syntax that cannot make an element focusable: names of its styles, texts and data, and conditions.
+// Any other one can, a directive that is not known here included (`use:trap`, `v-focus`, `[appFocus]`, `x-init`).
+const INERT_ATTR_RE = new RegExp(
+  `^(?:${[
+    "(?:class|style)(?:[.:|].*|append|name|list)?|css|sx|tw|part|id|key|title|lang|xml:lang|dir|translate|hidden|slot|align|nonce|item(?:prop|scope|type|id|ref)",
+    "data-.*|aria-(?!activedescendant).*|i18n(?:-.*)?|innerhtml|textcontent|dangerouslysetinnerhtml|suppresshydrationwarning",
+    "v-(?:if|else|else-if|for|show|text|html|once|memo|cloak|pre)|x-(?:if|for|show|text|html|cloak|transition(?:[.:].*)?)",
+    "\\*?ng-?(?:if|for|class|style|show|hide|repeat|cloak)|(?:transition|in|out|animate):.*|is:(?:raw|global)",
+  ].join("|")})$`
+);
+const canMakeFocusable = (attr) => !INERT_ATTR_RE.test(attr.baseName);
 // `[&_a]:outline-none` and `*:outline-none` remove the outline of other elements.
 const DESCENDANT_OUTLINE_REMOVAL_RE = /(?:&[^\s"'\`\]]*\]|\*):[^\s"'\`]*outline-/;
 // A wrapper with these classes stands in for the control inside it, as a `<label>` around a hidden input does.
@@ -22730,16 +22903,18 @@ function dropUnfocusableOutlineFindings(ctx, fromIdx) {
   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
   const { nodes } = buildA11yNodeTree({ nonStyleClean: text, markupCtx: ctx.markupCtx, allowJsxForFile: ctx.allowJsxForFile, filePath: ctx.filePath, follow: false });
   const vueRoots = new Set(/\.vue$/i.test(ctx.filePath) ? vueRootElements(nodes) : []);
+  const isTemplate = isHtmlPath(ctx.filePath);
   const inert = new Set();
   for (const nd of nodes) {
-    if (nd.isNative && A11Y_NON_INTERACTIVE_TAGS.has(nd.tag) && nd.tag !== "label" && !nd.hasSpread && !vueRoots.has(nd) && nd.attrs.every((a) => INERT_ATTR_RE.test(a.baseName))) inert.add(nd.start);
+    if (nd.isNative && A11Y_NON_INTERACTIVE_TAGS.has(nd.tag) && nd.tag !== "label" && !nd.hasSpread && !vueRoots.has(nd) && !nd.attrs.some(canMakeFocusable)) inert.add(nd.start);
   }
   for (let i = findings.length - 1; i >= fromIdx; i--) {
     const f = findings[i];
     if (f.ruleId !== "dsaf/no-outline-none-naked" || !(f.column >= 1)) continue;
     const t = findInnermostOpenTagAt(ctx.markupCtx, lineStarts[f.line - 1] + f.column - 1)?.tag;
     const tagText = t ? text.slice(t.start, t.end) : "";
-    if (!TAG_OUTLINE_REMOVAL_RE.test(tagText) || DESCENDANT_OUTLINE_REMOVAL_RE.test(tagText)) continue;
+    // In a script only a removal that is written out; in a server template there can be a tag in front of it.
+    if (!t || !(isTemplate || TAG_OUTLINE_REMOVAL_RE.test(tagText)) || DESCENDANT_OUTLINE_REMOVAL_RE.test(tagText)) continue;
     const isInert = inert.has(t.start) && !FOCUS_PROXY_CLASS_RE.test(tagText) && !SELF_FOCUS_CLASS_RE.test(tagText) && !SCROLL_DECL_RE.test(tagText);
     const isOutOfTabOrder =
       NEG_TABINDEX_RE.test(tagText) && !/^(?:a|button|input|select|textarea|summary|iframe)$/i.test(String(t.tag || t.rawTag || "")) && !/contenteditable/i.test(tagText);
@@ -23205,7 +23380,9 @@ function scanStyleSurfacesFloor(ctx) {
   Object.assign(styleScan, createStyledCallIndex(styleScan));
   scanStyledCallsFloor(styleScan);
   Object.assign(styleScan, createInlineStyleAttrContext(styleScan));
+  const inlineFrom = styleScan.findings.length;
   scanInlineStyleAttrsFloor(styleScan);
+  if (isHtmlPath(styleScan.filePath) && /\{%|\{\{|<[%?]/.test(styleScan.nonStyleClean)) dropRepeatedFindings(styleScan.findings, inlineFrom);
   scanJsxStyleObjectsFloor(styleScan);
   scanVueAndSvelteStyleBindingsFloor(styleScan);
   ctx.nonStyleClean = styleScan.nonStyleClean;
@@ -26691,12 +26868,26 @@ function createInlineStyleAttrContext(styleScan) {
   return { noopSafeFocus, stripInlineAttrCssCommentsPreservingLines: stripInlineAttrComments, hasStyleWord, hasCssWord, hasSxWord, inlineStyleAttrRe };
 }
 
+/** After a scan of several styleAlternatives(): each finding once, and no gap in a message where a template tag was. */
+function dropRepeatedFindings(findings, fromIdx) {
+  const seen = new Set();
+  let kept = fromIdx;
+  for (const f of findings.slice(fromIdx)) {
+    const key = `${f.line}:${f.column} ${f.ruleId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    f.message = f.message.replace(/\s{2,}/g, " ");
+    findings[kept++] = f;
+  }
+  findings.length = kept;
+}
+
 // Floor phase 5b driver: HTML/JSX string style attributes (style="...") and css="..." attributes.
 function scanInlineStyleAttrsFloor(styleScan) {
   const { checkCssDeclsFloor, checkJsPropFloor, checkJsPropWithExpr, extractJsStyleExprValues, extractJsStyleValuesUnwrapped, findBal, hasCssWord, hasStyleWord, inlineStyleAttrRe, isRealOpenTagAttrPos, markupOpts, noopSafeFocus, scanCssStringLiteralFloor, stripInlineAttrCssCommentsPreservingLines } = styleScan;
-  if (hasStyleWord) for (const am of blankStyleTemplateTags(styleScan.nonStyleClean, styleScan.filePath).matchAll(inlineStyleAttrRe)) {
+  const isTemplated = isHtmlPath(styleScan.filePath);
+  if (hasStyleWord) for (const am of styleScan.nonStyleClean.matchAll(inlineStyleAttrRe)) for (const rawVal of isTemplated ? styleAlternatives(am[1] ?? am[2]) : [am[1] ?? am[2]]) {
     if (!isRealOpenTagAttrPos(am.index)) continue;
-    const rawVal = am[1] !== undefined ? am[1] : am[2];
     const qChar = am[1] !== undefined ? '"' : "'";
     const valStart = am.index + am[0].indexOf(qChar) + 1;
     const scanVal = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs));
@@ -28123,14 +28314,19 @@ function finalizeScanResult(ctx) {
     const maps = [];
     const projections = projectLitHtmlTemplates(cleanComments, maps);
     projections.forEach((proj, k) => {
-      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
+      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, _source: null, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
       colRawLen = raw.length;
       colLastLine = 0;
       let starts = null;
+      const linesBefore = offsetToLineAndColumn(cleanComments, maps[k][0] ?? 0).line - 1;
       const inScript = (f) => {
         starts ??= [0, ...Array.from(proj.matchAll(/\n/g), (m) => m.index + 1)];
         const { line, column } = offsetToLineAndColumn(cleanComments, maps[k][starts[f.line - 1] + (f.column || 1) - 1] ?? 0);
-        return { ...f, file: filePath, column: line === f.line && cleanComments.length === raw.length ? column : 1 };
+        const out = { ...f, file: filePath, line: f.line + linesBefore };
+        out.column = line === out.line && cleanComments.length === raw.length ? column : 1;
+        if (f.waiverLine) out.waiverLine = f.waiverLine + linesBefore;
+        if (/unused-ignore|duplicate-id/.test(f.ruleId)) out.message = f.message.replace(/(?<=\bline |\.\.)\d+/g, (n) => Number(n) + linesBefore);
+        return out;
       };
       for (const f of inner.active) {
         if (LIT_WAIVER_META.has(f.ruleId)) litMetaActive.push(inScript(f));
@@ -28307,11 +28503,11 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   const found = [];
   const visit = declarationVisitor({ filePath: rel, findings: found, lineOf: () => 1, sources: isSheet ? ["stylesheet"] : ["style-block"], ruleFilter: (r) => r.meta.source === "custom" });
   if (visit.ruleIds.length === 0) return res;
-  const projection = isMdx ? null : projectSourceForms(raw, rel);
-  const declSrc = isMdx ? projectMdxAsAstro(raw) : (projection?.text ?? raw);
+  const source = readSource(raw, rel, { blankVarDefs: true });
+  const declSrc = blankStyleTemplateTags(source.rendered, rel);
   const visitAt = (d, base) => {
     const { line, column } = offsetToLineAndColumn(declSrc, base + d.start);
-    visit({ ...d, line, column: projection ? projection.columnOf(line, column) : column });
+    visit({ ...d, line, column: source.columnOf ? source.columnOf(line, column) : column });
   };
   if (isSheet) {
     for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: false })) visitAt(d, 0);
@@ -28329,6 +28525,7 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
     }
   }
   if (found.length === 0) return res;
+  for (const f of found) f.message = source.restoreNames(f.message);
   const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config, onOff: options.onOff });
   const own = new Set(visit.ruleIds);
   // A dsaf-ignore this pass waived or rejected is not unused, although the main scan (which lists the custom rule as

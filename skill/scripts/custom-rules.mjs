@@ -447,6 +447,7 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
   // `$x` and `@x` are one variable written in Sass or Less spelling (Less is read through its SCSS projection).
   const sassFns = t.name.filter((n) => !n.startsWith("--")).map((n) => compileStarGlob(n.slice(1)));
   const hit = (ref) => (ref.startsWith("--") ? cssFns.some((fn) => fn(ref)) : sassFns.some((fn) => fn(ref.slice(1))));
+  const hits = (text, sassToo) => new Set(tokenRefs(text, sassToo).filter(hit));
   const found = (name) => `${message} (\`${name}\`${replacement ? `; use \`${replacement}\`` : ""})`;
   return defineRule({
     meta,
@@ -455,16 +456,14 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
       if (ctx.filePath !== "" && !inScope(ctx.filePath)) return {};
       return {
         declaration(decl) {
-          const ref = tokenRefs(decl.value, sassFns.length > 0).find(hit);
-          if (ref) ctx.report({ decl, message: found(ref) });
+          for (const ref of hits(decl.value, sassFns.length > 0)) ctx.report({ decl, message: found(ref) });
         },
         element(node) {
           if (cssFns.length === 0 || !node.byBase) return;
           for (const attr of [...node.byBase.keys()].flatMap((name) => attrsOf(node, name))) {
             const textValue = attr.isDynamic ? String(attr.expr ?? "") : attrValue(attr);
             if (!textValue || !textValue.includes("--")) continue;
-            const ref = tokenRefs(textValue, false).find(hit);
-            if (ref) ctx.report({ offset: attr.offset ?? node.start, message: found(ref) });
+            for (const ref of hits(textValue, false)) ctx.report({ offset: attr.offset ?? node.start, message: found(ref) });
           }
         },
       };
@@ -1895,10 +1894,11 @@ function maskStyleBlockNonTargets(src) {
   return chars.join("");
 }
 
+export const CSS_WIDE_KEYWORD_RE = /^(?:inherit|initial|unset|revert(?:-layer)?)$/i;
 /**
  * CSS declarations of a stylesheet (or of the `<style>` blocks of a markup file when `styleBlocks`), for the custom
  * declaration rules of `dsaf hook check`: { property, value, important, line, start (offset), source }. Comments are blanked, strings and
- * parentheses keep their `;`, custom properties, `$`/`@` variable definitions, at-rule headers and the bodies of
+ * parentheses keep their `;`, custom properties, `$`/`@` variable definitions, CSS-wide keywords, at-rule headers and the bodies of
  * keyframes, font-face, @property and @theme are left out, as in the token scan.
  */
 export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {}) {
@@ -1978,7 +1978,7 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
     if (!/^-?[a-zA-Z][a-zA-Z-]*$/.test(prop)) return;
     const rawVal = decl.slice(colon + 1).trim();
     const val = rawVal.replace(/!\s*important\s*$/i, "").trim();
-    if (!val) return;
+    if (!val || CSS_WIDE_KEYWORD_RE.test(val)) return;
     out.push({ property: prop.toLowerCase(), value: val.replace(/\s+/g, " "), important: val !== rawVal, line: declLine, start: start + lead, source: "stylesheet" });
   };
   let interp = 0; // depth inside Sass `#{...}` / Less `@{...}` interpolation, whose braces neither open nor close a block

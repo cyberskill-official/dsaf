@@ -15054,6 +15054,117 @@ export function runSelfTest({
       assert.equal(text("a\nspan\n  --x 1px"), "a,\nspan {\n  --x: 1px;}", "R14-checker-31 elements on lines");
     }
   });
+  section("r14-checker-33", () => {
+    // R14-checker-33: branches of one template condition are never together, so a rule that compares declarations reads each on
+    // its own, in any order; a value in a tag of an output is read too.
+    {
+      const scan = (source) => scanUiContent(source, "a.html", { tier: "all", profile: "strict" }).active;
+      const ids = (source) => scan(source).map((f) => `${f.column} ${f.ruleId.slice(5)}`).sort().join(", ");
+      const focus = (style) => scan(`<button style="${style}">x</button>`).filter((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      const none = "outline: none;";
+      const ring = "outline: 2px solid red;";
+      const cases = [
+        [`{% if a %}${none}{% else %}${ring}{% endif %}`, 1],
+        [`{% if a %}${ring}{% else %}${none}{% endif %}`, 1],
+        ["outline: {% if a %}none{% else %}2px solid red{% endif %}", 1],
+        ["outline: {% if a %}2px solid red{% else %}none{% endif %}", 1],
+        ["outline: <%= a ? 'none' : '2px solid red' %>", 1],
+        ["outline: <%= a ? '2px solid red' : 'none' %>", 1],
+        [`${none}{% if a %}${ring}{% endif %}`, 1],
+        [`{% if a %}{% if b %}${ring}{% else %}${none}{% endif %}{% else %}${ring}{% endif %}`, 1],
+        [`{% if a %}${ring}{% elif b %}${none}{% else %}${ring}{% endif %}`, 1],
+        [`<?php if ($a): ?>${none}<?php else: ?>${ring}<?php endif; ?>`, 1],
+        [`{{#if a}}${none}{{else}}${ring}{{/if}}`, 1],
+        [`{{#a}}${none}{{/a}}{{^a}}${ring}{{/a}}`, 1],
+        [`{% if a %}${none}{% endif %}{% if not a %}${ring}{% endif %}`, 1],
+        [`<?php if ($a): ?>${none}<?php endif; ?> <?php if (!$a): ?>${ring}<?php endif; ?>`, 1],
+        [`{% unless a %}${none}{% endunless %}{% if a %}${ring}{% endif %}`, 1],
+        [`{{#a}}${none}{{/a}}{{#b}}${ring}{{/b}}`, 0],
+        [`{% if a %}${none}${ring}{% else %}${ring}{% endif %}`, 0],
+        [`${none}{% if a %}${ring}{% else %}outline: auto{% endif %}`, 0],
+        [`${none}{% for a in b %}${ring}{% endfor %}`, 0],
+      ];
+      for (const [style, count] of cases) {
+        const found = focus(style);
+        assert.equal(found.length, count, `R14-checker-33 ${style}`);
+        for (const f of found) assert.match(f.message, /^Focus `outline: none` on /, `R14-checker-33 message of ${style}`);
+      }
+      for (const value of ["{% if a %}none{% endif %}", "{% if a %}auto{% else %}none{% endif %}"]) assert.equal(ids(`<div style="outline: ${value}">x</div>`), "", "R14-checker-33 an element without focus");
+      const css = (body) => ids(`<style>${body}</style>`);
+      assert.equal(css(".a { width: {% if a %}100vw{% else %}50%{% endif %}; } .b { color: {% if a %}#111111{% else %}#222222{% endif %} }"), "102 hardcoded-color, 13 no-100vw, 85 hardcoded-color", "R14-checker-33 values in a sheet");
+      assert.match(css(".a:focus { outline: {% if a %}none{% else %}2px solid red{% endif %} }"), /no-outline-none-naked/, "R14-checker-33 a rule in a sheet");
+      assert.doesNotMatch(css(".a:focus { {% if a %}outline: none; box-shadow: 0 0 0 2px var(--r){% else %}outline: 2px solid var(--r){% endif %} }"), /no-outline-none-naked/, "R14-checker-33 replaced in the same branch");
+      assert.equal(css("{% if a %}.a{% if b %}-b{% endif %}, .c { color: #111111 }{% else %}.d { color: red }{% endif %} .e { color: var(--e) }"), "57 hardcoded-color", "R14-checker-33 around rules and in a selector");
+      const colors = (value) => scan(`<p style="color: ${value}">x</p>`).filter((f) => f.ruleId === "dsaf/hardcoded-color").length;
+      assert.deepEqual(
+        ["<%= a ? '#333333' : '#444444' %>", "<?= $a ? '#333333' : '#444444' ?>", "<?php echo '#333333'; ?>", "{{ '#333333' if a else '#444444' }}", "<%= a == '#333333' ? b : c %>", "<%= a ?: '#333333' %>", "<%= f('#333333') %>", "{{ a }}"].map(colors),
+        [2, 2, 1, 2, 0, 0, 0, 0],
+        "R14-checker-33 strings that a tag writes"
+      );
+      assertGrowth("alternatives of a style", (n) => {
+        const source = `<style>${".a { color: {% if a %}var(--a){% else %}var(--b){% endif %} }\n".repeat(n)}</style><p style="${"{% if a %}{% endif %}".repeat(n)}">x</p>`;
+        return () => scan(source);
+      }, 250, 2000);
+    }
+  });
+  section("r14-checker-34", () => {
+    // R14-checker-34: `outline-none` on an element that never gets focus is no finding; one predicate knows, for every syntax,
+    // the attributes that cannot change that. An unknown directive can.
+    {
+      const naked = (file, attrs) => {
+        const tag = `<p ${attrs}>x</p>`;
+        return scanUiContent(file.endsWith(".vue") ? `<template><div>${tag}</div></template>` : tag, file, { tier: "floor" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      };
+      const inert = {
+        "a.astro": ['class:list={["prose outline-none", { on: a }]}', 'class="outline-none" set:html={a}', 'class="outline-none" data-a={b} aria-label={c}'],
+        "a.svelte": ['class="outline-none" class:on={a}', 'class="outline-none" style:color={a}', 'class="outline-none" transition:fade'],
+        "a.component.html": ['class="outline-none" [class.on]="a"', 'class="outline-none" [style.width.px]="a"', 'class="outline-none" [ngClass]="a" *ngIf="b"', 'class="outline-none" [attr.aria-label]="a"'],
+        "a.vue": ['class="outline-none" :class="{ on: a }"', 'class="outline-none" v-bind:style="a" v-if="b"', 'class="outline-none" v-for="a in b" :key="a"'],
+        "a.html": ['class="outline-none" id="a" x-show="b"', 'class="outline-none" x-bind:class="a"'],
+      };
+      const able = {
+        "a.astro": ['class="outline-none" {...rest}', 'class="outline-none" tabindex={a}'],
+        "a.svelte": ['class="outline-none" use:trap', 'class="outline-none" bind:this={el}', 'class="outline-none" {@attach trap}', 'class="outline-none" {...rest}'],
+        "a.component.html": ['class="outline-none" [appFocus]="a"', 'class="outline-none" appFocus', 'class="outline-none" [attr.tabindex]="a"', 'class="outline-none" #el'],
+        "a.vue": ['class="outline-none" v-focus', 'class="outline-none" v-bind="attrs"', 'class="outline-none" :tabindex="0"', 'class="outline-none" ref="el"'],
+        "a.html": ['class="outline-none" x-init="$el.tabIndex = 0"', 'class="outline-none" contenteditable', 'class="outline-none" role="textbox"'],
+      };
+      for (const [table, expected] of [[inert, false], [able, true]]) {
+        for (const [file, list] of Object.entries(table)) for (const attrs of list) assert.equal(naked(file, attrs), expected, `R14-checker-34 ${file}: ${attrs}`);
+      }
+    }
+  });
+  section("r14-checker-35", () => {
+    // R14-checker-35: a custom `token` rule reports each token of a value that is not to be used, once.
+    {
+      const config = { path: join(tmpdir(), "dsaf.config.json"), customRules: [{ id: "custom/old", level: "warn", message: "m", token: { name: ["--old", "--old-*", "$old", "$old-*"] } }] };
+      const names = (source, file) => {
+        const res = scanUiContent(source, file, { tier: "all", config });
+        return [...res.active.filter((f) => f.ruleId === "custom/old").map((f) => /`(.+?)`/.exec(f.message)[1])].join(" ");
+      };
+      try {
+        assert.equal(names('<p style="color: var(--old); background: var(--old-2); margin: var(--old)">x</p>', "a.html"), "--old --old-2", "R14-checker-35 an attribute");
+        assert.equal(names('const A = () => <p style={{ border: "var(--old) var(--old-2)", margin: 0 }}>x</p>;', "a.tsx"), "--old --old-2", "R14-checker-35 a style object");
+      } finally {
+        syncCustomRules(null);
+      }
+    }
+  });
+  section("r14-checker-36", () => {
+    // R14-checker-36: many Lit templates in one file are scanned in time that grows with the file, and each finding, the line in a
+    // message and the unused waivers keep their place.
+    {
+      const text = 'const a = 1;\nconst b = html`<b>x</b>`;\nconst c = html`\n  <p id="a">x</p>\n  <p id="a" class="p-[3px]">x</p>\n  <!-- dsaf-ignore dsaf/no-100vw -- the page is full width here -->\n  <i>x</i>`;\n';
+      const { active } = scanUiContent(text, "a.ts", { tier: "all", profile: "strict", reportUnusedIgnores: true });
+      assert.deepEqual(active.map((f) => `${f.line}:${f.column} ${f.ruleId}`).sort(), ["5:20 dsaf/tailwind-arbitrary", "5:6 dsaf/a11y-no-duplicate-id", "6:3 dsaf/unused-ignore"], "R14-checker-36 places");
+      assert.match(active.find((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").message, /at line 4\)/, "R14-checker-36 the line in a message");
+      assert.match(active.find((f) => f.ruleId === "dsaf/unused-ignore").message, /on line 6\.\.7\)/, "R14-checker-36 an unused waiver");
+      assertGrowth("Lit templates", (n) => {
+        const source = "const a = html`<b class=\"p-2\">x</b>`;\n".repeat(n);
+        return () => scanUiContent(source, "a.ts", { tier: "all" });
+      }, 500, 4000);
+    }
+  });
 
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

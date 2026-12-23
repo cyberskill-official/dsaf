@@ -21,10 +21,10 @@ import {
   evaluateCvdPaletteDistinctness,
   rgbHexString,
 } from "./audit-runtime.mjs";
-import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, projectSourceForms, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
-import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
+import { CSS_WIDE_KEYWORD_RE, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, findOtherTokenUses, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import {
   assertFlagsRespectLocks,
@@ -8898,7 +8898,6 @@ function collectCssTemplateDeclarations(src, ranges, rel, allowJsx, acc) {
   }
 }
 
-const CENSUS_GLOBAL_KW_RE = /^(?:inherit|initial|unset|revert(?:-layer)?)$/i;
 const CENSUS_SINGLE_LENGTH_RE =
   /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|cqw|cqh|cqi|cqb|cqmin|cqmax|ch|ex|cap|ic|lh|rlh)?$/i;
 // Linear validator (avoids catastrophic regex backtracking): accepts space-separated literal lengths with at most one `/`.
@@ -9194,7 +9193,7 @@ function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource 
     const rawVal = decl.slice(colonIdx + 1).trim();
     if (!rawVal) return;
     const val = rawVal.replace(/!\s*important\s*$/i, "").trim();
-    if (!val || CENSUS_GLOBAL_KW_RE.test(val)) return;
+    if (!val || CSS_WIDE_KEYWORD_RE.test(val)) return;
     const propLow = prop.toLowerCase();
     const pos = posOf(declOffset);
     if (acc.declarations && (acc.declFilter === null || acc.declFilter?.has(propLow))) {
@@ -9249,11 +9248,11 @@ function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource 
       addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, pos);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, pos);
+        if (part && !CSS_WIDE_KEYWORD_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, pos);
       }
     } else if (propLow === "transition-timing-function" || propLow === "animation-timing-function") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, pos);
+        if (part && !CSS_WIDE_KEYWORD_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, pos);
       }
     } else if (propLow === "transition" || propLow === "animation") {
       for (const item of splitCssTopLevel(val, ",")) {
@@ -9940,9 +9939,8 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     let commentStripped = null;
     const getCommentStripped = () => {
       if (commentStripped !== null) return commentStripped;
-      const scanSrc = lower.endsWith(".mdx") ? projectMdxAsAstro(raw) : raw;
       commentStripped = stripCommentsPreservingLines(
-        scanSrc,
+        readSource(raw, cf).rendered,
         isStyleSheet ? { filePath: cf, allowJsx: false, isCssOnly: true } : markupOpts
       );
       return commentStripped;
@@ -11270,11 +11268,8 @@ export function scanTarget(targetPath, options = {}) {
     if (typeof raw !== "string") continue;
     const isMdx = /\.mdx$/i.test(cf);
     const rawBeforeMdx = isMdx ? raw : null;
-    // Less is scanned as its SCSS projection: same offsets, `@name` variables read as `$name`.
-    // MDX is projected onto Astro markup (blanking markdown prose/fences while keeping JSX & <style>).
-    if (/\.less$/i.test(cf)) raw = projectLessAsScss(raw).text;
-    else if (isMdx) raw = projectMdxAsAstro(raw);
-    else raw = blankStyleTemplateTags(projectSourceForms(raw, cf)?.text ?? raw, cf);
+    const source = readSource(raw, cf);
+    raw = source.text;
     const rel = st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
@@ -11301,9 +11296,10 @@ export function scanTarget(targetPath, options = {}) {
     const hasCommentHint = isStyle
       ? raw.includes("/*") || (/\.(?:scss|less)$/.test(lowerCf) && raw.includes("//"))
       : raw.includes("/*") || raw.includes("//") || raw.includes("<!--");
-    const commentFreeRaw = hasCommentHint
-      ? stripCommentsPreservingLines(raw, isStyle ? { filePath: rel, allowJsx: false, isCssOnly: true } : markupOpts || {})
-      : raw;
+    const commentFreeRaw = blankStyleTemplateTags(
+      hasCommentHint ? stripCommentsPreservingLines(source.rendered, isStyle ? { filePath: rel, allowJsx: false, isCssOnly: true } : markupOpts || {}) : source.rendered,
+      cf
+    );
     let cachedMarkupSrc = null;
     let cachedMarkupCtx = null;
     const getMarkupCtx = (src) => {

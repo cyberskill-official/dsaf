@@ -321,3 +321,80 @@ test("R14-checker-21: every finding has its column before waivers apply, and a r
     assert.ok(seen.has(key), `${key} was not in the scan`);
   }
 });
+
+test("R14-checker-32: the file scan and the token scan report the same places", () => {
+  // `dsaf hook check` is the file scan with the custom stylesheet rules, `dsaf check` the token scan next to the file scan.
+  // Where they differ, `dsaf check` reports what either of them finds.
+  const differ = {
+    "hardcoded-color/invalid/og-image-response-neighbour.tsx": "the file scan leaves out the image template, the token scan the whole file",
+    "tailwind-arbitrary/invalid/og-image-response-neighbour.tsx": "the same",
+    "hardcoded-color/invalid/sass-literal-in-rule-body.scss": "for the token scan every variable of a Sass file is a token definition, for the file scan not one in a rule",
+  };
+  const customRules = [
+    { id: "custom/declaration", level: "error", message: "m", declaration: { property: ["color", "margin-left", "outline", "padding", "width", "z-index"] } },
+    { id: "custom/token", level: "error", message: "m", token: { name: ["--old", "--old-*", "$old", "$old-*"] } },
+  ];
+  const isCustom = (f) => f.ruleId.startsWith("custom/");
+  const map = "@old: #f0f0f0;\n@map: { primary: #ff0011; width: 3px }\n.m() !important;\n.a { color: @old; width: inherit; .m() !important }";
+  const crafted = {
+    "comments.html": ["{# X #}", "{% comment %}X{% endcomment %}", "{{!-- X --}}", "{{! X }}", "<%# X %>", "<%-- X --%>", "{{/* X */}}", "<?php /* X */ ?>", "{* X *}", "@* X *@", "<#-- X -->"]
+      .map((c) => c.replace("X", '<b class="p-[3px]" style="color: #123456 !important">x</b>')).join("\n"),
+    "blocks.vue": '<template><b>x</b></template>\n<docs>\n<b class="p-[3px]" style="color: #123456">x</b>\n</docs>\n<i18n>{ "a": "#123456" }</i18n>',
+    "keywords.css": ".a { color: inherit; width: unset; margin-left: initial; padding: revert; z-index: revert-layer; outline: Inherit }",
+    "map.less": map,
+    ...Object.fromEntries(["vue", "svelte", "astro"].map((ext) => [`map.${ext}`, `<b>x</b>\n<style lang="less">\n${map}\n</style>`])),
+    "indented.vue": '<template><b>x</b></template>\n<style lang="sass">\n.a\n  color: #123456\n  width: var(--old)\n</style>\n<style lang="stylus">\n.a\n  color #123456\n  width var(--old)\n</style>',
+    "quotes.svelte": "<b style={'color: #123456'} class={'p-[3px]'} style:color={'#123456'}>x</b>",
+    "tags.html": '<b style="color: {% if a %}#111111{% else %}var(--old){% endif %}; width: <%= a ? \'var(--old)\' : \'3px\' %>">x</b>\n<style>\n.a { color: {% if a %}#111111{% else %}#222222{% endif %}; {% if b %}width: var(--old){% endif %} }\n{% if c %}\n.b, .c{{ d }} { margin-left: 3px !important }\n{% endif %}\n</style>',
+  };
+  const root = mkdtempSync(join(tmpdir(), "dsaf-agree-"));
+  const seen = { hook: new Set(), check: new Set() };
+  const results = [];
+  let n = 0;
+  const compare = (name, text, from) => {
+    const dir = join(root, String(n++));
+    mkdirSync(dir);
+    const file = join(dir, name);
+    writeFileSync(file, text);
+    const options = { tier: "all", profile: "strict", config: { path: join(root, "dsaf.config.json"), rules: {}, customRules } };
+    const places = (...scans) => scans.flatMap(({ active, waived }) => [...active, ...waived.map((f) => ({ ...f, isWaived: true }))]);
+    const own = checkFile(file, options);
+    const found = {
+      hook: places(checkFile(file, { ...options, stylesheetCustomRules: true })),
+      check: places(scanTarget(file, options).ciFindings, { active: own.active.filter(isCustom), waived: own.waived.filter(isCustom) }),
+    };
+    for (const scan of ["hook", "check"]) for (const f of found[scan]) seen[scan].add(f.ruleId);
+    results.push({ from, found });
+  };
+  try {
+    for (const [name, text] of Object.entries(crafted)) compare(name, text, name);
+    for (const rule of readdirSync(HERE)) {
+      for (const kind of ["valid", "invalid"]) {
+        const dir = join(HERE, rule, kind);
+        for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+          const ext = /\.(css|scss|less|pcss|html|vue|svelte|astro|[jt]sx)$/.exec(name)?.[1];
+          if (!ext) continue;
+          const text = readFileSync(join(dir, name), "utf8");
+          const from = `${rule}/${kind}/${name}`;
+          compare(name, text, from);
+          // The same source in the other forms that readSource() knows, for the rules of both scans.
+          if (!/^(?:hardcoded-color|important-override|tailwind-arbitrary|waiver-.*)$/.test(rule)) continue;
+          if (/^(?:css|scss|less)$/.test(ext)) compare("a.vue", `<template><b>x</b></template>\n<style${ext === "css" ? "" : ` lang="${ext}"`}>\n${text}\n</style>`, `${from} in a Vue file`);
+          if (ext === "css") compare("a.html", `<b>x</b>\n<style>\n{% if a %}\n${text}\n{% endif %}\n</style>`, `${from} in a template condition`);
+          if (ext === "html") compare("a.html", `{% comment %}\n${text}\n{% endcomment %}`, `${from} in a template comment`);
+        }
+      }
+    }
+    const both = [...seen.hook].filter((id) => seen.check.has(id)).sort();
+    assert.deepEqual(both, ["custom/declaration", "custom/token", "dsaf/hardcoded-color", "dsaf/important-override", "dsaf/tailwind-arbitrary", "dsaf/waiver-malformed", "dsaf/waiver-reason-weak"]);
+    const places = (list) => list.filter((f) => both.includes(f.ruleId)).map((f) => `${f.ruleId}:${f.line}${f.isWaived ? " waived" : ""}`).sort();
+    const faults = results.filter(({ found }) => String(places(found.hook)) !== String(places(found.check)));
+    assert.deepEqual(faults.map((r) => r.from).sort(), Object.keys(differ).sort(), faults.filter((r) => !differ[r.from]).map((r) => `${r.from}\n  hook  ${places(r.found.hook)}\n  check ${places(r.found.check)}`).join("\n"));
+    const at = (name) => places(results.find((r) => r.from === name).found.hook);
+    for (const name of ["comments.html", "blocks.vue", "keywords.css"]) assert.deepEqual(at(name), [], name);
+    for (const name of ["map.vue", "map.svelte", "map.astro"]) assert.deepEqual(at(name), at("map.less").map((p) => p.replace(/\d+$/, (l) => Number(l) + 2)), name);
+    assert.deepEqual(at("tags.html"), ["custom/declaration:3", "custom/declaration:3", "custom/declaration:5", "custom/token:1", "custom/token:3", "dsaf/hardcoded-color:1", "dsaf/hardcoded-color:3", "dsaf/hardcoded-color:3", "dsaf/important-override:5"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

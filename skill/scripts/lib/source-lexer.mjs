@@ -6654,8 +6654,9 @@ function hcInTopLevelVariable(text, start, segStart, filePath) {
     ({ body, lang } = block);
   }
   const from = Math.max(body, segStart);
-  const name = /^less$/i.test(lang) ? /^\s*@[\w-]+\s*:/ : /^\s*\$[\w-]+\s*:/;
-  return name.test(text.slice(from, start)) && hcBraceDepthAt(text, from) === hcBraceDepthAt(text, body);
+  const definition = text.slice(from, start);
+  if (/^less$/i.test(lang)) return /^\s*[$@][\w-]+\s*:/.test(definition); // at any depth, as in a .less file
+  return /^\s*\$[\w-]+\s*:/.test(definition) && hcBraceDepthAt(text, from) === hcBraceDepthAt(text, body);
 }
 function hcColorLiterals(value) {
   const out = [];
