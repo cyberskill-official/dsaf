@@ -6,18 +6,18 @@
  * `gitChangedLines(dir, ref)` lists the lines added or modified since the merge base of `ref` and HEAD, working tree and
  * untracked files included, with a fixed number of git calls whatever the repository size.
  * `classifyFindingsByChangedLines` then sets `scope` on each finding: "changed" and "project" gate, "pre-existing" is
- * reported but does not gate. Which lines changed is only a guess at what a change causes: `openBaseTree` writes out the
- * merge base, the caller scans the touched files there, and `confirmPreExisting` keeps "pre-existing" in a touched file
- * only for a finding that the merge base had too.
+ * reported but does not gate. Which lines changed is only a guess at what a change causes: `confirmPreExisting` has
+ * the caller scan the touched files once more in a view of the checkout as it was at the merge base (lib/base-view.mjs)
+ * and keeps "pre-existing" in a touched file only for a finding that was there too.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertSafeGitRef, isDirectCliEntry, resolveGitRef, runSafeGit } from "./ci-report.mjs";
-import { withLockSources } from "./config.mjs";
+import { gitName, withBaseView } from "./lib/base-view.mjs";
 import { canonPathSimple, decodeSourceBytes, isWithinDirCaseSafe, slashPath } from "./lib/fs-safe.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -148,7 +148,7 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
   const git = (args) => {
     const res = runSafeGit(rootAbs, ["-c", "core.quotePath=false", ...args], { maxBuffer: 256 * 1024 * 1024 });
     if (res.error) throw new Error(`${label} ${ref}: failed to run git (${safeErr(res.error)})`);
-    return { ok: res.status === 0, out: String(res.stdout || ""), err: String(res.stderr || res.stdout || "").trim() };
+    return { ok: res.status === 0, out: gitName(String(res.stdout || "")), err: String(res.stderr || res.stdout || "").trim() };
   };
   const top = git(["rev-parse", "--show-toplevel"]);
   if (!top.ok) {
@@ -174,10 +174,16 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
   // from the submodule's HEAD in-process; git still starts nothing inside the submodule, so uncommitted edits there are
   // not seen.
   const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--relative", "--no-color", "-M", "--ignore-cr-at-eol", "--src-prefix=a/", "--dst-prefix=b/", mergeBase];
+  // The patch comes first: in a partial clone it asks for all the contents it compares in one request, where
+  // --name-status with --ignore-cr-at-eol would start a fetch for each file.
+  const patch = git([...diffArgs, "--unified=0", "--", "."]);
+  if (!patch.ok) {
+    const partial = /promisor|could not fetch/.test(patch.err) ? `; this is a partial clone and DSAF does not use its ssh settings: fetch the contents first with git diff --stat ${mergeBase}` : "";
+    throw new Error(`${label} ${ref}: git diff failed (${safeErr(patch.err)}${partial})`);
+  }
   const ns = git([...diffArgs.slice(0, 1), "-z", "--name-status", ...diffArgs.slice(1), "--", "."]);
   if (!ns.ok) throw new Error(`${label} ${ref}: git diff failed (${safeErr(ns.err)})`);
-  const patch = git([...diffArgs, "--unified=0", "--", "."]);
-  if (!patch.ok) throw new Error(`${label} ${ref}: git diff failed (${safeErr(patch.err)})`);
+  if (/rename detection was skipped/.test(ns.err)) console.error(`${label}: too many files were moved at once for git to match them with their old names; findings in them count as new. Merge the move on its own first.`);
   const untracked = git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
   if (!untracked.ok) throw new Error(`${label} ${ref}: git ls-files failed (${safeErr(untracked.err)})`);
 
@@ -287,126 +293,141 @@ function followLinks(rootReal, relPath) {
   return { links, rel: isWithinDirCaseSafe(rootReal, at) ? posixRel(rootReal, at) : null };
 }
 
-const posixRel = (from, to) => relative(from, to).split(sep).join("/");
+/** The path from one to the other with "/", spelled as git lists it. */
+const posixRel = (from, to) => gitName(relative(from, to).split(sep).join("/"));
 
-/** What a scan can read of a commit: the sources, the token, message and settings files, and no image or font. */
-const BASE_TREE_EXT_RE = /^\.(?:html?|xhtml|css|scss|sass|less|styl|pcss|postcss|[cm]?[jt]sx?|vue|svelte|astro|mdx?|json|ya?ml|hbs|erb|php|twig|cshtml|razor|txt)$/i;
-const BASE_TREE_MAX_FILE_BYTES = 20_000_000;
+const BASE_BATCH_BYTES = 64 * 1024 * 1024;
 
 /**
- * The merge base written to a temporary directory, for a second scan under the rules of this run; null when no touched
- * file has a "pre-existing" finding in `lists`. The files are read with `git cat-file`, which runs no filter, textconv
- * or hook, and links that lead out of the repository are left out. `files` holds the touched files with such findings as
- * absolute paths there (a renamed file under its old name). `close()` removes the directory.
- * ponytail: writes every source file of the repository, a few seconds per 10,000; read them from git on demand if that hurts.
+ * What the paths that differ between the merge base and the working tree were at the merge base, for withBaseView: the
+ * whole repository, not only the scanned directory, because the scan also reads configuration, tokens and stylesheets
+ * beside it. Names git tracks but a sparse checkout left out are not in it: the first scan did not see them either.
  */
-export function openBaseTree(changed, baseDir, lists) {
-  const root = canonPathSimple(changed.repoRoot);
-  const target = canonPathSimple(baseDir);
-  const wanted = new Map();
-  for (const f of lists.flat()) {
-    if (f.scope !== "pre-existing" || wanted.has(f.file)) continue;
-    const rel = findingRel(f, baseDir);
-    if (changed.entryFor(rel)) wanted.set(f.file, changed.baseOf(rel));
-  }
-  if (wanted.size === 0) return null;
+function readBaseEntries(changed, root, target) {
+  const fail = (what, detail = "") => {
+    throw new Error(`--changed-lines ${changed.baseRef}: the merge base cannot be read (${what}${detail && `: ${safeErr(detail)}`})`);
+  };
   const git = (args, opts = {}) => {
     const res = runSafeGit(root, args, { maxBuffer: 1024 * 1024 * 1024, ...opts });
-    if (res.error || res.status !== 0) throw new Error(`--changed-lines ${changed.baseRef}: the merge base cannot be read (git ${args[0]}: ${safeErr(res.error || res.stderr)})`);
+    if (res.error || res.status !== 0) fail(`git ${args[0]}`, res.error || res.stderr);
     return res.stdout;
   };
-  const dir = canonPathSimple(mkdtempSync(join(tmpdir(), "dsaf-base-")));
-  const close = () => rmSync(dir, { recursive: true, force: true });
-  try {
-    mkdirSync(join(dir, ".git")); // marks the repository root for the scan; empty, so git does not use it
-    const blobs = [];
-    const linkBlobs = [];
-    for (const line of git(["ls-tree", "-r", "-l", "-z", "--full-tree", changed.mergeBase]).split("\0")) {
-      const m = /^(\d+) blob ([0-9a-f]+) +(\d+)\t([\s\S]+)$/.exec(line);
-      if (!m || m[4].split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git") || (sep === "\\" && /[\\:]/.test(m[4]))) continue;
-      const file = { id: m[2], size: Number(m[3]), full: join(dir, m[4]) };
-      if (m[1] === "120000") linkBlobs.push(file);
-      else if (file.size <= BASE_TREE_MAX_FILE_BYTES) blobs.push(file);
-      mkdirSync(dirname(file.full), { recursive: true });
-    }
-    const readBlobs = (list, each) => {
-      for (let i = 0; i < list.length; ) {
-        const part = [];
-        for (let bytes = 0; i < list.length && (part.length === 0 || bytes + list[i].size < 64 * 1024 * 1024); i++) {
-          part.push(list[i]);
-          bytes += list[i].size;
-        }
-        const out = git(["cat-file", "--batch"], { encoding: null, input: part.map((b) => `${b.id}\n`).join("") });
-        let at = 0;
-        for (const b of part) {
-          const start = out.indexOf(10, at) + 1;
-          if (!/ blob \d+$/.test(out.toString("latin1", at, start - 1))) throw new Error(`--changed-lines ${changed.baseRef}: the merge base cannot be read (object ${b.id} is missing; a partial clone needs the full history)`);
-          each(b, out.subarray(start, start + b.size));
-          at = start + b.size + 1;
-        }
-      }
-    };
-    const linked = new Set(); // read under the name of the link, so whatever its own extension
-    readBlobs(linkBlobs, (b, bytes) => {
-      const to = resolve(dirname(b.full), bytes.toString("utf8"));
-      if (!isWithinDirCaseSafe(dir, to)) return;
-      linked.add(to);
-      try {
-        symlinkSync(relative(dirname(b.full), to), b.full);
-      } catch {} // Windows without the right to make links: the base has no such file, so its findings gate
-    });
-    readBlobs(blobs.filter((b) => linked.has(b.full) || BASE_TREE_EXT_RE.test(extname(b.full))), (b, bytes) => writeFileSync(b.full, bytes));
-  } catch (err) {
-    close();
-    throw err;
+  const entries = new Map();
+  const blobs = [];
+  const raw = git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty", changed.mergeBase, "--"]).split("\0");
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const m = /^:(\d+) (\d+) ([0-9a-f]+) /.exec(raw[i]);
+    if (!m) fail("git diff", "unexpected output");
+    const path = gitName(raw[i + 1]);
+    // Names no checkout would write can be in a tree made by hand: a directory listing with ".." in it never ends.
+    if (/(?:^|\/)(?:\.{0,2}|\.git)(?:\/|$)/i.test(path) || (sep === "\\" && path.includes("\\"))) continue;
+    if (m[1] === "160000" && m[2] === "160000") continue; // a moved submodule: its files count as changed anyway
+    if (m[2] !== "000000" && !lstatSync(join(root, raw[i + 1]), { throwIfNoEntry: false })) continue; // left out by a sparse checkout
+    const type = m[1] === "120000" ? "link" : "file";
+    entries.set(path, m[1] === "000000" || m[1] === "160000" ? null : { type, id: m[3] });
+    if (entries.get(path)) blobs.push(entries.get(path));
   }
-  /** The path in the base tree for a path of the repository; another path stays as it is. */
-  const map = (p) => {
-    const real = canonPathSimple(p);
-    return isWithinDirCaseSafe(root, real) ? join(dir, relative(root, real)) : p;
+  for (const p of git(["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")) {
+    const path = gitName(p.replace(/\/$/, ""));
+    if (path && !entries.has(path)) entries.set(path, null); // one that is there was only taken out of the index
+  }
+  if (blobs.length === 0) return entries;
+
+  // In a partial clone, get what is missing first: `git diff` asks for all it will compare in one request, where
+  // `cat-file` would start a fetch for each object. gitChangedLines did that for the scanned directory; this one is for
+  // the files beside it, and its result is not needed. ponytail: above 500 files it asks for the whole diff (argv limit).
+  const beside = [...entries].filter(([path, e]) => e && !isWithinDirCaseSafe(target, join(root, path))).map(([path]) => `:(top,literal)${path}`);
+  if (beside.length > 0 && runSafeGit(root, ["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.promisor)$"]).status === 0) {
+    git(["diff", "--shortstat", "--no-renames", "--ignore-submodules=dirty", changed.mergeBase, "--", ...(beside.length > 500 ? [] : beside)]);
+  }
+  const sizes = git(["cat-file", "--batch-check"], { input: blobs.map((b) => `${b.id}\n`).join("") }).split("\n");
+  const missing = sizes.filter((l) => l.endsWith(" missing")).length;
+  if (missing > 0) fail(`${missing} object(s) of the changed files are missing from this clone`);
+  blobs.forEach((b, i) => (b.size = Number(sizes[i].split(" ")[2])));
+  const load = (list) => {
+    const out = git(["cat-file", "--batch"], { encoding: null, input: list.map((b) => `${b.id}\n`).join("") });
+    let at = 0;
+    for (const b of list) {
+      const start = out.indexOf(10, at) + 1;
+      b.bytes = out.subarray(start, start + b.size);
+      at = start + b.size + 1;
+    }
   };
-  return {
-    dir: join(dir, relative(root, target)),
-    files: new Set([...wanted].flatMap(([file, b]) => [b.path, posixRel(baseDir, resolve(baseDir, file))].map((p) => join(dir, relative(root, target), p)))),
-    map,
-    /** --ds-css for the second scan: each file as it was, or as it is when the merge base had none (a package). */
-    dsCss: (list) => {
-      if (!list) return list;
-      return [list].flat().flatMap((p) => String(p).split(",")).map((p) => {
-        const now = [baseDir, "."].map((d) => resolve(d, p.trim())).find((x) => existsSync(x)) || resolve(baseDir, p.trim());
-        return existsSync(map(now)) ? map(now) : now;
-      });
-    },
-    config: (cfg) => (cfg?.path ? withLockSources({ ...cfg, path: map(cfg.path) }, cfg) : cfg),
-    close,
-  };
+  // Read when the scan first asks, together with the ones that follow: most changed files are read, large images are not.
+  blobs.forEach((b, i) => {
+    b.read = () => {
+      if (!b.bytes) {
+        const part = [b];
+        for (let bytes = b.size, k = i + 1; k < blobs.length && bytes + blobs[k].size <= BASE_BATCH_BYTES; k++) {
+          if (blobs[k].bytes || blobs[k].size > 1_000_000) continue;
+          part.push(blobs[k]);
+          bytes += blobs[k].size;
+        }
+        load(part);
+      }
+      return b.bytes;
+    };
+  });
+  return entries;
 }
 
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
 
 /**
- * Compare the "pre-existing" findings of `findings` in touched files with `baseFindings`, what the same scan reports in
- * `base` (openBaseTree): one stays "pre-existing" only when the merge base had a finding of the same rule on the line it
- * comes from, at the same tier or a more severe one. Each base finding answers for one finding. The others become "changed".
+ * Which lines changed is only a guess at what a change causes. So the merge base decides about the "pre-existing" findings
+ * of `lists` in files the diff touches: `scan` runs once more, in a view of the checkout as it was (lib/base-view.mjs),
+ * and one stays "pre-existing" only when that run has a finding of the same rule on the line it comes from, at the same
+ * tier or a more severe one. Each finding of the merge base answers for one finding. The others become "changed".
+ *
+ * `scan({ files, was, wanted })` returns the findings with `file` relative to `baseDir`, one list for each of `lists`.
+ * `files.has(absPath)`: the files to scan, under the names they had (`every` is given these relative to `baseDir`); `was(path)`: the name an input file (DESIGN.md, a
+ * --ds-css stylesheet) had, or null when there was none; `wanted`: the findings in question. It must be synchronous and
+ * must not start workers. It is not called when there is nothing to confirm.
  */
-export function confirmPreExisting(findings, baseFindings, changed, baseDir, base) {
+export function confirmPreExisting(changed, baseDir, lists, scan) {
+  const dir = resolve(baseDir);
+  const root = canonPathSimple(changed.repoRoot);
+  const target = canonPathSimple(baseDir);
+  const wanted = lists.map((list) => list.filter((f) => f.scope === "pre-existing" && changed.entryFor(findingRel(f, baseDir))));
+  if (wanted.every((list) => list.length === 0)) return;
+  const names = new Set(wanted.flat().flatMap((f) => [findingRel(f, baseDir), changed.baseOf(findingRel(f, baseDir)).path]));
+  const scanBase = (input) => {
+    try {
+      return scan(input);
+    } catch (err) {
+      throw new Error(`--changed-lines ${changed.baseRef}: the scan of the merge base failed: ${safeErr(err)}`);
+    }
+  };
   const lineOf = (f) => (Number.isInteger(Number(f.line)) && Number(f.line) >= 1 ? Number(f.line) : 0);
-  const had = new Map();
-  for (const f of baseFindings) {
-    const key = `${posixRel(base.dir, canonPathSimple(resolve(base.dir, String(f.file || ""))))}\0${f.ruleId}\0${lineOf(f)}`;
-    had.set(key, [...(had.get(key) || []), TIER_RANK[f.tier] ?? 9]);
-  }
-  for (const f of findings) {
-    if (f.scope !== "pre-existing") continue;
-    const rel = findingRel(f, baseDir);
-    if (!changed.entryFor(rel)) continue;
-    const from = changed.baseOf(rel);
-    const tiers = had.get(`${from.path}\0${f.ruleId}\0${lineOf(f) && from.line(lineOf(f))}`) || [];
-    // The least severe one that is severe enough, so that a more severe one is left for a more severe finding.
-    const rank = Math.max(...tiers.filter((t) => t <= (TIER_RANK[f.tier] ?? 9)));
-    if (rank >= 0) tiers.splice(tiers.indexOf(rank), 1);
-    else f.scope = "changed";
-  }
+  const had = withBaseView(root, readBaseEntries(changed, root, target), () => {
+    const results = scanBase({
+      wanted: wanted.flat(),
+      files: { has: (abs) => names.has(posixRel(dir, abs)), every: (test) => [...names].every(test) },
+      was: (p) => {
+        const now = [baseDir, "."].map((d) => resolve(d, String(p).trim()));
+        const from = now.map((x) => changed.files.get(posixRel(target, canonPathSimple(x)))?.from).filter(Boolean).map((x) => join(dir, x));
+        return [...now, ...from].find((x) => existsSync(x)) || null;
+      },
+    });
+    return results.map((list) => {
+      const tiers = new Map();
+      for (const f of list) {
+        const key = `${posixRel(target, canonPathSimple(resolve(target, String(f.file || ""))))}\0${f.ruleId}\0${lineOf(f)}`;
+        tiers.set(key, [...(tiers.get(key) || []), TIER_RANK[f.tier] ?? 9]);
+      }
+      return tiers;
+    });
+  });
+  wanted.forEach((list, i) => {
+    for (const f of list) {
+      const from = changed.baseOf(findingRel(f, baseDir));
+      const tiers = had[i].get(`${from.path}\0${f.ruleId}\0${lineOf(f) && from.line(lineOf(f))}`) || [];
+      // The least severe one that is severe enough, so that a more severe one is left for a more severe finding.
+      const rank = Math.max(...tiers.filter((t) => t <= (TIER_RANK[f.tier] ?? 9)));
+      if (rank >= 0) tiers.splice(tiers.indexOf(rank), 1);
+      else f.scope = "changed";
+    }
+  });
 }
 
 /** Longest span, in lines, given to one element or declaration. */
@@ -444,10 +465,29 @@ function declEndIdx(src, idx, lastIdx, stylesheet) {
   return lastIdx;
 }
 
+// Line index where the comment that line idx is part of ends, when the line holds nothing else; else -1. A finding there
+// is about the comment (an unused or rejected `dsaf-ignore`), not about the code below it.
+function commentEndIdx(src, idx, lastIdx) {
+  const m = /^\s*(?:(\/\/)|\{?\s*(<!--|\/\*))/.exec(src[idx]);
+  if (m?.[1]) return idx;
+  const close = m?.[2] === "/*" ? "*/" : "-->";
+  if (!m) {
+    // In the middle of a markup comment that starts above?
+    let k = idx - 1;
+    while (k >= Math.max(0, idx - SPAN_MAX_LINES + 1) && !src[k].includes("<!--") && !src[k].includes("-->")) k--;
+    if (k < 0 || src[k].lastIndexOf("<!--") <= src[k].lastIndexOf("-->")) return -1;
+  }
+  for (let i = idx, from = m ? m[0].length : 0; i <= lastIdx; i++, from = 0) {
+    const at = src[i].indexOf(close, from);
+    if (at !== -1) return i > idx || /^\s*\}?\s*$/.test(src[i].slice(at + close.length)) ? i : -1;
+  }
+  return -1;
+}
+
 /**
  * The 1-based line span [first, last] of the element or declaration a finding at `line` is about, from the source
  * lines `src`. In markup or script: from the opening tag on that line (the one at or before `column` when given) to its
- * closing `>`; a finding on a line inside a multi-line opening tag spans that whole tag. Otherwise, and in stylesheets:
+ * closing `>`; a finding on a line inside a multi-line opening tag spans that whole tag; on a comment, to its end. Otherwise, and in stylesheets:
  * to the `;` or `}` that ends the declaration. At most SPAN_MAX_LINES lines; an unclosed construct takes the whole
  * window, so a doubtful finding near a change gates.
  */
@@ -455,6 +495,8 @@ export function findingLineSpan(src, line, { column, stylesheet = false } = {}) 
   const idx = line - 1;
   if (!Array.isArray(src) || idx < 0 || idx >= src.length) return [line, line];
   const lastIdx = Math.min(src.length - 1, idx + SPAN_MAX_LINES - 1);
+  const commentEnd = commentEndIdx(src, idx, lastIdx);
+  if (commentEnd !== -1) return [line, commentEnd + 1];
   if (!stylesheet) {
     const starts = [...src[idx].matchAll(/<[A-Za-z]/g)].map((m) => m.index);
     if (starts.length > 0) {
@@ -910,6 +952,10 @@ export function runSelfTest() {
   const css = [".a {", "  outline:", "    none;", "  color: red; }", ".b { color: 'x;y' }"];
   assert.deepEqual(findingLineSpan(css, 2, { stylesheet: true }), [2, 3], "a declaration spans to its ';'");
   assert.deepEqual(findingLineSpan(css, 4, { stylesheet: true }), [4, 4]);
+  // R14-gate-32: a finding on a comment is about the comment, not about the 40 lines below it.
+  const notes = ["<!-- dsaf-ignore x -- y -->", "<p>a</p>", "<!-- dsaf-ignore x --", "  <b> y", "-->", "{/* dsaf-ignore x */}", "// dsaf-ignore x", "text", "/* a */ color: red", "--x: 1;", "<!-- a --> <img", ">"];
+  for (const [line, last] of [[1, 1], [3, 5], [4, 5], [6, 6], [7, 7], [9, 10], [11, 12]]) assert.deepEqual(findingLineSpan(notes, line), [line, last], `R14-gate-32: line ${line}`);
+  assert.deepEqual(findingLineSpan(["/* dsaf-ignore x", " y */", "a {", "b", "c: d;"], 1, { stylesheet: true }), [1, 2], "R14-gate-32: a stylesheet comment");
   assert.deepEqual(findingLineSpan(css, 5, { stylesheet: true }), [5, 5], "a ';' inside a string does not end it");
   assert.deepEqual(findingLineSpan(["<img", ...Array(60).fill('  a="1"')], 1), [1, SPAN_MAX_LINES], "an unclosed tag takes the whole window");
   assert.equal(unquoteGitPathExact(" plain "), " plain ");

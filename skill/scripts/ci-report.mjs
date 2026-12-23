@@ -66,7 +66,7 @@ const GIT_SAFE_CONFIG = [
   "diff.algorithm=myers",
   "diff.indentHeuristic=true",
   "diff.renames=true",
-  "diff.renameLimit=1000",
+  "diff.renameLimit=5000", // about 15 seconds at the limit; without one, 20,000 moved files take minutes
   "diff.noprefix=false",
   "diff.mnemonicPrefix=false",
   "diff.srcPrefix=a/",
@@ -176,6 +176,8 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   childEnv.GIT_CONFIG_GLOBAL = GIT_NULL_DEV;
   childEnv.GIT_TERMINAL_PROMPT = "0";
   childEnv.GIT_OPTIONAL_LOCKS = "0";
+  // In a partial clone `cat-file` starts a fetch for each object that is missing (changed-lines.mjs gets them in one).
+  if (subCmd === "cat-file") childEnv.GIT_NO_LAZY_FETCH = "1";
   const base = ["-C", absDir, "--no-pager"];
   for (const kv of GIT_SAFE_CONFIG) base.push("-c", kv);
   for (const sd of inheritedSafeDirectories(callerEnv)) base.push("-c", `safe.directory=${sd}`);

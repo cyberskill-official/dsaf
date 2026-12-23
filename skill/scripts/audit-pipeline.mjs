@@ -34,7 +34,7 @@ import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
-import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, openBaseTree, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
+import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc } from "./audit-diff.mjs";
@@ -1197,7 +1197,7 @@ export function runAuditPipeline(optsArg = {}) {
         }
       } catch {}
     }
-    const personaLoaded = loadOrGeneratePersonas(target, recon);
+    const personaLoaded = opts.onlyFiles ? { source: "", list: [] } : loadOrGeneratePersonas(target, recon); // they label findings, they make none
 
     if (outDir) {
       writeValidatedOutputFile(join(outDir, "recon.json"), JSON.stringify(recon, null, 2) + "\n", { label: "--out/recon.json", rootDirs: outGuardRoots });
@@ -1546,6 +1546,7 @@ export function runAuditPipeline(optsArg = {}) {
       rawFindings.push(tf);
     }
 
+    const hookOnly = new Set(); // findings of the per-file rules that no other phase has reported
     for (const hf of hookActive) {
       if (hf.ruleId === "dsaf/unused-ignore" && tokenHandledLocs.has(`${hf.file}:${hf.line}:${hf.targetRuleId || ""}`)) {
         continue;
@@ -1560,6 +1561,7 @@ export function runAuditPipeline(optsArg = {}) {
         continue;
       }
       rawFindings.push(hf);
+      hookOnly.add(hf);
     }
 
     let waivedFloor = 0;
@@ -1730,6 +1732,9 @@ export function runAuditPipeline(optsArg = {}) {
     // Receipt drift, stale provenance, manifest coverage: doctor's checks as findings (nothing when their files are absent).
     rawFindings.push(...integrityFindings(target, { scope: normScope || undefined, config: opts.config || null }));
 
+    const phaseKey = (f) => `${f.ruleId}\0${f.file}\0${f.line}`;
+    const otherPhaseKeys = changedLineMap ? new Set(rawFindings.filter((f) => !hookOnly.has(f)).map(phaseKey)) : null;
+
     // ponytail: library default "strict" (every Floor rule plus axe best-practice rules); the CLI passes --profile (default wcag22-aa).
     const cfg = opts.config || null;
     const gateProfile = opts.profile || cfg?.profile || opts.defaultProfile || "strict";
@@ -1795,33 +1800,37 @@ export function runAuditPipeline(optsArg = {}) {
       classifyFindingsByChangedLines(rawFindingsWithPersonas, changedLineMap, target, {
         isProjectFinding: (f) => rtKeys.has(rtKey(f)),
       });
-      const base = openBaseTree(changedLineMap, target, [rawFindingsWithPersonas]);
-      if (base) {
-        try {
-          const inScope = normScope && [...base.files].every((f) => isSameOrUnder(join(base.dir, normScope), f));
-          const was = runAuditPipeline({
-            target: base.dir,
-            config: base.config(cfg),
-            profile: opts.profile,
-            defaultProfile: opts.defaultProfile,
-            ruleSet: opts.ruleSet,
-            maxFileBytes: opts.maxFileBytes,
-            maxFileSize: opts.maxFileSize,
-            gateVendored: opts.gateVendored,
-            reportUnusedIgnores: reportUnused,
-            includeDemos: opts.includeDemos,
-            rtl: opts.rtl,
-            jobs: opts.jobs,
-            dsCss: base.dsCss(normalizedDsCss),
-            ...(opts.designMdPath ? { designMdPath: base.map(opts.designMdPath) } : {}),
-            ...(inScope ? { scope: normScope } : {}),
-            onlyFiles: base.files,
-          });
-          confirmPreExisting(rawFindingsWithPersonas, was.ciFindings, changedLineMap, target, base);
-        } finally {
-          base.close();
+      confirmPreExisting(changedLineMap, target, [rawFindingsWithPersonas], ({ files, was, wanted }) => {
+        const dsCss = normalizedDsCss.flatMap((p) => p.split(",")).map((p) => was(p) || was(resolve(scopedDir, p.trim()))).filter(Boolean);
+        const dir = files.every((name) => isSameOrUnder(scopedDir, resolve(target, name))) ? scopedDir : target; // a file moved into --scope
+        // Most findings come from the per-file rules alone. Then the phases that read the whole repository stay out of it.
+        // (An unused ignore is reported when no phase uses it, so it needs them all.)
+        if (!wanted.some((f) => f.ruleId === "dsaf/unused-ignore" || otherPhaseKeys.has(phaseKey(f)))) {
+          const { precollectedFiles: _walk, readText: _cache, ...options } = hookOptions;
+          const old = checkTarget(dir, { ...options, dsCss, onlyFiles: files, jobs: 1, cacheDir: null, vendoredDetectOnly: false });
+          return [old.active.map((f) => ({ ...f, file: relative(target, resolve(dir, String(f.file))) }))];
         }
-      }
+        const designMdPath = opts.designMdPath && was(resolve(opts.designMdPath));
+        const old = runAuditPipeline({
+          target,
+          config: cfg,
+          profile: opts.profile,
+          defaultProfile: opts.defaultProfile,
+          ruleSet: opts.ruleSet,
+          maxFileBytes: opts.maxFileBytes,
+          maxFileSize: opts.maxFileSize,
+          gateVendored: opts.gateVendored,
+          reportUnusedIgnores: reportUnused,
+          includeDemos: opts.includeDemos,
+          rtl: opts.rtl,
+          jobs: 1,
+          dsCss,
+          ...(designMdPath ? { designMdPath } : {}),
+          ...(dir === target ? {} : { scope: normScope }),
+          onlyFiles: files,
+        });
+        return [old.ciFindings];
+      });
     }
     const isGating = (f) => f.scope !== "pre-existing";
 

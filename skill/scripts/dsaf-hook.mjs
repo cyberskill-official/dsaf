@@ -30463,27 +30463,23 @@ export function judgeTarget(absTarget, { tier, failOn, reportUnusedIgnores = fal
     counts.finish += policyChanges.length;
     cl.classifyFindingsByChangedLines(result.active, map, baseDir);
     cl.classifyFindingsByChangedLines(unusedIgnores, map, baseDir);
-    const base = cl.openBaseTree(map, baseDir, [result.active, unusedIgnores]);
-    if (base) {
-      try {
-        const target = baseDir === absTarget ? base.dir : [...base.files][0];
-        const was = checkTarget(target, {
-          ...scan,
-          tier: analysisTier,
-          reportUnusedIgnores,
-          config: base.config(config),
-          stylesheetCustomRules: true,
-          dsCss: base.dsCss(scan.dsCss),
-          onlyFiles: base.files,
-          jobs: 1,
-          cacheDir: null,
-        });
-        cl.confirmPreExisting(result.active, was.active, map, baseDir, base);
-        cl.confirmPreExisting(unusedIgnores, was.unusedIgnores, map, baseDir, base);
-      } finally {
-        base.close();
-      }
-    }
+    cl.confirmPreExisting(map, baseDir, [result.active, unusedIgnores], ({ files, was }) => {
+      const target = baseDir === absTarget ? absTarget : was(absTarget);
+      if (!target) return [[], []]; // the scanned file is new, or was no file DSAF reads
+      const old = checkTarget(target, {
+        ...scan,
+        tier: analysisTier,
+        reportUnusedIgnores,
+        config,
+        stylesheetCustomRules: true,
+        dsCss: scan.dsCss && [scan.dsCss].flat().flatMap((p) => String(p).split(",")).map(was).filter(Boolean),
+        onlyFiles: baseDir === absTarget ? files : null,
+        jobs: 1,
+        cacheDir: null,
+      });
+      const fromBaseDir = (f) => ({ ...f, file: baseDir === absTarget ? f.file : relative(baseDir, resolve(dirname(target), String(f.file))) });
+      return [old.active.map(fromBaseDir), old.unusedIgnores.map(fromBaseDir)];
+    });
     const pre = cl.preExistingTierCounts(result.active);
     gateCounts = { floor: counts.floor - pre.floor, reflex: counts.reflex - pre.reflex, finish: counts.finish - pre.finish };
     changedLinesSummary = cl.summarizeChangedLines(result.active, map);

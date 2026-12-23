@@ -54,7 +54,7 @@ Opt-in conditions operate independently of `--fail-on`: passing `--fail-on none`
 
 Passing `--finding-baseline` without `--scope-new` still fails on baselined `Floor` findings under `--fail-on floor`. To gate strictly on newly introduced findings, pass `--finding-baseline <file> --scope-new --fail-on-new` ([Continuous Integration Recipes](ci-recipes.md)).
 
-With `--changed-lines <git-ref>` (`check`, `audit`), findings on lines the change did not touch, and that the merge base had too, are marked `pre-existing` and do not count toward `--fail-on`, `--fail-on-unused-ignores` or `--fail-on-new`; project-level findings still count. The mode exits `2` before scanning when the target is not in a Git work tree, the reference is unknown or names two different commits (a tag and a branch of one name), or the clone is too shallow to reach the merge base ([Changed-lines gating](cli-reference.md#changed-lines-gating)).
+With `--changed-lines <git-ref>` (`check`, `audit`, `hook check`), findings on lines the change did not touch, and that the merge base had too, are marked `pre-existing` and do not count toward `--fail-on`, `--fail-on-unused-ignores` or `--fail-on-new`; project-level findings still count. The mode exits `2` before scanning when the target is not in a Git work tree, the reference is unknown or names two different commits (a tag and a branch of one name), the clone is too shallow to reach the merge base, or a partial clone cannot fetch the old contents of the changed files ([Changed-lines gating](cli-reference.md#changed-lines-gating)).
 
 A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` matching `main`, `master`, or `release/...`), and on pull requests into such a branch (`GITHUB_BASE_REF`).
 
@@ -176,9 +176,9 @@ A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, 
 | Expired entry in `.dsaf/waivers.json` | — | `0` (`dsaf/waiver-expired` Reflex); `1` with `--fail-on reflex` |
 | Unparseable token JSON | — | `3` (`dsaf tokens`: `3`) |
 | `--changed HEAD` on a `logic-only` diff | — | `0` (classifies diff without skipping files) |
-| `--changed-lines main` with Floor findings only on untouched lines | Not applicable | `0` (findings reported as `pre-existing`) |
-| `--changed-lines main` with a Floor finding on an added line | Not applicable | `1` |
-| `--changed-lines` outside a Git work tree, with an unknown or ambiguous reference, or without a reachable merge base | Not applicable | `2` |
+| `--changed-lines main` with Floor findings only on untouched lines | `0` (findings reported as `pre-existing`) | `0` (findings reported as `pre-existing`) |
+| `--changed-lines main` with a Floor finding on an added line | `1` | `1` |
+| `--changed-lines` outside a Git work tree, with an unknown or ambiguous reference, or without a reachable merge base | `2` | `2` |
 | `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`status: "soft_skip"`) (`dsaf runtime`: `2`) |
 
 ## 8. Handling exit codes in shell scripts

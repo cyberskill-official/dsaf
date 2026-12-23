@@ -7,10 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { withBaseView } from "./lib/base-view.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
@@ -22,7 +23,7 @@ import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
 import { buildFindingKey, writeFindingBaseline } from "./audit-diff.mjs";
-import { gitChangedLines, openBaseTree, policyChangeFindings } from "./changed-lines.mjs";
+import { gitChangedLines, policyChangeFindings } from "./changed-lines.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -2690,6 +2691,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     selfTestRuntimeChild(join(scratch, "r14-runtime"), { buildRuntimeArgs });
     selfTestGateNotices(join(scratch, "r14-notices"));
     selfTestMergeBase(join(scratch, "r14-base"));
+    selfTestBaseView(join(scratch, "r14-view"));
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5 + changed-lines)");
@@ -3179,6 +3181,230 @@ module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch }
 }
 
 /**
+ * The scan of the merge base reads the checkout with only the touched paths as they were (lib/base-view.mjs): what git
+ * does not track is there, nothing is written, and a partial clone is asked for the touched files only, in one request.
+ */
+function selfTestBaseView(root) {
+  const scripts = dirname(fileURLToPath(import.meta.url));
+  mkdirSync(root, { recursive: true });
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const page = (...body) => `<!doctype html><html lang="en"><head><title>t</title></head><body><main>\n${body.join("\n")}\n</main></body></html>\n`;
+  const BAD = '<img src="a.png">';
+  const LINES = Array.from({ length: 12 }, (_, i) => `<p>${i}</p>`);
+  const git = (dir, ...args) => {
+    const res = spawnSync("git", ["-C", dir, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", ...args], { encoding: "utf8", env });
+    assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  const write = (dir, files) => {
+    for (const [rel, text] of Object.entries(files)) mkdirSync(dirname(join(dir, rel)), { recursive: true }), writeFileSync(join(dir, rel), text);
+  };
+  /** A repository with `files` on main and the result of `change(dir)` committed on the branch pr. */
+  const repoOf = (name, files, change) => {
+    const dir = join(root, name);
+    write(dir, files);
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "add", "-A"), git(dir, "commit", "-qm", "init"), git(dir, "checkout", "-q", "-b", "pr");
+    change(dir);
+    git(dir, "add", "-A"), git(dir, "commit", "-qm", "pr");
+    return dir;
+  };
+  const run = (dir, script, args, extra = {}) => spawnSync(process.execPath, [join(scripts, script), ...args], { cwd: dir, encoding: "utf8", env: { ...env, ...extra }, maxBuffer: 64 * 1024 * 1024 });
+  /** Runs `check` and `hook check`; returns the scope of every finding of `rule` as "file:line scope". */
+  const both = (dir, id, rule, want, { args = [], only = "" } = {}) => {
+    for (const [name, script, cmd] of [["check", "audit-pipeline.mjs", [dir]], ["hook check", "dsaf-hook.mjs", ["check", dir]]]) {
+      if (only && name !== only) continue;
+      const res = run(dir, script, [...cmd, "--json", "--changed-lines", "main", ...(name === "check" ? args : [])]);
+      assert.equal(res.status, 0, `${id} ${name}: ${res.stderr}${res.stdout.slice(0, 2000)}`);
+      const doc = JSON.parse(res.stdout);
+      assert.deepEqual((doc.ciFindings || doc.active).filter((f) => f.ruleId === rule).map((f) => `${f.file}:${f.line} ${f.scope}`), want, `${id} ${name}`);
+    }
+  };
+  const insertFirst = (rel) => (dir) => write(dir, { [rel]: readFileSync(join(dir, rel), "utf8").replace("<main>\n", "<main>\n<p>new</p>\n") });
+
+  // R14-gate-33: stylesheets that git ignores give the merge base the same context as the checkout.
+  const css = "a { margin: 0; }\nb { margin: 0; }\nc { margin: 0; }\n.q { transition: opacity 300ms ease; }\n";
+  const ds = ":root { --color-primary: #123456; --color-surface: #ffffff; --duration-fast: 100ms; --ease-out: ease; }\n";
+  const tsx = (first) => `export const A = () => (\n  <div className="p-2">\n    <p>${first}</p>\n    <p>2</p>\n    <p>3</p>\n    <p className="bg-blue-500">x</p>\n  </div>\n);\n`;
+  const ctx = repoOf(
+    "ignored",
+    { "package.json": '{"name":"x"}', "dsaf.config.json": '{"rules":{"dsaf/no-spectral-tailwind-color":"error"}}', ".gitignore": "node_modules\nsrc/tokens.css\n", "src/a.css": css, "src/A.tsx": tsx("1"), "src/tokens.css": ds, "node_modules/@acme/ui-kit/dist/t.css": ds },
+    (dir) => write(dir, { "src/a.css": css.replace("a { margin: 0; }", "a { margin: 1px; }"), "src/A.tsx": tsx("11") })
+  );
+  both(ctx, "R14-gate-33 installed design system", "dsaf/no-spectral-tailwind-color", ["src/A.tsx:6 pre-existing"]);
+  both(ctx, "R14-gate-33 generated tokens", "dsaf/motion-raw-timing", ["src/a.css:4 pre-existing"], { only: "check" });
+
+  // R14-gate-34: the file --design-md names is new, or had another name.
+  const md = "---\nname: X\ncolors:\n  primary: \"#123456\"\n---\n# X\n\n## Overview\nText.\n";
+  for (const [name, from] of [["added", null], ["renamed", "OLD.md"]]) {
+    const dir = repoOf(`design-${name}`, { "package.json": "{}", "p.html": page(...LINES, BAD), ...(from ? { [from]: md } : {}) }, (d) => {
+      insertFirst("p.html")(d);
+      if (from) git(d, "mv", from, "DESIGN.md");
+      else write(d, { "DESIGN.md": md });
+    });
+    both(dir, `R14-gate-34 DESIGN.md ${name}`, "dsaf/a11y-image-alt", ["p.html:15 pre-existing"], { args: ["--design-md", "DESIGN.md"] });
+  }
+
+  // Both options are found where the first scan finds them: --design-md from the current directory, --ds-css from --scope.
+  const flags = repoOf("flags", { "package.json": "{}", "app/package.json": "{}", "app/DESIGN.md": "---\na: [\n---\n", "app/src/ds.css": ds, "app/src/a.css": `${css}.r { color: #ff00aa; }\n` }, (dir) => {
+    write(dir, { "DESIGN.md": md, "app/src/a.css": `${css.replace("a { margin: 0; }", "a { margin: 1px; }")}.r { color: #ff00aa; }\n` });
+  });
+  const flagRun = run(flags, "audit-pipeline.mjs", ["app", "--scope", "src", "--ds-css", "ds.css", "--design-md", "DESIGN.md", "--json", "--changed-lines", "main"]);
+  assert.equal(flagRun.status, 0, `R14-gate-34 flags: ${flagRun.stderr}`);
+  assert.deepEqual(JSON.parse(flagRun.stdout).ciFindings.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => `${f.file}:${f.line} ${f.scope}`), ["src/a.css:5 pre-existing"], "R14-gate-34 flags");
+
+  // R14-gate-35: a partial, sparse clone. One request for each `git diff` (one for the target, one for what the diff touches beside it), none for the rest.
+  const src = repoOf("partial-src", { "package.json": "{}", "apps/web/p.html": page(...LINES, BAD), "apps/web/q.html": page(BAD), "apps/web/same.html": page(BAD), "apps/web/.gitattributes": "*.bin -diff\n", "apps/web/a.bin": "one", "tokens.css": ":root{}\n", ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`apps/web/ok${i}.html`, page(String(i))])), ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`apps/other/f${i}.html`, page(BAD, String(i))])) }, (dir) => {
+    insertFirst("apps/web/p.html")(dir), insertFirst("apps/web/q.html")(dir), insertFirst("apps/other/f0.html")(dir);
+    for (let i = 0; i < 10; i++) insertFirst(`apps/web/ok${i}.html`)(dir);
+    write(dir, { "apps/web/a.bin": "two", "tokens.css": ":root{ }\n" });
+  });
+  git(src, "config", "uploadpack.allowFilter", "true"), git(src, "config", "uploadpack.allowAnySHA1InWant", "true");
+  const clone = (name) => {
+    git(root, "clone", "-q", "--filter=blob:none", "--sparse", "--no-checkout", "-b", "pr", pathToFileURL(src).href, name);
+    const dir = join(root, name);
+    git(dir, "sparse-checkout", "set", "apps/web"), git(dir, "checkout", "-q", "pr");
+    return dir;
+  };
+  const fetches = (trace) => (existsSync(trace) ? readFileSync(trace, "utf8") : "").split("\n").filter((l) => /run_command:.* fetch /.test(l)).length;
+  for (const [i, args] of [["audit-pipeline.mjs", "apps/web"], ["dsaf-hook.mjs", "check", "apps/web"]].entries()) {
+    const dir = clone(`partial${i}`);
+    const trace = join(root, `trace${i}`);
+    const res = run(dir, args[0], [...args.slice(1), "--json", "--changed-lines", "origin/main"], { GIT_TRACE: trace });
+    assert.equal(res.status, 0, `R14-gate-35: ${res.stderr}${res.stdout.slice(0, 2000)}`);
+    const doc = JSON.parse(res.stdout);
+    assert.deepEqual((doc.ciFindings || doc.active).filter((f) => f.ruleId === "dsaf/a11y-image-alt").map((f) => `${f.file}:${f.line} ${f.scope}`), ["p.html:15 pre-existing", "q.html:3 pre-existing", "same.html:2 pre-existing"], "R14-gate-35");
+    assert.ok(fetches(trace) <= 2, `R14-gate-35: ${fetches(trace)} git fetch processes`);
+    const left = spawnSync("git", ["-C", dir, "rev-list", "--objects", "--missing=print", "origin/main"], { encoding: "utf8", env: { ...env, GIT_NO_LAZY_FETCH: "1" } }).stdout.split("\n").filter((l) => l.startsWith("?")).length;
+    assert.ok(left >= 29, `R14-gate-35: files outside the diff were fetched (${left} missing)`);
+  }
+  // What cannot be fetched stops the run; it is never guessed.
+  const cut = clone("partial-cut");
+  git(cut, "config", "remote.origin.url", pathToFileURL(join(root, "gone")).href);
+  for (const args of [["audit-pipeline.mjs", "apps/web"], ["dsaf-hook.mjs", "check", "apps/web"]]) {
+    const res = run(cut, args[0], [...args.slice(1), "--changed-lines", "origin/main"]);
+    assert.equal(res.status, 2, `R14-gate-35 no remote: ${res.stdout}`);
+    assert.match(res.stderr, /--changed-lines origin\/main: git diff failed.*partial clone.*git diff --stat [0-9a-f]{40}/, "R14-gate-35 no remote");
+  }
+
+  // R14-gate-36: the second scan writes nothing, so there is nothing to leave behind when it is stopped.
+  const many = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`src/f${i}.html`, page(...LINES, BAD)]));
+  const big = repoOf("many", { "package.json": "{}", ...many }, (dir) => Object.keys(many).forEach((rel) => insertFirst(rel)(dir)));
+  const tmp = join(root, "no-such-tmp");
+  for (const args of [["audit-pipeline.mjs", big], ["dsaf-hook.mjs", "check", big]]) {
+    const res = run(big, args[0], [...args.slice(1), "--json", "--changed-lines", "main"], { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+    assert.equal(res.status, 0, `R14-gate-36: ${res.stderr}${res.stdout.slice(0, 500)}`);
+    assert.equal(existsSync(tmp), false, "R14-gate-36: nothing is written to the temporary directory");
+  }
+  if (process.platform !== "win32") {
+    mkdirSync(tmp);
+    const trace = join(root, "trace-stop");
+    const stopper = `
+      import { spawn } from "node:child_process";
+      import { existsSync, readFileSync } from "node:fs";
+      const child = spawn(process.execPath, process.argv.slice(1), { stdio: "ignore" });
+      const poll = setInterval(() => existsSync(process.env.GIT_TRACE) && /cat-file --batch$/m.test(readFileSync(process.env.GIT_TRACE, "utf8")) && child.kill("SIGTERM"), 5);
+      child.on("exit", (code, signal) => (clearInterval(poll), console.log(signal || code)));`;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", stopper, join(scripts, "audit-pipeline.mjs"), big, "--changed-lines", "main"], { cwd: big, encoding: "utf8", env: { ...env, TMPDIR: tmp, GIT_TRACE: trace } });
+    assert.match(res.stdout, /^(?:SIGTERM|143)$/m, `R14-gate-36: the run was stopped in the second scan: ${res.stderr}`);
+    assert.deepEqual(readdirSync(tmp), [], "R14-gate-36: a run stopped in the second scan leaves nothing behind");
+  }
+
+  // R14-gate-37: more than 1,000 moved files that share their names.
+  const moved = Object.fromEntries(Array.from({ length: 1100 }, (_, i) => [`src/c${i}/index.html`, page(`<p>${i}</p>`, ...LINES.map((l) => l.replace("<p>", `<p>${i * 7} `)), ...(i === 0 ? [BAD] : []))]));
+  const mv = repoOf("moved", { "package.json": "{}", ...moved }, (dir) => {
+    mkdirSync(join(dir, "packages", "app"), { recursive: true });
+    git(dir, "mv", "src", "packages/app/src");
+    for (const rel of Object.keys(moved)) insertFirst(`packages/app/${rel}`)(dir);
+  });
+  both(mv, "R14-gate-37", "dsaf/a11y-image-alt", ["packages/app/src/c0/index.html:16 pre-existing"]);
+
+  // R14-gate-38: macOS keeps the decomposed name of a file that git lists composed.
+  if (process.platform === "darwin") {
+    const nfd = repoOf("nfd", { "package.json": "{}", ["cafe\u0301.html"]: page(BAD), ["touche\u0301.html"]: page(...LINES, BAD), "z.html": page("<p>x</p>") }, (dir) => {
+      insertFirst("z.html")(dir), insertFirst("touche\u0301.html")(dir);
+    });
+    const res = run(nfd, "dsaf-hook.mjs", ["check", nfd, "--json", "--changed-lines", "main"]);
+    assert.equal(res.status, 0, `R14-gate-38: ${res.stdout.slice(0, 1500)}`);
+    assert.equal(JSON.parse(res.stdout).active.filter((f) => f.scope === "pre-existing").length, 2, "R14-gate-38");
+    assert.equal(run(nfd, "audit-pipeline.mjs", [nfd, "--changed-lines", "main"]).status, 0, "R14-gate-38 check");
+  }
+
+  // R14-gate-39: a waiver comment the gate rejects stays pre-existing when a line below it changes.
+  const waived = repoOf("waived", { "package.json": "{}", "p.html": page("<!-- dsaf-ignore dsaf/a11y-image-alt -- decorative picture of a partner -->", BAD, ...LINES) }, (dir) => {
+    write(dir, { "p.html": readFileSync(join(dir, "p.html"), "utf8").replace("<p>5</p>", "<p>five</p>") });
+  });
+  both(waived, "R14-gate-39", "dsaf/floor-waiver-rejected", ["p.html:2 pre-existing"]);
+
+  // R14-gate-40: a component that a relative import finds in a file git does not track is as well known for the merge base.
+  const wrapper = "export function Message({ children, ...p }) { return <div {...p}>{children}</div>; }\n";
+  const use = (first) => `import { Message } from "./gen/Message";\nexport const A = () => (\n  <div>\n    <p>${first}</p>\n    <p>2</p>\n    <p>3</p>\n    <Message role="user">x</Message>\n  </div>\n);\n`;
+  const gen = repoOf("generated", { "package.json": "{}", ".gitignore": "gen\n", "src/A.tsx": use("1"), "src/gen/Message.tsx": wrapper }, (dir) => write(dir, { "src/A.tsx": use("11") }));
+  both(gen, "R14-gate-40", "dsaf/a11y-aria-roles", ["src/A.tsx:7 pre-existing"]);
+
+  // R14-gate-41: a pull request that repairs a file DSAF could not read is not stopped by the broken one.
+  const css41 = "a { margin: 0; }\nb { margin: 0; }\nc { margin: 0; }\nd { color: #ff00aa; }\n";
+  const repaired = repoOf("repaired", { "package.json": "{}", ".dsaf/personas.json": "{bad", "a.css": css41 }, (dir) => {
+    write(dir, { "a.css": css41.replace("0", "1px"), ".dsaf/personas.json": '{"personas":[]}' });
+  });
+  both(repaired, "R14-gate-41", "dsaf/hardcoded-color", ["a.css:4 pre-existing"], { only: "check" });
+
+  // A tree made by hand can hold names no checkout would write: "..", ".git", and files below a link that leaves the repository.
+  const crafted = join(root, "crafted");
+  mkdirSync(crafted);
+  const plumb = (input, ...args) => {
+    const res = spawnSync("git", ["-C", crafted, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { input, encoding: "utf8", env });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  plumb("", "init", "-q", "-b", "main");
+  const blob = (text) => plumb(text, "hash-object", "-w", "--stdin");
+  const tree = (...rows) => plumb(rows.map(([mode, id, name]) => `${mode} ${mode === "40000" ? "tree" : "blob"} ${id}\t${name}\n`).join(""), "mktree");
+  const below = tree(["100644", blob(BAD), "evil.html"]);
+  const top = tree(["40000", below, ".."], ["40000", below, ".git"], ["100644", blob(page(...LINES, BAD)), "a.html"], ["120000", blob("../outside"), "l"], ["40000", below, "l"]);
+  plumb("", "update-ref", "HEAD", plumb("", "commit-tree", "-m", "x", top));
+  write(crafted, { "a.html": page("<p>new</p>", ...LINES, BAD) });
+  plumb("", "add", "a.html");
+  both(crafted, "R14-gate-20", "dsaf/a11y-image-alt", ["a.html:15 pre-existing"]);
+
+  // The view itself: shapes a scan rarely meets (types that change, links, a directory that is gone, open descriptors).
+  const base = join(realpathSync.native(root), "view");
+  write(base, { "keep.txt": "keep", "was-file/inner.txt": "head", "now-file": "head", "sub/keep.txt": "k", "new.txt": "n" });
+  const file = (text) => ({ type: "file", size: Buffer.byteLength(text), read: () => Buffer.from(text) });
+  const entries = new Map([["was-file", file("base")], ["was-file/inner.txt", null], ["now-file", null], ["now-file/x.txt", file("x")], ["new.txt", null], ["gone/deep/a.txt", file("abcdef")], ["link", { type: "link", size: 8, read: () => Buffer.from("gone/deep") }], ["loop", { type: "link", size: 4, read: () => Buffer.from("loop") }]]);
+  const saw = withBaseView(base, entries, () => {
+    const at = (p) => join(base, p);
+    const fd = openSync(at("link/a.txt"), "r");
+    const buf = Buffer.alloc(4);
+    const parts = [readSync(fd, buf, 0, 4, null), buf.toString("utf8", 0, 4), readSync(fd, buf, 0, 4, null), buf.toString("utf8", 0, 2)];
+    closeSync(fd);
+    return {
+      names: readdirSync(base).sort(),
+      typed: readdirSync(base, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort(),
+      text: [readFileSync(at("was-file"), "utf8"), readFileSync(at("now-file/x.txt"), "utf8"), readFileSync(at("sub/keep.txt"), "utf8")],
+      exists: ["was-file/inner.txt", "new.txt", "gone", "loop", "nothing"].map((p) => existsSync(at(p))),
+      real: relative(base, realpathSync.native(at("link/a.txt"))).replace(/\\/g, "/"),
+      link: [lstatSync(at("link")).isSymbolicLink(), statSync(at("link")).isDirectory(), readlinkSync(at("link"))],
+      none: [lstatSync(at("new.txt"), { throwIfNoEntry: false }), statSync(at("was-file")).size],
+      parts,
+    };
+  });
+  assert.deepEqual(saw, {
+    names: ["gone", "keep.txt", "link", "loop", "now-file", "sub", "was-file"],
+    typed: ["gone", "now-file", "sub"],
+    text: ["base", "x", "k"],
+    exists: [false, false, true, false, false],
+    real: "gone/deep/a.txt",
+    link: [true, true, "gone/deep"],
+    none: [undefined, 4],
+    parts: [4, "abcd", 2, "ef"],
+  });
+  assert.throws(() => withBaseView(base, entries, () => readFileSync(join(base, "new.txt"))), { code: "ENOENT" });
+  assert.throws(() => withBaseView(base, entries, () => openSync(join(base, "x"), "w")), { code: "EROFS" });
+  assert.equal(readFileSync(join(base, "new.txt"), "utf8"), "n", "the view ends with the function, also when that throws");
+}
+
+/**
  * R14-gate-18..27: "pre-existing" is never said of a finding the merge base did not have. One repository, one commit on
  * main and one on the branch; `check`, `hook check` and `hook check --changed` have to agree on every file.
  */
@@ -3292,7 +3518,6 @@ function selfTestMergeBase(root) {
     // R14-gate-22: a link in scope to what the scan leaves out is listed. It is not a failure without --fail-on-unanalysed.
     if (links) assert.deepEqual(doc.files.skipped.filter((x) => x.path.startsWith("to-")), ["to-hidden-dir", "to-hidden.html", "to-ignored.html"].map((path) => ({ path, reason: "symlink-to-excluded" })), `R14-gate-22 ${name}`);
   }
-  assert.deepEqual(readdirSync(env.TMPDIR).filter((n) => n.startsWith("dsaf-base-")), [], "the copy of the merge base is removed");
 
   // The merge base is scanned under the same narrowing: a --scope, a single file, --jobs.
   const scoped = scopes(run("audit-pipeline.mjs", repo, "--json", "--changed-lines", "main", "--scope", "src"));
@@ -3301,31 +3526,6 @@ function selfTestMergeBase(root) {
     assert.equal(scopes(run("dsaf-hook.mjs", "check", at(file), "--json", "--changed-lines", "main")).map[file], scope, `hook check ${file}`);
   }
   assert.deepEqual(scopes(run("audit-pipeline.mjs", repo, "--json", "--changed-lines", "main", "--jobs", "2")).map, scopes(runs[0][1]).map, "--jobs 2");
-
-  // A tree made by hand can hold names no checkout would write: ".." , ".git", and files below a link that leaves the repository.
-  const crafted = join(root, "crafted/repo");
-  mkdirSync(join(root, "crafted/outside"), { recursive: true });
-  mkdirSync(crafted);
-  const plumb = (input, ...args) => {
-    const res = spawnSync("git", ["-C", crafted, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { input, encoding: "utf8" });
-    assert.equal(res.status, 0, res.stderr);
-    return res.stdout.trim();
-  };
-  plumb("", "init", "-q", "-b", "main");
-  const blob = (text) => plumb(text, "hash-object", "-w", "--stdin");
-  const tree = (...rows) => plumb(rows.map(([mode, id, name]) => `${mode} ${mode === "40000" ? "tree" : "blob"} ${id}\t${name}\n`).join(""), "mktree");
-  const below = tree(["100644", blob("x"), "evil.html"]);
-  const top = tree(["40000", below, ".."], ["40000", below, ".git"], ["100644", blob("<p>x</p>\n" + BAD), "a.html"], ["120000", blob("../outside"), "l"], ["40000", below, "l"]);
-  plumb("", "update-ref", "HEAD", plumb("", "commit-tree", "-m", "x", top));
-  writeFileSync(join(crafted, "a.html"), "<p>y</p>\n" + BAD);
-  const craftedDiff = gitChangedLines(crafted, "HEAD");
-  const baseTree = openBaseTree(craftedDiff, crafted, [[{ file: "a.html", line: 2, scope: "pre-existing" }]]);
-  try {
-    assert.deepEqual([existsSync(join(baseTree.dir, "a.html")), existsSync(join(baseTree.dir, "../evil.html")), readdirSync(join(baseTree.dir, ".git")), readdirSync(join(root, "crafted/outside"))], [true, false, [], []], "R14-gate-20: nothing is written outside the copy");
-  } finally {
-    baseTree.close();
-  }
-  assert.equal(existsSync(baseTree.dir), false);
 
   // R14-gate-26: dense output says why a run fails, and names the files it did not judge.
   put("big/huge.html", page("<p>x</p>", "x".repeat(3000)));
