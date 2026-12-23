@@ -93,7 +93,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Findings in Lit `` html`…` `` templates have their real column (before: always 1). On a line with more than 80 characters of code, a waiver covers one of them, as everywhere else.
 - `dsaf/runtime-contrast` measures an `h1`, text over an image or gradient, and hovered and disabled controls in the color of their `::first-line` when all of the text is on the first line, so an unreadable one can newly fail. Other text is measured by axe-core, which does not read `::first-line`. `dsaf/runtime-disabled-contrast` (advice) also reports a faint placeholder in a disabled field, and reads `-webkit-text-fill-color`: a faint one is reported, and a readable one no longer is.
 - A lock on a rule id, or on `customRules` for every custom rule of the config, also holds against the profile and the rule set: `profile` and `ruleSet` of a child config, `--profile`, `--rule-set` and `DSAF_PROFILE` no longer lower its findings. Runs that passed that way can now fail. `docs/configuration.md` lists what a rule lock covers.
-- `dsaf baseline write` and `dsaf baseline prune` no longer drop the entries of files that were not analysed (time limit, size, unreadable). `write` stops with exit `3` and names the files; `prune` keeps their entries and exits `3`. Before, both exited `0`.
+- `dsaf baseline write` and `dsaf baseline prune` no longer drop the entries of files that were not analysed (time limit, size, unreadable). `write` stops with exit `3` and names the files; `prune` keeps their entries and exits `3`. Before, both exited `0`. Entries of files outside `--scope`, covered by `ignores`, or skipped with `"failOnUnanalysed": false` are kept too, and so are those of pages that were not opened.
 - What is inside an `aria-hidden="true"` container is not judged by the naming, click and table header rules, except in a panel of a plain page that a control on the page opens. The focusable content of a closed dialog with `aria-hidden="true"` is no longer reported in a plain page, or when the dialog has the `modal fade` classes of Bootstrap or the attributes of Micromodal; it is judged by name instead.
 - `dsaf/no-unguarded-ime-keydown` also reads key modifiers on text fields: `@keydown.enter`, `x-on:keydown.enter` and `(keydown.enter)`.
 - A Vue file with `<template lang="pug">` is listed as not analysed (`unsupported-template-language`); its script and styles are still checked. With `--fail-on-unanalysed` it fails the run.
@@ -107,6 +107,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix` lists `transition: all` and `transition-all` as manual when a duration, delay or easing has more than one value, also through a Tailwind class (`duration-[.2s,1s]`) or a custom property, and when the element has `transition-discrete`.
 - The pre-edit gate of Claude Code and Cursor denies an edit only for a finding that the edit adds. Before, a finding that the file already had blocked every edit of it. The post-edit check still reports it.
 - `dsaf setup`, `mcp install`, `install-skill`, `hook install --dir ~`, `doctor` and `update` follow `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Before, they used `~/.claude`, `~/.claude.json` and `~/.codex`, which the client does not read when these are set. Run `dsaf setup` again if you set one of them.
+- A baseline entry answers for one finding. While that finding is still there (also when it is waived), or this run did not check its file (`--scope`, `ignores`, size), a copy in another file is new and fails `--fail-on-new`. Moving, renaming or splitting files still gives no new findings.
+- Findings of the browser audit are identified in a baseline by page and selector. Before, all findings of one rule on a local page looked the same. Older baselines still match on the same page; rewrite them with `dsaf baseline write . --findings <report.json>`.
+- `dsaf baseline` and `dsaf diff` refuse a report that was cut or written with `--scope-new` (exit `2`; use `--max-findings-in-summary 0`). Comparing a report whose files or pages could not be analysed exits `3`.
+- `dsaf baseline write --scope <dir>` keeps the entries outside the scope, and new findings inside it need `--allow-increase`.
 
 ### Hardening and fixes
 
@@ -184,6 +188,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf check` accepts a `{/* dsaf-ignore … */}` in an `.mdx` file with prose above it, and `dsaf hook check` accepts a CSS comment waiver in the `<style>` of an MDX file. Each command missed one of the two.
 - A message about a `<style lang="less">` block names Less variables as they are written, and an SCSS block in the same file keeps its `$names`.
 - An `outline:` declaration without a value is no longer reported as a removed focus outline.
+- With `--changed-lines`, a new file under the old name of a file renamed earlier on the base branch no longer uses that file's baseline entry.
+- A baseline records which findings were waived when it was written (`waived`). Audit reports list waived findings in `waivedFindings` and the audited directory in `scope`. Comparisons report entries they could not judge in `notJudgedCount`.
+- `files.excluded` also lists token and document files that `ignores` leaves out.
 
 ## v2026.12.15 (2026-12-19)
 
