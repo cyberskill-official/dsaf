@@ -1232,10 +1232,33 @@ export function dtcgDimensionValueProblem(val) {
 }
 
 // DTCG 2025.10 Format module, fontWeight: a number in [1, 1000] or one of these case-sensitive keyword aliases.
-const DTCG_FONT_WEIGHT_KEYWORDS = new Set([
-  "thin", "hairline", "extra-light", "ultra-light", "light", "normal", "regular", "book", "medium",
-  "semi-bold", "demi-bold", "bold", "extra-bold", "ultra-bold", "black", "heavy", "extra-black", "ultra-black",
+const DTCG_FONT_WEIGHT_KEYWORDS = new Map([
+  ["thin", 100], ["hairline", 100], ["extra-light", 200], ["ultra-light", 200], ["light", 300],
+  ["normal", 400], ["regular", 400], ["book", 400], ["medium", 500], ["semi-bold", 600], ["demi-bold", 600], ["bold", 700],
+  ["extra-bold", 800], ["ultra-bold", 800], ["black", 900], ["heavy", 900], ["extra-black", 950], ["ultra-black", 950],
 ]);
+const FONT_WEIGHT_BY_NAME = new Map([...DTCG_FONT_WEIGHT_KEYWORDS].map(([name, weight]) => [name.replace("-", ""), weight]));
+
+/** The number of a font weight given as a number, a numeric string or a name in any spelling ("semi-bold", "SemiBold", "Semi Bold"), else null. */
+export function fontWeightNumber(val) {
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val !== "string") return null;
+  const s = val.trim();
+  if (/^(?:\d+\.?\d*|\.\d+)$/.test(s)) return Number(s);
+  return FONT_WEIGHT_BY_NAME.get(s.toLowerCase().replace(/[\s_-]+/g, "")) ?? null;
+}
+
+const CSS_FAMILY_NAME_RE = /^(?:"[^"]*"|'[^']*'|-?[a-z_\u0080-\uffff][\w\u0080-\uffff-]*(?:\s+-?[a-z_\u0080-\uffff][\w\u0080-\uffff-]*)*|var\(.*\))$/i;
+/** A fontFamily value (a name, a comma-separated stack or a list of names) as CSS: a name that CSS cannot read bare ("Exo 2") is quoted. */
+export function cssFontFamily(val) {
+  const names = Array.isArray(val) ? val.map(safeScalarStr) : splitCssTopLevel(safeScalarStr(val), ",");
+  // A name with both kinds of quotes needs an escape, which the exports refuse, as they refuse any backslash.
+  const quoted = (name) => (!name.includes('"') ? `"${name}"` : !name.includes("'") ? `'${name}'` : JSON.stringify(name));
+  return names
+    .map((name) => name.trim())
+    .map((name) => (CSS_FAMILY_NAME_RE.test(name) && !(Array.isArray(val) && /^[^"'].*\s/.test(name)) ? name : quoted(name)))
+    .join(", ");
+}
 
 /** Returns null when `val` is a well-formed DTCG fontWeight value, otherwise a short reason. Aliases are handled by the caller. */
 export function dtcgFontWeightValueProblem(val) {
@@ -13981,7 +14004,8 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     return str;
   };
   const cssSafeVal = (ent, mode) => {
-    const str = lineSafeVal(ent, mode);
+    const isFamily = /^font-?family$/i.test(ent.type || "") && (typeof ent.value === "string" || Array.isArray(ent.value));
+    const str = lineSafeVal(isFamily ? { ...ent, value: cssFontFamily(ent.value) } : ent, mode);
     if (/[;{}\\]|\/\*|\*\//.test(str)) {
       throw new Error(`Cannot export CSS token '${escCtl(ent.basePath)}': its value contains unsafe CSS delimiters (${escCtl(str).slice(0, 80)}). Remove them from the token file.`);
     }
@@ -14318,7 +14342,8 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
         out.push(ent);
       }
     }
-    return out;
+    // Only DTCG knows the weight names ("semi-bold"); CSS, Swift and Android need the number.
+    return out.map((ent) => (/^font-?weight$/i.test(ent.type || "") ? { ...ent, value: fontWeightNumber(ent.value) ?? ent.value } : ent));
   };
 
   const flatLight = expandEntriesForFlatTargets(lightEntries);
@@ -14479,7 +14504,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       if ((tLow === "fontweight" || tLow === "font-weight") && typeof ent.value === "number" && Number.isInteger(ent.value)) {
         return `${indent}public static let ${ident}: Int = ${ent.value}`;
       }
-      if ((tLow === "number" || tLow === "opacity") && typeof ent.value === "number" && Number.isFinite(ent.value)) {
+      if ((tLow === "number" || tLow === "opacity" || tLow === "fontweight" || tLow === "font-weight") && typeof ent.value === "number" && Number.isFinite(ent.value)) {
         return `${indent}public static let ${ident}: Double = ${fmtSwiftCgFloat(ent.value)}`;
       }
       const strVal = lineSafeVal(ent, mode);
@@ -14586,6 +14611,7 @@ async function runSelfTest() {
     evalCssNumericExpr,
     evaluateTonalGradeScale,
     exportDtcgTokens,
+    fontWeightNumber,
     extractAtThemeVars,
     extractSpacingValueBranches,
     findBalIdx,

@@ -19,6 +19,41 @@ import { loadConfig } from "./config.mjs";
 import { createSections } from "./sections-selftest.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
+// Every DTCG type with the forms its value can have, for the export round trips (here, in audit-figma-diff-selftest.mjs and, with
+// a browser, in audit-runtime-selftest.mjs). Per type: the CSS that must accept the exported value ("$" stands for it), and the values.
+const px = (value, unit = "px") => ({ value, unit });
+const EXPORT_COLOR = { colorSpace: "srgb", components: [0, 0.2, 0.8], alpha: 0.5 };
+const EXPORT_LAYER = { color: EXPORT_COLOR, offsetX: px(0), offsetY: px(1), blur: px(2), spread: px(0) };
+export const FONT_WEIGHT_KEYWORDS = {
+  thin: 100, hairline: 100, "extra-light": 200, "ultra-light": 200, light: 300, normal: 400, regular: 400, book: 400, medium: 500,
+  "semi-bold": 600, "demi-bold": 600, bold: 700, "extra-bold": 800, "ultra-bold": 800, black: 900, heavy: 900, "extra-black": 950, "ultra-black": 950,
+};
+export const EXPORT_TYPES = {
+  color: ["color: $", "#0055cc", "#0055cc80", EXPORT_COLOR, { ...EXPORT_COLOR, alpha: 1 },
+    ...["srgb-linear", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020", "xyz-d50", "xyz-d65", "oklab"].map((colorSpace) => ({ colorSpace, components: [0.5, 0.1, 0.1] })),
+    { colorSpace: "oklch", components: [0.7, 0, "none"] }, { colorSpace: "lab", components: [50, 10, 10] }, { colorSpace: "lch", components: [50, 10, 200] },
+    { colorSpace: "hsl", components: [200, 50, 50] }, { colorSpace: "hwb", components: [200, 20, 20] }],
+  dimension: ["margin: $", px(16), px(1.5, "rem"), px(-0.5), "8px", "0.5rem", 0],
+  fontFamily: ["font-family: $", "Inter", "Helvetica Neue", "Exo 2", "Exo 2, system-ui, sans-serif", ["Exo 2", "Foo & Bar", "3270", "O'Neil", "sans-serif"]],
+  fontWeight: ["font-weight: $", ...Object.keys(FONT_WEIGHT_KEYWORDS), 1, 350, 350.5, 1000],
+  duration: ["transition-duration: $", px(200, "ms"), px(0.2, "s"), px(0, "ms"), "150ms"],
+  cubicBezier: ["transition-timing-function: $", [0.4, 0, 0.2, 1], [0.5, -1, 0.5, 2]],
+  number: ["line-height: $", 1.25, 0, 12],
+  strokeStyle: ["border-style: $", "solid", "dotted", { dashArray: [px(2), px(4)], lineCap: "round" }],
+  border: ["border: $", { color: EXPORT_COLOR, width: px(1), style: "solid" }, { color: "#000000", width: px(1), style: { dashArray: [px(2)], lineCap: "butt" } }],
+  transition: ["transition: opacity $", { duration: px(200, "ms"), delay: px(50, "ms"), timingFunction: [0.4, 0, 0.2, 1] }],
+  shadow: ["box-shadow: $", EXPORT_LAYER, { ...EXPORT_LAYER, inset: true }, [EXPORT_LAYER, { ...EXPORT_LAYER, inset: true }]],
+  gradient: ["background: linear-gradient(90deg, $)", [{ color: "#000000", position: 0 }, { color: EXPORT_COLOR, position: 1 }]],
+  typography: [null,
+    { fontFamily: ["Exo 2", "serif"], fontSize: px(32), fontWeight: "semi-bold", lineHeight: 1.2, letterSpacing: px(-0.5) },
+    { fontFamily: "Exo 2", fontSize: px(2, "rem"), fontWeight: 650, lineHeight: 1, letterSpacing: px(0) }],
+};
+/** The token tree of the values above: `<lowercase type>.v<index>`. */
+export const exportTypesTree = () =>
+  Object.fromEntries(
+    Object.entries(EXPORT_TYPES).map(([$type, [, ...values]]) => [$type.toLowerCase(), Object.fromEntries(values.map(($value, i) => [`v${i}`, { $type, $value }]))])
+  );
+
 export function runSelfTest({
   TOKENS_MODULE_URL,
   analyzeDtcgModesAndContrast,
@@ -32,6 +67,7 @@ export function runSelfTest({
   evalCssNumericExpr,
   evaluateTonalGradeScale,
   exportDtcgTokens,
+  fontWeightNumber,
   extractAtThemeVars,
   extractSpacingValueBranches,
   findBalIdx,
@@ -6687,6 +6723,33 @@ export function runSelfTest({
       assert.match(swiftOut, /public static let colorBrandPrimary2 = UIColor\(/);
       assert.match(swiftOut, /public static let primitiveOutSrgb = UIColor\(red: 1\.0, green: 0\.0, blue: 0\.5, alpha: 1\.0\)/);
       assert.match(swiftOut, /public enum Dark \{[\s\S]*public static let colorSurface = UIColor\(/);
+
+      // R14-runtime-14: every DTCG type comes back from the DTCG export with the same type and value, and DSAF accepts it. A weight
+      // name is a number in the formats that do not know the names, also through an alias, in a typography token and in dark mode.
+      const typesTree = exportTypesTree();
+      const typesBack = JSON.parse(exportDtcgTokens(typesTree, "dtcg"));
+      assert.deepEqual(typesBack, typesTree, "R14-runtime-14: dtcg");
+      const typesCheck = validateDtcgTokens(typesBack);
+      assert.deepEqual([typesCheck.blockingIssues, typesCheck.valueIssues, typesCheck.missingTypeIssues], [[], [], []], "R14-runtime-14: the export is valid");
+      for (const [name, n] of Object.entries(FONT_WEIGHT_KEYWORDS)) {
+        const weightTree = {
+          w: { $type: "fontWeight", $value: name, $extensions: { mode: { light: name, dark: name } } },
+          a: { $value: "{w}" },
+          t: { $type: "typography", $value: { fontWeight: "{w}" } },
+        };
+        const decls = {
+          css: `:root {\n  --w: ${n};\n  --a: ${n};\n  --t-font-weight: ${n};\n}`,
+          "tailwind-v4": `@theme {\n  --font-weight-w: ${n};\n  --font-weight-a: ${n};\n  --font-weight-t-font-weight: ${n};\n}`,
+          "ios-swift": `static let w: Int = ${n}\n    public static let a: Int = ${n}\n    public static let tFontWeight: Int = ${n}\n`,
+          "android-xml": `<integer name="w">${n}</integer>\n  <integer name="a">${n}</integer>\n  <integer name="t_font_weight">${n}</integer>\n`,
+        };
+        for (const [format, want] of Object.entries(decls)) {
+          const out = exportDtcgTokens(weightTree, format);
+          assert.ok(out.includes(want) && !out.includes(name), `R14-runtime-14: ${name} in ${format}:\n${out}`);
+        }
+        for (const spelling of [name, name.replace("-", ""), name.replace("-", " ").toUpperCase(), String(n), n]) assert.equal(fontWeightNumber(spelling), n, `R14-runtime-14: ${spelling}`);
+      }
+      assert.deepEqual(["bolder", "", "12px", null, {}].map(fontWeightNumber), [null, null, null, null, null], "R14-runtime-14: not a weight");
 
       // 5. Android XML export (sp vs dp, #AARRGGBB, XML escape, leading digit, dedup)
       const xmlOut = exportDtcgTokens(exportTree, "android-xml");

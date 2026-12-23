@@ -65,7 +65,7 @@ npx @cyberskill/dsaf tokens tokens/ --export android-xml --out android/tokens.xm
 
 Supported export targets: `dtcg`, `css`, `tailwind-v4`, `ios-swift`, and `android-xml`. Control characters inside token values are rejected with exit code `2` to prevent stylesheet or markup injection.
 
-In the CSS, Tailwind, Swift and Android targets, a `transition` token becomes the shorthand `<duration> <timing function> <delay>`. A `gradient` token has no direction, so it becomes its list of stops, for use as `linear-gradient(90deg, var(--your-gradient))`. A `strokeStyle` with a dash pattern becomes `dashed`.
+In the CSS, Tailwind, Swift and Android targets, a `transition` token becomes the shorthand `<duration> <timing function> <delay>`. A `gradient` token has no direction, so it becomes its list of stops, for use as `linear-gradient(90deg, var(--your-gradient))`. A `strokeStyle` with a dash pattern becomes `dashed`. A font weight name (`semi-bold`) becomes its number (`600`). In the CSS and Tailwind targets, a font name that CSS cannot read without quotes (`Exo 2`) is quoted.
 
 ## 2. Auditing `DESIGN.md` intent specifications (`dsaf design-md`)
 
@@ -85,7 +85,7 @@ Beyond frontmatter alias validation and WCAG contrast checks (`dsaf/design-md-co
 
 In a `colors` group, an entry called `title`, `label`, `role`, `type`, `name` or another metadata word is a role when it holds a color, a size or a reference, and metadata when it holds prose (`description: "Our palette"`). Inside a token (`$value`, or `value` next to metadata only) and with a `$` prefix it is always metadata. A token cannot hold roles: in `on-surface: { $value: "#0F172A", muted: "#EEEEEE" }`, `muted` is reported as `dsaf/design-md-invalid-color`. The contrast pairs of a DESIGN.md are fixed role pairs (ink on canvas, on-primary on primary and so on) and the text and background of one component, so they need no declaration.
 
-`design-md export` leaves out every color that is not usable, writes the rest, names each one on stderr and exits `1`. The MCP tool returns them in `skipped`.
+`design-md export` leaves out every color that is not usable, writes the rest, names each one on stderr and exits `1`. The MCP tool returns them in `skipped`. In the `dtcg` format, each `typography`, `spacing` and `rounded` value gets the type that its key and value have (`lineHeight: 1.1` is a `number`, `lineHeight: 24px` a `dimension`). A value that DTCG has no type for, such as `letterSpacing: normal`, gets the type `string`.
 
 DSAF also runs checks that go beyond the DESIGN.md spec: light/dark parity, interactive state tokens, a reduced-motion contract, RTL guidance, a focus ring contract, and seven completeness dimensions. Each is reported as a `dsaf/design-md-incomplete` note that says it is a DSAF extension. Pass `--spec-only` (MCP: `specOnly: true`) to skip them when you only want conformance with the spec. The seven completeness dimensions are:
 
@@ -121,6 +121,7 @@ Key capabilities:
 - Resolves CSS `var()` aliases, preserves `@media (prefers-color-scheme: dark)` branches, and equates equivalent `px` and `rem` lengths and font stacks.
 - Parses Figma Code Connect files (`*.figma.ts`, `*.figma.tsx`, `*.figma.batch.*`) to report component mapping coverage.
 - Lists Figma variables whose value cannot be compared (a `COLOR` without numeric `r`, `g` and `b` channels or with a non-numeric alpha, or any other object or array value) under `malformedFigmaVariables` (`name`, `mode`, `reason`), and in a "Malformed Figma Variables (Not Compared)" section of the Markdown report, instead of reporting them as drift.
+- Reads the default value of a CSS custom property: a value from a conditional block (`@media (prefers-reduced-motion: reduce)`, `@media print`, a width, `@supports`, `@container`) counts only for a token that has no other value, and a cascade layer gives way to rules outside layers.
 - Works seamlessly in two-vertex (`--tokens` + `--runtime`) or three-vertex (`--tokens` + `--design-md` + `--runtime`) mode when a Figma export is omitted.
 
 ## 4. Component adoption and override governance (`dsaf adoption`)

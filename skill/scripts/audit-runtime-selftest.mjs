@@ -2600,6 +2600,24 @@ export async function runSelfTest({
               );
 
               const page = await kitBrowser.newPage({ viewport: { width: 1000, height: 700 } });
+              // R14-runtime-17: Chromium accepts every value that the CSS exports write, in the property that the token is for.
+              const { exportDtcgTokens } = await import("./audit-tokens.mjs");
+              const { exportDesignMd } = await import("./audit-design-md.mjs");
+              const { EXPORT_TYPES, exportTypesTree } = await import("./audit-tokens-selftest.mjs");
+              const typographyCss = { family: "font-family: $", size: "font-size: $", weight: "font-weight: $", height: "line-height: $", spacing: "letter-spacing: $" };
+              const cssFor = (name) => {
+                const group = Object.keys(EXPORT_TYPES).find((type) => name.startsWith(`--${type.toLowerCase()}-v`));
+                return EXPORT_TYPES[group]?.[0] ?? typographyCss[/(family|size|weight|height|spacing)$/.exec(name)?.[1]];
+              };
+              const designMd = '---\nname: T\ntypography:\n  h1: { fontFamily: Exo 2, fontSize: 48px, fontWeight: semi-bold, lineHeight: 1.1, letterSpacing: -0.02em }\n---\n# T\n';
+              const css = exportDtcgTokens(exportTypesTree(), "css");
+              const declsOf = (text) => [...text.matchAll(/^ {2}(--[\w-]+): (.*);$/gm)].map((m) => [m[1], m[2]]);
+              // Tailwind has other names for the same tokens, in the same order.
+              const tailwind = declsOf(exportDtcgTokens(exportTypesTree(), "tailwind-v4")).map(([, value], i) => [declsOf(css)[i][0], value]);
+              const decls = [...declsOf(css), ...tailwind, ...["css", "tailwind-v4"].flatMap((format) => declsOf(exportDesignMd(designMd, format, { markdown: true })))];
+              assert.ok(decls.length > 100, "R14-runtime-17");
+              const refused = await page.evaluate((all) => all.filter(([, , decl]) => !decl || !CSS.supports(decl)), decls.map(([name, value]) => [name, value, cssFor(name)?.replace("$", () => value)]));
+              assert.deepEqual(refused, [], "R14-runtime-17");
               const pairs = [
                 ["color(display-p3 1 0 0)", "rgb(255 255 255)", 3.76],
                 ["oklch(0.62 0.3 265)", "rgb(255 255 255)", 3.97],

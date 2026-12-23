@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { contrastRatio, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { contrastRatio, parseCssColorToRgba, validateDtcgTokens } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
@@ -1200,6 +1200,55 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
         assert.ok(content.includes("#3b82f6") && content.includes("8px") && !/nope|none|missing/.test(content), `R14-tokens-25: ${format}: ${content}`);
       }
       assert.throws(() => exportDesignMdDetailed(r14Ref.replace("{spacing.nope}", "{spacing.nope}; } body { color: red"), "css", { markdown: true }), /unsafe CSS delimiters/);
+      // R14-runtime-16: the DTCG export gives each value its own type, by the name of the key and by the value, and DSAF accepts it.
+      const r14Types = [
+        ["typography.h1.fontFamily", "Exo 2", "fontFamily"],
+        ["typography.h1.fontSize", "48px", "dimension"],
+        ["typography.h1.font-size", "clamp(1rem, 2vw, 3rem)", "dimension"],
+        ["typography.h1.fontWeight", "semi-bold", "fontWeight"],
+        ["typography.h1.lineHeight", 1.1, "number"],
+        ["typography.h1.line-height", "24px", "dimension"],
+        ["typography.h1.letterSpacing", "-0.02em", "dimension"],
+        ["typography.h1.letter-spacing", "normal", "string"],
+        ["typography.h1.fontStyle", "italic", "string"],
+        ["typography.h1.textTransform", "uppercase", "string"],
+        ["typography.h1.fontFeature", "tnum", "string"],
+        ["typography.fontSize.lg", "18px", "dimension"],
+        ["typography.family.mono", "JetBrains Mono", "fontFamily"],
+        ["typography.fonts.body", "Inter", "fontFamily"],
+        ["typography.font-sans", "Inter, system-ui", "fontFamily"],
+        ["typography.weights.strong", "Semi Bold", "fontWeight", 600],
+        ["typography.weights.plain", "400", "fontWeight", 400],
+        ["typography.weight-bold", 700, "fontWeight"],
+        ["typography.scale-body", "1rem", "dimension"],
+        ["typography.leading-tight", "1.2", "number", 1.2],
+        ["typography.tracking-none", 0, "dimension", "0"],
+        ["spacing.sm", "8px", "dimension"],
+        ["spacing.columns", 12, "number"],
+        ["spacing.auto", "auto", "string"],
+        ["rounded.none", 0, "dimension", "0"],
+        ["rounded.full", "9999px", "dimension"],
+      ];
+      const r14TypesTree = {};
+      for (const [path, value] of r14Types) {
+        const segs = path.split(".");
+        const leaf = segs.pop();
+        segs.reduce((node, seg) => (node[seg] ??= {}), r14TypesTree)[leaf] = value;
+      }
+      const r14TypesMd = `---\nname: T\ntypography: ${JSON.stringify(r14TypesTree.typography)}\nspacing: ${JSON.stringify(r14TypesTree.spacing)}\nrounded: ${JSON.stringify(r14TypesTree.rounded)}\n---\n# T\n`;
+      const r14TypesOut = JSON.parse(exportDesignMd(r14TypesMd, "dtcg", { markdown: true }));
+      for (const [path, value, $type, $value = value] of r14Types) {
+        const got = path.replace("rounded", "radius").split(".").reduce((node, seg) => node?.[seg], r14TypesOut);
+        assert.deepEqual(got, { $type, $value }, `R14-runtime-16: ${path}`);
+      }
+      const r14TypesCheck = validateDtcgTokens(r14TypesOut);
+      assert.deepEqual([r14TypesCheck.blockingIssues, r14TypesCheck.valueIssues, r14TypesCheck.missingTypeIssues], [[], [], []], "R14-runtime-16: the export is valid");
+      for (const format of ["css", "tailwind-v4"]) {
+        const r14TypesCss = exportDesignMd(r14TypesMd, format, { markdown: true });
+        for (const decl of ['h1-fontfamily: "Exo 2"', "h1-fontweight: 600", "weights-strong: 600", "weights-plain: 400", "family-mono: JetBrains Mono", "font-sans: Inter, system-ui"]) {
+          assert.ok(r14TypesCss.includes(`${decl};`), `R14-runtime-16: ${decl} in ${format}:\n${r14TypesCss}`);
+        }
+      }
       const r14BadCli = spawnSync(process.execPath, [selfScript, "export", r14Bad.p, "--format", "dtcg"], { encoding: "utf8" });
       assert.equal(r14BadCli.status, 1);
       assert.match(r14BadCli.stderr, /not exported: colors\.on-surface = #zzzzzz/);

@@ -15,7 +15,7 @@ import { computeJsOuterStringSpans, maskCssQuotedStringsPreservingLines, quotedE
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, findBalancedCssParenEndSkippingComments, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, stripCssComments, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
+import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, findBalancedCssParenEndSkippingComments, fontWeightNumber, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, stripCssComments, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded, walkTokenNodes } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
@@ -942,24 +942,11 @@ function normalizeEmbeddedCssColors(str, mode, recDepth = 0) {
   return out;
 }
 
-const FONT_WEIGHT_NAMES = Object.assign(Object.create(null), {
-  thin: "100",
-  "extra light": "200",
-  extralight: "200",
-  "extra-light": "200",
-  light: "300",
-  regular: "400",
-  normal: "400",
-  medium: "500",
-  "semi bold": "600",
-  semibold: "600",
-  "semi-bold": "600",
-  bold: "700",
-  "extra bold": "800",
-  extrabold: "800",
-  "extra-bold": "800",
-  black: "900",
-});
+/** The number of a font weight name or number as a string, or null when it is neither. */
+const fontWeightString = (s) => {
+  const n = fontWeightNumber(s);
+  return n === null ? null : String(n);
+};
 
 function parseLengthPx(v) {
   if (typeof v !== "string") return null;
@@ -983,21 +970,16 @@ function parseDurationMs(v) {
 function normalizeWeightOrFont(v) {
   if (typeof v !== "string") return v;
   const s = normalizeCssNumberString(v);
-  if (hasOwn(FONT_WEIGHT_NAMES, s)) return FONT_WEIGHT_NAMES[s];
   const italicMatch = s.match(/^(.+?)\s+italic$/);
-  if (italicMatch) {
-    const baseWeight = italicMatch[1].trim();
-    if (hasOwn(FONT_WEIGHT_NAMES, baseWeight)) {
-      return `${FONT_WEIGHT_NAMES[baseWeight]} italic`;
-    }
-  }
-  return s;
+  const weight = fontWeightString(italicMatch ? italicMatch[1] : s);
+  if (weight === null) return s;
+  return italicMatch ? `${weight} italic` : weight;
 }
 
 function normalizeTokenValue(rawV, isFontWeight = false, mode = null) {
   if (isFontWeight && typeof rawV === "string") {
-    const rawWeightKey = normalizeCssNumberString(rawV);
-    if (hasOwn(FONT_WEIGHT_NAMES, rawWeightKey)) return FONT_WEIGHT_NAMES[rawWeightKey];
+    const weight = fontWeightString(normalizeCssNumberString(rawV));
+    if (weight !== null) return weight;
   }
   return normalizeValue(rawV, mode);
 }
@@ -1334,10 +1316,13 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   const hasLengthUnit = (s) => /(?:px|rem|em)$/i.test(String(s || "").trim());
   const bothHaveUnits = hasLengthUnit(normA) && hasLengthUnit(normB);
   const eitherZero = !options?.disallowNumericLength && pxA === 0 && pxB === 0 && (hasLengthUnit(normA) || hasLengthUnit(normB));
-  const numericInput =
-    !disallowNumericLength &&
-    (allowUnitlessLength || typeof fVal === "number" || typeof dVal === "number") &&
-    (hasLengthUnit(normA) || hasLengthUnit(normB));
+  const mayBeUnitless = !disallowNumericLength && (allowUnitlessLength || typeof fVal === "number" || typeof dVal === "number");
+  const numericInput = mayBeUnitless && (hasLengthUnit(normA) || hasLengthUnit(normB));
+  // A Figma number has no unit: next to a duration it is milliseconds, as next to a length it is pixels.
+  if (mayBeUnitless && (msA === null) !== (msB === null)) {
+    const num = Number(msA === null ? normTrimA || NaN : normTrimB || NaN);
+    if (Math.abs(num - (msA ?? msB)) <= 0.1) return true;
+  }
   if (pxA !== null && pxB !== null && (bothHaveUnits || eitherZero || numericInput) && Math.abs(pxA - pxB) <= 0.05) {
     return true;
   }
@@ -4247,12 +4232,77 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
   return branches.length > 0 && branches.every((b) => evalSingleDarkRoot(b, 0, false, false).ok);
 }
 
-function extractSplitCssText(cssText) {
+const MEDIA_SCHEME_RE = /(\bnot\s*(?:(?:all|screen|print)\s+and\s*)?)?\(\s*prefers-color-scheme\s*:\s*(dark|light)\b/i;
+/** "dark" or "light" when an `@media` block applies to one color scheme (`not (… : dark)` is light), else null. */
+function mediaScheme(hdr) {
+  const m = /^@media\b/i.test(hdr) && MEDIA_SCHEME_RE.exec(hdr);
+  return m ? (Boolean(m[1]) === /^dark$/i.test(m[2]) ? "light" : "dark") : null;
+}
+
+/** Whether an `@media` query (without its color scheme) holds on an ordinary screen of a user who has set no preference. */
+function isDefaultMedia(prelude) {
+  return splitTopLevelCommas(prelude).some((query) => {
+    const q = query.replace(
+      /(\bnot\s*)?\(\s*(?:prefers-(?:reduced-(?:motion|transparency|data)|contrast)|forced-colors|inverted-colors)\s*(?::\s*([\w-]+)\s*)?\)/gi,
+      (m, not, value) => (Boolean(not) !== /^(?:no-preference|none)$/i.test(value || "") ? "" : m)
+    );
+    const rest = q.replace(/\(\s*prefers-color-scheme\s*:\s*[\w-]+\s*\)/gi, "").replace(/[()]|\b(?:only|all|screen|and|or)\b/gi, " ").trim();
+    return rest === "" || /^not\s+(?:print|speech)$/i.test(rest) || (rest.toLowerCase() === "not" && /prefers-color-scheme/i.test(q));
+  });
+}
+
+/** Whether the declarations in this at-rule are not the default values: they apply in some conditions only. */
+const isConditionalAtRule = (hdr) =>
+  /^@media\b/i.test(hdr)
+    ? !isDefaultMedia(hdr.slice("@media".length))
+    : /^@(?:supports|container|starting-style|(?:-\w+-)?keyframes|include|mixin|variant|if|else)\b/i.test(hdr);
+
+const TAILWIND_THEME_LAYER = "\0theme";
+
+/**
+ * The custom property declarations of the stylesheets, split by where they apply. The readers let the last declaration win,
+ * so each part is written in the order of the cascade: conditional blocks first, then the layers in their order, then the
+ * rest. A conditional value thus counts only for a token that has no other. The conditional dark ones come apart, because
+ * for those a default value outside the dark blocks also counts.
+ */
+function extractSplitCssText(...cssTexts) {
+  const newOut = () => ({ conditional: [], layers: new Map(), rest: [] });
+  const outs = { rootOut: newOut(), scopedOut: newOut(), darkRootOut: newOut(), darkScopedOut: newOut() };
+  // Layer names in the order in which they first occur; inside a layer, its own sublayers come before its direct rules.
+  const layerTree = new Map();
+  let anonymousLayers = 0;
+  const addLayer = (parent, name) => {
+    const path = [...parent, ...name.split(".")].slice(0, 32); // no real stylesheet nests deeper; bounds the walk below
+    let level = layerTree;
+    for (const seg of path) {
+      if (!level.has(seg)) level.set(seg, new Map());
+      level = level.get(seg);
+    }
+    return path;
+  };
+  // Tailwind writes the variables of `@theme` into its first layer, so any other rule wins over them.
+  addLayer([], TAILWIND_THEME_LAYER);
+  for (const cssText of cssTexts) splitCssTextInto(cssText, outs, addLayer, () => `\0${anonymousLayers++}`);
+  const layerOrder = [];
+  const walkLayers = (level, prefix) => {
+    for (const [seg, sub] of level) {
+      walkLayers(sub, `${prefix}${seg}.`);
+      layerOrder.push(`${prefix}${seg}.`);
+    }
+  };
+  walkLayers(layerTree, "");
+  const inOrder = ({ layers, rest }) => [...layerOrder.flatMap((name) => layers.get(name) || []), ...rest].join("");
+  return {
+    rootCss: outs.rootOut.conditional.join("") + inOrder(outs.rootOut),
+    scopedCss: outs.scopedOut.conditional.join("") + inOrder(outs.scopedOut),
+    darkRootCss: inOrder(outs.darkRootOut),
+    darkScopedCss: inOrder(outs.darkScopedOut),
+    darkConditionalCss: [outs.darkRootOut.conditional.join(""), outs.darkScopedOut.conditional.join("")],
+  };
+}
+
+function splitCssTextInto(cssText, { rootOut, scopedOut, darkRootOut, darkScopedOut }, addLayer, anonymousLayer) {
   const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true });
-  const rootOut = [];
-  const scopedOut = [];
-  const darkRootOut = [];
-  const darkScopedOut = [];
   let idx = 0;
   let depth = 0;
   let skipDepth = null;
@@ -4262,6 +4312,8 @@ function extractSplitCssText(cssText) {
   let quote = null;
   let interpDepth = 0;
   const scopeStack = [];
+  // Per open block: whether it, or a block around it, is conditional, and the path of its cascade layer.
+  const cascadeStack = [{ conditional: false, layer: [] }];
 
   const activeScope = () => {
     for (let k = scopeStack.length - 1; k >= 0; k--) {
@@ -4270,9 +4322,14 @@ function extractSplitCssText(cssText) {
     return "root";
   };
   const targetBuf = () => {
-    const sc = activeScope();
-    if (darkDepth !== null) return sc === "scoped" ? darkScopedOut : darkRootOut;
-    return sc === "scoped" ? scopedOut : rootOut;
+    const scoped = activeScope() === "scoped";
+    const out = darkDepth !== null ? (scoped ? darkScopedOut : darkRootOut) : scoped ? scopedOut : rootOut;
+    const { conditional, layer } = cascadeStack.at(-1);
+    if (conditional) return out.conditional;
+    if (layer.length === 0) return out.rest;
+    const name = `${layer.join(".")}.`;
+    if (!out.layers.has(name)) out.layers.set(name, []);
+    return out.layers.get(name);
   };
 
   while (idx < cleaned.length) {
@@ -4338,10 +4395,9 @@ function extractSplitCssText(cssText) {
       const hdr = curHeader.trim();
       curHeader = "";
       pending = "";
-      const isDarkMedia = /(?:@media[^{]*prefers-color-scheme\s*:\s*dark)/i.test(hdr);
-      const isLightMedia =
-        /(?:@media[^{]*prefers-color-scheme\s*:\s*light)/i.test(hdr) &&
-        !/\bnot\s*(?:\(|(?:all|screen|print)\s+and\s+\()\s*prefers-color-scheme\s*:\s*light\b/i.test(hdr);
+      const scheme = mediaScheme(hdr);
+      const isDarkMedia = scheme === "dark";
+      const isLightMedia = scheme === "light";
       const isEmptySel = isEmptySelectorHeader(hdr);
       const isDarkSel = !isEmptySel && isDarkSelectorHeader(hdr);
       const isExplicitLightSel = !isEmptySel && isExplicitLightSelectorHeader(hdr);
@@ -4361,6 +4417,12 @@ function extractSplitCssText(cssText) {
       else if (/^@(?:media|supports|layer|container|document|scope)\b/i.test(hdr)) nextKind = "container";
       else if (!isEmptySel && darkDepth !== null && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
       scopeStack.push(nextKind);
+      const around = cascadeStack.at(-1);
+      const layerName = /^@layer\b\s*(.*)$/is.exec(hdr)?.[1].trim();
+      cascadeStack.push({
+        conditional: around.conditional || isConditionalAtRule(hdr),
+        layer: /^@theme\b/i.test(hdr) ? [TAILWIND_THEME_LAYER] : layerName === undefined ? around.layer : addLayer(around.layer, layerName || anonymousLayer()),
+      });
       if (skipDepth === null) targetBuf().push(" { ");
     } else if (ch === "}") {
       const wasSkipped = skipDepth !== null;
@@ -4372,12 +4434,15 @@ function extractSplitCssText(cssText) {
       if (!wasSkipped && pending) bufBeforeReset.push(pending);
       pending = "";
       scopeStack.pop();
+      if (cascadeStack.length > 1) cascadeStack.pop();
       if (!wasSkipped && bufBeforeReset) {
         bufBeforeReset.push(" }\n");
       }
     } else {
       if (ch === ";") {
-        if (skipDepth === null && !/^\s*@(?:import|charset|namespace)\b/i.test(pending)) {
+        const layerNames = /^\s*@layer\s+(.+)$/is.exec(pending)?.[1];
+        if (layerNames) for (const name of layerNames.split(",")) addLayer(cascadeStack.at(-1).layer, name.trim());
+        else if (skipDepth === null && !/^\s*@(?:import|charset|namespace)\b/i.test(pending)) {
           targetBuf().push(`${pending};`);
         }
         pending = "";
@@ -4390,7 +4455,7 @@ function extractSplitCssText(cssText) {
     idx++;
   }
   if (skipDepth === null && pending) targetBuf().push(pending);
-  return { rootCss: rootOut.join(""), scopedCss: scopedOut.join(""), darkRootCss: darkRootOut.join(""), darkScopedCss: darkScopedOut.join("") };
+  for (const out of [rootOut, scopedOut, darkRootOut, darkScopedOut]) for (const part of [out.conditional, ...out.layers.values(), out.rest]) if (part.length > 0) part.push("\n");
 }
 
 function parseOuterVarCall(rawVal) {
@@ -5326,25 +5391,16 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   ]);
 
   // Pass 2 & 3: merge all :root/@theme CSS custom properties before component-scoped rules
-  const rootCssChunks = [];
-  const scopedCssChunks = [];
-  const darkRootCssChunks = [];
-  const darkScopedCssChunks = [];
-  for (const rawCss of cssTexts) {
-    const { rootCss, scopedCss, darkRootCss, darkScopedCss } = extractSplitCssText(rawCss);
-    if (rootCss) rootCssChunks.push(rootCss);
-    if (scopedCss) scopedCssChunks.push(scopedCss);
-    if (darkRootCss) darkRootCssChunks.push(darkRootCss);
-    if (darkScopedCss) darkScopedCssChunks.push(darkScopedCss);
-  }
-  if (rootCssChunks.length > 0) {
+  const { rootCss, scopedCss, darkRootCss, darkScopedCss, darkConditionalCss } = extractSplitCssText(...cssTexts);
+  if (rootCss) {
     const lockedAfterDtcg = collectMapKeys(out, aliases, composites);
-    extractCustomPropsFromSplitSlice(rootCssChunks.join("\n"), out, aliases, fallbacks, composites, lockedAfterDtcg);
+    extractCustomPropsFromSplitSlice(rootCss, out, aliases, fallbacks, composites, lockedAfterDtcg);
   }
-  if (scopedCssChunks.length > 0) {
+  if (scopedCss) {
     const lockedAfterRoot = collectMapKeys(out, aliases, composites);
-    extractCustomPropsFromSplitSlice(scopedCssChunks.join("\n"), out, aliases, fallbacks, composites, lockedAfterRoot);
+    extractCustomPropsFromSplitSlice(scopedCss, out, aliases, fallbacks, composites, lockedAfterRoot);
   }
+  const baseCanons = collectMapKeys(out, aliases, composites);
 
   const baseOut = new Map(out);
   if (out.__modes) baseOut.__modes = out.__modes;
@@ -5370,17 +5426,21 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   const redeclared = [...cssDeclCounts].filter(([, n]) => n > 1).map(([k]) => k);
   Object.defineProperty(out, "__redeclaredCanons", { value: affectedCanons(redeclared, aliases, fallbacks, composites), enumerable: false });
 
-  if (darkRootCssChunks.length > 0 || darkScopedCssChunks.length > 0) {
+  if (darkRootCss || darkScopedCss || darkConditionalCss.some(Boolean)) {
     const darkOut = new Map();
     const darkAliases = new Map();
     const darkFallbacks = new Map();
     const darkComposites = new Map();
-    if (darkRootCssChunks.length > 0) {
-      extractCustomPropsFromSplitSlice(darkRootCssChunks.join("\n"), darkOut, darkAliases, darkFallbacks, darkComposites, new Set());
+    if (darkRootCss) {
+      extractCustomPropsFromSplitSlice(darkRootCss, darkOut, darkAliases, darkFallbacks, darkComposites, new Set());
     }
-    if (darkScopedCssChunks.length > 0) {
+    if (darkScopedCss) {
       const lockedAfterDarkRoot = collectMapKeys(darkOut, darkAliases, darkComposites);
-      extractCustomPropsFromSplitSlice(darkScopedCssChunks.join("\n"), darkOut, darkAliases, darkFallbacks, darkComposites, lockedAfterDarkRoot);
+      extractCustomPropsFromSplitSlice(darkScopedCss, darkOut, darkAliases, darkFallbacks, darkComposites, lockedAfterDarkRoot);
+    }
+    for (const css of darkConditionalCss.filter(Boolean)) {
+      const locked = new Set([...baseCanons, ...collectMapKeys(darkOut, darkAliases, darkComposites)]);
+      extractCustomPropsFromSplitSlice(css, darkOut, darkAliases, darkFallbacks, darkComposites, locked);
     }
     const darkKeys = new Set([...darkOut.keys(), ...darkAliases.keys(), ...darkComposites.keys()]);
     const darkOverrideCanons = new Set([...darkKeys].map(canonKey));

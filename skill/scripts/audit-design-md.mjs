@@ -11,7 +11,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "nod
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { cvdIndistinctMessage, evaluateCvdPaletteDistinctness } from "./audit-runtime.mjs";
-import { blendOver, contrastRatio, dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { blendOver, contrastRatio, cssFontFamily, dtcgColorValueProblem, dtcgDimensionValueProblem, dtcgFontWeightValueProblem, fontWeightNumber, parseCssColorToRgba } from "./audit-tokens.mjs";
 import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
@@ -3507,6 +3507,34 @@ function listUnexportedColors(parsed, rawText) {
   return out;
 }
 
+// What a typography key holds, by the nearest part of its name that says so (`h1.fontSize`, `weights.medium`, `font-sans`).
+const TYPOGRAPHY_KINDS = [
+  ["fontWeight", /weight/i],
+  ["lineHeight", /line[-_]?height|leading/i],
+  ["size", /size|scale|spacing|tracking/i],
+  ["other", /style|stretch|variant|variation|feature|kerning|transform|decoration/i],
+  ["fontFamily", /family|typeface|^[Ff]onts?(?![a-z])/],
+];
+function typographyKind(key) {
+  for (const seg of key.split(".").reverse()) {
+    const hit = TYPOGRAPHY_KINDS.find(([, re]) => re.test(seg));
+    if (hit) return hit[0];
+  }
+  return "other";
+}
+
+/** A `spacing`, `rounded` or `typography` value as a DTCG token of the type that the value has. DTCG has no type for a keyword (`letterSpacing: normal`): that is a "string". */
+function dtcgTokenOf(v, kind = "size") {
+  if (isDtcgDimensionObject(v)) return { $type: "dimension", $value: { value: v.value, unit: v.unit.trim() } };
+  if (kind === "fontWeight" && dtcgFontWeightValueProblem(v) === null) return { $type: "fontWeight", $value: v };
+  if (kind === "fontWeight" && dtcgFontWeightValueProblem(fontWeightNumber(v)) === null) return { $type: "fontWeight", $value: fontWeightNumber(v) };
+  if (kind === "fontFamily" && (typeof v === "string" || Array.isArray(v))) return { $type: "fontFamily", $value: v };
+  const text = safeToString(v).trim();
+  const number = text === "" ? NaN : Number(text);
+  if (Number.isFinite(number) && (number !== 0 || kind === "lineHeight")) return { $type: "number", $value: number };
+  return { $type: dtcgDimensionValueProblem(text) === null ? "dimension" : "string", $value: text };
+}
+
 function buildDesignMdExportObj(parsed) {
   const buckets = buildModeColorEntries(parsed.colors, parsed.keyLineMap);
   const lightBucket = buckets.find((b) => b.mode === "light") || buckets.find((b) => b.mode === "default");
@@ -3556,26 +3584,15 @@ function buildDesignMdExportObj(parsed) {
   }
   const spacingGroup = {};
   for (const { key: k, value: v } of exportableLeaves(parsed.spacing)) {
-    setNested(spacingGroup, normalizeKeySegs(k), {
-      $type: "dimension",
-      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
-    });
+    setNested(spacingGroup, normalizeKeySegs(k), dtcgTokenOf(v));
   }
   const roundedGroup = {};
   for (const { key: k, value: v } of exportableLeaves(parsed.rounded)) {
-    setNested(roundedGroup, normalizeKeySegs(k), {
-      $type: "dimension",
-      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : safeToString(v),
-    });
+    setNested(roundedGroup, normalizeKeySegs(k), dtcgTokenOf(v));
   }
   const typoGroup = {};
   for (const { key: k, value: v } of exportableLeaves(parsed.typography)) {
-    const low = k.toLowerCase();
-    const $type = low.includes("weight") ? "fontWeight" : low.includes("font") ? "fontFamily" : "dimension";
-    setNested(typoGroup, normalizeKeySegs(k), {
-      $type,
-      $value: isDtcgDimensionObject(v) ? { value: v.value, unit: v.unit.trim() } : v,
-    });
+    setNested(typoGroup, normalizeKeySegs(k), dtcgTokenOf(v, typographyKind(k)));
   }
 
   return {
@@ -3658,7 +3675,9 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
     .map((e) => {
       const slug = toSlug(e.key);
       const varName = slug.startsWith("font-") ? `--${slug}` : `--typography-${slug}`;
-      return `  ${varName}: ${cssVal(e.value)};`;
+      const kind = typographyKind(e.key);
+      const value = kind === "fontWeight" ? fontWeightNumber(e.value) ?? e.value : kind === "fontFamily" ? cssFontFamily(e.value) : e.value;
+      return `  ${varName}: ${cssVal(value)};`;
     });
 
   if (cleanFmt === "css") {

@@ -11,6 +11,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exportDtcgTokens } from "./audit-tokens.mjs";
+import { exportTypesTree, FONT_WEIGHT_KEYWORDS } from "./audit-tokens-selftest.mjs";
 import { splitTopLevelCommas } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
@@ -6650,6 +6652,140 @@ spacing:
       assert.deepEqual(matchedFor(`${root}[data-contrast=more] { --space-1: 6px; }\n`), ["space.1"], "R14-tokens-40: a second definition");
       assert.deepEqual(matchedFor(":root { --u: 4px; --space-1: var(--u); }\n.more { --u: 6px; }\n"), ["space.1"], "R14-tokens-40: through another variable");
       assert.deepEqual(matchedFor(`${root}.dark { --space-9: 0; }\n.more { --space-1: 6px; }\n`), ["dark.space.1", "space.1"], "R14-tokens-40: dark blocks are read");
+    }
+
+    {
+      // R14-runtime-13: the value of a token is the one that applies by default, whatever the order of the blocks. A value from a
+      // conditional block or a weaker cascade layer counts only for a token that has no other.
+      const cssFile = join(scratch, "r14-cascade.css");
+      const valueOf = (css, dark = false) => {
+        writeFileSync(cssFile, css);
+        const tokens = loadDefinedTokens(cssFile);
+        return (dark ? tokens.__darkCssTokens : tokens)?.get("duration.fast");
+      };
+      const own = ":root { --duration-fast: 150ms; }";
+      const other = ":root { --duration-fast: 0ms; }";
+      const conditional = [
+        "@media (prefers-reduced-motion: reduce)",
+        "@media (prefers-reduced-motion)",
+        "@media not (prefers-reduced-motion: no-preference)",
+        "@media (prefers-contrast: more)",
+        "@media (forced-colors: active)",
+        "@media print",
+        "@media not all",
+        "@media (max-width: 600px)",
+        "@media (width < 600px)",
+        "@media screen and (min-width: 600px)",
+        "@media print, (orientation: landscape)",
+        "@media (prefers-color-scheme: light) and (prefers-contrast: more)",
+        "@supports (color: oklch(0 0 0))",
+        "@supports not (display: grid)",
+        "@container (min-width: 10px)",
+        "@container card style(--x: 1)",
+        "@starting-style",
+        "@include phone",
+      ];
+      for (const rule of conditional) {
+        for (const wrap of [(css) => `${rule} { ${css} }`, (css) => `@media screen { ${rule} { ${css} } }`, (css) => `${rule} { @layer a { ${css} } }`]) {
+          assert.equal(valueOf(`${own} ${wrap(other)}`), "150ms", `R14-runtime-13: after the default: ${wrap(other)}`);
+          assert.equal(valueOf(`${wrap(other)} ${own}`), "150ms", `R14-runtime-13: before the default: ${wrap(other)}`);
+          assert.equal(valueOf(wrap(other)), "0ms", `R14-runtime-13: the only value: ${wrap(other)}`);
+        }
+        assert.equal(valueOf(`:root { --duration-fast: 150ms; ${rule} { --duration-fast: 0ms; } }`), "150ms", `R14-runtime-13: nested in the rule: ${rule}`);
+        assert.equal(valueOf(`.card { --duration-fast: 150ms; } ${rule} { .card { --duration-fast: 0ms; } }`), "150ms", `R14-runtime-13: in a component: ${rule}`);
+        assert.equal(valueOf(`${own} @media (prefers-color-scheme: dark) { ${rule} { ${other} } }`, true), undefined, `R14-runtime-13: conditional dark, no dark default: ${rule}`);
+        assert.equal(valueOf(`${own} .dark { --duration-fast: 90ms; } ${rule} { .dark { --duration-fast: 0ms; } }`, true), "90ms", `R14-runtime-13: conditional dark, dark default: ${rule}`);
+      }
+      // These hold on every screen, so the last one still wins.
+      for (const rule of [
+        "@media screen",
+        "@media all",
+        "@media only screen",
+        "@media print, screen",
+        "@media not print",
+        "@media (prefers-reduced-motion: no-preference)",
+        "@media not (prefers-reduced-motion: reduce)",
+        "@media screen and (prefers-contrast: no-preference)",
+        "@media (prefers-color-scheme: light)",
+        "@media not all and (prefers-color-scheme: dark)",
+      ]) {
+        assert.equal(valueOf(`${own} ${rule} { ${other} }`), "0ms", `R14-runtime-13: ${rule}`);
+      }
+      for (const rule of ["@media (prefers-color-scheme: dark)", "@media not (prefers-color-scheme: light)"]) {
+        const css = `${own} ${rule} { ${other} }`;
+        assert.deepEqual([valueOf(css), valueOf(css, true)], ["150ms", "0ms"], `R14-runtime-13: ${rule}`);
+      }
+      const layer = (name, ms) => `@layer ${name} { :root { --duration-fast: ${ms}ms; } }`;
+      for (const [css, want] of [
+        [`${own} ${layer("base", 0)}`, "150ms"],
+        [layer("base", 0), "0ms"],
+        [`${layer("a", 1)} ${layer("b", 2)}`, "2ms"],
+        [`@layer b, a; ${layer("a", 1)} ${layer("b", 2)}`, "1ms"],
+        [`@layer a { :root { --duration-fast: 1ms; } ${layer("sub", 2)} }`, "1ms"],
+        [`${layer("a", 1)} ${layer("a.sub", 2)}`, "1ms"],
+        [`${layer("", 1)} ${layer("", 2)}`, "2ms"],
+        [`${own} @theme { --duration-fast: 1ms; }`, "150ms"],
+        [`${layer("base", 2)} @theme inline { --duration-fast: 1ms; }`, "2ms"],
+        ["@theme { --duration-fast: 1ms; }", "1ms"],
+        [`${layer("a", 1)} @media print { ${layer("b", 2)} }`, "1ms"],
+      ]) {
+        assert.equal(valueOf(css), want, `R14-runtime-13: ${css}`);
+      }
+      // Across files, in either order of reading.
+      const dir = join(scratch, "r14-cascade");
+      mkdirSync(dir);
+      for (const [a, b] of [[own, `@media print { ${other} }`], [`@media print { ${other} }`, own]]) {
+        writeFileSync(join(dir, "a.css"), a);
+        writeFileSync(join(dir, "b.css"), b);
+        assert.equal(loadDefinedTokens(dir).get("duration.fast"), "150ms", "R14-runtime-13: across files");
+      }
+      // A Figma number has no unit; next to a duration it is milliseconds.
+      for (const [css, figma, matched] of [["150ms", 150, 1], ["0.15s", 150, 1], ["150ms", 0.15, 0], ["200ms", 150, 0], ["150ms", "150", 0]]) {
+        writeFileSync(cssFile, `:root { --duration-fast: ${css}; }`);
+        const figmaFile = join(scratch, "r14-cascade.json");
+        writeFileSync(figmaFile, JSON.stringify({ "duration/fast": figma }));
+        const { summary } = compareVertices({ figmaPath: figmaFile, tokensArg: cssFile });
+        assert.deepEqual([summary.matchedCount, summary.valueDriftCount], [matched, 1 - matched], `R14-runtime-13: ${css} and ${JSON.stringify(figma)}`);
+      }
+    }
+
+    {
+      // R14-runtime-15: figma-diff reads the values of the CSS export as those of the tokens they come from, and Tailwind gets the
+      // same values. Left out: a custom dash (CSS has none) and a gradient, whose stop list is not compared with its JSON form.
+      const tree = exportTypesTree();
+      delete tree.gradient;
+      delete tree.strokestyle.v2;
+      delete tree.border.v1;
+      const jsonFile = join(scratch, "r14-types.tokens.json");
+      const cssFile = join(scratch, "r14-types.css");
+      writeFileSync(jsonFile, JSON.stringify(tree));
+      const css = exportDtcgTokens(tree, "css");
+      writeFileSync(cssFile, css);
+      const source = loadDefinedTokens(jsonFile);
+      const back = loadDefinedTokens(cssFile);
+      const flat = Object.entries(tree).flatMap(([type, tokens]) => Object.entries(tokens).map(([name, t]) => [type, name, t.$value]));
+      for (const [type, name, value] of flat) {
+        if (type === "typography") {
+          for (const [sub, v] of Object.entries(value)) {
+            const got = back.get(`${type}-${name}-${sub.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
+            assert.ok(valuesMatch(Array.isArray(v) ? '"Exo 2", serif' : v, got, null, { allowFontWeightCoercion: sub === "fontWeight" }), `R14-runtime-15: ${type}.${name}.${sub}: ${JSON.stringify(v)} is read back as ${got}`);
+          }
+        } else {
+          const [want, got] = [source.get(`${type}.${name}`), back.get(`${type}.${name}`)];
+          assert.ok(want !== undefined && got !== undefined && valuesMatch(want, got), `R14-runtime-15: ${type}.${name}: ${want} is read back as ${got}`);
+        }
+      }
+      const values = (text) => [...text.matchAll(/^ {2}--[\w-]+: (.*);$/gm)].map((m) => m[1]);
+      assert.deepEqual(values(exportDtcgTokens(tree, "tailwind-v4")), values(css), "R14-runtime-15: tailwind-v4");
+      // One table of weight names for the exports and for the comparison, in every spelling.
+      for (const [name, n] of Object.entries(FONT_WEIGHT_KEYWORDS)) {
+        writeFileSync(cssFile, `:root { --font-weight-x: ${n}; }`);
+        const figmaFile = join(scratch, "r14-weight.json");
+        for (const spelling of [name, name.replace(/(^|-)(\w)/g, (m, dash, c) => c.toUpperCase()), name.replace("-", " ")]) {
+          writeFileSync(figmaFile, JSON.stringify({ "font/weight/x": spelling }));
+          assert.equal(compareVertices({ figmaPath: figmaFile, tokensArg: cssFile }).summary.matchedCount, 1, `R14-runtime-15: ${spelling} and ${n}`);
+        }
+      }
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");
