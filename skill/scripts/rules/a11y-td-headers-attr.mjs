@@ -1,5 +1,5 @@
 /** dsaf/a11y-td-headers-attr: every id in a cell's `headers` must name another cell of the same table (WCAG 1.3.1). */
-import { attrIsTrue, attrValue, defineRule } from "../rule-api.mjs";
+import { attrValue, defineRule } from "../rule-api.mjs";
 
 const TABLE_ROLES = new Set(["", "table", "grid", "treegrid"]);
 
@@ -25,7 +25,7 @@ export default defineRule({
         if (!node.isNative || node.tag !== "table" || node.hasSpread || node.notRendered) return;
         const role = attrValue(node.byBase.get("role"));
         if (node.byBase.has("role") && (role === null || !TABLE_ROLES.has(role.trim().toLowerCase().split(/\s+/)[0] || ""))) return;
-        if (attrIsTrue(node.byBase.get("aria-hidden"))) return;
+        if (node.isHidden) return;
         const cellIds = new Set();
         const withHeaders = [];
         const stack = [];
@@ -53,6 +53,7 @@ export default defineRule({
           for (let i = (ch.children || []).length - 1; i >= 0; i--) stack.push(ch.children[i]);
         }
         withHeaders.sort((a, b) => (a.headers.offset ?? a.cell.start ?? 0) - (b.headers.offset ?? b.cell.start ?? 0));
+        if (withHeaders.length === 0 || context.hasOpenContent(node, /^(?:td|th|caption)$/)) return; // the header row can come from elsewhere
         for (const { cell, headers, tokens, ownId } of withHeaders) {
           const self = tokens.find((t) => t === ownId);
           const missing = tokens.filter((t) => t !== ownId && !cellIds.has(t));

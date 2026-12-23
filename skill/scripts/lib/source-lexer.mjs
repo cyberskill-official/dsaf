@@ -25,7 +25,9 @@ class TextMap {
   find(s) {
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const t = this.entries[i].s;
-      if (t.length === s.length && this.marks.every((p) => t[p] === s[p]) && t === s) return i;
+      if (t.length !== s.length || !this.marks.every((p) => t[p] === s[p]) || t !== s) continue;
+      this.entries[i].s = s; // an equal copy is compared in full each time, the same object is not
+      return i;
     }
     return -1;
   }
@@ -657,37 +659,25 @@ function skipWsAndBlockCommentsBack(s, pos, minStart = 0, allowNewlines = true, 
 const VOID_HTML_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 
 export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStart, allowJsx = true) {
-  // C4: only a `//` that starts before lineEnd counts, so search the line, not the rest of the string.
-  const fsFrom = Math.max(0, lineStart);
-  const fsRel = str.slice(fsFrom, Math.max(0, lineEnd + 1)).indexOf("//");
-  const firstSlash = fsRel === -1 ? -1 : fsFrom + fsRel;
-  if (firstSlash === -1 || firstSlash >= lineEnd) return -1;
+  // C4: only a `//` that starts before lineEnd counts.
+  const firstSlash = nextIndexOf(str, "//", Math.max(0, lineStart), lineEnd);
+  if (firstSlash === -1) return -1;
   let scanStart = lineStart;
   if (lineStart > minStart) {
-    const btIdx = str.indexOf("`", lineStart);
-    const hasBt = btIdx !== -1 && btIdx < lineEnd;
-    const bcCloseIdx = str.indexOf("*/", lineStart);
-    const hasBlockClose = bcCloseIdx !== -1 && bcCloseIdx < lineEnd;
-    const prevBlockOpen = str.lastIndexOf("/*", lineStart);
-    const prevBlockClose = str.lastIndexOf("*/", lineStart);
-    const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevBlockClose;
-    const hasStyleClose = allowJsx && /<\/style\s*>/i.test(str.slice(lineStart, lineEnd));
-    const prevStyleOpen = hasStyleClose ? str.slice(minStart, lineStart).toLowerCase().lastIndexOf("<style") : -1;
-    const prevStyleOpenAbs = prevStyleOpen !== -1 ? minStart + prevStyleOpen : -1;
-    const hasPriorBt = lineStart > minStart && str.lastIndexOf("`", lineStart - 1) >= minStart;
-    const hasPriorJsx = allowJsx && lineStart > minStart && str.lastIndexOf("<", lineStart - 1) >= minStart;
-    const singleSlashIdx = lineStart > minStart ? str.indexOf("/", lineStart) : -1;
-    const hasSlashBeforeComment = singleSlashIdx !== -1 && singleSlashIdx < firstSlash;
-    if (hasBt || hasBlockClose || maybeInBlock || prevStyleOpenAbs !== -1 || hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
-      if (hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
-        scanStart = minStart;
-      } else {
+    if (
+      nextIndexOf(str, "/", lineStart, firstSlash) !== -1 ||
+      nextIndexOf(str, "`", minStart, lineStart) !== -1 ||
+      (allowJsx && nextIndexOf(str, "<", minStart, lineStart) !== -1)
+    ) {
+      scanStart = minStart;
+    } else {
+      // No `<` before the line, so no open `<style>` either.
+      const prevBlockOpen = prevIndexOf(str, "/*", lineStart);
+      const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevIndexOf(str, "*/", lineStart);
+      if (maybeInBlock || nextIndexOf(str, "`", lineStart, lineEnd) !== -1 || nextIndexOf(str, "*/", lineStart, lineEnd) !== -1) {
         let anchor = Math.max(minStart, lineStart - 4096);
         if (maybeInBlock && prevBlockOpen < anchor) {
           anchor = prevBlockOpen;
-        }
-        if (prevStyleOpenAbs !== -1 && prevStyleOpenAbs < anchor) {
-          anchor = prevStyleOpenAbs;
         }
         if (anchor > minStart) {
           const prevNl = str.lastIndexOf("\n", anchor);
@@ -709,27 +699,62 @@ export function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = l
       }
     }
   }
-  if (lineEnd - scanStart <= 2 * LINE_COMMENT_CP_STEP) return scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx);
+  const isLong = str.length > LONG_TEXT;
+  if (isLong && lineEnd - scanStart <= 2 * LINE_COMMENT_CP_STEP) return scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx);
   // The scan from `scanStart` is the same for every end of the line, so a caller that asks about place after place of one
-  // long line would repeat it each time. It is done once, with its state kept every LINE_COMMENT_CP_STEP characters, and a
-  // call goes on from the last state before its own end.
-  let runs = LINE_COMMENT_RUNS_CACHE.get(str);
-  if (!runs) pushLru(LINE_COMMENT_RUNS_CACHE, str, (runs = new Map()));
+  // long line would repeat it each time. It is done once: the comments it meets are kept, and its state every
+  // LINE_COMMENT_CP_STEP characters. Only an end inside a tag or a regex, which the scan takes whole, needs a scan of its own.
+  const cache = isLong ? LINE_COMMENT_RUNS_CACHE : LINE_COMMENT_SHORT_RUNS_CACHE;
+  let runs = cache.get(str);
+  if (!runs) pushLru(cache, str, (runs = new Map()));
   const runKey = allowJsx ? scanStart : -1 - scanStart;
   let run = runs.get(runKey);
-  if (!run) pushLru(runs, runKey, (run = { scannedTo: scanStart, states: [], comments: [] }));
-  if (lineEnd - run.scannedTo > LINE_COMMENT_CP_STEP) {
-    scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx, run.states.at(-1), run);
-    run.scannedTo = Math.max(run.scannedTo, lineEnd);
+  if (!run) pushLru(runs, runKey, (run = { scannedTo: scanStart, states: [], comments: [], whole: [] }));
+  if (lineEnd > run.scannedTo) {
+    run.scannedTo = Math.min(str.length, lineEnd + LINE_COMMENT_CP_STEP);
+    scanForLineComment(str, scanStart, lineStart, run.scannedTo, allowJsx, run.states.at(-1), run);
   }
-  const from = run.states[countUpTo(run.states, lineEnd, (x) => x.k) - 1];
-  const found = from && run.comments[countUpTo(run.comments, lineStart - 1)];
-  if (found < from?.k) return found;
-  return scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx, from);
+  const found = run.comments[countUpTo(run.comments, lineStart - 1)];
+  if (found + 1 < lineEnd) return found;
+  const cut = run.whole[countUpTo(run.whole, lineEnd - 1, (x) => x[0]) - 1];
+  if (!cut || cut[1] < lineEnd || nextIndexOf(str, "//", Math.max(cut[0], lineStart), lineEnd) === -1) return -1;
+  return scanForLineComment(str, scanStart, lineStart, lineEnd, allowJsx, run.states[countUpTo(run.states, cut[0], (x) => x.k) - 1]);
+}
+
+// Where each of a few marks is in a long text. A search for a mark that is not there reads the whole text, and the scanners
+// ask from place after place.
+const LONG_TEXT = 8192;
+const MARK_OFFSETS_CACHE = new TextMap();
+function markOffsets(s, mark) {
+  let marks = MARK_OFFSETS_CACHE.get(s);
+  if (!marks) pushLru(MARK_OFFSETS_CACHE, s, (marks = new Map()));
+  let list = marks.get(mark);
+  if (!list) {
+    marks.set(mark, (list = []));
+    for (let p = s.indexOf(mark); p !== -1; p = s.indexOf(mark, p + 1)) list.push(p);
+  }
+  return list;
+}
+/** The first `mark` that starts in [from, end), or -1. */
+function nextIndexOf(s, mark, from, end) {
+  let at;
+  if (s.length <= LONG_TEXT) at = s.indexOf(mark, from);
+  else {
+    const list = markOffsets(s, mark);
+    at = list[countUpTo(list, from - 1)] ?? -1;
+  }
+  return at < end ? at : -1;
+}
+/** `s.lastIndexOf(mark, upTo)` */
+function prevIndexOf(s, mark, upTo) {
+  if (s.length <= LONG_TEXT) return s.lastIndexOf(mark, upTo);
+  const list = markOffsets(s, mark);
+  return list[countUpTo(list, upTo) - 1] ?? -1;
 }
 
 const LINE_COMMENT_CP_STEP = 2048;
 const LINE_COMMENT_RUNS_CACHE = new TextMap();
+const LINE_COMMENT_SHORT_RUNS_CACHE = new TextMap(); // apart, so that short windows do not push out the scan of the file
 /** How many entries of a sorted list are at most `max`. */
 function countUpTo(list, max, at = (x) => x) {
   let lo = 0;
@@ -744,8 +769,9 @@ function countUpTo(list, max, at = (x) => x) {
 
 /**
  * The scan of findLineCommentStartOnLine: from `scanStart`, or from the state `from`, to `endAt`. With `run` it answers
- * nothing: it records the start of every line comment and a copy of its state every LINE_COMMENT_CP_STEP characters, and
- * takes tokens whole (`lineEnd` is the end of the text), so that a state holds for every end behind it.
+ * nothing: it records the start of every line comment, the first and last offset of every tag and regex, and a copy of its
+ * state every LINE_COMMENT_CP_STEP characters. It takes tokens whole (`lineEnd` is the end of the text), so that a state
+ * holds for every end behind it.
  */
 function scanForLineComment(str, scanStart, lineStart, endAt, allowJsx, from = null, run = null) {
   const lineEnd = run ? str.length : endAt;
@@ -795,6 +821,9 @@ function scanForLineComment(str, scanStart, lineStart, endAt, allowJsx, from = n
     if (!run) return k >= lineStart;
     if (!(run.comments.at(-1) >= k)) run.comments.push(k);
     return false;
+  };
+  const takeWhole = (start, last) => {
+    if (run && !(run.whole.at(-1)?.[0] >= start)) run.whole.push([start, last]);
   };
   for (let k = from ? from.k : scanStart; k < endAt; k++) {
     // A state with a very deep stack is not kept: copies of it would cost more than they save.
@@ -920,6 +949,7 @@ function scanForLineComment(str, scanStart, lineStart, endAt, allowJsx, from = n
           const openRes = tryScanJsxOpenAt(k);
           if (openRes) {
             if (openRes.end < lineEnd) {
+              takeWhole(k, openRes.end);
               pushJsxOpenTag(openRes);
               k = openRes.end;
               continue;
@@ -984,6 +1014,7 @@ function scanForLineComment(str, scanStart, lineStart, endAt, allowJsx, from = n
         const openRes = tryScanJsxOpenAt(k);
         if (openRes) {
           if (openRes.end < lineEnd) {
+            takeWhole(k, openRes.end);
             pushJsxOpenTag(openRes);
             k = openRes.end;
             continue;
@@ -1022,6 +1053,7 @@ function scanForLineComment(str, scanStart, lineStart, endAt, allowJsx, from = n
       if (canRegex) {
         const reEnd = skipJsRegexInExpr(str, k, "=", k, false, allowJsx);
         if (reEnd !== -1 && reEnd <= lineEnd) {
+          takeWhole(k, reEnd - 1);
           lastSig = "/";
           resetIdent();
           sawNewline = false;
@@ -2099,10 +2131,10 @@ const isNestedTokenModifierHeader = sharedIsNestedTokenModifierHeader;
 // sources). It was 60 % of a 10 s scan of a 50k-line themed HTML. The result
 // depends on where the window starts, so it cannot be made incremental without changing answers; the fix is one
 // forward tokenizer that this and createOpenMarkupCursor both query.
-function isHtmlAttrAssign(chars, quoteIdx) {
-  const near = chars.slice(Math.max(0, quoteIdx - 64), quoteIdx).join("");
-  if (!/[A-Za-z0-9_:\]\)-]\s*=\s*$/.test(near)) return false;
-  const tail = chars.slice(Math.max(0, quoteIdx - 2048), quoteIdx).join("");
+function isHtmlAttrAssign(strAt, quoteIdx) {
+  if (!/[A-Za-z0-9_:\]\)-]\s*=\s*$/.test(strAt(Math.max(0, quoteIdx - 64), quoteIdx))) return false;
+  const tail = strAt(Math.max(0, quoteIdx - 2048), quoteIdx);
+  if (!tail.includes("<")) return false;
   const braceStack = [];
   const markupStack = [];
   let q = null;
@@ -3521,14 +3553,15 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
   }
 
   const topFrame = () => (ctxStack.length > 0 ? ctxStack[ctxStack.length - 1] : null);
+  let scriptJsxDepth = 0;
   const activeScriptJsx = () => {
+    if (scriptJsxDepth === 0) return null; // no search through thousands of open tags
     for (let k = ctxStack.length - 1; k >= 0; k--) {
       if (ctxStack[k].kind === "script_jsx") return { frame: ctxStack[k], idx: k };
     }
     return null;
   };
   const enteredScriptBodies = new Set();
-  let scriptJsxDepth = 0;
   const enterScriptOrStyleTag = (tagRes, openTagText, bodyStartPos, allowJsxStyle = !isMarkupSfc) => {
     if (tagRes.tag === "script") enteredScriptBodies.add(bodyStartPos);
     if (tagRes.tag === "script" && RAW_TAG_JSX_RE.test(rawTagLang(openTagText))) {
@@ -3591,7 +3624,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
         lastSig = ">";
         continue;
       }
-      const sjInfo = scriptJsxDepth > 0 ? activeScriptJsx() : null;
+      const sjInfo = activeScriptJsx();
       if (sjInfo && sjInfo.frame.closeStart !== -1 && i >= sjInfo.frame.closeStart) {
         if (pos < sjInfo.frame.closeEnd) {
           i = pos;
@@ -4115,6 +4148,9 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
   let failedCssUrlTop = null;
   let interpCloseCache = null;
   const isInOpenMarkupAt = createOpenMarkupCursor(s, chars, optObj, strAt);
+  // The line of the last single quote: a one-line script has all its quotes on one line, so its ends are not searched again.
+  let lineFrom = 0;
+  let lineTo = -1;
   while (i < s.length) {
     if (!quote && (scriptBodyStarts.has(i) || (!isCssOnlyScan && i > 0 && s[i - 1] === ">" && isInOpenMarkupAt.isScriptBodyStart(i)))) {
       jsBoundaryStart = i;
@@ -4188,10 +4224,13 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
           prevWord
         );
       const isJsKeywordBefore = Boolean(kwM);
-      const eolIdx = s.indexOf("\n", i + 1);
-      const lineStartIdx = s.lastIndexOf("\n", i - 1) + 1;
-      const lineBeforeQuote = s.slice(lineStartIdx, i);
-      const restOfLine = s.slice(i + 1, eolIdx === -1 ? s.length : eolIdx);
+      if (i > lineTo) {
+        lineFrom = s.lastIndexOf("\n", i - 1) + 1;
+        lineTo = s.indexOf("\n", i + 1);
+        if (lineTo === -1) lineTo = s.length;
+      }
+      const lineBeforeQuote = s.slice(lineFrom, i).trimEnd();
+      const restOfLine = s.slice(i + 1, lineTo);
       const hasTagTextEqBefore = () => {
         if (lastSig !== "=") return false;
         let k = i - 1;
@@ -4224,7 +4263,6 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         }
         return false;
       };
-      const inTagTextEq = hasTagTextEqBefore();
       const isStrictJsKw =
         Boolean(kwM) &&
         /^(?:return|throw|typeof|void|delete|yield|await|export|import)$/.test(kwM[1]);
@@ -4234,13 +4272,19 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         /\.(?:css|scss|sass|less|js|mjs|cjs|ts|mts|cts|jsx|tsx)$/i.test(lowerFp) ||
         Boolean(isInOpenMarkupAt.inCodeContext?.(i)) ||
         (wantStringSpans && !isInMarkupProse);
+      if (!isPureCodeOrCss && !isJsKeywordBefore && /[A-Za-z0-9]/.test(prev) && (next === "" || /[A-Za-z\s<.,!?;:)\]}]/.test(next))) {
+        lastSig = ch;
+        i++;
+        continue;
+      }
+      const inTagTextEq = hasTagTextEqBefore();
       const isJsGtOp =
         lastSig === ">" &&
         !isInMarkupProse &&
         !isCssOnlyScan &&
         !(isMarkupSfc && isInOpenMarkupAt.inStyleTag?.(i)) &&
         (!isMarkupSfc || jsBoundaryStart > 0 || Boolean(isInOpenMarkupAt.inJsExpr?.(i))) &&
-        !/<\/?[A-Za-z][^>\n]*>\s*$|<>\s*$/.test(lineBeforeQuote);
+        !/<\/?[A-Za-z][^>]*>$|<>$/.test(lineBeforeQuote.slice(lineBeforeQuote.lastIndexOf(">", lineBeforeQuote.length - 2) + 1));
       const isJsValueContext =
         isJsKeywordBefore ||
         lastSig === "" ||
@@ -4260,16 +4304,35 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         return -1;
       };
       let hasClosingQuoteOnLine = false;
+      const allowMarkupChars =
+        !isInMarkupProse &&
+        (isPureCodeOrCss || isStrictJsKw || isJsGtOp || /[([,:;?+&|!{<]/.test(lastSig) || /=>\s*$/.test(prevWord) || (lastSig === "=" && !inTagTextEq));
+      // What stands between the two quotes, kept up to date: its last character, `<` or `>` in it, a tag open at its end.
+      let betweenSig = "";
+      let betweenAngle = false;
+      let betweenTag = 0; // 1 behind `<`, 2 behind `</`, 3 in the tag
+      const passBetween = (c) => {
+        const ws = isWsChar(c);
+        if (!ws) betweenSig = c;
+        if (c === "<" || c === ">") betweenAngle = true;
+        if (c === ">") betweenTag = 0;
+        else if (betweenTag !== 3) {
+          if (c === "<") betweenTag = 1;
+          else if (betweenTag > 0 && /[A-Za-z]/.test(c)) betweenTag = 3;
+          else if (betweenTag === 1 && c === "/") betweenTag = 2;
+          else if (betweenTag !== 1 || !ws) betweenTag = 0;
+        }
+      };
       for (let rq = 0; rq < restOfLine.length; rq++) {
         if (restOfLine[rq] === "\\" && rq + 1 < restOfLine.length) {
-          rq++;
+          passBetween(restOfLine[rq++]);
+          passBetween(restOfLine[rq]);
           continue;
         }
         if (restOfLine[rq] === "'") {
           const rPrev = rq > 0 ? restOfLine[rq - 1] : "";
           const rPrev2 = rq > 1 ? restOfLine[rq - 2] : "";
           const rNext = restOfLine[rq + 1] || "";
-          const between = restOfLine.slice(0, rq);
           const afterQ = restOfLine.slice(rq + 1, rq + 16);
           const isOtherLeadingContraction =
             !isPureCodeOrCss &&
@@ -4279,30 +4342,24 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
           const isProseTailApostrophe =
             !isPureCodeOrCss &&
             !isJsValueContext &&
-            !/[=([,:;?+&|!{]\s*$/.test(lineBeforeQuote) &&
+            !/[=([,:;?+&|!{]/.test(lineBeforeQuote.slice(-1)) &&
             (/[sSnN]/.test(rPrev) && /[A-Za-z0-9]/.test(rPrev2) || ((rPrev === "n" || rPrev === "N") && rPrev2 === "'")) &&
             (rNext === "" || /[\s<.,;:!?)\]}"]/.test(rNext));
-          const allowMarkupCharsInQuote =
-            !isInMarkupProse &&
-            (isPureCodeOrCss ||
-              isStrictJsKw ||
-              (isJsKeywordBefore && !/=\s*$/.test(between) && !/<\s*\/?[A-Za-z][^>]*$/.test(between)) ||
-              isJsGtOp ||
-              /[([,:;?+&|!{<]/.test(lastSig) ||
-              /=>\s*$/.test(prevWord) ||
-              (lastSig === "=" && !inTagTextEq));
+          const allowMarkupCharsInQuote = allowMarkupChars || (!isInMarkupProse && isJsKeywordBefore && betweenSig !== "=" && betweenTag !== 3);
           if (
             (isPureCodeOrCss || !(/[A-Za-z]/.test(rPrev) && /[A-Za-z]/.test(rNext))) &&
             !isOtherLeadingContraction &&
             !isProseTailApostrophe &&
-            (allowMarkupCharsInQuote || (!/[<>]/.test(between) && !/=\s*$/.test(between)))
+            (allowMarkupCharsInQuote || (!betweenAngle && betweenSig !== "="))
           ) {
             hasClosingQuoteOnLine = true;
             break;
           }
         }
+        passBetween(restOfLine[rq]);
+        if (betweenAngle && !allowMarkupChars && !isJsKeywordBefore) break; // no quote behind it can close this one
       }
-      if (!hasClosingQuoteOnLine && (isPureCodeOrCss || isJsValueContext) && /(?<!\\)(?:\\\\)*\\\r?$/.test(restOfLine)) {
+      if (!hasClosingQuoteOnLine && (isPureCodeOrCss || isJsValueContext) && /\\\r?$/.test(restOfLine.slice(-2)) && /(?<!\\)(?:\\\\)*\\\r?$/.test(restOfLine)) {
         hasClosingQuoteOnLine = findJsQuoteCloseWithCont(s, i, "'") !== -1;
       }
       const inTagTextEqFinal =
@@ -4323,19 +4380,13 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         (prev === "" || /[\s>([]/.test(prev)) &&
         /^(?:\d{2}s?\b|(?:tis|twas|twill|twere|em|til|bout|round|cause)\b)/i.test(nextWordSlice) &&
         !/^(?:\d{2}s?|[a-z]+)'/i.test(nextWordSlice);
-      if (
-        (!isPureCodeOrCss &&
-          !isJsKeywordBefore &&
-          /[A-Za-z0-9]/.test(prev) &&
-          (/[A-Za-z]/.test(next) || /[\s<.,!?;:)\]}]/.test(next) || next === "")) ||
-        isLeadingContraction
-      ) {
+      if (isLeadingContraction) {
         lastSig = ch;
         i++;
         continue;
       }
       quote = ch;
-      quoteMultiline = lastSig === "=" && (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(chars, i));
+      quoteMultiline = lastSig === "=" && (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(strAt, i));
       quoteSpanStart = !wantStringSpans || quoteMultiline || hasClosingQuoteOnLine ? i : -1;
       i++;
       continue;
@@ -4347,7 +4398,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         continue;
       }
       quote = ch;
-      quoteMultiline = lastSig === "=" && (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(chars, i));
+      quoteMultiline = lastSig === "=" && (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(strAt, i));
       if (wantStringSpans) {
         let closesSoon = quoteMultiline;
         if (!closesSoon) {
@@ -4401,7 +4452,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
     }
     if (ch === "<" && s.startsWith("<!--", i)) {
       const isNonMarkupCodeFile = isCssOnlyScan || /\.(?:[cm]?[jt]s)$/i.test(lowerFp);
-      const looksLikeJsLtNotDec =
+      const looksLikeJsLtNotDec = () =>
         /[A-Za-z0-9_$)\]]/.test(lastSig) &&
         (/^\s*[A-Za-z_$]/.test(s.slice(i + 4, i + 24)) || htmlCommentCloseAt(s, i) === -1);
       const canStartHtmlComment =
@@ -4410,7 +4461,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
           (!isMarkupSfc &&
             !lowerFp &&
             !isInOpenMarkupAt.inCodeContext(i) &&
-            (lastSig === "" || lastSig === ">" || !looksLikeJsLtNotDec)));
+            (lastSig === "" || lastSig === ">" || !looksLikeJsLtNotDec())));
       if (canStartHtmlComment) {
         const end = htmlCommentCloseAt(s, i);
         const stop = end === -1 ? s.length : end + 3;
@@ -4555,7 +4606,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         let eqIdx = schemeStart - 1;
         while (eqIdx >= 0 && (chars[eqIdx] === " " || chars[eqIdx] === "\t")) eqIdx--;
         const inHtmlAttrScheme =
-          eqIdx >= 0 && chars[eqIdx] === "=" && (isInOpenMarkupAt.inOpenTagAttr(eqIdx + 1) || isHtmlAttrAssign(chars, eqIdx + 1));
+          eqIdx >= 0 && chars[eqIdx] === "=" && (isInOpenMarkupAt.inOpenTagAttr(eqIdx + 1) || isHtmlAttrAssign(strAt, eqIdx + 1));
         const inCssCustomPropScheme = /--[a-zA-Z0-9_-]+\s*:\s*$/.test(s.slice(Math.max(0, schemeStart - 64), schemeStart));
         inSchemeUrlCtx = inHtmlAttrScheme || isStyleFile || inCssCustomPropScheme;
       }
@@ -4565,7 +4616,7 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         /^\/\/(?:[A-Za-z0-9._-]+\/|(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+|localhost)(?::\d+)?(?=[/?#\s>]|$))/i.test(
           s.slice(i, i + 96)
         ) &&
-        (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(chars, i));
+        (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(strAt, i));
       if (!isSchemeUrl && !isProtoUrlAfterEq) {
         if (isInOpenMarkupAt(i) || isInOpenMarkupAt.inMarkupSfcAttrTag(i)) {
           lastSig = "/";
@@ -8252,6 +8303,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
   let i = bodyStart;
   let q = null;
   let fallbackClose = null;
+  let badUrl = [0, 0]; // where the last `url(` without an end was read: one that starts in there has no end either
   // Asked once, after 256 characters without a close (a nearby close never pays for the lookup): see lastStyleCloseIndex.
   // Not for a JSX `<style>{…}` body, whose brace matching can throw DSAF_TOO_DEEP further on.
   let askLastCloseAt = !effJsxStyle && s.length >= 2048 ? bodyStart + 256 : Infinity;
@@ -8299,8 +8351,9 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
       if (um) {
         let uj = i + um[0].length;
         while (uj < s.length && /\s/.test(s[uj])) uj++;
-        if (uj < s.length && s[uj] !== '"' && s[uj] !== "'") {
+        if (uj < s.length && s[uj] !== '"' && s[uj] !== "'" && !(uj >= badUrl[0] && uj < badUrl[1])) {
           let validUrl = true;
+          let plainFrom = uj;
           while (uj < s.length && s[uj] !== ")") {
             if (s[uj] === "\\" && uj + 1 < s.length) {
               uj += 2;
@@ -8329,7 +8382,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
                 validUrl = false;
                 break;
               }
-              uj = ip;
+              uj = plainFrom = ip;
               continue;
             }
             if (s[uj] === "\n" || s[uj] === "{" || s[uj] === "}" || s.startsWith("/*", uj)) {
@@ -8342,6 +8395,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
             i = uj + 1;
             continue;
           }
+          badUrl = [plainFrom, uj];
         }
       }
     }
@@ -11545,6 +11599,8 @@ export function scanMarkupContexts(src, options = {}) {
   const scanJsRange = (startIdx, endIdx, initSig = "", allowJsx = allowJsxDefault) => {
     if (++jsRangeDepth > MAX_MARKUP_NEST_DEPTH) throw tooDeeplyNestedError();
     const jsxStack = [];
+    // Up to where a quote was found not to close. A quote of its kind before that place was escaped and does not close either.
+    const unclosedTo = { '"': -1, "'": -1 };
     let i = startIdx;
     let lastSig = initSig;
     let proseStart = -1;
@@ -11655,7 +11711,7 @@ export function scanMarkupContexts(src, options = {}) {
         lastSig = "/";
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if ((ch === '"' || ch === "'") && i >= unclosedTo[ch]) {
         let k = i + 1;
         let closed = false;
         while (k < endIdx) {
@@ -11671,7 +11727,8 @@ export function scanMarkupContexts(src, options = {}) {
           }
           k++;
         }
-        if (closed) {
+        if (!closed) unclosedTo[ch] = k;
+        else {
           jsStringSpans.push([i, k]);
           lastSig = ch;
           i = k;

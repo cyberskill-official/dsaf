@@ -202,6 +202,7 @@ test("a11y-table.mjs: every template engine, statement form and place, and every
   const wrong = [];
   for (const [name, expected, source] of a11yTable) {
     const got = new Set(scanUiContent(source, name, { tier: "all" }).active.map((f) => f.ruleId.replace(/^dsaf\//, "")));
+    if ([...got].some((id) => id.startsWith("a11y-"))) got.add("a11y");
     for (const e of expected.split(" ")) if (got.has(e.slice(1)) !== (e[0] === "+")) wrong.push(`${name}: expected ${e}\n${source}`);
   }
   assert.ok(a11yTable.length > 1000);

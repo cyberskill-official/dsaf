@@ -30,6 +30,7 @@
   "a11y-label/invalid/document-empty-label.html": "4 a11y-label, 5 a11y-label, 6 a11y-label",
   "a11y-label/invalid/field-label-for-other-control.jsx": "3 a11y-select-name, 3 a11y-label",
   "a11y-label/invalid/hidden-field-shown-later.vue": "4 a11y-label, 5 a11y-label, 6 a11y-label, 7 a11y-label",
+  "a11y-label/invalid/ng-no-label.component.html": "2 no-unguarded-ime-keydown, 2 a11y-label",
   "a11y-label/invalid/template-angular-control-flow-page.html": "3 a11y-heading-order, 4 a11y-label",
   "a11y-label/invalid/two-inputs.html": "10 a11y-label, 11 a11y-label",
   "a11y-link-name/invalid/template-conditions-only.html": "1 a11y-button-name, 1 a11y-heading-has-content, 1 a11y-link-name",

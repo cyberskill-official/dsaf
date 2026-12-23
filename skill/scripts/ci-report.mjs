@@ -333,7 +333,7 @@ export const EXIT_CODES_HELP = "Exit codes: 0 pass | 1 gate failed (--fail-on fl
 
 /**
  * A skipped file that DSAF supports and should have judged: left out for its size or its bytes. These fail the gate
- * unless the policy accepts them; `unsupported-extension`, `dsaf-output`, `symlink-outside-target` and
+ * unless the policy accepts them; `unsupported-extension`, `unsupported-template-language`, `dsaf-output`, `symlink-outside-target` and
  * `symlink-to-excluded` do not.
  */
 export const isUnjudgedSkip = (reason) => /^(?:too-large|binary-content)\b/.test(String(reason || ""));

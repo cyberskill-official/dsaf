@@ -1,11 +1,17 @@
 /**
  * Generated cases for the accessibility rules: [file name, expectation, source]. An expectation is a list of rules, `+` for
- * reported and `-` for not reported; other rules are not looked at.
+ * reported and `-` for not reported; other rules are not looked at. `-a11y` is "no accessibility rule".
  *
  * Part 1: every server template and framework, times every form of a statement, times every place it can stand in.
  * Part 2: every form of a value that a `return` or a variable of a React component can have.
  * Part 3: the comments of every engine, the event attributes of every syntax, and exclusive conditions in every syntax and place.
+ * Part 4: "never together": pairs of conditions, times every syntax, times the scopes that bind their names.
+ * Part 5: "missing": content and attributes from elsewhere, and hidden elements, times every rule that asks for a name.
+ * Part 6: another element has the focus, reads the keys or gives the label.
+ * a11y-patterns.mjs: public UI patterns that no rule may report.
  */
+import { patterns } from "./a11y-patterns.mjs";
+
 const LABEL = "a11y-label";
 const BUTTON = "a11y-button-name";
 const LINK = "a11y-link-name";
@@ -17,7 +23,7 @@ const MAIN = "a11y-landmark-main";
 const NAV = "a11y-landmark-unique";
 const ID = "a11y-no-duplicate-id";
 
-export const cases = [];
+export const cases = [...patterns];
 const add = (name, expected, source) => cases.push([name, expected, `${source}\n`]);
 const page = (body, head = "<title>T</title>", attrs = "") => `<!doctype html>\n<html lang="en"${attrs}><head>${head}</head><body>${body}</body></html>`;
 
@@ -340,12 +346,21 @@ const COMMENTS = {
   blade: "{{-- _ --}}",
   smarty: "{* _ *}",
   freemarker: "<#-- _ -->",
+  "handlebars-trim": "{{~! _ ~}}",
+  "handlebars-long-trim": "{{~!-- _ --~}}",
+  "jinja-trim": "{#- _ -#}",
+  "twig-trim": "{#~ _ ~#}",
+  "django-trim": "{%- comment -%}_{%- endcomment -%}",
+  "liquid-trim": "{%- # _ -%}",
+  "erb-trim": "<%-# _ -%>",
 };
 const HAS = "a11y-heading-has-content";
 for (const [name, form] of Object.entries(COMMENTS)) {
   const c = (text) => form.replace("_", () => text);
   add(`comment-${name}-writes-nothing.html`, `+${HEADING} +${MAIN} +${TITLE} +${BUTTON} +${HAS}`, page(`<h1>a</h1>${c("a note")}<h4>b</h4><button>${c("save")}<i></i></button><h2>${c("later")}</h2>`, c("the head")));
   add(`comment-${name}-is-no-markup.html`, `-${ALT} -${ID} -${LABEL}`, `<main><p id="x">a</p>${c('<img src="old.png"><p id="x">b</p><input type="text">')}</main>`);
+  const tight = form.replace(" _", "_").replace("_ ", "_");
+  if (!/_\n|^<\?/.test(form)) add(`comment-${name}-tight.html`, `-${ALT} -${LABEL}`, `<main><p>a</p>${tight.replace("_", () => '<img src="e.png"><input type="text">')}</main>`);
   add(`comment-${name}-ends.html`, `+${ALT}`, `<main>${c("don't")}<img src="a.png"></main>`);
 }
 for (const text of [" #page ", " #include note ", " app header ", " app-header ", " @todo tidy ", " #region meta ", " include the header here ", " partial list ", " ssr note "]) {
@@ -491,3 +506,408 @@ const EJS = (code) => `<% ${code} %>`;
 add("switch-php-two-tags.html", `-${ID}`, `<?php switch ($a): ?><?php case 1: ?>${P1}<?php break; ?><?php case 2: ?>${P2}<?php endswitch; ?>`);
 add("switch-erb.html", `-${ID}`, `<% case a %><% when 1 %>${P1}<% when 2 %>${P2}<% else %>${P1}<% end %>`);
 add("switch-jinja.html", `-${ID}`, `{% case a %}{% when 1 %}${P1}{% else %}${P2}{% endcase %}`);
+
+// ---- Part 4: "never together" is one relation. Pairs of conditions, times every syntax, times where the names come from ----
+const NESTED = "a11y-nested-interactive";
+const X = '<p id="x">1</p>';
+const Y = '<p id="x">2</p>';
+// [never together, one, other] in JavaScript; the third part of a row is the same in the words of Jinja, when it has them.
+const CONDITION_PAIRS = {
+  negation: ["-", "a", "!a", ["a", "not a"]],
+  null: ["-", "u === null", "u !== null", ["u is none", "u is not none"]],
+  undefined: ["-", "u === undefined", "u !== undefined", ["u is defined", "u is not defined"]],
+  "loose-null": ["-", "u == null", "u != null", ["u == none", "u != none"]],
+  "null-then-truth": ["-", "u === null", "u"],
+  booleans: ["-", "a === true", "a === false", ["a == true", "a == false"]],
+  names: ["-", "a === b", "a !== b", ["a == b", "a != b"]],
+  template: ["-", "q === `a`", "q === `b`"],
+  "empty-list": ["-", "items.length === 0", "items.length > 0", ["items|length == 0", "items|length > 0"]],
+  "missing-list": ["-", "!items", "items?.length > 0", ["not items", "items.length > 0"]],
+  "missing-user": ["-", "!user", "user?.name", ["not user", "user.name"]],
+  "no-value-or-one": ["-", "!q", "q === 'a'", ["not q", "q == 'a'"]],
+  either: ["-", "(a || b)", "!a && !b", ["a or b", "not a and not b"]],
+  "negated-compare": ["-", "!(q === 'a')", "q === 'a'", ["not q == 'a'", "q == 'a'"]],
+  "negated-both": ["-", "!(a && b)", "a && b", ["not (a and b)", "a and b"]],
+  "empty-text": ["-", "q !== ''", "!q"],
+  "two-values": ["-", "q === 'a'", "q === 'b'", ["q == 'a'", "q == 'b'"]],
+  "not-the-value": ["-", "q === 'a'", "q !== 'a'", ["q == 'a'", "q != 'a'"]],
+  call: ["-", "f(a, 1)", "!f(a, 1)"],
+  "two-names": ["+", "a", "b", ["a", "b"]],
+  "two-names-negated": ["+", "a", "!b", ["a", "not b"]],
+  "empty-text-is-false": ["+", "q === ''", "!q"],
+  "zero-is-false": ["+", "u !== undefined", "!u"],
+  "two-other-values": ["+", "q !== 'a'", "q !== 'b'", ["q != 'a'", "q != 'b'"]],
+  "one-of-two": ["+", "a || b", "!a", ["a or b", "not a"]],
+  "not-both": ["+", "!(a && b)", "a", ["not (a and b)", "a"]],
+  "two-enums": ["+", "s === A.One", "s === B.One"],
+  "two-calls": ["+", "f(a)", "!f(b)"],
+  constants: ["-", "s === STATUS_OPEN", "s === STATUS_DONE"],
+  "two-kinds-of-constants": ["+", "s === STATUS_OPEN", "s === KIND_OPEN"],
+  ranges: ["+", "n > 1", "n < 9", ["n > 1", "n < 9"]],
+};
+const inPage = (s) => `<main>${s}</main>`;
+const IF = {
+  // name: [file, one condition around markup, a loop over a list that binds a name, the file, words]
+  jsx: ["tsx", (q, s) => `{${/\|\|/.test(q) ? `(${q})` : q} && ${s}}`, (v, s) => `{list${v === "i" ? "" : "2"}.map((i) => <div key={i.id}>${s}</div>)}`, (s) => component(`  return <main>${s}</main>;`)],
+  ternary: ["tsx", (q, s) => `{${q} ? ${s} : null}`, (v, s) => `{list.map((i) => (<div key={i.id}>${s}</div>))}`, (s) => component(`  return <main>${s}</main>;`)],
+  "ternary-null": ["jsx", (q, s) => `{!(${q}) ? null : (\n  ${s}\n)}`, (v, s) => `{list.map(function (i) { return <div key={i.id}>${s}</div>; })}`, (s) => component(`  return <main>${s}</main>;`).replace("p: P): JSX.Element", "p)")],
+  astro: ["astro", (q, s) => `{${/\|\|/.test(q) ? `(${q})` : q} && ${s}}`, (v, s) => `{list.map((i) => <div>${s}</div>)}`, inPage],
+  vue: ["vue", (q, s) => `<div v-if="${q}">${s}</div>`, (v, s) => `<div v-for="(i, n) in list${v}" :key="n">${s}</div>`, (s) => `<template>${inPage(s)}</template>`],
+  svelte: ["svelte", (q, s) => `{#if ${q}}${s}{/if}`, (v, s) => `{#each list as i, n (n)}${s}{/each}`, inPage],
+  angular: ["component.html", (q, s) => `@if (${q}) { ${s} }`, (v, s) => `@for (i of list${v}; track i.id) { ${s} }`, inPage],
+  "angular-star": ["component.html", (q, s) => `<div *ngIf="${q}">${s}</div>`, (v, s) => `<div *ngFor="let i of list${v}">${s}</div>`, inPage],
+  alpine: ["html", (q, s) => `<template x-if="${q}"><div>${s}</div></template>`, (v, s) => `<template x-for="i in list${v}"><div>${s}</div></template>`, inPage],
+  jinja: ["html", (q, s) => `{% if ${q} %}${s}{% endif %}`, (v, s) => `{% for i in list${v} %}${s}{% endfor %}`, inPage, true],
+  "jinja-unless": ["html", (q, s) => `{% if ${q} %}<hr>{% else %}{% if ${q} %}${s}{% endif %}{% endif %}{% if ${q} %}${s}{% endif %}`, (v, s) => `{% for i in list${v} %}${s}{% endfor %}`, inPage, true],
+};
+for (const [syntax, [ext, when, loop, wrap, isWords]] of Object.entries(IF)) {
+  const t = (name, expected, source) => add(`pair-${syntax}-${name}.${ext}`, expected, wrap(source));
+  for (const [name, [sign, one, other, words]] of Object.entries(CONDITION_PAIRS)) {
+    if (isWords && !words) continue;
+    const [p, q] = isWords ? words : [one, other];
+    t(name, `${sign}${ID}`, `${when(p, X)}${when(q, Y)}`);
+    t(`${name}-turned`, `${sign}${ID}`, `${when(q, X)}<hr />${when(p, Y)}`);
+  }
+  const no = (q) => (isWords ? `not ${q}` : `!${q}`);
+  t("one-loop", `-${ID}`, loop("", `${when("i.ok", X)}${when(no("i.ok"), Y)}`));
+  t("two-loops", `+${ID}`, `${loop("", when("i.ok", X))}${loop("2", when(no("i.ok"), Y))}`);
+  t("two-loops-outer-name", `-${ID}`, `${loop("", when("open", X))}${loop("2", when(no("open"), Y))}`);
+  t("nested", `-${ID}`, `${when("a", `<div>${when("b", X)}</div>`)}${when(no("a"), `<div>${when("b", Y)}</div>`)}`);
+  const nav = (n) => `<nav><a href="/${n}">a</a></nav>`;
+  t("navs", `-${NAV}`, `${when("a", nav(1))}${when(no("a"), nav(2))}`);
+  t("navs-two-loops", `+${NAV}`, `${loop("", when("i.a", nav(1)))}${loop("2", when(no("i.a"), nav(2)))}`);
+  t("headings", `-${HEADING}`, `<h1>a</h1>${when("a", "<h2>b</h2>")}<h2>c</h2>${when(no("a"), "<h3>d</h3>")}`);
+}
+// The names of two components are not one value; a constant of the module is.
+for (const [name, sign, source] of [
+  ["parameters", "+", `function M({ open }: P) { return <div>{open && ${X}}</div>; }\nfunction D({ open }: P) { return <div>{!open && ${Y}}</div>; }`],
+  ["arrows", "+", `const M = ({ open }) => <div>{open && ${X}}</div>;\nconst D = ({ open }) => <div>{!open && ${Y}}</div>;`],
+  ["arrows-no-semicolons", "+", `const M = ({ open }) => <div>{open && ${X}}</div>\nconst D = ({ open }) => <div>{!open && ${Y}}</div>`],
+  ["props", "+", `const M = (p) => (<div>{p.open && ${X}}</div>);\nconst D = (p) => { return <div>{!p.open && ${Y}}</div>; };`],
+  ["state", "+", `function M() { const [open, setOpen] = useState(false); return <div>{open && ${X}}</div>; }\nfunction D() { const { open } = useMenu(); return <div>{!open && ${Y}}</div>; }`],
+  ["classes", "+", `class M extends C { render() { return <div>{this.state.open && ${X}}</div>; } }\nclass D extends C { render() { return <div>{!this.state.open && ${Y}}</div>; } }`],
+  ["early-return", "-", component(`  const { data, error: { code } = {} } = p;\n  const [n] = data;\n  if (!data) {\n    return (\n      <div>${X}</div>\n    );\n  }\n  return (\n    <div>${Y}</div>\n  );`)],
+  ["cast", "-", component(`  return <div>{p.q === ("a" as const) && ${X}}{(p.q as string) === "b" as const && ${Y}}</div>;`)],
+  ["one-class", "-", `class M extends C { head() { return <div>{this.state.open && ${X}}</div>; } render() { return <div>{this.head()}{!this.state.open && ${Y}}</div>; } }`],
+  ["module-constant", "-", `const isMobile = f();\nconst M = () => <div>{isMobile && ${X}}</div>;\nconst D = () => <div>{!isMobile && ${Y}}</div>;`],
+  ["inner-function", "-", component(`  const { open } = p;\n  const head = () => <div>{open && ${X}}</div>;\n  return <div>{head()}{!open && ${Y}}</div>;`)],
+  ["inner-function-parameter", "+", component(`  const { open } = p;\n  const head = (open) => <div>{open && ${X}}</div>;\n  return <div>{head(1)}{!open && ${Y}}</div>;`)],
+  ["or", "-", component(`  return <div>{p.a || ${X}}{p.a && ${Y}}</div>;`)],
+  ["nullish", "-", component(`  return <div>{p.a ?? ${X}}{p.a && ${Y}}</div>;`)],
+  ["or-two", "+", component(`  return <div>{p.a || ${X}}{p.b && ${Y}}</div>;`)],
+  ["and-or", "-", component(`  return <div>{(p.a && p.b) || ${X}}{p.a && p.b && ${Y}}</div>;`)],
+  ["around-a-callback", "-", component(`  return <div>{p.a && list.map((i) => { return ${X}; })}{!p.a && ${Y}}</div>;`)],
+  ["else-if-chain", "-", component(`  return <div>{p.a ? ${X} : p.b ? <hr /> : ${Y}}{!p.a && p.b && ${X}}</div>;`)],
+  ["value-in-a-variable", "+", component(`  const h = p.a ? ${X} : null;\n  const f = p.b ? ${Y} : null;\n  return <div>{h}{f}</div>;`)],
+  ["value-in-two-variables", "-", component(`  const h = p.a ? ${X} : null;\n  const f = p.a ? null : ${Y};\n  return <div>{h}{f}</div>;`)],
+  ["text-with-signs", "+", component(`  return <div>{p.a && <b>is it a ? b : c && d</b>}{p.b && ${X}}<i>or || not</i>{p.c && ${Y}}</div>;`)],
+  ["text-in-a-condition", "-", component(`  return <div>{p.a !== "x ? y : z" && ${X}}{p.a === "x ? y : z" && ${Y}}</div>;`)],
+]) add(`scope-${name}.tsx`, `${sign}${ID}`, source);
+add("scope-two-x-data.html", `+${ID}`, `<div x-data="{ open: false }"><template x-if="open">${X}</template></div><div x-data="{ open: true }"><template x-if="!open">${Y}</template></div>`);
+add("scope-two-snippets.svelte", `+${ID}`, `{#snippet one(open)}{#if open}${X}{/if}{/snippet}{#snippet two(open)}{#if !open}${Y}{/if}{/snippet}{@render one(a)}{@render two(b)}`);
+add("scope-two-macros.html", `+${ID}`, `{% macro one(open) %}{% if open %}${X}{% endif %}{% endmacro %}{% macro two(open) %}{% if not open %}${Y}{% endif %}{% endmacro %}{{ one(a) }}{{ two(b) }}`);
+
+// Every engine: if, else if, else, the opposite in a second block, and two loops. [if, else if, else, end, if not, loop, end]
+const BLOCKS = {
+  go: ["{{ if .A }}", "{{ else if .B }}", "{{ else }}", "{{ end }}", "{{ if not .A }}", "{{ range .List }}", "{{ end }}"],
+  "go-eq": ['{{ if eq .A "x" }}', '{{ else if eq .A "y" }}', "{{ else }}", "{{ end }}", '{{ if ne .A "x" }}', "{{ range $i, $e := .List }}", "{{ end }}"],
+  handlebars: ["{{#if a}}", "{{else if b}}", "{{else}}", "{{/if}}", "{{#unless a}}", "{{#each list}}", "{{/each}}"],
+  "handlebars-helper": ['{{#if (eq a "x")}}', '{{else if (eq a "y")}}', "{{else}}", "{{/if}}", '{{#if (not (eq a "x"))}}', "{{#each list as |a|}}", "{{/each}}"],
+  liquid: ['{% if a == "x" %}', '{% elsif a == "y" %}', "{% else %}", "{% endif %}", '{% unless a == "x" %}', "{% for a in list %}", "{% endfor %}"],
+  twig: ["{%- if a is not empty -%}", "{%- elseif b -%}", "{%- else -%}", "{%- endif -%}", "{% if a is empty %}", "{% for a in list %}", "{% endfor %}"],
+  php: ["<?php if ($a): ?>", "<?php elseif ($b): ?>", "<?php else: ?>", "<?php endif; ?>", "<?php if (!$a): ?>", "<?php foreach ($list as $a): ?>", "<?php endforeach; ?>"],
+  "php-braces": ["<?php if ($a->b === null) { ?>", "<?php } elseif ($b) { ?>", "<?php } else { ?>", "<?php } ?>", "<?php if ($a->b !== null) { ?>", "<?php foreach ($list as $k => $a) { ?>", "<?php } ?>"],
+  erb: ["<% if a %>", "<% elsif b %>", "<% else %>", "<% end %>", "<% unless a %>", "<% list.each do |a| %>", "<% end %>"],
+  ejs: ["<% if (a.b) { %>", "<% } else if (b) { %>", "<% } else { %>", "<% } %>", "<% if (!a.b) { %>", "<% list.forEach((a) => { %>", "<% }) %>"],
+  blade: ["@if ($a) ", " @elseif ($b) ", " @else ", " @endif ", " @unless ($a) ", " @foreach ($list as $a) ", " @endforeach ", " @endunless "],
+  razor: ["@if (Model.A) {", "} else if (Model.B) {", "} else {", "}", "@if (!Model.A) {", "@foreach (var Model in list) {", "}"],
+  smarty: ["{if $a}", "{elseif $b}", "{else}", "{/if}", "{if !$a}", "{foreach $list as $a}", "{/foreach}"],
+  freemarker: ["<#if a??>", "<#elseif b>", "<#else>", "</#if>", "<#if !a??>", "<#list list as a>", "</#list>"],
+  jstl: ['<c:choose><c:when test="${a eq 1}">', '</c:when><c:when test="${b}">', "</c:when><c:otherwise>", "</c:otherwise></c:choose>", '<c:if test="${a ne 1}">', '<c:forEach items="${list}" var="a">', "</c:forEach>", "</c:if>"],
+};
+for (const [engine, [open, elif, other, close, not, loop, endLoop, closeNot]] of Object.entries(BLOCKS)) {
+  const t = (name, expected, source) => add(`block-${engine}-${name}.html`, expected, inPage(source));
+  const end = engine.startsWith("liquid") ? "{% endunless %}" : not === "{{#unless a}}" ? "{{/unless}}" : closeNot || close;
+  const closeIf = engine === "jstl" ? "</c:when></c:choose>" : close;
+  t("arms", `-${ID}`, `${open}${X}${elif}${Y}${other}${X}${close}`);
+  t("arms-same", `+${ID}`, `${open}${X}${Y}${elif}<hr>${other}<hr>${close}`);
+  t("after", `+${ID}`, `${open}${X}${elif}<hr>${other}<hr>${close}${Y}`);
+  t("opposite", `-${ID}`, `${open}${X}${closeIf}<hr>${not}${Y}${end}`);
+  t("else-and-if", `-${ID}`, `${open}<hr>${elif}<hr>${other}${X}${close}${open}${Y}${closeIf}`);
+  t("else-and-not", `+${ID}`, `${open}<hr>${elif}<hr>${other}${X}${close}${not}${Y}${end}`);
+  t("two-loops", `+${ID}`, `${loop}${open}${X}${closeIf}${endLoop}${loop}${not}${Y}${end}${endLoop}`);
+  if (engine !== "jstl") t("open-tags", `-${NESTED} -${BUTTON} -${LINK}`, `${open}<a class="b" href="/x">${elif}<a class="c" href="/y">${other}<button class="b" type="button">${close}\nSave\n${open}</a>${elif}</a>${other}</button>${close}`);
+  t("open-tags-same", `+${NESTED}`, `${open}<a class="b" href="/x"><button type="button">a</button></a>${closeIf}`);
+}
+
+// ---- Part 5: "something is missing" is said only when nothing in the element can come from a place this file does not show ----
+const HEADERS = "a11y-table-headers";
+const CAPTION = "a11y-media-has-caption";
+const FRAME = "a11y-frame-title";
+const ROLE_IMG = "a11y-role-img-name";
+const OBJECT = "a11y-object-alt";
+const jsxFile = (s) => component(`  return <main>${s}</main>;`);
+const vueFile = (s) => `<template><main>${s}</main></template>`;
+const litFile = (s) => `class A extends LitElement {\n  render() {\n    return html\`<main>${s}</main>\`;\n  }\n}`;
+// syntax: [file, the file around markup, content from elsewhere, content that is all here]
+const CONTENT = {
+  jsx: ["tsx", jsxFile, ["{children}", "{p.children}", "{renderHead()}", "<Head />", "{p.a && head}", "{p.a ? <Head /> : null}", "<>{children}</>", "{list.map((i) => <Head key={i} />)}"], ["{/* a */}", "{null}", "{p.a && <hr />}", "{p.a ? <hr /> : <br />}", "{list.map((i) => <hr key={i} />)}", "{list.map((i, n) => i.a ? (<hr key={i} />) : (\n  <hr key={n} />\n))}", "{list.map((i) => {\n  const a = f(i);\n  return (\n    <hr key={i} />\n  );\n})}"]],
+  vue: ["vue", vueFile, ["<slot />", '<slot name="head"></slot>', "<HeadRow />", '<component :is="c" />', '<b v-html="h"></b>'], ["<!-- a -->", '<hr v-if="a">', '<template v-if="a"><hr></template>', '<hr v-for="i in b" :key="i">']],
+  svelte: ["svelte", inPage, ["<slot />", "{@render head()}", "{@render children?.()}", "{@html h}", "<Head />", "{#if a}{@render head()}{/if}"], ["<!-- a -->", "{#if a}<hr>{/if}", "{#each b as i}<hr>{/each}", "{@const c = 1}"]],
+  astro: ["astro", inPage, ["<slot />", "<Head />", "{head}", "<Fragment set:html={h} />"], ["<!-- a -->", "{/* a */}", "{a && <hr />}", "{b.map((i) => <hr />)}"]],
+  angular: ["component.html", inPage, ["<ng-content></ng-content>", "<app-head></app-head>", '<ng-container *ngTemplateOutlet="t"></ng-container>', '<b [innerHTML]="h"></b>', '@if (a) { <ng-content select="[x]" /> }'], ["<!-- a -->", "@if (a) { <hr> }", '<ng-container *ngIf="a"><hr></ng-container>', '<hr *ngFor="let i of b">']],
+  lit: ["ts", litFile, ["${this.head()}", "<slot></slot>", "<x-head></x-head>", "${this.a ? html`<x-head></x-head>` : nothing}"], ["<!-- a -->"]],
+  jinja: ["html", inPage, ['{% include "a.html" %}', "{{ head }}", "{% block head %}{% endblock %}", "{% if a %}{{ head }}{% endif %}", "{{ super() }}"], ["{# a #}", "{% if a %}<hr>{% endif %}", "{% for i in b %}<hr>{% endfor %}", "{% set a = 1 %}"]],
+  handlebars: ["html", inPage, ["{{> head}}", "{{{ head }}}", "{{#if a}}{{> head}}{{/if}}"], ["{{! a }}", "{{#if a}}<hr>{{/if}}", "{{#each b}}<hr>{{/each}}"]],
+  go: ["html", inPage, ['{{ template "a" . }}', "{{ .Head }}", '{{ block "a" . }}{{ end }}'], ["{{/* a */}}", "{{ if .A }}<hr>{{ end }}", "{{ range .B }}<hr>{{ end }}"]],
+  php: ["html", inPage, ["<?php include 'a.php'; ?>", "<?= $head ?>", "<?php the_head(); ?>"], ["<?php /* a */ ?>", "<?php if ($a): ?><hr><?php endif; ?>", "<?php $a = 1; ?>"]],
+  erb: ["html", inPage, ["<%= render 'a' %>", "<%= yield %>", "<%= yield :head %>"], ["<%# a %>", "<% if a %><hr><% end %>", "<% b.each do |i| %><hr><% end %>"]],
+  blade: ["html", inPage, ["@include('a')", "@yield('head')", "{{ $slot }}", "{!! $h !!}", "<x-head />"], ["{{-- a --}}"]],
+  thymeleaf: ["html", inPage, ['<b th:replace="~{a :: b}"></b>', '<th:block th:insert="~{a}"></th:block>', '<b th:utext="${h}"></b>'], ['<hr th:if="${a}">', "<!--/* a */-->"]],
+  html: ["html", inPage, ['<!--#include virtual="a.html" -->', "<slot></slot>", "<my-head></my-head>", '<b x-html="h"></b>'], ["<!-- a -->", "<hr>"]],
+};
+// rule: [the element around the content, the place takes elements]
+const ROWS = "<tr><td>1</td><td>2</td></tr>";
+const HOLDERS = {
+  label: [LABEL, (s) => `<label class="a">Name ${s}</label>`],
+  "table-before": [HEADERS, (s) => `<table>${s}<tbody>${ROWS}</tbody></table>`],
+  "table-after": [HEADERS, (s) => `<table><tbody>${ROWS}</tbody>${s}</table>`],
+  thead: [HEADERS, (s) => `<table><thead>${s}</thead><tbody>${ROWS}</tbody></table>`],
+  tbody: [HEADERS, (s) => `<table><tbody>${s}${ROWS}</tbody></table>`],
+  row: [HEADERS, (s) => `<table><tbody><tr>${s}<td>1</td><td>2</td></tr></tbody></table>`],
+  video: [CAPTION, (s) => `<video src="a.mp4" controls>${s}</video>`],
+  button: [BUTTON, (s) => `<button type="button">${s}</button>`],
+  link: [LINK, (s) => `<a href="/a">${s}</a>`],
+  heading: [HAS, (s) => `<h2>${s}</h2>`],
+  "role-img": [ROLE_IMG, (s) => `<svg role="img" viewBox="0 0 1 1">${s}<path d="M0 0" /></svg>`],
+  "header-ids": ["a11y-td-headers-attr", (s) => `<table>${s}<tbody><tr><td headers="a">1</td><td>2</td></tr></tbody></table>`],
+  object: [OBJECT, (s) => `<object data="a.svg">${s}</object>`],
+};
+const inJsxNames = (s) => s.replace(/\bclass="/g, 'className="');
+for (const [syntax, [ext, wrap, open, closed]] of Object.entries(CONTENT)) {
+  const form = ext === "tsx" ? (s) => wrap(inJsxNames(s)) : wrap;
+  for (const [holder, [rule, around]] of Object.entries(HOLDERS)) {
+    open.forEach((s, i) => add(`elsewhere-${syntax}-${holder}-${i}.${ext}`, `-${rule}`, form(around(s))));
+    closed.forEach((s, i) => {
+      // `<hr>` is content of an `<object>`; `{…}` in a `<thead>` and a list of icons in a button are not looked into.
+      if ((holder === "object" && /<hr/.test(s)) || (holder === "header-ids" && s.startsWith("<ng-")) || (holder === "thead" && /^\{\s*[^/%{\s]/.test(s)) || (/^(?:button|link|heading)$/.test(holder) && s.includes(".map("))) return;
+      add(`all-here-${syntax}-${holder}-${i}.${ext}`, `+${rule}`, form(around(s)));
+    });
+  }
+  // What is in the cells says nothing about the headers.
+  if (syntax !== "html") open.forEach((s, i) => add(`cells-${syntax}-${i}.${ext}`, `+${HEADERS}`, form(`<table><tbody><tr><td>${s}</td><td>${s}</td></tr></tbody></table>`)));
+}
+
+// A `ref` lets a script write a text; it is no sign that rows, tracks or a control come from elsewhere.
+for (const [file, wrap, ref] of [["a.tsx", jsxFile, "ref={r}"], ["a.vue", vueFile, 'ref="r"']]) {
+  add(`ref-table-${file}`, `+${HEADERS}`, wrap(`<table ${ref}><tbody>${ROWS}</tbody></table>`));
+  add(`ref-video-${file}`, `+${CAPTION}`, wrap(`<video ${ref} src="a.mp4" controls></video>`));
+  add(`ref-label-${file}`, `+${LABEL}`, wrap(`<label ${ref}>Name</label>`));
+  add(`ref-button-${file}`, `-${BUTTON} -${HAS}`, wrap(`<button type="button" ${ref}></button><h2 ${ref}></h2>`));
+}
+
+// Attributes from elsewhere, and elements outside the accessibility tree: every rule that asks for a name.
+const UNNAMED = {
+  [ALT]: (a) => `<img src="a.png" ${a} />`,
+  [LABEL]: (a) => `<input type="text" ${a} />`,
+  [SELECT]: (a) => `<select ${a}><option>a</option></select>`,
+  [BUTTON]: (a) => `<button type="button" ${a}><i></i></button>`,
+  [LINK]: (a) => `<a href="/a" ${a}><i></i></a>`,
+  [FRAME]: (a) => `<iframe src="/a" ${a}></iframe>`,
+  [CAPTION]: (a) => `<video src="a.mp4" controls ${a}></video>`,
+  [HEADERS]: (a) => `<table ${a}><tbody>${ROWS}</tbody></table>`,
+  [HAS]: (a) => `<h2 ${a}></h2>`,
+  [ROLE_IMG]: (a) => `<span role="img" ${a}></span>`,
+  [OBJECT]: (a) => `<object data="a.svg" ${a}></object>`,
+  "a11y-area-alt": (a) => `<map name="m"><area href="/a" shape="default" ${a} /></map>`,
+};
+const SPREADS = { "a.tsx": [jsxFile, "{...p.a}"], "a.vue": [vueFile, 'v-bind="a"'], "a.svelte": [inPage, "{...a}"], "a.astro": [inPage, "{...a}"], "alpine.html": [inPage, 'x-bind="a"'], "knockout.html": [inPage, 'data-bind="attr: a"'], "jinja.html": [inPage, "{{ a }}"], "twig.html": [inPage, "{{ attributes|raw }}"], "erb.html": [inPage, "<%= a %>"] };
+const HIDERS = ['aria-hidden="true"', "hidden", "inert", 'style="display: none"'];
+for (const [rule, element] of Object.entries(UNNAMED)) {
+  for (const [file, [wrap, spread]] of Object.entries(SPREADS)) {
+    add(`spread-${rule}-${file}`, `-${rule}`, wrap(element(spread)));
+    add(`no-spread-${rule}-${file}`, `+${rule}`, wrap(element("")));
+  }
+  for (const [file, wrap] of [["a.html", inPage], ["a.vue", vueFile], ["a.svelte", inPage], ["a.astro", inPage]]) {
+    HIDERS.forEach((attr, i) => {
+      if (rule === "a11y-area-alt" && i > 0) return; // an area is never drawn, and its image can be shown
+      add(`hidden-${i}-own-${rule}-${file}`, `-${rule}`, wrap(element(attr)));
+      add(`hidden-${i}-around-${rule}-${file}`, `-${rule}`, wrap(`<div ${attr}><p>${element("")}</p></div>`));
+      add(`hidden-${i}-beside-${rule}-${file}`, `+${rule}`, wrap(`<div ${attr}><p>a</p></div>${element("")}`));
+    });
+    add(`shown-${rule}-${file}`, `+${rule}`, wrap(`<div aria-hidden="false">${element("")}</div>`));
+  }
+  add(`hidden-${rule}-a.tsx`, `-${rule}`, jsxFile(`<div aria-hidden><p>${element("")}</p></div>`));
+  add(`hidden-perhaps-${rule}-a.tsx`, `+${rule}`, jsxFile(`<div aria-hidden={p.a}><p>${element("")}</p></div>`));
+  // A dialog that a script opens: its content is judged as if it were open.
+  add(`dialog-${rule}-a.html`, `+${rule}`, inPage(`<div class="modal fade" id="m" tabindex="-1" aria-hidden="true"><div class="modal-dialog">${element("")}</div></div>`));
+}
+const HIDDEN_FOCUS = "a11y-aria-hidden-focus";
+[
+  ["-", 'class="modal fade" id="m" tabindex="-1" aria-labelledby="t" aria-hidden="true"'],
+  ["-", 'class="offcanvas offcanvas-start" tabindex="-1" id="o" aria-hidden="true"'],
+  ["-", 'id="drawer-nav" class="fixed top-0" tabindex="-1" aria-hidden="true"'],
+  ["-", 'role="dialog" aria-hidden="true"'],
+  ["-", 'aria-modal="true" aria-hidden="true"'],
+  ["-", 'class="modal micromodal-slide" id="m" aria-hidden="true"><div tabindex="-1" data-micromodal-close><section role="dialog"></section></div'],
+  ["+", 'class="modal-backdrop" tabindex="-1" aria-hidden="true"'],
+  ["+", 'class="card" tabindex="-1" aria-hidden="true"'],
+  ["+", 'class="modal-title" aria-hidden="true"'],
+  ["+", 'aria-hidden="true"'],
+].forEach(([sign, attrs], i) => {
+  add(`script-dialog-${i}.html`, `${sign}${HIDDEN_FOCUS}`, inPage(`<div ${attrs}><button type="button">Close</button></div>`));
+  if (i === 9) add("script-dialog-backdrop.tsx", `-${CLICK}`, jsxFile('<div className="layer-back" onClick={p.close} aria-hidden="true" /><div className="layer-back" onClick={p.close} aria-hidden="true"></div><div role="dialog" aria-label="a">b</div>'));
+  if (!attrs.includes("><")) add(`script-dialog-${i}.vue`, `${sign}${HIDDEN_FOCUS}`, vueFile(`<div ${attrs}><button type="button">Close</button></div>`));
+});
+
+// ---- Part 6: another element has the focus, reads the keys or gives the label ----
+const FOCUS = "a11y-interactive-supports-focus";
+const LISTS = {
+  "a.tsx": [jsxFile, "aria-activedescendant={p.a}", "onKeyDown={k} tabIndex={0}", (s) => `{p.o.map((o) => ${s})}`, "onClick={() => f(o)}"],
+  "a.vue": [vueFile, ':aria-activedescendant="a"', '@keydown="k" tabindex="0"', (s) => s.replace(" ", ' v-for="o in b" :key="o" '), '@click="f(o)"'],
+  "a.svelte": [inPage, "aria-activedescendant={a}", 'onkeydown={k} tabindex="0"', (s) => `{#each b as o}${s}{/each}`, "onclick={() => f(o)}"],
+  "a.component.html": [inPage, '[attr.aria-activedescendant]="a"', '(keydown)="k($event)" tabindex="0"', (s) => `@for (o of b; track o) { ${s} }`, '(click)="f(o)"'],
+  "alpine.html": [inPage, ':aria-activedescendant="a"', '@keydown.down="k" tabindex="0"', (s) => `<template x-for="o in b">${s}</template>`, '@click="f(o)"'],
+  "a.html": [inPage, 'aria-activedescendant="o1"', 'onkeydown="k(event)" tabindex="0"', (s) => s, 'onclick="f(this)"'],
+};
+for (const [file, [wrap, active, keys, each, click]] of Object.entries(LISTS)) {
+  const t = (name, sign, source) => add(`active-${name}-${file}`, `${sign}${FOCUS} ${sign}${CLICK}`, wrap(source));
+  const item = (role) => each(`<li role="${role}" aria-selected="false" ${click}>a</li>`);
+  for (const [list, role] of [["listbox", "option"], ["tree", "treeitem"], ["menu", "menuitem"]]) {
+    t(`${list}-managed`, "-", `<ul role="${list}" aria-label="a" ${active} ${keys}>${item(role)}</ul>`);
+    t(`${list}-not-managed`, "+", `<ul role="${list}" aria-label="a">${item(role)}</ul>`);
+  }
+  add(`active-grid-${file}`, `-${CLICK}`, wrap(`<div role="grid" aria-label="a" ${active} ${keys}>${each(`<div role="row" ${click}>a</div>`)}</div>`));
+  add(`active-no-grid-${file}`, `+${CLICK}`, wrap(`<div role="grid" aria-label="a">${each(`<div role="row" ${click}>a</div>`)}</div>`));
+  const box = (more) => `<input role="combobox" aria-expanded="true" aria-label="a" ${active} ${keys} ${more} />`;
+  t("combobox", "-", `${box('aria-controls="l"')}<div><ul id="l" role="listbox">${item("option")}</ul></div>`);
+  t("combobox-owns", "-", `${box('aria-controls="l" aria-owns="l"')}<ul id="l" role="listbox">${item("option")}</ul>`);
+  t("combobox-of-other-list", "+", `${box('aria-controls="other"')}<ul id="l" role="listbox">${item("option")}</ul>`);
+  t("other-list", "+", `<ul role="listbox" aria-label="a" ${active} ${keys}></ul><ul role="listbox" aria-label="b">${item("option")}</ul>`);
+  t("button", "+", `<ul role="listbox" aria-label="a" ${active} ${keys}><li role="button" ${click}>a</li></ul>`);
+}
+const DELEGATES = {
+  "closest-return": ["-", 'const a = e.target.closest("a"); if (!a) return; e.preventDefault(); go(a.href);'],
+  "closest-return-block": ["-", 'const a = e.target.closest("a[href]");\n  if (!a) {\n    return;\n  }\n  go(a.href);'],
+  "closest-if": ["-", 'const b = e.target.closest("button"); if (b) { go(b.id); }'],
+  "closest-in-if": ["-", 'if (e.target.closest("button, a")) { go(); }'],
+  alias: ["-", 'const el = e.target; if (el.matches("a")) go(el.href);'],
+  destructured: ["-", 'const { target } = e; const a = target.closest("a"); if (!a) return; go(a.href);'],
+  "tag-name": ["-", 'if (e.target.tagName !== "A") return; go(e.target.href);'],
+  data: ["-", 'const b = e.target.closest("[data-action]"); if (!b) return; go(b.dataset.action);'],
+  focus: ["-", "input.focus();"],
+  "current-target": ["-", "if (e.target === e.currentTarget) { close(); }"],
+  "closest-then-more": ["+", 'const b = e.target.closest("button"); if (b) { go(b.id); } else { open(); }'],
+  "not-in-a-button": ["+", 'if (e.target.closest("button")) return; open();'],
+  "list-item": ["+", 'const li = e.target.closest("li"); if (!li) return; go(li.id);'],
+  "own-tag": ["+", 'const d = e.target.closest("div"); if (!d) return; go(d.id);'],
+  before: ["+", 'track("x"); const a = e.target.closest("a"); if (!a) return; go(a.href);'],
+  plain: ["+", "open(e.target.id);"],
+};
+for (const [name, [sign, body]] of Object.entries(DELEGATES)) {
+  const t = (file, source) => add(`delegate-${name}-${file}`, `${sign}${CLICK}`, source);
+  t("inline.tsx", jsxFile(`<div className="prose" onClick={(e) => { ${body} }} dangerouslySetInnerHTML={{ __html: h }} />`));
+  t("named.tsx", component(`  const onClick = (e: React.MouseEvent<HTMLDivElement>) => {\n  ${body.replace(/e\.target\./g, "(e.target as HTMLElement).")}\n  };\n  return <div className="prose" onClick={onClick}>{p.children}</div>;`));
+  t("callback.tsx", component(`  const onClick = useCallback(async (e) => {\n  ${body}\n  }, [p]);\n  return <div className="prose" onClick={onClick}>{p.children}</div>;`));
+  t("a.vue", `<script setup>\nfunction onClick(e) {\n  ${body}\n}\n</script>\n<template><div class="prose" @click="onClick" v-html="h"></div></template>`);
+  t("options.vue", `<script>\nexport default {\n  methods: {\n    onClick(e) {\n  ${body}\n    },\n  },\n};\n</script>\n<template><div class="prose" @click="onClick($event)"><slot /></div></template>`);
+  t("a.svelte", `<script>\n  function onClick(e) {\n  ${body}\n  }\n</script>\n<div class="prose" onclick={onClick}>{@html h}</div>`);
+  t("a.html", `<div class="prose" onclick="${body.replace(/"/g, "'").replace(/\be\b(?=[.;])/g, "event")}"><p>a</p></div>`);
+}
+const ANCHOR = "a11y-anchor-is-valid";
+add("link-child.tsx", `-${ANCHOR} -${LINK}`, jsxFile('<Link href="/a" passHref legacyBehavior><a className="nav">About</a></Link><NextLink href={p.u}><a>b</a></NextLink>'));
+add("link-child-no-name.tsx", `-${ANCHOR} +${LINK}`, jsxFile('<Link href="/a"><a className="nav"><i /></a></Link>'));
+add("link-child-no-href.tsx", `+${ANCHOR}`, jsxFile("<Link><a>About</a></Link>"));
+add("card-child.tsx", `+${ANCHOR}`, jsxFile('<Card href="/a"><a>About</a></Card>'));
+
+// The label is written in another place than the control.
+const FIELD = '<input type="text" name="a" />';
+for (const [name, sign, source] of [
+  ["variable", "-", component(`  const input = ${FIELD};\n  return <label>{input} <span>{p.label}</span></label>;`)],
+  ["variable-or-bare", "-", component(`  const input = ${FIELD};\n  return p.label ? <label>{input}{p.label}</label> : input;`)],
+  ["variable-condition", "-", component(`  let input = null;\n  if (p.a) input = <div>${FIELD}</div>;\n  return <label>{p.a && input} Name</label>;`)],
+  ["variable-in-field", "-", component(`  const input = ${FIELD};\n  return <FormField label="a">{input}</FormField>;`)],
+  ["function", "-", component(`  const renderInput = () => ${FIELD};\n  return <label>Name {renderInput()}</label>;`)],
+  ["function-block", "-", component(`  function renderInput() {\n    return ${FIELD};\n  }\n  return <label>Name {renderInput()}</label>;`)],
+  ["component", "-", `const Box = () => ${FIELD};\nexport const A = () => <label>Name <Box /></label>;`],
+  ["variable-beside", "+", component(`  const input = ${FIELD};\n  return <div><label htmlFor="b">Name</label>{input}</div>;`)],
+  ["variable-of-other-component", "+", `function A() { const input = ${FIELD}; return <div>{input}</div>; }\nfunction B({ input }) { return <label>{input}</label>; }`],
+  ["word-in-label", "+", component(`  const input = ${FIELD};\n  return <div><label htmlFor="b">the input of {p.a}</label>{input}</div>;`)],
+  ["component-beside", "+", `const Box = () => ${FIELD};\nexport const A = () => <div><label htmlFor="b">Name</label><Box /></div>;`],
+]) add(`label-${name}.tsx`, `${sign}${LABEL}`, source);
+add("label-snippet.svelte", `-${LABEL}`, `{#snippet input()}${FIELD}{/snippet}<label>Name {@render input()}</label>`);
+add("label-snippet-beside.svelte", `+${LABEL}`, `{#snippet input()}${FIELD}{/snippet}<label for="b">Name</label>{@render input()}`);
+const ROW = '<div><label htmlFor={id}>{label}</label>{children}</div>';
+for (const [name, sign, source] of [
+  ["row", "-", `function Row({ id, label, children }) { return ${ROW}; }\nexport const A = () => <Row id="name" label="Name"><input id="name" type="text" /></Row>;`],
+  ["row-expression", "-", `const Row = ({ id, label, children }) => (${ROW});\nexport const A = ({ k }) => <Row id={k} label="Name"><input id={k} type="text" /></Row>;`],
+  ["row-props", "-", `const Row = (props) => ${ROW.replace("{id}", "{props.id}")};\nexport const A = () => <><Row id="name" label="Name" /><input id="name" type="text" /></>;`],
+  ["row-imported", "-", `import { Row } from "./row";\nexport const A = () => <Row name="name" label="Name"><p><input id="name" type="text" /></p></Row>;`],
+  ["row-imported-expression", "-", `import { Row } from "./row";\nexport const A = ({ k }) => <Row inputId={k} label="Name"><input id={k} type="text" /></Row>;`],
+  ["row-imported-other-id", "+", `import { Row } from "./row";\nexport const A = () => <Row name="mail" label="Name"><input id="name" type="text" /></Row>;`],
+  ["row-other-id", "+", `function Row({ id, label, children }) { return ${ROW}; }\nexport const A = () => <Row id="name" label="Name"><input id="mail" type="text" /></Row>;`],
+  ["row-no-label", "+", `function Row({ id, label, children }) { return <div id={id}>{label}{children}</div>; }\nexport const A = () => <Row id="name" label="Name"><input id="name" type="text" /></Row>;`],
+]) add(`label-of-${name}.jsx`, `${sign}${LABEL}`, source);
+for (const [name, sign, source] of [
+  ["default", "-", 'const Icon = ({ title = "Close" }) => <svg><title>{title}</title></svg>;'],
+  ["nullish", "-", 'const Icon = (props) => <svg role="img" aria-label={props.label ?? "Close"} />;'],
+  ["or", "-", "const Icon = (props) => <svg role=\"img\" aria-label={props.label || 'Close'} />;"],
+  ["empty-default", "+", 'const Icon = ({ title = "" }) => <svg><title>{title}</title></svg>;'],
+  ["no-default", "+", "const Icon = ({ title }) => <svg><title>{title}</title></svg>;"],
+  ["other-default", "+", 'const Icon = ({ size = "16", title }) => <svg width={size}><title>{title}</title></svg>;'],
+]) add(`icon-${name}.jsx`, `${sign}${BUTTON}`, `${source}\nexport const A = () => <button type="button"><Icon /></button>;`);
+for (const [name, sign, icon] of [["label", "-", '<Icon name="x" label="Close" />'], ["text", "-", '<XIcon text="Close" />'], ["no-label", "+", '<XIcon name="x" />'], ["empty-label", "+", '<XIcon label="" />']]) add(`icon-prop-${name}.tsx`, `${sign}${BUTTON}`, `import { Icon, XIcon } from "./icons";\nexport const A = () => <button type="button">${icon}</button>;`);
+
+// A helper that writes the `<label for>` beside a control with an id.
+const NAMED = '<input id="user_name" type="text" name="a" />';
+[
+  ["-", "a.html", inPage, "{{ field.label_tag }}"],
+  ["-", "b.html", inPage, "{{ form_label(form.name) }}"],
+  ["-", "c.html", inPage, "<%= f.label :name %>"],
+  ["-", "d.html", inPage, '<%= label_tag "name" %>'],
+  ["-", "e.html", inPage, "{!! Form::label('name') !!}"],
+  ["-", "f.html", inPage, "@Html.LabelFor(m => m.Name)"],
+  ["-", "g.html", inPage, "<?= $form->label($model, 'name') ?>"],
+  ["-", "h.html", inPage, '{% include "parts/label.html" with for="user_name" %}'],
+  ["-", "a.vue", vueFile, '<slot name="label" />'],
+  ["-", "a.svelte", inPage, "{@render label()}"],
+  ["-", "a.tsx", jsxFile, "{p.renderLabel()}"],
+  ["+", "i.html", inPage, "{{ field.label }}"],
+  ["+", "j.html", inPage, "<%= item.label %>"],
+  ["+", "b.tsx", jsxFile, "{p.label}"],
+  ["+", "k.html", inPage, "{% if label %}<b>a</b>{% endif %}"],
+].forEach(([sign, file, wrap, output]) => {
+  add(`label-helper-${file}`, `${sign}${LABEL}`, wrap(`<div>${output}${NAMED}</div>`));
+  add(`label-helper-after-${file}`, `${sign}${LABEL}`, wrap(`<div><p>${NAMED}</p>${output}</div>`));
+  add(`label-helper-of-other-control-${file}`, `+${LABEL}`, wrap(`<div>${output}<input id="b" type="text" aria-label="b" />${NAMED}</div>`));
+  add(`label-helper-no-id-${file}`, `+${LABEL}`, wrap(`<div>${output}<input type="text" name="a" /></div>`));
+});
+// `<label for>` and its control in branches that exclude each other.
+for (const [syntax, [ext, when, , wrap, isWords]] of Object.entries(IF)) {
+  if (syntax === "jinja-unless") continue; // it writes each element twice
+  const forAttr = /sx$/.test(ext) ? "htmlFor" : "for";
+  const label = `<label ${forAttr}="q">a</label>`;
+  const input = '<input id="q" type="text" />';
+  const no = isWords ? "not a" : "!a";
+  add(`label-branch-${syntax}-other.${ext}`, `+${LABEL}`, wrap(`${when("a", label)}${when(no, input)}`));
+  add(`label-branch-${syntax}-same.${ext}`, `-${LABEL}`, wrap(`${when("a", label)}<hr />${when("a", input)}`));
+  add(`label-branch-${syntax}-both.${ext}`, `-${LABEL}`, wrap(`${when("a", label)}${when(no, label)}${when(no, input)}`));
+}
+
+// The key is a modifier of the event: `.enter` on a text field is the key test of the IME rule.
+const IME = "no-unguarded-ime-keydown";
+for (const [file, wrap, attr] of [["a.vue", vueFile, "@keydown.enter"], ["b.vue", vueFile, "v-on:keydown.esc.prevent"], ["a.component.html", inPage, "(keydown.enter)"], ["a.html", inPage, "@keydown.enter.prevent"], ["b.html", inPage, "x-on:keydown.tab"]]) {
+  const t = (name, sign, source) => add(`ime-${name}-${file}`, `${sign}${IME}`, wrap(source));
+  t("input", "+", `<input type="text" aria-label="a" ${attr}="submit()">`);
+  t("textarea", "+", `<textarea aria-label="a" ${attr}="submit(b)"></textarea>`);
+  t("editable", "+", `<div contenteditable="true" ${attr}="submit()"></div>`);
+  t("guarded", "-", `<input type="text" aria-label="a" ${attr}="$event.isComposing || submit()">`);
+  t("event-passed", "-", `<input type="text" aria-label="a" ${attr}="submit($event)">`);
+  t("checkbox", "-", `<input type="checkbox" aria-label="a" ${attr}="submit()">`);
+  t("button", "-", `<button type="button" ${attr}="submit()">a</button>`);
+  t("list", "-", `<div role="listbox" tabindex="0" aria-label="a" ${attr}="submit()"></div>`);
+  t("other-key", "-", `<input type="text" aria-label="a" ${attr.replace(/enter|esc|tab/, "down")}="submit()">`);
+}
+add("ime-ctrl.vue", `-${IME}`, vueFile('<textarea aria-label="a" @keydown.ctrl.enter="submit()"></textarea>'));
+add("ime-method.vue", `+${IME}`, `<script setup>\nfunction submit(e) { send(e); }\n</script>\n${vueFile('<input aria-label="a" @keydown.enter="submit">')}`);
+add("ime-method-guarded.vue", `-${IME}`, `<script setup>\nfunction submit(e) { if (e.isComposing) return; send(e); }\n</script>\n${vueFile('<input aria-label="a" @keydown.enter="submit">')}`);

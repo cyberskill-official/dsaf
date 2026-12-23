@@ -11,6 +11,7 @@
  *                     element(node)  once per native HTML element (HTML, JSX, Vue/Svelte templates), in document order
  *                                    (custom components and raw <script> contents are skipped).
  *                                    node: { tag, byBase: Map<attribute base name, attr>, start, isNative, hasSpread, notRendered,
+ *                                            isHidden (it or an element around it has `aria-hidden="true"`: no name is needed),
  *                                            isVoid, parent, children }  (parent: the enclosing element in the same file, native,
  *                                            custom component or fragment, or null; children: direct child elements of any kind;
  *                                            both carry isNative / isCustomComponent / tag / byBase)
@@ -24,6 +25,9 @@
  *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
  *                   element rules also get hasTextContent(node): true when the element renders non-whitespace text or a template expression (`{x}`,
  *                   `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants (a scanner without it answers true).
+ *                   hasOpenContent(node, closedTags?): true when a part of the content can come from a place the file does not show (a component,
+ *                   a slot, an include, `{children}`): ask it before you report that something is missing in an element. What is in
+ *                   the elements whose tag matches the pattern `closedTags` does not count.
  *                   declaration rules also get { scales, matchScale(kind, value) }: scales is { colors, spacing, radii,
  *                   fontSizes, zIndex } (arrays of { name, px | srgb ... }) or null when the scanner has no repo scale;
  *                   matchScale returns { scaleClass, nearestToken?, scaleCandidates?, scaleDistance? | scaleDistancePx? } or null.
@@ -184,7 +188,7 @@ export function declarationVisitor(host) {
  */
 export function declarationPropertyFilter(sources = DECLARATION_SOURCES) {
   const out = new Set();
-  const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, report() {} };
+  const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, hasOpenContent: () => true, report() {} };
   for (const rule of REGISTRY.values()) {
     if (!ruleSourcesOf(rule).some((x) => sources.includes(x))) continue;
     const created = rule.create(probe) || {};
@@ -201,7 +205,7 @@ export function declarationPropertyFilter(sources = DECLARATION_SOURCES) {
  * them to its evaluated-rule lists, so a `dsaf-ignore` of such a rule that waives nothing is reported as unused.
  */
 export function fileScanRuleIds(tier, rules = registeredRules()) {
-  const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, report() {} };
+  const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, hasOpenContent: () => true, report() {} };
   const out = [];
   for (const rule of rules) {
     if (rule.meta.tier !== tier) continue;
@@ -228,6 +232,7 @@ function createHandlers(surface, host, ruleIds = []) {
       scales,
       matchScale,
       hasTextContent: typeof host.hasTextContent === "function" ? host.hasTextContent : () => true,
+      hasOpenContent: typeof host.hasOpenContent === "function" ? host.hasOpenContent : () => true,
       report(arg = {}) {
         const { node = null, decl = null, offset, line, message, scale } = arg && typeof arg === "object" ? arg : {};
         const resolvedLine = Number.isInteger(line) && line >= 1

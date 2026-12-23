@@ -35,7 +35,7 @@ A file DSAF supports but did not read is not a pass on that file. By default the
 
 | Setting | Effect |
 |---|---|
-| Default (no flag, `failOnUnanalysed` unset) | Exit `1` when a supported file is skipped as `too-large` or `binary-content`. Other skipped files (`unsupported-extension`, `dsaf-output`, `symlink-outside-target`, `symlink-to-excluded`) and a run that analysed zero files exit `0`, under a `PARTIAL` or `NO FILES` heading. |
+| Default (no flag, `failOnUnanalysed` unset) | Exit `1` when a supported file is skipped as `too-large` or `binary-content`. Other skipped files (`unsupported-extension`, `unsupported-template-language`, `dsaf-output`, `symlink-outside-target`, `symlink-to-excluded`) and a run that analysed zero files exit `0`, under a `PARTIAL` or `NO FILES` heading. |
 | `--fail-on-unanalysed` or `"failOnUnanalysed": true` | Stricter: exit `1` when zero files were analysed or any file was skipped, whatever the reason. |
 | `--no-fail-on-unanalysed` or `"failOnUnanalysed": false` | No skipped file fails the gate. The heading still says `PARTIAL` or `NO FILES`, and `files.skipped` still lists them. |
 

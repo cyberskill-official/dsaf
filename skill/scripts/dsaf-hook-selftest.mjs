@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
-import { findLineCommentStartOnLine, findSvgBlockRanges, hardcodedColorExemption } from "./lib/source-lexer.mjs";
+import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
@@ -169,6 +169,13 @@ export function runSelfTest({
       const dialectSkipped = [];
       assert.deepEqual(collectUiFiles(dialectDir, { skipped: dialectSkipped }).map((f) => f.rel), ["a.less", "b.pcss", "c.postcss", "d.mdx"]);
       assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension", "g.jsp:unsupported-extension", "h.pug:unsupported-extension", "i.gohtml:unsupported-extension", "j.marko:unsupported-extension"]);
+      const pugDir = join(scratch, "pug-template");
+      mkdirSync(pugDir, { recursive: true });
+      writeFileSync(join(pugDir, "a.vue"), '<template lang="pug">\nimg(src="a.png")\n</template>\n<style>\n.a { color: #ff0000; }\n</style>\n');
+      writeFileSync(join(pugDir, "b.vue"), '<template lang="html"><p>a</p></template>\n');
+      const pug = checkTarget(pugDir, { tier: "all" });
+      assert.deepEqual(pug.files.skipped, [{ path: "a.vue", reason: "unsupported-template-language" }], "a Vue file with a pug template says that the template was not read");
+      assert.deepEqual([pug.files.analysed, pug.active.map((x) => x.ruleId)], [2, ["dsaf/hardcoded-color"]], "its styles are checked");
     }
   });
 
@@ -14876,6 +14883,88 @@ export function runSelfTest({
       const stylus = (code) => at(`<template><p/></template>\n<style lang="stylus">\n${code}\n</style>`, "a.vue");
       assert.equal(stylus("colors = { a: #ff0000 }\n.x\n  color #0000ff"), "#0000ff", "R14-checker-26 hash on a line");
       assert.equal(stylus("colors = {\n  a: #ff0000\n  b: { c: #00ff00 }\n}\n.x\n  color #0000ff"), "#0000ff", "R14-checker-26 hash on lines");
+    }
+  });
+
+  section("r14-scanner-26", () => {
+    // R14-scanner-26: a saved page of 240 KB with its scripts and markup on a few long lines took longer than the 10 s of a file.
+    {
+      const page = (n, tag) => `<!doctype html><html lang="en"><head><title>${tag}</title></head><body><main><h1>a</h1>${Array.from({ length: n }, (_, i) => `<div class="c${i}"><a href="https://example.com/${i}">it's ${i}</a></div>`).join("")}</main><script>${Array.from({ length: n }, (_, i) => `var u${i}={"url":"https:\\/\\/example.com","src":"//cdn.example.com/${i}"};if(a(${i})){b('x'+u${i})}`).join("")}</script></body></html>`;
+      assertGrowth("R14-scanner-26 a page on long lines", (n, attempt) => {
+        const source = page(n, attempt);
+        return () => scanUiContent(source, "a.html", { tier: "all" });
+      }, 300, 2400);
+      // The end of the asked range can cut a tag or a regex, which the recorded scan takes whole.
+      const cut = `x = 1; /a[//]b/.test(c); <a href="//b" c={/* d */ e}>f</a>; // end`;
+      for (const [line, base] of [[cut, 0], [`${"a(b);".repeat(2000)}${cut}`, 10000]]) {
+        const at = (end) => findLineCommentStartOnLine(line, 0, base + end);
+        for (const end of [10, 15, 24, 36, 40, 60, 61]) assert.equal(at(end), -1, `R14-scanner-26 nothing before ${end}`);
+        assert.equal(at(cut.length), base + cut.indexOf("// end"), "R14-scanner-26 the comment");
+        assert.equal(at(13), base + 10, "R14-scanner-26 half a regex, asked behind the last place");
+      }
+    }
+  });
+  section("r14-scanner-27", () => {
+    // R14-scanner-27: every single quote of a long line read the line again, to its start and to its end.
+    {
+      assertGrowth("R14-scanner-27 quotes on one line", (n, attempt) => {
+        const source = `/* ${attempt} */${"'a'+".repeat(n)}`;
+        return () => stripCommentsPreservingLines(source, { filePath: "a.js" });
+      }, 6000, 48000);
+      assertGrowth("R14-scanner-27 apostrophes on one line", (n, attempt) => {
+        const source = `${attempt} ${"it's the users' x ".repeat(n)}`;
+        return () => stripCommentsPreservingLines(source, {});
+      }, 3000, 24000);
+    }
+  });
+  section("r14-scanner-28", () => {
+    // R14-scanner-28: work for every element or header on everything around it, found with inputs of one and eight times a size.
+    {
+      const units = [
+        ["labels in labels", "a.html", "<label>", 2000],
+        ["elements of one id in open elements", "a.tsx", "<p id=a>", 1500],
+        ["controls in open elements", "a.tsx", "<select><option>a", 2000],
+        ["open elements", "a.astro", "<p a={`x`}>", 6000],
+        ["open blocks with a return", "a.tsx", "switch(a){case 1: return <p/>;", 700],
+        ["token headers in token headers", "a.css", ":root{", 2500],
+        ["comment openers in a script", "a.js", "a<!--1;", 3000],
+        ["escaped quotes outside a string", "a.js", "\\'", 24000],
+        ["url( without an end", "a.vue", "url(", 1000],
+      ];
+      for (const [what, file, unit, small] of units) {
+        assertGrowth(`R14-scanner-28 ${what}`, (n, attempt) => {
+          const body = `/*${attempt}*/${unit.repeat(n)}`;
+          const source = file === "a.vue" ? `<template><p>x</p></template><style lang="scss">${body}</style>` : body;
+          return () => scanUiContent(source, file, { tier: "all" });
+        }, small, small * 8);
+      }
+      assert.equal(hasCssSemanticTokensText(".a{} :root { .b { x: y; --brand-1: red } }"), true, "R14-scanner-28 a token in a nested block");
+      assert.equal(hasCssSemanticTokensText(":root { --size: 1px } .a { --brand: red }"), false, "R14-scanner-28 a token behind the block");
+      const urls = "url(a url( #{url(b)} url(c {} </style>";
+      assert.equal(findStyleCloseRaw(urls, 0, true).closeStart, urls.indexOf("</style"), "R14-scanner-28 url( in an interpolation");
+    }
+  });
+  section("r14-scanner-30", () => {
+    // R14-scanner-30: components of one file are read once each, however often and deep they use each other; conditions too.
+    {
+      const each = (n, unit) => Array.from({ length: n }, (_, i) => unit(i)).join("");
+      const sources = {
+        "components of one file": ["a.tsx", 60, (n) => `${each(n, (i) => `const Icon${i} = ({ title }) => <svg><title>{title}</title></svg>;\nfunction Row${i}({ id, label }) {\n  return <p><label htmlFor={id}>{label}</label><button><Icon${i} /></button></p>;\n}\n`)}export const A = () => <main>${each(n, (i) => `<Row${i} id="a${i}" label="x" /><input id="a${i}" type="text" />`)}</main>;`],
+        "elements of one id with one condition": ["a.vue", 400, (n) => `<template><main>${'<p id="a" v-if="a">x</p>'.repeat(n)}</main></template>`],
+        "labels that show values": ["a.tsx", 200, (n) => `export const A = () => <main>${each(n, (i) => `<label>{f${i}(a)} Name</label><input id="b${i}" type="text" />{renderLabel()}`)}</main>;`],
+        "labels and tables in open elements": ["a.html", 200, (n) => `<main>${"<div>".repeat(n / 4)}${"<label>a</label><table><tr><td>1</td><td>2</td></tr></table>".repeat(n)}</main>`],
+      };
+      for (const [what, [file, small, make]] of Object.entries(sources)) {
+        assertGrowth(`R14-scanner-30 ${what}`, (n, attempt) => {
+          const source = `${make(n)}\n${" ".repeat(attempt)}`;
+          return () => scanUiContent(source, file, { tier: "all" });
+        }, small, small * 8);
+      }
+      const chain = (n) => `${each(n, (i) => `const C${i} = () => <b><C${i + 1} /><C${i + 1} /></b>;\n`)}const C${n} = () => <svg />;\nexport const A = () => <button type="button"><C0 /></button>;`;
+      assertGrowth("R14-scanner-30 components that use the next one twice", (n, attempt) => {
+        const source = `${chain(n)}\n${" ".repeat(attempt)}`;
+        return () => scanUiContent(source, "a.tsx", { tier: "all" });
+      }, 9, 18, 8);
     }
   });
   section("r14-checker-28", () => {
