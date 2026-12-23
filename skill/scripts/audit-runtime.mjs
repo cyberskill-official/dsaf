@@ -13790,15 +13790,44 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
 
     /**
      * How far the text in a box is from its edges [top, right, bottom, left], null where no text was measured. The padding of the
-     * boxes in between counts, images do not. Text of controls and of boxes out of the flow (a badge in a corner) does not count.
+     * boxes in between counts, images do not. Text of boxes out of the flow (a badge in a corner) does not count. The text of a
+     * control counts when the control is the content of the box: the only one that is wider than half of it, has less than 8px of
+     * padding and holds blocks of text, or all of the text. Any other is a label with space of its own: it counts only where the
+     * text reaches the edge of the control.
      */
     const textInsetOf = (el, r, bws) => {
       const inset = [null, null, null, null];
+      const nodes = textNodesIn(el, () => false);
+      const controls = new Map(); // each control that is a box -> its text nodes
+      const controlOf = new Map(); // a host of text -> the outermost such control around it
+      const outerControl = (host) => {
+        if (host === el) return null;
+        if (!controlOf.has(host)) {
+          const isControl = host.matches("button, select, [role='button'], a") && !/^(?:inline|contents)$/.test(getComputedStyle(host).display);
+          controlOf.set(host, outerControl(host.parentElement) ?? (isControl ? host : null));
+        }
+        return controlOf.get(host);
+      };
+      for (const node of nodes) {
+        const control = outerControl(node.parentElement);
+        if (!control) continue;
+        if (!controls.has(control)) controls.set(control, []);
+        controls.get(control).push(node);
+      }
+      const holders = [...controls].filter(([control, own]) => {
+        if (control.matches("select") || control.getBoundingClientRect().width <= r.width / 2) return false;
+        const cs = getComputedStyle(control);
+        if ([cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].some((v) => parseFloat(v) >= 8)) return false;
+        if (own.length === nodes.length || control.querySelector("h1, h2, h3, h4, h5, h6, p, ul, ol, dl")) return true;
+        const first = own[0].parentElement;
+        return own.some((n) => n.parentElement !== first && getComputedStyle(n.parentElement).display !== "inline" && linesOf(n)[0]?.top >= linesOf(own[0]).at(-1)?.bottom - 1);
+      });
+      const content = holders.length === 1 ? holders[0][0] : null;
       const sides = new Map(); // a host of text -> the sides on which its text ends there, not at a cut or a scroll; null: it does not count
       const sidesOf = (host) => {
         if (sides.has(host)) return sides.get(host);
         const cs = getComputedStyle(host);
-        const isOut = host !== el && (/^(?:absolute|fixed)$/.test(cs.position) || (host.matches("button, select, [role='button'], a") && cs.display !== "inline"));
+        const isOut = host !== el && /^(?:absolute|fixed)$/.test(cs.position);
         const up = host === el ? [true, true, true, true] : sidesOf(host.parentElement);
         let own = isOut ? null : up;
         if (own) {
@@ -13811,13 +13840,17 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         sides.set(host, own);
         return own;
       };
-      for (const node of textNodesIn(el, () => false)) {
+      for (const node of nodes) {
         const own = sidesOf(node.parentElement);
         if (!own) continue;
+        const control = outerControl(node.parentElement);
+        const label = control && control !== content ? control.getBoundingClientRect() : null;
+        const isBare = label && /^(?:0px ?)+$/.test(getComputedStyle(control).padding);
         for (const b of linesOf(node)) {
+          const atEdge = label && [isBare && b.top - label.top < 1, label.right - b.right < 1, isBare && label.bottom - b.bottom < 1, b.left - label.left < 1];
           [b.top - r.top - bws[0], r.right - bws[1] - b.right, r.bottom - bws[2] - b.bottom, b.left - r.left - bws[3]].forEach((d, i) => {
             // Text that goes over the edge is not crowded by the padding.
-            if (own[i] && d > -2 && (inset[i] === null || d < inset[i])) inset[i] = d;
+            if (own[i] && (!label || atEdge[i]) && d > -2 && (inset[i] === null || d < inset[i])) inset[i] = d;
           });
         }
       }

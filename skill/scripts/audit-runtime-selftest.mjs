@@ -3467,6 +3467,20 @@ export async function runSelfTest({
                 [`<article><img src="/a.png" style="display:block;width:100%;height:200px" alt="x"><div style="padding:2px">${words}</div></article>`, "craft-cramped-padding"],
                 [`<article><div style="padding:16px 0">${words}</div></article>`, "craft-cramped-padding"],
                 [`<article><div style="padding:0 16px">${words}</div></article>`, "craft-cramped-padding"],
+                // R14-checker-49: the text of a control counts when the control is the content of the card, or where it is at an edge.
+                [`<article><a href="#" style="display:block">${words}</a></article>`, "craft-cramped-padding"],
+                [`<article style="padding:2px"><a href="#" style="display:flex;flex-direction:column"><span>Some words here.</span><span>More words.</span></a></article>`, "craft-cramped-padding"],
+                [`<article><button style="display:block;width:100%;padding:4px;border:0">${words}</button></article>`, "craft-cramped-padding"],
+                [`<article><a href="#" style="display:block;padding:4px">${words}</a><button style="padding:8px 16px">Buy</button></article>`, "craft-cramped-padding"],
+                [`<article><a href="#" style="display:block;padding:16px 0">${words}</a></article>`, "craft-cramped-padding"],
+                [`<article>${`<a href="#" style="display:block">Billing</a>`.repeat(3)}</article>`, "craft-cramped-padding"],
+                [`<article><a href="#" style="display:block;padding:16px">${words}</a></article>`, ""],
+                [`<article>${`<a href="#" style="display:block;padding:4px 12px">Billing</a>`.repeat(3)}</article>`, ""],
+                [`<article>${`<a href="#" style="display:block;padding:0 12px;line-height:44px">Billing</a>`.repeat(3)}</article>`, ""],
+                [`<article><a href="#" style="display:block;padding:6px 12px">${words}</a>${`<a href="#" style="display:block;padding:6px 12px">Billing</a>`.repeat(3)}</article>`, ""],
+                [`<article style="display:flex;padding:2px">${`<button style="padding:4px 12px;border:0;height:44px">Day</button>`.repeat(3)}</article>`, ""],
+                [`<article style="display:flex"><button style="padding:4px 6px;border:0;height:44px">Save</button></article>`, ""],
+                [`<article><div style="padding:16px">${words}</div><button style="width:100%;padding:6px;border:0">Buy it now and <b>pay for it later</b> in three <b>equal parts</b> of the price</button></article>`, ""],
                 [`<article><p style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:16px 0">${long}</p></article>`, "craft-cramped-padding"],
               ]) {
                 await scopeTab.setContent(`<!doctype html><html lang="en"><head><title>Page</title><style>${css}</style></head><body>${html}</body></html>`, { waitUntil: "domcontentloaded" });

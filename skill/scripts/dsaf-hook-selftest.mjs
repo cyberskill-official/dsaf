@@ -15909,6 +15909,9 @@ export function runSelfTest({
         ["{% switch s %}{% case 'sm' %}{% case 'md' %}", "{% endswitch %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
         ["<% case s when 'sm', 'md' %>", "<% end %>", ["<% if s == 'md' %>", "<% end %>"], ["<% if s == 'sm' || s == 'md' %>", "<% end %>"]],
         ["<?php switch ($s): case 'sm': case 'md': ?>", "<?php endswitch; ?>", ["<?php if ($s == 'md'): ?>", "<?php endif; ?>"], ["<?php if ($s == 'sm' || $s == 'md'): ?>", "<?php endif; ?>"]],
+        // R14-checker-50: a comma at the end makes a list, brackets around a list do not change it.
+        ["{% if s in ('sm', 'md',) %}", "{% endif %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
+        ["{% if s in (['sm', ('md')]) %}", "{% endif %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
         ['{{ if eq .S "sm" "md" }}', "{{ end }}", ['{{ if eq .S "md" }}', "{{ end }}"], ['{{ if or (eq .S "sm") (eq .S "md") }}', "{{ end }}"]],
         ['{{#switch s}}{{#case "sm" "md"}}', "{{/case}}{{/switch}}", ['{{#if (eq s "md")}}', "{{/if}}"], ['{{#if (or (eq s "sm") (eq s "md"))}}', "{{/if}}"]],
       ]) {
@@ -15916,6 +15919,29 @@ export function runSelfTest({
         assert.equal(naked(text + both.join(ring)), false, `R14-checker-47 ${text}${both.join(ring)}`);
         assert.equal(naked(text + one.join(ring)), true, `R14-checker-47 ${text}${one.join(ring)}`);
       }
+      for (const [list, isFound] of [["('sm',)", false], ["['sm',]", false], ["(('sm'),)", false], ["('sm')", true], ["[]", false], ["()", false], ["sizes", true]]) {
+        assert.equal(naked(`{% if s in ${list} %}outline-none{% endif %} {% if s == 'sm' %}${ring}{% endif %}`), isFound, `R14-checker-50 ${list}`);
+      }
+    }
+  });
+  section("r14-checker-51", () => {
+    // R14-checker-51: the rules in a Sass `@at-root` block have a selector of their own, as after `@at-root .x`.
+    {
+      const naked = (inner) => scanUiContent(`.btn { outline: none; ${inner} }`, "a.scss", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      const ring = "{ outline: 2px solid var(--focus); }";
+      for (const [inner, isFound] of [
+        [`@at-root { #{&}:focus-visible ${ring} }`, false],
+        [`@at-root { .btn:focus-visible ${ring} }`, false],
+        [`@at-root { &:focus-visible ${ring} }`, false],
+        [`@at-root (without: all) { .btn:focus-visible ${ring} }`, false],
+        [`@at-root (with: media) { .btn:focus-visible ${ring} }`, false],
+        [`@at-root { @supports (color: red) { .x { gap: 1px } } .btn { &:focus-visible ${ring} } }`, false],
+        [`@at-root (without: media) { &:focus-visible ${ring} }`, false],
+        [`@at-root (without: media) { .btn:focus-visible ${ring} }`, true],
+        [`@at-root (with: rule) { .btn:focus-visible ${ring} }`, true],
+        [`@at-root { .link:focus-visible ${ring} }`, true],
+        [`@at-root { .a { .btn:focus-visible ${ring} } }`, true],
+      ]) assert.equal(naked(inner), isFound, `R14-checker-51 ${inner}`);
     }
   });
   if (finish() !== 0) return 1;

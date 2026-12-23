@@ -109,9 +109,13 @@ function parse(tokens, ctx) {
     if (op === "in") {
       const isNot = parts[0].at(-1).t === "not";
       const left = isNot ? parts[0].slice(0, -1) : parts[0];
-      // `a in ["x", "y"]`: one of the texts.
-      const list = /^[[(]$/.test(parts[1][0].t) && closesAtEnd(parts[1]) ? split(parts[1].slice(1, -1), ({ t }) => t === ",").parts.filter((p) => p.length > 0) : [];
-      const isOne = list.length > (parts[1][0].t === "[" ? 0 : 1) && list.every((p) => literalOf(p, ctx.literals)) ? { any: list.map((p) => compare(left, "==", p, ctx)) } : compare(left, "in", parts[1], ctx);
+      // `a in ["x", "y"]`: one of the texts. `("x",)` and `()` are lists too, `("x")` is a text.
+      let right = parts[1];
+      while (isOneGroup(right) && /^[[(]$/.test(right[1].t) && closesAtEnd(right.slice(1, -1))) right = right.slice(1, -1);
+      const { parts: items, seps: commas } = split(right.slice(1, -1), ({ t }) => t === ",");
+      const list = items.filter((p) => p.length > 0).map((p) => bare(p, ctx));
+      const isList = /^[[(]$/.test(right[0].t) && closesAtEnd(right) && (right[0].t === "[" || commas.length > 0 || list.length === 0) && list.every((p) => literalOf(p, ctx.literals));
+      const isOne = !isList ? compare(left, "in", right, ctx) : list.length > 0 ? { any: list.map((p) => compare(left, "==", p, ctx)) } : { value: false };
       return isNot ? { not: isOne } : isOne;
     }
     return compare(parts[0], op, parts[1], ctx);

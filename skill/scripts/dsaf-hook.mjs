@@ -1381,10 +1381,16 @@ export function extractCssRuleBlocks(cleanedCss) {
         layerName = layerPath.join(".");
       }
       const priorListLevels = parent?.listLevels || 0;
-      const resolvedSelector = parent?.inKeyframes ? selector : resolveNestedSelector(parent?.resolvedSelector || "", selector, priorListLevels);
+      // Sass `@at-root { .x {} }` is `@at-root .x {}`; `(without: media)` and the like stay in the rule around them.
+      const isAt = /^@(?!\{)/.test(selector);
+      const atRootQuery = /^@at-root\s*(?:$|\(\s*(with|without)\s*:([^)]*)\))/i.exec(selector);
+      const isAtRoot = atRootQuery ? /\b(?:rule|all)\b/i.test(atRootQuery[2] ?? "rule") === (atRootQuery[1]?.toLowerCase() !== "with") : isAt && Boolean(parent?.isAtRoot);
+      const ownSelector = parent?.isAtRoot && !isAt ? `@at-root ${selector}` : selector;
+      const resolvedSelector = parent?.inKeyframes ? selector : resolveNestedSelector(parent?.resolvedSelector || "", ownSelector, priorListLevels);
       stack.push({
         selector,
         resolvedSelector,
+        isAtRoot,
         listLevels: priorListLevels + selectorListLevel(selector),
         bodyStart: idx + 1,
         selectorStart: headerStart,
