@@ -25,7 +25,7 @@ import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines,
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
-import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
+import { TOKEN_FIX_RULES, findOtherTokenUses, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import {
   assertFlagsRespectLocks,
   errorExitCode,
@@ -7735,30 +7735,6 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-const pushToList = (map, key, value) => (map.has(key) ? map.get(key).push(value) : map.set(key, [value]));
-/** `--color-#{$name}` or `--color-${name}` as the pattern `--color-*`; null when the name has no interpolation. */
-function cssVarNamePattern(name) {
-  const pattern = String(name).replace(/[#$@]\{[^]*?\}/g, "*");
-  return pattern.includes("*") && /^--[\w*-]*$/.test(pattern) ? pattern : null;
-}
-
-/**
- * Token fix (token-fix.mjs): the custom properties that a script or the markup may set: an object key, `setProperty`, a
- * `[name, value]` pair, a Svelte `style:--x`, an Angular `[style.--x]`, Astro `define:vars`, CSS text in a plain script.
- * A name that is put together (`--color-${key}`) is recorded as a pattern (`--color-*`).
- * ponytail: a name that arrives from elsewhere (JSON, an API, another module's variable) is not followed.
- */
-function scriptSetCssVars(text, isPlainScript) {
-  const names = [];
-  for (const m of text.matchAll(/(["'`])(--[a-zA-Z0-9_-]+)\1\]?\s*:|setProperty\(\s*["'`](--[a-zA-Z0-9_-]+)["'`]|\[\s*["'`](--[a-zA-Z0-9_-]+)["'`]\s*,\s*(?!["'`]--)|\bstyle[:.](--[a-zA-Z0-9_-]+)/g)) names.push(m[2] || m[3] || m[4] || m[5]);
-  // `"--" + name` builds a CLI flag as often as a custom property, so the file must have to do with styles.
-  if (/setProperty|cssText|\bstyles?\b|:root/i.test(text)) for (const m of text.matchAll(/(?<!getPropertyValue\(\s*)["'`](--[\w-]*)(?:\$\{[^}]*\}([\w-]*)|["']\s*\+)/g)) names.push(`${m[1]}*${m[2] || ""}`);
-  for (const m of text.matchAll(/define:vars=\{\{([^}]*)\}/g)) for (const k of m[1].matchAll(/(?:^|,)\s*["']?([\w-]+)/g)) names.push(`--${k[1]}`);
-  if (/setProperty\(\s*[A-Za-z_$]/.test(text)) for (const m of text.matchAll(/(["'`])(--[a-zA-Z0-9_-]+)\1/g)) names.push(m[2]);
-  if (isPlainScript) for (const m of text.matchAll(/(?<![\w-])(--[a-zA-Z][\w-]*)\s*:(?!:)/g)) names.push(m[1]);
-  return new Set(names);
-}
-
 function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, file = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
@@ -7774,12 +7750,7 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       const colonIdx = stmt.indexOf(":");
       if (colonIdx === -1) return;
       const name = stmt.slice(0, colonIdx).trim();
-      if (!/^--[a-zA-Z0-9_-]+$/.test(name)) {
-        // `--#{$name}: ...` (a Sass loop or mixin): any token that fits the pattern may be redefined here.
-        const pattern = cssVarNamePattern(name);
-        if (pattern && cssVarDefMeta) pushToList(cssVarDefMeta, pattern, { value: "", scope: preludeStack.join("\u0001"), file });
-        return;
-      }
+      if (!/^--[a-zA-Z0-9_-]+$/.test(name)) return;
       if (isFrameworkInternalVar(name)) {
         // The type scale a framework declares at the root (`--mantine-font-size-sm`, `--mantine-scale`) is kept apart
         // for dsaf/off-scale-font-size only: in the framework's own repo it is the project's type scale.
@@ -8752,17 +8723,15 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
   return "novel";
 }
 
-function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, scriptVarDefs, themePrefixed, absOfRel, readCodeText }) {
-  // Definitions of a token by name, and those whose name is a pattern that fits it (`--color-*`).
-  const withPatterns = (map) => {
-    const patterns = [...map.keys()].filter((k) => k.includes("*")).map((k) => [new RegExp(`^${k.replace(/\*+/g, "[\\w-]+")}$`), map.get(k)]);
-    return (n) => [...(map.get(n) || []), ...patterns.flatMap(([re, defs]) => (re.test(n) ? defs : []))];
-  };
-  const [cssDefsOf, scriptDefsOf] = [withPatterns(cssVarDefMeta), withPatterns(scriptVarDefs)];
+function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, target, themePrefixed, absOfRel, readCodeText }) {
   const isStaticColor = (v) => {
     const val = String(v || "").trim();
     if (!val || /\b(?:var|env|attr|light-dark)\s*\(/i.test(val)) return false;
     return Boolean(parseCssColorToRgba(val, null));
+  };
+  const sameColor = (a, b) => {
+    const [x, y] = [a, b].map((v) => parseCssColorToRgba(String(v).trim(), null));
+    return Boolean(x && y) && x.every((n, k) => n === y[k]);
   };
   const entriesByName = new Map();
   for (const c of repoScales.colors) {
@@ -8789,11 +8758,11 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
         names: names.filter(Boolean),
         literal,
         file: rec.rel,
-        defsOf: cssDefsOf,
-        scriptDefsOf: (n) => scriptDefsOf(n).length,
+        defsOf: (n) => cssVarDefMeta.get(n) || [],
         themePrefixed,
         dtcgModesOf: (n) => (entriesByName.get(n) || []).length,
         isStaticColor,
+        sameColor,
       });
       f.tokenFix = {
         match: f.scaleClass,
@@ -8809,6 +8778,8 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
       }
     }
   }
+  const values = new Map([...pendingByFile.values()].flat().map((f) => [f.tokenFix.token, cssVarDefMeta.get(f.tokenFix.token)[0].value]));
+  const otherUses = values.size === 0 ? new Map() : findOtherTokenUses(target, values, sameColor);
   for (const [rel, findings] of pendingByFile) {
     const abs = absOfRel(rel);
     let raw = null;
@@ -8820,9 +8791,10 @@ function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVa
     const verdicts = typeof raw === "string" ? tokenFixPositionVerdicts(raw, abs, findings) : null;
     for (const f of findings) {
       const pos = verdicts?.get(f);
-      if (pos?.safe) continue;
+      const otherUse = pos?.safe && otherUses.get(f.tokenFix.token);
+      if (pos?.safe && !otherUse) continue;
       const { replacement: _r, ...rest } = f.tokenFix;
-      f.tokenFix = { ...rest, safe: false, reason: pos?.reason || "file could not be re-read" };
+      f.tokenFix = { ...rest, safe: false, reason: otherUse || pos?.reason || "file could not be re-read" };
     }
   }
 }
@@ -10858,7 +10830,6 @@ export function scanTarget(targetPath, options = {}) {
   // Token fix (token-fix.mjs): scope of every custom-property definition, and definitions set from markup or script.
   const cssVarDefMeta = new Map();
   const frameworkScaleDefs = new Map(); // root-scoped framework font-size steps and scale factors (buildRepoScales)
-  const scriptVarDefs = new Map();
   const cssCensusAcc = createCssCensusAccumulator();
   const driftMetaByFinding = new WeakMap();
   let unresolvedDynamicCount = 0;
@@ -11141,7 +11112,7 @@ export function scanTarget(targetPath, options = {}) {
   // here in file order: same insertion order, same counts, same findings as the sequential loop.
   const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts, externalComponentTags, componentVarInputs];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
-  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs, frameworkScaleDefs];
+  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs];
   const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
   const c5CensusNums = ["tokenizableDeclarations", "tokenizedDeclarations", "unresolvedDynamicDecls"];
   const c5TakeDelta = () => {
@@ -11352,20 +11323,6 @@ export function scanTarget(targetPath, options = {}) {
       rawMarkupCtx = getMarkupCtx(commentFreeRaw);
       rawCssInJsRanges = hasCssInJsHint ? extractCssInJsTemplateRanges(commentFreeRaw, rawMarkupCtx, allowJsxFile) : [];
       if (rawCssInJsRanges.length > 0) collectCssTemplateDeclarations(commentFreeRaw, rawCssInJsRanges, rel, allowJsxFile, cssCensusAcc);
-      if (commentFreeRaw.includes("--")) {
-        // Token fix (token-fix.mjs): a custom property set from markup or script (CSS-in-JS template, inline style,
-        // style object key, setProperty, Svelte style: directive) is a second definition the token may take.
-        const noteScriptDef = (name) => {
-          if (!isFrameworkInternalVar(name)) pushToList(scriptVarDefs, name, rel);
-        };
-        for (const tr of rawCssInJsRanges) {
-          for (const m of commentFreeRaw.slice(tr.start, tr.end).matchAll(/(?<![\w-])(--[a-zA-Z0-9_-]+)\s*:(?!:)/g)) noteScriptDef(m[1]);
-        }
-        for (const name of scriptSetCssVars(commentFreeRaw, false)) noteScriptDef(name);
-        for (const m of commentFreeRaw.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-          for (const d of String(m[1] ?? m[2] ?? "").matchAll(/(?<![\w-])(--[a-zA-Z0-9_-]+)\s*:/g)) noteScriptDef(d[1]);
-        }
-      }
       if (hasCssCustomPropHint || hasStyleTagHint) {
         for (const tr of rawCssInJsRanges) {
           if (!commentFreeRaw.slice(tr.start, tr.end).includes("--") && !AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw.slice(tr.start, tr.end))) continue;
@@ -13189,26 +13146,13 @@ export function scanTarget(targetPath, options = {}) {
   cssCensusAcc.declarations.length = 0;
   pushZIndexSpikeNotes();
 
-  // Plain scripts (a theme switcher) can set a token too.
-  if (scriptConsumerFiles.length > 0 && fileRecords.some((r) => r.ciFindings.some((f) => TOKEN_FIX_RULES.has(f.ruleId)))) {
-    for (const file of scriptConsumerFiles) {
-      let raw = null;
-      try {
-        raw = readText(file, 2_000_000);
-      } catch {}
-      if (typeof raw !== "string" || !raw.includes("--")) continue;
-      for (const name of scriptSetCssVars(stripCommentsPreservingLines(raw, { filePath: file, allowJsx: false }), true)) {
-        if (!isFrameworkInternalVar(name)) pushToList(scriptVarDefs, name, file);
-      }
-    }
-  }
   // Token fix marker (token-fix.mjs): computed here, where the token match is, so `dsaf check` and `dsaf fix` agree.
   annotateTokenFixes({
     fileRecords,
     driftMetaByFinding,
     repoScales,
     cssVarDefMeta,
-    scriptVarDefs,
+    target: targetRoot,
     themePrefixed: themeFacts.has("prefix"),
     absOfRel: (() => {
       const m = new Map();

@@ -2,7 +2,7 @@
 /**
  * DSAF — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
  * Deterministically patches verified Floor/auto-remediable defects
- * (`dsaf/no-transition-all`, `dsaf/no-100vw`, `dsaf/no-outline-none-naked`,
+ * (`dsaf/no-transition-all`, `dsaf/no-outline-none-naked`,
  * `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
  * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`,
  * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang` with `--lang`) and replaces hardcoded colors
@@ -52,8 +52,6 @@ import {
 import {
   collectTransientSurfaceTagStarts,
   createHoverDisabledCoverage,
-  cssBlockIsViewportLayer,
-  cssMaxWidth100vwIsGutterCap,
   cssTransitionNarrowedLater,
   DATA_FOCUS_ATTR_GLOBAL_RE,
   DATA_FOCUS_ATTR_RE,
@@ -85,7 +83,6 @@ import {
   isHasFocusDescendantOnly,
   isInvisibleTwFocusUtility,
   isSelfHoverTwSeg,
-  isTw100vwCore,
   isTwDisabledCursorToken,
   isTwKeyboardOnlyFocusToken,
   isTwTransitionAllCore,
@@ -108,7 +105,7 @@ import {
   topLevelCssDeclText,
 } from "./dsaf-hook.mjs";
 import { parseCssColorToRgba, scanTarget } from "./audit-tokens.mjs";
-import { buildTokenFixEdits, extractStyleOpenTagLang, findingFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
+import { buildTokenFixEdits, visitProjectTexts, extractStyleOpenTagLang, findingFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const FIX_VERSION = DSAF_VERSION;
@@ -127,7 +124,7 @@ function resolveLangOption(lang) {
 
 const ALLOWED_FIXED_RULES = new Set([
   "dsaf/no-transition-all",
-  "dsaf/no-100vw",
+  "dsaf/no-100vw", // Listed only, see VW_ADVICE.
   "dsaf/no-outline-none-naked",
   "dsaf/no-autoplay-unmuted",
   "dsaf/no-hover-on-disabled",
@@ -561,12 +558,13 @@ const DISCRETE_PROP_RE = /^(?:display|position|overflow(?:-.*)?|content-visibili
  * The properties that change in the states of the elements of `subjects` (`.card:hover`, `.card.is-open`,
  * `.nav:hover .card`, `.card--open`, `@starting-style`, a class that the markup or a script switches), as `{ props }`,
  * or `{ reason }` when what was read does not tell what `transition: all` animates. `own` are the classes of one element.
- * ponytail: reads the files of the target and the design system CSS; for one file as the target, the others are not
- * seen. A style that a script sets on an element it finds without a class or an id of the markup is not seen either.
+ * ponytail: reads the CSS and markup of the target, the design system CSS and the scripts of the project; for one file
+ * as the target, the CSS and markup of the others are not seen.
  */
 function cssStateProps(subjects, css, own = null) {
   const props = new Set();
   let hasState = false;
+  const ownDecls = own ? [...own.fixed].map((t) => [twCoreProp(splitTwTokenParts(t).core), t]) : [];
   for (const subject of subjects) {
     const el = own || css.elementOf(subject);
     if (el.open) return { reason: `${el.open}, so what the transition animates is not known; ${BY_HAND}` };
@@ -592,6 +590,7 @@ function cssStateProps(subjects, css, own = null) {
       hasState ||= isState && declared.length > 0;
       for (const p of declared) props.add(p);
     }
+    for (const m of bodies.join(";").matchAll(/(?:^|[;\s])([a-z-]+)\s*:([^;]*)/g)) ownDecls.push([m[1], m[2]]);
     // Tailwind classes of the same element (`class="card hover:blur-sm"`), or of an `@apply` in its rules.
     const applied = bodies.flatMap((b) => [...b.matchAll(/@apply\s+([^;]*)/g)].flatMap((m) => m[1].split(/\s+/)));
     if (!own) {
@@ -602,7 +601,7 @@ function cssStateProps(subjects, css, own = null) {
       for (const p of tw.props) props.add(p);
     }
     const covered = new Set([...transitionPropList(props), ...props, "background", "background-color"]);
-    const closed = /(?:^|[;\s])(max-height|max-width|grid-template-rows)\s*:\s*0(?:px|fr)?\s*(?:;|$)/i.exec(bodies.join(";"));
+    const closed = /(?:^|[;\s])((?:max-)?(?:height|width)|grid-template-rows)\s*:\s*0(?:px|fr)?\s*(?:;|$)/i.exec(bodies.join(";"));
     if (closed && !covered.has(closed[1].toLowerCase())) return { reason: `${closed[1]}: 0 looks like a closed state, and no rule shows the open one; ${BY_HAND}` };
     // A class that stands alone in its rule can be the state of any element: one that a script switches, or, when the
     // markup of the element was not read, one with the name of a state.
@@ -611,6 +610,10 @@ function cssStateProps(subjects, css, own = null) {
       if (cls) return { reason: `${cls} may be a state of this element and changes ${prop}; ${BY_HAND}` };
     }
   }
+  const covered = own ? TW_DEFAULT_PROPS : new Set([...transitionPropList(props), "background"]);
+  const uses = (name) => ownDecls.some(([p, value]) => p !== "" && !covered.has(p) && !DISCRETE_PROP_RE.test(p) && value.includes(name));
+  const written = css.scriptStyles.find((w) => (w.prop?.startsWith("--") ? uses(w.prop) : !covered.has(w.prop)));
+  if (written) return { reason: `a script sets ${written.prop ? written.prop.replace(/^--(?:.*-)?$/, "a custom property") : "a style"} (${written.at}), perhaps on this element; ${BY_HAND}` };
   const layoutProp = [...props].find((p) => /^(?:width|height|top|left)$/.test(p));
   if (layoutProp) return { reason: `a state rule changes ${layoutProp}, which should not be animated; fix by hand` };
   if (!hasState) return { props, reason: `no state rule shows what the transition animates; ${BY_HAND}` };
@@ -716,6 +719,9 @@ function classExprNames(expr, isModule) {
   return null;
 }
 
+const STYLE_LIB_RE = /\b(?:gsap|TweenMax|TweenLite|Velocity|anime)\b|\.(?:slideToggle|slideUp|slideDown|attr|setAttribute)\(/;
+const NO_SCRIPT_EXT_RE = /\.(?:css|scss|sass|less|styl|pcss|postcss|json|ya?ml|txt|lock|svg|csv|map|snap|sh|toml)$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|specs?|e2e|cypress)\/|\.(?:test|spec|stories|cy)\./i;
 const STYLE_WRITER_RE = /\bclassList\b|\.className\b|\.style\b|\.animate\(|\.css\(|\b(?:add|remove|toggle)Class\b/;
 const SIZE_STYLE_RE = /(?:^|[;\s])(?:max-|min-)?(?:width|height|top|left|right|bottom)\s*:|[{<]/;
 
@@ -772,11 +778,33 @@ const elementsOf = (text, file) => {
   return nodes;
 };
 
+// A script that sets a style: `el.style.height =`, `el.style[x]`, jQuery `.css()`, an animation library.
+const STYLE_SET_RE =
+  /\.style\s*(?:\?\.|\.)\s*(?:setProperty\(\s*["'`](--[\w-]*|[\w-]+["'`])|(?:cssText|setProperty)\b|([a-zA-Z]+)\s*[-+*/]?=(?!=))|\.style\s*\[|\bObject\.assign\(\s*[\w.$]+\.style\b|\.(?:setAttribute|attr)\(\s*["']style["']\s*,|\.css\(\s*(?:["']([\w-]+)["']\s*,|[[{\w$])|\.(?:animate|slideToggle|slideUp|slideDown)\(|\b(?:gsap|TweenMax|TweenLite|Velocity|anime)\b\s*(?:\.\s*\w+\s*)?\(/g;
+// The element is named right there. `<html>` and `<body>` are no matter; the class or id of another one marks it in `elementOf`.
+const STYLE_TARGET_BEFORE_RE = /(?:\bdocument\s*\.\s*(?:body|documentElement)|\bgetElementById\(\s*["'`][\w-]+["'`]\s*\)|(?:\bquerySelector|\$)\(\s*["'`](?:[^"'`]*[\s>+~])?[\w-]*[.#][\w-]+["'`]\s*\))\s*[!?]?$/;
+const kebab = (name) => name.replace(/^css(?=Float$)/, "").replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+/**
+ * The properties that scripts set on an element they do not name, as `{ prop, at }`; `prop` is null when not known. A
+ * custom property counts on every element, because it is inherited; of `--${name}`, `prop` is the start.
+ */
+function scriptStylesIn(text, rel) {
+  const found = new Map();
+  for (const m of text.matchAll(STYLE_SET_RE)) {
+    const name = (m[1] || m[2] || m[3])?.replace(/["'`]$/, "");
+    const prop = !name || name.startsWith("--") ? name || null : kebab(name);
+    if (!prop?.startsWith("--") && STYLE_TARGET_BEFORE_RE.test(text.slice(Math.max(0, m.index - 200), m.index))) continue;
+    if (prop && (DISCRETE_PROP_RE.test(prop) || UNTRANSITIONED_PROP_RE.test(prop))) continue;
+    if (!found.has(prop)) found.set(prop, { prop, at: `${rel}:${offsetToLine(text, m.index)}` });
+  }
+  return [...found.values()];
+}
+
 /**
  * What the files of the target show: their CSS rules by the last compound of the selector (`index`), the classes that
  * share an element (`elementOf`) and the classes that scripts switch (`toggled`).
  */
-function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
+function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
   const blocks = [...externalCssBlocks];
   const markup = [];
   for (const { full } of uiFiles) {
@@ -804,6 +832,16 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
     }
     markup.push({ full, text });
   }
+  // Scripts that the scan does not read (`.mjs`, templates, folders next to the target) can switch a class or set a style.
+  const seen = new Set(uiFiles.map((f) => f.full));
+  const scriptStyles = [];
+  const incomplete = visitProjectTexts(target, (full, raw, rel) => {
+    if (NO_SCRIPT_EXT_RE.test(rel) || TEST_FILE_RE.test(rel) || !(STYLE_WRITER_RE.test(raw) || STYLE_LIB_RE.test(raw))) return;
+    const text = maskCommentPositions(raw, markupOptsFor(full));
+    if (!seen.has(full)) markup.push({ full, text, isOther: true });
+    scriptStyles.push(...scriptStylesIn(text, rel));
+  });
+  if (incomplete) scriptStyles.push({ prop: null, at: incomplete });
   const index = indexCssSubjects(blocks);
   const toggled = new Set();
   const scripts = markup.map(({ full, text }) => (/\.(?:html?|vue|svelte|astro)$/i.test(full) ? [...text.matchAll(/<script\b[^>]*>([^]*?)<\/script/gi)].map((m) => m[1]).join("\n") : text));
@@ -813,21 +851,19 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
     for (const lit of (m[1] ?? m[2]).matchAll(/["'`]([^"'`]*)["'`]/g)) for (const c of classWords(lit[1])) toggled.add(`.${c}`);
   }
   const elements = new Map();
-  const entry = (key) => elements.get(key) || elements.set(key, { fixed: new Set(), switched: new Set(), open: null, isSeen: true, isInShrunk: false }).get(key);
-  markup.forEach(({ full, text }, k) => {
+  const entry = (key) => elements.get(key) || elements.set(key, { fixed: new Set(), switched: new Set(), open: null, isSeen: true }).get(key);
+  markup.forEach(({ full, text, isOther }, k) => {
     const isModule = cssModuleTest(text, index);
     let outside = /\.(?:html?|vue|svelte|astro)$/i.test(full) ? scripts[k] : text;
-    for (const node of /<[a-z]/i.test(text) ? elementsOf(text, full) : []) {
+    for (const node of /<[a-z]/i.test(text) && !isOther ? elementsOf(text, full) : []) {
       if (node.inRawScript) continue;
       const el = elementClasses(node, isModule, scriptNames);
-      node.box = nodeBox(node, el, index);
       const ids = (node.attrs.find((a) => a.baseName === "id" && a.kind === "string")?.expr || "").trim();
       for (const key of [...[...el.fixed, ...el.switched, ...el.named].map((c) => `.${c}`).filter((c) => index.has(c)), node.tag, ...(ids ? [`#${ids}`] : [])]) {
         const known = entry(key);
         for (const c of el.fixed) known.fixed.add(c);
         for (const c of el.switched) known.switched.add(c);
         known.open ??= el.open;
-        known.isInShrunk ||= isInShrunkBox(node);
       }
     }
     // A class name in a string of a script: a constant, `cva()`, `querySelector(".card")`.
@@ -843,7 +879,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
       }
     }
   });
-  const unseen = { fixed: new Set(), switched: new Set(), open: null, isSeen: false, isInShrunk: false };
+  const unseen = { fixed: new Set(), switched: new Set(), open: null, isSeen: false };
   /** The properties that the rules of standalone classes change, each with those classes. */
   const propsOf = (classes) => {
     const out = new Map();
@@ -860,6 +896,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
     index,
     toggled,
     scriptNames,
+    scriptStyles,
     toggledProps: memo(() => propsOf(toggled)),
     stateClassProps: memo(() => propsOf(new Set([...toggled, ...[...index.keys()].filter((k) => k.startsWith(".") && STATE_CLASS_RE.test(k))]))),
     /** What the markup shows about the elements that the last compound of a selector names. */
@@ -872,7 +909,6 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes) {
         switched: new Set(known.flatMap((x) => [...x.switched])),
         open: known.map((x) => x.open).find(Boolean) || null,
         isSeen: true,
-        isInShrunk: known.some((x) => x.isInShrunk),
       };
     },
   };
@@ -964,70 +1000,9 @@ function twTransitionUtility(transitionToken, fixed, switched = [], cssProps = [
   return other ? { reason: `a state changes ${other}, which the transition utility does not animate; list the properties by hand` } : { utility: "transition" };
 }
 
-// A box that is `100vw` wide and moved sideways reaches out of its parent on purpose: `100%` would leave it off-center.
-// So does a slide, whose parent is a track wider than the page. With a max-width, or in a box that takes its width from
-// its content, `100vw` means "as wide as allowed", and `100%` of such a parent is next to nothing.
-const FULL_BLEED_REASON = "full-bleed box or slide (100vw with an offset, a transform, absolute position or no shrinking): 100% would move or resize it; fix by hand";
-const MAX_WIDTH_REASON = "100vw with a max-width asks for the widest box that is allowed: 100% can collapse in a parent that takes its width from its content; fix by hand";
-const SHRUNK_REASON = "100vw in a parent that takes its width from its content (absolute, fixed, floating, inline or a flex item): 100% can collapse the box; fix by hand";
-const WIDE_TRACK_RE = /(?<![\w.])(?:[2-9]\d\d|\d{4,})(?:\.\d+)?[dsl]?v(?:w|i)\b|(?:^|[\s;{"'])(?:min-)?width\s*:\s*(?:[2-9]\d\d|\d{4,})(?:\.\d+)?%|100vw\s*\*|\*\s*100vw/i;
-function isFullBleedCss(bodies) {
-  return bodies.some((body) =>
-    topLevelCssDeclText(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body)))
-      .split(";")
-      .some((decl) => {
-        const m = /^\s*([\w-]+)\s*:\s*([^]*)$/.exec(decl);
-        if (!m) return false;
-        const [prop, val] = [m[1].toLowerCase(), m[2].trim().toLowerCase()];
-        if (/^(?:min-|max-)?(?:width|inline-size)$/.test(prop)) return false;
-        if (/\d(?:d|s|l)?v(?:w|i)\b/.test(val)) return true;
-        if (/^margin/.test(prop)) return /(?:^|[\s(])-|calc\(/.test(val);
-        if (/^(?:left|right|inset|inset-inline.*|transform|translate)$/.test(prop)) return !/^(?:0(?:px)?|none|auto|\s)+$/.test(val);
-        if (prop === "flex-shrink") return /^0(?:\.0+)?(?![\d.])/.test(val);
-        if (prop === "flex") return /^(?:none|[\d.]+\s+0(?![\d.]))/.test(val);
-        if (prop === "scroll-snap-align") return !val.startsWith("none");
-        if (prop === "float") return !val.startsWith("none");
-        if (prop === "display") return val.startsWith("inline");
-        return prop === "position" && val.startsWith("absolute");
-      })
-  );
-}
-const isFullBleedTw = (tokens) =>
-  tokens.some((tok) => {
-    const core = splitTwTokenParts(tok).core;
-    if (isTw100vwCore(core)) return false;
-    return /^(?:-(?:m|mx|ml|mr|ms|me|left|right|start|end|inset|inset-x)-|(?:left|right|start|end|inset|inset-x)-(?!0$|auto$)|-?translate-(?!y-)|absolute$|(?:flex-)?shrink-0$|flex-none$|flex-\[(?:none|[\d.]+_0_)|snap-(?:start|center|end)$|float-(?!none$)|inline-(?:block|flex|grid)$)/.test(core) || /\dvw\b/.test(core);
-  });
-
-const declOf = (body, propRe) => [...topLevelCssDeclText(maskCssUrlsPreservingLines(body)).matchAll(/(?:^|[;\s])([\w-]+)\s*:\s*([^;]*)/g)].filter((m) => propRe.test(m[1])).map((m) => m[2].trim().toLowerCase());
-const hasMaxWidth = (bodies, tokens) =>
-  bodies.some((b) => declOf(b, /^max-(?:width|inline-size)$/i).some((v) => !/^(?:none|100%|100[dsl]?v(?:w|i)|unset|initial|inherit)(?:\s*!.*)?$/.test(v))) ||
-  tokens.some((tok) => /^(?:max-w-(?!(?:none|full|screen|\[100(?:%|[dsl]?vw)\])$)|\[max-(?:width|inline-size):)/.test(splitTwTokenParts(tok).core));
-
-/** How an element of the markup gets its width: `shrunk` from its content, `row` lays its children out in a row, `full` fills its parent. */
-function boxOf(bodies, tokens) {
-  const cores = tokens.map((t) => splitTwTokenParts(t).core);
-  const tw = (re) => cores.some((c) => re.test(c));
-  const css = (propRe, valueRe) => bodies.some((b) => declOf(b, propRe).some((v) => valueRe.test(v)));
-  const zero = /^0(?:px|%)?\b/;
-  const full =
-    tw(/^(?:inset-0|inset-x-0|w-full|w-screen|flex-1|grow|flex-grow|basis-full)$/) || (tw(/^(?:left|start)-0$/) && tw(/^(?:right|end)-0$/)) ||
-    css(/^width$/i, /^100(?:%|[dsl]?vw)/) || css(/^inset(?:-inline)?$/i, zero) || (css(/^left$/i, zero) && css(/^right$/i, zero)) || css(/^flex(?:-grow)?$/i, /^[1-9]/);
-  const outOfFlow =
-    tw(/^(?:absolute|fixed|float-(?:left|right|start|end)|inline-(?:block|flex|grid|table)|inline|table|w-(?:fit|max|min))$/) ||
-    css(/^position$/i, /^(?:absolute|fixed)/) || css(/^float$/i, /^(?:left|right|inline)/) || css(/^display$/i, /^(?:inline|table)/) || css(/^width$/i, /^(?:fit|max|min)-content/);
-  const row = (tw(/^(?:inline-)?flex$/) && !tw(/^flex-col/)) || (css(/^display$/i, /flex/) && !css(/^flex-(?:direction|flow)$/i, /column/));
-  return { shrunk: outOfFlow && !full, row, full };
-}
-const nodeBox = (node, el, index) => {
-  const classes = [...el.fixed, ...el.switched];
-  return boxOf(classes.flatMap((c) => (index.get(`.${c}`) || []).map((e) => e.block.body)), classes);
-};
-/** True when an ancestor of `node` in the same file takes its width from its content. */
-function isInShrunkBox(node) {
-  for (let p = node.parent; p; p = p.parent) if (p.box?.shrunk || (p.parent?.box?.row && !p.box?.full)) return true;
-  return false;
-}
+// Whether `100%` can replace `100vw` depends on every ancestor of the box (a flex row, a track, an element that is
+// moved or takes its width from its content), and those can be in other files. So this rule is listed, never edited.
+const VW_ADVICE = "dsaf fix does not edit 100vw, because the right width depends on the ancestors of the box: use width: 100% (w-full) where the box fills its parent; keep a full-bleed box or a slide and set overflow-x: clip on the page";
 
 function isSimpleFocusSelector(sel) {
   if (!sel || sel.includes("{") || sel.includes("}") || sel.includes("#{") || sel.startsWith("@")) return false;
@@ -2342,16 +2317,20 @@ function hoverGuardBlocker({ node, el }, hoverTokens, hasCssRules) {
   const read = (tok) => {
     const { core, coreStart, variantCount } = splitTwTokenParts(tok);
     const variants = variantCount > 0 ? splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, coreStart - 1))).map((v) => v.seg) : [];
-    return { tok, variants, prop: twCoreProp(core), word: /^-?\[?([a-z]+)/.exec(core)?.[1] };
+    return { tok, core, variants, prop: twCoreProp(core), word: /^-?\[?([a-z]+)/.exec(core)?.[1] };
   };
-  const isSameProp = (a, b) => (a.prop === null || b.prop === null ? a.word === b.word : a.prop === b.prop);
+  // What a class sets is not always known (`p-8`, `size-8`); then it may be the same property under another name. So may
+  // a shorthand (`[background:blue]`), and `""`, a property that no transition animates, next to a written-out one.
+  const family = (x) => x.prop?.split("-")[0] ?? null;
+  const maySameProp = (a, b) => [a, b].some((x) => family(x) === null) || family(a) === family(b) || ([a, b].some((x) => x.prop === "") && [a, b].some((x) => x.core.startsWith("[")));
+  const isSameProp = (a, b) => maySameProp(a, b) && a.word === b.word;
   const stateOf = (x) => x.variants.filter((v) => !/^hover$/i.test(v)).sort().join(":");
   const hovers = hoverTokens.map(read);
   for (const tok of [...el.fixed, ...el.switched]) {
     if (hoverTokens.includes(tok)) continue;
     const other = read(tok);
     if (other.variants.every((v) => TW_NON_STATE_VARIANT_RE.test(v)) || other.variants.some((v) => isDisabledTwVariantSeg(v))) continue;
-    if (hovers.some((h) => isSameProp(h, other)) && !hovers.some((h) => isSameProp(h, other) && stateOf(h) === stateOf(other))) {
+    if (hovers.some((h) => maySameProp(h, other)) && !hovers.some((h) => isSameProp(h, other) && stateOf(h) === stateOf(other))) {
       return `enabled: raises the specificity of the hover classes above ${tok}; guard by hand`;
     }
   }
@@ -2896,7 +2875,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   const transLines = lineSet("dsaf/no-transition-all");
-  const vwLines = lineSet("dsaf/no-100vw");
   const outLines = lineSet("dsaf/no-outline-none-naked");
   const videoLines = lineSet("dsaf/no-autoplay-unmuted");
   const hoverDisLines = lineSet("dsaf/no-hover-on-disabled");
@@ -2920,26 +2898,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }));
   const allDocBlocks = parsedSlices.flatMap((p) => p.cssBlocks);
   const { targetCss } = fixOpts;
-  const inWideTrack = memo(() => WIDE_TRACK_RE.test(cleanComments));
-  /** Why `100vw` must stay on the elements of `subjects`, or on the one element whose classes are `own`; null when `100%` can replace it. */
-  const fullWidthReason = (subjects, own = null, inShrunk = false) => {
-    if (inWideTrack()) return FULL_BLEED_REASON;
-    const css = targetCss();
-    for (const subject of subjects.length > 0 ? subjects : [{ simples: [], text: "", pseudoElement: "" }]) {
-      const el = own || css.elementOf(subject);
-      const tokens = [...el.fixed, ...el.switched];
-      const rules = sameElementRules(subject, css, el);
-      const bodies = rules.map((e) => e.block.body);
-      if (isFullBleedCss(bodies) || isFullBleedTw(tokens)) return FULL_BLEED_REASON;
-      if (hasMaxWidth(bodies, tokens)) return MAX_WIDTH_REASON;
-      const around = (subject.text.match(/[.#][\w-]+/g) || []).filter((x) => !subject.simples.includes(x));
-      if (inShrunk || el.isInShrunk || around.some((x) => boxOf((css.index.get(x) || []).map((e) => e.block.body), []).shrunk)) return SHRUNK_REASON;
-      if (el.open) return `${el.open}, so what sets its width is not known; replace 100vw by hand`;
-      const mixin = rules.map((e) => mixinIn(e.block)).find(Boolean);
-      if (mixin) return `${mixin} may move or cap the box; replace 100vw by hand`;
-    }
-    return null;
-  };
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
@@ -3105,40 +3063,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         }
       }
 
-      if (vwLines.size > 0) {
-        for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(((?:min-|max-)?(?:width|inline-size))\s*:\s*100vw\b)([^;{}]*)/gi)) {
-          if ((effSel && cssBlockIsViewportLayer(blk.body, effSel)) || cssMaxWidth100vwIsGutterCap(m[2], `100vw${m[3] || ""}`)) continue;
-          const [mAbsStart, mAbsEndFull] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[0].length);
-          const [, vwAbsEnd] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[1].length);
-          const ln = offsetToLine(cleanComments, mAbsStart);
-          if (!vwLines.has(ln)) continue;
-          const tailTrim = (m[3] || "").trim();
-          const rawMatchSlice = raw.slice(mAbsStart, mAbsEndFull);
-          const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
-          const keepReason = fullWidthReason(cssSubjectsOf(blk));
-          if (keepReason) {
-            skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: keepReason });
-          } else if (!hasDynamicInterp && (tailTrim === "" || /^!\s*important$/i.test(tailTrim))) {
-            edits.push({
-              start: mAbsStart,
-              end: vwAbsEnd,
-              replacement: keepComments(raw.slice(mAbsStart, vwAbsEnd), `${m[2]}: 100%`),
-              ruleId: "dsaf/no-100vw",
-              line: ln,
-              summary: `Replace ${m[2]}: 100vw with ${m[2]}: 100%`,
-            });
-          } else {
-            skipped.push({
-              line: ln,
-              ruleId: "dsaf/no-100vw",
-              reason: hasDynamicInterp
-                ? "dynamic template interpolation in 100vw — review manually"
-                : "compound 100vw expression — review manually",
-            });
-          }
-        }
-      }
-
       if (disCurLines.size > 0 && isCssDisabledSelector(effSel, false)) {
         const allDisabled = isCssDisabledSelector(effSel, true);
         for (const cm of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])cursor\s*:\s*([^;{}]+)/gi)) {
@@ -3178,7 +3102,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         }
       }
 
-      if (transLines.size > 0 || vwLines.size > 0 || outLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0) {
+      if (transLines.size > 0 || outLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0) {
         const applyMatches = extractAtApplyStatements(String(blk.body || "")).map((st) => {
           const sanAppText = st.body;
           const appRelBase = bodyRelBase + st.bodyStart;
@@ -3215,7 +3139,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             .map(formatSiblingApply)
             .join(" ");
           const appTokens =
-            transLines.size > 0 || vwLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
+            transLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
               ? scanTwTokensWithOffsets(appText)
               : [];
           if (transLines.size > 0) {
@@ -3252,52 +3176,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   line: ln,
                   ruleId: "dsaf/no-transition-all",
                   reason: `arbitrary @apply transition (${rawPref}${rawCore}${rawSuf}) — review manually`,
-                });
-              }
-            }
-          }
-          if (vwLines.size > 0) {
-            for (const { tok, index, end } of appTokens) {
-              const parts = splitTwTokenParts(tok);
-              if (!parts.valid || !isTw100vwCore(parts.core)) continue;
-              const [tokStart, tokEnd] = mapAppRange(index, end);
-              const ln = offsetToLine(cleanComments, tokStart);
-              if (!vwLines.has(ln)) continue;
-              const [rpS, rpE] = mapAppRange(index, index + parts.coreStart);
-              const [rcS, rcE] = mapAppRange(index + parts.coreStart, index + parts.coreEnd);
-              const [rsS, rsE] = mapAppRange(index + parts.coreEnd, end);
-              const rawPref = raw.slice(rpS, rpE);
-              const rawCore = raw.slice(rcS, rcE);
-              const rawSuf = raw.slice(rsS, rsE);
-              const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
-              const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
-              const applied = appTokens.map((x) => x.tok);
-              const keepReason = isFullBleedTw(applied) ? FULL_BLEED_REASON : hasMaxWidth([], applied) ? MAX_WIDTH_REASON : fullWidthReason(cssSubjectsOf(blk));
-              if (keepReason) {
-                skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: keepReason });
-              } else if (stdM) {
-                edits.push({
-                  start: tokStart,
-                  end: tokEnd,
-                  replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
-                  ruleId: "dsaf/no-100vw",
-                  line: ln,
-                  summary: `Replace @apply ${rawPref}${rawCore} with ${rawPref}${stdM[1].toLowerCase()}-full`,
-                });
-              } else if (arbM) {
-                edits.push({
-                  start: tokStart,
-                  end: tokEnd,
-                  replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
-                  ruleId: "dsaf/no-100vw",
-                  line: ln,
-                  summary: `Replace @apply ${rawPref}${rawCore} with ${rawPref}[${arbM[1].toLowerCase()}:100%]`,
-                });
-              } else {
-                skipped.push({
-                  line: ln,
-                  ruleId: "dsaf/no-100vw",
-                  reason: `arbitrary @apply 100vw utility (${rawPref}${rawCore}${rawSuf}) — review manually`,
                 });
               }
             }
@@ -3813,7 +3691,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       return [decMap.rawStarts[decStart], decMap.rawEnds[decEnd - 1]];
     };
     const tailwindSpans =
-      transLines.size > 0 || vwLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
+      transLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
         ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })
         : [];
     // The elements of this file, and the one whose class attribute holds a position.
@@ -3886,63 +3764,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               line: ln,
               ruleId: "dsaf/no-transition-all",
               reason: `arbitrary Tailwind transition (${rawPref}${rawCore}${rawSuf}) — review manually`,
-            });
-          }
-        }
-      }
-    }
-
-    if (vwLines.size > 0) {
-      const seenVw = new Set();
-      for (const span of tailwindSpans) {
-        const decMap = decodeTwSpan(span.content, span.isJsString);
-        for (const { tok, index, end } of scanTwTokensWithOffsets(decMap.text)) {
-          const parts = splitTwTokenParts(tok);
-          if (!parts.valid || !isTw100vwCore(parts.core)) continue;
-          const [rawTokStart, rawTokEnd] = mapDecRange(decMap, index, end);
-          const absOff = span.contentStart + rawTokStart;
-          const absEnd = span.contentStart + rawTokEnd;
-          if (seenVw.has(absOff)) continue;
-          const ln = offsetToLine(nonStyleClean, absOff);
-          if (!vwLines.has(ln)) continue;
-          seenVw.add(absOff);
-          const [rawPrefStart, rawPrefEnd] = mapDecRange(decMap, index, index + parts.coreStart);
-          const [rawCoreStart, rawCoreEnd] = mapDecRange(decMap, index + parts.coreStart, index + parts.coreEnd);
-          const [rawSufStart, rawSufEnd] = mapDecRange(decMap, index + parts.coreEnd, end);
-          const rawPref = raw.slice(span.contentStart + rawPrefStart, span.contentStart + rawPrefEnd);
-          const rawCore = raw.slice(span.contentStart + rawCoreStart, span.contentStart + rawCoreEnd);
-          const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
-          const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(parts.core);
-          const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(parts.core);
-          const { node, el } = elementAt(absOff, tok);
-          const isMovedByStyle = node && /\sstyle\s*=[^]*\b(?:margin|left|right|inset|transform|translate|max-?width)/i.test(nonStyleClean.slice(node.start, node.end));
-          if (node) for (let p = node.parent; p && !p.box; p = p.parent) p.box = nodeBox(p, elementClasses(p, isModule()), targetCss().index);
-          const keepReason = isMovedByStyle || isFullBleedTw(scanTwTokensWithOffsets(decMap.text).map((x) => x.tok)) ? FULL_BLEED_REASON : fullWidthReason(cssClassesOf(el), el, node && isInShrunkBox(node));
-          if (keepReason) {
-            skipped.push({ line: ln, ruleId: "dsaf/no-100vw", reason: keepReason });
-          } else if (stdM) {
-            edits.push({
-              start: absOff,
-              end: absEnd,
-              replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
-              ruleId: "dsaf/no-100vw",
-              line: ln,
-              summary: `Replace ${rawPref}${rawCore}${rawSuf} with ${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
-            });
-          } else if (arbM) {
-            edits.push({
-              start: absOff,
-              end: absEnd,
-              replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
-              ruleId: "dsaf/no-100vw",
-              line: ln,
-              summary: `Replace ${rawPref}${rawCore}${rawSuf} with ${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
-            });
-          } else {
-            skipped.push({
-              line: ln,
-              ruleId: "dsaf/no-100vw",
-              reason: `arbitrary Tailwind 100vw utility (${rawPref}${rawCore}${rawSuf}) — review manually`,
             });
           }
         }
@@ -4463,7 +4284,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         skipped.push({
           ruleId: f.ruleId,
           line: f.line,
-          reason: "requires manual remediation (inline style, CSS-in-JS, or non-autofixable pattern)",
+          reason: f.ruleId === "dsaf/no-100vw" ? VW_ADVICE : "requires manual remediation (inline style, CSS-in-JS, or non-autofixable pattern)",
         });
       }
     }
@@ -4936,7 +4757,7 @@ export function planFloorFixes(target = ".", options = {}) {
     }
   }
 
-  const targetCss = memo(() => readTargetCss(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000));
+  const targetCss = memo(() => readTargetCss(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000, absTarget));
   const focusVarIsColor = memo(() => isFocusVarColor(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000));
   const filePlans = [];
   const protectedSkipped = [];
@@ -5393,9 +5214,10 @@ async function runCli() {
         "",
         "Plans Floor fixes, every non-demoted finding of a fixable rule, and token replacements: a hardcoded color",
         "(dsaf/hardcoded-color, dsaf/named-color) in a stylesheet or a .vue/.svelte/.html <style> block becomes",
-        "var(--token) when exactly one CSS custom property, defined once at :root (or Tailwind @theme) to a static color,",
-        "has the same value, and the literal is a plain property value (not a string, comment, url(), var() fallback,",
-        "token or theme block, or Sass/Less function argument). Skipped candidates are listed with the reason.",
+        "var(--token) when exactly one CSS custom property, defined at :root (or Tailwind @theme) to a static color,",
+        "has the same value, nothing else in the project may give it another one, and the literal is a plain property",
+        "value (not a string, comment, url(), var() fallback, token or theme block, or Sass/Less function argument).",
+        "Skipped candidates are listed with the reason.",
         "  --rule <id>     Plan only this rule (repeatable), e.g. --rule hardcoded-color. A named rule is planned even",
         "                  when the gate profile reports it at Reflex.",
         `  ${TOKEN_FIX_NEAR_FLAG}    Also replace near color matches (the color changes slightly to the token's value).`,

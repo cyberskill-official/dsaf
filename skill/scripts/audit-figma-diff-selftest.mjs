@@ -6638,6 +6638,18 @@ spacing:
       assert.deepEqual(canon(report.designOnlyTokens), missing, `R14-tokens-35: ${JSON.stringify(report.designOnlyTokens)}`);
       assert.deepEqual(canon(report.designMdDrift.missingInDesignMd), missing, `R14-tokens-35: ${JSON.stringify(report.designMdDrift)}`);
       assert.deepEqual(report.valueDrift, [], "R14-tokens-35");
+
+      // R14-tokens-40: only when nothing in the CSS can give the mode another value; else it was not compared.
+      const matchedFor = (css) => {
+        writeFileSync(join(dir, "a.css"), css);
+        const res = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", "a.css", "--figma", "figma.json", "--json"], { cwd: dir, encoding: "utf8" });
+        return canon(JSON.parse(res.stdout).matchedTokens).filter((k) => /space\.1$/.test(k));
+      };
+      const root = ":root { --space-1: 4px; }\n";
+      assert.deepEqual(matchedFor(root), ["dark.space.1", "high.contrast.space.1", "space.1"], "R14-tokens-40: one definition");
+      assert.deepEqual(matchedFor(`${root}[data-contrast=more] { --space-1: 6px; }\n`), ["space.1"], "R14-tokens-40: a second definition");
+      assert.deepEqual(matchedFor(":root { --u: 4px; --space-1: var(--u); }\n.more { --u: 6px; }\n"), ["space.1"], "R14-tokens-40: through another variable");
+      assert.deepEqual(matchedFor(`${root}.dark { --space-9: 0; }\n.more { --space-1: 6px; }\n`), ["dark.space.1", "space.1"], "R14-tokens-40: dark blocks are read");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");

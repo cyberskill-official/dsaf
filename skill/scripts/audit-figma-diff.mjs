@@ -4666,6 +4666,55 @@ function resolveTokensProjectRoot(tokensArg, targetAbs) {
   return null;
 }
 
+/** The canonical keys of `keys` and of every token whose value refers to one of them, directly or through others. */
+function affectedCanons(keys, aliases, fallbacks, composites) {
+  const affected = new Set([...keys].map(canonKey));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [k, target] of aliases.entries()) {
+      const ck = canonKey(k);
+      if (affected.has(ck)) continue;
+      const fbSteps = fallbacks.get(k);
+      const isHit =
+        affected.has(canonKey(target)) ||
+        (Array.isArray(fbSteps) && fbSteps.some((st2) => st2?.alias && affected.has(canonKey(st2.alias))));
+      if (isHit) {
+        affected.add(ck);
+        changed = true;
+      }
+    }
+    for (const [k, rawV] of composites.entries()) {
+      const ck = canonKey(k);
+      if (affected.has(ck)) continue;
+      const rawStr = rawV && typeof rawV === "object" && typeof rawV.__cssVarComposite === "string" ? rawV.__cssVarComposite : JSON.stringify(rawV);
+      let isHit = false;
+      for (const vm of String(rawStr || "").matchAll(/--([a-zA-Z0-9_-]+)/g)) {
+        if (
+          affected.has(canonKey(normalizeKey(vm[1].replaceAll("-", ".")))) ||
+          affected.has(canonKey(normalizeKey(vm[1])))
+        ) {
+          isHit = true;
+          break;
+        }
+      }
+      if (!isHit) {
+        for (const rm of String(rawStr || "").matchAll(/\{([^}]+)\}/g)) {
+          if (affected.has(canonKey(normalizeKey(rm[1])))) {
+            isHit = true;
+            break;
+          }
+        }
+      }
+      if (isHit) {
+        affected.add(ck);
+        changed = true;
+      }
+    }
+  }
+  return affected;
+}
+
 export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options = {}) {
   const abs = resolve(tokensArg);
   if (!existsSync(abs)) throw new Error(`Tokens target not found: ${abs}`);
@@ -5310,6 +5359,16 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   if (out.__explicitKeyModes instanceof Map) baseOut.__explicitKeyModes = new Map(out.__explicitKeyModes);
   resolveAliases(out, aliases, fallbacks, composites);
   out.__dtcgKeys = new Set([...rawDtcgKeys].filter((k) => out.has(k)));
+  // Tokens that the CSS gives more than one value (`[data-density=compact] { --space-2: 12px }`), or that use such a one.
+  const cssDeclCounts = new Map();
+  for (const css of cssTexts) {
+    for (const m of stripCommentsPreservingLines(css, { allowJsx: false, isCssOnly: true }).matchAll(/(?<![\w-])--([\w-]+)\s*:/g)) {
+      const key = normalizeKey(m[1].replaceAll("-", "."));
+      cssDeclCounts.set(key, (cssDeclCounts.get(key) || 0) + 1);
+    }
+  }
+  const redeclared = [...cssDeclCounts].filter(([, n]) => n > 1).map(([k]) => k);
+  Object.defineProperty(out, "__redeclaredCanons", { value: affectedCanons(redeclared, aliases, fallbacks, composites), enumerable: false });
 
   if (darkRootCssChunks.length > 0 || darkScopedCssChunks.length > 0) {
     const darkOut = new Map();
@@ -5379,50 +5438,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
       defaultMode: "dark",
       overrideKeys: darkKeys,
     });
-    const darkAffectedCanons = new Set([...darkKeys].map(canonKey));
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const [k, target] of mergedDarkAliases.entries()) {
-        const ck = canonKey(k);
-        if (darkAffectedCanons.has(ck)) continue;
-        const fbSteps = mergedDarkFallbacks.get(k);
-        const hitsDark =
-          darkAffectedCanons.has(canonKey(target)) ||
-          (Array.isArray(fbSteps) && fbSteps.some((st2) => st2?.alias && darkAffectedCanons.has(canonKey(st2.alias))));
-        if (hitsDark) {
-          darkAffectedCanons.add(ck);
-          changed = true;
-        }
-      }
-      for (const [k, rawV] of mergedDarkComposites.entries()) {
-        const ck = canonKey(k);
-        if (darkAffectedCanons.has(ck)) continue;
-        const rawStr = rawV && typeof rawV === "object" && typeof rawV.__cssVarComposite === "string" ? rawV.__cssVarComposite : JSON.stringify(rawV);
-        let hitsDark = false;
-        for (const vm of String(rawStr || "").matchAll(/--([a-zA-Z0-9_-]+)/g)) {
-          if (
-            darkAffectedCanons.has(canonKey(normalizeKey(vm[1].replaceAll("-", ".")))) ||
-            darkAffectedCanons.has(canonKey(normalizeKey(vm[1])))
-          ) {
-            hitsDark = true;
-            break;
-          }
-        }
-        if (!hitsDark) {
-          for (const rm of String(rawStr || "").matchAll(/\{([^}]+)\}/g)) {
-            if (darkAffectedCanons.has(canonKey(normalizeKey(rm[1])))) {
-              hitsDark = true;
-              break;
-            }
-          }
-        }
-        if (hitsDark) {
-          darkAffectedCanons.add(ck);
-          changed = true;
-        }
-      }
-    }
+    const darkAffectedCanons = affectedCanons(darkKeys, mergedDarkAliases, mergedDarkFallbacks, mergedDarkComposites);
     const outKeysByCanon = new Map();
     for (const ok of out.keys()) {
       const ck = canonKey(ok);
@@ -6728,7 +6744,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   const isFontWeightKey = (map, k) => isFontWeightKeyName(k) || hasKeyOrCanonInSet(map, "__fontWeightKeys", "__fontWeightCanons", k);
 
   // Figma exports a value for every mode, also when it is the same in all. Code that has no value of its own for the
-  // mode uses the base value there, so an equal base value is a match.
+  // mode uses the base value there, so an equal base value is a match. A token that the CSS declares again may have its
+  // own value in the mode: only dark blocks are read, so for any other mode it stays unmatched.
   const figmaModes = new Set(["light", "dark", ...(figma.variables.__modes || [])]);
   const baseKeyOf = (fKey) => {
     const { mode, rest } = extractFigmaModeInfo(fKey);
@@ -6744,7 +6761,9 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   const resolveEqualBase = (fKey, fVal) => {
     const baseKey = baseKeyOf(fKey);
     const base = baseKey && resolveDefinedEntry(baseKey, fVal);
-    return base && valuesMatch(fVal, base.value, null, compareOptions(fKey, base.key)) ? base : null;
+    const isDark = extractFigmaModeInfo(fKey).mode === "dark" && darkCssMap;
+    if (!base || (!isDark && defined.__redeclaredCanons?.has(canonKey(base.key)))) return null;
+    return valuesMatch(fVal, base.value, null, compareOptions(fKey, base.key)) ? base : null;
   };
 
   for (const [fKey, fVal] of [...figma.variables.entries()].sort((a, b) => a[0].localeCompare(b[0], "en"))) {
