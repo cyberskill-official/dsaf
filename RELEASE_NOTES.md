@@ -117,6 +117,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A JSX `<label>` whose only expressions are texts (`{required && "*"}`, `` {`a ${b}`} ``, `{1}`) and that has no control is reported as not associated.
 - `autoFocus` under `!open && …` is reported: the field is there from the start, nobody opened it.
 - A finding baseline identifies a finding by the element or declaration it stands on. Formatting, minifying, commenting or moving accepted code no longer makes it new. Existing baselines keep working for the code they were written for. Rewrite them with `dsaf baseline write` before you reformat that code.
+- `dsaf/craft-cramped-padding` is judged from the distance of the text to each edge that can be seen, with the padding of inner wrappers. Hero sections, cards that start with an image and quotes with a bar on one side are no longer reported. A card whose text touches one pair of edges is, even when a wrapper pads the other pair.
+- `dsaf/runtime-broken-image` reports only images that finished loading without pixels. Lazy images that were not requested yet, images still loading and images without a source no longer block.
+- `dsaf/craft-tight-leading` counts the lines that the browser drew: long or padded text on one line is no longer reported. The line length rule judges the longest drawn line, so an address with line breaks is no longer reported.
 
 ### Hardening and fixes
 
