@@ -25,7 +25,7 @@
  *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
  *                   element rules also get hasTextContent(node): true when the element renders non-whitespace text or a template expression (`{x}`,
  *                   `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants (a scanner without it answers true).
- *                   hasOpenContent(node, closedTags?): true when a part of the content can come from a place the file does not show (a component,
+ *                   hasOpenContent(node, closedTags?): true when an element of the content can come from a place the file does not show (a component,
  *                   a slot, an include, `{children}`): ask it before you report that something is missing in an element. What is in
  *                   the elements whose tag matches the pattern `closedTags` does not count.
  *                   declaration rules also get { scales, matchScale(kind, value) }: scales is { colors, spacing, radii,

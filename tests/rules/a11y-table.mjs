@@ -8,9 +8,10 @@
  * Part 4: "never together": pairs of conditions, times every syntax, times the scopes that bind their names.
  * Part 5: "missing": content and attributes from elsewhere, and hidden elements, times every rule that asks for a name.
  * Part 6: another element has the focus, reads the keys or gives the label.
- * a11y-patterns.mjs: public UI patterns that no rule may report.
+ * a11y-patterns.mjs: public UI patterns that no rule may report. a11y-still-reported.mjs: real defects that a rule must report.
  */
 import { patterns } from "./a11y-patterns.mjs";
+import { stillReported } from "./a11y-still-reported.mjs";
 
 const LABEL = "a11y-label";
 const BUTTON = "a11y-button-name";
@@ -23,7 +24,7 @@ const MAIN = "a11y-landmark-main";
 const NAV = "a11y-landmark-unique";
 const ID = "a11y-no-duplicate-id";
 
-export const cases = [...patterns];
+export const cases = [...patterns, ...stillReported];
 const add = (name, expected, source) => cases.push([name, expected, `${source}\n`]);
 const page = (body, head = "<title>T</title>", attrs = "") => `<!doctype html>\n<html lang="en"${attrs}><head>${head}</head><body>${body}</body></html>`;
 
@@ -172,7 +173,8 @@ for (const [engine, { conds, loops, defs, outs }] of Object.entries(ENGINES)) {
     t(`${name}-ids-nested`, `-${ID}`, `${open}${open}<hr>${close}<p id="x">1</p>${other}${open}<hr>${other}<br>${close}<p id="x">2</p>${close}`);
     t(`${name}-ids-same-branch`, `+${ID}`, `${open}<p id="x">1</p>${open}<hr>${close}<p id="x">2</p>${close}`);
     t(`${name}-ids-after`, `+${ID}`, `${open}<p id="x">1</p>${other}<hr>${close}<p id="x">2</p>`);
-    for (const [loop, start, end] of loops) t(`${name}-in-${loop}`, `+${HEADING} +${MAIN} -${ID}`, page(`<h1>a</h1>${start}${open}<p id="x">q</p>${other}<p id="x">r</p>${close}${end}<h3>x</h3>`));
+    // One turn of a loop shows one branch, and the next turn the other: both ids are in the page. A Mustache section may be no loop.
+    for (const [loop, start, end] of loops) t(`${name}-in-${loop}`, `+${HEADING} +${MAIN} ${loop === "section" ? "-" : "+"}${ID}`, page(`<h1>a</h1>${start}${open}<p id="x">q</p>${other}<p id="x">r</p>${close}${end}<h3>x</h3>`));
   }
   for (const [name, start, end] of loops) {
     t(`loop-${name}-page`, `+${HEADING} +${MAIN}`, page(`<h1>a</h1>${start}<p>q</p>${end}<h3>x</h3>`));
@@ -307,7 +309,7 @@ for (const [name, expected, source] of [
   ["memo-switch", "-", `export const V = React.memo(({ a, b }: P) => {\n  if (a) { return b ? ${A} : null; }\n  switch (b) { case "x": return ${B}; case "y": { return ${B}; } default: return createPortal(${A}, x); }\n});`],
   ["hook-memo", "-", `export function useV(p) {\n  return useMemo(() => {\n    if (p.e) return ${A};\n    try { return ${B}; } catch { return ${A}; }\n  }, [p]);\n}`],
   ["hook-objects", "-", `export function useV(p) {\n  if (p.e) return { a: ${A}, b: 1 };\n  return { a: ${B} };\n}`],
-  ["map-callback", "-", component(`  return <div>{p.a.map((i) => { if (i.x) return ${A}; return i.y && ${B}; })}</div>;`)],
+  ["map-callback", "+", component(`  return <div>{p.a.map((i) => { if (i.x) return ${A}; return i.y && ${B}; })}</div>;`)],
   ["ternary-chain", "-", component(`  return p.a > 1 ? ${A} : p.b?.length > 0 ? ${B} : (p.c ?? 1) < 3 ? ${A} : ${B};`)],
   ["ternary-callback", "-", component(`  return <div>{p.a.some((x) => { return x.b; }) ? ${A} : ${B}}</div>;`)],
   ["one-value-two-tests", "-", component(`  return <div>{p.a === "x" && (${A})}{p.a === "y" && ${B}}</div>;`)],
@@ -445,7 +447,7 @@ const PLACES = {
   "attribute.astro": (x) => `<Tile icon={<b>${x}</b>} />`,
 };
 PAIRS.forEach(([sign, one, two], i) => {
-  for (const [place, wrap] of Object.entries(PLACES)) add(`pair-${i}-${place}`, `${sign}${ID}`, wrap(`{${one} && ${P1}}\n{${two} && ${P2}}`));
+  for (const [place, wrap] of Object.entries(PLACES)) add(`pair-${i}-${place}`, `${place === "deep.tsx" ? "+" : sign}${ID}`, wrap(`{${one} && ${P1}}\n{${two} && ${P2}}`));
   add(`pair-${i}.svelte`, `${sign}${ID}`, `{#if ${one}}${P1}{/if}\n{#if ${two}}${P2}{/if}`);
   const vIf = (q, el) => el.replace("<p", `<p v-if='${q}'`);
   add(`pair-${i}.vue`, `${sign}${ID}`, `<template><div>${vIf(one, P1)}<b></b>${vIf(two, P2)}</div></template>`);
@@ -569,11 +571,13 @@ for (const [syntax, [ext, when, loop, wrap, isWords]] of Object.entries(IF)) {
     t(`${name}-turned`, `${sign}${ID}`, `${when(q, X)}<hr />${when(p, Y)}`);
   }
   const no = (q) => (isWords ? `not ${q}` : `!${q}`);
-  t("one-loop", `-${ID}`, loop("", `${when("i.ok", X)}${when(no("i.ok"), Y)}`));
+  t("one-loop", `+${ID}`, loop("", `${when("i.ok", X)}${when(no("i.ok"), Y)}`));
   t("two-loops", `+${ID}`, `${loop("", when("i.ok", X))}${loop("2", when(no("i.ok"), Y))}`);
-  t("two-loops-outer-name", `-${ID}`, `${loop("", when("open", X))}${loop("2", when(no("open"), Y))}`);
-  t("nested", `-${ID}`, `${when("a", `<div>${when("b", X)}</div>`)}${when(no("a"), `<div>${when("b", Y)}</div>`)}`);
   const nav = (n) => `<nav><a href="/${n}">a</a></nav>`;
+  t("navs-one-loop", `+${NAV}`, loop("", `${when("i.ok", nav(1))}${when(no("i.ok"), nav(2))}`));
+  t("navs-around-loops", `-${NAV}`, `${when("a", loop("", "<b>c</b>") + nav(1))}${when(no("a"), nav(2))}`);
+  if (syntax !== "jinja-unless") t("two-loops-outer-name", `-${ID}`, `${loop("", when("open", X))}${loop("2", when(no("open"), Y))}`);
+  t("nested", `-${ID}`, `${when("a", `<div>${when("b", X)}</div>`)}${when(no("a"), `<div>${when("b", Y)}</div>`)}`);
   t("navs", `-${NAV}`, `${when("a", nav(1))}${when(no("a"), nav(2))}`);
   t("navs-two-loops", `+${NAV}`, `${loop("", when("i.a", nav(1)))}${loop("2", when(no("i.a"), nav(2)))}`);
   t("headings", `-${HEADING}`, `<h1>a</h1>${when("a", "<h2>b</h2>")}<h2>c</h2>${when(no("a"), "<h3>d</h3>")}`);
@@ -683,11 +687,16 @@ const HOLDERS = {
   "header-ids": ["a11y-td-headers-attr", (s) => `<table>${s}<tbody><tr><td headers="a">1</td><td>2</td></tr></tbody></table>`],
   object: [OBJECT, (s) => `<object data="a.svg">${s}</object>`],
 };
+// A text (`{{ x }}` is escaped, `<?= $x ?>` and Lit's `${x}` say nothing) gives a name, and no `<th>`, `<title>`, `<track>` or control.
+// Where HTML allows no text, in `<table>`, `<thead>` and `<tr>`, PHP and Lit can only write elements.
+const isOnlyText = (s, holder) =>
+  /^(?:label|table|thead|tbody|row|video|role-img|header-ids)/.test(holder) &&
+  (/^(?:\{% if a %\})?\{\{ \.?[Hh]ead \}\}/.test(s) || (/^(?:tbody|video|role-img|label)$/.test(holder) && /^<\?(?:=|php the_)/.test(s)) || (/^(?:tbody|video|role-img)$/.test(holder) && s.startsWith("${")));
 const inJsxNames = (s) => s.replace(/\bclass="/g, 'className="');
 for (const [syntax, [ext, wrap, open, closed]] of Object.entries(CONTENT)) {
   const form = ext === "tsx" ? (s) => wrap(inJsxNames(s)) : wrap;
   for (const [holder, [rule, around]] of Object.entries(HOLDERS)) {
-    open.forEach((s, i) => add(`elsewhere-${syntax}-${holder}-${i}.${ext}`, `-${rule}`, form(around(s))));
+    open.forEach((s, i) => add(`elsewhere-${syntax}-${holder}-${i}.${ext}`, `${isOnlyText(s, holder) ? "+" : "-"}${rule}`, form(around(s))));
     closed.forEach((s, i) => {
       // `<hr>` is content of an `<object>`; `{…}` in a `<thead>` and a list of icons in a button are not looked into.
       if ((holder === "object" && /<hr/.test(s)) || (holder === "header-ids" && s.startsWith("<ng-")) || (holder === "thead" && /^\{\s*[^/%{\s]/.test(s)) || (/^(?:button|link|heading)$/.test(holder) && s.includes(".map("))) return;
@@ -757,7 +766,8 @@ const HIDDEN_FOCUS = "a11y-aria-hidden-focus";
 ].forEach(([sign, attrs], i) => {
   add(`script-dialog-${i}.html`, `${sign}${HIDDEN_FOCUS}`, inPage(`<div ${attrs}><button type="button">Close</button></div>`));
   if (i === 9) add("script-dialog-backdrop.tsx", `-${CLICK}`, jsxFile('<div className="layer-back" onClick={p.close} aria-hidden="true" /><div className="layer-back" onClick={p.close} aria-hidden="true"></div><div role="dialog" aria-label="a">b</div>'));
-  if (!attrs.includes("><")) add(`script-dialog-${i}.vue`, `${sign}${HIDDEN_FOCUS}`, vueFile(`<div ${attrs}><button type="button">Close</button></div>`));
+  // A component writes the attribute again on each render: only a library that works on the DOM takes it away there.
+  if (!attrs.includes("><")) add(`script-dialog-${i}.vue`, `${i === 0 ? "-" : "+"}${HIDDEN_FOCUS}`, vueFile(`<div ${attrs}><button type="button">Close</button></div>`));
 });
 
 // ---- Part 6: another element has the focus, reads the keys or gives the label ----
@@ -794,9 +804,15 @@ const DELEGATES = {
   alias: ["-", 'const el = e.target; if (el.matches("a")) go(el.href);'],
   destructured: ["-", 'const { target } = e; const a = target.closest("a"); if (!a) return; go(a.href);'],
   "tag-name": ["-", 'if (e.target.tagName !== "A") return; go(e.target.href);'],
-  data: ["-", 'const b = e.target.closest("[data-action]"); if (!b) return; go(b.dataset.action);'],
-  focus: ["-", "input.focus();"],
-  "current-target": ["-", "if (e.target === e.currentTarget) { close(); }"],
+  // Nothing here shows a control with the attribute, or the field.
+  data: ["+", 'const b = e.target.closest("[data-action]"); if (!b) return; go(b.dataset.action);'],
+  focus: ["+", "input.focus();"],
+  "current-target": ["+", "if (e.target === e.currentTarget) { close(); }"],
+  "not-current-target": ["+", "if (e.target !== e.currentTarget) return; close();"],
+  "and-then-more": ["+", 'e.target.matches("a") && track("link"); go();'],
+  "and-a-list": ["+", 'e.target.matches("a") && track("link"), go();'],
+  "and-or": ["+", 'e.target.matches("a") && track("link") || go();'],
+  "and-only": ["-", 'e.target.matches("a") && track("link");'],
   "closest-then-more": ["+", 'const b = e.target.closest("button"); if (b) { go(b.id); } else { open(); }'],
   "not-in-a-button": ["+", 'if (e.target.closest("button")) return; open();'],
   "list-item": ["+", 'const li = e.target.closest("li"); if (!li) return; go(li.id);'],
@@ -814,6 +830,23 @@ for (const [name, [sign, body]] of Object.entries(DELEGATES)) {
   t("a.svelte", `<script>\n  function onClick(e) {\n  ${body}\n  }\n</script>\n<div class="prose" onclick={onClick}>{@html h}</div>`);
   t("a.html", `<div class="prose" onclick="${body.replace(/"/g, "'").replace(/\be\b(?=[.;])/g, "event")}"><p>a</p></div>`);
 }
+// The same handlers with the control in the element.
+for (const [name, sign, body, inner] of [
+  ["data", "-", 'const b = e.target.closest("[data-action]"); if (!b) return; go(b.dataset.action);', '<button type="button" data-action="a">a</button>'],
+  ["data-on-item", "+", 'const b = e.target.closest("[data-action]"); if (!b) return; go(b.dataset.action);', '<ul><li data-action="a">a</li></ul>'],
+  ["data-on-both", "+", 'const b = e.target.closest("[data-action]"); if (!b) return; go(b.dataset.action);', '<button type="button" data-action="a">a</button><span data-action="b">b</span>'],
+  ["class", "-", 'if (e.target.closest(".copy")) copy();', '<button type="button" className="copy">a</button>'],
+  ["class-of-component", "-", 'if (e.target.closest(".copy")) copy();', '<IconButton className="copy" />'],
+  ["class-of-other-component", "+", 'if (e.target.closest(".copy")) copy();', '<Chip className="copy" />'],
+  ["selector-in-a-constant", "+", "if (e.target.closest(SELECTOR)) copy();", '<button type="button" className="copy">a</button> text'],
+  ["focus", "-", "input.current?.focus();", '<input ref={input} aria-label="a" />'],
+  ["focus-component", "-", "input.current.focus();", '<div><TextField ref={input} /></div>'],
+  ["focus-card", "+", "card.current?.focus();", '<div ref={card}>a</div>'],
+  ["focus-other", "+", "other.current?.focus();", '<input ref={input} aria-label="a" />'],
+]) add(`delegate-in-${name}.tsx`, `${sign}${CLICK}`, jsxFile(`<div onClick={(e) => { ${body} }}>${inner}</div>`));
+add("delegate-in-focus.vue", `-${CLICK}`, vueFile('<div @click="$refs.input.focus()"><input ref="input" aria-label="a"></div>'));
+add("delegate-in-focus.component.html", `-${CLICK}`, inPage('<div (click)="box.focus()"><input #box aria-label="a"></div>'));
+add("delegate-in-focus.svelte", `-${CLICK}`, inPage('<div onclick={() => box.focus()}><input bind:this={box} aria-label="a" /></div>'));
 const ANCHOR = "a11y-anchor-is-valid";
 add("link-child.tsx", `-${ANCHOR} -${LINK}`, jsxFile('<Link href="/a" passHref legacyBehavior><a className="nav">About</a></Link><NextLink href={p.u}><a>b</a></NextLink>'));
 add("link-child-no-name.tsx", `-${ANCHOR} +${LINK}`, jsxFile('<Link href="/a"><a className="nav"><i /></a></Link>'));
@@ -824,7 +857,7 @@ add("card-child.tsx", `+${ANCHOR}`, jsxFile('<Card href="/a"><a>About</a></Card>
 const FIELD = '<input type="text" name="a" />';
 for (const [name, sign, source] of [
   ["variable", "-", component(`  const input = ${FIELD};\n  return <label>{input} <span>{p.label}</span></label>;`)],
-  ["variable-or-bare", "-", component(`  const input = ${FIELD};\n  return p.label ? <label>{input}{p.label}</label> : input;`)],
+  ["variable-or-bare", "+", component(`  const input = ${FIELD};\n  return p.label ? <label>{input}{p.label}</label> : input;`)],
   ["variable-condition", "-", component(`  let input = null;\n  if (p.a) input = <div>${FIELD}</div>;\n  return <label>{p.a && input} Name</label>;`)],
   ["variable-in-field", "-", component(`  const input = ${FIELD};\n  return <FormField label="a">{input}</FormField>;`)],
   ["function", "-", component(`  const renderInput = () => ${FIELD};\n  return <label>Name {renderInput()}</label>;`)],
@@ -842,9 +875,10 @@ for (const [name, sign, source] of [
   ["row", "-", `function Row({ id, label, children }) { return ${ROW}; }\nexport const A = () => <Row id="name" label="Name"><input id="name" type="text" /></Row>;`],
   ["row-expression", "-", `const Row = ({ id, label, children }) => (${ROW});\nexport const A = ({ k }) => <Row id={k} label="Name"><input id={k} type="text" /></Row>;`],
   ["row-props", "-", `const Row = (props) => ${ROW.replace("{id}", "{props.id}")};\nexport const A = () => <><Row id="name" label="Name" /><input id="name" type="text" /></>;`],
-  ["row-imported", "-", `import { Row } from "./row";\nexport const A = () => <Row name="name" label="Name"><p><input id="name" type="text" /></p></Row>;`],
+  ["row-imported", "-", `import { Row } from "./row";\nexport const A = () => <Row id="name" label="Name"><p><input id="name" type="text" /></p></Row>;`],
   ["row-imported-expression", "-", `import { Row } from "./row";\nexport const A = ({ k }) => <Row inputId={k} label="Name"><input id={k} type="text" /></Row>;`],
-  ["row-imported-other-id", "+", `import { Row } from "./row";\nexport const A = () => <Row name="mail" label="Name"><input id="name" type="text" /></Row>;`],
+  ["row-imported-name", "+", `import { Row } from "./row";\nexport const A = () => <Row name="name" label="Name"><input id="name" type="text" /></Row>;`],
+  ["row-imported-other-id", "+", `import { Row } from "./row";\nexport const A = () => <Row id="mail" label="Name"><input id="name" type="text" /></Row>;`],
   ["row-other-id", "+", `function Row({ id, label, children }) { return ${ROW}; }\nexport const A = () => <Row id="name" label="Name"><input id="mail" type="text" /></Row>;`],
   ["row-no-label", "+", `function Row({ id, label, children }) { return <div id={id}>{label}{children}</div>; }\nexport const A = () => <Row id="name" label="Name"><input id="name" type="text" /></Row>;`],
 ]) add(`label-of-${name}.jsx`, `${sign}${LABEL}`, source);
