@@ -91,6 +91,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-hover-on-disabled` no longer reports `hover:` on an element when only its children have a `disabled:` style.
 - A color outside sRGB is no longer an `exact` match for the sRGB value it is clipped to, because the two differ on a wide-gamut screen. Such findings become `near` or `novel`, and `dsaf fix` replaces a `near` one only with `--allow-near`. This affects saturated OKLCH colors such as those in the Tailwind v4 palette.
 - Findings in Lit `` html`…` `` templates have their real column (before: always 1). On a line with more than 80 characters of code, a waiver covers one of them, as everywhere else.
+- `dsaf/runtime-disabled-contrast` reads `-webkit-text-fill-color`, so a disabled label with a faint fill color is reported and one with a readable fill color no longer is.
 
 ### Hardening and fixes
 
@@ -151,6 +152,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Large color maps in SCSS are scanned in linear time: a map with 4,000 colors takes 0.2 seconds instead of 4. Colors more than 6,000 characters into such a map are no longer reported as hardcoded.
 - `dsaf_fix_preview` with `format: "dense"` lists every patch, every finding left to a person and every protected file, as the JSON output does. It gave only a count for each file, and called every planned file skipped.
 - The number of waivers that expire within 30 days, in `dsaf check` and `dsaf hook check`, no longer includes Floor waivers that the gate does not accept.
+- `dsaf inspect` gives no contrast number, but the reason, when the text is not painted in the computed color of its element: a `::first-line`, `::first-letter`, `::details-content` or `::highlight()` style, a placeholder in its own color, selected text, autofill, a link that the browser can paint as visited, forced colors, a date field with styled parts, or emoji. Before, it gave the contrast of the element's own color, which could pass although the visible text did not.
+- `dsaf runtime` no longer reports low contrast for text that a `::first-line` or `::first-letter` paints in another color.
 
 ## v2026.12.15 (2026-12-19)
 
