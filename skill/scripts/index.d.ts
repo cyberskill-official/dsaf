@@ -15,6 +15,8 @@ export interface Finding {
   line?: number;
   /** 1-based, UTF-16 code units: the offending token, or the line's first non-blank character. Static hook findings only; never part of a finding's identity. */
   column?: number;
+  /** For how many things with the defect the finding stands (selectors of a list, missing keys), when they are counted. A finding baseline keeps it: more than accepted is new. */
+  defectCount?: number;
   ruleId: string;
   tier: Tier;
   severity: Severity;

@@ -22,7 +22,8 @@
  *                                    objects in the file scan), after the repo token scale is known.
  *                                    decl: { property (lowercase, kebab-case), value (trimmed, !important removed), important,
  *                                            line, column, source: "stylesheet" | "style-block" | "css-template" | "js-object", start? }
- *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
+ *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale?, defectCount? }) }  -- the finding takes id, tier and level from meta
+ *                   defectCount: for how many things with the defect the one finding stands, when a later change can add one to it.
  *                   element rules also get hasTextContent(node): true when the element renders non-whitespace text or a template expression (`{x}`,
  *                   `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants (a scanner without it answers true).
  *                   hasOpenContent(node, closedTags?): true when an element of the content can come from a place the file does not show (a component,
@@ -234,7 +235,7 @@ function createHandlers(surface, host, ruleIds = []) {
       hasTextContent: typeof host.hasTextContent === "function" ? host.hasTextContent : () => true,
       hasOpenContent: typeof host.hasOpenContent === "function" ? host.hasOpenContent : () => true,
       report(arg = {}) {
-        const { node = null, decl = null, offset, line, message, scale } = arg && typeof arg === "object" ? arg : {};
+        const { node = null, decl = null, offset, line, message, scale, defectCount } = arg && typeof arg === "object" ? arg : {};
         const resolvedLine = Number.isInteger(line) && line >= 1
           ? line
           : decl && Number.isInteger(decl.line) && offset === undefined
@@ -249,6 +250,7 @@ function createHandlers(surface, host, ruleIds = []) {
           tier,
           severity: defaultLevel,
           message: String(message ?? id),
+          ...(defectCount === undefined ? {} : { defectCount }),
           ...(rule.meta.source === "custom" ? { source: "custom" } : {}),
         };
         if (scale && typeof scale === "object") {

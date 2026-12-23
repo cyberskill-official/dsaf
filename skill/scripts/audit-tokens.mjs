@@ -11213,6 +11213,7 @@ export function scanTarget(targetPath, options = {}) {
           ruleId: "dsaf/dtcg-legacy-key",
           tier: "reflex",
           severity: "warning",
+          defectCount: issue.keys.length,
           message: `Token '${issue.path}' uses legacy key${issue.keys.length > 1 ? "s" : ""} ${issue.keys.map((k) => `"${k}"`).join(", ")} without the $ prefix in a DTCG file. Expected ${issue.keys.map((k) => `"$${k}"`).join(", ")}; DTCG tools ignore un-prefixed keys.`,
         });
       } else if (issue.type === "invalid_font_weight") {

@@ -60,7 +60,7 @@ export default defineRule({
           if (self) {
             context.report({ offset: headers.offset, message: `\`<${cell.tag} headers>\` names the cell's own id \`${self}\`; list the header cells instead.` });
           } else if (missing.length > 0) {
-            context.report({ offset: headers.offset, message: `\`<${cell.tag} headers>\` refers to ${missing.map((t) => `\`${t}\``).join(", ")}, which ${missing.length === 1 ? "is" : "are"} not ${missing.length === 1 ? "a cell" : "cells"} of this table.` });
+            context.report({ offset: headers.offset, defectCount: missing.length, message: `\`<${cell.tag} headers>\` refers to ${missing.map((t) => `\`${t}\``).join(", ")}, which ${missing.length === 1 ? "is" : "are"} not ${missing.length === 1 ? "a cell" : "cells"} of this table.` });
           }
         }
       },

@@ -1142,6 +1142,11 @@
             "type": "integer",
             "minimum": 0
           },
+          "defectCount": {
+            "description": "Optional. For how many things with the defect this one finding stands, such as the selectors of a list, when they are counted. A finding baseline keeps the number, and a finding with more than its entry accepted is new.",
+            "type": "integer",
+            "minimum": 1
+          },
           "column": {
             "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: a finding about a JSON token, a whole file or a project, and a runtime finding have none. Not part of a finding's identity; a finding baseline uses it to find the declaration or element that the finding stands on.",
             "type": "integer",

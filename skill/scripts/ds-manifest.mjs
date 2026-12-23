@@ -1442,6 +1442,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
         line: 1,
         locale: loc,
         missingCount: missing.length,
+        defectCount: missing.length,
         message: `Locale '${loc}' is missing ${missing.length} translation key(s): ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? "..." : ""}.`,
       });
     }

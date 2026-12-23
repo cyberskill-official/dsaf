@@ -3991,6 +3991,8 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
     // One text token, and a surface for each part: `dark` ones fail with it.
     "pair.tokens.json": { rule: "dtcg-contrast-fail", make: () => `"s${count++}": { "$value": "#cccccc" }`, clean: '"card": { "$value": "#ffffff" }', file: (parts) => `{\n  "color": {\n    "$type": "color",\n    "text": { "$value": "#767676", "$extensions": { "world.cyberskill.dsaf": { "contrastWith": [${parts.map((p) => `"color.${/"(\w+)"/.exec(p)[1]}"`).join(", ")}] } } },\n    ${[...new Set(parts)].join(",\n    ")}\n  }\n}\n` },
     "ref.tokens.json": { rule: "dtcg-unresolved-ref", make: () => `"r${count++}": { "$value": "{space.none${count}}" }`, clean: '"one": { "$value": { "value": 4, "unit": "px" } }', file: (parts) => `{\n  "space": {\n    "$type": "dimension",\n    ${[...new Set(parts)].join(",\n    ")}\n  }\n}\n` },
+    // One finding for all of them: the first, the second and so on are the defects.
+    "list.css": { rule: "no-outline-none-naked", isOne: true, make: () => `.f${count++}:focus`, clean: ".ring:focus", file: (parts) => `${parts.length > 0 ? `${parts.join(rnd(2) ? ",\n" : ", ")} { outline: none; }\n` : ""}.ring:focus { box-shadow: 0 0 0 2px currentColor; }\n` },
     "registry.json": { rule: "registry-schema-invalid", make: () => ({ name: name().toLowerCase(), type: "registry:ui", files: [{ path: `../../../etc/p${count}`, type: "registry:ui" }] }), clean: { name: "card", type: "registry:ui", files: [{ path: "src/components/Card.tsx", type: "registry:ui" }] }, file: (items) => JSON.stringify({ $schema: "https://ui.shadcn.com/schema/registry.json", name: "acme", homepage: "https://a.example", items }, null, 2) },
   };
   const familyOf = (path) => FAMILIES[path.replace(/^.*\/(?:\w+-)?/, "")];
@@ -4013,9 +4015,9 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
     };
     const defects = [];
     for (const [path, parts] of Object.entries(files)) {
-      const { rule, file } = familyOf(path);
+      const { rule, file, isOne } = familyOf(path);
       out[path] = file(parts.map((p) => p.text)) + (parts.isLarge ? `\n/* ${"x".repeat(1_000_001)} */\n` : "");
-      for (const p of parts) if (!p.isClean) defects.push({ rule, file: path, text: JSON.stringify(p.text), isTied: rule === "registry-schema-invalid" });
+      for (const [i, p] of parts.filter((x) => !x.isClean).entries()) defects.push({ rule, file: path, text: isOne ? `#${i}` : JSON.stringify(p.text), isOne, isTied: rule === "registry-schema-invalid" });
     }
     for (const c of components) {
       out[`packages/ui/src/components/${c.name}.tsx`] = component(c.name);
@@ -4056,7 +4058,7 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
     const before = [...save(state), ...pageDefects(pages)];
     // Every family has its turn, alone in the edit: a file with a defect, which gets another one or loses it for another one.
     // What only a scan of the package finds is looked at with --scope, and accepted there.
-    const turn = round % 2 ? "" : [...Object.keys(FAMILIES), "component", "barrel", "label", "raw"][(round >> 1) % 10];
+    const turn = round % 2 ? "" : [...Object.keys(FAMILIES), "component", "barrel", "label", "raw"][(round >> 1) % 11];
     const isOfPackage = ["registry.json", "component", "barrel"].includes(turn);
     const scope = isOfPackage ? "packages/ui" : turn ? "" : pick(["", "", "packages/ui", "packages/b"]);
     writeFileSync(base, "{}");
@@ -4109,12 +4111,15 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
     const spare = new Map(); // free to move, by text
     for (const [p, n] of placesBefore) spare.set(p.slice(0, p.lastIndexOf("\0")), (spare.get(p.slice(0, p.lastIndexOf("\0"))) ?? 0) + Math.max(0, n - (placesAfter.get(p) ?? 0)));
     const added = new Map();
+    const grown = new Set(); // files with one finding for several defects
     for (const [p, n] of countOf(visible, placeOf)) {
       const d = visible.find((x) => placeOf(x) === p);
       const more = Math.max(0, n - (placesBefore.get(p) ?? 0));
       const moved = d.isTied ? 0 : Math.min(more, spare.get(keyOf(d)) ?? 0);
       if (moved > 0) spare.set(keyOf(d), spare.get(keyOf(d)) - moved);
-      added.set(d.rule, (added.get(d.rule) ?? 0) + more - moved);
+      if (d.isOne && more > moved && grown.has(d.file)) continue;
+      if (d.isOne && more > moved) grown.add(d.file);
+      added.set(d.rule, (added.get(d.rule) ?? 0) + (d.isOne ? Math.min(1, more - moved) : more - moved));
     }
     const gone = new Map();
     for (const [k, n] of countOf(before, (d) => (d.isTied ? placeOf(d) : keyOf(d)))) {
@@ -4133,7 +4138,7 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
     };
     const own = [...added.keys()].filter((rule) => rule !== browserRule);
     const report = audit(scope ? { scope } : {});
-    const [found, there] = [countOf(report.ciFindings, (f) => f.ruleId.replace("dsaf/", "")), countOf(visible, (d) => d.rule)];
+    const [found, there] = [countOf(report.ciFindings, (f) => f.ruleId.replace("dsaf/", "")), countOf(visible.filter((d) => !d.isOne || d.text === "#0"), (d) => d.rule)];
     for (const rule of new Set(own)) assert.equal(found.get(rule) ?? 0, there.get(rule) ?? 0, `control: the model and the scan agree on ${rule}: ${what} ${JSON.stringify(report.ciFindings.filter((f) => f.ruleId.endsWith(rule)))}`);
     judge("audit", audit({ findingBaselinePath: base, scopeNew: true, failOnNew: true, ...(scope ? { scope } : {}) }).findingBaselineDiff, own);
     /** Through a report: the comparison, or null when it is refused. */
@@ -4171,7 +4176,7 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
       for (const rule of new Set(before.filter((d) => isMode({ ...d }) || d.rule !== componentRule).map((d) => d.rule))) if (rule === "hardcoded-color" || rule === "off-grid-spacing") assert.ok((has.get(rule) ?? 0) >= had.get(rule) - (gone.get(rule) ?? 0), `prune: ${has.get(rule) ?? 0} entries of ${rule}, ${had.get(rule)} before, ${gone.get(rule) ?? 0} gone: ${what}`);
     }
   }
-  for (const rule of ["off-grid-spacing", "hardcoded-color", "dtcg-contrast-fail", "dtcg-unresolved-ref", "registry-schema-invalid", componentRule, "rsc-barrel-use-client", "adoption-low", browserRule]) assert.ok(seen.has(rule), `R14-gate-69 control: a defect of ${rule} was added`);
+  for (const rule of ["off-grid-spacing", "hardcoded-color", "dtcg-contrast-fail", "dtcg-unresolved-ref", "registry-schema-invalid", componentRule, "rsc-barrel-use-client", "adoption-low", "no-outline-none-naked", browserRule]) assert.ok(seen.has(rule), `R14-gate-69 control: a defect of ${rule} was added`);
   assert.ok(refusals > 0, "R14-gate-69 control: reports of another directory are refused");
 }
 
@@ -4444,12 +4449,141 @@ function selfTestBaselineReports(root, runAuditPipeline) {
   }
 
   selfTestBaselineLeft({ root, run, project, put, color, filler, inkTokens });
+  selfTestBaselineOneMore({ root, run, put, runAuditPipeline });
 
   // R14-gate-67: an entry of the legacy format whose file is gone goes when the baseline is rewritten, whatever its rule.
   const legacy = join(root, "legacy.json");
   writeFileSync(legacy, JSON.stringify({ schema: "dsaf-baseline/1", entries: [{ key: "gone.css::p::dsaf/no-physical-properties::m" }] }));
   const rewrote = run("audit-diff.mjs", "write", place.dir, "--out", legacy, "--allow-increase");
   assert.deepEqual([rewrote.status, JSON.parse(readFileSync(legacy, "utf8")).entries.map((e) => e.file)], [0, ["a.css"]], `R14-gate-67 ${rewrote.text}`);
+}
+
+/** R14-gate-80: one more thing goes bad inside a finding that the baseline accepted. */
+function selfTestBaselineOneMore({ root, run, put, runAuditPipeline }) {
+  const [dir, base, report] = [join(root, "one-more"), join(root, "one-more.json"), join(root, "one-more-report.json")];
+  const fill = (files) => (rmSync(dir, { recursive: true, force: true }), put(dir, { "package.json": "{}", ...files }));
+  const audit = (options) => runAuditPipeline({ target: dir, profile: "strict", maxFindingsInSummary: 0, failOn: "none", failOnUnanalysed: false, ...options });
+  const write = (found, ...more) => writeFindingBaseline(found, base, { repoRoot: dir, rootDir: root, ...more[0] });
+  const entries = (rule) => JSON.parse(readFileSync(base, "utf8")).entries.filter((e) => e.ruleId === `dsaf/${rule}`);
+  const compare = (rule, findingBaselinePath = base) => {
+    const diff = audit({ findingBaselinePath }).findingBaselineDiff;
+    const [added, resolved] = [diff.newFindings, diff.resolvedBaselineEntries].map((list) => list.filter((f) => f.ruleId === `dsaf/${rule}`).length);
+    return { added, resolved, notice: diff.notice ?? "" };
+  };
+  const ring = (selector) => `${selector} { outline: 2px solid currentColor; }\n`;
+  const page = (body) => ({ "p.html": `<!doctype html><html lang="en"><head><title>T</title></head><body><main><h1>H</h1>${body}</main></body></html>\n` });
+  const cells = (ids) => page(`<table><tr>${ids.map((id) => `<th id="${id}">a</th>`).join("")}</tr><tr><td headers="h1 h2 h3">b</td></tr></table>`);
+  const locale = (...keys) => ({ "locales/en.json": '{"a":"A","b":"B","c":"C"}', "locales/vi.json": JSON.stringify(Object.fromEntries(keys.map((k) => [k, k]))) });
+  const sizes = (n) => ({ "a.css": Array.from({ length: n }, (_, i) => `.f${i} { font-size: ${10 + i}px; }`).join("\n") });
+  const component = (...more) => ({
+    "package.json": '{"name":"@acme/ui","version":"1.0.0","main":"src/index.ts","peerDependencies":{"react":"*"}}', ".storybook/main.ts": "export default {};", "src/index.ts": 'export * from "./components/Card";',
+    "tokens/b.tokens.json": '{"ink":{"$type":"color","a":{"$value":"#112233"}}}', "src/components/Card.tsx": 'import React from "react";\nexport function Card() {\n  return <section>x</section>;\n}\n', ...Object.fromEntries(more.map((x) => [`src/components/Card.${x}`, 'import { Card } from "./Card";\nexport default { component: Card };\n'])),
+  });
+  // A row: the rule, the number of the finding, the project, the same with one more defect, and with other names only.
+  const css = (text) => ({ "a.css": text });
+  const outline = ".a:focus, .b:focus { outline: none; }\n";
+  const rows = [
+    ["no-outline-none-naked", 1, css(outline + ring(".a:focus-visible")), css(outline), css(".c:focus, .d:focus { outline: none; }\n" + ring(".c:focus-visible"))],
+    ["no-outline-none-naked", 1, css(".a:focus { outline: none; }\n"), css(outline)],
+    ["no-outline-none-naked", 1, { "a.scss": ".p { &:focus { outline: none; } }\n" }, { "a.scss": ".p { &:focus, &.x:focus { outline: none; } }\n" }],
+    ["no-outline-none-naked", 1, css(".a:focus { @apply outline-none; }\n"), css(".a:focus, .b:focus { @apply outline-none; }\n")],
+    ["no-hover-on-disabled", 1, css(".btn:disabled { margin: 0; }\n.btn:hover { top: 0; }\n"), css(".btn:disabled { margin: 0; }\n.btn:hover, .btn.x:hover { top: 0; }\n")],
+    ["disabled-cursor", 1, css(".btn:disabled { cursor: pointer; }\n"), css(".btn:disabled, .cta:disabled { cursor: pointer; }\n")],
+    ["focus-outline-keyboard-only", 1, css(".a:focus { box-shadow: 0 0 0 3px blue; }\n"), css(".a:focus, .b:focus { box-shadow: 0 0 0 3px blue; }\n")],
+    ["no-hidden-at-rest", 1, css(".reveal { opacity: 0; }\n"), css(".reveal, .x[data-reveal] { opacity: 0; }\n")],
+    ["a11y-landmark-unique", 1, page("<nav>x</nav><nav>y</nav>"), page("<nav>x</nav><nav>y</nav><nav>z</nav>")],
+    ["a11y-td-headers-attr", 1, cells(["h1", "h2"]), cells(["h1"])],
+    ["bilingual-parity-gap", 1, locale("a", "b"), locale("a"), locale("a", "c")],
+    ["dtcg-legacy-key", 1, { "x.tokens.json": '{"g":{"$type":"color","ok":{"$value":"#000000"},"a":{"value":"#112233"}}}' }, { "x.tokens.json": '{"g":{"$type":"color","ok":{"$value":"#000000"},"a":{"value":"#112233","type":"color"}}}' }],
+    // docs/concepts.md names these: the one finding stands for the component, or for a total.
+    ["component-parity-gap", undefined, component("stories.tsx"), null, component()],
+    ["css-proliferation", undefined, sizes(13), null, sizes(14)],
+    // More selectors than are looked at one by one.
+    ["no-outline-none-naked", undefined, css(`${Array.from({ length: 65 }, (_, i) => `.a${i}:focus`).join(", ")} { outline: none; }\n`), null, css(`${Array.from({ length: 66 }, (_, i) => `.a${i}:focus`).join(", ")} { outline: none; }\n`)],
+  ];
+  for (const [i, [rule, count, before, more, same]] of rows.entries()) {
+    const what = `R14-gate-80 row ${i} ${rule}`;
+    fill(before);
+    write(audit(), { allowIncrease: true });
+    assert.deepEqual(entries(rule).map((e) => e.defectCount), [count], `${what}: the entry has the number`);
+    const known = { added: 0, resolved: 0 };
+    const is = (label, expected, ...args) => assert.deepEqual({ added: 0, resolved: 0, ...compare(rule, ...args), notice: undefined }, { ...expected, notice: undefined }, `${what}: ${label}`);
+    is("nothing changed", known);
+    if (same) fill(same), is("the same number", known);
+    if (!more) continue;
+    fill(more);
+    is("one more", { added: 1, resolved: 0 }); // the accepted one is still there
+    assert.match(compare(rule).notice, /counts as new: it is one finding for 2 defects now.* accepted 1\./, what);
+    // An entry of an earlier release does not have the number, and answers as before.
+    const older = join(root, "one-more-old.json");
+    const doc = JSON.parse(readFileSync(base, "utf8"));
+    writeFileSync(older, JSON.stringify({ ...doc, entries: doc.entries.map(({ defectCount, ...e }) => e) }));
+    is("an entry without the number", known, older);
+    const found = audit();
+    assert.throws(() => write(found), /Refusing to grow/, what);
+    write(found, { allowIncrease: true });
+    assert.deepEqual(entries(rule).map((e) => e.defectCount), [2], `${what}: accepted`);
+    is("accepted", known);
+    fill(before);
+    is("one less", known);
+    write(audit());
+    assert.deepEqual(entries(rule).map((e) => e.defectCount), [1], `${what}: the next write has the lower number`);
+    // In a file of another name: the entry is neither the finding's nor resolved. A locale and a page are others there.
+    if (!before["a.css"]) continue;
+    fill({ "b.css": more["a.css"] });
+    is("renamed, and one more", { added: 1, resolved: 0 });
+    fill({ "b.css": before["a.css"] });
+    is("renamed", known);
+  }
+
+  // `prune` keeps the entry of a finding that got worse, and does not take the higher number.
+  fill(css(outline + ring(".a:focus-visible")));
+  write(audit(), { allowIncrease: true });
+  fill(css(outline));
+  const pruned = run("audit-diff.mjs", "prune", dir, "--finding-baseline", base, "--profile", "strict", "--json");
+  assert.deepEqual([pruned.status, pruned.json?.prunedCount, entries("no-outline-none-naked").map((e) => e.defectCount)], [0, 0, [1]], `R14-gate-80: prune ${pruned.text}`);
+  // A focus style that goes from one selector to the other keeps the number (docs/concepts.md names it).
+  fill(css(outline + ring(".b:focus-visible")));
+  assert.equal(compare("no-outline-none-naked").added, 0, "R14-gate-80: a known limit");
+
+  // Rules that differ only in their selectors: each entry goes to a finding that it is enough for, in any order.
+  const [one, two] = [".x:focus { outline: none; }\n", outline];
+  fill(css(two + one));
+  write(audit(), { allowIncrease: true });
+  fill(css(one + two));
+  assert.deepEqual({ ...compare("no-outline-none-naked"), notice: "" }, { added: 0, resolved: 0, notice: "" }, "R14-gate-80: another order");
+  fill(css(one.replace(".x:focus", ".x:focus, .y:focus") + two));
+  assert.equal(compare("no-outline-none-naked").added, 1, "R14-gate-80: another order, and one more");
+
+  // Every report has the number, from a worker and from the cache too.
+  fill({ ...css(outline), "b.css": one, "c.css": "/* dsaf-ignore dsaf/disabled-cursor -- the pointer is on purpose here */\n.btn:disabled { cursor: pointer; }\n" });
+  const cached = ["audit-pipeline.mjs", dir, "--cache-dir", join(dir, ".dsaf/cache")];
+  const reports = [
+    ["audit-pipeline.mjs", dir], ["audit-pipeline.mjs", dir, "--jobs", "2"], cached, cached,
+    ["dsaf-hook.mjs", "check", dir], ["dsaf-hook.mjs", "check", dir, "--jobs", "2"], ["dsaf-hook.mjs", "check", join(dir, "a.css")],
+  ];
+  for (const args of reports) {
+    const { json, text } = run(...args, "--json");
+    const list = json?.ciFindings ?? json?.active ?? json?.findings;
+    assert.equal(list?.find((f) => f.ruleId === "dsaf/no-outline-none-naked" && f.file === "a.css")?.defectCount, 2, `R14-gate-80: ${args.join(" ").replaceAll(root, "")}: ${text.slice(0, 400)}`);
+  }
+  fill(rows.at(-4)[2]);
+  for (const args of [["audit-pipeline.mjs", dir], ["audit-tokens.mjs", dir]]) assert.match(run(...args, "--json").stdout, /"ruleId":\s*"dsaf\/dtcg-legacy-key"[^{}]*"defectCount":\s*1\b/, `R14-gate-80: ${args[0]}`);
+  // The comparison through a report of the hook, which is what the first gate of a pull request runs.
+  fill(css(outline + ring(".a:focus-visible")));
+  write(audit(), { allowIncrease: true });
+  fill(css(outline));
+  writeFileSync(report, run("dsaf-hook.mjs", "check", dir, "--json").stdout);
+  assert.equal(run("audit-diff.mjs", "--finding-baseline", base, "--findings", report, "--repo-root", dir, "--fail-on-new", "--json").json?.newCount, 1, "R14-gate-80: a report of hook check");
+
+  // --changed-lines: the finding is on a line that did not change. It was there for one selector.
+  const rest = ".r { margin: 0; }\n".repeat(60);
+  const git = (...args) => assert.equal(spawnSync("git", ["-C", dir, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).status, 0, `git ${args}`);
+  fill(css(outline + rest + ring(".a:focus-visible")));
+  git("init", "-q"), git("add", "."), git("commit", "-qm", "a");
+  const scopes = (text) => (put(dir, css(text)), [["audit-pipeline.mjs"], ["dsaf-hook.mjs", "check"]].map(([script, ...args]) => run(script, ...args, dir, "--changed-lines", "HEAD", "--json").json).map((json) => (json.ciFindings ?? json.active ?? json.findings).find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.scope));
+  assert.deepEqual(scopes(outline + rest), ["changed", "changed"], "R14-gate-80: --changed-lines, one more selector");
+  assert.deepEqual(scopes(outline + rest + ring(".b:focus-visible")), ["pre-existing", "pre-existing"], "R14-gate-80: --changed-lines, the same number");
 }
 
 /** Entries whose finding left its file, its directory or the scope, or is one that this run does not look for. */

@@ -764,7 +764,8 @@ function buildV2Records(list, repoRoot, { browser = [], loadSource = sourceReade
     const seenKey = `${file}\0${ruleId}\0${snippetHash}`;
     const occurrence = seen.get(seenKey) ?? 0;
     seen.set(seenKey, occurrence + 1);
-    return { ruleId, tier, file, snippetHash, occurrence, ...(isBrowser ? { browser } : {}), finding, unit: about?.unit, places: [...new Set([file, place])], earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
+    const { defectCount } = finding;
+    return { ruleId, tier, file, snippetHash, occurrence, ...(defectCount > 0 ? { defectCount } : {}), ...(isBrowser ? { browser } : {}), finding, unit: about?.unit, places: [...new Set([file, place])], earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
   });
 }
 
@@ -892,7 +893,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     }
   }
   const keep = opts.keep ?? { ...keptOf(againstOld(existingBaseline(absOut)), absOut), waivedFindings: waivedOf(run) };
-  const plain = ({ ruleId, tier, file, snippetHash, occurrence, preciseHash, browser, finding, scope = keep.scopeOf.get(finding) }) => ({ ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(browser ? { browser } : {}), ...(scope ? { scope } : {}) });
+  const plain = ({ ruleId, tier, file, snippetHash, occurrence, preciseHash, defectCount, browser, finding, scope = keep.scopeOf.get(finding) }) => ({ ruleId, tier, file, snippetHash, occurrence, ...(defectCount ? { defectCount } : {}), ...(preciseHash ? { preciseHash } : {}), ...(browser ? { browser } : {}), ...(scope ? { scope } : {}) });
   const sorted = (records) => {
     const seen = new Map();
     return records.map(plain).sort((a, b) => cmpCodePoint(a.file, b.file) || cmpCodePoint(a.ruleId, b.ruleId) || cmpCodePoint(a.snippetHash, b.snippetHash) || a.occurrence - b.occurrence).map((e) => {
@@ -905,7 +906,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
   const entries = sorted([...buildV2Records(list, opts.repoRoot, { browser }), ...keep.entries]);
   const waived =
     keep.waived || keep.waivedFindings
-      ? sorted([...buildV2Records(keep.waivedFindings || [], opts.repoRoot, { browser }), ...(keep.waived || [])])
+      ? sorted([...buildV2Records(keep.waivedFindings || [], opts.repoRoot, { browser }), ...(keep.waived || [])]).map(({ defectCount, ...entry }) => entry)
       : null;
   const profile =
     typeof opts.profile === "string" && opts.profile.trim()
@@ -1290,7 +1291,8 @@ const legacyMessageKey = (key) => String(key).replace(/ΔE_OK=/g, "ΔE=");
  *
  * Every entry stands for one finding. While that finding is at its place (active, waived, or pre-existing for
  * --changed-lines), the entry answers for it and for no other. Only an entry that is free (entryStates) may answer for a
- * finding at another path, which is then "moved". So one accepted finding never answers for two.
+ * finding at another path, which is then "moved". So one accepted finding never answers for two. One that stands for several
+ * defects (`defectCount`) needs an entry with at least as many; an entry without the field answers for any number.
  * `opts.run`: the report the findings come from (default: `findings`): what it left out, and its waived findings.
  * `opts.basePathOf(file)`: the path a file had at the merge base, when the diff renames it. `opts.isNewPath(file)`: the
  * merge base had no file of that name, so an entry with it stands for a finding that has since moved.
@@ -1338,6 +1340,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
           };
         });
   const current = toCurrent(currentList);
+  for (const cur of current) cur.defects = cur.finding.defectCount; // a waiver is for any number
   const waivedNow = toCurrent(waivedOf(run) || []);
 
   const toItem = (entry, idx) => {
@@ -1372,7 +1375,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const hasEarlier = !isV1 && [...items, ...(waivedItems ?? [])].some((it) => it.isEarlier);
   // A count match: each finding of `list` without an entry takes an unused one of `from` with its identity. `atOwnPlace`:
   // of its own path only. Only there, or when its file no longer exists, does an entry of an earlier release answer.
-  const claim = (list, from, atOwnPlace) => {
+  const claim = (list, from, atOwnPlace, neededBy = (cur) => cur.defects) => {
     const match = (keysOf, items) => {
       const open = list.filter((cur) => !cur.item);
       if (open.length === 0) return;
@@ -1382,19 +1385,26 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
         for (const field of item.used ? [] : ["key", "pkey"]) {
           const k = item[field] && place(field, item.fileKey, item[field]);
           if (!k) continue;
-          if (buckets.has(k)) buckets.get(k).push(item);
-          else buckets.set(k, [item]);
+          const count = item.entry.defectCount ?? Infinity;
+          if (!buckets.has(k)) buckets.set(k, new Map());
+          if (buckets.get(k).has(count)) buckets.get(k).get(count).push(item);
+          else buckets.get(k).set(count, [item]);
         }
       }
       if (buckets.size === 0) return;
-      for (const bucket of buckets.values()) bucket.reverse(); // pop() takes them in the order of the baseline
-      const take = (k) => {
+      for (const bucket of buckets.values()) for (const same of bucket.values()) same.reverse(); // pop() takes them in the order of the baseline
+      // The entry with the smallest number of defects that is enough, so that every finding gets one if that is possible.
+      const take = (k, needed = 0) => {
         const bucket = buckets.get(k);
-        while (bucket?.at(-1)?.used) bucket.pop();
-        return bucket?.pop();
+        let best;
+        for (const [count, same] of bucket ?? []) {
+          while (same.at(-1)?.used) same.pop();
+          if (same.length > 0 && count >= needed && !(best <= count)) best = count;
+        }
+        return bucket?.get(best)?.pop();
       };
       for (const cur of open) {
-        for (const [field, key] of keysOf(cur)) for (const file of atOwnPlace && !isV1 ? cur.places.flatMap(pathsOf) : [""]) if (key) cur.item ??= take(place(field, file, key));
+        for (const [field, key] of keysOf(cur)) for (const file of atOwnPlace && !isV1 ? cur.places.flatMap(pathsOf) : [""]) if (key) cur.item ??= take(place(field, file, key), neededBy(cur));
         if (!cur.item) continue;
         cur.item.used = true;
         cur.byPage = keysOf === pageKeysOf && !isV1;
@@ -1432,7 +1442,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   };
   // Findings that left their file: first the pair of files that share the most, so that a renamed file keeps all of its
   // entries and a copy in a third file gets none. Only what stands on a part of the source can move.
-  const claimMoved = (all, entries) => {
+  const claimMoved = (all, entries, neededBy) => {
     const list = all.filter((cur) => !cur.item && cur.unit !== undefined);
     const byKey = new Map(list.map((cur) => [cur.keys[0][1], cur]));
     const from = entries.filter((it) => it.isEarlier || (byKey.has(it.key) && hasLeft(it, byKey.get(it.key))));
@@ -1450,8 +1460,8 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     }
     const sameName = (pair) => Number(posix.basename(pair[0]) === posix.basename(pair[1]));
     const pairs = [...shared].map(([pair, n]) => [...pair.split("\0"), n]).sort((a, b) => b[2] - a[2] || sameName(b) - sameName(a));
-    for (const [file, to] of pairs) claim(openOf.get(to), freeOf.get(file), false);
-    claim(list, from, false);
+    for (const [file, to] of pairs) claim(openOf.get(to), freeOf.get(file), false, neededBy);
+    claim(list, from, false, neededBy);
   };
   const free = (list) => list.filter((it) => !it.used && isFree(it));
   const old = current.filter((cur) => cur.finding.scope === "pre-existing");
@@ -1467,6 +1477,13 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   claim(old, items, true);
   if (opts.isNewPath && !isV1) claim(old.filter((cur) => cur.unit !== undefined), items.filter((it) => !it.used && opts.isNewPath(it.fileKey)), false);
   claim(judged, items, true);
+  // What is left at its own place stands for more defects than the entry accepted. It is new, and the entry stays for the others.
+  const claimGrown = (match, from) => {
+    const list = current.filter((cur) => !cur.item && cur.defects);
+    match(list, from, () => 0);
+    for (const cur of list) cur.isGrown = Boolean(cur.item);
+  };
+  claimGrown((list, from, neededBy) => claim(list, from, true, neededBy), items);
   if (!waivedItems) claim(waivedSince, items, true);
   if (!isV1) {
     const left = free(items);
@@ -1484,9 +1501,11 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     const since = current.filter((cur) => !old.includes(cur));
     claimMoved(waivedItems ? [...waivedSince, ...since] : since, left);
     claimMoved(old, left);
+    claimGrown(claimMoved, left);
   }
-  const movedCurrent = current.filter((cur) => cur.item && cur.moved);
-  const baselinedFindings = [...current.filter((cur) => cur.item && !cur.moved), ...movedCurrent].map((cur) => cur.finding);
+  const isKnown = (cur) => cur.item && !cur.isGrown;
+  const movedCurrent = current.filter((cur) => isKnown(cur) && cur.moved);
+  const baselinedFindings = [...current.filter((cur) => isKnown(cur) && !cur.moved), ...movedCurrent].map((cur) => cur.finding);
   const movedFindings = movedCurrent.map((cur) => ({
     ruleId: cur.item.entry.ruleId,
     tier: String(cur.finding.tier || cur.item.entry.tier || "reflex").toLowerCase(),
@@ -1494,13 +1513,16 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     to: cur.fileKey,
     ...(cur.finding.line ? { line: cur.finding.line } : {}),
   }));
-  const newFindings = current.filter((cur) => !cur.item).map((cur) => cur.finding);
+  const newFindings = current.filter((cur) => !isKnown(cur)).map((cur) => cur.finding);
   const isResolved = (it) => isFree(it) && !states.mayMiss(subjectOf(it));
   const [resolvedBaselineEntries, notJudgedEntries] = [true, false].map((gone) => items.filter((it) => !it.used && isResolved(it) === gone).map((it) => it.entry));
   states.assertNotCut();
   const waivedEntries = waivedSince.filter((cur) => cur.item).map((cur) => cur.item.entry);
   // Nobody knows whether these findings were there when the baseline was written for another directory.
   const ofScope = newFindings.find((f) => (states.scope ? isScopeOnlyRule(findingRuleIdOf(f)) : PROJECT_RULE_RE.test(findingRuleIdOf(f)) && items.some((it) => subjectOf(it).ruleId === findingRuleIdOf(f))));
+  // Without this, a finding that the baseline seems to have would be called new for no visible reason.
+  const grown = current.filter((cur) => cur.isGrown);
+  const worse = grown[0];
   const oldBrowserKeys = current.filter((cur) => cur.byPage && cur.browser).length;
 
   const newAllowed = opts?.crossOsRatchet
@@ -1546,6 +1568,10 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
             `${oldBrowserKeys} browser finding(s) match entries that name the page but not the element, so another element of the same page would match them too. ` +
             "Rewrite the baseline with 'dsaf baseline write' or 'prune' from a report with the same pages (--findings <report.json>).",
         }
+      : worse
+      ? {
+          notice: `${findingRuleIdOf(worse.finding)} at ${escCtl(findingFileOf(worse.finding))}${worse.finding.line ? `:${worse.finding.line}` : ""} counts as new: it is one finding for ${worse.finding.defectCount} defects now, such as selectors of a list, and the baseline accepted ${worse.item.entry.defectCount}.`,
+        }
       : ofScope
       ? {
           notice:
@@ -1588,6 +1614,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const scopeFor = (cur) => (cur.item && hasScope(cur.item.entry) ? cur.item.entry.scope : isOnlyInScope(cur) ? states.scope : undefined);
   const rewrite = {
     needsWhole,
+    grown: grown.map((cur) => cur.item.entry),
     placeOf: new Map([...current, ...waivedNow].filter((cur) => cur.item).map((cur) => [cur.item.entry, cur.fileKey])),
     waived: waivedKnown ? (waivedItems || []).filter((it) => !it.used && !isResolved(it)).map((it) => it.entry) : baselineDoc.waived,
     waivedFindings: waivedKnown ? waivedNow.filter((cur) => !cur.item || recordedWaived.has(cur.item)).map((cur) => cur.finding) : null,
@@ -2085,7 +2112,7 @@ async function main() {
           run: findingsInput,
           whole,
           allowIncrease: true, // kept findings are a subset of the old baseline by construction
-          keep: { entries: [...kept.entries, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, scopeOf: kept.scopeOf, waivedFindings: pDiff.rewrite.waivedFindings },
+          keep: { entries: [...kept.entries, ...pDiff.rewrite.grown, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, scopeOf: kept.scopeOf, waivedFindings: pDiff.rewrite.waivedFindings },
           profile: resolvedProfile,
           ruleSet: resolvedRuleSet,
         });

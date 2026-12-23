@@ -24,7 +24,7 @@ import "./rules/index.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
-import { BAD_BRANCHES, badBranches, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { badBranches, countBadBranches, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { callForms, endsAsSmallComponent, givenAttr, isGivenComment, isGivenElement, isGivenValue, tagForms } from "./lib/a11y-given.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
@@ -20510,6 +20510,7 @@ function a11yHasAncestorTag(nd, tagRe) {
 // dsaf/a11y-landmark-unique over one page's `<nav>` landmarks: flag the first unlabelled-or-duplicate one after the first.
 function reportNavLandmarkNames(navNodes, pushA11y) {
   const seen = [];
+  const alike = [];
   for (const nav of navNodes) {
     const lblAttr = nav.byBase.get("aria-label");
     const lblByAttr = nav.byBase.get("aria-labelledby");
@@ -20519,12 +20520,10 @@ function reportNavLandmarkNames(navNodes, pushA11y) {
     const nameKey = lbl ? `l:${lbl}` : lblBy ? `id:${lblBy}` : "";
     // Of the branches of one condition only one is in the page, so they do not need different names.
     const isWithNav = (n) => (!nameKey || n.nameKey === nameKey) && !a11yNeverOnOnePage(n.nav, nav);
-    if (!isDynamic && seen.some(isWithNav)) {
-      pushA11y(nav, "dsaf/a11y-landmark-unique", "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names.");
-      return;
-    }
+    if (!isDynamic && seen.some(isWithNav)) alike.push(nav);
     seen.push({ nameKey, nav });
   }
+  if (alike.length > 0) pushA11y(alike[0], "dsaf/a11y-landmark-unique", "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names.", alike[0].start, { defectCount: alike.length });
 }
 
 export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir = null, follow = true }) {
@@ -21309,7 +21308,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     if (nd.isCustomComponent) for (const prop of local.labelProps(nd.rawTag)) if (nd.byBase.has(prop)) addLabelFor(nd, nd.byBase.get(prop));
   }
 
-  const pushA11y = (nd, ruleId, message, offset = nd.start) => {
+  const pushA11y = (nd, ruleId, message, offset = nd.start, more = {}) => {
     findings.push({
       file: filePath,
       line: offsetToLine(nonStyleClean, offset),
@@ -21317,6 +21316,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       tier: "floor",
       severity: "error",
       message,
+      ...more,
     });
   };
 
@@ -31900,8 +31900,8 @@ function scanOneTargetFile(f, ctx, state, smallOnly = false) {
   try {
     // A small file of a run is already under the watchdog of the run (scanTargetFiles).
     const r = runWithBudget(
-      () =>
-        checkFile(f.full, {
+      () => {
+        const res = checkFile(f.full, {
           tier: ctx.tier,
           displayPath: f.rel,
           ...(f.kindPath ? { fileKindPath: f.kindPath } : {}),
@@ -31919,7 +31919,10 @@ function scanOneTargetFile(f, ctx, state, smallOnly = false) {
           config: ctx.config,
           onOff: (x) => off.push({ file: f.rel, line: x.line, ruleId: x.ruleId, tier: x.tier, message: "off" }),
           ...(ctx.stylesheetCustomRules ? { stylesheetCustomRules: true } : {}),
-        }),
+        });
+        countBadBranches([...res.active, ...res.waived, ...(res.off || [])]);
+        return res;
+      },
       smallOnly ? 0 : budgetMs
     );
     const out = { active: r.active, waived: r.waived, unusedIgnores: r.unusedIgnores, ...(off.length > 0 ? { off } : {}), ...(r.unknownValues ? { unknownValues: r.unknownValues } : {}), ...(r.templateUnread ? { templateUnread: true } : {}) };
@@ -32202,7 +32205,6 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     if (outcome.failed) return void failed.push(outcome.failed);
     analysed++;
     if (outcome.r.templateUnread) skipped.push({ path: files[i].rel, reason: "unsupported-template-language" });
-    for (const item of [...outcome.r.active, ...outcome.r.waived, ...(outcome.r.off || [])]) delete item[BAD_BRANCHES]; // only for the pre-edit gate; a worker does not send it
     for (const item of outcome.r.active) allActive.push(item);
     for (const item of outcome.r.waived) allWaived.push(item);
     for (const item of outcome.r.unusedIgnores) allUnused.push(item);

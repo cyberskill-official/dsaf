@@ -108,6 +108,11 @@
             "items": { "type": "string" },
             "description": "Optional. Present for a finding of the browser audit: the browser and the checks on request of the run that found it (`options` in dsaf-runtime/2). A run without them does not judge the entry. snippetHash is then the hash of the selector, or of the name that the check gives the element, and `file` names the page, route or component."
           },
+          "defectCount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional. For how many defects the finding stood when it was accepted (`defectCount` of the finding), such as the selectors of a list. The entry does not answer for a finding with more. Without the field it answers for any number."
+          },
           "scope": {
             "type": "string",
             "description": "Optional. The directory of the run with `--scope` that found it, for a finding about tokens, components or packages that a run of the whole project may not have. Only a run with the same scope can call the entry resolved, or any run once that directory no longer exists."

@@ -196,8 +196,8 @@ export function selectorBranches(list) {
 
 /**
  * The key, in a finding about a selector list, of `{ size, get }`: `get()` gives the selectors that have the defect, `.a:focus` alone
- * when `.b:focus` has a ring, and judges `size` selectors for that. Only the pre-edit gate asks. A symbol, so it goes with a copy of
- * the finding and no report prints it.
+ * when `.b:focus` has a ring, and judges `size` selectors for that. The pre-edit gate asks for them, and a report for their number
+ * (countBadBranches). A symbol, so it goes with a copy of the finding and no report prints it.
  */
 export const BAD_BRANCHES = Symbol("dsaf.badBranches");
 const MAX_JUDGED_BRANCHES = 64;
@@ -219,6 +219,21 @@ export function badBranches(list, isBad) {
       return bad.length > 0 ? bad : inner;
     });
   return { [BAD_BRANCHES]: { size: size > 1 ? size : 0, get } };
+}
+
+const MAX_COUNTED_BRANCHES = 1000; // in one file; each takes up to a millisecond in a large one
+/**
+ * Puts the number of selectors with the defect in `defectCount` of each finding of a file, for the report, in place of BAD_BRANCHES.
+ * A list of one selector gets a 1, so that a baseline can tell that a second one is new. Findings that are not judged one by one get none.
+ */
+export function countBadBranches(findings) {
+  const lists = findings.filter((f) => f[BAD_BRANCHES]);
+  const isCounted = lists.reduce((n, f) => n + f[BAD_BRANCHES].size, 0) <= MAX_COUNTED_BRANCHES;
+  for (const f of lists) {
+    const { size, get } = f[BAD_BRANCHES];
+    delete f[BAD_BRANCHES];
+    if (isCounted || size === 0) f.defectCount = get().length;
+  }
 }
 
 /** Replace balanced `var(...)` calls with ` __TOKEN__ ` in a single O(N) stack pass. */

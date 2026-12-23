@@ -437,7 +437,8 @@ const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
  * Which lines changed is only a guess at what a change causes. So the merge base decides about the "pre-existing" findings
  * of `lists` in files the diff touches: `scan` runs once more, in a view of the checkout as it was (lib/base-view.mjs),
  * and one stays "pre-existing" only when that run has a finding of the same rule on the line it comes from, at the same
- * tier or a more severe one. Each finding of the merge base answers for one finding. The others become "changed".
+ * tier or a more severe one, for at least as many defects (`defectCount`). Each finding of the merge base answers for one
+ * finding. The others become "changed".
  *
  * `scan({ files, was, wanted })` returns the findings with `file` relative to `baseDir`, one list for each of `lists`.
  * `files.has(absPath)`: the files to scan, under the names they had (`every` is given these relative to `baseDir`); `was(path)`: the name an input file (DESIGN.md, a
@@ -514,7 +515,7 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
       const tiers = new Map();
       for (const f of list) {
         const key = `${posixRel(target, canonPathSimple(resolve(target, String(f.file || ""))))}\0${f.ruleId}\0${lineOf(f)}`;
-        tiers.set(key, [...(tiers.get(key) || []), TIER_RANK[f.tier] ?? 9]);
+        tiers.set(key, [...(tiers.get(key) || []), { rank: TIER_RANK[f.tier] ?? 9, count: f.defectCount ?? Infinity }]);
       }
       return tiers;
     });
@@ -526,8 +527,8 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
       const from = changed.baseOf(findingRel(f, baseDir));
       const tiers = had[i].get(`${from.path}\0${f.ruleId}\0${lineOf(f) && from.line(lineOf(f))}`) || [];
       // The least severe one that is severe enough, so that a more severe one is left for a more severe finding.
-      const rank = Math.max(...tiers.filter((t) => t <= (TIER_RANK[f.tier] ?? 9)));
-      if (rank >= 0) tiers.splice(tiers.indexOf(rank), 1);
+      const [best] = tiers.filter(({ rank, count }) => rank <= (TIER_RANK[f.tier] ?? 9) && count >= (f.defectCount ?? 0)).sort((a, b) => b.rank - a.rank || a.count - b.count);
+      if (best) tiers.splice(tiers.indexOf(best), 1);
       else f.scope = "changed";
     }
   });
