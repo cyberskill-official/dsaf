@@ -234,7 +234,7 @@ thymeleaf("field-select", `-${SELECT}`, '<main><label for="c">C</label><select t
 thymeleaf("field-checkbox", `-${LABEL}`, '<main><label for="t1">T</label><input type="checkbox" th:field="*{t}"></main>');
 thymeleaf("field-path", `-${LABEL}`, '<main><label for="user.name">T</label><input type="text" th:field="*{user.name}"></main>');
 thymeleaf("field-index", `-${LABEL}`, '<main><label for="items0.n">E</label><input type="text" th:field="*{items[__${i.index}__].n}"></main>');
-thymeleaf("field-dynamic-label", `-${LABEL}`, "<main><label th:for=\"${#ids.prev('x')}\">E</label><input type=\"text\" th:field=\"*{x}\"></main>");
+thymeleaf("field-dynamic-label", `-${LABEL}`, "<main><label th:for=\"${#ids.prev('x')}\">E</label><input type=\"checkbox\" th:field=\"*{x}\"></main>");
 thymeleaf("field-radios", `-${ID}`, '<main><input type="radio" th:field="*{email}" value="a"><input type="radio" th:field="*{email}" value="b"></main>');
 
 // ---- Part 1, Angular, Svelte and Vue ----
@@ -703,8 +703,8 @@ for (const [syntax, [ext, wrap, open, closed]] of Object.entries(CONTENT)) {
   for (const [holder, [rule, around]] of Object.entries(HOLDERS)) {
     open.forEach((s, i) => add(`elsewhere-${syntax}-${holder}-${i}.${ext}`, `${isOnlyText(s, holder) ? "+" : "-"}${rule}`, form(around(s))));
     closed.forEach((s, i) => {
-      // `<hr>` is content of an `<object>`; `{…}` in a `<thead>` and a list of icons in a button are not looked into.
-      if ((holder === "object" && /<hr/.test(s)) || (holder === "header-ids" && s.startsWith("<ng-")) || (holder === "thead" && /^\{\s*[^/%{\s]/.test(s)) || (/^(?:button|link|heading)$/.test(holder) && s.includes(".map("))) return;
+      // `<hr>` is content of an `<object>`; a list of icons in a button are not looked into.
+      if ((holder === "object" && /<hr/.test(s)) || (holder === "header-ids" && s.startsWith("<ng-")) || (/^(?:button|link|heading)$/.test(holder) && s.includes(".map("))) return;
       add(`all-here-${syntax}-${holder}-${i}.${ext}`, `+${rule}`, form(around(s)));
     });
   }
@@ -1173,28 +1173,28 @@ add("no-delegate-around.tsx", `+${CLICK}`, 'export const Row = () => <label clas
   const bl = (m) => `@if($a)\n${X}\n@endif\n${m}\n@if(!$a)\n${Y}\n@endif`;
   const loop = (o, c) => `${o}<% if u.admin? %>${X}<% else %>${Y}<% end %>${c}`;
   [
-    ...["", "<?= $b ?>", "<?= $a ?>", "<?= $a->name ?>", "<?php $b = 1; ?>", "<?php foreach ($l as $i): ?><i></i><?php endforeach; ?>", "<?php foreach ($a as $i): ?><i></i><?php endforeach; ?>", "<?php if ($a): ?>x<?php endif; ?>", "<?php if (count($a) > 0) { ?>x<?php } ?>", "<?= $a ? 'x' : 'y' ?>", "<?php foo($b); ?>", "<?php $b['a'] = 1; ?>"].map((m) => [false, php(m)]),
-    ...["<?php $b = $a; ?>", "<?php $a = 1; ?>", "<?php $a++; ?>", "<?php ++$a; ?>", "<?php $a += 1; ?>", "<?php $a .= 'x'; ?>", "<?php $a[] = 1; ?>", "<?php $a['x'] = 1; ?>", "<?php $a->b = 1; ?>", "<?php foo($a); ?>", "<?php $a->next(); ?>", "<?= array_shift($a) ?>", "<?php [$a, $b] = $c; ?>", "<?php list($a) = $c; ?>", "<?php foreach ($l as $a): ?><i></i><?php endforeach; ?>", "<?php foreach ($l as $k => $a) { ?><i></i><?php } ?>", "<?php if ($x) $a = 1; ?>", "<?php if ($x): $a = 1; endif; ?>", "<?php $b = &$a; ?>", "<?php while ($a = next()) { ?><i></i><?php } ?>", "<?php $a ??= 1; ?>", "<?php\nfoo(\n $a\n);\n?>", "<?php unset($a); ?>"].map((m) => [true, php(m)]),
+    ...["", "<?= $b ?>", "<?= $a ?>", "<?= $a->name ?>", "<?php $b = 1; ?>", "<?php foreach ($l as $i): ?><i></i><?php endforeach; ?>", "<?php foreach ($a as $i): ?><i></i><?php endforeach; ?>", "<?php if ($a): ?>x<?php endif; ?>", "<?php if (count($a) > 0) { ?>x<?php } ?>", "<?= $a ? 'x' : 'y' ?>", "<?php foo($b); ?>", "<?php $b['a'] = 1; ?>", "<?php $b = $a; ?>", "<?php foo($a); ?>", "<?php $a->next(); ?>", "<?= array_shift($a) ?>", "<?php foreach ($l as $a): ?><i></i><?php endforeach; ?>", "<?php foreach ($l as $k => $a) { ?><i></i><?php } ?>", "<?php $b = &$a; ?>", "<?php\nfoo(\n $a\n);\n?>"].map((m) => [false, php(m)]),
+    ...["<?php $a = 1; ?>", "<?php $a++; ?>", "<?php ++$a; ?>", "<?php $a += 1; ?>", "<?php $a .= 'x'; ?>", "<?php $a[] = 1; ?>", "<?php $a['x'] = 1; ?>", "<?php $a->b = 1; ?>", "<?php [$a, $b] = $c; ?>", "<?php list($a) = $c; ?>", "<?php if ($x) $a = 1; ?>", "<?php if ($x): $a = 1; endif; ?>", "<?php while ($a = next()) { ?><i></i><?php } ?>", "<?php $a ??= 1; ?>", "<?php unset($a); ?>"].map((m) => [true, php(m)]),
     [true, `<?php if ($a): ?>${X}<?php endif; ?>\n<?php\n$a = f();\nif (!$a): ?>${Y}<?php endif ?>`],
     [true, `<?php if ($n == 1): ?>${X}<?php endif; $n++; if ($n == 2): ?>${Y}<?php endif ?>`],
     [true, `<?php if ($n == 1): ?>${X}<?php endif; $n += 1; ?><?php if ($n == 2): ?>${Y}<?php endif ?>`],
     [false, `<?php if ($n == 1): ?>${X}<?php endif; if ($n == 2): ?>${Y}<?php endif ?>`],
-    ...["", "<%= a %>", "<%= b.name %>", "<% b.each do |i| %><i></i><% end %>", "<% if a %>x<% end %>"].map((m) => [false, erb(m)]),
-    ...["<% a = nil %>", "<% a ||= 1 %>", "<% a << 1 %>", "<% a.shift %>", "<%= a.shift %>", "<% foo a %>", "<% foo(a) %>", "<% a += 1 %>", "<% a, b = 1, 2 %>", "<% b, a = 1, 2 %>"].map((m) => [true, erb(m)]),
+    ...["", "<%= a %>", "<%= b.name %>", "<% b.each do |i| %><i></i><% end %>", "<% if a %>x<% end %>", "<% a << 1 %>", "<% a.shift %>", "<%= a.shift %>", "<% foo a %>"].map((m) => [false, erb(m)]),
+    ...["<% a = nil %>", "<% a ||= 1 %>", "<% a += 1 %>", "<% a, b = 1, 2 %>", "<% b, a = 1, 2 %>"].map((m) => [true, erb(m)]),
     [true, `<% if a %>${X}<% end; a = nil; unless a %>${Y}<% end %>`],
     [true, `@if (a) { ${X} }\n@{ a = f(new { b = 1 }); }\n@if (!a) { ${Y} }`],
-    ...["", "<%= a %>", "<%= a.b %>", "<% b.forEach((i) => { %><i></i><% }) %>"].map((m) => [false, ejs(m)]),
-    ...["<% a = false %>", "<% a++ %>", "<% i = 0; a -= 1; %>", "<% foo(a) %>", "<% a.pop() %>", "<%= a.pop() %>", "<% ({ a } = b) %>", "<% let { a } = b; %>"].map((m) => [true, ejs(m)]),
+    ...["", "<%= a %>", "<%= a.b %>", "<% b.forEach((i) => { %><i></i><% }) %>", "<% foo(a) %>", "<% a.pop() %>", "<%= a.pop() %>"].map((m) => [false, ejs(m)]),
+    ...["<% a = false %>", "<% a++ %>", "<% i = 0; a -= 1; %>", "<% ({ a } = b) %>", "<% let { a } = b; %>"].map((m) => [true, ejs(m)]),
     [true, `<% if (a) { %>${X}<% } %><% a = false; if (!a) { %>${Y}<% } %>`],
-    ...["", "{{ a }}", "{{ a.b }}", "{{ a|date }}", "{% for i in a %}<i></i>{% endfor %}", "{% if a.b %}x{% endif %}", "{% url 'x' b %}"].map((m) => [false, jin(m)]),
-    ...["{% set a = 1 %}", "{% assign a = 1 %}", "{% capture a %}x{% endcapture %}", "{% do a.append(1) %}", "{{ a.pop() }}", "{% foo a %}", "{% foo as a %}", "{% set a, b = c %}"].map((m) => [true, jin(m)]),
+    ...["", "{{ a }}", "{{ a.b }}", "{{ a|date }}", "{% for i in a %}<i></i>{% endfor %}", "{% if a.b %}x{% endif %}", "{% url 'x' b %}", "{% do a.append(1) %}", "{{ a.pop() }}", "{% foo a %}"].map((m) => [false, jin(m)]),
+    ...["{% set a = 1 %}", "{% assign a = 1 %}", "{% capture a %}x{% endcapture %}", "{% foo as a %}", "{% set a, b = c %}"].map((m) => [true, jin(m)]),
     ...["", "{{a}}", "{{foo b}}", "{{a.b}}"].map((m) => [false, hb(m)]),
     ...["", "{{ $a }}", "{{ $b := 1 }}", "{{ range $i := .L }}<i></i>{{ end }}"].map((m) => [false, go(m)]),
     ...["{{ $a = 1 }}", "{{- $a = 1 }}"].map((m) => [true, go(m)]),
     ...["", "{$b = 1}", "{$a}", "{foreach $a as $b}<i></i>{/foreach}"].map((m) => [false, sm(m)]),
     ...["{$a = 1}", "{assign var='a' value=1}", "{assign var=a value=1}", "{$a++}", "{assign 'a' 1}"].map((m) => [true, sm(m)]),
-    ...["", "<#list a as b><i></i></#list>"].map((m) => [false, ftl(m)]),
-    ...["<#assign b = a>", "<#assign a = 1>", "<#local a = 1>", "<@foo a/>"].map((m) => [true, ftl(m)]),
+    ...["", "<#list a as b><i></i></#list>", "<#assign b = a>", "<@foo a/>"].map((m) => [false, ftl(m)]),
+    ...["<#assign a = 1>", "<#local a = 1>"].map((m) => [true, ftl(m)]),
     ...["", "{{ $a }}", "{{ $b }}", "{{ $a->name }}"].map((m) => [false, bl(m)]),
     ...["{{ $a = 1 }}", "@php $a = 1; @endphp", "@php($a = 1)", "@php\n$a++;\n@endphp"].map((m) => [true, bl(m)]),
     ...["@users.find_each do |u|", "@users.find_in_batches do |u|", "@l.in_groups_of(3) do |u|", "@l.reverse_each do |u|", "f.fields_for :a do |u|", "f.simple_fields_for :a do |u|", "@l.anything do |u|", "@l.each do |u|"].map((o) => [true, loop(`<% ${o} %>`,"<% end %>")]),
@@ -1273,7 +1273,7 @@ html("fill-first-row", `-${HEADERS}`, `<table><tr hx-get="/a" hx-trigger="load">
     ["+", "vue", inVue("on: function (e) { go(); }")],
   ].forEach(([sign, ext, source], i) => add(`handler-at-${i}.${ext}`, `${sign}${CLICK}`, source));
 }
-// How each engine changes a condition (`!`), and what looks like it.
+// What an engine writes between two conditions: an assignment to the tested name (`!`), and what is none, a call and a loop too.
 {
   const X = '<p id="r">1</p>';
   const Y = '<p id="r">2</p>';
@@ -1290,16 +1290,16 @@ html("fill-first-row", `-${HEADERS}`, `<table><tr hx-get="/a" hx-trigger="load">
     erb: (m) => `<% if a %>${X}<% end %>${m}<% unless a %>${Y}<% end %>`,
   };
   const CHANGES = {
-    jstl: ["", "<c:out value='${a}'/>", "<c:url value='/x' var='u'/>", "<c:forEach items='${a}' var='b'>x</c:forEach>", "<c:set var='b' value='${a > 1}'/>", "!<c:set var='a' value='1'/>", '!<c:set var="a" value="${b > 1}"/>', "!<c:remove var='a'/>", "!<c:forEach items='${l}' var='a'>x</c:forEach>", "!<fmt:message key='x' var='a'/>", "!<s:set name='a'>1</s:set>", "!<% a = 1; %>"],
+    jstl: ["", "<c:out value='${a}'/>", "<c:url value='/x' var='u'/>", "<c:forEach items='${a}' var='b'>x</c:forEach>", "<c:set var='b' value='${a > 1}'/>", "!<c:set var='a' value='1'/>", '!<c:set var="a" value="${b > 1}"/>', "!<c:remove var='a'/>", "<c:forEach items='${l}' var='a'>x</c:forEach>", "!<fmt:message key='x' var='a'/>", "!<s:set name='a'>1</s:set>", "!<% a = 1; %>"],
     "jstl-in": ["", "!<c:set var='a' value='1'/>"],
-    razor: ["", "<b>a &nbsp;</b>", "@a", "@Html.Raw(b)", "@foreach (var i in a) { <b>x</b> }", "!@{ a = 1; }", "!@Foo(a)", "!@foreach (var a in l) { <b>x</b> }", "!@for (a = 0; b; c) { <b>x</b> }"],
-    "razor-in": ["", "b = 1;", "<b title='a;'>x</b>", "!a = false;", "!a++;", "!Toggle(ref a);", "!<b>x</b> a = 1;", "!a =\n 1;", "!b = 1; a = 2;"],
-    blade: ["", "{{ $a }}", "@json($b)", "@foreach($a as $b)\nx\n@endforeach", "@while($a)\nx\n@endwhile", "!@set($a, 1)", "!@foreach($l as $a)\nx\n@endforeach", "!@foreach($l as $k => $a)\nx\n@endforeach", "!@for($a = 0; $a < 3; $a++)\nx\n@endfor", "!<?php $a = 1; ?>"],
-    smarty: ["", "{$a}", "{foreach from=$a item=b}x{/foreach}", "{foreach $a as $b}x{/foreach}", "!{capture name='x' assign='a'}x{/capture}", "!{include file='x' assign='a'}", "!{foreach $l as $a}x{/foreach}", "!{foreach from=$l key=a item=b}x{/foreach}", "!{counter assign=a}", "!{for $a=1 to 3}x{/for}"],
+    razor: ["", "<b>a &nbsp;</b>", "@a", "@Html.Raw(b)", "@foreach (var i in a) { <b>x</b> }", "!@{ a = 1; }", "@Foo(a)", "@foreach (var a in l) { <b>x</b> }", "@for (a = 0; b; c) { <b>x</b> }"],
+    "razor-in": ["", "b = 1;", "<b title='a;'>x</b>", "!a = false;", "!a++;", "Toggle(ref a);", "!<b>x</b> a = 1;", "!a =\n 1;", "!b = 1; a = 2;"],
+    blade: ["", "{{ $a }}", "@json($b)", "@foreach($a as $b)\nx\n@endforeach", "@while($a)\nx\n@endwhile", "@set($a, 1)", "@foreach($l as $a)\nx\n@endforeach", "@foreach($l as $k => $a)\nx\n@endforeach", "@for($a = 0; $a < 3; $a++)\nx\n@endfor", "!<?php $a = 1; ?>"],
+    smarty: ["", "{$a}", "{foreach from=$a item=b}x{/foreach}", "{foreach $a as $b}x{/foreach}", "!{capture name='x' assign='a'}x{/capture}", "!{include file='x' assign='a'}", "{foreach $l as $a}x{/foreach}", "{foreach from=$l key=a item=b}x{/foreach}", "!{counter assign=a}", "{for $a=1 to 3}x{/for}"],
     ftl: ["", "${a}", "<#list a as b>x</#list>", "!<#assign a>x</#assign>", "!<#global a=1>", "!<#assign b=1 a=2>"],
-    hugo: ["", '!{{ .Scratch.Set "a" 1 }}', '!{{ .Scratch.Add "a" 1 }}'],
-    handlebars: ["", "{{a}}", "{{t 'x'}}", '!{{assign "a" 1}}', "!{{set 'a' 1}}"],
-    erb: ["", "<%= a %>", "!<% for a in l %>x<% end %>", "!<% while a = f %>x<% end %>", "!<% b.each { |x| a = x } %>"],
+    hugo: ["", '{{ .Scratch.Set "a" 1 }}', '{{ .Scratch.Add "a" 1 }}'],
+    handlebars: ["", "{{a}}", "{{t 'x'}}", '{{assign "a" 1}}', "{{set 'a' 1}}"],
+    erb: ["", "<%= a %>", "<% for a in l %>x<% end %>", "!<% while a = f %>x<% end %>", "!<% b.each { |x| a = x } %>"],
   };
   for (const [name, list] of Object.entries(CHANGES)) list.forEach((m, i) => html(`change-${name}-${i}`, `${m[0] === "!" ? "+" : "-"}${ID}`, ENGINE[name](m.replace(/^!/, ""))));
   ["{{#items}}|{{/items}}", "{{#a.b}}|{{/a.b}}", "{{#each l}}|{{/each}}"].forEach((loop, i) => {
@@ -1319,3 +1319,76 @@ tsx("option-list-before", `-${CLICK_KEY}`, 'return <div><ul role="listbox"><li r
 // An empty heading: the same attributes write a text into it.
 tsx("heading-i18n", "-a11y-heading-has-content", 'return <h2 data-i18n="a" />;');
 tsx("heading-id", "+a11y-heading-has-content", 'return <h2 id="a" />;');
+// Two ids of a component: the fixed text at both ends, in every spelling. + has another id.
+{
+  const pair = (label, id) => `export const A = ({ l, id, name }) => <form>{l.map((o, i) => <p key={i}><label htmlFor={${label}}>A</label><input type="text" id={${id}} /></p>)}</form>;`;
+  const inVue = (label, id) => `<template><p><label :for="${label}">A</label><input type="text" :id="${id}"></p></template>`;
+  const inAngular = (label, id) => `<p><label ${label}>A</label><input type="text" ${id}></p>`;
+  const inSvelte = (label, id) => `{#each l as i}<label for=${label}>A</label><input type="text" id=${id}>{/each}`;
+  [
+    ["+", '"a-" + i', '"b-" + i'], ["-", '"a-" + i', "`a-${i}`"], ["-", '"a-" + i', '("a-" + i)'], ["-", '"a-" + i', "id"], ["+", '"a?" + i', '"b?" + i'],
+    ["+", '"a" + "-" + i', "`b-${i}`"], ["-", '"a" + "-" + i', "`a-${i}`"], ["+", 'id + "-a"', 'id + "-b"'], ["-", 'id + "-a"', "`${name}-a`"], ["+", "`${id}-a`", 'id + "-b"'],
+    ["+", '"a" + i + "z"', '"a" + i + "y"'], ["-", '"a" + 1 + i', '"a" + (i + 1)'], ["-", '"" + i', '"b" + i'], ["-", "`a-` + i", '"a-" + i'], ["+", "`a-` + i", '"b-" + i'],
+    ["+", '"a-".concat(i)', '"b-" + i'], ["-", '"a-".concat(i)', '"a-" + i'], ["+", '["a", i].join("-")', '["b", i].join("-")'], ["-", '["a", i].join("-")', "`a-${i}`"],
+    ["-", 'id ? "a" : "b"', 'id ? "c" : "b"'], ["-", 'id || "a"', '"b-" + i'], ["-", 'f("a")', '"b-" + i'],
+  ].forEach(([sign, a, b], i) => add(`label-ends-${i}.tsx`, `${sign}${LABEL}`, pair(a, b)));
+  [["+", "'opt-' + o.id", "'name-' + o.id"], ["-", "'opt-' + o.id", "`opt-${o.id}`"]].forEach(([sign, a, b], i) => add(`label-ends-${i}.vue`, `${sign}${LABEL}`, inVue(a, b)));
+  [["+", `[for]="'a-' + i"`, `[id]="'b-' + i"`], ["-", `[for]="'a-' + i"`, `[id]="'a-' + i"`], ["-", `[attr.for]="'a-' + i"`, 'id="a-{{i}}"'], ["-", 'for="a-{{ i }}"', `[id]="'a-' + i"`], ["+", 'for="a-{{ i }}"', `[id]="'b-' + i"`]].forEach(([sign, a, b], i) => add(`label-ends-${i}.component.html`, `${sign}${LABEL}`, inAngular(a, b)));
+  [["+", '"a-{i}"', '"b-{i}"'], ["-", '"a-{i}"', "{`a-${i}`}"], ["+", '"a-{i}"', '{"b-" + i}'], ["+", '{"a-" + i}', '{"b-" + i}']].forEach(([sign, a, b], i) => add(`label-ends-${i}.svelte`, `${sign}${LABEL}`, inSvelte(a, b)));
+  html("label-ends-alpine", `-${LABEL}`, `<p x-data><label :for="'x' + a.id">A</label><input type="text" :id="\`x\${a.id}\`"></p>`);
+  html("label-ends-alpine-other", `+${LABEL}`, `<p x-data><label :for="'x' + a.id">A</label><input type="text" :id="\`y\${a.id}\`"></p>`);
+}
+// The id that Thymeleaf gives a field. + is another id.
+[
+  ["-", 'for="a.b"', "text", "*{a.b}"], ["+", 'for="b"', "text", "*{a.b}"], ["-", 'for="b"', "text", "${a.b}"], ["-", 'for="a.b"', "text", "${x.a.b}"], ["+", 'for="a.b"', "text", "${a.b}"],
+  ["-", 'for="r0.v"', "text", "*{r[__${i.index}__].v}"], ["+", 'for="r0.w"', "text", "*{r[__${i.index}__].v}"], ["-", 'for="r0.v"', "text", "*{r[0].v}"],
+  ["-", 'for="c1"', "checkbox", "*{c}"], ["+", 'for="c"', "checkbox", "*{c}"], ["-", 'for="c2"', "radio", "*{c}"], ["+", 'for="c1"', "text", "*{c}"],
+  ["-", "th:for=\"${#ids.prev('c')}\"", "checkbox", "*{c}"], ["+", "th:for=\"${#ids.prev('d')}\"", "checkbox", "*{c}"], ["+", "th:for=\"${#ids.next('c')}\"", "text", "*{c}"],
+  ["-", 'th:for="${name}"', "text", "*{__${name}__}"], ["+", 'th:for="${other}"', "text", "*{__${name}__}"], ["+", 'for="1"', "text", "*{__${name}__}"],
+].forEach(([sign, label, type, field], i) => html(`th-field-${i}`, `${sign}${LABEL}`, `<label ${label}>A</label><input type="${type}" th:field="${field}">`));
+// A `<thead>` of a table library, and one without a header cell.
+{
+  const BODY = "<tbody>{rows.map((r) => <tr key={r.id}><td>{r.a}</td><td>{r.b}</td></tr>)}</tbody>";
+  const EACH = "<tbody>{#each rows as r}<tr><td>{r.a}</td><td>{r.b}</td></tr>{/each}</tbody>";
+  const FLEX = "{flexRender(h.column.columnDef.header, h.getContext())}";
+  const groups = (cell) => `{table.getHeaderGroups().map((g) => <tr key={g.id}>{g.headers.map((h) => ${cell})}</tr>)}`;
+  [
+    ["-", groups(`(<th key={h.id} colSpan={h.colSpan}>{h.isPlaceholder ? null : ${FLEX.slice(1)}</th>)`)], ["-", groups(`<TableHead key={h.id}>${FLEX}</TableHead>`)], ["+", groups(`<td key={h.id}>${FLEX}</td>`)],
+    ["-", "<tr>{cols.map((c) => <th key={c}>{c}</th>)}</tr>"], ["+", "<tr>{cols.map((c) => <td key={c}>{c}</td>)}</tr>"], ["-", "<tr>{cols.map(renderHeader)}</tr>"], ["-", "{headers}"], ["-", "<tr>{headers}</tr>"], ["-", "{children}"], ["-", "<Head />"],
+    ["-", "{groups.map((g) => <tr {...g.getHeaderGroupProps()}>{g.headers.map((c) => <th {...c.getHeaderProps()}>{c.render('Header')}</th>)}</tr>)}"], ["-", "<tr>{a ? <th>a</th> : <td>b</td>}</tr>"],
+    ["+", '<tr><td>{t("a")}</td><td>{t("b")}</td></tr>'], ["+", "<tr><td className={s.th}>A</td><td className={s.th}>B</td></tr>"], ["+", "<tr>{/* head */}<td>a</td><td>b</td></tr>"], ["+", "<tr style={{ color: s.c }}><td>a</td><td>b</td></tr>"],
+  ].forEach(([sign, head], i) => add(`thead-${i}.tsx`, `${sign}${HEADERS}`, `export const A = ({ table, cols, rows, s, t, a, headers, groups, children }) => <table><thead>${head}</thead>${BODY}</table>;`));
+  [["-", "<tr>{@render head()}</tr>"], ["-", '<slot name="head" />'], ["-", "{@html head}"], ["+", "<tr>{#each cols as c}<td>{c}</td>{/each}</tr>"]].forEach(([sign, head], i) => add(`thead-${i}.svelte`, `${sign}${HEADERS}`, `<table><thead>${head}</thead>${EACH}</table>`));
+  [["-", "<tr>{cols.map((c) => <th>{c}</th>)}</tr>"], ["-", '<tr><slot name="h" /></tr>'], ["+", "<tr class={s.a}><td>{a}</td><td>{b}</td></tr>"]].forEach(([sign, head], i) => add(`thead-${i}.astro`, `${sign}${HEADERS}`, `---\n---\n<table><thead>${head}</thead>${BODY}</table>`));
+}
+// A click that only passes the focus on: the whole code of the handler is that.
+[
+  ...["r.current.focus()", "r.current?.focus()", "r.current!.focus()", "r.current && r.current.focus()", "{ if (r.current) r.current.focus(); }", "{ if (r.current) { r.current.focus(); } }", "{ r.current?.focus({ preventScroll: true }); }"].map((code) => ["-", code]),
+  ...["q.current && r.current.focus()", "{ go(); r.current.focus(); }", "r.current.focus() && go()", "go(r.current.focus())", "q.current?.focus()", "{ if (go()) r.current.focus(); }", "{ if (r.current) go(); }", "r.current ? r.current.focus() : go()", "r.current.focus(go())"].map((code) => ["+", code]),
+].forEach(([sign, code], i) => add(`focus-code-${i}.tsx`, `${sign}${CLICK}`, `export const A = () => { const r = useRef(null); return <div onClick={() => ${code}}><input ref={r} aria-label="a" /></div>; };`));
+// The name of a handler means the declaration that the element sees. + is a prop, or a value of the loop.
+{
+  const GUARDED = 'const on = (e) => { if (!e.target.closest("button")) return; go(); };';
+  const row = '<div onClick={on}><p>x</p><button>a</button></div>';
+  const template = row.replace("onClick={on}", '@click="on"');
+  [
+    ["-", `export const L = () => { ${GUARDED} return ${row}; };`], ["-", `${GUARDED}\nexport const L = () => ${row};`], ["+", `${GUARDED}\nexport function L({ on }) { return ${row}; }`],
+    ["+", `export const L = () => { ${GUARDED} return <b onClick={on} />; };\nexport const C = ({ on }) => ${row};`],
+    ...["({ on })", "({ a, on = f })", "({ go: on })", "({ a: { on } })", "({ on }: { on: () => void })", "(props, on)", "({ ...on })", "({ [k]: on })"].map((params) => ["+", `${GUARDED}\nexport const L = ${params} => ${row};`]),
+    ...["({ on: x })", "({ a = on })", "({ a }: { on: string })", "({ a = { on: 1 } })"].map((params) => ["-", `${GUARDED}\nexport const L = ${params} => ${row};`]),
+    ["+", `${GUARDED}\nexport const L = (props) => { const { on } = props; return ${row}; };`], ["+", `${GUARDED}\nexport const L = (p) => <div>{p.l.map((on) => ${row})}</div>;`],
+    ["+", `class K {\n  ${GUARDED.slice(6)}\n}\nclass L extends C {\n  render() { return ${row.replace("{on}", "{this.on}")}; }\n}`],
+  ].forEach(([sign, source], i) => add(`handler-scope-${i}.tsx`, `${sign}${CLICK}`, source));
+  [
+    ["-", `<script setup>\n${GUARDED}\n</script><template>${template}</template>`], ["+", `<script setup>\n${GUARDED}\n</script><template><i v-for="on in l">${template}</i></template>`],
+    ["+", `<script setup>\ndefineProps(["on"]);\nfunction f() { ${GUARDED} }\n</script><template>${template}</template>`],
+    ["+", `<script>\nexport default { props: { on: Function } };\nfunction f() { ${GUARDED} }\n</script><template>${template}</template>`],
+  ].forEach(([sign, source], i) => add(`handler-scope-${i}.vue`, `${sign}${CLICK}`, source));
+  add("handler-scope-0.svelte", `-${CLICK}`, `<script>\n${GUARDED}\n</script>${row.replace("onClick", "onclick")}`);
+  add("handler-scope-1.svelte", `+${CLICK}`, `<script>\n${GUARDED}\n</script>{#each l as on}${row.replace("onClick", "onclick")}{/each}`);
+  // A component by the name of a parameter is not the one of the module.
+  const NOTE = "const Note = () => <b>a</b>;\n";
+  add("component-scope.tsx", "-a11y-heading-order", `${NOTE}export const A = ({ Note }) => <main><h1>a</h1><Note /><h4>b</h4></main>;`);
+  add("component-other-scope.tsx", "+a11y-heading-order", `${NOTE}export const B = ({ Note }) => <Note />;\nexport const A = () => <main><h1>a</h1><Note /><h4>b</h4></main>;`);
+  add("component-module.tsx", "+a11y-heading-order", `${NOTE}export const A = () => <main><h1>a</h1><Note /><h4>b</h4></main>;`);
+}

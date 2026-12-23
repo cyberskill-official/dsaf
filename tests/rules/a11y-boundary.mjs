@@ -121,15 +121,15 @@ const HANDLERS = [
 ];
 for (const make of HANDLERS) for (const code of some(40, make)) boundary.push(["a.tsx", "a11y-click-events-have-key-events", `export const A = (p) => <div className="card" onClick={(e) => { ${code} }}><span>{p.a}</span><button type="button" onClick={p.f}>x</button></div>;\n`]);
 
-// Conditions: between the two branches stands something that can change `a`; loops: the block gets a value.
+// Conditions: between the two branches stands an assignment to `a`; loops: the block gets a value.
 const ONE = '<p id="r">1</p>';
 const TWO = '<p id="r">2</p>';
 const between = {
-  php: [(s) => `<?php if ($a): ?>${ONE}<?php endif; ${s}; if (!$a): ?>${TWO}<?php endif; ?>`, () => pick([() => `$a ${pick(["=", "+=", ".=", "??=", "-=", "*="])} ${value()}`, () => pick(["$a++", "--$a", "$a[] = 1", "[$a, $b] = $c", "list($b, $a) = $c", "foreach ($c as $a) { }", "$b = &$a"]), () => `${pick(NAMES)}(${value()}, $a)`, () => `$a->${pick(NAMES)}(${value()})`, () => `$b = ${pick(NAMES)}($a)`])()],
-  ejs: [(s) => `<% if (a) { %>${ONE}<% } ${s}; if (!a) { %>${TWO}<% } %>`, () => pick([() => `a ${pick(["=", "+=", "||=", "??=", "-="])} ${value()}`, () => pick(["a++", "--a", "[a, b] = c", "({ a } = c)", "var a = 1"]), () => `${pick(NAMES)}(${value()}, a)`, () => `a.${pick(NAMES)}(${value()})`])()],
-  jstl: [(s) => `<c:if test="\${a}">${ONE}${s}</c:if><c:if test="\${!a}">${TWO}</c:if>`, () => pick([() => `<c:set var="a" value="${pick(["1", "${b > 1}", "${a}"])}"/>`, () => `<${pick(["c:remove", "c:catch", "fmt:message", "x:parse", "s:set"])} ${pick(["var", "name"])}='a'/>`, () => `<c:import url="${pick(["/x", "a.jsp"])}" var="a"/>`])()],
-  razor: [(s) => `@if (a) {\n${ONE}\n${s}\n}\n@if (!a) {\n${TWO}\n}`, () => pick([() => `a ${pick(["=", "+=", "??=", "-="])} ${pick(NAMES)};`, () => pick(["a++;", "--a;", "Toggle(ref a);", "a.Clear();", "var b = a;", "<b>x</b> a = 1;"]), () => `@{ a = ${pick(NAMES)}; }`])()],
-  jinja: [(s) => `{% if a %}${ONE}{% endif %}${s}{% if not a %}${TWO}{% endif %}`, () => pick([() => `{% ${pick(["set", "assign"])} a = ${value()} %}`, () => `{% ${pick(NAMES)} a %}`, () => `{% ${pick(NAMES)} ${value()} as a %}`, () => `{{ a.${pick(["pop", "append", "update"])}(${value()}) }}`, () => `{% do a.append(${value()}) %}`])()],
+  php: [(s) => `<?php if ($a): ?>${ONE}<?php endif; ${s}; if (!$a): ?>${TWO}<?php endif; ?>`, () => pick([() => `$a ${pick(["=", "+=", ".=", "??=", "-=", "*="])} ${value()}`, () => pick(["$a++", "--$a", "$a[] = 1", "[$a, $b] = $c", "list($b, $a) = $c", "list($a) = $c", "unset($b, $a)", "$a['x'] = 1", "$a->b = 1"])])()],
+  ejs: [(s) => `<% if (a) { %>${ONE}<% } ${s}; if (!a) { %>${TWO}<% } %>`, () => pick([() => `a ${pick(["=", "+=", "||=", "??=", "-="])} ${value()}`, () => pick(["a++", "--a", "[a, b] = c", "({ a } = c)", "var a = 1", "let { a } = b", "a.b = 1", "b = a = 1"])])()],
+  jstl: [(s) => `<c:if test="\${a}">${ONE}${s}</c:if><c:if test="\${!a}">${TWO}</c:if>`, () => pick([() => `<c:set var="a" value="${pick(["1", "${b > 1}", "${a}"])}"/>`, () => `<${pick(["c:remove var", "c:catch var", "fmt:message var", "x:parse var", "s:set var", "s:set name"])}='a'/>`, () => `<c:import url="${pick(["/x", "a.jsp"])}" var="a"/>`])()],
+  razor: [(s) => `@if (a) {\n${ONE}\n${s}\n}\n@if (!a) {\n${TWO}\n}`, () => pick([() => `a ${pick(["=", "+=", "??=", "-="])} ${pick(NAMES)};`, () => pick(["a++;", "--a;", "var a = 1;", "bool a = b.C;", "b = 1; a = 2;", "a.B = 1;", "<b>x</b> a = 1;"]), () => `@{ a = ${pick(NAMES)}; }`])()],
+  jinja: [(s) => `{% if a %}${ONE}{% endif %}${s}{% if not a %}${TWO}{% endif %}`, () => pick([() => `{% ${pick(["set", "assign"])} a = ${value()} %}`, () => `{% ${pick(NAMES)} ${value()} as a %}`, () => pick(["{% set b, a = c %}", "{% set a %}x{% endset %}", "{%- capture a -%}x{%- endcapture -%}", "{% increment a %}"])])()],
 };
 for (const [form, make] of Object.values(between)) for (const code of some(80, make)) boundary.push(["a.html", "a11y-no-duplicate-id", `${form(code)}\n`]);
 for (const name of [...NAMES, "find_each", "in_groups_of(3)", "reverse_each", "f.fields_for :a,", "collection_check_boxes(:a)"]) {

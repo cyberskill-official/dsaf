@@ -42,7 +42,7 @@ import { basename, dirname, extname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { boundary } from "./a11y-boundary.mjs";
-import { docsTable, given } from "./a11y-given.mjs";
+import { assignedTable, docsTable, fieldTable, given, takenBeyondTable } from "./a11y-given.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
 import "./baseline-scope.mjs";
 
@@ -217,10 +217,19 @@ test("a11y-table.mjs: every template engine, statement form and place, and every
 
 test("a11y-given.mjs: the forms in the code are the table of docs/concepts.md, and each counts only where it can", () => {
   const docs = readFileSync(join(HERE, "../../docs/concepts.md"), "utf8");
-  const from = docs.indexOf("| Brings | Where | Form | NAME |");
-  assert.equal(docs.slice(from, docs.indexOf("\n\n", from)), docsTable(), "node tests/rules/a11y-given.mjs prints the table");
+  for (const table of [docsTable(), assignedTable(), fieldTable()]) {
+    const from = docs.indexOf(table.split("\n", 1)[0]);
+    assert.equal(docs.slice(from, docs.indexOf("\n\n", from)), table, "node tests/rules/a11y-given.mjs prints the tables");
+  }
   assert.ok(given.length > 4000);
   assert.deepEqual(wrongCases(given), []);
+});
+
+test("a11y-given.mjs: nothing that the table does not have excuses a missing thing", () => {
+  const scripts = join(HERE, "../../skill/scripts");
+  const files = ["dsaf-hook.mjs", "rule-api.mjs", "lib/a11y-given.mjs", ...readdirSync(join(scripts, "rules")).filter((name) => name.startsWith("a11y-")).map((name) => `rules/${name}`)];
+  const taken = takenBeyondTable((source, name) => scanUiContent(source, name, { tier: "all" }).active, files.map((name) => readFileSync(join(scripts, name), "utf8")));
+  assert.deepEqual(taken, []);
 });
 
 test("a11y-boundary.mjs: what is next to an exemption is reported, as 6a797cd reports it", () => {

@@ -57,7 +57,7 @@ The static rules read one file at a time. When something is missing in the file,
 | `a11y-heading-order` | A heading level between two headings | A part of the page, a component or a `<slot>` between the two | A component that brings no part of the page (the last two rows of the forms, and icons: `PlusIcon`, `IconPlus`, `SvgPlus`), unless `as`, `component`, `is` or `tag` is an expression or a heading (`as="h2"`), or a box gets a title (`<Container title="Plans">`). A component declared at the top level of the same file that shows no heading and no other content. What is in a text element such as `<p>`, `<span>` or `<button>` |
 | `a11y-landmark-main` | `<main>` | The same as for a heading, in the `<body>` of an HTML file; an empty element with an `id`, `%sveltekit.body%` or `{{ APP }}`, when the `<body>` has nothing else but empty elements and scripts; a file without `</body>` and `</html>` that leaves a `<div>`, `<section>` or `<article>` open. In React, Svelte and Astro any component, `<slot>` or `{…}` in the `<body>` | What is in a `<header>`, `<footer>`, `<nav>`, `<aside>`, a link, a list item or a table cell of an HTML file |
 | `a11y-document-title` | `<title>` | A part of the page or a component in the `<head>`, or on the `<head>` or `<html>` itself; `%sveltekit.head%`, `{{ HEAD }}`; in React, Svelte and Astro also a `{…}` or a `<slot>` in the `<head>`; in Next.js `export const metadata` with a `title`, or `generateMetadata` | What is in a `<style>`, `<noscript>` or `<template>` |
-| `a11y-table-headers`, `a11y-td-headers-attr` | A header cell | A part of the page, HTML, any component or a `<slot>` in the table; in React, Astro and Lit also a `{…}` directly in `<table>`, `<thead>` or `<tr>`; in React, Svelte and Astro any `{…}` in the `<thead>` | What is in a cell, a `<caption>` or a `<colgroup>`. HTML, or an attribute that fills the element, in a `<tbody>` or `<tfoot>` or in a row that is not the first of the table or in a `<thead>`. A text: `{t("x")}`, `{rows.length}` |
+| `a11y-table-headers`, `a11y-td-headers-attr` | A header cell | A part of the page, HTML, any component or a `<slot>` in the table; in React, Astro and Lit also a `{…}` directly in `<table>`, `<thead>` or `<tr>` | What is in a cell, an attribute of a cell, a `<caption>` or a `<colgroup>`. HTML, or an attribute that fills the element, in a `<tbody>` or `<tfoot>` or in a row that is not the first of the table or in a `<thead>`. A text: `{t("x")}`, `{rows.length}` |
 | `a11y-media-has-caption` | `<track>` | A part of the page, HTML, any component or a `<slot>` in the `<video>` | What is in a `<p>`, `<a>`, `<span>`, `<div>` or a tag of a tag library (`<c:out>`) |
 | `a11y-role-img-name` | `<title>` of an `<svg>` | A part of the page, HTML or any component in the `<svg>` | |
 | `a11y-label` | The control in a `<label>` | A part of the page, HTML, a form control, any component or a `<slot>` in the `<label>`; in React, Svelte and Astro any `{…}` that is not only a written text (`{"*"}`, `{required && "*"}`); in Lit any `${…}` | An output of a server template or of Vue: `{{ x }}` |
@@ -67,27 +67,58 @@ The static rules read one file at a time. When something is missing in the file,
 
 #### The label of a control
 
-- **`<label for>` and `id`.** In a server template the two values have to be the same text; blanks do not count: `for="mail-{{ s.id }}"` is the label of `id="mail-{{s.id}}"`, and not of `id="name-{{ s.id }}"` or `id="{{ x }}"`. In a component, two expressions that are written in another way can be one id (`htmlFor={id}` and `id={props.id}`), unless the text at their start or end differs: `name-${i}` and `email-${i}`. For `th:field="*{a.b}"`, the `for` has to end with that field, or a `th:for` has to name it.
+- **`<label for>` and `id`.** In a server template the two values have to be the same text; blanks do not count: `for="mail-{{ s.id }}"` is the label of `id="mail-{{s.id}}"`, and not of `id="name-{{ s.id }}"` or `id="{{ x }}"`. In a component, and in Alpine's `:id`, two expressions that are written in another way can be one id (`htmlFor={id}` and `id={props.id}`), unless the fixed text at their start or end differs. That text is read in `` `name-${i}` ``, `"name-" + i`, `"name-".concat(i)`, `["name", i].join("-")`, `name-{i}` (Svelte) and `name-{{ i }}` (Angular). When it cannot be read, as in `id`, `f(i)` or `a ? "x" : "y"`, the two can be one id, so nothing is reported.
+- **Thymeleaf's `th:field`** writes the `id`, when the element has no own one: `*{a.b}` gives `a.b`, `${bean.a.b}` gives `a.b`, and `[` and `]` are left out (`*{rows[0].a}` gives `rows0.a`). A checkbox and a radio button get a number behind it (`a1`). The `for` has to be that id. In `*{rows[__${i}__].a}`, any text can stand for the part in `__`. A `th:for` with `#ids.next('a')` or `#ids.prev('a')` names a checkbox or a radio button of the field `a`; another `th:for` has to have the last word of the field.
 - **`<Label htmlFor="a" />` without content** names nothing, in any framework.
 - **A label beside a control with an `id`**, in the same element, or in the row around an element that has only this control: a label of the forms, `<slot name="label">`, `{renderLabel()}` or `{@render label()}`. When it names a field (`{{ form.email.label_tag }}`), it is the label only of the control with that `id` or `name`. `{label}` is a text.
 - **A field component around the control**, such as `<FormField>` or `<Form.Item>`, with a `label`, or with a label component in it.
 
 #### Clicks for a control in the element
 
-A click handler needs no key handler when it does nothing unless the click came from a control in the element. It starts with that test (`if (!event.target.closest("button")) return;`, also `=== null`, `.matches()`, `.classList.contains()` or `.tagName`), or it is only `if (…) { … }` or `… && f()` with the opposite test. A handler that only moves the focus to a field in the element needs none either.
+A click handler needs no key handler when it does nothing unless the click came from a control in the element. It starts with that test (`if (!event.target.closest("button")) return;`, also `=== null`, `.matches()`, `.classList.contains()` or `.tagName`), or it is only `if (…) { … }` or `… && f()` with the opposite test. A handler that only moves the focus to a field in the element needs none either: `a.focus()`, `a && a.focus()` or `if (a) a.focus()`, and nothing else. `this.` can stand before it, and `?` or `!` behind a name. The field gets its name, and the handler reads it, in one of these ways:
 
-The handler is written in the attribute, or is one function of the same file: `function on(e) {}`, `const on = (e) => {}` or `= function (e) {}`, also in `useCallback`; in a Vue component also a method `on(e) {}` or `on: function (e) {}`; in a React class, with `onClick={this.on}`, a method or a class field `on = (e) => {}`. A method of a Lit class (`@click=${this.on}`), a function that is imported and one that comes as a prop are not read, so the click is reported.
+| Where | The field | The handler reads it as |
+|---|---|---|
+| React, Preact | `ref={NAME}` | `NAME.current` |
+| React, a function | `ref={(el) => (this.NAME = el)}` | `this.NAME` |
+| Solid | `ref={NAME}` | `NAME` |
+| Vue | `ref="NAME"` | `NAME.value`, `$refs.NAME`, `NAME` |
+| Svelte | `bind:this={NAME}` | `NAME` |
+| Angular | `#NAME` | `NAME`, `NAME.nativeElement` |
+| Alpine | `x-ref="NAME"` | `$refs.NAME` |
+| HTML | `id="NAME"` | `document.getElementById("NAME")`, `document.querySelector("#NAME")` |
+
+The handler is written in the attribute, or is one function of the same file: `function on(e) {}`, `const on = (e) => {}` or `= function (e) {}`, also in `useCallback`; in a Vue component also a method `on(e) {}` or `on: function (e) {}`; in a React class, with `onClick={this.on}`, a method or a class field `on = (e) => {}`. A method of a Lit class (`@click=${this.on}`), a function that is imported and one that comes as a prop are not read, so the click is reported. A name that a component or a function around the element takes as a parameter, or that a loop around it gives, is that value, and not the function of the same name elsewhere in the file.
 
 An option, a tree item, a row or a grid cell needs no key handler when another element has the focus and tells the active item with `aria-activedescendant`: the list around it, or a field whose `aria-controls` or `aria-owns` names that list. A field that names none answers for the next list in the file, or for the last one when none follows. When the item has no list around it in the file, one such field in the file is enough. A list with the props of a library (`{...getMenuProps()}`) has the keys too.
 
 #### Branches, ids and dialogs
 
-- In a server template, two elements are never on the page together (`a11y-no-duplicate-id`, `a11y-landmark-unique`, `a11y-heading-order`) when their conditions exclude each other. That ends when a statement between the two conditions has a name of them and can change it: an assignment (`{% set a = 1 %}`, `@{ a = 1; }`), a call that gets the name, a loop that declares it, or a tag of a tag library that sets it (`<c:set var="a">`). An output without a call, a condition, and a loop over the value do not count. Two branches in one loop are both on the page. A block or a section with a value (`find_each do |user|`, `{{#list users}}`, `{{#items}}`) is a loop.
+- In a server template, two elements are never on the page together (`a11y-no-duplicate-id`, `a11y-landmark-unique`, `a11y-heading-order`) when their conditions exclude each other, such as `if a` and `if not a`. That ends when [an assignment](#assignments) to a name of the condition stands between the two. Nothing else ends it, so one limit remains: a call, an include or a loop variable of the same name that changes the value between the two is not seen. Two branches in one loop are both on the page. A block or a section with a value (`find_each do |user|`, `{{#list users}}`, `{{#items}}`) is a loop.
 - The inside of a closed dialog (`aria-hidden="true"`) is not compared with the page (`a11y-heading-order`, `a11y-landmark-unique`).
+
+#### Assignments
+
+For `$user->name` or `user.name` in a condition, an assignment to `user` counts, and one to `user.age` too. `+=`, `||=` and the like count as `=`. A template of Angular has no assignment.
+
+| Where | An assignment to NAME |
+|---|---|
+| PHP | `<?php $NAME = 1; ?>`, `<?php $NAME++; ?>`, `<?php [$NAME, $z] = f(); ?>`, `<?php unset($NAME); ?>` |
+| ERB, EJS, JSP | `<% NAME = 1 %>`, `<% NAME += 1 %>` |
+| Blade | `@php $NAME = 1; @endphp`, `@php($NAME = 1)` |
+| Razor | `@{ NAME = 1; }` |
+| Razor, in `@if (b) { … }` | `NAME = 1;`, `NAME++;` |
+| Jinja, Nunjucks, Twig | `{% set NAME = 1 %}`, `{% set NAME %}` |
+| Liquid | `{% assign NAME = 1 %}`, `{% capture NAME %}`, `{% increment NAME %}`, `{% decrement NAME %}` |
+| Django | `{% url "a" as NAME %}` |
+| Go, Hugo | `{{ $NAME = 1 }}`, `{{ $NAME := 1 }}` |
+| Smarty | `{$NAME = 1}`, `{assign var=NAME value=1}`, `{include file="a" assign=NAME}` |
+| FreeMarker | `<#assign NAME = 1>`, `<#global NAME = 1>`, `<#local NAME = 1>` |
+| JSTL, Struts | `<c:set var="NAME" value="1"/>`, `<c:remove var="NAME"/>`, `<fmt:message key="a" var="NAME"/>`, `<s:set name="NAME">1</s:set>` |
 
 #### The forms
 
-`NAME` stands for each name in the last column, and `*` for a word (after `render`, with a capital letter). An attribute counts only with a value, and it fills its own element. `hx-get` counts only with `hx-trigger="load"`, with nothing after `load` but `once` and `delay:`, and when the content goes into the element itself. Other template tags, such as `{{ title }}`, `{!! $html !!}`, `<%= t("x") %>` and `{{ x | safe }}`, can give a button, a link or a heading its name, and are nothing else.
+`NAME` stands for each name in the last column, and `*` for a word (after `render`, with a capital letter). An attribute counts only with a value, and it fills its own element. `translate="no"` and `translate="yes"` are HTML and bring nothing. `hx-get` counts only with `hx-trigger="load"`, with nothing after `load` but `once` and `delay:`, and when the content goes into the element itself. Other template tags, such as `{{ title }}`, `{!! $html !!}`, `<%= t("x") %>` and `{{ x | safe }}`, can give a button, a link or a heading its name, and are nothing else.
 
 | Brings | Where | Form | NAME |
 |---|---|---|---|
@@ -123,8 +154,13 @@ An option, a tree item, a row or a grid cell needs no key handler when another e
 | A part of the page | htmx | `<div NAME="a" hx-trigger="load">` | `data-hx-get`, `hx-get` |
 | HTML | Vue; Alpine; React; Angular; Lit | `<div NAME="a">` | `v-html`, `x-html`, `children`, `dangerouslySetInnerHTML`, `innerHTML` |
 | HTML | Thymeleaf, AngularJS | `<div NAME="a">` | `data-ng-bind-html`, `data-th-utext`, `ng-bind-html`, `th:utext` |
+| HTML | Astro | `<div NAME={a}>` | `set:html` |
 | HTML | Svelte | `{@NAME a}` | `html` |
 | A text | Vue; Alpine; DOM properties | `<div NAME="a">` | `v-text`, `v-t`, `x-text`, `innerText`, `textContent` |
+| A text | Astro | `<div NAME={a}>` | `set:text` |
+| A text | Thymeleaf, AngularJS | `<div NAME="a">` | `data-ng-bind`, `data-th-errors`, `data-th-text`, `ng-bind`, `th:errors`, `th:text` |
+| A text | Angular (ngx-translate, Transloco) | `<div NAME="a">` | `translate`, `transloco` |
+| A text | Angular (ngx-translate, Transloco) | `<div [NAME]="a">` | `translate`, `transloco` |
 | A text | i18next, Fluent | `<div NAME="a">` | `data-i18n`, `data-i18n-aria-label`, `data-i18n-html`, `data-i18n-key`, `data-i18n-text`, `data-i18n-title`, `data-l10n-id` |
 | A form control | Django (widget tweaks) | `{% NAME form.a %}` | `render_field` |
 | A form control | Twig | `{{ NAME(form.a) }}` | `form_widget` |
