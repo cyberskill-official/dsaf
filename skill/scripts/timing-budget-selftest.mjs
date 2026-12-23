@@ -18,7 +18,8 @@ const cpuMs = process.platform === "win32" ? () => performance.now() : () => { c
 /**
  * Asserts how the work grows from input size `small` to `large`. `prepare(n, attempt)` builds an input and returns the
  * function to time; let the inputs differ by `attempt` where the code under test keeps a cache. It compares processor
- * time, the lowest of five runs per size, so a busy machine, a garbage collection or a cold start matters little.
+ * time, the lowest of five runs per size and of up to twenty before it fails, so a busy machine, a garbage collection or
+ * a cold start matters little.
  * The default limit is twice the growth of the input: for inputs 8 times as large, linear code measures 6 to 11, the
  * limit is 16 and quadratic code measures 20 to 64. While the small run takes less than 10 ms, which a loaded machine can
  * distort, both sizes are doubled, up to 16 times. The large one gets there in steps of a quarter: work that takes five times
@@ -46,10 +47,12 @@ export function assertGrowth(label, prepare, small, large, limit = (large / smal
     [small, large] = [small * 2, large * 2];
   }
   const best = { [small]: Infinity, [large]: Infinity };
-  for (let attempt = 0; attempt < 5; attempt++) {
-    for (const n of [small, large]) best[n] = Math.min(best[n], timed(n, attempt));
+  // Other work on the machine only adds time, so more runs settle what looks too slow; quadratic work stays over the limit.
+  let growth = Infinity;
+  for (let round = 0; round < 4 && growth >= limit; round++) {
+    for (let run = 0; run < 5; run++) for (const n of [small, large]) best[n] = Math.min(best[n], timed(n, round === 0 ? run : first++));
+    growth = best[large] / Math.max(best[small], 0.5);
   }
-  const growth = best[large] / Math.max(best[small], 0.5);
   assert.ok(growth < limit, `${label}: ${large / small} times the input took ${growth.toFixed(1)} times as long (limit ${limit}; ${best[small].toFixed(1)} ms and ${best[large].toFixed(1)} ms)`);
   return growth;
 }

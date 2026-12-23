@@ -15690,6 +15690,17 @@ export function runSelfTest({
       ];
       for (const [source, count] of pages) assert.equal(naked(source), count, `R14-checker-43 ${source}`);
 
+      // Statements that both halves of the scan read with stepsOfTag: the ring is there or not there together with the outline.
+      for (const [source, count] of [
+        [`<% if (a)\n b = 1; %>${button(`<% if (c) { %>outline-none<% } else { %>${ring}<% } %>`)}`, 1],
+        [button(`<% if b %><% x = if a then 1 else 2 end %>outline-none<% else %>${ring}<% end %>`), 1],
+        [button(`<% if b %><% x = if a then 1 else 2 end %>outline-none ${ring}<% else %>p-2<% end %>`), 0],
+        [button(`<% if b %><%= l.map do |i| %>p-2 <% end.join(" ") %> outline-none ${ring}<% else %>p-2<% end %>`), 0],
+        [button(`<% case a %><% when 1 %>outline-none<% when 2 %>${ring}<% end %>`), 1],
+        [button(`{% if a %}{{ start }} {{ end }} outline-none{% else %}${ring}{% endif %}`), 1],
+        [button(`{% if a %}{{ start }} {{ end }} outline-none ${ring}{% else %}p-2{% endif %}`), 0],
+      ]) assert.equal(naked(source), count, `R14-scanner-31 ${source}`);
+
       // More than 16 ways: an opening tag still has all of its own, with the same answers as the style sheet.
       const more = Array.from({ length: 9 }, (_, i) => button(`{% if c${i} %}outline-none ${ring}{% else %}focus:ring-2 outline-none{% endif %}`)).join("\n");
       assert.equal(naked(`${more}${button(`{% if a %}outline-none{% endif %} {% if b %}${ring}{% endif %}`)}`), 1, "R14-checker-43 a tag among many");
@@ -15715,6 +15726,8 @@ export function runSelfTest({
         ["one chain", (n) => button(`outline-none {% if a %}p-1${Array.from({ length: n }, (_, i) => `{% elif a${i} %}p-2`).join("")}{% endif %}`)],
         ["many tags", (n) => Array.from({ length: n }, (_, i) => button(`outline-none {% if a${i} and b %}${ring}{% endif %}`)).join("\n")],
         ["one name", (n) => Array.from({ length: n }, (_, i) => button(`outline-none {% if a == ${i} %}${ring}{% endif %}`)).join("\n")],
+        ["branches without styles", (n) => `{% if a %}x${Array.from({ length: n }, (_, i) => `{% elif a${i} %}<b>x</b>`).join("")}{% endif %}`],
+        ["a tag in each branch", (n) => `{% case a %}${Array.from({ length: n }, (_, i) => `{% when ${i} %}${button("outline-none")}`).join("")}{% endcase %}`],
         ["a sheet", (n) => sheet(Array.from({ length: n }, (_, i) => `{% if a${i} %}.a:focus { color: var(--a) }{% else %}.b { color: var(--b) }{% endif %}`).join("\n"))],
       ]) assertGrowth(`R14-checker-43 ${what}`, (n) => { const source = make(n); return () => templateAlternatives(source, "a.html"); }, 100, 800);
     }

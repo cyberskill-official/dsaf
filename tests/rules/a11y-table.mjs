@@ -8,6 +8,7 @@
  * Part 4: "never together": pairs of conditions, times every syntax, times the scopes that bind their names.
  * Part 5: "missing": content and attributes from elsewhere, and hidden elements, times every rule that asks for a name.
  * Part 6: another element has the focus, reads the keys or gives the label.
+ * Part 7: the clean side of a11y-still-reported.mjs, and defects that 6a797cd did not report.
  * a11y-patterns.mjs: public UI patterns that no rule may report. a11y-still-reported.mjs: real defects that a rule must report.
  */
 import { patterns } from "./a11y-patterns.mjs";
@@ -495,7 +496,7 @@ const EJS = (code) => `<% ${code} %>`;
   ["php-colon", PHP, "switch ($a): case 1:", ["break; case 2:", "break; default:", "$b = 1; break; case 2:"], "endswitch;"],
   ["php-brace", PHP, "switch ($a) { case 1:", ["break; case 2:", "break; default:", "break; case A::B:"], "}"],
   ["ejs", EJS, "switch (a) { case 1:", ["break; case 2:", "break\n default:", 'break; case "b:c":'], "}"],
-  ["ejs-blocks", EJS, "switch (a) { case 1: {", ["break; } case 2: {", "} default: {"], "} }"],
+  ["ejs-blocks", EJS, "switch (a) { case 1: {", ["break; } case 2: {", "break; } default: {"], "} }"],
 ].forEach(([name, tag, start, nexts, end]) => {
   nexts.forEach((next, i) => {
     add(`switch-${name}-${i}.html`, `-${ID}`, `${tag(start)}${P1}${tag(next)}${P2}${tag(end)}`);
@@ -945,3 +946,134 @@ for (const [file, wrap, attr] of [["a.vue", vueFile, "@keydown.enter"], ["b.vue"
 add("ime-ctrl.vue", `-${IME}`, vueFile('<textarea aria-label="a" @keydown.ctrl.enter="submit()"></textarea>'));
 add("ime-method.vue", `+${IME}`, `<script setup>\nfunction submit(e) { send(e); }\n</script>\n${vueFile('<input aria-label="a" @keydown.enter="submit">')}`);
 add("ime-method-guarded.vue", `-${IME}`, `<script setup>\nfunction submit(e) { if (e.isComposing) return; send(e); }\n</script>\n${vueFile('<input aria-label="a" @keydown.enter="submit">')}`);
+
+// ---- Part 7: exemptions, each on the element that it is for ----
+const tsx = (name, expected, body) => add(`exempt-${name}.tsx`, expected, `export function View(p) {\n  ${body}\n}`);
+const html = (name, expected, body) => add(`exempt-${name}.html`, expected, body);
+const CLICK_KEY = "a11y-click-events-have-key-events";
+const FOCUSABLE_HIDDEN = "a11y-aria-hidden-focus";
+[
+  ["own-keys", '".row"', '<div className="row" tabIndex={0} onKeyDown={p.k}>a</div>'],
+  ["button", '".row"', '<button className="row">a</button>'],
+  ["value", "'[data-act=\"x\"]'", '<button data-act="x">a</button><span data-act="y">b</span>'],
+  ["not", '"a:not(.x)"', '<a href="/">a</a>'],
+  ["label", '"label"', '<label><input type="checkbox" /> a</label>'],
+  ["html", '".copy-btn"', "<div dangerouslySetInnerHTML={{ __html: p.h }} />"],
+].forEach(([name, sel, content]) => tsx(`closest-${name}`, `-${CLICK_KEY}`, `return <div onClick={(e) => { const r = e.target.closest(${sel}); if (r) p.go(r.id); }}>${content}</div>;`));
+tsx("closest-row-html", `+${CLICK_KEY}`, 'return <div onClick={(e) => { const r = e.target.closest(".row"); if (r) p.go(r.id); }} dangerouslySetInnerHTML={{ __html: p.h }} />;');
+[["getMenuProps()", ""], ["getListboxProps()", ""]].forEach(([call], i) => tsx(`option-props-${i}`, `-${CLICK_KEY}`, `return <ul role="listbox" {...${call}}><li role="option" onClick={p.go}>a</li></ul>;`));
+[['id={p.listId}', "{p.listId}"], ['id="q"', "{p.listId}"], ["id={p.listId}", "{p.open ? p.listId : undefined}"]].forEach(([id, target], i) => tsx(`option-list-${i}`, `-${CLICK_KEY}`, `return <div><input aria-label="a" aria-activedescendant={p.a} aria-controls=${target} /><ul role="listbox" ${id}><li role="option" onClick={p.go}>a</li></ul></div>;`));
+[
+  ["value", "return <label>{caption}{input}</label>;"],
+  ["named-in-text", 'return <div><p>Use this input to search</p><Foo kind="input" /><label>Name {input}</label></div>;'],
+  ["key", "const m = { input: 1 }; return <label>Name {input}</label>;"],
+  ["after-hidden", 'return <label><input type="hidden" name="b" />{input}</label>;'],
+].forEach(([name, body]) => tsx(`label-${name}`, `-${LABEL}`, `const caption = <span>{p.t}</span>; const input = <input name="a" />; ${body}`));
+add("exempt-label-snippets.svelte", `-${LABEL}`, '{#snippet cap()}<b>N</b>{/snippet}{#snippet box()}<input type="text">{/snippet}<p>the box here</p><label>{@render cap()}{@render box()}</label>');
+add("exempt-label-components.tsx", `-${LABEL}`, "const Caption = ({ children }) => <span>{children}</span>;\nconst Control = () => <input name=\"a\" />;\nexport const View = (p) => <label><Caption>{p.t}</Caption><Control /></label>;");
+tsx("label-render", `-${LABEL}`, 'const renderLabel = () => { return <Label htmlFor="a">x</Label>; };\n  return <div>{renderLabel()}<input id="a" /></div>;');
+// The label of JSX whose expressions are only texts.
+['{p.required && "*"}', "{`${p.a} b`}", "{1}"].forEach((text, i) => tsx(`label-only-text-${i}`, `+${LABEL}`, `return <label>Name ${text}</label>;`));
+// A value and what stands in for it: `form ?? <p/>`.
+[
+  ["nullish", "return form ?? <p id=\"a\">y</p>;"],
+  ["or", 'return <div>{form || <p id="a">y</p>}</div>;'],
+  ["ternary", 'return <div>{form ? form : <p id="a">y</p>}</div>;'],
+].forEach(([name, body]) => tsx(`value-${name}`, `-${ID}`, `const form = p.a ? <p id="a">x</p> : null; ${body}`));
+[
+  ["beside", 'return <div>{form}<p id="a">y</p></div>;'],
+  ["and", 'return <div>{form}{form && <p id="a">y</p>}</div>;'],
+].forEach(([name, body]) => tsx(`value-${name}`, `+${ID}`, `const form = p.a ? <p id="a">x</p> : null; ${body}`));
+tsx("value-label-in-other-arm", `+${LABEL}`, 'const form = p.a ? <div><label htmlFor="a">x</label></div> : null; return form ?? <div><input id="a" type="text" /></div>;');
+["{{ form.name }} A", '{{ field|add_class:"x" }}', '{% render_field form.name class="x" %}', '<%= check_box_tag "a" %> a', "<?= form_input('a') ?>", "<?php echo $form->field($m, 'a') ?>", "@Html.TextBoxFor(m => m.Name) Name", "@Html.EditorFor(m => m.Name) Name", "<%= f.check_box :a %>", "{{ option.tag }} {{ option.label }}"].forEach((out, i) => html(`label-control-${i}`, `-${LABEL}`, `<label>${out}</label>`));
+// Several statements in one tag: X and Y exclude each other.
+[
+  "<?php foo(); if ($a): ?>X<?php else: ?>Y<?php endif; ?>",
+  "<?php if ($a) { ?>X<?php foo(); } else { bar(); ?>Y<?php } baz(); ?>",
+  "<?php if ($a): ?>X<?php endif; if (!$a): ?>Y<?php endif; ?>",
+  "<?php switch ($t): case 1: ?>X<?php break; case 2: ?>Y<?php break; endswitch; ?>",
+  "<?php foreach ($l as $i): ?><p>-</p><?php $n++; endforeach; if ($u): ?>X<?php else: ?>Y<?php endif; ?>",
+  "<?php if ($a): foreach ($l as $i): ?>X<?php endforeach; else: ?>Y<?php endif; ?>",
+  "<?php do_action(\"x\"); if ($a): ?>X<?php return; endif; ?><?php if (!$a) { ?>Y<?php } ?>",
+  "<?php IF ($a): ?>X<?php ELSE: ?>Y<?php ENDIF; ?>",
+  "<% n = 1; if a %>X<% n = 2 %><% else %>Y<% end %>",
+  "<% foo(); if (a) { %>X<% bar(); } else { baz(); %>Y<% } %>",
+  '{{#section "content"}}{{#if user}}X{{else}}Y{{/if}}{{/section}}',
+].forEach((code, i) => html(`statements-${i}`, `-${ID}`, code.replace("X", '<p id="r">1</p>').replace("Y", '<p id="r">2</p>')));
+// The tags of a template: -: X and Y are never there together, +: they can be.
+[
+  ["-", "<% if (a) { %>X<% } else foo(); %><% if (!a) { %>Y<% } %>"],
+  ["+", "<% if (a) { %>.<% } else foo(); %>XY"],
+  ["+", "<% if (b) { if (a) { %>.<% } else foo(); %>X<% } %>Y"],
+  ["-", "<% if (b) { if (a) { %>.<% } else foo(); %>X<% } else { %>Y<% } %>"],
+  ["-", "<?php if ($b) { if ($a) { ?>.<?php } else foo(); ?>X<?php } else { ?>Y<?php } ?>"],
+  ["+", "<% unless a %>X<% end %><% x = if a then 1 else 2 end %>Y"],
+  ["-", "<% if b %><% x = if a then 1 else 2 end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% x = case a when 1 then 2 else 3 end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% def foo(a) %>.<% end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% def foo(a)\n a + 1\n end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% x = begin %>.<% end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% case foo(:a) %><% when 1 %>.<% end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% case x ? :a : :b %><% when 1 %>.<% end %>X<% else %>Y<% end %>"],
+  ["-", "<% switch(t){case 1:foo(); %>X<% break;case 2:bar(); %>Y<% } %>"],
+  ["-", "<?php switch($t){case 1:foo(); ?>X<?php break;case 2:bar(); ?>Y<?php } ?>"],
+  ["-", "<% if b %><% l.each do |a| puts a end %>X<% else %>Y<% end %>"],
+  ["-", "<% if b %><% l.each do |a| x << a if a end %>X<% else %>Y<% end %>"],
+  ["+", "<% unless a %>X<% end %><% if a then b else c end %>Y"],
+  ["-", '<% if b %><%= l.map do |i| %>.<% end.join(", ") %>X<% else %>Y<% end %>'],
+  ["-", "<% if b %><% x = case a when 1 then 2 else 3 end\n y = 1 %>X<% else %>Y<% end %>"],
+  ["-", "{% switch a %}{% case 1 %}X{% default %}Y{% endswitch %}"],
+  ["-", "{% switch a %}{% case 1 %}X{% case 2 %}Y{% endswitch %}"],
+  ["-", "{% ifequal a b %}X{% else %}Y{% endifequal %}"],
+  ["-", "{% ifequal a b %}X{% endifequal %}{% ifnotequal a b %}Y{% endifnotequal %}"],
+  ["-", "{% ifequal a b %}X{% endifequal %}{% if a != b %}Y{% endif %}"],
+  ["+", "{% ifequal a b %}X{% endifequal %}{% ifequal a b %}Y{% endifequal %}"],
+  ["-", "{% ifchanged %}X{% else %}Y{% endifchanged %}"],
+  ["-", "{% with a=1 %}{% if a %}X{% else %}Y{% endif %}{% endwith %}"],
+  ["+", "{% with a=1 %}{% if a %}X{% endif %}{% endwith %}{% if not a %}Y{% endif %}"],
+  ["+", "{% if a %}X{% endif %}{% with a=b %}{% if not a %}Y{% endif %}{% endwith %}"],
+  ["-", "{{#switch a}}{{#case 1}}X{{/case}}{{#case 2}}Y{{/case}}{{/switch}}"],
+  ["-", "{{#switch a}}{{#case 1}}X{{/case}}{{#default}}Y{{/default}}{{/switch}}"],
+  ["-", "{{if(.A)}}X{{else}}Y{{end}}"],
+  ["-", "{% if not l %}X{% endif %}{% for i in l %}Y{% endfor %}"],
+  ["-", "{{ if not .L }}X{{ end }}{{ range .L }}Y{{ end }}"],
+  ["-", "{{ if not .L }}X{{ end }}{{ range $i, $x := .L }}Y{{ end }}"],
+  ["-", "{{#unless l}}X{{/unless}}{{#each l}}Y{{/each}}"],
+  ["+", "<% switch (t) { case 1: %>X<% case 2: %>Y<% } %>"],
+  ["+", "<?php switch ($t): case 1: ?>X<?php foo(); case 2: ?>Y<?php endswitch; ?>"],
+  ["-", "<?php switch ($t): case 1: case 2: ?>X<?php break; case 3: case 4: ?>Y<?php endswitch; ?>"],
+  ["+", "<?php switch ($t): case 1: ?>X<?php if ($a) { break; } case 2: ?>Y<?php endswitch; ?>"],
+  ["+", "<?php switch ($t): case 1: ?>X<?php foreach ($l as $i) { ?>.<?php break; } case 2: ?>Y<?php endswitch; ?>"],
+  ["+", "<% switch (t) { case 1: %>X<% // break\n case 2: %>Y<% } %>"],
+  ["+", '{{#*inline "a"}}.{{/inline}}{{#if a}}X{{/if}}Y'],
+  ["-", '{{#if a}}{{#*inline "a"}}.{{/inline}}X{{else}}Y{{/if}}'],
+  ["-", "{% if a %}X{% else %}Y{% end %}"],
+  ["+", "{% if a %}.{% end %}XY"],
+  ["+", "{% for i in l if i.x %}X{% endfor %}{% for i in l if not i.x %}Y{% endfor %}"],
+  ["+", "{% for i in l.a %}X{% endfor %}{% if not l.b %}Y{% endif %}"],
+  ["-", "{% for i in a %}{% for a in a.b %}{% if a %}X{% endif %}{% endfor %}{% endfor %}{% if not a %}Y{% endif %}"],
+  ["+", "{% with a as b %}{% if b %}X{% endif %}{% endwith %}{% if not b %}Y{% endif %}"],
+  ["-", "{% with a=1 %}{% if b %}X{% endif %}{% endwith %}{% if not b %}Y{% endif %}"],
+  ["+", "{% with {a: 1} %}{% if a %}X{% endif %}{% endwith %}{% if not a %}Y{% endif %}"],
+  ["+", "{% with ctx %}{% if a %}X{% endif %}{% endwith %}{% if not a %}Y{% endif %}"],
+  ["-", "{{ with .P }}{{ if $.A }}X{{ end }}{{ end }}{{ if not $.A }}Y{{ end }}"],
+  ["+", "{% ifequal a b %}X{% endifequal %}{% ifequal a c %}Y{% endifequal %}"],
+  ["+", "{{#default}}X{{/default}}Y"],
+  ["-", "{% if a %}{{ start }} - {{ end }}X{% else %}Y{% endif %}"],
+  ["-", "{% for i in l %}{% if b %}X{% endif %}{% endfor %}{% if not b %}Y{% endif %}"],
+].forEach(([sign, code], i) => html(`tags-${i}`, `${sign}${ID}`, code.replace("X", '<p id="r">1</p>').replace("Y", '<p id="r">2</p>')));
+// A condition in a loop that gives it no name is the one outside.
+add("loop-and-outside.vue", `-${ID}`, '<template><div><div v-for="i in l" :key="i"><p v-if="b" id="r">1</p></div><p v-if="!b" id="r">2</p></div></template>');
+add("loop-and-outside-name.vue", `+${ID}`, '<template><div><div v-for="b in l" :key="b"><p v-if="b" id="r">1</p></div><p v-if="!b" id="r">2</p></div></template>');
+add("loop-and-outside.svelte", `-${ID}`, '{#each l as i}{#if b}<p id="r">1</p>{/if}{/each}{#if !b}<p id="r">2</p>{/if}');
+add("loop-and-outside-name.svelte", `+${ID}`, '{#each l as b}{#if b}<p id="r">1</p>{/if}{/each}{#if !b}<p id="r">2</p>{/if}');
+html("panel-anchor", "-a11y", '<a href="#usage">Usage</a><main><h1>T</h1><h2><a id="usage" class="anchor" aria-hidden="true" tabindex="-1" href="#usage"><span></span></a>Usage</h2></main>');
+html("panel-opened", `+${BUTTON} -${ALT}`, '<button aria-controls="p">m</button><div id="p" aria-hidden="true"><i aria-hidden="true"><img src="a"></i><button><i></i></button></div>');
+html("dialog-plain", `-${FOCUSABLE_HIDDEN}`, '<div x-data="{}"><div role="dialog" class="modal {{ size }}" aria-hidden="true"><button>x</button></div></div>');
+tsx("dialog-plain", `-${FOCUSABLE_HIDDEN}`, 'return <div className="modal fade" ref={p.r} aria-hidden="true" tabIndex={-1}><button>x</button></div>;');
+html("knockout-names", "-a11y", "<img data-bind=\"attr: { src: url, alt: t }\"><button data-bind=\"attr: { 'aria-label': t }\"><i></i></button><button data-bind=\"text: t\"></button><img data-bind=\"attr: a\">");
+['hx-get="/x" hx-trigger="load"', 'data-hx-get="/x" data-hx-trigger="every 2s"', 'data-i18n-title="x"', 'data-i18n="x"', 'x-bind="{ \':aria-label\': go }"'].forEach((attrs, i) => html(`button-filled-${i}`, `-${BUTTON}`, `<button ${attrs}><i class="x"></i></button>`));
+["{{ body|safe }}", "{{ x|date|safe }}", "{{ grid }}", "{{ account }}", "{{ count ? a : b }}", "<%= post.body %>", "{!! $post->date !!}", "By {{{ author }}}", "By <%- a %>", "@Model.Body", "{{ date_widget }}", "<%= date_select(:a) %>", 'Text {% include "a" %}', "<?php foo(); ?>", "@if($a) {{ $body }} @endif", "@if($a)\n{{ $body }}\n@endif", "@if($a) {!! $body !!} @endif", "{{ body }}&nbsp;", "{if $a} {{ body }} {/if}"].forEach((out, i) => html(`heading-output-${i}`, `-${HEADING}`, `<main><h1>a</h1><div>${out}</div><h3>x</h3></main>`));
+["<%= csrf_meta_tags %><%= yield :head %>", "@vite('a')\n@inertiaHead", "{{ seo }}", "<%= title_tag %>"].forEach((out, i) => html(`title-output-${i}`, `-${TITLE}`, page("<main>x</main>", out)));
+['cardTitle={p.t}', 'titleText="x"', "header={<b>a</b>}", 'heading="A"'].forEach((prop, i) => tsx(`heading-prop-${i}`, `-${HEADING}`, `return <main><h1>a</h1><Card ${prop}><h3>b</h3></Card></main>;`));
+[["{!p.open ? null : IT}", "-"], ["{p.open && IT}", "-"], ["{!p.open && IT}", "+"], ["{p.open ? null : IT}", "+"]].forEach(([wrap, sign], i) => tsx(`autofocus-${i}`, `${sign}a11y-no-autofocus`, `return <div>${wrap.replace("IT", '<input aria-label="x" autoFocus />')}</div>;`));

@@ -134,4 +134,95 @@ export const stillReported = [
   ["frame.vue", "+a11y-frame-title", vue('<iframe :src="src"></iframe>')],
   ["object.html", "+a11y-object-alt", '<object data="{{ a }}"></object>\n'],
   ["mouse.tsx", "+a11y-mouse-events-have-key-events", jsx("<div onMouseOver={p.show}>a</div>")],
+  // A click handler of a container passes the click of a control on. An element that only has the focus gets no click from a key.
+  ...[
+    ["row", '".row"', '<div className="row" tabIndex={0}>a</div>'],
+    ["role", "'[role=\"button\"]'", '<span role="button" tabIndex={0}>a</span>'],
+    ["li", '"li"', "<li tabIndex={0}>a</li>"],
+    ["mixed", '".row"', '<button className="row">a</button><span className="row">b</span>'],
+    ["no-address", '"a"', '<a id="q" className="row">a</a>'],
+    ["value", "'[data-act=\"x\"]'", '<button data-act="y">a</button><span data-act="x">b</span>'],
+    ["value-unknown", "'[data-act=\"x\"]'", '<button data-act="x">a</button><span data-act={p.b}>b</span>'],
+    ["no-such-class", '".copy-btn"', '<span className="x">a</span>'],
+  ].map(([name, sel, content]) => [`click-closest-${name}.tsx`, CLICK, jsx(`<div onClick={(e) => { const r = e.target.closest(${sel}); if (r) p.go(r.id); }}>${content}</div>`)]),
+  ["click-closest-row.vue", CLICK, vue('<ul @click="pick($event)"><li v-for="i in l" class="item" tabindex="0">{{ i }}</li></ul>', "const pick = (e) => { const li = e.target.closest('.item'); if (li) go(li.id); };")],
+  ["click-tag-name.tsx", CLICK, jsx('<ul onClick={(e) => { if (e.target.tagName === "LI") p.go(); }}><li tabIndex={0}>a</li></ul>')],
+  ["click-focus-field-out-of-order.tsx", CLICK, js('const r = useRef(); return <div onClick={() => r.current?.focus()}><input ref={r} aria-label="a" tabIndex={-1} /></div>;')],
+  ["click-not-a-backdrop-when-wide.tsx", CLICK, jsx('<div className="fixed inset-0 md:inset-auto" onClick={p.go} />')],
+  ["click-option-other-props.tsx", CLICK, jsx('<ul role="listbox" {...getStyleProps()}><li role="option" onClick={p.go}>a</li></ul>')],
+  ["click-option-other-list.tsx", CLICK, jsx('<div><input aria-label="a" aria-activedescendant={p.a} aria-controls={p.listId} /><ul role="listbox" id={p.menuId}><li role="option" onClick={p.go}>a</li></ul></div>')],
+  // A text between the cells is no header, in every form of a value.
+  ...['{" "}', '{"\\n"}', "{`x`}", "{1}", '{t("a")}', "{p.l.length}"].map((text, i) => [`table-text-${i}.tsx`, TABLE, jsx(`<table><tbody>${text}<tr><td>a</td>${text}<td>b</td></tr></tbody></table>`)]),
+  // Code that writes nothing: a counter, the next post of WordPress, a log.
+  ...[
+    "<?php foreach ($l as $r): ?>ROW<?php $i++; ?><?php endforeach; ?>",
+    "<?php $n = 0; foreach ($l as $r) { ?>ROW<?php ++$n; $this->n++; $a['x']--; } ?>",
+    "<?php while ($q->have_posts()): $q->the_post(); ?>ROW<?php endwhile; wp_reset_postdata(); ?>",
+    "<?php if ($a) $b = 1; else $b = 2; ?><?php foreach ($l as $r): $n = 1; ?>ROW<?php endforeach; $z = 1 ?>",
+    "<?php session_start(); error_log($a); ?>ROW",
+    "<?php if (!$a) { return; } ?>ROW<?php defined('A') || exit; ?>",
+    "<% l.forEach(function (r) { %>ROW<% i++; }) %>",
+    "<% console.log(l) %>ROW",
+    "<% l.each do |r| %>ROW<% i += 1 %><% end %>",
+    '{% url "a" as b %}ROW',
+  ].map((code, i) => [`table-silent-code-${i}.html`, TABLE, `<table>${code.replace("ROW", "<tr><td>1</td><td>2</td></tr>")}</table>\n`]),
+  // Statements beside the ones that open and close a branch.
+  ...[
+    "<?php if ($a): ?>X<?php else: ?><p>-</p><?php done(); endif; ?>Y",
+    "<?php if ($a): ?>X<?php done(); endif; ?>Y",
+    "<?php if ($a) { done(); } else { other(); } ?>XY",
+    "<?php if ($a) { done(); } ?>X<?php if ($b) { ?>Y<?php } ?>",
+    "<?php switch ($t) { case 1: ?>X<?php break; case 2: ?><p>-</p><?php done(); break; } ?>Y",
+    "<?php array_walk($l, function ($x) { ?><p>-</p><?php }); ?>XY",
+    "<% if (a) { %>X<% } else { %><p>-</p><% done(); } %>Y",
+    "<% if a %>X<% else %><p>-</p><% n = 1; end %>Y",
+  ].map((code, i) => [`id-after-statements-${i}.html`, ID, `${code.replace("X", '<p id="r">1</p>').replace("Y", '<p id="r">2</p>')}\n`]),
+  ["id-server-and-browser.html", ID, '{% if a %}<p id="r">1</p>{% endif %}<p id="r" v-if="!a">2</p>\n'],
+  // The control in the value is not in the label at every place that shows it.
+  ...[
+    "return !p.a ? input : <label>{p.b} {input}</label>;",
+    "return <div><Foo left={input} /><label>Name {input}</label></div>;",
+    "const m = { x: input }; return <label>Name {input}</label>;",
+    'return <label><button type="button">x</button>{input}</label>;',
+  ].map((body, i) => [`label-value-${i}.tsx`, LABEL, js(`const input = <input name="a" />; ${body}`)]),
+  ["label-value-other-arm.tsx", LABEL, js('const input = <input name="a" />;\n  return p.bare\n    ? input\n    : <label>Name {input}</label>;')],
+  ["label-snippet-beside.svelte", LABEL, '{#snippet box()}<input type="text">{/snippet}{@render box()}<label>Name {@render box()}</label>\n'],
+  ["label-field-loop.tsx", LABEL, jsx('<FormField label="a">{p.l.map((x) => <input key={x} />)}</FormField>')],
+  ["label-field-empty.tsx", LABEL, jsx("<FormField><Label></Label><input /></FormField>")],
+  ["label-component-empty.tsx", LABEL, jsx('<div><Label htmlFor="a"></Label><input id="a" /></div>')],
+  ["label-helper-without-label.tsx", LABEL, js('const renderLabel = () => { return <b>a</b>; };\n  return <div>{renderLabel()}<input id="a" /></div>;')],
+  // Output of a server template that is the text of the label.
+  ...["{{ form.name.label }}", "{{ field.errors }}", "<%= form.name %>", "<?php the_field('title') ?>", '<%= t "x.input" %>', "{{ input_label }}", "{{ form.title }}", "{{ $field->name }}", "{{ radioactive }}", '{{ "field"|trans }}', "<?php echo $field['label'] ?>"].map((out, i) => [`label-output-text-${i}.html`, LABEL, `<label>${out}</label>\n`]),
+  // A dialog that the component or the page opens itself.
+  ["dialog-class-in-template.tsx", HIDDEN, jsx('<div className={`modal fade ${p.show ? "show" : ""}`} style={{ display: p.show ? "block" : "none" }} tabIndex={-1} aria-hidden="true"><button>x</button></div>')],
+  ["dialog-class-in-call.tsx", HIDDEN, jsx('<div className={cn("modal fade", { show: p.o })} aria-hidden="true" tabIndex={-1}><button>x</button></div>')],
+  ["dialog-class.vue", HIDDEN, vue('<div class="modal fade" :class="{ show: open }" aria-hidden="true"><button>x</button></div>')],
+  ["dialog-class.svelte", HIDDEN, '<div class="modal fade" class:show={open} aria-hidden="true"><button>x</button></div>\n'],
+  ["dialog-class.component.html", HIDDEN, '<div class="modal fade" [class.show]="open" aria-hidden="true"><button>x</button></div>\n'],
+  ["dialog-alpine.html", HIDDEN, '<div x-show="open"><div role="dialog" aria-hidden="true"><button>x</button></div></div>\n'],
+  ["dialog-open-class.html", HIDDEN, '<div role="dialog" class="modal is-open" aria-hidden="true"><button>x</button></div>\n'],
+  // Knockout and Alpine name the attributes that they write.
+  ["knockout-src.html", "+a11y-image-alt", '<img data-bind="css: { a: b }, attr: { src: f({ alt: 1 }) }">\n'],
+  ["knockout-frame.html", "+a11y-frame-title", '<iframe data-bind="attr: { src: u }"></iframe>\n'],
+  ["knockout-id.html", LABEL, `<input type="text" data-bind="value: qty, attr: { id: 'q' + id }">\n`],
+  ...["click: go, attr: { 'data-id': id }", "css: { text: a }", "if: a, visible: b"].map((bind, i) => [`knockout-button-${i}.html`, "+a11y-button-name", `<button type="button" data-bind="${bind}"><i class="x"></i></button>\n`]),
+  // htmx: the content comes after a click, or goes to another element.
+  ...['hx-get="/x"', 'hx-get="/x" hx-trigger="load" hx-target="#list"', 'hx-get="/x" hx-trigger="load" hx-swap="none"', 'data-i18n-placeholder="x"', "include"].map((attrs, i) => [`button-other-target-${i}.html`, "+a11y-button-name", `<button type="button" ${attrs}><i class="x"></i></button>\n`]),
+  // A picture and a template that renders nothing here are no text.
+  ["heading-icon.component.html", "+a11y-heading-has-content", "<h2><mat-icon></mat-icon></h2>\n"],
+  ["label-icon.component.html", LABEL, "<label>Name <mat-icon></mat-icon></label>\n"],
+  ["title-empty-blade.html", "+a11y-document-title", '<!doctype html>\n<html lang="en"><head>\n@if($a)\n<title></title>\n@endif\n</head><body><main>x</main></body></html>\n'],
+  ["heading-ng-template.component.html", "+a11y-heading-has-content", "<h2><ng-template #q></ng-template></h2>\n"],
+  ["button-ng-template.component.html", "+a11y-button-name", "<button><ng-template #q></ng-template><i></i></button>\n"],
+  // Output that is a text or an address brings no heading, landmark or title.
+  ...['{% url "a" %}', '{% trans "a" %}', "{{ post.date }}", "{{ x | date }}", '<%= t "a" %>', "<?php echo esc_html($a); ?>", "<?= $post->created_at ?>", "{{ $post->price }}", "By {{ author }}", "Seite <?= $a ?>", "@Model.CreatedDate", "{$item.price}"].map((out, i) => [`heading-order-text-${i}.html`, "+a11y-heading-order", `<main><h1>a</h1><div>${out}</div><h3>x</h3></main>\n`]),
+  ...["<%= csrf_meta_tags %>", '<%= stylesheet_link_tag "a" %><%= javascript_include_tag "b" %>', "{% csrf_token %}", '@vite("a")', "<?php $page++; ?>"].map((out, i) => [`title-head-helpers-${i}.html`, "+a11y-document-title", `<!doctype html>\n<html lang="en"><head>${out}</head><body><main>x</main></body></html>\n`]),
+  ...['aria-label="x"', 'title=""', 'labelId="x"', "onTitleChange={p.f}", "label={undefined}"].map((prop, i) => [`heading-order-prop-${i}.tsx`, "+a11y-heading-order", jsx(`<main><h1>a</h1><Card ${prop}><h3>b</h3></Card></main>`)]),
+  // `{{#if}}` of Handlebars is not the start of a comment of Jinja.
+  ["image-between-handlebars-and-comment.html", "+a11y-image-alt", '{% verbatim %}<script type="text/x-handlebars">{{#if a}}<b>x</b>{{/if}}</script>{% endverbatim %}<img src="a.png">{# c #}\n'],
+  // Shown from the start: nobody opened it.
+  ["autofocus-closed.component.html", "+a11y-no-autofocus", '@if (!open) {<input aria-label="x" autofocus>}\n'],
+  ["required-attr-page.vue", "+a11y-aria-required-attr", vue('<div><div role="slider" tabindex="0" aria-label="a"></div></div>')],
+  ["App.vue", "+a11y-aria-required-attr", vue('<div role="slider" tabindex="0" aria-label="a"></div>')],
+  ["video-text-inside.tsx", VIDEO, jsx('<video src="a.mp4" controls>{p.title}<p>{p.content}</p></video>')],
 ];

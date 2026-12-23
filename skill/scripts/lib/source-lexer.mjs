@@ -12386,6 +12386,7 @@ export function templateCommentSpans(raw) {
     code.push([codeOpenRe.lastIndex, end]);
     codeOpenRe.lastIndex = end;
   }
+  // `isComment` gets the text of the span, whether it is in a <style> or <script>, and its place.
   const collect = (open, closeOf, isComment = () => true) => {
     const nextClose = new Map(); // close text -> its next place, so that openers without one do not search again
     let c = 0;
@@ -12399,7 +12400,7 @@ export function templateCommentSpans(raw) {
         if (at !== -1 && at < i + open.length) nextClose.set(text, (at = src.indexOf(text, i + open.length)));
         if (at !== -1 && (end === -1 || at < end)) [end, close] = [at, text];
       }
-      if (end !== -1 && !(inCode && end > code[c][1]) && (WAIVER_START_RE.test(src.slice(i + open.length, i + open.length + 100)) || isComment(src.slice(i, end), inCode))) {
+      if (end !== -1 && !(inCode && end > code[c][1]) && (WAIVER_START_RE.test(src.slice(i + open.length, i + open.length + 100)) || isComment(src.slice(i, end), inCode, i))) {
         const stop = close === "*/" ? src.indexOf("}}", end) + 2 : end + close.length;
         spans.push([i, stop]);
         i = src.indexOf(open, stop);
@@ -12415,7 +12416,8 @@ export function templateCommentSpans(raw) {
   }
   collect("{{--", () => "--}}", (text, inCode) => /^\{\{--\s/.test(text) || (!inCode && (holdsTag(text) || !/[{}]/.test(text.slice(2)))));
   for (const open of ["{{/*", "{{- /*"]) collect(open, () => "*/", (text) => /^\*\/\s*-?\}\}/.test(src.slice(src.indexOf("*/", src.indexOf(text)))));
-  collect("{#", () => "#}", (text, inCode) => (inCode ? hasTags && (/^\{#[\s-]/.test(text) || !/[{}]/.test(text.slice(2))) : hasTags || /^\{#[-+~]?\s/.test(text) || holdsTag(text)));
+  // `{{#if a}}` is a Handlebars section.
+  collect("{#", () => "#}", (text, inCode, at) => src[at - 1] !== "{" && (inCode ? hasTags && (/^\{#[\s-]/.test(text) || !/[{}]/.test(text.slice(2))) : hasTags || /^\{#[-+~]?\s/.test(text) || holdsTag(text)));
   collect("{*", () => "*}", (text, inCode) => !inCode && (/^\{\*[\s*]/.test(text) || holdsTag(text)));
   collect("<%--", () => "--%>");
   for (const open of ["<%#", "<%-#"]) collect(open, () => "%>");

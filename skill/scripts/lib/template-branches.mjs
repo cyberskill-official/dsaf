@@ -9,6 +9,7 @@ import { holds, parseCondition, valuesToTry } from "./render-conditions.mjs";
 /** With more ways than this, not each one is read: see readWays. */
 const MAX_WAYS = 16;
 const MAX_TRIES = 512; // of a search for answers
+const MAX_READS = 5000; // of answers in one search: a try at the end of a long chain reads all of it
 const MAX_DEPTH = 50;
 const MAX_WRITER_LENGTH = 2000;
 
@@ -72,11 +73,17 @@ function readCode(tag) {
   return { text, mask, pairs };
 }
 
-/** The steps of a PHP, ERB or EJS tag, statement by statement. What the tag opens and closes itself is not among them. */
+/**
+ * The steps of a PHP, ERB or EJS tag, statement by statement. What the tag opens and closes itself is not among them. A step that
+ * opens a block has the place `at` of its statement in the tag and its `head`, the code up to the block without its strings.
+ */
 function stepsOfCode(tag) {
   const isPhp = tag[1] === "?";
   const { text, mask, pairs } = readCode(tag);
+  const isRuby = !isPhp && (!mask.includes(";") || /\bend\b/.test(mask));
   const steps = [];
+  let from = 0; // the start of the statement
+  const open = (to, step) => steps.push({ open: true, at: from, head: mask.slice(from, to), ...step });
   const close = () => {
     const own = steps.findLastIndex((s) => s.open);
     if (own === -1) steps.push({ close: true });
@@ -93,26 +100,26 @@ function stepsOfCode(tag) {
   };
   // `if (a) {`, `if ($a):`, `if a then`, `while a do`: returns where to go on.
   const head = (word, end) => {
-    const add = (cond) => {
+    const add = (cond, to) => {
       if (/^els/.test(word)) steps.push({ arm: true, tests: [[cond, true]] });
-      else if (word === "switch") steps.push({ open: true, word, tests: [], subject: cond });
-      else if (word === "if" || word === "unless") steps.push({ open: true, word, tests: [[cond, word === "if"]] });
-      else steps.push({ open: true, word, tests: [[iterableOf(cond), word !== "until"]], isLoose: true });
+      else if (word === "switch") open(to, { word, tests: [], subject: cond });
+      else if (word === "if" || word === "unless") open(to, { word, tests: [[cond, word === "if"]] });
+      else open(to, { word, tests: [[iterableOf(cond), word !== "until"]], isLoose: true });
     };
     const start = skip(end);
     if (pairs.has(start)) {
       const stop = pairs.get(start);
       const after = skip(stop + 1);
       if (mask[after] === "{" || (isPhp && mask[after] === ":")) {
-        add(text.slice(start + 1, stop));
+        add(text.slice(start + 1, stop), after);
         return after + 1;
       }
-      // One statement without braces. Ruby goes on with an operator: `if (a) && b`.
-      if (isPhp || /^[^\S\n]*(?!(?:and|or|then|do)\b)[$@\w]/.test(mask.slice(stop + 1))) return stop + 1;
+      // One statement without braces, there or in the next line. Ruby goes on with an operator: `if (a) && b`.
+      if (isPhp || /^[^\S\n]*(?!(?:and|or|then|do)\b)[$@\w]/.test(mask.slice(stop + 1)) || (!isRuby && after < mask.length && mask.slice(stop, after).includes("\n"))) return stop + 1;
     }
     if (isPhp) return end;
     const stop = lineEnd(end);
-    add(text.slice(start, stop).replace(/(?:\b(?:then|do)|;)\s*$/, "").trim());
+    add(text.slice(start, stop).replace(/(?:\b(?:then|do)|;)\s*$/, "").trim(), stop);
     return stop;
   };
   const statement = (word, end) => {
@@ -127,23 +134,30 @@ function stepsOfCode(tag) {
       steps.push({ arm: true, tests: [], canFall: true });
       return after + 1;
     }
-    const label = word === "case" ? /^(?:[^:;{}\n?]|::|\?[^:;{}\n]*:)*:(?!:)/.exec(mask.slice(end))?.[0].length : 0;
+    const label = word === "case" ? /^(?:[^:;{}\n?]|::|\?(?!\s*:)[^:;{}\n]*:)*(?:(?<![\s(,[]):(?!:)|:(?![:\w]))/.exec(mask.slice(end))?.[0].length : 0;
     if (label) {
       steps.push({ arm: true, tests: [], labels: [text.slice(end, end + label - 1).trim()], canFall: true });
       return end + label;
     }
-    if (!isPhp && (word === "case" || word === "when" || word === "begin")) {
-      const stop = lineEnd(end);
+    if (!isPhp && (/^(?:case|when|begin)$/.test(word) || (word === "def" && /^\s+\w[^=\n]*(?:$|\n)/.test(mask.slice(end))))) {
+      const when = word === "case" ? /\bwhen\b/.exec(mask.slice(end, lineEnd(end))) : null;
+      const stop = when ? end + when.index : lineEnd(end);
       const rest = text.slice(end, stop).replace(/(?:\bthen|;)\s*$/, "").trim();
-      steps.push(word === "when" ? { arm: true, tests: [], labels: labelsOf(rest) } : { open: true, word: word === "case" ? "switch" : "{", tests: [], subject: rest });
+      if (word === "when") steps.push({ arm: true, tests: [], labels: labelsOf(rest) });
+      else open(stop, { word: word === "case" ? "switch" : "{", tests: [], subject: rest });
       return stop;
     }
-    if (/^end(?:if|for|foreach|while|switch|declare)?$/.test(word) && !/[.(=:]/.test(mask[after] ?? "")) close();
+    if (/^end(?:if|for|foreach|while|switch|declare)?$/.test(word) && !/[(=:]/.test(mask[after] ?? "")) close();
     else if (/^(?:break|return|continue|exit|die)$/.test(word)) steps.push({ leave: true });
     return end;
   };
+  // Ruby: `x = if a`, and the `end` of `x = if a then 1 else 2 end`.
+  const isStatementInside = (word, at) => {
+    const before = mask.slice(Math.max(0, at - 20), at);
+    if (word === "end") return steps.some((s) => s.open) && !/(?:[-+*/%=<>&?:,!.]|\b(?:let|var|const|return))\s*$/.test(before);
+    return /^(?:if|unless|case|begin)$/.test(word) && /=\s*$/.test(before);
+  };
   const wordRe = /[$@]?[A-Za-z_][\w$]*/y;
-  let from = 0; // the start of the statement
   let isStart = true;
   for (let pos = skip(0), at = 0; pos < mask.length; at = pos, pos = skip(pos), isStart ||= mask.slice(at, pos).includes("\n")) {
     const c = mask[pos];
@@ -158,12 +172,12 @@ function stepsOfCode(tag) {
       pos++;
     } else if (c === "{" || (word === "do" && !isPhp && /^do\s*(?:\|[^|\n]*\|)?\s*(?:$|[;\n])/.test(mask.slice(pos, pos + 500)))) {
       const [, items] = /([@$\w.]+)\.(?:each\w*|forEach|map|flatMap)\b/.exec(text.slice(from, pos)) ?? [];
-      steps.push({ open: true, word: "{", tests: items ? [[items, true]] : [], isLoose: true });
       pos += /^(?:\{|do)\s*(?:\|[^|\n]*\|)?/.exec(mask.slice(pos, pos + 500))[0].length;
+      open(pos, { word: "{", tests: items ? [[items, true]] : [], isLoose: true });
       isStart = true;
     } else if (pairs.has(pos)) pos = pairs.get(pos) + 1;
     else if (!word) pos++;
-    else if (!wasStart) pos += word.length;
+    else if (!wasStart && !(!isPhp && isStatementInside(word, pos))) pos += word.length;
     else {
       const end = statement(word, pos + word.length);
       isStart = end > pos + word.length || word === "end";
@@ -276,6 +290,10 @@ function readWriter(tag, strings, chains) {
   for (let k = chains.length - 1; k >= 0; k--) if (chains[k].arms.length === 0) chains.splice(k, 1);
 }
 
+/** The steps of the tag at `at`; `isSilent`: it writes nothing. */
+export const stepsOfTag = (tag, at, isSilent) =>
+  tag[0] === "<" ? stepsOfCode(tag) : isSilent || /^\{\{[-~]?\s*block\s+["\x60]/.test(tag) ? stepsOfMarkup(tag, at) : [];
+
 /**
  * Reads the template tags of a text. `isControl(tag)` says whether a tag writes nothing.
  * `tags`: those that write nothing, with their `kind` ("open", "else" or "close" a branch, or ""), and those that write one of
@@ -303,7 +321,7 @@ export function readTemplate(src, isControl) {
     const at = m.index;
     const end = at + text.length;
     const isSilent = isControl(text);
-    const steps = text[0] === "<" ? stepsOfCode(text) : isSilent || /^\{\{[-~]?\s*block\s+["\x60]/.test(text) ? stepsOfMarkup(text, at) : [];
+    const steps = stepsOfTag(text, at, isSilent);
     if (isSilent) {
       const has = (what) => steps.some((step) => step[what]);
       tags.push({ at, end, text, kind: has("arm") || (has("open") && has("close")) ? "else" : has("open") ? "open" : has("close") ? "close" : "" });
@@ -327,7 +345,7 @@ export function readTemplate(src, isControl) {
       } else if (step.open && !(step.labels && top?.hasCases)) {
         const { word, tests, isLoose, hasCases, isCase } = step;
         const subject = (isCase ? open.findLast((node) => node.subject)?.subject : step.subject) ?? "";
-        const node = { at, end: src.length, word, isLoose, hasCases, subject, arms: [{ from: end, to: src.length, nodes: [], tests, labels: isCase ? step.labels : undefined }] };
+        const node = { at, tag: text.slice(0, 2), end: src.length, word, isLoose, hasCases, subject, arms: [{ from: end, to: src.length, nodes: [], tests, labels: isCase ? step.labels : undefined }] };
         add(node);
         open.push(node);
       } else if ((step.arm || step.open) && top) {
@@ -336,7 +354,7 @@ export function readTemplate(src, isControl) {
         if (top.hasCases) last.canFall = !src.slice(last.from, last.to).trim();
         top.isLoose = false;
         addArm(top, { from: end, to: src.length, tests: step.tests, labels: step.labels, canFall: step.canFall });
-      } else if (step.close && top) {
+      } else if (step.close && top?.tag === text.slice(0, 2)) {
         endArm(top, at);
         addArm(top, { from: at, to: at });
         Object.assign(top, { end, isClosed: true });
@@ -401,8 +419,9 @@ function fillPlaces(places, nodes) {
  * opening tag has each of its own ways, with each way of the style sheets, when these are MAX_WAYS or fewer; of a place with more
  * ways each branch is read. The branches that are left then are read together, in one more text.
  */
-export function readWays(src, places, nodes) {
-  fillPlaces(places, nodes);
+export function readWays(src, allPlaces, nodes) {
+  fillPlaces(allPlaces, nodes);
+  const places = allPlaces.filter((place) => !place.isPlain || place.nodes.length > 0);
   // What chains ask, by name: { path, facts, values }. `asked` has the names that decide more than whether a loop or a section
   // has something in it.
   const newQuestions = () => ({ names: new Map(), asked: new Set() });
@@ -459,9 +478,11 @@ export function readWays(src, places, nodes) {
   // answers, null when there are none, undefined when there are too many to try.
   const search = (base, visit, questions = page) => {
     const picks = []; // [name, the number of its value]
-    for (let n = 0; n < MAX_TRIES; n++) {
+    let reads = 0;
+    for (let n = 0; n < MAX_TRIES && reads < MAX_READS; n++) {
       const answers = new Map(picks.map(([of, i]) => [of, variable(of, questions).values[i]]));
       const read = (of) => {
+        reads++;
         const { values, up } = variable(of, questions);
         if (up && !read(up)) return undefined;
         if (answers.has(of) || base.has(of)) return answers.has(of) ? answers.get(of) : base.get(of);
