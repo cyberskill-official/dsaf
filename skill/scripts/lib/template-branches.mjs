@@ -9,6 +9,7 @@ import { holds, parseCondition, valuesToTry } from "./render-conditions.mjs";
 /** With more ways than this, not each one is read: see readWays. */
 const MAX_WAYS = 16;
 const MAX_TRIES = 512; // of a search for answers
+const MAX_ARMS = 100; // of a chain before a branch that is searched for
 const MAX_READS = 5000; // of answers in one search: a try at the end of a long chain reads all of it
 const MAX_DEPTH = 50;
 const MAX_WRITER_LENGTH = 2000;
@@ -423,8 +424,8 @@ export function readWays(src, allPlaces, nodes) {
   fillPlaces(allPlaces, nodes);
   const places = allPlaces.filter((place) => !place.isPlain || place.nodes.length > 0);
   // What chains ask, by name: { path, facts, values }. `asked` has the names that decide more than whether a loop or a section
-  // has something in it.
-  const newQuestions = () => ({ names: new Map(), asked: new Set() });
+  // has something in it. The questions of the chains around a place are in `up`: the places in one chain share them.
+  const newQuestions = (up = null) => ({ names: new Map(), asked: new Set(), up, both: new Map() });
   const addFact = ({ names }, of, path, key, fact) => {
     if (!names.has(of)) names.set(of, { path, facts: new Map() });
     names.get(of).facts.set(key, fact);
@@ -443,23 +444,41 @@ export function readWays(src, allPlaces, nodes) {
     for (const [of, { path, facts }] of from.names) for (const [key, fact] of facts) addFact(to, of, path, key, fact);
     for (const of of from.asked) to.asked.add(of);
   };
+  const isAsked = (questions, of) => {
+    for (let q = questions; q; q = q.up) if (q.asked.has(of)) return true;
+    return false;
+  };
+  /** What is asked about a name, by a place and by the chains around it. */
+  const knownOf = (of, questions) => {
+    const own = questions.names.get(of);
+    const outer = questions.up && knownOf(of, questions.up);
+    if (!own || !outer) return own ?? outer;
+    if (!questions.both.has(of)) questions.both.set(of, { path: own.path, facts: new Map([...own.facts, ...[...outer.facts].filter(([key]) => !own.facts.has(key))]) });
+    return questions.both.get(of);
+  };
+  const around = new Map(); // a chain around places -> its questions
+  const aroundOf = (arm) => {
+    if (!arm) return null;
+    if (!around.has(arm.node)) around.set(arm.node, learn(arm.node, newQuestions(aroundOf(arm.up)), false));
+    return around.get(arm.node);
+  };
   const page = newQuestions();
   const inSheets = newQuestions();
-  const around = new Map(); // a chain around places -> its questions
+  const merged = new Map([[page, new Set()], [inSheets, new Set()]]);
   for (const place of places) {
-    place.questions = newQuestions();
+    place.questions = newQuestions(aroundOf(place.up));
     for (const node of place.nodes) learn(node, place.questions, true);
-    for (let arm = place.up; arm; arm = arm.up) {
-      if (!around.has(arm.node)) around.set(arm.node, learn(arm.node, newQuestions(), false));
-      merge(place.questions, around.get(arm.node));
+    for (const all of place.isSheet && !place.isPlain ? [page, inSheets] : [page]) {
+      for (let q = place.questions; q && !merged.get(all).has(q); q = q.up) {
+        merged.get(all).add(q);
+        merge(all, q);
+      }
     }
-    merge(page, place.questions);
-    if (place.isSheet && !place.isPlain) merge(inSheets, place.questions);
   }
 
   // Answers. A name has one value for each combination of answers to what is asked about it, by the page or by one place.
-  const variable = (of, { names }) => {
-    const known = names.get(of) ?? page.names.get(of);
+  const variable = (of, questions) => {
+    const known = knownOf(of, questions) ?? page.names.get(of);
     if (known.values) return known;
     const facts = [...known.facts.values()];
     const values = new Map();
@@ -498,7 +517,7 @@ export function readWays(src, allPlaces, nodes) {
     return undefined;
   };
 
-  const isAlways = (node, { questions }) => node.isLoose && !factsOf(treeOf(node.arms[0])).some(({ of }) => questions.asked.has(of) || inSheets.asked.has(of));
+  const isAlways = (node, { questions }) => node.isLoose && !factsOf(treeOf(node.arms[0])).some(({ of }) => isAsked(questions, of) || inSheets.asked.has(of));
   /** The first and the last branch that a chain takes, seen from a place; more than one only in a `switch` without a `break`. */
   const takenOf = (node, read, place) => {
     if (isAlways(node, place)) return [0, 0];
@@ -528,7 +547,24 @@ export function readWays(src, allPlaces, nodes) {
   const keysAt = (list, read, seen) => list.map((place) => keyAt(place, read, seen)).join("|");
   const armsIn = (list) => list.flatMap((node) => node.arms.flatMap((arm) => [arm, ...armsIn(arm.nodes)]));
   const branchesOf = (place) => armsIn(place.nodes).filter((arm) => !isBlank(arm));
-  const canBeOn = (arm, place) => search(new Map(), (read) => isOn(arm, read, place), place.questions) !== null;
+  /** The answers that a branch and the ones around it ask for: a guess that saves the search in a long chain. */
+  const wantedBy = (arm) => {
+    const wanted = new Map();
+    const want = (tree, is) => {
+      if (tree.not) return want(tree.not, !is);
+      if (!tree.fact) return (tree.all ?? tree.any ?? []).forEach((t) => want(t, is));
+      const { of, lit, op } = tree.fact;
+      if (!wanted.has(of)) for (const v of valuesToTry(of, op === "truth" ? [] : [lit])) if (holds({ ...tree.fact, is }, v)) return wanted.set(of, v);
+    };
+    for (; arm; arm = arm.up) want(treeOf(arm), true);
+    return wanted;
+  };
+  const canBeOn = (arm, place) => {
+    // So far down a chain every answer costs a read of all branches before it: taken as possible, like a search that gives up.
+    for (let a = arm; a; a = a.up) if (a.index > MAX_ARMS) return true;
+    const test = (read) => isOn(arm, read, place);
+    return Boolean(search(wantedBy(arm), test, place.questions)) || search(new Map(), test, place.questions) !== null;
+  };
 
   // Under conditions that never hold together, as far as they could be read: judged as if it was there.
   for (const place of places) if (place.up && !canBeOn(place.up, place)) place.up = null;
