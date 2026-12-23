@@ -598,6 +598,7 @@ function cssStateProps(subjects, css, own = null) {
   const ringProps = new Set();
   let hasState = false;
   const decls = own ? [...own.fixed].map((t) => [twCoreProp(splitTwTokenParts(t).core), t]) : [];
+  const classes = own ? [...own.fixed, ...own.switched] : [];
   const fixedValues = new Set();
   // A state rule that may match one of the elements and changes a property that `isListed` does not know.
   const perhaps = [];
@@ -629,6 +630,7 @@ function cssStateProps(subjects, css, own = null) {
       if (!isState) applied.push(...[...body.matchAll(/@apply\s+([^;]*)/g)].flatMap((m) => m[1].split(/\s+/)));
     }
     decls.push(...applied.map((t) => [twCoreProp(splitTwTokenParts(t).core), t]));
+    classes.push(...applied, ...(own ? [] : [...el.fixed, ...el.switched]));
     // Tailwind classes of the same element (`class="card hover:blur-sm"`), or of an `@apply` in its rules.
     if (!own) {
       const isStyled = (c) => css.index.has(`.${c}`);
@@ -638,10 +640,13 @@ function cssStateProps(subjects, css, own = null) {
       for (const p of tw.props) props.add(p);
     }
   }
-  if (decls.some(([, v]) => /\ballow-discrete\b|(?:^|:)transition-discrete$/.test(v))) return { reason: `allow-discrete also animates display and overlay, which no list of the usual properties contains; ${BY_HAND}` };
+  if (decls.some(([, v]) => /\ballow-discrete\b/.test(v)) || classes.some((t) => splitTwTokenParts(t).core === "transition-discrete")) return { reason: `allow-discrete also animates display and overlay, which no list of the usual properties contains; ${BY_HAND}` };
   // `transition-duration: .3s, 1s` goes over the property list in turn: with one name in it, only the first value counts.
-  const perProperty = decls.find(([p, v]) => /^transition-(?:duration|delay|timing-function)$/.test(p) && splitTopLevelCommas(v).length > 1);
-  if (perProperty) return { reason: `${perProperty[0]} has more than one value, which would go to the listed properties in turn; ${BY_HAND}` };
+  const isList = (v) => splitTopLevelCommas(v).length > 1 || [...v.matchAll(/--[\w-]+/g)].some(([name]) => css.listVars().has(name));
+  const perProperty =
+    decls.find(([p, v]) => /^transition-(?:duration|delay|timing-function)$/.test(p) && isList(v))?.[0] ??
+    classes.find((t) => isList(/^(?:(?:duration|delay|ease)-(?:\[([^]*)\]|\(([^]*)\))|\[transition-(?:duration|delay|timing-function):([^]*)\])$/.exec(splitTwTokenParts(t).core)?.slice(1).find(Boolean) ?? ""));
+  if (perProperty) return { reason: `${perProperty} has more than one value, which would go to the listed properties in turn; ${BY_HAND}` };
   const layoutProp = [...props].find((p) => /^(?:width|height|top|left)$/.test(p));
   if (layoutProp) return { reason: `a state rule changes ${layoutProp}, which should not be animated; fix by hand` };
   const covered = new Set([...(own ? TW_DEFAULT_PROPS : transitionPropList(props)), ...props, "background", "background-color"]);
@@ -865,10 +870,12 @@ function scriptStylesIn(text, rel) {
 
 /**
  * What the files of the project show: their CSS rules by branch (`entries`), what those name (`index`), what the markup
- * says about an element (`elementOf`) and the classes that scripts switch (`toggled`).
+ * says about an element (`elementOf`) and the classes that scripts switch (`toggled`). `planned`: the new text of the files
+ * that this run changes, by real path.
  */
-function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
-  const blocks = [...externalCssBlocks];
+function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned = new Map()) {
+  const textOf = (full, raw) => (planned.size > 0 && planned.get(canonPathSimple(full))) || raw;
+  const blocks = planned.size === 0 ? [...externalCssBlocks] : externalCssBlocks.filter((b) => !planned.has(canonPathSimple(b.source)));
   const markup = [];
   const scriptStyles = [];
   const seen = new Set();
@@ -876,7 +883,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
   const read = (full, raw, rel) => {
     seen.add(full);
     if (/\.(?:css|scss|pcss|postcss|less)$/i.test(full)) {
-      blocks.push(...extractCssRuleBlocks(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true })));
+      blocks.push(...extractCssRuleBlocks(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true }))));
       return;
     }
     const opts = markupOptsFor(full);
@@ -886,7 +893,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
       const chars = text.split("");
       for (const blk of extractRealStyleBlocks(text, null, opts)) {
         if (/\slang\s*=\s*["']?(?:sass|styl)/i.test(raw.slice(blk.openStart, blk.openEnd))) unread ??= `a <style> of ${rel} is not read`;
-        blocks.push(...extractCssRuleBlocks(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text));
+        blocks.push(...extractCssRuleBlocks(blankCdo(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text)));
         maskRangePreservingLines(chars, blk.bodyStart, blk.bodyEnd);
       }
       text = chars.join("");
@@ -895,14 +902,14 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
   };
   const incomplete = visitProjectTexts(target, (full, raw, rel) => {
     if (/\.(?:sass|styl|stylus)$/i.test(rel)) unread ??= `${rel} is not read`;
-    if (!NO_SCRIPT_EXT_RE.test(rel) || /\.(?:css|scss|pcss|postcss|less)$/i.test(rel)) if (!TEST_FILE_RE.test(rel)) read(full, raw, rel);
+    if (!NO_SCRIPT_EXT_RE.test(rel) || /\.(?:css|scss|pcss|postcss|less)$/i.test(rel)) if (!TEST_FILE_RE.test(rel)) read(full, textOf(full, raw), rel);
   });
   unread ??= incomplete;
   for (const { full } of uiFiles) {
     try {
       if (seen.has(full) || (maxFileBytes > 0 && statSync(full).size > maxFileBytes)) continue;
       const raw = decodeSourceBytes(readFileSync(full));
-      if (raw !== null) read(full, raw, full);
+      if (raw !== null) read(full, textOf(full, raw), full);
     } catch {
       // The scan reports a file that cannot be read.
     }
@@ -1007,6 +1014,16 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
     }
     return out;
   });
+  /** The custom properties with more than one value between commas (`--d: .2s, .3s`), also through another one. */
+  const listVars = memo(() => {
+    const custom = entries.flatMap((e) => e.declared.custom);
+    const out = new Set(custom.filter(([, value]) => splitTopLevelCommas(value).length > 1).map(([name]) => name));
+    for (let size = -1; size !== out.size; ) {
+      size = out.size;
+      for (const [name, value] of custom) if ([...value.matchAll(/--[\w-]+/g)].some((m) => out.has(m[0]))) out.add(name);
+    }
+    return out;
+  });
   /** The Tailwind classes of any element, also in a constant, that count in a state only. */
   const twStateTokens = memo(() => {
     const out = new Map(switchedUtilities);
@@ -1025,6 +1042,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target) {
     scriptStyles,
     canGet,
     changedVars,
+    listVars,
     stateRules,
     rulesNaming,
     inheritedTwStates: memo(() => twStateTokens().flatMap((t) => (twInheritedProp(t.tok) ? [{ ...t, prop: twInheritedProp(t.tok) }] : []))),
@@ -2889,7 +2907,8 @@ function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
     }
     return [attrStart, wsRightEnd];
   }
-  if (wsLeftStart < attrStart) {
+  // Of `type=text autofocus/>` and `a autofocus={true}b` the space stays: what follows must not become a part of what is before.
+  if (wsLeftStart < attrStart && /[\s>]/.test(raw[attrEnd] ?? " ")) {
     return [wsLeftStart, attrEnd];
   }
   return [attrStart, wsRightEnd];
@@ -2911,11 +2930,14 @@ const EDITED_STYLE_LANGS = ["css", "scss", "postcss", "pcss"];
 const styleLangOf = (raw, blk, markupOpts) => (blk.isJsxStyle || blk.isDangerousHtml ? "css" : extractStyleOpenTagLang(raw.slice(blk.openStart, blk.openEnd), markupOpts));
 
 /** A `<style>` block as the text that the CSS readers get, with the map back to the file. */
+/** The CSS with `<!--` and `-->` before a selector as spaces: in a style sheet these two mean nothing. */
+const blankCdo = (css) => (/<!--|-->/.test(css) ? css.replace(/(^|[;}])((?:\s*(?:<!--|-->))+)/g, (all, end, marks) => end + marks.replace(/[^\s]/g, " ")) : css);
+
 function styleSliceOf(blk) {
   const jsxStyleTrim = blk.isJsxStyle ? blk.text.replace(/^\s*\{\s*/, "") : "";
   const cleanedMap = cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle);
   return {
-    text: cleanedMap.text,
+    text: blankCdo(cleanedMap.text),
     rawStarts: cleanedMap.rawStarts,
     rawEnds: cleanedMap.rawEnds,
     baseOffset: blk.bodyStart,
@@ -2962,8 +2984,10 @@ function cssItems(css) {
 }
 
 const UNQUOTED_URL_RE = /url\(\s*(?!["'\s])[^)\n]*\)/iy;
-const plainBranches = (sel) => splitTopLevelCommas(stripHoverGuard(sel).replace(/(?<!\\):focus:not\(:focus-visible\)/gi, ":focus")).map(normSelector);
-const focusKey = (branch) => branch.replace(/(?<!\\):focus(?:-visible)?(?![\w-])/gi, "");
+/** The branches of a selector without what DSAF inserts, with the names of pseudo-classes in one spelling (`:FOCUS`). */
+const plainBranches = (sel) =>
+  splitTopLevelCommas(stripHoverGuard(sel).replace(/(?<!\\):[\w-]+/g, (name) => name.toLowerCase()).replace(/(?<!\\):focus:not\(:focus-visible\)/g, ":focus")).map(normSelector);
+const focusKey = (branch) => branch.replace(/(?<!\\):focus(?:-visible)?(?![\w-])/g, "");
 const declPropOf = (item) => /^[\w-]+(?=\s*:)/.exec(item.text)?.[0].toLowerCase() ?? "";
 
 /**
@@ -3029,9 +3053,43 @@ function keepsWords(raw, edits) {
   });
 }
 
+const ATTRIBUTE_FIX_RULES = new Set(["dsaf/no-autoplay-unmuted", "dsaf/a11y-no-autofocus", "dsaf/a11y-positive-tabindex", "dsaf/a11y-html-has-lang"]);
+/**
+ * True when each tag of the planned text has the attributes that it had, with the edits made to that list: a covered
+ * attribute is gone, an inserted one is there, a changed value is changed. `tagsOf` reads the tags of a text.
+ */
+function keepsTags(raw, planned, edits, tagsOf) {
+  const [old, now] = [tagsOf(raw), tagsOf(planned)];
+  let first = 0;
+  return (
+    old.length === now.length &&
+    old.every((tag, k) => {
+      while (first < edits.length && edits[first].end < tag.start) first++;
+      let at = first;
+      const expected = [tag.name];
+      // A class in a spread (`{...{ className: "a" }}`) is no attribute; keepsWords() has checked it.
+      const insert = (ed) => ATTRIBUTE_FIX_RULES.has(ed.ruleId) && expected.push(...ed.replacement.split(/\s+/).filter(Boolean));
+      for (const attr of tag.attrs) {
+        while (edits[at]?.end <= attr.start) insert(edits[at++]);
+        let text = "";
+        let from = attr.start;
+        for (; edits[at]?.start < attr.end; at++) {
+          text += tag.text.slice(from - tag.start, Math.max(from, edits[at].start) - tag.start) + edits[at].replacement;
+          from = Math.max(from, edits[at].end);
+        }
+        text += tag.text.slice(from - tag.start, attr.end - tag.start);
+        // Of `autofocus=autofocus/` in HTML the slash is left, which then ends the tag.
+        if (text && text !== "/") expected.push(text);
+      }
+      while (edits[at]?.start <= tag.end) insert(edits[at++]);
+      return JSON.stringify(expected) === JSON.stringify([now[k].name, ...now[k].attrs.map((a) => now[k].text.slice(a.start - now[k].start, a.end - now[k].start))]);
+    })
+  );
+}
+
 const BROKEN_PLAN_REASON = "the planned text would lose or change a rule that no patch names, so nothing in this file is changed; fix by hand";
-/** Whether the planned text differs from the file only where its patches say. `slicesOf` reads the styles of a text. */
-function isFaithfulPlan(raw, planned, applied, slicesOf) {
+/** Whether the planned text differs from the file only where its patches say. `slicesOf` reads the styles of a text, `tagsOf` its tags. */
+function isFaithfulPlan(raw, planned, applied, slicesOf, tagsOf = () => []) {
   const [old, now] = [slicesOf(raw), slicesOf(planned)];
   const inStyle = new Set();
   return (
@@ -3045,7 +3103,8 @@ function isFaithfulPlan(raw, planned, applied, slicesOf) {
         return own.some((ed) => (ed.end > ed.start ? ed.start <= end && ed.end > start : ed.start >= start && ed.start <= end));
       }, own.filter((ed) => ed.replacement.includes("{")).map((ed) => plainBranches(ed.replacement.split("{")[0]).join()));
     }) &&
-    keepsWords(raw, applied.filter((ed) => !inStyle.has(ed)))
+    keepsWords(raw, applied.filter((ed) => !inStyle.has(ed) && !ATTRIBUTE_FIX_RULES.has(ed.ruleId))) &&
+    (!applied.some((ed) => ATTRIBUTE_FIX_RULES.has(ed.ruleId)) || keepsTags(raw, planned, applied, tagsOf))
   );
 }
 
@@ -3119,7 +3178,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const cssSlices = [];
   const styleRanges = [];
   if (isStyle) {
-    cssSlices.push({ text: cleanComments, baseOffset: 0, isScoped: false });
+    cssSlices.push({ text: blankCdo(cleanComments), baseOffset: 0, isScoped: false });
   } else {
     for (const blk of extractRealStyleBlocks(cleanComments, null, markupOpts)) {
       const styleLang = styleLangOf(raw, blk, markupOpts);
@@ -3144,6 +3203,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     nonStyleClean = nChars.join("");
   }
 
+  const allowsJsx = !isStyle && !/\.m?ts$/i.test(absFile) && (!markupOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
   const transLines = lineSet("dsaf/no-transition-all");
   const outLines = lineSet("dsaf/no-outline-none-naked");
   const videoLines = lineSet("dsaf/no-autoplay-unmuted");
@@ -4356,13 +4416,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
     if (autoFocusLines.size > 0 || posTabLines.size > 0 || htmlLangLines.size > 0) {
       const isHtmlDocFile = /\.html?$/i.test(absFile);
-      const allowJsxForFile =
-        !/\.m?ts$/i.test(absFile) &&
-        (!markupOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
       const a11yMarkupCtx = scanMarkupContexts(nonStyleClean, markupOpts);
       const openTagsSorted = [...(a11yMarkupCtx?.openTags || [])].sort((a, b) => a.start - b.start);
       const transientTagStarts =
-        autoFocusLines.size > 0 ? collectTransientSurfaceTagStarts(nonStyleClean, a11yMarkupCtx, absFile, allowJsxForFile) : null;
+        autoFocusLines.size > 0 ? collectTransientSurfaceTagStarts(nonStyleClean, a11yMarkupCtx, absFile, allowsJsx) : null;
       const rawScriptRanges = [];
       for (const ot of openTagsSorted) {
         if (ot.tag === "script" && !ot.selfClosing && !/\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(nonStyleClean.slice(ot.start, ot.end))) {
@@ -4375,7 +4432,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       const inRawScript = (pos) => rawScriptRanges.some(([s, e]) => pos >= s && pos < e);
       for (const tagObj of openTagsSorted) {
         if (tagObj.tag === "" || inRawScript(tagObj.start)) continue;
-        const parsed = parseMarkupTagAttrsForFix(nonStyleClean, tagObj, allowJsxForFile);
+        const parsed = parseMarkupTagAttrsForFix(nonStyleClean, tagObj, allowsJsx);
 
         if (autoFocusLines.size > 0 && !transientTagStarts?.has(tagObj.start)) {
           // Every copy: with one of two left, the control still takes the focus.
@@ -4566,13 +4623,31 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       if (ed.ruleId === "dsaf/no-outline-none-naked") ed.replacement = ed.replacement.replaceAll("outline: 2px solid var(--focus, currentColor)", "outline: 2px solid currentColor");
     }
   }
+  // The token scan leaves out a bundle of a few long lines (audit-tokens.mjs). It must still be one after this run.
+  if (raw.length > 100_000 && raw.split("\n").length < 5) for (const ed of edits) ed.replacement = ed.replacement.replace(/\s*\n\s*/g, " ");
   const { content: newContent, applied, droppedOverlap } = applyReplacements(raw, edits);
   const slicesOf = (text) => {
     const clean = maskCommentPositions(text, isStyle ? { filePath: absFile, allowJsx: false, isCssOnly: true } : markupOpts);
-    if (isStyle) return [{ text: clean, baseOffset: 0 }];
+    if (isStyle) return [{ text: blankCdo(clean), baseOffset: 0 }];
     return extractRealStyleBlocks(clean, null, markupOpts).filter((blk) => EDITED_STYLE_LANGS.includes(styleLangOf(text, blk, markupOpts))).map(styleSliceOf);
   };
-  if (!isFaithfulPlan(raw, newContent, applied, slicesOf)) {
+  const tagsOf = (text) => {
+    const clean = maskCommentPositions(text, markupOpts || {});
+    const chars = clean.split("");
+    for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) maskRangePreservingLines(chars, blk.openStart, blk.closeEnd);
+    const markup = chars.join("");
+    return [...(scanMarkupContexts(markup, markupOpts)?.openTags || [])]
+      .sort((a, b) => a.start - b.start)
+      .map((t) => ({
+        start: t.start,
+        end: t.end,
+        name: t.rawTag,
+        text: markup.slice(t.start, t.end),
+        // A value without quotes ends at a space or `>`, so it takes a `/` with it.
+        attrs: parseMarkupTagAttrsForFix(markup, t, allowsJsx).attrs.map((a) => ({ start: a.attrStart, end: a.kind === "string" && a.valStart !== null && !/["']/.test(markup[a.valStart - 1]) ? a.valStart + /^[^\s>]*/.exec(markup.slice(a.valStart, t.end))[0].length : a.attrEnd })),
+      }));
+  };
+  if (!isFaithfulPlan(raw, newContent, applied, slicesOf, tagsOf)) {
     const dropped = applied.map(({ ruleId, line }) => ({ ruleId, line, reason: BROKEN_PLAN_REASON }));
     return { file: absFile, rel: relDisplay, patchCount: 0, patches: [], skipped: [...skipped, ...dropped, ...tokenSkipped], changed: false, newContent: raw };
   }
@@ -5036,81 +5111,102 @@ export function planFloorFixes(target = ".", options = {}) {
     }
   }
 
-  const targetCss = memo(() => readTargetCss(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000, absTarget));
   const focusVarIsColor = memo(() => isFocusVarColor(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000));
-  const filePlans = [];
-  const protectedSkipped = [];
-  const manualSkipped = [];
+  let filePlans;
+  let protectedSkipped;
+  let manualSkipped;
 
   const targetIsDir = existsSync(absTarget) && statSync(absTarget).isDirectory();
   const rootCheckBase = targetIsDir ? absTarget : dirname(absTarget);
 
-  for (const [relOrPath, findings] of findingsByFile.entries()) {
-    const absFile = absByRel.get(relOrPath) || resolve(relOrPath);
-    let lst = null;
-    try {
-      lst = lstatSync(absFile);
-    } catch {
-      continue;
-    }
-    if (!existsSync(absFile) || !statSync(absFile).isFile()) continue;
-    const realFile = canonPathSimple(absFile);
-    const escapesTargetRoot = targetIsDir && !isWithinRootDir(rootCheckBase, realFile);
-    const traversesSymlink = lst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, absFile));
-    const checkProtect = (cand) =>
-      !options.ignoreProtected &&
-      [...rootContexts, ...getRulesContextsForDir(dirname(cand))].some((ctx) => isProtectedPath(cand, ctx));
-    const isProtected = checkProtect(absFile) || checkProtect(realFile);
-    if (isProtected || escapesTargetRoot || traversesSymlink) {
-      const reason = isProtected
-        ? "protectedFiles match in .dsaf/rules.json"
-        : escapesTargetRoot
-        ? "symlink target escapes target root"
-        : "refusing to modify file via symlink";
-      protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason });
-      continue;
-    }
-    if (targetIsDir && !isWithinRootDir(absTarget, absFile)) {
-      protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
-      continue;
-    }
-    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, {
-      allowNear: Boolean(options.allowNear),
-      lang,
-      companionIndex: baseline.companionIndex,
-      config: options.config,
-      profile: options.profile,
-      ruleSet: options.ruleSet,
-      rtl: Boolean(options.rtl),
-      targetCss,
-      focusVarIsColor,
-    });
-    if (!plan) continue;
-    if (plan.changed && lst.nlink > 1) {
-      for (const p of plan.patches) manualSkipped.push({ file: relOrPath, line: p.line, ruleId: p.ruleId, reason: HARDLINK_SKIP_REASON });
-      continue;
-    }
-    if (plan.skipped.length > 0) {
-      const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
-      for (const s of plan.skipped) {
-        const entry = { file: relOrPath, ...s };
-        if (typeof s[postLineSym] === "number") {
-          Object.defineProperty(entry, postLineSym, {
-            value: s[postLineSym],
-            enumerable: false,
-            configurable: true,
-            writable: true,
-          });
+  // What a transition animates depends on the other rules, also on those that this run changes. So the plan is made again
+  // with the planned texts until they stay the same: a second run then reads the same rules and decides the same.
+  const planByFile = new Map();
+  const planFiles = (planned) => {
+    const targetCss = memo(() => readTargetCss(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000, absTarget, planned));
+    filePlans = [];
+    protectedSkipped = [];
+    manualSkipped = [];
+    for (const [relOrPath, findings] of findingsByFile.entries()) {
+      const absFile = absByRel.get(relOrPath) || resolve(relOrPath);
+      let lst = null;
+      try {
+        lst = lstatSync(absFile);
+      } catch {
+        continue;
+      }
+      if (!existsSync(absFile) || !statSync(absFile).isFile()) continue;
+      const realFile = canonPathSimple(absFile);
+      const escapesTargetRoot = targetIsDir && !isWithinRootDir(rootCheckBase, realFile);
+      const traversesSymlink = lst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, absFile));
+      const checkProtect = (cand) =>
+        !options.ignoreProtected &&
+        [...rootContexts, ...getRulesContextsForDir(dirname(cand))].some((ctx) => isProtectedPath(cand, ctx));
+      const isProtected = checkProtect(absFile) || checkProtect(realFile);
+      if (isProtected || escapesTargetRoot || traversesSymlink) {
+        const reason = isProtected
+          ? "protectedFiles match in .dsaf/rules.json"
+          : escapesTargetRoot
+          ? "symlink target escapes target root"
+          : "refusing to modify file via symlink";
+        protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason });
+        continue;
+      }
+      if (targetIsDir && !isWithinRootDir(absTarget, absFile)) {
+        protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
+        continue;
+      }
+      const isFinal = planByFile.has(relOrPath) && !findings.some((f) => f.ruleId === "dsaf/no-transition-all");
+      const plan = isFinal ? planByFile.get(relOrPath) : buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, {
+        allowNear: Boolean(options.allowNear),
+        lang,
+        companionIndex: baseline.companionIndex,
+        config: options.config,
+        profile: options.profile,
+        ruleSet: options.ruleSet,
+        rtl: Boolean(options.rtl),
+        targetCss,
+        focusVarIsColor,
+      });
+      planByFile.set(relOrPath, plan);
+      if (!plan) continue;
+      if (plan.changed && lst.nlink > 1) {
+        for (const p of plan.patches) manualSkipped.push({ file: relOrPath, line: p.line, ruleId: p.ruleId, reason: HARDLINK_SKIP_REASON });
+        continue;
+      }
+      if (plan.skipped.length > 0) {
+        const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
+        for (const s of plan.skipped) {
+          const entry = { file: relOrPath, ...s };
+          if (typeof s[postLineSym] === "number") {
+            Object.defineProperty(entry, postLineSym, {
+              value: s[postLineSym],
+              enumerable: false,
+              configurable: true,
+              writable: true,
+            });
+          }
+          manualSkipped.push(entry);
         }
-        manualSkipped.push(entry);
+      }
+      if (plan.changed) {
+        if (filePlans.length < maxFiles) {
+          filePlans.push(plan);
+        } else {
+          manualSkipped.push({ file: relOrPath, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
+        }
       }
     }
-    if (plan.changed) {
-      if (filePlans.length < maxFiles) {
-        filePlans.push(plan);
-      } else {
-        manualSkipped.push({ file: relOrPath, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
-      }
+  };
+  const plannedTexts = () => new Map(filePlans.map((p) => [canonPathSimple(p.file), p.newContent.replace(/^\ufeff/, "")]));
+  planFiles(new Map());
+  if ([...findingsByFile.values()].flat().some((f) => f.ruleId === "dsaf/no-transition-all" && (!ruleFilter || ruleFilter.has(f.ruleId)))) {
+    let texts = new Map();
+    for (let round = 0; round < 4; round++) {
+      const now = plannedTexts();
+      if (now.size === texts.size && [...now].every(([file, text]) => texts.get(file) === text)) break;
+      texts = now;
+      planFiles(texts);
     }
   }
 

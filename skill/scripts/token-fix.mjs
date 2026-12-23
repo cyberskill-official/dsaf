@@ -568,7 +568,7 @@ const KEPT_FUNCTIONS = [
 const KIND_OF_WORD = new Map(
   Object.entries({
     c: "~c", l: "~l ~0", d: "~d", p: "~p", u: "~u", f: "~f", "/": "/",
-    t: "thin medium thick", s: "dotted dashed solid double", g: "hidden groove ridge outset", w: "wavy", i: "inset", n: "none",
+    t: "thin medium thick", s: "dotted dashed solid double", g: "groove ridge outset", y: "hidden", w: "wavy", i: "inset", n: "none",
     h: "left right", v: "top bottom", m: "center", r: "repeat no-repeat", x: "repeat-x repeat-y", o: "scroll fixed local", b: "border-box padding-box content-box", a: "auto", z: "cover contain",
     1: "underline", 2: "overline", 3: "line-through",
   }).flatMap(([kind, words]) => words.split(" ").map((word) => [word, kind]))
@@ -582,7 +582,8 @@ const KEPT_VALUES = [
   [/^border-(?:inline|block)-color$/, /^cc?$/],
   [/^scrollbar-color$/, /^cc$/],
   [/(?:^|-)color$|^(?:fill|stroke)$/, /^c$/],
-  [/^(?:border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?|outline|column-rule)$/, once("(?!.*[lt].*[lt]|.*[sgin].*[sgin])[cltsgin]")],
+  [/^(?:border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?|column-rule)$/, once("(?!.*[lt].*[lt]|.*[sgyin].*[sgyin])[cltsgyin]")],
+  [/^outline$/, once("(?!.*[lt].*[lt]|.*[sgin].*[sgin])[cltsgin]")],
   [/^text-decoration$/, once("(?!.*[sw].*[sw]|.*[123][^123]+[123])[clsw123]")],
   [/^text-stroke$/, /^(?:c[lt]?|[lt]c?)$/],
   [/^(?:backdrop-)?filter$/, /^f+$/],
@@ -1178,7 +1179,8 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
  *   literal, file, style                the literal to replace, the file it is in and the number of its <style> element
  *                                       (undefined in a stylesheet, or before the position is known)
  *   defsOf(name) -> [{ value, scope, file, style, isLimited }]  CSS custom-property definitions found in stylesheets and
- *                                       <style> elements (`isLimited`: the element has a media or is in a <template>)
+ *                                       <style> elements (`isLimited`: the element has a media or is in a <template>,
+ *                                       `isConditional`: a template or a component writes it only under a condition)
  *   dtcgModesOf(path) -> number         distinct values a DTCG token has across modes
  *   isStaticColor(value) -> boolean, sameColor(a, b) -> boolean
  *   themePrefixed                       a Tailwind v4 `prefix(tw)` renames the `@theme` variables
@@ -1232,6 +1234,7 @@ function tokenDefinitionVerdict({ token, literal, isSamePlace, def, isStaticColo
     const shownScope = String(def.scope || "").split("\u0001").join(" > ") || "(top level)";
     return { safe: false, token, reason: `${token} is defined only under \`${shownScope}\`, not :root` };
   }
+  if (def.isConditional) return { safe: false, token, reason: `${token} is defined only under a condition in ${def.file || "a template"}, so it may not be there` };
   // Svelte adds its scoping class to `html`, so the rule matches nothing; it leaves `:root` alone.
   if (/\.svelte$/i.test(def.file || "") && /(?:^|[,\u0001])\s*html\s*(?:,|$)/i.test(def.scope)) {
     return { safe: false, token, reason: `${token} is defined under html in a Svelte style block, which does not reach the page` };
@@ -1341,7 +1344,7 @@ function withoutComments(raw, file) {
 }
 
 const TS_FILE_RE = /\.[cm]?tsx?$/i;
-const TYPE_STATEMENT_RE = /(?<![\w$.])(?:(declare\s+(?:module\s+["'][^"'\n]*["']|global|(?:module|namespace)\s+[\w.$]+)\s*|(?:declare\s+)?interface\s+[\w$]+[^{};=]{0,500})(?=\{)|(?:declare\s+)?type\s+[\w$]+\s*(?:<(?:[^={}]|=(?!>)){0,500}>\s*)?=|declare\s+(?:abstract\s+)?(?:const|let|var|function|class|enum)\b)/g;
+const TYPE_STATEMENT_RE = /(?<![\w$.])(?:(declare\s+(?:module\s+["'][^"'\n]*["']|global|(?:module|namespace)\s+[\w.$]+)\s*|(?:declare\s+)?interface\s+[\w$]+[^{};=]{0,500})(?=\{)|(?:declare\s+)?type\s+[\w$]+\s*(?:<(?:[^={}]|=(?!>)){0,500}?>\s*)?=|declare\s+(?:abstract\s+)?(?:const|let|var|function|class|enum)\b)/g;
 /** The end of the type that starts at `at`: a `;` or the end of a line that the next one does not continue. `at` when there is none. */
 function typeEnd(text, at) {
   let depth = 0;
@@ -1356,17 +1359,47 @@ function typeEnd(text, at) {
   }
   return depth === 0 ? text.length : at;
 }
-/** True for a `"--x"` or `` `--${k}` `` that only a type can contain, by what is next to it. */
+const STRING_SRC = String.raw`(?:"[^"\\\n]*"|'[^'\\\n]*'|\x60[^\x60\\\n]*\x60)`;
+// The operands before the last one of a union: `"--a" | Foo[] |`, also with a `|` in front of the first.
+const UNION_HEAD_RE = new RegExp(String.raw`(?:(?:${STRING_SRC}|[\w$.]+)(?:\[\])*\s*)?[|&]$`);
+const UNION_TAIL_RE = new RegExp(String.raw`^(?:\[\])*\s*[|&]\s*(?:${STRING_SRC}|[\w$.]+)`);
+// What only stands before a type: `x as`, `x satisfies`, `<T extends`, `let x:`, `x?:`, `[key:`, `[K in`, `(x:`, `(a: A, x:`, `({ a }:`.
+const TYPE_BEFORE_RE =
+  /(?:(?<![\w$.])(?:as|satisfies|extends)|(?<![\w$.])(?:const|let|var)\s+[\w$]+\s*!?\s*:|[\w$"'`\]]\s*\?\s*:|\[\s*[\w$]+\s*(?::|\sin)|\(\s*(?:[^(){}?"'`]*,\s*)?(?:(?:public|private|protected|readonly)\s+)*[\w$]+\s*:|\(\s*\{[^{}()?"'`]*\}\s*:)$/;
+const TYPE_MEMBER_RE = /(?:[{;,]|(?:^|[{;,])\s*(?:readonly\s+)?(?:[\w$]+|"[^"\n]*"|'[^'\n]*'|\[[^[\]]*\])\s*\??\s*:)$/;
+/** True when the text `before` something shows that it is a type: what stands before a type only, or a member of a type `{ … }`. */
+function isTypePosition(before) {
+  let text = before.trimEnd();
+  for (let depth = 0; depth < 4; depth++) {
+    for (let head; (head = UNION_HEAD_RE.exec(text)) && !/(?:\|\||&&)$/.test(text); ) text = text.slice(0, head.index).trimEnd();
+    if (TYPE_BEFORE_RE.test(text) || (depth > 0 && /[\w$]<$/.test(text))) return true;
+    if (!TYPE_MEMBER_RE.test(text)) return false;
+    let open = 0;
+    let at = text.length - 1;
+    for (; at >= 0 && open >= 0; at--) if (/[)\]}]/.test(text[at])) open++;
+      else if (/[([{]/.test(text[at])) open--;
+    if (open >= 0 || text[at + 1] !== "{") return false;
+    text = text.slice(0, at + 1).trimEnd();
+  }
+  return false;
+}
+/**
+ * True for a `"--x"` or `` `--${k}` `` that is part of a type. Only what stands around a type counts (an annotation, `as`, a
+ * type argument, a member of an object type), not how the text after it looks. In doubt it is a value.
+ */
 function isTypeLiteral(text, start, end) {
-  const [before, after] = [text.slice(Math.max(0, start - 300), start).trimEnd(), text.slice(end, end + 80).trimStart()];
-  // `"--a" | "--b"`, `as "--a"`, `[key: "--a"]:`, `[K in "--a"]:`, `const x: "--a" =`.
-  if (/(?:^|[^|])\|$|(?:^|[^&])&$|\b(?:as|satisfies|extends|keyof)$|\[\s*[\w$]+\s*(?::|\sin)$|\b(?:const|let|var)\s+[\w$]+\s*:$|\?\s*:$/.test(before) || /^(?:\|(?!\|)|&(?!&))/.test(after)) return true;
-  // `"--a"?: string`, `"--a": string`.
-  if (/^\]?\s*(?:\?\s*:|:\s*(?:string|bigint|boolean|undefined|null|never|unknown|any)\s*(?:[;,}|&]|$)|:\s*number\s*[;|&])/.test(after)) return true;
-  // `(name: "--a")`, but not `cond ? (b) : "--a"`; `Record<"--a", string>`, but not `<Box name="--a">`.
-  if (/\(\s*(?:[^(){}`"']*,\s*)?(?:(?:public|private|protected|readonly)\s+)*[\w$]+\s*:$/.test(before) && !/\([^()]*\?[^()]*:$/.test(before)) return true;
-  if (/\)\s*:$/.test(before) && /^(?:=>|\{)/.test(after)) return true;
-  return /[\w$]<(?:[^<>=(){}"'`]*,)?$/.test(before);
+  const before = text.slice(Math.max(0, start - 400), start);
+  let after = text.slice(end, end + 200).trimStart();
+  // `"--a"?: string`
+  if (/^\]?\s*\?\s*:/.test(after)) return true;
+  for (let tail; (tail = UNION_TAIL_RE.exec(after)); ) after = after.slice(tail[0].length).trimStart();
+  // The name of a key or an argument that is only cast: `[k as "--a"]: v`, `set(k as "--a", v)`.
+  if (/\bas\s*$/.test(before) && /^(?:\]\s*:|,)/.test(after)) return false;
+  // `f(): "--a" {`, `(): "--a" =>`
+  if (/\)\s*:\s*$/.test(before) && /^(?:=>|\{)/.test(after)) return true;
+  // `Record<"--a", string>`, `Map<K, "--a">`, but not `a < b, "--a"`.
+  if (/[\w$]<(?:[^<>=(){}?]*,)?\s*$/.test(before.replace(new RegExp(String.raw`(?:${STRING_SRC}\s*[|&]\s*)+$`), "")) && /^(?:,[^;(){}=]*)?>/.test(after)) return true;
+  return isTypePosition(before);
 }
 /** The text without its TypeScript types, at the same places: a type names a custom property but gives it no value. */
 function withoutTypes(text, file) {

@@ -21,7 +21,7 @@ import {
   evaluateCvdPaletteDistinctness,
   rgbHexString,
 } from "./audit-runtime.mjs";
-import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, templateConditionRanges, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { CSS_WIDE_KEYWORD_RE, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
@@ -66,6 +66,7 @@ import {
   blankCssCustomPropDeclsPreservingLines,
   blankStyledTemplateCustomPropsPreservingLines,
   cleanStyleBlockTextPreservingLines,
+  cleanStyleBlockTextWithMapPreservingLines,
   computeJsOuterStringSpans,
   computeMarkupJsOuterStringSpans,
   extractImportantStyleSurfacePreservingLines,
@@ -7773,7 +7774,7 @@ function isLimitedStyle(src, blk) {
   return depth.template > 0 || depth.noscript > 0;
 }
 
-function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, place = null) {
+function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null, place = null, isConditionalAt = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
   let quote = null;
@@ -7805,7 +7806,8 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       cssVarDefs.get(name).push(val);
       if (cssVarDefMeta) {
         if (!cssVarDefMeta.has(name)) cssVarDefMeta.set(name, []);
-        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001"), ...place });
+        const at = stmtStart + rawStmt.length - rawStmt.trimStart().length;
+        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001"), ...place, ...(isConditionalAt?.(at) ? { isConditional: true } : {}) });
       }
     } else if (isScss && stmt.startsWith("$")) {
       const colonIdx = stmt.indexOf(":");
@@ -8758,6 +8760,46 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
 
   finding.scaleClass = "novel";
   return "novel";
+}
+
+/** The blocks of Less rules and mixins with a guard (`:root when (@dark) { … }`), as `[start, end]`. The scan reads them without it. */
+function lessGuardRanges(src) {
+  const out = [];
+  let end = 0;
+  for (const m of src.matchAll(/\swhen\s*(?:not\b\s*)?(?:\(|default\b)(?:(?!\*\/)[^{};]){0,300}\{/g)) {
+    if (m.index < end) continue;
+    const open = m.index + m[0].length - 1;
+    const close = findBalancedDelimEndSimple(src, open, "{", "}");
+    end = close === -1 ? src.length : close;
+    out.push([open, end]);
+  }
+  return out;
+}
+
+/** The `${…}` of a JSX `<style>`: what an expression writes there may be missing. */
+function interpolationRanges(text) {
+  const out = [];
+  for (let at = text.indexOf("${"); at !== -1; at = text.indexOf("${", at)) {
+    const close = findBalancedDelimEndSimple(text, at + 1, "{", "}", true);
+    out.push([at, close === -1 ? text.length : close]);
+    at = out.at(-1)[1];
+  }
+  return out;
+}
+
+/** True when a component or a Svelte block renders a `<style>` element only under a condition or in a loop. */
+function isConditionalStyle(src, blk, file) {
+  const before = src.slice(0, blk.openStart);
+  if (/\.svelte$/i.test(file)) {
+    let depth = 0;
+    for (const m of before.matchAll(/\{\s*([#/])(?:if|each|await|key|snippet)\b/g)) depth += m[1] === "#" ? 1 : -1;
+    return depth > 0;
+  }
+  if (/\.(?:html?|vue)$/i.test(file)) return /\sv-(?:if|else|else-if|for)(?=[\s=>])/.test(src.slice(blk.openStart, blk.openEnd));
+  // `{dark && <style>`, `cond ? <style> : …`, `list.map((x) => <style>)`: from the `{` or the `return` that holds the element.
+  let at = before.length - 1;
+  for (let depth = 0; at >= 0 && depth >= 0; at--) depth += before[at] === "}" ? 1 : before[at] === "{" ? -1 : 0;
+  return /&&|\|\||\?|\.map\(/.test(before.slice(at + 2).split(/;|\breturn\b/).at(-1).replace(/<[a-z][^<>]*>/gi, ""));
 }
 
 function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, target, themePrefixed, absOfRel, readCodeText }) {
@@ -11268,6 +11310,7 @@ export function scanTarget(targetPath, options = {}) {
     if (typeof raw !== "string") continue;
     const isMdx = /\.mdx$/i.test(cf);
     const rawBeforeMdx = isMdx ? raw : null;
+    const lessGuards = /\.(?:less|vue|svelte|astro)$/i.test(cf) ? lessGuardRanges(raw) : [];
     const source = readSource(raw, cf);
     raw = source.text;
     const rel = st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf);
@@ -11300,6 +11343,9 @@ export function scanTarget(targetPath, options = {}) {
       hasCommentHint ? stripCommentsPreservingLines(source.rendered, isStyle ? { filePath: rel, allowJsx: false, isCssOnly: true } : markupOpts || {}) : source.rendered,
       cf
     );
+    // A definition between `{% if %}` and `{% endif %}` is not always there. The tags themselves are gone from commentFreeRaw.
+    const conditionRanges = /\{%|\{\{|<[%?]/.test(raw) && (isStyle || /\.html?$/.test(lowerCf)) ? templateConditionRanges(source.rendered) : lessGuards;
+    const isConditionalAt = (offset) => conditionRanges.some(([from, to]) => offset >= from && offset < to);
     let cachedMarkupSrc = null;
     let cachedMarkupCtx = null;
     const getMarkupCtx = (src) => {
@@ -11354,7 +11400,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasCssCustomPropHint || hasScssVarHint) {
-        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel });
+        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel }, isConditionalAt);
       }
       analyzeCssCensusChunk(commentFreeRaw, rel, { line: 1, column: 1 }, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
@@ -11409,9 +11455,11 @@ export function scanTarget(targetPath, options = {}) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
+          const interpolated = blk.isJsxStyle ? interpolationRanges(blk.text) : [];
+          const rawStarts = interpolated.length > 0 ? cleanStyleBlockTextWithMapPreservingLines(blk.text, true).rawStarts : null;
           // Vue compiles `:root` in a scoped block to `[data-v-...]:root`, which matches nothing: no global definition.
           const defText = blk.isScoped && /\.vue$/i.test(rel) ? `<style scoped>{${cleanBlkTxt}}` : cleanBlkTxt;
-          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel, style, isLimited: isLimitedStyle(commentFreeRaw, blk) });
+          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel, style, isLimited: isLimitedStyle(commentFreeRaw, blk), ...(isConditionalStyle(commentFreeRaw, blk, rel) ? { isConditional: true } : {}) }, (at) => isConditionalAt(blk.bodyStart + at) || interpolated.some(([from, to]) => (rawStarts?.[at] ?? at) >= from && (rawStarts?.[at] ?? at) < to));
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,

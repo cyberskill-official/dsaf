@@ -4271,6 +4271,8 @@ export function runSelfTest({
       "color: rgb(0 85 204 / 100%)",
       "border: 1px solid #0055cc",
       "border-left: 0 solid #0055cc",
+      "border: 1px hidden #0055cc",
+      "outline: 2px groove #0055cc",
       "border-color: #0055cc transparent",
       'background: url("a;}.png") no-repeat right 10px top 5px #0055cc',
       "background: linear-gradient(to bottom, #0055cc, transparent)",
@@ -4301,6 +4303,7 @@ export function runSelfTest({
       "border: 1 solid #0055cc",
       "border: -1px solid #0055cc",
       "border: 1px solid dashed #0055cc",
+      "outline: hidden #0055cc",
       "background: #0055cc, url(a.png)",
       "background: shiny #0055cc",
       "color: #333; color: #0055cc",
@@ -4413,6 +4416,243 @@ export function runSelfTest({
       const css = `:root { --brand: #0055cc; }\n${some(7, () => pick(["", "", "", "@media (hover:hover) { ", "@layer base { "]).replace(/^(.*)$/, (at) => at + rule() + (at ? " }" : ""))).join("\n")}\n`;
       const { after, reasons } = applyTo("r14-50", { "s.scss": css, "seen.html": '<nav><a class="btn">x</a></nav><div class="card"><form><button id="go" class="btn primary">x<i class="icon"></i></button><input></form></div>' }, strict);
       assert.ok(!reasons.some((r) => /the planned text/.test(r)), `R14-tokens-50: the plan is faithful: ${css}\n${after["s.scss"]}`);
+    }
+  });
+
+  // A name counts as a part of a type only by what stands around a type, not by how the text after it looks.
+  section("r14-tokens-51", () => {
+    const css = { "s.css": ":root { --brand: #0055cc; }\n.x { color: #0055cc; }\n" };
+    const isEdited = (text) => applyTo("r14-51", { ...css, "src/a.tsx": text }, { rules: ["hardcoded-color"] }).after["s.css"] !== css["s.css"];
+    for (const text of [
+      'const name = primary ? "--brand" : null;\nreturn <div style={name ? { [name]: value } : undefined}>x</div>;',
+      'const styles = { a: v ? "--brand" : undefined, b: 1 };',
+      'const styles = read(v ? "--brand" : undefined);',
+      'const styles = v ? "--brand" : string;',
+      'const styles = read(x, v ? y : "--brand");',
+      'const styles = read(v ? (y) : "--brand");',
+      'const styles = read(v ? { a } : "--brand");',
+      'const styles = read(a<b, "--brand");',
+      'const styles = read(a<b, { "--brand": v });',
+      'const styles = v ? { a: 1 } : { "--brand": string };',
+      'const styles = { [k as "--brand"]: v };',
+      'el.style.setProperty(k as "--brand", v);',
+      'const styles = ok\n  ? v\n  : "--brand";',
+      'class A { styles = v ? x : "--brand"; }',
+      'type A<T> = string\nconst styles = "--brand"\ntype B<T> = string\n',
+    ]) {
+      assert.equal(isEdited(text), false, `R14-tokens-51: value: ${text}`);
+    }
+    for (const text of [
+      'const v: "--brand" | "--x" = read(); const styles = v;',
+      'const v: { "--brand": string } = read(); const styles = v;',
+      'const v = read() as { "--x": number; "--brand": string }; const styles = v;',
+      'const v = read() satisfies "--brand"; const styles = v;',
+      'const v = useState<{ "--brand": string }>(); const styles = v;',
+      'const v = new Map<string, "--brand" | "--x">(); const styles = v;',
+      'function f(): "--brand" | "--x" { return read(); } const styles = 1;',
+      'function f(o: { a: { "--brand"?: string } }) { read(o); } const styles = 1;',
+      'function f({ a }: { a: "--brand" }) { read(a); } const styles = 1;',
+      'function f<T extends "--brand">(a: T) { read(a); } const styles = 1;',
+    ]) {
+      assert.equal(isEdited(text), true, `R14-tokens-51: type: ${text}`);
+    }
+  });
+
+  // Every fixable rule with every spelling: patched, and exactly to the expected text.
+  section("r14-tokens-52", () => {
+    const ring = (sel) => `\n${sel} { outline: 2px solid currentColor; outline-offset: 2px; }`;
+    const list = "color .2s, border-color .2s, box-shadow .2s, opacity .2s, transform .2s, background .2s";
+    const hover = ".x:hover{background:#eee}";
+    const root = ":root{--b:#0055cc;--t:tomato}";
+    const css = [
+      ["no-outline-none-naked", ".x:focus{outline:none}", `.x:focus:not(:focus-visible){outline:none}${ring(".x:focus-visible")}`],
+      ["no-outline-none-naked", ".x:FOCUS{OUTLINE:NONE}", `.x:focus:not(:focus-visible){OUTLINE:NONE}${ring(".x:focus-visible")}`],
+      ["no-outline-none-naked", ".x:Focus\n,\n.y:focus\n{\n outline : 0\n}", `.x:focus:not(:focus-visible), .y:focus:not(:focus-visible)\n{\n outline : 0\n}${ring(".x:focus-visible, .y:focus-visible")}`],
+      ["no-outline-none-naked", ".x:HOVER:FOCUS{outline:none}", `.x:HOVER:focus:not(:focus-visible){outline:none}${ring(".x:HOVER:focus-visible")}`],
+      ["no-outline-none-naked", "BUTTON:focus/* c */{outline:/* c */none}", `BUTTON:focus:not(:focus-visible)/* c */{outline:/* c */none}${ring("BUTTON:focus-visible")}`],
+      ["no-outline-none-naked", ".x:FOCUS-VISIBLE{outline:none}", ".x:FOCUS-VISIBLE{outline: 2px solid currentColor; outline-offset: 2px;}"],
+      ["no-outline-none-naked", ".X{Outline:None}", `.X{Outline:None}${ring(".X:focus-visible")}`],
+      ["no-transition-all", `.x{TRANSITION:ALL .2s}${hover}`, `.x{transition: ${list}}${hover}`],
+      ["no-transition-all", ".x{transition:all .2s!important}.x:HOVER{background:#eee}", `.x{transition: ${list} !important}.x:HOVER{background:#eee}`],
+      ["no-transition-all", `.x{transition:/* c */all .2s;color:red}${hover}`, `.x{transition: ${list} /* c */;color:red}${hover}`],
+      ["no-hover-on-disabled", "BUTTON:HOVER{background:#eee}BUTTON:DISABLED{opacity:.5}", `BUTTON:HOVER${GUARD}{background:#eee}BUTTON:DISABLED{opacity:.5}`],
+      ["disabled-cursor", "BUTTON:DISABLED{CURSOR:POINTER}", "BUTTON:DISABLED{CURSOR:default}"],
+      ["disabled-cursor", "button[disabled]{\ncursor\n:\n/* c */pointer!important\n}", "button[disabled]{\ncursor\n:\n/* c */default!important\n}"],
+      ["hardcoded-color", `${root}.x{COLOR:#0055CC!important}`, `${root}.x{COLOR:var(--b)!important}`],
+      ["hardcoded-color", `${root}.x{border:1px/**/solid/**/#0055cc}`, `${root}.x{border:1px/**/solid/**/var(--b)}`],
+      ["hardcoded-color", `${root}.x{color:\n#0055cc\n}`, `${root}.x{color:\nvar(--b)\n}`],
+      ["named-color", `${root}.x{COLOR:/* c */TOMATO}`, `${root}.x{COLOR:/* c */var(--t)}`],
+    ];
+    const removed = (name, value) => [
+      [`<input ${name}>`, "<input>"],
+      [`<INPUT ${name}/>`, "<INPUT />"],
+      [`<input ${name} />`, "<input />"],
+      [`<input required ${name}/>`, "<input required />"],
+      [`<input ${name} required/>`, "<input required/>"],
+      [`<input ${name} ${name}/>`, "<input />"],
+      [`<input type="text"${name}/>`, '<input type="text"/>'],
+      [`<input type="text"${name} required>`, '<input type="text"required>'],
+      [`<input ${name}=${value}/>`, "<input />"],
+      [`<input ${name}=${value}required/>`, "<input required/>"],
+      [`<input\n  required\n  ${name}\n/>`, "<input\n  required\n/>"],
+      [`<input\n  ${name}\n  required\n/>`, "<input\n  required\n/>"],
+      [`<input\trequired\t${name}\ttype="text">`, '<input\trequired\ttype="text">'],
+    ].map(([before, after]) => ["a11y-no-autofocus", before, after]);
+    const html = [
+      ...removed("autofocus", '""'),
+      ...removed("AutoFocus", "'true'"),
+      ["a11y-no-autofocus", "<input type=text autofocus/>", "<input type=text />"],
+      ["a11y-no-autofocus", "<input autofocus=autofocus/>", "<input />"],
+      ["a11y-positive-tabindex", '<b TABINDEX = "3"title="a">x</b>', '<b TABINDEX = "0"title="a">x</b>'],
+      ["a11y-positive-tabindex", "<b\n tabindex=\n'+3'/>", "<b\n tabindex=\n'0'/>"],
+      ["a11y-positive-tabindex", "<b tabindex=3>x</b>", "<b tabindex=0>x</b>"],
+      ["a11y-html-has-lang", "<HTML>", '<HTML lang="en">'],
+      ["a11y-html-has-lang", '<html\n class="a">', '<html lang="en"\n class="a">'],
+      ["a11y-html-has-lang", "<html LANG=''class=a>", "<html LANG='en'class=a>"],
+      ["a11y-html-has-lang", "<html class=a lang>", '<html class=a lang="en">'],
+      ["no-autoplay-unmuted", "<VIDEO AUTOPLAY></VIDEO>", "<VIDEO muted playsinline AUTOPLAY></VIDEO>"],
+      ["no-autoplay-unmuted", '<video\nautoplay=""controls></video>', '<video muted playsinline\nautoplay=""controls></video>'],
+    ];
+    const jsx = [
+      ...removed("autoFocus", "{true}"),
+      ["a11y-no-autofocus", "<input autoFocus{...p}/>", "<input {...p}/>"],
+      ["a11y-no-autofocus", "<input /* c */ autoFocus /* d */ required/>", "<input /* c */ /* d */ required/>"],
+      ["a11y-positive-tabindex", '<b tabIndex={ 3 }id="a"/>', '<b tabIndex={0}id="a"/>'],
+      ["no-autoplay-unmuted", "<video autoPlay/>", "<video muted playsInline autoPlay/>"],
+      ["no-outline-none-naked", '<button className="outline-none"id="a"/>', '<button className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2"id="a"/>'],
+      ["no-outline-none-naked", "<button className={cn('outline-none',a)}/>", "<button className={cn('outline-none focus-visible:ring-2 focus-visible:ring-offset-2',a)}/>"],
+      ["no-transition-all", "<button className={`transition-all\nhover:bg-red-500`}/>", "<button className={`transition\nhover:bg-red-500`}/>"],
+      ["disabled-cursor", '<button className="disabled:cursor-pointer"id="a"/>', '<button className="disabled:cursor-default"id="a"/>'],
+      ["focus-outline-keyboard-only", '<button className={cn("focus:ring-2",a)}/>', '<button className={cn("focus-visible:ring-2",a)}/>'],
+    ];
+    const page = (text) => `<!-- a -->\n${text}\n`;
+    for (const [file, cases, wrap] of [
+      ["a.css", css, (text) => `${text}\n`],
+      ["a.html", css, (text) => `<style>${text}</style>\n`],
+      ["a.html", html, page],
+      ["A.tsx", jsx, (text) => `export const A = (p) => <div>${text}</div>;\n`],
+    ]) {
+      for (const [rule, before, expected] of cases) {
+        const { after, reasons } = applyTo("r14-52", { [file]: wrap(before) }, { rules: [rule], lang: "en" });
+        assert.equal(after[file], wrap(expected), `R14-tokens-52: ${file} ${rule}: ${reasons}`);
+      }
+    }
+    // One such attribute does not stop the other patches of the file.
+    const { after } = applyTo("r14-52", { "A.tsx": 'export const A = () => <p><input autoFocus/><button className="outline-none">x</button></p>;\n' }, { profile: "strict" });
+    assert.match(after["A.tsx"], /<input \/><button className="outline-none focus-visible:ring-2/, "R14-tokens-52: both patches");
+    const spread = applyTo("r14-52", { "A.tsx": 'export const A = (p) => <p><input autoFocus/><button {...{ className: "outline-none" }} type="button">x</button></p>;\n' }, { profile: "strict" });
+    assert.match(spread.after["A.tsx"], /<input \/>/, `R14-tokens-52: a class in a spread: ${spread.reasons}`);
+    // The check itself: an attribute that is lost or joined to the next one is seen in any spelling.
+    const tagsOf = (text) => [...text.matchAll(/<(\w+)([^>]*)>/g)].map((m) => ({ start: m.index, end: m.index + m[0].length, name: m[1], text: m[0], attrs: [...m[2].matchAll(/[^\s"]+(?:"[^"]*")?/g)].map((a) => ({ start: m.index + 1 + m[1].length + a.index, end: m.index + 1 + m[1].length + a.index + a[0].length })) }));
+    const markup = '<input type=text autofocus required>';
+    const from = markup.indexOf("autofocus");
+    for (const [start, end, replacement, ok] of [[from - 1, from + 9, "", true], [from, from + 10, "", true], [from - 1, from + 10, "", false], [from - 1, from + 18, "", false], [6, 6, " muted", true], [6, 6, " muted a", true], [6, 6, "muted", false], [from, from + 9, "", true]]) {
+      const ed = { start, end, replacement, ruleId: "dsaf/a11y-no-autofocus" };
+      assert.equal(isFaithfulPlan(markup, markup.slice(0, start) + replacement + markup.slice(end), [ed], () => [], tagsOf), ok, `R14-tokens-52: ${JSON.stringify(ed)}`);
+    }
+  });
+
+  // The first run decides with the rules that it writes, so a second run finds nothing to change.
+  section("r14-tokens-53", () => {
+    const { after, reasons } = applyTo("r14-53", { "a.css": ".btn{transition:all .2s}\n.btn:hover{background:#eee}\na:focus-visible{outline:none}\n", "seen.html": '<a class="btn" href="/">x</a>\n' }, { profile: "strict" });
+    assert.match(after["a.css"], /^\.btn\{transition: color \.2s/, `R14-tokens-53: ${reasons}`);
+    // Also when the outline is in another file.
+    const two = applyTo("r14-53", { "a.css": ".btn{transition:all .2s}\n.btn:hover{background:#eee}\n", "z.css": ".btn:focus-visible{outline:none}\n" }, { profile: "strict" });
+    assert.match(two.after["a.css"], /^\.btn\{transition: color \.2s/, `R14-tokens-53: ${two.reasons}`);
+    // The token scan leaves out a bundle of a few long lines; a focus ring must not make it readable for the next run.
+    const bundle = `:root{--b:#0055cc}${Array.from({ length: 2000 }, (_, i) => `.a${i}{padding:${i}px;color:#0055cc;margin:1px 2px 3px 4px}`).join("")}${Array.from({ length: 6 }, (_, i) => `.f${i}:focus{outline:none}`).join("")}`;
+    assert.ok(bundle.length > 100_000);
+    const min = applyTo("r14-53", { "a.css": bundle }, { profile: "strict" }).after["a.css"];
+    assert.ok(min.includes(".f0:focus:not(:focus-visible){outline:none} .f0:focus-visible { outline: 2px") && !min.includes("\n") && !min.includes("var(--b)"), "R14-tokens-53: a bundle stays one line");
+  });
+
+  // Durations of Tailwind classes and custom properties count like those of a declaration.
+  section("r14-tokens-54", () => {
+    const tag = (classes, css = "") => ({ "a.html": `<style>${css}</style><button class="${classes}">x</button>\n` });
+    const tw = "transition-all hover:bg-red-500";
+    const pop = ".pop{transition:all .2s}.pop:hover{background:#eee}";
+    checkCases("r14-54", "no-transition-all", [
+      [tag(`${tw} duration-[.2s,1s]`), false],
+      [tag(`${tw} delay-[.2s,1s]`), false],
+      [tag(`${tw} ease-[ease,linear]`), false],
+      [tag(`${tw} md:[transition-duration:.2s,_1s]`), false],
+      [tag(`${tw} duration-(--d)`, ":root{--d:.2s,.3s}"), false],
+      [tag(`${tw} transition-discrete`), false],
+      [tag(`${tw} ease-[cubic-bezier(0,0,1,1)] duration-[.2s]`), true],
+      [tag(`${tw} duration-[var(--d)]`, ":root{--d:.2s}"), true],
+      [tag("pop", pop), true],
+      [tag("pop transition-discrete", pop), false],
+      [tag("pop open:transition-discrete", pop), false],
+      [tag("pop duration-[.2s,1s]", pop), false],
+      [tag("pop", `${pop}.pop{transition-duration:var(--d)}:root{--d:var(--e);--e:.2s,.3s}`), false],
+      [tag("pop", `${pop}.pop{transition-duration:var(--d)}:root{--d:.2s}`), true],
+    ]);
+  });
+
+  // `<!--` before the first rule of a <style> is not a part of its selector.
+  section("r14-tokens-55", () => {
+    const { after } = applyTo("r14-55", { "a.html": "<style><!--\n.btn{outline:none}\n--></style>\n", "b.css": "<!-- -->\n.c:focus{outline:none}\n" }, { rules: ["no-outline-none-naked"] });
+    assert.equal(after["a.html"], "<style><!--\n.btn{outline:none}\n.btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n--></style>\n", "R14-tokens-55");
+    assert.equal(after["b.css"], "<!-- -->\n.c:focus:not(:focus-visible){outline:none}\n.c:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n", "R14-tokens-55");
+  });
+
+  // A token that is defined only under a condition, in any language, may not be there.
+  section("r14-tokens-56", () => {
+    const def = "--brand: #ff0011;";
+    const use = ".x { color: #ff0011; }";
+    const page = (css) => ({ "a.html": `<style>\n${css}\n${use}\n</style>\n` });
+    const other = { "u.css": `${use}\n` };
+    const jsx = (expr) => ({ ...other, "A.tsx": `export const A = ({ b }) => ${expr};\n` });
+    const style = `<style>{\`:root { ${def} }\`}</style>`;
+    for (const [files, isUsed] of [
+      ...[
+        ["{% if brand %}", "{% endif %}"],
+        ["{%- unless brand -%}", "{%- endunless -%}"],
+        ["{% for t in themes %}", "{% endfor %}"],
+        ["{% if a %}{% block css %}{% endblock %}", "{% endif %}"],
+        [`{% if a %}${def}{% else %}`, "{% endif %}"],
+        ["{{#if brand}}", "{{/if}}"],
+        ["{{^brand}}", "{{/brand}}"],
+        ["{{ if .Brand }}", "{{ end }}"],
+        ["{{ range .Themes }}", "{{ end }}"],
+        ["<% if brand %>", "<% end %>"],
+        ["<% if (brand) { %>", "<% } %>"],
+        ["<?php if ($brand): ?>", "<?php endif; ?>"],
+        ["<?php foreach ($t as $x) { ?>", "<?php } ?>"],
+      ].flatMap(([open, close]) => [
+        [page(`:root { ${open}${def}${close} }`), false],
+        [page(`${open}:root { ${def} }${close}`), false],
+        [{ "a.html": `${open}<style>:root { ${def} }</style>${close}<style>${use}</style>\n` }, false],
+      ]),
+      [{ "a.css": `:root {\n  {% if brand %}\n  ${def}\n  {% endif %}\n}\n${use}\n` }, false],
+      [{ "a.scss": `{{#if brand}}\n:root { ${def} }\n{{/if}}\n${use}\n` }, false],
+      [page(`:root { {% if a %}${def}{% else %}--brand: #00ff11;{% endif %} }`), false],
+      [page(`:root { --brand: {% if a %}#ff0011{% else %}#00ff11{% endif %}; }`), false],
+      [{ "a.html": `<html style="{% if a %}--brand: #00ff11{% endif %}"><style>:root { ${def} } ${use}</style>\n` }, false],
+      [{ "a.scss": `:root { @if $b { ${def} } }\n${use}\n` }, false],
+      [{ "a.scss": `:root { @each $k in a { ${def} } }\n${use}\n` }, false],
+      [{ "a.scss": `@if $b { :root { ${def} } } @else { :root { ${def} } }\n${use}\n` }, false],
+      [{ ...other, "t.less": `:root when (@b) { ${def} }\n` }, false],
+      [{ ...other, "t.less": `.t() when (default()) { :root { ${def} } }\n` }, false],
+      [{ ...other, "A.vue": `<style lang="less">\n:root when (@b) { ${def} }\n</style>\n` }, false],
+      [{ ...other, "A.svelte": `<svelte:head>{#if b}<style>:root { ${def} }</style>{/if}</svelte:head>\n` }, false],
+      [{ ...other, "A.astro": `---\n---\n{b && <style is:global>:root { ${def} }</style>}\n` }, false],
+      [jsx(`<p>{b && ${style}}</p>`), false],
+      [jsx(`b ? ${style} : null`), false],
+      [jsx(`<p>{b.map((x) => (${style}))}</p>`), false],
+      [jsx(`<style>{\`:root { \${b ? "${def}" : ""} }\`}</style>`), false],
+      [{ "a.css": `@media print { :root { ${def} } }\n${use}\n` }, false],
+      // Always there.
+      [page(`{% set a = 1 %}{% if a %}.y { color: red; }{% endif %}{% block css %}:root { ${def} }{% endblock %}`), true],
+      [page(`:root { ${def} }\n{% if a %}:root { ${def} }{% endif %}`), true],
+      [{ ...other, "t.less": `/* used when (dark) */\n:root { ${def} }\n` }, true],
+      [{ ...other, "A.svelte": `{#if b}<p>x</p>{/if}\n<style>\n:root { ${def} }\n</style>\n` }, true],
+      [{ ...other, "A.astro": `---\nconst b = a ? 1 : 2;\n---\n<p>x</p><style is:global>:root { ${def} }</style>\n` }, true],
+      [jsx(`{ const c = b ? 1 : 2; return (<p className={c ? "a" : "b"}>${style}</p>); }`), true],
+    ]) {
+      const { after, reasons } = applyTo("r14-56", files, { rules: ["hardcoded-color"] });
+      assert.equal(Object.values(after).some((text) => /color: var\(--brand/.test(text)), isUsed, `R14-tokens-56: ${JSON.stringify(files)}: ${reasons}`);
+      assert.equal(reasons.length > 0, !isUsed, `R14-tokens-56: ${JSON.stringify(files)}: ${reasons}`);
     }
   });
 

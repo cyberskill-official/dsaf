@@ -8164,6 +8164,19 @@ function templateControlKind(tag) {
   if (/^(?:end|\/|\})/.test(body)) return "close";
   return /^(?:(?:if|unless|for|foreach|while|case|switch|with|range|define)\b|[#^]\s*[^\s}~])/.test(body) || /^[^}].*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$/s.test(body) ? "open" : "";
 }
+/** The parts of a text that a server template writes under a condition or in a loop, as `[start, end]`, in order. */
+export function templateConditionRanges(src) {
+  const out = [];
+  let [depth, start] = [0, 0];
+  for (const m of src.matchAll(TEMPLATE_TAG_RE)) {
+    const kind = isTemplateControl(m[0]) ? templateControlKind(m[0]) : /^\{\{[-~]?\s*block\s+["`]/.test(m[0]) ? "open" : "";
+    // `{% endblock %}` closes a tag that opens no condition.
+    if (kind === "close" && /^\{%[-+~]?\s*end(?!(?:if|unless|for|foreach|while|case|switch|with)?\b)/.test(m[0])) continue;
+    if (kind === "open" && depth++ === 0) start = m.index;
+    else if (kind === "close" && depth > 0 && --depth === 0) out.push([start, m.index]);
+  }
+  return depth > 0 ? [...out, [start, src.length]] : out;
+}
 /**
  * The same for the `style` attributes and the `<style>` blocks: a tag at the end of a declaration is a `;`
  * (`style="{% if a %}width: 100vw{% endif %}"`), and one between two values a `,`
