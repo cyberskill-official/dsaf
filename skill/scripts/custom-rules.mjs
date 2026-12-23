@@ -16,7 +16,7 @@
 import { realpathSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
+import { attrsOf, attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
 import { setCustomCatalogRules } from "./rule-registry.mjs";
 import { anchorConfigGlob, compileLinearGlob, isAncestorBase } from "./config.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
@@ -423,15 +423,15 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
             if (!name || !nameFns.some((fn) => (native ? fn.native(name) : fn.component(name)))) return;
             const byBase = node.byBase || new Map();
             for (const c of conditions) {
-              const attr = byBase.get(c.name);
+              const found = attrsOf(node, c.name);
               if (c.present) {
-                if (!attr) return;
+                if (found.length === 0) return;
               } else if (c.absent) {
-                if (attr || node.hasSpread) return; // a spread may pass it
+                if (found.length > 0 || node.hasSpread) return; // a spread may pass it
               } else {
-                const v = attrValue(attr);
-                if (v === null) return; // absent or only known at run time: stay silent
-                if (c.equals !== undefined ? v !== c.equals : !c.oneOf.includes(v)) return;
+                const values = found.map(attrValue).filter((v) => v !== null);
+                // absent, or only known at run time: stay silent
+                if (!values.some((v) => (c.equals !== undefined ? v === c.equals : c.oneOf.includes(v)))) return;
               }
             }
             if (requireAny && (node.hasSpread || requireAny.some((a) => byBase.has(a)))) return;
@@ -460,7 +460,7 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
         },
         element(node) {
           if (cssFns.length === 0 || !node.byBase) return;
-          for (const attr of node.byBase.values()) {
+          for (const attr of [...node.byBase.keys()].flatMap((name) => attrsOf(node, name))) {
             const textValue = attr.isDynamic ? String(attr.expr ?? "") : attrValue(attr);
             if (!textValue || !textValue.includes("--")) continue;
             const ref = tokenRefs(textValue, false).find(hit);
@@ -1897,7 +1897,7 @@ function maskStyleBlockNonTargets(src) {
 
 /**
  * CSS declarations of a stylesheet (or of the `<style>` blocks of a markup file when `styleBlocks`), for the custom
- * declaration rules of `dsaf hook check`: { property, value, important, line, source }. Comments are blanked, strings and
+ * declaration rules of `dsaf hook check`: { property, value, important, line, start (offset), source }. Comments are blanked, strings and
  * parentheses keep their `;`, custom properties, `$`/`@` variable definitions, at-rule headers and the bodies of
  * keyframes, font-face, @property and @theme are left out, as in the token scan.
  */
@@ -1926,7 +1926,7 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
       const bodyStart = openEnd + 1;
       const lineOffset = src.slice(0, bodyStart).split("\n").length - 1;
       for (const d of extractStylesheetDeclarations(src.slice(bodyStart, bodyEnd))) {
-        out.push({ ...d, line: d.line + lineOffset, source: "style-block" });
+        out.push({ ...d, line: d.line + lineOffset, start: d.start + bodyStart, source: "style-block" });
       }
       i = cm ? cm.index + cm[0].length : scanSrc.length;
     }
@@ -1979,7 +1979,7 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
     const rawVal = decl.slice(colon + 1).trim();
     const val = rawVal.replace(/!\s*important\s*$/i, "").trim();
     if (!val) return;
-    out.push({ property: prop.toLowerCase(), value: val.replace(/\s+/g, " "), important: val !== rawVal, line: declLine, source: "stylesheet" });
+    out.push({ property: prop.toLowerCase(), value: val.replace(/\s+/g, " "), important: val !== rawVal, line: declLine, start: start + lead, source: "stylesheet" });
   };
   let interp = 0; // depth inside Sass `#{...}` / Less `@{...}` interpolation, whose braces neither open nor close a block
   for (let i = 0; i < s.length; i++) {

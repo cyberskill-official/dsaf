@@ -18,8 +18,8 @@ import { threadId } from "node:worker_threads";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { parseJobs, startWorkers, workerCount } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
-import { extractStylesheetDeclarations, onCustomRulesChange, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
+import { attrsOf, declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
+import { activeCustomRules, extractStylesheetDeclarations, onCustomRulesChange, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import "./rules/index.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
@@ -98,6 +98,7 @@ import {
   htmlCommentCloseAt,
   normalizeSvelteAttrQuotes,
   isCtrlParenAt,
+  findInnermostOpenTagAt,
   isRealOpenTagAttrPos as ciIsRealOpenTagAttrPos,
   isTokenizedColorFn,
   isNonCallHelperDecl,
@@ -236,7 +237,11 @@ function offsetToLine(text, offset) {
 function columnTracked(list) {
   Object.defineProperty(list, "push", {
     value(...items) {
-      for (const f of items) if (f.column === undefined && f.line === colLastLine) f.column = colLastCol;
+      for (const f of items) {
+        if (f.column === undefined && f.line === colLastLine) f.column = colLastCol;
+        // What the scan writes for a value that it cannot read.
+        if (f.message?.includes("_")) f.message = f.message.replace(/\s*(?:var\(--_\)|\$_(?![\w-]))/g, " \u2026").replace(/([`(]) \u2026/g, "$1\u2026");
+      }
       return Array.prototype.push.apply(this, items);
     },
   });
@@ -8133,14 +8138,57 @@ function blankTemplateStatements(src) {
   let glued = 0;
   return src.replace(TEMPLATE_TAG_RE, (tag, at) => {
     if (!isTemplateControl(tag)) return tag;
-    const body = tag.replace(/^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*/i, "");
-    const isClose = /^(?:end|\/|\}(?!\s*else))/.test(body);
-    const isOpen = /^(?:(?:if|unless|for|foreach|while|case|switch|with|range|define)\b|[#^]\s*[^\s}~])/.test(body) || /^[^}].*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$/s.test(body);
-    if (isOpen && (glued > 0 || /[-_[(.]/.test(src[at - 1] || ""))) glued++;
+    const kind = templateControlKind(tag);
+    if (kind === "open" && (glued > 0 || /[-_[(.]/.test(src[at - 1] || ""))) glued++;
     const fill = glued > 0 ? "_" : " ";
-    if (isClose && glued > 0) glued--;
+    if (kind === "close" && glued > 0) glued--;
     return tag.replace(/[^\n]/g, fill);
   });
+}
+/** What a control tag does to the text around it: "open", "else" or "close" a branch, or "" (`{% set a = 1 %}`). */
+function templateControlKind(tag) {
+  const body = tag.replace(/^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*/i, "");
+  if (/^(?:\}?\s*(?:el(?:se|if|sif)|when|default)|case\b(?=[^%]*:\s*\?>))|^\^\s*[~}]/.test(body)) return "else";
+  if (/^(?:end|\/|\})/.test(body)) return "close";
+  return /^(?:(?:if|unless|for|foreach|while|case|switch|with|range|define)\b|[#^]\s*[^\s}~])/.test(body) || /^[^}].*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$/s.test(body) ? "open" : "";
+}
+/**
+ * The same for the `style` attributes: a tag at the end of a declaration is a `;`
+ * (`style="{% if a %}width: 100vw{% endif %}"`), and one between two values a `,`
+ * (`width: {% if a %}100vw{% else %}50%{% endif %}`), so that each is read. Every offset stays. For the style rules only:
+ * whether an element is hidden must not be taken from one branch.
+ */
+export function blankStyleTemplateTags(src, filePath) {
+  if (!isHtmlPath(filePath) || !/\{%|\{\{|<[%?]/.test(src)) return src;
+  return src.replace(/(?<![\w:-])(style\s*=\s*)("[^"]*"|'[^']*')/gi, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1)) + quoted[0]);
+}
+function blankStyleValueTags(value) {
+  const tags = [...value.matchAll(TEMPLATE_TAG_RE)].filter((m) => isTemplateControl(m[0])).map((m) => ({ at: m.index, end: m.index + m[0].length, text: m[0] }));
+  // What stands behind the tag and those next to it: another declaration, or nothing, ends the one before.
+  const nextRe = /\s*(?:;|$|[a-z-][\w-]*\s*:)/iy;
+  tags.reduceRight((after, tag) => {
+    nextRe.lastIndex = tag.end;
+    tag.isEnd = after && !value.slice(tag.end, after.at).trim() ? after.isEnd : nextRe.test(value);
+    return tag;
+  }, null);
+  const parts = [];
+  let done = 0;
+  let parens = 0;
+  let glued = 0;
+  for (const { at, end, text, isEnd } of tags) {
+    for (const c of value.slice(done, at)) parens = Math.max(0, parens + (c === "(" ? 1 : c === ")" ? -1 : 0));
+    const kind = templateControlKind(text);
+    const isWordBefore = /[\w.#-]/.test(value[at - 1] || "");
+    const isWordAfter = /[\w.%-]/.test(value[end] || "");
+    const first = parens === 0 && isEnd ? ";" : kind === "else" ? "," : " ";
+    // `10{% if a %}0{% endif %}vw`: the parts of one word are not values.
+    if (kind === "open" && (glued > 0 || (first !== ";" && isWordBefore && isWordAfter))) glued++;
+    const isGlued = first !== ";" && (glued > 0 || (kind === "close" && isWordAfter));
+    if (kind === "close" && glued > 0) glued--;
+    parts.push(value.slice(done, at), isGlued ? text.replace(/[^\n]/g, "_") : first + text.slice(1).replace(/[^\n]/g, " "));
+    done = end;
+  }
+  return parts.join("") + value.slice(done);
 }
 const isHtmlPath = (filePath) => /\.html?$/i.test(String(filePath || ""));
 
@@ -15085,12 +15133,11 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
     if (isPropagationOnlyKeyHandler(bodyToCheck)) return;
     const ownerTag = markupCtx && Array.isArray(markupCtx.openTags) ? innermostOpenTagAt(markupCtx.openTags, reportOffset) : null;
     if (ownerTag && isNonTextKeyTarget(ownerTag, nonStyleClean.slice(ownerTag.start, ownerTag.end))) return;
-    const ln = offsetToLine(cleanComments, reportOffset);
-    if (seenLines.has(ln)) return;
-    seenLines.add(ln);
+    if (seenOffsets.has(reportOffset)) return;
+    seenOffsets.add(reportOffset);
     findings.push({
       file: filePath,
-      line: ln,
+      line: offsetToLine(cleanComments, reportOffset),
       ruleId: "dsaf/no-unguarded-ime-keydown",
       tier: "reflex",
       severity: "warning",
@@ -15098,7 +15145,7 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
     });
   };
 
-  const seenLines = new Set();
+  const seenOffsets = new Set();
   for (const am of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_$.])(?:onKeyDown(?:Capture)?|on:keydown(?:\|[a-zA-Z0-9_]+)*)\s*=\s*\{/g)) {
     if (!ciIsRealOpenTagAttrPos(markupCtx, am.index)) continue;
     const openB = nonStyleClean.indexOf("{", am.index);
@@ -15263,7 +15310,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     return null;
   };
 
-  const seenLines = new Set();
+  const seenOffsets = new Set();
   const evaluateComponent = (paramsStart, bodyRange) => {
     if (!bodyRange) return;
     const closeP = findBal(nonStyleClean, paramsStart, "(", ")");
@@ -15298,12 +15345,11 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
       for (const t of compTags) {
         const staticCls = inspectTagForStaticClassName(t);
         if (staticCls) {
-          const ln = offsetToLine(nonStyleClean, staticCls.start);
-          if (!seenLines.has(ln)) {
-            seenLines.add(ln);
+          if (!seenOffsets.has(staticCls.start)) {
+            seenOffsets.add(staticCls.start);
             findings.push({
               file: filePath,
-              line: ln,
+              line: offsetToLine(nonStyleClean, staticCls.start),
               ruleId: "dsaf/no-classname-clobber",
               tier: "reflex",
               severity: "warning",
@@ -15326,12 +15372,11 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
         if (propClsRe.test(tagSlice)) continue;
         const staticCls = inspectTagForStaticClassName(t);
         if (staticCls) {
-          const ln = offsetToLine(nonStyleClean, staticCls.start);
-          if (!seenLines.has(ln)) {
-            seenLines.add(ln);
+          if (!seenOffsets.has(staticCls.start)) {
+            seenOffsets.add(staticCls.start);
             findings.push({
               file: filePath,
-              line: ln,
+              line: offsetToLine(nonStyleClean, staticCls.start),
               ruleId: "dsaf/no-classname-clobber",
               tier: "reflex",
               severity: "warning",
@@ -15415,12 +15460,11 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
             if (!spreadRe.test(tagSlice) || propClsRe.test(tagSlice)) continue;
             const staticCls = inspectTagForStaticClassName(t);
             if (staticCls) {
-              const ln = offsetToLine(nonStyleClean, staticCls.start);
-              if (!seenLines.has(ln)) {
-                seenLines.add(ln);
+              if (!seenOffsets.has(staticCls.start)) {
+                seenOffsets.add(staticCls.start);
                 findings.push({
                   file: filePath,
-                  line: ln,
+                  line: offsetToLine(nonStyleClean, staticCls.start),
                   ruleId: "dsaf/no-classname-clobber",
                   tier: "reflex",
                   severity: "warning",
@@ -17452,21 +17496,23 @@ function computeJsTopDeclIds(src, markupCtx, openTags) {
 
 // B2: what an element's own static attributes say about rendering. `hidden` and inline
 // `display:none` / `visibility` only; stylesheet- or script-driven hiding is not decided here.
-function a11yInlineRenderState(byBase) {
-  const hiddenAttr = byBase.get("hidden");
-  const styleAttr = byBase.get("style");
-  const style = (getStaticStringAttr(styleAttr) || "").toLowerCase();
-  const vis = /(?:^|;)\s*visibility\s*:\s*(hidden|collapse|visible)\b/.exec(style);
+function a11yInlineRenderState(nd) {
+  const hiddenAttr = nd.byBase.get("hidden");
+  const styles = attrsOf(nd, "style");
+  const style = styles.map((a) => getStaticStringAttr(a) || "").join(";").toLowerCase();
+  const vis = /(?:^|;)\s*visibility\s*:\s*(hidden|collapse|visible)\b/.exec(style)?.[1];
   // A literal style object (`style={{ display: "none" }}`, Vue `:style="{ display: 'none' }"`): only a key whose value is
-  // the literal itself counts; `display: open ? "block" : "none"` stays unknown.
-  const obj = styleAttr && styleAttr.isDynamic && typeof styleAttr.expr === "string" && /^\s*\{[\s\S]*\}\s*$/.test(styleAttr.expr) ? styleAttr.expr : "";
-  const objVis = obj ? /[{,]\s*["']?visibility["']?\s*:\s*(["'])(hidden|collapse|visible)\1\s*(?=[,}])/.exec(obj) : null;
+  // the literal itself counts; `display: open ? "block" : "none"` stays unknown. A key of it wins over a static style.
+  const obj = styles.map((a) => (a.isDynamic && typeof a.expr === "string" && /^\s*\{[\s\S]*\}\s*$/.test(a.expr) ? a.expr : "")).join("");
+  const objVis = obj ? /[{,]\s*["']?visibility["']?\s*:\s*(["'])(hidden|collapse|visible)\1\s*(?=[,}])/.exec(obj)?.[2] : null;
+  const isBound = (prop) => new RegExp(`[{,]\\s*["']?${prop}["']?\\s*[:,}]`).test(obj);
+  const visibility = isBound("visibility") ? objVis : vis;
   return {
     displayNone:
       Boolean(hiddenAttr && !isAttrExplicitlyFalse(hiddenAttr)) ||
-      /(?:^|;)\s*display\s*:\s*none\b/.test(style) ||
+      (!isBound("display") && /(?:^|;)\s*display\s*:\s*none\b/.test(style)) ||
       (obj !== "" && /[{,]\s*["']?display["']?\s*:\s*(["'])none\1\s*(?=[,}])/.test(obj)),
-    visibility: vis ? (vis[1] === "visible" ? "visible" : "hidden") : objVis ? (objVis[2] === "visible" ? "visible" : "hidden") : null,
+    visibility: !visibility ? null : visibility === "visible" ? "visible" : "hidden",
   };
 }
 
@@ -18406,8 +18452,7 @@ function a11yIsBackdrop(nd, src) {
   const all = (...names) => names.every((n) => cls.includes(n));
   const full = (axis, a, b) => all(`inset-${axis}-0`) || all(`${a}-0`, `${b}-0`) || (all(`${a}-0`) && (axis === "x" ? ["w-full", "w-screen"] : ["h-full", "h-screen"]).some((n) => cls.includes(n)));
   if (all("fixed") && (all("inset-0") || (full("y", "top", "bottom") && full("x", "left", "right")))) return true;
-  const styleAttr = nd.byBase.get("style");
-  const style = String(getStaticStringAttr(styleAttr) ?? styleAttr?.expr ?? "").toLowerCase();
+  const style = attrsOf(nd, "style").map((a) => String(getStaticStringAttr(a) ?? a.expr ?? "")).join(";").toLowerCase();
   const has = (prop, val) => new RegExp(`(?:^|[;,{\\s])["']?${prop}["']?\\s*:\\s*["']?${val}["']?\\s*(?:[;,}]|$)`).test(style);
   return has("position", "fixed") && (has("inset", "0(?:px)?") || ["top", "right", "bottom", "left"].every((p) => has(p, "0(?:px)?")));
 }
@@ -18459,7 +18504,7 @@ function a11yDelegatesClick(nd, src, functionsOf) {
   const sel = method === "matches" ? arg : `.${arg}`; // `classList.contains("tile")` names a class
   if ((tagName ? [tagName] : sel.split(",")).some(namesText)) return false;
   if (tagName) return tagName.toLowerCase() !== nd.tag;
-  const own = [nd.tag, ...["class", "classname", "id"].flatMap((a) => String(getStaticStringAttr(nd.byBase.get(a)) ?? nd.byBase.get(a)?.expr ?? "").split(/[^\w-]+/))];
+  const own = [nd.tag, ...["class", "classname", "id"].flatMap((name) => attrsOf(nd, name)).flatMap((a) => String(getStaticStringAttr(a) ?? a.expr ?? "").split(/[^\w-]+/))];
   return !arg.split(/[^\w-]+/).filter(Boolean).some((w) => own.includes(w));
 }
 
@@ -19470,7 +19515,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
         nd.parent = parentEl;
         parentEl.children.push(nd);
       }
-      const selfRender = a11yInlineRenderState(nd.byBase);
+      const selfRender = a11yInlineRenderState(nd);
       nd.displayNone = selfRender.displayNone || Boolean(top && top.displayNone);
       nd.visHidden = selfRender.visibility ? selfRender.visibility === "hidden" : Boolean(top && top.visHidden);
       nd.notRendered = nd.displayNone || nd.visHidden;
@@ -19686,7 +19731,7 @@ function readDocumentNameRefs({ nodes, isHtmlDocFile, src, rawSrc, hasText, inli
     scriptWords ||= new Set(inlineScriptText().match(/[\w-]+/g));
     return (name.match(/[\w-]+/g) || []).some((w) => scriptWords.has(w));
   };
-  const scripted = (nd) => ["id", "class"].some((a) => inScript(getStaticStringAttr(nd.byBase.get(a)) || ""));
+  const scripted = (nd) => ["id", "class"].flatMap((name) => attrsOf(nd, name)).some((a) => inScript(getStaticStringAttr(a) || ""));
   const isEmpty = (nd) =>
     nd.isNative && nd.tag !== "output" && nd.children.length === 0 && nd.attrs.every((a) => /^(?:id|class|style|for|hidden)$/.test(a.baseName)) && !hasText(nd) && !scripted(nd);
   const byId = new Map();
@@ -21302,11 +21347,11 @@ const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'>](?:class|style)\s*=\s*(?:[^\s"'>{
 const UNQUOTED_TEMPLATE_VALUE_RE = new RegExp(`(?<=[\\s"'])((?:class|style)\\s*=\\s*)((?:${TEMPLATE_TAG_RE.source}|[^\\s"'<>=\x60])+)`, "gi");
 /**
  * A template tag as it can stand in an attribute value between `quote`s, at the same length: with the other quotes, and in a
- * style value without the braces of `<?php if ($a) { ?>`, which would open a rule there.
+ * style value a tag that writes has no braces, which would open a rule there.
  */
 function tagInValue(tag, quote, name) {
   const text = tag.replaceAll(quote, quote === '"' ? "'" : '"');
-  return tag[0] === "<" && /^style$/i.test(name) ? text.replace(/[{}]/g, " ") : text;
+  return tag[0] === "<" && /^style$/i.test(name) && !isCodeControl(tag) ? text.replace(/[{}]/g, " ") : text;
 }
 /**
  * `style="{% if a == "x" %}…{% endif %}"`: a server template can use the quotes of the attribute in its own tags, where an
@@ -21355,6 +21400,7 @@ function indentedStyleEdits(src) {
     let at = langAt + block[2].length + block[3].length;
     let comment = null; // { w, isOpen }: a comment goes on over the lines that are indented deeper, or to its end
     let depth = 0;
+    let isHash = false;
     const next = { "/*": -1, "*/": -1 }; // where each stands next, or the end of the block
     const nextOf = (mark, pos) => {
       if (next[mark] < pos) next[mark] = block[0].indexOf(mark, pos - block.index) + block.index;
@@ -21385,10 +21431,18 @@ function indentedStyleEdits(src) {
         continue;
       }
       const blank = (m) => (m[0] === "/" ? " " : "_").repeat(m.length);
-      const code = text.replace(/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\burl\([^)]*\)|(?<!:)\/\/.*$/g, blank).trimEnd();
+      let code = text.replace(/\/\*.*?\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\burl\([^)]*\)|(?<!:)\/\/.*$/g, blank).trimEnd();
       if (code.length <= w) continue;
       const last = lines[lines.length - 1];
       const isContinued = depth > 0 || Boolean(last?.isOpen);
+      // A Stylus hash (`colors = { a: #f00 }`) is a map in SCSS.
+      if (!isContinued) isHash = isStylus && /^\s*\$?[\w-]+\s*\??=\s*\{/.test(code);
+      if (isHash) {
+        code = code.replace(/[{}]/g, (c, k) => {
+          edits.push({ from: from + k, to: from + k + 1, text: c === "{" ? "(" : ")" });
+          return c === "{" ? "(" : ")";
+        });
+      }
       for (const c of code) depth = Math.max(0, depth + (c === "(" ? 1 : c === ")" ? -1 : 0));
       const isOpen = depth > 0 || /[,\\]$/.test(code);
       if (isContinued) Object.assign(last, { end: from + code.length, last: code, isOpen });
@@ -21451,7 +21505,7 @@ export function projectSourceForms(raw, filePath) {
   const isScript = /\.[cm]?[jt]s$/i.test(String(filePath || ""));
   if (isScript && !src.includes("@Component(")) return null;
   const edits = /\.(?:vue|svelte|astro)$/i.test(String(filePath || "")) ? indentedStyleEdits(src) : []; // { from, to, text }
-  const hasAttrForms = (isHtml || /\.vue$/i.test(String(filePath || ""))) && (isRequoted || MARKUP_ATTR_PROJECTION_HINT_RE.test(src));
+  const hasAttrForms = (isHtml || /\.(?:vue|svelte|astro)$/i.test(String(filePath || ""))) && (isRequoted || MARKUP_ATTR_PROJECTION_HINT_RE.test(src));
   if (isScript) {
     // Comments, strings and templates come first, so that text in `template: `…`` is not read as code.
     const stylesRe = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:[^`\\]|\\[\s\S])*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|@Component\(|[()]|(?<![\w$.])styles\s*:\s*(?=[["'`]|[\w$.]+`)/g;
@@ -21485,11 +21539,15 @@ export function projectSourceForms(raw, filePath) {
       }
     }
   }
-  const tagRe = /<!--[\s\S]*?(?:--!?>|$)|<(script|style)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)|<[a-z][^\s<>/]*((?:"[^"]*"|'[^']*'|[^"'<>])*)>/gi;
+  const hasBraceValues = /\.(?:svelte|astro)$/i.test(String(filePath || ""));
+  const tagRe = hasBraceValues
+    ? /<!--[\s\S]*?(?:--!?>|$)|<(script|style)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)|<[a-z][^\s<>/]*((?:"[^"]*"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^"'<>{])*)>/gi
+    : /<!--[\s\S]*?(?:--!?>|$)|<(script|style)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)|<[a-z][^\s<>/]*((?:"[^"]*"|'[^']*'|[^"'<>])*)>/gi;
+  const markupFrom = /\.astro$/i.test(String(filePath || "")) ? /^\s*---[^\n]*\n(?:[\s\S]*?\n)??---/.exec(src)?.[0].length ?? 0 : 0;
   // PHP and ERB tags hold quotes and `>`: a condition is read as blanks, and a tag that writes as a part of its word.
   const tagText = isHtml && /<[%?]/.test(src) ? src.replace(TEMPLATE_TAG_RE, (m) => (m[0] !== "<" ? m : isCodeControl(m) ? " " : "_").repeat(m[0] === "<" ? m.length : 1)) : src;
   for (const t of hasAttrForms ? tagText.matchAll(tagRe) : []) {
-    if (!t[2]) continue;
+    if (!t[2] || t.index < markupFrom) continue;
     const base = t.index + t[0].length - 1 - t[2].length;
     // `class={% if a == "x" %}p-4{% endif %}`: the value goes on through the template tags.
     const wrapped = new Set();
@@ -21502,14 +21560,15 @@ export function projectSourceForms(raw, filePath) {
       for (let k = 0; k < value.length; k++) if (value[k] !== a[2][k]) edits.push({ from: from + k, to: from + k + 1, text: value[k] });
       edits.push({ from: from + a[2].length, to: from + a[2].length, text: '"' });
     }
-    for (const a of t[2].matchAll(/(?<=[\s"'])([^\s=>"'/]+)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'=<>\x60{][^\s"'=<>\x60]*)/g)) {
+    const attrText = hasBraceValues ? t[2].replace(/=\s*\{(?:[^{}]|\{[^{}]*\})*\}/g, (m) => m.replace(/[^\n]/g, " ")) : t[2];
+    for (const a of attrText.matchAll(/(?<=[\s"'])([^\s=>"'/]+)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'=<>\x60{][^\s"'=<>\x60]*)/g)) {
       const at = base + a.index;
       if (wrapped.has(at)) continue;
       const name = a[1].toLowerCase();
       const valueAt = at + a[1].length + a[2].length;
       const end = valueAt + a[3].length;
       if (name === "class" || name === "style") {
-        if (!/^["']/.test(a[3]) && !src.slice(valueAt, end).includes('"')) edits.push({ from: valueAt, to: valueAt, text: '"' }, { from: end, to: end, text: '"' });
+        if (!/^["']/.test(a[3]) && !(hasBraceValues && /[{}]/.test(a[3])) && !src.slice(valueAt, end).includes('"')) edits.push({ from: valueAt, to: valueAt, text: '"' }, { from: end, to: end, text: '"' });
         continue;
       }
       if (!isHtml || !/^["']/.test(a[3])) continue;
@@ -25814,7 +25873,7 @@ function createInlineStyleAttrContext(styleScan) {
 // Floor phase 5b driver: HTML/JSX string style attributes (style="...") and css="..." attributes.
 function scanInlineStyleAttrsFloor(styleScan) {
   const { checkCssDeclsFloor, checkJsPropFloor, checkJsPropWithExpr, extractJsStyleExprValues, extractJsStyleValuesUnwrapped, findBal, hasCssWord, hasStyleWord, inlineStyleAttrRe, isRealOpenTagAttrPos, markupOpts, noopSafeFocus, scanCssStringLiteralFloor, stripInlineAttrCssCommentsPreservingLines } = styleScan;
-  if (hasStyleWord) for (const am of styleScan.nonStyleClean.matchAll(inlineStyleAttrRe)) {
+  if (hasStyleWord) for (const am of blankStyleTemplateTags(styleScan.nonStyleClean, styleScan.filePath).matchAll(inlineStyleAttrRe)) {
     if (!isRealOpenTagAttrPos(am.index)) continue;
     const rawVal = am[1] !== undefined ? am[1] : am[2];
     const qChar = am[1] !== undefined ? '"' : "'";
@@ -26241,7 +26300,9 @@ function scanVideoAutoplayFloor(ctx) {
 // Reflex phase (tier "reflex" or "all"): token-drift checks on the masked surface (hardcoded colors, !important,
 // Tailwind arbitrary values and the wave-1 Tailwind surface), then the markup reflex checks (IME keydown, className
 // clobbering, component color overrides, RTL physical properties in inline styles).
-function scanReflexChecks(ctx) {
+function scanReflexChecks(fileCtx) {
+  const blankTags = (text) => blankStyleTemplateTags(text, fileCtx.filePath);
+  const ctx = { ...fileCtx, raw: blankTags(fileCtx.raw), cleanComments: blankTags(fileCtx.cleanComments), nonStyleClean: blankTags(fileCtx.nonStyleClean) };
   const { allowJsxForFile, cleanComments, collectTopLevelAttrCssStringSpans, componentSources, ext, filePath, findBal, findings, fullMarkupCtx, hasSemanticTokens, isStyle, markupCtx, markupOpts, nonStyleClean, raw, rtlEnabled, seenPhysOffsets, skipTsGen, tailwindSpans } = ctx;
   const surface = maskSvgAndStyleTokens(raw, isStyle, markupOpts, fullMarkupCtx, filePath, cleanComments);
   const collectReflexRawCssAttrRanges = (baseSrc, surfCtx) => {
@@ -27069,7 +27130,7 @@ function scanReflexChecks(ctx) {
 function scanCssMotionAndPartReflex(ctx) {
   const { cleanComments, filePath, findings, hasMotionTokens, hasSemanticTokens, includeReflex, parsedSlices } = ctx;
   if (includeReflex && hasMotionTokens) {
-    const seenMotionLines = new Set();
+    const seenMotionOffsets = new Set();
     for (const { slice, cssBlocks } of parsedSlices) {
       for (const blk of cssBlocks) {
         const effSel = String(blk.resolvedSelector || blk.selector || "").trim();
@@ -27082,9 +27143,10 @@ function scanCssMotionAndPartReflex(ctx) {
           );
           const hasRawCubic = /cubic-bezier\s*\([^)]+\)/i.test(valWithoutVars);
           if (!hasNonZeroDur && !hasRawCubic) continue;
-          const line = offsetToLine(cleanComments, slice.baseOffset + blk.bodyStart + m.index);
-          if (seenMotionLines.has(line)) continue;
-          seenMotionLines.add(line);
+          const offset = slice.baseOffset + blk.bodyStart + m.index;
+          if (seenMotionOffsets.has(offset)) continue;
+          seenMotionOffsets.add(offset);
+          const line = offsetToLine(cleanComments, offset);
           findings.push({
             file: filePath,
             line,
@@ -27098,7 +27160,7 @@ function scanCssMotionAndPartReflex(ctx) {
     }
   }
   if (includeReflex && cleanComments.includes("::part")) {
-    const seenPartLines = new Set();
+    const seenPartOffsets = new Set();
     for (const { slice, cssBlocks } of parsedSlices) {
       for (const blk of cssBlocks) {
         const effSel = String(blk.resolvedSelector || blk.selector || "").trim();
@@ -27120,9 +27182,10 @@ function scanCssMotionAndPartReflex(ctx) {
             isSpacingOrRadius &&
             /(?<![a-zA-Z0-9_.-])(?:0?\.\d+|[1-9]\d*(?:\.\d+)?)px\b/i.test(valNoVars);
           if (!hasImp && !hasRawColor && !hasRawPx) continue;
-          const line = offsetToLine(cleanComments, slice.baseOffset + blk.bodyStart + m.index);
-          if (seenPartLines.has(line)) continue;
-          seenPartLines.add(line);
+          const offset = slice.baseOffset + blk.bodyStart + m.index;
+          if (seenPartOffsets.has(offset)) continue;
+          seenPartOffsets.add(offset);
+          const line = offsetToLine(cleanComments, offset);
           findings.push({
             file: filePath,
             line,
@@ -27182,9 +27245,10 @@ function scanMarkupWave1AndA11y(ctx) {
 function scanJsObjectDeclarationsReflex(ctx) {
   const { cleanComments, filePath, findings, fullMarkupCtx, includeFloor, includeReflex, isStyle, options, sfcCommentOpts } = ctx;
   // rule-api `declaration` surface, file-scan side: plain JS/TS style objects (rules that read "js-object" declarations).
-  // Token and theme modules define the values; a line that already has a dsaf/hardcoded-color finding (style={{}}, sx,
+  // Token and theme modules define the values; a value that already has a dsaf/hardcoded-color finding (style={{}}, sx,
   // styled, css) is not reported twice. The object of an inline JSX style={{}} / sx={{}} / css={{}} attribute goes to the
-  // project's custom rules only: the built-in rules for those attributes are inline in this file.
+  // project's custom rules only: the built-in rules for those attributes are inline in this file. A custom rule that also
+  // reads the attributes of elements (`token`) has seen every object in a tag there.
   if (
     (includeFloor || includeReflex) &&
     !isStyle &&
@@ -27206,21 +27270,16 @@ function scanJsObjectDeclarationsReflex(ctx) {
         for (const [a, b] of prose) for (let k = a; k < b && k < chars.length; k++) if (chars[k] !== "\n") chars[k] = " ";
         objSurface = chars.join("");
       }
-      // A finding takes the column of its own value (it used to take that of the last value read in the file).
+      const colorAt = findings.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      const attrRuleIds = activeCustomRules().filter((r) => r.components).map((r) => r.meta.id);
       for (const d of extractJsStyleObjectDeclarations(objSurface, { jsxAttrs: true })) {
-        const line = offsetToLine(cleanComments, d.valueStart);
-        const column = colLastLine === line ? colLastCol : undefined;
-        const decl = { property: d.property, rawProperty: d.rawProperty, value: d.value, important: false, start: d.valueStart, line, source: "js-object" };
-        const seen = jsDeclFindings.length;
+        const decl = { property: d.property, rawProperty: d.rawProperty, value: d.value, important: false, start: d.valueStart, ...offsetToLineAndColumn(cleanComments, d.valueStart), source: "js-object" };
         if (!d.inline) visitJsDecl(decl);
         else (visitInlineDecl ||= declarationVisitor({ ...jsDeclHost, ruleFilter: (r) => r.meta.source === "custom" && (!tierFilter || tierFilter(r)) }))(decl);
-        if (column !== undefined) for (let k = seen; k < jsDeclFindings.length; k++) if (jsDeclFindings[k].line === line) jsDeclFindings[k].column = column;
-      }
-      if (jsDeclFindings.length > 0) {
-        const colorLines = new Set(findings.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line));
-        for (const f of jsDeclFindings) {
-          if (f.ruleId === "dsaf/style-object-color" && colorLines.has(f.line)) continue;
-          findings.push(f);
+        const isReported = jsDeclFindings.length > 0 && colorAt.some((f) => f.line === decl.line && f.column >= decl.column && f.column <= decl.column + d.value.length + 1);
+        const isInTag = jsDeclFindings.length > 0 && attrRuleIds.length > 0 && Boolean(fullMarkupCtx && findInnermostOpenTagAt(fullMarkupCtx, d.valueStart));
+        for (const f of jsDeclFindings.splice(0)) {
+          if (f.ruleId === "dsaf/style-object-color" ? !isReported : !(isInTag && attrRuleIds.includes(f.ruleId))) findings.push(f);
         }
       }
     }
@@ -27238,6 +27297,8 @@ function finalizeScanResult(ctx) {
   // B7: scan Lit `html\`...\`` templates as markup. Findings join this file's list, so its dsaf-ignore comments apply.
   if (!isStyle && !sfcCommentOpts.isMarkupSfc && !options.litProjection && /(?<![\w$.])html`/.test(cleanComments)) {
     const litTier = expandTier ? "all" : options.tier;
+    // Two findings of a template on one line both stay; one that the scan of the script has made does not come twice.
+    const ofScript = new Set(findings.map((f) => `${f.line} ${f.ruleId}`));
     for (const proj of projectLitHtmlTemplates(cleanComments)) {
       const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
       colRawLen = raw.length;
@@ -27246,7 +27307,7 @@ function finalizeScanResult(ctx) {
         // the projection keeps lines, not offsets: drop its column, fillFindingColumns() gives the line's first token
         if (LIT_WAIVER_META.has(f.ruleId)) {
           litMetaActive.push({ ...f, file: filePath, column: 0 });
-        } else if (!findings.some((o) => o.line === f.line && o.ruleId === f.ruleId)) {
+        } else if (!ofScript.has(`${f.line} ${f.ruleId}`)) {
           findings.push({ ...f, file: filePath, column: 0 });
         }
       }
@@ -27418,9 +27479,14 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   const found = [];
   const visit = declarationVisitor({ filePath: rel, findings: found, lineOf: () => 1, sources: isSheet ? ["stylesheet"] : ["style-block"], ruleFilter: (r) => r.meta.source === "custom" });
   if (visit.ruleIds.length === 0) return res;
-  const declSrc = isMdx ? projectMdxAsAstro(raw) : (projectSourceForms(raw, rel)?.text ?? raw);
+  const projection = isMdx ? null : projectSourceForms(raw, rel);
+  const declSrc = isMdx ? projectMdxAsAstro(raw) : (projection?.text ?? raw);
+  const visitAt = (d, base) => {
+    const { line, column } = offsetToLineAndColumn(declSrc, base + d.start);
+    visit({ ...d, line, column: projection ? projection.columnOf(line, column) : column });
+  };
   if (isSheet) {
-    for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: false })) visit(d);
+    for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: false })) visitAt(d, 0);
   } else {
     const markupOpts = {
       filePath: isMdx ? `${rel}.astro` : rel,
@@ -27431,10 +27497,7 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
     };
     const cleanSrc = stripCommentsPreservingLines(declSrc, markupOpts);
     for (const blk of extractRealStyleBlocks(cleanSrc, null, markupOpts)) {
-      const lineOffset = declSrc.slice(0, blk.bodyStart).split("\n").length - 1;
-      for (const d of extractStylesheetDeclarations(declSrc.slice(blk.bodyStart, blk.bodyEnd))) {
-        visit({ ...d, line: d.line + lineOffset, source: "style-block" });
-      }
+      for (const d of extractStylesheetDeclarations(declSrc.slice(blk.bodyStart, blk.bodyEnd))) visitAt({ ...d, source: "style-block" }, blk.bodyStart);
     }
   }
   if (found.length === 0) return res;

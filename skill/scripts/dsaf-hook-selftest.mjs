@@ -9051,8 +9051,8 @@ export function runSelfTest({
         { tier: "all" }
       );
       const partDriftHits = badPart.active.filter((f) => f.ruleId === "dsaf/shadow-part-drift");
-      assert.equal(partDriftHits.length, 1, `Expected 1 dsaf/shadow-part-drift hit, got ${partDriftHits.length}`);
-      assert.equal(partDriftHits[0].line, 2);
+      // R14-checker-24: one for each declaration (it was one for each line).
+      assert.deepEqual(partDriftHits.map((f) => f.line), [2, 2], "dsaf/shadow-part-drift: background and padding");
       assert.ok(badPart.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"), "Must catch outline: none inside ::part()");
 
       const cleanPart = scanUiContent(
@@ -14421,6 +14421,165 @@ export function runSelfTest({
       assert.equal(at('@Component({ selector: "a", animations: [fade(1)], styles: ["a{color:#111111}"] }) class A {} @Component({ styles: ["b{color:#222222}"] }) class B {}'), "#111111 #222222", "R14-checker-20 in two decorators");
     }
   });
+  section("r14-checker-22", () => {
+    // R14-checker-22: a static and a bound `class` or `style` on one element both count, for every reader of the two.
+    {
+      const customRules = [
+        { id: "custom/token", level: "warn", message: "m", token: { name: "--old" } },
+        { id: "custom/card", level: "warn", message: "m", element: { name: "b", attributes: [{ name: "class", equals: "card" }] } },
+      ];
+      const config = { path: join(tmpdir(), "dsaf.config.json"), customRules };
+      const ids = (source, file) => scanUiContent(source, file, { tier: "all", config }).active.map((f) => f.ruleId.replace(/^\w+\//, "")).sort().join(" ");
+      const dialects = {
+        "a.component.html": { style: '[style.color]="c"', cls: '[ngClass]="{ on: a }"', click: '(click)="f()"', show: `[ngStyle]="{ display: 'block' }"`, wrap: (s) => s },
+        "a.vue": { style: ':style="{ color: c }"', cls: ':class="{ on: a }"', click: '@click="f()"', show: `:style="{ display: 'block' }"`, wrap: (s) => `<template>${s}</template>` },
+      };
+      try {
+        for (const [file, d] of Object.entries(dialects)) {
+          const of = (source) => ids(d.wrap(source), file);
+          const what = `R14-checker-22 ${file}`;
+          for (const bound of ["", ` ${d.style}`]) {
+            assert.equal(of(`<div style="display: none"${bound}><img src="a.png"></div>`), "", `${what} hidden${bound}`);
+            assert.equal(of(`<div style="visibility: hidden"${bound}><img src="a.png"></div>`), "", `${what} not visible${bound}`);
+            assert.equal(of(`<div style="position:fixed;inset:0"${bound} ${d.click}></div>`), "", `${what} backdrop${bound}`);
+            assert.equal(of(`<b style="background:var(--old)"${bound}>x</b>`), "token", `${what} token in style${bound}`);
+          }
+          assert.equal(of(`<div style="display: none" ${d.show}><img src="a.png"></div>`), "a11y-image-alt", `${what} the bound value of a property wins`);
+          for (const bound of ["", ` ${d.cls}`]) {
+            assert.equal(of(`<b class="card"${bound}>x</b>`), "card", `${what} element rule${bound}`);
+            assert.match(of(`<b class="p-1 bg-[var(--old)]"${bound}>x</b>`), /\btoken\b/, `${what} token in class${bound}`);
+          }
+        }
+      } finally {
+        syncCustomRules(null);
+      }
+    }
+  });
+  section("r14-checker-23", () => {
+    // R14-checker-23: one finding for each custom rule and place, whichever matcher reads the object; a waiver above it holds.
+    {
+      const matchers = { declaration: { property: "color" }, token: { name: "--old" }, element: { name: "b" } };
+      const value = '"var(--old)"';
+      const jsx = (attr) => `const A = () => <b ${attr}>x</b>;`;
+      // [file, source, findings of `declaration`, `token` and `element`]: what docs/custom-rules.md says each one reads.
+      const places = [
+        ...["style", "sx", "css", "wrapStyle"].map((name) => ["a.tsx", jsx(`${name}={{ color: ${value} }}`), name === "wrapStyle" ? 0 : 1, 1, 1]),
+        ["a.tsx", jsx(`sx={{ "&:hover": { color: ${value}, margin: 0 } }}`), 1, 1, 1],
+        ["a.tsx", jsx("css={css`color: var(--old);`}"), 0, 1, 1],
+        ["a.tsx", `const A = () => <b>{f({ color: ${value}, margin: 0 })}</b>;`, 1, 1, 1],
+        ["a.tsx", `const s = { color: ${value}, margin: 0 };`, 1, 1, 0],
+        ["a.tsx", `const A = styled.b({ color: ${value}, margin: 0 });`, 1, 1, 0],
+        ["a.tsx", "const A = styled.b`color: var(--old);`;", 0, 0, 0],
+        ["a.vue", `<template><b :style="{ color: 'var(--old)' }">x</b></template>`, 0, 1, 1],
+        ["a.vue", '<template><b style="color: var(--old)" :style="{ margin: 0 }">x</b></template>', 0, 1, 1],
+        ["a.component.html", `<b [ngStyle]="{ color: 'var(--old)' }">x</b>`, 0, 1, 1],
+        ["a.component.html", `<b [style.color]="'var(--old)'">x</b>`, 0, 1, 1],
+      ];
+      const scan = (id, matcher, source, file) => scanUiContent(source, file, { tier: "all", config: { path: join(tmpdir(), "dsaf.config.json"), customRules: [{ id, level: "warn", message: "m", ...matcher }] } });
+      try {
+        for (const [file, source, ...counts] of places) {
+          Object.entries(matchers).forEach(([kind, matcher], k) => {
+            const { active } = scan("custom/one", { [kind]: matcher }, source, file);
+            assert.equal(active.filter((f) => f.ruleId === "custom/one").length, counts[k], `R14-checker-23 ${kind} in ${source}`);
+          });
+        }
+        const waived = `const A = () => (\n  <span\n    className="p-2"\n    // dsaf-ignore acme/old -- partner page keeps the old brand until March\n    style={{\n      padding: 8,\n      color: ${value},\n    }}\n  >x</span>\n);`;
+        const res = scan("acme/old", { token: matchers.token }, waived, "a.tsx");
+        assert.deepEqual([res.active.length, res.waived.length], [0, 1], "R14-checker-23 a waiver above the attribute");
+      } finally {
+        syncCustomRules(null);
+      }
+    }
+  });
+  section("r14-checker-24", () => {
+    // R14-checker-24: on a long line a waiver covers one declaration, also for a custom rule and a rule that reported once per line.
+    {
+      const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-24-"));
+      try {
+        const cases = {
+          "dsaf/motion-raw-timing": ["transition: color 300ms", "transition: opacity 200ms", "animation: x 900ms"],
+          "dsaf/hardcoded-color": ["color: #ff0000", "color: #00ff00", "color: #0000ff"],
+          "acme/no-z": ["z-index: 3", "z-index: 4", "z-index: 5"],
+        };
+        for (const [id, [a, b, c]] of Object.entries(cases)) {
+          const line = `.card { display: block; position: relative; /* dsaf-ignore ${id} -- fixed by the partner contract */ ${a}; } .b { ${b}; } .c { ${c}; }`;
+          for (const [file, source] of [["a.css", line], ["a.vue", `<template><p>x</p></template>\n<style>${line}</style>\n`], ["b.component.html", `<b class=p-1 [class]="c">x</b><style>${line}</style>`]]) {
+            writeFileSync(join(dir, file), source);
+            const res = checkFile(join(dir, file), { tier: "all", profile: "strict", hasMotionTokens: true, stylesheetCustomRules: true, config: { path: join(dir, "dsaf.config.json"), customRules: [{ id: "acme/no-z", level: "warn", message: "m", declaration: { property: "z-index" } }] } });
+            const at = (list) => list.filter((f) => f.ruleId === id).map((f) => source.split("\n")[f.line - 1].slice(f.column - 1));
+            assert.equal(at(res.waived).length, 1, `R14-checker-24 ${id} in ${file}: one is waived`);
+            assert.equal(at(res.active).length, 2, `R14-checker-24 ${id} in ${file}: two stay`);
+            assert.ok([b, c].every((decl, k) => decl.includes(at(res.active)[k].slice(0, 4))), `R14-checker-24 ${id} in ${file}: the column is at the declaration`);
+          }
+        }
+      } finally {
+        syncCustomRules(null);
+        rmSync(dir, { recursive: true, force: true });
+      }
+      const parts = scanUiContent("x-a::part(b) { color: #ff0000 } x-c::part(d) { color: #0000ff }", "a.css", { tier: "all", profile: "strict" }).active.filter((f) => f.ruleId === "dsaf/shadow-part-drift");
+      assert.deepEqual(parts.map((f) => f.line), [1, 1], "R14-checker-24 two ::part() rules on one line");
+      const lit = scanUiContent('const a = html`<img src="a.png"><img src="b.png">`;', "a.ts", { tier: "floor" }).active;
+      assert.deepEqual(lit.map((f) => f.ruleId), ["dsaf/a11y-image-alt", "dsaf/a11y-image-alt"], "R14-checker-24 two in a Lit template on one line");
+    }
+  });
+  section("r14-checker-25", () => {
+    // R14-checker-25: in a `style` attribute a declaration is found next to any control tag, and a message shows no placeholder.
+    {
+      const engines = {
+        jinja: ['{% if a == "x" %}', "{% endif %}", "{% else %}"],
+        "jinja -": ["{%- if a -%}", "{%- endif -%}", "{%- elif b -%}"],
+        liquid: ["{% unless a %}", "{% endunless %}", "{% else %}"],
+        handlebars: ["{{#if a}}", "{{/if}}", "{{else}}"],
+        mustache: ["{{#a}}", "{{/a}}", "{{/a}}{{^a}}"],
+        erb: ["<% if a %>", "<% end %>", "<% else %>"],
+        ejs: ["<% if (a) { %>", "<% } %>", "<% } else { %>"],
+        php: ["<?php if ($a): ?>", "<?php endif; ?>", "<?php else: ?>"],
+        "php {}": ["<?php if ($a) { ?>", "<?php } ?>", "<?php } else { ?>"],
+        go: ['{{ if eq .A "x" }}', "{{ end }}", "{{- else -}}"],
+      };
+      const rules = { "width:100vw": "dsaf/no-100vw", "transition:all .2s": "dsaf/no-transition-all", "transition:all": "dsaf/no-transition-all", "outline:none": "dsaf/no-outline-none-naked", "color:#ff0000": "dsaf/hardcoded-color", "left:3px !important": "dsaf/important-override" };
+      const scan = (style) => scanUiContent(`<button style="${style}">x</button>`, "a.html", { tier: "all", profile: "strict" }).active;
+      for (const [engine, [open, close, other]] of Object.entries(engines)) {
+        for (const [decl, id] of Object.entries(rules)) {
+          const [prop, value] = [decl.slice(0, decl.indexOf(":") + 1), decl.slice(decl.indexOf(":") + 1)];
+          const styles = [
+            ...["", ";"].flatMap((end) => [`${open}${decl}${end}${close}`, `${open}${decl}${end} ${close}`, `${open} ${decl}${end}${close}`, `${open}${decl}${end}${close}margin:0`]),
+            `${open}${open}${decl}${close}${close}`,
+            `${prop}${open}${value}${close}`,
+            `${prop}${open}${value}${other}inherit${close}`,
+            `${prop}${open}inherit${other}${value}${close};`,
+            `${open}${decl}${other}margin:0${close}`,
+            `${open}margin:0${other}${decl}${close}`,
+          ];
+          for (const style of styles) {
+            const found = scan(style);
+            assert.equal(found.filter((f) => f.ruleId === id).length, 1, `R14-checker-25 ${engine}: ${style}`);
+            assert.ok(found.every((f) => !/var\(--_\)|\$_/.test(f.message)), `R14-checker-25 ${engine}: ${style}: ${found.map((f) => f.message)}`);
+          }
+        }
+        assert.equal(scan(`width:10${open}0${close}vw`).length, 0, `R14-checker-25 ${engine}: parts of one word`);
+      }
+      assert.match(scan("transition: all {{ d }}")[0].message, /`transition: all \u2026`/, "R14-checker-25 a tag that writes");
+      const hidden = scanUiContent('<div style="{% if a %}display:none{% endif %}"><img src="b.png"></div>', "a.html", { tier: "floor" }).active;
+      assert.deepEqual(hidden.map((f) => f.ruleId), ["dsaf/a11y-image-alt"], "R14-checker-25 one branch hides nothing for certain");
+    }
+  });
+  section("r14-checker-26", () => {
+    // R14-checker-26: attributes without quotes in Svelte and Astro, and a Stylus hash as the map that SCSS has.
+    {
+      const at = (source, file) => scanUiContent(source, file, { tier: "all" }).active.filter((f) => /tailwind-arbitrary|hardcoded-color/.test(f.ruleId)).map((f) => source.split("\n")[f.line - 1].slice(f.column - 1).split(/[\s">]/)[0]).sort().join(" ");
+      for (const file of ["a.svelte", "a.astro", "a.html", "a.vue"]) assert.equal(at("<div class=p-[3px] style=color:#ff0000>x</div>", file), "#ff0000 p-[3px]", `R14-checker-26 ${file}`);
+      for (const file of ["a.svelte", "a.astro"]) {
+        assert.equal(at("<b data-a={() => ({ a: 1 > 0 })} class=p-[3px]>x</b>{ok}<b class={c} title={'class=p-[5px]'}>x</b>", file), "p-[3px]", `R14-checker-26 ${file} next to expressions`);
+        assert.equal(projectSourceForms("<b class=p-{a ? 1 : 2}>x</b>", file), null, `R14-checker-26 ${file} an expression in the value`);
+      }
+      assert.equal(projectSourceForms('---\nconst a = "<b class=p-4>";\n---\n<b class="c">x</b>', "a.astro"), null, "R14-checker-26 front matter");
+      const stylus = (code) => at(`<template><p/></template>\n<style lang="stylus">\n${code}\n</style>`, "a.vue");
+      assert.equal(stylus("colors = { a: #ff0000 }\n.x\n  color #0000ff"), "#0000ff", "R14-checker-26 hash on a line");
+      assert.equal(stylus("colors = {\n  a: #ff0000\n  b: { c: #00ff00 }\n}\n.x\n  color #0000ff"), "#0000ff", "R14-checker-26 hash on lines");
+    }
+  });
+
 
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

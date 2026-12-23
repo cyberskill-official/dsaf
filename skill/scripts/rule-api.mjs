@@ -15,11 +15,12 @@
  *                                            custom component or fragment, or null; children: direct child elements of any kind;
  *                                            both carry isNative / isCustomComponent / tag / byBase)
  *                                    attr: { kind, isDynamic, staticVal, offset }; read it with attrValue / attrHasValue / attrIsTrue.
+ *                                    `class` and `style` can be there twice, static and bound: read them with attrsOf(node, name).
  *                     declaration(decl)  once per CSS declaration the scanners extract (stylesheets, <style> blocks and, for
  *                                    rules that ask for it, CSS-in-JS tagged templates in the token scan; plain JS/TS style
  *                                    objects in the file scan), after the repo token scale is known.
  *                                    decl: { property (lowercase, kebab-case), value (trimmed, !important removed), important,
- *                                            line, source: "stylesheet" | "style-block" | "css-template" | "js-object", start? }
+ *                                            line, column, source: "stylesheet" | "style-block" | "css-template" | "js-object", start? }
  *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
  *                   element rules also get hasTextContent(node): true when the element renders non-whitespace text or a template expression (`{x}`,
  *                   `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants (a scanner without it answers true).
@@ -95,6 +96,15 @@ export function defineRule(rule) {
   });
   DEFINED_RULES.add(defined);
   return defined;
+}
+
+/**
+ * Every attribute of `node` with this base name. `class` and `style` can stand on one element twice, static and bound
+ * (`class="card" :class="{ active }"`, also Angular), and both apply; `byBase` has only the bound one. Read them here.
+ */
+export function attrsOf(node, name) {
+  if (/^(?:class|classname|style)$/.test(name) && node.attrs) return node.attrs.filter((a) => a.baseName === name);
+  return node.byBase?.has(name) ? [node.byBase.get(name)] : [];
 }
 
 /** Static string value of a parsed attribute (`""` for a bare boolean attribute), or null when absent or dynamic. */
@@ -225,9 +235,11 @@ function createHandlers(surface, host, ruleIds = []) {
           : decl && Number.isInteger(decl.line) && offset === undefined
           ? decl.line
           : host.lineOf(offset ?? (node ? node.start : decl ? decl.start ?? 0 : 0) ?? 0);
+        const column = decl && line === undefined && offset === undefined ? decl.column : undefined;
         const finding = {
           file: host.filePath,
           line: resolvedLine,
+          ...(column === undefined ? {} : { column }),
           ruleId: id,
           tier,
           severity: defaultLevel,

@@ -4893,7 +4893,7 @@ function _getOpenTagLookup(markupCtx) {
   return cache;
 }
 
-function findInnermostOpenTagAt(markupCtx, idx) {
+export function findInnermostOpenTagAt(markupCtx, idx) {
   const cache = _getOpenTagLookup(markupCtx);
   if (!cache) return null;
   if (cache.partialOverlap) {

@@ -44,6 +44,7 @@ import {
   isCtrlParenAt,
   mergeSortedSpans,
   offsetToLine,
+  offsetToLineAndColumn,
   quotedEscLen,
   scanMarkupContexts,
   scanStaticImportsLinear,
@@ -3163,7 +3164,7 @@ export function scanAdoption(targetPath, opts = {}) {
           if (depHit) {
             deprecatedPropHits++;
             compEntry.deprecatedPropHits++;
-            const line = offsetToLine(cleanComments, attr.offset);
+            const { line, column } = offsetToLineAndColumn(cleanComments, attr.offset);
             const detail = {
               component: dsMatch.canonicalName,
               prop: depHit.prop,
@@ -3176,6 +3177,7 @@ export function scanAdoption(targetPath, opts = {}) {
             fileDeprecatedFindings.push({
               file: f.rel,
               line,
+              column,
               ruleId: "dsaf/deprecated-prop-used",
               tier: "reflex",
               severity: "warning",

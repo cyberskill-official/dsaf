@@ -262,3 +262,57 @@ test("order: the findings of each fixture come in the recorded order (FINDINGS_O
   if (process.argv.includes("--update-order")) writeFileSync(golden, `${JSON.stringify(order, null, 2)}\n`);
   assert.deepEqual(order, JSON.parse(readFileSync(golden, "utf8")), "after an intended change: node tests/rules/run.mjs --update-order");
 });
+
+test("R14-checker-21: every finding has its column before waivers apply, and a rule reports each place on a line", () => {
+  // A waiver on a long line covers the declaration it stands next to (applyIgnores), which needs both. With every rule "off",
+  // `onOff` gets each finding at that point.
+  const customRules = [
+    { id: "custom/declaration", level: "error", message: "m", declaration: { property: "*" } },
+    { id: "custom/token", level: "error", message: "m", token: { name: ["--*", "$*"] } },
+    { id: "custom/element", level: "error", message: "m", element: { name: "*" } },
+  ];
+  const rules = Object.fromEntries([...Object.keys(RULE_CATALOG), ...customRules.map((r) => r.id)].map((id) => [id, "off"]));
+  const root = mkdtempSync(join(tmpdir(), "dsaf-columns-"));
+  const seen = new Set();
+  const faults = [];
+  try {
+    const options = { profile: "strict", tier: "all", rtl: true, hasSemanticTokens: true, hasMotionTokens: true, stylesheetCustomRules: true, config: { path: join(root, "dsaf.config.json"), rules, customRules } };
+    let n = 0;
+    const count = (text, name, from) => {
+      const dir = join(root, String(n++));
+      mkdirSync(dir);
+      writeFileSync(join(dir, name), text);
+      const counts = {};
+      for (const [scan, run] of [["hook", (o) => checkFile(join(dir, name), o)], ["tokens", (o) => scanTarget(dir, o)]]) {
+        run({ ...options, onOff: (f) => {
+          if (!(Number.isInteger(f.column) && f.column >= 1)) faults.push(`${scan} ${f.ruleId}: no column in ${from}:${f.line}`);
+          const key = `${scan} ${f.ruleId}`;
+          counts[key] = (counts[key] || 0) + 1;
+          seen.add(key);
+        } });
+      }
+      return counts;
+    };
+    for (const rule of readdirSync(HERE)) {
+      for (const kind of ["valid", "invalid"]) {
+        const dir = join(HERE, rule, kind);
+        for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+          if (!/\.(?:css|scss|less|pcss|html|vue|svelte|astro|tsx|jsx)$/.test(name)) continue;
+          const text = readFileSync(join(dir, name), "utf8");
+          const from = `${rule}/${kind}/${name}`;
+          const counts = count(text, name, from);
+          // The same file on one line. Not where a line end has a meaning: `//`, a front matter, indented Sass and Stylus.
+          if (/(?<!:)\/\/|^---|lang=["']?(?:sass|styl)/m.test(text) || text.includes("dsaf-ignore")) continue;
+          const onOne = count(text.replace(/\s*\n\s*/g, " "), name, `${from} on one line`);
+          for (const [key, want] of Object.entries(counts)) if (!(onOne[key] >= want)) faults.push(`${key}: ${want} findings in ${from}, ${onOne[key] || 0} with the file on one line`);
+        }
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  assert.deepEqual(faults, []);
+  for (const key of ["hook dsaf/motion-raw-timing", "hook dsaf/shadow-part-drift", "hook custom/declaration", "hook custom/token", "hook custom/element", "tokens dsaf/named-color", "tokens dsaf/off-grid-spacing", "tokens dsaf/semantic-orphan-var", "tokens dsaf/css-proliferation", "tokens custom/declaration", "tokens custom/token"]) {
+    assert.ok(seen.has(key), `${key} was not in the scan`);
+  }
+});

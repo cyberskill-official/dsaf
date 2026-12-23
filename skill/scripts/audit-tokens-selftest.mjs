@@ -16,6 +16,7 @@ import { buildTokenFixEdits, collectColorLiteralSites, tokenFixLiteral, tokenFix
 import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { loadConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
 import { createSections } from "./sections-selftest.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
@@ -9415,6 +9416,46 @@ export function runSelfTest({
     const unsafe = { fade: { $type: "gradient", $value: [{ color: "red; } a {", position: 0 }, { color: "#fff", position: 1 }] } };
     assert.throws(() => exportDtcgTokens(unsafe, "css"), /unsafe CSS delimiters/, "R14-tokens-36: control");
   });
+  section("r14-checker-27", () => {
+    // R14-checker-27: a waiver on a long line covers one declaration here too, and the reports carry no column.
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-27-"));
+    try {
+      const config = { path: join(dir, "dsaf.config.json"), customRules: [{ id: "acme/no-z", level: "warn", message: "m", declaration: { property: "z-index" } }] };
+      const cases = {
+        "dsaf/named-color": ["color: red", "background: blue", "border-color: green"],
+        "dsaf/off-grid-spacing": ["padding: 13px", "margin: 17px", "gap: 19px"],
+        "dsaf/hardcoded-color": ["color: #ff0000", "color: #00ff00", "color: #0000ff"],
+        "dsaf/important-override": ["left: 1px !important", "left: 2px !important", "left: 3px !important"],
+        "acme/no-z": ["z-index: 3", "z-index: 4", "z-index: 5"],
+      };
+      const scan = (file, source) => {
+        writeFileSync(join(dir, file), source);
+        const found = scanTarget(dir, { profile: "strict", config }).ciFindings;
+        rmSync(join(dir, file));
+        return found;
+      };
+      for (const [id, [a, b, c]] of Object.entries(cases)) {
+        const line = `.card { display: block; position: relative; /* dsaf-ignore ${id} -- fixed by the brand contract */ ${a}; line-height: 1.5; } .b { ${b}; } .c { ${c}; }`;
+        for (const [file, source] of [["a.css", line], ["a.vue", `<template><p>x</p></template>\n<style>${line}</style>\n`]]) {
+          const found = scan(file, source);
+          const count = (list) => list.filter((f) => f.ruleId === id).length;
+          assert.deepEqual([count(found.active), count(found.waived)], [2, 1], `R14-checker-27 ${id} in ${file}`);
+          assert.ok([...found.active, ...found.waived].every((f) => f.column === undefined), `R14-checker-27 ${id} in ${file}: columns`);
+        }
+      }
+      const tags = [["{% if a %}", "{% endif %}"], ["{{#if a}}", "{{/if}}"], ["<?php if ($a) { ?>", "<?php } ?>"], ["<% if a %>", "<% end %>"], ["{{ if .A }}", "{{ end }}"]];
+      for (const [open, close] of tags) {
+        for (const style of [`${open}padding:13px${close}`, `${open}padding:13px;${close}`, `${open} padding:13px ${close}`, `padding:${open}13px${close}`]) {
+          const { active } = scan("a.html", `<p style="${style}">x</p>`);
+          assert.deepEqual(active.map((f) => f.ruleId), ["dsaf/off-grid-spacing"], `R14-checker-27 ${style}`);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      syncCustomRules(null);
+    }
+  });
+
 
   if (finish() !== 0) return 1;
   console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

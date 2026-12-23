@@ -21,7 +21,7 @@ import {
   evaluateCvdPaletteDistinctness,
   rgbHexString,
 } from "./audit-runtime.mjs";
-import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, projectSourceForms, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, projectSourceForms, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
@@ -91,6 +91,7 @@ import {
   maskRangePreservingLines,
   normalizeJsCssQuoteEscapesPreservingOffsets,
   offsetToLine,
+  offsetToLineAndColumn,
   quotedEscLen,
   scanMarkupContexts,
   skipJsRegexInExpr,
@@ -8867,7 +8868,7 @@ function collectCssTemplateDeclarations(src, ranges, rel, allowJsx, acc) {
     }
     const tplAcc = { ...createCssCensusAccumulator(), declarations: acc.declarations, declFilter: filter };
     // A trailing `;` closes a last declaration written without one; it adds no line.
-    analyzeCssCensusChunk(chars.join("") + ";", rel, offsetToLine(src, tr.start) - 1, false, tplAcc, "css-template");
+    analyzeCssCensusChunk(chars.join("") + ";", rel, offsetToLineAndColumn(src, tr.start), false, tplAcc, "css-template");
   }
 }
 
@@ -9030,20 +9031,25 @@ export function stripThemePrefixCompound(sel) {
 }
 
 const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
-function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
+/** `origin`: the line and column of the first character of `rawCssText` in its file. */
+function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   const topRuleFrame = declSource === "css-template" ? { kind: "rule", depth: 0 } : null;
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
-  const addCensusItem = (map, val, file, line) => {
+  const posOf = (offset) => {
+    const { line, column } = offsetToLineAndColumn(cleaned, offset);
+    return { line: origin.line - 1 + line, column: line === 1 ? origin.column - 1 + column : column };
+  };
+  const addCensusItem = (map, val, file, pos) => {
     const norm = normalizeVal(val);
     if (!norm) return;
-    if (!map.has(norm)) map.set(norm, { file, line });
+    if (!map.has(norm)) map.set(norm, { file, ...pos });
   };
   // The census counts raw literals only (as radius and font-size always did): a value that is just a token reference
   // (`var(--duration-fast)`, `$z-modal`, `@ease`, `theme(...)`) is the scale being used, not a new value.
-  const addRawCensusItem = (map, val, file, line) => {
+  const addRawCensusItem = (map, val, file, pos) => {
     if (CENSUS_TOKEN_REF_RE.test(normalizeVal(val))) return;
-    addCensusItem(map, val, file, line);
+    addCensusItem(map, val, file, pos);
   };
   const maskAttrAndQuotes = (str) => {
     let out = "";
@@ -9143,7 +9149,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       if (hasId || effDepth >= 4) {
         acc.specificitySpikes.push({
           file: rel,
-          line: lineOffset + offsetToLine(cleaned, headerOffset),
+          ...posOf(headerOffset),
           selector: normalizeVal(shown),
           hasId,
           depth: effDepth,
@@ -9164,11 +9170,11 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     const val = rawVal.replace(/!\s*important\s*$/i, "").trim();
     if (!val || CENSUS_GLOBAL_KW_RE.test(val)) return;
     const propLow = prop.toLowerCase();
-    const line = lineOffset + offsetToLine(cleaned, declOffset);
+    const pos = posOf(declOffset);
     if (acc.declarations && (acc.declFilter === null || acc.declFilter?.has(propLow))) {
       const declRec = {
         file: rel,
-        line,
+        ...pos,
         property: propLow,
         value: val.replace(/\s+/g, " "),
         important: val !== rawVal,
@@ -9196,32 +9202,32 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
 
     if (propLow === "z-index") {
       if (!/^auto$/i.test(val)) {
-        addRawCensusItem(acc.uniqueZIndexes, val, rel, line);
+        addRawCensusItem(acc.uniqueZIndexes, val, rel, pos);
         if (/^-?\d+(?:\.\d+)?$/.test(val)) {
           const n = Number(val);
           if (Math.abs(n) >= 9999) {
-            acc.zIndexSpikes.push({ file: rel, line, value: val, numericValue: n });
+            acc.zIndexSpikes.push({ file: rel, ...pos, value: val, numericValue: n });
           }
         }
       }
       return;
     }
     if (propLow === "box-shadow") {
-      if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, line);
+      if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, pos);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
       // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
-      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
+      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, pos);
     } else if (propLow === "font-size") {
-      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
+      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueFontSizes, val, rel, pos);
     } else if (propLow === "font-family") {
-      addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
+      addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, pos);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, pos);
       }
     } else if (propLow === "transition-timing-function" || propLow === "animation-timing-function") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, pos);
       }
     } else if (propLow === "transition" || propLow === "animation") {
       for (const item of splitCssTopLevel(val, ",")) {
@@ -9231,14 +9237,14 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
             !sawDur &&
             (/^(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)$/i.test(tok) || /^var\(--[^)]*(?:duration|time|speed)[^)]*\)$/i.test(tok))
           ) {
-            addRawCensusItem(acc.uniqueDurations, tok, rel, line);
+            addRawCensusItem(acc.uniqueDurations, tok, rel, pos);
             sawDur = true;
           } else if (
             /^(?:ease(?:-in(?:-out)?|-out)?|linear|step-start|step-end)$/i.test(tok) ||
             /^(?:cubic-bezier|steps)\s*\(/i.test(tok) ||
             /^var\(--[^)]*(?:ease|timing|curve)[^)]*\)$/i.test(tok)
           ) {
-            addRawCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
+            addRawCensusItem(acc.uniqueTimingFunctions, tok, rel, pos);
           }
         }
       }
@@ -9995,7 +10001,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
       const shown = text.slice(p, m.index + m[0].length);
       const sure = prefix !== "" || isApplyActiveAt(p);
       if (!uses.has(m[2])) uses.set(m[2], []);
-      uses.get(m[2]).push({ file: relOf(cf), line: offsetToLine(text, p), shown, sure });
+      uses.get(m[2]).push({ file: relOf(cf), ...offsetToLineAndColumn(text, p), shown, sure });
     }
   }
 
@@ -10009,12 +10015,12 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
       const loc = varDefLocations.get(c.tv);
       if (found.length === 0 || !loc || reportedVars.has(c.tv)) continue;
       reportedVars.add(c.tv);
-      out.push({ file: loc.file, line: loc.line, message: `Theme variable \`${c.tv}\` is outside a Tailwind v4 namespace, so the utility \`${cls}\` used in the sources generates no CSS; declare it as \`${c.fix}\`.` });
+      out.push({ file: loc.file, line: loc.line, column: loc.column, message: `Theme variable \`${c.tv}\` is outside a Tailwind v4 namespace, so the utility \`${cls}\` used in the sources generates no CSS; declare it as \`${c.fix}\`.` });
     } else {
       for (const u of found) {
         if (!u.sure || reportedUses.has(`${u.file}\0${cls}`)) continue;
         reportedUses.add(`${u.file}\0${cls}`);
-        out.push({ file: u.file, line: u.line, message: `Tailwind utility \`${u.shown}\` generates no CSS: ${c.why}.` });
+        out.push({ file: u.file, line: u.line, column: u.column, message: `Tailwind utility \`${u.shown}\` generates no CSS: ${c.why}.` });
       }
     }
   }
@@ -11242,7 +11248,7 @@ export function scanTarget(targetPath, options = {}) {
     // MDX is projected onto Astro markup (blanking markdown prose/fences while keeping JSX & <style>).
     if (/\.less$/i.test(cf)) raw = projectLessAsScss(raw).text;
     else if (isMdx) raw = projectMdxAsAstro(raw);
-    else raw = projectSourceForms(raw, cf)?.text ?? raw;
+    else raw = blankStyleTemplateTags(projectSourceForms(raw, cf)?.text ?? raw, cf);
     const rel = st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
@@ -11328,7 +11334,7 @@ export function scanTarget(targetPath, options = {}) {
       if (hasCssCustomPropHint || hasScssVarHint) {
         extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, rel);
       }
-      analyzeCssCensusChunk(commentFreeRaw, rel, 0, isScssFile, cssCensusAcc);
+      analyzeCssCensusChunk(commentFreeRaw, rel, { line: 1, column: 1 }, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
         const maskedDefsRaw = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(commentFreeRaw), usedVars);
         if (hasCssCustomPropHint) {
@@ -11337,7 +11343,7 @@ export function scanTarget(targetPath, options = {}) {
             if (!isFrameworkInternalVar(name)) {
               definedVars.add(name);
               externalOnlyDsCssVars.delete(name);
-              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, m.index) });
+              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, m.index) });
             }
           }
         }
@@ -11371,7 +11377,7 @@ export function scanTarget(targetPath, options = {}) {
             if (!isFrameworkInternalVar(name)) {
               definedVars.add(name);
               externalOnlyDsCssVars.delete(name);
-              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, tr.start + m.index) });
+              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, tr.start + m.index) });
             }
           }
         }
@@ -11388,7 +11394,7 @@ export function scanTarget(targetPath, options = {}) {
             analyzeCssCensusChunk(
               cleanBlkTxt,
               rel,
-              offsetToLine(commentFreeRaw, blk.bodyStart) - 1,
+              offsetToLineAndColumn(commentFreeRaw, blk.bodyStart),
               false,
               cssCensusAcc,
               "style-block"
@@ -11399,7 +11405,7 @@ export function scanTarget(targetPath, options = {}) {
             const name = `--${m[1]}`;
             if (!isFrameworkInternalVar(name)) {
               definedVars.add(name);
-              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, blk.bodyStart + m.index) });
+              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, blk.bodyStart + m.index) });
             }
           }
         }
@@ -11418,7 +11424,7 @@ export function scanTarget(targetPath, options = {}) {
               if (!isFrameworkInternalVar(name)) {
                 definedVars.add(name);
                 noteComponentVarInput(attrMatch.index, name);
-                if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, attrStart + m.index) });
+                if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, attrStart + m.index) });
               }
             }
           }
@@ -11431,7 +11437,7 @@ export function scanTarget(targetPath, options = {}) {
               const name = `--${m[1]}`;
               if (!isFrameworkInternalVar(name)) {
                 definedVars.add(name);
-                if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, attrStart + m.index) });
+                if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, attrStart + m.index) });
               }
             }
           }
@@ -11459,7 +11465,7 @@ export function scanTarget(targetPath, options = {}) {
               const name = `--${m[1]}`;
               if (!isFrameworkInternalVar(name)) {
                 definedVars.add(name);
-                if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, sp.start + m.index) });
+                if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, sp.start + m.index) });
               }
             }
           }
@@ -11491,7 +11497,7 @@ export function scanTarget(targetPath, options = {}) {
             if (!isFrameworkInternalVar(sd.prop)) {
               definedVars.add(sd.prop);
               if (!varDefLocations.has(sd.prop)) {
-                varDefLocations.set(sd.prop, { file: rel, line: offsetToLine(commentFreeRaw, sd.start) });
+                varDefLocations.set(sd.prop, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, sd.start) });
               }
             }
           }
@@ -11506,7 +11512,7 @@ export function scanTarget(targetPath, options = {}) {
             definedVars.add(name);
             externalOnlyDsCssVars.delete(name);
             noteComponentVarInput(m.index, name);
-            if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, m.index) });
+            if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, ...offsetToLineAndColumn(commentFreeRaw, m.index) });
           }
         }
       }
@@ -12121,7 +12127,7 @@ export function scanTarget(targetPath, options = {}) {
         if (norm) hardcodedHexSet.add(norm);
         const finding = {
           file: rel,
-          line: offsetToLine(colorScanSurface, m.index),
+          ...offsetToLineAndColumn(colorScanSurface, m.index),
           ruleId: "dsaf/hardcoded-color",
           tier: "reflex",
           severity: "warning",
@@ -12186,7 +12192,7 @@ export function scanTarget(targetPath, options = {}) {
           fileColorDrift++;
           const finding = {
             file: rel,
-            line: offsetToLine(colorScanSurface, absIndex),
+            ...offsetToLineAndColumn(colorScanSurface, absIndex),
             ruleId: "dsaf/hardcoded-color",
             tier: "reflex",
             severity: "warning",
@@ -12215,7 +12221,7 @@ export function scanTarget(targetPath, options = {}) {
         fileImportantHits++;
         fileCiFindings.push({
           file: rel,
-          line: offsetToLine(impSurface, m.index),
+          ...offsetToLineAndColumn(impSurface, m.index),
           ruleId: "dsaf/important-override",
           tier: "reflex",
           severity: "warning",
@@ -12245,7 +12251,7 @@ export function scanTarget(targetPath, options = {}) {
               fileOffGrid++;
               const finding = {
                 file: rel,
-                line: offsetToLine(linePreservingNonVar, baseOffset + m.index),
+                ...offsetToLineAndColumn(linePreservingNonVar, baseOffset + m.index),
                 ruleId: "dsaf/off-grid-spacing",
                 tier: "reflex",
                 severity: "warning",
@@ -12271,7 +12277,7 @@ export function scanTarget(targetPath, options = {}) {
               fileOffGrid++;
               const finding = {
                 file: rel,
-                line: offsetToLine(linePreservingNonVar, attrStart + d.offset),
+                ...offsetToLineAndColumn(linePreservingNonVar, attrStart + d.offset),
                 ruleId: "dsaf/off-grid-spacing",
                 tier: "reflex",
                 severity: "warning",
@@ -12343,7 +12349,7 @@ export function scanTarget(targetPath, options = {}) {
                 fileOffGrid++;
                 const finding = {
                   file: rel,
-                  line: offsetToLine(linePreservingNonVar, baseOffset + m.index),
+                  ...offsetToLineAndColumn(linePreservingNonVar, baseOffset + m.index),
                   ruleId: "dsaf/off-grid-spacing",
                   tier: "reflex",
                   severity: "warning",
@@ -12475,7 +12481,7 @@ export function scanTarget(targetPath, options = {}) {
                     fileOffGrid++;
                     const finding = {
                       file: rel,
-                      line: offsetToLine(linePreservingNonVar, dirMatch.index),
+                      ...offsetToLineAndColumn(linePreservingNonVar, dirMatch.index),
                       ruleId: "dsaf/off-grid-spacing",
                       tier: "reflex",
                       severity: "warning",
@@ -12634,7 +12640,7 @@ export function scanTarget(targetPath, options = {}) {
                     fileOffGrid++;
                     const finding = {
                       file: rel,
-                      line: offsetToLine(linePreservingNonVar, e.index),
+                      ...offsetToLineAndColumn(linePreservingNonVar, e.index),
                       ruleId: "dsaf/off-grid-spacing",
                       tier: "reflex",
                       severity: "warning",
@@ -12708,6 +12714,7 @@ export function scanTarget(targetPath, options = {}) {
         const finding = {
           file: rel,
           line: offsetToLine(twScanSurface, m.index),
+          column: offsetToLineAndColumn(commentFreeRaw, twRawStarts?.[m.index] ?? m.index).column,
           ruleId: "dsaf/tailwind-arbitrary",
           tier: "reflex",
           severity: "warning",
@@ -12721,6 +12728,7 @@ export function scanTarget(targetPath, options = {}) {
         const finding = {
           file: rel,
           line: offsetToLine(twScanSurface, m.index),
+          column: offsetToLineAndColumn(commentFreeRaw, twRawStarts?.[m.index] ?? m.index).column,
           ruleId: "dsaf/tailwind-arbitrary",
           tier: "reflex",
           severity: "warning",
@@ -12735,6 +12743,7 @@ export function scanTarget(targetPath, options = {}) {
         const finding = {
           file: rel,
           line: offsetToLine(twScanSurface, m.index),
+          column: offsetToLineAndColumn(commentFreeRaw, twRawStarts?.[m.index] ?? m.index).column,
           ruleId: "dsaf/tailwind-arbitrary",
           tier: "reflex",
           severity: "warning",
@@ -13013,10 +13022,11 @@ export function scanTarget(targetPath, options = {}) {
       : null;
 
   const fileRecordByRel = new Map(fileRecords.map((r) => [r.rel, r]));
-  const pushProliferationFinding = (file, line, message) => {
+  const pushProliferationFinding = ({ file, line, column }, message) => {
     const finding = {
       file,
       line: line || 1,
+      column,
       ruleId: "dsaf/css-proliferation",
       tier: "finish",
       severity: "note",
@@ -13037,11 +13047,10 @@ export function scanTarget(targetPath, options = {}) {
       const rec = fileRecordByRel.get(zs.file);
       const covered =
         zRuleOn &&
-        (rec ? rec.ciFindings : ciActive).some((f) => f.ruleId === "dsaf/off-scale-z-index" && f.file === zs.file && f.line === zs.line);
+        (rec ? rec.ciFindings : ciActive).some((f) => f.ruleId === "dsaf/off-scale-z-index" && f.file === zs.file && f.line === zs.line && f.column === zs.column);
       if (covered) continue;
       pushProliferationFinding(
-        zs.file,
-        zs.line,
+        zs,
         `Arbitrary z-index spike \`z-index: ${zs.value}\` (>= 9999); replace with a z-index scale token.`
       );
     }
@@ -13049,15 +13058,13 @@ export function scanTarget(targetPath, options = {}) {
   if (zIndexValues.length > 10) {
     const firstZ = cssCensusAcc.uniqueZIndexes.values().next().value;
     pushProliferationFinding(
-      firstZ.file,
-      firstZ.line,
+      firstZ,
       `High z-index proliferation: ${zIndexValues.length} unique z-index values (> 10); consolidate into elevation layers.`
     );
   }
   for (const sp of cssCensusAcc.specificitySpikes) {
     pushProliferationFinding(
-      sp.file,
-      sp.line,
+      sp,
       `High CSS specificity selector \`${sp.selector}\` (${sp.hasId ? "ID selector #id" : `compound depth ${sp.depth} >= 4`}); prefer lower-specificity class or @layer rules.`
     );
   }
@@ -13073,8 +13080,7 @@ export function scanTarget(targetPath, options = {}) {
     if (valMap.size > limit) {
       const firstLoc = valMap.values().next().value;
       pushProliferationFinding(
-        firstLoc.file,
-        firstLoc.line,
+        firstLoc,
         `High ${label} proliferation: ${valMap.size} unique values (> ${limit}); consolidate into ${hint}.`
       );
     }
@@ -13104,6 +13110,7 @@ export function scanTarget(targetPath, options = {}) {
       const finding = {
         file: loc.file,
         line: loc.line,
+        column: loc.column,
         ruleId: "dsaf/semantic-orphan-var",
         tier: "finish",
         severity: "note",
@@ -13129,7 +13136,7 @@ export function scanTarget(targetPath, options = {}) {
       relOf,
       colorPrefixes: TW_COLOR_UTILITY_PREFIXES,
     })) {
-      const finding = { file: g.file, line: g.line, ruleId: "dsaf/tailwind-theme-contract", tier: "reflex", severity: "warning", message: g.message };
+      const finding = { file: g.file, line: g.line, column: g.column, ruleId: "dsaf/tailwind-theme-contract", tier: "reflex", severity: "warning", message: g.message };
       const rec = fileRecordByRel.get(g.file);
       if (rec) rec.ciFindings.push(finding);
       else ciActive.push(finding);
@@ -13193,6 +13200,7 @@ export function scanTarget(targetPath, options = {}) {
     // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs).
     const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? options.config.locked : undefined;
     const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel, lockedSet ? { lockedRules: lockedSet } : undefined);
+    // Each finding has its column here: on a long line a waiver covers one declaration only (applyIgnores).
     const ignored = applyIgnores(recFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
@@ -13201,6 +13209,8 @@ export function scanTarget(targetPath, options = {}) {
       config: options.config,
       onOff: options.onOff,
     });
+    // The column belongs to the text the scan read (projectSourceForms), so it does not go into the report.
+    for (const item of [...ignored.active, ...ignored.waived]) delete item.column;
     for (const item of ignored.active) ciActive.push(item);
     for (const item of ignored.waived) ciWaived.push(item);
     for (const item of ignored.unusedIgnores) ciUnusedIgnores.push(item);
