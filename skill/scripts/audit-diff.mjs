@@ -926,6 +926,9 @@ const legacyMessageKey = (key) => String(key).replace(/ΔE_OK=/g, "ΔE=");
  * Diff active findings against a finding baseline. `dsaf-finding-baseline/2` uses identity v2 (rename/format/message
  * proof, reports `moved`); legacy `dsaf-baseline/1` is still matched by its message-based key and flagged in `notice`.
  * `baselinedCount` includes moved findings; `baselinedByTier` uses the CURRENT tier of each suppressed finding.
+ * Findings that --changed-lines calls "pre-existing" take their entries first: they do not gate anyway, and an entry left
+ * over by them would let an identical new finding pass, so that one accepted occurrence answers for two.
+ * `opts.basePathOf(file)`: the path a finding's file had at the merge base, for the same reason, when the diff renames it.
  */
 export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   if (!isFindingBaselineDoc(baselineDoc)) {
@@ -933,8 +936,16 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   }
   const isV1 = baselineDoc.schema === BASELINE_SCHEMA_V1;
   const currentList = extractFindingsList(findings);
+  const basePaths = new Map();
+  const pathsOf = (file) => {
+    if (!basePaths.has(file)) basePaths.set(file, [...new Set([file, opts.basePathOf?.(file) || file])]);
+    return basePaths.get(file);
+  };
   const current = isV1
-    ? currentList.map((finding) => ({ finding, key: legacyMessageKey(buildFindingKey(finding, opts.repoRoot)), fileKey: "" }))
+    ? currentList.map((finding) => {
+        const [key, baseKey = ""] = pathsOf(findingFileOf(finding)).map((file, i) => legacyMessageKey(buildFindingKey(i ? { ...finding, file } : finding, opts.repoRoot)));
+        return { finding, key, baseKey, fileKey: "" };
+      })
     : buildV2Records(currentList, opts.repoRoot).map((r) => ({
         finding: r.finding,
         key: `${r.ruleId}\0${r.snippetHash}`,
@@ -987,21 +998,23 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   // Four passes over the still-unmatched findings, each a count match inside one hash kind (an entry is consumed once,
   // whichever kind matched it): same path + precise, same path + line, then any path (-> moved) + precise, + line.
   // A finding or entry without a precise hash skips the precise passes, so old baselines run the two line passes only.
-  const matchPass = (map, field, moved) => {
+  const matchPass = (old, map, field, moved) => {
     for (const cur of current) {
-      if (cur.item || !cur[field]) continue;
-      cur.item = take(map.get(moved ? cur[field] : `${cur.fileKey}\0${cur[field]}`));
-      cur.moved = Boolean(cur.item) && moved;
+      if (cur.item || !cur[field] || (cur.finding.scope === "pre-existing") !== old) continue;
+      for (const file of moved || isV1 ? [""] : pathsOf(cur.fileKey)) cur.item ??= take(map.get(moved ? cur[field] : `${file}\0${cur[field]}`));
+      cur.moved = Boolean(cur.item) && cur.item.fileKey !== cur.fileKey;
     }
   };
-  matchPass(byPathPrecise, "pkey", false);
-  matchPass(byPath, "key", false);
-  // Same path, line-1 hash: an entry written while the finding's token rule still reported line 1 (hasLegacyLineOneKey).
-  // It matches as an ordinary baselined finding; rewriting the baseline ('dsaf baseline write' or 'prune') re-keys it.
-  if (!isV1) matchPass(byPath, "lkey", false);
-  if (!isV1) {
-    matchPass(byIdentityPrecise, "pkey", true);
-    matchPass(byIdentity, "key", true);
+  for (const old of [true, false]) {
+    matchPass(old, byPathPrecise, "pkey", false);
+    matchPass(old, byPath, "key", false);
+    // Same path, line-1 hash: an entry written while the finding's token rule still reported line 1 (hasLegacyLineOneKey).
+    // It matches as an ordinary baselined finding; rewriting the baseline ('dsaf baseline write' or 'prune') re-keys it.
+    matchPass(old, byPath, isV1 ? "baseKey" : "lkey", false);
+  }
+  for (const old of isV1 ? [] : [true, false]) {
+    matchPass(old, byIdentityPrecise, "pkey", true);
+    matchPass(old, byIdentity, "key", true);
   }
 
   const movedCurrent = current.filter((cur) => cur.item && cur.moved);

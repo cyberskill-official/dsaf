@@ -2691,7 +2691,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     selfTestRuntimeChild(join(scratch, "r14-runtime"), { buildRuntimeArgs });
     selfTestGateNotices(join(scratch, "r14-notices"));
     selfTestMergeBase(join(scratch, "r14-base"));
-    selfTestBaseView(join(scratch, "r14-view"));
+    selfTestBaseView(join(scratch, "r14-view"), runAuditPipeline);
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5 + changed-lines)");
@@ -3184,7 +3184,7 @@ module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch }
  * The scan of the merge base reads the checkout with only the touched paths as they were (lib/base-view.mjs): what git
  * does not track is there, nothing is written, and a partial clone is asked for the touched files only, in one request.
  */
-function selfTestBaseView(root) {
+function selfTestBaseView(root, runAuditPipeline) {
   const scripts = dirname(fileURLToPath(import.meta.url));
   mkdirSync(root, { recursive: true });
   const env = { ...process.env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1", DSAF_PROFILE: "wcag22-aa" };
@@ -3204,7 +3204,7 @@ function selfTestBaseView(root) {
     const dir = join(root, name);
     write(dir, files), setup(dir);
     git(dir, "init", "-q", "-b", "main");
-    git(dir, "add", "-A"), git(dir, "commit", "-qm", "init"), git(dir, "checkout", "-q", "-b", "pr");
+    git(dir, "-c", "advice.addEmbeddedRepo=false", "add", "-A"), git(dir, "commit", "-qm", "init"), git(dir, "checkout", "-q", "-b", "pr");
     change(dir);
     git(dir, "add", "-A"), git(dir, "commit", "-qm", "pr");
     return dir;
@@ -3441,12 +3441,12 @@ function selfTestBaseView(root) {
     const files = { "package.json": "{}", "real/sub/x.html": page(...LINES, BAD), "real/sub/same.html": page(BAD), "old/sub/x.html": page("ok") };
     const dir = repoOf(`link-${name}`, { ...files, ...base.files }, (d) => (insertFirst("real/sub/x.html")(d), change(d)), base.setup);
     if (after(dir) === false) return;
-    for (const [script, ...args] of [["audit-pipeline.mjs", target], ["dsaf-hook.mjs", "check", target]]) {
+    for (const [script, ...args] of [["audit-pipeline.mjs", target], ["dsaf-hook.mjs", "check", target], ["dsaf-hook.mjs", "check", `${target}/same.html`]]) {
       const res = run(dir, script, [...args, "--json", "--changed-lines", "main"]);
       const what = `R14-gate-46 ${name} ${script}: exit ${res.status}; ${spawnSync("git", ["-C", join(dir, target), "ls-files", "-cot", "--full-name"], { encoding: "utf8", env }).stdout}${res.stderr}${res.stdout.slice(0, 600)}`;
       const out = JSON.parse(res.stdout);
       const got = (out.ciFindings || out.active).filter((f) => f.ruleId === "dsaf/a11y-image-alt").map((f) => `${f.file.split("/").pop()}:${f.line} ${f.scope}`).sort();
-      assert.deepEqual(got, [`same.html:2 ${want}`, `x.html:15 ${want}`], what);
+      assert.deepEqual(got, [`same.html:2 ${want}`, ...(args.at(-1) === target ? [`x.html:15 ${want}`] : [])], what);
       assert.equal(res.status, want === "changed" ? 1 : 0, what);
     }
   };
@@ -3477,6 +3477,81 @@ function selfTestBaseView(root) {
       insertFirst("lib/x.html")(dir);
     });
     both(disk, "R14-gate-45 on disk", "dsaf/a11y-image-alt", ["lib/same.html:2 pre-existing", "lib/x.html:15 pre-existing"]);
+  }
+
+  // R14-gate-47: the merge base, a baseline and a waiver each accept occurrences of a finding, and one accepted occurrence
+  // never answers for two. k old and m new identical findings at random places, j of the old ones in the baseline.
+  const same = ".x { color: #ff0011; }\n";
+  const colorRule = "dsaf/hardcoded-color";
+  let seed = 47;
+  const rnd = (n) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) % n;
+  const mix = (blocks, ...more) => (more.forEach((b) => blocks.splice(rnd(blocks.length + 1), 0, b)), blocks);
+  const isSame = (f) => f.ruleId === colorRule;
+  for (let round = 0; round < 5; round++) {
+    const [k, m, renamed] = [1 + rnd(3), rnd(4), rnd(3) === 0];
+    const waived = () => Array(rnd(2)).fill(same.replace("\n", ` /* dsaf-ignore ${colorRule} -- brand color of a partner */\n`));
+    const blocks = mix(Array.from({ length: 12 }, (_, i) => `.p${i} { margin: 0; }\n`), ...Array(k).fill(same), ...waived());
+    const dir = join(root, `once-${round}`);
+    write(dir, { "package.json": "{}", "a.css": blocks.join("") });
+    git(dir, "init", "-q", "-b", "main"), git(dir, "add", "-A"), git(dir, "commit", "-qm", "init");
+    const old = mix([], ...runAuditPipeline({ target: dir }).ciFindings.filter(isSame));
+    assert.equal(old.length, k, "R14-gate-47 control");
+    const j = rnd(k + 1);
+    const findingBaselinePath = join(root, `once-${round}.json`);
+    writeFindingBaseline(old.slice(0, j), findingBaselinePath, { repoRoot: dir, rootDir: root });
+    write(dir, { "a.css": mix(blocks, ...Array(m).fill(same), ...waived()).join("") });
+    if (renamed) git(dir, "mv", "a.css", "b.css");
+    for (const changedLines of [undefined, "main"]) {
+      const kept = changedLines ? k : 0;
+      const gatingNew = Math.max(0, k + m - Math.max(j, kept));
+      for (const [scopeNew, failOnNew] of [[true, true], [[false, false], [true, false], [false, true]][rnd(3)]]) {
+        const failOn = ["floor", "reflex", "none"][rnd(3)];
+        const res = runAuditPipeline({ target: dir, findingBaselinePath, scopeNew, failOnNew, failOn, ...(changedLines ? { changedLines } : {}) });
+        const got = res.ciFindings.filter((f) => isSame(f) && f.scope !== "pre-existing").length;
+        const want = scopeNew ? gatingNew : k + m - kept;
+        const what = `R14-gate-47 ${JSON.stringify({ round, k, m, j, renamed, changedLines, scopeNew, failOnNew, failOn })} ${JSON.stringify(res.ciFindings.map((f) => [f.ruleId, f.file, f.line, f.scope]))}`;
+        assert.deepEqual([got, res.passed], [want, !((failOn === "reflex" && want > 0) || (failOnNew && gatingNew > 0))], what);
+      }
+    }
+  }
+  // The same when the old file has a new name and another file took its old one, and with a baseline of the first format.
+  const reborn = repoOf("once-reborn", { "package.json": "{}", "a.css": old42["a.css"].replace(/^/, same) }, (dir) => {
+    const before = runAuditPipeline({ target: dir }).ciFindings.filter(isSame);
+    writeFindingBaseline(before, join(root, "reborn-2.json"), { repoRoot: dir, rootDir: root });
+    writeFileSync(join(root, "reborn-1.json"), JSON.stringify({ schema: "dsaf-baseline/1", entries: before.map((f) => ({ key: buildFindingKey(f, dir) })) }));
+    git(dir, "mv", "a.css", "b.css");
+  });
+  write(reborn, { "a.css": `.n { margin: 0; }\n${same}` });
+  for (const v of [1, 2]) {
+    const res = runAuditPipeline({ target: reborn, findingBaselinePath: join(root, `reborn-${v}.json`), scopeNew: true, failOnNew: true, changedLines: "main" });
+    assert.deepEqual([res.passed, res.ciFindings.filter(isSame).map((f) => `${f.file}:${f.line} ${f.scope}`)], [false, ["a.css:2 changed"]], `R14-gate-47 reborn, baseline ${v}`);
+  }
+
+  // R14-gate-48: a marker does not exempt the change that brings it, in a moved submodule or under a decomposed name either.
+  // In output that git ignores it works as it does without --changed-lines.
+  const marked = `<!-- @generated -->\n${page(BAD)}`;
+  const markers = repoOf("markers", { "package.json": "{}", "dsaf.config.json": '{"trustVendoredMarkers":true}', ".gitignore": "gen\n", "gen/out.html": marked, "cafe\u0301.html": `<!-- @generated -->\n${page(...LINES, BAD)}` }, (dir) => {
+    write(dir, { "ui/new.html": marked, "nai\u0308ve.html": marked });
+    insertFirst("cafe\u0301.html")(dir);
+    git(join(dir, "ui"), "add", "-A"), git(join(dir, "ui"), "commit", "-qm", "ui");
+  }, (dir) => {
+    write(dir, { "ui/old.txt": "x\n" });
+    git(join(dir, "ui"), "init", "-q", "-b", "main"), git(join(dir, "ui"), "add", "-A"), git(join(dir, "ui"), "commit", "-qm", "ui");
+  });
+  for (const [script, ...args] of [["audit-pipeline.mjs", "."], ["dsaf-hook.mjs", "check", ".", "--fail-on", "finish"]]) {
+    const res = run(markers, script, [...args, "--json", "--changed-lines", "main"]);
+    const out = JSON.parse(res.stdout);
+    const got = (out.ciFindings || out.active).filter((f) => f.ruleId === "dsaf/a11y-image-alt").map((f) => `${f.file.normalize("NFD")} ${f.tier}`).sort();
+    assert.deepEqual([res.status, got], [1, ["cafe\u0301.html finish", "gen/out.html finish", "nai\u0308ve.html floor", "ui/new.html floor"]], `R14-gate-48 ${script}`);
+  }
+
+  // R14-gate-49: edits that git is told not to report are named, once, and only for files that are there.
+  const unseen = repoOf("unseen", { "package.json": "{}", "a.html": page("ok"), "b.html": page("ok"), "c.html": page("ok") }, insertFirst("c.html"));
+  git(unseen, "update-index", "--assume-unchanged", "a.html"), git(unseen, "update-index", "--skip-worktree", "b.html", "package.json");
+  rmSync(join(unseen, "package.json"));
+  for (const [script, ...args] of [["audit-pipeline.mjs", ".", "--changed-lines", "main"], ["dsaf-hook.mjs", "check", ".", "--changed", "main"], ["dsaf-hook.mjs", "check", ".", "--changed", "main", "--changed-lines", "main"]]) {
+    const told = run(unseen, script, args).stderr.match(/Git does not report edits of .*/g);
+    assert.deepEqual(told, ["Git does not report edits of 2 file(s) (assume-unchanged or skip-worktree is set): a.html, b.html"], `R14-gate-49 ${args}`);
   }
 
   // A tree made by hand can hold names no checkout would write: "..", ".git", and files below a link that leaves the repository.

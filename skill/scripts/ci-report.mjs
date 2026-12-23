@@ -886,8 +886,8 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
 
 /**
  * `--changed-lines`: mark with `gated: true` each marker entry of `vendored` whose file is part of the diff
- * (`changedLines.files`, keyed like `vendored`) and was not already vendored before it. A new, copied or untracked
- * file is always marked. A modified or renamed file keeps its marker only when the file as it was at the merge base
+ * (`changedLines.entryFor`, paths like the keys of `vendored`) and was not already vendored before it. A new, copied or
+ * untracked file is always marked, and so is one of a moved submodule. Output that git ignores is not part of the diff. A modified or renamed file keeps its marker only when the file as it was at the merge base
  * (`readBaseHead(path)`, default `changedLines.readBaseHead` from gitChangedLines) already carried a marker in a
  * comment of its head. Reading the base, and not which lines the diff touched, is what closes the indirect routes:
  * lines deleted above an old "DO NOT EDIT" so that it enters the head window, or a comment opened around it, leave
@@ -897,11 +897,11 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
 export function markVendoredInDiff(vendored, changedLines, { readBaseHead = changedLines?.readBaseHead } = {}) {
   for (const [key, entry] of vendored || []) {
     if (entry.marker === "config") continue;
-    const ch = changedLines?.files?.get?.(key);
-    if (!ch) continue; // not in the diff: the file, marker included, is as it was at the merge base
+    const ch = typeof changedLines?.entryFor === "function" ? changedLines.entryFor(key) : changedLines?.files?.get?.(key);
+    if (!ch || ch.status === "ignored") continue; // not in the diff: the file, marker included, is as it was at the merge base
     let vendoredAtBase = false;
     if (ch.lines !== "all" && typeof readBaseHead === "function") {
-      const basePath = typeof ch.from === "string" && ch.from ? ch.from : key;
+      const basePath = changedLines.baseOf?.(key).path || (typeof ch.from === "string" && ch.from ? ch.from : key);
       let baseHead = null;
       try {
         baseHead = readBaseHead(basePath, VENDORED_HEAD_MAX_BYTES);

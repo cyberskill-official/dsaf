@@ -136,11 +136,12 @@ export function parseChangedLines(patchText, binaryOut = null, hunksOut = null) 
  * `entryFor(path)` (not enumerable, like all functions of the result) is the entry that says what happened to the
  * content read at a path: its own, or through links that did not change the one of the file they lead to. It is null for
  * a path that is as it was at the merge base (a tracked file, or a file of a submodule whose pointer did not move), and
- * has lines "all" for one that was not there or was reached another way (git-ignored output, a repointed link). When a
+ * has lines "all" for one that was not there (git-ignored output, status "ignored") or was reached another way (a
+ * repointed link). When a
  * link on the way to `dir` itself is new, repointed or not in git, that is every path.
  * Throws when `dir` is not in a git work tree, the ref is unknown, or no merge base is reachable (shallow clone).
  */
-export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromRef = false } = {}) {
+export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromRef = false, quiet = false } = {}) {
   const rootAbs = resolve(String(dir || "."));
   if (!existsSync(rootAbs) || !statSync(rootAbs).isDirectory()) {
     throw new Error(`${label}: target directory not found: ${rootAbs}`);
@@ -188,8 +189,15 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
   const untracked = git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
   if (!untracked.ok) throw new Error(`${label} ${ref}: git ls-files failed (${safeErr(untracked.err)})`);
 
-  const tracked = git(["ls-files", "--cached", "-z", "--", "."]);
+  const tracked = git(["ls-files", "--cached", "-v", "-z", "--", "."]);
   if (!tracked.ok) throw new Error(`${label} ${ref}: git ls-files failed (${safeErr(tracked.err)})`);
+  const listed = tracked.out.split("\0").filter(Boolean); // "<tag> <path>"
+  // Tags: lower case for assume-unchanged, S for skip-worktree (a sparse checkout sets it too, on files that are not there).
+  const unseen = listed.filter((l) => /^[a-zS] /.test(l) && existsSync(join(rootAbs, l.slice(2)))).map((l) => l.slice(2));
+  if (unseen.length > 0 && !quiet) {
+    const names = unseen.slice(0, 5).map(escCtl).join(", ");
+    console.error(`${label}: Git does not report edits of ${unseen.length} file(s) (assume-unchanged or skip-worktree is set): ${names}${unseen.length > 5 ? ", ..." : ""}`);
+  }
 
   const binary = new Set();
   const hunks = new Map();
@@ -224,7 +232,7 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
   // A path with no entry in `files` is unchanged only when git tracks it: the index lists it, or lists a parent
   // directory (a submodule pointer, which is in `files` when it moved or the submodule is dirty). Anything else is
   // git-ignored: it was not in the base commit, so nothing says its findings are old.
-  const index = new Set(tracked.out.split("\0"));
+  const index = new Set(listed.map((l) => l.slice(2)));
   const inBase = (rel) => {
     if (index.has(rel)) return true;
     for (let at = rel.lastIndexOf("/"); at > 0; at = rel.lastIndexOf("/", at - 1)) {
@@ -234,6 +242,12 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
     return false;
   };
   const unknown = Object.freeze({ status: "modified", lines: "all" });
+  const ignored = Object.freeze({ status: "ignored", lines: "all" });
+  // Neither the path nor a directory above it (a submodule, a repository inside this one) is known to git.
+  const isIgnored = (rel) => {
+    for (let at = rel; at !== ""; at = at.slice(0, Math.max(at.lastIndexOf("/"), 0))) if (index.has(at) || files.has(at) || files.has(`${at}/`)) return false;
+    return true;
+  };
   const rootReal = canonPathSimple(rootAbs);
   const define = (name, value) => Object.defineProperty(result, name, { enumerable: false, value });
   // The name git has for a path, where the disk ignores case and holds it with another one.
@@ -250,15 +264,18 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
     if (!sameTarget) return unknown;
     const { links: found, rel: at } = followLinks(rootReal, String(relPath || ""));
     const [rel, links] = [ownName(at), found.map(ownName)];
-    if (rel === null || links.some((l) => files.has(l) || !inBase(l))) return unknown;
+    if (rel === null || links.some((l) => files.has(l))) return unknown;
+    if (isIgnored(rel)) return ignored;
+    if (links.some((l) => !inBase(l))) return unknown;
     return files.get(rel) || (inBase(rel) ? null : unknown);
   });
-  // Where the content now read at a path was at the merge base: { path, line(n) }. Only for a path whose entry has a
-  // set of changed lines. Line n of the new file was line(n) of the old one, for a line the diff did not add.
+  // Where the content now read at a path was at the merge base: { path, from, line(n) }; `from` only when the diff renames
+  // or copies it. Lines only for a path whose entry has a set of changed lines. Line n of the new file was line(n) of the old one, for a line the diff did not add.
   define("baseOf", (relPath) => {
     const rel = ownName(followLinks(rootReal, String(relPath || "")).rel);
     return {
       path: files.get(rel)?.from ?? rel,
+      from: files.get(rel)?.from,
       line: (n) => (hunks.get(rel) || []).reduce((at, [start, count, oldCount]) => (n >= start + Math.max(count, 1) ? at + oldCount - count : at), n),
     };
   });
@@ -487,7 +504,7 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
       files: { has: (abs) => names.has(posixRel(dir, abs)), every: (test) => [...names].every(test) },
       was: (p) => {
         const now = [baseDir, "."].map((d) => resolve(d, String(p).trim()));
-        const from = now.map((x) => changed.files.get(posixRel(target, canonPathSimple(x)))?.from).filter(Boolean).map((x) => join(dir, x));
+        const from = now.map((x) => changed.baseOf(posixRel(target, canonPathSimple(x))).from).filter(Boolean).map((x) => join(dir, x));
         return [...now, ...from].find((x) => existsSync(x)) || null;
       },
     });
@@ -803,7 +820,7 @@ export function policyChangeFindings(changed, dir, { config = null, paths = [] }
  * --changed-lines) also for every file that one judges by its changes, so that together they gate what it gates alone.
  */
 export function changedFilesFilter(dir, ref, changedLines = null) {
-  const sets = [gitChangedLines(dir, ref, { label: "--changed", fromRef: true }), changedLines].filter(Boolean);
+  const sets = [gitChangedLines(dir, ref, { label: "--changed", fromRef: true, quiet: Boolean(changedLines) }), changedLines].filter(Boolean);
   return { has: (abs) => sets.some((c) => c.entryFor(posixRel(resolve(dir), abs)) !== null) };
 }
 

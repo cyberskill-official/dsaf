@@ -1842,6 +1842,7 @@ export function runAuditPipeline(optsArg = {}) {
         crossOsRatchet: Boolean(opts.crossOsRatchet),
         profile: gateProfile,
         ruleSet: opts.ruleSet || cfg?.ruleSet,
+        ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path } : {}),
       });
       findingBaselineDiff = {
         schema: bDiff.schema,
