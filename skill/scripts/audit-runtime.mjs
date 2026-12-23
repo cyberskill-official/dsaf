@@ -2167,6 +2167,10 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
     return route.fulfill({ status: 204, body: "" }).catch(() => {});
   };
   const routeTarget = !cdp && typeof page.context === "function" && page.context() ? page.context() : page;
+  // Playwright reports a popup only when its first document is there: for a blocked one, the browser's error page. On a
+  // busy machine that can be after the audit, so dispose() waits for the popups that are known to have been opened.
+  const popups = { opened: 0, requested: 0, reported: 0 };
+  let opener = null;
   const onRoute = async (route) => {
     if (disposed) return route.fallback().catch(() => {});
     const req = route.request();
@@ -2185,6 +2189,7 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
         }
       }
       if (framePending || (reqPage && reqPage !== page)) {
+        if (framePending && req.isNavigationRequest()) popups.requested++;
         note("blocked popup request", req.url());
         return route.abort("blockedbyclient").catch(() => {});
       }
@@ -2376,13 +2381,27 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
   };
   const onPopup = (p) => {
     if (p === page) return;
+    popups.reported++;
     note("closed popup", p.url() || "about:blank");
     p.close().catch(() => {});
   };
   await routeTarget.route("**/*", onRoute);
   if (onResponse) page.on("response", onResponse);
   page.on("framenavigated", onNavigated);
-  if (!cdp) routeTarget.on("page", onPopup);
+  if (!cdp) {
+    routeTarget.on("page", onPopup);
+    try {
+      // Chromium only (others throw): sent before window.open() returns, so it is here before any later answer of the page.
+      const session = await routeTarget.newCDPSession(page);
+      session.on("Page.windowOpen", ({ url }) => {
+        if (!url || /^(?:https?|file|blob|about):/i.test(url)) popups.opened++;
+        // data:, javascript:, mailto: and the like: Chromium opens no document for it, and Playwright never reports it.
+        else note("blocked popup", url);
+      });
+      await session.send("Page.enable");
+      opener = session;
+    } catch {}
+  }
   return {
     async arm() {
       const landed = page.url();
@@ -2403,7 +2422,17 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
     hasCdpViolation: () => cdpDisallowed,
     hasBlockedInitial: () => blockedInitial,
     async dispose() {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const until = Date.now() + 5000;
+      if (!cdp && !opener && !page.isClosed?.()) {
+        // ponytail: WebKit and Firefox do not say that a popup is on its way; it takes about as long as one answer of the page.
+        const asked = Date.now();
+        await Promise.race([Promise.resolve().then(() => page.evaluate("0")).catch(() => {}), pause(1000)]);
+        await pause(Math.min(100 + 10 * (Date.now() - asked), 2000));
+      }
+      while (Math.max(popups.opened, popups.requested) > popups.reported && !page.isClosed() && Date.now() < until) await pause(20);
       disposed = true;
+      await opener?.detach().catch(() => {});
       if (!cdp) routeTarget.off("page", onPopup);
       page.off("framenavigated", onNavigated);
       if (onResponse) page.off("response", onResponse);

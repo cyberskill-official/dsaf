@@ -2576,6 +2576,29 @@ export async function runSelfTest({
             if (kitBrowser) {
               const { blendOver, contrastRatio, parseCssColorToRgba } = await import("./audit-tokens.mjs");
               const { auditThemeScopeAndDarkPatches, inspectElement } = await import(RUNTIME_MODULE_URL);
+              // R14-runtime-12: a popup that opens just before the audit of a page ends is noted, however long the browser takes to
+              // show it: the page asks for it and the policy ends at once.
+              const popHome = pathToFileURL(join(scratch, "pop-home.html")).href;
+              writeFileSync(join(scratch, "pop-home.html"), "<!doctype html><title>p</title>\n");
+              const popupNotes = async (script) => {
+                const popPage = await kitBrowser.newPage();
+                const notes = [];
+                const nav = await installNavPolicy(popPage, popHome, { notes });
+                await popPage.goto(popHome);
+                await nav.arm();
+                await popPage.evaluate(script);
+                const start = Date.now();
+                await nav.dispose();
+                const quick = Date.now() - start < 5000; // the longest that dispose() waits for a popup that never comes
+                await popPage.close();
+                return [quick, ...notes.map((n) => n.slice(NAV_POLICY_NOTE.length).replace(/:.*/s, ""))];
+              };
+              assert.deepEqual(
+                [await popupNotes('window.open("../outside.html")'), await popupNotes('window.open("")'), await popupNotes('window.open("data:text/html,x")'), await popupNotes('window.open("mailto:a")'), await popupNotes("0")],
+                [[true, "blocked popup request", "closed popup"], [true, "closed popup"], [true, "blocked popup"], [true, "blocked popup"], [true]],
+                "R14-runtime-12"
+              );
+
               const page = await kitBrowser.newPage({ viewport: { width: 1000, height: 700 } });
               const pairs = [
                 ["color(display-p3 1 0 0)", "rgb(255 255 255)", 3.76],
