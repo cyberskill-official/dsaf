@@ -4138,6 +4138,12 @@ function isNamedContrastPair(fgPath, bgPath, namedColors) {
 }
 
 const FILL_SUFFIXES = new Set([...FILL_WORDS, "default", "base", "main", "solid", "rest"]);
+const STATE_WORD_RE = /^(?:hover|active|pressed|focus)$/;
+/** A color name without its state, and the state: "button bg hover" and "button hover bg" are "button bg" and "hover". */
+const splitState = (name) => {
+  const words = name.split(" ").filter((w) => !/^(?:default|rest)$/.test(w));
+  return [words.filter((w) => !STATE_WORD_RE.test(w)).join(" "), words.filter((w) => STATE_WORD_RE.test(w)).join(" ")];
+};
 const TIER_WORDS = new Set("primary secondary tertiary quaternary default base muted subtle strong emphasis".split(" "));
 const ownNameWords = (path) => {
   const words = numberedNameWords(path);
@@ -4165,12 +4171,15 @@ function ownersOfText(path) {
   }
   const owners = [];
   const at = words.findLastIndex((w, i) => i > 0 && /^(?:text|fg|foreground|color)$/.test(w) && !(w === "color" && words[i - 1] === "fg"));
-  if (at !== -1 && (at === words.length - 1 || words[at] === "color" || COMPONENT_WORD_RE.test(withoutNumbers(words[at - 1])))) {
+  if (at !== -1 && (words.slice(at + 1).every((w) => STATE_WORD_RE.test(w)) || words[at] === "color" || COMPONENT_WORD_RE.test(withoutNumbers(words[at - 1])))) {
     owners.push(...["bg", "background"].map((w) => words.with(at, w).join(" ")));
   }
   const m = /^(.+?) (foreground|fg|content|contrast text|contrast|text)$/.exec(words.join(" "));
-  // "danger-text" next to "danger" is as often danger-colored text for the page; "badge-text" next to "badge" is not.
-  if (m && (m[2] !== "text" || COMPONENT_WORD_RE.test(withoutNumbers(m[1].split(" ").at(-1))))) owners.push(m[1]);
+  // "danger-text" next to "danger" is as often danger-colored text for the page; "badge-text" and "surface-2-text" are not.
+  const last = withoutNumbers(m?.[1].split(" ").at(-1) ?? "");
+  if (m && (m[2] !== "text" || COMPONENT_WORD_RE.test(last) || /^(?:bg|background|surface)$/.test(last))) owners.push(m[1]);
+  // Radix: step 9 is the solid fill that "accent-contrast" is made for.
+  if (m?.[2] === "contrast") owners.push(`${m[1]}:9`);
   return owners;
 }
 
@@ -4253,17 +4262,18 @@ export function analyzeDtcgModesAndContrast(source) {
     return null;
   };
   // "card-color" next to "card-bg" (Bootstrap, Carbon), "success-content" or "accent-contrast" next to the fill it names.
-  const fillNames = new Set(tokens.map((t) => withoutNumbers(ownNameWords(t.path).join(" "))));
+  const fillNames = new Set(tokens.map((t) => ownNameWords(t.path).join(" ")));
   const isTextByItsFill = (p) => {
     const words = ownNameWords(p).map(withoutNumbers);
-    return /^(?:.+ color(?: .+)?|.+ (?:content|contrast))$/.test(words.join(" ")) && !FILL_WORDS.has(words[0]) && ownersOfText(p).some((o) => fillNames.has(withoutNumbers(o)));
+    return /^(?:.+ color(?: .+)?|.+ (?:content|contrast))$/.test(words.join(" ")) && !FILL_WORDS.has(words[0]) && ownersOfText(p).some((o) => fillNames.has(o));
+  };
+  const isTextByName = (p) => {
+    const roleSlice = stripCompSlug(splitCamel(p));
+    return fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice);
   };
   const fgPathMemo = new Map();
   const isFgPath = (p) => {
-    if (!fgPathMemo.has(p)) {
-      const roleSlice = stripCompSlug(splitCamel(p));
-      fgPathMemo.set(p, fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice) || isTextByItsFill(p));
-    }
+    if (!fgPathMemo.has(p)) fgPathMemo.set(p, isTextByName(p) || isTextByItsFill(p));
     return fgPathMemo.get(p);
   };
 
@@ -4612,17 +4622,27 @@ export function analyzeDtcgModesAndContrast(source) {
   const modeCounts = new Map();
   let contrastPairEvals = 0;
   const namedColors = new Set(resolvedColors.map((c) => colorNameWords(c.roleBasePath ?? c.path).join(" ")));
+  const textOwners = new Set(resolvedColors.filter((c) => isFgPath(c.path)).flatMap((c) => ownersOfText(stripModePath(c)).map((o) => splitState(o).join("|"))));
+  // "button-text" is also the text of "button-bg-hover", unless that state has a text of its own ("button-text-hover").
+  const isOnStateOfItsFill = (fgRole, bgRole) => {
+    if (!/hover|active|pressed|focus/.test(bgRole)) return false;
+    const fills = [...namesOfFill(bgRole).keys()].map(splitState);
+    const hasOwnText = fills.some((fill) => textOwners.has(fill.join("|")));
+    const owners = ownersOfText(fgRole).map(splitState);
+    return fills.some(([fill, state]) => state && owners.some(([owner, ownState]) => owner === fill && (ownState ? ownState === state : !hasOwnText)));
+  };
   // A pair nothing shows to be used is still measured, but marked `possible`: it never counts as a failure.
   const hasPairEvidence = (fg, bg) => {
     const onM = onRoleRe.exec(splitCamel(fg.path));
     const onRole = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
     if (onRole && !/^(?:surface|background|bg|canvas)$/.test(onRole)) return true;
     const [fgRole, bgRole] = [stripModePath(fg), stripModePath(bg)];
+    if (!onRole && isTextByName(fg.path) && isOnStateOfItsFill(fgRole, bgRole)) return true;
     // A component's text with a fill of its own ("btn-hover-color", "btn-hover-bg") is not drawn on the other fills.
-    if (!onRole && ownersOfText(fgRole).some((o) => COMPONENT_WORD_RE.test(withoutNumbers(o.split(" ")[0])) && fillsNamed(o, exactFills).length > 0)) return false;
+    if (!onRole && ownersOfText(fgRole).some((o) => COMPONENT_WORD_RE.test(withoutNumbers(o.split(" ")[0])) && exactFills.has(o))) return false;
     if (onRole) return isNamedContrastPair("text", bgRole, namedColors);
-    // "success-content" is a text only because "success" is a fill, so it is not text for the page; "base-content" is.
-    if (isTextByItsFill(fg.path) && /^(?:content|contrast)$/.test(colorNameWords(fgRole).at(-1)) && !ownersOfText(fgRole).some((o) => o.split(" ").every((w) => PAGE_SURFACE_WORDS.has(withoutNumbers(w))))) return false;
+    // "success-color" is a text only because "success-bg" is its fill, so it counts on that fill and on no other.
+    if (!isTextByName(fg.path)) return false;
     const comp = extractCompSlug(fgRole);
     return Boolean(comp && extractCompSlug(bgRole) === comp) || isNamedContrastPair(fgRole, bgRole, namedColors);
   };
@@ -4641,26 +4661,12 @@ export function analyzeDtcgModesAndContrast(source) {
     ...(evidence ? {} : { possible: true }),
   });
   const fillNameForms = resolvedColors.filter((c) => !isFgPath(c.path)).flatMap((c) => [...namesOfFill(c.roleBasePath ?? c.path)]);
-  const byBareName = (forms) => {
-    const groups = new Map();
-    for (const [name] of forms) {
-      const bare = withoutNumbers(name);
-      if (!groups.has(bare)) groups.set(bare, new Set());
-      groups.get(bare).add(name);
-    }
-    return groups;
-  };
-  const exactFills = byBareName(fillNameForms.filter(([, form]) => form === "exact"));
-  const allFills = byBareName(fillNameForms);
-  /** The names in `fills` that the owner of a text means: the same name, or without one those where only one side has a number ("chart-foreground" on "chart-1"). */
-  const fillsNamed = (owner, fills) => {
-    const names = fills.get(withoutNumbers(owner)) ?? new Set();
-    return names.has(owner) ? [owner] : [...names].filter((name) => numbersAgree(name, owner));
-  };
+  const allFills = new Set(fillNameForms.map(([name]) => name));
+  const exactFills = new Set(fillNameForms.filter(([, form]) => form === "exact").map(([name]) => name));
   /** Tests if a fill is the one that the name of a text with these `owners` belongs to. */
   const ownFillTest = (owners) => {
-    const best = owners.map((o) => fillsNamed(o, exactFills)).find((names) => names.length > 0);
-    const names = new Set(best ?? owners.flatMap((o) => fillsNamed(o, allFills)));
+    const best = owners.find((o) => exactFills.has(o));
+    const names = new Set(best ? [best] : owners.filter((o) => allFills.has(o)));
     // "background.primary" is as often the first page background as the fill "primary".
     return (bg) =>
       [...namesOfFill(bg.roleBasePath ?? bg.path)].some(
@@ -4677,7 +4683,6 @@ export function analyzeDtcgModesAndContrast(source) {
     const fgRolePath = stripModePath(fg);
     const fgComp = extractCompSlug(fgRolePath);
     const isOwnFill = ownFillTest(ownersOfText(fg.roleBasePath ?? fg.path));
-    const fgIsContrast = /(?:^|[._-])contrast$/.test(fgNormPath);
     if (isNonFillPath(fg.path) || numericScaleStepRe.test(fgNormPath)) continue;
     const onM = onRoleRe.exec(fgNormPath);
     const onRoleRaw = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
@@ -4708,8 +4713,6 @@ export function analyzeDtcgModesAndContrast(source) {
       const bgNormPath = splitCamel(bg.path);
       if (isNonFillPath(bg.path)) continue;
       if (!numericScaleStepRe.test(bgNormPath) && isOwnFill(bg)) {
-        // Radix: step 9 is the solid fill that the contrast text is made for; the other steps are not.
-        if (/[a-z][._-]?\d+$/.test(bgNormPath) && !/9$/.test(bgNormPath) && fgIsContrast) continue;
         addPair(fg, bg, true);
         continue;
       }

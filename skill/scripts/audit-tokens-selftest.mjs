@@ -6293,7 +6293,7 @@ export function runSelfTest({
             "Bootstrap",
             "body-color secondary-color danger-text-emphasis card-color btn-color btn-hover-color",
             "body-bg secondary-bg danger-bg-subtle card-bg btn-bg btn-hover-bg danger danger-border-subtle",
-            [...page("body-color secondary-color danger-text-emphasis", "body-bg card-bg"), "secondary-color on secondary-bg", "danger-text-emphasis on danger-bg-subtle", "card-color on card-bg", "btn-color on btn-bg", "btn-hover-color on btn-hover-bg"],
+            [...page("danger-text-emphasis", "body-bg card-bg"), "body-color on body-bg", "secondary-color on secondary-bg", "danger-text-emphasis on danger-bg-subtle", "card-color on card-bg", "btn-color on btn-bg", "btn-hover-color on btn-hover-bg"],
           ],
           ["MUI and others", "primary.contrastText success-content button-text on-badge brand-fg danger-text", "primary.main success button badge brand brand-bg danger", ["primary.contrastText on primary.main", "success-content on success", "button-text on button", "on-badge on badge", "brand-fg on brand-bg"]],
           ["prefixed fill", "accentForeground primary-foreground", "background.accent accent primary background.primary", ["accentForeground on accent", "accentForeground on background.accent", "primary-foreground on primary"]],
@@ -9526,8 +9526,7 @@ export function runSelfTest({
       assert.deepEqual(failing({ [fill1]: dark, [text1]: onLight, [fill2]: light, [text2]: onDark }), [`${text1} on ${fill1}`, `${text2} on ${fill2}`].sort(), `R14-tokens-70: ${text1}, ${fill1}`);
     }
     for (const [colors, want] of [
-      // One side without a number, and the numbers of the texts: still a pair.
-      [{ "chart-1": dark, "chart-foreground": onLight }, ["chart-foreground on chart-1"]],
+      // The numbers of the texts: still a pair.
       [{ "button.bg-1": dark, "button.text-2": onLight }, ["button.text-2 on button.bg-1"]],
       [{ "surface-1": dark, "text-2": onLight }, ["text-2 on surface-1"]],
       // Shades of a scale: no named pair, as before.
@@ -9536,8 +9535,60 @@ export function runSelfTest({
       // A text that only its fill makes a text is not text for the page.
       [{ success: dark, "success-content": onDark, bg: onDark, card: onDark }, []],
       [{ success: dark, "success-content": onLight, bg: onDark }, ["success-content on success"]],
-      [{ base: onDark, "base-content": light, card: onDark }, ["base-content on base", "base-content on card"]],
+      [{ base: onDark, "base-content": light, card: onDark }, ["base-content on base"]],
     ]) assert.deepEqual(failing(colors), want, `R14-tokens-70: ${JSON.stringify(colors)}`);
+  });
+
+  section("r14-tokens-71", () => {
+    // R14-tokens-71: a Floor pair that release 2026.12.15 did not have needs a name that says that the text is drawn on
+    // that fill. These spellings are all of them; all colors are too close, so each pair that counts fails.
+    const failing = (names) => {
+      const color = { $type: "color" };
+      for (const path of names) {
+        let node = color;
+        for (const key of path.split(".")) node = node[key] ??= {};
+        node.$value = "#777777";
+      }
+      return analyzeDtcgModesAndContrast({ color }).contrast.failingPairs.map((p) => `${p.fg} on ${p.bg}`.replaceAll("color.", "")).sort();
+    };
+    const owners = "success primary muted accent neutral link sidebar section chart accent-1 chart-a button-sm button-2xl".split(" ");
+    for (const [why, texts, fills, names = owners] of [
+      ["X-foreground is the text of X", "X-foreground X-fg X-contrast-text", "X X.DEFAULT X-base X-solid X-fill"],
+      ["the same with the state in both names", "X-hover-foreground", "X-hover"],
+      ["X-text is the text of the component X", "X-text", "X X.DEFAULT X-base X-solid", ["btn", "badge", "tooltip", "sidebar", "btn-1"]],
+      ["content and contrast say it too", "X-content X-contrast", "X"],
+      ["X-color is the text of X-bg", "X-color X.color", "X-bg X-background X.bg"],
+      ["the same with the state in both names", "X-hover-color", "X-hover-bg"],
+      ["step 9 of a Radix scale is made for the contrast text", "X-contrast", "X-9", ["accent", "gray"]],
+    ]) {
+      for (const x of names) for (const t of texts.split(" ")) for (const f of fills.split(" ")) {
+        const [text, fill] = [t, f].map((n) => n.replace("X", x));
+        // A text that is one without its fill has no other pair; "success-foreground" is also page text next to "success.DEFAULT", as before.
+        const isOnlyByFill = /(?:color|content|contrast)$/.test(text);
+        for (const page of ["bg", "surface-raised", "canvas"]) {
+          const got = failing([text, fill, page]).filter((pair) => isOnlyByFill || !pair.endsWith(` on ${page}`));
+          assert.deepEqual(got, [`${text} on ${fill}`], `R14-tokens-71: ${why}: ${text}, ${fill}, ${page}`);
+        }
+      }
+    }
+    for (const [names, want, why] of [
+      // The release did not have these, and the name does not say them.
+      ["success-color success-bg bg body-bg card", ["success-color on success-bg"], "a text that only its fill makes a text"],
+      ["body-color body-bg secondary-color secondary-bg card-bg", ["body-color on body-bg", "secondary-color on secondary-bg"], "Bootstrap"],
+      ["accent-1-foreground accent accent-1-bg", ["accent-1-foreground on accent-1-bg"], "the number is only in the text"],
+      ["accent-foreground accent-1 accent-2 accent-9 accent-12", [], "no text fits a whole scale"],
+      ["accent-content accent-fg accent-1 accent-12", [], "no text fits a whole scale"],
+      ["accent-contrast accent-1 accent-9 accent-12", ["accent-contrast on accent-9"], "Radix"],
+      ["on-surface-2 surface-2-bg surface", ["on-surface-2 on surface-2-bg"], "the number is only in the text"],
+      // The release had these, and the name says them.
+      ["button-text button-bg button-bg-hover", ["button-text on button-bg", "button-text on button-bg-hover"], "one text for all states"],
+      ["button.text button.bg.default button.bg.active", ["button.text on button.bg.active", "button.text on button.bg.default"], "one text for all states"],
+      ["button.text.default button.text.hover button.bg.default button.bg.hover", ["button.text.default on button.bg.default", "button.text.hover on button.bg.hover"], "a text for each state"],
+      ["btn-text btn-hover-text btn-bg-hover", ["btn-hover-text on btn-bg-hover"], "the state is not at the same place"],
+      ["neutral-text-hover neutral-bg-hover", ["neutral-text-hover on neutral-bg-hover"], "the same state"],
+      ["surface-2-text surface-2", ["surface-2-text on surface-2"], "a surface is no text color"],
+      ["success-text success bg", ["success-text on bg"], "success-colored text for the page"],
+    ]) assert.deepEqual(failing(names.split(" ")), want, `R14-tokens-71: ${why}: ${names}`);
   });
 
   section("r14-tokens-62", () => {
