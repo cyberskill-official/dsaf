@@ -1775,6 +1775,38 @@ export function runSelfTest({
     const pair = (bg, mode, ratio) => aboutOf(readSource(tokens, "t.tokens.json"), { ruleId: "dsaf/dtcg-contrast-fail", line: 1, message: `DTCG contrast fail (${mode}): color.text on ${bg} = ${ratio}:1 (< 4.5:1)` }, identityOfRule("dsaf/dtcg-contrast-fail")).text;
     assert.equal(pair("color.card", "light", 2.1), pair("color.card", "light", 2.2), "R14-gate-71: a pair");
     assert.equal(new Set([pair("color.card", "light", 2), pair("color.panel", "light", 2), pair("color.card", "dark", 2)]).size, 3, "R14-gate-71: another token or another mode is another pair");
+    // R14-agent-64: a `${mixin}` on a line of its own, and a tag with template code in it, is not a part of what stands beside it. An
+    // entry from when it was one still answers for that code, for one finding.
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-former-"));
+    try {
+      const naked = (row) => ({ ruleId: "dsaf/no-outline-none-naked", tier: "floor", file: "a.tsx", line: row, column: 3, message: "m" });
+      const tsx = (...rows) => `const A = styled.a\`\n  ${rows.join("\n  ")}\n\`;\n`;
+      const newIn = (text, list, doc) => {
+        writeFileSync(join(dir, "a.tsx"), text);
+        const { newCount, resolvedCount } = diffFindingsAgainstBaseline(list, doc, { repoRoot: dir, warnMismatch: false });
+        return [newCount, resolvedCount];
+      };
+      const baselineOf = (text, list) => {
+        writeFileSync(join(dir, "a.tsx"), text);
+        return writeFindingBaseline(list, join(dir, "b.json"), { repoRoot: dir });
+      };
+      const [plain, mixed] = [tsx("outline: none;"), tsx("${size}", "outline: none;")];
+      assert.deepEqual(newIn(mixed, [naked(3)], baselineOf(plain, [naked(2)])), [0, 0], "R14-agent-64: a mixin comes above it");
+      const doc = baselineOf(mixed, [naked(3)]);
+      const former = aboutOf(readSource(mixed, "a.tsx"), naked(3), identityOfRule("dsaf/no-outline-none-naked")).former;
+      assert.match(former, /\$\{size\}outline:none$/, "R14-agent-64");
+      const before = structuredClone(doc);
+      const [entry] = before.entries;
+      entry.snippetHash = `s:${createHash("sha256").update(former).digest("hex").slice(0, 16)}`;
+      assert.deepEqual(newIn(mixed, [naked(3)], before), [0, 0], "R14-agent-64: the earlier entry");
+      assert.deepEqual(newIn(tsx("${size}", "outline: none;", "${size}", "outline: none;"), [naked(3), naked(5)], before), [1, 0], "R14-agent-64: it answers once");
+      assert.deepEqual(newIn(tsx("${size}", "outline: 0;"), [naked(3)], before), [1, 1], "R14-agent-64: another value");
+      for (const [rows, at] of [[["outline: none;", "${size}", "outline: none;"], [2, 4]], [["${size}", "outline: none;", "outline: none;"], [3, 4]]]) {
+        assert.deepEqual(newIn(tsx(...rows), at.map(naked), { ...before, entries: [entry, ...doc.entries] }), [0, 0], "R14-agent-64: each finding gets the entry that only it can have");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     // Several findings of one rule can be about one file.
     for (const [rule, message] of [
       ["component-parity-gap", (name, rest) => `Component '${name}' has incomplete 5-way parity (missing: ${rest}).`],

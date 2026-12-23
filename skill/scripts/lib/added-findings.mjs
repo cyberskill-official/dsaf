@@ -12,13 +12,14 @@
  *                selector. Each selector with the defect is one form; the scan names them (BAD_BRANCHES in css-core.mjs).
  *   class string the string, and the name and the keys that it belongs to. Any other script: the statement.
  *   page         for PAGE_WIDE the file.
+ * A finding that stands for several defects (`defectCount`) counts as often.
  * finding-identity.mjs says what a finding stands on, and gives one spelling to what a formatter writes in several ways.
  *
  * ponytail: two elements with the same text, one bad and one clean only by what is around them, count as one that moved. Add the
  * parents to the form if that ever hides a defect.
  */
 import { BAD_BRANCHES, selectorBranches } from "./css-core.mjs";
-import { VOID_TAG_RE, aboutOf, identityKindOf, normalizeUnit, readSource, unitCounts, unitsIn } from "./finding-identity.mjs";
+import { aboutOf, elementsOf, identityKindOf, normalizeUnit, readSource, unitsByText, unitsIn } from "./finding-identity.mjs";
 
 const TIER_RANK = { finish: 1, reflex: 2, floor: 3 };
 const MAX_BRANCHES = 1024; // of one selector list
@@ -32,17 +33,14 @@ const IS_LINE_RE = /^(?:label|summary|h[1-6]|p|span|.*button)$/i; // never a con
 /** One spelling for a piece of a page, without `{" "}`, a space at the end of a line, and `{}`, where a comment stood. */
 const flat = (text) => normalizeUnit(text.replace(/\{\s*(?:(["'`])\s*\1\s*)?\}/g, " "));
 
-/** The name of the element with this opening tag, and what stands between its tags. */
-function elementOf({ clean }, { start, end }) {
-  const [, name] = /^<([\w.:-]*)/.exec(clean.slice(start, end));
-  if (clean[end - 2] === "/" || (VOID_TAG_RE.test(name) && !/^[A-Z][a-z]/.test(name))) return { name, content: "" }; // `<Link>` is a component
-  const text = clean.slice(end, end + MAX_CONTENT);
-  let depth = 1;
-  for (const m of text.matchAll(new RegExp(`<(/?)${name.replace(/\W/g, "\\$&")}(?![\\w.:-])(?![^<>]*/>)`, "g"))) {
-    depth += m[1] ? -1 : 1;
-    if (depth === 0) return { name, content: flat(text.slice(0, m.index)) };
+/** What stands in the element with the tag at `start`. */
+function contentAt(src, start) {
+  src.contents ??= new Map();
+  if (!src.contents.has(start)) {
+    const { from, to } = elementsOf(src).get(start);
+    src.contents.set(start, flat(src.clean.slice(from, Math.min(to, from + MAX_CONTENT))));
   }
-  return { name, content: flat(text) };
+  return src.contents.get(start);
 }
 
 /** One spelling for a selector, where white space can be a combinator. */
@@ -60,11 +58,18 @@ function flatSelectors(levels) {
   return all;
 }
 
+/** The heads of the blocks around a place, and those of them that are selectors. */
+function headsAt(src, at) {
+  const around = unitsIn(src.blocks, at, at + 1).map(({ start, open }) => src.clean.slice(start, open));
+  return [around, around.filter((head) => !/^\s*@(?!at-root\s+[^\s(]|nest\b)/i.test(head))];
+}
+
+const withoutHoles = (selector) => selector.replace(/\$\{(?:[^{}]|\{[^{}]*\})*\}|\.dsaf-styled-root|&|\s/g, "");
+
 /** The forms of a declaration, a selector or a piece of script: one for each selector that it is for. */
 function formsInCode(src, f, { unit, part }) {
   const at = src.lineStarts[f.line - 1] + (f.column ?? 1) - 1;
-  const around = unitsIn(src.blocks, at, at + 1).map(({ start, open }) => src.clean.slice(start, open));
-  const levels = around.filter((head) => !/^\s*@(?!at-root\s+[^\s(]|nest\b)/i.test(head));
+  const [around, levels] = headsAt(src, at);
   const names = around.filter((head) => !levels.includes(head)).map(normalizeUnit);
   let own = part.kind === "selector" ? "" : unit;
   if (part.kind !== "selector") {
@@ -81,7 +86,13 @@ function formsInCode(src, f, { unit, part }) {
     }
   }
   // The scan knows which selectors of a list have the defect: the one with a ring is not one of them.
-  const bad = src.isJudged ? f[BAD_BRANCHES]?.get().map(spelled) : null;
+  let bad = src.isJudged ? f[BAD_BRANCHES]?.get().map(spelled) : null;
+  // It leaves out what is filled in, `${Icon}:focus`, and that is a part of the name.
+  if (bad && levels.some((head) => head.includes("${"))) {
+    const known = new Set(bad.map(withoutHoles));
+    const told = flatSelectors(levels).filter((selector) => known.has(withoutHoles(selector)));
+    if (told.length > 0) bad = told;
+  }
   return [...new Set(bad ?? flatSelectors(levels))].map((selector) => [own, selector, ...names].join("\0"));
 }
 
@@ -91,26 +102,27 @@ function placeOf(src, f, kind, about) {
   const told = String(f.message ?? "").replace(/\bline \d+/g, "line");
   if (f.ruleId === "dsaf/a11y-no-duplicate-id") return { forms: [told] }; // it can stand on either of the two elements
   if (!about?.part) return { forms: [about?.text ?? `${told}\0${normalizeUnit(f.snippet)}`] };
-  return about.part.kind === "tag" ? { tag: about.unit, part: about.part, ...elementOf(src, about.part) } : { forms: formsInCode(src, f, about) };
+  return about.part.kind === "tag" ? { tag: about.unit, part: about.part, name: elementsOf(src).get(about.part.start).name, content: contentAt(src, about.part.start) } : { forms: formsInCode(src, f, about) };
 }
 
 /** A file and its findings, each with the code that it stands on. */
-function readFile({ origin, path = origin, text, findings }, isJudged) {
+function readFile({ origin, path = origin, text, findings, isUnread }, isJudged) {
   const src = readSource(String(text ?? "").replace(/\r\n?/g, "\n"), path); // null for a file that was not checked
   src.isJudged = isJudged;
   const found = (findings ?? []).map((f) => {
     const kind = identityKindOf(f.ruleId, true);
     const about = aboutOf(src, f, kind);
     const { start, end } = about?.part ?? { start: src.lineStarts[f.line - 1], end: src.lineStarts[f.line] };
-    return { f, code: start === undefined ? "" : src.raw.slice(start, end).replace(/\s+/g, " ").trim(), ...placeOf(src, f, kind, about) };
+    return { f, unit: about?.part && about.unit, start, code: start === undefined ? "" : src.raw.slice(start, end).replace(/\s+/g, " ").trim(), ...placeOf(src, f, kind, about) };
   });
-  return { origin, src, found };
+  return { origin, src, found, isUnread };
 }
 
 /**
  * The findings that an edit adds, as a Map: finding -> `{ code, isChange }`: the code that it stands on, and whether a finding of the
  * same rule went away with the edit, so that this can be code that had it and changed. `after` and `before`:
- * `{ origin, path?, text, findings }` for each file, with the file that it was before the edit in `origin`.
+ * `{ origin, path?, text, findings }` for each file, with the file that it was before the edit in `origin`. `isUnread`: nobody
+ * knows the findings that a file of `before` had. `isUnknown` of a finding: the code that it stands on can come from such a file.
  */
 export function addedFindings(after, before) {
   const added = new Map();
@@ -123,7 +135,7 @@ export function addedFindings(after, before) {
   const groups = new Map();
   const groupOf = ({ f, tag, name }) => {
     const key = `${f.ruleId}\0${tag}`;
-    if (!groups.has(key)) groups.set(key, { tag, end: `</${name}>`, parts: new Set(), was: [], now: [] });
+    if (!groups.has(key)) groups.set(key, { tag, name, parts: new Set(), was: [], now: [] });
     return groups.get(key);
   };
   for (const [side, files] of Object.entries({ was, now })) {
@@ -133,22 +145,21 @@ export function addedFindings(after, before) {
       groupOf(x)[side].push(x.content);
     }
   }
-  const countOf = (tag) => [...was, ...now].reduce((n, { src }) => n + (unitCounts(src).get(tag) ?? 0), 0);
+  const numberIn = (files, unit) => files.reduce((n, { src }) => n + (unitsByText(src).get(unit)?.length ?? 0), 0);
   /** Is the content of one of them the content of another element with this name in the files? */
-  const isElsewhere = (contents, files, own, end) => {
-    const others = [...new Set(contents)].filter((x) => x && !own.includes(x));
-    return others.length > 0 && files.some(({ src }) => {
-      const rest = own.reduce((text, x) => (x ? text.replaceAll(x, "\0") : text), (src.flat ??= flat(src.clean)));
-      return others.some((x) => rest.includes(`>${x}${end}`));
-    });
+  const isElsewhere = (contents, files, own, { name, parts }) => {
+    const others = new Set(contents.filter((x) => x && !own.includes(x)));
+    return others.size > 0 && files.some(({ src }) => src.units.some((part) => part.kind === "tag" && !parts.has(part) && elementsOf(src).get(part.start).name === name && others.has(contentAt(src, part.start))));
   };
-  const isByContent = (group) => (group.isByContent ??= countOf(group.tag) > group.parts.size || isElsewhere(group.was, now, group.now, group.end) || isElsewhere(group.now, was, group.was, group.end));
+  const isByContent = (group) => (group.isByContent ??= numberIn([...was, ...now], group.tag) > group.parts.size || isElsewhere(group.was, now, group.now, group) || isElsewhere(group.now, was, group.was, group));
   const isContainer = ({ content, name }) => !IS_LINE_RE.test(name) && (content === "" || content.includes("<"));
   // A page that is only in another place now is the page that it was.
   const pageOf = ({ origin, src }) => (was.some((o) => o.origin === origin) ? origin : was.find((o) => o.src.clean.trim() === src.clean.trim() && !now.some((n) => n.origin === o.origin))?.origin ?? origin);
   const formsOf = (file, x) => {
     const isWhole = x.tag && (NAMED_BY_CONTENT.has(x.f.ruleId) || !isContainer(x) || isByContent(groupOf(x)));
-    return (x.isPage ? [pageOf(file)] : x.forms ?? [isWhole ? `${x.tag}\0${x.content}` : x.tag]).map((form) => `${x.f.ruleId}\0${form}`);
+    const forms = x.isPage ? [pageOf(file)] : x.forms ?? [isWhole ? `${x.tag}\0${x.content}` : x.tag];
+    // One finding for several defects counts as often: `defectCount`.
+    return Array.from({ length: Math.min(x.f.defectCount || 1, MAX_JUDGED) }, () => forms.map((form) => `${x.f.ruleId}\0${form}`)).flat();
   };
 
   const rankOf = (f) => TIER_RANK[f.tier] ?? 3;
@@ -161,6 +172,23 @@ export function addedFindings(after, before) {
       }
     }
   }
+  /** How often code like this is there for each selector. */
+  const selectorsWith = (src, unit) => {
+    src.selectors ??= new Map();
+    if (!src.selectors.has(unit)) {
+      const count = new Map();
+      for (const { start } of unitsByText(src).get(unit) ?? []) for (const x of flatSelectors(headsAt(src, start)[1])) count.set(x, (count.get(x) ?? 0) + 1);
+      src.selectors.set(unit, count);
+    }
+    return src.selectors.get(unit);
+  };
+  /** Is code like this, for one of the same selectors, no longer in a file that was not read? */
+  const hasLeft = ({ src }, { unit, start }) =>
+    unit !== undefined && was.some((o) => {
+      if (!o.isUnread || !unitsByText(o.src).has(unit)) return false;
+      const kept = now.filter((n) => n.origin === o.origin);
+      return flatSelectors(headsAt(src, start)[1]).some((x) => (selectorsWith(o.src, unit).get(x) ?? 0) > kept.reduce((n, k) => n + (selectorsWith(k.src, unit).get(x) ?? 0), 0));
+    });
   for (const file of now) {
     for (const x of file.found) {
       const isOld = formsOf(file, x).map((form) => {
@@ -168,7 +196,7 @@ export function addedFindings(after, before) {
         const i = ranks.findIndex((rank) => rank >= rankOf(x.f)); // a lower tier does not stand for a higher one
         return i !== -1 && ranks.splice(i, 1).length > 0;
       });
-      if (!isOld.every(Boolean)) added.set(x.f, { code: x.code });
+      if (!isOld.every(Boolean)) added.set(x.f, { code: x.code, ...(hasLeft(file, x) ? { isUnknown: true } : {}) });
     }
   }
   const gone = new Set([...left].filter(([, ranks]) => ranks.length > 0).map(([form]) => form.split("\0")[0]));

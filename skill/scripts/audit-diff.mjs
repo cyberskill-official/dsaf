@@ -19,7 +19,7 @@ import { DSAF_VERSION } from "./version.mjs";
 import { fileScanRuleIds } from "./rule-api.mjs";
 import { MODULE_RULES, legacyRuleIds } from "./rule-registry.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
-import { aboutOf, identityKindOf, normalizeSnippet, normalizeUnit, normalizeValuePart, placeText, readSource, unitCounts, unitsIn } from "./lib/finding-identity.mjs";
+import { aboutOf, identityKindOf, normalizeSnippet, normalizeUnit, normalizeValuePart, placeText, readSource, unitsByText, unitsIn } from "./lib/finding-identity.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -713,6 +713,7 @@ function sourceReader(repoRoot) {
  * `browser`: the options of the browser audit the findings come from. `loadSource`: a sourceReader.
  * `unit`: the part of the file that the finding stands on, the only thing that can move to another file; undefined when it
  * has none, or when it is not certain: then the finding is known by its rule, message and file.
+ * `formerHash`: the hash that an entry can have from before the code was told from what is around it.
  * `places`: the files that an entry of the finding can name. `earlier()`: the hashes that entries of earlier releases can
  * have for the finding, `[field, hash]`; `lineOneHash()`: one that names the page or line 1 of the file only.
  */
@@ -765,7 +766,7 @@ function buildV2Records(list, repoRoot, { browser = [], loadSource = sourceReade
     const occurrence = seen.get(seenKey) ?? 0;
     seen.set(seenKey, occurrence + 1);
     const { defectCount } = finding;
-    return { ruleId, tier, file, snippetHash, occurrence, ...(defectCount > 0 ? { defectCount } : {}), ...(isBrowser ? { browser } : {}), finding, unit: about?.unit, places: [...new Set([file, place])], earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
+    return { ruleId, tier, file, snippetHash, occurrence, ...(defectCount > 0 ? { defectCount } : {}), ...(isBrowser ? { browser } : {}), finding, unit: about?.unit, formerHash: about?.former && SOURCE_HASH + hash16(about.former), places: [...new Set([file, place])], earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
   });
 }
 
@@ -1155,7 +1156,7 @@ function entryStates(report, root, baselineDoc = {}, loadSource = sourceReader(r
       const src = loadSource(path);
       // The hash of a token, or of an entry of an earlier release, does not say which part of the source it is of.
       if (!src || kind === "token" || ruleId === "dsaf/tailwind-theme-contract" || !snippetHash?.startsWith(SOURCE_HASH)) return true;
-      src.hashes ??= new Set([...unitCounts(src).keys()].map(sourceHashOf));
+      src.hashes ??= new Set([...unitsByText(src).keys()].map(sourceHashOf));
       return src.hashes.has(snippetHash);
     });
   };
@@ -1325,6 +1326,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
           return {
             finding: r.finding,
             keys: [["key", keyed(r.snippetHash)]],
+            formerKeys: r.formerHash ? [["key", keyed(r.formerHash)]] : [],
             get earlierKeys() {
               return (this.earlierOnce ??= r.earlier().map(([field, hash]) => [field === "preciseHash" ? "pkey" : "key", keyed(hash)]));
             },
@@ -1411,7 +1413,9 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
         cur.moved = !isV1 && !cur.places.includes(cur.item.fileKey);
       }
     };
-    match((cur) => cur.keys, from);
+    // One with two keys comes last, and takes the entry that only it can have.
+    match((cur) => (cur.formerKeys?.length > 0 ? [] : cur.keys), from);
+    match((cur) => [...(cur.formerKeys ?? []), ...cur.keys], from);
     if (hasEarlier) match((cur) => cur.earlierKeys ?? [], from.filter((it) => it.isEarlier && (atOwnPlace || states.isGone(it.fileKey))));
     // Entries that name the page or the file, not the finding. No longer written.
     if (atOwnPlace) match(pageKeysOf, isV1 ? from : from.filter((it) => !it.entry.snippetHash.startsWith(SOURCE_HASH)));
@@ -1438,13 +1442,13 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const hasLeft = (it, cur) => {
     if (states.isGone(it.fileKey)) return !states.scope || !isMovedOut(it);
     const src = loadSource(it.fileKey);
-    return Boolean(src) && (unitCounts(src).get(cur.unit) ?? 0) <= (present.get(`${it.fileKey}\0${it.key}`) ?? 0);
+    return Boolean(src) && (unitsByText(src).get(cur.unit)?.length ?? 0) <= (present.get(`${it.fileKey}\0${it.key}`) ?? 0);
   };
   // Findings that left their file: first the pair of files that share the most, so that a renamed file keeps all of its
   // entries and a copy in a third file gets none. Only what stands on a part of the source can move.
   const claimMoved = (all, entries, neededBy) => {
     const list = all.filter((cur) => !cur.item && cur.unit !== undefined);
-    const byKey = new Map(list.map((cur) => [cur.keys[0][1], cur]));
+    const byKey = new Map(list.flatMap((cur) => [...(cur.formerKeys ?? []), ...cur.keys].map(([, key]) => [key, cur])));
     const from = entries.filter((it) => it.isEarlier || (byKey.has(it.key) && hasLeft(it, byKey.get(it.key))));
     const [openOf, freeOf, filesOf] = [new Map(), new Map(), new Map()];
     const add = (map, key, value) => (map.has(key) ? map.get(key).push(value) : map.set(key, [value]));
@@ -1493,7 +1497,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     const wasThere = ({ fileKey, entry }) => {
       if (!hashesAtBase.has(fileKey)) {
         const text = opts.baseTextOf?.(fileKey);
-        hashesAtBase.set(fileKey, new Set(text ? [...unitCounts(readSource(text.replace(/\r\n?/g, "\n"), fileKey)).keys()].map(sourceHashOf) : []));
+        hashesAtBase.set(fileKey, new Set(text ? [...unitsByText(readSource(text.replace(/\r\n?/g, "\n"), fileKey)).keys()].map(sourceHashOf) : []));
       }
       return hashesAtBase.get(fileKey).has(entry.snippetHash);
     };

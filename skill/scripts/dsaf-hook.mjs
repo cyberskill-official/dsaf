@@ -29708,9 +29708,14 @@ function runPatchHook(payload, isPreEdit, options) {
     for (const result of results) if (result.res.findings && old.get(result.file.origin)?.res.notChecked) result.res = old.get(result.file.origin).res;
     const isNew = addedFindings(
       results.map(({ path, file, res }) => ({ origin: file.origin, path, text: file.text, findings: res.findings })),
-      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings }))
+      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings, isUnread: Boolean(res.notChecked) }))
     );
-    for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => isNew.has(f));
+    for (const { res } of results) {
+      if (!res.findings) continue;
+      // Code that can come from a file whose findings nobody knows.
+      if (res.findings.some((f) => isNew.get(f)?.isUnknown)) res.notChecked = "it has code from a file of the patch that was not checked";
+      res.findings = res.findings.filter((f) => isNew.has(f) && !isNew.get(f).isUnknown);
+    }
     for (const [f, about] of isNew) added.set(f, about);
     return results;
   };
@@ -30282,9 +30287,10 @@ export function runHookStdin(rawStdin, options = {}) {
   });
   let added;
   if (isPreEdit && !options.raw && diskText !== null && blocking.length > 0) {
-    // Only what the edit adds is held against it. Without an answer for the file as it is now, every finding counts as added.
+    // Only what the edit adds is held against it. Without an answer for the file as it is now nobody knows what that is.
     const left = stdinBudgetMs > 0 ? stdinBudgetMs - (performance.now() - startedAt) : Infinity;
-    const old = left <= 0 ? {} : runHookStdin(JSON.stringify({ ...payload, tool_input: { file_path: filePath, content: diskText } }), { ...options, raw: true, gate: "pre-edit", fileTimeoutMs: left === Infinity ? 0 : left });
+    const old = left <= 0 ? { notChecked: tooSlow } : runHookStdin(JSON.stringify({ ...payload, tool_input: { file_path: filePath, content: diskText } }), { ...options, raw: true, gate: "pre-edit", fileTimeoutMs: left === Infinity ? 0 : left });
+    if (old.notChecked) return emitHookAnalysisError(new Error(`not checked: the file as it is now: ${old.notChecked}`));
     added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }]);
     blocking = blocking.filter((f) => added.has(f));
   }

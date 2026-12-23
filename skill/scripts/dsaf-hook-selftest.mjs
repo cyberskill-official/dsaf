@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { addedFindings } from "./lib/added-findings.mjs";
+import { aboutOf, elementsOf, identityKindOf, readSource } from "./lib/finding-identity.mjs";
 import { BAD_BRANCHES, countBadBranches, selectorBranches } from "./lib/css-core.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
 import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines, TEMPLATE_TAG_RE } from "./lib/source-lexer.mjs";
@@ -738,6 +739,22 @@ export function runSelfTest({
       assert.match(contextOf(out), /src\/b\.css, line 1\)/);
       assert.match(contextOf(out), /not checked: src\/a\.css \(/);
     }
+    // R14-agent-65: nobody knows what a file that was not read had. Its code in another file is not checked; other code is new.
+    const cut = ["*** Update File: src/a.css", "@@", "-.two { margin: 0; }", "-.three { margin: 0; }"];
+    for (const [name, moved, isDenied] of [["its code", bad, false], ["other code", bad.replace(".x", ".q"), true]]) {
+      writeFileSync(join(repo, "src/a.css"), `${bad}\n.two { margin: 0; }\n.three { margin: 0; }\n`);
+      const out = pre(patchOf(...cut.toSpliced(2, 0, `-${bad}`), `+${good}`, "*** Add File: src/c.css", `+${moved}`), { maxFileBytes: 45 });
+      assert.equal(out.hookSpecificOutput.permissionDecision, isDenied ? "deny" : undefined, `R14-agent-65: ${name}: ${JSON.stringify(out)}`);
+      assert.match(contextOf(out), isDenied ? /src\/c\.css, line 1\)/ : /not checked: src\/c\.css \(it has code from a file of the patch that was not checked\)/, `R14-agent-65: ${name}`);
+    }
+    // The file of a single edit, when only the content after the edit was scanned in time.
+    writeFileSync(join(repo, "src/a.css"), Array.from({ length: 30_000 }, (_, i) => `.k${i}:focus, .j${i} > a { outline: none; margin: 0; }\n`).join(""));
+    const slow = JSON.stringify({ cwd: repo, hook_event_name: "PreToolUse", tool_name: "Write", tool_input: { file_path: join(repo, "src/a.css"), content: `${bad}\n` } });
+    for (const format of ["claude", "cursor"]) {
+      const out = JSON.stringify(runHookStdin(slow, { gate: "pre-edit", fileTimeoutMs: 1000, maxFileBytes: 9e6, format }));
+      assert.match(out, /not checked: /, `R14-agent-65: ${format}`);
+      assert.doesNotMatch(out, /finding\(s\)/, `R14-agent-65: ${format}`);
+    }
     // One time budget for the whole patch: the files after it are named.
     assert.match(contextOf(post(big, { fileTimeoutMs: 1e-6 })), /not checked: src\/a\.css \(.*src\/b\.css \(/);
     assert.equal(pre(big, { fileTimeoutMs: 1e-6 }).hookSpecificOutput.permissionDecision, undefined, "a file that was not checked is not denied");
@@ -1026,7 +1043,39 @@ export function runSelfTest({
         ["an old heading after another one", H(html("<h1>a</h1>\n<h3>b</h3>")), H(html("<h1>a</h1>\n<p>x</p>\n<h4>c</h4>")), false, { tier: "all" }],
         ["one more heading skips a level", H(html("<h1>a</h1>\n<h3>b</h3>")), H(html("<h1>a</h1>\n<h3>b</h3>\n<h5>c</h5>")), true, { tier: "all" }],
         ["the two elements with one id change places", H(html('<p id="a">x</p>\n<i id="a">y</i>')), H(html('<i id="a">y</i>\n<p id="a">x</p>')), false, { tier: "all" }],
+        // R14-agent-63: for a rule of the page its number of defects counts.
+        ["the page loses its title and gets a <main> less", H(html("<p>x</p>", '<html lang="en"><head></head>')), H(html("<p>x</p>", '<html lang="en"><head></head>').replace(/<\/?main>/g, "")), true, { tier: "all" }],
+        ["the text of a page without a <main>", H(html("<p>x</p>").replace(/<\/?main>/g, "")), H(html("<p>y</p>").replace(/<\/?main>/g, "")), false, { tier: "all" }],
+        ["a language that is not one becomes another one", H(html("<p>x</p>", '<html lang="english"><head><title>T</title></head>')), H(html("<p>y</p>", '<html lang="german"><head><title>T</title></head>')), false, { tier: "all" }],
+        ...[["<nav>c</nav>", true], ['<nav aria-label="Legal">c</nav>', false], ['<nav aria-label="x">c</nav><nav aria-label="x">d</nav>', true], ["<p>c</p>", false]].map(([more, isDenied]) => [`${more} beside two <nav>`, H(html("<nav>a</nav><nav>b</nav>")), H(html(`<nav>a</nav>${more}<nav>b</nav>`)), isDenied, { profile: "strict" }]),
+        ["one of three <nav> goes", H(html("<nav>a</nav><nav>b</nav><nav>c</nav>")), H(html("<nav>a</nav><nav>c</nav>")), false, { profile: "strict" }],
+        ["a third element with one id", H(html('<p id="a">x</p>\n<i id="a">y</i>')), H(html('<p id="a">x</p>\n<i id="a">y</i>\n<b id="a">z</b>')), true, { tier: "all" }],
+        ["a cell names one more id that is not there", H(html('<table><tr><th id="a">A</th><th>B</th></tr><tr><td headers="a b">1</td><td>2</td></tr></table>')), H(html('<table><tr><th>A</th><th>B</th></tr><tr><td headers="a b">1</td><td>2</td></tr></table>')), true, { profile: "strict" }],
         ["another id is there twice", H(html('<p id="a">x</p>\n<i id="a">y</i>')), H(html('<p id="a">x</p>\n<i id="b">y</i>\n<b id="b">z</b>')), true, { tier: "all" }],
+      ],
+      // R14-agent-62: where an element ends that has no end tag, or a tag with ">" in an attribute in it.
+      "the end of an element": [
+        ...[
+          ["<p>", '<p onclick="go()">Open the list\n<p>Second'], ["<p> in a <div>", '<div><p onclick="go()">Open</div>\n<p>Second</p>'], ["<p> in front of a list", '<p onclick="go()">Open\n<ul><li>Second</ul>'],
+          ["<li>", '<ul><li onclick="go()">Open\n<li>Second</ul>'], ["<li> with a list in it", '<ul><li onclick="go()">Open<ul><li>a</ul>\n<li>Second</ul>'], ["<td>", '<table><tr><th>a<th>b<tr><td onclick="go()">Open\n<td>Second</table>'],
+          ["the last <td> of a row", '<table><tr><th>a<tr><td onclick="go()">Open\n<tr><td>Second</table>'], ["<dt>", '<dl><dt onclick="go()">Open\n<dd>Second</dl>'], ["<span> without an end tag", '<span onclick="go()">Open\n<p>Second</p>'],
+        ].map(([name, rows]) => [`the text behind ${name}`, H(html(rows)), H(html(rows.replace("Second", "Other"))), false]),
+        ["the text of a <p> without an end tag", H(html('<p onclick="go()">Open\n<p>Second')), H(html('<p onclick="go()">Close\n<p>Second')), true],
+        ["the text of a <td> without an end tag", H(html('<table><tr><th>a<tr><td onclick="go()">Open\n<tr><td>b</table>')), H(html('<table><tr><th>a<tr><td onclick="go()">Close\n<tr><td>b</table>')), true],
+        ...[
+          ["a tag of its own kind with an arrow function", "<span onClick={go}>Go <span ref={(el) => set(el)} /></span>"], ["one with a comparison", '<span onClick={go}>Go <span data-x={a > 1 ? "/>" : "x"} /></span>'],
+          ["an element in an attribute", "<span onClick={go}>Go <Box icon={<span>x</span>} /></span>"], ["a <Link>", '<span onClick={go}>Go <Link to="/x">x</Link></span>'],
+        ].map(([name, row]) => [`the text behind an element with ${name}`, P(row, text), P(row, "<p>y</p>"), false]),
+        ["the text in an element with a tag of its own kind", P("<span onClick={go}>Go <span ref={(el) => set(el)} /> now</span>"), P("<span onClick={go}>Go <span ref={(el) => set(el)} /> later</span>"), true],
+        // R14-agent-68: a tag right behind a word.
+        ["the word in front of a tag", H(html('<p>Hello<img src="a.png"> you</p>')), H(html('<p>Welcome<img src="a.png"> you</p>')), false],
+        ["the word in front of a tag in JSX", P(`<p>Hello${bad} you</p>`, text), P(`<p>Welcome${bad} them</p>`, text), false],
+        ["the source of an image behind a word", H(html('<p>Hello<img src="a.png"> you</p>')), H(html('<p>Hello<img src="b.png"> you</p>')), true],
+        ["the text behind an <li> right behind its text", H(html('<ul><li onclick="go()">Open<li>Second</ul>')), H(html('<ul><li onclick="go()">Open<li>Other</ul>')), false],
+        ...["{{ a<b }}", "{% if a<b %}x{% endif %}", "<% if a<b %>x<% end %>"].map((code) => [`the text behind a clickable <p> with ${code}`, H(html(`<p onclick="go()">${code}</p>\n<p>Second</p>`)), H(html(`<p onclick="go()">${code}</p>\n<p>Other</p>`)), false]),
+        ...["{{ a<b }}", "<% if a<b %>x<% end %>"].map((code) => [`the text of a clickable <p> behind ${code}`, H(html(`<p onclick="go()">${code} now</p>`)), H(html(`<p onclick="go()">${code} later</p>`)), true]),
+        // R14-agent-66: a tag with template code in it.
+        ...["<?php if ($a > 1): ?>disabled<?php endif; ?>", "<% if a > 1 %>disabled<% end %>", "value=<?= $value ?>"].map((code) => [`text in front of a tag with ${code}`, H(html(`<p>x</p>text <input name="q" ${code}>`)), H(html(`<p>x</p>other text <input name="q" ${code}>`)), false]),
       ],
       "style rules stay": [
         ["one goes lower", C(naked(".x"), css), C(css, naked(".x")), false],
@@ -1091,6 +1140,19 @@ export function runSelfTest({
         ["the same in functions that give an object", S('const A = styled.button(({ t }) => ({ "&:focus": { outline: "none" } }));\nconst B = styled.a(({ t }) => ({ color: "inherit" }));\n'), S('const A = styled.button(({ t }) => ({ color: "inherit" }));\nconst B = styled.a(({ t }) => ({ "&:focus": { outline: "none" } }));\n'), true],
         ["the same between two keys", S('const s = css({ a: { "&:focus": { outline: "none" } }, b: { color: "inherit" } });\n'), S('const s = css({ a: { color: "inherit" }, b: { "&:focus": { outline: "none" } } });\n'), true],
         ["the same with a combinator", S(styled(["A", "nav", `.chip:focus ${none}\n  > a ${ink}`])), S(styled(["A", "nav", "> a { color: inherit; outline: none; }"])), true],
+      ],
+      // R14-agent-61: a `${mixin}` on a line of its own is not a part of what is below it.
+      mixins: [
+        ...["outline: none;", "outline: none", `&:focus ${none}`, `a:hover,\n  &:focus ${none}`, `@media (min-width: 1px) { &:focus ${none} }`].flatMap((body) => [
+          [`one comes above ${body}`, S(styled(["A", "button", body])), S(styled(["A", "button", `\${size}\n  ${body}`])), false],
+          [`two on one line come above ${body}`, S(styled(["A", "button", body])), S(styled(["A", "button", `\${size} \${(p) => p.wide && "gap: 0;"}\n  ${body}`])), false],
+          [`one above ${body} changes`, ...["8px", "12px"].map((width) => S(styled(["A", "button", `\${({ $wide }) => $wide && css\`\n    padding: ${width};\n  \`}\n  ${body}`]))), false],
+        ]),
+        ["the value below one changes", S(styled(["A", "button", "${size}\n  outline: none;"])), S(styled(["A", "button", "${size}\n  outline: 0;"])), true],
+        ["one in a selector changes", S(styled(["A", "button", `\${Icon}:focus ${none}`])), S(styled(["A", "button", `\${Label}:focus ${none}`])), true],
+        ["one of a list with them is written out", S(styled(["A", "button", `\${Icon}:focus, \${Label}:focus ${none}`])), S(styled(["A", "button", `\${Icon}:focus ${none}\n  \${Label}:focus ${none}`])), false],
+        ["one of a list with them gets a focus style", S(styled(["A", "button", `\${Icon}:focus, .b:focus ${none}`])), S(styled(["A", "button", `\${Icon}:focus, .b:focus ${none}\n  .b:focus-visible ${ring}`])), false],
+        ["one in an at-rule changes", S(styled(["A", "button", `\${mq.md} { &:focus ${none} }`])), S(styled(["A", "button", `\${mq.lg} { &:focus ${none} }`])), true],
       ],
       "class strings": [
         ["cn() on several lines", T('const input = cn("px-2 outline-none", className);\n'), T('const input = cn(\n  "px-2 outline-none",\n  className,\n);\n'), false],
@@ -1167,6 +1229,13 @@ export function runSelfTest({
     }
     assert.deepEqual(wrong, [], "R14-agent-46");
 
+    // R14-agent-68: what is no tag in the code of a page.
+    for (const code of ["{{ a<b && c>d }}", "{% if a<b and c>d %}", "<% if a<b && c>d %>", "<?php if (1<b && c>d) ?>"]) assert.deepEqual(readSource(`<p>${code}</p>`, "a.html").tags.map((t) => t.name), ["p", "p"], `R14-agent-68: ${code}`);
+
+    // R14-agent-62: an item of a list in it does not end an item.
+    const nestedList = readSource("<ul><li>a<ul><li>b<li>c</ul>d<li>e</ul>", "a.html");
+    assert.deepEqual([...elementsOf(nestedList).values()].filter((e) => e.name === "li").map((e) => nestedList.clean.slice(e.from, e.to)).sort(), ["a<ul><li>b<li>c</ul>d", "b", "c", "e"], "R14-agent-62");
+
     // R14-agent-51: a list has no finding when each of its selectors has a focus style, of whatever kind.
     const kinds = `.a:focus, .b:focus ${none}\n.a:focus-visible ${ring}\n.b:focus::after { content: ""; border: 2px solid red; }\n`;
     assert.deepEqual([kinds, kinds.replace(/^.a.*$/gm, (rule) => (rule.includes("visible") ? "" : rule))].map((css) => scanUiContent(css, "k.css").counts.floor), [0, 1], "R14-agent-51");
@@ -1207,7 +1276,22 @@ export function runSelfTest({
           return `<${name}${attributes([`className="${look}"`, handler, name !== "button" && 'href="/x"'])}>${pick(["", "\n        "])}${content}${pick(["", "\n      "])}</${name}>`;
         },
         forms: (x) => [[x.tag, x.cls, x.on, x.text]],
+        clean: () => pick([`<b>${word()}</b>`, `{/* ${word()} */}`, `<Box on={(a) => a > ${id++}} />`, `<Box on={(a) => a}><i>${word()}</i></Box>`, `{${word()}}`]),
         file: (parts) => `export const P = () => (\n  <main>\n${parts.map((p) => (random(4) === 0 ? `    <section>\n      ${p}\n    </section>` : `    ${p}`)).join("\n")}\n  </main>\n);\n`,
+      },
+      // R14-agent-62: elements whose end tag HTML lets out.
+      "R.html": {
+        make: () => ({ tag: pick(["p", "li", "td", "dt"]), cls: `p-${random(3)}`, text: word() }),
+        change: (x) => Object.assign(x, pick([{ cls: `m-${id++}` }, { text: word() }])),
+        print: ({ tag, cls, text: t, bad: isBad }) => {
+          const end = (name) => pick(["", `</${name}>`]);
+          const one = `<${tag}${gap()}class="${cls}"${isBad ? `${gap()}onclick="go()"` : ""}>${t}${end(tag)}`;
+          const next = (name) => `${gap()}<${name}>${word()}${end(name)}`;
+          return { p: one, li: `<ul>${one}${next("li")}${gap()}</ul>`, td: `<table><tr><th>a${end("th")}<th>b${end("th")}${end("tr")}<tr>${one}${next("td")}${end("tr")}</table>`, dt: `<dl>${one}${next("dd")}</dl>` }[tag];
+        },
+        forms: (x) => [[x.tag, x.cls, x.text]],
+        clean: () => pick([`<p>${word()}`, `<div>${word()}</div>`, `<ul><li>${word()}<li>${word()}</ul>`, `<!-- ${word()} -->`]),
+        file: (parts) => html(parts.join("\n")),
       },
       ...Object.fromEntries(["R.css", "R.scss", "R.vue"].map((name) => [name, {
         make: () => ({ list: Array.from({ length: 1 + random(3) }, () => [`.${word()}`, pick(["", " ", ">", ":not(.on) ", "+"]), `.${word()}`, random(4) === 0]), value: "none", media: 0 }),
@@ -1224,6 +1308,7 @@ export function runSelfTest({
         },
         // A selector with a ring of its own has no defect.
         forms: (x) => x.list.filter((one) => !one[3]).map((one) => [one.slice(0, 3).join(""), x.value, x.media]),
+        clean: () => pick([`/* ${word()} */`, `.${word()} ${ink}`, "", ...(name === "R.css" ? [] : [`@include ${word()};`, `$${word()}: 1px;`])]),
         file: (parts) => (name === "R.vue" ? vue(`${parts.join("\n")}\n`, 'scoped lang="scss"') : `${parts.join("\n")}\n`),
       }])),
       "R2.tsx": {
@@ -1232,11 +1317,13 @@ export function runSelfTest({
         cover: (x) => { const one = pick(x.list); x.rings = x.rings.includes(one) ? x.rings.filter((y) => y !== one) : [...x.rings, one]; },
         print: ({ name, list, isObject, rings, bad: isBad }) => {
           const heads = random(3) === 0 ? list.map((one) => [one]) : [list];
-          if (!isObject) return `${pick(["", "export "])}const ${name} = styled.button\`${gap()}padding: 0;${heads.map((some) => `${gap()}${some.join(pick([", ", ",\n"]))} {${gap()}${isBad ? "outline: none" : "color: inherit"};${gap()}}`).join("")}${rings.map((one) => `${gap()}${one}-visible ${ring}`).join("")}\n\`;`;
+          const mixin = () => pick(["", "", `\n  \${${word()}}\n  `, `\n  \${(p) => p.x && css\`gap: ${id++}px;\`}\n  `, `\n  \${${word()}} \${${word()}}\n  `]);
+          if (!isObject) return `${pick(["", "export "])}const ${name} = styled.button\`${gap()}padding: 0;${heads.map((some) => `${mixin() || gap()}${some.join(pick([", ", ",\n"]))} {${gap()}${isBad ? "outline: none" : "color: inherit"};${gap()}}`).join("")}${rings.map((one) => `${gap()}${one}-visible ${ring}`).join("")}\n\`;`;
           const q = Q();
           return `${pick(["", "export "])}const ${name} = css({${gap()}padding: 0,${heads.map((some) => `${gap()}${q}${some.join(", ")}${q}: {${gap()}${isBad ? `outline: ${q}none${q}` : `color: ${q}inherit${q}`}${pick([",", ""])}${gap()}}`).concat(rings.map((one) => `${gap()}${q}${one}-visible${q}: { outline: ${q}2px solid red${q} }`)).join(",")}${pick([",", ""])}${gap()}});`;
         },
         forms: (x) => x.list.filter((one) => !x.rings.includes(one)).map((one) => [x.name, one]),
+        clean: () => pick([`const ${word()} = 1;`, `// ${word()}`, `/* ${word()} */`, `const ${word()} = css\`gap: ${id++}px;\`;`]),
         file: (parts) => `${parts.join("\n")}\n`,
       },
       "R.ts": {
@@ -1249,13 +1336,14 @@ export function runSelfTest({
           return `${pick(["", "export "])}const ${name} = ${key ? `cva(${gap()}"inline-flex",${gap()}{ variants: { size: {${gap()}${key}:${gap()}${string}${last}${gap()}} } }${last}${gap()})` : `cn(${gap()}${string},${gap()}className${last}${gap()})`};`;
         },
         forms: (x) => [[x.name, x.key, x.cls]],
+        clean: () => pick([`const ${word()} = 1;`, `// ${word()}`, `const ${word()} = cn("flex", ${word()});`]),
         file: (parts) => `${parts.join("\n")}\n`,
       },
     };
     const seen = { passes: 0, denied: 0, other: 0 };
     for (let round = 0; round < 1200; round++) {
       const file = pick(Object.keys(models));
-      const { make, change, print, forms, cover, file: whole } = models[file];
+      const { make, change, print, forms, cover, clean, file: whole } = models[file];
       const old = Array.from({ length: 2 + random(4) }, () => ({ ...make(), bad: random(2) === 1 }));
       const now = structuredClone(old);
       const put = (x) => now.splice(random(now.length + 1), 0, x);
@@ -1268,7 +1356,7 @@ export function runSelfTest({
       for (const name of names) edits[name]();
       const formsOf = (items) => items.filter((x) => x.bad).flatMap(forms).map(String).sort();
       const [had, has] = [formsOf(old), formsOf(now)];
-      const [before, after] = [old, now].map((items) => scan(file, whole(items.map(print))));
+      const [before, after] = [old, now].map((items) => scan(file, whole(items.flatMap((x) => [...(random(2) ? [clean()] : []), print(x), ...(random(4) ? [] : [clean()])]))));
       // The two files are only a test when DSAF sees the defects that the model has.
       if (before.findings.some((f) => f.tier !== "floor") || (before.findings.length > 0) !== (had.length > 0) || (after.findings.length > 0) !== (has.length > 0)) {
         seen.other++;
@@ -1285,7 +1373,7 @@ export function runSelfTest({
     // attribute more on an element with a finding does, and so does a defect that comes while another one is fixed or goes.
     const isSheet = (name) => /\.(?:css|scss|less)$/.test(name);
     const fixtures = fileURLToPath(new URL("../../tests/rules", HOOK_MODULE_URL));
-    const count = { same: 0, changed: 0, uncovered: 0, defect: 0 };
+    const count = { same: 0, changed: 0, clean: 0, uncovered: 0, defect: 0 };
     for (const rule of readdirSync(fixtures)) {
       const from = join(fixtures, rule, "invalid");
       for (const name of existsSync(from) ? readdirSync(from).filter((f) => /\.(?:css|scss|less|html|jsx|tsx|vue|svelte|astro|mdx)$/.test(f)) : []) {
@@ -1320,6 +1408,31 @@ export function runSelfTest({
             if (![...addedFindings([next], [was]).keys()].some(isThere)) wrong.push(`${rule}/${name}: a changed element passes`);
           }
         }
+        // R14-agent-67: a clean line at any place where it is valid adds nothing, and neither does another text outside the
+        // elements with a finding. One of each for each fixture; other seeds take other places.
+        const src = readSource(source.replace(/\r\n?/g, "\n"), name);
+        const own = was.findings.map((f) => aboutOf(src, f, identityKindOf(f.ruleId, true))?.part).filter(Boolean).map((p) => [p.start, Math.max(p.end, elementsOf(src).get(p.start)?.to ?? 0)]);
+        const isFree = (at) => !own.some(([a, b]) => at > a && at <= b) && !src.tags.some((t) => at > t.start && at < t.end);
+        const lastOf = (at, ...marks) => marks.map((mark) => src.raw.lastIndexOf(mark, at - 1));
+        const linesAt = (at) => {
+          const [style, styleEnd, script, scriptEnd, note, noteEnd] = lastOf(at, "<style", "</style", "<script", "</script", "/*", "*/");
+          if (note > noteEnd) return [""];
+          if (isSheet(name) || style > styleEnd) return ["", "/* qa */"];
+          if (script > scriptEnd) return ["", "// qa"];
+          if (/\.(?:html|vue|svelte|astro)$/.test(name)) return ["", "<b>Qa</b>", "<p>Qa", "<!-- qa -->"];
+          const isInElement = [...elementsOf(src).values()].some((e) => at >= e.from && at <= e.to);
+          return /\.mdx$/.test(name) ? ["", "Qa"] : isInElement ? ["", "{qa}", "<Qa on={(a) => a > 1} />", "<Qa on={(a) => a}>Qa</Qa>", "{/* qa */}"] : ["", "// qa"];
+        };
+        const starts = src.lineStarts.filter((at) => at <= src.raw.length && isFree(at));
+        const texts = [...src.raw.matchAll(/(?<=>)[^<>{}\n]*[a-z][^<>{}\n]*(?=<|\n)/gi)].filter((m) => isFree(m.index));
+        const at = starts.length > 0 ? pick(starts) : null;
+        const text = texts.length > 0 ? pick(texts) : null;
+        for (const next of [at !== null && `${src.raw.slice(0, at)}${pick(linesAt(at))}\n${src.raw.slice(at)}`, text && src.raw.slice(0, text.index) + text[0].replace(/[a-z]+/i, "Zz") + src.raw.slice(text.index + text[0].length)]) {
+          const now = next && scan(name, next);
+          if (!now || numberOf([now]) !== numberOf([was])) continue;
+          count.clean++;
+          for (const f of addedFindings([now], [was]).keys()) wrong.push(`${rule}/${name}: clean code beside it: ${f.ruleId} (line ${f.line}) counts as new\n${next}`);
+        }
         // R14-agent-51: the focus style that covers a selector of a list, or an element, goes. The other one can get it.
         const classes = /\.[jt]sx$/.test(name) ? "className" : "class";
         const pair = isSheet(name)
@@ -1353,7 +1466,7 @@ export function runSelfTest({
       }
     }
     assert.deepEqual(wrong, [], `R14-agent-49: seed ${seed}`);
-    assert.ok(count.same > 1200 && count.changed > 60 && count.uncovered > 60 && count.defect > 500, JSON.stringify(count));
+    assert.ok(count.same > 1200 && count.changed > 60 && count.clean > 400 && count.uncovered > 60 && count.defect > 500, JSON.stringify(count));
 
     // R14-agent-50: a large file with a finding on every line stays within the time that the client waits.
     const many = (n, line, message) => Array.from({ length: n }, (_, i) => line(i)).reduce((file, row, i) => ({ ...file, text: file.text + row + "\n", findings: [...file.findings, { ruleId: "dsaf/no-outline-none-naked", tier: "floor", line: i + 1, column: row.indexOf("outline") + 1, message, snippet: row }] }), { origin: "m.css", text: "", findings: [] });

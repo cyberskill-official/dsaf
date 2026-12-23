@@ -107,16 +107,38 @@ function holdsStyles(s, at) {
 /**
  * The parts of a stylesheet, a page or a script, `{ start, end, holes?, kind? }`: sorted by start, the outer one first.
  * `comments`: takes the comments in templates, which the lexer leaves in the text. `blocks`: takes the blocks of the styles,
- * from the selector to the end, `{ start, open, end }`.
+ * from the selector to the end, `{ start, open, end }`. `tags`: takes the tags, `{ start, end, name, by }`, see tagAt.
  */
-function scanUnits(text, file, spans, comments, blocks) {
+function scanUnits(text, file, spans, comments, blocks, tags) {
   const units = [];
+  const holeEnds = new Map(); // the `${...}` of templates: start -> end
   const codeTemplates = new Map(); // those that hold styles or elements: start -> end
   // `s`: the text that is scanned, `at`: where it starts in the file. `holes`: parts that are units of their own.
-  const push = (at, s, start, end, holes, kind) => {
+  const push = (at, s, start, end, holes, kind, former) => {
     while (start < end && s.charCodeAt(start) <= 32) start++;
     while (end > start && s.charCodeAt(end - 1) <= 32) end--;
-    if (start < end) units.push({ start: at + start, end: at + end, ...(holes?.length > 0 ? { holes: holes.map(([a, b]) => [at + a, at + b]) } : {}), ...(kind ? { kind } : {}) });
+    if (start < end) units.push({ start: at + start, end: at + end, ...(holes?.length > 0 ? { holes: holes.map(([a, b]) => [at + a, at + b]) } : {}), ...(kind ? { kind } : {}), ...(former ? { former } : {}) });
+  };
+  /**
+   * Where the declaration or selector in [start, end) begins: behind each `${mixin}` that has a line of its own, which is a part of
+   * its own. `former`: both as one part, as an entry of a baseline can have it that was written before this.
+   */
+  const pushMixins = (at, s, start, end, former) => {
+    let line = [];
+    for (let i = start; ; ) {
+      const from = i;
+      while (i < end && s.charCodeAt(i) <= 32) i++;
+      if (i >= end || s[i] === ",") return start;
+      if (line.length > 0 && s.slice(from, i).includes("\n")) {
+        for (const [a, b] of line) push(at, s, a, b, undefined, undefined, former);
+        line = [];
+        start = i;
+      }
+      const to = holeEnds.get(at + i);
+      if (to === undefined) return start;
+      line.push([i, to - at]);
+      i = to - at;
+    }
   };
   const skipQuoted = (s, i) => {
     for (let j = i + 1; j < s.length; j++) {
@@ -133,11 +155,20 @@ function scanUnits(text, file, spans, comments, blocks) {
     let commas = [];
     let parens = []; // where the items of a map start, or -1 in any other bracket
     const open = [];
-    let head = 0;
-    const next = (i) => {
-      start = head = i;
+    /** The part up to `i`: `isHead`, that of a block. Its start. */
+    const finish = (i, isHead) => {
+      const endOf = (from) => (isHead && commas.length > 0 && !/^\s*@/.test(s.slice(from, i)) ? commas : [i]);
+      const former = { start: at + start, end: at + endOf(start)[0], kind: isHead ? "selector" : undefined };
+      const head = pushMixins(at, s, start, i, former);
+      let from = head;
+      for (const end of new Set([...endOf(head), i])) {
+        push(at, s, from, end, undefined, isHead ? "selector" : undefined, from === head && head !== start ? former : undefined);
+        from = end + 1;
+      }
+      start = i + 1;
       commas = [];
       parens = [];
+      return head;
     };
     for (let i = 0; i < s.length; i++) {
       const c = s[i];
@@ -150,18 +181,12 @@ function scanUnits(text, file, spans, comments, blocks) {
         else if (parens.at(-1) >= 0) parens[parens.length - 1] = i + 1;
       } else if (c === ",") commas.push(i);
       else if (c === "}" || ((c === "{" || c === ";" || (newlineEnds && c === "\n")) && parens.length === 0)) {
-        const isSelectors = c === "{" && commas.length > 0 && !/^\s*@/.test(s.slice(start, i));
-        for (const end of isSelectors ? commas : []) {
-          push(at, s, start, end, undefined, "selector");
-          start = end + 1;
-        }
-        push(at, s, start, i, undefined, c === "{" ? "selector" : undefined);
+        const head = finish(i, c === "{");
         if (c === "{") blocks.push(open[open.push({ start: at + head, open: at + i, end: at + s.length }) - 1]);
         else if (c === "}" && open.length > 0) open.pop().end = at + i;
-        next(i + 1);
       }
     }
-    push(at, s, start, s.length);
+    finish(s.length, false);
   };
 
   const bracesInText = !/\.(?:html?|vue)$/i.test(file);
@@ -175,33 +200,69 @@ function scanUnits(text, file, spans, comments, blocks) {
         for (const q = j++; j < s.length && s[j] !== s[q]; ) j++;
       } else if (c === "{") depth++;
       else if (c === "}") depth--;
-      else if (depth === 0 && c === "<") return -1;
+      else if (c === "<" && /[?%]/.test(s[j + 1] ?? "")) { // `<?php … ?>`, `<% … %>`
+        const close = s.indexOf(`${s[j + 1]}>`, j + 2);
+        if (close === -1) return -1;
+        j = close + 1;
+      } else if (depth === 0 && c === "<") return -1;
       else if (depth <= 0 && c === ">" && s[j - 1] !== "=") return j + 1;
     }
     return -1;
   };
-  /** The tag at `i`, and `by`: whether it opens (1) or closes (-1) an element. null when there is no tag. */
-  const tagAt = (s, at, i) => {
-    if (s[i + 1] === "/") return { end: (s.indexOf(">", i) + 1 || s.length), by: -1 };
-    if (s[i + 1] === ">") return { end: i + 2, by: 1 };
+  /** Whether the `<` stands right behind a name: `a<b` and `Array<string>` in code, but `Hello<img>` in a text. */
+  const isJoined = (s, i) => /[\w)\]]/.test(s[i - 1] ?? " ") && !/(?<![\w$.])(?:return|default|yield|await|case|else)$/.test(s.slice(Math.max(0, i - 9), i));
+  const hasTemplateCode = (s, i, end) => /<[?%]/.test(s.slice(i, end));
+  /** The tag at `i`, and `by`: whether it opens (1) or closes (-1) an element. null when there is no tag. `isText`: `i` is in a text. */
+  const tagAt = (s, at, i, isText = false) => {
+    const known = (tag, by = tag.by) => {
+      tags.push({ start: at + i, end: at + tag.end, name: tag.name ?? "", by });
+      return tag;
+    };
+    if (s[i + 1] === "/") return known({ end: s.indexOf(">", i) + 1 || s.length, name: /^[\w.:-]*/.exec(s.slice(i + 2, i + 100))[0], by: -1 });
+    if (s[i + 1] === ">") return known({ end: i + 2, by: 1 });
     if (!/[A-Za-z]/.test(s[i + 1] ?? "")) return null;
-    if (/[\w)\]]/.test(s[i - 1] ?? " ") && !/(?<![\w$.])(?:return|default|yield|await|case|else)$/.test(s.slice(Math.max(0, i - 9), i))) return null; // `a<b`, `Array<string>`
+    if (!isText && isJoined(s, i)) return null;
     const end = tagEnd(s, i);
     if (end < 0) return null;
     push(at, s, i, end, undefined, "tag");
     for (let j = i + 1; j < end; j++) if (s[j] === "<") j = Math.max(j, (tagAt(s, at, j)?.end ?? 0) - 1); // an element in an attribute
     const name = /^[\w.:-]+/.exec(s.slice(i + 1, i + 100))[0];
-    return { end, name, by: s[end - 2] === "/" || VOID_TAG_RE.test(name) ? 0 : 1 };
+    const isClosedHere = s[end - 2] === "/";
+    return known({ end, name, by: isClosedHere || VOID_TAG_RE.test(name) ? 0 : 1 }, isClosedHere || (VOID_TAG_RE.test(name) && !/^[A-Z][a-z]/.test(name)) ? 0 : 1); // `<Link>` is a component
+  };
+
+  /**
+   * The text from `start` on, and the tag at `i`, `units[n]`. An entry of a baseline can have both, and more such tags, as one part:
+   * those with template code and those right behind a word were once a part of the text.
+   */
+  let former = { end: -1 };
+  const pushText = (s, at, start, i, tag, n) => {
+    if (tag.by >= 0 && units[n] && (isJoined(s, i) || hasTemplateCode(s, i, tag.end))) {
+      if (at + i >= former.end) {
+        const isEnd = (c, j) => (c === "<" ? /[/>]/.test(s[j + 1] ?? "") || (/[A-Za-z]/.test(s[j + 1] ?? "") && !isJoined(s, j) && !hasTemplateCode(s, j, tagEnd(s, j))) : c === "{" && bracesInText);
+        let end = i + 1;
+        while (end < s.length && !isEnd(s[end], end)) end++;
+        former = { start: at + start, end: at + end };
+      }
+      units[n].former = former;
+    }
+    push(at, s, start, i);
   };
 
   /** Elements, and the text between them. */
   const page = (s, at) => {
     let start = 0;
+    let codeEnd = 0; // of `{{ a<b }}`, `{% %}`, `<% %>` or `<? ?>` in the text
     for (let i = 0; i < s.length; i++) {
+      if (i >= codeEnd && ((s[i] === "{" && /[{%]/.test(s[i + 1] ?? "")) || (s[i] === "<" && /[?%]/.test(s[i + 1] ?? "")))) {
+        const close = s.indexOf(`${s[i + 1] === "{" ? "}" : s[i + 1]}${s[i] === "{" ? "}" : ">"}`, i + 2);
+        codeEnd = close === -1 ? s.length : close;
+      }
       if (s[i] === "<") {
-        const tag = tagAt(s, at, i);
+        const known = units.length;
+        const tag = tagAt(s, at, i, i >= codeEnd);
         if (!tag) continue;
-        push(at, s, start, i);
+        pushText(s, at, start, i, tag, known);
         start = tag.end;
         if (tag.by === 1 && /^(?:script|style)$/i.test(tag.name ?? "")) {
           const close = s.slice(start).search(new RegExp(`</${tag.name}`, "i"));
@@ -251,9 +312,10 @@ function scanUnits(text, file, spans, comments, blocks) {
       const f = frames.at(-1);
       const c = s[i];
       if (c === "<" && (hasTags || f.open > 0)) {
-        const tag = tagAt(s, at, i);
+        const known = units.length;
+        const tag = tagAt(s, at, i, f.open > 0);
         if (!tag || (tag.by < 0 && f.open === 0)) continue;
-        if (f.open > 0) push(at, s, f.textFrom, i);
+        if (f.open > 0) pushText(s, at, f.textFrom, i, tag, known);
         else f.openFrom = i;
         f.open += tag.by === 1 && !isClosed(tag.name, at + i) ? 0 : tag.by;
         if (f.open === 0) f.holes.push([f.openFrom, tag.end]);
@@ -294,6 +356,7 @@ function scanUnits(text, file, spans, comments, blocks) {
       let body = "";
       let a = start + 1;
       for (const [x, y] of holes) {
+        holeEnds.set(x, y);
         body += text.slice(a, x) + fill(text.slice(x, y));
         a = y;
       }
@@ -409,13 +472,14 @@ export function readSource(raw, file) {
   let clean = raw;
   let units = [];
   const blocks = [];
+  const tags = [];
   if (JSON_RE.test(file)) {
     clean = scanCommentsPreservingLines(raw, false, false, { filePath: file }).cleaned;
     units = scanJson(clean);
   } else if (STYLESHEET_RE.test(file) || MARKUP_RE.test(file) || SCRIPT_RE.test(file)) {
     const { cleaned, stringSpans } = scanCommentsPreservingLines(raw, false, true, { filePath: file });
     const comments = [];
-    units = scanUnits(cleaned, file, stringSpans ?? [], comments, blocks);
+    units = scanUnits(cleaned, file, stringSpans ?? [], comments, blocks, tags);
     clean = cleaned;
     for (const [a, b] of comments.sort((x, y) => y[0] - x[0])) clean = clean.slice(0, a) + blank(clean.slice(a, b)) + clean.slice(b);
   } else if (/\.md$/i.test(file)) clean = raw.replace(/<!--[^]*?-->/g, blank);
@@ -426,7 +490,55 @@ export function readSource(raw, file) {
   }
   const lineStarts = [0];
   for (let i = raw.indexOf("\n"); i !== -1; i = raw.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-  return { file, raw, clean, units, blocks, lineStarts };
+  return { file, raw, clean, units, blocks, tags: tags.sort((x, y) => x.start - y.start), lineStarts };
+}
+
+// The elements whose end tag HTML lets out: what ends one when it starts.
+const ENDED_BY = Object.entries({
+  p: /^(?:address|article|aside|blockquote|center|details|dialog|dir|div|dl|dd|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|li|main|menu|nav|ol|p|pre|search|section|table|ul)$/,
+  li: /^li$/,
+  "dt|dd": /^d[dt]$/,
+  option: /^opt(?:ion|group)$/,
+  optgroup: /^optgroup$/,
+  "td|th": /^(?:t[dhr]|tbody|tfoot|thead)$/,
+  tr: /^(?:tr|tbody|tfoot|thead)$/,
+  "thead|tbody|tfoot|colgroup|caption": /^(?:tbody|tfoot|thead)$/,
+}).reduce((map, [names, by]) => names.split("|").reduce((all, name) => all.set(name, by), map), new Map());
+const ENDS_INSIDE_RE = /^(?:ul|ol|menu|dl|table|td|th|caption|select|template|button|object|svg|html|body)$/;
+/**
+ * The elements of the file, start of the tag -> `{ name, from, to }`: its content. Without an end tag that is the content up to
+ * where HTML ends the element, or for one that HTML does not end the text up to the next tag.
+ */
+export function elementsOf(src) {
+  if (src.elements) return src.elements;
+  src.elements = new Map();
+  const isHtml = MARKUP_RE.test(src.file) && !/\.mdx$/i.test(src.file);
+  const open = [];
+  const same = (name) => (isHtml ? name.toLowerCase() : name);
+  /** Ends the elements from `open[i]` on. */
+  const endFrom = (i, to, hasEndTag) => {
+    for (const [n, one] of open.splice(i).entries()) {
+      const isEnded = (n === 0 && hasEndTag) || (isHtml && ENDED_BY.has(one.key));
+      while (!isEnded && src.tags[one.next]?.start < one.from) one.next++;
+      src.elements.set(one.start, { name: one.name, from: one.from, to: isEnded ? to : Math.min(to, src.tags[one.next]?.start ?? to) });
+    }
+  };
+  for (const [i, { start, end, name, by }] of src.tags.entries()) {
+    const key = same(name);
+    if (by < 0) {
+      const at = open.findLastIndex((one) => one.key === key);
+      if (at !== -1) endFrom(at, start, true);
+      continue;
+    }
+    for (let n = open.length - 1; isHtml && n >= 0; n--) {
+      if (ENDED_BY.get(open[n].key)?.test(key)) endFrom(n, start, false);
+      else if (ENDS_INSIDE_RE.test(open[n].key)) break;
+    }
+    if (by === 0) src.elements.set(start, { name, from: end, to: end });
+    else open.push({ key, name, start, from: end, next: i + 1 });
+  }
+  endFrom(0, src.clean.length, false);
+  return src.elements;
 }
 
 /** The units that overlap [a, b), in source order: `reach` is the furthest end up to a unit. */
@@ -546,7 +658,9 @@ function tokenOf(src, names, line) {
 /**
  * What a finding is about: `text`, and `unit`, the part of its file that it stands on (normalised), when it has one. null
  * when that is not certain, so that the finding is known by its message and file alone. `part`: the entry of `src.units` for
- * `unit`. `src`: its file, or null.
+ * `unit`. `former`: the `text` that a baseline can have from before a `${mixin}` in front of it, or a tag with
+ * template code in it, was a part of its own.
+ * `src`: its file, or null.
  */
 export function aboutOf(src, finding, { kind, subject } = {}) {
   const message = String(finding.message ?? "");
@@ -577,20 +691,23 @@ export function aboutOf(src, finding, { kind, subject } = {}) {
   if (kind !== "place") return null;
   const unit = unitUnder(src, finding, line);
   // One attribute can hold many utilities, and the theme decides which of them work.
-  return unit && { ...known(normalizeUnit(textOf(src, unit)), ...(finding.ruleId === "dsaf/tailwind-theme-contract" ? [/`([^`]+)`/.exec(message)?.[1] ?? ""] : [])), part: unit };
+  const names = finding.ruleId === "dsaf/tailwind-theme-contract" ? [/`([^`]+)`/.exec(message)?.[1] ?? ""] : [];
+  const former = unit?.former && known((unit.former.known ??= normalizeUnit(textOf(src, unit.former))), ...names).text;
+  return unit && { ...known(normalizeUnit(textOf(src, unit)), ...names), part: unit, ...(former ? { former } : {}) };
 }
 
 /** What `aboutOf` says of a place with this text alone. */
 export const placeText = (unit) => `place\0${unit}`;
 
-/** How often each part of the file is there, by its normalised text. */
-export function unitCounts(src) {
-  if (!src.counts) {
-    src.counts = new Map();
+/** The parts of the file, by their normalised text. */
+export function unitsByText(src) {
+  if (!src.byText) {
+    src.byText = new Map();
     for (const unit of src.units) {
       const text = normalizeUnit(textOf(src, unit));
-      src.counts.set(text, (src.counts.get(text) ?? 0) + 1);
+      if (!src.byText.has(text)) src.byText.set(text, []);
+      src.byText.get(text).push(unit);
     }
   }
-  return src.counts;
+  return src.byText;
 }
