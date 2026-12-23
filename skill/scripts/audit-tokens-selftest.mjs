@@ -9490,6 +9490,56 @@ export function runSelfTest({
   });
 
 
+  section("r14-tokens-70", () => {
+    // R14-tokens-70: a number is a part of the name of a fill. Each text is legible on its own fill only, so a second
+    // fill with another number must not fail, and with the colors the other way round the named pair must.
+    const failing = (colors) => {
+      const color = { $type: "color" };
+      for (const [path, $value] of Object.entries(colors)) {
+        let node = color;
+        for (const key of path.split(".")) node = node[key] ??= {};
+        node.$value = $value;
+      }
+      return analyzeDtcgModesAndContrast({ color }).contrast.failingPairs.map((p) => `${p.fg} on ${p.bg}`.replaceAll("color.", "")).sort();
+    };
+    const [dark, light, onDark, onLight] = ["#0033aa", "#ffe08a", "#ffffff", "#3d2c00"];
+    for (const [text1, fill1, text2, fill2] of [
+      ["accent-1-foreground", "accent-1", "accent-2-foreground", "accent-2"],
+      ["on-accent-1", "accent-1-bg", "on-accent-2", "accent-2"],
+      ["on-surface-3", "surface-3", "on-surface-1", "surface-1"],
+      ["accent.1.text", "accent.1.bg", "accent.2.text", "accent.2.bg"],
+      ["group.1.card.text", "group.1.card.bg", "group.2.card.text", "group.2.card.bg"],
+      ["theme1.card.text", "theme1.card.bg", "theme2.card.text", "theme2.card.bg"],
+      ["chart.1-foreground", "chart.1", "chart.2-foreground", "chart.2"],
+      ["chart-a1-foreground", "chart-a1", "chart-a2-foreground", "chart-a2"],
+      ["chart-a-foreground", "chart-a", "chart-b-foreground", "chart-b"],
+      ["button1.text", "button1.bg", "button2.text", "button2.bg"],
+      ["button-sm-text", "button-sm-bg", "button-lg-text", "button-lg-bg"],
+      ["section1.text", "section1.bg", "section2.text", "section2.bg"],
+      ["step-1-text", "step-1-bg", "step-2-text", "step-2-bg"],
+      ["accent1Foreground", "accent1", "accent2Foreground", "accent2"],
+      ["text.tooltip1", "bg.tooltip1", "text.tooltip2", "bg.tooltip2"],
+      ["accent-foreground", "accent", "accent-2-foreground", "accent-2"],
+      ["on-surface", "surface", "on-surface-2", "surface-2"],
+    ]) {
+      assert.deepEqual(failing({ [fill1]: dark, [text1]: onDark, [fill2]: light, [text2]: onLight }), [], `R14-tokens-70: ${text1}, ${fill2}`);
+      assert.deepEqual(failing({ [fill1]: dark, [text1]: onLight, [fill2]: light, [text2]: onDark }), [`${text1} on ${fill1}`, `${text2} on ${fill2}`].sort(), `R14-tokens-70: ${text1}, ${fill1}`);
+    }
+    for (const [colors, want] of [
+      // One side without a number, and the numbers of the texts: still a pair.
+      [{ "chart-1": dark, "chart-foreground": onLight }, ["chart-foreground on chart-1"]],
+      [{ "button.bg-1": dark, "button.text-2": onLight }, ["button.text-2 on button.bg-1"]],
+      [{ "surface-1": dark, "text-2": onLight }, ["text-2 on surface-1"]],
+      // Shades of a scale: no named pair, as before.
+      [{ "primary-900": dark, "on-primary-100": onLight }, []],
+      [{ "bg.gray-900": dark, "text.gray-50": onLight }, []],
+      // A text that only its fill makes a text is not text for the page.
+      [{ success: dark, "success-content": onDark, bg: onDark, card: onDark }, []],
+      [{ success: dark, "success-content": onLight, bg: onDark }, ["success-content on success"]],
+      [{ base: onDark, "base-content": light, card: onDark }, ["base-content on base", "base-content on card"]],
+    ]) assert.deepEqual(failing(colors), want, `R14-tokens-70: ${JSON.stringify(colors)}`);
+  });
+
   section("r14-tokens-62", () => {
     // R14-tokens-62: the syntax of each color function, as CSS Color 4 and 5 have it (each line was checked in Chromium).
     const table = {

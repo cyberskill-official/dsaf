@@ -156,7 +156,7 @@ export const LEGACY_RULES = [
     basis: "engineering",
     standards: [],
     rationale: "Transitioning every property animates layout and paint unintentionally, causing jank and surprise animations for all users.",
-    fixable: true,
+    fixable: false,
     maturity: "stable",
     since: "2026.12.1",
     domains: ["css", "jsx", "html"],

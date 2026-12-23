@@ -4319,7 +4319,7 @@ Disallowed transition: all / transition-all.
 - **Blocks the gate in profiles:** `design-system`, `strict`
 - **Basis:** `engineering`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** yes
+- **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Transitioning every property animates layout and paint unintentionally, causing jank and surprise animations for all users.
 - **Fix:** Transition explicit GPU-composited properties (opacity, transform, colors) instead of all.
 - **Configure:** `"rules": { "dsaf/no-transition-all": "off" }` (or `"warn"` / `"error"`)

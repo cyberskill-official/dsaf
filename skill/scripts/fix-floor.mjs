@@ -2,10 +2,9 @@
 /**
  * DSAF — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
  * Deterministically patches verified Floor/auto-remediable defects
- * (`dsaf/no-transition-all`, `dsaf/no-outline-none-naked`,
- * `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
- * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`,
- * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang` with `--lang`) and replaces hardcoded colors
+ * (`dsaf/no-outline-none-naked`, `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
+ * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`, `dsaf/a11y-no-autofocus`,
+ * `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang` with `--lang`) and replaces hardcoded colors
  * with their token (`dsaf/hardcoded-color`, `dsaf/named-color`; safety rules in token-fix.mjs)
  * while respecting `.dsaf/rules.json` protectedFiles, config/profile locks, and dry-run previews.
  * Zero external dependencies.
@@ -54,7 +53,6 @@ import {
 import {
   collectTransientSurfaceTagStarts,
   createHoverDisabledCoverage,
-  cssTransitionNarrowedLater,
   DATA_FOCUS_ATTR_GLOBAL_RE,
   DATA_FOCUS_ATTR_RE,
   analyzeTailwindOutline,
@@ -87,7 +85,6 @@ import {
   isSelfHoverTwSeg,
   isTwDisabledCursorToken,
   isTwKeyboardOnlyFocusToken,
-  isTwTransitionAllCore,
   isUnmutedAutoplayVideo,
   maskAtApplyDeclsPreservingLines,
   maskAtApplyQuotedStringsPreservingLines,
@@ -103,11 +100,9 @@ import {
   splitTwColonSegmentsRaw,
   splitTwTokenParts,
   stripCssParens,
-  cssTransitionTargetsAll,
   stripFocusFromArbitrarySelector,
   stripNotPseudo,
   stripQuotedAttrValues,
-  topLevelCssDeclText,
 } from "./dsaf-hook.mjs";
 import { parseCssColorToRgba, scanTarget } from "./audit-tokens.mjs";
 import { buildTokenFixEdits, visitProjectTexts, extractStyleOpenTagLang, findingFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
@@ -128,8 +123,8 @@ function resolveLangOption(lang) {
 }
 
 const ALLOWED_FIXED_RULES = new Set([
-  "dsaf/no-transition-all",
-  "dsaf/no-100vw", // Listed only, see VW_ADVICE.
+  "dsaf/no-transition-all", // Listed only, as no-100vw: see MANUAL_ADVICE.
+  "dsaf/no-100vw",
   "dsaf/no-outline-none-naked",
   "dsaf/no-autoplay-unmuted",
   "dsaf/no-hover-on-disabled",
@@ -467,296 +462,9 @@ function applyReplacements(src, edits) {
   return { content: content + src.slice(from), applied, droppedOverlap: droppedOverlap.reverse() };
 }
 
-// ---- What a `transition: all` animates, read from the rules that change the element's state -------------------------
-
-// Properties whose change is not a visible transition.
-const UNTRANSITIONED_PROP_RE = /^(?:-(?:webkit|moz|ms)-)?(?:transition|animation|cursor|content|pointer-events|user-select|will-change)(?:-|$)/;
-// What usually changes in a state. Always part of the list, because a script or a page can add a state that no rule shows.
-const USUAL_STATE_PROPS = ["color", "background-color", "border-color", "box-shadow", "opacity", "transform"];
-// What Tailwind's `transition` utility animates.
-const TW_DEFAULT_PROPS = new Set([...USUAL_STATE_PROPS, "background", "text-decoration", "text-decoration-color", "fill", "stroke", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
-
 const DSAF_RING_RE = /outline: 2px solid (?:currentColor|var\(--focus, currentColor\))(?: !important)?; outline-offset: 2px;?/;
 const isDsafRing = (body) => DSAF_RING_RE.test(body) && !body.replace(DSAF_RING_RE, "").trim();
-/**
- * What a rule body sets: `{ props, custom, ring, isOpaque }`. `isOpaque`: also something that is not named (a mixin,
- * `@apply`). `ring`: what an earlier run added with a focus ring. It decides nothing, or this run would decide otherwise.
- */
-function declaredCssProps(body) {
-  const unquoted = maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body));
-  const text = topLevelCssDeclText(unquoted);
-  const out = { props: [], custom: [], ring: [], isOpaque: /[#$@]\{/.test(unquoted) || /@(?:apply|include|extend)\b/.test(text) };
-  for (const decl of text.split(";")) {
-    const m = /^\s*([\w-]+)\s*:([^]*)/.exec(decl);
-    if (!m) continue;
-    const prop = m[1].toLowerCase();
-    if (prop.startsWith("--")) out.custom.push([m[1], m[2].trim()]);
-    else if (prop === "all") out.isOpaque = true;
-    else if (!UNTRANSITIONED_PROP_RE.test(prop)) out.props.push(prop);
-  }
-  if (DSAF_RING_RE.test(text)) {
-    out.ring = isDsafRing(text) ? ["outline", "outline-offset"] : ["outline-offset"];
-    out.props = out.props.filter((p) => !out.ring.includes(p));
-  }
-  return out;
-}
-
-const PSEUDO_ELEMENT_RE = /::[\w-]+(?:\([^()]*\))?|:(?:before|after|first-line|first-letter)\b/gi;
-const CSS_NAME_SRC = String.raw`(?:[\w-]|\\.|[^\x00-\x7f])+`;
-// Stands for a part of a selector that only a compiler knows (`#{$n}`, `@{n}`, `$(n)`), and for the `*` of `@utility tab-*`.
-const UNKNOWN_PART = "\u{E000}";
-const SIMPLE_SELECTOR_RE = new RegExp(String.raw`[.#%]${CSS_NAME_SRC}|(?:[\w-]*${UNKNOWN_PART}[\w-]*)+|\[\s*${CSS_NAME_SRC}[^\]]*\]|:([\w-]+)|(?<![\w-])[a-z][\w-]*`, "giy");
-/**
- * What the last compound of a selector branch asks of its element: `simples` (`.card`, `#nav`, `[aria-expanded]` without
- * its value, `button`), `any` (for each `:is()`, `:where()` and the like its alternatives, of which one must hold) and
- * the pseudo-element. `:root` is `html`, and `:host` a name of its own. Other pseudo-classes, `:not()` too, are left out: the
- * element may match them or not.
- */
-function selectorSubject(branch) {
-  // `::slotted(.a)` and `:deep(.a)` name another element than what stands before them, and `::part(a)` one with that attribute.
-  const subject = extractSubjectSelector(branch.trim())
-    .replace(/^[^(]*?::?(?:v-)?(?:slotted|deep)\(/i, ":is(")
-    .replace(/^[^(]*::part\([^()]*\)/i, "[part]");
-  const pseudoElement = (subject.match(PSEUDO_ELEMENT_RE) || []).join("").replace(/^:(?!:)/, "::");
-  // Without the namespace of `svg|a`.
-  const text = subject.replace(PSEUDO_ELEMENT_RE, "").replace(/(?<![\w[-])(?:[\w-]+|\*)?\|(?=[\w*])/g, "");
-  const [simples, any] = [[], []];
-  for (let at = 0; at < text.length; ) {
-    SIMPLE_SELECTOR_RE.lastIndex = at;
-    const m = SIMPLE_SELECTOR_RE.exec(text);
-    at = m ? SIMPLE_SELECTOR_RE.lastIndex : at + 1;
-    if (!m) continue;
-    if (m[1]) {
-      if (/^(?:root|active-view-transition(?:-type)?)$/i.test(m[1])) simples.push("html");
-      if (/^host(?:-context)?$/i.test(m[1])) simples.push(":host");
-      const close = text[at] === "(" ? findBalancedDelimEndSimple(text, at, "(", ")") : -1;
-      if (close !== -1 && /^(?:is|where|matches|-webkit-any|-moz-any|global|local|deep|slotted|host)$/i.test(m[1])) any.push(splitTopLevelCommas(text.slice(at + 1, close)).map(selectorSubject));
-      if (close !== -1) at = close + 1;
-    } else if (m[0][0] === "[") simples.push(`[${/[^\s\]=~|^$*]+/.exec(m[0].slice(1).trim())[0].toLowerCase()}]`);
-    else simples.push(/^[.#%]/.test(m[0]) ? m[0].replace(/\\(.)/g, "$1") : m[0].toLowerCase());
-  }
-  // `:where(.card)` asks for the same as `.card`.
-  for (const [alt] of any.filter((group) => group.length === 1 && !group[0].pseudoElement)) {
-    simples.push(...alt.simples);
-    any.push(...alt.any);
-  }
-  return { simples, any: any.filter((group) => group.length > 1 || group[0]?.pseudoElement), pseudoElement };
-}
-
-const NESTED_PROP_RE = /(^|\s)[a-z-]+:(?:\s[^,]*)?(?=,|$)/gi;
 const normSelector = (sel) => sel.trim().replace(/\s+/g, " ");
-/**
- * The last compound of every branch of a rule's selector, with the branch itself. `:scope` is what `@scope` says, or the root;
- * `@utility card` is the class; and what a mixin or a Less `.m()` says of `&` is for `%mixin`, which no element is.
- */
-function cssSubjectsOf(blk) {
-  const nameOf = (rule) => rule?.replace(/^@mixin\b[^]*/i, "%mixin").replace(/^@utility\s+([\w-]+)(\*?)[^]*/i, (m, name, any) => `.${name}${any && UNKNOWN_PART}`);
-  const outer = nameOf(blk.atRules.findLast((r) => /^@(?:mixin|utility)\b/i.test(r)));
-  const scope = blk.conditions.findLast((c) => /^@scope\b/i.test(c));
-  const open = scope ? scope.indexOf("(") : -1;
-  const scopeRoot = open !== -1 ? `:is${scope.slice(open, findBalancedDelimEndSimple(scope, open, "(", ")") + 1)}` : scope ? "" : ":root";
-  const selector = stripHoverGuard(blk.resolvedSelector || blk.selector || "")
-    .replace(/\\([\da-f]{1,6})\s?/gi, (m, hex) => `\\${String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff))}`)
-    // `margin: { left: 1px }` (Sass) is for the element of the rule around it.
-    .replace(NESTED_PROP_RE, "$1")
-    .replace(/[#@$]\{(?:[^{}]|\{[^{}]*\})*\}|\$(?:\([\w-]+\)|[\w-]+)/g, UNKNOWN_PART)
-    .replace(/^\s*@(?:mixin|utility)\b[^]*/i, outer);
-  return splitTopLevelCommas(selector).map((branch) => {
-    const text = (outer ? branch.replaceAll("&", outer) : branch).replace(/^[.#][\w-]+\s*\((?:[^()]|\([^()]*\))*\)/, "%mixin").replace(/\s+when\s+(?:(?:not|and|or|default)?\s*\((?:[^()]|\([^()]*\))*\)\s*)+/i, "");
-    return { text: normSelector(text).replaceAll(UNKNOWN_PART, "#{…}"), ...selectorSubject(text.replace(/:scope(?![\w-])|&/gi, scopeRoot)) };
-  });
-}
-
-// Blocks whose declarations are for no element: the exports of a CSS module, descriptors, the options of a function. Another
-// at-rule outside of every rule (`@theme`, `@media` alone) has none for an element either.
-const NO_ELEMENT_BLOCK_RE = /^\s*(?::(?:export|import)\b|@(?:page|font-face|property|counter-style|font-palette-values|font-feature-values|view-transition|position-try|color-profile|(?:-\w+-)?viewport|function)\b)/i;
-const isElementBlock = (blk) => !blk.inKeyframes && !NO_ELEMENT_BLOCK_RE.test(blk.selector || "") && !/^\s*@(?!\{|(?:utility|mixin)\s)/i.test(blk.resolvedSelector || blk.selector || "");
-// At-rules around a declaration that do not depend on a state of the page. In every other one (`@variant hover`, `@include
-// on-hover`, `@container style(...)`, one that is not known) a rule can start to apply. A change of the window is no state.
-const STATIC_AT_RULE_RE = /^@(?:media|supports|layer|scope|document|at-root|nest|utility|mixin|if|else|each|for|while|screen|responsive|variant\s+(?:(?:max-|min-)?(?:sm|md|lg|xl|2xl|3xl)|print|portrait|landscape|rtl|ltr|motion-(?:safe|reduce)|contrast-(?:more|less))\s*$|container\b(?![^]*(?:style|scroll-state)\())(?![\w-])/i;
-
-// Pseudo-classes and attributes that do not change while a page is open. Every other one is a state.
-const STATIC_PSEUDO_RE = /^(?:root|host|host-context|is|where|not|matches|global|local|deep|slotted|-webkit-any|-moz-any|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|nth-.*|link|any-link|lang|dir|scope|defined|before|after|first-line|first-letter)$/i;
-const STATIC_ATTR_RE = /^(?:type|href|src|name|id|class|rel|target|role|lang|dir|for|alt|title|part|slot|data-v-.*|data-astro-.*)$/i;
-const STATE_CLASS_RE =
-  /\.(?:(?:is|has|was)-[\w-]+|(?:[\w-]*[-_])?(?:open(?:ed)?|closed?|(?:in)?active|show(?:n|ing)?|visible|invisible|hid(?:e|den)|expanded|collaps(?:e|ed|ing)|selected|checked|disabled|enabled|current|pressed|toggled|dragging|loading|loaded|enter(?:ing|ed)?|exit(?:ing|ed)?|leav(?:e|ing)|(?:enter|leave|exit|appear)-(?:from|to|start|end|done)|in|out|on|off|scrolled|sticky|stuck|hover(?:ed)?|focus(?:ed)?|dark|light|error|success))(?![\w-])/i;
-
-/** True when a rule can start or stop to apply: a state in any part of its selector, or a class that something switches. */
-function isStateRule(text, block, isSwitched) {
-  if (block.inStartingStyle || block.atRules.some((r) => !STATIC_AT_RULE_RE.test(r) || (/^@scope\b/.test(r) && isStateRule(r, { atRules: [] }, isSwitched)))) return true;
-  // `.btn-#{$n}` is a name; `.btn#{$n}` and `#{$n}` can be a state.
-  const bare = maskCssQuotedStringsPreservingLines(text).replace(/(?<=\w[-_]+)#\{…\}|#\{…\}(?=[-_]+\w)/g, "x");
-  if (bare.includes("#{…}") || STATE_CLASS_RE.test(bare)) return true;
-  if ([...bare.matchAll(/(?<![:\\]):([\w-]+)/g)].some((m) => !STATIC_PSEUDO_RE.test(m[1]))) return true;
-  if ([...bare.matchAll(/\[\s*([\w-]+)/g)].some((m) => !STATIC_ATTR_RE.test(m[1]))) return true;
-  return [...bare.matchAll(new RegExp(String.raw`\.${CSS_NAME_SRC}`, "g"))].some((m) => isSwitched(m[0].replace(/\\(.)/g, "$1")));
-}
-
-const isSameGroup = (a, b) => a.length === b.length && a.every((x, k) => x.simples.join() === b[k].simples.join() && x.pseudoElement === b[k].pseudoElement && x.any.length === b[k].any.length && x.any.every((g, i) => isSameGroup(g, b[k].any[i])));
-const allSimples = (c) => [...c.simples, ...c.any.flat().flatMap(allSimples)];
-const isTagName = (simple) => /^[a-z][\w-]*$/i.test(simple);
-const isVariantOf = (simple, name) => name[0] === "." && simple.startsWith(name) && /^(?:-|_(?!_))/.test(simple.slice(name.length));
-/**
- * Whether a rule with the last compound `c` can match the element of `subject`: 0 no, 1 perhaps, 2 yes. `el` is what the
- * markup shows of the element; when no markup was read, the element can have every class and attribute, and a rule
- * matches it for sure when it names the same thing (`.card:hover`) or a variant of it (`.card--open`).
- */
-function matchOf(c, subject, el, css) {
-  let match = 2;
-  const known = (x) => subject.simples.includes(x) || el.has.has(x);
-  for (const x of c.simples) {
-    if (known(x)) continue;
-    // A tag never changes, and a mixin or placeholder counts where it is included. Everything else needs a proof in the markup.
-    const isTagKnown = el.isSeen || subject.simples.some(isTagName);
-    if (x[0] === "%" || (isTagName(x) ? isTagKnown : x === ":host" ? isTagKnown && !css.canBeHost(subject, el) : el.isSeen && !css.canGet(x, el))) return 0;
-    match = 1;
-  }
-  for (const group of c.any) {
-    if (subject.any.some((other) => isSameGroup(group, other))) continue;
-    const best = Math.max(...group.map((alt) => (alt.pseudoElement ? 0 : matchOf(alt, subject, el, css))));
-    if (best === 0) return 0;
-    match = Math.min(match, best);
-  }
-  if (el.isSeen || match === 2 || subject.simples.length === 0) return match;
-  const all = allSimples(c);
-  return subject.simples.every((x) => all.includes(x)) || all.some((x) => subject.simples.some((name) => isVariantOf(x, name))) ? 2 : 1;
-}
-
-/** The Sass or Less mixin or extended selector that adds declarations to a rule, or nothing. */
-const mixinIn = (block) =>
-  /^\s*@include\b[^{]*/.exec(block.selector || "")?.[0].trim() || /@(?:include|extend)\b[^;{}]*|(?<=^\s*|[;{}]\s*)(?:&:extend\([^;{}]*|composes\s*:[^;{}]*|[.#@][\w-]+(?:\s*>?\s*[.#][\w-]+)*\s*(?:\([^;{}]*\)\s*)?(?=;|$))/.exec(maskCssQuotedStringsPreservingLines(block.body))?.[0].trim();
-const BY_HAND = "list the properties by hand";
-// Properties that change at once, with or without a transition.
-const DISCRETE_PROP_RE = /^(?:display|position|overflow(?:-.*)?|content-visibility|float|clear|white-space|text-align|text-transform|font-style|font-family|list-style.*|object-fit|resize|touch-action|contain|isolation|appearance|direction|color-scheme)$/;
-// What an element takes over from the elements above it, `color` apart, which is always in the list.
-const INHERITED_PROP_RE = /^(?:font(?:-size|-weight|-stretch|-width|-size-adjust|-variation-settings|-palette)?|letter-spacing|line-height|word-spacing|text-indent|text-shadow|text-emphasis(?:-color)?|text-underline-offset|visibility|fill(?:-opacity)?|stroke(?:-.*)?|border-spacing|caret-color|accent-color|scrollbar-color|tab-size|-webkit-text-(?:stroke.*|fill-color))$/;
-const COLOR_HOLDER_RE = /^(?:border(?:-(?:top|right|bottom|left|block|inline)(?:-(?:start|end))?)?(?:-color)?|background(?:-image)?)$/;
-/** True for the value of a custom property that can only be a color: `#fff`, `var(--red-500)`, `210 40% 98%`, `12 34 56`. */
-const isColorValue = (v) => Boolean(parseCssColorToRgba(v, null)) || /^(?:var|rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\([^]*\)$/i.test(v) || /^\d+(?:\.\d+)?(?:deg)?[\s,]+\d+(?:\.\d+)?%?[\s,]+\d+(?:\.\d+)?%?$/.test(v);
-
-const TIMING_PROP_RE = /^(?:-webkit-)?transition-(?:duration|delay|timing-function)$/;
-const TW_THEME_TIMINGS = { duration: "--transition-duration", delay: "--transition-delay", ease: "--ease" };
-/** The duration, delay or easing that a Tailwind class gives, as CSS. A name (`duration-slow`) is a variable of the theme. */
-function twTimingValue(tok) {
-  const core = splitTwTokenParts(tok).core.replace(/^!|!$/g, "");
-  const m = /^(?:(duration|delay|ease)-(.+)|\[(?:-webkit-)?transition-(?:duration|delay|timing-function):(.*)\])$/.exec(core);
-  if (!m) return /^transition(?:-|$)/.test(core) ? "var(--default-transition-duration) var(--default-transition-timing-function)" : "";
-  const value = m[3] ?? (/^[[(]/.test(m[2]) ? m[2].slice(1, -1) : `var(${TW_THEME_TIMINGS[m[1]]}-${m[2]})`);
-  return value.replaceAll("_", " ");
-}
-const VAR_NAME_RE = /--[\w-]+|[$@][\w-]+/g;
-/** True for a value with more than one part between commas, also in a fallback or in one of the variables `lists` that it uses. */
-const isTimingList = (value, lists) =>
-  splitTopLevelCommas(value).length > 1 ||
-  [...value.matchAll(VAR_NAME_RE)].some(([name]) => lists.has(name)) ||
-  [...value.matchAll(/\bvar(?=\()/g)].some((m) => splitTopLevelCommas(value.slice(m.index + 4, findBalancedDelimEndSimple(value, m.index + 3, "(", ")"))).length > 2);
-
-/**
- * The properties that change in the states of the elements of `subjects`, as `{ props }`, or `{ reason }` when it is not
- * proven what `transition: all` animates. Proven means: each rule of the project that can match the element in a state
- * (`.card:hover`, `:is(.card, .link):focus`, `[aria-expanded]`, `.nav:hover .card`, `@starting-style`, a class that the
- * markup or a script switches) is known and in the list, and no state changes something that the element takes over from
- * an element above it, or a custom property that it uses. `own`: the one element, when the class attribute is the subject.
- * ponytail: reads the project and the design system CSS; the CSS of a package or a page outside of it is not seen, and a
- * class without markup counts as a state only by its name or when a script switches it.
- */
-function cssStateProps(subjects, css, own = null) {
-  if (css.unread) return { reason: `${css.unread}, so what the transition animates is not known; ${BY_HAND}` };
-  const props = new Set();
-  const ringProps = new Set();
-  let hasState = false;
-  const decls = own ? [...own.fixed].map((t) => [twCoreProp(splitTwTokenParts(t).core), t]) : [];
-  const classes = own ? [...own.fixed, ...own.switched] : [];
-  const fixedValues = new Set();
-  // A state rule that may match one of the elements and changes a property that `isListed` does not know.
-  const perhaps = [];
-  // Without a class that has rules, those of the tag or an attribute (`button:hover`) are still there.
-  for (const subject of subjects.length > 0 ? subjects : [{ text: "", simples: [], any: [], pseudoElement: "" }]) {
-    const el = own || css.elementOf(subject);
-    if (el.open) return { reason: `${el.open}, so what the transition animates is not known; ${BY_HAND}` };
-    if (subject.simples.some((x) => x[0] === "%")) return { reason: `the rules that use this mixin or placeholder may change more; ${BY_HAND}` };
-    const applied = [];
-    perhaps.push((p) => css.stateRules().get(p)?.find((e) => e.pseudoElement === subject.pseudoElement && matchOf(e, subject, el, css) > 0));
-    for (const e of css.rulesNaming(subject, el)) {
-      const match = e.pseudoElement === subject.pseudoElement ? matchOf(e, subject, el, css) : 0;
-      // The rules that match perhaps are in stateRules().
-      if (match < 2) continue;
-      const isOwn = e.text === subject.text;
-      const isState = e.isState || (!el.isSeen && !isOwn && !subject.simples.some(isTagName) && (e.simples.length > subject.simples.length || e.simples.some((x) => /--/.test(x) && !subject.simples.includes(x))));
-      // A mixin can add a state rule of its own (`@include hover { ... }`).
-      const mixin = mixinIn(e.block);
-      if (mixin) return { reason: `${mixin} may change what the transition animates; ${BY_HAND}` };
-      if (isState && e.declared.isOpaque) return { reason: `${e.text} sets something that is not written out, so what the transition animates is not known; ${BY_HAND}` };
-      // `.toolbar .card`: the same element in another place, which may be a state or not. In the list, but no evidence.
-      const isPlace = !isOwn && /[\s>+~]/.test(e.text) && subject.simples.length > 0 && subject.simples.every((x) => e.simples.includes(x));
-      for (const p of e.declared.ring) ringProps.add(p);
-      hasState ||= isState && e.declared.props.length > 0;
-      if (isState || isPlace) for (const p of e.declared.props) props.add(p);
-      const body = topLevelCssDeclText(e.block.body);
-      for (const m of body.matchAll(/(?:^|[;\s])([a-z-]+)\s*:([^;]*)/g)) {
-        decls.push([m[1], m[2]]);
-        if (isOwn && /^\s*(?:-?[\d.]+(?:px|rem)?|[a-z]+)\s*$/.test(m[2]) && !/inherit|unset|revert|normal|bolder|lighter/.test(m[2])) fixedValues.add(m[1]);
-      }
-      if (!isState) applied.push(...[...body.matchAll(/@apply\s+([^;]*)/g)].flatMap((m) => m[1].split(/\s+/)));
-    }
-    decls.push(...applied.map((t) => [twCoreProp(splitTwTokenParts(t).core), t]), ...[...el.style].map((d) => [d.slice(0, d.indexOf(":")), d.slice(d.indexOf(":") + 1)]));
-    classes.push(...applied, ...(own ? [] : [...el.fixed, ...el.switched]));
-    // Tailwind classes of the same element (`class="card hover:blur-sm"`), or of an `@apply` in its rules.
-    if (!own) {
-      const isStyled = (c) => css.index.has(`.${c}`);
-      const tw = twStateProps("", [...el.fixed, ...applied].filter((c) => !isStyled(c)), [...el.switched].filter((c) => !isStyled(c)));
-      if (tw.reason) return { reason: `${tw.reason}; ${BY_HAND}` };
-      hasState ||= tw.props.size > 0;
-      for (const p of tw.props) props.add(p);
-    }
-  }
-  if (decls.some(([, v]) => /\ballow-discrete\b/.test(v)) || classes.some((t) => splitTwTokenParts(t).core === "transition-discrete")) return { reason: `allow-discrete also animates display and overlay, which no list of the usual properties contains; ${BY_HAND}` };
-  // `transition-duration: .3s, 1s` goes over the property list in turn: with one name in it, only the first value counts.
-  const timings = [...decls.filter(([p]) => TIMING_PROP_RE.test(p)), ...classes.map((t) => [t, twTimingValue(t)])];
-  const perProperty = timings.find(([, value]) => isTimingList(value, css.listVars()))?.[0];
-  if (perProperty) return { reason: `${perProperty} has more than one value, which would go to the listed properties in turn; ${BY_HAND}` };
-  const layoutProp = [...props].find((p) => /^(?:width|height|top|left)$/.test(p));
-  if (layoutProp) return { reason: `a state rule changes ${layoutProp}, which should not be animated; fix by hand` };
-  const covered = new Set([...(own ? TW_DEFAULT_PROPS : transitionPropList(props)), ...props, "background", "background-color"]);
-  const isListed = (p) => p === "" || (p !== null && ( covered.has(p) || DISCRETE_PROP_RE.test(p) || /^border-(?:.+-)?color$/.test(p)));
-  const closed = decls.find(([p, v]) => /^(?:(?:max-)?(?:height|width)|grid-template-rows)$/.test(p) && !isListed(p) && /^\s*0(?:px|fr)?\s*$/.test(v));
-  if (closed) return { reason: `${closed[0]}: 0 looks like a closed state, and no rule shows the open one; ${BY_HAND}` };
-  for (const p of css.stateRules().keys()) {
-    const e = !isListed(p) && perhaps.map((find) => find(p)).find(Boolean);
-    const unseen = e && e.simples.find(css.isUnseen);
-    if (e) return { reason: `${e.text} may match this element and changes ${p || "something that is not written out"}${unseen ? ` (no markup shows ${unseen}, so what sets it is not known)` : ""}; ${BY_HAND}` };
-  }
-  const bound = decls.find(([p, v]) => !isListed(p) && /\bv-bind\(/.test(v));
-  if (bound) return { reason: `${bound[0]} gets its value from the component; ${BY_HAND}` };
-  const inherited = [...css.stateRules().keys()].filter((p) => p && !isListed(p) && !fixedValues.has(p) && (INHERITED_PROP_RE.test(p) || decls.some(([d, v]) => d === p && /\binherit\b/.test(v))));
-  for (const p of inherited) {
-    const e = css.stateRules().get(p).find((x) => !x.pseudoElement);
-    if (e) return { reason: `${e.text} changes ${p}, which an element inside takes over; ${BY_HAND}` };
-  }
-  const inheritedClass = css.inheritedTwStates().find((t) => !own?.fixed.has(t.tok) && !isListed(t.prop));
-  if (inheritedClass) return { reason: `${inheritedClass.tok} (${inheritedClass.at}) changes text, which an element inside takes over; ${BY_HAND}` };
-  for (const [prop, value] of decls) {
-    if (isListed(prop)) continue;
-    for (const [name] of value.matchAll(/--[\w-]+/g)) {
-      const isColor = css.changedVars().get(name);
-      if (isColor !== undefined && !(isColor && COLOR_HOLDER_RE.test(prop || ""))) return { reason: `a state changes ${name}, which this element uses for ${prop || value.trim()}; ${BY_HAND}` };
-    }
-  }
-  const uses = (name) => decls.some(([p, value]) => !isListed(p) && value.includes(name));
-  const written = css.scriptStyles.find((w) => (w.prop?.startsWith("--") ? uses(w.prop) : !w.prop || !isListed(w.prop)));
-  if (written) return { reason: `a script sets ${written.prop ? written.prop.replace(/^--(?:.*-)?$/, "a custom property") : "a style"} (${written.at}), perhaps on this element; ${BY_HAND}` };
-  for (const p of ringProps) props.add(p);
-  if (!hasState) return { props, reason: `no state rule shows what the transition animates; ${BY_HAND}` };
-  return { props };
-}
-
-/** The usual properties and those the state rules change, without a longhand that a shorthand in the list covers. */
-function transitionPropList(props) {
-  const names = [...new Set([...USUAL_STATE_PROPS, ...props])];
-  return names.filter((n) => !["background", "border"].some((short) => n === `${short}-color` && props.has(short)));
-}
-
-// ---- The classes of an element, as far as the markup shows them -----------------------------------------------------
 
 /** Splits `text` at the operators that `opRe` (sticky) matches outside quotes and brackets: `{ parts, ops }`. */
 function splitTopLevelOps(text, opRe) {
@@ -849,24 +557,18 @@ function classExprNames(expr, isModule) {
   return null;
 }
 
-const STYLE_LIB_RE = /\b(?:gsap|TweenMax|TweenLite|Velocity|anime)\b|\bdataset\b|\.(?:slideToggle|slideUp|slideDown|attr|prop|setAttribute|toggleAttribute)\(/;
-const MARKUP_EXT_RE = /\.(?:html?|vue|svelte|astro|mdx|[cm]?[jt]sx?)$/i;
 const NO_SCRIPT_EXT_RE = /\.(?:css|scss|sass|less|styl|pcss|postcss|json|ya?ml|txt|lock|svg|csv|map|snap|sh|toml)$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|specs?|e2e|cypress)\/|\.(?:test|spec|stories|cy)\./i;
 const STYLE_WRITER_RE = /\bclassList\b|\.className\b|\.style\b|\.animate\(|\.css\(|\b(?:add|remove|toggle)Class\b/;
-const SIZE_STYLE_RE = /(?:^|[;\s])(?:max-|min-)?(?:width|height|top|left|right|bottom)\s*:|[{<]/;
 
 /**
- * The classes of one element of the markup: `{ fixed, switched, named, has, style, open }`. `has` holds all that a selector can
- * ask for: `.card`, `#nav`, `[aria-expanded]`, `button`. `named` holds every word of a class
- * expression that is not resolved, some of which are classes. `open` says why not all of them are known (an
- * expression that is not resolved, a component, a spread), or that something else sets the style of the element.
+ * The classes of one element of the markup: `{ fixed, switched, open }`. `open` says why not all of them are known (an
+ * expression that is not resolved, a component, a spread), or that a script may change them.
  */
-function elementClasses(node, isModule, scriptNames = new Set()) {
-  const el = { fixed: new Set(), switched: new Set(), named: new Set(), has: new Set([node.tag]), style: new Set(), open: null, isSeen: true };
+function elementClasses(node, isModule, scriptNames) {
+  const el = { fixed: new Set(), switched: new Set(), open: null };
   const isOpen = (why) => (el.open ??= why);
-  const add = (names, text) => {
-    if (!names) for (const w of text.match(/[\w-]+/g) || []) el.named.add(w);
+  const add = (names) => {
     if (!names) return isOpen(`the class expression of <${node.rawTag}> is not fully known`);
     for (const c of names.fixed) el.fixed.add(c);
     for (const c of names.switched) el.switched.add(c);
@@ -875,36 +577,31 @@ function elementClasses(node, isModule, scriptNames = new Set()) {
   if (node.hasSpread) isOpen(`<${node.rawTag}> takes attributes from an expression`);
   for (const a of node.attrs) {
     const name = a.baseName;
-    el.has.add(`[${name}]`);
-    if (name === "id") el.has.add(a.kind === "string" && !a.isDynamic ? `#${a.expr.trim()}` : "#");
     if (/^(?:class|classname|class:list|ngclass)$/.test(name)) {
-      if (a.kind !== "string") add(classExprNames(a.expr, isModule), a.expr);
+      if (a.kind !== "string") add(classExprNames(a.expr, isModule));
       // `@if(...)`: a Blade directive.
-      else if (a.isDynamic || /(?:^|\s)@\w+\s*\(/.test(a.expr)) add(null, a.expr);
+      else if (a.isDynamic || /(?:^|\s)@\w+\s*\(/.test(a.expr)) add(null);
       else {
         // Svelte: class="card {open ? 'wide' : ''}"
         const parts = node.hasBraces ? a.expr.split(/\{([^{}]*)\}/) : [a.expr];
         const isGlued = parts.some((x, k) => k % 2 === 1 && (/\S$/.test(parts[k - 1]) || /^\S/.test(parts[k + 1])));
-        if (isGlued || (parts.length > 1 && /[{}]/.test(parts.filter((_, k) => k % 2 === 0).join("")))) add(null, a.expr);
-        parts.forEach((x, k) => add(k % 2 ? classExprNames(x, isModule) : { fixed: classWords(x), switched: [] }, x));
+        if (isGlued || (parts.length > 1 && /[{}]/.test(parts.filter((_, k) => k % 2 === 0).join("")))) add(null);
+        parts.forEach((x, k) => add(k % 2 ? classExprNames(x, isModule) : { fixed: classWords(x), switched: [] }));
       }
     } else if (/^class[:.]./.test(name)) el.switched.add(a.rawName.replace(/^\[?class[:.]|\]$/g, ""));
-    else if (name === "routerlinkactive") add(a.kind === "string" ? { fixed: [], switched: classWords(a.expr) } : null, a.expr);
-    else if (/^(?:style|ngstyle)$/.test(name) ? a.kind !== "string" || a.isDynamic || SIZE_STYLE_RE.test(a.expr) : /^(?:style[:.]|x-transition)/.test(name)) isOpen("a style set at run time may change too");
-    else if (name === "style") for (const m of a.expr.matchAll(/(?:^|[;\s])([a-z-]+)\s*:([^;]*)/gi)) el.style.add(`${m[1].toLowerCase()}:${m[2]}`);
-    else if (/^(?:ng-class|ng-style|ng-attr-class|css|sx|tw|xstyle)$/.test(name)) isOpen("a style set at run time may change too");
+    else if (name === "routerlinkactive") add(a.kind === "string" ? { fixed: [], switched: classWords(a.expr) } : null);
+    else if (/^(?:ng-class|ng-attr-class|css|sx|tw|xstyle|x-transition.*)$/.test(name)) isOpen("a class set at run time may style it too");
     else if (/^(?:hx-)?on/.test(name) && STYLE_WRITER_RE.test(a.expr)) isOpen("a script changes the element");
     else if (/^(?:ref|this|x-ref)$/.test(name) && scriptNames.size > 0) isOpen("a script may change the element");
     else if (name === "id" && a.kind === "string" && (/^[\w-]+$/.test(a.expr) ? scriptNames.has(a.expr) : scriptNames.size > 0)) isOpen("a script may change the element");
   }
-  for (const c of [...el.fixed, ...el.switched]) el.has.add(`.${c}`);
   return el;
 }
 
 /** The imported CSS modules of a file, as a test: `s.card` is a class when `s` is one and `.card` has a rule. */
-function cssModuleTest(text, index) {
+function cssModuleTest(text, styled) {
   const idents = new Set(["$style", ...[...text.matchAll(/\bimport\s+(?:\*\s+as\s+)?([\w$]+)\s+from\s+["'][^"']+\.(?:css|scss|sass|less|pcss)["']/g)].map((m) => m[1])]);
-  return (ident, name) => idents.has(ident) && index.has(`.${name}`);
+  return (ident, name) => idents.has(ident) && styled.has(name);
 }
 
 const elementsOf = (text, file) => {
@@ -914,280 +611,31 @@ const elementsOf = (text, file) => {
   return nodes;
 };
 
-// A script that sets a style: `el.style.height =`, `el.style[x]`, jQuery `.css()`, an animation library.
-const STYLE_SET_RE =
-  /\.style\s*(?:\?\.|\.)\s*(?:setProperty\(\s*["'`](--[\w-]*|[\w-]+["'`])|(?:cssText|setProperty)\b|([a-zA-Z]+)\s*[-+*/]?=(?!=))|\.style\s*\[|\bObject\.assign\(\s*[\w.$]+\.style\b|\.(?:setAttribute|attr)\(\s*["']style["']\s*,|\.css\(\s*(?:["']([\w-]+)["']\s*,|[[{\w$])|\.(?:animate|slideToggle|slideUp|slideDown)\(|\b(?:gsap|TweenMax|TweenLite|Velocity|anime)\b\s*(?:\.\s*\w+\s*)?\(/g;
-// The element is named right there. `<html>` and `<body>` are no matter; the class or id of another one marks it in `elementOf`.
-const STYLE_TARGET_BEFORE_RE = /(?:\bdocument\s*\.\s*(?:body|documentElement)|\bgetElementById\(\s*["'`][\w-]+["'`]\s*\)|(?:\bquerySelector|\$)\(\s*["'`](?:[^"'`]*[\s>+~])?[\w-]*[.#][\w-]+["'`]\s*\))\s*[!?]?$/;
-// A class that a script takes from a variable can be any class.
-const ANY_CLASS_RE = /\bclassList\s*\.\s*(?:add|remove|toggle|replace)\(\s*([^)]*)|\.className\s*\+?=(?!=)\s*([^;\n]*)|\b(?:add|toggle)Class\(\s*([^)]*)/g;
-const kebab = (name) => name.replace(/^css(?=Float$)/, "").replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
-/**
- * The properties that scripts set on an element they do not name, as `{ prop, at }`; `prop` is null when not known. A
- * custom property counts on every element, because it is inherited; of `--${name}`, `prop` is the start.
- */
-function scriptStylesIn(text, rel) {
-  const found = new Map();
-  for (const m of text.matchAll(STYLE_SET_RE)) {
-    const name = (m[1] || m[2] || m[3])?.replace(/["'`]$/, "");
-    const prop = !name || name.startsWith("--") ? name || null : kebab(name);
-    if (!prop?.startsWith("--") && STYLE_TARGET_BEFORE_RE.test(text.slice(Math.max(0, m.index - 200), m.index))) continue;
-    if (prop && (DISCRETE_PROP_RE.test(prop) || UNTRANSITIONED_PROP_RE.test(prop))) continue;
-    if (!found.has(prop)) found.set(prop, { prop, at: `${rel}:${offsetToLine(text, m.index)}` });
-  }
-  const anyClass = [...text.matchAll(ANY_CLASS_RE)].find((m) => !/["'`]/.test(m[1] ?? m[2] ?? m[3]));
-  if (anyClass && !found.has(null)) found.set(null, { prop: null, at: `${rel}:${offsetToLine(text, anyClass.index)}` });
-  return [...found.values()];
-}
-
-/**
- * What the files of the project show: their CSS rules by branch (`entries`), what those name (`index`), what the markup
- * says about an element (`elementOf`) and the classes that scripts switch (`toggled`). `planned`: the new text of the files
- * that this run changes, by real path.
- */
-function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned = new Map()) {
-  const textOf = (full, raw) => (planned.size > 0 && planned.get(canonPathSimple(full))) || raw;
-  const blocks = planned.size === 0 ? [...externalCssBlocks] : externalCssBlocks.filter((b) => !planned.has(canonPathSimple(b.source)));
-  const markup = [];
-  const scriptStyles = [];
-  const seen = new Set();
-  let unread = null;
-  // `$d: .1s, .4s` (Sass), `@d: .1s, .4s` (Less) and what a script or a style attribute gives to a custom property.
-  const variables = [];
-  const readCss = (css) => {
-    blocks.push(...extractCssRuleBlocks(css));
-    for (const m of css.matchAll(/(?<![\w-])([$@][\w-]+)\s*:([^;{}]*)/g)) variables.push([m[1], m[2]]);
+/** Of the project: the classes that a CSS rule styles, and every name in the scripts that change classes or styles. */
+function readProjectClasses(externalCssBlocks, target) {
+  const styled = new Set();
+  const scripts = [];
+  const readRules = (blocks) => {
+    for (const b of blocks) {
+      for (const branch of splitTopLevelCommas((b.resolvedSelector || b.selector || "").replace(/@utility\s+/i, "."))) {
+        for (const m of stripNotPseudo(extractSubjectSelector(branch)).matchAll(/\.((?:[\w-]|\\.|[^\x00-\x7f])+)/g)) styled.add(m[1].replace(/\\(.)/g, "$1"));
+      }
+    }
   };
-  const read = (full, raw, rel) => {
-    seen.add(full);
+  readRules(externalCssBlocks);
+  visitProjectTexts(target, (full, raw, rel) => {
+    if (TEST_FILE_RE.test(rel)) return;
     if (/\.(?:css|scss|pcss|postcss|less)$/i.test(full)) {
-      readCss(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true })));
+      readRules(extractCssRuleBlocks(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true }))));
       return;
     }
-    const opts = markupFileOptions(full);
-    let text = maskCommentPositions(raw, opts);
-    if (STYLE_WRITER_RE.test(raw) || STYLE_LIB_RE.test(raw)) scriptStyles.push(...(TEST_FILE_RE.test(rel) ? [] : scriptStylesIn(text, rel)));
-    if (/<style\b/i.test(raw)) {
-      const chars = text.split("");
-      for (const blk of extractRealStyleBlocks(text, null, opts)) {
-        if (/\slang\s*=\s*["']?(?:sass|styl)/i.test(raw.slice(blk.openStart, blk.openEnd))) unread ??= `a <style> of ${rel} is not read`;
-        readCss(blankCdo(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text));
-        maskRangePreservingLines(chars, blk.bodyStart, blk.bodyEnd);
-      }
-      text = chars.join("");
-    }
-    markup.push({ full, text, isOther: !MARKUP_EXT_RE.test(full) });
-  };
-  const incomplete = visitProjectTexts(target, (full, raw, rel) => {
-    if (/\.(?:sass|styl|stylus)$/i.test(rel)) unread ??= `${rel} is not read`;
-    if (!NO_SCRIPT_EXT_RE.test(rel) || /\.(?:css|scss|pcss|postcss|less)$/i.test(rel)) if (!TEST_FILE_RE.test(rel)) read(full, textOf(full, raw), rel);
+    if (NO_SCRIPT_EXT_RE.test(rel) || !(/<style\b/i.test(raw) || STYLE_WRITER_RE.test(raw))) return;
+    const text = maskCommentPositions(raw, markupFileOptions(full));
+    for (const blk of extractRealStyleBlocks(text, null, markupFileOptions(full))) readRules(extractCssRuleBlocks(blankCdo(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text)));
+    const script = /\.(?:html?|vue|svelte|astro)$/i.test(full) ? [...text.matchAll(/<script\b[^>]*>([^]*?)<\/script/gi)].map((m) => m[1]).join("\n") : text;
+    if (STYLE_WRITER_RE.test(script)) scripts.push(script);
   });
-  unread ??= incomplete;
-  for (const { full } of uiFiles) {
-    try {
-      if (seen.has(full) || (maxFileBytes > 0 && statSync(full).size > maxFileBytes)) continue;
-      const raw = decodeSourceBytes(readFileSync(full));
-      if (raw !== null) read(full, textOf(full, raw), full);
-    } catch {
-      // The scan reports a file that cannot be read.
-    }
-  }
-  const entries = blocks.filter(isElementBlock).flatMap((block, order) => {
-    const declared = memo(() => ({ ...declaredCssProps(block.body), ...(/^[a-z-]+:(?:\s|$)/i.test(block.selector) && { isOpaque: true }) }));
-    return cssSubjectsOf(block).map((subject) => ({ ...subject, block, order, get declared() { return declared(); } }));
-  });
-  const index = new Set(entries.flatMap(allSimples));
-  const toggled = new Set();
-  const scripts = markup.map(({ full, text }) => (/\.(?:html?|vue|svelte|astro)$/i.test(full) ? [...text.matchAll(/<script\b[^>]*>([^]*?)<\/script/gi)].map((m) => m[1]).join("\n") : text));
-  const scriptText = scripts.filter((t) => STYLE_WRITER_RE.test(t)).join("\n");
-  const scriptNames = new Set([...scriptText.matchAll(/["'`#]([\w-]+)/g)].map((m) => m[1]));
-  for (const m of scriptText.matchAll(/(?:(?<!\bdocument\s*\.\s*(?:body|documentElement)\s*\.\s*)\bclassList\s*\.\s*(?:add|remove|toggle|replace)|\b(?:add|remove|toggle)Class)\s*\(([^)]*)\)|\.className\s*\+?=\s*([^;\n]*)/g)) {
-    for (const lit of (m[1] ?? m[2]).matchAll(/["'`]([^"'`]*)["'`]/g)) for (const c of classWords(lit[1])) toggled.add(`.${c}`);
-  }
-  const elements = new Map();
-  // The classes and attributes that the markup shows on some element, and the classes in the strings of scripts.
-  const shown = new Set();
-  const inStrings = new Set();
-  const newElement = (isSeen) => ({ fixed: new Set(), switched: new Set(), has: new Set(), style: new Set(), open: null, isSeen });
-  const entry = (key) => elements.get(key) || elements.set(key, newElement(true)).get(key);
-  // Also the classes of <html> and <body>, which are above every element.
-  const switchable = new Set(toggled);
-  for (const m of scriptText.matchAll(ANY_CLASS_RE)) for (const lit of (m[1] ?? m[2] ?? m[3]).matchAll(/["'`]([^"'`]*)["'`]/g)) for (const c of classWords(lit[1])) switchable.add(`.${c}`);
-  const switchedUtilities = new Map();
-  markup.forEach(({ full, text, isOther }, k) => {
-    const isModule = cssModuleTest(text, index);
-    let outside = /\.(?:html?|vue|svelte|astro)$/i.test(full) ? scripts[k] : text;
-    for (const node of /<[a-z]/i.test(text) && !isOther ? elementsOf(text, full) : []) {
-      if (node.inRawScript) continue;
-      const el = elementClasses(node, isModule, scriptNames);
-      for (const c of [...el.switched, ...el.named]) switchable.add(`.${c}`);
-      for (const x of [...el.has, ...[...el.named].map((c) => `.${c}`)]) shown.add(x);
-      // `hover:card` gives the class `@utility card` in a state only.
-      for (const c of [...el.fixed, ...el.switched]) if (c.includes(":") && index.has(`.${c.slice(c.lastIndexOf(":") + 1)}`)) entry(`.${c.slice(c.lastIndexOf(":") + 1)}`).open ??= `the markup has ${c}`;
-      for (const c of el.switched) if (!index.has(`.${c}`)) switchedUtilities.set(c, `${full.slice(full.lastIndexOf("/") + 1)}:${offsetToLine(text, node.start)}`);
-      const ids = (node.attrs.find((a) => a.baseName === "id" && a.kind === "string")?.expr || "").trim();
-      for (const key of [...[...el.fixed, ...el.switched, ...el.named].map((c) => `.${c}`).filter((c) => index.has(c)), node.tag, ...(ids ? [`#${ids}`] : [])]) {
-        const known = entry(key);
-        for (const c of el.fixed) known.fixed.add(c);
-        for (const c of el.switched) known.switched.add(c);
-        for (const x of el.has) known.has.add(x);
-        for (const d of el.style) known.style.add(d);
-        known.open ??= el.open;
-      }
-    }
-    // A class name in a string of a script: a constant, `cva()`, `querySelector(".card")`.
-    if (outside === text) {
-      const chars = text.split("");
-      for (const t of scanMarkupContexts(text, markupFileOptions(full))?.openTags || []) maskRangePreservingLines(chars, t.start, t.end);
-      outside = chars.join("");
-    }
-    for (const m of outside.matchAll(/(["'])((?:\\.|(?!\1)[^\\\n])*)\1|`([^`]*)`/g)) {
-      const str = m[2] ?? m[3];
-      // A string with CSS (`createGlobalStyle`) names a class as `.card:hover{`.
-      for (const w of str.includes("{") ? str.split(/[^\w.-]+|(?=\.)/) : str.split(/[\s,>+~]+/)) {
-        const cls = w.startsWith(".") ? w : `.${w}`;
-        if (w && index.has(cls)) inStrings.add(cls);
-        if (w && index.has(cls) && !toggled.has(cls)) entry(cls).open ??= `a script uses the class ${cls}`;
-      }
-    }
-  });
-  const unseen = newElement(false);
-  // A class that no markup shows is there only when something sets it: a library, a framework, a server.
-  const isUnseen = (c) => c[0] === "." && shown.size > 0 && !shown.has(c) && !switchable.has(c);
-  const isSwitched = (c) => switchable.has(c) || isUnseen(c);
-  for (const e of entries) e.isState = isStateRule(e.text, e.block, isSwitched);
-  /** The state rules by each property that they change; under null those that set something that is not written out. */
-  const stateRules = memo(() => {
-    const out = new Map();
-    for (const e of entries) {
-      if (!e.isState) continue;
-      for (const p of new Set([...e.declared.props, ...(e.declared.isOpaque || mixinIn(e.block) ? [null] : [])])) {
-        if (!out.has(p)) out.set(p, []);
-        out.get(p).push(e);
-      }
-    }
-    return out;
-  });
-  const byName = new Map();
-  for (const e of entries) {
-    const names = new Set(allSimples(e));
-    // `.card--open` is also found under `.card`.
-    for (const x of [...names]) if (x[0] === ".") for (const m of x.matchAll(/[\w](?=-|_(?!_))/g)) names.add(x.slice(0, m.index + 1));
-    for (const x of names.size > 0 ? names : [""]) {
-      if (!byName.has(x)) byName.set(x, []);
-      byName.get(x).push(e);
-    }
-  }
-  /** The rules that can match an element for sure: those that name something it has, in the order of the files. */
-  const rulesNaming = (subject, el) => [...new Set(["", ...allSimples(subject), ...el.has].flatMap((x) => byName.get(x) || []))].sort((a, b) => a.order - b.order);
-  const allScripts = memo(() => scripts.join("\n"));
-  const patterns = new Map();
-  const patternOf = (x) => {
-    const [start, ...rest] = x.split(UNKNOWN_PART);
-    const re = new RegExp(`^${start ? "" : "[.#]?"}${[start, ...rest].map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\w-]*")}$`);
-    return { re, isPossible: ![...shown].some((c) => re.test(c)) || [...toggled, ...inStrings].some((c) => re.test(c)) };
-  };
-  /**
-   * False when the markup proves that an element does not get the class, id or attribute `x`: another element has it there,
-   * its name is not that of a state, and no script names it. A framework, a library or a server may set what nothing shows.
-   */
-  const canGet = (x, el) => {
-    if (x[0] === "#" && !x.includes(UNKNOWN_PART)) return el.has.has("#");
-    const isState = STATE_CLASS_RE.test(x.replaceAll(UNKNOWN_PART, "x"));
-    if (x.includes(UNKNOWN_PART)) {
-      if (isState || x[0] === "[" || !/\w/.test(x)) return true;
-      if (!patterns.has(x)) patterns.set(x, patternOf(x));
-      return patterns.get(x).isPossible || [...el.has].some((c) => patterns.get(x).re.test(c));
-    }
-    if (x[0] === ".") return isState || !shown.has(x) || toggled.has(x) || inStrings.has(x);
-    const name = x.slice(1, -1);
-    if (name === "open") return el.has.has("details") || el.has.has("dialog");
-    const isNamed = () => new RegExp(`["'\`]${name}["'\`]|\\.${name}\\s*=(?!=)${name.startsWith("data-") ? "|\\bdataset\\b" : ""}`).test(allScripts());
-    if (STATIC_ATTR_RE.test(name)) return isNamed();
-    return !name.startsWith("data-") || !shown.has(x) || /state$/.test(name) || STATE_CLASS_RE.test(`.${name}`) || isNamed();
-  };
-  /** Whether `:host` can be the element: a custom element, and in a project that gives other tags a component, each one. */
-  const anyHost = memo(() => /\bselector\s*:\s*["'`][^"'`]*\[|(?<!\bthis)\.attachShadow\(/.test(allScripts()));
-  const canBeHost = (subject, el) => anyHost() || [...subject.simples, ...el.has].some((n) => /^[a-z]\w*-/.test(n));
-  const customProps = memo(() => [
-    ...entries.flatMap((e) => e.declared.custom.map(([name, value]) => ({ name, value, isState: e.isState }))),
-    // `@theme` and `@property` too: a value at rest.
-    ...blocks.filter((b) => !isElementBlock(b)).flatMap((b) => [...declaredCssProps(b.body).custom, ...(/^\s*@property\s/i.test(b.selector) ? [[b.selector.trim().split(/\s+/)[1], /initial-value\s*:([^;]*)/i.exec(b.body)?.[1] ?? ""]] : [])].map(([name, value]) => ({ name, value, isState: false }))),
-  ]);
-  /** The custom properties that a state gives a value, with those that are made from them, each with "is a color". */
-  const changedVars = memo(() => {
-    const out = new Map();
-    const add = (name, value) => out.set(name, out.get(name) !== false && isColorValue(value));
-    const custom = customProps();
-    const byState = new Set(custom.filter((c) => c.isState).map((c) => c.name));
-    for (const c of custom) if (byState.has(c.name)) add(c.name, c.value);
-    // Without a value at rest, the whole declaration that uses it starts to apply.
-    for (const name of byState) if (!custom.some((c) => c.name === name && !c.isState)) add(name, "");
-    for (const { tok } of twStateTokens()) for (const m of tok.matchAll(/\[(--[\w-]+):([^\]]*)\]/g)) add(m[1], m[2]);
-    for (let size = -1; size !== out.size; ) {
-      size = out.size;
-      for (const c of custom) if (!out.has(c.name) && [...c.value.matchAll(/--[\w-]+/g)].some((m) => out.has(m[0]))) add(c.name, c.value);
-    }
-    return out;
-  });
-  /** The variables with more than one value between commas (`--d: .2s, .3s`), also through another one. */
-  const listVars = memo(() => {
-    const all = [...customProps().map(({ name, value }) => [name, value]), ...variables];
-    for (const { text } of markup) {
-      // `style="--d: .1s, .4s"`, `[--d:.1s,.4s]`, `{ "--d": ".1s, .4s" }`.
-      for (const m of text.matchAll(/(--[\w-]+)["'`]?\s*[:=]\s*["'`{]*([^"'`;\]}\n]*)/g)) all.push([m[1], m[2]]);
-      // The theme of a `tailwind.config.js`.
-      for (const m of text.matchAll(/\btransition(Duration|Delay|TimingFunction)["']?\s*:\s*\{([^{}]*)\}/g)) {
-        const [theme, base] = { Duration: ["--transition-duration", "--default-transition-duration"], Delay: ["--transition-delay", ""], TimingFunction: ["--ease", "--default-transition-timing-function"] }[m[1]];
-        for (const e of m[2].matchAll(/["']?([\w.-]+)["']?\s*:\s*(["'`])((?:(?!\2)[^])*)\2/g)) all.push([e[1] === "DEFAULT" ? base : `${theme}-${e[1]}`, e[3]]);
-      }
-    }
-    const out = new Set();
-    for (let size = -1; size !== out.size; ) {
-      size = out.size;
-      for (const [name, value] of all) if (isTimingList(value, out)) out.add(name);
-    }
-    return out;
-  });
-  /** The Tailwind classes of any element, also in a constant, that count in a state only. */
-  const twStateTokens = memo(() => {
-    const out = new Map(switchedUtilities);
-    for (const { full, text } of markup) {
-      for (const m of text.matchAll(/(?<=[\s"'`])(?:[\w@*-]+(?:\[[^\]\s]*\])?(?:\/[\w-]+)?:)+!?-?(?:[a-z][\w./%()-]*(?:\[[^\]\s]*\])?|\[[^\]\s]*\])(?=[\s"'`])/g)) {
-        if (!out.has(m[0]) && isTwStateToken(m[0])) out.set(m[0], `${full.slice(full.lastIndexOf("/") + 1)}:${offsetToLine(text, m.index)}`);
-      }
-    }
-    return [...out].map(([tok, at]) => ({ tok, at }));
-  });
-  return {
-    index,
-    unread,
-    toggled,
-    scriptNames,
-    scriptStyles,
-    canGet,
-    canBeHost,
-    isUnseen,
-    changedVars,
-    listVars,
-    stateRules,
-    rulesNaming,
-    inheritedTwStates: memo(() => twStateTokens().flatMap((t) => (twInheritedProp(t.tok) ? [{ ...t, prop: twInheritedProp(t.tok) }] : []))),
-    /** What the markup shows about the elements that the last compound of a selector names. */
-    elementOf({ simples }) {
-      const known = simples.map((x) => elements.get(x)).filter(Boolean);
-      if (known.length === 0) return unseen;
-      if (known.length === 1) return known[0];
-      return {
-        fixed: new Set(known.flatMap((x) => [...x.fixed])),
-        switched: new Set(known.flatMap((x) => [...x.switched])),
-        has: new Set(known.flatMap((x) => [...x.has])),
-        style: new Set(known.flatMap((x) => [...x.style])),
-        open: known.map((x) => x.open).find(Boolean) || null,
-        isSeen: true,
-      };
-    },
-  };
+  return { styled, scriptNames: new Set([...scripts.join("\n").matchAll(/["'`#]([\w-]+)/g)].map((m) => m[1])) };
 }
 
 /**
@@ -1210,24 +658,19 @@ function isFocusVarColor(uiFiles, externalCssBlocks, maxFileBytes) {
   return values.length > 0 && values.every((v) => (parseCssColorToRgba(v, null)?.[3] ?? 0) === 1);
 }
 
-/** Appends the comments of `rawSlice` that `replacement` lost. */
-const keepComments = (rawSlice, replacement) => [replacement, ...(rawSlice.match(/\/\*[^]*?\*\//g) || [])].join(" ");
-
 const TW_NON_STATE_VARIANT_RE = /^(?:(?:max-|min-)?(?:sm|md|lg|xl|2xl|3xl)|(?:min|max)-\[.*|@.*|supports-.*|print|portrait|landscape|rtl|ltr|motion-(?:safe|reduce)|contrast-(?:more|less))$/i;
-// Variants that style something else than the element: a pseudo-element or a descendant.
-const TW_TARGET_VARIANT_RE = /^(?:before|after|placeholder|file|marker|selection|first-letter|first-line|backdrop|details-content|\*{1,2})$|^\[&(?:_|\s|>|\+|~|:?:(?:before|after))/i;
 const TW_IGNORED_CORE_RE = /^(?:transition|duration|ease|delay|animate|cursor|pointer-events|select|will-change|underline|no-underline|outline-none|outline-hidden)(?:-|$)/;
 const TW_COLOR_PREFIX_PROPS = { bg: "background-color", text: "color", border: "border-color", decoration: "text-decoration-color", fill: "fill", stroke: "stroke" };
 // Values of those prefixes that are a size, a side, a style, an alignment or an image, not a color.
 const TW_NON_COLOR_VALUE_RE =
   /^(?:\d.*|(?:x|y|t|r|b|l|s|e)(?:-.*)?|xs|sm|base|lg|\d?xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip.*|solid|dashed|dotted|double|wavy|hidden|none|auto|cover|contain|fixed|local|scroll|top|bottom|(?:no-)?repeat.*|origin-.*|blend-.*|gradient-.*|linear-.*|radial.*|conic.*|spacing-.*|collapse|separate|from-font|opacity-.*)$/i;
 
-/** The CSS property a Tailwind utility changes; "" when it does not matter to a transition, null when not known. */
+/** The CSS property a Tailwind utility changes; "" for those that draw nothing in a hover (`cursor-*`), null when not known. */
 function twCoreProp(core) {
   const c = core.replace(/^!|!$/g, "").replace(/^-/, "");
   if (TW_IGNORED_CORE_RE.test(c)) return "";
   const arb = /^\[([a-z-]+):/.exec(c);
-  if (arb) return arb[1].startsWith("--") ? null : UNTRANSITIONED_PROP_RE.test(arb[1]) ? "" : arb[1];
+  if (arb) return arb[1].startsWith("--") ? null : arb[1];
   if (/^text-shadow(?:-|$)/.test(c)) return "text-shadow";
   if (/^bg-(?:size|position)-/.test(c)) return null;
   const colored = /^(bg|text|border|decoration|fill|stroke)-(.+)$/.exec(c);
@@ -1243,52 +686,15 @@ function twCoreProp(core) {
   return /^backdrop-/.test(c) ? "backdrop-filter" : null;
 }
 
-/** The segments of a Tailwind class before its utility: `dark`, `hover` for `dark:hover:p-1`. */
-const twVariantsOf = (tok) => {
-  const parts = splitTwTokenParts(tok);
-  return parts.variantCount > 0 ? splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, parts.coreStart - 1))) : [];
-};
-const isTwStateToken = (tok) => twVariantsOf(tok).some((v) => !TW_NON_STATE_VARIANT_RE.test(v.seg) && !TW_TARGET_VARIANT_RE.test(v.seg));
-/** The property of a Tailwind class that the elements inside take over, or "". A color is always animated. */
-function twInheritedProp(tok) {
-  const core = splitTwTokenParts(tok).core.replace(/^!|!$/g, "").replace(/^-/, "");
-  const prop = /^(fill|stroke)-/.exec(core)?.[1] || /^\[([a-z-]+):/.exec(core)?.[1];
-  if (prop) return INHERITED_PROP_RE.test(prop) ? prop : "";
-  if (/^text-(?:xs|sm|base|lg|\d?xl|[[(](?:length:|\d|clamp|calc))/.test(core)) return "font-size";
-  return /^(?:font-(?!sans$|serif$|mono$)|tracking-|leading-|indent-|text-shadow|visible$|invisible$)/.test(core) ? core : "";
-}
-
-/**
- * The properties that Tailwind classes change in a state of the element, as `{ props }`, or `{ reason }`. `fixed` are
- * the classes the element always has, of which only the state variants (`hover:`) count; `switched` those that a
- * condition turns on, so each of them counts. Only classes with the target of `transitionToken` (`before:`) count.
- */
-function twStateProps(transitionToken, fixed, switched) {
-  const props = new Set();
-  const targetOf = (tok) => twVariantsOf(tok).flatMap((v) => (TW_TARGET_VARIANT_RE.test(v.seg) ? [v.seg] : [])).join(":");
-  const target = targetOf(transitionToken);
-  for (const tok of [...fixed.filter(isTwStateToken), ...switched]) {
-    if (targetOf(tok) !== target) continue;
-    const prop = twCoreProp(splitTwTokenParts(tok).core);
-    if (prop === null) return { reason: `${tok} may change what the transition animates` };
-    if (prop) props.add(prop);
-  }
-  return { props };
-}
-
-/** The Tailwind utility that animates what the states change, as `{ utility }`, or `{ reason }`. `cssProps`: from CSS rules. */
-function twTransitionUtility(transitionToken, fixed, switched = [], cssProps = []) {
-  const { props, reason } = twStateProps(transitionToken, fixed, switched);
-  if (reason) return { reason: `${reason}; replace transition-all by hand` };
-  for (const p of cssProps) props.add(p);
-  if (props.size === 0) return { reason: "no state variant (hover:, data-[state]: ...) shows what the transition animates; replace transition-all by hand" };
-  const other = [...props].find((p) => !TW_DEFAULT_PROPS.has(p));
-  return other ? { reason: `a state changes ${other}, which the transition utility does not animate; list the properties by hand` } : { utility: "transition" };
-}
-
 // Whether `100%` can replace `100vw` depends on every ancestor of the box (a flex row, a track, an element that is
-// moved or takes its width from its content), and those can be in other files. So this rule is listed, never edited.
-const VW_ADVICE = "dsaf fix does not edit 100vw, because the right width depends on the ancestors of the box: use width: 100% (w-full) where the box fills its parent; keep a full-bleed box or a slide and set overflow-x: clip on the page";
+// moved or takes its width from its content), and those can be in other files. What `transition: all` animates depends on
+// every rule, script and framework that changes the element. So these rules are listed, never edited.
+const MANUAL_ADVICE = {
+  "dsaf/no-transition-all":
+    "dsaf fix does not edit transition: all, because the properties that change depend on scripts and other rules: name the properties that change: color, background-color, border-color, box-shadow, opacity, transform, and any other that a state of this element changes",
+  "dsaf/no-100vw":
+    "dsaf fix does not edit 100vw, because the right width depends on the ancestors of the box: use width: 100% (w-full) where the box fills its parent; keep a full-bleed box or a slide and set overflow-x: clip on the page",
+};
 
 function isSimpleFocusSelector(rawSel) {
   const sel = stripHoverGuard(rawSel || "");
@@ -2608,7 +2014,7 @@ function hoverGuardBlocker({ node, el }, hoverTokens, hasCssRules) {
     return { tok, core, variants, prop: twCoreProp(core), word: /^-?\[?([a-z]+)/.exec(core)?.[1] };
   };
   // What a class sets is not always known (`p-8`, `size-8`); then it may be the same property under another name. So may
-  // a shorthand (`[background:blue]`), and `""`, a property that no transition animates, next to a written-out one.
+  // a shorthand (`[background:blue]`), and `""` next to a written-out one.
   const family = (x) => x.prop?.split("-")[0] ?? null;
   const maySameProp = (a, b) => [a, b].some((x) => family(x) === null) || family(a) === family(b) || ([a, b].some((x) => x.prop === "") && [a, b].some((x) => x.core.startsWith("[")));
   const isSameProp = (a, b) => maySameProp(a, b) && a.word === b.word;
@@ -3015,7 +2421,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   const allowsJsx = !isStyle && !/\.m?ts$/i.test(absFile) && (!markupOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
-  const transLines = lineSet("dsaf/no-transition-all");
   const outLines = lineSet("dsaf/no-outline-none-naked");
   const videoLines = lineSet("dsaf/no-autoplay-unmuted");
   const hoverDisLines = lineSet("dsaf/no-hover-on-disabled");
@@ -3038,7 +2443,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     })),
   }));
   const allDocBlocks = parsedSlices.flatMap((p) => p.cssBlocks);
-  const { targetCss } = fixOpts;
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
@@ -3137,73 +2541,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       const maskedBody = maskCssQuotedStringsPreservingLines(blk.body);
       const cssDeclBody = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskedBody));
 
-      if (transLines.size > 0) {
-        for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(transition(?:-property)?)\s*:\s*((?:[^#\n{};]|#\{[^{}\n]*\}|#(?!\{))*)/gi)) {
-          if (!cssTransitionTargetsAll(m[2], m[1].toLowerCase() === "transition")) continue;
-          if (cssTransitionNarrowedLater(cssDeclBody, m.index)) continue;
-          const [mAbsStart, mAbsEndFull] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[0].length);
-          const [, mAbsTrimEnd] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[0].trimEnd().length);
-          const ln = offsetToLine(cleanComments, mAbsStart);
-          if (!transLines.has(ln)) continue;
-          // Skip multiline declarations cleanly instead of rewriting only the first line.
-          const restInBody = cssDeclBody.slice(m.index + m[0].length);
-          const nextNonWs = /^\s*(\S?)/.exec(restInBody)?.[1] || "";
-          const terminatedHere = nextNonWs === ";" || nextNonWs === "";
-          const prop = m[1].toLowerCase();
-          const rawMatchSlice = raw.slice(mAbsStart, mAbsEndFull);
-          const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
-          const val = blk.body.slice(m.index + m[0].indexOf(m[2]), m.index + m[0].length).trim();
-          let replacement = null;
-          let stateReason = null;
-          if (!hasDynamicInterp && terminatedHere) {
-            const impM = /\s*!\s*important$/i.exec(val);
-            const imp = impM ? " !important" : "";
-            const cleanVal = (impM ? val.slice(0, impM.index) : val).trim();
-            const states = cssStateProps(cssSubjectsOf(blk), targetCss());
-            stateReason = states.reason || null;
-            const names = transitionPropList(states.props || new Set());
-            if (stateReason) {
-              // Listed as manual below.
-            } else if (prop === "transition-property" && /^all$/i.test(cleanVal)) {
-              replacement = `${m[1]}: ${names.join(", ")}${imp}`;
-            } else if (prop === "transition") {
-              // Implicit all (`transition: 0.2s ease`, no property named) is the same defect: the scanner flags it too.
-              const allMatch = /^all(?:\s+(.+))?$/i.exec(cleanVal) || (!/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(stripCssParens(cleanVal)) ? [cleanVal, cleanVal] : null);
-              if (allMatch) {
-                const rest = allMatch[1] ? allMatch[1].trim().replace(/\s+/g, " ") : "";
-                if (!rest) {
-                  replacement = `transition-property: ${names.join(", ")}${imp}`;
-                } else if (splitTopLevelCommas(rest).length === 1) {
-                  replacement = `transition: ${names.map((n) => `${n} ${rest}`).join(", ")}${imp}`;
-                }
-              }
-            }
-          }
-          if (replacement) {
-            edits.push({
-              start: mAbsStart,
-              end: mAbsTrimEnd,
-              replacement: keepComments(raw.slice(mAbsStart, mAbsTrimEnd), replacement),
-              ruleId: "dsaf/no-transition-all",
-              line: ln,
-              summary: "Replace transition all with the usual properties and those its state rules change",
-            });
-          } else {
-            skipped.push({
-              line: ln,
-              ruleId: "dsaf/no-transition-all",
-              reason: hasDynamicInterp
-                ? "dynamic template interpolation in transition — review manually"
-                : stateReason
-                ? stateReason
-                : terminatedHere
-                ? "multi-value transition shorthand"
-                : "multiline transition declaration — review manually",
-            });
-          }
-        }
-      }
-
       if (disCurLines.size > 0 && isCssDisabledSelector(effSel, false)) {
         const allDisabled = isCssDisabledSelector(effSel, true);
         for (const cm of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])cursor\s*:\s*([^;{}]+)/gi)) {
@@ -3243,7 +2580,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         }
       }
 
-      if (transLines.size > 0 || outLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0) {
+      if (outLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0) {
         const applyMatches = extractAtApplyStatements(String(blk.body || "")).map((st) => {
           const sanAppText = st.body;
           const appRelBase = bodyRelBase + st.bodyStart;
@@ -3280,47 +2617,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             .map(formatSiblingApply)
             .join(" ");
           const appTokens =
-            transLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
+            hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
               ? scanTwTokensWithOffsets(appText)
               : [];
-          if (transLines.size > 0) {
-            for (const { tok, index, end } of appTokens) {
-              const parts = splitTwTokenParts(tok);
-              if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
-              const [tokStart, tokEnd] = mapAppRange(index, end);
-              const ln = offsetToLine(cleanComments, tokStart);
-              if (!transLines.has(ln)) continue;
-              const [rpS, rpE] = mapAppRange(index, index + parts.coreStart);
-              const [rcS, rcE] = mapAppRange(index + parts.coreStart, index + parts.coreEnd);
-              const [rsS, rsE] = mapAppRange(index + parts.coreEnd, end);
-              const rawPref = raw.slice(rpS, rpE);
-              const rawCore = raw.slice(rcS, rcE);
-              const rawSuf = raw.slice(rsS, rsE);
-              if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
-                const states = cssStateProps(cssSubjectsOf(blk), targetCss());
-                const applied = scanTwTokensWithOffsets(`${prevApplyText} ${appText} ${afterApplyText}`).map((x) => x.tok);
-                const { utility, reason } = states.reason && !states.props ? states : twTransitionUtility(tok, applied, [], states.props);
-                if (!utility) {
-                  skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason });
-                  continue;
-                }
-                edits.push({
-                  start: tokStart,
-                  end: tokEnd,
-                  replacement: `${rawPref}${utility}${rawSuf}`,
-                  ruleId: "dsaf/no-transition-all",
-                  line: ln,
-                  summary: `Replace @apply ${rawCore} with ${utility}`,
-                });
-              } else {
-                skipped.push({
-                  line: ln,
-                  ruleId: "dsaf/no-transition-all",
-                  reason: `arbitrary @apply transition (${rawPref}${rawCore}${rawSuf}) — review manually`,
-                });
-              }
-            }
-          }
           if (disCurLines.size > 0) {
             for (const { tok, index, end } of appTokens) {
               if (!isTwDisabledCursorToken(tok)) continue;
@@ -3832,87 +3131,28 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       return [decMap.rawStarts[decStart], decMap.rawEnds[decEnd - 1]];
     };
     const tailwindSpans =
-      transLines.size > 0 || hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
+      hoverDisLines.size > 0 || disCurLines.size > 0 || focKeyLines.size > 0
         ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })
         : [];
-    // The elements of this file, and the one whose class attribute holds a position.
-    const markupNodes = memo(() => elementsOf(nonStyleClean, absFile));
-    const isModule = memo(() => cssModuleTest(nonStyleClean, targetCss().index));
-    const elementAt = (pos, tok) => {
-      const nodes = markupNodes();
-      let [lo, hi] = [0, nodes.length];
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (nodes[mid].start < pos) lo = mid + 1;
-        else hi = mid;
-      }
-      while (--lo >= 0 && nodes[lo].end <= pos);
-      const node = nodes[lo];
-      const el = node && (node.classes ??= elementClasses(node, isModule(), targetCss().scriptNames));
-      if (el?.fixed.has(tok) || el?.switched.has(tok)) return { node, el };
-      const open = el?.open || "the class string is not written on an element (a constant, cva(), a prop)";
-      return { node: null, el: { fixed: new Set(), switched: new Set(), style: new Set(), open, isSeen: true } };
-    };
-    // The classes of an element that have CSS rules, as subjects; without one, a subject that stands for the element.
-    const cssClassesOf = (el) => {
-      const isStyled = (x) => targetCss().index.has(`.${x}`);
-      const always = [...el.fixed].filter(isStyled).map((x) => ({ text: `.${x}`, simples: [`.${x}`], any: [], pseudoElement: "" }));
-      return always.length > 0 || ![...el.switched].some(isStyled) ? always : [{ text: "", simples: [], any: [], pseudoElement: "" }];
-    };
-    if (transLines.size > 0) {
-      const seenTrans = new Set();
-      const isUtility = (c) => !targetCss().index.has(`.${c}`);
-      const switchedByScript = memo(() => [...targetCss().toggled].map((c) => c.slice(1)).filter((c) => c.includes("-") && isUtility(c)));
-      for (const span of tailwindSpans) {
-        const decMap = decodeTwSpan(span.content, span.isJsString);
-        const spanToks = scanTwTokensWithOffsets(decMap.text);
-        for (const { tok, index, end } of spanToks) {
-          const parts = splitTwTokenParts(tok);
-          if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
-          const [rawTokStart, rawTokEnd] = mapDecRange(decMap, index, end);
-          const absOff = span.contentStart + rawTokStart;
-          const absEnd = span.contentStart + rawTokEnd;
-          if (seenTrans.has(absOff)) continue;
-          const ln = offsetToLine(nonStyleClean, absOff);
-          if (!transLines.has(ln)) continue;
-          seenTrans.add(absOff);
-          const [rawPrefStart, rawPrefEnd] = mapDecRange(decMap, index, index + parts.coreStart);
-          const [rawCoreStart, rawCoreEnd] = mapDecRange(decMap, index + parts.coreStart, index + parts.coreEnd);
-          const [rawSufStart, rawSufEnd] = mapDecRange(decMap, index + parts.coreEnd, end);
-          const rawPref = raw.slice(span.contentStart + rawPrefStart, span.contentStart + rawPrefEnd);
-          const rawCore = raw.slice(span.contentStart + rawCoreStart, span.contentStart + rawCoreEnd);
-          const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
-          if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(parts.core)) {
-            const { el } = elementAt(absOff, tok);
-            const states = el.open ? { reason: `${el.open}, so what the transition animates is not known; replace transition-all by hand` } : cssStateProps(cssClassesOf(el), targetCss(), el);
-            const { utility, reason } = states.reason && !states.props
-              ? states
-              : twTransitionUtility(tok, [...el.fixed].filter(isUtility), [...el.switched].filter(isUtility).concat(switchedByScript()).filter((c) => c !== tok), states.props);
-            if (!utility) {
-              skipped.push({ line: ln, ruleId: "dsaf/no-transition-all", reason });
-              continue;
-            }
-            edits.push({
-              start: absOff,
-              end: absEnd,
-              replacement: `${rawPref}${utility}${rawSuf}`,
-              ruleId: "dsaf/no-transition-all",
-              line: ln,
-              summary: `Replace Tailwind ${rawPref}${rawCore}${rawSuf} with ${rawPref}${utility}${rawSuf}`,
-            });
-          } else {
-            skipped.push({
-              line: ln,
-              ruleId: "dsaf/no-transition-all",
-              reason: `arbitrary Tailwind transition (${rawPref}${rawCore}${rawSuf}) — review manually`,
-            });
-          }
-        }
-      }
-    }
-
     if (hoverDisLines.size > 0) {
       const seenHoverIns = new Set();
+      // The element whose class attribute holds a position.
+      const nodes = elementsOf(nonStyleClean, absFile);
+      const { styled, scriptNames } = fixOpts.projectClasses();
+      const isModule = cssModuleTest(nonStyleClean, styled);
+      const elementAt = (pos, tok) => {
+        let [lo, hi] = [0, nodes.length];
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (nodes[mid].start < pos) lo = mid + 1;
+          else hi = mid;
+        }
+        while (--lo >= 0 && nodes[lo].end <= pos);
+        const node = nodes[lo];
+        const el = node && (node.classes ??= elementClasses(node, isModule, scriptNames));
+        if (el?.fixed.has(tok) || el?.switched.has(tok)) return { node, el };
+        return { node: null, el: { open: el?.open || "the class string is not written on an element (a constant, cva(), a prop)" } };
+      };
       for (const span of tailwindSpans) {
         const decMap = decodeTwSpan(span.content, span.isJsString);
         const localToks = scanTwTokensWithOffsets(decMap.text);
@@ -3941,7 +3181,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const firstLn = offsetToLine(nonStyleClean, firstTokPos);
         if (!hoverDisLines.has(firstLn)) continue;
         const place = elementAt(firstTokPos, unguardedItems[0].item.tok);
-        const blocker = hoverGuardBlocker(place, unguardedItems.map((x) => x.item.tok), cssClassesOf(place.el).length > 0);
+        const blocker = hoverGuardBlocker(place, unguardedItems.map((x) => x.item.tok), [...(place.el.fixed || []), ...(place.el.switched || [])].some((c) => styled.has(c)));
         if (blocker) {
           if (!seenHoverIns.has(firstTokPos)) skipped.push({ line: firstLn, ruleId: "dsaf/no-hover-on-disabled", reason: blocker });
           seenHoverIns.add(firstTokPos);
@@ -4406,7 +3646,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         skipped.push({
           ruleId: f.ruleId,
           line: f.line,
-          reason: f.ruleId === "dsaf/no-100vw" ? VW_ADVICE : "requires manual remediation (inline style, CSS-in-JS, or non-autofixable pattern)",
+          reason: "requires manual remediation (inline style, CSS-in-JS, or non-autofixable pattern)",
         });
       }
     }
@@ -4906,101 +4146,81 @@ export function planFloorFixes(target = ".", options = {}) {
   }
 
   const focusVarIsColor = memo(() => isFocusVarColor(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000));
-  let filePlans;
-  let protectedSkipped;
-  let manualSkipped;
+  const projectClasses = memo(() => readProjectClasses(externalCssBlocks, absTarget));
+  const filePlans = [];
+  const protectedSkipped = [];
+  const manualSkipped = [];
 
   const targetIsDir = existsSync(absTarget) && statSync(absTarget).isDirectory();
   const rootCheckBase = targetIsDir ? absTarget : dirname(absTarget);
 
-  // What a transition animates depends on the other rules, also on those that this run changes. So the plan is made again
-  // with the planned texts until they stay the same: a second run then reads the same rules and decides the same.
-  const planByFile = new Map();
-  const planFiles = (planned) => {
-    const targetCss = memo(() => readTargetCss(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000, absTarget, planned));
-    filePlans = [];
-    protectedSkipped = [];
-    manualSkipped = [];
-    for (const [relOrPath, findings] of findingsByFile.entries()) {
-      const absFile = absByRel.get(relOrPath) || resolve(relOrPath);
-      let lst = null;
-      try {
-        lst = lstatSync(absFile);
-      } catch {
-        continue;
-      }
-      if (!existsSync(absFile) || !statSync(absFile).isFile()) continue;
-      const realFile = canonPathSimple(absFile);
-      const escapesTargetRoot = targetIsDir && !isWithinRootDir(rootCheckBase, realFile);
-      const traversesSymlink = lst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, absFile));
-      const checkProtect = (cand) =>
-        !options.ignoreProtected &&
-        [...rootContexts, ...getRulesContextsForDir(dirname(cand))].some((ctx) => isProtectedPath(cand, ctx));
-      const isProtected = checkProtect(absFile) || checkProtect(realFile);
-      if (isProtected || escapesTargetRoot || traversesSymlink) {
-        const reason = isProtected
-          ? "protectedFiles match in .dsaf/rules.json"
-          : escapesTargetRoot
-          ? "symlink target escapes target root"
-          : "refusing to modify file via symlink";
-        protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason });
-        continue;
-      }
-      if (targetIsDir && !isWithinRootDir(absTarget, absFile)) {
-        protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
-        continue;
-      }
-      const isFinal = planByFile.has(relOrPath) && !findings.some((f) => f.ruleId === "dsaf/no-transition-all");
-      const plan = isFinal ? planByFile.get(relOrPath) : buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, {
-        allowNear: Boolean(options.allowNear),
-        lang,
-        companionIndex: baseline.companionIndex,
-        config: options.config,
-        profile: options.profile,
-        ruleSet: options.ruleSet,
-        rtl: Boolean(options.rtl),
-        targetCss,
-        focusVarIsColor,
-      });
-      planByFile.set(relOrPath, plan);
-      if (!plan) continue;
-      if (plan.changed && lst.nlink > 1) {
-        for (const p of plan.patches) manualSkipped.push({ file: relOrPath, line: p.line, ruleId: p.ruleId, reason: HARDLINK_SKIP_REASON });
-        continue;
-      }
-      if (plan.skipped.length > 0) {
-        const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
-        for (const s of plan.skipped) {
-          const entry = { file: relOrPath, ...s };
-          if (typeof s[postLineSym] === "number") {
-            Object.defineProperty(entry, postLineSym, {
-              value: s[postLineSym],
-              enumerable: false,
-              configurable: true,
-              writable: true,
-            });
-          }
-          manualSkipped.push(entry);
+  for (const [relOrPath, findings] of findingsByFile.entries()) {
+    const absFile = absByRel.get(relOrPath) || resolve(relOrPath);
+    let lst = null;
+    try {
+      lst = lstatSync(absFile);
+    } catch {
+      continue;
+    }
+    if (!existsSync(absFile) || !statSync(absFile).isFile()) continue;
+    const realFile = canonPathSimple(absFile);
+    const escapesTargetRoot = targetIsDir && !isWithinRootDir(rootCheckBase, realFile);
+    const traversesSymlink = lst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, absFile));
+    const checkProtect = (cand) =>
+      !options.ignoreProtected &&
+      [...rootContexts, ...getRulesContextsForDir(dirname(cand))].some((ctx) => isProtectedPath(cand, ctx));
+    const isProtected = checkProtect(absFile) || checkProtect(realFile);
+    if (isProtected || escapesTargetRoot || traversesSymlink) {
+      const reason = isProtected
+        ? "protectedFiles match in .dsaf/rules.json"
+        : escapesTargetRoot
+        ? "symlink target escapes target root"
+        : "refusing to modify file via symlink";
+      protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason });
+      continue;
+    }
+    if (targetIsDir && !isWithinRootDir(absTarget, absFile)) {
+      protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
+      continue;
+    }
+    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, {
+      allowNear: Boolean(options.allowNear),
+      lang,
+      companionIndex: baseline.companionIndex,
+      config: options.config,
+      profile: options.profile,
+      ruleSet: options.ruleSet,
+      rtl: Boolean(options.rtl),
+      focusVarIsColor,
+      projectClasses,
+    });
+    if (!plan) continue;
+    if (plan.changed && lst.nlink > 1) {
+      for (const p of plan.patches) manualSkipped.push({ file: relOrPath, line: p.line, ruleId: p.ruleId, reason: HARDLINK_SKIP_REASON });
+      continue;
+    }
+    if (plan.skipped.length > 0) {
+      const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
+      for (const s of plan.skipped) {
+        s.reason = MANUAL_ADVICE[s.ruleId] ?? s.reason;
+        const entry = { file: relOrPath, ...s };
+        if (typeof s[postLineSym] === "number") {
+          Object.defineProperty(entry, postLineSym, {
+            value: s[postLineSym],
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
         }
-      }
-      if (plan.changed) {
-        if (filePlans.length < maxFiles) {
-          filePlans.push(plan);
-        } else {
-          manualSkipped.push({ file: relOrPath, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
-        }
+        manualSkipped.push(entry);
       }
     }
-  };
-  const plannedTexts = () => new Map(filePlans.map((p) => [canonPathSimple(p.file), p.newContent.replace(/^\ufeff/, "")]));
-  planFiles(new Map());
-  if ([...findingsByFile.values()].flat().some((f) => f.ruleId === "dsaf/no-transition-all" && (!ruleFilter || ruleFilter.has(f.ruleId)))) {
-    let texts = new Map();
-    for (let round = 0; round < 4; round++) {
-      const now = plannedTexts();
-      if (now.size === texts.size && [...now].every(([file, text]) => texts.get(file) === text)) break;
-      texts = now;
-      planFiles(texts);
+    if (plan.changed) {
+      if (filePlans.length < maxFiles) {
+        filePlans.push(plan);
+      } else {
+        manualSkipped.push({ file: relOrPath, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
+      }
     }
   }
 

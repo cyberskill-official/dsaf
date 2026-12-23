@@ -1367,7 +1367,6 @@ export function extractCssRuleBlocks(cleanedCss) {
       const normCond = selector.replace(/\s+/g, " ").trim().toLowerCase();
       const parentConditions = parent?.conditions || [];
       const conditions = isConditionalRule ? [...parentConditions, normCond] : [...parentConditions];
-      const atRules = /^@(?!\{)/.test(selector) ? [...(parent?.atRules || []), normCond] : parent?.atRules || [];
       const isLayerBlock = /^@layer\b/i.test(selector);
       let layerPath = parent?.layerPath ? [...parent.layerPath] : [];
       let layerName = parent?.layerName || null;
@@ -1397,7 +1396,6 @@ export function extractCssRuleBlocks(cleanedCss) {
         inStartingStyle,
         inKeyframes,
         conditions,
-        atRules,
         layerName,
         layerPath,
         nestedSpans: [],
@@ -1448,7 +1446,6 @@ export function extractCssRuleBlocks(cleanedCss) {
           inStartingStyle: top.inStartingStyle,
           inKeyframes: top.inKeyframes,
           conditions: top.conditions,
-          atRules: top.atRules,
           layer: top.layerName,
           layerPath: top.layerPath || [],
           layerTree,
@@ -11726,7 +11723,7 @@ const FOCUS_BG_NO_DRAW_RE = /^(?:transparent|inherit|initial|unset|revert|revert
 const FOCUS_BG_NON_COLOR_KW_RE =
   /^(?:none|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|top|bottom|left|right|center|auto|cover|contain|border-box|padding-box|content-box|text|[-+]?[\d.]+[a-z%]*)$/i;
 const FOCUS_BG_COLOR_FN_RE = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|var)\(/i;
-export function topLevelCssDeclText(body) {
+function topLevelCssDeclText(body) {
   const masked = maskCssQuotedStringsPreservingLines(String(body || ""));
   let out = "";
   let depth = 0;

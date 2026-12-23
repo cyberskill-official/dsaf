@@ -49,14 +49,11 @@ export function runSelfTest({
   const appTsx = join(scratch, "src/App.tsx");
   const heroHtml = join(scratch, "src/hero.html");
 
-  // A page with elements of these classes, so that the fix of `transition: all` knows which other rules match them.
-  const writePage = (dir, ...classes) => writeFileSync(join(dir, "seen.html"), classes.map((c) => `<b class="${c} is-on">x</b>\n`).join(""));
-
   writeFileSync(protectedCss, ".lock { transition: all 200ms; }\n", "utf8");
   writeFileSync(
     appCss,
     [
-      ".card { transition: all 150ms ease; } .card.is-on { color: red; }",
+      ".card { transition: all 150ms ease; }",
       ".btn:focus { outline: none; }",
       ".pair-a:focus, .pair-b:focus { outline: 0; }",
     ].join("\n"),
@@ -64,12 +61,10 @@ export function runSelfTest({
   );
   writeFileSync(
     appTsx,
-    'export function App() { return <button className="transition-all outline-none open:bg-primary">Go</button>; }\n',
+    'export function App() { return <button className="transition-all outline-none">Go</button>; }\n',
     "utf8"
   );
   writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
-
-  writePage(join(scratch, "src"), "card", "btn", "pair-a", "pair-b");
 
   section("dry-run-and-apply", () => {
     // 1. Dry-run must not modify files and must respect protectedFiles
@@ -85,20 +80,20 @@ export function runSelfTest({
     assert.equal(applied.dryRun, false);
     assert.equal(applied.filesModified, 3);
     assert.equal(applied.backups.length, 3);
-    assert.equal(applied.afterFloor, 1, "Only protected.css should remain with 1 Floor defect");
+    assert.equal(applied.afterFloor, 3, "Only protected.css and the two transitions that are listed should remain");
     assert.equal(readFileSync(protectedCss, "utf8"), ".lock { transition: all 200ms; }\n");
     assert.ok(existsSync(`${appCss}.dsaf.bak`));
     assert.match(readFileSync(appTsx, "utf8"), /focus-visible:ring-2/);
     assert.match(readFileSync(heroHtml, "utf8"), /muted playsinline/);
 
-    // Clean check without protected file confirms 0 Floor left in editable files
+    // Clean check without protected file leaves only the two transitions
     rmSync(protectedCss);
-    assert.equal(checkTarget(scratch, { tier: "floor" }).counts.floor, 0);
+    assert.equal(checkTarget(scratch, { tier: "floor" }).counts.floor, 2);
   });
 
   section("r1", () => {
     // 3. Round 1 regressions: nested CSS outline, :focus-within/:is() untouched, leading comment comma preserved,
-    // transition: all !important valid, --rule bare prefix, TSX <video> playsInline, --max-files 0, deep protected path
+    // --rule bare prefix, TSX <video> playsInline, --max-files 0, deep protected path
     const regFix = join(scratch, "reg-fix");
     mkdirSync(join(regFix, "a/b/c/d/e/f/tokens"), { recursive: true });
     mkdirSync(join(regFix, ".git"), { recursive: true });
@@ -122,10 +117,8 @@ export function runSelfTest({
         ".act:focus { outline: none; }",
         ".keep:focus-within { outline: none; }",
         ":is(a, button):focus { outline: none; }",
-        ".imp { transition: all 200ms ease !important; } .imp.is-on { transform: none; }",
       ].join("\n")
     );
-    writePage(dirname(nestedFixCss), "imp", "btn", "act", "keep");
     const tsxVid = join(regFix, "a/b/c/d/e/f/Vid.tsx");
     writeFileSync(tsxVid, `export function V(){ return <video autoPlay onEnded={() => ok()} src="v.mp4" />; }\n`);
     assert.equal(planFloorFixes(nestedFixCss, { maxFiles: 0 }).filesPlanned, 0, "maxFiles=0 must plan 0 files");
@@ -138,13 +131,12 @@ export function runSelfTest({
     assert.match(patchedCss, /\/\* Primary, secondary \*\//, "Must preserve leading comment");
     assert.match(patchedCss, /\.keep:focus-within \{ outline: none; \}/, "Must not corrupt :focus-within");
     assert.match(patchedCss, /:is\(a, button\):focus \{ outline: none; \}/, "Must leave :is() untouched");
-    assert.match(patchedCss, /transform 200ms ease !important;/, "!important must appear once at end");
     assert.match(readFileSync(tsxVid, "utf8"), /<video muted playsInline autoPlay onEnded/, "TSX <video> must receive camelCase playsInline");
   });
 
   section("r2", () => {
     // 4. Round 2 regressions: ? wildcard in protectedFiles, !important/comment `;` on :focus-visible,
-    // multiline transition + multiline comment preservation, bare focus-visible:ring & transition-all-fast
+    // bare focus-visible:ring & transition-all-fast
     const r2Fix = join(scratch, "r2-fix");
     mkdirSync(join(r2Fix, ".dsaf"), { recursive: true });
     mkdirSync(join(r2Fix, "src"), { recursive: true });
@@ -160,11 +152,8 @@ export function runSelfTest({
         ".imp-fv:focus-visible { outline: none !important }",
         ".cmt-fv:focus-visible { outline: none /* fix; later */ }",
         ".zero-fv:focus-visible { outline: 0px; }",
-        ".multi-ln {\n  transition: all\n    200ms ease;\n}",
-        ".multi-cmt {\n  transition: all 200ms /* multi\n  line comment */;\n}\n.multi-cmt.is-on { transform: none; }",
       ].join("\n")
     );
-    writePage(join(r2Fix, "src"), "multi-cmt");
     const r2Tsx = join(r2Fix, "src/Edge.tsx");
     writeFileSync(r2Tsx, `<div className="transition-all-fast outline-none focus-visible:ring" />\n`);
     const r2Applied = applyFloorFixes(r2Fix);
@@ -173,8 +162,6 @@ export function runSelfTest({
     assert.match(r2Patched, /\.imp-fv:focus-visible \{ outline: 2px solid currentColor !important; outline-offset: 2px; \}/);
     assert.match(r2Patched, /\.cmt-fv:focus-visible \{ outline: 2px solid currentColor; outline-offset: 2px; \/\* fix; later \*\/ \}/);
     assert.match(r2Patched, /\.zero-fv:focus-visible \{ outline: 2px solid/);
-    assert.match(r2Patched, /\.multi-ln \{\n  transition: all\n    200ms ease;\n\}/, "Multiline transition must stay uncorrupted");
-    assert.match(r2Patched, /transform 200ms \/\* multi\n  line comment \*\/;/, "Multiline comment after transition must stay intact");
     assert.equal(readFileSync(r2Tsx, "utf8"), `<div className="transition-all-fast outline-none focus-visible:ring" />\n`, "Unflagged classes must stay untouched");
   });
 
@@ -234,10 +221,8 @@ export function runSelfTest({
       r4Tsx,
       [
         '<button className={`px-4 ${active ? "bg-blue" : ""} outline-none focus-visible:ring-offset-2`}>Go</button>',
-        "<div className=\"!transition-all open:bg-primary\" />",
       ].join("\n")
     );
-    writePage(join(r4Fix, "src"), "r4-no-semi", "r4-bad", "r4-card", "r4-bg");
     const r4Res = applyFloorFixes(r4Fix);
     assert.equal(r4Res.afterFloor, 0, "All Round 4 CSS and TSX Floor issues must fix cleanly to 0");
     assert.equal(r4Res.manualSkipped.length, 0);
@@ -250,8 +235,6 @@ export function runSelfTest({
     // A focus background change is the indicator (dsaf/no-outline-none-naked does not report it), so fix leaves it alone.
     assert.match(r4CssAfter, /\.r4-bg:focus \{ background: var\(--focus-bg\); outline: none; \}/, ".r4-bg focus background rule must stay untouched");
     assert.doesNotMatch(r4CssAfter, /\.r4-bg:focus-visible/, ".r4-bg must not gain a :focus-visible outline rule");
-    const r4TsxAfter = readFileSync(r4Tsx, "utf8");
-    assert.match(r4TsxAfter, /!transition(?!-)/, "!transition-all must fix to !transition(?!-)");
   });
 
   section("r5", () => {
@@ -271,8 +254,8 @@ export function runSelfTest({
     writeFileSync(
       r5Css,
       [
-        "@supports (transition: all 1s) { .sup-a { transition: all 200ms; } .sup-a.is-on { color: red; background: blue; } }",
-        ".apply-btn { @apply transition-all outline-none; } .apply-btn.is-on { color: red; }",
+        "@supports (transition: all 1s) { .sup-a:focus-visible { outline: none; } }",
+        ".apply-btn { @apply flex outline-none; }",
         ".imp-base { outline: none !important; }",
       ].join("\n")
     );
@@ -284,23 +267,21 @@ export function runSelfTest({
         '<button className={cn("px-4 outline-none", ok && "bg-blue-500")}>Cn</button>',
       ].join("\n")
     );
-    writePage(join(r5Fix, "src"), "sup-a", "apply-btn", "imp-base");
     const r5Res = applyFloorFixes(r5Fix);
     assert.equal(r5Res.protectedSkipped.length, 1, "Nested package .dsaf/rules.json must protect packages/design/src/tokens.css");
     assert.equal(readFileSync(r5MonoProtected, "utf8"), ".mono-prot { transition: all 200ms; }\n");
     assert.equal(r5Res.manualSkipped.length, 1, "!important on base .imp-base must be skipped manually");
     assert.equal(r5Res.afterFloor, 2, "Only protected tokens.css and manual .imp-base may remain");
     const r5CssAfter = readFileSync(r5Css, "utf8");
-    assert.match(r5CssAfter, /^@supports \(transition: all 1s\) \{ \.sup-a \{ transition: color 200ms, border-color 200ms, box-shadow 200ms, opacity 200ms, transform 200ms, background 200ms; \}/m);
-    assert.match(r5CssAfter, /\.apply-btn \{ @apply transition(?!-) outline-none focus-visible:ring-2 focus-visible:ring-offset-2; \}/);
+    assert.match(r5CssAfter, /^@supports \(transition: all 1s\) \{ \.sup-a:focus-visible \{ outline: 2px solid/m);
+    assert.match(r5CssAfter, /\.apply-btn \{ @apply flex outline-none focus-visible:ring-2 focus-visible:ring-offset-2; \}/);
     const r5TsxAfter = readFileSync(r5Tsx, "utf8");
     assert.match(r5TsxAfter, /className="outline-none! focus-visible:ring-2 focus-visible:ring-offset-2"/);
     assert.match(r5TsxAfter, /cn\("px-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2"/);
   });
 
   section("r6", () => {
-    // 7. Round 6 regressions: cubic-bezier transition + ! important, multiline @apply, nested-bracket variant,
-    // single-colon :before, multiline no-semi outline, base selector no phantom no-op patch,
+    // 7. Round 6 regressions: single-colon :before, multiline no-semi outline, base selector no phantom no-op patch,
     // package .dsaf/rules.json never shadows repo-root protectedFiles
     const r6Fix = join(scratch, "r6-fix");
     mkdirSync(join(r6Fix, ".dsaf"), { recursive: true });
@@ -313,19 +294,15 @@ export function runSelfTest({
     writeFileSync(
       r6Css,
       [
-        ".cb { transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1) ! important; } .cb.is-on { color: red; }",
-        ".ml { @apply flex\n  transition-all\n  w-10; } .ml.is-on { color: red; }",
-        ".nv { @apply [&[data-state=open]]:transition-all; } .nv.is-on { color: red; }",
         ".nosemi:focus {\n  outline: none\n}",
         ".base-btn { outline: none; }",
         ".pseudo:before { outline: none; }",
       ].join("\n")
     );
-    writePage(join(r6Fix, "packages/ui/src"), "cb", "ml", "nv", "nosemi", "base-btn", "pseudo");
     const r6Plan = planFloorFixes(r6Fix);
     const compPlan = r6Plan.files.find((f) => f.rel.endsWith("comp.css"));
     assert.ok(compPlan, "comp.css plan must exist");
-    const baseBtnPatches = compPlan.patches.filter((p) => p.line === 9);
+    const baseBtnPatches = compPlan.patches.filter((p) => p.line === 4);
     assert.equal(baseBtnPatches.length, 1, "Base .base-btn must emit only :focus-visible insertion without phantom selector no-op patch");
     assert.ok(baseBtnPatches[0].summary.startsWith("Insert visible"), "Base .base-btn patch must be :focus-visible rule insertion");
     const r6Applied = applyFloorFixes(r6Fix);
@@ -333,36 +310,30 @@ export function runSelfTest({
     assert.equal(readFileSync(join(r6Fix, "packages/ui/src/root-protected.css"), "utf8"), ".rp { transition: all 100ms; }\n");
     assert.equal(r6Applied.afterFloor, 2, "Only root-protected.css and manual .pseudo:before may remain");
     const r6After = readFileSync(r6Css, "utf8");
-    assert.match(r6After, /cubic-bezier\(0\.4, 0, 0\.2, 1\) !important;/);
-    assert.match(r6After, /@apply flex\s+transition(?!-)\s+w-10;/);
-    assert.match(r6After, /@apply \[&\[data-state=open\]\]:transition(?!-);/);
     assert.match(r6After, /\.nosemi:focus:not\(:focus-visible\)\s*\{\s*outline: none\s*\}/);
     assert.match(r6After, /\.nosemi:focus-visible\s*\{[\s\S]*outline: 2px solid/);
   });
 
   section("r7", () => {
-    // 8. Round 7 regressions: container/named-group @apply variants, sibling @apply focus-visible:ring-2, Vue :muted="false" manual skip
+    // 8. Round 7 regressions: sibling @apply focus-visible:ring-2, Vue :muted="false" manual skip
     const r7Fix = join(scratch, "r7-fix");
     mkdirSync(join(r7Fix, "src"), { recursive: true });
     writeFileSync(
       join(r7Fix, "src/comp.css"),
       [
-        ".r7-a { @apply @md:transition-all @[600px]:transition-all; } .r7-a.is-on { color: red; }",
         ".r7-b { @apply outline-none; @apply focus-visible:ring-2; }",
       ].join("\n")
     );
     writeFileSync(join(r7Fix, "src/App.vue"), '<template><video autoplay :muted="false" /></template>\n');
-    writePage(join(r7Fix, "src"), "r7-a", "r7-b");
     const r7Applied = applyFloorFixes(r7Fix);
     assert.equal(r7Applied.manualSkipped.length, 1, "Vue :muted=\"false\" must be skipped manually instead of inserting duplicate muted");
-    assert.equal(r7Applied.afterFloor, 1, "Only manual Vue :muted=\"false\" may remain after fixing @md:/@[600px]:");
+    assert.equal(r7Applied.afterFloor, 1, "Only manual Vue :muted=\"false\" may remain");
     const r7CssAfter = readFileSync(join(r7Fix, "src/comp.css"), "utf8");
-    assert.match(r7CssAfter, /\.r7-a \{ @apply @md:transition(?!-) @\[600px\]:transition(?!-); \}/);
     assert.match(r7CssAfter, /\.r7-b \{ @apply outline-none; @apply focus-visible:ring-2; \}/);
   });
 
   section("r8", () => {
-    // 9. Round 8 regressions: Svelte {playsinline}, Vue :playsinline, SCSS #{$dur}, :focus:hover idempotency, quoted data-[state="open"]
+    // 9. Round 8 regressions: Svelte {playsinline}, Vue :playsinline, :focus:hover idempotency
     const r8Fix = join(scratch, "r8-fix");
     mkdirSync(join(r8Fix, "src"), { recursive: true });
     writeFileSync(join(r8Fix, "src/V.svelte"), "<video autoplay {playsinline}></video>\n");
@@ -370,13 +341,10 @@ export function runSelfTest({
     writeFileSync(
       join(r8Fix, "src/r8.scss"),
       [
-        ".card { transition: all #{$dur} ease; } .card.is-on { color: red; background-color: blue; }",
         ".hov:focus:hover { outline: none; }",
-        '.q { @apply data-[state="open"]:transition-all; } .q.is-on { color: red; }',
         ".app-pair:focus-visible { @apply outline-2 outline-none; }",
       ].join("\n") + "\n"
     );
-    writePage(join(r8Fix, "src"), "card", "q", "hov", "app-pair");
     const r8Applied1 = applyFloorFixes(r8Fix);
     assert.equal(r8Applied1.afterFloor, 0, "All Round 8 Floor violations must auto-fix cleanly");
     const svelteAfter = readFileSync(join(r8Fix, "src/V.svelte"), "utf8");
@@ -384,9 +352,7 @@ export function runSelfTest({
     assert.equal(svelteAfter.match(/playsinline/gi).length, 1, "Svelte {playsinline} must not receive duplicate playsinline");
     assert.equal(vueAfter.match(/playsinline/gi).length, 1, "Vue :playsinline=\"true\" must not receive duplicate playsinline");
     const r8ScssAfter = readFileSync(join(r8Fix, "src/r8.scss"), "utf8");
-    assert.match(r8ScssAfter, /\.card \{ transition: color #\{\$dur\} ease, background-color #\{\$dur\} ease, border-color #\{\$dur\} ease, box-shadow #\{\$dur\} ease, opacity #\{\$dur\} ease, transform #\{\$dur\} ease; \}/);
     assert.match(r8ScssAfter, /\.hov:focus-visible:hover \{/);
-    assert.match(r8ScssAfter, /@apply data-\[state="open"\]:transition(?!-);/);
     assert.match(r8ScssAfter, /@apply outline-2 outline-none focus-visible:ring-2 focus-visible:ring-offset-2;/);
     const r8Applied2 = applyFloorFixes(r8Fix);
     assert.equal(r8Applied2.patchesApplied, 0, "fix-floor must be idempotent after Round 8 fixes");
@@ -513,13 +479,12 @@ export function runSelfTest({
     );
     writeFileSync(
       join(r13Fix, "src/Helper.tsx"),
-      'export const Helper = () => <div className={cn("px-4", "transition-all open:bg-primary")} />;\n'
+      'export const Helper = () => <button className={cn("px-4", "outline-none")}>x</button>;\n'
     );
     writeFileSync(
       join(r13Fix, "src/Mixed.css"),
       ".other:focus-visible { outline-color: var(--ring); }\n.btn:focus, .other { outline: none; }\n"
     );
-    writePage(join(r13Fix, "src"), "other", "btn");
     const r13Applied = applyFloorFixes(r13Fix, { dryRun: false });
     assert.equal(r13Applied.afterFloor, 0, "Mixed comma rule with incomplete :focus-visible outline-color must converge to 0 in 1 pass");
     assert.equal(
@@ -530,7 +495,7 @@ export function runSelfTest({
       ].join("\n") + "\n",
       "Ternary/&& condition operands and data-* attributes must remain 100% untouched"
     );
-    assert.match(readFileSync(join(r13Fix, "src/Helper.tsx"), "utf8"), /transition(?!-) open/);
+    assert.match(readFileSync(join(r13Fix, "src/Helper.tsx"), "utf8"), /cn\("px-4", "outline-none focus-visible:ring-2/);
     assert.match(readFileSync(join(r13Fix, "src/Mixed.css"), "utf8"), /\.btn:focus-visible,\s*\.other:focus-visible/);
   });
 
@@ -775,11 +740,11 @@ export function runSelfTest({
     mkdirSync(r26FixDir, { recursive: true });
     writeFileSync(
       join(r26FixDir, "comp.tsx"),
-      'export const b = cva("inline-flex outline-none");\nexport const c = cn("px-4 outline-none");\nexport const d = () => <div className="supports-(display:grid):transition-all group-hover/MyCard:transition-all group/MyCard:outline-none open:bg-primary" />;\n'
+      'export const b = cva("inline-flex outline-none");\nexport const c = cn("px-4 outline-none");\nexport const d = () => <button className="supports-(display:grid):outline-none group/MyCard">x</button>;\n'
     );
     const r26FixPlan = applyFloorFixes(r26FixDir, { dryRun: false });
     assert.equal(r26FixPlan.afterFloor, 0, "R26 fix-floor must resolve cva/cn outline-none, and TW v4 variants");
-    assert.match(readFileSync(join(r26FixDir, "comp.tsx"), "utf8"), /supports-\(display:grid\):transition(?!-)/);
+    assert.match(readFileSync(join(r26FixDir, "comp.tsx"), "utf8"), /supports-\(display:grid\):outline-none [^"]*focus-visible:ring-2/);
   });
 
   section("r27", () => {
@@ -793,7 +758,7 @@ export function runSelfTest({
     writeFileSync(r27OutVictim, ".v { outline: none; }\n");
     writeFileSync(join(r27SymProj, "protected-dir/tokens.css"), ".t { outline: none; }\n");
     writeFileSync(join(r27SymProj, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["protected-dir/**"] }));
-    writeFileSync(join(r27SymProj, "src/ok.css"), ".ok { transition: all 200ms; } .ok.is-on { color: red; }\n");
+    writeFileSync(join(r27SymProj, "src/ok.css"), ".ok:focus-visible { outline: none; }\n");
     const trySymFile = (target, link) => {
       try {
         symlinkSync(target, link, "file");
@@ -830,19 +795,16 @@ export function runSelfTest({
     mkdirSync(dialectFixDir, { recursive: true });
     writeFileSync(join(dialectFixDir, "b.less"), "@w: 100vw;\n.b { outline: none; transition: all 200ms; width: 100vw; }\n");
     writeFileSync(join(dialectFixDir, "c.mdx"), '<button style={{ outline: "none" }}>Go</button>\n');
-    writeFileSync(join(dialectFixDir, "d.pcss"), ".c { transition: all 200ms; } .c.is-on { color: red; }\n");
-    writePage(dialectFixDir, "b", "c");
+    writeFileSync(join(dialectFixDir, "d.pcss"), ".c:focus-visible { outline: none; }\n");
     const dialectPlan = planFloorFixes(dialectFixDir, { dryRun: true });
     assert.deepEqual(
-      dialectPlan.manualSkipped.map((sk) => `${sk.file}:${sk.line}:${sk.ruleId}:${sk.reason}`).sort(),
+      dialectPlan.manualSkipped.filter((sk) => !/no-(?:100vw|transition-all)$/.test(sk.ruleId)).map((sk) => `${sk.file}:${sk.line}:${sk.ruleId}:${sk.reason}`).sort(),
       [
-        "b.less:2:dsaf/no-100vw:dsaf fix does not edit .less files; fix by hand",
         "b.less:2:dsaf/no-outline-none-naked:dsaf fix does not edit .less files; fix by hand",
-        "b.less:2:dsaf/no-transition-all:dsaf fix does not edit .less files; fix by hand",
         "c.mdx:1:dsaf/no-outline-none-naked:dsaf fix does not edit .mdx files; fix by hand",
       ]
     );
-    assert.equal(dialectPlan.patchesPlanned, 1, "the PostCSS transition is fixed as CSS");
+    assert.equal(dialectPlan.patchesPlanned, 1, "PostCSS is fixed as CSS");
   });
 
   section("r28", () => {
@@ -871,8 +833,7 @@ export function runSelfTest({
     mkdirSync(r29Dir, { recursive: true });
     writeFileSync(join(r29Dir, "mix.html"), '<style>summary:focus { outline: none; }</style><div tabindex="0" style="outline: none;">X</div>\n');
     writeFileSync(join(r29Dir, "comb.css"), ".btn:focus > .label { outline: none; }\n.guard:focus:not(:focus-visible) > .label { outline: none; }\n");
-    writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="transition-all open:bg-primary">Go</button>\n');
-    writePage(r29Dir, "btn", "guard", "label");
+    writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="outline-none">Go</button>\n');
     const r29Plan = planFloorFixes(r29Dir, { dryRun: true });
     assert.equal(r29Plan.beforeFloor, 4, "R29: 2 mix.html + 1 .btn:focus > .label + 1 Btn.svelte (guarded combinator ignored)");
     const mixPlan = r29Plan.files.find((p) => p.rel.endsWith("mix.html"));
@@ -884,7 +845,7 @@ export function runSelfTest({
     const combCssOut = readFileSync(join(r29Dir, "comb.css"), "utf8");
     assert.match(combCssOut, /\.btn:focus:not\(:focus-visible\) > \.label/, "R29 A2-M6: must scope ancestor :focus before combinator");
     assert.match(combCssOut, /\.btn:focus-visible > \.label \{/, "R29 A2-M6: must emit reachable .btn:focus-visible > .label");
-    assert.match(readFileSync(join(r29Dir, "Btn.svelte"), "utf8"), /transition(?!-)/, "R29 A2-H2: Svelte chained modifiers element patched");
+    assert.match(readFileSync(join(r29Dir, "Btn.svelte"), "utf8"), /outline-none focus-visible:ring-2/, "R29 A2-H2: Svelte chained modifiers element patched");
     assert.equal(r29Applied.afterFloor, 1, "Only manual inline style='outline: none' in mix.html remains");
   });
 
@@ -969,35 +930,20 @@ export function runSelfTest({
     mkdirSync(r32Dir, { recursive: true });
     writeFileSync(
       join(r32Dir, "apply-arb.css"),
-      ".card { @apply [transition:all] [outline:none]; } .card.is-on { color: red; }\n"
+      ".card { @apply flex [outline:none]; }\n"
     );
     const r32Apply = applyFloorFixes(r32Dir, { dryRun: false });
     const r32CssOut = readFileSync(join(r32Dir, "apply-arb.css"), "utf8");
     assert.equal(r32Apply.afterFloor, 0, "R32 A2-H1: @apply arbitrary utilities must fix cleanly to afterFloor=0");
     assert.match(
       r32CssOut,
-      /@apply transition \[outline:none\] focus-visible:ring-2 focus-visible:ring-offset-2;/,
-      "R32 A2-H1: @apply [transition:all]/[outline:none] must patch without corrupting bracket syntax"
+      /@apply flex \[outline:none\] focus-visible:ring-2 focus-visible:ring-offset-2;/,
+      "R32 A2-H1: @apply [outline:none] must patch without corrupting bracket syntax"
     );
-  });
-
-  section("r33", () => {
-    // Round 33 regressions (A2-H2 & A2-L8: markup transition-[all] + safe skip for complex variants)
-    const r33Dir = join(scratch, "r33-fix");
-    mkdirSync(r33Dir, { recursive: true });
-    writeFileSync(
-      join(r33Dir, "card.tsx"),
-      '<button aria-label="Card" className="hover:transition-[all] transition-[all_200ms] outline-none focus-visible:shadow-[0_0_0_2px_#005fcc] open:opacity-50" />\n'
-    );
-    const r33Apply = applyFloorFixes(r33Dir, { dryRun: false });
-    const r33Out = readFileSync(join(r33Dir, "card.tsx"), "utf8");
-    assert.match(r33Out, /hover:transition transition-\[all_200ms\]/, "R33 A2-H2/L8: exact transition-[all] patched while complex transition-[all_200ms] skipped");
-    assert.equal(r33Apply.afterFloor, 1, "R33 A2-H2/M6/L8: only skipped transition-[all_200ms] remains Floor (shadow-[...] focus ring accepted)");
-    assert.ok(r33Apply.manualSkipped.some((sk) => sk.ruleId === "dsaf/no-transition-all" && /transition-\[all_200ms\]/.test(sk.reason)));
   });
 
   section("r34", () => {
-    // Round 34 (A2-M5 cross-file --ds-css @layer order & hierarchical sub-layers, A2-L6 @apply transition-[all]):
+    // Round 34 (A2-M5 cross-file --ds-css @layer order & hierarchical sub-layers):
     const r34DsCssDir = join(scratch, "r34-dscss");
     mkdirSync(r34DsCssDir, { recursive: true });
     const r34DsCssFile = join(r34DsCssDir, "ds.css");
@@ -1012,12 +958,6 @@ export function runSelfTest({
     const r34CrossApply = applyFloorFixes(join(r34DsCssDir, "app.css"), { dryRun: false, dsCss: [r34DsCssFile] });
     assert.equal(r34CrossApply.afterFloor, 0, "R34 A2-M5: cross-file lower @layer base must not falsely satisfy higher @layer utilities");
     assert.match(readFileSync(join(r34DsCssDir, "app.css"), "utf8"), /\.btn:focus-visible \{ outline: 2px solid/);
-
-    writeFileSync(join(r34DsCssDir, "utils.css"), ".a { @apply transition-[all]; } .a.is-on { color: red; }\n");
-    writePage(r34DsCssDir, "a", "btn");
-    const r34UtilApply = applyFloorFixes(join(r34DsCssDir, "utils.css"), { dryRun: false });
-    assert.equal(r34UtilApply.afterFloor, 0, "R34 A2-L6: @apply transition-[all] fixes to 0");
-    assert.match(readFileSync(join(r34DsCssDir, "utils.css"), "utf8"), /@apply transition(?!-);/);
   });
 
   section("r36", () => {
@@ -1118,7 +1058,7 @@ export function runSelfTest({
     const r42LayerPlan = planFloorFixes(r42LayerApp, { dsCss: [r42LayerDs] });
     assert.equal(r42LayerPlan.patchesPlanned, 0, "R42 A2-M3: fix-floor must recognize external higher-layer :focus-visible");
 
-    // Round 43 (R42-A2-H4 @apply suppressed by CSS box-shadow, R42-A2-M10 transition: all!important):
+    // Round 43 (R42-A2-H4 @apply suppressed by CSS box-shadow):
     const r43ApplyBoxSup = join(r41FixDir, "apply-box-sup.css");
     writeFileSync(
       r43ApplyBoxSup,
@@ -1136,17 +1076,6 @@ export function runSelfTest({
     const r43UnrecovPlan = planFloorFixes(r43ApplyUnrecov);
     assert.equal(r43UnrecovPlan.patchesPlanned, 0, "R43 A2-H4: unrecoverable CSS outline + box-shadow suppression must skip safely");
     assert.ok(r43UnrecovPlan.manualSkipped.length >= 1, "R43 A2-H4: unrecoverable @apply suppression must report manualSkipped");
-
-    const r43TransImp = join(r41FixDir, "trans-imp.css");
-    writeFileSync(r43TransImp, ".card { transition: all!important; } .card.is-on { color: red; }\n.chip { transition: all 0.2s ease!important; } .chip.is-on { color: red; }\n");
-    writePage(r41FixDir, "card", "chip", "btn", "btn2");
-    const r43TransRes = applyFloorFixes(r43TransImp, { dryRun: false });
-    assert.equal(r43TransRes.patchesApplied, 2, "R43 A2-M10: transition: all!important and timed all!important must both patch");
-    assert.doesNotMatch(readFileSync(r43TransImp, "utf8"), /\btransition(?:-property)?:\s*all/i);
-    const implicitAll = join(r41FixDir, "trans-implicit.css");
-    writeFileSync(implicitAll, ".card { transition: 0.2s ease; } .card.is-on { color: red; background-color: blue; }\n");
-    assert.equal(applyFloorFixes(implicitAll, { dryRun: false }).patchesApplied, 1, "implicit-all transition must patch like the scanner flags it");
-    assert.match(readFileSync(implicitAll, "utf8"), /transition: color 0\.2s ease, background-color 0\.2s ease/);
 
     // Round 44 (R43-A2-H9 !shadow-none / [box-shadow:none]! conflict detection):
     const r44TwShadow = join(r41FixDir, "tw-shadow-conflict.tsx");
@@ -1254,7 +1183,6 @@ export function runSelfTest({
     // Round 53 (R53-A2-H1 conditional @apply focus recovery + R53-A2-M1 has-focus pairing):
     const r53Dir = join(scratch, "r53-fixes");
     mkdirSync(r53Dir, { recursive: true });
-    writePage(r53Dir, "a", "b", "c");
     const r53ValidCondCss = join(r53Dir, "valid-cond.css");
     const r53ValidCondSrc =
       ".a { @apply dark:focus:outline-none dark:focus-visible:ring-2; }\n.b { @apply dark:focus:outline-none dark:focus-visible:outline-2; }\n.c:focus-visible { @apply dark:outline-none dark:ring-2; }\n";
@@ -1300,12 +1228,12 @@ export function runSelfTest({
 
     for (const [fn, eol] of [["R106LcLf.tsx", "\n"], ["R106LcCrlf.tsx", "\r\n"]]) {
       const fp = join(r53Dir, fn);
-      writeFileSync(fp, `const A = () => <div className={"text-sm \\${eol}transition-all open:bg-primary"} />;${eol}`);
+      writeFileSync(fp, `const A = () => <button className={"text-sm \\${eol}outline-none"}>x</button>;${eol}`);
       const lcRes = applyFloorFixes(fp, { dryRun: false });
       assert.equal(lcRes.beforeFloor, 1, `R106 A3-6 (${fn}): expected beforeFloor=1`);
       assert.equal(lcRes.afterFloor, 0, `R106 A3-6 (${fn}): expected afterFloor=0`);
       assert.equal(lcRes.filesModified, 1, `R106 A3-6 (${fn}): expected filesModified=1`);
-      assert.match(readFileSync(fp, "utf8"), /transition open/);
+      assert.match(readFileSync(fp, "utf8"), /outline-none focus-visible:ring-2/);
     }
 
     const r54NakedRel = join(r53Dir, "RelNaked.html");
@@ -1338,13 +1266,12 @@ export function runSelfTest({
     assert.doesNotMatch(r55FixedV4, /in-focus-within:focus-visible:/);
 
     const r55TsxText = join(r53Dir, "TsxTextCmt.tsx");
-    writeFileSync(r55TsxText, 'export const X = () => (<><p>/* note</p>\n<button className="outline-none transition-[ALL] open:bg-primary">Go</button>\n<p>*/</p></>);\n');
+    writeFileSync(r55TsxText, 'export const X = () => (<><p>/* note</p>\n<button className="outline-none transition-[ALL]">Go</button>\n<p>*/</p></>);\n');
     const r55TsxTextRes = applyFloorFixes(r55TsxText, { dryRun: false });
     assert.equal(r55TsxTextRes.beforeFloor, 2, "R55 #7/#8: TSX JSX text /* + uppercase transition-[ALL] must detect both Floor findings");
-    assert.equal(r55TsxTextRes.afterFloor, 0, "R55 #7/#8: must repair to 0 Floor");
+    assert.equal(r55TsxTextRes.afterFloor, 1, "R55 #7/#8: must repair the outline; the transition is only listed");
     const r55FixedTsx = readFileSync(r55TsxText, "utf8");
     assert.match(r55FixedTsx, /focus-visible:ring-2/);
-    assert.match(r55FixedTsx, /\btransition(?!-)\b/);
   });
 
   section("r56", () => {
@@ -1411,25 +1338,25 @@ export function runSelfTest({
     const r60Tsx = join(r60Dir, "R60Hero.tsx");
     writeFileSync(
       r60Css,
-      ":root { --icon-hint: <svg>; }\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; } .btn.is-on { color: red; }\n"
+      ":root { --icon-hint: <svg>; }\n/* .dead:focus-visible { outline: none; } */\n.btn:focus-visible { outline: none; }\n"
     );
     const r60CssRes = applyFloorFixes(r60Css, { dryRun: false });
-    assert.equal(r60CssRes.beforeFloor, 1, "R60 #9: CSS --icon-hint: <svg> must not disable comment stripping before transition fix");
-    assert.equal(r60CssRes.afterFloor, 0, "R60 #9: CSS transition: all must remediate cleanly to 0 Floor");
+    assert.equal(r60CssRes.beforeFloor, 1, "R60 #9: CSS --icon-hint: <svg> must not disable comment stripping before the fix");
+    assert.equal(r60CssRes.afterFloor, 0, "R60 #9: CSS outline: none must remediate cleanly to 0 Floor");
     const r60CssAfter = readFileSync(r60Css, "utf8");
-    assert.match(r60CssAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #9: CSS comment must stay untouched");
-    assert.match(r60CssAfter, /\.btn \{ transition: color 200ms, background-color 200ms, border-color 200ms, box-shadow 200ms, opacity 200ms, transform 200ms; \}/, "R60 #9: live .btn transition: all must be patched");
+    assert.match(r60CssAfter, /\/\* \.dead:focus-visible \{ outline: none; \} \*\//, "R60 #9: CSS comment must stay untouched");
+    assert.match(r60CssAfter, /\n\.btn:focus-visible \{ outline: 2px solid/, "R60 #9: live .btn outline: none must be patched");
 
     writeFileSync(
       r60Tsx,
-      "export const H = () => <style jsx>{`\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; } .btn.is-on { color: red; }\n`}</style>;\n"
+      "export const H = () => <style jsx>{`\n/* .dead:focus-visible { outline: none; } */\n.btn:focus-visible { outline: none; }\n`}</style>;\n"
     );
     const r60TsxRes = applyFloorFixes(r60Tsx, { dryRun: false });
-    assert.equal(r60TsxRes.beforeFloor, 1, "R60 #3: <style jsx> commented transition must be skipped");
-    assert.equal(r60TsxRes.afterFloor, 0, "R60 #3: <style jsx> live .btn transition: all must remediate to 0 Floor");
+    assert.equal(r60TsxRes.beforeFloor, 1, "R60 #3: <style jsx> commented outline must be skipped");
+    assert.equal(r60TsxRes.afterFloor, 0, "R60 #3: <style jsx> live .btn outline: none must remediate to 0 Floor");
     const r60TsxAfter = readFileSync(r60Tsx, "utf8");
-    assert.match(r60TsxAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #3: <style jsx> comment must stay untouched");
-    assert.match(r60TsxAfter, /\.btn \{ transition: color 200ms, background-color 200ms, border-color 200ms, box-shadow 200ms, opacity 200ms, transform 200ms; \}/, "R60 #3: <style jsx> live .btn transition: all must be patched");
+    assert.match(r60TsxAfter, /\/\* \.dead:focus-visible \{ outline: none; \} \*\//, "R60 #3: <style jsx> comment must stay untouched");
+    assert.match(r60TsxAfter, /\n\.btn:focus-visible \{ outline: 2px solid/, "R60 #3: <style jsx> live .btn outline: none must be patched");
   });
 
   section("r61", () => {
@@ -1542,17 +1469,17 @@ export function runSelfTest({
       const r63GenFile = join(r63Dir, "gen-helpers.tsx");
       writeFileSync(
         r63GenFile,
-        'export const a = cva<Props>("outline-none transition-all w-[100vw] open:bg-primary");\nexport const b = cn<string>("outline-none");\n'
+        'export const a = cva<Props>("outline-none transition-all w-[100vw]");\nexport const b = cn<string>("outline-none");\n'
       );
       const r63GenRes = applyFloorFixes(r63GenFile, { dryRun: false });
       assert.equal(r63GenRes.beforeFloor, 4, "R63 #2: cva<Props> and cn<string> must detect 4 Floor issues");
-      assert.equal(r63GenRes.afterFloor, 2, "R63 #2: generic TW helpers must be cleanly remediated, except the transition and width of a shared cva() string");
+      assert.equal(r63GenRes.afterFloor, 2, "R63 #2: generic TW helpers must be cleanly remediated, except the transition and the width, which are only listed");
 
       const r63HtmlFile = join(r63Dir, "upper.html");
-      writeFileSync(r63HtmlFile, '<button CLASS="outline-none transition-all open:bg-primary">Go</button>\n');
+      writeFileSync(r63HtmlFile, '<button CLASS="outline-none transition-all">Go</button>\n');
       const r63HtmlRes = applyFloorFixes(r63HtmlFile, { dryRun: false });
       assert.equal(r63HtmlRes.beforeFloor, 2, "R63 #4: uppercase HTML CLASS= must detect 2 Floor issues");
-      assert.equal(r63HtmlRes.afterFloor, 0, "R63 #4: uppercase HTML CLASS= must be cleanly remediated");
+      assert.equal(r63HtmlRes.afterFloor, 1, "R63 #4: uppercase HTML CLASS= must be cleanly remediated, except the transition");
 
       // R65 #8: resolved rules must not emit stale manualSkipped entries when afterFloor === 0
       const r65ImpDup = join(r63Dir, "apply-imp-dup.css");
@@ -1597,18 +1524,16 @@ export function runSelfTest({
       assert.equal(r66SkipRes.manualSkipped[0].line, 4, "R66 #7: remaining skip must report post-patch line 4");
 
       const r66LessVars = join(r63Dir, "less-vars.css");
-      writeFileSync(r66LessVars, ".box { @width: 100vw; @transition: all 0.2s; transition: all 0.2s; } .box.is-on { color: red; }\n");
-      writePage(r63Dir, "box", "btn", "other");
+      writeFileSync(r66LessVars, ".box:focus-visible { @width: 100vw; @outline: none; outline: none; }\n");
       const r66LessRes = applyFloorFixes(r66LessVars, { dryRun: false });
-      assert.equal(r66LessRes.patchesApplied, 1, "R66 #9: Less @width/@transition variables must not be counted or rewritten");
+      assert.equal(r66LessRes.patchesApplied, 1, "R66 #9: Less @width/@outline variables must not be counted or rewritten");
       const r66LessContent = readFileSync(r66LessVars, "utf8");
       assert.match(r66LessContent, /@width:\s*100vw;/, "R66 #9: Less @width must remain untouched");
-      assert.match(r66LessContent, /@transition:\s*all 0\.2s;/, "R66 #9: Less @transition must remain untouched");
+      assert.match(r66LessContent, /@outline:\s*none;/, "R66 #9: Less @outline must remain untouched");
 
       // Round 67 (#1 escaped quotes in content-[...], #2 url(}/url({)/@{}, #4 Vue comments, #5 non-Svelte { in class)
       const r67Dir = join(scratch, "r67-fix");
       mkdirSync(r67Dir, { recursive: true });
-      writePage(r67Dir, "a");
       const r67EscClean = join(r67Dir, "esc-clean.tsx");
       const escCleanSrc = [
         'export const A = () => <div className={"before:content-[\\"a transition-all w-screen outline-none bg-[#ff00aa] b\\"]"} />;',
@@ -1621,21 +1546,21 @@ export function runSelfTest({
       assert.equal(readFileSync(r67EscClean, "utf8"), escCleanSrc);
 
       const r67EscReal = join(r67Dir, "esc-real.tsx");
-      writeFileSync(r67EscReal, 'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-all open:bg-primary"} />;\n');
+      writeFileSync(r67EscReal, 'export const C = () => <button className={"before:content-[\\"[1] outline-none\\"] outline-none"}>x</button>;\n');
       const r67EscRealRes = applyFloorFixes(r67EscReal, { dryRun: false });
-      assert.equal(r67EscRealRes.beforeFloor, 1, "R67 #1: real transition-all after escaped content-[...] must be caught");
-      assert.equal(r67EscRealRes.afterFloor, 0, "R67 #1: real transition-all after escaped content-[...] must be remediated");
+      assert.equal(r67EscRealRes.beforeFloor, 1, "R67 #1: real outline-none after escaped content-[...] must be caught");
+      assert.equal(r67EscRealRes.afterFloor, 0, "R67 #1: real outline-none after escaped content-[...] must be remediated");
       assert.equal(
         readFileSync(r67EscReal, "utf8"),
-        'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition open:bg-primary"} />;\n',
+        'export const C = () => <button className={"before:content-[\\"[1] outline-none\\"] outline-none focus-visible:ring-2 focus-visible:ring-offset-2"}>x</button>;\n',
         "R67 #1: patch must rewrite only real utility without touching escaped content-[...] payload"
       );
 
       const r67UrlBraceCss = join(r67Dir, "url-brace.css");
-      writeFileSync(r67UrlBraceCss, ".a { background: url(/api?x=}); transition: all 0.2s; outline: none; } .a.is-on { color: red; }\n");
+      writeFileSync(r67UrlBraceCss, ".a { background: url(/api?x=}); transition: all 0.2s; outline: none; }\n");
       const r67UrlRes = applyFloorFixes(r67UrlBraceCss, { dryRun: false });
       assert.equal(r67UrlRes.beforeFloor, 2, "R67 #2: } inside unquoted url() must not truncate CSS rule before Floor decls");
-      assert.equal(r67UrlRes.afterFloor, 0, "R67 #2: both Floor decls after url(/api?x=}) must be remediated");
+      assert.equal(r67UrlRes.afterFloor, 1, "R67 #2: the outline after url(/api?x=}) must be remediated");
 
       const r67VueCmt = join(r67Dir, "vue-comments.vue");
       writeFileSync(
@@ -1647,7 +1572,7 @@ export function runSelfTest({
       assert.equal(r67VueRes.afterFloor, 0, "R67 #4: Vue :class entry after comment must be remediated");
 
       const r67NonSvelte = join(r67Dir, "brace-class.html");
-      writeFileSync(r67NonSvelte, '<div class="btn { transition-all open:bg-primary }">x</div>\n');
+      writeFileSync(r67NonSvelte, '<button class="btn { outline-none }">x</button>\n');
       const r67NsRes = applyFloorFixes(r67NonSvelte, { dryRun: false });
       assert.equal(r67NsRes.beforeFloor, 1, "R67 #5: non-Svelte quoted class containing { must not drop utilities");
       assert.equal(r67NsRes.afterFloor, 0);
@@ -1658,8 +1583,8 @@ export function runSelfTest({
       mkdirSync(join(r68VendorSymDir, "src"), { recursive: true });
       const vendorUiCss = join(r68VendorSymDir, "node_modules/pkg/ui.css");
       const srcOkCss = join(r68VendorSymDir, "src/ok.css");
-      writeFileSync(vendorUiCss, ".a { transition: all 0.2s; }\n");
-      writeFileSync(srcOkCss, ".b { transition: all 0.2s; } .b.is-on { color: red; }\n");
+      writeFileSync(vendorUiCss, ".a:focus-visible { outline: none; }\n");
+      writeFileSync(srcOkCss, ".b:focus-visible { outline: none; }\n");
       let r68VendorSymOk = true;
       try {
         symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"), dirSymType);
@@ -1670,13 +1595,13 @@ export function runSelfTest({
       if (r68VendorSymOk) {
         const r68VendorRes = applyFloorFixes(r68VendorSymDir, { dryRun: false });
         assert.equal(r68VendorRes.filesModified, 1, "R68 #3: applyFloorFixes must patch only src/ok.css and skip symlinked node_modules");
-        assert.equal(readFileSync(vendorUiCss, "utf8"), ".a { transition: all 0.2s; }\n", "R68 #3: node_modules target must stay untouched");
+        assert.equal(readFileSync(vendorUiCss, "utf8"), ".a:focus-visible { outline: none; }\n", "R68 #3: node_modules target must stay untouched");
       }
 
       const r68AliasDir = join(r67Dir, "alias-sym");
       mkdirSync(join(r68AliasDir, "src/real"), { recursive: true });
       const aliasTargetCss = join(r68AliasDir, "src/real/sub.css");
-      writeFileSync(aliasTargetCss, ".r { transition: all 0.2s; } .r.is-on { color: red; }\n");
+      writeFileSync(aliasTargetCss, ".r:focus-visible { outline: none; }\n");
       let r68AliasSymOk = true;
       try {
         symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"), dirSymType);
@@ -1702,14 +1627,14 @@ export function runSelfTest({
         assert.equal(r68DirectFileRes.filesModified, 0, "R68 #3: direct file symlink target must be refused");
         assert.equal(r68DirectFileRes.protectedSkipped.length, 1);
         assert.match(r68DirectFileRes.protectedSkipped[0].reason, /symlink/i);
-        assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; } .r.is-on { color: red; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
+        assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r:focus-visible { outline: none; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
       }
 
       const r68AliasRes = applyFloorFixes(r68AliasDir, { dryRun: false });
       assert.equal(r68AliasRes.filesModified, 1, "R68 #3: canonical src/real/sub.css must be patched without shadowing by src/a-alias");
       assert.equal(r68AliasRes.afterFloor, 0);
       assert.equal(r68AliasRes.protectedSkipped.length, 0);
-      assert.notEqual(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; } .r.is-on { color: red; }\n", "R68 #3: canonical target file must be updated");
+      assert.notEqual(readFileSync(aliasTargetCss, "utf8"), ".r:focus-visible { outline: none; }\n", "R68 #3: canonical target file must be updated");
 
       // Round 69 (#2 @apply !outline-none / outline-none! / outline-none !important cascade awareness)
       const r69Dir = join(scratch, "r69-tests");
@@ -1788,18 +1713,17 @@ export function runSelfTest({
       // Round 72 (#1 @apply with [&_svg{stroke:red}] / url(data:...;...), #2 3-level Tailwind v4 variants):
       const r72Dir = join(scratch, "r72-apply-tw");
       mkdirSync(r72Dir, { recursive: true });
-      writePage(r72Dir, "b", "c", "btn", "t3");
       const r72BraceCss = join(r72Dir, "brace-apply.css");
-      writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all outline-none; } .btn.is-on { color: red; }\n");
+      writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all outline-none; }\n");
       const r72BraceRes = applyFloorFixes(r72BraceCss, { dryRun: false });
       assert.equal(r72BraceRes.beforeFloor, 2, "R72 #1: @apply [&_svg{stroke:red}] must not swallow following utilities");
-      assert.equal(r72BraceRes.afterFloor, 0);
+      assert.equal(r72BraceRes.afterFloor, 1);
 
       const r72DataUrlCss = join(r72Dir, "dataurl-apply.css");
-      writeFileSync(r72DataUrlCss, ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] transition-all outline-none; } .btn.is-on { color: red; }\n");
+      writeFileSync(r72DataUrlCss, ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] transition-all outline-none; }\n");
       const r72DataUrlRes = applyFloorFixes(r72DataUrlCss, { dryRun: false });
       assert.equal(r72DataUrlRes.beforeFloor, 2, "R72 #1: @apply url(data:...;...) must not truncate at semicolon");
-      assert.equal(r72DataUrlRes.afterFloor, 0);
+      assert.equal(r72DataUrlRes.afterFloor, 1);
 
       const r72FocusSafeCss = join(r72Dir, "focus-safe.css");
       writeFileSync(r72FocusSafeCss, ".btn { @apply focus-visible:ring-2 [&_svg{stroke:red}]:text-sm; outline: none; }\n");
@@ -1810,15 +1734,10 @@ export function runSelfTest({
       const r72DeepVarTsx = join(r72Dir, "deep-variant.tsx");
       writeFileSync(
         r72DeepVarTsx,
-        '<div className="supports-(selector(:has(*))):transition-all [a[b[c]]]:transition-all open:bg-primary" />\n'
+        '<div className="supports-(selector(:has(*))):transition-all [a[b[c]]]:transition-all" />\n'
       );
-      const r72DeepRes = applyFloorFixes(r72DeepVarTsx, { dryRun: false });
+      const r72DeepRes = planFloorFixes(r72DeepVarTsx);
       assert.equal(r72DeepRes.beforeFloor, 2, "R72 #2: 3-level Tailwind v4 variants must all be detected");
-      assert.equal(r72DeepRes.afterFloor, 0);
-      assert.equal(
-        readFileSync(r72DeepVarTsx, "utf8"),
-        '<div className="supports-(selector(:has(*))):transition [a[b[c]]]:transition open:bg-primary" />\n'
-      );
 
       const r72DeepFocusSafeTsx = join(r72Dir, "deep-focus-safe.tsx");
       writeFileSync(
@@ -1849,7 +1768,7 @@ export function runSelfTest({
       const r73JsEscDirty = join(r72Dir, "r73-js-esc-dirty.tsx");
       writeFileSync(
         r73JsEscDirty,
-        'export const D = () => <style>{".b {\\ntransition: all 200ms;\\n}\\n.b.is-on { color: red; }\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
+        'export const D = () => <style>{".b:focus-visible {\\noutline: none;\\n}\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
       );
       const r73JsEscDirtyRes = applyFloorFixes(r73JsEscDirty, { dryRun: false });
       assert.equal(r73JsEscDirtyRes.beforeFloor, 2, "R73 #1: JS \\n escapes inside single-line <style>{...} must detect both Floor violations");
@@ -1872,10 +1791,10 @@ export function runSelfTest({
       assert.equal(readFileSync(r73JsEscSafe, "utf8"), r73JsEscSafeSrc);
 
       const r73ApostropheTw = join(r72Dir, "r73-apostrophe-tw.tsx");
-      writeFileSync(r73ApostropheTw, 'export const A = () => <div tabIndex={0} className="a\'b transition-all outline-none open:bg-primary" />;\n');
+      writeFileSync(r73ApostropheTw, 'export const A = () => <div tabIndex={0} className="a\'b transition-all outline-none" />;\n');
       const r73ApostropheRes = applyFloorFixes(r73ApostropheTw, { dryRun: false });
       assert.equal(r73ApostropheRes.beforeFloor, 2, "R73 #2: apostrophe in Tailwind className must not mask trailing utilities");
-      assert.equal(r73ApostropheRes.afterFloor, 0);
+      assert.equal(r73ApostropheRes.afterFloor, 1);
 
       // Round 75 A2 #2: shared cross-slice focus replacement state across multiple <style> blocks
       const r75MultiADirty = join(r72Dir, "multi_a_nonrewritable.html");
@@ -2001,7 +1920,7 @@ export function runSelfTest({
         [
           "export const b = cva({",
           '  base: "w-[100vw]",',
-          '  variants: { s: { sm: "transition-all open:bg-primary" } },',
+          '  variants: { s: { sm: "transition-all" } },',
           '  defaultVariants: { s: "transition-all" },',
           "});",
           "",
@@ -2009,21 +1928,10 @@ export function runSelfTest({
       );
       const r75CvaFixRes = applyFloorFixes(r75CvaFixTsx, { dryRun: false });
       assert.equal(r75CvaFixRes.beforeFloor, 2);
-      assert.equal(r75CvaFixRes.afterFloor, 2, "R14-tokens-32: the classes of a shared cva() string stay");
+      assert.equal(r75CvaFixRes.afterFloor, 2, "both are only listed");
       assert.match(readFileSync(r75CvaFixTsx, "utf8"), /defaultVariants:\s*\{\s*s:\s*"transition-all"\s*\}/);
 
       // Round 76 #1: Tailwind autofix must slice raw source to preserve ${...} interpolations and JS escapes
-      const r76TplTrans = join(r72Dir, "r76-tpl-trans.tsx");
-      writeFileSync(r76TplTrans, "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-all open:bg-primary`} />;\n");
-      const r76TplTransRes = applyFloorFixes(r76TplTrans, { dryRun: false });
-      assert.equal(r76TplTransRes.beforeFloor, 1);
-      assert.equal(r76TplTransRes.afterFloor, 1);
-      assert.equal(
-        readFileSync(r76TplTrans, "utf8"),
-        "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-all open:bg-primary`} />;\n",
-        "R14-tokens-32: a class string with a value that is not known stays"
-      );
-
       const r76TplOut = join(r72Dir, "r76-tpl-outline.tsx");
       writeFileSync(r76TplOut, "export const A = ({id}: any) => <button className={`focus:[&[data-x='${id}']]:outline-none`}>Go</button>;\n");
       const r76TplOutRes = applyFloorFixes(r76TplOut, { dryRun: false });
@@ -2035,57 +1943,45 @@ export function runSelfTest({
         "R76 #1: outline-none fix must preserve ${id} in existing variant prefix and generated ring pair"
       );
 
-      const r76EscTrans = join(r72Dir, "r76-esc-trans.tsx");
-      writeFileSync(r76EscTrans, 'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-all open:bg-primary"} />;\n');
-      const r76EscTransRes = applyFloorFixes(r76EscTrans, { dryRun: false });
-      assert.equal(r76EscTransRes.beforeFloor, 1);
-      assert.equal(r76EscTransRes.afterFloor, 0);
-      assert.equal(
-        readFileSync(r76EscTrans, "utf8"),
-        'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition open:bg-primary"} />;\n',
-        "R76 #1: transition-all fix must preserve JS \\t escape inside string literal"
-      );
-
       // Round 78 #1: @apply autofixes in <style jsx> / <style dangerouslySetInnerHTML> must preserve JS quote escapes and ${...} interpolations
       const r78Dir = join(scratch, "r78-apply-jsx");
       mkdirSync(r78Dir, { recursive: true });
-      writePage(r78Dir, "btn");
       const r78QuoteEscape = join(r78Dir, "r78-quote-escape.tsx");
-      writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-all; } .btn.is-on { color: red; }\'}</style>;\n');
+      writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:outline-none; }\'}</style>;\n');
       const r78QeRes = applyFloorFixes(r78QuoteEscape, { dryRun: false });
       assert.equal(r78QeRes.beforeFloor, 1);
       assert.equal(r78QeRes.afterFloor, 0);
       assert.equal(
         readFileSync(r78QuoteEscape, "utf8"),
-        'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition; } .btn.is-on { color: red; }\'}</style>;\n',
+        'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:outline-none data-[x="a\\\'b"]:focus-visible:ring-2 data-[x="a\\\'b"]:focus-visible:ring-offset-2; }\'}</style>;\n',
         "R78 #1: @apply fix in single-quoted <style jsx> must preserve \\' escape"
       );
 
       const r78Interp = join(r78Dir, "r78-interp.tsx");
       writeFileSync(
         r78Interp,
-        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; } .btn.is-on { color: red; }`}</style>;\n"
+        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:flex data-[z='${id}']:outline-none; }`}</style>;\n"
       );
       const r78InterpRes = applyFloorFixes(r78Interp, { dryRun: false });
-      assert.equal(r78InterpRes.beforeFloor, 2);
+      assert.equal(r78InterpRes.beforeFloor, 1);
       assert.equal(r78InterpRes.afterFloor, 0);
       assert.equal(
         readFileSync(r78Interp, "utf8"),
-        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; } .btn.is-on { color: red; }`}</style>;\n",
+        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:flex data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; }`}</style>;\n",
         "R78 #1: @apply fix in <style jsx> template must preserve ${id} interpolations"
       );
 
       const r78Danger = join(r78Dir, "r78-danger.tsx");
       writeFileSync(
         r78Danger,
-        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; } .btn.is-on { color: red; }` }} />;\n"
+        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:flex data-[z='${id}']:outline-none; }` }} />;\n"
       );
       const r78DangerRes = applyFloorFixes(r78Danger, { dryRun: false });
-      assert.equal(r78DangerRes.beforeFloor, 2);
+      assert.equal(r78DangerRes.beforeFloor, 1);
       assert.equal(r78DangerRes.afterFloor, 0);
       assert.equal(
         readFileSync(r78Danger, "utf8"),
-        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; } .btn.is-on { color: red; }` }} />;\n",
+        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:flex data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; }` }} />;\n",
         "R78 #1: @apply fix in <style dangerouslySetInnerHTML> must preserve ${id}"
       );
 
@@ -2127,14 +2023,9 @@ export function runSelfTest({
 
       // Round 81 #1: template literal ${...} inside Tailwind [...] / (...) must preserve Floor scanning & fix-floor accuracy
       const r81TwTrans = join(r72Dir, "r81-tw-trans.tsx");
-      writeFileSync(r81TwTrans, "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-all open:bg-primary`} />;\n");
-      const r81TwTransRes = applyFloorFixes(r81TwTrans, { dryRun: false });
+      writeFileSync(r81TwTrans, "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-all`} />;\n");
+      const r81TwTransRes = planFloorFixes(r81TwTrans);
       assert.equal(r81TwTransRes.beforeFloor, 1, "R81 #1: min-[${bp}]:transition-all must trigger dsaf/no-transition-all");
-      assert.equal(r81TwTransRes.afterFloor, 1, "R14-tokens-32: a class string with a value that is not known stays");
-      assert.equal(
-        readFileSync(r81TwTrans, "utf8"),
-        "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-all open:bg-primary`} />;\n"
-      );
 
       const r81TwFvOk = join(r72Dir, "r81-tw-fv-ok.tsx");
       writeFileSync(r81TwFvOk, "export const B = ({ c }: any) => <button className={`outline-none focus-visible:outline-[2px_solid_${c}]`}>Go</button>;\n");
@@ -2191,14 +2082,7 @@ export function runSelfTest({
       const r90DynRes = applyFloorFixes(r90DynTransFile, { dryRun: false });
       assert.equal(r90DynRes.patchesApplied, 0, "R90 A3-H1: dynamic transition interpolations must not be auto-edited");
       assert.equal(r90DynRes.manualSkipped.length, 2, `R90 A3-H1: expected 2 manual skips, got ${JSON.stringify(r90DynRes.manualSkipped)}`);
-      assert.ok(r90DynRes.manualSkipped.every((s) => /dynamic template interpolation/i.test(s.reason)));
       assert.equal(readFileSync(r90DynTransFile, "utf8"), r90DynTransSrc);
-
-      const r90StaticTransFile = join(r72Dir, "r90-static-trans.tsx");
-      writeFileSync(r90StaticTransFile, 'export const S = () => (<style jsx>{`.t3 { transition: all 200ms; } .t3.is-on { color: red; }`}</style>);\n');
-      const r90StaticRes = applyFloorFixes(r90StaticTransFile, { dryRun: false });
-      assert.equal(r90StaticRes.patchesApplied, 1);
-      assert.equal(r90StaticRes.afterFloor, 0);
 
       // Round 91 A3-M1 & A3-M2: negated focus selectors/variants & Headless UI data-[focus-visible] auto-fix accuracy
       const r91NoopNegTw = join(r72Dir, "r91-noop-neg.tsx");
@@ -2467,15 +2351,6 @@ export function runSelfTest({
       assert.equal(r103OutRes.afterFloor, 0, `R103 A3-M1a outline\\x2dnone must remediate to afterFloor 0: ${JSON.stringify(r103OutRes)}`);
       assert.equal(r103OutRes.patchesApplied, 1);
 
-      // In a folder of its own: the rules for `button` of the other cases count for this one too.
-      mkdirSync(join(scratch, "r103-tw"));
-      const r103TwEsc = join(scratch, "r103-tw", "r103-esc-tw.tsx");
-      writeFileSync(r103TwEsc, 'export const B = () => <button className={"hover\\x3atransition\\x2dall open:bg-primary"}>x</button>;\n');
-      const r103TwRes = applyFloorFixes(r103TwEsc, { dryRun: false });
-      const r103TwFixed = readFileSync(r103TwEsc, "utf8");
-      assert.equal(r103TwRes.afterFloor, 0, `R103 A3-M1a transition escapes must remediate cleanly: ${r103TwFixed}`);
-      assert.match(r103TwFixed, /hover\\x3atransition(?!-)/, `Expected preserved hover\\x3a prefix in: ${r103TwFixed}`);
-
       const r103VarEsc = join(scratch, "r103-esc-var.tsx");
       writeFileSync(r103VarEsc, 'export const C = () => <button className={"d\\x61rk\\x3aoutline\\x2dnone"}>x</button>;\n');
       const r103VarRes = applyFloorFixes(r103VarEsc, { dryRun: false });
@@ -2645,14 +2520,13 @@ export function runSelfTest({
       assert.equal(r110MlRes.afterFloor, 0, "R110 multiline mixed afterFloor must drop to 0");
       assert.equal(r110MlRes.manualSkipped.length, 0, "R110 multiline mixed must not skip");
 
-      mkdirSync(join(scratch, "r110-tw")); // away from the rules for `div` of the other cases
-      const r110JsEsc = join(scratch, "r110-tw", "r110-js-esc.tsx");
+      const r110JsEsc = join(scratch, "r110-js-esc.tsx");
       writeFileSync(
         r110JsEsc,
-        '<div className={"transition\\-all open:bg-primary"} />\n<button aria-label="Esc" className={"outline\\-none"} />\n'
+        '<button aria-label="Esc" className={"outline\\-none"} />\n'
       );
       const r110EscRes = applyFloorFixes(r110JsEsc, { dryRun: false, dsCss: false });
-      assert.equal(r110EscRes.beforeFloor, 2, "R110 JS identity-escaped Floor classes beforeFloor must be 2");
+      assert.equal(r110EscRes.beforeFloor, 1, "R110 JS identity-escaped Floor classes beforeFloor must be 1");
       assert.equal(r110EscRes.afterFloor, 0, "R110 JS identity-escaped Floor classes afterFloor must drop to 0");
       assert.equal(r110EscRes.manualSkipped.length, 0, "R110 JS identity-escaped Floor classes must auto-fix cleanly");
     }
@@ -3086,14 +2960,13 @@ export function runSelfTest({
       const escJsxFile = join(r160Dir, "EscJsx.tsx");
       writeFileSync(
         escJsxFile,
-        "export const EscJsx = () => <style jsx>{`.btn\\u003afocus { outline\\x3a 0; } .box { transition\\x3a all; } .box.is-on { color: red; }`}</style>;\n"
+        "export const EscJsx = () => <style jsx>{`.btn\\u003afocus { outline\\x3a 0; } .box:focus-visible { outline\\x3a none; }`}</style>;\n"
       );
-      writePage(r160Dir, "box", "btn");
       const escJsxRes = applyFloorFixes(escJsxFile, { dryRun: false, dsCss: false });
       const escJsxAfter = readFileSync(escJsxFile, "utf8");
       assert.equal(escJsxRes.beforeFloor, 2, `R160 escaped <style jsx> expected 2 findings: ${JSON.stringify(escJsxRes)}`);
       assert.equal(escJsxRes.afterFloor, 0, `R160 escaped <style jsx> must remediate cleanly: ${escJsxAfter}`);
-      assert.match(escJsxAfter, /\.box \{ transition-property:/, `R160 transition\\x3a all offset must map without drift: ${escJsxAfter}`);
+      assert.match(escJsxAfter, /\.box:focus-visible \{ outline: 2px solid/, `R160 outline\\x3a none offset must map without drift: ${escJsxAfter}`);
       assert.doesNotMatch(escJsxAfter, /0;`/, `R160 escaped <style jsx> must not leave broken outline\\x3a 0: ${escJsxAfter}`);
 
       const grpFile = join(r160Dir, "GroupFocus.tsx");
@@ -3313,7 +3186,7 @@ export function runSelfTest({
       assert.equal(dmWarnPlan.filesPlanned, 0, "R9-ENG-M8: config warn downgrade on design-md-section-order skips implicit fix");
       const dotBadDir = join(scratch, "r9-dotbad-fix");
       mkdirSync(dotBadDir, { recursive: true });
-      writeFileSync(join(dotBadDir, "..bad.css"), ".a { transition: all 0.2s; } .a.is-on { color: red; }\n");
+      writeFileSync(join(dotBadDir, "..bad.css"), ".a:focus-visible { outline: none; }\n");
       const dotBadPlan = planFloorFixes(dotBadDir, { config: { ignores: ["ignored/**"] } });
       assert.equal(dotBadPlan.filesPlanned, 1, "R9-ENG-M7: ..bad.css inside target must not be skipped by ignore check");
     }
@@ -3594,7 +3467,7 @@ export function runSelfTest({
       mkdirSync(join(extParentRules, ".dsaf"), { recursive: true });
       mkdirSync(join(extParentRules, "child"), { recursive: true });
       writeFileSync(join(extParentRules, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["app.css"] }));
-      writeFileSync(join(extParentRules, "child/app.css"), ".x { transition: all 200ms; } .x.is-on { color: red; }\n");
+      writeFileSync(join(extParentRules, "child/app.css"), ".x:focus-visible { outline: none; }\n");
       const noGitChildPlan = planFloorFixes(join(extParentRules, "child"));
       assert.equal(noGitChildPlan.protectedSkipped.length, 0, "R10-SEC-M9: non-git target must not read .dsaf/rules.json from unenclosed parent");
       assert.equal(noGitChildPlan.filesPlanned, 1);
@@ -3971,66 +3844,31 @@ export function runSelfTest({
     assert.equal(RULE_METADATA["dsaf/no-100vw"].fixable, false, "R14-tokens-31: the check hint does not count it");
   });
 
-  section("r14-tokens-32", () => {
-    // R14-tokens-32: `all` is replaced only when every class that the element can have was read.
-    const box = ".box { transition: all .3s; max-height: 0; }\n.box:hover { color: red; }\n.tall { max-height: 300px; }\n";
-    const tw = "transition-all hover:bg-red-500";
-    const tsx = (expr, more = "") => ({ "a.tsx": `export const A = ({ on, w, className, ...p }) => <div${more} className=${expr} />;` });
-    checkCases("r14-32", "no-transition-all", [
-      [{ "a.scss": ".a { transition: all .3s; &:hover { color: red; } @include hover { filter: blur(2px); } }" }, false],
-      [{ "a.scss": ".a { transition: all .3s; &:hover { color: red; } @include base; }" }, false],
-      [{ "a.scss": ".a { transition: all .3s; &:hover { @extend .foo; color: red; } }" }, false],
-      [{ "a.css": ".a { transition: all .3s; max-height: 0; }\n.a:hover { color: red; }" }, false],
-      [{ "a.css": ".a { transition: all .3s; }\n.a:hover { color: red; }", "b.js": "el.classList.toggle('wide');", "c.css": ".wide { width: 9rem; }" }, false],
-      [{ "a.css": ".a { transition: all .3s; }\n.a:hover { color: red; }", "b.tsx": 'export const B = ({ on }) => <p className={`a ${on ? "w-10" : "w-60"}`} />;' }, false],
-      [{ "a.css": ".a { transition: all .3s; }\n.a:hover { color: red; }", "b.tsx": "export const B = ({ w }) => <p className={`a ${w}`} />;" }, false],
-      [tsx(`{\`${tw} \${w}\`}`), false],
-      [tsx(`{clsx("${tw}", className)}`), false],
-      [tsx(`{clsx("${tw}", on ? "h-10" : "h-20")}`), false],
-      [tsx(`"${tw}"`, " {...p}"), false],
-      [{ "a.tsx": `export const A = () => <Card className="${tw}" />;` }, false],
-      [{ "a.tsx": `const base = cva("${tw}");` }, false],
-      [{ "a.html": `<p class="${tw} {{ extra }}"></p>` }, false],
-      [tsx(`"${tw}"`), true],
-      [tsx(`{clsx("${tw}", { "opacity-0": on }, on && "opacity-50")}`), true],
-      [{ "a.css": ".a { transition: all .3s; }\n.a:hover { color: red; }", "b.tsx": 'export const B = ({ on }) => <p className={`a ${on ? "p-1" : ""}`} />;' }, false],
-    ]);
-    // A state class in a rule of its own: its property joins the list.
-    for (const files of [
-      { "a.vue": `<template><p class="box" :class="{ tall: on }" /></template>\n<style>\n${box}</style>\n` },
-      { "a.vue": `<template><p :class="['box', on ? 'tall' : '']" /></template>\n<style>\n${box}</style>\n` },
-      { "a.svelte": `<p class="box" class:tall={on}></p>\n<style>\n${box}</style>\n` },
-      { "a.svelte": `<p class={["box", on && "tall"]}></p>\n<style>\n${box}</style>\n` },
-      { "a.module.css": box, "a.tsx": 'import s from "./a.module.css";\nexport const A = ({ on }) => <p className={clsx(s.box, on && s.tall)} />;' },
+  section("r14-tokens-68", () => {
+    // R14-tokens-68: transition: all is listed with one text in every carrier and never edited; other fixes still apply.
+    const tw = "transition-all hover:transition-[all] [transition:all_.2s]";
+    for (const [file, text, count, fixed] of [
+      ["a.css", ".a { transition: all .2s; }\n.b { transition-property: all !important; }\n.c { transition: .2s ease; }\n.d { @apply flex transition-all; }\n.e:focus-visible { outline: none; }\n", 4, "outline: 2px"],
+      ["a.scss", ".a { &:hover { transition: all $d; } }\n.e:focus-visible { outline: none; }\n", 1, "outline: 2px"],
+      ["a.pcss", ".a { transition: all .2s; }\n.e:focus-visible { outline: none; }\n", 1, "outline: 2px"],
+      ["a.less", ".a { transition: all @d; }\n", 1],
+      ["a.html", `<style>.a { transition: all .2s; }</style>\n<p class="${tw}"></p>\n<p style="transition: all .2s"></p>\n<input autofocus>\n`, 5, "<input>"],
+      ["a.tsx", `export const A = () => <p className="${tw}" style={{ transition: "all .2s" }}><input autoFocus /></p>;\nconst b = cva("transition-all");\nconst C = styled.p\`transition: all .2s;\`;\n`, 6, "<input />"],
+      ["a.vue", '<template><p class="transition-all" :class="{ on }" /><input autofocus></template>\n<style>.a { transition: all .2s; }</style>\n<style lang="less">.b { transition: all .2s; }</style>\n', 3, "<input>"],
+      ["a.svelte", '<p class="transition-all" class:on={on}></p>\n<input autofocus>\n<style>.a { transition: all .2s; }</style>\n', 2, "<input>"],
+      ["a.astro", '<p class="transition-all"></p>\n<input autofocus>\n<style>.a { transition: all .2s; }</style>\n', 2, "<input>"],
+      ["a.mdx", '<p className="transition-all">x</p>\n', 1],
     ]) {
-      const { after } = applyTo("r14-32", files, { rules: ["no-transition-all"] });
-      assert.match(Object.values(after)[0], /\.box \{ transition: color [^}]*, max-height \.3s;/, `R14-tokens-32: ${JSON.stringify(files)}`);
+      const only = applyTo("r14-68", { [file]: text }, { rules: ["no-transition-all"] });
+      assert.equal(only.after[file], text, `R14-tokens-68: ${file}`);
+      assert.ok(only.reasons.length === count && only.reasons.every((x) => /does not edit transition: all.*name the properties that change: color, .*transform, and any other that a state of this element changes$/.test(x)), `R14-tokens-68: ${file}: ${only.reasons.join("\n")}`);
+      const { after, reasons } = applyTo("r14-68", { [file]: text }, { profile: "strict" });
+      const keptOf = (t) => t.match(/[^\n]*transition[^\n]*/g).join("\n").replace(/ ?auto[fF]ocus/, "");
+      assert.equal(keptOf(after[file]).replaceAll("<input >", "<input>"), keptOf(text), `R14-tokens-68: ${file}`);
+      assert.equal(reasons.filter((x) => /does not edit transition: all/.test(x)).length, count, `R14-tokens-68: ${file}`);
+      if (fixed) assert.ok(after[file].includes(fixed), `R14-tokens-68: ${file}: ${after[file]}`);
     }
-  });
-
-  section("r14-tokens-38", () => {
-    // R14-tokens-38: a script anywhere in the project that sets a style can open the element, so `all` stays, unless the
-    // script names another element or sets a property that the replacement animates.
-    const css = (more = "") => ({ "a.css": `.a { transition: all .3s;${more} }\n.a:hover { opacity: .5; }\n` });
-    const wide = " width: var(--w);";
-    checkCases("r14-38", "no-transition-all", [
-      [css(" height: 0;"), false],
-      [css(" width: 0px;"), false],
-      [{ ...css(), "b.js": "p.style.height = `${p.scrollHeight}px`;" }, false],
-      [{ ...css(), "b.mjs": "export const open = (el) => { el.style[side] = '9px'; };" }, false],
-      [{ ...css(), "b.ts": "el.style.cssText = text;" }, false],
-      [{ ...css(), "b.php": "<script>$(this).next().css('max-height', h)</script>" }, false],
-      [{ ...css(), "b.js": "gsap.to(panel, { height: 0 });" }, false],
-      [{ ...css(), "b.html": '<button onclick="this.nextElementSibling.style.height = 0">x</button>' }, false],
-      [{ ...css(wide), "b.js": "document.documentElement.style.setProperty('--w', w);" }, false],
-      [{ ...css(wide), "b.js": "root.style.setProperty(`--${name}`, w);" }, false],
-      [{ ...css(), "b.css": ".grown { letter-spacing: 8px; }", "b.mjs": "document.querySelector('[data-b]').classList.toggle('grown');" }, false],
-      [{ "a.html": '<p class="transition-all hover:opacity-50"></p>', "b.js": "el.style.height = h;" }, false],
-      [{ ...css(), "b.js": "el.style.opacity = 1; el.style.display = 'none'; el.style.backgroundColor = c;" }, true],
-      [{ ...css(), "b.js": "document.body.style.height = h; document.getElementById('menu').style.height = h; // el.style.height = h" }, true],
-      [{ ...css(wide), "b.js": "root.style.setProperty('--other', w); if (el.style.height === '0px') close();" }, true],
-      [{ ...css(), "b.test.js": "el.style.height = h;" }, true],
-    ]);
+    assert.equal(RULE_METADATA["dsaf/no-transition-all"].fixable, false, "R14-tokens-68: the check hint does not count it");
   });
 
   section("r14-tokens-39", () => {
@@ -4117,55 +3955,6 @@ export function runSelfTest({
     }
   });
 
-  section("r14-tokens-44", () => {
-    // R14-tokens-44: `all` is replaced only when every rule that can match the element in a state is in the list and no
-    // state changes what the element takes over from above.
-    const a = ".a { transition: all .3s; }\n.a:hover { color: red; }\n";
-    const html = '<p class="nav"><b class="a">x</b></p>';
-    const list = (css, more = {}) => /\.a \{ transition: ([^;]*);/.exec(applyTo("r14-44", { "a.css": css, ...more }, { rules: ["no-transition-all"] }).after["a.css"])[1];
-    checkCases("r14-44", "no-transition-all", [
-      // Taken over from an element above: a property, a custom property, a value made from one.
-      [{ "a.css": `${a}.nav:hover { letter-spacing: 2px; }`, "a.html": html }, false],
-      [{ "a.css": `${a}.icon:hover { fill: red; }` }, false],
-      [{ "a.css": `${a}.a { padding-left: var(--w); }\n.nav:hover { --w: 80px; }` }, false],
-      [{ "a.css": `${a}.a { padding-left: var(--p); }\n:root { --p: calc(var(--w) * 2); }\n.nav:hover { --w: 80px; }` }, false],
-      [{ "a.css": `${a}.a { border-radius: inherit; }\n.nav:hover { border-radius: 9px; }`, "a.html": html }, false],
-      [{ "a.css": a, "a.html": '<div class="hover:text-xl"><b class="a">x</b></div>' }, false],
-      [{ "a.css": a, "a.vue": "<template><div :class=\"{ 'tracking-wide': on }\"><b class=\"a\">x</b></div></template>" }, false],
-      [{ "a.html": '<div class="hover:tracking-wide"><b class="transition-all hover:bg-red-500">x</b></div>' }, false],
-      [{ "a.css": `${a}.a { letter-spacing: 1px; }\n.nav:hover { letter-spacing: 2px; }`, "a.html": html }, true],
-      [{ "a.css": `${a}.a { background: var(--b); border: 1px solid var(--l); }\n:root { --b: #fff; --l: 210 40% 8%; }\n.dark { --b: #000; --l: 210 40% 98%; }` }, true],
-      [{ "a.css": `${a}.a { border: 1px solid var(--l); }\n.dark { --l: 210 40% 98%; }` }, false],
-      // Rules that may match the element, or cannot.
-      [{ "a.css": `${a}[data-state="open"] { padding: 9px; }` }, false],
-      [{ "a.css": `${a}.b:focus { padding: 9px; }` }, false],
-      [{ "a.css": `${a}[data-state="open"] { padding: 9px; }`, "a.html": html }, false],
-      [{ "a.css": `${a}.b:focus { padding: 9px; }`, "a.html": html }, false],
-      [{ "a.css": `${a}.b:focus { padding: 9px; }\ni:hover { margin: 9px; }`, "a.html": `${html}<i class="b">x</i>` }, true],
-      [{ "a.css": `${a}[aria-expanded="true"] { padding: 9px; }`, "a.html": html, "b.js": 'x.setAttribute("aria-expanded", "true");' }, false],
-      // Classes on the page, a class from a variable, a mixin, and files that are not read.
-      [{ "a.css": `${a}.wide .nav { word-spacing: 3px; }`, "a.html": html, "b.js": 'document.body.classList.add("wide");' }, false],
-      [{ "a.css": a, "a.html": html, "b.js": "el.classList.add(name);" }, false],
-      [{ "a.css": a, "b.less": ".b:hover { .lift(); color: red; }" }, false],
-      [{ "a.css": a, "b.sass": ".b:hover\n  padding: 9px\n" }, false],
-      [{ "a.css": a, "b.vue": '<template><b class="a">x</b></template>\n<style lang="sass">\n.b:hover\n  padding: 9px\n</style>\n' }, false],
-    ]);
-    // The rest of the project counts too, when the target is a part of it.
-    const outer = join(scratch, "r14-44-outer");
-    mkdirSync(join(outer, "src"), { recursive: true });
-    for (const [name, text] of Object.entries({ "package.json": "{}", "theme.css": ".nav:hover { font-size: 20px; }\n", "src/a.css": a })) writeFileSync(join(outer, name), text);
-    assert.equal(applyFloorFixes(join(outer, "src"), { dryRun: false, dsCss: false, rules: ["no-transition-all"] }).patchesApplied, 0, "R14-tokens-44: outside the target");
-    for (const [more, prop, files] of [
-      [":is(.a, .link):hover { letter-spacing: 3px; }", "letter-spacing"],
-      [":where(.a):focus { word-spacing: 3px; }", "word-spacing"],
-      ['[aria-expanded="true"] { padding: 9px; }', "padding", { "a.html": '<b class="a" aria-expanded="true">x</b>' }],
-      [".nav:not(.b) :is(p, .a:focus) { margin: 1px; }", "margin"],
-      [".a.md\\:x:hover { gap: 1px; }", "gap"],
-    ]) {
-      assert.match(list(a + more, files), new RegExp(`, ${prop} \\.3s$`), `R14-tokens-44: ${more}`);
-    }
-  });
-
   const GUARD = ':where(:not(:disabled):not([aria-disabled="true"]))';
 
   // Two fixes on one rule: each selector branch, comma, class and other declaration stays.
@@ -4177,7 +3966,6 @@ export function runSelfTest({
       "p.html": (css) => `<!doctype html><html lang="en"><head><title>x</title><style>\n${css}</style></head><body><button class="btn">x</button></body></html>\n`,
     };
     const fixes = {
-      "no-transition-all": { decl: "transition: all .2s" },
       "no-outline-none-naked": { decl: "outline: 0", state: ":focus" },
       "no-hover-on-disabled": { decl: "opacity: .9", state: ":hover" },
       "disabled-cursor": { decl: "cursor: pointer", state: "[aria-disabled=true]" },
@@ -4186,7 +3974,7 @@ export function runSelfTest({
     };
     const names = Object.keys(fixes);
     const pairs = names.flatMap((a, i) => names.slice(i).map((b) => [a, b]));
-    const head = ":root { --brand: #0055cc; --alt: orange; }\n.btn:disabled { opacity: .5; }\n.btn.on { opacity: 1; }\n";
+    const head = ":root { --brand: #0055cc; --alt: orange; }\n.btn:disabled { opacity: .5; }\n";
     const extra = [".nav a", "input.x"];
     for (const pair of pairs) {
       const states = [...new Set(pair.map((r) => fixes[r].state || ""))].filter(Boolean);
@@ -4198,7 +3986,7 @@ export function runSelfTest({
         const decls = [...new Set(pair.map((r) => fixes[r].decl))];
         for (const [file, page] of Object.entries(wrap)) {
           const rule = (list, body) => `${list} { margin: 0; ${body}; padding: 0 }`;
-          const files = { [file]: page(`${head}${rule(branches.join(", "), decls.join("; "))}\n.last { margin: 1px; }\n`), "seen.html": '<b class="btn b on">x</b><b class="last">x</b>' };
+          const files = { [file]: page(`${head}${rule(branches.join(", "), decls.join("; "))}\n.last { margin: 1px; }\n`) };
           const id = `R14-tokens-46: ${pair.join(" + ")}, ${n} branches, ${file}`;
           const { after, reasons } = applyTo("r14-46", files, { rules: pair });
           const guarded = branches.map((b) => (pair.includes("no-hover-on-disabled") && !b.includes("disabled") ? b.replace(":hover", `:hover${GUARD}`) : b));
@@ -4209,7 +3997,7 @@ export function runSelfTest({
           const ring = after[file].split("\n").find((l) => l.includes("outline: 2px solid"));
           assert.equal(Boolean(ring), pair.includes("no-outline-none-naked"), `${id}: a ring, and only for the outline fix`);
           if (ring) assert.deepEqual(ring.slice(0, ring.indexOf(" {")).split(", "), guarded.map((b) => (b.includes(":focus") ? b.replace(":focus", ":focus-visible") : `${b}:focus-visible`)), `${id}: the ring has each branch`);
-          for (const [r, gone] of [["hardcoded-color", "color: #0055cc;"], ["named-color", "fill: orange"], ["no-transition-all", ": all"], ["disabled-cursor", ": pointer"]]) {
+          for (const [r, gone] of [["hardcoded-color", "color: #0055cc;"], ["named-color", "fill: orange"], ["disabled-cursor", ": pointer"]]) {
             if (pair.includes(r)) assert.ok(!line.includes(gone), `${id}: ${r} is applied: ${line} ${reasons}`);
           }
           if (isHoverOnly && n === 1) assert.ok(line.includes(GUARD), `${id}: the guard is there`);
@@ -4219,7 +4007,7 @@ export function runSelfTest({
     const both = applyTo("r14-46", { "s.css": ".btn:hover, .btn:focus { outline: 0 }\n.btn:disabled { opacity: .5 }\n" }, { profile: "strict" });
     assert.equal(both.after["s.css"], `.btn:hover${GUARD}, .btn:focus:not(:focus-visible) { outline: 0 }\n.btn:hover${GUARD}:focus-visible, .btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n.btn:disabled { opacity: .5 }\n`, "R14-tokens-46: hover guard and focus ring on one list");
     // The same for the classes of an element.
-    const classes = { "no-transition-all": "transition-all", "no-outline-none-naked": "outline-none", "no-hover-on-disabled": "hover:bg-blue-500", "disabled-cursor": "disabled:cursor-pointer", "focus-outline-keyboard-only": "focus:ring-2" };
+    const classes = { "no-outline-none-naked": "outline-none", "no-hover-on-disabled": "hover:bg-blue-500", "disabled-cursor": "disabled:cursor-pointer", "focus-outline-keyboard-only": "focus:ring-2" };
     const twNames = Object.keys(classes);
     for (const pair of twNames.flatMap((a, i) => twNames.slice(i).map((b) => [a, b]))) {
       for (let n = 1; n <= 3; n++) {
@@ -4374,25 +4162,6 @@ export function runSelfTest({
     }, 2000, 16000);
   });
 
-  // `allow-discrete` animates `display` and `overlay` too, and lists of durations go over the property list in turn.
-  section("r14-tokens-49", () => {
-    const page = { "seen.html": '<b class="btn on">x</b>' };
-    checkCases("r14-49", "no-transition-all", [
-      [{ "a.css": "[popover] { transition: all .7s allow-discrete; opacity: 0; }\n[popover]:popover-open { opacity: 1; }\n@starting-style { [popover]:popover-open { opacity: 0; } }\n" }, false],
-      [{ "a.css": "dialog { transition: all .3s allow-discrete; }\ndialog[open] { opacity: 1; }\n" }, false],
-      [{ "a.css": "dialog::backdrop { transition: all .3s allow-discrete; }\ndialog[open]::backdrop { opacity: 1; }\n" }, false],
-      ...[
-        ["transition: all .7s; transition-behavior: allow-discrete;", false],
-        ["transition: all .7s; transition-behavior: normal;", true],
-        ["@apply transition-all transition-discrete;", false],
-        ["transition-property: all; transition-duration: .3s, 1s;", false],
-        ["transition-property: all; transition-duration: .3s; transition-delay: 0s, 1s;", false],
-        ["transition-property: all; transition-duration: .3s; transition-timing-function: cubic-bezier(.1, .2, .3, 1);", true],
-      ].map(([body, ok]) => [{ "a.css": `.btn { ${body} }\n.btn:hover { opacity: 1; }\n`, ...page }, ok]),
-      [{ "a.css": ".btn { transition: all .7s; }\n.btn:hover { opacity: 1; }\n", "b.css": ".btn { transition-behavior: allow-discrete; }\n", ...page }, false],
-    ]);
-  });
-
   // A second run plans nothing. `applyTo` checks it; here for the found cases and for generated stylesheets.
   section("r14-tokens-50", () => {
     const strict = { profile: "strict" };
@@ -4475,8 +4244,6 @@ export function runSelfTest({
   // Every fixable rule with every spelling: patched, and exactly to the expected text.
   section("r14-tokens-52", () => {
     const ring = (sel) => `\n${sel} { outline: 2px solid currentColor; outline-offset: 2px; }`;
-    const list = "color .2s, border-color .2s, box-shadow .2s, opacity .2s, transform .2s, background .2s";
-    const hover = ".x:hover{background:#eee}";
     const root = ":root{--b:#0055cc;--t:tomato}";
     const css = [
       ["no-outline-none-naked", ".x:focus{outline:none}", `.x:focus:not(:focus-visible){outline:none}${ring(".x:focus-visible")}`],
@@ -4486,9 +4253,6 @@ export function runSelfTest({
       ["no-outline-none-naked", "BUTTON:focus/* c */{outline:/* c */none}", `BUTTON:focus:not(:focus-visible)/* c */{outline:/* c */none}${ring("BUTTON:focus-visible")}`],
       ["no-outline-none-naked", ".x:FOCUS-VISIBLE{outline:none}", ".x:FOCUS-VISIBLE{outline: 2px solid currentColor; outline-offset: 2px;}"],
       ["no-outline-none-naked", ".X{Outline:None}", `.X{Outline:None}${ring(".X:focus-visible")}`],
-      ["no-transition-all", `.x{TRANSITION:ALL .2s}${hover}`, `.x{transition: ${list}}${hover}`],
-      ["no-transition-all", ".x{transition:all .2s!important}.x:HOVER{background:#eee}", `.x{transition: ${list} !important}.x:HOVER{background:#eee}`],
-      ["no-transition-all", `.x{transition:/* c */all .2s;color:red}${hover}`, `.x{transition: ${list} /* c */;color:red}${hover}`],
       ["no-hover-on-disabled", "BUTTON:HOVER{background:#eee}BUTTON:DISABLED{opacity:.5}", `BUTTON:HOVER${GUARD}{background:#eee}BUTTON:DISABLED{opacity:.5}`],
       ["disabled-cursor", "BUTTON:DISABLED{CURSOR:POINTER}", "BUTTON:DISABLED{CURSOR:default}"],
       ["disabled-cursor", "button[disabled]{\ncursor\n:\n/* c */pointer!important\n}", "button[disabled]{\ncursor\n:\n/* c */default!important\n}"],
@@ -4535,7 +4299,6 @@ export function runSelfTest({
       ["no-autoplay-unmuted", "<video autoPlay/>", "<video muted playsInline autoPlay/>"],
       ["no-outline-none-naked", '<button className="outline-none"id="a"/>', '<button className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2"id="a"/>'],
       ["no-outline-none-naked", "<button className={cn('outline-none',a)}/>", "<button className={cn('outline-none focus-visible:ring-2 focus-visible:ring-offset-2',a)}/>"],
-      ["no-transition-all", "<button className={`transition-all\nhover:bg-red-500`}/>", "<button className={`transition\nhover:bg-red-500`}/>"],
       ["disabled-cursor", '<button className="disabled:cursor-pointer"id="a"/>', '<button className="disabled:cursor-default"id="a"/>'],
       ["focus-outline-keyboard-only", '<button className={cn("focus:ring-2",a)}/>', '<button className={cn("focus-visible:ring-2",a)}/>'],
     ];
@@ -4566,41 +4329,12 @@ export function runSelfTest({
     }
   });
 
-  // The first run decides with the rules that it writes, so a second run finds nothing to change.
   section("r14-tokens-53", () => {
-    const { after, reasons } = applyTo("r14-53", { "a.css": ".btn{transition:all .2s}\n.btn:hover{background:#eee}\na:focus-visible{outline:none}\n", "seen.html": '<a class="btn" href="/">x</a>\n' }, { profile: "strict" });
-    assert.match(after["a.css"], /^\.btn\{transition: color \.2s/, `R14-tokens-53: ${reasons}`);
-    // Also when the outline is in another file.
-    const two = applyTo("r14-53", { "a.css": ".btn{transition:all .2s}\n.btn:hover{background:#eee}\n", "z.css": ".btn:focus-visible{outline:none}\n" }, { profile: "strict" });
-    assert.match(two.after["a.css"], /^\.btn\{transition: color \.2s/, `R14-tokens-53: ${two.reasons}`);
     // The token scan leaves out a bundle of a few long lines; a focus ring must not make it readable for the next run.
     const bundle = `:root{--b:#0055cc}${Array.from({ length: 2000 }, (_, i) => `.a${i}{padding:${i}px;color:#0055cc;margin:1px 2px 3px 4px}`).join("")}${Array.from({ length: 6 }, (_, i) => `.f${i}:focus{outline:none}`).join("")}`;
     assert.ok(bundle.length > 100_000);
     const min = applyTo("r14-53", { "a.css": bundle }, { profile: "strict" }).after["a.css"];
     assert.ok(min.includes(".f0:focus:not(:focus-visible){outline:none} .f0:focus-visible { outline: 2px") && !min.includes("\n") && !min.includes("var(--b)"), "R14-tokens-53: a bundle stays one line");
-  });
-
-  // Durations of Tailwind classes and custom properties count like those of a declaration.
-  section("r14-tokens-54", () => {
-    const tag = (classes, css = "") => ({ "a.html": `<style>${css}</style><button class="${classes}">x</button>\n` });
-    const tw = "transition-all hover:bg-red-500";
-    const pop = ".pop{transition:all .2s}.pop:hover{background:#eee}";
-    checkCases("r14-54", "no-transition-all", [
-      [tag(`${tw} duration-[.2s,1s]`), false],
-      [tag(`${tw} delay-[.2s,1s]`), false],
-      [tag(`${tw} ease-[ease,linear]`), false],
-      [tag(`${tw} md:[transition-duration:.2s,_1s]`), false],
-      [tag(`${tw} duration-(--d)`, ":root{--d:.2s,.3s}"), false],
-      [tag(`${tw} transition-discrete`), false],
-      [tag(`${tw} ease-[cubic-bezier(0,0,1,1)] duration-[.2s]`), true],
-      [tag(`${tw} duration-[var(--d)]`, ":root{--d:.2s}"), true],
-      [tag("pop", pop), true],
-      [tag("pop transition-discrete", pop), false],
-      [tag("pop open:transition-discrete", pop), false],
-      [tag("pop duration-[.2s,1s]", pop), false],
-      [tag("pop", `${pop}.pop{transition-duration:var(--d)}:root{--d:var(--e);--e:.2s,.3s}`), false],
-      [tag("pop", `${pop}.pop{transition-duration:var(--d)}:root{--d:.2s}`), true],
-    ]);
   });
 
   // `<!--` before the first rule of a <style> is not a part of its selector.
@@ -4753,85 +4487,6 @@ export function runSelfTest({
     }
   });
 
-  // Which blocks can be a state of which element.
-  section("r14-tokens-58", () => {
-    const list = "color .3s, background-color .3s, border-color .3s, box-shadow .3s, opacity .3s, transform .3s";
-    const css = ".panel { transition: all .3s; }\n.panel:hover { color: red }\n";
-    const files = (more, name = "v.css", markup = '<button class="panel">x</button>') => ({ "a.css": css, [name]: more, "a.html": `${markup}<b class="other">x</b>\n` });
-    for (const [project, want] of [
-      // No state of the button.
-      ...[
-        ":export { gap: 1px }\n:import(\"x.css\") { gap: gap }",
-        "@page :first { gap: 1px; @top-left { gap: 1px } }",
-        "@font-face { gap: 1px }\n@property --x { gap: 1px }\n@counter-style c { gap: 1px }",
-        "@keyframes k { from { gap: 0 } to { gap: 2px } }",
-        ":root:has(.x) { gap: 1px }\nhtml:hover { gap: 1px }",
-        ":host(:hover) { gap: 1px }\n:host-context(.dark) { gap: 1px }",
-        "::backdrop { gap: 1px }\n.d[open]::backdrop { gap: 1px }",
-        "::view-transition-old(root) { gap: 1px }\n:active-view-transition { gap: 1px }",
-        "@scope (.other) { :scope:hover { gap: 1px } &:hover { gap: 1px } }",
-        "::slotted(.other:hover) { gap: 1px }",
-      ].map((more) => [files(more), list]),
-      [files("@mixin h { &:hover { gap: 1px } gap: 2px }", "v.scss"), list],
-      // A state of the button.
-      ...[
-        ":host(:hover) .panel { gap: 1px }",
-        "::slotted(.panel:hover) { gap: 1px }",
-        "@scope (.panel) { :scope:hover { gap: 1px } }",
-        "@container (width > 1px) { .panel:focus { gap: 1px } }",
-        "*:focus { gap: 1px }",
-        "button:hover { gap: 1px }",
-      ].map((more) => [files(more), `${list}, gap .3s`]),
-      [files("x-foo::part(btn):hover { gap: 1px }", "v.css", '<button class="panel" part="btn">x</button>'), `${list}, gap .3s`],
-    ]) {
-      const { after, reasons } = applyTo("r14-58", project, { rules: ["no-transition-all"] });
-      assert.equal(after["a.css"].split("\n")[0], `.panel { transition: ${want}; }`, `R14-tokens-58: ${JSON.stringify(project)}: ${reasons}`);
-    }
-    const none = applyTo("r14-58", { "a.css": ".panel { transition: all .3s; }\n", "v.scss": ":export { primaryColor: red; width: 240px; }\n" }, { rules: ["no-transition-all"] });
-    assert.match(none.after["a.css"], /transition: all/, "R14-tokens-58: an :export is no state");
-  });
-
-  // A list of durations, delays or easings belongs to the list of properties, from wherever it comes.
-  section("r14-tokens-59", () => {
-    const css = (more = "", first = "") => `${first}.panel { transition: all .3s; ${more}}\n.panel:hover { color: red }\n`;
-    const button = (attr = "") => `<button class="panel"${attr}>x</button>\n`;
-    const tw = (cls, more = {}, attr = "") => ({ "a.html": `<button class="transition-all hover:bg-black ${cls}"${attr}>x</button>\n`, ...more });
-    const config = (text) => ({ "tailwind.config.js": `module.exports = { theme: { extend: { ${text} } } };\n` });
-    const two = ".1s, .4s";
-    for (const [project, isFixed] of [
-      [{ "a.css": css(), "a.html": button(` style="transition-duration: ${two}"`) }, false],
-      [{ "a.css": css(), "a.html": button(' style="TRANSITION-TIMING-FUNCTION: ease, linear"') }, false],
-      [{ "a.css": css(), "a.html": button(' style="transition-timing-function: cubic-bezier(.4,0,.2,1)"') }, true],
-      [{ "a.css": css("transition-duration: var(--d); "), "a.html": `<div style="--d: ${two}">${button()}</div>\n` }, false],
-      [{ "a.css": css("transition-duration: var(--d); "), "a.html": `<div style="--d: .1s">${button()}</div>\n` }, true],
-      [{ "a.css": css(`transition-duration: var(--d, ${two}); `), "a.html": button() }, false],
-      [{ "a.css": css("transition-duration: var(--d); "), "v.css": `@property --d { syntax: "<time>#"; inherits: true; initial-value: ${two} }\n`, "a.html": button() }, false],
-      [{ "a.css": css("transition-duration: var(--d); "), "A.tsx": `export const A = () => <div style={{ "--d": "${two}" }}><button className="panel">x</button></div>;\n` }, false],
-      [{ "a.scss": css("transition-duration: $d; ", `$d: ${two};\n`), "a.html": button() }, false],
-      [{ "a.css": css(), "v.css": `button { transition-duration: ${two} }\n`, "a.html": button() }, false],
-      [{ "a.css": css(), "a.html": '<button class="panel duration-[.1s,.4s]">x</button>\n' }, false],
-      [tw("duration-[.1s]"), true],
-      [tw("ease-[cubic-bezier(.4,0,.2,1)]"), true],
-      [tw("ease-[ease,linear]"), false],
-      [tw("[--d:.1s,.4s] duration-(--d)"), false],
-      [tw("[--d:.1s,.4s] duration-[var(--d)]"), false],
-      [tw("[transition-duration:.1s,.4s]"), false],
-      [tw("md:duration-[.1s,.4s]"), false],
-      [tw("", {}, ` style="transition-duration: ${two}"`), false],
-      [tw("duration-slow", { "t.css": `@theme { --transition-duration-slow: ${two}; }\n` }), false],
-      [tw("duration-slow", { "t.css": "@theme { --transition-duration-slow: .1s; }\n" }), true],
-      [tw("ease-two", { "t.css": "@theme { --ease-two: ease, linear; }\n" }), false],
-      [tw("", { "t.css": `@theme { --default-transition-duration: ${two}; }\n` }), false],
-      [tw("duration-slow", config('transitionDuration: { slow: "100ms, 400ms", fast: "1ms" }')), false],
-      [tw("duration-fast", config('transitionDuration: { slow: "100ms, 400ms", fast: "1ms" }')), true],
-      [tw("", config('transitionTimingFunction: { DEFAULT: "ease, linear" }')), false],
-      [tw("duration-slow", { "t.css": `@utility duration-slow { transition-duration: ${two}; }\n` }), false],
-    ]) {
-      const { after, reasons } = applyTo("r14-59", project, { rules: ["no-transition-all"] });
-      assert.equal(!/transition(?:: all|-all)/.test(Object.values(after).join("")), isFixed, `R14-tokens-59: ${JSON.stringify(project)}: ${reasons}`);
-    }
-  });
-
   // The planner and the check before writing read attributes in the same way: HTML, Svelte and JSX end an unquoted value differently.
   section("r14-tokens-60", () => {
     const jsx = (tag) => `export const A = () => ${tag};\n`;
@@ -4852,118 +4507,6 @@ export function runSelfTest({
       const { after, reasons } = applyTo("r14-60", { [file]: before }, { rules: ["a11y-no-autofocus", "a11y-positive-tabindex"] });
       assert.equal(after[file], want, `R14-tokens-60: ${reasons}`);
     }
-  });
-
-  // Four sections: a rule is ruled out for an element only with a proof. `gap` stands for a property that is not in the
-  // usual list: it is added (GAP), or the edit is manual (null). LIST: the edit is made and no rule is in the way.
-  const card = (css, { ext = "css", html = '<button class="card">x</button><i class="other">y</i>', more = {}, own = ".card { transition: all .3s; }\n.card:hover { color: red; }\n" } = {}) => {
-    const { after, reasons } = applyTo("r14-card", { [`a.${ext === "scss" ? "scss" : "css"}`]: own, [`b.${ext}`]: `${css}\n`, "a.html": `${html}\n`, ...more }, { rules: ["no-transition-all"] });
-    return { list: /transition: ([^;]*);/.exec(Object.values(after)[0])[1], reasons: reasons.join("; ") };
-  };
-  const LIST = "color .3s, background-color .3s, border-color .3s, box-shadow .3s, opacity .3s, transform .3s";
-  const GAP = `${LIST}, gap .3s`;
-  const checkCard = (id, cases) => {
-    for (const [css, want, opts, why] of cases) {
-      const { list, reasons } = card(css, opts);
-      assert.equal(list, want ?? "all .3s", `${id}: ${css} ${JSON.stringify(opts)} ${reasons}`);
-      if (why) assert.match(reasons, why, `${id}: ${css}`);
-    }
-  };
-
-  section("r14-tokens-64", () => {
-    // R14-tokens-64: a class, attribute or class name of a framework that no markup shows may be set by something else.
-    const vue = (tag, css) => ({ own: `<template><${tag}><b class="card">x</b></${tag.split(" ")[0]}></template>\n<style>\n.card { transition: all .3s; }\n.card:hover { color: red; }\n${css}\n</style>\n` });
-    checkCard("R14-tokens-64", [
-      [".card.show { gap: 1px }", null, undefined, /\.card\.show may match this element and changes gap \(no markup shows \.show, so what sets it is not known\)/],
-      [".card.is-open { gap: 1px }", null],
-      [".card.wide { gap: 1px }", null],
-      [".card--wide { gap: 1px }", null],
-      [".aos-animate { gap: 1px }", null],
-      [".collapsing { gap: 1px }", null],
-      [".other.show { gap: 1px }", LIST],
-      [".other { gap: 1px }\n.other:hover { gap: 2px }", LIST],
-      [".other:hover { gap: 1px }", null, { more: { "a.js": 'el.classList.add("other");\n' } }],
-      [".show .card { gap: 1px }", GAP],
-      ['[aria-expanded="true"] { gap: 1px }', null],
-      [".card[data-state=open] { gap: 1px }", null, { html: '<button class="card">x</button><i data-state="open">y</i>' }],
-      [".card[data-kind=a] { gap: 1px }", LIST, { html: '<button class="card">x</button><i data-kind="a">y</i>' }],
-    ]);
-    for (const [tag, css] of [["Transition name=\"slide\"", ".slide-enter-from { gap: 1px }"], ["TransitionGroup name=\"slide\"", ".slide-move { gap: 1px }"]]) {
-      const text = vue(tag, css).own;
-      assert.equal(applyTo("r14-64", { "A.vue": text }, { rules: ["no-transition-all"] }).after["A.vue"], text, `R14-tokens-64: ${tag}`);
-    }
-  });
-
-  section("r14-tokens-65", () => {
-    // R14-tokens-65: a rule inside a rule: an at-rule that can be a state, and Sass @at-root, which has a selector of its own.
-    checkCard("R14-tokens-65", [
-      [".card { @variant hover { gap: 1px } }", GAP],
-      [".card { @variant dark { gap: 1px } }", GAP],
-      [".card { @variant md { gap: 1px } }", LIST],
-      ["@variants hover, focus { .card { gap: 1px } }", GAP],
-      [".card { @nest .other:hover & { gap: 1px } }", GAP],
-      [".card { @container style(--a: 1) { gap: 1px } }", GAP],
-      [".card { @container (width > 9px) { gap: 1px } }", LIST],
-      [".card { @media (hover) { gap: 1px } }", LIST],
-      [".card { @unknown x { gap: 1px } }", GAP],
-      ["@scope (.other:hover) { .card { gap: 1px } }", GAP],
-      [".card { @at-root body:hover & { gap: 1px } }", GAP, { ext: "scss" }],
-      [".card { @at-root .other:hover #{&} { gap: 1px } }", GAP, { ext: "scss" }],
-      [".other { @at-root .card:hover { gap: 1px } }", GAP, { ext: "scss" }],
-      [".card { @at-root .other:hover { gap: 1px } }", LIST, { ext: "scss" }],
-      [".card { @at-root { .other:hover { gap: 1px } } }", LIST, { ext: "scss" }],
-      ["@include dark { .card { gap: 1px } }", GAP, { ext: "scss" }],
-      [".card:hover { margin: { left: 1px; } }", null, { ext: "scss" }],
-    ]);
-  });
-
-  section("r14-tokens-66", () => {
-    // R14-tokens-66: only a compiler knows the whole selector, or what a mixin of Less and a CSS module add.
-    const btn = { ext: "scss", html: '<button class="card btn-a">x</button>' };
-    checkCard("R14-tokens-66", [
-      [".btn-#{$n}:hover { gap: 1px }", null, btn, /\.btn-#\{…\}:hover may match this element/],
-      [".btn-#{$n} { &:hover { gap: 1px } }", null, btn],
-      [".btn { &-#{$n}:hover { gap: 1px } }", null, btn],
-      [".card { &.#{$k} { gap: 1px } }", null, btn],
-      ["#{$sel}:hover { gap: 1px }", null, btn],
-      ["#{f(\".x\", \".card\")}:hover { gap: 1px }", null, btn],
-      [".card#{$s} { gap: 1px }", null, btn],
-      ["[#{$a}=x] { gap: 1px }", null, btn],
-      ["#{$root}:hover .card { gap: 1px }", GAP, btn],
-      ["#go-#{$n}:hover { gap: 1px }", null, { ext: "scss", html: '<button class="card" id="go-a">x</button>' }],
-      ["#{$b}__x:hover { gap: 1px }", null, { ext: "scss", html: '<button class="card b__x">x</button>' }],
-      ["#{$b}__x:hover { gap: 1px }", LIST, { ext: "scss", html: '<button class="card">x</button><i class="b__x">y</i>' }],
-      [".tab-#{$n}:hover { gap: 1px }", LIST, { ext: "scss", html: '<button class="card">x</button><i class="tab-a">y</i>' }],
-      ["@mixin m { &:hover { gap: 1px } }", LIST, btn],
-      ["@utility btn-* { &:hover { gap: 1px } }", null, { html: btn.html }],
-      [".btn-@{n}:hover { gap: 1px }", null, { ...btn, ext: "less" }],
-      [".other { @{sel}:hover { gap: 1px } }", null, { ...btn, ext: "less" }],
-      [".card when (@m = 1) { &:hover { gap: 1px } }", GAP, { ext: "less" }],
-      ["#ns { .h() { &:hover { gap: 1px } } }\n.card { #ns > .h(); }", null, { ext: "less" }],
-      [".other:hover { gap: 1px }\n.card { &:extend(.other all); }", null, { ext: "less" }],
-      ["@d: { &:hover { gap: 1px } };\n.card { @d(); }", null, { ext: "less" }],
-      [".other:hover { gap: 1px }\n.card { composes: other; }", null],
-      [".card { gap: v-bind(g); }", null],
-      [".c\\61 rd:hover { gap: 1px }", GAP],
-      ["", null, { own: "%card { transition: all .3s; }\n%card:hover { color: red; }\n" }],
-      ["", null, { own: '.card { transition: all .3s; }\n.card:hover { color: red; }\n', more: { "A.jsx": 'export const A = () => <b className="card" css={{ ":hover": { gap: 1 } }} />;\n' } }],
-    ]);
-  });
-
-  section("r14-tokens-67", () => {
-    // R14-tokens-67: the forms of the edited rule itself that name a class for sure.
-    for (const [rule, hover, want] of [
-      ["@utility card { transition: all .3s; &:hover { color: red } }", "", LIST],
-      ["@utility card { transition: all .3s; &:hover { gap: 1px } }", "", GAP],
-      [":where(.card) { transition: all .3s; }", ":where(.card):hover { gap: 1px }", GAP],
-      [":is(.card, .other) { transition: all .3s; }", ":is(.card, .other):hover { gap: 1px }", GAP],
-      ["@scope (.card) { :scope { transition: all .3s; } :scope:hover { color: red } }", "", LIST],
-      ["@scope (.card) { & { transition: all .3s; } &:hover { gap: 1px } }", "", GAP],
-      [":global(.card) { transition: all .3s; }", ":global(.card):hover { gap: 1px }", GAP],
-      ["::slotted(.card) { transition: all .3s; }", "::slotted(.card:hover) { gap: 1px }", GAP],
-      [".other :deep(.card) { transition: all .3s; }", ".other :deep(.card:hover) { gap: 1px }", GAP],
-      [".card { transition: all .3s; @variant hover { gap: 1px } }", "", GAP],
-    ]) checkCard("R14-tokens-67", [[hover, want, { own: `${rule}\n` }]]);
   });
 
   section("r14-tokens-33", () => {
@@ -5043,19 +4586,18 @@ export function runSelfTest({
       const hr = join(scratch, "hardening-reg");
       mkdirSync(join(hr, ".git"), { recursive: true });
       writeFileSync(join(hr, "tokens.css"), ":root { --color-brand: #ff0000; }\n");
-      writeFileSync(join(hr, "app.css"), ".bad { color: #ff0000; }\n.ok { transition: 80ms ease; transition-property: color; } .badtr { transition: 80ms ease; } .badtr.is-on { color: red; }\n.layer { position: fixed; width: 100vw; }\n");
+      writeFileSync(join(hr, "app.css"), ".bad { color: #ff0000; }\n.ok { transition: 80ms ease; transition-property: color; } .badfv:focus-visible { outline: none; }\n.layer { position: fixed; width: 100vw; }\n");
       writeFileSync(join(hr, "page.html"), '<!doctype html><html lang="en"><head><title>T</title></head><body><input autofocus="false" aria-label="N" /></body></html>\n');
       writeFileSync(join(hr, "modal.tsx"), 'export const M = () => <><dialog><input autoFocus aria-label="D" /></dialog><input autoFocus aria-label="B" /></>;\n');
       writeFileSync(join(hr, "cr.css"), ".btn:focus { outline: none; }\r\n");
 
-      writePage(hr, "bad", "ok", "badtr", "layer", "btn");
       // Config off excludes hardcoded-color even when --rule is not overriding, while shared-line exemptions skip .ok and .layer
       const offTok = applyFloorFixes(join(hr, "app.css"), {
         dryRun: false,
         dsCss: false,
         config: { rules: { "dsaf/hardcoded-color": "off" }, hash: "off" },
       });
-      assert.equal(offTok.patchesApplied, 1, "hardcoded-color disabled via config must not be planned, while badtr is fixed");
+      assert.equal(offTok.patchesApplied, 1, "hardcoded-color disabled via config must not be planned, while badfv is fixed");
       assert.equal(offTok.afterFloor, 0);
       const appOut = readFileSync(join(hr, "app.css"), "utf8");
       assert.ok(appOut.includes(".ok { transition: 80ms ease; transition-property: color; }"), "narrowedLater transition on shared line untouched");
@@ -5198,71 +4740,8 @@ export function runSelfTest({
         }
       }
 
-      // R14-tokens-8: a fix keeps the motion that the states show
       const keepDir = join(scratch, "r14-keep");
       mkdirSync(join(keepDir, ".git"), { recursive: true });
-      // R14-tokens-20: a list from the state rules alone lost what other rules and scripts change, so it always holds the usual properties.
-      const usual = (time) => "color background-color border-color box-shadow opacity transform".split(" ").map((p) => `${p} ${time}`.trim()).join(", ");
-      const btn = ".b { transition: all .2s; }";
-      const btnFixed = (more = []) => `.b { transition: ${[usual(".2s"), ...more.map((p) => `${p} .2s`)].join(", ")}; }`;
-      const keepCases = [
-        ["css", `${btn} .b:hover { opacity: .9; } .b-main:hover { filter: none; }`, `${btnFixed(["filter"])} .b:hover { opacity: .9; } .b-main:hover { filter: none; }`],
-        ["css", `${btn} .b--open { clip-path: none; }`, `${btnFixed(["clip-path"])} .b--open { clip-path: none; }`],
-        ["css", `${btn} .b--open { height: 9px; }`, null],
-        ["css", `${btn} .b-big { height: 9px; } .b:hover { color: red; }`, `${btnFixed()} .b-big { height: 9px; } .b:hover { color: red; }`],
-        ["css", `${btn} .b__icon:hover { height: 9px; }`, null],
-        ["css", `${btn} .bar .b { margin-left: 4px; }`, null],
-        ["css", `${btn} @starting-style { .b { translate: 0 9px; } }`, `${btnFixed(["translate"])} @starting-style { .b { translate: 0 9px; } }`],
-        ["css", "a.b { transition: all .2s; } .b:hover { height: 9px; }", null],
-        ["css", ".b:hover { transition: all .2s; filter: none; }", `.b:hover { transition: ${usual(".2s")}, filter .2s; filter: none; }`],
-        ["css", ".b { transition: all .2s /* as in JS */ ease; } .b:hover { color: red; }", `.b { transition: ${usual(".2s ease")} /* as in JS */; } .b:hover { color: red; }`],
-        ["scss", ".b { transition: all .2s; &:hover { color: red; margin-#{$side}: 4px; } }", null],
-        ["html", '<style>.b { transition: all .2s; } .nav.open { height: 9px; }</style><p class="b nav"></p>', null],
-        // R14-tokens-22: a size set at run time, and a class that is no color.
-        ["svelte", '<p class="transition-all hover:bg-red-500" style="width: {value}%"></p>', null],
-        ["svelte", '<p class="transition-all hover:bg-red-500" {style}></p>', null],
-        ["svelte", '<p class="transition-all hover:bg-red-500" style:width={w}></p>', null],
-        ["html", '<p class="transition-all hover:bg-red-500" x-bind:style="s"></p>', null],
-        ["vue", '<template><p class="transition-all hover:bg-red-500" v-bind="{ style }" /></template>', null],
-        ["html", '<p class="transition-all hover:bg-red-500" style="width: 0"></p>', null],
-        ["html", '<p class="transition-all hover:bg-red-500" style="color: red"></p>', '<p class="transition hover:bg-red-500" style="color: red"></p>'],
-        ["tsx", '<p className="transition-all hover:text-shadow-lg" />', null],
-        ["tsx", '<p className="transition-all hover:bg-(image:--x)" />', null],
-        ["css", ".c { transition: all .2s; } .c:focus-within { box-shadow: none; max-height: 9px; }", `.c { transition: ${usual(".2s")}, max-height .2s; } .c:focus-within { box-shadow: none; max-height: 9px; }`],
-        ["css", ".g:focus-within .k { opacity: 0; } .k { transition-property: all; }", `.g:focus-within .k { opacity: 0; } .k { transition-property: ${usual("")}; }`],
-        ["css", ".c { transition: all .2s; } .other:focus-within { color: red; }", null],
-        ["css", ".c { transition: all .2s; } .c.is-open { width: 9px; }", null],
-        ["css", ".c { transition: all .2s; } .c.is-open { --size: 9px; }", null],
-        ["css", ".c::before { transition: all .2s; } .c.is-open { color: red; }", null],
-        ["css", ".c { @apply transition-all; } .c.is-open { opacity: 0; }", ".c { @apply transition; } .c.is-open { opacity: 0; }"],
-        ["tsx", '<p className="transition-all" />', null],
-        ["tsx", '<p className="transition-all open:bg-red-500" />', '<p className="transition open:bg-red-500" />'],
-        ["tsx", '<p className="transition-all open:shadow-lg open:bg-red-500" />', '<p className="transition open:shadow-lg open:bg-red-500" />'],
-        ["tsx", '<p className="transition-all open:max-h-40 open:bg-red-500" />', null],
-        ["tsx", '<p className={cn("transition-all open:bg-red-500", on && "max-h-40")} />', null],
-        ["tsx", '<p className={cn("transition-all open:bg-red-500", on && "opacity-0")} />', '<p className={cn("transition open:bg-red-500", on && "opacity-0")} />'],
-        ["tsx", '<p className="transition-all open:bg-red-500" style={{ width: pct }} />', null],
-        ["tsx", 'const b = cva("transition-all open:bg-red-500", { variants: { v: { a: "h-8" } } });', null],
-        ["tsx", 'const b = cva("transition-all", { variants: { v: { a: "open:shadow-lg" } } });', null],
-        ["tsx", '<p className="before:transition-all open:before:opacity-0 open:h-4" />', '<p className="before:transition open:before:opacity-0 open:h-4" />'],
-        ["tsx", '<p className="transition-all open:bg-red-500 open:[&_svg]:h-4" />', '<p className="transition open:bg-red-500 open:[&_svg]:h-4" />'],
-        // R14-tokens-18: the element inside the open tag of another keeps its own style, classes and transition.
-        ["tsx", '<p className="transition-all open:bg-red-500" icon={<b style={{ width: pct }} />} />', '<p className="transition open:bg-red-500" icon={<b style={{ width: pct }} />} />'],
-        ["tsx", '<p className="transition-all open:bg-red-500" icon={<b className={on && "h-4"} />} />', '<p className="transition open:bg-red-500" icon={<b className={on && "h-4"} />} />'],
-        ["tsx", '<p icon={<b className={on && "h-4"} />} className={cn("transition-all open:bg-red-500", on && "opacity-0")} />', '<p icon={<b className={on && "h-4"} />} className={cn("transition open:bg-red-500", on && "opacity-0")} />'],
-        ["tsx", '<p style={{ width: pct }} icon={<b className="transition-all open:bg-red-500" />} />', '<p style={{ width: pct }} icon={<b className="transition open:bg-red-500" />} />'],
-        ["vue", `<template><p :class="{ 'max-h-40': on }" class="transition-all open:bg-red-500" /></template>`, null],
-        ["svelte", '<p class="transition-all open:bg-red-500" class:h-40={on}></p>', null],
-      ];
-      for (const [ext, before, after] of keepCases) {
-        const fp = join(keepDir, `case.${ext}`);
-        writeFileSync(fp, `${before}\n`);
-        const res = applyFloorFixes(fp, { dryRun: false, dsCss: false, rules: ["no-transition-all"] });
-        assert.equal(readFileSync(fp, "utf8"), `${after || before}\n`, `R14-tokens-8 (${ext}): ${before}`);
-        assert.equal(res.manualSkipped.length, after ? 0 : 1, `R14-tokens-8 (${ext}): ${before} -> ${JSON.stringify(res.manualSkipped)}`);
-        rmSync(fp);
-      }
-
       // R14-tokens-23: an outline removal that stays (its rule has a focus background) wins over an added :focus-visible rule.
       for (const css of [".b { outline: none; }\n.b:focus { outline: 0; background: #eee; }\n", ".b { outline: none; }\n@media print { .b:focus { outline: 0; background: #eee; } }\n"]) {
         const fp = join(keepDir, "twice.css");
@@ -5273,24 +4752,12 @@ export function runSelfTest({
         rmSync(fp);
       }
 
-      // R14-tokens-20: a state rule in another stylesheet of the target counts too.
-      for (const [other, manual] of [[".b.open { height: 9px; }", 1], [".b.open { rotate: 9deg; }", 0]]) {
-        const twoDir = join(scratch, "r14-two");
-        mkdirSync(join(twoDir, ".git"), { recursive: true });
-        writeFileSync(join(twoDir, "a.css"), `${btn}\n`);
-        writeFileSync(join(twoDir, "b.css"), `${other}\n`);
-        const res = applyFloorFixes(twoDir, { dryRun: false, dsCss: false, rules: ["no-transition-all"] });
-        assert.equal(res.manualSkipped.length, manual, `R14-tokens-20: ${other}`);
-        if (!manual) assert.equal(readFileSync(join(twoDir, "a.css"), "utf8"), `${btnFixed(["rotate"])}\n`);
-        rmSync(twoDir, { recursive: true });
-      }
-
       // R14-tokens-18: the time to plan grows with the number of elements, not with its square.
       assertGrowth("R14-tokens-18", (n, attempt) => {
         const fp = join(keepDir, `rows${n}-${attempt}.tsx`);
-        writeFileSync(fp, `const A${attempt} = () => (<div>\n${'<p className={cn("transition-all open:bg-red-500", on && "opacity-0")} />\n'.repeat(n)}</div>);\n`);
-        return () => assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-transition-all"] }).patchesPlanned, n);
-      }, 400, 6400, 22); // measured: 10 to 14, and 35 to 38 with the quadratic plan
+        writeFileSync(fp, `const A${attempt} = () => (<div>\n${'<button className={cn("hover:bg-red-500 disabled:opacity-50", on && "mt-1")} />\n'.repeat(n)}</div>);\n`);
+        return () => assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-hover-on-disabled"] }).patchesPlanned, n);
+      }, 400, 6400, 22);
 
       // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset
       const r1LockMaxDir = join(scratch, "r1-lock-maxsize");

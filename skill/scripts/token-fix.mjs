@@ -60,8 +60,6 @@ export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
 
 // Rules whose findings say, on their own, whether `dsaf fix` patches them (a rule-level `fixable` flag cannot):
 // the token rules through `tokenFix`, and `dsaf/focus-outline-keyboard-only` through the form its message reports.
-// `dsaf/no-transition-all` is not here: its CSS, inline-style-attribute and JSX style-object findings share one
-// message, so the fixable form cannot be told from the finding without running the planner.
 export const FOCUS_KEYBOARD_ONLY_RULE = "dsaf/focus-outline-keyboard-only";
 export const FINDING_LEVEL_FIX_RULES = new Set([...TOKEN_FIX_RULES, FOCUS_KEYBOARD_ONLY_RULE]);
 

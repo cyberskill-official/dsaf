@@ -15944,6 +15944,16 @@ export function runSelfTest({
       ]) assert.equal(naked(inner), isFound, `R14-checker-51 ${inner}`);
     }
   });
+  section("r14-tokens-69", () => {
+    // R14-tokens-69: Sass `@at-root` and the former CSS `@nest` give a rule inside another one a selector of its own.
+    for (const [file, css, rule, isFound] of [
+      ["a.scss", ".card { @at-root .btn:focus { outline: none; } }\n", "no-outline-none-naked", true],
+      ["a.scss", ".card { @at-root .btn:focus { outline: none; } }\n.btn:focus-visible { outline: 2px solid; }\n", "no-outline-none-naked", false],
+      ["a.scss", ".card { @at-root #{&}--x:focus { outline: none; } }\n.card--x:focus-visible { outline: 2px solid; }\n", "no-outline-none-naked", false],
+      ["a.css", ".go { @nest .bar:hover &:focus { outline: none; } }\n.bar:hover .go:focus-visible { outline: 2px solid; }\n", "no-outline-none-naked", false],
+      ["a.scss", ".btn:disabled { opacity: .5; }\n.card { @at-root .btn:hover { color: red; } }\n", "no-hover-on-disabled", true],
+    ]) assert.equal(scanUiContent(css, file, { tier: "all" }).active.some((f) => f.ruleId === `dsaf/${rule}`), isFound, `R14-tokens-69: ${css}`);
+  });
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
   return 0;

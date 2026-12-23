@@ -130,7 +130,9 @@ export function runSelfTest({
       // list them, and suggests `fix --dry-run` only when a reported finding has an automatic fix.
       const floorText = renderCheckSummary(floorSummary);
       assert.match(floorText, /dsaf\/no-transition-all at src\/app\.css:3 \[[^\]]*\] — Disallowed `transition: all 200ms ease`/);
-      assert.match(floorText, /Next: run `npx @cyberskill\/dsaf fix \S+ --dry-run(?: --profile \S+)?` to preview safe automatic fixes \(1 reported finding has one\)\./);
+      assert.match(floorText, /^Next: no reported rule has an automatic fix\./m, "transition: all is only listed by fix");
+      const fixable = { ...trFinding, ruleId: "dsaf/no-outline-none-naked" };
+      assert.match(renderCheckSummary({ ...floorSummary, ciFindings: [trFinding, fixable] }), /Next: run `npx @cyberskill\/dsaf fix \S+ --dry-run(?: --profile \S+)?` to preview safe automatic fixes \(1 reported finding has one\)\./);
       const manyFindings = Array.from({ length: 8 }, (_, i) => ({
         tier: "floor",
         ruleId: "dsaf/a11y-image-alt",
@@ -144,7 +146,7 @@ export function runSelfTest({
       assert.doesNotMatch(noFixText, /fix \S+ --dry-run/, "no dead-end fix hint when nothing is fixable");
       const longLine = noFixText.split("\n").find((l) => l.includes("src/c0.tsx"));
       assert.ok(longLine.endsWith("...") && longLine.length < 260 && !longLine.includes("second line"), `long message is cut to one line: ${longLine}`);
-      const demoted = renderCheckSummary({ ...floorSummary, ciFindings: [{ ...trFinding, tier: "reflex", demotedBy: "profile:wcag22-aa" }] });
+      const demoted = renderCheckSummary({ ...floorSummary, ciFindings: [{ ...fixable, tier: "reflex", demotedBy: "profile:wcag22-aa" }] });
       assert.doesNotMatch(demoted, /--dry-run/, "a fixable rule demoted by the profile is not planned by fix, so no fix hint");
       // Token fix: a color finding counts only when its own tokenFix marker is plannable (token-fix.mjs predicate).
       const colorF = { tier: "reflex", ruleId: "dsaf/hardcoded-color", file: "src/a.css", line: 2, message: "Hardcoded hex color `#1d4ed8` outside token definitions." };
