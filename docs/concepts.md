@@ -230,6 +230,23 @@ Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons
 
 A `<style lang="sass">` or `<style lang="stylus">` block of a Vue, Svelte or Astro file is checked: the scan reads the braces and semicolons from its indentation. `dsaf fix` does not edit these blocks.
 
+### What counts as a focus or hover style
+
+`dsaf/no-outline-none-naked`, `dsaf/focus-outline-keyboard-only` and `dsaf/no-hover-on-disabled` compare a state with the same element at rest. A border, box shadow or background shows the focus only when its value differs from the value without the focus. A hover style is a finding on a disabled control only when it changes the control. The rules read the declarations of the file by the cascade (`!important`, layers, specificity, order), and they judge each selector of a list alone, so a list and the same rules written one by one give the same findings:
+
+| Stylesheet | Result |
+|---|---|
+| `.x:hover, .x:focus { border-color: navy; outline: 0; }` | Clean. The focus differs from rest; that the hover looks the same does not matter. |
+| `.x { border: 1px solid navy; } .x:focus { border-color: navy; outline: 0; }` | `no-outline-none-naked`: the border is there without the focus too. |
+| `.x.selected, .x:focus { border-color: navy; outline: 0; }` | `no-outline-none-naked` for both selectors: nothing shows the focus on a selected `.x`. |
+| `button:hover, button:disabled { color: navy; }` | Clean. The disabled button has the color without the hover. |
+| `button:hover, button:disabled:hover { color: navy; }` | `no-hover-on-disabled`: the second selector gives the disabled button the look of the hover. |
+
+- **Variants that are compared:** the element itself, and the same element with more classes, ids or attributes in a rule of the file (`.x.selected`, `.x[aria-selected=true]`), also when they are written on `:focus`. In Tailwind classes these are the utilities without a variant and those with one `aria-*:` or `data-*:` variant.
+- **Not compared:** an element with other ancestors (`.panel .x` for `.x:focus`), two variants together that no selector joins, states such as `:checked`, a class or attribute whose name tells a focus, hover, drag or press (`.is-focused`, `.drag-over`, `[data-active]`), and rest rules in another file. A rest rule in an `@media` block is compared only with the focus rules in the same block. A selector with more than 256 variants is compared with the first 256. A list of more than 64 selectors is judged as a whole.
+- **When the file does not tell the value at rest**, the style counts as a change. This holds for a property that no rest rule sets, a value from an interpolation, a custom property that the focus rule sets itself, and a focus rule with a mixin or an `@extend`.
+- `dsaf/no-hover-on-disabled` reads stylesheets, `<style>` blocks and Tailwind classes, not CSS-in-JS. `dsaf/disabled-cursor` and `dsaf/no-hidden-at-rest` judge one state each and compare nothing.
+
 ## 5. Deterministic scorecards, maturity ladder, and anti-prose cap
 
 For full design system, usability, and visual audits (`dsaf scorecard`), every criterion (`U01–U18`, `V01–V11`, `DS01–DS12`) uses a discrete `0 / 1 / 2 / N/A` scale:

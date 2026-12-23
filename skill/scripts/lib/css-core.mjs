@@ -201,34 +201,20 @@ export function selectorBranches(list) {
  */
 export const BAD_BRANCHES = Symbol("dsaf.badBranches");
 const MAX_JUDGED_BRANCHES = 64;
-const simpleSelectors = (compound) => new Set(compound.match(/\[[^\]]*\]|[.#]?[\w\\-]+|:[^.#[:]+/g));
-const isWithin = (a, b) => [...a].every((part) => b.has(part));
-/** Is `rest` a selector of the same element as `focus`, without the focus? What one rule gives to both does not show the focus. */
-function isRestOf(rest, focus) {
-  if (/:(?:focus|hover|active)/.test(rest) || !/:focus/.test(focus)) return false;
-  const parts = [rest, focus.replace(/:focus(?:-visible|-within)?(?![\w-])/g, "")].map((selector) => {
-    const at = selector.search(/[^\s>+~]*$/);
-    return [simpleSelectors(selector.slice(at)), simpleSelectors(selector.slice(0, at))];
-  });
-  const [[a, aroundA], [b, aroundB]] = parts;
-  return a.size > 0 && b.size > 0 && (isWithin(a, b) || isWithin(b, a)) && (isWithin(aroundA, aroundB) || isWithin(aroundB, aroundA));
-}
 /**
- * `{ [BAD_BRANCHES] }` for a finding about `list` when `isBad` holds for it. Null when it holds for the list only: two selectors
- * with a focus style each, of two kinds, have no defect, just as in two rules. A focus style that the list also gives to the element
- * at rest (`.a, .b .a:focus`) is none; when `.a` has the defect itself, that is the one. A whole `:is(…)` has the defect when none of
- * its selectors has it alone, for they all have the specificity of the strongest one.
+ * `{ [BAD_BRANCHES] }` for a finding about `list` when `isBad` holds for one of its selectors, each judged alone, as in rules of
+ * their own. Null when it holds for none. A whole `:is(…)` has the defect when none of its selectors has it alone, for they all have
+ * the specificity of the strongest one.
  */
 export function badBranches(list, isBad) {
-  if (!isBad(list)) return null;
   const branches = splitTopLevelCommas(String(list || "")).map((branch) => branch.trim()).filter(Boolean);
   const all = branches.map((branch) => selectorBranches(branch));
   const size = all.flat().length;
-  if (size === 0 || size > MAX_JUDGED_BRANCHES || list.includes(".dsaf-nested-parent-")) return {}; // not judged one by one
-  const isBadHere = (branch) => isBad(branch) || branches.some((rest) => isRestOf(rest, branch) && !isBad(rest) && isBad(`${rest}, ${branch}`));
-  if (branches.length > 1 && !branches.some(isBadHere)) return null;
+  // Not judged one by one.
+  if (size === 0 || size > MAX_JUDGED_BRANCHES || list.includes(".dsaf-nested-parent-")) return isBad(list) ? {} : null;
+  if (!branches.some(isBad)) return null;
   const get = () =>
-    all.filter((_, i) => branches.length === 1 || isBadHere(branches[i])).flatMap((inner) => {
+    all.filter((_, i) => branches.length === 1 || isBad(branches[i])).flatMap((inner) => {
       const bad = inner.length > 1 ? inner.filter(isBad) : inner;
       return bad.length > 0 ? bad : inner;
     });

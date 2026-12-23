@@ -9068,6 +9068,8 @@ export function runSelfTest({
         [".a { background: white; &:focus-visible { outline: none; background: navy; } }\n", "fbg-nested.scss"],
         ["const B = styled.button`\n  &:focus { outline: none; background: navy; }\n`;\n", "fbg-styled.tsx"],
         ["const s = { '&:focus': { outline: 'none', background: 'navy' } };\nexport const C = () => <div css={s} />;\n", "fbg-object.tsx"],
+        // The focus differs from rest, as it does in two rules. That a hover looks the same is no defect.
+        [".a:hover, .a:focus { outline: none; background: navy; }\n", "fbg-hover-and-focus.css"],
       ]) {
         assert.equal(outlineHits(src, fn), 0, `focus background must count as the indicator: ${fn}`);
       }
@@ -9079,7 +9081,6 @@ export function runSelfTest({
         [".a { background: #EEE; }\n.a:focus { outline: none; background: #eee; }\n", "fbg-same-as-base.css"],
         [".a { background: navy; &:focus { outline: none; background: navy; } }\n", "fbg-same-nested.scss"],
         [".a:hover { outline: none; background: navy; }\n", "fbg-hover.css"],
-        [".a:hover, .a:focus { outline: none; background: navy; }\n", "fbg-hover-and-focus.css"],
         [".a:focus-within { outline: none; background: navy; }\n", "fbg-focus-within.css"],
         [".a:focus { outline: none; .icon { background: navy; } }\n", "fbg-nested-child.scss"],
         [".a:focus { outline: none; color: #1d4ed8; }\n", "fbg-color-only.css"],
@@ -15009,8 +15010,8 @@ export function runSelfTest({
       // R14-scanner-4c: a file under 8 KB has a watchdog too (runs of small files share one). It used to have none.
       const smallDir = join(r14Dir, "small");
       mkdirSync(smallDir, { recursive: true });
-      // Pairs of one selector are the slowest small input known: 3 KB, about 10 s.
-      writeFileSync(join(smallDir, "a.css"), ".a:focus { outline: 2px solid; }\n.a:focus { outline: none; }\n".repeat(110));
+      // Pairs of one selector are the slowest small input known: 8 KB, about 6 s.
+      writeFileSync(join(smallDir, "a.css"), "a:focus{outline:0}a:focus{outline:solid}".repeat(200));
       writeFileSync(join(smallDir, "b.css"), ".b { color: #ff0000; }\n");
       assert.match(checkTarget(smallDir, { tier: "all", fileTimeoutMs: 1 }).files.failed.map((s) => `${s.path}: ${s.reason}`).join("\n"), /^a\.css: timeout \(> 1000 ms\)$/, "R14-scanner-4c: a small file that passes its budget is reported as not analysed, and the next one is still scanned");
       writeFileSync(join(smallDir, "a.css"), ".a { color: #00ff00; }\n");
@@ -16380,13 +16381,156 @@ export function runSelfTest({
       const ring = "box-shadow: 0 0 0 2px var(--ring); outline: 0";
       const reset = "box-shadow: none; border-color: var(--line); outline: 0";
       for (const [css, expected] of [
-        [`.wrap .field:focus, .field { ${reset} } .field:focus { ${ring} }`, [1]],
-        [`.field, .wrap .field:focus, .select { ${reset} } .field:focus, .select:focus { ${ring} }`, [1]],
-        [".item.on, .item:focus { border-color: var(--line); outline: 0 }", [1]],
+        // In `.wrap`, the three rules for the field leave a focus without a ring.
+        [`.wrap .field:focus, .field { ${reset} } .field:focus { ${ring} }`, [2, 1]],
+        [`.field, .wrap .field:focus, .select { ${reset} } .field:focus, .select:focus { ${ring} }`, [2, 1]],
+        [".item.on, .item:focus { border-color: var(--line); outline: 0 }", [2]],
         [`.other, .wrap .field:focus { ${reset} } .other:focus { ${ring} }`, []],
         [`.wrap .field:focus { box-shadow: none } .wrap:focus-within, .field:focus { background: var(--bg); ${ring} }`, []],
         [`.a:focus-visible, .b:focus { ${ring} }`, []],
       ]) assert.deepEqual(count(css), expected, `R14-checker-54 ${css}`);
+    }
+  });
+  // One selector of a list for each rule, with the same declarations.
+  const oneByOne = (rules) => rules.flatMap(([list, decls]) => list.map((selector) => [[selector], decls]));
+  const sheetOf = (rules) => rules.map(([list, decls]) => `${list.join(", ")} { ${decls.join("; ")} }`).join("\n");
+  const stateDefects = (text, file = "a.css") => {
+    const found = scanUiContent(text, file, { tier: "all" }).active.filter((f) => /no-outline-none|no-hover-on-disabled|focus-outline-keyboard|disabled-cursor|hidden-at-rest/.test(f.ruleId));
+    countBadBranches(found);
+    const sum = {};
+    for (const f of found) sum[`${f.ruleId.slice(5)}:${f.line}`] = (sum[`${f.ruleId.slice(5)}:${f.line}`] || 0) + (f.defectCount ?? 1);
+    return sum;
+  };
+  const totalOf = (defects, rule) => Object.entries(defects).reduce((sum, [key, n]) => sum + (key.startsWith(rule) ? n : 0), 0);
+  section("r14-checker-56", () => {
+    // R14-checker-56: a state is compared with the same element at rest, by one rule for a list and for the same rules one by one.
+    {
+      const [off, line, other] = ["outline: 0", "border-color: var(--line)", "border-color: var(--other)"];
+      const utilities = { [off]: "outline-none", [line]: "ring-2", [other]: "ring-4" };
+      const camel = (decl) => decl.split(": ").map((part, i) => (i ? JSON.stringify(part) : part.replace(/-(\w)/g, (_, c) => c.toUpperCase()))).join(": ");
+      const isBase = ([list]) => list.length === 1 && list[0] === "&";
+      const carriers = {
+        css: (rules) => [sheetOf(rules).replaceAll("&", ".btn"), "a.css"],
+        scss: (rules) => [`.btn { ${sheetOf(rules)} }`, "a.scss"],
+        vue: (rules) => [`<style>\n${sheetOf(rules).replaceAll("&", ".btn")}\n</style>`, "a.vue"],
+        apply: (rules) => [sheetOf(rules.map(([list, decls]) => [list, [`@apply ${decls.map((d) => utilities[d]).join(" ")}`]])).replaceAll("&", ".btn"), "a.css"],
+        styled: (rules) => [`const B = styled.button\`\n${rules.map((rule) => (isBase(rule) ? `${rule[1].join(";\n")};` : sheetOf([rule]))).join("\n")}\n\`;\n`, "a.tsx"],
+        object: (rules) => [`const B = styled.button({ ${rules.map((rule) => (isBase(rule) ? rule[1].map(camel).join(", ") : `${JSON.stringify(rule[0].join(", "))}: { ${rule[1].map(camel).join(", ")} }`)).join(", ")} });\n`, "a.tsx"],
+      };
+      const [outline, hover] = ["no-outline-none", "no-hover-on-disabled"];
+      for (const [rules, rule, expected] of [
+        [[[["&:hover", "&:focus"], [line, off]]], outline, 0],
+        [[[["&"], [line]], [["&:hover", "&:focus"], [other, off]]], outline, 0],
+        [[[["&:hover", "&:disabled"], [line]]], hover, 0],
+        [[[["&.selected", "&:focus"], [line, off]]], outline, 2],
+        [[[["&[aria-selected=true]", "&:focus"], [line, off]]], outline, 2],
+        [[[["&.selected"], [other]], [["&:focus"], [line, off]]], outline, 0],
+        [[[["&:hover", "&:disabled:hover"], [line]]], hover, 1],
+        [[[["&:hover"], [line]], [["&:disabled:hover"], [other]]], hover, 0],
+        [[[["&"], [line, off]], [["&:focus"], [line, off]]], outline, 2],
+        [[[["&"], [other, off]], [["&:focus"], [line, off]]], outline, 0],
+      ]) for (const [name, write] of Object.entries(carriers)) {
+        if (rule === hover && (name === "styled" || name === "object")) continue; // the rule does not read CSS-in-JS
+        for (const form of [rules, oneByOne(rules)]) assert.equal(totalOf(stateDefects(...write(form)), rule), expected, `R14-checker-56 ${name}: ${write(form)[0]}`);
+      }
+      for (const [css, rule, expected] of [
+        // By the cascade: a later or stronger rule for the element at rest leaves nothing for the focus to change.
+        [".x:focus { border-color: var(--a); outline: 0 } .x.on { border-color: var(--b) }", outline, 1],
+        [".x.on { border-color: var(--b) } .x:focus { border-color: var(--a); outline: 0 }", outline, 0],
+        [".x { border: 1px solid var(--a) } .x:focus { border-color: var(--a); outline: 0 }", outline, 1],
+        [".x { border: 1px solid var(--a) } .x:focus { border: 2px solid var(--a); outline: 0 }", outline, 0],
+        // No comparison: another element, a state class of the pointer or the focus, a value that the file does not tell.
+        [".w .x { border-color: var(--a) } .x:focus { border-color: var(--a); outline: 0 }", outline, 0],
+        [".x.is-focused, .x:focus { border-color: var(--a); outline: 0 }", outline, 0],
+        [".x.drag-over { border-color: var(--a) } .x:focus { border-color: var(--a); outline: 0 }", outline, 0],
+        ["@media print { .x { border-color: var(--a) } } .x:focus { border-color: var(--a); outline: 0 }", outline, 0],
+        [".x { border-color: var(--a) } .x:focus { --a: red; border-color: var(--a); outline: 0 }", outline, 0],
+        [".x, .x:focus { outline: 2px solid var(--a) }", "focus-outline-keyboard", 0],
+        [".x { outline: 0 } .x:focus { outline: 2px solid var(--a) }", "focus-outline-keyboard", 1],
+        // One equal value in a real reset, and a hover that sets what the disabled button has at rest.
+        ["button:hover { color: red; opacity: 1 } button:disabled:hover { color: gray; opacity: 1 }", hover, 0],
+        ["button:hover { color: red } button:disabled { color: red } button:disabled:hover { color: red }", hover, 0],
+        ["button:disabled { opacity: .5 } button:hover { color: red } button:disabled:hover { color: red }", hover, 1],
+        [".btn:hover, .btn:not(:hover) { color: red } .btn:disabled { opacity: .5 }", hover, 0],
+        [".btn { cursor: pointer } .btn:hover:focus-visible { cursor: pointer; outline: 2px solid red } .btn:disabled { opacity: .5 }", hover, 0],
+        // How a selector is written makes no difference, and what a rule can hold for the focus counts.
+        [".btn { border-color: red } .btn:is(:where(:focus)) { border-color: red; outline: 0 }", outline, 1],
+        [".btn:focus { outline: none } .btn:focus-visible { outline: 2px solid red } .btn :focus-visible { outline: none !important }", outline, 1],
+        [".btn { border-color: red; @apply focus-visible:ring-2 } .btn:focus { border-color: red; outline: 0 }", outline, 0],
+        [".btn { outline: 0 } .btn:focus-visible { outline: revert }", outline, 0],
+      ]) assert.equal(totalOf(stateDefects(css), rule), expected, `R14-checker-56 ${css}`);
+      const button = (cls) => stateDefects(`export const A = () => <button type="button" className="${cls}">x</button>;`, "a.tsx");
+      for (const [cls, rule, expected] of [
+        ["outline-none border border-red-500 focus:border-red-500", outline, 1],
+        ["outline-none border aria-selected:border-red-500 focus:border-red-500", outline, 1],
+        ["outline-none border border-red-200 focus:border-red-500", outline, 0],
+        ["outline-none border hover:border-red-500 focus:border-red-500", outline, 0],
+        ["bg-red-500 hover:bg-red-500 disabled:opacity-50", hover, 0],
+        ["hover:bg-red-500 disabled:hover:bg-red-500 disabled:opacity-50", hover, 1],
+        ["hover:bg-red-500 disabled:hover:bg-gray-100 disabled:opacity-50", hover, 0],
+      ]) assert.equal(totalOf(button(cls), rule), expected, `R14-checker-56 ${cls}`);
+    }
+  });
+  section("r14-checker-57", () => {
+    // R14-checker-57: random sheets. A list gives what its rules give one by one, and a focus without a change is found.
+    {
+      let seed = 57;
+      const random = (n) => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) % n;
+      };
+      const pick = (list) => list[random(list.length)];
+      const some = (max, make) => Array.from({ length: 1 + random(max) }, make);
+      const names = [".btn", ".btn", "button", ".btn.on", ".btn[aria-selected=true]", ".tab", ".w .btn", ".w .btn.on"];
+      const states = ["", "", ":hover", ":focus", ":focus", ":focus-visible", ":disabled", ":disabled:hover", ":active"];
+      const decls = ["border-color: var(--a)", "border-color: var(--b)", "border: 1px solid var(--a)", "box-shadow: 0 0 0 2px var(--a)", "box-shadow: none", "background: navy", "background: white", "color: var(--a)", "outline: 0", "outline: 0", "outline: 2px solid red", "opacity: 0.5"];
+      let found = 0;
+      for (let i = 0; i < 400; i++) {
+        const rules = some(4, () => [some(3, () => pick(names) + pick(states)), some(3, () => pick(decls))]);
+        const list = sheetOf(rules);
+        const apart = rules.map((rule) => sheetOf(oneByOne([rule])).replaceAll("\n", " ")).join("\n");
+        const defects = stateDefects(list);
+        found += Object.keys(defects).length;
+        assert.deepEqual(defects, stateDefects(apart), `R14-checker-57 a list and its rules:\n${list}`);
+      }
+      assert.ok(found > 100, `R14-checker-57 the sheets hold defects (${found})`);
+
+      const looks = ["border-color: var(--a)", "border-color: var(--b)", "box-shadow: 0 0 0 2px var(--a)", "box-shadow: 0 0 0 2px var(--b)", "background: navy", "background: white"];
+      let defects = 0;
+      for (let i = 0; i < 400; i++) {
+        const rules = some(4, () => [[pick([".x", ".x.on", ".x:focus", ".x:focus", ".x.on:focus"])], [...some(2, () => pick(looks)), ...(random(3) ? ["outline: 0"] : [])]]);
+        const styleOf = (isOn, isFocused) => {
+          const style = {};
+          for (const [[selector], set] of rules) {
+            if ((selector.includes(".on") && !isOn) || (selector.includes(":focus") && !isFocused)) continue;
+            const weight = selector.split(/[.:]/).length;
+            for (const [prop, value] of set.map((d) => d.split(": "))) if (!style[prop] || weight >= style[prop].weight) style[prop] = { value, weight };
+          }
+          return style;
+        };
+        const isLost = [false, true].filter((isOn) => !isOn || rules.some(([[selector]]) => selector.includes(".on"))).some((isOn) => {
+          const [rest, focus] = [styleOf(isOn, false), styleOf(isOn, true)];
+          return focus.outline && !Object.entries(focus).some(([prop, { value }]) => prop !== "outline" && value !== rest[prop]?.value);
+        });
+        defects += isLost;
+        assert.equal(totalOf(stateDefects(sheetOf(rules)), "no-outline-none") > 0, isLost, `R14-checker-57 rest and focus of the element:\n${sheetOf(rules)}`);
+      }
+      assert.ok(defects > 50, `R14-checker-57 the sheets hold a focus that shows nothing (${defects})`);
+    }
+  });
+  section("r14-checker-58", () => {
+    // R14-checker-58: the time to compare the states grows with the sheet.
+    {
+      const lines = (n, line) => Array.from({ length: n }, (_, i) => line(i)).join("\n");
+      const look = "{ outline: 0; border-color: var(--a) }";
+      for (const [what, make] of [
+        ["variants of one element", (n) => lines(n, (i) => `.x.v${i} { border-color: var(--c${i}) } .x.v${i}:focus ${look}`)],
+        ["one element in many places", (n) => lines(n, (i) => `.a .c${i} .x { border-color: var(--a) } .a .c${i} .x:focus ${look}`)],
+        ["one long rule", (n) => `.x { border-color: red } .x:focus { ${lines(n, (i) => `border-color: var(--c${i});`)} outline: 0 }`],
+        ["resets of the hover", (n) => lines(n, (i) => `.x${i}:hover, .x${i}:disabled:hover { color: var(--a) } .x${i}:disabled { color: red }`)],
+      ]) assertGrowth(`R14-checker-58 ${what}`, (n, attempt) => { const css = `/* ${attempt} */\n${make(n)}`; return () => scanUiContent(css, "a.css", { tier: "all" }); }, 100, 800, 24);
     }
   });
   if (finish() !== 0) return 1;

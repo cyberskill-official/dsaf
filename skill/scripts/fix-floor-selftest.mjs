@@ -3218,7 +3218,7 @@ export function runSelfTest({
           "    opacity: 0.5;",
           "  }",
           "}",
-          ".cta:hover, .cta:focus-visible, .cta:disabled:hover, .cta:hover:not(:disabled), .cta:hover:not([aria-disabled=\"true\"]), .cta:not(:hover) {",
+          ".cta:hover, .cta:focus-visible, .cta:disabled:hover, .cta:hover:not(:disabled), .cta:hover:not([aria-disabled=\"true\"]), .cta-note:not(:hover) {", // .cta:not(:hover) would have the color at rest
           "  border-color: #1d4ed8;",
           "}",
           ".btn-combo:focus:hover {",
@@ -3240,7 +3240,7 @@ export function runSelfTest({
       assert.match(hoverOut, /&:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)::after\s*\{/);
       assert.match(
         hoverOut,
-        /\.cta:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\), \.cta:focus-visible, \.cta:disabled:hover, \.cta:hover:not\(:disabled\), \.cta:hover:not\(\[aria-disabled="true"\]\), \.cta:not\(:hover\)/
+        /\.cta:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\), \.cta:focus-visible, \.cta:disabled:hover, \.cta:hover:not\(:disabled\), \.cta:hover:not\(\[aria-disabled="true"\]\), \.cta-note:not\(:hover\)/
       );
       assert.match(hoverOut, /\.btn-combo:focus:not\(:focus-visible\):hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
       assert.match(hoverOut, /\.btn-combo:focus-visible:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
@@ -5563,6 +5563,19 @@ export function runSelfTest({
         const ctrlPlan = planFloorFixes(c1203CleanCtrl, { dsCss: false });
         assert.equal(ctrlPlan.patchesPlanned, 1, "C12-03 clean control: unrelated unfixable .other must not block .btn");
       }
+    }
+  });
+
+  section("r14-checker-59", () => {
+    // R14-checker-59: a focus style that the element has at rest too gets the ring, and what the rule then holds is clean.
+    for (const [css, isFixed] of [
+      [".x {\n  border: 1px solid var(--a);\n}\n.x:focus {\n  border-color: var(--a);\n  outline: 0;\n}\n", true],
+      [".x.selected,\n.x:focus {\n  border-color: var(--a);\n  outline: 0;\n}\n", true],
+      [".x:hover,\n.x:focus {\n  border-color: var(--a);\n  outline: 0;\n}\n", false],
+    ]) {
+      const { after, reasons } = applyTo("r14-checker-59", { "a.css": css }, { rules: ["no-outline-none-naked"] });
+      assert.equal(/:focus-visible \{ outline: 2px/.test(after["a.css"]), isFixed, `R14-checker-59: ${css}: ${reasons}`);
+      assert.deepEqual(reasons, [], `R14-checker-59: ${css}`);
     }
   });
 

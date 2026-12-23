@@ -916,8 +916,8 @@ function preScanDirectPatchedFvBlocks({
     if (preRawBrs.length === 0 || preRawBrs.some((b) => !isSimpleFocusSelector(b))) continue;
     const preSupp = getBorderSuppression(preEffSel, preBlk);
     if (
-      hasVisibleFocusIndicator(preBlk.body, preEffSel, preSupp) ||
-      (hasAnyBgDeclInBlocks && hasFocusBackgroundIndicator(preBlk.body, preEffSel, blocks, preBlk)) ||
+      hasVisibleFocusIndicator(shownFocusBody(isSelectorSafeForOutlineNone, preBlk, preEffSel), preEffSel, preSupp) ||
+      (hasAnyBgDeclInBlocks && hasFocusBackgroundIndicator(shownFocusBody(isSelectorSafeForOutlineNone, preBlk, preEffSel), preEffSel, blocks, preBlk)) ||
       isSafe(preEffSel, preBlk)
     ) {
       continue;
@@ -1055,6 +1055,9 @@ function extractFocusOverrideBranchInfo(selStr, stripFocusWrappers, normBaseKeyW
   }
   return { hasWildcard, bases, atoms };
 }
+
+/** The declarations of a rule as the check reads them: without those that one of its elements has at rest too. */
+const shownFocusBody = (checker, blk, list) => splitTopLevelCommas(list).map((selector) => checker.bodyOf(blk, selector)).find((body) => body !== blk.body) ?? blk.body;
 
 function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLines, cleanComments, externalCssBlocks = [], opts = {}) {
   const edits = [];
@@ -1372,8 +1375,8 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const effSel = blk.resolvedSelector || blk.selector || "";
     const borderSupp = getCachedBorderSuppression(effSel, blk);
     if (
-      hasVisibleFocusIndicator(blk.body, effSel, borderSupp) ||
-      (hasAnyBgDeclInBlocks && hasFocusBackgroundIndicator(blk.body, effSel, blocks, blk)) ||
+      hasVisibleFocusIndicator(shownFocusBody(isSelectorSafeForOutlineNone, blk, effSel), effSel, borderSupp) ||
+      (hasAnyBgDeclInBlocks && hasFocusBackgroundIndicator(shownFocusBody(isSelectorSafeForOutlineNone, blk, effSel), effSel, blocks, blk)) ||
       isCachedSafeForOutlineNone(effSel, blk)
     ) {
       continue;
@@ -3160,12 +3163,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           preserveBracketQuotes: true,
         });
         const sibToks = sibMasked ? scanTwTokensWithOffsets(sibMasked).map((x) => x.tok) : [];
-        const localAn = analyzeTwHoverDisabledTokens(localToks.map((x) => x.tok));
-        const sibAn = sibToks.length > 0 ? analyzeTwHoverDisabledTokens(sibToks) : { hasDisabled: false, hasHoverGuard: false };
+        const localAn = analyzeTwHoverDisabledTokens(localToks.map((x) => x.tok), sibToks);
+        const sibAn = sibToks.length > 0 ? analyzeTwHoverDisabledTokens(sibToks, localToks.map((x) => x.tok)) : { hasDisabled: false, hasHoverGuard: false };
         if (!(localAn.hasDisabled || sibAn.hasDisabled) || localAn.hasHoverGuard || sibAn.hasHoverGuard) continue;
 
         const unguardedItems = [];
-        for (const item of localToks) {
+        for (const [i, item] of localToks.entries()) {
+          if (!localAn.changedIndexes.has(i)) continue;
           const parts = splitTwTokenParts(item.tok);
           if (!parts.valid || parts.variantCount === 0) continue;
           const varSegs = splitTwColonSegmentsRaw(item.tok.slice(0, Math.max(0, parts.coreStart - 1)));
