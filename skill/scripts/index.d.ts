@@ -395,7 +395,15 @@ export interface AuditResult {
   /** Active findings, Floor first. */
   ciFindings: Finding[];
   truncated?: { total: number; included: number; lists?: Record<string, unknown>; [key: string]: unknown };
-  findingBaselineDiff?: unknown;
+  findingBaselineDiff?: {
+    /** Baseline entries this run cannot judge; absent when there are none. */
+    notJudgedCount?: number;
+    /** Baseline entries whose finding is waived now; absent when there are none. */
+    waivedCount?: number;
+    [key: string]: unknown;
+  };
+  /** The checks made only on request that this run made, apart from those with a section of their own. */
+  optionalChecks?: string[];
   [key: string]: unknown;
 }
 

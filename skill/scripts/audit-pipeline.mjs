@@ -23,7 +23,7 @@ import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./aud
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
-import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig, policyEffect } from "./config.mjs";
 import { noticeUnknownConfigIds, agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
@@ -1632,6 +1632,7 @@ export function runAuditPipeline(optsArg = {}) {
     }
 
     let rtRawFindings = [];
+    let runtimeNeedsReview = [];
     const runtimePages = []; // the pages the browser opened, as their findings name them
     // `allPassed: false` that only says "a target was not analysed" is coverage (exit 3 below), not a failed check:
     // no page failed, no Floor finding, no failed wiring or screenshot diff.
@@ -1657,6 +1658,7 @@ export function runAuditPipeline(optsArg = {}) {
         if (rf.file) rtFileByLabel.set(rf.file, rtFile);
         runtimePages.push(rtFile);
       }
+      if (Array.isArray(runtime.needsReview)) runtimeNeedsReview = runtime.needsReview.map((n) => (rtFileByLabel.has(n?.file) ? { ...n, file: rtFileByLabel.get(n.file) } : n));
       const floorFilesCovered = new Set();
       for (const rtf of runtime.findings || []) {
         if (!rtf || !rtf.ruleId) continue;
@@ -1722,9 +1724,9 @@ export function runAuditPipeline(optsArg = {}) {
         message: regMsg ? regMsg.slice(0, 240) : "Scorecard regression detected against baseline.",
       });
     }
+    const dmRel = designMdReport ? slashPath(relative(target, resolvedDesignMdPath)) : "";
+    const dmFileDisplay = dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport?.file;
     if (designMdReport) {
-      const dmRel = slashPath(relative(target, resolvedDesignMdPath));
-      const dmFileDisplay = dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport.file;
       for (const df of designMdReport.findings || []) {
         rawFindings.push({
           ...df,
@@ -1863,6 +1865,7 @@ export function runAuditPipeline(optsArg = {}) {
     }
     const isGating = (f) => f.scope !== "pre-existing";
 
+    const saysItRan = { optionalChecks: [...(reportUnused ? ["report-unused-ignores"] : []), ...(opts.rtl ? ["rtl"] : [])] };
     let findingBaselineDiff = null;
     let effectiveFindings = rawFindingsWithPersonas;
     if (findingBaselineDoc) {
@@ -1871,7 +1874,21 @@ export function runAuditPipeline(optsArg = {}) {
         crossOsRatchet: Boolean(opts.crossOsRatchet),
         profile: gateProfile,
         ruleSet: opts.ruleSet || cfg?.ruleSet,
-        run: { schema: "dsaf-audit/1", files: allFiles, waivedFindings, scope: normScope, runtime: { pages: runtimePages }, ciFindings: [] },
+        run: {
+          schema: "dsaf-audit/1",
+          files: allFiles,
+          waivedFindings,
+          scope: normScope,
+          ...saysItRan,
+          config: cfg && policyEffect(cfg),
+          designMd: designMdReport && { file: dmFileDisplay },
+          runtime: runtime && { pages: runtimePages, options: runtime.options, needsReview: runtimeNeedsReview },
+          regressionDiff,
+          findingBaselineDiff: true,
+          changedLines: Boolean(changedLineMap),
+          waivers: opts.waivers,
+          ciFindings: rawFindingsWithPersonas,
+        },
         ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath } : {}),
       });
       findingBaselineDiff = {
@@ -2061,6 +2078,7 @@ export function runAuditPipeline(optsArg = {}) {
       ...(cfg ? { config: { path: portableConfigPath(cfg.path, target), hash: cfg.hash || "inline", ...policyEffect(cfg, offKeys.size) } } : {}),
       // Where the waived findings are, for a comparison with a baseline ("waivers.findings" has the reasons of central ones).
       ...(waivedFindings.length > 0 ? { waivedFindings: waivedFindings.map(whereOf) } : {}),
+      ...saysItRan,
       files: opts.maxFindingsInSummary === 0 ? allFiles : hookRes.files,
       unknownValues: hookRes.unknownValues,
       recon: {
@@ -2091,6 +2109,7 @@ export function runAuditPipeline(optsArg = {}) {
             axeLoaded: Boolean(runtime.axeLoaded),
             filesCount: runtime.files?.length ?? 0,
             pages: runtimePages,
+            ...(runtime.options ? { options: runtime.options } : {}),
             computedVarsSampled: runtime.files?.[0]?.computedVars ? Object.keys(runtime.files[0].computedVars).length : 0,
             ...(runtime.slopScore !== undefined ? { slopScore: runtime.slopScore } : {}),
             ...(runtime.craftQuality !== undefined ? { craftQuality: runtime.craftQuality } : {}),
@@ -2107,7 +2126,7 @@ export function runAuditPipeline(optsArg = {}) {
             ...(runtime.lighthouse !== undefined ? { lighthouse: runtime.lighthouse } : {}),
             ...(runtimeCoverageStatus ? { coverageStatus: runtimeCoverageStatus } : {}),
             unanalysedTargets: runtimeUnanalysed,
-            needsReview: Array.isArray(runtime.needsReview) ? runtime.needsReview : [],
+            needsReview: runtimeNeedsReview,
           }
         : null,
       figmaDiff: figmaDiff
@@ -2126,10 +2145,7 @@ export function runAuditPipeline(optsArg = {}) {
         : null,
       designMd: designMdReport
         ? {
-            file: (() => {
-              const dmRel = slashPath(relative(target, resolvedDesignMdPath));
-              return dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport.file;
-            })(),
+            file: dmFileDisplay,
             format: designMdReport.designMdFormat,
             passed: designMdReport.passed,
             name: designMdReport.metadata?.name || null,
@@ -2235,7 +2251,7 @@ export function writeFindingsNdjson(absPath, findings, guardRoots = null) {
 }
 
 /** What identifies a finding: its rule and its place. */
-const whereOf = (f) => Object.fromEntries(["ruleId", "tier", "file", "line", "column", "engine", "selector", "url", "route", "storyId", "component"].filter((k) => f[k] !== undefined && f[k] !== null).map((k) => [k, f[k]]));
+const whereOf = (f) => Object.fromEntries(["ruleId", "tier", "file", "line", "column", "engine", "selector", "url", "route", "storyId", "component", "pattern", "kind", "tell", "dimension", "category", "label", "visibleLabel", "accessibleName"].filter((k) => f[k] !== undefined && f[k] !== null).map((k) => [k, f[k]]));
 
 // C3: a serialized summary carries at most `cap` findings (they are sorted Floor first) and says so in `truncated`.
 // At or below the cap the summary object is returned untouched, so small runs serialize byte for byte as before.
@@ -2390,15 +2406,6 @@ export function renderCheckSummary(summary) {
   // Every line is one log line: a file name, rule id or persona id from the repository must not start a line of its own
   // (GitHub workflow commands) or carry a terminal sequence.
   return lines.map(escCtl).join("\n") + "\n";
-}
-
-/** What a config takes out of the gate, for `config` in dsaf-audit/1; {} when it takes nothing out. */
-function policyEffect(cfg, removed) {
-  const rulesOff = Object.keys(cfg.rules || {}).filter((id) => cfg.rules[id] === "off").sort();
-  return {
-    ...(rulesOff.length > 0 ? { rulesOff, offFindingsCount: removed } : {}),
-    ...(cfg.ignores?.length > 0 ? { ignoreGlobs: cfg.ignores.length } : {}),
-  };
 }
 
 /** The one line that says what the project's policy took out of this result, or null when it took out nothing. */

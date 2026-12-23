@@ -19,6 +19,11 @@
     "unusedIgnores"
   ],
   "properties": {
+    "optionalChecks": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["report-unused-ignores", "rtl"] },
+      "description": "Optional. The checks made only on request that this run made."
+    },
     "schema": {
       "const": "dsaf-hook/1"
     },

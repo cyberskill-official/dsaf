@@ -4,6 +4,7 @@
   "tier": "all",
   "passed": false,
   "profile": "wcag22-aa",
+  "optionalChecks": [],
   "coverageStatus": "complete",
   "files": {
     "discovered": 1,

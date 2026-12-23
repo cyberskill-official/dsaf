@@ -689,13 +689,21 @@ function cmpCodePoint(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-const isBrowserFinding = (f) => f.engine === "axe" || f.engine === "dsaf"; // only audit-runtime.mjs sets `engine`
+const BROWSER_RULE_RE = /^(?:axe\/|dsaf\/(?:runtime|craft|multipage|slop|brand)-)/i;
+// audit-runtime.mjs sets `engine` for the rules that it shares with the file scan.
+const isBrowserFinding = (f) => f.engine === "axe" || f.engine === "dsaf" || BROWSER_RULE_RE.test(String(f.ruleId ?? ""));
+
+/** What a browser finding is about: its selector, or the name that its probe gives the element or the pattern. */
+function browserElementOf(f) {
+  const names = [f.pattern, f.kind, f.tell, f.dimension, f.category, f.label, f.visibleLabel, f.accessibleName].filter((v) => typeof v === "string" && v.trim());
+  return f.selector || names.join(" ") || /'([^']+)'|"([^"]+)"/.exec(String(f.message ?? ""))?.[0] || "";
+}
 
 /**
  * Build v2 identity records (`{ ruleId, tier, file, snippetHash, occurrence, preciseHash?, browser? }` + the source
- * `finding`). `waived`: the list holds waived findings.
+ * `finding`). `waived`: the list holds waived findings. `browser`: the options of the browser audit they come from.
  */
-function buildV2Records(list, repoRoot, { waived = false } = {}) {
+function buildV2Records(list, repoRoot, { waived = false, browser = [] } = {}) {
   const rootReal = repoRoot ? safeResolveReal(repoRoot) : null;
   const sources = new Map();
   const loadSource = (rel) => {
@@ -745,13 +753,14 @@ function buildV2Records(list, repoRoot, { waived = false } = {}) {
     let file;
     let snippet;
     let precise = "";
-    let legacyLineOne = "";
+    let legacyLineOne = null;
     // The browser audit names the element, not a source line: its findings on a local page all say line 1.
     const isPageFile = !isRuntime && isBrowserFinding(finding);
     if (isRuntime) {
       // Runtime findings have no source line: the selector stands in for the snippet, the route/component for the file.
       file = extractComponentOrRoute(fileIsUrl && !hasStr(finding.url) ? { ...finding, url: rawFile } : finding, rel, repoRoot);
-      snippet = normalizeSnippet(finding.selector ?? finding.storyId ?? "");
+      legacyLineOne = normalizeSnippet(finding.selector ?? finding.storyId ?? "");
+      snippet = finding.selector ? legacyLineOne : normalizeSnippet(`${finding.storyId ?? ""} ${browserElementOf(finding)}`);
     } else {
       file = isAbsolute(rel) || /^[A-Za-z]:\//.test(rel) ? posix.basename(rel) : rel; // never store absolute paths
       const src = Number.isInteger(finding.line) && finding.line > 0 ? loadSource(rel) : null;
@@ -762,10 +771,10 @@ function buildV2Records(list, repoRoot, { waived = false } = {}) {
       snippet = waivedLine || info?.snippet || normalizeSnippet(extractNormalizedFindingValue(finding, false));
       if (src && Number.isInteger(finding.column) && finding.column >= 1) precise = preciseSnippetAt(src, finding.line, finding.column);
       // Token rules reported line 1 of a JSON token file until they got real lines: an entry written then hashes line 1.
-      if (src && hasLegacyLineOneKey(finding)) legacyLineOne = lineInfoAt(src, 1)?.snippet ?? "";
+      if (src && hasLegacyLineOneKey(finding)) legacyLineOne = lineInfoAt(src, 1)?.snippet || null;
       if (isPageFile) {
         legacyLineOne = snippet; // what an entry of an earlier release holds
-        snippet = normalizeSnippet(finding.selector ?? "");
+        snippet = normalizeSnippet(browserElementOf(finding));
         precise = "";
       }
     }
@@ -775,8 +784,8 @@ function buildV2Records(list, repoRoot, { waived = false } = {}) {
     seen.set(seenKey, occurrence + 1);
     // `occurrence` counts within the line hash only; precise matching is by bucket count, so it needs no index of its own.
     const preciseHash = precise ? hash16(precise) : undefined;
-    const legacyHash = legacyLineOne ? hash16(legacyLineOne) : undefined;
-    return { ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(legacyHash ? { legacyHash } : {}), ...(isRuntime || isPageFile ? { browser: true } : {}), finding };
+    const legacyHash = legacyLineOne !== null && legacyLineOne !== snippet ? hash16(legacyLineOne) : undefined;
+    return { ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(legacyHash ? { legacyHash } : {}), ...(isRuntime || isPageFile ? { browser } : {}), finding };
   });
 }
 
@@ -913,10 +922,11 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
       return { ...e, occurrence: seen.get(key) };
     });
   };
-  const entries = sorted([...buildV2Records(list, opts.repoRoot), ...keep.entries]);
+  const browser = browserOptionsOf(run);
+  const entries = sorted([...buildV2Records(list, opts.repoRoot, { browser }), ...keep.entries]);
   const waived =
     keep.waived || keep.waivedFindings
-      ? sorted([...buildV2Records(keep.waivedFindings || [], opts.repoRoot, { waived: true }), ...(keep.waived || [])])
+      ? sorted([...buildV2Records(keep.waivedFindings || [], opts.repoRoot, { waived: true, browser }), ...(keep.waived || [])])
       : null;
   const profile =
     typeof opts.profile === "string" && opts.profile.trim()
@@ -974,11 +984,29 @@ function waivedOf(report) {
   return report.schema === "dsaf-audit/1" && report.ciGate?.waived === 0 ? [] : null;
 }
 
+const runtimeOf = (report) => (report?.schema === "dsaf-runtime/2" ? report : isPlainObject(report?.runtime) ? report.runtime : null);
+/** The browser and the opt-in checks of the browser audit in a report; undefined when it does not say. */
+const browserOptionsOf = (report) => (Array.isArray(runtimeOf(report)?.options) ? runtimeOf(report).options.map(String) : undefined);
+
+// The checks outside the browser audit that a run makes only on request, and where its report says that it did.
+const ON_REQUEST = [
+  [/^dsaf\/design-md-/, /\.md$/i, (doc, file) => doc.designMd?.file === file],
+  [/^dsaf\/regression-detected$/, null, (doc) => doc.regressionDiff],
+  [/^dsaf\/new-drift-finding$/, null, (doc) => doc.findingBaselineDiff],
+  [/^dsaf\/policy-changed$/, null, (doc) => doc.changedLines],
+  [/^dsaf\/unused-ignore$/, null, (doc) => doc.optionalChecks?.includes("report-unused-ignores")],
+  // Without --rtl the rule still runs where the project or the file shows that it is used right to left.
+  [/^dsaf\/no-physical-properties$/, null, (doc, _file, found) => doc.optionalChecks?.includes("rtl") || found.has("dsaf/no-physical-properties")],
+  [null, /(?:^|\/)\.dsaf\/waivers\.json$/, (doc) => doc.waivers],
+];
+
 /**
  * What a run can say about a baseline entry that no finding at its own place claims. An entry stands for one finding:
  *   "free"      the finding is gone: its file was judged and has no such finding, or the file no longer exists.
  *   "unjudged"  the run cannot tell: the file is outside --scope, left out by "ignores" or a default exclusion, or was not
- *               analysed; the page was not opened; or the report covers only part of the findings.
+ *               analysed; the page was not opened; the report covers only part of the findings; or the run did not look
+ *               for the rule (off in the config, a custom rule it does not have, a check nobody asked for). A profile or
+ *               a rule set only moves a finding to another tier, so the finding is still there and keeps its entry.
  * Only a free entry may answer for a finding at another place, is reported as resolved, and is pruned. A bare list of
  * findings (no report around it) counts as complete. `text` names the files that make the run incomplete (null when there
  * are none: the policy "failOnUnanalysed": false accepts files skipped for size or content, never a failed file).
@@ -1004,12 +1032,29 @@ function entryStates(report, root) {
     (isHook && Boolean(doc.changed)) ||
     (isAudit && !waivedOf(doc));
   const seen = new Set(partial ? extractFindingsList(doc).map((f) => normalizeRelPosixPath(findingFileOf(f), root)) : []);
-  // A report of one scan does not judge the rules of the others: the file scan reports no token rules, the browser audit
-  // only its own.
-  const reports = ({ ruleId, tier }) =>
-    isHook ? (doc.tier === "all" || !doc.tier || tier === doc.tier) && !LEGACY_RULES.some((r) => r.id === ruleId && !r.evaluatedBy?.includes("file-scan")) : isAudit || doc.schema === undefined;
-  const runtimePages = Array.isArray(doc.runtime?.pages) ? doc.runtime.pages : Array.isArray(doc.files) ? doc.files.map((f) => f?.file) : [];
-  const opened = new Set((runtimePages.length > 0 ? [...runtimePages, "runtime"] : []).filter((p) => typeof p === "string").map((file) => buildV2Records([{ ruleId: "page", engine: "dsaf", file }], root)[0].file));
+  const found = new Set([...(isReport ? extractFindingsList(doc) : []), ...(waivedOf(doc) || [])].map((f) => String(f?.ruleId ?? "").toLowerCase()));
+  const rulesOff = new Set((doc.config?.rulesOff || []).map((id) => String(id).toLowerCase()));
+  // Whether the run looked for a rule of the file, token and repository scans. A report of one scan does not speak for the
+  // others, and a file scan of one tier does not list a finding that a profile moved to another.
+  const lookedFor = ({ ruleId, file }) => {
+    if (doc.schema === undefined) return true;
+    if (!isAudit && !(isHook && (doc.tier ?? "all") === "all")) return false;
+    if (isHook && LEGACY_RULES.some((r) => r.id === ruleId && !r.evaluatedBy?.includes("file-scan") && ruleId !== "dsaf/unused-ignore")) return false;
+    if (doc.config && !Array.isArray(doc.optionalChecks)) return false; // a report of an earlier release: not said which rules were off
+    if (!/^(?:dsaf|axe)\//.test(ruleId) && !(doc.config?.customRules || []).some((id) => String(id).toLowerCase() === ruleId)) return false;
+    const check = ON_REQUEST.find(([rule]) => rule?.test(ruleId)) ?? ON_REQUEST.find(([, path]) => path?.test(file));
+    return !check || Boolean(check[2](doc, file, found));
+  };
+  const runtime = runtimeOf(doc);
+  const pageOf = (file) => buildV2Records([{ ruleId: "page", engine: "dsaf", file }], root)[0].file;
+  const pages = (Array.isArray(runtime?.pages) ? runtime.pages : Array.isArray(runtime?.files) ? runtime.files.map((f) => f?.file) : []).filter((p) => typeof p === "string");
+  const opened = new Set((pages.length > 0 ? [...pages, "runtime"] : []).map(pageOf));
+  const options = browserOptionsOf(doc);
+  // What the browser audit could not decide on a page: "needsReview" names the rule ("axe/*" when axe-core did not run).
+  const undecided = new Set((Array.isArray(runtime?.needsReview) ? runtime.needsReview : []).filter((n) => typeof n?.file === "string").map((n) => `${pageOf(n.file)}\0${String(n.ruleId).toLowerCase()}`));
+  // An entry holds the browser and the opt-in checks of the run that found it: a run without them does not judge it.
+  const browserJudged = ({ ruleId, file, browser }) =>
+    opened.has(file) && Array.isArray(browser) && browser.every((o) => options?.includes(o)) && !undecided.has(`${file}\0${ruleId}`) && !(ruleId.startsWith("axe/") && undecided.has(`${file}\0axe/*`));
   const isGone = (file) => {
     if (!root) return false;
     try {
@@ -1036,12 +1081,15 @@ function entryStates(report, root) {
         : pagesFailed.length > 0
         ? `${pagesFailed.length} page(s) could not be opened: ${pagesFailed.slice(0, 10).map((x) => x.path).join(", ")}`
         : null,
-    stateOf: ({ file, ruleId, tier, browser }) => {
+    stateOf: (entry) => {
+      const { file, ruleId, browser } = entry;
       if (!isReport) return "free";
-      if (browser || file.startsWith("/") || /^(?:axe\/|dsaf\/(?:runtime|craft|multipage)-)/.test(ruleId)) {
-        return opened.has(file) || (!file.startsWith("/") && /\.\w+$/.test(file) && isGone(file)) ? "free" : "unjudged";
+      const isBrowser = browser || file.startsWith("/") || BROWSER_RULE_RE.test(ruleId);
+      if (rulesOff.has(ruleId) || !(isBrowser ? browserJudged(entry) : lookedFor(entry))) {
+        const isFile = isBrowser ? !file.startsWith("/") && /\.\w+$/.test(file) : ruleId !== "dsaf/regression-detected"; // that one names a report
+        return isFile && isGone(file) ? "free" : "unjudged";
       }
-      if (!reports({ ruleId, tier })) return isGone(file) ? "free" : "unjudged";
+      if (isBrowser) return "free";
       if (!fileStates.has(file)) fileStates.set(file, stateOfFile(file));
       return fileStates.get(file);
     },
@@ -1140,10 +1188,10 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const items = baselineDoc.entries.map(toItem);
   const waivedItems = !isV1 && Array.isArray(baselineDoc.waived) ? baselineDoc.waived.map(toItem) : null;
   const isFree = (item) => {
-    const { key, file, ruleId, tier, browser } = item.entry;
+    const { key, file, ruleId, browser } = item.entry;
     const [keyFile, , keyRule] = isV1 ? key.split("::") : [];
     const rule = isV1 ? /(?:^|::)((?:axe|dsaf)\/[^:]+)/.exec(key)?.[1] ?? keyRule ?? "" : ruleId.trim().toLowerCase();
-    return states.stateOf({ file: String(file ?? keyFile ?? ""), ruleId: rule, tier, browser }) === "free";
+    return states.stateOf({ file: String(file ?? keyFile ?? ""), ruleId: rule, browser }) === "free";
   };
   // A count match: each finding of `list` without an entry takes an unused one of `from` with its identity, first by the
   // hash of its declaration or tag (absent in old baselines), then by that of its line. `atOwnPlace`: of its path only.
@@ -1721,6 +1769,7 @@ async function main() {
           repoRoot,
           rootDir: absTarget,
           outLabel: outFlag,
+          run: findingsInput,
           allowIncrease: true, // kept findings are a subset of the old baseline by construction
           keep: { entries: [...kept.entries, ...(pDiff.waivedEntries ?? [])], waived: kept.waived, waivedFindings: pDiff.rewrite.waivedFindings },
           profile: resolvedProfile,

@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig, policyEffect, withLockSources } from "./config.mjs";
 import { parseJobs, startWorkers, workerCount } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { attrsOf, declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
@@ -32764,7 +32764,7 @@ function main() {
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (formatFileKindSummary(coverage)) console.error(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);
   } else if (flags.json) {
-    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
+    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: portableConfigPath(cfg.path, absTarget), hash: cfg.hash, ...policyEffect(cfg) } } : {}), optionalChecks: [...(flags.reportUnusedIgnores ? ["report-unused-ignores"] : []), ...(flags.rtl ? ["rtl"] : [])], coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
   } else {
     console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${displayCounts.floor} reflex=${displayCounts.reflex} waived=${displayCounts.waived} unusedIgnores=${displayCounts.unusedIgnores}`);
     console.log(`DSAF_HOOK_WAIVERS: waived=${displayWaivers.waived} expired=${displayWaivers.expired} expiringWithin30Days=${displayWaivers.expiringSoon}`);

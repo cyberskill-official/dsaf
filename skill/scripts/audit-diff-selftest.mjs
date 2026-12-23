@@ -1564,7 +1564,7 @@ export function runSelfTest({
       put("page.html", page);
       put("pay.html", page);
       const at = (file, selector, more) => ({ ruleId: "axe/color-contrast", tier: "floor", engine: "axe", file, line: 1, selector, message: "low contrast", ...more });
-      const opened = (pages, list) => ({ schema: "dsaf-audit/1", files: {}, ciGate: { waived: 0 }, runtime: { pages }, ciFindings: list });
+      const opened = (pages, list, more) => ({ schema: "dsaf-audit/1", files: {}, ciGate: { waived: 0 }, optionalChecks: [], runtime: { pages, options: ["chromium"], ...more }, ciFindings: list });
       const seenBefore = writeFindingBaseline(opened(["page.html"], [at("page.html", ".old")]), join(dir, "browser.json"), { repoRoot: dir });
       const news = (report, doc) => diffFindingsAgainstBaseline(report, doc, { repoRoot: dir, warnMismatch: false });
       const count = (d) => [d.newCount, d.baselinedCount, d.movedCount, d.resolvedCount, d.notJudgedCount ?? 0];
@@ -1575,12 +1575,86 @@ export function runSelfTest({
       assert.deepEqual(count(news(opened(["page.html", "pay.html"], [at("pay.html", ".old")]), seenBefore)), [0, 1, 1, 0, 0], "R14-gate-54: control: the element went to another page");
       assert.deepEqual(count(news(opened([], []), seenBefore)), [0, 0, 0, 0, 1], "R14-gate-54: a run without a browser does not resolve it");
       // an entry of an earlier release: it matches on its own page only, and the result says so
-      const { snippetHash } = writeFindingBaseline([{ ...at("page.html"), engine: undefined }], join(dir, "line.json"), { repoRoot: dir }).entries[0];
+      const { snippetHash } = writeFindingBaseline([{ ...at("page.html"), ruleId: "dsaf/hardcoded-color", engine: undefined }], join(dir, "line.json"), { repoRoot: dir }).entries[0];
       const oldDoc = { ...seenBefore, waived: undefined, entries: [{ ruleId: "axe/color-contrast", tier: "floor", file: "page.html", snippetHash, occurrence: 0 }] };
       assert.deepEqual([asBefore, pay].map((r) => count(news(r, oldDoc))), [[0, 1, 0, 0, 0], [1, 0, 0, 0, 1]], "R14-gate-54: old entry");
       assert.match(news(asBefore, oldDoc).notice, /name the page but not the element/);
       assert.equal(count(news(opened(["page.html"], [at("page.html", ".old"), at("page.html", ".terms")]), oldDoc))[0], 1, "R14-gate-54: one old entry, one finding");
       assert.equal(news(asBefore, seenBefore).notice, undefined);
+
+      // R14-gate-56: a check that the run did not make, a rule that is off, and a page the browser could not decide on: the
+      // entry stays, and answers for nothing else.
+      const probe = (label, more) => ({ ruleId: "dsaf/runtime-disabled-hover", tier: "floor", file: "page.html", line: 1, label, message: `Disabled control button("${label}") mutates paint.`, ...more });
+      const zoomed = (label) => ({ ruleId: "dsaf/runtime-zoom-200-clip", tier: "floor", file: "page.html", line: 1, message: `200% zoom clipped text container '${label}'.` });
+      for (const make of [probe, zoomed]) {
+        const doc = writeFindingBaseline(opened(["page.html"], [make("Pay")]), join(dir, "label.json"), { repoRoot: dir, allowIncrease: true });
+        assert.deepEqual([make("Pay"), make("Cancel")].map((f) => count(news(opened(["page.html"], [f]), doc))), [[0, 1, 0, 0, 0], [1, 0, 0, 1, 0]], "R14-gate-56: a probe names the element without a selector");
+      }
+      const zero = writeFindingBaseline(opened(["page.html"], [at("page.html", ".old")], { options: ["chromium", "zero-js"] }), join(dir, "zero.json"), { repoRoot: dir });
+      const both = ["page.html", "pay.html"];
+      for (const [more, copyIsNew] of [
+        [{ options: ["chromium", "zero-js"] }, 0],
+        [{ options: ["chromium"] }, 1],
+        [{ options: ["firefox", "zero-js"] }, 1],
+        [{ options: undefined }, 1],
+        [{ options: ["chromium", "zero-js"], needsReview: [{ ruleId: "axe/*", file: "page.html", message: "axe-core did not run" }] }, 1],
+        [{ options: ["chromium", "zero-js"], needsReview: [{ ruleId: "axe/*", file: "pay.html", message: "axe-core did not run" }] }, 0],
+      ]) {
+        const [fixed, copied] = [[], [at("pay.html", ".old")]].map((list) => news(opened(both, list, more), zero));
+        assert.deepEqual([fixed.resolvedCount, fixed.notJudgedCount ?? 0, copied.newCount], [1 - copyIsNew, copyIsNew, copyIsNew], `R14-gate-56 ${JSON.stringify(more)}`);
+      }
+
+      put("DESIGN.md", "# x\n"), mkdirSync(join(dir, ".dsaf"), { recursive: true }), put(".dsaf/waivers.json", "{}"), put("a.css", ".a { left: 0; }\n");
+      const f56 = (ruleId, file, more) => ({ ruleId, tier: "reflex", file, line: 1, message: "m", ...more });
+      const ran = {
+        designMd: { file: "DESIGN.md" },
+        regressionDiff: { passed: true },
+        findingBaselineDiff: { newCount: 0 },
+        changedLines: { base: "main" },
+        optionalChecks: ["report-unused-ignores", "rtl"],
+        waivers: { waived: 0 },
+        config: { customRules: ["acme/no-px"] },
+      };
+      const cases = {
+        designMd: f56("dsaf/design-md-contrast-fail", "DESIGN.md"),
+        regressionDiff: f56("dsaf/regression-detected", "audit-diff.md"),
+        findingBaselineDiff: f56("dsaf/new-drift-finding", "a.css"),
+        changedLines: f56("dsaf/policy-changed", ".dsaf/waivers.json"),
+        optionalChecks: f56("dsaf/unused-ignore", "a.css"),
+        waivers: f56("dsaf/waiver-expired", ".dsaf/waivers.json"),
+        config: f56("acme/no-px", "a.css"),
+      };
+      const report56 = (more, list = []) => ({ schema: "dsaf-audit/1", files: {}, ciGate: { waived: 0 }, optionalChecks: [], ...more, ciFindings: list });
+      const base56 = writeFindingBaseline(report56(ran, Object.values(cases)), join(dir, "asked.json"), { repoRoot: dir });
+      assert.equal(news(report56(ran), base56).resolvedCount, 7, "R14-gate-56: control: the run made every check");
+      assert.equal(news(report56({ ...ran, designMd: { file: "docs/DESIGN.md" } }), base56).notJudgedCount, 1, "R14-gate-56: another DESIGN.md");
+      for (const [key, finding] of Object.entries(cases)) {
+        const d = news(report56({ ...ran, [key]: key === "optionalChecks" ? [] : undefined }), base56);
+        assert.deepEqual([d.resolvedCount, d.notJudgedEntries.map((e) => e.ruleId)], [6, [finding.ruleId]], `R14-gate-56 ${key}`);
+      }
+      // off in the config, a file scan of one tier (a profile can have moved the finding to another), and a report of an
+      // earlier release that has a config but does not say what is off in it
+      const color = f56("dsaf/hardcoded-color", "a.css");
+      const colorBase = writeFindingBaseline(report56({}, [color]), join(dir, "color.json"), { repoRoot: dir });
+      const hook = (tier) => ({ schema: "dsaf-hook/1", tier, files: {}, optionalChecks: [], waived: [], active: [] });
+      for (const [report, judged] of [
+        [report56({}), 1],
+        [report56({ profile: "strict", ruleSet: "2026.12" }), 1],
+        [report56({ config: { rulesOff: ["dsaf/hardcoded-color"] } }), 0],
+        [report56({ config: { hash: "x" }, optionalChecks: undefined }), 0],
+        [hook("all"), 1],
+        [hook("floor"), 0],
+        [{ schema: "dsaf-runtime/2", files: [{ file: "page.html" }], options: ["chromium"], findings: [] }, 0],
+      ]) {
+        const d = news(report, colorBase);
+        assert.deepEqual([d.resolvedCount, d.notJudgedCount ?? 0], [judged, 1 - judged], `R14-gate-56 ${JSON.stringify(report)}`);
+      }
+      // write and prune keep them too
+      put(".dsaf/baseline.json", JSON.stringify(base56));
+      put("report.json", JSON.stringify(report56({})));
+      assert.equal(JSON.parse(prune("--findings", report, "--json").stdout).notAnalysedCount, 7, "R14-gate-56: prune");
+      assert.equal(run("write", dir, "--findings", report).status, 0);
+      assert.equal(filesIn().length, 7, "R14-gate-56: write");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

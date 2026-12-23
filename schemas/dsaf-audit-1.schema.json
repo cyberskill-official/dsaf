@@ -319,7 +319,8 @@
         "hash": { "type": "string" },
         "rulesOff": { "type": "array", "items": { "type": "string" }, "description": "Optional. Rule ids the config sets to \"off\"." },
         "offFindingsCount": { "type": "integer", "minimum": 0, "description": "Optional, with rulesOff. Findings removed because their rule is off. Each is counted once." },
-        "ignoreGlobs": { "type": "integer", "minimum": 1, "description": "Optional. Number of \"ignores\" globs in force; files.ignoredCount says how many paths they left out." }
+        "ignoreGlobs": { "type": "integer", "minimum": 1, "description": "Optional. Number of \"ignores\" globs in force; files.ignoredCount says how many paths they left out." },
+        "customRules": { "type": "array", "items": { "type": "string" }, "description": "Optional. Ids of the custom rules that the config declares." }
       }
     },
     "scope": {
@@ -820,7 +821,27 @@
         }
       }
     },
-    "runtime": {},
+    "runtime": {
+      "type": ["object", "null"],
+      "description": "The browser audit; null when it did not run.",
+      "properties": {
+        "pages": { "type": "array", "items": { "type": "string" }, "description": "The pages that were opened, as the findings name them in `file`." },
+        "options": { "type": "array", "items": { "type": "string" }, "description": "The browser (`chromium`, `firefox`, `webkit`, or `cdp` for an attached tab), then the checks made only on request, such as `zero-js`." }
+      }
+    },
+    "findingBaselineDiff": {
+      "type": "object",
+      "description": "Optional. Present with --finding-baseline: the comparison, as in dsaf-baseline-diff/1.",
+      "properties": {
+        "notJudgedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries this run cannot judge. They are neither resolved nor matched to a finding elsewhere." },
+        "waivedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries whose finding is waived now." }
+      }
+    },
+    "optionalChecks": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["report-unused-ignores", "rtl"] },
+      "description": "The checks made only on request that this run made, apart from those with a section of their own (`designMd`, `runtime`, `regressionDiff`, `changedLines`)."
+    },
     "figmaDiff": {},
     "designMd": {
       "type": [

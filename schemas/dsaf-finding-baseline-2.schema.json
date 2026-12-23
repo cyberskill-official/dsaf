@@ -103,8 +103,9 @@
             "type": "number"
           },
           "browser": {
-            "type": "boolean",
-            "description": "Optional. True for a finding of the browser audit: snippetHash is the hash of its selector (or story id), and `file` names the page, route or component."
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional. Present for a finding of the browser audit: the browser and the checks on request of the run that found it (`options` in dsaf-runtime/2). A run without them does not judge the entry. snippetHash is then the hash of the selector, or of the name that the check gives the element, and `file` names the page, route or component."
           },
           "preciseHash": {
             "type": "string",
@@ -118,7 +119,16 @@
       "description": "Optional. The findings that were waived when the baseline was written, with the fields of an entry. They are not accepted findings: they tell a comparison which waived findings have no entry. Absent when the input did not list its waived findings.",
       "items": {
         "type": "object",
-        "required": ["ruleId", "tier", "file", "snippetHash", "occurrence"]
+        "required": ["ruleId", "tier", "file", "snippetHash", "occurrence"],
+        "properties": {
+          "ruleId": { "type": "string" },
+          "tier": { "type": "string", "enum": ["floor", "reflex", "finish"] },
+          "file": { "type": "string" },
+          "snippetHash": { "type": "string" },
+          "occurrence": { "type": "number" },
+          "preciseHash": { "type": "string" },
+          "browser": { "type": "array", "items": { "type": "string" } }
+        }
       }
     }
   },

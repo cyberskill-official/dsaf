@@ -983,6 +983,16 @@ export function isDsafGeneratedFile(absPath, options = {}) {
   return classifyDsafGeneratedFile(absPath, options) !== null;
 }
 
+/** What a config takes out of the gate, for `config` in dsaf-audit/1; {} when it takes nothing out. */
+export function policyEffect(cfg, removed) {
+  const rulesOff = Object.keys(cfg.rules || {}).filter((id) => cfg.rules[id] === "off").sort();
+  return {
+    ...(rulesOff.length > 0 ? { rulesOff, ...(removed === undefined ? {} : { offFindingsCount: removed }) } : {}),
+    ...(cfg.ignores?.length > 0 ? { ignoreGlobs: cfg.ignores.length } : {}),
+    ...(cfg.customRules?.length > 0 ? { customRules: cfg.customRules.map((r) => r.id) } : {}),
+  };
+}
+
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
 export function applyConfigRules(findings, config, onOff = null) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;

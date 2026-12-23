@@ -3636,6 +3636,28 @@ function selfTestBaseView(root, runAuditPipeline) {
   const tokensRun = runAuditPipeline({ target: tokensDir, config: { path: join(tokensDir, "dsaf.config.json"), ignores: ["a/**"] }, findingBaselinePath: tokensBase, failOnNew: true, scopeNew: true });
   assert.deepEqual([tokensRun.passed, tokensRun.files.excluded, tokensRun.findingBaselineDiff.notJudgedCount], [false, ["a/t.tokens.json"], 1], "R14-gate-55");
 
+  // R14-gate-57: the same with real runs: what a run did not look for stays in the baseline.
+  const askedDir = join(root, "asked-for");
+  const physical = ".x { margin-left: 4px; }\n";
+  write(askedDir, { "package.json": "{}", "spec/DESIGN.md": "---\nname: X\ncolors:\n  primary: nope\n---\n# X\n", "a.css": physical, "u.css": "/* dsaf-ignore dsaf/hardcoded-color -- brand color of a partner */\n.u { margin: 0; }\n" });
+  const askedBase = join(root, "asked-for.json");
+  const full57 = { target: askedDir, designMdPath: join(askedDir, "spec", "DESIGN.md"), rtl: true, reportUnusedIgnores: true };
+  const asked = writeFindingBaseline(runAuditPipeline(full57), askedBase, { repoRoot: askedDir, rootDir: root });
+  const askedRules = ["dsaf/design-md-invalid-color", "dsaf/no-physical-properties", "dsaf/unused-ignore"];
+  for (const id of askedRules) assert.ok(asked.entries.some((e) => e.ruleId === id), `R14-gate-57: the baseline has ${id}`);
+  const states57 = (opts) => {
+    const d = runAuditPipeline({ ...opts, findingBaselinePath: askedBase }).findingBaselineDiff;
+    return [d.newCount, d.resolvedBaselineEntries.map((e) => e.ruleId), d.notJudgedCount ?? 0];
+  };
+  const optional57 = asked.entries.filter((e) => askedRules.includes(e.ruleId) || e.file === "spec/DESIGN.md").length;
+  assert.deepEqual(states57(full57), [0, [], 0], "R14-gate-57: control: the same run");
+  assert.deepEqual(states57({ target: askedDir }), [0, [], optional57], "R14-gate-57: a run without these checks");
+  assert.deepEqual(states57({ ...full57, config: { rules: { "dsaf/no-physical-properties": "off" } } }), [0, [], 1], "R14-gate-57: off in the config");
+  assert.deepEqual(states57({ ...full57, profile: "strict", ruleSet: "2026.12" }), [0, [], 0], "R14-gate-57: a profile or a rule set only moves findings");
+  write(askedDir, { "a.css": ".x { margin: 0; }\n" });
+  assert.deepEqual(states57(full57), [0, ["dsaf/no-physical-properties"], 0], "R14-gate-57: control: fixed");
+  assert.deepEqual(runAuditPipeline(full57).optionalChecks, ["report-unused-ignores", "rtl"], "R14-gate-57");
+
   // R14-gate-48: a marker does not exempt the change that brings it, in a moved submodule or under a decomposed name either.
   // In output that git ignores it works as it does without --changed-lines.
   const marked = `<!-- @generated -->\n${page(BAD)}`;

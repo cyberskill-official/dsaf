@@ -14907,6 +14907,11 @@ async function main() {
   const report = {
     schema: "dsaf-runtime/2",
     browser: args.browser,
+    // What this run can find: the browser, and the checks made only on request.
+    options: [
+      isCdpAttached ? "cdp" : args.browser,
+      ...Object.entries({ "zero-js": args.zeroJs, "reflow-400": args.reflow400, "focus-aaa": args.focusAaa, "extended-viewports": args.extendedViewports, brand: args.brand, "theme-toggle": args.themeToggle, actions: args.actions }).filter(([, on]) => on).map(([name]) => name),
+    ],
     axeLoaded: Boolean(axePath),
     cdpAttached: isCdpAttached,
     files: [],

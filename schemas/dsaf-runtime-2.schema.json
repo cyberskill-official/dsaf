@@ -39,6 +39,11 @@
     "axeLoaded": {
       "type": "boolean"
     },
+    "options": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional. The browser (`cdp` for an attached tab), then the checks made only on request: zero-js, reflow-400, focus-aaa, extended-viewports, brand, theme-toggle, actions."
+    },
     "cdpAttached": {
       "type": "boolean"
     },
