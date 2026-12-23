@@ -36,7 +36,7 @@
     "notAnalysedCount": {
       "type": "integer",
       "minimum": 1,
-      "description": "Part of keptCount: entries kept because their file was not analysed in this run. Present only when there are any; the command then exits 3."
+      "description": "Part of keptCount: entries kept because this run did not check their file, page or rule (outside --scope, ignored, not analysed, or a check that was not made). Present only when there are any. The command exits 3 only when a file or page could not be analysed."
     },
     "prunedEntries": {
       "type": "array"
