@@ -9540,7 +9540,7 @@ export function runSelfTest({
   });
 
   section("r14-tokens-71", () => {
-    // R14-tokens-71: a Floor pair that release 2026.12.15 did not have needs a name that says that the text is drawn on
+    // R14-tokens-71: a Floor pair that the last release (6a797cd) did not have needs a name that says that the text is drawn on
     // that fill. These spellings are all of them; all colors are too close, so each pair that counts fails.
     const failing = (names) => {
       const color = { $type: "color" };
