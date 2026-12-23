@@ -350,6 +350,73 @@ export function runSelfTest({
     assert.ok(existsSync(join(project, ".claude/settings.json")));
   });
 
+  section("r14-agent-40", () => {
+    // R14-agent-40: every command finds the hook file of the user in the same place, for each client, with CLAUDE_CONFIG_DIR and
+    // CODEX_HOME set or not, through a linked home, and whatever way the home directory is written.
+    const dir = join(scratch, "r14-chain");
+    mkdirSync(dir);
+    const script = `
+      const [dir, scripts] = process.argv.slice(1);
+      const { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } = await import("node:fs");
+      const { dirname, join } = await import("node:path");
+      const load = (name) => import(new URL(name, scripts));
+      const [{ runSetup }, { installAgentHook }, { runDoctor }, { runUpdate }, { HOOK_FILES }] = await Promise.all(["setup.mjs", "dsaf-hook.mjs", "doctor.mjs", "update.mjs", "lib/config-files.mjs"].map(load));
+      const wrong = [];
+      let n = 0;
+      for (const agent of Object.keys(HOOK_FILES)) for (const isMoved of [false, true]) for (const isLinked of [false, true]) for (const spelled of ["~", ".", "absolute"]) {
+        const base = join(realpathSync(dir), String(n++));
+        const name = [agent, isMoved ? "moved" : "usual", isLinked ? "linked home" : "home", spelled].join(", ");
+        const check = (what, ok, info) => { if (!ok) wrong.push(name + ": " + what + ": " + JSON.stringify(info)); };
+        mkdirSync(join(base, "real/app"), { recursive: true });
+        writeFileSync(join(base, "real/app/package.json"), "{}");
+        const home = join(base, isLinked ? "link" : "real");
+        if (isLinked) symlinkSync(join(base, "real"), home, process.platform === "win32" ? "junction" : "dir");
+        process.env.HOME = process.env.USERPROFILE = home;
+        delete process.env.CLAUDE_CONFIG_DIR;
+        delete process.env.CODEX_HOME;
+        if (isMoved) Object.assign(process.env, { CLAUDE_CONFIG_DIR: join(base, "my claude"), CODEX_HOME: join(base, "codex") });
+        process.chdir(home);
+        const target = { "~": home, ".": ".", absolute: join(base, "real") }[spelled];
+        const usual = join(base, "real", HOOK_FILES[agent]);
+        const file = !isMoved ? usual : agent === "claude" ? join(base, "my claude/settings.json") : agent === "codex" ? join(base, "codex/hooks.json") : usual;
+        const setup = () => runSetup({ targetDir: target, agent, scope: "user", home, withHook: true, noSkill: true, noMcp: true }).ci;
+        const first = setup();
+        check("setup", first.created.length === 1 && existsSync(file) && (file === usual || !existsSync(usual)), first);
+        const bytes = readFileSync(file, "utf8");
+        const second = setup();
+        check("second setup", second.skipped.length === 1 && second.created.length + second.updated.length === 0, second);
+        installAgentHook({ agent, dir: target });
+        check("hook install", readFileSync(file, "utf8") === bytes, file);
+        for (const at of [target, join(base, "real/app")]) {
+          const hook = runDoctor(at, { home, offline: true }).checks.find((c) => c.id === "edit_time_hook");
+          check("doctor", hook.status === "OK" && hook.detail.split(HOOK_FILES[agent].split("/")[1]).length === 2, [at, hook]);
+        }
+        const old = bytes.replace(/dsaf@[0-9.]+/, "dsaf@2020.1.1");
+        writeFileSync(file, old);
+        const opts = { home, offline: true, scope: "project", cachePath: join(base, "cache.json") };
+        const seen = await runUpdate(target, { ...opts, check: true });
+        check("update --check", seen.hooks.length === 1 && seen.hooks[0].status === "outdated", seen.hooks);
+        await runUpdate(target, opts);
+        check("update", old !== bytes && readFileSync(file, "utf8") === bytes, file);
+        // One that cannot be read stops setup before it writes anything.
+        writeFileSync(file, "{ not json");
+        const listed = () => readdirSync(base, { recursive: true }).filter((f) => !/^(?:link)/.test(f)).sort().join();
+        const before = listed();
+        let error = null;
+        try { runSetup({ targetDir: target, agent, scope: "user", home, withHook: true }); } catch (err) { error = err; }
+        check("setup with a broken file", /Invalid JSON/.test(error?.message) && listed() === before, error?.message);
+        // A gone path in the hook of the user is said.
+        writeFileSync(file, bytes.replace(/npx -y @cyberskill[^" ]+ hook/, "node " + join(base, "gone").replaceAll("\\\\", "/") + "/dsaf-hook.mjs"));
+        const hook = runDoctor(join(base, "real/app"), { home, offline: true }).checks.find((c) => c.id === "edit_time_hook");
+        check("doctor, a path that is gone", hook.status === "WARN" && hook.detail.includes("/gone/dsaf-hook.mjs") && hook.fix.endsWith("hook install --agent " + agent + " --dir ~"), hook);
+      }
+      console.log(JSON.stringify({ n, wrong }));
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script, dir, new URL(".", SETUP_MODULE_URL).href], { encoding: "utf8", env: { ...process.env, DSAF_OFFLINE: "1" } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout.trim().split("\n").at(-1)), { n: 36, wrong: [] }, "R14-agent-40");
+  });
+
   section("r43", () => {
     // Round 43 (R42-A1-L3): setup --dry-run text output must say 'would be created'
     const r43DryProj = join(scratch, "r43-dry-proj");

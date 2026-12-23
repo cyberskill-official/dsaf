@@ -14,6 +14,7 @@ import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
+import { addedFindings } from "./lib/added-findings.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
 import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines, TEMPLATE_TAG_RE } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
@@ -917,6 +918,175 @@ export function runSelfTest({
     assert.match(runHookStdin(JSON.stringify({ cwd: dirname(file), hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: file } }), { fileTimeoutMs: 0 }).hookSpecificOutput.additionalContext, /a11y-image-alt/);
     rmSync(file);
     assert.equal(gate("Write", { content: start }).hookSpecificOutput.permissionDecision, "deny");
+  });
+
+  section("r14-agent-37", () => {
+    // R14-agent-37: which old finding a new one continues, the same for every kind of edit: one that is fixed does not excuse one
+    // that is added, and code that moves, is wrapped or gets another name is not new.
+    const dir = join(scratch, "r14-continues");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "package.json"), "{}");
+    const page = (...lines) => `export const P = () => (\n  <main>\n${lines.map((l) => `    ${l}\n`).join("")}  </main>\n);\n`;
+    const [bad, good, other, text] = ['<img src="/a.png" />', '<img src="/a.png" alt="A" />', '<img src="/chart.png" />', "<p>x</p>"];
+    const naked = (sel) => `${sel}:focus { outline: none; }\n`;
+    const css = ".y { color: inherit; }\n";
+    const lines = (sign, s) => s.trimEnd().split("\n").map((l) => sign + l);
+    const answer = (tool, input, options = {}) => runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: tool, tool_input: input }), { gate: "pre-edit", fileTimeoutMs: 0, ...options });
+    for (const [name, before, after, isDenied, options] of [
+      ["one is fixed, another one is added", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text, other) }, true],
+      ["the same, above it", { "P.tsx": page(text, bad) }, { "P.tsx": page(other, text, good) }, true],
+      ["one is fixed, a copy of it is added", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text, bad) }, true],
+      ["one is fixed with another source, and the next one looks more like it", { "P.tsx": page('<img className="hero big" src="/a.png" />') }, { "P.tsx": page('<img src="/a.webp" alt="A" />', '<img className="hero big" src="/b.png" />') }, true],
+      ["one is deleted, another one is added", { "P.tsx": page(bad, text, text) }, { "P.tsx": page(text, text, other) }, true],
+      ["one selector is fixed, another one is added", { "a.css": `${naked(".x")}${css}` }, { "a.css": `.x:focus { outline: 2px solid var(--ring); }\n${css}${naked(".z")}` }, true],
+      ["a declaration goes, another selector gets one", { "a.css": naked(".x") }, { "a.css": `.x:focus { color: inherit; }\n${naked(".z")}` }, true],
+      ["a declaration goes and leaves an empty rule, another selector gets one", { "a.css": naked(".x") }, { "a.css": `.x:focus { }\n${naked(".z")}` }, true],
+      ["one is taken out, another one with the same text in it comes above", { "P.tsx": page("<hr />", '<button className="outline-none">Go</button>') }, { "P.tsx": page('<button className="p-4 outline-none" type="submit">Go</button>', "<hr />") }, true],
+      ["it stands lower", { "P.tsx": page(bad, text) }, { "P.tsx": page(text, bad) }, false],
+      ["it is indented and wrapped", { "P.tsx": page(bad, text) }, { "P.tsx": page("<div>", `  ${bad}`, "</div>", text) }, false],
+      ["its source changes", { "P.tsx": page(bad, text) }, { "P.tsx": page(other, text) }, false],
+      ["a selector gets another name", { "a.css": `${naked(".x")}${css}` }, { "a.css": `${naked(".z")}${css}` }, false],
+      ["a selector gets another name, with others beside it", { "a.css": `${naked(".x")}.x { color: inherit; }\n${naked(".q")}` }, { "a.css": `${naked(".z")}.z { color: inherit; }\n${naked(".q")}` }, false],
+      ["a rule goes into a media query", { "a.css": `${css}${naked(".x")}` }, { "a.css": `${css}@media (min-width: 40rem) {\n  ${naked(".x")}}\n` }, false],
+      ["a clean element is added beside it", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, bad, text) }, false],
+      // The rest of the line of an element is not a part of it.
+      ["it goes to a component of its own", { "P.tsx": page(bad, text) }, { "P.tsx": page("<Pic />", text), "Pic.tsx": `export const Pic = () => ${bad};\n` }, false],
+      ["the same, after a return", { "P.tsx": page('<button className="outline-none">Go</button>') }, { "P.tsx": page("<Go />"), "Go.tsx": 'export function Go() {\n  return <button className="outline-none">Go</button>;\n}\n' }, false],
+      ["it goes, and another one comes in another file", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text), "Pic.tsx": `export const Pic = () => ${other};\n` }, true],
+      ["a comment with a finding moves", { "a/X.jsx": readFileSync(fileURLToPath(new URL("../../tests/rules/a11y-click-events-have-key-events/invalid/eslint-disable-block-floor.jsx", HOOK_MODULE_URL)), "utf8") }, { "a/X.jsx": null, "b/X.jsx": "same" }, false],
+      // An old Reflex finding does not excuse a Floor finding.
+      ["a story becomes a component", { "a/Card.stories.tsx": page(bad), "dsaf.config.json": '{"lowerStoryFloor":true}' }, { "a/Card.stories.tsx": null, "a/Card.tsx": "same" }, true, { tier: "all" }],
+    ]) {
+      const [path] = Object.keys(before);
+      const next = Object.fromEntries(Object.entries(after).map(([p, s]) => [p, s === "same" ? before[path] : s]));
+      for (const [p, s] of Object.entries(before)) {
+        mkdirSync(dirname(join(dir, p)), { recursive: true });
+        writeFileSync(join(dir, p), s);
+      }
+      const patch = Object.entries(next).flatMap(([p, s]) => (s === null ? [`*** Delete File: ${p}`] : before[p] !== undefined ? [`*** Update File: ${p}`, "@@", ...lines("-", before[p]), ...lines("+", s)] : [`*** Add File: ${p}`, ...lines("+", s)]));
+      const answers = { Codex: answer("apply_patch", { command: ["*** Begin Patch", ...patch, "*** End Patch"].join("\n") }, options) };
+      if (Object.keys(next).length === 1) {
+        const file_path = join(dir, path);
+        const edit = { old_string: before[path], new_string: next[path] };
+        Object.assign(answers, { Write: answer("Write", { file_path, content: next[path] }, options), Edit: answer("Edit", { file_path, ...edit }, options), MultiEdit: answer("MultiEdit", { file_path, edits: [edit] }, options) });
+      }
+      for (const [tool, out] of Object.entries(answers)) assert.equal(out.hookSpecificOutput?.permissionDecision === "deny", isDenied, `R14-agent-37: ${tool}: ${name}: ${JSON.stringify(out)}`);
+      rmSync(join(dir, path));
+      if (before["dsaf.config.json"]) rmSync(join(dir, "dsaf.config.json"));
+    }
+
+    // The same for every fixture with a finding, with edits made up from a seed: one that adds nothing adds no finding, and one that
+    // adds a defect adds one, whatever else it fixes. `DSAF_FUZZ_SEED` takes another seed.
+    const seed = Number(process.env.DSAF_FUZZ_SEED ?? 1);
+    let state = seed;
+    const random = (n) => Math.floor(((state = (Math.imul(state, 1103515245) + 12345) >>> 0) / 2 ** 32) * n);
+    const isSheet = (name) => /\.(?:css|scss|less)$/.test(name);
+    const scan = (origin, content) => ({ origin, text: content, findings: runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_input: { file_path: join(dir, origin), content } }), { raw: true, gate: "pre-edit", tier: "all", fileTimeoutMs: 0 }).findings ?? [] });
+    const countOf = (files) => files.flatMap((f) => f.findings).reduce((all, f) => all.set(`${f.ruleId} ${f.tier}`, (all.get(`${f.ruleId} ${f.tier}`) ?? 0) + 1), new Map());
+    const fixtures = fileURLToPath(new URL("../../tests/rules", HOOK_MODULE_URL));
+    const wrong = [];
+    const seen = { nothing: 0, defect: 0 };
+    for (const rule of readdirSync(fixtures)) {
+      const from = join(fixtures, rule, "invalid");
+      for (const name of existsSync(from) ? readdirSync(from).filter((f) => /\.(?:css|scss|less|html|jsx|tsx|vue|svelte|astro|mdx)$/.test(f)) : []) {
+        const source = readFileSync(join(from, name), "utf8");
+        const was = scan(name, source);
+        if (was.findings.length === 0) continue;
+        const rows = source.split("\n");
+        const without = (i) => rows.toSpliced(i, 1).join("\n");
+        const words = [...source.matchAll(/(?:class(?:Name)?="|[{};\s]\.|^\.|const |function )([A-Za-z_][\w-]{2,})/g)].map((m) => m[1]).filter((w) => !/^(?:outline|focus|ring|hover)/.test(w));
+        const word = words[random(words.length)];
+        const element = was.findings.map((f) => f.line - 1).find((i) => /^\s*<([a-z]+)\b[^<>]*(?:>[^<>]*<\/\1>|\/>)\s*$/.test(rows[i] ?? ""));
+        const same = [
+          () => [[name, `\n${source}`]],
+          () => [[name, rows.map((l) => (l ? `    ${l}` : l)).join("\n")]],
+          () => [[name, source.replace(/\r?\n/g, "\r\n")]],
+          () => [[`New${name}`, source]],
+          () => (isSheet(name) ? [[name, `@media (min-width: 1px) {\n${source}\n}`]] : null),
+          () => (word ? [[name, source.replace(new RegExp(`(?<![\\w-])${word}(?![\\w-])`, "g"), "renamed")]] : null),
+          () => (element === undefined ? null : [[name, without(element)], [`New${name}`, `${rows[element].trim()}\n`]]),
+        ];
+        for (const [at, edit] of [random(same.length), 5, 6].map((i) => [i, same[i]()])) {
+          if (!edit) continue;
+          const now = edit.map(([origin, content]) => scan(origin, content));
+          // An edit can take a rule's reason away or give it one, so only the ones that have no more findings than before count.
+          if ([...countOf(now)].some(([k, n]) => n > (countOf([was]).get(k) ?? 0))) continue;
+          seen.nothing++;
+          for (const f of addedFindings(now, [was], isSheet)) wrong.push(`${rule}/${name}: edit ${at} adds nothing, but ${f.ruleId} (line ${f.line}) counts as new`);
+        }
+        // A defect stands somewhere in the file. The edit fixes it, or takes it out, and adds one with the same message elsewhere.
+        const [broken, fixed, added] = isSheet(name)
+          ? [".qa:focus { outline: none; }", ".qa:focus { outline: 2px solid var(--ring); }", ".qb:focus { outline: none; }"]
+          : ['<img src="/qa.png" />', '<img src="/qa.png" alt="A" />', '<img src="/qb.png" />'];
+        const isTheirs = (f) => (isSheet(name) ? f.ruleId === "dsaf/no-outline-none-naked" && /\.q[ab]/.test(f.message) : f.ruleId === "dsaf/a11y-image-alt" && /q[ab]\.png/.test(f.snippet));
+        for (let round = 0; round < 3; round++) {
+          const [i, j] = [random(rows.length + 1), random(rows.length + 1)];
+          const old = scan(name, rows.toSpliced(i, 0, broken).join("\n"));
+          if (!old.findings.some(isTheirs)) continue;
+          const place = j > i ? j + 1 : j;
+          for (const repair of [[fixed], ...(rows.slice(Math.min(i, j), Math.max(i, j)).some((l) => /\w{3}/.test(l)) ? [[]] : [])]) {
+            const now = rows.toSpliced(i, 0, ...repair).toSpliced(repair.length === 1 ? place : j, 0, added).join("\n");
+            const next = scan(name, now);
+            if (!next.findings.some((f) => isTheirs(f) && !old.findings.some((o) => buildFindingKey({ ...o, file: "x" }) === buildFindingKey({ ...f, file: "x" })))) continue;
+            seen.defect++;
+            if (![...addedFindings([next], [old], isSheet)].some(isTheirs)) wrong.push(`${rule}/${name}: the new defect at line ${j + 1} counts as the old one of line ${i + 1} (${repair.length === 1 ? "fixed" : "taken out"})`);
+          }
+        }
+      }
+    }
+    assert.deepEqual(wrong, [], `R14-agent-37: seed ${seed}`);
+    assert.ok(seen.nothing > 500 && seen.defect > 300, JSON.stringify(seen));
+  });
+
+  section("r14-agent-38", () => {
+    // R14-agent-38: an edit of a file that DSAF does not check is let through, whatever is wrong with the path, the options or the config.
+    const dir = join(scratch, "r14-not-checked");
+    mkdirSync(join(dir, "real"), { recursive: true });
+    for (const [rel, content] of [["package.json", "{}"], ["AGENTS.md", "x\n"], ["a.css", ".a { color: inherit; }\n"], ["real/notes.txt", "x\n"]]) writeFileSync(join(dir, rel), content);
+    const linked = trySymlink("AGENTS.md", join(dir, "CLAUDE.md"), "file") && trySymlink(join(dir, "real"), join(dir, "linked"), "dir") && trySymlink("a.css", join(dir, "notes.txt"), "file");
+    const run = (rel, event, options = {}) => {
+      const pre = event === "PreToolUse" || event === "preToolUse";
+      return runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: event, tool_name: "Write", tool_input: { file_path: join(dir, rel), content: "y\n" } }), { gate: pre ? "pre-edit" : "post-edit", ...options });
+    };
+    const patched = (rel) => runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command: `*** Begin Patch\n*** Update File: ${rel}\n@@\n-x\n+y\n*** End Patch` } }));
+    const files = ["AGENTS.md", "new.md", "dsaf.config.json", ...(linked ? ["CLAUDE.md", "linked/notes.txt", "linked/new.md"] : [])];
+    for (const config of ["{}", "{ not json"]) {
+      writeFileSync(join(dir, "dsaf.config.json"), config);
+      for (const rel of files) {
+        for (const event of ["PreToolUse", "PostToolUse", "preToolUse", "postToolUse"]) for (const options of [{}, { configPath: join(dir, "gone.json") }, { ruleSet: "x" }, { dsCss: "gone.css" }]) assert.deepEqual(run(rel, event, options), {}, `R14-agent-38: ${event} ${rel} ${JSON.stringify(options)}`);
+        assert.deepEqual(patched(rel), {}, `R14-agent-38: Codex ${rel}`);
+      }
+    }
+    // Options that the command line refuses.
+    for (const [rel, isSaid] of [["AGENTS.md", false], ["a.css", true]]) {
+      for (const [gate, event] of [["pre-edit", "PreToolUse"], ["post-edit", "PostToolUse"], ["both", "PreToolUse"]]) {
+        for (const bad of [["--rule-set", "x"], ["--sarif", "x"], ["--no-such-option"]]) {
+          const out = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "stdin", "--gate", gate, ...bad], { encoding: "utf8", input: JSON.stringify({ cwd: dir, hook_event_name: event, tool_input: { file_path: join(dir, rel), content: "y" } }) });
+          assert.deepEqual([out.status !== 0 || out.stdout !== "{}"], [isSaid], `R14-agent-38: ${gate} ${rel} ${bad}: ${out.status} ${out.stdout}${out.stderr}`);
+        }
+      }
+    }
+    // The same is still a reason for a file that it checks, and a link counts as the file that it leads to.
+    assert.equal(run("a.css", "PreToolUse").hookSpecificOutput.permissionDecision, "deny");
+    writeFileSync(join(dir, "dsaf.config.json"), "{}");
+    assert.deepEqual(run("a.css", "PreToolUse"), {});
+    if (linked) assert.equal(run("notes.txt", "PreToolUse").hookSpecificOutput.permissionDecision, "deny", "R14-agent-38: a link to a stylesheet");
+  });
+
+  section("r14-agent-39", () => {
+    // R14-agent-39: a hook behind a shell script or `nix-shell --run` is DSAF's, so the install adds no second one and calls none of them dead.
+    const dir = join(scratch, "r14-wrapped");
+    mkdirSync(join(dir, ".claude"), { recursive: true });
+    const pkg = "npx -y @cyberskill/dsaf hook stdin";
+    const wrong = [];
+    for (const command of [`bash scripts/run-in-container.sh node /app/dsaf.mjs hook stdin`, `bash -x scripts/w.sh ${pkg}`, `sh -- scripts/w.sh ${pkg}`, `nix-shell --run "node /app/dsaf.mjs hook stdin"`, `nix-shell -p nodejs --run "${pkg}"`, `nix develop -c bash -c "${pkg}"`]) {
+      const config = `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command }] }] } }, null, 2)}\n`;
+      writeFileSync(join(dir, ".claude/settings.json"), config);
+      installAgentHook({ agent: "claude", dir });
+      if (readFileSync(join(dir, ".claude/settings.json"), "utf8") !== config || deadHookPath(command, dir) !== null) wrong.push(command);
+    }
+    for (const command of [`bash scripts/log.sh "${pkg}"`, `nix-shell --run "echo ${pkg}"`, "bash scripts/other.sh hook stdin"]) if (isDsafHookCmd(command)) wrong.push(command);
+    assert.deepEqual(wrong, [], "R14-agent-39");
   });
 
   section("r14-agent-31", () => {
@@ -9193,7 +9363,7 @@ export function runSelfTest({
         }),
         { tier: "all" }
       );
-      assert.equal(preAllowReflex.hookSpecificOutput?.permissionDecision, "allow");
+      assert.equal(preAllowReflex.hookSpecificOutput?.permissionDecision, undefined, "no decision: \"allow\" would skip the permission prompt of the client");
       assert.match(preAllowReflex.hookSpecificOutput?.additionalContext, /dsaf\/no-useless-hover/);
 
       const preCursorDeny = runHookStdin(
@@ -10158,14 +10328,14 @@ export function runSelfTest({
         assert.throws(() => runHookStdin(r8Payload, { ruleSet: "2026.11" }), /locked/i, "R7-ENG-M1: runHookStdin must enforce locked ruleSet");
         assert.throws(() => runHookStdin(r8Payload, { maxFileBytes: 100 }), /locked/i, "R7-ENG-M1: runHookStdin must enforce locked maxFileSize");
 
-        // R9-ENG-M6 & R9-ENG-M7: early configPath validation on non-UI payload, pre-edit central snippetHash matching proposedContent, and ..bad.css safety
+        // R9-ENG-M6 & R9-ENG-M7: early configPath validation, pre-edit central snippetHash matching proposedContent, and ..bad.css safety
         assert.throws(
-          () => runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "README.md") }, cwd: r8StdinDir }), { configPath: join(r8StdinDir, "missing.config.json") }),
+          () => runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "not-there.css") }, cwd: r8StdinDir }), { configPath: join(r8StdinDir, "missing.config.json") }),
           /Config not found/,
-          "R9-ENG-M6: explicit invalid configPath must throw even for non-UI PostToolUse payloads"
+          "R9-ENG-M6: explicit invalid configPath must throw for PostToolUse payloads"
         );
         const r9PreMissingCfg = runHookStdin(
-          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r8StdinDir, "README.md"), content: "ok" }, cwd: r8StdinDir }),
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r8StdinDir, "ok.css"), content: ".a { color: inherit; }" }, cwd: r8StdinDir }),
           { configPath: join(r8StdinDir, "missing.config.json") }
         );
         assert.equal(r9PreMissingCfg?.hookSpecificOutput?.permissionDecision, "deny", "S3-05/R9-ENG-M6: PreToolUse explicit invalid configPath must deny via emitHookAnalysisError");
@@ -10211,7 +10381,7 @@ export function runSelfTest({
         );
         assert.match(unwaivedDotDot.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R9-ENG-M7: ..bad.css must not be ignored");
 
-        // R10-SEC-H4/M9 & R10-ENG-H6/M3: :is(a) DoS, non-UI locked policy enforcement, oversized pre-edit disk read skip, single-file SARIF .dsaf/waivers.json
+        // R10-SEC-H4/M9 & R10-ENG-H6/M3: :is(a) DoS, locked policy enforcement, oversized pre-edit disk read skip, single-file SARIF .dsaf/waivers.json
         const tIs0 = performance.now();
         const isBranches = expandTopLevelIsWhereBranches(`${":is(a)".repeat(4000)}.btn`);
         assert.ok(Array.isArray(isBranches) && performance.now() - tIs0 < budgetMs(200), "R10-SEC-H4: unclosed :is(a) must stay <200ms");
@@ -10220,14 +10390,14 @@ export function runSelfTest({
         mkdirSync(join(r10HookDir, ".dsaf"), { recursive: true });
         writeFileSync(join(r10HookDir, "dsaf.config.json"), JSON.stringify({ profile: "strict", maxFileSize: 50000, locked: ["profile", "maxFileSize"] }));
         assert.throws(
-          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "README.md") }, cwd: r10HookDir }), { profile: "wcag22-aa" }),
+          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "a.css") }, cwd: r10HookDir }), { profile: "wcag22-aa" }),
           /locked/,
-          "R10-ENG-M3: non-UI hook stdin must still enforce locked profile"
+          "R10-ENG-M3: hook stdin must enforce locked profile"
         );
         assert.throws(
-          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "README.md") }, cwd: r10HookDir }), { maxFileBytes: 123 }),
+          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "a.css") }, cwd: r10HookDir }), { maxFileBytes: 123 }),
           /locked/,
-          "R10-ENG-M3: non-UI hook stdin must still enforce locked maxFileSize"
+          "R10-ENG-M3: hook stdin must enforce locked maxFileSize"
         );
         writeFileSync(join(r10HookDir, "dsaf.config.json"), JSON.stringify({ profile: "strict" }));
         const hugeDiskCss = join(r10HookDir, "huge.css");
@@ -11543,7 +11713,7 @@ export function runSelfTest({
       const u16EditTarget = join(u16Dir, "edit.css");
       writeFileSync(u16EditTarget, utf16Le(".a:focus { outline: none; }\n"));
       const u16EditHook = runHookStdin(
-        JSON.stringify({ hook_event_name: "PreToolUse", cwd: u16Dir, tool_input: { file_path: u16EditTarget, old_string: ".a:focus { outline: none; }", new_string: ".b:focus { outline: none; }" } }),
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: u16Dir, tool_input: { file_path: u16EditTarget, old_string: ".a:focus { outline: none; }", new_string: ".a:focus { outline: none; }\n.b:focus { outline: none; }" } }),
         { tier: "floor" }
       );
       assert.equal(u16EditHook.hookSpecificOutput?.permissionDecision, "deny", "S-81: UTF-16 LE BOM disk file edited cleanly in pre-edit hook");

@@ -22,7 +22,7 @@ import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
-import { jsonTextLike } from "./lib/config-files.mjs";
+import { clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
 import { findDsafHookPinMatches, hookCommandNodes } from "./dsaf-hook.mjs";
 import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -870,13 +870,13 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION, annualLine = n
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_CONFIG_REL_PATHS = [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codex/dsaf-hook.json"];
+const HOOK_CONFIG_REL_PATHS = [...Object.values(HOOK_FILES), ".codex/dsaf-hook.json"];
 
 function collectHookTargets(absTarget) {
   const items = [];
-  for (const rel of HOOK_CONFIG_REL_PATHS) {
-    const full = join(absTarget, rel);
-    if (!assertContainedProjectReadPath(absTarget, full, rel)) continue;
+  for (const file of HOOK_CONFIG_REL_PATHS) {
+    const { path: full, root, label: rel } = clientFile(absTarget, file);
+    if (!assertContainedProjectReadPath(root, full, rel)) continue;
     let lst = null;
     try {
       lst = lstatSync(full);
@@ -900,7 +900,7 @@ function collectHookTargets(absTarget) {
     const pins = hookCommandNodes(parsed).flatMap((node) => findDsafHookPinMatches(node.command).map((m) => m.version));
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
-    items.push({ file: rel, fullPath: full, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
+    items.push({ file: rel, fullPath: full, root, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
   }
   return items;
 }
@@ -1353,7 +1353,7 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
   }
   for (const hk of before.hooks) {
     if (hk.status !== "outdated") continue;
-    assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
+    assertWritableTargetType(hk.fullPath, false, hk.file, hk.root);
     jsonTextLike(readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false }), {}, hk.file); // throws when it cannot be rewritten
   }
   return { personaUpdatePlan, guardrailUpdatePlan, floatingWriteErrors };
@@ -1555,8 +1555,8 @@ export async function runUpdate(targetDir = ".", opts = {}) {
       if (!changed) continue;
       const nextRaw = jsonTextLike(raw, parsed, hk.file);
       if (!dryRun) {
-        assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
-        writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });
+        assertWritableTargetType(hk.fullPath, false, hk.file, hk.root);
+        writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: hk.root });
       }
       updated.push(`${hk.file} (${hk.pinnedOlder.join(",")} -> ${UPDATE_VERSION})`);
     }

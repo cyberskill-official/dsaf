@@ -35,8 +35,8 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { userScopePath } from "./lib/config-files.mjs";
-import { slashPath } from "./lib/fs-safe.mjs";
+import { clientFile, HOOK_FILES } from "./lib/config-files.mjs";
+import { canonPathSimple, slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
 
@@ -1573,7 +1573,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   checks.push(tokCheck);
 
   // 3. Edit-time agent hook
-  // Claude Code also reads hooks from .claude/settings.local.json and the user-scope ~/.claude/settings.json. No client reads
+  // Claude Code also reads hooks from .claude/settings.local.json, and every client the ones of the user. No client reads
   // .codex/dsaf-hook.json. `install`: the arguments of the `hook install` that writes the file.
   const hookCandidates = [
     { label: ".claude/settings.json", agent: "claude", install: "claude --dir ." },
@@ -1584,8 +1584,10 @@ export function runDoctor(targetDir = ".", options = {}) {
   ].map((c) => ({ ...c, abs: join(root, c.label), user: false }));
   if (typeof options.home === "string" && options.home.trim()) {
     const home = resolve(options.home.trim());
-    const abs = userScopePath(home, [".claude", "settings.json"]);
-    hookCandidates.push({ label: abs === join(home, ".claude", "settings.json") ? "~/.claude/settings.json" : "$CLAUDE_CONFIG_DIR/settings.json", agent: "claude", install: "claude --dir ~", abs, user: true });
+    for (const [agent, rel] of [...Object.entries(HOOK_FILES), [null, ".codex/dsaf-hook.json"]]) {
+      const { path: abs, label } = clientFile(home, rel);
+      if (!hookCandidates.some((c) => canonPathSimple(c.abs) === canonPathSimple(abs))) hookCandidates.push({ label: label === rel ? `~/${rel}` : label, agent, install: `${agent ?? "codex"} --dir ~`, abs, user: true });
+    }
   }
   const readUserHookFile = (p) => {
     try {

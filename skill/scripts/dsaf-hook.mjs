@@ -26,7 +26,7 @@ import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { jsonTextLike, stableInstallPath, userScopePath, utf8Bom } from "./lib/config-files.mjs";
+import { clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { allOf, neverBoth, readCondition } from "./lib/render-conditions.mjs";
 import {
@@ -138,8 +138,7 @@ import {
 } from "./lib/source-lexer.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
 import { nameFold, withBaseView } from "./lib/base-view.mjs";
-import { buildFindingKey, normalizeSnippet } from "./audit-diff.mjs";
-import { findingLineSpan } from "./changed-lines.mjs";
+import { addedFindings } from "./lib/added-findings.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
   Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
@@ -11970,6 +11969,7 @@ const COMPANION_UTILITY_RE = /^@utility ([A-Za-z_-][A-Za-z0-9_-]*)$/;
 const COMPANION_DEF_RE = /^(?:\.[A-Za-z0-9_-]+ )?\.([A-Za-z_-][A-Za-z0-9_-]*)(:focus(?:-visible)?)?$/;
 const TW_VISIBLE_INDICATOR_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY}|${TW_SHADOW_VIS_BODY})$`, "i");
 const COMPANION_STYLESHEET_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss"]);
+const isStylesheet = (path) => COMPANION_STYLESHEET_EXTS.has(extname(path).toLowerCase());
 // Caps of the project stylesheet pass of checkTarget: files are taken in path order until one of them is reached.
 export const COMPANION_INDEX_MAX_FILES = 2000;
 export const COMPANION_INDEX_MAX_FILE_BYTES = 1_000_000;
@@ -29345,11 +29345,10 @@ const PATCH_STYLE_USERS_MAX_FILES = 2000;
  * false when the project is too large to look through before `end`.
  */
 function focusStyleUsers(files, isInPatch, cwd, end) {
-  const isSheet = (path) => COMPANION_STYLESHEET_EXTS.has(extname(path).toLowerCase());
   const defsOf = (pick) => {
     const all = new Map();
     for (const [path, file] of files) {
-      if (!isSheet(file.origin) && !isSheet(path)) continue;
+      if (!isStylesheet(file.origin) && !isStylesheet(path)) continue;
       for (const [name, def] of companionDefsOfCssText(file[pick] ?? "")) if (companionDefsCover(def, true)) all.set(name, path);
     }
     return all;
@@ -29372,49 +29371,6 @@ function focusStyleUsers(files, isInPatch, cwd, end) {
     }
   }
   return out;
-}
-
-/** The source text of a finding, for `addedFindings`: its tag or declaration, and the line that starts what is in the tag. */
-function findingSource(lines, f, stylesheet) {
-  const first = lines[f.line - 1];
-  if (first === undefined) return "";
-  if (first.length > 2000) return normalizeSnippet(first.slice(Math.max(0, (f.column ?? 1) - 1)).slice(0, 200)); // minified
-  const [from, to] = findingLineSpan(lines, f.line, { column: f.column, stylesheet });
-  const indent = (line) => line.length - line.trimStart().length;
-  const child = !stylesheet && /[^/]>\s*$/.test(lines[to - 1]) && lines[to]?.trim() && indent(lines[to]) > indent(lines[from - 1]);
-  return normalizeSnippet(lines.slice(from - 1, to + Number(Boolean(child))).join("\n"));
-}
-
-/**
- * The findings of an edit that were not there before, as a Set. `after` and `before`: `{ origin, text, findings }` for each file, with
- * the file it was before the edit in `origin`. A finding is old when it has the same rule, message (line numbers aside) and source
- * text as one from before, in any file, because code moves; or only the same rule and message in its own file. Each old finding
- * answers for one.
- */
-function addedFindings(after, before) {
-  const listOf = (files) =>
-    files.flatMap(({ origin, text, findings }) => {
-      const lines = findings?.length > 0 ? text.split(/\r?\n/) : [];
-      const stylesheet = COMPANION_STYLESHEET_EXTS.has(extname(origin).toLowerCase());
-      return (findings ?? []).map((f) => ({ f, origin, key: buildFindingKey({ ...f, file: "x" }), source: findingSource(lines, f, stylesheet) }));
-    });
-  let [added, old] = [listOf(after), listOf(before)];
-  for (const idOf of [(x) => [x.key, x.source, x.origin], (x) => [x.key, x.source || x.origin], (x) => [x.key, x.origin]]) {
-    const left = new Map();
-    for (const x of old) {
-      const id = JSON.stringify(idOf(x));
-      if (left.has(id)) left.get(id).push(x);
-      else left.set(id, [x]);
-    }
-    const used = new Set();
-    added = added.filter((x) => {
-      const match = left.get(JSON.stringify(idOf(x)))?.pop();
-      if (match) used.add(match);
-      return !match;
-    });
-    old = old.filter((x) => !used.has(x));
-  }
-  return new Set(added.map((x) => x.f));
 }
 
 /**
@@ -29500,7 +29456,8 @@ function runPatchHook(payload, isPreEdit, options) {
     for (const result of results) if (result.res.findings && old.get(result.file.origin)?.res.notChecked) result.res = old.get(result.file.origin).res;
     const added = addedFindings(
       results.map(({ file, res }) => ({ origin: file.origin, text: file.text, findings: res.findings })),
-      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings }))
+      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings })),
+      isStylesheet
     );
     for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => added.has(f));
     return results;
@@ -29551,6 +29508,12 @@ function runPatchHook(payload, isPreEdit, options) {
   return answer(message, isPreEdit && findings.some((f) => f.tier === "floor") ? { permissionDecision: "deny", permissionDecisionReason: message } : {});
 }
 
+/** Is this a kind of file that DSAF checks? Before the edit a link counts as what it leads to too. */
+const isCheckedKind = (path, isPreEdit) => [path, ...(isPreEdit ? [canonicalizePathWithAncestor(path)] : [])].some((p) => UI_EXTS.has(extname(p).toLowerCase()));
+
+/** The path that an edit hook gets for one file: from Claude Code, or from Cursor. */
+const editedPath = (payload) => payload?.tool_input?.file_path || payload?.tool_input?.path || payload?.file_path;
+
 /** `options.raw` (for `runPatchHook`): the result is `{ findings, note }`, `{ notChecked }` or `{}` instead of an answer to the client. */
 export function runHookStdin(rawStdin, options = {}) {
   const startedAt = performance.now();
@@ -29575,7 +29538,7 @@ export function runHookStdin(rawStdin, options = {}) {
     const rel = relative(canonCwd, canonTarget);
     return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
   };
-  const rawFilePath = payload?.tool_input?.file_path || payload?.tool_input?.path || payload?.file_path;
+  const rawFilePath = editedPath(payload);
   let payloadCwd = null;
   if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
     payloadCwd = resolve(payload.cwd.trim());
@@ -29651,6 +29614,12 @@ export function runHookStdin(rawStdin, options = {}) {
     if (!filePath) {
       return emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin");
     }
+  }
+  // This comes first: what is wrong with the path, the options or the config is no reason to deny an edit of a file that DSAF does
+  // not check, such as the one that repairs the config.
+  if (filePath && !isCheckedKind(filePath, isPreEdit)) return {};
+  const canonFilePath = filePath ? canonicalizePathWithAncestor(filePath) : null;
+  if (isPreEdit) {
     preTargetCheck = validatePreEditTargetPath(filePath, payloadCwd);
     if (preTargetCheck.error) return emitHookAnalysisError(preTargetCheck.error);
   }
@@ -29745,7 +29714,6 @@ export function runHookStdin(rawStdin, options = {}) {
   if (!filePath) {
     return isPreEdit ? emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin") : {};
   }
-  if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
   try {
     syncCustomRules(cfg ?? null);
   } catch (err) {
@@ -29769,7 +29737,6 @@ export function runHookStdin(rawStdin, options = {}) {
       return emitHookAnalysisError(err);
     }
   }
-  const canonFilePath = canonicalizePathWithAncestor(filePath);
   const canonCfgBaseDir = canonicalizePathWithAncestor(options.configBaseDir || (cfg?.path ? dirname(cfg.path) : payloadCwd || cfgLookupDir));
   const canonCfg = cfg?.path ? withLockSources({ ...cfg, path: canonicalizePathWithAncestor(cfg.path) }, cfg) : cfg;
   if (canonCfg && canonCfg.ignores && canonCfg.ignores.length > 0) {
@@ -30065,7 +30032,7 @@ export function runHookStdin(rawStdin, options = {}) {
     // Only what the edit adds is held against it. Without an answer for the file as it is now, every finding counts as added.
     const left = stdinBudgetMs > 0 ? stdinBudgetMs - (performance.now() - startedAt) : Infinity;
     const old = left <= 0 ? {} : runHookStdin(JSON.stringify({ ...payload, tool_input: { file_path: filePath, content: diskText } }), { ...options, raw: true, gate: "pre-edit", fileTimeoutMs: left === Infinity ? 0 : left });
-    const added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }]);
+    const added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }], isStylesheet);
     blocking = blocking.filter((f) => added.has(f));
   }
   if (blocking.length === 0) return {};
@@ -30099,13 +30066,8 @@ export function runHookStdin(rawStdin, options = {}) {
             additionalContext: additionalMsg,
           },
         }
-      : {
-          hookSpecificOutput: {
-            hookEventName: "PreToolUse",
-            permissionDecision: "allow",
-            additionalContext: additionalMsg,
-          },
-        };
+      : // No "allow": that would let the edit through without the permission prompt of the client.
+        { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: additionalMsg } };
   }
   if (isCursorPayload) {
     return { additional_context: additionalMsg };
@@ -30668,7 +30630,7 @@ function skipEnvPrefix(words, splitPayloads = null) {
 }
 
 /**
- * What a simple command runs: `starts`, the words that start a program (two for `cmd /c program …`), and `payloads`, the words
+ * What a simple command runs: `starts`, the words that start a program (two for `cmd /c program …`, and for `sh script …` with DSAF behind it), and `payloads`, the words
  * that hold a command of their own, as in `sh -c "…"`, `env -S`, `cmd /c` and `eval`.
  */
 function readCommand(words) {
@@ -30713,6 +30675,9 @@ function readCommand(words) {
         if (sawC) payloadIdx = fi;
         break;
       }
+      // `bash wrapper.sh npx … hook stdin`: the script starts the rest, like a program.
+      const scriptAt = fi + Number(words[fi]?.val === "--");
+      if (!sawC && dsafCallIn(words, scriptAt)) starts.push(scriptAt);
       if (payloadIdx !== -1 && payloadIdx < words.length) {
         payloads.push({ word: words[payloadIdx], sliceStart: cmdSliceStart });
       }
@@ -30738,8 +30703,8 @@ function readCommand(words) {
     } else if (programName(words[ci]) === "ssh") {
       if (/\s/.test(words.at(-1).val)) payloads.push({ word: words.at(-1), sliceStart: 0 }); // ssh host "command"
     } else if (!NOT_A_WRAPPER_RE.test(programName(words[ci]))) {
-      const at = words.findIndex((w, i) => i > ci && /^(?:-[a-z]*c|--?command)$/i.test(w.val));
-      if (at !== -1 && at + 1 < words.length) payloads.push({ word: words[at + 1], sliceStart: 0 });
+      // `nix develop -c bash -c "…"` has two of them.
+      for (let i = ci + 1; i + 1 < words.length; i++) if (/^(?:-[a-z]*c|--?command|--run)$/i.test(words[i].val)) payloads.push({ word: words[i + 1], sliceStart: 0 });
     }
   }
   return { starts, payloads };
@@ -31349,15 +31314,8 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
       : agentHookCommand(agent, { trackLatest });
   let preCmd = `${cmd} --gate pre-edit`;
 
-  let relTarget;
-  if (agent === "claude") relTarget = ".claude/settings.json";
-  else if (agent === "cursor") relTarget = ".cursor/hooks.json";
-  else if (agent === "codex") relTarget = ".codex/hooks.json";
-  else throw new Error(`Unsupported agent '${agent}'. Expected claude, cursor, or codex.`);
-
-  // `--dir ~` is the user scope of the client, which can be in another directory.
-  const targetFile = userScopePath(projectDir, relTarget.split("/"));
-  const rootDir = targetFile === join(projectDir, relTarget) ? projectDir : dirname(targetFile);
+  if (!Object.hasOwn(HOOK_FILES, agent)) throw new Error(`Unsupported agent '${agent}'. Expected claude, cursor, or codex.`);
+  const { path: targetFile, root: rootDir, label: relTarget } = clientFile(projectDir, HOOK_FILES[agent]);
   assertWritableOutputFile(targetFile, relTarget, { rootDir });
   const { hasPre, hasPost } = gate ? {} : inspectDsafHookState(targetFile, agent, { dir: projectDir });
   const cleanGate = String(gate || (hasPre ? (hasPost ? "both" : "pre-edit") : "post-edit")).trim().toLowerCase();
@@ -32407,31 +32365,24 @@ function main() {
   const tryEmitPreEditArgError = (err, forceStdin = false) => {
     if (!forceStdin && !isStdinCmd) return false;
     const validFmt = ["claude", "cursor", "codex"].includes(rawFmtArg) ? rawFmtArg : null;
-    if (rawGateArg === "pre-edit") {
-      let rawPeek = "";
-      if (!validFmt && !process.stdin.isTTY) {
-        try {
-          rawPeek = readBoundedStdin();
-        } catch (readErr) {
-          rawPeek = typeof readErr?.partialHead === "string" ? readErr.partialHead : "";
-        }
-      }
-      process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
-      return exitAfterStdoutFlush(0), true;
-    }
-    if (rawGateArg !== "post-edit" && !process.stdin.isTTY) {
-      let rawPeek = "";
+    let rawPeek = "";
+    if (!process.stdin.isTTY) {
       try {
         rawPeek = readBoundedStdin();
       } catch (readErr) {
         rawPeek = typeof readErr?.partialHead === "string" ? readErr.partialHead : "";
       }
-      if (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(rawPeek)) {
-        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
-        return exitAfterStdoutFlush(0), true;
-      }
     }
-    return false;
+    const isPreEdit = rawGateArg === "pre-edit" || (rawGateArg !== "post-edit" && /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(rawPeek));
+    let isOther = false; // an edit of a file that DSAF does not check
+    try {
+      const payload = JSON.parse(rawPeek.replace(/^\uFEFF/, ""));
+      const path = editedPath(payload);
+      isOther = typeof path === "string" && path.trim() !== "" && !isCheckedKind(resolve(typeof payload.cwd === "string" ? payload.cwd : "", path), isPreEdit);
+    } catch {}
+    if (!isOther && !isPreEdit) return false;
+    process.stdout.write(JSON.stringify(isOther ? {} : emitPreEditCliDeny(err, rawPeek, validFmt)));
+    return exitAfterStdoutFlush(0), true;
   };
   let positionals;
   let flags;

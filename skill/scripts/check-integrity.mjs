@@ -52,6 +52,7 @@ const REQUIRED_FILES = [
   "scripts/lib/default-exclusions.mjs",
   "scripts/lib/parent-watch.mjs",
   "scripts/lib/base-view.mjs",
+  "scripts/lib/added-findings.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",

@@ -16,13 +16,29 @@ const CLIENT_DIR_ENV = { ".claude": "CLAUDE_CONFIG_DIR", ".codex": "CODEX_HOME" 
  */
 export function userScopePath(home, parts, env = process.env) {
   const [first, ...rest] = parts;
-  let isOwnHome = false;
+  let dir = env[CLIENT_DIR_ENV[first === ".claude.json" ? ".claude" : first]]?.trim();
   try {
-    isOwnHome = resolve(home) === resolve(homedir());
-  } catch {} // no home directory
-  const dir = isOwnHome ? env[CLIENT_DIR_ENV[first === ".claude.json" ? ".claude" : first]]?.trim() : "";
+    if (dir && canonPathSimple(home) !== canonPathSimple(homedir())) dir = "";
+  } catch {
+    dir = ""; // no home directory
+  }
   if (!dir) return join(resolve(home), ...parts);
   return join(resolve(dir), ...(first === ".claude.json" ? parts : rest));
+}
+
+/** The hook file that `dsaf hook install` writes for each client, below its target directory. */
+export const HOOK_FILES = { claude: ".claude/settings.json", cursor: ".cursor/hooks.json", codex: ".codex/hooks.json" };
+
+/**
+ * Where the config file `rel` of a client is for a target directory: the user's file when that is the home directory (`--dir ~`),
+ * else the one of the project. `root` is the directory that the file must not lead out of, and `label` how to call the file.
+ */
+export function clientFile(dir, rel) {
+  const path = userScopePath(dir, rel.split("/"));
+  if (path === join(resolve(dir), rel)) return { path, root: resolve(dir), label: rel };
+  const [first, ...rest] = rel.split("/");
+  const root = rest.reduce((at) => dirname(at), path);
+  return { path, root, label: `$${CLIENT_DIR_ENV[first]}/${rest.join("/")}` };
 }
 
 // pnpm runs DSAF from a directory that holds its version: `.pnpm/@cyberskill+dsaf@<version>/node_modules/@cyberskill/dsaf`

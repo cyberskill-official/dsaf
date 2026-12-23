@@ -19,23 +19,16 @@ import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { jsonTextLike } from "./lib/config-files.mjs";
-import { slashPath } from "./lib/fs-safe.mjs";
+import { canonPathSimple } from "./lib/fs-safe.mjs";
+import { clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
 
 export const SETUP_VERSION = DSAF_VERSION;
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
 
 function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
-  const hookFileMap = {
-    claude: ".claude/settings.json",
-    cursor: ".cursor/hooks.json",
-    codex: ".codex/hooks.json",
-  };
   for (const ag of agents) {
-    if (!Object.prototype.hasOwnProperty.call(hookFileMap, ag)) continue;
-    const rel = hookFileMap[ag];
-    const cfgPath = join(absTarget, rel);
+    const { path: cfgPath, root, label: rel } = clientFile(absTarget, HOOK_FILES[ag]);
     let lst = null;
     try {
       lst = lstatSync(cfgPath);
@@ -49,7 +42,7 @@ function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
     if (lst.isSymbolicLink()) {
       throw new Error(`Refusing symlinked hook config '${rel}': ${cfgPath}`);
     }
-    assertPathWithinRoot(absTarget, cfgPath, rel, { allowEqual: false });
+    assertPathWithinRoot(root, cfgPath, rel, { allowEqual: false });
     const cfgSt = statSync(cfgPath);
     if (!cfgSt.isFile()) {
       throw new Error(`Existing hook config '${rel}' is not a regular file: ${cfgPath}`);
@@ -309,8 +302,8 @@ export function runSetup(options = {}) {
   if (withHook) {
     validateHookConfigFiles(cwd, hookAgents, trackLatest);
     for (const ha of hookAgents) {
-      const previewPath = ha === "claude" ? ".claude/settings.json" : ha === "cursor" ? ".cursor/hooks.json" : ".codex/hooks.json";
-      assertPathAvailable(join(cwd, previewPath), false, previewPath, cwd);
+      const { path, root, label } = clientFile(cwd, HOOK_FILES[ha]);
+      assertPathAvailable(path, false, label, root);
     }
   }
   const guardDir = join(cwd, ".dsaf-guardrails");
@@ -361,7 +354,8 @@ export function runSetup(options = {}) {
 
     const hookNotes = [];
     if (withHook) {
-      if (scope === "user" && hookAgents.length > 0) {
+      const isHome = home !== null && canonPathSimple(home) === canonPathSimple(cwd);
+      if (scope === "user" && hookAgents.length > 0 && !isHome) {
         hookNotes.push(`Hook note: hooks are project-scoped and ${dryRun ? "would be" : "were"} written inside '${cwd}' even with --scope user.`);
       }
       if (hookAgents.includes("codex")) hookNotes.push(`Hook note: ${CODEX_TRUST_NOTE}`);
@@ -369,8 +363,7 @@ export function runSetup(options = {}) {
         hookNotes.push("Hook note: antigravity has no edit-time hook support; skipped hook installation for antigravity.");
       }
       for (const ha of hookAgents) {
-        const previewPath = ha === "claude" ? ".claude/settings.json" : ha === "cursor" ? ".cursor/hooks.json" : ".codex/hooks.json";
-        const absHook = join(cwd, previewPath);
+        const { path: absHook, label: previewPath } = clientFile(cwd, HOOK_FILES[ha]);
         const existedBefore = existsSync(absHook);
         const hookState = existedBefore ? inspectDsafHookState(absHook, ha, { trackLatest, dir: cwd }) : null;
         const alreadyConfigured = Boolean(hookState?.configured);
@@ -380,9 +373,8 @@ export function runSetup(options = {}) {
         } else if (alreadyConfigured) {
           skipped.push(previewPath);
         } else {
-          const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest });
-          const relHook = slashPath(relative(cwd, hr.file));
-          (!existedBefore ? created : updated).push(relHook);
+          installAgentHook({ agent: ha, dir: cwd, trackLatest });
+          (!existedBefore ? created : updated).push(previewPath);
         }
       }
     }
