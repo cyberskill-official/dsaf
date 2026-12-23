@@ -269,7 +269,7 @@ function fillFindingColumns(raw, lists) {
 const UI_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".astro", ".mdx"]);
 // UI-looking source types the checker does not parse. They are reported as skipped, never silently "passed".
 // `.sass` (indented syntax: no braces or semicolons) and `.styl` need a real parser; the masking scanners assume braces.
-const UNSUPPORTED_UI_EXTS = new Set([".sass", ".styl", ".hbs", ".erb", ".php", ".twig", ".cshtml", ".razor", ".xhtml"]);
+const UNSUPPORTED_UI_EXTS = new Set([".sass", ".styl", ".hbs", ".erb", ".php", ".twig", ".cshtml", ".razor", ".xhtml", ".jsp", ".ejs", ".njk", ".liquid", ".mustache", ".handlebars", ".pug", ".haml", ".slim"]);
 
 // Source dialects scanned through an existing path. Each projection keeps every offset (and so every line and column):
 // characters are only swapped one for one or blanked to spaces, and newlines are never touched.

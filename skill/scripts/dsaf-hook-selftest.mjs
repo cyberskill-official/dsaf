@@ -160,10 +160,10 @@ export function runSelfTest({
 
       const dialectDir = join(scratch, "dialect-coverage");
       mkdirSync(dialectDir, { recursive: true });
-      for (const f of ["a.less", "b.pcss", "c.postcss", "d.mdx", "e.sass", "f.styl"]) writeFileSync(join(dialectDir, f), "\n");
+      for (const f of ["a.less", "b.pcss", "c.postcss", "d.mdx", "e.sass", "f.styl", "g.jsp", "h.pug"]) writeFileSync(join(dialectDir, f), "\n");
       const dialectSkipped = [];
       assert.deepEqual(collectUiFiles(dialectDir, { skipped: dialectSkipped }).map((f) => f.rel), ["a.less", "b.pcss", "c.postcss", "d.mdx"]);
-      assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension"]);
+      assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension", "g.jsp:unsupported-extension", "h.pug:unsupported-extension"]);
     }
   });
 
