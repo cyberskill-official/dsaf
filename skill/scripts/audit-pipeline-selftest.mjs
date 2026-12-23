@@ -23,7 +23,7 @@ import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
 import { buildFindingKey, writeFindingBaseline } from "./audit-diff.mjs";
-import { gitChangedLines, policyChangeFindings } from "./changed-lines.mjs";
+import { confirmPreExisting, gitChangedLines, policyChangeFindings } from "./changed-lines.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -3187,7 +3187,7 @@ module.exports = { chromium: { launch }, firefox: { launch }, webkit: { launch }
 function selfTestBaseView(root) {
   const scripts = dirname(fileURLToPath(import.meta.url));
   mkdirSync(root, { recursive: true });
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1", DSAF_PROFILE: "wcag22-aa" };
   const page = (...body) => `<!doctype html><html lang="en"><head><title>t</title></head><body><main>\n${body.join("\n")}\n</main></body></html>\n`;
   const BAD = '<img src="a.png">';
   const LINES = Array.from({ length: 12 }, (_, i) => `<p>${i}</p>`);
@@ -3342,12 +3342,122 @@ function selfTestBaseView(root) {
   const gen = repoOf("generated", { "package.json": "{}", ".gitignore": "gen\n", "src/A.tsx": use("1"), "src/gen/Message.tsx": wrapper }, (dir) => write(dir, { "src/A.tsx": use("11") }));
   both(gen, "R14-gate-40", "dsaf/a11y-aria-roles", ["src/A.tsx:7 pre-existing"]);
 
-  // R14-gate-41: a pull request that repairs a file DSAF could not read is not stopped by the broken one.
-  const css41 = "a { margin: 0; }\nb { margin: 0; }\nc { margin: 0; }\nd { color: #ff00aa; }\n";
-  const repaired = repoOf("repaired", { "package.json": "{}", ".dsaf/personas.json": "{bad", "a.css": css41 }, (dir) => {
-    write(dir, { "a.css": css41.replace("0", "1px"), ".dsaf/personas.json": '{"personas":[]}' });
+  // R14-gate-41 and 42: a pull request that repairs what DSAF could not read is not stopped by the state it repairs. Every
+  // file name the scanners mention is broken, no object, binary, a directory or missing at the merge base, all at once: a
+  // file that ends the scan is taken away and the next one gets its turn.
+  const old42 = { "a.css": `${css}.r { color: #ff00aa; }\n`, "p.html": page(BAD, ...LINES) };
+  const inputs = new Set();
+  for (const name of [...readdirSync(scripts), ...readdirSync(join(scripts, "lib")).map((n) => `lib/${n}`)]) {
+    if (!name.endsWith(".mjs") || name.includes("selftest")) continue;
+    const source = readFileSync(join(scripts, name), "utf8").split(/^(?:export )?(?:async )?function \w*[sS]elfTest/m)[0]; // not the names of its own test files
+    for (const [, file] of source.matchAll(/["'`/]((?:\.?[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:json|md|css|scss|ya?ml|txt|[cm]?js|ts))["'`]/g)) {
+      if (/\.mjs$/.test(file) || existsSync(join(scripts, file)) || Object.hasOwn(old42, file)) continue;
+      inputs.add(file);
+      if (!file.includes("/")) inputs.add(`.dsaf/${file}`);
+    }
+  }
+  for (const file of [".dsaf/rules.json", ".dsaf/personas.json", ".dsaf/waivers.json", "DESIGN.md", "tokens.json", "dsaf.config.json", "package.json", "tsconfig.json"]) assert.ok(inputs.has(file), `R14-gate-42: ${file} is among the names`);
+  const names42 = [...new Map([...inputs].sort().reverse().map((f) => [f.toLowerCase(), f])).values()];
+  const fixed = (file) => (/personas(?:\.custom)?\.json$/.test(file) ? '{"personas":[]}' : /\.json$/.test(file) ? "{}\n" : /design\.md$/i.test(file) ? md : /\.(?:md|txt)$/.test(file) ? "x\n" : /\.ya?ml$/.test(file) ? "packages: []\n" : /css$/.test(file) ? "/* x */\n" : "export {};\n");
+  const mcp = (dir) => {
+    const call = (id, method, params) => JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const input = [call(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } }), call(2, "tools/call", { name: "dsaf_hook_check", arguments: { target: dir, changedLines: "main" } }), call(3, "tools/call", { name: "dsaf_audit", arguments: { target: dir, changedLines: "main" } }), ""].join("\n");
+    const res = spawnSync(process.execPath, [join(scripts, "mcp-server.mjs")], { cwd: dir, encoding: "utf8", env, input, maxBuffer: 64 * 1024 * 1024 });
+    return res.stdout.trim().split("\n").map((l) => JSON.parse(l)).filter((m) => m.id > 1);
+  };
+  for (const [kind, content] of [["broken", "{bad"], ["null", "null"], ["array", "[1]"], ["binary", Buffer.from([0, 1, 2, 255])], ["directory", null], ["missing", undefined]]) {
+    const state = content === undefined ? {} : Object.fromEntries(names42.map((f) => (content === null ? [`${f}/x.md`, "x\n"] : [f, content])));
+    const dir = repoOf(`repair-${kind}`, { ...old42, ...state }, (d) => {
+      for (const f of names42) rmSync(join(d, f), { recursive: true, force: true });
+      write(d, { ...Object.fromEntries(names42.map((f) => [f, fixed(f)])), "a.css": old42["a.css"].replace("a { margin: 0; }", "a { margin: 1px; }"), "p.html": old42["p.html"].replace("<p>9</p>", "<p>nine</p>") });
+    });
+    const judge = (doc, id) => {
+      const scope = (rule) => (doc.ciFindings || doc.active || doc.findings).filter((f) => f.ruleId === rule && ["a.css", "p.html"].includes(f.file)).map((f) => `${f.file}:${f.line} ${f.scope}`);
+      assert.deepEqual(scope("dsaf/a11y-image-alt"), ["p.html:2 pre-existing"], id);
+      if (doc.ciFindings) assert.deepEqual(scope("dsaf/hardcoded-color"), ["a.css:5 pre-existing"], id);
+    };
+    for (const args of [["audit-pipeline.mjs", dir], ["dsaf-hook.mjs", "check", dir]]) {
+      const res = run(dir, args[0], [...args.slice(1), "--json", "--changed-lines", "main"]);
+      const gating = res.status === 1 ? JSON.stringify(JSON.parse(res.stdout), ["ciFindings", "active", "ruleId", "tier", "file", "line", "message", "scope"]) : res.stdout;
+      assert.equal(res.status, 0, `R14-gate-42 ${kind} ${args[0]}: ${gating.slice(0, 3000)}${res.stderr.slice(-1500)}`);
+      judge(JSON.parse(res.stdout), `R14-gate-42 ${kind} ${args[0]}`);
+      if (kind === "broken" && args[0] === "audit-pipeline.mjs") assert.match(res.stderr, /--changed-lines main: \.dsaf\/rules\.json cannot be used as it was at the merge base/, "R14-gate-42: the file is named");
+    }
+    const answers = mcp(dir);
+    assert.equal(answers.length, 2, `R14-gate-42 ${kind} mcp`);
+    for (const m of answers) {
+      assert.ok(!m.result?.isError && m.result, `R14-gate-42 ${kind} mcp ${m.id}: ${JSON.stringify(m).slice(0, 600)}`);
+      judge(JSON.parse(m.result.content[0].text), `R14-gate-42 ${kind} mcp ${m.id}`);
+    }
+  }
+
+  // What the error does not name is not guessed: then nothing is old. A failure of git itself still ends the run.
+  const stopped = repoOf("stopped", { "package.json": "{}", "ring.css": ".a:focus{outline:2px solid}\n", "p.html": page(BAD, ...LINES) }, (dir) => {
+    write(dir, { "ring.css": "/* */\n" }), insertFirst("p.html")(dir);
   });
-  both(repaired, "R14-gate-41", "dsaf/hardcoded-color", ["a.css:4 pre-existing"], { only: "check" });
+  const confirm = (scan) => {
+    const finding = { file: "p.html", line: 3, ruleId: "x", tier: "floor", scope: "pre-existing" };
+    confirmPreExisting(gitChangedLines(stopped, "main"), stopped, [[finding]], scan);
+    return finding.scope;
+  };
+  let scans = 0;
+  const printed = console.error;
+  console.error = () => {};
+  try {
+    const failing = (message) => () => (scans++, readFileSync(join(stopped, "ring.css")), assert.fail(message));
+    assert.deepEqual([confirm(failing("ring.css: internal error")), scans], ["changed", 1], "R14-gate-42: a source file is never taken away");
+    assert.equal(confirm(() => [[{ file: "p.html", line: 2, ruleId: "x", tier: "floor" }]]), "pre-existing", "control");
+    assert.throws(() => confirm(() => {
+      rmSync(join(stopped, ".git", "objects"), { recursive: true, force: true });
+      try {
+        readFileSync(join(stopped, "p.html"));
+      } catch {}
+      return [[]];
+    }), /the merge base cannot be read \(git cat-file/, "R14-gate-42: git fails in the scan");
+  } finally {
+    console.error = printed;
+  }
+
+  // R14-gate-43: --design-md names a directory whose DESIGN.md is new, or that had another name.
+  for (const [name, from, change] of [["added", { "docs/guide.md": "x\n" }, (d) => write(d, { "docs/DESIGN.md": md })], ["renamed", { "old/DESIGN.md": md }, (d) => git(d, "mv", "old", "docs")]]) {
+    const dir = repoOf(`design-dir-${name}`, { "package.json": "{}", ...old42, ...from }, (d) => {
+      change(d);
+      write(d, { "a.css": old42["a.css"].replace("a { margin: 0; }", "a { margin: 1px; }") });
+    });
+    both(dir, `R14-gate-43 ${name}`, "dsaf/hardcoded-color", ["a.css:5 pre-existing"], { args: ["--design-md", "docs"], only: "check" });
+  }
+
+  // R14-gate-44: a file where a sparse checkout left out a directory; a target directory that the change adds as a link.
+  const sparse = repoOf("sparse-file", { "package.json": "{}", "a/x.html": page(...LINES, BAD), "b/y.html": page(...LINES, BAD) }, (dir) => {
+    insertFirst("a/x.html")(dir), insertFirst("b/y.html")(dir);
+  });
+  git(sparse, "sparse-checkout", "set", "a");
+  write(sparse, { b: "hi\n" });
+  both(sparse, "R14-gate-44 sparse", "dsaf/a11y-image-alt", ["a/x.html:15 pre-existing"]);
+  const linked = repoOf("linked-target", { "package.json": "{}", "real/x.html": page(...LINES, BAD) }, insertFirst("real/x.html"));
+  if (trySymlink("real", join(linked, "app"), "dir")) {
+    for (const [script, ...args] of [["audit-pipeline.mjs", "app"], ["dsaf-hook.mjs", "check", "app"]]) {
+      const res = run(linked, script, [...args, "--json", "--changed-lines", "main"]);
+      assert.equal(res.status, 1, `R14-gate-44 link ${script}: ${res.stderr}`);
+      assert.match(res.stdout, /"scope": ?"changed"/, `R14-gate-44 link ${script}`);
+    }
+  }
+
+  // R14-gate-45: a disk that ignores case. A rename of the case alone, and a name on disk whose case is not git's.
+  if (existsSync(join(sparse, ".GIT"))) {
+    const recase = (dir, from, to, move) => (move(dir, from, "tmpx"), move(dir, "tmpx", to));
+    const gitMv = (dir, from, to) => git(dir, "mv", from, to);
+    const cased = repoOf("cased", { "package.json": "{}", "Lib/readme.txt": "x\n", "Comp/x.html": page(...LINES, BAD), "Y.html": page(...LINES, BAD) }, (dir) => {
+      recase(dir, "Lib", "lib", gitMv), recase(dir, "Comp", "comp", gitMv), recase(dir, "Y.html", "y.html", gitMv);
+      insertFirst("comp/x.html")(dir), insertFirst("y.html")(dir);
+    });
+    both(cased, "R14-gate-45 renamed", "dsaf/a11y-image-alt", ["comp/x.html:15 pre-existing", "y.html:15 pre-existing"]);
+    const disk = repoOf("disk-case", { "package.json": "{}", "Lib/x.html": page(...LINES, BAD), "Lib/same.html": page(BAD) }, (dir) => {
+      recase(dir, "Lib", "lib", (d, from, to) => renameSync(join(d, from), join(d, to)));
+      insertFirst("lib/x.html")(dir);
+    });
+    both(disk, "R14-gate-45 on disk", "dsaf/a11y-image-alt", ["lib/same.html:2 pre-existing", "lib/x.html:15 pre-existing"]);
+  }
 
   // A tree made by hand can hold names no checkout would write: "..", ".git", and files below a link that leaves the repository.
   const crafted = join(root, "crafted");
@@ -3372,6 +3482,22 @@ function selfTestBaseView(root) {
   write(base, { "keep.txt": "keep", "was-file/inner.txt": "head", "now-file": "head", "sub/keep.txt": "k", "new.txt": "n" });
   const file = (text) => ({ type: "file", size: Buffer.byteLength(text), read: () => Buffer.from(text) });
   const entries = new Map([["was-file", file("base")], ["was-file/inner.txt", null], ["now-file", null], ["now-file/x.txt", file("x")], ["new.txt", null], ["gone/deep/a.txt", file("abcdef")], ["link", { type: "link", size: 8, read: () => Buffer.from("gone/deep") }], ["loop", { type: "link", size: 4, read: () => Buffer.from("loop") }]]);
+  if (existsSync(join(root, "cased/.GIT"))) {
+    // R14-gate-45: any spelling reaches what the merge base had, never what is there now.
+    mkdirSync(join(base, ".git"));
+    const cased = new Map([["Styles.css", file("base")], ["Dir/a.txt", file("a")], ["dir/a.txt", null], ["new.txt", null]]);
+    write(base, { "styles.css": "head", "dir/a.txt": "head", "dir/kept.txt": "kept" });
+    const got = withBaseView(base, cased, () => [
+      ...["styles.css", "STYLES.css", "DIR/A.txt", "dir/KEPT.txt"].map((p) => readFileSync(join(base, p), "utf8")),
+      existsSync(join(base, "NEW.txt")),
+      readdirSync(base).filter((n) => /^(?:styles|dir)/i.test(n)).sort(),
+      readdirSync(join(base, "dir")).sort(),
+      readdirSync(base, { withFileTypes: true }).find((e) => e.name === "Dir").isDirectory(),
+      relative(base, realpathSync.native(join(base, "dir/A.TXT"))).replace(/\\/g, "/"),
+    ]);
+    assert.deepEqual(got, ["base", "base", "a", "kept", false, ["Dir", "Styles.css"], ["a.txt", "kept.txt"], true, "Dir/a.txt"], "R14-gate-45 the view");
+    for (const p of [".git", "styles.css", "dir"]) rmSync(join(base, p), { recursive: true });
+  }
   const saw = withBaseView(base, entries, () => {
     const at = (p) => join(base, p);
     const fd = openSync(at("link/a.txt"), "r");

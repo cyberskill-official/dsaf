@@ -17,9 +17,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertSafeGitRef, isDirectCliEntry, resolveGitRef, runSafeGit } from "./ci-report.mjs";
-import { gitName, withBaseView } from "./lib/base-view.mjs";
+import { gitName, nameFold, withBaseView } from "./lib/base-view.mjs";
 import { canonPathSimple, decodeSourceBytes, isWithinDirCaseSafe, slashPath } from "./lib/fs-safe.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const CHANGED_LINES_VERSION = DSAF_VERSION;
@@ -235,15 +235,24 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
   const unknown = Object.freeze({ status: "modified", lines: "all" });
   const rootReal = canonPathSimple(rootAbs);
   const define = (name, value) => Object.defineProperty(result, name, { enumerable: false, value });
+  // The name git has for a path, where the disk ignores case and holds it with another one.
+  const fold = nameFold(result.repoRoot);
+  let byFold = null;
+  const ownName = (rel) => {
+    if (fold === gitName || rel === null || files.has(rel) || index.has(rel)) return rel;
+    byFold ??= new Map([...index, ...files.keys()].map((p) => [fold(p), p]));
+    return byFold.get(fold(rel)) ?? rel;
+  };
   define("entryFor", (relPath) => {
-    const { links, rel } = followLinks(rootReal, String(relPath || ""));
+    const { links: found, rel: at } = followLinks(rootReal, String(relPath || ""));
+    const [rel, links] = [ownName(at), found.map(ownName)];
     if (rel === null || links.some((l) => files.has(l) || !inBase(l))) return unknown;
     return files.get(rel) || (inBase(rel) ? null : unknown);
   });
   // Where the content now read at a path was at the merge base: { path, line(n) }. Only for a path whose entry has a
   // set of changed lines. Line n of the new file was line(n) of the old one, for a line the diff did not add.
   define("baseOf", (relPath) => {
-    const { rel } = followLinks(rootReal, String(relPath || ""));
+    const rel = ownName(followLinks(rootReal, String(relPath || "")).rel);
     return {
       path: files.get(rel)?.from ?? rel,
       line: (n) => (hunks.get(rel) || []).reduce((at, [start, count, oldCount]) => (n >= start + Math.max(count, 1) ? at + oldCount - count : at), n),
@@ -312,6 +321,13 @@ function readBaseEntries(changed, root, target) {
     if (res.error || res.status !== 0) fail(`git ${args[0]}`, res.error || res.stderr);
     return res.stdout;
   };
+  const isThere = (path) => {
+    try {
+      return Boolean(lstatSync(path));
+    } catch {
+      return false; // also ENOTDIR: a file now has the name of a directory that was left out
+    }
+  };
   const entries = new Map();
   const blobs = [];
   const raw = git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty", changed.mergeBase, "--"]).split("\0");
@@ -322,7 +338,7 @@ function readBaseEntries(changed, root, target) {
     // Names no checkout would write can be in a tree made by hand: a directory listing with ".." in it never ends.
     if (/(?:^|\/)(?:\.{0,2}|\.git)(?:\/|$)/i.test(path) || (sep === "\\" && path.includes("\\"))) continue;
     if (m[1] === "160000" && m[2] === "160000") continue; // a moved submodule: its files count as changed anyway
-    if (m[2] !== "000000" && !lstatSync(join(root, raw[i + 1]), { throwIfNoEntry: false })) continue; // left out by a sparse checkout
+    if (m[2] !== "000000" && !isThere(join(root, raw[i + 1]))) continue; // left out by a sparse checkout
     const type = m[1] === "120000" ? "link" : "file";
     entries.set(path, m[1] === "000000" || m[1] === "160000" ? null : { type, id: m[3] });
     if (entries.get(path)) blobs.push(entries.get(path));
@@ -383,6 +399,11 @@ const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
  * `files.has(absPath)`: the files to scan, under the names they had (`every` is given these relative to `baseDir`); `was(path)`: the name an input file (DESIGN.md, a
  * --ds-css stylesheet) had, or null when there was none; `wanted`: the findings in question. It must be synchronous and
  * must not start workers. It is not called when there is nothing to confirm.
+ *
+ * The merge base is what a change repairs, so what is broken only there does not stop the gate. An input file that makes
+ * `scan` throw counts as absent at the merge base, and `scan` runs again without it. When the error names none, there are
+ * no old findings: a file taken away by guess could make one up, because a stylesheet or a waiver can also be what kept a
+ * finding away. A failure of git itself still throws.
  */
 export function confirmPreExisting(changed, baseDir, lists, scan) {
   const dir = resolve(baseDir);
@@ -391,15 +412,51 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
   const wanted = lists.map((list) => list.filter((f) => f.scope === "pre-existing" && changed.entryFor(findingRel(f, baseDir))));
   if (wanted.every((list) => list.length === 0)) return;
   const names = new Set(wanted.flat().flatMap((f) => [findingRel(f, baseDir), changed.baseOf(findingRel(f, baseDir)).path]));
+  const entries = readBaseEntries(changed, root, target);
+  let gitError = null;
+  for (const entry of entries.values()) {
+    if (!entry) continue;
+    const { read } = entry;
+    entry.read = () => {
+      try {
+        return read();
+      } catch (err) {
+        gitError = err; // a scanner may take this for a file it cannot read
+        throw err;
+      }
+    };
+  }
+  // The input file (or a directory in its place) an error names: the longest path of the diff in it, or "".
+  const culprit = (why) => {
+    const text = why.split(sep).join("/");
+    let named = "";
+    for (const [p, entry] of entries) {
+      for (let at = entry ? p : ""; at.length > named.length; at = at.slice(0, Math.max(at.lastIndexOf("/"), 0))) {
+        const i = /\.(?:jsonc?|md|ya?ml|txt)$/i.test(at) ? text.lastIndexOf(at) : -1;
+        if (i !== -1 && !/[\w.-]/.test(text[i - 1] ?? "")) named = at;
+      }
+    }
+    return named;
+  };
+  const nothing = lists.map(() => []);
   const scanBase = (input) => {
+    if (!existsSync(dir)) return nothing; // the scanned directory is new
     try {
-      return scan(input);
+      const results = scan(input);
+      if (gitError) throw gitError;
+      return results;
     } catch (err) {
-      throw new Error(`--changed-lines ${changed.baseRef}: the scan of the merge base failed: ${safeErr(err)}`);
+      if (gitError) throw gitError;
+      const why = safeErr(err);
+      const path = culprit(why);
+      console.error(`--changed-lines ${changed.baseRef}: ${path ? `${escCtl(path)} cannot be used as it was at the merge base and counts as absent there` : "the merge base cannot be scanned; findings in changed files count as new"} (${why})`);
+      if (!path) return nothing;
+      for (const p of entries.keys()) if (p === path || p.startsWith(`${path}/`)) entries.set(p, null);
+      return null;
     }
   };
   const lineOf = (f) => (Number.isInteger(Number(f.line)) && Number(f.line) >= 1 ? Number(f.line) : 0);
-  const had = withBaseView(root, readBaseEntries(changed, root, target), () => {
+  const view = () => withBaseView(root, entries, () => {
     const results = scanBase({
       wanted: wanted.flat(),
       files: { has: (abs) => names.has(posixRel(dir, abs)), every: (test) => [...names].every(test) },
@@ -409,7 +466,7 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
         return [...now, ...from].find((x) => existsSync(x)) || null;
       },
     });
-    return results.map((list) => {
+    return results?.map((list) => {
       const tiers = new Map();
       for (const f of list) {
         const key = `${posixRel(target, canonPathSimple(resolve(target, String(f.file || ""))))}\0${f.ruleId}\0${lineOf(f)}`;
@@ -418,6 +475,8 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
       return tiers;
     });
   });
+  let had = null;
+  while (!had) had = view(); // each round takes one file away
   wanted.forEach((list, i) => {
     for (const f of list) {
       const from = changed.baseOf(findingRel(f, baseDir));

@@ -20,6 +20,12 @@ const TYPE_BITS = { file: 0o100644, link: 0o120777, dir: 0o040755 };
 /** File names as git lists them on macOS, where the disk can hold the decomposed form of what git calls `é`. */
 export const gitName = (p) => (process.platform === "darwin" ? p.normalize("NFC") : p);
 
+/** How names compare on the disk of the repository at `root`: without case when it finds `.git` as `.GIT` too. */
+export function nameFold(root) {
+  // ponytail: JavaScript's lower case, not the table of the file system; they differ for a few letters outside ASCII.
+  return fs.existsSync(join(root, ".GIT")) ? (p) => gitName(p).toLowerCase() : gitName;
+}
+
 /**
  * Run `fn` in the view. `root`: the real path of the repository. `entries`: Map of repository paths ("/"-separated) to
  * what was there: { type: "file" | "link", size, read: () => Buffer } or null for nothing.
@@ -27,16 +33,19 @@ export const gitName = (p) => (process.platform === "darwin" ? p.normalize("NFC"
 export function withBaseView(root, entries, fn) {
   const disk = Object.fromEntries(PATCHED.map((k) => [k, fs[k]]));
   const native = disk.realpathSync.native || disk.realpathSync;
-  const keyOf = (full) => gitName(relative(root, full).split(sep).join("/"));
+  const fold = nameFold(root);
+  const keyOf = (full) => fold(relative(root, full).split(sep).join("/"));
   const inRoot = (full) => full !== root && isWithinDirCaseSafe(root, full);
-  const children = new Map(); // directory key -> names of entries that existed in it
+  const touched = new Map(); // key -> { path, entry }; after a rename of the case alone, what was there wins
+  const children = new Map(); // directory key -> { path, names: Map key -> name } of entries that existed in it
   for (const [path, entry] of entries) {
+    if (entry || !touched.has(fold(path))) touched.set(fold(path), { path, entry });
     if (!entry) continue;
     for (let at = path; at !== ""; ) {
       const slash = at.lastIndexOf("/");
       const dir = slash === -1 ? "" : at.slice(0, slash);
-      if (!children.has(dir)) children.set(dir, new Set());
-      children.get(dir).add(at.slice(slash + 1));
+      if (!children.has(fold(dir))) children.set(fold(dir), { path: dir, names: new Map() });
+      children.get(fold(dir)).names.set(fold(at.slice(slash + 1)), at.slice(slash + 1));
       at = dir;
     }
   }
@@ -51,12 +60,17 @@ export function withBaseView(root, entries, fn) {
 
   // A place in the view: { full, onDisk, entry }. `full` is the real path, with the links of the view followed up to its
   // last part. `entry`: what the merge base had there, null for nothing, undefined when the diff does not touch the path.
+  // `was`: the name it had, when the merge base says so: on a disk that ignores case, `name` can be spelled differently.
   const place = (parent, name) => {
-    const full = join(parent.full, name);
-    const entry = inRoot(full) ? entries.get(keyOf(full)) : undefined;
-    const isDir = !entry && inRoot(full) && children.has(keyOf(full)) && (entry === null || !parent.onDisk || !statOf(full, "statSync")?.isDirectory());
-    return { full, entry: isDir ? { type: "dir" } : entry, onDisk: parent.onDisk && entry === undefined && !isDir };
+    const asked = join(parent.full, name);
+    const key = inRoot(asked) ? keyOf(asked) : null;
+    const entry = touched.get(key)?.entry;
+    const dir = entry ? undefined : children.get(key);
+    const was = entry ? basename(touched.get(key).path) : dir && basename(dir.path);
+    const isDir = Boolean(dir) && (entry === null || !parent.onDisk || !statOf(asked, "statSync")?.isDirectory());
+    return { full: was ? join(parent.full, was) : asked, was, entry: isDir ? { type: "dir" } : entry, onDisk: parent.onDisk && entry === undefined && !isDir };
   };
+  const trueName = (at) => (at.was ? at.full : join(dirname(at.full), basename(native(at.full)))); // its case and long name on disk
   const dirs = new Map();
   // The directory (or whatever is there) `path` leads to, all links followed.
   const follow = (path, depth = 0) => {
@@ -72,7 +86,7 @@ export function withBaseView(root, entries, fn) {
       else if (at.onDisk) {
         const st = statOf(at.full, "lstatSync");
         if (st?.isSymbolicLink()) at = follow(resolve(parent.full, disk.readlinkSync(at.full)), depth + 1);
-        else if (st?.isDirectory()) at = { ...at, full: native(at.full) }; // the case and the long name on disk
+        else if (st?.isDirectory()) at = { ...at, full: trueName(at) };
       }
     }
     dirs.set(path, at);
@@ -118,7 +132,7 @@ export function withBaseView(root, entries, fn) {
   const open = new Map(); // descriptors of the view: number -> { entry, at, pos }
   const direntOf = (dir, name) => {
     const { entry, full } = place(dir, name);
-    const is = (type) => () => entry.type === type;
+    const is = (type) => () => (entry?.type ?? "dir") === type; // without an entry: a directory that is still on the disk
     const no = () => false;
     return { name, parentPath: dirname(full), path: dirname(full), isFile: is("file"), isDirectory: is("dir"), isSymbolicLink: is("link"), isFIFO: no, isSocket: no, isBlockDevice: no, isCharacterDevice: no };
   };
@@ -143,7 +157,7 @@ export function withBaseView(root, entries, fn) {
       }),
     realpathSync: Object.assign(
       (p, ...args) => on("realpathSync", p, args, true, (_, at) => at.full),
-      { native: (p, ...args) => { const at = locate(p, true); if (at.onDisk) return native(at.full, ...args); if (!at.entry) throw error("ENOENT", "realpath", p); return at.full; } }
+      { native: (p) => { const at = locate(p, true); if (at.onDisk) return trueName(at); if (!at.entry) throw error("ENOENT", "realpath", p); return at.full; } }
     ),
     readFileSync: (p, opts) => {
       const encoding = typeof opts === "string" ? opts : opts?.encoding;
@@ -177,11 +191,15 @@ export function withBaseView(root, entries, fn) {
       if (!at.onDisk && at.entry?.type !== "dir") throw error(at.entry ? "ENOTDIR" : "ENOENT", "scandir", p);
       const typed = Boolean(typeof opts === "object" && opts?.withFileTypes);
       const nameOf = (e) => (typed ? e.name : e);
-      const old = inRoot(at.full) || at.full === root ? children.get(at.full === root ? "" : keyOf(at.full)) : undefined;
-      // Untouched names from the disk, the others from the merge base.
-      const kept = at.onDisk ? disk.readdirSync(at.full, opts).filter((e) => !(inRoot(join(at.full, nameOf(e))) && entries.has(keyOf(join(at.full, nameOf(e)))))) : [];
-      const have = new Set(kept.map((e) => gitName(nameOf(e))));
-      const added = [...(old || [])].filter((n) => !have.has(n));
+      const old = inRoot(at.full) || at.full === root ? children.get(at.full === root ? "" : keyOf(at.full))?.names : undefined;
+      // Untouched names from the disk, the others, and those that had another case, from the merge base.
+      const isKept = (name) => {
+        const full = join(at.full, name);
+        return !inRoot(full) || (!touched.has(keyOf(full)) && [undefined, gitName(name)].includes(old?.get(fold(name))));
+      };
+      const kept = at.onDisk ? disk.readdirSync(at.full, opts).filter((e) => isKept(nameOf(e))) : [];
+      const have = new Set(kept.map((e) => fold(nameOf(e))));
+      const added = [...(old || new Map())].filter(([key]) => !have.has(key)).map(([, name]) => name);
       return [...kept, ...added.map((n) => (typed ? direntOf(at, n) : n))];
     },
   });

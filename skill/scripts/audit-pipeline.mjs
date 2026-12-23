@@ -1810,7 +1810,7 @@ export function runAuditPipeline(optsArg = {}) {
           const old = checkTarget(dir, { ...options, dsCss, onlyFiles: files, jobs: 1, cacheDir: null, vendoredDetectOnly: false });
           return [old.active.map((f) => ({ ...f, file: relative(target, resolve(dir, String(f.file))) }))];
         }
-        const designMdPath = opts.designMdPath && was(resolve(opts.designMdPath));
+        const designMdPath = opts.designMdPath && was(resolvedDesignMdPath); // the file, also when the option names its directory
         const old = runAuditPipeline({
           target,
           config: cfg,
