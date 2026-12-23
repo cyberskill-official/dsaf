@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
-import { isPnpmStorePath, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
+import { isPnpmStorePath, jsonTextLike, stableInstallPath, userScopePath, utf8Bom } from "./lib/config-files.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const MCP_SERVER_VERSION = DSAF_VERSION;
@@ -3181,6 +3181,7 @@ export function upsertMcpServerEntry(src, entry, name = "dsaf") {
 // Claude Code `~/.claude.json` / `.mcp.json`; Cursor `~/.cursor/mcp.json` / `.cursor/mcp.json`;
 // Codex `[mcp_servers.<name>]` in `~/.codex/config.toml` / `.codex/config.toml` (trusted projects only);
 // Antigravity `~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`.
+// CLAUDE_CONFIG_DIR and CODEX_HOME move the user files (userScopePath).
 const MCP_USER_ROOTS = {
   claude: [".claude.json"],
   cursor: [".cursor", "mcp.json"],
@@ -3243,7 +3244,7 @@ export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cw
     if (!Object.hasOwn(roots, key)) {
       throw new Error(`Unknown --agent '${key}'. Supported: ${Object.keys(roots).join(", ")}, all`);
     }
-    const dest = join(base, ...roots[key]);
+    const dest = normScope === "user" ? userScopePath(base, roots[key]) : join(base, ...roots[key]);
     if (seen.has(dest)) continue;
     seen.add(dest);
     out.push({ agent: key, scope: normScope, path: dest, format: /\.toml$/i.test(dest) ? "toml" : "json" });
@@ -3290,9 +3291,11 @@ export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = pr
   const current = sc === "user" ? MCP_USER_ROOTS : MCP_PROJECT_ROOTS;
   const out = [];
   for (const a of agents) {
-    const path = join(base, ...legacy[a]);
+    const placeOf = (parts) => (sc === "user" ? userScopePath(base, parts) : join(base, ...parts));
+    const path = placeOf(legacy[a]);
     try {
-      const rel = relative(canonPathSimple(base), canonPathSimple(path));
+      const root = path === join(base, ...legacy[a]) ? base : dirname(path);
+      const rel = relative(canonPathSimple(root), canonPathSimple(path));
       if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue; // a symlinked parent leads outside the scope root
       const lst = lstatSync(path);
       if (!lst.isFile() || lst.size > 2_000_000) continue;
@@ -3304,7 +3307,7 @@ export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = pr
     } catch {
       continue;
     }
-    const replacement = join(base, ...current[a]);
+    const replacement = placeOf(current[a]);
     const client = a === "codex" ? "Codex reads MCP servers only from config.toml" : "Antigravity reads MCP servers from mcp_config.json in its documented locations";
     out.push({
       agent: a,

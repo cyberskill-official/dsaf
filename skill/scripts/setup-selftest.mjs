@@ -16,6 +16,10 @@ import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs"
 import { isStableInstallPath } from "./mcp-server.mjs";
 import { createSections } from "./sections-selftest.mjs";
 
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
+
 export function runSelfTest({
   SETUP_MODULE_URL,
   buildAutoUpdateWorkflowYml,
@@ -308,6 +312,42 @@ export function runSelfTest({
       );
     }
     assert.equal(existsSync(join(r30SymGuardProj, "src/check-design-discipline.mjs")), false);
+  });
+
+  section("r14-agent-35", () => {
+    // R14-agent-35: CLAUDE_CONFIG_DIR and CODEX_HOME say where the user files of these clients are: every command follows them.
+    const home = join(scratch, "r14-moved-home");
+    const [claude, codex] = [join(scratch, "r14 claude"), join(scratch, "r14-codex-home")];
+    const project = join(home, "app");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "package.json"), "{}");
+    const env = { ...process.env, HOME: home, USERPROFILE: home, DSAF_OFFLINE: "1", CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex };
+    const dsaf = (...args) => {
+      const run = spawnSync(process.execPath, [join(dirname(fileURLToPath(SETUP_MODULE_URL)), "../../bin/dsaf.mjs"), ...args], { cwd: project, encoding: "utf8", env });
+      assert.ok([0, 1].includes(run.status), `${args}: ${run.stderr}`);
+      return run.stdout;
+    };
+    dsaf("install-skill", "--scope", "user", "--agent", "claude");
+    assert.ok(existsSync(join(claude, "skills/dsaf/SKILL.md")), "install-skill");
+    dsaf("mcp", "install", "--scope", "user", "--agent", "claude");
+    assert.ok(JSON.parse(readFileSync(join(claude, ".claude.json"), "utf8")).mcpServers.dsaf, "mcp install");
+    dsaf("setup", project, "--scope", "user", "--agent", "claude,codex");
+    assert.ok(existsSync(join(codex, "skills/dsaf/SKILL.md")), "setup, skill");
+    assert.match(readFileSync(join(codex, "config.toml"), "utf8"), /\[mcp_servers\.dsaf\]/, "setup, mcp");
+    for (const agent of ["claude", "codex"]) dsaf("hook", "install", "--agent", agent, "--dir", home);
+    assert.ok(existsSync(join(claude, "settings.json")) && existsSync(join(codex, "hooks.json")), "hook install");
+    const { checks } = JSON.parse(dsaf("doctor", project, "--json", "--offline"));
+    const hook = checks.find((c) => c.id === "edit_time_hook");
+    assert.deepEqual([hook.status, hook.detail.includes("$CLAUDE_CONFIG_DIR/settings.json")], ["OK", true], `doctor: ${hook.detail}`);
+    const seen = dsaf("update", project, "--check", "--offline", "--scope", "user", "--json");
+    for (const path of [join(claude, "skills/dsaf"), join(codex, "skills/dsaf"), join(claude, ".claude.json"), join(codex, "config.toml")]) assert.ok(seen.includes(JSON.stringify(path)), `update: ${path}: ${seen.slice(0, 500)}`);
+    // An entry of an older release is looked for there too.
+    writeFileSync(join(codex, "mcp.json"), '{"mcpServers":{"dsaf":{"command":"npx"}}}');
+    assert.ok(dsaf("doctor", project, "--json", "--offline").includes(JSON.stringify(join(codex, "mcp.json")).slice(1, -1)), "doctor, entry of an older release");
+    // Nothing is written to the usual places, and a project is not affected.
+    assert.deepEqual([".claude", ".claude.json", ".codex"].filter((name) => existsSync(join(home, name))), []);
+    dsaf("hook", "install", "--agent", "claude", "--dir", project);
+    assert.ok(existsSync(join(project, ".claude/settings.json")));
   });
 
   section("r43", () => {

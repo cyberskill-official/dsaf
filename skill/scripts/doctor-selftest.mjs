@@ -17,6 +17,10 @@ import { deadHookPath, installAgentHook } from "./dsaf-hook.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 import { runUpdate } from "./update.mjs";
 
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
+
 function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
   try {
@@ -3184,6 +3188,12 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         return { label, stuck, mine, pre: slot("PreToolUse") };
       };
       const freshOf = { "{}": now, '{"local":true}': `node ${L} stdin`, '{"trackLatest":true}': "npx -y @cyberskill/dsaf hook stdin" };
+      // R14-agent-34: a call that can run on another machine is there, so the plain install adds no second one.
+      for (const command of [`docker exec -i web node ${gone}/bin/dsaf.mjs hook stdin`, `ssh box "node ${gone}/dsaf-hook.mjs stdin"`]) {
+        writeFileSync(file, config(command));
+        const { mine, stuck } = await operate(command, {});
+        assert.deepEqual([mine, stuck], [[command], undefined], command);
+      }
       for (const [group, forms] of Object.entries({ own, users, dead, others })) {
         for (const command of forms) {
           writeFileSync(file, config(command));
@@ -3247,7 +3257,14 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         `[ -f ${G} ] && node ${G} stdin || true`, `test -f ${G} 2>/dev/null && ${now}`, `[ -f gone.txt ] && ${now} >/dev/null 2>&1; echo`, `[ ! -d gone ] || ${now}`, `if [ -x gone/dsaf ]; then gone/dsaf hook stdin; elif [ -f ${G} ]; then ${now}; else echo; fi`,
         `${gone}/tool && ${now}`, `bash web/gone.sh && ${now}`, `node web/gone.mjs && ${now}`, `sh ./gone.sh &&\n ${now} # x || y`, `echo x; node gone/dsaf-hook.mjs stdin`,
         // Not plain, but every path is absolute.
-        `case x in x) node ${G} stdin;; esac`, `F=$(cat); case x in x) node "$CLAUDE_PROJECT_DIR"/gone/dsaf-hook.mjs stdin;; esac`, `cd web && node ${G} stdin | cat`, "timeout 5 node ~/gone/dsaf-hook.mjs stdin",
+        `case x in x) node ${G} stdin;; esac`, `F=$(cat); case x in x) node "$CLAUDE_PROJECT_DIR"/gone/dsaf-hook.mjs stdin;; esac`, `cd web && node ${G} stdin | cat`, "timeout 5 node ~/gone/dsaf-hook.mjs stdin", `nohup nice -n 5 node ${G} stdin`, `flock /tmp/l node ${G} stdin`, `sh -c "timeout 5 node ${G} stdin"`,
+        // The program in front is gone itself.
+        `${gone}/docker exec web node /app/dsaf-hook.mjs stdin`,
+      ];
+      // R14-agent-34: where another program can run the call in a container or on another machine, its paths say nothing.
+      const remote = [
+        ...["docker exec -i web", "docker run --rm -v .:/w node:22", "docker compose exec -T web", "podman exec web", "kubectl exec pod --", "devcontainer exec --workspace-folder .", "ssh box", "limactl shell default", "chroot /x", "wsl", "wsl.exe -e", "mywrap --x", "timeout 5 docker exec web", "flock /tmp/l docker exec web", "sudo docker exec web"].map((front) => `${front} node ${G} stdin`),
+        `docker exec web sh -c "node ${G} stdin"`, `sh -c "docker exec web node ${G} stdin"`, `docker exec web bash -lc "cd /app && node ${G} stdin"`, `ssh box "[ -f ${G} ] && node ${G} stdin"`, `flock /tmp/l docker exec web sh -c "node ${G} stdin"`, `setsid docker exec web sh -c "node ${G} stdin"`, `docker exec -T web ${gone}/node_modules/.bin/dsaf hook stdin`,
       ];
       // A shell starts DSAF with these.
       const works = [
@@ -3262,7 +3279,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         ...["pnpm", "pnpm exec", "yarn", "yarn run", "yarn exec", "npx --no-install", "npx --no", "npm exec --no", "npm exec --no --"].map((runner) => `${runner} dsaf hook stdin`),
       ];
       const forms = [
-        ...certain, ...works,
+        ...certain, ...works, ...remote,
         // These do not get there. The first ones are not DSAF, the others are not judged.
         `node ${foreign} stdin`, `cd .claude/skills && node ${skill} stdin`, "npx dsaf hook stdin", "npx @other/dsaf hook stdin", "pnpm dlx dsaf hook stdin",
         `[ -f ${G} ] || exit 0; ${now}`, `{ [ -f ${G} ] || exit 0; }; ${now}`, `( [ -f ${G} ] ) && ${now}`, `[ -f ${L} ] || ${now}`, `if [ -f ${L} ]; then echo; else ${now}; fi`, `sh -c "[ -f ${G} ] && ${now}" || true`, `exec node ${G} stdin || ${now}`, `cd ${gone}/node_modules/@cyberskill/dsaf && ${now}`, `[ -f gone ] &>/dev/null && ${now}`, `[[ ! -f gone ]] || ${now}`,
@@ -3284,7 +3301,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           const { status, detail, fix } = hookCheck();
           if (started && !works.includes(command)) assert.equal(started[i], false, `R14-agent-24: no shell starts it: ${command}`);
           else if (started) assert.equal(started[i], true, `R14-agent-24: the shell starts it: ${command}`);
-          if (works.includes(command) || certain.includes(command)) assert.equal(status, works.includes(command) ? "OK" : "WARN", `R14-agent-24: ${command}: ${detail}`);
+          if ([works, certain, remote].some((list) => list.includes(command))) assert.equal(status, certain.includes(command) ? "WARN" : "OK", `R14-agent-24: ${command}: ${detail}`);
           installAgentHook({ agent: "claude", dir });
           assert.equal(slot("PostToolUse").filter((c) => c !== "echo other").join() === command, status === "OK", `R14-agent-24: doctor and the installer: ${command}`);
           if (status === "OK") return;

@@ -3,8 +3,27 @@
  * replaces. Kept out of command-manifest.mjs, which every command loads at startup.
  */
 import { readdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { canonPathSimple } from "../command-manifest.mjs";
+
+// The settings of Claude Code and Codex that move their user files. Claude Code then keeps ~/.claude.json in the same directory.
+const CLIENT_DIR_ENV = { ".claude": "CLAUDE_CONFIG_DIR", ".codex": "CODEX_HOME" };
+
+/**
+ * The user-scope file of a client: `parts` below `home`, or below the directory that CLAUDE_CONFIG_DIR or CODEX_HOME names.
+ * These say where the files of the user who runs DSAF are, so for any other `home` they do not count.
+ */
+export function userScopePath(home, parts, env = process.env) {
+  const [first, ...rest] = parts;
+  let isOwnHome = false;
+  try {
+    isOwnHome = resolve(home) === resolve(homedir());
+  } catch {} // no home directory
+  const dir = isOwnHome ? env[CLIENT_DIR_ENV[first === ".claude.json" ? ".claude" : first]]?.trim() : "";
+  if (!dir) return join(resolve(home), ...parts);
+  return join(resolve(dir), ...(first === ".claude.json" ? parts : rest));
+}
 
 // pnpm runs DSAF from a directory that holds its version: `.pnpm/@cyberskill+dsaf@<version>/node_modules/@cyberskill/dsaf`
 // (projects, and global installs up to pnpm 10), or `store/v11/links/@cyberskill/dsaf/<version>/<hash>/node_modules/…`

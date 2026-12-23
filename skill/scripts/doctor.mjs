@@ -35,6 +35,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
+import { userScopePath } from "./lib/config-files.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
@@ -1582,7 +1583,9 @@ export function runDoctor(targetDir = ".", options = {}) {
     { label: ".codex/dsaf-hook.json", agent: null, install: "codex --dir ." },
   ].map((c) => ({ ...c, abs: join(root, c.label), user: false }));
   if (typeof options.home === "string" && options.home.trim()) {
-    hookCandidates.push({ label: "~/.claude/settings.json", agent: "claude", install: "claude --dir ~", abs: join(resolve(options.home.trim()), ".claude", "settings.json"), user: true });
+    const home = resolve(options.home.trim());
+    const abs = userScopePath(home, [".claude", "settings.json"]);
+    hookCandidates.push({ label: abs === join(home, ".claude", "settings.json") ? "~/.claude/settings.json" : "$CLAUDE_CONFIG_DIR/settings.json", agent: "claude", install: "claude --dir ~", abs, user: true });
   }
   const readUserHookFile = (p) => {
     try {
@@ -1597,8 +1600,8 @@ export function runDoctor(targetDir = ".", options = {}) {
   const badHooks = [];
   const unread = [];
   const clients = new Set(); // with a hook that works
-  const clientOf = (label) => /\.(\w+)/.exec(label)[1];
   for (const { label, agent, install, abs, user } of hookCandidates) {
+    const client = agent ?? "codex";
     if (!user && !isRegularFile(abs)) continue;
     try {
       const raw = user ? readUserHookFile(abs) : readBoundedUtf8(abs);
@@ -1606,11 +1609,11 @@ export function runDoctor(targetDir = ".", options = {}) {
       const fixOf = (byInstall) => (byInstall && install ? `npx @cyberskill/dsaf hook install --agent ${install}` : `Correct the hook command in ${label}`);
       if (hooks.some((h) => h.slot !== null && h.missing === null)) {
         installedHooks.push(label);
-        clients.add(clientOf(label));
+        clients.add(client);
       }
       for (const { command, slot, missing } of hooks) {
         if (slot === null) {
-          unread.push({ client: clientOf(label), why: `${label} holds a DSAF hook in a place where the client does not use it to check an edit`, fix: fixOf(true) });
+          unread.push({ client, why: `${label} holds a DSAF hook in a place where the client does not use it to check an edit`, fix: fixOf(true) });
         } else if (missing !== null) {
           const why = missing === command ? `in ${label} the command never gets to DSAF (${command})` : `${label} needs ${missing}${missing.startsWith("double quotes") ? " (the path that the variable holds has a space)" : ", which does not exist"}`;
           badHooks.push({ why, fix: fixOf(!keptHookCommand(command, { dir: user ? null : root }).stuck) });

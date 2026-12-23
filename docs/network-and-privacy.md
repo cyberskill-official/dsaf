@@ -111,7 +111,7 @@ The GitHub Action defaults to `dsaf-version: bundled` (executing the action chec
 | `~/.dsaf/update-check.json` | Version lookup | Latest version, timestamp, registry URL, time of the last failed lookup (skipped when `HOME` is unset). |
 | Home agent skill directories | `dsaf setup` / `dsaf install-skill` (`--scope user`) | Copy of the `dsaf` skill bundle. |
 | `~/.dsaf/npx/` | `dsaf setup` / `mcp install` (`--scope user` via `npx`) | Empty prefix directory targeted by fallback `npx` entries. |
-| `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` | `dsaf setup` / `mcp install` (`--scope user`) | Single `mcpServers.dsaf` entry in the JSON files, single `[mcp_servers.dsaf]` table in Codex `config.toml` (preserves existing servers and every other line). |
+| `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` | `dsaf setup` / `mcp install` (`--scope user`) | Single `mcpServers.dsaf` entry in the JSON files, single `[mcp_servers.dsaf]` table in Codex `config.toml` (preserves existing servers and every other line). `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move these files. |
 | System temp directory | Subprocess tasks | Temporary `dsaf-*` scratch directories cleaned up on exit. `--changed-lines` writes nothing there: the second scan reads the old contents of the changed files from Git into memory. |
 | `~/.dsaf/cache-key` | First `--cache` or `--cache-dir` run without `DSAF_CACHE_KEY` | Random `0600` cache namespace key preventing pre-seeded repository caches from affecting verdicts. |
 | `.dsaf/cache/` (or `--cache-dir`) | `hook check`, `check`, `audit` with `--cache` | Keyed per-file scan cache. |

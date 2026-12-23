@@ -14,6 +14,10 @@ import { fileURLToPath } from "node:url";
 import { installSkills } from "./install-skill.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
+
 export async function runSelfTest({
   UPDATE_MODULE_URL,
   annualTagCheckEnv,

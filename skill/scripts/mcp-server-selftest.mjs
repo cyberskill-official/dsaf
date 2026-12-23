@@ -8,6 +8,10 @@ import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { createSections } from "./sections-selftest.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
 
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
+
 export async function runMcpSelfTest({
   canonPathSimple,
   clientRootDirs,

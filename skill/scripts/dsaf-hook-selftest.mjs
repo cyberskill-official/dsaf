@@ -27,6 +27,10 @@ import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { createSections } from "./sections-selftest.mjs";
 import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
+
 export function runSelfTest({
   HOOK_MODULE_URL,
   hookHost,
@@ -791,7 +795,7 @@ export function runSelfTest({
     const touch = swap("src/Button.tsx", "import './Button.css';", "import React from 'react';");
     const naked = ["dsaf/no-outline-none-naked"];
     const image = '<img src="a.png">';
-    const run = (files, patch, options = {}) => {
+    const run = (files, patch, { cwd = dir, ...options } = {}) => {
       rmSync(dir, { recursive: true, force: true });
       for (const [rel, text] of Object.entries({ "package.json": "{}", ...files })) {
         mkdirSync(dirname(join(dir, rel)), { recursive: true });
@@ -800,7 +804,7 @@ export function runSelfTest({
       const listed = () => readdirSync(dir, { recursive: true }).sort().join();
       const before = listed();
       const command = ["*** Begin Patch", ...patch, "*** End Patch"].join("\n");
-      const { hookSpecificOutput: out } = runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command } }), { fileTimeoutMs: 0, ...options });
+      const { hookSpecificOutput: out } = runHookStdin(JSON.stringify({ cwd, hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command } }), { fileTimeoutMs: 0, ...options });
       assert.equal(listed(), before, "the disk is read again as it is");
       return { denied: out?.permissionDecision === "deny", text: out?.additionalContext ?? "", rules: [...(out?.additionalContext ?? "").matchAll(/\] (dsaf\/\S+) \((.+?), line/g)].map((m) => `${m[1]} ${m[2]}`) };
     };
@@ -823,6 +827,47 @@ export function runSelfTest({
       const got = run(files, patch);
       assert.deepEqual([got.rules, got.denied], [rules, rules.length > 0], `R14-agent-33: ${name}: ${got.text}`);
     }
+    // R14-agent-34: an old finding of another file answers for the same source text only, and for one finding.
+    const close = "export const Close = () => <button onClick={close}><XIcon /></button>;";
+    const danger = 'export const Danger = () => <button className="danger" onClick={removeAll}><TrashIcon /></button>;';
+    const [link, trap] = ['export const A = () => <a className="outline-none" href="/">Home</a>;', 'export const B = () => <button className="outline-none">Go</button>;'];
+    const block = (icon) => `export const X = () => (\n  <button>\n    <${icon} />\n  </button>\n);`;
+    const denied = (rule, path) => [`dsaf/${rule} ${path}`];
+    for (const [name, files, patch, rules] of [
+      ["one is fixed, another file gets another one", { "Close.tsx": close }, [...swap("Close.tsx", close, close.replace("<button", '<button aria-label="Close"')), ...add("Danger.tsx", danger)], 1],
+      ["one is deleted, another file gets another one", { "Close.tsx": close }, ["*** Delete File: Close.tsx", ...add("Danger.tsx", danger)], 1],
+      ["an image", { "a.html": image }, [...swap("a.html", image, '<img src="a.png" alt="">'), ...add("b.html", '<img src="chart.png">')], denied("a11y-image-alt", "b.html")],
+      ["an outline", { "A.tsx": link }, [...swap("A.tsx", link, link.replace("outline-none", "")), ...add("B.tsx", trap)], [`${naked} B.tsx`]],
+      ["the tag is the same, what is in it is not", { "a/X.tsx": block("XIcon") }, ["*** Delete File: a/X.tsx", ...add("b/X.tsx", block("TrashIcon"))], 1],
+      ["a component moves", { "a/X.tsx": block("XIcon") }, ["*** Delete File: a/X.tsx", ...add("b/X.tsx", `// moved\n${block("XIcon")}`)], []],
+      ["one moves, with a copy", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, "<p>b</p>"), ...add("b.html", `${image}\n<p>c</p>\n${image}`)], denied("a11y-image-alt", "b.html")],
+      ["one moves to two files", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, "<p>b</p>"), ...add("b.html", image), ...add("c.html", image)], denied("a11y-image-alt", "c.html")],
+      ["one moves, and its file gets another one", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, '<img src="z.png">'), ...add("b.html", image)], denied("a11y-image-alt", "a.html")],
+      ["one is edited where it is", { "a.html": `<p>a</p>\n${image}\n` }, swap("a.html", image, '<img src="z.png">'), []],
+      // Only the file that uses the class is a reason to look outside the patch.
+      ["other names hold the name of the class", { ...both, "src/Other.tsx": 'export const O = () => <a className="btn-2 xbtn outline-none" href="/">x</a>;' }, swap("src/Button.css", ring("btn"), ".x { color: inherit; }"), [`${naked} src/Button.tsx`]],
+    ]) {
+      const got = run(files, patch);
+      assert.deepEqual([rules === 1 ? got.rules.length : got.rules, got.denied], [rules, rules === 1 || rules.length > 0], `R14-agent-34: ${name}: ${got.text}`);
+    }
+    // R14-agent-34: a path in another case than on the disk, with a repository and without one.
+    writeFileSync(join(scratch, "r14-Case"), "");
+    if (existsSync(join(scratch, "r14-case"))) {
+      for (const git of [{}, { ".git/HEAD": "ref: refs/heads/main\n" }]) {
+        for (const patch of [swap("src/button.tsx", button("btn"), button("btn").replace(" outline-none", "")), ["*** Delete File: src/button.tsx"]]) {
+          const got = run({ ...both, ...git }, ["*** Delete File: src/Button.css", ...patch]);
+          assert.deepEqual([got.text, got.denied], ["", false], "R14-agent-34: another case");
+        }
+      }
+    }
+    // R14-agent-34: files beside the directory that Codex runs in, with a repository and without one.
+    for (const git of [{}, { ".git/HEAD": "ref: refs/heads/main\n" }]) {
+      const cwd = join(dir, "app");
+      const got = run({ "app/x.txt": "", ...git }, [...add("../src/Button.tsx", button("n")), ...add("../src/Button.css", ring("n"))], { cwd });
+      assert.deepEqual([got.text, got.denied], ["", false], "R14-agent-34: beside cwd");
+      assert.equal(run({ "app/x.txt": "", ...both, ...git }, ["*** Delete File: ../src/Button.css"], { cwd }).denied, true, "R14-agent-34: beside cwd, deleted");
+    }
+
     // What is not looked through is said, and is no reason to deny.
     const many = Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`src/a/${i}.css`, ""]));
     const capped = run({ ...many, "src/z.css": ring("btn") }, ["*** Delete File: src/z.css"]);
@@ -841,6 +886,37 @@ export function runSelfTest({
       }
     }
     assert.ok(rulesSeen.size > 50, String(rulesSeen.size));
+  });
+
+  section("r14-agent-36", () => {
+    // R14-agent-36: the pre-edit gate of Claude Code and Cursor denies an edit only for a finding that the edit adds.
+    const file = join(scratch, "r14-pre-edit", "a.html");
+    const image = '<img src="a.png">';
+    mkdirSync(dirname(file));
+    writeFileSync(join(dirname(file), "package.json"), "{}");
+    const start = `<p>one</p>\n${image}\n<p>two</p>\n`;
+    const gate = (tool, input, options = {}) => runHookStdin(JSON.stringify({ cwd: dirname(file), hook_event_name: "PreToolUse", tool_name: tool, tool_input: { file_path: file, ...input } }), { gate: "pre-edit", fileTimeoutMs: 0, ...options });
+    for (const [name, tool, input, denied] of [
+      ["an edit beside it", "Edit", { old_string: "one", new_string: "1" }, false],
+      ["a line above it", "Edit", { old_string: "<p>one</p>", new_string: "<p>one</p>\n<p>more</p>" }, false],
+      ["it is edited and stays", "Edit", { old_string: "a.png", new_string: "b.png" }, false],
+      ["it is fixed", "Edit", { old_string: image, new_string: '<img src="a.png" alt="">' }, false],
+      ["a second one", "Edit", { old_string: "<p>two</p>", new_string: image }, true],
+      ["the whole file, unchanged findings", "Write", { content: `${start}<p>three</p>\n` }, false],
+      ["the whole file, one more", "Write", { content: `${start}<img src="c.png">\n` }, true],
+      ["several edits", "MultiEdit", { edits: [{ old_string: "one", new_string: "1" }, { old_string: "two", new_string: "2" }] }, false],
+      ["several edits, one more", "MultiEdit", { edits: [{ old_string: "one", new_string: "1" }, { old_string: "<p>two</p>", new_string: image }] }, true],
+    ]) {
+      writeFileSync(file, start);
+      const out = gate(tool, input);
+      assert.equal(out.hookSpecificOutput?.permissionDecision, denied ? "deny" : undefined, `R14-agent-36: ${name}: ${JSON.stringify(out)}`);
+      if (denied) assert.match(out.hookSpecificOutput.additionalContext, /: 1 finding\(s\)/, `R14-agent-36: ${name}: only the new one is named`);
+      assert.equal(gate(tool, input, { format: "cursor" }).permission, denied ? "deny" : undefined, `R14-agent-36: Cursor: ${name}`);
+    }
+    // After the edit the old finding is reported, and a new file has none.
+    assert.match(runHookStdin(JSON.stringify({ cwd: dirname(file), hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: file } }), { fileTimeoutMs: 0 }).hookSpecificOutput.additionalContext, /a11y-image-alt/);
+    rmSync(file);
+    assert.equal(gate("Write", { content: start }).hookSpecificOutput.permissionDecision, "deny");
   });
 
   section("r14-agent-31", () => {
@@ -8547,8 +8623,10 @@ export function runSelfTest({
           assert.deepEqual(fileJson.files.projectStylesheets, { status: "complete", root: "../..", stylesheets: 3 }, `project stylesheets note: ${rel}`);
           for (const ev of ["PostToolUse", "PreToolUse"]) {
             const content = readFileSync(abs, "utf8");
+            if (ev === "PreToolUse") writeFileSync(abs, ""); // the edit adds the text
             const payload = JSON.stringify({ hook_event_name: ev, tool_name: "Write", tool_input: { file_path: abs, content }, cwd: modeDir });
             const out = spawnSync(process.execPath, [hookCli, "stdin"], { input: payload, encoding: "utf8" }).stdout.trim();
+            writeFileSync(abs, content);
             const ctxText = out && out !== "{}" ? String(JSON.parse(out).hookSpecificOutput?.additionalContext ?? "") : "";
             const stdinLines = [...ctxText.matchAll(/dsaf\/no-outline-none-naked \(line (\d+)\)/g)].map((m) => Number(m[1]));
             assert.deepEqual(stdinLines, expected[rel], `hook stdin ${ev} equals hook check <dir>: ${rel}`);
@@ -9962,7 +10040,7 @@ export function runSelfTest({
         const stdinIgnored = runHookStdin(JSON.stringify({ tool_input: { file_path: join(r2CfgRepo, "ignored/skip.css") }, cwd: r2CfgRepo }));
         assert.deepEqual(stdinIgnored, {}, "runHookStdin must respect dsaf.config.json ignores");
         const stdinDemoted = runHookStdin(
-          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r2CfgRepo, "src/app.css"), content: ".a { transition: all 0.2s ease; }\n" }, cwd: r2CfgRepo }),
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r2CfgRepo, "src/app.css"), content: ".a { transition: all 0.2s ease; }\n".repeat(2) }, cwd: r2CfgRepo }),
           { tier: "floor" }
         );
         assert.deepEqual(stdinDemoted, {}, "runHookStdin must apply config.profile & config.ruleSet before Floor blocking");
@@ -9999,7 +10077,7 @@ export function runSelfTest({
         assert.equal(promoRes.passed, false, "checkTarget(tier=floor) must catch Reflex rule promoted to error");
         assert.equal(promoRes.counts.floor, 1);
         const stdinPromo = runHookStdin(
-          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(promoDir, "btn.css"), content: "button:disabled { cursor: pointer; }\n" }, cwd: promoDir }),
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(promoDir, "btn.css"), content: "button:disabled { cursor: pointer; }\n".repeat(2) }, cwd: promoDir }),
           { tier: "floor" }
         );
         assert.equal(stdinPromo.hookSpecificOutput?.permissionDecision, "deny", "runHookStdin must deny PreToolUse for Reflex rule promoted to Floor");
@@ -10967,7 +11045,7 @@ export function runSelfTest({
       assert.deepEqual(preCss, [postCss, postCss, postCss], "pre-edit Write, Edit and MultiEdit report the custom stylesheet finding");
       const aCss = readFileSync(join(crDir, "src", "a.css"), "utf8");
       for (const ev of ["PreToolUse", "PostToolUse"]) {
-        assert.ok(!crHook(ev, { file_path: join(crDir, "src", "a.css"), content: aCss }, { reportUnusedIgnores: true }).some((l) => l.includes("dsaf/unused-ignore")), `${ev}: a used stylesheet waiver is not unused`);
+        assert.ok(!crHook(ev, { file_path: join(crDir, "src", "a.css"), content: aCss.repeat(2) }, { reportUnusedIgnores: true }).some((l) => l.includes("dsaf/unused-ignore")), `${ev}: a used stylesheet waiver is not unused`);
       }
       rmSync(crTsx);
       rmSync(crCss);
@@ -11096,7 +11174,7 @@ export function runSelfTest({
         "S-01: dsaf/hardcoded-color on same line must not silence non-color js-object rules"
       );
       const s01Pre = runHookStdin(
-        JSON.stringify({ hook_event_name: "PreToolUse", cwd: r1Dir, tool_input: { file_path: s01File, content: s01Code } }),
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: r1Dir, tool_input: { file_path: s01File, content: s01Code.repeat(2) } }),
         { tier: "floor" }
       );
       assert.match(String(s01Pre.hookSpecificOutput?.additionalContext || ""), /custom\/no-ml/, "S-01: runHookStdin blocks Floor js-object custom rule");
@@ -11127,7 +11205,7 @@ export function runSelfTest({
         })
       );
       const c04Pre = runHookStdin(
-        JSON.stringify({ hook_event_name: "PreToolUse", cwd: r1Dir, tool_input: { file_path: s01File, content: s01Code } }),
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: r1Dir, tool_input: { file_path: s01File, content: s01Code.repeat(2) } }),
         { tier: "floor" }
       );
       assert.equal(c04Pre.hookSpecificOutput?.permissionDecision, undefined, `C-04: waived custom/* rule does not crash or block runHookStdin: ${JSON.stringify(c04Pre)}`);
@@ -11224,7 +11302,7 @@ export function runSelfTest({
       const s23BadContent = 'export const W = () => <button className="outline-none">x</button>;\n';
       writeFileSync(s23VendFile, s23BadContent);
       assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent } }), { tier: "floor" }).hookSpecificOutput?.permissionDecision,
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent.repeat(2) } }), { tier: "floor" }).hookSpecificOutput?.permissionDecision,
         undefined,
         "S-23: runHookStdin pre-edit demotes vendored config match"
       );
@@ -11234,7 +11312,7 @@ export function runSelfTest({
         "S-23: runHookStdin post-edit demotes vendored config match"
       );
       assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent } }), { tier: "floor", gateVendored: true }).hookSpecificOutput?.permissionDecision,
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent.repeat(2) } }), { tier: "floor", gateVendored: true }).hookSpecificOutput?.permissionDecision,
         "deny",
         "S-23: gateVendored:true still blocks vendored file"
       );
@@ -11242,7 +11320,7 @@ export function runSelfTest({
       const s23GenContent = "/* @generated */\n" + s23BadContent;
       writeFileSync(s23MarkerFile, s23BadContent);
       assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23MarkerFile, content: s23GenContent } }), { tier: "floor" }).hookSpecificOutput?.permissionDecision,
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23MarkerFile, content: s23GenContent.repeat(2) } }), { tier: "floor" }).hookSpecificOutput?.permissionDecision,
         undefined,
         "S-23: pre-edit uses proposed content marker under trustVendoredMarkers:true"
       );
@@ -11858,7 +11936,7 @@ export function runSelfTest({
         "S3-05: clean control subdir config respecting root locks allows clean file"
       );
       const s305SubGated = runHookStdin(
-        JSON.stringify({ hook_event_name: "PreToolUse", cwd: s305Dir, tool_input: { file_path: s305SubFile, content: s305BadCode } }),
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: s305Dir, tool_input: { file_path: s305SubFile, content: s305BadCode.repeat(2) } }),
         { tier: "all" }
       );
       assert.equal(s305SubGated?.hookSpecificOutput?.permissionDecision, "deny", "S3-05: subdir config respecting root gateVendored:true still gates generated violation");
@@ -12059,12 +12137,12 @@ export function runSelfTest({
         ["generated", s403Gen, s403GenCode],
       ]) {
         assert.deepEqual(
-          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: filePath, content } }), { config: s403Cfg, gate: "pre-edit" }),
+          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: filePath, content: content.repeat(2) } }), { config: s403Cfg, gate: "pre-edit" }),
           {},
           `S4-03: PreToolUse with explicit config honors locked policy (${label})`
         );
         assert.deepEqual(
-          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: filePath, content } }), { gate: "pre-edit" }),
+          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: filePath, content: content.repeat(2) } }), { gate: "pre-edit" }),
           {},
           `S4-03: PreToolUse auto-loaded config honors locked policy (${label})`
         );
@@ -12087,12 +12165,12 @@ export function runSelfTest({
       const s403StrictCfg = loadEffectiveConfig(s403Dir);
       assert.equal(checkTarget(s403Dir, { config: s403StrictCfg }).counts.floor, 2, "S4-03 failing control: profile-only lock keeps 2 Floor findings");
       assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: s403Story, content: s403StoryCode } }), { config: s403StrictCfg, gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: s403Story, content: s403StoryCode.repeat(2) } }), { config: s403StrictCfg, gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
         "deny",
         "S4-03 failing control: profile-only lock still denies story Floor violation"
       );
       assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: s403Gen, content: s403GenCode } }), { config: s403StrictCfg, gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: s403Gen, content: s403GenCode.repeat(2) } }), { config: s403StrictCfg, gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
         "deny",
         "S4-03 failing control: profile-only lock still denies generated Floor violation"
       );
@@ -12134,7 +12212,7 @@ export function runSelfTest({
         "S4-04: workspace_roots canonical fallback picks matching symlinked root"
       );
       assert.equal(
-        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404PromoFile, content: s404AnimCss } }), { gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404PromoFile, content: s404AnimCss.repeat(2) } }), { gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
         "deny",
         "S4-04: PreToolUse with symlinked cwd enforces nested promoted rule"
       );
@@ -12148,7 +12226,7 @@ export function runSelfTest({
       writeFileSync(s404TokenTarget, s404TokenCss);
       assert.deepEqual(
         runHookStdin(
-          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404TokenTarget, content: s404TokenCss } }),
+          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404TokenTarget, content: s404TokenCss.repeat(2) } }),
           { gate: "pre-edit", tier: "all", dsCss: "tokens.css" }
         ),
         {},

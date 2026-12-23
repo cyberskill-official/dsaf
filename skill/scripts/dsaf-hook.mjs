@@ -26,7 +26,7 @@ import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
+import { jsonTextLike, stableInstallPath, userScopePath, utf8Bom } from "./lib/config-files.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { allOf, neverBoth, readCondition } from "./lib/render-conditions.mjs";
 import {
@@ -137,8 +137,9 @@ import {
   TEMPLATE_TAG_RE,
 } from "./lib/source-lexer.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
-import { withBaseView } from "./lib/base-view.mjs";
-import { buildFindingKey } from "./audit-diff.mjs";
+import { nameFold, withBaseView } from "./lib/base-view.mjs";
+import { buildFindingKey, normalizeSnippet } from "./audit-diff.mjs";
+import { findingLineSpan } from "./changed-lines.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
   Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
@@ -29339,11 +29340,11 @@ function applyPatchChunks(text, chunks) {
 
 const PATCH_STYLE_USERS_MAX_FILES = 2000;
 /**
- * UI files outside a patch that name a class whose focus style the patch takes away: their verdict can change with it.
- * `files`: Map path -> `{ text, before }` of the patch. Returns `{ names, users, complete }`: the classes, Map path -> text, and
+ * UI files outside a patch that use a class whose focus style the patch takes away: their verdict can change with it.
+ * `files`: Map path -> `{ text, before }` of the patch, `isInPatch(path)`. Returns `{ names, users, complete }`: the classes, Map path -> text, and
  * false when the project is too large to look through before `end`.
  */
-function focusStyleUsers(files, cwd, end) {
+function focusStyleUsers(files, isInPatch, cwd, end) {
   const isSheet = (path) => COMPANION_STYLESHEET_EXTS.has(extname(path).toLowerCase());
   const defsOf = (pick) => {
     const all = new Map();
@@ -29356,20 +29357,64 @@ function focusStyleUsers(files, cwd, end) {
   const kept = defsOf("text");
   const lost = new Map([...defsOf("before")].filter(([name]) => !kept.has(name)));
   const out = { names: [...lost.keys()], users: new Map(), complete: true };
+  const usesOne = new RegExp(`(?<![\\w-])(?:${out.names.map((name) => name.replace(/[^\w-]/g, "\\$&")).join("|")})(?![\\w-])`);
   for (const root of new Set([...lost.values()].map((path) => findProjectRootDir(dirname(path)) ?? cwd))) {
     const walk = { maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
     const found = collectUiFiles(root, walk);
     if (walk.walkCapped || found.length > PATCH_STYLE_USERS_MAX_FILES) out.complete = false;
     for (const { full } of found.slice(0, PATCH_STYLE_USERS_MAX_FILES)) {
       if (performance.now() > end) return { ...out, complete: false };
-      if (files.has(full)) continue;
+      if (isInPatch(full)) continue;
       try {
         const text = decodeSourceBytes(readFileSync(full));
-        if (text?.includes("outline") && out.names.some((name) => text.includes(name))) out.users.set(full, text);
+        if (text?.includes("outline") && usesOne.test(text)) out.users.set(full, text);
       } catch {} // not readable now, so not judged before the patch either
     }
   }
   return out;
+}
+
+/** The source text of a finding, for `addedFindings`: its tag or declaration, and the line that starts what is in the tag. */
+function findingSource(lines, f, stylesheet) {
+  const first = lines[f.line - 1];
+  if (first === undefined) return "";
+  if (first.length > 2000) return normalizeSnippet(first.slice(Math.max(0, (f.column ?? 1) - 1)).slice(0, 200)); // minified
+  const [from, to] = findingLineSpan(lines, f.line, { column: f.column, stylesheet });
+  const indent = (line) => line.length - line.trimStart().length;
+  const child = !stylesheet && /[^/]>\s*$/.test(lines[to - 1]) && lines[to]?.trim() && indent(lines[to]) > indent(lines[from - 1]);
+  return normalizeSnippet(lines.slice(from - 1, to + Number(Boolean(child))).join("\n"));
+}
+
+/**
+ * The findings of an edit that were not there before, as a Set. `after` and `before`: `{ origin, text, findings }` for each file, with
+ * the file it was before the edit in `origin`. A finding is old when it has the same rule, message (line numbers aside) and source
+ * text as one from before, in any file, because code moves; or only the same rule and message in its own file. Each old finding
+ * answers for one.
+ */
+function addedFindings(after, before) {
+  const listOf = (files) =>
+    files.flatMap(({ origin, text, findings }) => {
+      const lines = findings?.length > 0 ? text.split(/\r?\n/) : [];
+      const stylesheet = COMPANION_STYLESHEET_EXTS.has(extname(origin).toLowerCase());
+      return (findings ?? []).map((f) => ({ f, origin, key: buildFindingKey({ ...f, file: "x" }), source: findingSource(lines, f, stylesheet) }));
+    });
+  let [added, old] = [listOf(after), listOf(before)];
+  for (const idOf of [(x) => [x.key, x.source, x.origin], (x) => [x.key, x.source || x.origin], (x) => [x.key, x.origin]]) {
+    const left = new Map();
+    for (const x of old) {
+      const id = JSON.stringify(idOf(x));
+      if (left.has(id)) left.get(id).push(x);
+      else left.set(id, [x]);
+    }
+    const used = new Set();
+    added = added.filter((x) => {
+      const match = left.get(JSON.stringify(idOf(x)))?.pop();
+      if (match) used.add(match);
+      return !match;
+    });
+    old = old.filter((x) => !used.has(x));
+  }
+  return new Set(added.map((x) => x.f));
 }
 
 /**
@@ -29400,11 +29445,33 @@ function runPatchHook(payload, isPreEdit, options) {
     return runHookStdin(JSON.stringify(input), { ...options, raw: true, gate: isPreEdit ? "pre-edit" : "post-edit", format: "codex", fileTimeoutMs: left === Infinity ? 0 : left });
   };
 
+  // The place a path leads to, whatever way it is written: in another case where the disk ignores that, or through a linked
+  // directory. The view of the patch needs all its files below one root.
+  const placeOf = (path) => {
+    try {
+      if (lstatSync(path).isSymbolicLink()) return join(canonicalizePathWithAncestor(dirname(path)), basename(path));
+    } catch {} // not there yet
+    return canonicalizePathWithAncestor(path);
+  };
+  const realCwd = canonicalizePathWithAncestor(cwd);
+  const places = files.flatMap((f) => [f.path, f.moveTo ?? f.path]).map((path) => placeOf(resolve(cwd, path)));
+  const isBelow = (dir, path) => !/^\.\.(?:[\\/]|$)/.test(relative(dir, path)) && !isAbsolute(relative(dir, path));
+  let root = findGitRoot(realCwd) ?? realCwd;
+  for (const place of places) while (!isBelow(root, place) && dirname(root) !== root) root = dirname(root);
+  const fold = nameFold(root);
+  const spelled = new Map(); // folded place -> the path as the patch writes it first
+  const pathOf = (path) => {
+    const full = resolve(cwd, path);
+    const key = fold(placeOf(full));
+    if (!spelled.has(key)) spelled.set(key, full);
+    return spelled.get(key);
+  };
+
   // Each path as the whole patch leaves it: `name` as the patch writes it, `text` (null for a file that is gone), and `why` that is
   // not known. `before`: the text it had, in the file `origin`.
   const after = new Map();
   for (const { kind, path, moveTo, text, chunks } of files) {
-    const [from, to] = [resolve(cwd, path), resolve(cwd, moveTo ?? path)];
+    const [from, to] = [pathOf(path), pathOf(moveTo ?? path)];
     const earlier = after.get(from);
     const next = { name: moveTo ?? path, text, before: earlier?.before ?? null, origin: earlier?.origin ?? from };
     if (isPreEdit && !error) {
@@ -29428,20 +29495,14 @@ function runPatchHook(payload, isPreEdit, options) {
   const judge = (files, view) => {
     const results = view(() => [...files].filter(([path, file]) => isUi(path) && !file.gone).map(([path, file]) => ({ file, res: file.why ? { notChecked: file.why } : check(path, file.text) })));
     if (!isPreEdit || !results.some(({ res }) => res.findings)) return results;
-    const keyOf = (f) => buildFindingKey({ ...f, file: "x" }); // no line number, and no file: the patch can move it
     const old = new Map();
-    for (const { origin, before } of files.values()) if (before !== null && isUi(origin) && !old.has(origin)) old.set(origin, check(origin, before));
-    const had = new Map([...old].map(([origin, { findings = [] }]) => [origin, findings.map(keyOf)]));
-    const isOld = (keys, f) => {
-      const at = keys?.indexOf(keyOf(f)) ?? -1;
-      if (at !== -1) keys.splice(at, 1);
-      return at !== -1;
-    };
-    for (const result of results) {
-      if (result.res.findings && old.get(result.file.origin)?.notChecked) result.res = old.get(result.file.origin);
-      if (result.res.findings) result.res.findings = result.res.findings.filter((f) => !isOld(had.get(result.file.origin), f));
-    }
-    for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => ![...had.values()].some((keys) => isOld(keys, f)));
+    for (const { origin, before } of files.values()) if (before !== null && isUi(origin) && !old.has(origin)) old.set(origin, { origin, text: before, res: check(origin, before) });
+    for (const result of results) if (result.res.findings && old.get(result.file.origin)?.res.notChecked) result.res = old.get(result.file.origin).res;
+    const added = addedFindings(
+      results.map(({ file, res }) => ({ origin: file.origin, text: file.text, findings: res.findings })),
+      [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings }))
+    );
+    for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => added.has(f));
     return results;
   };
 
@@ -29449,17 +29510,16 @@ function runPatchHook(payload, isPreEdit, options) {
   if (!isPreEdit) results.push(...judge(after, (fn) => fn()));
   else if (!error) {
     // Codex does not apply a patch that it cannot read.
-    const root = findGitRoot(canonicalizePathWithAncestor(cwd)) ?? canonicalizePathWithAncestor(cwd);
     const entries = new Map();
     for (const [path, { text, why, gone }] of after) {
-      const rel = slashPath(relative(root, canonicalizePathWithAncestor(path)));
-      if (why || rel === "" || rel.startsWith("../") || isAbsolute(rel)) continue;
+      if (why || !isBelow(root, placeOf(path))) continue; // on another drive, which has no root in common
+      const rel = slashPath(relative(root, placeOf(path)));
       const bytes = gone ? null : Buffer.from(text);
       entries.set(rel, gone ? null : { type: "file", size: bytes.length, read: () => bytes });
     }
     const patched = (fn) => withBaseView(root, entries, fn);
     results.push(...judge(after, patched));
-    const { names, users, complete } = focusStyleUsers(after, cwd, end);
+    const { names, users, complete } = focusStyleUsers(after, (path) => spelled.has(fold(placeOf(path))), cwd, end);
     results.push(...judge(new Map([...users].map(([path, text]) => [path, { name: slashPath(relative(cwd, path)), text, before: text, origin: path }])), patched));
     if (!complete) skip("other files", `too many to look for ${names.slice(0, 5).map((n) => `.${n}`).join(", ")}, whose focus style this patch takes away`);
   }
@@ -29493,6 +29553,7 @@ function runPatchHook(payload, isPreEdit, options) {
 
 /** `options.raw` (for `runPatchHook`): the result is `{ findings, note }`, `{ notChecked }` or `{}` instead of an answer to the client. */
 export function runHookStdin(rawStdin, options = {}) {
+  const startedAt = performance.now();
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
   let payload = null;
@@ -29795,8 +29856,8 @@ export function runHookStdin(rawStdin, options = {}) {
   };
   let res;
   let proposedContent = null;
+  let diskText = null;
   if (isPreEdit) {
-    let diskText = null;
     const preLst = preTargetCheck?.preLst || null;
     if (preLst) {
       try {
@@ -29996,10 +30057,17 @@ export function runHookStdin(rawStdin, options = {}) {
   }
   const optTier = String(options.tier || "floor").toLowerCase();
   const includeUnusedIgnores = Boolean(options.reportUnusedIgnores);
-  const blocking = gatedActive.filter((f) => {
+  let blocking = gatedActive.filter((f) => {
     if (includeUnusedIgnores && isUnusedOrUnknownIgnore(f)) return true;
     return optTier === "all" ? f.tier === "floor" || f.tier === "reflex" : optTier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
   });
+  if (isPreEdit && !options.raw && diskText !== null && blocking.length > 0) {
+    // Only what the edit adds is held against it. Without an answer for the file as it is now, every finding counts as added.
+    const left = stdinBudgetMs > 0 ? stdinBudgetMs - (performance.now() - startedAt) : Infinity;
+    const old = left <= 0 ? {} : runHookStdin(JSON.stringify({ ...payload, tool_input: { file_path: filePath, content: diskText } }), { ...options, raw: true, gate: "pre-edit", fileTimeoutMs: left === Infinity ? 0 : left });
+    const added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }]);
+    blocking = blocking.filter((f) => added.has(f));
+  }
   if (blocking.length === 0) return {};
 
   const hasFloor = blocking.some((f) => f.tier === "floor");
@@ -30667,6 +30735,8 @@ function readCommand(words) {
         payloads.push({ word: words[payloadIdx], sliceStart: 0 });
         if (payloadIdx + 1 < words.length) starts.push(payloadIdx);
       }
+    } else if (programName(words[ci]) === "ssh") {
+      if (/\s/.test(words.at(-1).val)) payloads.push({ word: words.at(-1), sliceStart: 0 }); // ssh host "command"
     } else if (!NOT_A_WRAPPER_RE.test(programName(words[ci]))) {
       const at = words.findIndex((w, i) => i > ci && /^(?:-[a-z]*c|--?command)$/i.test(w.val));
       if (at !== -1 && at + 1 < words.length) payloads.push({ word: words[at + 1], sliceStart: 0 });
@@ -30675,16 +30745,19 @@ function readCommand(words) {
   return { starts, payloads };
 }
 
-/** Every simple command in a shell command, payloads included: `ci` is the word it starts, `outerMap` the place in `command` of each character of a payload. */
-function simpleCommands(command, depth = 0, outerMap = null) {
+/**
+ * Every simple command in a shell command, payloads included: `ci` is the word it starts, `outerMap` the place in `command` of each
+ * character of a payload, and `here` is false in a payload for a program that can run it on another machine (`docker exec x sh -c "…"`).
+ */
+function simpleCommands(command, depth = 0, outerMap = null, here = true) {
   const found = [];
   if (typeof command !== "string" || depth > 4) return found;
   for (const words of splitShellCommandsAndWords(command, { withOffsets: true })) {
     const { starts, payloads } = readCommand(words);
-    for (const ci of starts) found.push({ words, ci, outerMap });
+    for (const ci of starts) found.push({ words, ci, outerMap, here });
     for (const { word, sliceStart } of payloads) {
       const at = word.charStarts.slice(sliceStart);
-      found.push(...simpleCommands(word.val.slice(sliceStart), depth + 1, outerMap ? at.map((i) => outerMap[i]) : at));
+      found.push(...simpleCommands(word.val.slice(sliceStart), depth + 1, outerMap ? at.map((i) => outerMap[i]) : at, here && (words[starts[0] - 1]?.val === "eval" || startsHere(words, starts[0] ?? words.length, words.indexOf(word)))));
     }
   }
   return found;
@@ -30930,11 +31003,30 @@ const OWN_PREFIX_RE = /^(?:env|\w+=.*)$/s;
 /** Is word `at` started in the directory of the command? `env -C`, `timeout`, `flock` and the like can hold another one. */
 const startsInDir = (words, at) => words.slice(0, at).every((w) => OWN_PREFIX_RE.test(w.val));
 
+// Programs that start another one on this machine. Any other program in front of a call (`docker exec`, `ssh`, `wsl`, `chroot`) can
+// start it where the paths are not those of this machine.
+const LOCAL_SHELL_RE = /^(?:eval|sh|bash|zsh|dash|ksh|ash|cmd)$/;
+const LOCAL_FRONT_RE = /^(?:env|g?timeout|nice|ionice|nohup|time|exec|command|builtin|flock|setsid|stdbuf|caffeinate|sudo|doas)$/;
+/**
+ * Is what stands from word `at` started on this machine? Between it and the program `ci` are only options, numbers, variables, other
+ * local programs, `exec` of a package runner and the file of `flock`.
+ */
+const startsHere = (words, ci, at) => {
+  if (at <= ci) return true;
+  const head = programName(words[ci]);
+  if (LOCAL_SHELL_RE.test(head)) return true;
+  const isLocal = (w) => /^(?:-.*|[\d.]+[smhd]?|\w+=.*)$/s.test(w.val) || LOCAL_FRONT_RE.test(programName(w)) || LOCAL_SHELL_RE.test(programName(w));
+  const between = words.slice(ci + 1, at).filter((w) => !isLocal(w));
+  if (DSAF_HOOK_PKG_RUNNERS.has(head)) return between.every((w) => /^(?:exec|dlx|x|run)$/.test(w.val));
+  return LOCAL_FRONT_RE.test(head) && between.length <= Number(head === "flock");
+};
+
 /** What a DSAF call cannot start without: its program, its script or the program in front of it, when it is gone; or null. `fixed`: do not judge relative paths. */
 function missingForCall(words, ci, call, dir, fixed) {
   // A shell runs a package name in backticks as a command, and there is none of that name.
   if (call.targets.some(({ word }) => word.raw.includes("`"))) return words[call.scriptAt].raw;
   const { at, scriptAt } = call;
+  if (!startsHere(words, ci, at)) return goneWord(words[ci], dir, { fixed: true });
   const elsewhere = fixed || !startsInDir(words, at) || words.slice(at, scriptAt).some((w) => /^(?:-C|--(?:cwd|dir|prefix))/.test(w.val));
   for (const i of new Set([ci, at, scriptAt])) {
     const isPath = i === scriptAt && i !== at && DSAF_SCRIPT_RUNNER_RE.test(programName(words[at]));
@@ -31059,11 +31151,12 @@ const PUTS_FILES_RE = /^(?:npm|pnpm|yarn|bun|corepack|git|curl|wget|cp|mv|ln|tar
  */
 export function deadHookPath(command, dir = null) {
   if (!isDsafHookCmd(command)) return null;
-  const parts = simpleCommands(command).map(({ words, ci }) => ({ words, ci, call: dsafCallIn(words, ci) }));
+  const parts = simpleCommands(command).map(({ words, ci, here }) => ({ words, ci, here, call: dsafCallIn(words, ci) }));
   const calls = parts.filter(({ words, call }) => call && readsStdin(words, call));
   const isUnclear = parts.some((part) => part.words.some((w) => /^(?:HOME|CLAUDE_PROJECT_DIR)=/.test(w.val) || (!calls.includes(part) && PUTS_FILES_RE.test(programName(w)))));
   // A `stdin` that belongs to no call seen here can be a call that is not seen, as in `$(…)`.
   if (isUnclear || command.match(/(?<![\w-])stdin(?![\w-])/g).length > calls.length) return null;
+  if (calls.some(({ here }) => !here)) return null;
   const gone = calls.map(({ words, ci, call }) => missingForCall(words, ci, call, dir, true));
   if (gone.every((path) => path !== null)) return gone[0];
   const tokens = plainTokens(command);
@@ -31262,8 +31355,10 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   else if (agent === "codex") relTarget = ".codex/hooks.json";
   else throw new Error(`Unsupported agent '${agent}'. Expected claude, cursor, or codex.`);
 
-  const targetFile = join(projectDir, relTarget);
-  assertWritableOutputFile(targetFile, relTarget, { rootDir: projectDir });
+  // `--dir ~` is the user scope of the client, which can be in another directory.
+  const targetFile = userScopePath(projectDir, relTarget.split("/"));
+  const rootDir = targetFile === join(projectDir, relTarget) ? projectDir : dirname(targetFile);
+  assertWritableOutputFile(targetFile, relTarget, { rootDir });
   const { hasPre, hasPost } = gate ? {} : inspectDsafHookState(targetFile, agent, { dir: projectDir });
   const cleanGate = String(gate || (hasPre ? (hasPost ? "both" : "pre-edit") : "post-edit")).trim().toLowerCase();
   if (!["post-edit", "pre-edit", "both"].includes(cleanGate)) {
@@ -31341,7 +31436,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   }
 
   if (JSON.stringify(cfg) !== before) {
-    writeValidatedOutputFile(targetFile, jsonTextLike(rawText, cfg, relTarget), { label: relTarget, rootDir: projectDir });
+    writeValidatedOutputFile(targetFile, jsonTextLike(rawText, cfg, relTarget), { label: relTarget, rootDir });
   }
   return {
     agent,
