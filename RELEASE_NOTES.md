@@ -107,8 +107,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix` lists `transition: all` and `transition-all` as manual when a duration, delay or easing has more than one value, also through a Tailwind class (`duration-[.2s,1s]`) or a custom property, and when the element has `transition-discrete`.
 - The pre-edit gate of Claude Code and Cursor denies an edit only for a finding that the edit adds. Before, a finding that the file already had blocked every edit of it. The post-edit check still reports it.
 - `dsaf setup`, `mcp install`, `install-skill`, `hook install --dir ~`, `doctor` and `update` follow `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Before, they used `~/.claude`, `~/.claude.json` and `~/.codex`, which the client does not read when these are set. Run `dsaf setup` again if you set one of them.
-- A baseline entry answers for one finding. While that finding is still there (also when it is waived), or this run did not check its file (`--scope`, `ignores`, size), a copy in another file is new and fails `--fail-on-new`. Moving, renaming or splitting files still gives no new findings.
-- Findings of the browser audit are identified in a baseline by page and selector. Before, all findings of one rule on a local page looked the same. Older baselines still match on the same page; rewrite them with `dsaf baseline write . --findings <report.json>`.
+- A baseline entry answers for one finding. While that finding is still there (also when it is waived), or this run did not check its file (`--scope`, `ignores`, size), a copy in another file is new and fails `--fail-on-new`. Moving, renaming or splitting files still gives no new findings. `write` and `prune` also keep the entries of a check that the run did not make (another `DESIGN.md`, a browser option, `--rtl`) and of a rule that is off in the config.
+- Findings of the browser audit are identified in a baseline by page and selector, or by the name that the check gives the element. Before, all findings of one rule on a local page looked the same. Older baselines still match on the same page; rewrite them with `dsaf baseline write . --findings <report.json>`.
 - `dsaf baseline` and `dsaf diff` refuse a report that was cut or written with `--scope-new` (exit `2`; use `--max-findings-in-summary 0`). Comparing a report whose files or pages could not be analysed exits `3`.
 - `dsaf baseline write --scope <dir>` keeps the entries outside the scope, and new findings inside it need `--allow-increase`.
 
@@ -189,7 +189,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A message about a `<style lang="less">` block names Less variables as they are written, and an SCSS block in the same file keeps its `$names`.
 - An `outline:` declaration without a value is no longer reported as a removed focus outline.
 - With `--changed-lines`, a new file under the old name of a file renamed earlier on the base branch no longer uses that file's baseline entry.
-- A baseline records which findings were waived when it was written (`waived`). Audit reports list waived findings in `waivedFindings` and the audited directory in `scope`. Comparisons report entries they could not judge in `notJudgedCount`.
+- A baseline records which findings were waived when it was written (`waived`). Audit reports list waived findings in `waivedFindings` and the audited directory in `scope`. Comparisons report entries they could not judge in `notJudgedCount`. Reports also list the checks made on request (`optionalChecks`, `runtime.options`) and the ids of custom rules (`config.customRules`).
 - `files.excluded` also lists token and document files that `ignores` leaves out.
 
 ## v2026.12.15 (2026-12-19)
