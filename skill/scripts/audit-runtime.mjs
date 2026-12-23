@@ -11473,126 +11473,353 @@ export async function inspectElement(page, selector = "", opts = {}) {
     const canvasRgb = parseCol(getComputedStyle(canvasProbe).color);
     canvasProbe.remove();
 
-    // The element and its ancestors, inside out.
-    const nodes = [];
-    for (let cur = el; cur && cur.nodeType === 1; cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.().host || null) nodes.push(cur);
-    const running = (n) => (n.getAnimations?.() || []).filter((a) => a.playState === "running");
-    // An entrance animation ends first; what still runs after 1.5 s is a reason for no contrast (see `readBackdrop`).
-    const ending = nodes.flatMap(running).filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime));
+    const flatParent = (n) => n.assignedSlot || n.parentElement || n.getRootNode?.().host || null;
+    /** The element and its ancestors, inside out. `display: contents` has no box: no background, no opacity, no filter. */
+    const chainOf = (n) => {
+      const out = [];
+      for (let cur = n; cur && cur.nodeType === 1; cur = flatParent(cur)) if (getComputedStyle(cur).display !== "contents") out.push(cur);
+      return out;
+    };
+    const running = (n, opts) => (n.getAnimations?.(opts) || []).filter((a) => a.playState === "running");
+    // An entrance animation ends first; what still runs after 1.5 s is a reason for no contrast (see `readPoint`).
+    const ending = [...chainOf(el).flatMap((n) => running(n)), ...running(el, { subtree: true })].filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime));
     if (ending.length > 0) await Promise.race([Promise.allSettled(ending.map((a) => a.finished)), new Promise((done) => setTimeout(done, 1500))]);
 
-    const isShown = (n) => n.checkVisibility?.({ opacityProperty: true, checkOpacity: true, visibilityProperty: true, checkVisibilityCSS: true }) !== false;
-    const paintsLayer = (c) => (c.backgroundImage !== "none" && c.backgroundImage !== "") || parseCol(c.backgroundColor)[3] > 0;
-    const paints = (n) => isShown(n) && (/^(?:img|picture|video|canvas|svg|iframe|object)$/i.test(n.tagName) || Boolean(n.ownerSVGElement) || paintsLayer(getComputedStyle(n)));
-    const paintedPseudo = (n) =>
-      isShown(n) &&
-      ["::before", "::after"].find((p) => {
-        const c = getComputedStyle(n, p);
-        return !/^(?:none|normal)$/.test(c.content) && c.visibility !== "hidden" && Number.parseFloat(c.opacity) > 0 && (paintsLayer(c) || /url\(|gradient\(/.test(c.content));
+    const inkOf = (c) => (c.webkitTextFillColor && c.webkitTextFillColor !== "currentcolor" ? c.webkitTextFillColor : c.color);
+    const nameOf = (n) => `<${n.tagName.toLowerCase()}>`;
+    const isShown = (n) =>
+      n.checkVisibility?.({ opacityProperty: true, checkOpacity: true, visibilityProperty: true, checkVisibilityCSS: true }) !== false ||
+      // Without a box of its own it counts as not visible, but its text and its `::before` are.
+      (getComputedStyle(n).display === "contents" && getComputedStyle(n).visibility !== "hidden" && Boolean(flatParent(n)) && isShown(flatParent(n)));
+    const isImage = (n) => /^(?:img|video|canvas|svg|iframe|object|embed)$/i.test(n.tagName) || Boolean(n.ownerSVGElement);
+    const hasImage = (c) => c.backgroundImage !== "none" && c.backgroundImage !== "";
+    const isSet = (value) => Boolean(value) && value !== "none";
+    /** Where the point is in the box: "inside" the padding box, on the "border", or "outside". */
+    const placeIn = (n, c, x, y) => {
+      let place = "outside";
+      for (const b of n.getClientRects()) {
+        if (x < b.left || x > b.right || y < b.top || y > b.bottom) continue;
+        const edge = (side) => Number.parseFloat(c[`border${side}Width`]) || 0;
+        if (x > b.left + edge("Left") && x < b.right - edge("Right") && y > b.top + edge("Top") && y < b.bottom - edge("Bottom")) return "inside";
+        place = "border";
+      }
+      return place;
+    };
+    const shadowsOf = (c) =>
+      !isSet(c.boxShadow) ? [] : c.boxShadow.split(/,(?![^(]*\))/).flatMap((s) => {
+        const color = /[a-z-]+\([^)]*\)/.exec(s)?.[0];
+        const [dx = 0, dy = 0, blur = 0, spread = 0] = (s.replace(color, "").match(/-?[\d.]+(?=px)/g) || []).map(Number);
+        return color && parseCol(color)[3] === 0 ? [] : [{ dx, dy, grow: blur + spread, inset: /\binset\b/.test(s) }];
       });
-
+    const insetShadowAt = (n, c, x, y) =>
+      shadowsOf(c).some((s) => s.inset && [...n.getClientRects()].some((b) => x - b.left < s.grow + s.dx || b.right - x < s.grow - s.dx || y - b.top < s.grow + s.dy || b.bottom - y < s.grow - s.dy));
+    const isTurned = (c) => (isSet(c.rotate) && c.rotate !== "0deg") || (isSet(c.transform) && !/^matrix\([^,]+, 0, 0, /.test(c.transform));
+    /** "outline" or "shadow" if one that is painted outside the box, or an outline inside it, can be there: no hit test finds these. */
+    const glowAt = (n, c, x, y) => {
+      const near = (b, left, top, right, bottom) => x > b.left - left && x < b.right + right && y > b.top - top && y < b.bottom + bottom;
+      const ring = isSet(c.outlineStyle) && parseCol(c.outlineColor)[3] > 0 ? Number.parseFloat(c.outlineWidth) || 0 : 0;
+      const gap = Number.parseFloat(c.outlineOffset) || 0;
+      const boxes = [...n.getClientRects()];
+      // Of a turned box, only the outer edge is known.
+      const isOutside = (b, by) => !near(b, by, by, by, by) || chainOf(n).some((a) => isTurned(getComputedStyle(a)));
+      // An outline is thin and can run between two points: 8px next to it count too.
+      const [outer, hole] = [gap + ring + 8, gap - 8];
+      if (ring > 0 && boxes.some((b) => near(b, outer, outer, outer, outer) && isOutside(b, hole))) return "outline";
+      // `drop-shadow()` has no spread. What it falls from can be longer than the box; that is not looked at.
+      const drops = [...(c.filter || "").matchAll(/drop-shadow\((?:[^()]|\([^()]*\))*\)/g)].map(([d]) => (d.match(/-?[\d.]+(?=px)/g) || []).map(Number)).map(([dx = 0, dy = 0, blur = 0]) => ({ dx, dy, grow: blur * 2 }));
+      const shadows = [...shadowsOf(c).filter((s) => !s.inset), ...drops];
+      return boxes.some((b) => shadows.some((s) => near(b, s.grow - s.dx, s.grow - s.dy, s.grow + s.dx, s.grow + s.dy)) && isOutside(b, 0)) ? "shadow" : null;
+    };
+    /** The same for a `::before` or `::after`: its box is not known, so near its element is enough. */
+    const pseudoGlowAt = (n, x, y) => {
+      for (const p of ["::before", "::after"]) {
+        const c = getComputedStyle(n, p);
+        if (/^(?:none|normal)$/.test(c.content) || c.visibility === "hidden" || Number.parseFloat(c.opacity) === 0) continue;
+        const px = (...names) => Math.max(0, ...names.map((name) => Math.abs(Number.parseFloat(c[name])) || 0));
+        const ring = isSet(c.outlineStyle) && parseCol(c.outlineColor)[3] > 0 ? px("outlineWidth") + px("outlineOffset") : 0;
+        const shadow = Math.max(0, ...shadowsOf(c).filter((s) => !s.inset).map((s) => s.grow + Math.max(Math.abs(s.dx), Math.abs(s.dy))));
+        if (ring === 0 && shadow === 0) continue;
+        // Like an outline, a positioned one is over the boxes in the element.
+        const kind = ring > 0 || (c.position !== "static" && !(Number(c.zIndex) < 0)) ? "outline" : "shadow";
+        if (/^(?:absolute|fixed)$/.test(c.position) && getComputedStyle(n).position === "static") return kind;
+        const far = Math.max(ring, shadow) + px("top", "right", "bottom", "left") + px("marginTop", "marginRight", "marginBottom", "marginLeft");
+        const [w, h] = [px("width"), px("height")];
+        if ([...n.getClientRects()].some((b) => x > b.left - far - Math.max(0, w - b.width) && x < b.right + far + Math.max(0, w - b.width) && y > b.top - far - Math.max(0, h - b.height) && y < b.bottom + far + Math.max(0, h - b.height))) return kind;
+      }
+      return null;
+    };
+    const textRects = (texts) =>
+      texts.flatMap((t) => {
+        const range = document.createRange();
+        range.selectNodeContents(t);
+        return [...range.getClientRects()].filter((b) => b.width > 0 && b.height > 0);
+      });
+    const ownTexts = (n) => [...n.childNodes].filter((t) => t.nodeType === 3 && t.data.trim());
+    const holds = (rects, x, y) => [...rects].some((b) => b.left <= x && x <= b.right && b.top <= y && y <= b.bottom);
+    const paintsBox = (c) => hasImage(c) || parseCol(c.backgroundColor)[3] > 0 || isSet(c.backdropFilter || c.webkitBackdropFilter);
+    /** Whether an element that is hit at the point can paint there: false only when nothing of it can. */
+    const paintsAt = (n, x, y) => {
+      if (!isShown(n)) return false;
+      const c = getComputedStyle(n);
+      return (
+        isImage(n) || paintsBox(c) || insetShadowAt(n, c, x, y) || (isSet(c.appearance) && n.tagName !== "BUTTON") || placeIn(n, c, x, y) === "border" || (isSet(c.borderImageSource) && /fill/.test(c.borderImageSlice)) ||
+        Boolean(customElements.get(n.localName) && !n.shadowRoot) || holds(textRects(ownTexts(n)), x, y)
+      );
+    };
+    const hasBorder = (c) => ["Top", "Right", "Bottom", "Left"].some((s) => Number.parseFloat(c[`border${s}Width`]) > 0 && parseCol(c[`border${s}Color`])[3] > 0);
+    /** The `::before` or `::after` that can paint, or undefined. A glyph in it is content when the element has no other text. */
+    const paintedPseudo = (n, glyphs, which = ["::before", "::after"]) =>
+      isShown(n) &&
+      which.find((p) => {
+        const c = getComputedStyle(n, p);
+        if (/^(?:none|normal)$/.test(c.content) || c.visibility === "hidden" || Number.parseFloat(c.opacity) === 0) return false;
+        return paintsBox(c) || hasBorder(c) || shadowsOf(c).some((s) => s.inset) || !(glyphs ? /^"[^"]*"$/ : /^"\s*"$/).test(c.content);
+      });
+    /** Painted with the boxes around it, before their text: not positioned, and no stacking context of its own. */
+    const isLow = (c) =>
+      c.position === "static" && Number(c.opacity) === 1 && !/paint|content|strict|layout/.test(c.contain) && !["transform", "translate", "rotate", "scale", "perspective", "filter", "backdropFilter", "clipPath", "maskImage", "webkitMaskImage"].some((p) => isSet(c[p])) &&
+      !/isolate/.test(c.isolation) && (c.willChange || "auto") === "auto" && (c.mixBlendMode || "normal") === "normal";
+    /** From an element up to what it shares with another: whether one of these is above the boxes around it, or null with a z-index. */
+    const lift = (from, other) => {
+      let lifted = false;
+      for (let a = from; a && !a.contains(other); a = a.parentElement) {
+        const c = getComputedStyle(a);
+        if (c.zIndex !== "auto" && Number(c.zIndex) !== 0) return null;
+        lifted ||= !isLow(c);
+      }
+      return lifted;
+    };
+    const comesBefore = (n, other) => Boolean(n.compareDocumentPosition(other) & 4);
+    /** Whether `n` is painted before the solid box `solid`, so that it does not show on it: true only when sure. */
+    const isUnder = (n, solid) => {
+      const [mine, its] = [lift(n, solid), lift(solid, n)];
+      return comesBefore(n, solid) && mine !== null && its !== null && (!mine || its);
+    };
     /**
-     * What lies at the center of the element, topmost first, and which of it has a `::before` or `::after` there.
-     * `pointer-events` hides nothing from it. The page is as before when it returns: no frame is drawn and no attribute
-     * changes meanwhile, the styles are constructed sheets (a CSP does not block them).
+     * The backgrounds and opacities behind the text from the root inwards, or why there is no contrast.
+     *
+     * There is a number only if all of this holds at each point of the text that is looked at:
+     *   1. The text is visible there, in the color of the element.
+     *   2. Down to the first solid background, each box that is hit there is the element, an ancestor or a box that paints
+     *      nothing; the same for `::before` and `::after`, for what cannot be hit, and for shadows and outlines.
+     *   3. The background of an ancestor counts only where its box is. That it is there is known from the hit test.
+     *   4. No filter, blend mode, mask, image or animation changes the colors.
+     * And the result is the same at all points.
      */
-    const hitTest = () => {
-      const roots = [document, ...queryAllDeep("*").flatMap((n) => n.shadowRoot || [])];
-      const scrolls = nodes.map((n) => [n, n.scrollLeft, n.scrollTop]);
+    const readBackdrop = (ownCs) => {
+      /**
+       * A button or a list without styles of its own is drawn by the browser. Chromium draws the computed colors, unless
+       * the control is disabled; WebKit draws others.
+       */
+      const isNative = (n, c) => {
+        if (!n.matches("button,select,input:is([type=submit],[type=button],[type=reset])") || !isSet(c.appearance) || !(n.matches(":disabled") || /^Apple/.test(navigator.vendor))) return false;
+        const plain = document.createElement(n.tagName);
+        if (n.tagName !== "SELECT") plain.type = n.type;
+        plain.disabled = n.matches(":disabled");
+        plain.style.cssText = "all:revert!important";
+        document.documentElement.appendChild(plain);
+        const base = getComputedStyle(plain);
+        const same = ["backgroundColor", "backgroundImage", "borderTopColor", "borderTopStyle", "borderTopWidth"].every((p) => base[p] === c[p]);
+        plain.remove();
+        return same;
+      };
+      const everything = queryAllDeep("*");
+      const roots = [document, ...everything.flatMap((n) => n.shadowRoot || [])];
+      const scrolls = chainOf(el).map((n) => [n, n.scrollLeft, n.scrollTop]);
       const sheets = roots.map((root) => [...(root.adoptedStyleSheets || [])]);
       const stackAt = (root, x, y) =>
         root.elementsFromPoint(x, y).filter((n) => n.getRootNode() === root).flatMap((n) => (n.shadowRoot ? [...stackAt(n.shadowRoot, x, y), n] : n));
-      const top = ":not(#_#_#_)"; // more specific than the page's own `!important`
-      const withRules = (css, read) => {
+      // Constructed sheets: a CSP does not block them, and no attribute of the page changes.
+      const withHits = (boxes, pseudos, read) => {
+        const top = ":not(#_#_#_)"; // more specific than the page's own `!important`
         const sheet = new CSSStyleSheet();
-        sheet.replaceSync(css);
+        sheet.replaceSync(`${top}{pointer-events:${boxes}!important}${top}::before,${top}::after{pointer-events:${pseudos}!important}`);
         roots.forEach((root, i) => (root.adoptedStyleSheets = [...sheets[i], sheet]));
         return read();
       };
-      try {
-        let x, y;
-        const stackAtCenter = () => {
-          // The first line of an inline element: the center of its whole box can be outside its text.
-          const r = [...el.getClientRects()].find((b) => b.width > 0 && b.height > 0) || el.getBoundingClientRect();
-          [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
-          return stackAt(document, x, y);
+
+      /**
+       * Why a point of the text is not hit: "cut" where it is not visible, "unsure" under a clip, or null. Chromium does
+       * not hit the text of a block where it is longer than the block, and it is visible there.
+       */
+      const missedBy = (node, x, y) => {
+        if (!isShown(node) || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return "cut";
+        const styles = chainOf(node).map((n) => [n, getComputedStyle(n)]);
+        const cuts = ([n, c]) => n !== document.body && n !== document.documentElement && (`${c.overflowX}${c.overflowY}` !== "visiblevisible" || /paint|content|strict/.test(c.contain)) && placeIn(n, c, x, y) !== "inside";
+        return styles.some(cuts) ? "cut" : styles.some(([, c]) => isSet(c.clipPath) || !/^(?:auto|)$/.test(c.clip)) ? "unsure" : null;
+      };
+
+      /** The text to measure and the points on it where it is visible: `{ node, points, complete, glyphs }`, or `{ why }`. */
+      const findText = () => {
+        const look = (node, rects, spots) => {
+          const some = rects.filter((_, i) => rects.length <= 8 || i % Math.ceil(rects.length / 8) === 0 || i === rects.length - 1);
+          // 2px from the ends: a hit test takes whole pixels, and the next box starts there.
+          const inset = (size, part) => Math.min(Math.max(size * part, Math.min(2, size / 2)), Math.max(size - 2, size / 2));
+          const all = some.flatMap((b) => spots.map(([dx, dy]) => [b.left + inset(b.width, dx), b.top + inset(b.height, dy)]));
+          const points = all.map(([x, y]) => ({ x, y, stack: stackAt(document, x, y) })).map((p) => ({ ...p, missed: p.stack.includes(node) ? null : missedBy(node, p.x, p.y) })).filter((p) => p.missed !== "cut");
+          if (points.every((p) => p.missed === "unsure")) points.length = 0;
+          return { node, points, complete: points.length === all.length };
         };
-        const holds = (n) => {
-          const b = n.getBoundingClientRect();
-          return b.left <= x && x <= b.right && b.top <= y && y <= b.bottom;
-        };
-        const [stack, unseen] = withRules(`${top},${top}::before,${top}::after{pointer-events:auto!important}`, () => {
-          let found = stackAtCenter();
-          if (!found.includes(el)) {
-            // Only what is in the viewport can be hit.
-            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-            found = stackAtCenter();
+        const spots = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1].flatMap((dx) => [0.25, 0.5, 0.75].map((dy) => [dx, dy]));
+        const own = look(el, textRects(ownTexts(el)), spots);
+        if (own.points.length > 0) return own;
+        let other = null;
+        // ponytail: the first 200 texts of a large container; it has no one contrast anyway.
+        for (const n of [...el.querySelectorAll("*")].filter((d) => ownTexts(d).length > 0).slice(0, 200)) {
+          const isSame = inkOf(getComputedStyle(n)) === inkOf(ownCs);
+          if (!isSame && other) continue;
+          const found = look(n, textRects(ownTexts(n)), spots);
+          if (found.points.length === 0 || !isShown(n)) continue;
+          if (isSame) return found;
+          other = n;
+        }
+        if (other) return { why: `the text of ${nameOf(el)} is in ${nameOf(other)}, which has a color of its own` };
+        // No text: an icon, a form control or an empty box. The first line of an inline element holds its center.
+        const box = look(el, [...el.getClientRects()].filter((b) => b.width > 0 && b.height > 0).slice(0, 1), [[0.5, 0.5]]);
+        return box.points.length > 0 ? { ...box, glyphs: true } : { why: `${nameOf(el)} is not visible, so what is behind the text is not known` };
+      };
+
+      const readPoint = ({ x, y, stack, pseudos, order }, { node, glyphs }, chain, styles, unhit) => {
+        // The root paints the canvas, with the background of <body> if it has none itself.
+        const root = chain.length - 1;
+        const plain = (c) => !hasImage(c) && parseCol(c.backgroundColor)[3] === 0;
+        const isBodys = chain[root - 1] === document.body && plain(styles[root]) && [root, root - 1].every((i) => !isSet(styles[i].contain));
+        const layers = [];
+        let solidAt = -1;
+        for (let i = 0; i < chain.length; i++) {
+          layers.push({ bg: [0, 0, 0, 0], op: Number.parseFloat(styles[i].opacity) });
+          if (solidAt !== -1) continue;
+          const box = styles[i];
+          const c = isBodys && i === root ? styles[root - 1] : box;
+          const hasBack = !plain(c) && !(isBodys && i === root - 1);
+          const filters = isSet(box.backdropFilter || box.webkitBackdropFilter);
+          if (!hasBack && !filters && !isSet(box.boxShadow) && !isSet(box.borderImageSource) && !hasBorder(box)) continue;
+          if (i !== root || !hasBack) {
+            const turned = styles.findIndex((s, at) => at >= i && isTurned(s));
+            if (turned !== -1) return { why: `${nameOf(chain[turned])} is turned, so where the background of ${nameOf(chain[i])} ends is not known` };
+            const place = placeIn(chain[i], box, x, y);
+            if (place === "outside") continue;
+            if (place === "border") return { why: `the text is over the border of ${nameOf(chain[i])}` };
+            if (!stack.includes(chain[i]) && !/^table-/.test(box.display)) return { why: `whether the background of ${nameOf(chain[i])} is behind the text is not known` };
+            // The box of an inline element around a block includes the block, its background does not. So for a table and its caption.
+            if (box.display === "inline" && styles.slice(0, i).some((s) => !/^(?:inline|ruby)/.test(s.display))) return { why: `whether the background of ${nameOf(chain[i])} is behind the text is not known` };
+            if (/^(?:TABLE|FIELDSET)$/.test(chain[i].tagName) && chain.slice(0, i).some((n) => /^(?:CAPTION|LEGEND)$/.test(n.tagName))) return { why: `whether the background of ${nameOf(chain[i])} is behind the text is not known` };
           }
-          // Still not hit: an inert layer, or `pointer-events: none !important` in a cascade layer or a style attribute.
-          return [found, queryAllDeep("*").filter((n) => (getComputedStyle(n).pointerEvents === "none" || n.closest("[inert]")) && holds(n) && paints(n))];
+          if (insetShadowAt(chain[i], box, x, y)) return { why: `an inset shadow of ${nameOf(chain[i])} is behind the text` };
+          if (isSet(box.borderImageSource) && /fill/.test(box.borderImageSlice)) return { why: `an image on ${nameOf(chain[i])} is behind the text` };
+          if (filters && !hasBack) return { why: `a backdrop-filter on ${nameOf(chain[i])} changes the colors` };
+          if (!hasBack) continue;
+          if (hasImage(c)) return { why: `${/gradient\(/.test(c.backgroundImage) ? "a gradient" : "an image"} on ${nameOf(chain[i])} is behind the text` };
+          layers[i].bg = parseCol(c.backgroundColor);
+          if (layers[i].bg[3] > 0 && !/^(?:border|padding)-box$/.test(c.backgroundClip)) return { why: `the background of ${nameOf(chain[i])} is clipped` };
+          if (layers[i].bg[3] >= 0.999 && styles.slice(i).every((s) => Number.parseFloat(s.opacity) >= 0.999)) solidAt = i;
+          else if (filters) return { why: `a backdrop-filter on ${nameOf(chain[i])} changes the colors` };
+        }
+        const last = solidAt === -1 ? root : solidAt;
+        const solid = last === root ? null : chain[last];
+        for (let i = 0; i < chain.length; i++) {
+          const shown = (prop) => /^(?:opacity|filter|mixBlendMode)$/.test(prop) || (/^(?:color|webkitTextFillColor)$/.test(prop) ? styles[i].color === ownCs.color : i <= last && /^back/.test(prop));
+          if (running(chain[i]).some((a) => a.effect?.getKeyframes().some((k) => Object.keys(k).some(shown)))) return { why: `an animation or a transition on ${nameOf(chain[i])} is changing the colors` };
+          // The shadow of a solid box is outside the box; the shadow of anything else is around the text.
+          if (isSet(styles[i].filter) && !(/^drop-shadow\((?:[^()]|\([^()]*\))*\)$/.test(styles[i].filter) && i >= last && solid)) return { why: `a filter on ${nameOf(chain[i])} changes the colors` };
+          if (i < last && chain[i].matches(":is(:modal,:popover-open,:fullscreen)")) return { why: `${nameOf(chain[i])} is a modal or a popover without a solid background, over its backdrop and the page` };
+          if (i <= last && isNative(chain[i], styles[i])) return { why: `the browser draws ${nameOf(chain[i])} in colors of its own` };
+          if (i <= last && chain[i].tagName === "TABLE" && [...chain[i].querySelectorAll("col,colgroup")].some((n) => paintsBox(getComputedStyle(n)))) return { why: "the background of a <col> is behind the text" };
+        }
+
+        // What is painted over the solid box, or over the canvas: only the ancestors in between, in their order.
+        const until = (list) => {
+          const end = !solid ? -1 : list.includes(solid) ? list.indexOf(solid) : list.findIndex((n) => chain.indexOf(n) > last);
+          return end === -1 ? list : list.slice(0, end);
+        };
+        const textAt = stack.indexOf(node);
+        let inner = -1;
+        for (const [i, n] of until(stack).entries()) {
+          const at = chain.indexOf(n);
+          if (at !== -1 && at <= last) {
+            if (at < inner) return { why: `${nameOf(n)} is painted behind one of its ancestors` };
+            inner = at;
+          } else if (paintsAt(n, x, y) && !(glyphs && i < textAt && el.contains(n) && (n.tagName.toLowerCase() === "svg" || n.ownerSVGElement))) {
+            return { why: textAt === -1 ? `${nameOf(n)} is in the same place as the text and may be behind it` : i < textAt ? `${nameOf(n)} is in front of the text` : `${nameOf(n)} is behind the text and is not one of its ancestors` };
+          }
+        }
+        // A box with text in it is hit with its text, before the boxes that come after it and can be painted between the two.
+        const isBetween = (n) => Boolean(solid) && lift(solid, n) === false && lift(n, solid) !== null;
+        const between = !solid ? null : stack.slice(stack.indexOf(solid) + 1).find((n) => !chain.includes(n) && !comesBefore(n, solid) && isBetween(n) && paintsAt(n, x, y));
+        if (between) return { why: `${nameOf(between)} is in the same place as the text and may be behind it` };
+        const over = new Set(until(order));
+        for (const n of pseudos) {
+          const at = chain.indexOf(n);
+          const late = isBetween(n) && (at !== -1 ? ["::after"] : !comesBefore(n, solid) && ["::before", "::after"]);
+          const pseudo = (at !== -1 && at <= last) || over.has(n) ? paintedPseudo(n, glyphs && n === el) : late && paintedPseudo(n, false, late);
+          if (pseudo) return { why: `${pseudo} of ${nameOf(n)} is in the same place as the text` };
+        }
+        for (const { n, c, missed, long } of unhit) {
+          const hidden = !chain.includes(n) && ((missed && holds(n.getClientRects(), x, y) && paintsAt(n, x, y)) || (!stack.includes(n) && holds(long, x, y) && isShown(n)));
+          const glow = isShown(n) && (glowAt(n, c, x, y) || pseudoGlowAt(n, x, y));
+          // An outline is painted over what is in its element.
+          if ((hidden || glow) && !(solid && glow !== "outline" && isUnder(n, solid))) return { why: hidden ? `${nameOf(n)} is in the same place as the text and may be behind it` : `a shadow or an outline of ${nameOf(n)} is in the same place as the text` };
+        }
+        return { bgChain: layers.reverse() };
+      };
+
+      const read = () => {
+        const text = withHits("auto", "none", findText);
+        if (text.why) return { ...text, points: [] };
+        if (text.points.some((p) => p.missed)) return { ...text, why: `${nameOf(text.node)} is clipped, so which part of the text is visible is not known` };
+        const chain = chainOf(text.node);
+        const styles = chain.map((n) => getComputedStyle(n));
+        const own = styles[0];
+        const at = (test) => nameOf(chain[styles.findIndex(test)]);
+        const has = (test) => styles.some(test);
+        const clipped = (c) => /\btext\b/.test(c.webkitBackgroundClip || c.backgroundClip || "");
+        const blended = (c) => c.mixBlendMode !== "normal";
+        const masked = (c) => isSet(c.maskImage || c.webkitMaskImage) || (isSet(c.maskBorderSource || c.webkitMaskBoxImageSource));
+        const why = has(clipped) ? "the background is clipped to the text"
+          : text.node.ownerSVGElement || isImage(text.node) ? `${nameOf(text.node)} is not painted in its text color`
+          : text.node.tagName === "INPUT" && /^(?:checkbox|radio|range|color|image|file)$/.test(text.node.type) ? `${nameOf(text.node)} has no text`
+          : isSet(own.textShadow) || Number.parseFloat(own.webkitTextStrokeWidth) > 0 ? "a shadow or an outline of the letters is around the text"
+          : has(blended) ? `mix-blend-mode on ${at(blended)} changes the colors`
+          : has(masked) ? `a mask on ${at(masked)} changes the colors`
+          : Number.parseFloat(styles.at(-1).opacity) < 1 ? "opacity on <html> changes the colors"
+          : everything.some((n) => n.matches(":is(:modal,:popover-open,:fullscreen)") && !chain.includes(n) && paintsBox(getComputedStyle(n, "::backdrop"))) ? "the backdrop of a modal or a popover is in front of the text"
+          : null;
+        if (why) return { ...text, why };
+        withHits("none", "auto", () => text.points.forEach((p) => (p.pseudos = new Set(stackAt(document, p.x, p.y)))));
+        withHits("auto", "auto", () => text.points.forEach((p) => (p.order = stackAt(document, p.x, p.y))));
+        const seen = withHits("auto", "none", () => {
+          // Not hit: an inert layer, `pointer-events: none !important` in a cascade layer or a style attribute, a shadow, an outline.
+          const unhit = everything
+            .map((n) => ({ n, c: getComputedStyle(n) }))
+            .map((u) => {
+              const boxes = [...u.n.getClientRects()];
+              // Text outside its box: Chromium does not hit it.
+              const long = textRects(ownTexts(u.n)).filter((t) => !boxes.some((b) => t.left >= b.left - 1 && t.right <= b.right + 1 && t.top >= b.top - 1 && t.bottom <= b.bottom + 1));
+              return { ...u, long, missed: u.c.pointerEvents === "none" || Boolean(u.n.closest("[inert]")) };
+            })
+            .filter(({ n, c, missed, long }) => missed || long.length > 0 || isSet(c.boxShadow) || isSet(c.outlineStyle) || isSet(c.filter) || ["::before", "::after"].some((p) => ((g) => !/^(?:none|normal)$/.test(g.content) && (isSet(g.boxShadow) || isSet(g.outlineStyle)))(getComputedStyle(n, p))));
+          return text.points.map((p) => readPoint(p, text, chain, styles, unhit));
         });
-        const pseudos = withRules(`${top}{pointer-events:none!important}${top}::before,${top}::after{pointer-events:auto!important}`, () => new Set(stackAt(document, x, y)));
-        return { stack, unseen, pseudos };
+        const failed = seen.find((s) => s.why);
+        if (failed) return { ...text, why: failed.why };
+        const isSame = seen.every((s) => JSON.stringify(s.bgChain) === JSON.stringify(seen[0].bgChain));
+        return isSame ? { ...text, bgChain: seen[0].bgChain } : { ...text, why: "the background is not the same behind all of the text" };
+      };
+
+      let best = null;
+      try {
+        // Only what is in the viewport can be hit, and a sticky header can be over the text: then scroll, and look again.
+        for (const block of [null, "center", "start"]) {
+          if (block) el.scrollIntoView({ block, inline: block, behavior: "instant" });
+          const seen = read();
+          if (!best || seen.points.length > best.points.length || (seen.points.length === best.points.length && best.why)) best = seen;
+          if (!best.why && best.complete) break;
+        }
       } finally {
         roots.forEach((root, i) => (root.adoptedStyleSheets = sheets[i]));
         for (const [n, left, topPx] of scrolls) if (n.scrollLeft !== left || n.scrollTop !== topPx) n.scrollTo({ left, top: topPx, behavior: "instant" });
       }
-    };
-
-    /** The backgrounds and opacities from the root to the element, and why their colors do not give the contrast, or null. */
-    const readBackdrop = (ownCs) => {
-      const styles = nodes.map((n) => getComputedStyle(n));
-      const layers = styles.map((c) => ({ bg: parseCol(c.backgroundColor), op: Number.parseFloat(c.opacity) }));
-      const nameOf = (n) => `<${n.tagName.toLowerCase()}>`;
-      const paintsImage = (c) => c.backgroundImage !== "none" && c.backgroundImage !== "";
-      const isSolid = (l) => l.bg[3] >= 0.999 && l.op >= 0.999;
-      let why = /\btext\b/.test(ownCs.webkitBackgroundClip || ownCs.backgroundClip || "") ? "the background is clipped to the text" : null;
-      for (let i = 0; i < nodes.length && !why; i++) {
-        const c = styles[i];
-        if (/(?:^|\s)(?!drop-shadow)[a-z-]+\(/.test(c.filter)) why = `a filter on ${nameOf(nodes[i])} changes the colors`;
-        else if (c.mixBlendMode !== "normal") why = `mix-blend-mode on ${nameOf(nodes[i])} changes the colors`;
-      }
-      // Nothing behind a solid layer shows, unless an ancestor's opacity lets all of it through.
-      const solidAt = layers.findIndex((l, i) => isSolid(l) && layers.slice(i).every((o) => o.op >= 0.999));
-      const last = solidAt === -1 ? nodes.length - 1 : solidAt;
-      for (let i = 0; i < nodes.length && !why; i++) {
-        const shown = (prop) => /^(?:opacity|filter|mixBlendMode)$/.test(prop) || (/^(?:color|webkitTextFillColor)$/.test(prop) ? styles[i].color === ownCs.color : i <= last && /^back/.test(prop));
-        if (running(nodes[i]).some((a) => a.effect?.getKeyframes().some((k) => Object.keys(k).some(shown)))) why = `an animation or a transition on ${nameOf(nodes[i])} is changing the colors`;
-        else if (i > last) continue;
-        else if (paintsImage(styles[i])) why = `${/gradient\(/.test(styles[i].backgroundImage) ? "a gradient" : "an image"} on ${nameOf(nodes[i])} is behind the text`;
-        else if (i !== solidAt && layers[i].bg[3] > 0 && (styles[i].backdropFilter || "none") !== "none") why = `a backdrop-filter on ${nameOf(nodes[i])} changes the colors`;
-        else if (i !== solidAt && nodes[i].matches(":is(:modal)")) why = `${nameOf(nodes[i])} is a modal without a solid background, over its backdrop and the page`;
-      }
-      if (!why) {
-        const { stack, unseen, pseudos } = hitTest();
-        const at = stack.indexOf(el);
-        const pseudoOn = (n) => {
-          const pseudo = pseudos.has(n) && paintedPseudo(n);
-          return pseudo ? `${pseudo} of ${nameOf(n)} is in the same place as the text` : null;
-        };
-        if (at === -1) why = `${nameOf(el)} is not visible at its center, so what is behind the text is not known`;
-        for (let i = 0; i <= last && !why; i++) why = pseudoOn(nodes[i]);
-        // An element that is no ancestor but lies behind: a positioned image, or a colored layer.
-        for (const n of why ? [] : stack.slice(at)) {
-          const own = nodes.indexOf(n);
-          if (own >= last && solidAt !== -1) break;
-          if (own !== -1) continue;
-          why = paints(n) ? `${nameOf(n)} is behind the text and is not one of its ancestors` : pseudoOn(n);
-          if (why) break;
-        }
-        // A layer without text inside the element that covers all of it, within its border: the text is in front of it, or cannot be read.
-        const box = el.getBoundingClientRect();
-        const covers = (n) => {
-          const b = n.getBoundingClientRect();
-          const edge = (side) => Number.parseFloat(ownCs[`border${side}Width`]) + 1;
-          return b.left <= box.left + edge("Left") && b.right >= box.right - edge("Right") && b.top <= box.top + edge("Top") && b.bottom >= box.bottom - edge("Bottom");
-        };
-        const cover = why || !el.textContent.trim() ? null : stack.slice(0, at).find((n) => el.contains(n) && !n.textContent.trim() && covers(n) && paints(n));
-        if (cover) why = `${nameOf(cover)} covers ${nameOf(el)} and is behind or over the text`;
-        const hidden = why ? null : unseen.find((n) => !nodes.includes(n) && !el.contains(n) && (solidAt === -1 || nodes[solidAt].contains(n)));
-        if (hidden) why = `${nameOf(hidden)} is in the same place as the text and may be behind it`;
-      }
-      return { bgChain: layers.reverse(), contrastUnknown: why };
+      return { bgChain: best.bgChain || null, contrastUnknown: best.why || null };
     };
     const captureSample = () => {
       const cs = getComputedStyle(el);

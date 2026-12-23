@@ -2689,14 +2689,51 @@ export async function runSelfTest({
               assert.deepEqual(
                 seenBehind,
                 {
-                  none: behind, layered: perhaps, inert: perhaps, covered: "<span> covers <button> and is behind or over the text",
-                  outside: "<p> is not visible at its center, so what is behind the text is not known", slotted: behind, below: behind,
+                  none: behind, layered: perhaps, inert: perhaps, covered: behind.replace("div", "span"),
+                  outside: "<p> is not visible, so what is behind the text is not known", slotted: behind, below: behind,
                   before: "::before of <div> is in the same place as the text", own: "::before of <p> is in the same place as the text", inner: behind,
                   solid: 21, clear: 21, link: 21, dot: 21, far: 21,
                 },
                 "R14-runtime-10"
               );
               assert.deepEqual(await pageState(), untouched, "R14-runtime-10: scroll positions, styles and markup are as before");
+
+              // R14-runtime-11: a number only when every layer at the text is known. The numbers were compared with the painted pixels.
+              const cover = "position:absolute;inset:0";
+              const knownLayers = {
+                // A background counts only where its box is, and the canvas has the background of <body>.
+                floats: ['<div style="background:#000;height:0"><p id="floats" style="color:#777;margin:0">x</p></div>', 4.47],
+                longer: ['<div style="background:#000;width:40px;white-space:nowrap"><span id="longer" style="color:#777">xxxx xxxx xxxx xxxx</span></div>', "the background is not the same behind all of the text"],
+                block: ['<p id="block" style="background:#000;color:#777;width:40px;white-space:nowrap">xxxx xxxx xxxx xxxx</p>', "the background is not the same behind all of the text"],
+                contents: ['<div style="display:contents;background:#000;opacity:.3"><p id="contents">x</p></div>', 21],
+                row: ['<table><tr style="background:#333"><td id="row" style="color:#fff">x</td></tr></table>', 12.63],
+                wrap: ['<a style="background:#000"><div id="wrap" style="color:#777">x</div></a>', "whether the background of <a> is behind the text is not known"],
+                child: ['<button id="child" style="color:#fff;background:#fff;border:0"><span style="background:#000">x</span></button>', 21],
+                // In front of the text, or between it and its box.
+                scrim: [`<div style="position:relative"><p id="scrim">x</p><div style="${cover};background:rgba(255,255,255,.7)"></div></div>`, "<div> is in front of the text"],
+                border: [`<div style="position:relative"><p id="border" style="margin:0">x</p><div style="${cover};border:20px solid red"></div></div>`, "<div> is in front of the text"],
+                clear: [`<div style="position:relative"><p id="clear">x</p><a href="#x" style="${cover}"></a></div>`, 21],
+                later: ['<p id="later" style="background:#fff;margin:0">x</p><div style="background:#000;height:40px;margin-top:-30px"></div>', "<div> is in the same place as the text and may be behind it"],
+                spot: ['<div style="position:relative;height:40px"><div style="position:absolute;left:300px;width:9px;height:9px;box-shadow:0 0 0 400px rgba(0,0,0,.6)"></div><p id="spot">x</p></div>', "a shadow or an outline of <div> is in the same place as the text"],
+                tail: ['<style>.tail::after{content:"";display:block;height:30px;margin-top:-30px;background:rgba(0,0,0,.5)}</style><div class="tail"><p id="tail" style="background:#fff;margin:0">x</p></div>', "::after of <div> is in the same place as the text"],
+                spill: ['<div style="position:relative;height:0">xxxx</div><p id="spill" style="margin:0">xxxx</p>', "<div> is in the same place as the text and may be behind it"],
+                // Paint of an ancestor that is not its background color.
+                edge: ['<div style="border:30px solid red;width:200px"><p id="edge" style="margin:-25px 0 0">x</p></div>', "the text is over the border of <div>"],
+                col: ['<table><colgroup style="background:#000"><col></colgroup><tr><td id="col">x</td></tr></table>', "the background of a <col> is behind the text"],
+                inset: ['<p id="inset" style="box-shadow:inset 0 0 0 100px #000">x</p>', "an inset shadow of <p> is behind the text"],
+                hairline: ['<p id="hairline" style="padding:9px;box-shadow:inset 0 0 0 1px #000,0 1px 3px #999">x</p>', 21],
+                mask: ['<div style="-webkit-mask-image:linear-gradient(#000,transparent)"><p id="mask">x</p></div>', "a mask on <div> changes the colors"],
+                clipped: ['<div style="background:#000;background-clip:content-box;padding:9px"><p id="clipped">x</p></div>', "the background of <div> is clipped"],
+                // The letters.
+                glow: ['<p id="glow" style="text-shadow:0 0 6px #000">x</p>', "a shadow or an outline of the letters is around the text"],
+                other: ['<div id="other"><b style="color:red">x</b></div>', "the text of <div> is in <b>, which has a color of its own"],
+              };
+              const seenLayers = {};
+              for (const [id, [markup]] of Object.entries(knownLayers)) {
+                await page.setContent(`<body style="margin:0;background:#fff;color:#000">${markup}</body>`);
+                seenLayers[id] = await contrastOf(id);
+              }
+              assert.deepEqual(seenLayers, Object.fromEntries(Object.entries(knownLayers).map(([id, [, want]]) => [id, want])), "R14-runtime-11");
             }
           } finally {
             await kitBrowser?.close();
