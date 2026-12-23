@@ -10,7 +10,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
@@ -29094,7 +29094,7 @@ export function runHookStdin(rawStdin, options = {}) {
 // F5: generated hook commands pin the installed version; `trackLatest` keeps the unpinned `npx -y @cyberskill/dsaf` form.
 const DSAF_PKG_WORD_RE = /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/i;
 const DSAF_HOOK_SCRIPT_WORD_RE = /(?:^|[\\/])dsaf-hook\.mjs$/i;
-const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)$/i;
+const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)(?:\.exe)?$/i;
 const DSAF_SHELL_C_FLAG_RE = /^(?:-[A-NP-Za-np-z]*c[A-NP-Za-np-z]*|--command)$/;
 
 const DSAF_PKG_PIN_WORD_RE = /^@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/i;
@@ -29651,7 +29651,7 @@ function readCommand(words) {
   if (ci >= words.length) return { starts, payloads };
   if (words[ci - 1]?.val === "eval") payloads.push({ word: words[ci], sliceStart: 0 });
   if (ci + 1 < words.length) {
-    const bin = words[ci].val;
+    const bin = wordPath(words[ci]);
     const isPosixShell = DSAF_SHELL_BIN_RE.test(bin);
     const isWinCmd = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin);
     if (isPosixShell) {
@@ -29737,23 +29737,44 @@ function hookWordAfter(words, idx) {
   return words[at]?.val === "hook" && !words[at].unquotedBackslash ? at : -1;
 }
 
-/** What a word names as a path: a Windows path keeps the backslashes that a POSIX shell would take as escapes. */
-const wordPath = (w) => (w.unquotedBackslash && !/[/"']/.test(w.raw) && /\\[\w.@-]/.test(w.raw) ? w.raw : w.val);
+/** The system that runs the hook commands; the self-test puts a Windows in its place. */
+const hookHost = { windows: process.platform === "win32", exists: existsSync };
+/** On Windows a program is also there under its name without the extension. */
+const isThere = (path) => hookHost.exists(path) || (hookHost.windows && [".exe", ".cmd", ".bat"].some((ext) => hookHost.exists(path + ext)));
+
 /**
- * The path that a word names, absolute, or null for a pattern or a variable. `$HOME` and `~` are filled in, and with `dir`, the
- * directory the command runs in, so are `$CLAUDE_PROJECT_DIR` and a relative path. `isPath`: a word without a slash is a path too.
+ * What a word names as a path. cmd.exe reads a backslash as it stands and a POSIX shell takes it as an escape, and a client on
+ * Windows uses one or the other, so a word that looks like a Windows path keeps its backslashes: `.\a\b`, `C:\a/b`, `"\\server\a"`.
+ */
+const wordPath = (w) =>
+  (w.unquotedBackslash && ((!/[/"']/.test(w.raw) && /\\[\w.@-]/.test(w.raw)) || /^(?:[a-z]:|\.{1,2})\\[\w.@-]/i.test(w.raw))) || /^"\\\\\w/.test(w.raw) ? w.raw.replaceAll('"', "") : w.val;
+/**
+ * The path that a word names, absolute, or null for a pattern or a variable. The home directory is filled in (`~`, `$HOME`), and
+ * with `dir`, the directory the command runs in, so are `$CLAUDE_PROJECT_DIR` and a relative path. On Windows also `%USERPROFILE%`,
+ * `%CLAUDE_PROJECT_DIR%` and the `/c/…` of Git Bash. `isPath`: a word without a slash is a path too.
  */
 function knownPath(w, dir = null, isPath = false) {
+  const { windows } = hookHost;
   let path = wordPath(w);
+  if (windows) {
+    path = path.replace(/^\/([a-z])(?=\/)/i, "$1:");
+    if (/^\/(?!\/)/.test(path)) return null; // inside Git Bash, such as /usr/bin/env
+  }
   if (!w.raw.startsWith("'")) {
     if (w.raw.startsWith("~/")) path = homedir() + path.slice(1);
-    path = path.replace(/^\$(?:HOME|\{HOME\})(?=\/)/, () => homedir());
-    if (dir) path = path.replace(/^\$(?:CLAUDE_PROJECT_DIR|\{CLAUDE_PROJECT_DIR\})(?=\/|$)/, () => dir);
+    const fill = (name, value) => {
+      const forms = windows ? `^(?:\\$${name}|\\$\\{${name}\\}|%${name}%)(?=[\\\\/]|$)` : `^\\$(?:${name}|\\{${name}\\})(?=/|$)`;
+      path = path.replace(new RegExp(forms), () => value);
+    };
+    fill("HOME", homedir());
+    if (windows) fill("USERPROFILE", homedir());
+    if (dir) fill("CLAUDE_PROJECT_DIR", dir);
   }
   if (/[$`*?%]|^~/.test(path)) return null;
-  if (isAbsolute(path)) return path;
-  if (/^[a-z]:/i.test(path) || (sep === "/" && path.includes("\\"))) return null; // written for Windows
-  return dir && (isPath || /[\\/]/.test(path)) ? resolve(dir, path) : null;
+  const { isAbsolute: absolute, resolve: from } = windows ? win32 : posix;
+  if (absolute(path)) return windows ? win32.normalize(path) : path;
+  if (/^[a-z]:/i.test(path) || (!windows && path.includes("\\"))) return null; // written for Windows
+  return dir && (isPath || /[\\/]/.test(path)) ? from(dir, path) : null;
 }
 const programName = (w) => wordPath(w).replace(/^.*[/\\]/, "").replace(/\.(?:exe|cmd)$/i, "").toLowerCase();
 
@@ -29886,7 +29907,7 @@ function dsafCallAt(words, at) {
   const isLocalBin = binAt !== -1 && LOCAL_BIN_RUNNER_RE.test([runner, ...words.slice(at + 1, binAt).map((w) => w.val)].join(" "));
   const scriptAt = isLocalBin ? binAt : DSAF_SCRIPT_RUNNER_RE.test(runner) ? runnerScriptAt(words, at) : at;
   const path = scriptAt === -1 ? "" : wordPath(words[scriptAt]);
-  if (/[\r\n]/.test(path) || FOREIGN_DSAF_PATH_RE.test(normalize(path))) return null;
+  if (/[\r\n]/.test(path) || FOREIGN_DSAF_PATH_RE.test(win32.normalize(path))) return null;
   if (DSAF_HOOK_SCRIPT_WORD_RE.test(path)) return { kind: "script", at, scriptAt, last: scriptAt, targets };
   const last = /(?:^|[\\/])dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/i.test(path) && !DSAF_PKG_WORD_RE.test(path) ? hookWordAfter(words, scriptAt) : -1;
   // `bun run dsaf` starts a script of the project.
@@ -29969,7 +29990,7 @@ function missingForCall(words, ci, call, dir) {
     const isFile = i === call.scriptAt && i !== call.at && DSAF_SCRIPT_RUNNER_RE.test(programName(words[call.at]));
     const started = i === ci || i === call.at || isFile;
     const path = /^[\w-]+=/.test(words[i].val) ? null : knownPath(words[i], started ? dir : null, isFile);
-    if (path !== null && (started || DSAF_FILE_RE.test(path)) && !existsSync(path)) return path;
+    if (path !== null && (started || DSAF_FILE_RE.test(path)) && !isThere(path)) return path;
   }
   return null;
 }
@@ -30010,10 +30031,11 @@ function judgeDsafHook(command, dir) {
     const [flag, file, ...rest] = words.slice(words[1]?.val === "!" ? 2 : 1);
     const isTest = /^(?:\[\[?|test)$/.test(head);
     if (isTest && !(file && /^-[defhrsxL]$/.test(flag.val) && rest.every((w) => /^(?:\]\]?|\d)$/.test(w.val)))) return ANY;
-    const path = head === "cd" ? words[1] && knownPath(words[1], dir, true) : isTest ? knownPath(file, dir, true) : knownPath(words[0], dir);
+    const cdTo = /^\/d$/i.test(words[1]?.val) && words[2] ? words[2] : words[1]; // `cd /d` of cmd.exe
+    const path = head === "cd" ? cdTo && knownPath(cdTo, dir, true) : isTest ? knownPath(file, dir, true) : knownPath(words[0], dir);
     if (head === "cd") dir = path;
     if (!path) return ANY;
-    const there = existsSync(path);
+    const there = isThere(path);
     if (!there) found.missing ??= path;
     return isTest || head === "cd" ? [Number(there === (isTest && words[1].val === "!"))] : there ? ANY : [1];
   };
@@ -30382,6 +30404,7 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     HOOK_MODULE_URL: import.meta.url,
+    hookHost,
     deadHookPath,
     inspectDsafHookState,
     agentHookCommand,

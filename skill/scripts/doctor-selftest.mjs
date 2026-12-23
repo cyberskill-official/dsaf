@@ -49,10 +49,11 @@ export async function runSelfTest({
     const hook = { type: "command", command };
     const config = rel.startsWith(".cursor") ? { version: 1, hooks: { postToolUse: [hook] } } : { hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [hook] }] } };
     writeFileSync(join(dir, rel), command === undefined ? text : JSON.stringify(config));
-    for (const [path] of present ? (command ?? "").matchAll(/(?<![\w@+/.-])(?!\/)[\w@+/.-]*\/dsaf(?:-hook)?(?:\.\w+)?(?=["\s\\])/g) : []) {
+    for (const [path] of present ? (command ?? "").matchAll(/(?<![\w@+/.\\-])(?!\/)[\w@+/.\\-]*[\\/]dsaf(?:-hook)?(?:\.\w+)?(?=["\s\\])/g) : []) {
       if (/^@cyberskill\/dsaf$/.test(path)) continue;
-      mkdirSync(dirname(join(dir, path)), { recursive: true });
-      writeFileSync(join(dir, path), "");
+      const file = join(dir, path.replaceAll("\\", "/"));
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, "");
     }
   };
   try {

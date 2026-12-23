@@ -9,8 +9,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
@@ -28,6 +28,7 @@ import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   HOOK_MODULE_URL,
+  hookHost,
   deadHookPath,
   inspectDsafHookState,
   agentHookCommand,
@@ -766,6 +767,49 @@ export function runSelfTest({
       assert.equal(huge.hookSpecificOutput.permissionDecision, undefined, JSON.stringify(huge).slice(0, 300));
       assert.match(contextOf(huge), /exceeds/);
     }
+  });
+
+  section("r14-agent-31", () => {
+    // R14-agent-31: on Windows a client gives a hook to cmd.exe or to Git Bash, so a path is read as either of them reads it.
+    // A stand-in for Windows, so this runs on every system.
+    const N = "npx -y @cyberskill/dsaf hook stdin";
+    const home = homedir();
+    const files = ["C:\\repo\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs", "C:\\repo\\my dir\\dsaf-hook.mjs", "C:\\repo\\.claude\\skills\\dsaf\\scripts\\dsaf-hook.mjs", "C:\\Program Files\\nodejs\\node.exe", "C:\\npm\\dsaf.cmd", "\\\\server\\share\\dsaf-hook.mjs", `${home}\\.local\\bin\\dsaf.exe`, "C:\\repo\\.claude\\skills"];
+    const there = new Set(files.map((f) => win32.normalize(f).toLowerCase()));
+    const skill = ".claude\\skills\\dsaf\\scripts\\dsaf-hook.mjs";
+    const alive = [
+      "node .\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs hook stdin", "node node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs hook stdin", "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin", "node .\\node_modules/@cyberskill/dsaf\\bin/dsaf.mjs hook stdin",
+      "node C:\\repo\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs hook stdin", "node C:\\repo/node_modules\\@cyberskill/dsaf/bin/dsaf.mjs hook stdin", "node c:/repo/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin", "node /c/repo/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin",
+      `node "C:\\repo\\my dir\\dsaf-hook.mjs" stdin`, `node "C:\\\\repo\\\\my dir\\\\dsaf-hook.mjs" stdin`, `node ".\\my dir\\dsaf-hook.mjs" stdin`, `node 'C:\\repo\\my dir\\dsaf-hook.mjs' stdin`,
+      `"C:\\Program Files\\nodejs\\node.exe" ${skill} stdin`, `"C:\\Program Files\\nodejs\\node" ${skill} stdin`, `"/c/Program Files/nodejs/node" ${skill} stdin`, "C:\\npm\\dsaf hook stdin", "C:\\npm\\dsaf.cmd hook stdin", "/c/npm/dsaf hook stdin",
+      `node "\\\\server\\share\\dsaf-hook.mjs" stdin`, "node \\\\server\\share\\dsaf-hook.mjs stdin", `node "\\\\\\\\server\\\\share\\\\dsaf-hook.mjs" stdin`,
+      `node "$CLAUDE_PROJECT_DIR/.claude/skills/dsaf/scripts/dsaf-hook.mjs" stdin`, `node "$CLAUDE_PROJECT_DIR\\${skill}" stdin`, `node "%CLAUDE_PROJECT_DIR%\\${skill}" stdin`, `node %CLAUDE_PROJECT_DIR%\\${skill} stdin`,
+      "%USERPROFILE%\\.local\\bin\\dsaf hook stdin", `"$HOME/.local/bin/dsaf" hook stdin`, "~/.local/bin/dsaf hook stdin", "%APPDATA%\\npm\\dsaf.cmd hook stdin",
+      `cmd /c node ${skill} stdin`, `cmd.exe /d /c "node ${skill} stdin"`, `"/usr/bin/bash.exe" -c "${N}"`, `bash.exe -c "node ./.claude/skills/dsaf/scripts/dsaf-hook.mjs stdin"`, `cd /d C:\\repo\\.claude\\skills && node dsaf\\scripts\\dsaf-hook.mjs stdin`,
+      `[ -f /c/repo/gone.mjs ] || ${N}`, `if exist C:\\gone\\dsaf-hook.mjs (node C:\\gone\\dsaf-hook.mjs stdin) else (${N})`, `/usr/bin/env ${N}`, `node ${skill} stdin 2>nul`,
+    ];
+    const dead = [
+      "node .\\gone\\dsaf-hook.mjs stdin", "node C:\\gone\\dsaf-hook.mjs stdin", "node /c/gone/dsaf-hook.mjs stdin", `node "C:\\my gone\\dsaf-hook.mjs" stdin`, `node "\\\\server\\gone\\dsaf-hook.mjs" stdin`, `node "%CLAUDE_PROJECT_DIR%\\gone\\dsaf-hook.mjs" stdin`, "%USERPROFILE%\\gone\\dsaf hook stdin",
+      "C:\\gone\\dsaf hook stdin", `C:\\gone\\node ${skill} stdin`, `[ -f /c/gone/x ] && ${N}`, `cd /d C:\\gone && ${N}`, `cmd /c "node C:\\gone\\dsaf-hook.mjs stdin"`,
+    ];
+    const foreign = ["node .\\node_modules\\@other\\dsaf\\bin\\dsaf.mjs hook stdin", "node C:\\repo\\node_modules\\other\\skills\\dsaf\\scripts\\dsaf-hook.mjs stdin", "node .\\node_modules\\@cyberskill\\dsaf\\..\\..\\@other\\dsaf\\bin\\dsaf.mjs hook stdin"];
+    const wrong = [];
+    const check = (command, dir, want) => {
+      const got = [isDsafHookCmd(command), want[0] ? typeof deadHookPath(command, dir) : "object"];
+      if (got.join() !== want.join()) wrong.push(`${command}: ${got}, not ${want}`);
+    };
+    const real = { ...hookHost };
+    Object.assign(hookHost, { windows: true, exists: (path) => there.has(win32.normalize(path).toLowerCase()) });
+    try {
+      for (const command of alive) check(command, "C:\\repo", [true, "object"]);
+      for (const command of dead) check(command, "C:\\repo", [true, "string"]);
+      for (const command of foreign) check(command, "C:\\repo", [false, "object"]);
+    } finally {
+      Object.assign(hookHost, real);
+    }
+    // Elsewhere a path written for Windows is not known, so it is not called dead, and the hook is still DSAF's.
+    if (process.platform !== "win32") for (const command of [alive[0], alive[4], dead[0], dead[1]]) check(command, scratch, [true, "object"]);
+    assert.deepEqual(wrong, [], "R14-agent-31: a hook path on Windows");
   });
 
   section("r14-agent-19", () => {
