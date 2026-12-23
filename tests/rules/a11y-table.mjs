@@ -4,6 +4,7 @@
  *
  * Part 1: every server template and framework, times every form of a statement, times every place it can stand in.
  * Part 2: every form of a value that a `return` or a variable of a React component can have.
+ * Part 3: the comments of every engine, the event attributes of every syntax, and exclusive conditions in every syntax and place.
  */
 const LABEL = "a11y-label";
 const BUTTON = "a11y-button-name";
@@ -316,3 +317,177 @@ for (const [name, expected, source] of [
   ["two-callbacks", "+", component(`  return <div>{p.a.map((i) => { return ${A}; })}{p.b.map((i) => { return ${B}; })}</div>;`)],
   ["word-in-text", "+", component(`  return <div>To return :( <p>please return</p>${A}<p>return</p>${B}</div>;`)],
 ]) add(`returns-${name}.tsx`, `${expected}${ID}`, source);
+
+// ---- Part 3: comments write nothing, and what is in them is no markup ----
+const COMMENTS = {
+  html: "<!-- _ -->",
+  go: "{{/* _ */}}",
+  "go-trim": "{{- /* _ */ -}}",
+  handlebars: "{{! _ }}",
+  "handlebars-long": "{{!-- _ --}}",
+  jinja: "{# _ #}",
+  django: "{% comment %}_{% endcomment %}",
+  liquid: "{% # _ %}",
+  erb: "<%# _ %>",
+  jsp: "<%-- _ --%>",
+  "erb-code": "<% # _\n %>",
+  "ejs-code": "<% /* _ */ %>",
+  php: "<?php /* _ */ ?>",
+  "php-line": "<?php // _\n ?>",
+  "php-hash": "<?php # _\n ?>",
+  "php-around": "<?php /* ?>_<?php */ ?>",
+  razor: "@* _ *@",
+  blade: "{{-- _ --}}",
+  smarty: "{* _ *}",
+  freemarker: "<#-- _ -->",
+};
+const HAS = "a11y-heading-has-content";
+for (const [name, form] of Object.entries(COMMENTS)) {
+  const c = (text) => form.replace("_", () => text);
+  add(`comment-${name}-writes-nothing.html`, `+${HEADING} +${MAIN} +${TITLE} +${BUTTON} +${HAS}`, page(`<h1>a</h1>${c("a note")}<h4>b</h4><button>${c("save")}<i></i></button><h2>${c("later")}</h2>`, c("the head")));
+  add(`comment-${name}-is-no-markup.html`, `-${ALT} -${ID} -${LABEL}`, `<main><p id="x">a</p>${c('<img src="old.png"><p id="x">b</p><input type="text">')}</main>`);
+  add(`comment-${name}-ends.html`, `+${ALT}`, `<main>${c("don't")}<img src="a.png"></main>`);
+}
+for (const text of [" #page ", " #include note ", " app header ", " app-header ", " @todo tidy ", " #region meta ", " include the header here ", " partial list ", " ssr note "]) {
+  add(`note${text.replace(/\W+/g, "-")}.html`, `+${HEADING} +${MAIN} +${TITLE} +${BUTTON}`, page(`<h1>a</h1><!--${text}--><h4>b</h4><button><!--${text}--><i></i></button>`, `<!--${text}-->`));
+}
+['#include virtual="x.html" ', '#echo var="x" ', " @include x.html ", " partial:x.partial.html ", " INCLUDE overall_header.html ", "app-html", "ssr-outlet", ' include file="x" '].forEach((text, i) =>
+  add(`directive-${i}.html`, `-${HEADING} -${MAIN} -${TITLE} -${BUTTON}`, page(`<h1>a</h1><!--${text}--><h4>b</h4><button><!--${text}--><i></i></button>`, `<!--${text}-->`))
+);
+const MARKUP = { "a.tsx": (s) => component(`  return <main>${s}</main>;`), "a.jsx": (s) => `export const A = () => <main>${s}</main>;`, "a.astro": (s) => `<main>${s}</main>`, "a.svelte": (s) => `<main>${s}</main>` };
+for (const [file, wrap] of Object.entries(MARKUP)) {
+  const t = (name, expected, source) => add(`content-${name}-${file}`, expected, wrap(source));
+  ["{/* close */}", "{\n/* a */ /* b */\n}", '{" "}', "{null}", "{a ? <svg /> : <MenuIcon />}", "{(a || b) && <XIcon />}", "{a > 1 ? (<svg />) : b ? <svg /> : null}"].forEach((v, i) =>
+    t(`none-${i}`, `+${BUTTON} +${HAS}`, `<button onClick={f}>${v}<svg /></button><button><span>${v}</span></button><h2>{/* x */}</h2>`)
+  );
+  ["{x}", '{"a"}', "{f(<svg />)}", "{a || <svg />}", "{a ?? <svg />}", '{a ? "Open" : <svg />}', "{a ? <svg /> : b}", "{a ? <X /> : <Menu />}", "{a ? <b>Open</b> : <svg />}", "{a.map((x) => <i>{x}</i>)}"].forEach((v, i) =>
+    t(`some-${i}`, `-${BUTTON} -${HAS}`, `<button onClick={f}>${v}<svg /></button><h2>${v}</h2>`)
+  );
+}
+
+add("head-razor-output.html", `-${TITLE}`, page("<main><h1>a</h1></main>", "<meta name='a'>\n@* the head *@\n@vite('app.js')\n@inertiaHead"));
+
+add("chain-ends-in-and.tsx", "-a11y-no-duplicate-id", `export const A = ({ s }) => <T empty={s === S.Loading ? <p id="e">1</p> : s === S.Error && <p id="e">2</p>} />;\n`);
+add("ternary-next-to-and.tsx", "+a11y-no-duplicate-id", `export const A = ({ a, b }) => <T items={[a ? <p id="e">1</p> : null, b && <p id="e">2</p>]} />;\n`);
+
+// ---- Part 3: `click` and a key, in every syntax. The hover rule and the click rule agree on what a handler is ----
+const CLICK = "a11y-click-events-have-key-events";
+const HOVER = "no-useless-hover";
+const inVue = (s) => `<template><div>${s}</div></template>`;
+const inJsx = (s) => `export const A = () => <div>${s}</div>;`;
+const same = (s) => `<section>${s}</section>`;
+[
+  ["a.jsx", inJsx, "onClick={f}", "onKeyDown={g}"],
+  ["a.vue", inVue, '@click="f"', '@keydown.enter="g"'],
+  ["a.vue", inVue, 'v-on:click.prevent="f"', 'v-on:keyup="g"'],
+  ["a.svelte", same, "on:click={f}", "on:keydown={g}"],
+  ["a.svelte", same, "on:click", "on:keydown"],
+  ["a.svelte", same, "on:click|stopPropagation", "on:keydown|preventDefault={g}"],
+  ["a.svelte", same, "onclick={f}", "onkeydown={g}"],
+  ["a.svelte", same, "{onclick}", "{onkeydown}"],
+  ["a.component.html", same, '(click)="f()"', '(keydown.enter)="g()"'],
+  ["a.component.html", same, 'on-click="f()"', 'on-keydown="g()"'],
+  ["a.html", same, '@click="f()"', '@keydown.enter="g()"'],
+  ["a.html", same, 'x-on:click="f()"', 'x-on:keydown.enter="g()"'],
+  ["a.html", same, 'onclick="f()"', 'onkeydown="g()"'],
+  ["a.astro", same, 'onclick="f()"', 'onkeydown="g()"'],
+].forEach(([file, wrap, click, key], i) => {
+  const cls = file === "a.jsx" ? "className" : "class";
+  const t = (name, expected, attrs) => add(`event-${i}-${name}-${file}`, expected, wrap(`<div ${cls}="hover:bg-muted" ${attrs}>a</div>`));
+  t("click", `+${CLICK} -${HOVER}`, click);
+  t("click-key", `-${CLICK} -${HOVER}`, `${click} ${key}`);
+  t("none", `-${CLICK} +${HOVER}`, "");
+});
+add("event-no-code.vue", `-${CLICK} +${HOVER}`, inVue('<div class="hover:bg-muted" @click.stop>a</div>'));
+add("event-elsewhere.html", `-${CLICK}`, '<div x-on:click.outside="f()">a</div><div @click.window="f()">b</div>');
+add("event-elsewhere.component.html", `-${CLICK}`, '<div (window:click)="f()">a</div><div (@x.done)="f()">b</div>');
+
+// ---- Part 3: two conditions that never hold together (or can), in every syntax and place ----
+const P1 = '<p id="x">1</p>';
+const P2 = '<p id="x">2</p>';
+const PAIRS = [
+  ["-", "a", "!a"],
+  ["-", "a", "!a && b"],
+  ["-", 's === "a"', 's === "b"'],
+  ["-", 's === "a"', 's !== "a"'],
+  ["-", "s === Step.One", "s === Step.Two"],
+  ["-", "s === Step.One", "s !== Step.One"],
+  ["+", "a", "b"],
+  ["+", "a", "a && b"],
+  ["+", "a", "!(a && b)"],
+  ["+", "a || b", "!a"],
+  ["+", 's === "a"', 't === "b"'],
+  ["+", 's !== "a"', 's !== "b"'],
+  ["+", "s === Step.One", "s === Kind.Two"],
+];
+const PLACES = {
+  "child.tsx": (x) => component(`  return <main>${x}</main>;`),
+  "deep.tsx": (x) => component(`  return <main><ul>{a.map((i) => <li key={i}>${x}</li>)}</ul></main>;`),
+  "attribute.tsx": (x) => component(`  return <Tile icon={<b>${x}</b>} />;`),
+  "callback.tsx": (x) => component(`  return <List renderItem={(i) => <b>${x}</b>} onMove={() => { if (i) { go(); } }} />;`),
+  "child.astro": (x) => `<main>${x}</main>`,
+  "root.astro": (x) => `---\nconst { a, b, s, t } = Astro.props;\n---\n${x}`,
+  "attribute.astro": (x) => `<Tile icon={<b>${x}</b>} />`,
+};
+PAIRS.forEach(([sign, one, two], i) => {
+  for (const [place, wrap] of Object.entries(PLACES)) add(`pair-${i}-${place}`, `${sign}${ID}`, wrap(`{${one} && ${P1}}\n{${two} && ${P2}}`));
+  add(`pair-${i}.svelte`, `${sign}${ID}`, `{#if ${one}}${P1}{/if}\n{#if ${two}}${P2}{/if}`);
+  const vIf = (q, el) => el.replace("<p", `<p v-if='${q}'`);
+  add(`pair-${i}.vue`, `${sign}${ID}`, `<template><div>${vIf(one, P1)}<b></b>${vIf(two, P2)}</div></template>`);
+  add(`pair-${i}-in-dom.html`, `${sign}${ID}`, `<div id="app">${vIf(one, P1)}<b></b>${vIf(two, P2)}</div>`);
+  add(`pair-${i}.component.html`, `${sign}${ID}`, `@if (${one}) { ${P1} }\n@if (${two}) { ${P2} }`);
+});
+const G1 = '<svg id="x" />';
+const G2 = '<svg id="x" className="b" />';
+const ONE_OF = {
+  ternary: `c ? ${G1} : ${G2}`,
+  "ternary-lines": `c.d > 1 ? (\n  ${G1}\n) : (\n  ${G2}\n)`,
+  chain: `c ? ${G1} : d ? ${G2} : ${G1}`,
+  returns: `((i) => { if (i.a) return ${G1}; return ${G2}; })`,
+  "returns-and": `(i) => { if (i.a) { return i.b && ${G1}; } return ${G2}; }`,
+  switch: `(i) => { switch (i) { case 1: return ${G1}; default: return ${G2}; } }`,
+};
+const BOTH = { array: `[${G1}, ${G2}]`, "two-ternaries": `[c ? ${G1} : null, d ? ${G2} : null]`, fragment: `<>${G1}${G2}</>`, object: `{ a: ${G1}, b: ${G2} }` };
+const VALUE_PLACES = {
+  "attribute.tsx": (v) => component(`  return <Tile icon={${v}} />;`),
+  "second-attribute.tsx": (v) => component(`  return <Tile title="a" onOpen={() => { go(); }} item={${v}} b="c">x</Tile>;`),
+  "deep-attribute.tsx": (v) => component(`  if (p.x) return null;\n  return <A>{p.y && <Tile icon={<B item={${v}} />} />}</A>;`),
+  "variable.tsx": (v) => component(`  const icon = ${v};\n  return <Tile icon={icon} />;`),
+  "child.tsx": (v) => component(`  return <Tile>{${v}}</Tile>;`),
+  "attribute.astro": (v) => `<Tile icon={${v}} />`,
+};
+for (const [place, wrap] of Object.entries(VALUE_PLACES)) {
+  for (const [name, value] of Object.entries(ONE_OF)) add(`one-of-${name}-${place}`, `-${ID}`, wrap(value));
+  for (const [name, value] of Object.entries(BOTH)) add(`both-${name}-${place}`, `+${ID}`, wrap(value));
+}
+add("attributes-of-two-branches.tsx", `-${ID}`, component(`  return <main>{p.a ? <Tile icon={${G1}} /> : <Tile icon={${G2}} />}</main>;`));
+add("attributes-of-one-tag.tsx", `+${ID}`, component(`  return <Tile icon={${G1}} end={${G2}} />;`));
+add("attributes-exclusive.tsx", `-${ID}`, component(`  return <Tile icon={p.a && ${G1}} end={!p.a && ${G2}} />;`));
+add("attribute-and-child.tsx", `+${ID}`, component(`  return <Tile icon={p.a ? ${G1} : null}>${G2}</Tile>;`));
+add("root-ternary.astro", `-${ID}`, `{a ? ${P1} : ${P2}}`);
+add("root-after-text.astro", `-${ID}`, `Hello {a && ${P1}} and {!a && ${P2}}`);
+add("root-both.astro", `+${ID}`, `{a && ${P1}}\n${P2}`);
+add("root-pair.mdx", `-${ID}`, `# T\n\n{a && ${P1}}\n\n{!a && ${P2}}`);
+add("else-in-dom.html", `-${ID}`, '<div id="app"><p v-if="a" id="x">1</p>\n<p v-else-if="b" id="x">2</p>\n<p v-else id="x">3</p></div>');
+add("else-in-dom-both.html", `+${ID}`, '<div id="app"><p v-if="a" id="x">1</p><p v-else id="y">2</p><p id="x">3</p></div>');
+
+// `switch` of a server template, with the end of a case and the start of the next in one tag or in two.
+const PHP = (code) => `<?php ${code} ?>`;
+const EJS = (code) => `<% ${code} %>`;
+[
+  ["php-colon", PHP, "switch ($a): case 1:", ["break; case 2:", "break; default:", "$b = 1; break; case 2:"], "endswitch;"],
+  ["php-brace", PHP, "switch ($a) { case 1:", ["break; case 2:", "break; default:", "break; case A::B:"], "}"],
+  ["ejs", EJS, "switch (a) { case 1:", ["break; case 2:", "break\n default:", 'break; case "b:c":'], "}"],
+  ["ejs-blocks", EJS, "switch (a) { case 1: {", ["break; } case 2: {", "} default: {"], "} }"],
+].forEach(([name, tag, start, nexts, end]) => {
+  nexts.forEach((next, i) => {
+    add(`switch-${name}-${i}.html`, `-${ID}`, `${tag(start)}${P1}${tag(next)}${P2}${tag(end)}`);
+    add(`switch-${name}-${i}-nested.html`, `-${ID}`, `${tag(start)}${tag("if (b) {")}<hr>${tag("}")}${P1}${tag(next)}${tag("if (b) {")}${P2}${tag("}")}${tag(end)}`);
+    add(`switch-${name}-${i}-after.html`, `+${ID}`, `${tag(start)}${P1}${tag(next)}<hr>${tag(end)}${P2}`);
+    add(`switch-${name}-${i}-page.html`, `+${HEADING} +${MAIN}`, page(`<h1>a</h1>${tag(start)}<p>1</p>${tag(next)}<p>2</p>${tag(end)}<h3>x</h3>`));
+  });
+  add(`switch-${name}-one-case.html`, `+${ID}`, `${tag(start)}${P1}${P2}${tag(nexts[0])}<hr>${tag(end)}`);
+});
+add("switch-php-two-tags.html", `-${ID}`, `<?php switch ($a): ?><?php case 1: ?>${P1}<?php break; ?><?php case 2: ?>${P2}<?php endswitch; ?>`);
+add("switch-erb.html", `-${ID}`, `<% case a %><% when 1 %>${P1}<% when 2 %>${P2}<% else %>${P1}<% end %>`);
+add("switch-jinja.html", `-${ID}`, `{% case a %}{% when 1 %}${P1}{% else %}${P2}{% endcase %}`);

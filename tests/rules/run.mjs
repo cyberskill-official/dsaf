@@ -303,7 +303,9 @@ test("R14-checker-21: every finding has its column before waivers apply, and a r
           const counts = count(text, name, from);
           // The same file on one line. Not where a line end has a meaning: `//`, a front matter, indented Sass and Stylus.
           if (/(?<!:)\/\/|^---|lang=["']?(?:sass|styl)/m.test(text) || text.includes("dsaf-ignore")) continue;
-          const onOne = count(text.replace(/\s*\n\s*/g, " "), name, `${from} on one line`);
+          // In JSX each top-level statement keeps its own line: a component is found by a statement at the start of a line.
+          const breaks = /\.[jt]sx$/.test(name) ? /\s*\n(?![^\s})\]<])\s*/g : /\s*\n\s*/g;
+          const onOne = count(text.replace(breaks, " "), name, `${from} on one line`);
           for (const [key, want] of Object.entries(counts)) if (!(onOne[key] >= want)) faults.push(`${key}: ${want} findings in ${from}, ${onOne[key] || 0} with the file on one line`);
         }
       }

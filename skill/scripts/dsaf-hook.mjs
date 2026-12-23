@@ -15146,17 +15146,11 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
   };
 
   const seenOffsets = new Set();
-  for (const am of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_$.])(?:onKeyDown(?:Capture)?|on:keydown(?:\|[a-zA-Z0-9_]+)*)\s*=\s*\{/g)) {
-    if (!ciIsRealOpenTagAttrPos(markupCtx, am.index)) continue;
-    const openB = nonStyleClean.indexOf("{", am.index);
-    const closeB = findBal(nonStyleClean, openB, "{", "}");
-    if (closeB !== -1) inspectHandlerExpr(nonStyleClean.slice(openB + 1, closeB), am.index);
-  }
-  for (const vm of nonStyleClean.matchAll(/(?:^|\s)(?:(?:@|v-on:)keydown(?:\.[a-zA-Z0-9_-]+)*|onkeydown)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
-    const attrOff = vm.index + vm[0].search(/[@vo]/i);
-    if (!ciIsRealOpenTagAttrPos(markupCtx, attrOff)) continue;
-    const val = vm[1] !== undefined ? vm[1] : vm[2];
-    inspectHandlerExpr(val, attrOff);
+  for (const tag of markupCtx?.openTags || []) {
+    if (!/keydown/i.test(nonStyleClean.slice(tag.start, tag.end))) continue;
+    for (const a of parseA11yTagAttributes(nonStyleClean, tag, allowJsxForFile).attrs) {
+      if (/^onkeydown(?:capture)?$/.test(a.baseName) && a.expr) inspectHandlerExpr(a.expr, a.offset);
+    }
   }
   for (const om of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_$.])onKeyDown(?:Capture)?\s*:\s*/g)) {
     if (isBlockedCodePos(om.index)) continue;
@@ -16234,6 +16228,7 @@ function checkCssBlocksWave1({
   void hasSemanticTokens;
 }
 
+const POINTER_OR_KEY_EVENT_RE = /^on(?:(?:click|keydown)(?:capture)?|dblclick|keyup|keypress|pointerdown|mousedown|mouseenter|mouseover|pointerenter)$/;
 function scanMarkupTwAttrWave1({
   nonStyleClean,
   markupCtx,
@@ -16259,37 +16254,36 @@ function scanMarkupTwAttrWave1({
   const mapRawOff = (decMap, tokIdx) =>
     decMap.rawStarts && tokIdx >= 0 && tokIdx < decMap.rawStarts.length ? decMap.rawStarts[tokIdx] : tokIdx;
 
-  // `disabled:` never applies to a link or a text element; `aria-disabled:` and `data-[disabled]:` do.
-  const isInertDisabled = (off, toks) => {
+  // The hover style and the disabled style have to be of one element, and that element has to be one that can be disabled.
+  // `[&_button]:disabled:` and `*:disabled:` style a child; `disabled:` never applies to a link or a text element, but
+  // `aria-disabled:` and `data-[disabled]:` do.
+  const readTwStates = (tok, isState) => {
+    const segs = splitTwColonSegmentsRaw(tok).map((s) => s.seg.trim());
+    const at = segs.findIndex(isState);
+    const children = segs.map((s, i) => [s, i]).filter(([s]) => /^!*(?:\*\*?$|\[(?!@)[^\]]*&[^\]]*[_>+~ ][\w.#*[:>])/.test(s));
+    return { state: segs[at] || "", owner: children.filter(([, i]) => i < at).map(([s]) => s).join(" "), children: children.map(([s]) => s).join(" ") };
+  };
+  const isInertDisabled = (off, hoverTok, toks) => {
     const raw = findEnclosingTag(off)?.rawTag || "";
-    // `[&_button]:disabled:` and `*:disabled:` style a child, which can be one that is disabled.
-    if (!/^[a-z][a-z0-9]*$/.test(raw) || /^(?:button|input|select|textarea|option|optgroup|fieldset|component)$/.test(raw)) return false;
+    const canBeDisabled = !/^[a-z][a-z0-9]*$/.test(raw) || /^(?:button|input|select|textarea|option|optgroup|fieldset|component)$/.test(raw);
+    const hover = readTwStates(hoverTok, isSelfHoverTwSeg);
     return !toks.some((tok) => {
-      const segs = splitTwColonSegmentsRaw(tok).map((s) => s.seg.trim());
-      const own = segs.filter(isDisabledTwVariantSeg);
-      return own.some((s) => !/^!*disabled$/i.test(s)) || (own.length > 0 && segs.some((s) => /^!*(?:\*\*?$|\[(?!@)[^\]]*&[^\]]*[_>+~ ][\w.#*[:>])/.test(s)));
+      const dis = readTwStates(tok, isDisabledTwVariantSeg);
+      if (!dis.state) return false;
+      if (dis.owner === hover.owner && (dis.owner || canBeDisabled || !/^!*disabled$/i.test(dis.state))) return true;
+      return dis.children !== "" && dis.children === hover.children;
     });
   };
   const seenHoverDisabledSpans = new Set();
   const seenUselessHoverTags = new Set();
   const tagInteractiveAttrCache = new WeakMap();
   const hasInteractiveTagAttr = (encTag) => {
-    const cached = tagInteractiveAttrCache.get(encTag);
-    if (cached !== undefined) return cached;
-    const tagSlice = nonStyleClean.slice(encTag.start, encTag.end);
-    // Strip quoted attr values before checking attribute names to ignore strings inside unrelated props
-    const tagChars = tagSlice.split("");
-    for (const [vs, ve] of encTag.attrValueSpans) {
-      const rs = Math.max(0, vs - encTag.start);
-      const re = Math.min(tagSlice.length, ve - encTag.start);
-      for (let k = rs; k < re; k++) if (tagChars[k] !== "\n") tagChars[k] = " ";
+    if (!tagInteractiveAttrCache.has(encTag)) {
+      const { attrs } = parseA11yTagAttributes(nonStyleClean, encTag, allowJsxForFile);
+      tagInteractiveAttrCache.set(encTag, attrs.some((a) => (/^(?:role|tabindex|contenteditable)$/.test(a.baseName) || POINTER_OR_KEY_EVENT_RE.test(a.baseName)) && runsHandler(a)));
     }
-    const res = nonInteractiveAttrCheckRe.test(tagChars.join(""));
-    tagInteractiveAttrCache.set(encTag, res);
-    return res;
+    return tagInteractiveAttrCache.get(encTag);
   };
-  const nonInteractiveAttrCheckRe =
-    /(?<![a-zA-Z0-9_$-])(?:onClick(?:Capture)?|onDoubleClick|onKeyDown(?:Capture)?|onKeyUp|onKeyPress|onPointerDown|onMouseDown|onMouseEnter|onMouseOver|onPointerEnter|on:(?:click|keydown|mouseenter|mouseover|pointerenter)|(?:@|v-on:)(?:click|keydown|mouseenter|mouseover|pointerenter)|onclick|onkeydown|onmouseenter|onmouseover|role|tabIndex|tabindex|contentEditable|contenteditable)\s*=/;
 
   for (const attr of tailwindSpans) {
     const decMap = scanSpanWithMap(attr);
@@ -16319,9 +16313,10 @@ function scanMarkupTwAttrWave1({
             unguardedLocal.push(localToks[i]);
           }
         }
-        if (unguardedLocal.length > 0 && !isInertDisabled(attr.contentStart, [...localToks.map((x) => x.tok), ...siblingToks])) {
+        const allToks = [...localToks.map((x) => x.tok), ...siblingToks];
+        const firstHit = unguardedLocal.find((x) => !isInertDisabled(attr.contentStart, x.tok, allToks));
+        if (firstHit) {
           seenHoverDisabledSpans.add(attr.contentStart);
-          const firstHit = unguardedLocal[0];
           const absOff = attr.contentStart + mapRawOff(decMap, firstHit.index);
           findings.push({
             file: filePath,
@@ -17073,7 +17068,7 @@ const MUSTACHE_CONTROL_RE = /^\{\{[~-]?\s*(?:[#^/](?!>)|(?:else|end)\b(?!\s*[.|(
 function codeStatements(tag) {
   let code = tag
     .replace(/^<(?:\?(?:php\b)?|%[-_]?)|[-_]?[%?]>$/gi, "")
-    .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\/|(?:\/\/|#(?!\{))[^\n]*/g, (m) => (/^["']/.test(m) ? '""' : " "));
+    .replace(CODE_PART_RE, (m) => (/^["']/.test(m) ? '""' : " "));
   for (let was = "", n = 0; was !== code && n < 50; n++) code = (was = code).replace(/\([^()]*\)/g, "\u0001");
   return code.split(";").map((s) => s.replace(/\u0001/g, "()").replace(/::/g, ".").replace(/\s+/g, " ").trim()).filter(Boolean);
 }
@@ -17086,7 +17081,8 @@ const CODE_ASSIGN_RE = /^(?:(?:const|let|var|my|global|static|use|namespace|decl
 const CODE_CALLBACK_RE = /^(?!.*\b(?:content_for|provide|capture|section|block|slot|layout|component|render|partial|include|extend|yield|echo|print)\b).*(?:\bdo(?: ?\|[^|]*\|)?|\{(?: ?\|[^|]*\|)?)$/;
 /** A PHP, ERB or EJS tag that writes nothing: conditions, loops, assignments. `<?php if ($a) echo $b; ?>` and any other call can write. */
 function isCodeControl(tag) {
-  if (/^(?:<%=|<%-=|<\?=|<%#)/.test(tag)) return false;
+  if (/^<%(?:#|--)/.test(tag)) return true; // a comment
+  if (/^(?:<%=|<%-=|<\?=)/.test(tag)) return false;
   return codeStatements(tag).every((s) => CODE_BLOCK_EDGE_RE.test(s) || (tag[1] === "%" && CODE_RUBY_HEAD_RE.test(s)) || CODE_ASSIGN_RE.test(s) || CODE_CALLBACK_RE.test(s));
 }
 /** A tag of a server template that writes nothing where it stands. The style rules and the accessibility rules both ask here. */
@@ -17097,6 +17093,20 @@ function isTemplateControl(tag) {
 function blankTemplateControls(text) {
   return text.replace(TEMPLATE_TAG_RE, (m) => (isTemplateControl(m) ? " ".repeat(m.length) : m));
 }
+/**
+ * The DOM event that an attribute handles, in lower case, or "": React `onClick`, HTML and Svelte `onclick`, Vue and Alpine `@click.stop`,
+ * `v-on:click`, `x-on:click`, Svelte `on:click|once`, Angular `(click)`, `(keydown.enter)`, `on-click`. Every rule asks here.
+ */
+function eventOfAttr(rawName) {
+  const m = /^(?:(@|v-on:|x-on:)([^.]+)(.*)|on:([^|]+).*|\(([^@:)][^:)]*)\)|on-?([a-z][\w-]*))$/i.exec(rawName);
+  if (!m) return "";
+  // Alpine listens on the window or the document for these: a click on the element itself does nothing.
+  if (m[1] && /^click$/i.test(m[2]) && /\.(?:outside|away|window|document)(?:\.|$)/i.test(m[3])) return "";
+  const event = (m[2] || m[4] || (m[5] || "").split(".")[0] || m[6]).toLowerCase();
+  return event === "doubleclick" ? "dblclick" : event;
+}
+/** Vue's `@click.stop` without a value runs no code; Svelte's `<div on:click>` passes the event on to the parent's handler. */
+const runsHandler = (attr) => attr.kind !== "boolean" || attr.lowerName.startsWith("on:");
 const EMPTY_A11Y_ATTRS = Object.freeze({ attrs: Object.freeze([]), byBase: new Map(), hasSpread: false });
 
 function parseA11yTagAttributes(src, tagObj, allowJsx) {
@@ -17217,10 +17227,6 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       if (ngName[1] || ngName[2]) {
         baseName = ngPropertyBaseName(ngName[1] || ngName[2]);
         isBoundDirective = true;
-      } else if (ngName[3] && !ngName[3].includes(":") && !ngName[3].startsWith("@")) {
-        // `(keydown.enter)` is a keydown handler; `(window:resize)` and `(@anim.done)` are not handlers of this element.
-        baseName = `on${ngName[3].split(".")[0].toLowerCase()}`;
-        isEventDirective = true;
       }
     } else if (lowerName === "v-bind") {
       isBoundDirective = true;
@@ -17245,17 +17251,6 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     } else if (lowerName.startsWith("bind:")) {
       baseName = lowerName.slice(5);
       isBoundDirective = true;
-    } else if (lowerName.startsWith("v-on:")) {
-      baseName = `on${lowerName.slice(5).split(".")[0]}`;
-      isEventDirective = true;
-    } else if (lowerName.startsWith("@")) {
-      const [event, ...modifiers] = lowerName.slice(1).split(".");
-      // Alpine listens on the window or the document for these: a click on the element itself does nothing.
-      if (event !== "click" || !modifiers.some((m) => /^(?:outside|away|window|document)$/.test(m))) baseName = `on${event}`;
-      isEventDirective = true;
-    } else if (lowerName.startsWith("on:")) {
-      baseName = `on${lowerName.slice(3).split("|")[0]}`;
-      isEventDirective = true;
     } else if (lowerName === "set:html") {
       baseName = "innerhtml"; // Astro: the element's content comes from the expression
     } else if (lowerName === "set:text") {
@@ -17263,6 +17258,10 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     } else if (/^(?:data-)?ng-bind(?:-html)?$/.test(lowerName)) {
       baseName = "innerhtml"; // AngularJS
     }
+    // `(window:resize)` and `(@anim.done)` are not handlers of this element; `onClickCapture` sees the clicks of the children.
+    const event = eventOfAttr(rawName);
+    if (event) baseName = `on${event}`;
+    if (event || /^(?:@|\()/.test(rawName)) isEventDirective = !/^on[a-z]/.test(lowerName);
 
     let entry;
     if (pos < endLimit && src[pos] === "=") {
@@ -17313,9 +17312,11 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
         const closeB = findBalancedDelimEndSimple(src, pos, "{", "}", allowJsx);
         if (closeB === -1 || closeB >= tagObj.end) break;
         const inner = src.slice(pos + 1, closeB).trim();
+        const span = [pos, closeB + 1];
         pos = closeB + 1;
         const lit = unwrapStaticJsxLiteral(inner);
         entry = {
+          span,
           rawName,
           lowerName,
           baseName,
@@ -17824,6 +17825,10 @@ function parseJsoncLoose(text) {
 
 /** The source text of the top-level declaration of `name` (function or const/let), up to the next column-0 statement. */
 function extractTopLevelComponentDef(text, name) {
+  const span = topLevelComponentSpan(text, name);
+  return span && text.slice(span[0], span[1]);
+}
+function topLevelComponentSpan(text, name) {
   const esc = escapeRegExpA11y(name);
   const re = new RegExp(`(?:^|\\n)(?:export[ \\t]+(?:default[ \\t]+)?)?(?:(?:async[ \\t]+)?function[ \\t]*\\*?[ \\t]*${esc}(?![\\w$])|(?:const|let|var)[ \\t]+${esc}(?![\\w$]))`);
   const m = re.exec(text);
@@ -17832,7 +17837,82 @@ function extractTopLevelComponentDef(text, name) {
   const endRe = /\n(?=[^\s})\]])/g;
   endRe.lastIndex = m.index + m[0].length;
   const e = endRe.exec(text);
-  return text.slice(start, e ? e.index : text.length);
+  return [start, e ? e.index : text.length];
+}
+
+/**
+ * What the source of a component shows when it is defined in the same script. The rules go by the name of a component
+ * (`Field`, `Label`, `CloseIcon`, `Dialog`) only when this says nothing: not defined here, or its source has parts from elsewhere.
+ */
+function makeLocalComponents(nodes, src, filePath) {
+  const defs = new Map();
+  const isScript = /\.[cm]?[jt]sx?$/i.test(filePath || "");
+  const read = (name) => {
+    const span = isScript && A11Y_PASCAL_TAG_RE.test(name) ? topLevelComponentSpan(src, name) : null;
+    if (!span) return null;
+    const text = src.slice(span[0], span[1]);
+    const styled = /^[^=]*=\s*styled(?:\.([a-z]\w*)|\(\s*["']([a-z]\w*)["']\s*\))/.exec(text);
+    if (styled) return { text, tag: styled[1] || styled[2], nodes: [] };
+    const own = nodes.filter((n) => n.start >= span[0] && n.start < span[1]);
+    return own.length === 0 || /\b(?:cloneElement|createElement)\b/.test(text) ? null : { text, tag: "", nodes: own };
+  };
+  const defOf = (name) => {
+    if (!defs.has(name)) defs.set(name, read(name));
+    return defs.get(name);
+  };
+  const isFragment = (n) => n.tag === "" || /^(?:React\.)?Fragment$/.test(n.rawTag);
+  const role = (n) => (getStaticStringAttr(n.byBase.get("role")) || "").trim().toLowerCase();
+  const local = {
+    defOf,
+    /** Proof that nothing in the component is a label. */
+    hasNoLabel(name, seen = new Set()) {
+      const def = defOf(name);
+      if (!def || seen.has(name)) return Boolean(def);
+      seen.add(name);
+      if (def.tag) return def.tag !== "label";
+      if (/label\w*\s*\(|\b(?:htmlFor|aria-label)/i.test(def.text)) return false;
+      return def.nodes.every((n) => isFragment(n) || (n.isNative ? n.tag !== "label" && !n.hasSpread : A11Y_ICON_COMPONENT_RE.test(n.rawTag) || local.hasNoLabel(n.rawTag, seen)));
+    },
+    /** `<label>{label}{children}</label>`: the component is the label of the control in it. */
+    labelsChildren: (name) => Boolean(defOf(name)?.nodes.some((n) => n.isNative && n.tag === "label" && /\{\s*(?:props\.)?children\b/.test(src.slice(n.end, n.closeStart)))),
+    /** true: a dialog or popover, false: provably a plain box, undefined: the source does not say. */
+    isTransient(name) {
+      const def = defOf(name);
+      if (!def || def.tag) return def?.tag === "dialog" || undefined;
+      if (def.nodes.some((n) => n.isNative && (n.tag === "dialog" || n.byBase.has("popover") || /^(?:alert)?dialog$/.test(role(n)) || isAttrAriaTrue(n.byBase.get("aria-modal"))))) return true;
+      const isPlain = def.nodes.every((n) => isFragment(n) || (n.isNative && !n.hasSpread)) && !/dialog|modal|popover|popup|overlay|listbox|menu|portal|fixed|absolute|open|show|visible|close|dismiss|backdrop/i.test(def.text.replaceAll(name, ""));
+      return isPlain ? false : undefined;
+    },
+    /** true: it has a heading or a main landmark, false: provably not, undefined: the source does not say. */
+    hasHeading(name, seen = new Set()) {
+      const def = defOf(name);
+      if (!def || seen.has(name)) return def ? false : undefined;
+      seen.add(name);
+      const isHeading = (tag) => /^(?:h[1-6]|main)$/.test(tag);
+      if (def.tag) return isHeading(def.tag);
+      if (def.nodes.some((n) => (n.isNative && isHeading(n.tag)) || /^(?:heading|main)$/.test(role(n)))) return true;
+      const at = src.indexOf(def.text);
+      const chars = def.text.split("");
+      for (const n of def.nodes) chars.fill(" ", n.start - at, n.end - at);
+      if (/\{(?!\s*(?:props\.)?children\s*\})/.test(blankEmptyExprs(chars.slice(def.nodes[0].end - at).join("")))) return undefined;
+      for (const n of def.nodes) {
+        if (isFragment(n) || (n.isNative ? !n.byBase.has("role") && !n.hasSpread : A11Y_ICON_COMPONENT_RE.test(n.rawTag))) continue;
+        const inner = n.isNative ? undefined : local.hasHeading(n.rawTag, seen);
+        if (inner !== false) return inner;
+      }
+      return false;
+    },
+  };
+  for (const key of ["hasNoLabel", "labelsChildren", "isTransient", "hasHeading"]) {
+    const known = new Map();
+    const ask = local[key];
+    local[key] = (name, seen) => {
+      if (seen) return ask(name, seen);
+      if (!known.has(name)) known.set(name, ask(name));
+      return known.get(name);
+    };
+  }
+  return local;
 }
 
 /** The default-exported component of a JS/TS module, as source text; null when it is not defined in that file. */
@@ -18053,11 +18133,35 @@ const A11Y_AUTOFOCUS_PROP_RE = /^\s*(?:(?:props|\$props|this\.props)\.[A-Za-z_$]
 const A11Y_TRANSIENT_COMPONENT_RE = /(?:Dialog|Modal|Popover|Popup|Dropdown|Drawer|Sheet|Slideover|Menu|Palette|Combobox)$/;
 const A11Y_TRANSIENT_GUARD_RE = /(?:^|[^A-Za-z])(?:is|show|set)?(?:edit|editing|open|opened|show|showing|visible|expanded|renaming|adding|creating)(?:$|[^a-z])/i;
 
+/**
+ * The elements side by side in one place: the children of an element, the roots of the file, or the elements in the
+ * attribute values of one tag (`<List icon={<A/>} item={() => <B/>} />`), whose `host` is that tag. Sets `prev` on each node.
+ */
+function siblingLists(nodes) {
+  const lists = new Map(); // host or parent -> its elements
+  const open = []; // the tags around this position
+  for (const nd of nodes) {
+    while (open.length > 0 && open[open.length - 1].end <= nd.start) open.pop();
+    nd.host = open[open.length - 1] || null;
+    open.push(nd);
+    if (nd.inRawScript) continue;
+    // An element in an element of the same attribute value has a parent of its own there.
+    if (nd.host && nd.parent && nd.parent.start > nd.host.start) nd.host = null;
+    const key = nd.host || nd.parent;
+    if (!lists.has(key)) lists.set(key, []);
+    const list = lists.get(key);
+    nd.prev = list[list.length - 1] || null;
+    list.push(nd);
+  }
+  return [...lists.values()];
+}
+
+/** Where the place starts that `nd` is in: after the tag of its parent, or in the tag that has it in an attribute value. */
+const placeStart = (nd) => (nd.host ? nd.host.start : (nd.parent?.end ?? 0));
+
 /** The conditional that mounts `nd`, when `nd` is the root element of a JSX `{cond && ...}` / `{cond ? ... : ...}` or Vue `v-if`/`v-else-if`/`v-else` branch. */
-function a11yBranchGuard(nd, src, { allowJsxBrace = true, isVue = false, rootSiblings = null, braces = null } = {}) {
-  const siblings = nd.parent ? nd.parent.children : rootSiblings;
-  const k = siblings ? siblings.indexOf(nd) : -1;
-  const prev = k > 0 ? siblings[k - 1] : null;
+function a11yBranchGuard(nd, src, { allowJsxBrace = true, isVue = false, isMarkupFile = false, braces = null } = {}) {
+  const { prev } = nd;
   if (isVue) {
     const vIf = nd.byBase.get("v-if");
     if (vIf) {
@@ -18079,8 +18183,9 @@ function a11yBranchGuard(nd, src, { allowJsxBrace = true, isVue = false, rootSib
       return { kind: "else", cond: prev.branchGuard.cond, at: prev.branchGuard.at, isVue: true };
     }
   }
-  if (!allowJsxBrace || !nd.parent) return null;
-  const from = prev ? Math.max(prev.closeEnd, prev.end) : nd.parent.end;
+  // A root element of a script stands in a function, not in `{…}`: markJsxBranches reads those.
+  if (!allowJsxBrace || !(nd.host || nd.parent || isMarkupFile)) return null;
+  const from = prev ? Math.max(prev.closeEnd, prev.end) : placeStart(nd);
   const brace = braces.at(nd.start);
   // The condition is what stands between the `{` around the element and its `&&` or `?`.
   const m = brace && brace.at >= from ? /^(.*?) ?(&&|\?)(?: ?\()?$/.exec(collapseBlanks(src.slice(brace.at + 1, nd.start)).replace(/^.*(?:;|\breturn\b) ?/, "")) : null;
@@ -18091,39 +18196,42 @@ function a11yBranchGuard(nd, src, { allowJsxBrace = true, isVue = false, rootSib
   return null;
 }
 
-// Guards whose `cond` is true where the element is; for an `else` it is false.
-const A11Y_COND_HOLDS_RE = /^(?:and$|then$|else-if)/;
-/** `a` and `!a`, as the conditions of two branches. */
-function a11yOppositeConds(g1, g2) {
-  const cond = (g) => {
-    const text = String(g.cond).replace(/[\s()]/g, "");
-    return A11Y_COND_HOLDS_RE.test(g.kind) ? text : g.kind !== "else" ? "" : text[0] === "!" ? text.slice(1) : `!${text}`;
-  };
-  const [a, b] = [cond(g1), cond(g2)];
-  return /^!?[\w$.?]+$/.test(a) && (a === `!${b}` || b === `!${a}`);
+// `x === "a"`, `x !== Step.One`: the value is a literal or a member of an enum.
+const A11Y_COMPARE_RE = /^([A-Za-z_$][\w$.?]*)(===?|!==?)("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?|[A-Z][\w$]*\.[\w$]+)$/;
+/** What a branch guard says for sure: { of, value, is }, `value` being "" for the truth of `of`. The condition of an `else` is false. */
+function a11yGuardFacts(g) {
+  if (!g.cond) return [];
+  if (g.facts) return g.facts;
+  const holds = /^(?:and$|then$|else-if)/.test(g.kind);
+  if (!holds && g.kind !== "else") return [];
+  const text = String(g.cond).replace(/"[^"]*"|'[^']*'|[\s()]/g, (m) => (m.length > 1 ? m : ""));
+  // In `a && b` both hold; in its `else` one of them does not, which one is unknown. `!(a && b)` and `f(a && b)` say nothing.
+  const parts = /\|\||\?\?/.test(text) || (/&&/.test(text) && /!\s*\(|\([^()]*&&/.test(g.cond)) ? [] : text.split("&&");
+  return (g.facts = (holds || parts.length === 1 ? parts : []).flatMap((part) => {
+    const cmp = A11Y_COMPARE_RE.exec(part);
+    if (cmp) return [{ of: cmp[1], value: cmp[3].replace(/^["']|["']$/g, ""), is: (cmp[2][0] === "=") === holds }];
+    const plain = /^(!*)([\w$.?]+)$/.exec(part);
+    return plain ? [{ of: plain[2], value: "", is: (plain[1].length % 2 === 0) === holds }] : [];
+  }));
 }
 
-/** Two branch guards that can never both hold: the arms of one ternary/if-else, `a` and `!a`, or `x === "a"` and `x === "b"`. */
+/** Two branch guards that can never both hold: the arms of one ternary/if-else, `a` and `!a`, `x === "a"` and `x === "b"` or `x !== "a"`. */
 function a11yGuardsExclusive(g1, g2) {
   if (!g1 || !g2) return false;
   if (g1.kind !== "and" && g2.kind !== "and" && g1.at === g2.at) return g1.kind !== g2.kind;
-  if (!g1.cond || !g2.cond) return false;
-  if (a11yOppositeConds(g1, g2)) return true;
-  if (A11Y_COND_HOLDS_RE.test(g1.kind) && A11Y_COND_HOLDS_RE.test(g2.kind)) {
-    const eq = /^([A-Za-z_$][\w$.]*)\s*===?\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?)$/;
-    const a = eq.exec(g1.cond);
-    const b = eq.exec(g2.cond);
-    const unq = (v) => (v[0] === '"' || v[0] === "'" ? v.slice(1, -1) : v);
-    return Boolean(a && b && a[1] === b[1] && unq(a[2]) !== unq(b[2]) && a[2] !== b[2]);
-  }
-  return false;
+  const facts = a11yGuardFacts(g2);
+  if (facts.length === 0) return false;
+  const enumOf = (v) => /^([A-Z][\w$]*)\./.exec(v)?.[1] || "";
+  return a11yGuardFacts(g1).some((a) =>
+    facts.some((b) => a.of === b.of && Boolean(a.value) === Boolean(b.value) && (a.value === b.value ? a.is !== b.is : a.is && b.is && enumOf(a.value) === enumOf(b.value)))
+  );
 }
 
 /** Branch guards of `nd` and its ancestors (nearest first). */
 function a11yGuardChain(nd) {
   if (nd.guardChain) return nd.guardChain; // the tree is complete when the first rule asks
   const out = [...(nd.templateGuards || [])];
-  for (let cur = nd; cur; cur = cur.parent) {
+  for (let cur = nd; cur; cur = cur.host || cur.parent) {
     if (Array.isArray(cur.branchGuards)) {
       for (let i = cur.branchGuards.length - 1; i >= 0; i--) out.push(cur.branchGuards[i]);
     } else if (cur.branchGuard) {
@@ -18158,9 +18266,14 @@ function readCodeTag(code) {
   const isOutput = /^-?=/.test(code);
   const plain = code.replace(/\s+/g, " ").replace(/^(?:php\b|[-_= ])+/i, "").replace(/[-_ ]+$/, "");
   const stmt = plain.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
-  const isArm = !isOutput && /^(?:\}\s*)?(?:else|elsif|elseif|when|default\s*:|case\b[\s\S]*:$)/.test(stmt);
-  const closes = isOutput || isArm ? 0 : (/^(?:(?:end\w*\b|\})[\s;)]*)+/.exec(stmt)?.[0].match(/end\w*|\}/g) || []).length;
-  const opens = !isArm && (/\{[^{}]*$|\bdo(?: ?\|[^|]*\|)?$/.test(stmt) || (!isOutput && /^(?:if|unless|for|foreach|while|until|switch|case|begin)\b(?:[^{}]*\) ?:(?![^{}]*\bend)|(?!.*;$)[^{}]*$)/.test(stmt)));
+  // `break; case 2:`, `break; } case 2: {`: the end of one case and the start of the next.
+  const nextCase = isOutput ? null : /^((?:(?!\b(?:switch|if|for|foreach|while)\b)[^{])*(?:[;}]|\bbreak\b)\s*)(?:case\b[^;{}]*|default\s*):\s*(\{?)$/.exec(stmt);
+  const isArm = !isOutput && (nextCase || /^(?:\}\s*)?(?:else|elsif|elseif|when|default\s*:|case\b[\s\S]*:\s*\{?$)/.test(stmt));
+  const closes = nextCase ? (nextCase[1].match(/\bend\w*|\}/g) || []).length : isOutput || isArm ? 0 : (/^(?:(?:end\w*\b|\})[\s;)]*)+/.exec(stmt)?.[0].match(/end\w*|\}/g) || []).length;
+  // How many blocks the tag leaves open: `switch (a) { case 1: {` opens two.
+  let depth = 0;
+  for (const c of stmt) depth = c === "{" ? depth + 1 : c === "}" ? Math.max(0, depth - 1) : depth;
+  const opens = isArm ? Number(/^(?:case|default)\b[^{}]*\{$/.test(stmt) || nextCase?.[2] === "{") : !(/\{[^{}]*$|\bdo(?: ?\|[^|]*\|)?$/.test(stmt) || (!isOutput && /^(?:if|unless|for|foreach|while|until|switch|case|begin)\b(?:[^{}]*\) ?:(?![^{}]*\bend)|(?!.*;$)[^{}]*$)/.test(stmt))) ? 0 : Math.max(1, depth);
   const cond = opens ? /^(if|unless)\b\s*([\s\S]*?)\s*(?:\bthen|:|\{)?$/.exec(plain) : null;
   return { closes, isArm, opens, cond: cond ? a11yPlainCond(cond[2], cond[1] === "unless") : "" };
 }
@@ -18187,7 +18300,7 @@ function markTemplateBranches(nodes, src, skipSpans) {
     if (isOffsetInSortedSpans(m.index, skipSpans)) continue;
     placeUpTo(m.index);
     const top = stack[stack.length - 1];
-    const open = (word, cond = "") => stack.push({ word, at: m.index, arm: 0, cond, server: true });
+    const open = (word, cond = "", n = 0) => stack.push({ word, at: m.index + n, arm: 0, cond, server: true });
     const close = (word) => {
       const k = stack.findLastIndex((f) => f.word === word && !f.brace);
       if (k !== -1) stack.length = k;
@@ -18220,8 +18333,9 @@ function markTemplateBranches(nodes, src, skipSpans) {
     } else if (m[8]) {
       const tag = readCodeTag(m[9]);
       for (let n = 0; n < tag.closes; n++) close("<");
-      if (tag.isArm && top?.word === "<") top.arm++;
-      if (tag.opens) open("<", tag.cond);
+      const block = stack[stack.length - 1];
+      if (tag.isArm && block?.word === "<") block.arm++;
+      for (let n = 0; n < tag.opens; n++) open("<", n === 0 ? tag.cond : "", n);
     } else if (m[7]) {
       if (m[7] === "end") close("{{");
       else open("{{");
@@ -18297,6 +18411,40 @@ function readBraces(src, skipSpans) {
   };
 }
 
+/**
+ * Does an expression in `{…}` give no text of its own? The elements in it are blank here, so that is a comment (blank too),
+ * `null`, `""`, and a condition with nothing but elements in its arms: `a ? <X/> : <Y/>`, `(a || b) && <X/>`.
+ */
+function givesNoText(expr) {
+  let code = expr.replace(/"[^"\n]*"|'[^'\n]*'/g, (m) => (m.slice(1, -1).trim() === "" ? " " : "_"));
+  for (let was = "", n = 0; was !== code && n < 20; n++) {
+    was = code;
+    code = code.replace(/([\w$\])]\s*)?\(([^()]*)\)/g, (m, callee, inner) => (!callee && givesNoText(inner) ? " " : `${callee || ""}_`));
+  }
+  code = collapseBlanks(code);
+  if (code.length > 2000) return false; // too long to be a choice between icons
+  if (/^(?:null|undefined|false|true)?$/.test(code)) return true;
+  // The condition, up to its first `&&` or `?`. `a || <X/>` and `a ?? <X/>` can give `a`.
+  const m = /^(?:[^?|&]|\?\.(?!\d))+(&&|\?(?![.?]))/.exec(code);
+  if (!m) return false;
+  const rest = code.slice(m[0].length);
+  if (m[1] === "&&") return givesNoText(rest);
+  let depth = 0;
+  for (const c of rest.matchAll(/\?(?![.?])|:/g)) {
+    if (c[0] === "?") depth++;
+    else if (depth-- === 0) return givesNoText(rest.slice(0, c.index)) && givesNoText(rest.slice(c.index + 1));
+  }
+  return false;
+}
+/** The text with the `{…}` that give no text as spaces, inner ones first. */
+function blankEmptyExprs(text) {
+  for (let was = "", n = 0; was !== text && n < 20; n++) {
+    was = text;
+    text = text.replace(/\{([^{}]*)\}/g, (m, inner) => (givesNoText(inner) ? " ".repeat(m.length) : m));
+  }
+  return text;
+}
+
 const collapseBlanks = (text) => text.replace(/\s+/g, " ").trim();
 // Where a value starts that ends the function (`return`) or that the next one replaces (`content =`, `let content: T =`).
 const A11Y_VALUE_START_RE = /(?<![\w$.])(?:return(?![\w$])|(?:(?:let|var|const)\s+([\w$]+)\s*:[^=:;(){}]*|([A-Za-z_$][\w$]*)\s*)=(?![=>]))/g;
@@ -18307,11 +18455,13 @@ const A11Y_VALUE_END_RE = /;|\n(?:(?:const|let|var|if|else|for|while|switch|case
  * (`return a ? <A/> : <B/>`), a chained one, the `return`s of one function (whatever is around the element: `a && <A/>`,
  * `createPortal(<A/>, b)`), and two values of one variable.
  */
-function markJsxBranches(nodes, src, braces, skipSpans) {
-  const tagSpans = nodes.map((n) => [n.start, n.end]); // `id=` in a tag is no variable
+function markJsxBranches(lists, src, braces, skipSpans) {
+  const tagSpans = mergeSortedSpans(lists.flat().map((n) => [n.start, n.end]).sort((a, b) => a[0] - b[0]));
   const starts = [...src.matchAll(A11Y_VALUE_START_RE)]
-    .filter((m) => !isOffsetInSortedSpans(m.index, skipSpans) && !isOffsetInSortedSpans(m.index, tagSpans))
-    .map((m) => ({ at: m.index, from: m.index + m[0].length, name: m[1] || m[2] || "", pair: braces.at(m.index) }));
+    .filter((m) => !isOffsetInSortedSpans(m.index, skipSpans))
+    .map((m) => ({ at: m.index, from: m.index + m[0].length, name: m[1] || m[2] || "", pair: braces.at(m.index) }))
+    // `onClick={() => (open = false)}` gives no variable of the markup a value.
+    .filter((s) => !(s.name && s.pair?.kind === "value" && isOffsetInSortedSpans(s.at, tagSpans)));
   const byFn = new Map(); // function body -> its value starts, in order
   for (const s of starts) {
     s.fn = braces.fn(s.pair);
@@ -18330,18 +18480,17 @@ function markJsxBranches(nodes, src, braces, skipSpans) {
   };
   const endOf = (nd) => Math.max(nd.end, nd.closeEnd);
   const guard = (nd, g) => (nd.flowGuards ||= []).push(g);
-  const lists = [nodes.filter((n) => !n.parent && !n.inRawScript), ...nodes.filter((n) => n.children.length > 0).map((n) => n.children)];
   for (const list of lists) {
     const values = new Map(); // variable of a function -> its last value: { nd, start, group }
     let prev = null;
     let prevStart = null;
     for (const nd of list) {
-      const from = prev ? endOf(prev) : (nd.parent?.end ?? 0);
+      const from = prev ? endOf(prev) : placeStart(nd);
       const between = src.slice(from, Math.max(from, nd.start));
       // Comments and style blocks are blank here, so a run of blanks counts as one: optional `\s*` parts next to each other
       // backtracked for minutes over a comment of 300 characters.
       const gap = collapseBlanks(between);
-      if (prev && !nd.branchGuard && nd.start > from && /^(?:\) ?)?:(?: ?(?:[^:;{}?]|\?[.?])*\?)?(?: ?\()?$/.test(gap) && (prev.branchGuard || prev.isThenArm)) {
+      if (prev && !nd.branchGuard && nd.start > from && /^(?:\) ?)?:(?: ?(?:[^:;{}?,()]|\((?:[^()]|\([^()]*\))*\)|\?[.?])*(?:\?|&&))?(?: ?\()?$/.test(gap) && (prev.branchGuard || prev.isThenArm)) {
         prev.branchGuard ||= { kind: "then", cond: "", at: prev.start };
         nd.branchGuard = { kind: `arm-${nd.start}`, cond: "", at: prev.branchGuard.at };
       }
@@ -18351,7 +18500,7 @@ function markJsxBranches(nodes, src, braces, skipSpans) {
       const k = lastBefore(own, nd.start);
       let start = own[k];
       // The value reaches this element when nothing between them ends it. An element around both has the guard already.
-      if (!start || start.at < (nd.parent?.end ?? 0) || braces.block(pair) !== braces.block(start.pair) || (prev && start.at < from && prevStart !== start) || A11Y_VALUE_END_RE.test(src.slice(Math.max(from, start.from), nd.start).replace(/\s+/g, (m) => (m.includes("\n") ? "\n" : " ")))) start = null;
+      if (!start || start.at < placeStart(nd) || braces.block(pair) !== braces.block(start.pair) || (prev && start.at < from && prevStart !== start) || A11Y_VALUE_END_RE.test(src.slice(Math.max(from, start.from), nd.start).replace(/\s+/g, (m) => (m.includes("\n") ? "\n" : " ")))) start = null;
       if (start && !start.name) {
         if (start.fn) guard(nd, { kind: `return-${start.at}`, cond: "", at: `fn-${start.fn.at}` });
       } else if (start) {
@@ -18373,7 +18522,7 @@ function markJsxBranches(nodes, src, braces, skipSpans) {
   }
 }
 
-function a11yInTransientSurface(nd) {
+function a11yInTransientSurface(nd, local) {
   if (nd.templateGuards?.some((g) => !g.server && g.kind === "then" && A11Y_TRANSIENT_GUARD_RE.test(g.cond))) return true;
   for (let cur = nd; cur; cur = cur.parent) {
     if (cur.isNative) {
@@ -18381,7 +18530,7 @@ function a11yInTransientSurface(nd) {
       const role = (getStaticStringAttr(cur.byBase.get("role")) || "").trim().toLowerCase();
       if (role === "dialog" || role === "alertdialog") return true;
       if (isAttrAriaTrue(cur.byBase.get("aria-modal"))) return true;
-    } else if (String(cur.rawTag || "").split(/[.:]/).some((seg) => A11Y_TRANSIENT_COMPONENT_RE.test(seg))) {
+    } else if (local.isTransient(cur.rawTag) ?? String(cur.rawTag || "").split(/[.:]/).some((seg) => A11Y_TRANSIENT_COMPONENT_RE.test(seg))) {
       return true;
     }
     const g = cur.branchGuard;
@@ -18514,7 +18663,7 @@ function a11yDelegatesClick(nd, src, functionsOf) {
  * `event.preventDefault(); return false`).
  */
 function a11yClickOnlyCancels(attr) {
-  if (!attr || typeof attr.expr !== "string") return false;
+  if (!attr || typeof attr.expr !== "string" || attr.kind === "boolean") return false;
   const m =
     /^\s*(?:async\s+)?(?:\(\s*([A-Za-z_$][\w$]*)[^)]*\)|([A-Za-z_$][\w$]*))\s*=>\s*([\s\S]*)$/.exec(attr.expr) ||
     /^\s*(?:async\s+)?function\b\s*(?:[\w$]+\s*)?\(\s*([A-Za-z_$][\w$]*)()[^)]*\)\s*([\s\S]*)$/.exec(attr.expr);
@@ -18580,7 +18729,7 @@ function checkA11yNodes(a11yScan) {
     }
     return functions;
   };
-  const { allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement, vueFallthroughRoots, docNames, isHtmlDocFile, isServerHtml } = a11yScan;
+  const { allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement, vueFallthroughRoots, docNames, isHtmlDocFile, isServerHtml, local } = a11yScan;
   // `<input type="file" class="hidden">` (display: none in every utility framework) is opened by a visible button. Other
   // hidden fields are shown by a script later, so they are judged.
   const isHiddenFile = (ch) =>
@@ -18613,7 +18762,7 @@ function checkA11yNodes(a11yScan) {
     !hasLabelFor(ch);
   // A label component with `htmlFor`, or around a control, is the label of that control only.
   const isFreeLabel = (ch) =>
-    (ch.isCustomComponent && A11Y_LABEL_COMPONENT_RE.test(ch.rawTag) && !ch.byBase.has("for") && !ch.byBase.has("htmlfor") && !hasDescendant(ch, (c) => /^(?:input|select|textarea)$/.test(c.tag))) ||
+    (ch.isCustomComponent && A11Y_LABEL_COMPONENT_RE.test(ch.rawTag) && !local.hasNoLabel(ch.rawTag) && !ch.byBase.has("for") && !ch.byBase.has("htmlfor") && !hasDescendant(ch, (c) => /^(?:input|select|textarea)$/.test(c.tag))) ||
     (ch.tag === "template" && /\s(?:#|v-slot:)label[\s>=]/.test(nonStyleClean.slice(ch.start, ch.end)));
   const fieldLabels = new Map();
   const hasFieldLabel = (field) => {
@@ -18705,7 +18854,7 @@ function checkA11yNodes(a11yScan) {
     const autoFocusAttr = byBase.get("autofocus");
     if (autoFocusAttr && !(isAttrExplicitlyFalse(autoFocusAttr) && !(isMarkupSfc && autoFocusAttr.kind === "string"))) {
       const forwardsOwnProp = autoFocusAttr.isDynamic && typeof autoFocusAttr.expr === "string" && A11Y_AUTOFOCUS_PROP_RE.test(autoFocusAttr.expr);
-      if (!(autoFocusAttr.isDynamic && /^false$/i.test(autoFocusAttr.expr)) && !forwardsOwnProp && !a11yInTransientSurface(nd)) {
+      if (!(autoFocusAttr.isDynamic && /^false$/i.test(autoFocusAttr.expr)) && !forwardsOwnProp && !a11yInTransientSurface(nd, local)) {
         pushA11y(
           nd,
           "dsaf/a11y-no-autofocus",
@@ -18862,7 +19011,8 @@ function checkA11yNodes(a11yScan) {
       // joins its label to one control, taken to be the first that has no name of its own.
       const inLabelledField = () => {
         for (let p = nd.parent; p; p = p.parent) {
-          if (p.isCustomComponent && A11Y_FIELD_COMPONENT_RE.test(p.rawTag) && hasFieldLabel(p)) return !hasDescendant(p, (ch) => ch.start < nd.start && isUnnamedControl(ch) && !a11yNeverTogether(ch, nd));
+          const isField = p.isCustomComponent && (local.labelsChildren(p.rawTag) || (A11Y_FIELD_COMPONENT_RE.test(p.rawTag) && !local.hasNoLabel(p.rawTag) && hasFieldLabel(p)));
+          if (isField) return !hasDescendant(p, (ch) => ch.start < nd.start && isUnnamedControl(ch) && !a11yNeverTogether(ch, nd));
         }
         return false;
       };
@@ -18926,7 +19076,7 @@ function checkA11yNodes(a11yScan) {
     if (A11Y_NON_INTERACTIVE_TAGS.has(tag) && !hasSpread && !isAriaHidden && !isPresRole) {
       // A handler that only cancels navigation or propagation (`e => { if (...) e.preventDefault() }`) activates nothing.
       // So does a directive with modifiers and no expression (Vue `@click.stop`, `@click.prevent`): it runs no code.
-      const hasClick = Boolean(byBase.get("onclick")) && byBase.get("onclick").kind !== "boolean" && !a11yClickOnlyCancels(byBase.get("onclick"));
+      const hasClick = byBase.has("onclick") && runsHandler(byBase.get("onclick")) && !a11yClickOnlyCancels(byBase.get("onclick"));
       if (hasClick && !a11yOnlyBubbledClicks(nd, nonStyleClean)) {
         const hasKey = Boolean(byBase.get("onkeydown") || byBase.get("onkeyup") || byBase.get("onkeypress"));
         if (!hasKey && (a11yIsBackdrop(nd, nonStyleClean) || a11yDelegatesClick(nd, nonStyleClean, functionsOf))) {
@@ -19232,7 +19382,7 @@ function checkA11yNodes(a11yScan) {
 // (`%sveltekit.head%`, Nuxt's `{{ HEAD }}`), or when `<head>` renders a component, a slot or an expression child
 // (Remix `<Meta />`, `{children}`) that can carry the title.
 // Component names that render an icon, not text: `Icon`, `IconX`, `XIcon`, `x-icon`, `Svg*`.
-const A11Y_ICON_COMPONENT_RE = /^(?:[Ii]con(?:[A-Z_-].*)?|.*(?:[a-z0-9]Icon|[-_]icon)|Svg[A-Z].*)$/;
+const A11Y_ICON_COMPONENT_RE = /^(?:[Ii]con(?:[A-Z_-].*)?|.*(?:[A-Za-z0-9]Icon|[-_]icon)|Svg[A-Z].*)$/;
 const NEXT_GENERATE_METADATA_RE = /\bexport\s+(?:(?:async\s+)?function\s+generateMetadata\b|(?:const|let|var)\s+generateMetadata\b)/;
 const NEXT_METADATA_EXPORT_RE = /\bexport\s+(?:const|let|var)\s+metadata\b(?:\s*:\s*[A-Za-z_$][\w$.<>]*(?:[ \t]+[\w$.<>]+)*)?\s*=\s*\{/;
 const HTML_HEAD_PLACEHOLDER_RE = /%sveltekit\.head%|\{\{\s*HEAD\s*\}\}/;
@@ -19266,7 +19416,7 @@ function isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDo
     const headSlice =
       docHeadNode && docHeadNode.closeStart > docHeadNode.end ? nonStyleClean.slice(docHeadNode.end, docHeadNode.closeStart) : nonStyleClean;
     // A tag that writes into the head can write the title: `{% include "head.html" %}`, `{% block head %}`, `<?php wp_head(); ?>`.
-    const writes = (text) => /\{[%{]|<[%#]|<\?(?!xml)/.test(blankTemplateControls(text));
+    const writes = (text) => blankTemplateControls(text).search(A11Y_TEMPLATE_OUTPUT_RE) !== -1;
     let at = docHeadNode?.end ?? 0;
     for (const ch of docHeadNode?.closeStart > docHeadNode?.end ? docHeadNode.children : []) {
       if (ch.isCustomComponent || writes(nonStyleClean.slice(at, ch.start))) return true;
@@ -19309,9 +19459,14 @@ const A11Y_TITLE_PROP_RE = /title|heading|header|label/;
  * A component that can bring a heading or a landmark of its own: not an icon, a link, a button or a box around its children,
  * unless it says what it renders (`<Box as="h2">`) or gets a title to show (`<Container title="Plans">`).
  */
-function a11yIsOpaqueComponent(nd) {
+function a11yIsOpaqueComponent(nd, local) {
   if (nd.tag === "component" && nd.byBase.has("is")) return true; // Vue
-  if (!nd.isCustomComponent || A11Y_ICON_COMPONENT_RE.test(nd.rawTag)) return false;
+  if (!nd.isCustomComponent) return false;
+  if (!["role", "as", "component", "is", "tag"].some((a) => nd.byBase.has(a))) {
+    const hasHeading = local.hasHeading(nd.rawTag);
+    if (hasHeading !== undefined) return hasHeading;
+  }
+  if (A11Y_ICON_COMPONENT_RE.test(nd.rawTag)) return false;
   const isWrapper = A11Y_WRAPPER_COMPONENT_RE.test(nd.rawTag);
   if (!isWrapper && !A11Y_LEAF_COMPONENT_RE.test(nd.rawTag.split(/[.:]/).pop())) return true;
   return nd.attrs.some((a) => (/^(?:as|component|is|tag)$/.test(a.baseName) ? a.isDynamic || /^h[1-6]$/i.test(getStaticStringAttr(a) || "") : isWrapper && A11Y_TITLE_PROP_RE.test(a.baseName)));
@@ -19337,14 +19492,14 @@ function a11yFillsElement(a) {
  * missing, so it has to leave these out. Sorted: { at, parent, self }, `parent` being the element around the place and
  * `self` the one that is filled.
  */
-function a11yContentFromElsewhere({ nodes, src, isServerHtml, includeAt }) {
+function a11yContentFromElsewhere({ nodes, local, src, isServerHtml, includeAt }) {
   const out = [];
   for (const nd of nodes) {
     if (nd.inRawScript || nd.inSvg) continue;
     // `<body {{ attrs }}>` writes a class or a handler, not the role of the page's content.
     const isRoleUnknown = !/^(?:html|head|body)$/.test(nd.tag) && (nd.hasSpread || nd.byBase.get("role")?.isDynamic);
     const isFilled = isServerHtml && !nd.isVoid && !A11Y_LEAF_RE.test(nd.tag) && !A11Y_PHRASING_PARENT_RE.test(nd.tag) && (isRoleUnknown || nd.attrs.some(a11yFillsElement));
-    if (isFilled || a11yIsOpaqueComponent(nd) || nd.tag === "slot") out.push({ at: nd.start, parent: nd.parent, self: nd });
+    if (isFilled || a11yIsOpaqueComponent(nd, local) || nd.tag === "slot") out.push({ at: nd.start, parent: nd.parent, self: nd });
   }
   const parts = [];
   let at = 0;
@@ -19488,6 +19643,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
     };
   }
 
+  const local = makeLocalComponents(nodes, nonStyleClean, filePath);
   const events = [];
   for (const nd of nodes) {
     events.push({ pos: nd.start, kind: 1, nd });
@@ -19521,7 +19677,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
       nd.notRendered = nd.displayNone || nd.visHidden;
       if (top) {
         nd.inSvg = top.inSvg || (top.isNative && top.tag === "svg");
-        nd.inLabel = top.inLabel || (top.isNative ? top.tag === "label" : A11Y_LABEL_COMPONENT_RE.test(top.rawTag));
+        nd.inLabel = top.inLabel || (top.isNative ? top.tag === "label" : A11Y_LABEL_COMPONENT_RE.test(top.rawTag) && !local.hasNoLabel(top.rawTag));
         nd.inInteractiveAnchorOrButton =
           top.inInteractiveAnchorOrButton || (top.isNative && ((top.tag === "a" && top.byBase.has("href")) || top.tag === "button"));
         nd.hasHiddenAncestor = top.hasHiddenAncestor || isAttrAriaTrue(top.byBase.get("aria-hidden"));
@@ -19627,27 +19783,37 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
       }
     }
   }
+  const lists = siblingLists(nodes);
   if (braceExprs || allowJsxForFile || mustacheExprs) {
-    const skipSpans = mergeSortedSpans([...jsStringSpans, ...attrValSpans, ...(markupCtx.proseSpans || [])].sort((a, b) => a[0] - b[0]));
-    const braces = braceExprs || allowJsxForFile ? readBraces(nonStyleClean, skipSpans) : null;
-    const rootSiblings = mustacheExprs ? nodes.filter((n) => !n.parent && !n.inRawScript && n.tag !== "") : null;
+    // The code in `attr={…}` is read; the rest of a tag is not (`id=` in it is no variable), nor are strings and text.
+    const skipSpans = [...jsStringSpans, ...(markupCtx.proseSpans || [])];
     for (const nd of nodes) {
-      if (!nd.inRawScript && !nd.branchGuard) {
-        nd.branchGuard = a11yBranchGuard(nd, nonStyleClean, {
-          allowJsxBrace: braceExprs || allowJsxForFile,
-          isVue: mustacheExprs,
-          rootSiblings,
-          braces,
-        });
+      let at = nd.start;
+      for (const { span } of nd.attrs) {
+        if (!span) continue;
+        skipSpans.push([at, span[0]]);
+        at = span[1];
       }
+      skipSpans.push([at, nd.end]);
     }
-    if (braces) markJsxBranches(nodes, nonStyleClean, braces, skipSpans);
+    skipSpans.sort((a, b) => a[0] - b[0]);
+    const merged = mergeSortedSpans(skipSpans);
+    const braces = braceExprs || allowJsxForFile ? readBraces(nonStyleClean, merged) : null;
+    const isMarkupFile = /\.(?:astro|svelte|mdx)$/i.test(filePath);
+    for (const nd of nodes) {
+      if (!nd.inRawScript && !nd.branchGuard) nd.branchGuard = a11yBranchGuard(nd, nonStyleClean, { allowJsxBrace: braceExprs || allowJsxForFile, isVue: mustacheExprs, isMarkupFile, braces });
+    }
+    if (braces) markJsxBranches(lists, nonStyleClean, braces, merged);
   }
   if (isHtmlDocFile) {
     // Angular's `*ngIf="a; else b"`: the element is one arm, `<ng-template #b>` the other.
     const elseOf = new Map();
     for (const nd of nodes) {
       const ngIf = nd.byBase.get("*ngif")?.expr;
+      if (["v-if", "v-else-if", "v-else"].some((a) => nd.byBase.has(a))) {
+        nd.branchGuard = a11yBranchGuard(nd, nonStyleClean, { allowJsxBrace: false, isVue: true }); // a Vue template in the page
+        continue;
+      }
       if (!ngIf) {
         const guardAttr = nd.attrs.find((a) => A11Y_GUARD_ATTR_RE.test(a.lowerName));
         if (!guardAttr) continue;
@@ -19672,11 +19838,11 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
     const skipSpans = [...openTags.map((t) => [t.start, t.end]), ...nodes.filter((n) => n.isRawScriptTag).map((n) => [n.end, n.closeStart])].sort((a, b) => a[0] - b[0]);
     markTemplateBranches(nodes, nonStyleClean, skipSpans);
   }
-  return { openTags, nodes, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
+  return { openTags, nodes, local, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
 }
 
 // Attributes that put an element in one branch: groups are 1 negated, 2 and 3 a case of the `switch` attribute around it.
-const A11Y_GUARD_ATTR_RE = /^(?:ng-if|x-if|v-if|(?:data-)?th[:-](?:if|(unless)|(case))|(\*ngswitchcase|\*ngswitchdefault|ng-switch-when|ng-switch-default))$/;
+const A11Y_GUARD_ATTR_RE = /^(?:ng-if|x-if|(?:data-)?th[:-](?:if|(unless)|(case))|(\*ngswitchcase|\*ngswitchdefault|ng-switch-when|ng-switch-default))$/;
 
 /**
  * An Angular component template: `{{ }}` is text there and `@if (a) { … }` a condition, so nothing is included. Its name says
@@ -19700,7 +19866,10 @@ function vueRootElements(nodes) {
 // Signs that the page has parts this file does not show, outside its scripts: braces and the tags of a template language
 // (Jinja, Handlebars, Smarty, JSF, ERB, PHP, FreeMarker), Thymeleaf's inline text, `%name%`, and the `@` of Razor and Blade.
 const DOC_TEMPLATE_RE = /[{}]|\[\[|<[%#@]|<\?(?!xml)|%[A-Za-z_][\w.]*%|(?<![\w."'])@[\w@({]/;
-const DOC_INCLUDE_COMMENT_RE = /<!--\s*(?:[#@]|(?:include|inject|partial|ssr|app)\b)/i;
+// A comment that a server or a build tool replaces: `<!--#include virtual="x" -->` (no space, unlike `<!-- #page -->`),
+// `<!-- @include x -->`, `<!-- partial:x.html -->`, `<!-- INCLUDE x.html -->`, `<!-- TMPL_VAR x -->`, Vite's `<!--app-html-->`.
+const DOC_INCLUDE_COMMENT_RE =
+  /<!--(?:#(?:include|echo|exec|fsize|flastmod|printenv)\b|esi\b|\s*(?:@(?:include|import|extends?|echo|exec|partial|inject|render)\b|(?:include|partial|inject)(?::(?!css|js)["']?[\w./]|\s*\(\s*["']|\s+(?:(?:file|virtual|src)\s*=|["']|[\w./-]*\.\w{2,5}\s*-->))|TMPL_(?:VAR|INCLUDE)\b|(?:app|ssr)(?:-(?:html|head|body|outlet|content|root))?\s*-->))/i;
 // Attributes that make the server or a library write the content of an element.
 const DOC_INCLUDE_ATTR_RE = /^(?:(?:data-)?(?:th|layout|hx|ng|v|x|up|w3)[-:]|data-(?:include|src|load|turbo|remote|html|content)\b|include)/;
 // Of those, the ones that fill the element (`x-data` or `ng-class` do not); a11yFillsElement adds the ones with a page address.
@@ -19761,10 +19930,10 @@ function readDocumentNameRefs({ nodes, isHtmlDocFile, src, rawSrc, hasText, inli
 export function collectTransientSurfaceTagStarts(nonStyleClean, markupCtx, filePath, allowJsxForFile) {
   const rawOpenTags = markupCtx?.openTags || [];
   if (rawOpenTags.length === 0) return new Set();
-  const { nodes } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, follow: false });
+  const { nodes, local } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, follow: false });
   const starts = new Set();
   for (const nd of nodes) {
-    if (!nd.inRawScript && a11yInTransientSurface(nd)) starts.add(nd.start);
+    if (!nd.inRawScript && a11yInTransientSurface(nd, local)) starts.add(nd.start);
   }
   return starts;
 }
@@ -19783,6 +19952,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     jsStringSpans,
     attrValSpans,
     refResolver,
+    local,
   } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir, follow });
   // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
   if (isOgTemplateFile(filePath || "")) {
@@ -19820,7 +19990,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   const isSvelte = /\.svelte$/i.test(filePath);
   const isAngular = isHtmlDocFile && isAngularTemplate(filePath, nonStyleClean);
   const withoutControls = (text) => {
-    if (isSvelte ? text.includes("{") : isAngular && text.includes("}")) return withoutBlocks(text);
+    if (isSvelte ? text.includes("{") : isAngular && text.includes("}")) text = withoutBlocks(text);
+    if (braceExprs || allowJsxForFile) return text.includes("{") ? blankEmptyExprs(text) : text;
+    if (isAngular) return text;
     return isHtmlDocFile && TEMPLATE_VALUE_RE.test(text) ? blankTemplateControls(text) : text;
   };
   const checkStrippedTextOrExpr = (stripped) => {
@@ -19937,6 +20109,32 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     for (let a = named?.parent; a; a = a === nd ? null : a.parent) childNameMemo.set(a, true);
     return Boolean(named);
   };
+  // Does a component of this file give a name where it stands? undefined: its source does not say.
+  const judging = new Set();
+  const localGivesName = (ch) => {
+    const def = local.defOf(ch.rawTag);
+    if (!def || def.tag || def.nodes.length > 200 || judging.has(ch.rawTag)) return undefined; // not an icon at that size
+    judging.add(ch.rawTag);
+    try {
+      // `<title>{label}</title>` is a name when the caller writes `label`.
+      const isGiven = (text) => /[^\s{}]/.test(text.replace(/\{[^{}]*\}/g, "")) || (text.match(/[A-Za-z_$][\w$]*/g) || []).some((w) => ch.byBase.has(w.toLowerCase()) || (w === "children" && ch.closeStart > ch.end));
+      const shows = (n) => {
+        if (!n.isNative || n.hasHiddenAncestor || n.notRendered || isAttrAriaTrue(n.byBase.get("aria-hidden"))) return false;
+        const text = n.children.length === 0 && (!n.inSvg || n.tag === "title") && n.tag !== "svg" ? blankEmptyExprs(getInnerRawSlice(n)) : "";
+        const attr = n.byBase.get("aria-label") || (n.tag === "img" && n.byBase.get("alt"));
+        return isGiven(text) || Boolean(attr && hasNonEmptyOrDynamicAttr(attr) && (attr.isDynamic ? isGiven(`{${attr.expr}}`) : true));
+      };
+      if (def.nodes.some(shows)) return true;
+      // Nothing to show at all: every value it returns is an element, and no element has text, an expression or a component.
+      const roots = def.nodes.filter((n) => !n.host && !(n.parent && def.nodes.includes(n.parent)));
+      const before = (n) => /(?:=>|\breturn)[\s(]*$/.test(nonStyleClean.slice(nonStyleClean.indexOf(def.text), n.start));
+      const returns = def.text.match(/\breturn\b(?!\s*\(?\s*(?:<|null\b))/g);
+      if (returns || !roots.every((n) => before(n) && !hasNonEmptyTextOrExpr(n))) return undefined;
+      return findAccessibleChildName({ children: roots }, []) ? undefined : false;
+    } finally {
+      judging.delete(ch.rawTag);
+    }
+  };
   // The first rendered descendant that gives a name (itself, or through descendants already known to), or null.
   const findAccessibleChildName = (nd, walked) => {
     const stack = [];
@@ -19955,7 +20153,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       const ngIf = ch.byBase.get("*ngif");
       if (ngIf && /\b(?:else|then)\b/.test(ngIf.expr)) return ch;
       const isTransparent = ch.tag === "ng-container" && ch.attrs.every((a) => /^\*ng(?:if|for)$/.test(a.baseName));
-      if (!ch.isNative && ch.tag !== "" && !isTransparent && !A11Y_ICON_COMPONENT_RE.test(String(ch.rawTag || ch.tag).split(/[.:]/).pop())) return ch;
+      if (!ch.isNative && ch.tag !== "" && !isTransparent && (localGivesName(ch) ?? !A11Y_ICON_COMPONENT_RE.test(String(ch.rawTag || ch.tag).split(/[.:]/).pop()))) return ch;
       if (ch.isNative && ch.tag === "img") {
         const alt = ch.byBase.get("alt");
         if (hasNonEmptyOrDynamicAttr(alt)) return ch;
@@ -20017,7 +20215,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   for (const nd of nodes) {
     if (nd.inRawScript || nd.tag === "") continue;
     // A component gives the label too: `<Label for>`, or `htmlFor` on any component (`<Text as="label" htmlFor>`).
-    if (nd.isNative ? nd.tag === "label" : A11Y_LABEL_COMPONENT_RE.test(nd.rawTag) || nd.byBase.has("htmlfor")) {
+    if (nd.isNative ? nd.tag === "label" : (A11Y_LABEL_COMPONENT_RE.test(nd.rawTag) || nd.byBase.has("htmlfor")) && !local.hasNoLabel(nd.rawTag)) {
       const fAttr = nd.byBase.get("for") || nd.byBase.get("htmlfor");
       if (fAttr) {
         const sVal = getStaticStringAttr(fAttr);
@@ -20072,7 +20270,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   let elsewhere = null;
   // In an Angular template `{{ }}` is text and `@if` a condition, so only its components count.
   const isServerHtml = isHtmlDocFile && !isAngular;
-  const contentFromElsewhere = () => (elsewhere ||= a11yContentFromElsewhere({ nodes, src: nonStyleClean, isServerHtml, includeAt }));
+  const contentFromElsewhere = () => (elsewhere ||= a11yContentFromElsewhere({ nodes, local, src: nonStyleClean, isServerHtml, includeAt }));
   // Vue attribute fallthrough: a component passes the attributes written on it on to its root, unless it sets
   // `inheritAttrs: false`.
   const vueFallthroughRoots = mustacheExprs && !/\binheritAttrs\s*:\s*false\b/.test(nonStyleClean) ? vueRootElements(nodes) : [];
@@ -20104,6 +20302,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     docNames,
     isHtmlDocFile,
     isServerHtml,
+    local,
     prevHeadingScope: null,
     contentFromElsewhere,
     hasMainLandmark: false,
@@ -21253,18 +21452,24 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
   return checkCssDeclsFloor;
 }
 
+// Comments of PHP (string or comment, up to the `?>`), and of the code in a `<% %>` tag. `?>` ends a `//` comment, not a `/*` one.
+const PHP_PART_RE = /"(?:(?!\?>)[^"\\]|\\.)*"|'(?:(?!\?>)[^'\\]|\\.)*'|\/\*[\s\S]*?(?:\*\/|$)|(?:\/\/|#(?!\[))(?:(?!\?>)[^\n])*|\?>/g;
+const CODE_PART_RE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\/|(?:\/\/|#(?!\{))[^\n]*/g;
 /**
- * Comments of the server template languages that are written in `.html` files, blanked with offsets and lines kept:
- * `{# ... #}` and `{% comment %} ... {% endcomment %}` (Jinja, Django, Nunjucks, Twig, Liquid; only in a file that has
- * a `{% ... %}` tag, since `{#` alone can be CSS nesting) and `{{! ... }}` / `{{!-- ... --}}` (Handlebars, Mustache).
- * Markup inside them is not rendered. `{{!open}}` can also be a negated Angular or Vue expression, so that form counts
- * only when it holds a tag. Inside a `<style>` or `<script>` minified code has the same characters (`@media print{#nav{…}}`,
- * `if(a){{!b&&c()}}`), so there a comment ends in the same element, and has a space after its opener or no brace in it.
+ * The one place that knows the comments of the template languages written in `.html` files. Nothing in them is rendered and
+ * they write nothing, so they are blanked before any rule reads the file, with offsets and lines kept:
+ * - `{# #}`, `{% comment %} {% endcomment %}`, `{% # %}` (Jinja, Django, Nunjucks, Twig, Liquid), `{* *}` (Smarty)
+ * - `{{! }}`, `{{!-- --}}` (Handlebars, Mustache), `{{/* }}` (Go), `{{-- --}}` (Blade)
+ * - `<%# %>` (ERB, EJS), `<%-- --%>` (JSP), `<#-- -->` (FreeMarker), `@* *@` (Razor)
+ * - the comments inside `<?php ?>` and `<% %>` code.
+ * Some openers can be something else: `{#` CSS nesting, `{{!open}}` a negated Angular or Vue expression, `{*` a JS generator.
+ * Those count with a space or words after them, or when they hold a tag. Inside a `<style>` or `<script>` a comment ends in the
+ * same element, and minified code has the same characters (`@media print{#nav{…}}`, `if(a){{!b&&c()}}`).
  */
 function blankTemplateEngineComments(raw) {
   const src = String(raw || "");
+  if (!/\{[{%#*]|<[%?]|<#--|@\*/.test(src)) return src;
   const hasTags = /\{%[-+~]?\s*[a-z]/i.test(src) && src.includes("%}");
-  if (!src.includes("{{!") && !hasTags) return src;
   const spans = [];
   const code = []; // bodies of <style> and <script>, in order
   const codeOpenRe = /<(style|script)\b[^<>]*>/gi;
@@ -21284,19 +21489,32 @@ function blankTemplateEngineComments(raw) {
       const close = closeOf(i);
       let end = nextClose.get(close) ?? -2;
       if (end !== -1 && end < i + open.length) nextClose.set(close, (end = src.indexOf(close, i + open.length)));
-      const text = end === -1 || (inCode && end > code[c][1]) ? null : src.slice(i, end);
-      const isCodeComment = () => /^\{(?:#[\s-]|\{!(?:--|\s))/.test(text) || !/[{}]/.test(text.slice(open.length));
-      if (text !== null && (inCode ? isCodeComment() : isComment(text))) {
-        spans.push([i, end + close.length]);
-        i = src.indexOf(open, end + close.length);
+      if (end !== -1 && !(inCode && end > code[c][1]) && isComment(src.slice(i, end), inCode)) {
+        const stop = close === "*/" ? src.indexOf("}}", end) + 2 : end + close.length;
+        spans.push([i, stop]);
+        i = src.indexOf(open, stop);
       } else i = src.indexOf(open, i + open.length);
     }
   };
-  collect("{{!", (i) => (src.startsWith("{{!--", i) ? "--}}" : "}}"), (text) => text.startsWith("{{!--") || /<[a-zA-Z]/.test(text));
+  const holdsTag = (text) => /<[a-zA-Z]/.test(text);
+  for (const open of ["{{!", "{{~!"]) {
+    collect(open, (i) => (src.startsWith("--", i + open.length) ? "--}}" : "}}"), (text, inCode) => {
+      const body = text.slice(open.length);
+      return inCode ? /^(?:--|\s)/.test(body) || !/[{}]/.test(body) : /^(?:--|\s|\w+\s+(?!in\b|instanceof\b)\w)/.test(body) || holdsTag(body);
+    });
+  }
+  collect("{{--", () => "--}}", (text) => /^\{\{--\s/.test(text));
+  for (const open of ["{{/*", "{{- /*"]) collect(open, () => "*/", (text) => /^\*\/\s*-?\}\}/.test(src.slice(src.indexOf("*/", src.indexOf(text)))));
+  collect("{#", () => "#}", (text, inCode) => (inCode ? hasTags && (/^\{#[\s-]/.test(text) || !/[{}]/.test(text.slice(2))) : hasTags || /^\{#\s/.test(text)));
+  collect("{*", () => "*}", (text, inCode) => !inCode && /^\{\*[\s*]/.test(text));
+  collect("<%--", () => "--%>");
+  collect("<%#", () => "%>");
+  collect("<#--", () => "-->");
+  collect("@*", () => "*@", (text, inCode) => !inCode);
+  collect("{%", () => "%}", (text) => /^\{%[-+~]?\s*#/.test(text));
   if (hasTags) {
-    collect("{#", () => "#}");
-    const openRe = /\{%-?\s*comment\b[^%]*%\}/g;
-    const closeRe = /\{%-?\s*endcomment\s*-?%\}/g;
+    const openRe = /\{%[-+~]?\s*comment\b[^%]*%\}/g;
+    const closeRe = /\{%[-+~]?\s*endcomment\s*[-+~]?%\}/g;
     for (let m = openRe.exec(src); m; m = openRe.exec(src)) {
       closeRe.lastIndex = openRe.lastIndex;
       const c = closeRe.exec(src);
@@ -21305,12 +21523,62 @@ function blankTemplateEngineComments(raw) {
       openRe.lastIndex = c.index + c[0].length;
     }
   }
+  for (let i = src.indexOf("<?"); i !== -1; i = src.indexOf("<?", i)) {
+    i += 2;
+    if (!/^(?:php\b|=|\s)/i.test(src.slice(i, i + 4))) continue; // `<?xml`, or `a<?b` in a script
+    PHP_PART_RE.lastIndex = i;
+    for (let m = PHP_PART_RE.exec(src); ; m = PHP_PART_RE.exec(src)) {
+      if (!m) i = src.length; // no comment and no end in the rest of the file
+      if (!m) break;
+      i = PHP_PART_RE.lastIndex;
+      if (m[0] === "?>") break;
+      if (/^[/#]/.test(m[0])) spans.push([m.index, i]);
+    }
+  }
+  for (const tag of src.matchAll(/<%(?!#|--)(?:(?!%>|<%)[\s\S])*%>/g)) {
+    for (const m of tag[0].slice(2, -2).matchAll(CODE_PART_RE)) if (/^[/#]/.test(m[0])) spans.push([tag.index + 2 + m.index, tag.index + 2 + m.index + m[0].length]);
+  }
   if (spans.length === 0) return src;
   spans.sort((a, b) => a[0] - b[0]);
   let out = "";
   let at = 0;
   for (const [a, b] of spans) {
     if (a < at) continue;
+    out += src.slice(at, a) + src.slice(a, b).replace(/[^\n]/g, " ");
+    at = b;
+  }
+  return out + src.slice(at);
+}
+
+/**
+ * The custom blocks of a Vue component (`<i18n>`, `<docs>`, `<route>`), blanked with lines kept: a build plugin reads them, so
+ * a tag in them is data. Only next to a root `<template>`; a file without one is read as a piece of a template.
+ */
+function blankVueCustomBlocks(raw) {
+  const src = String(raw || "");
+  const tagRe = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z][\w.-]*)((?:"[^"]*"|'[^']*'|[^"'<>])*)>/g;
+  const spans = [];
+  let hasTemplate = false;
+  let depth = 0; // of nested <template> tags
+  for (let m = tagRe.exec(src); m; m = tagRe.exec(src)) {
+    const [, isClose, name, attrs] = m;
+    if (!name || (depth > 0 && name !== "template") || (!isClose && attrs.endsWith("/"))) continue;
+    if (name === "template") {
+      depth = Math.max(0, depth + (isClose ? -1 : 1));
+      hasTemplate = true;
+    } else if (!isClose) {
+      const close = new RegExp(`</${name}\\s*>`, "gi");
+      close.lastIndex = tagRe.lastIndex;
+      const end = close.exec(src);
+      if (!end) break;
+      if (!/^(?:script|style)$/.test(name)) spans.push([m.index, close.lastIndex]);
+      tagRe.lastIndex = close.lastIndex;
+    }
+  }
+  if (!hasTemplate) return src;
+  let out = "";
+  let at = 0;
+  for (const [a, b] of spans) {
     out += src.slice(at, a) + src.slice(a, b).replace(/[^\n]/g, " ");
     at = b;
   }
@@ -21658,7 +21926,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     ? { filePath, isMarkupSfc: true, braceExprs: true }
     : { filePath };
   if (ext === ".svelte") raw = normalizeSvelteAttrQuotes(raw);
-  const cleanComments = stripCommentsPreservingLines(ext === ".html" || ext === ".htm" ? blankTemplateEngineComments(raw) : raw, sfcCommentOpts);
+  const cleanComments = stripCommentsPreservingLines(ext === ".html" || ext === ".htm" ? blankTemplateEngineComments(raw) : ext === ".vue" ? blankVueCustomBlocks(raw) : raw, sfcCommentOpts);
   const findings = columnTracked([]);
   const unknownByRule = {};
   let followedImports = false;
