@@ -79,6 +79,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Conditions, loops, assignments and comments of a server template no longer count as output, also with `%`, `>` or braces inside (`{% if i % 2 %}`, `<% items.each do |i| %>`, `<% items.forEach((i) => { %>`). Heading order, main landmark, page title and naming rules can report new findings on such pages. Hard-coded values in a class or style attribute are found inside such conditions too.
 - A button or link whose only content is an icon inside a Svelte or Angular `if` or loop is reported as unnamed.
 - `dsaf/a11y-aria-required-attr` no longer reports native inputs that supply the state themselves, such as `<input type="checkbox" role="switch">` and `<input type="range" role="slider">`.
+- `--changed-lines` follows moves of up to 5,000 files that share their names (before: 1,000) and prints a notice above that.
 
 ### Hardening and fixes
 
@@ -128,6 +129,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf doctor` reports a hook whose guard or script is gone, and recognizes a hook that starts the installed skill.
 - Files with hundreds of long comments between JSX elements no longer take many seconds to scan.
 - `dsaf inspect` counts the background of an ancestor only where its box is, so text in a parent of height 0 is measured against what is painted. For an element without text of its own, it measures the first text in it that has the same color.
+- `--changed-lines` compares with the merge base in memory. It writes no temporary files, works with installed packages, generated files and an added or renamed DESIGN.md, and in a partial clone downloads only the old contents of the changed files.
+- An old rejected `dsaf-ignore` comment no longer gates when a line below it changes.
+- On macOS, a file with a decomposed name no longer counts as new.
 
 ## v2026.12.15 (2026-12-19)
 

@@ -795,7 +795,7 @@ async function resolveAnnualLine(cli, workflows, opts = {}) {
   if (!line) return null;
   const needsMove = (workflows || []).some((wf) => (wf.floatingRefs || []).some((r) => isOlderAnnualTag(r, line)));
   if (!needsMove) return line;
-  // DSAF_OFFLINE means no network for every DSAF command: the tag check (`git ls-remote`) obeys it like the registry check.
+  // DSAF_OFFLINE turns off every version lookup: the tag check (`git ls-remote`) obeys it like the registry check.
   const env = opts.env || process.env;
   if (opts.offline || env.DSAF_OFFLINE === "1" || env.DSAF_OFFLINE === "true") return null;
   const check = typeof opts.annualTagExists === "function" ? opts.annualTagExists : defaultAnnualTagExists;
