@@ -12,9 +12,9 @@
     },
     "gate": {
       "cleanPages": 802,
-      "cleanPagesPassing": 513,
-      "cleanPassShare": 0.6397,
-      "allPagesPassing": 697,
+      "cleanPagesPassing": 515,
+      "cleanPassShare": 0.6421,
+      "allPagesPassing": 699,
       "topBlockers": [
         {
           "rule": "dsaf/a11y-document-title",
@@ -263,8 +263,6 @@
         "de46e4 Passed Example 5",
         "e086e5 Passed Example 6",
         "e086e5 Passed Example 7",
-        "e086e5 Passed Example 8",
-        "e086e5 Passed Example 8",
         "e7aa44 Inapplicable Example 1",
         "e7aa44 Inapplicable Example 2",
         "e7aa44 Inapplicable Example 3",

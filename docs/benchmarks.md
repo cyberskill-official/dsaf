@@ -52,7 +52,7 @@ In Continuous Integration (`accuracy` job in `.github/workflows/ci.yml`), DSAF e
 - **What is scored:** only `140` of the `393` failed cases belong to an ACT rule with a mapped DSAF rule (`29` of `87` ACT rules). The other `253` are not scored, so these figures say nothing about them.
 - **Detection:** of those `140`, a mapped rule reports `110` at any tier (`--tier all`) and `67` at Floor, the only tier that blocks the default gate. `9` of `265` clean cases of the same ACT rules are wrongly reported by a mapped rule, none of them at Floor.
 - **Mapped ACT rules (`29` rules):** `12` consistent, `11` partial, `5` inconsistent, `1` none (`0` inconsistent rules belong to the default gating profile `wcag22-aa`).
-- **Default gate pass rate on clean ACT snippets:** **64.0%** (`513` of `802` non-failing pages pass cleanly; strict document-level Floor rules like `<title>` and `<html lang>` intentionally flag incomplete fragments).
+- **Default gate pass rate on clean ACT snippets:** **64.2%** (`515` of `802` non-failing pages pass cleanly; strict document-level Floor rules like `<title>` and `<html lang>` intentionally flag incomplete fragments).
 - **Forensic cases without a browser:** the static checker finds `4` of the `6` forensic defects that belong to one of its rules, and passes `23` of `23` clean controls. The other `48` defects need a browser and are not scored here.
 
 The ratchets compare case by case: a defect that is no longer detected or a clean page that is newly reported fails the check even when another case improved and the totals are the same.

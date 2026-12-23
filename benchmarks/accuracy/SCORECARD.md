@@ -16,7 +16,7 @@ dsaf 2026.12.15, `hook check --tier all`. Corpus: `w3c/wcag-act-rules` at `aa98c
 
 **Gating rules:** 0 of the 5 inconsistent ACT rules involve a dsaf rule that blocks the default gate (profile `wcag22-aa`). The release criterion is 0.
 
-**Gate on clean pages:** 513 of 802 ACT pages with no expected failure pass the default static gate (no Floor finding): **64.0%**. Over all 1195 pages, 697 pass.
+**Gate on clean pages:** 515 of 802 ACT pages with no expected failure pass the default static gate (no Floor finding): **64.2%**. Over all 1195 pages, 699 pass.
 
 Floor rules that most often block a clean page: `dsaf/a11y-document-title` (186), `dsaf/a11y-html-has-lang` (58), `dsaf/a11y-interactive-supports-focus` (29), `dsaf/a11y-frame-title` (10), `dsaf/a11y-click-events-have-key-events` (8).
 
