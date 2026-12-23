@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
-import { findLineCommentStartOnLine, findSvgBlockRanges } from "./lib/source-lexer.mjs";
+import { findLineCommentStartOnLine, findSvgBlockRanges, hardcodedColorExemption } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
@@ -2408,7 +2408,7 @@ export function runSelfTest({
   section("r26", () => {
     // Round 26 regressions (A2-H4 TW v4 variants, A2-M5 cva/cn outline-none, A2-M6 compound :focus-within, A2-M7 .125rem, A2-M8 opacity: .0, A2-M10 content-[...], A2-M11 Vue :style '--x')
     assert.equal(
-      scanUiContent('<div className="supports-(display:grid):transition-all has-(>input):w-[100vw] supports-(outline-style:auto):outline-none group-hover/MyCard:transition-all" /><button aria-label="Test" className="group/MyCard:outline-none" />', "r26h4.tsx").counts.floor,
+      scanUiContent('<div tabIndex={0} className="supports-(display:grid):transition-all has-(>input):w-[100vw] supports-(outline-style:auto):outline-none group-hover/MyCard:transition-all" /><button aria-label="Test" className="group/MyCard:outline-none" />', "r26h4.tsx").counts.floor,
       5
     );
     assert.equal(scanUiContent('<button aria-label="Test" className="supports-(outline-style:auto):outline-none" />', "r26h4b.tsx").counts.floor, 1);
@@ -14765,7 +14765,93 @@ export function runSelfTest({
       assert.equal(stylus("colors = {\n  a: #ff0000\n  b: { c: #00ff00 }\n}\n.x\n  color #0000ff"), "#0000ff", "R14-checker-26 hash on lines");
     }
   });
-
+  section("r14-checker-28", () => {
+    // R14-checker-28: whether an element can take focus is asked of the tag of the finding, not of every tag on its line.
+    {
+      const at = (source, file) => scanUiContent(source, file, { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").map((f) => source.slice(source.lastIndexOf("<", f.column - 1)).split(/[\s>]/)[0]).join(" ");
+      const inert = '<h2 class="outline-none">x</h2>';
+      const row = '<div tabindex="-1" class="outline-none">x</div>';
+      const ringed = '<a href="/a" class="outline-none focus-visible:ring-2">x</a>';
+      const bare = '<a href="/a" class="outline-none">x</a>';
+      for (const file of ["a.html", "a.svelte", "a.astro"]) {
+        assert.equal(at(`<section>${inert}${ringed}${row}</section>`, file), "", `R14-checker-28 ${file}: none can lose a focus indicator`);
+        assert.equal(at(`<section>${inert}${bare}${row}</section>`, file), "<a", `R14-checker-28 ${file}: only the link`);
+      }
+      assert.equal(at('const A = () => <div tabIndex={-1} className="outline-none"><a href="/a" className="outline-none">x</a></div>;', "a.tsx"), "<a", "R14-checker-28 a.tsx");
+    }
+  });
+  section("r14-checker-29", () => {
+    // R14-checker-29: a finding in a Lit template stands where the source has it, and a waiver on a long line covers one.
+    {
+      const waiver = "dsaf-ignore dsaf/tailwind-arbitrary -- partner tile size fixed by contract";
+      const at = (source, list) => list.filter((f) => !/unused|waiver/.test(f.ruleId)).map((f) => /^[^\s"'>;,]*/.exec(source.split("\n")[f.line - 1].slice(f.column - 1))[0]).sort().join(" ");
+      const scan = (source) => scanUiContent(source, "a.ts", { tier: "all" });
+      for (const [source, expected] of Object.entries({
+        'const a = html`<p title=${t} ?hidden=${h} class="p-[1px]">x</p>`;': "p-[1px]",
+        'const a = html`<button .value=${v} @click=${() => f("}")} class="x ${c ? "p-[1px]" : "p-[2px]"} p-[3px]">x</button>`;': "p-[1px] p-[2px] p-[3px]",
+        'const a = html`<ul>${l.map((i) => html`<li class="p-[1px]">${i}</li>`)}<li class="p-[2px]">x</li></ul>`;': "p-[1px] p-[2px]",
+        'const a = html`\n  <p title=${f(\n    1)} class="p-[1px]">x</p><b class="p-[2px]">x</b>`;': "p-[1px] p-[2px]",
+        'const s = { color: "#00ff00", margin: 0 }, a = html`<p style="color:#ff0000">x</p>`;': "#00ff00 #ff0000",
+      })) assert.equal(at(source, scan(source).active), expected, `R14-checker-29 ${source}`);
+      const maps = [];
+      const source = 'const a = html`<p ?hidden=${h} title="a ${b} c" class="d">${e}</p>`;';
+      const [projection] = projectLitHtmlTemplates(source, maps);
+      for (const word of ["<p", "hidden", "h}", "title", "a $", "b}", " c", "class", "d\"", "</p>"]) {
+        const inProjection = projection.indexOf(word.replace("h}", 'h"'));
+        assert.equal(source.startsWith(word, maps[0][inProjection]), true, `R14-checker-29 the place of ${word}`);
+      }
+      const row = (before, comment) => `${before}const a = html\`<ul class="p-[1px] block flex-row gap-2 text-left"><li class="w-[1px]">x</li>${comment}<li class="w-[2px]">x</li><li class="w-[3px]">x</li></ul>\`;`;
+      for (const [long, waived, active] of [
+        [row("", `<!-- ${waiver} -->`), "w-[2px]", "p-[1px] w-[1px] w-[3px]"],
+        [row("", `\${/* ${waiver} */ b}`), "w-[2px]", "p-[1px] w-[1px] w-[3px]"],
+        [row(`/* ${waiver} */ `, ""), "p-[1px]", "w-[1px] w-[2px] w-[3px]"],
+      ]) {
+        const res = scan(long);
+        assert.deepEqual([at(long, res.waived), at(long, res.active)], [waived, active], `R14-checker-29 ${long}`);
+      }
+    }
+  });
+  section("r14-checker-30", () => {
+    // R14-checker-30: the declaration around a color comes from one index per file, so a map of colors takes linear time, and
+    // each color of it is a part of the variable, however far its start is.
+    {
+      const scss = (n, first = "") => `$palette: (${first}\n${Array.from({ length: n }, (_, i) => `  "tone-${i}": #${(i + 4096).toString(16)}00`).join(",\n")}\n);\n`;
+      assertGrowth("R14-checker-30 colors of a map", (n, attempt) => {
+        const text = scss(n, `/* ${attempt} */`);
+        const colors = [...text.matchAll(/#[0-9a-f]+/g)];
+        return () => {
+          for (let k = 0; k < 40; k++) {
+            const copy = `${text}/* ${k} */`;
+            for (const m of colors) assert.equal(hardcodedColorExemption(copy, m.index, m.index + m[0].length, { filePath: "a.scss" }), "sass-variable");
+          }
+        };
+      }, 60, 480);
+      const found = (source, file) => scanUiContent(source, file, { tier: "all" }).active.length;
+      assert.equal(found(scss(1000), "a.scss"), 0, "R14-checker-30 a long SCSS map");
+      assert.equal(found(`<template><p/></template>\n<style lang="stylus">\npalette = {\n${"  tone: #ff0000\n".repeat(1000)}}\n</style>`, "a.vue"), 0, "R14-checker-30 a long Stylus hash");
+      const exemption = (text) => hardcodedColorExemption(text, text.indexOf("#f00"), text.indexOf("#f00") + 4, { filePath: "a.scss" });
+      for (const [text, expected] of Object.entries({
+        ".a { color: var(--x, #f00); }": "var-fallback",
+        ".a { color: var(--x, rgb(from #f00 r g b)); }": "var-fallback",
+        ".a { b: var(--x); color: #f00; }": null,
+        ".a { mask: linear-gradient(#f00, #fff); }": "mask",
+        ".a { mask: none; background: url(a;b) #f00; }": null,
+        "$a: map(b, (c: #f00));": "sass-variable",
+        "$a: 1; .b { color: #f00; }": null,
+        ") $a: #f00;": null,
+        "@property --a { initial-value: #f00; }": "registered-property",
+      })) assert.equal(exemption(text), expected, `R14-checker-30 ${text}`);
+    }
+  });
+  section("r14-checker-31", () => {
+    // R14-checker-31: the statements and the `{i}` of Stylus are those of SCSS, not selectors.
+    {
+      const text = (code) => projectSourceForms(`<style lang="stylus">\n${code}\n</style>`, "a.vue").text.split("\n").slice(1, -1).join("\n");
+      assert.equal(text("for i in 1 2 3\n  .w-{i}\n    width 1px"), "@for i in 1 2 3 {\n  .w-#{i} {\n    width: 1px;}}", "R14-checker-31 for");
+      assert.equal(text(".a\n  if b == 1\n    color red\n  else\n    color blue"), ".a {\n  @if b == 1 {\n    color: red;}\n  @else {\n    color: blue;}}", "R14-checker-31 if");
+      assert.equal(text("a\nspan\n  --x 1px"), "a,\nspan {\n  --x: 1px;}", "R14-checker-31 elements on lines");
+    }
+  });
 
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

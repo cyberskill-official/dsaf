@@ -13111,11 +13111,12 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
+  const withoutColumn = ({ column, ...spike }) => spike; // for the waivers only
   const cssCensus = {
     uniqueZIndexes: {
       count: zIndexValues.length,
       values: zIndexValues,
-      arbitrarySpikes: cssCensusAcc.zIndexSpikes,
+      arbitrarySpikes: cssCensusAcc.zIndexSpikes.map(withoutColumn),
     },
     uniqueBoxShadows: { count: boxShadowValues.length, values: boxShadowValues },
     uniqueBorderRadii: { count: borderRadiusValues.length, values: borderRadiusValues },
@@ -13123,7 +13124,7 @@ export function scanTarget(targetPath, options = {}) {
     uniqueFontFamilies: { count: fontFamilyValues.length, values: fontFamilyValues },
     uniqueDurations: { count: durationValues.length, values: durationValues },
     uniqueTimingFunctions: { count: timingFunctionValues.length, values: timingFunctionValues },
-    specificitySpikes: { count: cssCensusAcc.specificitySpikes.length, items: cssCensusAcc.specificitySpikes },
+    specificitySpikes: { count: cssCensusAcc.specificitySpikes.length, items: cssCensusAcc.specificitySpikes.map(withoutColumn) },
     tokenizableDeclarations: cssCensusAcc.tokenizableDeclarations,
     tokenizedDeclarations: cssCensusAcc.tokenizedDeclarations,
     opportunityWeightedCompliancePct,

@@ -297,16 +297,18 @@ test("R14-checker-21: every finding has its column before waivers apply, and a r
       for (const kind of ["valid", "invalid"]) {
         const dir = join(HERE, rule, kind);
         for (const name of existsSync(dir) ? readdirSync(dir) : []) {
-          if (!/\.(?:css|scss|less|pcss|html|vue|svelte|astro|tsx|jsx)$/.test(name)) continue;
+          if (!/\.(?:css|scss|less|pcss|html|vue|svelte|astro|[jt]sx?)$/.test(name)) continue;
           const text = readFileSync(join(dir, name), "utf8");
           const from = `${rule}/${kind}/${name}`;
           const counts = count(text, name, from);
           // The same file on one line. Not where a line end has a meaning: `//`, a front matter, indented Sass and Stylus.
           if (/(?<!:)\/\/|^---|lang=["']?(?:sass|styl)/m.test(text) || text.includes("dsaf-ignore")) continue;
-          // In JSX each top-level statement keeps its own line: a component is found by a statement at the start of a line.
-          const breaks = /\.[jt]sx$/.test(name) ? /\s*\n(?![^\s})\]<])\s*/g : /\s*\n\s*/g;
+          // In a script each top-level statement keeps its own line: a component is found by a statement at the start of a line.
+          const breaks = /\.[jt]sx?$/.test(name) ? /\s*\n(?![^\s})\]<])\s*/g : /\s*\n\s*/g;
           const onOne = count(text.replace(breaks, " "), name, `${from} on one line`);
-          for (const [key, want] of Object.entries(counts)) if (!(onOne[key] >= want)) faults.push(`${key}: ${want} findings in ${from}, ${onOne[key] || 0} with the file on one line`);
+          for (const key of new Set([...Object.keys(counts), ...Object.keys(onOne)])) {
+            if (counts[key] !== onOne[key]) faults.push(`${key}: ${counts[key] || 0} findings in ${from}, ${onOne[key] || 0} with the file on one line`);
+          }
         }
       }
     }

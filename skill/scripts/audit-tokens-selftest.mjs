@@ -9452,13 +9452,15 @@ export function runSelfTest({
         "dsaf/off-grid-spacing": ["padding: 13px", "margin: 17px", "gap: 19px"],
         "dsaf/hardcoded-color": ["color: #ff0000", "color: #00ff00", "color: #0000ff"],
         "dsaf/important-override": ["left: 1px !important", "left: 2px !important", "left: 3px !important"],
-        "acme/no-z": ["z-index: 3", "z-index: 4", "z-index: 5"],
+        "acme/no-z": ["z-index: 9993", "z-index: 9999", "z-index: 10000"],
       };
+      let census = null;
       const scan = (file, source) => {
         writeFileSync(join(dir, file), source);
-        const found = scanTarget(dir, { profile: "strict", config }).ciFindings;
+        const { ciFindings, drift } = scanTarget(dir, { profile: "strict", config });
         rmSync(join(dir, file));
-        return found;
+        census = drift.cssCensus;
+        return ciFindings;
       };
       for (const [id, [a, b, c]] of Object.entries(cases)) {
         const line = `.card { display: block; position: relative; /* dsaf-ignore ${id} -- fixed by the brand contract */ ${a}; line-height: 1.5; } .b { ${b}; } .c { ${c}; }`;
@@ -9467,6 +9469,7 @@ export function runSelfTest({
           const count = (list) => list.filter((f) => f.ruleId === id).length;
           assert.deepEqual([count(found.active), count(found.waived)], [2, 1], `R14-checker-27 ${id} in ${file}`);
           assert.ok([...found.active, ...found.waived].every((f) => f.column === undefined), `R14-checker-27 ${id} in ${file}: columns`);
+          assert.ok(!JSON.stringify(census).includes('"column"'), `R14-checker-27 ${id} in ${file}: columns in the census`);
         }
       }
       const tags = [["{% if a %}", "{% endif %}"], ["{{#if a}}", "{{/if}}"], ["<?php if ($a) { ?>", "<?php } ?>"], ["<% if a %>", "<% end %>"], ["{{ if .A }}", "{{ end }}"]];

@@ -6476,73 +6476,8 @@ function hcRgbKey(lit) {
   const fn = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/.exec(s);
   return fn ? `${fn[1]},${fn[2]},${fn[3]}` : null;
 }
-// The declaration around `start`: scans back to the `;`, `{` or `}` that opens it (outside parentheses).
-function hcDeclarationAt(text, start) {
-  let depth = 0;
-  let k = start - 1;
-  for (; k >= 0 && start - k < 6000; k--) {
-    const c = text[k];
-    if (c === ")") depth++;
-    else if (c === "(") depth = Math.max(0, depth - 1);
-    else if ((c === ";" || c === "{" || c === "}") && depth === 0) break;
-  }
-  const segStart = k + 1;
-  const seg = text.slice(segStart, start);
-  let property = null;
-  let colonAt = -1;
-  for (const m of seg.matchAll(/([A-Za-z_-][\w-]*)["']?\s*:(?!:)/g)) {
-    const before = seg.slice(0, m.index);
-    const d = (before.match(/\(/g) || []).length - (before.match(/\)/g) || []).length;
-    if (d === 0) {
-      property = m[1];
-      colonAt = segStart + m.index + m[0].length;
-    }
-  }
-  if (property) property = property.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`).replace(/^webkit-/, "-webkit-").toLowerCase();
-  // the value runs to the next `;` / `}` / `,"` outside parentheses
-  let end = colonAt === -1 ? start : colonAt;
-  for (let d = 0; end < text.length && end - start < 6000; end++) {
-    const c = text[end];
-    if (c === "(") d++;
-    else if (c === ")") d = Math.max(0, d - 1);
-    else if ((c === ";" || c === "}" || c === "{" || c === "\n") && d === 0) break;
-  }
-  return {
-    segStart,
-    property,
-    value: colonAt === -1 ? "" : text.slice(colonAt, end),
-    // Read on demand: without a brace before it, the search goes back to the start of the file.
-    get selector() {
-      const openBrace = k >= 0 && text[k] === "{" ? k : text.lastIndexOf("{", k);
-      const selectorStart = Math.max(text.lastIndexOf("}", openBrace - 1), text.lastIndexOf(";", openBrace - 1)) + 1;
-      return openBrace > 0 ? text.slice(selectorStart, openBrace) : "";
-    },
-  };
-}
-function hcInVarFallback(text, start) {
-  let depth = 0;
-  for (let k = start - 1; k >= 0 && start - k < 4000; k--) {
-    const c = text[k];
-    if (c === ")") depth++;
-    else if (c === "(") {
-      if (depth > 0) {
-        depth--;
-        continue;
-      }
-      if (/\bvar\s*$/i.test(text.slice(Math.max(0, k - 8), k))) {
-        let d = 0;
-        for (let j = k + 1; j < start; j++) {
-          if (text[j] === "(") d++;
-          else if (text[j] === ")") d--;
-          else if (text[j] === "," && d === 0) return true;
-        }
-        return false;
-      }
-    } else if ((c === ";" || c === "{" || c === "}") && depth === 0) return false;
-  }
-  return false;
-}
-// The braces of the last text asked about, and its preprocessor <style> blocks: one pass for all colours of a file.
+// The braces, parentheses, separators and property names of the last text asked about, and its preprocessor <style> blocks:
+// one pass for all colours of a file.
 let hcLayout = { text: null };
 function hcLayoutOf(text) {
   if (hcLayout.text === text) return hcLayout;
@@ -6553,19 +6488,110 @@ function hcLayoutOf(text) {
     at.push(m.index);
     depth.push((depth.at(-1) || 0) + (m[0] === "{" ? 1 : -1));
   }
+  // After each mark: the last `;`, `{` or `}` that no closed parenthesis hides, the innermost open `(`, and how many are open.
+  const marks = { at: [], sep: [], open: [], level: [] };
+  const outside = new Map(); // `(` -> what stood before it
+  const names = new Map(); // level -> the `name:` there
+  const stack = [];
+  let state = { sep: -1, open: -1 };
+  let level = 0;
+  for (const m of text.matchAll(/[(){};:]/g)) {
+    const i = m.index;
+    if (m[0] === ":") {
+      if (text[i + 1] === ":") continue;
+      let to = i;
+      while (to > 0 && isWsChar(text[to - 1])) to--;
+      if (text[to - 1] === '"' || text[to - 1] === "'") to--;
+      let from = to;
+      while (from > 0 && /[\w-]/.test(text[from - 1])) from--;
+      while (from < to && text[from] >= "0" && text[from] <= "9") from++;
+      if (from === to) continue;
+      if (!names.has(level)) names.set(level, { at: [], to: [], colon: [] });
+      const list = names.get(level);
+      list.at.push(from);
+      list.to.push(to);
+      list.colon.push(i);
+      continue;
+    }
+    if (m[0] === "(") {
+      outside.set(i, state);
+      stack.push(state);
+      state = { sep: state.sep, open: i };
+      level++;
+    } else if (m[0] === ")") {
+      state = stack.pop() || { sep: -1, open: -1 };
+      level--;
+    } else state = { sep: i, open: state.open };
+    marks.at.push(i);
+    marks.sep.push(state.sep);
+    marks.open.push(state.open);
+    marks.level.push(level);
+  }
   const styles = [...text.matchAll(/<style\b([^<>]*)>/gi)].map((m) => ({ body: m.index + m[0].length, lang: /\blang\s*=\s*["']?(scss|sass|less)\b/i.exec(m[1])?.[1] }));
-  return (hcLayout = { text, at, depth, styles });
+  return (hcLayout = { text, at, depth, marks, outside, names, styles });
+}
+/** The index of the last of the ascending `offsets` before `pos`, or -1. */
+function hcLastBefore(offsets, pos) {
+  let lo = 0;
+  let hi = offsets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid] < pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
 }
 function hcBraceDepthAt(text, pos) {
   const { at, depth } = hcLayoutOf(text);
-  let lo = 0;
-  let hi = at.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (at[mid] < pos) lo = mid + 1;
-    else hi = mid;
+  return depth[hcLastBefore(at, pos)] ?? 0;
+}
+// The declaration around `start`: from the `;`, `{` or `}` that opens it (outside parentheses).
+function hcDeclarationAt(text, start) {
+  const { marks, names } = hcLayoutOf(text);
+  const k = marks.sep[hcLastBefore(marks.at, start)] ?? -1;
+  const segStart = k + 1;
+  const list = names.get(marks.level[hcLastBefore(marks.at, segStart)] ?? 0);
+  const n = list ? hcLastBefore(list.colon, start) : -1;
+  const isNamed = n >= 0 && list.at[n] >= segStart;
+  return {
+    segStart,
+    property: isNamed ? text.slice(list.at[n], list.to[n]).replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`).replace(/^webkit-/, "-webkit-").toLowerCase() : null,
+    // Read on demand. The value runs to the next `;` / `}` / `{` / line end outside parentheses.
+    get value() {
+      if (!isNamed) return "";
+      let end = list.colon[n] + 1;
+      for (let d = 0; end < text.length && end - start < 6000; end++) {
+        const c = text[end];
+        if (c === "(") d++;
+        else if (c === ")") d = Math.max(0, d - 1);
+        else if ((c === ";" || c === "}" || c === "{" || c === "\n") && d === 0) break;
+      }
+      return text.slice(list.colon[n] + 1, end);
+    },
+    // Without a brace before it, the search goes back to the start of the file.
+    get selector() {
+      const openBrace = k >= 0 && text[k] === "{" ? k : text.lastIndexOf("{", k);
+      const selectorStart = Math.max(text.lastIndexOf("}", openBrace - 1), text.lastIndexOf(";", openBrace - 1)) + 1;
+      return openBrace > 0 ? text.slice(selectorStart, openBrace) : "";
+    },
+  };
+}
+function hcInVarFallback(text, start) {
+  const { marks, outside } = hcLayoutOf(text);
+  const k = hcLastBefore(marks.at, start);
+  if (k === -1) return false;
+  let around = { sep: marks.sep[k], open: marks.open[k] };
+  for (; around.open > around.sep; around = outside.get(around.open)) {
+    if (!/\bvar\s*$/i.test(text.slice(Math.max(0, around.open - 8), around.open))) continue;
+    let d = 0;
+    for (let j = around.open + 1; j < start && j < around.open + 4000; j++) {
+      if (text[j] === "(") d++;
+      else if (text[j] === ")") d--;
+      else if (text[j] === "," && d === 0) return true;
+    }
+    return false;
   }
-  return lo > 0 ? depth[lo - 1] : 0;
+  return false;
 }
 /** A colour in a top-level Sass variable of a .scss file, or a Sass or Less one of `<style lang="scss">`. */
 function hcInTopLevelVariable(text, start, segStart, filePath) {

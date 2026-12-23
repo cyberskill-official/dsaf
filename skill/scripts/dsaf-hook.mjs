@@ -20364,18 +20364,40 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 // `<div ${directive}>` -> `v-bind`; child `${x}` -> `{{ x }}`. Expects comment-stripped source.
 // ponytail: `html\`` is located by regex, so one inside a string literal is scanned too, and a nested template is scanned
 // as its own fragment without its parent. Upgrade path: drive this from the JS lexer if either shows up as noise.
-export function projectLitHtmlTemplates(src) {
+// `maps` gets, for each projection, the offset in `src` that each of its characters comes from.
+export function projectLitHtmlTemplates(src, maps = []) {
   const s = String(src || "");
   const MAX_LIT_DEPTH = 64;
   const out = [];
-  const countNls = (str) => {
-    let c = 0;
-    for (let k = str.indexOf("\n"); k !== -1; k = str.indexOf("\n", k + 1)) c++;
-    return c;
-  };
-  const nl = (t) => "\n".repeat(countNls(t));
+  const nl = (t) => t.replace(/[^\n]+/g, "");
   const isHtmlTagAt = (bt) => /(?<![\w$.])html$/.test(s.slice(Math.max(0, bt - 5), bt));
-  const bindName = (head) => head.replace(/([?.@:]?)([^\s"'<>=/?.@:][^\s"'<>=/]*)\s*=\s*$/, (_m, p, n) => `${p === "@" ? "@" : ":"}${n}=`);
+  // A text with the source offset of each character: `add` takes `text` as it stands at `from`, `put` writes it for what is there.
+  const add = (p, text, from) => {
+    p.text += text;
+    for (let k = 0; k < text.length; k++) p.at.push(from + k);
+  };
+  const put = (p, text, from) => {
+    p.text += text;
+    for (let k = 0; k < text.length; k++) p.at.push(from);
+  };
+  const append = (p, text, at) => {
+    p.text += text;
+    for (const from of at) p.at.push(from);
+  };
+  const cut = (p, length) => {
+    p.text = p.text.slice(0, length);
+    p.at.length = length;
+  };
+  // The attribute name at the end of `p`, in the tag that starts at `tagAt`, as a Vue binding.
+  const bindName = (p, tagAt) => {
+    const m = /([?.@:]?)([^\s"'<>=/?.@:][^\s"'<>=/]*)\s*=\s*$/.exec(p.text.slice(tagAt));
+    if (!m) return;
+    const nameAt = p.at.slice(tagAt + m.index + m[1].length, tagAt + m.index + m[1].length + m[2].length);
+    cut(p, tagAt + m.index);
+    put(p, m[1] === "@" ? "@" : ":", nameAt[0]);
+    append(p, m[2], nameAt);
+    put(p, "=", nameAt.at(-1));
+  };
   const skipDeepBalanced = (from, startMode) => {
     const stk = [startMode];
     let i = from;
@@ -20423,42 +20445,43 @@ export function projectLitHtmlTemplates(src) {
   // Walks a `${ ... }` expression from just after `${`; returns the index of its closing brace and its text with
   // nested templates replaced by `0` (those are projected on their own).
   const walkExpr = (from, litDepth) => {
+    const expr = { text: "", at: [] };
     if (litDepth >= MAX_LIT_DEPTH) {
       const endPos = skipDeepBalanced(from, 0);
-      return { end: Math.max(from, endPos - 1), text: "0" + nl(s.slice(from, endPos)) };
+      put(expr, `0${nl(s.slice(from, endPos))}`, from);
+      return { end: Math.max(from, endPos - 1), expr };
     }
     let depth = 0;
-    let text = "";
     for (let i = from; i < s.length; i++) {
       const c = s[i];
       if (c === '"' || c === "'") {
         let j = i + 1;
         while (j < s.length && s[j] !== c && s[j] !== "\n") j += s[j] === "\\" ? quotedEscLen(s, j, s.length) : 1;
-        text += s.slice(i, j + 1);
+        add(expr, s.slice(i, j + 1), i);
         i = j;
       } else if (c === "`") {
         const end = walkTemplate(i + 1, isHtmlTagAt(i), litDepth + 1);
-        text = `${text.replace(/html$/, "")}0${nl(s.slice(i, end))}`;
+        if (expr.text.endsWith("html")) cut(expr, expr.text.length - 4);
+        put(expr, `0${nl(s.slice(i, end))}`, i);
         i = end - 1;
-      } else if (c === "{") {
-        depth++;
-        text += c;
-      } else if (c === "}") {
-        if (depth === 0) return { end: i, text };
-        depth--;
-        text += c;
-      } else text += c;
+      } else {
+        if (c === "{") depth++;
+        else if (c === "}" && depth-- === 0) return { end: i, expr };
+        add(expr, c, i);
+      }
     }
-    return { end: s.length, text };
+    return { end: s.length, expr };
   };
   // Walks a template body from just after the opening backtick; returns the index after the closing backtick.
   function walkTemplate(from, collect, litDepth = 0) {
     if (litDepth >= MAX_LIT_DEPTH) {
       return skipDeepBalanced(from, "tpl");
     }
-    let proj = collect ? "\n".repeat(Math.max(0, ciOffsetToLine(s, from) - 1)) : "";
+    const proj = { text: "", at: [] };
+    if (collect) put(proj, "\n".repeat(Math.max(0, ciOffsetToLine(s, from) - 1)), from);
     let state = "text"; // text | tag | quoted
     let quote = "";
+    let tagAt = 0;
     let valStart = 0;
     let valHasExpr = false;
     let rawTextTag = "";
@@ -20470,20 +20493,30 @@ export function projectLitHtmlTemplates(src) {
       if (c === "`") break;
       if (c === "\\") {
         const step = i + 1 < s.length ? quotedEscLen(s, i, s.length) : 1;
-        proj += s.slice(i, i + step);
+        add(proj, s.slice(i, i + step), i);
         i += step - 1;
         continue;
       }
       if (c === "$" && s[i + 1] === "{") {
         const ex = walkExpr(i + 2, litDepth);
-        const exprText = ex.text.replace(/"/g, "'");
+        const exprText = ex.expr.text.replace(/"/g, "'");
         if (state === "quoted") {
           valHasExpr = true;
-          proj += `\${${exprText}}`;
+          put(proj, "${", i);
+          append(proj, exprText, ex.expr.at);
+          put(proj, "}", ex.end);
         } else if (state === "tag") {
-          proj = /=\s*$/.test(proj) ? `${bindName(proj)}"${exprText.trim() || "0"}"${nl(exprText.replace(/\S[^]*\S/, ""))}` : `${proj} v-bind="0"${nl(exprText)} `;
+          if (/=\s*$/.test(proj.text.slice(tagAt))) {
+            bindName(proj, tagAt);
+            put(proj, '"', i);
+            const value = exprText.trim();
+            const valueAt = exprText.indexOf(value);
+            if (value) append(proj, value, ex.expr.at.slice(valueAt, valueAt + value.length));
+            else put(proj, "0", i);
+            put(proj, `"${nl(exprText.replace(value, ""))}`, ex.end);
+          } else put(proj, ` v-bind="0"${nl(exprText)} `, i);
         } else {
-          proj += `${rawTextTag !== "" ? " " : "{{ 0 }}"}${nl(exprText)}`;
+          put(proj, `${rawTextTag !== "" ? " " : "{{ 0 }}"}${nl(exprText)}`, i);
         }
         i = ex.end;
         continue;
@@ -20495,12 +20528,14 @@ export function projectLitHtmlTemplates(src) {
             if (closeRawM && closeRawM[1].toLowerCase() === rawTextTag) {
               rawTextTag = "";
               state = "tag";
+              tagAt = proj.text.length;
               openTagName = "";
               lastSigInTag = "";
             }
           }
         } else if (c === "<" && /[a-zA-Z/]/.test(s[i + 1] || "")) {
           state = "tag";
+          tagAt = proj.text.length;
           lastSigInTag = "";
           const rawOpenM = /^<(style|script)(?=[\s/>])/i.exec(s.slice(i, i + 16));
           openTagName = rawOpenM ? rawOpenM[1].toLowerCase() : "";
@@ -20514,7 +20549,7 @@ export function projectLitHtmlTemplates(src) {
         } else if (c === '"' || c === "'") {
           state = "quoted";
           quote = c;
-          valStart = proj.length;
+          valStart = proj.text.length;
           valHasExpr = false;
           lastSigInTag = c;
         } else if (!/\s/.test(c)) {
@@ -20524,13 +20559,22 @@ export function projectLitHtmlTemplates(src) {
         state = "tag";
         lastSigInTag = quote;
         if (valHasExpr) {
-          proj = `${bindName(proj.slice(0, valStart))}"\`${proj.slice(valStart + 1).replace(/"/g, "'")}\`"`;
+          const value = proj.text.slice(valStart + 1).replace(/"/g, "'");
+          const valueAt = proj.at.slice(valStart + 1);
+          cut(proj, valStart);
+          bindName(proj, tagAt);
+          put(proj, '"`', valueAt[0]);
+          append(proj, value, valueAt);
+          put(proj, '`"', i);
           continue;
         }
       }
-      proj += c;
+      add(proj, c, i);
     }
-    if (collect) out.push(proj);
+    if (collect) {
+      out.push(proj.text);
+      maps.push(proj.at);
+    }
     return i + 1;
   }
   const re = /(?<![\w$.])html`/g;
@@ -21729,7 +21773,10 @@ function indentedStyleEdits(src) {
         if (/^[=+][\w-]/.test(code)) edits.push({ from: start, to: start + 1, text: code[0] === "=" ? "@mixin " : "@include " });
       } else {
         const set = /^\$?([\w-]+)\s*\??=(?!=)/.exec(code);
-        const plain = set ? null : /^(-?[a-z][a-z-]*)\s+[^\s:=]/i.exec(code);
+        const plain = set ? null : /^(--[\w-]+|-?[a-z][a-z-]*)\s+[^\s:=]/i.exec(code);
+        // `if a == b` and `.w-{i}`, as SCSS writes them: not a selector, and not one with a declaration in it.
+        if (/^(?:if|else|unless|for)\b(?!\s*[:(-])/.test(code) || /^(?:if|unless)\s*\(/.test(code)) edits.push({ from: start, to: start, text: "@" });
+        for (const m of set ? [] : code.matchAll(/(?<!#)\{(?=[\w$. -]+\})/g)) edits.push({ from: start + m.index, to: start + m.index, text: "#" });
         const isDeclaration = plain && !hasChildren && line.w > 0 && !STYLUS_STATEMENT_RE.test(plain[1]);
         if (set) edits.push({ from: start, to: start + set[0].length, text: `$${set[1]}:` });
         else if (isDeclaration) edits.push({ from: start + plain[1].length, to: start + plain[1].length, text: ":" });
@@ -21745,7 +21792,7 @@ function indentedStyleEdits(src) {
         opened.push(line.w);
       } else if (!isPunctuated) {
         // Stylus also takes a list of selectors with one on each line.
-        text = isStylus && next?.w === line.w && /^[.#&>*[:]/.test(code) ? "," : ";";
+        text = isStylus && next?.w === line.w && /^(?:[.#&>*[:]|[a-z][\w-]*$)/.test(code) ? "," : ";";
       }
       if (!hasChildren) {
         while (opened.length > 0 && opened[opened.length - 1] >= (next ? next.w : 0)) {
@@ -22128,9 +22175,8 @@ export function scanUiContent(raw, filePath, options = {}) {
 
 // dsaf/no-outline-none-naked (markup): an element whose own tag carries a literal `tabindex="-1"` / `tabIndex={-1}`
 // is out of the tab order (a skip-link target, a chart node, an icon line), so dropping its outline hides no keyboard
-// focus. A removal finding is dropped when every tag on its line that removes the outline (class or inline style) is
-// such a tag. Native controls (a, button, input, select, textarea, summary), contenteditable and a computed tabindex
-// (`tabIndex={active ? 0 : -1}`, roving focus) keep the finding.
+// focus. A removal finding is dropped when the tag that it stands in is such a tag. Native controls (a, button, input,
+// select, textarea, summary), contenteditable and a computed tabindex (`tabIndex={active ? 0 : -1}`, roving focus) keep it.
 // The same holds for an element that cannot take focus at all: a literal non-interactive tag (`<div>`, `<h1>`) whose
 // attributes are all ones that neither make it focusable nor let another file do so. A tabindex, role, contenteditable,
 // event handler, ref, directive, spread or unknown attribute keeps the finding, and so does the root element of a Vue
@@ -22152,45 +22198,22 @@ function dropUnfocusableOutlineFindings(ctx, fromIdx) {
   const text = String(ctx.nonStyleClean || "");
   const lineStarts = [0];
   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
-  const lineOf = (off) => {
-    let lo = 0;
-    let hi = lineStarts.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (lineStarts[mid] <= off) lo = mid;
-      else hi = mid - 1;
-    }
-    return lo + 1;
-  };
   const { nodes } = buildA11yNodeTree({ nonStyleClean: text, markupCtx: ctx.markupCtx, allowJsxForFile: ctx.allowJsxForFile, filePath: ctx.filePath, follow: false });
   const vueRoots = new Set(/\.vue$/i.test(ctx.filePath) ? vueRootElements(nodes) : []);
   const inert = new Set();
   for (const nd of nodes) {
     if (nd.isNative && A11Y_NON_INTERACTIVE_TAGS.has(nd.tag) && nd.tag !== "label" && !nd.hasSpread && !vueRoots.has(nd) && nd.attrs.every((a) => INERT_ATTR_RE.test(a.baseName))) inert.add(nd.start);
   }
-  const perLine = new Map(); // line -> { neg, other }
-  for (const t of tags) {
-    if (!t || !(t.end > t.start)) continue;
-    const tagText = text.slice(t.start, t.end);
-    if (!TAG_OUTLINE_REMOVAL_RE.test(tagText)) continue;
-    const neg =
-      !DESCENDANT_OUTLINE_REMOVAL_RE.test(tagText) &&
-      ((inert.has(t.start) && !FOCUS_PROXY_CLASS_RE.test(tagText) && !SELF_FOCUS_CLASS_RE.test(tagText) && !SCROLL_DECL_RE.test(tagText)) ||
-        (NEG_TABINDEX_RE.test(tagText) &&
-          !/^(?:a|button|input|select|textarea|summary|iframe)$/i.test(String(t.tag || t.rawTag || "")) &&
-          !/contenteditable/i.test(tagText)));
-    for (let l = lineOf(t.start), last = lineOf(t.end - 1); l <= last; l++) {
-      const e = perLine.get(l) || { neg: 0, other: 0 };
-      if (neg) e.neg++;
-      else e.other++;
-      perLine.set(l, e);
-    }
-  }
   for (let i = findings.length - 1; i >= fromIdx; i--) {
     const f = findings[i];
-    if (f.ruleId !== "dsaf/no-outline-none-naked") continue;
-    const e = perLine.get(f.line);
-    if (e && e.neg > 0 && e.other === 0) findings.splice(i, 1);
+    if (f.ruleId !== "dsaf/no-outline-none-naked" || !(f.column >= 1)) continue;
+    const t = findInnermostOpenTagAt(ctx.markupCtx, lineStarts[f.line - 1] + f.column - 1)?.tag;
+    const tagText = t ? text.slice(t.start, t.end) : "";
+    if (!TAG_OUTLINE_REMOVAL_RE.test(tagText) || DESCENDANT_OUTLINE_REMOVAL_RE.test(tagText)) continue;
+    const isInert = inert.has(t.start) && !FOCUS_PROXY_CLASS_RE.test(tagText) && !SELF_FOCUS_CLASS_RE.test(tagText) && !SCROLL_DECL_RE.test(tagText);
+    const isOutOfTabOrder =
+      NEG_TABINDEX_RE.test(tagText) && !/^(?:a|button|input|select|textarea|summary|iframe)$/i.test(String(t.tag || t.rawTag || "")) && !/contenteditable/i.test(tagText);
+    if (isInert || isOutOfTabOrder) findings.splice(i, 1);
   }
 }
 
@@ -27565,24 +27588,31 @@ function finalizeScanResult(ctx) {
   // B7: scan Lit `html\`...\`` templates as markup. Findings join this file's list, so its dsaf-ignore comments apply.
   if (!isStyle && !sfcCommentOpts.isMarkupSfc && !options.litProjection && /(?<![\w$.])html`/.test(cleanComments)) {
     const litTier = expandTier ? "all" : options.tier;
-    // Two findings of a template on one line both stay; one that the scan of the script has made does not come twice.
-    const ofScript = new Set(findings.map((f) => `${f.line} ${f.ruleId}`));
-    for (const proj of projectLitHtmlTemplates(cleanComments)) {
+    // One that the scan of the script has made does not come twice.
+    const ofScript = new Set(findings.map((f) => `${f.line}:${f.column} ${f.ruleId}`));
+    const maps = [];
+    const projections = projectLitHtmlTemplates(cleanComments, maps);
+    projections.forEach((proj, k) => {
       const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
       colRawLen = raw.length;
       colLastLine = 0;
+      let starts = null;
+      const inScript = (f) => {
+        starts ??= [0, ...Array.from(proj.matchAll(/\n/g), (m) => m.index + 1)];
+        const { line, column } = offsetToLineAndColumn(cleanComments, maps[k][starts[f.line - 1] + (f.column || 1) - 1] ?? 0);
+        return { ...f, file: filePath, column: line === f.line && cleanComments.length === raw.length ? column : 1 };
+      };
       for (const f of inner.active) {
-        // the projection keeps lines, not offsets: drop its column, fillFindingColumns() gives the line's first token
-        if (LIT_WAIVER_META.has(f.ruleId)) {
-          litMetaActive.push({ ...f, file: filePath, column: 0 });
-        } else if (!ofScript.has(`${f.line} ${f.ruleId}`)) {
-          findings.push({ ...f, file: filePath, column: 0 });
+        if (LIT_WAIVER_META.has(f.ruleId)) litMetaActive.push(inScript(f));
+        else {
+          const found = inScript(f);
+          if (!ofScript.has(`${found.line}:${found.column} ${f.ruleId}`)) findings.push(found);
         }
       }
-      for (const w of inner.waived || []) litWaived.push({ ...w, file: filePath, column: 0 });
-      for (const u of inner.unusedIgnores || []) litUnused.push({ ...u, file: filePath, column: 0 });
+      for (const w of inner.waived || []) litWaived.push(inScript(w));
+      for (const u of inner.unusedIgnores || []) litUnused.push(inScript(u));
       for (const [rid, n] of Object.entries(inner.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
-    }
+    });
   }
   // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs
   // dropOgTemplateStyleFindings).
