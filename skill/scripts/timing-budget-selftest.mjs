@@ -12,7 +12,8 @@ export function budgetMs(ms, env = process.env) {
 }
 
 // Windows counts processor time in steps of 15.6 ms, too coarse for these runs; the lowest wall time of five serves there.
-const cpuMs = process.platform === "win32" ? () => performance.now() : () => process.cpuUsage().user / 1000;
+// Linux knows only the sum of user and system time exactly and splits it by clock ticks: `user` alone can read 0.
+const cpuMs = process.platform === "win32" ? () => performance.now() : () => { const { user, system } = process.cpuUsage(); return (user + system) / 1000; };
 
 /**
  * Asserts how the work grows from input size `small` to `large`. `prepare(n, attempt)` builds an input and returns the
@@ -31,7 +32,7 @@ export function assertGrowth(label, prepare, small, large, limit = (large / smal
       best[n] = Math.min(best[n], cpuMs() - t0);
     }
   }
-  const growth = best[large] / best[small];
+  const growth = best[large] / Math.max(best[small], 0.5);
   assert.ok(growth < limit, `${label}: ${large / small} times the input took ${growth.toFixed(1)} times as long (limit ${limit}; ${best[small].toFixed(1)} ms and ${best[large].toFixed(1)} ms)`);
   return growth;
 }
