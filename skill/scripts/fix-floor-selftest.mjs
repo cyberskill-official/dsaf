@@ -69,7 +69,7 @@ export function runSelfTest({
   );
   writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
 
-  writePage(join(scratch, "src"), "card");
+  writePage(join(scratch, "src"), "card", "btn", "pair-a", "pair-b");
 
   section("dry-run-and-apply", () => {
     // 1. Dry-run must not modify files and must respect protectedFiles
@@ -125,7 +125,7 @@ export function runSelfTest({
         ".imp { transition: all 200ms ease !important; } .imp.is-on { transform: none; }",
       ].join("\n")
     );
-    writePage(dirname(nestedFixCss), "imp");
+    writePage(dirname(nestedFixCss), "imp", "btn", "act", "keep");
     const tsxVid = join(regFix, "a/b/c/d/e/f/Vid.tsx");
     writeFileSync(tsxVid, `export function V(){ return <video autoPlay onEnded={() => ok()} src="v.mp4" />; }\n`);
     assert.equal(planFloorFixes(nestedFixCss, { maxFiles: 0 }).filesPlanned, 0, "maxFiles=0 must plan 0 files");
@@ -237,6 +237,7 @@ export function runSelfTest({
         "<div className=\"!transition-all open:bg-primary\" />",
       ].join("\n")
     );
+    writePage(join(r4Fix, "src"), "r4-no-semi", "r4-bad", "r4-card", "r4-bg");
     const r4Res = applyFloorFixes(r4Fix);
     assert.equal(r4Res.afterFloor, 0, "All Round 4 CSS and TSX Floor issues must fix cleanly to 0");
     assert.equal(r4Res.manualSkipped.length, 0);
@@ -283,6 +284,7 @@ export function runSelfTest({
         '<button className={cn("px-4 outline-none", ok && "bg-blue-500")}>Cn</button>',
       ].join("\n")
     );
+    writePage(join(r5Fix, "src"), "sup-a", "apply-btn", "imp-base");
     const r5Res = applyFloorFixes(r5Fix);
     assert.equal(r5Res.protectedSkipped.length, 1, "Nested package .dsaf/rules.json must protect packages/design/src/tokens.css");
     assert.equal(readFileSync(r5MonoProtected, "utf8"), ".mono-prot { transition: all 200ms; }\n");
@@ -319,7 +321,7 @@ export function runSelfTest({
         ".pseudo:before { outline: none; }",
       ].join("\n")
     );
-    writePage(join(r6Fix, "packages/ui/src"), "cb", "ml", "nv");
+    writePage(join(r6Fix, "packages/ui/src"), "cb", "ml", "nv", "nosemi", "base-btn", "pseudo");
     const r6Plan = planFloorFixes(r6Fix);
     const compPlan = r6Plan.files.find((f) => f.rel.endsWith("comp.css"));
     assert.ok(compPlan, "comp.css plan must exist");
@@ -350,6 +352,7 @@ export function runSelfTest({
       ].join("\n")
     );
     writeFileSync(join(r7Fix, "src/App.vue"), '<template><video autoplay :muted="false" /></template>\n');
+    writePage(join(r7Fix, "src"), "r7-a", "r7-b");
     const r7Applied = applyFloorFixes(r7Fix);
     assert.equal(r7Applied.manualSkipped.length, 1, "Vue :muted=\"false\" must be skipped manually instead of inserting duplicate muted");
     assert.equal(r7Applied.afterFloor, 1, "Only manual Vue :muted=\"false\" may remain after fixing @md:/@[600px]:");
@@ -373,7 +376,7 @@ export function runSelfTest({
         ".app-pair:focus-visible { @apply outline-2 outline-none; }",
       ].join("\n") + "\n"
     );
-    writePage(join(r8Fix, "src"), "card", "q");
+    writePage(join(r8Fix, "src"), "card", "q", "hov", "app-pair");
     const r8Applied1 = applyFloorFixes(r8Fix);
     assert.equal(r8Applied1.afterFloor, 0, "All Round 8 Floor violations must auto-fix cleanly");
     const svelteAfter = readFileSync(join(r8Fix, "src/V.svelte"), "utf8");
@@ -516,6 +519,7 @@ export function runSelfTest({
       join(r13Fix, "src/Mixed.css"),
       ".other:focus-visible { outline-color: var(--ring); }\n.btn:focus, .other { outline: none; }\n"
     );
+    writePage(join(r13Fix, "src"), "other", "btn");
     const r13Applied = applyFloorFixes(r13Fix, { dryRun: false });
     assert.equal(r13Applied.afterFloor, 0, "Mixed comma rule with incomplete :focus-visible outline-color must converge to 0 in 1 pass");
     assert.equal(
@@ -827,6 +831,7 @@ export function runSelfTest({
     writeFileSync(join(dialectFixDir, "b.less"), "@w: 100vw;\n.b { outline: none; transition: all 200ms; width: 100vw; }\n");
     writeFileSync(join(dialectFixDir, "c.mdx"), '<button style={{ outline: "none" }}>Go</button>\n');
     writeFileSync(join(dialectFixDir, "d.pcss"), ".c { transition: all 200ms; } .c.is-on { color: red; }\n");
+    writePage(dialectFixDir, "b", "c");
     const dialectPlan = planFloorFixes(dialectFixDir, { dryRun: true });
     assert.deepEqual(
       dialectPlan.manualSkipped.map((sk) => `${sk.file}:${sk.line}:${sk.ruleId}:${sk.reason}`).sort(),
@@ -867,6 +872,7 @@ export function runSelfTest({
     writeFileSync(join(r29Dir, "mix.html"), '<style>summary:focus { outline: none; }</style><div tabindex="0" style="outline: none;">X</div>\n');
     writeFileSync(join(r29Dir, "comb.css"), ".btn:focus > .label { outline: none; }\n.guard:focus:not(:focus-visible) > .label { outline: none; }\n");
     writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="transition-all open:bg-primary">Go</button>\n');
+    writePage(r29Dir, "btn", "guard", "label");
     const r29Plan = planFloorFixes(r29Dir, { dryRun: true });
     assert.equal(r29Plan.beforeFloor, 4, "R29: 2 mix.html + 1 .btn:focus > .label + 1 Btn.svelte (guarded combinator ignored)");
     const mixPlan = r29Plan.files.find((p) => p.rel.endsWith("mix.html"));
@@ -1008,7 +1014,7 @@ export function runSelfTest({
     assert.match(readFileSync(join(r34DsCssDir, "app.css"), "utf8"), /\.btn:focus-visible \{ outline: 2px solid/);
 
     writeFileSync(join(r34DsCssDir, "utils.css"), ".a { @apply transition-[all]; } .a.is-on { color: red; }\n");
-    writePage(r34DsCssDir, "a");
+    writePage(r34DsCssDir, "a", "btn");
     const r34UtilApply = applyFloorFixes(join(r34DsCssDir, "utils.css"), { dryRun: false });
     assert.equal(r34UtilApply.afterFloor, 0, "R34 A2-L6: @apply transition-[all] fixes to 0");
     assert.match(readFileSync(join(r34DsCssDir, "utils.css"), "utf8"), /@apply transition(?!-);/);
@@ -1133,7 +1139,7 @@ export function runSelfTest({
 
     const r43TransImp = join(r41FixDir, "trans-imp.css");
     writeFileSync(r43TransImp, ".card { transition: all!important; } .card.is-on { color: red; }\n.chip { transition: all 0.2s ease!important; } .chip.is-on { color: red; }\n");
-    writePage(r41FixDir, "card", "chip");
+    writePage(r41FixDir, "card", "chip", "btn", "btn2");
     const r43TransRes = applyFloorFixes(r43TransImp, { dryRun: false });
     assert.equal(r43TransRes.patchesApplied, 2, "R43 A2-M10: transition: all!important and timed all!important must both patch");
     assert.doesNotMatch(readFileSync(r43TransImp, "utf8"), /\btransition(?:-property)?:\s*all/i);
@@ -1248,6 +1254,7 @@ export function runSelfTest({
     // Round 53 (R53-A2-H1 conditional @apply focus recovery + R53-A2-M1 has-focus pairing):
     const r53Dir = join(scratch, "r53-fixes");
     mkdirSync(r53Dir, { recursive: true });
+    writePage(r53Dir, "a", "b", "c");
     const r53ValidCondCss = join(r53Dir, "valid-cond.css");
     const r53ValidCondSrc =
       ".a { @apply dark:focus:outline-none dark:focus-visible:ring-2; }\n.b { @apply dark:focus:outline-none dark:focus-visible:outline-2; }\n.c:focus-visible { @apply dark:outline-none dark:ring-2; }\n";
@@ -1591,7 +1598,7 @@ export function runSelfTest({
 
       const r66LessVars = join(r63Dir, "less-vars.css");
       writeFileSync(r66LessVars, ".box { @width: 100vw; @transition: all 0.2s; transition: all 0.2s; } .box.is-on { color: red; }\n");
-      writePage(r63Dir, "box");
+      writePage(r63Dir, "box", "btn", "other");
       const r66LessRes = applyFloorFixes(r66LessVars, { dryRun: false });
       assert.equal(r66LessRes.patchesApplied, 1, "R66 #9: Less @width/@transition variables must not be counted or rewritten");
       const r66LessContent = readFileSync(r66LessVars, "utf8");
@@ -1601,6 +1608,7 @@ export function runSelfTest({
       // Round 67 (#1 escaped quotes in content-[...], #2 url(}/url({)/@{}, #4 Vue comments, #5 non-Svelte { in class)
       const r67Dir = join(scratch, "r67-fix");
       mkdirSync(r67Dir, { recursive: true });
+      writePage(r67Dir, "a");
       const r67EscClean = join(r67Dir, "esc-clean.tsx");
       const escCleanSrc = [
         'export const A = () => <div className={"before:content-[\\"a transition-all w-screen outline-none bg-[#ff00aa] b\\"]"} />;',
@@ -1780,6 +1788,7 @@ export function runSelfTest({
       // Round 72 (#1 @apply with [&_svg{stroke:red}] / url(data:...;...), #2 3-level Tailwind v4 variants):
       const r72Dir = join(scratch, "r72-apply-tw");
       mkdirSync(r72Dir, { recursive: true });
+      writePage(r72Dir, "b", "c", "btn", "t3");
       const r72BraceCss = join(r72Dir, "brace-apply.css");
       writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all outline-none; } .btn.is-on { color: red; }\n");
       const r72BraceRes = applyFloorFixes(r72BraceCss, { dryRun: false });
@@ -1842,7 +1851,6 @@ export function runSelfTest({
         r73JsEscDirty,
         'export const D = () => <style>{".b {\\ntransition: all 200ms;\\n}\\n.b.is-on { color: red; }\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
       );
-      writePage(r72Dir, "b", "t3");
       const r73JsEscDirtyRes = applyFloorFixes(r73JsEscDirty, { dryRun: false });
       assert.equal(r73JsEscDirtyRes.beforeFloor, 2, "R73 #1: JS \\n escapes inside single-line <style>{...} must detect both Floor violations");
       assert.equal(r73JsEscDirtyRes.afterFloor, 0);
@@ -2041,6 +2049,7 @@ export function runSelfTest({
       // Round 78 #1: @apply autofixes in <style jsx> / <style dangerouslySetInnerHTML> must preserve JS quote escapes and ${...} interpolations
       const r78Dir = join(scratch, "r78-apply-jsx");
       mkdirSync(r78Dir, { recursive: true });
+      writePage(r78Dir, "btn");
       const r78QuoteEscape = join(r78Dir, "r78-quote-escape.tsx");
       writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-all; } .btn.is-on { color: red; }\'}</style>;\n');
       const r78QeRes = applyFloorFixes(r78QuoteEscape, { dryRun: false });
@@ -3079,7 +3088,7 @@ export function runSelfTest({
         escJsxFile,
         "export const EscJsx = () => <style jsx>{`.btn\\u003afocus { outline\\x3a 0; } .box { transition\\x3a all; } .box.is-on { color: red; }`}</style>;\n"
       );
-      writePage(r160Dir, "box");
+      writePage(r160Dir, "box", "btn");
       const escJsxRes = applyFloorFixes(escJsxFile, { dryRun: false, dsCss: false });
       const escJsxAfter = readFileSync(escJsxFile, "utf8");
       assert.equal(escJsxRes.beforeFloor, 2, `R160 escaped <style jsx> expected 2 findings: ${JSON.stringify(escJsxRes)}`);
@@ -4130,7 +4139,9 @@ export function runSelfTest({
       // Rules that may match the element, or cannot.
       [{ "a.css": `${a}[data-state="open"] { padding: 9px; }` }, false],
       [{ "a.css": `${a}.b:focus { padding: 9px; }` }, false],
-      [{ "a.css": `${a}[data-state="open"] { padding: 9px; }\n.b:focus { padding: 9px; }\ni:hover { margin: 9px; }`, "a.html": html }, true],
+      [{ "a.css": `${a}[data-state="open"] { padding: 9px; }`, "a.html": html }, false],
+      [{ "a.css": `${a}.b:focus { padding: 9px; }`, "a.html": html }, false],
+      [{ "a.css": `${a}.b:focus { padding: 9px; }\ni:hover { margin: 9px; }`, "a.html": `${html}<i class="b">x</i>` }, true],
       [{ "a.css": `${a}[aria-expanded="true"] { padding: 9px; }`, "a.html": html, "b.js": 'x.setAttribute("aria-expanded", "true");' }, false],
       // Classes on the page, a class from a variable, a mixin, and files that are not read.
       [{ "a.css": `${a}.wide .nav { word-spacing: 3px; }`, "a.html": html, "b.js": 'document.body.classList.add("wide");' }, false],
@@ -4187,7 +4198,7 @@ export function runSelfTest({
         const decls = [...new Set(pair.map((r) => fixes[r].decl))];
         for (const [file, page] of Object.entries(wrap)) {
           const rule = (list, body) => `${list} { margin: 0; ${body}; padding: 0 }`;
-          const files = { [file]: page(`${head}${rule(branches.join(", "), decls.join("; "))}\n.last { margin: 1px; }\n`), "seen.html": '<b class="btn b on">x</b>' };
+          const files = { [file]: page(`${head}${rule(branches.join(", "), decls.join("; "))}\n.last { margin: 1px; }\n`), "seen.html": '<b class="btn b on">x</b><b class="last">x</b>' };
           const id = `R14-tokens-46: ${pair.join(" + ")}, ${n} branches, ${file}`;
           const { after, reasons } = applyTo("r14-46", files, { rules: pair });
           const guarded = branches.map((b) => (pair.includes("no-hover-on-disabled") && !b.includes("disabled") ? b.replace(":hover", `:hover${GUARD}`) : b));
@@ -4746,7 +4757,7 @@ export function runSelfTest({
   section("r14-tokens-58", () => {
     const list = "color .3s, background-color .3s, border-color .3s, box-shadow .3s, opacity .3s, transform .3s";
     const css = ".panel { transition: all .3s; }\n.panel:hover { color: red }\n";
-    const files = (more, name = "v.css", markup = '<button class="panel">x</button>') => ({ "a.css": css, [name]: more, "a.html": `${markup}\n` });
+    const files = (more, name = "v.css", markup = '<button class="panel">x</button>') => ({ "a.css": css, [name]: more, "a.html": `${markup}<b class="other">x</b>\n` });
     for (const [project, want] of [
       // No state of the button.
       ...[
@@ -4843,6 +4854,118 @@ export function runSelfTest({
     }
   });
 
+  // Four sections: a rule is ruled out for an element only with a proof. `gap` stands for a property that is not in the
+  // usual list: it is added (GAP), or the edit is manual (null). LIST: the edit is made and no rule is in the way.
+  const card = (css, { ext = "css", html = '<button class="card">x</button><i class="other">y</i>', more = {}, own = ".card { transition: all .3s; }\n.card:hover { color: red; }\n" } = {}) => {
+    const { after, reasons } = applyTo("r14-card", { [`a.${ext === "scss" ? "scss" : "css"}`]: own, [`b.${ext}`]: `${css}\n`, "a.html": `${html}\n`, ...more }, { rules: ["no-transition-all"] });
+    return { list: /transition: ([^;]*);/.exec(Object.values(after)[0])[1], reasons: reasons.join("; ") };
+  };
+  const LIST = "color .3s, background-color .3s, border-color .3s, box-shadow .3s, opacity .3s, transform .3s";
+  const GAP = `${LIST}, gap .3s`;
+  const checkCard = (id, cases) => {
+    for (const [css, want, opts, why] of cases) {
+      const { list, reasons } = card(css, opts);
+      assert.equal(list, want ?? "all .3s", `${id}: ${css} ${JSON.stringify(opts)} ${reasons}`);
+      if (why) assert.match(reasons, why, `${id}: ${css}`);
+    }
+  };
+
+  section("r14-tokens-64", () => {
+    // R14-tokens-64: a class, attribute or class name of a framework that no markup shows may be set by something else.
+    const vue = (tag, css) => ({ own: `<template><${tag}><b class="card">x</b></${tag.split(" ")[0]}></template>\n<style>\n.card { transition: all .3s; }\n.card:hover { color: red; }\n${css}\n</style>\n` });
+    checkCard("R14-tokens-64", [
+      [".card.show { gap: 1px }", null, undefined, /\.card\.show may match this element and changes gap \(no markup shows \.show, so what sets it is not known\)/],
+      [".card.is-open { gap: 1px }", null],
+      [".card.wide { gap: 1px }", null],
+      [".card--wide { gap: 1px }", null],
+      [".aos-animate { gap: 1px }", null],
+      [".collapsing { gap: 1px }", null],
+      [".other.show { gap: 1px }", LIST],
+      [".other { gap: 1px }\n.other:hover { gap: 2px }", LIST],
+      [".other:hover { gap: 1px }", null, { more: { "a.js": 'el.classList.add("other");\n' } }],
+      [".show .card { gap: 1px }", GAP],
+      ['[aria-expanded="true"] { gap: 1px }', null],
+      [".card[data-state=open] { gap: 1px }", null, { html: '<button class="card">x</button><i data-state="open">y</i>' }],
+      [".card[data-kind=a] { gap: 1px }", LIST, { html: '<button class="card">x</button><i data-kind="a">y</i>' }],
+    ]);
+    for (const [tag, css] of [["Transition name=\"slide\"", ".slide-enter-from { gap: 1px }"], ["TransitionGroup name=\"slide\"", ".slide-move { gap: 1px }"]]) {
+      const text = vue(tag, css).own;
+      assert.equal(applyTo("r14-64", { "A.vue": text }, { rules: ["no-transition-all"] }).after["A.vue"], text, `R14-tokens-64: ${tag}`);
+    }
+  });
+
+  section("r14-tokens-65", () => {
+    // R14-tokens-65: a rule inside a rule: an at-rule that can be a state, and Sass @at-root, which has a selector of its own.
+    checkCard("R14-tokens-65", [
+      [".card { @variant hover { gap: 1px } }", GAP],
+      [".card { @variant dark { gap: 1px } }", GAP],
+      [".card { @variant md { gap: 1px } }", LIST],
+      ["@variants hover, focus { .card { gap: 1px } }", GAP],
+      [".card { @nest .other:hover & { gap: 1px } }", GAP],
+      [".card { @container style(--a: 1) { gap: 1px } }", GAP],
+      [".card { @container (width > 9px) { gap: 1px } }", LIST],
+      [".card { @media (hover) { gap: 1px } }", LIST],
+      [".card { @unknown x { gap: 1px } }", GAP],
+      ["@scope (.other:hover) { .card { gap: 1px } }", GAP],
+      [".card { @at-root body:hover & { gap: 1px } }", GAP, { ext: "scss" }],
+      [".card { @at-root .other:hover #{&} { gap: 1px } }", GAP, { ext: "scss" }],
+      [".other { @at-root .card:hover { gap: 1px } }", GAP, { ext: "scss" }],
+      [".card { @at-root .other:hover { gap: 1px } }", LIST, { ext: "scss" }],
+      [".card { @at-root { .other:hover { gap: 1px } } }", LIST, { ext: "scss" }],
+      ["@include dark { .card { gap: 1px } }", GAP, { ext: "scss" }],
+      [".card:hover { margin: { left: 1px; } }", null, { ext: "scss" }],
+    ]);
+  });
+
+  section("r14-tokens-66", () => {
+    // R14-tokens-66: only a compiler knows the whole selector, or what a mixin of Less and a CSS module add.
+    const btn = { ext: "scss", html: '<button class="card btn-a">x</button>' };
+    checkCard("R14-tokens-66", [
+      [".btn-#{$n}:hover { gap: 1px }", null, btn, /\.btn-#\{…\}:hover may match this element/],
+      [".btn-#{$n} { &:hover { gap: 1px } }", null, btn],
+      [".btn { &-#{$n}:hover { gap: 1px } }", null, btn],
+      [".card { &.#{$k} { gap: 1px } }", null, btn],
+      ["#{$sel}:hover { gap: 1px }", null, btn],
+      ["#{f(\".x\", \".card\")}:hover { gap: 1px }", null, btn],
+      [".card#{$s} { gap: 1px }", null, btn],
+      ["[#{$a}=x] { gap: 1px }", null, btn],
+      ["#{$root}:hover .card { gap: 1px }", GAP, btn],
+      ["#go-#{$n}:hover { gap: 1px }", null, { ext: "scss", html: '<button class="card" id="go-a">x</button>' }],
+      ["#{$b}__x:hover { gap: 1px }", null, { ext: "scss", html: '<button class="card b__x">x</button>' }],
+      ["#{$b}__x:hover { gap: 1px }", LIST, { ext: "scss", html: '<button class="card">x</button><i class="b__x">y</i>' }],
+      [".tab-#{$n}:hover { gap: 1px }", LIST, { ext: "scss", html: '<button class="card">x</button><i class="tab-a">y</i>' }],
+      ["@mixin m { &:hover { gap: 1px } }", LIST, btn],
+      ["@utility btn-* { &:hover { gap: 1px } }", null, { html: btn.html }],
+      [".btn-@{n}:hover { gap: 1px }", null, { ...btn, ext: "less" }],
+      [".other { @{sel}:hover { gap: 1px } }", null, { ...btn, ext: "less" }],
+      [".card when (@m = 1) { &:hover { gap: 1px } }", GAP, { ext: "less" }],
+      ["#ns { .h() { &:hover { gap: 1px } } }\n.card { #ns > .h(); }", null, { ext: "less" }],
+      [".other:hover { gap: 1px }\n.card { &:extend(.other all); }", null, { ext: "less" }],
+      ["@d: { &:hover { gap: 1px } };\n.card { @d(); }", null, { ext: "less" }],
+      [".other:hover { gap: 1px }\n.card { composes: other; }", null],
+      [".card { gap: v-bind(g); }", null],
+      [".c\\61 rd:hover { gap: 1px }", GAP],
+      ["", null, { own: "%card { transition: all .3s; }\n%card:hover { color: red; }\n" }],
+      ["", null, { own: '.card { transition: all .3s; }\n.card:hover { color: red; }\n', more: { "A.jsx": 'export const A = () => <b className="card" css={{ ":hover": { gap: 1 } }} />;\n' } }],
+    ]);
+  });
+
+  section("r14-tokens-67", () => {
+    // R14-tokens-67: the forms of the edited rule itself that name a class for sure.
+    for (const [rule, hover, want] of [
+      ["@utility card { transition: all .3s; &:hover { color: red } }", "", LIST],
+      ["@utility card { transition: all .3s; &:hover { gap: 1px } }", "", GAP],
+      [":where(.card) { transition: all .3s; }", ":where(.card):hover { gap: 1px }", GAP],
+      [":is(.card, .other) { transition: all .3s; }", ":is(.card, .other):hover { gap: 1px }", GAP],
+      ["@scope (.card) { :scope { transition: all .3s; } :scope:hover { color: red } }", "", LIST],
+      ["@scope (.card) { & { transition: all .3s; } &:hover { gap: 1px } }", "", GAP],
+      [":global(.card) { transition: all .3s; }", ":global(.card):hover { gap: 1px }", GAP],
+      ["::slotted(.card) { transition: all .3s; }", "::slotted(.card:hover) { gap: 1px }", GAP],
+      [".other :deep(.card) { transition: all .3s; }", ".other :deep(.card:hover) { gap: 1px }", GAP],
+      [".card { transition: all .3s; @variant hover { gap: 1px } }", "", GAP],
+    ]) checkCard("R14-tokens-67", [[hover, want, { own: `${rule}\n` }]]);
+  });
+
   section("r14-tokens-33", () => {
     // R14-tokens-33: the hover guard adds no specificity, the scanner accepts it, and it accepts the guard of older releases.
     const rule = { rules: ["no-hover-on-disabled"] };
@@ -4925,7 +5048,7 @@ export function runSelfTest({
       writeFileSync(join(hr, "modal.tsx"), 'export const M = () => <><dialog><input autoFocus aria-label="D" /></dialog><input autoFocus aria-label="B" /></>;\n');
       writeFileSync(join(hr, "cr.css"), ".btn:focus { outline: none; }\r\n");
 
-      writePage(hr, "badtr");
+      writePage(hr, "bad", "ok", "badtr", "layer", "btn");
       // Config off excludes hardcoded-color even when --rule is not overriding, while shared-line exemptions skip .ok and .layer
       const offTok = applyFloorFixes(join(hr, "app.css"), {
         dryRun: false,

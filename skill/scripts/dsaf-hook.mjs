@@ -1081,10 +1081,13 @@ export function displayCssSelector(selector) {
 
 // `priorListLevels`: how many rules above the child were themselves written as a selector list.
 function resolveNestedSelector(parentResolved, rawChildSelector, priorListLevels = 0) {
-  const child = String(rawChildSelector || "").trim();
-  if (!child) return parentResolved || "";
-  if (child.startsWith("@")) return parentResolved || "";
-  if (!parentResolved) return child;
+  let child = String(rawChildSelector || "").trim();
+  // Sass writes `@at-root .x`, and CSS once had `@nest .x &`: a selector of their own. Less `@{name}` is part of a selector.
+  const own = /^@(at-root|nest)\s+(?!\()([^]+)/i.exec(child);
+  if (own) child = own[2].replace(/#\{\s*&\s*\}/g, "&");
+  else if (/^@(?!\{)/.test(child)) return parentResolved || "";
+  if (!child || !parentResolved) return child || parentResolved || "";
+  const isAtRoot = own?.[1].toLowerCase() === "at-root";
   let pBranches = splitTopLevelCommas(parentResolved);
   const cBranches = splitTopLevelCommas(child);
   const wide = priorListLevels <= 1;
@@ -1097,7 +1100,7 @@ function resolveNestedSelector(parentResolved, rawChildSelector, priorListLevels
   for (const p of pBranches) {
     for (const c of cBranches) {
       const r = c.includes("&") ? replaceTopLevelAmpersand(c, p) : { text: `${p} ${c}`, replaced: true };
-      out.push(r.replaced ? r.text : `${p} ${c}`);
+      out.push(r.replaced && (c.includes("&") || !isAtRoot) ? r.text : isAtRoot ? c : `${p} ${c}`);
     }
   }
   return out.join(", ");
@@ -1364,6 +1367,7 @@ export function extractCssRuleBlocks(cleanedCss) {
       const normCond = selector.replace(/\s+/g, " ").trim().toLowerCase();
       const parentConditions = parent?.conditions || [];
       const conditions = isConditionalRule ? [...parentConditions, normCond] : [...parentConditions];
+      const atRules = /^@(?!\{)/.test(selector) ? [...(parent?.atRules || []), normCond] : parent?.atRules || [];
       const isLayerBlock = /^@layer\b/i.test(selector);
       let layerPath = parent?.layerPath ? [...parent.layerPath] : [];
       let layerName = parent?.layerName || null;
@@ -1387,6 +1391,7 @@ export function extractCssRuleBlocks(cleanedCss) {
         inStartingStyle,
         inKeyframes,
         conditions,
+        atRules,
         layerName,
         layerPath,
         nestedSpans: [],
@@ -1437,6 +1442,7 @@ export function extractCssRuleBlocks(cleanedCss) {
           inStartingStyle: top.inStartingStyle,
           inKeyframes: top.inKeyframes,
           conditions: top.conditions,
+          atRules: top.atRules,
           layer: top.layerName,
           layerPath: top.layerPath || [],
           layerTree,
