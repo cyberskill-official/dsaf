@@ -108,6 +108,9 @@ import {
   maskCssQuotedStringsPreservingLines,
   maskCssUrlsPreservingLines,
   maskProseAndDocStringsPreservingLines,
+  blankTemplateEngineComments,
+  CODE_PART_RE,
+  markupFileOptions,
   maskRangePreservingLines,
   normalizeJsCssQuoteEscapesPreservingOffsets,
   normalizeJsCssQuoteEscapesWithMap,
@@ -275,7 +278,7 @@ function fillFindingColumns(raw, lists) {
   }
 }
 
-const UI_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".astro", ".mdx"]);
+export const UI_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".astro", ".mdx"]);
 // UI-looking source types the checker does not parse. They are reported as skipped, never silently "passed".
 // `.sass` (indented syntax: no braces or semicolons) and `.styl` need a real parser; the masking scanners assume braces.
 // `<template lang="pug">` of a Vue file: the script and the styles are read, the template is not.
@@ -2738,6 +2741,7 @@ export function findOutlineRemovals(body) {
   for (const m of masked.matchAll(/(?<![a-zA-Z0-9_$@-])(outline|outline-style|outline-width|outline-color)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
     const prop = m[1].toLowerCase();
     const rawVal = m[2];
+    if (!rawVal.trim()) continue; // a browser drops a declaration without a value
     const info = classifyOutlineDecl(prop, rawVal);
     if (info.state === "invisible") {
       out.push({
@@ -8182,14 +8186,15 @@ export function templateConditionRanges(src) {
  * (`style="{% if a %}width: 100vw{% endif %}"`), and one between two values a `,`
  * (`width: {% if a %}100vw{% else %}50%{% endif %}`), so that each is read. Of a tag that writes one of its own strings
  * (`<%= a ? '#333' : '#444' %>`) the strings are left. Every offset stays. For the style rules only: whether an element is
- * hidden must not be taken from one branch, and a rule that compares two declarations reads styleAlternatives().
+ * hidden must not be taken from one branch. Rules read the texts of templateAlternatives(), in which no two branches meet.
  */
 export function blankStyleTemplateTags(src, filePath) {
   if (!isHtmlPath(filePath) || !/\{%|\{\{|<[%?]/.test(src)) return src;
   return src
-    .replace(/(?<![\w:-])(style\s*=\s*)("[^"]*"|'[^']*')/gi, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1)) + quoted[0])
+    .replace(STYLE_ATTR_RE, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1)) + quoted[0])
     .replace(STYLE_BLOCK_RE, (block, open, body, close) => (close ? open + blankStyleValueTags(body, { isSheet: true }) + close : block));
 }
+const STYLE_ATTR_RE = /(?<![\w:-])(style\s*=\s*)("[^"]*"|'[^']*')/gi;
 // `$`: an unclosed block ends the search, so that many of them take linear time.
 const STYLE_BLOCK_RE = /(<style\b[^<>]*>)([\s\S]*?)(<\/style|$)/gi;
 // A string that a tag writes: alone, in a branch of `a ? 'x' : 'y'` or `'x' if a else 'y'`. Not the default in `c ?: 'x'`.
@@ -8213,8 +8218,9 @@ function parseStyleTags(value) {
     if (!isTemplateControl(text)) {
       const from = /^(?:\{\{|\{%|<%[=-]?|<\?(?:php\b|=)?)[-~]?/i.exec(text)[0].length;
       const strings = [...text.slice(from).replace(/[-~]?(?:\}\}|[%?]>|%\})$/, "").matchAll(WRITTEN_STRING_RE)].map((w) => ({ from: at + from + w.index + 1, to: at + from + w.index + w[0].length - 1, nodes: [] }));
+      const key = text.replace(/"[^"]*"|'[^']*'/g, "").replace(/\s+/g, "");
       if (strings.length === 0 || /[\w.#%-]/.test(value[at - 1] || "") || /[\w.#%-]/.test(value[end] || "")) continue;
-      branchAt().nodes.push({ branches: strings });
+      branchAt().nodes.push({ branches: strings, key });
       tags.push({ at, end, text, strings });
       continue;
     }
@@ -8224,7 +8230,7 @@ function parseStyleTags(value) {
       const [, not, rest] = TEMPLATE_CONDITION_RE.exec(text);
       const branch = { from: end, to: value.length, nodes: [] };
       const last = branchAt().nodes.at(-1);
-      const node = { branches: [branch], hasEmpty: TEMPLATE_IF_RE.test(text), condition: rest.replace(/[^\w$.]+/g, " ").trim(), isNegated: Boolean(not) };
+      const node = { branches: [branch], hasEmpty: TEMPLATE_IF_RE.test(text), condition: rest.replace(/[^\w$.]+/g, " ").trim(), isNegated: Boolean(not), key: rest.replace(/[-~]?(?:%\}|\}\}|[%?]>)$|\s+/g, "") };
       if (last?.condition && last.condition === node.condition && last.isNegated !== node.isNegated && last.branches.length === 1) {
         last.branches.push(branch);
         last.hasEmpty = false;
@@ -8249,39 +8255,120 @@ function parseStyleTags(value) {
 const MAX_STYLE_ALTERNATIVES = 16;
 const alternativesIn = (branch) => branch.nodes.reduce((n, node) => Math.max(n, node.branches.reduce((sum, b) => sum + alternativesIn(b), node.hasEmpty ? 1 : 0)), 1);
 /**
- * The texts that a style value with template conditions can give, one for each branch: branches of one condition are never
- * together, and several conditions take their first branches together, their second ones, and so on. Same offsets as the
- * value. With more than MAX_STYLE_ALTERNATIVES, the one text that blankStyleTemplateTags gives.
+ * The texts that `value` can give, one for each way through its template conditions, with the tags still in them and the
+ * branches not taken as spaces: branches of one condition are never together, and the same condition written twice has one
+ * answer. With more than MAX_STYLE_ALTERNATIVES ways, several conditions take their first branches together, their second
+ * ones, and so on; with more than that too, or without a condition, none.
  */
-function styleAlternatives(value, isSheet = false) {
-  if (!/\{%|\{\{|<[%?]/.test(value)) return [value];
+function branchTexts(value) {
   const parsed = parseStyleTags(value);
-  const count = alternativesIn(parsed);
-  if (count === 1 || count > MAX_STYLE_ALTERNATIVES) return [blankStyleValueTags(value, { isSheet, parsed })];
+  const sizes = new Map(); // of each condition: the number of its answers
+  const countWays = (branch) => {
+    for (const node of branch.nodes) {
+      const size = node.branches.length + (node.hasEmpty ? 1 : 0);
+      node.key ||= node; // a node without a condition, such as a loop
+      if (size > 1) sizes.set(node.key, Math.max(size, sizes.get(node.key) ?? 0));
+      node.branches.forEach(countWays);
+    }
+  };
+  countWays(parsed);
+  const ways = [...sizes.values()].reduce((n, size) => n * size, 1);
+  const isEachWay = ways <= MAX_STYLE_ALTERNATIVES;
+  const count = isEachWay ? ways : alternativesIn(parsed);
+  if (count === 1 || count > MAX_STYLE_ALTERNATIVES) return [];
+  // The branch that the `nth` text takes, and what is left of `nth` for the conditions in it.
+  const choose = (node, nth) => {
+    const last = node.branches.length - 1;
+    if (isEachWay) {
+      if (!sizes.has(node.key)) return [0, nth];
+      let answer = nth;
+      for (const [key, size] of sizes) {
+        if (key === node.key) answer %= size;
+        if (key === node.key) break;
+        answer = Math.floor(answer / size);
+      }
+      if (node.isNegated && last + (node.hasEmpty ? 1 : 0) === 1) answer = answer === 0 ? 1 : 0;
+      return [node.hasEmpty && answer > last ? -1 : Math.min(answer, last), nth];
+    }
+    let left = nth;
+    for (let i = 0; i <= last; i++) {
+      const size = alternativesIn(node.branches[i]);
+      if (left < size || (i === last && !node.hasEmpty)) return [i, left];
+      left -= size;
+    }
+    return [-1, 0];
+  };
   return Array.from({ length: count }, (_, k) => {
     const parts = [];
     let done = 0;
-    const drop = (from, to) => {
-      parts.push(value.slice(done, from), value.slice(from, to).replace(/[^\n]/g, " "));
-      done = to;
-    };
     const pick = (branch, nth) => {
       for (const node of branch.nodes) {
-        let left = nth;
-        let isTaken = false;
+        const [taken, left] = choose(node, nth);
         node.branches.forEach((b, i) => {
-          const size = alternativesIn(b);
-          if (!isTaken && (left < size || (i === node.branches.length - 1 && !node.hasEmpty))) {
-            isTaken = true;
-            pick(b, left);
-          } else drop(b.from, b.to);
-          if (!isTaken) left -= size;
+          if (i === taken) return pick(b, left);
+          parts.push(value.slice(done, b.from), value.slice(b.from, b.to).replace(/[^\n]/g, " "));
+          done = b.to;
         });
       }
     };
     pick(parsed, k);
-    return blankStyleValueTags(parts.join("") + value.slice(done), { isSheet, parsed, isOneBranch: true });
+    return parts.join("") + value.slice(done);
   });
+}
+/**
+ * The texts that a `.html` file without its comments can give to the style rules, the same offsets in each: every `<style>`
+ * block and every opening tag in one of its ways (branchTexts). Whoever reads declarations or class lists reads each of these
+ * texts and drops what repeats, so no rule sees two branches together. A file without a condition in these places gives one
+ * text, itself. The tags of a block or an opening tag with too many ways stay in it, for blankStyleTemplateTags.
+ */
+export function templateAlternatives(src, filePath) {
+  if (!isHtmlPath(filePath) || !/\{%|\{\{|<[%?]/.test(src)) return [src];
+  const places = [];
+  const add = (from, to, finish) => {
+    const value = src.slice(from, to);
+    const texts = /\{%|\{\{|<[%?]/.test(value) ? [...new Set(branchTexts(value).map(finish))] : [];
+    if (texts.length > 1) places.push({ from, to, texts });
+  };
+  const partRe = new RegExp(`${TEMPLATE_TAG_RE.source}|["'<>]`, "gi");
+  const openRe = /<([a-z][\w:-]*)/gi;
+  for (let m = openRe.exec(src); m; m = openRe.exec(src)) {
+    let quote = "";
+    let end = -1;
+    partRe.lastIndex = openRe.lastIndex;
+    for (let p = partRe.exec(src); p && end === -1; p = partRe.exec(src)) {
+      if (p[0].length > 1) continue;
+      if (quote) quote = p[0] === quote ? "" : quote;
+      else if (p[0] === '"' || p[0] === "'") quote = p[0];
+      else end = p[0] === ">" ? p.index + 1 : p.index;
+    }
+    if (end === -1) break; // no tag ends from here on
+    add(m.index, end, oneWayOfTag);
+    openRe.lastIndex = end;
+    if (!/^(?:style|script)$/i.test(m[1]) || src[end - 1] !== ">") continue;
+    const close = new RegExp(`</${m[1]}`, "gi");
+    close.lastIndex = end;
+    const to = close.exec(src)?.index ?? src.length;
+    if (/^style$/i.test(m[1])) add(end, to, (text) => blankStyleValueTags(text, { isSheet: true, isOneBranch: true }));
+    openRe.lastIndex = to;
+  }
+  return Array.from({ length: Math.max(1, ...places.map((p) => p.texts.length)) }, (_, k) => {
+    let out = "";
+    let at = 0;
+    for (const { from, to, texts } of places) {
+      out += src.slice(at, from) + texts[Math.min(k, texts.length - 1)];
+      at = to;
+    }
+    return out + src.slice(at);
+  });
+}
+/** An opening tag in one of its ways: style values as declarations, and of the other tags only the strings that they write. */
+function oneWayOfTag(text) {
+  const styled = text.replace(STYLE_ATTR_RE, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1), { isOneBranch: true }) + quoted[0]);
+  const out = blankTemplateStatements(styled).split("");
+  for (const { at, end, strings } of parseStyleTags(styled).tags) {
+    if (strings) for (let k = at; k < end; k++) if (out[k] !== "\n" && !strings.some((w) => k >= w.from && k < w.to)) out[k] = " ";
+  }
+  return out.join("");
 }
 function blankStyleValueTags(value, { isSheet = false, parsed = parseStyleTags(value), isOneBranch = false } = {}) {
   const { tags } = parsed;
@@ -22324,108 +22411,6 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
   return checkCssDeclsFloor;
 }
 
-// Comments of PHP (string or comment, up to the `?>`), and of the code in a `<% %>` tag. `?>` ends a `//` comment, not a `/*` one.
-const PHP_PART_RE = /"(?:(?!\?>)[^"\\]|\\.)*"|'(?:(?!\?>)[^'\\]|\\.)*'|\/\*[\s\S]*?(?:\*\/|$)|(?:\/\/|#(?!\[))(?:(?!\?>)[^\n])*|\?>/g;
-const CODE_PART_RE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\/|(?:\/\/|#(?!\{))[^\n]*/g;
-/**
- * The one place that knows the comments of the template languages written in `.html` files. Nothing in them is rendered and
- * they write nothing, so they are blanked before any rule reads the file, with offsets and lines kept:
- * - `{# #}`, `{% comment %} {% endcomment %}`, `{% # %}` (Jinja, Django, Nunjucks, Twig, Liquid), `{* *}` (Smarty)
- * - `{{! }}`, `{{!-- --}}` (Handlebars, Mustache), `{{/* }}` (Go), `{{-- --}}` (Blade)
- * - `<%# %>` (ERB, EJS), `<%-- --%>` (JSP), `<#-- -->` (FreeMarker), `@* *@` (Razor)
- * - the comments inside `<?php ?>` and `<% %>` code.
- * Some openers can be something else: `{#` CSS nesting, `{{!open}}` a negated Angular or Vue expression, `{*` a JS generator.
- * Those count with a space or words after them, or when they hold a tag. Inside a `<style>` or `<script>` a comment ends in the
- * same element, and minified code has the same characters (`@media print{#nav{…}}`, `if(a){{!b&&c()}}`).
- */
-function blankTemplateEngineComments(raw) {
-  const src = String(raw || "");
-  if (!/\{[{%#*]|<[%?]|<#--|@\*/.test(src)) return src;
-  const hasTags = /\{%[-+~]?\s*[a-z]/i.test(src) && src.includes("%}");
-  const spans = [];
-  const code = []; // bodies of <style> and <script>, in order
-  const codeOpenRe = /<(style|script)\b[^<>]*>/gi;
-  for (let m = codeOpenRe.exec(src); m; m = codeOpenRe.exec(src)) {
-    const closeRe = new RegExp(`</${m[1]}`, "gi");
-    closeRe.lastIndex = codeOpenRe.lastIndex;
-    const end = closeRe.exec(src)?.index ?? src.length;
-    code.push([codeOpenRe.lastIndex, end]);
-    codeOpenRe.lastIndex = end;
-  }
-  const collect = (open, closeOf, isComment = () => true) => {
-    const nextClose = new Map(); // close text -> its next place, so that openers without one do not search again
-    let c = 0;
-    for (let i = src.indexOf(open); i !== -1; ) {
-      while (c < code.length && code[c][1] <= i) c++;
-      const inCode = c < code.length && code[c][0] <= i;
-      let end = -1;
-      let close = "";
-      for (const text of [closeOf(i)].flat()) {
-        let at = nextClose.get(text) ?? -2;
-        if (at !== -1 && at < i + open.length) nextClose.set(text, (at = src.indexOf(text, i + open.length)));
-        if (at !== -1 && (end === -1 || at < end)) [end, close] = [at, text];
-      }
-      if (end !== -1 && !(inCode && end > code[c][1]) && isComment(src.slice(i, end), inCode)) {
-        const stop = close === "*/" ? src.indexOf("}}", end) + 2 : end + close.length;
-        spans.push([i, stop]);
-        i = src.indexOf(open, stop);
-      } else i = src.indexOf(open, i + open.length);
-    }
-  };
-  const holdsTag = (text) => /<[a-zA-Z]/.test(text);
-  for (const open of ["{{!", "{{~!"]) {
-    collect(open, (i) => (src.startsWith("--", i + open.length) ? ["--}}", "--~}}"] : "}}"), (text, inCode) => {
-      const body = text.slice(open.length);
-      return inCode ? /^(?:--|\s)/.test(body) || !/[{}]/.test(body) : /^(?:--|\s|\w+\s+(?!in\b|instanceof\b)\w)/.test(body) || holdsTag(body);
-    });
-  }
-  collect("{{--", () => "--}}", (text, inCode) => /^\{\{--\s/.test(text) || (!inCode && (holdsTag(text) || !/[{}]/.test(text.slice(2)))));
-  for (const open of ["{{/*", "{{- /*"]) collect(open, () => "*/", (text) => /^\*\/\s*-?\}\}/.test(src.slice(src.indexOf("*/", src.indexOf(text)))));
-  collect("{#", () => "#}", (text, inCode) => (inCode ? hasTags && (/^\{#[\s-]/.test(text) || !/[{}]/.test(text.slice(2))) : hasTags || /^\{#[-+~]?\s/.test(text) || holdsTag(text)));
-  collect("{*", () => "*}", (text, inCode) => !inCode && (/^\{\*[\s*]/.test(text) || holdsTag(text)));
-  collect("<%--", () => "--%>");
-  for (const open of ["<%#", "<%-#"]) collect(open, () => "%>");
-  collect("<#--", () => "-->");
-  collect("@*", () => "*@", (text, inCode) => !inCode);
-  collect("{%", () => "%}", (text) => /^\{%[-+~]?\s*#/.test(text));
-  if (hasTags) {
-    const openRe = /\{%[-+~]?\s*comment\b[^%]*%\}/g;
-    const closeRe = /\{%[-+~]?\s*endcomment\s*[-+~]?%\}/g;
-    for (let m = openRe.exec(src); m; m = openRe.exec(src)) {
-      closeRe.lastIndex = openRe.lastIndex;
-      const c = closeRe.exec(src);
-      if (!c) break;
-      spans.push([m.index, c.index + c[0].length]);
-      openRe.lastIndex = c.index + c[0].length;
-    }
-  }
-  for (let i = src.indexOf("<?"); i !== -1; i = src.indexOf("<?", i)) {
-    i += 2;
-    if (!/^(?:php\b|=|\s)/i.test(src.slice(i, i + 4))) continue; // `<?xml`, or `a<?b` in a script
-    PHP_PART_RE.lastIndex = i;
-    for (let m = PHP_PART_RE.exec(src); ; m = PHP_PART_RE.exec(src)) {
-      if (!m) i = src.length; // no comment and no end in the rest of the file
-      if (!m) break;
-      i = PHP_PART_RE.lastIndex;
-      if (m[0] === "?>") break;
-      if (/^[/#]/.test(m[0])) spans.push([m.index, i]);
-    }
-  }
-  for (const tag of src.matchAll(/<%(?!#|--)(?:(?!%>|<%)[\s\S])*%>/g)) {
-    for (const m of tag[0].slice(2, -2).matchAll(CODE_PART_RE)) if (/^[/#]/.test(m[0])) spans.push([tag.index + 2 + m.index, tag.index + 2 + m.index + m[0].length]);
-  }
-  if (spans.length === 0) return src;
-  spans.sort((a, b) => a[0] - b[0]);
-  let out = "";
-  let at = 0;
-  for (const [a, b] of spans) {
-    if (a < at) continue;
-    out += src.slice(at, a) + src.slice(a, b).replace(/[^\n]/g, " ");
-    at = b;
-  }
-  return out + src.slice(at);
-}
-
 /**
  * The custom blocks of a Vue component (`<i18n>`, `<docs>`, `<route>`), blanked with lines kept: a build plugin reads them, so
  * a tag in them is data. Only next to a root `<template>`; a file without one is read as a piece of a template.
@@ -22468,23 +22453,26 @@ function blankVueCustomBlocks(raw) {
 // (nonStyleClean), markup contexts, Tailwind class spans and the design-system signals (semantic/motion tokens, RTL).
 // Everything a phase needs is then collected on one per-file context object, `ctx`.
 //
-// Phases, in order (the order is part of the behaviour: findings order and the dedupe sets depend on it):
+// Phases, in order (the order is part of the behaviour: findings order and the dedupe sets depend on it). The phases up to
+// scanMarkupTwAttrWave1 read styles (scanStylePhases); a `.html` file with template conditions in its styles, class lists or
+// opening tags goes through them once for each text of templateAlternatives(), the others read the file once:
 //   Floor   scanCssSlicesFloor        rule blocks of the stylesheet slices
 //           scanTailwindFloor         Tailwind class spans (markup files); returns helpers stored on ctx
 //           scanSvelteClassFloor      Svelte class:* directives
 //           scanStyleSurfacesFloor    CSS-in-JS, style="", style={{}}, :style, style:* (may update ctx.nonStyleClean);
 //                                     helper factories create* and drivers over its own styleScan state object
-//           scanVideoAutoplayFloor    <video autoplay> without muted
 //   Reflex  scanReflexChecks          token drift on the masked surface and the markup reflex checks
 //   Both    checkCssBlocksWave1       wave-1 checks on CSS rule blocks
 //   Reflex  scanCssMotionAndPartReflex  raw motion timing, ::part() overrides
-//   Both    scanMarkupWave1AndA11y    wave-1 markup attribute checks and the static a11y scan (sets ctx.followedImports)
+//   Both    scanMarkupTwAttrWave1    wave-1 markup attribute checks
+//   Floor   scanVideoAutoplayFloor    <video autoplay> without muted
+//   Both    scanMarkupA11y            the static a11y scan (sets ctx.followedImports)
 //   Reflex  scanJsObjectDeclarationsReflex  rule-api declaration visitors over JS/TS style objects
 //   Epilogue finalizeScanResult      Lit template projections, dsaf-ignore waivers, profile/config, tier filter, result
 //
 // ctx contract: phases read their inputs by destructuring ctx at the top and push findings into ctx.findings.
 // ctx is read-mostly; the only properties a phase may replace are nonStyleClean (scanStyleSurfacesFloor),
-// followedImports (scanMarkupWave1AndA11y) and the helpers scanTailwindFloor returns (isRealOpenTagAttrPos,
+// followedImports (scanMarkupA11y) and the helpers scanTailwindFloor returns (isRealOpenTagAttrPos,
 // scanTwFloorSpan, extractedAttrs). A phase that changes shared state writes it back to ctx explicitly.
 // A new inline check goes into the phase that already scans the same surface and tier; see docs/writing-a-rule.md.
 const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'>](?:class|style)\s*=\s*(?:[^\s"'>{<=]|\{[%{]|<[%?])|\[(?:class|style|ngClass|ngStyle)[\].]/i;
@@ -22772,20 +22760,21 @@ export function projectSourceForms(raw, filePath) {
  * - `rendered`: `text` without what never reaches the page, the comments of a template engine and the custom blocks of a Vue
  *   file. The rules read this one, after stripCommentsPreservingLines; the style rules, then, blankStyleTemplateTags.
  * - `columnOf(line, column)`: the column in the file, or null when no column has moved.
- * - `restoreNames(message)`: Less names in Less spelling.
+ * - `restoreNames(finding)`: the message of a finding with the names of the Less that it stands in, in Less spelling. Before columnOf.
  */
 export function readSource(raw, filePath, { blankVarDefs = false } = {}) {
   const path = String(filePath || "");
   let src = String(raw || "");
-  const restorers = [];
-  const asScss = (less) => {
+  const lessBlocks = [];
+  let starts = null;
+  const asScss = (less, from) => {
     const { text, restoreNames } = projectLessAsScss(less, { blankVarDefs });
-    restorers.push(restoreNames);
+    lessBlocks.push({ from, to: from + less.length, restoreNames });
     return text;
   };
-  if (/\.less$/i.test(path)) src = asScss(src);
+  if (/\.less$/i.test(path)) src = asScss(src, 0);
   else if (/\.mdx$/i.test(path)) src = projectMdxAsAstro(src);
-  else if (/\.(?:vue|svelte|astro)$/i.test(path)) src = src.replace(STYLE_BLOCK_RE, (block, open, body, close) => (close && /\blang\s*=\s*["']?less\b/i.test(open) ? open + asScss(body) + close : block));
+  else if (/\.(?:vue|svelte|astro)$/i.test(path)) src = src.replace(STYLE_BLOCK_RE, (block, open, body, close, at) => (close && /\blang\s*=\s*["']?less\b/i.test(open) ? open + asScss(body, at + open.length) + close : block));
   const forms = projectSourceForms(src, path);
   let text = forms?.text ?? src;
   if (/\.svelte$/i.test(path)) text = normalizeSvelteAttrQuotes(text);
@@ -22793,7 +22782,15 @@ export function readSource(raw, filePath, { blankVarDefs = false } = {}) {
     text,
     rendered: isHtmlPath(path) ? blankTemplateEngineComments(text) : /\.vue$/i.test(path) ? blankVueCustomBlocks(text) : text,
     columnOf: forms?.columnOf ?? null,
-    restoreNames: (message) => restorers.reduce((m, restore) => restore(m), message),
+    restoreNames: (f) => {
+      if (lessBlocks.length === 0 || !/\$|#\{/.test(f.message ?? "")) return;
+      starts ??= [0, ...Array.from(src.matchAll(/\n/g), (m) => m.index + 1)];
+      const at = starts[f.line - 1] ?? 0;
+      // Without a column, the first block on the line.
+      const [from, to] = f.column >= 1 ? [at + f.column - 1, at + f.column] : [at, starts[f.line] ?? src.length];
+      const block = lessBlocks.find((b) => b.from < to && b.to > from);
+      if (block) f.message = block.restoreNames(f.message);
+    },
   };
 }
 
@@ -22803,8 +22800,8 @@ export function scanUiContent(raw, filePath, options = {}) {
     const read = readSource(raw, filePath, { blankVarDefs: true });
     // MDX: the projection blanks the ESM lines, so the a11y component resolver gets the original text for its `import`s.
     const res = scanUiContent(read.text, filePath, { ...options, _source: read, ...(/\.mdx$/i.test(filePath) ? { mdxRaw: String(raw || "") } : {}) });
+    for (const f of [...res.active, ...res.waived]) read.restoreNames(f);
     if (read.columnOf) for (const f of [...res.active, ...res.waived]) if (Number.isInteger(f.line) && Number.isInteger(f.column)) f.column = read.columnOf(f.line, f.column);
-    for (const f of [...res.active, ...res.waived, ...res.unusedIgnores]) if (typeof f.message === "string") f.message = read.restoreNames(f.message);
     return res;
   }
   if (options.config !== undefined && !options.litProjection && !options._dialectSynced) {
@@ -22833,13 +22830,7 @@ export function scanUiContent(raw, filePath, options = {}) {
   const isStyle = ext === ".css" || ext === ".scss";
   const sfcCommentOpts = isStyle
     ? { allowJsx: false, isCssOnly: true, filePath }
-    : ext === ".html" || ext === ".htm"
-    ? { filePath, isMarkupSfc: true, braceExprs: false }
-    : ext === ".vue"
-    ? { filePath, isMarkupSfc: true, braceExprs: false, mustacheExprs: true }
-    : ext === ".svelte" || ext === ".astro"
-    ? { filePath, isMarkupSfc: true, braceExprs: true }
-    : { filePath };
+    : markupFileOptions(filePath);
   const cleanComments = stripCommentsPreservingLines(source.rendered, sfcCommentOpts);
   const findings = columnTracked([]);
   const unknownByRule = {};
@@ -22865,15 +22856,7 @@ export function scanUiContent(raw, filePath, options = {}) {
   } = createJsExprScanHelpers(allowJsxForFile);
 
   // Extract CSS sources: either whole CSS/SCSS file, or `<style>...</style>` blocks inside HTML/Vue/Svelte/Astro
-  const markupOpts = isStyle
-    ? null
-    : {
-        filePath,
-        isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(filePath),
-        braceExprs: !/\.(?:html?|vue)$/i.test(filePath),
-        mustacheExprs: /\.vue$/i.test(filePath),
-        isAstro: /\.astro$/i.test(filePath),
-      };
+  const markupOpts = isStyle ? null : markupFileOptions(filePath);
   const fullMarkupCtx = !isStyle ? scanMarkupContexts(cleanComments, markupOpts) : null;
   const cssSlices = [];
   const styleRanges = [];
@@ -22899,26 +22882,17 @@ export function scanUiContent(raw, filePath, options = {}) {
 
   const checkCssDeclsFloor = createCssDeclsFloorChecker({ cleanComments, filePath, findings });
 
-  const parseSlices = (slices) => {
-    const parsedSlices = slices.map((slice) => ({
-      slice,
-      cssBlocks: extractCssRuleBlocks(slice.text).map((b) => ({
-        ...b,
-        docBodyStart: slice.baseOffset + b.bodyStart,
-        isScoped: Boolean(slice.isScoped),
-      })),
-    }));
-    return {
-      parsedSlices,
-      allUnscopedDocBlocks: parsedSlices.filter((p) => !p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks),
-      allScopedDocBlocks: parsedSlices.filter((p) => p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks),
-    };
-  };
-  // The Floor rules compare declarations, so they read each text that the template conditions of the `<style>` blocks give.
-  const sliceTexts = isHtmlPath(filePath) ? cssSlices.map((c) => styleAlternatives(c.text, true)) : [];
-  const sliceAlternatives = Array.from({ length: Math.max(0, ...sliceTexts.map((t) => t.length)) }, (_, k) => cssSlices.map((c, i) => ({ ...c, text: sliceTexts[i][Math.min(k, sliceTexts[i].length - 1)] })));
   if (isHtmlPath(filePath)) for (const c of cssSlices) c.text = blankStyleValueTags(c.text, { isSheet: true });
-  const { parsedSlices, allUnscopedDocBlocks, allScopedDocBlocks } = parseSlices(cssSlices);
+  const parsedSlices = cssSlices.map((slice) => ({
+    slice,
+    cssBlocks: extractCssRuleBlocks(slice.text).map((b) => ({
+      ...b,
+      docBodyStart: slice.baseOffset + b.bodyStart,
+      isScoped: Boolean(slice.isScoped),
+    })),
+  }));
+  const allUnscopedDocBlocks = parsedSlices.filter((p) => !p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
+  const allScopedDocBlocks = parsedSlices.filter((p) => p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
   const externalBlocks = Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
   const markupCtx = !isStyle ? (styleRanges.length > 0 ? scanMarkupContexts(nonStyleClean, markupOpts) : fullMarkupCtx) : null;
   const tailwindSpans = !isStyle ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, markupCtx, includeAllCvaArgs: true }) : [];
@@ -23008,11 +22982,31 @@ export function scanUiContent(raw, filePath, options = {}) {
     seenFocusOffsets,
   };
 
+  // The style rules read each text that the template conditions of the file give; the other rules read the file once.
+  const styleTexts = options._oneWay ? [] : templateAlternatives(cleanComments, filePath);
+  if (styleTexts.length > 1) {
+    for (const text of styleTexts) {
+      const { found } = scanUiContent(text, filePath, { ...options, _source: { ...source, text, rendered: text }, _oneWay: true });
+      for (const f of found) findings.push(f);
+    }
+    colLastLine = 0;
+    dropRepeatedFindings(findings);
+    findings.sort((a, b) => a.line - b.line || (a.column || 0) - (b.column || 0));
+  } else scanStylePhases(ctx);
+  if (options._oneWay) return { found: findings };
+  // 5. Floor: <video autoplay> without muted
+  if (includeFloor && !isStyle) scanVideoAutoplayFloor(ctx);
+  scanMarkupA11y(ctx);
+  scanJsObjectDeclarationsReflex(ctx);
+
+  return finalizeScanResult(ctx);
+}
+
+// The phases that read declarations and class lists.
+function scanStylePhases(ctx) {
+  const { allowJsxForFile, allScopedDocBlocks, allUnscopedDocBlocks, cleanComments, ext, externalBlocks, filePath, findings, hasSemanticTokens, includeFloor, includeReflex, isStyle, markupCtx, parsedSlices, rtlEnabled, seenCursorOffsets, seenFocusOffsets, seenPhysOffsets, tailwindSpans } = ctx;
   if (includeFloor) {
-    if (sliceAlternatives.length > 1) {
-      for (const slices of sliceAlternatives) scanCssSlicesFloor({ ...ctx, ...parseSlices(slices) });
-      dropRepeatedFindings(findings, 0);
-    } else scanCssSlicesFloor(ctx);
+    scanCssSlicesFloor(ctx);
 
     // Non-CSS markup / JSX checks (with <style> blocks masked to prevent duplicate findings on @apply)
     if (!isStyle) {
@@ -23022,8 +23016,6 @@ export function scanUiContent(raw, filePath, options = {}) {
       // 5b. CSS-in-JS templates, HTML style="...", JSX/Vue style={{...}} / :style, and Svelte style:* Floor checks
       scanStyleSurfacesFloor(ctx); // may update ctx.nonStyleClean; later phases read it from ctx
       dropUnfocusableOutlineFindings(ctx, markupFloorStart);
-      // 5. Floor: <video autoplay> without muted
-      scanVideoAutoplayFloor(ctx);
     }
   }
 
@@ -23047,10 +23039,20 @@ export function scanUiContent(raw, filePath, options = {}) {
     seenFocusOffsets,
   });
   scanCssMotionAndPartReflex(ctx);
-  scanMarkupWave1AndA11y(ctx);
-  scanJsObjectDeclarationsReflex(ctx);
-
-  return finalizeScanResult(ctx);
+  if (!isStyle) {
+    scanMarkupTwAttrWave1({
+      nonStyleClean: ctx.nonStyleClean,
+      markupCtx,
+      tailwindSpans,
+      allowJsxForFile,
+      filePath,
+      findings,
+      includeFloor,
+      includeReflex,
+      seenCursorOffsets,
+      seenFocusOffsets,
+    });
+  }
 }
 
 // dsaf/no-outline-none-naked (markup): an element whose own tag carries a literal `tabindex="-1"` / `tabIndex={-1}`
@@ -23567,9 +23569,7 @@ function scanStyleSurfacesFloor(ctx) {
   Object.assign(styleScan, createStyledCallIndex(styleScan));
   scanStyledCallsFloor(styleScan);
   Object.assign(styleScan, createInlineStyleAttrContext(styleScan));
-  const inlineFrom = styleScan.findings.length;
   scanInlineStyleAttrsFloor(styleScan);
-  if (isHtmlPath(styleScan.filePath) && /\{%|\{\{|<[%?]/.test(styleScan.nonStyleClean)) dropRepeatedFindings(styleScan.findings, inlineFrom);
   scanJsxStyleObjectsFloor(styleScan);
   scanVueAndSvelteStyleBindingsFloor(styleScan);
   ctx.nonStyleClean = styleScan.nonStyleClean;
@@ -27055,15 +27055,16 @@ function createInlineStyleAttrContext(styleScan) {
   return { noopSafeFocus, stripInlineAttrCssCommentsPreservingLines: stripInlineAttrComments, hasStyleWord, hasCssWord, hasSxWord, inlineStyleAttrRe };
 }
 
-/** After a scan of several styleAlternatives(): each finding once, and no gap in a message where a template tag was. */
-function dropRepeatedFindings(findings, fromIdx) {
+/** After a scan of the texts of templateAlternatives(): each finding once, and no gap in a message where a template tag was. */
+function dropRepeatedFindings(findings) {
   const seen = new Set();
-  let kept = fromIdx;
-  for (const f of findings.slice(fromIdx)) {
-    const key = `${f.line}:${f.column} ${f.ruleId}`;
+  let kept = 0;
+  for (const f of [...findings]) {
+    f.message = f.message.replace(/\s{2,}/g, " ");
+    // A custom rule can name several values or tokens of one declaration.
+    const key = `${f.line}:${f.column} ${f.ruleId} ${f.ruleId.startsWith("dsaf/") ? "" : f.message}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    f.message = f.message.replace(/\s{2,}/g, " ");
     findings[kept++] = f;
   }
   findings.length = kept;
@@ -27072,8 +27073,8 @@ function dropRepeatedFindings(findings, fromIdx) {
 // Floor phase 5b driver: HTML/JSX string style attributes (style="...") and css="..." attributes.
 function scanInlineStyleAttrsFloor(styleScan) {
   const { checkCssDeclsFloor, checkJsPropFloor, checkJsPropWithExpr, extractJsStyleExprValues, extractJsStyleValuesUnwrapped, findBal, hasCssWord, hasStyleWord, inlineStyleAttrRe, isRealOpenTagAttrPos, markupOpts, noopSafeFocus, scanCssStringLiteralFloor, stripInlineAttrCssCommentsPreservingLines } = styleScan;
-  const isTemplated = isHtmlPath(styleScan.filePath);
-  if (hasStyleWord) for (const am of styleScan.nonStyleClean.matchAll(inlineStyleAttrRe)) for (const rawVal of isTemplated ? styleAlternatives(am[1] ?? am[2]) : [am[1] ?? am[2]]) {
+  if (hasStyleWord) for (const am of styleScan.nonStyleClean.matchAll(inlineStyleAttrRe)) {
+    const rawVal = isHtmlPath(styleScan.filePath) ? blankStyleValueTags(am[1] ?? am[2]) : am[1] ?? am[2];
     if (!isRealOpenTagAttrPos(am.index)) continue;
     const qChar = am[1] !== undefined ? '"' : "'";
     const valStart = am.index + am[0].indexOf(qChar) + 1;
@@ -28399,45 +28400,28 @@ function scanCssMotionAndPartReflex(ctx) {
   }
 }
 
-// Markup phase (Floor and Reflex): wave-1 Tailwind/markup attribute checks and the static a11y checks (rule modules
-// and inline a11y rules). Records on ctx whether the a11y scan followed local imports.
-function scanMarkupWave1AndA11y(ctx) {
-  const { allowJsxForFile, filePath, findings, includeFloor, includeReflex, isStyle, markupCtx, nonStyleClean, options, seenCursorOffsets, seenFocusOffsets, tailwindSpans, unknownByRule } = ctx;
-  let { followedImports } = ctx;
-  if (!isStyle) {
-    scanMarkupTwAttrWave1({
-      nonStyleClean,
-      markupCtx,
-      tailwindSpans,
-      allowJsxForFile,
-      filePath,
-      findings,
-      includeFloor,
-      includeReflex,
-      seenCursorOffsets,
-      seenFocusOffsets,
-    });
-    if ((includeFloor || includeReflex) && markupCtx && markupCtx.openTags.length > 0) {
-      const a11yFindings = columnTracked([]);
-      const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? new Set(options.config.locked) : null;
-      followedImports = scanStaticA11yFindings({
-        nonStyleClean,
-        markupCtx,
-        allowJsxForFile,
-        filePath,
-        findings: a11yFindings,
-        fileDir: options.fileDir || null,
-        follow: !options.litProjection, // a Lit projection has lost the script around the template
-        unknown: unknownByRule,
-        mdxRaw: typeof options.mdxRaw === "string" ? options.mdxRaw : null,
-        lockedRules: lockedSet,
-        rawSrc: ctx.raw,
-      });
-      colLastLine = 0;
-      for (const item of a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex))) findings.push(item);
-    }
-  }
-  ctx.followedImports = followedImports;
+// Markup phase (Floor and Reflex): the static a11y checks (rule modules and inline a11y rules). Records on ctx whether the
+// scan followed local imports.
+function scanMarkupA11y(ctx) {
+  const { allowJsxForFile, filePath, findings, includeFloor, includeReflex, isStyle, markupCtx, nonStyleClean, options, unknownByRule } = ctx;
+  if (isStyle || !(includeFloor || includeReflex) || !markupCtx || markupCtx.openTags.length === 0) return;
+  const a11yFindings = columnTracked([]);
+  const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? new Set(options.config.locked) : null;
+  ctx.followedImports = scanStaticA11yFindings({
+    nonStyleClean,
+    markupCtx,
+    allowJsxForFile,
+    filePath,
+    findings: a11yFindings,
+    fileDir: options.fileDir || null,
+    follow: !options.litProjection, // a Lit projection has lost the script around the template
+    unknown: unknownByRule,
+    mdxRaw: typeof options.mdxRaw === "string" ? options.mdxRaw : null,
+    lockedRules: lockedSet,
+    rawSrc: ctx.raw,
+  });
+  colLastLine = 0;
+  for (const item of a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex))) findings.push(item);
 }
 
 // Reflex phase: rule-api declaration visitors over plain JS/TS style objects (see the comment inside).
@@ -28691,29 +28675,25 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   const visit = declarationVisitor({ filePath: rel, findings: found, lineOf: () => 1, sources: isSheet ? ["stylesheet"] : ["style-block"], ruleFilter: (r) => r.meta.source === "custom" });
   if (visit.ruleIds.length === 0) return res;
   const source = readSource(raw, rel, { blankVarDefs: true });
-  const declSrc = blankStyleTemplateTags(source.rendered, rel);
-  const visitAt = (d, base) => {
-    const { line, column } = offsetToLineAndColumn(declSrc, base + d.start);
-    visit({ ...d, line, column: source.columnOf ? source.columnOf(line, column) : column });
-  };
+  const visitAt = (d, base) => visit({ ...d, ...offsetToLineAndColumn(source.rendered, base + d.start) });
   if (isSheet) {
-    for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: false })) visitAt(d, 0);
+    for (const d of extractStylesheetDeclarations(source.rendered, { styleBlocks: false })) visitAt(d, 0);
   } else {
-    const markupOpts = {
-      filePath: isMdx ? `${rel}.astro` : rel,
-      isMarkupSfc: true,
-      braceExprs: !/\.(?:html?|vue)$/i.test(rel),
-      mustacheExprs: /\.vue$/i.test(rel),
-      isAstro: isMdx || /\.astro$/i.test(rel),
-    };
-    const cleanSrc = stripCommentsPreservingLines(declSrc, markupOpts);
-    for (const blk of extractRealStyleBlocks(cleanSrc, null, markupOpts)) {
-      for (const d of extractStylesheetDeclarations(declSrc.slice(blk.bodyStart, blk.bodyEnd))) visitAt({ ...d, source: "style-block" }, blk.bodyStart);
+    const markupOpts = markupFileOptions(rel);
+    const texts = templateAlternatives(stripCommentsPreservingLines(source.rendered, markupOpts), rel);
+    for (const text of texts.map((s) => blankStyleTemplateTags(s, rel))) {
+      for (const blk of extractRealStyleBlocks(text, null, markupOpts)) {
+        for (const d of extractStylesheetDeclarations((isHtmlPath(rel) ? text : source.rendered).slice(blk.bodyStart, blk.bodyEnd))) visitAt({ ...d, source: "style-block" }, blk.bodyStart);
+      }
     }
+    if (texts.length > 1) dropRepeatedFindings(found);
   }
   if (found.length === 0) return res;
-  for (const f of found) f.message = source.restoreNames(f.message);
-  const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config, onOff: options.onOff });
+  for (const f of found) {
+    source.restoreNames(f);
+    if (source.columnOf) f.column = source.columnOf(f.line, f.column);
+  }
+  const applied = applyIgnores(found, source.text, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config, onOff: options.onOff });
   const own = new Set(visit.ruleIds);
   // A dsaf-ignore this pass waived or rejected is not unused, although the main scan (which lists the custom rule as
   // evaluated but saw no stylesheet finding for it) reported it so; its rejection notice is kept, as in `dsaf check`.

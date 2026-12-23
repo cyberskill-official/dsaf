@@ -30,7 +30,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { isDsafOutput } from "./config.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
-import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, markupFileOptions, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
 import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
 
@@ -1334,13 +1334,7 @@ function withoutComments(raw, file) {
   if (STYLE_FILE_RE.test(file) || /\.less$/i.test(file)) return stripCommentsPreservingLines(raw, { filePath: file, allowJsx: false, isCssOnly: true });
   if (/\.(?:[cm]?ts|[cm]js)$/i.test(file)) return stripCommentsPreservingLines(raw, { filePath: file, allowJsx: false });
   if (!/\.(?:[jt]sx|js|vue|svelte|astro|mdx|html?)$/i.test(file)) return raw;
-  return stripCommentsPreservingLines(raw, {
-    filePath: file,
-    isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/i.test(file),
-    braceExprs: !/\.(?:html?|vue)$/i.test(file),
-    mustacheExprs: /\.vue$/i.test(file),
-    isAstro: /\.(?:astro|mdx)$/i.test(file),
-  });
+  return stripCommentsPreservingLines(raw, markupFileOptions(file));
 }
 
 const TS_FILE_RE = /\.[cm]?tsx?$/i;

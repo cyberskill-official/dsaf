@@ -21,7 +21,7 @@ import {
   evaluateCvdPaletteDistinctness,
   rgbHexString,
 } from "./audit-runtime.mjs";
-import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, templateConditionRanges, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, templateAlternatives, templateConditionRanges, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { CSS_WIDE_KEYWORD_RE, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
@@ -88,6 +88,7 @@ import {
   maskCssQuotedStringsPreservingLines,
   maskCssUrlsPreservingLines,
   mergeSortedSpans,
+  markupFileOptions,
   maskMarkupProsePreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
@@ -115,7 +116,7 @@ import { cliUsage } from "./command-manifest.mjs";
 // `.less` is read through its SCSS projection (projectLessAsScss), `.pcss`/`.postcss` as CSS.
 const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
 const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
-const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".mdx", ".html", ".htm"]);
+export const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".mdx", ".html", ".htm"]);
 
 // Custom properties that a stylesheet outside the scanned tree defines or reads: those of the libraries in
 // LIBRARY_VAR_RE, plus the config's `externalVarPrefixes`, which scanTarget sets.
@@ -9098,8 +9099,15 @@ export function stripThemePrefixCompound(sel) {
 }
 
 const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
-/** `origin`: the line and column of the first character of `rawCssText` in its file. */
-function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource = "stylesheet") {
+/**
+ * `origin`: the line and column of the first character of `rawCssText` in its file. `seen`: the places and texts read before,
+ * for a text that is read in each of its template alternatives.
+ */
+function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource = "stylesheet", seen = null) {
+  const isRepeat = (pos, text) => {
+    const key = `${pos.line}:${pos.column} ${text}`;
+    return Boolean(seen) && (seen.has(key) || !seen.add(key));
+  };
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   const topRuleFrame = declSource === "css-template" ? { kind: "rule", depth: 0 } : null;
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
@@ -9213,7 +9221,7 @@ function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource 
             : parentDepth + localDepth
           : localDepth;
       if (effDepth > maxDepth) maxDepth = effDepth;
-      if (hasId || effDepth >= 4) {
+      if ((hasId || effDepth >= 4) && !isRepeat(posOf(headerOffset), shown)) {
         acc.specificitySpikes.push({
           file: rel,
           ...posOf(headerOffset),
@@ -9238,6 +9246,7 @@ function analyzeCssCensusChunk(rawCssText, rel, origin, isScss, acc, declSource 
     if (!val || CSS_WIDE_KEYWORD_RE.test(val)) return;
     const propLow = prop.toLowerCase();
     const pos = posOf(declOffset);
+    if (isRepeat(pos, `${propLow}:${rawVal}`)) return;
     if (acc.declarations && (acc.declFilter === null || acc.declFilter?.has(propLow))) {
       const declRec = {
         file: rel,
@@ -9964,20 +9973,11 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     if (typeof raw !== "string") continue;
     const lower = cf.toLowerCase();
     const isStyleSheet = twContractStyleFileRe.test(lower);
-    const isMarkupSfc = !isStyleSheet && /\.(?:html?|vue|svelte|astro|mdx)$/i.test(lower);
-    const hasCssRegion = isStyleSheet || (isMarkupSfc && /<style\b/i.test(raw));
+    const markupOpts = isStyleSheet ? null : markupFileOptions(cf);
+    const hasCssRegion = isStyleSheet || (markupOpts.isMarkupSfc && /<style\b/i.test(raw));
     const hasCssSignal = hasCssRegion && (/@(?:plugin|config|utility)\b|@import\b/i.test(raw) || quickRe.test(raw));
     const hasUseSignal = quickRe.test(raw);
     if (!hasCssSignal && !hasUseSignal) continue;
-    const markupOpts = isStyleSheet
-      ? null
-      : {
-          filePath: cf,
-          isMarkupSfc,
-          braceExprs: !/\.(?:html?|vue)$/.test(lower),
-          mustacheExprs: lower.endsWith(".vue"),
-          isAstro: /\.(?:astro|mdx)$/.test(lower),
-        };
     let commentStripped = null;
     const getCommentStripped = () => {
       if (commentStripped !== null) return commentStripped;
@@ -11326,23 +11326,13 @@ export function scanTarget(targetPath, options = {}) {
     }
     const lowerCf = cf.toLowerCase();
     const isStyle = STYLE_SHEET_FILE_RE.test(lowerCf);
-    const markupOpts = isStyle
-      ? null
-      : {
-          filePath: rel,
-          isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/i.test(lowerCf),
-          braceExprs: !/\.(?:html?|vue)$/i.test(lowerCf),
-          mustacheExprs: /\.vue$/i.test(lowerCf),
-          isAstro: /\.(?:astro|mdx)$/i.test(lowerCf),
-        };
+    const markupOpts = isStyle ? null : markupFileOptions(rel);
     const allowJsxFile = !isStyle && !markupOpts?.isMarkupSfc && !isNonJsxPath(rel);
     const hasCommentHint = isStyle
       ? raw.includes("/*") || (/\.(?:scss|less)$/.test(lowerCf) && raw.includes("//"))
       : raw.includes("/*") || raw.includes("//") || raw.includes("<!--");
-    const commentFreeRaw = blankStyleTemplateTags(
-      hasCommentHint ? stripCommentsPreservingLines(source.rendered, isStyle ? { filePath: rel, allowJsx: false, isCssOnly: true } : markupOpts || {}) : source.rendered,
-      cf
-    );
+    const commentFree = hasCommentHint ? stripCommentsPreservingLines(source.rendered, isStyle ? { filePath: rel, allowJsx: false, isCssOnly: true } : markupOpts || {}) : source.rendered;
+    const commentFreeRaw = blankStyleTemplateTags(commentFree, cf);
     // A definition between `{% if %}` and `{% endif %}` is not always there. The tags themselves are gone from commentFreeRaw.
     const conditionRanges = /\{%|\{\{|<[%?]/.test(raw) && (isStyle || /\.html?$/.test(lowerCf)) ? templateConditionRanges(source.rendered) : lessGuards;
     const isConditionalAt = (offset) => conditionRanges.some(([from, to]) => offset >= from && offset < to);
@@ -11451,6 +11441,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasStyleTagHint) {
+        let styleTexts = null;
         for (const [style, blk] of extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts).entries()) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
@@ -11461,14 +11452,16 @@ export function scanTarget(targetPath, options = {}) {
           const defText = blk.isScoped && /\.vue$/i.test(rel) ? `<style scoped>{${cleanBlkTxt}}` : cleanBlkTxt;
           extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel, style, isLimited: isLimitedStyle(commentFreeRaw, blk), ...(isConditionalStyle(commentFreeRaw, blk, rel) ? { isConditional: true } : {}) }, (at) => isConditionalAt(blk.bodyStart + at) || interpolated.some(([from, to]) => (rawStarts?.[at] ?? at) >= from && (rawStarts?.[at] ?? at) < to));
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
-            analyzeCssCensusChunk(
-              cleanBlkTxt,
-              rel,
-              offsetToLineAndColumn(commentFreeRaw, blk.bodyStart),
-              false,
-              cssCensusAcc,
-              "style-block"
-            );
+            const texts = (styleTexts ??= templateAlternatives(commentFree, cf));
+            const origin = offsetToLineAndColumn(commentFreeRaw, blk.bodyStart);
+            if (texts.length === 1) analyzeCssCensusChunk(cleanBlkTxt, rel, origin, false, cssCensusAcc, "style-block");
+            else {
+              const seen = new Set();
+              for (const text of texts) {
+                const oneWay = cleanStyleBlockTextPreservingLines(blankStyleTemplateTags(text, cf).slice(blk.bodyStart, blk.bodyEnd), blk.isJsxStyle);
+                analyzeCssCensusChunk(oneWay, rel, origin, false, cssCensusAcc, "style-block", seen);
+              }
+            }
           }
           const maskedStyleInner = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanBlkTxt), usedVars);
           for (const m of maskedStyleInner.matchAll(CSS_PROP_DEF_RE)) {
@@ -13247,6 +13240,9 @@ export function scanTarget(targetPath, options = {}) {
   cssCensusAcc.declarations.length = 0;
   pushZIndexSpikeNotes();
 
+  const absByRel = new Map(c5Files.map((cf) => [st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf), cf]));
+  const absOfRel = (rel) => absByRel.get(rel) || null;
+
   // Token fix marker (token-fix.mjs): computed here, where the token match is, so `dsaf check` and `dsaf fix` agree.
   annotateTokenFixes({
     fileRecords,
@@ -13255,11 +13251,7 @@ export function scanTarget(targetPath, options = {}) {
     cssVarDefMeta,
     target: targetRoot,
     themePrefixed: themeFacts.has("prefix"),
-    absOfRel: (() => {
-      const m = new Map();
-      for (const cf of c5Files) m.set(st.isDirectory() ? slashPath(relative(resolved, cf)) : basename(cf), cf);
-      return (rel) => m.get(rel) || null;
-    })(),
+    absOfRel,
     readCodeText,
   });
 
@@ -13280,6 +13272,12 @@ export function scanTarget(targetPath, options = {}) {
       config: options.config,
       onOff: options.onOff,
     });
+    // A `<style lang="less">` was read as SCSS; its names go back to Less spelling.
+    const named = /\.(?:vue|svelte|astro)$/i.test(rec.rel) ? [...ignored.active, ...ignored.waived].filter((f) => /\$|#\{/.test(f.message ?? "")) : [];
+    if (named.length > 0 && absOfRel(rec.rel)) {
+      const { restoreNames } = readSource(readCodeText(absOfRel(rec.rel)), rec.rel);
+      named.forEach(restoreNames);
+    }
     // The column belongs to the text the scan read (projectSourceForms), so it does not go into the report.
     for (const item of [...ignored.active, ...ignored.waived]) delete item.column;
     for (const item of ignored.active) ciActive.push(item);

@@ -40,6 +40,7 @@ import {
   extractRealStyleBlocks,
   findBalancedDelimEndSimple,
   findStyleJsxSingleLineStringSpans,
+  markupFileOptions,
   maskCssUrlsPreservingLines,
   maskRangePreservingLines,
   normalizeJsCssQuoteEscapesPreservingOffsets,
@@ -836,7 +837,7 @@ function cssModuleTest(text, index) {
 }
 
 const elementsOf = (text, file) => {
-  const opts = markupOptsFor(file);
+  const opts = markupFileOptions(file);
   const { nodes } = buildA11yNodeTree({ nonStyleClean: text, markupCtx: scanMarkupContexts(text, opts), allowJsxForFile: !opts.isMarkupSfc, filePath: file, follow: false });
   if (/\.svelte$/i.test(file)) for (const n of nodes) n.hasBraces = true;
   return nodes;
@@ -886,7 +887,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
       blocks.push(...extractCssRuleBlocks(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true }))));
       return;
     }
-    const opts = markupOptsFor(full);
+    const opts = markupFileOptions(full);
     let text = maskCommentPositions(raw, opts);
     if (STYLE_WRITER_RE.test(raw) || STYLE_LIB_RE.test(raw)) scriptStyles.push(...(TEST_FILE_RE.test(rel) ? [] : scriptStylesIn(text, rel)));
     if (/<style\b/i.test(raw)) {
@@ -953,7 +954,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
     // A class name in a string of a script: a constant, `cva()`, `querySelector(".card")`.
     if (outside === text) {
       const chars = text.split("");
-      for (const t of scanMarkupContexts(text, markupOptsFor(full))?.openTags || []) maskRangePreservingLines(chars, t.start, t.end);
+      for (const t of scanMarkupContexts(text, markupFileOptions(full))?.openTags || []) maskRangePreservingLines(chars, t.start, t.end);
       outside = chars.join("");
     }
     for (const m of outside.matchAll(/(["'])((?:\\.|(?!\1)[^\\\n])*)\1|`([^`]*)`/g)) {
@@ -2918,13 +2919,6 @@ const memo = (make) => {
   let value;
   return () => (value ??= make());
 };
-const markupOptsFor = (absFile) => ({
-  filePath: absFile,
-  isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(absFile),
-  braceExprs: !/\.(?:html?|vue)$/i.test(absFile),
-  mustacheExprs: /\.vue$/i.test(absFile),
-  isAstro: /\.astro$/i.test(absFile),
-});
 
 const EDITED_STYLE_LANGS = ["css", "scss", "postcss", "pcss"];
 const styleLangOf = (raw, blk, markupOpts) => (blk.isJsxStyle || blk.isDangerousHtml ? "css" : extractStyleOpenTagLang(raw.slice(blk.openStart, blk.openEnd), markupOpts));
@@ -3141,7 +3135,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const raw = decodedRaw;
   const ext = extname(absFile).toLowerCase();
   const isStyle = ext === ".css" || ext === ".scss" || ext === ".pcss" || ext === ".postcss";
-  const markupOpts = isStyle ? null : markupOptsFor(absFile);
+  const markupOpts = isStyle ? null : markupFileOptions(absFile);
   const cleanComments = maskCommentPositions(raw, isStyle ? { filePath: absFile, allowJsx: false, isCssOnly: true } : markupOpts || {});
 
   // Less and MDX are checked through a projection (Less as SCSS, MDX as Astro markup) but never edited.

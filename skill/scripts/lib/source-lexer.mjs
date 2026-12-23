@@ -1890,9 +1890,18 @@ export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComment
   return scanJsRegexBodyMemoized(s, idx, allowJsx, false)?.end ?? -1;
 }
 
+/**
+ * How a markup file is read, from its name: the one list of the file types with markup outside a script. Every scan and every
+ * reader of comments asks here. MDX is read as Astro. For any other file `isMarkupSfc` is false.
+ */
+export function markupFileOptions(filePath) {
+  const { fp, isAstroPath, isMarkupSfc, braceExprs, mustacheExprs } = resolveMarkupSfcFlags({ filePath });
+  return { filePath: fp, isMarkupSfc, braceExprs, mustacheExprs, isAstro: isAstroPath };
+}
+
 function resolveMarkupSfcFlags(options = {}) {
   const fp = String(options?.filePath || "");
-  const isAstroPath = /\.astro$/i.test(fp);
+  const isAstroPath = /\.(?:astro|mdx)$/i.test(fp);
   const isSveltePath = /\.svelte$/i.test(fp);
   const isVuePath = /\.vue$/i.test(fp);
   const isHtmlPath = /\.html?$/i.test(fp);
@@ -10911,11 +10920,26 @@ function hasArrowAfterReturnType(str, startAfterRp) {
 }
 
 /**
- * Any tag of a server template: `{% %}`, `{{ }}`, `<% %>`, `<? ?>`, with whatever is in it (`%`, `>`, braces, quotes). A tag
- * ends before the next opener of its kind, so a text of openers without an end is read once.
+ * Any tag of a server template: `{% %}`, `{{ }}`, `{{{ }}}`, `<% %>`, `<? ?>`, with whatever is in it (`%`, `>`, braces,
+ * quotes). The one place that knows where a tag ends: at the end of its own kind that is not in a string or in the braces of
+ * an object, so the `}` of a rule after `{{ end }}` stays (`.a{ {{ if .A }}color:red{{ end }}}`), and so does the `{` before
+ * a tag. A tag ends before the next opener of its kind, so a text of openers without an end is read once.
  */
-export const TEMPLATE_TAG_RE =
-  /\{%(?:(?!%\}|\{%)[\s\S])*%\}|\{\{(?:(?!\}\}|\{\{)[\s\S])*\}\}\}?|<%(?:(?!%>|<%)[\s\S])*%>|<\?(?!xml)(?:(?!\?>|<\?)[\s\S])*\?>/gi;
+export const TEMPLATE_TAG_RE = (() => {
+  // A string on one line without `<` or `>`: an odd quote does not take the text up to the next one.
+  const string = /(?<!\w)(?:"(?:[^"\\<>\n]|\\.)*"|'(?:[^'\\<>\n]|\\.)*')/.source;
+  const object = `\\{(?:${string}|[^{}<>\\n"']|\\{[^{}<>\\n]*\\})*\\}`;
+  const inside = (part, end) => `(?:${part}|(?!${part}|${end})[\\s\\S])*`;
+  return new RegExp(
+    [
+      `\\{%${inside(string, "%\\}|\\{%")}%\\}`,
+      `\\{\\{\\{${inside(string, "\\}\\}|\\{\\{")}\\}\\}\\}`,
+      `\\{\\{(?!\\{)${inside(`${string}|${object}`, "\\}\\}|\\{\\{")}\\}\\}`,
+      /<%(?:(?!%>|<%)[\s\S])*%>|<\?(?!xml)(?:(?!\?>|<\?)[\s\S])*\?>/.source,
+    ].join("|"),
+    "gi"
+  );
+})();
 const SERVER_TAG_RE = /<([%?])(?:(?!\1>|<\1)[\s\S])*\1>/y;
 /** The end of the PHP or ERB tag (`<?php … ?>`, `<%= … %>`) that starts at `at`, or -1. */
 export function serverTagEnd(s, at) {
@@ -12330,4 +12354,111 @@ export function scanStaticImportsLinear(code, { allowSideEffect = false } = {}) 
     if (p >= s.length) scanUntil = s.length;
   }
   return out;
+}
+
+// Comments of PHP (string or comment, up to the `?>`), and of the code in a `<% %>` tag. `?>` ends a `//` comment, not a `/*` one.
+const PHP_PART_RE = /"(?:(?!\?>)[^"\\]|\\.)*"|'(?:(?!\?>)[^'\\]|\\.)*'|\/\*[\s\S]*?(?:\*\/|$)|(?:\/\/|#(?!\[))(?:(?!\?>)[^\n])*|\?>/g;
+export const CODE_PART_RE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\/|(?:\/\/|#(?!\{))[^\n]*/g;
+/**
+ * The one place that knows the comments of the template languages written in `.html` files. Nothing in them is rendered and
+ * they write nothing, so blankTemplateEngineComments takes them out before any rule reads the file, and a waiver can stand in one:
+ * - `{# #}`, `{% comment %} {% endcomment %}`, `{% # %}` (Jinja, Django, Nunjucks, Twig, Liquid), `{* *}` (Smarty)
+ * - `{{! }}`, `{{!-- --}}` (Handlebars, Mustache), `{{/* }}` (Go), `{{-- --}}` (Blade)
+ * - `<%# %>` (ERB, EJS), `<%-- --%>` (JSP), `<#-- -->` (FreeMarker), `@* *@` (Razor)
+ * - the comments inside `<?php ?>` and `<% %>` code.
+ * Some openers can be something else: `{#` CSS nesting, `{{!open}}` a negated Angular or Vue expression, `{*` a JS generator.
+ * Those count with a space or words after them, or when they hold a tag. Inside a `<style>` or `<script>` a comment ends in the
+ * same element, and minified code has the same characters (`@media print{#nav{…}}`, `if(a){{!b&&c()}}`).
+ */
+export function templateCommentSpans(raw) {
+  const src = String(raw || "");
+  if (!/\{[{%#*]|<[%?]|<#--|@\*/.test(src)) return [];
+  const hasTags = /\{%[-+~]?\s*[a-z]/i.test(src) && src.includes("%}");
+  const spans = [];
+  const code = []; // bodies of <style> and <script>, in order
+  const codeOpenRe = /<(style|script)\b[^<>]*>/gi;
+  for (let m = codeOpenRe.exec(src); m; m = codeOpenRe.exec(src)) {
+    const closeRe = new RegExp(`</${m[1]}`, "gi");
+    closeRe.lastIndex = codeOpenRe.lastIndex;
+    const end = closeRe.exec(src)?.index ?? src.length;
+    code.push([codeOpenRe.lastIndex, end]);
+    codeOpenRe.lastIndex = end;
+  }
+  const collect = (open, closeOf, isComment = () => true) => {
+    const nextClose = new Map(); // close text -> its next place, so that openers without one do not search again
+    let c = 0;
+    for (let i = src.indexOf(open); i !== -1; ) {
+      while (c < code.length && code[c][1] <= i) c++;
+      const inCode = c < code.length && code[c][0] <= i;
+      let end = -1;
+      let close = "";
+      for (const text of [closeOf(i)].flat()) {
+        let at = nextClose.get(text) ?? -2;
+        if (at !== -1 && at < i + open.length) nextClose.set(text, (at = src.indexOf(text, i + open.length)));
+        if (at !== -1 && (end === -1 || at < end)) [end, close] = [at, text];
+      }
+      if (end !== -1 && !(inCode && end > code[c][1]) && isComment(src.slice(i, end), inCode)) {
+        const stop = close === "*/" ? src.indexOf("}}", end) + 2 : end + close.length;
+        spans.push([i, stop]);
+        i = src.indexOf(open, stop);
+      } else i = src.indexOf(open, i + open.length);
+    }
+  };
+  const holdsTag = (text) => /<[a-zA-Z]/.test(text);
+  for (const open of ["{{!", "{{~!"]) {
+    collect(open, (i) => (src.startsWith("--", i + open.length) ? ["--}}", "--~}}"] : "}}"), (text, inCode) => {
+      const body = text.slice(open.length);
+      return inCode ? /^(?:--|\s)/.test(body) || !/[{}]/.test(body) : /^(?:--|\s|\w+\s+(?!in\b|instanceof\b)\w)/.test(body) || holdsTag(body);
+    });
+  }
+  collect("{{--", () => "--}}", (text, inCode) => /^\{\{--\s/.test(text) || (!inCode && (holdsTag(text) || !/[{}]/.test(text.slice(2)))));
+  for (const open of ["{{/*", "{{- /*"]) collect(open, () => "*/", (text) => /^\*\/\s*-?\}\}/.test(src.slice(src.indexOf("*/", src.indexOf(text)))));
+  collect("{#", () => "#}", (text, inCode) => (inCode ? hasTags && (/^\{#[\s-]/.test(text) || !/[{}]/.test(text.slice(2))) : hasTags || /^\{#[-+~]?\s/.test(text) || holdsTag(text)));
+  collect("{*", () => "*}", (text, inCode) => !inCode && (/^\{\*[\s*]/.test(text) || holdsTag(text)));
+  collect("<%--", () => "--%>");
+  for (const open of ["<%#", "<%-#"]) collect(open, () => "%>");
+  collect("<#--", () => "-->");
+  collect("@*", () => "*@", (text, inCode) => !inCode);
+  collect("{%", () => "%}", (text) => /^\{%[-+~]?\s*#/.test(text));
+  if (hasTags) {
+    const openRe = /\{%[-+~]?\s*comment\b[^%]*%\}/g;
+    const closeRe = /\{%[-+~]?\s*endcomment\s*[-+~]?%\}/g;
+    for (let m = openRe.exec(src); m; m = openRe.exec(src)) {
+      closeRe.lastIndex = openRe.lastIndex;
+      const c = closeRe.exec(src);
+      if (!c) break;
+      spans.push([m.index, c.index + c[0].length]);
+      openRe.lastIndex = c.index + c[0].length;
+    }
+  }
+  for (let i = src.indexOf("<?"); i !== -1; i = src.indexOf("<?", i)) {
+    i += 2;
+    if (!/^(?:php\b|=|\s)/i.test(src.slice(i, i + 4))) continue; // `<?xml`, or `a<?b` in a script
+    PHP_PART_RE.lastIndex = i;
+    for (let m = PHP_PART_RE.exec(src); ; m = PHP_PART_RE.exec(src)) {
+      if (!m) i = src.length; // no comment and no end in the rest of the file
+      if (!m) break;
+      i = PHP_PART_RE.lastIndex;
+      if (m[0] === "?>") break;
+      if (/^[/#]/.test(m[0])) spans.push([m.index, i]);
+    }
+  }
+  for (const tag of src.matchAll(/<%(?!#|--)(?:(?!%>|<%)[\s\S])*%>/g)) {
+    for (const m of tag[0].slice(2, -2).matchAll(CODE_PART_RE)) if (/^[/#]/.test(m[0])) spans.push([tag.index + 2 + m.index, tag.index + 2 + m.index + m[0].length]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  let last = 0;
+  return spans.filter(([a, b]) => a >= last && (last = b));
+}
+
+/** The text without the comments of a template engine; offsets and lines are kept. */
+export function blankTemplateEngineComments(raw) {
+  const src = String(raw || "");
+  let out = "";
+  let at = 0;
+  for (const [a, b] of templateCommentSpans(src)) {
+    out += src.slice(at, a) + src.slice(a, b).replace(/[^\n]/g, " ");
+    at = b;
+  }
+  return out + src.slice(at);
 }

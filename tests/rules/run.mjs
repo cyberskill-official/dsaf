@@ -38,7 +38,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, extname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cases as a11yTable } from "./a11y-table.mjs";
@@ -46,9 +46,9 @@ import { cases as a11yTable } from "./a11y-table.mjs";
 process.env.DSAF_PROFILE = "strict";
 process.env.DSAF_TEST_TODAY = "2026-06-15";
 const HERE = dirname(fileURLToPath(import.meta.url));
-const { checkFile, discoverRepoHookContext, scanUiContent } = await import("../../skill/scripts/dsaf-hook.mjs");
+const { UI_EXTS, checkFile, discoverRepoHookContext, scanUiContent } = await import("../../skill/scripts/dsaf-hook.mjs");
 const { RULE_CATALOG } = await import("../../skill/scripts/ci-report.mjs");
-const { scanTarget } = await import("../../skill/scripts/audit-tokens.mjs");
+const { CODE_EXTS, scanTarget } = await import("../../skill/scripts/audit-tokens.mjs");
 const { auditDesignMd } = await import("../../skill/scripts/audit-design-md.mjs");
 const craft = await import("../../skill/scripts/audit-craft-slop.mjs");
 const { audit } = await import("../../skill/scripts/index.mjs");
@@ -344,9 +344,13 @@ test("R14-checker-32: the file scan and the token scan report the same places", 
     "map.less": map,
     ...Object.fromEntries(["vue", "svelte", "astro"].map((ext) => [`map.${ext}`, `<b>x</b>\n<style lang="less">\n${map}\n</style>`])),
     "indented.vue": '<template><b>x</b></template>\n<style lang="sass">\n.a\n  color: #123456\n  width: var(--old)\n</style>\n<style lang="stylus">\n.a\n  color #123456\n  width var(--old)\n</style>',
+    "prose.mdx": '# Hi, it\'s here\n\n{/* dsaf-ignore dsaf/hardcoded-color -- legacy brand page, ticket ABC-123 */}\n<b style={{ color: \'#123456\' }}>x</b>\n\n<b className="p-[3px]">x</b> {/* dsaf-ignore dsaf/tailwind-arbitrary -- legacy brand page, ticket ABC-123 */}\n\n<style>{`\n/* dsaf-ignore dsaf/hardcoded-color -- legacy brand page, ticket ABC-123 */\n.a { color: #123456 }\n.b { color: #654321 }\n`}</style>',
     "quotes.svelte": "<b style={'color: #123456'} class={'p-[3px]'} style:color={'#123456'}>x</b>",
     "tags.html": '<b style="color: {% if a %}#111111{% else %}var(--old){% endif %}; width: <%= a ? \'var(--old)\' : \'3px\' %>">x</b>\n<style>\n.a { color: {% if a %}#111111{% else %}#222222{% endif %}; {% if b %}width: var(--old){% endif %} }\n{% if c %}\n.b, .c{{ d }} { margin-left: 3px !important }\n{% endif %}\n</style>',
   };
+  // Every file type that both scans read; one of them left out below fails the test.
+  const types = new Set([...UI_EXTS].filter((ext) => CODE_EXTS.has(ext)).map((ext) => ext.slice(1)));
+  const compared = new Set();
   const root = mkdtempSync(join(tmpdir(), "dsaf-agree-"));
   const seen = { hook: new Set(), check: new Set() };
   const results = [];
@@ -354,6 +358,7 @@ test("R14-checker-32: the file scan and the token scan report the same places", 
   const compare = (name, text, from) => {
     const dir = join(root, String(n++));
     mkdirSync(dir);
+    compared.add(extname(name).slice(1));
     const file = join(dir, name);
     writeFileSync(file, text);
     const options = { tier: "all", profile: "strict", config: { path: join(root, "dsaf.config.json"), rules: {}, customRules } };
@@ -372,19 +377,23 @@ test("R14-checker-32: the file scan and the token scan report the same places", 
       for (const kind of ["valid", "invalid"]) {
         const dir = join(HERE, rule, kind);
         for (const name of existsSync(dir) ? readdirSync(dir) : []) {
-          const ext = /\.(css|scss|less|pcss|html|vue|svelte|astro|[jt]sx)$/.exec(name)?.[1];
-          if (!ext) continue;
+          const ext = extname(name).slice(1);
+          if (!types.has(ext)) continue;
           const text = readFileSync(join(dir, name), "utf8");
           const from = `${rule}/${kind}/${name}`;
           compare(name, text, from);
           // The same source in the other forms that readSource() knows, for the rules of both scans.
           if (!/^(?:hardcoded-color|important-override|tailwind-arbitrary|waiver-.*)$/.test(rule)) continue;
           if (/^(?:css|scss|less)$/.test(ext)) compare("a.vue", `<template><b>x</b></template>\n<style${ext === "css" ? "" : ` lang="${ext}"`}>\n${text}\n</style>`, `${from} in a Vue file`);
+          if (ext === "css") for (const as of ["pcss", "postcss"]) compare(`a.${as}`, text, `${from} as .${as}`);
+          if (ext === "css") compare("a.mdx", `# Hi\n\n<style>{\`\n${text.replace(/[\\`$]/g, "\\$&")}\n\`}</style>`, `${from} in an MDX file`);
+          if (ext === "html") compare("a.htm", text, `${from} as .htm`);
           if (ext === "css") compare("a.html", `<b>x</b>\n<style>\n{% if a %}\n${text}\n{% endif %}\n</style>`, `${from} in a template condition`);
           if (ext === "html") compare("a.html", `{% comment %}\n${text}\n{% endcomment %}`, `${from} in a template comment`);
         }
       }
     }
+    assert.deepEqual([...types].filter((ext) => !compared.has(ext)), [], "file types without a case");
     const both = [...seen.hook].filter((id) => seen.check.has(id)).sort();
     assert.deepEqual(both, ["custom/declaration", "custom/token", "dsaf/hardcoded-color", "dsaf/important-override", "dsaf/tailwind-arbitrary", "dsaf/waiver-malformed", "dsaf/waiver-reason-weak"]);
     const places = (list) => list.filter((f) => both.includes(f.ruleId)).map((f) => `${f.ruleId}:${f.line}${f.isWaived ? " waived" : ""}`).sort();
@@ -393,7 +402,8 @@ test("R14-checker-32: the file scan and the token scan report the same places", 
     const at = (name) => places(results.find((r) => r.from === name).found.hook);
     for (const name of ["comments.html", "blocks.vue", "keywords.css"]) assert.deepEqual(at(name), [], name);
     for (const name of ["map.vue", "map.svelte", "map.astro"]) assert.deepEqual(at(name), at("map.less").map((p) => p.replace(/\d+$/, (l) => Number(l) + 2)), name);
-    assert.deepEqual(at("tags.html"), ["custom/declaration:3", "custom/declaration:3", "custom/declaration:5", "custom/token:1", "custom/token:3", "dsaf/hardcoded-color:1", "dsaf/hardcoded-color:3", "dsaf/hardcoded-color:3", "dsaf/important-override:5"]);
+    assert.deepEqual(at("prose.mdx").filter((p) => p.startsWith("dsaf/")), ["dsaf/hardcoded-color:10 waived", "dsaf/hardcoded-color:11", "dsaf/hardcoded-color:4 waived", "dsaf/tailwind-arbitrary:6 waived"]);
+    assert.deepEqual(at("tags.html"), ["custom/declaration:3", "custom/declaration:3", "custom/declaration:3", "custom/declaration:5", "custom/token:1", "custom/token:3", "dsaf/hardcoded-color:1", "dsaf/hardcoded-color:3", "dsaf/hardcoded-color:3", "dsaf/important-override:5"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

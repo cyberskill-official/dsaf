@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
-import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
+import { findLineCommentStartOnLine, findStyleCloseRaw, findSvgBlockRanges, hardcodedColorExemption, stripCommentsPreservingLines, TEMPLATE_TAG_RE } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
@@ -15163,6 +15163,158 @@ export function runSelfTest({
         const source = "const a = html`<b class=\"p-2\">x</b>`;\n".repeat(n);
         return () => scanUiContent(source, "a.ts", { tier: "all" });
       }, 500, 4000);
+    }
+  });
+  section("r14-checker-37", () => {
+    // R14-checker-37: one expression knows where a template tag ends: `}}` before the `}` of a rule, `}}}` only after `{{{`,
+    // and not in a string or in an object of the tag.
+    {
+      const tags = (text) => text.match(TEMPLATE_TAG_RE) ?? [];
+      for (const [text, ...expected] of [
+        ["a{ {{ if .A }}b:c{{ end }}}", "{{ if .A }}", "{{ end }}"],
+        [".a{{{ if .A }}b:c{{ end }}}", "{{ if .A }}", "{{ end }}"],
+        ["{{{ a }}}}", "{{{ a }}}"],
+        ["{{ {'a': {'b': 1}} | f }}}", "{{ {'a': {'b': 1}} | f }}"],
+        ["{{ a ? '}}' : \"{\" }}}", "{{ a ? '}}' : \"{\" }}"],
+        ["{% if a == '%}' %}}", "{% if a == '%}' %}"],
+        ["{{~ a ~}}}{%- b -%}}<%= c %>}<?= d ?>}", "{{~ a ~}}", "{%- b -%}", "<%= c %>", "<?= d ?>"],
+        ["{{ don't }} {{ won't }}", "{{ don't }}", "{{ won't }}"],
+        ["{{ a {{ b }}", "{{ b }}"],
+      ]) {
+        assert.deepEqual(tags(text), expected, `R14-checker-37 ${text}`);
+      }
+      const page = `<style>.a { width: {% if a == '%}"' %}; /* dsaf-ignore dsaf/hardcoded-color -- partner color, ticket ABC-123 */ color: #123456; background: #654321 } .b { color: #abcdef }</style>`;
+      const { active, waived } = scanUiContent(page, "a.html", { tier: "all" });
+      assert.deepEqual([waived, active].map((list) => list.filter((f) => f.ruleId === "dsaf/hardcoded-color").length), [1, 2], "R14-checker-37 what a waiver covers on a long line");
+      assertGrowth("R14-checker-37 openers without an end", (n) => {
+        const text = ["{{ {a: ", "{{ \" ' ", "{% '", "{{{ ", "{ '"].map((part) => part.repeat(n)).join("");
+        return () => tags(text);
+      }, 4000, 32000);
+    }
+  });
+  section("r14-checker-38", () => {
+    // R14-checker-38: a page with template conditions gives the style findings of the pages that it can give, no more and no
+    // less: pages made at random, with the tags right at the braces, against each way through their conditions.
+    {
+      let seed = 7;
+      const below = (n) => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff, (seed >> 8) % n);
+      const pick = (list) => list[below(list.length)];
+      const syntaxes = [
+        [(c) => `{% if ${c} %}`, "{% else %}", "{% endif %}"],
+        [(c) => `{{#if ${c}}}`, "{{else}}", "{{/if}}"],
+        [(c) => `{{ if .${c} }}`, "{{ else }}", "{{ end }}"],
+        [(c) => `<% if ${c} %>`, "<% else %>", "<% end %>"],
+        [(c) => `<?php if ($${c}): ?>`, "<?php else: ?>", "<?php endif; ?>"],
+      ];
+      const parts = {
+        decl: ["outline: none; ", "outline: 2px solid var(--f); ", "box-shadow: 0 0 0 2px var(--f); ", "width: 100vw; ", "transition: all .2s; ", "color: #123456; ", "color: var(--c); "],
+        class: ["outline-none ", "focus-visible:ring-2 ", "focus-visible:outline-2 ", "transition-all ", "p-[3px] ", "w-[100vw] ", "p-2 "],
+      };
+      const branch = (make, depth) => ({ condition: pick(["a", "b", "c"]), yes: make(depth - 1), no: below(2) ? make(depth - 1) : null });
+      const list = (kind) => (depth) => Array.from({ length: 1 + below(3) }, () => (depth > 0 && below(3) === 0 ? branch(list(kind), depth) : pick(parts[kind])));
+      const rules = (depth) => Array.from({ length: 1 + below(3) }, () => (depth > 0 && below(3) === 0 ? [branch(rules, depth)] : [`\n${pick([".b", ".b:focus", ".b:focus-visible", ".c .b"])}{`, ...list("decl")(1), "}"])).flat();
+      const blank = (text) => text.replace(/[^\n]/g, " ");
+      const write = (nodes, [open, or, end], answers) =>
+        nodes.map((node) => {
+          if (typeof node === "string") return node;
+          const own = (text) => (answers ? blank(text) : text);
+          const side = (children, isTaken) => (answers && !isTaken ? blank(write(children, [open, or, end])) : write(children, [open, or, end], answers));
+          const is = answers?.[node.condition];
+          return own(open(node.condition)) + side(node.yes, is) + (node.no ? own(or) + side(node.no, !is) : "") + own(end);
+        }).join("");
+      const found = (text) => scanUiContent(text, "a.html", { tier: "all", dsCss: false }).active.filter((f) => !f.ruleId.includes("a11y")).map((f) => `${f.line}:${f.column} ${f.ruleId}`);
+      for (let k = 0; k < 150; k++) {
+        const syntax = pick(syntaxes);
+        const [nodes, page] = [
+          [rules(1), (text) => `<style>${text}</style><button class="b">x</button>`],
+          [list("decl")(2), (text) => `<button style="${text}">x</button>`],
+          [list("class")(2), (text) => `<button class="${text}">x</button>`],
+        ][k % 3];
+        const ways = Array.from({ length: 8 }, (_, bits) => found(page(write(nodes, syntax, { a: bits & 1, b: bits & 2, c: bits & 4 }))));
+        const source = page(write(nodes, syntax));
+        assert.deepEqual([...new Set(found(source))].sort(), [...new Set(ways.flat())].sort(), `R14-checker-38 ${source}`);
+      }
+    }
+  });
+  section("r14-checker-39", () => {
+    // R14-checker-39: no rule sees two branches together: class lists, whole attributes, strings that a tag writes, and the
+    // custom rules, whose messages hold text of the file.
+    {
+      const naked = (attrs) => scanUiContent(`<button ${attrs}>x</button>`, "a.html", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      for (const [attrs, expected] of [
+        ['class="{% if a %}outline-none{% else %}focus-visible:ring-2{% endif %}"', true],
+        ['class="{% if a %}outline-none focus-visible:ring-2{% else %}p-2{% endif %}"', false],
+        ['class="outline-none {% if a %}focus-visible:ring-2{% else %}focus-visible:ring-4{% endif %}"', false],
+        ["class=\"{{ 'outline-none' if a else 'focus-visible:ring-2' }}\"", true],
+        ['{% if a %}class="outline-none"{% else %}class="focus-visible:ring-2"{% endif %}', true],
+        ['class="{% if a %}outline-none{% endif %} {% if a %}focus-visible:ring-2{% endif %}"', false],
+        ['class="{% if a %}outline-none{% endif %} {% if not a %}focus-visible:ring-2{% endif %}"', true],
+        ['style="outline: {% if a %}auto{% endif %}"', false],
+      ]) {
+        assert.equal(naked(attrs), expected, `R14-checker-39 ${attrs}`);
+      }
+      const ring = ".b:focus { {% if a %}box-shadow: 0 0 0 2px var(--r){% endif %} }\n{% if not a %}.b:focus-visible { box-shadow: 0 0 0 2px var(--r) }{% endif %}";
+      assert.match(scanUiContent(`<style>${ring}</style>`, "a.html", { tier: "all" }).active.map((f) => f.ruleId).join(), /focus-outline-keyboard-only/, "R14-checker-39 a Reflex rule");
+      const dir = mkdtempSync(join(tmpdir(), "dsaf-ways-"));
+      try {
+        const file = join(dir, "a.html");
+        writeFileSync(file, `<style>
+.a { margin-left: {% if c %}0{% else %}auto{% endif %}; }
+.b { width: {% if c %}30px{% else %}50%{% endif %}; }
+.c { margin-left: {{ 'auto' if c else '0' }}; }
+.d { color: {% if c %}#123456{% else %}var(--x){% endif %}; }
+.e { width: {% if c %}1px{% else %}2px{% endif %}; }
+</style>`);
+        const config = {
+          path: join(dir, "dsaf.config.json"),
+          customRules: [
+            { id: "custom/margin", level: "warn", message: "m", declaration: { property: ["margin-left"], valueNot: ["0", "auto", "var(--*)"] } },
+            { id: "custom/width", level: "warn", message: "w", declaration: { property: ["width"], value: ["*px"] } },
+            { id: "custom/color", level: "warn", message: "c", declaration: { property: ["color"], requireToken: true } },
+          ],
+        };
+        const { active } = checkFile(file, { tier: "all", config, stylesheetCustomRules: true });
+        assert.deepEqual(active.filter((f) => f.ruleId.startsWith("custom/")).map((f) => `${f.line} ${/`(.+?)`/.exec(f.message)[1]}`), ["3 width: 30px", "5 color: #123456", "6 width: 1px", "6 width: 2px"], "R14-checker-39 custom rules");
+      } finally {
+        syncCustomRules(null);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+  section("r14-checker-40", () => {
+    // R14-checker-40: the names of a message are in the spelling of the block that the finding stands in.
+    {
+      const config = { path: join(tmpdir(), "dsaf.config.json"), customRules: [{ id: "custom/old", level: "warn", message: "m", token: { name: ["$old"] } }] };
+      const dir = mkdtempSync(join(tmpdir(), "dsaf-names-"));
+      try {
+        const file = join(dir, "a.vue");
+        writeFileSync(file, '<template><b>x</b></template>\n<style lang="less">\n@old: red;\n.a { color: @old; }\n</style>\n<style lang="scss">\n.b { color: $old; }\n</style>\n');
+        const { active } = checkFile(file, { tier: "all", config, stylesheetCustomRules: true });
+        assert.deepEqual(active.filter((f) => f.ruleId === "custom/old").map((f) => `${f.line} ${/`(.+?)`/.exec(f.message)[1]}`), ["4 @old", "7 $old"], "R14-checker-40");
+      } finally {
+        syncCustomRules(null);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+  section("r14-checker-41", () => {
+    // R14-checker-41: a waiver in a comment of a template engine is one, with the rules of a waiver in an HTML comment.
+    {
+      const waiver = "dsaf-ignore dsaf/tailwind-arbitrary -- the partner sent this exact size";
+      const scan = (text) => {
+        const { active, waived } = scanUiContent(text, "a.html", { tier: "all", reportUnusedIgnores: true });
+        return [...waived.map((f) => `waived ${f.ruleId}`), ...active.filter((f) => /tailwind-arbitrary|ignore|waiver/.test(f.ruleId)).map((f) => f.ruleId)].join();
+      };
+      const forms = ["{# X #}", "{#- X -#}", "{% comment %}X{% endcomment %}", "{% # X %}", "{* X *}", "{{! X }}", "{{!-- X --}}", "{{~!-- X --~}}", "{{/* X */}}", "{{- /* X */ -}}", "{{-- X --}}", "<%# X %>", "<%-- X --%>", "<#-- X -->", "@* X *@", "<?php /* X */ ?>", "<?php // X ?>", "<% // X %>"];
+      const pages = [(c) => `<main>\n${c}\n<p class="p-[3px]">x</p></main>`, (c) => `<main>\n<p class="p-[3px]">x</p> ${c}\n</main>`, (c) => `<main>\n${c}\n<b>x</b></main>`];
+      for (const page of pages) {
+        for (const text of [waiver, "dsaf-ignore", "dsaf-ignore dsaf/tailwind-arbitrary -- todo"]) {
+          const expected = scan(page(`<!-- ${text} -->`));
+          assert.match(expected, /waived|dsaf\//, "R14-checker-41 the control");
+          for (const form of forms) assert.equal(scan(page(form.replace("X", text))), expected, `R14-checker-41 ${page(form.replace("X", text))}`);
+        }
+      }
+      assert.equal(scan(`<!-- {# ${waiver} #} -->\n<p class="p-[3px]">x</p>`), "dsaf/tailwind-arbitrary", "R14-checker-41 commented out");
     }
   });
 

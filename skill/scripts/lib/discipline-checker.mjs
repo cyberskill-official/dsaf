@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { detectVendoredFiles, fileKindOf } from "../ci-report.mjs";
-import { extractImportantStyleSurfacePreservingLines, findSvgBlockRanges, hasSortedSpanAt, maskRangePreservingLines, mergeSortedSpans, scanMarkupContexts, stripCommentsPreservingLines } from "./source-lexer.mjs";
+import { extractImportantStyleSurfacePreservingLines, findSvgBlockRanges, hasSortedSpanAt, markupFileOptions, maskRangePreservingLines, mergeSortedSpans, scanMarkupContexts, stripCommentsPreservingLines } from "./source-lexer.mjs";
 import { collectUiFiles, decodeSourceBytes, projectMdxAsAstro, scanUiContent } from "../dsaf-hook.mjs";
 import { escCtl } from "../term-safe.mjs";
 
@@ -42,14 +42,7 @@ function countLiteralColors(raw, rel) {
   const counts = { svg: 0, swatch: 0 };
   const ext = extname(rel).toLowerCase();
   if (/^\.(?:css|scss|less|pcss|postcss)$/.test(ext) || !raw.includes("#")) return counts;
-  const filePath = ext === ".mdx" ? `${rel}.astro` : rel;
-  const opts = {
-    filePath,
-    isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(filePath),
-    braceExprs: !/\.(?:html?|vue)$/i.test(filePath),
-    mustacheExprs: ext === ".vue",
-    isAstro: /\.astro$/i.test(filePath),
-  };
+  const opts = markupFileOptions(rel);
   let text = blankMatches(stripCommentsPreservingLines(ext === ".mdx" ? projectMdxAsAstro(raw) : raw, opts), LINK_HEX_RE);
   if (CHECK_TAILWIND) text = blankMatches(text, TW_BRACKET_HEX_RE);
   if (!text.includes("#")) return counts;

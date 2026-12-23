@@ -30,7 +30,7 @@ const CHECKER_REPLACEMENTS = {
   "dsaf-hook.mjs": Object.fromEntries([
     // Scan phases that report other rules only.
     ...emptyFunctions(
-      "checkCssBlocksWave1", "scanCssMotionAndPartReflex", "scanMarkupWave1AndA11y", "scanJsObjectDeclarationsReflex", "scanTwSurfaceWave1",
+      "checkCssBlocksWave1", "scanCssMotionAndPartReflex", "scanMarkupTwAttrWave1", "scanMarkupA11y", "scanJsObjectDeclarationsReflex", "scanTwSurfaceWave1",
       "scanImeKeydownFindings", "scanClassNameClobberFindings", "scanComponentColorOverrideFindings", "scanPhysicalStylePropsForRtl",
       "createCssDeclsFloorChecker", "collectTwThemeColorNames"
     ),

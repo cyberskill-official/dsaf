@@ -17,7 +17,7 @@ import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { attachCustomCatalog, buildCatalog, catalogEntryOf, customCatalogEntryOf } from "./rule-registry.mjs";
 import { applyConfigRules, ignoreMatcher, isAncestorBase, loadConfig, lockSourcesOf } from "./config.mjs";
 import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, writeFileAtomicSafe, slashPath } from "./lib/fs-safe.mjs";
-import { advanceTemplateEscapeInsideQuote, advanceTemplateEscapeOutsideQuote, computeJsOuterStringSpans, extractStyledAttrsStyleValueSpans, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findRawNonJsxStyleSpans, findStyleJsxCssStringSpans, findStyleJsxTemplateRanges, findTemplateBlockCommentEnd, findTemplateLineCommentEnd, hasJsxScriptTag, hasSortedSpanAt, htmlCommentCloseAt, isCtrlParenAt, isNonCallHelperDecl, isNonJsxTypeScriptPath, isTemplateCssLineCommentStart, isValidJsObjKeyPos, maskRangePreservingLines, mergeSortedSpans, normalizeJsCssQuoteEscapesWithMap, offsetToLine, quotedEscLen, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, skipTemplateCssUnquotedUrl, skipTsGenericArgsInSrc, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
+import { advanceTemplateEscapeInsideQuote, advanceTemplateEscapeOutsideQuote, computeJsOuterStringSpans, extractStyledAttrsStyleValueSpans, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findRawNonJsxStyleSpans, findStyleJsxCssStringSpans, findStyleJsxTemplateRanges, findTemplateBlockCommentEnd, findTemplateLineCommentEnd, hasJsxScriptTag, hasSortedSpanAt, htmlCommentCloseAt, isCtrlParenAt, isNonCallHelperDecl, isNonJsxTypeScriptPath, isTemplateCssLineCommentStart, isValidJsObjKeyPos, markupFileOptions, maskRangePreservingLines, mergeSortedSpans, normalizeJsCssQuoteEscapesWithMap, offsetToLine, quotedEscLen, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, skipTemplateCssUnquotedUrl, skipTsGenericArgsInSrc, stripCommentsPreservingLines, TEMPLATE_TAG_RE, templateCommentSpans } from "./lib/source-lexer.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1674,16 +1674,17 @@ export function isBoilerplateReason(reason) {
   return new Set(trimmed.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")).size < 4;
 }
 
+// The delimiters of the comments that templateCommentSpans finds.
+const TEMPLATE_COMMENT_OPEN_RE = /^(?:\{\{~?!(?:--)?|\{\{--|\{\{(?:- )?\/\*|\{#[-+~]?|\{\*|<%--|<%-?#|<#--|@\*|\{%[-+~]?\s*(?:#|comment\b[^%]*%\})|\/\*|\/\/|#)/;
+const TEMPLATE_COMMENT_CLOSE_RE = /(?:--~?\}\}|\*\/\s*-?\}\}|\}\}|[-+~]?#\}|\*\}|--%>|-?%>|-->|\*@|\{%[-+~]?\s*endcomment\s*[-+~]?%\}|[-+~]?%\}|\*\/)$/;
+
 /** How the comments of a file are read, by its extension. */
 function commentScanOptions(filePathStr, options) {
   const lowerFp = filePathStr.toLowerCase();
   const isCssOnlyFile = /\.(?:css|scss|sass|less|pcss|postcss)$/i.test(lowerFp);
-  const sfcScanOpts = /\.(?:html?|htm)$/i.test(lowerFp)
-    ? { isMarkupSfc: true, braceExprs: false, filePath: filePathStr }
-    : /\.vue$/i.test(lowerFp)
-    ? { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: filePathStr }
-    : /\.(?:svelte|astro)$/i.test(lowerFp)
-    ? { isMarkupSfc: true, braceExprs: true, filePath: filePathStr }
+  const markupOpts = markupFileOptions(filePathStr);
+  const sfcScanOpts = markupOpts.isMarkupSfc
+    ? markupOpts
     : isCssOnlyFile
     ? { allowJsx: false, filePath: filePathStr }
     : {
@@ -1708,12 +1709,26 @@ export function parseInlineIgnores(raw, options = {}) {
   const { lowerFp, isCssOnlyFile, sfcScanOpts } = commentScanOptions(filePathStr, options);
   const { cleaned, tokens } = scanCommentsPreservingLines(s, true, false, sfcScanOpts);
   const allTokens = [...(tokens || [])];
-  const seenStarts = new Set(allTokens.map((t) => t.start));
   const cleanChars = cleaned.split("");
+  if (/\.html?$/i.test(filePathStr) && s.includes("dsaf-ignore")) {
+    // A comment of a template engine holds a waiver as an HTML comment does.
+    const known = tokens.map((t) => [t.start, t.end]);
+    for (const [start, end] of templateCommentSpans(s)) {
+      if (hasSortedSpanAt(known, start)) continue;
+      const body = s.slice(start, end).replace(TEMPLATE_COMMENT_OPEN_RE, "").replace(TEMPLATE_COMMENT_CLOSE_RE, "").trim();
+      allTokens.push({ kind: "html", text: `<!-- ${body} -->`, start, end });
+      maskRangePreservingLines(cleanChars, start, end);
+    }
+    // `<?php /* … */ ?>` with nothing else in it is a comment too.
+    for (const m of cleanChars.join("").matchAll(/<\?(?:php\b|=)?\s*\?>|<%[-=]?\s*-?%>/gi)) maskRangePreservingLines(cleanChars, m.index, m.index + m[0].length);
+  }
+  const seenStarts = new Set(allTokens.map((t) => t.start));
   const parsedMarkupCtx = isCssOnlyFile ? null : (options?.markupCtx || scanMarkupContexts(cleaned, sfcScanOpts));
+  // A `<style>` of an MDX file is JSX: its text is `{`…`}`. (The file scan reads `a.mdx` as `a.mdx.astro`.)
+  const styleScanOpts = /\.mdx(?:\.astro)?$/i.test(filePathStr) ? { ...sfcScanOpts, isMarkupSfc: false } : sfcScanOpts;
   const tplRanges = isCssOnlyFile
     ? []
-    : [...findCssInJsTemplateRanges(cleaned, parsedMarkupCtx, sfcScanOpts), ...findStyleJsxTemplateRanges(cleaned, parsedMarkupCtx, sfcScanOpts)];
+    : [...findCssInJsTemplateRanges(cleaned, parsedMarkupCtx, sfcScanOpts), ...findStyleJsxTemplateRanges(cleaned, parsedMarkupCtx, styleScanOpts)];
   const seenTplStarts = new Set(tplRanges.map((tr) => tr.contentStart));
   const cssStrRanges = [];
   const seenStrStarts = new Set();
@@ -1728,7 +1743,7 @@ export function parseInlineIgnores(raw, options = {}) {
     cssStrRanges.push({ start, end, isSvelte, isJsString });
   };
   if (!isCssOnlyFile) {
-    for (const sr of findStyleJsxCssStringSpans(cleaned, parsedMarkupCtx, sfcScanOpts)) {
+    for (const sr of findStyleJsxCssStringSpans(cleaned, parsedMarkupCtx, styleScanOpts)) {
       addStrRange(sr.start, sr.end, { isSvelte: false, isJsString: true });
     }
   }
@@ -1927,7 +1942,7 @@ export function parseInlineIgnores(raw, options = {}) {
     const isHtmlOrVue = /\.(?:html?|htm|vue)$/i.test(lowerFp);
     const isVueFile = /\.vue$/i.test(lowerFp) || Boolean(sfcScanOpts.mustacheExprs);
     const isSvelteFile =
-      /\.svelte$/i.test(lowerFp) || (Boolean(sfcScanOpts.isMarkupSfc) && Boolean(sfcScanOpts.braceExprs) && !/\.astro$/i.test(lowerFp));
+      /\.svelte$/i.test(lowerFp) || (Boolean(sfcScanOpts.isMarkupSfc) && Boolean(sfcScanOpts.braceExprs) && !sfcScanOpts.isAstro);
     const styleAttrRe = isHtmlOrVue
       ? /(?<=[\s}"'/])style\s*=\s*/gi
       : isSvelteFile
@@ -2688,16 +2703,7 @@ export function eslintA11yDisables(raw, filePath = "") {
   const out = [];
   if (!src.includes("eslint-")) return out;
   const fp = String(filePath || "");
-  const lowerFp = fp.toLowerCase();
-  const scanOpts = /\.(?:html?|htm)$/.test(lowerFp)
-    ? { isMarkupSfc: true, braceExprs: false, filePath: fp }
-    : /\.vue$/.test(lowerFp)
-    ? { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: fp }
-    : /\.(?:svelte|astro)$/.test(lowerFp)
-    ? { isMarkupSfc: true, braceExprs: true, filePath: fp }
-    : /\.(?:css|scss|sass|less)$/.test(lowerFp)
-    ? { allowJsx: false, filePath: fp }
-    : { filePath: fp };
+  const scanOpts = commentScanOptions(fp).sfcScanOpts;
   const { tokens } = scanCommentsPreservingLines(src, true, false, scanOpts);
   if (!tokens || tokens.length === 0) return out;
   const lineStarts = [0];
@@ -2762,7 +2768,7 @@ const LONG_WAIVER_LINE_CHARS = 80;
 const CLASS_OR_STYLE_NAME_RE = /(?:^|[:.[])(?:ng)?(?:[cC]lass(?:Name|:list)?|([sS]tyle))\]?$|[a-z](?:Class(?:Name)?|(Style))\]?$/;
 const CLASS_HELPER_BEFORE_RE = /(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)$/;
 const KEYWORD_BEFORE_RE = /(?:^|[^\w$.])(?:return|case|default|else|typeof|in|of|new|await|yield|void|delete|throw|from|import)$/;
-const TEMPLATE_TAG_ENDS = { "${": "}", "#{": "}", "@{": "}", "{%": "%}", "{{": "}}", "<%": "%>", "<?": "?>" };
+const TEMPLATE_TAG_AT_RE = new RegExp(TEMPLATE_TAG_RE.source, "iy");
 /**
  * Where a declaration, a style object or a class list ends in a source with its comments blanked: at the `;` `{` `}` `<` of
  * the text. What is nested has a scope of its own: a string, a `url(…)`, an interpolation, a template tag, and the value of a
@@ -2791,7 +2797,7 @@ function scanUnitEnds(code, prose = []) {
     top = stack[depth - 1];
   };
   const tokenRe =
-    /\\[\s\S]|(?<=[=(,:!&|?;{}]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[<])+\/|&(?:amp|quot|apos|lt|gt|nbsp|#\w+);|[$#@]\{|\{[%{]|<[%?]|[%?]>|%\}|\}\}|\burl\(\s*["']?|["'`{}();<=,\n]/g;
+    /\\[\s\S]|(?<=[=(,:!&|?;{}]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[<])+\/|&(?:amp|quot|apos|lt|gt|nbsp|#\w+);|[$#@]\{|\{[%{]|<[%?]|\burl\(\s*["']?|["'`{}();<=,\n]/g;
   const nextEntryRe = /,\s*(?:[\w$]+|"[\w-]+"|'[\w-]+')\s*:/y;
   // An expression in a class or style value in quotes; it can hold the same quotes (Svelte, Handlebars).
   const quotedExprRe = /\{[^{}<\n]*(?:\{[^{}<\n]*\}[^{}<\n]*)*\}/y;
@@ -2799,17 +2805,17 @@ function scanUnitEnds(code, prose = []) {
   for (let m = tokenRe.exec(code); m; m = tokenRe.exec(code)) {
     const at = m.index;
     if (m[0][0] === "\\") continue;
-    if (top.kind === "tag" || top.kind === "url") {
-      if (m[0].startsWith(top.close) || (top.kind === "url" && m[0] === "\n")) {
+    if (top.kind === "url") {
+      if (m[0].startsWith(top.close) || m[0] === "\n") {
         // The `)` after the quote of `url("…")` belongs to it.
-        const rest = top.kind === "url" && top.close !== ")" ? /^\s*\)/.exec(code.slice(at + 1, at + 20)) : null;
+        const rest = top.close !== ")" ? /^\s*\)/.exec(code.slice(at + 1, at + 20)) : null;
         tokenRe.lastIndex = at + top.close.length + (rest ? rest[0].length : 0);
         close(stack.length - 1, at);
       } else tokenRe.lastIndex = at + 1;
       continue;
     }
     const inText = top.kind === "text";
-    if (m[0][0] === "&" || m[0] === "%}" || m[0] === "%>" || m[0] === "?>") continue;
+    if (m[0][0] === "&") continue;
     if (m[0][0] === "/") {
       if (inText) tokenRe.lastIndex = at + 1;
       continue;
@@ -2818,11 +2824,16 @@ function scanUnitEnds(code, prose = []) {
       open("url", at, { close: /["']$/.exec(m[0])?.[0] || ")" });
       continue;
     }
+    if (/^[$#@]\{/.test(m[0])) {
+      open("{", at, { interpolation: true });
+      continue;
+    }
     // `style={{ … }}` and `=> {{` are code; any other `{{` is a template tag.
-    const tagEnd = m[0] === "{{" && !inText && /[=>){};]\s*$/.test(before(at, 8)) ? null : TEMPLATE_TAG_ENDS[m[0]];
-    if (tagEnd) {
-      if (tagEnd === "}") open("{", at, { interpolation: true });
-      else open("tag", at, { close: tagEnd });
+    TEMPLATE_TAG_AT_RE.lastIndex = at;
+    if (m[0].length > 1 && !(m[0] === "{{" && !inText && /[=>){};]\s*$/.test(before(at, 8))) && TEMPLATE_TAG_AT_RE.test(code)) {
+      tokenRe.lastIndex = TEMPLATE_TAG_AT_RE.lastIndex;
+      open("tag", at);
+      close(stack.length - 1, TEMPLATE_TAG_AT_RE.lastIndex - 2);
       continue;
     }
     const ch = m[0][0];
