@@ -3983,20 +3983,27 @@ export async function runSelfTest({
               assert.ok((drawnJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-ios-input-zoom" && /'name'/.test(f.message)), "a 12px text field still triggers the iOS zoom finding");
             }
 
-            // R14-runtime-19: the contrast rules of the audit measure the letters in the color in which they are painted, and leave out
-            // those that a ::first-line paints in another one.
+            // R14-runtime-19: the contrast rules of the audit measure the letters in the color in which they are painted: a ::first-line
+            // that has all of the text, a ::placeholder. Text in more than one color, or on a background of a part, is for review.
             {
               const inkHtml = join(scratch, "ink.html");
+              const control = (tag, word, cls) => `<${tag} class="primary ${cls}">${word} hover</${tag}><${tag} disabled class="${cls}">${word} off</${tag}>`;
+              const field = (word, css) => `<input disabled aria-label="${word} hint" placeholder="x" class="${css}">`;
               writeFileSync(
                 inkHtml,
-                '<!doctype html><html lang="en"><head><title>Ink</title><meta name="viewport" content="width=device-width"><style>body{background:#fff;color:#222}button{font-size:20px;min-height:44px;border:2px solid #000;background:#fff}' +
-                  ".low{color:#ddd!important}.line{color:#ddd!important}.line::first-line{color:#222}#fill{color:#222;-webkit-text-fill-color:#ddd}#unfill{color:#ddd;-webkit-text-fill-color:#222}</style></head><body><main>" +
-                  '<h1 class="line">Line title</h1><h1 class="low">Low title</h1><button class="primary line">Line hover</button><button class="primary low">Low hover</button>' +
-                  '<button disabled class="line" id="line">Line off</button><button disabled id="fill">Fill off</button><button disabled id="unfill">Unfill off</button></main></body></html>'
+                '<!doctype html><html lang="en"><head><title>Ink</title><meta name="viewport" content="width=device-width"><style>body{background:#fff;color:#222;margin:0}h1{margin:0;font-size:20px}button,input{font-size:20px;min-height:44px;border:2px solid #000;background:#fff;color:#222}' +
+                  ".low{color:#ddd}.line{color:#ddd}.line::first-line{color:#222}.faint::first-line{color:#ddd}.cap::first-letter{color:#ddd}.back::first-line{background:#ddd}.flex{display:flex}.wrap{width:9em}.above::before{content:'';display:block}" +
+                  ".fill{-webkit-text-fill-color:#ddd}.unfill{color:#ddd;-webkit-text-fill-color:#222}.dark::placeholder{color:#222;opacity:1}.pale::placeholder{color:#222;opacity:.2}.box::placeholder{background:#ddd}</style></head><body><main>" +
+                  '<h1 class="line">Line title</h1><h1 class="low">Low title</h1><h1 class="faint">Faint title</h1><h1 class="cap">Cap title</h1><h1 class="back">Back title</h1><h1 class="faint flex">Flex title</h1><h1 class="faint wrap">Wrap title that is on two lines</h1><h1 class="faint above">Above title</h1>' +
+                  [["Line", "line"], ["Faint", "faint"], ["Cap", "cap"], ["Fill", "fill"], ["Unfill", "unfill"]].map(([word, cls]) => control("button", word, cls)).join("") +
+                  '<button disabled class="faint"><b>Inner off</b></button>' +
+                  field("Dark", "dark") + field("Pale", "pale") + field("Box", "box") + "</main></body></html>"
               );
               const inkJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inkHtml, "--skip-shell-check", "--json"], { encoding: "utf8" }).stdout);
-              const inkSeen = new Set((inkJson.findings || []).filter((f) => /^dsaf\/runtime-(?:disabled-)?contrast$/.test(f.ruleId) && f.engine !== "axe").map((f) => /(?:Line|Low|Fill|Unfill) (?:title|hover|off)/.exec(f.message)?.[0]));
-              assert.deepEqual([...inkSeen].sort(), ["Fill off", "Low hover", "Low title"], "R14-runtime-19");
+              const inkNames = (list) => [...new Set((list || []).filter((f) => /^dsaf\/runtime-(?:disabled-)?contrast$/.test(f.ruleId)).map((f) => /(?:[A-Z][a-z]+) (?:title|hover|off|hint)/.exec(f.message)?.[0]))].sort();
+              assert.deepEqual(inkNames(inkJson.findings), ["Faint hover", "Faint off", "Faint title", "Fill hover", "Fill off", "Low title", "Pale hint"], "R14-runtime-19: findings");
+              assert.deepEqual(inkNames(inkJson.needsReview), ["Above title", "Back title", "Box hint", "Cap hover", "Cap off", "Cap title", "Inner off", "Wrap title"], "R14-runtime-19: for review");
+              assert.ok((inkJson.needsReview || []).some((n) => /Cap title.*::first-letter of <h1> has a color or a background of its own/.test(n.message)), "R14-runtime-19: the reason");
             }
 
             // B4/B5: labelled-control border is advice, disabled label contrast, already-truncated text under text spacing.

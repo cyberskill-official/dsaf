@@ -2842,7 +2842,8 @@ export function collectHtmlFiles(targets) {
   return files;
 }
 
-async function probePixelBehindElements(page) {
+/** Text whose color is not known goes to `undecided`, as `{ label, reason }`. */
+async function probePixelBehindElements(page, undecided = []) {
   const targets = await page.evaluate(withColorKit(() => {
     const DEV_OVERLAY_SEL =
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
@@ -3003,7 +3004,7 @@ async function probePixelBehindElements(page) {
       if (seen.has(el) || idx >= 8) continue;
       if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || el.closest("[inert]") || isHiddenSubtree(el)) continue;
       if (!el.matches("[data-pixel-behind]") && isDisabledEl(el)) continue;
-      const cs = getComputedStyle(el);
+      let cs = getComputedStyle(el);
       const effOp = effectiveOpacity(el);
       if (cs.display === "none" || cs.visibility === "hidden" || effOp === 0) continue;
       if (!hasDirectText(el)) continue;
@@ -3034,18 +3035,26 @@ async function probePixelBehindElements(page) {
         Number.isFinite(tLeft) && tRight > tLeft + 1 && tBottom > tTop + 1
           ? { left: tLeft, top: tTop, right: tRight, bottom: tBottom }
           : r;
+      const label = `${el.tagName.toLowerCase()}("${(el.textContent || "").trim().slice(0, 28)}")`;
+      const letters = colorKit.letterPart(el);
+      if (letters && !letters.line) {
+        seen.add(el);
+        found.push({ label, undecided: letters.reason });
+        continue;
+      }
+      if (letters) cs = letters.line;
       const rawTextFill = (cs.webkitTextFillColor || cs.getPropertyValue("-webkit-text-fill-color") || "").trim();
       const parsedTextFill = rawTextFill ? parseColor(rawTextFill, true) : null;
       if (parsedTextFill && parsedTextFill[3] === 0) continue;
       const fg = (parsedTextFill && parsedTextFill[3] > 0 ? parsedTextFill : null) || parseColor(cs.color);
-      // The letters in a color of their own would also stay in the picture of the background.
-      if (!fg || colorKit.letterPart(el)) continue;
+      if (!fg) continue;
       seen.add(el);
       const token = `uxs-pb-${idx++}`;
       el.setAttribute("data-uxs-pb-id", token);
       found.push({
         token,
-        label: `${el.tagName.toLowerCase()}("${(el.textContent || "").trim().slice(0, 28)}")`,
+        label,
+        lineReason: letters?.reason,
         fg: [fg[0], fg[1], fg[2], fg[3]],
         chain: buildChain(el),
         canvasBase,
@@ -3065,6 +3074,10 @@ async function probePixelBehindElements(page) {
   const results = [];
   try {
     for (const t of targets) {
+      if (t.undecided) {
+        undecided.push({ label: t.label, reason: t.undecided });
+        continue;
+      }
       const sel = `[data-uxs-pb-id="${t.token}"]`;
       await page.evaluate((s) => {
         const findDeep = (selStr, root = document) => {
@@ -3096,7 +3109,10 @@ async function probePixelBehindElements(page) {
       }, sel);
 
       let pngBuf;
+      let isLineHidden = true;
       try {
+        // A ::first-line inherits the transparent fill, unless it sets a fill itself.
+        if (t.lineReason) isLineHidden = (await page.locator(sel).evaluate((el) => getComputedStyle(el, "::first-line").webkitTextFillColor)) === "rgba(0, 0, 0, 0)";
         pngBuf = await page.screenshot({ clip: t.rect });
       } finally {
         await page.evaluate((s) => {
@@ -3146,6 +3162,10 @@ async function probePixelBehindElements(page) {
         }, sel);
       }
 
+      if (!isLineHidden) {
+        undecided.push({ label: t.label, reason: t.lineReason });
+        continue;
+      }
       const decoded = decodePngRgba(pngBuf);
       const rs = [], gs = [], bs = [];
       for (let i = 0; i < decoded.rgba.length; i += 4) {
@@ -3842,7 +3862,8 @@ async function auditShellContract(page, opts = {}) {
   }
 }
 
-async function auditFilledButtonHoverContrast(page) {
+/** Text whose color is not known goes to `undecided`, as `{ text, reason }`. */
+async function auditFilledButtonHoverContrast(page, undecided) {
   const hoverFails = [];
   const savedScroll = await captureScrollPosition(page);
   const btns = await page.$$('button[aria-pressed="true"], [data-primary-cta], button.primary');
@@ -3926,7 +3947,7 @@ async function auditFilledButtonHoverContrast(page) {
     const stepTransMs = Math.max(preHover.restTransMs || 0, hoverTransMs || 0);
     maxReturnWaitMs = Math.max(maxReturnWaitMs, stepTransMs);
     await waitForSettled(page, Math.min(1200, Math.max(180, stepTransMs + 40)));
-    const res = await btn.evaluate(withColorKit((el, restingAlpha) => {
+    const { worst: res, unknown } = await btn.evaluate(withColorKit((el, restingAlpha) => {
       const { parse: parseRgba, over: sourceOver } = colorKit;
       const resolveCanvasBase = () => {
         const rootEl = document.documentElement;
@@ -4007,7 +4028,7 @@ async function auditFilledButtonHoverContrast(page) {
       const cs = getComputedStyle(el);
       const effOp = effectiveOpacity(el);
       const rawBg = parseRgba(cs.backgroundColor);
-      if (effOp === 0 || (restingAlpha < 0.1 && (!rawBg || rawBg.a < 0.1))) return null;
+      if (effOp === 0 || (restingAlpha < 0.1 && (!rawBg || rawBg.a < 0.1))) return {};
       const canvasBase = resolveCanvasBase();
       const textEls = [];
       const seenEls = new Set();
@@ -4022,17 +4043,25 @@ async function auditFilledButtonHoverContrast(page) {
       }
       if (textEls.length === 0) textEls.push(el);
       let worst = null;
+      let unknown = null;
       let worstNorm = Infinity;
       for (const tel of textEls) {
-        const tcs = tel === el ? cs : getComputedStyle(tel);
+        let tcs = tel === el ? cs : getComputedStyle(tel);
         if (tcs.display === "none" || tcs.visibility === "hidden") continue;
         const tEffOp = tel === el ? effOp : effectiveOpacity(tel);
         if (tEffOp === 0) continue;
         const tr = tel.getBoundingClientRect();
         if ((tr.width <= 1 && tr.height <= 1) || (tcs.overflow === "hidden" && (tr.width <= 1 || tr.height <= 1))) continue;
+        const textOf = () => (tel.textContent || el.textContent || "").trim().slice(0, 30);
+        const letters = colorKit.letterPart(tel);
+        if (letters && !letters.line) {
+          unknown = { text: textOf(), reason: letters.reason };
+          continue;
+        }
+        if (letters) tcs = letters.line;
         const rawTextFill = (tcs.webkitTextFillColor || tcs.getPropertyValue("-webkit-text-fill-color") || "").trim();
         const tfg = (rawTextFill && parseRgba(rawTextFill)) || parseRgba(tcs.color);
-        if (!tfg || tfg.a === 0 || colorKit.letterPart(tel)) continue;
+        if (!tfg || tfg.a === 0) continue;
         const chain = buildChain(tel);
         if (hasVisibleComplex(chain, chain.length - 1)) continue;
         const bg = resolveIsolated(chain, canvasBase);
@@ -4046,14 +4075,15 @@ async function auditFilledButtonHoverContrast(page) {
         if (norm < worstNorm) {
           worstNorm = norm;
           worst = {
-            text: (tel.textContent || el.textContent || "").trim().slice(0, 30),
+            text: textOf(),
             ratio: colorKit.floor2(ratio),
             threshold,
           };
         }
       }
-      return worst;
+      return { worst, unknown };
     }), preHover.restingBgAlpha || 0);
+    if (unknown) undecided.push(unknown);
     if (res && res.ratio < res.threshold) hoverFails.push(res);
   }
   } finally {
@@ -4071,7 +4101,7 @@ async function auditFilledButtonHoverContrast(page) {
  * becomes findings with a ruleId, so no page can fail without saying which rule and which element.
  * Returns { findings, needsReview }; `gate: false` axe entries (best-practice) are Reflex and never fail the page.
  */
-export function stateChannelFindings({ state, geom = {}, hoverFails = [], axeViolations = [], axeIncomplete = [] } = {}) {
+export function stateChannelFindings({ state, geom = {}, hoverFails = [], hoverUndecided = [], axeViolations = [], axeIncomplete = [] } = {}) {
   const out = [];
   const lbl = (i) => `${i.tag || "element"}${i.text ? ` "${i.text}"` : ""}`;
   const add = (ruleId, items, msg, tier = "floor") => {
@@ -4139,7 +4169,10 @@ export function stateChannelFindings({ state, geom = {}, hoverFails = [], axeVio
     }))
   );
   for (const i of geom.disabledContrastUndecided || []) {
-    needsReview.push({ ruleId: "dsaf/runtime-disabled-contrast", engine: "dsaf", selector: i.selector, states: [state], message: `${lbl(i)} is disabled over a gradient, image or backdrop filter; its label contrast could not be computed, review manually.` });
+    needsReview.push({ ruleId: "dsaf/runtime-disabled-contrast", engine: "dsaf", selector: i.selector, states: [state], message: `${lbl(i)} is disabled ${i.reason ? `and ${i.reason}` : "over a gradient, image or backdrop filter"}; its label contrast could not be computed, review manually.` });
+  }
+  for (const i of hoverUndecided) {
+    needsReview.push({ ruleId: "dsaf/runtime-contrast", engine: "dsaf", states: [state], message: `${lbl(i)} hover-state text contrast could not be measured: ${i.reason}; review manually.` });
   }
   return { findings: out, needsReview };
 }
@@ -4469,19 +4502,23 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
     // B5: the UA's own disabled colours for a native control, read from a pristine control inside a shadow root
     // (author rules do not reach it). A disabled control that still has them was not styled by the page.
     const uaDisabledPaint = new Map();
-    const uaDisabledPaintOf = (tag) => {
+    const paintOf = (n, part) => {
+      const letters = getComputedStyle(n, part);
+      return `${colorKit.inkOf(letters)}|${part ? [letters.opacity, letters.backgroundColor, letters.backgroundImage] : ""}|${getComputedStyle(n).backgroundColor}`;
+    };
+    const uaDisabledPaintOf = (tag, part) => {
       if (!/^(button|input|select|textarea)$/.test(tag)) return null;
-      if (!uaDisabledPaint.has(tag)) {
+      const key = `${tag}${part || ""}`;
+      if (!uaDisabledPaint.has(key)) {
         const host = document.createElement("div");
         const ref = document.createElement(tag);
         ref.disabled = true;
         host.attachShadow({ mode: "open" }).appendChild(ref);
         document.documentElement.appendChild(host);
-        const rcs = getComputedStyle(ref);
-        uaDisabledPaint.set(tag, `${rcs.color}|${rcs.backgroundColor}`);
+        uaDisabledPaint.set(key, paintOf(ref, part));
         host.remove();
       }
-      return uaDisabledPaint.get(tag);
+      return uaDisabledPaint.get(key);
     };
     const badTransitions = [];
     const buttonShapes = [];
@@ -4809,13 +4846,19 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       } else {
         // B5: disabled controls are exempt from WCAG 1.4.3, but a page-styled label under 3:1 is hard to read at all.
         const tag = el.tagName.toLowerCase();
-        const label = (el.innerText || el.value || "").trim();
-        const ink = colorKit.inkOf(cs);
-        const fg = parseColorToRgba(ink);
-        if (label && fg && fg.a > 0 && `${ink}|${cs.backgroundColor}` !== uaDisabledPaintOf(tag) && !colorKit.letterPart(el)) {
+        const part = el.matches(":placeholder-shown") ? "::placeholder" : null;
+        const label = (part ? el.placeholder : el.innerText || el.value || "").trim();
+        const letters = part ? null : colorKit.letterPart(el);
+        const lcs = letters?.line || getComputedStyle(el, part);
+        const fg = parseColorToRgba(colorKit.inkOf(lcs));
+        if (part && fg) fg.a *= Number.parseFloat(lcs.opacity);
+        if (label && fg && fg.a > 0 && (letters || paintOf(el, part) !== uaDisabledPaintOf(tag, part))) {
           const elChain = buildChain(el);
           const item = { selector: selOf(el), tag, text: shape.label };
-          if (hasVisibleComplex(elChain, elChain.length - 1)) disabledContrastUndecided.push(item);
+          const hasBox = part && (parseColorToRgba(lcs.backgroundColor)?.a > 0 || lcs.backgroundImage !== "none");
+          if (letters && !letters.line) disabledContrastUndecided.push({ ...item, reason: letters.reason });
+          else if (hasBox) disabledContrastUndecided.push({ ...item, reason: `its ${part} has a background of its own` });
+          else if (hasVisibleComplex(elChain, elChain.length - 1)) disabledContrastUndecided.push(item);
           else {
             const cr = ratio(resolveIsolated(elChain, canvasBase, (n) => sourceOver(fg, n.bg)), resolveIsolated(elChain, canvasBase));
             if (cr < 3.0) disabledLowContrast.push({ ...item, ratio: colorKit.floor2(cr) });
@@ -11818,7 +11861,7 @@ export async function inspectElement(page, selector = "", opts = {}) {
         const isFocused = node.matches(":focus");
         const fades = (n, p) => ((c) => Number.parseFloat(c.opacity) < 1 || isSet(c.filter))(getComputedStyle(n, p));
         const letters = colorKit.letterPart(node);
-        if (letters) return `${letters.part} of ${nameOf(letters.of)} has a color or a background of its own`;
+        if (letters) return letters.reason;
         for (const n of chain) {
           if (n.tagName !== "DETAILS" || !CSS.supports("selector(::details-content)") || chain[chain.indexOf(n) - 1] === n.querySelector(":scope > summary")) continue;
           if (paintsBox(getComputedStyle(n, "::details-content")) || hasBorder(getComputedStyle(n, "::details-content")) || fades(n, "::details-content")) return `::details-content of ${nameOf(n)} is behind the text or changes its colors`;
@@ -15171,7 +15214,8 @@ async function main() {
           screenshotDiffDone = true;
         }
 
-        fileRes.pixelBehind = await probePixelBehindElements(page);
+        const contrastUndecided = [];
+        fileRes.pixelBehind = await probePixelBehindElements(page, contrastUndecided);
         if (fileRes.pixelBehind.some((p) => !p.pass)) {
           fileRes.passed = false;
           report.allPassed = false;
@@ -15512,7 +15556,8 @@ async function main() {
           await waitForSettled(page, 150);
 
           const geom = await auditGeometryInventoryAndSlop(page, m.isMobile, effReadOnly);
-          const hoverFails = m.isMobile || effReadOnly || m.action ? [] : await auditFilledButtonHoverContrast(page);
+          const hoverUndecided = [];
+          const hoverFails = m.isMobile || effReadOnly || m.action ? [] : await auditFilledButtonHoverContrast(page, hoverUndecided);
           let axeViolations = [];
           let axeIncomplete = [];
           if (axePath && !skipAxeUntilNav) {
@@ -15611,7 +15656,7 @@ async function main() {
             geom.rtlChecks.passed &&
             hoverFails.length === 0 &&
             axeViolations.every((v) => v.gate === false);
-          const chan = stateChannelFindings({ state: m.name, geom, hoverFails, axeViolations, axeIncomplete });
+          const chan = stateChannelFindings({ state: m.name, geom, hoverFails, hoverUndecided, axeViolations, axeIncomplete });
           for (const item of chan.findings) stateFindings.push(item);
           for (const item of chan.needsReview) stateNeedsReview.push(item);
 
@@ -15870,6 +15915,7 @@ async function main() {
           ...keyboardTrapRes.needsReview.map((n) => ({ ...n, file: fileRes.file })),
           // B7: a gate profile may demote the finding; the state that was not audited still shows up for review.
           ...actionFailures.map((a) => ({ ruleId: "dsaf/runtime-interaction-fail", engine: "dsaf", states: [a.state], message: `${a.message.split(":")[0]}, so its probes did not run.`, file: fileRes.file })),
+          ...contrastUndecided.map((u) => ({ ruleId: "dsaf/runtime-contrast", engine: "dsaf", message: `"${u.label}" text contrast could not be measured: ${u.reason}; review manually.`, file: fileRes.file })),
           ...(fileRes.textSpacingTorture.needsReview || []),
           ...labelInNameRes.needsReview.map((n) => ({ ...n, file: fileRes.file })),
           ...(fileRes.zoom200Resilience.needsReview || []),

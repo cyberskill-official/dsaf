@@ -119,9 +119,12 @@ export function makeColorKit() {
       range.selectNodeContents(t);
       return [...range.getClientRects()].filter((b) => b.width > 0 && b.height > 0);
     });
+  const textsOf = (el) => [...el.childNodes].filter((t) => t.nodeType === 3 && t.data.trim());
   /** Whether text of `el` is in the first line of `n`, or has its first letter: true when not sure. */
   const isFirstIn = (n, el, letter) => {
-    const top = Math.min(...textLines([...el.childNodes].filter((t) => t.nodeType === 3 && t.data.trim())).map((b) => b.top));
+    const texts = textsOf(el);
+    if (!texts.length) return true;
+    const top = Math.min(...textLines(texts).map((b) => b.top));
     const walker = document.createTreeWalker(n, 4); // text nodes
     while (walker.nextNode()) {
       const t = walker.currentNode;
@@ -136,13 +139,33 @@ export function makeColorKit() {
     }
     return true;
   };
-  /** The `::first-line` or `::first-letter` of `el` or of an ancestor that paints text of `el` in its own way: `{ part, of }`, or null. */
+  /** Whether all the text in `el` itself is in its first line, and an opaque color is all that its `::first-line` changes. */
+  const isLineKnown = (el, line) => {
+    const own = getComputedStyle(el);
+    const tops = textLines(textsOf(el)).map((b) => b.top);
+    return (
+      parse(inkOf(line)).a === 1 && parse(line.backgroundColor).a === 0 && /^(?:none|)$/.test(line.backgroundImage || "") &&
+      line.textShadow === own.textShadow && line.webkitTextStrokeWidth === own.webkitTextStrokeWidth && own.writingMode === "horizontal-tb" &&
+      // An element or a ::before above the text can be the first line.
+      [...el.childNodes].find((n) => n.nodeType === 1 || (n.nodeType === 3 && n.data.trim()))?.nodeType === 3 &&
+      /^(?:none|normal|)$/.test(getComputedStyle(el, "::before").content) &&
+      tops.length > 0 && Math.max(...tops) - Math.min(...tops) < 1
+    );
+  };
+  /**
+   * The `::first-line` or `::first-letter` of `el` or of an ancestor that paints text of `el` in its own way, or null:
+   * `{ line, reason }`. `line` is its computed style if that is the style of all the text in `el` itself, else null.
+   */
   const letterPart = (el) => {
+    const parts = [];
     for (let n = el; n?.nodeType === 1; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
-      const part = ["::first-line", "::first-letter"].find((p) => paintsApart(n, p) && isFirstIn(n, el, p === "::first-letter"));
-      if (part) return { part, of: n };
+      if (/^(?:inline|contents|(?:inline-)?(?:flex|grid|table))$/.test(getComputedStyle(n).display)) continue; // these have no such parts
+      for (const p of ["::first-line", "::first-letter"]) if (paintsApart(n, p) && isFirstIn(n, el, p === "::first-letter")) parts.push([p, n]);
     }
-    return null;
+    if (!parts.length) return null;
+    const [[part, of]] = parts;
+    const line = parts.length === 1 && of === el && part === "::first-line" ? getComputedStyle(el, part) : null;
+    return { line: line && isLineKnown(el, line) ? line : null, reason: `${part} of <${of.tagName.toLowerCase()}> has a color or a background of its own` };
   };
 
   return { parse, over, lum, ratio, floor2, toRgb, isWide, linearOf, fromLinear, inkOf, paintsApart, textLines, letterPart };
