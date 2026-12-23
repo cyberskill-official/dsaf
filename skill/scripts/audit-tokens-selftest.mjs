@@ -8082,7 +8082,7 @@ export function runSelfTest({
       const s416Res = collectColorLiteralSites(s416Css, 0, s416Css.length, "css");
       assert.ok(performance.now() - tS416 < budgetMs(5000), "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
       assert.equal(s416Res.sites.length, 6000);
-      assert.equal(s416Res.sites[5999].reason, null);
+      assert.match(s416Res.sites[5999].reason, /^a browser may ignore this value/, "S4-16: no browser reads this value, so no token goes in");
       const s416Ctrl = collectColorLiteralSites(".a { color: darken(#ff0000, 10%); background: color-mix(in srgb, #112233, #445566); }");
       assert.equal(s416Ctrl.sites[0].reason, "argument of darken()", "S4-16 control: unsafe wrapper still blocks token-fix");
       assert.equal(s416Ctrl.sites[1].reason, null, "S4-16 control: safe wrapper still allows token-fix");
@@ -8826,7 +8826,7 @@ export function runSelfTest({
       // Round 10 Audit Fixes: S10-08, S10-18, S10-19
       // S10-08: tokenFixPositionVerdicts stays O(N log N) on 16k single-line & multi-line unique hexes + binary-search ignored spans
       const s1008Hexes = Array.from({ length: 16000 }, (_, i) => `#${(0x100000 + i).toString(16)}`);
-      const s1008SingleCss = `.a { ${s1008Hexes.map((h) => `color: ${h};`).join(" ")} }\n`;
+      const s1008SingleCss = `${s1008Hexes.map((h) => `.a { color: ${h}; }`).join(" ")}\n`;
       const s1008SingleFindings = s1008Hexes.map((h) => ({ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
       const tS1008Single = performance.now();
       const s1008SingleVerdicts = tokenFixPositionVerdicts(s1008SingleCss, "single.css", s1008SingleFindings);
@@ -8839,7 +8839,7 @@ export function runSelfTest({
         assert.equal(s1008SingleCss.slice(v.start, v.end), f.tokenFix.literal);
       }
 
-      const s1008MultiCss = `.a {\n${s1008Hexes.map((h) => `  color: ${h};`).join("\n")}\n}\n`;
+      const s1008MultiCss = `\n${s1008Hexes.map((h) => `.a { color: ${h}; }`).join("\n")}\n`;
       const s1008MultiFindings = s1008Hexes.map((h, i) => ({ line: i + 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
       const tS1008Multi = performance.now();
       const s1008MultiVerdicts = tokenFixPositionVerdicts(s1008MultiCss, "multi.css", s1008MultiFindings);

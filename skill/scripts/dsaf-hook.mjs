@@ -18819,13 +18819,22 @@ function jsxBranchGuards(nd, braces) {
   const from = placeStart(nd);
   const own = braces.at(nd.start) || braces.whole;
   const guards = [...conditionsBefore(braces, own, nd.start)];
+  const outer = (pair) => pair.up || (pair === braces.whole ? null : braces.whole);
   let inner = own;
-  for (let up = inner.up || (inner === braces.whole ? null : braces.whole); up && inner.at > from; up = up.up || (up === braces.whole ? null : braces.whole)) {
-    inner.outerGuards ??= conditionsBefore(braces, up, inner.at);
-    guards.push(...inner.outerGuards);
-    if (guards.length > 80) break;
-    inner = up;
+  // `past` leads over the braces without a condition, so deep code is not walked again for each element.
+  let passed = [];
+  while (inner.at > from && outer(inner)) {
+    if (!inner.past) inner.outerGuards ??= conditionsBefore(braces, outer(inner), inner.at);
+    if (inner.past || inner.outerGuards.length === 0) passed.push(inner);
+    else {
+      guards.push(...inner.outerGuards);
+      for (const pair of passed) pair.past = inner;
+      passed = [];
+      if (guards.length > 80) break;
+    }
+    inner = inner.past ?? outer(inner);
   }
+  for (const pair of passed) pair.past = inner;
   own.logic.at = Math.max(own.logic.at, nd.end, nd.closeEnd);
   return guards.length > 0 ? guards : null;
 }
@@ -19293,7 +19302,7 @@ function checkA11yNodes(a11yScan) {
    * A control that is not written in its label but shown there: `const input = <input/>` with `<label>{input} Name</label>`, a
    * function (`{renderInput()}`), a Svelte snippet, or a component of this file (`<label>Name <Control/></label>`).
    */
-  let shownInLabels = null; // { names: name -> starts of the labels, spans }
+  let shownInLabels = null; // { names: name -> starts of the labels, spans, asValue: element -> it or one around it is a value shown there }
   const isShownInLabel = (nd) => {
     if (!shownInLabels) {
       const names = new Map();
@@ -19318,13 +19327,19 @@ function checkA11yNodes(a11yScan) {
       if (/\{#snippet\s/.test(nonStyleClean)) {
         for (const m of nonStyleClean.matchAll(/\{#snippet\s+([\w$]+)/g)) if (names.has(m[1])) spans.push([m.index, nonStyleClean.indexOf("{/snippet}", m.index)]);
       }
-      shownInLabels = { names, spans };
+      shownInLabels = { names, spans, asValue: new Map() };
     }
-    for (let p = nd; p; p = p.parent) {
+    const { names, spans, asValue } = shownInLabels;
+    const passed = [];
+    let isShown = false;
+    for (let p = nd; p && names.size > 0; p = p.parent) {
       const value = p.valueOf;
-      if (value && shownInLabels.names.get(value.name)?.some((at) => at >= value.from && at < value.to)) return true;
+      isShown = asValue.get(p) ?? Boolean(value && names.get(value.name)?.some((at) => at >= value.from && at < value.to));
+      passed.push(p);
+      if (isShown || asValue.has(p)) break;
     }
-    return shownInLabels.spans.some(([from, to]) => nd.start >= from && nd.start < to);
+    for (const p of passed) asValue.set(p, isShown);
+    return isShown || spans.some(([from, to]) => nd.start >= from && nd.start < to);
   };
   /**
    * A label that a helper, a slot or a function writes beside a control with an `id`: `{{ field.label_tag }}`,
