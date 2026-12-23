@@ -136,7 +136,8 @@ export function parseChangedLines(patchText, binaryOut = null, hunksOut = null) 
  * `entryFor(path)` (not enumerable, like all functions of the result) is the entry that says what happened to the
  * content read at a path: its own, or through links that did not change the one of the file they lead to. It is null for
  * a path that is as it was at the merge base (a tracked file, or a file of a submodule whose pointer did not move), and
- * has lines "all" for one that was not there or was reached another way (git-ignored output, a repointed link).
+ * has lines "all" for one that was not there or was reached another way (git-ignored output, a repointed link). When a
+ * link on the way to `dir` itself is new, repointed or not in git, that is every path.
  * Throws when `dir` is not in a git work tree, the ref is unknown, or no merge base is reachable (shallow clone).
  */
 export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromRef = false } = {}) {
@@ -243,7 +244,10 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
     byFold ??= new Map([...index, ...files.keys()].map((p) => [fold(p), p]));
     return byFold.get(fold(rel)) ?? rel;
   };
+  // Git works in the directory `dir` leads to, and says nothing about the links on the way.
+  const sameTarget = linksAreAsBefore(canonPathSimple(result.repoRoot), rootAbs, mergeBase, `${label} ${ref}`);
   define("entryFor", (relPath) => {
+    if (!sameTarget) return unknown;
     const { links: found, rel: at } = followLinks(rootReal, String(relPath || ""));
     const [rel, links] = [ownName(at), found.map(ownName)];
     if (rel === null || links.some((l) => files.has(l) || !inBase(l))) return unknown;
@@ -300,6 +304,27 @@ function followLinks(rootReal, relPath) {
     at = rootReal;
   }
   return { links, rel: isWithinDirCaseSafe(rootReal, at) ? posixRel(rootReal, at) : null };
+}
+
+/**
+ * Whether the links inside the repository `repo` that `dir` goes through are links of the merge base that lead where they
+ * led. Not so for one git does not track, which for git on Windows is every junction: it lists the files below instead.
+ */
+function linksAreAsBefore(repo, dir, mergeBase, what) {
+  let top = dir; // the first directory on the way that is in the repository
+  for (let at = dir; dirname(at) !== at; at = dirname(at)) if (isWithinDirCaseSafe(repo, canonPathSimple(at))) top = at;
+  const { links, rel } = followLinks(repo, posixRel(repo, join(canonPathSimple(top), relative(top, dir))));
+  if (links.length === 0) return true;
+  if (rel === null) return false;
+  const git = (...args) => {
+    const res = runSafeGit(repo, args, { maxBuffer: 1024 * 1024 * 1024 });
+    if (res.error || res.status !== 0) throw new Error(`${what}: git ${args[0]} failed (${safeErr(res.error || res.stderr)})`);
+    return String(res.stdout).split("\0").filter(Boolean);
+  };
+  const fold = nameFold(repo);
+  const had = new Map(git("ls-tree", "-r", "-z", mergeBase).filter((l) => l.startsWith("120000 ")).map((l) => l.slice(l.indexOf("\t") + 1)).map((p) => [fold(p), p]));
+  const names = links.map((l) => had.get(fold(l)));
+  return names.every(Boolean) && git("diff", "--name-only", "-z", "--no-renames", mergeBase, "--", ...names.map((p) => `:(top,literal)${p}`)).length === 0;
 }
 
 /** The path from one to the other with "/", spelled as git lists it. */

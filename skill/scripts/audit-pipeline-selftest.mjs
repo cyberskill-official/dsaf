@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -3200,9 +3200,9 @@ function selfTestBaseView(root) {
     for (const [rel, text] of Object.entries(files)) mkdirSync(dirname(join(dir, rel)), { recursive: true }), writeFileSync(join(dir, rel), text);
   };
   /** A repository with `files` on main and the result of `change(dir)` committed on the branch pr. */
-  const repoOf = (name, files, change) => {
+  const repoOf = (name, files, change, setup = () => {}) => {
     const dir = join(root, name);
-    write(dir, files);
+    write(dir, files), setup(dir);
     git(dir, "init", "-q", "-b", "main");
     git(dir, "add", "-A"), git(dir, "commit", "-qm", "init"), git(dir, "checkout", "-q", "-b", "pr");
     change(dir);
@@ -3434,13 +3434,33 @@ function selfTestBaseView(root) {
   git(sparse, "sparse-checkout", "set", "a");
   write(sparse, { b: "hi\n" });
   both(sparse, "R14-gate-44 sparse", "dsaf/a11y-image-alt", ["a/x.html:15 pre-existing"]);
-  const linked = repoOf("linked-target", { "package.json": "{}", "real/x.html": page(...LINES, BAD) }, insertFirst("real/x.html"));
-  if (trySymlink("real", join(linked, "app"), "dir")) {
-    for (const [script, ...args] of [["audit-pipeline.mjs", "app"], ["dsaf-hook.mjs", "check", "app"]]) {
-      const res = run(linked, script, [...args, "--json", "--changed-lines", "main"]);
-      assert.equal(res.status, 1, `R14-gate-44 link ${script}: ${res.stderr}`);
-      assert.match(res.stdout, /"scope": ?"changed"/, `R14-gate-44 link ${script}`);
+  // R14-gate-46: every finding of a target gates when a link on the way to it is new (on Windows a junction, which git does
+  // not see), not in git, or leads elsewhere; also those in files the diff does not touch. An unchanged link is no reason.
+  // Git makes the links of a commit, so where it cannot (core.symlinks is false) only the ones made here are tested.
+  const viaLink = (name, target, want, base, change, after = () => {}) => {
+    const files = { "package.json": "{}", "real/sub/x.html": page(...LINES, BAD), "real/sub/same.html": page(BAD), "old/sub/x.html": page("ok") };
+    const dir = repoOf(`link-${name}`, { ...files, ...base.files }, (d) => (insertFirst("real/sub/x.html")(d), change(d)), base.setup);
+    if (after(dir) === false) return;
+    for (const [script, ...args] of [["audit-pipeline.mjs", target], ["dsaf-hook.mjs", "check", target]]) {
+      const res = run(dir, script, [...args, "--json", "--changed-lines", "main"]);
+      const what = `R14-gate-46 ${name} ${script}: exit ${res.status}; ${spawnSync("git", ["-C", join(dir, target), "ls-files", "-cot", "--full-name"], { encoding: "utf8", env }).stdout}${res.stderr}${res.stdout.slice(0, 600)}`;
+      const out = JSON.parse(res.stdout);
+      const got = (out.ciFindings || out.active).filter((f) => f.ruleId === "dsaf/a11y-image-alt").map((f) => `${f.file.split("/").pop()}:${f.line} ${f.scope}`).sort();
+      assert.deepEqual(got, [`same.html:2 ${want}`, `x.html:15 ${want}`], what);
+      assert.equal(res.status, want === "changed" ? 1 : 0, what);
     }
+  };
+  const nop = () => {};
+  const link = (to, at) => (d) => trySymlink(to, join(d, at), "dir");
+  viaLink("new", "app/sub", "changed", {}, nop, link("real", "app"));
+  viaLink("ignored", "app/sub", "changed", { files: { ".gitignore": "app\n" } }, nop, link("real", "app"));
+  if (process.platform !== "win32") {
+    const relink = (to, at) => (d) => (rmSync(join(d, at)), symlinkSync(to, join(d, at)));
+    const first = (to) => ({ setup: (d) => symlinkSync(to, join(d, "app")) });
+    viaLink("committed", "app/sub", "changed", {}, link("real", "app"));
+    viaLink("repointed", "app/sub", "changed", first("old"), relink("real", "app"));
+    viaLink("chain", "app/sub", "changed", { ...first("hop"), files: { ".gitignore": "hop\n" } }, nop, link("real", "hop"));
+    viaLink("unchanged", "app/sub", "pre-existing", first("real"), nop);
   }
 
   // R14-gate-45: a disk that ignores case. A rename of the case alone, and a name on disk whose case is not git's.
