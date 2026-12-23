@@ -74,7 +74,7 @@ export function runSelfTest({
   projectLessAsScss,
   projectLitHtmlTemplates,
   projectMdxAsAstro,
-  runHookStdin,
+  runHookStdin: runHookStdinInBudget,
   scanTwTokensWithOffsets,
   scanUiContent,
   splitShellCommandsAndWords,
@@ -82,6 +82,9 @@ export function runSelfTest({
   splitTwColonSegmentsRaw,
   splitTwTokenParts,
 }) {
+  // The edit-time hook gives a scan 3.5 s, which a busy machine can use up on a one-line file. Only the tests that name a
+  // budget are about it.
+  const runHookStdin = (raw, options) => runHookStdinInBudget(raw, { fileTimeoutMs: 60_000, ...options });
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-hook-test-"));
   process.env.DSAF_CACHE_KEY = "self-test-cache-key"; // keeps the self-test (and the CLIs it spawns) from creating the per-user key file
   process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
