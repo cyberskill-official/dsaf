@@ -5,7 +5,7 @@
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
-import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
+import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, isCustomRuleOf, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
 import { assertConfigRespectsLocks, effectiveConfigHash, EXTERNAL_VAR_PREFIXES_EXPECTED, isExternalVarPrefixList, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
@@ -155,7 +155,7 @@ export function audit(target = ".", options = {}) {
           (k) =>
             (k === "ignores" && Array.isArray(wsCfg.ignores) && wsCfg.ignores.length > 0) ||
             (k === "vendored" && Array.isArray(wsCfg.vendored) && wsCfg.vendored.length > 0) ||
-            ((k === "customRules" || k.startsWith("custom/") || wsCfg.customRules?.some((r) => k === r?.id)) &&
+            ((k === "customRules" || isCustomRuleOf(k, wsCfg)) &&
               Array.isArray(wsCfg.customRules) &&
               wsCfg.customRules.length > 0)
         );

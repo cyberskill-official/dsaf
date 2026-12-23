@@ -1320,7 +1320,7 @@ async function runToolCall(toolName, toolArgs, rootInfo) {
     // label, message or value.
     const result = shapeMcpResult(await executeTool(toolName, toolArgs), maxFindings, {
       capStrings: toolName !== "dsaf_design_md_export",
-      wholeStrings: new Set(Object.entries(RULE_CATALOG).filter(([id]) => !id.startsWith("custom/")).map(([, rule]) => rule.help)),
+      wholeStrings: new Set(Object.values(RULE_CATALOG).filter((rule) => rule.source !== "custom").map((rule) => rule.help)),
     });
     if (format !== "dense") return { text: JSON.stringify(result), isError: false };
     let repoRootHint;

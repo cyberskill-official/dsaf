@@ -8636,15 +8636,18 @@ export function runSelfTest({
   section("locks-and-sarif", () => {
     // C-12 / C-13 / C-14 / C-29: lock propagation, uppercase ruleIds, data: URI encoding, col/empty-code/ERR_INVALID_ARG_VALUE
     {
-      // C-12: locked customRules holds custom/* findings in vendored and story/example files
+      // C-12, R14-release-15: locked customRules holds the findings of the config's custom rules, of any namespace, in
+      // vendored and story/example files.
+      const lockedCustom = { locked: ["customRules"], customRules: [{ id: "custom/no-ml" }, { id: "acme/no-ml" }] };
+      assert.deepEqual(["acme/no-ml", "acme/other", "dsaf/no-ml"].map((ruleId) => vendoredHeldByLock({ ruleId, tier: "reflex" }, { marker: "marker" }, lockedCustom)), [true, false, false]);
       assert.equal(
-        vendoredHeldByLock({ ruleId: "custom/no-ml", tier: "reflex" }, { marker: "marker" }, { locked: ["customRules"] }),
+        vendoredHeldByLock({ ruleId: "custom/no-ml", tier: "reflex" }, { marker: "marker" }, lockedCustom),
         true,
         "C-12: vendoredHeldByLock must enforce locked: ['customRules']"
       );
       const fkCustomRes = applyFileKindDemotion(
         [{ ruleId: "custom/no-ml", tier: "reflex", severity: "warning", file: "Button.stories.tsx", line: 1 }],
-        { config: { locked: ["customRules"] } }
+        { config: lockedCustom }
       );
       assert.equal(fkCustomRes.heldByLock, 1, "C-12: fileKindHeldByLock must enforce locked: ['customRules']");
       assert.equal(fkCustomRes.findings[0].tier, "reflex");

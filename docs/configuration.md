@@ -34,7 +34,7 @@ The output reports `path`, `sources` (every configuration in the inheritance cha
 - Directories above the repository root are never read. Outside a Git repository, only the target directory itself is searched.
 - Pass `--config <file>` on `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, or `dsaf doctor` to specify a file explicitly.
 - Only one discovered `dsaf.config.json` applies; parent files are not merged implicitly unless referenced through `extends`.
-- `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf config`, and repository scans in `dsaf baseline write` / `dsaf baseline prune` (`--findings <file>` uses that precomputed file instead) read `dsaf.config.json`. `dsaf runtime` reads it too, searching upward from `--root-dir` (default: the current directory) or taking `--config <file>`, but uses only `externalVarPrefixes`: pass `--profile` and `--rule-set` on the command line. An invalid file, such as one with an unknown `profile`, stops `dsaf runtime` with exit code `2`.
+- `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf config`, and repository scans in `dsaf baseline write` / `dsaf baseline prune` (`--findings <file>` uses that precomputed file instead) read `dsaf.config.json`. `dsaf runtime` reads it too, searching upward from `--root-dir` (default: the current directory) or taking `--config <file>`, but uses only `externalVarPrefixes` and the rule identifiers in `locked` (with their level in `rules`; [what a lock covers](#what-a-rule-lock-covers)): pass `--profile` and `--rule-set` on the command line. An invalid file, such as one with an unknown `profile`, stops `dsaf runtime` with exit code `2`.
 
 ## Configuration keys
 
@@ -77,13 +77,14 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 Organizations can lock baseline standards in a shared parent configuration:
 
 - Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"defaultIgnores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"`, `"lowerStoryFloor"` or `"externalVarPrefixes"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
-- Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`, so a child may not set a lower one. A gate profile or rule set does not lower a locked rule either ([table](#what-a-rule-lock-covers)).
+- Locking `"customRules"` locks every rule in the `customRules` of the configuration, whatever its namespace, as if `locked` named each identifier. That includes the rules a child adds.
+- Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`, so a child may not set a lower one. A gate profile or rule set does not lower a locked rule either ([table](#what-a-rule-lock-covers)). Write the identifier in full (`dsaf/a11y-image-alt`): as in `rules`, a name that matches no rule is accepted and has no effect.
 
 Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.
 
 ### What a rule lock covers
 
-With a rule identifier in `locked`, a finding of that rule keeps the tier it has under the `strict` profile without a rule-set pin, or the level that the locking configuration sets in `rules`. This holds against the profile and the rule set of the locking configuration too: to lock a rule at `Reflex`, give it the level `"warn"` there. A rule that reports at `Reflex` is not raised to `Floor` by the lock alone; give it the level `"error"` for that.
+With a rule identifier in `locked` (or `customRules`, for a custom rule), a finding of that rule keeps the tier it has under the `strict` profile without a rule-set pin, or the level that the locking configuration sets in `rules`. This holds against the profile and the rule set of the locking configuration too: to lock a rule at `Reflex`, give it the level `"warn"` there. A rule that reports at `Reflex` is not raised to `Floor` by the lock alone; give it the level `"error"` for that.
 
 | Way to lower or drop a finding | Rule locked |
 |---|---|
@@ -276,7 +277,7 @@ When `--finding-baseline` is active and unbaselined Floor or Reflex findings app
 
 ## Action states for `dsaf runtime`
 
-Use `dsaf runtime <target> --actions <file.json>` to verify interactive UI states that only exist after user input (such as open dialogs, expanded dropdown menus, or switched tabs). Schema: `schemas/dsaf-runtime-actions-1.schema.json`. (Actions have no key in `dsaf.config.json`: `dsaf runtime` uses only `externalVarPrefixes` from that file, and an invalid file stops it with exit code `2`.)
+Use `dsaf runtime <target> --actions <file.json>` to verify interactive UI states that only exist after user input (such as open dialogs, expanded dropdown menus, or switched tabs). Schema: `schemas/dsaf-runtime-actions-1.schema.json`. (Actions have no key in `dsaf.config.json`: `dsaf runtime` uses only `externalVarPrefixes` and the locked rule identifiers from that file, and an invalid file stops it with exit code `2`.)
 
 ```json
 {

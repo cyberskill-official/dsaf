@@ -652,15 +652,18 @@ export function ruleIsNewerThan(ruleId, ruleSet, profile = null) {
   return false;
 }
 
+/** Whether `config` defines the rule in `customRules`: the name "customRules" in `locked` then stands for its id. Any namespace can. */
+export const isCustomRuleOf = (normId, config) => Array.isArray(config?.customRules) && config.customRules.some((r) => r?.id === normId);
+
 /**
- * Whether `locked` names the rule, so that no profile and no rule-set pin may lower it: neither those of a config that
+ * Whether `locked` names the rule (by its id, or as one of the locked `customRules`), so that no profile and no rule-set pin may lower it: neither those of a config that
  * extends the locked one, nor a flag, nor DSAF_PROFILE. A level that the config itself gives the rule ("warn", "off")
  * is applied as always (config.mjs applyConfigRules); a config below the lock cannot set one (config.mjs assertLocks).
  */
 export function ruleHeldByLock(ruleId, config) {
   if (!Array.isArray(config?.locked) || config.locked.length === 0 || typeof ruleId !== "string") return false;
   const normId = normalizeRuleId(ruleId);
-  if (!config.locked.includes(ruleId) && !config.locked.includes(normId)) return false;
+  if (!config.locked.includes(ruleId) && !config.locked.includes(normId) && !(config.locked.includes("customRules") && isCustomRuleOf(normId, config))) return false;
   const level = config.rules && Object.prototype.hasOwnProperty.call(config.rules, normId) ? config.rules[normId] : undefined;
   return level !== "warn" && level !== "off";
 }
@@ -940,7 +943,7 @@ export function markVendoredInDiff(vendored, changedLines, { readBaseHead = chan
  * decision too. A config that extends a locked one and adds `gateVendored` to its own `locked` therefore releases
  * nothing, and neither does re-locking the covering setting itself. Unknown sources hold the finding.
  */
-function lockCoveringNames(finding, locked) {
+function lockCoveringNames(finding, config) {
   const rawIds = Array.isArray(finding?.lockedRuleIds) ? finding.lockedRuleIds : [finding?.ruleId];
   const candidateRuleIds = [];
   let hasCustom = false;
@@ -948,17 +951,17 @@ function lockCoveringNames(finding, locked) {
     if (typeof id !== "string" || !id.trim()) continue;
     const norm = normalizeRuleId(id);
     candidateRuleIds.push(id, norm);
-    if (norm.startsWith("custom/")) hasCustom = true;
+    if (isCustomRuleOf(norm, config)) hasCustom = true;
   }
   return [...new Set(["profile", "allowFloorWaivers", ...candidateRuleIds, ...(hasCustom ? ["customRules"] : [])])].filter(
-    (n) => typeof n === "string" && locked.includes(n)
+    (n) => typeof n === "string" && config.locked.includes(n)
   );
 }
 
 export function vendoredHeldByLock(finding, entry, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  const covering = lockCoveringNames(finding, locked);
+  const covering = lockCoveringNames(finding, config);
   if (covering.length === 0) return false;
   const tierLow = String(finding?.tier || "").trim().toLowerCase();
   const decision = entry?.marker === "config" ? "vendored" : tierLow === "floor" ? "trustVendoredMarkers" : "gateVendored";
@@ -1068,7 +1071,7 @@ export function lowerFindingLevel(tier, severity) {
 export function fileKindHeldByLock(finding, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  const covering = lockCoveringNames(finding, locked);
+  const covering = lockCoveringNames(finding, config);
   if (covering.length === 0) return false;
   const tierLow = String(finding?.tier || "").trim().toLowerCase();
   if (tierLow !== "floor" || !locked.includes("lowerStoryFloor")) return true;

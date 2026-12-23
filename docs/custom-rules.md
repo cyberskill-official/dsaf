@@ -48,7 +48,7 @@ Custom rules are not listed in the [Rule Reference](rules-reference.md) and do n
 | `warn` | Reflex | `warning` |
 | `note` | Finish | `note` |
 
-Custom rules are design-system rules. Under `--profile design-system` and `--profile strict`, an `error` rule is reported at Floor and fails the gate. Under the WCAG profiles (`wcag22-aa`, the default, and `wcag21-aa`) it is reported at Reflex with `demotedBy: "profile:wcag22-aa"`, like the built-in design-system rules, so it does not fail the default gate. To make a custom rule gate under every profile, raise it in `rules`: `"rules": { "custom/no-margin-left": "error" }`.
+Custom rules are design-system rules. Under `--profile design-system` and `--profile strict`, an `error` rule is reported at Floor and fails the gate. Under the WCAG profiles (`wcag22-aa`, the default, and `wcag21-aa`) it is reported at Reflex with `demotedBy: "profile:wcag22-aa"`, like the built-in design-system rules, so it does not fail the default gate. To make a custom rule gate under every profile, raise it in `rules` (`"rules": { "custom/no-margin-left": "error" }`) or [lock it](#merging-with-extends-and-locked).
 
 `maturity: "experimental"` marks a rule that is still being tuned: it fails a gate only under `--profile strict`. A `ruleSet` pin never demotes a custom rule.
 
@@ -132,7 +132,7 @@ The token matcher finds `var(--x)` in declarations and style blocks, Tailwind ar
 
 Custom rules from `extends` parents are merged before the child's own rules. A child rule with the same `id` replaces the parent's rule; any other rule is added. Order follows first definition.
 
-An organisation config can protect its rules with `locked`. `"locked": ["customRules"]` locks every custom rule the config defines; `"locked": ["acme/icon-name"]` locks one. A child that redefines a locked rule with a different definition fails with exit code `2` (`custom rule "acme/icon-name" is locked by ... and cannot be redefined`); repeating the identical definition is allowed. A rule id in `locked` also keeps children from lowering the rule in `rules` (`"off"` or `"warn"`); raising it to `"error"` stays allowed, as for built-in rules. An explicit `--config` or MCP `config` that drops or redefines a locked custom rule is rejected too.
+An organisation config can protect its rules with `locked`. `"locked": ["customRules"]` locks every custom rule the config defines; `"locked": ["acme/icon-name"]` locks one. A child that redefines a locked rule with a different definition fails with exit code `2` (`custom rule "acme/icon-name" is locked by ... and cannot be redefined`); repeating the identical definition is allowed. A rule id in `locked` also keeps children from lowering the rule in `rules` (`"off"` or `"warn"`); raising it to `"error"` stays allowed, as for built-in rules. Both locks also hold the tier of the rule's findings against a profile, vendored files and story files ([what a rule lock covers](configuration.md#what-a-rule-lock-covers)), so a locked rule with the level `"error"` blocks under every profile. An explicit `--config` or MCP `config` that drops or redefines a locked custom rule is rejected too.
 
 ## Examples
 
