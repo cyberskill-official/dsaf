@@ -389,16 +389,17 @@ export function unanalysedGateFails(cov, mode) {
   return (cov.unjudgedCount || 0) > 0;
 }
 
-/** Lines for a text report that name the way out for each kind of unanalysed file that fails or stops the run. */
+/** Lines for a text report that name the way out for each kind of unanalysed file that fails or stops the run. They name
+ * no exit code: a blocking finding turns the 3 of an incomplete run into 1, and a failed file the 1 of a skipped one into 3. */
 export function unanalysedWayOut(cov, mode) {
   const out = [];
   if (!cov) return out;
   if ((cov.failed || []).some((x) => /^timeout\b/.test(String(x?.reason || "")))) {
-    out.push('A file ran past the per-file time limit, so the run is incomplete (exit 3): raise DSAF_FILE_TIMEOUT_MS (milliseconds) or leave the file out with "ignores" in dsaf.config.json.');
+    out.push('A file ran past the per-file time limit, so the run is incomplete: raise DSAF_FILE_TIMEOUT_MS (milliseconds) or leave the file out with "ignores" in dsaf.config.json.');
   }
   if (mode !== false && (cov.unjudgedCount || 0) > 0) {
     out.push(
-      `${cov.unjudgedCount} supported file${cov.unjudgedCount === 1 ? " was" : "s were"} skipped for size or content, which fails the gate (exit 1): ${
+      `${cov.unjudgedCount} supported file${cov.unjudgedCount === 1 ? " was" : "s were"} skipped for size or content, which fails the gate: ${
         (cov.skipped || []).some((x) => /^too-large\b/.test(String(x?.reason || ""))) ? 'raise --max-file-size ("maxFileSize"), ' : ""
       }leave the file out with "ignores" in dsaf.config.json, or accept unanalysed files with --no-fail-on-unanalysed ("failOnUnanalysed": false).`
     );
@@ -652,31 +653,44 @@ export function ruleIsNewerThan(ruleId, ruleSet, profile = null) {
 }
 
 /**
+ * Whether `locked` names the rule, so that no profile and no rule-set pin may lower it: neither those of a config that
+ * extends the locked one, nor a flag, nor DSAF_PROFILE. A level that the config itself gives the rule ("warn", "off")
+ * is applied as always (config.mjs applyConfigRules); a config below the lock cannot set one (config.mjs assertLocks).
+ */
+export function ruleHeldByLock(ruleId, config) {
+  if (!Array.isArray(config?.locked) || config.locked.length === 0 || typeof ruleId !== "string") return false;
+  const normId = normalizeRuleId(ruleId);
+  if (!config.locked.includes(ruleId) && !config.locked.includes(normId)) return false;
+  const level = config.rules && Object.prototype.hasOwnProperty.call(config.rules, normId) ? config.rules[normId] : undefined;
+  return level !== "warn" && level !== "off";
+}
+
+/**
  * Re-tier findings for a gate profile and an optional pinned rule set. Demoted findings keep their rule id and
  * gain `demotedBy`. With `ruleSet`, findings of rules newer than that version are reported at Finish (never gate),
- * so upgrading dsaf cannot turn a green build red until the team moves the pin.
+ * so upgrading dsaf cannot turn a green build red until the team moves the pin. A rule that `config` locks
+ * (ruleHeldByLock) is judged as under "strict" without a pin.
  */
-export function applyGateProfile(findings, profile = "strict", { ruleSet = null } = {}) {
+export function applyGateProfile(findings, profile = "strict", { ruleSet = null, config = null } = {}) {
   if (!Array.isArray(findings)) return findings;
   const parsedRuleSet = parseRuleSet(ruleSet);
   const tierLow = (f) => String(f?.tier || "").trim().toLowerCase();
   // A finding lowered for its file kind (applyFileKindDemotion) already went through the profile: leave it as it is.
   if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && !f.fileKind && tierLow(f) !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet, profile)
+      f && !f.fileKind && tierLow(f) !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet, profile) && !ruleHeldByLock(f.ruleId, config)
         ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );
   }
-  if (profile === "strict") {
-    // strict: axe best-practice rules block the gate too.
-    return findings.map((f) =>
-      f && !f.fileKind && f.engine === "axe" && tierLow(f) === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
-    );
-  }
-  return findings.map((f) =>
-    f && !f.fileKind && tierLow(f) === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
-  );
+  return findings.map((f) => {
+    if (!f || f.fileKind) return f;
+    if (profile === "strict" || ruleHeldByLock(f.ruleId, config)) {
+      // strict: axe best-practice rules block the gate too.
+      return f.engine === "axe" && tierLow(f) === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f;
+    }
+    return tierLow(f) === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f;
+  });
 }
 
 /**
@@ -2901,7 +2915,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     }
     const lvl = cfgRuleLevel(finding.ruleId);
     if (lvl === "off") return { tier: "finish", severity: "note" };
-    const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
+    const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet, config: effectiveConfig })[0];
     if (lvl === "warn") {
       return {
         tier: "reflex",
@@ -3516,7 +3530,7 @@ export function floorWaiverRejection(e, { allowFloorWaivers = false, today = wai
 /** The same for an entry without a finding: its rule gets the tier that the profile, the rule set and the config give it. */
 export function waiverEntryRejection(e, { profile, ruleSet = null, config = null, allowFloorWaivers = false, today } = {}) {
   const finding = { ruleId: e.rule, tier: RULE_CATALOG[e.rule]?.tier || "floor" };
-  const [f] = applyConfigRules(applyGateProfile([finding], profile, { ruleSet }), config);
+  const [f] = applyConfigRules(applyGateProfile([finding], profile, { ruleSet, config }), config);
   return f?.tier === "floor" ? floorWaiverRejection(e, { allowFloorWaivers, today }) : "";
 }
 
@@ -3659,7 +3673,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
     if (effProfile !== "strict" || effRuleSet) {
       const keepLocked = (f) => floorRejectedLocked && f?.ruleId === "dsaf/floor-waiver-rejected";
-      const profiled = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
+      const profiled = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet, config: opts.config });
       gatedExtra = gatedExtra.map((orig, idx) => (keepLocked(orig) ? orig : profiled[idx]));
     }
     if (opts.config) {

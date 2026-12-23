@@ -1743,7 +1743,7 @@ export function runAuditPipeline(optsArg = {}) {
     // What config "off" removed. Two scanners can report one finding: count it once, by the key the merge above uses.
     const offKeys = new Set([...offFindings, ...hookRes.offFindings].map((f) => dedupKey({ ...f, file: relScopedFile(f.file) || f.file })));
     let profiled = applyConfigRules(
-      applyGateProfile(rawFindings, gateProfile, { ruleSet: earlyRuleSet }),
+      applyGateProfile(rawFindings, gateProfile, { ruleSet: earlyRuleSet, config: cfg }),
       cfg,
       (f) => offKeys.add(dedupKey(f))
     ).filter((f) => {
@@ -1898,7 +1898,7 @@ export function runAuditPipeline(optsArg = {}) {
               },
             ],
             gateProfile,
-            { ruleSet: earlyRuleSet }
+            { ruleSet: earlyRuleSet, config: cfg }
           ),
           cfg
         );

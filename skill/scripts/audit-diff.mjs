@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } fr
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, isUnjudgedSkip, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
@@ -829,6 +829,7 @@ export function baselineMismatchOf(baselineDoc, currentProfile, currentRuleSetPi
 /**
  * Write a canonical `dsaf-finding-baseline/2` JSON file (identity v2, deterministic, no absolute paths).
  * Ratchet: overwriting an existing baseline with findings it does not already cover throws unless `opts.allowIncrease`.
+ * `opts.keepEntries`: entries of the old baseline to take over as they are (files this run did not analyse).
  */
 export function writeFindingBaseline(findings, outPath, opts = {}) {
   const baseGuardRoot = opts.rootDir || opts.repoRoot || null;
@@ -883,8 +884,12 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
       }
     }
   }
-  const entries = buildV2Records(list, opts.repoRoot)
+  const entryKey = (e) => `${e.file}\0${e.ruleId}\0${e.snippetHash}\0${e.occurrence}`;
+  const records = buildV2Records(list, opts.repoRoot);
+  const written = new Set(records.map(entryKey)); // another scan can report a finding in a file that the main one skipped
+  const entries = records
     .map(({ ruleId, tier, file, snippetHash, occurrence, preciseHash }) => ({ ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}) }))
+    .concat((opts.keepEntries || []).filter((e) => !written.has(entryKey(e))))
     .sort(
       (a, b) =>
         cmpCodePoint(a.file, b.file) ||
@@ -915,6 +920,71 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     ...(guardRoots.length > 0 ? { rootDirs: guardRoots } : {}),
   });
   return doc;
+}
+
+const filesText = (n) => `${n} file${n === 1 ? "" : "s"}`;
+const WAY_OUT =
+  'Raise DSAF_FILE_TIMEOUT_MS (time limit) or "maxFileSize" in dsaf.config.json (size), leave the files out with "ignores", or accept skipped files with "failOnUnanalysed": false.';
+
+/**
+ * What a report says about the files it did not judge, for `baseline write` and `prune`: no finding in such a file does
+ * not mean that its findings are fixed. `text` names the files that make the run incomplete (null when there are none:
+ * the policy "failOnUnanalysed": false accepts files skipped for size or content, never a failed file).
+ * `covers(entry)` tells whether a baseline entry belongs to a file the report does not speak for.
+ */
+function unanalysedFilesOf(report, absTarget, scopeDir) {
+  const cov = isPlainObject(report) && isPlainObject(report.files) ? report.files : {};
+  const rows = (list) => (Array.isArray(list) ? list.filter((x) => typeof x?.path === "string") : []);
+  const failed = rows(cov.failed);
+  const skipped = rows(cov.skipped);
+  const accepted = report?.ciVerdict?.unanalysedPolicy === "off";
+  const count = Math.max(Number(cov.failedCount) || 0, failed.length) + (accepted ? 0 : Number(cov.unjudgedCount) || 0);
+  const named = [...failed, ...(accepted ? [] : skipped.filter((x) => isUnjudgedSkip(x.reason)))].slice(0, 10);
+  const scope = scopeDir ? slashPath(relative(absTarget, resolve(absTarget, String(scopeDir).trim()))) : "";
+  // The report gives paths relative to the scanned directory; entries are relative to the target.
+  const paths = new Set([...failed, ...skipped].flatMap(({ path }) => (scope ? [`${scope}/${path}`, path] : [path])));
+  // A report lists at most 200 files of each kind. Beyond that an entry counts as not analysed while its file exists
+  // and has no finding at all in this run.
+  const cut = (Number(cov.failedCount) || 0) > failed.length || (Number(cov.skippedCount) || 0) > skipped.length;
+  const seen = new Set(cut ? extractFindingsList(report).map((f) => normalizeRelPosixPath(findingFileOf(f), absTarget)) : []);
+  return {
+    text:
+      count > 0
+        ? `${filesText(count)} could not be analysed: ${named.map((x) => `${x.path} (${x.reason})`).join(", ")}${count > named.length ? ` and ${count - named.length} more` : ""}`
+        : null,
+    covers: (entry) => {
+      const file = String(entry?.file ?? "");
+      if (!file) return false;
+      if (scope && !file.startsWith(`${scope}/`)) return true; // outside --scope
+      for (let p = file; p !== "."; p = posix.dirname(p)) {
+        if (paths.has(p)) return true; // the file, or a directory above it that could not be read
+        if (p === "/") break;
+      }
+      return paths.has(".") || (cut && !seen.has(file) && existsSync(resolve(absTarget, file)));
+    },
+  };
+}
+
+const incompleteBaselineError = (text, outPath) =>
+  Object.assign(new Error(`${text}. A baseline written from this run would miss the findings there, so nothing was written to ${outPath}. ${WAY_OUT}`), { exitCode: 3 });
+
+/** The baseline that a write replaces, or one without entries (writeFindingBaseline judges a file that is not a baseline). */
+function existingBaseline(path) {
+  try {
+    const doc = JSON.parse(decodeSourceBytes(readFileSync(path)).replace(/^\uFEFF/, ""));
+    if (isFindingBaselineDoc(doc)) return doc;
+  } catch {}
+  return { schema: BASELINE_SCHEMA_V2, entries: [] };
+}
+
+/** The entries of `doc` that `covers` selects. The legacy format has no hashes to take over, so there it stops the run. */
+function entriesToKeep(doc, covers, outPath) {
+  const kept = doc.entries.filter(covers);
+  if (kept.length > 0 && doc.schema === BASELINE_SCHEMA_V1) {
+    const names = [...new Set(kept.map((e) => String(e.file)))];
+    throw incompleteBaselineError(`${filesText(names.length)} with entries in the legacy ${BASELINE_SCHEMA_V1} baseline could not be analysed: ${names.slice(0, 10).join(", ")}`, outPath);
+  }
+  return kept;
 }
 
 // The legacy `dsaf-baseline/1` key embeds the message text. The colour-distance label in messages changed from
@@ -1501,33 +1571,43 @@ async function main() {
         if (pipeRes.error) {
           throw Object.assign(new Error(`audit-pipeline failed: ${pipeRes.error.message}`), { exitCode: 3 });
         }
-        if (pipeRes.status !== 0 && pipeRes.status !== 1) {
-          throw Object.assign(new Error(`audit-pipeline failed: ${(pipeRes.stderr || pipeRes.stdout || `exit ${pipeRes.status}`).trim()}`), {
-            exitCode: pipeRes.status === 3 ? 3 : 2,
-          });
-        }
         try {
           findingsInput = JSON.parse((pipeRes.stdout || "").replace(/^\uFEFF/, ""));
         } catch (err) {
-          throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
+          if (pipeRes.status === 0 || pipeRes.status === 1) {
+            throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
+          }
+        }
+        // Exit 3 with a report is an incomplete run (handled below, from the report's files block, as for exit 1).
+        if (![0, 1].includes(pipeRes.status) && !(pipeRes.status === 3 && isPlainObject(findingsInput?.files))) {
+          const reason = String(pipeRes.stderr || "").trim() || findingsInput?.error?.message || (pipeRes.signal ? `ended by ${pipeRes.signal}` : `exit ${pipeRes.status}`);
+          throw Object.assign(new Error(`audit-pipeline failed: ${reason}`), { exitCode: pipeRes.status === 2 ? 2 : 3 });
         }
       }
+      const unanalysed = unanalysedFilesOf(findingsInput, absTarget, isPrune ? values.scope : undefined);
 
       const resolvedProfile = values.profile !== undefined ? values.profile : findingsInput?.profile;
       const resolvedRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : findingsInput?.ruleSet;
       if (isPrune) {
         // Keep only entries that still match a current finding (moved ones get their new path); always rewritten as v2.
-        const pDiff = diffFindingsAgainstBaseline(findingsInput, pruneDoc, {
+        // Entries of files that were not analysed are set aside first: the run cannot tell whether they are resolved.
+        if (!isFindingBaselineDoc(pruneDoc)) diffFindingsAgainstBaseline([], pruneDoc); // throws the usual message
+        const keepEntries = entriesToKeep(pruneDoc, unanalysed.covers, resolve(outRaw));
+        const kept = new Set(keepEntries);
+        const pDiff = diffFindingsAgainstBaseline(findingsInput, { ...pruneDoc, entries: pruneDoc.entries.filter((e) => !kept.has(e)) }, {
           repoRoot,
           warnMismatch: false,
           profile: resolvedProfile,
           ruleSet: resolvedRuleSet,
         }); // prune rewrites it
+        // A finding that another scan reported in such a file can have its entry among those set aside.
+        const inKept = diffFindingsAgainstBaseline(pDiff.newFindings, { ...pruneDoc, entries: keepEntries }, { repoRoot, warnMismatch: false });
         const prunedDoc = writeFindingBaseline(pDiff.baselinedFindings, outRaw, {
           repoRoot,
           rootDir: absTarget,
           outLabel: outFlag,
           allowIncrease: true, // kept findings are a subset of the old baseline by construction
+          keepEntries,
           profile: resolvedProfile,
           ruleSet: resolvedRuleSet,
         });
@@ -1536,7 +1616,8 @@ async function main() {
           prunedCount: pDiff.resolvedCount,
           keptCount: prunedDoc.entries.length,
           movedCount: pDiff.movedCount,
-          notBaselinedCount: pDiff.newCount,
+          notBaselinedCount: pDiff.newCount - (inKept.baselinedCount - inKept.movedCount),
+          ...(keepEntries.length > 0 ? { notAnalysedCount: keepEntries.length } : {}), // part of keptCount: entries kept because their file was not analysed
           prunedEntries: pDiff.resolvedBaselineEntries,
           baseline: prunedDoc,
         };
@@ -1545,16 +1626,23 @@ async function main() {
         } else {
           console.log(
             `[audit-diff] Pruned ${result.prunedCount} resolved entr${result.prunedCount === 1 ? "y" : "ies"}; kept ${result.keptCount} (${result.movedCount} moved) in ${resolve(outRaw)} (schema: ${prunedDoc.schema}).` +
-              (result.notBaselinedCount > 0 ? ` ${result.notBaselinedCount} current finding(s) are not in the baseline and were not added.` : "")
+              (result.notBaselinedCount > 0 ? ` ${result.notBaselinedCount} current finding(s) are not in the baseline and were not added.` : "") +
+              (keepEntries.length > 0 ? ` Kept entries of files that this run did not analyse: ${keepEntries.length}.` : "")
           );
+        }
+        if (unanalysed.text) {
+          console.error(`[audit-diff] Incomplete: ${escCtl(unanalysed.text)}. The entries of such files were kept. ${WAY_OUT} Then prune again.`);
+          return exitAfterStdoutFlush(3);
         }
         return exitAfterStdoutFlush(0);
       }
+      if (unanalysed.text) throw incompleteBaselineError(unanalysed.text, resolve(outRaw));
       const baselineDoc = writeFindingBaseline(findingsInput, outRaw, {
         repoRoot,
         rootDir: absTarget,
         outLabel: outFlag,
         allowIncrease: Boolean(values["allow-increase"]),
+        keepEntries: entriesToKeep(existingBaseline(outRaw), unanalysed.covers, resolve(outRaw)),
         profile: resolvedProfile,
         ruleSet: resolvedRuleSet,
       });
@@ -1595,6 +1683,8 @@ async function main() {
       const absFindings = assertReadableRegularFile(values.findings, "--findings");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
+      const unanalysed = unanalysedFilesOf(parsedFindings, repoRoot || dirname(absFindings));
+      if (unanalysed.text) throw incompleteBaselineError(unanalysed.text, resolve(values["write-baseline"]));
       const outGitRoot = findGitRoot(dirname(resolve(values["write-baseline"])));
       const outGuardRoots = [repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings), ...(outGitRoot ? [outGitRoot] : [])];
       const baselineDoc = writeFindingBaseline(parsedFindings, values["write-baseline"], {
@@ -1602,6 +1692,7 @@ async function main() {
         rootDirs: outGuardRoots,
         outLabel: "--write-baseline",
         allowIncrease: Boolean(values["allow-increase"]),
+        keepEntries: entriesToKeep(existingBaseline(values["write-baseline"]), unanalysed.covers, resolve(values["write-baseline"])),
         profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
         ruleSet: values["rule-set"] !== undefined ? values["rule-set"] : parsedFindings?.ruleSet,
       });

@@ -141,7 +141,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json`, broken lock, or I/O error | — |
 | `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input or I/O error | Internal runtime error |
 | `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input or I/O error | Internal runtime error |
-| `dsaf baseline write` / `baseline prune` | Baseline written or pruned | — | Usage/input or I/O error, or would increase entries without `--allow-increase` | Underlying pipeline incomplete or internal runtime error |
+| `dsaf baseline write` / `baseline prune` | Baseline written or pruned | — | Usage/input or I/O error, or would increase entries without `--allow-increase` | Underlying pipeline incomplete (a file failed, or was skipped as `too-large` or `binary-content` without `"failOnUnanalysed": false`) or internal runtime error. `write` then changes nothing; `prune` still removes resolved entries and keeps those of the files that were not analysed |
 | `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input or I/O error | Internal runtime error |
 | `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 | `dsaf <command> --self-test` | Self-test passed | Self-test failed | Usage error, or the command's self-test suite is not installed: the suites are not part of the published package, so run them from a repository checkout | - |

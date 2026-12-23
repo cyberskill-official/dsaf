@@ -3403,8 +3403,8 @@ export function scanAdoption(targetPath, opts = {}) {
   let vendoredMoved = 0;
   if (shouldApplyPolicy) {
     if (opts.config !== undefined) syncCustomRules(opts.config);
-    let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
-    let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
+    let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet, config: opts.config });
+    let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet, config: opts.config });
     if (opts.config) {
       gated = applyConfigRules(gated, opts.config, opts.onOff);
       gatedWaived = applyConfigRules(gatedWaived, opts.config);

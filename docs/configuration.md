@@ -77,9 +77,25 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 Organizations can lock baseline standards in a shared parent configuration:
 
 - Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"defaultIgnores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"`, `"lowerStoryFloor"` or `"externalVarPrefixes"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
-- Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`.
+- Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`, so a child may not set a lower one. A gate profile or rule set does not lower a locked rule either ([table](#what-a-rule-lock-covers)).
 
 Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.
+
+### What a rule lock covers
+
+With a rule identifier in `locked`, a finding of that rule keeps the tier it has under the `strict` profile without a rule-set pin, or the level that the locking configuration sets in `rules`. This holds against the profile and the rule set of the locking configuration too: to lock a rule at `Reflex`, give it the level `"warn"` there. A rule that reports at `Reflex` is not raised to `Floor` by the lock alone; give it the level `"error"` for that.
+
+| Way to lower or drop a finding | Rule locked |
+|---|---|
+| `rules` level `"warn"` or `"off"` in a child or in an explicit `--config` | Refused (exit `2`) |
+| `profile` or `ruleSet` in a child, `--profile`, `--rule-set`, `DSAF_PROFILE` | The finding keeps its tier. To refuse the setting itself, lock `profile` or `ruleSet` |
+| Vendored or generated files (`vendored`, `trustVendoredMarkers`), story and example files (`lowerStoryFloor`) | The finding keeps its tier, unless the same policy also locks the vendored or story decision |
+| A custom rule with the same `id`, or a lower level for it | Refused (exit `2`), also with `customRules` in `locked` |
+| Inline `dsaf-ignore`, or an entry in `.dsaf/waivers.json` | Judged at the tier the lock keeps, so a `Floor` finding needs what every `Floor` waiver needs. A `Reflex` finding can be waived; it stays listed as waived |
+| `allowFloorWaivers` in a child, with a complete `Floor` waiver | Not covered: lock `allowFloorWaivers` |
+| `ignores`, `maxFileSize`, `defaultIgnores` | Not covered: the file is not analysed, so no rule reports on it. Lock the key |
+| Demo, test and build directories left out by default | Not covered: `--include-demos` or `"defaultIgnores": false` analyses them |
+| `--fail-on`, `--tier`, `--changed-lines`, `--scope`, a finding baseline | Not covered: they select what a run gates or lists, on the command line of the workflow. The tier does not change |
 
 ## Precedence order
 

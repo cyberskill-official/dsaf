@@ -46,6 +46,7 @@ import {
   formatVendoredSummary,
   loadWaivers,
   parseRuleSet,
+  ruleHeldByLock,
   ruleIsNewerThan,
   parseSarifMaxResults,
   portableTargetPath,
@@ -13067,7 +13068,7 @@ export function scanTarget(targetPath, options = {}) {
     const pinned =
       options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
     const zRuleOn =
-      options.config?.rules?.["dsaf/off-scale-z-index"] !== "off" && !(pinned && ruleIsNewerThan("dsaf/off-scale-z-index", pinned));
+      options.config?.rules?.["dsaf/off-scale-z-index"] !== "off" && !(pinned && ruleIsNewerThan("dsaf/off-scale-z-index", pinned) && !ruleHeldByLock("dsaf/off-scale-z-index", options.config));
     for (const zs of cssCensusAcc.zIndexSpikes) {
       const rec = fileRecordByRel.get(zs.file);
       const covered =
@@ -13264,8 +13265,8 @@ export function scanTarget(targetPath, options = {}) {
         ? parseRuleSet(options.ruleSet)
         : parseRuleSet(options.config?.ruleSet);
     if (policyProfile !== "strict" || policyRuleSet) {
-      finalCiActive = applyGateProfile(finalCiActive, policyProfile, { ruleSet: policyRuleSet });
-      finalCiWaived = applyGateProfile(finalCiWaived, policyProfile, { ruleSet: policyRuleSet });
+      finalCiActive = applyGateProfile(finalCiActive, policyProfile, { ruleSet: policyRuleSet, config: options.config });
+      finalCiWaived = applyGateProfile(finalCiWaived, policyProfile, { ruleSet: policyRuleSet, config: options.config });
     }
     if (options.config) {
       finalCiActive = applyConfigRules(finalCiActive, options.config);

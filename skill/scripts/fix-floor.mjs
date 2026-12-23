@@ -4682,7 +4682,7 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
     const dmRuleSet =
       options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
     if (dmProfile !== "strict" || dmRuleSet) {
-      orderFindings = applyGateProfile(orderFindings, dmProfile, { ruleSet: dmRuleSet });
+      orderFindings = applyGateProfile(orderFindings, dmProfile, { ruleSet: dmRuleSet, config: options.config });
     }
     if (options.config) {
       orderFindings = applyConfigRules(orderFindings, options.config);

@@ -1429,6 +1429,94 @@ export function runSelfTest({
     }
   }
 
+  // R14-release-12: a file that the run did not analyse is no proof that its findings are fixed. The pipeline exits 1
+  // for a Floor finding elsewhere, so the files block decides, not the exit code.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-unanalysed-"));
+    try {
+      const script = fileURLToPath(DIFF_MODULE_URL);
+      const env = { ...process.env, DSAF_OFFLINE: "1" };
+      const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8", env });
+      const put = (rel, text) => writeFileSync(join(dir, rel), text);
+      const bl = join(dir, ".dsaf", "baseline.json");
+      const filesIn = () => JSON.parse(readFileSync(bl, "utf8")).entries.map((e) => e.file);
+      const img = '<img src="a.png">\n';
+      const deep = `(${"<a b={".repeat(300)}1${"}/>".repeat(300)});\n`; // past the nesting limit of the scanner: a failed file
+      mkdirSync(join(dir, "lib"));
+      put("a.html", img);
+      put("lib/b.jsx", `export const B = () => ${img}`);
+      put("lib/c.jsx", `export const C = () => ${img}`);
+      assert.equal(run("write", dir).status, 0);
+      const full = readFileSync(bl, "utf8");
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx", "lib/c.jsx"]);
+      const prune = (...more) => run("prune", dir, "--finding-baseline", bl, ...more);
+
+      // a failed file, next to a Floor finding (pipeline exit 1) and alone (pipeline exit 3)
+      put("lib/b.jsx", `export const B = () => ${deep}`);
+      put("lib/c.jsx", "export const C = 1;\n");
+      for (const a of [img, "<p>ok</p>\n"]) {
+        put("a.html", a);
+        put(".dsaf/baseline.json", full);
+        const w = run("write", dir);
+        assert.equal(w.status, 3, `R14-release-12: write over an incomplete run exits 3: ${w.stderr}`);
+        assert.match(w.stderr, /^ERROR: 1 file could not be analysed: lib\/b\.jsx \(too-deeply-nested/);
+        assert.doesNotMatch(w.stderr, /"schema"|audit-pipeline failed/, "R14-release-12: plain text, not the JSON report");
+        assert.equal(readFileSync(bl, "utf8"), full, "R14-release-12: the baseline is untouched");
+        const p = prune();
+        assert.equal(p.status, 3, `R14-release-12: prune over an incomplete run exits 3: ${p.stderr}`);
+        assert.match(p.stdout, /Kept entries of files that this run did not analyse: 1\./);
+        assert.match(p.stderr, /lib\/b\.jsx \(too-deeply-nested/);
+        assert.deepEqual(filesIn(), a === img ? ["a.html", "lib/b.jsx"] : ["lib/b.jsx"], "R14-release-12: resolved entries go, the unanalysed file's stay");
+      }
+
+      // skipped for size: stops the run unless the policy accepts it, and never loses the entries
+      put("a.html", img);
+      put("lib/b.jsx", `export const B = () => ${img}// ${"x".repeat(500)}\n`);
+      for (const [cfg, wStatus, pStatus] of [[{ maxFileSize: 200 }, 3, 3], [{ maxFileSize: 200, failOnUnanalysed: false }, 0, 0]]) {
+        put("dsaf.config.json", JSON.stringify(cfg));
+        put(".dsaf/baseline.json", full);
+        const w = run("write", dir);
+        assert.equal(w.status, wStatus, w.stderr);
+        if (wStatus) assert.match(w.stderr, /lib\/b\.jsx \(too-large .*"maxFileSize"/);
+        assert.deepEqual(filesIn(), wStatus ? ["a.html", "lib/b.jsx", "lib/c.jsx"] : ["a.html", "lib/b.jsx"]);
+        put(".dsaf/baseline.json", full);
+        const p = prune("--json");
+        assert.equal(p.status, pStatus, p.stderr);
+        const res = JSON.parse(p.stdout);
+        assert.deepEqual([res.prunedCount, res.keptCount, res.notAnalysedCount], [1, 2, 1]);
+        assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx"]);
+      }
+      rmSync(join(dir, "dsaf.config.json"));
+
+      // --scope: the files outside it were not analysed either
+      put(".dsaf/baseline.json", full);
+      assert.equal(prune("--scope", "lib").status, 0);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx"], "R14-release-12: prune --scope keeps the entries outside the scope");
+
+      // a report given with --findings is judged the same way; its lists stop at 200 files
+      const report = join(dir, "report.json");
+      const say = (files) => put("report.json", JSON.stringify({ files, ciFindings: { active: [] } }));
+      say({ failedCount: 1, failed: [{ path: "lib/b.jsx", reason: "timeout (> 5 ms)" }] });
+      put(".dsaf/baseline.json", full);
+      assert.equal(run("write", dir, "--findings", report).status, 3);
+      assert.equal(run("--write-baseline", bl, "--findings", report, "--repo-root", dir).status, 3);
+      assert.equal(readFileSync(bl, "utf8"), full);
+      say({ failedCount: 201, failed: [{ path: "zzz.html", reason: "timeout (> 5 ms)" }] });
+      rmSync(join(dir, "lib", "c.jsx"));
+      assert.equal(prune("--findings", report).status, 3);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx"], "R14-release-12: with a shortened list, entries of files that still exist stay");
+
+      // control: a complete run still prunes
+      say({ failedCount: 0, failed: [], skippedCount: 0, skipped: [] });
+      const clean = prune("--findings", report, "--json");
+      assert.equal(clean.status, 0);
+      assert.equal("notAnalysedCount" in JSON.parse(clean.stdout), false);
+      assert.deepEqual(filesIn(), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   console.log("AUDIT_DIFF_SELF_TEST_PASSED (improvements + regression lock + override log + churn-proof baseline + sha256 receipts + ratchet)");
   return 0;
 }

@@ -14490,6 +14490,7 @@ async function main() {
   let preDecodedDiffImg = null;
   let resolvedBrandPath = null;
   let actionStates = [];
+  let policyConfig = null; // for externalVarPrefixes and the locked rules; the profile and the rule set come from the flags
   let externalVarPrefixes = [];
   const validateUrlOrDataTarget = (rawTarget, label) => {
     if (/^data:/i.test(rawTarget)) {
@@ -14532,7 +14533,8 @@ async function main() {
   try {
     if (args.outFile) assertWritableOutputFile(args.outFile, "--out");
     if (args.screenshot) assertWritableOutputFile(args.screenshot, "--screenshot");
-    externalVarPrefixes = loadEffectiveConfig(resolve(args.rootDir || "."), { configPath: args.config })?.externalVarPrefixes || [];
+    policyConfig = loadEffectiveConfig(resolve(args.rootDir || "."), { configPath: args.config });
+    externalVarPrefixes = policyConfig?.externalVarPrefixes || [];
     const validateWiringTarget = (rawTarget, label) => {
       if (!rawTarget) return;
       if (/^(?:https?|file|data):/i.test(rawTarget)) {
@@ -16042,7 +16044,7 @@ async function main() {
         // profile has moved non-gating rules to Reflex. Unattributed failures stay failures (invariant below).
         {
           const hadFloor = fileRes.findings.some((f) => f && f.tier === "floor");
-          fileRes.findings = applyGateProfile(fileRes.findings, args.profile, { ruleSet: args.ruleSet });
+          fileRes.findings = applyGateProfile(fileRes.findings, args.profile, { ruleSet: args.ruleSet, config: policyConfig });
           // --fail-on-unreachable-action: a declared state that was not reached fails the page under every profile.
           if (args.failOnUnreachableAction) {
             fileRes.findings = fileRes.findings.map((f) =>
@@ -16050,8 +16052,8 @@ async function main() {
             );
           }
           if (hadFloor && pageErrors.length === 0 && !fileRes.findings.some((f) => f.tier === "floor")) fileRes.passed = true;
-          // strict (every Floor rule plus axe best-practice rules) promotes axe best-practice findings back to Floor.
-          if (args.profile === "strict" && fileRes.findings.some((f) => f.engine === "axe" && f.tier === "floor")) fileRes.passed = false;
+          // strict (every Floor rule plus axe best-practice rules) and a locked rule promote axe best-practice findings to Floor.
+          if (fileRes.findings.some((f) => f.engine === "axe" && f.tier === "floor")) fileRes.passed = false;
         }
         // A1 invariant: a page never fails without a Floor finding that names a rule. If a probe sets
         // passed=false without emitting one, say which probe so the gap is visible instead of anonymous.
@@ -16313,7 +16315,7 @@ async function main() {
 
   const applyRuntimePolicy = (list) =>
     list.length > 0 && ((args.profile && args.profile !== "strict") || args.ruleSet)
-      ? applyGateProfile(list, args.profile, { ruleSet: args.ruleSet })
+      ? applyGateProfile(list, args.profile, { ruleSet: args.ruleSet, config: policyConfig })
       : list;
   report.multiPageConsistency = evaluateMultiPageConsistency(routeSnapshots.filter((r) => r !== undefined));
   if (Array.isArray(report.multiPageConsistency?.findings) && report.multiPageConsistency.findings.length > 0) {

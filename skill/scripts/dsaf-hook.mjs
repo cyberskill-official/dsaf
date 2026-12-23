@@ -27680,8 +27680,8 @@ function finalizeScanResult(ctx) {
   }
   if (hasPolicyTransform) {
     if (effectiveProfile !== "strict" || effectiveRuleSet) {
-      applied.active = applyGateProfile(applied.active, effectiveProfile, { ruleSet: effectiveRuleSet || null });
-      applied.waived = applyGateProfile(applied.waived, effectiveProfile, { ruleSet: effectiveRuleSet || null });
+      applied.active = applyGateProfile(applied.active, effectiveProfile, { ruleSet: effectiveRuleSet || null, config: options.config });
+      applied.waived = applyGateProfile(applied.waived, effectiveProfile, { ruleSet: effectiveRuleSet || null, config: options.config });
     }
     if (options.config) {
       applied.active = applyConfigRules(applied.active, options.config, options.onOff);
@@ -27817,8 +27817,8 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   let waived = applied.waived.filter((f) => own.has(f.ruleId));
   const profile = options.profile || options.config?.profile || "strict";
   if (profile !== "strict" || options.ruleSet) {
-    active = applyGateProfile(active, profile, { ruleSet: options.ruleSet || null });
-    waived = applyGateProfile(waived, profile, { ruleSet: options.ruleSet || null });
+    active = applyGateProfile(active, profile, { ruleSet: options.ruleSet || null, config: options.config });
+    waived = applyGateProfile(waived, profile, { ruleSet: options.ruleSet || null, config: options.config });
   }
   if (options.config) {
     active = applyConfigRules(active, options.config, options.onOff);
@@ -29006,7 +29006,7 @@ export function runHookStdin(rawStdin, options = {}) {
   let gatedActive = res.active;
   try {
     if (stdinProfile !== "strict" || stdinRuleSet) {
-      gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
+      gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet, config: cfg });
     }
     if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
     const stdinVendoredKey = stdinKindPath || basename(filePath);
@@ -31029,8 +31029,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   const profile = effectiveProfile || "strict";
   // Reassigned, not splice(...spread): a spread of > ~125k findings overflows the call stack (20k-file repos).
   if (profile !== "strict" || effectiveRuleSet) {
-    allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null });
-    allWaived = applyGateProfile(allWaived, profile, { ruleSet: effectiveRuleSet || null });
+    allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null, config: cfg });
+    allWaived = applyGateProfile(allWaived, profile, { ruleSet: effectiveRuleSet || null, config: cfg });
   }
   if (cfg) {
     allActive = applyConfigRules(allActive, cfg, (f) => offFindings.push(f));

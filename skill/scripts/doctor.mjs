@@ -1847,7 +1847,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   }
   tokActive = tokActive.map((f) => ({ ...f, file: relFromScoped(f.file) }));
   if (profile !== "strict" || ruleSet) {
-    tokActive = applyGateProfile(tokActive, profile, { ruleSet });
+    tokActive = applyGateProfile(tokActive, profile, { ruleSet, config: cfg });
   }
   if (cfg) tokActive = applyConfigRules(tokActive, cfg);
   if (hookRes.vendoredFiles?.size > 0 && tokActive.length > 0) {

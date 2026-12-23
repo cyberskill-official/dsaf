@@ -2690,6 +2690,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     selfTestDefaultExclusions(join(scratch, "r14-exclusions"), runAuditPipeline);
     selfTestRuntimeChild(join(scratch, "r14-runtime"), { buildRuntimeArgs });
     selfTestGateNotices(join(scratch, "r14-notices"));
+    selfTestRuleLocks(join(scratch, "r14-locks"), { runAuditPipeline, PIPELINE_MODULE_URL });
     selfTestMergeBase(join(scratch, "r14-base"));
     selfTestBaseView(join(scratch, "r14-view"), runAuditPipeline);
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
@@ -3811,4 +3812,90 @@ function selfTestMergeBase(root) {
       assert.deepEqual(Object.keys(scopes(res).map).sort(), ["dist\\page.html", "src\\page.html"], "R14-gate-25");
     }
   }
+}
+
+/**
+ * R14-release-14: every way that lowers or drops a finding of a rule, with the rule locked in a parent config and not.
+ * docs/configuration.md ("What a rule lock covers") gives the same results; keep the two in step.
+ */
+function selfTestRuleLocks(root, { runAuditPipeline, PIPELINE_MODULE_URL }) {
+  const RULE = "dsaf/a11y-anchor-is-valid"; // Floor; gates under strict, not under wcag22-aa
+  const BAD = '<a href="#">x</a>\n';
+  const waiver = { rule: RULE, files: ["**"], reason: "legacy help page, replaced with the new help center", owner: "team-a", approvedBy: "team-b", expires: new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10) };
+  const weak = { profile: "wcag22-aa" };
+  let n = 0;
+  const run = (locked, { parent = { profile: "strict" }, child = {}, file = "page.html", src = BAD, waivers = null, opts = {}, env = null, rule = RULE }) => {
+    const dir = join(root, `case-${n++}`);
+    const put = (rel, text) => {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      writeFileSync(join(dir, rel), text);
+    };
+    put("org/dsaf.config.json", JSON.stringify({ ...parent, locked }));
+    put("dsaf.config.json", JSON.stringify({ extends: "./org", ...child }));
+    put(file, src);
+    if (waivers) put(".dsaf/waivers.json", JSON.stringify({ waivers }));
+    let res;
+    try {
+      if (env) {
+        const cli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), dir, "--json"], { encoding: "utf8", env: { ...process.env, ...env } });
+        res = JSON.parse(cli.stdout);
+      } else {
+        const config = loadEffectiveConfig(dir);
+        res = runAuditPipeline({ target: dir, config, waivers: loadWaivers(dir), defaultProfile: "wcag22-aa", ...opts });
+      }
+    } catch (err) {
+      assert.match(err.message, /locked by|conflicts with/, `R14-release-14: ${err.message}`);
+      return "refused";
+    }
+    const f = res.ciFindings.find((x) => x.ruleId === rule);
+    return `${f ? f.tier : res.ciGate.waived > 0 ? "waived" : "none"} ${res.ciVerdict.exitCode}`;
+  };
+  const story = { file: "src/A.stories.tsx", src: `export const A = () => ${BAD}` };
+  const custom = { id: "acme/no-foo", message: "No foo.", level: "error", element: { name: "foo-bar" } };
+  const customPage = { rule: custom.id, src: "<foo-bar></foo-bar>\n", parent: { profile: "strict", customRules: [custom] } };
+  // [way, case, not locked, locked, the names to lock (default: the rule)]
+  const table = [
+    ["nothing", {}, "floor 1", "floor 1"],
+    // covered by the lock on the rule
+    ["rules off", { child: { rules: { [RULE]: "off" } } }, "none 0", "refused"],
+    ["rules warn", { child: { rules: { [RULE]: "warn" } } }, "reflex 0", "refused"],
+    ["child profile", { child: weak }, "reflex 0", "floor 1"],
+    ["child ruleSet", { child: { ruleSet: "1.0" } }, "finish 0", "floor 1"],
+    ["--profile", { opts: weak }, "reflex 0", "floor 1"],
+    ["--rule-set", { opts: { ruleSet: "1.0" } }, "finish 0", "floor 1"],
+    ["DSAF_PROFILE", { parent: {}, env: { DSAF_PROFILE: "wcag22-aa" } }, "reflex 0", "floor 1"],
+    ["vendored glob", { child: { vendored: ["**"] } }, "finish 0", "floor 1"],
+    ["vendored marker", { child: { trustVendoredMarkers: true }, src: `<!-- @generated -->\n${BAD}` }, "finish 0", "floor 1"],
+    ["story file", { ...story, child: { lowerStoryFloor: true } }, "reflex 0", "floor 1"],
+    ["inline ignore under a weaker profile", { child: weak, src: `<!-- dsaf-ignore ${RULE} -- opens the help panel, script sets the target -->\n${BAD}` }, "waived 0", "floor 1"],
+    ["waiver entry under a weaker profile", { child: weak, waivers: [{ rule: RULE, files: ["**"], reason: waiver.reason, owner: "team-a" }] }, "waived 0", "floor 1"],
+    ["custom rule, rules off", { ...customPage, child: { rules: { [custom.id]: "off" } } }, "none 0", "refused", [custom.id]],
+    ["custom rule, same id", { ...customPage, child: { customRules: [{ ...custom, level: "note" }] } }, "finish 0", "refused", [custom.id]],
+    ["custom rule, same id, customRules locked", { ...customPage, child: { customRules: [{ ...custom, level: "note" }] } }, "finish 0", "refused", ["customRules"]],
+    // a level that the locked config sets itself counts
+    ["parent warn", { parent: { profile: "strict", rules: { [RULE]: "warn" } } }, "reflex 0", "reflex 0"],
+    ["parent warn, child ruleSet", { parent: { profile: "strict", rules: { [RULE]: "warn" } }, child: { ruleSet: "1.0" } }, "reflex 0", "reflex 0"],
+    // not covered by the lock on the rule: files that are not analysed, waivers, and what the exit code counts
+    ["ignores", { child: { ignores: ["page.html"] } }, "none 0", "none 0"],
+    ["ignores, locked too", { child: { ignores: ["page.html"] } }, "none 0", "refused", [RULE, "ignores"]],
+    ["demo file", { file: "demo/page.html" }, "none 0", "none 0"],
+    ["maxFileSize", { child: { maxFileSize: 5, failOnUnanalysed: false } }, "none 0", "none 0"],
+    ["maxFileSize, locked too", { child: { maxFileSize: 5 } }, "none 1", "refused", [RULE, "maxFileSize"]],
+    ["Floor waiver", { child: { allowFloorWaivers: true }, waivers: [waiver] }, "waived 0", "waived 0"],
+    ["Floor waiver, locked too", { child: { allowFloorWaivers: true }, waivers: [waiver] }, "waived 0", "refused", [RULE, "allowFloorWaivers"]],
+    ["--fail-on none", { opts: { failOn: "none" } }, "floor 0", "floor 0"],
+  ];
+  for (const [way, spec, free, held, names = [RULE]] of table) {
+    assert.deepEqual([run([], spec), run(names, spec)], [free, held], `R14-release-14: ${way} [not locked, locked]`);
+  }
+
+  // The hook reads the same lock, and its --tier option only selects the findings it lists and gates.
+  const dir = join(root, "hook");
+  mkdirSync(join(dir, "org"), { recursive: true });
+  writeFileSync(join(dir, "org", "dsaf.config.json"), JSON.stringify({ profile: "strict", locked: [RULE] }));
+  writeFileSync(join(dir, "dsaf.config.json"), JSON.stringify({ extends: "./org", ruleSet: "1.0", profile: "wcag22-aa" }));
+  writeFileSync(join(dir, "page.html"), BAD);
+  const config = loadEffectiveConfig(dir);
+  const hook = (tier) => checkTarget(dir, { config, tier, profile: config.profile });
+  assert.deepEqual([hook("floor").active.map((f) => [f.ruleId, f.tier]), hook("reflex").active.length], [[[RULE, "floor"]], 0], "R14-release-14: hook check");
 }
