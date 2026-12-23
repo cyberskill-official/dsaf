@@ -490,6 +490,8 @@ export function runSelfTest({
     const now = `@cyberskill/dsaf@${CI_REPORT_VERSION}`;
     const old = "@cyberskill/dsaf@0.9.1";
     const gone = join(scratch, "gone").replaceAll("\\", "/");
+    mkdirSync(join(dir, "my dir"));
+    writeFileSync(join(dir, "my dir/dsaf-hook.mjs"), "");
     const commands = () => JSON.parse(readFileSync(file, "utf8")).hooks.PostToolUse.flatMap((e) => e.hooks.map((h) => h.command));
     const installOver = (command, options) => {
       writeFileSync(file, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command }] }] } }));
@@ -526,6 +528,9 @@ export function runSelfTest({
       [`node ${L}`, `node ${L}`, `node ${L}`],
       [`node --no-warnings ${L}`, `node --no-warnings ${L}`, `node --no-warnings ${L}`],
       ['node "$CLAUDE_PROJECT_DIR/my dir/dsaf-hook.mjs"', 'node "$CLAUDE_PROJECT_DIR/my dir/dsaf-hook.mjs"', `node ${L}`],
+      ['node "$CLAUDE_PROJECT_DIR/gone/dsaf-hook.mjs"', null, `node ${L}`],
+      ['node "$OTHER_DIR/dsaf-hook.mjs"', 'node "$OTHER_DIR/dsaf-hook.mjs"', `node ${L}`],
+      ["pnpm exec dsaf hook", "pnpm exec dsaf hook", `node ${L}`],
     ]) {
       const command = `${form} ${tail}`;
       assert.ok(isDsafHookCmd(command), command);
@@ -568,7 +573,7 @@ export function runSelfTest({
       mkdirSync(project);
       const install = (...args) => {
         const run = spawnSync(process.execPath, [cli, "install", "--agent", agent, "--dir", project, ...args], { encoding: "utf8" });
-        assert.deepEqual([run.status, run.stderr], [0, ""]);
+        assert.deepEqual([run.status, run.stderr.includes("review it with /hooks")], [0, agent === "codex"]);
         const { hooks } = JSON.parse(readFileSync(join(project, rel), "utf8"));
         return keys.map((key) => (hooks[key] ?? []).flatMap((e) => (agent === "cursor" ? [e.command] : e.hooks.map((h) => h.command))));
       };
@@ -581,6 +586,185 @@ export function runSelfTest({
         assert.equal(run.status, 0, `${pre[0]}: ${run.stderr}`);
       }
       assert.match(install("--track-latest")[1][0], /^npx -y @cyberskill\/dsaf hook stdin/, `R14-agent-18 ${agent}: --track-latest changes a local hook`);
+    }
+  });
+
+  section("r14-agent-30", () => {
+    // R14-agent-30: Codex sends an edit as `tool_name: "apply_patch"` with the patch in `tool_input.command` and no file path.
+    // Payloads follow its documentation and source; nothing here was recorded from a live Codex.
+    const repo = join(scratch, "r14-codex");
+    const bad = ".x:focus { outline: none; }";
+    const good = ".x { color: inherit; }";
+    const RULE = "dsaf/no-outline-none-naked";
+    const start = {
+      "src/a.css": `${good}\n.two { margin: 0; }\n.three { margin: 0; }\n`,
+      "src/crlf.css": `${good}\r\n.two { margin: 0; }\r\n`,
+      "src/old bad.css": `${bad}\n.two { margin: 0; }\n`,
+      "src/twin.css": ".a {\n  margin: 0;\n}\n.b {\n  margin: 0;\n}\n",
+      "src/quotes.css": ".q::before { content: \u201cx\u201d; }\n",
+      "src/ignored/i.css": `${good}\n`,
+      "vendor/v.css": `${good}\n`,
+      "notes.md": "x\n",
+    };
+    const reset = () => {
+      rmSync(repo, { recursive: true, force: true });
+      for (const [rel, text] of Object.entries({ ...start, "dsaf.config.json": JSON.stringify({ ignores: ["src/ignored/**"], vendored: ["vendor/**"] }), ".git/HEAD": "ref: refs/heads/main\n" })) {
+        mkdirSync(dirname(join(repo, rel)), { recursive: true });
+        writeFileSync(join(repo, rel), text);
+      }
+    };
+    const patchOf = (...lines) => ["*** Begin Patch", ...lines, "*** End Patch"].join("\n");
+    const payload = (event, command, more = {}) => JSON.stringify({ session_id: "s", turn_id: "t", cwd: repo, hook_event_name: event, model: "m", permission_mode: "default", tool_name: "apply_patch", tool_input: { command }, ...(event === "PostToolUse" ? { tool_response: "Success. Updated files." } : {}), tool_use_id: "u", ...more });
+    const pre = (command, options, more) => runHookStdin(payload("PreToolUse", command, more), { fileTimeoutMs: 0, ...options });
+    const post = (command, options, more) => runHookStdin(payload("PostToolUse", command, more), { fileTimeoutMs: 0, ...options });
+    const two = " .two { margin: 0; }";
+    // [name, patch, files with the finding (denied before the edit, named after it), what is not checked before the edit, files after it]
+    const table = [
+      ["add", patchOf("*** Add File: src/new.css", `+${good}`, `+${bad}`), ["src/new.css"], null, { "src/new.css": `${good}\n${bad}\n` }],
+      ["add, clean", patchOf("*** Add File: src/new.css", `+${good}`), [], null, { "src/new.css": `${good}\n` }],
+      ["update", patchOf("*** Update File: src/a.css", "@@", ` ${good}`, "-.two { margin: 0; }", `+${bad}`), ["src/a.css"], null, { "src/a.css": `${good}\n${bad}\n.three { margin: 0; }\n` }],
+      ["update, first hunk without @@", patchOf("*** Update File: src/a.css", ` ${good}`, `+${bad}`), ["src/a.css"], null, { "src/a.css": `${good}\n${bad}\n.two { margin: 0; }\n.three { margin: 0; }\n` }],
+      ["update, @@ context picks the second place", patchOf("*** Update File: src/twin.css", "@@ .b {", "-  margin: 0;", "+  margin: 0; } .x:focus { outline: none;"), ["src/twin.css"], null, { "src/twin.css": ".a {\n  margin: 0;\n}\n.b {\n  margin: 0; } .x:focus { outline: none;\n}\n" }],
+      ["update at the end of the file", patchOf("*** Update File: src/twin.css", "@@", "   margin: 0;", " }", `+${bad}`, "*** End of File"), ["src/twin.css"], null, { "src/twin.css": `${start["src/twin.css"]}${bad}\n` }],
+      ["update, only added lines", patchOf("*** Update File: src/a.css", "@@", `+${bad}`), ["src/a.css"], null, { "src/a.css": `${start["src/a.css"]}${bad}\n` }],
+      ["update, two hunks", patchOf("*** Update File: src/a.css", "@@", "-.two { margin: 0; }", "+.two { margin: 1px; }", "@@", "-.three { margin: 0; }", `+${bad}`), ["src/a.css"], null, { "src/a.css": `${good}\n.two { margin: 1px; }\n${bad}\n` }],
+      ["update of a CRLF file", patchOf("*** Update File: src/crlf.css", "@@", two, `+${bad}`), ["src/crlf.css"], null, { "src/crlf.css": `${start["src/crlf.css"]}${bad}\n` }],
+      ["CRLF patch", patchOf("*** Update File: src/a.css", "@@", two, `+${bad}`).replaceAll("\n", "\r\n"), ["src/a.css"], null, { "src/a.css": `${good}\n.two { margin: 0; }\n${bad}\n.three { margin: 0; }\n` }],
+      ["update, quotes in the file are curly", patchOf("*** Update File: src/quotes.css", "@@", ' .q::before { content: "x"; }', `+${bad}`), ["src/quotes.css"], null, { "src/quotes.css": `${start["src/quotes.css"]}${bad}\n` }],
+      ["update that takes the finding out", patchOf("*** Update File: src/old bad.css", "@@", `-${bad}`, `+${good}`), [], null, { "src/old bad.css": `${good}\n.two { margin: 0; }\n` }],
+      ["a second finding next to an old one", patchOf("*** Update File: src/old bad.css", "@@", two, "+.y:focus { outline: none; }"), ["src/old bad.css"], null, { "src/old bad.css": `${start["src/old bad.css"]}.y:focus { outline: none; }\n` }],
+      ["delete", patchOf("*** Delete File: src/old bad.css"), [], null, { "src/old bad.css": null }],
+      ["move", patchOf("*** Update File: src/a.css", "*** Move to: src/moved é ü.css", "@@", two, `+${bad}`), ["src/moved é ü.css"], null, { "src/a.css": null, "src/moved é ü.css": `${good}\n.two { margin: 0; }\n${bad}\n.three { margin: 0; }\n` }],
+      ["spaces and non-ASCII", patchOf("*** Add File: src/thư mục 1/日本 x.css", `+${bad}`), ["src/thư mục 1/日本 x.css"], null, { "src/thư mục 1/日本 x.css": `${bad}\n` }],
+      ["environment line, several files", patchOf("*** Environment ID: local", "*** Add File: src/one.css", `+${bad}`, "*** Update File: src/a.css", "@@", two, `+${bad}`, "*** Delete File: src/twin.css", "*** Add File: src/ok.css", `+${good}`, "*** Update File: notes.md", "@@", "-x", "+y"), ["src/one.css", "src/a.css"], null, { "src/one.css": `${bad}\n`, "src/a.css": `${good}\n.two { margin: 0; }\n${bad}\n.three { margin: 0; }\n`, "src/twin.css": null, "src/ok.css": `${good}\n`, "notes.md": "y\n" }],
+      ["the same file twice", patchOf("*** Add File: src/new.css", `+${bad}`, "*** Update File: src/new.css", "@@", `-${bad}`, `+${good}`), [], null, { "src/new.css": `${good}\n` }],
+      ["added, then deleted", patchOf("*** Add File: src/new.css", `+${bad}`, "*** Delete File: src/new.css"), [], null, {}],
+      ["only files DSAF does not check", patchOf("*** Update File: notes.md", "@@", "-not there", "+y", "*** Add File: run.sh", "+echo"), [], null, {}],
+      ["ignored by the config", patchOf("*** Update File: src/ignored/i.css", "@@", ` ${good}`, `+${bad}`), [], null, { "src/ignored/i.css": `${good}\n${bad}\n` }],
+      ["vendored", patchOf("*** Update File: vendor/v.css", "@@", ` ${good}`, `+${bad}`), [], null, { "vendor/v.css": `${good}\n${bad}\n` }],
+      ["a hunk that does not fit", patchOf("*** Update File: src/a.css", "@@", " .gone {}", `+${bad}`), [], /src\/a\.css \(the patch does not fit the file as it is now\)/, {}],
+      ["a hunk that does not fit, next to a finding", patchOf("*** Update File: src/a.css", "@@", " .gone {}", `+${bad}`, "*** Add File: src/new.css", `+${bad}`), ["src/new.css"], /src\/a\.css \(the patch does not fit/, { "src/new.css": `${bad}\n` }],
+      ["update of a file that is not there", patchOf("*** Update File: src/none.css", "@@", " a", `+${bad}`), [], /src\/none\.css \(it is not there\)/, {}],
+    ];
+    const contextOf = (out) => out.hookSpecificOutput?.additionalContext ?? "";
+    for (const [name, patch, withFinding, notChecked, result] of table) {
+      const label = `R14-agent-30: ${name}`;
+      reset();
+      const before = pre(patch);
+      const decision = before.hookSpecificOutput;
+      assert.equal(decision?.permissionDecision, withFinding.length > 0 ? "deny" : undefined, `${label}: before: ${JSON.stringify(before)}`);
+      if (withFinding.length > 0) assert.equal(decision.permissionDecisionReason, decision.additionalContext, label);
+      if (decision) assert.equal(decision.hookEventName, "PreToolUse", label);
+      assert.deepEqual([...contextOf(before).matchAll(/\((\S.*?), line \d+\)/g)].map((m) => m[1]), withFinding, `${label}: before: ${contextOf(before)}`);
+      if (notChecked) assert.match(contextOf(before), notChecked, label);
+      else assert.ok(!contextOf(before).includes("not checked"), `${label}: ${contextOf(before)}`);
+      if (withFinding.length === 0 && !notChecked) assert.deepEqual(before, {}, label);
+      for (const [rel, text] of Object.entries(result)) {
+        if (text === null) rmSync(join(repo, rel));
+        else {
+          mkdirSync(dirname(join(repo, rel)), { recursive: true });
+          writeFileSync(join(repo, rel), text);
+        }
+      }
+      const after = post(patch);
+      assert.equal(after.hookSpecificOutput?.permissionDecision, undefined, label);
+      const found = [...new Set([...contextOf(after).matchAll(/\((\S.*?), line \d+\)/g)].map((m) => m[1]))];
+      assert.deepEqual(found, withFinding, `${label}: after: ${contextOf(after)}`);
+      if (found.length > 0) assert.ok(contextOf(after).includes(RULE) && after.hookSpecificOutput.hookEventName === "PostToolUse", label);
+      else if (!notChecked) assert.deepEqual(after, {}, label);
+    }
+
+    // What the hunks give is what the edit leaves on disk: a clean result before is a clean result after, so a finding on a line
+    // that a hunk moved keeps its line number.
+    reset();
+    assert.match(contextOf(pre(table[2][1])), /src\/a\.css, line 2\)/);
+    assert.match(contextOf(pre(table[9][1])), /src\/a\.css, line 3\)/);
+
+    // An old finding is reported after an edit of its file, and does not stop an edit that leaves it.
+    const leaves = patchOf("*** Update File: src/old bad.css", "@@", "-.two { margin: 0; }", "+.two { margin: 1px; }");
+    assert.deepEqual(pre(leaves), {});
+    assert.match(contextOf(post(leaves)), /src\/old bad\.css, line 1\)/);
+
+    // A patch that cannot be read is never denied; after an edit, the files that it names up to there are checked.
+    writeFileSync(join(repo, "src/new.css"), `${bad}\n`);
+    for (const [patch, why] of [
+      ["", /the patch \(it has no '\*\*\* Begin Patch' line\)/],
+      [`*** Begin Patch\n*** Add File: src/new.css\n+${bad}`, /the rest of the patch \(it has no '\*\*\* End Patch' line\)/],
+      [patchOf("*** Add File: src/new.css", `+${bad}`, "*** Rename File: x"), /the rest of the patch \(line 4 is not a file header\)/],
+      [patchOf("*** Add File: src/new.css", `+${bad}`, "*** Update File: src/a.css", "@@", "*** nothing"), /the rest of the patch \(line 6 is not a hunk\)/],
+      [undefined, /the patch \(it has no/],
+      [["apply_patch"], /the patch \(it has no/],
+    ]) {
+      for (const out of [pre(patch), pre(patch, { gate: "pre-edit" }), post(patch)]) {
+        assert.equal(out.hookSpecificOutput.permissionDecision, undefined, String(patch));
+        assert.match(contextOf(out), why);
+      }
+      assert.equal(contextOf(post(patch)).includes(RULE), String(patch).includes("new.css"), String(patch));
+      assert.equal(contextOf(pre(patch)).includes(RULE), false);
+    }
+
+    // The guards of a single edit hold: a link, a path out of the repository through one, a size limit. Named, not denied.
+    reset();
+    writeFileSync(join(scratch, "r14-codex-out.css"), `${bad}\n`);
+    if (trySymlink(join(scratch, "r14-codex-out.css"), join(repo, "src/link.css"), "file")) {
+      const link = patchOf("*** Update File: src/link.css", "@@", ` ${bad}`, "+.y:focus { outline: none; }");
+      for (const out of [pre(link), post(link)]) {
+        assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
+        assert.match(contextOf(out), /not checked: src\/link\.css \(/);
+        assert.equal(contextOf(out).includes(RULE), false);
+      }
+    }
+    const big = patchOf("*** Update File: src/a.css", "@@", two, `+${bad}`, "*** Add File: src/b.css", `+${bad}`);
+    for (const run of [pre, post]) {
+      const out = run(big, { maxFileBytes: 45 });
+      writeFileSync(join(repo, "src/b.css"), `${bad}\n`);
+      assert.match(contextOf(out), /src\/b\.css, line 1\)/);
+      assert.match(contextOf(out), /not checked: src\/a\.css \(/);
+    }
+    // One time budget for the whole patch: the files after it are named.
+    assert.match(contextOf(post(big, { fileTimeoutMs: 1e-6 })), /not checked: src\/a\.css \(.*src\/b\.css \(/);
+    assert.equal(pre(big, { fileTimeoutMs: 1e-6 }).hookSpecificOutput.permissionDecision, undefined, "a file that was not checked is not denied");
+    // Many findings and many files stay one short message.
+    const many = patchOf(...Array.from({ length: 40 }, (_, i) => [`*** Add File: src/m${i}.css`, `+${bad}`]).flat());
+    const manyText = contextOf(pre(many));
+    assert.match(manyText, /on 40 files: 40 finding\(s\)/);
+    assert.match(manyText, /\(\+30 more\)/);
+    assert.ok(manyText.length < 8000, String(manyText.length));
+    assert.match(contextOf(post(many)), /not checked: .*\(\+30 more\)/);
+    assert.match(contextOf(pre(many, {}, { tool_target_is_remote: true })), /on another machine/);
+    // Other tiers: a Reflex finding is told, not denied, and without the "allow" that Codex counts as a failed hook.
+    const reflex = pre(patchOf("*** Add File: src/r.css", "+.r { color: #ff00aa; }"), { tier: "all" });
+    assert.match(contextOf(reflex), /\[REFLEX\]/);
+    assert.equal(reflex.hookSpecificOutput.permissionDecision, undefined);
+
+    // The commands that `hook install --agent codex` writes and the docs show, run by a shell with such a payload.
+    if (process.platform !== "win32") {
+      reset();
+      installAgentHook({ agent: "codex", dir: repo, local: true, gate: "both" });
+      const docs = readFileSync(new URL("../../docs/ai-agents.md", HOOK_MODULE_URL), "utf8");
+      const [, shown] = /```json\s*(\{\s*"hooks"[^`]*)```/.exec(docs);
+      const plain = join(scratch, "r14-codex-docs");
+      mkdirSync(plain);
+      installAgentHook({ agent: "codex", dir: plain, gate: "both" });
+      const withoutLabel = (config) => JSON.stringify(config, (key, value) => (key === "statusMessage" ? undefined : value)).replace(/@\d[\d.]*(?= )/g, "@V");
+      assert.equal(withoutLabel(JSON.parse(shown)), withoutLabel(JSON.parse(readFileSync(join(plain, ".codex/hooks.json"), "utf8"))), "the docs show what is installed");
+      const { hooks } = JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"));
+      const add = table[0][1];
+      const run = (event, input) => {
+        const [{ matcher, hooks: [hook] }] = hooks[event];
+        assert.ok(["Edit", "Write"].some((alias) => new RegExp(matcher).test(alias)), "Codex offers apply_patch, Edit and Write to the matcher");
+        const res = spawnSync("/bin/sh", ["-c", hook.command], { cwd: repo, input, encoding: "utf8", env: { ...process.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` } });
+        assert.equal(res.status, 0, res.stderr);
+        return JSON.parse(res.stdout);
+      };
+      assert.equal(run("PreToolUse", payload("PreToolUse", add)).hookSpecificOutput.permissionDecision, "deny");
+      assert.deepEqual(run("PreToolUse", payload("PreToolUse", table[1][1])), {});
+      writeFileSync(join(repo, "src/new.css"), `${good}\n${bad}\n`);
+      assert.match(contextOf(run("PostToolUse", payload("PostToolUse", add))), /src\/new\.css, line 2\)/);
+      // Over the limit for a payload: told, not denied.
+      const huge = run("PreToolUse", payload("PreToolUse", patchOf("*** Add File: src/new.css", `+${"x".repeat(60_000_000)}`)));
+      assert.equal(huge.hookSpecificOutput.permissionDecision, undefined, JSON.stringify(huge).slice(0, 300));
+      assert.match(contextOf(huge), /exceeds/);
     }
   });
 
@@ -5777,6 +5961,8 @@ export function runSelfTest({
             },
           })
         );
+        mkdirSync(join(proj, "old"));
+        writeFileSync(join(proj, "old/dsaf-hook.mjs"), "");
         const instRes = installAgentHook({ agent, dir: proj });
         const after = JSON.parse(readFileSync(instRes.file, "utf8"));
         assert.equal(after.hooks.PostToolUse.length, 2, `R87 A3-M3 (${agent}): must preserve unrelated matchers`);

@@ -4445,7 +4445,7 @@ function appendDensePayloadSections(lines, payload) {
   }
   if (payload.dryRun !== undefined && Array.isArray(payload.files)) {
     lines.push(
-      `FIX|dryRun=${Boolean(payload.dryRun)}|beforeFloor=${payload.beforeFloor ?? 0}|afterFloor=${payload.afterFloor ?? 0}|files=${payload.files.length}`
+      `FIX|dryRun=${Boolean(payload.dryRun)}|beforeFloor=${payload.beforeFloor ?? 0}${payload.afterFloor === undefined ? "" : `|afterFloor=${payload.afterFloor}`}|files=${payload.files.length}`
     );
     for (const f of payload.files) {
       lines.push(`FP|${f.rel || f.file}|patches=${f.patchCount ?? 0}|skipped=${Boolean(f.skipped)}`);

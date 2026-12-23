@@ -10,7 +10,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
@@ -27999,6 +27999,243 @@ export function hookContextMessage(value) {
   return safe.length > HOOK_CONTEXT_MESSAGE_MAX ? `${safe.slice(0, HOOK_CONTEXT_MESSAGE_MAX - 1)}…` : safe;
 }
 
+const envNum = (name, dflt) => {
+  const raw = String(process.env[name] ?? "").trim();
+  const num = Number(raw);
+  return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
+};
+// DSAF_FILE_TIMEOUT_MS can lower the budget of the edit-time scan, never raise it past what the client waits for.
+const hookStdinBudget = (options) => options.fileTimeoutMs ?? Math.min(envNum("DSAF_FILE_TIMEOUT_MS", HOOK_STDIN_BUDGET_MS) || HOOK_STDIN_BUDGET_MS, HOOK_STDIN_BUDGET_MS);
+
+/** The text of a file that a pre-edit check compares with (`lst`: from `validatePreEditTargetPath`). Throws when it cannot be read as text. */
+function readPreEditText(filePath, lst, maxFileBytes) {
+  const limit = Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 50_000_000;
+  const tooLarge = () => new Error(`File exceeds maxFileBytes (${limit} bytes)`);
+  if (lst.size > limit) throw tooLarge();
+  const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) throw new Error("Refusing pre-edit check on symlink or non-regular file");
+    if (fst.size > limit) throw tooLarge();
+    const rawBuf = readFileSync(fd);
+    if (rawBuf.length > limit) throw tooLarge();
+    const decoded = decodeSourceBytes(rawBuf);
+    if (decoded === null) throw Object.assign(new Error(`Binary content: ${filePath}`), { code: "DSAF_BINARY" });
+    return decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The text a hook hands to the agent about `findings`. `where` names the file of a finding when there is more than one. */
+function hookFindingsMessage(findings, { isPreEdit, tier, on, note = "", where = () => "" }) {
+  // Messages quote the edited file (selectors, attribute values, custom-rule text), and this string is read by the agent
+  // as hook output: one finding stays one line, without control characters, and is cut at HOOK_CONTEXT_MESSAGE_MAX.
+  const lines = findings.slice(0, 10).map((f) => `- [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.ruleId)} (${where(f)}line ${escCtl(f.line)}): ${hookContextMessage(f.message)}`);
+  const more = findings.length > 10 ? `\n  (+${findings.length - 10} more)` : "";
+  const hasFloor = findings.some((f) => f.tier === "floor");
+  const hasReflex = findings.some((f) => f.tier === "reflex");
+  const advice = hasFloor
+    ? "Fix Floor violations before finishing (inline dsaf-ignore cannot waive Floor rules)."
+    : hasReflex
+    ? "Resolve or document Reflex warnings with concrete dsaf-ignore rationale."
+    : "Remove obsolete dsaf-ignore directives to keep waivers honest.";
+  const tierLabel = hasFloor || hasReflex ? (tier === "all" ? "Floor/Reflex" : tier === "reflex" ? "Reflex" : "Floor") : "Unused-Ignore";
+  const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
+  return `${prefixLabel} on ${on}: ${findings.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${note}`;
+}
+
+/**
+ * A patch as Codex writes it: `files` in order, each `{ kind: "add" | "update" | "delete", path, moveTo, text, chunks }`, and
+ * `error`, why the rest of it could not be read, or null. Codex refuses a patch that it cannot read.
+ */
+function readPatch(patch) {
+  const lines = String(patch).split(/\r?\n/);
+  const files = [];
+  const failed = (error) => ({ files, error });
+  let i = lines.findIndex((l) => l.trim() === "*** Begin Patch") + 1;
+  if (i === 0) return failed("it has no '*** Begin Patch' line");
+  if (/^\*\*\* Environment ID:/.test(lines[i])) i++;
+  for (; i < lines.length; ) {
+    const line = lines[i++].trim();
+    if (line === "") continue;
+    if (line === "*** End Patch") return { files, error: null };
+    const [, verb, path] = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line) ?? [];
+    if (!path) return failed(`line ${i} is not a file header`);
+    const file = { kind: verb.toLowerCase(), path, moveTo: null, text: null, chunks: [] };
+    if (file.kind === "add") {
+      const text = [];
+      while (lines[i]?.startsWith("+")) text.push(lines[i++].slice(1));
+      file.text = text.map((l) => `${l}\n`).join("");
+    } else if (file.kind === "update") {
+      const move = /^\*\*\* Move to: (.+)$/.exec(lines[i]?.trimEnd() ?? "");
+      if (move) {
+        file.moveTo = move[1];
+        i++;
+      }
+      while (i < lines.length && !(lines[i].startsWith("***") && lines[i].trimEnd() !== "*** End of File")) {
+        if (lines[i].trim() === "") {
+          i++;
+          continue;
+        }
+        const header = /^@@(?: (.*))?$/.exec(lines[i].trimEnd());
+        if (header) i++;
+        else if (file.chunks.length > 0) return failed(`line ${i + 1} is not a hunk`);
+        const chunk = { context: header?.[1] ?? null, old: [], new: [], atEnd: false };
+        const from = i;
+        for (; i < lines.length && /^(?:[ +-]|$)/.test(lines[i]); i++) {
+          if (!lines[i].startsWith("+")) chunk.old.push(lines[i].slice(1));
+          if (!lines[i].startsWith("-")) chunk.new.push(lines[i].slice(1));
+        }
+        if (i === from) return failed(`line ${i + 1} is not a hunk`);
+        if (lines[i]?.trimEnd() === "*** End of File") {
+          chunk.atEnd = true;
+          i++;
+        }
+        file.chunks.push(chunk);
+      }
+    }
+    files.push(file);
+  }
+  return failed("it has no '*** End Patch' line");
+}
+
+/** The text after the hunks of a patch, or null when one of them does not fit. Finds the lines as Codex does: exact first, then without the spaces around them, then with plain quotes and dashes. */
+function applyPatchChunks(text, chunks) {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const plain = (s) => s.trim().replace(/[\u2010-\u2015\u2212]/g, "-").replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, " ");
+  const seek = (wanted, from, atEnd) => {
+    if (wanted.length === 0) return from;
+    for (const form of [(s) => s, (s) => s.trimEnd(), (s) => s.trim(), plain]) {
+      for (let at = atEnd ? Math.max(0, lines.length - wanted.length) : from; at + wanted.length <= lines.length; at++) {
+        if (wanted.every((w, k) => form(lines[at + k]) === form(w))) return at;
+      }
+    }
+    return -1;
+  };
+  const edits = [];
+  let from = 0;
+  for (const { context, old, new: added, atEnd } of chunks) {
+    if (context !== null) {
+      const at = seek([context], from, false);
+      if (at === -1) return null;
+      from = at + 1;
+    }
+    if (old.length === 0) {
+      edits.push([lines.at(-1) === "" ? lines.length - 1 : lines.length, 0, added]);
+      continue;
+    }
+    let [wanted, next] = [old, added];
+    let at = seek(wanted, from, atEnd);
+    if (at === -1 && wanted.at(-1) === "") {
+      wanted = wanted.slice(0, -1);
+      if (next.at(-1) === "") next = next.slice(0, -1);
+      at = seek(wanted, from, atEnd);
+    }
+    if (at === -1) return null;
+    edits.push([at, wanted.length, next]);
+    from = at + wanted.length;
+  }
+  for (const [at, count, next] of edits.sort((a, b) => a[0] - b[0]).reverse()) lines.splice(at, count, ...next);
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
+/**
+ * The answer to an edit of Codex, which names no file: `tool_input.command` is a patch for one or more files, relative to `cwd`.
+ * Every file goes through the same check as an edit of Claude. After the edit that is each file as it is on disk; before it, the
+ * text it will have. A patch is denied only for a Floor finding that it adds. What was not checked is named and never denied.
+ */
+function runPatchHook(payload, isPreEdit, options) {
+  const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? resolve(payload.cwd.trim()) : process.cwd();
+  const isUi = (path) => UI_EXTS.has(extname(path).toLowerCase());
+  const { files, error } = readPatch(payload.tool_input?.command);
+  const answer = (additionalContext, decision = {}) => ({ hookSpecificOutput: { hookEventName: isPreEdit ? "PreToolUse" : "PostToolUse", ...decision, additionalContext } });
+  if (payload.tool_target_is_remote === true) return files.some((f) => isUi(f.moveTo ?? f.path)) ? answer("DSAF edit-time check: not checked: the files of this patch are on another machine.") : {};
+  const budget = hookStdinBudget(options);
+  const end = budget > 0 ? performance.now() + budget : Infinity;
+  const notChecked = [];
+  const skip = (path, why) => notChecked.push(`${hookContextMessage(path)} (${escCtl(why)})`);
+  const read = (path) => {
+    const { error: refused, preLst } = validatePreEditTargetPath(path, cwd);
+    if (refused) throw refused;
+    return preLst ? readPreEditText(path, preLst, Infinity) : null;
+  };
+  const check = (path, content) => {
+    const left = end - performance.now();
+    if (left <= 0) return { notChecked: "no time left" };
+    const input = { hook_event_name: isPreEdit ? "PreToolUse" : "PostToolUse", cwd, tool_input: { file_path: path, ...(isPreEdit ? { content } : {}) } };
+    return runHookStdin(JSON.stringify(input), { ...options, raw: true, gate: isPreEdit ? "pre-edit" : "post-edit", format: "codex", fileTimeoutMs: left === Infinity ? 0 : left });
+  };
+
+  // What each file will be when the whole patch is applied: `name` as the patch writes it, `text`, `before`, or `why` it is not known.
+  const after = new Map();
+  for (const { kind, path, moveTo, text, chunks } of files) {
+    const [from, to] = [resolve(cwd, path), resolve(cwd, moveTo ?? path)];
+    const earlier = after.get(from);
+    after.delete(from);
+    if (kind === "delete" || !isUi(to)) continue;
+    const next = { name: moveTo ?? path, text, before: null };
+    if (isPreEdit && !error) {
+      try {
+        next.before = earlier ? earlier.before : read(from);
+        if (kind === "update") {
+          const current = earlier ? earlier.text : next.before;
+          next.why = earlier?.why ?? (current === null ? "it is not there" : undefined);
+          next.text = next.why ? null : applyPatchChunks(current, chunks);
+          if (next.text === null) next.why ??= "the patch does not fit the file as it is now";
+        }
+      } catch (err) {
+        next.why = safeErr(err);
+      }
+    }
+    after.set(to, next);
+  }
+
+  const findings = [];
+  const fileOf = new Map();
+  const notes = new Set();
+  for (const [path, { name, text, before, why }] of after) {
+    if (isPreEdit && error) continue; // Codex does not apply it
+    let res = why ? { notChecked: why } : check(path, text);
+    if (isPreEdit && before !== null && res.findings) {
+      // Only what the patch adds: a finding with the same rule and message in the file as it is now is not from this patch.
+      const old = check(path, before);
+      if (old.notChecked) res = old;
+      else {
+        const id = (f) => JSON.stringify([f.ruleId, f.message]);
+        const left = (old.findings ?? []).map(id);
+        res.findings = res.findings.filter((f) => {
+          const at = left.indexOf(id(f));
+          if (at !== -1) left.splice(at, 1);
+          return at === -1;
+        });
+      }
+    }
+    if (res.notChecked) skip(name, res.notChecked);
+    for (const f of res.findings ?? []) {
+      findings.push(f);
+      fileOf.set(f, name);
+    }
+    if (res.findings?.length > 0 && res.note) notes.add(res.note);
+  }
+  if (error) notChecked.push(`${files.length > 0 ? "the rest of " : ""}the patch (${error})`);
+
+  findings.sort((a, b) => Number(b.tier === "floor") - Number(a.tier === "floor"));
+  const names = [...new Set(fileOf.values())];
+  const parts = [];
+  if (findings.length > 0) {
+    const on = names.length === 1 ? hookContextMessage(names[0]) : `${names.length} files`;
+    parts.push(hookFindingsMessage(findings, { isPreEdit, tier: String(options.tier || "floor").toLowerCase(), on, note: [...notes].join(""), where: (f) => `${hookContextMessage(fileOf.get(f))}, ` }));
+  }
+  if (notChecked.length > 0) parts.push(`DSAF edit-time check: not checked: ${notChecked.slice(0, 10).join("; ")}${notChecked.length > 10 ? ` (+${notChecked.length - 10} more)` : ""}.`);
+  if (parts.length === 0) return {};
+  const message = parts.join("\n");
+  // Codex counts a hook that says "allow" as failed, so without a denial there is only the context.
+  return answer(message, isPreEdit && findings.some((f) => f.tier === "floor") ? { permissionDecision: "deny", permissionDecisionReason: message } : {});
+}
+
+/** `options.raw` (for `runPatchHook`): the result is `{ findings, note }`, `{ notChecked }` or `{}` instead of an answer to the client. */
 export function runHookStdin(rawStdin, options = {}) {
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
@@ -28048,6 +28285,7 @@ export function runHookStdin(rawStdin, options = {}) {
   const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
   const autoGate = !optGate || optGate === "both";
   const isPreEdit = optGate === "pre-edit" || (autoGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
+  if (payload?.tool_name === "apply_patch" && !filePath) return runPatchHook(payload, isPreEdit, options);
   const isCursorPayload =
     fmtOpt === "cursor" ||
     (!fmtOpt &&
@@ -28057,6 +28295,7 @@ export function runHookStdin(rawStdin, options = {}) {
         payload?.hook_event_name === "beforeFileEdit" ||
         Array.isArray(payload?.workspace_roots)));
   const emitHookAnalysisError = (err, label = filePath ? basename(filePath) : "stdin") => {
+    if (options.raw) return { notChecked: safeErr(err).replace(/^not checked: /, "") };
     const errMsg = `DSAF hook analysis failed on ${label}: ${escCtl(safeErr(err))}`;
     if (isPreEdit) {
       return isCursorPayload
@@ -28222,21 +28461,17 @@ export function runHookStdin(rawStdin, options = {}) {
       return {};
     }
   }
-  const envNum = (name, dflt) => {
-    const raw = String(process.env[name] ?? "").trim();
-    const num = Number(raw);
-    return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
-  };
   const maxSizeLockedUnset = Boolean(cfg?.locked?.includes("maxFileSize")) && cfg?.maxFileSize == null;
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? (maxSizeLockedUnset ? 1_000_000 : envNum("DSAF_MAX_FILE_BYTES", 1_000_000));
-  // DSAF_FILE_TIMEOUT_MS can lower the budget of the edit-time scan, never raise it past what the client waits for.
-  const stdinBudgetMs = options.fileTimeoutMs ?? Math.min(envNum("DSAF_FILE_TIMEOUT_MS", HOOK_STDIN_BUDGET_MS) || HOOK_STDIN_BUDGET_MS, HOOK_STDIN_BUDGET_MS);
+  const stdinBudgetMs = hookStdinBudget(options);
   // A file the hook did not check is said, not passed over in silence: the agent must not read "no findings" into it.
   const emitNotChecked = (why) => {
+    if (options.raw) return { notChecked: why };
     const msg = `DSAF edit-time check on ${hookContextMessage(basename(filePath))}: not checked: ${why}.`;
     return isCursorPayload ? { additional_context: msg } : { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: msg } };
   };
-  const tooSlow = `too slow (the scan passed its ${stdinBudgetMs} ms budget)`;
+  const unread = (why) => (options.raw ? { notChecked: why } : {});
+  const tooSlow = `too slow (the scan passed its ${Math.ceil(stdinBudgetMs)} ms budget)`;
   const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
   const stdinHasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
@@ -28307,37 +28542,10 @@ export function runHookStdin(rawStdin, options = {}) {
     let diskText = null;
     const preLst = preTargetCheck?.preLst || null;
     if (preLst) {
-      if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) {
-        return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
-      }
-      let fd;
       try {
-        fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
-        const fst = fstatSync(fd);
-        if (!fst.isFile()) {
-          return emitHookAnalysisError(new Error("Refusing pre-edit check on symlink or non-regular file"));
-        }
-        if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && fst.size > maxFileBytes) {
-          return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
-        }
-        const maxBytes = Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 50_000_000;
-        const rawBuf = readFileSync(fd);
-        if (rawBuf.length > maxBytes) {
-          return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxBytes} bytes)`));
-        }
-        const decoded = decodeSourceBytes(rawBuf);
-        if (decoded === null) {
-          return emitHookAnalysisError(Object.assign(new Error(`Binary content: ${filePath}`), { code: "DSAF_BINARY" }));
-        }
-        diskText = decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
+        diskText = readPreEditText(filePath, preLst, maxFileBytes);
       } catch (readErr) {
         return emitHookAnalysisError(readErr);
-      } finally {
-        if (fd !== undefined) {
-          try {
-            closeSync(fd);
-          } catch {}
-        }
       }
     }
     const hasOwnProp = (o, k) => Boolean(o) && Object.prototype.hasOwnProperty.call(o, k);
@@ -28444,18 +28652,18 @@ export function runHookStdin(rawStdin, options = {}) {
     try {
       postLst = lstatSync(filePath);
     } catch {
-      return {};
+      return unread("it is not there");
     }
-    if (postLst.isSymbolicLink() || !postLst.isFile()) return {};
+    if (postLst.isSymbolicLink() || !postLst.isFile()) return unread("a link, or not a regular file");
     if (payloadCwd && inWorkspaceCwd) {
       const realCi = process.platform === "win32";
       try {
         const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
         const realTarget = (realpathSync.native || realpathSync)(filePath);
         const realRel = relative(realCi ? realCwd.toLowerCase() : realCwd, realCi ? realTarget.toLowerCase() : realTarget);
-        if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
+        if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return unread("outside the project");
       } catch {
-        return {};
+        return unread("its path could not be resolved");
       }
     }
     if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && postLst.size > maxFileBytes) {
@@ -28537,33 +28745,15 @@ export function runHookStdin(rawStdin, options = {}) {
   });
   if (blocking.length === 0) return {};
 
-  // Messages quote the edited file (selectors, attribute values, custom-rule text), and this string is read by the agent
-  // as hook output: one finding stays one line, without control characters, and is cut at HOOK_CONTEXT_MESSAGE_MAX.
-  const lines = blocking.slice(0, 10).map((f) => `- [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.ruleId)} (line ${escCtl(f.line)}): ${hookContextMessage(f.message)}`);
-  const more = blocking.length > 10 ? `\n  (+${blocking.length - 10} more)` : "";
   const hasFloor = blocking.some((f) => f.tier === "floor");
-  const hasReflex = blocking.some((f) => f.tier === "reflex");
-  const advice = hasFloor
-    ? "Fix Floor violations before finishing (inline dsaf-ignore cannot waive Floor rules)."
-    : hasReflex
-    ? "Resolve or document Reflex warnings with concrete dsaf-ignore rationale."
-    : "Remove obsolete dsaf-ignore directives to keep waivers honest.";
-  const tierLabel =
-    hasFloor || hasReflex
-      ? optTier === "all"
-        ? "Floor/Reflex"
-        : optTier === "reflex"
-        ? "Reflex"
-        : "Floor"
-      : "Unused-Ignore";
-  const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
   // A capped project stylesheet pass is said where it can matter: next to an outline finding that a companion class
   // defined in another stylesheet might have covered.
   const projNote =
     blocking.some((f) => f.ruleId === "dsaf/no-outline-none-naked") && loadProjectStylesheets().note?.status === "file-only"
       ? `\nNote: project stylesheets were not read for companion classes (${escCtl(loadProjectStylesheets().note.reason)}); only this file and --ds-css were.`
       : "";
-  const additionalMsg = `${prefixLabel} on ${hookContextMessage(basename(filePath))}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${projNote}`;
+  if (options.raw) return { findings: blocking, note: projNote };
+  const additionalMsg = hookFindingsMessage(blocking, { isPreEdit, tier: optTier, on: hookContextMessage(basename(filePath)), note: projNote });
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -29153,85 +29343,91 @@ function skipEnvPrefix(words, splitPayloads = null) {
 }
 
 /**
- * Every simple command in a shell command, also those inside `sh -c "…"`, `env -S`, `cmd /c` and `eval`, as
- * `{ words, ci, outerMap }`: `ci` is the word it starts, `outerMap` the place in `command` of each character of a payload.
+ * What a simple command runs: `starts`, the words that start a program (two for `cmd /c program …`), and `payloads`, the words
+ * that hold a command of their own, as in `sh -c "…"`, `env -S`, `cmd /c` and `eval`.
  */
+function readCommand(words) {
+  const payloads = [];
+  const ci = skipEnvPrefix(words, payloads);
+  const starts = [ci];
+  if (ci >= words.length) return { starts, payloads };
+  if (words[ci - 1]?.val === "eval") payloads.push({ word: words[ci], sliceStart: 0 });
+  if (ci + 1 < words.length) {
+    const bin = words[ci].val;
+    const isPosixShell = DSAF_SHELL_BIN_RE.test(bin);
+    const isWinCmd = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin);
+    if (isPosixShell) {
+      let fi = ci + 1;
+      let sawC = false;
+      let payloadIdx = -1;
+      let cmdSliceStart = 0;
+      while (fi < words.length) {
+        const opt = words[fi].val;
+        if (opt === "--") {
+          if (sawC) payloadIdx = fi + 1;
+          break;
+        }
+        if (opt === "-o" || opt === "+o" || opt === "-O" || opt === "+O" || opt === "--rcfile" || opt === "--init-file" || /^[-+][A-Za-z]*[oO]$/.test(opt)) {
+          fi += 2;
+          continue;
+        }
+        if (!sawC && DSAF_SHELL_C_FLAG_RE.test(opt)) {
+          sawC = true;
+          fi++;
+          continue;
+        }
+        if (!sawC && /^--command=.+$/.test(opt)) {
+          payloadIdx = fi;
+          cmdSliceStart = 10;
+          break;
+        }
+        if (/^--(?:rcfile|init-file)=/.test(opt) || /^[-+][A-Za-z0-9-]+$/.test(opt)) {
+          fi++;
+          continue;
+        }
+        if (sawC) payloadIdx = fi;
+        break;
+      }
+      if (payloadIdx !== -1 && payloadIdx < words.length) {
+        payloads.push({ word: words[payloadIdx], sliceStart: cmdSliceStart });
+      }
+    } else if (isWinCmd) {
+      let fi = ci + 1;
+      let payloadIdx = -1;
+      while (fi < words.length) {
+        const opt = words[fi].val;
+        if (/^\/c$/i.test(opt)) {
+          payloadIdx = fi + 1;
+          break;
+        }
+        if (/^\/(?:d|q|a|u|x|y|s|e:(?:on|off)|f:(?:on|off)|v:(?:on|off)|t:[0-9a-f]{1,2})$/i.test(opt)) {
+          fi++;
+          continue;
+        }
+        break;
+      }
+      if (payloadIdx !== -1 && payloadIdx < words.length) {
+        payloads.push({ word: words[payloadIdx], sliceStart: 0 });
+        if (payloadIdx + 1 < words.length) starts.push(payloadIdx);
+      }
+    } else if (!NOT_A_WRAPPER_RE.test(programName(words[ci]))) {
+      const at = words.findIndex((w, i) => i > ci && /^(?:-[a-z]*c|--?command)$/i.test(w.val));
+      if (at !== -1 && at + 1 < words.length) payloads.push({ word: words[at + 1], sliceStart: 0 });
+    }
+  }
+  return { starts, payloads };
+}
+
+/** Every simple command in a shell command, payloads included: `ci` is the word it starts, `outerMap` the place in `command` of each character of a payload. */
 function simpleCommands(command, depth = 0, outerMap = null) {
   const found = [];
   if (typeof command !== "string" || depth > 4) return found;
-  const addPayload = (word, sliceStart = 0) => {
-    const starts = word.charStarts.slice(sliceStart);
-    found.push(...simpleCommands(word.val.slice(sliceStart), depth + 1, outerMap ? starts.map((at) => outerMap[at]) : starts));
-  };
   for (const words of splitShellCommandsAndWords(command, { withOffsets: true })) {
-    const splitPayloads = [];
-    const ci = skipEnvPrefix(words, splitPayloads);
-    found.push({ words, ci, outerMap });
-    for (const sp of splitPayloads) addPayload(sp.word, sp.sliceStart);
-    if (ci >= words.length) continue;
-    if (words[ci - 1]?.val === "eval") addPayload(words[ci]);
-    if (ci + 1 < words.length) {
-      const bin = words[ci].val;
-      const isPosixShell = DSAF_SHELL_BIN_RE.test(bin);
-      const isWinCmd = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin);
-      if (isPosixShell) {
-        let fi = ci + 1;
-        let sawC = false;
-        let payloadIdx = -1;
-        let cmdSliceStart = 0;
-        while (fi < words.length) {
-          const opt = words[fi].val;
-          if (opt === "--") {
-            if (sawC) payloadIdx = fi + 1;
-            break;
-          }
-          if (opt === "-o" || opt === "+o" || opt === "-O" || opt === "+O" || opt === "--rcfile" || opt === "--init-file" || /^[-+][A-Za-z]*[oO]$/.test(opt)) {
-            fi += 2;
-            continue;
-          }
-          if (!sawC && DSAF_SHELL_C_FLAG_RE.test(opt)) {
-            sawC = true;
-            fi++;
-            continue;
-          }
-          if (!sawC && /^--command=.+$/.test(opt)) {
-            payloadIdx = fi;
-            cmdSliceStart = 10;
-            break;
-          }
-          if (/^--(?:rcfile|init-file)=/.test(opt) || /^[-+][A-Za-z0-9-]+$/.test(opt)) {
-            fi++;
-            continue;
-          }
-          if (sawC) payloadIdx = fi;
-          break;
-        }
-        if (payloadIdx !== -1 && payloadIdx < words.length) {
-          addPayload(words[payloadIdx], cmdSliceStart);
-        }
-      } else if (isWinCmd) {
-        let fi = ci + 1;
-        let payloadIdx = -1;
-        while (fi < words.length) {
-          const opt = words[fi].val;
-          if (/^\/c$/i.test(opt)) {
-            payloadIdx = fi + 1;
-            break;
-          }
-          if (/^\/(?:d|q|a|u|x|y|s|e:(?:on|off)|f:(?:on|off)|v:(?:on|off)|t:[0-9a-f]{1,2})$/i.test(opt)) {
-            fi++;
-            continue;
-          }
-          break;
-        }
-        if (payloadIdx !== -1 && payloadIdx < words.length) {
-          addPayload(words[payloadIdx]);
-          if (payloadIdx + 1 < words.length) found.push({ words, ci: payloadIdx, outerMap });
-        }
-      } else if (!NOT_A_WRAPPER_RE.test(programName(words[ci]))) {
-        const at = words.findIndex((w, i) => i > ci && /^(?:-[a-z]*c|--?command)$/i.test(w.val));
-        if (at !== -1 && at + 1 < words.length) addPayload(words[at + 1]);
-      }
+    const { starts, payloads } = readCommand(words);
+    for (const ci of starts) found.push({ words, ci, outerMap });
+    for (const { word, sliceStart } of payloads) {
+      const at = word.charStarts.slice(sliceStart);
+      found.push(...simpleCommands(word.val.slice(sliceStart), depth + 1, outerMap ? at.map((i) => outerMap[i]) : at));
     }
   }
   return found;
@@ -29245,11 +29441,21 @@ function hookWordAfter(words, idx) {
 
 /** What a word names as a path: a Windows path keeps the backslashes that a POSIX shell would take as escapes. */
 const wordPath = (w) => (w.unquotedBackslash && !/[/"']/.test(w.raw) && /\\[\w.@-]/.test(w.raw) ? w.raw : w.val);
-/** The absolute path that a word names, with the home directory filled in; null for a relative path, a pattern or another variable. */
-function knownPath(w) {
-  const home = w.raw.startsWith("~/") ? /^~/ : w.raw.startsWith("'") ? null : /^\$(?:HOME|\{HOME\})(?=\/)/;
-  const path = home ? wordPath(w).replace(home, () => homedir()) : wordPath(w);
-  return isAbsolute(path) && !/[$`*?]/.test(path) ? path : null;
+/**
+ * The path that a word names, absolute, or null for a pattern or a variable. `$HOME` and `~` are filled in, and with `dir`, the
+ * directory the command runs in, so are `$CLAUDE_PROJECT_DIR` and a relative path. `isPath`: a word without a slash is a path too.
+ */
+function knownPath(w, dir = null, isPath = false) {
+  let path = wordPath(w);
+  if (!w.raw.startsWith("'")) {
+    if (w.raw.startsWith("~/")) path = homedir() + path.slice(1);
+    path = path.replace(/^\$(?:HOME|\{HOME\})(?=\/)/, () => homedir());
+    if (dir) path = path.replace(/^\$(?:CLAUDE_PROJECT_DIR|\{CLAUDE_PROJECT_DIR\})(?=\/|$)/, () => dir);
+  }
+  if (/[$`*?%]|^~/.test(path)) return null;
+  if (isAbsolute(path)) return path;
+  if (/^[a-z]:/i.test(path) || (sep === "/" && path.includes("\\"))) return null; // written for Windows
+  return dir && (isPath || /[\\/]/.test(path)) ? resolve(dir, path) : null;
 }
 const programName = (w) => wordPath(w).replace(/^.*[/\\]/, "").replace(/\.(?:exe|cmd)$/i, "").toLowerCase();
 
@@ -29346,10 +29552,13 @@ export function findDsafHookPinMatches(command) {
 }
 
 /** A `dsaf` program inside the package of someone else, such as `node_modules/@other/dsaf/bin/dsaf.mjs`. */
-const FOREIGN_DSAF_PATH_RE = /(?:^|[\\/])@(?!cyberskill[\\/+])[^\\/]+[\\/+]dsaf(?:@[^\\/]*)?[\\/]/i;
+const FOREIGN_DSAF_PATH_RE = /(?:^|[\\/])(?:@(?!cyberskill[\\/+])[^\\/]+[\\/+]dsaf(?:@[^\\/]*)?|node_modules[\\/](?!\.bin[\\/]|\.pnpm[\\/]|(?:@cyberskill[\\/])?dsaf(?:[\\/]|$))(?!.*[\\/]node_modules[\\/])[^\\/]+)(?:[\\/]|$)/i;
 
 // Runner flags whose value is the next word, and those that run code instead of a script file.
 const NODE_VALUE_FLAG_RE = /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--env-file|--env-file-if-exists|--preload|--tsconfig|--config|--title)$/;
+// `pnpm [exec] dsaf`, `yarn [run|exec] dsaf`, `npx --no-install dsaf` and `npm exec --no dsaf` start the installed program and
+// never fetch one. Plain `npx dsaf` may fetch another npm package.
+const LOCAL_BIN_RUNNER_RE = /^(?:pnpm(?: exec)?|yarn(?: (?:run|exec))?|npx --no(?:-install)?|npm exec --no)(?: --)?$/;
 const NODE_CODE_FLAG_RE = /^(?:-e|--eval|-p|--print|-pe|-c|--check|-i|--interactive|--test|--run)$/;
 
 /** Index of the script that `node`, `bun`, `deno` or `tsx` at word `ci` starts: its first word that is not a flag; or -1. */
@@ -29375,9 +29584,11 @@ function dsafCallAt(words, at) {
   const targets = matchDsafHookPkgTargets(words, at);
   if (targets.length > 0) return { kind: "package", at, scriptAt: words.indexOf(targets[0].word), last: targets[0].hookAt, targets };
   const runner = programName(words[at]);
-  const scriptAt = DSAF_SCRIPT_RUNNER_RE.test(runner) ? runnerScriptAt(words, at) : at;
+  const binAt = words.findIndex((w, i) => i > at && w.val === "dsaf");
+  const isLocalBin = binAt !== -1 && LOCAL_BIN_RUNNER_RE.test([runner, ...words.slice(at + 1, binAt).map((w) => w.val)].join(" "));
+  const scriptAt = isLocalBin ? binAt : DSAF_SCRIPT_RUNNER_RE.test(runner) ? runnerScriptAt(words, at) : at;
   const path = scriptAt === -1 ? "" : wordPath(words[scriptAt]);
-  if (/[\r\n]/.test(path) || FOREIGN_DSAF_PATH_RE.test(path)) return null;
+  if (/[\r\n]/.test(path) || FOREIGN_DSAF_PATH_RE.test(normalize(path))) return null;
   if (DSAF_HOOK_SCRIPT_WORD_RE.test(path)) return { kind: "script", at, scriptAt, last: scriptAt, targets };
   const last = /(?:^|[\\/])dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/i.test(path) && !DSAF_PKG_WORD_RE.test(path) ? hookWordAfter(words, scriptAt) : -1;
   // `bun run dsaf` starts a script of the project.
@@ -29401,10 +29612,10 @@ function dsafCallIn(words, ci) {
 const readsStdin = (words, call) => words.slice(call.last + 1).some((w) => w.val === "stdin");
 
 /** The DSAF edit hooks (`hook stdin`) that a shell command starts, in order: `kind`, the `path` of the script as written, and its `file`. */
-export function parseDsafHooks(command) {
+export function parseDsafHooks(command, dir = null) {
   return simpleCommands(command).flatMap(({ words, ci }) => {
     const call = dsafCallIn(words, ci);
-    return call && readsStdin(words, call) ? [call.kind === "package" ? { kind: call.kind, path: null, file: null } : { kind: call.kind, path: wordPath(words[call.scriptAt]), file: knownPath(words[call.scriptAt]) }] : [];
+    return call && readsStdin(words, call) ? [call.kind === "package" ? { kind: call.kind, path: null, file: null } : { kind: call.kind, path: wordPath(words[call.scriptAt]), file: knownPath(words[call.scriptAt], dir) }] : [];
   });
 }
 
@@ -29430,27 +29641,204 @@ export function agentHookCommand(agent = "claude", { trackLatest = false } = {})
 }
 
 const DSAF_FILE_RE = /[\\/](?:dsaf-hook\.mjs|dsaf\.(?:mjs|cjs|cmd|ps1|bat)|@cyberskill[\\/]dsaf(?:[\\/].*)?)$/i;
+const SHELL_WORD_RE = /^(?:if|then|elif|else|fi|while|until|for|do|done|case|esac|function|select|!|\{|\})$/;
 
-/**
- * An absolute path that a DSAF hook command needs and that does not exist, or null: its script or runner, and any other path
- * of DSAF in the command, such as the one a guard tests. The arguments of the hook are not looked at. A relative path, or one
- * with a variable in it, is not known here, so it is not called dead.
- */
-export function deadHookPath(command) {
-  if (!isDsafHookCmd(command)) return null;
-  for (const { words, ci } of simpleCommands(command)) {
-    const call = dsafCallIn(words, ci);
-    // A shell runs a package name in backticks as a command.
-    if (call?.targets.some(({ word }) => word.raw.includes("`"))) return words[call.scriptAt].raw;
-    for (let i = 0; i <= (call?.last ?? words.length - 1); i++) {
-      const path = knownPath(words[i]) ?? wordPath(words[i]).replace(/^[\w-]+=/, "");
-      const started = i === ci || i === call?.at || i === call?.scriptAt || /^(?:-[defhrsxL]|cd)$/.test(words[i - 1]?.val);
-      const program = programName(words[i]);
-      const needed = DSAF_FILE_RE.test(path) || (started && (program === "dsaf" || DSAF_SCRIPT_RUNNER_RE.test(program) || DSAF_HOOK_PKG_RUNNERS.has(program) || DSAF_SHELL_BIN_RE.test(program)));
-      if (needed && isAbsolute(path) && !/[$`*?]/.test(path) && !existsSync(path)) return path;
-    }
+/** The simple commands of a shell command (arrays of words) with the operators and the words of the shell between them. */
+function shellTokens(command) {
+  const tokens = [];
+  let from = 0;
+  const operatorsUpTo = (to) => {
+    const text = command.slice(from, to).replace(/\\\r?\n/g, " ").replace(/#.*/g, "");
+    for (const [op] of text.matchAll(/&?[<>]+[&|]?|&&|\|\||\|&?|[;&()\n]/g)) if (!/[<>]/.test(op)) tokens.push(op[0] === "|" && op !== "||" ? "|" : op);
+    return /[<>][&|]?\s*$/.test(text);
+  };
+  for (let words of splitShellCommandsAndWords(command, { withOffsets: true })) {
+    const isRedirect = operatorsUpTo(words[0].start);
+    from = words.at(-1).end;
+    if (isRedirect) continue;
+    for (; words.length > 0 && SHELL_WORD_RE.test(words[0].raw); words = words.slice(1)) tokens.push(words[0].raw);
+    if (words.length > 0) tokens.push(words);
+  }
+  operatorsUpTo(command.length);
+  return tokens;
+}
+
+/** What a DSAF call cannot start without: the first of its program, script or other DSAF file that is not there; or null. */
+function missingForCall(words, ci, call, dir) {
+  // A shell runs a package name in backticks as a command.
+  if (call.targets.some(({ word }) => word.raw.includes("`"))) return words[call.scriptAt].raw;
+  for (let i = 0; i <= call.last; i++) {
+    const isFile = i === call.scriptAt && i !== call.at && DSAF_SCRIPT_RUNNER_RE.test(programName(words[call.at]));
+    const started = i === ci || i === call.at || isFile;
+    const path = /^[\w-]+=/.test(words[i].val) ? null : knownPath(words[i], started ? dir : null, isFile);
+    if (path !== null && (started || DSAF_FILE_RE.test(path)) && !existsSync(path)) return path;
   }
   return null;
+}
+
+/**
+ * Can a shell that runs `command` in `dir` get to a DSAF call that works? Follows `&&`, `||`, `if` and the like: a call behind a
+ * test that fails does not run, a call after `||` or `else` does. `missing` is the first path that is not there. A path that is
+ * not known here (another variable, or a relative path without `dir`) counts as there.
+ */
+function judgeDsafHook(command, dir) {
+  const found = { runs: false, missing: null };
+  // The exit statuses that are possible after a step: 0, 1, both, or none when the shell does not get past it.
+  const ANY = [0, 1];
+  const both = (a, b) => [...new Set([...a, ...b])];
+  const runWords = (words, depth) => {
+    const { starts, payloads } = readCommand(words);
+    let status = [];
+    for (const ci of starts) {
+      const call = dsafCallIn(words, ci);
+      if (!call || !readsStdin(words, call)) continue;
+      const missing = missingForCall(words, ci, call, dir);
+      found.missing ??= missing;
+      found.runs ||= missing === null;
+      status = missing === null ? ANY : [1];
+    }
+    const [ci] = starts;
+    if (status.length === 0) for (const { word, sliceStart } of payloads) status = both(status, runText(word.val.slice(sliceStart), depth + 1));
+    if (status.length === 0) status = plainStatus(words.slice(ci));
+    // Nothing runs after `exit` and `exec program`; `exec 2>file` only redirects.
+    return words[ci]?.val === "exit" || (words[ci] && !/^\d$/.test(words[ci].val) && words.slice(0, ci).some((w) => w.val === "exec")) ? [] : status;
+  };
+  /** The status of a command that starts no DSAF: known for a test of one file, for `cd`, and for a program that is not there. */
+  const plainStatus = (words) => {
+    if (words.length === 0) return ANY;
+    const head = words[0].val;
+    if (/^(?:true|:)$/.test(head)) return [0];
+    if (head === "false") return [1];
+    const [flag, file, ...rest] = words.slice(words[1]?.val === "!" ? 2 : 1);
+    const isTest = /^(?:\[\[?|test)$/.test(head);
+    if (isTest && !(file && /^-[defhrsxL]$/.test(flag.val) && rest.every((w) => /^(?:\]\]?|\d)$/.test(w.val)))) return ANY;
+    const path = head === "cd" ? words[1] && knownPath(words[1], dir, true) : isTest ? knownPath(file, dir, true) : knownPath(words[0], dir);
+    if (head === "cd") dir = path;
+    if (!path) return ANY;
+    const there = existsSync(path);
+    if (!there) found.missing ??= path;
+    return isTest || head === "cd" ? [Number(there === (isTest && words[1].val === "!"))] : there ? ANY : [1];
+  };
+  const runText = (text, depth) => {
+    if (depth > 4) return ANY;
+    const tokens = shellTokens(text);
+    let i = 0;
+    const list = (status, ends = []) => {
+      while (i < tokens.length && !ends.includes(tokens[i])) {
+        const op = tokens[i];
+        if (op === "&&" || op === "||") {
+          for (i++; tokens[i] === "\n"; ) i++;
+          const wanted = op === "&&" ? 0 : 1;
+          status = both(status.filter((s) => s !== wanted), pipeline(status.filter((s) => s === wanted)));
+        } else if (/^[;&\n]$/.test(op)) i++;
+        else status = pipeline(status);
+      }
+      i++;
+      return status;
+    };
+    const pipeline = (status) => {
+      let last = step(status);
+      while (tokens[i] === "|") {
+        i++;
+        last = step(status);
+      }
+      return last;
+    };
+    const step = (status) => {
+      const token = tokens[i++];
+      if (Array.isArray(token)) return status.length > 0 ? runWords(token, depth) : [];
+      if (token === "!") return step(status).map((s) => 1 - s);
+      if (token === "{") return list(status, ["}"]);
+      if (token === "(") {
+        const out = list(status, [")"]);
+        return out.length > 0 || status.length === 0 ? out : ANY; // `exit` ends only the subshell
+      }
+      if (token === "if") {
+        let out = [];
+        for (let left = status; ; ) {
+          const tested = list(left, ["then"]);
+          left = tested.filter((s) => s === 1);
+          out = both(out, list(tested.filter((s) => s === 0), ["elif", "else", "fi"]));
+          const end = tokens[i - 1];
+          if (end === "else") return both(out, list(left, ["fi"]));
+          if (end !== "elif") return both(out, left.map(() => 0));
+        }
+      }
+      if (token === "while" || token === "until" || token === "for") {
+        const tested = token === "for" ? (list([], ["do"]), status) : list(status, ["do"]).filter((s) => s === (token === "while" ? 0 : 1));
+        list(tested, ["done"]);
+        return status.length > 0 ? ANY : [];
+      }
+      throw new Error("not read"); // `case`, a function, or words out of place
+    };
+    return list([0]);
+  };
+  try {
+    runText(command, 0);
+  } catch {
+    // ponytail: without the order of the commands, a call counts as reached; read `case` too if such a hook turns up.
+    found.runs = simpleCommands(command).some(({ words, ci }) => {
+      const call = dsafCallIn(words, ci);
+      return call && readsStdin(words, call) && missingForCall(words, ci, call, null) === null;
+    });
+  }
+  return found;
+}
+
+/** Null when `command` holds no DSAF hook, or one that works; else the path that is not there, or the command when it never gets to DSAF. */
+export function deadHookPath(command, dir = null) {
+  if (!isDsafHookCmd(command)) return null;
+  const { runs, missing } = judgeDsafHook(command, dir);
+  return runs ? null : missing ?? command;
+}
+
+const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+/** Every object in a hook config that has a `command`, wherever it stands. */
+export function hookCommandNodes(parsed) {
+  const nodes = [];
+  const seen = new Set();
+  for (const stack = [parsed]; stack.length > 0; ) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (!Array.isArray(node) && typeof node.command === "string") nodes.push(node);
+    for (const [key, value] of Object.entries(node).reverse()) if (!HOOK_DANGEROUS_OBJ_KEYS.has(key)) stack.push(value);
+  }
+  return nodes;
+}
+
+/** The slots of an edit: after it, before it. */
+const editSlots = (agent) => (agent === "cursor" ? ["postToolUse", "preToolUse"] : ["PostToolUse", "PreToolUse"]);
+const slotEntries = (cfg, key) => (Array.isArray(cfg?.hooks?.[key]) ? cfg.hooks[key] : []);
+
+/**
+ * The DSAF hooks in the parsed hook config of `agent`, for the installers, `update` and `doctor` alike:
+ * `slot`, the edit slot in which the client reads the command, or null when the client does not read it there; `missing`, what
+ * keeps the command from starting DSAF (`deadHookPath`). `dir`: the project the hooks run in.
+ */
+export function readDsafHooks(cfg, agent, dir = null) {
+  const read = new Map();
+  if (agent && !(agent === "cursor" && typeof cfg?.version !== "number")) {
+    for (const slot of editSlots(agent)) {
+      for (const entry of slotEntries(cfg, slot)) for (const hook of agent === "cursor" ? [entry] : Array.isArray(entry?.hooks) ? entry.hooks : []) read.set(hook, slot);
+    }
+  }
+  return hookCommandNodes(cfg)
+    .filter((node) => isDsafHookCmd(node.command))
+    .map((node) => ({ command: node.command, slot: read.get(node) ?? null, missing: deadHookPath(node.command, dir) }));
+}
+
+/** Refuses a config whose hooks are not of the type the client reads, before anything is written: DSAF would have to drop them. */
+export function assertHookConfig(cfg, agent, label) {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error(`Existing ${label} must be a JSON object.`);
+  const { hooks } = cfg;
+  if (agent === "cursor" && cfg.version !== undefined && typeof cfg.version !== "number") throw new Error(`Existing ${label}: 'version' must be a number. Correct it, then run the command again.`);
+  if (hooks === undefined || (Array.isArray(hooks) && hooks.length === 0)) return; // an empty list holds nothing to lose
+  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) throw new Error(`Existing ${label}: 'hooks' must be an object. Correct it, then run the command again.`);
+  for (const key of new Set([...editSlots(agent), ...editSlots("claude")])) {
+    if (hooks[key] !== undefined && !Array.isArray(hooks[key])) throw new Error(`Existing ${label}: 'hooks.${key}' must be an array. Correct it, then run the command again.`);
+  }
 }
 
 /**
@@ -29483,14 +29871,16 @@ function keepDsafHooks(entries, cursor, options) {
 
 /** The entries of one slot without the commands that are DSAF's as a whole; `stuck` gets those that only hold a DSAF hook. */
 function dropDsafHooks(entries, stuck) {
-  const stays = (hook) => {
-    if (ownDsafHook(hook?.command)) return false;
-    if (isDsafHookCmd(hook?.command)) stuck.push(hook.command);
-    return true;
+  const left = (hook) => {
+    if (!isDsafHookCmd(hook?.command)) return [hook];
+    if (ownDsafHook(hook.command)) return [];
+    const command = moveHookPins(hook.command);
+    stuck.push(command);
+    return [{ ...hook, command }];
   };
   return entries.flatMap((entry) => {
-    if (!Array.isArray(entry?.hooks) || entry.hooks.length === 0) return stays(entry) ? [entry] : [];
-    const hooks = entry.hooks.filter(stays);
+    if (!Array.isArray(entry?.hooks) || entry.hooks.length === 0) return left(entry);
+    const hooks = entry.hooks.flatMap(left);
     return hooks.length > 0 ? [{ ...entry, hooks }] : [];
   });
 }
@@ -29500,7 +29890,7 @@ function dropDsafHooks(entries, stuck) {
  * can run, an old pin, a command whose path is gone, an exact duplicate, or a layout the client does not read. `stuck`:
  * the commands it cannot repair.
  */
-export function inspectDsafHookState(filePath, agent, trackLatest = false) {
+export function inspectDsafHookState(filePath, agent, { trackLatest = false, dir = null } = {}) {
   const none = { configured: false, hasPre: false, hasPost: false, stuck: [] };
   let cfg;
   try {
@@ -29513,22 +29903,20 @@ export function inspectDsafHookState(filePath, agent, trackLatest = false) {
   }
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return none;
   const cursor = agent === "cursor";
-  const slot = (key) => (Array.isArray(cfg.hooks?.[key]) ? cfg.hooks[key] : []);
-  const isOwn = (h) => isDsafHookCmd(h?.command);
-  const holds = (key) => slot(key).some((e) => (cursor ? isOwn(e) : Array.isArray(e?.hooks) && e.hooks.some(isOwn)));
-  // Cursor does not read the nested Claude layout that older releases wrote.
-  const legacy = (key) => cursor && slot(key).some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => ownDsafHook(h?.command)));
-  const [postKey, preKey] = cursor ? ["postToolUse", "preToolUse"] : ["PostToolUse", "PreToolUse"];
-  const legacyPost = legacy("PostToolUse");
-  const legacyPre = legacy("PreToolUse");
-  const kept = [postKey, preKey].map((key) => ({ has: holds(key), before: slot(key), ...keepDsafHooks(slot(key), cursor, { trackLatest }) }));
-  const current = ({ has, before, entries, command }) => (!has || command !== null) && JSON.stringify(entries) === JSON.stringify(before);
+  const inSlots = readDsafHooks({ ...cfg, version: 1 }, agent, dir);
+  // Cursor does not read the nested Claude layout that older releases wrote; the installer moves it.
+  const [legacyPost, legacyPre] = editSlots("claude").map((key) => cursor && slotEntries(cfg, key).some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => ownDsafHook(h?.command))));
+  const [post, pre] = editSlots(agent).map((key) => {
+    const has = inSlots.some((h) => h.slot === key);
+    const before = slotEntries(cfg, key);
+    const { entries, command, stuck } = keepDsafHooks(before, cursor, { trackLatest, dir });
+    return { has, stuck, current: (!has || command !== null) && JSON.stringify(entries) === JSON.stringify(before) };
+  });
   return {
-    configured:
-      kept.some((k) => k.has) && !legacyPost && !legacyPre && !(cursor && typeof cfg.version !== "number") && kept.every(current),
-    hasPre: kept[1].has || legacyPre,
-    hasPost: kept[0].has || legacyPost,
-    stuck: kept.flatMap((k) => k.stuck),
+    configured: (post.has || pre.has) && !legacyPost && !legacyPre && !(cursor && typeof cfg.version !== "number") && post.current && pre.current,
+    hasPre: pre.has || legacyPre,
+    hasPost: post.has || legacyPost,
+    stuck: [...post.stuck, ...pre.stuck],
   };
 }
 
@@ -29547,12 +29935,12 @@ const quotePath = (path) => (/[$`!]/.test(path) ? `'${path.replaceAll("'", "'\\'
  * launcher that works when its path is gone, and the one asked for with `local` or `trackLatest`; environment and arguments
  * stay. `stuck`: the command is not what was asked for, or cannot run, and DSAF does not change it.
  */
-export function keptHookCommand(command, { local, scriptPath, trackLatest }) {
+export function keptHookCommand(command, { local, scriptPath, trackLatest, dir }) {
   const moved = moveHookPins(command);
-  const dead = deadHookPath(moved);
+  const dead = deadHookPath(moved, dir);
   const own = ownDsafHook(moved);
   if (!own) {
-    const asked = parseDsafHooks(moved).every((h) => (local ? h.file === scriptPath : !trackLatest || h.kind === "package")) && (!trackLatest || local || findDsafHookPinMatches(moved).length === 0);
+    const asked = parseDsafHooks(moved, dir).every((h) => (local ? h.file === scriptPath : !trackLatest || h.kind === "package")) && (!trackLatest || local || findDsafHookPinMatches(moved).length === 0);
     return { command: moved, stuck: dead !== null || !asked };
   }
   const { kind, words, at, scriptAt, last } = own;
@@ -29560,17 +29948,19 @@ export function keptHookCommand(command, { local, scriptPath, trackLatest }) {
   let next = moved;
   if (local) {
     // A runner that is there keeps its flags; `npx` and a bare script get `node`.
-    const keepRunner = kind !== "package" && scriptAt !== at && (dead === null || dead !== knownPath(words[at]));
+    const keepRunner = DSAF_SCRIPT_RUNNER_RE.test(programName(words[at])) && scriptAt !== at && (dead === null || dead !== knownPath(words[at], dir));
     next = keepRunner ? withLauncher(scriptAt, quotePath(scriptPath)) : withLauncher(at, `node ${quotePath(scriptPath)}`);
   } else if (dead !== null || (trackLatest && kind !== "package")) {
     next = withLauncher(at, `npx -y @cyberskill/dsaf${trackLatest ? "" : `@${CI_REPORT_VERSION}`} hook`);
   } else if (trackLatest) {
     for (const m of findDsafHookPinMatches(moved).reverse()) next = next.slice(0, m.start - 1) + next.slice(m.end);
   }
-  return deadHookPath(next) === null ? { command: next, stuck: false } : { command: moved, stuck: true };
+  return deadHookPath(next, dir) === null ? { command: next, stuck: false } : { command: moved, stuck: true };
 }
 
 export const stuckHookNote = (file, command) => `${file} holds a DSAF hook in a command that DSAF does not change, because the command does more than start DSAF or a path in it is gone. Change or remove it by hand: ${command}`;
+
+export const CODEX_TRUST_NOTE = "Codex runs a new or changed hook only after you review it with /hooks, and reads .codex/ only in a project that it trusts.";
 
 /** Without `gate`, the slots that already hold a DSAF entry stay as they are; a first install is post-edit. */
 export function installAgentHook({ agent = "claude", dir = ".", local = false, gate, trackLatest = false } = {}) {
@@ -29594,7 +29984,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
 
   const targetFile = join(projectDir, relTarget);
   assertWritableOutputFile(targetFile, relTarget, { rootDir: projectDir });
-  const { hasPre, hasPost } = gate ? {} : inspectDsafHookState(targetFile, agent);
+  const { hasPre, hasPost } = gate ? {} : inspectDsafHookState(targetFile, agent, { dir: projectDir });
   const cleanGate = String(gate || (hasPre ? (hasPost ? "both" : "pre-edit") : "post-edit")).trim().toLowerCase();
   if (!["post-edit", "pre-edit", "both"].includes(cleanGate)) {
     throw new Error(`Unsupported hook gate '${gate}'. Expected post-edit, pre-edit, or both.`);
@@ -29627,29 +30017,27 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
       } catch {
         throw new Error(`Existing ${relTarget} is not valid JSON.`);
       }
-      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
-        throw new Error(`Existing ${relTarget} must be a JSON object.`);
-      }
+      assertHookConfig(cfg, agent, relTarget);
     }
   }
+  if (!cfg.hooks || Array.isArray(cfg.hooks)) cfg.hooks = {};
 
   // Keeps the DSAF entries of a slot, and adds `fresh` when none of them does what is asked; the result is the one that does.
   const stuck = [];
   const upsertSlot = (slotKey, slotCmd, fresh) => {
-    const kept = keepDsafHooks(Array.isArray(cfg.hooks[slotKey]) ? cfg.hooks[slotKey] : [], agent === "cursor", { local, scriptPath, trackLatest });
+    const kept = keepDsafHooks(cfg.hooks[slotKey] ?? [], agent === "cursor", { local, scriptPath, trackLatest, dir: projectDir });
     cfg.hooks[slotKey] = kept.command === null ? [...kept.entries, fresh] : kept.entries;
     stuck.push(...kept.stuck);
     return kept.command ?? slotCmd;
   };
   const removeSlot = (slotKey) => {
-    if (!Array.isArray(cfg.hooks[slotKey])) return;
+    if (!cfg.hooks[slotKey]) return;
     cfg.hooks[slotKey] = dropDsafHooks(cfg.hooks[slotKey], stuck);
     if (cfg.hooks[slotKey].length === 0) delete cfg.hooks[slotKey];
   };
 
   if (agent === "cursor") {
-    if (typeof cfg.version !== "number") cfg.version = 1;
-    if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
+    cfg.version ??= 1;
 
     // The nested layout of older releases, which Cursor does not read.
     removeSlot("PostToolUse");
@@ -29663,8 +30051,6 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     if (wantPre) preCmd = upsertSlot("preToolUse", preCmd, freshEntry(preCmd));
     else removeSlot("preToolUse");
   } else {
-    if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
-
     const freshEntry = (command, statusMessage) => ({ matcher: "Edit|Write", hooks: [{ type: "command", command, timeout: 5, statusMessage }] });
 
     if (wantPost) cmd = upsertSlot("PostToolUse", cmd, freshEntry(cmd, "DSAF edit-time Floor check"));
@@ -30214,11 +30600,6 @@ export function startCheckTarget(target, options = {}) {
     for (const list of [skipped, failed]) dropIgnored(list, (x) => join(canonicalizePathWithAncestor(dirname(resolve(startDir, x.path))), basename(x.path)), (x) => x.path, true);
   }
   // C1 per-file guards: one oversized, undecodable or pathological file must not stall or kill the whole run.
-  const envNum = (name, dflt) => {
-    const raw = String(process.env[name] ?? "").trim();
-    const num = Number(raw);
-    return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
-  };
   assertFlagsRespectLocks(cfg, { profile: options.profile, ruleSet: options.ruleSet, maxFileSize: options.maxFileBytes, gateVendored: options.gateVendored });
   const maxSizeLockedUnset = Boolean(cfg?.locked?.includes("maxFileSize")) && cfg?.maxFileSize == null;
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? (maxSizeLockedUnset ? 1_000_000 : envNum("DSAF_MAX_FILE_BYTES", 1_000_000));
@@ -30596,6 +30977,8 @@ function main() {
         (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|postToolUse)"/.test(rawText) ||
           /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:beforeFileEdit|afterFileEdit)"/i.test(rawText) ||
           /"workspace_roots"\s*:/i.test(rawText)));
+    // An edit of Codex is denied only for a finding.
+    if (/"tool_name"\s*:\s*"apply_patch"/.test(rawText)) return { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: msg } };
     return isCursor
       ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
       : {
@@ -30823,6 +31206,7 @@ function main() {
     try {
       const res = installAgentHook({ agent: flags.agent, dir: flags.dir, local: flags.local, gate: flags.gateExplicit ? flags.gate : undefined, trackLatest: flags.trackLatest });
       for (const command of res.stuck ?? []) console.error(`DSAF_HOOK_NOTE: ${stuckHookNote(res.file, command)}`);
+      if (res.agent === "codex") console.error(`DSAF_HOOK_NOTE: ${CODEX_TRUST_NOTE}`);
       console.log(`DSAF_HOOK_INSTALLED: agent=${res.agent} gate=${res.gate || "post-edit"} file=${res.file} command=${res.command}`);
       return exitAfterStdoutFlush(0);
     } catch (err) {

@@ -589,16 +589,17 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
 
 /**
  * spawnSync's result shape from an async child, so the thread stays stoppable while the child runs. In the tool
- * worker the child's pid is reported to the main thread, which kills it when the call is cancelled or times out.
+ * worker the child's pid is reported to the main thread, which kills it when the call is cancelled or times out. When the
+ * server itself is ended, the child ends too (lib/parent-watch.mjs).
  */
-function runChild(file, argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = process.env, stderr = "pipe" } = {}) {
+function runNode(argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = process.env, stderr = "pipe" } = {}) {
   return new Promise((done) => {
     let out = "";
     let errOut = "";
     let error = null;
     let child;
     try {
-      child = spawn(file, argv, { env, stdio: ["ignore", "pipe", stderr] });
+      child = spawn(process.execPath, ["--import", new URL("./lib/parent-watch.mjs", import.meta.url).href, ...argv], { env, stdio: ["ignore", "pipe", stderr] });
     } catch (err) {
       done({ status: null, stdout: out, stderr: errOut, error: err });
       return;
@@ -700,7 +701,7 @@ async function executeTool(name, args = {}) {
         if (cached.ok && !cached.stale) {
           updateStatus = cached;
         } else {
-          const probe = await runChild(process.execPath, [fileURLToPath(new URL("./update-check.mjs", import.meta.url)), "--json"], { timeout: 2200, stderr: "ignore" });
+          const probe = await runNode([fileURLToPath(new URL("./update-check.mjs", import.meta.url)), "--json"], { timeout: 2200, stderr: "ignore" });
           if (probe.status === 0 && probe.stdout) {
             try {
               const parsed = JSON.parse(probe.stdout);
@@ -1231,7 +1232,7 @@ async function executeTool(name, args = {}) {
       const rtPath = join(dirname(fileURLToPath(import.meta.url)), "audit-runtime.mjs");
       // An MCP call asks to inspect a document, not to run code shipped next to it: the child never loads
       // playwright / axe-core / lighthouse from the target's node_modules.
-      const res = await runChild(process.execPath, [rtPath, ...rtArgs], {
+      const res = await runNode([rtPath, ...rtArgs], {
         timeout: 60_000,
         env: { ...process.env, DSAF_NO_TARGET_PEERS: "1", DSAF_BLOCK_PRIVATE_HOSTS: "1" },
       });
@@ -3596,11 +3597,14 @@ export function installMcpConfig(opts = {}) {
     }
     // Only `command` and `args` are DSAF's: `env`, `disabled` and any other key the user added to the entry stay.
     const own = existing.mcpServers?.dsaf;
+    if (own !== undefined && (!own || typeof own !== "object" || Array.isArray(own))) {
+      throw new Error(`Existing MCP config 'mcpServers.dsaf' must be a JSON object: ${t.path}`);
+    }
     const merged = {
       ...existing,
       mcpServers: {
         ...(existing.mcpServers || {}),
-        dsaf: { ...(own && typeof own === "object" && !Array.isArray(own) ? own : {}), command: entry.command, args: entry.args },
+        dsaf: { ...own, command: entry.command, args: entry.args },
       },
     };
     const unchanged = existingRaw !== null && JSON.stringify(merged) === JSON.stringify(existing);

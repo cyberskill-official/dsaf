@@ -116,10 +116,29 @@ npx @cyberskill/dsaf hook check src/ --changed origin/main --tier floor
 ```
 
 - **Running it again:** What DSAF changes depends on whose command it is. Matcher, timeout and the rest of the entry always stay.
-  - **A command that only starts DSAF** (environment variables, `npx` or `node` with its flags, `hook stdin` and its arguments) belongs to DSAF. The pinned version moves, `--local` or `--track-latest` changes how the command starts, and `--gate` adds or removes the pre-edit and post-edit entries. When its file is gone, it gets a launcher that works. Environment and arguments stay. An exact duplicate is removed.
-  - **Any other command that also starts DSAF** (`prettier … && npx … hook stdin`, a guard such as `[ -f … ] &&`, `|| true`, a redirect, `sh -c "…"`, `if … then …`, `timeout 5 …`) belongs to you. DSAF moves an exact version in it and changes nothing else, and it adds no second entry while the command can run. When a DSAF path in it is gone, or it cannot be switched or removed as asked, it stays, DSAF names it in a note and adds an entry of its own once. Change or remove yours by hand, or the check runs twice.
-  - `dsaf doctor` reports a hook that needs a file that is gone. Neither command can check a relative path or a path with a variable other than `$HOME`.
+  - **A command that only starts DSAF** (environment variables, `npx`, `node` with its flags, or a runner of installed programs such as `pnpm exec dsaf`, then `hook stdin` and its arguments) belongs to DSAF. The pinned version moves, `--local` or `--track-latest` changes how the command starts, and `--gate` adds or removes the pre-edit and post-edit entries. When its file is gone, it gets a launcher that works. Environment and arguments stay. An exact duplicate is removed.
+  - **Any other command that also starts DSAF** (`prettier … && npx … hook stdin`, a guard such as `[ -f … ] &&`, `|| true`, a redirect, `sh -c "…"`, `if … then …`, `timeout 5 …`) belongs to you. DSAF moves an exact version in it and changes nothing else, and it adds no second entry while the command can get to DSAF. A fallback counts: `[ -f … ] && node … || npx … hook stdin` runs also when the file is gone. When no DSAF call in it can be reached, or it cannot be switched or removed as asked, it stays, DSAF names it in a note and adds an entry of its own once. Change or remove yours by hand, or the check runs twice.
+  - `dsaf doctor` reads a hook the same way. It reports a hook that needs a file that is gone, and one that stands where the client does not look (another event, or the layout of another client). `$HOME`, `$CLAUDE_PROJECT_DIR` and paths relative to the project are checked; a path with another variable counts as there.
+  - DSAF stops before it writes anything when `hooks`, an edit event in it, `mcpServers` or `mcpServers.dsaf` is not of the type the client reads.
   - The rest of the file keeps its indentation, line ends and values; DSAF refuses to write a JSON config that holds a number JavaScript cannot represent exactly. To start over, delete the entry first.
+- **Codex:** `dsaf hook install --agent codex` writes `.codex/hooks.json`. Codex runs a new or changed hook only after you review it with `/hooks`, and reads `.codex/` only in a project that it trusts, so run `/hooks` after an install and after `dsaf update`. This is what `--gate both` writes, apart from the status messages:
+
+  ```json
+  {
+    "hooks": {
+      "PostToolUse": [
+        { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "npx -y @cyberskill/dsaf@2026.12.15 hook stdin", "timeout": 5 }] }
+      ],
+      "PreToolUse": [
+        { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "npx -y @cyberskill/dsaf@2026.12.15 hook stdin --gate pre-edit", "timeout": 5 }] }
+      ]
+    }
+  }
+  ```
+
+  - Codex sends an edit as an `apply_patch` call with the whole patch. The matchers `Edit`, `Write` and `apply_patch` all select it. A `[hooks]` table in `config.toml` works too, but keep hooks in one of the two files: Codex loads both and warns. DSAF writes and `dsaf doctor` reads `hooks.json` only.
+  - After the edit, DSAF checks every file that the patch added, changed or moved, as it is on disk, and answers in one message. Before the edit, it works out the text each file will have and denies the patch only for a Floor finding that the patch adds.
+  - A file it did not check (a patch that does not fit the file, a link, a file over the size limit, no time left) is named in the message and never denied. Files that DSAF does not check, and deletions, are not mentioned.
 - **Pre-edit gating (`pre-edit`):** Blocks edits introducing Floor accessibility or layout failures before they are written.
 - **Post-edit warnings (`post-edit`):** Reports Reflex and Finish drift inline while letting edits proceed.
 

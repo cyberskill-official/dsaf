@@ -12,7 +12,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
-import { decodeSourceBytes, inspectDsafHookState, installAgentHook, stuckHookNote } from "./dsaf-hook.mjs";
+import { assertHookConfig, CODEX_TRUST_NOTE, decodeSourceBytes, inspectDsafHookState, installAgentHook, stuckHookNote } from "./dsaf-hook.mjs";
 import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
@@ -25,10 +25,6 @@ import { slashPath } from "./lib/fs-safe.mjs";
 export const SETUP_VERSION = DSAF_VERSION;
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
-
-function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
-  return inspectDsafHookState(filePath, agent, trackLatest).configured;
-}
 
 function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
   const hookFileMap = {
@@ -75,10 +71,8 @@ function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
     } catch (err) {
       throw new Error(`Invalid JSON in existing ${rel}: ${safeErr(err)}`);
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`Existing ${rel} must contain a JSON object.`);
-    }
-    if (!hasDsafHookConfigured(cfgPath, ag, trackLatest)) jsonTextLike(raw, {}, rel); // throws when it cannot be rewritten
+    assertHookConfig(parsed, ag, rel);
+    if (!inspectDsafHookState(cfgPath, ag, { trackLatest, dir: absTarget }).configured) jsonTextLike(raw, {}, rel); // throws when it cannot be rewritten
   }
 }
 
@@ -368,8 +362,9 @@ export function runSetup(options = {}) {
     const hookNotes = [];
     if (withHook) {
       if (scope === "user" && hookAgents.length > 0) {
-        hookNotes.push(`Hook note: hooks are project-scoped and were written inside '${cwd}' even with --scope user.`);
+        hookNotes.push(`Hook note: hooks are project-scoped and ${dryRun ? "would be" : "were"} written inside '${cwd}' even with --scope user.`);
       }
+      if (hookAgents.includes("codex")) hookNotes.push(`Hook note: ${CODEX_TRUST_NOTE}`);
       if (agentList.includes("antigravity")) {
         hookNotes.push("Hook note: antigravity has no edit-time hook support; skipped hook installation for antigravity.");
       }
@@ -377,7 +372,7 @@ export function runSetup(options = {}) {
         const previewPath = ha === "claude" ? ".claude/settings.json" : ha === "cursor" ? ".cursor/hooks.json" : ".codex/hooks.json";
         const absHook = join(cwd, previewPath);
         const existedBefore = existsSync(absHook);
-        const hookState = existedBefore ? inspectDsafHookState(absHook, ha, trackLatest) : null;
+        const hookState = existedBefore ? inspectDsafHookState(absHook, ha, { trackLatest, dir: cwd }) : null;
         const alreadyConfigured = Boolean(hookState?.configured);
         for (const command of hookState?.stuck ?? []) hookNotes.push(`Hook note: ${stuckHookNote(previewPath, command)}`);
         if (dryRun) {
@@ -501,7 +496,7 @@ async function runSelfTest() {
     SETUP_MODULE_URL: import.meta.url,
     buildAutoUpdateWorkflowYml,
     buildCiWorkflowYml,
-    hasDsafHookConfigured,
+    hasDsafHookConfigured: (file, agent) => inspectDsafHookState(file, agent).configured,
     runSetup,
     SETUP_VERSION,
   });

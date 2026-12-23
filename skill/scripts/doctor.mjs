@@ -26,7 +26,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, deadHookPath, decodeSourceBytes, discoverExternalDsCss, keptHookCommand, parseDsafHooks } from "./dsaf-hook.mjs";
+import { checkTarget, CODEX_TRUST_NOTE, decodeSourceBytes, discoverExternalDsCss, keptHookCommand, readDsafHooks } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -35,7 +35,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { canonPathSimple, slashPath } from "./lib/fs-safe.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
 
@@ -757,7 +757,7 @@ function isOddBackslashControlBoundary(text, idx) {
   return bs % 2 === 1;
 }
 
-function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false, isSingleToken = false) {
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false) {
   if (idx === 0) return true;
   const prev = text[idx - 1];
   const isCmdBoundaryChar = (ch) => /[\s"'`;|&<>()]/.test(ch);
@@ -771,11 +771,7 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
   }
 
   let rawSegs;
-  if (isSingleToken) {
-    const prefix = text.slice(0, idx);
-    rawSegs = prefix.split(/[/\\]+/).filter((s) => s.length > 0);
-    if (rawSegs.length === 0 || rawSegs.length > 64) return false;
-  } else {
+  {
     let tokEnd = idx;
     while (tokEnd < text.length && /[A-Za-z0-9_.-]/.test(text[tokEnd])) tokEnd++;
     let closeQuote = null;
@@ -1129,47 +1125,6 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
     return trimmed.length === 1 && parentLow === "dsaf";
   }
   return false;
-}
-
-const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-
-function extractHookCommandStrings(parsed) {
-  const cmds = [];
-  const seen = new Set();
-  const stack = [parsed];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== "object" || seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) {
-        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
-      }
-      continue;
-    }
-    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
-      cmds.push(node.command);
-    }
-    for (const [k, v] of Object.entries(node)) {
-      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
-      if (v && typeof v === "object") stack.push(v);
-    }
-  }
-  return cmds;
-}
-
-// The installed skill and a checkout, outside node_modules.
-const DSAF_HOOK_INSTALL_RE = /[\\/](?:skills[\\/]dsaf|dsaf[\\/]skill)[\\/]scripts[\\/]dsaf-hook\.mjs$/i;
-const OWN_HOOK_SCRIPT = fileURLToPath(new URL("./dsaf-hook.mjs", import.meta.url));
-
-/** A command that starts DSAF's edit hook from a path that belongs to DSAF. */
-function isValidDoctorHookCommand(command) {
-  return parseDsafHooks(command).some(
-    ({ kind, path, file }) =>
-      kind === "package" ||
-      (kind === "script" && file && existsSync(file) && (canonPathSimple(file) === canonPathSimple(OWN_HOOK_SCRIPT) || (DSAF_HOOK_INSTALL_RE.test(file) && !/[\\/]node_modules[\\/]/i.test(file)))) ||
-      hasValidDsafCommandPrefix(path, path.length - basename(path.replaceAll("\\", "/")).length, false, false, kind === "script", true)
-  );
 }
 
 function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
@@ -1617,12 +1572,17 @@ export function runDoctor(targetDir = ".", options = {}) {
   checks.push(tokCheck);
 
   // 3. Edit-time agent hook
-  // Claude Code also reads hooks from .claude/settings.local.json and the user-scope ~/.claude/settings.json.
-  const hookCandidates = [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/dsaf-hook.json", ".codex/hooks.json"].map(
-    (rel) => ({ label: rel, abs: join(root, rel), user: false })
-  );
+  // Claude Code also reads hooks from .claude/settings.local.json and the user-scope ~/.claude/settings.json. No client reads
+  // .codex/dsaf-hook.json. `install`: the arguments of the `hook install` that writes the file.
+  const hookCandidates = [
+    { label: ".claude/settings.json", agent: "claude", install: "claude --dir ." },
+    { label: ".claude/settings.local.json", agent: "claude" },
+    { label: ".cursor/hooks.json", agent: "cursor", install: "cursor --dir ." },
+    { label: ".codex/hooks.json", agent: "codex", install: "codex --dir ." },
+    { label: ".codex/dsaf-hook.json", agent: null, install: "codex --dir ." },
+  ].map((c) => ({ ...c, abs: join(root, c.label), user: false }));
   if (typeof options.home === "string" && options.home.trim()) {
-    hookCandidates.push({ label: "~/.claude/settings.json", abs: join(resolve(options.home.trim()), ".claude", "settings.json"), user: true });
+    hookCandidates.push({ label: "~/.claude/settings.json", agent: "claude", install: "claude --dir ~", abs: join(resolve(options.home.trim()), ".claude", "settings.json"), user: true });
   }
   const readUserHookFile = (p) => {
     try {
@@ -1634,37 +1594,44 @@ export function runDoctor(targetDir = ".", options = {}) {
     }
   };
   const installedHooks = [];
-  const deadHooks = [];
-  const hookAgentOf = { ".claude/settings.json": "claude --dir .", "~/.claude/settings.json": "claude --dir ~", ".cursor/hooks.json": "cursor --dir .", ".codex/hooks.json": "codex --dir ." };
-  for (const { label: hc, abs, user } of hookCandidates) {
+  const badHooks = [];
+  const unread = [];
+  const clients = new Set(); // with a hook that works
+  const clientOf = (label) => /\.(\w+)/.exec(label)[1];
+  for (const { label, agent, install, abs, user } of hookCandidates) {
     if (!user && !isRegularFile(abs)) continue;
     try {
       const raw = user ? readUserHookFile(abs) : readBoundedUtf8(abs);
-      if (raw === null || !raw.trim()) continue;
-      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      const cmds = extractHookCommandStrings(parsed);
-      for (const cmd of new Set(cmds)) {
-        const path = deadHookPath(cmd);
-        const repairable = path && !keptHookCommand(cmd, {}).stuck; // by `hook install`
-        if (path) deadHooks.push({ hc, path, fix: repairable && hookAgentOf[hc] ? `npx @cyberskill/dsaf hook install --agent ${hookAgentOf[hc]}` : `Correct the hook command in ${hc}` });
+      const hooks = raw?.trim() ? readDsafHooks(JSON.parse(raw.replace(/^\uFEFF/, "")), agent, user ? null : root) : [];
+      const fixOf = (byInstall) => (byInstall && install ? `npx @cyberskill/dsaf hook install --agent ${install}` : `Correct the hook command in ${label}`);
+      if (hooks.some((h) => h.slot !== null && h.missing === null)) {
+        installedHooks.push(label);
+        clients.add(clientOf(label));
       }
-      if (cmds.some((cmd) => isValidDoctorHookCommand(cmd) && !deadHookPath(cmd))) installedHooks.push(hc);
+      for (const { command, slot, missing } of hooks) {
+        if (slot === null) {
+          unread.push({ client: clientOf(label), why: `${label} holds a DSAF hook in a place that the client does not read`, fix: fixOf(true) });
+        } else if (missing !== null) {
+          const why = missing === command ? `in ${label} the command never gets to DSAF (${command})` : `${label} needs ${missing}, which does not exist`;
+          badHooks.push({ why, fix: fixOf(!keptHookCommand(command, { dir: user ? null : root }).stuck) });
+        }
+      }
     } catch {}
   }
+  badHooks.push(...unread.filter(({ client }) => !clients.has(client)));
   checks.push(
-    deadHooks.length > 0
+    badHooks.length > 0
       ? {
           id: "edit_time_hook",
           status: "WARN",
-          detail: `Edit-time hook cannot run: ${deadHooks.map(({ hc, path }) => `${hc} needs ${path}, which does not exist`).join("; ")}.${installedHooks.length > 0 ? ` Active in ${installedHooks.join(", ")}.` : ""}`,
-          fix: deadHooks[0].fix,
+          detail: `Edit-time hook cannot run: ${[...new Set(badHooks.map((b) => b.why))].join("; ")}.${installedHooks.length > 0 ? ` Active in ${installedHooks.join(", ")}.` : ""}`,
+          fix: badHooks[0].fix,
         }
       : installedHooks.length > 0
       ? {
           id: "edit_time_hook",
           status: "OK",
-          detail: `Edit-time Floor hook active in ${installedHooks.join(", ")}.`,
+          detail: `Edit-time Floor hook active in ${installedHooks.join(", ")}.${clients.has("codex") ? ` ${CODEX_TRUST_NOTE}` : ""}`,
           fix: null,
         }
       : {

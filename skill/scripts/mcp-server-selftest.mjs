@@ -815,6 +815,9 @@ export async function runMcpSelfTest({
       assert.match(langPatches(await previewNear({ lang: "pt-br" })).join("|"), /pt-BR/, "R14-tokens-17");
       const badLang = await dispatch({ jsonrpc: "2.0", id: 927, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, lang: "not a tag" } } });
       assert.equal(badLang.result.isError, true, "R14-tokens-17: an invalid tag is refused");
+      // R14-agent-29: a preview scans nothing after the fix, so its dense line does not claim 0 findings are left.
+      const dense = await dispatch({ jsonrpc: "2.0", id: 928, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, format: "dense" } } });
+      assert.match(dense.result.content[0].text, /^FIX\|dryRun=true\|beforeFloor=\d+\|files=\d+$/m, "R14-agent-29");
     }
   });
 
@@ -2684,7 +2687,7 @@ if (workerData?.dsafMcpToolWorker) {
     const real = cp[name];
     cp[name] = (...args) => {
       const stdio = args.findLast((a) => a && typeof a === "object" && !Array.isArray(a))?.stdio ?? "pipe";
-      const script = [args[0], ...(Array.isArray(args[1]) ? args[1] : [])].find((a) => /\\.mjs$/.test(a)) ?? args[0];
+      const script = [args[0], ...(Array.isArray(args[1]) ? args[1] : [])].find((a) => /\\.mjs$/.test(a) && !a.includes("parent-watch")) ?? args[0];
       note("child " + basename(script) + " stdout=" + String(Array.isArray(stdio) ? stdio[1] : stdio));
       print("call");
       return real(...args);
@@ -2712,6 +2715,59 @@ if (workerData?.dsafMcpToolWorker) {
       } finally {
         rmSync(strayDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  await section("r14-agent-28", async () => {
+    // R14-agent-28: a server that is ended takes the child process of a running tool with it: the browser run of dsaf_inspect
+    // and the version lookup of dsaf_doctor. The preload keeps each child from ending by itself.
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-mcp-orphan-"));
+    try {
+      writeFileSync(join(dir, "a.html"), "<h1>x</h1>\n");
+      const preload = join(dir, "hold.mjs");
+      writeFileSync(
+        preload,
+        `import { writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { isMainThread } from "node:worker_threads";
+if (isMainThread && /^(?:audit-runtime|update-check)\\.mjs$/.test(basename(process.argv[1] ?? ""))) {
+  const { exit } = process;
+  process.exit = (code) => (code === 143 ? exit.call(process, code) : undefined);
+  setInterval(() => {}, 1000);
+  writeFileSync(process.env.HOLD_LOG, String(process.pid));
+}
+`
+      );
+      const alive = (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const until = async (check, what) => {
+        for (const end = Date.now() + budgetMs(30_000); !check(); await new Promise((r) => setTimeout(r, 50))) assert.ok(Date.now() < end, what);
+      };
+      for (const [name, args, signal] of [["dsaf_inspect", { target: "a.html" }, "SIGTERM"], ["dsaf_inspect", { target: "a.html" }, "SIGKILL"], ["dsaf_doctor", { target: "." }, "SIGTERM"]]) {
+        const log = join(dir, `${name}-${signal}`);
+        const server = spawn(process.execPath, [mcpServerFile], {
+          cwd: dir,
+          stdio: ["pipe", "ignore", "ignore"],
+          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --import ${pathToFileURL(preload).href}`, HOLD_LOG: log, DSAF_MCP_ROOTS: dir, HOME: join(dir, "home"), USERPROFILE: join(dir, "home"), CI: "", DSAF_OFFLINE: "", DSAF_NO_UPDATE_CHECK: "", npm_config_registry: "http://127.0.0.1:9" },
+        });
+        server.stdin.on("error", () => {});
+        server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
+        try {
+          await until(() => existsSync(log) && readFileSync(log, "utf8") !== "", `R14-agent-28: ${name} starts its child`);
+        } finally {
+          server.kill(signal);
+        }
+        const pid = Number(readFileSync(log, "utf8"));
+        await until(() => !alive(pid), `R14-agent-28: ${name} ${signal}: process ${pid} outlives the server`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

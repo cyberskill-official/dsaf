@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -787,6 +787,41 @@ export function runSelfTest({
       }
       assert.equal(existsSync(join(hlRepo, ".cursor/skills/dsaf/SKILL.md")), false, "R-22: skill must not be written when hook pre-flight fails");
     }
+  });
+
+  section("r14-agent-26", () => {
+    // R14-agent-26: a config whose hooks or servers are not of the type the client reads stops every installer before the first
+    // write, also with --dry-run: DSAF would have to drop what the user has there.
+    const hook = { matcher: "Bash", hooks: [{ type: "command", command: "echo mine" }] };
+    const slots = { claude: ["PostToolUse", "PreToolUse"], codex: ["PostToolUse", "PreToolUse"], cursor: ["postToolUse", "preToolUse", "PostToolUse", "PreToolUse"] };
+    const files = { claude: ".claude/settings.json", codex: ".codex/hooks.json", cursor: ".cursor/hooks.json" };
+    const cases = Object.entries(slots).flatMap(([agent, keys]) => [
+      ...[[hook], "mine", null].map((hooks) => [agent, files[agent], { hooks }, /'hooks' must be an object/]),
+      ...keys.flatMap((key) => [hook, "mine", null].map((slot) => [agent, files[agent], { version: 1, hooks: { [key]: slot } }, new RegExp(`'hooks\\.${key}' must be an array`)])),
+    ]);
+    cases.push(["cursor", files.cursor, { version: "2", hooks: {} }, /'version' must be a number/]);
+    for (const [agent, rel] of [["claude", ".mcp.json"], ["cursor", ".cursor/mcp.json"], ["antigravity", ".agents/mcp_config.json"]]) {
+      for (const servers of [[hook], "mine", null]) cases.push([agent, rel, { mcpServers: servers }, /'mcpServers' must be a JSON object/]);
+      for (const own of [[hook], "mine", null]) cases.push([agent, rel, { mcpServers: { dsaf: own } }, /'mcpServers\.dsaf' must be a JSON object/]);
+    }
+    for (const [i, [agent, rel, config, message]] of cases.entries()) {
+      const targetDir = join(scratch, `r14-types-${i}`);
+      const text = JSON.stringify(config);
+      mkdirSync(dirname(join(targetDir, rel)), { recursive: true });
+      writeFileSync(join(targetDir, rel), text);
+      const label = `R14-agent-26: ${agent} ${rel} ${text}`;
+      const runs = [true, false].map((dryRun) => () => runSetup({ targetDir, home: fakeHome, agent, scope: "project", withHook: true, withCi: true, dryRun }));
+      if (rel === files[agent]) runs.push(...[undefined, "pre-edit"].map((gate) => () => installAgentHook({ agent, dir: targetDir, gate })));
+      for (const run of runs) assert.throws(run, message, label);
+      const left = readdirSync(targetDir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile());
+      assert.deepEqual([left.length, readFileSync(join(targetDir, rel), "utf8")], [1, text], `${label}: nothing is written`);
+    }
+    // R14-agent-27: with --dry-run the note about project-scoped hooks does not say that they were written.
+    const note = (dryRun) => runSetup({ targetDir: join(scratch, "r14-note"), home: fakeHome, agent: "claude", scope: "user", noSkill: true, noMcp: true, withHook: true, dryRun }).ci.notes.join();
+    mkdirSync(join(scratch, "r14-note"));
+    assert.match(note(true), /hooks are project-scoped and would be written inside/);
+    assert.equal(existsSync(join(scratch, "r14-note/.claude")), false);
+    assert.match(note(false), /hooks are project-scoped and were written inside/);
   });
 
   section("r5-18", () => {

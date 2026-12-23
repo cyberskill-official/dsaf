@@ -23,7 +23,7 @@ import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
 import { jsonTextLike } from "./lib/config-files.mjs";
-import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
+import { findDsafHookPinMatches, hookCommandNodes } from "./dsaf-hook.mjs";
 import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -870,31 +870,7 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION, annualLine = n
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const HOOK_CONFIG_REL_PATHS = [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codex/dsaf-hook.json"];
-
-function walkHookCommandSlots(parsed, onSlot) {
-  const seen = new Set();
-  const stack = [parsed];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== "object" || seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) {
-        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
-      }
-      continue;
-    }
-    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
-      onSlot(node, "command", node.command);
-    }
-    for (const [k, v] of Object.entries(node)) {
-      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
-      if (v && typeof v === "object") stack.push(v);
-    }
-  }
-}
 
 function collectHookTargets(absTarget) {
   const items = [];
@@ -921,12 +897,7 @@ function collectHookTargets(absTarget) {
     const raw = readBoundedUtf8(full, rel);
     if (!raw.trim()) continue;
     const parsed = readJsonObjectStrict(full, rel);
-    const pins = [];
-    walkHookCommandSlots(parsed, (_obj, _key, cmdStr) => {
-      for (const m of findDsafHookPinMatches(cmdStr)) {
-        pins.push(m.version);
-      }
-    });
+    const pins = hookCommandNodes(parsed).flatMap((node) => findDsafHookPinMatches(node.command).map((m) => m.version));
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
     items.push({ file: rel, fullPath: full, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
@@ -1574,18 +1545,13 @@ export async function runUpdate(targetDir = ".", opts = {}) {
       const raw = readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false });
       const parsed = readJsonObjectStrict(hk.fullPath, hk.file);
       let changed = false;
-      walkHookCommandSlots(parsed, (obj, key, cmdStr) => {
-        const matches = findDsafHookPinMatches(cmdStr).filter((m) => isOlderSemver(m.version, UPDATE_VERSION));
-        if (matches.length === 0) return;
-        let nextCmd = cmdStr;
-        for (const m of [...matches].sort((a, b) => b.start - a.start)) {
-          nextCmd = nextCmd.slice(0, m.start) + UPDATE_VERSION + nextCmd.slice(m.end);
-        }
-        if (nextCmd !== cmdStr) {
-          obj[key] = nextCmd;
+      for (const node of hookCommandNodes(parsed)) {
+        const matches = findDsafHookPinMatches(node.command).filter((m) => isOlderSemver(m.version, UPDATE_VERSION));
+        for (const m of matches.sort((a, b) => b.start - a.start)) {
+          node.command = node.command.slice(0, m.start) + UPDATE_VERSION + node.command.slice(m.end);
           changed = true;
         }
-      });
+      }
       if (!changed) continue;
       const nextRaw = jsonTextLike(raw, parsed, hk.file);
       if (!dryRun) {
