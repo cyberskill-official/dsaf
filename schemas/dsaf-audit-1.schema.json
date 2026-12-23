@@ -322,6 +322,25 @@
         "ignoreGlobs": { "type": "integer", "minimum": 1, "description": "Optional. Number of \"ignores\" globs in force; files.ignoredCount says how many paths they left out." }
       }
     },
+    "scope": {
+      "type": "string",
+      "description": "Optional. Present with --scope <dir>: the audited directory, relative to `target`. The paths in `files` are relative to it."
+    },
+    "waivedFindings": {
+      "type": "array",
+      "description": "Optional. Present when findings were waived (inline or centrally): the rule and place of each. `dsaf baseline` uses them, because a waived finding still holds its baseline entry.",
+      "items": {
+        "type": "object",
+        "required": ["ruleId", "file"],
+        "properties": {
+          "ruleId": { "type": "string" },
+          "tier": { "type": "string" },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "column": { "type": "integer" }
+        }
+      }
+    },
     "waivers": {
       "type": "object",
       "description": "Optional. Present when central waivers were loaded or passed for the run.",

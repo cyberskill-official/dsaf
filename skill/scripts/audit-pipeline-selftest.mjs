@@ -3528,6 +3528,114 @@ function selfTestBaseView(root, runAuditPipeline) {
     assert.deepEqual([res.passed, res.ciFindings.filter(isSame).map((f) => `${f.file}:${f.line} ${f.scope}`)], [false, ["a.css:2 changed"]], `R14-gate-47 reborn, baseline ${v}`);
   }
 
+  // R14-gate-50: a baseline entry stands for one finding. While that finding is there, or the run cannot tell, the entry
+  // answers for no other. Random old, new, moved, fixed and waived findings, renamed and deleted files, and files that are
+  // out of --scope, ignored or too large. The oracle only counts: per file, then over the files whose entries are free.
+  const waivedSame = same.replace("\n", ` /* dsaf-ignore ${colorRule} -- brand color of a partner */\n`);
+  const files50 = ["a/one.css", "a/two.css", "b/one.css", "b/two.css"];
+  const dir50 = join(root, "states");
+  const base50 = join(root, "states.json");
+  for (let round = 0; round < 36; round++) {
+    const refactorOnly = round % 3 === 0;
+    const changed = round % 4 === 3 ? { changedLines: "main" } : {};
+    rmSync(dir50, { recursive: true, force: true });
+    let tree = Object.fromEntries(files50.map((f) => [f, [...Array(rnd(3)).fill("old"), ...Array(rnd(2)).fill("waived")]]));
+    const save = (big = "") => {
+      for (const n of existsSync(dir50) ? readdirSync(dir50) : []) if (n !== ".git") rmSync(join(dir50, n), { recursive: true, force: true });
+      write(dir50, { "package.json": "{}", "a/keep.css": ".k { margin: 0; }\n", "b/keep.css": ".k { margin: 0; }\n" });
+      for (const [f, list] of Object.entries(tree)) write(dir50, { [f]: mix([".p { margin: 0; }\n", ".q { margin: 0; }\n"], ...list.map((x) => (x.endsWith("waived") ? waivedSame : same))).join("") + (f === big ? " ".repeat(5000) : "") });
+    };
+    save();
+    const written = writeFindingBaseline(runAuditPipeline({ target: dir50, maxFindingsInSummary: 0 }), base50, { repoRoot: dir50, rootDir: root, allowIncrease: true });
+    const recorded = !refactorOnly && rnd(4) === 0 ? null : written.waived; // null: a baseline of an earlier release
+    const dropped = refactorOnly ? 0 : rnd(2); // an old finding nobody accepted
+    let colorSeen = 0;
+    const doc = { ...written, entries: written.entries.filter((e) => e.ruleId !== colorRule || colorSeen++ >= dropped) };
+    if (recorded === null) delete doc.waived;
+    if (changed.changedLines) git(dir50, "init", "-q", "-b", "main"), git(dir50, "add", "-A"), git(dir50, "commit", "-qm", "init");
+    const before = Object.fromEntries(Object.entries(tree).map(([f, list]) => [f, list.filter((x) => x === "old").length]));
+    writeFileSync(base50, JSON.stringify(doc));
+    const count = (list, of) => list.filter(of).length;
+    const entriesOf = (f) => count(doc.entries, (e) => e.ruleId === colorRule && e.file === f);
+    const slotsOf = (f) => count(recorded || [], (e) => e.ruleId === colorRule && e.file === f);
+    for (let n = 1 + rnd(4); n > 0; n--) {
+      const names = Object.keys(tree);
+      const [from, to] = [names[rnd(names.length)], names[rnd(names.length)]];
+      const at = tree[from].findIndex((x) => refactorOnly || x === "old");
+      const op = ["move", "fix", "rename", "new", "waive", "delete"][rnd(refactorOnly ? 3 : 6)];
+      if (op === "move" && at !== -1) tree[to].push(tree[from].splice(at, 1)[0]);
+      if (op === "fix" && at !== -1) tree[from].splice(at, 1);
+      if (op === "waive" && at !== -1) tree[from][at] = "now waived";
+      if (op === "new") (tree[rnd(2) ? to : `b/new${n}.css`] ??= []).push("new");
+      if ((op === "rename" || op === "delete") && names.length > 1 && (refactorOnly || !tree[from].some((x) => x.endsWith("waived")))) {
+        const list = tree[from];
+        delete tree[from];
+        if (op === "rename") tree[`${from.slice(0, 2)}moved${round}${n}.css`] = list;
+      }
+    }
+    const names = Object.keys(tree);
+    const [scope, ignored, big] = refactorOnly ? ["", "", ""] : ["", "a", "b"][rnd(3)] ? [["a", "b"][rnd(2)], "", ""] : [["", names[rnd(names.length)], ""], ["", "", names[rnd(names.length)]]][rnd(2)];
+    save(big);
+    const judged = (f) => (!scope || f.startsWith(`${scope}/`)) && f !== ignored && f !== big;
+    let [open, free, resolvable] = [0, 0, 0];
+    for (const f of new Set([...files50, ...names])) {
+      const here = judged(f) ? tree[f] || [] : [];
+      const [active, waivedNow, has] = [count(here, (x) => !x.endsWith("waived")), count(here, (x) => x.endsWith("waived")), entriesOf(f)];
+      const since = Math.max(0, waivedNow - slotsOf(f)); // waived after the baseline was written
+      const own = recorded === null ? Math.min(active, has) : Math.min(active, has - Math.min(since, has));
+      open += active - own;
+      const left = has - own - Math.min(since, has - (recorded === null ? own : 0));
+      if (!tree[f] || judged(f)) [free, resolvable] = [free + left, resolvable + left];
+    }
+    const config = { path: join(dir50, "dsaf.config.json"), maxFileSize: 4000, failOnUnanalysed: false, ...(ignored ? { ignores: [ignored] } : {}) };
+    const [scopeNew, failOn] = [Boolean(rnd(2)), ["floor", "reflex", "none"][rnd(3)]];
+    const res = runAuditPipeline({ target: dir50, config, ...(scope ? { scope } : {}), findingBaselinePath: base50, scopeNew, failOnNew: true, failOn, ...changed });
+    const what = `R14-gate-50 ${JSON.stringify({ round, refactorOnly, tree, entries: doc.entries.filter(isSame).map((e) => e.file), slots: recorded?.map((e) => e.file), scope, ignored, big, scopeNew, failOn, ...changed })}`;
+    const diff = res.findingBaselineDiff;
+    const isNew = diff.newFindings.filter(isSame).length;
+    if (refactorOnly) assert.equal(isNew, 0, `${what}: nothing is new after a refactoring`);
+    else if (changed.changedLines) {
+      // Which of two identical findings is the old one depends on the diff, so this is a bound. A finding that was there
+      // answers for one in its own file, or for one elsewhere when it is gone: not waived since, not in a file that is
+      // still there and not judged.
+      const active = (f) => (judged(f) ? count(tree[f] || [], (x) => !x.endsWith("waived")) : 0);
+      const now = names.reduce((n, f) => n + active(f), 0);
+      const mayAnswer = files50.reduce((n, f) => {
+        const own = Math.min(active(f), before[f]);
+        const gone = !tree[f] ? before[f] : judged(f) ? Math.max(0, before[f] - own - count(tree[f], (x) => x === "now waived")) : 0;
+        return n + own + gone;
+      }, 0);
+      assert.ok(diff.newOnChangedLinesCount >= now - mayAnswer, `${what}: ${diff.newOnChangedLinesCount} gate, ${now} now, ${mayAnswer} may answer`);
+    } else {
+      assert.equal(isNew, Math.max(0, open - free), what);
+      assert.equal(diff.resolvedBaselineEntries.filter(isSame).length, Math.max(0, resolvable - open), `${what} resolved`);
+    }
+    if (!changed.changedLines) assert.equal(res.passed, !(isNew > 0 || (failOn === "reflex" && res.ciFindings.some((f) => f.tier === "reflex"))), what);
+    // What the run does not judge is never pruned, and stays in a baseline written with --scope.
+    const pruned = writeFindingBaseline(runAuditPipeline({ target: dir50, config, ...(scope ? { scope } : {}), maxFindingsInSummary: 0 }), base50, { repoRoot: dir50, rootDir: root, allowIncrease: true });
+    for (const f of names.filter((n) => !judged(n))) assert.equal(count(pruned.entries, (e) => e.ruleId === colorRule && e.file === f), entriesOf(f), `${what} kept ${f}`);
+  }
+
+  // R14-gate-51: a file renamed on the base branch after the baseline was written, and a new file under its old name.
+  const taken = join(root, "name-taken");
+  write(taken, { "package.json": "{}", "old.css": `.a { margin: 0; }\n${same}` });
+  const takenBase = join(root, "name-taken.json");
+  writeFindingBaseline(runAuditPipeline({ target: taken }), takenBase, { repoRoot: taken, rootDir: root });
+  git(taken, "init", "-q", "-b", "main"), git(taken, "add", "-A"), git(taken, "commit", "-qm", "init"), git(taken, "mv", "old.css", "new.css"), git(taken, "commit", "-qm", "rename");
+  write(taken, { "old.css": `.n { margin: 0; }\n${same}` });
+  const takenRun = runAuditPipeline({ target: taken, findingBaselinePath: takenBase, scopeNew: true, failOnNew: true, changedLines: "main" });
+  assert.deepEqual([takenRun.passed, takenRun.ciFindings.filter(isSame).map((f) => `${f.file} ${f.scope}`)], [false, ["old.css changed"]], "R14-gate-51");
+
+  // R14-gate-55: the file scan does not list token files, so the report has to name the ignored ones itself.
+  const tokensDir = join(root, "ignored-tokens");
+  const brokenRef = JSON.stringify({ color: { $type: "color", x: { $value: "{color.nope}" } } });
+  write(tokensDir, { "package.json": "{}", "a/t.tokens.json": brokenRef });
+  const tokensBase = join(root, "ignored-tokens.json");
+  writeFindingBaseline(runAuditPipeline({ target: tokensDir }), tokensBase, { repoRoot: tokensDir, rootDir: root });
+  write(tokensDir, { "b/t.tokens.json": brokenRef });
+  const tokensRun = runAuditPipeline({ target: tokensDir, config: { path: join(tokensDir, "dsaf.config.json"), ignores: ["a/**"] }, findingBaselinePath: tokensBase, failOnNew: true, scopeNew: true });
+  assert.deepEqual([tokensRun.passed, tokensRun.files.excluded, tokensRun.findingBaselineDiff.notJudgedCount], [false, ["a/t.tokens.json"], 1], "R14-gate-55");
+
   // R14-gate-48: a marker does not exempt the change that brings it, in a moved submodule or under a decomposed name either.
   // In output that git ignores it works as it does without --changed-lines.
   const marked = `<!-- @generated -->\n${page(BAD)}`;

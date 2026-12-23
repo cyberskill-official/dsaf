@@ -188,6 +188,10 @@
     "movedFindings": {
       "type": "array"
     },
+    "notJudgedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries this run cannot judge: their file is outside --scope, ignored, excluded or not analysed, or their page was not opened. They are neither resolved nor matched to a finding elsewhere." },
+    "notJudgedEntries": { "type": "array", "items": { "type": "object" }, "description": "Optional, with notJudgedCount: these entries." },
+    "waivedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries whose finding is waived now." },
+    "waivedEntries": { "type": "array", "items": { "type": "object" }, "description": "Optional, with waivedCount: these entries." },
     "resolvedBaselineEntries": {
       "type": "array",
       "items": {

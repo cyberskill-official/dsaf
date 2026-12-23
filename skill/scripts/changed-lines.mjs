@@ -279,6 +279,8 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
       line: (n) => (hunks.get(rel) || []).reduce((at, [start, count, oldCount]) => (n >= start + Math.max(count, 1) ? at + oldCount - count : at), n),
     };
   });
+  // Whether the merge base had no file of that name: it was added, copied or renamed to it since.
+  define("isNewPath", (relPath) => /^(?:added|untracked|copied|renamed)$/.test(files.get(ownName(String(relPath || "")))?.status ?? ""));
   // The first `maxBytes` bytes of a file as it was at the merge base (path as in `files`, or a renamed file's `from`),
   // or null when it did not exist there or cannot be read. Not enumerable: it never reaches a serialised report.
   Object.defineProperty(result, "readBaseHead", {

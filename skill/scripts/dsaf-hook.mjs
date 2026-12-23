@@ -32202,6 +32202,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       byRule: Object.fromEntries(Object.entries(unknownByRule).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
     },
   };
+  // The same lists as in `files`, not cut: what the baseline comparison must not take for judged.
+  Object.defineProperty(result, "leftOut", { value: { excluded, skipped, failed, generated }, enumerable: false });
   Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
   Object.defineProperty(result, "offFindings", { value: offFindings, enumerable: false });
   if (ctx.companionIndex) Object.defineProperty(result, "companionIndex", { value: ctx.companionIndex, enumerable: false });

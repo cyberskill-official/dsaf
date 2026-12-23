@@ -343,6 +343,10 @@ export interface AuditResult {
     ignoreGlobs?: number;
     [key: string]: unknown;
   };
+  /** With `scope`: the audited directory, relative to the target. */
+  scope?: string;
+  /** Rule and place of every waived finding; absent when there are none. */
+  waivedFindings?: Array<{ ruleId: string; tier?: string; file: string; line?: number; column?: number; [key: string]: unknown }>;
   waivers?: {
     waived?: number;
     expired?: number;

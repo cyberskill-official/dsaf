@@ -1216,7 +1216,8 @@ export function runAuditPipeline(optsArg = {}) {
       const relCfg = slashPath(relative(cfgDirEarly, resolve(target, String(fileOrRel))));
       return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnoredEarly(relCfg));
     };
-    const subScanFiles = workspaceFiles.filter((wf) => !isCfgIgnoredRelTarget(wf.abs || wf.full || wf.rel));
+    const subScanIgnored = new Set(workspaceFiles.filter((wf) => isCfgIgnoredRelTarget(wf.abs || wf.full || wf.rel)));
+    const subScanFiles = workspaceFiles.filter((wf) => !subScanIgnored.has(wf));
     if (Array.isArray(workspaceFiles.__failed)) subScanFiles.__failed = workspaceFiles.__failed;
     const offFindings = []; // what config "off" removed in the token and adoption scans (the hook lists its own)
     const onOff = (f) => offFindings.push(f);
@@ -1497,6 +1498,22 @@ export function runAuditPipeline(optsArg = {}) {
       hookRes.files.skippedCount = (hookRes.files.skippedCount || 0) + added.length;
       hookRes.files.generatedUnanalysedCount = generatedUnanalysedInScope.length;
     }
+    // Token and document files that "ignores" covers: the file scan above does not look at them, so it does not list them.
+    const alreadyExcluded = new Set(hookRes.leftOut?.excluded);
+    const ignoredDocs = [...subScanIgnored]
+      .map((wf) => slashPath(relative(scopedDir, wf.abs || wf.full || resolve(target, wf.rel))))
+      .filter((rel) => /\.(?:json\w*|mdx?)$/i.test(rel) && !rel.startsWith("../") && !alreadyExcluded.has(rel))
+      .sort((a, b) => a.localeCompare(b, "en"));
+    if (ignoredDocs.length > 0) {
+      hookRes.files.excluded = [...hookRes.files.excluded, ...ignoredDocs].slice(0, 200);
+      hookRes.files.excludedCount += ignoredDocs.length;
+      hookRes.files.ignoredCount = (hookRes.files.ignoredCount || 0) + ignoredDocs.length;
+    }
+    // files.excluded, .skipped, .failed and .generated list the first 200; here every file that this run did not judge.
+    const byPath = (...lists) => [...new Map(lists.flatMap((l) => l || []).map((x) => [typeof x === "string" ? x : x.path, x])).values()];
+    const moreLeftOut = { excluded: ignoredDocs, generated: generatedInScope, skipped: generatedUnanalysedInScope.map((path) => ({ path, reason: "dsaf-output" })) };
+    const allFiles = { ...hookRes.files };
+    for (const k of ["excluded", "skipped", "failed", "generated"]) if (allFiles[k]) allFiles[k] = byPath(allFiles[k], hookRes.leftOut?.[k], moreLeftOut[k]);
     textCacheHandle.clear();
     workspaceFiles.length = 0;
     const relScopedFile = (f) => {
@@ -1564,6 +1581,7 @@ export function runAuditPipeline(optsArg = {}) {
       hookOnly.add(hf);
     }
 
+    const waivedFindings = []; // every waived finding once, as the counts below
     let waivedFloor = 0;
     const isFloor = (f) => String(f?.tier || "").toLowerCase() === "floor";
     const floorWaivedKeys = new Set();
@@ -1581,15 +1599,22 @@ export function runAuditPipeline(optsArg = {}) {
       hookWaivedCounts.set(k, (hookWaivedCounts.get(k) || 0) + 1);
     }
     let waivedTotal = 0;
+    const waivedKeys = new Map();
     for (const k of new Set([...tokenWaivedCounts.keys(), ...hookWaivedCounts.keys()])) {
-      const n = Math.max(tokenWaivedCounts.get(k) || 0, hookWaivedCounts.get(k) || 0);
+      const [nToken, nHook] = [tokenWaivedCounts.get(k) || 0, hookWaivedCounts.get(k) || 0];
+      const n = Math.max(nToken, nHook);
       waivedTotal += n;
+      waivedKeys.set(k, nToken > nHook); // the scanner that saw more of them; the hook knows the column
       if (floorWaivedKeys.has(k)) waivedFloor += n;
+    }
+    for (const [list, isToken] of [[hookWaived, false], [tokenWaived, true]]) {
+      for (const w of list) if (waivedKeys.get(`${w.file}:${w.line}:${w.ruleId}`) === isToken) waivedFindings.push(w);
     }
     if (adoption) {
       const mapAdoptionFile = (f) => (f === (normScope || ".") ? f : relScopedFile(f) || f || ".");
       const adoptionWaived = (adoption.waivedFindings || []).filter((w) => !isCfgIgnoredRelTarget(w?.file ? mapAdoptionFile(w.file) : ""));
       waivedTotal += adoptionWaived.length;
+      waivedFindings.push(...adoptionWaived.map((w) => ({ ...w, file: mapAdoptionFile(w.file) })));
       waivedFloor += adoptionWaived.filter(isFloor).length;
       const emittedRawKeys = new Set(rawFindings.map(dedupKey));
       for (const af of adoption.findings || []) {
@@ -1607,6 +1632,7 @@ export function runAuditPipeline(optsArg = {}) {
     }
 
     let rtRawFindings = [];
+    const runtimePages = []; // the pages the browser opened, as their findings name them
     // `allPassed: false` that only says "a target was not analysed" is coverage (exit 3 below), not a failed check:
     // no page failed, no Floor finding, no failed wiring or screenshot diff.
     const runtimeFailedOnlyByUnanalysed = Boolean(
@@ -1629,6 +1655,7 @@ export function runAuditPipeline(optsArg = {}) {
           else if (relSrc !== ".." && !relSrc.startsWith("../") && !isAbsolute(relSrc)) rtFile = relSrc;
         }
         if (rf.file) rtFileByLabel.set(rf.file, rtFile);
+        runtimePages.push(rtFile);
       }
       const floorFilesCovered = new Set();
       for (const rtf of runtime.findings || []) {
@@ -1652,6 +1679,7 @@ export function runAuditPipeline(optsArg = {}) {
             ruleId: "dsaf/runtime-check-failed",
             tier: "floor",
             severity: "error",
+            engine: "dsaf",
             file: rtFile,
             line: 1,
             message: `Runtime verification failed (${rf.pageErrors?.length || 0} pageErrors, checks failed)`,
@@ -1779,6 +1807,7 @@ export function runAuditPipeline(optsArg = {}) {
       absPath: (f) => resolve(target, String(f.file || "")),
     });
     waivedTotal += centralWaivers.waived.length;
+    waivedFindings.push(...centralWaivers.waived);
     waivedFloor += centralWaivers.waived.filter(isFloor).length;
     const ciFindingsList = [...centralWaivers.active].sort((a, b) => {
       const ra = TIER_RANK[a.tier] ?? 9;
@@ -1842,7 +1871,8 @@ export function runAuditPipeline(optsArg = {}) {
         crossOsRatchet: Boolean(opts.crossOsRatchet),
         profile: gateProfile,
         ruleSet: opts.ruleSet || cfg?.ruleSet,
-        ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path } : {}),
+        run: { schema: "dsaf-audit/1", files: allFiles, waivedFindings, scope: normScope, runtime: { pages: runtimePages }, ciFindings: [] },
+        ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath } : {}),
       });
       findingBaselineDiff = {
         schema: bDiff.schema,
@@ -1861,6 +1891,8 @@ export function runAuditPipeline(optsArg = {}) {
         newFindings: bDiff.newFindings,
         movedFindings: bDiff.movedFindings,
         resolvedBaselineEntries: bDiff.resolvedBaselineEntries,
+        ...(bDiff.notJudgedCount ? { notJudgedCount: bDiff.notJudgedCount } : {}),
+        ...(bDiff.waivedCount ? { waivedCount: bDiff.waivedCount } : {}),
         ...(bDiff.ratchet ? { ratchet: bDiff.ratchet } : {}),
       };
       // --changed-lines + baseline: a finding gates only when it is both not baselined and not pre-existing, so
@@ -2019,6 +2051,7 @@ export function runAuditPipeline(optsArg = {}) {
       generated: deterministicNowIso(),
       dataTier: "tier_0_readonly",
       target,
+      ...(normScope ? { scope: normScope } : {}),
       passed: ciVerdict.passed,
       ciGate,
       ciVerdict,
@@ -2026,7 +2059,9 @@ export function runAuditPipeline(optsArg = {}) {
       ...(earlyRuleSet ? { ruleSet: earlyRuleSet.join(".") } : {}),
       ...(opts.waivers ? { waivers: { ...centralWaivers.summary, waived: waivedTotal, findings: centralWaivers.waived } } : {}),
       ...(cfg ? { config: { path: portableConfigPath(cfg.path, target), hash: cfg.hash || "inline", ...policyEffect(cfg, offKeys.size) } } : {}),
-      files: hookRes.files,
+      // Where the waived findings are, for a comparison with a baseline ("waivers.findings" has the reasons of central ones).
+      ...(waivedFindings.length > 0 ? { waivedFindings: waivedFindings.map(whereOf) } : {}),
+      files: opts.maxFindingsInSummary === 0 ? allFiles : hookRes.files,
       unknownValues: hookRes.unknownValues,
       recon: {
         recommendedMode: recon.recommendedMode,
@@ -2055,6 +2090,7 @@ export function runAuditPipeline(optsArg = {}) {
             browser: runtime.browser || (opts.browser ? String(opts.browser).trim().toLowerCase() : "chromium"),
             axeLoaded: Boolean(runtime.axeLoaded),
             filesCount: runtime.files?.length ?? 0,
+            pages: runtimePages,
             computedVarsSampled: runtime.files?.[0]?.computedVars ? Object.keys(runtime.files[0].computedVars).length : 0,
             ...(runtime.slopScore !== undefined ? { slopScore: runtime.slopScore } : {}),
             ...(runtime.craftQuality !== undefined ? { craftQuality: runtime.craftQuality } : {}),
@@ -2198,6 +2234,9 @@ export function writeFindingsNdjson(absPath, findings, guardRoots = null) {
   );
 }
 
+/** What identifies a finding: its rule and its place. */
+const whereOf = (f) => Object.fromEntries(["ruleId", "tier", "file", "line", "column", "engine", "selector", "url", "route", "storyId", "component"].filter((k) => f[k] !== undefined && f[k] !== null).map((k) => [k, f[k]]));
+
 // C3: a serialized summary carries at most `cap` findings (they are sorted Floor first) and says so in `truncated`.
 // At or below the cap the summary object is returned untouched, so small runs serialize byte for byte as before.
 export const MAX_FINDINGS_IN_SUMMARY_DEFAULT = 1000;
@@ -2227,11 +2266,12 @@ export function capSummaryFindings(summary, cap = MAX_FINDINGS_IN_SUMMARY_DEFAUL
   };
   const adoption = capLists(summary?.adoption, "adoption");
   const tokens = capLists(summary?.tokens, "tokens");
+  const waivedFindings = capLists(summary?.waivedFindings, "waivedFindings");
   const hasLists = Object.keys(lists).length > 0;
   if (total <= limit && !hasLists) return summary;
   return {
     ...summary,
-    ...(hasLists ? { adoption, tokens } : {}),
+    ...(hasLists ? { adoption, tokens, ...(waivedFindings ? { waivedFindings } : {}) } : {}),
     ciFindings: total > limit ? summary.ciFindings.slice(0, limit) : summary.ciFindings,
     truncated: { total, included: Math.min(total, limit), ...(hasLists ? { lists } : {}) },
   };

@@ -102,11 +102,23 @@
           "occurrence": {
             "type": "number"
           },
+          "browser": {
+            "type": "boolean",
+            "description": "Optional. True for a finding of the browser audit: snippetHash is the hash of its selector (or story id), and `file` names the page, route or component."
+          },
           "preciseHash": {
             "type": "string",
             "description": "Optional. Hash of the single declaration or tag under the finding's column, written only when the source line holds two or more of them. Matched before snippetHash; readers that do not know it match by snippetHash."
           }
         }
+      }
+    },
+    "waived": {
+      "type": "array",
+      "description": "Optional. The findings that were waived when the baseline was written, with the fields of an entry. They are not accepted findings: they tell a comparison which waived findings have no entry. Absent when the input did not list its waived findings.",
+      "items": {
+        "type": "object",
+        "required": ["ruleId", "tier", "file", "snippetHash", "occurrence"]
       }
     }
   },

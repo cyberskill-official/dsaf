@@ -1512,6 +1512,75 @@ export function runSelfTest({
       assert.equal(clean.status, 0);
       assert.equal("notAnalysedCount" in JSON.parse(clean.stdout), false);
       assert.deepEqual(filesIn(), []);
+
+      // R14-gate-52: a cut or incomplete report never says "resolved" or PASS
+      writeFileSync(bl, full);
+      const compare = () => run("--finding-baseline", bl, "--findings", report, "--repo-root", dir, "--fail-on-new", "--json");
+      const audit = (more, active = []) => put("report.json", JSON.stringify({ schema: "dsaf-audit/1", files: {}, ciGate: { waived: 0 }, ciFindings: active, ...more }));
+      for (const [more, hint] of [
+        [{ truncated: { total: 1200, included: 1000 } }, /1000 of 1200 findings.*--max-findings-in-summary 0/],
+        [{ truncated: { total: 1, included: 1, lists: { waivedFindings: { total: 9, included: 5 } } } }, /5 of 9 waived findings.*--max-findings-in-summary 0/],
+        [{ findingBaselineDiff: { scopeNew: true } }, /without --scope-new/],
+      ]) {
+        audit(more);
+        for (const r of [compare(), run("write", dir, "--findings", report), prune("--findings", report), run("--write-baseline", bl, "--findings", report, "--repo-root", dir)]) {
+          assert.equal(r.status, 2, `R14-gate-52: ${r.stderr}`);
+          assert.match(r.stderr + r.stdout, hint, "R14-gate-52");
+        }
+      }
+      audit({ truncated: { total: 1, included: 1, lists: { "tokens.warnings": { total: 9, included: 5 } } } });
+      assert.equal(compare().status, 0, "R14-gate-52: control: only another list is cut");
+      const tooLarge = { files: { skippedCount: 1, unjudgedCount: 1, skipped: [{ path: "a.html", reason: "too-large (9 bytes > 1)" }] } };
+      audit(tooLarge);
+      assert.equal(compare().status, 3, "R14-gate-52: a file that was not analysed");
+      audit({ ...tooLarge, ciVerdict: { unanalysedPolicy: "off" } });
+      const accepted = JSON.parse(compare().stdout);
+      assert.deepEqual([accepted.passed, accepted.notJudgedEntries.map((e) => e.file), accepted.resolvedCount], [true, ["a.html"], 2], "R14-gate-52");
+      // a report that has waived findings but does not list them (earlier releases): it cannot tell where they are
+      audit({ ciGate: { waived: 1 } });
+      assert.deepEqual([JSON.parse(compare().stdout)].map((d) => [d.resolvedCount, d.notJudgedCount]), [[1, 2]], "R14-gate-52: lib/c.jsx is gone, the others may be waived");
+      assert.equal(full, readFileSync(bl, "utf8"));
+
+      // R14-gate-53: write --scope over a shared baseline keeps the entries outside the scope, and the ratchet inside it
+      put("lib/b.jsx", `export const B = () => ${img}`);
+      assert.equal(run("write", dir, "--scope", "lib").status, 0);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx"], "R14-gate-53");
+      put("lib/new.jsx", `export const N = () => ${img}`);
+      const grown = run("write", dir, "--scope", "lib");
+      assert.equal(grown.status, 2, "R14-gate-53: the entry of a.html does not pay for a finding in the scope");
+      assert.match(grown.stderr, /Refusing to grow/);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx"]);
+      assert.equal(run("write", dir, "--scope", "lib", "--allow-increase").status, 0);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx", "lib/new.jsx"], "R14-gate-53");
+      // control: a file split, a move inside the scope and a repeated write are no growth
+      rmSync(join(dir, "lib", "new.jsx"));
+      put("lib/moved.jsx", `export const M = () => ${img}`);
+      assert.equal(run("write", dir, "--scope", "lib").status, 0);
+      assert.equal(run("write", dir).status, 0);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx", "lib/moved.jsx"], "R14-gate-53");
+
+      // R14-gate-54: a browser finding is identified by its page and element, not by line 1 of the page
+      const page = "<!doctype html>\n<p class=old>a</p>\n";
+      put("page.html", page);
+      put("pay.html", page);
+      const at = (file, selector, more) => ({ ruleId: "axe/color-contrast", tier: "floor", engine: "axe", file, line: 1, selector, message: "low contrast", ...more });
+      const opened = (pages, list) => ({ schema: "dsaf-audit/1", files: {}, ciGate: { waived: 0 }, runtime: { pages }, ciFindings: list });
+      const seenBefore = writeFindingBaseline(opened(["page.html"], [at("page.html", ".old")]), join(dir, "browser.json"), { repoRoot: dir });
+      const news = (report, doc) => diffFindingsAgainstBaseline(report, doc, { repoRoot: dir, warnMismatch: false });
+      const count = (d) => [d.newCount, d.baselinedCount, d.movedCount, d.resolvedCount, d.notJudgedCount ?? 0];
+      const asBefore = opened(["page.html"], [at("page.html", ".old")]);
+      const other = opened(["page.html"], [at("page.html", ".terms")]);
+      const pay = opened(["pay.html"], [at("pay.html", ".old")]);
+      assert.deepEqual([asBefore, other, pay].map((r) => count(news(r, seenBefore))), [[0, 1, 0, 0, 0], [1, 0, 0, 1, 0], [1, 0, 0, 0, 1]], "R14-gate-54");
+      assert.deepEqual(count(news(opened(["page.html", "pay.html"], [at("pay.html", ".old")]), seenBefore)), [0, 1, 1, 0, 0], "R14-gate-54: control: the element went to another page");
+      assert.deepEqual(count(news(opened([], []), seenBefore)), [0, 0, 0, 0, 1], "R14-gate-54: a run without a browser does not resolve it");
+      // an entry of an earlier release: it matches on its own page only, and the result says so
+      const { snippetHash } = writeFindingBaseline([{ ...at("page.html"), engine: undefined }], join(dir, "line.json"), { repoRoot: dir }).entries[0];
+      const oldDoc = { ...seenBefore, waived: undefined, entries: [{ ruleId: "axe/color-contrast", tier: "floor", file: "page.html", snippetHash, occurrence: 0 }] };
+      assert.deepEqual([asBefore, pay].map((r) => count(news(r, oldDoc))), [[0, 1, 0, 0, 0], [1, 0, 0, 0, 1]], "R14-gate-54: old entry");
+      assert.match(news(asBefore, oldDoc).notice, /name the page but not the element/);
+      assert.equal(count(news(opened(["page.html"], [at("page.html", ".old"), at("page.html", ".terms")]), oldDoc))[0], 1, "R14-gate-54: one old entry, one finding");
+      assert.equal(news(asBefore, seenBefore).notice, undefined);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
