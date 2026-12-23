@@ -91,7 +91,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-hover-on-disabled` no longer reports `hover:` on an element when only its children have a `disabled:` style.
 - A color outside sRGB is no longer an `exact` match for the sRGB value it is clipped to, because the two differ on a wide-gamut screen. Such findings become `near` or `novel`, and `dsaf fix` replaces a `near` one only with `--allow-near`. This affects saturated OKLCH colors such as those in the Tailwind v4 palette.
 - Findings in Lit `` html`…` `` templates have their real column (before: always 1). On a line with more than 80 characters of code, a waiver covers one of them, as everywhere else.
-- `dsaf/runtime-disabled-contrast` reads `-webkit-text-fill-color`, so a disabled label with a faint fill color is reported and one with a readable fill color no longer is.
+- `dsaf runtime` measures text that is wholly on its first line in the color of its `::first-line`, so an unreadable one can newly fail `dsaf/runtime-contrast`. `dsaf/runtime-disabled-contrast` (advice) also reports a faint placeholder in a disabled field, and reads `-webkit-text-fill-color`: a faint one is reported, and a readable one no longer is.
 
 ### Hardening and fixes
 
@@ -153,7 +153,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf_fix_preview` with `format: "dense"` lists every patch, every finding left to a person and every protected file, as the JSON output does. It gave only a count for each file, and called every planned file skipped.
 - The number of waivers that expire within 30 days, in `dsaf check` and `dsaf hook check`, no longer includes Floor waivers that the gate does not accept.
 - `dsaf inspect` gives no contrast number, but the reason, when the text is not painted in the computed color of its element: a `::first-line`, `::first-letter`, `::details-content` or `::highlight()` style, a placeholder in its own color, selected text, autofill, a link that the browser can paint as visited, forced colors, a date field with styled parts, or emoji. Before, it gave the contrast of the element's own color, which could pass although the visible text did not.
-- `dsaf runtime` no longer reports low contrast for text that a `::first-line` or `::first-letter` paints in another color.
+- `dsaf runtime` no longer reports low contrast for text that a `::first-line` paints in a readable color. Where a `::first-line` or `::first-letter` paints only a part of the text, or a background, the text is listed under `needsReview` with the reason.
 
 ## v2026.12.15 (2026-12-19)
 
