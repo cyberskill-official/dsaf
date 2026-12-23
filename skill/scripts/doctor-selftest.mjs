@@ -13,8 +13,9 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeFileReceipt } from "./audit-diff.mjs";
 import { loadWaivers } from "./ci-report.mjs";
-import { installAgentHook } from "./dsaf-hook.mjs";
+import { deadHookPath, installAgentHook } from "./dsaf-hook.mjs";
 import { budgetMs } from "./timing-budget-selftest.mjs";
+import { runUpdate } from "./update.mjs";
 
 function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   const linkType = process.platform === "win32" && type === "dir" ? "junction" : type;
@@ -32,7 +33,7 @@ function trySymlink(target, linkPath, type = "file", allowBroken = false) {
   }
 }
 
-export function runSelfTest({
+export async function runSelfTest({
   DOCTOR_MODULE_URL,
   DOCTOR_VERSION,
   findTokenFiles,
@@ -1170,12 +1171,12 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const hookCheck = () => runDoctor(deadRepo, { home: deadHome, offline: true, cachePath: join(scratch, "no-cache.json") }).checks.find((c) => c.id === "edit_time_hook");
       hookOf(deadRepo, join(scratch, "gone/dsaf-hook.mjs"));
       assert.equal(hookCheck().status, "WARN");
-      assert.match(hookCheck().detail, /^Edit-time hook cannot run: \.claude\/settings\.json starts .*gone.dsaf-hook\.mjs, which does not exist\.$/);
+      assert.match(hookCheck().detail, /^Edit-time hook cannot run: \.claude\/settings\.json needs .*gone.dsaf-hook\.mjs, which does not exist\.$/);
       assert.equal(hookCheck().fix, "npx @cyberskill/dsaf hook install --agent claude --dir .");
       const liveScript = join(dirname(dirname(meInstall("me-cur", DOCTOR_VERSION))), "skill/scripts/dsaf-hook.mjs");
       mkdirSync(dirname(liveScript), { recursive: true });
       writeFileSync(liveScript, "");
-      writeFileSync(join(deadRepo, ".claude/settings.json"), JSON.stringify({ command: `node --max-old-space-size 4096 ${join(scratch, "gone/dsaf-hook.mjs")} stdin` }));
+      writeFileSync(join(deadRepo, ".claude/settings.json"), JSON.stringify({ command: `npx tsx ${join(scratch, "gone/dsaf-hook.mjs")} stdin` }));
       assert.deepEqual([hookCheck().status, hookCheck().fix], ["WARN", "Correct the hook command in .claude/settings.json"], "a form `hook install` does not replace");
       // R14-agent-18: a path with a space, runner flags and the `dsaf hook stdin` form are recognised too.
       for (const command of [`node --no-warnings "${join(scratch, "gone dir/dsaf-hook.mjs")}" stdin`, `node "${join(scratch, "gone/node_modules/@cyberskill/dsaf/bin/dsaf.mjs")}" hook stdin`]) {
@@ -1187,6 +1188,14 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       writeFileSync(spaced, "");
       hookOf(deadRepo, spaced);
       assert.equal(hookCheck().status, "OK", "R14-agent-18: a live path with a space is an active hook");
+      // R14-agent-22: so are the installed skill and a checkout; a package of someone else is not.
+      for (const [rel, status] of [["me/.claude/skills/dsaf", "OK"], ["repos/dsaf/skill", "OK"], ["node_modules/evil/skills/dsaf", "WARN"], ["evil/dsaf-hook", "WARN"]]) {
+        const script = join(scratch, "r22", rel, "scripts/dsaf-hook.mjs");
+        mkdirSync(dirname(script), { recursive: true });
+        writeFileSync(script, "");
+        hookOf(deadRepo, script);
+        assert.equal(hookCheck().status, status, `R14-agent-22: ${rel}`);
+      }
       hookOf(deadRepo, liveScript);
       assert.equal(hookCheck().status, "OK", "control: the script is there");
       hookOf(deadHome, join(scratch, "gone/dsaf-hook.mjs"));
@@ -1541,7 +1550,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(qDocDir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: hookCmd }] }] } }));
         writeFileSync(join(qDocDir, ".github/workflows/ci.yml"), `name: CI\non: push\njobs:\n  test:\n    steps:\n      - run: ${ciRunCmd}\n`);
         const qRes = runDoctor(qDocDir, { offline: true });
-        assert.equal(qRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `R3-09 (${label}): edit_time_hook must recognize quoted command`);
+        assert.equal(qRes.checks.find((c) => c.id === "edit_time_hook")?.status, hookCmd.includes("`") ? "WARN" : "OK", `R3-09 (${label}): a shell runs a name in backticks as a command, so that hook cannot run`);
         assert.equal(qRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `R3-09 (${label}): ci_regression_gate must recognize quoted command`);
       }
       const qNegDir = join(scratch, "r3-quoted-neg");
@@ -1754,7 +1763,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(c407Dir, ".claude/settings.json"), hookCmd);
         writeFileSync(join(c407Dir, ".github/workflows/ci.yml"), ciYml);
         const c407Res = runDoctor(c407Dir, { offline: true });
-        assert.equal(c407Res.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C4-07 (${label}): edit_time_hook must be OK`);
+        assert.equal(c407Res.checks.find((c) => c.id === "edit_time_hook")?.status, hookCmd.includes("`") ? "WARN" : "OK", `C4-07 (${label}): edit_time_hook`);
         assert.equal(c407Res.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C4-07 (${label}): ci_regression_gate must be OK`);
       }
       for (const [label, hookCmd, ciYml] of [
@@ -3116,6 +3125,95 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       writeFileSync(join(userHome, ".claude/settings.json"), hookJson);
       assert.equal(runDoctor(userProj, { offline: true, home: userHome }).checks.find((c) => c.id === "edit_time_hook")?.status, "OK", "r13: user-scope hook must count");
       assert.equal(runDoctor(userProj, { offline: true }).checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "r13: no home, no user hook");
+    }
+
+    // R14-agent-21: a command that is a DSAF call as a whole is DSAF's: it is repaired, switched and removed. Any other command
+    // that holds one is the user's: only the version in it moves. Every form goes through every operation.
+    {
+      const dir = join(scratch, "r14-owner");
+      const file = join(dir, ".claude/settings.json");
+      const home = join(scratch, "r14-owner-home");
+      const cachePath = join(scratch, "no-cache.json");
+      mkdirSync(home);
+      mkdirSync(join(dir, ".claude"), { recursive: true });
+      const live = fileURLToPath(new URL("./dsaf-hook.mjs", DOCTOR_MODULE_URL));
+      const L = JSON.stringify(live);
+      const gone = join(scratch, "gone").replaceAll("\\", "/");
+      const G = `${gone}/dsaf-hook.mjs`;
+      const [old, now] = ["0.9.1", DOCTOR_VERSION].map((v) => `npx -y @cyberskill/dsaf@${v} hook stdin`);
+      const own = [old, `A=1 env B=2 ${old} --tier all`, `npx --yes -p "@cyberskill/dsaf@0.9.1" dsaf hook stdin`, `node ${L} stdin`, `node --no-warnings ${L} stdin --tier all`, `node ${G} stdin --tier all`, `"${gone}/a b/node" ${L} stdin`, `node "${gone}/a b/bin/dsaf.mjs" hook stdin`, "node ~/gone/dsaf-hook.mjs stdin", `~/gone/bin/node --no-warnings ${L} stdin`];
+      const users = [
+        `npx prettier --write "$F" && ${old}`, `${old} || true`, `${old}; exit 0`, `${old} 2>/dev/null`, `cat | ${old}`, `(${old})`, `{ ${old}; }`, `! ${old}`, `${old} # mine`, `cd . && node ${L} stdin`,
+        `if command -v npx; then ${old}; fi`, `if false; then exit 1; else ${old}; fi`, `[ -f ${L} ] && node ${L} stdin || exit 0`, `for i in 1; do ${old}; done`,
+        `sh -c "${old} --tier all"`, `bash -lc 'cd . && ${old}'`, `eval "${old}"`, `timeout 5 ${old}`, `nohup ${old}`, `mywrap --x ${old}`, `mywrap -c "${old}"`, `env -i PATH="$PATH" ${old}`,
+      ];
+      const dead = [
+        `[ -f ${G} ] && node ${G} stdin || exit 0`, `test -f ${G} && node ${G} stdin`, `[ -f ${G} ] && ${old} || exit 0`, `[ -x ${gone}/bin/node ] && ${old}`, `cd ${gone}/node_modules/@cyberskill/dsaf && ${old}`, `if [ -f ${G} ]; then node ${G} stdin; fi`,
+        `prettier --write . ; node ${G} stdin`, `bash -c "node ${G} stdin --tier all"`, `sh -c 'node "${gone}/a b/dsaf-hook.mjs" stdin'`, `npx tsx ${G} stdin`, `node ${G} stdin; node ${L} stdin`, `[ -f ~/gone/dsaf-hook.mjs ] && ${old}`,
+      ];
+      const others = ["npx prettier --write .", `node lint.js ${L} stdin`, `echo ${old}`, "npx dsaf hook stdin", `git commit -m "run ${old}"`];
+      const config = (command) => JSON.stringify({ model: "x", hooks: { PostToolUse: [{ matcher: "Mine", hooks: [{ type: "command", command, timeout: 9 }, { type: "command", command: "echo other" }] }] } }, null, 2);
+      const moved = (command) => command.replaceAll("@0.9.1", `@${DOCTOR_VERSION}`);
+      const slot = (key) => (JSON.parse(readFileSync(file, "utf8")).hooks[key] ?? []).flatMap((e) => e.hooks.map((h) => h.command));
+      const hookCheck = () => runDoctor(dir, { home, offline: true, cachePath }).checks.find((c) => c.id === "edit_time_hook");
+      const runs = new Set();
+      const operate = async (command, op) => {
+        const run = () => (op === "update" ? runUpdate(dir, { offline: true, scope: "project", home, cachePath }) : installAgentHook({ agent: "claude", dir, ...op }));
+        const label = `R14-agent-21: ${command} ${JSON.stringify(op)}`;
+        writeFileSync(file, config(command));
+        const { stuck } = await run();
+        const text = readFileSync(file, "utf8");
+        await run();
+        assert.equal(readFileSync(file, "utf8"), text, `${label}: a second run changes nothing`);
+        const post = slot("PostToolUse");
+        assert.equal(post.filter((c) => c === "echo other").length, 1, label);
+        const mine = post.filter((c) => c !== "echo other");
+        // The command of another program keeps its bytes, but for a version.
+        if (!own.includes(command)) assert.equal(mine[0], op.gate || others.includes(command) ? command : moved(command), label);
+        if (op !== "update") for (const c of [...(op.gate ? [] : mine), ...slot("PreToolUse")]) if (deadHookPath(c) === null && (own.includes(command) || users.includes(command) || c !== command)) runs.add(c);
+        return { label, stuck, mine, pre: slot("PreToolUse") };
+      };
+      const freshOf = { "{}": now, '{"local":true}': `node ${L} stdin`, '{"trackLatest":true}': "npx -y @cyberskill/dsaf hook stdin" };
+      for (const [group, forms] of Object.entries({ own, users, dead, others })) {
+        for (const command of forms) {
+          writeFileSync(file, config(command));
+          const before = hookCheck();
+          const active = group === "users" || (group === "own" && deadHookPath(command) === null);
+          assert.deepEqual([before.status, deadHookPath(command) !== null], [active ? "OK" : "WARN", !active && group !== "others"], `R14-agent-21 doctor: ${command}: ${before.detail}`);
+          for (const op of [{}, { local: true }, { trackLatest: true }]) {
+            const { label, stuck, mine } = await operate(command, op);
+            const fresh = freshOf[JSON.stringify(op)];
+            const asked = Object.keys(op).length === 0 || (op.local && !command.includes("npx") && command.includes(L) && !command.includes(gone));
+            if (group === "own") {
+              assert.deepEqual([mine.length, stuck, deadHookPath(mine[0])], [1, undefined, null], label);
+              if (op.local) assert.ok(mine[0].includes(`${L} stdin`), label);
+              if (op.trackLatest) assert.match(mine[0], /@cyberskill\/dsaf"? /, label);
+              assert.equal(mine[0].endsWith("--tier all"), command.endsWith("--tier all"), label);
+              assert.equal(mine[0].startsWith("A=1 env B=2 "), command.startsWith("A=1"), label);
+            } else if (group === "users" && asked) assert.deepEqual([mine.length, stuck], [1, undefined], label);
+            else assert.deepEqual([mine.slice(1), stuck], [[fresh], group === "others" ? undefined : [moved(command)]], label);
+            assert.equal(hookCheck().status, group === "dead" ? "WARN" : "OK", `${label}: doctor`);
+          }
+          const gate = await operate(command, { gate: "pre-edit" });
+          assert.deepEqual([gate.mine.length, gate.stuck, gate.pre], [group === "own" ? 0 : 1, group === "own" || group === "others" ? undefined : [command], [`${now} --gate pre-edit`]], gate.label);
+          const updated = await operate(command, "update");
+          assert.deepEqual(updated.mine, [group === "others" ? command : moved(command)], updated.label);
+        }
+      }
+      // Every command that should run is started by a real shell; the stand-ins say so when they are given DSAF.
+      if (process.platform !== "win32") {
+        const bin = join(scratch, "r14-owner-bin");
+        mkdirSync(bin);
+        const stub = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        stub("npx", 'case "$*" in *@cyberskill/dsaf*"hook stdin"*) echo STARTED;; esac');
+        stub("node", 'for a; do case "$a" in *dsaf-hook.mjs) [ -f "$a" ] && echo STARTED;; esac; done; exit 0');
+        stub("mywrap", 'shift; if [ $# = 1 ]; then eval "$1"; else exec "$@"; fi');
+        stub("timeout", 'shift; exec "$@"');
+        const all = [...runs];
+        const run = spawnSync("/bin/bash", ["-c", all.map((c) => `( ${c}\n) </dev/null; echo ---`).join("\n")], { encoding: "utf8", cwd: dir, env: { PATH: `${bin}:/usr/bin:/bin`, F: "x" } });
+        const parts = run.stdout.split("---\n");
+        all.forEach((c, i) => assert.equal(parts[i]?.match(/STARTED/g)?.length, 1, `R14-agent-21: started once: ${c}: ${parts[i]} ${run.stderr}`));
+      }
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

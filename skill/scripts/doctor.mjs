@@ -17,6 +17,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
@@ -25,7 +26,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, deadHookPath, decodeSourceBytes, discoverExternalDsCss, isDsafHookCmd, keptHookCommand, parseDsafHooks } from "./dsaf-hook.mjs";
+import { checkTarget, deadHookPath, decodeSourceBytes, discoverExternalDsCss, keptHookCommand, parseDsafHooks } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -34,7 +35,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { slashPath } from "./lib/fs-safe.mjs";
+import { canonPathSimple, slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
 
@@ -1157,10 +1158,17 @@ function extractHookCommandStrings(parsed) {
   return cmds;
 }
 
+// The installed skill and a checkout, outside node_modules.
+const DSAF_HOOK_INSTALL_RE = /[\\/](?:skills[\\/]dsaf|dsaf[\\/]skill)[\\/]scripts[\\/]dsaf-hook\.mjs$/i;
+const OWN_HOOK_SCRIPT = fileURLToPath(new URL("./dsaf-hook.mjs", import.meta.url));
+
 /** A command that starts DSAF's edit hook from a path that belongs to DSAF. */
 function isValidDoctorHookCommand(command) {
   return parseDsafHooks(command).some(
-    ({ kind, path }) => kind === "package" || hasValidDsafCommandPrefix(path, path.length - basename(path.replaceAll("\\", "/")).length, false, false, kind === "script", true)
+    ({ kind, path, file }) =>
+      kind === "package" ||
+      (kind === "script" && file && existsSync(file) && (canonPathSimple(file) === canonPathSimple(OWN_HOOK_SCRIPT) || (DSAF_HOOK_INSTALL_RE.test(file) && !/[\\/]node_modules[\\/]/i.test(file)))) ||
+      hasValidDsafCommandPrefix(path, path.length - basename(path.replaceAll("\\", "/")).length, false, false, kind === "script", true)
   );
 }
 
@@ -1637,9 +1645,8 @@ export function runDoctor(targetDir = ".", options = {}) {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       const cmds = extractHookCommandStrings(parsed);
       for (const cmd of new Set(cmds)) {
-        const own = isDsafHookCmd(cmd);
-        const repairable = own && !keptHookCommand(cmd, {}).stuck; // by `hook install`
-        const path = own || isValidDoctorHookCommand(cmd) ? deadHookPath(cmd) : null;
+        const path = deadHookPath(cmd);
+        const repairable = path && !keptHookCommand(cmd, {}).stuck; // by `hook install`
         if (path) deadHooks.push({ hc, path, fix: repairable && hookAgentOf[hc] ? `npx @cyberskill/dsaf hook install --agent ${hookAgentOf[hc]}` : `Correct the hook command in ${hc}` });
       }
       if (cmds.some((cmd) => isValidDoctorHookCommand(cmd) && !deadHookPath(cmd))) installedHooks.push(hc);
@@ -1650,7 +1657,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       ? {
           id: "edit_time_hook",
           status: "WARN",
-          detail: `Edit-time hook cannot run: ${deadHooks.map(({ hc, path }) => `${hc} starts ${path}, which does not exist`).join("; ")}.${installedHooks.length > 0 ? ` Active in ${installedHooks.join(", ")}.` : ""}`,
+          detail: `Edit-time hook cannot run: ${deadHooks.map(({ hc, path }) => `${hc} needs ${path}, which does not exist`).join("; ")}.${installedHooks.length > 0 ? ` Active in ${installedHooks.join(", ")}.` : ""}`,
           fix: deadHooks[0].fix,
         }
       : installedHooks.length > 0

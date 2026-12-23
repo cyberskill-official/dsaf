@@ -19,6 +19,7 @@ import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { jsonTextLike } from "./lib/config-files.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
 
 export const SETUP_VERSION = DSAF_VERSION;
@@ -29,7 +30,7 @@ function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
   return inspectDsafHookState(filePath, agent, trackLatest).configured;
 }
 
-function validateHookConfigFiles(absTarget, agents = []) {
+function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
   const hookFileMap = {
     claude: ".claude/settings.json",
     cursor: ".cursor/hooks.json",
@@ -77,6 +78,7 @@ function validateHookConfigFiles(absTarget, agents = []) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`Existing ${rel} must contain a JSON object.`);
     }
+    if (!hasDsafHookConfigured(cfgPath, ag, trackLatest)) jsonTextLike(raw, {}, rel); // throws when it cannot be rewritten
   }
 }
 
@@ -311,7 +313,7 @@ export function runSetup(options = {}) {
       : [...new Set(agentList.filter((a) => ["claude", "cursor", "codex"].includes(a)))]
     : [];
   if (withHook) {
-    validateHookConfigFiles(cwd, hookAgents);
+    validateHookConfigFiles(cwd, hookAgents, trackLatest);
     for (const ha of hookAgents) {
       const previewPath = ha === "claude" ? ".claude/settings.json" : ha === "cursor" ? ".cursor/hooks.json" : ".codex/hooks.json";
       assertPathAvailable(join(cwd, previewPath), false, previewPath, cwd);

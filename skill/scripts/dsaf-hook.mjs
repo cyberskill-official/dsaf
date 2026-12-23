@@ -28541,8 +28541,6 @@ export function runHookStdin(rawStdin, options = {}) {
 }
 
 // F5: generated hook commands pin the installed version; `trackLatest` keeps the unpinned `npx -y @cyberskill/dsaf` form.
-const DSAF_NPX_HOOK_RE =
-  /(?:^|[\s"'`;&|(\\\r\n])@[cC][yY][bB][eE][rR][sS][kK][iI][lL][lL]\/[dD][sS][aA][fF](?:@[^\s"'`\\/]+)?(?:"{1,2}|''|['`])?(?:\\\r?\n|\s)+(?:--(?:\\\r?\n|\s)+)?hook\b/;
 const DSAF_PKG_WORD_RE = /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/i;
 const DSAF_HOOK_SCRIPT_WORD_RE = /(?:^|[\\/])dsaf-hook\.mjs$/i;
 const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)$/i;
@@ -28554,11 +28552,11 @@ const DSAF_HOOK_PKG_RUNNERS = new Set([
   "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
   "nice", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
 ]);
-const DSAF_HOOK_SCRIPT_RUNNERS = new Set([
-  "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
-  "pnpx", "bunx", "command", "exec", "nohup", "nice", "time",
-  "sudo", "doas", "dotenv", "dotenvx", "direnv",
-]);
+const DSAF_SCRIPT_RUNNER_RE = /^(?:node|nodejs|bun|deno|tsx)$/;
+// Words after which a shell reads a command, so what follows them starts one.
+const SHELL_KEYWORD_RE = /^(?:if|then|elif|else|while|until|do|!|\{|eval)$/;
+// Programs that print their arguments, or that are read above in full: what stands in their arguments is not started.
+const NOT_A_WRAPPER_RE = /^(?:-.*|echo|printf|sh|bash|zsh|dash|ksh|ash|cmd|env|timeout|dotenvx?|direnv|mise|volta|node|nodejs|deno|tsx)$/;
 
 export function splitShellCommandsAndWords(cmd, options = {}) {
   const s = String(cmd || "");
@@ -29082,7 +29080,7 @@ function skipEnvPrefix(words, splitPayloads = null) {
       }
       continue;
     }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || SHELL_KEYWORD_RE.test(words[ci].raw)) {
       ci++;
       continue;
     }
@@ -29091,26 +29089,24 @@ function skipEnvPrefix(words, splitPayloads = null) {
   return ci;
 }
 
-export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap = null, withOffsets = false) {
-  if (typeof command !== "string" || depth > 4) return false;
-  const recursePayload = (payloadWord, sliceStart = 0) => {
-    const subCmd = sliceStart > 0 ? payloadWord.val.slice(sliceStart) : payloadWord.val;
-    const subStarts =
-      withOffsets && Array.isArray(payloadWord.charStarts)
-        ? sliceStart > 0
-          ? payloadWord.charStarts.slice(sliceStart)
-          : payloadWord.charStarts
-        : null;
-    const nextMap = subStarts ? (outerMap ? subStarts.map((idx) => outerMap[idx]) : subStarts) : null;
-    return walkParsedDsafHookCommands(subCmd, visitor, depth + 1, nextMap, withOffsets) === true;
+/**
+ * Every simple command in a shell command, also those inside `sh -c "…"`, `env -S`, `cmd /c` and `eval`, as
+ * `{ words, ci, outerMap }`: `ci` is the word it starts, `outerMap` the place in `command` of each character of a payload.
+ */
+function simpleCommands(command, depth = 0, outerMap = null) {
+  const found = [];
+  if (typeof command !== "string" || depth > 4) return found;
+  const addPayload = (word, sliceStart = 0) => {
+    const starts = word.charStarts.slice(sliceStart);
+    found.push(...simpleCommands(word.val.slice(sliceStart), depth + 1, outerMap ? starts.map((at) => outerMap[at]) : starts));
   };
-  for (const words of splitShellCommandsAndWords(command, { withOffsets })) {
+  for (const words of splitShellCommandsAndWords(command, { withOffsets: true })) {
     const splitPayloads = [];
     const ci = skipEnvPrefix(words, splitPayloads);
-    for (const sp of splitPayloads) {
-      if (recursePayload(sp.word, sp.sliceStart)) return true;
-    }
+    found.push({ words, ci, outerMap });
+    for (const sp of splitPayloads) addPayload(sp.word, sp.sliceStart);
     if (ci >= words.length) continue;
+    if (words[ci - 1]?.val === "eval") addPayload(words[ci]);
     if (ci + 1 < words.length) {
       const bin = words[ci].val;
       const isPosixShell = DSAF_SHELL_BIN_RE.test(bin);
@@ -29148,8 +29144,7 @@ export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap
           break;
         }
         if (payloadIdx !== -1 && payloadIdx < words.length) {
-          if (recursePayload(words[payloadIdx], cmdSliceStart)) return true;
-          continue;
+          addPayload(words[payloadIdx], cmdSliceStart);
         }
       } else if (isWinCmd) {
         let fi = ci + 1;
@@ -29167,15 +29162,16 @@ export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap
           break;
         }
         if (payloadIdx !== -1 && payloadIdx < words.length) {
-          if (recursePayload(words[payloadIdx])) return true;
-          if (payloadIdx + 1 < words.length && visitor(words, payloadIdx, outerMap) === true) return true;
-          continue;
+          addPayload(words[payloadIdx]);
+          if (payloadIdx + 1 < words.length) found.push({ words, ci: payloadIdx, outerMap });
         }
+      } else if (!NOT_A_WRAPPER_RE.test(programName(words[ci]))) {
+        const at = words.findIndex((w, i) => i > ci && /^(?:-[a-z]*c|--?command)$/i.test(w.val));
+        if (at !== -1 && at + 1 < words.length) addPayload(words[at + 1]);
       }
     }
-    if (visitor(words, ci, outerMap) === true) return true;
   }
-  return false;
+  return found;
 }
 
 /** Index of the exact word `hook` right after word `idx` (a `--` may stand between), or -1. */
@@ -29186,9 +29182,15 @@ function hookWordAfter(words, idx) {
 
 /** What a word names as a path: a Windows path keeps the backslashes that a POSIX shell would take as escapes. */
 const wordPath = (w) => (w.unquotedBackslash && !/[/"']/.test(w.raw) && /\\[\w.@-]/.test(w.raw) ? w.raw : w.val);
+/** The absolute path that a word names, with the home directory filled in; null for a relative path, a pattern or another variable. */
+function knownPath(w) {
+  const home = w.raw.startsWith("~/") ? /^~/ : w.raw.startsWith("'") ? null : /^\$(?:HOME|\{HOME\})(?=\/)/;
+  const path = home ? wordPath(w).replace(home, () => homedir()) : wordPath(w);
+  return isAbsolute(path) && !/[$`*?]/.test(path) ? path : null;
+}
 const programName = (w) => wordPath(w).replace(/^.*[/\\]/, "").replace(/\.(?:exe|cmd)$/i, "").toLowerCase();
 
-export function matchDsafHookPkgTargets(words, ci) {
+function matchDsafHookPkgTargets(words, ci) {
   const headBase = programName(words[ci]);
   const w0 = words[ci];
   if (!w0.unquotedBackslash && DSAF_PKG_WORD_RE.test(w0.val) && hookWordAfter(words, ci) !== -1) {
@@ -29264,29 +29266,19 @@ export function matchDsafHookPkgTargets(words, ci) {
   return [];
 }
 
+/** Where the exact versions of the DSAF calls in a hook command stand. */
 export function findDsafHookPinMatches(command) {
   const matches = [];
-  walkParsedDsafHookCommands(
-    command,
-    (words, ci, outerMap) => {
-      for (const { word: w, pkgOffset } of matchDsafHookPkgTargets(words, ci)) {
-        const spec = w.val.slice(pkgOffset);
-        const m = DSAF_PKG_PIN_WORD_RE.exec(spec);
-        if (!m) continue;
-        const verLocalStart = pkgOffset + spec.indexOf("@", 1) + 1;
-        const verLocalEnd = w.val.length;
-        if (!Array.isArray(w.charStarts) || w.charStarts.length !== w.val.length) continue;
-        const rawStart = outerMap ? outerMap[w.charStarts[verLocalStart]] : w.charStarts[verLocalStart];
-        const rawEnd = (outerMap ? outerMap[w.charStarts[verLocalEnd - 1]] : w.charStarts[verLocalEnd - 1]) + 1;
-        if (rawStart >= 0 && rawEnd > rawStart && command.slice(rawStart, rawEnd) === m[1]) {
-          matches.push({ start: rawStart, end: rawEnd, rawVersion: m[1], version: m[1].replace(/^v/i, "") });
-        }
-      }
-    },
-    0,
-    null,
-    true
-  );
+  for (const { words, ci, outerMap } of simpleCommands(command)) {
+    for (const { word: w, pkgOffset } of dsafCallIn(words, ci)?.targets ?? []) {
+      const m = DSAF_PKG_PIN_WORD_RE.exec(w.val.slice(pkgOffset));
+      if (!m) continue;
+      const at = (i) => (outerMap ? outerMap[w.charStarts[i]] : w.charStarts[i]);
+      const start = at(w.val.length - m[1].length);
+      const end = at(w.val.length - 1) + 1;
+      if (command.slice(start, end) === m[1]) matches.push({ start, end, rawVersion: m[1], version: m[1].replace(/^v/i, "") });
+    }
+  }
   return matches;
 }
 
@@ -29297,10 +29289,9 @@ const FOREIGN_DSAF_PATH_RE = /(?:^|[\\/])@(?!cyberskill[\\/+])[^\\/]+[\\/+]dsaf(
 const NODE_VALUE_FLAG_RE = /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--env-file|--env-file-if-exists|--preload|--tsconfig|--config|--title)$/;
 const NODE_CODE_FLAG_RE = /^(?:-e|--eval|-p|--print|-pe|-c|--check|-i|--interactive|--test|--run)$/;
 
-/** Index of the script that `node`, `bun`, `deno` or `tsx` at word `ci` starts, or -1. */
+/** Index of the script that `node`, `bun`, `deno` or `tsx` at word `ci` starts: its first word that is not a flag; or -1. */
 function runnerScriptAt(words, ci) {
   const runner = programName(words[ci]);
-  if (!/^(?:node|nodejs|bun|deno|tsx)$/.test(runner)) return -1;
   for (let i = ci + 1, sawRun = false; i < words.length; i++) {
     const { val } = words[i];
     if (NODE_CODE_FLAG_RE.test(val)) return -1;
@@ -29312,85 +29303,97 @@ function runnerScriptAt(words, ci) {
 }
 
 /**
- * The DSAF edit hooks a shell command starts, in order. Every question about an existing hook command is answered from this.
+ * The DSAF hook that word `at` starts, or null.
  * - `kind`: "package" (`npx … @cyberskill/dsaf hook`), "script" (`node …/dsaf-hook.mjs`) or "cli" (`dsaf hook`, `node …/dsaf.mjs hook`)
- * - `path`: the script or program as written (null for a package); `runner`: what starts it, when that is another word
- * - `sure`: the words between runner and script are understood, so the launcher can be replaced
- * - `launcher`, `target`: ranges in `command`, from the runner or from the script, up to what precedes `stdin`
- * - `before`, `args`: the words around the launcher
+ * - `scriptAt`: the word that names the package or the script; `last`: the word before the hook's own arguments
+ * - `targets`: the words that name the package, for its version
  */
-export function parseDsafHooks(command) {
-  const found = [];
-  walkParsedDsafHookCommands(
-    command,
-    (words, ci, outerMap) => {
-      const range = (first, last) => {
-        const at = (i) => (outerMap ? outerMap[i] : i);
-        // Inside a quoted payload the character before the word gives its start: the word itself may begin with an escape.
-        const start = words[first].start;
-        return [outerMap && start > 0 ? at(start - 1) + 1 : at(start), at(words[last].end - 1) + 1];
-      };
-      const add = (kind, wordAt, last, sure) =>
-        found.push({
-          kind,
-          path: kind === "package" ? null : wordPath(words[wordAt]),
-          runner: wordAt === ci ? null : wordPath(words[ci]),
-          sure,
-          launcher: range(ci, last),
-          target: range(wordAt, last),
-          before: words.slice(0, ci).map((w) => w.val),
-          args: words.slice(last + 1).map((w) => w.val),
-        });
-      const [pkg] = matchDsafHookPkgTargets(words, ci);
-      if (pkg) {
-        add("package", words.indexOf(pkg.word), pkg.hookAt, true);
-        return;
-      }
-      const runner = programName(words[ci]);
-      const scriptAt = runnerScriptAt(words, ci);
-      for (let wi = ci; wi < words.length; wi++) {
-        const path = wordPath(words[wi]);
-        const sure = wi === ci || wi === scriptAt;
-        if (/[\r\n]/.test(path) || (!sure && (/\s/.test(path) || !DSAF_HOOK_SCRIPT_RUNNERS.has(runner)))) continue;
-        if (DSAF_HOOK_SCRIPT_WORD_RE.test(path)) {
-          add("script", wi, wi, sure);
-          return;
-        }
-        // `npx dsaf` is another npm package, and `x @cyberskill/dsaf hook` a runner that is not known.
-        const hookAt = !DSAF_PKG_WORD_RE.test(path) && !FOREIGN_DSAF_PATH_RE.test(path) && /(?:^|[\\/])dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/i.test(path) ? hookWordAfter(words, wi) : -1;
-        if (hookAt !== -1 && (wi === ci || /[\\/]/.test(path) || !DSAF_HOOK_PKG_RUNNERS.has(runner))) {
-          add("cli", wi, hookAt, sure);
-          return;
-        }
-      }
-    },
-    0,
-    null,
-    true
-  );
-  return found;
+function dsafCallAt(words, at) {
+  const targets = matchDsafHookPkgTargets(words, at);
+  if (targets.length > 0) return { kind: "package", at, scriptAt: words.indexOf(targets[0].word), last: targets[0].hookAt, targets };
+  const runner = programName(words[at]);
+  const scriptAt = DSAF_SCRIPT_RUNNER_RE.test(runner) ? runnerScriptAt(words, at) : at;
+  const path = scriptAt === -1 ? "" : wordPath(words[scriptAt]);
+  if (/[\r\n]/.test(path) || FOREIGN_DSAF_PATH_RE.test(path)) return null;
+  if (DSAF_HOOK_SCRIPT_WORD_RE.test(path)) return { kind: "script", at, scriptAt, last: scriptAt, targets };
+  const last = /(?:^|[\\/])dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?$/i.test(path) && !DSAF_PKG_WORD_RE.test(path) ? hookWordAfter(words, scriptAt) : -1;
+  // `bun run dsaf` starts a script of the project.
+  return last === -1 || (runner === "bun" && !/[\\/]/.test(path)) ? null : { kind: "cli", at, scriptAt, last, targets };
 }
 
-/** True when the command starts DSAF's edit hook. A `dsaf` program counts with `hook stdin` only. */
-export function isDsafHookCmd(command) {
-  return parseDsafHooks(command).some((h) => h.kind !== "cli" || h.args[0] === "stdin");
+/** The DSAF hook in a simple command: the one it starts, or one that a program in front of it starts (`flock x npx …`). */
+function dsafCallIn(words, ci) {
+  if (ci >= words.length) return null;
+  const own = dsafCallAt(words, ci);
+  const head = programName(words[ci]);
+  if (own || NOT_A_WRAPPER_RE.test(head)) return own;
+  for (let at = ci + 1; at < words.length; at++) {
+    const call = dsafCallAt(words, at);
+    // `npx dsaf` is another npm package.
+    if (call && (!DSAF_HOOK_PKG_RUNNERS.has(head) || /[\\/]/.test(call.kind === "package" ? "" : wordPath(words[call.scriptAt])))) return call;
+  }
+  return null;
 }
+
+const readsStdin = (words, call) => words.slice(call.last + 1).some((w) => w.val === "stdin");
+
+/** The DSAF edit hooks (`hook stdin`) that a shell command starts, in order: `kind`, the `path` of the script as written, and its `file`. */
+export function parseDsafHooks(command) {
+  return simpleCommands(command).flatMap(({ words, ci }) => {
+    const call = dsafCallIn(words, ci);
+    return call && readsStdin(words, call) ? [call.kind === "package" ? { kind: call.kind, path: null, file: null } : { kind: call.kind, path: wordPath(words[call.scriptAt]), file: knownPath(words[call.scriptAt]) }] : [];
+  });
+}
+
+/** True when the command starts DSAF's edit hook, alone or as a part of it. */
+export const isDsafHookCmd = (command) => parseDsafHooks(command).length > 0;
+
+/**
+ * The DSAF hook that is the whole command: environment, runner with flags, script or package, `hook stdin`, its arguments.
+ * Such a command is DSAF's to repair, switch and remove. Null for a command that holds anything else: that is the user's, and
+ * DSAF changes nothing in it but the version of the package.
+ */
+function ownDsafHook(command) {
+  const [{ words, ci } = {}, ...more] = simpleCommands(command);
+  const call = words && more.length === 0 ? dsafCallAt(words, ci) : null;
+  if (!call || !readsStdin(words, call) || !words.slice(0, ci).every((w) => /^(?:(?:.*\/)?env$|[A-Za-z_][A-Za-z0-9_]*=)/.test(w.val))) return null;
+  const between = words.map((w, i) => command.slice(words[i - 1]?.end ?? 0, w.start)).join("") + command.slice(words.at(-1).end);
+  return /^(?:\s|\\\r?\n)*$/.test(between) ? { ...call, words } : null;
+}
+
 export function agentHookCommand(agent = "claude", { trackLatest = false } = {}) {
   const spec = trackLatest ? "@cyberskill/dsaf" : `@cyberskill/dsaf@${CI_REPORT_VERSION}`;
   return `npx -y ${spec} hook stdin${agent === "cursor" ? " --format cursor" : ""}`;
 }
 
-/** The absolute path a DSAF hook command starts (its script, or its own `node`) when no file is there; null otherwise. */
-export function deadHookPath(command) {
-  return parseDsafHooks(command).map(deadPathOf).find(Boolean) ?? null;
-}
-// A path with a variable or a pattern in it is not known here, so it is not called dead.
-const deadPathOf = ({ runner, path }) => [runner, path].find((p) => p && isAbsolute(p) && !/[$`*?]/.test(p) && !existsSync(p)) ?? null;
+const DSAF_FILE_RE = /[\\/](?:dsaf-hook\.mjs|dsaf\.(?:mjs|cjs|cmd|ps1|bat)|@cyberskill[\\/]dsaf(?:[\\/].*)?)$/i;
 
 /**
- * The hook entries of one slot after an install. A DSAF entry belongs to the user once it is there: tier, timeout, matcher
- * and wording stay, only its command changes (`keptHookCommand`), and an exact duplicate goes. Other hooks are not touched.
- * `command` is the first DSAF command that can run (null when there is none), `stuck` lists those that need a change by hand.
+ * An absolute path that a DSAF hook command needs and that does not exist, or null: its script or runner, and any other path
+ * of DSAF in the command, such as the one a guard tests. The arguments of the hook are not looked at. A relative path, or one
+ * with a variable in it, is not known here, so it is not called dead.
+ */
+export function deadHookPath(command) {
+  if (!isDsafHookCmd(command)) return null;
+  for (const { words, ci } of simpleCommands(command)) {
+    const call = dsafCallIn(words, ci);
+    // A shell runs a package name in backticks as a command.
+    if (call?.targets.some(({ word }) => word.raw.includes("`"))) return words[call.scriptAt].raw;
+    for (let i = 0; i <= (call?.last ?? words.length - 1); i++) {
+      const path = knownPath(words[i]) ?? wordPath(words[i]).replace(/^[\w-]+=/, "");
+      const started = i === ci || i === call?.at || i === call?.scriptAt || /^(?:-[defhrsxL]|cd)$/.test(words[i - 1]?.val);
+      const program = programName(words[i]);
+      const needed = DSAF_FILE_RE.test(path) || (started && (program === "dsaf" || DSAF_SCRIPT_RUNNER_RE.test(program) || DSAF_HOOK_PKG_RUNNERS.has(program) || DSAF_SHELL_BIN_RE.test(program)));
+      if (needed && isAbsolute(path) && !/[$`*?]/.test(path) && !existsSync(path)) return path;
+    }
+  }
+  return null;
+}
+
+/**
+ * The hook entries of one slot after an install. Tier, timeout, matcher and wording of a DSAF entry stay, only its command
+ * changes (`keptHookCommand`), and an exact duplicate of a command that is DSAF's as a whole goes. Other hooks are not touched.
+ * `command` is the first DSAF command that does what was asked (null when there is none), `stuck` lists those that do not.
  */
 function keepDsafHooks(entries, cursor, options) {
   const seen = new Set();
@@ -29400,10 +29403,10 @@ function keepDsafHooks(entries, cursor, options) {
     const { command, stuck } = keptHookCommand(hook.command, options);
     const next = { ...hook, command };
     const id = JSON.stringify([{ ...next, command: command.replace(/["']/g, "") }, entry && { ...entry, hooks: null }]);
-    if (seen.has(id)) return [];
+    if (seen.has(id) && ownDsafHook(command)) return [];
     seen.add(id);
     if (stuck) out.stuck.push(command);
-    if (!deadHookPath(command)) out.command ??= command;
+    else out.command ??= command;
     return [next];
   };
   out.entries = entries.flatMap((entry) => {
@@ -29413,6 +29416,20 @@ function keepDsafHooks(entries, cursor, options) {
     return hooks.length > 0 ? [{ ...entry, hooks }] : [];
   });
   return out;
+}
+
+/** The entries of one slot without the commands that are DSAF's as a whole; `stuck` gets those that only hold a DSAF hook. */
+function dropDsafHooks(entries, stuck) {
+  const stays = (hook) => {
+    if (ownDsafHook(hook?.command)) return false;
+    if (isDsafHookCmd(hook?.command)) stuck.push(hook.command);
+    return true;
+  };
+  return entries.flatMap((entry) => {
+    if (!Array.isArray(entry?.hooks) || entry.hooks.length === 0) return stays(entry) ? [entry] : [];
+    const hooks = entry.hooks.filter(stays);
+    return hooks.length > 0 ? [{ ...entry, hooks }] : [];
+  });
 }
 
 /**
@@ -29437,7 +29454,7 @@ export function inspectDsafHookState(filePath, agent, trackLatest = false) {
   const isOwn = (h) => isDsafHookCmd(h?.command);
   const holds = (key) => slot(key).some((e) => (cursor ? isOwn(e) : Array.isArray(e?.hooks) && e.hooks.some(isOwn)));
   // Cursor does not read the nested Claude layout that older releases wrote.
-  const legacy = (key) => cursor && slot(key).some((e) => Array.isArray(e?.hooks) && e.hooks.length > 0 && e.hooks.every(isOwn));
+  const legacy = (key) => cursor && slot(key).some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => ownDsafHook(h?.command)));
   const [postKey, preKey] = cursor ? ["postToolUse", "preToolUse"] : ["PostToolUse", "PreToolUse"];
   const legacyPost = legacy("PostToolUse");
   const legacyPre = legacy("PreToolUse");
@@ -29452,61 +29469,50 @@ export function inspectDsafHookState(filePath, agent, trackLatest = false) {
   };
 }
 
-/** The command with each `@cyberskill/dsaf@<version>` pin moved to this version (or unpinned for --track-latest). */
-function moveHookPins(command, trackLatest) {
-  // A shell runs a backtick-quoted package name as a command, so that hook never worked: write the plain name.
-  let next = command.replace(/`@cyberskill\/dsaf(?:@[^\s`]*)?`/gi, trackLatest ? "@cyberskill/dsaf" : `@cyberskill/dsaf@${CI_REPORT_VERSION}`);
-  for (const m of findDsafHookPinMatches(next).sort((a, b) => b.start - a.start)) {
-    if (!trackLatest && m.version === CI_REPORT_VERSION) continue;
-    next = trackLatest ? next.slice(0, m.start - 1) + next.slice(m.end) : next.slice(0, m.start) + CI_REPORT_VERSION + next.slice(m.end);
-  }
-  return next;
+/** The command with each `@cyberskill/dsaf@<version>` pin moved to this version. */
+function moveHookPins(command) {
+  return findDsafHookPinMatches(command)
+    .sort((a, b) => b.start - a.start)
+    .reduce((next, m) => (m.version === CI_REPORT_VERSION ? next : next.slice(0, m.start) + CI_REPORT_VERSION + next.slice(m.end)), command);
 }
 
 /** A path as one word of a shell command: double quotes, as every shell reads them, unless the path holds what they expand. */
 const quotePath = (path) => (/[$`!]/.test(path) ? `'${path.replaceAll("'", "'\\''")}'` : JSON.stringify(path));
 
 /**
- * The command of an existing DSAF hook entry after an install: its pin moves. The launcher is replaced, and everything
- * around it stays, when the path it starts is gone, with `local`, and with `trackLatest` for a hook that does not start the
- * package. `stuck`: one of these was called for, but the command is not understood well enough, so it stays as it is.
+ * The command of an existing DSAF hook entry after an install. Its pin moves. A command that is DSAF's as a whole also gets a
+ * launcher that works when its path is gone, and the one asked for with `local` or `trackLatest`; environment and arguments
+ * stay. `stuck`: the command is not what was asked for, or cannot run, and DSAF does not change it.
  */
 export function keptHookCommand(command, { local, scriptPath, trackLatest }) {
-  let next = moveHookPins(command, trackLatest && !local);
-  let stuck = false;
-  const hooks = parseDsafHooks(next);
-  for (let k = hooks.length - 1; k >= 0; k--) {
-    const hook = hooks[k];
-    const deadRunner = hook.runner && deadPathOf({ runner: hook.runner });
-    const packageCommand = `npx -y @cyberskill/dsaf${trackLatest ? "" : `@${CI_REPORT_VERSION}`} hook`;
-    if (!local && !deadPathOf(hook) && !(trackLatest && hook.kind !== "package")) continue;
-    // A runner that is there keeps its flags; `npx` and a bare script get `node`.
-    const keepRunner = local && hook.kind !== "package" && hook.runner && !deadRunner;
-    const [start, end] = keepRunner ? hook.target : hook.launcher;
-    const launchers = local ? [quotePath(scriptPath), `'${scriptPath}'`, `\\"${scriptPath}\\"`].map((p) => (keepRunner ? p : `node ${p}`)) : [packageCommand];
-    // Inside `sh -c "…"` the quotes depend on the ones around them: take the first form that reads back as meant.
-    const fixed = hook.sure && launchers.map((l) => next.slice(0, start) + l + next.slice(end)).find((candidate) => {
-      const read = parseDsafHooks(candidate);
-      const at = read[k];
-      return (
-        read.length === hooks.length &&
-        at.kind === (local ? "script" : "package") &&
-        (!local || at.path === scriptPath) &&
-        JSON.stringify([at.before, at.args]) === JSON.stringify([hook.before, hook.args])
-      );
-    });
-    if (fixed) next = fixed;
-    else stuck = true;
+  const moved = moveHookPins(command);
+  const dead = deadHookPath(moved);
+  const own = ownDsafHook(moved);
+  if (!own) {
+    const asked = parseDsafHooks(moved).every((h) => (local ? h.file === scriptPath : !trackLatest || h.kind === "package")) && (!trackLatest || local || findDsafHookPinMatches(moved).length === 0);
+    return { command: moved, stuck: dead !== null || !asked };
   }
-  return { command: next, stuck };
+  const { kind, words, at, scriptAt, last } = own;
+  const withLauncher = (from, launcher) => moved.slice(0, words[from].start) + launcher + moved.slice(words[last].end);
+  let next = moved;
+  if (local) {
+    // A runner that is there keeps its flags; `npx` and a bare script get `node`.
+    const keepRunner = kind !== "package" && scriptAt !== at && (dead === null || dead !== knownPath(words[at]));
+    next = keepRunner ? withLauncher(scriptAt, quotePath(scriptPath)) : withLauncher(at, `node ${quotePath(scriptPath)}`);
+  } else if (dead !== null || (trackLatest && kind !== "package")) {
+    next = withLauncher(at, `npx -y @cyberskill/dsaf${trackLatest ? "" : `@${CI_REPORT_VERSION}`} hook`);
+  } else if (trackLatest) {
+    for (const m of findDsafHookPinMatches(moved).reverse()) next = next.slice(0, m.start - 1) + next.slice(m.end);
+  }
+  return deadHookPath(next) === null ? { command: next, stuck: false } : { command: moved, stuck: true };
 }
 
-export const stuckHookNote = (file, command) => `${file} holds a DSAF hook command that DSAF cannot change safely. It is left as it is; correct or remove it by hand: ${command}`;
+export const stuckHookNote = (file, command) => `${file} holds a DSAF hook in a command that DSAF does not change, because the command does more than start DSAF or a path in it is gone. Change or remove it by hand: ${command}`;
 
 /** Without `gate`, the slots that already hold a DSAF entry stay as they are; a first install is post-edit. */
 export function installAgentHook({ agent = "claude", dir = ".", local = false, gate, trackLatest = false } = {}) {
   const projectDir = resolve(dir);
-  const scriptPath = stableInstallPath(fileURLToPath(import.meta.url));
+  const scriptPath = stableInstallPath(fileURLToPath(import.meta.url), { dirs: [projectDir, process.cwd()] });
   let cmd =
     agent === "cursor"
       ? local
@@ -29564,7 +29570,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     }
   }
 
-  // Keeps the DSAF entries of a slot, and adds `fresh` when none of them can run; the result is the command that runs.
+  // Keeps the DSAF entries of a slot, and adds `fresh` when none of them does what is asked; the result is the one that does.
   const stuck = [];
   const upsertSlot = (slotKey, slotCmd, fresh) => {
     const kept = keepDsafHooks(Array.isArray(cfg.hooks[slotKey]) ? cfg.hooks[slotKey] : [], agent === "cursor", { local, scriptPath, trackLatest });
@@ -29572,60 +29578,37 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     stuck.push(...kept.stuck);
     return kept.command ?? slotCmd;
   };
+  const removeSlot = (slotKey) => {
+    if (!Array.isArray(cfg.hooks[slotKey])) return;
+    cfg.hooks[slotKey] = dropDsafHooks(cfg.hooks[slotKey], stuck);
+    if (cfg.hooks[slotKey].length === 0) delete cfg.hooks[slotKey];
+  };
 
   if (agent === "cursor") {
     if (typeof cfg.version !== "number") cfg.version = 1;
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
 
-    const isDsafCursorEntry = (entry) => isDsafHookCmd(entry?.command);
-
-    for (const legacyKey of ["PostToolUse", "PreToolUse"]) {
-      if (Array.isArray(cfg.hooks[legacyKey])) {
-        const remaining = cfg.hooks[legacyKey].filter(
-          (entry) => !(Array.isArray(entry?.hooks) && entry.hooks.every((h) => isDsafHookCmd(h?.command)))
-        );
-        if (remaining.length === 0) delete cfg.hooks[legacyKey];
-        else cfg.hooks[legacyKey] = remaining;
-      }
-    }
+    // The nested layout of older releases, which Cursor does not read.
+    removeSlot("PostToolUse");
+    removeSlot("PreToolUse");
 
     const freshEntry = (command) => ({ type: "command", command, matcher: "Write", timeout: 5 });
-    const removeCursorDsafSlot = (slotKey) => {
-      if (!Array.isArray(cfg.hooks[slotKey])) return;
-      const remaining = cfg.hooks[slotKey].filter((entry) => !isDsafCursorEntry(entry));
-      if (remaining.length === 0) delete cfg.hooks[slotKey];
-      else cfg.hooks[slotKey] = remaining;
-    };
 
     if (wantPost) cmd = upsertSlot("postToolUse", cmd, freshEntry(cmd));
-    else removeCursorDsafSlot("postToolUse");
+    else removeSlot("postToolUse");
 
     if (wantPre) preCmd = upsertSlot("preToolUse", preCmd, freshEntry(preCmd));
-    else removeCursorDsafSlot("preToolUse");
+    else removeSlot("preToolUse");
   } else {
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
 
     const freshEntry = (command, statusMessage) => ({ matcher: "Edit|Write", hooks: [{ type: "command", command, timeout: 5, statusMessage }] });
-    const removeDsafSlot = (slotKey) => {
-      if (!Array.isArray(cfg.hooks[slotKey])) return;
-      const nextEntries = [];
-      for (const entry of cfg.hooks[slotKey]) {
-        if (!Array.isArray(entry?.hooks)) {
-          nextEntries.push(entry);
-          continue;
-        }
-        const kept = entry.hooks.filter((h) => !isDsafHookCmd(h?.command));
-        if (kept.length > 0) nextEntries.push({ ...entry, hooks: kept });
-      }
-      if (nextEntries.length === 0) delete cfg.hooks[slotKey];
-      else cfg.hooks[slotKey] = nextEntries;
-    };
 
     if (wantPost) cmd = upsertSlot("PostToolUse", cmd, freshEntry(cmd, "DSAF edit-time Floor check"));
-    else removeDsafSlot("PostToolUse");
+    else removeSlot("PostToolUse");
 
     if (wantPre) preCmd = upsertSlot("PreToolUse", preCmd, freshEntry(preCmd, "DSAF pre-edit Floor blocking gate"));
-    else removeDsafSlot("PreToolUse");
+    else removeSlot("PreToolUse");
   }
 
   if (JSON.stringify(cfg) !== before) {
@@ -29670,7 +29653,6 @@ async function runSelfTest() {
     decodeJsTwEscapesWithMap,
     decodeSourceBytes,
     discoverExternalDsCss,
-    DSAF_NPX_HOOK_RE,
     evalConstCssLengthExpr,
     expandTopLevelIsWhereBranches,
     extractAtApplyStatements,

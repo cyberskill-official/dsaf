@@ -1904,6 +1904,19 @@ export async function runSelfTest({
       assert.equal(JSON.parse(readFileSync(join(scopeHome, ".claude.json"), "utf8")).mcpServers.dsaf.env.A, "1", "R14-agent-5: update keeps the entry's env");
     }
 
+    // R14-agent-23: a hook file that DSAF cannot rewrite stops update before the first write, also with --dry-run.
+    {
+      const dir = join(scratch, "r14-big");
+      mkdirSync(join(dir, ".claude/skills/dsaf"), { recursive: true });
+      const skill = "---\nname: dsaf\nversion: 0.1.0\n---\n";
+      writeFileSync(join(dir, ".claude/skills/dsaf/SKILL.md"), skill);
+      writeFileSync(join(dir, ".claude/settings.json"), '{"id": 12345678901234567890, "hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "npx -y @cyberskill/dsaf@0.9.1 hook stdin"}]}]}}');
+      for (const dryRun of [true, false]) {
+        await assert.rejects(runUpdate(dir, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache, dryRun }), /12345678901234567890/);
+        assert.equal(readFileSync(join(dir, ".claude/skills/dsaf/SKILL.md"), "utf8"), skill, "R14-agent-23: nothing is written");
+      }
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

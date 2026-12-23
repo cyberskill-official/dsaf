@@ -46,7 +46,6 @@ export function runSelfTest({
   decodeJsTwEscapesWithMap,
   decodeSourceBytes,
   discoverExternalDsCss,
-  DSAF_NPX_HOOK_RE,
   evalConstCssLengthExpr,
   expandTopLevelIsWhereBranches,
   extractAtApplyStatements,
@@ -403,14 +402,14 @@ export function runSelfTest({
       installAgentHook({ agent: ag, dir: keepRepo });
       assert.deepEqual(read(), make(localCmd), "control: a path that is there is left alone");
       const gone = JSON.stringify(join(keepRepo, "gone/dsaf@2026.1.1/dsaf-hook.mjs"));
-      const args = 'stdin --tier all --ds-css "src/my ds.css" || true';
+      const args = 'stdin --tier all --ds-css "src/my ds.css"';
       const here = JSON.stringify(fileURLToPath(HOOK_MODULE_URL));
-      for (const dead of [`node ${gone} ${args}`, `cd . && DSAF_X=1 node ${gone} ${args}`, `${JSON.stringify(join(keepRepo, "gone/bin/node"))} ${here} ${args}`]) {
+      for (const dead of [`node ${gone} ${args}`, `DSAF_X=1 node ${gone} ${args}`, `${JSON.stringify(join(keepRepo, "gone/bin/node"))} ${here} ${args}`]) {
         writeFileSync(file, JSON.stringify(make(dead)));
         assert.ok(deadHookPath(dead), dead);
         const { command } = installAgentHook({ agent: ag, dir: keepRepo });
         assert.ok(command.endsWith(`npx -y @cyberskill/dsaf@${CI_REPORT_VERSION} hook ${args}`), command);
-        assert.equal(command.startsWith("cd ."), dead.startsWith("cd ."), "what comes before the hook stays");
+        assert.equal(command.startsWith("DSAF_X=1 "), dead.startsWith("DSAF_X=1 "), "the environment stays");
         assert.deepEqual(read(), make(command), `R14-agent-12 ${ag}: ${dead}`);
         writeFileSync(file, JSON.stringify(make(dead)));
         assert.ok(installAgentHook({ agent: ag, dir: keepRepo, local: true }).command.endsWith(`node ${here} ${args}`), "--local gives the current local path");
@@ -458,12 +457,28 @@ export function runSelfTest({
     dirLink(real10, join(pnpmHome, "global/5/node_modules/@cyberskill/dsaf"));
     assert.equal(stableInstallPath(join(real10, "x.mjs")), join(pnpmHome, "global/5/node_modules/@cyberskill/dsaf/x.mjs"), "R14-agent-20: pnpm 10");
     const real11 = packageAt(join(pnpmHome, "store/v11/links/@cyberskill/dsaf/2026.1.1/abc/node_modules"));
-    assert.equal(stableInstallPath(join(real11, "x.mjs"), {}), join(real11, "x.mjs"), "not a global install: the path stays");
+    assert.equal(stableInstallPath(join(real11, "x.mjs"), { env: {} }), join(real11, "x.mjs"), "not a global install: the path stays");
     const installDir = join(pnpmHome, "global/v11/1a-2b-0");
     mkdirSync(join(installDir, "node_modules/@cyberskill"), { recursive: true });
     dirLink(real11, join(installDir, "node_modules/@cyberskill/dsaf"));
     dirLink(installDir, join(pnpmHome, "global/v11/0123abcd"));
-    assert.equal(stableInstallPath(join(real11, "x.mjs"), {}), join(pnpmHome, "global/v11/0123abcd/node_modules/@cyberskill/dsaf/x.mjs"), "R14-agent-20: pnpm 11 and later");
+    assert.equal(stableInstallPath(join(real11, "x.mjs"), { env: {} }), join(pnpmHome, "global/v11/0123abcd/node_modules/@cyberskill/dsaf/x.mjs"), "R14-agent-20: pnpm 11 and later");
+    // R14-agent-22: a workspace package, or a project with the global virtual store, has its own link.
+    const ws = join(scratch, "r14-pnpm-ws");
+    const pkgLink = (dir, to) => {
+      mkdirSync(join(ws, dir, "node_modules/@cyberskill"), { recursive: true });
+      mkdirSync(join(ws, dir, "src/deep"), { recursive: true });
+      dirLink(to, join(ws, dir, "node_modules/@cyberskill/dsaf"));
+      return join(ws, dir, "node_modules/@cyberskill/dsaf/x.mjs");
+    };
+    const wsReal = packageAt(join(ws, "node_modules/.pnpm/@cyberskill+dsaf@2026.1.1/node_modules"));
+    const storeReal = packageAt(join(scratch, "r14-pnpm-store/v11/links/@cyberskill/dsaf/2026.1.1/abc/node_modules").replace("r14-pnpm-store", "r14-pnpm-h/store"));
+    for (const [dir, real] of [["packages/web", wsReal], ["packages/api", storeReal]]) {
+      const link = pkgLink(dir, real);
+      assert.equal(stableInstallPath(join(real, "x.mjs"), { env: {}, dirs: [join(ws, dir, "src/deep")] }), link, `R14-agent-22: ${dir}`);
+      assert.equal(stableInstallPath(join(real, "x.mjs"), { env: {}, dirs: [ws, join(ws, dir)] }), link, `R14-agent-22: ${dir}, the second place`);
+      assert.equal(stableInstallPath(join(real, "x.mjs"), { env: {}, dirs: [ws] }), join(real, "x.mjs"), "no link above: the path stays");
+    }
   });
 
   section("r14-agent-18", () => {
@@ -491,8 +506,8 @@ export function runSelfTest({
     // What a shell starts for a command: each stub prints its arguments. Asked once, for all of them, at the end.
     const expected = new Map();
     const L = JSON.stringify(here);
-    // [command, plain, --local, --track-latest]; `%` stands for the arguments, which stay as they are.
-    const tail = `stdin --tier all --ds-css "src/my ds.css" || true`;
+    // [command, plain, --local, --track-latest]; the arguments stay as they are.
+    const tail = `stdin --tier all --ds-css "src/my ds.css"`;
     const packageForms = ["npx -y PKG hook", "npx PKG hook", "npx --yes PKG hook", "npx -y -p PKG dsaf hook", "pnpm dlx PKG hook", "bunx PKG hook"];
     for (const [form, plain, local, latest] of [
       ...packageForms.map((f) => [f.replace("PKG", old), f.replace("PKG", now), `node ${L}`, f.replace("PKG", "@cyberskill/dsaf")]),
@@ -504,7 +519,9 @@ export function runSelfTest({
       [`"${gone}/my bin/node" --no-warnings ${L}`, null, `node ${L}`],
       [`node "${gone}/my dir/bin/dsaf.mjs" hook`, null, `node ${L}`],
       [`${gone}/bin/dsaf hook`, null, `node ${L}`],
-      [`cd . && X=1 node --no-warnings ${gone}/dsaf-hook.mjs`, `cd . && X=1 npx -y ${now} hook`, `cd . && X=1 node --no-warnings ${L}`, "cd . && X=1 npx -y @cyberskill/dsaf hook"],
+      [`env Y=2 X=1 node --no-warnings ${gone}/dsaf-hook.mjs`, `env Y=2 X=1 npx -y ${now} hook`, `env Y=2 X=1 node --no-warnings ${L}`, "env Y=2 X=1 npx -y @cyberskill/dsaf hook"],
+      ["node ~/gone/dsaf-hook.mjs", null, `node ${L}`],
+      ['node "$HOME/gone/dsaf-hook.mjs"', null, `node ${L}`],
       ["dsaf hook", "dsaf hook", `node ${L}`],
       [`node ${L}`, `node ${L}`, `node ${L}`],
       [`node --no-warnings ${L}`, `node --no-warnings ${L}`, `node --no-warnings ${L}`],
@@ -517,14 +534,6 @@ export function runSelfTest({
         assert.deepEqual([after, stuck], [[`${launcher} ${tail}`], undefined], `R14-agent-18: ${command} ${JSON.stringify(options)}`);
         expected.set(after[0], "<stdin><--tier><all><--ds-css><src/my ds.css>");
       }
-    }
-    // Inside a quoted payload.
-    for (const [command, plain] of [
-      [`sh -c 'node "${gone}/a b/dsaf-hook.mjs" stdin --tier all'`, `sh -c 'npx -y ${now} hook stdin --tier all'`],
-      [`sh -c "node \\"${gone}/a b/dsaf-hook.mjs\\" stdin --tier all"`, `sh -c "npx -y ${now} hook stdin --tier all"`],
-    ]) {
-      assert.deepEqual(installOver(command, {}).after, [plain]);
-      expected.set(installOver(command, { local: true }).after[0], `<node><${here}><stdin><--tier><all>`);
     }
     if (process.platform !== "win32") {
       const all = [...expected];
@@ -544,13 +553,8 @@ export function runSelfTest({
       assert.match(installOver(command, { local: true }).after[0], /dsaf-hook\.mjs" stdin --tier all$/);
     }
     assert.equal(parseDsafHooks("node C:\\tools\\dsaf-hook.mjs stdin")[0].path, "C:\\tools\\dsaf-hook.mjs");
-    // Not understood: the entry stays, is named, and one that runs is added once.
-    for (const command of [`node --max-old-space-size 4096 ${gone}/dsaf-hook.mjs stdin`, `npx tsx ${gone}/dsaf-hook.mjs stdin`]) {
-      assert.deepEqual(installOver(command, {}), { after: [command, `npx -y ${now} hook stdin`], stuck: [command] });
-      assert.deepEqual(inspectDsafHookState(file, "claude").stuck, [command]);
-    }
     // Hooks of others.
-    for (const command of ["npx dsaf hook stdin", "node node_modules/@other/dsaf/bin/dsaf.mjs hook stdin", "echo dsaf hook stdin", "dsaf hook check src", `node -e 1 "${gone}/a b/dsaf-hook.mjs"`]) {
+    for (const command of ["npx dsaf hook stdin", "node node_modules/@other/dsaf/bin/dsaf.mjs hook stdin", "echo dsaf hook stdin", "dsaf hook check src", `node lint.js ${here} stdin`, `node --max-old-space-size 4096 ${gone}/dsaf-hook.mjs stdin`, `node -e 1 "${gone}/a b/dsaf-hook.mjs"`]) {
       assert.deepEqual(installOver(command, {}).after, [command, `npx -y ${now} hook stdin`]);
     }
 
@@ -5760,9 +5764,9 @@ export function runSelfTest({
                   matcher: "Edit|Write",
                   hooks: [
                     { type: "command", command: "npx prettier --write" },
-                    { type: "command", command: "node old/dsaf-hook.mjs" },
+                    { type: "command", command: "node old/dsaf-hook.mjs stdin" },
                     { type: "command", command: "npx eslint --fix" },
-                    { type: "command", command: "npx @cyberskill/dsaf hook" },
+                    { type: "command", command: "npx @cyberskill/dsaf hook stdin" },
                   ],
                 },
                 {
@@ -5778,7 +5782,7 @@ export function runSelfTest({
         assert.equal(after.hooks.PostToolUse.length, 2, `R87 A3-M3 (${agent}): must preserve unrelated matchers`);
         const ewHooks = after.hooks.PostToolUse[0].hooks;
         // R14-agent-15: different DSAF entries are the user's: each stays in its place.
-        assert.deepEqual(ewHooks.map((h) => h.command), ["npx prettier --write", "node old/dsaf-hook.mjs", "npx eslint --fix", "npx @cyberskill/dsaf hook"], `R87 A3-M3 (${agent})`);
+        assert.deepEqual(ewHooks.map((h) => h.command), ["npx prettier --write", "node old/dsaf-hook.mjs stdin", "npx eslint --fix", "npx @cyberskill/dsaf hook stdin"], `R87 A3-M3 (${agent})`);
       }
 
       const r87ImportCss = [
@@ -11422,8 +11426,7 @@ export function runSelfTest({
       assert.throws(() => checkTarget(s224Dir, { gateVendored: true, dsCss: false, config: s224Cfg }), /gateVendored/, "S2-24: locked gateVendored rejects conflicting option");
       assert.equal(checkTarget(s224Dir, { gateVendored: false, dsCss: false, config: s224Cfg }).counts.floor, 0, "S2-24: matching gateVendored:false succeeds");
 
-      // R2-10: DSAF_NPX_HOOK_RE matches quoted specs and installAgentHook deduplicates slot entries
-      assert.ok(DSAF_NPX_HOOK_RE.test('npx -y "@cyberskill/dsaf@0.9.1" hook stdin'), "R2-10: quoted npx hook command matches");
+      // R2-10: installAgentHook deduplicates slot entries
       const r210Dir = mkdtempSync(join(scratch, "r2-r210-"));
       mkdirSync(join(r210Dir, ".claude"), { recursive: true });
       mkdirSync(join(r210Dir, ".cursor"), { recursive: true });
@@ -11688,10 +11691,6 @@ export function runSelfTest({
         "S3-12: clean control in-repo directory symlink still resolves non-forwarding component"
       );
 
-      // R3-17: DSAF_NPX_HOOK_RE includes backtick-quoted @cyberskill/dsaf hook commands (parity with setup.mjs)
-      assert.ok(DSAF_NPX_HOOK_RE.test("npx -y `@cyberskill/dsaf` hook stdin"), "R3-17: backtick-quoted unpinned npx hook command matches");
-      assert.ok(DSAF_NPX_HOOK_RE.test("npx -y `@cyberskill/dsaf@0.9.1` hook stdin"), "R3-17: backtick-quoted pinned npx hook command matches");
-      assert.ok(!DSAF_NPX_HOOK_RE.test("npx -y `@other/pkg` hook stdin"), "R3-17: negative control non-dsaf backtick command does not match");
       const r317Dir = mkdtempSync(join(scratch, "r3-r317-"));
       mkdirSync(join(r317Dir, ".claude"), { recursive: true });
       writeFileSync(
@@ -13171,7 +13170,7 @@ export function runSelfTest({
       writeFileSync(join(s905Dir, ".claude/settings.json"), Buffer.from([0x00, 0xff, 0x00, 0xfe, 0x01, 0x02]));
       assert.throws(() => installAgentHook({ agent: "claude", dir: s905Dir }), /is not valid JSON/, "S9-05 control: binary hook file is rejected");
 
-      // S9-06: DSAF_NPX_HOOK_RE / isDsafHookCmd boundary, quoting, -- hook, continuations, and custom quoted command preservation
+      // S9-06: isDsafHookCmd boundary, quoting, -- hook, continuations, and custom quoted command preservation
       for (const goodCmd of [
         "npx -y @cyberskill/dsaf@0.9.1 -- hook stdin",
         'npx -y ""@cyberskill/dsaf@0.9.1"" \\\n  hook stdin',
@@ -13183,9 +13182,6 @@ export function runSelfTest({
       ]) {
         assert.equal(isDsafHookCmd(goodCmd), true, `S9-06 positive: ${goodCmd}`);
       }
-      assert.equal(DSAF_NPX_HOOK_RE.test('npx -y ""@cyberskill/dsaf@0.9.1"" \\\n  -- hook stdin'), true, "S9-06: DSAF_NPX_HOOK_RE matches doubled quotes + continuation + -- hook");
-      assert.equal(DSAF_NPX_HOOK_RE.test("npx evil@cyberskill/dsaf hook"), false, "S9-06: DSAF_NPX_HOOK_RE rejects evil@cyberskill/dsaf");
-      assert.equal(DSAF_NPX_HOOK_RE.test("npx -y @cyberskill/dsaf@0.9.1/subpath hook stdin"), false, "S9-06: DSAF_NPX_HOOK_RE rejects @ver/subpath");
       for (const badCmd of [
         "npx evil@cyberskill/dsaf hook",
         "npx -y @cyberskill/dsaf@0.9.1/subpath hook stdin",

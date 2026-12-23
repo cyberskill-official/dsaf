@@ -430,9 +430,18 @@ export function runSelfTest({
       assert.deepEqual(again().skipped, [rel], `R14-agent-18 ${ag}: a local hook that runs is left alone`);
       assert.deepEqual(again({ trackLatest: true }).updated, [rel]);
       assert.deepEqual(read(), make(`npx -y @cyberskill/dsaf ${tail}`), `R14-agent-18 ${ag}: --track-latest changes a local hook`);
-      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`node --max-old-space-size 99 ${gone} ${tail.slice(5)}`)));
-      assert.equal(again().notes.filter((n) => n.includes("cannot change safely")).length, 1, `R14-agent-18 ${ag}: named in a note`);
+      writeFileSync(join(editedRepo, rel), JSON.stringify(make(`npx tsx ${gone} ${tail.slice(5)}`)));
+      assert.equal(again().notes.filter((n) => n.includes("does not change")).length, 1, `R14-agent-18 ${ag}: named in a note`);
       assert.deepEqual(again().skipped, [rel], `R14-agent-18 ${ag}: a working entry was added once`);
+      // R14-agent-23: a number that JavaScript would change stops the run before the first write, also with --dry-run.
+      const bigText = `{"id": 12345678901234567890, ${JSON.stringify(make(`npx -y @cyberskill/dsaf@0.9.1 ${tail}`)).slice(1)}`;
+      writeFileSync(join(editedRepo, rel), bigText);
+      for (const dryRun of [true, false]) {
+        assert.throws(() => again({ dryRun, noSkill: false, withCi: true }), /12345678901234567890/, `R14-agent-23 ${ag}`);
+        assert.deepEqual([readFileSync(join(editedRepo, rel), "utf8"), existsSync(join(editedRepo, ".dsaf-guardrails")), existsSync(join(editedRepo, ".claude/skills")), existsSync(join(editedRepo, ".agents"))], [bigText, false, false, false], "nothing is written");
+      }
+      writeFileSync(join(editedRepo, rel), bigText.replace("@0.9.1", `@${SETUP_VERSION}`));
+      assert.deepEqual(again().skipped, [rel], "a file that needs no change does not stop the run");
     }
 
     // R14-agent-8: the text output names every file that --dry-run reports, not only how many there are.

@@ -3511,7 +3511,7 @@ export function installMcpConfig(opts = {}) {
     args: ["-y", pkgSpec, "mcp"],
   };
   // Pinned user-scope entries only: project scope (committed, shared) and unpinned specs (--track-latest, dist-tags) keep the form above.
-  const binPath = stableInstallPath(opts.dsafBin || DSAF_BIN);
+  const binPath = stableInstallPath(opts.dsafBin || DSAF_BIN, { dirs: [opts.cwd || process.cwd()] });
   const userLaunch = !/^@cyberskill\/dsaf@v?\d/.test(pkgSpec) ? null : isStableInstallPath(binPath, opts.tmpRoots) ? "path" : "npx-prefix";
   const hasUserTarget = targets.some((t) => t.scope === "user");
   const userHome = hasUserTarget ? (opts.home !== undefined ? opts.home : safeHomedir()) : null;

@@ -3,7 +3,7 @@
  * replaces. Kept out of command-manifest.mjs, which every command loads at startup.
  */
 import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { canonPathSimple } from "../command-manifest.mjs";
 
 // pnpm runs DSAF from a directory that holds its version: `.pnpm/@cyberskill+dsaf@<version>/node_modules/@cyberskill/dsaf`
@@ -17,9 +17,10 @@ export const isPnpmStorePath = (path) => PNPM_STORE_RE.test(path);
 
 /**
  * The path to write to a config for a file of this install. Under pnpm that is the link to the package: the directory it
- * points at is gone, or old, after the next upgrade. A link counts only when it leads to the same file.
+ * points at is gone, or old, after the next upgrade. A link counts only when it leads to the same file. A workspace package
+ * has its own link, so it is also looked for in `dirs` and the directories above them.
  */
-export function stableInstallPath(path, env = process.env) {
+export function stableInstallPath(path, { env = process.env, dirs = [process.cwd()] } = {}) {
   const links = [];
   const virtual = PNPM_VIRTUAL_RE.exec(path);
   const stored = virtual ? null : PNPM_STORE_RE.exec(path);
@@ -33,6 +34,9 @@ export function stableInstallPath(path, env = process.env) {
         }
       }
     }
+  }
+  for (const start of virtual || stored ? dirs : []) {
+    for (let dir = resolve(start), below = null; dir !== below; below = dir, dir = dirname(dir)) links.push(join(dir, "node_modules"));
   }
   const found = links.map((dir) => join(dir, "@cyberskill", "dsaf", (virtual || stored)[2])).find((link) => canonPathSimple(link) === canonPathSimple(path));
   return found ?? path;

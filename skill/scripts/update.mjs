@@ -1381,7 +1381,9 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
     });
   }
   for (const hk of before.hooks) {
-    if (hk.status === "outdated") assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
+    if (hk.status !== "outdated") continue;
+    assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
+    jsonTextLike(readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false }), {}, hk.file); // throws when it cannot be rewritten
   }
   return { personaUpdatePlan, guardrailUpdatePlan, floatingWriteErrors };
 }

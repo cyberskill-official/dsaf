@@ -115,7 +115,11 @@ npx @cyberskill/dsaf hook install --agent claude --local
 npx @cyberskill/dsaf hook check src/ --changed origin/main --tier floor
 ```
 
-- **Running it again:** Every existing DSAF entry keeps its matcher, timeout and arguments; only the pinned version moves. An entry that starts a file that no longer exists gets a working command with the same arguments, and an exact duplicate is removed. `dsaf doctor` reports an entry whose file is gone. `--gate` adds or removes the pre-edit and post-edit entries, and `--local` or `--track-latest` changes how the command starts. An entry that DSAF recognises but cannot rewrite safely stays as it is and is named in a note. The rest of the file keeps its indentation, line ends and values; DSAF refuses to write a JSON config that holds a number JavaScript cannot represent exactly. To start over, delete the entry first.
+- **Running it again:** What DSAF changes depends on whose command it is. Matcher, timeout and the rest of the entry always stay.
+  - **A command that only starts DSAF** (environment variables, `npx` or `node` with its flags, `hook stdin` and its arguments) belongs to DSAF. The pinned version moves, `--local` or `--track-latest` changes how the command starts, and `--gate` adds or removes the pre-edit and post-edit entries. When its file is gone, it gets a launcher that works. Environment and arguments stay. An exact duplicate is removed.
+  - **Any other command that also starts DSAF** (`prettier … && npx … hook stdin`, a guard such as `[ -f … ] &&`, `|| true`, a redirect, `sh -c "…"`, `if … then …`, `timeout 5 …`) belongs to you. DSAF moves an exact version in it and changes nothing else, and it adds no second entry while the command can run. When a DSAF path in it is gone, or it cannot be switched or removed as asked, it stays, DSAF names it in a note and adds an entry of its own once. Change or remove yours by hand, or the check runs twice.
+  - `dsaf doctor` reports a hook that needs a file that is gone. Neither command can check a relative path or a path with a variable other than `$HOME`.
+  - The rest of the file keeps its indentation, line ends and values; DSAF refuses to write a JSON config that holds a number JavaScript cannot represent exactly. To start over, delete the entry first.
 - **Pre-edit gating (`pre-edit`):** Blocks edits introducing Floor accessibility or layout failures before they are written.
 - **Post-edit warnings (`post-edit`):** Reports Reflex and Finish drift inline while letting edits proceed.
 
