@@ -1567,7 +1567,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeFileSync(join(qDocDir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: hookCmd }] }] } }));
         writeFileSync(join(qDocDir, ".github/workflows/ci.yml"), `name: CI\non: push\njobs:\n  test:\n    steps:\n      - run: ${ciRunCmd}\n`);
         const qRes = runDoctor(qDocDir, { offline: true });
-        assert.equal(qRes.checks.find((c) => c.id === "edit_time_hook")?.status, hookCmd.includes("`") ? "WARN" : "OK", `R3-09 (${label}): a shell runs a name in backticks as a command, so that hook cannot run`);
+        assert.equal(qRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `R3-09 (${label}): edit_time_hook must recognize quoted command`);
         assert.equal(qRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `R3-09 (${label}): ci_regression_gate must recognize quoted command`);
       }
       const qNegDir = join(scratch, "r3-quoted-neg");
@@ -1780,7 +1780,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         writeHook(c407Dir, ".claude/settings.json", hookCmd, true);
         writeFileSync(join(c407Dir, ".github/workflows/ci.yml"), ciYml);
         const c407Res = runDoctor(c407Dir, { offline: true });
-        assert.equal(c407Res.checks.find((c) => c.id === "edit_time_hook")?.status, hookCmd.includes("`") ? "WARN" : "OK", `C4-07 (${label}): edit_time_hook`);
+        assert.equal(c407Res.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C4-07 (${label}): edit_time_hook`);
         assert.equal(c407Res.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C4-07 (${label}): ci_regression_gate must be OK`);
       }
       for (const [label, hookCmd, ciYml] of [
@@ -2915,7 +2915,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           writeHook(dC1104, ".claude/settings.json", hookCmd);
           writeFileSync(join(dC1104, ".github/workflows/ci.yml"), ciYml);
           const res = runDoctor(dC1104, { offline: true });
-          assert.equal(res.checks.find((c) => c.id === "edit_time_hook")?.status, label === "dq-nested-sh-c-parens" ? "OK" : "WARN", `C11-04 (${label}): edit_time_hook must WARN; a relative path inside \`sh -c\` is not judged`);
+          assert.equal(res.checks.find((c) => c.id === "edit_time_hook")?.status, /^(?:dq-nested-sh-c-parens|unquoted-brackets)$/.test(label) ? "OK" : "WARN", `C11-04 (${label}): edit_time_hook must WARN; a relative path inside \`sh -c\` and a pattern are not judged`);
           assert.equal(res.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C11-04 (${label}): ci_regression_gate must WARN`);
         }
         for (const [label, hookCmd, ciYml] of [
@@ -3228,7 +3228,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         spawnSync("/bin/bash", ["-c", commands.map((c) => `( ${c.replace("bash -lc", "bash -c")}\n) </dev/null; echo ---`).join("\n")], { encoding: "utf8", cwd: dir, env: { PATH: bin, HOME: home, CLAUDE_PROJECT_DIR: dir, F: "x" } });
       if (process.platform !== "win32") {
         mkdirSync(bin);
-        for (const tool of ["sh", "bash", "cat", "env", "mkdir", "nohup"]) symlinkSync(["/bin", "/usr/bin"].map((d) => join(d, tool)).find(existsSync), join(bin, tool));
+        for (const tool of ["sh", "bash", "cat", "dirname", "env", "mkdir", "nohup"]) symlinkSync(["/bin", "/usr/bin"].map((d) => join(d, tool)).find(existsSync), join(bin, tool));
         const stub = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
         stub("npx", 'case "$*" in *@cyberskill/dsaf*"hook stdin"*) echo STARTED;; esac');
         stub("node", 'for a; do case "$a" in *dsaf-hook.mjs) [ -f "$a" ] && echo STARTED;; esac; done; exit 0');
@@ -3251,6 +3251,8 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       mkdirSync(join(home, ".local/bin"), { recursive: true });
       writeFileSync(join(home, ".local/bin/dsaf"), "#!/bin/sh\necho STARTED\n", { mode: 0o755 });
       at("web/x");
+      writeFileSync(join(dir, "web/run.sh"), 'exec "$@"\n');
+      writeFileSync(join(dir, "web/dsaf"), "#!/bin/sh\necho STARTED\n", { mode: 0o755 });
       // These cannot run, and doctor must say so.
       const certain = [
         `node "$CLAUDE_PROJECT_DIR/gone/dsaf-hook.mjs" stdin`, "node ./gone/dsaf-hook.mjs stdin", "node node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin", `NODE_ENV=x env A=1 node .claude/skills/gone/scripts/dsaf-hook.mjs stdin`, "node_modules/.bin/dsaf hook stdin",
@@ -3260,6 +3262,16 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         `case x in x) node ${G} stdin;; esac`, `F=$(cat); case x in x) node "$CLAUDE_PROJECT_DIR"/gone/dsaf-hook.mjs stdin;; esac`, `cd web && node ${G} stdin | cat`, "timeout 5 node ~/gone/dsaf-hook.mjs stdin", `nohup nice -n 5 node ${G} stdin`, `flock /tmp/l node ${G} stdin`, `sh -c "timeout 5 node ${G} stdin"`,
         // The program in front is gone itself.
         `${gone}/docker exec web node /app/dsaf-hook.mjs stdin`,
+      ];
+      // R14-agent-44: a path that the shell fills in, as a whole or in part, says nothing: these start the script `installed`.
+      const installed = "node_modules/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs";
+      at(installed);
+      const filledIn = [
+        ...["$(pwd)", "$(dirname package.json)", "$(echo $CLAUDE_PROJECT_DIR)", '"$(pwd)"', "`pwd`", "`/bin/pwd`", "$PWD", '"$PWD"', '"${CLAUDE_PROJECT_DIR:-.}"'].map((from) => `node ${from}/${installed} stdin`),
+        `node "$(pwd)/${installed}" stdin`, `node $(pwd)/$(echo node_modules)/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs stdin`, `X=$PWD; node $X/${installed} stdin`,
+        "$(pwd)/web/dsaf hook stdin", `bash $(pwd)/web/run.sh node ${installed} stdin`, `bash -c "node $(pwd)/${installed} stdin"`, `bash -c 'node $(pwd)/${installed} stdin'`,
+        `[ -f $(pwd)/web/x ] && node ${installed} stdin`, `[ -f web/ru[n].sh ] && node ${installed} stdin`, `. $(pwd)/web/none.sh 2>/dev/null; node $(pwd)/${installed} stdin`,
+        `node ${dir}/{node_modules,gone}/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs stdin`,
       ];
       // R14-agent-34: where another program can run the call in a container or on another machine, its paths say nothing.
       const remote = [
@@ -3279,7 +3291,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         ...["pnpm", "pnpm exec", "yarn", "yarn run", "yarn exec", "npx --no-install", "npx --no", "npm exec --no", "npm exec --no --"].map((runner) => `${runner} dsaf hook stdin`),
       ];
       const forms = [
-        ...certain, ...works, ...remote,
+        ...certain, ...works, ...filledIn, ...remote,
         // These do not get there. The first ones are not DSAF, the others are not judged.
         `node ${foreign} stdin`, `cd .claude/skills && node ${skill} stdin`, "npx dsaf hook stdin", "npx @other/dsaf hook stdin", "pnpm dlx dsaf hook stdin",
         `[ -f ${G} ] || exit 0; ${now}`, `{ [ -f ${G} ] || exit 0; }; ${now}`, `( [ -f ${G} ] ) && ${now}`, `[ -f ${L} ] || ${now}`, `if [ -f ${L} ]; then echo; else ${now}; fi`, `sh -c "[ -f ${G} ] && ${now}" || true`, `exec node ${G} stdin || ${now}`, `cd ${gone}/node_modules/@cyberskill/dsaf && ${now}`, `[ -f gone ] &>/dev/null && ${now}`, `[[ ! -f gone ]] || ${now}`,
@@ -3299,9 +3311,10 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         forms.forEach((command, i) => {
           writeFileSync(file, config(command));
           const { status, detail, fix } = hookCheck();
-          if (started && !works.includes(command)) assert.equal(started[i], false, `R14-agent-24: no shell starts it: ${command}`);
+          const isStarted = works.includes(command) || filledIn.includes(command);
+          if (started && !isStarted) assert.equal(started[i], false, `R14-agent-24: no shell starts it: ${command}`);
           else if (started) assert.equal(started[i], true, `R14-agent-24: the shell starts it: ${command}`);
-          if ([works, certain, remote].some((list) => list.includes(command))) assert.equal(status, certain.includes(command) ? "WARN" : "OK", `R14-agent-24: ${command}: ${detail}`);
+          if ([works, filledIn, certain, remote].some((list) => list.includes(command))) assert.equal(status, certain.includes(command) ? "WARN" : "OK", `R14-agent-24: ${command}: ${detail}`);
           installAgentHook({ agent: "claude", dir });
           assert.equal(slot("PostToolUse").filter((c) => c !== "echo other").join() === command, status === "OK", `R14-agent-24: doctor and the installer: ${command}`);
           if (status === "OK") return;

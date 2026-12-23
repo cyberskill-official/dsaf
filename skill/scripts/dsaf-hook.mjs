@@ -29546,7 +29546,8 @@ function runPatchHook(payload, isPreEdit, options) {
     const added = addedFindings(
       results.map(({ file, res }) => ({ origin: file.origin, text: file.text, findings: res.findings })),
       [...old.values()].map(({ origin, text, res }) => ({ origin, text, findings: res.findings })),
-      isStylesheet
+      isStylesheet,
+      Math.max(end - performance.now(), PAIRING_MIN_MS)
     );
     for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => added.has(f));
     return results;
@@ -29596,6 +29597,9 @@ function runPatchHook(payload, isPreEdit, options) {
   // Codex counts a hook that says "allow" as failed, so without a denial there is only the context.
   return answer(message, isPreEdit && findings.some((f) => f.tier === "floor") ? { permissionDecision: "deny", permissionDecisionReason: message } : {});
 }
+
+/** What the comparison with the old findings gets when the scan has used up the time budget. */
+const PAIRING_MIN_MS = 250;
 
 /** Is this a kind of file that DSAF checks? Before the edit a link counts as what it leads to too. */
 const isCheckedKind = (path, isPreEdit) => [path, ...(isPreEdit ? [canonicalizePathWithAncestor(path)] : [])].some((p) => UI_EXTS.has(extname(p).toLowerCase()));
@@ -30121,7 +30125,8 @@ export function runHookStdin(rawStdin, options = {}) {
     // Only what the edit adds is held against it. Without an answer for the file as it is now, every finding counts as added.
     const left = stdinBudgetMs > 0 ? stdinBudgetMs - (performance.now() - startedAt) : Infinity;
     const old = left <= 0 ? {} : runHookStdin(JSON.stringify({ ...payload, tool_input: { file_path: filePath, content: diskText } }), { ...options, raw: true, gate: "pre-edit", fileTimeoutMs: left === Infinity ? 0 : left });
-    const added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }], isStylesheet);
+    const rest = stdinBudgetMs > 0 ? Math.max(stdinBudgetMs - (performance.now() - startedAt), PAIRING_MIN_MS) : Infinity;
+    const added = addedFindings([{ origin: filePath, text: proposedContent, findings: blocking }], [{ origin: filePath, text: diskText, findings: old.findings }], isStylesheet, rest);
     blocking = blocking.filter((f) => added.has(f));
   }
   if (blocking.length === 0) return {};
@@ -30293,7 +30298,7 @@ export function splitShellCommandsAndWords(cmd, options = {}) {
       pushChar(wc, i);
       i++;
     }
-    cur.push(withOffsets ? { val, raw: s.slice(wStart, i), unquotedBackslash, charStarts, start: wStart, end: i } : { val, raw: s.slice(wStart, i), unquotedBackslash });
+    cur.push(withOffsets ? { val, raw: s.slice(wStart, i), unquotedBackslash, charStarts, start: wStart, end: i, isRest: s[wStart - 1] === ")" } : { val, raw: s.slice(wStart, i), unquotedBackslash });
   }
   if (cur.length > 0) commands.push(cur);
   return commands;
@@ -30864,8 +30869,18 @@ const startsWithVariable = (name) => new RegExp(hookHost.windows ? `^(?:\\$${nam
 /** A shell splits an unquoted variable at the spaces of its value. */
 const isSplit = (w, dir) => pathVariables(dir).some(([name, value]) => /\s/.test(value) && startsWithVariable(name).test(w.raw));
 
+/**
+ * Does the word say the whole path, apart from `~/`, `$HOME` and `$CLAUDE_PROJECT_DIR` at its start? Not when the shell fills in any
+ * of it: another variable, `$(…)`, backticks, a pattern, `{a,b}`, `~user`, or when it is the rest of a word such as `$(pwd)/x` (`isRest`).
+ */
+const isLiteralPath = ({ raw, isRest }) =>
+  !isRest &&
+  !/[$`]|^~/.test(raw.replace(/^(?:~(?=\/)|"?\$(?:(?:HOME|CLAUDE_PROJECT_DIR)(?!\w)|\{(?:HOME|CLAUDE_PROJECT_DIR)\}))/, "")) &&
+  !/[*?[]|\{[^}]*(?:,|\.\.)/.test(raw.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, ""));
+
 /** What keeps the program or script that a word names from starting, for a person to read: its path is not there, or a shell splits it. */
 function goneWord(w, dir, how) {
+  if (!isLiteralPath(w)) return null;
   if (isSplit(w, dir)) return `double quotes around ${w.raw}`;
   const path = knownPath(w, dir, how);
   return path === null || isThere(path) ? null : path;
@@ -31077,8 +31092,6 @@ const startsHere = (words, ci, at) => {
 
 /** What a DSAF call cannot start without: its program, its script or the program in front of it, when it is gone; or null. `fixed`: do not judge relative paths. */
 function missingForCall(words, ci, call, dir, fixed) {
-  // A shell runs a package name in backticks as a command, and there is none of that name.
-  if (call.targets.some(({ word }) => word.raw.includes("`"))) return words[call.scriptAt].raw;
   const { at, scriptAt } = call;
   if (!startsHere(words, ci, at)) return goneWord(words[ci], dir, { fixed: true });
   const elsewhere = fixed || !startsInDir(words, at) || words.slice(at, scriptAt).some((w) => /^(?:-C|--(?:cwd|dir|prefix))/.test(w.val));
@@ -31148,7 +31161,7 @@ function walkPlain(tokens, dir) {
     if (/^(?:\[|test)$/.test(head.val)) {
       not = args[0]?.val === "!";
       const [flag, file, ...end] = args.slice(Number(not));
-      if (file && /^-[defrsx]$/.test(flag.val) && end.every((w) => /^(?:\]|\d)$/.test(w.val)) && !isSplit(file, dir)) {
+      if (file && /^-[defrsx]$/.test(flag.val) && end.every((w) => /^(?:\]|\d)$/.test(w.val)) && isLiteralPath(file) && !isSplit(file, dir)) {
         const path = knownPath(file, dir, { isPath: true });
         if (path !== null && !isThere(path)) gone = path;
       }
@@ -31377,7 +31390,8 @@ export function keptHookCommand(command, { local, scriptPath, trackLatest, dir }
     // A runner that is there keeps its flags; `npx` and a bare script get `node`.
     const keepRunner = DSAF_SCRIPT_RUNNER_RE.test(programName(words[at])) && scriptAt !== at && goneWord(words[at], dir) === null;
     next = keepRunner ? withLauncher(scriptAt, quotePath(scriptPath)) : withLauncher(at, `node ${quotePath(scriptPath)}`);
-  } else if (dead !== null || (trackLatest && kind !== "package")) {
+  } else if (dead !== null || (trackLatest && kind !== "package") || (kind === "package" && words[scriptAt].raw.includes("`"))) {
+    // The last one: a package name in backticks, as in Markdown, which a shell runs as a command.
     next = withLauncher(at, `npx -y @cyberskill/dsaf${trackLatest ? "" : `@${CI_REPORT_VERSION}`} hook`);
   } else if (trackLatest) {
     for (const m of findDsafHookPinMatches(moved).reverse()) next = next.slice(0, m.start - 1) + next.slice(m.end);

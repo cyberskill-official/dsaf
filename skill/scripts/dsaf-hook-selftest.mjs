@@ -931,6 +931,9 @@ export function runSelfTest({
     const [bad, good, other, text] = ['<img src="/a.png" />', '<img src="/a.png" alt="A" />', '<img src="/chart.png" />', "<p>x</p>"];
     const naked = (sel) => `${sel}:focus { outline: none; }\n`;
     const css = ".y { color: inherit; }\n";
+    const none = "{ outline: none; }";
+    const styled = (...parts) => parts.map(([name, tag, body]) => `export const ${name} = styled.${tag}\`\n  ${body}\n\`;\n`).join("");
+    const button = (classes, label) => `<button className="${classes}">${label}</button>`;
     const lines = (sign, s) => s.trimEnd().split("\n").map((l) => sign + l);
     const answer = (tool, input, options = {}) => runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: tool, tool_input: input }), { gate: "pre-edit", fileTimeoutMs: 0, ...options });
     for (const [name, before, after, isDenied, options] of [
@@ -955,6 +958,42 @@ export function runSelfTest({
       ["the same, after a return", { "P.tsx": page('<button className="outline-none">Go</button>') }, { "P.tsx": page("<Go />"), "Go.tsx": 'export function Go() {\n  return <button className="outline-none">Go</button>;\n}\n' }, false],
       ["it goes, and another one comes in another file", { "P.tsx": page(bad, text) }, { "P.tsx": page(good, text), "Pic.tsx": `export const Pic = () => ${other};\n` }, true],
       ["a comment with a finding moves", { "a/X.jsx": readFileSync(fileURLToPath(new URL("../../tests/rules/a11y-click-events-have-key-events/invalid/eslint-disable-block-floor.jsx", HOOK_MODULE_URL)), "utf8") }, { "a/X.jsx": null, "b/X.jsx": "same" }, false],
+      // R14-agent-41: a finding about a selector counts for each selector of the list.
+      ["a selector list gets longer", { "a.css": naked("button") }, { "a.css": `button:focus,\na:focus,\ninput:focus ${none}\n` }, true],
+      ["the same inside :is()", { "a.css": naked(".x") }, { "a.css": naked(":is(.x, .z)") }, true],
+      ["the same with @apply", { "a.css": ".x { @apply focus:outline-none; }\n" }, { "a.css": ".x, .z { @apply focus:outline-none; }\n" }, true],
+      ["the same for the rule around it", { "a.scss": `.x { &:focus ${none} }\n` }, { "a.scss": `.x, .z { &:focus ${none} }\n` }, true],
+      ["the same in a CSS literal", { "S.tsx": styled(["A", "button", `&:focus ${none}`]) }, { "S.tsx": styled(["A", "button", `&:focus,\n  a:focus ${none}`]) }, true],
+      ["the same in a style object of an element", { "P.tsx": page(`<a href="/" sx={{ "&:focus": { outline: "none" } }}>x</a>`) }, { "P.tsx": page(`<a href="/" sx={{ "&:focus, & b:focus": { outline: "none" } }}>x</a>`) }, true],
+      ["a list is split, and one more is added", { "a.css": `.x:focus, .z:focus ${none}\n` }, { "a.css": naked(".x") + naked(".z") + naked(".q") }, true],
+      ["a clean selector takes the place of one in a list", { "a.css": `.x:focus, .z:focus ${none}\n.q:focus { color: inherit; }\n` }, { "a.css": `.x:focus, .q:focus ${none}\n` }, true],
+      ["a selector list is split", { "a.css": `.x:focus,\n.z:focus ${none}\n` }, { "a.css": naked(".x") + naked(".z") }, false],
+      ["two rules become one", { "a.css": naked(".x") + css + naked(".z") }, { "a.css": `.x:focus, .z:focus ${none}\n${css}` }, false],
+      ["one of a list gets another name", { "a.css": `.x:focus, .z:focus ${none}\n` }, { "a.css": `.x:focus, .q:focus ${none}\n` }, false],
+      ["a selector gets the name of a class that is there", { "a.css": `${naked(".x")}.z { color: inherit; }\n` }, { "a.css": `${naked(".z")}.z { color: inherit; }\n` }, true],
+      ["a selector gets narrower", { "a.css": `${naked(".x")}.x.on { color: inherit; }\n` }, { "a.css": `${naked(".x.on")}.x.on { color: inherit; }\n` }, false],
+      ["a nested rule is written out", { "a.scss": `.x { &:focus, .z:focus ${none} }\n` }, { "a.scss": naked(".x") + naked(".x .z") }, false],
+      // R14-agent-42: a declaration stays with its component.
+      ["the bodies of two styled components are swapped", { "S.tsx": styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, { "S.tsx": styled(["A", "button", "color: inherit;"], ["B", "a", `&:focus ${none}`]) }, true],
+      ["one component is fixed, and a new one gets it", { "S.tsx": styled(["A", "button", `&:focus ${none}`]) }, { "S.tsx": styled(["A", "button", "color: inherit;"], ["B", "a", `&:focus ${none}`]) }, true],
+      ["the same with attributes", { "S.tsx": styled(["A", "button.attrs({ type: 'x' })", `&:focus ${none}`], ["B", "a.attrs({ type: 'x' })", "color: inherit;"]) }, { "S.tsx": styled(["A", "button.attrs({ type: 'x' })", "color: inherit;"], ["B", "a.attrs({ type: 'x' })", `&:focus ${none}`]) }, true],
+      ["the same with a type over several lines", { "S.tsx": styled(["A", "button<{\n  on: string;\n}>", `&:focus ${none}`], ["B", "a<{\n  on: string;\n}>", "color: inherit;"]) }, { "S.tsx": styled(["A", "button<{\n  on: string;\n}>", "color: inherit;"], ["B", "a<{\n  on: string;\n}>", `&:focus ${none}`]) }, true],
+      ["the same in functions that give an object", { "S.tsx": 'const A = styled.button(({ t }) => ({ "&:focus": { outline: "none" } }));\nconst B = styled.a(({ t }) => ({ color: "inherit" }));\n' }, { "S.tsx": 'const A = styled.button(({ t }) => ({ color: "inherit" }));\nconst B = styled.a(({ t }) => ({ "&:focus": { outline: "none" } }));\n' }, true],
+      ["the same between two keys of a style object", { "S.tsx": 'const s = css({ a: { "&:focus": { outline: "none" } }, b: { color: "inherit" } });\n' }, { "S.tsx": 'const s = css({ a: { color: "inherit" }, b: { "&:focus": { outline: "none" } } });\n' }, true],
+      ["the same between two nested rules", { "a.scss": `.x {\n  &:focus ${none}\n}\n.z {\n  color: inherit;\n}\n` }, { "a.scss": `.x {\n  color: inherit;\n}\n.z {\n  &:focus ${none}\n}\n` }, true],
+      ["two styled components change places", { "S.tsx": styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, { "S.tsx": styled(["B", "a", "color: inherit;"], ["A", "button", `&:focus ${none}`]) }, false],
+      ["a styled component gets another name", { "S.tsx": styled(["A", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, { "S.tsx": styled(["C", "button", `&:focus ${none}`], ["B", "a", "color: inherit;"]) }, false],
+      // R14-agent-43: a clean element beside a bad one that changes adds nothing; one that takes its place does.
+      ["a class changes, a clean one comes above", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page(button("p-2", "Cancel"), button("p-4 outline-none", "Go")) }, false],
+      ["the text changes, a clean one comes below", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page(button("p-2 outline-none", "Submit"), button("p-2", "Cancel")) }, false],
+      ["an image gets a class, a clean one comes above", { "P.tsx": page(bad) }, { "P.tsx": page('<img src="/logo.svg" alt="Acme" />', '<img src="/a.png" className="rounded" />') }, false],
+      ["an input gets another type, a clean one comes below", { "P.tsx": page('<input name="q" type="text" />') }, { "P.tsx": page('<input name="q" type="search" />', '<input name="r" type="text" aria-label="R" />') }, false],
+      ["the text changes in a new wrapper, a clean one comes above", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page("<div>", button("p-2", "Cancel"), button("p-2 outline-none", "Save"), "</div>") }, false],
+      ["a clean one above it goes, and it gets a handler", { "P.tsx": page(button("p-3", "Open"), button("m-3 outline-none", "Send")) }, { "P.tsx": page('<button className="m-3 outline-none" onClick={send}>Send</button>') }, false],
+      ["two labelled fields change places in their label", { "P.tsx": page('<input name="a" type="text" aria-label="Field" />', '<input name="b" type="text" />') }, { "P.tsx": page('<input name="a" type="text" />', '<input name="b" type="text" aria-label="Field" />') }, true],
+      ["both change, and only the clean one keeps a class", { "P.tsx": page('<img src="/a.png" className="hero" />', '<img src="/b.png" className="hero" alt="B" />') }, { "P.tsx": page('<img src="/c.png" className="wide" />', '<img src="/b.png" className="hero" alt="B" width="9" />') }, false],
+      ["one is fixed, and one with its classes is added", { "P.tsx": page(button("p-2 outline-none", "Go")) }, { "P.tsx": page(button("p-4 focus-visible:ring-2", "Go"), button("p-2 outline-none", "Save")) }, true],
+      ["the clean one gets the defect, and the bad one goes", { "P.tsx": page(button("p-2 outline-none", "Go"), button("p-2", "Cancel")) }, { "P.tsx": page(button("p-2 outline-none", "Cancel")) }, true],
       // An old Reflex finding does not excuse a Floor finding.
       ["a story becomes a component", { "a/Card.stories.tsx": page(bad), "dsaf.config.json": '{"lowerStoryFloor":true}' }, { "a/Card.stories.tsx": null, "a/Card.tsx": "same" }, true, { tier: "all" }],
     ]) {
@@ -986,7 +1025,10 @@ export function runSelfTest({
     const countOf = (files) => files.flatMap((f) => f.findings).reduce((all, f) => all.set(`${f.ruleId} ${f.tier}`, (all.get(`${f.ruleId} ${f.tier}`) ?? 0) + 1), new Map());
     const fixtures = fileURLToPath(new URL("../../tests/rules", HOOK_MODULE_URL));
     const wrong = [];
-    const seen = { nothing: 0, defect: 0 };
+    const seen = { nothing: 0, defect: 0, longer: 0, split: 0, swapped: 0, beside: 0 };
+    const isNaked = (f) => f.ruleId === "dsaf/no-outline-none-naked";
+    // The selectors of all outline findings, sorted.
+    const nakedOnes = ({ findings }) => findings.filter(isNaked).flatMap((f) => (/ on `([^`]+)`/.exec(f.message)?.[1] ?? "").split(",").map((x) => x.replace(/\s+/g, " ").trim())).sort().join();
     for (const rule of readdirSync(fixtures)) {
       const from = join(fixtures, rule, "invalid");
       for (const name of existsSync(from) ? readdirSync(from).filter((f) => /\.(?:css|scss|less|html|jsx|tsx|vue|svelte|astro|mdx)$/.test(f)) : []) {
@@ -1015,6 +1057,52 @@ export function runSelfTest({
           seen.nothing++;
           for (const f of addedFindings(now, [was], isSheet)) wrong.push(`${rule}/${name}: edit ${at} adds nothing, but ${f.ruleId} (line ${f.line}) counts as new`);
         }
+        // R14-agent-41: a rule with a defect gets one more selector, which is a new defect; to split the list, or to join it, is none.
+        // R14-agent-42: the bodies of a rule or a CSS literal with a defect and of a clean one are swapped.
+        const report = (what, next, old, isNew) => {
+          seen[what]++;
+          const found = [...addedFindings([next], [old], isSheet)].filter(isNaked);
+          if (found.length > 0 !== isNew) wrong.push(`${rule}/${name}: ${what}: ${isNew ? "nothing" : found[0].message} counts as new`);
+        };
+        for (const f of was.findings.filter(isNaked)) {
+          const at = rows.slice(0, f.line - 1).join("\n").length + (f.line > 1 ? 1 : 0) + f.column - 1;
+          const block = isSheet(name) ? [...source.matchAll(/(?<=^|\n)([^\s@{}/][^{};/]*?)\s*(\{[^{}]*\})/g)] : [...source.matchAll(/(?<=\b(?:const|let) \w+ = styled[.(][^`;]*`)()([^`$]*)(?=`)/g)];
+          const own = block.find((m) => m.index <= at && at < m.index + m[0].length);
+          if (!own) continue;
+          const [whole, list, body] = own;
+          const put = (text) => scan(name, source.slice(0, own.index) + text + source.slice(own.index + whole.length));
+          if (isSheet(name)) {
+            const [longer, split] = [put(`${list},\n.qa:focus ${body}`), put(`${list} ${body}\n.qa:focus ${body}`)];
+            if (nakedOnes(longer) !== nakedOnes(was) && longer.findings.length === was.findings.length) report("longer", longer, was, true);
+            if (nakedOnes(longer) === nakedOnes(split)) for (const [next, old] of [[longer, split], [split, longer]]) report("split", next, old, false);
+          }
+          const [mine, theirs] = isSheet(name) ? [body, "{ color: inherit; }"] : [body, "\n  color: inherit;\n"];
+          const two = (a, b) => put(isSheet(name) ? `${list} ${a}\n.qa:focus ${b}` : `${a}\`;\nexport const Qa = styled.a\`${b}`);
+          const [old, next] = [two(mine, theirs), two(theirs, mine)];
+          if (nakedOnes(old) === nakedOnes(was) && next.findings.filter(isNaked).length === was.findings.filter(isNaked).length) report("swapped", next, old, true);
+        }
+        if (isSheet(name)) {
+          for (const [, body] of source.matchAll(/(\{[^{}]*\boutline:[^{}]*\})/g)) {
+            const [bad, clean] = [`&:focus ${body}`, "color: inherit;"];
+            const [old, next] = [[bad, clean], [clean, bad]].map(([a, b]) => scan("S.tsx", styled(["A", "button", a], ["B", "a", b])));
+            if (old.findings.some(isNaked)) report("swapped", next, old, true);
+          }
+        }
+        // R14-agent-43: an element with a defect changes, and a clean one with the same tag comes above or below it.
+        const line = element === undefined ? "" : rows[element];
+        const [open, tag, attributes, end] = /^\s*<([a-z]+)\b([^<>]*?)(\/?>)/.exec(line) ?? [];
+        for (const edited of open ? [line.replace(/^(\s*<[a-z]+)/, '$1 data-q="1"'), line.replace(/ (class(?:Name)?)="/, ' $1="qa ')].filter((x) => x !== line) : []) {
+          for (const more of ["", ...(/ (?:class(?:Name)?|type|role)=(?:"[^"]*")/.exec(attributes) ?? [])]) {
+            const clean = end === "/>" || !line.includes(`</${tag}>`) ? `<${tag}${more} src="/qz.svg" alt="Qz" aria-label="Qz" ${end}` : `<${tag}${more} aria-label="Qz">Qz</${tag}>`;
+            for (const pair of [[clean, edited], [edited, clean]]) {
+              const next = scan(name, rows.toSpliced(element, 1, ...pair).join("\n"));
+              const own = element + 1 + pair.indexOf(clean);
+              if (next.findings.some((f) => f.line === own) || [...countOf([next])].some(([k, n]) => n > (countOf([was]).get(k) ?? 0))) continue;
+              seen.beside++;
+              for (const f of addedFindings([next], [was], isSheet)) wrong.push(`${rule}/${name}: ${clean} beside ${edited}: ${f.ruleId} (line ${f.line}) counts as new`);
+            }
+          }
+        }
         // A defect stands somewhere in the file. The edit fixes it, or takes it out, and adds one with the same message elsewhere.
         const [broken, fixed, added] = isSheet(name)
           ? [".qa:focus { outline: none; }", ".qa:focus { outline: 2px solid var(--ring); }", ".qb:focus { outline: none; }"]
@@ -1036,7 +1124,20 @@ export function runSelfTest({
       }
     }
     assert.deepEqual(wrong, [], `R14-agent-37: seed ${seed}`);
-    assert.ok(seen.nothing > 500 && seen.defect > 300, JSON.stringify(seen));
+    assert.ok(seen.nothing > 500 && seen.defect > 300 && seen.longer > 20 && seen.split > 40 && seen.swapped > 40 && seen.beside > 60, JSON.stringify(seen));
+
+    // R14-agent-45: past its time budget the comparison counts by rule and message, so it still finds what comes on top. The table of
+    // the pairs of a stylesheet with 8,000 changed rules stays within the time that the client waits.
+    const many = (name, extra = "") => {
+      const rules = Array.from({ length: 8000 }, (_, i) => `.${name}-${i}:focus{outline:none}`);
+      return { origin: "m.css", text: rules.join("\n") + extra, findings: [...rules, ...(extra ? [extra.trim()] : [])].map((rule, i) => ({ ruleId: "dsaf/no-outline-none-naked", tier: "floor", line: i + 1, column: rule.indexOf("{") + 2, message: `Focus \`outline: none\` on \`${rule.split("{")[0]}\` without visible focus ring/border replacement.`, snippet: rule })) };
+    };
+    const started = performance.now();
+    assert.equal(addedFindings([many("qb")], [many("qa")], isSheet).size, 0, "R14-agent-45: 8,000 selectors with another name");
+    assert.deepEqual([...addedFindings([many("qb", "\n.qc:focus{outline:none}")], [many("qa")], isSheet)].length, 1, "R14-agent-45: and one more");
+    assert.ok(performance.now() - started < budgetMs(6000), `R14-agent-45: ${performance.now() - started} ms`);
+    assert.equal(addedFindings([many("qa")], [many("qa")], isSheet, 0).size, 0, "R14-agent-45: no time, the same findings");
+    assert.deepEqual([...addedFindings([many("qa", "\n.qc:focus{outline:none}")], [many("qa")], isSheet, 0)].map((f) => f.line), [8001], "R14-agent-45: no time, one more finding");
   });
 
   section("r14-agent-38", () => {

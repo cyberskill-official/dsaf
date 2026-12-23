@@ -1,27 +1,41 @@
 /**
  * Which findings does an edit add? The pre-edit gate of dsaf-hook.mjs holds only those against it, so every new finding needs an
- * answer to one question: which old finding does it continue?
+ * answer to one question: which old finding does it continue? Each old finding continues once.
  *
- * A finding belongs to a unit of its file: an opening tag with what it starts with, a declaration with the selectors around it, a
- * piece of script, a comment. The units of a file before and after the edit are paired, and a finding is old when its unit
- * continues a unit that had one of the same rule. Units are paired in this order, each of them once:
- *   1. unchanged, in the order of the file (a longest common subsequence);
- *   2. changed where it stands, only with more or with less text, and clean now: that one was fixed, and excuses no copy of it;
- *   3. unchanged at another place: first in the same file, then in another file of the edit;
- *   4. between the same unchanged neighbours, by what the texts have in common. When a clean unit of the same name is new there too, it
- *      is taken for the old one, so that one that is fixed cannot hide one that is added beside it.
+ * A finding belongs to a unit of its file: an opening tag with what it starts with, a declaration with the blocks around it, a piece
+ * of script, a comment. The rules, in this order:
+ *   1. Unchanged: a unit that kept its text continues the one in the same order of the file.
+ *   2. Fixed: a bad unit is fixed when a clean one in its place keeps all of it but the defect, and no bad one there keeps as much; it
+ *      then excuses no other unit.
+ *   3. Moved: a unit that kept its text, and a declaration also the blocks around it, continues one at any place of the edit.
+ *   4. Selectors: a finding about a selector counts once for each branch of the list, and a branch continues the same branch of the
+ *      same component, or one in its place that it renames: that one is gone from the edit, and the new one was not there before.
+ *   5. Edited: a unit that is still bad continues a bad one in its place, unless a clean unit there keeps more of that one (it was
+ *      fixed, and this one is added), or the unit itself keeps more of one that was clean (which is bad now).
+ * "In its place" is between the same unchanged neighbours; elements with the same tag name, declarations in the same block. One keeps
+ * more than another when it keeps all that the other one does and something else too, first of what tells elements apart (`id`,
+ * `name`, `src`, `href`, a handler, the text), then of the rest. When neither keeps more, the edit is taken for the harmless one.
+ *
  * A finding about two places of a file ("first declared at line 4") can also go from the one to the other when only their order
- * changed, and any finding when the edit changes nothing but the order.
+ * changed, and any finding when the edit changes nothing but the order. Past the time budget only the number of findings with the
+ * same rule and message is compared.
  *
  * ponytail: a scanner, not a parser; what it cannot tell apart is a bad element that is replaced on the spot by a different one with
  * the same rule, which counts as an edit of the old one.
  */
 import { buildFindingKey, normalizeSnippet } from "../audit-diff.mjs";
+import { findBalancedCssParenEnd, splitTopLevelCommas } from "./css-core.mjs";
 
 const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 const TIER_RANK = { finish: 1, reflex: 2, floor: 3 };
 const MAX_TAG = 4000;
 const MAX_CELLS = 500_000; // of the table that pairs two lists of units
+const MAX_BRANCHES = 1024; // of one selector list
+const CSS_LITERAL_RE = /\b(?:styled|css|keyframes|createGlobalStyle|injectGlobal)\b/;
+const TOO_LONG = new Error("the time budget is over");
+const DECLARED_RE = /\b(?:const|let|var|function|class)\s+([\w$]+)/g;
+// The attributes that tell an element from the next one of its kind. Not `alt` or `aria-label`: they are what fixes a finding.
+const TELLING_RE = /^(?:id|name|src(?:set)?|href|to|for|htmlFor|key|value|placeholder|action|data-.*|[:@].*|on.*)$/i;
 
 /** The end of the tag that starts at `at`, or -1 when it is none (`a < b`, `Array<string>`). */
 function tagEnd(text, at) {
@@ -49,21 +63,41 @@ function tagEnd(text, at) {
 }
 
 /**
- * The units of a file, by their start: `kind` ("tag", "comment", "head" of a block, "part" of anything else), `raw` text, and `around`:
- * the selectors, or the start of the script block, that a part stands in.
+ * The units of a file, by their start: `kind` ("tag", "comment", "head" of a block, "part" of anything else), `raw` text, and `chain`:
+ * the selectors around it, in script after the start of the component or the object that they belong to. `inner` is the chain of
+ * what stands in the block of a head.
  */
 function unitsOf(text, isSheet) {
   const units = [];
-  const blocks = []; // what opened each block that is open here
-  const add = (kind, start, end, around = "") => units.push({ kind, start, end, raw: text.slice(start, end), around, text, findings: [] });
-  const around = (sheet) => (sheet ? blocks.filter((b) => !/^@(?:media|layer|supports|container|scope)\b/.test(b)).join(" ") : (blocks.at(-1) ?? "").replace(/^(?:(?:export|default|const|let|var|async|return)\s+)+/, ""));
+  const blocks = []; // that are open here: `head`, `isInner` (a part of the block around it) and `css` (its text is CSS)
+  const add = (kind, start, end, chain = []) => units.push({ kind, start, end, raw: text.slice(start, end), chain, around: chain.join(" "), isSheet: sheet, text, findings: [] });
+  const chainOf = () => {
+    if (sheet) return blocks.map(({ head }) => head).filter((h) => !/^@(?:media|layer|supports|container|scope)\b/.test(h));
+    let i = blocks.length - 1;
+    while (i > 0 && blocks[i].isInner) i--;
+    return blocks.slice(Math.max(i, 0)).map(({ head }) => head);
+  };
+  const isCss = () => sheet || blocks.at(-1)?.css === true;
+  /** Opens a block at `at`. One without a name (`) => ({`, `})` + a template) gets that of the declaration before it. */
+  const open = (raw, at, isLiteral) => {
+    const up = blocks.at(-1);
+    const isHole = up?.head.endsWith("$") === true;
+    let head = normalizeSnippet(raw).replace(/^(?:(?:export|default|const|let|var|async|return)\s+)+/, "");
+    const isInner = isLiteral ? isHole : isCss() || /[:$]$/.test(head);
+    const lead = sheet ? "" : text.slice(Math.max(0, at - 300), at);
+    const declared = [...lead.matchAll(DECLARED_RE)].at(-1);
+    if (!sheet && !isInner && !/\w/.test(head)) head = `${declared?.[1] ?? ""} ${head}`;
+    const css = isLiteral ? CSS_LITERAL_RE.test(lead.slice(declared?.index ?? 0).split("`").at(-1)) || (isHole && blocks.at(-2)?.css === true) : up?.css === true && !head.endsWith("$");
+    blocks.push({ head: isLiteral ? `\`${head}` : head, isInner, css });
+    if (units.at(-1)?.kind === "head" && units.at(-1).end <= at) units.at(-1).inner = chainOf();
+  };
   let from = 0; // of the part that is being read
   let sheet = isSheet;
   let sheetEnd = Infinity;
   const endPart = (end, next, kind = "part") => {
     const part = text.slice(from, end);
     const start = from + part.length - part.trimStart().length;
-    if (/\w/.test(part)) add(kind, start, from + part.trimEnd().length, around(sheet));
+    if (/\w/.test(part)) add(kind, start, from + part.trimEnd().length, chainOf());
     from = next;
     return part.trim();
   };
@@ -82,6 +116,8 @@ function unitsOf(text, isSheet) {
       // Only a string of code: `don't` in the text of a page starts none.
       const string = /[\s=(:,[{]/.test(text[i - 1] ?? " ") ? /^(["'])(?:\\.|(?!\1)[^\\\n<])*\1/.exec(text.slice(i, i + MAX_TAG)) : null;
       if (string) i += string[0].length - 1;
+    } else if (/[#$@]/.test(c) && text[i + 1] === "{" && isCss() && /^.\{(?:[^{}`]|\{[^{}`]*\})*\}/.test(text.slice(i, i + MAX_TAG))) {
+      i += /^.\{(?:[^{}`]|\{[^{}`]*\})*\}/.exec(text.slice(i, i + MAX_TAG))[0].length - 1; // a value that is filled in
     } else if (c === "<" && !sheet) {
       const end = tagEnd(text, i);
       if (end === -1) {
@@ -99,32 +135,50 @@ function unitsOf(text, isSheet) {
         [sheet, sheetEnd, blocks.length] = [true, at === -1 ? Infinity : end + at, 0];
       }
       i = end - 1;
-    } else if (c === "{") blocks.push(normalizeSnippet(endPart(i, i + 1, "head")));
+    } else if (c === "{") open(endPart(i, i + 1, "head"), i, false);
     else if (c === "}") {
       endPart(i, i + 1);
       blocks.pop();
     } else if (c === "`" && !sheet) {
-      const head = endPart(i, i + 1, "head");
-      if (blocks.at(-1)?.startsWith("`")) blocks.pop();
-      else blocks.push(`\`${normalizeSnippet(head)}`);
-    } else if (c === ";" || (!sheet && (c === "\n" || c === ","))) endPart(i, i + 1);
+      const isEnd = blocks.at(-1)?.head.startsWith("`");
+      const head = endPart(i, i + 1, isEnd ? "part" : "head");
+      if (isEnd) blocks.pop();
+      else open(head, i, true);
+    } else if (c === ";" || (!isCss() && (c === "\n" || c === ","))) endPart(i, i + 1);
   }
   endPart(text.length, text.length);
   return units;
 }
 
+/** The opening tag of each closing tag (a "part" such as `/button>`) that has one among these units. */
+function openersOf(units) {
+  const openers = new Map();
+  const open = [];
+  for (const unit of units) {
+    const name = unit.kind === "part" ? /^\/([\w.:-]*)>/.exec(unit.raw)?.[1].toLowerCase() : undefined;
+    if (unit.kind === "tag" && !unit.raw.endsWith("/>") && !VOID_TAGS.has(nameOf(unit))) open.push(unit);
+    const at = name === undefined ? -1 : open.findLastIndex((u) => nameOf(u) === name);
+    if (at !== -1) openers.set(unit, open.splice(at)[0]);
+  }
+  return openers;
+}
+
+/** What an element starts with: its text up to the next tag, and that tag. */
+function contentOf(unit) {
+  const { raw, text, end } = unit;
+  if (raw.endsWith("/>") || VOID_TAGS.has(nameOf(unit))) return "";
+  const next = text.indexOf("<", end);
+  const nextEnd = next === -1 ? end + 200 : Math.max(next, tagEnd(text, next));
+  return text.slice(end, Math.min(nextEnd, end + 400));
+}
+
 /** What a unit is known by at any place: its text without layout, and what an element starts with, as many buttons are only `<button>`. */
 function idOf(unit) {
   if (unit.id !== undefined) return unit.id;
-  const { kind, raw, text, end } = unit;
+  const { kind, raw } = unit;
   if (kind === "comment") return (unit.id = `comment ${raw.replace(/\s+/g, " ")}`);
   if (kind !== "tag") return (unit.id = `${kind} ${unit.around} | ${normalizeSnippet(raw)}`);
-  let content = "";
-  if (!raw.endsWith("/>") && !VOID_TAGS.has(nameOf(unit))) {
-    const next = text.indexOf("<", end);
-    const nextEnd = next === -1 ? end + 200 : Math.max(next, tagEnd(text, next));
-    content = text.slice(end, Math.min(nextEnd, end + 400));
-  }
+  const content = contentOf(unit);
   // The same element in HTML and in JSX.
   const plain = (s) => normalizeSnippet(s).replace(/\s*\/>/g, ">").replace(/\bclassName=/g, "class=");
   return (unit.id = `tag ${plain(raw)}${plain(content)}`);
@@ -143,14 +197,74 @@ function elementEnd({ kind, raw, text, end }) {
 }
 
 const nameOf = (unit) => (unit.name ??= (unit.kind === "tag" ? /^<([\w.:-]*)/.exec(unit.raw)[1] : unit.kind === "part" ? /^[^:]*/.exec(unit.raw)[0].trim() : "").toLowerCase());
-const wordsOf = (unit) => (unit.words ??= new Set(idOf(unit).match(/[\w$]+/g)));
+
+/** The words of a unit: `telling` which one it is, with a file name also without its extension, and `all` of them. */
+function wordsOf(unit) {
+  if (unit.words) return unit.words;
+  const split = (s) => (s.match(/[^\s"'`{}()<>=,;|&?!]+/g) ?? []).filter((w) => /\w/.test(w));
+  const { kind, raw } = unit;
+  const said = new Set(); // that tell one from another
+  const rest = new Set();
+  if (kind === "tag") {
+    for (const w of split(contentOf(unit).replace(/<\/[^>]*>?/g, ""))) said.add(w);
+    for (const [, name, value = name] of raw.replace(/^<[\w.:-]*|\/?>$/g, "").matchAll(/([@:\w.-]+)(?:\s*=\s*("[^"]*"|'[^']*'|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|[^\s"'{>]+))?/g)) {
+      for (const w of split(value)) (TELLING_RE.test(name) ? said : rest).add(w);
+    }
+    for (const w of [...said]) if (/\w\.\w+$/.test(w)) said.add(w.replace(/\.\w+$/, ""));
+  } else {
+    const name = kind === "part" ? (/^[^:=]*(?=[:=])/.exec(raw)?.[0] ?? "") : "";
+    for (const w of split(name)) said.add(w);
+    for (const w of split(raw.slice(name.length))) rest.add(w);
+  }
+  return (unit.words = { telling: said, all: new Set([...said, ...rest]) });
+}
+/** What two units have in common, and whether the first of two such answers says more than the second. */
+const keptIn = (a, b) => {
+  const [x, y] = [wordsOf(a), wordsOf(b)];
+  return { telling: [...x.telling].filter((w) => y.telling.has(w)), all: [...x.all].filter((w) => y.all.has(w)) };
+};
+const hasAll = (a, b) => a.length >= b.length && b.every((w) => a.includes(w));
+const keepsMore = (a, b) => hasAll(a.telling, b.telling) && (a.telling.length > b.telling.length || (a.all.length > b.all.length && hasAll(a.all, b.all)));
 const shapeOf = (f) => String(f.message ?? "").replace(/`[^`]*`|"[^"]*"|'[^']*'|[\d.]+/g, "_");
+
+/** The branches of a selector list, with those of a first `:is(…)` or `:where(…)` of each as branches of their own. */
+function branchesOf(list, depth = 0) {
+  return splitTopLevelCommas(list).flatMap((branch) => {
+    const at = /:(?:is|where|matches)\(/i.exec(branch);
+    const end = at ? findBalancedCssParenEnd(branch, at.index + at[0].length - 1) : -1;
+    const inner = end === -1 || depth > 8 ? [] : splitTopLevelCommas(branch.slice(at.index + at[0].length, end));
+    if (inner.length > 1) return branchesOf(inner.map((x) => branch.slice(0, at.index) + x + branch.slice(end + 1)).slice(0, MAX_BRANCHES).join(","), depth + 1);
+    return [branch.replace(/\/\*[^]*?\*\//g, "").replace(/\s+/g, " ").replace(/ ?([>+~]) ?/g, "$1").trim()];
+  });
+}
+/** The branches that a chain of blocks selects, written out as in a flat stylesheet. */
+function selectorsOf(chain, isSheet) {
+  let all = isSheet ? [""] : ["&"];
+  for (const level of isSheet ? chain : chain.slice(1)) {
+    const list = level.replace(/:$/, "").replace(/^(["'])(.*)\1$/, "$2");
+    if (/^[@`]|\$$/.test(list) || !list) continue;
+    const parts = branchesOf(list);
+    all = all.length * parts.length > MAX_BRANCHES ? all.map((up) => `${up} ${list}`) : all.flatMap((up) => parts.map((x) => (x.includes("&") ? x.replaceAll("&", up) : `${up} ${x}`.trim())));
+  }
+  return all;
+}
+/** The component of a chain in script, with the keys of an object that are no selector. */
+const ownerOf = ({ isSheet }, chain) => (isSheet ? "" : [chain[0], ...chain.slice(1).filter((x) => /^[\w$]+:$/.test(x))].join(" "));
+/** The branches of the selector that a message names. */
+const listOf = (f) => branchesOf((/(?:^Focus `[^`]*` on|styling on|^Selector|override in) `([^`]+)`/.exec(f.message)?.[1] ?? "").replaceAll(".dsaf-styled-root", "&"));
+/** The branches that a finding is about, each with its component; null when it is not about a selector. */
+function selectorsOfFinding(f, unit) {
+  if (unit.kind === "tag" || unit.kind === "comment" || unit.kind === "file") return null;
+  const list = listOf(f);
+  const all = list.length > 0 ? list : f.ruleId === "dsaf/no-outline-none-naked" && /^@apply\b/.test(unit.raw) ? selectorsOf(unit.chain, unit.isSheet) : null;
+  return all && [...new Set(all)].map((branch) => `${ownerOf(unit, unit.chain)}\n${branch}`);
+}
 
 /**
  * Pairs two lists in order, for the highest sum of `score(a, b)`; 0 is no pair. Far from the diagonal of a long table nothing is
  * tried, and what moved there is found by its text.
  */
-function pairInOrder(a, b, score) {
+function pairInOrder(a, b, score, tick) {
   const [n, m] = [a.length, b.length];
   if (n === 0 || m === 0) return [];
   const half = Math.max(16, Math.min(m, Math.floor(MAX_CELLS / n / 2)));
@@ -159,6 +273,7 @@ function pairInOrder(a, b, score) {
   const taken = new Uint8Array((n + 1) * width); // 1: the pair, 2: b is left out, 0: a is left out
   let [row, below] = [new Float64Array(m + 2), new Float64Array(m + 2)];
   for (let i = n - 1; i >= 0; i--) {
+    tick();
     const lo = first(i);
     const hi = Math.min(m, lo + width - 1);
     row[hi] = below[hi];
@@ -209,36 +324,66 @@ function readFile({ origin, text, findings }, isSheet) {
     const next = byStart[lo];
     return next && next.start < lineEnd ? next : byStart[Math.max(0, lo - 1)];
   };
-  for (const f of findings ?? []) (Number.isInteger(f.line) && !/^HTML document /.test(f.message) ? unitAt(f.line, f.column) : whole).findings.push({ f, key: buildFindingKey({ ...f, file: "x" }), used: false });
+  for (const f of findings ?? []) {
+    const unit = Number.isInteger(f.line) && !/^HTML document /.test(f.message) ? unitAt(f.line, f.column) : whole;
+    const selectors = selectorsOfFinding(f, unit);
+    unit.findings.push({ f, key: buildFindingKey({ ...f, file: "x" }), used: false, selectors, left: new Set(selectors) });
+  }
   return { origin, units: byStart, whole };
+}
+
+/** The findings past the number that the old files had with the same rule, tier and message. */
+function moreThanBefore(after, before) {
+  const had = new Map();
+  const key = (f) => `${f.ruleId} ${f.tier} ${f.message}`;
+  for (const f of before.flatMap(({ findings }) => findings ?? [])) had.set(key(f), (had.get(key(f)) ?? 0) + 1);
+  return new Set(after.flatMap(({ findings }) => findings ?? []).filter((f) => {
+    had.set(key(f), (had.get(key(f)) ?? 0) - 1);
+    return had.get(key(f)) < 0;
+  }));
 }
 
 /**
  * The findings of an edit that were not there before, as a Set. `after` and `before`: `{ origin, text, findings }` for each file, with
- * the file that it was before the edit in `origin`. `isSheet(origin)`: is it a stylesheet?
+ * the file that it was before the edit in `origin`. `isSheet(origin)`: is it a stylesheet? `budgetMs`: the time that this may take.
  */
-export function addedFindings(after, before, isSheet) {
+export function addedFindings(after, before, isSheet, budgetMs = Infinity) {
+  const end = performance.now() + budgetMs;
+  try {
+    return pairFindings(after, before, isSheet, () => {
+      if (performance.now() > end) throw TOO_LONG;
+    });
+  } catch (err) {
+    if (err !== TOO_LONG) throw err;
+    return moreThanBefore(after, before);
+  }
+}
+
+function pairFindings(after, before, isSheet, tick) {
   const added = new Set(after.flatMap(({ findings }) => findings ?? []));
   if (added.size === 0 || !before.some(({ findings }) => findings?.length > 0)) return added;
-  const was = before.map((file) => readFile(file, isSheet(file.origin)));
-  const now = after.map((file) => readFile(file, isSheet(file.origin)));
+  const read = (file) => {
+    tick();
+    return readFile(file, isSheet(file.origin));
+  };
+  const [was, now] = [before.map(read), after.map(read)];
 
   const isBad = (unit) => unit.findings.length > 0;
   const continues = (o, n) => !o.used && o.f.ruleId === n.f.ruleId && (TIER_RANK[o.f.tier] ?? 3) >= (TIER_RANK[n.f.tier] ?? 3);
   const pair = (old, unit) => {
     [old.paired, unit.paired] = [true, true];
-    // An unchanged message first; another one only of the same form: `outline: none` on another selector, not another defect.
-    for (const same of [(o, n) => o.key === n.key, (o, n) => shapeOf(o.f) === shapeOf(n.f)]) {
+    // An unchanged message first; another one only of the same form, as the text that it quotes can change.
+    for (const same of [(o, n) => o.key === n.key, (o, n) => !o.selectors && !n.selectors && shapeOf(o.f) === shapeOf(n.f) && listOf(n.f).length <= listOf(o.f).length]) {
       for (const n of unit.findings.filter(({ f }) => added.has(f))) {
         const o = old.findings.find((x) => continues(x, n) && same(x, n));
         if (!o) continue;
-        o.used = true;
+        [o.used, n.used] = [true, true];
         added.delete(n.f);
       }
     }
   };
 
-  // 1. Unchanged, in order. A file that the edit splits is compared with each of its parts.
+  // 1. Unchanged. A file that the edit splits is compared with each of its parts.
   const gaps = [];
   for (const file of now) {
     const old = was.find(({ origin }) => origin === file.origin);
@@ -261,7 +406,10 @@ export function addedFindings(after, before, isSheet) {
       if (isBad(oldPart[k])) start = oldPart[k].text.lastIndexOf("\n", oldPart[k].start);
       if (oldPart[k].start > start) carried.add(oldPart[k]);
     }
-    const anchors = pairInOrder(oldPart, newPart, (x, y) => (idOf(x) !== idOf(y) ? 0 : isBad(x) !== isBad(y) ? 0.05 : isBad(x) ? 0.1 : carried.has(x) ? 0.2 : 1));
+    const unchanged = pairInOrder(oldPart, newPart, (x, y) => (idOf(x) !== idOf(y) ? 0 : isBad(x) !== isBad(y) ? 0.05 : isBad(x) ? 0.1 : carried.has(x) ? 0.2 : 1), tick);
+    // A closing tag stands for its element: `</button>` is not the same when `<button …>` is not.
+    const [oldOpeners, newOpeners, to] = [openersOf(oldPart), openersOf(newPart), new Map(unchanged)];
+    const anchors = unchanged.filter(([x, y]) => (oldOpeners.has(x) ? to.get(oldOpeners.get(x)) === newOpeners.get(y) : !newOpeners.has(y)));
     const [atOld, atNew] = [new Map(oldPart.map((u, i) => [u, i])), new Map(newPart.map((u, i) => [u, i]))];
     let [i, j] = [0, 0];
     for (const [x, y] of [...anchors, [null, null]]) {
@@ -273,29 +421,83 @@ export function addedFindings(after, before, isSheet) {
   }
 
   const isOpen = (unit) => !unit.paired;
-  const hasRuleOf = (unit, old) => unit.findings.some((n) => old.findings.some((o) => o.f.ruleId === n.f.ruleId));
-  // 2. Fixed where it stands.
-  for (const [olds, news] of gaps) {
-    for (const old of olds.filter(isBad)) {
-      const said = new Set(old.findings.flatMap(({ f }) => String(f.message ?? "").match(/[\w$]+/g) ?? []));
-      const isIn = (a, b) => {
-        let shared = 0;
-        for (const w of a) {
-          if (said.has(w) || w === old.kind) continue;
-          if (!b.has(w)) return false;
-          shared++;
+  const isOpenBad = (unit) => isOpen(unit) && unit.findings.some((x) => !x.selectors);
+  const hasRuleOf = (unit, other) => unit.findings.some((n) => other.findings.some((o) => o.f.ruleId === n.f.ruleId));
+
+  // The names in the old and in the new files: of each block, of each component, and of each selector in a component.
+  const namesOf = (files) => {
+    const names = new Set();
+    for (const unit of files.flatMap(({ units }) => units)) {
+      if (!unit.inner) continue;
+      const owner = ownerOf(unit, unit.inner);
+      names.add(unit.inner.join(" ")).add(`${owner}\n`);
+      for (const branch of selectorsOf(unit.inner, unit.isSheet)) names.add(`${owner}\n${branch}`);
+    }
+    return names;
+  };
+  let names = null;
+  /** Is `b` a new name of `a`: gone from the edit and not there before, also without the end that both have in common? */
+  const isRenamed = (a, b) => {
+    names ??= [namesOf(was), namesOf(now)];
+    const [had, has] = names;
+    if (has.has(a) || had.has(b)) return false;
+    const [x, y] = [a, b].map((s) => s.split(/(?=[\s.:#[>+~&])/));
+    if (x.every((w) => y.includes(w))) return true; // a narrower one
+    while (x.length > 1 && y.length > 1 && x.at(-1) === y.at(-1)) [x.length, y.length] = [x.length - 1, y.length - 1];
+    return !had.has(y.join(""));
+  };
+  const isOwnerRenamed = (a, b) => a === b || isRenamed(`${a}\n`, `${b}\n`);
+  const isPlaceOf = (old, unit) => {
+    if (old.kind !== unit.kind) return false;
+    if (old.kind === "tag") return nameOf(old) === nameOf(unit);
+    return old.around === unit.around || (isOwnerRenamed(ownerOf(old, old.chain), ownerOf(unit, unit.chain)) && isRenamed(old.around, unit.around));
+  };
+  /** The units of a gap by their place: the elements with one tag name, the declarations in one block. */
+  const byPlace = (units) => {
+    const places = new Map();
+    for (const unit of units) {
+      const key = `${unit.kind} ${unit.kind === "tag" ? nameOf(unit) : unit.around}`;
+      if (places.has(key)) places.get(key).push(unit);
+      else places.set(key, [unit]);
+    }
+    return (unit) => places.get(`${unit.kind} ${unit.kind === "tag" ? nameOf(unit) : unit.around}`) ?? [];
+  };
+  /**
+   * What the clean units in the place of `unit` keep of it, each only when `unit` is the best answer for that one too: no clean unit of
+   * `rivals`, which are on the side of `unit`, has as much in common with it. Those at about the same height are asked first.
+   */
+  const claimsOn = (unit, units, rivals) => {
+    const claims = new Map();
+    const isClean = (u) => isOpen(u) && !hasRuleOf(u, unit);
+    const [others, against] = [units(unit).filter(isClean), rivals(unit).filter(isClean)];
+    others.forEach((other, i) => {
+      if (i % 64 === 0) tick();
+      const kept = keptIn(unit, other);
+      if (kept.all.length === 0) return;
+      const middle = Math.round((i * against.length) / others.length);
+      for (let k = 0; k <= against.length; k++) {
+        for (const rival of k === 0 ? [against[middle]] : [against[middle - k], against[middle + k]]) {
+          if (rival && !keepsMore(kept, keptIn(rival, other))) return;
         }
-        return shared > 0;
-      };
-      const holds = (unit) => {
-        if (unit.kind === "part") return unit.around === old.around;
-        const [a, b] = [wordsOf(old), wordsOf(unit)];
-        return isIn(a, b) || (b.size * 2 >= a.size && isIn(b, a));
-      };
-      const fixed = news.find((unit) => isOpen(unit) && unit.kind === old.kind && nameOf(unit) === nameOf(old) && !hasRuleOf(unit, old) && holds(unit));
-      if (fixed) pair(old, fixed);
+      }
+      claims.set(JSON.stringify(kept), { kept, other });
+    });
+    return [...claims.values()];
+  };
+
+  // 2. Fixed.
+  const changed = gaps.filter(([olds, news]) => olds.some(isOpenBad) && news.some(isOpen)).map(([olds, news]) => ({ olds, news, oldAt: byPlace(olds), newAt: byPlace(news) }));
+  for (const { olds, oldAt, newAt } of changed) {
+    for (const old of olds.filter(isOpenBad)) {
+      const said = new Set(old.findings.flatMap(({ f }) => String(f.message ?? "").match(/[^\s"'`{}()<>=,;|&?!/]+/g) ?? []));
+      const own = [...wordsOf(old).all].filter((w) => !said.has(w));
+      const isFix = ({ kept, other }) => hasAll(kept.telling, [...wordsOf(old).telling].filter((w) => !said.has(w))) && ((own.length > 0 && hasAll(kept.all, own)) || (wordsOf(other).all.size === kept.all.length && kept.all.length * 2 >= own.length));
+      const fix = claimsOn(old, newAt, oldAt).find(isFix);
+      // A bad one beside it that keeps as much is the old one, and the clean one is new.
+      if (fix && !newAt(old).some((u) => isOpenBad(u) && hasRuleOf(u, old) && !keepsMore(fix.kept, keptIn(old, u)))) pair(old, fix.other);
     }
   }
+
   // 3. Moved.
   const openOf = (files) => files.flatMap(({ origin, units, whole }) => [...units, whole].filter((u) => isOpen(u) && isBad(u)).map((unit) => ({ unit, origin })));
   const moved = new Map();
@@ -311,45 +513,74 @@ export function addedFindings(after, before, isSheet) {
       if (found) pair(found.unit, unit);
     }
   }
-  // 4. Changed where it stands. A block that is still there got no other name.
-  const [blocksWere, blocksAre] = [was, now].map((files) => new Set(files.flatMap(({ units }) => units.flatMap((u) => (u.kind === "head" ? [normalizeSnippet(u.raw), idOf(u)] : [])))));
-  const isRenamed = (old, unit) => !blocksAre.has(old.around) && !blocksWere.has(unit.around);
-  for (const [allOlds, allNews] of gaps) {
-    const [olds, news] = [allOlds.filter(isOpen), allNews.filter(isOpen)];
-    if (!olds.some(isBad) || !news.some(isBad)) continue;
-    const count = new Map();
-    for (const unit of news) for (const w of wordsOf(unit)) count.set(w, (count.get(w) ?? 0) + 1);
-    const likeness = (old, unit) => {
-      if (old.kind !== unit.kind) return 0;
-      const isStillBad = hasRuleOf(unit, old);
-      // The words of the message are in every unit with the defect, and a word that many units have says little.
-      const said = isBad(old) ? (old.said ??= new Set(old.findings.flatMap(({ f }) => String(f.message ?? "").match(/[\w$]+/g) ?? []))) : null;
-      let [shared, all] = [0, 0];
-      for (const w of wordsOf(old)) {
-        if (said?.has(w)) continue;
-        const weight = 1 / (count.get(w) ?? 1);
-        all += weight;
-        if (wordsOf(unit).has(w)) shared += weight;
+
+  // 4. Selectors.
+  const aboutSelectors = (units) => units.flatMap((u) => u.findings.filter((x) => x.selectors && !x.used));
+  const byBranch = new Map();
+  for (const { origin, units } of was) {
+    for (const o of aboutSelectors(units)) {
+      for (const branch of o.left) {
+        const key = `${o.f.ruleId} ${branch}`;
+        if (!byBranch.has(key)) byBranch.set(key, []);
+        byBranch.get(key).push({ o, origin });
       }
-      const words = all > 0 ? shared / all : 0;
-      const [sameName, sameAround] = [nameOf(old) === nameOf(unit), old.around === unit.around];
-      if (old.kind === "part" && !sameAround && !isRenamed(old, unit)) return 0;
-      const base = old.kind === "part" ? 0.3 * sameName + 0.5 * sameAround : 0.4 * sameName;
-      if (base === 0 && words < 0.5 && !isStillBad) return 0;
-      return 0.1 + base + 0.4 * words + (isBad(old) && !isStillBad && sameName ? 0.45 : 0);
+    }
+  }
+  for (const isNear of [true, false]) {
+    for (const { origin, units } of now) {
+      for (const n of aboutSelectors(units)) {
+        for (const branch of n.left) {
+          const found = byBranch.get(`${n.f.ruleId} ${branch}`)?.find((x) => (x.origin === origin) === isNear && x.o.left.has(branch) && continues(x.o, n));
+          if (found && found.o.left.delete(branch)) n.left.delete(branch);
+        }
+      }
+    }
+  }
+  for (const [olds, news] of gaps) {
+    const open = aboutSelectors(olds).flatMap((o) => [...o.left].map((branch) => ({ o, branch })));
+    for (const n of open.length > 0 ? aboutSelectors(news) : []) {
+      tick();
+      const taken = [];
+      for (const branch of n.left) {
+        const isNameFor = (x) => !taken.includes(x) && continues(x.o, n) && isOwnerRenamed(x.branch.split("\n")[0], branch.split("\n")[0]) && isRenamed(x.branch, branch);
+        const found = open.find(isNameFor);
+        if (found) taken.push(found);
+      }
+      if (taken.length < n.left.size) continue;
+      n.left.clear();
+      for (const x of taken) open.splice(open.indexOf(x), 1);
+    }
+  }
+  for (const n of now.flatMap(({ units }) => aboutSelectors(units))) if (n.left.size === 0) added.delete(n.f);
+
+  // 5. Edited.
+  for (const { olds: allOlds, news: allNews, oldAt, newAt } of changed) {
+    const [olds, news] = [allOlds.filter(isOpenBad), allNews.filter(isOpenBad)];
+    if (olds.length === 0 || news.length === 0) continue;
+    const claims = new Map();
+    const claimed = (unit, others, rivals) => {
+      if (!claims.has(unit)) claims.set(unit, claimsOn(unit, others, rivals));
+      return claims.get(unit);
     };
-    for (const [old, unit] of pairInOrder(olds, news, likeness)) pair(old, unit);
+    const isEdited = (old, unit) => {
+      if (!hasRuleOf(unit, old)) return 0;
+      const kept = keptIn(old, unit);
+      if (!isPlaceOf(old, unit) && !(old.kind === "tag" && unit.kind === "tag" && kept.all.length > 0) && old.kind !== "comment") return 0;
+      if (claimed(old, newAt, oldAt).some((x) => keepsMore(x.kept, kept)) || claimed(unit, oldAt, newAt).some((x) => keepsMore(x.kept, kept))) return 0;
+      return 1 + Math.min(kept.telling.length * 10 + kept.all.length, 999) / 1e6;
+    };
+    for (const [old, unit] of pairInOrder(olds, news, isEdited, tick)) pair(old, unit);
   }
 
   if (added.size > 0 && was.some(({ units }) => units.some((u) => u.findings.some((o) => !o.used)))) {
     const countOf = (files) => files.flatMap(({ units }) => units.map(idOf)).reduce((all, id) => all.set(id, (all.get(id) ?? 0) + 1), new Map());
     const [had, has] = [countOf(was), countOf(now)];
     const isReorder = had.size === has.size && [...had].every(([id, n]) => has.get(id) === n);
-    const others = [...added].filter((f) => isReorder || /\bat line \d/.test(f.message));
+    const others = new Set([...added].filter((f) => isReorder || /\bat line \d/.test(f.message)));
     const isThere = (unit) => (has.get(idOf(unit)) ?? 0) > 0 && has.get(idOf(unit)) <= (had.get(idOf(unit)) ?? 0);
-    const left = was.flatMap(({ units }) => units.filter((u) => isBad(u) && isThere(u)).flatMap((u) => u.findings));
+    const left = was.flatMap(({ units }) => units.filter((u) => isBad(u) && isThere(u)).flatMap((u) => u.findings.filter((x) => !x.selectors)));
     for (const unit of now.flatMap(({ units }) => units.filter((u) => isBad(u) && isThere(u)))) {
-      for (const n of unit.findings.filter(({ f }) => others.includes(f))) {
+      for (const n of unit.findings.filter(({ f, selectors }) => !selectors && others.has(f))) {
         const o = left.find((x) => continues(x, n) && shapeOf(x.f) === shapeOf(n.f));
         if (!o) continue;
         o.used = true;
