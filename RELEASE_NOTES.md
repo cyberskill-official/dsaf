@@ -15,7 +15,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf tokens` also checks single `duration`, `cubicBezier`, `number` and `fontFamily` tokens, and the range of color components.
 - `DESIGN.md` audit, export and Figma diff agree on what is a token: a role named `title`, `label` or `type` is a color again, and a role beside `$value` is reported as an invalid color and not exported. An export, in every format, leaves out values that are not valid or not resolved, names each one on stderr and exits `1` (MCP: `skipped`).
 - `dsaf fix` no longer writes `lang="en"`. Pass `--lang <tag>` to set the page language; without it, a missing `lang` is listed as manual.
-- `dsaf fix` replaces `transition: all` (and Tailwind `transition-all`) only when the project shows every property that can change on the element: each state rule that can match it, and whatever it inherits from the elements above it. Everything else is listed as manual, which is most cases in a larger project.
+- `dsaf fix` replaces `transition: all` (and Tailwind `transition-all`) only when the project shows every property that can change on the element: each state rule that can match it, and whatever it inherits from the elements above it. A rule is left out only when the markup shows its class on other elements and no script sets it; a class that no markup shows, a selector with `#{…}` or `@{…}`, and a rule in a mixin or placeholder make the finding manual, with the reason. That is most cases in a larger project.
 - `dsaf fix` no longer changes `100vw` or `w-screen`. Whether `100%` is right depends on the ancestors of the box, so the finding is listed for a person to fix, with advice, when it is at Floor in the active profile or named with `--rule`.
 - `dsaf fix` lists a focus outline reset that it cannot repair, instead of adding a rule on every run. It does not replace colors in `:export` and `:import` blocks, or with tokens defined only in a Vue `<style scoped>` or under `html` in a Svelte style block.
 - `dsaf fix --apply` finishes the other files when one cannot be written, lists it in `filesNotWritten` and exits `3` (was `2`).
@@ -206,6 +206,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - With `--changed-lines`, a finding that the pull request moves keeps its baseline entry when an identical, never accepted finding exists elsewhere.
 - Text, Markdown, HTML and dense output say how many baseline entries were not judged and how many are waived.
 - `hook check --json` lists all files it left out, not the first 200. Token reports name the files they left out (`leftOut`), the profile and the config.
+- Rules inside Sass `@at-root` and `@nest` are read with the selector that is written, not with that of the rule around them.
 
 ## v2026.12.15 (2026-12-19)
 
