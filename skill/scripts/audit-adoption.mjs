@@ -36,6 +36,7 @@ import {
   parseRuleSet,
   vendoredFilesSection,
   writeValidatedOutputFile,
+  noticeUnknownConfigIds,
 } from "./ci-report.mjs";
 import {
   findBalancedDelimEndSimple,
@@ -4366,6 +4367,7 @@ function main() {
       fallbackDir: realRootDir,
     });
     assertFlagsRespectLocks(cfg, { profile: values.profile, ruleSet: values["rule-set"], maxFileSize: reqMaxBytes, gateVendored: values["gate-vendored"] || undefined }, "cli");
+    noticeUnknownConfigIds(cfg);
     syncCustomRules(cfg);
     const waiverCustomRules = collectWaiverCustomRules([cfgBaseDir, realRootDir], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};

@@ -28,7 +28,7 @@ import {
   resolveSafeBrandDesignMd,
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
-import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, parseTargetTimeout, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
+import { noticeUnknownConfigIds, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, parseTargetTimeout, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { colorKit, withColorKit } from "./lib/color-kit.mjs";
@@ -14534,6 +14534,7 @@ async function main() {
     if (args.outFile) assertWritableOutputFile(args.outFile, "--out");
     if (args.screenshot) assertWritableOutputFile(args.screenshot, "--screenshot");
     policyConfig = loadEffectiveConfig(resolve(args.rootDir || "."), { configPath: args.config });
+    noticeUnknownConfigIds(policyConfig);
     externalVarPrefixes = policyConfig?.externalVarPrefixes || [];
     const validateWiringTarget = (rawTarget, label) => {
       if (!rawTarget) return;

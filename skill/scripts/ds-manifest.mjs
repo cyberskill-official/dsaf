@@ -668,6 +668,7 @@ function resolveTargetRuleSet(absRoot, opts = {}) {
   if (customCfg === undefined) {
     try {
       customCfg = loadConfig(absRoot);
+      ciReport.noticeUnknownConfigIds(customCfg);
     } catch {
       customCfg = null;
     }

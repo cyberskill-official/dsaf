@@ -77,6 +77,7 @@ import {
   parseSarifMaxResults,
   portableTargetPath,
   EXIT_CODES_HELP,
+  noticeUnknownConfigIds,
 } from "./ci-report.mjs";
 import {
   blankCssCustomPropDeclsPreservingLines,
@@ -29667,6 +29668,7 @@ export function runHookStdin(rawStdin, options = {}) {
       } else if (filePath || payloadCwd) {
         cfg = loadEffectiveConfig(cfgLookupDir, { fallbackDir: cfgFallbackDir });
       }
+      noticeUnknownConfigIds(cfg);
     }
     assertFlagsRespectLocks(cfg, { profile: options.profile, ruleSet: reqStdinRuleSet, maxFileSize: options.maxFileBytes, gateVendored: options.gateVendored }, "cli");
   } catch (err) {
@@ -32565,6 +32567,7 @@ function main() {
   let loadedWaivers = null;
   try {
     cfg = loadEffectiveConfig(absTarget, { configPath: flags.configPath });
+    noticeUnknownConfigIds(cfg);
     if (flags.unanalysedFlagClash) throw new Error("--fail-on-unanalysed and --no-fail-on-unanalysed are opposites: pass one of them.");
     assertFlagsRespectLocks(cfg, flags, "cli");
     const explicitProfile = flags.profile;

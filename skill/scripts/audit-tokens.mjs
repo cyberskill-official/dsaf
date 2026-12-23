@@ -61,6 +61,7 @@ import {
   isDirectCliEntry,
   vendoredFilesSection,
   writeValidatedOutputFile,
+  noticeUnknownConfigIds,
 } from "./ci-report.mjs";
 import {
   blankCssCustomPropDeclsPreservingLines,
@@ -15032,6 +15033,7 @@ function main() {
       configPath: values.config !== undefined ? resolve(values.config) : null,
       fallbackDir: realTargetRoot,
     });
+    noticeUnknownConfigIds(cfg);
     const waiverCustomRules = collectWaiverCustomRules([configTarget, realTargetRoot], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     syncCustomRules(cfg);

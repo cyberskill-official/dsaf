@@ -24,7 +24,7 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { noticeUnknownConfigIds, agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { personaGroupsByRuleName } from "./rule-registry.mjs";
@@ -2794,6 +2794,7 @@ function main() {
         ? resolveScopedDir(cliTargetAbs, values.scope).scopedDir
         : cliTargetAbs;
     cliConfig = loadEffectiveConfig(cfgLookupDir, { configPath: values.config, fallbackDir: cliTargetAbs });
+    noticeUnknownConfigIds(cliConfig);
     syncCustomRules(cliConfig ?? null);
     const waiverCustomRules = collectWaiverCustomRules([cfgLookupDir, cliTargetAbs], cliConfig?.customRules);
     const cliWaiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};

@@ -33,6 +33,7 @@ import {
   loadWaivers,
   parseRuleSet,
   writeValidatedOutputFile,
+  noticeUnknownConfigIds,
 } from "./ci-report.mjs";
 import {
   cleanStyleBlockTextPreservingLines,
@@ -5663,6 +5664,7 @@ async function runCli() {
       throw new Error(`Invalid --config value '${values.config}'.`);
     }
     const cfg = loadEffectiveConfig(absCliTarget, values.config !== undefined ? { configPath: resolve(values.config) } : undefined);
+    noticeUnknownConfigIds(cfg);
     let reqMaxFileBytes;
     if (values["max-file-size"] !== undefined) {
       if (!/^\d+$/.test(values["max-file-size"].trim())) {

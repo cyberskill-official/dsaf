@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { collectWaiverCustomRules, DEFAULT_GATE_PROFILE, isDirectCliEntry, loadWaivers, waiverEntryRejection, waiverToday } from "./ci-report.mjs";
+import { collectWaiverCustomRules, DEFAULT_GATE_PROFILE, isDirectCliEntry, loadWaivers, noticeUnknownConfigIds, waiverEntryRejection, waiverToday } from "./ci-report.mjs";
 import { loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -30,6 +30,7 @@ export function listWaivers(target = ".", { days = 30, today = waiverToday(), ex
     throw new Error(`Invalid --days '${escCtl(days)}'. Expected a whole number between 0 and ${MAX_WAIVER_LIST_DAYS}.`);
   }
   const cfg = config !== undefined ? config : loadEffectiveConfig(target);
+  noticeUnknownConfigIds(cfg);
   syncCustomRules(cfg ?? null);
   const waiverCustomRules = collectWaiverCustomRules([target], cfg?.customRules);
   const loaded = loadWaivers(target, waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {});

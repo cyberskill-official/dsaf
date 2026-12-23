@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } fr
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, isUnjudgedSkip, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, isUnjudgedSkip, parseRuleSet, splitConfigNotices, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
@@ -1571,6 +1571,8 @@ async function main() {
         if (pipeRes.error) {
           throw Object.assign(new Error(`audit-pipeline failed: ${pipeRes.error.message}`), { exitCode: 3 });
         }
+        const [configNotices, pipeStderr] = splitConfigNotices(pipeRes.stderr);
+        for (const line of configNotices) console.error(line);
         try {
           findingsInput = JSON.parse((pipeRes.stdout || "").replace(/^\uFEFF/, ""));
         } catch (err) {
@@ -1580,7 +1582,7 @@ async function main() {
         }
         // Exit 3 with a report is an incomplete run (handled below, from the report's files block, as for exit 1).
         if (![0, 1].includes(pipeRes.status) && !(pipeRes.status === 3 && isPlainObject(findingsInput?.files))) {
-          const reason = String(pipeRes.stderr || "").trim() || findingsInput?.error?.message || (pipeRes.signal ? `ended by ${pipeRes.signal}` : `exit ${pipeRes.status}`);
+          const reason = pipeStderr || findingsInput?.error?.message || (pipeRes.signal ? `ended by ${pipeRes.signal}` : `exit ${pipeRes.status}`);
           throw Object.assign(new Error(`audit-pipeline failed: ${reason}`), { exitCode: pipeRes.status === 2 ? 2 : 3 });
         }
       }

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, assertFlagsRespectLocks, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, programPath, ruleHeldByLock, ruleIsNewerThan, runSafeGit, waiverEntryRejection } from "./ci-report.mjs";
+import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, assertFlagsRespectLocks, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, programPath, ruleHeldByLock, ruleIsNewerThan, runSafeGit, splitConfigNotices, unknownConfigIdNotices, waiverEntryRejection } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
 import { blankCssCustomPropDeclsPreservingLines, blankStyledTemplateCustomPropsPreservingLines, canStartJsTemplateLiteral, classifyOpenMarkupEnd, cleanStyleBlockTextPreservingLines, computeJsOuterStringSpans, computeMarkupJsOuterStringSpans, endsWithGenericTaggedTemplate, extractDangerouslySetInnerHtmlExprSpans, extractImportantStyleSurfacePreservingLines, extractRealStyleBlocks, extractStyledAttrsStyleValueSpans, extractTwArbitraryBracket, findAstroFrontmatterEnd, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findHardcodedColorFunctions, findLineCommentStartOnLine, findScriptCloseRaw, findStyleCloseRaw, findStyleJsxSingleLineStringSpans, findSvelteStyleDirectives, findSvgBlockRanges, isCtrlParenAt, isNonCallHelperDecl, isTokenDefinitionHeader, isTokenizedColorFn, isTokenizedTwArbitraryColor, isValidJsObjKeyPos, isWsChar, maskCssQuotedStringsInTemplatePreservingLines, maskCssQuotedStringsPreservingLines, maskCssUrlsPreservingLines, maskedCharsStr, maskMarkupProsePreservingLines, maskProseAndDocStringsPreservingLines, maskRangePreservingLines, MAX_MARKUP_NEST_DEPTH, normalizeJsCssQuoteEscapesPreservingOffsets, normalizeJsCssQuoteEscapesWithMap, offsetToLineAndColumn, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, stripCommentsPreservingLines, stripCssCommentsInTemplatePreservingLines, stripRawCssCommentsPreservingLines, stripTokenBlocksPreservingLines, stripTrailingTsCastEnd, transformStyleJsxCssSpansPreservingJs, unwrapStaticJsPropKey } from "./lib/source-lexer.mjs";
@@ -8633,6 +8633,76 @@ export function runSelfTest({
     }
   });
 
+  // R14-release-16: a name in "locked" or "rules" that matches nothing is named on stderr, once per run; nothing else changes.
+  section("config-id-notices", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-config-notice-")));
+    try {
+      const put = (rel, value) => (mkdirSync(dirname(join(root, rel)), { recursive: true }), writeFileSync(join(root, rel), typeof value === "string" ? value : JSON.stringify(value)));
+      const org = join(root, "org", "dsaf.config.json");
+      const own = join(root, "dsaf.config.json");
+      const said = (parent, child = {}) => {
+        put("org/dsaf.config.json", parent);
+        put("dsaf.config.json", { extends: "./org", ...child });
+        return unknownConfigIdNotices(loadConfig(root)).map((l) => l.replace("dsaf: config notice: ", "").replace(org, "ORG").replace(own, "OWN"));
+      };
+      const line = (file, key, name, near) => `${file}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or config key" : ""} and has no effect${near ? `; did you mean "${near}"?` : ""}`;
+      const customRules = [{ id: "acme/no-old", message: "m", level: "warn", declaration: { property: "margin-left" } }];
+      for (const [name, near] of [
+        ["dsaf/a11y-imgae-alt", "dsaf/a11y-image-alt"], // typo
+        ["DSAF/A11y-Image-Alt", "dsaf/a11y-image-alt"], // case
+        ["a11y-image-alt", "dsaf/a11y-image-alt"], // prefix
+        ["Axe/region", "axe/region"],
+        ["acme/no-odl", "acme/no-old"],
+        ["acme/something-else", null],
+      ]) {
+        assert.deepEqual(said({ customRules, locked: [name] }), [line("ORG", "locked", name, near)], `R14-release-16: locked ${name}`);
+        assert.deepEqual(said({ customRules }, { rules: { [name]: "off" } }), [line("OWN", "rules", name, near)], `R14-release-16: rules ${name}`);
+      }
+      assert.deepEqual(said({ locked: ["profil"] }), [line("ORG", "locked", "profil", "profile")]);
+      assert.deepEqual(said({}, { rules: { profile: "off" } }), [line("OWN", "rules", "profile", null)], "R14-release-16: a config key is no rule");
+      assert.deepEqual(
+        said(
+          { customRules, rules: { "acme/no-old": "error" }, locked: ["profile", "customRules", "ignores", "acme/no-old", "dsaf/a11y-image-alt", "axe/not-known-here"] },
+          { rules: { "acme/no-old": "error", "dsaf/no-100vw": "off", "axe/region": "warn" }, locked: ["acme/no-old"] }
+        ),
+        [],
+        "R14-release-16: a correct config, with a custom rule of the parent and axe ids, says nothing"
+      );
+      assert.deepEqual(unknownConfigIdNotices(null), []);
+      assert.deepEqual(splitConfigNotices("a\ndsaf: config notice: x\nb\n"), [["dsaf: config notice: x"], "a\nb"]);
+
+      // Every command that loads the config: one line, with the same stdout and exit code as without the name.
+      const dir = join(root, "app");
+      put("app/a.html", '<img src="a.png">\n');
+      put("app/b.css", ".a { color: #f00; }\n");
+      put("app/.dsaf/waivers.json", { waivers: [] });
+      const here = dirname(fileURLToPath(CI_REPORT_MODULE_URL));
+      const run = (rules, [script, ...args], input) => {
+        put("app/dsaf.config.json", { rules });
+        const res = spawnSync(process.execPath, [join(here, script), ...args], { cwd: dir, encoding: "utf8", input, env: { ...process.env, DSAF_OFFLINE: "1", SOURCE_DATE_EPOCH: "1700000000" } });
+        return { out: [res.status, res.stdout.replace(/"hash": ?"[0-9a-f]+"/g, "HASH")], notices: res.stderr.split("\n").filter((l) => l.startsWith("dsaf: config notice: ")).length };
+      };
+      const payload = JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Write", cwd: dir, tool_input: { file_path: join(dir, "a.html") } });
+      for (const [args, input, sameOut = true] of [
+        [["audit-pipeline.mjs", dir, "--json", "--jobs", "2"]],
+        [["dsaf-hook.mjs", "check", dir, "--json"]],
+        [["dsaf-hook.mjs", "stdin"], payload],
+        [["audit-tokens.mjs", dir, "--json"]],
+        [["audit-adoption.mjs", dir, "--json"]],
+        [["fix-floor.mjs", dir, "--dry-run"]],
+        [["waivers.mjs", "list", dir, "--json"]],
+        [["audit-diff.mjs", "write", dir, "--out", join(dir, "bl.json")]],
+        [["config.mjs", dir], undefined, false], // prints the config itself
+        [["doctor.mjs", dir, "--json"], undefined, false], // times and policy lines
+      ]) {
+        const [clean, typo] = [run({ "dsaf/no-100vw": "warn" }, args, input), run({ "dsaf/no-100vw": "warn", "dsaf/no-100wv": "warn" }, args, input)];
+        assert.deepEqual([clean.notices, typo.notices], [0, 1], `R14-release-16: ${args.slice(0, 2).join(" ")}`);
+        assert.deepEqual(sameOut ? typo.out : typo.out[0], sameOut ? clean.out : clean.out[0], `R14-release-16: ${args[0]} stdout and exit code`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   section("locks-and-sarif", () => {
     // C-12 / C-13 / C-14 / C-29: lock propagation, uppercase ruleIds, data: URI encoding, col/empty-code/ERR_INVALID_ARG_VALUE
     {

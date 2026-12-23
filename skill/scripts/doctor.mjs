@@ -23,7 +23,7 @@ import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { noticeUnknownConfigIds, applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { checkTarget, CODEX_TRUST_NOTE, decodeSourceBytes, discoverExternalDsCss, keptHookCommand, readDsafHooks } from "./dsaf-hook.mjs";
@@ -1755,6 +1755,7 @@ export function runDoctor(targetDir = ".", options = {}) {
           configPath: explicitConfigPath,
           fallbackDir: root,
         });
+  noticeUnknownConfigIds(cfg);
   syncCustomRules(cfg ?? null);
   let waivers = null;
   let waiversError = null;

@@ -535,6 +535,19 @@ export function loadConfig(startDir, opts = {}) {
   return loaded;
 }
 
+/** The names that `locked` takes besides rule ids. */
+export const LOCK_KEYS = ["profile", "customRules", ...LOCKABLE_KEYS];
+export const isConfigKey = (name) => KEYS.includes(name);
+
+/** The files of a loaded config whose own `locked` or `rules` holds `name`. */
+export function configFilesNaming(config, key, name) {
+  const files =
+    key === "locked"
+      ? lockSourcesOf(config)?.[name] || []
+      : (config.sources || []).filter((file) => Object.prototype.hasOwnProperty.call(readOne(file).rules || {}, name));
+  return files.length > 0 ? files : [config.path || INLINE_LOCK_SOURCE];
+}
+
 /** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
 export function loadEffectiveConfig(startDir, opts = {}) {
   const { configPath = null, containInRepo = false, fallbackDir = null } = opts ?? {};
@@ -1677,6 +1690,8 @@ if (isDirectCliEntry(import.meta.url)) {
   try {
     const cfg = loadConfig(positionals[0] || ".");
     console.log(JSON.stringify(cfg, null, 2));
+    // The rule catalog is loaded only when there is a name to look up.
+    if (cfg && (cfg.locked.length > 0 || Object.keys(cfg.rules).length > 0)) import("./ci-report.mjs").then((m) => m.noticeUnknownConfigIds(cfg));
   } catch (err) {
     emitErrorJsonAndExit(2, safeErr(err), argv);
   }

@@ -15,7 +15,7 @@ import { isMainThread } from "node:worker_threads";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { attachCustomCatalog, buildCatalog, catalogEntryOf, customCatalogEntryOf } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher, isAncestorBase, loadConfig, lockSourcesOf } from "./config.mjs";
+import { applyConfigRules, configFilesNaming, ignoreMatcher, isAncestorBase, isConfigKey, loadConfig, LOCK_KEYS, lockSourcesOf } from "./config.mjs";
 import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, writeFileAtomicSafe, slashPath } from "./lib/fs-safe.mjs";
 import { advanceTemplateEscapeInsideQuote, advanceTemplateEscapeOutsideQuote, computeJsOuterStringSpans, extractStyledAttrsStyleValueSpans, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findRawNonJsxStyleSpans, findStyleJsxCssStringSpans, findStyleJsxTemplateRanges, findTemplateBlockCommentEnd, findTemplateLineCommentEnd, hasJsxScriptTag, hasSortedSpanAt, htmlCommentCloseAt, isCtrlParenAt, isNonCallHelperDecl, isNonJsxTypeScriptPath, isTemplateCssLineCommentStart, isValidJsObjKeyPos, markupFileOptions, maskRangePreservingLines, mergeSortedSpans, normalizeJsCssQuoteEscapesWithMap, offsetToLine, quotedEscLen, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, skipTemplateCssUnquotedUrl, skipTsGenericArgsInSrc, stripCommentsPreservingLines, TEMPLATE_TAG_RE, templateCommentSpans } from "./lib/source-lexer.mjs";
 import { escCtl } from "./term-safe.mjs";
@@ -3261,6 +3261,63 @@ const WAIVER_KEYS = ["rule", "files", "file", "snippetHash", "reason", "owner", 
 
 /** Longest a Floor waiver may run: its `expires` is at most this many days after today. */
 export const MAX_FLOOR_WAIVER_DAYS = 365;
+
+const CONFIG_NOTICE = "dsaf: config notice: ";
+
+/** Edit distance of two short names (insert, delete, replace). */
+function editDistance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next.push(Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)));
+    row = next;
+  }
+  return row[b.length];
+}
+
+/**
+ * One line per name in `locked` or `rules` of a loaded config that matches no rule, no custom rule and (for `locked`) no
+ * config key, so that it has no effect. `axe/` ids are left alone: the rules belong to the installed axe-core. No rule id
+ * was ever removed or renamed; an id that is one day needs its successor here.
+ */
+export function unknownConfigIdNotices(config) {
+  const out = [];
+  if (!config) return out;
+  const isRule = (id) => Object.prototype.hasOwnProperty.call(RULE_CATALOG, id) || isCustomRuleOf(id, config) || id.startsWith("axe/");
+  for (const [key, names] of [["locked", config.locked || []], ["rules", Object.keys(config.rules || {})]]) {
+    for (const name of names) {
+      if (isRule(name) || (key === "locked" && isConfigKey(name))) continue;
+      const norm = normalizeRuleId(name);
+      const candidates = [
+        ...[...Object.keys(RULE_CATALOG), ...(config.customRules || []).map((r) => r.id)].map((id) => [id, editDistance(norm, id)]),
+        ...(key === "locked" ? LOCK_KEYS.map((k) => [k, editDistance(name.toLowerCase(), k.toLowerCase())]) : []),
+      ];
+      const [near, distance] = isRule(norm) ? [norm, 0] : candidates.reduce((best, c) => (c[1] < best[1] ? c : best));
+      out.push(
+        `${CONFIG_NOTICE}${configFilesNaming(config, key, name).join(", ")}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or config key" : ""} and has no effect` +
+          (distance <= 3 ? `; did you mean "${near}"?` : "")
+      );
+    }
+  }
+  return out.map((line) => escCtl(line));
+}
+
+const configNoticesSaid = new Set();
+/** Print unknownConfigIdNotices on stderr: once per run, by the process the user started (not by its workers or child scripts). */
+export function noticeUnknownConfigIds(config) {
+  if (!isMainThread || process.execArgv.some((a) => a.includes("parent-watch.mjs"))) return;
+  for (const line of unknownConfigIdNotices(config)) {
+    if (configNoticesSaid.has(line)) continue;
+    configNoticesSaid.add(line);
+    process.stderr.write(`${line}\n`);
+  }
+}
+
+/** The stderr of a child DSAF command as [its config notices, the rest]: a parent that captures stderr passes the first on. */
+export function splitConfigNotices(stderr) {
+  const lines = String(stderr || "").split("\n");
+  return [lines.filter((l) => l.startsWith(CONFIG_NOTICE)), lines.filter((l) => !l.startsWith(CONFIG_NOTICE)).join("\n").trim()];
+}
 
 let waiverClockNoted = false;
 /**
