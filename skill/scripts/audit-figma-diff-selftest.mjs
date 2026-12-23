@@ -6788,6 +6788,30 @@ spacing:
       }
     }
 
+    // R14-tokens-61: Figma has a line height in px and an opacity from 0 to 100, both as plain numbers.
+    {
+      const [figmaFile, cssFile] = [join(scratch, "r14-61.json"), join(scratch, "r14-61.css")];
+      for (const [key, figma, css, isSame] of [
+        ["line-height/body", 24, "24px", true],
+        ["line-height/body", 24, "1.5rem", true],
+        ["line-height/body", 24, "28px", false],
+        ["line-height/body", 24, "1.5", false],
+        ["line-height/body", 24, "1.5em", false],
+        ["line-height/body", 1.5, "1.5", true],
+        ["line-height/body", 1.5, "1.5px", false],
+        ["opacity/half", 50, "0.5", true],
+        ["opacity/half", 50, "50%", true],
+        ["opacity/half", 0.5, "0.5", true],
+        ["opacity/half", 50, "0.6", false],
+        ["opacity/half", 100, "1", true],
+      ]) {
+        writeFileSync(figmaFile, JSON.stringify({ [key]: figma }));
+        writeFileSync(cssFile, `:root { --${key.replace("/", "-")}: ${css}; }`);
+        const { summary } = compareVertices({ figmaPath: figmaFile, tokensArg: cssFile });
+        assert.deepEqual([summary.matchedCount, summary.valueDriftCount], isSame ? [1, 0] : [0, 1], `R14-tokens-61: ${key} ${figma} and ${css}`);
+      }
+    }
+
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");
     return 0;
   } finally {

@@ -1228,6 +1228,22 @@ function extractComparableCompositeObj(raw, norm) {
   return tryParseObj(raw) || tryParseObj(norm);
 }
 
+/** What a Figma number means for a token of this name, where the code has another unit or scale. */
+const figmaScaleOf = (key) => /(?:^|[._-])(?:(line[-._]?height)|(opacity))(?:$|[._-])/i.exec(key)?.slice(1).findIndex(Boolean) ?? -1;
+/**
+ * A Figma line height is in pixels, next to `24px` or `1.5rem`; below 4 it is a ratio. A Figma opacity goes from 0 to 100, next to
+ * `0.5` or `50%`. `scale` is what figmaScaleOf gave.
+ */
+function isSameFigmaNumber(figma, code, scale) {
+  if (scale === -1 || !/^(?:\d+\.?\d*|\.\d+)$/.test(figma)) return false;
+  const n = Number(figma);
+  if (scale === 0) return n >= 4 && /^[\d.]+(?:px|rem)$/i.test(code) && Math.abs(parseLengthPx(code) - n) <= 0.05;
+  const m = /^([\d.]+)(%?)$/.exec(code);
+  if (!m) return false;
+  const value = Number(m[1]) / (m[2] ? 100 : 1);
+  return (n >= 1 && Math.abs(value - n / 100) <= 1e-6) || Math.abs(value - n) <= 1e-6;
+}
+
 export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (fVal === dVal) return true;
   if (fVal == null || dVal == null) return false;
@@ -1260,6 +1276,7 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
         const aSub = compA[k];
         const bSub = compB[k];
         const subAllowWeight = isFontWeightKeyName(k) || isFontWeightKeyName(normalizeKey(k));
+        if (options?.figmaScale !== undefined) options = { ...options, figmaScale: figmaScaleOf(normalizeKey(k)) };
         if (NON_LENGTH_TOKEN_KEY_RE.test(k) || NON_LENGTH_TOKEN_KEY_RE.test(normalizeKey(k))) {
           return valuesMatch(aSub, bSub, mode, {
             ...options,
@@ -1326,6 +1343,7 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (pxA !== null && pxB !== null && (bothHaveUnits || eitherZero || numericInput) && Math.abs(pxA - pxB) <= 0.05) {
     return true;
   }
+  if (options?.figmaScale !== undefined && isSameFigmaNumber(normTrimA, normTrimB, options.figmaScale)) return true;
   if (allowFontWeightCoercion) {
     const rawWeightA =
       typeof fVal === "string" || typeof fVal === "number" ? normalizeWeightOrFont(String(fVal)) : normalizeWeightOrFont(normA);
@@ -6817,6 +6835,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     allowUnitlessLength: isNumericLengthKey(figma.variables, fKey) || isNumericLengthKey(defined, definedKey),
     disallowNumericLength: isNonLengthKey(figma.variables, fKey) || isNonLengthKey(defined, definedKey),
     allowFontWeightCoercion: isFontWeightKey(figma.variables, fKey) || isFontWeightKey(defined, definedKey),
+    figmaScale: Math.max(figmaScaleOf(fKey), figmaScaleOf(definedKey)),
   });
   const resolveEqualBase = (fKey, fVal) => {
     const baseKey = baseKeyOf(fKey);

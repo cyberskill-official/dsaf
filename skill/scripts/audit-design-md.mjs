@@ -3535,7 +3535,7 @@ function dtcgTokenOf(v, kind = "size") {
   return { $type: dtcgDimensionValueProblem(text) === null ? "dimension" : "string", $value: text };
 }
 
-function buildDesignMdExportObj(parsed) {
+function buildDesignMdExportObj(parsed, sameName = []) {
   const buckets = buildModeColorEntries(parsed.colors, parsed.keyLineMap);
   const lightBucket = buckets.find((b) => b.mode === "light") || buckets.find((b) => b.mode === "default");
   const darkBucket = buckets.find((b) => b.mode === "dark") || null;
@@ -3555,6 +3555,7 @@ function buildDesignMdExportObj(parsed) {
       cur = cur[s];
     }
     const leaf = segs[segs.length - 1];
+    if (leaf && hasOwn(cur, leaf)) sameName.push(segs.join("."));
     if (leaf) cur[leaf] = val;
   };
 
@@ -3611,7 +3612,10 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
   return exportDesignMdDetailed(targetPathOrMarkdown, format, opts).content;
 }
 
-/** `exportDesignMd` as `{ content, skipped }`, where `skipped` lists each value left out as `{ path, value, reason }`. */
+/**
+ * `exportDesignMd` as `{ content, skipped, sameName }`: `skipped` lists each value left out as `{ path, value, reason }`, and
+ * `sameName` the names in this format that more than one key gives.
+ */
 export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", opts = {}) {
   const effFormat = format === undefined || format === null ? "dtcg" : format;
   const cleanFmt = String(effFormat).trim().toLowerCase();
@@ -3624,8 +3628,10 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
   const parsed = parseDesignMd(rawText);
   const skipped = [...listUnexportedColors(parsed, rawText), ...listUnexportedLeaves(parsed)];
 
+  const sameName = [];
+
   if (cleanFmt === "dtcg") {
-    return { content: JSON.stringify(buildDesignMdExportObj(parsed), null, 2) + "\n", skipped };
+    return { content: JSON.stringify(buildDesignMdExportObj(parsed, sameName), null, 2) + "\n", skipped, sameName };
   }
 
   const buckets = buildModeColorEntries(parsed.colors, parsed.keyLineMap);
@@ -3680,6 +3686,11 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
       return `  ${varName}: ${cssVal(value)};`;
     });
 
+  for (const lines of [[...lightColorLines, ...spacingLines, ...radiusLines, ...typoLines], darkColorLines]) {
+    const names = new Set();
+    for (const name of lines.map((line) => line.slice(2, line.indexOf(":")))) names.has(name) ? sameName.push(name) : names.add(name);
+  }
+
   if (cleanFmt === "css") {
     const out = [
       `/* Generated from DESIGN.md by DSAF v${DESIGN_MD_VERSION} */`,
@@ -3693,7 +3704,7 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
     if (darkColorLines.length > 0) {
       out.push("", '[data-theme="dark"], .dark {', ...darkColorLines, "}");
     }
-    return { content: out.join("\n") + "\n", skipped };
+    return { content: out.join("\n") + "\n", skipped, sameName };
   }
 
   // tailwind-v4
@@ -3709,7 +3720,7 @@ export function exportDesignMdDetailed(targetPathOrMarkdown, format = "dtcg", op
   if (darkColorLines.length > 0) {
     out.push("", '[data-theme="dark"], .dark {', ...darkColorLines, "}");
   }
-  return { content: out.join("\n") + "\n", skipped };
+  return { content: out.join("\n") + "\n", skipped, sameName };
 }
 
 /**
@@ -3861,12 +3872,13 @@ function main() {
         if (values.out !== undefined) {
           assertWritableOutputFile(values.out, "--out", { rootDir });
         }
-        const { content: outText, skipped } = exportDesignMdDetailed(positionals[0], values.format ?? "dtcg", { containmentRoot: rootDir });
+        const { content: outText, skipped, sameName } = exportDesignMdDetailed(positionals[0], values.format ?? "dtcg", { containmentRoot: rootDir });
         if (values.out) {
           writeValidatedOutputFile(values.out, outText, { label: "--out", rootDir });
         } else {
           process.stdout.write(outText);
         }
+        if (sameName.length > 0) console.error(`Note: more than one key gives this name, and the last one counts: ${[...new Set(sameName)].map((n) => escCtl(n)).join(", ")}.`);
         for (const sk of skipped) console.error(`Error: not exported: ${escCtl(sk.path)} = ${escCtl(sk.value)} (${escCtl(sk.reason)}).`);
         process.exit(skipped.length > 0 ? 1 : 0);
       } catch (err) {

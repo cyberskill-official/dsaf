@@ -95,6 +95,7 @@ import {
   maskTailwindQuotedContentPreservingLines,
   HOVER_GUARD,
   normalizeCssSelectorCase,
+  parseA11yTagAttributes,
   stripHoverGuard,
   scanTwTokensWithOffsets,
   scanUiContent,
@@ -473,7 +474,7 @@ const UNTRANSITIONED_PROP_RE = /^(?:-(?:webkit|moz|ms)-)?(?:transition|animation
 // What usually changes in a state. Always part of the list, because a script or a page can add a state that no rule shows.
 const USUAL_STATE_PROPS = ["color", "background-color", "border-color", "box-shadow", "opacity", "transform"];
 // What Tailwind's `transition` utility animates.
-const TW_DEFAULT_PROPS = new Set([...USUAL_STATE_PROPS, "background", "text-decoration-color", "fill", "stroke", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
+const TW_DEFAULT_PROPS = new Set([...USUAL_STATE_PROPS, "background", "text-decoration", "text-decoration-color", "fill", "stroke", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
 
 const DSAF_RING_RE = /outline: 2px solid (?:currentColor|var\(--focus, currentColor\))(?: !important)?; outline-offset: 2px;?/;
 const isDsafRing = (body) => DSAF_RING_RE.test(body) && !body.replace(DSAF_RING_RE, "").trim();
@@ -506,10 +507,14 @@ const SIMPLE_SELECTOR_RE = new RegExp(String.raw`[.#]${CSS_NAME_SRC}|\[\s*${CSS_
 /**
  * What the last compound of a selector branch asks of its element: `simples` (`.card`, `#nav`, `[aria-expanded]` without
  * its value, `button`), `any` (for each `:is()`, `:where()` and the like its alternatives, of which one must hold) and
- * the pseudo-element. Other pseudo-classes, `:not()` too, are left out: the element may match them or not.
+ * the pseudo-element. `:root` is `html`, and `:host` a name of its own. Other pseudo-classes, `:not()` too, are left out: the
+ * element may match them or not.
  */
 function selectorSubject(branch) {
-  const subject = extractSubjectSelector(branch.trim());
+  // `::slotted(.a)` and `:deep(.a)` name another element than what stands before them, and `::part(a)` one with that attribute.
+  const subject = extractSubjectSelector(branch.trim())
+    .replace(/^[^(]*?::?(?:v-)?(?:slotted|deep)\(/i, ":is(")
+    .replace(/^[^(]*::part\([^()]*\)/i, "[part]");
   const pseudoElement = (subject.match(PSEUDO_ELEMENT_RE) || []).join("").replace(/^:(?!:)/, "::");
   const text = subject.replace(PSEUDO_ELEMENT_RE, "");
   const [simples, any] = [[], []];
@@ -519,6 +524,8 @@ function selectorSubject(branch) {
     at = m ? SIMPLE_SELECTOR_RE.lastIndex : at + 1;
     if (!m) continue;
     if (m[1]) {
+      if (/^(?:root|active-view-transition(?:-type)?)$/i.test(m[1])) simples.push("html");
+      if (/^host(?:-context)?$/i.test(m[1])) simples.push(":host");
       const close = text[at] === "(" ? findBalancedDelimEndSimple(text, at, "(", ")") : -1;
       if (close !== -1 && /^(?:is|where|matches|-webkit-any|-moz-any|global|local|deep|slotted|host)$/i.test(m[1])) any.push(splitTopLevelCommas(text.slice(at + 1, close)).map(selectorSubject));
       if (close !== -1) at = close + 1;
@@ -529,8 +536,18 @@ function selectorSubject(branch) {
 }
 
 const normSelector = (sel) => sel.trim().replace(/\s+/g, " ");
-/** The last compound of every branch of a rule's selector, with the branch itself. */
-const cssSubjectsOf = (blk) => splitTopLevelCommas(stripHoverGuard(blk.resolvedSelector || blk.selector || "")).map((branch) => ({ text: normSelector(branch), ...selectorSubject(branch) }));
+/** The last compound of every branch of a rule's selector, with the branch itself. `:scope` is what `@scope` says, or the root. */
+function cssSubjectsOf(blk) {
+  const scope = blk.conditions?.findLast((c) => /^@scope\b/i.test(c));
+  const open = scope ? scope.indexOf("(") : -1;
+  const scopeRoot = open !== -1 ? `:is${scope.slice(open, findBalancedDelimEndSimple(scope, open, "(", ")") + 1)}` : scope ? "" : ":root";
+  return splitTopLevelCommas(stripHoverGuard(blk.resolvedSelector || blk.selector || "")).map((branch) => ({ text: normSelector(branch), ...selectorSubject(branch.replace(/:scope(?![\w-])|&/gi, scopeRoot)) }));
+}
+
+// Blocks whose declarations are for no element: the exports of a CSS module, descriptors, the definition of a mixin. Another
+// at-rule outside of every rule (`@theme`, `@media` alone) has none for an element either.
+const NO_ELEMENT_BLOCK_RE = /^\s*(?::(?:export|import)\b|@(?:page|font-face|property|counter-style|font-palette-values|font-feature-values|view-transition|position-try|color-profile|(?:-\w+-)?viewport|mixin|function)\b)/i;
+const isElementBlock = (blk) => !blk.inKeyframes && !NO_ELEMENT_BLOCK_RE.test(blk.selector || "") && !/^\s*@(?!(?:at-root|nest)\b)/i.test(blk.resolvedSelector || blk.selector || "");
 
 // Pseudo-classes and attributes that do not change while a page is open. Every other one is a state.
 const STATIC_PSEUDO_RE = /^(?:root|host|host-context|is|where|not|matches|global|local|deep|slotted|-webkit-any|-moz-any|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|nth-.*|link|any-link|lang|dir|scope|defined|before|after|first-line|first-letter)$/i;
@@ -560,6 +577,12 @@ function matchOf(c, subject, el, css) {
   const known = (x) => subject.simples.includes(x) || el.has.has(x);
   for (const x of c.simples) {
     if (known(x)) continue;
+    if (x === "html" || x === ":host") {
+      // Only the root element and the host of a component; a custom element can be such a host.
+      if (!allSimples(subject).includes(x) && !(x === ":host" && [...subject.simples, ...el.has].some((n) => /^[a-z]\w*-/.test(n)))) return 0;
+      match = 1;
+      continue;
+    }
     if (isTagName(x) ? el.isSeen || subject.simples.some(isTagName) : el.isSeen && !css.canGet(x, el)) return 0;
     match = 1;
   }
@@ -585,6 +608,23 @@ const COLOR_HOLDER_RE = /^(?:border(?:-(?:top|right|bottom|left|block|inline)(?:
 /** True for the value of a custom property that can only be a color: `#fff`, `var(--red-500)`, `210 40% 98%`, `12 34 56`. */
 const isColorValue = (v) => Boolean(parseCssColorToRgba(v, null)) || /^(?:var|rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\([^]*\)$/i.test(v) || /^\d+(?:\.\d+)?(?:deg)?[\s,]+\d+(?:\.\d+)?%?[\s,]+\d+(?:\.\d+)?%?$/.test(v);
 
+const TIMING_PROP_RE = /^(?:-webkit-)?transition-(?:duration|delay|timing-function)$/;
+const TW_THEME_TIMINGS = { duration: "--transition-duration", delay: "--transition-delay", ease: "--ease" };
+/** The duration, delay or easing that a Tailwind class gives, as CSS. A name (`duration-slow`) is a variable of the theme. */
+function twTimingValue(tok) {
+  const core = splitTwTokenParts(tok).core.replace(/^!|!$/g, "");
+  const m = /^(?:(duration|delay|ease)-(.+)|\[(?:-webkit-)?transition-(?:duration|delay|timing-function):(.*)\])$/.exec(core);
+  if (!m) return /^transition(?:-|$)/.test(core) ? "var(--default-transition-duration) var(--default-transition-timing-function)" : "";
+  const value = m[3] ?? (/^[[(]/.test(m[2]) ? m[2].slice(1, -1) : `var(${TW_THEME_TIMINGS[m[1]]}-${m[2]})`);
+  return value.replaceAll("_", " ");
+}
+const VAR_NAME_RE = /--[\w-]+|[$@][\w-]+/g;
+/** True for a value with more than one part between commas, also in a fallback or in one of the variables `lists` that it uses. */
+const isTimingList = (value, lists) =>
+  splitTopLevelCommas(value).length > 1 ||
+  [...value.matchAll(VAR_NAME_RE)].some(([name]) => lists.has(name)) ||
+  [...value.matchAll(/\bvar(?=\()/g)].some((m) => splitTopLevelCommas(value.slice(m.index + 4, findBalancedDelimEndSimple(value, m.index + 3, "(", ")"))).length > 2);
+
 /**
  * The properties that change in the states of the elements of `subjects`, as `{ props }`, or `{ reason }` when it is not
  * proven what `transition: all` animates. Proven means: each rule of the project that can match the element in a state
@@ -604,7 +644,8 @@ function cssStateProps(subjects, css, own = null) {
   const fixedValues = new Set();
   // A state rule that may match one of the elements and changes a property that `isListed` does not know.
   const perhaps = [];
-  for (const subject of subjects) {
+  // Without a class that has rules, those of the tag or an attribute (`button:hover`) are still there.
+  for (const subject of subjects.length > 0 ? subjects : [{ text: "", simples: [], any: [], pseudoElement: "" }]) {
     const el = own || css.elementOf(subject);
     if (el.open) return { reason: `${el.open}, so what the transition animates is not known; ${BY_HAND}` };
     const applied = [];
@@ -631,7 +672,7 @@ function cssStateProps(subjects, css, own = null) {
       }
       if (!isState) applied.push(...[...body.matchAll(/@apply\s+([^;]*)/g)].flatMap((m) => m[1].split(/\s+/)));
     }
-    decls.push(...applied.map((t) => [twCoreProp(splitTwTokenParts(t).core), t]));
+    decls.push(...applied.map((t) => [twCoreProp(splitTwTokenParts(t).core), t]), ...[...el.style].map((d) => [d.slice(0, d.indexOf(":")), d.slice(d.indexOf(":") + 1)]));
     classes.push(...applied, ...(own ? [] : [...el.fixed, ...el.switched]));
     // Tailwind classes of the same element (`class="card hover:blur-sm"`), or of an `@apply` in its rules.
     if (!own) {
@@ -644,10 +685,8 @@ function cssStateProps(subjects, css, own = null) {
   }
   if (decls.some(([, v]) => /\ballow-discrete\b/.test(v)) || classes.some((t) => splitTwTokenParts(t).core === "transition-discrete")) return { reason: `allow-discrete also animates display and overlay, which no list of the usual properties contains; ${BY_HAND}` };
   // `transition-duration: .3s, 1s` goes over the property list in turn: with one name in it, only the first value counts.
-  const isList = (v) => splitTopLevelCommas(v).length > 1 || [...v.matchAll(/--[\w-]+/g)].some(([name]) => css.listVars().has(name));
-  const perProperty =
-    decls.find(([p, v]) => /^transition-(?:duration|delay|timing-function)$/.test(p) && isList(v))?.[0] ??
-    classes.find((t) => isList(/^(?:(?:duration|delay|ease)-(?:\[([^]*)\]|\(([^]*)\))|\[transition-(?:duration|delay|timing-function):([^]*)\])$/.exec(splitTwTokenParts(t).core)?.slice(1).find(Boolean) ?? ""));
+  const timings = [...decls.filter(([p]) => TIMING_PROP_RE.test(p)), ...classes.map((t) => [t, twTimingValue(t)])];
+  const perProperty = timings.find(([, value]) => isTimingList(value, css.listVars()))?.[0];
   if (perProperty) return { reason: `${perProperty} has more than one value, which would go to the listed properties in turn; ${BY_HAND}` };
   const layoutProp = [...props].find((p) => /^(?:width|height|top|left)$/.test(p));
   if (layoutProp) return { reason: `a state rule changes ${layoutProp}, which should not be animated; fix by hand` };
@@ -788,13 +827,13 @@ const STYLE_WRITER_RE = /\bclassList\b|\.className\b|\.style\b|\.animate\(|\.css
 const SIZE_STYLE_RE = /(?:^|[;\s])(?:max-|min-)?(?:width|height|top|left|right|bottom)\s*:|[{<]/;
 
 /**
- * The classes of one element of the markup: `{ fixed, switched, named, has, open }`. `has` holds all that a selector can
+ * The classes of one element of the markup: `{ fixed, switched, named, has, style, open }`. `has` holds all that a selector can
  * ask for: `.card`, `#nav`, `[aria-expanded]`, `button`. `named` holds every word of a class
  * expression that is not resolved, some of which are classes. `open` says why not all of them are known (an
  * expression that is not resolved, a component, a spread), or that something else sets the style of the element.
  */
 function elementClasses(node, isModule, scriptNames = new Set()) {
-  const el = { fixed: new Set(), switched: new Set(), named: new Set(), has: new Set([node.tag]), open: null, isSeen: true };
+  const el = { fixed: new Set(), switched: new Set(), named: new Set(), has: new Set([node.tag]), style: new Set(), open: null, isSeen: true };
   const isOpen = (why) => (el.open ??= why);
   const add = (names, text) => {
     if (!names) for (const w of text.match(/[\w-]+/g) || []) el.named.add(w);
@@ -822,6 +861,7 @@ function elementClasses(node, isModule, scriptNames = new Set()) {
     } else if (/^class[:.]./.test(name)) el.switched.add(a.rawName.replace(/^\[?class[:.]|\]$/g, ""));
     else if (name === "routerlinkactive") add(a.kind === "string" ? { fixed: [], switched: classWords(a.expr) } : null, a.expr);
     else if (/^(?:style|ngstyle)$/.test(name) ? a.kind !== "string" || a.isDynamic || SIZE_STYLE_RE.test(a.expr) : /^(?:style[:.]|x-transition)/.test(name)) isOpen("a style set at run time may change too");
+    else if (name === "style") for (const m of a.expr.matchAll(/(?:^|[;\s])([a-z-]+)\s*:([^;]*)/gi)) el.style.add(`${m[1].toLowerCase()}:${m[2]}`);
     else if (/^(?:ng-class|ng-style|ng-attr-class)$/.test(name)) isOpen("a style set at run time may change too");
     else if (/^(?:hx-)?on/.test(name) && STYLE_WRITER_RE.test(a.expr)) isOpen("a script changes the element");
     else if (/^(?:ref|this|x-ref)$/.test(name) && scriptNames.size > 0) isOpen("a script may change the element");
@@ -882,10 +922,17 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
   const scriptStyles = [];
   const seen = new Set();
   let unread = null;
+  // `$d: .1s, .4s` (Sass), `@d: .1s, .4s` (Less) and what a script or a style attribute gives to a custom property.
+  const variables = [];
+  const readCss = (css) => {
+    // The body of `@utility card` is that of the class.
+    blocks.push(...extractCssRuleBlocks(css.replace(/@utility(\s+)(?=[\w-]+\s*\{)/g, (m) => `${" ".repeat(m.length - 1)}.`)));
+    for (const m of css.matchAll(/(?<![\w-])([$@][\w-]+)\s*:([^;{}]*)/g)) variables.push([m[1], m[2]]);
+  };
   const read = (full, raw, rel) => {
     seen.add(full);
     if (/\.(?:css|scss|pcss|postcss|less)$/i.test(full)) {
-      blocks.push(...extractCssRuleBlocks(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true }))));
+      readCss(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true })));
       return;
     }
     const opts = markupFileOptions(full);
@@ -895,7 +942,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
       const chars = text.split("");
       for (const blk of extractRealStyleBlocks(text, null, opts)) {
         if (/\slang\s*=\s*["']?(?:sass|styl)/i.test(raw.slice(blk.openStart, blk.openEnd))) unread ??= `a <style> of ${rel} is not read`;
-        blocks.push(...extractCssRuleBlocks(blankCdo(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text)));
+        readCss(blankCdo(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text));
         maskRangePreservingLines(chars, blk.bodyStart, blk.bodyEnd);
       }
       text = chars.join("");
@@ -916,7 +963,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
       // The scan reports a file that cannot be read.
     }
   }
-  const entries = blocks.filter((b) => !b.inKeyframes).flatMap((block, order) => {
+  const entries = blocks.filter(isElementBlock).flatMap((block, order) => {
     const declared = memo(() => declaredCssProps(block.body));
     return cssSubjectsOf(block).map((subject) => ({ ...subject, block, order, get declared() { return declared(); } }));
   });
@@ -929,7 +976,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
     for (const lit of (m[1] ?? m[2]).matchAll(/["'`]([^"'`]*)["'`]/g)) for (const c of classWords(lit[1])) toggled.add(`.${c}`);
   }
   const elements = new Map();
-  const newElement = (isSeen) => ({ fixed: new Set(), switched: new Set(), has: new Set(), open: null, isSeen });
+  const newElement = (isSeen) => ({ fixed: new Set(), switched: new Set(), has: new Set(), style: new Set(), open: null, isSeen });
   const entry = (key) => elements.get(key) || elements.set(key, newElement(true)).get(key);
   // Also the classes of <html> and <body>, which are above every element.
   const switchable = new Set(toggled);
@@ -949,6 +996,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
         for (const c of el.fixed) known.fixed.add(c);
         for (const c of el.switched) known.switched.add(c);
         for (const x of el.has) known.has.add(x);
+        for (const d of el.style) known.style.add(d);
         known.open ??= el.open;
       }
     }
@@ -1000,11 +1048,16 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
     if (name === "open" && (el.has.has("details") || el.has.has("dialog"))) return true;
     return new RegExp(`["'\`]${name}["'\`]|\\.${name}\\s*=(?!=)${name.startsWith("data-") ? "|\\bdataset\\b" : ""}`).test(allScripts());
   };
+  const customProps = memo(() => [
+    ...entries.flatMap((e) => e.declared.custom.map(([name, value]) => ({ name, value, isState: e.isState }))),
+    // `@theme` and `@property` too: a value at rest.
+    ...blocks.filter((b) => !isElementBlock(b)).flatMap((b) => [...declaredCssProps(b.body).custom, ...(/^\s*@property\s/i.test(b.selector) ? [[b.selector.trim().split(/\s+/)[1], /initial-value\s*:([^;]*)/i.exec(b.body)?.[1] ?? ""]] : [])].map(([name, value]) => ({ name, value, isState: false }))),
+  ]);
   /** The custom properties that a state gives a value, with those that are made from them, each with "is a color". */
   const changedVars = memo(() => {
     const out = new Map();
     const add = (name, value) => out.set(name, out.get(name) !== false && isColorValue(value));
-    const custom = entries.flatMap((e) => e.declared.custom.map(([name, value]) => ({ name, value, isState: e.isState })));
+    const custom = customProps();
     const byState = new Set(custom.filter((c) => c.isState).map((c) => c.name));
     for (const c of custom) if (byState.has(c.name)) add(c.name, c.value);
     // Without a value at rest, the whole declaration that uses it starts to apply.
@@ -1016,13 +1069,22 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
     }
     return out;
   });
-  /** The custom properties with more than one value between commas (`--d: .2s, .3s`), also through another one. */
+  /** The variables with more than one value between commas (`--d: .2s, .3s`), also through another one. */
   const listVars = memo(() => {
-    const custom = entries.flatMap((e) => e.declared.custom);
-    const out = new Set(custom.filter(([, value]) => splitTopLevelCommas(value).length > 1).map(([name]) => name));
+    const all = [...customProps().map(({ name, value }) => [name, value]), ...variables];
+    for (const { text } of markup) {
+      // `style="--d: .1s, .4s"`, `[--d:.1s,.4s]`, `{ "--d": ".1s, .4s" }`.
+      for (const m of text.matchAll(/(--[\w-]+)["'`]?\s*[:=]\s*["'`{]*([^"'`;\]}\n]*)/g)) all.push([m[1], m[2]]);
+      // The theme of a `tailwind.config.js`.
+      for (const m of text.matchAll(/\btransition(Duration|Delay|TimingFunction)["']?\s*:\s*\{([^{}]*)\}/g)) {
+        const [theme, base] = { Duration: ["--transition-duration", "--default-transition-duration"], Delay: ["--transition-delay", ""], TimingFunction: ["--ease", "--default-transition-timing-function"] }[m[1]];
+        for (const e of m[2].matchAll(/["']?([\w.-]+)["']?\s*:\s*(["'`])((?:(?!\2)[^])*)\2/g)) all.push([e[1] === "DEFAULT" ? base : `${theme}-${e[1]}`, e[3]]);
+      }
+    }
+    const out = new Set();
     for (let size = -1; size !== out.size; ) {
       size = out.size;
-      for (const [name, value] of custom) if ([...value.matchAll(/--[\w-]+/g)].some((m) => out.has(m[0]))) out.add(name);
+      for (const [name, value] of all) if (isTimingList(value, out)) out.add(name);
     }
     return out;
   });
@@ -1057,6 +1119,7 @@ function readTargetCss(uiFiles, externalCssBlocks, maxFileBytes, target, planned
         fixed: new Set(known.flatMap((x) => [...x.fixed])),
         switched: new Set(known.flatMap((x) => [...x.switched])),
         has: new Set(known.flatMap((x) => [...x.has])),
+        style: new Set(known.flatMap((x) => [...x.style])),
         open: known.map((x) => x.open).find(Boolean) || null,
         isSeen: true,
       };
@@ -2582,315 +2645,6 @@ function guardHoverInCssBranch(br, escapeDoubleQuotes = false) {
   return { changed: offsets.length > 0, text: out, offsets };
 }
 
-function unwrapStaticAttrLiteral(expr) {
-  let e = String(expr || "").trim();
-  while (e.startsWith("(") && e.endsWith(")")) {
-    let depth = 0;
-    let q = null;
-    let closedAtEnd = true;
-    for (let i = 0; i < e.length; i++) {
-      const c = e[i];
-      if (q) {
-        if (c === "\\") {
-          i++;
-          continue;
-        }
-        if (c === q) q = null;
-        continue;
-      }
-      if (c === '"' || c === "'" || c === "`") {
-        q = c;
-        continue;
-      }
-      if (c === "(") depth++;
-      else if (c === ")") {
-        depth--;
-        if (depth === 0 && i < e.length - 1) {
-          closedAtEnd = false;
-          break;
-        }
-      }
-    }
-    if (!closedAtEnd) break;
-    e = e.slice(1, -1).trim();
-  }
-  if (!e) return { isStatic: false };
-  if (e === "true") return { isStatic: true, type: "boolean", value: true };
-  if (e === "false") return { isStatic: true, type: "boolean", value: false };
-  if (e === "null") return { isStatic: true, type: "nullish", value: null };
-  if (e === "undefined") return { isStatic: true, type: "nullish", value: undefined };
-  if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(e)) {
-    return { isStatic: true, type: "number", value: Number(e) };
-  }
-  if ((e.startsWith('"') && e.endsWith('"')) || (e.startsWith("'") && e.endsWith("'"))) {
-    const q = e[0];
-    let closed = true;
-    for (let i = 1; i < e.length - 1; i++) {
-      if (e[i] === "\\") {
-        i++;
-        continue;
-      }
-      if (e[i] === q) {
-        closed = false;
-        break;
-      }
-    }
-    if (closed) return { isStatic: true, type: "string", value: e.slice(1, -1) };
-  }
-  if (e.startsWith("`") && e.endsWith("`") && !e.includes("${")) {
-    let closed = true;
-    for (let i = 1; i < e.length - 1; i++) {
-      if (e[i] === "\\") {
-        i++;
-        continue;
-      }
-      if (e[i] === "`") {
-        closed = false;
-        break;
-      }
-    }
-    if (closed) return { isStatic: true, type: "string", value: e.slice(1, -1) };
-  }
-  return { isStatic: false };
-}
-
-function parseMarkupTagAttrsForFix(src, tagObj, allowJsx) {
-  const attrs = [];
-  const byBase = new Map();
-  let hasSpread = false;
-  let pos = tagObj.start + 1 + tagObj.rawTag.length;
-  const endLimit = tagObj.end - 1;
-
-  if (pos < endLimit && src[pos] === "<") {
-    let angle = 1;
-    let q = null;
-    let brace = 0;
-    let paren = 0;
-    pos++;
-    while (pos < endLimit && angle > 0) {
-      const ch = src[pos];
-      if (q) {
-        if (ch === "\\" && pos + 1 < endLimit) {
-          pos += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        pos++;
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === "`") q = ch;
-      else if (ch === "{") brace++;
-      else if (ch === "}") brace = Math.max(0, brace - 1);
-      else if (ch === "(") paren++;
-      else if (ch === ")") paren = Math.max(0, paren - 1);
-      else if (brace === 0 && paren === 0) {
-        if (ch === "<") angle++;
-        else if (ch === ">" && src[pos - 1] !== "=") angle--;
-      }
-      pos++;
-    }
-  }
-
-  while (pos < endLimit) {
-    while (pos < endLimit && /\s/.test(src[pos])) pos++;
-    if (pos >= endLimit || src[pos] === "/" || src[pos] === ">") break;
-
-    if (src[pos] === "{") {
-      const closeB = findBalancedDelimEndSimple(src, pos, "{", "}", allowJsx);
-      if (closeB === -1 || closeB >= tagObj.end) break;
-      const inner = src.slice(pos + 1, closeB).trim();
-      if (inner.startsWith("...")) {
-        hasSpread = true;
-      } else if (/^[A-Za-z_:$][A-Za-z0-9_.:$-]*$/.test(inner)) {
-        const lowerName = inner.toLowerCase();
-        const entry = {
-          rawName: inner,
-          lowerName,
-          baseName: lowerName,
-          kind: "expr",
-          isDynamic: true,
-          isStatic: false,
-          staticType: null,
-          staticVal: undefined,
-          expr: inner,
-          offset: pos,
-          attrStart: pos,
-          attrEnd: closeB + 1,
-          valStart: pos + 1,
-          valEnd: closeB,
-        };
-        attrs.push(entry);
-        byBase.set(entry.baseName, entry);
-      }
-      pos = closeB + 1;
-      continue;
-    }
-
-    const nameM = /^[A-Za-z_:@][A-Za-z0-9_.:@|$-]*/.exec(src.slice(pos, endLimit));
-    if (!nameM) {
-      pos++;
-      continue;
-    }
-    const attrOff = pos;
-    const rawName = nameM[0];
-    const lowerName = rawName.toLowerCase();
-    pos += rawName.length;
-    let attrEnd = pos;
-    while (pos < endLimit && /\s/.test(src[pos])) pos++;
-
-    let baseName = lowerName;
-    let isBoundDirective = false;
-    let isEventDirective = false;
-    if (lowerName === "v-bind") {
-      isBoundDirective = true;
-    } else if (lowerName.startsWith("v-bind:")) {
-      baseName = lowerName.slice(7);
-      isBoundDirective = true;
-    } else if (lowerName.startsWith(":")) {
-      baseName = lowerName.slice(1);
-      isBoundDirective = true;
-    } else if (lowerName.startsWith("bind:")) {
-      baseName = lowerName.slice(5);
-      isBoundDirective = true;
-    } else if (lowerName.startsWith("v-on:")) {
-      baseName = `on${lowerName.slice(5).split(".")[0]}`;
-      isEventDirective = true;
-    } else if (lowerName.startsWith("@")) {
-      baseName = `on${lowerName.slice(1).split(".")[0]}`;
-      isEventDirective = true;
-    } else if (lowerName.startsWith("on:")) {
-      baseName = `on${lowerName.slice(3).split("|")[0]}`;
-      isEventDirective = true;
-    }
-
-    let entry;
-    if (pos < endLimit && src[pos] === "=") {
-      pos++;
-      while (pos < endLimit && /\s/.test(src[pos])) pos++;
-      if (pos < endLimit && (src[pos] === '"' || src[pos] === "'")) {
-        const q = src[pos];
-        const qStart = pos + 1;
-        pos++;
-        while (pos < endLimit && src[pos] !== q) pos++;
-        const qEnd = pos;
-        const rawVal = src.slice(qStart, qEnd);
-        if (pos < endLimit && src[pos] === q) pos++;
-        attrEnd = pos;
-        if (lowerName === "v-bind") {
-          hasSpread = true;
-          continue;
-        }
-        if (isBoundDirective && !isEventDirective) {
-          const lit = unwrapStaticAttrLiteral(rawVal);
-          entry = {
-            rawName,
-            lowerName,
-            baseName,
-            kind: "expr",
-            isDynamic: !lit.isStatic,
-            isStatic: lit.isStatic,
-            staticType: lit.type || null,
-            staticVal: lit.value,
-            expr: rawVal,
-            offset: attrOff,
-            attrStart: attrOff,
-            attrEnd,
-            valStart: qStart,
-            valEnd: qEnd,
-          };
-        } else {
-          entry = {
-            rawName,
-            lowerName,
-            baseName,
-            kind: "string",
-            isDynamic: false,
-            isStatic: true,
-            staticType: "string",
-            staticVal: rawVal,
-            expr: rawVal,
-            offset: attrOff,
-            attrStart: attrOff,
-            attrEnd,
-            valStart: qStart,
-            valEnd: qEnd,
-          };
-        }
-      } else if (pos < endLimit && src[pos] === "{") {
-        const closeB = findBalancedDelimEndSimple(src, pos, "{", "}", allowJsx);
-        if (closeB === -1 || closeB >= tagObj.end) break;
-        const valStart = pos + 1;
-        const valEnd = closeB;
-        const inner = src.slice(valStart, valEnd).trim();
-        pos = closeB + 1;
-        attrEnd = pos;
-        const lit = unwrapStaticAttrLiteral(inner);
-        entry = {
-          rawName,
-          lowerName,
-          baseName,
-          kind: "expr",
-          isDynamic: !lit.isStatic,
-          isStatic: lit.isStatic,
-          staticType: lit.type || null,
-          staticVal: lit.value,
-          expr: inner,
-          offset: attrOff,
-          attrStart: attrOff,
-          attrEnd,
-          valStart,
-          valEnd,
-        };
-      } else {
-        const uStart = pos;
-        while (pos < endLimit && !/[\s/>]/.test(src[pos])) pos++;
-        const uEnd = pos;
-        attrEnd = pos;
-        const rawVal = src.slice(uStart, uEnd);
-        entry = {
-          rawName,
-          lowerName,
-          baseName,
-          kind: "string",
-          isDynamic: false,
-          isStatic: true,
-          staticType: "string",
-          staticVal: rawVal,
-          expr: rawVal,
-          offset: attrOff,
-          attrStart: attrOff,
-          attrEnd,
-          valStart: uStart,
-          valEnd: uEnd,
-        };
-      }
-    } else {
-      pos = attrEnd;
-      entry = {
-        rawName,
-        lowerName,
-        baseName,
-        kind: "boolean",
-        isDynamic: false,
-        isStatic: true,
-        staticType: "boolean",
-        staticVal: true,
-        expr: "",
-        offset: attrOff,
-        attrStart: attrOff,
-        attrEnd,
-        valStart: null,
-        valEnd: null,
-      };
-    }
-
-    attrs.push(entry);
-    byBase.set(entry.baseName, entry);
-  }
-
-  return { attrs, byBase, hasSpread };
-}
-
 function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
   let wsLeftStart = attrStart;
   while (wsLeftStart > 0 && (raw[wsLeftStart - 1] === " " || raw[wsLeftStart - 1] === "\t")) {
@@ -3073,8 +2827,7 @@ function keepsTags(raw, planned, edits, tagsOf) {
           from = Math.max(from, edits[at].end);
         }
         text += tag.text.slice(from - tag.start, attr.end - tag.start);
-        // Of `autofocus=autofocus/` in HTML the slash is left, which then ends the tag.
-        if (text && text !== "/") expected.push(text);
+        if (text) expected.push(text);
       }
       while (edits[at]?.start <= tag.end) insert(edits[at++]);
       return JSON.stringify(expected) === JSON.stringify([now[k].name, ...now[k].attrs.map((a) => now[k].text.slice(a.start - now[k].start, a.end - now[k].start))]);
@@ -4035,13 +3788,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       const el = node && (node.classes ??= elementClasses(node, isModule(), targetCss().scriptNames));
       if (el?.fixed.has(tok) || el?.switched.has(tok)) return { node, el };
       const open = el?.open || "the class string is not written on an element (a constant, cva(), a prop)";
-      return { node: null, el: { fixed: new Set(), switched: new Set(), open, isSeen: true } };
+      return { node: null, el: { fixed: new Set(), switched: new Set(), style: new Set(), open, isSeen: true } };
     };
     // The classes of an element that have CSS rules, as subjects; without one, a subject that stands for the element.
     const cssClassesOf = (el) => {
       const isStyled = (x) => targetCss().index.has(`.${x}`);
-      const always = [...el.fixed].filter(isStyled).map((x) => ({ text: `.${x}`, simples: [`.${x}`], pseudoElement: "" }));
-      return always.length > 0 || ![...el.switched].some(isStyled) ? always : [{ text: "", simples: [], pseudoElement: "" }];
+      const always = [...el.fixed].filter(isStyled).map((x) => ({ text: `.${x}`, simples: [`.${x}`], any: [], pseudoElement: "" }));
+      return always.length > 0 || ![...el.switched].some(isStyled) ? always : [{ text: "", simples: [], any: [], pseudoElement: "" }];
     };
     if (transLines.size > 0) {
       const seenTrans = new Set();
@@ -4427,79 +4180,63 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       const inRawScript = (pos) => rawScriptRanges.some(([s, e]) => pos >= s && pos < e);
       for (const tagObj of openTagsSorted) {
         if (tagObj.tag === "" || inRawScript(tagObj.start)) continue;
-        const parsed = parseMarkupTagAttrsForFix(nonStyleClean, tagObj, allowsJsx);
+        const parsed = parseA11yTagAttributes(nonStyleClean, tagObj, allowsJsx);
 
         if (autoFocusLines.size > 0 && !transientTagStarts?.has(tagObj.start)) {
-          // Every copy: with one of two left, the control still takes the focus.
-          let removedEnd = 0;
-          for (const autoFocusAttr of parsed.attrs.filter((x) => x.baseName === "autofocus")) {
-            const afLine = offsetToLine(nonStyleClean, autoFocusAttr.offset);
-            if (autoFocusLines.has(afLine)) {
-              const isExplicitlyFalse =
-                (!(markupOpts.isMarkupSfc && autoFocusAttr.kind === "string") &&
-                  autoFocusAttr.kind === "string" &&
-                  /^(?:false|0)$/i.test(String(autoFocusAttr.staticVal).trim())) ||
-                (autoFocusAttr.isStatic &&
-                  (autoFocusAttr.staticVal === false ||
-                    autoFocusAttr.staticVal === 0 ||
-                    autoFocusAttr.staticVal === null ||
-                    autoFocusAttr.staticVal === undefined));
-              if (!isExplicitlyFalse) {
-                if (
-                  autoFocusAttr.isDynamic ||
-                  autoFocusAttr.lowerName.startsWith("v-bind:") ||
-                  autoFocusAttr.lowerName.startsWith(":") ||
-                  autoFocusAttr.lowerName.startsWith("bind:")
-                ) {
-                  skipped.push({
-                    line: afLine,
-                    ruleId: "dsaf/a11y-no-autofocus",
-                    reason: `dynamic autofocus binding (${autoFocusAttr.rawName}) — review manually`,
-                  });
-                } else {
-                  const [delStart, delEnd] = computeAttrRemovalSpan(raw, autoFocusAttr.attrStart, autoFocusAttr.attrEnd);
-                  edits.push({
-                    start: Math.max(delStart, removedEnd),
-                    end: delEnd,
-                    replacement: "",
-                    ruleId: "dsaf/a11y-no-autofocus",
-                    line: afLine,
-                    ...(removedEnd > 0 ? { findingCount: 0 } : {}),
-                    summary: `Remove ${autoFocusAttr.rawName} attribute`,
-                  });
-                  removedEnd = delEnd;
-                }
-              }
+          // Every copy, also on another line than the finding: with one of two left, the control still takes the focus.
+          let [removedEnd, isCounted] = [0, false];
+          const copies = parsed.attrs.filter((x) => x.baseName === "autofocus").map((attr) => ({ autoFocusAttr: attr, afLine: offsetToLine(nonStyleClean, attr.offset) }));
+          for (const { autoFocusAttr, afLine } of copies.some((c) => autoFocusLines.has(c.afLine)) ? copies : []) {
+            const isExplicitlyFalse =
+              (!markupOpts.isMarkupSfc && autoFocusAttr.kind === "string" && /^(?:false|0)$/i.test(String(autoFocusAttr.staticVal).trim())) ||
+              (autoFocusAttr.isStatic && (autoFocusAttr.staticVal === false || autoFocusAttr.staticVal === 0 || autoFocusAttr.staticVal === null || autoFocusAttr.staticVal === undefined));
+            if (isExplicitlyFalse) continue;
+            if (autoFocusAttr.isDynamic || /^(?:v-bind:|:|bind:)/.test(autoFocusAttr.lowerName)) {
+              skipped.push({
+                line: afLine,
+                ruleId: "dsaf/a11y-no-autofocus",
+                reason: `dynamic autofocus binding (${autoFocusAttr.rawName}) — review manually`,
+              });
+              continue;
             }
+            const [delStart, delEnd] = computeAttrRemovalSpan(raw, autoFocusAttr.attrStart, autoFocusAttr.attrEnd);
+            edits.push({
+              start: Math.max(delStart, removedEnd),
+              end: delEnd,
+              replacement: "",
+              ruleId: "dsaf/a11y-no-autofocus",
+              line: afLine,
+              ...(isCounted || !autoFocusLines.has(afLine) ? { findingCount: 0 } : {}),
+              summary: `Remove ${autoFocusAttr.rawName} attribute`,
+            });
+            isCounted ||= autoFocusLines.has(afLine);
+            removedEnd = delEnd;
           }
         }
 
         if (posTabLines.size > 0) {
           // Every copy: HTML reads the first of two, JSX the last.
-          let tabFixed = false;
-          for (const tabIdxAttr of parsed.attrs.filter((x) => x.baseName === "tabindex" && !x.isDynamic)) {
-            const tiLine = offsetToLine(nonStyleClean, tabIdxAttr.offset);
-            if (posTabLines.has(tiLine)) {
-              let parsedTab = null;
-              if (tabIdxAttr.staticType === "number" && Number.isFinite(tabIdxAttr.staticVal)) {
-                parsedTab = tabIdxAttr.staticVal;
-              } else if (tabIdxAttr.staticType === "string") {
-                const trimmed = String(tabIdxAttr.staticVal).trim();
-                if (/^[+-]?\d+$/.test(trimmed)) parsedTab = Number(trimmed);
-              }
-              if (parsedTab !== null && parsedTab > 0 && tabIdxAttr.valStart !== null && tabIdxAttr.valEnd !== null) {
-                edits.push({
-                  start: tabIdxAttr.valStart,
-                  end: tabIdxAttr.valEnd,
-                  replacement: "0",
-                  ruleId: "dsaf/a11y-positive-tabindex",
-                  line: tiLine,
-                  ...(tabFixed ? { findingCount: 0 } : {}),
-                  summary: `Replace positive ${tabIdxAttr.rawName}=${parsedTab} with 0`,
-                });
-                tabFixed = true;
-              }
+          let isCounted = false;
+          const copies = parsed.attrs.filter((x) => x.baseName === "tabindex" && !x.isDynamic).map((attr) => ({ tabIdxAttr: attr, tiLine: offsetToLine(nonStyleClean, attr.offset) }));
+          for (const { tabIdxAttr, tiLine } of copies.some((c) => posTabLines.has(c.tiLine)) ? copies : []) {
+            let parsedTab = null;
+            if (tabIdxAttr.staticType === "number" && Number.isFinite(tabIdxAttr.staticVal)) {
+              parsedTab = tabIdxAttr.staticVal;
+            } else if (tabIdxAttr.staticType === "string") {
+              const trimmed = String(tabIdxAttr.staticVal).trim();
+              if (/^[+-]?\d+$/.test(trimmed)) parsedTab = Number(trimmed);
             }
+            if (!(parsedTab > 0) || tabIdxAttr.valStart === null) continue;
+            edits.push({
+              start: tabIdxAttr.valStart,
+              end: tabIdxAttr.valEnd,
+              replacement: "0",
+              ruleId: "dsaf/a11y-positive-tabindex",
+              line: tiLine,
+              ...(isCounted || !posTabLines.has(tiLine) ? { findingCount: 0 } : {}),
+              summary: `Replace positive ${tabIdxAttr.rawName}=${parsedTab} with 0`,
+            });
+            isCounted ||= posTabLines.has(tiLine);
           }
         }
 
@@ -4638,8 +4375,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         end: t.end,
         name: t.rawTag,
         text: markup.slice(t.start, t.end),
-        // A value without quotes ends at a space or `>`, so it takes a `/` with it.
-        attrs: parseMarkupTagAttrsForFix(markup, t, allowsJsx).attrs.map((a) => ({ start: a.attrStart, end: a.kind === "string" && a.valStart !== null && !/["']/.test(markup[a.valStart - 1]) ? a.valStart + /^[^\s>]*/.exec(markup.slice(a.valStart, t.end))[0].length : a.attrEnd })),
+        attrs: parseA11yTagAttributes(markup, t, allowsJsx).attrs.map((a) => ({ start: a.attrStart, end: a.attrEnd })),
       }));
   };
   if (!isFaithfulPlan(raw, newContent, applied, slicesOf, tagsOf)) {

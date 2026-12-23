@@ -864,7 +864,7 @@ export function runSelfTest({
     // Round 29 (A2-M3, A2-M6, A2-H2)
     const r29Dir = join(scratch, "r29-fix");
     mkdirSync(r29Dir, { recursive: true });
-    writeFileSync(join(r29Dir, "mix.html"), '<style>button:focus { outline: none; }</style><div tabindex="0" style="outline: none;">X</div>\n');
+    writeFileSync(join(r29Dir, "mix.html"), '<style>summary:focus { outline: none; }</style><div tabindex="0" style="outline: none;">X</div>\n');
     writeFileSync(join(r29Dir, "comb.css"), ".btn:focus > .label { outline: none; }\n.guard:focus:not(:focus-visible) > .label { outline: none; }\n");
     writeFileSync(join(r29Dir, "Btn.svelte"), '<button on:click|preventDefault|stopPropagation={go} class="transition-all open:bg-primary">Go</button>\n');
     const r29Plan = planFloorFixes(r29Dir, { dryRun: true });
@@ -2458,7 +2458,9 @@ export function runSelfTest({
       assert.equal(r103OutRes.afterFloor, 0, `R103 A3-M1a outline\\x2dnone must remediate to afterFloor 0: ${JSON.stringify(r103OutRes)}`);
       assert.equal(r103OutRes.patchesApplied, 1);
 
-      const r103TwEsc = join(scratch, "r103-esc-tw.tsx");
+      // In a folder of its own: the rules for `button` of the other cases count for this one too.
+      mkdirSync(join(scratch, "r103-tw"));
+      const r103TwEsc = join(scratch, "r103-tw", "r103-esc-tw.tsx");
       writeFileSync(r103TwEsc, 'export const B = () => <button className={"hover\\x3atransition\\x2dall open:bg-primary"}>x</button>;\n');
       const r103TwRes = applyFloorFixes(r103TwEsc, { dryRun: false });
       const r103TwFixed = readFileSync(r103TwEsc, "utf8");
@@ -2634,7 +2636,8 @@ export function runSelfTest({
       assert.equal(r110MlRes.afterFloor, 0, "R110 multiline mixed afterFloor must drop to 0");
       assert.equal(r110MlRes.manualSkipped.length, 0, "R110 multiline mixed must not skip");
 
-      const r110JsEsc = join(scratch, "r110-js-esc.tsx");
+      mkdirSync(join(scratch, "r110-tw")); // away from the rules for `div` of the other cases
+      const r110JsEsc = join(scratch, "r110-tw", "r110-js-esc.tsx");
       writeFileSync(
         r110JsEsc,
         '<div className={"transition\\-all open:bg-primary"} />\n<button aria-label="Esc" className={"outline\\-none"} />\n'
@@ -4502,7 +4505,7 @@ export function runSelfTest({
       ...removed("autofocus", '""'),
       ...removed("AutoFocus", "'true'"),
       ["a11y-no-autofocus", "<input type=text autofocus/>", "<input type=text />"],
-      ["a11y-no-autofocus", "<input autofocus=autofocus/>", "<input />"],
+      ["a11y-no-autofocus", "<input autofocus=autofocus/>", "<input>"], // in HTML the value is `autofocus/`
       ["a11y-positive-tabindex", '<b TABINDEX = "3"title="a">x</b>', '<b TABINDEX = "0"title="a">x</b>'],
       ["a11y-positive-tabindex", "<b\n tabindex=\n'+3'/>", "<b\n tabindex=\n'0'/>"],
       ["a11y-positive-tabindex", "<b tabindex=3>x</b>", "<b tabindex=0>x</b>"],
@@ -4653,6 +4656,153 @@ export function runSelfTest({
       const { after, reasons } = applyTo("r14-56", files, { rules: ["hardcoded-color"] });
       assert.equal(Object.values(after).some((text) => /color: var\(--brand/.test(text)), isUsed, `R14-tokens-56: ${JSON.stringify(files)}: ${reasons}`);
       assert.equal(reasons.length > 0, !isUsed, `R14-tokens-56: ${JSON.stringify(files)}: ${reasons}`);
+    }
+  });
+
+  // Whether a <style> is there on every run follows from what encloses it, not from the text before it.
+  section("r14-tokens-57", () => {
+    const def = ":root { --brand: #ff0011; }";
+    const jsxStyle = `<style>{\`${def}\`}</style>`;
+    const astroStyle = `<style is:global>${def}</style>`;
+    const style = `<style>${def}</style>`;
+    const jsx = (body) => ["A.tsx", `export default function A({ a, items }) {\n${body}\n}\n`];
+    const astro = (body, script = "") => ["A.astro", `---\n${script}\n---\n${body}\n`];
+    const svelte = (body) => ["A.svelte", `${body}\n`];
+    const html = (body) => ["a.html", `${body}\n`];
+    for (const [[file, text], isAlways] of [
+      [astro(`<title>{title ?? "x"}</title>{banner && <p>{banner}</p>}${astroStyle}`), true],
+      [astro(`<nav>{links.map((l) => <a href={l}>{l}</a>)}</nav><p>Any questions?</p>${astroStyle}`), true],
+      [astro(astroStyle, "const x = a ? b : c\nconst y = a && b"), true],
+      [astro(`<script>if (a) { x() }</script><div class={a ? "x" : "y"}>${astroStyle}</div>`), true],
+      [astro(`<p>{a && <b/>}</p>{b && <div><i>x</i>${astroStyle}</div>}`), false],
+      [astro(`{b.map((x) => { return <div>${astroStyle}</div> })}`), false],
+      [jsx(`return <div className={a ? "x" : "y"}><h1>Ready to start?</h1>{items.map((i) => <b>{i}</b>)}${jsxStyle}</div>;`), true],
+      [jsx(`useEffect(() => { if (a) return; return () => {} }, []);\nif (a) { track() }\nreturn <div onClick={() => a && f()}>${jsxStyle}</div>;`), true],
+      [["A.tsx", `export const A = ({ a = 1 }) => (\n  <>\n    ${jsxStyle}\n  </>\n);\n`], true],
+      [jsx(`const s = ${jsxStyle};\nreturn <div>{s}</div>;`), true],
+      [jsx(`const s = ${jsxStyle};\nreturn <div>{a && s}</div>;`), false],
+      [jsx(`if (!a) return null;\nreturn <div>${jsxStyle}</div>;`), false],
+      [jsx(`if (!a) { return <p/>; }\nreturn <div>${jsxStyle}</div>;`), false],
+      [jsx(`if (f(a, g(1))) return <div>${jsxStyle}</div>;\nreturn null;`), false],
+      [jsx(`switch (a) { case 1: return ${jsxStyle}; default: return null; }`), false],
+      [jsx(`let s = null;\nif (a) { s = ${jsxStyle}; }\nreturn <div>{s}</div>;`), false],
+      [jsx(`return a || ${jsxStyle};`), false],
+      [jsx(`return <div>{items.map((i) => { return <i>${jsxStyle}</i>; })}</div>;`), false],
+      [["A.tsx", `const T = () => ${jsxStyle};\nexport const A = ({ a }) => <div>{a && <T />}</div>;\n`], false],
+      [["A.tsx", `const T = () => ${jsxStyle};\nexport const A = ({ a }) => <div><T /></div>;\n`], true],
+      [jsx(`return <Suspense fallback={${jsxStyle}}>{items}</Suspense>;`), false],
+      [jsx(`return <Show when={a}>${jsxStyle}</Show>;`), false],
+      [svelte(`<script>let a = b ? 1 : 2;</script>\n{#if a}<p>?</p>{/if}<svelte:head>${style}</svelte:head>`), true],
+      [svelte(`{#if a}<p/>{:else}<div>${style}</div>{/if}`), false],
+      [svelte(`{#snippet s()}<div>${style}</div>{/snippet}`), false],
+      [["A.vue", `<template><div v-if="a">{{ a ? 1 : 2 }}</div></template>\n${style}\n`], true],
+      [html(`{% if a %}<p>x</p>{% endif %}<p>Any && || ? .map( {x} questions?</p>${style}`), true],
+      [html(`<p v-if="a"></p><div v-else>${style}</div>`), false],
+      [html(`@if($a)\n${style}\n@endif`), false],
+    ]) {
+      const { after, reasons } = applyTo("r14-57", { "u.css": ".x { color: #ff0011; }\n", [file]: text }, { rules: ["hardcoded-color"] });
+      assert.equal(after["u.css"].includes("var(--brand"), isAlways, `R14-tokens-57: ${text}: ${reasons}`);
+    }
+  });
+
+  // Which blocks can be a state of which element.
+  section("r14-tokens-58", () => {
+    const list = "color .3s, background-color .3s, border-color .3s, box-shadow .3s, opacity .3s, transform .3s";
+    const css = ".panel { transition: all .3s; }\n.panel:hover { color: red }\n";
+    const files = (more, name = "v.css", markup = '<button class="panel">x</button>') => ({ "a.css": css, [name]: more, "a.html": `${markup}\n` });
+    for (const [project, want] of [
+      // No state of the button.
+      ...[
+        ":export { gap: 1px }\n:import(\"x.css\") { gap: gap }",
+        "@page :first { gap: 1px; @top-left { gap: 1px } }",
+        "@font-face { gap: 1px }\n@property --x { gap: 1px }\n@counter-style c { gap: 1px }",
+        "@keyframes k { from { gap: 0 } to { gap: 2px } }",
+        ":root:has(.x) { gap: 1px }\nhtml:hover { gap: 1px }",
+        ":host(:hover) { gap: 1px }\n:host-context(.dark) { gap: 1px }",
+        "::backdrop { gap: 1px }\n.d[open]::backdrop { gap: 1px }",
+        "::view-transition-old(root) { gap: 1px }\n:active-view-transition { gap: 1px }",
+        "@scope (.other) { :scope:hover { gap: 1px } &:hover { gap: 1px } }",
+        "::slotted(.other:hover) { gap: 1px }",
+      ].map((more) => [files(more), list]),
+      [files("@mixin h { &:hover { gap: 1px } gap: 2px }", "v.scss"), list],
+      // A state of the button.
+      ...[
+        ":host(:hover) .panel { gap: 1px }",
+        "::slotted(.panel:hover) { gap: 1px }",
+        "@scope (.panel) { :scope:hover { gap: 1px } }",
+        "@container (width > 1px) { .panel:focus { gap: 1px } }",
+        "*:focus { gap: 1px }",
+        "button:hover { gap: 1px }",
+      ].map((more) => [files(more), `${list}, gap .3s`]),
+      [files("x-foo::part(btn):hover { gap: 1px }", "v.css", '<button class="panel" part="btn">x</button>'), `${list}, gap .3s`],
+    ]) {
+      const { after, reasons } = applyTo("r14-58", project, { rules: ["no-transition-all"] });
+      assert.equal(after["a.css"].split("\n")[0], `.panel { transition: ${want}; }`, `R14-tokens-58: ${JSON.stringify(project)}: ${reasons}`);
+    }
+    const none = applyTo("r14-58", { "a.css": ".panel { transition: all .3s; }\n", "v.scss": ":export { primaryColor: red; width: 240px; }\n" }, { rules: ["no-transition-all"] });
+    assert.match(none.after["a.css"], /transition: all/, "R14-tokens-58: an :export is no state");
+  });
+
+  // A list of durations, delays or easings belongs to the list of properties, from wherever it comes.
+  section("r14-tokens-59", () => {
+    const css = (more = "", first = "") => `${first}.panel { transition: all .3s; ${more}}\n.panel:hover { color: red }\n`;
+    const button = (attr = "") => `<button class="panel"${attr}>x</button>\n`;
+    const tw = (cls, more = {}, attr = "") => ({ "a.html": `<button class="transition-all hover:bg-black ${cls}"${attr}>x</button>\n`, ...more });
+    const config = (text) => ({ "tailwind.config.js": `module.exports = { theme: { extend: { ${text} } } };\n` });
+    const two = ".1s, .4s";
+    for (const [project, isFixed] of [
+      [{ "a.css": css(), "a.html": button(` style="transition-duration: ${two}"`) }, false],
+      [{ "a.css": css(), "a.html": button(' style="TRANSITION-TIMING-FUNCTION: ease, linear"') }, false],
+      [{ "a.css": css(), "a.html": button(' style="transition-timing-function: cubic-bezier(.4,0,.2,1)"') }, true],
+      [{ "a.css": css("transition-duration: var(--d); "), "a.html": `<div style="--d: ${two}">${button()}</div>\n` }, false],
+      [{ "a.css": css("transition-duration: var(--d); "), "a.html": `<div style="--d: .1s">${button()}</div>\n` }, true],
+      [{ "a.css": css(`transition-duration: var(--d, ${two}); `), "a.html": button() }, false],
+      [{ "a.css": css("transition-duration: var(--d); "), "v.css": `@property --d { syntax: "<time>#"; inherits: true; initial-value: ${two} }\n`, "a.html": button() }, false],
+      [{ "a.css": css("transition-duration: var(--d); "), "A.tsx": `export const A = () => <div style={{ "--d": "${two}" }}><button className="panel">x</button></div>;\n` }, false],
+      [{ "a.scss": css("transition-duration: $d; ", `$d: ${two};\n`), "a.html": button() }, false],
+      [{ "a.css": css(), "v.css": `button { transition-duration: ${two} }\n`, "a.html": button() }, false],
+      [{ "a.css": css(), "a.html": '<button class="panel duration-[.1s,.4s]">x</button>\n' }, false],
+      [tw("duration-[.1s]"), true],
+      [tw("ease-[cubic-bezier(.4,0,.2,1)]"), true],
+      [tw("ease-[ease,linear]"), false],
+      [tw("[--d:.1s,.4s] duration-(--d)"), false],
+      [tw("[--d:.1s,.4s] duration-[var(--d)]"), false],
+      [tw("[transition-duration:.1s,.4s]"), false],
+      [tw("md:duration-[.1s,.4s]"), false],
+      [tw("", {}, ` style="transition-duration: ${two}"`), false],
+      [tw("duration-slow", { "t.css": `@theme { --transition-duration-slow: ${two}; }\n` }), false],
+      [tw("duration-slow", { "t.css": "@theme { --transition-duration-slow: .1s; }\n" }), true],
+      [tw("ease-two", { "t.css": "@theme { --ease-two: ease, linear; }\n" }), false],
+      [tw("", { "t.css": `@theme { --default-transition-duration: ${two}; }\n` }), false],
+      [tw("duration-slow", config('transitionDuration: { slow: "100ms, 400ms", fast: "1ms" }')), false],
+      [tw("duration-fast", config('transitionDuration: { slow: "100ms, 400ms", fast: "1ms" }')), true],
+      [tw("", config('transitionTimingFunction: { DEFAULT: "ease, linear" }')), false],
+      [tw("duration-slow", { "t.css": `@utility duration-slow { transition-duration: ${two}; }\n` }), false],
+    ]) {
+      const { after, reasons } = applyTo("r14-59", project, { rules: ["no-transition-all"] });
+      assert.equal(!/transition(?:: all|-all)/.test(Object.values(after).join("")), isFixed, `R14-tokens-59: ${JSON.stringify(project)}: ${reasons}`);
+    }
+  });
+
+  // The planner and the check before writing read attributes in the same way: HTML, Svelte and JSX end an unquoted value differently.
+  section("r14-tokens-60", () => {
+    const jsx = (tag) => `export const A = () => ${tag};\n`;
+    for (const [file, before, want] of [
+      ["a.html", "<a class=btn href=/about/ tabindex=2>x</a>", "<a class=btn href=/about/ tabindex=0>x</a>"],
+      ["a.html", "<input type=text src=/a/ autofocus name=x>", "<input type=text src=/a/ name=x>"],
+      ["a.html", "<input type=text autofocus=autofocus/>", "<input type=text>"],
+      ["a.html", "<input name=a/ autofocus tabindex=5 value=/>", "<input name=a/ tabindex=0 value=/>"],
+      ["a.html", '<input type="text"\n  autofocus\n  autofocus="autofocus"\n  name=a>', '<input type="text"\n  name=a>'],
+      ["a.html", '<a href="#"\n tabindex="2"\n tabindex="3"\n id=a>x</a>', '<a href="#"\n tabindex="0"\n tabindex="0"\n id=a>x</a>'],
+      ["a.html", "<a href=/{{ x }}/ tabindex=2>x</a>", "<a href=/{{ x }}/ tabindex=0>x</a>"],
+      ["A.svelte", "<input type=text autofocus=autofocus/>", "<input type=text />"],
+      ["A.svelte", "<input tabindex=2/>", "<input tabindex=0/>"],
+      ["A.vue", "<template><a href=/x/ tabindex=2>x</a></template>", "<template><a href=/x/ tabindex=0>x</a></template>"],
+      ["A.tsx", jsx('<a href="#"\n tabIndex={2}\n tabIndex="3">x</a>'), jsx('<a href="#"\n tabIndex={0}\n tabIndex="0">x</a>')],
+      ["A.tsx", jsx("<input\n autoFocus\n autoFocus={true}\n name=\"a\"/>"), jsx('<input\n name="a"/>')],
+    ]) {
+      const { after, reasons } = applyTo("r14-60", { [file]: before }, { rules: ["a11y-no-autofocus", "a11y-positive-tabindex"] });
+      assert.equal(after[file], want, `R14-tokens-60: ${reasons}`);
     }
   });
 

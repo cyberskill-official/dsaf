@@ -17373,7 +17373,11 @@ function eventOfAttr(rawName) {
 const runsHandler = (attr) => (attr.kind !== "boolean" || attr.lowerName.startsWith("on:")) && attr.staticType !== "nullish";
 const EMPTY_A11Y_ATTRS = Object.freeze({ attrs: Object.freeze([]), byBase: new Map(), hasSpread: false });
 
-function parseA11yTagAttributes(src, tagObj, allowJsx) {
+/**
+ * The attributes of an opening tag. `dsaf fix` edits with the same reading: `attrStart` to `attrEnd` is the attribute, `valStart` to
+ * `valEnd` its value without the quotes or braces.
+ */
+export function parseA11yTagAttributes(src, tagObj, allowJsx) {
   let pos = tagObj.start + 1 + tagObj.rawTag.length;
   const endLimit = tagObj.end - 1;
 
@@ -17457,6 +17461,10 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
           staticVal: undefined,
           expr: inner,
           offset: pos,
+          attrStart: pos,
+          attrEnd: closeB + 1,
+          valStart: pos + 1,
+          valEnd: closeB,
         };
         attrs.push(entry);
         byBase.set(entry.baseName, entry);
@@ -17484,6 +17492,7 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     }
     const rawName = src.slice(attrOff, pos);
     const lowerName = rawName.toLowerCase();
+    let [attrEnd, valStart, valEnd] = [pos, null, null];
     while (pos < endLimit && isA11yWsCode(src.charCodeAt(pos))) pos++;
 
     let baseName = lowerName;
@@ -17543,7 +17552,9 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
         pos++;
         while (pos < endLimit && src[pos] !== q) pos++;
         const rawVal = src.slice(qStart, pos);
+        [valStart, valEnd] = [qStart, pos];
         if (pos < endLimit && src[pos] === q) pos++;
+        attrEnd = pos;
         // Vue's `v-bind="attrs"` and Alpine's `x-bind="trigger"`: any attribute can come. Knockout says which: `data-bind="text: a, attr: {…}"`.
         if (/^[vx]-bind$/.test(lowerName) || (lowerName === "data-bind" && /(?:^|[,{])\s*["']?(?:attr|text|html|template|component)["']?\s*:/.test(rawVal))) {
           hasSpread = true;
@@ -17584,7 +17595,8 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
         if (closeB === -1 || closeB >= tagObj.end) break;
         const inner = src.slice(pos + 1, closeB).trim();
         const span = [pos, closeB + 1];
-        pos = closeB + 1;
+        [valStart, valEnd] = [pos + 1, closeB];
+        attrEnd = pos = closeB + 1;
         const lit = unwrapStaticJsxLiteral(inner);
         entry = {
           span,
@@ -17603,6 +17615,9 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
         const uStart = pos;
         // An unquoted value ends at whitespace or `>` only: `/` is legal inside it (`src=/a.png`, `href=a/b`).
         while (pos < endLimit && !/[\s>]/.test(src[pos])) pos = Math.max(pos + 1, serverEndAt(pos));
+        // Svelte ends it at `/>` too, and then the tag closes itself.
+        if (tagObj.selfClosing && pos === endLimit && src[pos - 1] === "/" && pos > uStart) pos--;
+        [valStart, valEnd, attrEnd] = [uStart, pos, pos];
         const rawVal = src.slice(uStart, pos);
         const isTemplate = !allowJsx && TEMPLATE_VALUE_RE.test(rawVal);
         entry = {
@@ -17636,6 +17651,10 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     // ngx-translate and Transloco write the element's text: `translate="save.key"`, `[translate]="key"`, `transloco="key"`.
     if (!allowJsx && /^(?:translate|transloco)$/.test(entry.baseName) && String(entry.expr).trim() && !/^(?:yes|no)$/i.test(entry.expr)) entry.baseName = "innerhtml";
 
+    entry.attrStart = attrOff;
+    entry.attrEnd = attrEnd;
+    entry.valStart = valStart;
+    entry.valEnd = valEnd;
     attrs.push(entry);
     if (allowJsx || !byBase.has(entry.baseName) || (entry.lowerName !== entry.baseName && byBase.get(entry.baseName)?.lowerName === entry.baseName)) {
       byBase.set(entry.baseName, entry);
@@ -19075,8 +19094,12 @@ function markJsxBranches(lists, src, braces, skipSpans) {
     // `onClick={() => (open = false)}` gives no variable of the markup a value.
     .filter((s) => !(s.name && s.pair?.kind === "value" && isOffsetInSortedSpans(s.at, tagSpans)));
   const byFn = new Map(); // function body -> its value starts, in order
+  const returned = new Set(); // the functions with a `return` so far
   for (const s of starts) {
     s.fn = s.pair?.fn ?? null;
+    // In a block, after an `if (a)` or an `else`, or after another `return`: not each run comes here.
+    s.isSometimes = returned.has(s.fn) || (s.pair?.block ?? null) !== s.fn || /(?:\belse|\b(?:if|for|while)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))\s*$/.test(src.slice(Math.max(0, s.at - 500), s.at));
+    if (!s.name) returned.add(s.fn);
     if (!byFn.has(s.fn)) byFn.set(s.fn, []);
     byFn.get(s.fn).push(s);
   }
@@ -19105,7 +19128,7 @@ function markJsxBranches(lists, src, braces, skipSpans) {
       // The value reaches this element when nothing between them ends it. An element around both has the guard already.
       if (!start || start.at < placeStart(nd) || (pair?.block ?? null) !== (start.pair?.block ?? null) || (prev && start.at < from && prevStart !== start) || A11Y_VALUE_END_RE.test(src.slice(Math.max(from, start.from), nd.start).replace(/\s+/g, (m) => (m.includes("\n") ? "\n" : " ")))) start = null;
       if (start && !start.name) {
-        if (start.fn) guard(nd, { pos: start.fn.at, arm: start.at, at: `fn-${start.fn.at}` });
+        if (start.fn) guard(nd, { pos: start.fn.at, arm: start.at, at: `fn-${start.fn.at}`, isSometimes: start.isSometimes });
       } else if (start) {
         const key = `${start.name} ${start.fn?.at}`;
         const last = values.get(key);
@@ -19116,7 +19139,7 @@ function markJsxBranches(lists, src, braces, skipSpans) {
           const code = text.replace(/>[^<>{}]*(?=[<{])/g, ">").replace(/"[^"\n]*"|'[^'\n]*'/g, '""');
           if (new RegExp(`(?<![\\w$.</])${start.name.replaceAll("$", "\\$")}(?![\\w$])(?!\\s*(?::[^=;,?]*)?=(?![=>]))`).test(code)) group = start.at;
         }
-        guard(nd, { pos: group, arm: start.at, at: `set-${group}` });
+        guard(nd, { pos: group, arm: start.at, at: `set-${group}`, isSometimes: start.isSometimes });
         nd.valueOf = { name: start.name, from: start.fn?.at ?? 0, to: start.fn?.end ?? Infinity };
         values.set(key, { nd, start, group });
       }

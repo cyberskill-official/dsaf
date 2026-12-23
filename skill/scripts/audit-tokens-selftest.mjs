@@ -13,6 +13,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
 import { buildTokenFixEdits, collectColorLiteralSites, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixStyleRegions } from "./token-fix.mjs";
+import { exportDesignMdDetailed } from "./audit-design-md.mjs";
 import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { loadConfig } from "./config.mjs";
@@ -68,6 +69,7 @@ export function runSelfTest({
   evalCssNumericExpr,
   evaluateTonalGradeScale,
   exportDtcgTokens,
+  exportDtcgTokensDetailed,
   fontWeightNumber,
   extractAtThemeVars,
   extractSpacingValueBranches,
@@ -6763,7 +6765,7 @@ export function runSelfTest({
       assert.match(xmlOut, /<dimen name="spacing_lg">24dp<\/dimen>/);
       assert.match(xmlOut, /<dimen name="typography_font_size_body">16sp<\/dimen>/);
       assert.match(xmlOut, /<dimen name="token_2xl">32dp<\/dimen>/);
-      assert.match(xmlOut, /<string name="font_sans">&quot;Inter &amp; Co&quot;, system-ui, sans-serif<\/string>/);
+      assert.match(xmlOut, /<string name="font_sans">\\&quot;Inter &amp; Co\\&quot;, system-ui, sans-serif<\/string>/);
 
       // 6. Fail-closed checks (unresolved, circular, invalid format)
       assert.throws(() => exportDtcgTokens({ a: { $type: "color", $value: "{missing.x}" } }, "css"), /unresolved/i);
@@ -9485,6 +9487,77 @@ export function runSelfTest({
     }
   });
 
+
+  section("r14-tokens-62", () => {
+    // R14-tokens-62: the syntax of each color function, as CSS Color 4 and 5 have it (each line was checked in Chromium).
+    const table = {
+      yes: `rgb(1, 2, 3)|rgb(1,2,3,.5)|rgba(1%, 2%, 3%, 50%)|rgb(1 2 3)|rgb(1 2% 3 / 50%)|rgb(none 2 3 / none)|rgb(calc(1 + 2), 2, 3)|RGB(1 2 3)
+        hsl(20, 1%, 2%)|hsla(.5turn, 1%, 2%, .5)|hsl(20deg 1% 2%)|hsl(20 1 2 / .5)|hsl(none 1% 2%)
+        hwb(20 1% 2%)|hwb(20deg 1 2 / 50%)|lab(50 1 2)|lab(50% none 2 / .5)|lch(50 1 20deg)|oklab(.5 .1 .1)|oklch(50% .1 20)|oklch(.5 10% .5turn / none)
+        color(srgb 1 0 0)|color(display-p3 10% 0 none / .5)|color(xyz 1 0 0)|rgb(from red r g b)|oklch(from #fff l c calc(h * 2) / alpha)|color(from red srgb r g b)
+        color-mix(in srgb, red, blue)|color-mix(in oklch longer hue, red 20%, blue)|light-dark(red, #fff)|light-dark(red, Canvas)|#fff|#ffff|rebeccapurple`,
+      no: `rgb(1, 2, none)|rgb(1%, 2, 3)|rgb(1, 2, 3 / .5)|rgb(1, 2 3)|rgb(1 2 3, .5)|rgb(1 2 3 .5)|rgb(1 2)|rgb(1 2 3deg)|rgb(calc(1% + 2) 2 3)|rgb(1 2 3 / 4 / 5)
+        hsl(20, 1, 2)|hsl(20, 1%, 2)|hsl(none, 1%, 2%)|hsl(20%, 1%, 2%)|hsl(20deg, 1%, 2% / .5)|hsl(20 1% 2deg)
+        hwb(20, 1%, 2%)|lab(50, 1, 2)|lch(50%, 1, 20deg)|oklab(.5, .1, .1)|oklch(.5, .1, 20)|oklch(50%, 10%, 20, .5)|oklch(.5 .1 20%)|oklch(.5 .1 20, .5)
+        color(srgb, 1, 0, 0)|color(srgb 1, 0, 0)|color(foo 1 0 0)|color(srgb 1px 0 0)|rgb(from red r, g, b)|rgb(from red r g pi)
+        color-mix(srgb, red, blue)|color-mix(in srgb longer hue, red, blue)|color-mix(in srgb, red 120%, blue)|light-dark(red)|light-dark(red, #12345)|light-dark(red, notacolor)|#12345`,
+    };
+    for (const [answer, text] of Object.entries(table)) {
+      for (const color of text.split(/[|\n]/).map((c) => c.trim())) {
+        assert.equal(dtcgColorValueProblem(color) === null, answer === "yes", `R14-tokens-62: ${color}`);
+      }
+    }
+  });
+
+  section("r14-tokens-63", () => {
+    // R14-tokens-63: an export leaves out a color that no browser reads, and says on stderr what is not as in the token files.
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-63-"));
+    try {
+      const px = { offsetX: "0px", offsetY: "1px", blur: "2px", spread: "0px" };
+      const both = (light, dark) => ({ $value: light, $extensions: { mode: { light, dark } } });
+      const tree = {
+        c: { $type: "color", ok: { $value: "#fff" }, bad: { $value: "#12345" }, alias: { $value: "{c.bad}" }, dark: both("#abc", "oklch(.5, .1, 20)"), "x-y": both("#111111", "#222222"), xY: both("#333333", "#444444"), cur: { $value: "currentColor" }, over: { $value: "rgb(300 0 0)" } },
+        s: { $type: "shadow", bad: { $value: { color: "#12", ...px } }, ok: { $value: { color: "#123", ...px } } },
+        f: { $type: "fontFamily", quote: { $value: "'Inter', serif" }, at: { $value: "@a" }, query: { $value: "?a" } },
+      };
+      const file = join(dir, "a.tokens.json");
+      writeFileSync(file, JSON.stringify(tree));
+      const cli = (...args) => spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), ...args], { encoding: "utf8" });
+      for (const format of ["css", "tailwind-v4", "ios-swift", "android-xml", "dtcg"]) {
+        const { content, skipped, invalid, renamed } = exportDtcgTokensDetailed(tree, format);
+        assert.deepEqual(skipped.map((sk) => sk.path).sort(), ["c.alias", "c.bad", "c.dark", "s.bad"], `R14-tokens-63: ${format}`);
+        assert.doesNotMatch(content, /#12\b|#12345|oklch/, `R14-tokens-63: ${format}`);
+        assert.deepEqual(invalid, ["c.cur", "c.over"], `R14-tokens-63: ${format}`);
+        assert.deepEqual(renamed.map((x) => x.path), format === "dtcg" ? [] : ["c.xY"], `R14-tokens-63: ${format}`);
+        assert.equal(exportDtcgTokens(tree, format), content, `R14-tokens-63: ${format}`);
+      }
+      // The dark value of a token with a number has the same number.
+      assert.match(exportDtcgTokens(tree, "ios-swift"), /cXY2 = UIColor\(red: 0\.2,[^]*enum Dark[^]*cXY2 = UIColor\(red: 0\.2667/, "R14-tokens-63");
+      const onlySecond = { c: { ...tree.c, "x-y": { $value: "#111111" } } };
+      assert.match(exportDtcgTokens(onlySecond, "ios-swift"), /enum Dark \{\n +public static let cXY2 /, "R14-tokens-63");
+      assert.match(exportDtcgTokens(onlySecond, "android-xml"), /name="c_x_y_2_dark">#FF444444/, "R14-tokens-63");
+      // A quote, a backslash and a leading `@` or `?` have a meaning in an Android string.
+      const xml = exportDtcgTokens(tree, "android-xml");
+      for (const text of ["\\&apos;Inter\\&apos;, serif", "\\@a", "\\?a"]) assert.ok(xml.includes(`>${text}</string>`), `R14-tokens-63: ${text}`);
+      for (const args of [[file, "--export", "css"], ["export", file, "--format", "css"]]) {
+        const run = cli(...args);
+        assert.equal(run.status, 1, `R14-tokens-63: ${run.stderr}`);
+        assert.match(run.stdout, /--c-ok: #fff;/);
+        assert.match(run.stderr, /Error: not exported: c\.bad = "#12345" \(5-digit hex/);
+        assert.match(run.stderr, /Note: another token has the same name in this format, .*c\.xY is --c-x-y-2\./);
+        assert.match(run.stderr, /Note: exported as written, .*c\.cur, c\.over\./);
+      }
+      writeFileSync(file, JSON.stringify({ c: { $type: "color", ok: { $value: "#fff" } } }));
+      const clean = cli(file, "--export", "css");
+      assert.deepEqual([clean.status, clean.stderr], [0, ""], "R14-tokens-63: control");
+      assert.throws(() => exportDtcgTokens({ c: { $type: "color", a: { $value: "red; } a {" } } }, "css"), /unsafe CSS delimiters/, "R14-tokens-63: control");
+      // The same note for a DESIGN.md.
+      const md = exportDesignMdDetailed('---\ncolors:\n  a b: "#ddd"\n  a-b: "#ccc"\nspacing:\n  sm: 4px\n---\n', "css", { markdown: true });
+      assert.deepEqual(md.sameName, ["--color-a-b"], "R14-tokens-63");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   if (finish() !== 0) return 1;
   console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

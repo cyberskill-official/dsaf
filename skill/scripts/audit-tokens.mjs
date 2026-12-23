@@ -21,7 +21,7 @@ import {
   evaluateCvdPaletteDistinctness,
   rgbHexString,
 } from "./audit-runtime.mjs";
-import { blankStyleTemplateTags, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, templateAlternatives, templateConditionRanges, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { blankStyleTemplateTags, buildA11yNodeTree, buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, readSource, templateAlternatives, templateConditionRanges, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { legacyRuleIds } from "./rule-registry.mjs";
 import { CSS_WIDE_KEYWORD_RE, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
@@ -1153,6 +1153,10 @@ const DTCG_COMPONENT_RANGES = {
   oklab: [[0, 1]],
   oklch: [[0, 1], [0, Infinity]],
 };
+
+// A color that only the browser knows: a system color, `currentColor`, a CSS-wide keyword, or a value from elsewhere.
+const CSS_UNKNOWN_COLOR_RE =
+  /^\s*(?:inherit|initial|unset|revert|revert-layer|none)\s*$|\b(?:var|env|attr)\(|\{|(?<![\w-])(?:currentcolor|accentcolor(?:text)?|activetext|button(?:border|face|text)|canvas(?:text)?|field(?:text)?|graytext|highlight(?:text)?|linktext|mark(?:text)?|selecteditem(?:text)?|visitedtext)(?![\w-])/i;
 
 /** Returns null when `val` is a well-formed DTCG color value, otherwise a short reason. Aliases are handled by the caller. */
 export function dtcgColorValueProblem(val) {
@@ -3202,7 +3206,10 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   if (fn === "light-dark") {
     const args = splitCssTopLevel(body, ",");
     if (args.length !== 2) return null;
-    return parseCssColorToSpaceColor(normMode === "dark" ? args[1] : args[0], normMode, depth + 1);
+    const [used, other] = normMode === "dark" ? [args[1], args[0]] : args;
+    // The other color decides too whether a browser takes the value. One that is not known here (`currentColor`, `var()`) may be valid.
+    if (!CSS_UNKNOWN_COLOR_RE.test(other) && !parseCssColorToSpaceColor(other, normMode, depth + 1)) return null;
+    return parseCssColorToSpaceColor(used, normMode, depth + 1);
   }
 
   if (fn === "color-mix") {
@@ -3217,6 +3224,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
         return null;
       }
       hueMethod = methodToks[2];
+      if (!/^(?:hsl|hwb|lch|oklch)$/.test(cs)) return null;
     }
     const parseMixStop = (stopStr) => {
       const sp = splitCssTopLevelSpaces(stopStr);
@@ -3254,7 +3262,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
     } else if (p2 === null) {
       p2 = 100 - p1;
     }
-    if (p1 < 0 || p2 < 0 || p1 + p2 <= 0) return null;
+    if (p1 < 0 || p2 < 0 || p1 > 100 || p2 > 100 || p1 + p2 <= 0) return null;
     const pSum = p1 + p2;
     const alphaMult = pSum < 100 ? pSum / 100 : 1;
     const w2 = p2 / pSum;
@@ -3340,13 +3348,30 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   const commaParts = effectiveParts ? [] : splitCssTopLevel(mainStr, ",");
   const hasCommas = !effectiveParts && commaParts.length > 1;
   const parts = effectiveParts || (hasCommas ? commaParts : splitCssTopLevelSpaces(mainStr));
+  // One number, percentage, angle or function, or a channel of the origin color: `1+2` is two numbers, `pi` alone is none.
+  const isPart = (p) => /^\s*(?:[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?(?:%|deg|grad|rad|turn)?|none|[a-z-]+\([^]*\))\s*$/i.test(p) || (vars !== null && Object.hasOwn(vars, p.trim().toLowerCase()));
+  if (!parts.slice(fn === "color" && !effectiveParts ? 1 : 0).every(isPart)) return null;
+  const evalPart = (p, scale, kind, names) => {
+    const v = evalCssNumericExpr(p, scale, kind, names);
+    if (v === null || !/%[^]*\)/.test(p)) return v;
+    // A percentage and a number do not add up (`calc(1% + 2)`): the value must grow with what 100% stands for.
+    const twice = evalCssNumericExpr(p, scale * 2, kind, names);
+    return twice !== null && Math.abs(twice - 2 * v) <= 1e-9 * Math.max(1, Math.abs(v)) ? v : null;
+  };
+  if (hasCommas) {
+    // The old syntax: only rgb() and hsl(), the alpha after a comma, no `none`, percentages for saturation and lightness, and
+    // in rgb() three numbers or three percentages.
+    const isPct = parts.slice(0, 3).map((p) => p.includes("%"));
+    if (!/^(?:rgb|hsl)a?$/.test(fn) || slashParts.length > 1 || parts.some((p) => /^\s*none\s*$/i.test(p))) return null;
+    if (fn.startsWith("hsl") ? !isPct[1] || !isPct[2] : isPct.includes(true) && isPct.includes(false)) return null;
+  }
   if (fn === "color") {
     const cs = effectiveColorCs || (parts.length === 4 ? parts[0].toLowerCase() : "");
     const cToks = effectiveColorCs ? parts : parts.slice(1);
     if (!cs || cToks.length !== 3) return null;
     const vals = cToks.map((p) => {
       if (/^none$/i.test(p)) return NaN;
-      const v = evalCssNumericExpr(p, 1, "scalar", vars);
+      const v = evalPart(p, 1, "scalar", vars);
       return v !== null && Number.isFinite(v) ? v : null;
     });
     if (vals.some((v) => v === null)) return null;
@@ -3364,14 +3389,14 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
     if (fn === "rgb" || fn === "rgba") {
       const ch = parts.slice(0, 3).map((p) => {
         if (/^none$/i.test(p)) return NaN;
-        const v = evalCssNumericExpr(p, 255, "scalar", vars);
+        const v = evalPart(p, 255, "scalar", vars);
         return v !== null && Number.isFinite(v) ? clamp01(v / 255) : null;
       });
       return ch.every((v) => v !== null) ? { cs: "srgb", comps: ch, alpha } : null;
     }
     const h = /^none$/i.test(parts[0]) ? NaN : parseCssAngleDeg(parts[0], vars);
-    const p1v = /^none$/i.test(parts[1]) ? NaN : evalCssNumericExpr(parts[1], 100, "scalar", vars);
-    const p2v = /^none$/i.test(parts[2]) ? NaN : evalCssNumericExpr(parts[2], 100, "scalar", vars);
+    const p1v = /^none$/i.test(parts[1]) ? NaN : evalPart(parts[1], 100, "scalar", vars);
+    const p2v = /^none$/i.test(parts[2]) ? NaN : evalPart(parts[2], 100, "scalar", vars);
     if (h === null || p1v === null || p2v === null || (!Number.isNaN(p1v) && !Number.isFinite(p1v)) || (!Number.isNaN(p2v) && !Number.isFinite(p2v))) {
       return null;
     }
@@ -3380,7 +3405,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   if (parts.length !== 3) return null;
   const parseUnitOrPct = (p, pctScale) => {
     if (/^none$/i.test(p)) return NaN;
-    const n = evalCssNumericExpr(p, pctScale, "scalar", vars);
+    const n = evalPart(p, pctScale, "scalar", vars);
     return n !== null && Number.isFinite(n) ? n : null;
   };
   if (fn === "lab" || fn === "lch") {
@@ -8789,19 +8814,40 @@ function interpolationRanges(text) {
   return out;
 }
 
-/** True when a component or a Svelte block renders a `<style>` element only under a condition or in a loop. */
-function isConditionalStyle(src, blk, file) {
-  const before = src.slice(0, blk.openStart);
-  if (/\.svelte$/i.test(file)) {
-    let depth = 0;
-    for (const m of before.matchAll(/\{\s*([#/])(?:if|each|await|key|snippet)\b/g)) depth += m[1] === "#" ? 1 : -1;
-    return depth > 0;
-  }
-  if (/\.(?:html?|vue)$/i.test(file)) return /\sv-(?:if|else|else-if|for)(?=[\s=>])/.test(src.slice(blk.openStart, blk.openEnd));
-  // `{dark && <style>`, `cond ? <style> : …`, `list.map((x) => <style>)`: from the `{` or the `return` that holds the element.
-  let at = before.length - 1;
-  for (let depth = 0; at >= 0 && depth >= 0; at--) depth += before[at] === "}" ? 1 : before[at] === "{" ? -1 : 0;
-  return /&&|\|\||\?|\.map\(/.test(before.slice(at + 2).split(/;|\breturn\b/).at(-1).replace(/<[a-z][^<>]*>/gi, ""));
+// Solid's control flow, and what a parent shows in place of its children.
+const CONDITIONAL_PARENT_RE = /^(?:Show|Switch|Match|For|Index)$/;
+/**
+ * Tells of a `<style>` element whether a component or a template renders it only under a condition or in a loop. The tree of
+ * the elements decides, with what the code says about each one around it; what stands before the element does not.
+ */
+function conditionalStyleTest(src, blocks, file) {
+  const chars = src.split("");
+  for (const blk of blocks) maskRangePreservingLines(chars, blk.bodyStart, blk.bodyEnd);
+  // The code between the `---` of an Astro file is over where the markup starts.
+  const frontmatter = /\.astro$/i.test(file) ? /^\s*---[^]*?\n---/.exec(src)?.[0].length : 0;
+  if (frontmatter) maskRangePreservingLines(chars, 0, frontmatter);
+  const text = chars.join("");
+  const opts = markupFileOptions(file);
+  const { nodes } = buildA11yNodeTree({ nonStyleClean: text, markupCtx: scanMarkupContexts(text, opts), allowJsxForFile: !opts.isMarkupSfc, filePath: file, follow: false });
+  const isConditional = (nd, seen = new Set()) => {
+    for (let el = nd; el; el = el.host || el.parent) {
+      const { branchGuard, branchGuards = [], flowGuards = [], templateGuards = [], outerLoop } = el;
+      if (branchGuard || branchGuards.length > 0 || templateGuards.length > 0 || outerLoop !== undefined || flowGuards.some((g) => g.isSometimes)) return true;
+      if (CONDITIONAL_PARENT_RE.test(el.parent?.rawTag) || (el.host && /\sfallback\s*=\s*\{\s*$/.test(text.slice(el.host.start, el.start)))) return true;
+      // `const styles = <style>…</style>`, and then `{dark && styles}`.
+      const name = el.valueOf?.name;
+      if (name && new RegExp(`(?:&&|\\|\\||[?:])\\s*${name.replaceAll("$", "\\$")}(?![\\w$])`).test(text)) return true;
+    }
+    // `const Theme = () => <style>…</style>`, and then `{dark && <Theme />}`, as far as this file shows it.
+    const holder = [...text.slice(0, nd.start).matchAll(/^(?:export\s+(?:default\s+)?)?(?:function|const|let|var)\s+([A-Z][\w$]*)/gm)].at(-1)?.[1];
+    const uses = holder && !seen.has(holder) ? nodes.filter((n) => n.rawTag === holder) : [];
+    return uses.length > 0 && uses.every((n) => isConditional(n, seen.add(holder)));
+  };
+  return (blk) => {
+    const nd = nodes.find((n) => n.start === blk.openStart);
+    // A `{#snippet}` that is still open here is shown only where it is asked for.
+    return Boolean(nd) && (isConditional(nd) || (/\.svelte$/i.test(file) && /\{#snippet\b(?![^]*\{\/snippet\s*\})/.test(text.slice(0, nd.start))));
+  };
 }
 
 function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, target, themePrefixed, absOfRel, readCodeText }) {
@@ -11443,7 +11489,9 @@ export function scanTarget(targetPath, options = {}) {
       }
       if (hasStyleTagHint) {
         let styleTexts = null;
-        for (const [style, blk] of extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts).entries()) {
+        const styleBlocks = extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts);
+        let isConditionalStyle = null;
+        for (const [style, blk] of styleBlocks.entries()) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
@@ -11451,7 +11499,7 @@ export function scanTarget(targetPath, options = {}) {
           const rawStarts = interpolated.length > 0 ? cleanStyleBlockTextWithMapPreservingLines(blk.text, true).rawStarts : null;
           // Vue compiles `:root` in a scoped block to `[data-v-...]:root`, which matches nothing: no global definition.
           const defText = blk.isScoped && /\.vue$/i.test(rel) ? `<style scoped>{${cleanBlkTxt}}` : cleanBlkTxt;
-          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel, style, isLimited: isLimitedStyle(commentFreeRaw, blk), ...(isConditionalStyle(commentFreeRaw, blk, rel) ? { isConditional: true } : {}) }, (at) => isConditionalAt(blk.bodyStart + at) || interpolated.some(([from, to]) => (rawStarts?.[at] ?? at) >= from && (rawStarts?.[at] ?? at) < to));
+          extractCssAndScssTokenValues(defText, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs, { file: rel, style, isLimited: isLimitedStyle(commentFreeRaw, blk), ...(blk.text.includes("--") && (isConditionalStyle ??= conditionalStyleTest(commentFreeRaw, styleBlocks, rel))(blk) ? { isConditional: true } : {}) }, (at) => isConditionalAt(blk.bodyStart + at) || interpolated.some(([from, to]) => (rawStarts?.[at] ?? at) >= from && (rawStarts?.[at] ?? at) < to));
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             const texts = (styleTexts ??= templateAlternatives(commentFree, cf));
             const origin = offsetToLineAndColumn(commentFreeRaw, blk.bodyStart);
@@ -13465,6 +13513,9 @@ function escapeXmlText(str) {
     .replace(/'/g, "&apos;");
 }
 
+/** The text of an Android string resource: a quote, an apostrophe, a backslash and a leading `@` or `?` have a meaning there. */
+const escapeAndroidString = (str) => escapeXmlText(String(str).replace(/[\\'"]|^[@?]/g, "\\$&"));
+
 function toKebabSlug(pathStr) {
   return String(pathStr || "")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
@@ -13948,15 +13999,25 @@ function buildMergedTokensForExport(rawObjOrEntries, isSingleSource) {
   return flattenTokensFromExpanded(expanded, extendsIssues);
 }
 
+/** Text line for a token file that could not be read: the path and the parser message come from the repository. */
+export const notAnalysedLine = (bad) => `  [NOT ANALYSED] ${escCtl(bad.path)} — ${escCtl(bad.reason)}`;
+
 /**
  * Compile W3C DTCG tokens into `dtcg`, `css`, `tailwind-v4`, `ios-swift`, or `android-xml`.
  * Resolves `$extends`, `$type` inheritance, `{alias.path}` & `$ref` chains, Light/Dark modes,
  * and W3C DTCG 2025.10 structured objects. Fails closed on unresolved/circular references or invalid format.
+ * A color that is not usable is left out; exportDtcgTokensDetailed names it.
  */
-/** Text line for a token file that could not be read: the path and the parser message come from the repository. */
-export const notAnalysedLine = (bad) => `  [NOT ANALYSED] ${escCtl(bad.path)} — ${escCtl(bad.reason)}`;
-
 export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
+  return exportDtcgTokensDetailed(targetOrObj, format, opts).content;
+}
+
+/**
+ * `exportDtcgTokens` as `{ content, skipped, invalid, renamed }`: `skipped` lists each token left out as `{ path, value, reason }`,
+ * `invalid` the paths of the others with a value that the audit reports, and `renamed` the tokens whose name in this format was
+ * taken, as `{ path, name }`.
+ */
+export function exportDtcgTokensDetailed(targetOrObj, format = "dtcg", opts = {}) {
   const cleanFmt = String(format ?? "dtcg").trim().toLowerCase();
   if (!EXPORT_FORMATS.has(cleanFmt)) {
     throw new Error(`Unsupported token export format '${format}'. Expected dtcg|css|tailwind-v4|ios-swift|android-xml.`);
@@ -14360,6 +14421,35 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     }
   }
 
+  // A color that no browser can read must not reach a build, alone or in a shadow, border or gradient.
+  const isObj = (val) => Boolean(val) && typeof val === "object";
+  const unusableColor = (val, type) => {
+    if (Array.isArray(val)) return val.map((item) => unusableColor(item, type)).find(Boolean) ?? null;
+    if (isObj(val) && hasOwn(val, "color") && !hasOwn(val, "components")) return unusableColor(val.color, "color");
+    if (String(type).toLowerCase() !== "color" || val == null) return null;
+    const isUsable = isObj(val)
+      ? resolveColorRgba(val, byPath, [], null) || (typeof val.hex === "string" && parseCssColorToRgba(val.hex.trim()))
+      : typeof val === "string" && (CSS_UNKNOWN_COLOR_RE.test(val) || parseCssColorToRgba(val.trim()));
+    return isUsable ? null : dtcgColorValueProblem(val) || "not a parseable color";
+  };
+  const skipped = [];
+  for (const [mode, entries] of [["light", lightEntries], ["dark", darkEntries]]) {
+    for (const ent of entries.values()) {
+      const reason = unusableColor(ent.value, ent.type);
+      if (!reason) continue;
+      // A value that is left out still stops the export when it is unsafe.
+      if (cleanFmt === "css" || cleanFmt === "tailwind-v4") {
+        if (typeof ent.value === "string") cssSafeVal(ent, mode);
+      } else if (cleanFmt !== "dtcg") lineSafeVal(ent, mode);
+      if (!skipped.some((sk) => sk.path === ent.origPath)) skipped.push({ path: ent.origPath, value: fmtDtcgVal(ent.value), reason });
+    }
+  }
+  const skippedPaths = new Set(skipped.map((sk) => sk.path));
+  for (const entries of [lightEntries, darkEntries]) for (const [key, ent] of entries) if (skippedPaths.has(ent.origPath)) entries.delete(key);
+  const invalid = [...new Set(validation.valueIssues.filter((iss) => iss.type !== "legacy_key" && !skippedPaths.has(iss.path)).map((iss) => iss.path))];
+  const renamed = [];
+  const done = (content) => ({ content, skipped, invalid, renamed });
+
   // Format: DTCG JSON
   if (cleanFmt === "dtcg") {
     const rootTree = {};
@@ -14391,6 +14481,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       }
     };
     for (const rec of dtcgOutRecords) {
+      if (skippedPaths.has(rec.path)) continue;
       const leaf = {};
       if (typeof rec.type === "string" && rec.type) leaf.$type = rec.type;
       leaf.$value = rec.value;
@@ -14398,7 +14489,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       if (rec.extModes) leaf.$extensions = { mode: rec.extModes };
       setNestedLeaf(rec.path, leaf);
     }
-    return JSON.stringify(rootTree, null, 2) + "\n";
+    return done(JSON.stringify(rootTree, null, 2) + "\n");
   }
 
   // Expand composite typography objects into leaf entries for non-DTCG targets
@@ -14437,6 +14528,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     for (const ent of flatLight) {
       const rawVar = cleanFmt === "tailwind-v4" ? toTailwindV4VarName(ent.basePath, ent.type) : `--${toKebabSlug(ent.basePath) || "token"}`;
       const varName = allocCssVarName(rawVar, usedBaseVars);
+      if (varName !== rawVar) renamed.push({ path: ent.basePath, name: varName });
       baseVarByPath.set(ent.basePath, varName);
       baseLines.push(`  ${varName}: ${cssSafeVal(ent, "light")};`);
     }
@@ -14460,7 +14552,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     if (darkLines.length > 0) {
       lines.push("", '[data-theme="dark"], .dark {', ...darkLines, "}");
     }
-    return lines.join("\n") + "\n";
+    return done(lines.join("\n") + "\n");
   }
 
   // Helper: extract numeric dimension in points (16px base for rem/em)
@@ -14543,8 +14635,12 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       JSON.stringify(str).replace(/(\\+)u([0-9a-fA-F]{4})/g, (m, slashes, hex) =>
         slashes.length % 2 === 1 ? `${slashes.slice(0, -1)}\\u{${hex.toUpperCase()}}` : m
       );
+    const swiftNames = new Map(); // path -> name: a token has the same name in `Dark`
     const emitSwiftDecl = (ent, mode, usedLower, indent = "    ") => {
-      const ident = allocSwiftIdent(ent.basePath, usedLower);
+      const lightName = mode === "dark" ? swiftNames.get(ent.basePath) : undefined;
+      const ident = lightName ?? allocSwiftIdent(ent.basePath, usedLower);
+      if (!lightName && ident.replaceAll("`", "") !== toSwiftIdentBase(ent.basePath)) renamed.push({ path: ent.basePath, name: ident });
+      if (mode !== "dark") swiftNames.set(ent.basePath, ident);
       const tLow = typeof ent.type === "string" ? ent.type.toLowerCase() : "";
       if (tLow === "color" || (ent.value && typeof ent.value === "object" && Array.isArray(ent.value.components))) {
         const ch = resolveToSwiftChannels(ent.value, mode);
@@ -14591,21 +14687,20 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       return `${indent}public static let ${ident}: String = ${quoteSwiftString(strVal)}`;
     };
 
-    const usedLightSwift = new Set();
+    const usedSwift = new Set();
     const lines = ["import UIKit", "", "public enum Tokens {"];
     for (const ent of flatLight) {
-      lines.push(emitSwiftDecl(ent, "light", usedLightSwift, "    "));
+      lines.push(emitSwiftDecl(ent, "light", usedSwift, "    "));
     }
     if (flatDark.length > 0) {
-      const usedDarkSwift = new Set();
       lines.push("", "    public enum Dark {");
       for (const ent of flatDark) {
-        lines.push(emitSwiftDecl(ent, "dark", usedDarkSwift, "        "));
+        lines.push(emitSwiftDecl(ent, "dark", usedSwift, "        "));
       }
       lines.push("    }");
     }
     lines.push("}");
-    return lines.join("\n") + "\n";
+    return done(lines.join("\n") + "\n");
   }
 
   // Format: Android XML
@@ -14618,8 +14713,13 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     ) || /(?:^|\.)typography\..*size/i.test(normPath);
   };
   const usedAndroidNames = new Set();
+  const androidNames = new Map(); // path -> name: the dark value of a token has its name with `_dark`
   const emitAndroidLine = (ent, mode, suffixTag = "") => {
-    const resName = allocAndroidName(ent.basePath, usedAndroidNames, suffixTag);
+    const plainName = allocAndroidName(ent.basePath, new Set(), suffixTag);
+    const lightName = androidNames.get(ent.basePath);
+    const resName = suffixTag && lightName ? allocAndroidName(lightName, usedAndroidNames, suffixTag) : allocAndroidName(ent.basePath, usedAndroidNames, suffixTag);
+    if (!suffixTag) androidNames.set(ent.basePath, resName);
+    if (resName !== plainName && !renamed.some((x) => x.path === ent.basePath)) renamed.push({ path: ent.basePath, name: resName });
     const tLow = typeof ent.type === "string" ? ent.type.toLowerCase() : "";
     if (tLow === "color" || (ent.value && typeof ent.value === "object" && Array.isArray(ent.value.components))) {
       const rgba = resolveToColorRgba(ent.value, mode);
@@ -14651,7 +14751,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       return `  <integer name="${resName}">${ent.value}</integer>`;
     }
     const strVal = lineSafeVal(ent, mode);
-    return `  <string name="${resName}">${escapeXmlText(strVal)}</string>`;
+    return `  <string name="${resName}">${escapeAndroidString(strVal)}</string>`;
   };
 
   const xmlLines = ['<?xml version="1.0" encoding="utf-8"?>', "<resources>"];
@@ -14665,7 +14765,24 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     }
   }
   xmlLines.push("</resources>");
-  return xmlLines.join("\n") + "\n";
+  return done(xmlLines.join("\n") + "\n");
+}
+
+/** Writes an export to `out` or to stdout, tells on stderr what is not as in the token files, and ends the process: 1 when a color is left out. */
+function runExportCli(target, format, out, rootDir) {
+  try {
+    const { content, skipped, invalid, renamed } = exportDtcgTokensDetailed(target, format);
+    if (out) writeValidatedOutputFile(out, content, { label: "--out", rootDir });
+    else process.stdout.write(content); // with --out the file is the output: nothing from the token files reaches the log
+    const some = (list) => list.slice(0, 5).map((x) => escCtl(x)).join(", ") + (list.length > 5 ? ` and ${list.length - 5} more` : "");
+    if (renamed.length > 0) console.error(`Note: another token has the same name in this format, so the name got a number: ${some(renamed.map((x) => `${x.path} is ${x.name}`))}.`);
+    if (invalid.length > 0) console.error(`Note: exported as written, but \`dsaf tokens\` reports the value: ${some(invalid)}.`);
+    for (const sk of skipped) console.error(`Error: not exported: ${escCtl(sk.path)} = ${escCtl(sk.value)} (${escCtl(sk.reason)}).`);
+    process.exit(skipped.length > 0 ? 1 : 0);
+  } catch (err) {
+    console.error(`ERROR: ${safeErr(err)}`);
+    process.exit(errorExitCode(err));
+  }
 }
 
 // The self-test suite lives in audit-tokens-selftest.mjs and is loaded only for --self-test, so normal tokens runs never parse it.
@@ -14691,6 +14808,7 @@ async function runSelfTest() {
     evalCssNumericExpr,
     evaluateTonalGradeScale,
     exportDtcgTokens,
+    exportDtcgTokensDetailed,
     fontWeightNumber,
     extractAtThemeVars,
     extractSpacingValueBranches,
@@ -14815,16 +14933,7 @@ function main() {
         process.exit(2);
       }
     }
-    try {
-      const exported = exportDtcgTokens(target, exportFmt);
-      if (values.out) {
-        writeValidatedOutputFile(values.out, exported, { label: "--out", rootDir: targetRoot });
-      } else process.stdout.write(exported); // with --out the file is the output: nothing from the token files reaches the log
-      process.exit(0);
-    } catch (err) {
-      console.error(`ERROR: ${safeErr(err)}`);
-      process.exit(errorExitCode(err));
-    }
+    runExportCli(target, exportFmt, values.out, targetRoot);
   }
 
   let values;
@@ -14927,16 +15036,7 @@ function main() {
         process.exit(2);
       }
     }
-    try {
-      const exported = exportDtcgTokens(target, exportFmt);
-      if (values.out) {
-        writeValidatedOutputFile(values.out, exported, { label: "--out", rootDir: targetRoot });
-      } else process.stdout.write(exported); // with --out the file is the output: nothing from the token files reaches the log
-      process.exit(0);
-    } catch (err) {
-      console.error(`ERROR: ${safeErr(err)}`);
-      process.exit(errorExitCode(err));
-    }
+    runExportCli(target, exportFmt, values.out, targetRoot);
   }
   const selectedOutputs = [];
   if (values.format !== undefined) selectedOutputs.push(`--format=${escCtl(values.format)}`);
