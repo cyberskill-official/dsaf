@@ -123,6 +123,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A finding baseline is for one directory. `dsaf audit src`, or a report of `src`, with the baseline of the directory above stops with exit `2`. Use `dsaf audit . --scope src`. A package with a baseline of its own keeps it in the package, for example in `<package>/.dsaf/baseline.json`.
 - With `--scope <dir>`, some rules find what a scan of the whole project does not: totals of the directory (such as `dsaf/adoption-low`), the checks of a design system as a package, files that DSAF reads from the scanned directory (such as `DESIGN.md`), and tokens whose names several packages use. `docs/concepts.md` lists these rules. A baseline of the whole project does not have such findings, and the result then has a `notice`. Accept them once with `dsaf baseline write . --scope <dir> --allow-increase`. Later runs of `write` and `prune` for the whole project keep them.
 - A finding baseline notices when one more thing goes bad inside a finding that it accepted: another selector of a list without a focus style, another missing key of a locale, another `<nav>` without a name of its own. Such findings have their number in `defectCount`, and the entry keeps it. A finding with a higher number than its entry is new, also with `--changed-lines`; before, it passed. Entries of older baselines have no number and match as before: run `dsaf baseline write` once to record it. `docs/concepts.md` lists the rules, and what is still the same finding when it gets worse.
+- `dsaf/no-outline-none-naked`, `dsaf/focus-outline-keyboard-only` and `dsaf/no-hover-on-disabled` compare a focus or hover style with the same element at rest. A border, shadow or background that the element has without the focus too no longer counts as a focus style, so `.x { border: 1px solid navy; } .x:focus { border-color: navy; outline: 0; }` and `.x.selected, .x:focus { border-color: navy; outline: 0; }` are now findings. So is `button:hover, button:disabled:hover { … }`, also as two rules. `.x:hover, .x:focus { … }` and `button:hover, button:disabled { … }` are no longer reported. `docs/concepts.md` lists what is compared.
 
 ### Hardening and fixes
 
@@ -216,6 +217,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Findings of the token scan report their `column`.
 - Audit reports name the files that only the token scan left out (`tokens.leftOut`, `tokens.leftOutCount`), and `waivedFindings` rows have the `message`.
 - `dsaf/no-outline-none-naked` and `dsaf/no-hover-on-disabled` no longer report a selector list when each of its selectors is covered in a different way, such as `.a:focus, .b:focus { outline: none; }` with a `:focus-visible` ring for `.a` and a `::after` border for `.b`. The same selectors in two rules had no finding before either.
+- A selector list and the same rules written one by one give the same findings of these rules.
+- `dsaf fix` adds the focus ring to a rule whose focus style is the same as the look at rest.
 
 ## v2026.12.15 (2026-12-19)
 
