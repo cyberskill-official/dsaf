@@ -118,7 +118,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - A JSX `<label>` whose only expressions are texts (`{required && "*"}`, `` {`a ${b}`} ``, `{1}`) and that has no control is reported as not associated.
 - `autoFocus` under `!open && …` is reported: the field is there from the start, nobody opened it.
 - A finding baseline identifies a finding by what it is about: the element or declaration it stands on, the tokens it names, or the component. Moving or commenting accepted code no longer makes it new, and neither does what formatters and minifiers usually rewrite; `docs/concepts.md` lists what is covered. Existing baselines keep working for the code they were written for. Rewrite them with `dsaf baseline write` before you reformat that code.
-- `dsaf/craft-cramped-padding` is judged from the distance of the text to each edge that can be seen, with the padding of inner wrappers. Hero sections, cards that start with an image and quotes with a bar on one side are no longer reported. A card whose text touches one pair of edges is, even when a wrapper pads the other pair.
+- `dsaf/craft-cramped-padding` is judged from the distance of the text to each edge that can be seen, with the padding of inner wrappers. Hero sections, cards that start with an image, quotes with a bar on one side, and bars and menus whose items have padding of their own are no longer reported. A card whose text touches one pair of edges is, even when a wrapper or a link around the content pads the other pair.
 - `dsaf/runtime-broken-image` reports only images that finished loading without pixels. Lazy images that were not requested yet, images still loading and images without a source no longer block.
 - `dsaf/craft-tight-leading` counts the lines that the browser drew: long or padded text on one line is no longer reported. The line length rule judges the longest drawn line, so an address with line breaks is no longer reported.
 - A finding baseline is for one directory. `dsaf audit src`, or a report of `src`, with the baseline of the directory above stops with exit `2`. Use `dsaf audit . --scope src`.
@@ -212,7 +212,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - With `--changed-lines`, a finding that the pull request moves keeps its baseline entry when an identical, never accepted finding exists elsewhere.
 - Text, Markdown, HTML and dense output say how many baseline entries were not judged and how many are waived.
 - `hook check --json` lists all files it left out, not the first 200. Token reports name the files they left out (`leftOut`), the profile and the config.
-- Rules inside Sass `@at-root` and `@nest` are read with the selector that is written, not with that of the rule around them.
+- Rules inside Sass `@at-root` and `@nest`, also in an `@at-root { … }` block, are read with the selector that is written, not with that of the rule around them. `@at-root (without: media)` keeps the rule around it, as in Sass.
 - Findings of the token scan report their `column`.
 - Audit reports name the files that only the token scan left out (`tokens.leftOut`, `tokens.leftOutCount`), and `waivedFindings` rows have the `message`.
 
