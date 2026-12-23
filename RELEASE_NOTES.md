@@ -132,6 +132,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `--changed-lines` compares with the merge base in memory. It writes no temporary files, works with installed packages, generated files and an added or renamed DESIGN.md, and in a partial clone downloads only the old contents of the changed files.
 - An old rejected `dsaf-ignore` comment no longer gates when a line below it changes.
 - On macOS, a file with a decomposed name no longer counts as new.
+- `dsaf runtime` and `dsaf inspect` wait up to 5 seconds for a popup that the page has opened before they finish the page, so that it is closed and noted. Before, a popup that the browser reported late could be missing from the notes, most often in `dsaf inspect`. In Chromium, popups to `data:`, `javascript:` and `mailto:` addresses are noted too. Each page takes about 0.1 seconds longer in WebKit and Firefox.
 
 ## v2026.12.15 (2026-12-19)
 
