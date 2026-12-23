@@ -408,7 +408,7 @@ export function runSelfTest({
         // A gone path in the hook of the user is said.
         writeFileSync(file, bytes.replace(/npx -y @cyberskill[^" ]+ hook/, "node " + join(base, "gone").replaceAll("\\\\", "/") + "/dsaf-hook.mjs"));
         const hook = runDoctor(join(base, "real/app"), { home, offline: true }).checks.find((c) => c.id === "edit_time_hook");
-        check("doctor, a path that is gone", hook.status === "WARN" && hook.detail.includes("/gone/dsaf-hook.mjs") && hook.fix.endsWith("hook install --agent " + agent + " --dir ~"), hook);
+        check("doctor, a path that is gone", hook.status === "WARN" && hook.detail.replaceAll("\\\\", "/").includes("/gone/dsaf-hook.mjs") && hook.fix.endsWith("hook install --agent " + agent + " --dir ~"), hook);
       }
       console.log(JSON.stringify({ n, wrong }));
     `;
