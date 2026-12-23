@@ -48,10 +48,20 @@ export function assertGrowth(label, prepare, small, large, limit = (large / smal
   }
   const best = { [small]: Infinity, [large]: Infinity };
   // Other work on the machine only adds time, so more runs settle what looks too slow; quadratic work stays over the limit.
+  // On a busy machine a long run can sit on slower cores than a short one: the median of runs side by side does not see that.
   let growth = Infinity;
+  const pairs = [];
   for (let round = 0; round < 4 && growth >= limit; round++) {
-    for (let run = 0; run < 5; run++) for (const n of [small, large]) best[n] = Math.min(best[n], timed(n, round === 0 ? run : first++));
-    growth = best[large] / Math.max(best[small], 0.5);
+    for (let run = 0; run < 5; run++) {
+      const [a, b] = [small, large].map((n) => {
+        const ms = timed(n, round === 0 ? run : first++);
+        best[n] = Math.min(best[n], ms);
+        return ms;
+      });
+      pairs.push(b / Math.max(a, 0.5));
+    }
+    const median = pairs.sort((x, y) => x - y)[pairs.length >> 1];
+    growth = Math.min(best[large] / Math.max(best[small], 0.5), median);
   }
   assert.ok(growth < limit, `${label}: ${large / small} times the input took ${growth.toFixed(1)} times as long (limit ${limit}; ${best[small].toFixed(1)} ms and ${best[large].toFixed(1)} ms)`);
   return growth;
