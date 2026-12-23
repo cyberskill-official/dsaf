@@ -87,7 +87,7 @@ A symbolic link that stays inside the scanned directory is followed, and its tar
 
 ### Default exclusions
 
-`check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped. `doctor` (token files), `figma-diff` (`--tokens` directory), `recon` and `ds-manifest` use the same list, with the difference noted below.
+`check`, `audit`, `hook check`, `tokens` and `adoption` leave these paths out. They count as excluded, not as skipped, with one exception: `check` and `audit` list DSAF reports that an earlier run left in such a directory (for example `audit-output/`) as skipped (`dsaf-output`). The heading then reads `PARTIAL`, and `--fail-on-unanalysed` fails until the reports are removed. `doctor` (token files), `figma-diff` (`--tokens` directory), `recon` and `ds-manifest` use the same list, with the difference noted below.
 
 The `check-design-discipline.mjs` checker that `dsaf guardrails` writes leaves the same paths out. It reads no `dsaf.config.json`, so `defaultIgnores` and `ignores` do not change what it reads. See [what else differs](cli-reference.md#the-generated-guardrail-checker).
 
@@ -130,7 +130,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 |---|---|---|---|---|
 | `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error, Playwright or the browser not installed, or the `--cdp` endpoint not reachable | Incomplete execution: the browser failed to start, or a target could not be loaded or did not finish in time (see below) |
 | `dsaf inspect <target>` | Element inspected cleanly | Target element not found | Usage/input error, or Playwright or the browser not installed | Incomplete execution: the browser failed to start, or the page did not finish within `--target-timeout` |
-| `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input, I/O, or config policy error | Internal runtime error |
+| `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input or config policy error | A file could not be written, or internal runtime error |
 | `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input or I/O error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) or internal runtime error |
 | `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input or I/O error | Internal runtime error |
 | `dsaf adoption <dir>` | Report generated with zero Floor findings | One or more Floor findings detected | Usage/input, I/O, or config policy error | Internal runtime error |

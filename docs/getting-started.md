@@ -33,7 +33,7 @@ npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-outpu
 `--out <dir>` writes `audit-summary.json`, `audit-summary.md`, `recon.json`, and `tokens.json`, plus `runtime.json`, `figma-diff.json` / `.md`, and `audit-diff.md` when those phases execute.
 
 ::: tip Keep HTML reports inside `audit-output/`
-`audit-output/` is excluded automatically from later scans. Writing an HTML report file outside that directory causes subsequent `dsaf check` or `dsaf audit` runs to scan the report itself as an application page.
+`audit-output/` is not scanned on later runs; reports of an earlier run are listed as skipped (see [exit codes](exit-codes.md)). Writing an HTML report file outside that directory causes subsequent `dsaf check` or `dsaf audit` runs to scan the report itself as an application page.
 :::
 
 ## 3. Read the verdict and exit codes

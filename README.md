@@ -77,7 +77,7 @@ To write an offline HTML report alongside structured JSON, Markdown, reconnaissa
 npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output
 ```
 
-Always keep generated HTML reports inside `audit-output/` (or pass `--out ./audit-output`): DSAF automatically excludes `audit-output/` from subsequent scans, whereas an HTML file saved at the repository root would be scanned as an application page on later runs.
+Always keep generated HTML reports inside `audit-output/` (or pass `--out ./audit-output`): DSAF does not scan `audit-output/` on later runs (reports of an earlier run are listed as skipped, see [exit codes](docs/exit-codes.md)), whereas an HTML file saved at the repository root would be scanned as an application page on later runs.
 
 ### 2. Integrate with AI coding agents and Model Context Protocol
 
@@ -314,7 +314,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 |---|---|
 | `dsaf setup [target]` | Install the agent skill and Model Context Protocol server configuration (`--agent`, `--scope`, `--with-hook`, `--with-ci`, `--with-auto-update`, `--track-latest`). |
 | `dsaf update` / `dsaf upgrade [target]` | Check (`--check --fail-if-outdated`) or synchronize skills, personas, guardrails, pinned workflows, and client configurations. |
-| `dsaf guardrails [target]` | Generate CI discipline scripts, regression workflows, `AGENTS-dsaf-rules.md`, `llms.txt`/`llms-full.txt`, starter `DESIGN.md`, or standalone `--plugin` bundles. |
+| `dsaf guardrails [target] --out <dir>` | Generate CI discipline scripts, regression workflows, `AGENTS-dsaf-rules.md`, `llms.txt`/`llms-full.txt`, starter `DESIGN.md`, or standalone `--plugin` bundles. |
 | `dsaf hook check` / `hook stdin` / `hook install` | Run static checks on files or live agent edits (`--tier`, `--changed`, `--cache`, `--sarif`) and install editor hooks. |
 | `dsaf rules [--for <paths>] [--diff <ref>]` | Return only the rules, token guidance, and `DESIGN.md` constraints relevant to modified file paths (`--format dense`). |
 | `dsaf mcp` / `dsaf mcp install` | Run the 16-tool stdio Model Context Protocol server or write client server configurations. |
@@ -338,7 +338,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 The published npm package (`package.json#files`) ships only `bin/`, `skill/` (without the `skill/scripts/*-selftest.mjs` self-test suites), `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
 
-Run the full integrity suite (roughly eight minutes on a recent laptop, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
+Run the full integrity suite (5 to 10 minutes, depending on the machine, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
 
 ```bash
 git clone https://github.com/cyberskill-official/dsaf.git
