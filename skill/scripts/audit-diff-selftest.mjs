@@ -13,7 +13,9 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compute } from "./compute-scorecard.mjs";
-import { normalizeSnippet as normalizeLine } from "./lib/finding-identity.mjs";
+import { aboutOf, normalizeSnippet as normalizeLine, normalizeUnit, readSource } from "./lib/finding-identity.mjs";
+import { identityOfRule } from "./audit-diff.mjs";
+import { RULE_CATALOG } from "./ci-report.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { assertGrowth } from "./timing-budget-selftest.mjs";
 
@@ -782,9 +784,9 @@ export function runSelfTest({
     mkdirSync(join(repoA, "src"), { recursive: true });
     writeFileSync(join(repoA, "src/s.css"), ".card { transition: all 0.3s ease; }\n.badge { color: #ff00aa; }\n");
     writeFileSync(join(repoA, "src/App.tsx"), "export const A = () => (\n  <button type=\"button\"></button>\n);\n");
-    const fT = { file: "src/s.css", line: 1, ruleId: "dsaf/no-transition-all", tier: "reflex", message: "Disallowed `transition: all 0.3s ease`." };
-    const fC = { file: "src/s.css", line: 2, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "Hardcoded hex color `#ff00aa`." };
-    const fB = { file: join(repoA, "src/App.tsx"), line: 2, ruleId: "dsaf/a11y-button-name", tier: "floor", message: "`<button>` has no accessible name." };
+    const fT = { file: "src/s.css", line: 1, column: 9, ruleId: "dsaf/no-transition-all", tier: "reflex", message: "Disallowed `transition: all 0.3s ease`." };
+    const fC = { file: "src/s.css", line: 2, column: 17, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "Hardcoded hex color `#ff00aa`." };
+    const fB = { file: join(repoA, "src/App.tsx"), line: 2, column: 3, ruleId: "dsaf/a11y-button-name", tier: "floor", message: "`<button>` has no accessible name." };
     const d6Base = join(d6Tmp, "base.json");
     const d6Doc = writeFindingBaseline({ profile: "strict", ciFindings: [fT, fC, fB] }, d6Base, { repoRoot: repoA });
     assert.equal(d6Doc.schema, BASELINE_SCHEMA_V2);
@@ -842,9 +844,9 @@ export function runSelfTest({
     writeFileSync(join(repoB, "app/theme.css"), "\n\n.badge { color:#FF00AA }\n.card {\n  transition:\n    all\n    .3s\n    ease;\n}\n");
     writeFileSync(join(repoB, "app/ui/App.tsx"), "export const A = () => (\n  <button\n    type='button'\n  ></button>\n);\n");
     const curB = [
-      { file: "app/theme.css", line: 5, ruleId: "dsaf/no-transition-all", tier: "floor", message: "reworded by another engine" },
-      { file: "app/theme.css", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "Hardcoded color outside token block" },
-      { file: "app/ui/App.tsx", line: 2, ruleId: "dsaf/a11y-button-name", tier: "floor", message: "button needs a name" },
+      { file: "app/theme.css", line: 5, column: 3, ruleId: "dsaf/no-transition-all", tier: "floor", message: "reworded by another engine" },
+      { file: "app/theme.css", line: 3, column: 16, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "Hardcoded color outside token block" },
+      { file: "app/ui/App.tsx", line: 2, column: 3, ruleId: "dsaf/a11y-button-name", tier: "floor", message: "button needs a name" },
     ];
     const d6Moved = diffFindingsAgainstBaseline(curB, d6Doc, { repoRoot: repoB });
     assert.equal(d6Moved.newCount, 0, `rename + reformat + reword must yield 0 new: ${JSON.stringify(d6Moved.newFindings)}`);
@@ -959,7 +961,7 @@ export function runSelfTest({
     assert.throws(() => diffFindingsAgainstBaseline([], { schema: BASELINE_SCHEMA_V2, entries: [{ ruleId: "x" }] }), /Invalid baseline entry at index 0/);
     assert.throws(() => diffFindingsAgainstBaseline([], { schema: "dsaf-baseline/9", entries: [] }), /Invalid finding baseline/);
 
-    // Runtime findings: selector replaces the snippet; host/port and message never matter; a route change is `moved`
+    // Runtime findings: selector replaces the snippet; host/port and message never matter; on another route it is new
     const rt = (url, selector, message = "m") => ({ file: url, ruleId: "dsaf/runtime-contrast", tier: "floor", selector, message });
     const d6RtBase = writeFindingBaseline([rt("http://localhost:3000/checkout", "#pay > button"), { file: "runtime", ruleId: "dsaf/runtime-focus", selector: ".nav a" }], join(d6Tmp, "rt.json"));
     assert.deepEqual(d6RtBase.entries.map((e) => e.file).sort(), ["/checkout", "runtime"]);
@@ -970,7 +972,7 @@ export function runSelfTest({
     assert.equal(d6Rt.newCount, 1);
     assert.equal(d6Rt.newFindings[0].selector, "#other");
     assert.equal(d6Rt.baselinedCount, 2);
-    assert.equal(diffFindingsAgainstBaseline([rt("http://x/cart", "#pay > button")], d6RtBase).movedCount, 1);
+    assert.deepEqual(((d) => [d.newCount, d.movedCount])(diffFindingsAgainstBaseline([rt("http://x/cart", "#pay > button")], d6RtBase)), [1, 0]);
 
     // Column-precise hash: two findings of one rule on one line; editing the first declaration must not re-key the second
     const repoC = join(d6Tmp, "c/repo");
@@ -1002,6 +1004,9 @@ export function runSelfTest({
     assert.throws(() => writeFindingBaseline(colCur, colBase, { repoRoot: repoC }), /Refusing to grow finding baseline .*1 finding\(s\)/, "ratchet counts the one re-keyed finding");
     // renamed file + the same edit: the neighbour is found by its own hash under the new path -> moved
     colCss("#00f", "src/n.css");
+    // while the old file still has the declaration, but no finding for it, nobody knows: new
+    assert.deepEqual(counts(diffFindingsAgainstBaseline([colF(10, "src/n.css"), colF(27, "src/n.css")], colDoc, { repoRoot: repoC })), [0, 2, 4, 0]);
+    rmSync(join(repoC, "src/m.css"));
     assert.deepEqual(counts(diffFindingsAgainstBaseline([colF(10, "src/n.css"), colF(27, "src/n.css")], colDoc, { repoRoot: repoC })), [1, 1, 3, 1]);
     // An entry of an earlier release answers in its own file, or for a file that is gone; never for a copy.
     colCss("#f00", "src/n.css");
@@ -1088,7 +1093,7 @@ export function runSelfTest({
         [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: hostSecret, line: 1, value: "fallback-val" }],
         join(r4SecRepo, "no-root-base.json")
       );
-      const expectedFallbackHash = "s:" + createHash("sha256").update("fallback-val").digest("hex").slice(0, 16);
+      const expectedFallbackHash = "s:" + createHash("sha256").update("message\0fallback-val\0").digest("hex").slice(0, 16);
       assert.equal(noRootBase.entries[0].snippetHash, expectedFallbackHash, "R8-SEC-M1: buildV2Records without repoRoot must not read host files");
 
       // R9-SEC-M1: Untrusted parsedFindings.target must not supply repoRoot or outGuardRoot on CLI when --repo-root/--target omitted
@@ -1102,7 +1107,7 @@ export function runSelfTest({
         poisonFindings,
         JSON.stringify({
           target: victimDir,
-          findings: [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: "secret.css", line: 1, value: "fallback-nonmatching" }],
+          findings: [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: "secret.css", line: 1, column: 17, value: "fallback-nonmatching" }],
         })
       );
       const cliNoRootRes = spawnSync(
@@ -1110,10 +1115,9 @@ export function runSelfTest({
         [r1DiffSelf, "--write-baseline", join(attackerDir, "b1.json"), "--findings", poisonFindings, "--json"],
         { encoding: "utf8" }
       );
-      assert.equal(cliNoRootRes.status, 0, `R9-SEC-M1: ${cliNoRootRes.stderr}`);
-      const cliNoRootDoc = JSON.parse(cliNoRootRes.stdout);
-      const expectedNonMatching = "s:" + createHash("sha256").update("fallback-nonmatching").digest("hex").slice(0, 16);
-      assert.equal(cliNoRootDoc.entries[0].snippetHash, expectedNonMatching, "R9-SEC-M1: untrusted findings.target must not be used as repoRoot");
+      assert.equal(cliNoRootRes.status, 2, "R9-SEC-M1: untrusted findings.target must not be used as repoRoot, and the file is not in the current directory");
+      assert.match(cliNoRootRes.stderr, /names secret\.css, which is not in the current directory/, "R9-SEC-M1");
+      assert.equal(existsSync(join(attackerDir, "b1.json")), false, "R9-SEC-M1");
     }
 
     // R8-SEC-M2: Markdown renderers must escape HTML/links/@mentions/backticks in prose/notes/reasons
@@ -1305,7 +1309,7 @@ export function runSelfTest({
           const rule = `a{color:red;top:1px}${eol}`;
           writeFileSync(join(d6Tmp, "growth.css"), rule.repeat(n));
           const list = Array.from({ length: n }, (_, i) => ({ ruleId: "dsaf/named-color", tier: "reflex", file: "growth.css", line: eol ? i + 1 : 1, ...(hasColumn ? { column: (eol ? 0 : i * rule.length) + 4 } : { message: "Named color `red`" }) }));
-          return () => assert.equal(buildV2Records(list, d6Tmp).filter((r) => r.snippetHash === `s:${earlierHash("color:red")}` && r.earlier().length > 0).length, n);
+          return () => assert.equal(buildV2Records(list, d6Tmp).filter((r) => r.unit === (hasColumn ? "color:red" : undefined) && r.earlier().length > 0).length, n);
         }, 2000, 16000);
       }
       assertGrowth("R14-release-11: matching equal findings", (n) => {
@@ -1552,6 +1556,8 @@ export function runSelfTest({
       // R14-gate-53: write --scope over a shared baseline keeps the entries outside the scope, and the ratchet inside it
       put("lib/b.jsx", `export const B = () => ${img}`);
       assert.equal(run("write", dir, "--scope", "lib").status, 0);
+      assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx", "lib/c.jsx"], "R14-gate-53: lib/c.jsx is gone, but its element can be in a file outside the scope");
+      assert.equal(run("write", dir).status, 0);
       assert.deepEqual(filesIn(), ["a.html", "lib/b.jsx"], "R14-gate-53");
       put("lib/new.jsx", `export const N = () => ${img}`);
       const grown = run("write", dir, "--scope", "lib");
@@ -1580,7 +1586,7 @@ export function runSelfTest({
       const other = opened(["page.html"], [at("page.html", ".terms")]);
       const pay = opened(["pay.html"], [at("pay.html", ".old")]);
       assert.deepEqual([asBefore, other, pay].map((r) => count(news(r, seenBefore))), [[0, 1, 0, 0, 0], [1, 0, 0, 1, 0], [1, 0, 0, 0, 1]], "R14-gate-54");
-      assert.deepEqual(count(news(opened(["page.html", "pay.html"], [at("pay.html", ".old")]), seenBefore)), [0, 1, 1, 0, 0], "R14-gate-54: control: the element went to another page");
+      assert.deepEqual(count(news(opened(["page.html", "pay.html"], [at("pay.html", ".old")]), seenBefore)), [1, 0, 0, 1, 0], "R14-gate-54: the same element on another page is another finding");
       assert.deepEqual(count(news(opened([], []), seenBefore)), [0, 0, 0, 0, 1], "R14-gate-54: a run without a browser does not resolve it");
       // an entry of an earlier release: it matches on its own page only, and the result says so
       const oldDoc = { ...seenBefore, waived: undefined, entries: [{ ruleId: "axe/color-contrast", tier: "floor", file: "page.html", snippetHash: earlierHash("<!doctype html>"), occurrence: 0 }] };
@@ -1599,7 +1605,7 @@ export function runSelfTest({
       }
       const zero = writeFindingBaseline(opened(["page.html"], [at("page.html", ".old")], { options: ["chromium", "zero-js"] }), join(dir, "zero.json"), { repoRoot: dir });
       const both = ["page.html", "pay.html"];
-      for (const [more, copyIsNew] of [
+      for (const [more, isUnjudged] of [
         [{ options: ["chromium", "zero-js"] }, 0],
         [{ options: ["chromium"] }, 1],
         [{ options: ["firefox", "zero-js"] }, 1],
@@ -1608,7 +1614,7 @@ export function runSelfTest({
         [{ options: ["chromium", "zero-js"], needsReview: [{ ruleId: "axe/*", file: "pay.html", message: "axe-core did not run" }] }, 0],
       ]) {
         const [fixed, copied] = [[], [at("pay.html", ".old")]].map((list) => news(opened(both, list, more), zero));
-        assert.deepEqual([fixed.resolvedCount, fixed.notJudgedCount ?? 0, copied.newCount], [1 - copyIsNew, copyIsNew, copyIsNew], `R14-gate-56 ${JSON.stringify(more)}`);
+        assert.deepEqual([fixed.resolvedCount, fixed.notJudgedCount ?? 0, copied.newCount], [1 - isUnjudged, isUnjudged, 1], `R14-gate-56 ${JSON.stringify(more)}`);
       }
 
       put("DESIGN.md", "# x\n"), mkdirSync(join(dir, ".dsaf"), { recursive: true }), put(".dsaf/waivers.json", "{}"), put("a.css", ".a { left: 0; }\n");
@@ -1664,6 +1670,85 @@ export function runSelfTest({
       assert.equal(filesIn().length, 7, "R14-gate-56: write");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  {
+    // R14-gate-68: what a finding of each rule is known by, in a finding baseline. For a new rule, decide what its finding is
+    // about, and add it here and, when it is not a rule of the file or token scan, to KINDS in lib/finding-identity.mjs.
+    const byKind = {
+      token:
+        "design-md-broken-ref design-md-contrast-fail design-md-duplicate-key design-md-invalid-color design-md-missing-primary design-md-orphan-token design-md-section-order design-md-token-like-ignored design-md-unquoted-hex dtcg-circular-ref dtcg-contrast-fail dtcg-contrast-possible dtcg-invalid-color dtcg-invalid-composite dtcg-invalid-dimension dtcg-invalid-font-weight dtcg-invalid-name dtcg-legacy-key dtcg-missing-type dtcg-type-mismatch dtcg-unresolved-ref token-cvd-indistinct token-grade-contrast token-skeleton-contrast token-syntax-contrast",
+      place:
+        "a11y-anchor-is-valid a11y-area-alt a11y-aria-allowed-attr a11y-aria-hidden-body a11y-aria-hidden-focus a11y-aria-props a11y-aria-required-attr a11y-aria-roles a11y-aria-valid-attr-value a11y-autocomplete-valid a11y-button-name a11y-click-events-have-key-events a11y-frame-title a11y-heading-has-content a11y-heading-order a11y-html-has-lang a11y-html-lang-valid a11y-image-alt a11y-interactive-supports-focus a11y-label a11y-landmark-unique a11y-link-name a11y-listitem a11y-media-has-caption a11y-meta-refresh a11y-meta-viewport a11y-mouse-events-have-key-events a11y-nested-interactive a11y-no-autofocus a11y-no-autoplay-audio a11y-no-distracting-elements a11y-no-duplicate-id a11y-object-alt a11y-positive-tabindex a11y-role-img-name a11y-select-name a11y-table-headers a11y-td-headers-attr css-proliferation deprecated-prop-used disabled-cursor focus-outline-keyboard-only hardcoded-color important-override motion-raw-timing named-color no-100vw no-autoplay-unmuted no-classname-clobber no-component-color-override no-dark-variant-override no-hidden-at-rest no-hover-on-disabled no-layout-transition no-outline-none-naked no-physical-properties no-spectral-tailwind-color no-transition-all no-unguarded-ime-keydown no-useless-hover off-grid-spacing off-scale-font-size off-scale-radius off-scale-spacing off-scale-z-index semantic-orphan-var shadow-part-drift style-object-color tailwind-arbitrary tailwind-theme-contract token-role-mismatch",
+      comment:
+        "floor-waiver-rejected unused-ignore waiver-malformed waiver-reason-weak",
+      message:
+        "ci-soft-skip design-md-incomplete new-drift-finding policy-changed provenance-stale registry-schema-invalid regression-detected waiver-expired waiver-receipt-drift",
+      browser:
+        "brand-drift-fail craft-accent-area-budget craft-all-caps-body craft-clipped-overflow craft-concentric-radius craft-control-rhythm craft-cramped-padding craft-edge-flush craft-gray-on-color craft-heading-orphan craft-heading-skip craft-justified-text craft-line-length craft-text-occlusion craft-tight-leading craft-tiny-text multipage-inconsistency runtime-broken-image runtime-check-failed runtime-contrast runtime-covered-text runtime-dark-light-patch runtime-diacritic-clip runtime-disabled-contrast runtime-disabled-cursor runtime-disabled-hover runtime-focus-leak runtime-focus-obscured runtime-focus-pixel-fail runtime-forced-colors runtime-interaction-fail runtime-invalid-disabled-distinction runtime-ios-input-zoom runtime-keyboard-trap runtime-label-in-name runtime-layout-clip runtime-modal-stack runtime-overflow runtime-pointer-cancellation runtime-reflow-400-overflow runtime-rtl runtime-screenshot-diff runtime-script-error runtime-shell-contract runtime-table-headers runtime-target-size runtime-text-spacing-clip runtime-theme-scope-leak runtime-wai-aria-fail runtime-wiring-diff runtime-zero-js-fail runtime-zoom-200-clip slop-ai-tell",
+      project:
+        "adoption-low story-coverage-gap",
+      file:
+        "a11y-document-title a11y-landmark-main bilingual-parity-gap bundle-gzip-budget component-parity-gap duplicate-animation-lib llms-txt-missing manifest-coverage-gap optional-peer-leak rsc-barrel-use-client",
+    };
+    const listed = new Map(Object.entries(byKind).flatMap(([kind, ids]) => ids.split(" ").map((id) => [`dsaf/${id}`, kind])));
+    for (const id of Object.keys(RULE_CATALOG)) assert.equal(identityOfRule(id)?.kind, listed.get(id) ?? "(not in the list)", `R14-gate-68: ${id}`);
+    assert.deepEqual([...listed.keys()].filter((id) => !(id in RULE_CATALOG)), [], "R14-gate-68: only rules that exist");
+    assert.equal(identityOfRule("dsaf/brand-new-rule"), undefined, "R14-gate-68: nobody has decided on it");
+    assert.equal(identityOfRule("acme/no-px").kind, "place", "R14-gate-68: a custom rule is one of the file scan");
+  }
+
+  {
+    // R14-gate-71: what formatters and minifiers rewrite, and what is another text.
+    const pairs = [
+      ["<div onClick={e => go(e)}>", "<div onClick={(e) => go(e)}>"],
+      ["async x=>1", "async (x) => 1"],
+      ['<img src={"/a.png"} />', "<img src='/a.png'>"],
+      ["title='it\\'s'", 'title="it\'s"'],
+      ["icon={ok && <b/>}", "icon={ok && (\n  <b />\n)}"],
+      ["onClick={() => (a ? b : c)}", "onClick={()=>a?b:c}"],
+      ["k={a&&b||c}", "k={(a && b) || c}"],
+      ["f([a, b,], { c: 1, })", "f([a,b],{c:1})"],
+      ["margin: 0.50EM 0px #AABBCC !IMPORTANT;", "margin:.5em 0 #abc!important"],
+      ["a*(b+c)", "a*b+c", false],
+      ["k={(a||b)&&c}", "k={a||b&&c}", false],
+      ["k={(a?b:c)||d}", "k={a?b:c||d}", false],
+      ["calc((1px + 2px) * 3)", "calc(1px + 2px * 3)", false],
+      ["src={`/a.png`}", 'src="/a.png"', false],
+      ["(a, b) => a", "(a) => a", false],
+      ["f(a)(b)", "f(a, b)", false],
+      ["margin: 13px", "margin: 1.3px", false],
+    ];
+    for (const [a, b, isSame = true] of pairs) assert.equal(normalizeUnit(a) === normalizeUnit(b), isSame, `R14-gate-71: ${a} | ${b}`);
+    // The part under the column, and no answer without one: never the first part of the line.
+    const about = (file, text, needle, more = {}) => aboutOf(readSource(text, file), { ruleId: "dsaf/x", message: "m", line: 1, column: text.indexOf(needle) + 1, ...more }, { kind: "place" });
+    const jsx = "export const A = () => { return<div style={{ margin: 27 }} onClick={() => { go }}>a</div>; };\n";
+    assert.equal(about("a.jsx", jsx, "27").unit, about("a.jsx", jsx, "<div").unit, "R14-gate-71: a number in an attribute");
+    assert.match(about("a.jsx", jsx, "27").unit, /^<div style=/, "R14-gate-71: an element right behind return");
+    assert.equal(about("a.html", '<div style="margin:0"><p style="margin:13px">a</p></div>\n', "13px").unit, "<p style=margin:13px>", "R14-gate-71: the element of the attribute");
+    for (const [file, text, needle, more] of [
+      ["a.css", ".a { left: 0; right: 0 }\n", "", { column: undefined }],
+      ["a.css", ".a { left: 0; /* right: 0 */ }\n", "right"],
+      ["a.css", ".a { left: 0 }\n", "", { column: 99 }],
+      ["a.css", ".a { left: 0 }\n", "", { line: 9 }],
+      ["a.js", "run(() => { go });\n", "go"],
+    ]) assert.equal(about(file, text, needle, more), null, `R14-gate-71: nobody knows what is meant in ${text}`);
+    assert.equal(about("a.css", "left: 0\n", "", { column: undefined }).unit, "left:0", "R14-gate-71: a line with one part needs no column");
+    // Both tokens of a pair, its mode, and the token itself; the ratio is not part of it.
+    const tokens = '{ "color": { "text": { "$value": "#777" }, "card": { "$value": "#ddd" } } }\n';
+    const pair = (bg, mode, ratio) => aboutOf(readSource(tokens, "t.tokens.json"), { ruleId: "dsaf/dtcg-contrast-fail", line: 1, message: `DTCG contrast fail (${mode}): color.text on ${bg} = ${ratio}:1 (< 4.5:1)` }, identityOfRule("dsaf/dtcg-contrast-fail")).text;
+    assert.equal(pair("color.card", "light", 2.1), pair("color.card", "light", 2.2), "R14-gate-71: a pair");
+    assert.equal(new Set([pair("color.card", "light", 2), pair("color.panel", "light", 2), pair("color.card", "dark", 2)]).size, 3, "R14-gate-71: another token or another mode is another pair");
+    // Several findings of one rule can be about one file.
+    for (const [rule, message] of [
+      ["component-parity-gap", (name, rest) => `Component '${name}' has incomplete 5-way parity (missing: ${rest}).`],
+      ["bilingual-parity-gap", (name, rest) => `Locale '${name}' is missing ${rest.length} translation key(s): ${rest}.`],
+      ["optional-peer-leak", (name, rest) => `Core entrypoint '${rest}' statically imports optional peerDependency '${name}'; isolate it.`],
+    ]) {
+      const text = (name, rest) => aboutOf(null, { ruleId: `dsaf/${rule}`, line: 1, message: message(name, rest) }, identityOfRule(`dsaf/${rule}`)).text;
+      assert.equal(text("Card", "docs"), text("Card", "docs, story"), `R14-gate-71: ${rule}, the same subject`);
+      assert.notEqual(text("Card", "docs"), text("Modal", "docs"), `R14-gate-71: ${rule}, another subject`);
     }
   }
 

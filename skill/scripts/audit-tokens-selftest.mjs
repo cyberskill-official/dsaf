@@ -9445,7 +9445,7 @@ export function runSelfTest({
     assert.throws(() => exportDtcgTokens(unsafe, "css"), /unsafe CSS delimiters/, "R14-tokens-36: control");
   });
   section("r14-checker-27", () => {
-    // R14-checker-27: a waiver on a long line covers one declaration here too, and the reports carry no column.
+    // R14-checker-27: a waiver on a long line covers one declaration here too, and a finding has the column of its own (R14-gate-70).
     const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-27-"));
     try {
       const config = { path: join(dir, "dsaf.config.json"), customRules: [{ id: "acme/no-z", level: "warn", message: "m", declaration: { property: "z-index" } }] };
@@ -9470,7 +9470,9 @@ export function runSelfTest({
           const found = scan(file, source);
           const count = (list) => list.filter((f) => f.ruleId === id).length;
           assert.deepEqual([count(found.active), count(found.waived)], [2, 1], `R14-checker-27 ${id} in ${file}`);
-          assert.ok([...found.active, ...found.waived].every((f) => f.column === undefined), `R14-checker-27 ${id} in ${file}: columns`);
+          const [lineText, all] = [source.split("\n").find((text) => text.includes(a)), [...found.active, ...found.waived].filter((f) => f.ruleId === id)];
+          const isIn = (f, declaration) => f.column > lineText.indexOf(declaration) && f.column <= lineText.indexOf(declaration) + declaration.length;
+          for (const declaration of [a, b, c]) assert.equal(all.filter((f) => isIn(f, declaration)).length, 1, `R14-gate-70 ${id} in ${file}: ${declaration}: ${JSON.stringify(all)}`);
           assert.ok(!JSON.stringify(census).includes('"column"'), `R14-checker-27 ${id} in ${file}: columns in the census`);
         }
       }

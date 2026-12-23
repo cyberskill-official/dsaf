@@ -13341,14 +13341,15 @@ export function scanTarget(targetPath, options = {}) {
       config: options.config,
       onOff: options.onOff,
     });
-    // A `<style lang="less">` was read as SCSS; its names go back to Less spelling.
-    const named = /\.(?:vue|svelte|astro)$/i.test(rec.rel) ? [...ignored.active, ...ignored.waived].filter((f) => /\$|#\{/.test(f.message ?? "")) : [];
-    if (named.length > 0 && absOfRel(rec.rel)) {
-      const { restoreNames } = readSource(readCodeText(absOfRel(rec.rel)), rec.rel);
-      named.forEach(restoreNames);
+    // The scan read a form of the source (readSource): names and columns go back to those of the file.
+    const found = [...ignored.active, ...ignored.waived];
+    if (found.length > 0 && /\.(?:html?|vue|svelte|astro|[cm]?[jt]s)$/i.test(rec.rel) && absOfRel(rec.rel)) {
+      const { restoreNames, columnOf } = readSource(readCodeText(absOfRel(rec.rel)), rec.rel);
+      for (const f of found) {
+        restoreNames(f);
+        if (columnOf && Number.isInteger(f.column)) f.column = columnOf(f.line, f.column);
+      }
     }
-    // The column belongs to the text the scan read (projectSourceForms), so it does not go into the report.
-    for (const item of [...ignored.active, ...ignored.waived]) delete item.column;
     for (const item of ignored.active) ciActive.push(item);
     for (const item of ignored.waived) ciWaived.push(item);
     for (const item of ignored.unusedIgnores) ciUnusedIgnores.push(item);

@@ -37,7 +37,7 @@ import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
 import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
-import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, isNewForScopeOnly, withProjectFindings } from "./audit-diff.mjs";
+import { diffFindingsAgainstBaseline, diffScorecards, isDecidedOutside, isFindingBaselineDoc, withoutOverruled } from "./audit-diff.mjs";
 import { auditBilingualParity, auditComponentParity, checkLlmsTxt } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
@@ -1572,7 +1572,7 @@ export function runAuditPipeline(optsArg = {}) {
       const rem = tokenKeyCounts.get(key) || 0;
       if (rem > 0) {
         tokenKeyCounts.set(key, rem - 1);
-        // A7: the token scanner has no column; the hook finding it shadows does. Same key, same order on the line.
+        // A7: a token finding without a column takes that of the hook finding it shadows. Same key, same order on the line.
         const twin = tokenByKey.get(key)[tokenByKey.get(key).length - rem];
         if (hf.column !== undefined && twin.column === undefined) twin.column = hf.column;
         continue;
@@ -1886,6 +1886,7 @@ export function runAuditPipeline(optsArg = {}) {
         findingBaselineDiff: true,
         changedLines: Boolean(changedLineMap),
         waivers: opts.waivers,
+        tokens: { leftOut: tokens.leftOut },
         ciFindings: rawFindingsWithPersonas,
       };
       const compare = (run, warnMismatch) =>
@@ -1899,10 +1900,10 @@ export function runAuditPipeline(optsArg = {}) {
           ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath, baseTextOf: (file) => changedLineMap.readBaseHead(file, Infinity) } : {}),
         });
       let bDiff = compare(run);
-      // A new finding that can come from what --scope leaves out, such as a token of another package: the project decides.
-      if (normScope && isNewForScopeOnly(bDiff)) {
+      // A new finding that can come from what --scope leaves out, such as a use of a token in another package: the project decides.
+      if (normScope && isDecidedOutside(bDiff.newFindings)) {
         const { changedLines, waivers, dsCss, jobs } = opts;
-        bDiff = compare(withProjectFindings(run, runAuditPipeline({ ...sameOptions, changedLines, waivers, dsCss, jobs, maxFindingsInSummary: 0 }), target), false);
+        bDiff = compare(withoutOverruled(run, runAuditPipeline({ ...sameOptions, changedLines, waivers, dsCss, jobs, maxFindingsInSummary: 0 }), target), false);
       }
       findingBaselineDiff = {
         schema: bDiff.schema,
@@ -2108,6 +2109,9 @@ export function runAuditPipeline(optsArg = {}) {
         target: tokens.target,
         filesScanned: tokens.filesScanned,
         dtcgTokenCount: tokens.dtcg?.tokenCount ?? 0,
+        // What the token scan did not read, for a comparison with a baseline.
+        leftOutCount: tokens.leftOut.length,
+        ...(opts.maxFindingsInSummary === 0 || tokens.leftOut.length <= 200 ? { leftOut: tokens.leftOut } : {}),
         drift: tokens.drift,
       },
       personas: {
@@ -2264,7 +2268,7 @@ export function writeFindingsNdjson(absPath, findings, guardRoots = null) {
 }
 
 /** What identifies a finding: its rule and its place. */
-const whereOf = (f) => Object.fromEntries(["ruleId", "tier", "file", "line", "column", "engine", "selector", "url", "route", "storyId", "component", "pattern", "kind", "tell", "dimension", "category", "label", "visibleLabel", "accessibleName"].filter((k) => f[k] !== undefined && f[k] !== null).map((k) => [k, f[k]]));
+const whereOf = (f) => Object.fromEntries(["ruleId", "tier", "file", "line", "column", "message", "engine", "selector", "url", "route", "storyId", "component", "pattern", "kind", "tell", "dimension", "category", "label", "visibleLabel", "accessibleName"].filter((k) => f[k] !== undefined && f[k] !== null).map((k) => [k, f[k]]));
 
 // C3: a serialized summary carries at most `cap` findings (they are sorted Floor first) and says so in `truncated`.
 // At or below the cap the summary object is returned untouched, so small runs serialize byte for byte as before.

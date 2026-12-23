@@ -2694,6 +2694,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     selfTestMergeBase(join(scratch, "r14-base"));
     selfTestBaseView(join(scratch, "r14-view"), runAuditPipeline);
     selfTestBaselineModel(join(scratch, "r14-model"), runAuditPipeline);
+    selfTestBaselineOracle(join(scratch, "r14-oracle"), runAuditPipeline);
     selfTestBaselineReports(join(scratch, "r14-reports"), runAuditPipeline);
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
@@ -3580,6 +3581,10 @@ function selfTestBaseView(root, runAuditPipeline) {
     save(big);
     const judged = (f) => (!scope || f.startsWith(`${scope}/`)) && f !== ignored && f !== big;
     let [open, free, resolvable] = [0, 0, 0];
+    // The code of a file that is gone can be in a file that this run did not read: then its entries are not resolved. With
+    // --scope they answer for nothing in the scope either when a file outside has more of that code than was accepted there.
+    const isAway = names.some((f) => scope && !judged(f) && tree[f].length > entriesOf(f) + slotsOf(f));
+    const isKnown = !scope && names.every((f) => judged(f) || tree[f].length === 0);
     for (const f of new Set([...files50, ...names])) {
       const here = judged(f) ? tree[f] || [] : [];
       const [active, waivedNow, has] = [count(here, (x) => !x.endsWith("waived")), count(here, (x) => x.endsWith("waived")), entriesOf(f)];
@@ -3587,7 +3592,8 @@ function selfTestBaseView(root, runAuditPipeline) {
       const own = recorded === null ? Math.min(active, has) : Math.min(active, has - Math.min(since, has));
       open += active - own;
       const left = has - own - Math.min(since, has - (recorded === null ? own : 0));
-      if (!tree[f] || judged(f)) [free, resolvable] = [free + left, resolvable + left];
+      if (tree[f] ? judged(f) : !isAway) free += left;
+      if (tree[f] ? judged(f) : isKnown) resolvable += left;
     }
     const config = { path: join(dir50, "dsaf.config.json"), maxFileSize: 4000, failOnUnanalysed: false, ...(ignored ? { ignores: [ignored] } : {}) };
     const [scopeNew, failOn] = [Boolean(rnd(2)), ["floor", "reflex", "none"][rnd(3)]];
@@ -3610,7 +3616,9 @@ function selfTestBaseView(root, runAuditPipeline) {
       assert.ok(diff.newOnChangedLinesCount >= now - mayAnswer, `${what}: ${diff.newOnChangedLinesCount} gate, ${now} now, ${mayAnswer} may answer`);
     } else {
       assert.equal(isNew, Math.max(0, open - free), what);
-      assert.equal(diff.resolvedBaselineEntries.filter(isSame).length, Math.max(0, resolvable - open), `${what} resolved`);
+      // Either kind of free entry can answer for a finding that moved.
+      const resolved = diff.resolvedBaselineEntries.filter(isSame).length;
+      assert.ok(resolved >= resolvable - open && resolved <= Math.max(0, Math.min(resolvable, free - open)), `${what} resolved ${resolved} of ${resolvable}, ${open} open, ${free} free`);
     }
     if (!changed.changedLines) assert.equal(res.passed, !(isNew > 0 || (failOn === "reflex" && res.ciFindings.some((f) => f.tier === "reflex"))), what);
     // What the run does not judge is never pruned, and stays in a baseline written with --scope.
@@ -3826,6 +3834,7 @@ function selfTestBaselineModel(root, runAuditPipeline) {
 
   const dir = join(root, "model");
   const base = join(root, "model.json");
+  const cli = (script, ...args) => spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), script), ...args], { encoding: "utf8", maxBuffer: 1e8 });
   const save = (tree) => {
     rmSync(dir, { recursive: true, force: true });
     // Packages that need each other: --scope a does not see that b uses its token, or the scale that its padding is off. And a
@@ -3862,6 +3871,7 @@ function selfTestBaselineModel(root, runAuditPipeline) {
     writeFindingBaseline(first, base, { repoRoot: dir, rootDir: root, allowIncrease: true });
 
     const scope = rnd(4) === 0 ? "a" : "";
+    if (scope) assert.equal(cli("audit-diff.mjs", "write", dir, "--scope", scope, "--out", base, "--allow-increase", "--profile", first.profile).status, 0, what);
     const isJudged = (f) => !scope || f.startsWith(`${scope}/`);
     // `waivedGone`: waived when the baseline was written, and removed. One that is waived since can stand for it.
     const [added, removed, waivedToo, waivedGone] = [[], [], [], []];
@@ -3936,7 +3946,7 @@ function selfTestBaselineModel(root, runAuditPipeline) {
       [["dsaf-hook.mjs", "check", dir, "--tier", "reflex"], []],
       [["audit-tokens.mjs", dir], []],
     ][round >> 1 & 3];
-    const child = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), args[0]), ...args.slice(1), "--json", "--profile", first.profile], { encoding: "utf8", maxBuffer: 1e8 });
+    const child = cli(...args, "--json", "--profile", first.profile);
     const childDiff = compare(JSON.parse(child.stdout));
     judge(childDiff, args.slice(0, 2).join(" ") + args.slice(3).join(" "), (id) => rules.includes(id));
     if (refactorOnly) assert.deepEqual([childDiff.newCount, childDiff.resolvedCount], [0, 0], `${now} ${args}: ${JSON.stringify([childDiff.newFindings, childDiff.resolvedBaselineEntries])}`);
@@ -3946,6 +3956,209 @@ function selfTestBaselineModel(root, runAuditPipeline) {
       judge(compare(report), "written again");
     }
   }
+}
+
+/**
+ * R14-gate-69: a second model, for every family of rules, that knows nothing of how a finding is matched. It counts defects:
+ * a run calls at least as many findings of a rule new as there are defects of it that the baseline cannot stand for, or it is
+ * refused; and it never says resolved of a defect that is still in the project, read or not.
+ */
+function selfTestBaselineOracle(root, runAuditPipeline) {
+  let seed = 69;
+  const rnd = (n) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) % n;
+  const pick = (list) => list[rnd(list.length)];
+  const dir = join(root, "oracle");
+  const base = join(root, "oracle.json");
+  const reportFile = join(root, "oracle-report.json");
+  const cli = (script, ...args) => spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), script), ...args], { cwd: dir, encoding: "utf8", maxBuffer: 1e8 });
+  // A family: its rule, a new defect (every one with a text of its own), and a file with a list of them. `text` of a part
+  // that is no defect is in `clean`.
+  let count = 0;
+  const odd = () => `13.${count++}1`; // px, off every grid
+  const hex = () => `#a${(count++ + 4096).toString(16)}f`.slice(0, 7);
+  const name = () => `Part${String.fromCharCode(65 + (count++ % 26), 65 + (count % 26))}${count}`;
+  const pad = (n) => Array.from({ length: n }, (_, i) => i);
+  const FAMILIES = {
+    "style.jsx": { rule: "off-grid-spacing", make: () => pick([`<div style={{ margin: ${odd()} }}>a</div>`, `<b style={{ color: "inherit", padding: ${odd()} }}>a</b>`]), clean: "<div style={{ margin: 24 }}>a</div>", file: (parts) => (rnd(2) ? `export const A = () => (\n  <main>\n    ${parts.join("\n    ")}\n  </main>\n);\n` : `export function A() {\n  return <main>${parts.join("")}</main>;\n}\n`) },
+    "style.html": { rule: "off-grid-spacing", make: () => `<p style="margin:${odd()}px">a</p>`, clean: '<p style="margin:0">a</p>', file: (parts) => `<!doctype html>\n<html lang="en"><head><title>T</title></head><body><main><h1>H</h1>\n<div style="margin:0">${parts.join(rnd(2) ? "\n" : "")}</div>\n</main></body></html>\n` },
+    "color.css": { rule: "hardcoded-color", make: () => `color: ${hex()}`, clean: "margin: 0", file: (parts) => parts.map((p, i) => `.c${i} { ${p}; }`).join(rnd(2) ? "\n" : " ") },
+    // One text token, and a surface for each part: `dark` ones fail with it.
+    "pair.tokens.json": { rule: "dtcg-contrast-fail", make: () => `"s${count++}": { "$value": "#cccccc" }`, clean: '"card": { "$value": "#ffffff" }', file: (parts) => `{\n  "color": {\n    "$type": "color",\n    "text": { "$value": "#767676", "$extensions": { "world.cyberskill.dsaf": { "contrastWith": [${parts.map((p) => `"color.${/"(\w+)"/.exec(p)[1]}"`).join(", ")}] } } },\n    ${[...new Set(parts)].join(",\n    ")}\n  }\n}\n` },
+    "ref.tokens.json": { rule: "dtcg-unresolved-ref", make: () => `"r${count++}": { "$value": "{space.none${count}}" }`, clean: '"one": { "$value": { "value": 4, "unit": "px" } }', file: (parts) => `{\n  "space": {\n    "$type": "dimension",\n    ${[...new Set(parts)].join(",\n    ")}\n  }\n}\n` },
+    "registry.json": { rule: "registry-schema-invalid", make: () => ({ name: name().toLowerCase(), type: "registry:ui", files: [{ path: `../../../etc/p${count}`, type: "registry:ui" }] }), clean: { name: "card", type: "registry:ui", files: [{ path: "src/components/Card.tsx", type: "registry:ui" }] }, file: (items) => JSON.stringify({ $schema: "https://ui.shadcn.com/schema/registry.json", name: "acme", homepage: "https://a.example", items }, null, 2) },
+  };
+  const familyOf = (path) => FAMILIES[path.replace(/^.*\/(?:\w+-)?/, "")];
+  // A component without its story, test and docs, in a package that is a design system. The start of each file is the same.
+  const component = (n) => `import React from "react";\nexport function ${n}() {\n  return <section className="${n}">x</section>;\n}\n`;
+  const componentRule = "component-parity-gap";
+  const browserRule = "runtime-label-in-name";
+
+  /** The files of a state, and in `defects` what is wrong in them: `{ rule, file, text }`. */
+  const render = ({ files, components, barrel, raw }) => {
+    const out = {
+      "package.json": '{"name":"mono","private":true,"workspaces":["packages/*"],"dependencies":{"@other/ui":"1.0.0"}}',
+      "packages/ui/package.json": '{"name":"@acme/ui","version":"1.0.0","main":"src/index.ts","peerDependencies":{"react":"*"},"dependencies":{"@other/ui":"1.0.0"}}',
+      "packages/ui/.storybook/main.ts": "export default {};\n",
+      "packages/ui/llms.txt": `# acme\n\n> x\n\n## Docs\n\n${components.map((c) => `- [${c.name}](https://a.example/${c.name}): ${c.name}\n`).join("")}`,
+      "packages/ui/tokens/base.tokens.json": '{"ink":{"$type":"color","a":{"$value":"#112233"}}}',
+      "packages/ui/src/index.ts": `${barrel ? '"use client";\n' : ""}${components.map((c) => `export * from "./components/${c.name}";\n`).join("")}`,
+      "packages/b/package.json": '{"name":"b","dependencies":{"@other/ui":"1.0.0","react":"18"}}',
+      "packages/b/App.jsx": `import { Button } from "@other/ui";\nexport const App = () => (\n<div>\n${(raw ? '<button type="button">Raw</button>\n' : "<Button>Raw</Button>\n").repeat(10)}</div>\n);\n`,
+    };
+    const defects = [];
+    for (const [path, parts] of Object.entries(files)) {
+      const { rule, file } = familyOf(path);
+      out[path] = file(parts.map((p) => p.text)) + (parts.isLarge ? `\n/* ${"x".repeat(1_000_001)} */\n` : "");
+      for (const p of parts) if (!p.isClean) defects.push({ rule, file: path, text: JSON.stringify(p.text), isTied: rule === "registry-schema-invalid" });
+    }
+    for (const c of components) {
+      out[`packages/ui/src/components/${c.name}.tsx`] = component(c.name);
+      out[`packages/ui/src/components/${c.name}.stories.tsx`] = `import { ${c.name} } from "./${c.name}";\nexport default { component: ${c.name} };\nexport const A = {};\n`;
+      if (c.isWhole) Object.assign(out, { [`packages/ui/src/components/${c.name}.test.tsx`]: `import { ${c.name} } from "./${c.name}";\ntest("x", () => {});\n`, [`packages/ui/src/components/${c.name}.mdx`]: `# ${c.name}\n` });
+      else defects.push({ rule: componentRule, file: `packages/ui/src/components/${c.name}.tsx`, text: c.name, isTied: true });
+    }
+    if (barrel) defects.push({ rule: "rsc-barrel-use-client", file: "packages/ui/src/index.ts", text: "", isTied: true });
+    if (raw) defects.push({ rule: "adoption-low", file: "", text: "", isTied: true });
+    return { out, defects };
+  };
+  const save = (state) => {
+    rmSync(dir, { recursive: true, force: true });
+    const { out, defects } = render(state);
+    for (const [f, text] of Object.entries({ ...out, "dsaf.config.json": '{"ignores":["packages/old/**"]}' })) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text);
+    }
+    return defects;
+  };
+  const countOf = (list, of) => list.reduce((all, x) => all.set(of(x), (all.get(of(x)) ?? 0) + 1), new Map());
+  /** The findings of the browser audit are put into the report: opening a page needs a browser. `pages`: page -> labels. */
+  const withPages = (report, pages) => ({
+    ...report,
+    runtime: { pages: Object.keys(pages), options: ["chromium"] },
+    ciFindings: [...report.ciFindings, ...Object.entries(pages).flatMap(([file, labels]) => labels.map((label) => ({ ruleId: `dsaf/${browserRule}`, tier: "floor", file, line: 1, label, message: `Accessible name of button("${label}") lacks its text.` })))],
+  });
+  const pageDefects = (pages) => Object.entries(pages).flatMap(([file, labels]) => labels.map((text) => ({ rule: browserRule, file, text, isTied: true })));
+  const audit = (options) => runAuditPipeline({ target: dir, config: loadConfig(dir), maxFindingsInSummary: 0, failOn: "none", failOnUnanalysed: false, ...options });
+
+  let refusals = 0;
+  const seen = new Set();
+  for (let round = 0; round < 40; round++) {
+    const part = (path, isClean) => (isClean ? { text: familyOf(path).clean, isClean } : { text: familyOf(path).make() });
+    const state = { files: { "packages/ui/registry.json": [part("registry.json", true), part("registry.json")] }, components: [{ name: "Card", isWhole: rnd(2) === 0 }, { name: "Tabs", isWhole: rnd(2) === 0 }], barrel: rnd(3) === 0, raw: rnd(2) === 0 };
+    for (const f of Object.keys(FAMILIES)) for (const place of f === "registry.json" ? ["packages/ui"] : f === "pair.tokens.json" ? ["packages/ui/src"] : ["packages/ui/src", "packages/b"]) if (rnd(3) > 0 || !Object.keys(state.files).some((x) => x.endsWith(f))) state.files[`${place}/${f}`] = [part(f, true), ...pad(rnd(3)).map(() => part(f))];
+    const pages = { "page.html": pad(rnd(3)).map(name), "pay.html": pad(rnd(3)).map(name) };
+    const before = [...save(state), ...pageDefects(pages)];
+    // Every family has its turn, alone in the edit: a file with a defect, which gets another one or loses it for another one.
+    // What only a scan of the package finds is looked at with --scope, and accepted there.
+    const turn = round % 2 ? "" : [...Object.keys(FAMILIES), "component", "barrel", "label", "raw"][(round >> 1) % 10];
+    const isOfPackage = ["registry.json", "component", "barrel"].includes(turn);
+    const scope = isOfPackage ? "packages/ui" : turn ? "" : pick(["", "", "packages/ui", "packages/b"]);
+    writeFileSync(base, "{}");
+    writeFindingBaseline(withPages(audit(), pages), base, { repoRoot: dir, rootDir: root, allowIncrease: true });
+    if (isOfPackage || (scope && rnd(2))) assert.equal(cli("audit-diff.mjs", "write", dir, "--scope", scope, "--out", base, "--allow-increase").status, 0, `R14-gate-69 round ${round}`);
+
+    const ops = [];
+    for (let n = turn ? 1 : 1 + rnd(3); n > 0; n--) {
+      const [path, parts] = pick(Object.entries(state.files).filter(([f]) => !(turn in FAMILIES) || f.endsWith(turn)));
+      const [folder, file] = [dirname(path), path.replace(/^.*\/(?:\w+-)?/, "")];
+      const op = turn in FAMILIES ? pick(["add", "swap", "swap"]) : turn || pick(["add", "add", "swap", "copy", "rename", "rename", "rename away", "ignore", "enlarge", "fix", "component", "component", "barrel", "raw", "label", "page"]);
+      const like = Object.keys(state.files).filter((f) => f.endsWith(file));
+      if (op === "add") parts.splice(rnd(parts.length + 1), 0, part(file));
+      if (op === "swap") parts.splice(parts.length - 1, 1, part(file));
+      // The token scan reports a path that two files define once.
+      if (op === "copy" && !/json$/.test(file)) state.files[pick(like)].push(...parts.filter((p) => !p.isClean));
+      if (/rename|ignore/.test(op) && !parts.isLarge && file !== "registry.json") {
+        delete state.files[path];
+        state.files[`${op === "ignore" ? "packages/old" : op === "rename" ? folder : folder === "packages/b" ? "packages/ui/src" : "packages/b"}/m${count++}-${file}`] = parts;
+      }
+      if (op === "enlarge" && /css$/.test(file)) parts.isLarge = true;
+      if (op === "fix") parts.splice(rnd(parts.length), 1);
+      if (op === "component") {
+        const i = rnd(2);
+        state.components[i] = pick([{ ...state.components[i], isWhole: !state.components[i].isWhole }, { name: name(), isWhole: false }]);
+      }
+      if (op === "barrel") state.barrel = !state.barrel;
+      if (op === "raw") state.raw = !state.raw;
+      if (op === "label") pick(Object.values(pages)).splice(0, 1, name());
+      if (op === "page") pages["pay.html"].push(...pages["page.html"].splice(0));
+      ops.push(`${op} ${path}`);
+    }
+    const after = [...save(state), ...pageDefects(pages)];
+    // What a run sees: a design system only when it is the scanned directory, and the rest of the project not at all.
+    const isMode = (d) => ![componentRule, "rsc-barrel-use-client", "registry-schema-invalid"].includes(d.rule) || scope === "packages/ui";
+    const isRead = (d) => isMode(d) && !d.file.startsWith("packages/old/") && !(state.files[d.file]?.isLarge) && (d.rule === browserRule ? !scope : d.rule === "adoption-low" ? scope !== "packages/ui" : !scope || d.file.startsWith(`${scope}/`));
+    const visible = after.filter(isRead);
+    // A defect that is tied to its file is another one elsewhere. The others are the same one in a file of another name,
+    // as many as the project had of them and no longer has at their old place.
+    const keyOf = (d) => `${d.rule}\0${d.text}`;
+    const placeOf = (d) => `${keyOf(d)}\0${d.file}`;
+    const [placesBefore, placesAfter] = [countOf(before, placeOf), countOf(after, placeOf)];
+    const spare = new Map(); // free to move, by text
+    for (const [p, n] of placesBefore) spare.set(p.slice(0, p.lastIndexOf("\0")), (spare.get(p.slice(0, p.lastIndexOf("\0"))) ?? 0) + Math.max(0, n - (placesAfter.get(p) ?? 0)));
+    const added = new Map();
+    for (const [p, n] of countOf(visible, placeOf)) {
+      const d = visible.find((x) => placeOf(x) === p);
+      const more = Math.max(0, n - (placesBefore.get(p) ?? 0));
+      const moved = d.isTied ? 0 : Math.min(more, spare.get(keyOf(d)) ?? 0);
+      if (moved > 0) spare.set(keyOf(d), spare.get(keyOf(d)) - moved);
+      added.set(d.rule, (added.get(d.rule) ?? 0) + more - moved);
+    }
+    const gone = new Map();
+    for (const [k, n] of countOf(before, (d) => (d.isTied ? placeOf(d) : keyOf(d)))) {
+      const left = after.filter((d) => (d.isTied ? placeOf(d) : keyOf(d)) === k).length;
+      gone.set(k.split("\0")[0], (gone.get(k.split("\0")[0]) ?? 0) + Math.max(0, n - left));
+    }
+    const what = `R14-gate-69 round ${round} ${JSON.stringify({ scope, ops, added: Object.fromEntries(added), before, visible })}`;
+    const judge = (label, diff, rules = [...added.keys()]) => {
+      const [isNew, resolved] = [diff.newFindings, diff.resolvedBaselineEntries.filter((e) => before.some((d) => e.ruleId === `dsaf/${d.rule}` && e.file === (d.file || ".")))].map((list) => countOf(list, (f) => f.ruleId.replace("dsaf/", "")));
+      for (const rule of rules) {
+        if ((added.get(rule) ?? 0) > 0) seen.add(rule);
+        assert.ok((isNew.get(rule) ?? 0) >= (added.get(rule) ?? 0), `${label}: ${isNew.get(rule) ?? 0} new ${rule}, ${added.get(rule)} added: ${what} ${JSON.stringify([diff.newFindings, diff.movedFindings])}`);
+      }
+      for (const [rule, n] of resolved) if (before.some((d) => d.rule === rule)) assert.ok(n <= (gone.get(rule) ?? 0), `${label}: ${n} resolved ${rule}, ${gone.get(rule) ?? 0} gone: ${what} ${JSON.stringify(diff.resolvedBaselineEntries)}`);
+    };
+    const own = [...added.keys()].filter((rule) => rule !== browserRule);
+    const report = audit(scope ? { scope } : {});
+    const [found, there] = [countOf(report.ciFindings, (f) => f.ruleId.replace("dsaf/", "")), countOf(visible, (d) => d.rule)];
+    for (const rule of new Set(own)) assert.equal(found.get(rule) ?? 0, there.get(rule) ?? 0, `control: the model and the scan agree on ${rule}: ${what} ${JSON.stringify(report.ciFindings.filter((f) => f.ruleId.endsWith(rule)))}`);
+    judge("audit", audit({ findingBaselinePath: base, scopeNew: true, failOnNew: true, ...(scope ? { scope } : {}) }).findingBaselineDiff, own);
+    /** Through a report: the comparison, or null when it is refused. */
+    const compare = (report, ...args) => {
+      writeFileSync(reportFile, JSON.stringify(report));
+      const res = cli("audit-diff.mjs", "--finding-baseline", base, "--findings", reportFile, "--fail-on-new", "--json", ...args);
+      if (res.status === 2 || res.status === 3) return refusals++, null;
+      return JSON.parse(res.stdout);
+    };
+    const whole = scope ? report : withPages(report, pages);
+    const direct = compare({ ...whole, target: "." }, "--repo-root", dir);
+    if (direct) judge("report", direct, scope ? own : undefined);
+    // A report of a directory in the project names other paths than the baseline: refused, or nothing of it is taken for old.
+    if (round % 4 === 0) {
+      const sub = pick(["packages/ui", "packages/b"]);
+      const entries = readFileSync(base, "utf8");
+      const partial = JSON.parse(cli("audit-pipeline.mjs", join(dir, sub), "--json", "--fail-on", "none", "--max-findings-in-summary", "0").stdout);
+      for (const target of [partial.target, sub]) for (const at of [[], ["--repo-root", dir], ["--repo-root", join(dir, sub)]]) {
+        const diff = compare({ ...partial, target }, ...at);
+        // Written outside a Git repository, a report says "." of every directory, and one without a source file cannot be told.
+        if (target === "." && !partial.ciFindings.some((f) => /^src\/|\.(?:css|jsx|html)$/.test(f.file))) continue;
+        assert.ok(!diff || diff.baselinedCount === 0 || JSON.parse(entries).entries.every((e) => !e.file.startsWith("packages/")), `${what} a report of ${sub}, target ${target} ${at}: ${JSON.stringify(diff)}`);
+      }
+      for (const command of [["write", dir, "--out"], ["prune", dir, "--finding-baseline"]]) {
+        writeFileSync(reportFile, JSON.stringify({ ...partial, target: sub }));
+        const res = cli("audit-diff.mjs", ...command, base, "--findings", reportFile, "--allow-increase");
+        assert.equal(res.status, 2, `${what} ${command[0]} with a report of ${sub}: ${res.stdout}`);
+        assert.equal(readFileSync(base, "utf8"), entries, `${what} ${command[0]}`);
+      }
+    }
+    // Pruned, no entry of a defect that is still there is lost.
+    const pruned = cli("audit-diff.mjs", "prune", dir, "--finding-baseline", base, "--allow-increase", ...(scope ? ["--scope", scope] : []));
+    if (pruned.status === 0) {
+      const [had, has] = [before, JSON.parse(readFileSync(base, "utf8")).entries].map((list) => countOf(list, (x) => (x.rule ?? x.ruleId).replace("dsaf/", "")));
+      for (const rule of new Set(before.filter((d) => isMode({ ...d }) || d.rule !== componentRule).map((d) => d.rule))) if (rule === "hardcoded-color" || rule === "off-grid-spacing") assert.ok((has.get(rule) ?? 0) >= had.get(rule) - (gone.get(rule) ?? 0), `prune: ${has.get(rule) ?? 0} entries of ${rule}, ${had.get(rule)} before, ${gone.get(rule) ?? 0} gone: ${what}`);
+    }
+  }
+  for (const rule of ["off-grid-spacing", "hardcoded-color", "dtcg-contrast-fail", "dtcg-unresolved-ref", "registry-schema-invalid", componentRule, "rsc-barrel-use-client", "adoption-low", browserRule]) assert.ok(seen.has(rule), `R14-gate-69 control: a defect of ${rule} was added`);
+  assert.ok(refusals > 0, "R14-gate-69 control: reports of another directory are refused");
 }
 
 /** Finding baselines through every command and report kind, and baselines that an earlier release wrote. */
@@ -3982,21 +4195,28 @@ function selfTestBaselineReports(root, runAuditPipeline) {
   const waived = color.replace("\n", " /* dsaf-ignore dsaf/hardcoded-color -- brand color of a partner */\n");
   const raw = `import { Button } from "@acme/ui";\nexport const App = () => (\n<main>\n${'<button type="button">Raw</button>\n'.repeat(10)}</main>\n);\n`;
 
-  // R14-gate-59: a finding about the whole project is named "." or by the scope. An unchanged project passes with either.
+  // R14-gate-59: a finding that counts a whole directory is about that directory. A baseline of the project says nothing about
+  // the one of a scope: it is new, until the baseline has it too.
   const mono = project("mono", { "package.json": '{"dependencies":{"@acme/ui":"1.0.0"}}', "packages/a/App.jsx": raw, "packages/a/a.css": color, "packages/b/App.jsx": raw });
   assert.ok(mono.entries().some((e) => e.ruleId === "dsaf/adoption-low" && e.file === "."), "R14-gate-59 control");
   const was = JSON.stringify(mono.entries());
   const scopedRun = (dir, base, ...more) => run("audit-pipeline.mjs", dir, "--scope", "packages/a", "--finding-baseline", base, "--scope-new", "--fail-on-new", "--fail-on", "none", "--json", ...more);
-  assert.equal(scopedRun(mono.dir, mono.base).status, 0, "R14-gate-59: audit --scope");
-  assert.equal(run("audit-diff.mjs", "write", mono.dir, "--scope", "packages/a", "--out", mono.base).status, 0, "R14-gate-59: write --scope");
-  assert.equal(JSON.stringify(mono.entries()), was, "R14-gate-59: write --scope changes nothing");
+  const first59 = scopedRun(mono.dir, mono.base);
+  assert.deepEqual([first59.status, first59.json.findingBaselineDiff.newFindings.map((f) => `${f.ruleId} ${f.file}`)], [1, ["dsaf/adoption-low packages/a"]], "R14-gate-59: audit --scope");
+  assert.match(first59.json.findingBaselineDiff.notice, /run once 'dsaf baseline write \. --scope packages\/a --allow-increase'/, "R14-gate-59");
+  assert.equal(run("audit-diff.mjs", "write", mono.dir, "--scope", "packages/a", "--out", mono.base).status, 2, "R14-gate-59: it does not grow by itself");
+  assert.equal(run("audit-diff.mjs", "write", mono.dir, "--scope", "packages/a", "--out", mono.base, "--allow-increase").status, 0, "R14-gate-59: write --scope");
+  assert.deepEqual(mono.entries().filter((e) => !JSON.parse(was).some((x) => x.file === e.file)).map((e) => `${e.ruleId} ${e.file}`), ["dsaf/adoption-low packages/a"], "R14-gate-59: write --scope adds that entry only");
+  const both59 = JSON.stringify(mono.entries());
+  assert.equal(scopedRun(mono.dir, mono.base).status, 0, "R14-gate-59: accepted in both");
+  assert.equal(run("audit-diff.mjs", "write", mono.dir, "--out", mono.base).status, 0, "R14-gate-59: write");
   assert.equal(run("audit-diff.mjs", "prune", mono.dir, "--scope", "packages/a", "--finding-baseline", mono.base).status, 0, "R14-gate-59: prune --scope");
-  assert.equal(JSON.stringify(mono.entries()), was, "R14-gate-59: prune --scope changes nothing");
+  assert.equal(JSON.stringify(mono.entries()), both59, "R14-gate-59: neither changes anything");
   assert.deepEqual(mono.through("audit-pipeline.mjs", mono.dir, "--scope", "packages/a").slice(0, 3), [0, 0, 0], "R14-gate-59: a report of the scope");
-  // The other way round: written by an earlier release with --scope, compared with the whole project.
+  // The other way round: written with --scope, compared with the whole project.
   const doc59 = JSON.parse(was).map((e) => (e.file === "." ? { ...e, file: "packages/a" } : e));
   writeFileSync(mono.base, JSON.stringify({ ...JSON.parse(readFileSync(mono.base, "utf8")), entries: doc59 }));
-  assert.equal(runAuditPipeline({ target: mono.dir, findingBaselinePath: mono.base }).findingBaselineDiff.newCount, 0, "R14-gate-59: the label of a scope");
+  assert.equal(runAuditPipeline({ target: mono.dir, findingBaselinePath: mono.base }).findingBaselineDiff.newCount, 1, "R14-gate-59: the label of a scope");
 
   // R14-gate-60: what a scope alone cannot tell. `--surface-raised` is used in another package, and the scale is there.
   const split = project("split", { "packages/a/t.css": ":root { --surface-raised: #ffffff; }\n", "packages/a/gap.css": ".g { padding: 10px; }\n", "packages/b/b.css": ":root { --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; }\n.c { background: var(--surface-raised); }\n" });
@@ -4011,7 +4231,7 @@ function selfTestBaselineReports(root, runAuditPipeline) {
   refused(split.through("audit-pipeline.mjs", split.dir, "--scope", "packages/a"), /--scope packages\/a alone, and dsaf\/semantic-orphan-var .*Write it without --scope/, "R14-gate-60: a report of the scope");
   put(split.dir, { "packages/a/t.css": ":root { --surface-raised: #ffffff; --surface-sunken: #eeeeee; }\n", "packages/a/gap.css": ".g { padding: 10px; margin: 0; }\n.h { gap: 10px; }\n" });
   const worse = scopedRun(split.dir, split.base);
-  assert.deepEqual([worse.status, worse.json.findingBaselineDiff.newFindings.map((f) => [f.ruleId, f.message.match(/--surface-\w+/)?.[0]].filter(Boolean).join(" ")).sort()], [1, ["dsaf/off-scale-spacing", "dsaf/semantic-orphan-var --surface-sunken"]], "R14-gate-60: what is new in the project gates in the scope");
+  assert.deepEqual([worse.status, worse.json.findingBaselineDiff.newFindings.map((f) => [f.ruleId, f.message.match(/--surface-\w+/)?.[0]].filter(Boolean).join(" ")).sort()], [1, ["dsaf/semantic-orphan-var --surface-sunken"]], "R14-gate-60: what the project has too gates in the scope; what needs its scale is for a run without --scope");
 
   // R14-gate-61: a report that names only some of the files it left out. It is refused only when an entry depends on them.
   const many = project("many", { "src/a.css": color, "src/k.css": ".k { margin: 0; }\n", ...Object.fromEntries(Array.from({ length: 210 }, (_, i) => [`src/t${i}.test.jsx`, "export const t = 1;\n"])) });
@@ -4133,6 +4353,37 @@ function selfTestBaselineReports(root, runAuditPipeline) {
   put(oldDir, { "src/a.css": a.replace(/\s*\n\s*/g, " ").replace("transition:", "\n  transition:\n    "), "src/page.html": oldFiles["src/page.html"].replace("><img", ">\n<img\n") });
   const formatted = runAuditPipeline({ target: oldDir, profile: "wcag22-aa", findingBaselinePath: oldBase }).findingBaselineDiff;
   assert.deepEqual([formatted.newCount, formatted.resolvedCount], [0, 0], "R14-gate-66: rewritten, then formatted");
+
+  // R14-gate-72: a file that leaves what a run reads keeps its entries, and with a gate for each package only one of them
+  // takes a finding for moved.
+  for (const [name, away, config] of [
+    ["scope", "packages/b/x.css"],
+    ["ignores", "old/x.css", '{"ignores":["old/**"]}'],
+    ["too-large", "packages/b/x.css", '{"failOnUnanalysed":false}'],
+  ]) {
+    const gate = name === "scope" ? ["--scope", "packages/a"] : [];
+    const left = project(`left-${name}`, { "packages/a/x.css": color, "packages/a/k.css": filler("k"), "packages/b/k.css": filler("b") });
+    const states = (...more) => {
+      const { newCount, movedCount, resolvedCount, notJudgedCount = 0 } = run("audit-pipeline.mjs", left.dir, "--finding-baseline", left.base, "--fail-on", "none", "--json", ...more).json.findingBaselineDiff;
+      return [newCount, movedCount, resolvedCount, notJudgedCount];
+    };
+    renameSync(join(left.dir, "packages/a/x.css"), join(left.dir, "packages/a/z.css"));
+    assert.deepEqual(states(...gate), [0, 1, 0, 0], `R14-gate-72 control: renamed where the run reads, ${name}`);
+    mkdirSync(dirname(join(left.dir, away)), { recursive: true });
+    renameSync(join(left.dir, "packages/a/z.css"), join(left.dir, away));
+    if (config) put(left.dir, { "dsaf.config.json": config });
+    if (name === "too-large") put(left.dir, { [away]: `${color}/* ${"x".repeat(1_000_001)} */\n` });
+    assert.deepEqual(states(...gate), [0, 0, 0, 1], `R14-gate-72: ${name}`);
+    for (const command of [["prune", left.dir, "--finding-baseline", left.base], ["write", left.dir, "--out", left.base]]) {
+      const res = run("audit-diff.mjs", ...command, ...gate);
+      assert.deepEqual([res.status, left.entries().map((e) => e.file)], [0, ["packages/a/x.css"]], `R14-gate-72: ${command[0]}, ${name}: ${res.text}`);
+    }
+    if (name !== "scope") continue;
+    assert.deepEqual(states("--scope", "packages/b"), [0, 1, 0, 0], "R14-gate-72: moved into the scope");
+    put(left.dir, { "packages/a/y.css": color });
+    assert.deepEqual(["packages/a", "packages/b"].map((dir) => states("--scope", dir)[0]), [1, 1], "R14-gate-72: moved to one package and copied to another");
+    assert.equal(states()[0], 1, "R14-gate-72: the same in a run of the project");
+  }
 
   // R14-gate-67: an entry of the legacy format whose file is gone goes when the baseline is rewritten, whatever its rule.
   const legacy = join(root, "legacy.json");

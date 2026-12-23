@@ -1,8 +1,11 @@
 /**
- * What a finding stands on in its source, for finding baselines (audit-diff.mjs): the declaration, selector, element,
- * text, statement or JSON token under it. Not part of it: comments of any kind, its neighbours, and how the code is
- * broken into lines. So the identity stays the same when a formatter or a minifier runs, when a comment or a waiver is
- * added at any place, and when the code around it changes.
+ * What a finding is about, for finding baselines (audit-diff.mjs): by its rule (`KINDS`), the part of the source that it
+ * stands on (declaration, selector, element, text, statement or JSON token), the names in its message, or its file. When
+ * that is not certain, there is no answer, and never a guess from the rest of the line.
+ *
+ * Not part of the source text: comments of any kind, its neighbours, how the code is broken into lines, and what
+ * `normalizeUnit` lists. So the identity stays the same when a formatter or a minifier runs, when a comment or a waiver is
+ * added at any place, and when the code around it changes. docs/concepts.md section 7 says what is covered.
  *
  * ponytail: a scanner on top of the comment lexer, not a parser. What it cannot tell apart gives a larger or a smaller
  * unit, the same one for the same code. Swap in real parsers if formatters start to move findings between units.
@@ -140,7 +143,8 @@ function scanUnits(text, file, spans, comments) {
   const tagAt = (s, at, i) => {
     if (s[i + 1] === "/") return { end: (s.indexOf(">", i) + 1 || s.length), by: -1 };
     if (s[i + 1] === ">") return { end: i + 2, by: 1 };
-    if (!/[A-Za-z]/.test(s[i + 1] ?? "") || /[\w)\]]/.test(s[i - 1] ?? " ")) return null; // `a<b`, `Array<string>`
+    if (!/[A-Za-z]/.test(s[i + 1] ?? "")) return null;
+    if (/[\w)\]]/.test(s[i - 1] ?? " ") && !/(?<![\w$.])(?:return|default|yield|await|case|else)$/.test(s.slice(Math.max(0, i - 9), i))) return null; // `a<b`, `Array<string>`
     const end = tagEnd(s, i);
     if (end < 0) return null;
     push(at, s, i, end, undefined, "tag");
@@ -311,18 +315,47 @@ function scanJson(text) {
   return units;
 }
 
+/** The text without the brackets that change nothing: around a whole expression, an element, or `a && b` in an `||`. */
+function unwrap(s) {
+  if (!s.includes("(")) return s;
+  const open = [];
+  const drop = new Set();
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "(") open.push(i);
+    else if (s[i] === ")" && open.length > 0) {
+      const from = open.pop();
+      const [before, after] = [s.slice(Math.max(0, from - 2), from), s.slice(i + 1, i + 3)];
+      const isInOr = (before === "||" || after === "||") && !/\|\||\?|=>|,/.test(s.slice(from, i));
+      const starts = /(?:^|[{([,:?=]|=>)$/.test(before) || (isInOr && before === "||") || (s[from + 1] === "<" && /[&|]$/.test(before));
+      if (starts && (/^(?:$|[})\],:])/.test(after) || (isInOr && after === "||"))) drop.add(from).add(i);
+    }
+  }
+  return drop.size > 0 ? s.split("").filter((_, i) => !drop.has(i)).join("") : s;
+}
+
 /**
- * One spelling for what formatters and minifiers write in several ways: white space around punctuation, quotes, semicolons,
- * the last comma of a list, `/>`, `!important`, hex colours and numbers.
+ * One spelling for what formatters and minifiers write in several ways: white space around punctuation, quotes and their
+ * escapes, semicolons, the last comma of a list, `/>`, `!important`, hex colours, numbers and the case of their units; in a
+ * script also braces around the text of an attribute, and brackets around the one parameter of an arrow function and those
+ * of `unwrap`.
  */
 export const normalizeUnit = (raw) =>
-  normalizeSnippet(String(raw ?? "").replace(/["';]/g, " "))
-    .replace(/\s*([>+~*/|<?!&%^])\s*/g, "$1")
-    .replace(/,?\/?>/g, ">")
-    .replace(/!important\b/gi, "!important")
-    .replace(/#([0-9a-f])\1([0-9a-f])\2([0-9a-f])\3(?:([0-9a-f])\4)?\b/g, "#$1$2$3$4");
+  unwrap(
+    normalizeSnippet(
+      String(raw ?? "")
+        .replace(/=\s*\{\s*("[^"\\]*"|'[^'\\]*')\s*\}/g, "=$1")
+        .replace(/\(\s*([\w$]+)\s*,?\s*\)\s*=>/g, " $1 =>")
+        .replace(/\\(?=["'])/g, "")
+        .replace(/["';]/g, " ")
+        .replace(/(?<![\w#.-])[-+]?\.?\d[\w.]*/g, (number) => number.toLowerCase())
+    )
+      .replace(/\s*([>+~*/|<?!&%^])\s*/g, "$1")
+      .replace(/,?\/?>/g, ">")
+      .replace(/!important\b/gi, "!important")
+      .replace(/#([0-9a-f])\1([0-9a-f])\2([0-9a-f])\3(?:([0-9a-f])\4)?\b/g, "#$1$2$3$4")
+  );
 
-/** A source file, prepared for `standsOn`. `raw` has "\n" line breaks. */
+/** A source file, prepared for `aboutOf`. `raw` has "\n" line breaks. */
 export function readSource(raw, file) {
   let clean = raw;
   let units = [];
@@ -340,7 +373,7 @@ export function readSource(raw, file) {
   for (const u of units) u.reach = reach = Math.max(reach, u.end);
   const lineStarts = [0];
   for (let i = raw.indexOf("\n"); i !== -1; i = raw.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-  return { file, raw, clean, units, lineStarts, lines: new Map() };
+  return { file, raw, clean, units, lineStarts };
 }
 
 /** The units that overlap [a, b), in source order: `reach` is the furthest end up to a unit. */
@@ -372,109 +405,138 @@ function textOf(src, unit) {
   return unit.text;
 }
 
-// The part of a message that names what the finding is about: `color: red`, 'color.text'.
-const EVIDENCE_RE = /`([^`]+)`|"([^"]+)"|'([^']+)'/g;
-const ABOUT_COMMENTS_RE = /^dsaf\/(?:waiver-|unused-ignore$|floor-waiver-rejected$)/;
+// What a finding is about, by rule. A finding of the file scan or the token scan (custom rules too) has its place in the
+// source, line and column: "place". For the other rules, one kind each:
+//   "token"    a token in a JSON file, or a line of a Markdown file, and the names in the message (`namesIn`)
+//   "comment"  the comment on the line, and the rule that it names
+//   "file"     the file, and the subject that the expression finds in the message; at most one finding for each subject
+//   "project"  the scanned directory; at most one finding in a run
+//   "browser"  the element that the browser audit names (audit-diff.mjs)
+//   "message"  nothing but its message and its file
+const of = (kind, ids, extra) => ids.split(" ").map((id) => [`dsaf/${id}`, { kind, ...extra }]);
+const KINDS = new Map([
+  ...of("token", "dtcg-circular-ref dtcg-unresolved-ref dtcg-contrast-fail dtcg-contrast-possible dtcg-invalid-color dtcg-invalid-dimension dtcg-type-mismatch dtcg-invalid-font-weight dtcg-invalid-composite dtcg-missing-type dtcg-legacy-key dtcg-invalid-name token-syntax-contrast token-skeleton-contrast token-cvd-indistinct token-grade-contrast"),
+  ...of("token", "design-md-contrast-fail design-md-broken-ref design-md-token-like-ignored design-md-missing-primary design-md-invalid-color design-md-duplicate-key design-md-unquoted-hex design-md-orphan-token design-md-section-order"),
+  ...of("comment", "waiver-malformed waiver-reason-weak floor-waiver-rejected unused-ignore"),
+  ...of("place", "motion-raw-timing deprecated-prop-used"),
+  ...of("file", "component-parity-gap bilingual-parity-gap", { subject: /^(?:Component|Locale) '([^']+)'/ }),
+  ...of("file", "optional-peer-leak", { subject: /peerDependency '([^']+)'/ }),
+  ...of("file", "duplicate-animation-lib", { subject: /\(([^()]+)\)/ }),
+  ...of("file", "rsc-barrel-use-client bundle-gzip-budget llms-txt-missing manifest-coverage-gap a11y-document-title a11y-landmark-main"),
+  ...of("project", "adoption-low story-coverage-gap"),
+  ...of("browser", "runtime-check-failed runtime-disabled-hover runtime-modal-stack runtime-forced-colors runtime-focus-obscured runtime-label-in-name runtime-pointer-cancellation runtime-wai-aria-fail runtime-broken-image runtime-script-error runtime-disabled-cursor runtime-focus-pixel-fail runtime-text-spacing-clip runtime-zoom-200-clip runtime-ios-input-zoom runtime-dark-light-patch runtime-theme-scope-leak runtime-diacritic-clip runtime-invalid-disabled-distinction runtime-zero-js-fail runtime-reflow-400-overflow runtime-table-headers runtime-overflow runtime-layout-clip runtime-target-size runtime-contrast runtime-focus-leak runtime-keyboard-trap runtime-disabled-contrast runtime-covered-text runtime-rtl runtime-shell-contract runtime-interaction-fail runtime-screenshot-diff runtime-wiring-diff"),
+  ...of("browser", "brand-drift-fail multipage-inconsistency slop-ai-tell craft-gray-on-color craft-concentric-radius craft-control-rhythm craft-cramped-padding craft-tight-leading craft-line-length craft-heading-skip craft-tiny-text craft-text-occlusion craft-clipped-overflow craft-heading-orphan craft-justified-text craft-all-caps-body craft-edge-flush craft-accent-area-budget"),
+  ...of("message", "registry-schema-invalid design-md-incomplete waiver-expired waiver-receipt-drift provenance-stale regression-detected new-drift-finding policy-changed ci-soft-skip"),
+]);
+/** The kind of a rule. `isScanRule`: a rule of the file or token scan, or a custom rule. undefined: nobody has decided. */
+export const identityKindOf = (ruleId, isScanRule) => KINDS.get(ruleId) ?? (isScanRule ? { kind: "place" } : undefined);
 
-/** What the units of a line are, for a finding that does not say in which column it is. */
+// dsaf/css-proliferation counts the values of a project, and names the place of the first one.
+const TOTAL_RE = /^High (.+?) proliferation:/;
+
+/** The names in the message of a token finding: both tokens of a pair and its mode, a token and its target. Never a value or a ratio. */
+function namesIn(message) {
+  const pair = /\(([^()]*)\): (\S.*?) on (\S.*?) = [\d.]+:1/.exec(message);
+  if (pair) return [pair[2], pair[3], pair[1]].map((name) => name.replace(/\s*\(#[^)]*\)/g, "").replace(/'/g, ""));
+  const possible = /^Possible contrast pair: (.+?) is below /.exec(message);
+  if (possible) return [possible[1]];
+  const names = [...message.matchAll(/'([^']+)'/g)].slice(0, 2).map((m) => m[1]);
+  const mode = /\(mode ([^()]*)\)|\(([^()]*)\): '| in (\S+) mode\b/.exec(message);
+  return names.length > 0 ? [...names, mode?.[1] ?? mode?.[2] ?? mode?.[3] ?? "", /\(typography ([^()]*)\)/.exec(message)?.[1] ?? ""] : [];
+}
+
+/** Where a line starts and ends in the file, or null. */
 function lineAt(src, line) {
-  if (src.lines.has(line)) return src.lines.get(line);
   const start = src.lineStarts[line - 1];
-  let info = null;
-  if (start !== undefined) {
-    const end = line < src.lineStarts.length ? src.lineStarts[line] - 1 : src.raw.length;
-    const clean = src.clean.slice(start, end);
-    const from = start + clean.length - clean.trimStart().length;
-    info = { start, end, from, text: clean.trim(), units: clean.trim() ? unitsIn(src.units, from, start + clean.trimEnd().length) : [] };
-  }
-  src.lines.set(line, info);
-  return info;
+  return start === undefined ? null : { start, end: line < src.lineStarts.length ? src.lineStarts[line] - 1 : src.raw.length };
 }
 
-/** The unit of a line with each text: a minified file has all its findings on one line. */
-function textsOf(src, info) {
-  if (info.byText) return info.byText;
-  info.byText = new Map();
-  for (const unit of info.units) {
-    const text = normalizeUnit(textOf(src, unit));
-    if (!info.byText.has(text)) info.byText.set(text, unit);
-  }
-  return info.byText;
+/** The comments on a line, from the first to the last. */
+function commentOn(src, { start, end }) {
+  const isComment = (i) => src.raw[i] !== src.clean[i];
+  while (start < end && !isComment(start)) start++;
+  while (end > start && !isComment(end - 1)) end--;
+  return src.raw.slice(start, end).replace(/\/\*|\*\//g, " ");
 }
-
-/** Where `word` stands in a line, the `n`th time (or the last time before), or -1. */
-function placeOf(src, info, word, n) {
-  info.places ??= new Map();
-  if (!info.places.has(word)) {
-    const re = new RegExp(`(?<![\\w-])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "g");
-    info.places.set(word, [...src.clean.slice(info.start, info.end).matchAll(re)].map((m) => info.start + m.index));
-  }
-  const places = info.places.get(word);
-  return places[Math.min(n, places.length - 1)] ?? -1;
-}
-
-/** The innermost part of a file at `at`; in a script one that says something, not a bare word or number in brackets. */
-const unitAt = (src, at) => unitsIn(src.units, at, at + 1).findLast((u) => /["':=]/.test(textOf(src, u)) || u.kind === "tag" || !SCRIPT_RE.test(src.file));
-
-/** The texts of all that a finding of the file can stand on, normalised. */
-export const unitTexts = (src) => new Set(src.units.map((unit) => normalizeUnit(textOf(src, unit))));
 
 /**
- * The text of what `finding` (with a `line`) stands on in `src`, or "" when the line is blank or not in the file. The
- * same function names the findings of a run and the entries of a new baseline, as normalizeUnit writes it.
+ * The part of the file that a finding stands on: the innermost one at its column, in a script one that says something, not
+ * a bare word or number in brackets. Without a column only a line with a single part tells. null when it is in a comment or
+ * in a part of its own that says nothing: then nobody knows what the finding stands on.
  */
-export function standsOn(src, finding) {
-  const info = lineAt(src, finding.line);
-  if (!info || info.end === info.start) return "";
-  const at = Number.isInteger(finding.column) && finding.column >= 1 ? Math.min(info.start + finding.column - 1, info.end) : -1;
-  const isBlanked = (i) => src.raw[i] !== src.clean[i];
-  if (!info.text || isBlanked(at) || ABOUT_COMMENTS_RE.test(finding.ruleId)) {
-    // It is about a comment.
-    let a = info.start;
-    let b = info.end;
-    while (a < b && !isBlanked(a)) a++;
-    while (b > a && !isBlanked(b - 1)) b--;
-    if (a < b || !info.text) return src.raw.slice(a < b ? a : info.start, a < b ? b : info.end).replace(/\/\*|\*\//g, " ");
-  }
-  if (info.units.length === 0) return info.text;
-  let first = info.units.find((u) => u.start >= info.from && u.kind !== "selector") ?? info.units.at(-1);
-  if (JSON_RE.test(src.file)) {
-    // A token: the message gives its path. The line of a finding can be that of another token, or 1.
-    src.byPath ??= new Map(src.units.map((u) => [u.path, u]).reverse());
-    let word; // one that is a path by chance
-    for (let path of String(finding.message ?? "").match(/[\w$][\w.$-]*/g) ?? []) {
-      const isPath = path.includes(".");
-      for (let rest = path; !src.byPath.has(path) && rest.includes("."); rest = rest.slice(rest.indexOf(".") + 1)) if (src.byPath.has(rest)) path = rest; // "light.color.text"
-      while (path.includes(".") && !src.byPath.has(path)) path = path.slice(0, path.lastIndexOf(".")); // inherited: the group
-      const unit = src.byPath.get(path);
-      if (unit && isPath) return textOf(src, unit);
-      if (unit && info.units.includes(unit)) word ??= unit;
+function unitUnder(src, finding, line) {
+  if (!Number.isInteger(finding.column) || finding.column < 1) {
+    src.single ??= new Map(); // one line can hold all findings of a minified file
+    if (!src.single.has(line.start)) {
+      const text = src.clean.slice(line.start, line.end);
+      const from = line.start + text.length - text.trimStart().length;
+      const units = text.trim() ? unitsIn(src.units, from, line.start + text.trimEnd().length) : [];
+      src.single.set(line.start, units.length === 1 ? units[0] : null);
     }
-    if (/(?:^|\.)\$?value$/.test(first.path)) first = first.outer;
-    return textOf(src, word ?? first);
+    return src.single.get(line.start);
   }
-  const own = at < info.start ? undefined : unitAt(src, at);
-  if (own && (at > info.from || own.kind === "tag")) return textOf(src, own);
-  if (info.units.length === 1) return textOf(src, info.units[0]);
-  // No column. The message names the declaration, a value in it, or its property.
-  const prop = finding.prop ?? finding.property;
-  const named = [prop && finding.value && `${prop}: ${finding.value}`, finding.value, ...[...String(finding.message ?? "").matchAll(EVIDENCE_RE)].map((m) => m[1] ?? m[2] ?? m[3])].filter((v) => typeof v === "string" && v.trim());
-  const about = /^dsaf\/off-scale-([\w-]+)$/.exec(finding.ruleId)?.[1];
-  const byText = textsOf(src, info);
-  for (const text of named) {
-    const norm = normalizeUnit(text);
-    const unit = (about && byText.get(`${about}:${norm}`)) ?? byText.get(norm);
-    if (unit) return textOf(src, unit);
+  const at = line.start + finding.column - 1;
+  if (at >= line.end || src.raw[at] !== src.clean[at]) return null;
+  const unit = unitsIn(src.units, at, at + 1).findLast((u) => /["':=]/.test(textOf(src, u)) || u.kind === "tag" || !SCRIPT_RE.test(src.file));
+  return unit && !unit.holes?.some(([a, b]) => at >= a && at < b) ? unit : null;
+}
+
+/** The token of a JSON file that a finding names first, when it stands on the line of the finding. */
+function tokenOf(src, names, line) {
+  src.byPath ??= new Map(src.units.map((u) => [u.path, u]).reverse());
+  // A contrast finding can name the mode in front of the path, and an opacity behind it: "light.color.text @ 0.9 pulse".
+  const path = names[0].replaceAll(" > ", ".").replace(/ @ .*/, "");
+  const unit = src.byPath.get(path) ?? src.byPath.get(path.slice(path.indexOf(".") + 1));
+  return unit && unit.start < line.end && unit.end > line.start ? unit : null;
+}
+
+/**
+ * What a finding is about: `text`, and `unit`, the part of its file that it stands on (normalised), when it has one. null
+ * when that is not certain, so that the finding is known by its message and file alone. `src`: its file, or null.
+ */
+export function aboutOf(src, finding, { kind, subject } = {}) {
+  const message = String(finding.message ?? "");
+  const known = (unit, ...names) => ({ text: [kind, unit, ...names].join("\0"), unit });
+  if (kind === "project") return { text: kind };
+  if (kind === "file") {
+    const name = subject ? subject.exec(message)?.[1] : "";
+    return name === undefined ? null : { text: `${kind}\0${name}` };
   }
-  // Two findings of a line with one message are about two places in it.
-  info.told ??= new Map();
-  const told = `${finding.ruleId}\0${finding.message}`;
-  const n = info.told.get(told) ?? 0;
-  info.told.set(told, n + 1);
-  for (const word of [...named, ...named.filter((text) => text.includes(":")).map((text) => text.split(":")[0])]) {
-    const place = placeOf(src, info, word, n);
-    const unit = place < 0 ? undefined : unitAt(src, place);
-    if (unit) return textOf(src, unit);
+  const total = finding.ruleId === "dsaf/css-proliferation" && TOTAL_RE.exec(message);
+  if (total) return { text: `total\0${total[1]}`, isTotal: true };
+  const line = src && Number.isInteger(finding.line) ? lineAt(src, finding.line) : null;
+  if (!line) return null;
+  if (kind === "comment") {
+    const comment = normalizeUnit(commentOn(src, line));
+    return comment ? { text: [kind, comment, namesIn(message)[0] ?? ""].join("\0") } : null;
   }
-  return textOf(src, own ?? first);
+  if (kind === "token") {
+    const names = namesIn(message);
+    if (names.length === 0) return null;
+    if (JSON_RE.test(src.file)) {
+      const unit = tokenOf(src, names, line);
+      return unit && known(normalizeUnit(textOf(src, unit)), ...names);
+    }
+    const text = normalizeUnit(src.clean.slice(line.start, line.end));
+    return text ? { text: [kind, text, ...names].join("\0") } : null;
+  }
+  if (kind !== "place") return null;
+  const unit = unitUnder(src, finding, line);
+  // One attribute can hold many utilities, and the theme decides which of them work.
+  return unit && known(normalizeUnit(textOf(src, unit)), ...(finding.ruleId === "dsaf/tailwind-theme-contract" ? [/`([^`]+)`/.exec(message)?.[1] ?? ""] : []));
+}
+
+/** What `aboutOf` says of a place with this text alone. */
+export const placeText = (unit) => `place\0${unit}`;
+
+/** How often each part of the file is there, by its normalised text. */
+export function unitCounts(src) {
+  if (!src.counts) {
+    src.counts = new Map();
+    for (const unit of src.units) {
+      const text = normalizeUnit(textOf(src, unit));
+      src.counts.set(text, (src.counts.get(text) ?? 0) + 1);
+    }
+  }
+  return src.counts;
 }
