@@ -308,7 +308,7 @@ const SUB_SCRIPT_TIMEOUT_MS = 30 * 60 * 1000;
 function runSubScript(scriptName, args) {
   const raw = String(process.env.DSAF_RUNTIME_TIMEOUT_MS ?? "").trim(); // validated by assertEnvPolicy; 0 turns it off
   const timeout = raw === "" ? SUB_SCRIPT_TIMEOUT_MS : Math.min(Math.ceil(Number(raw)), Number.MAX_SAFE_INTEGER); // spawnSync takes whole numbers only
-  const res = spawnSync(process.execPath, ["--import", pathToFileURL(join(SCRIPT_DIR, "lib/parent-watch.mjs")).href, join(SCRIPT_DIR, scriptName), ...args], {
+  const res = spawnSync(process.execPath, ["--import", `${pathToFileURL(join(SCRIPT_DIR, "lib/parent-watch.mjs")).href}?parent=${process.pid}`, join(SCRIPT_DIR, scriptName), ...args], {
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
     ...(timeout > 0 ? { timeout, killSignal: "SIGKILL" } : {}), // SIGKILL: a script that hangs may not run its SIGTERM handler

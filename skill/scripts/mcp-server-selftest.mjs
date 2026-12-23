@@ -2734,7 +2734,8 @@ if (workerData?.dsafMcpToolWorker) {
 
   await section("r14-agent-28", async () => {
     // R14-agent-28: a server that is ended takes the child process of a running tool with it: the browser run of dsaf_inspect
-    // and the version lookup of dsaf_doctor. The preload keeps each child from ending by itself.
+    // and the version lookup of dsaf_doctor. The preload keeps each child from ending by itself. HOLD_START: it also stops the
+    // child, before anything of DSAF runs in it, until the server is gone.
     const dir = mkdtempSync(join(tmpdir(), "dsaf-mcp-orphan-"));
     try {
       writeFileSync(join(dir, "a.html"), "<h1>x</h1>\n");
@@ -2748,7 +2749,16 @@ if (isMainThread && /^(?:audit-runtime|update-check)\\.mjs$/.test(basename(proce
   const { exit } = process;
   process.exit = (code) => (code === 143 ? exit.call(process, code) : undefined);
   setInterval(() => {}, 1000);
+  const parent = process.ppid;
   writeFileSync(process.env.HOLD_LOG, String(process.pid));
+  const hasParent = () => {
+    try {
+      return process.ppid === parent && process.kill(parent, 0);
+    } catch {
+      return false;
+    }
+  };
+  while (process.env.HOLD_START && hasParent()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
 }
 `
       );
@@ -2763,12 +2773,12 @@ if (isMainThread && /^(?:audit-runtime|update-check)\\.mjs$/.test(basename(proce
       const until = async (check, what) => {
         for (const end = Date.now() + budgetMs(30_000); !check(); await new Promise((r) => setTimeout(r, 50))) assert.ok(Date.now() < end, what);
       };
-      for (const [name, args, signal] of [["dsaf_inspect", { target: "a.html" }, "SIGTERM"], ["dsaf_inspect", { target: "a.html" }, "SIGKILL"], ["dsaf_doctor", { target: "." }, "SIGTERM"]]) {
-        const log = join(dir, `${name}-${signal}`);
+      for (const [name, args, signal, start = ""] of [["dsaf_inspect", { target: "a.html" }, "SIGTERM"], ["dsaf_inspect", { target: "a.html" }, "SIGKILL"], ["dsaf_doctor", { target: "." }, "SIGTERM"], ["dsaf_inspect", { target: "a.html" }, "SIGTERM", "1"]]) {
+        const log = join(dir, `${name}-${signal}${start}`);
         const server = spawn(process.execPath, [mcpServerFile], {
           cwd: dir,
           stdio: ["pipe", "ignore", "ignore"],
-          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --import ${pathToFileURL(preload).href}`, HOLD_LOG: log, DSAF_MCP_ROOTS: dir, HOME: join(dir, "home"), USERPROFILE: join(dir, "home"), CI: "", DSAF_OFFLINE: "", DSAF_NO_UPDATE_CHECK: "", npm_config_registry: "http://127.0.0.1:9" },
+          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --import ${pathToFileURL(preload).href}`, HOLD_LOG: log, HOLD_START: start, DSAF_MCP_ROOTS: dir, HOME: join(dir, "home"), USERPROFILE: join(dir, "home"), CI: "", DSAF_OFFLINE: "", DSAF_NO_UPDATE_CHECK: "", npm_config_registry: "http://127.0.0.1:9" },
         });
         server.stdin.on("error", () => {});
         server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
@@ -2778,7 +2788,7 @@ if (isMainThread && /^(?:audit-runtime|update-check)\\.mjs$/.test(basename(proce
           server.kill(signal);
         }
         const pid = Number(readFileSync(log, "utf8"));
-        await until(() => !alive(pid), `R14-agent-28: ${name} ${signal}: process ${pid} outlives the server`);
+        await until(() => !alive(pid), `R14-agent-28: ${name} ${signal}${start && " while the child starts"}: process ${pid} outlives the server`);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

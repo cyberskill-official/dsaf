@@ -1610,9 +1610,9 @@ export function runDoctor(targetDir = ".", options = {}) {
       }
       for (const { command, slot, missing } of hooks) {
         if (slot === null) {
-          unread.push({ client: clientOf(label), why: `${label} holds a DSAF hook in a place that the client does not read`, fix: fixOf(true) });
+          unread.push({ client: clientOf(label), why: `${label} holds a DSAF hook in a place where the client does not use it to check an edit`, fix: fixOf(true) });
         } else if (missing !== null) {
-          const why = missing === command ? `in ${label} the command never gets to DSAF (${command})` : `${label} needs ${missing}, which does not exist`;
+          const why = missing === command ? `in ${label} the command never gets to DSAF (${command})` : `${label} needs ${missing}${missing.startsWith("double quotes") ? " (the path that the variable holds has a space)" : ", which does not exist"}`;
           badHooks.push({ why, fix: fixOf(!keptHookCommand(command, { dir: user ? null : root }).stuck) });
         }
       }

@@ -132,6 +132,8 @@ import {
   TEMPLATE_TAG_RE,
 } from "./lib/source-lexer.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
+import { withBaseView } from "./lib/base-view.mjs";
+import { buildFindingKey } from "./audit-diff.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
   Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
@@ -28351,6 +28353,9 @@ function readPatch(patch) {
   const lines = String(patch).split(/\r?\n/);
   const files = [];
   const failed = (error) => ({ files, error });
+  // Codex trims its last line, so an indented marker there is not a line of the hunk above it.
+  const endAt = lines.findLastIndex((l) => l.trim() === "*** End Patch");
+  if (endAt !== -1 && lines.slice(endAt + 1).every((l) => /^\s*(?:EOF)?\s*$/.test(l))) lines[endAt] = "*** End Patch";
   let i = lines.findIndex((l) => l.trim() === "*** Begin Patch") + 1;
   if (i === 0) return failed("it has no '*** Begin Patch' line");
   if (/^\*\*\* Environment ID:/.test(lines[i])) i++;
@@ -28439,10 +28444,46 @@ function applyPatchChunks(text, chunks) {
   return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
+const PATCH_STYLE_USERS_MAX_FILES = 2000;
+/**
+ * UI files outside a patch that name a class whose focus style the patch takes away: their verdict can change with it.
+ * `files`: Map path -> `{ text, before }` of the patch. Returns `{ names, users, complete }`: the classes, Map path -> text, and
+ * false when the project is too large to look through before `end`.
+ */
+function focusStyleUsers(files, cwd, end) {
+  const isSheet = (path) => COMPANION_STYLESHEET_EXTS.has(extname(path).toLowerCase());
+  const defsOf = (pick) => {
+    const all = new Map();
+    for (const [path, file] of files) {
+      if (!isSheet(file.origin) && !isSheet(path)) continue;
+      for (const [name, def] of companionDefsOfCssText(file[pick] ?? "")) if (companionDefsCover(def, true)) all.set(name, path);
+    }
+    return all;
+  };
+  const kept = defsOf("text");
+  const lost = new Map([...defsOf("before")].filter(([name]) => !kept.has(name)));
+  const out = { names: [...lost.keys()], users: new Map(), complete: true };
+  for (const root of new Set([...lost.values()].map((path) => findProjectRootDir(dirname(path)) ?? cwd))) {
+    const walk = { maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
+    const found = collectUiFiles(root, walk);
+    if (walk.walkCapped || found.length > PATCH_STYLE_USERS_MAX_FILES) out.complete = false;
+    for (const { full } of found.slice(0, PATCH_STYLE_USERS_MAX_FILES)) {
+      if (performance.now() > end) return { ...out, complete: false };
+      if (files.has(full)) continue;
+      try {
+        const text = decodeSourceBytes(readFileSync(full));
+        if (text?.includes("outline") && out.names.some((name) => text.includes(name))) out.users.set(full, text);
+      } catch {} // not readable now, so not judged before the patch either
+    }
+  }
+  return out;
+}
+
 /**
  * The answer to an edit of Codex, which names no file: `tool_input.command` is a patch for one or more files, relative to `cwd`.
- * Every file goes through the same check as an edit of Claude. After the edit that is each file as it is on disk; before it, the
- * text it will have. A patch is denied only for a Floor finding that it adds. What was not checked is named and never denied.
+ * Every file goes through the same check as an edit of Claude. After the edit that is each file as it is on disk. Before it, the
+ * patch is judged as a whole: the project is read as the patch leaves it (lib/base-view.mjs), stylesheets and config included, and
+ * the patch is denied only for a Floor finding that no file of it had before. What was not checked is named and never denied.
  */
 function runPatchHook(payload, isPreEdit, options) {
   const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? resolve(payload.cwd.trim()) : process.cwd();
@@ -28466,17 +28507,16 @@ function runPatchHook(payload, isPreEdit, options) {
     return runHookStdin(JSON.stringify(input), { ...options, raw: true, gate: isPreEdit ? "pre-edit" : "post-edit", format: "codex", fileTimeoutMs: left === Infinity ? 0 : left });
   };
 
-  // What each file will be when the whole patch is applied: `name` as the patch writes it, `text`, `before`, or `why` it is not known.
+  // Each path as the whole patch leaves it: `name` as the patch writes it, `text` (null for a file that is gone), and `why` that is
+  // not known. `before`: the text it had, in the file `origin`.
   const after = new Map();
   for (const { kind, path, moveTo, text, chunks } of files) {
     const [from, to] = [resolve(cwd, path), resolve(cwd, moveTo ?? path)];
     const earlier = after.get(from);
-    after.delete(from);
-    if (kind === "delete" || !isUi(to)) continue;
-    const next = { name: moveTo ?? path, text, before: null };
+    const next = { name: moveTo ?? path, text, before: earlier?.before ?? null, origin: earlier?.origin ?? from };
     if (isPreEdit && !error) {
       try {
-        next.before = earlier ? earlier.before : read(from);
+        if (!earlier && (kind === "update" || isUi(from))) next.before = read(from);
         if (kind === "update") {
           const current = earlier ? earlier.text : next.before;
           next.why = earlier?.why ?? (current === null ? "it is not there" : undefined);
@@ -28487,33 +28527,58 @@ function runPatchHook(payload, isPreEdit, options) {
         next.why = safeErr(err);
       }
     }
-    after.set(to, next);
+    if (from !== to) after.set(from, { name: path, text: null, before: null, origin: from, gone: true });
+    after.set(to, kind === "delete" ? { ...next, why: undefined, gone: true } : next);
+  }
+
+  /** Checks `files` (as `after`) in `view`, and leaves the findings that none of them had before. */
+  const judge = (files, view) => {
+    const results = view(() => [...files].filter(([path, file]) => isUi(path) && !file.gone).map(([path, file]) => ({ file, res: file.why ? { notChecked: file.why } : check(path, file.text) })));
+    if (!isPreEdit || !results.some(({ res }) => res.findings)) return results;
+    const keyOf = (f) => buildFindingKey({ ...f, file: "x" }); // no line number, and no file: the patch can move it
+    const old = new Map();
+    for (const { origin, before } of files.values()) if (before !== null && isUi(origin) && !old.has(origin)) old.set(origin, check(origin, before));
+    const had = new Map([...old].map(([origin, { findings = [] }]) => [origin, findings.map(keyOf)]));
+    const isOld = (keys, f) => {
+      const at = keys?.indexOf(keyOf(f)) ?? -1;
+      if (at !== -1) keys.splice(at, 1);
+      return at !== -1;
+    };
+    for (const result of results) {
+      if (result.res.findings && old.get(result.file.origin)?.notChecked) result.res = old.get(result.file.origin);
+      if (result.res.findings) result.res.findings = result.res.findings.filter((f) => !isOld(had.get(result.file.origin), f));
+    }
+    for (const { res } of results) if (res.findings) res.findings = res.findings.filter((f) => ![...had.values()].some((keys) => isOld(keys, f)));
+    return results;
+  };
+
+  const results = [];
+  if (!isPreEdit) results.push(...judge(after, (fn) => fn()));
+  else if (!error) {
+    // Codex does not apply a patch that it cannot read.
+    const root = findGitRoot(canonicalizePathWithAncestor(cwd)) ?? canonicalizePathWithAncestor(cwd);
+    const entries = new Map();
+    for (const [path, { text, why, gone }] of after) {
+      const rel = slashPath(relative(root, canonicalizePathWithAncestor(path)));
+      if (why || rel === "" || rel.startsWith("../") || isAbsolute(rel)) continue;
+      const bytes = gone ? null : Buffer.from(text);
+      entries.set(rel, gone ? null : { type: "file", size: bytes.length, read: () => bytes });
+    }
+    const patched = (fn) => withBaseView(root, entries, fn);
+    results.push(...judge(after, patched));
+    const { names, users, complete } = focusStyleUsers(after, cwd, end);
+    results.push(...judge(new Map([...users].map(([path, text]) => [path, { name: slashPath(relative(cwd, path)), text, before: text, origin: path }])), patched));
+    if (!complete) skip("other files", `too many to look for ${names.slice(0, 5).map((n) => `.${n}`).join(", ")}, whose focus style this patch takes away`);
   }
 
   const findings = [];
   const fileOf = new Map();
   const notes = new Set();
-  for (const [path, { name, text, before, why }] of after) {
-    if (isPreEdit && error) continue; // Codex does not apply it
-    let res = why ? { notChecked: why } : check(path, text);
-    if (isPreEdit && before !== null && res.findings) {
-      // Only what the patch adds: a finding with the same rule and message in the file as it is now is not from this patch.
-      const old = check(path, before);
-      if (old.notChecked) res = old;
-      else {
-        const id = (f) => JSON.stringify([f.ruleId, f.message]);
-        const left = (old.findings ?? []).map(id);
-        res.findings = res.findings.filter((f) => {
-          const at = left.indexOf(id(f));
-          if (at !== -1) left.splice(at, 1);
-          return at === -1;
-        });
-      }
-    }
-    if (res.notChecked) skip(name, res.notChecked);
+  for (const { file, res } of results) {
+    if (res.notChecked) skip(file.name, res.notChecked);
     for (const f of res.findings ?? []) {
       findings.push(f);
-      fileOf.set(f, name);
+      fileOf.set(f, file.name);
     }
     if (res.findings?.length > 0 && res.note) notes.add(res.note);
   }
@@ -29107,7 +29172,7 @@ const DSAF_SCRIPT_RUNNER_RE = /^(?:node|nodejs|bun|deno|tsx)$/;
 // Words after which a shell reads a command, so what follows them starts one.
 const SHELL_KEYWORD_RE = /^(?:if|then|elif|else|while|until|do|!|\{|eval)$/;
 // Programs that print their arguments, or that are read above in full: what stands in their arguments is not started.
-const NOT_A_WRAPPER_RE = /^(?:-.*|echo|printf|sh|bash|zsh|dash|ksh|ash|cmd|env|timeout|dotenvx?|direnv|mise|volta|node|nodejs|deno|tsx)$/;
+const NOT_A_WRAPPER_RE = /^(?:-.*|echo|printf|git|sh|bash|zsh|dash|ksh|ash|cmd|env|timeout|dotenvx?|direnv|mise|volta|node|nodejs|deno|tsx)$/;
 
 export function splitShellCommandsAndWords(cmd, options = {}) {
   const s = String(cmd || "");
@@ -29739,8 +29804,8 @@ function hookWordAfter(words, idx) {
 
 /** The system that runs the hook commands; the self-test puts a Windows in its place. */
 const hookHost = { windows: process.platform === "win32", exists: existsSync };
-/** On Windows a program is also there under its name without the extension. */
-const isThere = (path) => hookHost.exists(path) || (hookHost.windows && [".exe", ".cmd", ".bat"].some((ext) => hookHost.exists(path + ext)));
+/** Windows starts a program by its name without the extension, and Node, Bun and Deno a script. */
+const isThere = (path) => ["", ".exe", ".cmd", ".bat", ".js", ".mjs", ".cjs", ".ts"].some((ext) => hookHost.exists(path + ext));
 
 /**
  * What a word names as a path. cmd.exe reads a backslash as it stands and a POSIX shell takes it as an escape, and a client on
@@ -29750,31 +29815,39 @@ const wordPath = (w) =>
   (w.unquotedBackslash && ((!/[/"']/.test(w.raw) && /\\[\w.@-]/.test(w.raw)) || /^(?:[a-z]:|\.{1,2})\\[\w.@-]/i.test(w.raw))) || /^"\\\\\w/.test(w.raw) ? w.raw.replaceAll('"', "") : w.val;
 /**
  * The path that a word names, absolute, or null for a pattern or a variable. The home directory is filled in (`~`, `$HOME`), and
- * with `dir`, the directory the command runs in, so are `$CLAUDE_PROJECT_DIR` and a relative path. On Windows also `%USERPROFILE%`,
- * `%CLAUDE_PROJECT_DIR%` and the `/c/…` of Git Bash. `isPath`: a word without a slash is a path too.
+ * with `dir`, the directory the command runs in, so are `$CLAUDE_PROJECT_DIR` and, unless `fixed`, a relative path. On Windows also
+ * `%USERPROFILE%`, `%CLAUDE_PROJECT_DIR%` and the `/c/…` of Git Bash. `isPath`: a word without a slash is a path too.
  */
-function knownPath(w, dir = null, isPath = false) {
+function knownPath(w, dir = null, { isPath = false, fixed = false } = {}) {
   const { windows } = hookHost;
   let path = wordPath(w);
   if (windows) {
     path = path.replace(/^\/([a-z])(?=\/)/i, "$1:");
-    if (/^\/(?!\/)/.test(path)) return null; // inside Git Bash, such as /usr/bin/env
+    // The directories of Git Bash (/usr/bin/env) are not on the drive. It has no other ones, so any other path, such as /opt/x, is
+    // looked for where cmd.exe and Node do: at the root of the drive.
+    if (/^\/(?:usr|bin|cmd|dev|etc|home|mingw\d+|clang\w+|ucrt64|proc|tmp)(?:\/|$)/i.test(path)) return null;
   }
   if (!w.raw.startsWith("'")) {
     if (w.raw.startsWith("~/")) path = homedir() + path.slice(1);
-    const fill = (name, value) => {
-      const forms = windows ? `^(?:\\$${name}|\\$\\{${name}\\}|%${name}%)(?=[\\\\/]|$)` : `^\\$(?:${name}|\\{${name}\\})(?=/|$)`;
-      path = path.replace(new RegExp(forms), () => value);
-    };
-    fill("HOME", homedir());
-    if (windows) fill("USERPROFILE", homedir());
-    if (dir) fill("CLAUDE_PROJECT_DIR", dir);
+    for (const [name, value] of pathVariables(dir)) path = path.replace(startsWithVariable(name), () => value);
   }
   if (/[$`*?%]|^~/.test(path)) return null;
   const { isAbsolute: absolute, resolve: from } = windows ? win32 : posix;
   if (absolute(path)) return windows ? win32.normalize(path) : path;
-  if (/^[a-z]:/i.test(path) || (!windows && path.includes("\\"))) return null; // written for Windows
+  if (fixed || /^[a-z]:/i.test(path) || (!windows && path.includes("\\"))) return null; // with a drive or a backslash: written for Windows
   return dir && (isPath || /[\\/]/.test(path)) ? from(dir, path) : null;
+}
+const pathVariables = (dir) => [["HOME", homedir()], ...(hookHost.windows ? [["USERPROFILE", homedir()]] : []), ...(dir ? [["CLAUDE_PROJECT_DIR", dir]] : [])];
+const startsWithVariable = (name) => new RegExp(hookHost.windows ? `^(?:\\$${name}|\\$\\{${name}\\}|%${name}%)(?=[\\\\/"]|$)` : `^\\$(?:${name}|\\{${name}\\})(?=[/"]|$)`);
+
+/** A shell splits an unquoted variable at the spaces of its value. */
+const isSplit = (w, dir) => pathVariables(dir).some(([name, value]) => /\s/.test(value) && startsWithVariable(name).test(w.raw));
+
+/** What keeps the program or script that a word names from starting, for a person to read: its path is not there, or a shell splits it. */
+function goneWord(w, dir, how) {
+  if (isSplit(w, dir)) return `double quotes around ${w.raw}`;
+  const path = knownPath(w, dir, how);
+  return path === null || isThere(path) ? null : path;
 }
 const programName = (w) => wordPath(w).replace(/^.*[/\\]/, "").replace(/\.(?:exe|cmd)$/i, "").toLowerCase();
 
@@ -29959,156 +30032,149 @@ export function agentHookCommand(agent = "claude", { trackLatest = false } = {})
   return `npx -y ${spec} hook stdin${agent === "cursor" ? " --format cursor" : ""}`;
 }
 
-const DSAF_FILE_RE = /[\\/](?:dsaf-hook\.mjs|dsaf\.(?:mjs|cjs|cmd|ps1|bat)|@cyberskill[\\/]dsaf(?:[\\/].*)?)$/i;
-const SHELL_WORD_RE = /^(?:if|then|elif|else|fi|while|until|for|do|done|case|esac|function|select|!|\{|\})$/;
+const OWN_PREFIX_RE = /^(?:env|\w+=.*)$/s;
+/** Is word `at` started in the directory of the command? `env -C`, `timeout`, `flock` and the like can hold another one. */
+const startsInDir = (words, at) => words.slice(0, at).every((w) => OWN_PREFIX_RE.test(w.val));
 
-/** The simple commands of a shell command (arrays of words) with the operators and the words of the shell between them. */
-function shellTokens(command) {
-  const tokens = [];
-  let from = 0;
-  const operatorsUpTo = (to) => {
-    const text = command.slice(from, to).replace(/\\\r?\n/g, " ").replace(/#.*/g, "");
-    for (const [op] of text.matchAll(/&?[<>]+[&|]?|&&|\|\||\|&?|[;&()\n]/g)) if (!/[<>]/.test(op)) tokens.push(op[0] === "|" && op !== "||" ? "|" : op);
-    return /[<>][&|]?\s*$/.test(text);
-  };
-  for (let words of splitShellCommandsAndWords(command, { withOffsets: true })) {
-    const isRedirect = operatorsUpTo(words[0].start);
-    from = words.at(-1).end;
-    if (isRedirect) continue;
-    for (; words.length > 0 && SHELL_WORD_RE.test(words[0].raw); words = words.slice(1)) tokens.push(words[0].raw);
-    if (words.length > 0) tokens.push(words);
-  }
-  operatorsUpTo(command.length);
-  return tokens;
-}
-
-/** What a DSAF call cannot start without: the first of its program, script or other DSAF file that is not there; or null. */
-function missingForCall(words, ci, call, dir) {
-  // A shell runs a package name in backticks as a command.
+/** What a DSAF call cannot start without: its program, its script or the program in front of it, when it is gone; or null. `fixed`: do not judge relative paths. */
+function missingForCall(words, ci, call, dir, fixed) {
+  // A shell runs a package name in backticks as a command, and there is none of that name.
   if (call.targets.some(({ word }) => word.raw.includes("`"))) return words[call.scriptAt].raw;
-  for (let i = 0; i <= call.last; i++) {
-    const isFile = i === call.scriptAt && i !== call.at && DSAF_SCRIPT_RUNNER_RE.test(programName(words[call.at]));
-    const started = i === ci || i === call.at || isFile;
-    const path = /^[\w-]+=/.test(words[i].val) ? null : knownPath(words[i], started ? dir : null, isFile);
-    if (path !== null && (started || DSAF_FILE_RE.test(path)) && !isThere(path)) return path;
+  const { at, scriptAt } = call;
+  const elsewhere = fixed || !startsInDir(words, at) || words.slice(at, scriptAt).some((w) => /^(?:-C|--(?:cwd|dir|prefix))/.test(w.val));
+  for (const i of new Set([ci, at, scriptAt])) {
+    const isPath = i === scriptAt && i !== at && DSAF_SCRIPT_RUNNER_RE.test(programName(words[at]));
+    const gone = goneWord(words[i], dir, { isPath, fixed: elsewhere || (i !== at && !isPath) });
+    if (gone !== null) return gone;
   }
   return null;
 }
 
 /**
- * Can a shell that runs `command` in `dir` get to a DSAF call that works? Follows `&&`, `||`, `if` and the like: a call behind a
- * test that fails does not run, a call after `||` or `else` does. `missing` is the first path that is not there. A path that is
- * not known here (another variable, or a relative path without `dir`) counts as there.
+ * The simple commands of a shell command with `&&`, `||`, `;`, a line end and the words of `if` between them, or null when it
+ * holds anything else: a subshell, a pipe, `cd`, a loop, `case`, `sh -c`, a variable that is not known, a redirect to a file.
  */
-function judgeDsafHook(command, dir) {
+function plainTokens(command) {
+  const tokens = [];
+  let from = 0;
+  let redirect = null;
+  const readUpTo = (to) => {
+    const text = command.slice(from, to).replace(/\\\r?\n/g, " ").replace(/#.*/g, "");
+    const ops = text.match(/&&|\|\||>>?&?|\S|\n/g) ?? [];
+    redirect = ops.at(-1)?.startsWith(">") ? ops.pop() : null;
+    tokens.push(...ops);
+    return ops.every((op) => /^(?:&&|\|\||;|\n)$/.test(op));
+  };
+  for (let words of splitShellCommandsAndWords(command, { withOffsets: true })) {
+    if (!readUpTo(words[0].start)) return null;
+    from = words.at(-1).end;
+    if (redirect) {
+      // The target, and the number in front of the next redirect: `>/dev/null 2>&1`.
+      if (!(redirect.endsWith("&") ? /^\d$/ : /^(?:\/dev\/null|nul)$/i).test(words[0].val) || !words.slice(1).every((w) => /^\d$/.test(w.val))) return null;
+      continue;
+    }
+    for (; words.length > 0 && /^(?:if|then|elif|else|fi)$/.test(words[0].raw); words = words.slice(1)) tokens.push(words[0].raw);
+    if (words.length === 0) continue;
+    const { starts, payloads } = readCommand(words);
+    if (starts.length !== 1 || payloads.length > 0 || words.slice(0, starts[0] + 1).some((w) => /^(?:while|until|for|do|done|case|esac|function|select|!|\{|\}|cd|pushd|popd|chdir|\.|source|eval)$/.test(w.val))) return null;
+    if (words.some((w) => /`|\$(?!(?:HOME|CLAUDE_PROJECT_DIR)\b|\{(?:HOME|CLAUDE_PROJECT_DIR)\})/.test(w.raw))) return null;
+    tokens.push(words);
+  }
+  return readUpTo(command.length) && !redirect ? tokens : null;
+}
+
+/**
+ * Can a shell get to a DSAF call that works, in a command of plain calls, `[ -f path ]` guards, `&&`, `||`, `;` and `if`
+ * (`plainTokens`)? What is not known counts as possible. `missing` is the first path on the way that is not there.
+ */
+function walkPlain(tokens, dir) {
   const found = { runs: false, missing: null };
-  // The exit statuses that are possible after a step: 0, 1, both, or none when the shell does not get past it.
+  // The exit statuses that are possible after a step: 0, 1 or both, and none for a step that is not reached.
   const ANY = [0, 1];
   const both = (a, b) => [...new Set([...a, ...b])];
-  const runWords = (words, depth) => {
-    const { starts, payloads } = readCommand(words);
-    let status = [];
-    for (const ci of starts) {
-      const call = dsafCallIn(words, ci);
-      if (!call || !readsStdin(words, call)) continue;
-      const missing = missingForCall(words, ci, call, dir);
-      found.missing ??= missing;
-      found.runs ||= missing === null;
-      status = missing === null ? ANY : [1];
+  const run = (words) => {
+    const [ci] = readCommand(words).starts;
+    const call = ci < words.length ? dsafCallIn(words, ci) : null;
+    if (call && readsStdin(words, call)) {
+      const gone = missingForCall(words, ci, call, dir, false);
+      found.missing ??= gone;
+      found.runs ||= gone === null;
+      return gone === null ? ANY : [1];
     }
-    const [ci] = starts;
-    if (status.length === 0) for (const { word, sliceStart } of payloads) status = both(status, runText(word.val.slice(sliceStart), depth + 1));
-    if (status.length === 0) status = plainStatus(words.slice(ci));
-    // Nothing runs after `exit` and `exec program`; `exec 2>file` only redirects.
-    return words[ci]?.val === "exit" || (words[ci] && !/^\d$/.test(words[ci].val) && words.slice(0, ci).some((w) => w.val === "exec")) ? [] : status;
+    if (ci >= words.length || !startsInDir(words, ci)) return ANY;
+    const [head, ...args] = words.slice(ci);
+    let gone = null;
+    let not = false;
+    if (/^(?:\[|test)$/.test(head.val)) {
+      not = args[0]?.val === "!";
+      const [flag, file, ...end] = args.slice(Number(not));
+      if (file && /^-[defrsx]$/.test(flag.val) && end.every((w) => /^(?:\]|\d)$/.test(w.val)) && !isSplit(file, dir)) {
+        const path = knownPath(file, dir, { isPath: true });
+        if (path !== null && !isThere(path)) gone = path;
+      }
+    } else {
+      // A program, or the script that a shell or Node starts. A shell also looks for a name without a slash in PATH.
+      const isNode = programName(head) === "node";
+      const script = (isNode || DSAF_SHELL_BIN_RE.test(wordPath(head))) && args[0] && !/^[-+]/.test(args[0].val) ? args[0] : null;
+      gone = goneWord(head, dir) ?? (script && goneWord(script, dir, { isPath: isNode }));
+    }
+    found.missing ??= gone;
+    return gone === null ? ANY : [not ? 0 : 1];
   };
-  /** The status of a command that starts no DSAF: known for a test of one file, for `cd`, and for a program that is not there. */
-  const plainStatus = (words) => {
-    if (words.length === 0) return ANY;
-    const head = words[0].val;
-    if (/^(?:true|:)$/.test(head)) return [0];
-    if (head === "false") return [1];
-    const [flag, file, ...rest] = words.slice(words[1]?.val === "!" ? 2 : 1);
-    const isTest = /^(?:\[\[?|test)$/.test(head);
-    if (isTest && !(file && /^-[defhrsxL]$/.test(flag.val) && rest.every((w) => /^(?:\]\]?|\d)$/.test(w.val)))) return ANY;
-    const cdTo = /^\/d$/i.test(words[1]?.val) && words[2] ? words[2] : words[1]; // `cd /d` of cmd.exe
-    const path = head === "cd" ? cdTo && knownPath(cdTo, dir, true) : isTest ? knownPath(file, dir, true) : knownPath(words[0], dir);
-    if (head === "cd") dir = path;
-    if (!path) return ANY;
-    const there = isThere(path);
-    if (!there) found.missing ??= path;
-    return isTest || head === "cd" ? [Number(there === (isTest && words[1].val === "!"))] : there ? ANY : [1];
+  let i = 0;
+  const step = (status) => {
+    const token = tokens[i++];
+    if (token === "if") {
+      let out = [];
+      for (let left = status; ; ) {
+        const tested = list(left, ["then"]);
+        left = tested.filter((s) => s === 1);
+        out = both(out, list(tested.filter((s) => s === 0), ["elif", "else", "fi"]));
+        const end = tokens[i - 1];
+        if (end === "else") return both(out, list(left, ["fi"]));
+        if (end !== "elif") return both(out, left.map(() => 0));
+      }
+    }
+    return status.length > 0 && Array.isArray(token) ? run(token) : [];
   };
-  const runText = (text, depth) => {
-    if (depth > 4) return ANY;
-    const tokens = shellTokens(text);
-    let i = 0;
-    const list = (status, ends = []) => {
-      while (i < tokens.length && !ends.includes(tokens[i])) {
-        const op = tokens[i];
-        if (op === "&&" || op === "||") {
-          for (i++; tokens[i] === "\n"; ) i++;
-          const wanted = op === "&&" ? 0 : 1;
-          status = both(status.filter((s) => s !== wanted), pipeline(status.filter((s) => s === wanted)));
-        } else if (/^[;&\n]$/.test(op)) i++;
-        else status = pipeline(status);
-      }
-      i++;
-      return status;
-    };
-    const pipeline = (status) => {
-      let last = step(status);
-      while (tokens[i] === "|") {
-        i++;
-        last = step(status);
-      }
-      return last;
-    };
-    const step = (status) => {
-      const token = tokens[i++];
-      if (Array.isArray(token)) return status.length > 0 ? runWords(token, depth) : [];
-      if (token === "!") return step(status).map((s) => 1 - s);
-      if (token === "{") return list(status, ["}"]);
-      if (token === "(") {
-        const out = list(status, [")"]);
-        return out.length > 0 || status.length === 0 ? out : ANY; // `exit` ends only the subshell
-      }
-      if (token === "if") {
-        let out = [];
-        for (let left = status; ; ) {
-          const tested = list(left, ["then"]);
-          left = tested.filter((s) => s === 1);
-          out = both(out, list(tested.filter((s) => s === 0), ["elif", "else", "fi"]));
-          const end = tokens[i - 1];
-          if (end === "else") return both(out, list(left, ["fi"]));
-          if (end !== "elif") return both(out, left.map(() => 0));
-        }
-      }
-      if (token === "while" || token === "until" || token === "for") {
-        const tested = token === "for" ? (list([], ["do"]), status) : list(status, ["do"]).filter((s) => s === (token === "while" ? 0 : 1));
-        list(tested, ["done"]);
-        return status.length > 0 ? ANY : [];
-      }
-      throw new Error("not read"); // `case`, a function, or words out of place
-    };
-    return list([0]);
+  const list = (status, ends = []) => {
+    while (i < tokens.length && !ends.includes(tokens[i])) {
+      const op = tokens[i];
+      if (op === "&&" || op === "||") {
+        while (tokens[++i] === "\n");
+        const wanted = op === "&&" ? 0 : 1;
+        status = both(status.filter((s) => s !== wanted), step(status.filter((s) => s === wanted)));
+      } else if (op === ";" || op === "\n") i++;
+      else status = step(status);
+    }
+    i++;
+    return status;
   };
-  try {
-    runText(command, 0);
-  } catch {
-    // ponytail: without the order of the commands, a call counts as reached; read `case` too if such a hook turns up.
-    found.runs = simpleCommands(command).some(({ words, ci }) => {
-      const call = dsafCallIn(words, ci);
-      return call && readsStdin(words, call) && missingForCall(words, ci, call, null) === null;
-    });
-  }
+  list([0]);
   return found;
 }
 
-/** Null when `command` holds no DSAF hook, or one that works; else the path that is not there, or the command when it never gets to DSAF. */
+/** What can put a file there while the command runs, so that a file that is not there now proves nothing. */
+const PUTS_FILES_RE = /^(?:npm|pnpm|yarn|bun|corepack|git|curl|wget|cp|mv|ln|tar|unzip|rsync|touch|mkdir|make|install|install-skill|setup)$/;
+
+/**
+ * Null, unless it is certain that `command` cannot start DSAF in `dir`: then what it needs, for a person to read (the path that is
+ * not there), or the command when no path explains it. Two proofs: every DSAF call names an absolute path that is not there, or
+ * the command is plain (`plainTokens`) and no DSAF call that works can be reached in it (`walkPlain`). Any other command counts
+ * as one that can run, because a wrong "cannot run" makes a person change a hook that works.
+ */
 export function deadHookPath(command, dir = null) {
   if (!isDsafHookCmd(command)) return null;
-  const { runs, missing } = judgeDsafHook(command, dir);
+  const parts = simpleCommands(command).map(({ words, ci }) => ({ words, ci, call: dsafCallIn(words, ci) }));
+  const calls = parts.filter(({ words, call }) => call && readsStdin(words, call));
+  const isUnclear = parts.some((part) => part.words.some((w) => /^(?:HOME|CLAUDE_PROJECT_DIR)=/.test(w.val) || (!calls.includes(part) && PUTS_FILES_RE.test(programName(w)))));
+  // A `stdin` that belongs to no call seen here can be a call that is not seen, as in `$(…)`.
+  if (isUnclear || command.match(/(?<![\w-])stdin(?![\w-])/g).length > calls.length) return null;
+  const gone = calls.map(({ words, ci, call }) => missingForCall(words, ci, call, dir, true));
+  if (gone.every((path) => path !== null)) return gone[0];
+  const tokens = plainTokens(command);
+  if (tokens === null) return null;
+  const { runs, missing } = walkPlain(tokens, dir);
   return runs ? null : missing ?? command;
 }
 
@@ -30268,7 +30334,7 @@ export function keptHookCommand(command, { local, scriptPath, trackLatest, dir }
   let next = moved;
   if (local) {
     // A runner that is there keeps its flags; `npx` and a bare script get `node`.
-    const keepRunner = DSAF_SCRIPT_RUNNER_RE.test(programName(words[at])) && scriptAt !== at && (dead === null || dead !== knownPath(words[at], dir));
+    const keepRunner = DSAF_SCRIPT_RUNNER_RE.test(programName(words[at])) && scriptAt !== at && goneWord(words[at], dir) === null;
     next = keepRunner ? withLauncher(scriptAt, quotePath(scriptPath)) : withLauncher(at, `node ${quotePath(scriptPath)}`);
   } else if (dead !== null || (trackLatest && kind !== "package")) {
     next = withLauncher(at, `npx -y @cyberskill/dsaf${trackLatest ? "" : `@${CI_REPORT_VERSION}`} hook`);

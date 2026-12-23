@@ -12,6 +12,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realp
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildFindingKey } from "./audit-diff.mjs";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { stableInstallPath } from "./lib/config-files.mjs";
 import { findLineCommentStartOnLine, findSvgBlockRanges, hardcodedColorExemption } from "./lib/source-lexer.mjs";
@@ -646,6 +647,7 @@ export function runSelfTest({
       ["a hunk that does not fit", patchOf("*** Update File: src/a.css", "@@", " .gone {}", `+${bad}`), [], /src\/a\.css \(the patch does not fit the file as it is now\)/, {}],
       ["a hunk that does not fit, next to a finding", patchOf("*** Update File: src/a.css", "@@", " .gone {}", `+${bad}`, "*** Add File: src/new.css", `+${bad}`), ["src/new.css"], /src\/a\.css \(the patch does not fit/, { "src/new.css": `${bad}\n` }],
       ["update of a file that is not there", patchOf("*** Update File: src/none.css", "@@", " a", `+${bad}`), [], /src\/none\.css \(it is not there\)/, {}],
+      ["indented end marker", ["*** Begin Patch", "*** Update File: src/a.css", "@@", ` ${good}`, `+${bad}`, " *** End Patch", ""].join("\n"), ["src/a.css"], null, { "src/a.css": `${good}\n${bad}\n.two { margin: 0; }\n.three { margin: 0; }\n` }],
     ];
     const contextOf = (out) => out.hookSpecificOutput?.additionalContext ?? "";
     for (const [name, patch, withFinding, notChecked, result] of table) {
@@ -769,6 +771,71 @@ export function runSelfTest({
     }
   });
 
+  section("r14-agent-33", () => {
+    // R14-agent-33: before the edit, a patch is judged as a whole: against the project as the patch leaves it, and only for what
+    // no file had before.
+    const dir = join(scratch, "r14-patch");
+    const button = (name) => `import './Button.css';\nexport const Button = () => <button className="${name} outline-none">Go</button>;\n`;
+    const ring = (name) => `.${name}:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\n`;
+    const twice = '<!doctype html>\n<html lang="en"><head><title>t</title></head><body>\n<p>hello</p>\n<div id="a">1</div>\n<div id="a">2</div>\n</body></html>\n';
+    const add = (path, text) => [`*** Add File: ${path}`, ...text.trimEnd().split("\n").map((l) => `+${l}`)];
+    const swap = (path, from, to) => [`*** Update File: ${path}`, "@@", ...from.trimEnd().split("\n").map((l) => `-${l}`), ...to.trimEnd().split("\n").map((l) => `+${l}`)];
+    const both = { "src/Button.tsx": button("btn"), "src/Button.css": ring("btn") };
+    const touch = swap("src/Button.tsx", "import './Button.css';", "import React from 'react';");
+    const naked = ["dsaf/no-outline-none-naked"];
+    const image = '<img src="a.png">';
+    const run = (files, patch, options = {}) => {
+      rmSync(dir, { recursive: true, force: true });
+      for (const [rel, text] of Object.entries({ "package.json": "{}", ...files })) {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), text);
+      }
+      const listed = () => readdirSync(dir, { recursive: true }).sort().join();
+      const before = listed();
+      const command = ["*** Begin Patch", ...patch, "*** End Patch"].join("\n");
+      const { hookSpecificOutput: out } = runHookStdin(JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command } }), { fileTimeoutMs: 0, ...options });
+      assert.equal(listed(), before, "the disk is read again as it is");
+      return { denied: out?.permissionDecision === "deny", text: out?.additionalContext ?? "", rules: [...(out?.additionalContext ?? "").matchAll(/\] (dsaf\/\S+) \((.+?), line/g)].map((m) => `${m[1]} ${m[2]}`) };
+    };
+    for (const [name, files, patch, rules] of [
+      ["component and stylesheet are new", {}, [...add("src/Button.tsx", button("btn")), ...add("src/Button.css", ring("btn"))], []],
+      ["the same, stylesheet first", {}, [...add("src/new/Button.css", ring("btn")), ...add("src/new/Button.tsx", button("btn"))], []],
+      ["a class gets another name in both", both, [...swap("src/Button.tsx", button("btn"), button("button")), ...swap("src/Button.css", ring("btn"), ring("button"))], []],
+      ["the stylesheet moves", both, ["*** Update File: src/Button.css", "*** Move to: src/styles/b.css", ...touch], []],
+      ["the stylesheet goes, the component is edited", both, [...touch, "*** Delete File: src/Button.css"], [`${naked} src/Button.tsx`]],
+      ["the stylesheet goes, the component is not in the patch", both, ["*** Delete File: src/Button.css"], [`${naked} src/Button.tsx`]],
+      ["the focus style goes, the component is not in the patch", both, swap("src/Button.css", ring("btn"), ".btn { color: inherit; }"), [`${naked} src/Button.tsx`]],
+      ["the stylesheet goes, another one has the class too", { ...both, "src/all.css": ring("btn") }, ["*** Delete File: src/Button.css"], []],
+      ["the stylesheet goes, the component had the finding already", { ...both, "src/Button.tsx": button("x") }, ["*** Delete File: src/Button.css"], []],
+      ["a finding moves to another file", { "a.html": `<p>a</p>\n${image}\n` }, [...swap("a.html", image, "<p>b</p>"), ...add("b.html", image)], []],
+      ["a finding is copied to another file", { "a.html": `<p>a</p>\n${image}\n` }, add("b.html", image), ["dsaf/a11y-image-alt b.html"]],
+      ["a line above two equal ids", { "dsaf.config.json": '{"profile":"strict"}', "s.html": twice }, swap("s.html", "<p>hello</p>", "<p>hello</p>\n<p>world</p>"), []],
+      ["the config of the patch counts", {}, [...add("dsaf.config.json", '{"ignores":["gen/**"]}'), ...add("gen/a.html", image), ...add("b.html", image)], ["dsaf/a11y-image-alt b.html"]],
+      ["the config of the patch is gone", { "dsaf.config.json": '{"ignores":["gen/**"]}' }, ["*** Delete File: dsaf.config.json", ...add("gen/a.html", image)], ["dsaf/a11y-image-alt gen/a.html"]],
+    ]) {
+      const got = run(files, patch);
+      assert.deepEqual([got.rules, got.denied], [rules, rules.length > 0], `R14-agent-33: ${name}: ${got.text}`);
+    }
+    // What is not looked through is said, and is no reason to deny.
+    const many = Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`src/a/${i}.css`, ""]));
+    const capped = run({ ...many, "src/z.css": ring("btn") }, ["*** Delete File: src/z.css"]);
+    assert.deepEqual([capped.denied, capped.rules], [false, []]);
+    assert.match(capped.text, /not checked: other files \(too many to look for \.btn, whose focus style this patch takes away\)/);
+
+    // The identity of a finding holds no line number, for every rule that has a fixture.
+    const fixtures = fileURLToPath(new URL("../../tests/rules", HOOK_MODULE_URL));
+    const rulesSeen = new Set();
+    for (const rule of readdirSync(fixtures)) {
+      const from = join(fixtures, rule, "invalid");
+      for (const name of existsSync(from) ? readdirSync(from).filter((f) => /\.(?:css|scss|less|html|jsx|tsx|vue|svelte|astro|mdx)$/.test(f)) : []) {
+        const text = readFileSync(join(from, name), "utf8");
+        const keys = (content) => scanUiContent(content, name, { tier: "all", fileDir: from }).active.map((f) => (rulesSeen.add(f.ruleId), buildFindingKey({ ...f, file: "x" }))).sort();
+        assert.deepEqual(keys(`\n${text}`), keys(text), `R14-agent-33: ${rule}/${name}`);
+      }
+    }
+    assert.ok(rulesSeen.size > 50, String(rulesSeen.size));
+  });
+
   section("r14-agent-31", () => {
     // R14-agent-31: on Windows a client gives a hook to cmd.exe or to Git Bash, so a path is read as either of them reads it.
     // A stand-in for Windows, so this runs on every system.
@@ -786,11 +853,11 @@ export function runSelfTest({
       `node "$CLAUDE_PROJECT_DIR/.claude/skills/dsaf/scripts/dsaf-hook.mjs" stdin`, `node "$CLAUDE_PROJECT_DIR\\${skill}" stdin`, `node "%CLAUDE_PROJECT_DIR%\\${skill}" stdin`, `node %CLAUDE_PROJECT_DIR%\\${skill} stdin`,
       "%USERPROFILE%\\.local\\bin\\dsaf hook stdin", `"$HOME/.local/bin/dsaf" hook stdin`, "~/.local/bin/dsaf hook stdin", "%APPDATA%\\npm\\dsaf.cmd hook stdin",
       `cmd /c node ${skill} stdin`, `cmd.exe /d /c "node ${skill} stdin"`, `"/usr/bin/bash.exe" -c "${N}"`, `bash.exe -c "node ./.claude/skills/dsaf/scripts/dsaf-hook.mjs stdin"`, `cd /d C:\\repo\\.claude\\skills && node dsaf\\scripts\\dsaf-hook.mjs stdin`,
-      `[ -f /c/repo/gone.mjs ] || ${N}`, `if exist C:\\gone\\dsaf-hook.mjs (node C:\\gone\\dsaf-hook.mjs stdin) else (${N})`, `/usr/bin/env ${N}`, `node ${skill} stdin 2>nul`,
+      `[ -f /c/repo/gone.mjs ] || ${N}`, `cd /d C:\\gone && ${N}`, `if exist C:\\gone\\dsaf-hook.mjs (node C:\\gone\\dsaf-hook.mjs stdin) else (${N})`, `/usr/bin/env ${N}`, `node ${skill} stdin 2>nul`,
     ];
     const dead = [
-      "node .\\gone\\dsaf-hook.mjs stdin", "node C:\\gone\\dsaf-hook.mjs stdin", "node /c/gone/dsaf-hook.mjs stdin", `node "C:\\my gone\\dsaf-hook.mjs" stdin`, `node "\\\\server\\gone\\dsaf-hook.mjs" stdin`, `node "%CLAUDE_PROJECT_DIR%\\gone\\dsaf-hook.mjs" stdin`, "%USERPROFILE%\\gone\\dsaf hook stdin",
-      "C:\\gone\\dsaf hook stdin", `C:\\gone\\node ${skill} stdin`, `[ -f /c/gone/x ] && ${N}`, `cd /d C:\\gone && ${N}`, `cmd /c "node C:\\gone\\dsaf-hook.mjs stdin"`,
+      "node .\\gone\\dsaf-hook.mjs stdin", "node C:\\gone\\dsaf-hook.mjs stdin", "node /c/gone/dsaf-hook.mjs stdin", "node /opt/gone/dsaf-hook.mjs stdin", `node "C:\\my gone\\dsaf-hook.mjs" stdin`, `node "\\\\server\\gone\\dsaf-hook.mjs" stdin`, `node "%CLAUDE_PROJECT_DIR%\\gone\\dsaf-hook.mjs" stdin`, "%USERPROFILE%\\gone\\dsaf hook stdin",
+      "C:\\gone\\dsaf hook stdin", `C:\\gone\\node ${skill} stdin`, `[ -f /c/gone/x ] && ${N}`, `node "%CLAUDE_PROJECT_DIR%\\gone\\dsaf-hook.mjs" stdin 2>nul`, `cmd /c "node C:\\gone\\dsaf-hook.mjs stdin"`,
     ];
     const foreign = ["node .\\node_modules\\@other\\dsaf\\bin\\dsaf.mjs hook stdin", "node C:\\repo\\node_modules\\other\\skills\\dsaf\\scripts\\dsaf-hook.mjs stdin", "node .\\node_modules\\@cyberskill\\dsaf\\..\\..\\@other\\dsaf\\bin\\dsaf.mjs hook stdin"];
     const wrong = [];
@@ -804,6 +871,8 @@ export function runSelfTest({
       for (const command of alive) check(command, "C:\\repo", [true, "object"]);
       for (const command of dead) check(command, "C:\\repo", [true, "string"]);
       for (const command of foreign) check(command, "C:\\repo", [false, "object"]);
+      // A shell splits a path with a space that comes from a variable without quotes.
+      check("node %CLAUDE_PROJECT_DIR%\\dsaf-hook.mjs stdin", "C:\\repo\\my dir", [true, "string"]);
     } finally {
       Object.assign(hookHost, real);
     }

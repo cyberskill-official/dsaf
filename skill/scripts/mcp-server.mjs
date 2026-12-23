@@ -599,7 +599,7 @@ function runNode(argv, { timeout, maxBuffer = 16 * 1024 * 1024, env = process.en
     let error = null;
     let child;
     try {
-      child = spawn(process.execPath, ["--import", new URL("./lib/parent-watch.mjs", import.meta.url).href, ...argv], { env, stdio: ["ignore", "pipe", stderr] });
+      child = spawn(process.execPath, ["--import", new URL(`./lib/parent-watch.mjs?parent=${process.pid}`, import.meta.url).href, ...argv], { env, stdio: ["ignore", "pipe", stderr] });
     } catch (err) {
       done({ status: null, stdout: out, stderr: errOut, error: err });
       return;
