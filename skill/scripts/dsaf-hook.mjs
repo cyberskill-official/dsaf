@@ -29,6 +29,7 @@ import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { allOf, neverBoth, readCondition } from "./lib/render-conditions.mjs";
+import { readTemplate, readWays } from "./lib/template-branches.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
@@ -8152,36 +8153,21 @@ function scanClassHelperCalls(attrScan) {
  * stays as it is.
  */
 function blankTemplateStatements(src) {
+  if (!/\{%|\{\{|<[%?]/.test(src)) return src;
+  const parts = [];
+  let done = 0;
   let glued = 0;
-  return src.replace(TEMPLATE_TAG_RE, (tag, at) => {
-    if (!isTemplateControl(tag)) return tag;
-    const kind = templateControlKind(tag);
+  for (const { at, end, text, kind } of readTemplate(src, isTemplateControl).tags) {
+    if (kind === undefined) continue;
     if (kind === "open" && (glued > 0 || /[-_[(.]/.test(src[at - 1] || ""))) glued++;
-    const fill = glued > 0 ? "_" : " ";
+    parts.push(src.slice(done, at), text.replace(/[^\n]/g, glued > 0 ? "_" : " "));
     if (kind === "close" && glued > 0) glued--;
-    return tag.replace(/[^\n]/g, fill);
-  });
-}
-/** What a control tag does to the text around it: "open", "else" or "close" a branch, or "" (`{% set a = 1 %}`). */
-function templateControlKind(tag) {
-  const body = tag.replace(/^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*/i, "");
-  if (/^(?:\}?\s*(?:el(?:se|if|sif)|when|default)|case\b(?=[^%]*:\s*\?>))|^\^\s*[~}]/.test(body)) return "else";
-  if (/^(?:end|\/|\})/.test(body)) return "close";
-  return /^(?:(?:if|unless|for|foreach|while|case|switch|with|range|define)\b|[#^]\s*[^\s}~])/.test(body) || /^[^}].*(?:\bdo\b(?:\s*\|[^|]*\|)?|\{)\s*[-_]?%>$/s.test(body) ? "open" : "";
-}
-/** The parts of a text that a server template writes under a condition or in a loop, as `[start, end]`, in order. */
-export function templateConditionRanges(src) {
-  const out = [];
-  let [depth, start] = [0, 0];
-  for (const m of src.matchAll(TEMPLATE_TAG_RE)) {
-    const kind = isTemplateControl(m[0]) ? templateControlKind(m[0]) : /^\{\{[-~]?\s*block\s+["`]/.test(m[0]) ? "open" : "";
-    // `{% endblock %}` closes a tag that opens no condition.
-    if (kind === "close" && /^\{%[-+~]?\s*end(?!(?:if|unless|for|foreach|while|case|switch|with)?\b)/.test(m[0])) continue;
-    if (kind === "open" && depth++ === 0) start = m.index;
-    else if (kind === "close" && depth > 0 && --depth === 0) out.push([start, m.index]);
+    done = end;
   }
-  return depth > 0 ? [...out, [start, src.length]] : out;
+  return parts.join("") + src.slice(done);
 }
+/** The parts of a text that a server template writes only under a condition or in a loop, as `[start, end]`, in order. */
+export const templateConditionRanges = (src) => readTemplate(src, isTemplateControl).ranges;
 /**
  * The same for the `style` attributes and the `<style>` blocks: a tag at the end of a declaration is a `;`
  * (`style="{% if a %}width: 100vw{% endif %}"`), and one between two values a `,`
@@ -8198,138 +8184,31 @@ export function blankStyleTemplateTags(src, filePath) {
 const STYLE_ATTR_RE = /(?<![\w:-])(style\s*=\s*)("[^"]*"|'[^']*')/gi;
 // `$`: an unclosed block ends the search, so that many of them take linear time.
 const STYLE_BLOCK_RE = /(<style\b[^<>]*>)([\s\S]*?)(<\/style|$)/gi;
-// A string that a tag writes: alone, in a branch of `a ? 'x' : 'y'` or `'x' if a else 'y'`. Not the default in `c ?: 'x'`.
-const WRITTEN_STRING_RE = /(?<=(?:^|(?<!\?)[?:]|\b(?:else|then|echo|return))\s*)(?:"([^"\\]*)"|'([^'\\]*)')(?=\s*(?:$|[:;)]|(?:if|else)\b))/g;
-const TEMPLATE_IF_RE = /^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*(?:\^|(?:#\s*)?(?:if|unless|case|switch)\b)/i;
-const TEMPLATE_CONDITION_RE = /^(?:\{%|\{\{|<%|<\?(?:php)?)[-+~_]?\s*(?:#\s*)?(\^|unless\b|if\s+not\b|if\s*\(?\s*!)?(?:if\b)?(.*)$/is;
-/**
- * The template tags of a style value: `tags` in order, and `nodes`, the conditions with their `branches`, each a range with the
- * conditions in it. A condition without an `else` has an empty branch. The opposite condition next to it (`{% if not a %}` after
- * `{% if a %}…{% endif %}`, `{{^a}}` after `{{#a}}…{{/a}}`) is its `else`.
- */
-function parseStyleTags(value) {
-  const tags = [];
-  const top = { nodes: [] };
-  const open = [];
-  const branchAt = () => open.at(-1)?.branches.at(-1) ?? top;
-  for (const m of value.matchAll(TEMPLATE_TAG_RE)) {
-    const [text] = m;
-    const at = m.index;
-    const end = at + text.length;
-    if (!isTemplateControl(text)) {
-      const from = /^(?:\{\{|\{%|<%[=-]?|<\?(?:php\b|=)?)[-~]?/i.exec(text)[0].length;
-      const strings = [...text.slice(from).replace(/[-~]?(?:\}\}|[%?]>|%\})$/, "").matchAll(WRITTEN_STRING_RE)].map((w) => ({ from: at + from + w.index + 1, to: at + from + w.index + w[0].length - 1, nodes: [] }));
-      const key = text.replace(/"[^"]*"|'[^']*'/g, "").replace(/\s+/g, "");
-      if (strings.length === 0 || /[\w.#%-]/.test(value[at - 1] || "") || /[\w.#%-]/.test(value[end] || "")) continue;
-      branchAt().nodes.push({ branches: strings, key });
-      tags.push({ at, end, text, strings });
-      continue;
-    }
-    const kind = templateControlKind(text);
-    tags.push({ at, end, text, kind });
-    if (kind === "open") {
-      const [, not, rest] = TEMPLATE_CONDITION_RE.exec(text);
-      const branch = { from: end, to: value.length, nodes: [] };
-      const last = branchAt().nodes.at(-1);
-      const node = { branches: [branch], hasEmpty: TEMPLATE_IF_RE.test(text), condition: rest.replace(/[^\w$.]+/g, " ").trim(), isNegated: Boolean(not), key: rest.replace(/[-~]?(?:%\}|\}\}|[%?]>)$|\s+/g, "") };
-      if (last?.condition && last.condition === node.condition && last.isNegated !== node.isNegated && last.branches.length === 1) {
-        last.branches.push(branch);
-        last.hasEmpty = false;
-        open.push(last);
-      } else {
-        branchAt().nodes.push(node);
-        open.push(node);
-      }
-    } else if (kind && open.length > 0) {
-      const node = open.at(-1);
-      node.branches.at(-1).to = at;
-      if (kind === "close") open.pop();
-      else {
-        node.branches.push({ from: end, to: value.length, nodes: [] });
-        if (!/\b(?:if|elif|elsif|elseif|when|case)\b/i.test(text)) node.hasEmpty = false;
-      }
-    }
-    if (open.length > MAX_STYLE_ALTERNATIVES) return { tags, nodes: [] };
-  }
-  return { tags, nodes: top.nodes };
-}
-const MAX_STYLE_ALTERNATIVES = 16;
-const alternativesIn = (branch) => branch.nodes.reduce((n, node) => Math.max(n, node.branches.reduce((sum, b) => sum + alternativesIn(b), node.hasEmpty ? 1 : 0)), 1);
-/**
- * The texts that `value` can give, one for each way through its template conditions, with the tags still in them and the
- * branches not taken as spaces: branches of one condition are never together, and the same condition written twice has one
- * answer. With more than MAX_STYLE_ALTERNATIVES ways, several conditions take their first branches together, their second
- * ones, and so on; with more than that too, or without a condition, none.
- */
-function branchTexts(value) {
-  const parsed = parseStyleTags(value);
-  const sizes = new Map(); // of each condition: the number of its answers
-  const countWays = (branch) => {
-    for (const node of branch.nodes) {
-      const size = node.branches.length + (node.hasEmpty ? 1 : 0);
-      node.key ||= node; // a node without a condition, such as a loop
-      if (size > 1) sizes.set(node.key, Math.max(size, sizes.get(node.key) ?? 0));
-      node.branches.forEach(countWays);
-    }
-  };
-  countWays(parsed);
-  const ways = [...sizes.values()].reduce((n, size) => n * size, 1);
-  const isEachWay = ways <= MAX_STYLE_ALTERNATIVES;
-  const count = isEachWay ? ways : alternativesIn(parsed);
-  if (count === 1 || count > MAX_STYLE_ALTERNATIVES) return [];
-  // The branch that the `nth` text takes, and what is left of `nth` for the conditions in it.
-  const choose = (node, nth) => {
-    const last = node.branches.length - 1;
-    if (isEachWay) {
-      if (!sizes.has(node.key)) return [0, nth];
-      let answer = nth;
-      for (const [key, size] of sizes) {
-        if (key === node.key) answer %= size;
-        if (key === node.key) break;
-        answer = Math.floor(answer / size);
-      }
-      if (node.isNegated && last + (node.hasEmpty ? 1 : 0) === 1) answer = answer === 0 ? 1 : 0;
-      return [node.hasEmpty && answer > last ? -1 : Math.min(answer, last), nth];
-    }
-    let left = nth;
-    for (let i = 0; i <= last; i++) {
-      const size = alternativesIn(node.branches[i]);
-      if (left < size || (i === last && !node.hasEmpty)) return [i, left];
-      left -= size;
-    }
-    return [-1, 0];
-  };
-  return Array.from({ length: count }, (_, k) => {
-    const parts = [];
-    let done = 0;
-    const pick = (branch, nth) => {
-      for (const node of branch.nodes) {
-        const [taken, left] = choose(node, nth);
-        node.branches.forEach((b, i) => {
-          if (i === taken) return pick(b, left);
-          parts.push(value.slice(done, b.from), value.slice(b.from, b.to).replace(/[^\n]/g, " "));
-          done = b.to;
-        });
-      }
-    };
-    pick(parsed, k);
-    return parts.join("") + value.slice(done);
-  });
+// Attributes whose values and presence say nothing about the styles of an element.
+const STYLELESS_ATTR_RE = /(?<=[\s"'}>])(?:href|src|srcset|alt|title|value|name|id|for|content|action|method|target|rel|placeholder|lang|width|height|selected|checked|required|readonly|multiple|(?:aria|data)-[\w-]+)(?![\w:.-])(?:\s*=\s*(?:"[^"]*"|'[^']*'))?/gi;
+// What the rules compare within one element: declarations, outlines, classes with a variant or a group, and a background and a
+// text color of the wrong role (dsaf/token-role-mismatch: `bg-foreground` goes with `text-background`).
+const COMBINED_STYLE_RE =
+  /\bstyle\s*=|outline|[\w\]]:[\w[!-]|(?<![\w-])(?:group|peer)(?![\w-])|(?<![\w-])(?:bg-(?:on-|ink|[a-z0-9-]*foreground)|text-(?:bg|surface|canvas|[a-z0-9-]*background))/i;
+// The same in a style sheet: states, motion, writing directions, left with right, and widths with `position: fixed`.
+const COMBINED_RULES_RE = /outline|focus|hover|disabled|animation|transition|prefers|\b(?:left|right|fixed)\b|(?<![\w-])(?:dir|rtl|ltr)(?![\w-])|@apply/i;
+/** Is each condition of a style sheet around whole declarations or rules that no rule compares? Then its branches can stand together. */
+function isPlainSheet(css) {
+  if (COMBINED_RULES_RE.test(css)) return false;
+  return !/[^\s;{}\u0001]\s*\u0001/.test(css.replace(TEMPLATE_TAG_RE, (tag) => (isTemplateControl(tag) ? "\u0001" : /["'`]/.test(tag) ? "x\u0001" : "x")));
 }
 /**
- * The texts that a `.html` file without its comments can give to the style rules, the same offsets in each: every `<style>`
- * block and every opening tag in one of its ways (branchTexts). Whoever reads declarations or class lists reads each of these
- * texts and drops what repeats, so no rule sees two branches together. A file without a condition in these places gives one
- * text, itself. The tags of a block or an opening tag with too many ways stay in it, for blankStyleTemplateTags.
+ * The texts that a `.html` file without its comments can give to the style rules, the same offsets in each: one for each way
+ * through its template conditions that readWays gives. Whoever reads declarations or class lists reads each of these texts and
+ * drops what repeats, so no rule sees two branches together. An opening tag or a `<style>` block that holds nothing that a rule
+ * compares with something else is the same in all of them. A file without conditions that count gives one text, itself.
  */
 export function templateAlternatives(src, filePath) {
   if (!isHtmlPath(filePath) || !/\{%|\{\{|<[%?]/.test(src)) return [src];
+  const { nodes } = readTemplate(src, isTemplateControl);
+  if (nodes.length === 0) return [src];
   const places = [];
-  const add = (from, to, finish) => {
-    const value = src.slice(from, to);
-    const texts = /\{%|\{\{|<[%?]/.test(value) ? [...new Set(branchTexts(value).map(finish))] : [];
-    if (texts.length > 1) places.push({ from, to, texts });
-  };
+  let styled = ""; // the text without the attributes that say nothing about styles
   const partRe = new RegExp(`${TEMPLATE_TAG_RE.source}|["'<>]`, "gi");
   const openRe = /<([a-z][\w:-]*)/gi;
   for (let m = openRe.exec(src); m; m = openRe.exec(src)) {
@@ -8343,36 +8222,56 @@ export function templateAlternatives(src, filePath) {
       else end = p[0] === ">" ? p.index + 1 : p.index;
     }
     if (end === -1) break; // no tag ends from here on
-    add(m.index, end, oneWayOfTag);
+    const tag = src.slice(m.index, end).replace(TEMPLATE_TAG_RE, (t) => t.replace(/["']/g, "\u0001")).replace(STYLELESS_ATTR_RE, (attr) => " ".repeat(attr.length));
+    styled += src.slice(styled.length, m.index) + tag;
+    places.push({ from: m.index, to: end, name: m[0], isPlain: !COMBINED_STYLE_RE.test(tag) });
     openRe.lastIndex = end;
     if (!/^(?:style|script)$/i.test(m[1]) || src[end - 1] !== ">") continue;
     const close = new RegExp(`</${m[1]}`, "gi");
     close.lastIndex = end;
     const to = close.exec(src)?.index ?? src.length;
-    if (/^style$/i.test(m[1])) add(end, to, (text) => blankStyleValueTags(text, { isSheet: true, isOneBranch: true }));
+    if (/^style$/i.test(m[1])) places.push({ from: end, to, isSheet: true, isPlain: isPlainSheet(src.slice(end, to)) });
     openRe.lastIndex = to;
   }
-  return Array.from({ length: Math.max(1, ...places.map((p) => p.texts.length)) }, (_, k) => {
+  const texts = readWays(styled + src.slice(styled.length), places, nodes).map((way) => {
     let out = "";
     let at = 0;
-    for (const { from, to, texts } of places) {
-      out += src.slice(at, from) + texts[Math.min(k, texts.length - 1)];
-      at = to;
+    for (const { place, key, gone } of way) {
+      place.texts ??= new Map();
+      if (!place.texts.has(key)) place.texts.set(key, textOfPlace(src, place, gone));
+      out += src.slice(at, place.from) + place.texts.get(key);
+      at = place.to;
     }
     return out + src.slice(at);
   });
+  return texts.length > 0 ? [...new Set(texts)] : [src];
+}
+/** A place of readWays without the ranges in `gone`. When it is not on the page: an empty style sheet, a tag without attributes. */
+function textOfPlace(src, { from, to, isSheet, name = "" }, gone) {
+  const blank = (text) => text.replace(/[^\n]/g, " ");
+  if (!gone) return name + blank(src.slice(from + name.length, to)).slice(0, isSheet ? undefined : -1) + (isSheet ? "" : src[to - 1]);
+  let text = "";
+  let at = from;
+  for (const [start, end] of gone.sort((a, b) => a[0] - b[0])) {
+    if (start < at) continue;
+    text += src.slice(at, start) + blank(src.slice(start, end));
+    at = end;
+  }
+  text += src.slice(at, to);
+  return isSheet ? blankStyleValueTags(text, { isSheet: true, isOneBranch: true }) : oneWayOfTag(text);
 }
 /** An opening tag in one of its ways: style values as declarations, and of the other tags only the strings that they write. */
 function oneWayOfTag(text) {
   const styled = text.replace(STYLE_ATTR_RE, (attr, head, quoted) => head + quoted[0] + blankStyleValueTags(quoted.slice(1, -1), { isOneBranch: true }) + quoted[0]);
   const out = blankTemplateStatements(styled).split("");
-  for (const { at, end, strings } of parseStyleTags(styled).tags) {
+  for (const { at, end, strings } of readTemplate(styled, isTemplateControl).tags) {
     if (strings) for (let k = at; k < end; k++) if (out[k] !== "\n" && !strings.some((w) => k >= w.from && k < w.to)) out[k] = " ";
   }
   return out.join("");
 }
-function blankStyleValueTags(value, { isSheet = false, parsed = parseStyleTags(value), isOneBranch = false } = {}) {
-  const { tags } = parsed;
+function blankStyleValueTags(value, { isSheet = false, isOneBranch = false } = {}) {
+  if (!/\{%|\{\{|<[%?]/.test(value)) return value;
+  const { tags } = readTemplate(value, isTemplateControl);
   if (tags.length === 0) return value;
   // What stands behind the tag and those next to it: another declaration, or nothing, ends the one before.
   const nextRe = isSheet ? /\s*(?:[;}]|$|[a-z-][\w-]*\s*:)/iy : /\s*(?:;|$|[a-z-][\w-]*\s*:)/iy;
@@ -8405,7 +8304,8 @@ function blankStyleValueTags(value, { isSheet = false, parsed = parseStyleTags(v
       const written = text.replace(/[^\n]/g, " ").split("");
       strings.forEach((w, i) => {
         for (let k = w.from; k < w.to; k++) written[k - at] = value[k];
-        if (i > 0 && !isOneBranch) written[strings[i - 1].to - at] = ",";
+        const [prev, own] = [strings[i - 1], w].map((v) => (v ? value.slice(v.from, v.to).trim() : ""));
+        if (prev && own && !isOneBranch && !/[;}]$/.test(prev)) written[strings[i - 1].to - at] = ",";
       });
       parts.push(before, written.join(""));
       isInDeclaration = true;
@@ -17324,7 +17224,7 @@ function isA11yWsCode(c) {
 }
 
 const TEMPLATE_WRITER_TAG_RE =
-  /^%[-+~]?\s*(?!end|if|el(?:se|if|sif)|(?:unless|for|case|when|switch|set|assign|comment|with|spaceless|raw|verbatim|autoescape|csrf_token|csrf|load|extends|import|from|macro|empty|break|continue|do|cache|capture|filter|apply|tablerow|regroup)\b)[a-z]/i;
+  /^%[-+~]?\s*(?!end|if|el(?:se|if|sif)|(?:unless|for|foreach|while|case|when|switch|default|set|assign|comment|with|spaceless|raw|verbatim|autoescape|csrf_token|csrf|load|extends|import|from|macro|empty|break|continue|do|cache|capture|filter|apply|tablerow|regroup)\b)[a-z]/i;
 const TEMPLATE_VALUE_RE = /\{\{|\{%|<%|<\?/;
 // `{{#if a}}`, `{{^a}}`, `{{/if}}`, `{{else}}` (Handlebars, Mustache) and `{{ if .A }}`, `{{ end }}` (Go): these write nothing.
 const MUSTACHE_CONTROL_RE = /^\{\{[~-]?\s*(?:[#^/](?!>)|(?:else|end)\b(?!\s*[.|(])|(?:if|with|range|define)(?:\s+["'.$(\w]|\()|\$\w+\s*:?=(?!=))/;
@@ -23009,7 +22909,7 @@ export function scanUiContent(raw, filePath, options = {}) {
 
   // The style rules read each text that the template conditions of the file give; the other rules read the file once.
   const styleTexts = options._oneWay ? [] : templateAlternatives(cleanComments, filePath);
-  if (styleTexts.length > 1) {
+  if (styleTexts.length > 1 || (styleTexts.length === 1 && styleTexts[0] !== cleanComments)) {
     for (const text of styleTexts) {
       const { found } = scanUiContent(text, filePath, { ...options, _source: { ...source, text, rendered: text }, _oneWay: true });
       for (const f of found) findings.push(f);
@@ -31493,6 +31393,7 @@ async function runSelfTest() {
     splitTailwindVariants,
     splitTwColonSegmentsRaw,
     splitTwTokenParts,
+    templateAlternatives,
   });
 }
 

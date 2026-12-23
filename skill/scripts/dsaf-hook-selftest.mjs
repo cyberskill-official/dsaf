@@ -87,6 +87,7 @@ export function runSelfTest({
   splitTailwindVariants,
   splitTwColonSegmentsRaw,
   splitTwTokenParts,
+  templateAlternatives,
 }) {
   // The edit-time hook gives a scan 3.5 s, which a busy machine can use up on a one-line file. Only the tests that name a
   // budget are about it.
@@ -15442,45 +15443,119 @@ export function runSelfTest({
   });
   section("r14-checker-38", () => {
     // R14-checker-38: a page with template conditions gives the style findings of the pages that it can give, no more and no
-    // less: pages made at random, with the tags right at the braces, against each way through their conditions.
+    // less: pages made at random in eight syntaxes, with one or more elements and style sheets, some of them under a condition
+    // themselves, against every page that they expand to. The expansion knows nothing of the code that it checks.
     {
       let seed = 7;
+      const atoms = ["a", "b"];
       const below = (n) => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff, (seed >> 8) % n);
       const pick = (list) => list[below(list.length)];
-      const syntaxes = [
-        [(c) => `{% if ${c} %}`, "{% else %}", "{% endif %}"],
-        [(c) => `{{#if ${c}}}`, "{{else}}", "{{/if}}"],
-        [(c) => `{{ if .${c} }}`, "{{ else }}", "{{ end }}"],
-        [(c) => `<% if ${c} %>`, "<% else %>", "<% end %>"],
-        [(c) => `<?php if ($${c}): ?>`, "<?php else: ?>", "<?php endif; ?>"],
-      ];
+      // Expressions: a name, ["is", text], ["not", e], ["and", e, e], ["or", e, e].
+      const infix = (v, eq, not, and, or) => {
+        const write = (e, level = 0) => {
+          if (typeof e === "string") return v(e);
+          if (e[0] === "is") return `${v("kind")} ${eq} '${e[1]}'`;
+          if (e[0] === "not") return typeof e[1] === "string" ? `${not}${v(e[1])}` : `${not}(${write(e[1])})`;
+          const text = `${write(e[1], e[0] === "and" ? 1 : 0)} ${e[0] === "and" ? and : or} ${write(e[2], e[0] === "and" ? 2 : 1)}`;
+          return level > (e[0] === "and" ? 1 : 0) ? `(${text})` : text;
+        };
+        return write;
+      };
+      const prefix = (v) => {
+        const write = (e) => (typeof e === "string" ? v(e) : e[0] === "is" ? `eq ${v("kind")} "${e[1]}"` : `${e[0]} ${e.slice(1).map((x) => (typeof x === "string" ? v(x) : `(${write(x)})`)).join(" ")}`);
+        return write;
+      };
+      const same = (n) => n;
+      const jinja = infix(same, "==", "not ", "and", "or");
+      const js = infix(same, "===", "!", "&&", "||");
+      const php = infix((n) => `$${n}`, "==", "!", "&&", "||");
+      const hbs = prefix(same);
+      const go = prefix((n) => `.${n}`);
+      const inner = (write) => (e) => (typeof e === "string" ? write(e) : `(${write(e)})`);
+      const syntaxes = {
+        jinja: { on: (e) => `{% if ${jinja(e)} %}`, elif: (e) => `{% elif ${jinja(e)} %}`, or: "{% else %}", end: "{% endif %}", pick: (e, x, y) => ["{{ '", x, `' if ${jinja(e)} else '`, y, "' }}"], loop: ["{% for i in ", " %}", "{% empty %}", "{% endfor %}"], cases: ["{%- case kind -%}", (x) => `{%- when '${x}' -%}`, "{% else %}", "{% endcase %}"] },
+        twig: { on: (e) => `{%- if ${jinja(e)} -%}`, elif: (e) => `{% elseif ${jinja(e)} %}`, or: "{%- else -%}", end: "{%- endif -%}", pick: (e, x, y) => [`{{ ${jinja(e)} ? '`, x, "' : '", y, "' }}"], loop: ["{% for i in ", " %}", "{% else %}", "{% endfor %}"], cases: ["{% switch kind %}", (x) => `{% case '${x}' %}`, "{% default %}", "{% endswitch %}"] },
+        hbs: { on: (e) => `{{#if ${inner(hbs)(e)}}}`, unless: (e) => [`{{#unless ${inner(hbs)(e)}}}`, "{{/unless}}"], elif: (e) => `{{else if ${inner(hbs)(e)}}}`, or: "{{else}}", end: "{{/if}}", loop: ["{{#each ", "}}", "{{else}}", "{{/each}}"] },
+        go: { on: (e) => `{{ if ${go(e)} }}`, elif: (e) => `{{ else if ${go(e)} }}`, or: "{{ else }}", end: "{{ end }}", loop: ["{{ range .", " }}", "{{ else }}", "{{ end }}"] },
+        erb: { on: (e) => `<% if ${js(e)} %>`, unless: (e) => [`<% unless ${js(e)} %>`, "<% end %>"], elif: (e) => `<% elsif ${js(e)} %>`, or: "<% else %>", end: "<% end %>", pick: (e, x, y) => [`<%= ${inner(js)(e)} ? "`, x, '" : "', y, '" %>'], cases: ["<% case kind", (x, i) => `${i ? "<%" : "\n"} when '${x}' %>`, "<% else %>", "<% end %>"] },
+        ejs: { on: (e) => `<% if (${js(e)}) { %>`, elif: (e) => `<% } else if (${js(e)}) { %>`, or: "<% } else { %>", end: "<% } %>", pick: (e, x, y) => [`<%= ${inner(js)(e)} ? '`, x, "' : '", y, "' %>"], cases: ["<% switch (kind) {", (x, i) => `${i ? "<% break;" : ""} case '${x}': %>`, "<% break; default: %>", "<% } %>"] },
+        php: { on: (e) => `<?php if (${php(e)}): ?>`, elif: (e) => `<?php elseif (${php(e)}): ?>`, or: "<?php else: ?>", end: "<?php endif; ?>", pick: (e, x, y) => [`<?php if (${php(e)}) echo '`, x, "'; else echo '", y, "'; ?>"], loop: null, cases: ["<?php switch ($kind): ", (x, i) => `${i ? "<?php break; " : ""}case '${x}': ?>`, "<?php break; default: ?>", "<?php endswitch; ?>"] },
+        phpBraces: { on: (e) => `<?php if (${php(e)}) { ?>`, elif: (e) => `<?php } elseif (${php(e)}) { ?>`, or: "<?php } else { ?>", end: "<?php } ?>", pick: (e, x, y) => [`<?= ${inner(php)(e)} ? '`, x, "' : '", y, "' ?>"] },
+      };
       const parts = {
         decl: ["outline: none; ", "outline: 2px solid var(--f); ", "box-shadow: 0 0 0 2px var(--f); ", "width: 100vw; ", "transition: all .2s; ", "color: #123456; ", "color: var(--c); "],
         class: ["outline-none ", "focus-visible:ring-2 ", "focus-visible:outline-2 ", "transition-all ", "p-[3px] ", "w-[100vw] ", "p-2 "],
       };
-      const branch = (make, depth) => ({ condition: pick(["a", "b", "c"]), yes: make(depth - 1), no: below(2) ? make(depth - 1) : null });
-      const list = (kind) => (depth) => Array.from({ length: 1 + below(3) }, () => (depth > 0 && below(3) === 0 ? branch(list(kind), depth) : pick(parts[kind])));
-      const rules = (depth) => Array.from({ length: 1 + below(3) }, () => (depth > 0 && below(3) === 0 ? [branch(rules, depth)] : [`\n${pick([".b", ".b:focus", ".b:focus-visible", ".c .b"])}{`, ...list("decl")(1), "}"])).flat();
+      const condition = (depth = 2) => {
+        const k = depth > 0 ? below(7) : below(3);
+        return k < 2 ? pick(atoms) : k === 2 ? ["is", pick(["x", "y"])] : k === 3 ? ["not", condition(depth - 1)] : [k % 2 ? "and" : "or", condition(depth - 1), condition(depth - 1)];
+      };
+      // A list of texts and { arms: [[condition, list]], no, kind }.
+      const choice = (syntax, make, depth, words) => {
+        const k = below(8);
+        const no = below(2) ? make(depth - 1) : null;
+        if (k === 0 && words && syntax.pick) return { kind: "pick", arms: [[condition(), [pick(words)]]], no: [pick(words)] };
+        if (k === 1 && syntax.cases) return { kind: "cases", arms: ["x", "y"].map((x) => [["is", x], make(depth - 1)]), no };
+        if (k === 2 && syntax.loop) return { kind: "loop", arms: [[pick(atoms), make(depth - 1)]], no: make(depth - 1) };
+        if (k === 3 && syntax.unless) return { kind: "unless", arms: [[["not", condition()], make(depth - 1)]], no };
+        return { kind: "if", arms: Array.from({ length: 1 + (below(3) === 0) }, () => [condition(), make(depth - 1)]), no };
+      };
+      const listOf = (syntax, kind) => {
+        const make = (depth) => Array.from({ length: 1 + below(3) }, () => (depth > 0 && below(3) === 0 ? choice(syntax, make, depth, kind === "class" ? parts.class : null) : pick(parts[kind])));
+        return make;
+      };
+      const rulesOf = (syntax) => {
+        const make = (depth) => Array.from({ length: 1 + below(3) }, () => (depth > 0 && below(3) === 0 ? [choice(syntax, make, depth)] : [`\n${pick([".b", ".b:focus", ".b:focus-visible", ".c .b"])}{`, ...listOf(syntax, "decl")(1), "}"])).flat();
+        return make;
+      };
+      const isTrue = (e, answers) => (typeof e === "string" ? answers[e] : e[0] === "is" ? answers.kind === e[1] : e[0] === "not" ? !isTrue(e[1], answers) : e[0] === "and" ? isTrue(e[1], answers) && isTrue(e[2], answers) : isTrue(e[1], answers) || isTrue(e[2], answers));
       const blank = (text) => text.replace(/[^\n]/g, " ");
-      const write = (nodes, [open, or, end], answers) =>
+      // The source, or with `answers` the page: what is not in it is blank, so that every place stays.
+      const write = (nodes, syntax, answers, isHere = true) =>
         nodes.map((node) => {
-          if (typeof node === "string") return node;
+          if (typeof node === "string") return isHere ? node : blank(node);
           const own = (text) => (answers ? blank(text) : text);
-          const side = (children, isTaken) => (answers && !isTaken ? blank(write(children, [open, or, end])) : write(children, [open, or, end], answers));
-          const is = answers?.[node.condition];
-          return own(open(node.condition)) + side(node.yes, is) + (node.no ? own(or) + side(node.no, !is) : "") + own(end);
+          const { kind, arms, no } = node;
+          const taken = answers ? arms.findIndex(([e]) => isTrue(e, answers)) : -1;
+          const body = (list, i) => write(list, syntax, answers, answers ? isHere && taken === i : isHere);
+          if (kind === "pick") {
+            const [a, , b, , c] = syntax.pick(arms[0][0], "", "");
+            return own(a) + body(arms[0][1], 0) + own(b) + body(no, -1) + own(c) + " ";
+          }
+          if (kind === "cases") {
+            const [open, label, or, end] = syntax.cases;
+            return own(open) + arms.map(([e, list], i) => own(label(e[1], i)) + body(list, i)).join("") + (no ? own(or) + body(no, -1) : "") + own(end);
+          }
+          if (kind === "loop") {
+            const [open, start, or, end] = syntax.loop;
+            return own(open + arms[0][0] + start) + body(arms[0][1], 0) + own(or) + body(no, -1) + own(end);
+          }
+          const [first, last] = kind === "unless" ? syntax.unless(arms[0][0][1]) : [syntax.on(arms[0][0]), syntax.end];
+          return arms.map(([e, list], i) => own(i ? syntax.elif(e) : first) + body(list, i)).join("") + (no ? own(syntax.or) + body(no, -1) : "") + own(last);
         }).join("");
+      const element = (syntax) => pick([
+        () => ["<style>", ...rulesOf(syntax)(1), "</style>\n"],
+        () => ['<button class="b" style="', ...listOf(syntax, "decl")(1), '">x</button>\n'],
+        () => ['<button class="b ', ...listOf(syntax, "class")(1 + below(2)), '">x</button>\n'],
+        () => ['<button class="b ', ...listOf(syntax, "class")(1), '">x</button>\n'],
+      ])();
+      const ways = ["x", "y", "z"].flatMap((kind) => Array.from({ length: 1 << atoms.length }, (_, bits) => ({ kind, ...Object.fromEntries(atoms.map((name, i) => [name, Boolean((bits >> i) & 1)])) })));
+      const possible = () => {
+        for (;;) {
+          const e = condition();
+          if (new Set(ways.map((answers) => isTrue(e, answers))).size === 2) return e;
+        }
+      };
+      const page = () => {
+        const name = pick(Object.keys(syntaxes));
+        const syntax = syntaxes[name];
+        const nodes = Array.from({ length: 1 + below(3) }, () => (below(4) === 0 ? [{ kind: "if", arms: [[possible(), element(syntax)]], no: below(2) ? element(syntax) : null }] : element(syntax))).flat();
+        return { name, source: write(nodes, syntax), expanded: ways.map((answers) => write(nodes, syntax, answers)) };
+      };
       const found = (text) => scanUiContent(text, "a.html", { tier: "all", dsCss: false }).active.filter((f) => !f.ruleId.includes("a11y")).map((f) => `${f.line}:${f.column} ${f.ruleId}`);
-      for (let k = 0; k < 150; k++) {
-        const syntax = pick(syntaxes);
-        const [nodes, page] = [
-          [rules(1), (text) => `<style>${text}</style><button class="b">x</button>`],
-          [list("decl")(2), (text) => `<button style="${text}">x</button>`],
-          [list("class")(2), (text) => `<button class="${text}">x</button>`],
-        ][k % 3];
-        const ways = Array.from({ length: 8 }, (_, bits) => found(page(write(nodes, syntax, { a: bits & 1, b: bits & 2, c: bits & 4 }))));
-        const source = page(write(nodes, syntax));
-        assert.deepEqual([...new Set(found(source))].sort(), [...new Set(ways.flat())].sort(), `R14-checker-38 ${source}`);
+      for (let k = 0; k < 250; k++) {
+        const { source, expanded } = page();
+        assert.deepEqual([...new Set(found(source))].sort(), [...new Set(expanded.flatMap(found))].sort(), `R14-checker-38 ${source}`);
       }
     }
   });
@@ -15566,6 +15641,120 @@ export function runSelfTest({
     }
   });
 
+  section("r14-checker-43", () => {
+    // R14-checker-43: the conditions of a page are decided, not compared as text: one answer for each name on the whole page.
+    {
+      const naked = (source) => scanUiContent(source, "a.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length;
+      const button = (classes) => `<button type="button" class="btn ${classes}">x</button>`;
+      const ring = "focus-visible:ring-2";
+      const cases = [
+        [`outline-none {% if user and dark %}${ring}{% endif %} {% if not user and dark %}${ring}{% endif %}`, 1],
+        [`outline-none <?php if ($a && $b): ?>${ring}<?php endif; ?> <?php if (!$a && $b): ?>${ring}<?php endif; ?>`, 1],
+        [`outline-none <% if (a && b) { %>${ring}<% } %> <% if (!a && b) { %>${ring}<% } %>`, 1],
+        [`outline-none <% if (a || b) { %>${ring}<% } %> <% if (!a || b) { %>${ring}<% } %>`, 0],
+        [`outline-none <% if user && dark %>${ring}<% end %> <% if !user && dark %>${ring}<% end %>`, 1],
+        [`{% if primary %}bg-primary{% elif ghost %}outline-none{% endif %} {% if ghost %}${ring}{% endif %}`, 0],
+        [`<?php if (!$a): ?>p-4<?php else: ?>outline-none<?php endif; ?> <?php if ($a): ?>${ring}<?php endif; ?>`, 0],
+        [`<% if (!a) { %>p-4<% } else { %>outline-none<% } %> <% if (a) { %>${ring}<% } %>`, 0],
+        [`{% if a %}${ring}{% endif %} {% if not a %}p-4{% else %}outline-none{% endif %}`, 0],
+        [`{{#if a}}${ring}{{/if}} {{#unless a}}p-4{{else}}outline-none{{/unless}}`, 0],
+        [`{% if a %}${ring}{% endif %} {% unless a %}p-4{% else %}outline-none{% endunless %}`, 0],
+        [`{% if a %}outline-none{% endif %} {{ '${ring}' if a else 'p-4' }}`, 0],
+        [`{{ kind == 'primary' ? 'outline-none' : 'btn' }} {{ kind == 'link' ? 'underline' : '${ring}' }}`, 0],
+        [`{{ size == 'sm' ? 'outline-none' : 'p-4' }} {{ size == 'lg' ? '${ring}' : 'p-2' }}`, 1],
+        [`{% for x in xs %}outline-none{% empty %}${ring}{% endfor %}`, 1],
+        [`outline-none {% for x in xs %}${ring}{% endfor %}`, 0],
+        [`<?php switch ($x): case 'a': ?>outline-none<?php break; case 'b': ?>${ring}<?php endswitch; ?>`, 1],
+        [`<?php switch ($x) { case 'a': ?>outline-none<?php break; default: ?>${ring}<?php } ?>`, 1],
+        [`<?php switch ($x) { case 'a': ?>outline-none<?php case 'b': ?>${ring}<?php } ?>`, 0],
+        [`{{#a}}outline-none{{/a}}{{^a}}${ring}{{/a}}`, 1],
+        [`{% ifequal a b %}outline-none{% else %}${ring}{% endifequal %}`, 1],
+        [`{% if user.name %}outline-none{% endif %} {% if user %}${ring}{% endif %}`, 0],
+        [`{% if n > 3 %}outline-none{% endif %} {% if n > 1 %}${ring}{% endif %}`, 0],
+        [`<?php if ($a): ?>outline-none<?php endif; if (!$a): ?>${ring}<?php endif; ?>`, 1],
+        [`{% if a %}{% cache 9 b %}{% endcache %}outline-none{% else %}${ring}{% endif %}`, 1],
+        [`<% if a %>outline-none <%= f do |x| %><% end %>${ring}<% end %>`, 0],
+        [`<?= $f(1) . ($a ? 'outline-none' : '${ring}') . ($a ? ' ${ring}' : '') ?>`, 0],
+      ];
+      for (const [classes, count] of cases) assert.equal(naked(button(classes)), count, `R14-checker-43 ${classes}`);
+
+      const sheet = (css) => `<style>${css}</style>\n`;
+      const rule = ".btn:focus-visible { outline: 2px solid var(--a); }";
+      const pages = [
+        [`${sheet(`{% if dark %}${rule}{% endif %}`)}${button("{% if wide %}p-4{% endif %} {% if dark %}outline-none{% endif %}")}`, 0],
+        [`{% if dark %}${sheet(rule)}{% endif %}${button("{% if wide %}p-4{% endif %} {% if dark %}outline-none{% endif %}")}`, 0],
+        [`{% if dark %}${sheet(rule)}{% endif %}${button("outline-none")}`, 1],
+        [`{% if dark %}${sheet(rule)}${button("outline-none")}{% endif %}`, 0],
+        [`${sheet("{% if a %}.c { margin: 0 }{% else %}.c { margin: 1px }{% endif %}{% if b %}.btn:focus { outline: none; }{% endif %}")}${sheet(`{% if b %}${rule}{% endif %}`)}${button("")}`, 0],
+        [`{% if a %}${button(`outline-none {% if a %}${ring}{% endif %}`)}{% endif %}`, 0],
+      ];
+      for (const [source, count] of pages) assert.equal(naked(source), count, `R14-checker-43 ${source}`);
+
+      // More than 16 ways: an opening tag still has all of its own, with the same answers as the style sheet.
+      const more = Array.from({ length: 9 }, (_, i) => button(`{% if c${i} %}outline-none ${ring}{% else %}focus:ring-2 outline-none{% endif %}`)).join("\n");
+      assert.equal(naked(`${more}${button(`{% if a %}outline-none{% endif %} {% if b %}${ring}{% endif %}`)}`), 1, "R14-checker-43 a tag among many");
+      for (const [source, count] of pages) assert.equal(naked(`${more}${source}`), count, `R14-checker-43 among many: ${source}`);
+      // Each branch of a longer chain is read, and the number of texts stays small.
+      const chain = `${button(`outline-none {% if k == 0 %}p-[1px]${Array.from({ length: 40 }, (_, i) => `{% elif k == ${i + 1} %}p-[${i + 2}px]`).join("")}{% endif %}`)}`;
+      assert.equal(scanUiContent(chain, "a.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 41, "R14-checker-43 each branch");
+      assert.equal(templateAlternatives(chain, "a.html").length, 17, "R14-checker-43 texts");
+      // Conditions that no rule depends on do not add a text.
+      const plain = "<a href=\"{% if a %}/a{% else %}/b{% endif %}\" class=\"outline-none focus:ring\" {% if b %}aria-current=\"page\"{% endif %}>x</a><p class=\"p-2 {% if c %}m-2{% endif %}\">x</p><style>{% if d %}.a { color: red }{% endif %}</style>";
+      assert.equal(templateAlternatives(plain, "a.html").length, 1, "R14-checker-43 nothing to compare");
+      // What a rule does compare: a background with its text color, left with right, a width with `position: fixed`.
+      for (const [source, ruleId] of [
+        ["<b class=\"{% if a %}bg-primary-foreground{% else %}text-primary{% endif %}\">x</b>", "dsaf/token-role-mismatch"],
+        ["<style>.b { {% if a %}margin-left: var(--s);{% else %}margin-right: var(--s);{% endif %} }</style>", "dsaf/no-physical-properties"],
+        ["<style>.b { {% if a %}position: fixed;{% else %}width: 100vw;{% endif %} }</style>", "dsaf/no-100vw"],
+      ]) {
+        const rules = (text) => scanUiContent(text, "a.html", { tier: "all", hasSemanticTokens: true, rtl: true }).active.map((f) => f.ruleId);
+        assert.ok(rules(source).includes(ruleId), `R14-checker-43 ${source}`);
+        assert.ok(!rules(source.replace(/\{%.*?%\}/g, " ")).includes(ruleId), `R14-checker-43 both: ${source}`);
+      }
+      for (const [what, make] of [
+        ["one chain", (n) => button(`outline-none {% if a %}p-1${Array.from({ length: n }, (_, i) => `{% elif a${i} %}p-2`).join("")}{% endif %}`)],
+        ["many tags", (n) => Array.from({ length: n }, (_, i) => button(`outline-none {% if a${i} and b %}${ring}{% endif %}`)).join("\n")],
+        ["one name", (n) => Array.from({ length: n }, (_, i) => button(`outline-none {% if a == ${i} %}${ring}{% endif %}`)).join("\n")],
+        ["a sheet", (n) => sheet(Array.from({ length: n }, (_, i) => `{% if a${i} %}.a:focus { color: var(--a) }{% else %}.b { color: var(--b) }{% endif %}`).join("\n"))],
+      ]) assertGrowth(`R14-checker-43 ${what}`, (n) => { const source = make(n); return () => templateAlternatives(source, "a.html"); }, 100, 800);
+    }
+  });
+  section("r14-checker-44", () => {
+    // R14-checker-44: a waiver in a comment of a template engine counts without a space after the opener, in every page and in a
+    // `<style>`, and when the tag of the comment ends on a later line.
+    {
+      const waiver = "dsaf-ignore dsaf/hardcoded-color -- legacy brand page, ticket ABC-123";
+      const count = (source) => {
+        const { active, waived } = scanUiContent(source, "a.html", { tier: "all", reportUnusedIgnores: true });
+        return [active, waived].map((list) => list.filter((f) => /hardcoded-color|unused-ignore/.test(f.ruleId)).length).join();
+      };
+      const comments = [
+        `<?php\n/* ${waiver} */\n?>`, `<?php\n// ${waiver}\n?>`, `<?php\n# ${waiver}\n?>`, `<%\n# ${waiver}\n%>`, `<%\n  /* ${waiver} */\n-%>`, `<?php // ${waiver} ?>`, `<% // ${waiver} %>`,
+        `{{!${waiver}}}`, `{#${waiver}#}`, `{# ${waiver} #}`, `{*${waiver}*}`, `{{--${waiver}--}}`, `{{/*${waiver}*/}}`, `<%#${waiver}%>`,
+      ];
+      for (const comment of comments) {
+        assert.equal(count(`<main>{{ user }}\n${comment}\n<b style="color: #123456">x</b>\n<b style="color: #123457">x</b></main>`), "1,1", `R14-checker-44 ${comment}`);
+        assert.equal(count(`<main>{{ user }}<style>\n${comment}\n.a { color: #123456; }\n.b { color: #123457; }\n</style></main>`), "1,1", `R14-checker-44 in a style: ${comment}`);
+      }
+      assert.equal(count(`<style>\n<?php // ${waiver} ?> .a { color: #123456; }\n.b { color: #123457; }\n</style>`), "1,1", "R14-checker-44 on the line of the rule");
+      assert.equal(count(`<?php\n// ${waiver}\n$a = 1;\n?>\n<b style="color: #123456">x</b>`), "2,0", "R14-checker-44 code after the comment");
+    }
+  });
+  section("r14-checker-45", () => {
+    // R14-checker-45: assertGrowth ends on work that doubles with each step, and says so; quadratic work fails as before.
+    {
+      const spin = (n) => {
+        let sum = 0;
+        for (let i = 0; i < n; i++) sum += Math.sqrt(i);
+        return sum;
+      };
+      const grow = (work, ...sizes) => () => assertGrowth("R14-checker-45", (n) => () => work(n), ...sizes);
+      assert.throws(grow((n) => spin(2 ** n), 9, 18, 8), /R14-checker-45/, "R14-checker-45 exponential");
+      assert.throws(grow((n) => spin(1e6 + 2 ** n), 9, 18, 8), /R14-checker-45/, "R14-checker-45 exponential, slow to show");
+      assert.throws(grow((n) => spin(n * n * 2), 100, 800), /R14-checker-45/, "R14-checker-45 quadratic");
+      grow((n) => spin(n * 2000), 100, 800)();
+    }
+  });
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
   return 0;

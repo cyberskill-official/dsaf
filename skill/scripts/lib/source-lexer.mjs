@@ -12359,6 +12359,7 @@ export function scanStaticImportsLinear(code, { allowSideEffect = false } = {}) 
 // Comments of PHP (string or comment, up to the `?>`), and of the code in a `<% %>` tag. `?>` ends a `//` comment, not a `/*` one.
 const PHP_PART_RE = /"(?:(?!\?>)[^"\\]|\\.)*"|'(?:(?!\?>)[^'\\]|\\.)*'|\/\*[\s\S]*?(?:\*\/|$)|(?:\/\/|#(?!\[))(?:(?!\?>)[^\n])*|\?>/g;
 export const CODE_PART_RE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\/|(?:\/\/|#(?!\{))[^\n]*/g;
+const WAIVER_START_RE = /^[-+~]*\s*dsaf-ignore\b/i;
 /**
  * The one place that knows the comments of the template languages written in `.html` files. Nothing in them is rendered and
  * they write nothing, so blankTemplateEngineComments takes them out before any rule reads the file, and a waiver can stand in one:
@@ -12367,8 +12368,9 @@ export const CODE_PART_RE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\
  * - `<%# %>` (ERB, EJS), `<%-- --%>` (JSP), `<#-- -->` (FreeMarker), `@* *@` (Razor)
  * - the comments inside `<?php ?>` and `<% %>` code.
  * Some openers can be something else: `{#` CSS nesting, `{{!open}}` a negated Angular or Vue expression, `{*` a JS generator.
- * Those count with a space or words after them, or when they hold a tag. Inside a `<style>` or `<script>` a comment ends in the
- * same element, and minified code has the same characters (`@media print{#nav{…}}`, `if(a){{!b&&c()}}`).
+ * Those count with a space or words after them, or when they hold a tag, and always when they start with `dsaf-ignore`. Inside a
+ * `<style>` or `<script>` a comment ends in the same element, and minified code has the same characters
+ * (`@media print{#nav{…}}`, `if(a){{!b&&c()}}`).
  */
 export function templateCommentSpans(raw) {
   const src = String(raw || "");
@@ -12397,7 +12399,7 @@ export function templateCommentSpans(raw) {
         if (at !== -1 && at < i + open.length) nextClose.set(text, (at = src.indexOf(text, i + open.length)));
         if (at !== -1 && (end === -1 || at < end)) [end, close] = [at, text];
       }
-      if (end !== -1 && !(inCode && end > code[c][1]) && isComment(src.slice(i, end), inCode)) {
+      if (end !== -1 && !(inCode && end > code[c][1]) && (WAIVER_START_RE.test(src.slice(i + open.length, i + open.length + 100)) || isComment(src.slice(i, end), inCode))) {
         const stop = close === "*/" ? src.indexOf("}}", end) + 2 : end + close.length;
         spans.push([i, stop]);
         i = src.indexOf(open, stop);

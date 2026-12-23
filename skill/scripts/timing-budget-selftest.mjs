@@ -21,7 +21,8 @@ const cpuMs = process.platform === "win32" ? () => performance.now() : () => { c
  * time, the lowest of five runs per size, so a busy machine, a garbage collection or a cold start matters little.
  * The default limit is twice the growth of the input: for inputs 8 times as large, linear code measures 6 to 11, the
  * limit is 16 and quadratic code measures 20 to 64. While the small run takes less than 10 ms, which a loaded machine can
- * distort, both sizes are doubled, up to 16 times.
+ * distort, both sizes are doubled, up to 16 times. The large one gets there in steps of a quarter: work that takes five times
+ * as long after one of them grows faster than any power of the input, and would never end at the double size.
  */
 export function assertGrowth(label, prepare, small, large, limit = (large / small) * 2) {
   const timed = (n, attempt) => {
@@ -32,7 +33,18 @@ export function assertGrowth(label, prepare, small, large, limit = (large / smal
   };
   let first = 5; // the attempts before the five that count
   timed(small, first++);
-  for (let k = 0; k < 4 && Math.min(timed(small, first++), timed(small, first++)) < 10; k++) [small, large] = [small * 2, large * 2];
+  for (let k = 0; k < 4 && Math.min(timed(small, first++), timed(small, first++)) < 10; k++) {
+    let before = timed(large, first++);
+    if (before > 10 * limit) break; // clear enough
+    for (const part of [1.25, 1.5, 1.75, 2]) {
+      const n = Math.round(large * part);
+      const most = Math.max(before * 5, 50);
+      before = timed(n, first++);
+      if (before > most) before = Math.min(before, timed(n, first++));
+      assert.ok(before <= most, `${label}: a quarter more input takes over five times as long (n = ${n}: ${before.toFixed(1)} ms)`);
+    }
+    [small, large] = [small * 2, large * 2];
+  }
   const best = { [small]: Infinity, [large]: Infinity };
   for (let attempt = 0; attempt < 5; attempt++) {
     for (const n of [small, large]) best[n] = Math.min(best[n], timed(n, attempt));

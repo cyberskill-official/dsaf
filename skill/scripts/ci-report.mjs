@@ -1708,19 +1708,31 @@ export function parseInlineIgnores(raw, options = {}) {
   const directives = [];
   const { lowerFp, isCssOnlyFile, sfcScanOpts } = commentScanOptions(filePathStr, options);
   const { cleaned, tokens } = scanCommentsPreservingLines(s, true, false, sfcScanOpts);
-  const allTokens = [...(tokens || [])];
+  let allTokens = [...(tokens || [])];
   const cleanChars = cleaned.split("");
   if (/\.html?$/i.test(filePathStr) && s.includes("dsaf-ignore")) {
     // A comment of a template engine holds a waiver as an HTML comment does.
     const known = tokens.map((t) => [t.start, t.end]);
+    allTokens = [];
+    let next = 0;
     for (const [start, end] of templateCommentSpans(s)) {
-      if (hasSortedSpanAt(known, start)) continue;
+      while (next < tokens.length && tokens[next].start < start) allTokens.push(tokens[next++]);
+      if (tokens[next]?.start !== start && hasSortedSpanAt(known, start)) continue;
+      // What was read as a comment of CSS in it: `{{/* … */}}`, or `<?php // … ?>` up to the end of the line.
+      for (; next < tokens.length && tokens[next].start < end; next++) for (let k = end; k < tokens[next].end; k++) cleanChars[k] = s[k];
       const body = s.slice(start, end).replace(TEMPLATE_COMMENT_OPEN_RE, "").replace(TEMPLATE_COMMENT_CLOSE_RE, "").trim();
       allTokens.push({ kind: "html", text: `<!-- ${body} -->`, start, end });
       maskRangePreservingLines(cleanChars, start, end);
     }
-    // `<?php /* … */ ?>` with nothing else in it is a comment too.
-    for (const m of cleanChars.join("").matchAll(/<\?(?:php\b|=)?\s*\?>|<%[-=]?\s*-?%>/gi)) maskRangePreservingLines(cleanChars, m.index, m.index + m[0].length);
+    for (; next < tokens.length; next++) allTokens.push(tokens[next]);
+    // `<?php /* … */ ?>` with nothing else in it is a comment too, up to its end, which can be on the next line.
+    let last = -1;
+    for (const m of cleanChars.join("").matchAll(/<\?(?:php\b|=)?\s*\?>|<%[-_=]?\s*[-_]?%>/gi)) {
+      const end = m.index + m[0].length;
+      maskRangePreservingLines(cleanChars, m.index, end);
+      while (allTokens[last + 1]?.start < end) last++;
+      if (allTokens[last]?.start > m.index) allTokens[last] = { ...allTokens[last], end };
+    }
   }
   const seenStarts = new Set(allTokens.map((t) => t.start));
   const parsedMarkupCtx = isCssOnlyFile ? null : (options?.markupCtx || scanMarkupContexts(cleaned, sfcScanOpts));

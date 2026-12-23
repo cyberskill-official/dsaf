@@ -186,7 +186,7 @@ function waysTo(tree, is) {
 
 const isEnum = (v) => typeof v === "string" && v.startsWith(ENUM_MARK);
 const enumOf = (v) => v.slice(0, v.lastIndexOf("."));
-function holds({ op, lit, is }, v) {
+export function holds({ op, lit, is }, v) {
   if (op === "truth") return isEnum(v) || Boolean(v) === is; // a member of an enum can be 0
   if (op === ">") return v > lit === is;
   if (op === "<") return v < lit === is;
@@ -198,8 +198,11 @@ function contradict(a, b) {
   const lits = [a, b].filter((f) => f.op !== "truth").map((f) => f.lit);
   if (lits.length === 2 && isEnum(lits[0]) !== isEnum(lits[1]) && !lits.includes(null) && !lits.includes(undefined)) return false;
   if (lits.length === 2 && isEnum(lits[0]) && isEnum(lits[1]) && enumOf(lits[0]) !== enumOf(lits[1])) return false;
-  // The values worth a try: those of the facts, and others of their types.
-  const isCount = /(?:length|size|count)(?=@|$)/i.test(a.of);
+  return !valuesToTry(a.of, lits).some((v) => holds(a, v) && holds(b, v));
+}
+/** The values of `of` that are worth a try when it is compared with `lits`: those, and others of their types. */
+export function valuesToTry(of, lits) {
+  const isCount = /(?:length|size|count)(?=@|$)/i.test(of);
   const values = lits.length === 0 ? [true, false] : [];
   for (const lit of lits) {
     values.push(lit);
@@ -209,7 +212,7 @@ function contradict(a, b) {
     else if (typeof lit === "boolean") values.push(true, false, null, undefined);
     else values.push(null, undefined, "", 0, false, OTHER_TEXT);
   }
-  return !values.some((v) => holds(a, v) && holds(b, v));
+  return values;
 }
 
 /**
@@ -220,6 +223,12 @@ export function readCondition(text, is, { isTemplate = false, scopeOf = () => ""
   const tokens = text.length > MAX_LENGTH ? null : tokenize(text, isTemplate);
   if (!tokens || tokens.length === 0) return null;
   return waysTo(parse(tokens, { isTemplate, scopeOf, literals: isTemplate ? TEMPLATE_LITERALS : LITERALS }), is);
+}
+/** The condition of a server template as a tree of { all }, { any }, { not }, { fact } and { value }; one fact when it cannot be read. */
+export function parseCondition(text) {
+  const tokens = text.length > MAX_LENGTH ? null : tokenize(text, true);
+  if (!tokens || tokens.length === 0) return { fact: { of: text.replace(/\s+/g, " ").trim(), op: "truth" } };
+  return parse(tokens, { isTemplate: true, scopeOf: () => "", literals: TEMPLATE_LITERALS });
 }
 /** Conditions that hold together (what readCondition gave, nulls left out), ready for `neverBoth`. */
 export function allOf(conditions) {

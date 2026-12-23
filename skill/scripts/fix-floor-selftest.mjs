@@ -4659,6 +4659,43 @@ export function runSelfTest({
     }
   });
 
+  // The same for a token that a tag writes only under a condition, and for the conditions of Django that are not an `if`.
+  section("r14-checker-42", () => {
+    const def = "--brand: #ff0011;";
+    const rule = `:root { ${def} }`;
+    const use = ".x { color: #ff0011; }";
+    for (const [css, isUsed] of [
+      ...[def, rule].flatMap((text) => {
+        const at = (tag) => (text === def ? `:root { ${tag} }` : tag);
+        return [
+          [at(`<%= "${text}" if brand? %>`), false],
+          [at(`<%= a ? '${text}' : '' %>`), false],
+          [at(`<%= a && '${text}' %>`), false],
+          [at(`<%= a ? \`${text}\` : '' %>`), false],
+          [at(`{{ "${text}" if brand }}`), false],
+          [at(`{{ brand ? '${text}' : '' }}`), false],
+          [at(`<?= $dark ? '${text}' : '' ?>`), false],
+          [at(`<?php if ($dark) echo '${text}'; ?>`), false],
+          [at(`<?php if ($dark) { echo '${text}'; } ?>`), false],
+          [at(`{% ifequal theme "b" %}${text}{% endifequal %}`), false],
+          [at(`{% ifnotequal theme "b" %}${text}{% endifnotequal %}`), false],
+          [at(`{% ifchanged %}${text}{% endifchanged %}`), false],
+          [at(`<?php $a = 1; if ($b): ?>${text}<?php endif; ?>`), false],
+          [at(`{% if a %}{% cache 9 b %}{% endcache %}${text}{% endif %}`), false],
+          [at(`{% ifequal a b %}{% endifequal %}${text}`), true],
+          [at(`{% switch a %}{% case 'b' %}{% endswitch %}${text}`), true],
+          [at(`<%= a ? '--x: 1px;' : '' %> ${text}`), true],
+        ];
+      }),
+      [`:root { <%= f do |x| %><% end %>${def} }`, true],
+      [`:root { ${def} } .y { width: <%= a ? '1px' : '2px' %>; }`, true],
+    ]) {
+      const { after, reasons } = applyTo("r14-checker-42", { "a.html": `<style>\n${css}\n${use}\n</style>\n` }, { rules: ["hardcoded-color"] });
+      assert.equal(/color: var\(--brand/.test(after["a.html"]), isUsed, `R14-checker-42: ${css}: ${reasons}`);
+      assert.equal(reasons.length > 0, !isUsed, `R14-checker-42: ${css}: ${reasons}`);
+    }
+  });
+
   // Whether a <style> is there on every run follows from what encloses it, not from the text before it.
   section("r14-tokens-57", () => {
     const def = ":root { --brand: #ff0011; }";
