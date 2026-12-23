@@ -1,0 +1,15 @@
+{
+  "$description": "An address with line breaks in a wide box.",
+  "proseBlocks": [
+    {
+      "tag": "p",
+      "text": "12 Main Street Springfield Some Country",
+      "fontSize": 16,
+      "lineHeight": 24,
+      "width": 1200,
+      "lineCount": 3,
+      "isWrapped": false,
+      "longestLineChars": 14
+    }
+  ]
+}

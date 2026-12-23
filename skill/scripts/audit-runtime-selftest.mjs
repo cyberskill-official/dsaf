@@ -3428,6 +3428,52 @@ export async function runSelfTest({
               assert.deepEqual(bareDrifts, [], `an inferred light card on a dark page must pass: ${JSON.stringify(bareDrifts)}`);
               const wrappedDrifts = await darkDrifts(' data-theme="dark"');
               assert.deepEqual(wrappedDrifts, [], `a light card inside a dark-named wrapper on a dark page must pass: ${JSON.stringify(wrappedDrifts)}`);
+
+              // R14-checker-48: what the page was measured to be decides, not a guess from the size of a box.
+              const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+              await scopeTab.route("http://craft.test/**", (route) => {
+                const { pathname } = new URL(route.request().url());
+                if (pathname === "/slow.png") return; // never answered
+                return route.fulfill(pathname === "/a.png" ? { contentType: "image/png", body: png } : pathname === "/" ? { contentType: "text/html", body: "<title>x</title>" } : { status: 404, body: "" });
+              });
+              await scopeTab.goto("http://craft.test/");
+              const sentence = "Our support team answers every message within one working day, on weekends too.";
+              const long = `${sentence} `.repeat(4);
+              const words = `<p>Some words here.</p><p>More words.</p>`;
+              const size = 'width="200" height="150" alt="x"';
+              const css = "*{box-sizing:border-box}body{font:16px/1.5 Arial;margin:24px;color:#111;background:#fff}p{margin:0;max-width:60ch}article{border:1px solid #ccd;max-width:400px}";
+              for (const [html, expected] of [
+                [`<div style="height:9000px"></div><img src="/a.png" loading="lazy" ${size}>`, ""],
+                [`<img src="/slow.png" ${size}>`, ""],
+                [`<img data-src="/a.png" ${size}>`, ""],
+                [`<img src="/a.png" decoding="async" ${size}>`, ""],
+                [`<picture><source srcset="/a.png"><img src="/none.png" ${size}></picture>`, ""],
+                [`<img src="/none.png" loading="lazy" ${size}>`, "runtime-broken-image"],
+                [`<img src="/none.png" decoding="async" ${size}>`, "runtime-broken-image"],
+                [`<img srcset="/none.png 1x, /none2.png 2x" ${size}>`, "runtime-broken-image"],
+                [`<picture><source srcset="/none.png"><img src="/a.png" ${size}></picture>`, "runtime-broken-image"],
+                [`<p style="line-height:1.2;max-width:none">${sentence}</p>`, ""],
+                ['<ul><li style="padding:12px 16px;line-height:1.25">Shipping within two days</li></ul>', ""],
+                ['<ul><li style="line-height:1.25"><strong>Shipping title</strong><div>Within two days</div></li></ul>', ""],
+                [`<p style="line-height:1.2">${long}</p>`, "craft-tight-leading"],
+                ["<p>12 Main Street<br>Springfield<br>Some Country</p>", ""],
+                [`<p style="max-width:none">${long}</p>`, "craft-line-length"],
+                [`<section style="background:#eef2ff;padding:64px 0"><div style="padding:0 24px"><p>${sentence}</p></div></section>`, ""],
+                [`<article><img src="/a.png" style="display:block;width:100%;height:200px" alt="x"><div style="padding:16px">${words}</div></article>`, ""],
+                [`<article><div style="padding:8px">${words}</div></article>`, ""],
+                [`<article style="position:relative;padding:16px"><span style="position:absolute;top:0;right:0">New</span>${words}</article>`, ""],
+                [`<blockquote style="border-left:4px solid #88a;margin:0;padding-left:16px"><p>${long}</p></blockquote>`, ""],
+                [`<article style="padding:7px">${words}</article>`, "craft-cramped-padding"],
+                [`<article><img src="/a.png" style="display:block;width:100%;height:200px" alt="x"><div style="padding:2px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><div style="padding:16px 0">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><div style="padding:0 16px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><p style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:16px 0">${long}</p></article>`, "craft-cramped-padding"],
+              ]) {
+                await scopeTab.setContent(`<!doctype html><html lang="en"><head><title>Page</title><style>${css}</style></head><body>${html}</body></html>`, { waitUntil: "domcontentloaded" });
+                if (html.includes("/none.png")) await scopeTab.waitForFunction(() => document.querySelector("img").complete);
+                const { craftQuality } = await collectCraftAndBrandSnapshot(scopeTab, { file: "page.html" });
+                assert.equal([...new Set(craftQuality.typographyCraft.findings.map((f) => f.ruleId.slice(5)))].join(), expected, `R14-checker-48 ${html.slice(0, 200)}`);
+              }
             } finally {
               await scopeBrowser.close().catch(() => {});
             }

@@ -13530,6 +13530,35 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     const hasDirectText = (el) =>
       Array.from(el?.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || "").trim().length > 0);
     const vw = window.innerWidth;
+    // The line boxes of a text node: `top` and `bottom` with the line height, as the padding around them is measured.
+    const lineBoxes = new Map();
+    const linesOf = (node) => {
+      if (!lineBoxes.has(node)) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const lh = parseFloat(getComputedStyle(node.parentElement).lineHeight);
+        lineBoxes.set(node, Array.from(range.getClientRects()).filter((b) => b.width > 0 && b.height > 0).map((b) => {
+          const half = (lh > 0 ? lh : b.height) / 2;
+          const middle = (b.top + b.bottom) / 2;
+          return { left: b.left, right: b.right, top: middle - half, bottom: middle + half, width: b.width };
+        }));
+      }
+      return lineBoxes.get(node);
+    };
+    const visibleHosts = new Map();
+    /** The visible text nodes in an element, without those in what `skip` names. */
+    const textNodesIn = (el, skip) => {
+      const out = [];
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (n) =>
+        n.nodeType === 1 && (/^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(n.tagName) || skip(n)) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+      for (let n = walker.nextNode(); n && out.length < 2000; n = walker.nextNode()) {
+        if (n.nodeType !== 3 || !(n.nodeValue || "").trim()) continue;
+        const host = n.parentElement;
+        if (!visibleHosts.has(host)) visibleHosts.set(host, isVisible(host));
+        if (visibleHosts.get(host)) out.push(n);
+      }
+      return out;
+    };
 
     // 1. Gray-on-color samples & typography tinyText samples
     const graySamples = [];
@@ -13716,25 +13745,35 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     for (const p of document.querySelectorAll("p, li, blockquote, dd, figcaption")) {
       if (proseBlocks.length >= 50 || !isVisible(p)) continue;
       if (p.closest("nav, header, button, [role='tablist']")) continue;
-      const txt = (p.textContent || "").replace(/\s+/g, " ").trim();
+      // Its own text, not that of a paragraph or a list in it, which is a block of its own; measured in the box with most of it.
+      const nodes = textNodesIn(p, (n) => n.matches("p, li, blockquote, dd, figcaption"));
+      const txt = nodes.map((n) => n.nodeValue).join("").replace(/\s+/g, " ").trim();
       if (txt.length < 12) continue;
-      const cs = getComputedStyle(p);
+      const byBox = new Map();
+      for (const n of nodes) {
+        let box = n.parentElement;
+        while (box !== p && /^(?:inline|contents)$/.test(getComputedStyle(box).display)) box = box.parentElement;
+        if (!byBox.has(box)) byBox.set(box, { nodes: [], size: 0 });
+        byBox.get(box).nodes.push(n);
+        byBox.get(box).size += n.nodeValue.trim().length;
+      }
+      const [box, own] = [...byBox].sort((a, b) => b[1].size - a[1].size)[0];
+      const cs = getComputedStyle(box);
       const fs = parseFloat(cs.fontSize) || 16;
       const lh = cs.lineHeight === "normal" ? fs * 1.2 : parseFloat(cs.lineHeight) || fs * 1.2;
-      const r = p.getBoundingClientRect();
-      let lineCount = Math.max(1, Math.round(r.height / Math.max(1, lh)));
-      try {
-        const rng = document.createRange();
-        rng.selectNodeContents(p);
-        const rects = Array.from(rng.getClientRects()).filter((cr) => cr.width > 1 && cr.height > 1);
-        if (rects.length > 0) {
-          const ys = [];
-          for (const cr of rects) {
-            if (!ys.some((y) => Math.abs(y - cr.top) <= Math.max(4, lh * 0.4))) ys.push(cr.top);
-          }
-          if (ys.length > 0) lineCount = ys.length;
+      const r = box.getBoundingClientRect();
+      const lines = []; // { top, bottom, chars }
+      for (const n of own.nodes) {
+        const boxes = linesOf(n);
+        const size = n.nodeValue.replace(/\s+/g, " ").length / boxes.reduce((sum, b) => sum + b.width, 0);
+        for (const b of boxes) {
+          const last = lines.at(-1);
+          const isSame = last && Math.min(last.bottom, b.bottom) - Math.max(last.top, b.top) > Math.min(last.bottom - last.top, b.bottom - b.top) / 2;
+          if (isSame) last.chars += b.width * size;
+          else lines.push({ top: b.top, bottom: b.bottom, chars: b.width * size });
         }
-      } catch {}
+      }
+      const breaks = box.querySelectorAll("br").length + (/^pre/.test(cs.whiteSpace) ? own.nodes.map((n) => n.nodeValue).join("").trim().split("\n").length - 1 : 0);
       proseBlocks.push({
         tag: p.tagName.toLowerCase(),
         text: txt.slice(0, 240),
@@ -13742,13 +13781,48 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         lineHeight: lh,
         height: r.height,
         width: r.width,
-        lineCount,
+        ...(lines.length > 0 ? { lineCount: lines.length, isWrapped: lines.length > breaks + 1, longestLineChars: Math.round(Math.max(...lines.map((l) => l.chars))) } : {}),
         textAlign: cs.textAlign,
         textTransform: cs.textTransform,
         isProse: true,
       });
     }
 
+    /**
+     * How far the text in a box is from its edges [top, right, bottom, left], null where no text was measured. The padding of the
+     * boxes in between counts, images do not. Text of controls and of boxes out of the flow (a badge in a corner) does not count.
+     */
+    const textInsetOf = (el, r, bws) => {
+      const inset = [null, null, null, null];
+      const sides = new Map(); // a host of text -> the sides on which its text ends there, not at a cut or a scroll; null: it does not count
+      const sidesOf = (host) => {
+        if (sides.has(host)) return sides.get(host);
+        const cs = getComputedStyle(host);
+        const isOut = host !== el && (/^(?:absolute|fixed)$/.test(cs.position) || (host.matches("button, select, [role='button'], a") && cs.display !== "inline"));
+        const up = host === el ? [true, true, true, true] : sidesOf(host.parentElement);
+        let own = isOut ? null : up;
+        if (own) {
+          const isCutX = cs.overflowX !== "visible" && host.scrollWidth > host.clientWidth + 1;
+          const isCutY = cs.overflowY !== "visible" && host.scrollHeight > host.clientHeight + 1;
+          const isRtl = cs.direction === "rtl";
+          const isKept = [!isCutY || host.scrollTop === 0, !isCutX || (isRtl && host.scrollLeft === 0), !isCutY, !isCutX || (!isRtl && host.scrollLeft === 0)];
+          own = up.map((is, i) => is && isKept[i]);
+        }
+        sides.set(host, own);
+        return own;
+      };
+      for (const node of textNodesIn(el, () => false)) {
+        const own = sidesOf(node.parentElement);
+        if (!own) continue;
+        for (const b of linesOf(node)) {
+          [b.top - r.top - bws[0], r.right - bws[1] - b.right, r.bottom - bws[2] - b.bottom, b.left - r.left - bws[3]].forEach((d, i) => {
+            // Text that goes over the edge is not crowded by the padding.
+            if (own[i] && d > -2 && (inset[i] === null || d < inset[i])) inset[i] = d;
+          });
+        }
+      }
+      return inset;
+    };
     // 6. Containers/Cards (crampedPadding, edgeFlushCards, nestedCards, borderAccents)
     const containers = [];
     const cardEls = [];
@@ -13783,8 +13857,16 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
             (parseFloat(ccs.paddingRight) || 0) >= 8
           );
         });
-      if (containers.length < 40 && !(padSum === 0 && childrenAllPadded)) {
+      if (containers.length < 40) {
+        // An edge that nobody sees, such as white on white or the open sides of a quote with a bar, crowds no text.
+        const [own, behind] = [resolveBg(el), resolveBg(el.parentElement)];
+        const isSurface = (hasDistinctBg && (!own || !behind || toHex(own) !== toHex(behind))) || cs.boxShadow !== "none";
+        const pads = [pt, pr, pb, pl];
+        const isSeen = ["Top", "Right", "Bottom", "Left"].map((s, i) => isSurface || (bws[i] >= 1 && parseColor(cs[`border${s}Color`]).a >= 0.05));
         containers.push({
+          // What CSS says is exact; the place of the glyphs in a line is rounded.
+          textInset: isSeen.some(Boolean) ? textInsetOf(el, r, bws).map((d, i) => (d === null || !isSeen[i] ? null : Math.max(pads[i], Math.ceil(d)))) : [],
+          hasPaddedChildren: padSum === 0 && childrenAllPadded,
           tag: el.tagName.toLowerCase(),
           label: `${el.tagName.toLowerCase()}${el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/)[0]}` : ""}`,
           paddingTop: pt,
@@ -13838,7 +13920,8 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         alt: String(img.getAttribute("alt") || "").slice(0, 48),
         naturalWidth: Number(img.naturalWidth || 0),
         visible: true,
-        isBroken: Boolean(img.complete && Number(img.naturalWidth || 0) === 0),
+        // Loaded, and nothing came. An image without a source yet, which a script fills in later, was not loaded.
+        isBroken: Boolean(img.complete && !img.naturalWidth && (img.currentSrc || img.hasAttribute("src") || img.hasAttribute("srcset"))),
       });
     }
 
@@ -14123,7 +14206,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     file: fileLabel,
     containers: domSnap.containers,
     cards: [],
-    edgeCards: domSnap.containers,
+    edgeCards: domSnap.containers.filter((c) => !c.hasPaddedChildren),
     headings: domSnap.headings,
     proseBlocks: domSnap.proseBlocks,
     textSamples: domSnap.textSamples,

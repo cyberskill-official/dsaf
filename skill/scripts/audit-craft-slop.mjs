@@ -804,12 +804,14 @@ export function evaluateTypographyCraft(snapshot = {}) {
       }
       const p = parsePaddingSides(item);
       if (!p) continue;
+      // Measured on the page: how far the text is from the edges. Without it, the padding of the box is what is known.
+      const measured = Array.isArray(item.textInset) ? item.textInset.filter((v) => toFiniteNumber(v) !== null) : null;
       const isBtn = String(item.kind || item.tag || "").toLowerCase() === "button";
       const xSides = [p.pl, p.pr].filter((v) => v !== null);
       const ySides = [p.pt, p.pb].filter((v) => v !== null);
       const minX = xSides.length > 0 ? Math.min(...xSides) : null;
       const minY = ySides.length > 0 ? Math.min(...ySides) : null;
-      const cramped = isBtn ? (minX !== null && minX < 6) || (minY !== null && minY < 3) : p.min < 8;
+      const cramped = measured ? measured.some((v) => v < 8) : isBtn ? (minX !== null && minX < 6) || (minY !== null && minY < 3) : p.min < 8;
       if (cramped) {
         const label = String(item.label || item.tag || "container").slice(0, 40);
         const fmtSide = (v) => (v === null ? "-" : v);
@@ -848,10 +850,7 @@ export function evaluateTypographyCraft(snapshot = {}) {
       const text = String(item.text || "").trim();
       const lineCount = toFiniteNumber(item.lineCount) ?? (Array.isArray(item.lines) ? item.lines.length : null);
       const heightPx = toPx(item.height);
-      const isMultiLine =
-        (lineCount !== null && lineCount >= 2) ||
-        (heightPx !== null && heightPx >= lh * 1.75) ||
-        text.length >= 80;
+      const isMultiLine = lineCount !== null ? lineCount >= 2 : (heightPx !== null && heightPx >= lh * 1.75) || text.length >= 80;
       if (!isMultiLine) continue;
       const ratio = lh / fs;
       if (ratio < 1.35) {
@@ -891,8 +890,10 @@ export function evaluateTypographyCraft(snapshot = {}) {
         if (wPx && fs) ch = wPx / (0.52 * fs);
       }
       if (ch === null) continue;
-      const tooWide = ch > 80 && (text.length >= 85 || item.charsPerLine !== undefined || item.measureCh !== undefined || (lineCount ?? 0) >= 2);
-      const tooNarrow = ch < 35 && ((lineCount !== null && lineCount >= 2) || text.length >= 60 || (lineCount === null && text.length === 0 && (item.charsPerLine !== undefined || item.measureCh !== undefined)));
+      // Measured on the page: a wide box with short text in it, or lines that end where the author broke them.
+      const longest = toFiniteNumber(item.longestLineChars);
+      const tooWide = ch > 80 && (longest === null || longest > 80) && (text.length >= 85 || item.charsPerLine !== undefined || item.measureCh !== undefined || (lineCount ?? 0) >= 2);
+      const tooNarrow = ch < 35 && item.isWrapped !== false && ((lineCount !== null && lineCount >= 2) || text.length >= 60 || (lineCount === null && text.length === 0 && (item.charsPerLine !== undefined || item.measureCh !== undefined)));
       if (tooWide || tooNarrow) {
         const label = String(item.label || tag || "prose").slice(0, 40);
         pushFinding(
@@ -1043,8 +1044,8 @@ export function evaluateTypographyCraft(snapshot = {}) {
   } else if (Array.isArray(s.images)) {
     for (const img of s.images) {
       if (!img || img.visible === false) continue;
-      const nw = toFiniteNumber(img.naturalWidth);
-      if (img.isBroken === true || nw === 0) {
+      // Without a word on whether it was loaded, an image without a width is taken as broken.
+      if (typeof img.isBroken === "boolean" ? img.isBroken : toFiniteNumber(img.naturalWidth) === 0) {
         const src = String(img.src || img.alt || "image").slice(0, 48);
         pushFinding("brokenImage", "dsaf/runtime-broken-image", "floor", img, `Broken image (naturalWidth === 0): ${src}.`);
       }

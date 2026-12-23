@@ -8212,7 +8212,7 @@ function isPlainSheet(css) {
  */
 export function templateAlternatives(src, filePath) {
   if (!isHtmlPath(filePath) || !/\{%|\{\{|<[%?]/.test(src)) return [src];
-  const { nodes } = readTemplate(src, isTemplateControl);
+  const { nodes, tags } = readTemplate(src, isTemplateControl);
   if (nodes.length === 0) return [src];
   const places = [];
   let styled = ""; // the text without the attributes that say nothing about styles
@@ -8240,7 +8240,10 @@ export function templateAlternatives(src, filePath) {
     if (/^style$/i.test(m[1])) places.push({ from: end, to, isSheet: true, isPlain: isPlainSheet(src.slice(end, to)) });
     openRe.lastIndex = to;
   }
-  const texts = readWays(styled + src.slice(styled.length), places, nodes).map((way) => {
+  styled += src.slice(styled.length);
+  const silent = tags.filter(({ kind }) => kind !== undefined);
+  const shown = silent.map(({ at, end }, i) => styled.slice(silent[i - 1]?.end ?? 0, at) + " ".repeat(end - at)).join("") + styled.slice(silent.at(-1)?.end ?? 0);
+  const texts = readWays(shown, places, nodes).map((way) => {
     let out = "";
     let at = 0;
     for (const { place, key, gone } of way) {

@@ -15768,6 +15768,55 @@ export function runSelfTest({
       grow((n) => spin(n * 2000), 100, 800)();
     }
   });
+  section("r14-checker-46", () => {
+    // R14-checker-46: each of up to 16 different texts of a page is read, however many combinations of conditions give them.
+    {
+      const naked = (source) => scanUiContent(source, "a.html", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      const button = (classes) => `<button type="button" class="btn ${classes}">x</button>`;
+      const nest = (names, text) => names.reduceRight((inner, name) => `{% if ${name} %}${inner}{% endif %}`, text);
+      const ring = "focus-visible:ring-2";
+      for (const [classes, isFound] of [
+        [`${nest(["product", "product.sold"], "outline-none")} ${nest(["shop", "shop.rings"], ring)} ${nest(["cart", "cart.wide"], "px-8")}`, true],
+        [`${nest(["a", "b", "c", "d", "e"], "outline-none")} ${nest(["f", "g", "h", "i"], ring)} ${nest(["j", "k", "l", "m"], "px-8")} ${nest(["n", "o", "p", "q"], "m-2")}`, true],
+        [`{% if a and b and c and d and e %}outline-none{% endif %} {% if f or g or h or i %}{% if j and k and l %}${ring}{% endif %}{% endif %} {% if m and n and o %}p-1{% endif %}`, true],
+        [`${nest(["a", "b"], "outline-none")} ${nest(["c", "d"], "px-8")} ${nest(["e", "f"], "m-2")} ${nest(["b"], ring)}`, false],
+        [`${nest(["a", "b"], "outline-none")} {% if x %}{% if y %}{% endif %}{% set z = 1 %}{% endif %} ${nest(["c", "d"], "px-8")} ${nest(["a"], nest(["b"], ring))}`, false],
+      ]) {
+        assert.equal(naked(button(classes)), isFound, `R14-checker-46 ${classes}`);
+        assert.equal(naked(classes.split(" {%").map((part, i) => button(i ? `{%${part}` : part)).join("\n")), classes.includes("outline-none"), `R14-checker-46 a tag each: ${classes}`);
+      }
+      const four = [["a", "b", "c"], ["d", "e"], ["f", "g"], ["h", "i", "j", "k"]].map((names, i) => nest(names, `hover:p-${i}`)).join(" ");
+      assert.equal(templateAlternatives(button(four), "a.html").length, 16, "R14-checker-46 texts");
+      for (const [what, make] of [
+        ["pairs", (n) => Array.from({ length: n }, (_, i) => button(`outline-none {% if a %}{% if b${i} and never %}{% endif %}${ring}{% endif %}`)).join("\n")],
+        ["one tag", (n) => button(Array.from({ length: n }, () => nest(["a", "b"], ring)).join(" "))],
+        ["in a sheet", (n) => `<style>${Array.from({ length: n }, () => nest(["a", "b"], ".b:focus { outline: none }")).join("\n")}</style>`],
+      ]) assertGrowth(`R14-checker-46 ${what}`, (n) => { const source = make(n); return () => templateAlternatives(source, "a.html"); }, 100, 800, 24);
+    }
+  });
+  section("r14-checker-47", () => {
+    // R14-checker-47: a branch for several values, in the forms of the template languages, asks what `==` with each one asks.
+    {
+      const ring = "focus-visible:ring-2";
+      const naked = (classes) => scanUiContent(`<button type="button" class="btn ${classes}">x</button>`, "a.html", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      for (const [open, close, one, both] of [
+        ["{% case s %}{% when 'sm' or 'md' %}", "{% else %}p-4{% endcase %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
+        ["{% case s %}{% when 'sm', 'md' %}", "{% endcase %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
+        ["{% case s %}{% when color or 'for or, me' %}", "{% endcase %}", ["{% if s == color %}", "{% endif %}"], ["{% if s == color or s == 'for or, me' %}", "{% endif %}"]],
+        ["{% if s in ['sm', 'md'] %}", "{% endif %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
+        ["{% if s not in ('sm', 'md') %}p-1{% else %}", "{% endif %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
+        ["{% switch s %}{% case 'sm' %}{% case 'md' %}", "{% endswitch %}", ["{% if s == 'md' %}", "{% endif %}"], ["{% if s == 'sm' or s == 'md' %}", "{% endif %}"]],
+        ["<% case s when 'sm', 'md' %>", "<% end %>", ["<% if s == 'md' %>", "<% end %>"], ["<% if s == 'sm' || s == 'md' %>", "<% end %>"]],
+        ["<?php switch ($s): case 'sm': case 'md': ?>", "<?php endswitch; ?>", ["<?php if ($s == 'md'): ?>", "<?php endif; ?>"], ["<?php if ($s == 'sm' || $s == 'md'): ?>", "<?php endif; ?>"]],
+        ['{{ if eq .S "sm" "md" }}', "{{ end }}", ['{{ if eq .S "md" }}', "{{ end }}"], ['{{ if or (eq .S "sm") (eq .S "md") }}', "{{ end }}"]],
+        ['{{#switch s}}{{#case "sm" "md"}}', "{{/case}}{{/switch}}", ['{{#if (eq s "md")}}', "{{/if}}"], ['{{#if (or (eq s "sm") (eq s "md"))}}', "{{/if}}"]],
+      ]) {
+        const text = `${open}outline-none${close} `;
+        assert.equal(naked(text + both.join(ring)), false, `R14-checker-47 ${text}${both.join(ring)}`);
+        assert.equal(naked(text + one.join(ring)), true, `R14-checker-47 ${text}${one.join(ring)}`);
+      }
+    }
+  });
   if (finish() !== 0) return 1;
   console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
   return 0;

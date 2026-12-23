@@ -12,7 +12,7 @@ const WORD_OPERATORS = { and: "&&", or: "||", eq: "===", ne: "!==", neq: "!==", 
 const LITERALS = { true: true, false: false, null: null, undefined };
 const TEMPLATE_LITERALS = { ...LITERALS, True: true, False: false, None: null, none: null, nil: null, NULL: null, TRUE: true, FALSE: false };
 const NOT_A_NAME = new Set(["typeof", "instanceof", "in", "is", "as", "new", "not", "true", "false", "null", "undefined", "empty", "len", "isset", "defined"]);
-const OPPOSITE = { "!==": "===", "!=": "==", ">=": "<", "<=": ">", "not in": "in", "is not": "is" };
+const OPPOSITE = { "!==": "===", "!=": "==", ">=": "<", "<=": ">", "is not": "is" };
 const MIRRORED = { "<": ">", ">": "<", ">=": "<=", "<=": ">=" };
 const OTHER_TEXT = "\u0001";
 const ENUM_MARK = "\u0002";
@@ -87,6 +87,8 @@ function parse(tokens, ctx) {
       }
       if (head === "and") return { all: args.map((a) => parse(a, ctx)) };
       if (head === "or") return { any: args.map((a) => parse(a, ctx)) };
+      // Go: `eq .A "x" "y"` is one of them.
+      if (head === "eq" && args.length > 2) return { any: args.slice(1).map((a) => compare(args[0], "===", a, ctx)) };
       if (head !== "not" && args.length === 2) return compare(args[0], WORD_OPERATORS[head], args[1], ctx);
     }
     tokens = tokens.map((token, i) => (i > 0 && Object.hasOwn(WORD_OPERATORS, token.t) && !/^[.(]$/.test(tokens[i - 1].t) ? { ...token, t: WORD_OPERATORS[token.t] } : token));
@@ -104,7 +106,14 @@ function parse(tokens, ctx) {
   if (seps.length === 1 && parts[0].length > 0 && parts[1].length > 0) {
     let op = seps[0];
     if (op === "is" && parts[1][0].t === "not" && parts[1].length > 1) return compare(parts[0], "is not", parts[1].slice(1), ctx);
-    if (op === "in" && parts[0].at(-1).t === "not") return compare(parts[0].slice(0, -1), "not in", parts[1], ctx);
+    if (op === "in") {
+      const isNot = parts[0].at(-1).t === "not";
+      const left = isNot ? parts[0].slice(0, -1) : parts[0];
+      // `a in ["x", "y"]`: one of the texts.
+      const list = /^[[(]$/.test(parts[1][0].t) && closesAtEnd(parts[1]) ? split(parts[1].slice(1, -1), ({ t }) => t === ",").parts.filter((p) => p.length > 0) : [];
+      const isOne = list.length > (parts[1][0].t === "[" ? 0 : 1) && list.every((p) => literalOf(p, ctx.literals)) ? { any: list.map((p) => compare(left, "==", p, ctx)) } : compare(left, "in", parts[1], ctx);
+      return isNot ? { not: isOne } : isOne;
+    }
     return compare(parts[0], op, parts[1], ctx);
   }
   // `!a`, `!(a && b)`, `!f(a)`; in `!a + b` the `!` is a part of a value.

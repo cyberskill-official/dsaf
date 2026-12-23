@@ -1,0 +1,13 @@
+{
+  "$description": "A padded box with a long text that was measured as one line.",
+  "proseBlocks": [
+    {
+      "tag": "li",
+      "text": "Our support team answers every message within one working day, on weekends too, we do.",
+      "fontSize": 16,
+      "lineHeight": 19.2,
+      "height": 60,
+      "lineCount": 1
+    }
+  ]
+}
