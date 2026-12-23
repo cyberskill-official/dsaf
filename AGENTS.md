@@ -30,7 +30,7 @@ When asked to audit or review the repository and fix the findings in rounds, fol
    - **Medium:** a wrong result on realistic input, a regression against the last release, a false statement in the docs about behaviour, or a test that cannot fail or is flaky.
    - **Low:** a smaller real defect, such as a misleading message, a missing doc or dead code.
    - Never lower a severity to end the loop.
-3. **Stop:** the loop ends when one full round reports no high and no medium finding. Fix every high and medium finding, old ones included, on the same branch, and run another round until then.
+3. **Stop:** the loop ends when two full rounds in a row, each with new reviewers, report no high and no medium finding. Fix every high and medium finding, old ones included, on the same branch; the count of clean rounds then starts again at zero.
 4. **Low findings:** do not fix them in the running loop. Record them in the open GitHub issue "Audit loop: low findings" (create it when there is none), one checkbox each with the input, the actual and the expected result, and the file. The issue is public: no local paths, no names of private projects, and no security problem that is still open.
 5. **Next loop:** fix the open boxes of that issue first, then start round 1.
 
