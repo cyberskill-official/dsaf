@@ -26,6 +26,7 @@ export function runSelfTest({
   applyFloorFixes,
   buildOrderedFocusRingPrefix,
   hasSymlinkSegmentWithinRoot,
+  isFaithfulPlan,
   isWithinRootDir,
   planFloorFixes,
   stripRawCondFromFocusArbitrary,
@@ -4148,6 +4149,270 @@ export function runSelfTest({
       [".a.md\\:x:hover { gap: 1px; }", "gap"],
     ]) {
       assert.match(list(a + more, files), new RegExp(`, ${prop} \\.3s$`), `R14-tokens-44: ${more}`);
+    }
+  });
+
+  const GUARD = ':where(:not(:disabled):not([aria-disabled="true"]))';
+
+  // Two fixes on one rule: each selector branch, comma, class and other declaration stays.
+  section("r14-tokens-46", () => {
+    const wrap = {
+      "s.css": (css) => css,
+      "s.scss": (css) => css,
+      "A.vue": (css) => `<template><button class="btn">x</button></template>\n<style>\n${css}</style>\n`,
+      "p.html": (css) => `<!doctype html><html lang="en"><head><title>x</title><style>\n${css}</style></head><body><button class="btn">x</button></body></html>\n`,
+    };
+    const fixes = {
+      "no-transition-all": { decl: "transition: all .2s" },
+      "no-outline-none-naked": { decl: "outline: 0", state: ":focus" },
+      "no-hover-on-disabled": { decl: "opacity: .9", state: ":hover" },
+      "disabled-cursor": { decl: "cursor: pointer", state: "[aria-disabled=true]" },
+      "hardcoded-color": { decl: "color: #0055cc" },
+      "named-color": { decl: "fill: orange" },
+    };
+    const names = Object.keys(fixes);
+    const pairs = names.flatMap((a, i) => names.slice(i).map((b) => [a, b]));
+    const head = ":root { --brand: #0055cc; --alt: orange; }\n.btn:disabled { opacity: .5; }\n.btn.on { opacity: 1; }\n";
+    const extra = [".nav a", "input.x"];
+    for (const pair of pairs) {
+      const states = [...new Set(pair.map((r) => fixes[r].state || ""))].filter(Boolean);
+      const isHoverOnly = states.join() === ":hover";
+      for (let n = 1; n <= 3; n++) {
+        const branches = [`.btn${states[0] || ""}`, `.btn.b${states[1] || states[0] || ""}`, ...extra].slice(0, n);
+        // The cursor fix needs a rule whose branches are all disabled.
+        if (pair.includes("disabled-cursor")) branches.forEach((b, k) => (branches[k] = b.includes("[aria-disabled=true]") ? b : `${b}[aria-disabled=true]`));
+        const decls = [...new Set(pair.map((r) => fixes[r].decl))];
+        for (const [file, page] of Object.entries(wrap)) {
+          const rule = (list, body) => `${list} { margin: 0; ${body}; padding: 0 }`;
+          const files = { [file]: page(`${head}${rule(branches.join(", "), decls.join("; "))}\n.last { margin: 1px; }\n`), "seen.html": '<b class="btn b on">x</b>' };
+          const id = `R14-tokens-46: ${pair.join(" + ")}, ${n} branches, ${file}`;
+          const { after, reasons } = applyTo("r14-46", files, { rules: pair });
+          const guarded = branches.map((b) => (pair.includes("no-hover-on-disabled") && !b.includes("disabled") ? b.replace(":hover", `:hover${GUARD}`) : b));
+          const line = after[file].split("\n").find((l) => l.includes("margin: 0;"));
+          assert.equal(line?.slice(0, line.indexOf(" {")), guarded.join(", "), `${id}: the branches stay`);
+          assert.match(line, /\{ margin: 0; .*; padding: 0 \}$/, `${id}: the other declarations stay`);
+          assert.ok(after[file].includes("\n.last { margin: 1px; }\n"), `${id}: the next rule stays`);
+          const ring = after[file].split("\n").find((l) => l.includes("outline: 2px solid"));
+          assert.equal(Boolean(ring), pair.includes("no-outline-none-naked"), `${id}: a ring, and only for the outline fix`);
+          if (ring) assert.deepEqual(ring.slice(0, ring.indexOf(" {")).split(", "), guarded.map((b) => (b.includes(":focus") ? b.replace(":focus", ":focus-visible") : `${b}:focus-visible`)), `${id}: the ring has each branch`);
+          for (const [r, gone] of [["hardcoded-color", "color: #0055cc;"], ["named-color", "fill: orange"], ["no-transition-all", ": all"], ["disabled-cursor", ": pointer"]]) {
+            if (pair.includes(r)) assert.ok(!line.includes(gone), `${id}: ${r} is applied: ${line} ${reasons}`);
+          }
+          if (isHoverOnly && n === 1) assert.ok(line.includes(GUARD), `${id}: the guard is there`);
+        }
+      }
+    }
+    const both = applyTo("r14-46", { "s.css": ".btn:hover, .btn:focus { outline: 0 }\n.btn:disabled { opacity: .5 }\n" }, { profile: "strict" });
+    assert.equal(both.after["s.css"], `.btn:hover${GUARD}, .btn:focus:not(:focus-visible) { outline: 0 }\n.btn:hover${GUARD}:focus-visible, .btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n.btn:disabled { opacity: .5 }\n`, "R14-tokens-46: hover guard and focus ring on one list");
+    // The same for the classes of an element.
+    const classes = { "no-transition-all": "transition-all", "no-outline-none-naked": "outline-none", "no-hover-on-disabled": "hover:bg-blue-500", "disabled-cursor": "disabled:cursor-pointer", "focus-outline-keyboard-only": "focus:ring-2" };
+    const twNames = Object.keys(classes);
+    for (const pair of twNames.flatMap((a, i) => twNames.slice(i).map((b) => [a, b]))) {
+      for (let n = 1; n <= 3; n++) {
+        const own = [...new Set([...pair.map((r) => classes[r]), "disabled:opacity-50"])];
+        const list = ["px-4", ...own.flatMap((c, k) => [c, `mt-${k}`].slice(0, n)), "z-10"];
+        const before = `export const B = () => <button className="${list.join(" ")}">x</button>;\n`;
+        const { after } = applyTo("r14-46", { "B.tsx": before }, { rules: pair });
+        const now = /className="([^"]*)"/.exec(after["B.tsx"])[1].split(" ");
+        const kept = list.filter((c) => !pair.some((r) => classes[r] === c));
+        assert.deepEqual(now.filter((c) => kept.includes(c)), kept, `R14-tokens-46: ${pair.join(" + ")}: ${after["B.tsx"]}`);
+        assert.equal(after["B.tsx"].replace(/className="[^"]*"/, ""), before.replace(/className="[^"]*"/, ""), "R14-tokens-46: only the class list changes");
+      }
+    }
+
+    // The check before a file is written.
+    const slicesOf = (text) => [{ text, baseOffset: 0 }];
+    const css = ".a:hover, .b:focus { color: red; margin: 0 }\n@media print { .c { top: 0 } }\n";
+    const at = (find, replacement) => ({ start: css.indexOf(find), end: css.indexOf(find) + find.length, replacement });
+    const ring = " { outline: 2px solid currentColor; outline-offset: 2px; }";
+    const end = css.indexOf("}") + 1;
+    const holds = (...edits) => {
+      let out = css;
+      for (const ed of [...edits].sort((a, b) => b.start - a.start)) out = out.slice(0, ed.start) + ed.replacement + out.slice(ed.end);
+      return isFaithfulPlan(css, out, edits, slicesOf);
+    };
+    for (const [edits, ok, what] of [
+      [[at("color: red", "color: var(--x)")], true, "a color"],
+      [[at(".a:hover, .b:focus", `.a:hover${GUARD}, .b:focus:not(:focus-visible)`)], true, "the DSAF forms"],
+      [[at(".a:hover, .b:focus", `.a:hover${GUARD} .b:focus`)], false, "a lost comma"],
+      [[at(".a:hover, .b:focus", ".b:focus")], false, "a lost branch"],
+      [[{ start: end, end, replacement: `\n.a:hover:focus-visible, .b:focus-visible${ring}` }], true, "a ring"],
+      [[{ start: end, end, replacement: `\n.a:hover:focus-visible .b:focus-visible${ring}` }], false, "a ring with a lost comma"],
+      [[{ start: end, end, replacement: `\n.z:focus-visible${ring}` }], false, "a ring for another rule"],
+      [[{ start: end, end, replacement: "\n.a:hover { color: blue }" }], false, "another new rule"],
+      [[at("color: red;", "")], false, "a lost declaration"],
+      [[at("color: red", "top: 0")], false, "another property"],
+      [[at("color: red", "color: blue }")], false, "a brace"],
+      [[at("margin: 0 }", "margin: 0")], false, "a lost brace"],
+      [[at(".c", ".d")], false, "another selector"],
+    ]) {
+      assert.equal(holds(...edits), ok, `R14-tokens-46: ${what}`);
+    }
+    const markup = '<b class="btn outline-none px-4">';
+    const insert = (replacement, find) => ({ start: markup.indexOf(find) + find.length, end: markup.indexOf(find) + find.length, replacement });
+    for (const [ed, ok] of [[insert(" ring-2", "outline-none"), true], [insert("ring-2", "outline-none"), false], [insert("ring-2", "outline-none "), false], [insert("enabled:", "btn "), true]]) {
+      assert.equal(isFaithfulPlan(markup, markup.slice(0, ed.start) + ed.replacement + markup.slice(ed.end), [ed], () => []), ok, `R14-tokens-46: ${JSON.stringify(ed.replacement)}`);
+    }
+  });
+
+  // A token replaces a color only in a value that every browser keeps: `var()` in a dropped value makes it count.
+  section("r14-tokens-47", () => {
+    const colors = { rules: ["hardcoded-color", "named-color"] };
+    const isEdited = (body, file = "u.css") => {
+      const text = `.x { ${body} }\n`;
+      const { after, reasons } = applyTo("r14-47", { "t.css": ":root { --brand: #0055cc; --alt: #ff8800; }\n", [file]: text }, colors);
+      assert.ok(after[file] !== text || reasons.length > 0, `R14-tokens-47: ${body} is edited or listed`);
+      return after[file] !== text;
+    };
+    for (const body of [
+      "color: #0055cc",
+      "color: #0055cc !important",
+      "color: rgb(0, 85, 204)",
+      "color: rgb(0 85 204 / 100%)",
+      "border: 1px solid #0055cc",
+      "border-left: 0 solid #0055cc",
+      "border-color: #0055cc transparent",
+      'background: url("a;}.png") no-repeat right 10px top 5px #0055cc',
+      "background: linear-gradient(to bottom, #0055cc, transparent)",
+      "background: linear-gradient(90deg, #0055cc 0%, transparent 100%), url(x.png) 0 0 / 10px auto",
+      "background: repeating-linear-gradient(45deg, #0055cc, #0055cc 10px, transparent 0)",
+      "background: radial-gradient(circle at 50% 50%, #0055cc 0, transparent 60%)",
+      "background-image: conic-gradient(from 90deg, #0055cc 25%, transparent 0)",
+      "box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .05), inset 0 0 0 1px #0055cc",
+      "text-shadow: 0 -1px 0 #0055cc",
+      "filter: drop-shadow(0 0 2px #0055cc) blur(2px)",
+      "text-decoration: underline 2px #0055cc",
+      "background: color-mix(in srgb, #0055cc 50%, white)",
+      "background: var(--none) #0055cc",
+      "border: 1px solid #0055cc; border-color: #0055cc",
+    ]) {
+      assert.equal(isEdited(body), true, `R14-tokens-47: ${body}`);
+    }
+    for (const body of [
+      "background: #222; background: linear-gradient(to bottom, #0055cc, #222); background: -moz-linear-gradient(top, #0055cc, #222)",
+      "background: -webkit-linear-gradient(top, #0055cc, #222)",
+      "background: -o-linear-gradient(top, #0055cc, #222)",
+      "background: linear-gradient(top, #0055cc, #fff)",
+      "background: radial-gradient(center, #0055cc, #fff)",
+      "background: linear-gradient(#0055cc)",
+      "color: #0055cc\\9",
+      "color: #0055cc !ie",
+      "box-shadow: 0 0 2 #0055cc",
+      "border: 1 solid #0055cc",
+      "border: -1px solid #0055cc",
+      "border: 1px solid dashed #0055cc",
+      "background: #0055cc, url(a.png)",
+      "background: shiny #0055cc",
+      "color: #333; color: #0055cc",
+      "color: #0055cc; color: rgb(0 85 204)",
+    ]) {
+      assert.equal(isEdited(body), false, `R14-tokens-47: ${body}`);
+    }
+    assert.equal(isEdited("color: #0055cc; @media print { color: #0055cc }", "u.scss"), true, "R14-tokens-47: one value in each block");
+  });
+
+  // A TypeScript type names a custom property, but gives it no value.
+  section("r14-tokens-48", () => {
+    const anyText = "`--${string}`";
+    const anyName = "`--${Name}`";
+    const anyKey = "`--${k}`";
+    const css = { "s.css": ":root { --brand: #0055cc; }\n.x { color: #0055cc; }\n" };
+    const isEdited = (file, text) => applyTo("r14-48", { ...css, [file]: text }, { rules: ["hardcoded-color"] }).after["s.css"] !== css["s.css"];
+    for (const [file, text] of [
+      ["src/t.d.ts", `declare module "react" { interface CSSProperties { [key: ${anyText}]: string | number; } }`],
+      ["src/t.d.ts", 'export const vars: { "--brand": Color };'],
+      ["src/a.ts", `export type CSSVar = ${anyText};\nexport const styles = 1;`],
+      ["src/a.ts", `type CSSVar =\n  | ${anyName}\n  | "--brand"\nexport const styles = 1;`],
+      ["src/a.ts", `interface Vars extends Base<string> { [key: ${anyName}]: string; "--brand": string }\nconst styles = 1;`],
+      ["src/a.ts", `declare global { interface A { style: { [K in ${anyName}]: string } } }\nconst styles = 1;`],
+      ["src/a.tsx", `export function X({ style }: { style?: React.CSSProperties & Record<${anyText}, string> }) { return <div style={style} />; }`],
+      ["src/a.tsx", 'export function X({ style }: { style?: { "--brand"?: string } }) { return <div style={style} />; }'],
+      ["src/a.tsx", `const styles = { a: 1 } as Record<${anyName}, string>;`],
+      ["src/a.tsx", `function read(name: ${anyName}): void { get(name); } const styles = 1;`],
+      ["src/A.vue", `<script setup lang="ts">\ntype V = ${anyName};\ndefineProps<{ style: Record<${anyText}, string> }>();\n</script>`],
+      ["src/A.astro", `---\ntype V = ${anyName};\nconst styles = 1;\n---\n<p>x</p>`],
+    ]) {
+      assert.equal(isEdited(file, text), true, `R14-tokens-48: ${file}: ${text}`);
+    }
+    for (const [file, text] of [
+      ["src/a.tsx", `type A = string\nconst styles = { [${anyKey}]: v }`],
+      ["src/a.tsx", `interface A { a: string }\nel.style.setProperty(${anyKey}, v)`],
+      ["src/a.tsx", `const n: ${anyText} = ${anyKey}; const styles = n;`],
+      ["src/a.tsx", `const n = ${anyKey} as ${anyText}; const styles = n;`],
+      ["src/a.tsx", `const n = ok ? "x" : ${anyKey}; const styles = n;`],
+      ["src/a.tsx", `const f = (n: string) => ${anyKey}; const styles = f;`],
+      ["src/a.tsx", `type X = A<string\nconst styles = { [${anyKey}]: v }`],
+      ["src/a.tsx", 'const styles = <Box name="--brand" />;'],
+      ["src/a.tsx", 'const styles = { "--brand": color };'],
+      ["src/a.tsx", 'const names = ["--brand"]; const styles = names;'],
+      ["src/A.vue", `<script setup lang="ts">\ntype V = ${anyName};\nconst styles = { [${anyKey}]: v }\n</script>`],
+      ["src/a.js", `const styles = [${anyName}];`],
+    ]) {
+      assert.equal(isEdited(file, text), false, `R14-tokens-48: ${file}: ${text}`);
+    }
+    // One type without an end after another must not take time squared.
+    assertGrowth("R14-tokens-48", (n) => {
+      const text = `const styles = "--x";\n${"type A = B<C\ninterface A\ntype X <a\n".repeat(n)}`;
+      return () => isEdited("src/a.ts", text);
+    }, 2000, 16000);
+  });
+
+  // `allow-discrete` animates `display` and `overlay` too, and lists of durations go over the property list in turn.
+  section("r14-tokens-49", () => {
+    const page = { "seen.html": '<b class="btn on">x</b>' };
+    checkCases("r14-49", "no-transition-all", [
+      [{ "a.css": "[popover] { transition: all .7s allow-discrete; opacity: 0; }\n[popover]:popover-open { opacity: 1; }\n@starting-style { [popover]:popover-open { opacity: 0; } }\n" }, false],
+      [{ "a.css": "dialog { transition: all .3s allow-discrete; }\ndialog[open] { opacity: 1; }\n" }, false],
+      [{ "a.css": "dialog::backdrop { transition: all .3s allow-discrete; }\ndialog[open]::backdrop { opacity: 1; }\n" }, false],
+      ...[
+        ["transition: all .7s; transition-behavior: allow-discrete;", false],
+        ["transition: all .7s; transition-behavior: normal;", true],
+        ["@apply transition-all transition-discrete;", false],
+        ["transition-property: all; transition-duration: .3s, 1s;", false],
+        ["transition-property: all; transition-duration: .3s; transition-delay: 0s, 1s;", false],
+        ["transition-property: all; transition-duration: .3s; transition-timing-function: cubic-bezier(.1, .2, .3, 1);", true],
+      ].map(([body, ok]) => [{ "a.css": `.btn { ${body} }\n.btn:hover { opacity: 1; }\n`, ...page }, ok]),
+      [{ "a.css": ".btn { transition: all .7s; }\n.btn:hover { opacity: 1; }\n", "b.css": ".btn { transition-behavior: allow-discrete; }\n", ...page }, false],
+    ]);
+  });
+
+  // A second run plans nothing. `applyTo` checks it; here for the found cases and for generated stylesheets.
+  section("r14-tokens-50", () => {
+    const strict = { profile: "strict" };
+    for (const css of [
+      "*:hover{outline:0}\n.btn:hover{outline:none!important}\nbutton:disabled{opacity:.5}\n",
+      ".btn.primary:hover,.card:focus,.nav a{outline:none}\ninput,.btn.primary:disabled{outline:none!important}\n",
+      ".x[aria-disabled=true] { transition: .3s; outline: none }\n.btn.primary:hover { outline-offset: 3px }\n",
+      ".a.b:hover:focus-visible { .icon { cursor: pointer; outline: none } }\n#go:enabled:hover { outline-offset: 3px }\n.c:hover .icon { transition: all .2s }\n",
+      ".btn-lg:hover:focus { top: 0; outline: none }\n.btn-lg:hover { outline: 0!important }\n*:hover { outline: none }\n",
+      ".btn[type=button]:focus:not(:focus-visible), .btn+.btn:hover .icon { &:hover { top: 0 } }\nbutton:disabled { top: 1px }\n",
+      "input:hover { transition: all .2s; &:disabled { transition: all .1s } }\n",
+      ".btn:hover:focus-visible { outline: 0!important; &:disabled { outline: none } }\n",
+    ]) {
+      applyTo("r14-50", { "s.scss": css, "seen.html": '<button class="btn primary icon">x</button>' }, strict);
+    }
+    const disabled = ".btn:disabled { opacity: .5; }\n";
+    const guardOnly = { rules: ["no-hover-on-disabled"] };
+    const ringOnly = `.btn:hover:focus-visible { outline: 3px dotted red; outline-offset: 1px; }\n${disabled}`;
+    assert.deepEqual(applyTo("r14-50", { "s.css": ringOnly }, guardOnly), { after: { "s.css": ringOnly }, reasons: [] }, "R14-tokens-50: a rule that only draws a focus ring has no hover style");
+    const styled = ringOnly.replace("outline-offset: 1px", "color: red");
+    assert.equal(applyTo("r14-50", { "s.css": styled }, guardOnly).after["s.css"], styled.replace(":hover", `:hover${GUARD}`), "R14-tokens-50: a rule that also sets a color has one");
+    let seed = 14;
+    const pick = (list) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return list[((t ^ (t >>> 14)) >>> 0) % list.length];
+    };
+    const some = (most, make) => Array.from({ length: pick([...Array(most).keys()]) + 1 }, make);
+    const element = [".btn", ".btn.primary", "button", "input", "a", ".card .btn", "#go", "*", "form > button", ".btn+.btn"];
+    const state = ["", ":hover", ":hover", ":focus", ":focus", ":focus-visible", ":active", ":disabled", ":focus:hover", ":not(:focus)", ":focus:not(:focus-visible)", ":hover:not(:disabled)", "[aria-disabled=true]", ":enabled:hover", ":hover:focus-visible", ":hover .icon"];
+    const decl = ["color:#0055cc", "background:red", "outline:none", "outline:0", "outline:0!important", "outline:2px solid #0055cc", "outline-offset:3px", "box-shadow:0 0 0 2px #0055cc", "opacity:.7", "transition:all .2s ease", "transition-property:all", "cursor:pointer", 'content:"}"'];
+    const rule = () => `${some(3, () => pick(element) + pick(state)).join(pick([",", ", ", ",\n"]))} { ${some(4, () => pick(decl)).join("; ")}${pick(["", ";", "; &:hover { color:red }", "; &:disabled { transition:all .1s }"])} }`;
+    for (let k = 0; k < 60; k++) {
+      const css = `:root { --brand: #0055cc; }\n${some(7, () => pick(["", "", "", "@media (hover:hover) { ", "@layer base { "]).replace(/^(.*)$/, (at) => at + rule() + (at ? " }" : ""))).join("\n")}\n`;
+      const { after, reasons } = applyTo("r14-50", { "s.scss": css, "seen.html": '<nav><a class="btn">x</a></nav><div class="card"><form><button id="go" class="btn primary">x<i class="icon"></i></button><input></form></div>' }, strict);
+      assert.ok(!reasons.some((r) => /the planned text/.test(r)), `R14-tokens-50: the plan is faithful: ${css}\n${after["s.scss"]}`);
     }
   });
 

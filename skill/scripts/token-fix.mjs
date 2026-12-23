@@ -538,6 +538,87 @@ function skipBalanced(text, open, end, dialect) {
   return end;
 }
 
+// ---- Values that a browser certainly keeps --------------------------------------------------------------------------
+// A browser drops `background: -moz-linear-gradient(top, #05c, #222)` and shows the line before it, but it never drops
+// a value with a `var()`. So a token may only replace a color in a value that is kept as it is: one of the forms below.
+// The forms use a short notation: ~c color, ~l length, ~d negative length, ~p percentage, ~a angle, ~n number,
+// ~0 zero, ~u image, ~f filter function, ~x anything else.
+const formOf = (src) => new RegExp(`^(?:${src.replaceAll(" , ", " ?, ?").replaceAll("LP", "~[ldp0]").replaceAll("OFFSET", "~[ld0]").replaceAll("LEN", "~[l0]").replaceAll("ANGLE", "~[a0]")})$`);
+const threeOf = (a, b = a, c = b) => `${a} ${b} ${c}(?: ?/ ?~[n0p])?`;
+const threeWithCommas = (a, b = a, c = b) => `${threeOf(a, b, c)}|${a} , ${b} , ${c}(?: , ~[n0p])?`;
+const PLACE = "(?:(?:left|right|center|LP)(?: (?:top|bottom|center|LP))?|(?:top|bottom)(?: (?:left|right|center))?)";
+const COLOR_SPACE = "(?:srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d50|xyz-d65)";
+const gradientOf = (first, at) => formOf(`(?:(?:${first}) , )?~c(?: ${at}){0,2}(?: , (?:${at} , )?~c(?: ${at}){0,2})+`);
+const KEPT_FUNCTIONS = [
+  [/^rgba?$/, "~c", formOf(`${threeWithCommas("~[n0]")}|${threeWithCommas("~p")}`)],
+  [/^hsla?$/, "~c", formOf(threeWithCommas("~[n0a]", "~p"))],
+  [/^hwb$/, "~c", formOf(threeOf("~[n0a]", "~p"))],
+  [/^(?:ok)?(?:lab|lch)$/, "~c", formOf(threeOf("~[n0p]", "~[n0p]", "~[n0pa]"))],
+  [/^color$/, "~c", formOf(`${COLOR_SPACE} ${threeOf("~[n0p]")}`)],
+  [/^color-mix$/, "~c", formOf(`in (?:${COLOR_SPACE}|(?:ok)?lab|(?:hsl|hwb|(?:ok)?lch)(?: (?:shorter|longer|increasing|decreasing) hue)?) , ~c(?: ~p)? , ~c(?: ~p)?`)],
+  [/^light-dark$/, "~c", formOf("~c , ~c")],
+  [/^(?:repeating-)?linear-gradient$/, "~u", gradientOf("ANGLE|to (?:(?:top|bottom)(?: left| right)?|(?:left|right)(?: top| bottom)?)", "LP")],
+  [/^(?:repeating-)?radial-gradient$/, "~u", gradientOf(`(?:circle|ellipse)(?: (?:closest|farthest)-(?:side|corner))?(?: at ${PLACE})?|circle LEN(?: at ${PLACE})?|at ${PLACE}`, "LP")],
+  [/^(?:repeating-)?conic-gradient$/, "~u", gradientOf(`from ANGLE(?: at ${PLACE})?|at ${PLACE}`, "~[ap0]")],
+  [/^drop-shadow$/, "~f", formOf("(?:~c )?OFFSET OFFSET(?: LEN)?|OFFSET OFFSET(?: LEN)? ~c")],
+  [/^(?:brightness|contrast|grayscale|invert|opacity|saturate|sepia)$/, "~f", formOf("~[n0p]")],
+  [/^blur$/, "~f", formOf("LEN")],
+  [/^(?:calc|min|max|clamp)$/, "~l", /^[^]*$/],
+];
+const KIND_OF_WORD = new Map(
+  Object.entries({
+    c: "~c", l: "~l ~0", d: "~d", p: "~p", u: "~u", f: "~f", "/": "/",
+    t: "thin medium thick", s: "dotted dashed solid double", g: "hidden groove ridge outset", w: "wavy", i: "inset", n: "none",
+    h: "left right", v: "top bottom", m: "center", r: "repeat no-repeat", x: "repeat-x repeat-y", o: "scroll fixed local", b: "border-box padding-box content-box", a: "auto", z: "cover contain",
+    1: "underline", 2: "overline", 3: "line-through",
+  }).flatMap(([kind, words]) => words.split(" ").map((word) => [word, kind]))
+);
+const PLACE_KINDS = "(?:[hmldp][vmldp]?|v[hm]?|[hv][ldp][hv][ldp])(?:\\/(?:z|[alp]{1,2}))?";
+const layerOf = (more) => new RegExp(`^(?!.*(?:c.*c|[un].*[un]|o.*o|b.*b.*b|x.*[xr]|r.*x|r.*[^r].*r|rrr))[${more}unrxb]*(?:${PLACE_KINDS})?[${more}unrxb]*$`);
+const once = (kinds) => new RegExp(`^(?!.*(.).*\\1)${kinds}+$`);
+// The kinds of the words in a value, by property without `-webkit-`; in KEPT_LAYERS for each layer of the value.
+const KEPT_VALUES = [
+  [/^border-color$/, /^c{1,4}$/],
+  [/^border-(?:inline|block)-color$/, /^cc?$/],
+  [/^scrollbar-color$/, /^cc$/],
+  [/(?:^|-)color$|^(?:fill|stroke)$/, /^c$/],
+  [/^(?:border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?|outline|column-rule)$/, once("(?!.*[lt].*[lt]|.*[sgin].*[sgin])[cltsgin]")],
+  [/^text-decoration$/, once("(?!.*[sw].*[sw]|.*[123][^123]+[123])[clsw123]")],
+  [/^text-stroke$/, /^(?:c[lt]?|[lt]c?)$/],
+  [/^(?:backdrop-)?filter$/, /^f+$/],
+  [/^list-style-image$|^border-image-source$/, /^u$/],
+];
+const KEPT_LAYERS = [
+  [/^box-shadow$/, /^(?:i?(?:c[ld]{2}(?:l[ld]?)?|[ld]{2}(?:l[ld]?)?c?)|(?:c[ld]{2}(?:l[ld]?)?|[ld]{2}(?:l[ld]?)?c?)i)$/],
+  [/^text-shadow$/, /^(?:c[ld]{2}l?|[ld]{2}l?c?)$/],
+  [/^(?:background|mask)-image$/, /^[un]$/],
+  [/^background$/, layerOf("co")],
+  [/^mask$/, layerOf("")],
+];
+
+/** True when every browser that knows `var()` keeps `property: value`; `value` is without comments. */
+function isKeptValue(property, value) {
+  let rest = value.toLowerCase().replace(/\s+/g, " ").trim().replace(/ ?! ?important$/, "");
+  if (/["'~\\]/.test(rest.replace(/url\(\s*(?:"[^"\\]*"|'[^'\\]*'|[^"'()\\\s]*)\s*\)/g, ""))) return false;
+  if (/(?<![\w-])var\(/.test(rest)) return true; // Kept already.
+  rest = rest
+    .replace(/url\((?:\s*"[^"]*"|\s*'[^']*'|[^)]*)\s*\)/g, "~u")
+    .replace(/#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{3,4})(?![\w-])/g, "~c")
+    .replace(/(?<![\w~#.-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(%|[a-z]+)?(?![\w-])/g, (num, unit) => (unit === "%" ? (num.startsWith("-") ? "~x" : "~p") : !unit ? (Number(num) === 0 ? "~0" : "~n") : /^(?:deg|turn|g?rad)$/.test(unit) ? "~a" : /^(?:px|r?em|r?ex|r?ch|r?cap|r?ic|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc)$/.test(unit) ? (num.startsWith("-") ? "~d" : "~l") : "~x"))
+    .replace(/(?<![\w~#-])[a-z]+(?![\w(-])/g, (word) => (NAMED_COLORS.has(word) || word === "transparent" || word === "currentcolor" ? "~c" : word));
+  for (let depth = 0; rest.includes("("); depth++) {
+    if (depth > 8) return false;
+    const next = rest.replace(/([\w-]*)\( ?([^()]*?) ?\)/g, (_all, name, args) => KEPT_FUNCTIONS.find(([fn, , form]) => fn.test(name) && form.test(args))?.[1] ?? "~x");
+    if (next === rest) return false;
+    rest = next;
+  }
+  const layers = rest.split(",").map((layer) => layer.replace(/\//g, " / ").trim().split(/ +/).map((word) => KIND_OF_WORD.get(word) ?? "?").join(""));
+  const name = property.replace(/^-webkit-/, "");
+  const formIn = (table) => table.find(([prop]) => prop.test(name))?.[1];
+  if (name === "background" && layers.slice(0, -1).some((layer) => layer.includes("c"))) return false;
+  return layers.length === 1 && formIn(KEPT_VALUES) ? formIn(KEPT_VALUES).test(layers[0]) : layers.every((layer) => layer !== "" && formIn(KEPT_LAYERS)?.test(layer));
+}
+
 /**
  * Walk one stylesheet region and return every color literal in a declaration value, with its safety verdict, plus
  * the spans the scanner never reads (strings, comments, url(), custom-property and Sass-variable values).
@@ -745,7 +826,12 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     const valueCodeOnly = stripCssOrScssFragment(value, dialect, { maskStrings: true });
     if (!ctxReason && valueNoComments.includes("#{")) ctxReason = "Sass interpolation in the value";
     if (!ctxReason && dialect === "scss" && (/\$/.test(valueCodeOnly) || /\s[+*%]\s/.test(valueCodeOnly))) ctxReason = "value is a Sass expression";
+    const first = sites.length;
     analyzeValue(colon + 1, e, property, ctxReason, block);
+    if (block) block.setProps.set(property, (block.setProps.get(property) || 0) + 1);
+    if (sites.slice(first).some((site) => !site.reason) && !isKeptValue(property, valueNoComments)) {
+      for (const site of sites.slice(first)) site.reason ||= "a browser may ignore this value, and a token would make it count";
+    }
   };
 
   for (let i = start; i < end; ) {
@@ -805,7 +891,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     }
     if (depth === 0 && c === "{") {
       flushStmtIgnored();
-      const b = { prelude: stripCssOrScssFragment(text.slice(stmtStart, i), dialect).trim(), definesCustomProps: false };
+      const b = { prelude: stripCssOrScssFragment(text.slice(stmtStart, i), dialect).trim(), definesCustomProps: false, setProps: new Map() };
       blocks.push(b);
       stack.push(b);
       stmtStart = i + 1;
@@ -827,6 +913,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     if (!site.reason && site.block?.definesCustomProps) {
       site.reason = "declaration sits in a block that defines custom properties (token or theme block)";
     }
+    if (!site.reason && site.block?.setProps.get(site.property) > 1) site.reason = `the block sets ${site.property} more than once, so one of the values may be a fallback`;
     delete site.block;
   }
   return { sites, ignored };
@@ -1253,6 +1340,59 @@ function withoutComments(raw, file) {
   });
 }
 
+const TS_FILE_RE = /\.[cm]?tsx?$/i;
+const TYPE_STATEMENT_RE = /(?<![\w$.])(?:(declare\s+(?:module\s+["'][^"'\n]*["']|global|(?:module|namespace)\s+[\w.$]+)\s*|(?:declare\s+)?interface\s+[\w$]+[^{};=]{0,500})(?=\{)|(?:declare\s+)?type\s+[\w$]+\s*(?:<(?:[^={}]|=(?!>)){0,500}>\s*)?=|declare\s+(?:abstract\s+)?(?:const|let|var|function|class|enum)\b)/g;
+/** The end of the type that starts at `at`: a `;` or the end of a line that the next one does not continue. `at` when there is none. */
+function typeEnd(text, at) {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const ch = text[i];
+    if (/["'`]/.test(ch)) i = skipString(text, i, text.length) - 1;
+    else if (/[([{<]/.test(ch)) depth++;
+    else if (/[)\]}>]/.test(ch) && text[i - 1] !== "=") {
+      if (--depth < 0) return i;
+    } else if (depth === 0 && ch === ";") return i;
+    else if (depth === 0 && ch === "\n" && !/[=|&?:,<(]\s*$/.test(text.slice(Math.max(at, i - 80), i)) && !/^\s*(?:[|&?:{]|extends\b)/.test(text.slice(i, i + 80))) return i;
+  }
+  return depth === 0 ? text.length : at;
+}
+/** True for a `"--x"` or `` `--${k}` `` that only a type can contain, by what is next to it. */
+function isTypeLiteral(text, start, end) {
+  const [before, after] = [text.slice(Math.max(0, start - 300), start).trimEnd(), text.slice(end, end + 80).trimStart()];
+  // `"--a" | "--b"`, `as "--a"`, `[key: "--a"]:`, `[K in "--a"]:`, `const x: "--a" =`.
+  if (/(?:^|[^|])\|$|(?:^|[^&])&$|\b(?:as|satisfies|extends|keyof)$|\[\s*[\w$]+\s*(?::|\sin)$|\b(?:const|let|var)\s+[\w$]+\s*:$|\?\s*:$/.test(before) || /^(?:\|(?!\|)|&(?!&))/.test(after)) return true;
+  // `"--a"?: string`, `"--a": string`.
+  if (/^\]?\s*(?:\?\s*:|:\s*(?:string|bigint|boolean|undefined|null|never|unknown|any)\s*(?:[;,}|&]|$)|:\s*number\s*[;|&])/.test(after)) return true;
+  // `(name: "--a")`, but not `cond ? (b) : "--a"`; `Record<"--a", string>`, but not `<Box name="--a">`.
+  if (/\(\s*(?:[^(){}`"']*,\s*)?(?:(?:public|private|protected|readonly)\s+)*[\w$]+\s*:$/.test(before) && !/\([^()]*\?[^()]*:$/.test(before)) return true;
+  if (/\)\s*:$/.test(before) && /^(?:=>|\{)/.test(after)) return true;
+  return /[\w$]<(?:[^<>=(){}"'`]*,)?$/.test(before);
+}
+/** The text without its TypeScript types, at the same places: a type names a custom property but gives it no value. */
+function withoutTypes(text, file) {
+  if (/\.d\.(?:[\w-]+\.)?[cm]?ts$/i.test(file)) return blankOut(text);
+  if (/\.(?:vue|svelte|astro)$/i.test(file)) {
+    return text.replace(/^(\s*---[ \t]*\r?\n)([^]*?)(?=\n---)|(<script\b[^>]*>)([^]*?)(?=<\/script)/gi, (all, fence, front, tag, script) =>
+      fence !== undefined && /\.astro$/i.test(file) ? fence + withoutTypes(front, "x.ts") : tag && (/\blang\s*=\s*["']?ts\b/i.test(tag) || /\.astro$/i.test(file)) ? tag + withoutTypes(script, "x.ts") : all
+    );
+  }
+  if (!TS_FILE_RE.test(file)) return text;
+  let out = "";
+  let from = 0;
+  for (const m of text.matchAll(TYPE_STATEMENT_RE)) {
+    let prev = m.index - 1;
+    while (prev >= 0 && /[^\S\n]/.test(text[prev])) prev--;
+    if (m.index < from || (prev >= 0 && !/[;{}\n]/.test(text[prev]) && !/\bexport$/.test(text.slice(Math.max(0, prev - 6), prev + 1)))) continue;
+    const at = m.index + m[0].length;
+    const end = m[1] ? skipBalanced(text, at, text.length, "css") : typeEnd(text, at);
+    if (m[1] ? text[end - 1] !== "}" : end === at) break; // It has no end, so nothing after it is taken for a type.
+    out += text.slice(from, m.index) + blankOut(text.slice(m.index, end));
+    from = end;
+  }
+  out += text.slice(from);
+  return out.replace(/(["'`])--(?:\$\{[^{}\n]*\}|[^"'`\\\n$])*\1/g, (literal, _q, at) => (isTypeLiteral(out, at, at + literal.length) ? blankOut(literal) : literal));
+}
+
 const COLOR_VALUE_SRC = String.raw`(#[0-9a-fA-F]+|[a-zA-Z-]+\([^(){}]*\)|[a-zA-Z]+)`;
 // `--x: #05c;`, `"--x": "#05c",`, `style="--x:#05c"`, `setProperty("--x", "#05c")`: the value, when it is all there is.
 const VALUE_AFTER_NAME_RE = new RegExp(
@@ -1351,7 +1491,7 @@ export function findOtherTokenUses(target, values, sameColor) {
   const incomplete = visitProjectTexts(target, (full, raw, rel) => {
     if (!/--|define:vars|setProperty/.test(raw)) return;
     // A name in a comment does not count. Comments are taken out only when there is something to check, because that costs more.
-    if (usesIn(raw, full, rel).size > 0) for (const [name, reason] of usesIn(withoutComments(raw, full), full, rel)) found.set(name, reason);
+    if (usesIn(raw, full, rel).size > 0) for (const [name, reason] of usesIn(withoutTypes(withoutComments(raw, full), rel), full, rel)) found.set(name, reason);
   });
   if (incomplete) for (const name of values.keys()) if (!found.has(name)) found.set(name, `${incomplete}, so nothing shows that ${name} has one value`);
   return found;

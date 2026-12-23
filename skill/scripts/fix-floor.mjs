@@ -91,7 +91,9 @@ import {
   maskAtApplyQuotedStringsPreservingLines,
   maskCssQuotedStringsPreservingLines,
   maskTailwindQuotedContentPreservingLines,
+  HOVER_GUARD,
   normalizeCssSelectorCase,
+  stripHoverGuard,
   scanTwTokensWithOffsets,
   scanUiContent,
   splitTailwindVariants,
@@ -471,11 +473,16 @@ const USUAL_STATE_PROPS = ["color", "background-color", "border-color", "box-sha
 // What Tailwind's `transition` utility animates.
 const TW_DEFAULT_PROPS = new Set([...USUAL_STATE_PROPS, "background", "text-decoration-color", "fill", "stroke", "translate", "scale", "rotate", "filter", "backdrop-filter"]);
 
-/** What a rule body sets: `{ props, custom, isOpaque }`. `isOpaque`: also something that is not named (a mixin, `@apply`). */
+const DSAF_RING_RE = /outline: 2px solid (?:currentColor|var\(--focus, currentColor\))(?: !important)?; outline-offset: 2px;?/;
+const isDsafRing = (body) => DSAF_RING_RE.test(body) && !body.replace(DSAF_RING_RE, "").trim();
+/**
+ * What a rule body sets: `{ props, custom, ring, isOpaque }`. `isOpaque`: also something that is not named (a mixin,
+ * `@apply`). `ring`: what an earlier run added with a focus ring. It decides nothing, or this run would decide otherwise.
+ */
 function declaredCssProps(body) {
   const unquoted = maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body));
   const text = topLevelCssDeclText(unquoted);
-  const out = { props: [], custom: [], isOpaque: /[#$@]\{/.test(unquoted) || /@(?:apply|include|extend)\b/.test(text) };
+  const out = { props: [], custom: [], ring: [], isOpaque: /[#$@]\{/.test(unquoted) || /@(?:apply|include|extend)\b/.test(text) };
   for (const decl of text.split(";")) {
     const m = /^\s*([\w-]+)\s*:([^]*)/.exec(decl);
     if (!m) continue;
@@ -483,6 +490,10 @@ function declaredCssProps(body) {
     if (prop.startsWith("--")) out.custom.push([m[1], m[2].trim()]);
     else if (prop === "all") out.isOpaque = true;
     else if (!UNTRANSITIONED_PROP_RE.test(prop)) out.props.push(prop);
+  }
+  if (DSAF_RING_RE.test(text)) {
+    out.ring = isDsafRing(text) ? ["outline", "outline-offset"] : ["outline-offset"];
+    out.props = out.props.filter((p) => !out.ring.includes(p));
   }
   return out;
 }
@@ -517,7 +528,7 @@ function selectorSubject(branch) {
 
 const normSelector = (sel) => sel.trim().replace(/\s+/g, " ");
 /** The last compound of every branch of a rule's selector, with the branch itself. */
-const cssSubjectsOf = (blk) => splitTopLevelCommas(blk.resolvedSelector || blk.selector || "").map((branch) => ({ text: normSelector(branch), ...selectorSubject(branch) }));
+const cssSubjectsOf = (blk) => splitTopLevelCommas(stripHoverGuard(blk.resolvedSelector || blk.selector || "")).map((branch) => ({ text: normSelector(branch), ...selectorSubject(branch) }));
 
 // Pseudo-classes and attributes that do not change while a page is open. Every other one is a state.
 const STATIC_PSEUDO_RE = /^(?:root|host|host-context|is|where|not|matches|global|local|deep|slotted|-webkit-any|-moz-any|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|nth-.*|link|any-link|lang|dir|scope|defined|before|after|first-line|first-letter)$/i;
@@ -584,6 +595,7 @@ const isColorValue = (v) => Boolean(parseCssColorToRgba(v, null)) || /^(?:var|rg
 function cssStateProps(subjects, css, own = null) {
   if (css.unread) return { reason: `${css.unread}, so what the transition animates is not known; ${BY_HAND}` };
   const props = new Set();
+  const ringProps = new Set();
   let hasState = false;
   const decls = own ? [...own.fixed].map((t) => [twCoreProp(splitTwTokenParts(t).core), t]) : [];
   const fixedValues = new Set();
@@ -606,6 +618,7 @@ function cssStateProps(subjects, css, own = null) {
       if (isState && e.declared.isOpaque) return { reason: `${e.text} sets something that is not written out, so what the transition animates is not known; ${BY_HAND}` };
       // `.toolbar .card`: the same element in another place, which may be a state or not. In the list, but no evidence.
       const isPlace = !isOwn && /[\s>+~]/.test(e.text) && subject.simples.length > 0 && subject.simples.every((x) => e.simples.includes(x));
+      for (const p of e.declared.ring) ringProps.add(p);
       hasState ||= isState && e.declared.props.length > 0;
       if (isState || isPlace) for (const p of e.declared.props) props.add(p);
       const body = topLevelCssDeclText(e.block.body);
@@ -625,6 +638,10 @@ function cssStateProps(subjects, css, own = null) {
       for (const p of tw.props) props.add(p);
     }
   }
+  if (decls.some(([, v]) => /\ballow-discrete\b|(?:^|:)transition-discrete$/.test(v))) return { reason: `allow-discrete also animates display and overlay, which no list of the usual properties contains; ${BY_HAND}` };
+  // `transition-duration: .3s, 1s` goes over the property list in turn: with one name in it, only the first value counts.
+  const perProperty = decls.find(([p, v]) => /^transition-(?:duration|delay|timing-function)$/.test(p) && splitTopLevelCommas(v).length > 1);
+  if (perProperty) return { reason: `${perProperty[0]} has more than one value, which would go to the listed properties in turn; ${BY_HAND}` };
   const layoutProp = [...props].find((p) => /^(?:width|height|top|left)$/.test(p));
   if (layoutProp) return { reason: `a state rule changes ${layoutProp}, which should not be animated; fix by hand` };
   const covered = new Set([...(own ? TW_DEFAULT_PROPS : transitionPropList(props)), ...props, "background", "background-color"]);
@@ -652,6 +669,7 @@ function cssStateProps(subjects, css, own = null) {
   const uses = (name) => decls.some(([p, value]) => !isListed(p) && value.includes(name));
   const written = css.scriptStyles.find((w) => (w.prop?.startsWith("--") ? uses(w.prop) : !w.prop || !isListed(w.prop)));
   if (written) return { reason: `a script sets ${written.prop ? written.prop.replace(/^--(?:.*-)?$/, "a custom property") : "a style"} (${written.at}), perhaps on this element; ${BY_HAND}` };
+  for (const p of ringProps) props.add(p);
   if (!hasState) return { props, reason: `no state rule shows what the transition animates; ${BY_HAND}` };
   return { props };
 }
@@ -1126,7 +1144,8 @@ function twTransitionUtility(transitionToken, fixed, switched = [], cssProps = [
 // moved or takes its width from its content), and those can be in other files. So this rule is listed, never edited.
 const VW_ADVICE = "dsaf fix does not edit 100vw, because the right width depends on the ancestors of the box: use width: 100% (w-full) where the box fills its parent; keep a full-bleed box or a slide and set overflow-x: clip on the page";
 
-function isSimpleFocusSelector(sel) {
+function isSimpleFocusSelector(rawSel) {
+  const sel = stripHoverGuard(rawSel || "");
   if (!sel || sel.includes("{") || sel.includes("}") || sel.includes("#{") || sel.startsWith("@")) return false;
   if (/["']/.test(sel)) return false;
   if (/&|::|(?<!\\):(?:before|after|first-line|first-letter)\b/i.test(sel)) return false;
@@ -1394,7 +1413,7 @@ function extractFocusOverrideBranchInfo(selStr, stripFocusWrappers, normBaseKeyW
   let hasWildcard = false;
   const bases = new Set();
   const atoms = new Set();
-  for (const br of splitTopLevelCommas(selStr)) {
+  for (const br of splitTopLevelCommas(stripHoverGuard(selStr))) {
     const unwrapped = stripFocusWrappers(br, true);
     const base = normBaseKeyWithWrappers(br, true);
     const noFocusNot = unwrapped.replace(/(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/gi, "");
@@ -2261,7 +2280,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       }
       return false;
     };
-    const unblockedMissingFv = missingFv.filter((fvSel) => !isFvBlockedByUnfixableOverride(fvSel));
+    // An earlier run wrote this ring and the rule is still reported, so another rule hides it. One more would not help.
+    const hasDsafRing = (fvSel) => resolvedTargetsForFv(fvSel).every((t) => (candidateBlocksByCollapsedSel.get(collapseFocusFv(t)) || []).some((other) => conditionsCover(other, blk) && isDsafRing(other.body)));
+    const unblockedMissingFv = missingFv.filter((fvSel) => !hasDsafRing(fvSel) && !isFvBlockedByUnfixableOverride(fvSel));
     if (!canRewriteSelector && missingFv.length > 0 && unblockedMissingFv.length < missingFv.length) {
       skipped.push({
         line: ruleLine,
@@ -2414,8 +2435,7 @@ function splitSelectorBranchesWithOffsets(selStr) {
   return branches;
 }
 
-// `:where()` adds no specificity, so `.btn:active`, `.btn.selected` and `.btn-danger:hover` win as they did before.
-const HOVER_GUARD = ':where(:not(:disabled):not([aria-disabled="true"]))';
+// `:where()` in HOVER_GUARD adds no specificity, so `.btn:active`, `.btn.selected` and `.btn-danger:hover` win as they did before.
 const HOVER_GUARD_SUMMARY = `Guard CSS :hover selector with ${HOVER_GUARD}`;
 
 /** True when the guard belongs on the hovered element: it is the control, and the rule styles it or something inside it. */
@@ -2887,6 +2907,148 @@ const markupOptsFor = (absFile) => ({
   isAstro: /\.astro$/i.test(absFile),
 });
 
+const EDITED_STYLE_LANGS = ["css", "scss", "postcss", "pcss"];
+const styleLangOf = (raw, blk, markupOpts) => (blk.isJsxStyle || blk.isDangerousHtml ? "css" : extractStyleOpenTagLang(raw.slice(blk.openStart, blk.openEnd), markupOpts));
+
+/** A `<style>` block as the text that the CSS readers get, with the map back to the file. */
+function styleSliceOf(blk) {
+  const jsxStyleTrim = blk.isJsxStyle ? blk.text.replace(/^\s*\{\s*/, "") : "";
+  const cleanedMap = cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle);
+  return {
+    text: cleanedMap.text,
+    rawStarts: cleanedMap.rawStarts,
+    rawEnds: cleanedMap.rawEnds,
+    baseOffset: blk.bodyStart,
+    isScoped: Boolean(blk.isScoped),
+    isBlockIsolatedScope: Boolean(blk.isBlockIsolatedScope),
+    isJsxStyle: Boolean(blk.isJsxStyle),
+    isSingleLineJsString: Boolean(blk.isJsxStyle && (jsxStyleTrim.startsWith('"') || jsxStyleTrim.startsWith("'"))),
+    jsStringSpans: blk.isJsxStyle ? findStyleJsxSingleLineStringSpans(blk.text) : [],
+  };
+}
+
+// ---- The check before a file is written: the plan keeps every rule and declaration that it does not name ------------
+
+/** Comment-free CSS as `[{ kind, text, start, end }]`: a statement (`;`), the head of a block (`{`) or its end (`}`). */
+function cssItems(css) {
+  const items = [];
+  let [start, parens, braces, quote] = [0, 0, 0, null];
+  const push = (kind, end) => {
+    const text = css.slice(start, end);
+    const lead = text.length - text.trimStart().length;
+    if (kind === "{" || text.trim()) items.push({ kind, text: text.trim().replace(/\s+/g, " "), start: start + lead, end: start + lead + text.trim().length });
+    start = end + 1;
+  };
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    UNQUOTED_URL_RE.lastIndex = i;
+    if (ch === "\\") i++;
+    else if (quote) quote = ch === quote || ch === "\n" ? null : quote;
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (/u/i.test(ch) && UNQUOTED_URL_RE.test(css)) i = UNQUOTED_URL_RE.lastIndex - 1;
+    else if (ch === "(") parens++;
+    else if (ch === ")") parens = Math.max(0, parens - 1);
+    else if (ch === "{" && (braces > 0 || /[#$@]/.test(css[i - 1] ?? ""))) braces++;
+    else if (ch === "}" && braces > 0) braces--;
+    else if (braces > 0 || (parens > 0 && ch === ";")) continue;
+    else if (/[;{}]/.test(ch)) {
+      push(ch === "}" ? ";" : ch, i);
+      if (ch === "}") items.push({ kind: "}", text: "", start: i, end: i + 1 });
+      parens = 0;
+    }
+  }
+  push(";", css.length);
+  return items;
+}
+
+const UNQUOTED_URL_RE = /url\(\s*(?!["'\s])[^)\n]*\)/iy;
+const plainBranches = (sel) => splitTopLevelCommas(stripHoverGuard(sel).replace(/(?<!\\):focus:not\(:focus-visible\)/gi, ":focus")).map(normSelector);
+const focusKey = (branch) => branch.replace(/(?<!\\):focus(?:-visible)?(?![\w-])/gi, "");
+const declPropOf = (item) => /^[\w-]+(?=\s*:)/.exec(item.text)?.[0].toLowerCase() ?? "";
+
+/**
+ * True when the CSS `after` has the rules of `before` in the same order, each with the same selector branches (apart from
+ * the forms that DSAF writes: the hover guard, `:focus:not(:focus-visible)`), and every declaration that no patch
+ * targets. Only a rule that draws a focus ring for the rule before it may be new (`rings`: the selectors of those).
+ */
+function keepsCssRules(before, after, isTargeted, rings) {
+  const [old, now] = [cssItems(before), cssItems(after)];
+  const open = [];
+  let closed = null;
+  let [i, j] = [0, 0];
+  const readRun = (items, at) => {
+    let end = at;
+    while (items[end]?.kind === ";") end++;
+    return items.slice(at, end);
+  };
+  while (i < old.length || j < now.length) {
+    const [o, n] = [old[i], now[j]];
+    const ring = n?.kind === "{" && closed ? readRun(now, j + 1) : [];
+    if (ring.length > 0 && ring.every((d) => /^outline(?:-offset)?$/.test(declPropOf(d))) && now[j + 1 + ring.length]?.kind === "}") {
+      const branches = plainBranches(n.text);
+      const ringAt = rings.indexOf(branches.join());
+      const keys = new Set(plainBranches(closed.text).map(focusKey));
+      if (ringAt !== -1 && branches.every((b) => /:focus-visible(?![\w-])/.test(b) && keys.has(focusKey(b)))) {
+        rings.splice(ringAt, 1);
+        j += ring.length + 2;
+        continue;
+      }
+    }
+    if (o?.kind === ";" || n?.kind === ";") {
+      const [oldRun, newRun] = [readRun(old, i), readRun(now, j)];
+      const kept = oldRun.filter((d) => !isTargeted(d));
+      let at = 0;
+      for (const d of newRun) if (d.text === kept[at]?.text) at++;
+      const isWritten = (prop) => newRun.some((d) => declPropOf(d) === prop || declPropOf(d).startsWith(`${prop}-`));
+      if (at < kept.length || (kept.length === oldRun.length && newRun.length !== oldRun.length)) return false;
+      if (oldRun.some((d) => isTargeted(d) && !/^outline/.test(declPropOf(d)) && !isWritten(declPropOf(d)))) return false;
+      i += oldRun.length;
+      j += newRun.length;
+      continue;
+    }
+    if (o?.kind !== n?.kind) return false;
+    if (o.kind === "{") {
+      if (o.text !== n.text && !(o.text.startsWith("@") ? n.text.startsWith("@") && isTargeted(o) : JSON.stringify(plainBranches(o.text)) === JSON.stringify(plainBranches(n.text)))) return false;
+      open.push(o);
+      closed = null;
+    } else closed = open.pop() ?? null;
+    i++;
+    j++;
+  }
+  return true;
+}
+
+/** True when the words next to each edit outside the styles (class names, attributes) stay words of their own. */
+function keepsWords(raw, edits) {
+  const isJoined = (left, right) => [left, right].every((ch) => ch !== undefined && !/[\s"'`;,{}()<>=]/.test(ch));
+  return edits.every(({ start, end, replacement }) => {
+    if (start === end && (!replacement || replacement.endsWith(":"))) return true; // A Tailwind variant goes before its class.
+    const [before, after] = [raw[start - 1], raw[end]];
+    const wasJoined = [start < end && isJoined(before, raw[start]), start < end && isJoined(raw[end - 1], after)];
+    return (wasJoined[0] || !isJoined(before, replacement[0] ?? after)) && (wasJoined[1] || !isJoined(replacement.at(-1) ?? before, after));
+  });
+}
+
+const BROKEN_PLAN_REASON = "the planned text would lose or change a rule that no patch names, so nothing in this file is changed; fix by hand";
+/** Whether the planned text differs from the file only where its patches say. `slicesOf` reads the styles of a text. */
+function isFaithfulPlan(raw, planned, applied, slicesOf) {
+  const [old, now] = [slicesOf(raw), slicesOf(planned)];
+  const inStyle = new Set();
+  return (
+    old.length === now.length &&
+    old.every((slice, k) => {
+      const at = (item) => mapSliceRangeToRaw(slice, item.start, item.end);
+      const [from, to] = at({ start: 0, end: slice.text.length });
+      const own = applied.filter((ed) => ed.start >= from && ed.end <= to && inStyle.add(ed) && (ed.end > ed.start || ed.replacement));
+      return keepsCssRules(slice.text, now[k].text, (item) => {
+        const [start, end] = at(item);
+        return own.some((ed) => (ed.end > ed.start ? ed.start <= end && ed.end > start : ed.start >= start && ed.start <= end));
+      }, own.filter((ed) => ed.replacement.includes("{")).map((ed) => plainBranches(ed.replacement.split("{")[0]).join()));
+    }) &&
+    keepsWords(raw, applied.filter((ed) => !inStyle.has(ed)))
+  );
+}
+
 function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000, fixOpts = {}) {
   const fileCap = maxFileBytes === 0 ? Infinity : typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
   const fileSt = statSync(absFile);
@@ -2960,8 +3122,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     cssSlices.push({ text: cleanComments, baseOffset: 0, isScoped: false });
   } else {
     for (const blk of extractRealStyleBlocks(cleanComments, null, markupOpts)) {
-      const styleLang = blk.isJsxStyle || blk.isDangerousHtml ? "css" : extractStyleOpenTagLang(raw.slice(blk.openStart, blk.openEnd), markupOpts);
-      if (!["css", "scss", "postcss", "pcss"].includes(styleLang)) {
+      const styleLang = styleLangOf(raw, blk, markupOpts);
+      if (!EDITED_STYLE_LANGS.includes(styleLang)) {
         // As with .less files: this fixer reads CSS and SCSS only.
         const [from, to] = [offsetToLine(raw, blk.bodyStart), offsetToLine(raw, blk.bodyEnd)];
         for (const f of wantedFindings) {
@@ -2971,21 +3133,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         styleRanges.push([blk.openStart, blk.closeEnd]);
         continue;
       }
-      const jsxStyleTrim = blk.isJsxStyle ? blk.text.replace(/^\s*\{\s*/, "") : "";
-      const isSingleLineJsString = Boolean(blk.isJsxStyle && (jsxStyleTrim.startsWith('"') || jsxStyleTrim.startsWith("'")));
-      const jsStringSpans = blk.isJsxStyle ? findStyleJsxSingleLineStringSpans(blk.text) : [];
-      const cleanedMap = cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle);
-      cssSlices.push({
-        text: cleanedMap.text,
-        rawStarts: cleanedMap.rawStarts,
-        rawEnds: cleanedMap.rawEnds,
-        baseOffset: blk.bodyStart,
-        isScoped: Boolean(blk.isScoped),
-        isBlockIsolatedScope: Boolean(blk.isBlockIsolatedScope),
-        isJsxStyle: Boolean(blk.isJsxStyle),
-        isSingleLineJsString,
-        jsStringSpans,
-      });
+      cssSlices.push(styleSliceOf(blk));
       styleRanges.push([blk.openStart, blk.closeEnd]);
     }
   }
@@ -3678,7 +3826,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const hdrLine = offsetToLine(cleanComments, selStartAbs);
         if (!hoverDisLines.has(hdrLine)) continue;
         const rawSelSlice = raw.slice(selStartAbs, selEndAbs);
-        if (splitTopLevelCommas(effSel).some((b) => isCssControlHoverWithoutDisabledGuard(b, true) && !isHoverOnControl(b))) {
+        if (splitTopLevelCommas(stripHoverGuard(effSel)).some((b) => isCssControlHoverWithoutDisabledGuard(b, true) && !isHoverOnControl(b))) {
           skipped.push({
             line: hdrLine,
             ruleId: "dsaf/no-hover-on-disabled",
@@ -3737,7 +3885,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             siblingInsertEdit.replacement =
               splitSelectorBranchesWithOffsets(selPart)
                 .map((b) => guardHoverInCssBranch(b.text, escDq).text)
-                .join("") + bodyPart;
+                .join(",") + bodyPart;
           }
         };
         const existingSelEdit = edits.find((ed) => ed.start === selStartAbs && ed.end === selEndAbs);
@@ -3745,7 +3893,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const escDq = inDoubleJsString(existingSelEdit.start);
           const rewritten = splitSelectorBranchesWithOffsets(existingSelEdit.replacement)
             .map((b) => guardHoverInCssBranch(b.text, escDq).text)
-            .join("");
+            .join(",");
           if (rewritten !== existingSelEdit.replacement) {
             existingSelEdit.replacement = rewritten;
             guardSiblingOutlineInsertEdit();
@@ -4419,6 +4567,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     }
   }
   const { content: newContent, applied, droppedOverlap } = applyReplacements(raw, edits);
+  const slicesOf = (text) => {
+    const clean = maskCommentPositions(text, isStyle ? { filePath: absFile, allowJsx: false, isCssOnly: true } : markupOpts);
+    if (isStyle) return [{ text: clean, baseOffset: 0 }];
+    return extractRealStyleBlocks(clean, null, markupOpts).filter((blk) => EDITED_STYLE_LANGS.includes(styleLangOf(text, blk, markupOpts))).map(styleSliceOf);
+  };
+  if (!isFaithfulPlan(raw, newContent, applied, slicesOf)) {
+    const dropped = applied.map(({ ruleId, line }) => ({ ruleId, line, reason: BROKEN_PLAN_REASON }));
+    return { file: absFile, rel: relDisplay, patchCount: 0, patches: [], skipped: [...skipped, ...dropped, ...tokenSkipped], changed: false, newContent: raw };
+  }
   for (const dropEd of droppedOverlap) {
     skipped.push({
       line: dropEd.line,
@@ -5286,6 +5443,7 @@ async function runSelfTest() {
     applyFloorFixes,
     buildOrderedFocusRingPrefix,
     hasSymlinkSegmentWithinRoot,
+    isFaithfulPlan,
     isWithinRootDir,
     planFloorFixes,
     stripRawCondFromFocusArbitrary,

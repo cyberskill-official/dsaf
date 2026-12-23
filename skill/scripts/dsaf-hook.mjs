@@ -3877,9 +3877,16 @@ export function normalizeCssSelectorCase(sel, opts = {}) {
   return memoSelectorCall(opts.compact ? normalizeCssSelectorCaseCompact : normalizeCssSelectorCaseDefault, sel);
 }
 
+// What `dsaf fix` writes after `:hover`. Selectors with and without it name the same control and have the same
+// specificity, so keys do not contain it: a second `dsaf fix` then decides what the first one decided.
+export const HOVER_GUARD = ':where(:not(:disabled):not([aria-disabled="true"]))';
+// In a JSX string its quotes are escaped, and the text without the escapes has a space in their place.
+const HOVER_GUARD_RE = /:where\(:not\(:disabled\):not\(\[aria-disabled=[\s\\]*"true[\s\\]*"\]\)\)/g;
+export const stripHoverGuard = (sel) => (typeof sel === "string" && sel.includes(":where(:not(:disabled)") ? sel.replace(HOVER_GUARD_RE, "") : sel);
+
 function normalizeCssSelectorCaseUncached(sel, opts = {}) {
   const compact = Boolean(opts.compact);
-  const str = String(sel || "").trim();
+  const str = stripHoverGuard(String(sel || "").trim());
   if (!str) return "";
   const branches = splitTopLevelCommas(str);
   if (branches.length > 1) {
@@ -12098,7 +12105,7 @@ function createFocusSelectorHelpers(focusScan) {
     return reqConds.every((c) => targetConds.has(c));
   };
   // C2: memoised per selector text; every caller only iterates the returned array.
-  const getBlockBranches = (other) => memoSelectorCall(splitTopLevelCommasForBranches, other.resolvedSelector || other.selector || "");
+  const getBlockBranches = (other) => memoSelectorCall(splitTopLevelCommasForBranches, stripHoverGuard(other.resolvedSelector || other.selector || ""));
   const normSel = (sel) => normalizeCssSelectorCase(sel);
   const collapseFocusFv = (sel) => memoSelectorCall(collapseFocusFvUncached, sel);
   const getBlkOutlineSuppression = (blk) => {
@@ -13870,7 +13877,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
   Object.assign(focusScan, createFocusAncestorRules(focusScan));
   const { hasBranchParentFocusWithin, isBranchTargetOnlySafe } = focusScan;
   const checker = (selStr, blk = null, opts = {}) => {
-    const parts = splitTopLevelCommas(selStr);
+    const parts = splitTopLevelCommas(stripHoverGuard(selStr));
     if (parts.length === 0) return false;
     if (opts && opts.targetOnly) {
       return parts.every((p) => isBranchTargetOnlySafe(p, blk, true));
@@ -13891,7 +13898,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     });
   };
   checker.getBorderSuppression = (selStr, blk = null, srcBlk = null, opts = {}) => {
-    const parts = splitTopLevelCommas(selStr);
+    const parts = splitTopLevelCommas(stripHoverGuard(selStr));
     if (parts.length === 0) {
       return {
         borderSuppressedProps: [],
@@ -14209,8 +14216,9 @@ function stripDisabledMarkers(branch) {
   return s.replace(DISABLED_MARKER_STRIP_RE, "").trim();
 }
 const unwrapGlobalSel = (sel) => String(sel || "").replace(/:global\(((?:[^()]|\([^()]*\))*)\)/gi, "$1");
+/** The properties that a rule body sets. Those that `dsaf fix` writes together, or one for the other, count as one. */
 function cssDeclPropSet(body) {
-  return new Set([...topLevelCssDeclText(body).matchAll(/(?<![\w$@-])(-{0,2}[a-zA-Z][\w-]*)\s*:(?!:)\s*[^;{}]/g)].map((m) => m[1].toLowerCase()));
+  return new Set([...topLevelCssDeclText(body).matchAll(/(?<![\w$@-])(-{0,2}[a-zA-Z][\w-]*)\s*:(?!:)\s*[^;{}]/g)].map((m) => m[1].toLowerCase().replace(/^(transition)-property$|^(outline)-offset$/, "$1$2")));
 }
 export function createHoverDisabledCoverage(allDocBlocks) {
   const blocks = (allDocBlocks || []).filter((b) => b && !b.inKeyframes && !b.inStartingStyle);
@@ -14229,9 +14237,11 @@ export function createHoverDisabledCoverage(allDocBlocks) {
   }
   return (hoverBlk, selector) => {
     const hoverProps = cssDeclPropSet(hoverBlk?.body);
-    const branches = splitTopLevelCommas(unwrapGlobalSel(selector)).map((r) => normalizeCssSelectorCase(r.trim())).filter(Boolean);
-    const offending = branches.filter((br) => /(?<!\\):hover(?![\w-])/i.test(stripNotPseudo(br)) && !DISABLED_CSS_SELECTOR_RE.test(stripNotPseudo(br)) && !HOVER_DISABLED_GUARD_RE.test(br));
+    const branches = splitTopLevelCommas(unwrapGlobalSel(selector)).filter((r) => !HOVER_DISABLED_GUARD_RE.test(r)).map((r) => normalizeCssSelectorCase(r.trim())).filter(Boolean);
+    const offending = branches.filter((br) => /(?<!\\):hover(?![\w-])/i.test(stripNotPseudo(br)) && !DISABLED_CSS_SELECTOR_RE.test(stripNotPseudo(br)));
     if (offending.length === 0) return false;
+    // `.btn:hover:focus-visible { outline: … }` draws a focus ring, not a hover style.
+    if (hoverProps.size > 0 && [...hoverProps].every((p) => /^outline(?:-|$)/.test(p)) && offending.every((br) => /(?<!\\):focus-visible(?![\w-])/i.test(stripNotPseudo(br)))) return true;
     return offending.every((br) => {
       const base = br.replace(/(?<!\\):hover(?![\w-])/gi, "").trim();
       const subjClasses = new Set([...stripNotPseudo(extractSubjectSelector(base)).matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)].map((m) => m[1]));
