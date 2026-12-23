@@ -177,8 +177,8 @@ for (const [engine, { conds, loops, defs, outs }] of Object.entries(ENGINES)) {
     t(`${name}-ids-nested`, `-${ID}`, `${open}${open}<hr>${close}<p id="x">1</p>${other}${open}<hr>${other}<br>${close}<p id="x">2</p>${close}`);
     t(`${name}-ids-same-branch`, `+${ID}`, `${open}<p id="x">1</p>${open}<hr>${close}<p id="x">2</p>${close}`);
     t(`${name}-ids-after`, `+${ID}`, `${open}<p id="x">1</p>${other}<hr>${close}<p id="x">2</p>`);
-    // One turn of a loop shows one branch, and the next turn the other: both ids are in the page. A Mustache section may be no loop.
-    for (const [loop, start, end] of loops) t(`${name}-in-${loop}`, `+${HEADING} +${MAIN} ${loop === "section" ? "-" : "+"}${ID}`, page(`<h1>a</h1>${start}${open}<p id="x">q</p>${other}<p id="x">r</p>${close}${end}<h3>x</h3>`));
+    // One turn of a loop shows one branch, and the next turn the other: both ids are in the page. `{{#a}}` is the loop of Mustache.
+    for (const [loop, start, end] of loops) t(`${name}-in-${loop}`, `+${HEADING} +${MAIN} +${ID}`, page(`<h1>a</h1>${start}${open}<p id="x">q</p>${other}<p id="x">r</p>${close}${end}<h3>x</h3>`));
   }
   for (const [name, start, end] of loops) {
     t(`loop-${name}-page`, `+${HEADING} +${MAIN}`, page(`<h1>a</h1>${start}<p>q</p>${end}<h3>x</h3>`));
@@ -696,7 +696,7 @@ const HOLDERS = {
 // in 6a797cd. Where HTML allows no text, in `<table>`, `<thead>` and `<tr>`, a value of JSX, Astro and Lit can only be elements.
 const isOnlyText = (s, holder) =>
   /^(?:label|table|thead|tbody|row|video|role-img|header-ids)/.test(holder) &&
-  (/^(?:\{% if a %\})?\{\{\{? (?:\.?[Hh]ead|super\(\)) \}/.test(s) || /^(?:<\?(?:=|php the_)|\{!!)/.test(s) || (/^(?:tbody|video|role-img)$/.test(holder) && /^(?:\$\{|\{head\}|\{p\.a && head\})/.test(s)));
+  (/^(?:\{% if a %\})?\{\{\{? (?:\.?[Hh]ead|super\(\)) \}/.test(s) || /^(?:<\?(?:=|php the_)|\{!!)/.test(s) || (/^(?:tbody|video|role-img)$/.test(holder) && /^(?:\$\{|\{head\}|\{p\.a && head\})/.test(s)) || (/^(?:tbody|row)$/.test(holder) && s === "{@html h}"));
 const inJsxNames = (s) => s.replace(/\bclass="/g, 'className="');
 for (const [syntax, [ext, wrap, open, closed]] of Object.entries(CONTENT)) {
   const form = ext === "tsx" ? (s) => wrap(inJsxNames(s)) : wrap;
@@ -989,7 +989,7 @@ tsx("label-render", `-${LABEL}`, 'const renderLabel = () => { return <Label html
   ["and", 'return <div>{form}{form && <p id="a">y</p>}</div>;'],
 ].forEach(([name, body]) => tsx(`value-${name}`, `+${ID}`, `const form = p.a ? <p id="a">x</p> : null; ${body}`));
 tsx("value-label-in-other-arm", `+${LABEL}`, 'const form = p.a ? <div><label htmlFor="a">x</label></div> : null; return form ?? <div><input id="a" type="text" /></div>;');
-['{% render_field form.name class="x" %}', '<%= check_box_tag "a" %> a', "<?= form_input('a') ?>", "<?php echo $form->field($m, 'a') ?>", "@Html.TextBoxFor(m => m.Name) Name", "@Html.EditorFor(m => m.Name) Name", "<%= f.check_box :a %>", "{{ form_widget(form.a) }} a", "{!! Form::checkbox('a', 1) !!} a", "{{ Form::text('a') }} a"].forEach((out, i) => html(`label-control-${i}`, `-${LABEL}`, `<label>${out}</label>`));
+['{% render_field form.name class="x" %}', '<%= check_box_tag "a" %> a', "<?= form_input('a') ?>", "<?= form_upload('a') ?>", "@Html.TextBoxFor(m => m.Name) Name", "@Html.EditorFor(m => m.Name) Name", "<%= f.check_box :a %>", "{{ form_widget(form.a) }} a", "{!! Form::checkbox('a', 1) !!} a", "{{ Form::text('a') }} a"].forEach((out, i) => html(`label-control-${i}`, `-${LABEL}`, `<label>${out}</label>`));
 ["{{ form.name }} A", '{{ field|add_class:"x" }}', "{{ option.tag }} {{ option.label }}", "<%= f.label :a %>", "<%= f.text_field(:a).size %>", "{% render_fields a %}", "@Html.DisplayFor(m => m.Name)"].forEach((out, i) => html(`label-no-control-${i}`, `+${LABEL}`, `<label>${out}</label>`));
 // Several statements in one tag: X and Y exclude each other.
 [
@@ -1077,7 +1077,7 @@ html("panel-opened", `+${BUTTON} -${ALT}`, '<button aria-controls="p">m</button>
 html("dialog-plain", `-${FOCUSABLE_HIDDEN}`, '<div x-data="{}"><div role="dialog" class="modal {{ size }}" aria-hidden="true"><button>x</button></div></div>');
 tsx("dialog-plain", `-${FOCUSABLE_HIDDEN}`, 'return <div className="modal fade" ref={p.r} aria-hidden="true" tabIndex={-1}><button>x</button></div>;');
 html("knockout-names", "-a11y", "<img data-bind=\"attr: { src: url, alt: t }\"><button data-bind=\"attr: { 'aria-label': t }\"><i></i></button><button data-bind=\"text: t\"></button><img data-bind=\"attr: a\">");
-['hx-get="/x" hx-trigger="load"', 'data-hx-get="/x" data-hx-trigger="every 2s"', 'data-i18n-title="x"', 'data-i18n="x"', 'x-bind="{ \':aria-label\': go }"'].forEach((attrs, i) => html(`button-filled-${i}`, `-${BUTTON}`, `<button ${attrs}><i class="x"></i></button>`));
+['hx-get="/x" hx-trigger="load"', 'data-hx-get="/x" data-hx-trigger="load delay:1s"', 'data-i18n-title="x"', 'data-i18n="x"', 'x-bind="{ \':aria-label\': go }"'].forEach((attrs, i) => html(`button-filled-${i}`, `-${BUTTON}`, `<button ${attrs}><i class="x"></i></button>`));
 ["{{ body|safe }}", "{{ x|date|safe }}", "{{ grid }}", "{{ account }}", "{{ count ? a : b }}", "<%= post.body %>", "{!! $post->date !!}", "By {{{ author }}}", "By <%- a %>", "@Model.Body", "{{ date_widget }}", "<%= date_select(:a) %>", "<?php foo(); ?>", "@if($a) {{ $body }} @endif", "@if($a)\n{{ $body }}\n@endif", "@if($a) {!! $body !!} @endif", "{{ body }}&nbsp;", "{if $a} {{ body }} {/if}"].forEach((out, i) => html(`heading-output-${i}`, `+${HEADING}`, `<main><h1>a</h1><div>${out}</div><h3>x</h3></main>`));
 ["<%= csrf_meta_tags %><%= yield :head %>", "<c:if test='a'><jsp:include page='a.jsp' /></c:if>", "<partial name='_Head' />"].forEach((out, i) => html(`title-include-${i}`, `-${TITLE}`, page("<main>x</main>", out)));
 ["@vite('a')\n@inertiaHead", "{{ seo }}", "<%= title_tag %>", "<c:if test='a'><link rel='a'></c:if>", '<style>{% include "a.css" %}</style>'].forEach((out, i) => html(`title-output-${i}`, `+${TITLE}`, page("<main>x</main>", out)));
@@ -1215,3 +1215,107 @@ for (const [name, dialog] of [["modal", 'class="modal fade" id="m" aria-hidden="
   html(`dialog-${name}-after`, `+${HEADING}`, `<main><h1>a</h1><div ${dialog}><h2>b</h2></div><h3>c</h3></main>`);
 }
 tsx("dialog-modal", `-${HEADING}`, 'return <main><h1>a</h1><div className="modal fade" aria-hidden="true"><h5 className="modal-title">b</h5></div></main>;');
+
+// An attribute that fills an element brings only what can come into that element, and only when it has a value and needs no click.
+[
+  [HEADERS, `<table><tbody>${ROWS}<tr hx-get="/a" hx-trigger="load"><td>x</td></tr></tbody></table>`],
+  [HEADERS, `<table>${ROWS}<tr hx-get="/a" hx-trigger="load"><td>x</td></tr></table>`],
+  [HEADERS, `<table><tfoot><tr x-html="a"></tr></tfoot><tbody>${ROWS}</tbody></table>`],
+  [HEADERS, `<table><tr><td><!--#include virtual="a.html" --></td><td>2</td></tr></table>`],
+  ...["click, keyup[key=='l'] from:body", "revealed", "every 2s", "intersect once", "load, every 2s", "load from:body", "sse:a"].map((on) => [BUTTON, `<button hx-get="/a" hx-trigger="${on}"><i class="x"></i></button>`]),
+  [BUTTON, '<button hx-post="/a" hx-trigger="load"><i class="x"></i></button>'],
+  [HEADING, '<main><h1>a</h1><table><tr hx-get="/a" hx-trigger="load"></tr></table><h4>b</h4></main>'],
+  ...['data-src="a.html"', 'data-include="a.html"', 'include="a.html"', 'data-url="a.php"', 'th:replace=""', "ng-include", 'layout:replace="a"'].map((a) => [HEADING, `<main><h1>a</h1><div ${a}></div><h4>b</h4></main>`]),
+].forEach(([rule, source], i) => html(`no-fill-${i}`, `+${rule}`, source));
+html("fill-first-row", `-${HEADERS}`, `<table><tr hx-get="/a" hx-trigger="load"></tr>${ROWS}</table>`);
+// Lit: a slot or a render function by its name; every other value can be a text.
+["${this.renderHead()}", "${children}", "${this.slots.head}"].forEach((out, i) => {
+  add(`lit-slot-${i}.ts`, `-${HEADING} -${CAPTION} -${ROLE_IMG}`, litFile(`<h1>a</h1>${out}<h4>b</h4><video controls src="a.mp4">${out}</video><svg role="img">${out}</svg>`));
+});
+["${this.head}", "${this.price()}", "${this.renderHead().length}"].forEach((out, i) => add(`lit-value-${i}.ts`, `+${HEADING} +${CAPTION} +${ROLE_IMG}`, litFile(`<h1>a</h1>${out}<h4>b</h4><video controls src="a.mp4">${out}</video><svg role="img">${out}</svg>`)));
+// A label names a control when the two ids are one text; in a component also when they can be one id.
+[
+  ["-", "html", '<label for="E-{{ s.id }}">E</label><input type="email" id="E-{{s.id}}">'],
+  ["+", "html", '<label for="E-{{ s.id }}">E</label><input type="email" id="E-{{ s.id }}"><input type="text" id="N-{{ s.id }}">'],
+  ["+", "html", '<label for="<?= $a ?>">E</label><input type="text" id="<?= $b ?>">'],
+  ["+", "html", '<label for="E-{{ s.id }}">E</label><input type="text" id="E">'],
+  ["-", "html", '<label for="rows0.name">E</label><input type="text" th:field="*{rows[0].name}">'],
+  ["+", "html", '<label for="rows0.name">E</label><input type="text" th:field="*{rows[0].zip}">'],
+  ["+", "html", "<label th:for=\"${#ids.next('a')}\">E</label><input type=\"text\" th:field=\"*{b}\">"],
+  ["-", "tsx", "return <p><label htmlFor={id}>n</label><input id={p.id} /></p>;"],
+  ["-", "tsx", "return <p><label htmlFor={`${p.a}-n`}>n</label><input id={`${id}-n`} /></p>;"],
+  ["+", "tsx", "return <p><label htmlFor={`n-${id}`}>n</label><input id={`e-${id}`} /></p>;"],
+  ["+", "tsx", "return <p><label htmlFor={`${id}-n`}>n</label><input id={`${id}-e`} /></p>;"],
+  ["+", "tsx", 'return <p><Label htmlFor="a" /><input id="a" /></p>;'],
+  ["-", "tsx", 'return <p><Label htmlFor="a" text="x" /><input id="a" /></p>;'],
+  ["-", "tsx", 'return <p><EmailLabel htmlFor="a" /><input id="a" /></p>;'],
+].forEach(([sign, ext, source], i) => (ext === "tsx" ? tsx : html)(`label-id-${i}`, `${sign}${LABEL}`, source));
+["vue", "svelte", "astro"].forEach((ext) => add(`label-id-empty.${ext}`, `+${LABEL}`, `${ext === "vue" ? "<template><p>" : "<p>"}<Label for="a" /><input id="a" type="text" />${ext === "vue" ? "</p></template>" : "</p>"}`));
+// Where the handler of a delegated click can stand.
+{
+  const body = '{\n const b = e.target.closest("button"); if (!b) return; go(b); }';
+  const list = (on) => `<ul onClick={${on}}><li><span>x</span><button type="button">y</button></li></ul>`;
+  const inClass = (field, on = "this.on") => `class List extends React.Component {\n  ${field}\n  render() { return ${list(on)}; }\n}`;
+  const inVue = (method) => `<template><ul @click="on"><li><span>x</span><button type="button">y</button></li></ul></template>\n<script>\nexport default { methods: { ${method} } };\n</script>`;
+  [
+    ["-", "tsx", inClass(`on = (e) => ${body};`)],
+    ["-", "tsx", inClass(`private on: React.MouseEventHandler = (e) => ${body};`)],
+    ["-", "tsx", inClass(`on = function (e) ${body};`)],
+    ["-", "tsx", inClass(`on(e) ${body}`)],
+    ["+", "tsx", inClass(`on = (e) => ${body};`, "on")],
+    ["+", "tsx", inClass(`on = (e) => { go(); };`)],
+    ["-", "tsx", `const on = function (e) ${body};\nexport const A = () => ${list("on")};`],
+    ["-", "tsx", `export const A = () => {\n  const on = useCallback(function (e) ${body}, []);\n  return ${list("on")};\n};`],
+    ["+", "tsx", `export const A = ({\n  on = (e) => ${body}\n}) => ${list("on")};`],
+    ["+", "tsx", `const api = { on: function (e) ${body} };\nexport const A = ({ on }) => ${list("on")};`],
+    ["-", "vue", inVue(`on: function (e) ${body}`)],
+    ["-", "vue", inVue(`on(e) ${body}`)],
+    ["+", "vue", inVue("on: function (e) { go(); }")],
+  ].forEach(([sign, ext, source], i) => add(`handler-at-${i}.${ext}`, `${sign}${CLICK}`, source));
+}
+// How each engine changes a condition (`!`), and what looks like it.
+{
+  const X = '<p id="r">1</p>';
+  const Y = '<p id="r">2</p>';
+  const ENGINE = {
+    jstl: (m) => `<c:if test="\${a}">${X}</c:if>${m}<c:if test="\${!a}">${Y}</c:if>`,
+    "jstl-in": (m) => `<c:if test="\${a}">${X}${m}</c:if><c:if test="\${!a}">${Y}</c:if>`,
+    razor: (m) => `@if (a) {\n${X}\n}\n${m}\n@if (!a) {\n${Y}\n}`,
+    "razor-in": (m) => `@if (a) {\n${X}\n${m}\n}\n@if (!a) {\n${Y}\n}`,
+    blade: (m) => `@if($a)\n${X}\n@endif\n${m}\n@if(!$a)\n${Y}\n@endif`,
+    smarty: (m) => `{if $a}${X}{/if}${m}{if !$a}${Y}{/if}`,
+    ftl: (m) => `<#if a>${X}</#if>${m}<#if !a>${Y}</#if>`,
+    hugo: (m) => `{{ if .Scratch.Get "a" }}${X}{{ end }}${m}{{ if not (.Scratch.Get "a") }}${Y}{{ end }}`,
+    handlebars: (m) => `{{#if a}}${X}{{/if}}${m}{{#unless a}}${Y}{{/unless}}`,
+    erb: (m) => `<% if a %>${X}<% end %>${m}<% unless a %>${Y}<% end %>`,
+  };
+  const CHANGES = {
+    jstl: ["", "<c:out value='${a}'/>", "<c:url value='/x' var='u'/>", "<c:forEach items='${a}' var='b'>x</c:forEach>", "<c:set var='b' value='${a > 1}'/>", "!<c:set var='a' value='1'/>", '!<c:set var="a" value="${b > 1}"/>', "!<c:remove var='a'/>", "!<c:forEach items='${l}' var='a'>x</c:forEach>", "!<fmt:message key='x' var='a'/>", "!<s:set name='a'>1</s:set>", "!<% a = 1; %>"],
+    "jstl-in": ["", "!<c:set var='a' value='1'/>"],
+    razor: ["", "<b>a &nbsp;</b>", "@a", "@Html.Raw(b)", "@foreach (var i in a) { <b>x</b> }", "!@{ a = 1; }", "!@Foo(a)", "!@foreach (var a in l) { <b>x</b> }", "!@for (a = 0; b; c) { <b>x</b> }"],
+    "razor-in": ["", "b = 1;", "<b title='a;'>x</b>", "!a = false;", "!a++;", "!Toggle(ref a);", "!<b>x</b> a = 1;", "!a =\n 1;", "!b = 1; a = 2;"],
+    blade: ["", "{{ $a }}", "@json($b)", "@foreach($a as $b)\nx\n@endforeach", "@while($a)\nx\n@endwhile", "!@set($a, 1)", "!@foreach($l as $a)\nx\n@endforeach", "!@foreach($l as $k => $a)\nx\n@endforeach", "!@for($a = 0; $a < 3; $a++)\nx\n@endfor", "!<?php $a = 1; ?>"],
+    smarty: ["", "{$a}", "{foreach from=$a item=b}x{/foreach}", "{foreach $a as $b}x{/foreach}", "!{capture name='x' assign='a'}x{/capture}", "!{include file='x' assign='a'}", "!{foreach $l as $a}x{/foreach}", "!{foreach from=$l key=a item=b}x{/foreach}", "!{counter assign=a}", "!{for $a=1 to 3}x{/for}"],
+    ftl: ["", "${a}", "<#list a as b>x</#list>", "!<#assign a>x</#assign>", "!<#global a=1>", "!<#assign b=1 a=2>"],
+    hugo: ["", '!{{ .Scratch.Set "a" 1 }}', '!{{ .Scratch.Add "a" 1 }}'],
+    handlebars: ["", "{{a}}", "{{t 'x'}}", '!{{assign "a" 1}}', "!{{set 'a' 1}}"],
+    erb: ["", "<%= a %>", "!<% for a in l %>x<% end %>", "!<% while a = f %>x<% end %>", "!<% b.each { |x| a = x } %>"],
+  };
+  for (const [name, list] of Object.entries(CHANGES)) list.forEach((m, i) => html(`change-${name}-${i}`, `${m[0] === "!" ? "+" : "-"}${ID}`, ENGINE[name](m.replace(/^!/, ""))));
+  ["{{#items}}|{{/items}}", "{{#a.b}}|{{/a.b}}", "{{#each l}}|{{/each}}"].forEach((loop, i) => {
+    html(`section-loop-${i}`, `+${ID}`, loop.replace("|", `{{#u}}${X}{{/u}}{{^u}}${Y}{{/u}}`));
+    html(`section-loop-else-${i}`, `+${ID}`, loop.replace("|", `{{#if u}}${X}{{else}}${Y}{{/if}}`));
+  });
+  html("section-branches", `-${ID}`, `{{#u}}${X}{{/u}}{{^u}}${Y}{{/u}}`);
+  html("section-name", `-${ID}`, `{{#section "content"}}{{#if u}}${X}{{else}}${Y}{{/if}}{{/section}}`);
+  ["c:forEach", "c:forTokens", "s:iterator", "ui:repeat"].forEach((tag) => html(`loop-${tag.replace(":", "-")}`, `+${ID}`, `<${tag} items="\${l}" var="i"><c:choose><c:when test="\${i}">${X}</c:when><c:otherwise>${Y}</c:otherwise></c:choose></${tag}>`));
+}
+// A combobox that does not name its list has the next one; the other list of the file needs its own focus and keys.
+tsx("option-other-list", `+${CLICK_KEY}`, 'return <div><input aria-label="a" aria-activedescendant={p.a} /><ul role="listbox"><li role="option">a</li></ul><ul role="listbox"><li role="option" onClick={p.go}>b</li></ul></div>;');
+tsx("option-next-list", `-${CLICK_KEY}`, 'return <div><input aria-label="a" aria-activedescendant={p.a} /><ul role="listbox"><li role="option" onClick={p.go}>a</li></ul><ul role="listbox"><li>b</li></ul></div>;');
+tsx("option-named-list", `-${CLICK_KEY}`, 'return <div><input aria-label="a" aria-controls={p.listId} aria-activedescendant={p.a} /><ul role="listbox"><li>b</li></ul><ul role="listbox" id={p.listId}><li role="option" onClick={p.go}>a</li></ul></div>;');
+tsx("option-list-in-branches", `-${CLICK_KEY}`, 'return <div><input aria-label="a" aria-activedescendant={p.a} />{p.x ? <ul role="listbox"><li>b</li></ul> : <ul role="listbox"><li role="option" onClick={p.go}>a</li></ul>}</div>;');
+tsx("option-list-before", `-${CLICK_KEY}`, 'return <div><ul role="listbox"><li role="option" onClick={p.go}>a</li></ul><input aria-label="a" aria-activedescendant={p.a} /></div>;');
+// An empty heading: the same attributes write a text into it.
+tsx("heading-i18n", "-a11y-heading-has-content", 'return <h2 data-i18n="a" />;');
+tsx("heading-id", "+a11y-heading-has-content", 'return <h2 id="a" />;');

@@ -50,27 +50,102 @@ Findings in Storybook stories and usage examples (`*.stories.*`, `*.story.*`, `*
 
 ### What the static accessibility rules take as given
 
-The static rules read one file at a time. When something is missing in the file, these are the only things that excuse it. Everything else is reported, also when a person can see that it is fine, and can be [waived](configuration.md).
+The static rules read one file at a time. When something is missing in the file, only what this section lists excuses it. Everything else is reported, also when a person can see that it is fine, and can be [waived](configuration.md). **A part of the page**, **HTML**, **a form control**, **a label** and **a text** mean the forms in [the table below](#the-forms), and no others. A component is also a custom element (`<x-hero>`), and, in a table, an `<svg>` or a `<label>`, any tag of a tag library (`<form:input>`).
 
-| Rules | What excuses the element | Where |
-|---|---|---|
-| `a11y-heading-order`, `a11y-document-title`, `a11y-landmark-main`, `a11y-table-headers`, `a11y-td-headers-attr`, `a11y-media-has-caption`, `a11y-role-img-name` (an `<svg>` without a `<title>`), `a11y-label` (a `<label>` without a control) | A component, a `<slot>`, or `{children}`, `{slots.name}`, `{@render name()}` and `{renderName()}` as the whole value | React, Vue, Svelte, Astro, Lit |
-| The same | `{% include %}`, `extends`, `block`, `embed`, `render`, `partial`, `component`, `slot`, `section`; `{{ include() }}`, `block()`, `component()`, `render()`, also with `\|raw` | Jinja, Django, Nunjucks, Twig, Liquid |
-| The same | `{{> name}}`, `{{yield}}`, `{{outlet}}`; `{{ template "name" }}`, `block "name"`, `partial "name"` | Handlebars, Mustache, Ember; Go, Hugo |
-| The same | `<%= render %>`, `yield`, `content_for`, `partial`; `<%- include() %>`; `<%@ include %>`, `<jsp:include>`, `<c:import>`, `<tiles:insertAttribute>` | ERB; EJS; JSP |
-| The same | `include`, `require`, `get_header()`, `get_footer()`, `get_sidebar()`, `get_template_part()`, `$view->render()`, `->include()`, `->partial()` | PHP |
-| The same | `@include()` and its variants, `@yield()`, `@extends()`, `@component()`, `@livewire()`, `{{ $slot }}`; `@RenderBody()`, `@RenderSection()`, `@RenderPage()`, `@Html.Partial()`, `@await Component.InvokeAsync()`, `<partial>`, `<vc:name>` | Blade; Razor |
-| The same | `{include file=…}`, `extends`, `block`; `<#include>`, `<#nested>`; `<!--#include -->`, `<!-- @include -->`, `@@include()` | Smarty; FreeMarker; server-side includes and build tools |
-| The same | `th:replace`, `th:insert`, `th:include`, `layout:decorate`, `layout:fragment`, `ng-include`, `ng-view`, `ui-view`, `w3-include-html`, and `hx-get` with `hx-trigger="load"` | Thymeleaf, AngularJS, htmx |
-| `a11y-label` (a `<label>` without a control) | Also `{% render_field %}`, `{{ form_widget() }}`, `Form::text()` and the other field helpers of Laravel, `f.text_field` and the other field helpers of Rails, `form_input()` of CodeIgniter, `$form->field()`, `@Html.TextBoxFor()` and the other field helpers of Razor | Server templates |
-| `a11y-table-headers`, `a11y-td-headers-attr`, `a11y-media-has-caption`, `a11y-role-img-name` (an `<svg>`), `a11y-label` | An attribute or tag that writes HTML into the element or an element in it (`v-html`, `x-html`, `innerHTML`, `dangerouslySetInnerHTML`, `th:utext`, `ng-bind-html`; `{@html}`), but not on a `<tbody>` | React, Vue, Svelte, Astro, Alpine, Thymeleaf, AngularJS |
-| `a11y-table-headers`, `a11y-td-headers-attr` | A value directly in `<table>`, `<thead>` or `<tr>` (`<tr>{cells}</tr>`); a call for a text such as `{t("x")}` is none | React, Astro, Lit |
-| `a11y-label` (a `<label>` without a control) | Any value that is not only a written text (`{field}`, `{t("x")}`) | React, Svelte, Astro, Lit |
-| `a11y-click-events-have-key-events` | A handler that starts with a test that the click came from a control of the element (`if (!event.target.closest("button")) return;`, `=== null`, `.matches()`, `.classList.contains()`, `.tagName`), or does nothing but `if (…) { … }` or `… && f()` with the opposite test, or only moves the focus to a field in the element. The handler is in the attribute or is a function of the same file; in Lit, it is in the template | All |
-| `a11y-no-duplicate-id`, `a11y-landmark-unique`, `a11y-heading-order` | Two branches that exclude each other, unless a statement between them mentions a name of the condition (a condition, a loop head and an output without a call do not count), or both are in one loop. A block that gets a value (`find_each do \|user\|`, `{{#list users}}`) is a loop | Server templates in `.html` |
-| `a11y-heading-order`, `a11y-landmark-unique` | The inside of a closed dialog (`aria-hidden="true"`) is not compared with the page | All |
+| Rules | What is missing | What excuses it | What does not |
+|---|---|---|---|
+| `a11y-heading-order` | A heading level between two headings | A part of the page, a component or a `<slot>` between the two | A component that brings no part of the page (the last two rows of the forms, and icons: `PlusIcon`, `IconPlus`, `SvgPlus`), unless `as`, `component`, `is` or `tag` is an expression or a heading (`as="h2"`), or a box gets a title (`<Container title="Plans">`). A component declared at the top level of the same file that shows no heading and no other content. What is in a text element such as `<p>`, `<span>` or `<button>` |
+| `a11y-landmark-main` | `<main>` | The same as for a heading, in the `<body>` of an HTML file; an empty element with an `id`, `%sveltekit.body%` or `{{ APP }}`, when the `<body>` has nothing else but empty elements and scripts; a file without `</body>` and `</html>` that leaves a `<div>`, `<section>` or `<article>` open. In React, Svelte and Astro any component, `<slot>` or `{…}` in the `<body>` | What is in a `<header>`, `<footer>`, `<nav>`, `<aside>`, a link, a list item or a table cell of an HTML file |
+| `a11y-document-title` | `<title>` | A part of the page or a component in the `<head>`, or on the `<head>` or `<html>` itself; `%sveltekit.head%`, `{{ HEAD }}`; in React, Svelte and Astro also a `{…}` or a `<slot>` in the `<head>`; in Next.js `export const metadata` with a `title`, or `generateMetadata` | What is in a `<style>`, `<noscript>` or `<template>` |
+| `a11y-table-headers`, `a11y-td-headers-attr` | A header cell | A part of the page, HTML, any component or a `<slot>` in the table; in React, Astro and Lit also a `{…}` directly in `<table>`, `<thead>` or `<tr>`; in React, Svelte and Astro any `{…}` in the `<thead>` | What is in a cell, a `<caption>` or a `<colgroup>`. HTML, or an attribute that fills the element, in a `<tbody>` or `<tfoot>` or in a row that is not the first of the table or in a `<thead>`. A text: `{t("x")}`, `{rows.length}` |
+| `a11y-media-has-caption` | `<track>` | A part of the page, HTML, any component or a `<slot>` in the `<video>` | What is in a `<p>`, `<a>`, `<span>`, `<div>` or a tag of a tag library (`<c:out>`) |
+| `a11y-role-img-name` | `<title>` of an `<svg>` | A part of the page, HTML or any component in the `<svg>` | |
+| `a11y-label` | The control in a `<label>` | A part of the page, HTML, a form control, any component or a `<slot>` in the `<label>`; in React, Svelte and Astro any `{…}` that is not only a written text (`{"*"}`, `{required && "*"}`); in Lit any `${…}` | An output of a server template or of Vue: `{{ x }}` |
+| `a11y-label`, `a11y-select-name` | The label of a control | See [the label of a control](#the-label-of-a-control) | |
+| `a11y-button-name`, `a11y-link-name`, `a11y-heading-has-content` | A name | Any output, include, call or statement that writes; a part of the page, HTML or a text; a `ref`; `{...props}`; a component that is no icon; an icon with a name (`<PlusIcon title="Add">`); for a heading also any component, a `contenteditable`, an image without an `alt` (`a11y-image-alt` reports it), and, but not in React, an `id`, a `data-*` or an `hx-*` attribute on it | A comment, a condition or a loop without content, in a button or a link `<PlusIcon />` |
+| `a11y-click-events-have-key-events` | A key handler | See [clicks for a control in the element](#clicks-for-a-control-in-the-element) | |
 
-An output such as `{{ title }}`, `{!! $html !!}`, `<%= t("x") %>` or `{{ x \| safe }}`, a condition and any other call or directive give a button, a link or a heading its text, but stand for none of the missing things above. What is in a table cell or a `<caption>` cannot be the header row, and what is in a `<p>`, `<a>`, `<span>` or `<div>` of a `<video>` cannot be its track.
+#### The label of a control
+
+- **`<label for>` and `id`.** In a server template the two values have to be the same text; blanks do not count: `for="mail-{{ s.id }}"` is the label of `id="mail-{{s.id}}"`, and not of `id="name-{{ s.id }}"` or `id="{{ x }}"`. In a component, two expressions that are written in another way can be one id (`htmlFor={id}` and `id={props.id}`), unless the text at their start or end differs: `name-${i}` and `email-${i}`. For `th:field="*{a.b}"`, the `for` has to end with that field, or a `th:for` has to name it.
+- **`<Label htmlFor="a" />` without content** names nothing, in any framework.
+- **A label beside a control with an `id`**, in the same element, or in the row around an element that has only this control: a label of the forms, `<slot name="label">`, `{renderLabel()}` or `{@render label()}`. When it names a field (`{{ form.email.label_tag }}`), it is the label only of the control with that `id` or `name`. `{label}` is a text.
+- **A field component around the control**, such as `<FormField>` or `<Form.Item>`, with a `label`, or with a label component in it.
+
+#### Clicks for a control in the element
+
+A click handler needs no key handler when it does nothing unless the click came from a control in the element. It starts with that test (`if (!event.target.closest("button")) return;`, also `=== null`, `.matches()`, `.classList.contains()` or `.tagName`), or it is only `if (…) { … }` or `… && f()` with the opposite test. A handler that only moves the focus to a field in the element needs none either.
+
+The handler is written in the attribute, or is one function of the same file: `function on(e) {}`, `const on = (e) => {}` or `= function (e) {}`, also in `useCallback`; in a Vue component also a method `on(e) {}` or `on: function (e) {}`; in a React class, with `onClick={this.on}`, a method or a class field `on = (e) => {}`. A method of a Lit class (`@click=${this.on}`), a function that is imported and one that comes as a prop are not read, so the click is reported.
+
+An option, a tree item, a row or a grid cell needs no key handler when another element has the focus and tells the active item with `aria-activedescendant`: the list around it, or a field whose `aria-controls` or `aria-owns` names that list. A field that names none answers for the next list in the file, or for the last one when none follows. When the item has no list around it in the file, one such field in the file is enough. A list with the props of a library (`{...getMenuProps()}`) has the keys too.
+
+#### Branches, ids and dialogs
+
+- In a server template, two elements are never on the page together (`a11y-no-duplicate-id`, `a11y-landmark-unique`, `a11y-heading-order`) when their conditions exclude each other. That ends when a statement between the two conditions has a name of them and can change it: an assignment (`{% set a = 1 %}`, `@{ a = 1; }`), a call that gets the name, a loop that declares it, or a tag of a tag library that sets it (`<c:set var="a">`). An output without a call, a condition, and a loop over the value do not count. Two branches in one loop are both on the page. A block or a section with a value (`find_each do |user|`, `{{#list users}}`, `{{#items}}`) is a loop.
+- The inside of a closed dialog (`aria-hidden="true"`) is not compared with the page (`a11y-heading-order`, `a11y-landmark-unique`).
+
+#### The forms
+
+`NAME` stands for each name in the last column, and `*` for a word (after `render`, with a capital letter). An attribute counts only with a value, and it fills its own element. `hx-get` counts only with `hx-trigger="load"`, with nothing after `load` but `once` and `delay:`, and when the content goes into the element itself. Other template tags, such as `{{ title }}`, `{!! $html !!}`, `<%= t("x") %>` and `{{ x | safe }}`, can give a button, a link or a heading its name, and are nothing else.
+
+| Brings | Where | Form | NAME |
+|---|---|---|---|
+| A part of the page | React, Astro, Lit | `{NAME}` | `children`, `slot`, `slots`, `slots.*`, `slots.*()`, `render()`, `render*()` |
+| A part of the page | Svelte | `{@NAME a()}` | `render` |
+| A part of the page | Django, Jinja, Liquid, Nunjucks, Twig | `{% NAME "a" %}` | `block`, `component`, `embed`, `extends`, `include`, `partial`, `render`, `section`, `slot` |
+| A part of the page | Twig | `{{ NAME("a") }}` | `block`, `component`, `include`, `render` |
+| A part of the page | Twig | `{{ NAME("a")\|raw }}` | `block`, `component`, `include`, `render` |
+| A part of the page | Handlebars, Mustache | `{{NAME a}}` | `>`, `#>` |
+| A part of the page | Ember, Handlebars; Blade | `{{ NAME }}` | `yield`, `outlet`, `$slot` |
+| A part of the page | Go, Hugo | `{{ NAME "a" . }}` | `block`, `partial`, `template` |
+| A part of the page | ERB | `<%= NAME "a" %>` | `content_for`, `partial`, `render`, `yield` |
+| A part of the page | EJS | `<%- NAME("a") %>` | `include` |
+| A part of the page | EJS | `<%- await NAME("a") %>` | `include` |
+| A part of the page | JSP | `<%@ NAME file="a" %>` | `include` |
+| A part of the page | PHP | `<?php NAME "a.php"; ?>` | `include`, `include_once`, `require`, `require_once` |
+| A part of the page | WordPress | `<?php NAME(); ?>` | `get_footer`, `get_header`, `get_sidebar`, `get_template_part` |
+| A part of the page | PHP | `<?= $view->NAME("a") ?>` | `include`, `partial`, `render` |
+| A part of the page | Blade | `@NAME("a")` | `component`, `extends`, `include`, `includeFirst`, `includeIf`, `includeUnless`, `includeWhen`, `livewire`, `yield` |
+| A part of the page | Razor | `@NAME("a")` | `Html.Partial`, `RenderBody`, `RenderPage`, `RenderSection` |
+| A part of the page | Razor | `@await NAME("a")` | `Component.InvokeAsync`, `Html.PartialAsync`, `RenderSectionAsync` |
+| A part of the page | gulp-file-include | `@@NAME("a")` | `include` |
+| A part of the page | Smarty | `{NAME file="a"}` | `block`, `extends`, `include` |
+| A part of the page | FreeMarker | `<#NAME "a">` | `include`, `nested` |
+| A part of the page | JSP, Tiles, JSF, ESI | `<NAME a="b"/>` | `c:import`, `esi:include`, `jsp:include`, `tiles:insertAttribute`, `tiles:insertDefinition`, `tiles:insertTemplate`, `ui:include`, `ui:insert` |
+| A part of the page | Razor | `<NAME name="a" />` | `partial`, `vc:*` |
+| A part of the page | Server-side includes and build tools | `<!--NAME "a.html"-->` | `#include`, `@extends`, `@include`, `@partial`, `TMPL_INCLUDE`, `include`, `partial` |
+| A part of the page | Build tools | `<!--NAME:a.html-->` | `include`, `partial` |
+| A part of the page | Vite | `<!--NAME-->` | `app-head`, `app-html`, `ssr-outlet` |
+| A part of the page | Thymeleaf | `<div NAME="a">` | `data-layout-decorate`, `data-layout-fragment`, `data-th-include`, `data-th-insert`, `data-th-replace`, `layout:decorate`, `layout:fragment`, `th:include`, `th:insert`, `th:replace` |
+| A part of the page | AngularJS, W3.JS | `<div NAME="a">` | `data-ng-include`, `ng-include`, `w3-include-html` |
+| A part of the page | AngularJS | `<div NAME>` | `data-ng-view`, `ng-view`, `ui-view` |
+| A part of the page | htmx | `<div NAME="a" hx-trigger="load">` | `data-hx-get`, `hx-get` |
+| HTML | Vue; Alpine; React; Angular; Lit | `<div NAME="a">` | `v-html`, `x-html`, `children`, `dangerouslySetInnerHTML`, `innerHTML` |
+| HTML | Thymeleaf, AngularJS | `<div NAME="a">` | `data-ng-bind-html`, `data-th-utext`, `ng-bind-html`, `th:utext` |
+| HTML | Svelte | `{@NAME a}` | `html` |
+| A text | Vue; Alpine; DOM properties | `<div NAME="a">` | `v-text`, `v-t`, `x-text`, `innerText`, `textContent` |
+| A text | i18next, Fluent | `<div NAME="a">` | `data-i18n`, `data-i18n-aria-label`, `data-i18n-html`, `data-i18n-key`, `data-i18n-text`, `data-i18n-title`, `data-l10n-id` |
+| A form control | Django (widget tweaks) | `{% NAME form.a %}` | `render_field` |
+| A form control | Twig | `{{ NAME(form.a) }}` | `form_widget` |
+| A form control | Laravel | `{{ NAME("a") }}` | `Form::checkbox`, `Form::color`, `Form::date`, `Form::datetime`, `Form::datetimeLocal`, `Form::email`, `Form::file`, `Form::input`, `Form::month`, `Form::number`, `Form::password`, `Form::radio`, `Form::range`, `Form::search`, `Form::select`, `Form::selectMonth`, `Form::selectRange`, `Form::selectYear`, `Form::tel`, `Form::text`, `Form::textarea`, `Form::time`, `Form::url`, `Form::week` |
+| A form control | Laravel | `{!! NAME("a") !!}` | `Form::checkbox`, `Form::color`, `Form::date`, `Form::datetime`, `Form::datetimeLocal`, `Form::email`, `Form::file`, `Form::input`, `Form::month`, `Form::number`, `Form::password`, `Form::radio`, `Form::range`, `Form::search`, `Form::select`, `Form::selectMonth`, `Form::selectRange`, `Form::selectYear`, `Form::tel`, `Form::text`, `Form::textarea`, `Form::time`, `Form::url`, `Form::week` |
+| A form control | Rails | `<%= f.NAME :a %>` | `check_box`, `checkbox`, `collection_check_boxes`, `collection_checkboxes`, `collection_radio_buttons`, `collection_select`, `color_field`, `date_field`, `date_select`, `datetime_field`, `datetime_local_field`, `datetime_select`, `email_field`, `file_field`, `grouped_collection_select`, `month_field`, `number_field`, `password_field`, `phone_field`, `radio_button`, `range_field`, `rich_text_area`, `rich_textarea`, `search_field`, `select`, `telephone_field`, `text_area`, `text_field`, `textarea`, `time_field`, `time_select`, `time_zone_select`, `url_field`, `week_field`, `weekday_select` |
+| A form control | Rails | `<%= NAME :a, :b %>` | `check_box`, `checkbox`, `collection_check_boxes`, `collection_checkboxes`, `collection_radio_buttons`, `collection_select`, `color_field`, `date_field`, `date_select`, `datetime_field`, `datetime_local_field`, `datetime_select`, `email_field`, `file_field`, `grouped_collection_select`, `month_field`, `number_field`, `password_field`, `phone_field`, `radio_button`, `range_field`, `rich_text_area`, `rich_textarea`, `search_field`, `select`, `telephone_field`, `text_area`, `text_field`, `textarea`, `time_field`, `time_select`, `time_zone_select`, `url_field`, `week_field`, `weekday_select`, `check_box_tag`, `checkbox_tag`, `color_field_tag`, `date_field_tag`, `datetime_field_tag`, `datetime_local_field_tag`, `email_field_tag`, `file_field_tag`, `month_field_tag`, `number_field_tag`, `password_field_tag`, `phone_field_tag`, `radio_button_tag`, `range_field_tag`, `search_field_tag`, `select_tag`, `telephone_field_tag`, `text_area_tag`, `text_field_tag`, `textarea_tag`, `time_field_tag`, `url_field_tag`, `week_field_tag`, `select_date`, `select_datetime`, `select_day`, `select_hour`, `select_minute`, `select_month`, `select_second`, `select_time`, `select_year` |
+| A form control | Razor | `@NAME("a")` | `Html.CheckBox`, `Html.CheckBoxFor`, `Html.DropDownList`, `Html.DropDownListFor`, `Html.Editor`, `Html.EditorFor`, `Html.EnumDropDownListFor`, `Html.ListBox`, `Html.ListBoxFor`, `Html.Password`, `Html.PasswordFor`, `Html.RadioButton`, `Html.RadioButtonFor`, `Html.TextArea`, `Html.TextAreaFor`, `Html.TextBox`, `Html.TextBoxFor` |
+| A form control | CodeIgniter | `<?= NAME("a") ?>` | `form_checkbox`, `form_dropdown`, `form_input`, `form_multiselect`, `form_password`, `form_radio`, `form_textarea`, `form_upload` |
+| A label | Django | `{{ form.a.NAME }}` | `label_tag` |
+| A label | Django, Jinja, Liquid, Nunjucks, Twig | `{% NAME "a/label.html" %}` | `include` |
+| A label | Twig | `{{ NAME(form.a) }}` | `form_label` |
+| A label | Laravel | `{{ NAME("a") }}` | `Form::label` |
+| A label | Laravel | `{!! NAME("a") !!}` | `Form::label` |
+| A label | Rails | `<%= f.NAME :a %>` | `label` |
+| A label | Rails | `<%= NAME :a %>` | `label`, `label_tag` |
+| A label | Razor | `@NAME("a")` | `Html.Label`, `Html.LabelFor` |
+| A label | Yii | `<?= $form->NAME($model, "a") ?>` | `label` |
+| A label | CodeIgniter | `<?= NAME("A", "a") ?>` | `form_label` |
+| No part of the page | Name of a component; `motion.h1` to `motion.h6` are headings | `<NAME />` | `*Provider`, `Box`, `Center`, `Col`, `Column`, `Container`, `Flex`, `Fragment`, `Grid`, `HStack`, `KeepAlive`, `Profiler`, `React.Fragment`, `React.Profiler`, `React.StrictMode`, `React.Suspense`, `Row`, `Stack`, `StrictMode`, `Suspense`, `Teleport`, `Transition`, `TransitionGroup`, `VStack`, `animated.*`, `chakra.*`, `keep-alive`, `m.*`, `motion.*`, `ng-container`, `ng-template`, `transition-group` |
+| No part of the page | Last word of the name of a component | `<NAME />` | `Avatar`, `Badge`, `Button`, `Checkbox`, `Chip`, `Divider`, `Image`, `Img`, `Input`, `Label`, `Link`, `Loader`, `Picture`, `Select`, `Separator`, `Skeleton`, `Spacer`, `Spinner`, `Switch`, `Textarea`, `FormattedMessage`, `Trans`, `Translation`, `i18n-t` |
 
 ## 4. Four-vertex design system triangulation
 

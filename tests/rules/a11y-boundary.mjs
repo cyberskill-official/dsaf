@@ -5,6 +5,8 @@
  *
  * Each case: [file name, rule that must report, source].
  */
+import { GIVEN } from "../../skill/scripts/lib/a11y-given.mjs";
+
 let seed = 20261;
 const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
 const pick = (list) => list[random(list.length)];
@@ -65,6 +67,38 @@ for (const code of some(200, VALUES)) {
   boundary.push(["a.svelte", "a11y-heading-order", `<main><h1>a</h1><div>{@html ${code}}</div><h4>b</h4></main>\n`]);
 }
 
+// Each name of lib/a11y-given.mjs with a letter more, at its start or end, and attributes that look like the ones that fill an element.
+for (const { gives, form, names, value, element } of GIVEN) {
+  if (gives === "text" || gives === "nothing") continue;
+  for (const name of names) {
+    if (name.includes("*") || /^[>#$]/.test(name)) continue;
+    const word = name.replace(/[()]/g, "");
+    const near = value ? `${word}z${name.endsWith(")") ? "()" : ""}` : pick([() => `${word}z`, () => word.replace(/([\w-]+)$/, "z$1")])();
+    const out = form.replace("NAME", near);
+    if (value) boundary.push(["a.tsx", "a11y-heading-order", `export const A = (p) => <main><h1>a</h1><div>${out}</div><h4>b</h4></main>;\n`]);
+    // Another tag of a tag library is a component in a label and a table: `<form:input>`.
+    else for (const rule of element ? ["a11y-heading-order"] : ["a11y-heading-order", "a11y-label", "a11y-table-headers"]) boundary.push(["a.html", rule, `${PLACES[rule](out.startsWith("<div") ? `${out}</div>` : out)}\n`]);
+  }
+}
+const TRIGGER = () => pick(["click", "revealed", "every 2s", "intersect", "load, click", "load from:body", "load[a]", "loaded", "keyup changed delay:1s", "sse:a", "submit"]);
+const ATTR = () =>
+  pick([
+    () => `hx-get="/a" hx-trigger="${TRIGGER()}"`,
+    () => 'hx-get="/a"',
+    () => `hx-${pick(["post", "put", "boost", "swap", "vals"])}="/a" hx-trigger="load"`,
+    () => `data-${pick(["src", "load", "remote", "url", "include", "content", "page", "view"])}="${pick(["a.html", "/a", "a.php"])}"`,
+    () => `${pick(["include", "src", "href", "load", "th:object", "th:with", "ng-model", "ng-init", "x-data"])}="a.html"`,
+    () => `${pick(["th:replace", "th:insert", "ng-include", "layout:fragment", "w3-include-html"])}=""`,
+  ])();
+for (const attr of some(120, ATTR)) {
+  boundary.push(["a.html", "a11y-heading-order", `<main><h1>a</h1><div ${attr}></div><h4>b</h4></main>\n`]);
+  boundary.push(["a.html", "a11y-table-headers", `<table><thead ${attr}></thead><tr><td>1</td><td>2</td></tr></table>\n`]);
+  boundary.push(["a.html", "a11y-button-name", `<button type="button" ${attr}><i class="x"></i></button>\n`]);
+}
+// A label whose `for` is another text than the id.
+const ID = () => pick([() => `${pick(["a", "b"])}-{{ ${value(2)} }}`, () => `{{ ${value(2)} }}`, () => `<?= $${pick(NAMES)} ?>`, () => `${pick(["a", "b"])}<%= ${pick(NAMES)} %>`])().replaceAll('"', "'");
+for (const [a, b] of some(200, () => [ID(), ID()])) if (a.replace(/\s/g, "") !== b.replace(/\s/g, "")) boundary.push(["a.html", "a11y-label", `<p><label for="${a}">a</label><input type="text" id="${b}"></p>\n`]);
+
 // Clicks: a test on the target with an operator, a comparison or a statement that makes it another one.
 const T = () => pick(["e.target", "(e.target as HTMLElement)", "e.target!"]);
 const FIND = () => `${T()}.closest("button")`;
@@ -93,6 +127,8 @@ const TWO = '<p id="r">2</p>';
 const between = {
   php: [(s) => `<?php if ($a): ?>${ONE}<?php endif; ${s}; if (!$a): ?>${TWO}<?php endif; ?>`, () => pick([() => `$a ${pick(["=", "+=", ".=", "??=", "-=", "*="])} ${value()}`, () => pick(["$a++", "--$a", "$a[] = 1", "[$a, $b] = $c", "list($b, $a) = $c", "foreach ($c as $a) { }", "$b = &$a"]), () => `${pick(NAMES)}(${value()}, $a)`, () => `$a->${pick(NAMES)}(${value()})`, () => `$b = ${pick(NAMES)}($a)`])()],
   ejs: [(s) => `<% if (a) { %>${ONE}<% } ${s}; if (!a) { %>${TWO}<% } %>`, () => pick([() => `a ${pick(["=", "+=", "||=", "??=", "-="])} ${value()}`, () => pick(["a++", "--a", "[a, b] = c", "({ a } = c)", "var a = 1"]), () => `${pick(NAMES)}(${value()}, a)`, () => `a.${pick(NAMES)}(${value()})`])()],
+  jstl: [(s) => `<c:if test="\${a}">${ONE}${s}</c:if><c:if test="\${!a}">${TWO}</c:if>`, () => pick([() => `<c:set var="a" value="${pick(["1", "${b > 1}", "${a}"])}"/>`, () => `<${pick(["c:remove", "c:catch", "fmt:message", "x:parse", "s:set"])} ${pick(["var", "name"])}='a'/>`, () => `<c:import url="${pick(["/x", "a.jsp"])}" var="a"/>`])()],
+  razor: [(s) => `@if (a) {\n${ONE}\n${s}\n}\n@if (!a) {\n${TWO}\n}`, () => pick([() => `a ${pick(["=", "+=", "??=", "-="])} ${pick(NAMES)};`, () => pick(["a++;", "--a;", "Toggle(ref a);", "a.Clear();", "var b = a;", "<b>x</b> a = 1;"]), () => `@{ a = ${pick(NAMES)}; }`])()],
   jinja: [(s) => `{% if a %}${ONE}{% endif %}${s}{% if not a %}${TWO}{% endif %}`, () => pick([() => `{% ${pick(["set", "assign"])} a = ${value()} %}`, () => `{% ${pick(NAMES)} a %}`, () => `{% ${pick(NAMES)} ${value()} as a %}`, () => `{{ a.${pick(["pop", "append", "update"])}(${value()}) }}`, () => `{% do a.append(${value()}) %}`])()],
 };
 for (const [form, make] of Object.values(between)) for (const code of some(80, make)) boundary.push(["a.html", "a11y-no-duplicate-id", `${form(code)}\n`]);

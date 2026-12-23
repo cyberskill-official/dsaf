@@ -42,6 +42,7 @@ import { basename, dirname, extname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { boundary } from "./a11y-boundary.mjs";
+import { docsTable, given } from "./a11y-given.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
 
 process.env.DSAF_PROFILE = "strict";
@@ -199,15 +200,26 @@ for (const rule of ruleDirs) {
   }
 }
 
-test("a11y-table.mjs: every template engine, statement form and place, and every value of a return", () => {
+const wrongCases = (cases) => {
   const wrong = [];
-  for (const [name, expected, source] of a11yTable) {
+  for (const [name, expected, source] of cases) {
     const got = new Set(scanUiContent(source, name, { tier: "all" }).active.map((f) => f.ruleId.replace(/^dsaf\//, "")));
     if ([...got].some((id) => id.startsWith("a11y-"))) got.add("a11y");
     for (const e of expected.split(" ")) if (got.has(e.slice(1)) !== (e[0] === "+")) wrong.push(`${name}: expected ${e}\n${source}`);
   }
+  return wrong;
+};
+test("a11y-table.mjs: every template engine, statement form and place, and every value of a return", () => {
   assert.ok(a11yTable.length > 1000);
-  assert.deepEqual(wrong, []);
+  assert.deepEqual(wrongCases(a11yTable), []);
+});
+
+test("a11y-given.mjs: the forms in the code are the table of docs/concepts.md, and each counts only where it can", () => {
+  const docs = readFileSync(join(HERE, "../../docs/concepts.md"), "utf8");
+  const from = docs.indexOf("| Brings | Where | Form | NAME |");
+  assert.equal(docs.slice(from, docs.indexOf("\n\n", from)), docsTable(), "node tests/rules/a11y-given.mjs prints the table");
+  assert.ok(given.length > 4000);
+  assert.deepEqual(wrongCases(given), []);
 });
 
 test("a11y-boundary.mjs: what is next to an exemption is reported, as 6a797cd reports it", () => {

@@ -1,8 +1,9 @@
 /** dsaf/a11y-heading-has-content: a heading must have text or an accessible name (WCAG 1.3.1, 2.4.6). */
 import { attrHasValue, attrIsTrue, attrValue, defineRule } from "../rule-api.mjs";
+import { givenAttr } from "../lib/a11y-given.mjs";
 
-// Attributes that fill an element's content at runtime: framework raw-HTML / text bindings and a JSX `children` prop.
-const CONTENT_ATTR_RE = /^(?:dangerouslysetinnerhtml|innerhtml|innertext|textcontent|children|v-html|v-text|v-t|x-html|x-text|\[[^\]]+\])$/;
+// Attributes that fill an element's content at runtime, and an Angular binding of an unknown property.
+const isContentAttr = (name) => Boolean(givenAttr("html", name) || givenAttr("text", name)) || name[0] === "[";
 // In plain HTML, Vue and Svelte templates, an `id`, `data-*` or htmx attribute marks an element that script fills in.
 const SCRIPT_TARGET_ATTR_RE = /^(?:id|data-[\w-]*|hx-[\w-]*)$/;
 // In any file, an element handle (JSX `ref`, Vue `ref`/`:ref`, Svelte `bind:this`) or `contenteditable` means content
@@ -24,7 +25,7 @@ function hasNamedDescendant(node, context) {
     const ch = stack.pop();
     if ((ch.isNative && attrIsTrue(ch.byBase.get("aria-hidden"))) || ch.notRendered) continue;
     if (ch.hasSpread) return true;
-    if ([...ch.byBase.keys()].some((k) => CONTENT_ATTR_RE.test(k))) return true;
+    if ([...ch.byBase.keys()].some(isContentAttr)) return true;
     if (attrHasValue(ch.byBase.get("aria-label")) || attrHasValue(ch.byBase.get("aria-labelledby")) || attrHasValue(ch.byBase.get("title"))) return true;
     if (ch.tag === "img" || (ch.tag === "input" && (attrValue(ch.byBase.get("type")) || "").toLowerCase() === "image")) {
       const role = firstRole(ch);
@@ -70,7 +71,7 @@ export default defineRule({
         if (byBase.get("aria-hidden")?.isDynamic) return;
         if (attrHasValue(byBase.get("aria-label")) || attrHasValue(byBase.get("aria-labelledby")) || attrHasValue(byBase.get("title"))) return;
         const names = [...byBase.keys()];
-        if (names.some((k) => CONTENT_ATTR_RE.test(k) || RUNTIME_FILLED_ATTR_RE.test(k))) return;
+        if (names.some((k) => isContentAttr(k) || RUNTIME_FILLED_ATTR_RE.test(k))) return;
         if (markupTemplate && names.some((k) => SCRIPT_TARGET_ATTR_RE.test(k))) return;
         if (context.hasTextContent(node) || context.hasOpenContent(node) || hasNamedDescendant(node, context)) return;
         const label = isHeadingTag ? `<${node.tag}>` : `<${node.tag} role="heading">`;
