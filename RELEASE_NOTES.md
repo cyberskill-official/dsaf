@@ -98,9 +98,11 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-unguarded-ime-keydown` also reads key modifiers on text fields: `@keydown.enter`, `x-on:keydown.enter` and `(keydown.enter)`.
 - A Vue file with `<template lang="pug">` is listed as not analysed (`unsupported-template-language`); its script and styles are still checked. With `--fail-on-unanalysed` it fails the run.
 - The conditions of a template engine inside a `<style>` block are read, and each branch is judged on its own. A custom `token` rule reports every retired token of a value, not only the first.
-- `dsaf fix` leaves a color alone when a browser may drop its declaration (vendor gradients, old gradient syntax, `\9` hacks) or when the block sets the property more than once. A token there would replace the fallback before it.
+- `dsaf fix` leaves a color alone when a browser may drop its declaration (vendor gradients, old gradient syntax, `\9` hacks, `outline: hidden <color>`) or when the block sets the property more than once. A token there would replace the fallback before it.
 - With `"locked": ["customRules"]`, a custom rule with the level `error` blocks under every profile, the default `wcag22-aa` included. Set it to `"warn"` in the `rules` of the locking config to keep it from blocking.
 - Equal ids in the branches of one condition inside a loop (`items.map((x) => (x.a ? <p id="a" /> : <b id="a" />))`) are reported as duplicates, because two turns of the loop can show both.
+- `dsaf fix` no longer uses a token that is defined only under a condition or in a loop of a template, component or stylesheet (`:root { {% if brand %}--brand: #05c;{% endif %} }`, `{dark && <style>…</style>}`, Svelte `{#if}`, a Less guard). When the condition was false, the color was lost.
+- `dsaf fix` lists `transition: all` and `transition-all` as manual when a duration, delay or easing has more than one value, also through a Tailwind class (`duration-[.2s,1s]`) or a custom property, and when the element has `transition-discrete`.
 
 ### Hardening and fixes
 
@@ -163,7 +165,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - The number of waivers that expire within 30 days, in `dsaf check` and `dsaf hook check`, no longer includes Floor waivers that the gate does not accept.
 - `dsaf inspect` gives no contrast number, but the reason, when the text is not painted in the computed color of its element: a `::first-line`, `::first-letter`, `::details-content` or `::highlight()` style, a placeholder in its own color, selected text, autofill, a link that the browser can paint as visited, forced colors, a date field with styled parts, or emoji. Before, it gave the contrast of the element's own color, which could pass although the visible text did not.
 - `dsaf/runtime-contrast` no longer reports an `h1`, or text over an image or gradient, that a `::first-line` paints in a readable color. Where a `::first-line` or `::first-letter` paints only a part of the text, or a background, the text is listed under `needsReview` with the reason.
-- `dsaf fix --apply` no longer loses the commas of a selector list when one rule gets both the hover guard and the focus ring (`.btn:hover, .btn:focus`); the rule matched nothing afterwards. The planned file is now compared with the original before it is written, and a file whose rules, selectors or declarations would change in any other way is left alone and listed.
+- `dsaf fix --apply` no longer loses the commas of a selector list when one rule gets both the hover guard and the focus ring (`.btn:hover, .btn:focus`); the rule matched nothing afterwards. The planned file is now compared with the original before it is written, and a file whose rules, selectors, declarations or attributes would change in any other way is left alone and listed.
 - With `--changed-lines` and a finding baseline together, a new copy of a known finding above the old one no longer passes. One accepted finding answers for one finding.
 - With `--changed-lines`, all findings are new when a link on the way to the target was added, changed or is not tracked by Git, junctions on Windows included. A new `@generated` marker no longer lowers the findings of its own file in a moved submodule or, on macOS, in a file with a decomposed name.
 - `--changed` and `--changed-lines` name files whose edits Git was told not to report (`assume-unchanged`, `skip-worktree`).
@@ -172,6 +174,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Files with one very long line are read in linear time: a minified script with 90,000 strings took over 11 seconds, more than the limit for one file.
 - `"locked": ["customRules"]` keeps the tier of custom rules in vendored and story files for every namespace. Before, it did so only for ids that start with `custom/`.
 - MCP results shorten the help text of custom rules in every namespace, not only `custom/`.
+- `dsaf fix` no longer turns `<input type=text autofocus/>` into `type=text/>`, which changed the type of the input.
+- `dsaf fix --apply` keeps the line count of a large minified stylesheet. The added lines made the token scan read it, and a second run then replaced its colors.
 
 ## v2026.12.15 (2026-12-19)
 
