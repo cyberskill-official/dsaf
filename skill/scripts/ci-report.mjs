@@ -15,7 +15,7 @@ import { isMainThread } from "node:worker_threads";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { attachCustomCatalog, buildCatalog, catalogEntryOf, customCatalogEntryOf } from "./rule-registry.mjs";
-import { applyConfigRules, configFilesNaming, ignoreMatcher, isAncestorBase, isConfigKey, loadConfig, LOCK_KEYS, lockSourcesOf } from "./config.mjs";
+import { applyConfigRules, configFilesNaming, ignoreMatcher, isAncestorBase, loadConfig, LOCK_KEYS, lockSourcesOf } from "./config.mjs";
 import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, writeFileAtomicSafe, slashPath } from "./lib/fs-safe.mjs";
 import { advanceTemplateEscapeInsideQuote, advanceTemplateEscapeOutsideQuote, computeJsOuterStringSpans, extractStyledAttrsStyleValueSpans, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findRawNonJsxStyleSpans, findStyleJsxCssStringSpans, findStyleJsxTemplateRanges, findTemplateBlockCommentEnd, findTemplateLineCommentEnd, hasJsxScriptTag, hasSortedSpanAt, htmlCommentCloseAt, isCtrlParenAt, isNonCallHelperDecl, isNonJsxTypeScriptPath, isTemplateCssLineCommentStart, isValidJsObjKeyPos, markupFileOptions, maskRangePreservingLines, mergeSortedSpans, normalizeJsCssQuoteEscapesWithMap, offsetToLine, quotedEscLen, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, skipTemplateCssUnquotedUrl, skipTsGenericArgsInSrc, stripCommentsPreservingLines, TEMPLATE_TAG_RE, templateCommentSpans } from "./lib/source-lexer.mjs";
 import { escCtl } from "./term-safe.mjs";
@@ -3277,7 +3277,7 @@ function editDistance(a, b) {
 
 /**
  * One line per name in `locked` or `rules` of a loaded config that matches no rule, no custom rule and (for `locked`) no
- * config key, so that it has no effect. `axe/` ids are left alone: the rules belong to the installed axe-core. No rule id
+ * key that can be locked, so that it has no effect. `axe/` ids are left alone: the rules belong to the installed axe-core. No rule id
  * was ever removed or renamed; an id that is one day needs its successor here.
  */
 export function unknownConfigIdNotices(config) {
@@ -3286,7 +3286,7 @@ export function unknownConfigIdNotices(config) {
   const isRule = (id) => Object.prototype.hasOwnProperty.call(RULE_CATALOG, id) || isCustomRuleOf(id, config) || id.startsWith("axe/");
   for (const [key, names] of [["locked", config.locked || []], ["rules", Object.keys(config.rules || {})]]) {
     for (const name of names) {
-      if (isRule(name) || (key === "locked" && isConfigKey(name))) continue;
+      if (isRule(name) || (key === "locked" && LOCK_KEYS.includes(name))) continue;
       const norm = normalizeRuleId(name);
       const candidates = [
         ...[...Object.keys(RULE_CATALOG), ...(config.customRules || []).map((r) => r.id)].map((id) => [id, editDistance(norm, id)]),
@@ -3294,7 +3294,7 @@ export function unknownConfigIdNotices(config) {
       ];
       const [near, distance] = isRule(norm) ? [norm, 0] : candidates.reduce((best, c) => (c[1] < best[1] ? c : best));
       out.push(
-        `${CONFIG_NOTICE}${configFilesNaming(config, key, name).join(", ")}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or config key" : ""} and has no effect` +
+        `${CONFIG_NOTICE}${configFilesNaming(config, key, name).join(", ")}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or key that can be locked" : ""} and has no effect` +
           (distance <= 3 ? `; did you mean "${near}"?` : "")
       );
     }

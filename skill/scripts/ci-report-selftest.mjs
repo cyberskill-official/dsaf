@@ -8645,7 +8645,7 @@ export function runSelfTest({
         put("dsaf.config.json", { extends: "./org", ...child });
         return unknownConfigIdNotices(loadConfig(root)).map((l) => l.replace("dsaf: config notice: ", "").replace(org, "ORG").replace(own, "OWN"));
       };
-      const line = (file, key, name, near) => `${file}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or config key" : ""} and has no effect${near ? `; did you mean "${near}"?` : ""}`;
+      const line = (file, key, name, near) => `${file}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or key that can be locked" : ""} and has no effect${near ? `; did you mean "${near}"?` : ""}`;
       const customRules = [{ id: "acme/no-old", message: "m", level: "warn", declaration: { property: "margin-left" } }];
       for (const [name, near] of [
         ["dsaf/a11y-imgae-alt", "dsaf/a11y-image-alt"], // typo
@@ -8658,6 +8658,7 @@ export function runSelfTest({
         assert.deepEqual(said({ customRules, locked: [name] }), [line("ORG", "locked", name, near)], `R14-release-16: locked ${name}`);
         assert.deepEqual(said({ customRules }, { rules: { [name]: "off" } }), [line("OWN", "rules", name, near)], `R14-release-16: rules ${name}`);
       }
+      assert.deepEqual(said({ locked: ["includeDemos"] }), [line("ORG", "locked", "includeDemos", null)], "R14-release-16: a key that cannot be locked");
       assert.deepEqual(said({ locked: ["profil"] }), [line("ORG", "locked", "profil", "profile")]);
       assert.deepEqual(said({}, { rules: { profile: "off" } }), [line("OWN", "rules", "profile", null)], "R14-release-16: a config key is no rule");
       assert.deepEqual(

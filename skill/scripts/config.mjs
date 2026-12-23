@@ -537,7 +537,6 @@ export function loadConfig(startDir, opts = {}) {
 
 /** The names that `locked` takes besides rule ids. */
 export const LOCK_KEYS = ["profile", "customRules", ...LOCKABLE_KEYS];
-export const isConfigKey = (name) => KEYS.includes(name);
 
 /** The files of a loaded config whose own `locked` or `rules` holds `name`. */
 export function configFilesNaming(config, key, name) {
