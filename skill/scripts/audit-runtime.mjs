@@ -3038,7 +3038,8 @@ async function probePixelBehindElements(page) {
       const parsedTextFill = rawTextFill ? parseColor(rawTextFill, true) : null;
       if (parsedTextFill && parsedTextFill[3] === 0) continue;
       const fg = (parsedTextFill && parsedTextFill[3] > 0 ? parsedTextFill : null) || parseColor(cs.color);
-      if (!fg) continue;
+      // The letters in a color of their own would also stay in the picture of the background.
+      if (!fg || colorKit.letterPart(el)) continue;
       seen.add(el);
       const token = `uxs-pb-${idx++}`;
       el.setAttribute("data-uxs-pb-id", token);
@@ -4031,7 +4032,7 @@ async function auditFilledButtonHoverContrast(page) {
         if ((tr.width <= 1 && tr.height <= 1) || (tcs.overflow === "hidden" && (tr.width <= 1 || tr.height <= 1))) continue;
         const rawTextFill = (tcs.webkitTextFillColor || tcs.getPropertyValue("-webkit-text-fill-color") || "").trim();
         const tfg = (rawTextFill && parseRgba(rawTextFill)) || parseRgba(tcs.color);
-        if (!tfg || tfg.a === 0) continue;
+        if (!tfg || tfg.a === 0 || colorKit.letterPart(tel)) continue;
         const chain = buildChain(tel);
         if (hasVisibleComplex(chain, chain.length - 1)) continue;
         const bg = resolveIsolated(chain, canvasBase);
@@ -4809,8 +4810,9 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
         // B5: disabled controls are exempt from WCAG 1.4.3, but a page-styled label under 3:1 is hard to read at all.
         const tag = el.tagName.toLowerCase();
         const label = (el.innerText || el.value || "").trim();
-        const fg = parseColorToRgba(cs.color);
-        if (label && fg && fg.a > 0 && `${cs.color}|${cs.backgroundColor}` !== uaDisabledPaintOf(tag)) {
+        const ink = colorKit.inkOf(cs);
+        const fg = parseColorToRgba(ink);
+        if (label && fg && fg.a > 0 && `${ink}|${cs.backgroundColor}` !== uaDisabledPaintOf(tag) && !colorKit.letterPart(el)) {
           const elChain = buildChain(el);
           const item = { selector: selOf(el), tag, text: shape.label };
           if (hasVisibleComplex(elChain, elChain.length - 1)) disabledContrastUndecided.push(item);
@@ -11462,7 +11464,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 export async function inspectElement(page, selector = "", opts = {}) {
   const targetSel = String(selector || "").trim() || 'button, a[href], h1, input:not([type="hidden"]), [role="button"]';
   const parsedDecls = opts.patch ? parseCssPatchDeclarations(opts.patch) : null;
-  const res = await page.evaluate(withColorKit(async ({ sel, decls }) => {
+  const res = await page.evaluate(withColorKit(async ({ sel, decls, hasHistory, hasTextFragment }) => {
     const queryAllDeep = (q, root = document) => {
       const out = [];
       const seen = new Set();
@@ -11514,13 +11516,13 @@ export async function inspectElement(page, selector = "", opts = {}) {
     const ending = [...chainOf(el).flatMap((n) => running(n)), ...running(el, { subtree: true })].filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime));
     if (ending.length > 0) await Promise.race([Promise.allSettled(ending.map((a) => a.finished)), new Promise((done) => setTimeout(done, 1500))]);
 
-    const inkOf = (c) => (c.webkitTextFillColor && c.webkitTextFillColor !== "currentcolor" ? c.webkitTextFillColor : c.color);
+    const { inkOf, paintsApart, textLines: textRects } = colorKit;
     const nameOf = (n) => `<${n.tagName.toLowerCase()}>`;
     const isShown = (n) =>
       n.checkVisibility?.({ opacityProperty: true, checkOpacity: true, visibilityProperty: true, checkVisibilityCSS: true }) !== false ||
       // Without a box of its own it counts as not visible, but its text and its `::before` are.
       (getComputedStyle(n).display === "contents" && getComputedStyle(n).visibility !== "hidden" && Boolean(flatParent(n)) && isShown(flatParent(n)));
-    const isImage = (n) => /^(?:img|video|canvas|svg|iframe|object|embed)$/i.test(n.tagName) || Boolean(n.ownerSVGElement);
+    const isImage = (n) => /^(?:img|video|audio|canvas|svg|iframe|object|embed)$/i.test(n.tagName) || Boolean(n.ownerSVGElement);
     const hasImage = (c) => c.backgroundImage !== "none" && c.backgroundImage !== "";
     const isSet = (value) => Boolean(value) && value !== "none";
     /** Where the point is in the box: "inside" the padding box, on the "border", or "outside". */
@@ -11577,12 +11579,6 @@ export async function inspectElement(page, selector = "", opts = {}) {
       }
       return null;
     };
-    const textRects = (texts) =>
-      texts.flatMap((t) => {
-        const range = document.createRange();
-        range.selectNodeContents(t);
-        return [...range.getClientRects()].filter((b) => b.width > 0 && b.height > 0);
-      });
     const ownTexts = (n) => [...n.childNodes].filter((t) => t.nodeType === 3 && t.data.trim());
     const holds = (rects, x, y) => [...rects].some((b) => b.left <= x && x <= b.right && b.top <= y && y <= b.bottom);
     const paintsBox = (c) => hasImage(c) || parseCol(c.backgroundColor)[3] > 0 || isSet(c.backdropFilter || c.webkitBackdropFilter);
@@ -11628,7 +11624,7 @@ export async function inspectElement(page, selector = "", opts = {}) {
      * The backgrounds and opacities behind the text from the root inwards, or why there is no contrast.
      *
      * There is a number only if all of this holds at each point of the text that is looked at:
-     *   1. The text is visible there, in the color of the element.
+     *   1. The text is visible there, in the computed color of the element (`otherInk`).
      *   2. Down to the first solid background, each box that is hit there is the element, an ancestor or a box that paints
      *      nothing; the same for `::before` and `::after`, for what cannot be hit, and for shadows and outlines.
      *   3. The background of an ancestor counts only where its box is. That it is there is known from the hit test.
@@ -11792,6 +11788,77 @@ export async function inspectElement(page, selector = "", opts = {}) {
         return { bgChain: layers.reverse() };
       };
 
+      const ruleText = (sheet) => [...sheet.cssRules].map((rule) => (rule.styleSheet ? ruleText(rule.styleSheet) : rule.cssText)).join("\n");
+      /** Whether a stylesheet has this in a rule; also true for a sheet of another origin, which cannot be read. */
+      const inSheets = (re) =>
+        roots.some((root, i) =>
+          [...root.styleSheets, ...sheets[i]].some((sheet) => {
+            try {
+              return re.test(ruleText(sheet));
+            } catch {
+              return true;
+            }
+          })
+        );
+      /** Whether a selection or a highlight covers a part of one of the nodes. */
+      const isCovered = (range, nodes) => {
+        if (range.collapsed) return false;
+        if (range.startContainer.getRootNode() !== range.endContainer.getRootNode()) return true;
+        const live = document.createRange();
+        live.setStart(range.startContainer, range.startOffset);
+        live.setEnd(range.endContainer, range.endOffset);
+        const withHosts = (n) => (n ? [n, ...withHosts(n.getRootNode().host)] : []);
+        return nodes.flatMap(withHosts).some((n) => live.intersectsNode(n));
+      };
+      /** Why the letters are not in the computed color of their element: a pseudo-element, a selection or the browser paints them. Else null. */
+      const otherInk = ({ node, glyphs }, chain, styles) => {
+        const own = styles[0];
+        const texts = ownTexts(node);
+        const isInput = node.matches("input,textarea");
+        const isFocused = node.matches(":focus");
+        const fades = (n, p) => ((c) => Number.parseFloat(c.opacity) < 1 || isSet(c.filter))(getComputedStyle(n, p));
+        const letters = colorKit.letterPart(node);
+        if (letters) return `${letters.part} of ${nameOf(letters.of)} has a color or a background of its own`;
+        for (const n of chain) {
+          if (n.tagName !== "DETAILS" || !CSS.supports("selector(::details-content)") || chain[chain.indexOf(n) - 1] === n.querySelector(":scope > summary")) continue;
+          if (paintsBox(getComputedStyle(n, "::details-content")) || hasBorder(getComputedStyle(n, "::details-content")) || fades(n, "::details-content")) return `::details-content of ${nameOf(n)} is behind the text or changes its colors`;
+        }
+        if (glyphs) {
+          const drawn = ["::before", "::after"].filter((p) => !/^(?:none|normal|"\s*")$/.test(getComputedStyle(node, p).content));
+          if (own.display === "list-item") drawn.push("::marker");
+          const part = drawn.find((p) => inkOf(getComputedStyle(node, p)) !== inkOf(own) || (p !== "::marker" && fades(node, p)));
+          if (part) return `${part} of ${nameOf(node)} has a color of its own`;
+        }
+        if (isInput && node.matches(":placeholder-shown") && node.placeholder.trim() && (paintsApart(node, "::placeholder") || fades(node, "::placeholder"))) return `${nameOf(node)} shows its placeholder, which has a color of its own`;
+        if (node.matches(":autofill")) return `the browser has filled in ${nameOf(node)}, in colors of its own`;
+        if (isInput && /^(?:date|time|month|week|datetime-local)$/.test(node.type) && (isFocused || (!node.value && /^Apple/.test(navigator.vendor)) || inSheets(/::-webkit-date/))) return `the parts of the date in ${nameOf(node)} can have colors of their own`;
+        if (node.tagName === "OPTION" && node.selected && /^Apple/.test(navigator.vendor)) return "the browser draws a selected <option> in colors of its own";
+        const selection = getSelection();
+        // `email` and `number` do not tell their selection; Chromium has its text in that of the page.
+        const inField = isInput && isFocused && (node.selectionStart === null ? String(selection) !== "" : node.selectionStart !== node.selectionEnd);
+        // The caret in a field is a range around the field.
+        const covered = !node.matches("input,textarea,select") ? texts : isFocused ? [] : [node];
+        const selected = !selection ? [] : selection.getComposedRanges ? selection.getComposedRanges({ shadowRoots: roots.slice(1) }) : selection.rangeCount > 0 ? [selection.getRangeAt(0)] : [];
+        if (inField || selected.some((range) => isCovered(range, covered))) return "the text is selected";
+        if ([...(CSS.highlights?.values() || [])].some((highlight) => [...highlight].some((range) => isCovered(range, texts)))) return "a ::highlight() is on the text";
+        if (hasTextFragment || /:~:/.test(performance.getEntriesByType("navigation")[0]?.name || "")) return "the address of the page highlights a text in it";
+        // getComputedStyle() does not tell that a link is visited. In a browser that DSAF starts, only one with an empty address is.
+        const link = chain.find((n) => n.matches("a:any-link"));
+        if (link && (hasHistory || link.getAttribute("href") === "")) {
+          const plain = document.createElement("a");
+          plain.href = "";
+          plain.style.cssText = "all:revert!important";
+          document.documentElement.appendChild(plain);
+          const isDefault = inkOf(getComputedStyle(plain)) === inkOf(own);
+          plain.remove();
+          if (isDefault || inSheets(/:(?:visited|link)\b/)) return `${nameOf(link)} can be a visited link, and a browser does not tell the color of those`;
+        }
+        if (matchMedia("(forced-colors: active)").matches) return "forced colors are on";
+        const string = texts.map((t) => t.data).join("").trim();
+        if (string && !string.replace(/\s|\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F|[\u200D\uFE0F\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}]/gu, "")) return "the text is emoji, which have colors of their own";
+        return null;
+      };
+
       const read = () => {
         const text = withHits("auto", "none", findText);
         if (text.why) return { ...text, points: [] };
@@ -11806,13 +11873,13 @@ export async function inspectElement(page, selector = "", opts = {}) {
         const masked = (c) => isSet(c.maskImage || c.webkitMaskImage) || (isSet(c.maskBorderSource || c.webkitMaskBoxImageSource));
         const why = has(clipped) ? "the background is clipped to the text"
           : text.node.ownerSVGElement || isImage(text.node) ? `${nameOf(text.node)} is not painted in its text color`
-          : text.node.tagName === "INPUT" && /^(?:checkbox|radio|range|color|image|file)$/.test(text.node.type) ? `${nameOf(text.node)} has no text`
+          : /^(?:PROGRESS|METER)$/.test(text.node.tagName) || (text.node.tagName === "INPUT" && /^(?:checkbox|radio|range|color|image|file)$/.test(text.node.type)) ? `${nameOf(text.node)} has no text`
           : isSet(own.textShadow) || Number.parseFloat(own.webkitTextStrokeWidth) > 0 ? "a shadow or an outline of the letters is around the text"
           : has(blended) ? `mix-blend-mode on ${at(blended)} changes the colors`
           : has(masked) ? `a mask on ${at(masked)} changes the colors`
           : Number.parseFloat(styles.at(-1).opacity) < 1 ? "opacity on <html> changes the colors"
           : everything.some((n) => n.matches(":is(:modal,:popover-open,:fullscreen)") && !chain.includes(n) && paintsBox(getComputedStyle(n, "::backdrop"))) ? "the backdrop of a modal or a popover is in front of the text"
-          : null;
+          : otherInk(text, chain, styles);
         if (why) return { ...text, why };
         withHits("none", "auto", () => text.points.forEach((p) => (p.pseudos = new Set(stackAt(document, p.x, p.y)))));
         withHits("auto", "auto", () => text.points.forEach((p) => (p.order = stackAt(document, p.x, p.y))));
@@ -11926,7 +11993,7 @@ export async function inspectElement(page, selector = "", opts = {}) {
       }
     }
     return { raw, patchSample };
-  }), { sel: targetSel, decls: parsedDecls });
+  }), { sel: targetSel, decls: parsedDecls, hasHistory: Boolean(opts.hasHistory), hasTextFragment: Boolean(opts.hasTextFragment) });
 
   let interactiveOverlayInjected = false;
   if (opts.interactive) {
@@ -14754,6 +14821,8 @@ async function main() {
           url: page.url(),
           patch: args.patch,
           interactive: args.interactive,
+          hasHistory: isCdpAttached, // a browser that somebody uses, with links that they have visited
+          hasTextFragment: /:~:/.test(String(urlsOrFiles[0] || "")), // WebKit does not tell the page
         });
       } finally {
         if (isCdpAttached) {

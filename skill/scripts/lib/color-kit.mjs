@@ -106,7 +106,46 @@ export function makeColorKit() {
     return { ...parsed.get(s) };
   };
 
-  return { parse, over, lum, ratio, floor2, toRgb, isWide, linearOf, fromLinear };
+  // In the page only: the letters of an element. Their computed color, as a string:
+  const inkOf = (cs) => (cs.webkitTextFillColor && cs.webkitTextFillColor !== "currentcolor" ? cs.webkitTextFillColor : cs.color);
+  /** Whether a pseudo-element of `n` paints letters in another way than `n` does, or a background behind them. */
+  const paintsApart = (n, pseudo) => {
+    const [c, base] = [getComputedStyle(n, pseudo), getComputedStyle(n)];
+    return inkOf(c) !== inkOf(base) || parse(c.backgroundColor).a > 0 || !/^(?:none|)$/.test(c.backgroundImage || "") || c.textShadow !== base.textShadow || c.webkitTextStrokeWidth !== base.webkitTextStrokeWidth;
+  };
+  const textLines = (texts) =>
+    texts.flatMap((t) => {
+      const range = document.createRange();
+      range.selectNodeContents(t);
+      return [...range.getClientRects()].filter((b) => b.width > 0 && b.height > 0);
+    });
+  /** Whether text of `el` is in the first line of `n`, or has its first letter: true when not sure. */
+  const isFirstIn = (n, el, letter) => {
+    const top = Math.min(...textLines([...el.childNodes].filter((t) => t.nodeType === 3 && t.data.trim())).map((b) => b.top));
+    const walker = document.createTreeWalker(n, 4); // text nodes
+    while (walker.nextNode()) {
+      const t = walker.currentNode;
+      if (t.parentNode === el) return true;
+      const [line] = t.data.trim() ? textLines([t]) : [];
+      let inFlow = Boolean(line);
+      for (let a = t.parentElement; inFlow && a !== n; a = a.parentElement) {
+        const c = getComputedStyle(a);
+        inFlow = !/^(?:absolute|fixed)$/.test(c.position) && c.float === "none";
+      }
+      if (inFlow && (letter || top >= line.bottom - 1)) return false;
+    }
+    return true;
+  };
+  /** The `::first-line` or `::first-letter` of `el` or of an ancestor that paints text of `el` in its own way: `{ part, of }`, or null. */
+  const letterPart = (el) => {
+    for (let n = el; n?.nodeType === 1; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
+      const part = ["::first-line", "::first-letter"].find((p) => paintsApart(n, p) && isFirstIn(n, el, p === "::first-letter"));
+      if (part) return { part, of: n };
+    }
+    return null;
+  };
+
+  return { parse, over, lum, ratio, floor2, toRgb, isWide, linearOf, fromLinear, inkOf, paintsApart, textLines, letterPart };
 }
 
 export const colorKit = makeColorKit();

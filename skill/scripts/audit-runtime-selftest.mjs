@@ -2775,6 +2775,75 @@ export async function runSelfTest({
                 seenLayers[id] = await contrastOf(id);
               }
               assert.deepEqual(seenLayers, Object.fromEntries(Object.entries(knownLayers).map(([id, [, want]]) => [id, want])), "R14-runtime-11");
+
+              // R14-runtime-18: no number when something else than the computed color paints the letters: a pseudo-element, a selection,
+              // the browser. The numbers and the reasons were compared with the painted pixels in Chromium and WebKit.
+              const apart = (part, tag) => `${part} of <${tag}> has a color or a background of its own`;
+              const placeholder = (tag) => `<${tag}> shows its placeholder, which has a color of its own`;
+              const visited = "<a> can be a visited link, and a browser does not tell the color of those";
+              const dates = "the parts of the date in <input> can have colors of their own";
+              const selected = "the text is selected";
+              const highlight = (id) => `const r = new Range(); r.selectNodeContents(${id}); CSS.highlights.set("h", new Highlight(r))`;
+              // CSS, markup, result, script.
+              const inks = {
+                line: ["#line::first-line{color:#ddd}", '<p id="line">x</p>', apart("::first-line", "p")],
+                lineBack: ["#lineBack::first-line{background:#ff0}", '<p id="lineBack">x</p>', apart("::first-line", "p")],
+                lineAround: ["div::first-line{color:#ddd}", '<div><p><b id="lineAround">x</b></p></div>', apart("::first-line", "p")],
+                lineAbove: ["div::first-line{color:#ddd}", '<div><p>a</p><p id="lineAbove">x</p></div>', 21],
+                lineSame: ["#lineSame::first-line{letter-spacing:2px}", '<p id="lineSame">x</p>', 21],
+                letter: ["#letter::first-letter{color:red}", '<p id="letter">xx</p>', apart("::first-letter", "p")],
+                letterBefore: ["p::first-letter{color:red}", '<p>a <b id="letterBefore">x</b></p>', 21],
+                hint: ["", '<input id="hint" placeholder="x">', placeholder("input")],
+                hintSame: ["#hintSame::placeholder{color:#000;opacity:1}", '<input id="hintSame" placeholder="x">', 21],
+                hintFaint: ["#hintFaint::placeholder{color:#000;opacity:.4}", '<textarea id="hintFaint" placeholder="x"></textarea>', placeholder("textarea")],
+                hintBlank: ["", '<input id="hintBlank" placeholder=" ">', 21],
+                hintGone: ["", '<input id="hintGone" placeholder="x" value="x">', 21],
+                chosen: ["", '<p id="chosen">x</p>', selected, "getSelection().selectAllChildren(chosen)"],
+                chosenOther: ["", '<p id="chosenOther">x</p><p id="b">x</p>', 21, "getSelection().selectAllChildren(b)"],
+                chosenField: ["", '<input id="chosenField" value="x">', selected, "chosenField.focus(); chosenField.select()"],
+                chosenAll: ["", '<input id="chosenAll" value="x">', selected, "getSelection().selectAllChildren(document.body)"],
+                caret: ["", '<textarea id="caret">x</textarea>', 21, "caret.focus(); caret.setSelectionRange(0, 0)"],
+                marked: ["::highlight(h){color:red}", '<p id="marked">x</p>', "a ::highlight() is on the text", highlight("marked")],
+                markedOther: ["::highlight(h){color:red}", '<p id="markedOther">x</p><p id="b">x</p>', 21, highlight("b")],
+                bullet: ["#bullet::marker{color:red}", '<ul><li id="bullet">x</li></ul>', 21],
+                bulletOnly: ["#bulletOnly::marker{color:red}", '<ul><li id="bulletOnly" style="list-style-position:inside"></li></ul>', "::marker of <li> has a color of its own"],
+                icon: ["#icon::before{content:'x';color:red}", '<i id="icon"></i>', "::before of <i> has a color of its own"],
+                iconSame: ["#iconSame::before{content:'x'}", '<i id="iconSame"></i>', 21],
+                opened: ["details::details-content{background:#000}", '<details open><summary>a</summary><p id="opened">x</p></details>', "::details-content of <details> is behind the text or changes its colors"],
+                summary: ["details::details-content{background:#000}", '<details open><summary id="summary">x</summary>a</details>', 21],
+                fill: ["#fill{-webkit-text-fill-color:#777}", '<p id="fill">x</p>', 4.47],
+                clipText: ["#clipText::first-line{background:#777;-webkit-background-clip:text;color:transparent}", '<p id="clipText">x</p>', apart("::first-line", "p")],
+                empty: ["#empty:visited{color:red}", '<a id="empty" href="" style="color:#000">x</a>', visited],
+                emptyPlain: ["", '<a id="emptyPlain" href="" style="color:#000">x</a>', 21],
+                emptyDefault: ["", '<a id="emptyDefault" href="">x</a>', visited],
+                linked: ["#linked:visited{color:red}", '<a id="linked" href="#x" style="color:#000">x</a>', 21],
+                closed: ["option{color:red}", '<select id="closed"><option>x</select>', 21],
+                closedOption: ["", '<select><option id="closedOption">x</select>', "<option> is not visible, so what is behind the text is not known"],
+                day: ["#day::-webkit-datetime-edit{color:red}", '<input type="date" id="day" value="2020-01-01">', dates],
+                dayPlain: ["", '<input type="date" id="dayPlain" value="2020-01-01">', 21],
+                file: ["", '<input type="file" id="file">', "<input> has no text"],
+                meter: ["", '<meter id="meter" value=".5"></meter>', "<meter> has no text"],
+                audio: ["", '<audio controls id="audio"></audio>', "<audio> is not painted in its text color"],
+                video: ["", '<video controls id="video"></video>', "<video> is not painted in its text color"],
+                frame: ["", '<iframe id="frame"></iframe>', "<iframe> is not painted in its text color"],
+                emoji: ["", '<p id="emoji">\u{1F7E5} \u2764\uFE0F</p>', "the text is emoji, which have colors of their own"],
+                digits: ["", '<p id="digits">12</p>', 21],
+              };
+              const seenInks = {};
+              for (const [id, [css, markup, , script]] of Object.entries(inks)) {
+                await page.setContent(`<style>body{margin:9px;background:#fff;color:#000}input,select,textarea{color:#000;background:#fff;border:1px solid}${css}</style>${markup}`);
+                if (script) await page.evaluate(script);
+                seenInks[id] = await contrastOf(id);
+              }
+              await page.evaluate(() => CSS.highlights.clear());
+              assert.deepEqual(seenInks, Object.fromEntries(Object.entries(inks).map(([id, [, , want]]) => [id, want])), "R14-runtime-18");
+              // A browser that is in use has visited links that are not known here; WebKit does not tell a text fragment, and forced colors change all.
+              await page.setContent('<style>a:visited{color:red}</style><body style="background:#fff;color:#000"><a id="old" href="#x" style="color:#000">x</a><p id="p">x</p>');
+              const reasonFor = async (id, opts) => (await inspected(id, opts)).element.colors.wcagContrastReason;
+              assert.deepEqual([await reasonFor("old", { hasHistory: true }), await reasonFor("p", { hasTextFragment: true })], [visited, "the address of the page highlights a text in it"], "R14-runtime-18");
+              await page.emulateMedia({ forcedColors: "active" });
+              assert.equal(await reasonFor("p"), "forced colors are on", "R14-runtime-18");
+              await page.emulateMedia({ forcedColors: null });
             }
           } finally {
             await kitBrowser?.close();
@@ -3912,6 +3981,22 @@ export async function runSelfTest({
               assert.ok(fcLabels.includes("Oklch"), `a fill-only button with an oklch fill still loses its shape: ${JSON.stringify(fcLabels)}`);
               assert.ok(fcLabels.includes("Gradient"), `a button drawn by a gradient loses its shape: ${JSON.stringify(fcLabels)}`);
               assert.ok((drawnJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-ios-input-zoom" && /'name'/.test(f.message)), "a 12px text field still triggers the iOS zoom finding");
+            }
+
+            // R14-runtime-19: the contrast rules of the audit measure the letters in the color in which they are painted, and leave out
+            // those that a ::first-line paints in another one.
+            {
+              const inkHtml = join(scratch, "ink.html");
+              writeFileSync(
+                inkHtml,
+                '<!doctype html><html lang="en"><head><title>Ink</title><meta name="viewport" content="width=device-width"><style>body{background:#fff;color:#222}button{font-size:20px;min-height:44px;border:2px solid #000;background:#fff}' +
+                  ".low{color:#ddd!important}.line{color:#ddd!important}.line::first-line{color:#222}#fill{color:#222;-webkit-text-fill-color:#ddd}#unfill{color:#ddd;-webkit-text-fill-color:#222}</style></head><body><main>" +
+                  '<h1 class="line">Line title</h1><h1 class="low">Low title</h1><button class="primary line">Line hover</button><button class="primary low">Low hover</button>' +
+                  '<button disabled class="line" id="line">Line off</button><button disabled id="fill">Fill off</button><button disabled id="unfill">Unfill off</button></main></body></html>'
+              );
+              const inkJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inkHtml, "--skip-shell-check", "--json"], { encoding: "utf8" }).stdout);
+              const inkSeen = new Set((inkJson.findings || []).filter((f) => /^dsaf\/runtime-(?:disabled-)?contrast$/.test(f.ruleId) && f.engine !== "axe").map((f) => /(?:Line|Low|Fill|Unfill) (?:title|hover|off)/.exec(f.message)?.[0]));
+              assert.deepEqual([...inkSeen].sort(), ["Fill off", "Low hover", "Low title"], "R14-runtime-19");
             }
 
             // B4/B5: labelled-control border is advice, disabled label contrast, already-truncated text under text spacing.
