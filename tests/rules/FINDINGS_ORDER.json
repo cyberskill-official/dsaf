@@ -152,6 +152,7 @@
   "hardcoded-color/invalid/painted-gradient-not-masked.css": "2 hardcoded-color, 2 hardcoded-color",
   "hardcoded-color/invalid/picker-chrome-and-rainbow.css": "2 hardcoded-color, 3 hardcoded-color, 3 hardcoded-color, 3 hardcoded-color, 3 hardcoded-color, 3 hardcoded-color, 3 hardcoded-color",
   "hardcoded-color/invalid/sass-literal-in-rule-body.scss": "4 hardcoded-color, 5 hardcoded-color",
+  "hardcoded-color/invalid/template-php-in-tag.html": "1 hardcoded-color, 2 hardcoded-color",
   "hardcoded-color/invalid/two.css": "2 hardcoded-color, 2 hardcoded-color",
   "important-override/invalid/two.css": "2 important-override, 2 important-override",
   "llms-txt-missing/invalid/absent": "src/components/Button.tsx:1 component-parity-gap, llms.txt:1 llms-txt-missing",

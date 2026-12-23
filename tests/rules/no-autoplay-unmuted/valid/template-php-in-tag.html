@@ -1,0 +1,3 @@
+<video autoplay <?php if ($a): ?>muted<?php endif; ?> src="a.mp4"></video>
+<video autoplay <?= $attrs ?> src="a.mp4"></video>
+<video autoplay><source <?php if ($a): ?>data-a<?php endif; ?> src="a.mp4#t=0,3"></video>

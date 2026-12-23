@@ -1882,7 +1882,7 @@ function resolveMarkupSfcFlags(options = {}) {
 
 export function findSvgBlockRanges(src, options = {}) {
   const s = String(src || "");
-  if (!/<svg(?=[\s/>])/i.test(s)) return [];
+  if (!/<svg(?=[\s/><])/i.test(s)) return [];
   const BT = "`";
   const ranges = [];
   const sfcFlags = resolveMarkupSfcFlags(options);
@@ -10829,6 +10829,13 @@ function hasArrowAfterReturnType(str, startAfterRp) {
   return classifyAfterReturnType(str, startAfterRp) === "arrow";
 }
 
+/** The end of the PHP or ERB tag (`<?php … ?>`, `<%= … %>`) that starts at `at`, or -1. */
+export function serverTagEnd(s, at) {
+  if (s[at] !== "<" || (s[at + 1] !== "?" && s[at + 1] !== "%")) return -1;
+  const close = s.slice(at + 2, at + 2000).indexOf(`${s[at + 1]}>`);
+  return close === -1 ? -1 : at + close + 4;
+}
+
 function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAttr = !allowGenerics, fullCtx = null) {
   // Every way back into this function from itself goes through a call that hands `nestDepth` on (see MAX_MARKUP_NEST_DEPTH).
   const nestDepth = fullCtx?.nestDepth || 0;
@@ -10841,7 +10848,8 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
   const rawTag = om[1];
   const tagLower = rawTag.toLowerCase();
   let j = ltIdx + 1 + rawTag.length;
-  if (s[j] === "<") {
+  const isPlainMarkup = allowUnquotedAttr && !allowGenerics;
+  if (s[j] === "<" && !(isPlainMarkup && serverTagEnd(s, j) !== -1)) {
     if (!allowGenerics || (!/^[A-Z]/.test(rawTag) && !rawTag.includes("."))) return null;
     let gq = null;
     let gAngle = 1;
@@ -10946,6 +10954,19 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
       continue;
     }
     const inSfcBracket = brack > 0;
+    // A server tag between attributes, in a name or in a value without quotes counts as one name character.
+    const serverEnd = isPlainMarkup && c === "<" ? serverTagEnd(s, j) : -1;
+    if (serverEnd !== -1) {
+      if (awaitingAttrVal) {
+        awaitingAttrVal = false;
+        inUnquotedAttrVal = true;
+        unquotedStart = j;
+      }
+      pushNonExpr("x");
+      lastSigTagChar = "x";
+      j = serverEnd;
+      continue;
+    }
     if (c === "\n" && inSfcBracket) return null;
     if (allowGenerics && !allowUnquotedAttr && !inSfcBracket && !inUnquotedAttrVal && !awaitingAttrVal) {
       if (c === "/" && s[j + 1] === "*") {

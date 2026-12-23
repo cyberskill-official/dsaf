@@ -127,6 +127,7 @@ import {
   hasSortedSpanAt,
   mergeSortedSpans,
   hardcodedColorExemption,
+  serverTagEnd,
 } from "./lib/source-lexer.mjs";
 import { slashPath } from "./lib/fs-safe.mjs";
 
@@ -16214,6 +16215,12 @@ function scanMarkupTwAttrWave1({
   const mapRawOff = (decMap, tokIdx) =>
     decMap.rawStarts && tokIdx >= 0 && tokIdx < decMap.rawStarts.length ? decMap.rawStarts[tokIdx] : tokIdx;
 
+  // `disabled:` never applies to a link or a text element; `aria-disabled:` and `data-[disabled]:` do.
+  const isInertDisabled = (off, toks) => {
+    const raw = findEnclosingTag(off)?.rawTag || "";
+    if (!/^[a-z][a-z0-9]*$/.test(raw) || /^(?:button|input|select|textarea|option|optgroup|fieldset|component)$/.test(raw)) return false;
+    return !toks.some((tok) => splitTwColonSegmentsRaw(tok).some((s) => isDisabledTwVariantSeg(s.seg) && !/^!*disabled$/i.test(s.seg.trim())));
+  };
   const seenHoverDisabledSpans = new Set();
   const seenUselessHoverTags = new Set();
   const tagInteractiveAttrCache = new WeakMap();
@@ -16263,7 +16270,7 @@ function scanMarkupTwAttrWave1({
             unguardedLocal.push(localToks[i]);
           }
         }
-        if (unguardedLocal.length > 0) {
+        if (unguardedLocal.length > 0 && !isInertDisabled(attr.contentStart, [...localToks.map((x) => x.tok), ...siblingToks])) {
           seenHoverDisabledSpans.add(attr.contentStart);
           const firstHit = unguardedLocal[0];
           const absOff = attr.contentStart + mapRawOff(decMap, firstHit.index);
@@ -17006,10 +17013,17 @@ const TEMPLATE_VALUE_RE = /\{\{|\{%|<%|<\?/;
 // `{{#if a}}`, `{{^a}}`, `{{/if}}`, `{{else}}` (Handlebars, Mustache) and `{{ if .A }}`, `{{ end }}` (Go): these write nothing.
 const MUSTACHE_CONTROL_RE = /^\{\{[~-]?\s*(?:[#^/](?!>)|(?:else|end)\b(?!\s*[.|(])|(?:if|with|range|define)\s+[^\s}]|\$\w+\s*:?=(?!=))/;
 const CODE_CONTROL_RE = /^(?:<%|<\?(?:php)?)[-_]?\s*(?:if|else|elsif|elseif|unless|for|foreach|while|case|switch|when|end\w*|\})/i;
+/** A PHP or ERB tag that is only a condition or a loop. `<?php if ($a) echo $b; ?>` and `<?php if ($a) { x(); } ?>` can write. */
+function isCodeControl(tag) {
+  if (!CODE_CONTROL_RE.test(tag) || /\b(?:echo|print\w*)\b/i.test(tag)) return false;
+  if (tag[1] === "%") return true;
+  const body = tag.replace(/^<\?(?:php)?|\?>$/gi, "").trim();
+  return /^(?:(?:end\w*|\})[\s;)]*)+$/i.test(body) || (/(?:[:{]|\belse)$/i.test(body) && (!body.includes(";") || /^for\b/i.test(body)));
+}
 /** The text with the conditions and loops of its server template as spaces: what is left of the template writes something. */
 function blankTemplateControls(text) {
   return text.replace(/\{%[^%]{0,300}%\}|\{\{[^{}]{0,300}\}\}|<%[^%]{0,300}%>|<\?(?!=|xml)(?:(?!\?>)[\s\S]){0,300}\?>/gi, (m) => {
-    const isControl = m[0] === "<" ? CODE_CONTROL_RE.test(m) : m[1] === "%" ? !TEMPLATE_WRITER_TAG_RE.test(m.slice(1)) : MUSTACHE_CONTROL_RE.test(m);
+    const isControl = m[0] === "<" ? isCodeControl(m) : m[1] === "%" ? !TEMPLATE_WRITER_TAG_RE.test(m.slice(1)) : MUSTACHE_CONTROL_RE.test(m);
     return isControl ? " ".repeat(m.length) : m;
   });
 }
@@ -17019,7 +17033,9 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
   let pos = tagObj.start + 1 + tagObj.rawTag.length;
   const endLimit = tagObj.end - 1;
 
-  if (pos < endLimit && src[pos] === "<") {
+  // `<input <?php if ($a): ?>required<?php endif; ?>>`: a tag that can write attributes counts as a spread.
+  const serverEndAt = (at) => (allowJsx ? -1 : serverTagEnd(src, at));
+  if (pos < endLimit && src[pos] === "<" && serverEndAt(pos) === -1) {
     let angle = 1;
     let q = null;
     let brace = 0;
@@ -17066,6 +17082,12 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       continue;
     }
 
+    const serverEnd = serverEndAt(pos);
+    if (serverEnd !== -1) {
+      if (!isCodeControl(src.slice(pos, serverEnd))) hasSpread = true;
+      pos = serverEnd;
+      continue;
+    }
     if (src[pos] === "{") {
       const closeB = findBalancedDelimEndSimple(src, pos, "{", "}", allowJsx);
       if (closeB === -1 || closeB >= tagObj.end) break;
@@ -17237,17 +17259,18 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
       } else {
         const uStart = pos;
         // An unquoted value ends at whitespace or `>` only: `/` is legal inside it (`src=/a.png`, `href=a/b`).
-        while (pos < endLimit && !/[\s>]/.test(src[pos])) pos++;
+        while (pos < endLimit && !/[\s>]/.test(src[pos])) pos = Math.max(pos + 1, serverEndAt(pos));
         const rawVal = src.slice(uStart, pos);
+        const isTemplate = !allowJsx && TEMPLATE_VALUE_RE.test(rawVal);
         entry = {
           rawName,
           lowerName,
           baseName,
           kind: "string",
-          isDynamic: false,
-          isStatic: true,
-          staticType: "string",
-          staticVal: rawVal,
+          isDynamic: isTemplate,
+          isStatic: !isTemplate,
+          staticType: isTemplate ? null : "string",
+          staticVal: isTemplate ? undefined : rawVal,
           expr: rawVal,
           offset: attrOff,
         };
@@ -18135,7 +18158,7 @@ function markTemplateBranches(nodes, src, skipSpans) {
 /** `{` at `at` starts the block of an `if`, `else`, loop, `switch`, `case` or `try`, not a function body or an object. */
 function a11yIsStatementBlock(src, at) {
   const head = src.slice(Math.max(0, at - 400), at).trimEnd();
-  if (/\b(?:else|try|finally|do)$|\b(?:case\s[^:;{}]*|default\s*):$/.test(head)) return true;
+  if (/\b(?:else|try|catch|finally|do)$|\b(?:case\s[^:;{}]*|default\s*):$/.test(head)) return true;
   let depth = 0;
   for (let i = head.length - 1; i >= 0; i--) {
     if (head[i] === ")") depth++;
@@ -18170,15 +18193,24 @@ function a11yInSameFunction(src, from, to) {
 
 /**
  * JSX elements in the arms of one conditional that a11yBranchGuard does not see: a ternary outside braces
- * (`return a ? <A/> : <B/>`), a chained one, and two `return`s of one function (`if (a) return <A/>; … return <B/>`, the
- * cases of a `switch`). For a ternary the text between two sibling elements has to be nothing but the conditional.
+ * (`return a ? <A/> : <B/>`), a chained one, two `return`s of one function (`if (a) return <A/>; … return <B/>`, the
+ * cases of a `switch`), and two values of one variable. For a ternary the text between two sibling elements has to be
+ * nothing but the conditional.
  */
 function markJsxBranches(nodes, src) {
+  const overwrites = (a, nd, name) => {
+    const from = Math.max(a.end, a.closeEnd);
+    if (nd.start < from || nd.start - from > 4000 || !a11yInSameFunction(src, from, nd.start)) return false;
+    // Not when the first element is used before it is replaced, or is a part of the second one. Text and strings are no use.
+    const code = src.slice(from, Math.max(nd.end, nd.closeEnd)).replace(/>[^<>{}]*(?=[<{])/g, ">").replace(/"[^"\n]*"|'[^'\n]*'/g, '""');
+    return !new RegExp(`(?<![\\w$.</])${name.replaceAll("$", "\\$")}(?![\\w$])(?!\\s*(?::[^=;,?]*)?=(?![=>]))`).test(code);
+  };
   // Up to the last character that is not blank, over comments of any usual length.
   const textBefore = (nd) => src.slice(Math.max(0, nd.start - 2000), nd.start).trimEnd().slice(-200);
   const lists = [nodes.filter((n) => !n.parent && !n.inRawScript), ...nodes.filter((n) => n.children.length > 1).map((n) => n.children)];
   for (const list of lists) {
     let returned = []; // the last elements that are the value of a `return`
+    const assigned = new Map(); // variable -> the last element that was assigned to it
     for (let k = 0; k < list.length; k++) {
       const nd = list[k];
       const isReturned = /\breturn(?:\s*\()?$/.test(textBefore(nd));
@@ -18193,6 +18225,16 @@ function markJsxBranches(nodes, src) {
           prev.branchGuard ||= { kind: "then", cond: "", at: prev.start };
           nd.branchGuard = { kind: `arm-${nd.start}`, cond: "", at: prev.branchGuard.at };
         }
+      }
+      const name = nd.branchGuard ? null : /(?:\b(?:let|var)\s+([\w$]+)\s*:[^=;]*|(?<![\w$.])([A-Za-z_$][\w$]*)\s*)=(?:\s*\()?$/.exec(textBefore(nd))?.slice(1).find(Boolean);
+      if (name) {
+        // `if (a) content = <A/>; else content = <B/>;`: the variable holds one of them.
+        const last = assigned.get(name);
+        if (last && overwrites(last, nd, name)) {
+          last.branchGuard ||= { kind: "then", cond: "", at: last.start };
+          nd.branchGuard = { kind: `set-${nd.start}`, cond: "", at: last.branchGuard.at };
+        }
+        assigned.set(name, nd);
       }
       if (!isReturned || nd.branchGuard) continue;
       const other = returned.findLast((o) => nd.start - o.closeEnd <= 4000 && nd.start > o.closeEnd && a11yInSameFunction(src, Math.max(o.end, o.closeEnd), nd.start));
@@ -21133,14 +21175,14 @@ function blankTemplateEngineComments(raw) {
 // followedImports (scanMarkupWave1AndA11y) and the helpers scanTailwindFloor returns (isRealOpenTagAttrPos,
 // scanTwFloorSpan, extractedAttrs). A phase that changes shared state writes it back to ctx explicitly.
 // A new inline check goes into the phase that already scans the same surface and tier; see docs/writing-a-rule.md.
-const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'](?:class|style)\s*=\s*[^\s"'>{<=]|\[(?:class|style|ngClass|ngStyle)[\].]/i;
+const MARKUP_ATTR_PROJECTION_HINT_RE = /[\s"'>](?:class|style)\s*=\s*[^\s"'>{<=]|\[(?:class|style|ngClass|ngStyle)[\].]/i;
 /**
  * `style="{% if a == "x" %}…{% endif %}"`: a server template can use the quotes of the attribute in its own tags, where an
- * HTML reader ends the value. Written with the other quotes in a class or style value; the length stays the same.
+ * HTML reader ends the value. Written with the other quotes in a quoted value; the length stays the same.
  */
 function requoteTemplateTags(src) {
   if (!/\{%|\{\{|<%|<\?/.test(src)) return src;
-  const attrRe = /[\s"'](?:class|style)\s*=\s*(["'])/gi;
+  const attrRe = /[\s"'>][^\s"'<>=]+\s*=\s*(["'])/g;
   const partRe = /(\{%[^%]{0,300}%\}|\{\{[^{}]{0,300}\}\}|<%[^%]{0,300}%>|<\?(?:(?!\?>)[\s\S]){0,300}\?>)|[^<>]/y;
   const parts = [];
   let done = 0;
@@ -21203,7 +21245,9 @@ export function projectSourceForms(raw, filePath) {
     }
   }
   const tagRe = /<!--[\s\S]*?(?:--!?>|$)|<(script|style)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)|<[a-z][^\s<>/]*((?:"[^"]*"|'[^']*'|[^"'<>])*)>/gi;
-  for (const t of isScript ? [] : src.matchAll(tagRe)) {
+  // PHP and ERB tags hold quotes and `>`: a condition is read as blanks, and a tag that writes as a part of its word.
+  const tagText = isHtml && /<[%?]/.test(src) ? src.replace(/<%[^%]{0,300}%>|<\?(?!xml)(?:(?!\?>)[\s\S]){0,300}\?>/gi, (m) => (isCodeControl(m) ? " " : "_").repeat(m.length)) : src;
+  for (const t of isScript ? [] : tagText.matchAll(tagRe)) {
     if (!t[2]) continue;
     const base = t.index + t[0].length - 1 - t[2].length;
     for (const a of t[2].matchAll(/(?<=[\s"'])([^\s=>"'/]+)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'=<>\x60{][^\s"'=<>\x60]*)/g)) {
@@ -21212,7 +21256,7 @@ export function projectSourceForms(raw, filePath) {
       const valueAt = at + a[1].length + a[2].length;
       const end = valueAt + a[3].length;
       if (name === "class" || name === "style") {
-        if (!/^["']/.test(a[3])) edits.push({ from: valueAt, to: valueAt, text: '"' }, { from: end, to: end, text: '"' });
+        if (!/^["']/.test(a[3]) && !src.slice(valueAt, end).includes('"')) edits.push({ from: valueAt, to: valueAt, text: '"' }, { from: end, to: end, text: '"' });
         continue;
       }
       if (!isHtml || !/^["']/.test(a[3])) continue;
@@ -25920,11 +25964,12 @@ function scanVueAndSvelteStyleBindingsFloor(styleScan) {
 }
 
 function scanVideoAutoplayFloor(ctx) {
-  const { filePath, findings, markupCtx, markupOpts, nonStyleClean } = ctx;
-  if (nonStyleClean.includes("<video") || nonStyleClean.includes("<VIDEO")) {
+  const { filePath, findings, markupCtx, markupOpts } = ctx;
+  if (ctx.nonStyleClean.includes("<video") || ctx.nonStyleClean.includes("<VIDEO")) {
+  const nonStyleClean = isHtmlPath(filePath) && /<[%?]/.test(ctx.nonStyleClean) ? blankTemplateControls(ctx.nonStyleClean) : ctx.nonStyleClean;
   for (const vt of extractVideoTags(nonStyleClean, { ...markupOpts, markupCtx, caseSensitive: !/\.html?$/i.test(filePath) })) {
     // `<video autoplay {{ attrs }}>`: the template can write `muted`.
-    if (!ctx.allowJsxForFile && (vt.attrs.replace(/"[^"]*"|'[^']*'/g, "").includes("{{") || [...vt.attrs.matchAll(/\{(%[^%]*%)\}/g)].some((m) => TEMPLATE_WRITER_TAG_RE.test(m[1])))) continue;
+    if (!ctx.allowJsxForFile && (/\{\{|<[%?]/.test(vt.attrs.replace(/"[^"]*"|'[^']*'|=\s*<[%?][^>]*>/g, "")) || [...vt.attrs.matchAll(/\{(%[^%]*%)\}/g)].some((m) => TEMPLATE_WRITER_TAG_RE.test(m[1])))) continue;
     if (isUnmutedAutoplayVideo(vt.attrs) && !isAutoplayControlledOrShort(nonStyleClean, vt)) {
       findings.push({
         file: filePath,

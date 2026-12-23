@@ -4011,7 +4011,8 @@ export function runSelfTest({
     // R14-tokens-34: `enabled:` goes only on an element that can be disabled and whose classes are all known.
     const tw = "hover:bg-red-500 disabled:opacity-50";
     checkCases("r14-34", "no-hover-on-disabled", [
-      [{ "a.html": `<a href="/x" class="${tw}">x</a>` }, false],
+      // A plain `disabled:` on a link is no finding (tests/rules/no-hover-on-disabled/valid/tw-link.html); `aria-disabled:` is.
+      [{ "a.html": `<a href="/x" class="hover:bg-red-500 aria-disabled:opacity-50">x</a>` }, false],
       [{ "a.tsx": `export const A = () => <Button className="${tw}">x</Button>;` }, false],
       [{ "a.tsx": `export const A = ({ asChild }) => { const C = asChild ? Slot : "button"; return <C className="${tw}" />; };` }, false],
       [{ "a.tsx": `const b = cva("${tw}");` }, false],
