@@ -22,7 +22,7 @@ import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
-import { jsonTextLike } from "./command-manifest.mjs";
+import { jsonTextLike } from "./lib/config-files.mjs";
 import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
 import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";

@@ -41,6 +41,7 @@ const REQUIRED_FILES = [
   "scripts/worker-pool.mjs",
   "scripts/term-safe.mjs",
   "scripts/changed-lines.mjs",
+  "scripts/lib/config-files.mjs",
   "scripts/lib/fs-safe.mjs",
   "scripts/lib/tailwind-core.mjs",
   "scripts/lib/css-core.mjs",

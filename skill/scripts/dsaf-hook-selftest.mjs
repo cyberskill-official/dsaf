@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
-import { stableInstallPath } from "./command-manifest.mjs";
+import { stableInstallPath } from "./lib/config-files.mjs";
 import { findLineCommentStartOnLine, findSvgBlockRanges } from "./lib/source-lexer.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";

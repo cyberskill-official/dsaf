@@ -18,7 +18,8 @@ import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolv
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { emitErrorJsonAndExit, isDirectCliEntry, isPnpmStorePath, jsonTextLike, MCP_TOOL_DEFINITIONS, stableInstallPath, utf8Bom } from "./command-manifest.mjs";
+import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
+import { isPnpmStorePath, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const MCP_SERVER_VERSION = DSAF_VERSION;

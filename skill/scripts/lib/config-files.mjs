@@ -1,0 +1,78 @@
+/**
+ * What DSAF writes to the config files of other programs: the path of this install, and JSON in the layout of the file it
+ * replaces. Kept out of command-manifest.mjs, which every command loads at startup.
+ */
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { canonPathSimple } from "../command-manifest.mjs";
+
+// pnpm runs DSAF from a directory that holds its version: `.pnpm/@cyberskill+dsaf@<version>/node_modules/@cyberskill/dsaf`
+// (projects, and global installs up to pnpm 10), or `store/v11/links/@cyberskill/dsaf/<version>/<hash>/node_modules/…`
+// (global installs since pnpm 11).
+const PNPM_VIRTUAL_RE = /^(.*)[\\/]\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/]@cyberskill[\\/]dsaf[\\/](.*)$/;
+const PNPM_STORE_RE = /^(.*)[\\/]store[\\/]v\d+[\\/]links[\\/]@cyberskill[\\/]dsaf[\\/].*[\\/]node_modules[\\/]@cyberskill[\\/]dsaf[\\/](.*)$/;
+
+/** True for a path in pnpm's store, which no upgrade keeps. */
+export const isPnpmStorePath = (path) => PNPM_STORE_RE.test(path);
+
+/**
+ * The path to write to a config for a file of this install. Under pnpm that is the link to the package: the directory it
+ * points at is gone, or old, after the next upgrade. A link counts only when it leads to the same file.
+ */
+export function stableInstallPath(path, env = process.env) {
+  const links = [];
+  const virtual = PNPM_VIRTUAL_RE.exec(path);
+  const stored = virtual ? null : PNPM_STORE_RE.exec(path);
+  if (virtual) links.push(/[\\/]node_modules$/.test(virtual[1]) ? virtual[1] : join(virtual[1], "node_modules"));
+  if (stored) {
+    // `global/v11/<hash>` is a link to the directory of the current install and keeps its name.
+    for (const home of new Set([stored[1], env.PNPM_HOME].filter(Boolean))) {
+      for (const layout of dirEntries(join(home, "global"))) {
+        for (const entry of dirEntries(join(home, "global", layout.name))) {
+          if (entry.isSymbolicLink()) links.push(join(home, "global", layout.name, entry.name, "node_modules"));
+        }
+      }
+    }
+  }
+  const found = links.map((dir) => join(dir, "@cyberskill", "dsaf", (virtual || stored)[2])).find((link) => canonPathSimple(link) === canonPathSimple(path));
+  return found ?? path;
+}
+
+function dirEntries(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/** The UTF-8 byte order mark of a file, or "": the decoders drop it. */
+export const utf8Bom = (bytes) => (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? "\uFEFF" : "");
+
+/** The decimal value of a JSON number, written one way only: `1.0`, `1` and `10e-1` give the same text. */
+function decimalOf(number) {
+  const [, sign, int, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(number);
+  const digits = (int + frac).replace(/^0+/, "");
+  const short = digits.replace(/0+$/, "");
+  return short === "" ? "0" : `${sign}${short}e${Number(exp) - frac.length + digits.length - short.length}`;
+}
+
+/**
+ * The text of a JSON config with its new content, in the layout of the file it replaces: indentation, line ends, final line
+ * break and byte order mark. Throws when a number of the file would change: JavaScript cannot hold it, and it belongs to
+ * another program. `before` is the current text (null: no file); a file without indented lines gets two spaces.
+ */
+export function jsonTextLike(before, value, label) {
+  const old = (before ?? "").replace(/^\uFEFF/, "");
+  for (const [token] of old.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token[0] === '"') continue;
+    const read = Number(token);
+    if (!Number.isFinite(read) || decimalOf(String(read)) !== decimalOf(token)) {
+      throw new Error(`Refusing to rewrite ${label}: it holds the number ${token}, which DSAF would change to ${read}. Edit the file by hand, or write that number as a string.`);
+    }
+  }
+  const eol = /\r\n/.test(old) ? "\r\n" : "\n";
+  const indent = /^\s*\{[ \t]*\r?\n([ \t]+)"/.exec(old)?.[1] ?? "  ";
+  const text = JSON.stringify(value, null, indent).replaceAll("\n", eol);
+  return (before?.startsWith("\uFEFF") ? "\uFEFF" : "") + text + (old.trim() === "" || /\n\s*$/.test(old) ? eol : "");
+}

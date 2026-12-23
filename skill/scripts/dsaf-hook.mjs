@@ -26,7 +26,7 @@ import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { jsonTextLike, stableInstallPath, utf8Bom } from "./command-manifest.mjs";
+import { jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import {
   applyCentralWaivers,

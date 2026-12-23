@@ -52,7 +52,7 @@
       }
     },
     "skill/scripts/mcp-server.mjs": {
-      "maxStaticModules": 3,
+      "maxStaticModules": 4,
       "maxStaticBytes": 262144,
       "maxColdStartMs": 600,
       "forbiddenStaticImports": [
@@ -87,7 +87,7 @@
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
           ],
           "maxColdStartMs": 600,
-          "maxRuntimeModules": 3,
+          "maxRuntimeModules": 4,
           "measuredLocalMs": 32
         }
       }
