@@ -90,6 +90,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Event handlers are recognized in the same way in React, Vue, Svelte, Angular, Alpine and HTML, also `x-on:`, `on:click` without a value, `{onclick}` and `(click)`. The click rule, `dsaf/no-useless-hover` and the IME keydown rule can report new findings.
 - `dsaf/no-hover-on-disabled` no longer reports `hover:` on an element when only its children have a `disabled:` style.
 - A color outside sRGB is no longer an `exact` match for the sRGB value it is clipped to, because the two differ on a wide-gamut screen. Such findings become `near` or `novel`, and `dsaf fix` replaces a `near` one only with `--allow-near`. This affects saturated OKLCH colors such as those in the Tailwind v4 palette.
+- Findings in Lit `` html`…` `` templates have their real column (before: always 1). On a line with more than 80 characters of code, a waiver covers one of them, as everywhere else.
 
 ### Hardening and fixes
 
@@ -147,6 +148,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - An element with a static and a bound `class` or `style` (Vue, Angular) is judged by both. An image inside `style="display: none" :style="…"` is no longer reported, and an old token in a static class next to a binding is.
 - A message shows `…` for a value that DSAF cannot read, no longer an internal placeholder.
 - Ending the MCP server also ends a running `dsaf_inspect` and its browser. The dense output of `dsaf_fix_preview` no longer shows `afterFloor=0` when nothing was fixed.
+- Large color maps in SCSS are scanned in linear time: a map with 4,000 colors takes 0.2 seconds instead of 4. Colors more than 6,000 characters into such a map are no longer reported as hardcoded.
 
 ## v2026.12.15 (2026-12-19)
 
