@@ -2365,6 +2365,11 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.deepEqual(parseDesignMd(readDesignMdBounded(swapped.file)).colors, { dark: { ink: "#f9fafb", canvas: "#111827" }, ink: "#111827", canvas: "#ffffff" }, "R14-tokens-80: any order");
       const plain = contrastOf(table("| Role | Hex | Use |", ["| Ink | #111827 | Dark |", "| Canvas | #ffffff | #333333 |"]), "plain");
       assert.deepEqual(parseDesignMd(readDesignMdBounded(plain.file)).colors, { ink: "#111827", canvas: "#ffffff" }, "R14-tokens-80: no such column");
+
+      // R14-tokens-84: an escaped pipe is text of its cell and moves no column.
+      const piped = contrastOf(table("| Role | Light | Dark |", ["| Canvas \\| page | #ffffff | #111111 |", "| Ink | #111111 | #eeeeee |", "| Primary | #1d4ed8 | #93c5fd |"]), "piped");
+      assert.deepEqual(piped.fails, [], "R14-tokens-84");
+      assert.match(exportDesignMd(piped.file, "css"), /:root \{\n {2}--color-canvas[\w-]*: #ffffff;[^}]*\}\n\n[^{]*dark[^{]*\{\n {2}--color-canvas[\w-]*: #111111;/, "R14-tokens-84: light and dark exported");
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

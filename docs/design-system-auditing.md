@@ -57,6 +57,9 @@ How to read the table:
 - When both `X` and `X-bg` exist, `X-foreground` belongs to `X`, and `X-foreground` on `X-bg` is a possible pair. If your file means the other one, declare it.
 - `color` is left out as the first word and after a word for text or fill (`bg-color`). A mode (`light`, `dark`) is left out; at the end of a name it is a mode when both exist and the name says text, fill, border, icon or theme. `on-dark` still finds `bg.dark`.
 - A first word that all names of a file share is their prefix and left out, unless it is a component (`alert.bg`, `alert.danger.text`) or a word for text or fill.
+- Two names that share only a look, a rank or a number, such as `text-primary` on `bg-primary`, are at most a possible pair, also after a prefix, a mode or the name of a brand. The rows that name a component, a tone or the numbers themselves are the exception.
+- When a fill has an `on-` text of its own, `text-danger` on it is a possible pair: with `text-on-danger` for `surface-danger`, or `foreground.onEmphasis` for `background.dangerEmphasis`.
+- Names below a group `primitive`, `raw` or `scale` (or `primitives`, `scales`) are raw colors and are left out, unless a pair is declared. Below `palette`, where MUI has its roles, the table counts (`palette.primary.contrastText` on `palette.primary.main`), but no combination outside the table is reported, so a scale such as `palette.blue.500` gives nothing.
 
 | Text | Fill | Known from, conditions |
 |---|---|---|
@@ -65,11 +68,14 @@ How to read the table:
 | `X-foreground`, `X-fg` | `X`, `X-color` | shadcn/ui, HeroUI: `card-foreground` on `card`; without such a fill also `X-FILL`, `FILL-X` |
 | `X-contrast`, `X-contrast-text`, `X-contrast-color` | `X`, `X-color`, `X-main`, `X-9`, `X-solid`, `X-filled` | MUI (`main`), Radix Themes (`9`), Chakra UI (`solid`), Mantine (`filled`), PrimeVue; without such a fill also `X-FILL` |
 | `X-content` | `X` | daisyUI: `success-content` on `success` |
-| `X-text`, `X-ink`, `X-color`, `X-NOUN`, `X-NOUN-color` | `X-FILL` | Bootstrap: `btn-color` on `btn-bg` |
+| `X-text`, `X-ink`, `X-color`, `X-NOUN`, `X-NOUN-color` | `X-FILL` | Bootstrap: `btn-color` on `btn-bg`; possible only when the fill has an `on-` text |
 | `X-text`, `X-ink`, `X-color`, `X-NOUN`, `X-NOUN-color` | `X` | `card-text` on `card`; `danger-text` is as often a text for the page; X ends in `card`, `panel`, `canvas`, `surface`, `layer`, `page` |
-| `X-TEXT-Y`, `X-color-Y` | `X-FILL-Y` | Carbon: `tag-color-red` on `tag-background-red` |
-| `X-TEXT-Y`, `X-color-Y` | `X-FILL` | **Possible pair** for a text without a fill of its own; `card-text-2` on `card-bg` |
-| `TEXT-X` | `FILL-X` | Primer: `fgColor-muted` on `bgColor-muted`; X is no word for a look or rank |
+| `X-TEXT-Y`, `X-color-Y` | `X-FILL-Y` | Carbon: `tag-color-red` on `tag-background-red`; Fluent UI: `neutral-foreground-1` on `neutral-background-1`; Y is a word for a look or rank only when X names a component, and a number also when X ends in a word of `TONE`; possible only when the fill has an `on-` text |
+| `palette-X-foreground-Y` | `palette-X-background-Y` | Fluent UI |
+| `X-TEXT-Y`, `X-color-Y` | `X-FILL` | **Possible pair** for a text without a fill of its own; `card-text-2` on `card-bg`; Y is a word for a look or rank only when X names a component, but it can be a number |
+| `TEXT-X` | `FILL-X` | Primer: `fgColor-muted` on `bgColor-muted`; X is no word for a look or rank; possible only when the fill has an `on-` text |
+| `text-1` | `surface-1` | Open Props |
+| `text-2` | `surface-2` | Open Props |
 | `muted-foreground` | `background`, `card`, `popover` | shadcn/ui |
 | `on-surface`, `on-surface-variant` | `surface`, `surface-dim`, `surface-bright`, `surface-container`, `surface-container-lowest`, `surface-container-low`, `surface-container-high`, `surface-container-highest` | Material 3; only in a file with `primary-container`, `surface-container` |
 | `on-X-fixed-variant` | `X-fixed` | Material 3 |
@@ -84,12 +90,12 @@ How to read the table:
 | `text`, `text-TONE`, `X-text` | `bg-container`, `bg-elevated` | Ant Design; only in a file with `bg-layout` |
 | `text-inverse`, `text-X-inverse` | `background-X-bold` | Atlassian |
 | `text-accent-X-bolder` | `background-accent-X-subtle` | Atlassian |
-| `text-accent-X-bolder` | `background-accent-X-bolder` | **No pair**; Atlassian: the text is for the `subtle` fill |
-| `text-inverse` | `background-warning-bold` | **No pair**; Atlassian: it has `text.warning.inverse` |
-| `tertiary-color` | `tertiary-bg` | **No pair**; Bootstrap: two ranks, the lightest text and the lightest fill |
-| `neutral-foreground-4` | `neutral-background-4` | **No pair**; Fluent UI: the numbers are ranks |
-| `status-X-foreground-3`, `palette-X-foreground-3` | `status-X-background-3`, `palette-X-background-3` | **No pair**; Fluent UI: one color for both |
-| `brand-foreground-inverted` | `brand-background-inverted` | **No pair**; Fluent UI: text for the inverted neutral fill |
+| `text-accent-X-bolder` | `background-accent-X-bolder` | **No pair**, also in a group; Atlassian: the text is for the `subtle` fill |
+| `text-inverse` | `background-warning-bold` | **No pair**, also in a group; Atlassian: it has `text.warning.inverse` |
+| `tertiary-color` | `tertiary-bg` | **No pair**, also in a group; Bootstrap: two ranks, the lightest text and the lightest fill |
+| `neutral-foreground-4` | `neutral-background-4` | **No pair**, also in a group; Fluent UI: the numbers are ranks |
+| `status-X-foreground-3`, `palette-X-foreground-3` | `status-X-background-3`, `palette-X-background-3` | **No pair**, also in a group; Fluent UI: one color for both |
+| `brand-foreground-inverted` | `brand-background-inverted` | **No pair**, also in a group; Fluent UI: text for the inverted neutral fill |
 | `TEXT`, `TEXT-TEXT`, `NOUN`, `on-SURFACE`, `TEXT-on-SURFACE`, `TEXT-TONE`, `TEXT-TONE-TONE`, `NOUN-TONE`, `body-TEXT`, `body-color`, `default-TEXT`, `base-TEXT`, `main-TEXT`, `page-TEXT`, `muted-TEXT`, `link-TEXT`, `TEXT-TONE-hover`, `TEXT-link-active`, `link-TEXT-hover`, `link-TEXT-active` | `SURFACE`, `card`, `panel`, `layer`, `SURFACE-PLACE`, `SURFACE-PLACE-PLACE`, `PLACE-SURFACE`, `PLACE-SURFACE-PLACE`, `SURFACE-SURFACE`, `SURFACE-PLACE-SURFACE`, `layer-PLACE`, `card-PLACE`, `panel-PLACE` | Page text on the page and its plain surfaces |
 
 | Words | |

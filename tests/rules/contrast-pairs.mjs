@@ -8,8 +8,9 @@ import * as data from "../../skill/scripts/lib/contrast-pairs.mjs";
 import { analyzeDtcgModesAndContrast } from "../../skill/scripts/audit-tokens.mjs";
 
 const code = (names) => names.map((n) => `\`${n}\``).join(", ");
-const note = ({ next, when, only, except, no, possible, from }) =>
-  [no && "**No pair**", possible && "**Possible pair** for a text without a fill of its own", from, next && `without such a fill also ${code(next)}`, when && `only in a file with ${code(when)}`, only && `X ends in ${code(only)}`, except && "X is no word for a look or rank"].filter(Boolean).join("; ");
+const note = ({ next, when, only, except, ownText, no, possible, from }) =>
+  [no && "**No pair**, also in a group", possible && "**Possible pair** for a text without a fill of its own", from, next && `without such a fill also ${code(next)}`, when && `only in a file with ${code(when)}`, only && `X ends in ${code(only)}`, except === "X" && "X is no word for a look or rank",
+    except === "Y" && "Y is a word for a look or rank only when X names a component" + (possible ? ", but it can be a number" : ", and a number also when X ends in a word of `TONE`"), ownText && "possible only when the fill has an `on-` text"].filter(Boolean).join("; ");
 export const docsTables = () => [
   [
     "| Text | Fill | Known from, conditions |",
@@ -44,11 +45,13 @@ const SPELLINGS = {
   "mode last": (n) => [`${n}.light`, `${n}.dark`],
   "mode first": (n) => [`light.${n}`, `dark.${n}`],
 };
+/** Only for names that are no pair: a page text of one brand is not known as one. */
+const NEAR_MISS_SPELLINGS = { ...SPELLINGS, "brand group": (n) => [`brandA.${n}`, `brandB.${n}`], "nested prefix": (n) => [`acme.color.${n.replaceAll("-", ".")}`] };
 // Only after such a word "light" and "dark" at the end are modes and no shades.
 const ROLE_RE = new RegExp(`(?:^|-)(?:${[...data.SETS.TEXT, ...data.SETS.NOUN, ...data.SETS.SURFACE, "card", "panel", "layer", "body-color"].join("|")})(?:-|$)`);
 const gates = (names, spelling) => {
-  const colors = names.flatMap(SPELLINGS[spelling]).map((path) => ({ path, value: "#777777", type: "color" }));
-  const [text, fill] = names.map((n) => SPELLINGS[spelling](n));
+  const colors = names.flatMap(NEAR_MISS_SPELLINGS[spelling]).map((path) => ({ path, value: "#777777", type: "color" }));
+  const [text, fill] = names.map((n) => NEAR_MISS_SPELLINGS[spelling](n));
   return analyzeDtcgModesAndContrast(colors).contrast.failingPairs.some((p) => text.includes(p.fg) && fill.includes(p.bg));
 };
 /** Every row with made-up names, in every spelling and state: the cases with a wrong answer. */
@@ -56,7 +59,7 @@ export function wrongPairs() {
   const wrong = [];
   let count = 0;
   const [texts, fills] = [data.PAGE_TEXT, data.PAGE_FILL].map((patterns) => patterns.flatMap((p) => namesOf(p)));
-  const check = (want, names, spellings = Object.keys(SPELLINGS)) => {
+  const check = (want, names, spellings = Object.keys(want ? SPELLINGS : NEAR_MISS_SPELLINGS)) => {
     for (const spelling of spellings) {
       count++;
       if (gates([...names, "zork-ring", "quux-line"], spelling) !== want) wrong.push(`${spelling}: ${names.join(", ")}: ${want ? "not gated" : "gated"}`);
@@ -79,9 +82,9 @@ export function wrongPairs() {
           const isBound = [textPattern, fillPattern].every((p) => /(?:^|-)X(?:-|$)/.test(p));
           for (let i = 0; i < Math.max(texts.length, fills.length); i++) {
             const [text, fill] = [texts[i % texts.length], fills[i % fills.length]];
-            if (row.no || row.possible) check(false, [text, fill, ...more], ["dashed", "nested"]);
+            if (row.no || row.possible) check(false, [text, fill, ...more]);
             else if (text !== fill && !more.includes(fill) && !/-surface-color$/.test(text)) checkStates(text, fill, more);
-            if (!row.no && !row.possible) check(false, [text, isBound ? namesOf(fillPattern, `zork-${X}`, "loud")[i % fills.length] : fill.replace(/[^-]+$/, "zork"), ...more], ["dashed"]);
+            if (!row.no && !row.possible) check(false, [text, isBound ? namesOf(fillPattern, `zork-${X}`, "loud")[i % fills.length] : fill.replace(/[^-]+$/, "zork"), ...more]);
             if (row.next?.includes(fillPattern)) check(false, [text, fill, ...namesOf(row.fill[0], X, "loud")], ["dashed"]);
           }
         }
@@ -89,7 +92,20 @@ export function wrongPairs() {
     }
   }
   for (const text of texts) for (const fill of fills.filter((_, i) => i % 7 === texts.indexOf(text) % 7)) check(true, [text, fill], ["dashed", "nested", "group", "mode last"]);
-  for (const text of texts) check(false, [text, "bg-zork"], ["dashed"]);
+  for (const text of texts) check(false, [text, "bg-zork"]);
+  // Two names that share only a rank, a look or a shade; and a fill that has an "on-" text of its own.
+  for (const [i, text] of data.SETS.TEXT.entries()) {
+    const fill = data.SETS.FILL[i];
+    for (const look of ["primary", "secondary", "red", "4", "gray-900", "blue-4"]) check(false, [`${text}-${look}`, `${fill}-${look}`]);
+    for (const [X, on] of [["violet", "violet"], ["violet-emphasis", "emphasis"]]) {
+      for (const more of [`on-${on}`, `${text}-on-${on}`]) {
+        check(true, [`${text}-${X}`, `${fill}-${X}`]);
+        check(false, [`${text}-${X}`, `${fill}-${X}`, more]);
+        check(false, [`${text}-${X}`, `${fill}-${X}-default`, more], ["dashed", "nested", "prefix", "brand group"]);
+        if (X === on && /text|ink/.test(text)) check(false, [`${X}-${text}`, `${X}-${fill}`, more]);
+      }
+    }
+  }
   for (const fill of fills) check(false, ["text", fill, `${fill}-foreground`], ["dashed"]);
   return { count, wrong };
 }
@@ -156,6 +172,23 @@ export const PUBLISHED = [
     system: "Open Props 1.7.23",
     tokens: "link #4263eb, link-visited #ae3ec9, text-1 #030507, text-2 #495057, surface-1 #f8f9fa, surface-2 #e9ecef, surface-3 #dee2e6, surface-4 #ced4da",
     pairs: "text-1 > surface-1; text-2 > surface-2",
+  },
+  // Names of Arco Design: "4" is the lightest text and the strongest fill.
+  {
+    system: "Arco Design names",
+    tokens: "color-text-1 #1d2129, color-text-4 #c9cdd4, color-fill-1 #f7f8fa, color-fill-4 #c9cdd4, color-bg-1 #ffffff, color-bg-4 #ffffff",
+  },
+  {
+    system: "MUI theme",
+    tokens: `palette.primary.main #1976d2, palette.primary.contrastText #fff, palette.warning.main #ed6c02, palette.warning.contrastText #fff, palette.text.primary rgba(0,0,0,0.87), palette.text.secondary rgba(0,0,0,0.6),
+      palette.background.default #fff, palette.background.paper #fff, palette.grey.50 #fafafa, palette.grey.900 #212121, palette.common.black #000, palette.common.white #fff, palette.action.active rgba(0,0,0,0.54)`,
+    pairs: "palette.primary.contrastText > palette.primary.main; palette.warning.contrastText > palette.warning.main; palette.text.primary palette.text.secondary > palette.background.default palette.background.paper",
+    failing: "palette.warning.contrastText > palette.warning.main",
+  },
+  {
+    system: "Zendesk Garden names",
+    tokens: `foreground.default #293239, foreground.danger #cd3642, foreground.dangerEmphasis #8c232c, foreground.onEmphasis #ffffff, background.default #ffffff, background.danger #fff0f1, background.dangerEmphasis #cd3642`,
+    pairs: "foreground.default foreground.danger foreground.dangerEmphasis > background.default; foreground.danger > background.danger",
   },
   {
     system: "Polaris 9.4.2",

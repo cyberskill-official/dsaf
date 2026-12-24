@@ -9650,6 +9650,21 @@ export function runSelfTest({
     }
   });
 
+  // Colors under "palette" are compared when the table has both names; raw scales, and the groups for raw colors, never are.
+  section("r14-tokens-83", () => {
+    const pairsOf = (names) => {
+      const { failingPairs, possiblePairs = [] } = analyzeDtcgModesAndContrast(names.map((path) => ({ path, value: "#777777", type: "color" }))).contrast;
+      return [failingPairs, possiblePairs].map((pairs) => pairs.map((p) => `${p.fg} > ${p.bg}`).sort());
+    };
+    const roles = ["primary.main", "primary.contrastText", "text.primary", "background.default"];
+    const scales = ["gray", "red", "blue", "brand", "neutral", "secondary", "accent"].flatMap((hue) => [50, 100, 500, 900, 950, 1, 9, 12].map((step) => `${hue}.${step}`)).concat("black", "white", "divider");
+    const found = (group) => [`${group}.primary.contrastText > ${group}.primary.main`, `${group}.text.primary > ${group}.background.default`];
+    for (const group of ["palette", "color.palette"]) assert.deepEqual(pairsOf([...roles, ...scales].map((n) => `${group}.${n}`)), [found(group), []], `R14-tokens-83: ${group}`);
+    for (const group of ["primitive", "primitives", "raw", "scale", "scales", "color.primitive"]) assert.deepEqual(pairsOf([...roles, ...scales].map((n) => `${group}.${n}`)), [[], []], `R14-tokens-83: ${group}`);
+    for (const group of ["palette", "palettes", "primitive", "raw", "scale"])
+      assert.deepEqual(pairsOf(["text.primary", "text.accent", "bg.default", ...scales.map((n) => `${group}.${n}`)]), [["text.accent > bg.default", "text.primary > bg.default"], []], `R14-tokens-83: ${group} next to roles`);
+  });
+
   if (finish() !== 0) return 1;
   console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
   return 0;

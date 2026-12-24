@@ -1235,7 +1235,8 @@ function normalizeTokenSlug(rawLabel) {
     .replace(/^-+|-+$/g, "");
 }
 
-const tableCells = (line) => line.trim().replace(/^\||\|$/g, "").split("|");
+/** The cells of a table row. An escaped pipe is text of its cell. */
+const tableCells = (line) => line.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/).map((cell) => cell.replaceAll("\\|", "|"));
 
 function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
   const lines = String(bodyText || "").split("\n");

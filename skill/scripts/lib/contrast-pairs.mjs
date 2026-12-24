@@ -35,9 +35,11 @@ export const LOOKS = list("white black light dark gray grey red orange yellow gr
 
 /**
  * X and Y stand for one or more words, the same in both names. `next`: fills of the text only when the file has none of
- * `fill` for the same X. `when`: the row counts only in a file with one of these names. `except`: X is none of LOOKS and no
- * shade ("gray-900"). Y never is a word of TEXT ("text-on-x" on "text-x"). `only`: the last word of X, without a number, is one of these.
- * `possible`: a possible pair at most, for a text without a fill of its own. `no`: such names are no pair, whatever another row says.
+ * `fill` for the same X. `when`: the row counts only in a file with one of these names. `except`: X (or Y) is not only LOOKS
+ * and numbers, and has no shade ("gray-900"). Such a Y is right after a component, and a number also after a word of TONE
+ * or in a possible pair. Y never is a word of TEXT ("text-on-x" on "text-x"). `only`: the last word of X, without a number, is one of these. `ownText`: a possible pair at
+ * most when the fill has an "on-" text of its own. `possible`: a possible pair at most, for a text without a fill of its own. `no`:
+ * such names are no pair, whatever another row says.
  */
 export const PAIR_ROWS = [
   { text: ["on-X", "TEXT-on-X"], fill: ["X", "X-color", "brand-X"], next: ["FILL-X", "X-FILL"], from: "Material 3: `on-primary` on `primary`" },
@@ -45,11 +47,14 @@ export const PAIR_ROWS = [
   { text: ["X-foreground", "X-fg"], fill: ["X", "X-color"], next: ["X-FILL", "FILL-X"], from: "shadcn/ui, HeroUI: `card-foreground` on `card`" },
   { text: ["X-contrast", "X-contrast-text", "X-contrast-color"], fill: ["X", "X-color", "X-main", "X-9", "X-solid", "X-filled"], next: ["X-FILL"], from: "MUI (`main`), Radix Themes (`9`), Chakra UI (`solid`), Mantine (`filled`), PrimeVue" },
   { text: ["X-content"], fill: ["X"], from: "daisyUI: `success-content` on `success`" },
-  { text: ["X-text", "X-ink", "X-color", "X-NOUN", "X-NOUN-color"], fill: ["X-FILL"], from: "Bootstrap: `btn-color` on `btn-bg`" },
+  { text: ["X-text", "X-ink", "X-color", "X-NOUN", "X-NOUN-color"], fill: ["X-FILL"], ownText: true, from: "Bootstrap: `btn-color` on `btn-bg`" },
   { text: ["X-text", "X-ink", "X-color", "X-NOUN", "X-NOUN-color"], fill: ["X"], only: list("card panel canvas surface layer page"), from: "`card-text` on `card`; `danger-text` is as often a text for the page" },
-  { text: ["X-TEXT-Y", "X-color-Y"], fill: ["X-FILL-Y"], from: "Carbon: `tag-color-red` on `tag-background-red`" },
-  { text: ["X-TEXT-Y", "X-color-Y"], fill: ["X-FILL"], possible: true, from: "`card-text-2` on `card-bg`" },
-  { text: ["TEXT-X"], fill: ["FILL-X"], except: true, from: "Primer: `fgColor-muted` on `bgColor-muted`" },
+  { text: ["X-TEXT-Y", "X-color-Y"], fill: ["X-FILL-Y"], except: "Y", ownText: true, from: "Carbon: `tag-color-red` on `tag-background-red`; Fluent UI: `neutral-foreground-1` on `neutral-background-1`" },
+  { text: ["palette-X-foreground-Y"], fill: ["palette-X-background-Y"], from: "Fluent UI" },
+  { text: ["X-TEXT-Y", "X-color-Y"], fill: ["X-FILL"], except: "Y", possible: true, from: "`card-text-2` on `card-bg`" },
+  { text: ["TEXT-X"], fill: ["FILL-X"], except: "X", ownText: true, from: "Primer: `fgColor-muted` on `bgColor-muted`" },
+  { text: ["text-1"], fill: ["surface-1"], from: "Open Props" },
+  { text: ["text-2"], fill: ["surface-2"], from: "Open Props" },
   { text: ["muted-foreground"], fill: ["background", "card", "popover"], from: "shadcn/ui" },
   {
     text: ["on-surface", "on-surface-variant"],
@@ -93,11 +98,15 @@ const compile = (pattern) => {
 /** The names that a fill pattern stands for when X and Y are known: "X-FILL" is "card-bg", "card-background" and so on. */
 const namesFor = (pattern, known) => pattern.split("-").reduce((names, p) => names.flatMap((n) => (known[p] ? [known[p]] : SETS[p] ?? [p]).map((w) => (n ? `${n}-${w}` : w))), [""]);
 const hasUnknown = (pattern, known) => /(?:^|-)[XY](?:-|$)/.test(pattern.replace(/(^|-)([XY])(?=-|$)/g, (m, dash, p) => (known[p] ? dash : m)));
-const rows = PAIR_ROWS.map((row) => ({ ...row, test: row.text.map(compile), when: row.when?.map(compile) }));
+/** A row for no pair also counts in a group, such as "brandA.tertiary-color". */
+const inGroup = (row, patterns) => (row.no ? patterns.flatMap((p) => [p, `Y-${p}`]) : patterns);
+const rows = PAIR_ROWS.map((row) => ({ ...row, fill: inGroup(row, row.fill), test: inGroup(row, row.text).map(compile), when: row.when?.map(compile) }));
 const [pageText, pageFill] = [PAGE_TEXT, PAGE_FILL].map((patterns) => patterns.map(compile));
 
 const [ignored, normal, states, components] = [IGNORED_WORDS, NORMAL_WORDS, STATE_WORDS, COMPONENT_WORDS].map((words) => new Set(words));
 const roleWords = new Set([...SETS.TEXT, ...SETS.FILL]);
+/** Nothing but words for a look or rank ("primary", "4", "primary-light"), or a shade. */
+const isLook = (name) => name.split("-").every((w) => LOOKS.includes(w) || /^\d+$/.test(w)) || SHADE_RE.test(name);
 
 /** The words of a token name: path, dashes, camel case and digits. "accent1Text" is accent, 1, text. */
 const nameWords = (path) =>
@@ -112,6 +121,7 @@ const nameWords = (path) =>
     .map((w) => (/^colou?rs?$/.test(w) ? "color" : w));
 const withoutColorGroup = (words) => words.slice(words.findIndex((w) => w !== "color"));
 
+const textEndRe = new RegExp(`(?:^|-)(?:${SETS.TEXT.join("|")})$`);
 const cached = (fn) => {
   const known = new Map();
   return (key) => known.get(key) ?? known.set(key, fn(key)).get(key);
@@ -150,7 +160,10 @@ export function contrastPairTest(entries) {
 
   const activeRows = rows.filter((row) => !row.when || readings.some((r) => row.when.some((test) => test(r.replace(/-(?:light|dark)$/, "")))));
   const allFills = cached((pattern) => readings.filter(compile(pattern)).flatMap((r) => byName.get(r)));
-  const isTextOfRow = (row, { X, Y }) => !SETS.TEXT.includes(Y) && !(row.except && (LOOKS.includes(X) || SHADE_RE.test(X))) && !(row.only && !row.only.includes(X.replace(/-\d+$/, "").split("-").at(-1)));
+  // Without a component, "acme.text.primary" is a brand or a mode and a rank.
+  const isRank = (row, { X, Y }) =>
+    row.except === "X" ? isLook(X) : isLook(Y) && !X.split("-").some((w) => components.has(w)) && !(/^\d+$/.test(Y) && (row.possible || SETS.TONE.includes(X.split("-").at(-1))));
+  const isTextOfRow = (row, { X, Y }) => !SETS.TEXT.includes(Y) && !(row.except && isRank(row, { X, Y })) && !(row.only && !row.only.includes(X.replace(/-\d+$/, "").split("-").at(-1)));
   const matchesOf = (text, row) => row.test.flatMap((test) => text.readings.map(test)).filter((m) => m && isTextOfRow(row, m));
   /** What the rows give for a name as the text: for each row its fills, and the fills of `next`. */
   const hits = cached((text) =>
@@ -164,6 +177,17 @@ export function contrastPairTest(entries) {
   const texts = new Set(names.filter((n) => activeRows.some((row) => !row.no && !row.possible && matchesOf(n, row).length > 0)));
   /** A token that is itself the text of another one ("card-color" with "card-bg") is no fill. */
   const isFill = cached((n) => !n.isPageText && !hits(n).some((found, i) => !activeRows[i].no && found.flat().length > 0));
+  // What an "on-" text stands on, as "group|name": "text-on-danger" is for "bg-danger" and "danger-bg", "text-on-emphasis" for "bg-danger-emphasis", "tag-on-red" for "tag-bg-red".
+  const onTexts = new Set(
+    readings.map((r) => /^(?:(.+)-)?on-(.+)$/.exec(r)).filter(Boolean).map(([, group = "", name]) => `${group.replace(textEndRe, "")}|${name}`)
+  );
+  const hasOnText = cached((n) => {
+    const words = n.readings[0].split("-");
+    const at = words.findIndex((w) => SETS.FILL.includes(w));
+    const [before, after] = [words.slice(0, Math.max(at, 0)), words.slice(at + 1)];
+    const isOwn = (group, name) => onTexts.has(`${group.join("-")}|${name.join("-")}`);
+    return at !== -1 && (after.length > 0 ? after.some((_, i) => isOwn(before, after.slice(i))) : before.some((_, i) => isOwn(before.slice(0, i), before.slice(i))));
+  });
   /** The fills of a text, each "yes" or "next", when the states are left out. */
   const fillsOf = cached((text) => {
     const fills = new Map();
@@ -172,7 +196,7 @@ export function contrastPairTest(entries) {
       const [first, next] = found[i];
       if (row.no || row.possible) return;
       for (const n of next) if (first.length === 0 || !fills.has(n)) fills.set(n, first.length === 0 ? "yes" : "next");
-      for (const n of first) fills.set(n, "yes");
+      for (const n of first) fills.set(n, row.ownText && hasOnText(n) ? fills.get(n) ?? "next" : "yes");
     });
     if (fills.size === 0) for (const n of found.filter((_, i) => activeRows[i].possible).flat(2)) fills.set(n, "next");
     for (const n of found.filter((_, i) => activeRows[i].no).flat(2)) fills.delete(n);

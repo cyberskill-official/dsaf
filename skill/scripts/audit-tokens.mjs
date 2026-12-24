@@ -4383,6 +4383,8 @@ export function analyzeDtcgModesAndContrast(source) {
   const nonFillRe = /(?:^|[._-])(?:border|stroke|outline|ring|divider|shadow|icon)(?:\d+)?(?:$|[._-])/;
   const isNonFillPath = (p) => nonFillRe.test(stripCompSlug(splitCamel(p)));
   const primitiveNamespaceRe = /(?:^|\.)(?:primitives?|palettes?|raw|scales?)(?:\.|$)/i;
+  // Colors under "palette" are raw ones too, but MUI has its roles there: only names of the table are compared.
+  const rawNamespaceRe = /(?:^|\.)(?:primitives?|raw|scales?)(?:\.|$)/i;
   const numericScaleStepRe = /(?:^|[._-])(?:25|50|75|[1-9]00|950)(?:$|[._-])/;
   const stripModePath = (entry) => splitCamel(entry.roleBasePath ?? entry.path);
   const modeFlags = new Map();
@@ -4471,6 +4473,7 @@ export function analyzeDtcgModesAndContrast(source) {
     if (isFgPath(bg.path) || !bgRe.test(bgName) || numericScaleStepRe.test(fgName) || numericScaleStepRe.test(bgName)) return false;
     const test = pairTests.get(fg.mode);
     if (test.pair(fg, bg) === "next") return true;
+    if (primitiveNamespaceRe.test(fg.path) || primitiveNamespaceRe.test(bg.path)) return false;
     if (test.isTaken(fg) || test.isTaken(bg)) return false;
     const [fgComp, bgComp] = [fg, bg].map((c) => extractCompSlug(stripModePath(c)));
     if (fgComp && bgComp && fgComp !== bgComp) return false;
@@ -4481,14 +4484,14 @@ export function analyzeDtcgModesAndContrast(source) {
   };
   outerFgLoop: for (const fg of resolvedColors) {
     const fgNormPath = splitCamel(fg.path);
-    if (primitiveNamespaceRe.test(fg.path) || isNonFillPath(fg.path) || (fg.alpha ?? 1) <= 0) continue;
+    if (rawNamespaceRe.test(fg.path) || isNonFillPath(fg.path) || (fg.alpha ?? 1) <= 0) continue;
     if (isSkeletonPath(fgNormPath) || isSyntaxPunctuationPath(fgNormPath)) continue;
     if (/(?:^|[._-])(?:disabled|inactive|transparent)(?:$|[._-])/.test(fgNormPath)) continue;
     const isText = isFgPath(fg.path);
     if (!isText && !pairTests.get(fg.mode).isText(fg)) continue;
     for (const bg of resolvedByMode.get(fg.mode) || []) {
       if (++contrastPairEvals > MAX_CONTRAST_PAIRS) break outerFgLoop;
-      if (fg.path === bg.path || (bg.alpha ?? 1) < 1 || primitiveNamespaceRe.test(bg.path) || isNonFillPath(bg.path)) continue;
+      if (fg.path === bg.path || (bg.alpha ?? 1) < 1 || rawNamespaceRe.test(bg.path) || isNonFillPath(bg.path)) continue;
       const isUsed = isUsedPair(fg, bg);
       if (!isUsed && !(isText && isPossiblePair(fg, bg))) continue;
       addPair(fg, bg, isUsed);
