@@ -46,6 +46,19 @@
         }
       }
     },
+    "profile": { "type": "string", "description": "Optional. The gate profile of the run (written by the command)." },
+    "ruleSet": { "type": "string", "description": "Optional. Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version." },
+    "config": {
+      "type": "object",
+      "description": "Optional. Present when a dsaf.config.json applied; the fields of `config` in dsaf-audit/1.",
+      "required": ["path", "hash"],
+      "properties": {
+        "path": { "type": "string" },
+        "hash": { "type": "string" },
+        "rulesOff": { "type": "array", "items": { "type": "string" }, "description": "Optional. Rule ids the config sets to \"off\"." }
+      }
+    },
+    "leftOut": { "type": "array", "items": { "type": "string" }, "description": "Optional. Files and directories of the target that the scan did not read: excluded, ignored in the config, too large, binary or a bundle." },
     "invalidTokenFiles": {
       "type": "array"
     },
@@ -183,7 +196,12 @@
               "description": "Deprecated: DSAF no longer computes APCA contrast, so this is always 0. The key will be removed in the next schema major version."
             },
             "failingPairs": {
-              "type": "array"
+              "type": "array",
+              "description": "Pairs below 4.5:1 that their names or a declaration show to be used together (dsaf/dtcg-contrast-fail)."
+            },
+            "possiblePairs": {
+              "type": "array",
+              "description": "Pairs below 4.5:1 that nothing shows to be used together (dsaf/dtcg-contrast-possible); not counted in wcagFailures."
             },
             "samplePairs": {
               "type": "array"

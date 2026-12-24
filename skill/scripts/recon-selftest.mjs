@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   RECON_MODULE_URL,
@@ -1323,13 +1324,13 @@ export function runSelfTest({
       writeFileSync(join(redosWs, "a".repeat(30), "index.js"), "export const x = 1;\n");
       const t0 = Date.now();
       analyzeDirectory(redosWs);
-      assert.ok(Date.now() - t0 < 5000, "recon workspace globs must complete in linear time without ReDoS");
+      assert.ok(Date.now() - t0 < budgetMs(5000), "recon workspace globs must complete in linear time without ReDoS");
       const unbWs = join(scratch, "r10-unb-braces");
       mkdirSync(unbWs, { recursive: true });
       writeFileSync(join(unbWs, "package.json"), JSON.stringify({ name: "ws-unb", workspaces: ["{".repeat(40_000)] }));
       const tBr0 = performance.now();
       analyzeDirectory(unbWs);
-      assert.ok(performance.now() - tBr0 < 2500, "R10-SEC-M8: 40k unclosed workspace braces must expand in <2500ms");
+      assert.ok(performance.now() - tBr0 < budgetMs(2500), "R10-SEC-M8: 40k unclosed workspace braces must expand in <2500ms");
 
       // R12-SEC-M8: pathological repeated `import` without ReDoS completes linearly (<250ms)
       const redosImp = join(scratch, "r12-redos-imp");
@@ -1338,7 +1339,7 @@ export function runSelfTest({
       writeFileSync(join(redosImp, "src/App.tsx"), `${"import a b ".repeat(8000)}from "x"\nexport const App = () => null;\n`);
       const tImp0 = performance.now();
       analyzeDirectory(redosImp);
-      assert.ok(performance.now() - tImp0 < 2500, "R12-SEC-M8: adversarial import clause must finish in <2500ms");
+      assert.ok(performance.now() - tImp0 < budgetMs(2500), "R12-SEC-M8: adversarial import clause must finish in <2500ms");
 
       // Round 1 regressions (C-22, C-34, C-35)
       // C-22 / #23-7: type-only specifiers and TS generic type-arg syntax must not trigger Mode C
@@ -1706,6 +1707,8 @@ export function runSelfTest({
         mkdirSync(join(c1213Dir, ".pnpm-store/Build/components"), { recursive: true });
         mkdirSync(join(c1213Dir, ".pnpm-store/sub/build/components"), { recursive: true });
         mkdirSync(join(c1213Dir, "src/components"), { recursive: true });
+        writeFileSync(join(c1213Dir, "sub/package.json"), "{}"); // build/ is output at the top of a package only (default-exclusions.mjs)
+        writeFileSync(join(c1213Dir, ".pnpm-store/sub/package.json"), "{}");
         writeFileSync(join(c1213Dir, "Build/components/Btn.tsx"), "export const Btn = () => null;\n");
         writeFileSync(join(c1213Dir, "sub/build/components/LowerSkip.tsx"), "export const LowerSkip = () => null;\n");
         writeFileSync(join(c1213Dir, ".pnpm-store/Build/components/SymBtn.tsx"), "export const SymBtn = () => null;\n");
@@ -1725,7 +1728,7 @@ export function runSelfTest({
           expectedWalkComponents,
           `C12-13: collectFiles must keep Build/ and symlink to .pnpm-store/Build/ while excluding build/ (got ${walkRes.counts.components})`
         );
-        assert.equal(walkRes.filesScanned, expectedWalkComponents);
+        assert.equal(walkRes.filesScanned, expectedWalkComponents + 1, "the components and sub/package.json");
 
         const preAll = [
           join(c1213Dir, "Build/components/Btn.tsx"),
@@ -1755,6 +1758,7 @@ export function runSelfTest({
           const c1213LowerDisk = join(scratch, "c12-13-lower-disk");
           mkdirSync(join(c1213LowerDisk, "sub/build/components"), { recursive: true });
           writeFileSync(join(c1213LowerDisk, "sub/build/components/DiskLower.tsx"), "export const DiskLower = () => null;\n");
+          writeFileSync(join(c1213LowerDisk, "sub/package.json"), "{}");
           const bypassProbe = analyzeDirectory(c1213LowerDisk, {
             precollectedFiles: [join(c1213LowerDisk, "sub/Build/components/DiskLower.tsx")],
           });

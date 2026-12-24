@@ -5,23 +5,34 @@
  *   1. the literal equals the token's value (`scaleClass: "exact"`); `near` matches change the rendered color and
  *      are applied only with `--allow-near`;
  *   2. exactly one token has that value (no guessing between tokens that share it);
- *   3. the token is a CSS custom property defined once in the project, at global scope (`:root`, `html`, `:host`,
- *      Tailwind `@theme`), to a static color: a token that a theme block, media query, inline style or script
- *      redefines can equal the literal in one theme and differ in another;
+ *   3. the token is a CSS custom property defined at global scope (`:root`, `html`, `:host`, Tailwind `@theme`) to a
+ *      static color, and its name occurs nowhere else in the project, in any type of text file that DSAF did not write,
+ *      except where it is read or gets the same value (`findOtherTokenUses`). Every other occurrence (a theme block, a template, a script, an
+ *      inline style, `@property`, a class) and every generated name that can match (`--#{$name}`, `--${name}`) may give
+ *      it another value in some theme or state. A token of another file or `<style>` element is written as
+ *      `var(--token, <literal>)`, since that one may not apply on the same page, and a `:host` token only counts
+ *      in the stylesheet or element that defines it; an `@theme` token always keeps the literal as fallback, and is not used under a
+ *      Tailwind `prefix()`. A `:root` in a Vue `<style scoped>` matches nothing and does not count;
  *   4. the literal is a value component of a real property declaration in a stylesheet or a `<style>` block, outside
  *      strings, comments, `url()`, `var()` fallbacks, token or theme blocks, and arguments of functions other than
  *      CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` (Sass/Less functions such as `darken()`,
  *      `rgba(#fff, .5)` or `color.adjust()` need a literal at compile time).
  * `audit-tokens.mjs` computes rules 1 to 4 where it computes the token match and stores the result on the finding as
- * `tokenFix`; `fix-floor.mjs` plans exactly the findings `isTokenFixPlannable` accepts and re-checks the position on
- * the file it is about to write, with the same functions. `findingFixPlannable` extends the same finding-level
- * contract to `dsaf/focus-outline-keyboard-only`, whose rule is fixable but whose CSS `:focus` findings are not.
+ * `tokenFix`; with `--rule` for the finding, `fix-floor.mjs` plans exactly the findings `isTokenFixPlannable` accepts and
+ * re-checks the position on the file it is about to write, with the same functions. `findingFixPlannable` says it for a
+ * plain `dsaf fix`, also for the rules of which only some findings are patched.
  * Zero external dependencies.
  */
 
-import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
+import { isDsafOutput } from "./config.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, markupFileOptions, mergeSortedSpans, skipJsRegexInExpr, splitTopLevelCommas, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
-import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
+import { extractSubjectSelector, isCssControlHoverWithoutDisabledGuard, splitTwColonSegmentsRaw, splitTwTokenParts, stripHoverGuard, stripNotPseudo } from "./dsaf-hook.mjs";
 
 export const TOKEN_FIX_RULES = new Set(["dsaf/hardcoded-color", "dsaf/named-color"]);
 export const TOKEN_FIX_NEAR_FLAG = "--allow-near";
@@ -34,7 +45,7 @@ const TRANSPARENT_AT_RULE_RE = /^@(?:media|supports|layer|container|scope|starti
 const STYLE_FILE_RE = /\.(?:css|scss|pcss|postcss)$/i;
 const MARKUP_FILE_RE = /\.(?:vue|svelte|html?)$/i;
 
-/** True when `dsaf fix` plans this finding (and the `check` hint counts it). One predicate for both. */
+/** True when `dsaf fix` with `--rule` for this finding replaces the color. */
 export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
   const tf = finding?.tokenFix;
   return Boolean(
@@ -48,11 +59,11 @@ export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
 }
 
 // Rules whose findings say, on their own, whether `dsaf fix` patches them (a rule-level `fixable` flag cannot):
-// the token rules through `tokenFix`, and `dsaf/focus-outline-keyboard-only` through the form its message reports.
-// `dsaf/no-transition-all` and `dsaf/no-100vw` are not here: their CSS, inline-style-attribute and JSX style-object
-// findings share one message, so their fixable form cannot be told from the finding without running the planner.
+// `dsaf/focus-outline-keyboard-only` and `dsaf/no-hover-on-disabled` through the form their message reports. Token
+// findings are false: a plain `dsaf fix` lists them, and replaces only with `--rule`.
 export const FOCUS_KEYBOARD_ONLY_RULE = "dsaf/focus-outline-keyboard-only";
-export const FINDING_LEVEL_FIX_RULES = new Set([...TOKEN_FIX_RULES, FOCUS_KEYBOARD_ONLY_RULE]);
+export const HOVER_DISABLED_RULE = "dsaf/no-hover-on-disabled";
+export const FINDING_LEVEL_FIX_RULES = new Set([...TOKEN_FIX_RULES, FOCUS_KEYBOARD_ONLY_RULE, HOVER_DISABLED_RULE]);
 
 /**
  * True when `dsaf fix` patches this `dsaf/focus-outline-keyboard-only` finding: a Tailwind class or `@apply` token
@@ -71,13 +82,36 @@ export function isFocusKeyboardOnlyFixPlannable(finding) {
 }
 
 /**
+ * True when every flagged branch of the selector styles the hovered control itself. With `button:hover .tip`,
+ * `button:hover + .tip`, `button:hover::after` or `:has(button:hover)` a rule styles something else, such as the text that
+ * says why the control is disabled.
+ */
+export function stylesHoveredControl(selector) {
+  const hovers = (text) => (text.match(/(?<!\\):hover(?![\w-])/gi) || []).length;
+  return splitTopLevelCommas(stripHoverGuard(selector)).every((branch) => {
+    if (!isCssControlHoverWithoutDisabledGuard(branch, true)) return true;
+    const read = stripNotPseudo(branch);
+    let subject = extractSubjectSelector(read);
+    if (/::|(?<!\\):(?:before|after)(?![\w-])/i.test(subject) || !isCssControlHoverWithoutDisabledGuard(subject, true)) return false;
+    // `:is(:hover, :focus)` is read as its list; what else is in parentheses, such as `:has(…)`, can be another element.
+    subject = subject.replace(/:(?:is|where)\(((?:[^()\s>+~]|\s*,\s*)*)\)/gi, "$1");
+    for (let prev = ""; prev !== subject; ) subject = (prev = subject).replace(/\([^()]*\)/g, "");
+    return hovers(read) === hovers(subject);
+  });
+}
+
+/**
  * Finding-level fix predicate shared by the `dsaf check` hint and the `dsaf fix` planner: true or false for the rules
  * in FINDING_LEVEL_FIX_RULES, null for other rules (only their rule-level `fixable` flag decides).
  */
-export function findingFixPlannable(finding, { allowNear = false } = {}) {
+export function findingFixPlannable(finding) {
   const id = finding?.ruleId;
-  if (TOKEN_FIX_RULES.has(id)) return isTokenFixPlannable(finding, { allowNear });
+  if (TOKEN_FIX_RULES.has(id)) return false;
   if (id === FOCUS_KEYBOARD_ONLY_RULE) return isFocusKeyboardOnlyFixPlannable(finding);
+  if (id === HOVER_DISABLED_RULE) {
+    const selector = /^CSS `:hover` selector `([^]*)` lacks `/.exec(String(finding.message || ""))?.[1];
+    return selector !== undefined && stylesHoveredControl(selector); // Tailwind `hover:` classes are listed, never edited.
+  }
   return null;
 }
 
@@ -262,7 +296,7 @@ function skipBraceExprInTag(s, openIdx) {
   return s.length;
 }
 
-function extractStyleOpenTagLang(openTag, { braceExprs = false, mustacheExprs = false } = {}) {
+export function extractStyleOpenTagLang(openTag, { braceExprs = false, mustacheExprs = false } = {}) {
   const s = String(openTag || "");
   let i = 0;
   while (i < s.length && s[i] !== "<") i++;
@@ -338,12 +372,12 @@ export function tokenFixStyleRegions(raw, filePath) {
   };
   const clean = stripCommentsPreservingLines(raw, markupOpts);
   const regions = [];
-  for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) {
+  for (const [style, blk] of extractRealStyleBlocks(clean, null, markupOpts).entries()) {
     if (blk.isJsxStyle || blk.isDangerousHtml) continue;
     const openTag = raw.slice(blk.openStart, blk.openEnd);
     const lang = extractStyleOpenTagLang(openTag, markupOpts);
     if (!["css", "scss", "postcss", "pcss"].includes(lang)) continue;
-    regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css" });
+    regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css", style });
   }
   return { regions };
 }
@@ -527,6 +561,88 @@ function skipBalanced(text, open, end, dialect) {
   return end;
 }
 
+// ---- Values that a browser certainly keeps --------------------------------------------------------------------------
+// A browser drops `background: -moz-linear-gradient(top, #05c, #222)` and shows the line before it, but it never drops
+// a value with a `var()`. So a token may only replace a color in a value that is kept as it is: one of the forms below.
+// The forms use a short notation: ~c color, ~l length, ~d negative length, ~p percentage, ~a angle, ~n number,
+// ~0 zero, ~u image, ~f filter function, ~x anything else.
+const formOf = (src) => new RegExp(`^(?:${src.replaceAll(" , ", " ?, ?").replaceAll("LP", "~[ldp0]").replaceAll("OFFSET", "~[ld0]").replaceAll("LEN", "~[l0]").replaceAll("ANGLE", "~[a0]")})$`);
+const threeOf = (a, b = a, c = b) => `${a} ${b} ${c}(?: ?/ ?~[n0p])?`;
+const threeWithCommas = (a, b = a, c = b) => `${threeOf(a, b, c)}|${a} , ${b} , ${c}(?: , ~[n0p])?`;
+const PLACE = "(?:(?:left|right|center|LP)(?: (?:top|bottom|center|LP))?|(?:top|bottom)(?: (?:left|right|center))?)";
+const COLOR_SPACE = "(?:srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d50|xyz-d65)";
+const gradientOf = (first, at) => formOf(`(?:(?:${first}) , )?~c(?: ${at}){0,2}(?: , (?:${at} , )?~c(?: ${at}){0,2})+`);
+const KEPT_FUNCTIONS = [
+  [/^rgba?$/, "~c", formOf(`${threeWithCommas("~[n0]")}|${threeWithCommas("~p")}`)],
+  [/^hsla?$/, "~c", formOf(threeWithCommas("~[n0a]", "~p"))],
+  [/^hwb$/, "~c", formOf(threeOf("~[n0a]", "~p"))],
+  [/^(?:ok)?(?:lab|lch)$/, "~c", formOf(threeOf("~[n0p]", "~[n0p]", "~[n0pa]"))],
+  [/^color$/, "~c", formOf(`${COLOR_SPACE} ${threeOf("~[n0p]")}`)],
+  [/^color-mix$/, "~c", formOf(`in (?:${COLOR_SPACE}|(?:ok)?lab|(?:hsl|hwb|(?:ok)?lch)(?: (?:shorter|longer|increasing|decreasing) hue)?) , ~c(?: ~p)? , ~c(?: ~p)?`)],
+  [/^light-dark$/, "~c", formOf("~c , ~c")],
+  [/^(?:repeating-)?linear-gradient$/, "~u", gradientOf("ANGLE|to (?:(?:top|bottom)(?: left| right)?|(?:left|right)(?: top| bottom)?)", "LP")],
+  [/^(?:repeating-)?radial-gradient$/, "~u", gradientOf(`(?:circle|ellipse)(?: (?:closest|farthest)-(?:side|corner))?(?: at ${PLACE})?|circle LEN(?: at ${PLACE})?|at ${PLACE}`, "LP")],
+  [/^(?:repeating-)?conic-gradient$/, "~u", gradientOf(`from ANGLE(?: at ${PLACE})?|at ${PLACE}`, "~[ap0]")],
+  [/^drop-shadow$/, "~f", formOf("(?:~c )?OFFSET OFFSET(?: LEN)?|OFFSET OFFSET(?: LEN)? ~c")],
+  [/^(?:brightness|contrast|grayscale|invert|opacity|saturate|sepia)$/, "~f", formOf("~[n0p]")],
+  [/^blur$/, "~f", formOf("LEN")],
+  [/^(?:calc|min|max|clamp)$/, "~l", /^[^]*$/],
+];
+const KIND_OF_WORD = new Map(
+  Object.entries({
+    c: "~c", l: "~l ~0", d: "~d", p: "~p", u: "~u", f: "~f", "/": "/",
+    t: "thin medium thick", s: "dotted dashed solid double", g: "groove ridge outset", y: "hidden", w: "wavy", i: "inset", n: "none",
+    h: "left right", v: "top bottom", m: "center", r: "repeat no-repeat", x: "repeat-x repeat-y", o: "scroll fixed local", b: "border-box padding-box content-box", a: "auto", z: "cover contain",
+    1: "underline", 2: "overline", 3: "line-through",
+  }).flatMap(([kind, words]) => words.split(" ").map((word) => [word, kind]))
+);
+const PLACE_KINDS = "(?:[hmldp][vmldp]?|v[hm]?|[hv][ldp][hv][ldp])(?:\\/(?:z|[alp]{1,2}))?";
+const layerOf = (more) => new RegExp(`^(?!.*(?:c.*c|[un].*[un]|o.*o|b.*b.*b|x.*[xr]|r.*x|r.*[^r].*r|rrr))[${more}unrxb]*(?:${PLACE_KINDS})?[${more}unrxb]*$`);
+const once = (kinds) => new RegExp(`^(?!.*(.).*\\1)${kinds}+$`);
+// The kinds of the words in a value, by property without `-webkit-`; in KEPT_LAYERS for each layer of the value.
+const KEPT_VALUES = [
+  [/^border-color$/, /^c{1,4}$/],
+  [/^border-(?:inline|block)-color$/, /^cc?$/],
+  [/^scrollbar-color$/, /^cc$/],
+  [/(?:^|-)color$|^(?:fill|stroke)$/, /^c$/],
+  [/^(?:border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?|column-rule)$/, once("(?!.*[lt].*[lt]|.*[sgyin].*[sgyin])[cltsgyin]")],
+  [/^outline$/, once("(?!.*[lt].*[lt]|.*[sgin].*[sgin])[cltsgin]")],
+  [/^text-decoration$/, once("(?!.*[sw].*[sw]|.*[123][^123]+[123])[clsw123]")],
+  [/^text-stroke$/, /^(?:c[lt]?|[lt]c?)$/],
+  [/^(?:backdrop-)?filter$/, /^f+$/],
+  [/^list-style-image$|^border-image-source$/, /^u$/],
+];
+const KEPT_LAYERS = [
+  [/^box-shadow$/, /^(?:i?(?:c[ld]{2}(?:l[ld]?)?|[ld]{2}(?:l[ld]?)?c?)|(?:c[ld]{2}(?:l[ld]?)?|[ld]{2}(?:l[ld]?)?c?)i)$/],
+  [/^text-shadow$/, /^(?:c[ld]{2}l?|[ld]{2}l?c?)$/],
+  [/^(?:background|mask)-image$/, /^[un]$/],
+  [/^background$/, layerOf("co")],
+  [/^mask$/, layerOf("")],
+];
+
+/** True when every browser that knows `var()` keeps `property: value`; `value` is without comments. */
+function isKeptValue(property, value) {
+  let rest = value.toLowerCase().replace(/\s+/g, " ").trim().replace(/ ?! ?important$/, "");
+  if (/["'~\\]/.test(rest.replace(/url\(\s*(?:"[^"\\]*"|'[^'\\]*'|[^"'()\\\s]*)\s*\)/g, ""))) return false;
+  if (/(?<![\w-])var\(/.test(rest)) return true; // Kept already.
+  rest = rest
+    .replace(/url\((?:\s*"[^"]*"|\s*'[^']*'|[^)]*)\s*\)/g, "~u")
+    .replace(/#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{3,4})(?![\w-])/g, "~c")
+    .replace(/(?<![\w~#.-])[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(%|[a-z]+)?(?![\w-])/g, (num, unit) => (unit === "%" ? (num.startsWith("-") ? "~x" : "~p") : !unit ? (Number(num) === 0 ? "~0" : "~n") : /^(?:deg|turn|g?rad)$/.test(unit) ? "~a" : /^(?:px|r?em|r?ex|r?ch|r?cap|r?ic|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc)$/.test(unit) ? (num.startsWith("-") ? "~d" : "~l") : "~x"))
+    .replace(/(?<![\w~#-])[a-z]+(?![\w(-])/g, (word) => (NAMED_COLORS.has(word) || word === "transparent" || word === "currentcolor" ? "~c" : word));
+  for (let depth = 0; rest.includes("("); depth++) {
+    if (depth > 8) return false;
+    const next = rest.replace(/([\w-]*)\( ?([^()]*?) ?\)/g, (_all, name, args) => KEPT_FUNCTIONS.find(([fn, , form]) => fn.test(name) && form.test(args))?.[1] ?? "~x");
+    if (next === rest) return false;
+    rest = next;
+  }
+  const layers = rest.split(",").map((layer) => layer.replace(/\//g, " / ").trim().split(/ +/).map((word) => KIND_OF_WORD.get(word) ?? "?").join(""));
+  const name = property.replace(/^-webkit-/, "");
+  const formIn = (table) => table.find(([prop]) => prop.test(name))?.[1];
+  if (name === "background" && layers.slice(0, -1).some((layer) => layer.includes("c"))) return false;
+  return layers.length === 1 && formIn(KEPT_VALUES) ? formIn(KEPT_VALUES).test(layers[0]) : layers.every((layer) => layer !== "" && formIn(KEPT_LAYERS)?.test(layer));
+}
+
 /**
  * Walk one stylesheet region and return every color literal in a declaration value, with its safety verdict, plus
  * the spans the scanner never reads (strings, comments, url(), custom-property and Sass-variable values).
@@ -558,6 +674,9 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       if (b.prelude.startsWith("@") && !TRANSPARENT_AT_RULE_RE.test(b.prelude)) {
         return `inside ${b.prelude.split(/[\s({]/)[0]}`;
       }
+      // CSS Modules: JavaScript receives these values as text and cannot use a var().
+      const icss = /^:(?:export|import)\b/i.exec(b.prelude);
+      if (icss) return `inside ${icss[0]}, whose values JavaScript reads`;
     }
     if (!stack.some((b) => !b.prelude.startsWith("@"))) return "not inside a style rule";
     if (/:\s*$/.test(stack[stack.length - 1].prelude)) return "Sass nested property";
@@ -731,7 +850,12 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     const valueCodeOnly = stripCssOrScssFragment(value, dialect, { maskStrings: true });
     if (!ctxReason && valueNoComments.includes("#{")) ctxReason = "Sass interpolation in the value";
     if (!ctxReason && dialect === "scss" && (/\$/.test(valueCodeOnly) || /\s[+*%]\s/.test(valueCodeOnly))) ctxReason = "value is a Sass expression";
+    const first = sites.length;
     analyzeValue(colon + 1, e, property, ctxReason, block);
+    if (block) block.setProps.set(property, (block.setProps.get(property) || 0) + 1);
+    if (sites.slice(first).some((site) => !site.reason) && !isKeptValue(property, valueNoComments)) {
+      for (const site of sites.slice(first)) site.reason ||= "a browser may ignore this value, and a token would make it count";
+    }
   };
 
   for (let i = start; i < end; ) {
@@ -791,7 +915,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     }
     if (depth === 0 && c === "{") {
       flushStmtIgnored();
-      const b = { prelude: stripCssOrScssFragment(text.slice(stmtStart, i), dialect).trim(), definesCustomProps: false };
+      const b = { prelude: stripCssOrScssFragment(text.slice(stmtStart, i), dialect).trim(), definesCustomProps: false, setProps: new Map() };
       blocks.push(b);
       stack.push(b);
       stmtStart = i + 1;
@@ -813,6 +937,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     if (!site.reason && site.block?.definesCustomProps) {
       site.reason = "declaration sits in a block that defines custom properties (token or theme block)";
     }
+    if (!site.reason && site.block?.setProps.get(site.property) > 1) site.reason = `the block sets ${site.property} more than once, so one of the values may be a fallback`;
     delete site.block;
   }
   return { sites, ignored };
@@ -987,8 +1112,8 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
   const ignored = [];
   for (const r of regions) {
     const res = collectColorLiteralSites(raw, r.start, r.end, r.dialect);
-    sites.push(...res.sites);
-    ignored.push(...res.ignored);
+    for (const item of res.sites) sites.push(item);
+    for (const item of res.ignored) ignored.push(item);
   }
   const siteByStart = new Map(sites.map((s) => [s.start, s]));
   const mergedIgnored = mergeSortedSpans(ignored);
@@ -1063,7 +1188,7 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
         } else if (site.reason) {
           out.set(f, { safe: false, reason: site.reason });
         } else {
-          out.set(f, { safe: true, start: site.start, end: site.end });
+          out.set(f, { safe: true, start: site.start, end: site.end, style: regions.find((r) => pos >= r.start && pos < r.end)?.style });
         }
       });
     }
@@ -1074,12 +1199,16 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
 /**
  * Token-level verdict (rules 1 to 3) for one color finding.
  *   names:       token names with the finding's value (exact candidates, or the near token and its equal-valued twins)
- *   defsOf(name) -> [{ value, scope }]  CSS custom-property definitions found in stylesheets and <style> blocks
- *   scriptDefsOf(name) -> number        definitions set from markup or script (inline style, style objects, CSS-in-JS)
+ *   literal, file, style                the literal to replace, the file it is in and the number of its <style> element
+ *                                       (undefined in a stylesheet, or before the position is known)
+ *   defsOf(name) -> [{ value, scope, file, style, isLimited }]  CSS custom-property definitions found in stylesheets and
+ *                                       <style> elements (`isLimited`: the element has a media or is in a <template>,
+ *                                       `isConditional`: a template or a component writes it only under a condition)
  *   dtcgModesOf(path) -> number         distinct values a DTCG token has across modes
- *   isStaticColor(value) -> boolean
+ *   isStaticColor(value) -> boolean, sameColor(a, b) -> boolean
+ *   themePrefixed                       a Tailwind v4 `prefix(tw)` renames the `@theme` variables
  */
-export function tokenFixTokenVerdict({ names, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor }) {
+export function tokenFixTokenVerdict({ names, literal, file, style, defsOf, dtcgModesOf, isStaticColor, sameColor, themePrefixed = false }) {
   const cssNames = new Map();
   const cssByLower = new Map();
   const others = [];
@@ -1113,23 +1242,309 @@ export function tokenFixTokenVerdict({ names, defsOf, scriptDefsOf, dtcgModesOf,
   if (token.startsWith("$")) return { safe: false, token, reason: `${token} is a Sass variable; the fix writes only var(--token)` };
   if (!token.startsWith("--")) return { safe: false, token, reason: `${token} is defined only as a design token file entry; its CSS custom property name is not known` };
   const defs = defsOf(token) || [];
-  const scriptDefs = scriptDefsOf?.(token) ?? 0;
-  if (defs.length + scriptDefs !== 1 || defs.length !== 1) {
-    return {
-      safe: false,
-      token,
-      reason: `${token} is defined ${defs.length + scriptDefs} times (theme block, media query, inline style or another file); replacing could change another theme`,
-    };
+  const other = defs.find((d) => !sameColor(d.value, defs[0].value));
+  if (defs.length === 0 || other) {
+    return { safe: false, token, reason: `${token} is defined ${defs.length} times with different values; replacing could change another theme` };
   }
-  const def = defs[0];
+  // Equal definitions: take the one that reaches this file best.
+  const verdicts = [...defs].sort((a, b) => Number(b.file === file && b.style === style) - Number(a.file === file && a.style === style)).map((def) => tokenDefinitionVerdict({ token, literal, isSamePlace: def.file === file && (style === undefined || def.style === style), def, isStaticColor, themePrefixed }));
+  return verdicts.find((v) => v.safe) || verdicts[0];
+}
+
+/** Whether one definition reaches the literal, and what the literal becomes. `isSamePlace`: same stylesheet or <style> element. */
+function tokenDefinitionVerdict({ token, literal, isSamePlace, def, isStaticColor, themePrefixed }) {
   if (!isGlobalTokenScope(def.scope)) {
     const shownScope = String(def.scope || "").split("\u0001").join(" > ") || "(top level)";
     return { safe: false, token, reason: `${token} is defined only under \`${shownScope}\`, not :root` };
   }
+  if (def.isConditional) return { safe: false, token, reason: `${token} is defined only under a condition in ${def.file || "a template"}, so it may not be there` };
+  // Svelte adds its scoping class to `html`, so the rule matches nothing; it leaves `:root` alone.
+  if (/\.svelte$/i.test(def.file || "") && /(?:^|[,\u0001])\s*html\s*(?:,|$)/i.test(def.scope)) {
+    return { safe: false, token, reason: `${token} is defined under html in a Svelte style block, which does not reach the page` };
+  }
   if (!isStaticColor(def.value)) {
     return { safe: false, token, reason: `${token} is not a static color (${String(def.value).slice(0, 40)})` };
   }
-  return { safe: true, token, replacement: `var(${token})` };
+  // Tailwind decides whether and under which name an `@theme` variable reaches the page.
+  const inTheme = /(?:^|\u0001)\s*@theme\b/i.test(def.scope);
+  if (inTheme && themePrefixed) return { safe: false, token, reason: `${token} is a Tailwind theme variable and prefix() changes its name` };
+  const hosts = def.scope.split("\u0001").at(-1).split(",").filter((sel) => /^\s*:host\s*$/i.test(sel));
+  if (isSamePlace && !inTheme && (!def.isLimited || hosts.length > 0)) return { safe: true, token, replacement: `var(${token})` };
+  // Another file or <style>: nothing shows that both apply on a page (two bundles, media="print"), so the literal stays
+  // as the fallback. A `:host` token exists only inside its own shadow tree.
+  if (!isSamePlace && hosts.length === def.scope.split("\u0001").at(-1).split(",").length) {
+    return { safe: false, token, reason: `${token} is defined under :host in ${def.file || "another file"}, so only that component can read it` };
+  }
+  return { safe: true, token, replacement: `var(${token}, ${literal})` };
+}
+
+const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|psd|sketch|fig|woff2?|ttf|otf|eot|mp[34]|m4[av]|mov|webm|ogg|wav|flac|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|wasm|exe|dll|so|dylib|node|bin|dat|db|sqlite3?|pyc|class|docx?|xlsx?|pptx?)$/i;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+const MAX_PROJECT_FILES = 50_000;
+const MAX_PROJECT_FILE_BYTES = 20_000_000;
+
+/** The project that holds `target`: its git repository, because another package can set a token of this one; without git, the outermost directory with a package.json, else the target's own directory. */
+function projectRootOf(target) {
+  const abs = resolve(target);
+  const start = existsSync(abs) && statSync(abs).isDirectory() ? abs : dirname(abs);
+  let root = start;
+  for (let dir = start; dir !== homedir() && dirname(dir) !== dir; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (existsSync(join(dir, "package.json"))) root = dir;
+  }
+  return root;
+}
+
+/**
+ * Calls `visit(absPath, text)` for each text file of the project that holds `target`, also tests, samples and what the
+ * config ignores, without dependencies, build output and what DSAF wrote. Of Markdown it gives what a page is made of
+ * (`markdownSource`). Returns why it is not complete, or null: then nothing can be said about what the project does not
+ * contain.
+ */
+function visitProjectTexts(target, visit) {
+  const root = projectRootOf(target);
+  const classify = defaultExclusions(root, { keepDirs: [".storybook", ".vitepress", ".vuepress"] });
+  let count = 0;
+  const queue = [""];
+  while (queue.length > 0) {
+    const relDir = queue.pop();
+    let entries;
+    try {
+      entries = readdirSync(join(root, relDir), { withFileTypes: true });
+    } catch {
+      return `${relDir || "the project directory"} cannot be read`;
+    }
+    for (const e of entries) {
+      const rel = relDir ? `${relDir}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (classify(rel, true) !== "output") queue.push(rel);
+        continue;
+      }
+      if (!e.isFile() || BINARY_EXT_RE.test(e.name)) continue;
+      if (++count > MAX_PROJECT_FILES) return `the project has more than ${MAX_PROJECT_FILES} files`;
+      try {
+        const full = join(root, rel);
+        if (statSync(full).size > MAX_PROJECT_FILE_BYTES) return `${rel} is too large to read`;
+        const text = decodeSourceBytes(readFileSync(full));
+        if (text !== null && !isDsafOutput(rel, text)) visit(full, MARKDOWN_EXT_RE.test(rel) ? markdownSource(text, rel) : text, rel);
+      } catch {
+        return `${rel} cannot be read`;
+      }
+    }
+  }
+  return null;
+}
+
+const blankOut = (text) => text.replace(/[^\r\n]/g, " ");
+/**
+ * The part of a Markdown page that reaches the browser as written, at the same place: front matter, tags, <style> and
+ * <script>; of MDX all but the code samples. The prose and the code samples only talk about a token.
+ */
+function markdownSource(text, rel) {
+  const page = text.replace(/^([ \t>]*)(`{3,}|~{3,})[^]*?(?:^[ \t>]*\2[`~]*[ \t]*$|(?![^]))|(`+)(?!`)[^]{0,2000}?[^`]\3(?!`)/gm, (code, _i, fence) => (fence || !/\n\s*\n/.test(code) ? blankOut(code) : code)).replace(/<!--(?:[^]*?-->|[^]*)/g, blankOut);
+  if (/\.mdx$/i.test(rel)) return page;
+  let out = "";
+  let from = 0;
+  for (const m of page.matchAll(/^\ufeff?(?:---[ \t]*\r?\n[^]*?\n---|\+\+\+[ \t]*\r?\n[^]*?\n\+\+\+)[ \t]*(?=\r?\n|$)|<(style|script)\b(?:[^]*?<\/\1\s*>|[^]*)|<[a-z][^<>]*>/gi)) {
+    out += blankOut(page.slice(from, m.index)) + m[0];
+    from = m.index + m[0].length;
+  }
+  return out + blankOut(page.slice(from));
+}
+
+/** The text without its comments, for the file types whose comments the scanner knows; else the text as it is. */
+function withoutComments(raw, file) {
+  if (STYLE_FILE_RE.test(file) || /\.less$/i.test(file)) return stripCommentsPreservingLines(raw, { filePath: file, allowJsx: false, isCssOnly: true });
+  if (/\.(?:[cm]?ts|[cm]js)$/i.test(file)) return stripCommentsPreservingLines(raw, { filePath: file, allowJsx: false });
+  if (!/\.(?:[jt]sx|js|vue|svelte|astro|mdx|html?)$/i.test(file)) return raw;
+  return stripCommentsPreservingLines(raw, markupFileOptions(file));
+}
+
+const TS_FILE_RE = /\.[cm]?tsx?$/i;
+const TYPE_STATEMENT_RE = /(?<![\w$.])(?:(declare\s+(?:module\s+["'][^"'\n]*["']|global|(?:module|namespace)\s+[\w.$]+)\s*|(?:declare\s+)?interface\s+[\w$]+[^{};=]{0,500})(?=\{)|(?:declare\s+)?type\s+[\w$]+\s*(?:<(?:[^={}]|=(?!>)){0,500}?>\s*)?=|declare\s+(?:abstract\s+)?(?:const|let|var|function|class|enum)\b)/g;
+/** The end of the type that starts at `at`: a `;` or the end of a line that the next one does not continue. `at` when there is none. */
+function typeEnd(text, at) {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const ch = text[i];
+    if (/["'`]/.test(ch)) i = skipString(text, i, text.length) - 1;
+    else if (/[([{<]/.test(ch)) depth++;
+    else if (/[)\]}>]/.test(ch) && text[i - 1] !== "=") {
+      if (--depth < 0) return i;
+    } else if (depth === 0 && ch === ";") return i;
+    else if (depth === 0 && ch === "\n" && !/[=|&?:,<(]\s*$/.test(text.slice(Math.max(at, i - 80), i)) && !/^\s*(?:[|&?:{]|extends\b)/.test(text.slice(i, i + 80))) return i;
+  }
+  return depth === 0 ? text.length : at;
+}
+const STRING_SRC = String.raw`(?:"[^"\\\n]*"|'[^'\\\n]*'|\x60[^\x60\\\n]*\x60)`;
+// The operands before the last one of a union: `"--a" | Foo[] |`, also with a `|` in front of the first.
+const UNION_HEAD_RE = new RegExp(String.raw`(?:(?:${STRING_SRC}|[\w$.]+)(?:\[\])*\s*)?[|&]$`);
+const UNION_TAIL_RE = new RegExp(String.raw`^(?:\[\])*\s*[|&]\s*(?:${STRING_SRC}|[\w$.]+)`);
+// What only stands before a type: `x as`, `x satisfies`, `<T extends`, `let x:`, `x?:`, `[key:`, `[K in`, `(x:`, `(a: A, x:`, `({ a }:`.
+const TYPE_BEFORE_RE =
+  /(?:(?<![\w$.])(?:as|satisfies|extends)|(?<![\w$.])(?:const|let|var)\s+[\w$]+\s*!?\s*:|[\w$"'`\]]\s*\?\s*:|\[\s*[\w$]+\s*(?::|\sin)|\(\s*(?:[^(){}?"'`]*,\s*)?(?:(?:public|private|protected|readonly)\s+)*[\w$]+\s*:|\(\s*\{[^{}()?"'`]*\}\s*:)$/;
+const TYPE_MEMBER_RE = /(?:[{;,]|(?:^|[{;,])\s*(?:readonly\s+)?(?:[\w$]+|"[^"\n]*"|'[^'\n]*'|\[[^[\]]*\])\s*\??\s*:)$/;
+/** True when the text `before` something shows that it is a type: what stands before a type only, or a member of a type `{ … }`. */
+function isTypePosition(before) {
+  let text = before.trimEnd();
+  for (let depth = 0; depth < 4; depth++) {
+    for (let head; (head = UNION_HEAD_RE.exec(text)) && !/(?:\|\||&&)$/.test(text); ) text = text.slice(0, head.index).trimEnd();
+    if (TYPE_BEFORE_RE.test(text) || (depth > 0 && /[\w$]<$/.test(text))) return true;
+    if (!TYPE_MEMBER_RE.test(text)) return false;
+    let open = 0;
+    let at = text.length - 1;
+    for (; at >= 0 && open >= 0; at--) if (/[)\]}]/.test(text[at])) open++;
+      else if (/[([{]/.test(text[at])) open--;
+    if (open >= 0 || text[at + 1] !== "{") return false;
+    text = text.slice(0, at + 1).trimEnd();
+  }
+  return false;
+}
+/**
+ * True for a `"--x"` or `` `--${k}` `` that is part of a type. Only what stands around a type counts (an annotation, `as`, a
+ * type argument, a member of an object type), not how the text after it looks. In doubt it is a value.
+ */
+function isTypeLiteral(text, start, end) {
+  const before = text.slice(Math.max(0, start - 400), start);
+  let after = text.slice(end, end + 200).trimStart();
+  // `"--a"?: string`
+  if (/^\]?\s*\?\s*:/.test(after)) return true;
+  for (let tail; (tail = UNION_TAIL_RE.exec(after)); ) after = after.slice(tail[0].length).trimStart();
+  // The name of a key or an argument that is only cast: `[k as "--a"]: v`, `set(k as "--a", v)`.
+  if (/\bas\s*$/.test(before) && /^(?:\]\s*:|,)/.test(after)) return false;
+  // `f(): "--a" {`, `(): "--a" =>`
+  if (/\)\s*:\s*$/.test(before) && /^(?:=>|\{)/.test(after)) return true;
+  // `Record<"--a", string>`, `Map<K, "--a">`, but not `a < b, "--a"`.
+  if (/[\w$]<(?:[^<>=(){}?]*,)?\s*$/.test(before.replace(new RegExp(String.raw`(?:${STRING_SRC}\s*[|&]\s*)+$`), "")) && /^(?:,[^;(){}=]*)?>/.test(after)) return true;
+  return isTypePosition(before);
+}
+/** The text without its TypeScript types, at the same places: a type names a custom property but gives it no value. */
+function withoutTypes(text, file) {
+  if (/\.d\.(?:[\w-]+\.)?[cm]?ts$/i.test(file)) return blankOut(text);
+  if (/\.(?:vue|svelte|astro)$/i.test(file)) {
+    return text.replace(/^(\s*---[ \t]*\r?\n)([^]*?)(?=\n---)|(<script\b[^>]*>)([^]*?)(?=<\/script)/gi, (all, fence, front, tag, script) =>
+      fence !== undefined && /\.astro$/i.test(file) ? fence + withoutTypes(front, "x.ts") : tag && (/\blang\s*=\s*["']?ts\b/i.test(tag) || /\.astro$/i.test(file)) ? tag + withoutTypes(script, "x.ts") : all
+    );
+  }
+  if (!TS_FILE_RE.test(file)) return text;
+  let out = "";
+  let from = 0;
+  for (const m of text.matchAll(TYPE_STATEMENT_RE)) {
+    let prev = m.index - 1;
+    while (prev >= 0 && /[^\S\n]/.test(text[prev])) prev--;
+    if (m.index < from || (prev >= 0 && !/[;{}\n]/.test(text[prev]) && !/\bexport$/.test(text.slice(Math.max(0, prev - 6), prev + 1)))) continue;
+    const at = m.index + m[0].length;
+    const end = m[1] ? skipBalanced(text, at, text.length, "css") : typeEnd(text, at);
+    if (m[1] ? text[end - 1] !== "}" : end === at) break; // It has no end, so nothing after it is taken for a type.
+    out += text.slice(from, m.index) + blankOut(text.slice(m.index, end));
+    from = end;
+  }
+  out += text.slice(from);
+  return out.replace(/(["'`])--(?:\$\{[^{}\n]*\}|[^"'`\\\n$])*\1/g, (literal, _q, at) => (isTypeLiteral(out, at, at + literal.length) ? blankOut(literal) : literal));
+}
+
+const COLOR_VALUE_SRC = String.raw`(#[0-9a-fA-F]+|[a-zA-Z-]+\([^(){}]*\)|[a-zA-Z]+)`;
+// `--x: #05c;`, `"--x": "#05c",`, `style="--x:#05c"`, `setProperty("--x", "#05c")`: the value, when it is all there is.
+const VALUE_AFTER_NAME_RE = new RegExp(
+  String.raw`^["'\x60]?\]?\s*(?:[:=]\s*(?:(["'\x60])${COLOR_VALUE_SRC}\1\s*(?:[,;})\]>/\r\n]|$)|${COLOR_VALUE_SRC}\s*(?:!\s*(?:important|default)\s*)?(?:["'\x60;})\],<\r\n]|$))|,\s*["'\x60]${COLOR_VALUE_SRC}["'\x60]\s*[)\]])`
+);
+// `--x` is only read: `var(--x)`, `theme(--x)`, Tailwind `bg-(--x)` and `bg-[--x]`, `getPropertyValue("--x")`.
+const READ_BEFORE_RE = /(?:\b(?:var|theme)\(\s*|-[([](?:[a-z-]+:)?|\bgetPropertyValue\(\s*["'`])$/;
+const INTERPOLATION_SRC = String.raw`(?:[#$@%]?\{[^{}]*\}|\{\{[^{}]*\}\}|\{%[^%]*%\}|<%[^%]*%>|<\?[^?]*\?>|\$\w+|%(?:\d+\$)?s)`;
+// What puts a name together: `--color-#{$k}`, `--${k}-bg`, `--{{ k }}`, `"--color-" + k`, `"--".concat(k)`, `["--", k].join("")`,
+// `k.replace(/^/, "--")`, and in PHP `'--' . $k`.
+const NAME_PART_RE = new RegExp(
+  String.raw`(?<![\w&!-])--([\w-]*)(?:${INTERPOLATION_SRC}([\w-]*)(${INTERPOLATION_SRC})?|([#$@%]?\{|<[%?])|["'\x60]\s*(?:(\+(?!\+)|\.\s*concat\s*\()|(\.)(?!\.)|,[^\]\r\n]{0,200}\]\s*\.\s*join\(\s*["'\x60]-?["'\x60]|(?<=\.replace\(\s*\/\^(?:\\.|[^/\\$\r\n]){0,60}\/\w*\s*,\s*["'\x60]--[\w-]*["'\x60])\)))`,
+  "g"
+);
+// `const PREFIX = "--app-"`: a part of a name when `PREFIX + k` or `${PREFIX}${k}` follows somewhere.
+const PREFIX_NAME_RE = /([\w$]+)\s*(?::\s*string\s*)?[=:]\s*(["'`])(--[\w-]*)\2/g;
+const DOT_JOINS_EXT_RE = /\.(?:php\d?|phtml|inc|pl|pm)$/i;
+const STYLE_TEXT_RE = /setProperty|cssText|\bstyles?\b|:root/i;
+// Here `--x` is rather an option of a command.
+const COMMAND_TEXT_RE = /\bchild_process\b|\bprocess\.argv\b|\bexeca\b|(?<!\.)\b(?:spawn|exec)(?:File)?(?:Sync)?\(|\bcommander\b|\byargs\b|\bparseArgs\b|\bargparse\b|\bsubprocess\b/;
+const COMMAND_EXT_RE = /(?:\.(?:sh|bash|zsh|fish|ps1|bat|cmd|ya?ml|json|toml|mk)|(?:^|\/)(?:Dockerfile|Makefile|Justfile)[\w.-]*)$/i;
+const STYLESHEET_EXT_RE = /\.(?:css|scss|sass|less|styl|pcss|postcss)$/i;
+const ANY_NAME_RE = /(?<![\w&-])--[\w-]+/g;
+
+/**
+ * The custom property names that a file puts together, as `[{ at, start, end }]`: any name with that start and end. Only
+ * a `--` literal that is joined to something counts, and only where the result is a name: in a stylesheet, before a
+ * value (`--${k}: ${v};`), as a key (`vars["--" + k] = v`), or alone in its string in a file about styles.
+ */
+function generatedNames(text, rel) {
+  const out = [];
+  const isStylesheet = STYLESHEET_EXT_RE.test(rel);
+  const isAboutStyles = STYLE_TEXT_RE.test(text);
+  const mayBeAlone = isAboutStyles && !COMMAND_EXT_RE.test(rel) && !COMMAND_TEXT_RE.test(text);
+  for (const m of text.matchAll(NAME_PART_RE)) {
+    const [, start, end = "", second, open, plus, dot] = m;
+    if (dot && !DOT_JOINS_EXT_RE.test(rel)) continue;
+    const before = text.slice(Math.max(0, m.index - 12), m.index);
+    if (/\bvar\(\s*$/.test(before)) continue;
+    const line = /^[^\r\n]*/.exec(text.slice(m.index + m[0].length, m.index + m[0].length + 400))[0];
+    const isJoin = plus || dot;
+    // The colon after the name, not that of `${block}--${modifier}:hover`.
+    const value = (isJoin ? /["'`][\w-]*\s*:(?!:)(.*)/ : new RegExp(String.raw`^(?:${INTERPOLATION_SRC}|[\w-])*\s*:(?!:)${/[})]$/.test(before) ? "(?=[\\s$#{<\"'`])" : ""}(.*)`)).exec(line)?.[1];
+    const isValue = value !== undefined && (isAboutStyles || value.replace(/[\s;)\],}]+$/, "").includes(";"));
+    const isKey = (isJoin ? /^[^\]"'`]*\]\s*[:=](?!=)/ : /^["'`]\s*\]\s*[:=](?!=)/).test(line);
+    const isAlone = /["'`]$/.test(before) && (open || isJoin || /["'`]/.test(m[0]) || /^(?:[\w-]|[#$@%]?\{[^{}]*\})*["'`]/.test(line));
+    if (isValue || isKey || (isStylesheet ? !/[})]$/.test(before) : mayBeAlone && isAlone)) out.push({ at: m.index, start: `--${start}`, end: second ? "" : end });
+  }
+  const isJoined = new Map();
+  for (const m of mayBeAlone ? text.matchAll(PREFIX_NAME_RE) : []) {
+    if (!isJoined.has(m[1])) {
+      const id = m[1].replace(/\$/g, "\\$");
+      isJoined.set(m[1], new RegExp(String.raw`\{\s*(?:[\w$]+\.)*${id}\s*\}(?:[\w-]|[#$]?\{)|(?<![\w$])${id}\s*(?:\+(?!\+|\s*["'\x60][^\w-])|\.\s*concat\()${DOT_JOINS_EXT_RE.test(rel) ? `|${id}\\s*\\.` : ""}`).test(text));
+    }
+    if (isJoined.get(m[1])) out.push({ at: m.index, start: m[3], end: "" });
+  }
+  return out;
+}
+
+/**
+ * The tokens that may have another value than their definition, as Map(name -> reason). `values` maps each token to its
+ * color. Every occurrence of the name in the project counts, except a read and a definition with the same color.
+ * ponytail: text only, so a name that arrives from outside the project (an API, a package) is not seen.
+ */
+export function findOtherTokenUses(target, values, sameColor) {
+  const found = new Map();
+  const usesIn = (text, full, rel) => {
+    const uses = new Map();
+    const names = [...values.keys()].filter((n) => !found.has(n));
+    const note = (name, at, reason) => {
+      if (!uses.has(name)) uses.set(name, reason(`${rel}:${text.slice(0, at).split("\n").length}`));
+    };
+    for (const m of text.matchAll(ANY_NAME_RE)) {
+      const name = m[0];
+      if (!values.has(name) || found.has(name) || uses.has(name)) continue;
+      if (READ_BEFORE_RE.test(text.slice(Math.max(0, m.index - 40), m.index))) continue;
+      const set = VALUE_AFTER_NAME_RE.exec(text.slice(m.index + name.length, m.index + name.length + 200));
+      if (set && sameColor(set[2] || set[3] || set[4], values.get(name))) continue;
+      note(name, m.index, (at) => `${name} also occurs in ${at}, where it may get another value`);
+    }
+    for (const { at: pos, start, end } of generatedNames(text, rel)) {
+      for (const name of names) {
+        if (name.length > start.length + end.length && name.startsWith(start) && name.endsWith(end)) note(name, pos, (at) => `a name that is put together in ${at} may be ${name}`);
+      }
+    }
+    // The name comes from somewhere else (an object, a request, a helper), so it can be any.
+    const setAny = /(?<!\bSystem)\.setProperty\(\s*(?!["'`\s])/.exec(text);
+    if (setAny) for (const name of names) note(name, setAny.index, (at) => `setProperty() in ${at} gets its name from a variable, which may be ${name}`);
+    // Astro: define:vars={{ brand }} sets --brand, and define:vars={vars} any name.
+    for (const m of text.matchAll(/define:vars=\{(?:\{([^}]*)\})?/g)) {
+      const keys = m[1] && new Set([...m[1].matchAll(/(?:^|,)\s*["']?([\w-]+)/g)].map((k) => `--${k[1]}`));
+      for (const name of names) if (!keys || keys.has(name)) note(name, m.index, (at) => `define:vars in ${at} may set ${name}`);
+    }
+    return uses;
+  };
+  const incomplete = visitProjectTexts(target, (full, raw, rel) => {
+    if (!/--|define:vars|setProperty/.test(raw)) return;
+    // A name in a comment does not count. Comments are taken out only when there is something to check, because that costs more.
+    if (usesIn(raw, full, rel).size > 0) for (const [name, reason] of usesIn(withoutTypes(withoutComments(raw, full), rel), full, rel)) found.set(name, reason);
+  });
+  if (incomplete) for (const name of values.keys()) if (!found.has(name)) found.set(name, `${incomplete}, so nothing shows that ${name} has one value`);
+  return found;
 }
 
 /** `:root`, `html`, `:host` (also inside `@layer`) or Tailwind `@theme` / `@theme static`. */
@@ -1163,7 +1578,7 @@ export function buildTokenFixEdits(raw, filePath, findings, { allowNear = false 
       skipped.push({
         line: f.line,
         ruleId: f.ruleId,
-        reason: `token fix: near match (${tf.literal} -> ${tf.token}${tf.deltaE !== undefined ? `, deltaE=${tf.deltaE}` : ""}) changes the rendered color; pass ${TOKEN_FIX_NEAR_FLAG} to apply`,
+        reason: `token fix: near match (${tf.literal} -> ${tf.token}${tf.deltaE !== undefined ? `, deltaE=${tf.deltaE}` : ""}) changes the rendered color; pass --rule ${f.ruleId.slice(5)} ${TOKEN_FIX_NEAR_FLAG} to apply`,
       });
       continue;
     }

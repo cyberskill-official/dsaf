@@ -13,9 +13,48 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
 import { buildTokenFixEdits, collectColorLiteralSites, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixStyleRegions } from "./token-fix.mjs";
+import { exportDesignMdDetailed } from "./audit-design-md.mjs";
 import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { loadConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
+import { createSections } from "./sections-selftest.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
+
+// Every DTCG type with the forms its value can have, for the export round trips (here, in audit-figma-diff-selftest.mjs and, with
+// a browser, in audit-runtime-selftest.mjs). Per type: the CSS that must accept the exported value ("$" stands for it), and the values.
+const px = (value, unit = "px") => ({ value, unit });
+const EXPORT_COLOR = { colorSpace: "srgb", components: [0, 0.2, 0.8], alpha: 0.5 };
+const EXPORT_LAYER = { color: EXPORT_COLOR, offsetX: px(0), offsetY: px(1), blur: px(2), spread: px(0) };
+export const FONT_WEIGHT_KEYWORDS = {
+  thin: 100, hairline: 100, "extra-light": 200, "ultra-light": 200, light: 300, normal: 400, regular: 400, book: 400, medium: 500,
+  "semi-bold": 600, "demi-bold": 600, bold: 700, "extra-bold": 800, "ultra-bold": 800, black: 900, heavy: 900, "extra-black": 950, "ultra-black": 950,
+};
+export const EXPORT_TYPES = {
+  color: ["color: $", "#0055cc", "#0055cc80", EXPORT_COLOR, { ...EXPORT_COLOR, alpha: 1 },
+    ...["srgb-linear", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020", "xyz-d50", "xyz-d65", "oklab"].map((colorSpace) => ({ colorSpace, components: [0.5, 0.1, 0.1] })),
+    { colorSpace: "oklch", components: [0.7, 0, "none"] }, { colorSpace: "lab", components: [50, 10, 10] }, { colorSpace: "lch", components: [50, 10, 200] },
+    { colorSpace: "hsl", components: [200, 50, 50] }, { colorSpace: "hwb", components: [200, 20, 20] }],
+  dimension: ["margin: $", px(16), px(1.5, "rem"), px(-0.5), "8px", "0.5rem", 0],
+  fontFamily: ["font-family: $", "Inter", "Helvetica Neue", "Exo 2", "Exo 2, system-ui, sans-serif", ["Exo 2", "Foo & Bar", "3270", "O'Neil", "sans-serif"]],
+  fontWeight: ["font-weight: $", ...Object.keys(FONT_WEIGHT_KEYWORDS), 1, 350, 350.5, 1000],
+  duration: ["transition-duration: $", px(200, "ms"), px(0.2, "s"), px(0, "ms"), "150ms"],
+  cubicBezier: ["transition-timing-function: $", [0.4, 0, 0.2, 1], [0.5, -1, 0.5, 2]],
+  number: ["line-height: $", 1.25, 0, 12],
+  strokeStyle: ["border-style: $", "solid", "dotted", { dashArray: [px(2), px(4)], lineCap: "round" }],
+  border: ["border: $", { color: EXPORT_COLOR, width: px(1), style: "solid" }, { color: "#000000", width: px(1), style: { dashArray: [px(2)], lineCap: "butt" } }],
+  transition: ["transition: opacity $", { duration: px(200, "ms"), delay: px(50, "ms"), timingFunction: [0.4, 0, 0.2, 1] }],
+  shadow: ["box-shadow: $", EXPORT_LAYER, { ...EXPORT_LAYER, inset: true }, [EXPORT_LAYER, { ...EXPORT_LAYER, inset: true }]],
+  gradient: ["background: linear-gradient(90deg, $)", [{ color: "#000000", position: 0 }, { color: EXPORT_COLOR, position: 1 }]],
+  typography: [null,
+    { fontFamily: ["Exo 2", "serif"], fontSize: px(32), fontWeight: "semi-bold", lineHeight: 1.2, letterSpacing: px(-0.5) },
+    { fontFamily: "Exo 2", fontSize: px(2, "rem"), fontWeight: 650, lineHeight: 1, letterSpacing: px(0) }],
+};
+/** The token tree of the values above: `<lowercase type>.v<index>`. */
+export const exportTypesTree = () =>
+  Object.fromEntries(
+    Object.entries(EXPORT_TYPES).map(([$type, [, ...values]]) => [$type.toLowerCase(), Object.fromEntries(values.map(($value, i) => [`v${i}`, { $type, $value }]))])
+  );
 
 export function runSelfTest({
   TOKENS_MODULE_URL,
@@ -30,6 +69,8 @@ export function runSelfTest({
   evalCssNumericExpr,
   evaluateTonalGradeScale,
   exportDtcgTokens,
+  exportDtcgTokensDetailed,
+  fontWeightNumber,
   extractAtThemeVars,
   extractSpacingValueBranches,
   findBalIdx,
@@ -51,7 +92,10 @@ export function runSelfTest({
   wideColorInSrgbGamutToRgba,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-tokens-test-"));
-  try {
+  process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  // Sections: every one runs even after a failure, and `--filter <id>` runs a part (sections-selftest.mjs).
+  const { section, finish } = createSections();
+  section("dtcg-clean", () => {
     // 1. Clean DTCG tokens
     const valid = validateDtcgTokens({
       primitive: { blue: { $type: "color", $value: "oklch(0.55 0.18 250)" } },
@@ -60,7 +104,9 @@ export function runSelfTest({
     assert.equal(valid.tokenCount, 2);
     assert.equal(valid.blockingIssues.length, 0);
     assert.equal(valid.modernColorCount, 1);
+  });
 
+  section("malformed-token-json", () => {
     // A4: any token-named JSON that does not parse is reported (coverage "incomplete"), and the CLI exits 3 / gates on --fail-on.
     {
       const badDir = join(scratch, "a4-invalid-tokens");
@@ -77,7 +123,9 @@ export function runSelfTest({
       assert.equal(JSON.parse(badCli.stdout).target, ".", "A6: no absolute target in tokens JSON");
       assert.equal(spawnSync(process.execPath, [tokSelf, badDir, "--fail-on", "all"], { encoding: "utf8" }).status, 2);
     }
+  });
 
+  section("dialects", () => {
     // Less and PostCSS files are scanned (Less through its SCSS projection): Less variable definitions are
     // definitions, values built from `@name` are tokenized, and drift keeps its line and column.
     {
@@ -109,7 +157,9 @@ export function runSelfTest({
         `no finding on Less definitions or variable-built values: ${JSON.stringify(lessRes.ciFindings.active.map((f) => [f.file, f.line, f.ruleId]))}`
       );
     }
+  });
 
+  section("dtcg-broken", () => {
     // 2. Broken / circular DTCG detection
     const broken = validateDtcgTokens({
       a: { $value: "{b}" },
@@ -118,7 +168,9 @@ export function runSelfTest({
     });
     assert.ok(broken.blockingIssues.some((i) => i.type === "circular_reference"), "Must detect circular ref");
     assert.ok(broken.blockingIssues.some((i) => i.type === "unresolved_reference"), "Must detect unresolved ref");
+  });
 
+  section("light-dark-parity", () => {
     // 3. Light/Dark DTCG parity + token-level WCAG contrast
     const themed = analyzeDtcgModesAndContrast({
       light: {
@@ -138,7 +190,9 @@ export function runSelfTest({
     assert.ok(themed.contrast.pairsEvaluated >= 3);
     assert.equal(themed.contrast.wcagFailures, 1, "Must fail #a3a3a3 on #ffffff");
     assert.equal(themed.contrast.apcaWarnings, 0, "apcaWarnings is deprecated and always 0");
+  });
 
+  section("scoped-css", () => {
     // 4. Scoped CSS + Tailwind drift (excludes --tw-*, max-width/font-size, minified public/assets)
     const appDir = join(scratch, "app");
     mkdirSync(join(appDir, "public/assets"), { recursive: true });
@@ -162,7 +216,33 @@ export function runSelfTest({
     assert.equal(drift.drift.tailwind.arbitraryColors, 1);
     assert.equal(drift.drift.tailwind.arbitrarySpacing, 1);
     assert.equal(drift.drift.tailwind.primitiveColors, 1);
+  });
 
+  section("r14-tokens-3", () => {
+    // R14-tokens-3: `externalVarPrefixes` adds a project's own external libraries, in worker threads too; Bootstrap, Material
+    // Components and Swiper are built in with their hyphen, so --bsize is still the project's.
+    const extDir = join(scratch, "ext-prefix");
+    mkdirSync(extDir);
+    writeFileSync(join(extDir, "a.css"), ":root { --bs-body-bg: #fff; --mdc-theme-primary: #1d4ed8; --swiper-theme-color: #1d4ed8; --acme-ink: #111; --bsize: 4px; --acmeish: 4px; }");
+    writeFileSync(join(extDir, "b.css"), ":root { --acme-page: #222; }");
+    assert.deepEqual([scanTarget(extDir), scanTarget(extDir, { jobs: 2, config: { externalVarPrefixes: ["--acme-"] } }), scanTarget(extDir)].map((r) => r.drift.orphanCssVariableCount), [4, 2, 4]);
+  });
+
+  section("r14-tokens-13", () => {
+    // R14-tokens-13: a library is matched by the prefix it emits, with the hyphen, so a project name that starts with the
+    // same letters is still the project's.
+    const prefixDir = join(scratch, "library-prefix");
+    mkdirSync(prefixDir);
+    const orphansOf = (names) => {
+      writeFileSync(join(prefixDir, "a.css"), `:root { ${names.map((n) => `${n}: 1px;`).join(" ")} }`);
+      return scanTarget(prefixDir).drift.orphanCssVariableCount;
+    };
+    const projectNames = ["--twitter-blue", "--nextStep", "--sbar-width", "--wpm", "--muiting", "--vitesse", "--antique", "--radixes", "--chakras"];
+    assert.equal(orphansOf(projectNames), projectNames.length, "R14-tokens-13");
+    assert.equal(orphansOf(["--tw-ring", "--radix-select-content-available-height", "--next-error-bg", "--nextjs-dev-tools-scale", "--sb-sidebar", "--chakra-empty", "--mui-palette-primary-main", "--mantine-color-text", "--ant-color-primary", "--wp--preset--color--black", "--wp-admin-theme-color", "--wpds-border-radius-sm", "--vite-x", "--_private", "--__x"]), 0, "R14-tokens-13: real library names");
+  });
+
+  section("tailwind-theme", () => {
     // 5. Tailwind v4 @theme utility consumption, JS var lookup, & Capacitor mobile bundle exclusion
     const twDir = join(scratch, "tw-app");
     mkdirSync(join(twDir, "ios/App/App/public/assets"), { recursive: true });
@@ -188,10 +268,13 @@ export function runSelfTest({
     assert.equal(twScan.filesScanned.uiAndStyle, 2, "Must skip ios/App/App/public/assets mobile bundle");
     assert.equal(twScan.drift.orphanCssVariableCount, 1, "Must detect only --color-unused-orphan");
     assert.deepEqual(twScan.drift.orphanCssVariablesSample, ["--color-unused-orphan"]);
+  });
 
+  section("og-and-fixtures", () => {
     // 6. Fixture HTML & Server ImageResponse OG exclusion (FB-20261126-007)
     const ogRoot = join(scratch, "og-root");
     mkdirSync(join(ogRoot, "crawler/fixtures"), { recursive: true });
+    writeFileSync(join(ogRoot, "crawler/package.json"), "{}"); // R14-gate-6: fixtures/ is left out at a package root
     mkdirSync(join(ogRoot, "app"), { recursive: true });
     writeFileSync(join(ogRoot, "crawler/fixtures/sample.html"), `<div style="color:#ff0000;padding:13px;">snapshot</div>`);
     writeFileSync(
@@ -204,7 +287,9 @@ export function runSelfTest({
     assert.equal(ogScan.drift.hardcodedColorHits, 0, "Must exclude server ImageResponse OG hex colors");
     assert.equal(ogScan.drift.offGridSpacingHits, 0, "Must exclude server ImageResponse OG padding");
     assert.deepEqual(ogScan.drift.serverImageFiles, ["app/opengraph-image.tsx"]);
+  });
 
+  section("monorepo-demos", () => {
     // 7. Monorepo demo skipping + semantic vs palette/scale orphans (FB-20261126-010)
     const monoRoot = join(scratch, "mono-root");
     mkdirSync(join(monoRoot, "demo"), { recursive: true });
@@ -220,7 +305,9 @@ export function runSelfTest({
     assert.equal(monoDefault.drift.recommendedScope, "src");
     const monoWithDemos = scanTarget(monoRoot, { includeDemos: true });
     assert.ok(monoWithDemos.drift.hardcodedColorHits >= 1, "--include-demos must scan demo/ files");
+  });
 
+  section("waivers-and-sarif", () => {
     // 8. Inline reflex waiver + unused-ignore + SARIF 2.1.0 + GitHub annotation checks (v0.4.0)
     const ciRoot = join(scratch, "ci-root");
     mkdirSync(ciRoot, { recursive: true });
@@ -241,7 +328,9 @@ export function runSelfTest({
     const sarifDoc = formatSarif(ciRes.ciFindings.active, { toolVersion: CI_REPORT_VERSION });
     assert.equal(sarifDoc.version, "2.1.0");
     assert.match(formatGithubAnnotations(ciRes.ciFindings.active), /^::warning .*dsaf\/unused-ignore/m);
+  });
 
+  section("excluded-output", () => {
     // 7. Exclude _audit/ and storybook-static/ (no DTCG double-count) + resolve @theme animate/ease + prefixed breakpoint scale vars
     const cleanRoot = join(scratch, "clean-ds");
     mkdirSync(join(cleanRoot, "tokens"), { recursive: true });
@@ -260,7 +349,9 @@ export function runSelfTest({
     assert.equal(dsScan.drift.offGridSpacingHits, 0, "Must exclude _audit verification HTML");
     assert.ok(!dsScan.drift.semanticOrphansSample.includes("--animate-fade-in"), "Must resolve @theme --animate-* utility classes");
     assert.ok(!dsScan.drift.semanticOrphansSample.includes("--ds-breakpoint-sm"), "Must treat prefixed breakpoint vars as scale tokens");
+  });
 
+  section("svg-and-swatches", () => {
     // 8. Inline <svg> colors & theme swatch table separation vs inline style={}
     const svgSwatchDir = join(scratch, "svg-swatch");
     mkdirSync(svgSwatchDir, { recursive: true });
@@ -283,7 +374,9 @@ export function runSelfTest({
     assert.equal(svgScan.drift.swatchPaletteHits, 3, "Must count swatch table literals separately");
     assert.equal(svgScan.drift.hardcodedColorHits, 1, "Must still enforce inline style={} hardcoded hexes");
     assert.equal(svgScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+  });
 
+  section("token-discovery", () => {
     // Monorepo tokens/color.json + tokens/foundations.json discovery
     const monoTokDir = join(scratch, "mono-tokens/packages/design/tokens");
     mkdirSync(monoTokDir, { recursive: true });
@@ -291,7 +384,9 @@ export function runSelfTest({
     writeFileSync(join(monoTokDir, "meta.json"), JSON.stringify({ title: "ignore non-dtcg" }));
     const monoTokScan = scanTarget(join(scratch, "mono-tokens"));
     assert.equal(monoTokScan.dtcg.tokenCount, 2, "Must discover DTCG tokens inside packages/*/tokens/color.json");
+  });
 
+  section("r1", () => {
     // Round 1 regressions: >12 contrast pair failures, self-contrast, non-sRGB oklch object, `description` key name,
     // CSS ID #feed / decimal 0.5px / rgba(var(--...)) false positives, hover:bg-[#ef4444], [data-theme="dark"] .card, nested swatches
     const regDir = join(scratch, "reg-dir");
@@ -352,7 +447,9 @@ export function runSelfTest({
     assert.equal(regScan.drift.orphanCssVariableCount, 0, "BEM selector .btn--primary:hover must NOT register --primary as orphan CSS variable");
     assert.equal(regScan.drift.tailwind.arbitraryColors, 1, "Must catch hover:bg-[#ef4444]");
     assert.equal(regScan.drift.tailwind.primitiveColors, 1, "Must catch bg-slate-950");
+  });
 
+  section("r2", () => {
     // Round 2 regressions: waivable semantic-orphan-var, multiline leading newline line numbers, <style> in .html + url(#id),
     // nested DTCG group named `value`, `"none"` sRGB channel, --scope same-name nested subdir SARIF URI
     const r2Dir = join(scratch, "r2-tokens");
@@ -403,7 +500,9 @@ export function runSelfTest({
       },
     });
     assert.equal(noneColor.contrast.wcagFailures, 0, 'DTCG "none" color component must resolve cleanly without NaN');
+  });
 
+  section("r3", () => {
     // Round 3 regressions: translucent 4/8 hex & DTCG alpha<1, broken JSON pointer prefix, nested $value.$ref,
     // &--primary modifier, quoted {/; in selector header, url("#fade") & href={"#facade"}
     const r3Tok = analyzeDtcgModesAndContrast({
@@ -451,7 +550,9 @@ export function runSelfTest({
     const r3Scan = scanTarget(r3Dir);
     assert.equal(r3Scan.drift.hardcodedColorHits, 2, "Must detect #ff00aa in &--primary and #123456 with url({), ignoring url(#fade), #feed[data-x=a;b], href=#facade, and dsaf-audit-output");
     assert.equal(r3Scan.drift.orphanCssVariableCount, 0, "&--primary must not register --primary as orphan CSS var");
+  });
 
+  section("r4", () => {
     // Round 4 regressions: dark.text.light mode priority, @theme static + quoted braces, url("/icons/#fade"), multiline style attr
     const r4Modes = analyzeDtcgModesAndContrast({
       light: {
@@ -486,7 +587,9 @@ export function runSelfTest({
     const r4Scan = scanTarget(r4Dir);
     assert.equal(r4Scan.drift.hardcodedColorHits, 0, "@theme static with quoted '{' and url('/icons/#fade') must yield 0 hardcodedColorHits");
     assert.equal(r4Scan.drift.offGridSpacingHits, 2, "Multiline HTML style= must catch both 13px and 7px off-grid spacing");
+  });
 
+  section("r5", () => {
     // Round 5 regressions: multi-file light.json + dark.json, on-<role> inverted foreground pairing, auth-token.json exclusion,
     // Tailwind !/negative spacing & @theme usage, SCSS $padding exclusion, multiline CSS custom properties
     const r5Modes = analyzeDtcgModesAndContrast({
@@ -548,7 +651,9 @@ export function runSelfTest({
     assert.equal(r5Scan.drift.tailwind.arbitrarySpacing, 2);
     assert.equal(r5Scan.drift.tailwind.primitiveColors, 1);
     assert.equal(r5Scan.drift.orphanCssVariableCount, 0, "!bg-brand-accent must credit @theme --color-brand-accent");
+  });
 
+  section("r6", () => {
     // Round 6 regressions: $extensions.mode alias resolution, symmetric inverse pairing, on-brand-primary, split light.json text.light,
     // single-file dark-app/ path guard, JS --retries ternary not registering orphan or erasing hex
     const r6ExtModes = analyzeDtcgModesAndContrast({
@@ -565,11 +670,11 @@ export function runSelfTest({
         "on-surface": { $type: "color", $value: "#111827", $extensions: { mode: { light: "#111827", dark: "#f8fafc" } } },
         "on-brand-primary": { $type: "color", $value: "#ffffff", $extensions: { mode: { light: "#ffffff", dark: "#0b0f19" } } },
       },
-      "text-bad": {
+      fg: {
         "on-brand-primary": { $type: "color", $value: "#93c5fd", $extensions: { mode: { light: "#93c5fd", dark: "#1d4ed8" } } },
       },
     });
-    assert.ok(r6ExtModes.contrast.failingPairs.some((p) => p.fg === "text-bad.on-brand-primary"), "Hyphenated on-brand-primary must evaluate contrast");
+    assert.ok(r6ExtModes.contrast.failingPairs.some((p) => p.fg === "fg.on-brand-primary"), "Hyphenated on-brand-primary must evaluate contrast");
     assert.ok(
       !r6ExtModes.contrast.failingPairs.some((p) => p.bg === "surface.inverse" && (p.fg === "text.primary" || p.fg === "text.on-surface")),
       "Non-inverse text/on-surface must not pair against surface.inverse"
@@ -627,7 +732,9 @@ export function runSelfTest({
     const r6JsScssScan = scanTarget(r6JsScss);
     assert.equal(r6JsScssScan.drift.orphanCssVariableCount, 0, "JS --retries decrement must not register CSS custom prop");
     assert.equal(r6JsScssScan.drift.hardcodedColorHits, 2, "SCSS #{...} #ff00aa and JS ternary #ff00aa must both be flagged");
+  });
 
+  section("r7", () => {
     // Round 7 regressions: $extensions.mode broken/circular refs, missing light fallback + mode-invariant base tokens,
     // on-surface-inverse pairing, nested-paren custom prop, scoped !important, nested quotes in style="...", >50 orphans
     const r7ModeIssue = validateDtcgTokens({
@@ -690,7 +797,9 @@ export function runSelfTest({
       r7Scan.drift.semanticOrphanCount,
       "Must emit all >50 semantic orphan findings without truncation"
     );
+  });
 
+  section("semantic-orphan-var", () => {
     // dsaf/semantic-orphan-var consumers outside stylesheets: a Tailwind config that maps a used utility name to the
     // variable, a component from a package that the variable is handed to, and a real orphan that stays reported.
     {
@@ -726,7 +835,7 @@ export function runSelfTest({
       const deepTw = `module.exports = { theme: { colors: { a: ${"{ a: ".repeat(5000)}"var(--x)"${" }".repeat(5000)} } } };\n`;
       const twStarted = Date.now();
       assert.deepEqual([...tailwindConfigVarUses(deepTw, () => false, ["bg-"])], ["--x"], "a var() below the Tailwind nesting cap counts as a use");
-      assert.ok(Date.now() - twStarted < 2000, "tailwindConfigVarUses must stay linear on 5,000 nested objects");
+      assert.ok(Date.now() - twStarted < budgetMs(2000), "tailwindConfigVarUses must stay linear on 5,000 nested objects");
       const shallowTw =
         'module.exports = { theme: { extend: { colors: { primary: { DEFAULT: "hsl(var(--primary))", fg: "var(--pfg)", x: "var(--nope)" }, ...spread("var(--sp)") }, borderRadius: { DEFAULT: "var(--r)", lg: "var(--rlg)" } } }, plugins: [x("var(--pl)")] };';
       assert.deepEqual(
@@ -743,9 +852,11 @@ export function runSelfTest({
       writeFileSync(join(farDir, "Far.tsx"), `export const t = 1 < 2;\n${"export const pad = 0;\n".repeat(45000)}export const o = {\n${farKeys}};\n`);
       const farStarted = Date.now();
       scanTarget(farDir);
-      assert.ok(Date.now() - farStarted < 12000, "custom-property keys far from a `<` must not rescan the file back to it");
+      assert.ok(Date.now() - farStarted < budgetMs(12000), "custom-property keys far from a `<` must not rescan the file back to it");
     }
+  });
 
+  section("r8", () => {
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
     // camelCase onBrandPrimary/onSurfaceInverse + surface.inverseSurface, non-theme $extensions.mode, nested auth token JSON
     const r8BaseDark = analyzeDtcgModesAndContrast({
@@ -813,7 +924,9 @@ export function runSelfTest({
     writeFileSync(join(r8AuthDir, "tokens/color-tokens.json"), JSON.stringify({ bg: { $type: "color", $value: "#ffffff" } }));
     const r8AuthScan = scanTarget(r8AuthDir);
     assert.equal(r8AuthScan.filesScanned.tokenJson, 1, "Auth token files with hyphenated prefixes must be excluded");
+  });
 
+  section("r9", () => {
     // Round 9 regressions (R9-A2-04, R9-A2-05, R9-A2-06, R9-A2-12): light-dark merged filename, on-light/on-dark & border exclusion,
     // Vue :style off-grid spacing, data-style exclusions, auth/tokens.json & tokenizer.json exclusions
     const r9Dir = join(scratch, "r9-tok-dir");
@@ -859,7 +972,9 @@ export function runSelfTest({
       text: { "on-primary": { $type: "color", $value: "#ffffff" } },
     });
     assert.equal(r9BorderRole.contrast.wcagFailures, 0, "text.on-primary must never pair against border.primary");
+  });
 
+  section("r10", () => {
     // Round 10 regressions (R10-A2-08, R10-A2-13, R10-A2-14, R10-A2-15, R10-A2-17, R10-A2-19):
     // parity-complete light/dark with on-light & on-dark, capitalized $extensions.mode Light/Dark,
     // snake_case text.on_primary, .astro files, nested auth/google/tokens.json exclusion, Vue quoted kebab :style keys
@@ -910,7 +1025,9 @@ export function runSelfTest({
     assert.equal(r10Scan.filesScanned.uiAndStyle, 2, "Both .astro and .vue files must be scanned");
     assert.equal(r10Scan.drift.hardcodedColorHits, 1, ".astro <style> hex must be detected");
     assert.equal(r10Scan.drift.offGridSpacingHits, 3, "Vue quoted kebab :style keys must flag all 3 off-grid px values");
+  });
 
+  section("r11", () => {
     // Round 11 regressions (R11-A2-06, R11-A2-07, R11-A2-14, R11-A2-15, R11-A2-22):
     const r11DtcgDir = join(scratch, "r11-dtcg");
     mkdirSync(join(r11DtcgDir, "tokens"), { recursive: true });
@@ -971,13 +1088,15 @@ export function runSelfTest({
     const r11UiRes = scanTarget(r11UiDir);
     assert.equal(r11UiRes.drift.hardcodedColorHits, 0, "Nested calc() inside oklch(... var(--brand-hue)) must stay tokenized");
     assert.equal(r11UiRes.drift.offGridSpacingHits, 7, "Off-grid px must ignore --space-13px and catch border-top-left-radius, ternary JSX, styled.div, and Svelte style/style:");
+  });
 
+  section("r12", () => {
     // Round 12 regressions (R12-A2-07, R12-A2-08, R12-A2-15..18):
     const bigSurfaces = {};
-    for (let si = 1; si <= 8; si++) bigSurfaces[`s${si}`] = { $type: "color", $value: "#ffffff" };
+    for (let si = 1; si <= 8; si++) bigSurfaces[["base", "page", "raised", "sunken", "overlay", "low", "high", "bright"][si - 1]] = { $type: "color", $value: "#ffffff" };
     const bigTexts = {};
     for (let ti = 1; ti <= 5; ti++) bigTexts[`t${ti}`] = { $type: "color", $value: "#111827" };
-    bigTexts.broken = { $type: "color", $value: "#cccccc" };
+    bigTexts.muted = { $type: "color", $value: "#cccccc" };
     const r12BigContrast = analyzeDtcgModesAndContrast({ surface: bigSurfaces, text: bigTexts });
     assert.equal(r12BigContrast.contrast.pairsEvaluated, 48, "Must evaluate > 36 contrast pairs without truncating");
     assert.equal(r12BigContrast.contrast.wcagFailures, 8, "Must catch all 8 failing pairs past pair #36");
@@ -1015,7 +1134,9 @@ export function runSelfTest({
     assert.equal(r12Scan.drift.tailwind.arbitraryColors, 4, "Must count border-b, divide, shadow, caret arbitrary colors");
     assert.equal(r12Scan.drift.hardcodedColorHits, 1, "Must count Vue :style #ff00aa and skip Svelte style:--brand");
     assert.equal(r12Scan.drift.orphanCssVariableCount, 0, "Must consume --spacing-gutter via -mt-gutter and --color-divider via divide-divider, and ignore Vue --retries");
+  });
 
+  section("r13", () => {
     // Round 13 regressions (R13-A2-06, R13-A2-15, R13-A2-16, R13-A2-21):
     assert.equal(
       analyzeDtcgModesAndContrast({
@@ -1064,7 +1185,9 @@ export function runSelfTest({
     assert.equal(r13TokScan.drift.svgPaletteHits, 1, "Standalone SVG <circle> with arrow fn onClick must count as svgPaletteHits");
     assert.equal(r13TokScan.drift.orphanCssVariableCount, 0, "Tailwind v4 bg-(--var) and text-(color:--var) must count as usedVars");
     assert.equal(r13TokScan.drift.colorTokenRefs, 3, "Tailwind v4 var utilities must increment colorTokenRefs alongside var()");
+  });
 
+  section("r14+audit-r13", () => {
     // Round 14 regressions (R14-A2-13, R14-A2-15, R14-A2-16, R14-A2-18):
     const r14SubRoleAnalysis = analyzeDtcgModesAndContrast({
       color: {
@@ -1300,7 +1423,9 @@ export function runSelfTest({
     const r13Ng = scanTarget(r13NgDir);
     assert.equal(r13Ng.drift.colorTokenRefs, 1, `var() after an Angular {{expr}} in a style value is a colour ref: ${JSON.stringify(r13Ng.drift)}`);
     assert.equal(r14TokScan.drift.offGridSpacingHits, 2, "Multiline ternary JSX style spacing must flag both 13px and 17px");
+  });
 
+  section("r15", () => {
     // Round 15 regressions (R15-A2-08, R15-A2-09, R15-A2-12):
     const r15BaseDarkDir = join(scratch, "r15-dtcg-split/tokens");
     mkdirSync(r15BaseDarkDir, { recursive: true });
@@ -1354,7 +1479,9 @@ export function runSelfTest({
     assert.equal(r15CssScan.drift.importantOverrides, 1);
     assert.equal(r15CssScan.drift.semanticOrphanCount, 0, "@container style(--card-variant: elevated) must count --card-variant as used");
     assert.equal(r15CssScan.drift.offGridSpacingHits, 3, "Multiline CSS spacing must catch 13px, 17px, and 11px while excluding gap === '13px' comparison");
+  });
 
+  section("r16", () => {
     // Round 16 regressions (R16-A2-01, R16-A2-08, R16-A2-09, R16-A2-12, R16-A2-15, R16-A2-16, R16-A2-18):
     const r16Dir = join(scratch, "r16-tokens");
     mkdirSync(join(r16Dir, "tokens"), { recursive: true });
@@ -1435,7 +1562,9 @@ export function runSelfTest({
     assert.equal(r16DriftScan.drift.svgPaletteHits, 0);
     assert.equal(r16DriftScan.drift.tailwind.arbitraryColors, 1);
     assert.equal(r16DriftScan.drift.tailwind.arbitrarySpacing, 1);
+  });
 
+  section("r17", () => {
     // Round 17 regressions (T1-T7 & R17-A4-01 OKLCH/component scoping):
     const r17SplitDir = join(scratch, "r17-split");
     mkdirSync(r17SplitDir, { recursive: true });
@@ -1538,7 +1667,9 @@ export function runSelfTest({
     const r17DriftScan = scanTarget(r17DriftDir);
     assert.equal(r17DriftScan.drift.hardcodedColorHits, 4, "T4 + T5: lch/hwb/color(display-p3) + styled interpolation #ff00aa must all count");
     assert.equal(r17DriftScan.drift.offGridSpacingHits, 3, "T6 + T7: multiline trailing-op style={{...}} catches 3 off-grid hits while ignoring non-style attrs/text & comparison operands");
+  });
 
+  section("r18", () => {
     // Round 18 regressions (R18-A2-01, R18-A2-08, R18-A2-10, R18-A2-11, R18-A2-12, R18-A2-13):
     const r18TokDir = join(scratch, "r18-tok-dir");
     mkdirSync(r18TokDir, { recursive: true });
@@ -1562,7 +1693,7 @@ export function runSelfTest({
     );
     const t0Ms = Date.now();
     const r18Scan = scanTarget(r18TokDir);
-    assert.ok(Date.now() - t0Ms < 2000, "Linear balanced-paren color scanner must not suffer ReDoS");
+    assert.ok(Date.now() - t0Ms < budgetMs(2000), "Linear balanced-paren color scanner must not suffer ReDoS");
     assert.equal(r18Scan.drift.hardcodedColorHits, 1, "Only nested oklch(calc(min(...))) should trigger hardcoded color; prose/JS color() and CSS content strings must not");
     assert.equal(r18Scan.drift.importantOverrides, 0, "CSS content !important must not trigger importantOverrides");
     assert.equal(r18Scan.drift.offGridSpacingHits, 5, "Regex quote skips + generics + .attrs() + Svelte style regex must catch all 5 off-grid hits");
@@ -1599,7 +1730,9 @@ export function runSelfTest({
       0,
       "Component foreground card.title pairs with dark card.bg and excludes semantic textDefault"
     );
+  });
 
+  section("r19", () => {
     // Round 19 regressions (R19-A2-02,11,12,15):
     assert.equal(
       analyzeDtcgModesAndContrast({
@@ -1641,7 +1774,9 @@ export function runSelfTest({
     const r19Scan = scanTarget(r19TokDir);
     assert.equal(r19Scan.drift.hardcodedColorHits, 1, "R19 #11/#12: only real color: #ff00aa (not SVG /\"/ or styled content string) must count");
     assert.equal(r19Scan.drift.offGridSpacingHits, 2, "R19 #11/#12: only B (13px) and C (13px) must count (no /\"/ FP or content string FP)");
+  });
 
+  section("r20", () => {
     // Round 20 regressions (R20-A2-H6, R20-A2-H7, R20-A2-M11, R20-A2-M12, R20-A2-L14):
     const r20TokDir = join(scratch, "r20-tok");
     mkdirSync(r20TokDir, { recursive: true });
@@ -1694,7 +1829,9 @@ export function runSelfTest({
       card: { bg: { $type: "color", $value: "{color.primary.light}" } },
     });
     assert.equal(r20LeafShade.blockingIssues.length, 0, "R20 M12: split leaf shade .light must resolve light/dark.color.primary.light");
+  });
 
+  section("r21", () => {
     // Round 21 regressions (R21-A2-M2, R21-A2-M4, R21-A2-M5, R21-A2-L2..L4):
     const r21OrphanDir = join(scratch, "r21-orphan");
     mkdirSync(r21OrphanDir, { recursive: true });
@@ -1745,7 +1882,9 @@ export function runSelfTest({
       },
     });
     assert.equal(r21IconBtn.contrast.wcagFailures >= 1, true, "R21 L3: iconButton component slug must not trigger nonFillRe skip");
+  });
 
+  section("r22", () => {
     // Round 22 regressions (R22-A2-M2, R22-A2-M6, R22-A2-L2):
     const r22SvelteDir = join(scratch, "r22-svelte");
     mkdirSync(r22SvelteDir, { recursive: true });
@@ -1779,13 +1918,17 @@ export function runSelfTest({
       true,
       "R22 L2: capitalized Dark mode cycle must not be masked by lowercased prefix lookup"
     );
+  });
 
-    const tokSelfPath = fileURLToPath(TOKENS_MODULE_URL);
+  const tokSelfPath = fileURLToPath(TOKENS_MODULE_URL);
+  section("r22-cli", () => {
     assert.equal(spawnSync(process.execPath, [tokSelfPath, "--unknown-flag"], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [tokSelfPath, scratch, "--format", "bogus", "--json"], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [tokSelfPath, scratch, "--out", "   "], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [tokSelfPath, scratch, "--sarif", "   "], { encoding: "utf8" }).status, 2);
+  });
 
+  section("r23", () => {
     // Round 23 regressions (#19, #20, #24, #26, #27, #43)
     const r23ModeContrast = analyzeDtcgModesAndContrast({
       Light: { p1: { $type: "color", $value: "#ffffff" }, p2: { $type: "color", $value: "#111111" } },
@@ -1814,7 +1957,9 @@ export function runSelfTest({
     ]) {
       assert.equal(spawnSync(process.execPath, [tokSelfPath, ...badTokCli], { encoding: "utf8" }).status, 2);
     }
+  });
 
+  section("r24", () => {
     // Round 24 regressions (A2-H5 $extensions.modes & translucent fg compositing, A2-M3 doc/prose JS strings)
     const r24AlphaModes = analyzeDtcgModesAndContrast({
       surface: {
@@ -1850,7 +1995,9 @@ export function runSelfTest({
     assert.equal(r24DocScan.drift.tailwind.arbitraryColors, 0, "R24 A2-M3: doc/prose bg-[#ff00aa] must not count");
     assert.equal(r24DocScan.drift.tailwind.arbitrarySpacing, 0, "R24 A2-M3: doc/prose p-[12px] must not count");
     assert.equal(r24DocScan.drift.hardcodedColorHits, 1, "R24 A2-M3: only standalone real #ff00aa must count");
+  });
 
+  section("r25", () => {
     // Round 25 regressions (A2-H5 <style> in string, A2-M3 static doc attrs + prose style=, A4-H1 live leaf symlink, A4-L1 isDirectCliEntry)
     const r25TokDir = join(scratch, "r25-tok");
     mkdirSync(join(r25TokDir, "src"), { recursive: true });
@@ -1875,7 +2022,9 @@ export function runSelfTest({
     if (trySymlink(tokSelfPath, r25CliSym, "file")) {
       assert.equal(spawnSync(process.execPath, [r25CliSym, "--help"], { encoding: "utf8" }).status, 0);
     }
+  });
 
+  section("r26", () => {
     // Round 26 regressions (A2-H3 com.figma.mode/{$value}, A2-M10 content-[...], A2-M11 Vue :style '--x', A2-M12 fake <style>/prose spacing, A2-M13 paddingInlineStart)
     const r26Modes = analyzeDtcgModesAndContrast({
       color: {
@@ -1910,7 +2059,9 @@ export function runSelfTest({
     assert.equal(r26CodeScan.drift.tailwind.arbitrarySpacing, 0, "R26 A2-M10: content-['p-[13px]'] must not count");
     assert.equal(r26CodeScan.drift.hardcodedColorHits, 0, "R26 A2-M11: Vue :style '--x' must not count");
     assert.equal(r26CodeScan.drift.importantOverrides, 0, "R26 A2-M11: Vue :style '--x' !important must not count");
+  });
 
+  section("r27+r28", () => {
     // Round 27 regressions (A2-H3 CSS-in-JS comments & waivers, A2-H7 non-class Tailwind attrs/comparisons, A2-H8 canonical --scope path)
     const r27Dir = join(scratch, "r27-tokens");
     mkdirSync(join(r27Dir, "src/sub"), { recursive: true });
@@ -1963,7 +2114,9 @@ export function runSelfTest({
       );
       assert.equal(existsSync(join(r28TokOutDir, "evil.sarif")), false);
     }
+  });
 
+  section("r29", () => {
     // Round 29 (A2-M7 & A2-H2): Reflex ! important / !IMPORTANT variants and Svelte chained modifiers
     const r29TokDir = join(scratch, "r29-tok-dir");
     mkdirSync(r29TokDir, { recursive: true });
@@ -1975,7 +2128,9 @@ export function runSelfTest({
     assert.equal(r29TokScan.drift.tailwind.arbitrarySpacing, 1);
     assert.equal(r29TokScan.drift.offGridSpacingHits, 1, "R29 A2-H2: Svelte chained modifiers must still scan inline style spacing");
     assert.equal(r29TokScan.drift.hardcodedColorHits, 1);
+  });
 
+  section("r30", () => {
     // Round 30 (A2-H1 & A2-M2): <svg> string literals and function-body JSX // prose must not hide hardcoded color hits
     const r30TokDir = join(scratch, "r30-tok-dir");
     mkdirSync(r30TokDir, { recursive: true });
@@ -1989,7 +2144,9 @@ export function runSelfTest({
     );
     const r30TokScan = scanTarget(r30TokDir);
     assert.equal(r30TokScan.drift.hardcodedColorHits, 2, "R30 A2-H1/M2: both #ff00aa and #123456 must count as hardcoded colors");
+  });
 
+  section("r31", () => {
     // Round 31 (A2-M10): SCSS #{} interpolation before px spacing must not truncate declaration scan
     const r31TokDir = join(scratch, "r31-tok-dir");
     mkdirSync(r31TokDir, { recursive: true });
@@ -2004,7 +2161,9 @@ export function runSelfTest({
       2,
       "R31 A2-M10: ciFindings must include both 13px and 15px after #{...}"
     );
+  });
 
+  section("r32", () => {
     // Round 32 (A2-M5): prose, JS doc strings, and fake style:--* inside JSX prose/strings must not count as token usage or definitions
     const r32TokDir = join(scratch, "r32-tok-prose");
     mkdirSync(r32TokDir, { recursive: true });
@@ -2023,7 +2182,9 @@ export function runSelfTest({
     assert.equal(r32TokScan.drift.semanticOrphanCount, 1, "R32 A2-M5: unused --brand-primary must stay orphan, fake style:--* must not register");
     assert.equal(r32TokScan.drift.colorTokenRefs, 0, "R32 A2-M5: prose/doc var() must not inflate colorTokenRefs");
     assert.equal(r32TokScan.drift.definedCssVariables, 1, "R32 A2-M5: only :root --brand-primary counts as defined CSS var");
+  });
 
+  section("r33", () => {
     // Round 33 (A2-M4 & A2-M7): DTCG $root tokens, display-p3 .hex fallback, and extended Tailwind arbitrary color/sizing/property utilities
     const r33Dtcg = {
       surface: {
@@ -2058,17 +2219,19 @@ export function runSelfTest({
     assert.equal(r33TwScan.drift.tailwind.arbitraryColors, 3, "R33 A2-M7: must count bg-[oklch(...)], text-[rgb(...)], and [color:#...]");
     assert.equal(r33TwScan.drift.tailwind.arbitrarySpacing, 5, "R33 A2-M7: must count w-[317px], min-h-[53px], inset-x-[13px], [padding-inline:15px], [width:200px]");
     assert.equal(r33TwScan.drift.hardcodedColorHits, 0, "R33 A2-M7: Tailwind arbitrary colors must not double-count as hardcodedColorHits");
+  });
 
+  section("r34", () => {
     // Round 34 (A2-M7 DTCG 2025.10/CSS4 color spaces, A2-M8 $extends, A2-M9 @apply spacing no double-count, A2-L10 @theme modifier vars, A2-L11 composite aliasCount):
     const r34ColorModes = analyzeDtcgModesAndContrast({
       color: {
         bg: { default: { $type: "color", $value: "#ffffff" } },
         fg: {
-          objP3: { $type: "color", $value: { colorSpace: "display-p3", components: [0.99, 0.99, 0.99] } },
-          objSrgbLin: { $type: "color", $value: { colorSpace: "srgb-linear", components: [0.99, 0.99, 0.99] } },
-          cssP3: { $type: "color", $value: "color(display-p3 0.99 0.99 0.99)" },
-          cssHwb: { $type: "color", $value: "hwb(0 98% 2%)" },
-          cssLab: { $type: "color", $value: "lab(97 0 0)" },
+          default: { $type: "color", $value: { colorSpace: "display-p3", components: [0.99, 0.99, 0.99] } },
+          muted: { $type: "color", $value: { colorSpace: "srgb-linear", components: [0.99, 0.99, 0.99] } },
+          subtle: { $type: "color", $value: "color(display-p3 0.99 0.99 0.99)" },
+          link: { $type: "color", $value: "hwb(0 98% 2%)" },
+          info: { $type: "color", $value: "lab(97 0 0)" },
         },
       },
     });
@@ -2097,7 +2260,9 @@ export function runSelfTest({
     assert.equal(r34Scan.drift.offGridSpacingHits, 0, "R34 A2-M9: @apply [padding:13px] must not double-count as offGridSpacingHits");
     assert.equal(r34Scan.drift.tailwind.arbitrarySpacing, 1, "R34 A2-M9: @apply [padding:13px] must count once as tailwind.arbitrarySpacing");
     assert.equal(r34Scan.drift.semanticOrphanCount, 0, "R34 A2-L10: --text-sm--line-height must resolve via text-sm usage");
+  });
 
+  section("r36", () => {
     // Round 36 (R35-A2-H6 out-of-gamut srgb DTCG color objects scale by 255 + clamp):
     const r36GamutPass = analyzeDtcgModesAndContrast({
       color: {
@@ -2113,7 +2278,9 @@ export function runSelfTest({
       },
     });
     assert.equal(r36GamutFail.contrast.wcagFailures, 1, "R36 A2-H6: #ffffff on out-of-gamut srgb red [1.093,-0.226,-0.15] (~#ff0000, 4.00:1) must FAIL");
+  });
 
+  section("r37", () => {
     // Round 37 (R36-A2-L2 / none alpha + R36-A2-M1 SFC <script> cast):
     assert.deepEqual(parseCssColorToRgba("rgb(0 0 0 / none)"), [0, 0, 0, 0], "R37 A2-L2: rgb(0 0 0 / none) must parse alpha 0");
     const r37OkNone = parseCssColorToRgba("oklch(0.6 0.2 30 / none)");
@@ -2144,7 +2311,9 @@ export function runSelfTest({
     );
     const r37TokVue = scanTarget(r37AppVueDir);
     assert.equal(r37TokVue.drift.hardcodedColorHits, 2, "R37 A2-M1: audit-tokens must detect #ff00aa after TS cast in App.vue <script>");
+  });
 
+  section("r38", () => {
     // Round 38 (R37-A2-M3 leaf .light/.dark aliases + R37-A2-L1 $extensions.mode scoping + R37-A2-L2 legacy value override):
     const r38LeafDoc = {
       color: {
@@ -2179,7 +2348,9 @@ export function runSelfTest({
       0,
       "R38 A2-L2: child legacy value override must clear inherited $value and $ref"
     );
+  });
 
+  section("r39", () => {
     // Round 39 (R38-A2-M2 mode-scoped runCycleCheck + R38-A2-L1 spacing after paren/comma + R38-A2-L2 CSS-in-JS ${expr}px):
     const r39CycleFp = {
       light: { x: { $type: "color", $value: "{a.bg}" } },
@@ -2225,7 +2396,9 @@ export function runSelfTest({
     );
     const r39SpRes = scanTarget(r39SpacingDir);
     assert.equal(r39SpRes.drift.offGridSpacingHits, 2, "R39/R56: must mask @supports prelude while detecting body padding: 13px and styled.div `${isBig ? 13 : 8}px`");
+  });
 
+  section("r40", () => {
     // Round 40 (R39-A2-M6 $extensions.mode-only tokens + R39-A2-L8 leading-dot fractional px like .5px):
     const r40ExtOnlyDoc = {
       color: {
@@ -2257,7 +2430,9 @@ export function runSelfTest({
     );
     const r40SubPxRes = scanTarget(r40SubPxDir);
     assert.equal(r40SubPxRes.drift.offGridSpacingHits, 0, "R40 A2-L8: leading-dot .5px/.25px/-0.5px must not trigger offGridSpacingHits");
+  });
 
+  section("r41", () => {
     // Round 41 (R40-A2-H4 transitive $extends subgroup & mode-only leaf merge; R40-A2-M3 on-primary vs surface.primary; R40-A2-M4 fractional >4px & unitless JS numeric spacing):
     const r41ExtDoc = {
       b: {
@@ -2306,7 +2481,9 @@ export function runSelfTest({
     );
     const r41SpRes = scanTarget(r41SpaceDir);
     assert.equal(r41SpRes.drift.offGridSpacingHits, 6, "R41 A2-M4: must flag 7.5px, 13.5px, and unitless JS spacing 5/9/7/13 while ignoring 1.5px & count + 5");
+  });
 
+  section("r42", () => {
     // Round 42 (R41-A2-H1 symmetric dark fallback, R41-A2-M5 intra-parent $extends, R41-A2-M6 metadata-only leaf override):
     const r42DarkFirstContrast = analyzeDtcgModesAndContrast({
       surface: {
@@ -2344,7 +2521,9 @@ export function runSelfTest({
     assert.equal(r42ExtRes.themes?.dark?.primary?.$type, "color", "R42 A2-M6: metadata-only override must keep inherited $type");
     assert.equal(r42ExtRes.themes?.dark?.primary?.$description, "Brand primary", "R42 A2-M6: metadata-only override must apply new $description");
     assert.equal(r42ExtRes.themes?.dark?.secondary?.$value, "#0f172a", "R42 A2-M5: local sibling additions inside themes.base must also merge into themes.dark");
+  });
 
+  section("r43", () => {
     // Round 43 (R42-A2-H1 multi-level stacked $extends, R42-A2-M6 cyclic/unresolved $extends, R42-A2-H2 CSS Color 4/5 + named + calc + light-dark + color-mix, R42-A2-M7 dynamic ext mode invariant, R42-A2-M8 split $root):
     const r43DeepExtDoc = {
       base: {
@@ -2442,7 +2621,9 @@ export function runSelfTest({
       0,
       "R43 A2-M8: split light/dark $root alias & $ref pointers must rewrite cleanly without unresolved_reference"
     );
+  });
 
+  section("r44", () => {
     // Round 44 (R43-A2-H1 embedded CSS function refs, R43-A2-M2 cross-file $extends, R43-A2-M3 default alias to dark-only, R43-A2-M4 wide-gamut color-mix):
     const r44EmbeddedVal = validateDtcgTokens({
       color: {
@@ -2525,7 +2706,9 @@ export function runSelfTest({
         `R44 A2-M4: color-mix(in ${sp}, #1d4ed8 50%, #1d4ed8) must round-trip within 1 LSB`
       );
     }
+  });
 
+  section("r45", () => {
     // Round 45 (composite non-fn refs, nested light-dark inside color-mix, negative chroma C<0 clamping):
     const r45CompVal = validateDtcgTokens({
       border: { card: { $type: "border", $value: "1px solid {missing.color}" } },
@@ -2562,7 +2745,9 @@ export function runSelfTest({
     assert.equal(r45Pairs["text.ok vs surface.bg"], r45Pairs["text.okZero vs surface.bg"], "R45 A2-L1: W3C oklch negative C must match C=0");
     assert.ok(Number.isFinite(r45Pairs["text.lchNeg vs surface.bg"]), "R45 A2-L1: text.lchNeg pair must be finite");
     assert.equal(r45Pairs["text.lchNeg vs surface.bg"], r45Pairs["text.lchZero vs surface.bg"], "R45 A2-L1: W3C lch negative C must match C=0");
+  });
 
+  section("r46", () => {
     // Round 46 (A2-M2 cross-file root $type isolation, A2-M3 TW arb color()/color-mix/light-dark, A2-M4 @theme v4 namespaces, A2-L8 display-p3-linear):
     const r46RootTypeDir = join(scratch, "r46-roottype");
     mkdirSync(r46RootTypeDir, { recursive: true });
@@ -2593,7 +2778,9 @@ export function runSelfTest({
     assert.equal(r46TwScan.drift.tailwind.arbitraryColors, 4, "R46 A2-M3: color()/color-mix()/light-dark() TW arb classes must count 4");
     assert.equal(r46TwScan.drift.hardcodedColorHits, 1, "R46 A2-M3 + L8: hex inside bg-[color-mix(...)] must not double-count, only display-p3-linear counts");
     assert.equal(r46TwScan.drift.semanticOrphanCount, 0, "R46 A2-M4: @theme v4 namespaces must resolve used utilities cleanly");
+  });
 
+  section("r47", () => {
     // Round 47 (A2-M4 float color-mix with none hue & wide-gamut display-p3, A2-L8 @<slug> container queries, A2-L9 $extensions.mode-only $type):
     const r47NoneMix = parseCssColorToRgba("color-mix(in oklch, oklch(0.7 0.2 none) 50%, oklch(0.5 0.2 120) 50%)");
     const r47NoneExp = parseCssColorToRgba("oklch(0.6 0.2 120)");
@@ -2623,7 +2810,9 @@ export function runSelfTest({
     };
     const r47ModeOnlyVal = validateDtcgTokens(r47ModeOnlyDoc);
     assert.equal(r47ModeOnlyVal.missingTypeIssues.length, 0, "R47 A2-L9: $extensions.mode-only alias leaf must inherit $type cleanly");
+  });
 
+  section("r48", () => {
     // Round 48 (A1-M1 symlink escape containment, A2-M2 color-mix & inset-ring, A2-M3 @theme --spacing/--breakpoint/shadow, A2-L1 analogous none propagation):
     const r48OutDir = join(scratch, "r48-outside");
     const r48RepoDir = join(scratch, "r48-repo");
@@ -2690,13 +2879,17 @@ export function runSelfTest({
       r48MixR && r48MixRExp && [0, 1, 2].every((idx) => Math.abs(r48MixR[idx] - r48MixRExp[idx]) <= 1),
       "R48 A2-L1: missing Red 'none' in rgb() must carry forward analogously into display-p3"
     );
+  });
 
+  section("r49", () => {
     // Round 49 (A2-L1 CSS <hue> percentages inside calc() must be rejected):
     assert.equal(parseCssColorToRgba("oklch(0.6 0.15 calc(50%))"), null, "R49 A2-L1: calc(50%) hue must be rejected");
     assert.equal(parseCssColorToRgba("hsl(calc(50%) 100% 50%)"), null, "R49 A2-L1: hsl calc(50%) hue must be rejected");
     assert.equal(parseCssColorToRgba("oklch(0.6 0.15 calc(90deg + 50%))"), null, "R49 A2-L1: mixed deg + % in hue must be rejected");
     assert.deepEqual(parseCssColorToRgba("hsl(calc(90deg + 0.25turn) 100% 50%)"), [0, 255, 255, 1], "R49 A2-L1: valid angle addition in hue must still resolve");
+  });
 
+  section("r51", () => {
     // Round 51 (R51-A2-M2 DTCG alpha:"none" zero-alpha exemption per R57 A2-H1 + R51-A2-L2 scanTarget scope containment):
     const r51Contrast = analyzeDtcgModesAndContrast({
       bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.06, 0.09, 0.16] } },
@@ -2710,7 +2903,7 @@ export function runSelfTest({
     const r51SemiContrast = analyzeDtcgModesAndContrast({
       bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.06, 0.09, 0.16] } },
       fgNone: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: "none" } },
-      fgSemi: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0.2 } },
+      fgMuted: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0.2 } },
     });
     assert.equal(r51SemiContrast.contrast.pairsEvaluated, 1, "R51 A2-M2 / R57 A2-H1: only semi-transparent alpha>0 token evaluates");
     assert.equal(r51SemiContrast.contrast.wcagFailures, 1, "R51 A2-M2: semi-transparent low-contrast foreground still fails WCAG");
@@ -2725,7 +2918,9 @@ export function runSelfTest({
       assert.throws(() => scanTarget(r51ScopeSub, { scope: "escape-link" }), /escapes target root/i, "R51 A2-L2: escaping symlink scope must throw");
     }
     assert.equal(scanTarget(r51ScopeSub, { scope: "in" }).target, r51ScopeIn, "R51 A2-L2: in-root scope must succeed");
+  });
 
+  section("r52", () => {
     // Round 52 (R52-A2-L1 neutral wide-gamut grays must not shift asymmetrically):
     assert.deepEqual(colorSpaceComponentsToSrgb("display-p3", 0.5, 0.5, 0.5), [128, 128, 128]);
     assert.deepEqual(colorSpaceComponentsToSrgb("display-p3", 0.3, 0.3, 0.3), [77, 77, 77]);
@@ -2734,7 +2929,9 @@ export function runSelfTest({
     const r52Rec = colorSpaceComponentsToSrgb("rec2020", 0.5, 0.5, 0.5);
     assert.ok(r52A98 && r52A98[0] === r52A98[1] && r52A98[1] === r52A98[2], "R52 A2-L1: a98-rgb neutral gray must preserve equal channels");
     assert.ok(r52Rec && r52Rec[0] === r52Rec[1] && r52Rec[1] === r52Rec[2], "R52 A2-L1: rec2020 neutral gray must preserve equal channels");
+  });
 
+  section("r54", () => {
     // Round 54 (#3, #6, #8):
     const r54PureExtDir = join(scratch, "r54-pure-ext");
     mkdirSync(r54PureExtDir, { recursive: true });
@@ -2808,7 +3005,9 @@ export function runSelfTest({
       ].join("\n") + "\n"
     );
     assert.equal(scanTarget(r54StrNoTwDir).drift.colorTokenRefs, 0, "R54 #8: content:'var(...)' and CSS-in-JS comment/string must not boost colorTokenRefs");
+  });
 
+  section("r55", () => {
     // Round 55 (#4 numeric-suffixed tokens + #5 mode $extends neutral + #7 TSX braceExprs + #8 uppercase CSS/TW):
     const r55NumContrast = analyzeDtcgModesAndContrast({
       light: {
@@ -2877,7 +3076,9 @@ export function runSelfTest({
     assert.equal(r55TsxCaseScan.drift.offGridSpacingHits, 1, "R55 #7/#8: uppercase 13PX in TSX style must count off-grid spacing");
     assert.equal(r55TsxCaseScan.drift.tailwind.arbitraryColors, 2, "R55 #8: uppercase OKLCH/[Color:...] must count twArbitraryColors=2");
     assert.equal(r55TsxCaseScan.drift.tailwind.arbitrarySpacing, 1, "R55 #8: uppercase p-[13PX] must count twArbitrarySpacing=1");
+  });
 
+  section("r56", () => {
     // R56 A2-M4: multiline custom property value in JSX style object
     const r56M4Dir = join(scratch, "r56-m4-multiline-var");
     mkdirSync(r56M4Dir, { recursive: true });
@@ -2966,7 +3167,9 @@ export function runSelfTest({
     assert.equal(r56L2Scan.drift.definedCssVariables, 2, "R56 A2-L2: createGlobalStyle --brand-used/--brand-orphan register without counting ${...} --fake");
     assert.equal(r56L2Scan.drift.semanticOrphanCount, 1, "R56 A2-L2: only --brand-orphan counts as orphan (not ${...} --fake)");
     assert.ok(!r56L2Scan.drift.semanticOrphansSample.includes("--fake"), "R56 A2-L2 negative: ${...} interpolation must not emit --fake orphan");
+  });
 
+  section("r57", () => {
     // R57 (A2-H1 zero-alpha/exempt tokens, A2-L2 light-dark/color-mix $type inference, A2-L3 non-style JS color exclusion, A4-H3 .ts cast):
     const r57L2 = validateDtcgTokens({
       brand: {
@@ -3019,7 +3222,9 @@ export function runSelfTest({
     const r57UiScan = scanTarget(r57UiDir);
     assert.equal(r57UiScan.drift.hardcodedColorHits, 3, "R57 A2-L3: non-style JS/script hex must be ignored while styled.div + inline style count cleanly (3)");
     assert.equal(r57UiScan.drift.importantOverrides, 0, "R57 A4-H3: .ts cast <HTMLElement> must not expose JS string !important");
+  });
 
+  section("r58", () => {
     // R58 (A2-M light-dark quoted parens, A2-M multi-token twArbColorRe, A2-L multiline style attr offset, A2-L Less @padding var):
     {
       const r58LdTree = {
@@ -3061,7 +3266,9 @@ export function runSelfTest({
       const lessRes = scanTarget(join(r58ScanDir, "Less.vue")).ciFindings.active;
       assert.equal(lessRes.length, 0, "R58 A2-L: Less @padding variable definition must not trigger off-grid-spacing");
     }
+  });
 
+  section("r59", () => {
     // R59 #4 (group with child named 'value' across merge), #5 ($extensions['com.figma.modes']), #7 (partial-var color-mix):
     {
       const r59ValGroupDir = join(scratch, "r59-value-child-group");
@@ -3111,7 +3318,9 @@ export function runSelfTest({
       assert.equal(r59MixActive.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, "R59 #7: TW partial-var color-mix must emit 1 tailwind-arbitrary");
       assert.equal(r59MixActive.length, 2, "R59 #7: tokenized Ok.tsx/ok.css must stay clean");
     }
+  });
 
+  section("r60", () => {
     // R60 #3 (<style jsx>), #4 (legacy value: { value, unit }), #9 (.css --icon-hint: <svg>), #10 (var-alpha color fns):
     {
       const r60DimDir = join(scratch, "r60-dim-obj");
@@ -3217,7 +3426,7 @@ export function runSelfTest({
         const depth = 20000;
         const started = Date.now();
         const deepLineOf = jsonKeyLineIndex(`{"t":{"$value":"#fff","$type":"color"},\n"a":${'{"a":'.repeat(depth)}1${"}".repeat(depth)}}`);
-        assert.ok(Date.now() - started < 1000, "jsonKeyLineIndex must stay linear on 20,000 nested objects");
+        assert.ok(Date.now() - started < budgetMs(1000), "jsonKeyLineIndex must stay linear on 20,000 nested objects");
         assert.equal(deepLineOf(["t", "$value"]), 1);
         assert.equal(deepLineOf(Array(100).fill("a")), 2, "a key above the depth cap keeps its line");
         assert.equal(deepLineOf(Array(1000).fill("a")), null, "a key below the depth cap gets no line");
@@ -3493,7 +3702,9 @@ export function runSelfTest({
       assert.equal(r62RootAudit.filesScanned.tokenJson, 1, "R62 #9: scanTarget directory scan must discover $root-only DTCG file");
       assert.equal(r62RootAudit.dtcg.tokenCount, 1, "R62 #9: scanTarget directory scan must audit $root-only DTCG tokens");
     }
+  });
 
+  section("r63", () => {
     // R63 #7 ($root + value sibling, singleValueGroup.value.$root, metric.value.$ref), #9 (direct tokens/ root dir), #11 (findTokenOrigin i=segs.length):
     {
       const r63ShapesDir = join(scratch, "r63-shapes");
@@ -3570,7 +3781,9 @@ export function runSelfTest({
         "R64 #6: only untyped source token base.sm should report missing_type"
       );
     }
+  });
 
+  section("r65", () => {
     // Round 65 (#4 @supports vs @container/@include, #9 JSON pointer sub-path exactness, #13 custom modes parity & contrast)
     {
       const r65CssSupDir = join(scratch, "r65-css-sup");
@@ -3637,7 +3850,9 @@ export function runSelfTest({
         "R65 #13: high-contrast contrast failure through transitive alias must be detected"
       );
     }
+  });
 
+  section("r66", () => {
     // Round 66 (#11 hwb neutral gray precision, #12 split-file $extensions/modes pointers, #2/#3/#5 url & text-shadow parity)
     {
       assert.deepEqual(wideColorInSrgbGamutToRgba("hwb", 0, 50, 50, 1), [128, 128, 128, 1], "R66 #11: hwb(0 50% 50%) must stay neutral [128,128,128]");
@@ -3676,7 +3891,9 @@ export function runSelfTest({
       assert.equal(r66ParityScan.drift.hardcodedColorHits, 0, "R66 parity: url() with nested parens must not leak #ff00aa");
       assert.equal(r66ParityScan.drift.tailwind.arbitraryColors, 1, "R66 parity: [text-shadow:...] flagged while url(rgb()) TW arbitrary skipped");
     }
+  });
 
+  section("r67", () => {
     // Round 67 (#6 unquoted url() without # & quoted url() inside inline style, #1 escaped content-[...] parity)
     {
       const r67Dir = join(scratch, "r67-url-clean");
@@ -3695,7 +3912,9 @@ export function runSelfTest({
       const r67RealScan = scanTarget(r67RealDir);
       assert.equal(r67RealScan.drift.hardcodedColorHits, 1, "R67 #6: real inline style hardcoded color must still report");
     }
+  });
 
+  section("r68", () => {
     // Round 68 (#6 CSS Color 4 negative whiteness/blackness hwb() precision, #3 symlink exclusion parity, #4 url(!important) parity)
     {
       assert.deepEqual(
@@ -4609,7 +4828,9 @@ export function runSelfTest({
         rmSync(r87Dir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("r88", () => {
     // Round 88 regressions: unclosed url() outside styles, quoted css="...", /* { */ before color, non-call css() spacing guard
     {
       const r88Dir = mkdtempSync(join(scratch, "r88-"));
@@ -4694,7 +4915,9 @@ export function runSelfTest({
         rmSync(r88Dir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("r89", () => {
     // Round 89 regressions: CSS /* ... */ comments in HTML style="..." spacing + color(from ...) end-to-end
     {
       const r89Dir = mkdtempSync(join(scratch, "r89-"));
@@ -4733,7 +4956,9 @@ export function runSelfTest({
         rmSync(r89Dir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("r90", () => {
     // Round 90 regressions: DTCG shadowed base aliases/ext-mode parity, attrs/call custom-prop & TW tokenized arbitrary, style/css comment & quoted string masking, and <style jsx> template spacing
     {
       // R90 A2-H1: shadowed default-mode alias must NOT emit phantom dark contrast failure when dark override exists
@@ -4996,7 +5221,9 @@ export function runSelfTest({
         rmSync(r90Dir, { recursive: true, force: true });
       }
     }
+  });
 
+  section("r99", () => {
     // R99 A2-L2: template-literal hex colors (`#rrggbb`) in swatches, SVGs, and JS/JSX expressions
     {
       assert.equal(countColorHitsInSegment("const palette = [`#ff0000`, `#00ff00`];"), 2, "R99 A2-L2: template-literal swatch hex hits");
@@ -5020,7 +5247,9 @@ export function runSelfTest({
       assert.equal(r99Res.drift.svgPaletteHits, 1, `R99 A2-L2: expected 1 svgPaletteHits, got ${JSON.stringify(r99Res.drift)}`);
       assert.equal(r99Res.drift.hardcodedColorHits, 1, `R99 A2-L2: expected 1 hardcodedColorHits for template style, got ${JSON.stringify(r99Res.drift)}`);
     }
+  });
 
+  section("r100", () => {
     // R100 A2-M1/M2/L1 & A3-M2 parity: Svelte use:style/use:css exclusion, --out/--sarif collision, CLI flag-value/conflict validation, '+'-concat parity
     {
       const r100Dir = join(scratch, "r100-parity");
@@ -5089,7 +5318,9 @@ export function runSelfTest({
       assert.equal(existsSync(resolve("--json")), false, "R100 A2-L1: --out=--json must not create literal '--json' file");
       assert.equal(existsSync(resolve("-h")), false, "R100 A2-L1: --out=-h must not create literal '-h' file");
     }
+  });
 
+  section("r101", () => {
     // R101 A2-M1: DTCG __proto__ / constructor / prototype keys must never pollute Object.prototype
     {
       const r101ProtoDir = join(scratch, "r101-proto");
@@ -5106,7 +5337,9 @@ export function runSelfTest({
       assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "$extends"), false);
       assert.equal(r101ProtoRes.dtcg.blockingIssues.length, 0, `R101 A2-M1: expected 0 blockingIssues, got ${JSON.stringify(r101ProtoRes.dtcg.blockingIssues)}`);
     }
+  });
 
+  section("r103", () => {
     // R103 A2-M1: CRLF line continuations in JS/TSX/CSS-in-JS/Svelte quoted strings
     {
       const r103CrlfDir = join(scratch, "r103-crlf");
@@ -5127,7 +5360,9 @@ export function runSelfTest({
       assert.deepEqual(activeRules("c.tsx"), ["dsaf/off-grid-spacing"], "R103 A2-M1: CRLF continuation with } in condition must still flag 13px off-grid spacing");
       assert.deepEqual(activeRules("d.svelte"), ["dsaf/off-grid-spacing"], "R103 A2-M1: CRLF continuation inside Svelte style='...' must not corrupt quoted brace parity");
     }
+  });
 
+  section("r104", () => {
     // R104 A2-M2: direct calls to resolveDtcgExtends / validateDtcgTokens / analyzeDtcgModesAndContrast with raw __proto__ keys must never pollute or inherit Object.prototype
     {
       const protoPayload = JSON.parse(
@@ -5154,7 +5389,9 @@ export function runSelfTest({
       assert.equal(({}).extLeak, undefined);
       assert.ok(modeRes.parity.lightCount >= 2 && modeRes.parity.darkCount >= 2, "R104 A2-M2 analyzeDtcgModesAndContrast must count modes cleanly");
     }
+  });
 
+  section("r145", () => {
     // Round 145: + "px" spacing concatenation, swatch regex/template interp handling, standalone .light leaf mode parity, and canonical symlink deduplication
     {
       const r145Dir = join(scratch, "r145");
@@ -5233,7 +5470,9 @@ export function runSelfTest({
         assert.equal(symScan.drift.hardcodedColorHits, 1, `R145 scanTarget symlink dedupe expected 1 color hit: ${JSON.stringify(symScan.drift)}`);
       }
     }
+  });
 
+  section("r146", () => {
     // Round 146: markup-aware custom-property blanking across Vue :style and JSX prose apostrophes
     {
       const r146Dir = join(scratch, "r146");
@@ -5254,7 +5493,9 @@ export function runSelfTest({
       const r146Neg = scanTarget(r146Dir);
       assert.equal(r146Neg.drift.hardcodedColorHits, 1, `R146 expected 1 hardcodedColorHit for #ff0000: ${JSON.stringify(r146Neg.drift)}`);
     }
+  });
 
+  section("r147", () => {
     // Round 147: multi-file root $extends origin attribution (blocking issues, competing roots, valid inheritance)
     {
       const r147Dir = join(scratch, "r147");
@@ -5305,7 +5546,9 @@ export function runSelfTest({
       assert.equal(zetaRep?.tokenCount, 1, `R147 caseC expected inherited root token attributed to zeta.tokens.json: ${JSON.stringify(resC.dtcgFiles)}`);
       assert.equal(alphaRep?.tokenCount, 1, `R147 caseC expected base token attributed to alpha.tokens.json: ${JSON.stringify(resC.dtcgFiles)}`);
     }
+  });
 
+  section("r148", () => {
     // Round 148: markup-aware isValidJsObjKeyPos in definedVars/CSS scanning + unspaced hex parity
     {
       const r148Dir = join(scratch, "r148");
@@ -5365,7 +5608,9 @@ export function runSelfTest({
       const negRes = scanTarget(negCase);
       assert.equal(negRes.drift.hardcodedColorHits, 0, `R148 neg controls expected 0 hardcodedColorHits: ${JSON.stringify(negRes.drift)}`);
     }
+  });
 
+  section("r149", () => {
     // Round 149: Tailwind hash-variant masking inside @apply + recursive color-mix/light-dark functional colors
     {
       const r149Dir = join(scratch, "r149");
@@ -5406,7 +5651,9 @@ export function runSelfTest({
       const fbOkRes = scanTarget(fbOkDir);
       assert.equal(fbOkRes.drift.hardcodedColorHits, 1, `R149 var fallback expected 1 hardcodedColorHit (#123456 only): ${JSON.stringify(fbOkRes.drift)}`);
     }
+  });
 
+  section("r150", () => {
     // Round 150: preserve semantic .dark/.light role segments in DTCG contrast pairing
     {
       const ldRoleRes = analyzeDtcgModesAndContrast({
@@ -5489,7 +5736,9 @@ export function runSelfTest({
       );
       assert.equal(prefixRoleRes.contrast.pairsEvaluated, 4, `R150 dark.surface.dark prefix mode expected 4 pairs`);
     }
+  });
 
+  section("r152", () => {
     // Round 152: preserve root $extends $type without cross-file leaks & skip TS generics in hasTopComp
     {
       const r152Dir = join(scratch, "r152");
@@ -5562,7 +5811,9 @@ export function runSelfTest({
       const tsGapRes = scanTarget(tsGapDir);
       assert.equal(tsGapRes.drift.offGridSpacingHits, 1, `R152 TS generic spacing expected 1 offGridSpacingHit: ${JSON.stringify(tsGapRes.drift)}`);
     }
+  });
 
+  section("r154", () => {
     // R154: non-root subgroup $extends+$type across multi-file merge + preserving var(--*) inside color-mix/light-dark recursion
     {
       const r154Dir = join(scratch, "r154");
@@ -5620,7 +5871,9 @@ export function runSelfTest({
       const negScan = scanTarget(negDir);
       assert.equal(negScan.drift.hardcodedColorHits, 2, `R154 color-mix unwaived sibling rgb(1,2,3) expected 2 hits: ${JSON.stringify(negScan.drift)}`);
     }
+  });
 
+  section("r156", () => {
     // R156: (1) multi-level $extends $type propagation, (2) direct resolveDtcgExtends preserves base $type when child overrides $type,
     // (3) CSS-in-JS escaped @apply Tailwind utilities do not double-count as hardcodedColorHits
     {
@@ -5665,7 +5918,9 @@ export function runSelfTest({
       assert.equal(escTwRes.drift.tailwind.arbitraryColors, 2, `R156 escaped @apply TW count expected 2: ${JSON.stringify(escTwRes.drift)}`);
       assert.equal(escTwRes.drift.hardcodedColorHits, 1, `R156 escaped @apply TW must not double-count as hardcodedColorHits: ${JSON.stringify(escTwRes.drift)}`);
     }
+  });
 
+  section("r158", () => {
     // Round 158: Sibling surface scoping outside .components., tokens/auth*.json DTCG gating, @theme color utility refs, non-string $extends
     {
       const r158Dir = join(scratch, "r158");
@@ -5726,7 +5981,8 @@ export function runSelfTest({
           },
         })
       );
-      assert.equal(scanTarget(unpairDir).dtcgModes.contrast.wcagFailures, 1, "R158 unpaired container bg without container fg must still pair with page text");
+      const unpaired = scanTarget(unpairDir).dtcgModes.contrast;
+      assert.deepEqual([unpaired.wcagFailures, unpaired.possiblePairs.map((p) => `${p.fg} on ${p.bg}`)], [0, ["color.text on color.tooltip.bg"]], "R158/R14: a container bg without its own text is only a possible pair with page text");
 
       const authDtcgDir = join(r158Dir, "auth-dtcg");
       mkdirSync(join(authDtcgDir, "tokens"), { recursive: true });
@@ -5780,7 +6036,9 @@ export function runSelfTest({
         `R158 non-string $extends must report unresolved_extends: ${JSON.stringify(badExtRes.dtcg.blockingIssues)}`
       );
     }
+  });
 
+  section("r160", () => {
     // Round 160: mode-scoped file + $extensions.mode hoisting, flat component slug stripping/container pairing, space-containing DTCG refs, and --ds-css/--scope support
     {
       const r160Dir = join(scratch, "r160");
@@ -5854,7 +6112,9 @@ export function runSelfTest({
       assert.equal(scDsRes.drift.colorTokenRefs, 2, `R160 external --ds-css vars + @theme utils must count: ${JSON.stringify(scDsRes.drift)}`);
       assert.equal(scDsRes.drift.semanticOrphanCount, 0, "Unused vars in external --ds-css must not flag scoped consumer as orphan");
     }
+  });
 
+  section("wave-1b", () => {
     // Wave 1B: Scale-Aware Drift Classification, Wide-Gamut light-dark(), Role Contrast Matrix & CSS Proliferation Census
     {
       const w1bDir = join(scratch, "wave1b");
@@ -5949,13 +6209,60 @@ export function runSelfTest({
         },
         text: {
           primary: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkInk})" },
-          darkFailing: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkBadInk})" },
+          muted: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkBadInk})" },
         },
       });
       assert.equal(ldWideDtcg.parity.hasModes, true);
-      assert.equal(ldWideDtcg.contrast.wcagFailures, 1, `Expected only dark mode darkFailing to fail: ${JSON.stringify(ldWideDtcg.contrast.failingPairs)}`);
+      assert.equal(ldWideDtcg.contrast.wcagFailures, 1, `Expected only text.muted to fail, in dark mode: ${JSON.stringify(ldWideDtcg.contrast.failingPairs)}`);
       assert.equal(ldWideDtcg.contrast.failingPairs[0].mode, "dark");
-      assert.equal(ldWideDtcg.contrast.failingPairs[0].fg, "text.darkFailing");
+      assert.equal(ldWideDtcg.contrast.failingPairs[0].fg, "text.muted");
+
+      // R14-tokens-1: only a pair with evidence fails; the rest is one possible-pair note per text token.
+      {
+        const col = (v, contrastWith) => ({ $type: "color", $value: v, ...(contrastWith ? { $extensions: { "world.cyberskill.dsaf": { contrastWith } } } : {}) });
+        const surfaces = { page: col("#ffffff"), primary: col("#2563eb"), danger: col("#dc2626"), tooltip: col("#111827") };
+        const contrastOf = (tokens) => analyzeDtcgModesAndContrast(tokens).contrast;
+        const names = (list) => list.map((p) => `${p.fg} on ${p.bg}`).sort();
+        const base = contrastOf({ text: { primary: col("#111827"), link: col("#2563eb") }, bg: surfaces });
+        assert.deepEqual(names(base.failingPairs), [], "R14-tokens-1: nobody declared text.link on bg.danger");
+        assert.equal(base.wcagFailures, 0, "R14-tokens-1: possible pairs are not failures");
+        assert.deepEqual(names(base.possiblePairs).slice(0, 3), ["text.link on bg.danger", "text.link on bg.primary", "text.link on bg.tooltip"], "R14-tokens-1: they are listed");
+        assert.deepEqual(names(contrastOf({ text: { primary: col("#9ca3af") }, bg: surfaces }).failingPairs), ["text.primary on bg.page"], "R14-tokens-1: page text on the page still fails");
+        for (const on of ["on-primary", "onPrimary"]) {
+          assert.deepEqual(names(contrastOf({ text: { [on]: col("#93c5fd") }, bg: surfaces }).failingPairs), [`text.${on} on bg.primary`], `R14-tokens-1: ${on} names its surface`);
+        }
+        assert.deepEqual(names(contrastOf({ text: { tooltip: col("#374151") }, bg: surfaces }).failingPairs), ["text.tooltip on bg.tooltip"], "R14-tokens-1: the same component on both sides is a pair");
+        assert.deepEqual(names(contrastOf({ text: { white: col("#ffffff") }, bg: surfaces }).failingPairs), [], "R14-tokens-1: white text is not for the white page");
+        assert.deepEqual(names(contrastOf({ text: { "on-surface": col("#d1d5db") }, bg: surfaces }).failingPairs), ["text.on-surface on bg.page"], "R14-tokens-1: on-surface is text on plain surfaces only");
+        assert.deepEqual(names(contrastOf({ text: { link: col("#2563eb", ["{bg.tooltip}"]) }, bg: surfaces }).failingPairs), ["text.link on bg.tooltip"], "R14-tokens-1: declared on the text");
+        assert.deepEqual(names(contrastOf({ text: { link: col("#2563eb") }, action: { fill: col("#1d4ed8", "{text.link}") } }).failingPairs), ["text.link on action.fill"], "R14-tokens-1: declared on a surface whose name is no surface name");
+        assert.deepEqual(
+          validateDtcgTokens({ text: col("#111827", ["{bg.nope}"]) }).blockingIssues.map((i) => `${i.type}:${i.target}`),
+          ["unresolved_reference:bg.nope"],
+          "R14-tokens-1: a declared surface must exist"
+        );
+        const dark = contrastOf({
+          text: { ...col("#111827"), $extensions: { mode: { light: "#111827", dark: "#374151" } } },
+          bg: { ...col("#ffffff"), $extensions: { mode: { light: "#ffffff", dark: "#0a0a0a" } } },
+        });
+        assert.deepEqual(dark.failingPairs.map((p) => p.mode), ["dark"], "R14-tokens-1: the same decision holds per mode");
+        assert.equal(contrastOf({ syntax: { punctuation: col("#6b7280") }, bg: surfaces }).roleFindings.filter((f) => f.ruleId === "dsaf/token-syntax-contrast").length, 0, "R14-tokens-1: syntax colours are not drawn on bg.danger either");
+      }
+
+      // R14-tokens-2: a colour outside sRGB is measured by its luminance, not by its clipped hex.
+      for (const [css, over, want, hex] of [
+        ["color(display-p3 0 0.533 0)", "#000000", 4.4, [0, 139, 0]],
+        ["color(display-p3 1 0 0)", "#ffffff", 3.76, [255, 0, 0]],
+        ["oklch(0.55 0.3 145)", "#000000", 4.85, null],
+        ["color(display-p3 1 0 0 / 50%)", "#ffffff", 2.36, [255, 0, 0]],
+        ["#767676", "#ffffff", 4.54, [118, 118, 118]],
+      ]) {
+        const [fgC, bgC] = [parseCssColorToRgba(css), parseCssColorToRgba(over)];
+        const got = analyzeDtcgModesAndContrast({ text: { $type: "color", $value: css }, bg: { $type: "color", $value: over } }).contrast;
+        assert.equal([...got.failingPairs, ...got.samplePairs][0].wcagRatio, want, `R14-tokens-2: ${css} on ${over}`);
+        if (hex) assert.deepEqual(fgC.slice(0, 3), hex, `R14-tokens-2: the display value of ${css} stays clipped to sRGB`);
+        assert.equal(bgC.length, 4);
+      }
 
       // C. Role-specific contrast matrix (skeleton 0.925 >= 1.2:1, syntax-punctuation >= 4.5:1, badge/toast/status & muted/subtle/selected)
       const roleMatrixDtcgDir = join(w1bDir, "role-matrix");
@@ -5983,7 +6290,7 @@ export function runSelfTest({
                 text: { $type: "color", $value: "#166534" },
               },
               warning: {
-                pastel: { $type: "color", $value: "#fef3c7" },
+                bg: { $type: "color", $value: "#fef3c7" },
                 text: { $type: "color", $value: "#f59e0b" },
               },
             },
@@ -6019,7 +6326,7 @@ export function runSelfTest({
                 text: { $type: "color", $value: "#86efac" },
               },
               warning: {
-                pastel: { $type: "color", $value: "#451a03" },
+                bg: { $type: "color", $value: "#451a03" },
                 text: { $type: "color", $value: "#fbbf24" },
               },
             },
@@ -6044,7 +6351,7 @@ export function runSelfTest({
       assert.equal(rm.syntaxPunctuation.pairsEvaluated, 2, `Expected 2 syntaxPunctuation pairs against surface.code: ${JSON.stringify(rm.syntaxPunctuation)}`);
       assert.equal(rm.syntaxPunctuation.failures, 1, `Expected light syntax.punctuation to fail < 4.5:1: ${JSON.stringify(rm.syntaxPunctuation)}`);
       assert.ok(rm.semanticStatus.pairsEvaluated >= 6, `Expected >=6 badge/toast status pairs: ${JSON.stringify(rm.semanticStatus)}`);
-      assert.equal(rm.semanticStatus.failures, 1, `Expected light badge.warning.text on pastel to fail: ${JSON.stringify(rm.semanticStatus)}`);
+      assert.equal(rm.semanticStatus.failures, 1, `Expected light badge.warning.text on its bg to fail: ${JSON.stringify(rm.semanticStatus)}`);
       assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.muted" && !p.wcagPassAA));
       assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.selected" && p.wcagPassAA));
       const skelFindings = roleScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/token-skeleton-contrast");
@@ -6197,7 +6504,9 @@ export function runSelfTest({
       assert.equal(pageFallbackRoles.contrast.roleMatrix.textRoles.failures, 1, "light text.subtle must fail < 4.5:1");
       assert.ok(pageFallbackRoles.contrast.roleFindings.some((f) => f.ruleId === "dsaf/token-syntax-contrast" && f.tier === "floor"));
     }
+  });
 
+  section("wave-4", () => {
     // Wave 4: --format dense lossless compression CLI test
     {
       const denseTokDir = join(scratch, "w4-dense-tokens");
@@ -6224,7 +6533,9 @@ export function runSelfTest({
       assert.match(tokDenseCli.stdout, /src\/app\.css:1/);
       assert.match(tokDenseCli.stdout, /TOKENS\|/);
     }
+  });
 
+  section("wave-5", () => {
     // Wave 5: Machado 2009 CVD distinctness & USWDS/Material tonal grade scale math
     {
       const cvdAnalysis = analyzeDtcgModesAndContrast({
@@ -6265,7 +6576,9 @@ export function runSelfTest({
       assert.equal(gradeGood.familiesChecked, 1);
       assert.equal(gradeGood.violations.length, 0, `Well-calibrated tonal scale must pass: ${JSON.stringify(gradeGood.violations)}`);
     }
+  });
 
+  section("r4.2", () => {
     // R4.2 & R3.2: Multi-platform token export (dtcg, css, tailwind-v4, ios-swift, android-xml) + CLI + precollectedFiles/readText hook
     {
       const exportTree = {
@@ -6361,6 +6674,33 @@ export function runSelfTest({
       assert.match(swiftOut, /public static let primitiveOutSrgb = UIColor\(red: 1\.0, green: 0\.0, blue: 0\.5, alpha: 1\.0\)/);
       assert.match(swiftOut, /public enum Dark \{[\s\S]*public static let colorSurface = UIColor\(/);
 
+      // R14-runtime-14: every DTCG type comes back from the DTCG export with the same type and value, and DSAF accepts it. A weight
+      // name is a number in the formats that do not know the names, also through an alias, in a typography token and in dark mode.
+      const typesTree = exportTypesTree();
+      const typesBack = JSON.parse(exportDtcgTokens(typesTree, "dtcg"));
+      assert.deepEqual(typesBack, typesTree, "R14-runtime-14: dtcg");
+      const typesCheck = validateDtcgTokens(typesBack);
+      assert.deepEqual([typesCheck.blockingIssues, typesCheck.valueIssues, typesCheck.missingTypeIssues], [[], [], []], "R14-runtime-14: the export is valid");
+      for (const [name, n] of Object.entries(FONT_WEIGHT_KEYWORDS)) {
+        const weightTree = {
+          w: { $type: "fontWeight", $value: name, $extensions: { mode: { light: name, dark: name } } },
+          a: { $value: "{w}" },
+          t: { $type: "typography", $value: { fontWeight: "{w}" } },
+        };
+        const decls = {
+          css: `:root {\n  --w: ${n};\n  --a: ${n};\n  --t-font-weight: ${n};\n}`,
+          "tailwind-v4": `@theme {\n  --font-weight-w: ${n};\n  --font-weight-a: ${n};\n  --font-weight-t-font-weight: ${n};\n}`,
+          "ios-swift": `static let w: Int = ${n}\n    public static let a: Int = ${n}\n    public static let tFontWeight: Int = ${n}\n`,
+          "android-xml": `<integer name="w">${n}</integer>\n  <integer name="a">${n}</integer>\n  <integer name="t_font_weight">${n}</integer>\n`,
+        };
+        for (const [format, want] of Object.entries(decls)) {
+          const out = exportDtcgTokens(weightTree, format);
+          assert.ok(out.includes(want) && !out.includes(name), `R14-runtime-14: ${name} in ${format}:\n${out}`);
+        }
+        for (const spelling of [name, name.replace("-", ""), name.replace("-", " ").toUpperCase(), String(n), n]) assert.equal(fontWeightNumber(spelling), n, `R14-runtime-14: ${spelling}`);
+      }
+      assert.deepEqual(["bolder", "", "12px", null, {}].map(fontWeightNumber), [null, null, null, null, null], "R14-runtime-14: not a weight");
+
       // 5. Android XML export (sp vs dp, #AARRGGBB, XML escape, leading digit, dedup)
       const xmlOut = exportDtcgTokens(exportTree, "android-xml");
       assert.match(xmlOut, /^<\?xml version="1\.0" encoding="utf-8"\?>\s*<resources>/);
@@ -6372,7 +6712,7 @@ export function runSelfTest({
       assert.match(xmlOut, /<dimen name="spacing_lg">24dp<\/dimen>/);
       assert.match(xmlOut, /<dimen name="typography_font_size_body">16sp<\/dimen>/);
       assert.match(xmlOut, /<dimen name="token_2xl">32dp<\/dimen>/);
-      assert.match(xmlOut, /<string name="font_sans">&quot;Inter &amp; Co&quot;, system-ui, sans-serif<\/string>/);
+      assert.match(xmlOut, /<string name="font_sans">\\&quot;Inter &amp; Co\\&quot;, system-ui, sans-serif<\/string>/);
 
       // 6. Fail-closed checks (unresolved, circular, invalid format)
       assert.throws(() => exportDtcgTokens({ a: { $type: "color", $value: "{missing.x}" } }, "css"), /unresolved/i);
@@ -6474,7 +6814,9 @@ export function runSelfTest({
       assert.deepEqual(cachedScan.ciFindings.counts, baselineScan.ciFindings.counts);
       assert.ok(readHits.size >= 3, "scanTarget readText cache hook must be invoked");
     }
+  });
 
+  section("jobs", () => {
     // C5: the per-file drift loop in worker threads gives the sequential result, key for key and in the same order.
     {
       const c5Dir = mkdtempSync(join(scratch, "c5-"));
@@ -6515,7 +6857,9 @@ export function runSelfTest({
       );
       assert.deepEqual(strip(scanTarget(c5Dir, { jobs: 2 })), c5Seq, "Worker pool remains healthy after whileWorkersRun error");
     }
+  });
 
+  section("theme-contract", () => {
     // B7(c): Tailwind v4 theme-namespace contract (dsaf/tailwind-theme-contract), same result in workers.
     {
       const twcDir = mkdtempSync(join(scratch, "twc-"));
@@ -6546,7 +6890,7 @@ export function runSelfTest({
       );
       const t0 = Date.now();
       scanTarget(redosTokDir);
-      assert.ok(Date.now() - t0 < 5000, "token path classifiers must run without ReDoS");
+      assert.ok(Date.now() - t0 < budgetMs(5000), "token path classifiers must run without ReDoS");
 
       // R7-SEC-H1: Billion Laughs diamond/exponential color-mix & export alias DAGs must complete linearly
       const expandDosDir = mkdtempSync(join(scratch, "r7-expand-dos-"));
@@ -6558,7 +6902,7 @@ export function runSelfTest({
       const tDag0 = performance.now();
       const dagScan = scanTarget(expandDosDir);
       assert.ok(dagScan.dtcg.tokenCount === 27);
-      assert.ok(performance.now() - tDag0 < 5000, "R7-SEC-H1: 26-level color-mix DAG must resolve in bounded time");
+      assert.ok(performance.now() - tDag0 < budgetMs(5000), "R7-SEC-H1: 26-level color-mix DAG must resolve in bounded time");
 
       const expBombs = { e0: { $type: "color", $value: "#0f172a" } };
       for (let i = 1; i <= 10; i++) {
@@ -6568,7 +6912,7 @@ export function runSelfTest({
       writeFileSync(expBombsPath, JSON.stringify(expBombs));
       const tExp0 = performance.now();
       assert.throws(() => exportDtcgTokens(expBombsPath, "css"), /exceeded/i, "R7-SEC-H1: exportDtcgTokens must bound string expansion bombs");
-      assert.ok(performance.now() - tExp0 < 2500, "R7-SEC-H1: export expansion bomb must abort immediately");
+      assert.ok(performance.now() - tExp0 < budgetMs(2500), "R7-SEC-H1: export expansion bomb must abort immediately");
 
       // R8-SEC-H1: Exponential $extends (Billion Laughs) cloning DoS must abort linearly within budget
       const extBombDoc = {
@@ -6584,7 +6928,7 @@ export function runSelfTest({
       const extIssues = [];
       const tExt0 = performance.now();
       resolveDtcgExtends(extBombDoc, extIssues);
-      assert.ok(performance.now() - tExt0 < 5000, "R8-SEC-H1: exponential $extends DAG must abort in <5000ms");
+      assert.ok(performance.now() - tExt0 < budgetMs(5000), "R8-SEC-H1: exponential $extends DAG must abort in <5000ms");
       assert.ok(extIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R8-SEC-H1: must report extends_budget_exceeded");
       assert.throws(() => exportDtcgTokens(extBombDoc, "css"), /extends_budget_exceeded/, "R8-SEC-H1: exportDtcgTokens must reject $extends bombs");
 
@@ -6615,7 +6959,7 @@ export function runSelfTest({
       const primIssues = [];
       const tPrim0 = performance.now();
       resolveDtcgExtends(primBomb, primIssues);
-      assert.ok(performance.now() - tPrim0 < 5000, "R9-SEC-H1: primitive array $extends bomb must abort in <5000ms");
+      assert.ok(performance.now() - tPrim0 < budgetMs(5000), "R9-SEC-H1: primitive array $extends bomb must abort in <5000ms");
       assert.ok(primIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R9-SEC-H1: must report extends_budget_exceeded on primitive fan-out");
 
       // R9-SEC-H4: Deep light-dark() & 15,000-node alias chains must not trigger RangeError
@@ -6677,7 +7021,7 @@ export function runSelfTest({
       };
       const tModes0 = performance.now();
       const modeRes = validateDtcgTokens(flattenTokens(modeBomb));
-      assert.ok(performance.now() - tModes0 < 5000, "R10-SEC-H2: many-mode contrast check must stay <5000ms");
+      assert.ok(performance.now() - tModes0 < budgetMs(5000), "R10-SEC-H2: many-mode contrast check must stay <5000ms");
       assert.ok(modeRes.tokenCount > 0);
 
       const unbalLd = {
@@ -6686,7 +7030,7 @@ export function runSelfTest({
       };
       const tUnbal0 = performance.now();
       validateDtcgTokens(flattenTokens(unbalLd));
-      assert.ok(performance.now() - tUnbal0 < 2500, "R10-SEC-H3: unbalanced light-dark( calls must finish in <2500ms");
+      assert.ok(performance.now() - tUnbal0 < budgetMs(2500), "R10-SEC-H3: unbalanced light-dark( calls must finish in <2500ms");
 
       let deepJson = { $type: "color", $value: "#111111" };
       for (let i = 0; i < 6000; i++) deepJson = { n: deepJson };
@@ -6834,14 +7178,14 @@ export function runSelfTest({
       writeFileSync(join(r17TwDir, "page.tsx"), `export const C = () => <div className="${"@".repeat(32_000)} md:p-wide" />;\n`);
       const tTw0 = performance.now();
       const r17TwRes = scanTarget(r17TwDir, { applyGatePolicy: true });
-      assert.ok(performance.now() - tTw0 < 2500, "R17-SEC-H1: Tailwind @theme contract scan must avoid ReDoS on 32k @");
+      assert.ok(performance.now() - tTw0 < budgetMs(2500), "R17-SEC-H1: Tailwind @theme contract scan must avoid ReDoS on 32k @");
       assert.ok(r17TwRes.ciFindings.active.some((f) => f.ruleId === "dsaf/tailwind-theme-contract" && f.message.includes("md:p-wide")), "R17-SEC-H1: still detects md:p-wide");
 
       const r17CssWhere = join(r17TwDir, "where.css");
       writeFileSync(r17CssWhere, `.card ${":where(a)".repeat(8_000)} { color: #112233; }\n`);
       const tWhere0 = performance.now();
       scanTarget(r17CssWhere);
-      assert.ok(performance.now() - tWhere0 < 2500, "R17-SEC-M2: 8k :where() selector masking must finish in <2500ms");
+      assert.ok(performance.now() - tWhere0 < budgetMs(2500), "R17-SEC-M2: 8k :where() selector masking must finish in <2500ms");
 
       const r17LdDir = join(scratch, "r17-ld");
       mkdirSync(r17LdDir, { recursive: true });
@@ -6851,12 +7195,12 @@ export function runSelfTest({
       );
       const tLd0 = performance.now();
       scanTarget(r17LdDir);
-      assert.ok(performance.now() - tLd0 < 2500, "R17-SEC-M2: 8k light-dark() refs must finish in <2500ms");
+      assert.ok(performance.now() - tLd0 < budgetMs(2500), "R17-SEC-M2: 8k light-dark() refs must finish in <2500ms");
 
       const r17ParenExpr = `${"(".repeat(4_000)}'13px' as const${")".repeat(4_000)}`;
       const tParen0 = performance.now();
       const r17SpRes = extractSpacingValueBranches(r17ParenExpr, { includeUnitlessPx: true });
-      assert.ok(performance.now() - tParen0 < 2500, "R17-SEC-M2: 4k nested paren trimming must finish in <2500ms");
+      assert.ok(performance.now() - tParen0 < budgetMs(2500), "R17-SEC-M2: 4k nested paren trimming must finish in <2500ms");
       assert.equal(r17SpRes.trim(), "'13px'", "R17-SEC-M2: 4k nested paren still extracts 13px");
 
       // R18-SEC-M1 + R18-SEC-M2 + R18-ENG-M3 regressions
@@ -6873,7 +7217,7 @@ export function runSelfTest({
       );
       const tR18Ld = performance.now();
       scanTarget(r18LdDir);
-      assert.ok(performance.now() - tR18Ld < 2500, "R18-SEC-M1: 8k 1-arg light-dark( must finish in <2500ms");
+      assert.ok(performance.now() - tR18Ld < budgetMs(2500), "R18-SEC-M1: 8k 1-arg light-dark( must finish in <2500ms");
 
       const r18ApplyDir = join(scratch, "r18-tw-apply");
       mkdirSync(r18ApplyDir, { recursive: true });
@@ -6881,7 +7225,7 @@ export function runSelfTest({
       writeFileSync(join(r18ApplyDir, "many.tsx"), `//1\n//2\n//3\n//4\n<div className="${"p-wide ".repeat(32_000)}" />\n`);
       const tR18Tw = performance.now();
       scanTarget(r18ApplyDir);
-      assert.ok(performance.now() - tR18Tw < 2500, "R18-SEC-M2: 32k prefixless utilities in multiline file must finish in <2500ms");
+      assert.ok(performance.now() - tR18Tw < budgetMs(2500), "R18-SEC-M2: 32k prefixless utilities in multiline file must finish in <2500ms");
 
       const r18MalOffCss = join(r18ApplyDir, "mal.css");
       writeFileSync(r18MalOffCss, "/* dsaf-ignore dsaf/no-such-rule -- typo */\n.ok { color: inherit; }\n");
@@ -6908,7 +7252,7 @@ export function runSelfTest({
       const deepParenPx = `${"(".repeat(400)}"px"${")".repeat(400)}`;
       const tR20Tok = performance.now();
       const extracted = extractSpacingValueBranches(`${deepSpacingTern} + (n + ${deepParenPx})`);
-      assert.ok(performance.now() - tR20Tok < 5000, "R20-SEC-M2: 1800-arm ternary spacing + 400 nested parens must extract in <5000ms");
+      assert.ok(performance.now() - tR20Tok < budgetMs(5000), "R20-SEC-M2: 1800-arm ternary spacing + 400 nested parens must extract in <5000ms");
       assert.ok(extracted.includes("0px") && extracted.includes("8px"), "R20-SEC-M2: flattened ternary arms still extract spacing values");
 
       const rawCss = Array.from({ length: 120 }, () => "{ const fn = () => { return ").join("") + "'8px'" + " }; }".repeat(120);
@@ -6917,12 +7261,12 @@ export function runSelfTest({
       writeFileSync(join(r21CssDir, "deep.tsx"), `const x = ${rawCss};\n`);
       const tR21Span = performance.now();
       scanTarget(r21CssDir);
-      assert.ok(performance.now() - tR21Span < 2500, "R21-SEC-M1: 120-deep JS return block chain must be bounded and finish in <2500ms");
+      assert.ok(performance.now() - tR21Span < budgetMs(2500), "R21-SEC-M1: 120-deep JS return block chain must be bounded and finish in <2500ms");
 
       const r21DeepTernParens = Array.from({ length: 400 }, (_, i) => `${"(".repeat(4)}c${i} ? "${(i % 4) * 4}px" : "8px"${")".repeat(4)}`).join(" + ");
       const tR21Parens = performance.now();
       extractSpacingValueBranches(r21DeepTernParens);
-      assert.ok(performance.now() - tR21Parens < 2500, "R21-SEC-M3: hoisted localParens avoids repeated expr scans in trimExpr");
+      assert.ok(performance.now() - tR21Parens < budgetMs(2500), "R21-SEC-M3: hoisted localParens avoids repeated expr scans in trimExpr");
 
       const r21WaiverDir = join(r20TokDir, "r21-central-waiver");
       mkdirSync(join(r21WaiverDir, ".dsaf"), { recursive: true });
@@ -7224,7 +7568,9 @@ export function runSelfTest({
         "S-40: locked gateVendored must reject conflicting override"
       );
     }
+  });
 
+  section("audit-2", () => {
     // Round 2 Audit Fixes: S2-14, S2-15, S2-16, S2-17, S2-18 (tokens side), S2-19, S2-26
     {
       const r2TokDir = join(scratch, "r2-tokens-fixes");
@@ -7243,18 +7589,18 @@ export function runSelfTest({
             lPtr: { $type: "number", $ref: "#/color/baseNum/$value" },
             lPtrGood: { $type: "number", $ref: "#/color/goodNum/$value" },
             bg: { $type: "color", $value: "#ffffff" },
-            textAliasToPtr: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtr}", 0.01, 250], alpha: "{color.lPtr}" } },
-            fgStr: { $type: "color", $value: "oklch({color.lPtr} 0.01 250)" },
+            textMuted: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtr}", 0.01, 250], alpha: "{color.lPtr}" } },
+            fgSubtle: { $type: "color", $value: "oklch({color.lPtr} 0.01 250)" },
             textGood: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtrGood}", 0.01, 250], alpha: 1 } },
           },
         })
       );
       const s214Res = scanTarget(s214Dir);
       assert.equal(s214Res.dtcgModes.contrast.pairsEvaluated, 3, "S2-14: all 3 pairs (including $ref scalar aliases) must be evaluated");
-      assert.equal(s214Res.dtcgModes.contrast.wcagFailures, 2, "S2-14: textAliasToPtr and fgStr must both fail WCAG contrast");
+      assert.equal(s214Res.dtcgModes.contrast.wcagFailures, 2, "S2-14: textMuted and fgSubtle must both fail WCAG contrast");
       const s214FailFgs = new Set(s214Res.dtcgModes.contrast.failingPairs.map((p) => p.fg));
-      assert.equal(s214FailFgs.has("color.textAliasToPtr"), true, "S2-14: object components/alpha aliasing $ref scalar must be evaluated");
-      assert.equal(s214FailFgs.has("color.fgStr"), true, "S2-14: inline color expression aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.textMuted"), true, "S2-14: object components/alpha aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.fgSubtle"), true, "S2-14: inline color expression aliasing $ref scalar must be evaluated");
       assert.equal(s214FailFgs.has("color.textGood"), false, "S2-14 control: dark $ref scalar textGood must pass contrast");
 
       // S2-15: exportDtcgTokens resolveTokenType infers sub-path $ref target types instead of parent composite type
@@ -7409,7 +7755,9 @@ export function runSelfTest({
         assert.match(r.stderr, /\\x1b\[31m/);
       }
     }
+  });
 
+  section("audit-3", () => {
     // Round 3 Audit Fixes: S3-01, S3-02, S3-03, S3-08, S3-09, S3-10, S3-13
     {
       const r3TokDir = join(scratch, "r3-tokens-fixes");
@@ -7425,7 +7773,7 @@ export function runSelfTest({
       const tVar0 = performance.now();
       const unclosedVarIn = "var(".repeat(10_000);
       const unclosedVarRes = replaceCssVarCallsWithTokenMarker(unclosedVarIn);
-      assert.ok(performance.now() - tVar0 < 5000, "S3-01: replaceCssVarCallsWithTokenMarker must stay linear on 10k unclosed var(");
+      assert.ok(performance.now() - tVar0 < budgetMs(5000), "S3-01: replaceCssVarCallsWithTokenMarker must stay linear on 10k unclosed var(");
       assert.equal(unclosedVarRes.hasVar, false);
       assert.equal(unclosedVarRes.masked, unclosedVarIn);
       assert.deepEqual(replaceCssVarCallsWithTokenMarker("var(--a, var(--b)"), { masked: "var(--a,  __TOKEN__ ", hasVar: true });
@@ -7440,7 +7788,7 @@ export function runSelfTest({
       writeFileSync(join(s302Dir, "ok.css"), ".ok { color: #ff0000; }\n");
       const tBrace0 = performance.now();
       const s302Scan = scanTarget(s302Dir);
-      assert.ok(performance.now() - tBrace0 < 5000, "S3-02: scanTarget must stay linear on 5k unclosed #{, ${, and Svelte {");
+      assert.ok(performance.now() - tBrace0 < budgetMs(5000), "S3-02: scanTarget must stay linear on 5k unclosed #{, ${, and Svelte {");
       assert.equal(s302Scan.ciFindings.active.some((f) => f.file === "ok.css" && f.ruleId === "dsaf/hardcoded-color"), true, "S3-02 control: real hardcoded color in ok.css still detected");
 
       // S3-03: --scope under symlinked root preserves config.vendored and ignores
@@ -7470,7 +7818,7 @@ export function runSelfTest({
       const tFix0 = performance.now();
       const s308Parens = `.a { color: ${"(".repeat(10_000)} red; }\n`;
       const s308ParenRes = collectColorLiteralSites(s308Parens);
-      assert.ok(performance.now() - tFix0 < 5000, "S3-08: collectColorLiteralSites must stay linear on 10k unclosed (");
+      assert.ok(performance.now() - tFix0 < budgetMs(5000), "S3-08: collectColorLiteralSites must stay linear on 10k unclosed (");
       assert.equal(s308ParenRes.sites.length, 1);
       assert.match(String(s308ParenRes.sites[0].reason || ""), /inside parentheses/);
 
@@ -7479,7 +7827,7 @@ export function runSelfTest({
       const s308RgbPlan = buildTokenFixEdits(s308Rgb, "a.css", [
         { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c)" } },
       ]);
-      assert.ok(performance.now() - tFixRgb0 < 5000, "S3-08: buildTokenFixEdits must stay linear on 5k unclosed rgb(");
+      assert.ok(performance.now() - tFixRgb0 < budgetMs(5000), "S3-08: buildTokenFixEdits must stay linear on 5k unclosed rgb(");
       assert.equal(s308RgbPlan.edits.length, 0);
       assert.equal(s308RgbPlan.skipped.length, 1);
       assert.match(s308RgbPlan.skipped[0].reason, /argument of rgb\(\)/);
@@ -7544,7 +7892,9 @@ export function runSelfTest({
       assert.match(s313Clean, /public static let sp: CGFloat = 16\.0/);
       assert.match(s313Clean, /public static let note: String = "ok"/);
     }
+  });
 
+  section("audit-4", () => {
     // Round 4 Audit Fixes: S4-01, S4-02, S4-08, S4-09, S4-15, S4-16, S4-18
     {
       const r4Dir = join(scratch, "r4-audit-fixes");
@@ -7563,18 +7913,18 @@ export function runSelfTest({
       writeFileSync(join(s401Dir, "tailwind.config.js"), `module.exports = { ${"spacing:{".repeat(6000)} };\n`);
       const tS401 = performance.now();
       const s401Scan = scanTarget(s401Dir, { color: "off" });
-      assert.ok(performance.now() - tS401 < 5000, "S4-01: scanTarget must stay linear on 6k unclosed @theme/@supports/@import/@container/JS/TW constructs");
+      assert.ok(performance.now() - tS401 < budgetMs(5000), "S4-01: scanTarget must stay linear on 6k unclosed @theme/@supports/@import/@container/JS/TW constructs");
       assert.equal(s401Scan.filesScanned.uiAndStyle, 6);
 
       const tAt0 = performance.now();
       const s401Theme = extractAtThemeVars("@theme {\n".repeat(8000));
-      assert.ok(performance.now() - tAt0 < 5000, "S4-01: extractAtThemeVars must stay linear");
+      assert.ok(performance.now() - tAt0 < budgetMs(5000), "S4-01: extractAtThemeVars must stay linear");
       assert.equal(s401Theme.size, 0);
       assert.deepEqual([...extractAtThemeVars("@theme { --a: 1px; }\n@theme inline { --b: 2px; }")].sort(), ["--a", "--b"], "S4-01 control: valid @theme blocks still extract vars");
 
       const tTw0 = performance.now();
       const s401Tw = tailwindConfigScales(`module.exports = { ${"spacing:{".repeat(8000)} };\n`);
-      assert.ok(performance.now() - tTw0 < 5000, "S4-01: tailwindConfigScales must stay linear on unclosed spacing:{");
+      assert.ok(performance.now() - tTw0 < budgetMs(5000), "S4-01: tailwindConfigScales must stay linear on unclosed spacing:{");
       assert.equal(s401Tw.spacing.length, 0);
       const s401TwClean = tailwindConfigScales('// spacing: {\nmodule.exports = { theme: { spacing: { sm: "4px" } } };\n');
       assert.equal(s401TwClean.spacing.length, 1, "S4-01 control: commented spacing:{ must not block real theme.spacing");
@@ -7602,7 +7952,7 @@ export function runSelfTest({
       writeFileSync(join(s402Dir, "Svg.tsx"), `export const I = () => (<path ${"{".repeat(4000)}${" ".repeat(20000)}/>);\n`);
       const tS402 = performance.now();
       const s402Scan = scanTarget(s402Dir, { color: "off" });
-      assert.ok(performance.now() - tS402 < 5000, "S4-02: scanTarget must stay linear across all uncached findBalIdx paths");
+      assert.ok(performance.now() - tS402 < budgetMs(5000), "S4-02: scanTarget must stay linear across all uncached findBalIdx paths");
       assert.equal(s402Scan.filesScanned.uiAndStyle, 9);
 
       const s402CtrlDir = join(r4Dir, "s402-ctrl");
@@ -7679,9 +8029,9 @@ export function runSelfTest({
       const s416Css = `.a { color: ${"color-mix(".repeat(6000)} ${"#ff0000 ".repeat(6000)}; }`;
       const tS416 = performance.now();
       const s416Res = collectColorLiteralSites(s416Css, 0, s416Css.length, "css");
-      assert.ok(performance.now() - tS416 < 5000, "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
+      assert.ok(performance.now() - tS416 < budgetMs(5000), "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
       assert.equal(s416Res.sites.length, 6000);
-      assert.equal(s416Res.sites[5999].reason, null);
+      assert.match(s416Res.sites[5999].reason, /^a browser may ignore this value/, "S4-16: no browser reads this value, so no token goes in");
       const s416Ctrl = collectColorLiteralSites(".a { color: darken(#ff0000, 10%); background: color-mix(in srgb, #112233, #445566); }");
       assert.equal(s416Ctrl.sites[0].reason, "argument of darken()", "S4-16 control: unsafe wrapper still blocks token-fix");
       assert.equal(s416Ctrl.sites[1].reason, null, "S4-16 control: safe wrapper still allows token-fix");
@@ -7719,7 +8069,9 @@ export function runSelfTest({
       assert.equal(s418NoWaiver.files.vendoredFindingsCount, 1, "S4-18 control: unwaived vendored finding still counts in vendoredFindingsCount");
       assert.equal(s418NoWaiver.files.vendored[0].findings, 1);
     }
+  });
 
+  section("audit-5", () => {
     // Round 5 Audit Fixes: S5-01, S5-03, S5-04, S5-05, S5-10
     {
       const r5Dir = join(scratch, "r5-audit-fixes");
@@ -7742,7 +8094,7 @@ export function runSelfTest({
       writeFileSync(join(s501PerfDir, "UnclosedTpl.tsx"), `export const T = ${"styled(`${".repeat(2000)}<div>\n`);
       const tS501 = performance.now();
       const s501PerfScan = scanTarget(s501PerfDir, { color: "off" });
-      assert.ok(performance.now() - tS501 < 5000, "S5-01: scanTarget must stay linear on unclosed JSX tags, fragments, and <!-- comments");
+      assert.ok(performance.now() - tS501 < budgetMs(5000), "S5-01: scanTarget must stay linear on unclosed JSX tags, fragments, and <!-- comments");
       assert.equal(s501PerfScan.filesScanned.uiAndStyle, 5);
 
       const s501CtrlDir = join(r5Dir, "s501-ctrl");
@@ -7908,7 +8260,9 @@ export function runSelfTest({
       assert.equal(s510BadWaiver.ciFindings.active.length, 1, "S5-10 control: mismatched snippetHash leaves UTF-16 finding active");
       assert.equal(s510BadWaiver.ciFindings.waived.length, 0);
     }
+  });
 
+  section("audit-6", () => {
     // Round 6 Audit Fixes: S6-02, S6-03, S6-10, S6-11, S6-12, S6-15, S6-16, S6-17
     {
       const r6Dir = join(scratch, "r6-audit-fixes");
@@ -8193,7 +8547,9 @@ export function runSelfTest({
         "S7-10 control: active @utility suppresses tailwind-theme-contract"
       );
     }
+  });
 
+  section("audit-8", () => {
     // Round 8 Audit Fixes: S8-04, S8-22, S8-25, S8-26
     {
       const r8Dir = join(scratch, "r8-tokens-fixes");
@@ -8268,7 +8624,7 @@ export function runSelfTest({
       );
       const tS804Perf = performance.now();
       const s804PerfRes = scanTarget(s804PerfDir);
-      assert.ok(performance.now() - tS804Perf < 5000, "S8-04 perf: findTailwindThemeContractGaps must finish in <5000ms");
+      assert.ok(performance.now() - tS804Perf < budgetMs(5000), "S8-04 perf: findTailwindThemeContractGaps must finish in <5000ms");
       assert.equal(s804PerfRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length, 1);
 
       // S8-22: findBalancedCssParenEnd and replaceCssVarCallsWithTokenMarker skip unquoted backslash escapes (\x and \\\r\n)
@@ -8305,7 +8661,7 @@ export function runSelfTest({
       const s822PerfIn = `var(--x, ${"\\)".repeat(10_000)})`;
       assert.equal(findBalancedCssParenEnd(s822PerfIn, 3), s822PerfIn.length - 1);
       assert.deepEqual(replaceCssVarCallsWithTokenMarker(s822PerfIn), { masked: " __TOKEN__ ", hasVar: true });
-      assert.ok(performance.now() - tS822Perf < 5000, "S8-22 perf: 10k escaped parens must stay linear (<5000ms)");
+      assert.ok(performance.now() - tS822Perf < budgetMs(5000), "S8-22 perf: 10k escaped parens must stay linear (<5000ms)");
 
       const s822Dir = join(r8Dir, "s822-css-esc");
       mkdirSync(s822Dir, { recursive: true });
@@ -8419,11 +8775,11 @@ export function runSelfTest({
       // Round 10 Audit Fixes: S10-08, S10-18, S10-19
       // S10-08: tokenFixPositionVerdicts stays O(N log N) on 16k single-line & multi-line unique hexes + binary-search ignored spans
       const s1008Hexes = Array.from({ length: 16000 }, (_, i) => `#${(0x100000 + i).toString(16)}`);
-      const s1008SingleCss = `.a { ${s1008Hexes.map((h) => `color: ${h};`).join(" ")} }\n`;
+      const s1008SingleCss = `${s1008Hexes.map((h) => `.a { color: ${h}; }`).join(" ")}\n`;
       const s1008SingleFindings = s1008Hexes.map((h) => ({ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
       const tS1008Single = performance.now();
       const s1008SingleVerdicts = tokenFixPositionVerdicts(s1008SingleCss, "single.css", s1008SingleFindings);
-      assert.ok(performance.now() - tS1008Single < 5000, "S10-08 perf: 16k single-line unique hexes must finish <= 5000ms");
+      assert.ok(performance.now() - tS1008Single < budgetMs(5000), "S10-08 perf: 16k single-line unique hexes must finish <= 5000ms");
       assert.equal(s1008SingleVerdicts.size, 16000);
       for (let i = 0; i < s1008SingleFindings.length; i += 997) {
         const f = s1008SingleFindings[i];
@@ -8432,11 +8788,11 @@ export function runSelfTest({
         assert.equal(s1008SingleCss.slice(v.start, v.end), f.tokenFix.literal);
       }
 
-      const s1008MultiCss = `.a {\n${s1008Hexes.map((h) => `  color: ${h};`).join("\n")}\n}\n`;
+      const s1008MultiCss = `\n${s1008Hexes.map((h) => `.a { color: ${h}; }`).join("\n")}\n`;
       const s1008MultiFindings = s1008Hexes.map((h, i) => ({ line: i + 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
       const tS1008Multi = performance.now();
       const s1008MultiVerdicts = tokenFixPositionVerdicts(s1008MultiCss, "multi.css", s1008MultiFindings);
-      assert.ok(performance.now() - tS1008Multi < 5000, "S10-08 perf: 16k multi-line unique hexes must finish <= 5000ms");
+      assert.ok(performance.now() - tS1008Multi < budgetMs(5000), "S10-08 perf: 16k multi-line unique hexes must finish <= 5000ms");
       assert.equal(s1008MultiVerdicts.size, 16000);
       for (let i = 0; i < s1008MultiFindings.length; i += 997) {
         const f = s1008MultiFindings[i];
@@ -8586,7 +8942,7 @@ export function runSelfTest({
         [],
         "S11-12 perf: 8k unclosed = /[ in brace expr still parses lang='less'"
       );
-      assert.ok(performance.now() - tS1112Perf < 5000, "S11-12 perf: 8k = /[ in skipBraceExprInTag must run <= 5000ms");
+      assert.ok(performance.now() - tS1112Perf < budgetMs(5000), "S11-12 perf: 8k = /[ in skipBraceExprInTag must run <= 5000ms");
       assert.deepEqual(
         tokenFixStyleRegions('<style data-x={typeof /}/} lang="css">\n.a { color: #ff0000; }\n</style>\n', "S1112Ctrl.svelte").regions.map((r) => r.dialect),
         ["css"],
@@ -8986,10 +9342,330 @@ export function runSelfTest({
         else process.env.DSAF_MAX_FILE_BYTES = prevC1208Env;
       }
     }
+  });
 
-    console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  section("r14-tokens-45", () => {
+    // R14-tokens-45: a color outside sRGB is no exact match for the sRGB literal with the same clipped channels: they
+    // differ on a wide-gamut screen. Two such colors are, when they are the same color.
+    const matchOf = (token, literal) => {
+      const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-45-"));
+      try {
+        writeFileSync(join(dir, "a.css"), `:root { --t: ${token}; }\n.a { color: ${literal}; }\n`);
+        const [f] = scanTarget(dir, { config: {} }).ciFindings.active.filter((x) => x.ruleId === "dsaf/hardcoded-color");
+        return f.tokenFix?.match || f.scaleClass;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    for (const [token, literal, isExact] of [
+      ["color(display-p3 1 0 0)", "#ff0000", false],
+      ["#ff0000", "color(display-p3 1 0 0)", false],
+      ["oklch(72.3% 0.219 149.579)", "#00c950", false],
+      ["oklch(72.3% 0.219 149.579)", "oklch(72.3% 0.219 149.579)", true],
+      ["oklch(55.4% 0.046 257.417)", "#62748e", true],
+      ["rgb(255 0 0)", "#f00", true],
+      ["oklch(100% 0 0)", "#fff", true],
+    ]) {
+      assert.equal(matchOf(token, literal) === "exact", isExact, `R14-tokens-45: ${token} and ${literal}`);
+    }
+  });
+
+  section("r14-tokens-36", () => {
+    // R14-tokens-36: a valid gradient, transition or dashed stroke exports as CSS text, not as JSON or as an error.
+    const px = (value, unit = "px") => ({ value, unit });
+    const dash = { dashArray: [px(2), px(4)], lineCap: "round" };
+    const tree = {
+      brand: { $type: "color", $value: "#0055cc" },
+      ease: { $type: "cubicBezier", $value: [0.4, 0, 0.2, 1] },
+      fade: { $type: "gradient", $value: [{ color: "{brand}", position: 0 }, { color: "#ffffff", position: 1.5 }] },
+      move: { $type: "transition", $value: { duration: px(200, "ms"), delay: px(0, "ms"), timingFunction: "{ease}" } },
+      dash: { $type: "strokeStyle", $value: dash },
+      edge: { $type: "border", $value: { color: "{brand}", width: px(1), style: dash } },
+    };
+    const expected = { fade: "#0055cc 0%, #ffffff 100%", move: "200ms cubic-bezier(0.4, 0, 0.2, 1) 0ms", dash: "dashed", edge: "1px dashed #0055cc" };
+    for (const format of ["css", "tailwind-v4", "ios-swift", "android-xml"]) {
+      const out = exportDtcgTokens(tree, format);
+      for (const text of Object.values(expected)) assert.ok(out.includes(text), `R14-tokens-36 (${format}): ${text} in ${out}`);
+      assert.doesNotMatch(out, /"(?:position|duration|dashArray)/, `R14-tokens-36 (${format})`);
+    }
+    const unsafe = { fade: { $type: "gradient", $value: [{ color: "red; } a {", position: 0 }, { color: "#fff", position: 1 }] } };
+    assert.throws(() => exportDtcgTokens(unsafe, "css"), /unsafe CSS delimiters/, "R14-tokens-36: control");
+  });
+  section("r14-checker-27", () => {
+    // R14-checker-27: a waiver on a long line covers one declaration here too, and a finding has the column of its own (R14-gate-70).
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-27-"));
+    try {
+      const config = { path: join(dir, "dsaf.config.json"), customRules: [{ id: "acme/no-z", level: "warn", message: "m", declaration: { property: "z-index" } }] };
+      const cases = {
+        "dsaf/named-color": ["color: red", "background: blue", "border-color: green"],
+        "dsaf/off-grid-spacing": ["padding: 13px", "margin: 17px", "gap: 19px"],
+        "dsaf/hardcoded-color": ["color: #ff0000", "color: #00ff00", "color: #0000ff"],
+        "dsaf/important-override": ["left: 1px !important", "left: 2px !important", "left: 3px !important"],
+        "acme/no-z": ["z-index: 9993", "z-index: 9999", "z-index: 10000"],
+      };
+      let census = null;
+      const scan = (file, source) => {
+        writeFileSync(join(dir, file), source);
+        const { ciFindings, drift } = scanTarget(dir, { profile: "strict", config });
+        rmSync(join(dir, file));
+        census = drift.cssCensus;
+        return ciFindings;
+      };
+      for (const [id, [a, b, c]] of Object.entries(cases)) {
+        const line = `.card { display: block; position: relative; /* dsaf-ignore ${id} -- fixed by the brand contract */ ${a}; line-height: 1.5; } .b { ${b}; } .c { ${c}; }`;
+        for (const [file, source] of [["a.css", line], ["a.vue", `<template><p>x</p></template>\n<style>${line}</style>\n`]]) {
+          const found = scan(file, source);
+          const count = (list) => list.filter((f) => f.ruleId === id).length;
+          assert.deepEqual([count(found.active), count(found.waived)], [2, 1], `R14-checker-27 ${id} in ${file}`);
+          const [lineText, all] = [source.split("\n").find((text) => text.includes(a)), [...found.active, ...found.waived].filter((f) => f.ruleId === id)];
+          const isIn = (f, declaration) => f.column > lineText.indexOf(declaration) && f.column <= lineText.indexOf(declaration) + declaration.length;
+          for (const declaration of [a, b, c]) assert.equal(all.filter((f) => isIn(f, declaration)).length, 1, `R14-gate-70 ${id} in ${file}: ${declaration}: ${JSON.stringify(all)}`);
+          assert.ok(!JSON.stringify(census).includes('"column"'), `R14-checker-27 ${id} in ${file}: columns in the census`);
+        }
+      }
+      const tags = [["{% if a %}", "{% endif %}"], ["{{#if a}}", "{{/if}}"], ["<?php if ($a) { ?>", "<?php } ?>"], ["<% if a %>", "<% end %>"], ["{{ if .A }}", "{{ end }}"]];
+      for (const [open, close] of tags) {
+        for (const style of [`${open}padding:13px${close}`, `${open}padding:13px;${close}`, `${open} padding:13px ${close}`, `padding:${open}13px${close}`]) {
+          const { active } = scan("a.html", `<p style="${style}">x</p>`);
+          assert.deepEqual(active.map((f) => f.ruleId), ["dsaf/off-grid-spacing"], `R14-checker-27 ${style}`);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      syncCustomRules(null);
+    }
+  });
+
+
+  section("r14-tokens-70", () => {
+    // R14-tokens-70: a number is a part of the name of a fill. Each text is legible on its own fill only, so a second
+    // fill with another number must not fail, and with the colors the other way round the named pair must.
+    const failing = (colors) => {
+      const color = { $type: "color" };
+      for (const [path, $value] of Object.entries(colors)) {
+        let node = color;
+        for (const key of path.split(".")) node = node[key] ??= {};
+        node.$value = $value;
+      }
+      return analyzeDtcgModesAndContrast({ color }).contrast.failingPairs.map((p) => `${p.fg} on ${p.bg}`.replaceAll("color.", "")).sort();
+    };
+    const [dark, light, onDark, onLight] = ["#0033aa", "#ffe08a", "#ffffff", "#3d2c00"];
+    for (const [text1, fill1, text2, fill2] of [
+      ["accent-1-foreground", "accent-1", "accent-2-foreground", "accent-2"],
+      ["on-accent-1", "accent-1-bg", "on-accent-2", "accent-2"],
+      ["on-surface-3", "surface-3", "on-surface-1", "surface-1"],
+      ["accent.1.text", "accent.1.bg", "accent.2.text", "accent.2.bg"],
+      ["group.1.card.text", "group.1.card.bg", "group.2.card.text", "group.2.card.bg"],
+      ["theme1.card.text", "theme1.card.bg", "theme2.card.text", "theme2.card.bg"],
+      ["chart.1-foreground", "chart.1", "chart.2-foreground", "chart.2"],
+      ["chart-a1-foreground", "chart-a1", "chart-a2-foreground", "chart-a2"],
+      ["chart-a-foreground", "chart-a", "chart-b-foreground", "chart-b"],
+      ["button1.text", "button1.bg", "button2.text", "button2.bg"],
+      ["button-sm-text", "button-sm-bg", "button-lg-text", "button-lg-bg"],
+      ["section1.text", "section1.bg", "section2.text", "section2.bg"],
+      ["step-1-text", "step-1-bg", "step-2-text", "step-2-bg"],
+      ["accent1Foreground", "accent1", "accent2Foreground", "accent2"],
+      ["text.tooltip1", "bg.tooltip1", "text.tooltip2", "bg.tooltip2"],
+      ["accent-foreground", "accent", "accent-2-foreground", "accent-2"],
+      ["on-surface", "surface", "on-surface-2", "surface-2"],
+    ]) {
+      assert.deepEqual(failing({ [fill1]: dark, [text1]: onDark, [fill2]: light, [text2]: onLight }), [], `R14-tokens-70: ${text1}, ${fill2}`);
+      assert.deepEqual(failing({ [fill1]: dark, [text1]: onLight, [fill2]: light, [text2]: onDark }), [`${text1} on ${fill1}`, `${text2} on ${fill2}`].sort(), `R14-tokens-70: ${text1}, ${fill1}`);
+    }
+    for (const [colors, want] of [
+      [{ "button.bg-1": dark, "button.text-2": onLight, "surface-1": dark, "text-2": onLight }, []],
+      // Shades of a scale: no named pair, as before.
+      [{ "primary-900": dark, "on-primary-100": onLight }, []],
+      [{ "bg.gray-900": dark, "text.gray-50": onLight }, []],
+      // A text that only its fill makes a text is not text for the page.
+      [{ success: dark, "success-content": onDark, bg: onDark, card: onDark }, []],
+      [{ success: dark, "success-content": onLight, bg: onDark }, ["success-content on success"]],
+      [{ base: onDark, "base-content": light, card: onDark }, ["base-content on base"]],
+    ]) assert.deepEqual(failing(colors), want, `R14-tokens-70: ${JSON.stringify(colors)}`);
+  });
+
+  section("r14-tokens-71", () => {
+    // R14-tokens-71: a pair counts when a row of lib/contrast-pairs.mjs has both names. All colors are equal, so each pair
+    // that counts fails, and no other pair may.
+    const failing = (names) => {
+      const color = { $type: "color" };
+      for (const path of names) {
+        let node = color;
+        for (const key of path.split(".")) node = node[key] ??= {};
+        node.$value = "#777777";
+      }
+      return analyzeDtcgModesAndContrast({ color }).contrast.failingPairs.map((p) => `${p.fg} > ${p.bg}`.replaceAll("color.", "")).sort();
+    };
+    for (const line of `
+      card-foreground card = card-foreground > card
+      text.button.primary bg.button.primary bg.button.secondary = text.button.primary > bg.button.primary
+      text-alert-danger bg-alert-danger bg-alert-info = text-alert-danger > bg-alert-danger
+      text.nav.item bg.nav.item text.input.error bg.input.error = text.input.error > bg.input.error, text.nav.item > bg.nav.item
+      success-color success-bg canvas = success-color > success-bg
+      brandForeground1 brandForeground2 brandBackground brandBackground2 = brandForeground2 > brandBackground2
+      accent-1-foreground accent accent-1-bg = accent-1-foreground > accent-1-bg
+      accent-foreground accent-1 accent-2 accent-12 =
+      accent-fg accent-solid accent = accent-fg > accent
+      red.fg red.contrast red.solid red.subtle = red.contrast > red.solid, red.fg > red.subtle
+      danger-text danger bg =
+      success-content-color success-background-color =
+      card-title card-bg card-title-bg = card-title > card-bg
+      text.primary bg.primary text.secondary bg.secondary =
+      text.white bg.white text.dark bg.dark =
+      text.gray-700 bg.gray-700 =
+      surface-2-text surface-2 = surface-2-text > surface-2
+      onprimary primary = onprimary > primary
+      text.on-primary brand.primary surface.primary = text.on-primary > brand.primary
+      primary-foreground primary background.primary = primary-foreground > primary
+      primary-foreground background.primary = primary-foreground > background.primary
+      theme.color.card theme.color.card-bg =
+      foreground card card-foreground = card-foreground > card
+      --x-button-text --x-button-bg --x-text --x-bg = --x-button-text > --x-button-bg, --x-text > --x-bg
+      button-text button-bg button-bg-hover = button-text > button-bg, button-text > button-bg-hover
+      button.text.default button.text.hover button.bg.default button.bg.hover = button.text.default > button.bg.default, button.text.hover > button.bg.hover
+      button-primary-text-default button-primary-text-hover button-primary-bg-default button-primary-bg-hover = button-primary-text-default > button-primary-bg-default, button-primary-text-hover > button-primary-bg-hover
+      button.text button.textHover button.background button.backgroundHover = button.text > button.background, button.textHover > button.backgroundHover
+      on-primary primary primary-hover on-primary-hover = on-primary > primary, on-primary-hover > primary-hover
+      btn-text btn-hover-text btn-bg btn-bg-hover = btn-hover-text > btn-bg-hover, btn-text > btn-bg
+      button.fgColor.rest button.fgColor.hover button.bgColor.rest button.bgColor.hover = button.fgColor.hover > button.bgColor.hover, button.fgColor.rest > button.bgColor.rest
+      button-text-hover button-bg =`.split("\n").filter((l) => l.trim())) {
+      const [names, want] = line.split("=").map((part) => part.trim());
+      assert.deepEqual(failing(names.split(" ")), want ? want.split(", ").sort() : [], `R14-tokens-71: ${names}`);
+    }
+  });
+
+  section("r14-tokens-75", () => {
+    // R14-tokens-75: the inputs of a review of the contrast pairs: token names and values, then the pairs that gate, then the possible ones.
+    const contrastOf = (names) => {
+      const list = names.split(", ").map((n) => ({ path: n.split(" ")[0], value: n.split(" ")[1], type: "color" }));
+      return analyzeDtcgModesAndContrast(list).contrast;
+    };
+    const pairNames = (pairs) => [...new Set(pairs.map((p) => `${p.fg} > ${p.bg}`))].sort();
+    for (const [names, want, possible = []] of [
+      ["alert.bg #ffffff, alert.text #1f2937, alert.danger.bg #b91c1c, alert.danger.text #ffffff, alert.success.bg #166534, alert.success.text #ffffff", []],
+      ["tag.bg #ffffff, tag.text #1f2937, tag.danger.bg #b91c1c, tag.danger.text #ffffff, tag.success.bg #166534, tag.success.text #ffffff", []],
+      ["color.text.on-dark #ffffff, color.text.on-light #111111, color.bg.dark #9ca3af, color.bg.light #ffffff", ["color.text.on-dark > color.bg.dark"]],
+      ["text.on-dark #ffffff, text.on-light #111111, surface.dark #9ca3af, surface.light #ffffff", ["text.on-dark > surface.dark"]],
+      ["color.link.text.default #93c5fd, color.text.default #111111, color.bg.default #ffffff", ["color.link.text.default > color.bg.default"]],
+      ["text.color #334155, content.background #ffffff, content.color #e2e8f0, button.bg #1d4ed8, button.color #ffffff", ["content.color > content.background"]],
+      ["caption-color #777777, caption-bg #ffffff, table-heading-color #888888, table-heading-bg #ffffff", ["caption-color > caption-bg", "table-heading-color > table-heading-bg"]],
+      ["body.color #212529, body.bg #ffffff, card.bg #ffffff, card.color #212529, card.title-color #111827, card.border-color #6b7280", []],
+      ["primary.color #777777, primary.contrast.color #ffffff", ["primary.contrast.color > primary.color"]],
+      [
+        "background #FFFFFF, surface #FFFFFF, surface-bright #FFFFFF, surface-light #EEEEEE, surface-variant #424242, on-surface-variant #EEEEEE, primary #1867C0, on-primary #FFFFFF, error #B00020, on-background #000000, on-surface #000000",
+        [],
+      ],
+      [
+        "success #15803d, success-foreground #ffffff, success-bg #dcfce7, warning #fbbf24, warning-foreground #451a03, warning-bg #78350f",
+        [],
+        ["success-foreground > success-bg", "warning-foreground > warning-bg"],
+      ],
+      ["card.bg #ffffff, card.text #111111, card.text2 #999999", [], ["card.text2 > card.bg"]],
+    ]) {
+      const { failingPairs, possiblePairs } = contrastOf(names);
+      assert.deepEqual([pairNames(failingPairs), pairNames(possiblePairs)], [want, possible], `R14-tokens-75: ${names}`);
+    }
+    // Punctuation of code is measured on the page, also when "color" is a group.
+    for (const names of ["color.syntax.punctuation #999999, color.bg.page #ffffff, color.text.default #111111", "color-background #ffffff, color-code-punctuation #999999"]) {
+      const { syntaxPunctuation } = contrastOf(names).roleMatrix;
+      assert.equal(syntaxPunctuation.failures, 1, `R14-tokens-75: ${names}`);
+    }
+    // A declared pair is judged from both sides, and the names say which one is the text.
+    const declare = (value, target) => ({ $value: value, ...(target ? { $extensions: { "world.cyberskill.dsaf": { contrastWith: [target] } } } : {}) });
+    const declared = (color) => analyzeDtcgModesAndContrast({ color: { $type: "color", ...color } }).contrast.failingPairs.map((p) => `${p.fg} > ${p.bg} ${p.wcagRatio}`);
+    for (const [onFill, onText] of [["{color.label.x}"], [undefined, "{color.bg.chip}"]]) {
+      assert.deepEqual(declared({ bg: { chip: declare("#ffffff", onFill) }, label: { x: declare("#00000066", onText) } }), ["color.label.x > color.bg.chip 2.84"], "R14-tokens-75: declared pair");
+    }
+    assert.deepEqual(declared({ bg: { chip: declare("#00000010") }, label: { x: declare("#999999", "{color.bg.chip}") } }), ["color.label.x > color.bg.chip 2.47"], "R14-tokens-75: a transparent surface is not dropped");
+  });
+
+  section("r14-tokens-62", () => {
+    // R14-tokens-62: the syntax of each color function, as CSS Color 4 and 5 have it (each line was checked in Chromium).
+    const table = {
+      yes: `rgb(1, 2, 3)|rgb(1,2,3,.5)|rgba(1%, 2%, 3%, 50%)|rgb(1 2 3)|rgb(1 2% 3 / 50%)|rgb(none 2 3 / none)|rgb(calc(1 + 2), 2, 3)|RGB(1 2 3)
+        hsl(20, 1%, 2%)|hsla(.5turn, 1%, 2%, .5)|hsl(20deg 1% 2%)|hsl(20 1 2 / .5)|hsl(none 1% 2%)
+        hwb(20 1% 2%)|hwb(20deg 1 2 / 50%)|lab(50 1 2)|lab(50% none 2 / .5)|lch(50 1 20deg)|oklab(.5 .1 .1)|oklch(50% .1 20)|oklch(.5 10% .5turn / none)
+        color(srgb 1 0 0)|color(display-p3 10% 0 none / .5)|color(xyz 1 0 0)|rgb(from red r g b)|oklch(from #fff l c calc(h * 2) / alpha)|color(from red srgb r g b)
+        color-mix(in srgb, red, blue)|color-mix(in oklch longer hue, red 20%, blue)|light-dark(red, #fff)|light-dark(red, Canvas)|#fff|#ffff|rebeccapurple`,
+      no: `rgb(1, 2, none)|rgb(1%, 2, 3)|rgb(1, 2, 3 / .5)|rgb(1, 2 3)|rgb(1 2 3, .5)|rgb(1 2 3 .5)|rgb(1 2)|rgb(1 2 3deg)|rgb(calc(1% + 2) 2 3)|rgb(1 2 3 / 4 / 5)
+        hsl(20, 1, 2)|hsl(20, 1%, 2)|hsl(none, 1%, 2%)|hsl(20%, 1%, 2%)|hsl(20deg, 1%, 2% / .5)|hsl(20 1% 2deg)
+        hwb(20, 1%, 2%)|lab(50, 1, 2)|lch(50%, 1, 20deg)|oklab(.5, .1, .1)|oklch(.5, .1, 20)|oklch(50%, 10%, 20, .5)|oklch(.5 .1 20%)|oklch(.5 .1 20, .5)
+        color(srgb, 1, 0, 0)|color(srgb 1, 0, 0)|color(foo 1 0 0)|color(srgb 1px 0 0)|rgb(from red r, g, b)|rgb(from red r g pi)
+        color-mix(srgb, red, blue)|color-mix(in srgb longer hue, red, blue)|color-mix(in srgb, red 120%, blue)|light-dark(red)|light-dark(red, #12345)|light-dark(red, notacolor)|#12345`,
+    };
+    for (const [answer, text] of Object.entries(table)) {
+      for (const color of text.split(/[|\n]/).map((c) => c.trim())) {
+        assert.equal(dtcgColorValueProblem(color) === null, answer === "yes", `R14-tokens-62: ${color}`);
+      }
+    }
+  });
+
+  section("r14-tokens-63", () => {
+    // R14-tokens-63: an export leaves out a color that no browser reads, and says on stderr what is not as in the token files.
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-63-"));
+    try {
+      const px = { offsetX: "0px", offsetY: "1px", blur: "2px", spread: "0px" };
+      const both = (light, dark) => ({ $value: light, $extensions: { mode: { light, dark } } });
+      const tree = {
+        c: { $type: "color", ok: { $value: "#fff" }, bad: { $value: "#12345" }, alias: { $value: "{c.bad}" }, dark: both("#abc", "oklch(.5, .1, 20)"), "x-y": both("#111111", "#222222"), xY: both("#333333", "#444444"), cur: { $value: "currentColor" }, over: { $value: "rgb(300 0 0)" } },
+        s: { $type: "shadow", bad: { $value: { color: "#12", ...px } }, ok: { $value: { color: "#123", ...px } } },
+        f: { $type: "fontFamily", quote: { $value: "'Inter', serif" }, at: { $value: "@a" }, query: { $value: "?a" } },
+      };
+      const file = join(dir, "a.tokens.json");
+      writeFileSync(file, JSON.stringify(tree));
+      const cli = (...args) => spawnSync(process.execPath, [fileURLToPath(TOKENS_MODULE_URL), ...args], { encoding: "utf8" });
+      for (const format of ["css", "tailwind-v4", "ios-swift", "android-xml", "dtcg"]) {
+        const { content, skipped, invalid, renamed } = exportDtcgTokensDetailed(tree, format);
+        assert.deepEqual(skipped.map((sk) => sk.path).sort(), ["c.alias", "c.bad", "c.dark", "s.bad"], `R14-tokens-63: ${format}`);
+        assert.doesNotMatch(content, /#12\b|#12345|oklch/, `R14-tokens-63: ${format}`);
+        assert.deepEqual(invalid, ["c.cur", "c.over"], `R14-tokens-63: ${format}`);
+        assert.deepEqual(renamed.map((x) => x.path), format === "dtcg" ? [] : ["c.xY"], `R14-tokens-63: ${format}`);
+        assert.equal(exportDtcgTokens(tree, format), content, `R14-tokens-63: ${format}`);
+      }
+      // The dark value of a token with a number has the same number.
+      assert.match(exportDtcgTokens(tree, "ios-swift"), /cXY2 = UIColor\(red: 0\.2,[^]*enum Dark[^]*cXY2 = UIColor\(red: 0\.2667/, "R14-tokens-63");
+      const onlySecond = { c: { ...tree.c, "x-y": { $value: "#111111" } } };
+      assert.match(exportDtcgTokens(onlySecond, "ios-swift"), /enum Dark \{\n +public static let cXY2 /, "R14-tokens-63");
+      assert.match(exportDtcgTokens(onlySecond, "android-xml"), /name="c_x_y_2_dark">#FF444444/, "R14-tokens-63");
+      // A quote, a backslash and a leading `@` or `?` have a meaning in an Android string.
+      const xml = exportDtcgTokens(tree, "android-xml");
+      for (const text of ["\\&apos;Inter\\&apos;, serif", "\\@a", "\\?a"]) assert.ok(xml.includes(`>${text}</string>`), `R14-tokens-63: ${text}`);
+      for (const args of [[file, "--export", "css"], ["export", file, "--format", "css"]]) {
+        const run = cli(...args);
+        assert.equal(run.status, 1, `R14-tokens-63: ${run.stderr}`);
+        assert.match(run.stdout, /--c-ok: #fff;/);
+        assert.match(run.stderr, /Error: not exported: c\.bad = "#12345" \(5-digit hex/);
+        assert.match(run.stderr, /Note: another token has the same name in this format, .*c\.xY is --c-x-y-2\./);
+        assert.match(run.stderr, /Note: exported as written, .*c\.cur, c\.over\./);
+      }
+      writeFileSync(file, JSON.stringify({ c: { $type: "color", ok: { $value: "#fff" } } }));
+      const clean = cli(file, "--export", "css");
+      assert.deepEqual([clean.status, clean.stderr], [0, ""], "R14-tokens-63: control");
+      assert.throws(() => exportDtcgTokens({ c: { $type: "color", a: { $value: "red; } a {" } } }, "css"), /unsafe CSS delimiters/, "R14-tokens-63: control");
+      // The same note for a DESIGN.md.
+      const md = exportDesignMdDetailed('---\ncolors:\n  a b: "#ddd"\n  a-b: "#ccc"\nspacing:\n  sm: 4px\n---\n', "css", { markdown: true });
+      assert.deepEqual(md.sameName, ["--color-a-b"], "R14-tokens-63");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Colors under "palette" are compared when the table has both names; raw scales, and the groups for raw colors, never are.
+  section("r14-tokens-83", () => {
+    const pairsOf = (names) => {
+      const { failingPairs, possiblePairs = [] } = analyzeDtcgModesAndContrast(names.map((path) => ({ path, value: "#777777", type: "color" }))).contrast;
+      return [failingPairs, possiblePairs].map((pairs) => pairs.map((p) => `${p.fg} > ${p.bg}`).sort());
+    };
+    const roles = ["primary.main", "primary.contrastText", "text.primary", "background.default"];
+    const scales = ["gray", "red", "blue", "brand", "neutral", "secondary", "accent"].flatMap((hue) => [50, 100, 500, 900, 950, 1, 9, 12].map((step) => `${hue}.${step}`)).concat("black", "white", "divider");
+    const found = (group) => [`${group}.primary.contrastText > ${group}.primary.main`, `${group}.text.primary > ${group}.background.default`];
+    for (const group of ["palette", "color.palette"]) assert.deepEqual(pairsOf([...roles, ...scales].map((n) => `${group}.${n}`)), [found(group), []], `R14-tokens-83: ${group}`);
+    for (const group of ["primitive", "primitives", "raw", "scale", "scales", "color.primitive"]) assert.deepEqual(pairsOf([...roles, ...scales].map((n) => `${group}.${n}`)), [[], []], `R14-tokens-83: ${group}`);
+    for (const group of ["palette", "palettes", "primitive", "raw", "scale"])
+      assert.deepEqual(pairsOf(["text.primary", "text.accent", "bg.default", ...scales.map((n) => `${group}.${n}`)]), [["text.accent > bg.default", "text.primary > bg.default"], []], `R14-tokens-83: ${group} next to roles`);
+  });
+
+  if (finish() !== 0) return 1;
+  console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
+  return 0;
 }

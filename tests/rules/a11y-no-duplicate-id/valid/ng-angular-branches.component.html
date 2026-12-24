@@ -1,0 +1,3 @@
+@if (a) { <p id="x">1</p> } @else { <p id="x">2</p> }
+@switch (a) { @case (1) { <p id="y">1</p> } @default { <p id="y">2</p> } }
+<p *ngIf="a; else b" id="z">1</p><ng-template #b><p id="z">2</p></ng-template>

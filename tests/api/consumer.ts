@@ -88,6 +88,7 @@ const nullableFieldsOpts: AuditOptions = {
   brandPath: null,
   mask: null,
   maxAccentArea: null,
+  targetTimeout: null,
   axePath: null,
   executablePath: null,
   themeToggle: null,

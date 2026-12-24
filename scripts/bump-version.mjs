@@ -57,7 +57,7 @@ const GENERATED_LINE = /Version `v?\d[^`]*` (?:ships|includes) \*\*\d+ audit rul
 // History and records of past releases keep the version they were written for.
 const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/package-lock.json", "docs/package-lock.json", "benchmarks/comparison/results.json", "benchmarks/accuracy/SCORECARD.md", "benchmarks/accuracy/scorecard.json", "benchmarks/design-system/competitors/results-2026-12-12.json"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".cache", "cache", "dist"]);
-const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*|\*\*DSAF \(|Empty since \d|\bsince \d{4}\.\d|published build/;
+const SKIP_LINE = /What.s New in|compareSemver\(|[sS]ince: "|\*\*Since:\*\*|\*\*DSAF \(|Empty since \d|\bsince \d{4}\.\d|published build/;
 // The one literal copy of the version under skill/, and the *_VERSION constants that track something else.
 const VERSION_MODULE = "skill/scripts/version.mjs";
 const FOREIGN_VERSION_CONSTANTS = new Set(["MCP_PROTOCOL_VERSION"]);
@@ -161,6 +161,31 @@ function checkVersionLiteralFiles(hits, version) {
   return errors;
 }
 
+/**
+ * CalVer literals that a coming release will turn into the current version: newer than `current` with a higher counter
+ * (the counter only grows). The bump to that version would then stop in checkVersionLiteralFiles, in the middle of a
+ * release. An example of a future version takes a counter that is already used up, such as 2027.1.3.
+ */
+function futureVersionLiterals(current, { root = ROOT } = {}) {
+  const cur = CALVER.exec(current);
+  if (!cur) return [];
+  const errors = [];
+  for (const file of repoFiles(root).files) {
+    const rel = relative(root, file).split("\\").join("/");
+    if (SKIP_FILES.has(rel) || !TEXT_EXT.test(rel)) continue;
+    readFileSync(file, "utf8").split("\n").forEach((line, i) => {
+      if (SKIP_LINE.test(line)) return;
+      for (const m of line.matchAll(/(?<![0-9A-Za-z.])v?(20\d\d)\.(1[0-2]|[1-9])\.([1-9]\d*)(?!\.?\d)/g)) {
+        const months = (Number(m[1]) - Number(cur[1])) * 12 + Number(m[2]) - Number(cur[2]);
+        if (months >= 0 && Number(m[3]) > Number(cur[3])) {
+          errors.push(`${rel}:${i + 1} contains ${m[0]}, which a coming release may be called; its version bump would then fail. Use a past version, or a counter of at most ${cur[3]}`);
+        }
+      }
+    });
+  }
+  return errors;
+}
+
 function collectGitReleaseBullets(targetVersion) {
   let range = "";
   try {
@@ -260,7 +285,7 @@ function checkVersionConstants(current) {
 function checkVersionParity(current) {
   const constants = checkVersionConstants(current);
   const hits = occurrences(current);
-  const errors = [...constants.errors, ...checkVersionLiteralFiles(hits, current)];
+  const errors = [...constants.errors, ...checkVersionLiteralFiles(hits, current), ...futureVersionLiterals(current)];
 
   const pluginManifestPath = join(ROOT, "plugins", "dsaf", ".claude-plugin", "plugin.json");
   if (!existsSync(pluginManifestPath)) {
@@ -415,11 +440,26 @@ function selfTest() {
     writeFileSync(join(dir, "docs", "x.md"), `Install @cyberskill/dsaf@${v}.\n`);
     const errs = check(dir);
     if (errs.length !== 1 || !errs[0].startsWith("docs/x.md contains")) throw new Error(`untracked docs/x.md must fail by name: ${errs.join("; ")}`);
+    // R14-release-5: a fixture that names a coming release fails now, not in the run that prepares that release.
+    // The versions are put together here so that this file does not contain them.
+    const ver = (y, m, n) => [y, m, n].join(".");
+    const lit = (text) => {
+      writeFileSync(join(dir, "docs", "x.md"), text);
+      return futureVersionLiterals(ver(2026, 12, 15), { root: dir });
+    };
+    for (const bad of [ver(2026, 12, 16), `v${ver(2027, 1, 40)}`, `dsaf@${ver(2026, 12, 99)}/x`]) {
+      const got = lit(`See ${bad}.\n`);
+      if (got.length !== 1 || !got[0].startsWith("docs/x.md:1 contains ")) throw new Error(`${bad} must be reported: ${got.join("; ")}`);
+    }
+    for (const good of [ver(2027, 1, 3), ver(2026, 12, 15), ver(2025, 12, 99), `stableSince: "${ver(2026, 12, 16)}"`, `since: "${ver(2026, 12, 16)}"`, `${ver(2026, 12, 16)}.4`]) {
+      const got = lit(`${good}\n`);
+      if (got.length !== 0) throw new Error(`${good} must not be reported: ${got.join("; ")}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
   selfTestReleaseNotes();
-  console.log("BUMP_VERSION_SELF_TEST_PASSED (git: ignored output skipped, untracked file caught; no git: directory walk; release notes: Unreleased body moves to the new version)");
+  console.log("BUMP_VERSION_SELF_TEST_PASSED (git: ignored output skipped, untracked file caught, coming version caught; no git: directory walk; release notes: Unreleased body moves to the new version)");
 }
 
 /** `--release-notes`: the notes written under `## Unreleased` are the notes of the version being released. */

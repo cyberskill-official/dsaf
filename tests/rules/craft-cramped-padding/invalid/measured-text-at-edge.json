@@ -1,0 +1,19 @@
+{
+  "$description": "Padding on one axis only: the text was measured at the left edge.",
+  "containers": [
+    {
+      "label": "card",
+      "selector": ".card",
+      "paddingTop": 16,
+      "paddingBottom": 16,
+      "paddingLeft": 0,
+      "paddingRight": 0,
+      "textInset": [
+        16,
+        120,
+        16,
+        0
+      ]
+    }
+  ]
+}

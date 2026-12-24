@@ -1,0 +1,7 @@
+/* expect: 6 - `:focus`, tabindex or role say that the element takes focus; one focusable branch is enough; a class proves nothing */
+h1:focus { outline: none; }
+h2[tabindex="0"] { outline: none; }
+p[role="button"] { outline: none; }
+.nav a, .nav h3 { outline: none; }
+.card { outline: none; }
+li.option { outline: none; }

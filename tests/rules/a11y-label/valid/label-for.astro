@@ -1,0 +1,6 @@
+---
+const { label } = Astro.props;
+---
+<label for="name">{label}</label>
+<input id="name" />
+<input aria-label={label} />

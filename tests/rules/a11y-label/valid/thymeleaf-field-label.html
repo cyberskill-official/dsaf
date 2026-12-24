@@ -1,0 +1,4 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"><head><title>Fragments</title></head><body><main>
+<form th:object="${user}"><label for="email">Email</label><input type="text" th:field="*{email}"><label for="terms1">Terms</label><input type="checkbox" th:field="*{terms}"></form>
+</main></body></html>

@@ -30,6 +30,8 @@ Run of 2026-12-13 on darwin 27.2.0 (arm64, 12 cores, Apple M4 Pro), Node v26.14.
 
 The forensic defect pages decide overall rankings. Because they test defects requiring rendered browser verification (keyboard traps, zoom clipping, interactive WAI-ARIA behaviors) that DSAF specifically targets and DOM-only scanners omit, DSAF's first-place result reflects its broader verification scope. On the official W3C Accessibility Conformance Testing (ACT) pages — which isolate mainstream accessibility rules — DSAF detects every defect while ranking third because additional full-page rules trigger on minimal fragment HTML.
 
+**Not a blind test.** The forensic pages come from two third-party benchmark packages that measured DSAF `0.18.0`, and DSAF's rules were later fixed against these same pages. The per-case notes in [forensic/labels.json](forensic/labels.json) record what `0.18.0` did: of the 21 defect pages used here it did not report the expected rule on at least 5 (keyboard trap, `nowrap` zoom clipping, menu keyboard handling, diacritic clipping, focus hidden under a sticky header), and it wrongly reported at least 2 of the 5 clean pages. The blind result was therefore at most 16 of 21, against 20 of 21 now. No complete blind run was kept, so no exact blind score can be given.
+
 ## Pages and scoring
 
 | Set | Pages | Source |
@@ -172,6 +174,7 @@ Both commands update the generated sections of this file. See the [harness READM
 
 ## Limits
 
+- The forensic pages are not a blind test: DSAF's rules were fixed against them after the benchmark they come from (see [Summary](#summary)). The other seven tools were not tuned to them.
 - The forensic pages come from a benchmark commissioned to evaluate DSAF (`20` of `21` expected rules correspond to DSAF runtime rules). They demonstrate what DSAF verifies rather than a neutral industry sample.
 - The harness, scoring rule, mapping table, and selection of 12 ACT rules were authored by the DSAF project (with ACT rules locked before execution). Different rules or mappings shift scores as illustrated in the loose column.
 - Scoring is per page rather than per defect: any countable finding marks a page reported.

@@ -15,4 +15,5 @@ Not shipped, used only when present or in this repository:
 | axe-core | Loaded at run time from the user's own installation for `dsaf runtime` | MPL-2.0 |
 | Playwright | Drives the browser for `dsaf runtime`, from the user's own installation | Apache-2.0 |
 | W3C ACT rules test cases | Fetched by `benchmarks/accuracy/run-act.mjs` at a pinned commit; not committed, not in the npm package | W3C Software and Document licence |
+| Field precision corpus (five open-source apps) | Fetched by `benchmarks/field/run.mjs` at pinned commits listed in `benchmarks/field/corpus.json`; not committed except the text of single flagged lines in `labels.json`, not in the npm package | MIT |
 | Forensic fixtures | `benchmarks/accuracy/forensic/`, from two benchmark packages commissioned for this project; not in the npm package | Project-owned |

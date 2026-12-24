@@ -2,14 +2,23 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, parse } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { createSections } from "./sections-selftest.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
+
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
 
 export async function runMcpSelfTest({
   canonPathSimple,
+  clientRootDirs,
   createFrameReader,
   createMcpDispatcher,
+  createToolWorkerRunner,
+  mcpCallTimeoutMs,
   formatMcpResponse,
   installMcpConfig,
   isDisallowedInspectHost,
@@ -17,27 +26,34 @@ export async function runMcpSelfTest({
   sanitizeInspectErr,
   MAX_FRAME_BYTES,
   MCP_SERVER_VERSION,
+  resolveMcpRoots,
   resolveMcpTargets,
+  shapeMcpResult,
   TOOL_DEFINITIONS,
   writeStdout,
 }) {
   const mcpServerFile = join(dirname(fileURLToPath(import.meta.url)), "mcp-server.mjs");
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-mcp-test-"));
-  try {
-    mkdirSync(join(scratch, "src"), { recursive: true });
-    writeFileSync(join(scratch, "src/tokens.css"), ":root { --bg: #FFFDF8; --ink: #45210E; }\n.card { background: var(--bg); color: var(--ink); }\n", "utf8");
-    writeFileSync(join(scratch, "src/App.tsx"), "export function App() { return <button type=\"button\">Save</button>; }\n", "utf8");
-    const runtimeJson = join(scratch, "runtime.json");
-    writeFileSync(
-      runtimeJson,
-      JSON.stringify({
-        schema: "dsaf-runtime/2",
-        allPassed: true,
-        files: [{ file: "index.html", computedVars: { "--bg": "#FFFDF8", "--ink": "#45210E" }, checks: [] }],
-      })
-    );
+  process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  // Sections: every one runs even after a failure, and `--filter <id>` runs a part (sections-selftest.mjs).
+  const { section, finish } = createSections();
+  mkdirSync(join(scratch, "src"), { recursive: true });
+  writeFileSync(join(scratch, "src/tokens.css"), ":root { --bg: #FFFDF8; --ink: #45210E; }\n.card { background: var(--bg); color: var(--ink); }\n", "utf8");
+  writeFileSync(join(scratch, "src/App.tsx"), "export function App() { return <button type=\"button\">Save</button>; }\n", "utf8");
+  const runtimeJson = join(scratch, "runtime.json");
+  writeFileSync(
+    runtimeJson,
+    JSON.stringify({
+      schema: "dsaf-runtime/2",
+      allPassed: true,
+      files: [{ file: "index.html", computedVars: { "--bg": "#FFFDF8", "--ink": "#45210E" }, checks: [] }],
+    })
+  );
 
-    const dispatch = createMcpDispatcher();
+  // The suites below aim tools at temp directories all over the machine: the workspace-root check is off for this
+  // dispatcher and has its own assertions (R14-agent-1).
+  const dispatch = createMcpDispatcher({ roots: null });
+  await section("framing", async () => {
     const responses = [];
     let readerQueue = Promise.resolve();
     const reader = createFrameReader((msg, mode) => {
@@ -163,7 +179,9 @@ export async function runMcpSelfTest({
     await utfQueue;
     assert.equal(frameErrors.length, 1, "Malformed line must report error without breaking subsequent frame");
     assert.equal(responses.length, 3);
+  });
 
+  await section("install+codex", async () => {
     // 3. Test installMcpConfig merge, default exact-version pin vs --track-latest & dry-run
     const existingCfg = join(scratch, ".mcp.json");
     writeFileSync(existingCfg, JSON.stringify({ mcpServers: { other: { command: "echo" } }, unrelated: true }, null, 2));
@@ -293,6 +311,21 @@ export async function runMcpSelfTest({
         assert.throws(() => installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj }), /Refusing to edit[\s\S]*\[mcp_servers\.dsaf\]\ncommand = "npx"/, text);
         assert.equal(readFileSync(projToml, "utf8"), text, `refused file must be left as it was: ${text}`);
       }
+      // R14-agent-70: the table to add by hand can be copied, and nothing from the file or its path starts a line or reaches the terminal.
+      const askTable = (script, more, cwd = cxProj) => spawnSync(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), ...more], { cwd, encoding: "utf8", env: { ...process.env, DSAF_OFFLINE: "1" } });
+      const oddProj = join(cxProj, process.platform === "win32" ? "odd" : "odd\u001b[2J");
+      mkdirSync(join(oddProj, ".codex"), { recursive: true });
+      writeFileSync(join(oddProj, ".codex/config.toml"), 'mcp_servers = {}\n');
+      for (const [script, ...more] of [["./mcp-server.mjs", "install", "--agent", "codex", "--scope", "project"], ["./setup.mjs", "--agent", "codex", "--scope", "project", "--no-skill"]]) {
+        const { status, stderr } = askTable(script, more, oddProj);
+        assert.equal(status, 2, stderr);
+        assert.match(stderr, /^ERROR: Refusing to edit .*then re-run:$/m, `R14-agent-70: ${script}`);
+        assert.doesNotMatch(stderr, /\u001b|\\x0a/, `R14-agent-70: ${script}`);
+        const added = stderr.slice(stderr.indexOf("\n[mcp_servers.dsaf]\n") + 1);
+        assert.equal(upsertMcpServerEntry(added, { command: "npx", args: JSON.parse(/^args = (.*)$/m.exec(added)[1]) }, "dsaf").changed, false, `R14-agent-70: ${script}: ${added}`);
+        assert.match(JSON.parse(askTable(script, [...more, "--json"], oddProj).stdout).error.message, /then re-run:\n\[mcp_servers\.dsaf\]\ncommand = .*\nargs = \[/, `R14-agent-73: ${script} --json`);
+        assert.doesNotMatch(askTable(script, [...more.filter((arg) => arg === "install"), "--agent", "--scope"]).stderr, /\\x0a/, `R14-agent-70: ${script}: a flag without a value`);
+      }
       // [mcp_servers] as a plain table with other servers is fine: the new table goes after it.
       writeFileSync(projToml, '[mcp_servers]\n\n[mcp_servers.github]\ncommand = "gh"\n');
       installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });
@@ -358,7 +391,9 @@ export async function runMcpSelfTest({
       // No temporary files are left behind.
       assert.deepEqual(readdirSync(join(cxProj, ".codex")).filter((f) => f.endsWith(".tmp")), []);
     }
+  });
 
+  await section("r2+r3", async () => {
     // 4. Round 2 regressions
     const r2Msgs = [];
     const r2Errs = [];
@@ -397,7 +432,9 @@ export async function runMcpSelfTest({
     assert.equal(r3Msgs.length, 0);
     r3Reader("{" + "x".repeat(MAX_FRAME_BYTES + 16));
     assert.equal(r3Errs.length, 2, "Oversized unterminated NDJSON buffer must trigger error");
+  });
 
+  await section("r4", async () => {
     // 6. Round 4 regressions
     assert.equal((await dispatch({ jsonrpc: "2.0", id: 30, method: "tools/call", params: "bad" })).error.code, -32602);
     assert.equal((await dispatch({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "unknown_tool", arguments: {} } })).error.code, -32602);
@@ -413,7 +450,9 @@ export async function runMcpSelfTest({
     writeFileSync(join(atomicDir, ".cursor/mcp.json"), "{ invalid");
     assert.throws(() => installMcpConfig({ agent: "all", scope: "project", cwd: atomicDir }), /Existing MCP config is not valid JSON/);
     assert.deepEqual(JSON.parse(readFileSync(join(atomicDir, ".mcp.json"), "utf8")), { keep: "before" }, "Malformed target #2 must prevent partial overwrite of target #1");
+  });
 
+  await section("r5", async () => {
     // 7. Round 5 regression
     const ndMsgs = [];
     const ndErrs = [];
@@ -424,7 +463,9 @@ export async function runMcpSelfTest({
     ndReader('{"jsonrpc":"2.0","id":40,"method":"ping"}\nfoo: bar\n{"jsonrpc":"2.0","id":41,"method":"ping"}\n');
     assert.equal(ndErrs.length, 1, "Malformed header-like line in NDJSON must emit error immediately");
     assert.deepEqual(ndMsgs.map((m) => m.msg.id), [40, 41], "Subsequent NDJSON frames after malformed colon line must parse");
+  });
 
+  await section("r6", async () => {
     // 8. Round 6 regressions
     const r6HdrMsgs = [];
     const r6HdrErrs = [];
@@ -499,7 +540,9 @@ export async function runMcpSelfTest({
     assert.equal(r8Errs.length, 1);
     assert.match(r8Errs[0], /exceeded 10MB limit/);
     assert.equal(r8Msgs.length, 1);
+  });
 
+  await section("r9+r11", async () => {
     // Round 9 regressions
     const r9MixMsgs = [];
     const r9MixErrs = [];
@@ -563,7 +606,9 @@ export async function runMcpSelfTest({
       if (tc.forbidRe) assert.doesNotMatch(r11FoldErrs[0], tc.forbidRe);
       assert.equal(r11FoldMsgs.length, 0);
     }
+  });
 
+  await section("r13", async () => {
     // R13-A1-01
     const r13Outside = mkdtempSync(join(tmpdir(), "dsaf-mcp-outside-"));
     try {
@@ -585,14 +630,18 @@ export async function runMcpSelfTest({
     } finally {
       rmSync(r13Outside, { recursive: true, force: true });
     }
+  });
 
+  await section("r14", async () => {
     // R14-A1-02/03
     for (const badScope of [false, 0, ["bin"]]) {
       const badAudit = await dispatch({ jsonrpc: "2.0", id: 920, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: scratch, scope: badScope } } });
       assert.equal(badAudit.result.isError, true);
       assert.match(badAudit.result.content[0].text, /Parameter 'scope' must be a string\./);
     }
+  });
 
+  await section("changed-lines", async () => {
     // changedLines (CLI --changed-lines) on dsaf_hook_check and dsaf_audit.
     const clRepo = mkdtempSync(join(tmpdir(), "dsaf-mcp-changed-lines-"));
     try {
@@ -606,11 +655,11 @@ export async function runMcpSelfTest({
       const clHook = await clCall(930, "dsaf_hook_check", { changedLines: "HEAD" });
       assert.notEqual(clHook.isError, true, clHook.content?.[0]?.text);
       const clHookJson = JSON.parse(clHook.content[0].text);
-      assert.deepEqual(clHookJson.active.map((f) => `${f.line}:${f.scope}`), ["1:pre-existing", "2:changed"]);
+      assert.deepEqual(clHookJson.findings.map((f) => `${f.line}:${f.scope}`), ["1:pre-existing", "2:changed"]);
       assert.equal(clHookJson.changedLines.baseRef, "HEAD");
       assert.equal(clHookJson.passed, false, "a finding on a changed line fails the gate");
       const clPlain = JSON.parse((await clCall(931, "dsaf_hook_check", {})).content[0].text);
-      assert.ok(!("changedLines" in clPlain) && clPlain.active.every((f) => !("scope" in f)), "no scope without changedLines");
+      assert.ok(!("changedLines" in clPlain) && clPlain.findings.every((f) => !("scope" in f)), "no scope without changedLines");
       writeFileSync(join(clRepo, "a.css"), ".old:focus { outline: none; }\n.new { color: inherit; }\n");
       const clClean = JSON.parse((await clCall(932, "dsaf_hook_check", { changedLines: "HEAD" })).content[0].text);
       assert.equal(clClean.passed, true, "only a pre-existing finding: the gate passes");
@@ -635,7 +684,9 @@ export async function runMcpSelfTest({
     } finally {
       rmSync(clRepo, { recursive: true, force: true });
     }
+  });
 
+  await section("git-isolation", async () => {
     {
       // Issue 8: every MCP tool that runs git, on repositories whose own config would run commands.
       const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
@@ -662,7 +713,9 @@ export async function runMcpSelfTest({
         assert.deepEqual(fx.markers(), [], `the MCP tools run no repository setting: ${fx.markers()}`);
       }
     }
+  });
 
+  await section("output-dirs", async () => {
     {
       // Issue 9: dsaf_audit never writes its reports where an agent or editor loads instructions or settings from, and
       // never overwrites a reserved file DSAF did not write.
@@ -714,9 +767,11 @@ export async function runMcpSelfTest({
       }
       assert.match(readFileSync(join(od, "dsaf-report/audit-summary.md"), "utf8"), /^# DSAF /);
     }
+  });
 
-    const r14CliCwd = join(scratch, "r14-cli");
-    mkdirSync(r14CliCwd, { recursive: true });
+  const r14CliCwd = join(scratch, "r14-cli");
+  mkdirSync(r14CliCwd, { recursive: true });
+  await section("output-dirs-cli+r15", async () => {
     assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "./examples", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
     assert.equal(existsSync(join(r14CliCwd, ".mcp.json")), false);
     assert.equal(spawnSync(process.execPath, [mcpServerFile, "--dry-run", "--pin"], { cwd: r14CliCwd, input: "", encoding: "utf8" }).status, 2);
@@ -748,7 +803,9 @@ export async function runMcpSelfTest({
       const badCall = await dispatch({ jsonrpc: "2.0", id: 925, method: "tools/call", params: { name: toolName, arguments: badArgs } });
       assert.equal(badCall.result.isError, true, `${toolName} must reject invalid args`);
     }
+  });
 
+  await section("fix-preview-near", async () => {
     // dsaf_fix_preview allowNear: a near token match is listed in manualSkipped by default and planned with
     // allowNear: true; the preview stays read-only either way.
     {
@@ -763,15 +820,43 @@ export async function runMcpSelfTest({
         return JSON.parse(res.result.content[0].text);
       };
       const nearPatches = (plan) => plan.files.flatMap((f) => f.patches).filter((p) => p.ruleId === "dsaf/hardcoded-color");
-      const nearDefault = await previewNear({});
+      const rule = ["hardcoded-color"];
+      assert.equal(nearPatches(await previewNear({ allowNear: true })).length, 0, "a color is replaced only when rule names it");
+      const nearDefault = await previewNear({ rule });
       assert.equal(nearPatches(nearDefault).length, 0, "near match is not planned by default");
       assert.ok(nearDefault.manualSkipped.some((m) => /near match .*--allow-near/.test(m.reason)), "near match is listed with the opt-in");
-      const nearOn = await previewNear({ allowNear: true });
-      assert.equal(nearPatches(nearOn).length, 1, "allowNear: true plans the near match");
-      assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand\) \(near token match\)/);
+      const nearOn = await previewNear({ rule, allowNear: true });
+      assert.equal(nearPatches(nearOn).length, 1, "allowNear: true with rule plans the near match");
+      assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand, #1e4ed9\) \(near token match\)/);
       assert.equal(readFileSync(join(nearDir, "app.css"), "utf8"), nearCss, "dsaf_fix_preview never writes");
+      // R14-tokens-17: `lang`, like `dsaf fix --lang`, plans the missing <html lang>.
+      writeFileSync(join(nearDir, "page.html"), "<!DOCTYPE html>\n<html><head><title>T</title></head><body></body></html>\n");
+      const langPatches = (plan) => plan.files.flatMap((f) => f.patches).filter((p) => p.ruleId === "dsaf/a11y-html-has-lang").map((p) => p.summary);
+      assert.deepEqual(langPatches(await previewNear({})), []);
+      assert.match(langPatches(await previewNear({ lang: "pt-br" })).join("|"), /pt-BR/, "R14-tokens-17");
+      const badLang = await dispatch({ jsonrpc: "2.0", id: 927, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, lang: "not a tag" } } });
+      assert.equal(badLang.result.isError, true, "R14-tokens-17: an invalid tag is refused");
+      // R14-agent-29: a preview scans nothing after the fix, so its dense line does not claim 0 findings are left.
+      const dense = await dispatch({ jsonrpc: "2.0", id: 928, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, format: "dense" } } });
+      assert.match(dense.result.content[0].text, /^FIX\|dryRun=true\|beforeFloor=\d+\|files=\d+$/m, "R14-agent-29");
+      // R14-agent-60: dense names every patch and every finding left to a person, and no planned file is "skipped".
+      writeFileSync(join(nearDir, "bare.html"), "<!doctype html><html><head><title>t</title></head><body><main>x</main></body></html>\n");
+      writeFileSync(join(nearDir, "ring.vue"), '<template><button class="outline-none">x</button></template>\n');
+      const previewArgs = { target: nearDir, profile: "strict" };
+      const asJson = await dispatch({ jsonrpc: "2.0", id: 929, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: previewArgs } });
+      const asDense = await dispatch({ jsonrpc: "2.0", id: 930, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { ...previewArgs, format: "dense" } } });
+      const planJson = JSON.parse(asJson.result.content[0].text);
+      const denseLines = asDense.result.content[0].text.split("\n");
+      assert.ok(planJson.manualSkipped.some((m) => m.ruleId === "dsaf/a11y-html-has-lang") && planJson.files.some((f) => f.patches.length > 0), "R14-agent-60: the sample has both kinds");
+      for (const f of planJson.files) {
+        assert.ok(denseLines.includes(`FP|${f.rel}|patches=${f.patchCount}|skipped=${f.skipped.length}`), `R14-agent-60: ${f.rel}`);
+        for (const p of f.patches) assert.ok(denseLines.includes(`PATCH|${f.rel}|${p.line}|${p.ruleId}|${p.summary}`), `R14-agent-60: patch ${p.ruleId}`);
+      }
+      for (const m of planJson.manualSkipped) assert.ok(denseLines.some((l) => l.startsWith(`MANUAL|${m.file}|${m.line}|${m.ruleId}|`)), `R14-agent-60: manual ${m.ruleId}`);
     }
+  });
 
+  await section("r16+r17", async () => {
     // R16-A1-01/02
     const r16Body = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n';
     for (const smugglePayload of [
@@ -856,7 +941,9 @@ export async function runMcpSelfTest({
     assert.equal(existsSync(join(r18Home, ".claude.json")), false);
     assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r18RegularFile, dryRun: true }), /not a (?:valid )?directory/);
     assert.throws(() => installMcpConfig({ agent: "claude", dir: r18RegularFile, dryRun: true }), /not a (?:valid )?directory/);
+  });
 
+  await section("r19+r21+r22+r23+r24", async () => {
     // R19-R20
     {
       const r19Msgs = [], r19Errs = [];
@@ -1131,7 +1218,9 @@ export async function runMcpSelfTest({
         assert.throws(() => installMcpConfig({ dir: join(r30Dir, "custom-mcp.json"), dryRun: dr }), /symlinked MCP config target/i);
       }
     }
+  });
 
+  await section("batches", async () => {
     // Batch arrays + framing resync + escaping symlinks in dsaf_hook_check/dsaf_tokens
     const emptyBatch = await dispatch([]);
     assert.equal(emptyBatch.error.code, -32600);
@@ -1177,7 +1266,9 @@ export async function runMcpSelfTest({
     } finally {
       process.chdir(prevCwd59);
     }
+  });
 
+  await section("r146", async () => {
     // R146
     const r146Cwd = join(scratch, "r146-flag-mcp");
     mkdirSync(r146Cwd, { recursive: true });
@@ -1186,7 +1277,9 @@ export async function runMcpSelfTest({
       assert.equal(res.status, 2);
       assert.match(res.stderr, /CLI flag/i);
     }
+  });
 
+  await section("wave-4", async () => {
     // Wave 4 + lazy-load proof + stdio E2E
     {
       const w4Dir = join(scratch, "w4-tools");
@@ -1213,8 +1306,8 @@ export async function runMcpSelfTest({
       const mcpSrc = readFileSync(mcpServerFile, "utf8");
       const staticSpecs = [...mcpSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
       assert.ok(
-        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs" || s === "./version.mjs"),
-        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs + ./version.mjs, found: ${staticSpecs.join(", ")}`
+        staticSpecs.every((s) => s.startsWith("node:") || ["./command-manifest.mjs", "./lib/config-files.mjs", "./version.mjs"].includes(s)),
+        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs + ./lib/config-files.mjs + ./version.mjs, found: ${staticSpecs.join(", ")}`
       );
       const lazyProbe = spawnSync(
         process.execPath,
@@ -1252,20 +1345,25 @@ export async function runMcpSelfTest({
         JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
         JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
       ].join("\n") + "\n";
-      const ndRun = spawnSync(process.execPath, [mcpServerFile], { input: ndjsonBatch, encoding: "utf8" });
+      // R14-agent-6: a tool call runs in a worker, so the ping and tools/list sent after it are answered while it runs.
+      const ndRun = spawnSync(process.execPath, [mcpServerFile], { input: ndjsonBatch, encoding: "utf8", cwd: w4Dir });
       assert.equal(ndRun.status, 0);
-      assert.deepEqual(ndRun.stdout.trim().split("\n").map((line) => JSON.parse(line).id), [1, 2, 3, 4]);
+      const ndOut = ndRun.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(ndOut.map((m) => m.id), [1, 3, 4, 2], "R14-agent-6: replies that need no tool are not queued behind a running call");
+      assert.equal(ndOut[3].result.isError, false, ndOut[3].result.content[0].text);
+      assert.equal(ndRun.stderr, "", "R14-agent-6: the tool worker prints nothing");
 
       const clReqs = [
         { jsonrpc: "2.0", id: 11, method: "initialize", params: {} },
         { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "dsaf_ds_manifest", arguments: { target: w4Dir, format: "dense" } } },
         { jsonrpc: "2.0", id: 13, method: "ping" },
       ].map((r) => { const b = JSON.stringify(r); return `Content-Length: ${Buffer.byteLength(b, "utf8")}\r\n\r\n${b}`; }).join("");
-      const clRun = spawnSync(process.execPath, [mcpServerFile], { input: clReqs, encoding: "utf8" });
+      const clRun = spawnSync(process.execPath, [mcpServerFile], { input: clReqs, encoding: "utf8", cwd: w4Dir });
       assert.equal(clRun.status, 0);
-      const clOutIds = [];
-      createFrameReader((m) => clOutIds.push(m.id))(clRun.stdout);
-      assert.deepEqual(clOutIds, [11, 12, 13]);
+      const clOut = [];
+      createFrameReader((m) => clOut.push(m))(clRun.stdout);
+      assert.deepEqual(clOut.map((m) => m.id), [11, 13, 12]);
+      assert.equal(clOut[2].result.isError, false, clOut[2].result.content[0].text);
 
       // Wave 5 + Wave 7 + Wave 8 + R2 + R4 + R8-R12 regressions
       const dmA = join(w4Dir, "A_DESIGN.md"), dmB = join(w4Dir, "B_DESIGN.md");
@@ -1648,7 +1746,9 @@ export async function runMcpSelfTest({
       assert.equal(r20AtReflexJson.waived[0].tier, "reflex");
       assert.equal(r20AtReflexJson.counts.waived, 1);
     }
+  });
 
+  await section("r-07", async () => {
     // R-07: dsaf_tokens vendored demotion updates ciFindings.counts & works with scope
     {
       const vendRepo = join(scratch, "r07-vendored");
@@ -1688,7 +1788,9 @@ export async function runMcpSelfTest({
       assert.ok(r209GatedJson.ciFindings.counts.reflex >= 1, "R2-09: gateVendored:true must keep vendored finding at reflex");
       assert.equal(r209GatedJson.ciFindings.counts.finish, 0, "R2-09: gateVendored:true must not demote vendored finding to finish");
     }
+  });
 
+  await section("r-08", async () => {
     // R-08 & R-31: stdio EPIPE does not crash, and stdin EOF flushes trailing NDJSON or reports truncated Content-Length
     {
       const epipeExitCode = await new Promise((resolveExit, rejectExit) => {
@@ -1715,7 +1817,9 @@ export async function runMcpSelfTest({
       assert.equal(eofTrunc.status, 0);
       assert.match(eofTrunc.stdout, /"-32700"|code":-32700/, "R-31: truncated Content-Length frame on EOF must emit -32700");
     }
+  });
 
+  await section("r-15", async () => {
     // R-15, R-18: dsaf_inspect Windows path handling, ancestor symlink check, and strict parameter validation
     {
       const r15Dir = join(scratch, "r15-inspect");
@@ -1778,7 +1882,9 @@ export async function runMcpSelfTest({
       assert.equal(badUrlRes.result.isError, true);
       assert.match(badUrlRes.result.content[0].text, /'url' must not be empty/);
     }
+  });
 
+  await section("r-16", async () => {
     // R-16: dsaf_design_md_diff preserves per-repo containment roots & emits portable baseFile/headFile
     {
       const rA = join(scratch, "r16-repo-a");
@@ -1816,7 +1922,9 @@ export async function runMcpSelfTest({
       assert.equal(dmDiffJson.baseFile, "sub/DESIGN.md", "R-16: baseFile must be repo-relative");
       assert.equal(dmDiffJson.headFile, "DESIGN.md", "R-16: headFile must be repo-relative");
     }
+  });
 
+  await section("r-17", async () => {
     // R-17: createFrameReader handles many small chunks linearly without O(N^2) Buffer.concat
     {
       const bigChunks = [];
@@ -1829,11 +1937,13 @@ export async function runMcpSelfTest({
       const fastReader = createFrameReader((m) => received.push(m), (e) => { throw e; });
       const t0 = performance.now();
       for (const c of bigChunks) fastReader(c);
-      assert.ok(performance.now() - t0 < 1500, "R-17: ~4000 x 512B chunks must decode in < 1500ms");
+      assert.ok(performance.now() - t0 < budgetMs(1500), "R-17: ~4000 x 512B chunks must decode in < 1500ms");
       assert.equal(received.length, 1);
       assert.equal(received[0].id, 777);
     }
+  });
 
+  await section("r-19", async () => {
     // R-19 & R-30: dsCss empty comma-segment rejected uniformly & assertNoSymlinkSegments checks realRoot
     {
       const r19Dir = join(scratch, "r19-dscss");
@@ -1864,7 +1974,9 @@ export async function runMcpSelfTest({
       assert.equal(r30Res.result.isError, true, "R-30: internal symlink under realRoot must be caught even when target is symlinked workspace root");
       assert.match(r30Res.result.content[0].text, /symlink/i);
     }
+  });
 
+  await section("r2-02", async () => {
     // R2-02: resolveMcpGatePolicy syncs customRules for loadWaivers across all 6 gate-policy tools and isolates repos
     {
       const r202A = join(scratch, "r202-repo-a");
@@ -1930,7 +2042,9 @@ export async function runMcpSelfTest({
       assert.equal(resB.result.isError, true, "R2-02: repoB without customRules must not accept repoA's stale custom/no-red-color");
       assert.match(resB.result.content[0].text, /unknown rule id "custom\/no-red-color"/i);
     }
+  });
 
+  await section("r2-11", async () => {
     // R2-11 & R2-17: installMcpConfig validates npx-prefix dir in dryRun and CLI install escapes control chars
     {
       const r211NpxDir = join(scratch, "_npx", "pkg", "bin");
@@ -1976,7 +2090,9 @@ export async function runMcpSelfTest({
       const r316Ok = installMcpConfig({ agent: "claude", scope: "user", home: r316RealHome, dryRun: true, dsafBin: r211NpxBin });
       assert.equal(r316Ok[0].launch, "npx-prefix", "R3-16 control: real .dsaf/npx directory must succeed");
     }
+  });
 
+  await section("r3-05", async () => {
     // R3-05, R3-06, R3-07: scoped root customRules waiver merge, scoped configPath containment/locks, and dsaf_doctor malformed waivers
     {
       // R3-05
@@ -2088,7 +2204,9 @@ export async function runMcpSelfTest({
       });
       assert.equal(r307TokRes.result.isError, true, "R3-07 control: non-doctor tools must still fail on malformed waivers");
     }
+  });
 
+  await section("r5-18", async () => {
     // R5-18: UTF-8 BOM JSON support in dsaf_figma_diff (figma/runtime) and findStaleMcpConfigs
     {
       const r518Dir = join(scratch, "r518-bom-mcp");
@@ -2195,7 +2313,9 @@ export async function runMcpSelfTest({
         "R9-12 control: installMcpConfig rejects binary .mcp.json cleanly"
       );
     }
+  });
 
+  await section("r6-01", async () => {
     // R6-01: resolveMcpGatePolicy uses collectWaiverCustomRules for monorepo root + scoped subpackage customRules
     {
       const r601Repo = join(scratch, "r601-monorepo");
@@ -2272,7 +2392,9 @@ export async function runMcpSelfTest({
       assert.equal(unknownCtrl.result.isError, true, "R6-01 control: unknown custom rule must still reject");
       assert.match(unknownCtrl.result.content[0].text, /unknown rule id "custom\/unknown-r601"/i);
     }
+  });
 
+  await section("r6-19", async () => {
     // R6-19: createFrameReader strips UTF-8 BOM from Content-Length bodies and handles >16KB chunked BOM-prefixed NDJSON
     {
       const bomMsgs = [];
@@ -2354,7 +2476,9 @@ export async function runMcpSelfTest({
       assert.equal(r717BadErrs.length, 1, "R7-17 control: BOM before non-Content-Length header must still reject");
       assert.match(r717BadErrs[0].err.message, /Missing Content-Length header/);
     }
+  });
 
+  await section("r11-09", async () => {
     // R11-09: TOML parseValue depth guard prevents RangeError stack overflow on deeply nested arrays/inline tables
     {
       const { CodexTomlError, locateMcpServerTable, upsertMcpServerEntry } = await import("./mcp-server.mjs");
@@ -2412,10 +2536,514 @@ export async function runMcpSelfTest({
       assert.match(updatedToml, /^nested = \[\[1, 2\], \[3, 4\]\]/);
       assert.match(updatedToml, new RegExp(`@cyberskill/dsaf@${MCP_SERVER_VERSION.replaceAll(".", "\\.")}`));
     }
+  });
 
-    console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+  await section("r14-agent-1", async () => {
+    // R14-agent-1: every path a tool call names must lie inside a workspace root (symlinks resolved).
+    {
+      const rootsBase = mkdtempSync(join(tmpdir(), "dsaf-mcp-roots-"));
+      const savedRootsEnv = process.env.DSAF_MCP_ROOTS;
+      delete process.env.DSAF_MCP_ROOTS;
+      try {
+        const proj = join(rootsBase, "proj");
+        const other = join(rootsBase, "other");
+        const home = join(rootsBase, "home");
+        for (const d of [join(proj, "src"), other, join(home, "code/app/.git"), join(home, "code/app/src"), join(home, ".cfg/repo/.git"), join(home, "loose")]) mkdirSync(d, { recursive: true });
+        writeFileSync(join(proj, "src/a.css"), ".a:focus { outline: none; }\n");
+        writeFileSync(join(proj, "tokens.json"), JSON.stringify({ color: { ink: { $value: "#111111", $type: "color" } } }));
+        writeFileSync(join(other, "secret.json"), JSON.stringify({ color: { secret: { $value: "#123456", $type: "color" } } }));
+        writeFileSync(join(home, "code/app/src/a.css"), ".a { color: red; }\n");
+        symlinkSync(other, join(proj, "link"));
+        const call = async (d, name, args) => (await d({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).result;
+        const projRoots = resolveMcpRoots({ env: {}, cwd: proj, home });
+        assert.deepEqual(projRoots, { roots: [canonPathSimple(proj)], source: "cwd" }, "R14-agent-1: the start directory is the root");
+        const rooted = createMcpDispatcher({ roots: projRoots });
+        assert.equal((await call(rooted, "dsaf_recon", { target: proj })).isError, false, "R14-agent-1: the root itself is allowed");
+        assert.equal((await call(rooted, "dsaf_hook_check", { target: join(proj, "src/a.css") })).isError, false, "R14-agent-1: a file inside the root is allowed");
+        const secret = join(other, "secret.json");
+        const outside = [
+          ["dsaf_recon", { target: other }, "target"],
+          ["dsaf_recon", { target: join(proj, "..", "other") }, "target"],
+          ["dsaf_recon", { target: join(proj, "link") }, "target"],
+          ["dsaf_ds_manifest", { target: rootsBase }, "target"],
+          ["dsaf_classify_diff", { target: other }, "target"],
+          ["dsaf_inspect", { target: join(other, "page.html") }, "target"],
+          ["dsaf_figma_diff", { tokens: secret, figma: secret }, "tokens"],
+          ["dsaf_figma_diff", { tokens: join(proj, "tokens.json"), figma: secret }, "figma"],
+          ["dsaf_figma_diff", { tokens: join(proj, "tokens.json"), runtime: secret }, "runtime"],
+          ["dsaf_figma_diff", { tokens: join(proj, "tokens.json"), figma: join(proj, "tokens.json"), codeConnect: other }, "codeConnect"],
+          ["dsaf_hook_check", { target: proj, dsCss: [join(other, "ds.css")] }, "dsCss"],
+          ["dsaf_hook_check", { target: proj, configPath: join(other, "dsaf.config.json") }, "configPath"],
+          ["dsaf_tokens", { target: proj, scope: "../other" }, "scope"],
+          ["dsaf_audit", { target: proj, outDir: other }, "outDir"],
+          ["dsaf_audit", { target: proj, outDir: "link/out" }, "outDir"],
+          ["dsaf_audit", { target: proj, figmaPath: secret }, "figmaPath"],
+          ["dsaf_audit", { target: proj, designMdPath: join(other, "DESIGN.md") }, "designMdPath"],
+          ["dsaf_audit", { target: proj, findingBaselinePath: secret }, "findingBaselinePath"],
+          ["dsaf_personas", { target: proj, customPath: secret }, "customPath"],
+          ["dsaf_design_md", { target: proj, rootDir: other }, "rootDir"],
+          ["dsaf_design_md_diff", { base: join(other, "A.md"), head: join(proj, "B.md") }, "base"],
+          ["dsaf_design_md_diff", { base: join(proj, "A.md"), head: join(other, "B.md") }, "head"],
+          ["dsaf_rules_for", { target: proj, paths: ["../other/a.css"] }, "paths"],
+        ];
+        for (const [name, args, label] of outside) {
+          const res = await call(rooted, name, args);
+          const text = res.content[0].text;
+          assert.equal(res.isError, true, `R14-agent-1: ${name} must refuse '${label}' outside the root: ${text.slice(0, 200)}`);
+          assert.ok(text.startsWith(`Parameter '${label}' is outside the workspace root (${canonPathSimple(proj)})`), `R14-agent-1: ${name} '${label}' names the root: ${text.slice(0, 200)}`);
+          assert.match(text, /Set DSAF_MCP_ROOTS/, "R14-agent-1: the refusal names the override");
+          assert.equal(text.includes("123456"), false, "R14-agent-1: nothing from the outside file is returned");
+        }
+        assert.equal(existsSync(join(other, "audit-summary.json")), false, "R14-agent-1: nothing was written outside the root");
+        // A URL, a `cdp` tab filter and a `sample` are not paths.
+        for (const args of [{ sample: { found: false } }, { target: "https://example.com/", sample: { found: false } }, { target: "http://169.254.169.254/" }]) {
+          assert.doesNotMatch((await call(rooted, "dsaf_inspect", args)).content[0].text, /workspace root/, "R14-agent-1: dsaf_inspect non-path targets are not path-checked");
+        }
+
+        // DSAF_MCP_ROOTS beats the client's roots, which beat the start directory.
+        const envRoots = resolveMcpRoots({ env: { DSAF_MCP_ROOTS: [other, " ", proj].join(delimiter) }, cwd: home, home, clientRoots: [home] });
+        assert.deepEqual(envRoots, { roots: [canonPathSimple(other), canonPathSimple(proj)], source: "env" });
+        assert.equal((await call(createMcpDispatcher({ roots: envRoots }), "dsaf_recon", { target: other })).isError, false);
+        assert.deepEqual(resolveMcpRoots({ env: {}, cwd: proj, home, clientRoots: [other] }), { roots: [canonPathSimple(other)], source: "client" });
+        assert.deepEqual(clientRootDirs({ roots: [{ uri: pathToFileURL(proj).href, name: "p" }, { uri: "https://example.com/x" }, { uri: 7 }, null] }), [proj], "R14-agent-1: only local file roots count");
+        assert.deepEqual(clientRootDirs(null), []);
+
+        // Started in the home directory or the filesystem root (desktop clients): that directory is not a root. Only git
+        // repositories below home, under no hidden directory, can be read.
+        for (const cwd of [home, parse(home).root]) {
+          const info = resolveMcpRoots({ env: {}, cwd, home });
+          assert.equal(info.source, "home-repos", `R14-agent-1: ${cwd} is not a workspace root`);
+          assert.deepEqual(info.roots, []);
+          const loose = createMcpDispatcher({ roots: info });
+          assert.equal((await call(loose, "dsaf_recon", { target: join(home, "code/app") })).isError, false, "R14-agent-1: a git repository below home is allowed");
+          assert.equal((await call(loose, "dsaf_hook_check", { target: join(home, "code/app/src/a.css") })).isError, false);
+          for (const target of [home, join(home, "loose"), join(home, ".cfg/repo"), join(home, "code"), other, parse(home).root]) {
+            const res = await call(loose, "dsaf_recon", { target });
+            assert.equal(res.isError, true, `R14-agent-1: ${target} must be refused when the server has no project to anchor on`);
+            assert.match(res.content[0].text, /only paths inside a git repository below the home directory .* Set DSAF_MCP_ROOTS/);
+          }
+        }
+        assert.equal(resolveMcpRoots({ env: {}, cwd: parse(home).root, home: "" }).home, "", "R14-agent-1: no home directory, nothing allowed");
+
+        // The client's roots arrive through `roots/list`, asked for once the client is initialized and again when they change.
+        const sent = [];
+        const viaClient = createMcpDispatcher({ send: (m) => sent.push(m) });
+        await viaClient({ jsonrpc: "2.0", id: 1, method: "initialize", params: { capabilities: { roots: { listChanged: true } } } });
+        assert.equal(await viaClient({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
+        assert.deepEqual(sent.map((m) => m.method), ["roots/list"], "R14-agent-1: a client that lists roots is asked for them");
+        const pendingCall = call(viaClient, "dsaf_recon", { target: proj });
+        assert.equal(await viaClient({ jsonrpc: "2.0", id: sent[0].id, result: { roots: [{ uri: pathToFileURL(proj).href }] } }), null, "R14-agent-1: the client's answer gets no reply");
+        assert.equal((await pendingCall).isError, false, "R14-agent-1: a call waits for the roots and is allowed inside them");
+        assert.match((await call(viaClient, "dsaf_recon", { target: other })).content[0].text, /outside the workspace root/);
+        await viaClient({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+        assert.equal(sent.length, 2);
+        await viaClient({ jsonrpc: "2.0", id: sent[1].id, result: { roots: [{ uri: pathToFileURL(other).href }] } });
+        assert.equal((await call(viaClient, "dsaf_recon", { target: other })).isError, false, "R14-agent-1: changed roots apply");
+        assert.equal((await call(viaClient, "dsaf_recon", { target: proj })).isError, true);
+        // A client that answers after the wait (2 s) is still heard; a call cancelled while it waits never runs.
+        await viaClient({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+        const waiting = viaClient({ jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: other } } });
+        await viaClient({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 77 } });
+        assert.equal(await waiting, null, "R14-agent-6: a call cancelled while it waits for the roots gets no reply");
+        await viaClient({ jsonrpc: "2.0", id: sent[2].id, result: { roots: [{ uri: pathToFileURL(proj).href }] } });
+        assert.equal((await call(viaClient, "dsaf_recon", { target: proj })).isError, false, "R14-agent-1: a late roots answer applies");
+        const noRootsClient = [];
+        const plain = createMcpDispatcher({ send: (m) => noRootsClient.push(m) });
+        await plain({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+        await plain({ jsonrpc: "2.0", method: "notifications/initialized" });
+        assert.deepEqual(noRootsClient, [], "R14-agent-1: a client without the roots capability is not asked");
+
+        // R14-agent-9: a response object from the client is consumed, never answered with an error.
+        assert.equal(await dispatch({ jsonrpc: "2.0", id: 9001, result: {} }), null, "R14-agent-9: a client response gets no reply");
+        assert.equal(await dispatch({ jsonrpc: "2.0", id: "x", error: { code: -32601, message: "no roots" } }), null);
+        assert.equal((await dispatch({ jsonrpc: "2.0", id: 9002 })).error.code, -32600, "R14-agent-9 control: a message that is neither request nor response is still invalid");
+
+        // R14-agent-9: an argument the tool does not know is reported, not silently dropped.
+        const withUnknown = await call(rooted, "dsaf_recon", { target: proj, scop: "src", format: "json" });
+        assert.equal(withUnknown.isError, false);
+        assert.equal(JSON.parse(withUnknown.content[0].text).schema, "dsaf-recon/1", "R14-agent-9: the result is still the first content item");
+        assert.match(withUnknown.content[1].text, /^Note: dsaf_recon ignored unknown argument\(s\): scop\. It takes: target, /);
+        assert.equal((await call(rooted, "dsaf_tokens", { target: proj, format: "json", maxFindings: 5 })).content.length, 1, "R14-agent-9 control: known arguments add no note");
+      } finally {
+        if (savedRootsEnv !== undefined) process.env.DSAF_MCP_ROOTS = savedRootsEnv;
+        rmSync(rootsBase, { recursive: true, force: true });
+      }
+    }
+  });
+
+  await section("r14-agent-9", async () => {
+    // R14-agent-9: NDJSON lines after a rejected Content-Length header are served again. The line right after the header is
+    // its body and stays dropped, and so does everything after a body that is not one whole message.
+    {
+      const pingLine = (id) => `${JSON.stringify({ jsonrpc: "2.0", id, method: "ping" })}\n`;
+      for (const [chunks, ids] of [
+        [[`Content-Length: abc\r\n\r\n${pingLine(1)}${pingLine(2)}${pingLine(3)}`], [2, 3]],
+        [[pingLine(0), "Content-Length: abc\r\n\r\n", pingLine(1), pingLine(2)], [0, 2]],
+        [[`Content-Length: abc\r\n\r\n{\n${pingLine(1)}}\n${pingLine(2)}`], []],
+        [[`Content-Length: abc\r\n\r\n${pingLine(1)}`, formatMcpResponse({ jsonrpc: "2.0", id: 4, method: "ping" }, "content-length")], [4]],
+      ]) {
+        const got = [], errs = [];
+        const rd = createFrameReader((m) => got.push(m.id), (e) => errs.push(e.message));
+        for (const c of chunks) rd(c);
+        assert.deepEqual(got, ids, `R14-agent-9: ${JSON.stringify(chunks)}`);
+        assert.deepEqual(errs, ["Invalid Content-Length: abc"]);
+      }
+      // R14-agent-17: stdout carries JSON-RPC only. What the server process or the tool worker prints goes to stderr, and no
+      // child process a tool starts may inherit stdout. The preload runs in the server and the tool worker; it prints at defined
+      // moments, not from a timer that may fire before the server is loaded, and notes in a file that it did. Whether the
+      // text arrives on stderr is not checked: a thread's output, or output at exit, may be lost there.
+      const strayDir = mkdtempSync(join(tmpdir(), "dsaf-mcp-stray-"));
+      const strayProj = join(strayDir, "proj");
+      try {
+        const git = (...a) => assert.equal(spawnSync("git", ["-C", strayProj, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...a]).status, 0);
+        mkdirSync(strayProj);
+        writeFileSync(join(strayProj, "a.html"), "<h1>x</h1>\n");
+        git("init", "-q");
+        git("add", ".");
+        git("commit", "-qm", "x");
+        const preload = join(strayDir, "stray.mjs");
+        writeFileSync(
+          preload,
+          `import cp from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { basename } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { isMainThread, workerData } from "node:worker_threads";
+const note = (text) => appendFileSync(process.env.STRAY_LOG, text + "\\n");
+const print = (at) => {
+  console.log("stray-console-" + at);
+  process.stdout.write("stray-write-" + at + "\\n");
+  note("printed " + at);
+};
+if (isMainThread) process.on("exit", () => print("server-exit"));
+if (workerData?.dsafMcpToolWorker) {
+  print("load");
+  for (const name of ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"]) {
+    const real = cp[name];
+    cp[name] = (...args) => {
+      const stdio = args.findLast((a) => a && typeof a === "object" && !Array.isArray(a))?.stdio ?? "pipe";
+      const script = [args[0], ...(Array.isArray(args[1]) ? args[1] : [])].find((a) => /\\.mjs$/.test(a) && !a.includes("parent-watch")) ?? args[0];
+      note("child " + basename(script) + " stdout=" + String(Array.isArray(stdio) ? stdio[1] : stdio));
+      print("call");
+      return real(...args);
+    };
   }
+  syncBuiltinESMExports();
+}
+`
+        );
+        const calls = [["dsaf_hook_check", { target: ".", changedLines: "HEAD" }], ["dsaf_classify_diff", { target: "." }], ["dsaf_doctor", { target: "." }], ["dsaf_inspect", { target: "a.html" }]];
+        const strayLog = join(strayDir, "stray.log");
+        const strayRun = spawnSync(process.execPath, [mcpServerFile], {
+          cwd: strayProj,
+          input: calls.map(([name, args], id) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })).join("\n") + `\n${pingLine(9)}`,
+          encoding: "utf8",
+          // The version lookup of dsaf_doctor runs, against a port nobody listens on.
+          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --import ${pathToFileURL(preload).href}`, STRAY_LOG: strayLog, HOME: join(strayDir, "home"), USERPROFILE: join(strayDir, "home"), CI: "", DSAF_OFFLINE: "", DSAF_NO_UPDATE_CHECK: "", npm_config_registry: "http://127.0.0.1:9" },
+        });
+        assert.deepEqual(strayRun.stdout.trim().split("\n").map((l) => JSON.parse(l).id).sort(), [0, 1, 2, 3, 9], "R14-agent-17: stdout carries JSON-RPC only");
+        const strayText = readFileSync(strayLog, "utf8");
+        for (const at of ["load", "call", "server-exit"]) assert.ok(strayText.includes(`printed ${at}\n`), `R14-agent-17: ${at} is covered: ${strayText}`);
+        const children = [...strayText.matchAll(/^child (\S+) stdout=(\S+)$/gm)];
+        assert.deepEqual([...new Set(children.map((m) => m[2]))], ["pipe"], "R14-agent-17: no child of a tool inherits stdout");
+        for (const name of [/^git/, /^update-check\.mjs$/, /^audit-runtime\.mjs$/]) assert.ok(children.some((m) => name.test(m[1])), `R14-agent-17: ${name} is covered: ${children.map((m) => m[1])}`);
+      } finally {
+        rmSync(strayDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  await section("r14-agent-28", async () => {
+    // R14-agent-28: a server that is ended takes the child process of a running tool with it: the browser run of dsaf_inspect
+    // and the version lookup of dsaf_doctor. The preload keeps each child from ending by itself. HOLD_START: it also stops the
+    // child, before anything of DSAF runs in it, until the server is gone.
+    const dir = mkdtempSync(join(tmpdir(), "dsaf-mcp-orphan-"));
+    try {
+      writeFileSync(join(dir, "a.html"), "<h1>x</h1>\n");
+      const preload = join(dir, "hold.mjs");
+      writeFileSync(
+        preload,
+        `import { writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { isMainThread } from "node:worker_threads";
+if (isMainThread && /^(?:audit-runtime|update-check)\\.mjs$/.test(basename(process.argv[1] ?? ""))) {
+  const { exit } = process;
+  process.exit = (code) => (code === 143 ? exit.call(process, code) : undefined);
+  setInterval(() => {}, 1000);
+  const parent = process.ppid;
+  writeFileSync(process.env.HOLD_LOG, String(process.pid));
+  const hasParent = () => {
+    try {
+      return process.ppid === parent && process.kill(parent, 0);
+    } catch {
+      return false;
+    }
+  };
+  while (process.env.HOLD_START && hasParent()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+}
+`
+      );
+      const alive = (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const until = async (check, what) => {
+        for (const end = Date.now() + budgetMs(30_000); !check(); await new Promise((r) => setTimeout(r, 50))) assert.ok(Date.now() < end, what);
+      };
+      for (const [name, args, signal, start = ""] of [["dsaf_inspect", { target: "a.html" }, "SIGTERM"], ["dsaf_inspect", { target: "a.html" }, "SIGKILL"], ["dsaf_doctor", { target: "." }, "SIGTERM"], ["dsaf_inspect", { target: "a.html" }, "SIGTERM", "1"]]) {
+        const log = join(dir, `${name}-${signal}${start}`);
+        const server = spawn(process.execPath, [mcpServerFile], {
+          cwd: dir,
+          stdio: ["pipe", "ignore", "ignore"],
+          env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --import ${pathToFileURL(preload).href}`, HOLD_LOG: log, HOLD_START: start, DSAF_MCP_ROOTS: dir, HOME: join(dir, "home"), USERPROFILE: join(dir, "home"), CI: "", DSAF_OFFLINE: "", DSAF_NO_UPDATE_CHECK: "", npm_config_registry: "http://127.0.0.1:9" },
+        });
+        server.stdin.on("error", () => {});
+        server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
+        try {
+          await until(() => existsSync(log) && readFileSync(log, "utf8") !== "", `R14-agent-28: ${name} starts its child`);
+        } finally {
+          server.kill(signal);
+        }
+        const pid = Number(readFileSync(log, "utf8"));
+        await until(() => !alive(pid), `R14-agent-28: ${name} ${signal}${start && " while the child starts"}: process ${pid} outlives the server`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await section("r14-agent-5", async () => {
+    // R14-agent-5: an existing entry keeps what the user added; only command and args are DSAF's.
+    {
+      const mergeHome = mkdtempSync(join(tmpdir(), "dsaf-mcp-merge-"));
+      try {
+        const cfgFile = join(mergeHome, ".claude.json");
+        const install = () => installMcpConfig({ agent: "claude", scope: "user", home: mergeHome, dsafBin: mcpServerFile, tmpRoots: [] })[0];
+        const dsaf = { type: "stdio", command: "old", args: ["x"], env: { DSAF_MCP_ROOTS: "/work" }, disabled: true };
+        writeFileSync(cfgFile, JSON.stringify({ numStartups: 7, mcpServers: { other: { command: "o" }, dsaf } }));
+        assert.equal("unchanged" in install(), false);
+        const merged = JSON.parse(readFileSync(cfgFile, "utf8"));
+        assert.deepEqual(merged, { numStartups: 7, mcpServers: { other: { command: "o" }, dsaf: { ...dsaf, command: "node", args: [mcpServerFile, "mcp"] } } });
+        // An entry that is already right: the file is not rewritten.
+        writeFileSync(cfgFile, JSON.stringify(merged));
+        assert.equal(install().unchanged, true);
+        assert.equal(readFileSync(cfgFile, "utf8"), JSON.stringify(merged), "R14-agent-5: an up-to-date config keeps its bytes");
+
+        // R14-agent-9: a client that writes the file between DSAF's read and its rename does not lose that write. The
+        // client is played by the first JSON.stringify call that serialises DSAF's merged config.
+        const stringify = JSON.stringify;
+        const withClientWrites = (times, fn) => {
+          let n = 0;
+          JSON.stringify = (v, ...rest) => {
+            const out = stringify(v, ...rest);
+            if (rest[1] === "  " && v?.mcpServers && n < times) writeFileSync(cfgFile, stringify({ numStartups: 100 + ++n, mcpServers: { added: { command: "a" } } }));
+            return out;
+          };
+          try {
+            return fn();
+          } finally {
+            JSON.stringify = stringify;
+          }
+        };
+        writeFileSync(cfgFile, "{}");
+        withClientWrites(2, install);
+        const raced = JSON.parse(readFileSync(cfgFile, "utf8"));
+        assert.equal(raced.numStartups, 102, "R14-agent-9: the client's last write survives");
+        assert.deepEqual(Object.keys(raced.mcpServers), ["added", "dsaf"]);
+        writeFileSync(cfgFile, "{}");
+        assert.throws(() => withClientWrites(99, install), /keeps changing while DSAF updates it/);
+        assert.equal(readFileSync(cfgFile, "utf8").includes("dsaf"), false, "R14-agent-9: a file that never settles is left to the client");
+        assert.deepEqual(readdirSync(mergeHome), [".claude.json"], "no temporary file is left behind");
+      } finally {
+        rmSync(mergeHome, { recursive: true, force: true });
+      }
+    }
+  });
+
+  await section("r14-agent-4", async () => {
+    // R14-agent-4: results are sized for a model's context.
+    {
+      const sizeDir = mkdtempSync(join(tmpdir(), "dsaf-mcp-size-"));
+      try {
+        writeFileSync(join(sizeDir, "many.css"), Array.from({ length: 60 }, (_, i) => `.c${i}:focus { outline: none; }`).join("\n") + "\n");
+        const sizeCall = async (name, args) => (await dispatch({ jsonrpc: "2.0", id: 9100, method: "tools/call", params: { name, arguments: { target: sizeDir, ...args } } })).result;
+        const dflt = await sizeCall("dsaf_hook_check", {});
+        const dfltText = dflt.content[0].text;
+        const dfltJson = JSON.parse(dfltText);
+        assert.equal(dfltText, JSON.stringify(dfltJson), "R14-agent-4: JSON results are compact");
+        assert.equal("active" in dfltJson, false, "R14-agent-4: dsaf_hook_check returns one list of findings, not two copies");
+        assert.equal(dfltJson.findings.length, 50, "R14-agent-4: 50 findings by default");
+        assert.deepEqual(dfltJson.truncated, { total: 60, included: 50, lists: { findings: { total: 60, included: 50 } } });
+        assert.equal(dfltJson.counts.floor, 60, "R14-agent-4: counts cover every finding");
+        assert.equal(dfltJson.passed, false);
+        assert.equal(JSON.parse((await sizeCall("dsaf_hook_check", { maxFindings: 3 })).content[0].text).findings.length, 3);
+        const all = JSON.parse((await sizeCall("dsaf_hook_check", { maxFindings: 0 })).content[0].text);
+        assert.equal(all.findings.length, 60, "R14-agent-4: maxFindings 0 lifts the limit");
+        assert.equal("truncated" in all, false);
+        for (const bad of [-1, 1.5, "10"]) {
+          const res = await sizeCall("dsaf_hook_check", { maxFindings: bad });
+          assert.equal(res.isError, true);
+          assert.match(res.content[0].text, /'maxFindings' must be a non-negative integer/);
+        }
+        const dense = (await sizeCall("dsaf_hook_check", { format: "dense", maxFindings: 4 })).content[0].text;
+        assert.equal(dense.split("\n").filter((l) => l.startsWith("floor|")).length, 4);
+        assert.match(dense, /^DSAF v[^|]+\|dsaf-hook\/1\|FAIL\|floor=60\|/, "R14-agent-4: the dense header keeps the full counts");
+        assert.match(dense, /\nTRUNCATED\|findings\|included=4\|total=60\n$/);
+        // Floor first when a list of findings is cut; any other long list keeps its order; short lists are left alone.
+        const mixed = shapeMcpResult({ ciFindings: ["finish", "reflex", "floor", "reflex", "floor"].map((tier, i) => ({ ruleId: `dsaf/r${i}`, tier })), names: ["b", "a", "c"], few: [{ ruleId: "dsaf/x", tier: "finish" }] }, 2);
+        assert.deepEqual(mixed.ciFindings.map((f) => f.ruleId), ["dsaf/r2", "dsaf/r4"]);
+        assert.deepEqual(mixed.names, ["b", "a"]);
+        assert.equal(mixed.few.length, 1);
+        assert.deepEqual(mixed.truncated, { total: 8, included: 4, lists: { ciFindings: { total: 5, included: 2 }, names: { total: 3, included: 2 } } });
+        // The rules that apply to a path are a contract, not a list of findings: never cut.
+        const rulesRes = JSON.parse((await sizeCall("dsaf_rules_for", { paths: ["many.css", "a.tsx"] })).content[0].text);
+        assert.ok(rulesRes.applicableRules.length > 50 && !("truncated" in rulesRes), `R14-agent-4: dsaf_rules_for lists every rule (${rulesRes.applicableRules.length})`);
+        // R14-agent-14: DSAF's own rule help is whole, however long; a finding that quotes it too.
+        const { RULE_CATALOG } = await import("./ci-report.mjs");
+        for (const rule of rulesRes.applicableRules) assert.equal(rule.help, RULE_CATALOG[rule.id].help, `R14-agent-14: ${rule.id}`);
+        assert.ok(rulesRes.applicableRules.some((rule) => rule.help.length > 500), "R14-agent-14: the case is covered");
+        // R14-agent-14: a list inside a list is reported under the name of the outer list.
+        assert.deepEqual(shapeMcpResult({ clusters: [["a", "b", "c"], ["d", "e", "f"], ["g"]], b: [{ in: [1, 2, 3] }] }, 2).truncated, {
+          total: 12,
+          included: 8,
+          lists: { clusters: { total: 9, included: 6 }, in: { total: 3, included: 2 } },
+        });
+        // Text taken from an audited file cannot flood the reply.
+        const long = "x".repeat(10_500);
+        writeFileSync(join(sizeDir, "DESIGN.md"), `---\nname: "${long}"\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n---\n# Spec\n`);
+        const dm = await sizeCall("dsaf_design_md", {});
+        assert.ok(dm.content[0].text.includes(`${"x".repeat(500)}… [10000 more characters]`), "R14-agent-4: a long string from a file is cut and says by how much");
+        assert.equal(dm.content[0].text.includes("x".repeat(501)), false);
+        assert.equal(shapeMcpResult({ doc: long }, 50, { capStrings: false }).doc, long, "R14-agent-4: an export document is returned whole");
+      } finally {
+        rmSync(sizeDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  await section("r14-agent-19", () => {
+    // R14-agent-19: a client config keeps its layout, and a number that JavaScript cannot hold is not changed.
+    const home = mkdtempSync(join(tmpdir(), "dsaf-mcp-layout-"));
+    try {
+      const file = join(home, ".claude.json");
+      const install = (agent) => installMcpConfig({ agent, scope: "user", home, packageTag: "2026.1.1", tmpRoots: [] });
+      writeFileSync(file, '\uFEFF{\n\t"n": 1,\n\t"list": [\n\t\t1\n\t]\n}');
+      install("claude");
+      const text = readFileSync(file, "utf8");
+      assert.ok(text.startsWith('\uFEFF{\n\t"n": 1,\n\t"list": [\n\t\t1\n\t],\n\t"mcpServers": {\n\t\t"dsaf"') && text.endsWith("\n\t}\n}"), `R14-agent-19: ${JSON.stringify(text)}`);
+      const big = '{\n\t"n": 12345678901234567890\n}\n';
+      writeFileSync(file, big);
+      assert.throws(() => install("claude"), /12345678901234567890/);
+      assert.equal(readFileSync(file, "utf8"), big, "the file stays");
+      mkdirSync(join(home, ".codex"));
+      writeFileSync(join(home, ".codex/config.toml"), "\uFEFFn = 12345678901234567890\n");
+      install("codex");
+      assert.ok(readFileSync(join(home, ".codex/config.toml"), "utf8").startsWith("\uFEFFn = 12345678901234567890\n"), "R14-agent-19: a byte order mark stays in TOML too");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  await section("r14-agent-6", async () => {
+    // R14-agent-6: tool calls run in a worker that the server can stop.
+    {
+      const workDir = mkdtempSync(join(tmpdir(), "dsaf-mcp-worker-"));
+      const runner = createToolWorkerRunner();
+      const hasty = createToolWorkerRunner({ timeoutMs: 1 });
+      try {
+        writeFileSync(join(workDir, "a.css"), ".a:focus { outline: none; }\n");
+        const first = runner.run("dsaf_hook_check", { target: workDir }, null);
+        const queued = runner.run("dsaf_recon", { target: workDir }, null);
+        assert.equal(runner.load(), 2);
+        queued.cancel();
+        assert.equal(await queued.promise, null, "R14-agent-6: a cancelled call that was waiting gets no reply");
+        const firstOut = await first.promise;
+        assert.equal(firstOut.isError, false, firstOut.text);
+        assert.equal(JSON.parse(firstOut.text).counts.floor, 1, "R14-agent-6: the worker returns the same result as an in-thread call");
+        const running = runner.run("dsaf_audit", { target: workDir }, null);
+        running.cancel();
+        assert.equal(await running.promise, null, "R14-agent-6: a cancelled running call is stopped and gets no reply");
+        const afterCancel = await runner.run("dsaf_recon", { target: workDir }, null).promise;
+        assert.equal(afterCancel.isError, false, `R14-agent-6: the next call runs in a fresh worker: ${afterCancel.text}`);
+        const refused = await runner.run("dsaf_recon", { target: workDir }, resolveMcpRoots({ env: {}, cwd: join(workDir, "nowhere"), home: "" })).promise;
+        assert.match(refused.text, /outside the workspace root/, "R14-agent-6: the workspace root is enforced inside the worker");
+        const late = await hasty.run("dsaf_audit", { target: workDir }, null).promise;
+        assert.equal(late.isError, true);
+        assert.match(late.text, /^dsaf_audit was stopped after 1 ms\..*DSAF_MCP_CALL_TIMEOUT_MS/, "R14-agent-6: a call past its deadline is stopped and says so");
+        assert.equal(hasty.load(), 0);
+        // notifications/cancelled reaches the running call through the dispatcher.
+        const cancelling = createMcpDispatcher({ roots: null, runTool: runner.run });
+        const doomed = cancelling({ jsonrpc: "2.0", id: "call-7", method: "tools/call", params: { name: "dsaf_audit", arguments: { target: workDir } } });
+        assert.deepEqual(await cancelling({ jsonrpc: "2.0", id: 8, method: "ping" }), { jsonrpc: "2.0", id: 8, result: {} }, "R14-agent-6: ping is answered while a call runs");
+        assert.equal(await cancelling({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "call-7", reason: "user" } }), null);
+        assert.equal(await doomed, null, "R14-agent-6: notifications/cancelled stops the call and no reply is sent");
+        assert.equal(await cancelling({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "unknown" } }), null, "R14-agent-6: cancelling an unknown call is a no-op");
+
+        // R14-agent-13: setTimeout fires at once above 2^31 - 1, so the limit is capped; 0 means none; the rest is refused at start.
+        const limit = (v) => mcpCallTimeoutMs({ DSAF_MCP_CALL_TIMEOUT_MS: v });
+        assert.deepEqual([limit(undefined), limit(" "), limit("900"), limit("0"), limit("2147483648"), limit("9".repeat(40))], [120_000, 120_000, 900, 0, 2 ** 31 - 1, 2 ** 31 - 1]);
+        for (const bad of ["-1", "1.5", "2m", "Infinity"]) assert.throws(() => limit(bad), /^Error: Invalid DSAF_MCP_CALL_TIMEOUT_MS/);
+        const endless = createToolWorkerRunner({ timeoutMs: 0 });
+        assert.equal((await endless.run("dsaf_recon", { target: workDir }, null).promise).isError, false, "R14-agent-13: 0 = no limit");
+        endless.close();
+        const serve = (env, input) => spawnSync(process.execPath, [mcpServerFile], { cwd: workDir, input, encoding: "utf8", env: { ...process.env, ...env } });
+        const refusedStart = serve({ DSAF_MCP_CALL_TIMEOUT_MS: "soon" }, "");
+        assert.equal(refusedStart.status, 2);
+        assert.match(refusedStart.stderr, /^ERROR: Invalid DSAF_MCP_CALL_TIMEOUT_MS "soon"/);
+
+        // R14-agent-14: an invalid policy variable is named in the tool error; the worker used to exit without the reason.
+        const callLine = (id, name) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { target: "." } } }) + "\n";
+        for (const [name, value] of [["DSAF_PROFILE", "STRICT"], ["DSAF_MAX_FILE_BYTES", "big"], ["DSAF_FILE_TIMEOUT_MS", "-1"]]) {
+          const replies = serve({ [name]: value }, callLine(1, "dsaf_hook_check") + callLine(2, "dsaf_recon")).stdout.trim().split("\n").map((l) => JSON.parse(l));
+          assert.equal(replies.length, 2);
+          for (const { result } of replies) {
+            assert.equal(result.isError, true);
+            assert.ok(result.content[0].text.startsWith(`Invalid ${name} '${value}'.`), result.content[0].text);
+          }
+        }
+
+        // R14-agent-14: calls that wait for the client's roots do not stop the server from reading the answer.
+        const elsewhere = join(workDir, "elsewhere"); // the fallback root does not hold the target
+        mkdirSync(elsewhere);
+        const flood = spawn(process.execPath, [mcpServerFile], { cwd: elsewhere, stdio: ["pipe", "pipe", "ignore"] });
+        const say = (m) => flood.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
+        let seen = "";
+        const answers = [];
+        flood.stdout.setEncoding("utf8").on("data", (chunk) => {
+          const lines = (seen + chunk).split("\n");
+          seen = lines.pop();
+          for (const m of lines.map((l) => JSON.parse(l))) {
+            if (m.method === "roots/list") setTimeout(() => say({ id: m.id, result: { roots: [{ uri: pathToFileURL(workDir).href }] } }), 100);
+            else if (m.id >= 100) answers.push(m.result);
+            if (answers.length === 20) flood.stdin.end();
+          }
+        });
+        say({ id: 1, method: "initialize", params: { capabilities: { roots: {} } } });
+        say({ method: "notifications/initialized" });
+        for (let i = 0; i < 20; i++) say({ id: 100 + i, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: workDir } } });
+        await new Promise((r) => flood.on("close", r));
+        assert.deepEqual([answers.length, answers.filter((a) => a.isError).length], [20, 0], "R14-agent-14: 20 calls before the roots answer all run");
+
+        // R14-agent-14: an MCP inspect never loads playwright from the target, so the advice must not send the user there.
+        writeFileSync(join(workDir, "a.html"), "<h1>x</h1>");
+        const inspected = await runner.run("dsaf_inspect", { target: join(workDir, "a.html") }, null).promise;
+        if (inspected.text.includes("Playwright not found")) {
+          assert.match(inspected.text, /where dsaf itself is installed/);
+          assert.doesNotMatch(inspected.text, /in your target project/);
+        }
+      } finally {
+        runner.close();
+        hasty.close();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  if (finish() !== 0) return 1;
+  console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
+  return 0;
 }

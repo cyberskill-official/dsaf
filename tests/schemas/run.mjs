@@ -8,16 +8,20 @@
  * `golden/<case>.json` (paths, temp dir and package version masked).
  *
  *   UPDATE_GOLDEN=1      rewrite the golden files instead of comparing
- *   DSAF_SCHEMA_SLOW=1   also run the slow cases (`dsaf integrity --json` re-runs every self-test, about 2 minutes)
+ *   DSAF_SCHEMA_SLOW=1   also run the slow cases (`dsaf integrity --json` re-runs every self-test; `npm test` already
+ *                        validates that report against its schema, in scripts/verify-repo.mjs)
  *   NODE_PATH=...        if `playwright` resolves, the browser cases run; if `ajv` resolves, every output is cross-checked with it
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { discoverChromeFallbackPaths } from "../../skill/scripts/audit-runtime.mjs";
 import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
+import { FIX_PAGES, compareFixedPage } from "../rules/fix-browser.mjs";
 import { CASES, REPO_ROOT, makeMinimalWorkspace, makeWorkspace, normalise, runCase } from "./cases.mjs";
 import { validate, validateSchemaSubset } from "./validate.mjs";
 
@@ -54,6 +58,21 @@ function check(name, json) {
   }
 }
 
+// Not a schema, but the suite that has a browser in CI.
+test("dsaf fix changes on a page only what docs/getting-started.md says", { skip: hasPlaywright ? false : "Playwright is not resolvable (set NODE_PATH)" }, async () => {
+  const { chromium } = optional("playwright") || optional("@playwright/test");
+  const browser = await chromium.launch(existsSync(chromium.executablePath()) ? {} : { executablePath: discoverChromeFallbackPaths()[0] });
+  try {
+    const page = await browser.newPage();
+    for (const [css, isEdited] of FIX_PAGES) {
+      const { edited, differences } = await compareFixedPage(page, css);
+      assert.deepEqual({ edited, differences }, { edited: isEdited, differences: [] }, css);
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 const workspaces = [];
 after(() => workspaces.forEach((w) => w.ws.cleanup()));
 try {
@@ -81,6 +100,26 @@ for (const { label, ws, golden } of workspaces) {
     });
   }
 }
+
+test("MCP tool results match the schema they name, also when lists are cut", () => {
+  const repo = join(workspaces[0].ws.tmp, "repo");
+  assert.ok(existsSync(repo), repo);
+  const tools = ["dsaf_recon", "dsaf_audit", "dsaf_tokens", "dsaf_adoption", "dsaf_design_md", "dsaf_hook_check", "dsaf_personas", "dsaf_ds_manifest", "dsaf_rules_for", "dsaf_doctor"];
+  const cut = new Set(["dsaf_audit", "dsaf_tokens", "dsaf_adoption", "dsaf_design_md", "dsaf_hook_check"]);
+  const input = tools
+    .map((name, id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { target: repo, ...(cut.has(name) ? { maxFindings: 1 } : {}), ...(name === "dsaf_hook_check" ? { tier: "all" } : {}), ...(name === "dsaf_doctor" ? { offline: true } : {}), ...(name === "dsaf_rules_for" ? { paths: ["styles.css"] } : {}) } } }))
+    .map((r) => `${JSON.stringify(r)}\n`)
+    .join("");
+  const res = spawnSync(process.execPath, [join(REPO_ROOT, "bin/dsaf.mjs"), "mcp"], { cwd: repo, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const replies = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(replies.length, tools.length, res.stderr);
+  for (const { id, result } of replies) {
+    assert.equal(result.isError, false, `${tools[id]}: ${result.content[0].text}`);
+    const doc = JSON.parse(result.content[0].text);
+    check(doc.schema.replace("/", "-"), doc);
+    if (tools[id] === "dsaf_hook_check") assert.ok(doc.truncated.lists.findings.total > 1 && doc.findings.length === 1, "the cut list is named");
+  }
+});
 
 test("every schema is well-formed, inside the validator's subset, and exercised by a case", () => {
   for (const [name, schema] of Object.entries(schemas)) {

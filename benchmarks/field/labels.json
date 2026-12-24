@@ -1,0 +1,270 @@
+{
+  "note": "One verdict per Floor finding DSAF reports on the corpus. Made by reading the source at each finding; see README.md, 'How the labels are made'. match is text of the reported source line (trimmed, white space collapsed), never a line number.",
+  "labels": [
+    {
+      "repo": "gothinkster/react-redux-realworld-example-app",
+      "file": "src/components/Article/DeleteButton.js",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<i className=\"ion-trash-a\" onClick={del}></i>",
+      "verdict": "tp",
+      "reason": "The delete-comment control is a bare <i> with onClick and no role, tabindex or key handler, so it cannot be reached or operated by keyboard."
+    },
+    {
+      "repo": "gothinkster/react-redux-realworld-example-app",
+      "file": "src/components/Editor.js",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<i className=\"ion-close-round\"",
+      "verdict": "tp",
+      "reason": "The remove-tag control is a bare <i> with onClick and no role, tabindex or key handler."
+    },
+    {
+      "repo": "gothinkster/react-redux-realworld-example-app",
+      "file": "src/components/ListPagination.js",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<li",
+      "verdict": "fp",
+      "reason": "The <li> only catches the click that bubbles from its child <a class=\"page-link\" href=\"\">, which is focusable and fires click on Enter, so paging works by keyboard."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/ArticleMeta.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img :src=\"authorImage\" />",
+      "verdict": "tp",
+      "reason": "Author avatar with no alt attribute, and it is the only content of the profile link around it."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/ArticleMeta.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img v-else :src=\"authorImage\" />",
+      "verdict": "tp",
+      "reason": "Author avatar with no alt, aria-hidden or role attribute."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/Comment.vue",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<i class=\"ion-trash-a\" @click=\"destroy(slug, comment.id)\"></i>",
+      "verdict": "tp",
+      "reason": "The delete-comment control is a bare <i> with @click and no role, tabindex or key handler."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/Comment.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img :src=\"authorImage\" class=\"comment-author-img\" />",
+      "verdict": "tp",
+      "reason": "Comment author avatar with no alt attribute, the only content of a link."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/Comment.vue",
+      "ruleId": "dsaf/a11y-link-name",
+      "match": "<a href=\"\" class=\"comment-author\">",
+      "verdict": "tp",
+      "reason": "The link holds only an <img> without alt, so it has no accessible name."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/CommentEditor.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img :src=\"userImageSrc\" class=\"comment-author-img\" />",
+      "verdict": "tp",
+      "reason": "User avatar with no alt, aria-hidden or role attribute."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/components/TheHeader.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img :src=\"userPicSrc\" class=\"user-pic\" />",
+      "verdict": "tp",
+      "reason": "User avatar with no alt attribute; it sits next to the user name, so it needs alt=\"\" at least."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/views/ArticleEdit.vue",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<i class=\"ion-close-round\" @click=\"removeTag(tag)\"> </i>",
+      "verdict": "tp",
+      "reason": "The remove-tag control is a bare <i> with @click and no role, tabindex or key handler."
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "file": "src/views/Profile.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img :src=\"avatarUrl\" class=\"user-img\" />",
+      "verdict": "tp",
+      "reason": "Profile picture with no alt, aria-hidden or role attribute."
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "file": "src/app/features/article/pages/editor/editor.component.html",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<i class=\"ion-close-round\" (click)=\"removeTag(tag)\"></i>",
+      "verdict": "tp",
+      "reason": "The remove-tag control is a bare <i> with (click) and no role, tabindex or key handler."
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "file": "src/app/core/layout/header.component.html",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img [src]=\"currentUser.image | defaultImage\" class=\"user-pic\" />",
+      "verdict": "tp",
+      "reason": "User avatar with no alt, [alt] or [attr.alt]; the logo images in the same app do carry alt."
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "file": "src/app/features/article/pages/article/article.component.html",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img [src]=\"currentUser()?.image | defaultImage\" class=\"comment-author-img\" />",
+      "verdict": "tp",
+      "reason": "User avatar with no alt, [alt] or [attr.alt]."
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "file": "src/app/features/profile/pages/profile/profile.component.html",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img [src]=\"p.image | defaultImage\" class=\"user-img\" />",
+      "verdict": "tp",
+      "reason": "Profile picture with no alt, [alt] or [attr.alt]."
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "file": "src/index.html",
+      "ruleId": "dsaf/a11y-html-has-lang",
+      "match": "<html>",
+      "verdict": "tp",
+      "reason": "The document shell has <html> with no lang, and nothing under src/ sets it at run time."
+    },
+    {
+      "repo": "sveltejs/realworld",
+      "file": "static/conduit-theme.css",
+      "ruleId": "dsaf/no-outline-none-naked",
+      "match": "outline: none;",
+      "verdict": "unsure",
+      "reason": "The selector is a:not([href]):focus from a Bootstrap 4 reset; the app has no anchor without href and no tabindex, so nothing focusable matches today, but a focusable placeholder anchor would lose its ring."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Contacts/Index.vue",
+      "ruleId": "dsaf/a11y-label",
+      "match": "<label class=\"block text-gray-700\">Trashed:</label>",
+      "verdict": "tp",
+      "reason": "The <label> has no for attribute and wraps nothing, so it names no control."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Contacts/Index.vue",
+      "ruleId": "dsaf/a11y-select-name",
+      "match": "<select v-model=\"form.trashed\" class=\"form-select mt-1 w-full\">",
+      "verdict": "tp",
+      "reason": "The <select> has no id, aria-label or wrapping label; the label before it is not associated."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Organizations/Index.vue",
+      "ruleId": "dsaf/a11y-label",
+      "match": "<label class=\"block text-gray-700\">Trashed:</label>",
+      "verdict": "tp",
+      "reason": "The <label> has no for attribute and wraps nothing, so it names no control."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Organizations/Index.vue",
+      "ruleId": "dsaf/a11y-select-name",
+      "match": "<select v-model=\"form.trashed\" class=\"form-select mt-1 w-full\">",
+      "verdict": "tp",
+      "reason": "The <select> has no id, aria-label or wrapping label; the label before it is not associated."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Users/Edit.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img v-if=\"user.photo\" class=\"block ml-4 w-8 h-8 rounded-full\" :src=\"user.photo\" />",
+      "verdict": "tp",
+      "reason": "User photo with no alt, aria-hidden or role attribute."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Users/Index.vue",
+      "ruleId": "dsaf/a11y-image-alt",
+      "match": "<img v-if=\"user.photo\" class=\"block -my-2 mr-2 w-5 h-5 rounded-full\" :src=\"user.photo\" />",
+      "verdict": "tp",
+      "reason": "User photo inside the row link with no alt attribute; next to the name it needs alt=\"\" at least."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Users/Index.vue",
+      "ruleId": "dsaf/a11y-label",
+      "match": "<label class=\"block text-gray-700\">Role:</label>",
+      "verdict": "tp",
+      "reason": "The <label> has no for attribute and wraps nothing, so it names no control."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Users/Index.vue",
+      "ruleId": "dsaf/a11y-label",
+      "match": "<label class=\"block mt-4 text-gray-700\">Trashed:</label>",
+      "verdict": "tp",
+      "reason": "The <label> has no for attribute and wraps nothing, so it names no control."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Users/Index.vue",
+      "ruleId": "dsaf/a11y-select-name",
+      "match": "<select v-model=\"form.role\" class=\"form-select mt-1 w-full\">",
+      "verdict": "tp",
+      "reason": "The <select> has no id, aria-label or wrapping label; the label before it is not associated."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Pages/Users/Index.vue",
+      "ruleId": "dsaf/a11y-select-name",
+      "match": "<select v-model=\"form.trashed\" class=\"form-select mt-1 w-full\">",
+      "verdict": "tp",
+      "reason": "The <select> has no id, aria-label or wrapping label; the label before it is not associated."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/Dropdown.vue",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "background: black; opacity: 0.2\" @click=\"show = false\" />",
+      "verdict": "fp",
+      "reason": "A click-outside backdrop: the same action has a keyboard path, because the component closes on Escape through a document keydown listener."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/Dropdown.vue",
+      "ruleId": "dsaf/a11y-click-events-have-key-events",
+      "match": "<div ref=\"dropdown\" style=\"position: absolute; z-index: 99999\" @click.stop=\"show = !autoClose\">",
+      "verdict": "fp",
+      "reason": "The wrapper of the menu content is not a control: it stops propagation and closes the menu when a click bubbles from the links or form controls slotted inside, which are keyboard-operable themselves."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/FileInput.vue",
+      "ruleId": "dsaf/a11y-label",
+      "match": "<label v-if=\"label\" class=\"form-label\">{{ label }}:</label>",
+      "verdict": "tp",
+      "reason": "The <label> has no for attribute and wraps nothing, so the file field's caption names no control."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/FileInput.vue",
+      "ruleId": "dsaf/a11y-label",
+      "match": "<input ref=\"file\" type=\"file\" :accept=\"accept\" class=\"hidden\" @change=\"change\" />",
+      "verdict": "fp",
+      "reason": "The input has the Tailwind class hidden (display: none), so it is not focusable and not exposed to assistive technology; the visible Browse button opens it."
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "file": "resources/js/Shared/FlashMessages.vue",
+      "ruleId": "dsaf/a11y-button-name",
+      "match": "<button type=\"button\" class=\"group mr-2 p-2\" @click=\"show = false\">",
+      "occurrences": 2,
+      "verdict": "tp",
+      "reason": "Both dismiss buttons (success and error banner) hold only an <svg> with no title or aria-label, so they have no accessible name."
+    }
+  ]
+}

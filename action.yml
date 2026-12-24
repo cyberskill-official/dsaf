@@ -58,9 +58,9 @@ inputs:
     required: false
     default: "false"
   fail-on-unanalysed:
-    description: "Fail when zero files were analysed or any file was skipped (--fail-on-unanalysed)"
+    description: "What files left unanalysed do to the gate. Empty (default): the config decides, or else the CLI default (the bundled CLI fails on a supported file skipped for its size or binary content). 'true': any skipped file, or zero analysed files, fails (--fail-on-unanalysed). 'false': no skipped file fails (--no-fail-on-unanalysed)."
     required: false
-    default: "false"
+    default: ""
   jobs:
     description: "Worker thread count for static scanning (positive integer or 'auto'). Empty keeps the CLI default."
     required: false
@@ -70,7 +70,7 @@ inputs:
     required: false
     default: "false"
   fail-on-floor:
-    description: "Fail the workflow if active Floor findings remain or the audit fails"
+    description: "Fail the workflow when the audit's gate fails: findings at or above fail-on (default: Floor), or files that could not be analysed. Like every true/false input: empty means the default, and any other value stops the run"
     required: false
     default: "true"
   run-doctor:
@@ -85,12 +85,16 @@ inputs:
     description: "Upload generated SARIF 2.1.0 report to GitHub Code Scanning"
     required: false
     default: "true"
+  sarif-category:
+    description: "Code Scanning category of the uploaded SARIF (letters, digits, '.', '_', '-' and '/'). Empty keeps the default category 'dsaf'. Two uploads for one commit with the same category replace each other, so give each run of this action in a workflow its own category, for example dsaf/apps-web and dsaf/apps-admin."
+    required: false
+    default: ""
   comment-pr:
-    description: "Post or update a sticky DSAF summary comment on Pull Requests"
+    description: "Post or update a sticky DSAF summary comment on Pull Requests. A pull request from a fork runs with a read-only token: no comment is posted there (a warning says so); the SARIF upload, the job summary, the annotations and the gate still work."
     required: false
     default: "true"
   node-version:
-    description: "Node.js version to use when running DSAF"
+    description: "Node.js version this action installs with actions/setup-node; the steps after it in the same job run on that version too. Empty installs nothing and uses the Node.js already on PATH (20 or later)."
     required: false
     default: "22"
   dsaf-version:
@@ -119,7 +123,8 @@ runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      if: inputs.node-version != ''
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: ${{ inputs.node-version }}
         # The working directory is the audited checkout: its package.json must not switch on dependency caching.
@@ -145,20 +150,53 @@ runs:
         DSAF_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
         DSAF_SCOPE_NEW: ${{ inputs.scope-new }}
         DSAF_FAIL_ON_UNANALYSED: ${{ inputs.fail-on-unanalysed }}
+        DSAF_FAIL_ON_FLOOR: ${{ inputs.fail-on-floor }}
+        DSAF_FAIL_ON_DOCTOR: ${{ inputs.fail-on-doctor }}
+        DSAF_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        DSAF_COMMENT_PR: ${{ inputs.comment-pr }}
         DSAF_JOBS: ${{ inputs.jobs }}
         DSAF_EXTRA_REPORTS: ${{ inputs.extra-reports }}
+        DSAF_SARIF_CATEGORY: ${{ inputs.sarif-category }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
         norm_bool() {
           printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
         }
-        FAIL_ON_NEW_NORM=$(norm_bool "${DSAF_FAIL_ON_NEW:-}")
-        SCOPE_NEW_NORM=$(norm_bool "${DSAF_SCOPE_NEW:-}")
+        # Every true/false input is read here and nowhere else: case and outer spaces do not matter, empty (an unset
+        # variable in an expression) is the default, and any other value stops the run. The steps below read the outputs.
+        INPUT_ERROR=0
+        bool_input() { # <variable> <input name> <value> <default>
+          local v
+          v=$(norm_bool "$3")
+          case "$v" in
+            "") v="$4" ;;
+            true|false) ;;
+            *) echo "::error::Input '$2' must be 'true' or 'false' (or empty for its default)."; INPUT_ERROR=1 ;;
+          esac
+          printf -v "$1" '%s' "$v"
+        }
+        bool_input FAIL_ON_FLOOR_NORM fail-on-floor "${DSAF_FAIL_ON_FLOOR:-}" true
+        bool_input FAIL_ON_NEW_NORM fail-on-new "${DSAF_FAIL_ON_NEW:-}" false
+        bool_input FAIL_ON_DOCTOR_NORM fail-on-doctor "${DSAF_FAIL_ON_DOCTOR:-}" false
+        bool_input FAIL_ON_UNANALYSED_NORM fail-on-unanalysed "${DSAF_FAIL_ON_UNANALYSED:-}" ""
+        bool_input SCOPE_NEW_NORM scope-new "${DSAF_SCOPE_NEW:-}" false
+        bool_input EXTRA_REPORTS_NORM extra-reports "${DSAF_EXTRA_REPORTS:-}" false
+        bool_input GATE_VENDORED_NORM gate-vendored "${DSAF_GATE_VENDORED:-}" false
+        bool_input RUN_DOCTOR_NORM run-doctor "${DSAF_RUN_DOCTOR:-}" false
+        bool_input UPLOAD_SARIF_NORM upload-sarif "${DSAF_UPLOAD_SARIF:-}" true
+        bool_input COMMENT_PR_NORM comment-pr "${DSAF_COMMENT_PR:-}" true
+        if [ "$INPUT_ERROR" -ne 0 ]; then
+          exit 2
+        fi
+        {
+          echo "fail-on-floor=${FAIL_ON_FLOOR_NORM}"
+          echo "fail-on-new=${FAIL_ON_NEW_NORM}"
+          echo "fail-on-doctor=${FAIL_ON_DOCTOR_NORM}"
+          echo "run-doctor=${RUN_DOCTOR_NORM}"
+          echo "upload-sarif=${UPLOAD_SARIF_NORM}"
+          echo "comment-pr=${COMMENT_PR_NORM}"
+        } >> "$GITHUB_OUTPUT"
         SCOPE_LOWER=$(norm_bool "${DSAF_SCOPE:-}")
-        FAIL_ON_UNANALYSED_NORM=$(norm_bool "${DSAF_FAIL_ON_UNANALYSED:-}")
-        EXTRA_REPORTS_NORM=$(norm_bool "${DSAF_EXTRA_REPORTS:-}")
-        GATE_VENDORED_NORM=$(norm_bool "${DSAF_GATE_VENDORED:-}")
-        RUN_DOCTOR_NORM=$(norm_bool "${DSAF_RUN_DOCTOR:-}")
         NO_UPDATE_CHECK_NORM=$(norm_bool "${DSAF_NO_UPDATE_CHECK:-}")
         OFFLINE_NORM=$(norm_bool "${DSAF_OFFLINE:-}")
         set +e
@@ -171,6 +209,7 @@ runs:
           EFFECTIVE_SARIF=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[3])' "$PREP_JSON")
           EFFECTIVE_CONFIG=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[4])' "$PREP_JSON")
           EFFECTIVE_BASELINE=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[5])' "$PREP_JSON")
+          EFFECTIVE_SARIF_CATEGORY=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[6] || "")' "$PREP_JSON")
           SUMMARY_JSON="${EFFECTIVE_OUT_DIR}/audit-summary.json"
           SUMMARY_MD="${EFFECTIVE_OUT_DIR}/audit-summary.md"
           ARGS=(audit "$EFFECTIVE_TARGET" --out "$EFFECTIVE_OUT_DIR" --github --report-unused-ignores)
@@ -201,6 +240,7 @@ runs:
           if [ "$FAIL_ON_NEW_NORM" = "true" ]; then
             ARGS+=(--fail-on-new)
           fi
+          # Empty: the CLI decides. "false" is --no-fail-on-unanalysed below, once the CLI is known to have it.
           if [ "$FAIL_ON_UNANALYSED_NORM" = "true" ]; then
             ARGS+=(--fail-on-unanalysed)
           fi
@@ -242,9 +282,13 @@ runs:
           fi
           AUDIT_HELP=""
           if [ "$CLI_READY" -eq 1 ]; then
-            if [ "$GATE_VENDORED_NORM" = "true" ] || [ "$FAIL_ON_NEW_NORM" = "true" ] || [ "$SCOPE_NEW_NORM" = "true" ] || [ "$SCOPE_LOWER" = "new" ] || [ -n "${DSAF_CHANGED_LINES:-}" ]; then
+            if [ "$GATE_VENDORED_NORM" = "true" ] || [ "$FAIL_ON_NEW_NORM" = "true" ] || [ "$SCOPE_NEW_NORM" = "true" ] || [ "$SCOPE_LOWER" = "new" ] || [ -n "${DSAF_CHANGED_LINES:-}" ] || [ "$FAIL_ON_UNANALYSED_NORM" = "false" ]; then
               AUDIT_HELP=$(node "$CLI_BIN" audit --help 2>/dev/null || true)
             fi
+          fi
+          # A dsaf-version without this flag does not fail on skipped files by default, so there is nothing to switch off.
+          if [ "$CLI_READY" -eq 1 ] && [ "$FAIL_ON_UNANALYSED_NORM" = "false" ] && printf '%s' "$AUDIT_HELP" | grep -q -- "--no-fail-on-unanalysed"; then
+            ARGS+=(--no-fail-on-unanalysed)
           fi
           if [ "$CLI_READY" -eq 1 ] && [ "$GATE_VENDORED_NORM" = "true" ]; then
             if printf '%s' "$AUDIT_HELP" | grep -q -- "--gate-vendored"; then
@@ -299,8 +343,30 @@ runs:
               }
               if (sarif) safeUnlink(sarif);
             '
+            # Tells the gate step whether the exit code already leaves out baselined findings.
+            case " ${ARGS[*]} " in
+              *" --scope-new "*|*" --scope new "*) echo "scope-new-applied=true" >> "$GITHUB_OUTPUT" ;;
+            esac
             node "$CLI_BIN" "${ARGS[@]}"
             AUDIT_EXIT=$?
+            if [ -n "$EFFECTIVE_SARIF_CATEGORY" ] && [ -n "$EFFECTIVE_SARIF" ] && [ -f "$EFFECTIVE_SARIF" ]; then
+              # upload-sarif uses its `category` input only for a run without automationDetails, and the SARIF dsaf
+              # writes always carries one ("dsaf/"), so the category is written into the file itself.
+              CAT_SARIF="$EFFECTIVE_SARIF" CAT_ID="$EFFECTIVE_SARIF_CATEGORY" node -e '
+                const fs = require("node:fs");
+                const file = process.env.CAT_SARIF;
+                try {
+                  const st = fs.lstatSync(file);
+                  if (st.isSymbolicLink() || !st.isFile()) process.exit(0);
+                  const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+                  if (!Array.isArray(doc.runs)) process.exit(0);
+                  for (const run of doc.runs) run.automationDetails = { ...(run.automationDetails || {}), id: `${process.env.CAT_ID}/` };
+                  fs.writeFileSync(file, JSON.stringify(doc, null, 2) + "\n");
+                } catch (err) {
+                  console.log(`::warning::Could not set the sarif-category in ${file}: ${String(err && err.message).replace(/[\r\n]+/g, " ")}`);
+                }
+              '
+            fi
           else
             CLI_BIN=""
             EFFECTIVE_OUT_DIR=""
@@ -343,7 +409,8 @@ runs:
                 : false;
               if (newer) {
                 const majorTag = `v${String(latest).replace(/^v/i, "").split(".")[0]}`;
-                console.log(`DSAF v${latest} is available (running ${safeRunning ? `v${safeRunning}` : "unknown"}). Use cyberskill-official/dsaf@${majorTag} or run npx @cyberskill/dsaf@latest update.`);
+                // The exact tag is the reproducible pin; the floating tag is named as what it is.
+                console.log(`DSAF v${latest} is available (running ${safeRunning ? `v${safeRunning}` : "unknown"}). Pin cyberskill-official/dsaf@v${String(latest).replace(/^v/i, "")} (or follow every release of the year with @${majorTag}), or run npx @cyberskill/dsaf@latest update.`);
               }
             } catch {}
           ')
@@ -425,13 +492,19 @@ runs:
           rm -rf "$DSAF_PREFIX" 2>/dev/null || true
         fi
         if [ "$AUDIT_EXIT" -ge 2 ] || { [ "$AUDIT_EXIT" -ne 0 ] && [ ! -f "$SUMMARY_JSON" ]; }; then
-          echo "::error::DSAF audit failed with fatal error (audit-exit=${AUDIT_EXIT}, summary missing or config error)."
+          if [ "$AUDIT_EXIT" -eq 3 ] && [ -f "$SUMMARY_JSON" ]; then
+            echo "::error::DSAF could not finish the audit (audit-exit=3): files or pages in scope could not be analysed, so the findings do not cover them. They are listed in the errors above and in the job summary."
+          elif [ "$AUDIT_EXIT" -eq 2 ]; then
+            echo "::error::DSAF did not run the audit (audit-exit=2): an input or the configuration is not valid. The message is above."
+          else
+            echo "::error::DSAF audit stopped without writing its report (audit-exit=${AUDIT_EXIT}). The message is above."
+          fi
           exit "$AUDIT_EXIT"
         fi
 
     - name: Run DSAF Doctor (optional)
       id: doctor
-      if: inputs.run-doctor == 'true'
+      if: steps.audit.outputs.run-doctor == 'true'
       shell: bash
       env:
         DSAF_TARGET: ${{ inputs.target }}
@@ -555,15 +628,18 @@ runs:
         fi
 
     - name: Upload SARIF 2.1.0 to GitHub Code Scanning
-      if: inputs.upload-sarif == 'true' && steps.audit.outputs.sarif-exists == 'true'
+      id: sarif_upload
+      if: steps.audit.outputs.upload-sarif == 'true' && steps.audit.outputs.sarif-exists == 'true'
       continue-on-error: true
-      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: ${{ steps.audit.outputs.sarif-path }}
-        category: dsaf-audit
+        # Read only for a SARIF without automationDetails (an old pinned dsaf-version); otherwise the id in the file decides.
+        category: ${{ inputs.sarif-category || 'dsaf-audit' }}
 
     - name: Post Sticky Pull Request Summary
-      if: github.event_name == 'pull_request' && inputs.comment-pr == 'true'
+      id: pr_comment
+      if: github.event_name == 'pull_request' && steps.audit.outputs.comment-pr == 'true'
       continue-on-error: true
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
       env:
@@ -610,80 +686,93 @@ runs:
             await github.rest.issues.createComment({ owner, repo, issue_number, body });
           }
 
-    - name: Enforce Floor Gate
-      if: inputs.fail-on-floor == 'true' || inputs.fail-on-doctor == 'true' || inputs.fail-on-new == 'true'
+    # Both steps above continue on error, so that a pull request from a fork still gets its gate: its read-only token
+    # cannot post the comment (GitHub accepts the SARIF upload of a pull_request run).
+    # The same setting would hide a missing permission for good: say what did not happen.
+    - name: Report a failed SARIF upload or pull request comment
+      if: steps.sarif_upload.outcome == 'failure' || steps.pr_comment.outcome == 'failure'
       shell: bash
       env:
-        FAIL_ON_FLOOR: ${{ inputs.fail-on-floor }}
-        FAIL_ON_DOCTOR: ${{ inputs.fail-on-doctor }}
+        SARIF_OUTCOME: ${{ steps.sarif_upload.outcome }}
+        COMMENT_OUTCOME: ${{ steps.pr_comment.outcome }}
+        IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      run: |
+        if [ "$SARIF_OUTCOME" = "failure" ]; then
+          echo "::warning title=DSAF SARIF upload failed::Findings were not uploaded to Code Scanning. Check the job permissions (security-events: write; a pull_request run, also from a fork, can upload without it), that Code Scanning is enabled, and that no other step of this job uploads the same sarif-category. The audit result and the gate are not affected."
+        fi
+        if [ "$COMMENT_OUTCOME" = "failure" ]; then
+          WHY="Check the job permissions"
+          if [ "$IS_FORK" = "true" ]; then
+            WHY="This pull request comes from a fork, whose token is read-only, so this is expected. For pull requests from this repository, check the job permissions"
+          fi
+          echo "::warning title=DSAF pull request comment failed::The summary comment was not posted. ${WHY} (pull-requests: write). The summary is in the job summary; the gate is not affected."
+        fi
+
+    # No `if:`: the step itself decides, from the inputs the audit step has checked.
+    - name: Enforce Floor Gate
+      shell: bash
+      env:
+        FAIL_ON_FLOOR: ${{ steps.audit.outputs.fail-on-floor }}
+        FAIL_ON_DOCTOR: ${{ steps.audit.outputs.fail-on-doctor }}
+        FAIL_ON_NEW: ${{ steps.audit.outputs.fail-on-new }}
+        SCOPE_NEW_APPLIED: ${{ steps.audit.outputs.scope-new-applied }}
         DSAF_FAIL_ON: ${{ inputs.fail-on }}
-        DSAF_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
         AUDIT_EXIT: ${{ steps.audit.outputs.audit-exit }}
         FLOOR_COUNT: ${{ steps.audit.outputs.floor-count }}
         SUMMARY_JSON: ${{ steps.audit.outputs.summary-json }}
         DOCTOR_EXIT: ${{ steps.doctor.outputs.doctor-exit }}
       run: |
-        norm_bool() {
-          printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
-        }
-        FAIL_ON_LOWER=$(norm_bool "${DSAF_FAIL_ON:-}")
-        FAIL_ON_FLOOR_NORM=$(norm_bool "${FAIL_ON_FLOOR:-true}")
-        if [ -z "$FAIL_ON_FLOOR_NORM" ]; then
-          FAIL_ON_FLOOR_NORM="true"
+        # The CLI's exit code is the verdict. This step adds only what the CLI cannot know:
+        #  - fail-on-floor "false" keeps the job green; fail-on-new still fails it on findings that are not in the baseline.
+        #  - A pinned CLI without --scope-new counts baselined findings in its exit code: with fail-on-new, exit 1 is
+        #    excused when the baseline explains it and nothing else failed.
+        #  - A pinned CLI too old to write ciVerdict: Floor findings fail whatever it exited with.
+        # A summary that cannot be read excuses nothing.
+        GATE_RC=0
+        GATE_REASON=$(node -e '
+          const fs = require("node:fs");
+          const env = process.env;
+          const auditExit = Number(env.AUDIT_EXIT || 0);
+          const floorCount = Number(env.FLOOR_COUNT || 0);
+          const failOnFloor = env.FAIL_ON_FLOOR !== "false";
+          const failOnNew = env.FAIL_ON_NEW === "true";
+          const findingsGate = String(env.DSAF_FAIL_ON || "").trim().toLowerCase() !== "none";
+          let data = {};
+          try {
+            data = JSON.parse(fs.readFileSync(env.SUMMARY_JSON || "", "utf8")) || {};
+          } catch {}
+          const obj = (x) => (x && typeof x === "object" ? x : null);
+          const verdict = obj(data.ciVerdict);
+          const baseline = obj(data.findingBaselineDiff);
+          const gates = Array.isArray(verdict?.gateFailures) ? verdict.gateFailures.map(String) : [];
+          const fail = (reason) => {
+            process.stdout.write(reason.replace(/[^\w ,.:()-]/g, ""));
+            process.exit(1);
+          };
+          if (auditExit >= 2) fail("the audit did not finish");
+          if (failOnNew && baseline && baseline.passed !== true) fail("findings that are not in the baseline");
+          if (!failOnFloor) process.exit(0);
+          if (auditExit !== 0) {
+            const others = gates.filter((g) => g !== "fail-on-new");
+            const newFloor = (Array.isArray(baseline?.newFindings) ? baseline.newFindings : []).some((f) => String(f?.tier || "").toLowerCase() === "floor");
+            const excused =
+              env.SCOPE_NEW_APPLIED !== "true" &&
+              failOnNew &&
+              Number(baseline?.baselinedCount || 0) > 0 &&
+              !(findingsGate && newFloor) &&
+              others.length === 0 &&
+              !verdict?.softSkipOnProtected &&
+              !["no_files", "partial"].includes(verdict?.status);
+            if (!excused) fail(others.length > 0 ? others.join(", ") : verdict?.softSkipOnProtected ? "skipped checks" : ["no_files", "partial"].includes(verdict?.status) ? `files that were not analysed (${Number(verdict.files?.skipped) || 0} skipped)` : `findings at or above fail-on ${verdict?.failOn || env.DSAF_FAIL_ON || "floor"}`);
+          } else if (!verdict && findingsGate && floorCount > 0 && !(failOnNew && baseline)) {
+            fail("Floor findings");
+          }
+        ') || GATE_RC=$?
+        if [ "$GATE_RC" -ne 0 ]; then
+          echo "::error::DSAF gate failed: ${GATE_REASON:-the gate step could not read the result} (audit-exit=${AUDIT_EXIT}, floor=${FLOOR_COUNT}). The findings and files are listed above and in the job summary."
+          exit 1
         fi
-        FAIL_ON_DOCTOR_NORM=$(norm_bool "${FAIL_ON_DOCTOR:-false}")
-        FAIL_ON_NEW_NORM=$(norm_bool "${DSAF_FAIL_ON_NEW:-false}")
-        export FAIL_ON_LOWER FAIL_ON_FLOOR_NORM FAIL_ON_NEW_NORM
-        if [ "$FAIL_ON_FLOOR_NORM" = "true" ] || [ "$FAIL_ON_NEW_NORM" = "true" ]; then
-          if ! node -e '
-            const fs = require("node:fs");
-            const summaryPath = process.env.SUMMARY_JSON || "";
-            const auditExit = Number(process.env.AUDIT_EXIT || 0);
-            const failOnFloor = process.env.FAIL_ON_FLOOR_NORM === "true";
-            const failOnNew = process.env.FAIL_ON_NEW_NORM === "true";
-            const failOnLower = process.env.FAIL_ON_LOWER || "";
-            const floorCount = Number(process.env.FLOOR_COUNT || 0);
-            if (auditExit >= 2) process.exit(1);
-            let handledByBaseline = false;
-            if (failOnNew && summaryPath && fs.existsSync(summaryPath)) {
-              try {
-                const data = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
-                const fb = data.findingBaselineDiff;
-                if (fb && typeof fb === "object") {
-                  handledByBaseline = true;
-                  const fbPassed = fb.passed === true;
-                  const newFindings = Array.isArray(fb.newFindings) ? fb.newFindings : [];
-                  const gatingNew = data.changedLines ? newFindings.filter((f) => f && f.scope !== "pre-existing") : newFindings;
-                  const unbaselinedFloor = gatingNew.filter((f) => String(f?.tier || "").toLowerCase() === "floor").length;
-                  const verdict = data.ciVerdict && typeof data.ciVerdict === "object" ? data.ciVerdict : null;
-                  const gateFailures = Array.isArray(verdict?.gateFailures) ? verdict.gateFailures.filter(Boolean) : [];
-                  const otherGateFailures = gateFailures.filter((g) => g !== "fail-on-new");
-                  const softSkipFail = Boolean(verdict?.softSkipOnProtected);
-                  const coverageFail = (verdict?.status === "no_files" || verdict?.status === "partial") && Number(verdict?.exitCode || 0) !== 0;
-                  if (!fbPassed) process.exit(1);
-                  if (failOnFloor && failOnLower !== "none" && unbaselinedFloor > 0) process.exit(1);
-                  if (failOnFloor && (otherGateFailures.length > 0 || softSkipFail || coverageFail)) process.exit(1);
-                  if (failOnFloor && !verdict && auditExit !== 0) {
-                    const ciFloor = Number(data.ciGate?.floor ?? floorCount);
-                    const baseFloor = Number(data.ciGate?.baselined?.floor ?? 0);
-                    if (ciFloor > baseFloor) process.exit(1);
-                  }
-                }
-              } catch {
-                handledByBaseline = false;
-              }
-            }
-            if (!handledByBaseline && failOnFloor) {
-              if (auditExit !== 0 || (failOnLower !== "none" && floorCount > 0)) {
-                process.exit(1);
-              }
-            }
-          '; then
-            echo "::error::DSAF Floor gate failed (audit-exit=${AUDIT_EXIT}, floor=${FLOOR_COUNT}, doctor-exit=${DOCTOR_EXIT:-0})."
-            exit 1
-          fi
-        fi
-        if [ "$FAIL_ON_DOCTOR_NORM" = "true" ] && [ "${DOCTOR_EXIT:-0}" -ne 0 ]; then
+        if [ "$FAIL_ON_DOCTOR" = "true" ] && [ "${DOCTOR_EXIT:-0}" -ne 0 ]; then
           echo "::error::DSAF Doctor gate failed (doctor-exit=${DOCTOR_EXIT:-0})."
           exit 1
         fi

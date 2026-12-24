@@ -22,6 +22,12 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 
 const ciFs = () => process.platform === "darwin" || process.platform === "win32";
 
+/**
+ * A path from the file system or git with "/" between its parts. Only Windows has "\\" as a separator: elsewhere it is an
+ * ordinary character, and `dist\\page.html` is a file of its own. Text a person typed (a glob, a --scope) is not for this.
+ */
+export const slashPath = (p) => (sep === "\\" ? String(p).replace(/\\/g, "/") : String(p));
+
 /** Canonicalize path with native realpath fallback across deepest existing ancestor. */
 export function canonPathSimple(p) {
   const abs = resolve(String(p || "."));

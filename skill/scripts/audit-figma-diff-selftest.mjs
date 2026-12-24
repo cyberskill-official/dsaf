@@ -11,8 +11,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exportDtcgTokens } from "./audit-tokens.mjs";
+import { exportTypesTree, FONT_WEIGHT_KEYWORDS } from "./audit-tokens-selftest.mjs";
 import { splitTopLevelCommas } from "./lib/css-core.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   FIGMA_DIFF_MODULE_URL,
@@ -5286,7 +5289,7 @@ spacing:
       const tStr = performance.now();
       const loadedStrBomb = loadDefinedTokens(join(bombDir, "str-bomb.tokens.json"));
       assert.ok(loadedStrBomb.size > 0);
-      assert.ok(performance.now() - tStr < 2500, "R7-SEC-H3: string expansion bomb must be length-bounded without OOM");
+      assert.ok(performance.now() - tStr < budgetMs(2500), "R7-SEC-H3: string expansion bomb must be length-bounded without OOM");
 
       const ptrDag = { t0: { $type: "shadow", $value: { sub: "#1d4ed8" } } };
       for (let i = 1; i <= 25; i++) {
@@ -5299,7 +5302,7 @@ spacing:
       const tPtr = performance.now();
       const loadedPtrDag = loadDefinedTokens(join(bombDir, "ptr-dag.tokens.json"));
       assert.ok(loadedPtrDag.size > 0);
-      assert.ok(performance.now() - tPtr < 2500, "R7-SEC-H3: 25-level binary $ref subpath DAG must complete linearly with memoization");
+      assert.ok(performance.now() - tPtr < budgetMs(2500), "R7-SEC-H3: 25-level binary $ref subpath DAG must complete linearly with memoization");
 
       // R9-SEC-H6: Deep alias chains (DTCG/REST) and deeply nested template interpolations must not stack-overflow
       const chain15k = {};
@@ -5343,10 +5346,10 @@ spacing:
       // R10-SEC-H3 & R10-SEC-M8: unbalanced light-dark(/rgb( stay linear, deep light-dark( never RangeErrors
       const tUnbLd = performance.now();
       assert.equal(typeof normalizeValue("light-dark(".repeat(20_000), "dark"), "string");
-      assert.ok(performance.now() - tUnbLd < 2500, "R10-SEC-H3: 20k unbalanced light-dark( must finish in <2500ms");
+      assert.ok(performance.now() - tUnbLd < budgetMs(2500), "R10-SEC-H3: 20k unbalanced light-dark( must finish in <2500ms");
       const tUnbRgb = performance.now();
       assert.equal(typeof normalizeValue(`calc(${"rgb(".repeat(8_000)}`, "light"), "string");
-      assert.ok(performance.now() - tUnbRgb < 2500, "R10-SEC-M8: 8k unbalanced rgb( must finish in <2500ms");
+      assert.ok(performance.now() - tUnbRgb < budgetMs(2500), "R10-SEC-M8: 8k unbalanced rgb( must finish in <2500ms");
       const deepLdExpr = `${"light-dark(#111111, ".repeat(5000)}#222222${")".repeat(5000)}`;
       assert.doesNotThrow(() => resolveEmbeddedLightDark(deepLdExpr, "dark"), "R10-SEC-H3: 5k-nested light-dark must not throw RangeError");
 
@@ -5393,7 +5396,7 @@ spacing:
       );
       const tCc0 = performance.now();
       scanCodeConnect(ccBombDir);
-      assert.ok(performance.now() - tCc0 < 2500, "R14-SEC-M2: nested figma.connect/export default must scan linearly (<2500ms)");
+      assert.ok(performance.now() - tCc0 < budgetMs(2500), "R14-SEC-M2: nested figma.connect/export default must scan linearly (<2500ms)");
 
       // R14-SEC-M3: directory-symlink containment bypass for --design-md must be rejected
       const outDirDm = join(scratch, "r14-out-dm-dir");
@@ -5432,7 +5435,7 @@ spacing:
       );
       const tCycRest0 = performance.now();
       const loadedCycRest = loadFigmaVariables(cycRestPath);
-      assert.ok(performance.now() - tCycRest0 < 5000, "R15-SEC-M1: 15k REST alias chain into cycle must finish in <5000ms");
+      assert.ok(performance.now() - tCycRest0 < budgetMs(5000), "R15-SEC-M1: 15k REST alias chain into cycle must finish in <5000ms");
       assert.equal(loadedCycRest.variables.size, 0, "R15-SEC-M1: cyclic alias chain must resolve 0 concrete tokens");
 
       // R15-SEC-M2: 20k unclosed figma.connect< and 20k figma.connect<T> without ( stay linear (<1000ms)
@@ -5444,7 +5447,7 @@ spacing:
       );
       const tAngle0 = performance.now();
       const ccAngleRes = scanCodeConnect(ccAngleDir);
-      assert.ok(performance.now() - tAngle0 < 5000, "R15-SEC-M2: 20k unclosed/non-call figma.connect generics must finish in <5000ms");
+      assert.ok(performance.now() - tAngle0 < budgetMs(5000), "R15-SEC-M2: 20k unclosed/non-call figma.connect generics must finish in <5000ms");
       assert.ok(ccAngleRes.mappedComponents.includes("Button"), "R15-SEC-M2: legitimate generic figma.connect<Props>(Button) must still map");
 
       // R15-SEC-L2: external repo with its own .git behind symlink must still be refused
@@ -5497,7 +5500,7 @@ spacing:
       );
       const tMm0 = performance.now();
       const loadedMm = loadFigmaVariables(mmRestPath);
-      assert.ok(performance.now() - tMm0 < 5000, "R15-SEC-H2: 5600x3000 cross-collection alias chain must finish in <5000ms without Map OOM");
+      assert.ok(performance.now() - tMm0 < budgetMs(5000), "R15-SEC-H2: 5600x3000 cross-collection alias chain must finish in <5000ms without Map OOM");
       assert.equal(loadedMm.variables.get("custom-5599.c.mm-entry"), "#1d4ed8", "R15-SEC-H2: all 5600 modes must resolve to target color");
 
       const twoModePath = join(bombDir, "rest-multimode-branch.json");
@@ -5541,14 +5544,14 @@ spacing:
       }
       const tProp0 = performance.now();
       propagateModeAffectedTokens(chainOut, chainAliases, chainComps);
-      assert.ok(performance.now() - tProp0 < 5000, "R16-SEC-H1: 2000-node alias chain mode propagation must finish in <5000ms");
+      assert.ok(performance.now() - tProp0 < budgetMs(5000), "R16-SEC-H1: 2000-node alias chain mode propagation must finish in <5000ms");
       assert.equal(chainAliases.get("dark.t_1999"), "t_1998", "R16-SEC-H1: 2000-node dark alias chain propagated");
 
       let deepObj = { $value: "#112233", $type: "color" };
       for (let i = 0; i < 300; i++) deepObj = { [`n_${i}`]: deepObj };
       const tDeep0 = performance.now();
       const deepOut = flattenGenericTokens(deepObj);
-      assert.ok(performance.now() - tDeep0 < 2500, "R16-SEC-H2: 300-deep nested token object must bound safely in <2500ms");
+      assert.ok(performance.now() - tDeep0 < budgetMs(2500), "R16-SEC-H2: 300-deep nested token object must bound safely in <2500ms");
       assert.ok(deepOut instanceof Map, "R16-SEC-H2: bounded flattenGenericTokens returns Map without RangeError");
 
       // R17-SEC-L5: resolveCssVarsInComposite output cap & single-file --tokens symlink rejection
@@ -5740,6 +5743,10 @@ spacing:
         );
         const s58DangerMissing = s58Cmp.designMdDrift.missingInDesignMd.filter((x) => /color\.danger$/.test(x.key));
         assert.equal(s58DangerMissing.length, 1, "S-58 control: truly missing color.danger must be reported once");
+        // R14-tokens-10: the DESIGN.md audit's classifier reads the file, so a role named `title` is compared and prose is not.
+        writeFileSync(s58Dm, '---\ncolors:\n  description: "Palette"\n  title: "#123456"\n  primary: "#1d4ed8"\n---\n');
+        const r14Drift = compareVertices({ figmaPath: s58Fig, tokensArg: join(s58Dir, "tokens"), designMdPath: s58Dm }).designMdDrift;
+        assert.deepEqual([r14Drift.checkedCount, r14Drift.missingInCode.map((x) => x.key)], [2, ["colors.title"]]);
       }
 
       // S-59: wrapper prefix (semantic/theme/primitive) on Defined vs unprefixed Figma & Shipped
@@ -6002,7 +6009,7 @@ spacing:
         writeFileSync(s411Css, `${":not(".repeat(8000)}{ --a: #112233; }\n@media (prefers-color-scheme: dark) {\n  :root:not(.light) { --fg: #f8fafc; }\n  .light { --fg: #0f172a; }\n}\n`);
         const tS411 = performance.now();
         const s411Def = loadDefinedTokens(s411Css);
-        assert.ok(performance.now() - tS411 < 5000, "S4-11: loadDefinedTokens must stay linear on 8k unclosed :not(");
+        assert.ok(performance.now() - tS411 < budgetMs(5000), "S4-11: loadDefinedTokens must stay linear on 8k unclosed :not(");
         assert.equal(s411Def.get("a"), "#112233");
         assert.equal(s411Def.__darkCssTokens.get("fg"), "#f8fafc", "S4-11 control: :not(.light) inside dark @media preserved while .light ignored");
 
@@ -6243,7 +6250,7 @@ spacing:
         );
         const tS7Dos = performance.now();
         const s7DosDef = loadDefinedTokens(s7DosCss);
-        assert.ok(performance.now() - tS7Dos < 5000, "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
+        assert.ok(performance.now() - tS7Dos < budgetMs(5000), "S7-02 DoS guard: :where() pathological inputs must finish < 5000ms");
         assert.equal(s7DosDef.get("dos.b"), "#223344");
 
         // Round 8 Audit Fixes: S8-01 & S8-03
@@ -6263,7 +6270,7 @@ spacing:
         );
         const tS801 = performance.now();
         const s801Def = loadDefinedTokens(s801Css);
-        assert.ok(performance.now() - tS801 < 5000, "S8-01 perf: 4000-deep nested :where(:root) must stay linear without RangeError (<5000ms)");
+        assert.ok(performance.now() - tS801 < budgetMs(5000), "S8-01 perf: 4000-deep nested :where(:root) must stay linear without RangeError (<5000ms)");
         assert.equal(s801Def.get("s8.light.ok"), "#ffffff");
         assert.equal(s801Def.get("s8.d33.dark"), undefined, "S8-01: depth-33 :where(...:root.dark) must never leak into light root CSS");
         assert.equal(s801Def.__darkCssTokens?.get("s8.d33.dark"), "#abcdef", "S8-01: depth-33 :where(...:root.dark) routes to dark tokens");
@@ -6604,6 +6611,204 @@ spacing:
         assert.equal(s1207SplitAllImpLight.rootCss.trim(), "", "S12-07: all-impossible :root:is(:not(:root), ...) must not route to rootCss");
         const s1207SplitAllImpDark = extractSplitCssText(`:root.dark:is(${manyImpossibleNot}) { --a: #111111; }`);
         assert.equal(s1207SplitAllImpDark.darkRootCss.trim(), "", "S12-07: all-impossible :root.dark:is(:not(:root), ...) must not route to darkRootCss");
+      }
+    }
+
+    {
+      // R14-tokens-35: Figma exports a value for every mode; one that equals the base value of the code is not missing.
+      const dir = join(scratch, "r14-35");
+      mkdirSync(dir);
+      const byMode = (light, dark, contrast) => ({ 1: light, 2: dark, 3: contrast });
+      const variable = (name, resolvedType, valuesByMode) => ({ name, resolvedType, valuesByMode, variableCollectionId: "c1" });
+      const black = { r: 0, g: 0, b: 0, a: 1 };
+      const variables = {
+        v1: { id: "v1", ...variable("space/1", "FLOAT", byMode(4, 4, 4)) },
+        v2: { id: "v2", ...variable("color/title", "COLOR", byMode(black, black, black)) },
+        v3: { id: "v3", ...variable("space/2", "FLOAT", byMode(8, 8, 12)) },
+        v4: { id: "v4", ...variable("color/text", "COLOR", byMode(black, { r: 1, g: 1, b: 1, a: 1 }, black)) },
+      };
+      const modes = ["Light", "Dark", "High Contrast"].map((name, k) => ({ modeId: String(k + 1), name }));
+      writeFileSync(join(dir, "figma.json"), JSON.stringify({ meta: { variableCollections: { c1: { id: "c1", name: "Base", modes, defaultModeId: "1" } }, variables } }));
+      const dim = (value) => ({ $type: "dimension", $value: { value, unit: "rem" } });
+      const color = { $type: "color", $value: "#000000" };
+      writeFileSync(join(dir, "tokens.json"), JSON.stringify({ space: { 1: dim(0.25), 2: dim(0.5) }, color: { title: color, text: color } }));
+      writeFileSync(join(dir, "DESIGN.md"), '---\nname: X\ncolors:\n  title: "#000000"\n  text: "#000000"\nspacing:\n  "1": "4px"\n  "2": "8px"\n---\n## Colors\nx\n');
+      const run = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", "tokens.json", "--figma", "figma.json", "--design-md", "DESIGN.md", "--json"], { cwd: dir, encoding: "utf8" });
+      const report = JSON.parse(run.stdout);
+      const missing = ["dark.color.text", "high.contrast.space.2"];
+      const canon = (list) => list.map((t) => t.key.replaceAll("-", ".")).sort();
+      assert.deepEqual(canon(report.designOnlyTokens), missing, `R14-tokens-35: ${JSON.stringify(report.designOnlyTokens)}`);
+      assert.deepEqual(canon(report.designMdDrift.missingInDesignMd), missing, `R14-tokens-35: ${JSON.stringify(report.designMdDrift)}`);
+      assert.deepEqual(report.valueDrift, [], "R14-tokens-35");
+
+      // R14-tokens-40: only when nothing in the CSS can give the mode another value; else it was not compared.
+      const matchedFor = (css) => {
+        writeFileSync(join(dir, "a.css"), css);
+        const res = spawnSync(process.execPath, [fileURLToPath(FIGMA_DIFF_MODULE_URL), "--tokens", "a.css", "--figma", "figma.json", "--json"], { cwd: dir, encoding: "utf8" });
+        return canon(JSON.parse(res.stdout).matchedTokens).filter((k) => /space\.1$/.test(k));
+      };
+      const root = ":root { --space-1: 4px; }\n";
+      assert.deepEqual(matchedFor(root), ["dark.space.1", "high.contrast.space.1", "space.1"], "R14-tokens-40: one definition");
+      assert.deepEqual(matchedFor(`${root}[data-contrast=more] { --space-1: 6px; }\n`), ["space.1"], "R14-tokens-40: a second definition");
+      assert.deepEqual(matchedFor(":root { --u: 4px; --space-1: var(--u); }\n.more { --u: 6px; }\n"), ["space.1"], "R14-tokens-40: through another variable");
+      assert.deepEqual(matchedFor(`${root}.dark { --space-9: 0; }\n.more { --space-1: 6px; }\n`), ["dark.space.1", "space.1"], "R14-tokens-40: dark blocks are read");
+    }
+
+    {
+      // R14-runtime-13: the value of a token is the one that applies by default, whatever the order of the blocks. A value from a
+      // conditional block or a weaker cascade layer counts only for a token that has no other.
+      const cssFile = join(scratch, "r14-cascade.css");
+      const valueOf = (css, dark = false) => {
+        writeFileSync(cssFile, css);
+        const tokens = loadDefinedTokens(cssFile);
+        return (dark ? tokens.__darkCssTokens : tokens)?.get("duration.fast");
+      };
+      const own = ":root { --duration-fast: 150ms; }";
+      const other = ":root { --duration-fast: 0ms; }";
+      const conditional = [
+        "@media (prefers-reduced-motion: reduce)",
+        "@media (prefers-reduced-motion)",
+        "@media not (prefers-reduced-motion: no-preference)",
+        "@media (prefers-contrast: more)",
+        "@media (forced-colors: active)",
+        "@media print",
+        "@media not all",
+        "@media (max-width: 600px)",
+        "@media (width < 600px)",
+        "@media screen and (min-width: 600px)",
+        "@media print, (orientation: landscape)",
+        "@media (prefers-color-scheme: light) and (prefers-contrast: more)",
+        "@supports (color: oklch(0 0 0))",
+        "@supports not (display: grid)",
+        "@container (min-width: 10px)",
+        "@container card style(--x: 1)",
+        "@starting-style",
+        "@include phone",
+      ];
+      for (const rule of conditional) {
+        for (const wrap of [(css) => `${rule} { ${css} }`, (css) => `@media screen { ${rule} { ${css} } }`, (css) => `${rule} { @layer a { ${css} } }`]) {
+          assert.equal(valueOf(`${own} ${wrap(other)}`), "150ms", `R14-runtime-13: after the default: ${wrap(other)}`);
+          assert.equal(valueOf(`${wrap(other)} ${own}`), "150ms", `R14-runtime-13: before the default: ${wrap(other)}`);
+          assert.equal(valueOf(wrap(other)), "0ms", `R14-runtime-13: the only value: ${wrap(other)}`);
+        }
+        assert.equal(valueOf(`:root { --duration-fast: 150ms; ${rule} { --duration-fast: 0ms; } }`), "150ms", `R14-runtime-13: nested in the rule: ${rule}`);
+        assert.equal(valueOf(`.card { --duration-fast: 150ms; } ${rule} { .card { --duration-fast: 0ms; } }`), "150ms", `R14-runtime-13: in a component: ${rule}`);
+        assert.equal(valueOf(`${own} @media (prefers-color-scheme: dark) { ${rule} { ${other} } }`, true), undefined, `R14-runtime-13: conditional dark, no dark default: ${rule}`);
+        assert.equal(valueOf(`${own} .dark { --duration-fast: 90ms; } ${rule} { .dark { --duration-fast: 0ms; } }`, true), "90ms", `R14-runtime-13: conditional dark, dark default: ${rule}`);
+      }
+      // These hold on every screen, so the last one still wins.
+      for (const rule of [
+        "@media screen",
+        "@media all",
+        "@media only screen",
+        "@media print, screen",
+        "@media not print",
+        "@media (prefers-reduced-motion: no-preference)",
+        "@media not (prefers-reduced-motion: reduce)",
+        "@media screen and (prefers-contrast: no-preference)",
+        "@media (prefers-color-scheme: light)",
+        "@media not all and (prefers-color-scheme: dark)",
+      ]) {
+        assert.equal(valueOf(`${own} ${rule} { ${other} }`), "0ms", `R14-runtime-13: ${rule}`);
+      }
+      for (const rule of ["@media (prefers-color-scheme: dark)", "@media not (prefers-color-scheme: light)"]) {
+        const css = `${own} ${rule} { ${other} }`;
+        assert.deepEqual([valueOf(css), valueOf(css, true)], ["150ms", "0ms"], `R14-runtime-13: ${rule}`);
+      }
+      const layer = (name, ms) => `@layer ${name} { :root { --duration-fast: ${ms}ms; } }`;
+      for (const [css, want] of [
+        [`${own} ${layer("base", 0)}`, "150ms"],
+        [layer("base", 0), "0ms"],
+        [`${layer("a", 1)} ${layer("b", 2)}`, "2ms"],
+        [`@layer b, a; ${layer("a", 1)} ${layer("b", 2)}`, "1ms"],
+        [`@layer a { :root { --duration-fast: 1ms; } ${layer("sub", 2)} }`, "1ms"],
+        [`${layer("a", 1)} ${layer("a.sub", 2)}`, "1ms"],
+        [`${layer("", 1)} ${layer("", 2)}`, "2ms"],
+        [`${own} @theme { --duration-fast: 1ms; }`, "150ms"],
+        [`${layer("base", 2)} @theme inline { --duration-fast: 1ms; }`, "2ms"],
+        ["@theme { --duration-fast: 1ms; }", "1ms"],
+        [`${layer("a", 1)} @media print { ${layer("b", 2)} }`, "1ms"],
+      ]) {
+        assert.equal(valueOf(css), want, `R14-runtime-13: ${css}`);
+      }
+      // Across files, in either order of reading.
+      const dir = join(scratch, "r14-cascade");
+      mkdirSync(dir);
+      for (const [a, b] of [[own, `@media print { ${other} }`], [`@media print { ${other} }`, own]]) {
+        writeFileSync(join(dir, "a.css"), a);
+        writeFileSync(join(dir, "b.css"), b);
+        assert.equal(loadDefinedTokens(dir).get("duration.fast"), "150ms", "R14-runtime-13: across files");
+      }
+      // A Figma number has no unit; next to a duration it is milliseconds.
+      for (const [css, figma, matched] of [["150ms", 150, 1], ["0.15s", 150, 1], ["150ms", 0.15, 0], ["200ms", 150, 0], ["150ms", "150", 0]]) {
+        writeFileSync(cssFile, `:root { --duration-fast: ${css}; }`);
+        const figmaFile = join(scratch, "r14-cascade.json");
+        writeFileSync(figmaFile, JSON.stringify({ "duration/fast": figma }));
+        const { summary } = compareVertices({ figmaPath: figmaFile, tokensArg: cssFile });
+        assert.deepEqual([summary.matchedCount, summary.valueDriftCount], [matched, 1 - matched], `R14-runtime-13: ${css} and ${JSON.stringify(figma)}`);
+      }
+    }
+
+    {
+      // R14-runtime-15: figma-diff reads the values of the CSS export as those of the tokens they come from, and Tailwind gets the
+      // same values. Left out: a custom dash (CSS has none) and a gradient, whose stop list is not compared with its JSON form.
+      const tree = exportTypesTree();
+      delete tree.gradient;
+      delete tree.strokestyle.v2;
+      delete tree.border.v1;
+      const jsonFile = join(scratch, "r14-types.tokens.json");
+      const cssFile = join(scratch, "r14-types.css");
+      writeFileSync(jsonFile, JSON.stringify(tree));
+      const css = exportDtcgTokens(tree, "css");
+      writeFileSync(cssFile, css);
+      const source = loadDefinedTokens(jsonFile);
+      const back = loadDefinedTokens(cssFile);
+      const flat = Object.entries(tree).flatMap(([type, tokens]) => Object.entries(tokens).map(([name, t]) => [type, name, t.$value]));
+      for (const [type, name, value] of flat) {
+        if (type === "typography") {
+          for (const [sub, v] of Object.entries(value)) {
+            const got = back.get(`${type}-${name}-${sub.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
+            assert.ok(valuesMatch(Array.isArray(v) ? '"Exo 2", serif' : v, got, null, { allowFontWeightCoercion: sub === "fontWeight" }), `R14-runtime-15: ${type}.${name}.${sub}: ${JSON.stringify(v)} is read back as ${got}`);
+          }
+        } else {
+          const [want, got] = [source.get(`${type}.${name}`), back.get(`${type}.${name}`)];
+          assert.ok(want !== undefined && got !== undefined && valuesMatch(want, got), `R14-runtime-15: ${type}.${name}: ${want} is read back as ${got}`);
+        }
+      }
+      const values = (text) => [...text.matchAll(/^ {2}--[\w-]+: (.*);$/gm)].map((m) => m[1]);
+      assert.deepEqual(values(exportDtcgTokens(tree, "tailwind-v4")), values(css), "R14-runtime-15: tailwind-v4");
+      // One table of weight names for the exports and for the comparison, in every spelling.
+      for (const [name, n] of Object.entries(FONT_WEIGHT_KEYWORDS)) {
+        writeFileSync(cssFile, `:root { --font-weight-x: ${n}; }`);
+        const figmaFile = join(scratch, "r14-weight.json");
+        for (const spelling of [name, name.replace(/(^|-)(\w)/g, (m, dash, c) => c.toUpperCase()), name.replace("-", " ")]) {
+          writeFileSync(figmaFile, JSON.stringify({ "font/weight/x": spelling }));
+          assert.equal(compareVertices({ figmaPath: figmaFile, tokensArg: cssFile }).summary.matchedCount, 1, `R14-runtime-15: ${spelling} and ${n}`);
+        }
+      }
+    }
+
+    // R14-tokens-61: Figma has a line height in px and an opacity from 0 to 100, both as plain numbers.
+    {
+      const [figmaFile, cssFile] = [join(scratch, "r14-61.json"), join(scratch, "r14-61.css")];
+      for (const [key, figma, css, isSame] of [
+        ["line-height/body", 24, "24px", true],
+        ["line-height/body", 24, "1.5rem", true],
+        ["line-height/body", 24, "28px", false],
+        ["line-height/body", 24, "1.5", false],
+        ["line-height/body", 24, "1.5em", false],
+        ["line-height/body", 1.5, "1.5", true],
+        ["line-height/body", 1.5, "1.5px", false],
+        ["opacity/half", 50, "0.5", true],
+        ["opacity/half", 50, "50%", true],
+        ["opacity/half", 0.5, "0.5", true],
+        ["opacity/half", 50, "0.6", false],
+        ["opacity/half", 100, "1", true],
+      ]) {
+        writeFileSync(figmaFile, JSON.stringify({ [key]: figma }));
+        writeFileSync(cssFile, `:root { --${key.replace("/", "-")}: ${css}; }`);
+        const { summary } = compareVertices({ figmaPath: figmaFile, tokensArg: cssFile });
+        assert.deepEqual([summary.matchedCount, summary.valueDriftCount], isSame ? [1, 0] : [0, 1], `R14-tokens-61: ${key} ${figma} and ${css}`);
       }
     }
 

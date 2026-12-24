@@ -62,6 +62,10 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "ms": {
+            "description": "Wall time of the suite in milliseconds.",
+            "type": "number"
           }
         }
       }

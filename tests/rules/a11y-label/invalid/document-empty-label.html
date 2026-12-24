@@ -1,0 +1,7 @@
+<!-- expect: 3 - two empty labels, and a reference to an element that does not exist -->
+<!doctype html>
+<html lang="en"><head><title>t</title></head><body><main>
+<input type="checkbox" id="c1"><label for="c1"></label>
+<input type="text" id="t1"><label for="t1"> </label>
+<input type="text" aria-labelledby="missing">
+</main></body></html>

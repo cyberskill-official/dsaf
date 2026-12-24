@@ -1,0 +1,40 @@
+{
+  "note": "Public repositories pinned by commit. Nothing from them is committed here: the runner fetches the scanned paths on demand into .cache/. See README.md.",
+  "repositories": [
+    {
+      "repo": "gothinkster/react-redux-realworld-example-app",
+      "commit": "ee72eba4056392c95a27bc48d385d3f54ba38a18",
+      "license": "MIT",
+      "framework": "react",
+      "paths": ["public/index.html", "src"]
+    },
+    {
+      "repo": "realworld-apps/vue-realworld-example-app",
+      "commit": "d461064469586211b0d9c87457e47093e8e6116e",
+      "license": "MIT",
+      "framework": "vue",
+      "paths": ["index.html", "src"]
+    },
+    {
+      "repo": "realworld-apps/angular-realworld-example-app",
+      "commit": "a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c",
+      "license": "MIT",
+      "framework": "angular",
+      "paths": ["src"]
+    },
+    {
+      "repo": "sveltejs/realworld",
+      "commit": "df796708040f5200ec572b28ab7f88ecee5794dd",
+      "license": "MIT",
+      "framework": "svelte",
+      "paths": ["src", "static"]
+    },
+    {
+      "repo": "inertiajs/pingcrm",
+      "commit": "59c77d038f47758417119c28d840025caa9aac6d",
+      "license": "MIT",
+      "framework": "vue",
+      "paths": ["resources/css", "resources/js"]
+    }
+  ]
+}

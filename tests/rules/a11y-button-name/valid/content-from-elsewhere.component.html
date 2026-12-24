@@ -1,0 +1,5 @@
+<!-- The caller, a component or the server gives the text, so this file does not prove that it is missing. -->
+<button (click)="save()"><ng-content></ng-content></button>
+<button><app-icon-label></app-icon-label></button>
+<button><ng-container *ngTemplateOutlet="label"></ng-container></button>
+<button><i *ngIf="icon; else text"></i></button>

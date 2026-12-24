@@ -16,6 +16,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { CLI_COMMANDS, cliUsage, MANIFEST_VERSION, MCP_TOOL_DEFINITIONS } from "../skill/scripts/command-manifest.mjs";
 import { renderHtmlReport } from "../skill/scripts/generate-html-report.mjs";
+import { validate as validateJsonSchema } from "../tests/schemas/validate.mjs";
+import { createSections } from "../skill/scripts/sections-selftest.mjs";
+import { budgetMs } from "../skill/scripts/timing-budget-selftest.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
@@ -40,6 +43,132 @@ function runNode(scriptPath, args = [], opts = {}) {
   }
   if (res.status !== 0) process.exit(res.status || 1);
   return res.stdout || "";
+}
+
+/**
+ * The integrity gate, and the proof that `dsaf integrity --json` matches schemas/dsaf-integrity-1.schema.json: one run
+ * serves both, so no other job has to run every self-test again only to look at the shape of the report.
+ * Errors and the output of a failing suite arrive on stderr as they happen; the steps and the time of each suite are
+ * printed from the report.
+ */
+export function runIntegrityAndCheckItsReport(integrityPath, jobs) {
+  console.log("==> Skill integrity: every --self-test suite (a few minutes; the time of each suite follows at the end)...");
+  const res = spawnSync(process.execPath, [integrityPath, "--json", ...(jobs ? ["--jobs", jobs] : [])], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  let report;
+  try {
+    report = JSON.parse(res.stdout || "");
+  } catch {
+    console.error(`ERROR: check-integrity.mjs --json did not print one JSON document (status=${res.status}): ${String(res.stdout || res.error?.message || "").slice(0, 400)}`);
+    process.exit(1);
+  }
+  const schema = JSON.parse(readFileSync(join(REPO_ROOT, "schemas/dsaf-integrity-1.schema.json"), "utf8"));
+  const schemaErrors = validateJsonSchema(report, schema);
+  // The check has to be able to fail: the same report with one field of the wrong type must be rejected.
+  const rejectsBroken = validateJsonSchema({ ...report, passed: "yes" }, schema).length > 0 && validateJsonSchema({ ...report, selfTests: [{ script: 1 }] }, schema).length > 0;
+  if (schemaErrors.length > 0 || !rejectsBroken) {
+    console.error(`ERROR: dsaf integrity --json does not match schemas/dsaf-integrity-1.schema.json: ${schemaErrors.slice(0, 10).join("; ") || "the validator accepted a broken report"}`);
+    process.exit(1);
+  }
+  for (const step of report.steps) console.log(`==> [${step.step}/4] ${step.name}: ${step.status}`);
+  for (const t of report.selfTests) console.log(`  ${t.script}: ${t.passed ? "passed" : "FAILED"}${typeof t.ms === "number" ? ` in ${(t.ms / 1000).toFixed(1)}s` : ""}`);
+  if (res.status !== 0 || report.passed !== true) {
+    const failed = report.selfTests.filter((t) => !t.passed).map((t) => t.script);
+    console.error(`ERROR: skill integrity failed${failed.length > 0 ? ` (self-tests: ${failed.join(", ")})` : ""}: ${report.error?.message || `exit ${res.status}`}`);
+    process.exit(res.status || 1);
+  }
+  console.log(`SKILL_INTEGRITY_ALL_PASSED (v${report.version}; report matches dsaf-integrity/1)`);
+}
+
+/** R14-release-4: the section helper of the self-test suites (skill/scripts/sections-selftest.mjs). */
+export async function checkSelfTestSections() {
+  const run = async (argv, env = {}) => {
+    const lines = [];
+    const { section, finish } = createSections({ argv, env, out: (l) => lines.push(l), err: (l) => lines.push(l) });
+    const order = [];
+    section("alpha-one", () => order.push("alpha-one"));
+    section("beta-fails", () => {
+      order.push("beta-fails");
+      assert.equal(1, 2, "expected failure");
+    });
+    await section("gamma-async", async () => {
+      await null;
+      order.push("gamma-async");
+    });
+    await section("delta-async-fails", () => Promise.reject(new Error("rejected on purpose")));
+    assert.throws(() => section("alpha-one", () => {}), /defined twice/);
+    return { order, failed: finish(), text: lines.join("\n") };
+  };
+  const all = await run(["node", "x", "--self-test"]);
+  assert.deepEqual(all.order, ["alpha-one", "beta-fails", "gamma-async"], "a failed section does not stop the ones after it");
+  assert.equal(all.failed, 2);
+  assert.doesNotMatch(all.text, /  ok   /, "a full run lists failures only");
+  assert.match(all.text, /  FAIL beta-fails \(\d+ ms\)\n[\s\S]*expected failure/);
+  assert.match(all.text, /2 of 4 self-test sections failed: beta-fails, delta-async-fails/);
+  for (const argv of [["--filter", "ALPHA,gamma"], ["--filter=alpha, gamma"]]) {
+    const part = await run(argv);
+    assert.deepEqual([part.order, part.failed], [["alpha-one", "gamma-async"], 0], `filter ${argv.join(" ")}`);
+    assert.match(part.text, /  ok   alpha-one \(\d+ ms\)/);
+    assert.match(part.text, /ran 2 of 4 sections/);
+  }
+  assert.deepEqual((await run([], { DSAF_SELFTEST_FILTER: "beta" })).order, ["beta-fails"]);
+  assert.deepEqual((await run(["--filter", "alpha"], { DSAF_SELFTEST_FILTER: "beta" })).order, ["alpha-one"], "the flag wins over the environment");
+  // An async section nobody awaits settles after finish(): it must count as a failure, not as nothing.
+  const lines = [];
+  const late = createSections({ argv: [], env: {}, out: (l) => lines.push(l), err: (l) => lines.push(l) });
+  late.section("late", async () => {
+    await null;
+    throw new Error("too late");
+  });
+  assert.equal(late.finish(), 1, "R14-release-6: an async section that was not awaited fails");
+  assert.match(lines.join("\n"), /FAIL late: async section not awaited/);
+  const none = await run(["--filter", "nosuch"]);
+  assert.equal(none.failed, 1, "a filter that matches nothing fails");
+  assert.match(none.text, /no self-test section matches 'nosuch'/);
+}
+
+/** The file list `npm pack` would publish from the working tree as it is now. Exits 1 when npm fails. */
+export function npmPackDryRunFiles() {
+  const npmExecPath = process.env.npm_execpath;
+  const packRes =
+    npmExecPath && /\.(?:[cm]?js)$/i.test(npmExecPath)
+      ? spawnSync(process.execPath, [npmExecPath, "pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8" })
+      : spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8", shell: process.platform === "win32" });
+  if (packRes.error || packRes.status !== 0) {
+    console.error(`ERROR: npm pack --dry-run --json failed: ${packRes.error?.message || packRes.stderr || packRes.stdout}`);
+    process.exit(1);
+  }
+  let packedFiles = [];
+  try {
+    const parsed = JSON.parse(packRes.stdout || "[]");
+    // npm <= 11 prints an array of packages; npm 12 prints an object keyed by package name.
+    const first = Array.isArray(parsed) ? parsed[0] : Object.values(parsed || {})[0];
+    packedFiles = first && Array.isArray(first.files) ? first.files.map((f) => String(f.path || "")) : [];
+  } catch (err) {
+    console.error(`ERROR: invalid JSON from npm pack --dry-run --json: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  if (packedFiles.length === 0) {
+    console.error("ERROR: npm pack --dry-run --json produced an empty file list");
+    process.exit(1);
+  }
+  return packedFiles;
+}
+
+/** Packed files git does not know (neither committed nor staged). Empty outside a git work tree, where nothing can be said. */
+export function packedFilesUnknownToGit(packedFiles, trackedFiles) {
+  if (!trackedFiles) return [];
+  const tracked = new Set(trackedFiles);
+  return packedFiles.filter((p) => !tracked.has(p));
+}
+
+export function gitTrackedFiles() {
+  const res = spawnSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  return res.status === 0 && !res.error ? res.stdout.split("\0").filter(Boolean) : null;
 }
 
 function scanRepoTexts(dir, out = []) {
@@ -327,13 +456,14 @@ export function isPackageFilesSafe(entries, forbiddenProbes = collectForbiddenPa
   return hasPositive;
 }
 
-function main() {
+async function main() {
   let values;
   let positionals;
   try {
     ({ values, positionals } = parseArgs({
       allowPositionals: true,
       options: {
+        jobs: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
     }));
@@ -342,8 +472,12 @@ function main() {
     process.exit(2);
   }
   if (values.help) {
-    console.log(cliUsage("Usage: node scripts/verify-repo.mjs [--help]"));
+    console.log(cliUsage("Usage: node scripts/verify-repo.mjs [--jobs <n>] [--help]\n  --jobs <n>  Self-test suites run at the same time (passed to check-integrity.mjs; default: 4)"));
     process.exit(0);
+  }
+  if (values.jobs !== undefined && !/^[1-9][0-9]?$/.test(values.jobs)) {
+    console.error("ERROR: --jobs must be an integer from 1 to 99.");
+    process.exit(2);
   }
   if (positionals.length > 0) {
     console.error(`Error: unexpected argument '${positionals[0]}'.`);
@@ -369,7 +503,8 @@ function main() {
     console.error("ERROR: verify-repo.mjs --bogus must exit 2");
     process.exit(1);
   }
-  runNode(integrityPath);
+  await checkSelfTestSections();
+  runIntegrityAndCheckItsReport(integrityPath, values.jobs);
 
   console.log("==> [2/4] Verifying calibration/synthetic fixtures & zero legacy evolve trees...");
   if (existsSync(join(REPO_ROOT, "evolve")) || existsSync(join(REPO_ROOT, ".evolve"))) {
@@ -507,29 +642,9 @@ function main() {
     console.error("ERROR: package.json#files glob matcher regression detected");
     process.exit(1);
   }
-  const npmExecPath = process.env.npm_execpath;
-  const packRes =
-    npmExecPath && /\.(?:[cm]?js)$/i.test(npmExecPath)
-      ? spawnSync(process.execPath, [npmExecPath, "pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8" })
-      : spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8", shell: process.platform === "win32" });
-  if (packRes.error || packRes.status !== 0) {
-    console.error(`ERROR: npm pack --dry-run --json failed: ${packRes.error?.message || packRes.stderr || packRes.stdout}`);
-    process.exit(1);
-  }
-  let packedFiles = [];
-  try {
-    const parsed = JSON.parse(packRes.stdout || "[]");
-    // npm <= 11 prints an array of packages; npm 12 prints an object keyed by package name.
-    const first = Array.isArray(parsed) ? parsed[0] : Object.values(parsed || {})[0];
-    packedFiles = first && Array.isArray(first.files) ? first.files.map((f) => String(f.path || "")) : [];
-  } catch (err) {
-    console.error(`ERROR: invalid JSON from npm pack --dry-run --json: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-  }
-  if (packedFiles.length === 0) {
-    console.error("ERROR: npm pack --dry-run --json produced an empty file list");
-    process.exit(1);
-  }
+  const packedFiles = npmPackDryRunFiles();
+  assert.deepEqual(packedFilesUnknownToGit(["bin/dsaf.mjs", "skill/tmp.log"], ["bin/dsaf.mjs"]), ["skill/tmp.log"], "R14-release-1: a packed file git does not know is reported");
+  assert.deepEqual(packedFilesUnknownToGit(["bin/dsaf.mjs"], null), [], "R14-release-1: outside a git work tree nothing is reported");
   const packForbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|tests|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
   const leakedPackPaths = packedFiles.filter((p) => packForbiddenRe.test(p));
   if (leakedPackPaths.length > 0) {
@@ -1172,19 +1287,25 @@ function main() {
         }
         for (const [cmdName, cmdCfg] of Object.entries(cfg.commands || {})) {
           const stdinInput = Array.isArray(cmdCfg.stdinNdjson) ? cmdCfg.stdinNdjson.join("\n") + "\n" : undefined;
-          const t0 = performance.now();
-          const res = spawnSync(process.execPath, [join(REPO_ROOT, entryRel), ...(cmdCfg.args || [])], {
-            cwd: REPO_ROOT,
-            input: stdinInput,
-            encoding: "utf8",
-            env: budgetEnv,
-          });
-          const elapsedMs = Math.round(performance.now() - t0);
-          if (res.status !== 0) {
-            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' failed (status=${res.status}): ${res.stderr}`);
+          // Best of three: one slow process start on a loaded runner is not a regression, three in a row are.
+          // budgetMs: the written number under DSAF_TIMING_STRICT=1, four times it (at least two seconds) elsewhere.
+          const maxMs = budgetMs(cmdCfg.maxColdStartMs);
+          let elapsedMs = Infinity;
+          for (let attempt = 0; attempt < 3 && elapsedMs > maxMs; attempt++) {
+            const t0 = performance.now();
+            const res = spawnSync(process.execPath, [join(REPO_ROOT, entryRel), ...(cmdCfg.args || [])], {
+              cwd: REPO_ROOT,
+              input: stdinInput,
+              encoding: "utf8",
+              env: budgetEnv,
+            });
+            elapsedMs = Math.min(elapsedMs, Math.round(performance.now() - t0));
+            if (res.status !== 0) {
+              throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' failed (status=${res.status}): ${res.stderr}`);
+            }
           }
-          if (elapsedMs > cmdCfg.maxColdStartMs) {
-            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' cold start ${elapsedMs}ms > ${cmdCfg.maxColdStartMs}ms`);
+          if (elapsedMs > maxMs) {
+            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' cold start ${elapsedMs}ms > ${maxMs}ms (best of three)`);
           }
           if (typeof cmdCfg.maxRuntimeModules === "number") {
             const modLog = join(rtProbeDir, `${cmdName.replace(/[^A-Za-z0-9_-]/g, "_")}.log`);
@@ -1371,12 +1492,13 @@ function main() {
     console.error("ERROR: sync-claude-plugin.mjs --bogus must exit 2");
     process.exit(1);
   }
-  runNode(syncPluginPath, ["--check"]);
+  // plugins/dsaf/ is regenerated in the release commit only (the marketplace serves it from main, so it must hold
+  // released code): the release preflight in publish.yml runs `sync-claude-plugin.mjs --check`, not this suite.
   // The release script only runs at release time, so its own suite runs here: it covers how --release-notes
   // turns the Unreleased section into the section of the version being released.
   runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--self-test"]);
+  runNode(join(REPO_ROOT, "scripts/action-validate-paths.mjs"), ["--self-test"]);
   runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--check"]);
-  runNode(join(REPO_ROOT, "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"));
   const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
   const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");
   for (const [label, p] of [["skill/resources/preview-shell.html", skillPreviewPath], ["docs/public/demo/preview-shell.html", docsPreviewPath]]) {
@@ -1439,6 +1561,15 @@ function main() {
     }
   }
 
+  // Last, after every suite has run: the release job publishes from the tree `npm test` leaves behind, so a file a
+  // test wrote under bin/, skill/ or schemas/ would be published with it. Everything npm would pack now must be a
+  // file git knows (committed or staged).
+  const strayPacked = packedFilesUnknownToGit(npmPackDryRunFiles(), gitTrackedFiles());
+  if (strayPacked.length > 0) {
+    console.error(`ERROR: npm would publish file(s) git does not know: ${strayPacked.join(", ")}. Delete them (a test left them behind), or 'git add' them if they are new source files.`);
+    process.exit(1);
+  }
+
   const junk = scanDisallowedOsFiles(REPO_ROOT);
   if (junk.length > 0) {
     console.error(`ERROR: OS/cache junk present: ${junk.join(", ")}`);
@@ -1474,4 +1605,9 @@ function canonPath(p) {
 }
 
 const isEntry = Boolean(process.argv[1]) && canonPath(process.argv[1]) === canonPath(fileURLToPath(import.meta.url));
-if (isEntry) main();
+if (isEntry) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

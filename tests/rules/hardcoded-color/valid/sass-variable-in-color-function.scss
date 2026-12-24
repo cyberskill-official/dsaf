@@ -1,0 +1,2 @@
+.a { color: rgba($black, .12); border-color: rgba(colors.$ink, .6); }
+.b { background: color-mix(in srgb, $ink 20%, transparent); fill: rgb($ink / 50%); }

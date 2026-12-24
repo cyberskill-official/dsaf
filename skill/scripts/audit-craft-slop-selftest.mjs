@@ -1030,6 +1030,23 @@ colors:
       assert.equal(s1218Match.consistencyScore, 100);
     }
 
+    {
+      // R14-tokens-81: lines that run down (writing-mode: vertical-rl) are as long as the box is high. Sizes as Chromium gives them.
+      const text = "The quick brown fox jumps over the lazy dog and then it walks home again. ".repeat(4);
+      const lineLength = (box) => evaluateTypographyCraft({ proseBlocks: [{ tag: "p", isProse: true, isWrapped: true, fontSize: 16, lineHeight: 24, text, ...box }] }).findings.filter((f) => f.ruleId === "dsaf/craft-line-length").map((f) => /~\d+ch/.exec(f.message)[0]);
+      for (const [box, want] of [
+        [{ width: 240, height: 475, lineCount: 10, longestLineChars: 64 }, []],
+        [{ width: 280, height: 515, lineCount: 10, longestLineChars: 64 }, []], // with a padding
+        [{ width: 144, height: 850, lineCount: 6, longestLineChars: 113 }, ["~102ch"]],
+        [{ width: 720, height: 150, lineCount: 30, longestLineChars: 21 }, ["~18ch"]],
+        [{ width: 1100, height: 96, lineCount: 4, longestLineChars: 148 }, ["~132ch"]],
+        [{ width: 150, height: 720, lineCount: 30, longestLineChars: 21 }, ["~18ch"]],
+        [{ width: 480, height: 240, lineCount: 10, longestLineChars: 65 }, []],
+      ]) {
+        assert.deepEqual(lineLength(box), want, `R14-tokens-81: ${JSON.stringify(box)}`);
+      }
+    }
+
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);
     return 0;
   } finally {

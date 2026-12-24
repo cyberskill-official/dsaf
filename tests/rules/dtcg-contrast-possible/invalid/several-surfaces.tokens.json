@@ -1,0 +1,40 @@
+{
+  "$description": "One note per text token, however many surfaces it fails on.",
+  "color": {
+    "$type": "color",
+    "text": {
+      "primary": {
+        "$value": "#111827"
+      },
+      "secondary": {
+        "$value": "#4b5563"
+      },
+      "link": {
+        "$value": "#2563eb"
+      },
+      "on-primary": {
+        "$value": "#ffffff"
+      },
+      "onDanger": {
+        "$value": "#ffffff"
+      }
+    },
+    "bg": {
+      "page": {
+        "$value": "#ffffff"
+      },
+      "primary": {
+        "$value": "#2563eb"
+      },
+      "danger": {
+        "$value": "#dc2626"
+      },
+      "success": {
+        "$value": "#16a34a"
+      },
+      "tooltip": {
+        "$value": "#111827"
+      }
+    }
+  }
+}

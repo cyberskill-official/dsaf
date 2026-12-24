@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   CLASSIFY_MODULE_URL,
@@ -403,7 +404,7 @@ export function runSelfTest({
     );
     const tNfa = performance.now();
     classifyVisualDiff(routeAndTrailDiff, { ignore: [`${"a/**/".repeat(25)}z`] });
-    assert.ok(performance.now() - tNfa < 2500, "R7-ENG-M3: NFA glob matching must remain strictly linear");
+    assert.ok(performance.now() - tNfa < budgetMs(2500), "R7-ENG-M3: NFA glob matching must remain strictly linear");
 
     // R9-SEC-H3 & R10-SEC-M7: Repeated `css( `, `styled( `, and `cn("a" ` calls stay strictly linear
     const cssCallBombDiff = [
@@ -417,7 +418,7 @@ export function runSelfTest({
     ].join("\n");
     const tCss0 = performance.now();
     classifyVisualDiff(cssCallBombDiff);
-    assert.ok(performance.now() - tCss0 < 2500, "R10-SEC-M7: repeated css( / styled( / cn( calls must parse in <2500ms");
+    assert.ok(performance.now() - tCss0 < budgetMs(2500), "R10-SEC-M7: repeated css( / styled( / cn( calls must parse in <2500ms");
 
     const cliBaseMdRes = spawnSync(
       process.execPath,
@@ -532,7 +533,7 @@ export function runSelfTest({
     ].join("\n");
     const tR41 = performance.now();
     const r41Res = classifyVisualDiff(r41Diff);
-    assert.ok(performance.now() - tR41 < 500, "R-41: deeply nested cn(...) calls must scan linearly");
+    assert.ok(performance.now() - tR41 < budgetMs(500), "R-41: deeply nested cn(...) calls must scan linearly");
     assert.equal(r41Res.bucket, "interaction-affecting", "R-41: outer cn(...) must still extract inner 'flex' token");
 
     // R2-03: Multi-line className={cn(...)} continuation lines extract quoted & conditional Tailwind utilities
@@ -686,7 +687,7 @@ export function runSelfTest({
       ].join("\n");
       const tSt = performance.now();
       classifyVisualDiff(r215Styled);
-      assert.ok(performance.now() - tSt < 500, "R2-15: nested styled(...) calls must scan linearly");
+      assert.ok(performance.now() - tSt < budgetMs(500), "R2-15: nested styled(...) calls must scan linearly");
 
       const r215Attr = [
         "diff --git a/src/AttrBomb.tsx b/src/AttrBomb.tsx",
@@ -696,7 +697,7 @@ export function runSelfTest({
       ].join("\n");
       const tAt = performance.now();
       const attrRes = classifyVisualDiff(r215Attr);
-      assert.ok(performance.now() - tAt < 500, "R2-15: nested className={...} must scan linearly");
+      assert.ok(performance.now() - tAt < budgetMs(500), "R2-15: nested className={...} must scan linearly");
       assert.equal(attrRes.bucket, "interaction-affecting");
     }
 
@@ -774,7 +775,7 @@ export function runSelfTest({
       ].join("\n");
       const tTpl0 = performance.now();
       classifyVisualDiff(r310Bomb);
-      assert.ok(performance.now() - tTpl0 < 1000, "R3-10: unclosed template interpolations must scan linearly");
+      assert.ok(performance.now() - tTpl0 < budgetMs(1000), "R3-10: unclosed template interpolations must scan linearly");
 
       // R3-11: TS generics & nested parens in styled / css / makeStyles
       const r311GenTpl = [
@@ -1022,7 +1023,7 @@ export function runSelfTest({
       ]) {
         const tAng0 = performance.now();
         classifyVisualDiff(`diff --git a/src/B.tsx b/src/B.tsx\n+++ b/src/B.tsx\n@@ -1 +1 @@\n${payload}`);
-        assert.ok(performance.now() - tAng0 < 5000, "R4-03: repeated unclosed <A< tokens must scan linearly (<5000ms)");
+        assert.ok(performance.now() - tAng0 < budgetMs(5000), "R4-03: repeated unclosed <A< tokens must scan linearly (<5000ms)");
       }
       assert.equal(
         classifyVisualDiff("diff --git a/src/A.tsx b/src/A.tsx\n+++ b/src/A.tsx\n@@ -1 +1 @@\n+<div /><span disabled />").bucket,
@@ -1140,7 +1141,7 @@ export function runSelfTest({
       const r407Perf = `+const ok = ${"style < 10 && css < 10 && ".repeat(5000)}a > b;`;
       const t407 = performance.now();
       classifyVisualDiff(`diff --git a/src/a.css.ts b/src/a.css.ts\n+++ b/src/a.css.ts\n@@ -1 +1 @@\n${r407Perf}`);
-      assert.ok(performance.now() - t407 < 5000, "R4-07: repeated < comparisons must stay linear (<5000ms)");
+      assert.ok(performance.now() - t407 < budgetMs(5000), "R4-07: repeated < comparisons must stay linear (<5000ms)");
     }
 
     // R5-01..R5-11, R5-15..R5-17: Round 5 regressions + clean controls
@@ -1352,7 +1353,7 @@ export function runSelfTest({
       );
       const t510 = performance.now();
       classifyVisualDiff(mkDiff("src/A.tsx", `+const x = ${"a = /[; ".repeat(10000)}`));
-      assert.ok(performance.now() - t510 < 5000, "R5-10: repeated unclosed /[ regex candidates must stay linear (<5000ms)");
+      assert.ok(performance.now() - t510 < budgetMs(5000), "R5-10: repeated unclosed /[ regex candidates must stay linear (<5000ms)");
 
       // R5-11: Exclude .tsx/.jsx from markup CSS semicolon mode so TS interface fields don't false-positive
       assert.equal(
@@ -1413,7 +1414,7 @@ export function runSelfTest({
       // R5-17: O(N) precomputed quoted ranges in findTokenRefsOnLine & no duplicate helperRe inside attrHeadRe {...}
       const t517 = performance.now();
       classifyVisualDiff(mkDiff("src/A.tsx", `+const x = ${"{colors.map} ".repeat(40000)}`));
-      assert.ok(performance.now() - t517 < 5000, "R5-17: 40k unquoted {colors.map} matches must stay linear (<5000ms)");
+      assert.ok(performance.now() - t517 < budgetMs(5000), "R5-17: 40k unquoted {colors.map} matches must stay linear (<5000ms)");
       const r517Tw = classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={cn("fixed")} />'));
       assert.equal(r517Tw.evidence.interactionProperties.length, 1, "R5-17: className={cn('fixed')} must emit exactly 1 interactionProperties entry");
       assert.equal(
@@ -1452,7 +1453,7 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         classifyVisualDiff(mkDiff(file, payload));
-        assert.ok(performance.now() - t0 < 5000, `R6-03 (${label}) must finish in <5000ms`);
+        assert.ok(performance.now() - t0 < budgetMs(5000), `R6-03 (${label}) must finish in <5000ms`);
       }
 
       // R6-04: Exit CSS comment mode at root ` and </style> mid-line
@@ -1657,7 +1658,7 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         classifyVisualDiff(mkDiff("src/A.tsx", payload));
-        assert.ok(performance.now() - t0 < 5000, `R7-01 (${label}) must finish in <5000ms`);
+        assert.ok(performance.now() - t0 < budgetMs(5000), `R7-01 (${label}) must finish in <5000ms`);
       }
       assert.equal(
         classifyVisualDiff(mkDiff("src/A.tsx", `+const x = ${"<A>(x): ".repeat(500)}<Modal>(Hi): ok</Modal>`)).bucket,
@@ -1673,7 +1674,7 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         classifyVisualDiff(mkDiff("src/A.tsx", payload));
-        assert.ok(performance.now() - t0 < 5000, `R7-02 (${label}) must finish in <5000ms`);
+        assert.ok(performance.now() - t0 < budgetMs(5000), `R7-02 (${label}) must finish in <5000ms`);
       }
       assert.equal(
         classifyVisualDiff(mkDiff("src/A.tsx", '+const a = /[; ]/"; const b = /[/*]/; const c = <div className={"fixed"} />;')).bucket,
@@ -1908,7 +1909,7 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         classifyVisualDiff(mkDiff(file, payload));
-        assert.ok(performance.now() - t0 < 5000, `R8-01 (${label}) must finish in <5000ms`);
+        assert.ok(performance.now() - t0 < budgetMs(5000), `R8-01 (${label}) must finish in <5000ms`);
       }
 
       // R8-02: extractTailwindClassTokens object-key advance & O(N) bound
@@ -1925,7 +1926,7 @@ export function runSelfTest({
       );
       const tR802 = performance.now();
       classifyVisualDiff(mkDiff("src/A.tsx", `+<div className={{ ${"a".repeat(20_000)}: 1 }} />`));
-      assert.ok(performance.now() - tR802 < 5000, "R8-02: 20k object key in className must finish in <5000ms");
+      assert.ok(performance.now() - tR802 < budgetMs(5000), "R8-02: 20k object key in className must finish in <5000ms");
 
       // R8-03: continuingOpenStyleObj preserves trailing props at depth >= 2
       assert.equal(
@@ -2124,7 +2125,7 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         classifyVisualDiff(mkDiff("src/A.vue", payload));
-        assert.ok(performance.now() - t0 <= 5000, `R9-01 (${label}) must finish in <=5000ms`);
+        assert.ok(performance.now() - t0 <= budgetMs(5000), `R9-01 (${label}) must finish in <=5000ms`);
       }
       assert.equal(
         classifyVisualDiff(mkDiff("src/A.vue", '+<script>const x = 1;</script><div class="bg-blue-500" />')).bucket,
@@ -2142,7 +2143,7 @@ export function runSelfTest({
         const nestedTs = `+${"<A ".repeat(10_000)}${">a".repeat(10_000)}`;
         const t0 = performance.now();
         const res = classifyVisualDiff(mkDiff("src/a.ts", nestedTs));
-        assert.ok(performance.now() - t0 <= 5000, "R9-02: 10k nested <A in .ts must finish in <=5000ms");
+        assert.ok(performance.now() - t0 <= budgetMs(5000), "R9-02: 10k nested <A in .ts must finish in <=5000ms");
         assert.equal(res.bucket, "logic-only", "R9-02: nested TS type assertion <A <A ...>a>a must classify as logic-only");
         assert.equal(
           classifyVisualDiff(mkDiff("src/a.ts", "+const el = <A x=1>hi</A>;")).bucket,
@@ -3080,7 +3081,7 @@ export function runSelfTest({
         ` const s = ${"`${".repeat(10_000)}\`\n${Array(5_000).fill(" line").join("\n")}\n ${"`}".repeat(10_000)}\`;`
       );
       assert.equal(classifyVisualDiff(deepTplDiff).bucket, "logic-only", "R11-08: 10k nested template frames stay logic-only");
-      assert.ok(performance.now() - t1108Tpl <= 5000, "R11-08: 10k `${` frames + 5k lines must finish <= 5000ms");
+      assert.ok(performance.now() - t1108Tpl <= budgetMs(5000), "R11-08: 10k `${` frames + 5k lines must finish <= 5000ms");
 
       const t1108Styled = performance.now();
       const deepStyledDiff = mkDiff(
@@ -3092,7 +3093,7 @@ export function runSelfTest({
         "interaction-affecting",
         "R11-08 control: 10k styled template frames unwind cleanly back to CSS mode"
       );
-      assert.ok(performance.now() - t1108Styled <= 5000, "R11-08 control: 10k styled `${` frames + 5k lines must finish <= 5000ms");
+      assert.ok(performance.now() - t1108Styled <= budgetMs(5000), "R11-08 control: 10k styled `${` frames + 5k lines must finish <= 5000ms");
 
       // R11-13: Allow trySkipJsRegexFast across < /.../flags without breaking real closing tags
       assert.equal(
@@ -3292,7 +3293,7 @@ export function runSelfTest({
         const t1203 = performance.now();
         const r1203 = classifyVisualDiff(mkDiff("src/A.tsx", payload));
         assert.equal(r1203.bucket, expectedBucket, `R12-03 (${label}) bucket`);
-        assert.ok(performance.now() - t1203 <= 2000, `R12-03 (${label}) must scale O(N) <= 2000ms`);
+        assert.ok(performance.now() - t1203 <= budgetMs(2000), `R12-03 (${label}) must scale O(N) <= 2000ms`);
       }
 
       // R12-04: Suppress bare cssModeForLine / cssDeclLookahead inside markup exprs & non-style quotes while keeping style="..."
@@ -3697,7 +3698,12 @@ export function runSelfTest({
         const tDeep = performance.now();
         const rDeep = classifyVisualDiff(mk("src/Deep.tsx", `@@ -1,${o} +1,${n} @@\n${L.join("\n")}\n`));
         assert.equal(rDeep.bucket, "interaction-affecting", "r13-11: 16k links moved into an inert container");
-        assert.ok(performance.now() - tDeep < 10000, "r13-11: 16k renamed and deeply nested elements must classify in <10000ms (was 71 s when quadratic; the wide margin keeps loaded CI runners from flaking)");
+        assert.ok(performance.now() - tDeep < budgetMs(10000), "r13-11: 16k renamed and deeply nested elements must classify in <10000ms (was 71 s when quadratic; the wide margin keeps loaded CI runners from flaking)");
+      }
+      // R14-gate-30: a moved submodule and a repointed link are one-line diffs that say nothing about what is shown now.
+      for (const [mode, line, what] of [["160000", "Subproject commit ", "submodule"], ["120000", "../shared/", "symbolic link"]]) {
+        const res = classifyVisualDiff(`diff --git a/ui b/ui\nindex 1111111..2222222 ${mode}\n--- a/ui\n+++ b/ui\n@@ -1 +1 @@\n-${line}1\n+${line}2\n`);
+        assert.deepEqual([res.bucket, res.interactionAffectingReasons.some((r) => r.includes(`a ${what} changed`))], ["interaction-affecting", true], "R14-gate-30");
       }
       const attrMove = classifyVisualDiff(mk(OWNER_MATRIX[1][1], OWNER_MATRIX[1][2]));
       assert.ok(attrMove.interactionAffectingReasons.some((r) => /'disabled' added/.test(r)), "owner matrix: disabled move reports the added side");

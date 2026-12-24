@@ -1,0 +1,15 @@
+{
+  "invalid/ng-style.component.html": [2],
+  "invalid/jinja-style.html": [2],
+  "invalid/less-nested-hex.less": [6],
+  "invalid/og-image-response-neighbour.tsx": [6],
+  "invalid/painted-gradient-not-masked.css": [2, 2],
+  "invalid/picker-chrome-and-rainbow.css": [2, 3, 3, 3, 3, 3, 3],
+  "invalid/sass-literal-in-rule-body.scss": [4, 5],
+  "invalid/style-block.astro": [7],
+  "invalid/style-block.svelte": [4],
+  "invalid/style-block.vue": [6],
+  "invalid/translucent-not-transparent.css": [2],
+  "invalid/two.css": [2, 2],
+  "invalid/var-fallback-and-bare.css": [3]
+}

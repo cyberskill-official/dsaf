@@ -14,7 +14,7 @@
 
 **DSAF** is the **Design System Audit Framework** — an end-to-end, zero-dependency framework for auditing design systems, design tokens, component adoption, visual craft, and live accessibility across web front ends. Run it directly from your terminal, inside AI coding agents as an agent skill and Model Context Protocol (MCP) server, or as an automated quality gate on pull requests.
 
-Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.15` ships **172 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
+Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.15` ships **174 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
 
 Explore before installing: [Documentation Site](https://dsaf.cyberskill.world/) · [Sample HTML Audit Report](https://dsaf.cyberskill.world/demo/sample-report.html) · [Interactive Preview Shell Demo](https://dsaf.cyberskill.world/demo/preview-shell.html)
 
@@ -33,7 +33,7 @@ DSAF unifies four pillars in one framework:
 
 1. **Design Token and Contract Governance:** Validates W3C Design Tokens, light and dark theme parity, role-specific contrast pairs, `DESIGN.md` specifications, and up to 4-way design-to-code triangulation.
 2. **Component Architecture and Adoption Telemetry:** Measures design system component adoption weighted by usage opportunity, property overrides, deprecated property usage, React Server Component barrel safety, and Storybook story coverage.
-3. **Forensic Browser Verification and Visual Craft:** Audits live pages and Storybook stories across Chromium, Firefox, and WebKit for Web Content Accessibility Guidelines (WCAG) 2.2 Level AA compliance, WAI-ARIA behavioral patterns, interactive action states, concentric radii, and control alignment.
+3. **Forensic Browser Verification and Visual Craft:** Audits live pages and Storybook stories in a real browser (Chromium by default, WebKit or Firefox with `--browser`) for Web Content Accessibility Guidelines (WCAG) 2.2 Level AA compliance, WAI-ARIA behavioral patterns, interactive action states, concentric radii, and control alignment.
 4. **Three-Tier Policy Gates and Agent Guardrails:** Enforces blocking (`Floor`), reviewable (`Reflex`), and advisory (`Finish`) tiers via inherited `dsaf.config.json` policies, churn-proof baselines, cryptographic SHA-256 receipts, edit-time hooks, and installable design system agent plugins.
 
 ---
@@ -69,7 +69,7 @@ npx @cyberskill/dsaf check .
 npx @cyberskill/dsaf ./apps/web
 ```
 
-`dsaf check` prints the gate verdict (`PASS` or `FAIL`) (`INCOMPLETE` when a runtime target of `--url`, `--routes` or `--storybook` was not analysed; `audit-summary.md` then reads `Pipeline Status: INCOMPLETE`), active `Floor` (blocking) and `Reflex` (warning) finding counts, a `Files:` coverage summary, and the five highest-priority findings, each with its message (offending value and nearest token where there is one). When more findings exist it says how many are hidden and prints the `--format dense` command that lists them all, and it suggests `dsaf fix --dry-run` only when a reported finding has an automatic fix. Exit code `0` indicates the gate passed and `1` indicates a gate failure; `2` and `3` indicate input errors or incomplete analysis ([exit codes](#exit-codes-and-coverage)). Pass `--json` for full structured output or `--format dense` for compact agent-ready output.
+`dsaf check` prints the gate verdict (`PASS` or `FAIL`; `PARTIAL` or `NO FILES` when files were left out; `INCOMPLETE` when a runtime target of `--url`, `--routes` or `--storybook` was not analysed; `audit-summary.md` then reads `Pipeline Status: INCOMPLETE`), active `Floor` (blocking) and `Reflex` (warning) finding counts, a `Files:` coverage summary, and the five highest-priority findings, each with its message (offending value and nearest token where there is one). When more findings exist it says how many are hidden and prints the `--format dense` command that lists them all, and it suggests `dsaf fix --dry-run` only when a reported finding has an automatic fix. Exit code `0` indicates the gate passed and `1` indicates a gate failure; `2` and `3` indicate input errors or incomplete analysis ([exit codes](#exit-codes-and-coverage)). Pass `--json` for full structured output or `--format dense` for compact agent-ready output.
 
 To write an offline HTML report alongside structured JSON, Markdown, reconnaissance, and token outputs:
 
@@ -77,7 +77,7 @@ To write an offline HTML report alongside structured JSON, Markdown, reconnaissa
 npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output
 ```
 
-Always keep generated HTML reports inside `audit-output/` (or pass `--out ./audit-output`): DSAF automatically excludes `audit-output/` from subsequent scans, whereas an HTML file saved at the repository root would be scanned as an application page on later runs.
+Always keep generated HTML reports inside `audit-output/` (or pass `--out ./audit-output`): DSAF does not scan `audit-output/` on later runs (reports of an earlier run are listed as skipped, see [exit codes](docs/exit-codes.md)), whereas an HTML file saved at the repository root would be scanned as an application page on later runs.
 
 ### 2. Integrate with AI coding agents and Model Context Protocol
 
@@ -135,7 +135,7 @@ jobs:
   dsaf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cyberskill-official/dsaf@v2026.12.15
         with:
           target: .
@@ -203,12 +203,12 @@ DSAF searches upward from the target directory to the repository root (never abo
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Gate passed. Inspect `Files:` (or `files` in `--json`): `no_files` and `partial` statuses pass unless `--fail-on-unanalysed` is set. |
-| `1` | Gate failed: active finding at or above `--fail-on`, runtime/regression/`--fail-on-new` failure, or skipped/missing files under `--fail-on-unanalysed`. |
+| `0` | No gate failure. The heading says `PASS` only when every file in scope was judged; `PARTIAL` and `NO FILES` mean files were left out (see `Files:` or `files` in `--json`). |
+| `1` | Gate failed: active finding at or above `--fail-on`, runtime/regression/`--fail-on-new` failure, a supported file skipped for its size or binary content (allow with `--no-fail-on-unanalysed`), or any skipped/missing file under `--fail-on-unanalysed`. |
 | `2` | Usage, configuration, or input error (unknown flag, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, unwritable output, broken configuration lock). |
 | `3` | Incomplete execution: an in-scope file failed to read or analyze, a token JSON file failed to parse, a `dsaf runtime` target could not be loaded, or analysis crashed, exceeded depth limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
 
-Every audit reports `files: { discovered, analysed, excluded[], skipped[{path, reason}], failed[{path, reason}] }` with exact `excludedCount`, `skippedCount`, and `failedCount` totals (individual lists cap at 200 entries). Files are skipped with explicit reasons when they exceed the file size limit (default 1 MB via `maxFileSize`, `DSAF_MAX_FILE_BYTES`, or `--max-file-size`), exceed the per-file timeout (`10s` / `DSAF_FILE_TIMEOUT_MS`), are binary, or use unsupported formats (`.sass`, `.styl`, `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`). Less (`.less`, read as SCSS), PostCSS (`.pcss`, `.postcss`, read as CSS) and MDX (`.mdx`, its JSX and HTML elements only) are analysed; see [source file types](docs/concepts.md#source-file-types). UTF-16 sources are decoded automatically, and `SOURCE_DATE_EPOCH` yields byte-identical JSON timestamps. The generated `check-design-discipline.mjs` guardrail checker follows the same contract: it lists every file it does not analyse on `DSAF_DISCIPLINE_SKIPPED` lines with the path and reason, uses the same `DSAF_MAX_FILE_BYTES` default, and fails on skips when `DSAF_FAIL_ON_SKIPPED=1` is set.
+Every audit reports `files: { discovered, analysed, excluded[], skipped[{path, reason}], failed[{path, reason}] }` with exact `excludedCount`, `skippedCount`, and `failedCount` totals (individual lists cap at 200 entries). Files are skipped with explicit reasons when they exceed the file size limit (default 1 MB via `maxFileSize`, `DSAF_MAX_FILE_BYTES`, or `--max-file-size`), are binary, or use unsupported formats (`.sass`, `.styl`, `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`, `.jsp`, `.ejs`, `.njk`, `.liquid`, `.mustache`, `.handlebars`, `.pug`, `.haml`, `.slim`, `.gohtml`, `.ftl`, `.heex`, `.leex`, `.latte`, `.aspx`, `.shtml`, `.jspx`, `.svx`, `.marko`). Less (`.less`, read as SCSS), PostCSS (`.pcss`, `.postcss`, read as CSS) and MDX (`.mdx`, its JSX and HTML elements only) are analysed; see [source file types](docs/concepts.md#source-file-types). A file that runs past the per-file timeout (`10s` / `DSAF_FILE_TIMEOUT_MS`) is listed under `failed` and the run exits `3`. UTF-16 sources are decoded automatically, and `SOURCE_DATE_EPOCH` yields byte-identical JSON timestamps. The generated `check-design-discipline.mjs` guardrail checker follows the same contract: it lists every file it does not analyse on `DSAF_DISCIPLINE_SKIPPED` lines with the path and reason, uses the same `DSAF_MAX_FILE_BYTES` default, and fails on files it could not judge unless `DSAF_FAIL_ON_SKIPPED=0` is set.
 
 Attribute values resolved only at runtime (`aria-label={props.label}`) are not guessed: DSAF tracks them in `Unknown values:` (`unknownValues: { count, byRule }` in JSON) while following local constants and relative module exports ([details](docs/exit-codes.md)).
 
@@ -218,8 +218,8 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 |---|---|---|
 | `--fail-on <floor\|reflex\|finish\|none>` | `check`, `audit`, `hook check`, `tokens`, `runtime` | Fail with exit `1` when findings at or above this tier are active (default `floor`; `tokens` defaults to `none`). |
 | `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`, `runtime`, `baseline write`, `baseline prune`, `diff` | Select the gate profile and rule-set compatibility pin; baselines record both values. |
-| `--config <file>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Use an explicit `dsaf.config.json` path instead of upward discovery. |
-| `--fail-on-unanalysed` | `check`, `audit`, `hook check` | Fail with exit `1` if zero files were analyzed or any file was skipped. |
+| `--config <file>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`, `runtime` (only for `externalVarPrefixes`) | Use an explicit `dsaf.config.json` path instead of upward discovery. |
+| `--fail-on-unanalysed`, `--no-fail-on-unanalysed` | `check`, `audit`, `hook check` | Stricter: exit `1` if zero files were analyzed or any file was skipped. Looser: no skipped file fails the gate. Default: a supported file skipped for size or binary content fails. |
 | `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Run per-file static and token scans across worker threads (`auto` = one worker per 200 files, at most 4 and at most CPU cores minus one; sequential fallback on worker heap exhaustion). |
 | `--findings-ndjson <file>` | `check`, `audit` | Stream the complete, uncapped finding list as newline-delimited JSON. |
 | `--max-findings-in-summary <n>` | `check`, `audit` | Limit inline JSON summary findings (default `1000`; `0` for unlimited). |
@@ -232,6 +232,7 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Cap SARIF results (default `5000`; `0` for unlimited) with explicit truncation metadata. |
 | `--actions <file.json>` | `runtime` | Audit interactive UI states (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`) with `action:<name>` tagging; `--fail-on-unreachable-action` fails unreachable states. |
 | `--concurrency <n>` | `runtime` | Audit up to `n` rendered pages concurrently (forced to `1` with `--cdp` or `--lighthouse`). |
+| `--target-timeout <seconds>` (or `DSAF_TARGET_TIMEOUT`) | `runtime`, `inspect`, `check`, `audit` | Time limit for one page (default `120`, `0` = none). A page that has not finished is closed and reported as not analysed, exit `3`. |
 | `--no-sandbox` (or `DSAF_NO_SANDBOX=1`) | `runtime`, `inspect` | Disable the Chromium operating system sandbox inside root containers. |
 | `--same-origin-only` | `runtime`, `inspect` | Block navigation outside the initial landing origin (non-web schemes and popups are always blocked). |
 | `--shard <i/n>` | `runtime` | Partition `--storybook` audits into `n` deterministic slices across `--max-stories` (default `8`). |
@@ -256,7 +257,7 @@ While DSAF spans design tokens, component adoption, visual craft, and policy gov
 | HTML_CodeSniffer 2.5.1 (1 page not scored) | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 
-**Scope and limits:** DSAF achieves the highest overall recall and F1 across all 78 pages primarily because the 21 forensic defect pages test rendered interaction and layout behaviors that static or DOM-only scanners do not attempt. On the 47 W3C ACT snippets alone, DSAF detects 24 of 24 defects and ranks third of eight by F1 because additional rendered-page rules fire on minimal fragment HTML. Full methodology, strict vs. loose scoring tables, and reproduction scripts live in [Benchmarks & Accuracy](docs/benchmarks.md), [benchmarks/accuracy/COMPARISON.md](benchmarks/accuracy/COMPARISON.md), [benchmarks/comparison/](benchmarks/comparison/), and the 1,195-case static [accuracy scorecard](benchmarks/accuracy/SCORECARD.md).
+**Scope and limits:** DSAF achieves the highest overall recall and F1 across all 78 pages primarily because the 21 forensic defect pages test rendered interaction and layout behaviors that static or DOM-only scanners do not attempt. These 21 pages are not a blind test: they come from a benchmark of DSAF `0.18.0`, and the rules were later fixed against them. The label notes show that `0.18.0` missed the expected rule on at least 5 of the 21 and wrongly reported at least 2 of the 5 clean pages of that set. On the 47 W3C ACT snippets alone, DSAF detects 24 of 24 defects and ranks third of eight by F1 because additional rendered-page rules fire on minimal fragment HTML. Full methodology, strict vs. loose scoring tables, and reproduction scripts live in [Benchmarks & Accuracy](docs/benchmarks.md), [benchmarks/accuracy/COMPARISON.md](benchmarks/accuracy/COMPARISON.md), [benchmarks/comparison/](benchmarks/comparison/), and the 1,195-case static [accuracy scorecard](benchmarks/accuracy/SCORECARD.md).
 
 Design-system drift detection (token drift, Tailwind arbitrary values, DTCG token files, component adoption, DESIGN.md) has its own labelled benchmark and CI ratchet in [benchmarks/design-system/](benchmarks/design-system/), with a comparison against other design-system tools, including the tasks where DSAF trails, in [Benchmarks & Accuracy](docs/benchmarks.md).
 
@@ -272,7 +273,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 |---|---|
 | `dsaf check [path]` | Fast summary gate (`dsaf audit --compact`); supports profiles, rule-set pins, `--changed`, `--changed-lines`, `--finding-baseline`, `--jobs`, `--cache`, `--json`, and `--format dense`. |
 | `dsaf audit <target>` | Complete read-only audit pipeline emitting HTML reports, SARIF 2.1.0, JUnit XML, GitLab Code Quality, metrics, WCAG summaries, and `--out` bundles. |
-| `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes, `DESIGN.md` section ordering repairs, and safe replacements of hardcoded colors with their token (`var(--token)`, exact single-token matches only; `--allow-near` for near matches). |
+| `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes, `DESIGN.md` section ordering repairs, and, with `--rule hardcoded-color`, replacements of hardcoded colors with their token (`var(--token)`, exact single-token matches only; `--allow-near` for near matches). |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
 | `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus 3 conditional checks `mcp_entry`, `mcp_stale_config`, and `custom_rules` when applicable; 13 check IDs total) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
 | `dsaf integrity` | Run skill payload integrity checks and the self-tests (the full set runs from a repository checkout). |
@@ -292,7 +293,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 
 | Command | Purpose |
 |---|---|
-| `dsaf runtime (<target-or-url> \| --cdp <endpoint> \| --storybook <src> \| --wiring-before <a> --wiring-after <b>)` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
+| `dsaf runtime (<target-or-url> \| --cdp <endpoint> \| --storybook <src> \| --wiring-before <a> --wiring-after <b>)` | Audit rendered pages and Storybook builds in Chromium (default), WebKit or Firefox for WCAG contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
 | `dsaf inspect (<target-or-url> \| --cdp <endpoint> [--target <match>])` | Inspect a live element or primary landmark (box model, typography, WCAG contrast, CSS variables, ARIA state) via a positional target/URL or mutually exclusive `--cdp` endpoint (`--selector`, non-destructive `--patch`). |
 | `dsaf craft-slop <snapshot.json>` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
@@ -301,7 +302,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | Command | Purpose |
 |---|---|
 | `dsaf config [directory]` | Resolve and print the effective `dsaf.config.json` (including `extends`, `locked`, path, and SHA-256 hash). |
-| `dsaf waivers list [directory]` | List `.dsaf/waivers.json` entries as `active`, `expiring`, or `expired` (`--expiring`, `--days`). |
+| `dsaf waivers list [directory]` | List `.dsaf/waivers.json` entries as `active`, `expiring`, `expired`, or `rejected` (`--expiring`, `--days`). |
 | `dsaf baseline write` / `baseline prune` | Create churn-proof `dsaf-finding-baseline/2` snapshots keyed without line numbers and prune resolved entries. |
 | `dsaf diff` | Compare two scorecards (`dsaf-scores/2`) or check findings against a baseline (`--fail-on-new`) to enforce regression gates. |
 | `dsaf classify-diff` | Classify a unified Git diff into `logic-only`, `appearance-only`, or `interaction-affecting` verification scopes. |
@@ -313,7 +314,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 |---|---|
 | `dsaf setup [target]` | Install the agent skill and Model Context Protocol server configuration (`--agent`, `--scope`, `--with-hook`, `--with-ci`, `--with-auto-update`, `--track-latest`). |
 | `dsaf update` / `dsaf upgrade [target]` | Check (`--check --fail-if-outdated`) or synchronize skills, personas, guardrails, pinned workflows, and client configurations. |
-| `dsaf guardrails [target]` | Generate CI discipline scripts, regression workflows, `AGENTS-dsaf-rules.md`, `llms.txt`/`llms-full.txt`, starter `DESIGN.md`, or standalone `--plugin` bundles. |
+| `dsaf guardrails [target] --out <dir>` | Generate CI discipline scripts, regression workflows, `AGENTS-dsaf-rules.md`, `llms.txt`/`llms-full.txt`, starter `DESIGN.md`, or standalone `--plugin` bundles. |
 | `dsaf hook check` / `hook stdin` / `hook install` | Run static checks on files or live agent edits (`--tier`, `--changed`, `--cache`, `--sarif`) and install editor hooks. |
 | `dsaf rules [--for <paths>] [--diff <ref>]` | Return only the rules, token guidance, and `DESIGN.md` constraints relevant to modified file paths (`--format dense`). |
 | `dsaf mcp` / `dsaf mcp install` | Run the 16-tool stdio Model Context Protocol server or write client server configurations. |
@@ -327,7 +328,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 - **Guides:** [Getting Started](docs/getting-started.md) · [Core Concepts & Architecture](docs/concepts.md) · [Design System & Token Auditing](docs/design-system-auditing.md) · [Browser Verification & Visual Craft](docs/browser-verification.md) · [AI Coding Agents & Model Context Protocol](docs/ai-agents.md)
 - **Governance & Automation:** [Configuration & Policy](docs/configuration.md) · [Custom Rules](docs/custom-rules.md) · [Exit Codes & Coverage](docs/exit-codes.md) · [Continuous Integration Recipes](docs/ci-recipes.md) · [Network & Privacy](docs/network-and-privacy.md)
-- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (172 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
+- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (174 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
 - **Contributing & Releases:** [Writing a Rule](docs/writing-a-rule.md) · [Releasing & Compatibility](docs/releasing.md) · [Release Notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - **Support:** [Support Guide](SUPPORT.md) · [Issues](https://github.com/cyberskill-official/dsaf/issues) · [Buy Me a Coffee](https://buymeacoffee.com/cyberskill)
 
@@ -337,7 +338,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 The published npm package (`package.json#files`) ships only `bin/`, `skill/` (without the `skill/scripts/*-selftest.mjs` self-test suites), `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
 
-Run the full integrity suite (roughly eight minutes on a recent laptop, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
+Run the full integrity suite (5 to 10 minutes, depending on the machine, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
 
 ```bash
 git clone https://github.com/cyberskill-official/dsaf.git

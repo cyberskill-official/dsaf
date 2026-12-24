@@ -40,7 +40,7 @@ hero:
 <article class="dsaf-feature">
 <p class="dsaf-overline">Browsers</p>
 <h3><a href="/browser-verification.html">Browser verification</a></h3>
-<p>Audit live pages and Storybook stories in Chromium, Firefox and WebKit for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts and visual craft.</p>
+<p>Audit live pages and Storybook stories in a real browser (Chromium by default, WebKit or Firefox on request) for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts and visual craft.</p>
 </article>
 <article class="dsaf-feature">
 <p class="dsaf-overline">Policy</p>
@@ -143,7 +143,7 @@ jobs:
   dsaf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cyberskill-official/dsaf@v2026.12.15
         with:
           target: .
@@ -192,13 +192,15 @@ DSAF's rendered browser verification engine (`dsaf runtime`) is evaluated reprod
 | HTML_CodeSniffer 2.5.1 (1 page not scored) | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 
+The 21 forensic pages decide this ranking, and they are not a blind test: they come from a benchmark of DSAF `0.18.0`, and the rules were later fixed against them. The label notes show that `0.18.0` missed the expected rule on at least 5 of the 21 and wrongly reported at least 2 of the 5 clean pages of that set. On the 47 ACT pages alone DSAF ranks third of eight by F1.
+
 See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, strict-versus-loose tables, static scorecard results, and methodology limits.
 
 ## Current release
 
 | Version | Scope | Channel |
 |---|---|---|
-| **v2026.12.15** | **172 audit rules** (`91` Floor, `63` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Latest (`latest`) |
+| **v2026.12.15** | **174 audit rules** (`91` Floor, `63` Reflex, `20` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Latest (`latest`) |
 
 <p class="dsaf-link-row"><a href="https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md">Read the full changelog in Release Notes</a></p>
 

@@ -15,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import { evaluateBrandAgainstDesignMd, evaluateConcentricRadius, evaluateGrayOnColor, evaluateMultiPageConsistency, evaluateSiblingControlRhythm, evaluateTypographyCraft, scoreAiSlop } from "./audit-craft-slop.mjs";
 import { RULE_CATALOG } from "./ci-report.mjs";
+import { withColorKit } from "./lib/color-kit.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export async function runSelfTest({
   RUNTIME_MODULE_URL,
@@ -115,6 +117,9 @@ export async function runSelfTest({
   isTargetNavigationError,
   runTargetsIsolated,
   runtimeCoverageStatus,
+  markLaunchFailure,
+  tabKeyFor,
+  unavailableProbeNotes,
   runtimeErr,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
@@ -392,6 +397,73 @@ export async function runSelfTest({
       await assert.rejects(runTargetsIsolated(["a", "bug"], async (t) => { if (t === "bug") throw new TypeError("x is undefined"); }), TypeError);
       await assert.rejects(runTargetsIsolated(["down"], fakeAudit, { isolate: false }), /ERR_CONNECTION_REFUSED/, "--cdp keeps failing the whole run");
     }
+    // R14-runtime-1: axe-core that could not run on a page is missing coverage (review + "partial"), never a Floor finding.
+    {
+      const pc = buildProbeCoverage({ checks: [{}] }, { axeAvailable: true, axeError: "page.evaluate: boom" });
+      const axe = pc.find((c) => c.probe === "axe");
+      assert.deepEqual(axe.skipped, [{ reason: "axe-core could not run on this page (page.evaluate: boom)", unavailable: true }], "R14-runtime-1");
+      const review = probeCoverageNeedsReview(pc, "a.html");
+      assert.ok(review.some((r) => r.ruleId === "axe/*" && /could not run/.test(r.message) && /not a pass/.test(r.message)), "R14-runtime-1: surfaced for review");
+      const file = { file: "a.html", passed: true, pageErrors: [], consoleErrors: [], webVitals: null, hiddenOverlaysCount: 0, pixelBehind: [], checks: [], probeCoverage: pc };
+      assert.deepEqual(unavailableProbeNotes(file), ["axe: axe-core could not run on this page (page.evaluate: boom)"]);
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [file] }), "partial", "R14-runtime-1: coverage is partial");
+      const lines = formatRuntimeTextLines({ axeLoaded: true, coverageStatus: "partial", files: [file], allPassed: true });
+      assert.ok(lines[0].includes("PASS (incomplete: axe: axe-core could not run on this page"), lines[0]);
+      assert.ok(lines.some((l) => l.startsWith("AUDIT_RUNTIME_INCOMPLETE (axe: axe-core could not run")), lines.join("\n"));
+    }
+    // R14-runtime-2: a probe the browser engine cannot drive is reported, with what went untested, and is never a silent pass.
+    {
+      const noCdp = (eligibleCount) => buildProbeCoverage({ disabledAudit: { hoverViaCdp: { available: false, eligibleCount, testedCount: 0 } } }, {}).find((c) => c.probe === "disabledHover");
+      assert.deepEqual(noCdp(2).skipped, [{ reason: "forcing :hover needs a CDP session, which only Chromium provides", count: 2, unavailable: true }], "R14-runtime-2");
+      assert.equal(probeCoverageNeedsReview([noCdp(2)], "a.html").length, 1, "R14-runtime-2: disabled controls nobody hovered go to review");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{ probeCoverage: [noCdp(2)] }] }), "partial");
+      assert.equal(noCdp(null).skipped.length, 1, "R14-runtime-2: an unknown count is not treated as nothing to test");
+      assert.deepEqual(noCdp(0).skipped, [], "R14-runtime-2: no disabled control on the page means nothing went untested");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{ probeCoverage: [noCdp(0)] }] }), "complete");
+      const kt = buildProbeCoverage({ wcag22Probes: { keyboardTrap: { eligibleCount: 5, testedCount: 0, unavailable: true, skippedReason: "the Tab key did not move focus" } } }, {}).find((c) => c.probe === "keyboardTrap");
+      assert.equal(kt.skipped[0].unavailable, true, "R14-runtime-2: a Tab order the browser would not walk is untested");
+      assert.equal(runtimeCoverageStatus({ axeLoaded: true, files: [{ probeCoverage: [kt] }] }), "partial");
+      const pageOn = (name) => ({ context: () => ({ browser: () => ({ browserType: () => ({ name: () => name }) }) }) });
+      assert.equal(tabKeyFor(pageOn("webkit"), "darwin"), "Alt+Tab", "R14-runtime-2: Safari reaches links and buttons with Option+Tab only");
+      assert.equal(tabKeyFor(pageOn("webkit"), "linux"), "Tab");
+      assert.equal(tabKeyFor(pageOn("chromium"), "darwin"), "Tab");
+      assert.equal(tabKeyFor({}, "darwin"), "Tab");
+    }
+    // R14-runtime-3: a target past its deadline is closed and reported as not analysed, even when its audit never settles.
+    {
+      let closed = 0;
+      const done = [];
+      const hangAudit = (t, i, ctl) => {
+        if (t !== "hang") return Promise.resolve(done.push(t));
+        ctl.onExpire = () => closed++;
+        return new Promise(() => {}); // a blocked main thread: no evaluate ever returns
+      };
+      for (const isolate of [true, false]) {
+        closed = 0;
+        done.length = 0;
+        const t0 = Date.now();
+        const un = await runTargetsIsolated(["a", "hang", "b"], hangAudit, { concurrency: 1, isolate, deadlineMs: 200 });
+        assert.ok(Date.now() - t0 < budgetMs(2000), "R14-runtime-3: the deadline bounds the run");
+        assert.deepEqual(un.map((u) => [u.index, u.target]), [[1, "hang"]], "R14-runtime-3");
+        assert.match(un[0].reason, /not finished after 0s \(--target-timeout\)/);
+        assert.equal(closed, 1, "R14-runtime-3: the page is closed once");
+        assert.deepEqual(done, ["a", "b"], "R14-runtime-3: the other targets still run");
+      }
+      let expiredSeen = null;
+      await runTargetsIsolated(["slow"], async (t, i, ctl) => { await new Promise((r) => setTimeout(r, 120)); expiredSeen = ctl.expired; }, { deadlineMs: 20 });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(expiredSeen, true, "R14-runtime-3: a late audit can see that it must not publish a result");
+      assert.deepEqual(await runTargetsIsolated(["a"], hangAudit, { deadlineMs: 60_000 }), [], "a finished target leaves no timer behind");
+      assert.equal(parseArgs(["page.html"]).targetTimeoutMs, 120_000, "R14-runtime-3: default deadline");
+      assert.equal(parseArgs(["page.html", "--target-timeout", "5"]).targetTimeoutMs, 5000);
+      assert.equal(parseArgs(["page.html", "--target-timeout", "0"]).targetTimeoutMs, 0, "0 turns the deadline off");
+      assert.throws(() => parseArgs(["page.html", "--target-timeout", "soon"]), /Invalid --target-timeout/);
+      assert.throws(() => parseArgs(["page.html", "--target-timeout", "-1"]), /Invalid --target-timeout|target-timeout/);
+    }
+    // R14-runtime-6: a browser that is there but does not start is an incomplete run (3); a missing one is a setup error (2).
+    assert.equal(markLaunchFailure(new Error("browserType.launch: Failed to launch the browser process.")).exitCode, 3, "R14-runtime-6");
+    assert.equal(markLaunchFailure(new Error("browserType.launch: Executable doesn't exist at x")).exitCode, undefined, "R14-runtime-6: not installed keeps exit 2");
+    assert.equal(markLaunchFailure(new Error("Playwright Firefox engine is unavailable")).exitCode, undefined);
     // B4b/B4c (0.18.1): reversible down-event effects pass, undecidable ones go to review; UA-painted inputs keep their boundary.
     {
       const pcRes = evaluatePointerCancellation([
@@ -2417,6 +2489,368 @@ export async function runSelfTest({
         }
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        // R14-runtime-4: a page Content-Security-Policy does not keep axe-core out, and an axe-core that cannot run is
+        // missing coverage, not an accessibility failure. A stub stands in for axe-core so the test needs no install.
+        const cspDir = join(scratch, "r14-csp");
+        mkdirSync(cspDir, { recursive: true });
+        const cspHtml = join(cspDir, "index.html");
+        writeFileSync(
+          cspHtml,
+          `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self'"><title>CSP</title></head><body><main><h1 style="color:#0f172a;">CSP</h1></main></body></html>\n`
+        );
+        const stubAxe = join(cspDir, "stub-axe.js");
+        writeFileSync(stubAxe, 'window.axe = { run: async () => ({ violations: [{ id: "r14-stub", impact: "serious", help: "stub", helpUrl: "", tags: ["wcag2a"], nodes: [{ target: ["h1"] }] }], incomplete: [] }) };\n');
+        const brokenAxe = join(cspDir, "broken-axe.js");
+        writeFileSync(brokenAxe, 'throw new Error("r14 broken axe");\n');
+        const cspRun = (axeFile, out) => spawnSync(process.execPath, [rtSelfPath, cspHtml, "--skip-shell-check", "--no-timestamp", "--axe", axeFile, "--out", join(cspDir, out)], { encoding: "utf8" });
+        const cspRes = cspRun(stubAxe, "csp.json");
+        if (!/Executable doesn't exist|Playwright not found|browserType\.launch/i.test(cspRes.stderr || "")) {
+          const cspJson = JSON.parse(readFileSync(join(cspDir, "csp.json"), "utf8"));
+          const cspRules = cspJson.findings.map((f) => f.ruleId);
+          assert.ok(cspRules.includes("axe/r14-stub"), `R14-runtime-4: axe-core runs on a page whose CSP forbids inline scripts: ${JSON.stringify(cspRules)}`);
+          assert.ok(!cspRules.includes("axe/axe-execution-error"), "R14-runtime-4");
+          assert.equal(cspJson.coverageStatus, "complete");
+          const brokenRes = cspRun(brokenAxe, "broken.json");
+          const brokenJson = JSON.parse(readFileSync(join(cspDir, "broken.json"), "utf8"));
+          assert.equal(brokenRes.status, 0, `R14-runtime-4: axe-core failing to run does not fail the gate: ${brokenRes.stderr}`);
+          assert.ok(!brokenJson.findings.some((f) => f.tier === "floor"), `R14-runtime-4: no Floor finding: ${JSON.stringify(brokenJson.findings)}`);
+          assert.equal(brokenJson.coverageStatus, "partial", "R14-runtime-4: but coverage is partial");
+          assert.ok(brokenJson.needsReview.some((r) => r.ruleId === "axe/*" && /r14 broken axe/.test(r.message)), JSON.stringify(brokenJson.needsReview));
+          assert.match(brokenRes.stdout, /AUDIT_RUNTIME_INCOMPLETE \(axe: axe-core could not run/);
+
+          // R14-runtime-5: a page whose main thread never yields is closed at the deadline and reported as not analysed (exit 3).
+          const hangHtml = join(cspDir, "hang.html");
+          writeFileSync(hangHtml, '<!doctype html><html lang="en"><head><title>Hang</title></head><body><main><h1 style="color:#0f172a;">Hang</h1></main><script>addEventListener("load", () => setTimeout(() => { for (;;) {} }, 50));</script></body></html>\n');
+          const hangT0 = Date.now();
+          const hangRes = spawnSync(process.execPath, [rtSelfPath, hangHtml, "--skip-shell-check", "--no-timestamp", "--target-timeout", "2", "--out", join(cspDir, "hang.json")], { encoding: "utf8", timeout: 120_000 });
+          assert.equal(hangRes.status, 3, `R14-runtime-5: a blocked page exits 3: ${hangRes.status} ${hangRes.signal} ${hangRes.stderr}`);
+          assert.ok(Date.now() - hangT0 < budgetMs(15_000), "R14-runtime-5: the run ends at the deadline, not when the page yields");
+          const hangJson = JSON.parse(readFileSync(join(cspDir, "hang.json"), "utf8"));
+          assert.equal(hangJson.files.length, 0);
+          assert.equal(hangJson.coverageStatus, "incomplete");
+          assert.match(hangJson.unanalysedTargets[0].reason, /not finished after 2s \(--target-timeout\)/);
+          assert.equal(hangJson.allPassed, false);
+
+          // R14-runtime-7: the inspector and the wiring diff load pages of their own; the same deadline ends them.
+          const blockedHtml = join(cspDir, "blocked.html");
+          writeFileSync(blockedHtml, '<!doctype html><html lang="en"><head><title>Blocked</title></head><body><h1>Blocked</h1><script>for (;;) {}</script></body></html>\n');
+          for (const [args, expected] of [
+            [["--inspect", blockedHtml], /not finished after 2s \(--target-timeout\)/],
+            [["--wiring-before", cspHtml, "--wiring-after", blockedHtml], /TARGET wiring diff .*: NOT ANALYSED \(not finished after 2s/],
+          ]) {
+            const r = spawnSync(process.execPath, [rtSelfPath, ...args, "--target-timeout", "2"], { encoding: "utf8", timeout: 120_000 });
+            assert.equal(r.status, 3, `R14-runtime-7: ${args[0]}: ${r.status} ${r.signal} ${r.stderr}`);
+            assert.match(r.stdout + r.stderr, expected, "R14-runtime-7");
+          }
+
+          // R14-runtime-8: a browser binary that dies at launch exits 3, a path with no file exits 2.
+          const launchRun = (exe) => spawnSync(process.execPath, [rtSelfPath, cspHtml, "--json", "--executable-path", exe], { encoding: "utf8" });
+          const dead = launchRun(process.execPath); // node rejects the browser flags and exits
+          assert.equal(dead.status, 3, `R14-runtime-8: ${dead.stderr}`);
+          assert.equal(JSON.parse(dead.stdout).error.exitCode, 3, "R14-runtime-8");
+          assert.equal(launchRun(join(cspDir, "no-such-browser")).status, 2, "R14-runtime-8");
+
+          // R14-tokens-15: the captured root variables are the project's: not a library's, nor one of `externalVarPrefixes`
+          // of the config of the project or of --config.
+          const varsDir = join(scratch, "r14-vars");
+          mkdirSync(varsDir);
+          const varsHtml = join(varsDir, "index.html");
+          writeFileSync(varsHtml, '<!doctype html><html lang="en"><head><title>V</title><style>:root{--brand:#111;--twitter-blue:#1d9bf0;--nextStep:1;--mantine-color-text:#000;--bs-body-bg:#fff;--tw-ring:0;--acme-ink:#111;--more-ink:#111}</style></head><body><main><h1 style="color:#0f172a;">V</h1></main></body></html>\n');
+          const varsOf = (...extra) => {
+            const r = spawnSync(process.execPath, [rtSelfPath, varsHtml, "--skip-shell-check", "--skip-interactions", "--root-dir", varsDir, ...extra, "--out", join(varsDir, "o.json")], { encoding: "utf8" });
+            return r.status === 2 ? r.stderr : Object.keys(JSON.parse(readFileSync(join(varsDir, "o.json"), "utf8")).files[0].computedVars);
+          };
+          assert.deepEqual(varsOf(), ["--acme-ink", "--brand", "--more-ink", "--nextStep", "--twitter-blue"], "R14-tokens-15");
+          writeFileSync(join(varsDir, "dsaf.config.json"), '{ "externalVarPrefixes": ["--acme-"] }');
+          assert.deepEqual(varsOf(), ["--brand", "--more-ink", "--nextStep", "--twitter-blue"], "R14-tokens-15: the project's config");
+          writeFileSync(join(varsDir, "other.json"), '{ "externalVarPrefixes": ["--more-"] }');
+          assert.deepEqual(varsOf("--config", join(varsDir, "other.json")), ["--acme-ink", "--brand", "--nextStep", "--twitter-blue"], "R14-tokens-15: --config");
+          writeFileSync(join(varsDir, "dsaf.config.json"), '{ "externalVarPrefixes": ["acme"] }');
+          assert.match(varsOf(), /"externalVarPrefixes" must be/, "R14-tokens-15: an invalid config is an error");
+
+          // R14-tokens-14: a colour outside sRGB is measured by its luminance in the browser too, with the numbers of the
+          // token audit, and a computed value that is not rgb() is read, not taken for transparent.
+          const { mod: kitPw } = loadPeer(["playwright", "@playwright/test"], [scratch], (m) => m?.chromium);
+          const kitBrowser = kitPw?.chromium ? await launchChromium(kitPw.chromium, null, process.env.DSAF_NO_SANDBOX === "1") : null;
+          try {
+            if (kitBrowser) {
+              const { blendOver, contrastRatio, parseCssColorToRgba } = await import("./audit-tokens.mjs");
+              const { auditThemeScopeAndDarkPatches, inspectElement } = await import(RUNTIME_MODULE_URL);
+              // R14-runtime-12: a popup that opens just before the audit of a page ends is noted, however long the browser takes to
+              // show it: the page asks for it and the policy ends at once.
+              const popHome = pathToFileURL(join(scratch, "pop-home.html")).href;
+              writeFileSync(join(scratch, "pop-home.html"), "<!doctype html><title>p</title>\n");
+              const popupNotes = async (script) => {
+                const popPage = await kitBrowser.newPage();
+                const notes = [];
+                const nav = await installNavPolicy(popPage, popHome, { notes });
+                await popPage.goto(popHome);
+                await nav.arm();
+                await popPage.evaluate(script);
+                const start = Date.now();
+                await nav.dispose();
+                const quick = Date.now() - start < 5000; // the longest that dispose() waits for a popup that never comes
+                await popPage.close();
+                return [quick, ...notes.map((n) => n.slice(NAV_POLICY_NOTE.length).replace(/:.*/s, ""))];
+              };
+              assert.deepEqual(
+                [await popupNotes('window.open("../outside.html")'), await popupNotes('window.open("")'), await popupNotes('window.open("data:text/html,x")'), await popupNotes('window.open("mailto:a")'), await popupNotes("0")],
+                [[true, "blocked popup request", "closed popup"], [true, "closed popup"], [true, "blocked popup"], [true, "blocked popup"], [true]],
+                "R14-runtime-12"
+              );
+
+              const page = await kitBrowser.newPage({ viewport: { width: 1000, height: 700 } });
+              // R14-runtime-17: Chromium accepts every value that the CSS exports write, in the property that the token is for.
+              const { exportDtcgTokens } = await import("./audit-tokens.mjs");
+              const { exportDesignMd } = await import("./audit-design-md.mjs");
+              const { EXPORT_TYPES, exportTypesTree } = await import("./audit-tokens-selftest.mjs");
+              const typographyCss = { family: "font-family: $", size: "font-size: $", weight: "font-weight: $", height: "line-height: $", spacing: "letter-spacing: $" };
+              const cssFor = (name) => {
+                const group = Object.keys(EXPORT_TYPES).find((type) => name.startsWith(`--${type.toLowerCase()}-v`));
+                return EXPORT_TYPES[group]?.[0] ?? typographyCss[/(family|size|weight|height|spacing)$/.exec(name)?.[1]];
+              };
+              const designMd = '---\nname: T\ntypography:\n  h1: { fontFamily: Exo 2, fontSize: 48px, fontWeight: semi-bold, lineHeight: 1.1, letterSpacing: -0.02em }\n---\n# T\n';
+              const css = exportDtcgTokens(exportTypesTree(), "css");
+              const declsOf = (text) => [...text.matchAll(/^ {2}(--[\w-]+): (.*);$/gm)].map((m) => [m[1], m[2]]);
+              // Tailwind has other names for the same tokens, in the same order.
+              const tailwind = declsOf(exportDtcgTokens(exportTypesTree(), "tailwind-v4")).map(([, value], i) => [declsOf(css)[i][0], value]);
+              const decls = [...declsOf(css), ...tailwind, ...["css", "tailwind-v4"].flatMap((format) => declsOf(exportDesignMd(designMd, format, { markdown: true })))];
+              assert.ok(decls.length > 100, "R14-runtime-17");
+              const refused = await page.evaluate((all) => all.filter(([, , decl]) => !decl || !CSS.supports(decl)), decls.map(([name, value]) => [name, value, cssFor(name)?.replace("$", () => value)]));
+              assert.deepEqual(refused, [], "R14-runtime-17");
+              const pairs = [
+                ["color(display-p3 1 0 0)", "rgb(255 255 255)", 3.76],
+                ["oklch(0.62 0.3 265)", "rgb(255 255 255)", 3.97],
+                ["oklch(0.7 0.3 150)", "rgb(15 23 42)", 7.49],
+                ["color(display-p3 1 0 0 / 0.5)", "rgb(255 255 255)", 2.36],
+                ["rgb(119 119 119)", "rgb(255 255 255)", 4.47],
+              ];
+              await page.setContent('<p id="x">x</p>');
+              const inPage = await page.evaluate(
+                withColorKit((list) => {
+                  const cs = getComputedStyle(document.getElementById("x"));
+                  return list.map(([fg, bg]) => {
+                    Object.assign(document.getElementById("x").style, { color: fg, backgroundColor: bg });
+                    const under = colorKit.parse(cs.backgroundColor);
+                    return colorKit.floor2(colorKit.ratio(colorKit.over(colorKit.parse(cs.color), under), under));
+                  });
+                }),
+                pairs
+              );
+              const inNode = pairs.map(([fg, bg]) => {
+                const [f, b] = [fg, bg].map((c) => parseCssColorToRgba(c));
+                return contrastRatio(blendOver(f, f[3], b), b);
+              });
+              assert.deepEqual([inPage, inNode], [pairs.map((p) => p[2]), pairs.map((p) => p[2])], "R14-tokens-14: page and token audit agree");
+
+              await page.setContent('<body style="background:#fff"><p data-pixel-behind style="color:oklch(0.62 0.3 265)">Blue</p><p data-pixel-behind style="color:color(display-p3 0.9 0 0)">Red</p><p data-pixel-behind style="background:color(display-p3 1 0 0);color:#fff">On red</p></body>');
+              const seen = await probePixelBehindElements(page);
+              assert.deepEqual(seen.map((p) => [p.ratio, p.pass]), [[3.97, false], [4.56, true], [3.76, false]], `R14-tokens-14: ${JSON.stringify(seen)}`);
+              assert.ok(seen.every((p) => p.fg.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)), "R14-tokens-14: the report keeps an sRGB value");
+
+              await page.setContent('<html style="background:oklch(0.2 0.02 260)"><body><section style="width:300px;height:200px;background:oklch(0.98 0 0)"><button id="b" style="color:oklch(0.62 0.3 265);background:oklch(1 0 0)">Go</button></section></body></html>');
+              assert.equal((await auditThemeScopeAndDarkPatches(page)).passed, false, "R14-tokens-14: a light patch on an oklch() dark page");
+              assert.equal((await inspectElement(page, "#b")).element.colors.wcagContrast, 3.97, "R14-tokens-14: dsaf inspect");
+
+              // R14-tokens-27: dsaf inspect measures what the page paints, or says why it cannot
+              await page.setContent(
+                '<html style="background:#fff"><body><p id="alpha" style="color:rgba(0,0,0,.4)">x</p><p id="op" style="color:#000;opacity:.4">x</p>' +
+                  '<div style="background:rgba(0,0,0,.5)"><p id="tint" style="color:#fff">x</p></div><div style="opacity:.5"><p id="group" style="color:#000;background:#fff">x</p></div>' +
+                  '<div style="background:linear-gradient(red,blue)"><p id="grad">x</p><p id="solid" style="color:#fff;background:#000">x</p></div>' +
+                  '<div style="position:relative"><svg style="position:absolute;inset:0;width:100%;height:100%"></svg><p id="over" style="position:relative">x</p></div></body></html>'
+              );
+              const inspected = (id, opts) => inspectElement(page, `#${id}`, opts);
+              const seenInspect = {};
+              for (const id of ["alpha", "op", "tint", "group", "grad", "solid", "over"]) {
+                const { wcagContrast, wcagContrastReason } = (await inspected(id)).element.colors;
+                seenInspect[id] = wcagContrast ?? wcagContrastReason;
+              }
+              assert.deepEqual(
+                seenInspect,
+                { alpha: 2.84, op: 2.84, tint: 3.94, group: 3.94, grad: "a gradient on <div> is behind the text", solid: 21, over: "<svg> is behind the text and is not one of its ancestors" },
+                "R14-tokens-27"
+              );
+              const { patchPreview } = await inspected("alpha", { patch: "color: rgba(0,0,0,.8)" });
+              assert.deepEqual([patchPreview.before.wcagContrast, patchPreview.after.wcagContrast], [2.84, 12.63], "R14-tokens-27: --patch");
+              const { patchPreview: toGradient } = await inspected("alpha", { patch: "background: linear-gradient(red, blue)" });
+              assert.deepEqual([toGradient.after.wcagContrast, toGradient.after.wcagContrastReason, toGradient.delta.wcagContrast], [null, "a gradient on <p> is behind the text", null], "R14-tokens-27: --patch");
+
+              // R14-runtime-9: --patch measures the end of a transition, not its first moment, and leaves no trace
+              const patched = async (id, patch) => {
+                const { before, after } = (await inspected(id, { patch })).patchPreview;
+                return [before.wcagContrast, after.wcagContrast ?? after.wcagContrastReason, after.fontSizePx];
+              };
+              await page.setContent(
+                '<style>body{background:#fff}@keyframes pulse{from{opacity:.2}to{opacity:1}}@keyframes fade{from{opacity:0}}p{font-size:16px}#moves{color:#aaa;transition:all .3s}</style>' +
+                  '<p id="moves" style="margin: 1px">x</p><p id="pulse" style="animation:pulse 1s infinite alternate">x</p><p id="fade" style="animation:fade .3s">x</p>'
+              );
+              const moving = "an animation or a transition on <p> is changing the colors";
+              assert.deepEqual(
+                [await patched("moves", "color: #000; font-size: 40px"), await patched("moves", "color: #000; transition: color 2s"), await patched("moves", "animation: pulse 1s infinite")],
+                [[2.32, 21, 40], [2.32, 21, 16], [2.32, moving, 16]],
+                "R14-runtime-9"
+              );
+              assert.deepEqual(
+                await page.evaluate(() => [document.getElementById("moves").getAnimations().length, document.getElementById("moves").getAttribute("style"), getComputedStyle(document.getElementById("moves")).color]),
+                [0, "margin: 1px", "rgb(170, 170, 170)"],
+                "R14-runtime-9: no transition runs on the way back, and the style is as before"
+              );
+              const contrastOf = async (id) => {
+                const { wcagContrast, wcagContrastReason } = (await inspected(id)).element.colors;
+                return wcagContrast ?? wcagContrastReason;
+              };
+              assert.deepEqual([await contrastOf("pulse"), await contrastOf("fade")], [moving, 21], "R14-runtime-9: an endless animation has no one contrast, an entrance ends first");
+
+              // R14-runtime-10: the backdrop is found off screen, through pointer-events: none, and in ::before and ::after.
+              // Where nothing is behind the text there is still a number, and the page is as before.
+              const layer = "position:absolute;inset:0;background:#000";
+              const inBox = (id, back) => `<div class="box">${back}<p id="${id}">x</p></div>`;
+              await page.setContent(
+                `<style>html{scroll-behavior:smooth}body{margin:0;background:#fff}.box,.box p{position:relative}.none{pointer-events:none!important}@layer u{.layered{pointer-events:none!important}}` +
+                  `.over::before,.own::before{content:"";${layer};z-index:-1}.box.over,.own{z-index:0}.link::after{content:"";position:absolute;inset:0}.dot::after{content:"";position:absolute;top:0;right:0;width:4px;height:4px;background:red}` +
+                  `#scroller{height:90px;overflow:auto}</style><x-card><p id="slotted" style="position:relative">x</p></x-card>` +
+                  inBox("none", `<div class="none" style="${layer}"></div>`) + inBox("layered", `<div class="layered" style="${layer}"></div>`) + inBox("inert", `<div inert style="${layer}"></div>`) +
+                  `<button id="covered" style="position:relative"><span style="${layer}"></span><span style="position:relative">x</span></button><p id="outside" style="position:absolute;left:-9999px">x</p>` +
+                  inBox("solid", `<div style="${layer}"></div>`).replace("<p ", '<p style="background:#fff" ') + inBox("clear", `<div class="none" style="${layer};opacity:0"></div>`) + inBox("link", "").replace('class="box"', 'class="box link"') + inBox("dot", "").replace('class="box"', 'class="box dot"') +
+                  `<div style="height:3000px"></div><p id="far">x</p>` + inBox("below", `<div style="${layer}"></div>`) + inBox("before", "").replace('class="box"', 'class="box over"') + `<p class="box own" id="own">x</p>` +
+                  `<div id="scroller"><div style="height:600px"></div>${inBox("inner", `<div style="${layer}"></div>`)}</div>`
+              );
+              await page.evaluate((css) => {
+                document.querySelector("x-card").attachShadow({ mode: "open" }).innerHTML = `<div style="position:relative"><div style="${css}"></div><slot></slot></div>`;
+                scrollTo({ top: 150, behavior: "instant" });
+                document.getElementById("scroller").scrollTop = 40;
+              }, layer);
+              const pageState = () => page.evaluate(() => [scrollY, document.getElementById("scroller").scrollTop, document.adoptedStyleSheets.length, document.documentElement.outerHTML]);
+              const untouched = await pageState();
+              assert.deepEqual(untouched.slice(0, 3), [150, 40, 0], "R14-runtime-10: the page is scrolled");
+              const seenBehind = {};
+              for (const id of ["none", "layered", "inert", "covered", "outside", "slotted", "below", "before", "own", "inner", "solid", "clear", "link", "dot", "far"]) seenBehind[id] = await contrastOf(id);
+              const behind = "<div> is behind the text and is not one of its ancestors";
+              const perhaps = "<div> is in the same place as the text and may be behind it";
+              assert.deepEqual(
+                seenBehind,
+                {
+                  none: behind, layered: perhaps, inert: perhaps, covered: behind.replace("div", "span"),
+                  outside: "<p> is not visible, so what is behind the text is not known", slotted: behind, below: behind,
+                  before: "::before of <div> is in the same place as the text", own: "::before of <p> is in the same place as the text", inner: behind,
+                  solid: 21, clear: 21, link: 21, dot: 21, far: 21,
+                },
+                "R14-runtime-10"
+              );
+              assert.deepEqual(await pageState(), untouched, "R14-runtime-10: scroll positions, styles and markup are as before");
+
+              // R14-runtime-11: a number only when every layer at the text is known. The numbers were compared with the painted pixels.
+              const cover = "position:absolute;inset:0";
+              const knownLayers = {
+                // A background counts only where its box is, and the canvas has the background of <body>.
+                floats: ['<div style="background:#000;height:0"><p id="floats" style="color:#777;margin:0">x</p></div>', 4.47],
+                longer: ['<div style="background:#000;width:40px;white-space:nowrap"><span id="longer" style="color:#777">xxxx xxxx xxxx xxxx</span></div>', "the background is not the same behind all of the text"],
+                block: ['<p id="block" style="background:#000;color:#777;width:40px;white-space:nowrap">xxxx xxxx xxxx xxxx</p>', "the background is not the same behind all of the text"],
+                contents: ['<div style="display:contents;background:#000;opacity:.3"><p id="contents">x</p></div>', 21],
+                row: ['<table><tr style="background:#333"><td id="row" style="color:#fff">x</td></tr></table>', 12.63],
+                wrap: ['<a style="background:#000"><div id="wrap" style="color:#777">x</div></a>', "whether the background of <a> is behind the text is not known"],
+                child: ['<button id="child" style="color:#fff;background:#fff;border:0"><span style="background:#000">x</span></button>', 21],
+                // In front of the text, or between it and its box.
+                scrim: [`<div style="position:relative"><p id="scrim">x</p><div style="${cover};background:rgba(255,255,255,.7)"></div></div>`, "<div> is in front of the text"],
+                border: [`<div style="position:relative"><p id="border" style="margin:0">x</p><div style="${cover};border:20px solid red"></div></div>`, "<div> is in front of the text"],
+                clear: [`<div style="position:relative"><p id="clear">x</p><a href="#x" style="${cover}"></a></div>`, 21],
+                later: ['<p id="later" style="background:#fff;margin:0">x</p><div style="background:#000;height:40px;margin-top:-30px"></div>', "<div> is in the same place as the text and may be behind it"],
+                spot: ['<div style="position:relative;height:40px"><div style="position:absolute;left:300px;width:9px;height:9px;box-shadow:0 0 0 400px rgba(0,0,0,.6)"></div><p id="spot">x</p></div>', "a shadow or an outline of <div> is in the same place as the text"],
+                tail: ['<style>.tail::after{content:"";display:block;height:30px;margin-top:-30px;background:rgba(0,0,0,.5)}</style><div class="tail"><p id="tail" style="background:#fff;margin:0">x</p></div>', "::after of <div> is in the same place as the text"],
+                spill: ['<div style="position:relative;height:0">xxxx</div><p id="spill" style="margin:0">xxxx</p>', "<div> is in the same place as the text and may be behind it"],
+                // Paint of an ancestor that is not its background color.
+                edge: ['<div style="border:30px solid red;width:200px"><p id="edge" style="margin:-25px 0 0">x</p></div>', "the text is over the border of <div>"],
+                col: ['<table><colgroup style="background:#000"><col></colgroup><tr><td id="col">x</td></tr></table>', "the background of a <col> is behind the text"],
+                inset: ['<p id="inset" style="box-shadow:inset 0 0 0 100px #000">x</p>', "an inset shadow of <p> is behind the text"],
+                hairline: ['<p id="hairline" style="padding:9px;box-shadow:inset 0 0 0 1px #000,0 1px 3px #999">x</p>', 21],
+                mask: ['<div style="-webkit-mask-image:linear-gradient(#000,transparent)"><p id="mask">x</p></div>', "a mask on <div> changes the colors"],
+                clipped: ['<div style="background:#000;background-clip:content-box;padding:9px"><p id="clipped">x</p></div>', "the background of <div> is clipped"],
+                // The letters.
+                glow: ['<p id="glow" style="text-shadow:0 0 6px #000">x</p>', "a shadow or an outline of the letters is around the text"],
+                other: ['<div id="other"><b style="color:red">x</b></div>', "the text of <div> is in <b>, which has a color of its own"],
+              };
+              const seenLayers = {};
+              for (const [id, [markup]] of Object.entries(knownLayers)) {
+                await page.setContent(`<body style="margin:0;background:#fff;color:#000">${markup}</body>`);
+                seenLayers[id] = await contrastOf(id);
+              }
+              assert.deepEqual(seenLayers, Object.fromEntries(Object.entries(knownLayers).map(([id, [, want]]) => [id, want])), "R14-runtime-11");
+
+              // R14-runtime-18: no number when something else than the computed color paints the letters: a pseudo-element, a selection,
+              // the browser. The numbers and the reasons were compared with the painted pixels in Chromium and WebKit.
+              const apart = (part, tag) => `${part} of <${tag}> has a color or a background of its own`;
+              const placeholder = (tag) => `<${tag}> shows its placeholder, which has a color of its own`;
+              const visited = "<a> can be a visited link, and a browser does not tell the color of those";
+              const dates = "the parts of the date in <input> can have colors of their own";
+              const selected = "the text is selected";
+              const highlight = (id) => `const r = new Range(); r.selectNodeContents(${id}); CSS.highlights.set("h", new Highlight(r))`;
+              // CSS, markup, result, script.
+              const inks = {
+                line: ["#line::first-line{color:#ddd}", '<p id="line">x</p>', apart("::first-line", "p")],
+                lineBack: ["#lineBack::first-line{background:#ff0}", '<p id="lineBack">x</p>', apart("::first-line", "p")],
+                lineAround: ["div::first-line{color:#ddd}", '<div><p><b id="lineAround">x</b></p></div>', apart("::first-line", "p")],
+                lineAbove: ["div::first-line{color:#ddd}", '<div><p>a</p><p id="lineAbove">x</p></div>', 21],
+                lineSame: ["#lineSame::first-line{letter-spacing:2px}", '<p id="lineSame">x</p>', 21],
+                letter: ["#letter::first-letter{color:red}", '<p id="letter">xx</p>', apart("::first-letter", "p")],
+                letterBefore: ["p::first-letter{color:red}", '<p>a <b id="letterBefore">x</b></p>', 21],
+                hint: ["", '<input id="hint" placeholder="x">', placeholder("input")],
+                hintSame: ["#hintSame::placeholder{color:#000;opacity:1}", '<input id="hintSame" placeholder="x">', 21],
+                hintFaint: ["#hintFaint::placeholder{color:#000;opacity:.4}", '<textarea id="hintFaint" placeholder="x"></textarea>', placeholder("textarea")],
+                hintBlank: ["", '<input id="hintBlank" placeholder=" ">', 21],
+                hintGone: ["", '<input id="hintGone" placeholder="x" value="x">', 21],
+                chosen: ["", '<p id="chosen">x</p>', selected, "getSelection().selectAllChildren(chosen)"],
+                chosenOther: ["", '<p id="chosenOther">x</p><p id="b">x</p>', 21, "getSelection().selectAllChildren(b)"],
+                chosenField: ["", '<input id="chosenField" value="x">', selected, "chosenField.focus(); chosenField.select()"],
+                chosenAll: ["", '<input id="chosenAll" value="x">', selected, "getSelection().selectAllChildren(document.body)"],
+                caret: ["", '<textarea id="caret">x</textarea>', 21, "caret.focus(); caret.setSelectionRange(0, 0)"],
+                marked: ["::highlight(h){color:red}", '<p id="marked">x</p>', "a ::highlight() is on the text", highlight("marked")],
+                markedOther: ["::highlight(h){color:red}", '<p id="markedOther">x</p><p id="b">x</p>', 21, highlight("b")],
+                bullet: ["#bullet::marker{color:red}", '<ul><li id="bullet">x</li></ul>', 21],
+                bulletOnly: ["#bulletOnly::marker{color:red}", '<ul><li id="bulletOnly" style="list-style-position:inside"></li></ul>', "::marker of <li> has a color of its own"],
+                icon: ["#icon::before{content:'x';color:red}", '<i id="icon"></i>', "::before of <i> has a color of its own"],
+                iconSame: ["#iconSame::before{content:'x'}", '<i id="iconSame"></i>', 21],
+                opened: ["details::details-content{background:#000}", '<details open><summary>a</summary><p id="opened">x</p></details>', "::details-content of <details> is behind the text or changes its colors"],
+                summary: ["details::details-content{background:#000}", '<details open><summary id="summary">x</summary>a</details>', 21],
+                fill: ["#fill{-webkit-text-fill-color:#777}", '<p id="fill">x</p>', 4.47],
+                clipText: ["#clipText::first-line{background:#777;-webkit-background-clip:text;color:transparent}", '<p id="clipText">x</p>', apart("::first-line", "p")],
+                empty: ["#empty:visited{color:red}", '<a id="empty" href="" style="color:#000">x</a>', visited],
+                emptyPlain: ["", '<a id="emptyPlain" href="" style="color:#000">x</a>', 21],
+                emptyDefault: ["", '<a id="emptyDefault" href="">x</a>', visited],
+                linked: ["#linked:visited{color:red}", '<a id="linked" href="#x" style="color:#000">x</a>', 21],
+                closed: ["option{color:red}", '<select id="closed"><option>x</select>', 21],
+                closedOption: ["", '<select><option id="closedOption">x</select>', "<option> is not visible, so what is behind the text is not known"],
+                day: ["#day::-webkit-datetime-edit{color:red}", '<input type="date" id="day" value="2020-01-01">', dates],
+                dayPlain: ["", '<input type="date" id="dayPlain" value="2020-01-01">', 21],
+                file: ["", '<input type="file" id="file">', "<input> has no text"],
+                meter: ["", '<meter id="meter" value=".5"></meter>', "<meter> has no text"],
+                audio: ["", '<audio controls id="audio"></audio>', "<audio> is not painted in its text color"],
+                video: ["", '<video controls id="video"></video>', "<video> is not painted in its text color"],
+                frame: ["", '<iframe id="frame"></iframe>', "<iframe> is not painted in its text color"],
+                emoji: ["", '<p id="emoji">\u{1F7E5} \u2764\uFE0F</p>', "the text is emoji, which have colors of their own"],
+                digits: ["", '<p id="digits">12</p>', 21],
+              };
+              const seenInks = {};
+              for (const [id, [css, markup, , script]] of Object.entries(inks)) {
+                await page.setContent(`<style>body{margin:9px;background:#fff;color:#000}input,select,textarea{color:#000;background:#fff;border:1px solid}${css}</style>${markup}`);
+                if (script) await page.evaluate(script);
+                seenInks[id] = await contrastOf(id);
+              }
+              await page.evaluate(() => CSS.highlights.clear());
+              assert.deepEqual(seenInks, Object.fromEntries(Object.entries(inks).map(([id, [, , want]]) => [id, want])), "R14-runtime-18");
+              // A browser that is in use has visited links that are not known here; WebKit does not tell a text fragment, and forced colors change all.
+              await page.setContent('<style>a:visited{color:red}</style><body style="background:#fff;color:#000"><a id="old" href="#x" style="color:#000">x</a><p id="p">x</p>');
+              const reasonFor = async (id, opts) => (await inspected(id, opts)).element.colors.wcagContrastReason;
+              assert.deepEqual([await reasonFor("old", { hasHistory: true }), await reasonFor("p", { hasTextFragment: true })], [visited, "the address of the page highlights a text in it"], "R14-runtime-18");
+              await page.emulateMedia({ forcedColors: "active" });
+              assert.equal(await reasonFor("p"), "forced colors are on", "R14-runtime-18");
+              await page.emulateMedia({ forcedColors: null });
+            }
+          } finally {
+            await kitBrowser?.close();
+          }
+        }
+      }
+      if (probeRuntimeDeps([scratch]).playwrightAvailable) {
         // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
         const navDir = join(scratch, "nav-policy", "site");
         mkdirSync(navDir, { recursive: true });
@@ -2994,6 +3428,74 @@ export async function runSelfTest({
               assert.deepEqual(bareDrifts, [], `an inferred light card on a dark page must pass: ${JSON.stringify(bareDrifts)}`);
               const wrappedDrifts = await darkDrifts(' data-theme="dark"');
               assert.deepEqual(wrappedDrifts, [], `a light card inside a dark-named wrapper on a dark page must pass: ${JSON.stringify(wrappedDrifts)}`);
+
+              // R14-checker-48: what the page was measured to be decides, not a guess from the size of a box.
+              const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+              await scopeTab.route("http://craft.test/**", (route) => {
+                const { pathname } = new URL(route.request().url());
+                if (pathname === "/slow.png") return; // never answered
+                return route.fulfill(pathname === "/a.png" ? { contentType: "image/png", body: png } : pathname === "/" ? { contentType: "text/html", body: "<title>x</title>" } : { status: 404, body: "" });
+              });
+              await scopeTab.goto("http://craft.test/");
+              const sentence = "Our support team answers every message within one working day, on weekends too.";
+              const long = `${sentence} `.repeat(4);
+              const words = `<p>Some words here.</p><p>More words.</p>`;
+              const size = 'width="200" height="150" alt="x"';
+              const css = "*{box-sizing:border-box}body{font:16px/1.5 Arial;margin:24px;color:#111;background:#fff}p{margin:0;max-width:60ch}article{border:1px solid #ccd;max-width:400px}";
+              for (const [html, expected] of [
+                [`<div style="height:9000px"></div><img src="/a.png" loading="lazy" ${size}>`, ""],
+                [`<img src="/slow.png" ${size}>`, ""],
+                [`<img data-src="/a.png" ${size}>`, ""],
+                [`<img src="/a.png" decoding="async" ${size}>`, ""],
+                [`<picture><source srcset="/a.png"><img src="/none.png" ${size}></picture>`, ""],
+                [`<img src="/none.png" loading="lazy" ${size}>`, "runtime-broken-image"],
+                [`<img src="/none.png" decoding="async" ${size}>`, "runtime-broken-image"],
+                [`<img srcset="/none.png 1x, /none2.png 2x" ${size}>`, "runtime-broken-image"],
+                [`<picture><source srcset="/none.png"><img src="/a.png" ${size}></picture>`, "runtime-broken-image"],
+                [`<p style="line-height:1.2;max-width:none">${sentence}</p>`, ""],
+                ['<ul><li style="padding:12px 16px;line-height:1.25">Shipping within two days</li></ul>', ""],
+                ['<ul><li style="line-height:1.25"><strong>Shipping title</strong><div>Within two days</div></li></ul>', ""],
+                [`<p style="line-height:1.2">${long}</p>`, "craft-tight-leading"],
+                ["<p>12 Main Street<br>Springfield<br>Some Country</p>", ""],
+                [`<p style="max-width:none">${long}</p>`, "craft-line-length"],
+                [`<section style="background:#eef2ff;padding:64px 0"><div style="padding:0 24px"><p>${sentence}</p></div></section>`, ""],
+                [`<article><img src="/a.png" style="display:block;width:100%;height:200px" alt="x"><div style="padding:16px">${words}</div></article>`, ""],
+                [`<article><div style="padding:8px">${words}</div></article>`, ""],
+                [`<article style="position:relative;padding:16px"><span style="position:absolute;top:0;right:0">New</span>${words}</article>`, ""],
+                [`<blockquote style="border-left:4px solid #88a;margin:0;padding-left:16px"><p>${long}</p></blockquote>`, ""],
+                [`<article style="padding:7px">${words}</article>`, "craft-cramped-padding"],
+                [`<article><img src="/a.png" style="display:block;width:100%;height:200px" alt="x"><div style="padding:2px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><div style="padding:16px 0">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><div style="padding:0 16px">${words}</div></article>`, "craft-cramped-padding"],
+                // R14-checker-49: the text of a control counts when the control is the content of the card, or where it is at an edge.
+                [`<article><a href="#" style="display:block">${words}</a></article>`, "craft-cramped-padding"],
+                [`<article style="padding:2px"><a href="#" style="display:flex;flex-direction:column"><span>Some words here.</span><span>More words.</span></a></article>`, "craft-cramped-padding"],
+                [`<article><button style="display:block;width:100%;padding:4px;border:0">${words}</button></article>`, "craft-cramped-padding"],
+                [`<article><a href="#" style="display:block;padding:4px">${words}</a><button style="padding:8px 16px">Buy</button></article>`, "craft-cramped-padding"],
+                [`<article><a href="#" style="display:block;padding:16px 0">${words}</a></article>`, "craft-cramped-padding"],
+                [`<article>${`<a href="#" style="display:block">Billing</a>`.repeat(3)}</article>`, "craft-cramped-padding"],
+                [`<article><a href="#" style="display:block;padding:16px">${words}</a></article>`, ""],
+                [`<article>${`<a href="#" style="display:block;padding:4px 12px">Billing</a>`.repeat(3)}</article>`, ""],
+                [`<article>${`<a href="#" style="display:block;padding:0 12px;line-height:44px">Billing</a>`.repeat(3)}</article>`, ""],
+                [`<article><a href="#" style="display:block;padding:6px 12px">${words}</a>${`<a href="#" style="display:block;padding:6px 12px">Billing</a>`.repeat(3)}</article>`, ""],
+                [`<article style="display:flex;padding:2px">${`<button style="padding:4px 12px;border:0;height:44px">Day</button>`.repeat(3)}</article>`, ""],
+                [`<article style="display:flex"><button style="padding:4px 6px;border:0;height:44px">Save</button></article>`, ""],
+                [`<article><div style="padding:16px">${words}</div><button style="width:100%;padding:6px;border:0">Buy it now and <b>pay for it later</b> in three <b>equal parts</b> of the price</button></article>`, ""],
+                // R14-checker-55: the space that a line height makes above and below a text is not text.
+                [`<article><h2 style="padding:0 16px;margin:0;font-size:16px;line-height:48px">Open orders</h2><div style="padding:16px">${words}</div></article>`, ""],
+                [`<article>${`<div style="padding:0 12px;line-height:40px">Billing</div>`.repeat(3)}</article>`, ""],
+                [`<article><span style="display:inline-block;padding:0 16px;line-height:48px">Open orders</span></article>`, ""],
+                [`<article style="writing-mode:vertical-rl;height:200px;width:200px"><p style="padding:16px 0;line-height:56px">Open orders</p></article>`, ""],
+                [`<article><h2 style="padding:0 16px;margin:0;font-size:24px;line-height:1.5">Open orders</h2><div style="padding:16px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article><h2 style="margin:0;font-size:16px;line-height:48px">Open orders</h2><div style="padding:16px">${words}</div></article>`, "craft-cramped-padding"],
+                [`<article style="writing-mode:vertical-rl;height:200px;width:200px;padding:0 16px"><p>Open orders</p></article>`, "craft-cramped-padding"],
+                [`<article><p style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:16px 0">${long}</p></article>`, "craft-cramped-padding"],
+              ]) {
+                await scopeTab.setContent(`<!doctype html><html lang="en"><head><title>Page</title><style>${css}</style></head><body>${html}</body></html>`, { waitUntil: "domcontentloaded" });
+                if (html.includes("/none.png")) await scopeTab.waitForFunction(() => document.querySelector("img").complete);
+                const { craftQuality } = await collectCraftAndBrandSnapshot(scopeTab, { file: "page.html" });
+                assert.equal([...new Set(craftQuality.typographyCraft.findings.map((f) => f.ruleId.slice(5)))].join(), expected, `R14-checker-48 ${html.slice(0, 200)}`);
+              }
             } finally {
               await scopeBrowser.close().catch(() => {});
             }
@@ -3233,6 +3735,7 @@ export async function runSelfTest({
       assert.equal(inspReport.element.colors.apcaLc, null, "apcaLc is deprecated and always null");
       assert.equal(inspReport.hints.length, 0);
 
+      assert.equal(buildInspectReport({ found: true, fgRgb: [0, 0, 0, 0.4], bgRgb: [255, 255, 255] }).element.colors.wcagContrast, 2.84, "R14-tokens-27: a sample with alpha");
       const missInsp = buildInspectReport({ found: false }, { selector: ".missing" });
       assert.equal(missInsp.schema, "dsaf-inspect/1");
       assert.equal(missInsp.found, false);
@@ -3546,6 +4049,29 @@ export async function runSelfTest({
               assert.ok(fcLabels.includes("Oklch"), `a fill-only button with an oklch fill still loses its shape: ${JSON.stringify(fcLabels)}`);
               assert.ok(fcLabels.includes("Gradient"), `a button drawn by a gradient loses its shape: ${JSON.stringify(fcLabels)}`);
               assert.ok((drawnJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-ios-input-zoom" && /'name'/.test(f.message)), "a 12px text field still triggers the iOS zoom finding");
+            }
+
+            // R14-runtime-19: the contrast rules of the audit measure the letters in the color in which they are painted: a ::first-line
+            // that has all of the text, a ::placeholder. Text in more than one color, or on a background of a part, is for review.
+            {
+              const inkHtml = join(scratch, "ink.html");
+              const control = (tag, word, cls) => `<${tag} class="primary ${cls}">${word} hover</${tag}><${tag} disabled class="${cls}">${word} off</${tag}>`;
+              const field = (word, css) => `<input disabled aria-label="${word} hint" placeholder="x" class="${css}">`;
+              writeFileSync(
+                inkHtml,
+                '<!doctype html><html lang="en"><head><title>Ink</title><meta name="viewport" content="width=device-width"><style>body{background:#fff;color:#222;margin:0}h1{margin:0;font-size:20px}button,input{font-size:20px;min-height:44px;border:2px solid #000;background:#fff;color:#222}' +
+                  ".low{color:#ddd}.line{color:#ddd}.line::first-line{color:#222}.faint::first-line{color:#ddd}.cap::first-letter{color:#ddd}.back::first-line{background:#ddd}.flex{display:flex}.wrap{width:9em}.above::before{content:'';display:block}" +
+                  ".fill{-webkit-text-fill-color:#ddd}.unfill{color:#ddd;-webkit-text-fill-color:#222}.dark::placeholder{color:#222;opacity:1}.pale::placeholder{color:#222;opacity:.2}.box::placeholder{background:#ddd}</style></head><body><main>" +
+                  '<h1 class="line">Line title</h1><h1 class="low">Low title</h1><h1 class="faint">Faint title</h1><h1 class="cap">Cap title</h1><h1 class="back">Back title</h1><h1 class="faint flex">Flex title</h1><h1 class="faint wrap">Wrap title that is on two lines</h1><h1 class="faint above">Above title</h1>' +
+                  [["Line", "line"], ["Faint", "faint"], ["Cap", "cap"], ["Fill", "fill"], ["Unfill", "unfill"]].map(([word, cls]) => control("button", word, cls)).join("") +
+                  '<button disabled class="faint"><b>Inner off</b></button>' +
+                  field("Dark", "dark") + field("Pale", "pale") + field("Box", "box") + "</main></body></html>"
+              );
+              const inkJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, inkHtml, "--skip-shell-check", "--json"], { encoding: "utf8" }).stdout);
+              const inkNames = (list) => [...new Set((list || []).filter((f) => /^dsaf\/runtime-(?:disabled-)?contrast$/.test(f.ruleId)).map((f) => /(?:[A-Z][a-z]+) (?:title|hover|off|hint)/.exec(f.message)?.[0]))].sort();
+              assert.deepEqual(inkNames(inkJson.findings), ["Faint hover", "Faint off", "Faint title", "Fill hover", "Fill off", "Low title", "Pale hint"], "R14-runtime-19: findings");
+              assert.deepEqual(inkNames(inkJson.needsReview), ["Above title", "Back title", "Box hint", "Cap hover", "Cap off", "Cap title", "Inner off", "Wrap title"], "R14-runtime-19: for review");
+              assert.ok((inkJson.needsReview || []).some((n) => /Cap title.*::first-letter of <h1> has a color or a background of its own/.test(n.message)), "R14-runtime-19: the reason");
             }
 
             // B4/B5: labelled-control border is advice, disabled label contrast, already-truncated text under text spacing.

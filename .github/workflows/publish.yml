@@ -31,7 +31,9 @@ jobs:
     with:
       version: ${{ inputs.version }}
       check-release-notes: true
-      preflight-command: "node scripts/bump-version.mjs --check\nnode scripts/sync-claude-plugin.mjs --check"
+      # plugins/dsaf/ is regenerated in the release commit only (npm test does not check it), so the release
+      # refuses to go on unless the mirror matches skill/ and passes its own integrity check.
+      preflight-command: "node scripts/bump-version.mjs --check\nnode scripts/sync-claude-plugin.mjs --check\nnode plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"
       node-version: "24"
 
   prepare:
@@ -44,13 +46,24 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.version }}
       tag: ${{ needs.plan.outputs.tag }}
-      prepare-command: "node scripts/bump-version.mjs \"$TARGET_VER\" --release-notes\nnode scripts/bump-version.mjs --check\nnode scripts/sync-claude-plugin.mjs --check"
+      # bump-version.mjs regenerates plugins/dsaf/ (sync-claude-plugin.mjs) and the rule docs; the two checks after it
+      # prove the mirror it wrote matches skill/ and passes its own integrity check before the release PR is opened.
+      prepare-command: "node scripts/bump-version.mjs \"$TARGET_VER\" --release-notes\nnode scripts/bump-version.mjs --check\nnode scripts/sync-claude-plugin.mjs --check\nnode plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"
       dry-run: ${{ inputs.dry_run }}
       skip-pages: ${{ inputs.skip_pages }}
       node-version: "24"
-      merge-poll-attempts: "90"
+      # Two minutes, enough for commit-identity (the only check a ruleset requires, under half a minute). The poll waits
+      # for mergeStateStatus CLEAN, which needs the whole CI run of the release PR, and then merges anyway; the release
+      # run (Run #2) repeats ci.yml on the merge commit before anything is published, so waiting longer proves nothing.
+      merge-poll-attempts: "12"
       merge-poll-interval: "10"
-    secrets: inherit
+    # The secrets release-prepare.yml declares (all optional there; an undefined one arrives empty), by name instead of
+    # `secrets: inherit`, which hands over every secret of the repository. None of them is an environment secret.
+    secrets:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      PLUGINS_SYNC_APP_ID: ${{ secrets.PLUGINS_SYNC_APP_ID }}
+      PLUGINS_SYNC_APP_PRIVATE_KEY: ${{ secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
 
   # Publishing is gated on the full CI suite (verify matrix + Playwright runtime + action smoke + accuracy) for this exact SHA.
   ci:
@@ -90,7 +103,12 @@ jobs:
 
       - name: Publish @cyberskill/dsaf to npm
         id: publish
-        uses: cyberskill-official/.github/actions/release-npm-publish@main
+        # Pinned to a commit, unlike the other org actions (@main): this job holds the npm trusted-publishing identity
+        # (id-token: write), so the code that publishes must be the code that was read.
+        # The action is self-contained (npm-publish.mjs and scripts/release-semver.mjs of the same commit).
+        # To update: read the diff of actions/release-npm-publish and scripts/release-semver.mjs in
+        # cyberskill-official/.github since this commit, then replace the SHA and the date.
+        uses: cyberskill-official/.github/actions/release-npm-publish@7574d50fa7c4472541a9dbcee9be239b9baa763b # main, 2026-12-16
         with:
           GH_TOKEN: ${{ github.token }}
           PROVENANCE: "auto"
@@ -112,6 +130,8 @@ jobs:
       plugin-dir: plugins/dsaf
       plugin-slug: dsaf
       notify-plugins-enabled: true
+    # Not a named list as for prepare: FLOATING_TAG_TOKEN is a secret of the release-tags environment, which this
+    # calling job cannot read, so a named entry would pass an empty value. `inherit` is the form that is known to work.
     secrets: inherit
 
   deploy-pages:

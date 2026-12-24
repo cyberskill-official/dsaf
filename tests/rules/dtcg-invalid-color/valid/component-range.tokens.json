@@ -1,0 +1,15 @@
+{
+  "$description": "R14-tokens-4 control: a converter's rounding, a hue past 360 and open-ended axes are in range.",
+  "white": {
+    "$type": "color",
+    "$value": { "colorSpace": "srgb", "components": [1.0000001, 1, 1] }
+  },
+  "teal": {
+    "$type": "color",
+    "$value": { "colorSpace": "hsl", "components": [540, 100, 40] }
+  },
+  "vivid": {
+    "$type": "color",
+    "$value": { "colorSpace": "lab", "components": [60, -130, 140] }
+  }
+}

@@ -1,0 +1,10 @@
+<!-- expect: 6 - the document is complete, so a reference to a missing or empty element gives no name -->
+<!doctype html>
+<html lang="en"><head><title>t</title></head><body><main>
+<button aria-labelledby="missing"><svg aria-hidden="true"></svg></button>
+<button aria-labelledby="empty"></button><span id="empty"> </span>
+<input type="submit" value="">
+<div role="button" tabindex="0"></div>
+<span role="button" tabindex="0" aria-labelledby="missing"><img src="a.png" alt=""></span>
+<input type="button" value="" aria-labelledby="missing">
+</main></body></html>

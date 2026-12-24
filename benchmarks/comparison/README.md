@@ -19,7 +19,7 @@ node run.mjs --self-test            # Unit-test scoring logic offline without br
 
 Available `--only` identifiers: `dsaf`, `axe-core`, `pa11y`, `htmlcs`, `ibm`, `qualweb`, `alfa`, `lighthouse`.
 
-Requires **Node.js 20 or later**, `git`, and network access during initial ACT test download and IBM accessibility-checker rule archive initialization. Pages serve locally over `127.0.0.1`. Failures to start or page errors are logged under `"Not scored"` rather than penalized as misses or credited as passes.
+Requires **Node.js 20 or later**, `git`, and network access during initial ACT test download and IBM accessibility-checker rule archive initialization. With `DSAF_OFFLINE=1`, a run that includes the `ibm` tool stops before it starts, because that tool always downloads its rule archive. Pages serve locally over `127.0.0.1`. Failures to start or page errors are logged under `"Not scored"` rather than penalized as misses or credited as passes.
 
 ## Page corpus (`cases.json`, 78 pages)
 
@@ -28,6 +28,8 @@ Requires **Node.js 20 or later**, `git`, and network access during initial ACT t
 | `forensic` | `21` defect, `5` clean | `../accuracy/forensic/pkg2/` | `../accuracy/forensic/labels.json` |
 | `act` | `24` defect, `23` clean | Official W3C Accessibility Conformance Testing (ACT) Rules test cases | ACT expected outcome (`failed` = defect, `passed` = clean) |
 | `controls` | `5` clean | Clean control pages from `../accuracy/forensic/pkg1/` | `../accuracy/forensic/labels.json` |
+
+**Not a blind test.** The `forensic` pages (and the `controls`) come from two third-party benchmark packages that measured DSAF `0.18.0`, and DSAF's rules were later fixed against these same pages. The per-case notes in [../accuracy/forensic/labels.json](../accuracy/forensic/labels.json) record what `0.18.0` did: of the 21 defect pages in the `forensic` set it did not report the expected rule on at least 5 (keyboard trap, `nowrap` zoom clipping, menu keyboard handling, diacritic clipping, focus hidden under a sticky header), and it wrongly reported at least 2 of the 5 clean pages. The blind result was therefore at most 16 of 21, against 20 of 21 now. No complete blind run was kept, so no exact blind score can be given.
 
 For the `act` subset, the first two `failed` and first two `passed` HTML test cases (sorted by test case identifier) are selected for 12 core ACT rules (`b5c3f8` has only one `passed` HTML case):
 

@@ -1,0 +1,4 @@
+{% if user %}
+<p>{{ user.name }}</p>
+<input name="{{ field.name }}" {% if field.required %}required{% endif %}>
+{% endif %}

@@ -1,0 +1,15 @@
+{
+  "invalid/ng-no-alt.component.html": [2],
+  "invalid/reference-broken-in-document.html": [3],
+  "invalid/no-alt-in-jinja.html": [2],
+  "invalid/lit-template.ts": [6],
+  "invalid/missing-alt.astro": [4],
+  "invalid/missing-alt.html": [9],
+  "invalid/missing-alt.mdx": [5],
+  "invalid/missing-alt.vue": [2],
+  "invalid/next-to-image-response.tsx": [4],
+  "invalid/other-line-eslint-disable.jsx": [2],
+  "invalid/resolved-role-not-presentational.jsx": [3],
+  "invalid/template-conditional.html": [2, 3],
+  "invalid/two-images.html": [10, 12]
+}

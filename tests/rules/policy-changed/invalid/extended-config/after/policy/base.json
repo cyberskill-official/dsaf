@@ -1,0 +1,1 @@
+{ "profile": "wcag22-aa", "rules": { "dsaf/a11y-image-alt": "off" } }

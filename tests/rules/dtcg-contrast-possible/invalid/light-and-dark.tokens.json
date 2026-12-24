@@ -1,0 +1,37 @@
+{
+  "$description": "Failing in both modes is still one note for the token.",
+  "color": {
+    "$type": "color",
+    "text": {
+      "accent": {
+        "$value": "#7c3aed",
+        "$extensions": {
+          "mode": {
+            "light": "#7c3aed",
+            "dark": "#c4b5fd"
+          }
+        }
+      }
+    },
+    "bg": {
+      "page": {
+        "$value": "#ffffff",
+        "$extensions": {
+          "mode": {
+            "light": "#ffffff",
+            "dark": "#0a0a0a"
+          }
+        }
+      },
+      "selected": {
+        "$value": "#8b5cf6",
+        "$extensions": {
+          "mode": {
+            "light": "#8b5cf6",
+            "dark": "#a78bfa"
+          }
+        }
+      }
+    }
+  }
+}

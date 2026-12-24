@@ -5,8 +5,8 @@
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
-import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
-import { assertConfigRespectsLocks, effectiveConfigHash, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
+import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, isCustomRuleOf, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
+import { assertConfigRespectsLocks, effectiveConfigHash, EXTERNAL_VAR_PREFIXES_EXPECTED, isExternalVarPrefixList, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
@@ -95,6 +95,12 @@ export function audit(target = ".", options = {}) {
     if (opts.config.trustVendoredMarkers !== undefined && typeof opts.config.trustVendoredMarkers !== "boolean") {
       throw new Error("Audit option 'config.trustVendoredMarkers' must be a boolean when provided.");
     }
+    if (opts.config.externalVarPrefixes !== undefined && !isExternalVarPrefixList(opts.config.externalVarPrefixes)) {
+      throw new Error(`Audit option 'config.externalVarPrefixes' ${EXTERNAL_VAR_PREFIXES_EXPECTED} when provided.`);
+    }
+    if (opts.config.defaultIgnores !== undefined && typeof opts.config.defaultIgnores !== "boolean") {
+      throw new Error("Audit option 'config.defaultIgnores' must be a boolean when provided.");
+    }
     if (opts.config.lowerStoryFloor !== undefined && typeof opts.config.lowerStoryFloor !== "boolean") {
       throw new Error("Audit option 'config.lowerStoryFloor' must be a boolean when provided.");
     }
@@ -149,7 +155,7 @@ export function audit(target = ".", options = {}) {
           (k) =>
             (k === "ignores" && Array.isArray(wsCfg.ignores) && wsCfg.ignores.length > 0) ||
             (k === "vendored" && Array.isArray(wsCfg.vendored) && wsCfg.vendored.length > 0) ||
-            ((k === "customRules" || k.startsWith("custom/") || wsCfg.customRules?.some((r) => k === r?.id)) &&
+            ((k === "customRules" || isCustomRuleOf(k, wsCfg)) &&
               Array.isArray(wsCfg.customRules) &&
               wsCfg.customRules.length > 0)
         );
@@ -183,36 +189,18 @@ export function audit(target = ".", options = {}) {
       config = effectiveCandidateConfig;
     }
   }
-  if (config?.locked?.includes("profile") && opts.profile && opts.profile !== config.profile) {
-    throw new Error(`profile '${opts.profile}' conflicts with "profile": "${config.profile ?? "unset"}", locked by ${config.path || config.lockedBy || "config"}`);
-  }
-  if (config?.locked?.includes("ruleSet") && opts.ruleSet !== undefined && opts.ruleSet !== null) {
-    const reqRs = parseRuleSet(opts.ruleSet)?.join(".");
-    const cfgRs = config.ruleSet !== undefined && config.ruleSet !== null ? parseRuleSet(config.ruleSet)?.join(".") : null;
-    if (reqRs && reqRs !== cfgRs) {
-      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${config.path || config.lockedBy || "config"}`);
-    }
-  }
+  // The options are checked against the config's locks in runAuditPipeline.
   const reqMaxBytes = opts.maxFileBytes ?? opts.maxFileSize;
   if (reqMaxBytes !== undefined && reqMaxBytes !== null) {
     if (!Number.isInteger(reqMaxBytes) || reqMaxBytes < 0) {
       throw new Error("Audit option 'maxFileSize' / 'maxFileBytes' must be a non-negative integer when provided.");
     }
   }
-  if (config?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== null && reqMaxBytes !== config.maxFileSize) {
-    throw new Error(`maxFileSize '${reqMaxBytes}' conflicts with "maxFileSize": ${config.maxFileSize ?? "unset"}, locked by ${config.path || config.lockedBy || "config"}`);
-  }
   if (opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && typeof opts.failOnUnanalysed !== "boolean") {
     throw new Error("Audit option 'failOnUnanalysed' must be a boolean when provided.");
   }
-  if (config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && opts.failOnUnanalysed !== Boolean(config.failOnUnanalysed)) {
-    throw new Error(`failOnUnanalysed '${opts.failOnUnanalysed}' conflicts with "failOnUnanalysed": ${Boolean(config.failOnUnanalysed)}, locked by ${config.path || config.lockedBy || "config"}`);
-  }
   if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
     throw new Error("Audit option 'gateVendored' must be a boolean when provided.");
-  }
-  if (config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(config.gateVendored)) {
-    throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${Boolean(config.gateVendored)}, locked by ${config.path || config.lockedBy || "config"}`);
   }
   if (opts.waivers !== undefined && opts.waivers !== null) {
     if (

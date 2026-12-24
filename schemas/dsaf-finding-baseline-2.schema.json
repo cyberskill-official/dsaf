@@ -44,6 +44,10 @@
     "generated": {
       "type": "string"
     },
+    "root": {
+      "type": "string",
+      "description": "Optional. The directory that the baseline is for, from the root of the Git repository (`.` for the root itself). A run of another directory with this baseline stops with exit code 2. Absent outside a Git repository and in baselines of earlier releases."
+    },
     "totalEntries": {
       "type": "number"
     },
@@ -97,15 +101,48 @@
             "type": "string"
           },
           "snippetHash": {
-            "type": "string"
+            "type": "string",
+            "description": "\"s:\" and a hash of what the finding is about, without comments and layout: the element or the declaration that it stands on, the token and the names in its message, or the component or the file. When that is not certain, it is the hash of the message. Without \"s:\" it is the hash of the source line, written by an earlier release, or of an element in the browser (see browser)."
           },
           "occurrence": {
             "type": "number"
           },
+          "browser": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional. Present for a finding of the browser audit: the browser and the checks on request of the run that found it (`options` in dsaf-runtime/2). A run without them does not judge the entry. snippetHash is then the hash of the selector, or of the name that the check gives the element, and `file` names the page, route or component."
+          },
+          "defectCount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional. For how many defects the finding stood when it was accepted (`defectCount` of the finding), such as the selectors of a list. The entry does not answer for a finding with more. Without the field it answers for any number."
+          },
+          "scope": {
+            "type": "string",
+            "description": "Optional. The directory of the run with `--scope` that found it, for a finding about tokens, components or packages that a run of the whole project may not have. Only a run with the same scope can call the entry resolved, or, once that directory no longer exists, any run (for a finding of source code or of a token: a run of the whole project)."
+          },
           "preciseHash": {
             "type": "string",
-            "description": "Optional. Hash of the single declaration or tag under the finding's column, written only when the source line holds two or more of them. Matched before snippetHash; readers that do not know it match by snippetHash."
+            "description": "Optional. Only in entries of earlier releases: hash of the single declaration or tag under the finding's column, on a line that holds two or more of them. Read, and no longer written."
           }
+        }
+      }
+    },
+    "waived": {
+      "type": "array",
+      "description": "Optional. The findings that were waived when the baseline was written, with the fields of an entry. They are not accepted findings: they tell a comparison which waived findings have no entry. Absent when the input did not list its waived findings.",
+      "items": {
+        "type": "object",
+        "required": ["ruleId", "tier", "file", "snippetHash", "occurrence"],
+        "properties": {
+          "ruleId": { "type": "string" },
+          "tier": { "type": "string", "enum": ["floor", "reflex", "finish"] },
+          "file": { "type": "string" },
+          "snippetHash": { "type": "string" },
+          "occurrence": { "type": "number" },
+          "preciseHash": { "type": "string" },
+          "browser": { "type": "array", "items": { "type": "string" } },
+          "scope": { "type": "string" }
         }
       }
     }

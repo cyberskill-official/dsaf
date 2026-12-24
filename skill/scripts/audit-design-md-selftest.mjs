@@ -11,17 +11,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseCssColorToRgba } from "./audit-tokens.mjs";
+import { contrastRatio, parseCssColorToRgba, validateDtcgTokens } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   DESIGN_MD_MODULE_URL,
   auditDesignMd,
   checkSectionOrder,
+  classifyTokenNode,
   DESIGN_MD_VERSION,
   diffDesignMd,
   dtcgColorObjectToCssString,
   exportDesignMd,
+  exportDesignMdDetailed,
   fixSectionOrder,
   fixSectionOrderDetailed,
   generateContrastVerifiedDesignMd,
@@ -359,14 +362,16 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     );
     for (const fmt of ["css", "tailwind-v4"]) {
       const ctlExp = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", fmt], { encoding: "utf8" });
-      assert.equal(ctlExp.status, 0, `ctl export failed: ${ctlExp.stderr}`);
-      assert.match(ctlExp.stdout, /::error::/, "fixture must reach the export");
+      // The color is not a color, so it is left out and named (R14-tokens-11); the spacing value carries the check.
+      assert.equal(ctlExp.status, 1, `ctl export names the unusable color: ${ctlExp.stderr}`);
+      assert.match(ctlExp.stderr, /^Error: not exported: colors\.primary = [^\n\u001b]*::error::x/m);
+      assert.match(ctlExp.stdout, /::warning::/, "fixture must reach the export");
       assert.doesNotMatch(ctlExp.stdout, /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m, `${fmt} export must not emit raw control characters`);
     }
     const ctlOut = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", "css", "--out", join(ctlDir, "o.css")], { encoding: "utf8" });
-    assert.equal(ctlOut.status, 0, `export --out failed: ${ctlOut.stderr}`);
+    assert.equal(ctlOut.status, 1, `export --out names the unusable color: ${ctlOut.stderr}`);
     assert.equal(ctlOut.stdout, "", "export --out must not echo the export to stdout");
-    assert.match(readFileSync(join(ctlDir, "o.css"), "utf8"), /--color-primary: #ffffff\\a ::error::x \\1b \[31mRED;/);
+    assert.match(readFileSync(join(ctlDir, "o.css"), "utf8"), /--spacing-sm: 4px\\a ::warning::y;/);
 
     // Security: --fix-order and the standalone audit refuse a DESIGN.md symlink that resolves outside the workspace.
     const linkRepo = join(scratch, "link-repo");
@@ -516,7 +521,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const tBomb = performance.now();
       const bombAudit = auditDesignMd(bombMdPath);
       assert.equal(bombAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tBomb < 2500, "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <2500ms");
+      assert.ok(performance.now() - tBomb < budgetMs(2500), "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <2500ms");
 
       const hopCyclePath = join(scratch, "object-hop-cycle.md");
       writeFileSync(
@@ -569,7 +574,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const tRedos0 = performance.now();
       const redosAudit = auditDesignMd(redosMdPath);
       assert.equal(redosAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tRedos0 < 2500, "R8-SEC-H3: adversarial Markdown lines must parse in <2500ms");
+      assert.ok(performance.now() - tRedos0 < budgetMs(2500), "R8-SEC-H3: adversarial Markdown lines must parse in <2500ms");
 
       // R9-SEC-H2: Repeated unclosed Markdown links `[a](` must stay O(N) during default validation
       const unclosedLinksPath = join(scratch, "r9-links.md");
@@ -580,7 +585,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const tLnk0 = performance.now();
       const lnkAudit = auditDesignMd(unclosedLinksPath);
       assert.equal(lnkAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tLnk0 < 2500, "R9-SEC-H2: repeated unclosed `[a](` links must scan linearly in <2500ms");
+      assert.ok(performance.now() - tLnk0 < budgetMs(2500), "R9-SEC-H2: repeated unclosed `[a](` links must scan linearly in <2500ms");
 
       // R9-SEC-H5: Deep YAML flow arrays & deep indented block mappings must not overflow the call stack
       const deepFlowParsed = parseDesignMd(`---\ntokens: ${"[".repeat(5000)}1${"]".repeat(5000)}\n---\n# Flow\n`);
@@ -596,7 +601,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(hexParensMd, `---\nname: ReDoS2\n---\n# Colors\n${"foo ( ".repeat(15_000)}#ffffff\n`);
       const tHex0 = performance.now();
       auditDesignMd(hexParensMd);
-      assert.ok(performance.now() - tHex0 < 2500, "R12-SEC-M6: repeated `foo (` + #hex must scan in <2500ms");
+      assert.ok(performance.now() - tHex0 < budgetMs(2500), "R12-SEC-M6: repeated `foo (` + #hex must scan in <2500ms");
 
       // R12-SEC-M7: Unbounded Levenshtein CPU DoS on many long unresolved alias refs must stay bounded (<250ms)
       const levLines = ["---", "colors:"];
@@ -608,7 +613,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       writeFileSync(levMd, levLines.join("\n"));
       const tLev0 = performance.now();
       auditDesignMd(levMd);
-      assert.ok(performance.now() - tLev0 < 2500, "R12-SEC-M7: many unresolved alias refs must finish within bounded Levenshtein budget (<2500ms)");
+      assert.ok(performance.now() - tLev0 < budgetMs(2500), "R12-SEC-M7: many unresolved alias refs must finish within bounded Levenshtein budget (<2500ms)");
 
       // R12-SEC-M9: exportDesignMd & diffDesignMd must refuse > 5 MB files
       const bigDm = join(scratch, "r12-big-DESIGN.md");
@@ -624,14 +629,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       parseDesignMd(readDesignMdBounded(redosHeadMd));
       fixSectionOrder(readDesignMdBounded(redosHeadMd));
       auditDesignMd(redosHeadMd);
-      assert.ok(performance.now() - tHead0 < 2500, "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
+      assert.ok(performance.now() - tHead0 < budgetMs(2500), "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
 
       // R13: the YAML sequence-indicator check before a quote must be linear; the nested-quantifier form took
       // ~16 s at 26 repetitions of "-  " before "x - 'y'".
       const redosYamlText = `---\ncolors:\n  ${"-  ".repeat(40)}x - 'y'\n---\n\n## Colors\n`;
       const tYaml0 = performance.now();
       parseDesignMd(redosYamlText);
-      assert.ok(performance.now() - tYaml0 < 500, "R13: repeated '-  ' YAML list prefix before a quote must parse in well under a second");
+      assert.ok(performance.now() - tYaml0 < budgetMs(500), "R13: repeated '-  ' YAML list prefix before a quote must parse in well under a second");
     }
 
     // Reference-linter parity: component textColor/backgroundColor contrast, missing primary, and --spec-only.
@@ -1133,6 +1138,143 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const s72eParMsgs = auditDesignMd(s72ePar).findings.map((f) => f.message).join("\n");
       assert.doesNotMatch(s72eParMsgs, /Dark palette missing keys/, `S-72e: a dark DTCG color object is not a palette for parity:\n${s72eParMsgs}`);
 
+      // R14-tokens-10: one decision on what a node is. In a group a metadata name that holds a design value is a role; it is
+      // metadata when it holds prose, in a token, or with a `$`. Nothing but metadata stands next to $value.
+      const r14Dm = (name, yaml, body = "# T\n") => {
+        const p = join(scratch, `r14-${name}-DESIGN.md`);
+        writeFileSync(p, ["---", ...yaml, "---", body].join("\n"));
+        const invalid = auditDesignMd(p).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
+        return { p, invalid: invalid.map((f) => f.path), findings: invalid, css: exportDesignMdDetailed(p, "css"), dtcg: exportDesignMdDetailed(p, "dtcg") };
+      };
+      const r14Meta = r14Dm("meta-roles", [
+        "colors:",
+        '  description: "Our palette"',
+        '  canvas: "#FFFFFF"',
+        '  title: "#EEEEEE"',
+        '  label: "#zzzzzz"',
+        "  role: #112233",
+        "  type:",
+        '    primary: "#222222"',
+        "  extensions:",
+        '    vendor: "#010101"',
+        "  ink:",
+        '    value: "#0F172A"',
+        '    label: "#ABCDEF"',
+      ]);
+      assert.deepEqual(r14Meta.invalid, ["colors.label"], "R14-tokens-10: a bad color under a metadata name in a group is reported");
+      assert.match(r14Meta.css.content, /--color-title: #EEEEEE;\n {2}--color-role: #112233;\n {2}--color-type-primary: #222222;\n {2}--color-ink: #0F172A;/);
+      assert.doesNotMatch(r14Meta.css.content, /description|vendor|label|ABCDEF/i, "R14-tokens-10 control: prose and a token's metadata are not roles");
+      assert.deepEqual(r14Meta.css.skipped.map((s) => s.path), ["colors.label"]);
+      const r14TitleContrast = r14Dm("title-contrast", ["typography:", "  title:", "    fontSize: 20px", "colors:", '  canvas: "#FFFFFF"', '  on-surface: "{colors.title}"', '  title: "#EEEEEE"']);
+      assert.match(r14TitleContrast.css.content, /--color-title: #EEEEEE;[^]*--typography-title-fontsize: 20px;/, "R14-tokens-10: a typography role named title is exported");
+      assert.ok(auditDesignMd(r14TitleContrast.p).contrast.checks.some((c) => c.fgHex === "#eeeeee" && !c.passed), "R14-tokens-10: an alias to it is contrast-checked");
+
+      const r14Stray = r14Dm("stray", ["colors:", '  canvas: "#FFFFFF"', "  on-surface:", '    $value: "#0F172A"', '    title: "Ink"', '    muted: "#EEEEEE"', '  copy: "{colors.on-surface}"']);
+      assert.deepEqual(r14Stray.invalid, ["colors.on-surface.muted"], "R14-tokens-10: a role next to $value is reported where it stands, and only there");
+      assert.match(r14Stray.findings[0].message, /next to \$value/);
+      assert.match(r14Stray.css.content, /--color-on-surface: #0F172A;\n {2}--color-copy: #0F172A;/);
+      assert.deepEqual(r14Stray.css.skipped.map((s) => s.path), ["colors.on-surface.muted"]);
+      assert.deepEqual(r14Dm("prose-ref", ["colors:", '  description: "Our palette"', '  primary: "{colors.description}"']).invalid, ["colors.primary"], "R14-tokens-10: a reference to prose is not a color");
+
+      // Depth counts groups, for validation and export alike, and a level too deep is reported instead of dropped.
+      const nest = (n, leaf) => ["colors:", ...Array.from({ length: n }, (_, i) => `${"  ".repeat(i + 1)}g:`), ...leaf.map((l) => "  ".repeat(n + 1) + l)];
+      const deepOk = r14Dm("depth-ok", nest(12, ["$value:", "  $value:", '    $value: "#zzzzzz"']));
+      assert.equal(deepOk.invalid.length, 1, "R14-tokens-10: $value levels do not use up the depth");
+      const deepBad = r14Dm("depth-over", nest(24, ['ink: "#0F172A"']));
+      assert.equal(deepBad.invalid.length, 1);
+      assert.equal(deepBad.css.skipped.length, 1);
+      assert.match(deepBad.css.skipped[0].reason, /nested deeper than 20 levels/);
+      assert.equal(classifyTokenNode(Array.from({ length: 60 }).reduce((v) => ({ value: v }), { a: "#fff" })).kind, "group", "R14-tokens-10: a long value chain is read in linear time");
+
+      // R14-tokens-11: a value the audit rejects is never written; the export says what it left out and exits 1.
+      const r14Bad = r14Dm("export-bad", ["colors:", '  canvas: "#FFFFFF"', '  on-surface: "#zzzzzz"', "  dark:", '    canvas: "#12"']);
+      assert.doesNotMatch(r14Bad.dtcg.content + r14Bad.css.content, /zzzzzz|#12\b/);
+      assert.deepEqual(r14Bad.dtcg.skipped.map((s) => s.path), ["colors.on-surface", "colors.dark.canvas"]);
+      const r14Lost = exportDesignMdDetailed('---\ncolors:\n  lost: "{colors.nope}"\n---\n', "dtcg", { markdown: true });
+      assert.deepEqual([r14Lost.content.trim(), r14Lost.skipped.map((s) => s.reason)], ["{}", ["a reference that does not resolve"]]);
+      // R14-tokens-25: a reference that does not resolve is left out and named in each format and each category; an unsafe value still stops
+      const r14Ref = '---\nname: A\ncolors:\n  primary: "#3b82f6"\n  bad: "{colors.missing}"\nspacing: { sm: 8px, x: "{spacing.nope}" }\nrounded: { m: "calc({rounded.nope} * 2)" }\ntypography:\n  body: { fontSize: "{sizes.none}" }\n---\n# A\n';
+      for (const format of ["dtcg", "css", "tailwind-v4"]) {
+        const { content, skipped } = exportDesignMdDetailed(r14Ref, format, { markdown: true });
+        assert.deepEqual(skipped.map((s) => s.path), ["colors.bad", "spacing.x", "rounded.m", "typography.body.fontSize"], `R14-tokens-25: ${format}`);
+        assert.ok(content.includes("#3b82f6") && content.includes("8px") && !/nope|none|missing/.test(content), `R14-tokens-25: ${format}: ${content}`);
+      }
+      assert.throws(() => exportDesignMdDetailed(r14Ref.replace("{spacing.nope}", "{spacing.nope}; } body { color: red"), "css", { markdown: true }), /unsafe CSS delimiters/);
+      // R14-runtime-16: the DTCG export gives each value its own type, by the name of the key and by the value, and DSAF accepts it.
+      const r14Types = [
+        ["typography.h1.fontFamily", "Exo 2", "fontFamily"],
+        ["typography.h1.fontSize", "48px", "dimension"],
+        ["typography.h1.font-size", "clamp(1rem, 2vw, 3rem)", "dimension"],
+        ["typography.h1.fontWeight", "semi-bold", "fontWeight"],
+        ["typography.h1.lineHeight", 1.1, "number"],
+        ["typography.h1.line-height", "24px", "dimension"],
+        ["typography.h1.letterSpacing", "-0.02em", "dimension"],
+        ["typography.h1.letter-spacing", "normal", "string"],
+        ["typography.h1.fontStyle", "italic", "string"],
+        ["typography.h1.textTransform", "uppercase", "string"],
+        ["typography.h1.fontFeature", "tnum", "string"],
+        ["typography.fontSize.lg", "18px", "dimension"],
+        ["typography.family.mono", "JetBrains Mono", "fontFamily"],
+        ["typography.fonts.body", "Inter", "fontFamily"],
+        ["typography.font-sans", "Inter, system-ui", "fontFamily"],
+        ["typography.weights.strong", "Semi Bold", "fontWeight", 600],
+        ["typography.weights.plain", "400", "fontWeight", 400],
+        ["typography.weight-bold", 700, "fontWeight"],
+        ["typography.scale-body", "1rem", "dimension"],
+        ["typography.leading-tight", "1.2", "number", 1.2],
+        ["typography.tracking-none", 0, "dimension", "0"],
+        ["spacing.sm", "8px", "dimension"],
+        ["spacing.columns", 12, "number"],
+        ["spacing.auto", "auto", "string"],
+        ["rounded.none", 0, "dimension", "0"],
+        ["rounded.full", "9999px", "dimension"],
+      ];
+      const r14TypesTree = {};
+      for (const [path, value] of r14Types) {
+        const segs = path.split(".");
+        const leaf = segs.pop();
+        segs.reduce((node, seg) => (node[seg] ??= {}), r14TypesTree)[leaf] = value;
+      }
+      const r14TypesMd = `---\nname: T\ntypography: ${JSON.stringify(r14TypesTree.typography)}\nspacing: ${JSON.stringify(r14TypesTree.spacing)}\nrounded: ${JSON.stringify(r14TypesTree.rounded)}\n---\n# T\n`;
+      const r14TypesOut = JSON.parse(exportDesignMd(r14TypesMd, "dtcg", { markdown: true }));
+      for (const [path, value, $type, $value = value] of r14Types) {
+        const got = path.replace("rounded", "radius").split(".").reduce((node, seg) => node?.[seg], r14TypesOut);
+        assert.deepEqual(got, { $type, $value }, `R14-runtime-16: ${path}`);
+      }
+      const r14TypesCheck = validateDtcgTokens(r14TypesOut);
+      assert.deepEqual([r14TypesCheck.blockingIssues, r14TypesCheck.valueIssues, r14TypesCheck.missingTypeIssues], [[], [], []], "R14-runtime-16: the export is valid");
+      for (const format of ["css", "tailwind-v4"]) {
+        const r14TypesCss = exportDesignMd(r14TypesMd, format, { markdown: true });
+        for (const decl of ['h1-fontfamily: "Exo 2"', "h1-fontweight: 600", "weights-strong: 600", "weights-plain: 400", "family-mono: JetBrains Mono", "font-sans: Inter, system-ui"]) {
+          assert.ok(r14TypesCss.includes(`${decl};`), `R14-runtime-16: ${decl} in ${format}:\n${r14TypesCss}`);
+        }
+      }
+      const r14BadCli = spawnSync(process.execPath, [selfScript, "export", r14Bad.p, "--format", "dtcg"], { encoding: "utf8" });
+      assert.equal(r14BadCli.status, 1);
+      assert.match(r14BadCli.stderr, /not exported: colors\.on-surface = #zzzzzz/);
+      assert.equal(JSON.parse(r14BadCli.stdout).color.canvas.$value, "#FFFFFF");
+
+      // R14-tokens-16: what the export leaves out, the audit reports: a list or a null is not a color.
+      const r14List = r14Dm("list", ["colors:", '  primary: ["#1d4ed8", "#111111"]', "  accent: null", '  ink: "#111111"', "components:", "  button:", '    backgroundColor: ["#1d4ed8"]', '    fonts: ["Inter"]']);
+      assert.deepEqual(r14List.css.skipped.map((s) => s.path), ["colors.primary", "colors.accent"]);
+      assert.deepEqual(r14List.invalid, ["colors.primary", "colors.accent", "components.button.backgroundColor"], "R14-tokens-16");
+      const r14ListMsgs = auditDesignMd(r14List.p).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.message);
+      assert.match(r14ListMsgs[0], /'colors\.primary': \["#1d4ed8", "#111111"\] \(a list is not a color;/);
+      assert.match(r14ListMsgs[1], /'colors\.accent': null \(it has no value\)/);
+
+      // R14-tokens-12: only a title that opens with a canonical subject is a canonical section, and the frontmatter keeps
+      // its own terminator.
+      const r14Order = ["---", "name: X", "...", "# X", "", "## Overview", "o", "", "## Spacing", "s", "", "## Discolored print proofs", "d", "", "## 🎨 Typography", "t", "", "## Webcomponents release notes", "w", ""].join("\n");
+      assert.equal(
+        fixSectionOrder(r14Order),
+        ["---", "name: X", "...", "# X", "", "## Overview", "o", "", "## 🎨 Typography", "t", "", "## Webcomponents release notes", "w", "", "## Spacing", "s", "", "## Discolored print proofs", "d", ""].join("\n"),
+        "R14-tokens-12: custom sections travel with the section before them"
+      );
+
+      // R14-tokens-2: DESIGN.md contrast measures a wide-gamut color by its luminance, not by its clipped hex.
+      const r14Wide = r14Dm("wide", ["colors:", '  canvas: "#ffffff"', '  ink: "color(display-p3 0 0.533 0)"']);
+      assert.equal(auditDesignMd(r14Wide.p).contrast.checks.find((c) => c.pair === "body-ink-on-canvas").wcagRatio, contrastRatio(parseCssColorToRgba("color(display-p3 0 0.533 0)"), [255, 255, 255]));
+
       // S-73: diffDesignMd regression parity with auditDesignMd.passed (blocking floor vs experimental floor)
       const s73ExpPath = join(scratch, "s73-exp-DESIGN.md");
       const s73BlkPath = join(scratch, "s73-blk-DESIGN.md");
@@ -1428,7 +1570,7 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const flowMs = performance.now() - tFlow0;
       assert.equal(flowParsed.frontmatter.tokens.length, 8000, "S8-13: multiline flow list must parse all 8000 items");
       assert.equal(flowParsed.frontmatter.tokens[7999], "v7999");
-      assert.ok(flowMs < 5000, `S8-13: N=8000 multiline YAML flow list must parse in <5000ms (got ${flowMs.toFixed(1)}ms)`);
+      assert.ok(flowMs < budgetMs(5000), `S8-13: N=8000 multiline YAML flow list must parse in <5000ms (got ${flowMs.toFixed(1)}ms)`);
 
       // S8-14: nested ```yaml inside outer ````markdown / ~~~markdown fences must be ignored
       const nestedFencePath = join(scratch, "s814-nested-fence-DESIGN.md");
@@ -2188,6 +2330,46 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(compFlowHit?.line, 12, `S12-20: component flow map entry must resolve to line 12 (got ${JSON.stringify(compFlowHit)})`);
       assert.equal(multiHit?.line, 9, `S12-20 control: multiline YAML entry keeps exact line 9 (got ${JSON.stringify(multiHit)})`);
       assert.equal(s1220Invalid.some((f) => f.path === "colors.good.value"), false, "S12-20 control: valid flow map color must pass");
+    }
+
+    {
+      // R14-tokens-79: what the dark palette does not set stays as it is in light, in the role pairs and in the components.
+      const contrastOf = (markdown, name) => {
+        const file = join(scratch, `r14-79-${name}-DESIGN.md`);
+        writeFileSync(file, markdown);
+        const audit = auditDesignMd(file, { specOnly: true });
+        return { file, fails: audit.findings.filter((f) => f.ruleId === "dsaf/design-md-contrast-fail").map((f) => /contrast fail \(\w+\): .*?= [\d.]+:1/.exec(f.message)[0].slice(14)) };
+      };
+      const light = '---\ncolors:\n  primary: "#0055cc"\n  on-primary: "#ffffff"\n  ink: "#111827"\n  canvas: "#ffffff"\n';
+      const dark = '  dark:\n    ink: "#f9fafb"\n    canvas: "#111827"\n    primary: "#88bbff"\n';
+      const inherited = contrastOf(`${light}${dark}---\n# A\n`, "dark");
+      assert.deepEqual(inherited.fails, ["(dark): 'on-primary' (#ffffff) on 'dark.primary' (#88bbff) = 1.98:1"], "R14-tokens-79: an inherited text");
+      assert.deepEqual(contrastOf(`${light}${dark}    on-primary: "#111827"\n---\n# A\n`, "own").fails, [], "R14-tokens-79: its own dark text");
+      const component = 'components:\n  cta:\n    textColor: "{colors.label}"\n    backgroundColor: "{colors.brand}"\n';
+      const brand = (more) => `---\ncolors:\n  brand: "#0055cc"\n  label: "#ffffff"\n  dark:\n    brand: "#88bbff"\n${more}${component}---\n# A\n`;
+      assert.equal(contrastOf(brand(""), "component").fails.length, 1, "R14-tokens-79: a component in dark mode");
+      assert.match(contrastOf(brand(""), "component").fails[0], /^\(dark\): component 'cta'.* = 1\.98:1$/, "R14-tokens-79");
+      assert.deepEqual(contrastOf(brand('    label: "#111827"\n'), "component-own").fails, [], "R14-tokens-79");
+      const base = contrastOf(`${light}---\n# A\n`, "base");
+      assert.equal(diffDesignMd(base.file, inherited.file).regression, true, "R14-tokens-79: the diff sees it");
+
+      // R14-tokens-80: a "Dark" column of a Markdown table is the dark mode.
+      const table = (head, rows) => `# A\n\n## Color palette\n\n${[head, head.replace(/[^|]+/g, "---"), ...rows].join("\n")}\n`;
+      const rows = ["| Ink | #111827 | #333333 |", "| Canvas | `#ffffff` | `#111827` |"];
+      const read = contrastOf(table("| Role | Light | Dark |", rows), "table");
+      assert.deepEqual(read.fails, ["(dark): 'dark.ink' (#333333) on 'dark.canvas' (#111827) = 1.4:1"], "R14-tokens-80");
+      assert.match(exportDesignMd(read.file, "css"), /:root \{\n {2}--color-ink: #111827;\n {2}--color-canvas: #ffffff;\n\}\n\n[^{]*dark[^{]*\{\n {2}--color-ink: #333333;\n {2}--color-canvas: #111827;\n\}/, "R14-tokens-80: both exported");
+      const parityOf = (file) => auditDesignMd(file, {}).findings.some((f) => /Missing Light\/Dark/.test(f.message));
+      assert.equal(parityOf(read.file), false, "R14-tokens-80: the file has a dark mode");
+      const swapped = contrastOf(table("| Token | **Dark mode** | Light mode | Use |", ["| Ink | #f9fafb | #111827 | on #000000 |", "| Canvas | #111827 | #ffffff | |"]), "swapped");
+      assert.deepEqual(parseDesignMd(readDesignMdBounded(swapped.file)).colors, { dark: { ink: "#f9fafb", canvas: "#111827" }, ink: "#111827", canvas: "#ffffff" }, "R14-tokens-80: any order");
+      const plain = contrastOf(table("| Role | Hex | Use |", ["| Ink | #111827 | Dark |", "| Canvas | #ffffff | #333333 |"]), "plain");
+      assert.deepEqual(parseDesignMd(readDesignMdBounded(plain.file)).colors, { ink: "#111827", canvas: "#ffffff" }, "R14-tokens-80: no such column");
+
+      // R14-tokens-84: an escaped pipe is text of its cell and moves no column.
+      const piped = contrastOf(table("| Role | Light | Dark |", ["| Canvas \\| page | #ffffff | #111111 |", "| Ink | #111111 | #eeeeee |", "| Primary | #1d4ed8 | #93c5fd |"]), "piped");
+      assert.deepEqual(piped.fails, [], "R14-tokens-84");
+      assert.match(exportDesignMd(piped.file, "css"), /:root \{\n {2}--color-canvas[\w-]*: #ffffff;[^}]*\}\n\n[^{]*dark[^{]*\{\n {2}--color-canvas[\w-]*: #111111;/, "R14-tokens-84: light and dark exported");
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

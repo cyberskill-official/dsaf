@@ -1,0 +1,5 @@
+{
+  "invalid/component-surface-without-text.tokens.json": [9],
+  "invalid/light-and-dark.tokens.json": [7],
+  "invalid/several-surfaces.tokens.json": [7, 10, 13]
+}

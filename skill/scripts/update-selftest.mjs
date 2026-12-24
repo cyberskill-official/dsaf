@@ -12,6 +12,11 @@ import { devNull, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installSkills } from "./install-skill.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
+
+// These name the real directories of the clients: the tests write only below a home of their own.
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CODEX_HOME;
 
 export async function runSelfTest({
   UPDATE_MODULE_URL,
@@ -680,13 +685,13 @@ export async function runSelfTest({
       const t0 = performance.now();
       stripYamlComments(redosLine);
       const elapsedMs = performance.now() - t0;
-      assert.ok(elapsedMs < 2500, `R6-SEC-M1: stripYamlComments ReDoS guard took ${elapsedMs.toFixed(1)}ms on 30k dash prefixes`);
+      assert.ok(elapsedMs < budgetMs(2500), `R6-SEC-M1: stripYamlComments ReDoS guard took ${elapsedMs.toFixed(1)}ms on 30k dash prefixes`);
 
       const redosBlock = "- ".repeat(30000) + "|\n  value\n";
       const t1 = performance.now();
       stripYamlComments(redosBlock);
       const elapsedBlockMs = performance.now() - t1;
-      assert.ok(elapsedBlockMs < 2500, `R6-SEC-M1: stripYamlComments block scalar ReDoS guard took ${elapsedBlockMs.toFixed(1)}ms`);
+      assert.ok(elapsedBlockMs < budgetMs(2500), `R6-SEC-M1: stripYamlComments block scalar ReDoS guard took ${elapsedBlockMs.toFixed(1)}ms`);
 
       const hdrSample = [
         "- run: |2",
@@ -725,7 +730,7 @@ export async function runSelfTest({
       writeFileSync(join(grDosRepo, ".dsaf-guardrails/dsaf-regression-gate.yml"), `name: gate\n# DSAF v${UPDATE_VERSION}\n`);
       const tGr0 = performance.now();
       await inspectProjectUpdates(grDosRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
-      assert.ok(performance.now() - tGr0 < 2500, "R7-SEC-M2: inspectGuardrails must run in linear time");
+      assert.ok(performance.now() - tGr0 < budgetMs(2500), "R7-SEC-M2: inspectGuardrails must run in linear time");
 
       // R18-SEC-L2: oversized >2MB files are refused or safely skipped by bounded reads
       const hugeRepo = join(scratch, "r18-huge-read");
@@ -1053,6 +1058,7 @@ export async function runSelfTest({
       const r518Up = await runUpdate(r518Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
       assert.equal(r518Up.outdatedCount, 0, "R5-18: BOM .mcp.json and BOM hook JSON must update cleanly");
       const r518HookRaw = readFileSync(join(r518Repo, ".claude/settings.json"), "utf8");
+      assert.doesNotMatch(r518HookRaw, /\n$/, "R14-agent-19: a file without a final line break gets none");
       assert.equal(r518HookRaw.startsWith("\uFEFF"), true, "R5-18 control: rewriting BOM hook JSON preserves leading BOM");
       assert.equal(
         JSON.parse(r518HookRaw.replace(/^\uFEFF/, "")).hooks.PostToolUse[0].hooks[0].command,
@@ -1680,7 +1686,8 @@ export async function runSelfTest({
       // The tag check is injected: a rewrite needs the newer floating tag confirmed on the DSAF repository.
       const tagsAsked = [];
       const tagExists = async (tag) => (tagsAsked.push(tag), true);
-      const annCheck = await runUpdate(annRepo, { check: true, home: fakeHome, cachePath: annCache, fetchImpl: newerFetch, annualTagExists: tagExists });
+      // `env: {}` on the tag-check cases: an inherited DSAF_OFFLINE (CI sets it) would skip the check they exercise (R14-agent-3).
+      const annCheck = await runUpdate(annRepo, { check: true, home: fakeHome, cachePath: annCache, fetchImpl: newerFetch, env: {}, annualTagExists: tagExists });
       const annItem = annCheck.workflows.find((w) => w.file === ".github/workflows/dsaf.yml");
       const expectLine = Math.max(nowYear, Number(UPDATE_VERSION.split(".")[0]));
       assert.equal(annItem.status, "outdated", "r13: @v2020 must be outdated against a newer annual line");
@@ -1688,7 +1695,7 @@ export async function runSelfTest({
       assert.match(renderUpdateText(annCheck), new RegExp(`floating @v2020 is behind the newer annual release line @v${expectLine}`));
       assert.equal(readFileSync(annWf, "utf8"), annOrig, "r13: --check must not rewrite");
       assert.ok(tagsAsked.length > 0 && tagsAsked.every((t) => t === `v${expectLine}`), `r13-3: the tag check is asked for v${expectLine}: ${tagsAsked}`);
-      const annApplied = await runUpdate(annRepo, { home: fakeHome, cachePath: annCache, fetchImpl: newerFetch, annualTagExists: tagExists });
+      const annApplied = await runUpdate(annRepo, { home: fakeHome, cachePath: annCache, fetchImpl: newerFetch, env: {}, annualTagExists: tagExists });
       assert.equal(
         readFileSync(annWf, "utf8"),
         `steps:\n  - uses: cyberskill-official/dsaf@v${expectLine} # floating\n  - uses: actions/checkout@v4\n`,
@@ -1720,11 +1727,14 @@ export async function runSelfTest({
       const preFetch = async () => ({ ok: true, status: 200, json: async () => ({ version: `${preYear}.1.0-rc.1` }) });
       // [label, options, notes expected]: an errored or timed-out check (r13-5) prints one note; an absent tag does not.
       const cases = [
-        ["tag missing", { fetchImpl: newerFetch, annualTagExists: async () => false }, 0],
-        ["tag check throws", { fetchImpl: newerFetch, annualTagExists: async () => { throw new Error("network down"); } }, 1],
-        ["tag check errored or timed out", { fetchImpl: newerFetch, annualTagExists: async () => null }, 1],
-        ["tag check not boolean true", { fetchImpl: newerFetch, annualTagExists: async () => "yes" }, 1],
-        ["offline", { offline: true, annualTagExists: async () => true }, 0],
+        ["tag missing", { fetchImpl: newerFetch, env: {}, annualTagExists: async () => false }, 0],
+        ["tag check throws", { fetchImpl: newerFetch, env: {}, annualTagExists: async () => { throw new Error("network down"); } }, 1],
+        ["tag check errored or timed out", { fetchImpl: newerFetch, env: {}, annualTagExists: async () => null }, 1],
+        ["tag check not boolean true", { fetchImpl: newerFetch, env: {}, annualTagExists: async () => "yes" }, 1],
+        ["offline", { offline: true, env: {}, annualTagExists: async () => true }, 0],
+        // R14-agent-3: DSAF_OFFLINE stops the tag check (git ls-remote) too, not only the registry request.
+        ["DSAF_OFFLINE=1", { fetchImpl: newerFetch, env: { DSAF_OFFLINE: "1" }, annualTagExists: async () => assert.fail("R14-agent-3: DSAF_OFFLINE=1 must not check the tag") }, 0],
+        ["DSAF_OFFLINE=true", { fetchImpl: newerFetch, env: { DSAF_OFFLINE: "true" }, annualTagExists: async () => assert.fail("R14-agent-3: DSAF_OFFLINE=true must not check the tag") }, 0],
       ];
       for (const [i, [label, extra, noteCount]] of cases.entries()) {
         writeFileSync(safeWf, safeOrig);
@@ -1745,7 +1755,7 @@ export async function runSelfTest({
         const captured = [];
         process.stderr.write = (chunk, ...rest) => (captured.push(String(chunk)), true);
         try {
-          await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, "r13-5-stderr.json"), fetchImpl: newerFetch, annualTagExists: async () => null });
+          await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, "r13-5-stderr.json"), fetchImpl: newerFetch, env: {}, annualTagExists: async () => null });
         } finally {
           process.stderr.write = origWrite;
         }
@@ -1754,7 +1764,7 @@ export async function runSelfTest({
       // Prerelease npm `latest` one year ahead: the CLI's own line is the newest, so @v2020 moves only to it.
       writeFileSync(safeWf, `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n`);
       const preAsked = [];
-      await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, "r13-3-pre.json"), fetchImpl: preFetch, annualTagExists: async (t) => (preAsked.push(t), true) });
+      await runUpdate(safeRepo, { home: fakeHome, cachePath: join(scratch, "r13-3-pre.json"), fetchImpl: preFetch, env: {}, annualTagExists: async (t) => (preAsked.push(t), true) });
       assert.equal(readFileSync(safeWf, "utf8"), `steps:\n  - uses: cyberskill-official/dsaf@${CUR_LINE}\n`, "r13-3: a prerelease latest never moves the floating tag");
       assert.deepEqual(preAsked, [], "r13-3: no tag check when nothing is behind the stable line");
       // An up-to-date floating workflow is not written, so a hardlinked one must not abort the apply.
@@ -1784,17 +1794,17 @@ export async function runSelfTest({
         linkedOld = true;
       } catch {}
       if (linkedOld) {
-        const unconfirmed = await runUpdate(linkOldRepo, { home: fakeHome, cachePath: join(scratch, "r13-4-link-a.json"), fetchImpl: newerFetch, annualTagExists: async () => false });
+        const unconfirmed = await runUpdate(linkOldRepo, { home: fakeHome, cachePath: join(scratch, "r13-4-link-a.json"), fetchImpl: newerFetch, env: {}, annualTagExists: async () => false });
         assert.equal(unconfirmed.workflows[0].status, "up_to_date", "r13-4: unconfirmed line leaves a hardlinked floating workflow alone");
         const linkAsked = [];
         await assert.rejects(
-          () => runUpdate(linkOldRepo, { home: fakeHome, cachePath: join(scratch, "r13-4-link-b.json"), fetchImpl: newerFetch, annualTagExists: async (t) => (linkAsked.push(t), true) }),
+          () => runUpdate(linkOldRepo, { home: fakeHome, cachePath: join(scratch, "r13-4-link-b.json"), fetchImpl: newerFetch, env: {}, annualTagExists: async (t) => (linkAsked.push(t), true) }),
           /hard|link|regular file/i,
           "r13-4: a confirmed rewrite of a hardlinked workflow is refused"
         );
         assert.ok(linkAsked.length > 0, "r13-4: the refusal comes only after the annual line is confirmed");
         assert.equal(readFileSync(join(linkOldRepo, "ci/dsaf.yml"), "utf8"), linkOldOrig, "r13-4: the hardlinked file is not written");
-        const dryLink = runUpdate(linkOldRepo, { dryRun: true, home: fakeHome, cachePath: join(scratch, "r13-4-link-c.json"), fetchImpl: newerFetch, annualTagExists: async () => true });
+        const dryLink = runUpdate(linkOldRepo, { dryRun: true, home: fakeHome, cachePath: join(scratch, "r13-4-link-c.json"), fetchImpl: newerFetch, env: {}, annualTagExists: async () => true });
         await assert.rejects(() => dryLink, /hard|link|regular file/i, "r13-4: dry-run reports the same refusal");
       }
       // Audit r13-4: the tag check never prompts and never follows the user's URL rewrites (insteadOf -> SSH).
@@ -1867,6 +1877,47 @@ export async function runSelfTest({
             else process.env[k] = v;
           }
         }
+      }
+    }
+
+    // R14-agent-6: `dsaf update <target> --all-agents` is that project only; installs in HOME need --scope user (or no target).
+    {
+      const oldSkill = (dir) => {
+        mkdirSync(join(dir, ".claude/skills/dsaf"), { recursive: true });
+        writeFileSync(join(dir, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\nversion: 0.1.0\n---\n");
+        writeFileSync(join(dir, ".claude/skills/dsaf/mine.md"), "kept\n");
+      };
+      const scopeHome = join(scratch, "r14-scope-home");
+      const scopeProj = join(scratch, "r14-scope-proj");
+      oldSkill(scopeHome);
+      oldSkill(scopeProj);
+      const userMcp = JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.1.0", "mcp"], env: { A: "1" } } } });
+      writeFileSync(join(scopeHome, ".claude.json"), userMcp);
+      const cli = (...args) => {
+        const r = spawnSync(process.execPath, [fileURLToPath(UPDATE_MODULE_URL), ...args, "--offline", "--json"], { cwd: scopeProj, encoding: "utf8", env: { ...process.env, HOME: scopeHome, USERPROFILE: scopeHome, DSAF_UPDATE_CACHE: selfTestCache } });
+        assert.equal(r.status, 0, r.stderr);
+        return JSON.parse(r.stdout);
+      };
+      const byTarget = cli(".", "--all-agents");
+      assert.deepEqual(byTarget.updated.map((u) => u.split(" ")[0]), ["skill:claude:project"]);
+      assert.equal(readFileSync(join(scopeHome, ".claude.json"), "utf8"), userMcp, "R14-agent-6: the user MCP entry is not touched");
+      assert.equal(existsSync(join(scopeHome, ".claude/skills/dsaf/mine.md")), true, "R14-agent-6: the user skill directory is not touched");
+      assert.deepEqual(cli("--all-agents", "--check").skills.map((s) => s.scope), ["project", "user"], "R14-agent-6: without a target --all-agents covers HOME too");
+      const byUser = cli(".", "--scope", "user");
+      assert.deepEqual(byUser.updated.map((u) => u.split(" ")[0]), ["skill:claude:user", "mcp:claude:user"]);
+      assert.equal(JSON.parse(readFileSync(join(scopeHome, ".claude.json"), "utf8")).mcpServers.dsaf.env.A, "1", "R14-agent-5: update keeps the entry's env");
+    }
+
+    // R14-agent-23: a hook file that DSAF cannot rewrite stops update before the first write, also with --dry-run.
+    {
+      const dir = join(scratch, "r14-big");
+      mkdirSync(join(dir, ".claude/skills/dsaf"), { recursive: true });
+      const skill = "---\nname: dsaf\nversion: 0.1.0\n---\n";
+      writeFileSync(join(dir, ".claude/skills/dsaf/SKILL.md"), skill);
+      writeFileSync(join(dir, ".claude/settings.json"), '{"id": 12345678901234567890, "hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "npx -y @cyberskill/dsaf@0.9.1 hook stdin"}]}]}}');
+      for (const dryRun of [true, false]) {
+        await assert.rejects(runUpdate(dir, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache, dryRun }), /12345678901234567890/);
+        assert.equal(readFileSync(join(dir, ".claude/skills/dsaf/SKILL.md"), "utf8"), skill, "R14-agent-23: nothing is written");
       }
     }
 

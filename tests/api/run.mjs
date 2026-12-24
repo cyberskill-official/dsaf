@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -514,12 +514,90 @@ test("a loaded config that lost its glob bases (JSON round trip) reports the has
   }
 });
 
+test("dsaf fix: no output of DSAF in the project keeps a token from being used, and an imitation does not hide a real use", async () => {
+  const env = { ...process.env, DSAF_OFFLINE: "1", DSAF_NO_UPDATE_CHECK: "1" };
+  const source = join(work, "outputs-src");
+  const out = join(work, "outputs");
+  const make = (dir) => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, "t.css"), ":root{--brand:#0055cc}\n");
+    writeFileSync(join(dir, "c.css"), ".z{color:#0055cc}\n.b{transition:all 1s}\n");
+  };
+  make(source);
+  mkdirSync(out);
+  const run = (args, cwd = source) => spawnSync(process.execPath, [join(REPO, "bin/dsaf.mjs"), ...args], { cwd, encoding: "utf8", env });
+  // Every flag of these commands that takes a file or a directory is an input, or it is written below.
+  const inputs = /^--(?:axe|baseline|brand|cache-dir|code-connect|config|current|custom|design-md|dir|ds-css|executable-path|figma|finding-baseline|findings|input|preview-href|scope|storybook|target)$/;
+  const outputs = {
+    check: { "--junit": "j.xml", "--gitlab-codequality": "gl.json", "--findings-ndjson": "f.ndjson", "--sarif": "s.sarif", "--metrics": "m.json", "--wcag-summary": "w.json", "--html": "r.html", "--out": "all" },
+    audit: { "--wcag-summary": "w.md", "--junit": "j2.report", "--sarif": "s2.json", "--html": "r2.html" },
+    tokens: { "--sarif": "t.sarif", "--out": "t.json" },
+    "hook check": { "--sarif": "h.sarif" },
+    "baseline write": { "--out": "baseline.json" },
+    personas: { "--out": "p.json", "--markdown": "p.md" },
+    adoption: { "--out": "a.md" },
+    guardrails: { "--out": "guardrails" },
+  };
+  for (const [command, flags] of Object.entries(outputs)) {
+    const usage = run([...command.split(" "), "--help"]).stdout;
+    const files = [...new Set([...usage.matchAll(/(--[a-z-]+) <[^>]*(?:\bfile\b|\bdir\b|\.\w+|\bpath\b)[^>]*>/g)].map((m) => m[1]))].filter((flag) => !inputs.test(flag) && flag !== "--max-file-size");
+    const known = new Set([...Object.keys(flags), ...(command === "audit" ? Object.keys(outputs.check) : [])]);
+    assert.deepEqual(files.filter((flag) => !known.has(flag) && !(command === "baseline write" && flag === "--write-baseline")), [], `${command}: add the new output to this test`);
+    const extra = command === "guardrails" ? ["--llms-txt", "--llms-full"] : [];
+    const res = run([...command.split(" "), ".", ...extra, ...Object.entries(flags).flatMap(([flag, file]) => [flag, join(out, file)])]);
+    assert.ok(res.status < 2, `${command}: ${res.stderr}`);
+    for (const file of Object.values(flags)) assert.ok(existsSync(join(out, file)), `${command} wrote ${file}`);
+  }
+  // Stdout of every command, redirected to a file.
+  const commands = ["check", "audit", "tokens", "hook check --tier all", "adoption", "recon", "personas", "ds-manifest", "rules", "doctor", "waivers list", "fix --rule hardcoded-color --rule no-transition-all", "config", "manifest", "design-md"];
+  for (const command of commands) {
+    for (const format of [[], ["--json"], ["--format", "json"], ["--format", "sarif"], ["--format", "dense"], ["--format", "markdown"], ["--github"]]) {
+      const res = run([...command.split(" "), ...(command === "manifest" ? [] : ["."]), ...format]);
+      if (res.status < 2) writeFileSync(join(out, `${command.replace(/\W+/g, "-")}${format.join("").replace(/\W+/g, "-")}.txt`), res.stdout);
+    }
+  }
+  const written = readdirSync(out, { recursive: true, encoding: "utf8" }).filter((name) => /\.\w+$/.test(name));
+  assert.ok(written.filter((name) => readFileSync(join(out, name), "utf8").includes("--brand")).length > 20, "many of them name the token");
+  const { isDsafOutput } = await import(pathToFileURL(join(REPO, "skill/scripts/config.mjs")).href);
+  const project = join(work, "outputs-project");
+  make(project);
+  cpSync(out, join(project, "reports"), { recursive: true });
+  writeFileSync(join(project, "npm.log"), `\n> web@1.0.0 check\n> dsaf check .\n\n${readFileSync(join(out, "check.txt"), "utf8")}`);
+  const fixed = run(["setup", ".", "--agent", "all", "--scope", "project", "--with-ci"], project);
+  assert.equal(fixed.status, 0, fixed.stderr);
+  const patched = run(["fix", ".", "--apply", "--rule", "hardcoded-color"], project);
+  assert.equal(readFileSync(join(project, "c.css"), "utf8").split("\n")[0], ".z{color:var(--brand, #0055cc)}", patched.stdout + patched.stderr);
+
+  // The marker of an output in a file that sets the token hides nothing.
+  const set = ".x{--brand:red}";
+  for (const [name, text] of [
+    ["page.html", `<!doctype html>\n<html lang="en">\n<head>\n<meta name="generator" content="dsaf 2026.1.1" />\n<style>${set}</style></head></html>\n`],
+    ["a.css", `/* DSAF v2026.1.1|dsaf-hook/1|PASS| */\n${set}\n`],
+    ["b.css", `/* Generated by DSAF v2026.1.1 */\n${set}\n`],
+    ["c.scss", `/* <testsuites name="DSAF"> */\n${set}\n`],
+    ["report.md", `# DSAF usage in this project\n\n<style>${set}</style>\n`],
+    ["d.js", `const report = { "schema": "dsaf-audit/1" };\nel.style.setProperty("--brand", "red");\n`],
+    ["e.json", `[{"check_name":"dsaf/x","style":"${set}"}]\n`],
+    ["f.vue", `<!-- DSAF_FIX v1 -->\n<style>${set}</style>\n`],
+  ]) {
+    assert.equal(isDsafOutput(name, text), false, name);
+  }
+});
+
 // DSAF_TSC = path of a `typescript/bin/tsc` installed outside the repo (CI does this; the repo has no dependencies).
 // When it is set the test never skips: a wrong path fails it.
 let tsc = process.env.DSAF_TSC || null;
 try {
   tsc ||= createRequire(join(REPO, "package.json")).resolve("typescript/bin/tsc");
 } catch {}
+test("docs/api.md lists every typed AuditOptions field", () => {
+  const body = /export interface AuditOptions \{\n([\s\S]*?)\n\}/.exec(readFileSync(join(REPO, "skill/scripts/index.d.ts"), "utf8"))[1];
+  const typed = [...body.matchAll(/^ {2}(\w+)\??:/gm)].map((m) => m[1]);
+  const doc = readFileSync(join(REPO, "docs/api.md"), "utf8").split("### Typed `AuditOptions`")[1].split("\n\n")[1];
+  assert.ok(typed.length > 60, `${typed.length} fields read`);
+  assert.deepEqual(typed.filter((name) => !doc.includes(`\`${name}\``)), []);
+});
+
 test("consumer.ts type-checks against the installed package", { skip: tsc ? false : "typescript is not installed (not a dependency of this repo)" }, () => {
   copyFileSync(join(HERE, "consumer.ts"), join(app, "consumer.ts"));
   const res = spawnSync(process.execPath, [tsc, "--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", "consumer.ts"], { cwd: app, encoding: "utf8" });

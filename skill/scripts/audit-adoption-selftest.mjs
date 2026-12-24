@@ -16,6 +16,7 @@ import { loadWaivers, waiverSnippetHash } from "./ci-report.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { loadConfig } from "./config.mjs";
+import { budgetMs } from "./timing-budget-selftest.mjs";
 
 /** Wrapper-aware (indirect) adoption: detection, use counting, limits, and proof that the direct numbers are unchanged. */
 function runWrapperSelfTest(scratch, {
@@ -683,7 +684,7 @@ export function runSelfTest({
       );
       const t0 = Date.now();
       scanAdoption(redosDir);
-      assert.ok(Date.now() - t0 < 5000, "adoption globs must execute in linear time without ReDoS");
+      assert.ok(Date.now() - t0 < budgetMs(5000), "adoption globs must execute in linear time without ReDoS");
 
       // R7-SEC-M3: escaping symlinked registry.json must NEVER be read or parsed
       const regOutside = join(scratch, "r7-reg-outside.json");
@@ -737,19 +738,19 @@ export function runSelfTest({
       writeFileSync(join(r10Adopt, "src/big.tsx"), `${"// pad\n".repeat(180_000)}export function Big() { return <button>big</button>; }\n`);
       const tBig0 = Date.now();
       const unlimRep = scanAdoption(r10Adopt, { scope: "src", maxFileBytes: 0 });
-      assert.ok(Date.now() - tBig0 < 5000, "R12-SEC: 180k comment-line file must scan linearly in <5000ms");
+      assert.ok(Date.now() - tBig0 < budgetMs(5000), "R12-SEC: 180k comment-line file must scan linearly in <5000ms");
       assert.equal(unlimRep.rawHtmlInstances, 1, "R10-ENG-L1: maxFileBytes: 0 must scan files larger than 1MB");
 
       const tImp0 = performance.now();
       parseScriptImports("import x\n".repeat(20_000), ".tsx", { proseSpans: [], jsStringSpans: [] });
-      assert.ok(performance.now() - tImp0 < 2500, "R10-SEC-M8: 20k incomplete imports must scan in <2500ms");
+      assert.ok(performance.now() - tImp0 < budgetMs(2500), "R10-SEC-M8: 20k incomplete imports must scan in <2500ms");
       const r10ModeSLib = join(scratch, "r10-mode-s-imp");
       mkdirSync(join(r10ModeSLib, "src"), { recursive: true });
       writeFileSync(join(r10ModeSLib, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
       writeFileSync(join(r10ModeSLib, "src/index.ts"), `${"import x\n".repeat(20_000)}export const ok = 1;\n`);
       const tExp0 = performance.now();
       scanAdoption(r10ModeSLib, { mode: "S" });
-      assert.ok(performance.now() - tExp0 < 5000, "R10-SEC-M8: extractRuntimeSpecifiers on 20k unclosed imports must finish in <5000ms");
+      assert.ok(performance.now() - tExp0 < budgetMs(5000), "R10-SEC-M8: extractRuntimeSpecifiers on 20k unclosed imports must finish in <5000ms");
 
       const r10CliReg = join(scratch, "r10-adopt-cli");
       mkdirSync(join(r10CliReg, "src"), { recursive: true });
@@ -783,7 +784,7 @@ export function runSelfTest({
             files: ["registry.json"],
             owner: "team-ui",
             approvedBy: "lead",
-            expires: "2099-01-01",
+            expires: new Date(Date.now() + 90 * 86_400_000).toISOString().slice(0, 10), // a Floor waiver ends within 365 days
             reason: "Approved legacy Mode S registry exception",
           }],
         })
@@ -996,12 +997,12 @@ function runHardeningR1SelfTest(scratch, {
     write(redosDir, "src/index.ts", `${"import { ".repeat(30_000)}\n${"export { ".repeat(30_000)}\nexport const ok = 1;\n`);
     const t0 = performance.now();
     const res = scanAdoption(redosDir);
-    assert.ok(performance.now() - t0 < 2500, "S-13: 30k unclosed `export {` must scan linearly in <2500ms");
+    assert.ok(performance.now() - t0 < budgetMs(2500), "S-13: 30k unclosed `export {` must scan linearly in <2500ms");
     assert.equal(res.dsInstances, 2, "S-13: valid component usage after unclosed exports still detected");
     assert.equal(res.indirect.wrappers.some((w) => w.name === "MyWrap" && w.instances === 1), true, "S-13 control: valid `export { MyWrap }` still resolves");
     const t1 = performance.now();
     auditModeSEngineeringDiscipline(redosDir, { mode: "S" });
-    assert.ok(performance.now() - t1 < 2500, "S-13: 30k unclosed `import {` / `export {` must scan linearly in <2500ms");
+    assert.ok(performance.now() - t1 < budgetMs(2500), "S-13: 30k unclosed `import {` / `export {` must scan linearly in <2500ms");
   }
 
   // S-14: dsaf/rsc-barrel-use-client gate bypass via blank lines / indented comments
@@ -1794,7 +1795,7 @@ function runHardeningR1SelfTest(scratch, {
     const s817Rep = scanAdoption(s817Dir, { maxFileBytes: 5_000_000 });
     const ms817 = performance.now() - t817;
     assert.deepEqual(s817Rep.missingStories, ["PerfComp"], "S8-17: template-literal fake exports must stay blocked while real PerfComp exports");
-    assert.ok(ms817 < 5000, `S8-17: N=16000 multiline template literals must finish in <5000ms (got ${ms817.toFixed(1)}ms)`);
+    assert.ok(ms817 < budgetMs(5000), `S8-17: N=16000 multiline template literals must finish in <5000ms (got ${ms817.toFixed(1)}ms)`);
 
     // S8-27: TS arrow & generic type annotations in export const / wrapper definitions
     const s827WrapDir = join(scratch, "r8-s827-ts-wrap");
@@ -1851,7 +1852,7 @@ function runHardeningR1SelfTest(scratch, {
     const t01a = performance.now();
     const lits6000 = extractStringLiteralsFromExpr(expr6000);
     const ms01a = performance.now() - t01a;
-    assert.ok(ms01a <= 5000, `S10-01: direct depth-6000 extractStringLiteralsFromExpr must finish in <= 5000ms (got ${ms01a.toFixed(1)}ms)`);
+    assert.ok(ms01a <= budgetMs(5000), `S10-01: direct depth-6000 extractStringLiteralsFromExpr must finish in <= 5000ms (got ${ms01a.toFixed(1)}ms)`);
     assert.ok(lits6000.includes("p-4 bg-red-500"), "S10-01: direct depth-6000 must extract inner literal");
 
     const vueDeepDir = join(scratch, "r10-s1001-vue");
@@ -1864,7 +1865,7 @@ function runHardeningR1SelfTest(scratch, {
     const t01b = performance.now();
     const s01Vue = scanAdoption(vueDeepDir, { maxFileBytes: 5_000_000 });
     const ms01b = performance.now() - t01b;
-    assert.ok(ms01b <= 5000, `S10-01: Vue :class depth-6000 must finish in <= 5000ms (got ${ms01b.toFixed(1)}ms)`);
+    assert.ok(ms01b <= budgetMs(5000), `S10-01: Vue :class depth-6000 must finish in <= 5000ms (got ${ms01b.toFixed(1)}ms)`);
     assert.equal(s01Vue.dsInstances, 1);
     assert.equal(s01Vue.classNameColorSpacingOverrides, 1, "S10-01: Vue :class depth-6000 must detect 'p-4' override");
     assert.deepEqual(s01Vue.propCensus.overrideDetails[0]?.tokens, ["p-4"]);
@@ -1893,7 +1894,7 @@ function runHardeningR1SelfTest(scratch, {
     const t02a = performance.now();
     const r02Brace = scanAdoption(unclosedBraceDir, { maxFileBytes: 5_000_000 });
     const ms02a = performance.now() - t02a;
-    assert.ok(ms02a <= 5000, `S10-02: n=8000 unclosed '=> {' must finish in <= 5000ms (got ${ms02a.toFixed(1)}ms)`);
+    assert.ok(ms02a <= budgetMs(5000), `S10-02: n=8000 unclosed '=> {' must finish in <= 5000ms (got ${ms02a.toFixed(1)}ms)`);
     assert.equal(r02Brace.indirect.wrappers.length, 0);
 
     const unclosedParenDir = join(scratch, "r10-s1002-paren");
@@ -1906,7 +1907,7 @@ function runHardeningR1SelfTest(scratch, {
     const t02b = performance.now();
     const r02Paren = scanAdoption(unclosedParenDir, { maxFileBytes: 5_000_000 });
     const ms02b = performance.now() - t02b;
-    assert.ok(ms02b <= 5000, `S10-02: n=8000 unclosed '(' must finish in <= 5000ms (got ${ms02b.toFixed(1)}ms)`);
+    assert.ok(ms02b <= budgetMs(5000), `S10-02: n=8000 unclosed '(' must finish in <= 5000ms (got ${ms02b.toFixed(1)}ms)`);
     assert.equal(r02Paren.indirect.wrappers.length, 0);
 
     const nestedBalancedDir = join(scratch, "r10-s1002-nested-ctrl");
@@ -1939,7 +1940,7 @@ function runHardeningR1SelfTest(scratch, {
     const t02c = performance.now();
     const r02Nested = scanAdoption(nestedBalancedDir, { maxFileBytes: 5_000_000 });
     const ms02c = performance.now() - t02c;
-    assert.ok(ms02c <= 5000, `S10-02 control: 4000 nested balanced wrappers must finish in <= 5000ms (got ${ms02c.toFixed(1)}ms)`);
+    assert.ok(ms02c <= budgetMs(5000), `S10-02 control: 4000 nested balanced wrappers must finish in <= 5000ms (got ${ms02c.toFixed(1)}ms)`);
     assert.ok(
       r02Nested.indirect.wrappers.some((w) => w.name === "DeepWrap" && w.component === "DsButton" && w.instances === 1),
       `S10-02 control: DeepWrap must classify as DsButton wrapper ignoring inner returns/regex: ${JSON.stringify(r02Nested.indirect.wrappers)}`
@@ -1968,7 +1969,7 @@ function runHardeningR1SelfTest(scratch, {
     const t15 = performance.now();
     const r15 = scanAdoption(s1015Dir, { mode: "S", maxFileBytes: 5_000_000 });
     const ms15 = performance.now() - t15;
-    assert.ok(ms15 <= 5000, `S10-15: Mode S 16k components must finish in <= 5000ms (got ${ms15.toFixed(1)}ms)`);
+    assert.ok(ms15 <= budgetMs(5000), `S10-15: Mode S 16k components must finish in <= 5000ms (got ${ms15.toFixed(1)}ms)`);
     const expNames15 = new Set(r15.storyCoverage.components.map((c) => c.name));
     assert.equal(expNames15.has("Comp0"), true);
     assert.equal(expNames15.has("Comp15999"), true);
@@ -2019,7 +2020,7 @@ function runHardeningR1SelfTest(scratch, {
     );
     const t16 = performance.now();
     const r16Perf = scanAdoption(s1116PerfDir, { mode: "S", maxFileBytes: 5_000_000 });
-    assert.ok(performance.now() - t16 < 5000, "S11-16 perf: 8k unclosed class generics must finish <= 5000ms");
+    assert.ok(performance.now() - t16 < budgetMs(5000), "S11-16 perf: 8k unclosed class generics must finish <= 5000ms");
     assert.equal(r16Perf.storyCoverage.components.some((c) => c.name === "RealComp"), true);
 
     // S11-17: wrapperTopLevelReturns switch case/default block + nested function `: { ... }` return type annotation

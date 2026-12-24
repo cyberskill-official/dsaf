@@ -67,7 +67,7 @@ const escProse = (val) =>
   String(val ?? "")
     .trim()
     .split(/(`[^`]*`)/)
-    .map((part, i) => (i % 2 ? part : part.replace(/&/g, "&amp;").replace(/</g, "&lt;")))
+    .map((part, i) => (i % 2 ? part : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\{\{/g, "&#123;&#123;")))
     .join("");
 
 function escCell(val) {
@@ -197,10 +197,11 @@ export function renderRuleDocsMarkdown({ fixturesDir = FIXTURES_DIR } = {}) {
     if (tier === "floor") lines.push(`- **Blocks the gate in profiles:** ${GATE_PROFILES.filter((p) => ruleGatesInProfile(r.id, p)).map((p) => `\`${p}\``).join(", ")}`);
     lines.push(`- **Basis:** \`${r.basis ?? "unknown"}\``);
     lines.push(`- **Success criteria:** ${sc.length > 0 ? sc.join("; ") : "none (not a WCAG success-criterion failure)"}`);
-    lines.push(`- **Maturity:** ${r.maturity ?? "unknown"} · **Since:** ${r.since ?? "unknown"} · **Auto-fix (\`dsaf fix\`):** ${r.fixable ? "yes" : "no"}`);
+    lines.push(`- **Maturity:** ${r.maturity ?? "unknown"} · **Since:** ${r.since ?? "unknown"}${r.stableSince ? ` · **Stable since:** ${r.stableSince}` : ""} · **Auto-fix (\`dsaf fix\`):** ${r.fixable ? "yes" : "no"}`);
     lines.push(`- **Why:** ${escProse(r.rationale) || "_not recorded_"}`);
     lines.push(`- **Fix:** ${escProse(r.help)}`);
-    lines.push(`- **Configure:** \`"rules": { "${r.id}": "off" }\` (or \`"warn"\` / \`"error"\`)`);
+    // A changed policy must not hide its own change: config levels do not apply to this rule (changed-lines.mjs policyChangeFindings).
+    if (r.id !== "dsaf/policy-changed") lines.push(`- **Configure:** \`"rules": { "${r.id}": "off" }\` (or \`"warn"\` / \`"error"\`)`);
     lines.push(
       `- **Waive:** ${
         r.basis === "meta"

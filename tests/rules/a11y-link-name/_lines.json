@@ -1,0 +1,7 @@
+{
+  "invalid/ng-router-link-empty.component.html": [2],
+  "invalid/document-broken-reference.html": [3],
+  "invalid/icon-only.astro": [4],
+  "invalid/icon-only.vue": [2],
+  "invalid/jinja-empty.html": [2]
+}

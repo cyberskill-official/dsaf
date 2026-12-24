@@ -1,0 +1,31 @@
+{
+  "$description": "R14-tokens-4 control: well-formed single values, aliases and a math expression a tool resolves.",
+  "motion": {
+    "fast": {
+      "$type": "duration",
+      "$value": { "value": 120, "unit": "ms" }
+    },
+    "base": {
+      "$type": "duration",
+      "$value": "200ms"
+    },
+    "ease": {
+      "$type": "cubicBezier",
+      "$value": [0.4, -1, 0.2, 2]
+    }
+  },
+  "ratio": {
+    "base": {
+      "$type": "number",
+      "$value": 1.5
+    },
+    "large": {
+      "$type": "number",
+      "$value": "{ratio.base} * 2"
+    }
+  },
+  "font": {
+    "$type": "fontFamily",
+    "$value": ["Inter", "sans-serif"]
+  }
+}

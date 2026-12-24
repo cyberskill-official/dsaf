@@ -1,0 +1,2 @@
+<img {src} alt={title} />
+<img {src} {alt} />

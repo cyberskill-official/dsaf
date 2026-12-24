@@ -4,7 +4,7 @@
 //   node benchmarks/accuracy/run-forensic.mjs [--check] [--help]
 import { readFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import { HERE, dsafVersion, readScorecard, staticCheck, writeSection } from "./lib.mjs";
+import { HERE, caseRegressions, dsafVersion, readScorecard, staticCheck, writeSection } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 let check = false;
@@ -65,6 +65,12 @@ if (check) {
   if (totals.cleanPassing < prev.cleanPassing || (totals.clean > 0 && prevClean > 0 && totals.cleanPassing / totals.clean < prev.cleanPassing / prevClean)) {
     regressions.push(`cleanPassing ${totals.cleanPassing}/${totals.clean} < committed ${prev.cleanPassing}/${prevClean}`);
   }
+  regressions.push(
+    ...caseRegressions(readScorecard().forensic.cases || [], cases, [
+      ["no longer detected", (c) => c.result === "detected"],
+      ["clean control no longer passes", (c) => c.result === "clean-pass"],
+    ]),
+  );
   if (regressions.length > 0) {
     console.error("Forensic static accuracy regressed vs scorecard.json:\n" + regressions.map((r) => `  - ${r}`).join("\n"));
     process.exit(1);

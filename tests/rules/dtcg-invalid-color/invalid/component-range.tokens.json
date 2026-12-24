@@ -1,0 +1,15 @@
+{
+  "$description": "R14-tokens-4: components outside the range of their color space.",
+  "red": {
+    "$type": "color",
+    "$value": { "colorSpace": "srgb", "components": [2, 0, 0] }
+  },
+  "teal": {
+    "$type": "color",
+    "$value": { "colorSpace": "hsl", "components": [180, 120, 40] }
+  },
+  "ink": {
+    "$type": "color",
+    "$value": { "colorSpace": "oklch", "components": [25, 0.1, 260] }
+  }
+}

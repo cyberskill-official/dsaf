@@ -28,9 +28,12 @@ import {
   resolveSafeBrandDesignMd,
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
-import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
+import { noticeUnknownConfigIds, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, parseTargetTimeout, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl } from "./term-safe.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
+import { colorKit, withColorKit } from "./lib/color-kit.mjs";
+import { LIBRARY_VAR_RE } from "./lib/css-core.mjs";
+import { loadEffectiveConfig } from "./config.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -206,19 +209,11 @@ export function computeImagePixelDiffRatio(imgA, imgB, channelThreshold = 16) {
 
 /* ---------- WCAG 2.2 Contrast Pure Math ---------- */
 
-export function wcagLuminance([r, g, b]) {
-  const f = (v) => {
-    const s = v / 255;
-    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-}
+const kitColor = ([r, g, b, a = 1]) => ({ r, g, b, a });
 
-export function wcagContrast(rgb1, rgb2) {
-  const l1 = wcagLuminance(rgb1);
-  const l2 = wcagLuminance(rgb2);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
+export const wcagLuminance = (rgb) => colorKit.lum(kitColor(rgb));
+
+export const wcagContrast = (rgb1, rgb2) => colorKit.ratio(kitColor(rgb1), kitColor(rgb2));
 
 /* ---------- Pure Zero-Dep OKLab & Machado 2009 CVD Math ---------- */
 
@@ -237,9 +232,7 @@ function linearToSrgbChannel(lin) {
  * Convert sRGB `[r, g, b]` (0..255) to Björn Ottosson OKLab coordinates `{ L, a, b }`.
  */
 export function srgbToOklab([r, g, b]) {
-  const lr = srgbChannelToLinear(r);
-  const lg = srgbChannelToLinear(g);
-  const lb = srgbChannelToLinear(b);
+  const [lr, lg, lb] = colorKit.linearOf({ r: Number(r) || 0, g: Number(g) || 0, b: Number(b) || 0 });
 
   const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
   const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
@@ -459,18 +452,7 @@ export function cvdIndistinctMessage(cf) {
  * Composite a DOM ancestor chain (outermost html -> innermost element) per W3C CSS
  * isolated stacking-group `opacity` rules over an opaque `canvasBase`.
  */
-export function sourceOverRgba(src, dst) {
-  const sa = Math.max(0, Math.min(1, Number(src?.a ?? 0)));
-  const da = Math.max(0, Math.min(1, Number(dst?.a ?? 0)));
-  const outA = sa + da * (1 - sa);
-  if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-  return {
-    r: (Number(src.r) * sa + Number(dst.r) * da * (1 - sa)) / outA,
-    g: (Number(src.g) * sa + Number(dst.g) * da * (1 - sa)) / outA,
-    b: (Number(src.b) * sa + Number(dst.b) * da * (1 - sa)) / outA,
-    a: outA,
-  };
-}
+export const sourceOverRgba = colorKit.over;
 
 export function compositeIsolatedChain(chain, canvasBase, leafPaint = null) {
   const base = {
@@ -499,7 +481,21 @@ export function compositeIsolatedChain(chain, canvasBase, leafPaint = null) {
   return sourceOverRgba(renderNode(0), base);
 }
 
+/** A screenshot holds sRGB pixels, so a surface outside sRGB is compared with it as the pixel it is painted as. */
+const paintedLike = (c, median) =>
+  [c.r, c.g, c.b].every((v, i) => Math.abs(Math.max(0, Math.min(255, v)) - median[i]) <= 3);
+
+/** The background to measure against: the median pixel, or the real colour of a surface outside sRGB that paints it. */
+function resolvePixelBehindBg(t, medianBg) {
+  if (!t.chain?.length || t.chain.some((n) => n.hasBgImg ?? n.hasComplex)) return medianBg;
+  const chain = t.chain.map((n) => ({ bg: kitColor(n.bg || [0, 0, 0, 0]), op: n.op ?? 1 }));
+  const bg = compositeIsolatedChain(chain, t.canvasBase || { r: 255, g: 255, b: 255, a: 1 });
+  return colorKit.isWide(bg) && paintedLike(bg, medianBg) ? [bg.r, bg.g, bg.b] : medianBg;
+}
+
 export function resolvePixelBehindFg(t, medianBg) {
+  // A text colour outside sRGB keeps its channels; any other result is the painted pixel.
+  const painted = (c) => (colorKit.isWide(c) ? [c.r, c.g, c.b] : colorKit.toRgb(c));
   const rawFg = { r: t.fg[0], g: t.fg[1], b: t.fg[2], a: t.fg.length >= 4 ? t.fg[3] : 1 };
   const chain = Array.isArray(t.chain)
     ? t.chain.map((n) => ({
@@ -549,12 +545,7 @@ export function resolvePixelBehindFg(t, medianBg) {
     }
     if (!calibrated) {
       const predictedBg = compositeIsolatedChain(chain, canvasBase);
-      const maxDiff = Math.max(
-        Math.abs(medianBg[0] - predictedBg.r),
-        Math.abs(medianBg[1] - predictedBg.g),
-        Math.abs(medianBg[2] - predictedBg.b)
-      );
-      if (maxDiff > 3) {
+      if (!paintedLike(predictedBg, medianBg)) {
         const trySolveAt = (idx) => {
           const sr = solveChannel(idx, "r", medianBg[0]);
           const sg = solveChannel(idx, "g", medianBg[1]);
@@ -592,22 +583,15 @@ export function resolvePixelBehindFg(t, medianBg) {
               { r: rawFg.r, g: rawFg.g, b: rawFg.b, a: rawFg.a * effOp },
               { r: medianBg[0], g: medianBg[1], b: medianBg[2], a: 1 }
             );
-            return [Math.round(direct.r), Math.round(direct.g), Math.round(direct.b)];
+            return painted(direct);
           }
         }
       }
     }
     const out = compositeIsolatedChain(resolvedChain, resolvedCanvas, (n) => sourceOverRgba(rawFg, n.bg));
-    return [Math.round(out.r), Math.round(out.g), Math.round(out.b)];
+    return painted(out);
   }
-  const fgAlpha = rawFg.a;
-  return fgAlpha < 0.999
-    ? [
-        Math.round(rawFg.r * fgAlpha + medianBg[0] * (1 - fgAlpha)),
-        Math.round(rawFg.g * fgAlpha + medianBg[1] * (1 - fgAlpha)),
-        Math.round(rawFg.b * fgAlpha + medianBg[2] * (1 - fgAlpha)),
-      ]
-    : [Math.round(rawFg.r), Math.round(rawFg.g), Math.round(rawFg.b)];
+  return painted(sourceOverRgba(rawFg, kitColor(medianBg)));
 }
 
 /**
@@ -1152,6 +1136,7 @@ export function parseArgs(argv) {
       storybook: { type: "string" },
       "max-stories": { type: "string" },
       concurrency: { type: "string" },
+      "target-timeout": { type: "string" },
       shard: { type: "string" },
       screenshot: { type: "string" },
       "screenshot-diff": { type: "string" },
@@ -1182,6 +1167,7 @@ export function parseArgs(argv) {
       "max-accent-area": { type: "string" },
       "annotate-failures": { type: "boolean", default: false },
       "root-dir": { type: "string" },
+      config: { type: "string" },
       inspect: { type: "boolean", default: false },
       selector: { type: "string" },
       patch: { type: "string" },
@@ -1226,6 +1212,8 @@ export function parseArgs(argv) {
     }
     concurrency = Number.parseInt(rawConcurrency, 10);
   }
+  // A page that never finishes (a blocked main thread, an endless probe) is closed after this many seconds; 0 = no limit.
+  const targetTimeoutMs = (parseTargetTimeout(reqVal("target-timeout") ?? (process.env.DSAF_TARGET_TIMEOUT || null)) ?? DEFAULT_TARGET_TIMEOUT_S) * 1000;
   let shard = null;
   const rawShard = reqVal("shard");
   if (rawShard !== null) {
@@ -1313,6 +1301,7 @@ export function parseArgs(argv) {
     cdpTarget: reqVal("target"),
     extendedViewports: Boolean(values["extended-viewports"]),
     concurrency,
+    targetTimeoutMs,
     shard,
     noHideOverlays: Boolean(values["no-hide-overlays"]),
     skipShellCheck: Boolean(values["skip-shell-check"]),
@@ -1336,6 +1325,7 @@ export function parseArgs(argv) {
     maxAccentArea,
     annotateFailures: Boolean(values["annotate-failures"]),
     rootDir: reqVal("root-dir"),
+    config: reqVal("config"),
     inspect: Boolean(values.inspect),
     selector: reqVal("selector"),
     patch: patchVal,
@@ -1485,7 +1475,11 @@ function loadPlaywright(targetPaths = []) {
   const { mod, loadError } = loadPeer(["playwright", "@playwright/test"], targetPaths, (m) => m?.chromium);
   if (mod) return mod;
   if (loadError) throw new Error(`Playwright was found but failed to load (${loadError}).`);
-  throw new Error("Playwright not found. Install playwright in your target project or set NODE_PATH to its node_modules.");
+  throw new Error(
+    process.env.DSAF_NO_TARGET_PEERS === "1"
+      ? "Playwright not found. This run does not load packages of the target project: install playwright where dsaf itself is installed (a global dsaf: npm i -g playwright), or start it with NODE_PATH set to a node_modules directory that holds playwright."
+      : "Playwright not found. Install playwright in your target project or set NODE_PATH to its node_modules."
+  );
 }
 
 export function safeHomedir(getHomedir = homedir) {
@@ -1602,6 +1596,17 @@ export function discoverWebkitFallbackPaths(getHomedir = homedir) {
     } catch {}
   }
   return paths;
+}
+
+/**
+ * An installed browser that does not start is an incomplete run (exit 3), not a wrong invocation. A browser that is not
+ * there (not installed, wrong --executable-path) stays exit 2, like a missing Playwright. audit-pipeline recognises both
+ * by message for --allow-soft-skip.
+ */
+export function markLaunchFailure(err) {
+  const m = String(err?.message || "");
+  if (/browserType\.launch/i.test(m) && !/executable doesn't exist/i.test(m)) err.exitCode = 3;
+  return err;
 }
 
 async function launchBrowser(pw, browserName = "chromium", explicitPath = null, noSandbox = false) {
@@ -1995,10 +2000,24 @@ export function cleanBrowserErrorMessage(message) {
 
 export const AXE_MISSING_NOTE = "axe-core not installed";
 
-/** "incomplete" (a target was not loaded), "partial" (axe-core missing, so its checks did not run) or "complete". */
+export const DEFAULT_TARGET_TIMEOUT_S = 120;
+
+/** The reasons a file's probes could not run at all in this browser or on this page (`skipped[].unavailable`). */
+export function unavailableProbeNotes(file = {}) {
+  return (Array.isArray(file.probeCoverage) ? file.probeCoverage : []).flatMap((c) =>
+    (c.skipped || []).filter((x) => x && x.unavailable).map((x) => `${c.probe}: ${x.reason}`)
+  );
+}
+
+/**
+ * "incomplete" (a target was not analysed), "partial" (every target ran but a probe could not: axe-core missing or
+ * unable to run on the page, or a probe this browser engine cannot drive) or "complete".
+ */
 export function runtimeCoverageStatus(report = {}) {
   if (Array.isArray(report.unanalysedTargets) && report.unanalysedTargets.length > 0) return "incomplete";
-  if (report.axeLoaded === false && Array.isArray(report.files) && report.files.length > 0) return "partial";
+  const files = Array.isArray(report.files) ? report.files : [];
+  if (report.axeLoaded === false && files.length > 0) return "partial";
+  if (files.some((f) => unavailableProbeNotes(f).length > 0)) return "partial";
   return "complete";
 }
 
@@ -2024,8 +2043,13 @@ export function isTargetNavigationError(err) {
  * Runs `auditOne(target, index)` over `targets` with at most `concurrency` at a time. A target that fails with a
  * navigation error (isTargetNavigationError) is returned as { index, target, reason } and the others still run;
  * any other error is rethrown. With `isolate: false` (one attached --cdp tab) every error is rethrown.
+ *
+ * `deadlineMs > 0` bounds each target: when it passes, `ctl.expired` is set, `ctl.onExpire()` runs (the caller closes
+ * the page there) and the target is returned as not analysed without waiting for `auditOne`, which may never settle
+ * when the page's main thread is blocked. `auditOne` receives `ctl` as its third argument and must not publish a
+ * result once `ctl.expired` is true.
  */
-export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, isolate = true } = {}) {
+export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, isolate = true, deadlineMs = 0 } = {}) {
   const unanalysed = [];
   let next = 0;
   const workers = Math.max(1, Math.min(concurrency, targets.length));
@@ -2033,11 +2057,32 @@ export async function runTargetsIsolated(targets, auditOne, { concurrency = 1, i
     Array.from({ length: workers }, async () => {
       while (next < targets.length) {
         const i = next++;
+        const ctl = { expired: false, onExpire: null };
+        let timer = null;
         try {
-          await auditOne(targets[i], i);
+          const run = auditOne(targets[i], i, ctl);
+          if (deadlineMs > 0) {
+            run.catch(() => {}); // after the deadline nobody awaits it any more
+            await Promise.race([
+              run,
+              new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                  ctl.expired = true;
+                  try {
+                    ctl.onExpire?.();
+                  } catch {}
+                  reject(Object.assign(new Error(`not finished after ${Math.round(deadlineMs / 1000)}s (--target-timeout)`), { dsafTargetDeadline: true }));
+                }, deadlineMs);
+              }),
+            ]);
+          } else {
+            await run;
+          }
         } catch (err) {
-          if (!isolate || !isTargetNavigationError(err)) throw err;
+          if (!err?.dsafTargetDeadline && (!isolate || !isTargetNavigationError(err))) throw err;
           unanalysed.push({ index: i, target: targets[i], reason: cleanBrowserErrorMessage(err.message) || "navigation failed" });
+        } finally {
+          clearTimeout(timer);
         }
       }
     })
@@ -2122,6 +2167,10 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
     return route.fulfill({ status: 204, body: "" }).catch(() => {});
   };
   const routeTarget = !cdp && typeof page.context === "function" && page.context() ? page.context() : page;
+  // Playwright reports a popup only when its first document is there: for a blocked one, the browser's error page. On a
+  // busy machine that can be after the audit, so dispose() waits for the popups that are known to have been opened.
+  const popups = { opened: 0, requested: 0, reported: 0 };
+  let opener = null;
   const onRoute = async (route) => {
     if (disposed) return route.fallback().catch(() => {});
     const req = route.request();
@@ -2140,6 +2189,7 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
         }
       }
       if (framePending || (reqPage && reqPage !== page)) {
+        if (framePending && req.isNavigationRequest()) popups.requested++;
         note("blocked popup request", req.url());
         return route.abort("blockedbyclient").catch(() => {});
       }
@@ -2331,13 +2381,27 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
   };
   const onPopup = (p) => {
     if (p === page) return;
+    popups.reported++;
     note("closed popup", p.url() || "about:blank");
     p.close().catch(() => {});
   };
   await routeTarget.route("**/*", onRoute);
   if (onResponse) page.on("response", onResponse);
   page.on("framenavigated", onNavigated);
-  if (!cdp) routeTarget.on("page", onPopup);
+  if (!cdp) {
+    routeTarget.on("page", onPopup);
+    try {
+      // Chromium only (others throw): sent before window.open() returns, so it is here before any later answer of the page.
+      const session = await routeTarget.newCDPSession(page);
+      session.on("Page.windowOpen", ({ url }) => {
+        if (!url || /^(?:https?|file|blob|about):/i.test(url)) popups.opened++;
+        // data:, javascript:, mailto: and the like: Chromium opens no document for it, and Playwright never reports it.
+        else note("blocked popup", url);
+      });
+      await session.send("Page.enable");
+      opener = session;
+    } catch {}
+  }
   return {
     async arm() {
       const landed = page.url();
@@ -2358,7 +2422,17 @@ async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = 
     hasCdpViolation: () => cdpDisallowed,
     hasBlockedInitial: () => blockedInitial,
     async dispose() {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const until = Date.now() + 5000;
+      if (!cdp && !opener && !page.isClosed?.()) {
+        // ponytail: WebKit and Firefox do not say that a popup is on its way; it takes about as long as one answer of the page.
+        const asked = Date.now();
+        await Promise.race([Promise.resolve().then(() => page.evaluate("0")).catch(() => {}), pause(1000)]);
+        await pause(Math.min(100 + 10 * (Date.now() - asked), 2000));
+      }
+      while (Math.max(popups.opened, popups.requested) > popups.reported && !page.isClosed() && Date.now() < until) await pause(20);
       disposed = true;
+      await opener?.detach().catch(() => {});
       if (!cdp) routeTarget.off("page", onPopup);
       page.off("framenavigated", onNavigated);
       if (onResponse) page.off("response", onResponse);
@@ -2768,8 +2842,9 @@ export function collectHtmlFiles(targets) {
   return files;
 }
 
-async function probePixelBehindElements(page) {
-  const targets = await page.evaluate(() => {
+/** Text whose color is not known goes to `undecided`, as `{ label, reason }`. */
+async function probePixelBehindElements(page, undecided = []) {
+  const targets = await page.evaluate(withColorKit(() => {
     const DEV_OVERLAY_SEL =
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
     const nextParent = (el) => {
@@ -2803,29 +2878,9 @@ async function probePixelBehindElements(page) {
       }
       return false;
     };
-    let colorCtx = null;
     const parseColor = (str, allowZeroAlpha = false) => {
-      const m = (str || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (m) {
-        const a = m[4] === undefined ? 1 : Number(m[4]);
-        if (a === 0 && !allowZeroAlpha) return null;
-        return [Number(m[1]), Number(m[2]), Number(m[3]), a];
-      }
-      if (!str) return null;
-      if (str === "transparent") return allowZeroAlpha ? [0, 0, 0, 0] : null;
-      if (!colorCtx) {
-        const c = document.createElement("canvas");
-        c.width = 1;
-        c.height = 1;
-        colorCtx = c.getContext("2d", { willReadFrequently: true });
-      }
-      colorCtx.globalCompositeOperation = "copy";
-      colorCtx.fillStyle = "rgba(0,0,0,0)";
-      colorCtx.fillStyle = str;
-      colorCtx.fillRect(0, 0, 1, 1);
-      const d = colorCtx.getImageData(0, 0, 1, 1).data;
-      if (d[3] === 0 && !allowZeroAlpha) return null;
-      return [d[0], d[1], d[2], d[3] / 255];
+      const c = colorKit.parse(str);
+      return c.a === 0 && !allowZeroAlpha ? null : [c.r, c.g, c.b, c.a];
     };
 
     const found = [];
@@ -2949,7 +3004,7 @@ async function probePixelBehindElements(page) {
       if (seen.has(el) || idx >= 8) continue;
       if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || el.closest("[inert]") || isHiddenSubtree(el)) continue;
       if (!el.matches("[data-pixel-behind]") && isDisabledEl(el)) continue;
-      const cs = getComputedStyle(el);
+      let cs = getComputedStyle(el);
       const effOp = effectiveOpacity(el);
       if (cs.display === "none" || cs.visibility === "hidden" || effOp === 0) continue;
       if (!hasDirectText(el)) continue;
@@ -2980,6 +3035,14 @@ async function probePixelBehindElements(page) {
         Number.isFinite(tLeft) && tRight > tLeft + 1 && tBottom > tTop + 1
           ? { left: tLeft, top: tTop, right: tRight, bottom: tBottom }
           : r;
+      const label = `${el.tagName.toLowerCase()}("${(el.textContent || "").trim().slice(0, 28)}")`;
+      const letters = colorKit.letterPart(el);
+      if (letters && !letters.line) {
+        seen.add(el);
+        found.push({ label, undecided: letters.reason });
+        continue;
+      }
+      if (letters) cs = letters.line;
       const rawTextFill = (cs.webkitTextFillColor || cs.getPropertyValue("-webkit-text-fill-color") || "").trim();
       const parsedTextFill = rawTextFill ? parseColor(rawTextFill, true) : null;
       if (parsedTextFill && parsedTextFill[3] === 0) continue;
@@ -2990,7 +3053,8 @@ async function probePixelBehindElements(page) {
       el.setAttribute("data-uxs-pb-id", token);
       found.push({
         token,
-        label: `${el.tagName.toLowerCase()}("${(el.textContent || "").trim().slice(0, 28)}")`,
+        label,
+        lineReason: letters?.reason,
         fg: [fg[0], fg[1], fg[2], fg[3]],
         chain: buildChain(el),
         canvasBase,
@@ -3005,11 +3069,15 @@ async function probePixelBehindElements(page) {
       });
     }
     return found;
-  });
+  }));
 
   const results = [];
   try {
     for (const t of targets) {
+      if (t.undecided) {
+        undecided.push({ label: t.label, reason: t.undecided });
+        continue;
+      }
       const sel = `[data-uxs-pb-id="${t.token}"]`;
       await page.evaluate((s) => {
         const findDeep = (selStr, root = document) => {
@@ -3041,7 +3109,10 @@ async function probePixelBehindElements(page) {
       }, sel);
 
       let pngBuf;
+      let isLineHidden = true;
       try {
+        // A ::first-line inherits the transparent fill, unless it sets a fill itself.
+        if (t.lineReason) isLineHidden = (await page.locator(sel).evaluate((el) => getComputedStyle(el, "::first-line").webkitTextFillColor)) === "rgba(0, 0, 0, 0)";
         pngBuf = await page.screenshot({ clip: t.rect });
       } finally {
         await page.evaluate((s) => {
@@ -3091,6 +3162,10 @@ async function probePixelBehindElements(page) {
         }, sel);
       }
 
+      if (!isLineHidden) {
+        undecided.push({ label: t.label, reason: t.lineReason });
+        continue;
+      }
       const decoded = decodePngRgba(pngBuf);
       const rs = [], gs = [], bs = [];
       for (let i = 0; i < decoded.rgba.length; i += 4) {
@@ -3102,10 +3177,10 @@ async function probePixelBehindElements(page) {
       const medianBg = [med(rs), med(gs), med(bs)];
       const effFg = resolvePixelBehindFg(t, medianBg);
 
-      const ratio = Number(wcagContrast(effFg, medianBg).toFixed(2));
+      const ratio = colorKit.floor2(wcagContrast(effFg, resolvePixelBehindBg(t, medianBg)));
       const isLarge = t.fontSize >= 24 || (t.fontSize >= 18.66 && t.fontWeight >= 700);
       const threshold = isLarge ? 3.0 : 4.5;
-      results.push({ label: t.label, fg: effFg, medianBg, ratio, threshold, pass: ratio >= threshold });
+      results.push({ label: t.label, fg: colorKit.toRgb(kitColor(effFg)), medianBg, ratio, threshold, pass: ratio >= threshold });
     }
   } finally {
     await page.evaluate(() => {
@@ -3787,7 +3862,8 @@ async function auditShellContract(page, opts = {}) {
   }
 }
 
-async function auditFilledButtonHoverContrast(page) {
+/** Text whose color is not known goes to `undecided`, as `{ text, reason }`. */
+async function auditFilledButtonHoverContrast(page, undecided) {
   const hoverFails = [];
   const savedScroll = await captureScrollPosition(page);
   const btns = await page.$$('button[aria-pressed="true"], [data-primary-cta], button.primary');
@@ -3871,37 +3947,8 @@ async function auditFilledButtonHoverContrast(page) {
     const stepTransMs = Math.max(preHover.restTransMs || 0, hoverTransMs || 0);
     maxReturnWaitMs = Math.max(maxReturnWaitMs, stepTransMs);
     await waitForSettled(page, Math.min(1200, Math.max(180, stepTransMs + 40)));
-    const res = await btn.evaluate((el, restingAlpha) => {
-      let colorCtx = null;
-      const parseRgba = (str) => {
-        const m = (str || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-        if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-        if (!str || str === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-        if (!colorCtx) {
-          const c = document.createElement("canvas");
-          c.width = 1;
-          c.height = 1;
-          colorCtx = c.getContext("2d", { willReadFrequently: true });
-        }
-        colorCtx.globalCompositeOperation = "copy";
-        colorCtx.fillStyle = "rgba(0,0,0,0)";
-        colorCtx.fillStyle = str;
-        colorCtx.fillRect(0, 0, 1, 1);
-        const d = colorCtx.getImageData(0, 0, 1, 1).data;
-        return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-      };
-      const sourceOver = (src, dst) => {
-        const sa = Math.max(0, Math.min(1, Number(src?.a ?? 0)));
-        const da = Math.max(0, Math.min(1, Number(dst?.a ?? 0)));
-        const outA = sa + da * (1 - sa);
-        if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-        return {
-          r: (src.r * sa + dst.r * da * (1 - sa)) / outA,
-          g: (src.g * sa + dst.g * da * (1 - sa)) / outA,
-          b: (src.b * sa + dst.b * da * (1 - sa)) / outA,
-          a: outA,
-        };
-      };
+    const { worst: res, unknown } = await btn.evaluate(withColorKit((el, restingAlpha) => {
+      const { parse: parseRgba, over: sourceOver } = colorKit;
       const resolveCanvasBase = () => {
         const rootEl = document.documentElement;
         const bodyEl = document.body;
@@ -3967,13 +4014,6 @@ async function auditFilledButtonHoverContrast(page) {
         };
         return sourceOver(render(0), canvasBase);
       };
-      const lum = ({ r, g, b }) => {
-        const f = (v) => {
-          const s = v / 255;
-          return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-      };
       const effectiveOpacity = (node) => {
         let op = 1;
         let cur = node;
@@ -3988,7 +4028,7 @@ async function auditFilledButtonHoverContrast(page) {
       const cs = getComputedStyle(el);
       const effOp = effectiveOpacity(el);
       const rawBg = parseRgba(cs.backgroundColor);
-      if (effOp === 0 || (restingAlpha < 0.1 && (!rawBg || rawBg.a < 0.1))) return null;
+      if (effOp === 0 || (restingAlpha < 0.1 && (!rawBg || rawBg.a < 0.1))) return {};
       const canvasBase = resolveCanvasBase();
       const textEls = [];
       const seenEls = new Set();
@@ -4003,14 +4043,22 @@ async function auditFilledButtonHoverContrast(page) {
       }
       if (textEls.length === 0) textEls.push(el);
       let worst = null;
+      let unknown = null;
       let worstNorm = Infinity;
       for (const tel of textEls) {
-        const tcs = tel === el ? cs : getComputedStyle(tel);
+        let tcs = tel === el ? cs : getComputedStyle(tel);
         if (tcs.display === "none" || tcs.visibility === "hidden") continue;
         const tEffOp = tel === el ? effOp : effectiveOpacity(tel);
         if (tEffOp === 0) continue;
         const tr = tel.getBoundingClientRect();
         if ((tr.width <= 1 && tr.height <= 1) || (tcs.overflow === "hidden" && (tr.width <= 1 || tr.height <= 1))) continue;
+        const textOf = () => (tel.textContent || el.textContent || "").trim().slice(0, 30);
+        const letters = colorKit.letterPart(tel);
+        if (letters && !letters.line) {
+          unknown = { text: textOf(), reason: letters.reason };
+          continue;
+        }
+        if (letters) tcs = letters.line;
         const rawTextFill = (tcs.webkitTextFillColor || tcs.getPropertyValue("-webkit-text-fill-color") || "").trim();
         const tfg = (rawTextFill && parseRgba(rawTextFill)) || parseRgba(tcs.color);
         if (!tfg || tfg.a === 0) continue;
@@ -4018,8 +4066,7 @@ async function auditFilledButtonHoverContrast(page) {
         if (hasVisibleComplex(chain, chain.length - 1)) continue;
         const bg = resolveIsolated(chain, canvasBase);
         const effFg = resolveIsolated(chain, canvasBase, (n) => sourceOver(tfg, n.bg));
-        const l1 = lum(effFg), l2 = lum(bg);
-        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        const ratio = colorKit.ratio(effFg, bg);
         const fs = parseFloat(tcs.fontSize) || 14;
         const fw = parseInt(tcs.fontWeight, 10) || 400;
         const isLarge = fs >= 24 || (fs >= 18.66 && fw >= 700);
@@ -4028,14 +4075,15 @@ async function auditFilledButtonHoverContrast(page) {
         if (norm < worstNorm) {
           worstNorm = norm;
           worst = {
-            text: (tel.textContent || el.textContent || "").trim().slice(0, 30),
-            ratio: Number(ratio.toFixed(2)),
+            text: textOf(),
+            ratio: colorKit.floor2(ratio),
             threshold,
           };
         }
       }
-      return worst;
-    }, preHover.restingBgAlpha || 0);
+      return { worst, unknown };
+    }), preHover.restingBgAlpha || 0);
+    if (unknown) undecided.push(unknown);
     if (res && res.ratio < res.threshold) hoverFails.push(res);
   }
   } finally {
@@ -4053,7 +4101,7 @@ async function auditFilledButtonHoverContrast(page) {
  * becomes findings with a ruleId, so no page can fail without saying which rule and which element.
  * Returns { findings, needsReview }; `gate: false` axe entries (best-practice) are Reflex and never fail the page.
  */
-export function stateChannelFindings({ state, geom = {}, hoverFails = [], axeViolations = [], axeIncomplete = [] } = {}) {
+export function stateChannelFindings({ state, geom = {}, hoverFails = [], hoverUndecided = [], axeViolations = [], axeIncomplete = [] } = {}) {
   const out = [];
   const lbl = (i) => `${i.tag || "element"}${i.text ? ` "${i.text}"` : ""}`;
   const add = (ruleId, items, msg, tier = "floor") => {
@@ -4121,7 +4169,10 @@ export function stateChannelFindings({ state, geom = {}, hoverFails = [], axeVio
     }))
   );
   for (const i of geom.disabledContrastUndecided || []) {
-    needsReview.push({ ruleId: "dsaf/runtime-disabled-contrast", engine: "dsaf", selector: i.selector, states: [state], message: `${lbl(i)} is disabled over a gradient, image or backdrop filter; its label contrast could not be computed, review manually.` });
+    needsReview.push({ ruleId: "dsaf/runtime-disabled-contrast", engine: "dsaf", selector: i.selector, states: [state], message: `${lbl(i)} is disabled ${i.reason ? `and ${i.reason}` : "over a gradient, image or backdrop filter"}; its label contrast could not be computed, review manually.` });
+  }
+  for (const i of hoverUndecided) {
+    needsReview.push({ ruleId: "dsaf/runtime-contrast", engine: "dsaf", states: [state], message: `${lbl(i)} hover-state text contrast could not be measured: ${i.reason}; review manually.` });
   }
   return { findings: out, needsReview };
 }
@@ -4139,7 +4190,7 @@ export function mergeStateFindings(list) {
 }
 
 async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
-  const raw = await page.evaluate((mobile) => {
+  const raw = await page.evaluate(withColorKit((mobile) => {
     // Shortest stable CSS path for a finding: #id when unique, else tag:nth-of-type chain (max 5 levels per root; pierces Shadow DOM with >>>).
     const selOf = (el) => {
       const segs = [];
@@ -4246,24 +4297,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       }
       return false;
     };
-    let colorCtx = null;
-    const parseColorToRgba = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-      if (!str || String(str).trim().toLowerCase() === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-      if (!colorCtx) {
-        const c = document.createElement("canvas");
-        c.width = 1;
-        c.height = 1;
-        colorCtx = c.getContext("2d", { willReadFrequently: true });
-      }
-      colorCtx.globalCompositeOperation = "copy";
-      colorCtx.fillStyle = "rgba(0,0,0,0)";
-      colorCtx.fillStyle = str;
-      colorCtx.fillRect(0, 0, 1, 1);
-      const d = colorCtx.getImageData(0, 0, 1, 1).data;
-      return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-    };
+    const { parse: parseColorToRgba, over: sourceOver, ratio } = colorKit;
     const extractGradientColorTokens = (bgImg, includeTransparent = false) => {
       const s = String(bgImg || "");
       const tokens = [];
@@ -4317,29 +4351,6 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
         i++;
       }
       return tokens;
-    };
-    const sourceOver = (src, dst) => {
-      const sa = Math.max(0, Math.min(1, Number(src?.a ?? 0)));
-      const da = Math.max(0, Math.min(1, Number(dst?.a ?? 0)));
-      const outA = sa + da * (1 - sa);
-      if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-      return {
-        r: (src.r * sa + dst.r * da * (1 - sa)) / outA,
-        g: (src.g * sa + dst.g * da * (1 - sa)) / outA,
-        b: (src.b * sa + dst.b * da * (1 - sa)) / outA,
-        a: outA,
-      };
-    };
-    const lum = ({ r, g, b }) => {
-      const f = (v) => {
-        const s = v / 255;
-        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-    };
-    const ratio = (c1, c2) => {
-      const l1 = lum(c1), l2 = lum(c2);
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     };
     const resolveCanvasBase = () => {
       const rootEl = document.documentElement;
@@ -4491,19 +4502,23 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
     // B5: the UA's own disabled colours for a native control, read from a pristine control inside a shadow root
     // (author rules do not reach it). A disabled control that still has them was not styled by the page.
     const uaDisabledPaint = new Map();
-    const uaDisabledPaintOf = (tag) => {
+    const paintOf = (n, part) => {
+      const letters = getComputedStyle(n, part);
+      return `${colorKit.inkOf(letters)}|${part ? [letters.opacity, letters.backgroundColor, letters.backgroundImage] : ""}|${getComputedStyle(n).backgroundColor}`;
+    };
+    const uaDisabledPaintOf = (tag, part) => {
       if (!/^(button|input|select|textarea)$/.test(tag)) return null;
-      if (!uaDisabledPaint.has(tag)) {
+      const key = `${tag}${part || ""}`;
+      if (!uaDisabledPaint.has(key)) {
         const host = document.createElement("div");
         const ref = document.createElement(tag);
         ref.disabled = true;
         host.attachShadow({ mode: "open" }).appendChild(ref);
         document.documentElement.appendChild(host);
-        const rcs = getComputedStyle(ref);
-        uaDisabledPaint.set(tag, `${rcs.color}|${rcs.backgroundColor}`);
+        uaDisabledPaint.set(key, paintOf(ref, part));
         host.remove();
       }
-      return uaDisabledPaint.get(tag);
+      return uaDisabledPaint.get(key);
     };
     const badTransitions = [];
     const buttonShapes = [];
@@ -4824,22 +4839,29 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
               // B4: WCAG 1.4.11 asks for boundary contrast only where the boundary is what identifies the control.
               // A control with its own text label is identified by that text (1.4.3), so its faint border is advice.
               const hasTextLabel = !/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) && (el.innerText || "").trim().length > 0;
-              (hasTextLabel ? labelledBorderLows : borderFails).push({ selector: selOf(el), tag: el.tagName.toLowerCase(), text: shape.label, ratio: Number(bestBorderCr.toFixed(2)) });
+              (hasTextLabel ? labelledBorderLows : borderFails).push({ selector: selOf(el), tag: el.tagName.toLowerCase(), text: shape.label, ratio: colorKit.floor2(bestBorderCr) });
             }
           }
         }
       } else {
         // B5: disabled controls are exempt from WCAG 1.4.3, but a page-styled label under 3:1 is hard to read at all.
         const tag = el.tagName.toLowerCase();
-        const label = (el.innerText || el.value || "").trim();
-        const fg = parseColorToRgba(cs.color);
-        if (label && fg && fg.a > 0 && `${cs.color}|${cs.backgroundColor}` !== uaDisabledPaintOf(tag)) {
+        const part = el.matches(":placeholder-shown") ? "::placeholder" : null;
+        const label = (part ? el.placeholder : el.innerText || el.value || "").trim();
+        const letters = part ? null : colorKit.letterPart(el);
+        const lcs = letters?.line || getComputedStyle(el, part);
+        const fg = parseColorToRgba(colorKit.inkOf(lcs));
+        if (part && fg) fg.a *= Number.parseFloat(lcs.opacity);
+        if (label && fg && fg.a > 0 && (letters || paintOf(el, part) !== uaDisabledPaintOf(tag, part))) {
           const elChain = buildChain(el);
           const item = { selector: selOf(el), tag, text: shape.label };
-          if (hasVisibleComplex(elChain, elChain.length - 1)) disabledContrastUndecided.push(item);
+          const hasBox = part && (parseColorToRgba(lcs.backgroundColor)?.a > 0 || lcs.backgroundImage !== "none");
+          if (letters && !letters.line) disabledContrastUndecided.push({ ...item, reason: letters.reason });
+          else if (hasBox) disabledContrastUndecided.push({ ...item, reason: `its ${part} has a background of its own` });
+          else if (hasVisibleComplex(elChain, elChain.length - 1)) disabledContrastUndecided.push(item);
           else {
             const cr = ratio(resolveIsolated(elChain, canvasBase, (n) => sourceOver(fg, n.bg)), resolveIsolated(elChain, canvasBase));
-            if (cr < 3.0) disabledLowContrast.push({ ...item, ratio: Number(cr.toFixed(2)) });
+            if (cr < 3.0) disabledLowContrast.push({ ...item, ratio: colorKit.floor2(cr) });
           }
         }
       }
@@ -5612,7 +5634,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       buttonShapes,
       inputShapes,
     };
-  }, isMobile);
+  }), isMobile);
 
   // B4 (ACT 6cfa84 passed 4): a focus sentinel inside aria-hidden that hands focus straight to visible content is not a
   // leak. Focus each candidate and keep it only if focus stays hidden. Read-only (CDP) runs keep every candidate.
@@ -5709,8 +5731,10 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
   };
 }
 
-async function captureComputedRootVars(page) {
-  return page.evaluate(() => {
+/** The page's root custom properties, without those of a library or of the config's `externalVarPrefixes`. */
+async function captureComputedRootVars(page, externalVarPrefixes = []) {
+  return page.evaluate(({ libraryVarSrc, prefixes }) => {
+    const libraryVarRe = new RegExp(libraryVarSrc, "i");
     const names = new Set();
     const visitedSheets = new Set();
     const visit = (rules, inRoot = false) => {
@@ -5732,7 +5756,7 @@ async function captureComputedRootVars(page) {
         if (rule.cssRules) visit(rule.cssRules, effectiveRoot);
         if (!rule.style || !effectiveRoot) continue;
         for (const prop of Array.from(rule.style)) {
-          if (prop.startsWith("--") && !/^--(?:(?:tw|radix|next|vite|sb|storybook)-|_+)/i.test(prop)) {
+          if (prop.startsWith("--") && !libraryVarRe.test(prop) && !prefixes.some((p) => prop.startsWith(p))) {
             names.add(prop);
           }
         }
@@ -5756,7 +5780,7 @@ async function captureComputedRootVars(page) {
       if (val) out[n] = val;
     }
     return out;
-  });
+  }, { libraryVarSrc: LIBRARY_VAR_RE.source, prefixes: externalVarPrefixes });
 }
 
 /* ---------- Wave 2: 5 Zero-Tolerance Browser Probes ---------- */
@@ -5796,30 +5820,36 @@ const PAINT_DIFF_PROPS = [
  */
 export async function auditDisabledHoverViaCdp(page) {
   const ctx = typeof page?.context === "function" ? page.context() : null;
-  if (!ctx || typeof ctx.newCDPSession !== "function") {
-    return {
-      available: false,
-      reason: "CDP session unavailable (non-Chromium browser)",
-      testedCount: 0,
-      skippedPointerEventsNone: 0,
-      violations: [],
-      findings: [],
-      passed: true,
-    };
-  }
+  // ponytail: a plain count (no shadow roots, no subtree pointer-events test), only to say whether anything went untested.
+  const unavailable = async (reason) => ({
+    available: false,
+    reason,
+    eligibleCount:
+      typeof page?.evaluate === "function"
+        ? await page
+            .evaluate(
+              () =>
+                [...document.querySelectorAll(':disabled, [aria-disabled="true"]')].filter((el) => {
+                  if (/^(FIELDSET|OPTGROUP|OPTION)$/.test(el.tagName) && el.getAttribute("aria-disabled") !== "true") return false;
+                  const cs = getComputedStyle(el);
+                  const r = el.getBoundingClientRect();
+                  return cs.display !== "none" && cs.visibility !== "hidden" && cs.pointerEvents !== "none" && r.width > 0 && r.height > 0;
+                }).length
+            )
+            .catch(() => null)
+        : null,
+    testedCount: 0,
+    skippedPointerEventsNone: 0,
+    violations: [],
+    findings: [],
+    passed: true,
+  });
+  if (!ctx || typeof ctx.newCDPSession !== "function") return unavailable("CDP session unavailable (non-Chromium browser)");
   let client = null;
   try {
     client = await ctx.newCDPSession(page);
   } catch (err) {
-    return {
-      available: false,
-      reason: err instanceof Error ? err.message : "CDP session unavailable",
-      testedCount: 0,
-      skippedPointerEventsNone: 0,
-      violations: [],
-      findings: [],
-      passed: true,
-    };
+    return unavailable(err instanceof Error ? err.message : "CDP session unavailable");
   }
 
   const violations = [];
@@ -6731,7 +6761,7 @@ export async function auditModalEscapeStack(page, opts = {}) {
               if (open.isModal && !top.isTopLayer && first.count > 0) {
                 await probeFocus(true);
                 for (let i = 0; i < Math.min(first.count + 1, 10) && !open.tabEscaped; i++) {
-                  await page.keyboard.press("Tab").catch(() => {});
+                  await page.keyboard.press(tabKeyFor(page)).catch(() => {});
                   const cur = await probeFocus(false);
                   if (cur?.outside) {
                     open.tabEscaped = true;
@@ -7254,7 +7284,7 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
       });
       if (!res.passed) {
         violations.push({ label: t.label, ...res });
-        findings.push(...res.findings);
+        for (const item of res.findings) findings.push(item);
       }
     }
   } finally {
@@ -8144,19 +8174,8 @@ export function evaluateDarkLightPatches(snap = {}, opts = {}) {
 }
 
 export async function auditThemeScopeAndDarkPatches(page, opts = {}) {
-  const snap = await page.evaluate(() => {
-    const parseCol = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      if (!m) return { r: 0, g: 0, b: 0, a: 0 };
-      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-    };
-    const lum = ({ r, g, b }) => {
-      const ch = (v) => {
-        const s = v / 255;
-        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
-    };
+  const snap = await page.evaluate(withColorKit(() => {
+    const { parse: parseCol, lum } = colorKit;
     const rootBg = parseCol(getComputedStyle(document.documentElement).backgroundColor);
     const bodyBg = document.body ? parseCol(getComputedStyle(document.body).backgroundColor) : { r: 0, g: 0, b: 0, a: 0 };
     const effectiveBg = bodyBg.a >= 0.5 ? bodyBg : rootBg.a >= 0.5 ? rootBg : null;
@@ -8216,7 +8235,7 @@ export async function auditThemeScopeAndDarkPatches(page, opts = {}) {
       }
     }
     return { isDarkTheme, patches, scopeMismatches };
-  });
+  }));
 
   return evaluateDarkLightPatches(snap, { file: opts.file || "runtime" });
 }
@@ -8301,10 +8320,10 @@ export function evaluateDiacriticAndInputHealth(snap = {}, opts = {}) {
 export async function auditDiacriticsIosAndStates(page, opts = {}) {
   const mode = opts.mode || "desktop";
   const isReadOnly = Boolean(opts.readOnly);
-  const snap = await page.evaluate(({ m, readOnly }) => {
+  const snap = await page.evaluate(withColorKit(({ m, readOnly }) => {
     const parseCol = (str) => {
-      const mm = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      return mm ? [Number(mm[1]), Number(mm[2]), Number(mm[3])] : null;
+      const c = colorKit.parse(str);
+      return [c.r, c.g, c.b];
     };
     const isVisible = (el) => {
       if (!el || el.nodeType !== 1 || el.closest('[hidden], [inert], [aria-hidden="true"], details:not([open])')) return false;
@@ -8487,7 +8506,7 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
       }
     }
     return { diacritics, iosInputs, statePairs, invMeta };
-  }, { m: mode, readOnly: isReadOnly });
+  }), { m: mode, readOnly: isReadOnly });
 
   if (snap.invMeta && !opts.readOnly) {
     const ctx = typeof page?.context === "function" ? page.context() : null;
@@ -8503,20 +8522,20 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
         if (qRes?.nodeId) {
           nodeId = qRes.nodeId;
           await cdpClient.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover"] });
-          const hovColors = await page.evaluate(() => {
+          const hovColors = await page.evaluate(withColorKit(() => {
             const el = document.querySelector('[data-dsaf-inv-hover="1"]');
             if (!el) return null;
             const cs = getComputedStyle(el);
             const parseCol = (str) => {
-              const mm = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-              return mm ? [Number(mm[1]), Number(mm[2]), Number(mm[3])] : null;
+              const c = colorKit.parse(str);
+              return [c.r, c.g, c.b];
             };
             return {
               bg: parseCol(cs.backgroundColor),
               border: parseCol(cs.borderColor),
               color: parseCol(cs.color),
             };
-          });
+          }));
           if (hovColors) {
             if (snap.invMeta.disabledBg || snap.invMeta.disabledBorder || snap.invMeta.disabledColor) {
               snap.statePairs.push({
@@ -9862,7 +9881,7 @@ export async function auditFocusNotObscured(page, opts = {}) {
           obscuredPct: res.obscuredPct,
           coveringElements: res.coveringElements,
         });
-        findings.push(...res.findings.map((f) => ({ ...f, engine: "dsaf", selector: rec.selector, message: rec.how === "focus" ? f.message : `${f.message} Seen when the control is ${rec.how} with nearest-edge scrolling (Firefox, Safari).` })));
+        for (const item of res.findings.map((f) => ({ ...f, engine: "dsaf", selector: rec.selector, message: rec.how === "focus" ? f.message : `${f.message} Seen when the control is ${rec.how} with nearest-edge scrolling (Firefox, Safari).` }))) findings.push(item);
       }
     }
   } finally {
@@ -10860,6 +10879,18 @@ export function evaluateKeyboardTrap(snap = {}) {
 }
 
 /**
+ * The key that moves focus to the next tabbable element. Safari, and Playwright's WebKit on macOS, skip links and
+ * buttons on a plain Tab unless "Press Tab to highlight each item" is on; Option+Tab reaches every element.
+ */
+export function tabKeyFor(page, platform = process.platform) {
+  let engine = "";
+  try {
+    engine = page.context().browser()?.browserType().name() || "";
+  } catch {}
+  return engine === "webkit" && platform === "darwin" ? "Alt+Tab" : "Tab";
+}
+
+/**
  * B5 probe: WCAG 2.1.2 No Keyboard Trap (`dsaf/runtime-keyboard-trap`). Tabs forward from the first tabbable
  * element until the order repeats, then checks Shift+Tab and Escape (see evaluateKeyboardTrap). Bounded by
  * KEYBOARD_TRAP_MAX_TABBABLES; restores focus, scroll and its marker attributes.
@@ -10878,8 +10909,9 @@ export async function auditKeyboardTrap(page, opts = {}) {
         return a.getAttribute("data-dsaf-kt");
       })
       .catch(() => "body");
+  const tabKey = tabKeyFor(page);
   const press = async (key) => {
-    await page.keyboard.press(key).catch(() => {});
+    await page.keyboard.press(key.replace("Tab", tabKey)).catch(() => {});
     res.steps++;
     await page.waitForTimeout(25); // traps that refocus from a blur handler act a tick later
     return readActive();
@@ -10949,6 +10981,9 @@ export async function auditKeyboardTrap(page, opts = {}) {
       else seq.push(cur);
     }
     if (!cycle) return { ...res, skippedReason: "the Tab order did not repeat within the step cap" };
+    // Focus left the page on Tab and never came back to any element: this browser does not walk the page's Tab
+    // order for the probe, so nothing was tested (which is not "no trap").
+    if (cycle.every((k) => k === "body")) return { ...res, unavailable: true, skippedReason: "the Tab key did not move focus between the page's tabbable elements in this browser" };
     res.testedCount = count;
     const inCycle = new Set(cycle.filter((k) => k !== "body"));
     const info = await page.evaluate((keys) => {
@@ -11128,12 +11163,22 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
   const states = (fileRes.checks || []).length;
 
   add("geometry", "dsaf/runtime-overflow", null, null, states ? [] : [{ reason: "no viewport state was audited" }]);
-  add("axe", "axe/*", null, null, ctx.axeAvailable === false ? [{ reason: AXE_MISSING_NOTE }] : []);
+  add(
+    "axe",
+    "axe/*",
+    null,
+    null,
+    ctx.axeAvailable === false ? [{ reason: AXE_MISSING_NOTE }] : ctx.axeError ? [{ reason: `axe-core could not run on this page (${ctx.axeError})`, unavailable: true }] : []
+  );
 
   const dh = fileRes.disabledAudit?.hoverViaCdp;
-  if (dh) add("disabledHover", "dsaf/runtime-disabled-hover", dh.testedCount || 0, dh.testedCount || 0, [
+  // Forcing :hover needs a CDP session (Chromium). Elsewhere the disabled controls on the page go untested: say so.
+  if (dh && dh.available === false) {
+    add("disabledHover", "dsaf/runtime-disabled-hover", dh.eligibleCount ?? null, 0, dh.eligibleCount === 0 ? [] : [
+      { reason: "forcing :hover needs a CDP session, which only Chromium provides", ...(dh.eligibleCount ? { count: dh.eligibleCount } : {}), unavailable: true },
+    ]);
+  } else if (dh) add("disabledHover", "dsaf/runtime-disabled-hover", dh.testedCount || 0, dh.testedCount || 0, [
     { reason: "pointer-events: none (cannot be hovered, not applicable)", count: dh.skippedPointerEventsNone || 0 },
-    dh.available === false ? { reason: "CDP session unavailable" } : null,
   ]);
   const dc = fileRes.disabledAudit?.cursorHitTest;
   if (dc) add("disabledCursor", "dsaf/runtime-disabled-cursor", dc.testedCount || 0, dc.testedCount || 0, [
@@ -11150,7 +11195,7 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
   }
   if (w.keyboardTrap) {
     const p = w.keyboardTrap;
-    add("keyboardTrap", "dsaf/runtime-keyboard-trap", p.readOnlySkipped ? null : p.eligibleCount, p.testedCount, p.skippedReason ? [{ reason: p.skippedReason }] : []);
+    add("keyboardTrap", "dsaf/runtime-keyboard-trap", p.readOnlySkipped ? null : p.eligibleCount, p.testedCount, p.skippedReason ? [{ reason: p.skippedReason, ...(p.unavailable ? { unavailable: true } : {}) }] : []);
   }
   if (w.pointerCancellation) {
     const p = w.pointerCancellation;
@@ -11213,7 +11258,7 @@ export function buildProbeCoverage(fileRes = {}, ctx = {}) {
 export function probeCoverageNeedsReview(probeCoverage = [], file = "runtime") {
   return probeCoverage
     // A probe whose engine did not run at all (tested null with a skip reason, e.g. axe-core not installed) is not a pass either.
-    .filter((c) => (c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible"))) || (c.tested === null && c.skipped.length > 0))
+    .filter((c) => (c.tested === 0 && (c.eligible > 0 || c.skipped.some((x) => x.reason === "not visible"))) || (c.tested === null && c.skipped.length > 0) || c.skipped.some((x) => x.unavailable))
     .map((c) => ({
       ruleId: c.ruleId,
       engine: "dsaf",
@@ -11358,9 +11403,14 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       hints: [`No visible element matched selector '${selector}'.`],
     };
   }
-  const fg = Array.isArray(s.fgRgb) && s.fgRgb.length >= 3 ? s.fgRgb : null;
-  const bg = Array.isArray(s.bgRgb) && s.bgRgb.length >= 3 ? s.bgRgb : null;
-  const contrastRatio = fg && bg ? Number(wcagContrast(fg, bg).toFixed(2)) : null;
+  const fg = Array.isArray(s.fgRgb) && s.fgRgb.length >= 3 ? kitColor(s.fgRgb) : null;
+  const bg = Array.isArray(s.bgRgb) && s.bgRgb.length >= 3 ? kitColor(s.bgRgb) : null;
+  // What the page paints: the colors of the element and its ancestors with their alpha and opacity (`bgChain`, outermost first).
+  const chain = Array.isArray(s.bgChain) ? s.bgChain.map((n) => ({ bg: kitColor(n.bg), op: n.op })) : null;
+  const under = chain ? compositeIsolatedChain(chain, kitColor(s.canvasRgb || [255, 255, 255])) : bg;
+  const text = chain && fg ? compositeIsolatedChain(chain, kitColor(s.canvasRgb || [255, 255, 255]), (n) => colorKit.over(fg, n.bg)) : fg && bg && colorKit.over(fg, bg);
+  const contrastReason = s.contrastUnknown || null;
+  const contrastRatio = text && under && !contrastReason ? colorKit.floor2(colorKit.ratio(text, under)) : null;
   const fs = Number(s.fontSizePx) || 0;
   const lh = Number(s.lineHeightPx) || 0;
   const isLargeText = fs >= 24 || (fs >= 18.66 && Number(s.fontWeight || 400) >= 700);
@@ -11389,6 +11439,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       declarations: parsedDecls,
       before: {
         wcagContrast: beforeWcag,
+        ...(contrastReason ? { wcagContrastReason: contrastReason } : {}),
         fontSizePx: fs || null,
         lineHeightPx: lh || null,
         bbox: s.bbox || null,
@@ -11396,6 +11447,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       },
       after: {
         wcagContrast: afterWcag,
+        ...(opts.patchSample.contrastUnknown ? { wcagContrastReason: opts.patchSample.contrastUnknown } : {}),
         fontSizePx: afterRep.element?.typography?.fontSizePx ?? null,
         lineHeightPx: afterRep.element?.typography?.lineHeightPx ?? null,
         bbox: afterRep.element?.bbox || null,
@@ -11433,6 +11485,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
         color: s.color || null,
         backgroundColor: s.backgroundColor || null,
         wcagContrast: contrastRatio,
+        ...(contrastReason ? { wcagContrastReason: contrastReason } : {}),
         // Deprecated in dsaf-inspect/1: APCA is no longer computed; kept null until the next schema major removes the key.
         apcaLc: null,
       },
@@ -11454,7 +11507,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 export async function inspectElement(page, selector = "", opts = {}) {
   const targetSel = String(selector || "").trim() || 'button, a[href], h1, input:not([type="hidden"]), [role="button"]';
   const parsedDecls = opts.patch ? parseCssPatchDeclarations(opts.patch) : null;
-  const res = await page.evaluate(({ sel, decls }) => {
+  const res = await page.evaluate(withColorKit(async ({ sel, decls, hasHistory, hasTextFragment }) => {
     const queryAllDeep = (q, root = document) => {
       const out = [];
       const seen = new Set();
@@ -11476,8 +11529,8 @@ export async function inspectElement(page, selector = "", opts = {}) {
       return out;
     };
     const parseCol = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null;
+      const c = colorKit.parse(str);
+      return [c.r, c.g, c.b, c.a];
     };
     const candidates = queryAllDeep(sel);
     const el = candidates.find((n) => {
@@ -11487,21 +11540,432 @@ export async function inspectElement(page, selector = "", opts = {}) {
     }) || candidates[0];
     if (!el) return { raw: { found: false, selector: sel }, patchSample: null };
 
+    // The color that the browser paints behind a page without a background: it follows `color-scheme`.
+    const canvasProbe = document.createElement("span");
+    canvasProbe.style.cssText = "color:Canvas !important;display:none";
+    document.documentElement.appendChild(canvasProbe);
+    const canvasRgb = parseCol(getComputedStyle(canvasProbe).color);
+    canvasProbe.remove();
+
+    const flatParent = (n) => n.assignedSlot || n.parentElement || n.getRootNode?.().host || null;
+    /** The element and its ancestors, inside out. `display: contents` has no box: no background, no opacity, no filter. */
+    const chainOf = (n) => {
+      const out = [];
+      for (let cur = n; cur && cur.nodeType === 1; cur = flatParent(cur)) if (getComputedStyle(cur).display !== "contents") out.push(cur);
+      return out;
+    };
+    const running = (n, opts) => (n.getAnimations?.(opts) || []).filter((a) => a.playState === "running");
+    // An entrance animation ends first; what still runs after 1.5 s is a reason for no contrast (see `readPoint`).
+    const ending = [...chainOf(el).flatMap((n) => running(n)), ...running(el, { subtree: true })].filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime));
+    if (ending.length > 0) await Promise.race([Promise.allSettled(ending.map((a) => a.finished)), new Promise((done) => setTimeout(done, 1500))]);
+
+    const { inkOf, paintsApart, textLines: textRects } = colorKit;
+    const nameOf = (n) => `<${n.tagName.toLowerCase()}>`;
+    const isShown = (n) =>
+      n.checkVisibility?.({ opacityProperty: true, checkOpacity: true, visibilityProperty: true, checkVisibilityCSS: true }) !== false ||
+      // Without a box of its own it counts as not visible, but its text and its `::before` are.
+      (getComputedStyle(n).display === "contents" && getComputedStyle(n).visibility !== "hidden" && Boolean(flatParent(n)) && isShown(flatParent(n)));
+    const isImage = (n) => /^(?:img|video|audio|canvas|svg|iframe|object|embed)$/i.test(n.tagName) || Boolean(n.ownerSVGElement);
+    const hasImage = (c) => c.backgroundImage !== "none" && c.backgroundImage !== "";
+    const isSet = (value) => Boolean(value) && value !== "none";
+    /** Where the point is in the box: "inside" the padding box, on the "border", or "outside". */
+    const placeIn = (n, c, x, y) => {
+      let place = "outside";
+      for (const b of n.getClientRects()) {
+        if (x < b.left || x > b.right || y < b.top || y > b.bottom) continue;
+        const edge = (side) => Number.parseFloat(c[`border${side}Width`]) || 0;
+        if (x > b.left + edge("Left") && x < b.right - edge("Right") && y > b.top + edge("Top") && y < b.bottom - edge("Bottom")) return "inside";
+        place = "border";
+      }
+      return place;
+    };
+    const shadowsOf = (c) =>
+      !isSet(c.boxShadow) ? [] : c.boxShadow.split(/,(?![^(]*\))/).flatMap((s) => {
+        const color = /[a-z-]+\([^)]*\)/.exec(s)?.[0];
+        const [dx = 0, dy = 0, blur = 0, spread = 0] = (s.replace(color, "").match(/-?[\d.]+(?=px)/g) || []).map(Number);
+        return color && parseCol(color)[3] === 0 ? [] : [{ dx, dy, grow: blur + spread, inset: /\binset\b/.test(s) }];
+      });
+    const insetShadowAt = (n, c, x, y) =>
+      shadowsOf(c).some((s) => s.inset && [...n.getClientRects()].some((b) => x - b.left < s.grow + s.dx || b.right - x < s.grow - s.dx || y - b.top < s.grow + s.dy || b.bottom - y < s.grow - s.dy));
+    const isTurned = (c) => (isSet(c.rotate) && c.rotate !== "0deg") || (isSet(c.transform) && !/^matrix\([^,]+, 0, 0, /.test(c.transform));
+    /** "outline" or "shadow" if one that is painted outside the box, or an outline inside it, can be there: no hit test finds these. */
+    const glowAt = (n, c, x, y) => {
+      const near = (b, left, top, right, bottom) => x > b.left - left && x < b.right + right && y > b.top - top && y < b.bottom + bottom;
+      const ring = isSet(c.outlineStyle) && parseCol(c.outlineColor)[3] > 0 ? Number.parseFloat(c.outlineWidth) || 0 : 0;
+      const gap = Number.parseFloat(c.outlineOffset) || 0;
+      const boxes = [...n.getClientRects()];
+      // Of a turned box, only the outer edge is known.
+      const isOutside = (b, by) => !near(b, by, by, by, by) || chainOf(n).some((a) => isTurned(getComputedStyle(a)));
+      // An outline is thin and can run between two points: 8px next to it count too.
+      const [outer, hole] = [gap + ring + 8, gap - 8];
+      if (ring > 0 && boxes.some((b) => near(b, outer, outer, outer, outer) && isOutside(b, hole))) return "outline";
+      // `drop-shadow()` has no spread. What it falls from can be longer than the box; that is not looked at.
+      const drops = [...(c.filter || "").matchAll(/drop-shadow\((?:[^()]|\([^()]*\))*\)/g)].map(([d]) => (d.match(/-?[\d.]+(?=px)/g) || []).map(Number)).map(([dx = 0, dy = 0, blur = 0]) => ({ dx, dy, grow: blur * 2 }));
+      const shadows = [...shadowsOf(c).filter((s) => !s.inset), ...drops];
+      return boxes.some((b) => shadows.some((s) => near(b, s.grow - s.dx, s.grow - s.dy, s.grow + s.dx, s.grow + s.dy)) && isOutside(b, 0)) ? "shadow" : null;
+    };
+    /** The same for a `::before` or `::after`: its box is not known, so near its element is enough. */
+    const pseudoGlowAt = (n, x, y) => {
+      for (const p of ["::before", "::after"]) {
+        const c = getComputedStyle(n, p);
+        if (/^(?:none|normal)$/.test(c.content) || c.visibility === "hidden" || Number.parseFloat(c.opacity) === 0) continue;
+        const px = (...names) => Math.max(0, ...names.map((name) => Math.abs(Number.parseFloat(c[name])) || 0));
+        const ring = isSet(c.outlineStyle) && parseCol(c.outlineColor)[3] > 0 ? px("outlineWidth") + px("outlineOffset") : 0;
+        const shadow = Math.max(0, ...shadowsOf(c).filter((s) => !s.inset).map((s) => s.grow + Math.max(Math.abs(s.dx), Math.abs(s.dy))));
+        if (ring === 0 && shadow === 0) continue;
+        // Like an outline, a positioned one is over the boxes in the element.
+        const kind = ring > 0 || (c.position !== "static" && !(Number(c.zIndex) < 0)) ? "outline" : "shadow";
+        if (/^(?:absolute|fixed)$/.test(c.position) && getComputedStyle(n).position === "static") return kind;
+        const far = Math.max(ring, shadow) + px("top", "right", "bottom", "left") + px("marginTop", "marginRight", "marginBottom", "marginLeft");
+        const [w, h] = [px("width"), px("height")];
+        if ([...n.getClientRects()].some((b) => x > b.left - far - Math.max(0, w - b.width) && x < b.right + far + Math.max(0, w - b.width) && y > b.top - far - Math.max(0, h - b.height) && y < b.bottom + far + Math.max(0, h - b.height))) return kind;
+      }
+      return null;
+    };
+    const ownTexts = (n) => [...n.childNodes].filter((t) => t.nodeType === 3 && t.data.trim());
+    const holds = (rects, x, y) => [...rects].some((b) => b.left <= x && x <= b.right && b.top <= y && y <= b.bottom);
+    const paintsBox = (c) => hasImage(c) || parseCol(c.backgroundColor)[3] > 0 || isSet(c.backdropFilter || c.webkitBackdropFilter);
+    /** Whether an element that is hit at the point can paint there: false only when nothing of it can. */
+    const paintsAt = (n, x, y) => {
+      if (!isShown(n)) return false;
+      const c = getComputedStyle(n);
+      return (
+        isImage(n) || paintsBox(c) || insetShadowAt(n, c, x, y) || (isSet(c.appearance) && n.tagName !== "BUTTON") || placeIn(n, c, x, y) === "border" || (isSet(c.borderImageSource) && /fill/.test(c.borderImageSlice)) ||
+        Boolean(customElements.get(n.localName) && !n.shadowRoot) || holds(textRects(ownTexts(n)), x, y)
+      );
+    };
+    const hasBorder = (c) => ["Top", "Right", "Bottom", "Left"].some((s) => Number.parseFloat(c[`border${s}Width`]) > 0 && parseCol(c[`border${s}Color`])[3] > 0);
+    /** The `::before` or `::after` that can paint, or undefined. A glyph in it is content when the element has no other text. */
+    const paintedPseudo = (n, glyphs, which = ["::before", "::after"]) =>
+      isShown(n) &&
+      which.find((p) => {
+        const c = getComputedStyle(n, p);
+        if (/^(?:none|normal)$/.test(c.content) || c.visibility === "hidden" || Number.parseFloat(c.opacity) === 0) return false;
+        return paintsBox(c) || hasBorder(c) || shadowsOf(c).some((s) => s.inset) || !(glyphs ? /^"[^"]*"$/ : /^"\s*"$/).test(c.content);
+      });
+    /** Painted with the boxes around it, before their text: not positioned, and no stacking context of its own. */
+    const isLow = (c) =>
+      c.position === "static" && Number(c.opacity) === 1 && !/paint|content|strict|layout/.test(c.contain) && !["transform", "translate", "rotate", "scale", "perspective", "filter", "backdropFilter", "clipPath", "maskImage", "webkitMaskImage"].some((p) => isSet(c[p])) &&
+      !/isolate/.test(c.isolation) && (c.willChange || "auto") === "auto" && (c.mixBlendMode || "normal") === "normal";
+    /** From an element up to what it shares with another: whether one of these is above the boxes around it, or null with a z-index. */
+    const lift = (from, other) => {
+      let lifted = false;
+      for (let a = from; a && !a.contains(other); a = a.parentElement) {
+        const c = getComputedStyle(a);
+        if (c.zIndex !== "auto" && Number(c.zIndex) !== 0) return null;
+        lifted ||= !isLow(c);
+      }
+      return lifted;
+    };
+    const comesBefore = (n, other) => Boolean(n.compareDocumentPosition(other) & 4);
+    /** Whether `n` is painted before the solid box `solid`, so that it does not show on it: true only when sure. */
+    const isUnder = (n, solid) => {
+      const [mine, its] = [lift(n, solid), lift(solid, n)];
+      return comesBefore(n, solid) && mine !== null && its !== null && (!mine || its);
+    };
+    /**
+     * The backgrounds and opacities behind the text from the root inwards, or why there is no contrast.
+     *
+     * There is a number only if all of this holds at each point of the text that is looked at:
+     *   1. The text is visible there, in the computed color of the element (`otherInk`).
+     *   2. Down to the first solid background, each box that is hit there is the element, an ancestor or a box that paints
+     *      nothing; the same for `::before` and `::after`, for what cannot be hit, and for shadows and outlines.
+     *   3. The background of an ancestor counts only where its box is. That it is there is known from the hit test.
+     *   4. No filter, blend mode, mask, image or animation changes the colors.
+     * And the result is the same at all points.
+     */
+    const readBackdrop = (ownCs) => {
+      /**
+       * A button or a list without styles of its own is drawn by the browser. Chromium draws the computed colors, unless
+       * the control is disabled; WebKit draws others.
+       */
+      const isNative = (n, c) => {
+        if (!n.matches("button,select,input:is([type=submit],[type=button],[type=reset])") || !isSet(c.appearance) || !(n.matches(":disabled") || /^Apple/.test(navigator.vendor))) return false;
+        const plain = document.createElement(n.tagName);
+        if (n.tagName !== "SELECT") plain.type = n.type;
+        plain.disabled = n.matches(":disabled");
+        plain.style.cssText = "all:revert!important";
+        document.documentElement.appendChild(plain);
+        const base = getComputedStyle(plain);
+        const same = ["backgroundColor", "backgroundImage", "borderTopColor", "borderTopStyle", "borderTopWidth"].every((p) => base[p] === c[p]);
+        plain.remove();
+        return same;
+      };
+      const everything = queryAllDeep("*");
+      const roots = [document, ...everything.flatMap((n) => n.shadowRoot || [])];
+      const scrolls = chainOf(el).map((n) => [n, n.scrollLeft, n.scrollTop]);
+      const sheets = roots.map((root) => [...(root.adoptedStyleSheets || [])]);
+      const stackAt = (root, x, y) =>
+        root.elementsFromPoint(x, y).filter((n) => n.getRootNode() === root).flatMap((n) => (n.shadowRoot ? [...stackAt(n.shadowRoot, x, y), n] : n));
+      // Constructed sheets: a CSP does not block them, and no attribute of the page changes.
+      const withHits = (boxes, pseudos, read) => {
+        const top = ":not(#_#_#_)"; // more specific than the page's own `!important`
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(`${top}{pointer-events:${boxes}!important}${top}::before,${top}::after{pointer-events:${pseudos}!important}`);
+        roots.forEach((root, i) => (root.adoptedStyleSheets = [...sheets[i], sheet]));
+        return read();
+      };
+
+      /**
+       * Why a point of the text is not hit: "cut" where it is not visible, "unsure" under a clip, or null. Chromium does
+       * not hit the text of a block where it is longer than the block, and it is visible there.
+       */
+      const missedBy = (node, x, y) => {
+        if (!isShown(node) || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return "cut";
+        const styles = chainOf(node).map((n) => [n, getComputedStyle(n)]);
+        const cuts = ([n, c]) => n !== document.body && n !== document.documentElement && (`${c.overflowX}${c.overflowY}` !== "visiblevisible" || /paint|content|strict/.test(c.contain)) && placeIn(n, c, x, y) !== "inside";
+        return styles.some(cuts) ? "cut" : styles.some(([, c]) => isSet(c.clipPath) || !/^(?:auto|)$/.test(c.clip)) ? "unsure" : null;
+      };
+
+      /** The text to measure and the points on it where it is visible: `{ node, points, complete, glyphs }`, or `{ why }`. */
+      const findText = () => {
+        const look = (node, rects, spots) => {
+          const some = rects.filter((_, i) => rects.length <= 8 || i % Math.ceil(rects.length / 8) === 0 || i === rects.length - 1);
+          // 2px from the ends: a hit test takes whole pixels, and the next box starts there.
+          const inset = (size, part) => Math.min(Math.max(size * part, Math.min(2, size / 2)), Math.max(size - 2, size / 2));
+          const all = some.flatMap((b) => spots.map(([dx, dy]) => [b.left + inset(b.width, dx), b.top + inset(b.height, dy)]));
+          const points = all.map(([x, y]) => ({ x, y, stack: stackAt(document, x, y) })).map((p) => ({ ...p, missed: p.stack.includes(node) ? null : missedBy(node, p.x, p.y) })).filter((p) => p.missed !== "cut");
+          if (points.every((p) => p.missed === "unsure")) points.length = 0;
+          return { node, points, complete: points.length === all.length };
+        };
+        const spots = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1].flatMap((dx) => [0.25, 0.5, 0.75].map((dy) => [dx, dy]));
+        const own = look(el, textRects(ownTexts(el)), spots);
+        if (own.points.length > 0) return own;
+        let other = null;
+        // ponytail: the first 200 texts of a large container; it has no one contrast anyway.
+        for (const n of [...el.querySelectorAll("*")].filter((d) => ownTexts(d).length > 0).slice(0, 200)) {
+          const isSame = inkOf(getComputedStyle(n)) === inkOf(ownCs);
+          if (!isSame && other) continue;
+          const found = look(n, textRects(ownTexts(n)), spots);
+          if (found.points.length === 0 || !isShown(n)) continue;
+          if (isSame) return found;
+          other = n;
+        }
+        if (other) return { why: `the text of ${nameOf(el)} is in ${nameOf(other)}, which has a color of its own` };
+        // No text: an icon, a form control or an empty box. The first line of an inline element holds its center.
+        const box = look(el, [...el.getClientRects()].filter((b) => b.width > 0 && b.height > 0).slice(0, 1), [[0.5, 0.5]]);
+        return box.points.length > 0 ? { ...box, glyphs: true } : { why: `${nameOf(el)} is not visible, so what is behind the text is not known` };
+      };
+
+      const readPoint = ({ x, y, stack, pseudos, order }, { node, glyphs }, chain, styles, unhit) => {
+        // The root paints the canvas, with the background of <body> if it has none itself.
+        const root = chain.length - 1;
+        const plain = (c) => !hasImage(c) && parseCol(c.backgroundColor)[3] === 0;
+        const isBodys = chain[root - 1] === document.body && plain(styles[root]) && [root, root - 1].every((i) => !isSet(styles[i].contain));
+        const layers = [];
+        let solidAt = -1;
+        for (let i = 0; i < chain.length; i++) {
+          layers.push({ bg: [0, 0, 0, 0], op: Number.parseFloat(styles[i].opacity) });
+          if (solidAt !== -1) continue;
+          const box = styles[i];
+          const c = isBodys && i === root ? styles[root - 1] : box;
+          const hasBack = !plain(c) && !(isBodys && i === root - 1);
+          const filters = isSet(box.backdropFilter || box.webkitBackdropFilter);
+          if (!hasBack && !filters && !isSet(box.boxShadow) && !isSet(box.borderImageSource) && !hasBorder(box)) continue;
+          if (i !== root || !hasBack) {
+            const turned = styles.findIndex((s, at) => at >= i && isTurned(s));
+            if (turned !== -1) return { why: `${nameOf(chain[turned])} is turned, so where the background of ${nameOf(chain[i])} ends is not known` };
+            const place = placeIn(chain[i], box, x, y);
+            if (place === "outside") continue;
+            if (place === "border") return { why: `the text is over the border of ${nameOf(chain[i])}` };
+            if (!stack.includes(chain[i]) && !/^table-/.test(box.display)) return { why: `whether the background of ${nameOf(chain[i])} is behind the text is not known` };
+            // The box of an inline element around a block includes the block, its background does not. So for a table and its caption.
+            if (box.display === "inline" && styles.slice(0, i).some((s) => !/^(?:inline|ruby)/.test(s.display))) return { why: `whether the background of ${nameOf(chain[i])} is behind the text is not known` };
+            if (/^(?:TABLE|FIELDSET)$/.test(chain[i].tagName) && chain.slice(0, i).some((n) => /^(?:CAPTION|LEGEND)$/.test(n.tagName))) return { why: `whether the background of ${nameOf(chain[i])} is behind the text is not known` };
+          }
+          if (insetShadowAt(chain[i], box, x, y)) return { why: `an inset shadow of ${nameOf(chain[i])} is behind the text` };
+          if (isSet(box.borderImageSource) && /fill/.test(box.borderImageSlice)) return { why: `an image on ${nameOf(chain[i])} is behind the text` };
+          if (filters && !hasBack) return { why: `a backdrop-filter on ${nameOf(chain[i])} changes the colors` };
+          if (!hasBack) continue;
+          if (hasImage(c)) return { why: `${/gradient\(/.test(c.backgroundImage) ? "a gradient" : "an image"} on ${nameOf(chain[i])} is behind the text` };
+          layers[i].bg = parseCol(c.backgroundColor);
+          if (layers[i].bg[3] > 0 && !/^(?:border|padding)-box$/.test(c.backgroundClip)) return { why: `the background of ${nameOf(chain[i])} is clipped` };
+          if (layers[i].bg[3] >= 0.999 && styles.slice(i).every((s) => Number.parseFloat(s.opacity) >= 0.999)) solidAt = i;
+          else if (filters) return { why: `a backdrop-filter on ${nameOf(chain[i])} changes the colors` };
+        }
+        const last = solidAt === -1 ? root : solidAt;
+        const solid = last === root ? null : chain[last];
+        for (let i = 0; i < chain.length; i++) {
+          const shown = (prop) => /^(?:opacity|filter|mixBlendMode)$/.test(prop) || (/^(?:color|webkitTextFillColor)$/.test(prop) ? styles[i].color === ownCs.color : i <= last && /^back/.test(prop));
+          if (running(chain[i]).some((a) => a.effect?.getKeyframes().some((k) => Object.keys(k).some(shown)))) return { why: `an animation or a transition on ${nameOf(chain[i])} is changing the colors` };
+          // The shadow of a solid box is outside the box; the shadow of anything else is around the text.
+          if (isSet(styles[i].filter) && !(/^drop-shadow\((?:[^()]|\([^()]*\))*\)$/.test(styles[i].filter) && i >= last && solid)) return { why: `a filter on ${nameOf(chain[i])} changes the colors` };
+          if (i < last && chain[i].matches(":is(:modal,:popover-open,:fullscreen)")) return { why: `${nameOf(chain[i])} is a modal or a popover without a solid background, over its backdrop and the page` };
+          if (i <= last && isNative(chain[i], styles[i])) return { why: `the browser draws ${nameOf(chain[i])} in colors of its own` };
+          if (i <= last && chain[i].tagName === "TABLE" && [...chain[i].querySelectorAll("col,colgroup")].some((n) => paintsBox(getComputedStyle(n)))) return { why: "the background of a <col> is behind the text" };
+        }
+
+        // What is painted over the solid box, or over the canvas: only the ancestors in between, in their order.
+        const until = (list) => {
+          const end = !solid ? -1 : list.includes(solid) ? list.indexOf(solid) : list.findIndex((n) => chain.indexOf(n) > last);
+          return end === -1 ? list : list.slice(0, end);
+        };
+        const textAt = stack.indexOf(node);
+        let inner = -1;
+        for (const [i, n] of until(stack).entries()) {
+          const at = chain.indexOf(n);
+          if (at !== -1 && at <= last) {
+            if (at < inner) return { why: `${nameOf(n)} is painted behind one of its ancestors` };
+            inner = at;
+          } else if (paintsAt(n, x, y) && !(glyphs && i < textAt && el.contains(n) && (n.tagName.toLowerCase() === "svg" || n.ownerSVGElement))) {
+            return { why: textAt === -1 ? `${nameOf(n)} is in the same place as the text and may be behind it` : i < textAt ? `${nameOf(n)} is in front of the text` : `${nameOf(n)} is behind the text and is not one of its ancestors` };
+          }
+        }
+        // A box with text in it is hit with its text, before the boxes that come after it and can be painted between the two.
+        const isBetween = (n) => Boolean(solid) && lift(solid, n) === false && lift(n, solid) !== null;
+        const between = !solid ? null : stack.slice(stack.indexOf(solid) + 1).find((n) => !chain.includes(n) && !comesBefore(n, solid) && isBetween(n) && paintsAt(n, x, y));
+        if (between) return { why: `${nameOf(between)} is in the same place as the text and may be behind it` };
+        const over = new Set(until(order));
+        for (const n of pseudos) {
+          const at = chain.indexOf(n);
+          const late = isBetween(n) && (at !== -1 ? ["::after"] : !comesBefore(n, solid) && ["::before", "::after"]);
+          const pseudo = (at !== -1 && at <= last) || over.has(n) ? paintedPseudo(n, glyphs && n === el) : late && paintedPseudo(n, false, late);
+          if (pseudo) return { why: `${pseudo} of ${nameOf(n)} is in the same place as the text` };
+        }
+        for (const { n, c, missed, long } of unhit) {
+          const hidden = !chain.includes(n) && ((missed && holds(n.getClientRects(), x, y) && paintsAt(n, x, y)) || (!stack.includes(n) && holds(long, x, y) && isShown(n)));
+          const glow = isShown(n) && (glowAt(n, c, x, y) || pseudoGlowAt(n, x, y));
+          // An outline is painted over what is in its element.
+          if ((hidden || glow) && !(solid && glow !== "outline" && isUnder(n, solid))) return { why: hidden ? `${nameOf(n)} is in the same place as the text and may be behind it` : `a shadow or an outline of ${nameOf(n)} is in the same place as the text` };
+        }
+        return { bgChain: layers.reverse() };
+      };
+
+      const ruleText = (sheet) => [...sheet.cssRules].map((rule) => (rule.styleSheet ? ruleText(rule.styleSheet) : rule.cssText)).join("\n");
+      /** Whether a stylesheet has this in a rule; also true for a sheet of another origin, which cannot be read. */
+      const inSheets = (re) =>
+        roots.some((root, i) =>
+          [...root.styleSheets, ...sheets[i]].some((sheet) => {
+            try {
+              return re.test(ruleText(sheet));
+            } catch {
+              return true;
+            }
+          })
+        );
+      /** Whether a selection or a highlight covers a part of one of the nodes. */
+      const isCovered = (range, nodes) => {
+        if (range.collapsed) return false;
+        if (range.startContainer.getRootNode() !== range.endContainer.getRootNode()) return true;
+        const live = document.createRange();
+        live.setStart(range.startContainer, range.startOffset);
+        live.setEnd(range.endContainer, range.endOffset);
+        const withHosts = (n) => (n ? [n, ...withHosts(n.getRootNode().host)] : []);
+        return nodes.flatMap(withHosts).some((n) => live.intersectsNode(n));
+      };
+      /** Why the letters are not in the computed color of their element: a pseudo-element, a selection or the browser paints them. Else null. */
+      const otherInk = ({ node, glyphs }, chain, styles) => {
+        const own = styles[0];
+        const texts = ownTexts(node);
+        const isInput = node.matches("input,textarea");
+        const isFocused = node.matches(":focus");
+        const fades = (n, p) => ((c) => Number.parseFloat(c.opacity) < 1 || isSet(c.filter))(getComputedStyle(n, p));
+        const letters = colorKit.letterPart(node);
+        if (letters) return letters.reason;
+        for (const n of chain) {
+          if (n.tagName !== "DETAILS" || !CSS.supports("selector(::details-content)") || chain[chain.indexOf(n) - 1] === n.querySelector(":scope > summary")) continue;
+          if (paintsBox(getComputedStyle(n, "::details-content")) || hasBorder(getComputedStyle(n, "::details-content")) || fades(n, "::details-content")) return `::details-content of ${nameOf(n)} is behind the text or changes its colors`;
+        }
+        if (glyphs) {
+          const drawn = ["::before", "::after"].filter((p) => !/^(?:none|normal|"\s*")$/.test(getComputedStyle(node, p).content));
+          if (own.display === "list-item") drawn.push("::marker");
+          const part = drawn.find((p) => inkOf(getComputedStyle(node, p)) !== inkOf(own) || (p !== "::marker" && fades(node, p)));
+          if (part) return `${part} of ${nameOf(node)} has a color of its own`;
+        }
+        if (isInput && node.matches(":placeholder-shown") && node.placeholder.trim() && (paintsApart(node, "::placeholder") || fades(node, "::placeholder"))) return `${nameOf(node)} shows its placeholder, which has a color of its own`;
+        if (node.matches(":autofill")) return `the browser has filled in ${nameOf(node)}, in colors of its own`;
+        if (isInput && /^(?:date|time|month|week|datetime-local)$/.test(node.type) && (isFocused || (!node.value && /^Apple/.test(navigator.vendor)) || inSheets(/::-webkit-date/))) return `the parts of the date in ${nameOf(node)} can have colors of their own`;
+        if (node.tagName === "OPTION" && node.selected && /^Apple/.test(navigator.vendor)) return "the browser draws a selected <option> in colors of its own";
+        const selection = getSelection();
+        // `email` and `number` do not tell their selection; Chromium has its text in that of the page.
+        const inField = isInput && isFocused && (node.selectionStart === null ? String(selection) !== "" : node.selectionStart !== node.selectionEnd);
+        // The caret in a field is a range around the field.
+        const covered = !node.matches("input,textarea,select") ? texts : isFocused ? [] : [node];
+        const selected = !selection ? [] : selection.getComposedRanges ? selection.getComposedRanges({ shadowRoots: roots.slice(1) }) : selection.rangeCount > 0 ? [selection.getRangeAt(0)] : [];
+        if (inField || selected.some((range) => isCovered(range, covered))) return "the text is selected";
+        if ([...(CSS.highlights?.values() || [])].some((highlight) => [...highlight].some((range) => isCovered(range, texts)))) return "a ::highlight() is on the text";
+        if (hasTextFragment || /:~:/.test(performance.getEntriesByType("navigation")[0]?.name || "")) return "the address of the page highlights a text in it";
+        // getComputedStyle() does not tell that a link is visited. In a browser that DSAF starts, only one with an empty address is.
+        const link = chain.find((n) => n.matches("a:any-link"));
+        if (link && (hasHistory || link.getAttribute("href") === "")) {
+          const plain = document.createElement("a");
+          plain.href = "";
+          plain.style.cssText = "all:revert!important";
+          document.documentElement.appendChild(plain);
+          const isDefault = inkOf(getComputedStyle(plain)) === inkOf(own);
+          plain.remove();
+          if (isDefault || inSheets(/:(?:visited|link)\b/)) return `${nameOf(link)} can be a visited link, and a browser does not tell the color of those`;
+        }
+        if (matchMedia("(forced-colors: active)").matches) return "forced colors are on";
+        const string = texts.map((t) => t.data).join("").trim();
+        if (string && !string.replace(/\s|\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F|[\u200D\uFE0F\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}]/gu, "")) return "the text is emoji, which have colors of their own";
+        return null;
+      };
+
+      const read = () => {
+        const text = withHits("auto", "none", findText);
+        if (text.why) return { ...text, points: [] };
+        if (text.points.some((p) => p.missed)) return { ...text, why: `${nameOf(text.node)} is clipped, so which part of the text is visible is not known` };
+        const chain = chainOf(text.node);
+        const styles = chain.map((n) => getComputedStyle(n));
+        const own = styles[0];
+        const at = (test) => nameOf(chain[styles.findIndex(test)]);
+        const has = (test) => styles.some(test);
+        const clipped = (c) => /\btext\b/.test(c.webkitBackgroundClip || c.backgroundClip || "");
+        const blended = (c) => c.mixBlendMode !== "normal";
+        const masked = (c) => isSet(c.maskImage || c.webkitMaskImage) || (isSet(c.maskBorderSource || c.webkitMaskBoxImageSource));
+        const why = has(clipped) ? "the background is clipped to the text"
+          : text.node.ownerSVGElement || isImage(text.node) ? `${nameOf(text.node)} is not painted in its text color`
+          : /^(?:PROGRESS|METER)$/.test(text.node.tagName) || (text.node.tagName === "INPUT" && /^(?:checkbox|radio|range|color|image|file)$/.test(text.node.type)) ? `${nameOf(text.node)} has no text`
+          : isSet(own.textShadow) || Number.parseFloat(own.webkitTextStrokeWidth) > 0 ? "a shadow or an outline of the letters is around the text"
+          : has(blended) ? `mix-blend-mode on ${at(blended)} changes the colors`
+          : has(masked) ? `a mask on ${at(masked)} changes the colors`
+          : Number.parseFloat(styles.at(-1).opacity) < 1 ? "opacity on <html> changes the colors"
+          : everything.some((n) => n.matches(":is(:modal,:popover-open,:fullscreen)") && !chain.includes(n) && paintsBox(getComputedStyle(n, "::backdrop"))) ? "the backdrop of a modal or a popover is in front of the text"
+          : otherInk(text, chain, styles);
+        if (why) return { ...text, why };
+        withHits("none", "auto", () => text.points.forEach((p) => (p.pseudos = new Set(stackAt(document, p.x, p.y)))));
+        withHits("auto", "auto", () => text.points.forEach((p) => (p.order = stackAt(document, p.x, p.y))));
+        const seen = withHits("auto", "none", () => {
+          // Not hit: an inert layer, `pointer-events: none !important` in a cascade layer or a style attribute, a shadow, an outline.
+          const unhit = everything
+            .map((n) => ({ n, c: getComputedStyle(n) }))
+            .map((u) => {
+              const boxes = [...u.n.getClientRects()];
+              // Text outside its box: Chromium does not hit it.
+              const long = textRects(ownTexts(u.n)).filter((t) => !boxes.some((b) => t.left >= b.left - 1 && t.right <= b.right + 1 && t.top >= b.top - 1 && t.bottom <= b.bottom + 1));
+              return { ...u, long, missed: u.c.pointerEvents === "none" || Boolean(u.n.closest("[inert]")) };
+            })
+            .filter(({ n, c, missed, long }) => missed || long.length > 0 || isSet(c.boxShadow) || isSet(c.outlineStyle) || isSet(c.filter) || ["::before", "::after"].some((p) => ((g) => !/^(?:none|normal)$/.test(g.content) && (isSet(g.boxShadow) || isSet(g.outlineStyle)))(getComputedStyle(n, p))));
+          return text.points.map((p) => readPoint(p, text, chain, styles, unhit));
+        });
+        const failed = seen.find((s) => s.why);
+        if (failed) return { ...text, why: failed.why };
+        const isSame = seen.every((s) => JSON.stringify(s.bgChain) === JSON.stringify(seen[0].bgChain));
+        return isSame ? { ...text, bgChain: seen[0].bgChain } : { ...text, why: "the background is not the same behind all of the text" };
+      };
+
+      let best = null;
+      try {
+        // Only what is in the viewport can be hit, and a sticky header can be over the text: then scroll, and look again.
+        for (const block of [null, "center", "start"]) {
+          if (block) el.scrollIntoView({ block, inline: block, behavior: "instant" });
+          const seen = read();
+          if (!best || seen.points.length > best.points.length || (seen.points.length === best.points.length && best.why)) best = seen;
+          if (!best.why && best.complete) break;
+        }
+      } finally {
+        roots.forEach((root, i) => (root.adoptedStyleSheets = sheets[i]));
+        for (const [n, left, topPx] of scrolls) if (n.scrollLeft !== left || n.scrollTop !== topPx) n.scrollTo({ left, top: topPx, behavior: "instant" });
+      }
+      return { bgChain: best.bgChain || null, contrastUnknown: best.why || null };
+    };
     const captureSample = () => {
       const cs = getComputedStyle(el);
       const r = el.getBoundingClientRect();
-      let cur = el;
-      let resolvedBg = null;
-      while (cur && cur.nodeType === 1) {
-        const bg = parseCol(getComputedStyle(cur).backgroundColor);
-        if (bg && bg[3] >= 0.8) {
-          resolvedBg = [bg[0], bg[1], bg[2]];
-          break;
-        }
-        cur = cur.parentElement || (cur.getRootNode?.() instanceof ShadowRoot ? cur.getRootNode().host : null);
-      }
-      if (!resolvedBg) resolvedBg = [255, 255, 255];
-      const fg = parseCol(cs.color);
+      const { bgChain, contrastUnknown } = readBackdrop(cs);
+      const fill = cs.webkitTextFillColor;
+      const fg = parseCol(fill && fill !== "currentcolor" ? fill : cs.color);
       const customProps = {};
       for (let i = 0; i < cs.length && Object.keys(customProps).length < 24; i++) {
         const name = cs[i];
@@ -11532,8 +11996,10 @@ export async function inspectElement(page, selector = "", opts = {}) {
         fontWeight: cs.fontWeight,
         color: cs.color,
         backgroundColor: cs.backgroundColor,
-        fgRgb: fg ? [fg[0], fg[1], fg[2]] : null,
-        bgRgb: resolvedBg,
+        fgRgb: fg,
+        bgChain,
+        canvasRgb,
+        contrastUnknown,
         cssCustomProperties: customProps,
         ariaStates,
         isInteractive,
@@ -11545,20 +12011,32 @@ export async function inspectElement(page, selector = "", opts = {}) {
     let patchSample = null;
     if (Array.isArray(decls) && decls.length > 0) {
       const origStyleAttr = el.getAttribute("style");
+      const origCss = el.style.cssText;
+      const restoreStyle = () => {
+        if (origStyleAttr === null) el.removeAttribute("style");
+        else el.setAttribute("style", origStyleAttr);
+        if (el.style.cssText !== origCss) el.style.cssText = origCss; // a CSP can block the attribute, not the CSSOM
+      };
+      // A transition would show the old values first, and would run again on the way back. After the patch: it can set one too.
+      const noTransition = () => {
+        el.style.setProperty("transition", "none", "important");
+        void el.offsetHeight;
+      };
       try {
         for (const d of decls) {
           el.style.setProperty(d.property, d.value, "important");
         }
-        void el.offsetHeight;
+        noTransition();
         patchSample = captureSample();
       } finally {
-        if (origStyleAttr === null) el.removeAttribute("style");
-        else el.setAttribute("style", origStyleAttr);
+        restoreStyle();
+        noTransition();
+        restoreStyle();
         void el.offsetHeight;
       }
     }
     return { raw, patchSample };
-  }, { sel: targetSel, decls: parsedDecls });
+  }), { sel: targetSel, decls: parsedDecls, hasHistory: Boolean(opts.hasHistory), hasTextFragment: Boolean(opts.hasTextFragment) });
 
   let interactiveOverlayInjected = false;
   if (opts.interactive) {
@@ -12982,7 +13460,7 @@ export async function runOptionalLighthouse(targetUrl, opts = {}) {
  * DOM snapshots from the active Playwright page.
  */
 export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
-  const domSnap = await page.evaluate(() => {
+  const domSnap = await page.evaluate(withColorKit(() => {
     const DEV_SEL =
       "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
     const isHiddenSubtree = (el) => {
@@ -13007,36 +13485,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     };
     const isDisabledControl = (el) =>
       Boolean(el?.disabled) || el?.getAttribute?.("aria-disabled") === "true" || Boolean(el?.closest?.("fieldset[disabled], [aria-disabled='true']"));
-    let colorCtx = null;
-    const parseColor = (str) => {
-      const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-      if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-      if (!str || String(str).trim().toLowerCase() === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-      if (!colorCtx) {
-        const c = document.createElement("canvas");
-        c.width = 1;
-        c.height = 1;
-        colorCtx = c.getContext("2d", { willReadFrequently: true });
-      }
-      colorCtx.globalCompositeOperation = "copy";
-      colorCtx.fillStyle = "rgba(0,0,0,0)";
-      colorCtx.fillStyle = str;
-      colorCtx.fillRect(0, 0, 1, 1);
-      const d = colorCtx.getImageData(0, 0, 1, 1).data;
-      return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-    };
-    const sourceOver = (src, dst) => {
-      const sa = Math.max(0, Math.min(1, src.a));
-      const da = Math.max(0, Math.min(1, dst.a));
-      const outA = sa + da * (1 - sa);
-      if (outA <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-      return {
-        r: (src.r * sa + dst.r * da * (1 - sa)) / outA,
-        g: (src.g * sa + dst.g * da * (1 - sa)) / outA,
-        b: (src.b * sa + dst.b * da * (1 - sa)) / outA,
-        a: outA,
-      };
-    };
+    const { parse: parseColor, over: sourceOver } = colorKit;
     const rootEl = document.documentElement;
     const bodyEl = document.body;
     const explicitDark =
@@ -13077,11 +13526,45 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
       };
       return chain.length ? sourceOver(render(0), canvasBase) : canvasBase;
     };
-    const toHex = (c) =>
-      `#${[c.r, c.g, c.b].map((n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0")).join("")}`;
+    const toHex = (c) => `#${colorKit.toRgb(c).map((n) => n.toString(16).padStart(2, "0")).join("")}`;
     const hasDirectText = (el) =>
       Array.from(el?.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || "").trim().length > 0);
     const vw = window.innerWidth;
+    // The line boxes of a text node: `top` and `bottom` with the line height, as the padding around them is measured.
+    const lineBoxes = new Map();
+    const linesOf = (node) => {
+      if (!lineBoxes.has(node)) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const cs = getComputedStyle(node.parentElement);
+        const lh = parseFloat(cs.lineHeight);
+        const isVertical = /^(?:vertical|sideways)/.test(cs.writingMode);
+        lineBoxes.set(node, Array.from(range.getClientRects()).filter((b) => b.width > 0 && b.height > 0).map((b) => {
+          const [start, end] = isVertical ? [b.left, b.right] : [b.top, b.bottom];
+          const height = lh > 0 ? lh : end - start;
+          const middle = (start + end) / 2;
+          // The line as it is written, `length` long, and the text in it: space that a large line-height makes is not text.
+          const text = Math.min(height, (parseFloat(cs.fontSize) || 16) * 1.5) / 2;
+          const edges = isVertical ? { left: middle - text, right: middle + text, top: b.top, bottom: b.bottom } : { left: b.left, right: b.right, top: middle - text, bottom: middle + text };
+          return { ...edges, from: middle - height / 2, to: middle + height / 2, length: isVertical ? b.height : b.width };
+        }));
+      }
+      return lineBoxes.get(node);
+    };
+    const visibleHosts = new Map();
+    /** The visible text nodes in an element, without those in what `skip` names. */
+    const textNodesIn = (el, skip) => {
+      const out = [];
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (n) =>
+        n.nodeType === 1 && (/^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(n.tagName) || skip(n)) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+      for (let n = walker.nextNode(); n && out.length < 2000; n = walker.nextNode()) {
+        if (n.nodeType !== 3 || !(n.nodeValue || "").trim()) continue;
+        const host = n.parentElement;
+        if (!visibleHosts.has(host)) visibleHosts.set(host, isVisible(host));
+        if (visibleHosts.get(host)) out.push(n);
+      }
+      return out;
+    };
 
     // 1. Gray-on-color samples & typography tinyText samples
     const graySamples = [];
@@ -13110,8 +13593,8 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         if (fg.a > 0.05 && bg) {
           graySamples.push({
             label: `${el.tagName.toLowerCase()}("${txt.slice(0, 24)}")`,
-            fg: [Math.round(fg.r), Math.round(fg.g), Math.round(fg.b), fg.a],
-            bg: [Math.round(bg.r), Math.round(bg.g), Math.round(bg.b), bg.a],
+            fg: [...colorKit.toRgb(fg), fg.a],
+            bg: [...colorKit.toRgb(bg), bg.a],
             isDisabled: false,
           });
         }
@@ -13268,25 +13751,35 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     for (const p of document.querySelectorAll("p, li, blockquote, dd, figcaption")) {
       if (proseBlocks.length >= 50 || !isVisible(p)) continue;
       if (p.closest("nav, header, button, [role='tablist']")) continue;
-      const txt = (p.textContent || "").replace(/\s+/g, " ").trim();
+      // Its own text, not that of a paragraph or a list in it, which is a block of its own; measured in the box with most of it.
+      const nodes = textNodesIn(p, (n) => n.matches("p, li, blockquote, dd, figcaption"));
+      const txt = nodes.map((n) => n.nodeValue).join("").replace(/\s+/g, " ").trim();
       if (txt.length < 12) continue;
-      const cs = getComputedStyle(p);
+      const byBox = new Map();
+      for (const n of nodes) {
+        let box = n.parentElement;
+        while (box !== p && /^(?:inline|contents)$/.test(getComputedStyle(box).display)) box = box.parentElement;
+        if (!byBox.has(box)) byBox.set(box, { nodes: [], size: 0 });
+        byBox.get(box).nodes.push(n);
+        byBox.get(box).size += n.nodeValue.trim().length;
+      }
+      const [box, own] = [...byBox].sort((a, b) => b[1].size - a[1].size)[0];
+      const cs = getComputedStyle(box);
       const fs = parseFloat(cs.fontSize) || 16;
       const lh = cs.lineHeight === "normal" ? fs * 1.2 : parseFloat(cs.lineHeight) || fs * 1.2;
-      const r = p.getBoundingClientRect();
-      let lineCount = Math.max(1, Math.round(r.height / Math.max(1, lh)));
-      try {
-        const rng = document.createRange();
-        rng.selectNodeContents(p);
-        const rects = Array.from(rng.getClientRects()).filter((cr) => cr.width > 1 && cr.height > 1);
-        if (rects.length > 0) {
-          const ys = [];
-          for (const cr of rects) {
-            if (!ys.some((y) => Math.abs(y - cr.top) <= Math.max(4, lh * 0.4))) ys.push(cr.top);
-          }
-          if (ys.length > 0) lineCount = ys.length;
+      const r = box.getBoundingClientRect();
+      const lines = []; // { from, to, chars }
+      for (const n of own.nodes) {
+        const boxes = linesOf(n);
+        const size = n.nodeValue.replace(/\s+/g, " ").length / boxes.reduce((sum, b) => sum + b.length, 0);
+        for (const b of boxes) {
+          const last = lines.at(-1);
+          const isSame = last && Math.min(last.to, b.to) - Math.max(last.from, b.from) > Math.min(last.to - last.from, b.to - b.from) / 2;
+          if (isSame) last.chars += b.length * size;
+          else lines.push({ from: b.from, to: b.to, chars: b.length * size });
         }
-      } catch {}
+      }
+      const breaks = box.querySelectorAll("br").length + (/^pre/.test(cs.whiteSpace) ? own.nodes.map((n) => n.nodeValue).join("").trim().split("\n").length - 1 : 0);
       proseBlocks.push({
         tag: p.tagName.toLowerCase(),
         text: txt.slice(0, 240),
@@ -13294,13 +13787,81 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         lineHeight: lh,
         height: r.height,
         width: r.width,
-        lineCount,
+        ...(lines.length > 0 ? { lineCount: lines.length, isWrapped: lines.length > breaks + 1, longestLineChars: Math.round(Math.max(...lines.map((l) => l.chars))) } : {}),
         textAlign: cs.textAlign,
         textTransform: cs.textTransform,
         isProse: true,
       });
     }
 
+    /**
+     * How far the text in a box is from its edges [top, right, bottom, left], null where no text was measured. The padding of the
+     * boxes in between counts, images do not. Text of boxes out of the flow (a badge in a corner) does not count. The text of a
+     * control counts when the control is the content of the box: the only one that is wider than half of it, has less than 8px of
+     * padding and holds blocks of text, or all of the text. Any other is a label with space of its own: it counts only where the
+     * text reaches the edge of the control.
+     */
+    const textInsetOf = (el, r, bws) => {
+      const inset = [null, null, null, null];
+      const nodes = textNodesIn(el, () => false);
+      const controls = new Map(); // each control that is a box -> its text nodes
+      const controlOf = new Map(); // a host of text -> the outermost such control around it
+      const outerControl = (host) => {
+        if (host === el) return null;
+        if (!controlOf.has(host)) {
+          const isControl = host.matches("button, select, [role='button'], a") && !/^(?:inline|contents)$/.test(getComputedStyle(host).display);
+          controlOf.set(host, outerControl(host.parentElement) ?? (isControl ? host : null));
+        }
+        return controlOf.get(host);
+      };
+      for (const node of nodes) {
+        const control = outerControl(node.parentElement);
+        if (!control) continue;
+        if (!controls.has(control)) controls.set(control, []);
+        controls.get(control).push(node);
+      }
+      const holders = [...controls].filter(([control, own]) => {
+        if (control.matches("select") || control.getBoundingClientRect().width <= r.width / 2) return false;
+        const cs = getComputedStyle(control);
+        if ([cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].some((v) => parseFloat(v) >= 8)) return false;
+        if (own.length === nodes.length || control.querySelector("h1, h2, h3, h4, h5, h6, p, ul, ol, dl")) return true;
+        const first = own[0].parentElement;
+        return own.some((n) => n.parentElement !== first && getComputedStyle(n.parentElement).display !== "inline" && linesOf(n)[0]?.top >= linesOf(own[0]).at(-1)?.bottom - 1);
+      });
+      const content = holders.length === 1 ? holders[0][0] : null;
+      const sides = new Map(); // a host of text -> the sides on which its text ends there, not at a cut or a scroll; null: it does not count
+      const sidesOf = (host) => {
+        if (sides.has(host)) return sides.get(host);
+        const cs = getComputedStyle(host);
+        const isOut = host !== el && /^(?:absolute|fixed)$/.test(cs.position);
+        const up = host === el ? [true, true, true, true] : sidesOf(host.parentElement);
+        let own = isOut ? null : up;
+        if (own) {
+          const isCutX = cs.overflowX !== "visible" && host.scrollWidth > host.clientWidth + 1;
+          const isCutY = cs.overflowY !== "visible" && host.scrollHeight > host.clientHeight + 1;
+          const isRtl = cs.direction === "rtl";
+          const isKept = [!isCutY || host.scrollTop === 0, !isCutX || (isRtl && host.scrollLeft === 0), !isCutY, !isCutX || (!isRtl && host.scrollLeft === 0)];
+          own = up.map((is, i) => is && isKept[i]);
+        }
+        sides.set(host, own);
+        return own;
+      };
+      for (const node of nodes) {
+        const own = sidesOf(node.parentElement);
+        if (!own) continue;
+        const control = outerControl(node.parentElement);
+        const label = control && control !== content ? control.getBoundingClientRect() : null;
+        const isBare = label && /^(?:0px ?)+$/.test(getComputedStyle(control).padding);
+        for (const b of linesOf(node)) {
+          const atEdge = label && [isBare && b.top - label.top < 1, label.right - b.right < 1, isBare && label.bottom - b.bottom < 1, b.left - label.left < 1];
+          [b.top - r.top - bws[0], r.right - bws[1] - b.right, r.bottom - bws[2] - b.bottom, b.left - r.left - bws[3]].forEach((d, i) => {
+            // Text that goes over the edge is not crowded by the padding.
+            if (own[i] && (!label || atEdge[i]) && d > -2 && (inset[i] === null || d < inset[i])) inset[i] = d;
+          });
+        }
+      }
+      return inset;
+    };
     // 6. Containers/Cards (crampedPadding, edgeFlushCards, nestedCards, borderAccents)
     const containers = [];
     const cardEls = [];
@@ -13335,8 +13896,16 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
             (parseFloat(ccs.paddingRight) || 0) >= 8
           );
         });
-      if (containers.length < 40 && !(padSum === 0 && childrenAllPadded)) {
+      if (containers.length < 40) {
+        // An edge that nobody sees, such as white on white or the open sides of a quote with a bar, crowds no text.
+        const [own, behind] = [resolveBg(el), resolveBg(el.parentElement)];
+        const isSurface = (hasDistinctBg && (!own || !behind || toHex(own) !== toHex(behind))) || cs.boxShadow !== "none";
+        const pads = [pt, pr, pb, pl];
+        const isSeen = ["Top", "Right", "Bottom", "Left"].map((s, i) => isSurface || (bws[i] >= 1 && parseColor(cs[`border${s}Color`]).a >= 0.05));
         containers.push({
+          // What CSS says is exact; the place of the glyphs in a line is rounded.
+          textInset: isSeen.some(Boolean) ? textInsetOf(el, r, bws).map((d, i) => (d === null || !isSeen[i] ? null : Math.max(pads[i], Math.ceil(d)))) : [],
+          hasPaddedChildren: padSum === 0 && childrenAllPadded,
           tag: el.tagName.toLowerCase(),
           label: `${el.tagName.toLowerCase()}${el.className && typeof el.className === "string" ? `.${el.className.trim().split(/\s+/)[0]}` : ""}`,
           paddingTop: pt,
@@ -13390,7 +13959,8 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         alt: String(img.getAttribute("alt") || "").slice(0, 48),
         naturalWidth: Number(img.naturalWidth || 0),
         visible: true,
-        isBroken: Boolean(img.complete && Number(img.naturalWidth || 0) === 0),
+        // Loaded, and nothing came. An image without a source yet, which a script fills in later, was not loaded.
+        isBroken: Boolean(img.complete && !img.naturalWidth && (img.currentSrc || img.hasAttribute("src") || img.hasAttribute("srcset"))),
       });
     }
 
@@ -13464,13 +14034,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     // palette, since a light system's inverse band (ink surface, canvas text) is still on brand.
     const scopeInferredCache = new Map();
     const surfaceSkipSel = "button, a, input, select, textarea, option, label, [role='button'], [role='link'], [role='tab']";
-    const relLum = (c) => {
-      const ch = (v) => {
-        const x = v / 255;
-        return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
-      };
-      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
-    };
+    const relLum = colorKit.lum;
     // The mode an element names itself: a theme attribute, a `.dark`/`.light` class, or a color-scheme that differs from
     // its parent's. Returns "" when it names none.
     const namedModeOf = (node) => {
@@ -13664,7 +14228,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
         spacing: Array.from(spacingSet),
       },
     };
-  });
+  }));
 
   const fileLabel = ctx.file || "runtime";
   const coveredText = Array.isArray(ctx.coveredText) ? ctx.coveredText : [];
@@ -13681,7 +14245,7 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
     file: fileLabel,
     containers: domSnap.containers,
     cards: [],
-    edgeCards: domSnap.containers,
+    edgeCards: domSnap.containers.filter((c) => !c.hasPaddedChildren),
     headings: domSnap.headings,
     proseBlocks: domSnap.proseBlocks,
     textSamples: domSnap.textSamples,
@@ -13801,6 +14365,9 @@ async function runSelfTest() {
     isTargetNavigationError,
     runTargetsIsolated,
     runtimeCoverageStatus,
+    markLaunchFailure,
+    tabKeyFor,
+    unavailableProbeNotes,
     runtimeErr,
     auditDisabledHoverViaCdp,
     auditReflow400,
@@ -14026,8 +14593,8 @@ async function main() {
   }
   if (args.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
-        EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--target-timeout <seconds>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--root-dir <dir>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+        EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin; a page still not finished after --target-timeout seconds (default 120, DSAF_TARGET_TIMEOUT, 0 = no limit) is closed and reported as not analysed, exit 3)"
     ));
     process.exit(0);
   }
@@ -14045,6 +14612,8 @@ async function main() {
   let preDecodedDiffImg = null;
   let resolvedBrandPath = null;
   let actionStates = [];
+  let policyConfig = null; // for externalVarPrefixes and the locked rules; the profile and the rule set come from the flags
+  let externalVarPrefixes = [];
   const validateUrlOrDataTarget = (rawTarget, label) => {
     if (/^data:/i.test(rawTarget)) {
       if (!/^data:[^,]*,/i.test(rawTarget)) {
@@ -14086,6 +14655,9 @@ async function main() {
   try {
     if (args.outFile) assertWritableOutputFile(args.outFile, "--out");
     if (args.screenshot) assertWritableOutputFile(args.screenshot, "--screenshot");
+    policyConfig = loadEffectiveConfig(resolve(args.rootDir || "."), { configPath: args.config });
+    noticeUnknownConfigIds(policyConfig);
+    externalVarPrefixes = policyConfig?.externalVarPrefixes || [];
     const validateWiringTarget = (rawTarget, label) => {
       if (!rawTarget) return;
       if (/^(?:https?|file|data):/i.test(rawTarget)) {
@@ -14266,7 +14838,7 @@ async function main() {
           throw new Error(`Storybook index file not found: ${absSb}`);
         }
         const sbUrls = await resolveStorybookUrls(args.storybook, args.maxStories, args.shard);
-        targets.push(...sbUrls);
+        for (const item of sbUrls) targets.push(item);
       }
     }
     const isCdpAttachedArg = Boolean(args.cdp);
@@ -14335,7 +14907,7 @@ async function main() {
   if (args.storybook && /^https?:\/\//i.test(args.storybook)) {
     try {
       const sbUrls = await resolveStorybookUrls(args.storybook, args.maxStories, args.shard);
-      targets.push(...sbUrls);
+      for (const item of sbUrls) targets.push(item);
       urlsOrFiles = Boolean(args.cdp) ? ["cdp://attached-target"] : collectHtmlFiles(targets);
     } catch (err) {
       console.error(`Error: ${runtimeErr(err)}`);
@@ -14358,7 +14930,9 @@ async function main() {
   const { chromium } = pw;
   const browser = isCdpAttached
     ? await chromium.connectOverCDP(normalizeCdpEndpoint(args.cdp))
-    : await launchBrowser(pw, args.browser, args.executablePath, args.noSandbox);
+    : await launchBrowser(pw, args.browser, args.executablePath, args.noSandbox).catch((err) => {
+        throw markLaunchFailure(err);
+      });
   const cleanupSignalHandlers = (() => {
     let closed = false;
     const onSignal = (sig) => {
@@ -14381,10 +14955,11 @@ async function main() {
 
   if (args.inspect) {
     let inspRes;
-    try {
+    const inspectOnce = async (_target, _index, ctl) => {
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
         : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+      if (!isCdpAttached) ctl.onExpire = () => page.close().catch(() => {});
       const inspNavNotes = [];
       let inspNav = null;
       try {
@@ -14414,6 +14989,8 @@ async function main() {
           url: page.url(),
           patch: args.patch,
           interactive: args.interactive,
+          hasHistory: isCdpAttached, // a browser that somebody uses, with links that they have visited
+          hasTextFragment: /:~:/.test(String(urlsOrFiles[0] || "")), // WebKit does not tell the page
         });
       } finally {
         if (isCdpAttached) {
@@ -14424,6 +15001,10 @@ async function main() {
         }
         for (const n of inspNavNotes) console.error(escCtl(n));
       }
+    };
+    try {
+      const [late] = await runTargetsIsolated([urlsOrFiles[0] || "about:blank"], inspectOnce, { isolate: false, deadlineMs: args.targetTimeoutMs });
+      if (late) throw Object.assign(new Error(`${formatRuntimeTargetLabel(late.target)} ${late.reason}`), { exitCode: 3 });
     } finally {
       cleanupSignalHandlers();
       await browser.close().catch(() => {});
@@ -14444,9 +15025,15 @@ async function main() {
     console.error(`Warning: ${AXE_MISSING_NOTE}: the axe-core WCAG checks do not run, so a PASS is incomplete. Install axe-core (npm install --save-dev axe-core) or pass --axe <path>.`);
   }
   let unanalysedTargets = [];
+  let axeSource = null;
   const report = {
     schema: "dsaf-runtime/2",
     browser: args.browser,
+    // What this run can find: the browser, and the checks made only on request.
+    options: [
+      isCdpAttached ? "cdp" : args.browser,
+      ...Object.entries({ "zero-js": args.zeroJs, "reflow-400": args.reflow400, "focus-aaa": args.focusAaa, "extended-viewports": args.extendedViewports, brand: args.brand, "theme-toggle": args.themeToggle, actions: args.actions }).filter(([, on]) => on).map(([name]) => name),
+    ],
     axeLoaded: Boolean(axePath),
     cdpAttached: isCdpAttached,
     files: [],
@@ -14477,13 +15064,16 @@ async function main() {
 
     // C7: one target = one page in its own browser context. --concurrency N runs N of them at a time; every result
     // is stored by input index, so the report is the same as a sequential run.
-    const auditTarget = async (target, targetIndex) => {
+    const auditTarget = async (target, targetIndex, ctl = {}) => {
       const effReadOnly = Boolean(isCdpAttached || args.readOnly);
       const pageErrors = [];
       const consoleErrors = [];
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
         : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+      // --target-timeout: closing the page ends a pending evaluate even when the page's main thread is blocked. An
+      // attached --cdp tab belongs to the user and is left open.
+      if (!isCdpAttached) ctl.onExpire = () => page.close().catch(() => {});
       const onPageError = (err) => pageErrors.push(err.message || String(err));
       const onConsole = (msg) => {
         if (msg.type && msg.type() === "error") {
@@ -14493,6 +15083,7 @@ async function main() {
           consoleErrors.push(txt || "console.error");
         }
       };
+      let axeError = null;
       let needsAxeInject = true;
       let skipAxeUntilNav = false;
       const onFrameNavigated = (frame) => {
@@ -14635,7 +15226,7 @@ async function main() {
           hiddenOverlaysCount,
           storyReadiness,
           webVitals: navBlocked ? null : await captureWebVitals(page),
-          computedVars: navBlocked ? null : await captureComputedRootVars(page),
+          computedVars: navBlocked ? null : await captureComputedRootVars(page, externalVarPrefixes),
           shell: null,
           interactions: null,
           screenshot: null,
@@ -14753,7 +15344,8 @@ async function main() {
           screenshotDiffDone = true;
         }
 
-        fileRes.pixelBehind = await probePixelBehindElements(page);
+        const contrastUndecided = [];
+        fileRes.pixelBehind = await probePixelBehindElements(page, contrastUndecided);
         if (fileRes.pixelBehind.some((p) => !p.pass)) {
           fileRes.passed = false;
           report.allPassed = false;
@@ -14987,7 +15579,7 @@ async function main() {
               continue;
             }
           } else if (args.themeToggle) {
-            const curTheme = await page.evaluate(() => {
+            const curTheme = await page.evaluate(withColorKit(() => {
               const rootEl = document.documentElement;
               const bodyEl = document.body;
               const explicitDark =
@@ -15010,39 +15602,7 @@ async function main() {
                 bodyEl?.getAttribute("data-uxs-theme") === "light" ||
                 bodyEl?.getAttribute("data-mode") === "light";
               if (explicitLight) return "light";
-              const parseBg = (bgStr) => {
-                const m = String(bgStr || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
-                if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-                if (!bgStr || String(bgStr).trim().toLowerCase() === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-                const c = document.createElement("canvas");
-                c.width = 1;
-                c.height = 1;
-                const ctx = c.getContext("2d", { willReadFrequently: true });
-                ctx.fillStyle = "rgba(0,0,0,0)";
-                ctx.fillStyle = bgStr;
-                ctx.fillRect(0, 0, 1, 1);
-                const d = ctx.getImageData(0, 0, 1, 1).data;
-                return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
-              };
-              const over = (fg, bg) => {
-                const sa = Math.max(0, Math.min(1, fg.a));
-                const da = Math.max(0, Math.min(1, bg.a));
-                const oa = sa + da * (1 - sa);
-                if (oa <= 1e-6) return { r: 0, g: 0, b: 0, a: 0 };
-                return {
-                  r: (fg.r * sa + bg.r * da * (1 - sa)) / oa,
-                  g: (fg.g * sa + bg.g * da * (1 - sa)) / oa,
-                  b: (fg.b * sa + bg.b * da * (1 - sa)) / oa,
-                  a: oa,
-                };
-              };
-              const lum = ({ r, g, b }) => {
-                const f = (v) => {
-                  const s = v / 255;
-                  return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-                };
-                return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-              };
+              const { parse: parseBg, over, lum } = colorKit;
               let effBg = parseBg(getComputedStyle(rootEl).backgroundColor);
               if (bodyEl) effBg = over(parseBg(getComputedStyle(bodyEl).backgroundColor), effBg);
               if (effBg.a < 0.5) {
@@ -15098,7 +15658,7 @@ async function main() {
               if (hasDark && !hasLight) return "dark";
               if (hasDark && hasLight && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
               return "light";
-            });
+            }));
             if (curTheme !== m.theme) {
               const tog = !effReadOnly ? await findVisibleEl(args.themeToggle) : null;
               const res = tog ? await safeThemeClick(tog) : { ok: false, domChanged: false };
@@ -15126,7 +15686,8 @@ async function main() {
           await waitForSettled(page, 150);
 
           const geom = await auditGeometryInventoryAndSlop(page, m.isMobile, effReadOnly);
-          const hoverFails = m.isMobile || effReadOnly || m.action ? [] : await auditFilledButtonHoverContrast(page);
+          const hoverUndecided = [];
+          const hoverFails = m.isMobile || effReadOnly || m.action ? [] : await auditFilledButtonHoverContrast(page, hoverUndecided);
           let axeViolations = [];
           let axeIncomplete = [];
           if (axePath && !skipAxeUntilNav) {
@@ -15164,17 +15725,16 @@ async function main() {
                 if (prep?.saved) cdpAxeStateSaved = true;
                 if (prep?.skip) {
                   skipAxeUntilNav = true;
+                  axeError = "the page defines a window.axe that cannot be replaced";
                 } else if (!prep && isCdpAttached) {
                   throw new Error("Failed to snapshot window.axe before CDP injection.");
                 } else {
-                  const tagHandle = await page.addScriptTag({ path: axePath });
+                  // Evaluated through the browser protocol, not a <script> tag: a page Content-Security-Policy
+                  // (script-src without 'unsafe-inline') blocks an injected tag but not this.
+                  axeSource ??= readFileSync(axePath, "utf8");
+                  await page.evaluate(axeSource);
                   needsAxeInject = false;
-                  if (isCdpAttached) {
-                    cdpInjectedAxe = true;
-                    if (tagHandle) {
-                      await tagHandle.evaluate((el) => el.setAttribute("data-dsaf-injected-axe", "1")).catch(() => {});
-                    }
-                  }
+                  if (isCdpAttached) cdpInjectedAxe = true;
                 }
               }
               if (!skipAxeUntilNav) {
@@ -15200,7 +15760,10 @@ async function main() {
                 axeViolations = axeViolations.violations;
               }
             } catch (axeErr) {
-              axeViolations = [{ id: "axe-execution-error", impact: "serious", count: 1, detail: axeErr?.message || String(axeErr) }];
+              // axe-core could not run here: that is missing coverage (needsReview, coverageStatus "partial"), not an
+              // accessibility failure of the page. A closed or crashed page is the target's failure, not axe's.
+              if (isTargetNavigationError(axeErr)) throw axeErr;
+              axeError = cleanBrowserErrorMessage(axeErr?.message || axeErr).split("\n")[0].slice(0, 300) || "unknown error";
             }
           }
 
@@ -15223,9 +15786,9 @@ async function main() {
             geom.rtlChecks.passed &&
             hoverFails.length === 0 &&
             axeViolations.every((v) => v.gate === false);
-          const chan = stateChannelFindings({ state: m.name, geom, hoverFails, axeViolations, axeIncomplete });
-          stateFindings.push(...chan.findings);
-          stateNeedsReview.push(...chan.needsReview);
+          const chan = stateChannelFindings({ state: m.name, geom, hoverFails, hoverUndecided, axeViolations, axeIncomplete });
+          for (const item of chan.findings) stateFindings.push(item);
+          for (const item of chan.needsReview) stateNeedsReview.push(item);
 
           if (!ok) {
             fileRes.passed = false;
@@ -15295,7 +15858,7 @@ async function main() {
         if (resolvedBrandPath) {
           const brandDrift = evaluateBrandAgainstDesignMd(craftBrandRes.brandSnapshot, resolvedBrandPath);
           fileRes.brandDrift = brandDrift;
-          fileRes.findings.push(...brandDrift.findings);
+          for (const item of brandDrift.findings) fileRes.findings.push(item);
           if (!brandDrift.passed) {
             fileRes.passed = false;
             report.allPassed = false;
@@ -15476,12 +16039,13 @@ async function main() {
 
         fileRes.needsReview = mergeStateFindings(stateNeedsReview).map((f) => ({ ...f, file: fileRes.file }));
         // B6: what every probe really exercised; "recognised but not tested" is surfaced for review, never as a pass.
-        fileRes.probeCoverage = buildProbeCoverage(fileRes, { axeAvailable: Boolean(axePath), readOnly: effReadOnly });
+        fileRes.probeCoverage = buildProbeCoverage(fileRes, { axeAvailable: Boolean(axePath), axeError, readOnly: effReadOnly });
         fileRes.needsReview.push(
           ...probeCoverageNeedsReview(fileRes.probeCoverage, fileRes.file),
           ...keyboardTrapRes.needsReview.map((n) => ({ ...n, file: fileRes.file })),
           // B7: a gate profile may demote the finding; the state that was not audited still shows up for review.
           ...actionFailures.map((a) => ({ ruleId: "dsaf/runtime-interaction-fail", engine: "dsaf", states: [a.state], message: `${a.message.split(":")[0]}, so its probes did not run.`, file: fileRes.file })),
+          ...contrastUndecided.map((u) => ({ ruleId: "dsaf/runtime-contrast", engine: "dsaf", message: `"${u.label}" text contrast could not be measured: ${u.reason}; review manually.`, file: fileRes.file })),
           ...(fileRes.textSpacingTorture.needsReview || []),
           ...labelInNameRes.needsReview.map((n) => ({ ...n, file: fileRes.file })),
           ...(fileRes.zoom200Resilience.needsReview || []),
@@ -15608,7 +16172,7 @@ async function main() {
         // profile has moved non-gating rules to Reflex. Unattributed failures stay failures (invariant below).
         {
           const hadFloor = fileRes.findings.some((f) => f && f.tier === "floor");
-          fileRes.findings = applyGateProfile(fileRes.findings, args.profile, { ruleSet: args.ruleSet });
+          fileRes.findings = applyGateProfile(fileRes.findings, args.profile, { ruleSet: args.ruleSet, config: policyConfig });
           // --fail-on-unreachable-action: a declared state that was not reached fails the page under every profile.
           if (args.failOnUnreachableAction) {
             fileRes.findings = fileRes.findings.map((f) =>
@@ -15616,8 +16180,8 @@ async function main() {
             );
           }
           if (hadFloor && pageErrors.length === 0 && !fileRes.findings.some((f) => f.tier === "floor")) fileRes.passed = true;
-          // strict (every Floor rule plus axe best-practice rules) promotes axe best-practice findings back to Floor.
-          if (args.profile === "strict" && fileRes.findings.some((f) => f.engine === "axe" && f.tier === "floor")) fileRes.passed = false;
+          // strict (every Floor rule plus axe best-practice rules) and a locked rule promote axe best-practice findings to Floor.
+          if (fileRes.findings.some((f) => f.engine === "axe" && f.tier === "floor")) fileRes.passed = false;
         }
         // A1 invariant: a page never fails without a Floor finding that names a rule. If a probe sets
         // passed=false without emitting one, say which probe so the gap is visible instead of anonymous.
@@ -15632,6 +16196,8 @@ async function main() {
             )
           );
         }
+        // Past the deadline the page is closed and most probes above swallowed that: what they returned is not a result.
+        if (ctl.expired) return;
         report.files[targetIndex] = fileRes;
         if (pendingRouteSnapshot !== undefined) routeSnapshots[targetIndex] = pendingRouteSnapshot;
         if (pendingAnnotated) annotatedByTarget[targetIndex] = pendingAnnotated;
@@ -15797,7 +16363,6 @@ async function main() {
           if (cdpInjectedAxe || cdpAxeStateSaved) {
             await page
               .evaluate(() => {
-                for (const el of document.querySelectorAll('script[data-dsaf-injected-axe="1"]')) el.remove();
                 const sym = Symbol.for("__dsafPrevAxe");
                 const prev = Object.getOwnPropertyDescriptor(window, sym)?.value;
                 try {
@@ -15842,17 +16407,20 @@ async function main() {
     const workers = isCdpAttached || args.lighthouse ? 1 : Math.min(args.concurrency, urlsOrFiles.length);
     // A target that cannot be loaded (refused, timed out, closed) is reported as not analysed; the others still run.
     unanalysedTargets = (
-      await runTargetsIsolated(urlsOrFiles, auditTarget, { concurrency: workers, isolate: !isCdpAttached })
+      await runTargetsIsolated(urlsOrFiles, auditTarget, { concurrency: workers, isolate: !isCdpAttached, deadlineMs: args.targetTimeoutMs })
     ).map((u) => ({ target: formatRuntimeTargetLabel(u.target), reason: u.reason }));
     report.files = report.files.filter(Boolean);
     report.annotatedScreenshots = annotatedByTarget.filter(Boolean);
 
-    if (args.wiringBefore && args.wiringAfter) {
+    // The wiring pages get the same deadline; any other error there still fails the run (isolate: false).
+    const auditWiring = async (_label, _index, ctl) => {
       const page = await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+      ctl.onExpire = () => page.close().catch(() => {});
       try {
         const wiringNotes = [];
         const b = await captureWiringInventory(page, args.wiringBefore, args.sameOriginOnly, wiringNotes);
         const a = b?.blocked ? null : await captureWiringInventory(page, args.wiringAfter, args.sameOriginOnly, wiringNotes);
+        if (ctl.expired) return;
         if (b?.blocked || a?.blocked) {
           wiringBlockedNotes = wiringNotes;
         } else {
@@ -15861,6 +16429,12 @@ async function main() {
       } finally {
         await page.close();
       }
+    };
+    if (args.wiringBefore && args.wiringAfter) {
+      const label = `wiring diff ${formatRuntimeTargetLabel(args.wiringBefore)} -> ${formatRuntimeTargetLabel(args.wiringAfter)}`;
+      unanalysedTargets.push(
+        ...(await runTargetsIsolated([label], auditWiring, { isolate: false, deadlineMs: args.targetTimeoutMs })).map(({ target, reason }) => ({ target, reason }))
+      );
     }
   } finally {
     cleanupSignalHandlers();
@@ -15869,7 +16443,7 @@ async function main() {
 
   const applyRuntimePolicy = (list) =>
     list.length > 0 && ((args.profile && args.profile !== "strict") || args.ruleSet)
-      ? applyGateProfile(list, args.profile, { ruleSet: args.ruleSet })
+      ? applyGateProfile(list, args.profile, { ruleSet: args.ruleSet, config: policyConfig })
       : list;
   report.multiPageConsistency = evaluateMultiPageConsistency(routeSnapshots.filter((r) => r !== undefined));
   if (Array.isArray(report.multiPageConsistency?.findings) && report.multiPageConsistency.findings.length > 0) {
@@ -15984,7 +16558,7 @@ async function main() {
   const deterministic = args.noTimestamp || Boolean(process.env.SOURCE_DATE_EPOCH);
   const toPortablePath = (p, baseDir = process.cwd()) => {
     if (!p) return p;
-    const rel = relative(baseDir, resolve(p)).replace(/\\/g, "/");
+    const rel = slashPath(relative(baseDir, resolve(p)));
     return rel || ".";
   };
   const annBase = args.outFile ? dirname(resolve(args.outFile)) : process.cwd();
@@ -16026,11 +16600,12 @@ async function main() {
 /** The one-line `dsaf runtime --inspect` text summary; the selector and tag are escaped like the runtime report lines. */
 export function formatInspectTextLine(inspRes) {
   if (!inspRes?.found) return escCtl(`DSAF INSPECT ${escCtl(inspRes?.selector)}: NOT FOUND`);
-  const patchNote = inspRes.patchPreview
-    ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
-    : "";
+  const delta = inspRes.patchPreview?.delta.wcagContrast;
+  const patchNote = inspRes.patchPreview ? ` patchDeltaWCAG=${delta === null ? "n/a" : `${delta >= 0 ? "+" : ""}${delta}`}` : "";
+  const { wcagContrast, wcagContrastReason } = inspRes.element.colors;
+  const contrast = wcagContrast === null ? `n/a${wcagContrastReason ? ` (${escCtl(wcagContrastReason)})` : ""}` : `${wcagContrast}:1`;
   return escCtl(
-    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 hints=${inspRes.hints.length}${patchNote}`
+    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${contrast} hints=${inspRes.hints.length}${patchNote}`
   );
 }
 
@@ -16042,7 +16617,8 @@ export function formatInspectTextLine(inspRes) {
 export function formatRuntimeTextLines(report) {
   const out = [];
   for (const f of report.files) {
-    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? (report.axeLoaded === false ? `PASS (incomplete: ${AXE_MISSING_NOTE})` : "PASS") : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+    const partialWhy = report.axeLoaded === false ? AXE_MISSING_NOTE : unavailableProbeNotes(f)[0];
+    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? (partialWhy ? `PASS (incomplete: ${escCtl(partialWhy)})` : "PASS") : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
     for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) out.push(`  ${escCtl(n)}`);
     if (f.shell) out.push(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
     if (f.interactions) out.push(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
@@ -16082,6 +16658,7 @@ export function formatRuntimeTextLines(report) {
     const why = [
       (report.unanalysedTargets || []).length ? `${report.unanalysedTargets.length} target(s) not analysed` : "",
       report.axeLoaded === false ? AXE_MISSING_NOTE : "",
+      ...new Set((report.files || []).flatMap(unavailableProbeNotes).map(escCtl)),
     ].filter(Boolean);
     out.push(`AUDIT_RUNTIME_INCOMPLETE (${why.join("; ")})`);
   }
@@ -16094,6 +16671,6 @@ export function formatRuntimeTextLines(report) {
 if (isDirectCliEntry(import.meta.url)) {
   main().catch((err) => {
     console.error("ERROR:", runtimeErr(err));
-    process.exit(errorExitCode(err));
+    process.exit(err?.exitCode ?? errorExitCode(err));
   });
 }

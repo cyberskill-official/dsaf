@@ -15,9 +15,13 @@ This suite measures the detection accuracy of DSAF's static scanner (`dsaf hook 
    | `inconsistent` | At least one `passed` or `inapplicable` case is falsely flagged. |
    | `none` | Zero cases reported. |
 
+   The scorecard gives detections twice: at any tier, and at Floor, the only tier that blocks the default gate. Only `140` of the `393` failed cases (`29` of `87` ACT rules) have a mapped DSAF rule and are scored.
+
    The headline gate metric is the percentage of non-failing ACT pages (`passed` + `inapplicable`) on which the default gate exits `0`. Because ACT fixtures are minimal isolated HTML fragments, this measures gate noise on small components rather than full-page false-positive rates.
 
-2. **Forensic cases (`run-forensic.mjs` & `run-forensic-runtime.mjs`):** Evaluates `54` labeled defect fixtures and `23` clean controls in [forensic/](forensic/) using ground truth labels in [forensic/labels.json](forensic/labels.json). Static checks mark browser-only defects as `needs-runtime` rather than misses; browser runs evaluate all `77` cases in Chromium. A clean control passes when the gate exits `0`.
+2. **Forensic cases (`run-forensic.mjs` & `run-forensic-runtime.mjs`):** Evaluates `54` labeled defect fixtures and `23` clean controls in [forensic/](forensic/) using ground truth labels in [forensic/labels.json](forensic/labels.json). Static checks mark browser-only defects as `needs-runtime` rather than misses; browser runs evaluate all `77` cases, in Chromium by default and in WebKit with `--browser webkit`. A clean control passes when the gate exits `0`.
+
+   **This is not a blind test.** `41` of the `54` defects come from two packages that measured DSAF `0.18.0`, and the rules were later fixed against them. The notes in `labels.json` record at least `10` of the `41` where `0.18.0` did not report the expected rule in the browser (`apg-dialog`, `apg-menu`, `diacritic`, `keyboard-trap`, `rtl`, `f01`, `f03`, `f07`, `f16`, `f19`), and `3` of the `10` clean pages it wrongly reported (`reversible`, `govuk-pattern-clean`, `tailwind-dashboard-clean`; a fourth is disputed). The other `13` defects are DSAF's own self-test pages, written to be detected. The number is a regression ratchet, not an estimate of accuracy on unseen pages; for that see [../field/](../field/).
 
 ## Reproducing results
 
@@ -28,11 +32,12 @@ node benchmarks/accuracy/run-act.mjs --check               # Ratchet: fail if st
 node benchmarks/accuracy/run-forensic.mjs --check          # Ratchet: fail if static forensic accuracy regresses
 node benchmarks/accuracy/run-forensic-runtime.mjs          # Browser run (requires Playwright + axe-core)
 node benchmarks/accuracy/run-forensic-runtime.mjs --check  # Ratchet: fail if browser accuracy regresses
+node benchmarks/accuracy/run-forensic-runtime.mjs --browser webkit [--check]  # The same in WebKit, with its own scorecard section
 ```
 
-Requires **Node.js 20 or later** and `git`. The initial ACT run downloads the pinned `w3c/wcag-act-rules` commit (`~8 MB`) into `.cache/`; pass `--act-dir <path>` to use an existing local checkout.
+Requires **Node.js 20 or later** and `git`. The initial ACT run downloads the pinned `w3c/wcag-act-rules` commit (`~8 MB`) from GitHub into `.cache/`, and later runs use that copy. With `DSAF_OFFLINE=1` nothing is fetched and a run without that copy stops with exit code `2`; pass `--act-dir <path>` to use an existing local checkout.
 
-`--check` exits `1` if inconsistent rule counts increase or clean-page pass rates drop relative to `scorecard.json`.
+`--check` compares case by case with `scorecard.json` and exits `1` when a defect that was detected no longer is (at any tier, or at Floor), a clean case is newly reported, or a clean page is newly blocked, even when another case improved and the totals are the same. It also fails on worse totals.
 
 ## Rule mapping
 

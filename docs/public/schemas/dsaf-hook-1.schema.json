@@ -14,12 +14,28 @@
     "files",
     "counts",
     "waivers",
-    "active",
     "findings",
     "waived",
     "unusedIgnores"
   ],
   "properties": {
+    "ruleSet": { "type": "string", "description": "Optional. Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version." },
+    "config": {
+      "type": "object",
+      "description": "Optional. Present when a dsaf.config.json applied; the fields of `config` in dsaf-audit/1.",
+      "required": ["path", "hash"],
+      "properties": {
+        "path": { "type": "string" },
+        "hash": { "type": "string" },
+        "rulesOff": { "type": "array", "items": { "type": "string" }, "description": "Optional. Rule ids the config sets to \"off\"." },
+        "ruleLevels": { "type": "object", "additionalProperties": { "type": "string", "enum": ["warn", "error"] }, "description": "Optional, in a report of one tier. Rules that the config sets to \"warn\" (Reflex) or \"error\" (Floor)." }
+      }
+    },
+    "optionalChecks": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["report-unused-ignores", "rtl"] },
+      "description": "Optional. The checks made only on request that this run made."
+    },
     "schema": {
       "const": "dsaf-hook/1"
     },
@@ -91,6 +107,16 @@
         "skipped": {
           "type": "array"
         },
+        "ignoredCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the excluded paths the config's \"ignores\" took out; the others are default exclusions."
+        },
+        "unjudgedCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the skipped files have a supported extension and were left out for their size (too-large) or bytes (binary-content). They fail the gate unless failOnUnanalysed is false. Present only when there are some."
+        },
         "failedCount": {
           "type": "integer",
           "minimum": 0
@@ -111,7 +137,7 @@
         "generated": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Optional. Paths of those files relative to the scanned directory (first 200)."
+          "description": "Optional. Paths of those files relative to the scanned directory."
         },
         "fileKindLoweredCount": {
           "type": "integer",
@@ -237,6 +263,7 @@
       }
     },
     "active": {
+      "description": "The same list as `findings`. The MCP tool dsaf_hook_check leaves it out to save context.",
       "type": "array",
       "items": {
         "type": "object",
@@ -256,8 +283,13 @@
             "type": "integer",
             "minimum": 0
           },
+          "defectCount": {
+            "description": "Optional. For how many things with the defect this one finding stands, such as the selectors of a list, when they are counted. A finding baseline keeps the number, and a finding with more than its entry accepted is new.",
+            "type": "integer",
+            "minimum": 1
+          },
           "column": {
-            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's identity.",
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: a finding about a JSON token, a whole file or a project, and a runtime finding have none. Not part of a finding's identity; a finding baseline uses it to find the declaration or element that the finding stands on.",
             "type": "integer",
             "minimum": 1
           },
@@ -311,7 +343,7 @@
             "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
-            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, gates), \"pre-existing\" (elsewhere in the file, listed but does not gate) or \"project\" (not tied to a source line, gates).",
+            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, or in a changed file and not there at the merge base; gates), \"pre-existing\" (the merge base had it too; listed but does not gate) or \"project\" (not tied to a source line, gates).",
             "type": "string",
             "enum": [
               "changed",
@@ -320,6 +352,16 @@
             ]
           }
         }
+      }
+    },
+    "truncated": {
+      "description": "MCP results only: present when lists were cut to maxFindings. `lists` names each one with its total and included length; `total` and `included` are their sums.",
+      "type": "object",
+      "required": ["total", "included", "lists"],
+      "properties": {
+        "total": { "type": "integer" },
+        "included": { "type": "integer" },
+        "lists": { "type": "object" }
       }
     },
     "findings": {
@@ -342,8 +384,13 @@
             "type": "integer",
             "minimum": 0
           },
+          "defectCount": {
+            "description": "Optional. For how many things with the defect this one finding stands, such as the selectors of a list, when they are counted. A finding baseline keeps the number, and a finding with more than its entry accepted is new.",
+            "type": "integer",
+            "minimum": 1
+          },
           "column": {
-            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's identity.",
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: a finding about a JSON token, a whole file or a project, and a runtime finding have none. Not part of a finding's identity; a finding baseline uses it to find the declaration or element that the finding stands on.",
             "type": "integer",
             "minimum": 1
           },
@@ -397,7 +444,7 @@
             "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
-            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, gates), \"pre-existing\" (elsewhere in the file, listed but does not gate) or \"project\" (not tied to a source line, gates).",
+            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, or in a changed file and not there at the merge base; gates), \"pre-existing\" (the merge base had it too; listed but does not gate) or \"project\" (not tied to a source line, gates).",
             "type": "string",
             "enum": [
               "changed",
@@ -431,7 +478,7 @@
       }
     },
     "changedLines": {
-      "description": "Present only with --changed-lines <git-ref>: findings are compared with the lines added or modified since the merge base of the ref and HEAD (working tree and untracked files included). Findings marked pre-existing are left out of the gate.",
+      "description": "Present only with --changed-lines <git-ref>: findings are compared with the changes since the merge base of the ref and HEAD (working tree and untracked files included). Findings marked pre-existing are left out of the gate.",
       "type": "object",
       "required": [
         "baseRef",

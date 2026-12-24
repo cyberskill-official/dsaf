@@ -1,0 +1,22 @@
+{
+  "$description": "The text passes 4.5:1 on every surface, so there is nothing to declare.",
+  "color": {
+    "$type": "color",
+    "text": {
+      "primary": {
+        "$value": "#111827"
+      }
+    },
+    "bg": {
+      "page": {
+        "$value": "#ffffff"
+      },
+      "warning": {
+        "$value": "#fde68a"
+      },
+      "selected": {
+        "$value": "#dbeafe"
+      }
+    }
+  }
+}

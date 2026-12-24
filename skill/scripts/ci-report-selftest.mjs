@@ -12,11 +12,14 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { MAX_FLOOR_WAIVER_DAYS, AGENT_CONFIG_DIRS, assertEnvPolicy, assertFlagsRespectLocks, isUnjudgedSkip, resolveUnanalysedMode, unanalysedGateFails, unanalysedWayOut, verdictLabel, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, programPath, ruleHeldByLock, ruleIsNewerThan, runSafeGit, splitConfigNotices, unknownConfigIdNotices, waiverEntryRejection } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
 import { canonPathSimple, decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
+import { blankCssCustomPropDeclsPreservingLines, blankStyledTemplateCustomPropsPreservingLines, canStartJsTemplateLiteral, classifyOpenMarkupEnd, cleanStyleBlockTextPreservingLines, computeJsOuterStringSpans, computeMarkupJsOuterStringSpans, endsWithGenericTaggedTemplate, extractDangerouslySetInnerHtmlExprSpans, extractImportantStyleSurfacePreservingLines, extractRealStyleBlocks, extractStyledAttrsStyleValueSpans, extractTwArbitraryBracket, findAstroFrontmatterEnd, findBalancedDelimEndSimple, findCssInJsTemplateRanges, findHardcodedColorFunctions, findLineCommentStartOnLine, findScriptCloseRaw, findStyleCloseRaw, findStyleJsxSingleLineStringSpans, findSvelteStyleDirectives, findSvgBlockRanges, isCtrlParenAt, isNonCallHelperDecl, isTokenDefinitionHeader, isTokenizedColorFn, isTokenizedTwArbitraryColor, isValidJsObjKeyPos, isWsChar, maskCssQuotedStringsInTemplatePreservingLines, maskCssQuotedStringsPreservingLines, maskCssUrlsPreservingLines, maskedCharsStr, maskMarkupProsePreservingLines, maskProseAndDocStringsPreservingLines, maskRangePreservingLines, MAX_MARKUP_NEST_DEPTH, normalizeJsCssQuoteEscapesPreservingOffsets, normalizeJsCssQuoteEscapesWithMap, offsetToLineAndColumn, scanCommentsPreservingLines, scanMarkupContexts, skipJsRegexInExpr, skipJsxElementIfAllowed, stripCommentsPreservingLines, stripCssCommentsInTemplatePreservingLines, stripRawCssCommentsPreservingLines, stripTokenBlocksPreservingLines, stripTrailingTsCastEnd, transformStyleJsxCssSpansPreservingJs, unwrapStaticJsPropKey } from "./lib/source-lexer.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { createSections } from "./sections-selftest.mjs";
+import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 
 export function runSelfTest({
   CI_REPORT_MODULE_URL,
@@ -39,84 +42,35 @@ export function runSelfTest({
   assertPathWithinRoot,
   assertWritableOutputDir,
   assertWritableOutputFile,
-  blankCssCustomPropDeclsPreservingLines,
-  blankStyledTemplateCustomPropsPreservingLines,
-  canStartJsTemplateLiteral,
   CI_REPORT_VERSION,
-  classifyOpenMarkupEnd,
-  cleanStyleBlockTextPreservingLines,
   cliErrorEnvelope,
   computeCiVerdict,
-  computeJsOuterStringSpans,
-  computeMarkupJsOuterStringSpans,
   denseOneLine,
-  endsWithGenericTaggedTemplate,
   escMdInline,
   escMdProseCell,
   exitAfterStdoutFlush,
-  extractDangerouslySetInnerHtmlExprSpans,
-  extractImportantStyleSurfacePreservingLines,
-  extractRealStyleBlocks,
-  extractStyledAttrsStyleValueSpans,
-  extractTwArbitraryBracket,
-  findAstroFrontmatterEnd,
-  findBalancedDelimEndSimple,
-  findCssInJsTemplateRanges,
-  findHardcodedColorFunctions,
-  findLineCommentStartOnLine,
-  findScriptCloseRaw,
-  findStyleCloseRaw,
-  findStyleJsxSingleLineStringSpans,
-  findSvelteStyleDirectives,
-  findSvgBlockRanges,
   formatDenseOutput,
   formatGithubAnnotations,
   formatGithubStepSummary,
   formatSarif,
   isBoilerplateReason,
-  isCtrlParenAt,
   isDirectCliEntry,
-  isNonCallHelperDecl,
-  isTokenDefinitionHeader,
-  isTokenizedColorFn,
-  isTokenizedTwArbitraryColor,
-  isValidJsObjKeyPos,
-  isWsChar,
   loadWaivers,
-  maskCssQuotedStringsInTemplatePreservingLines,
-  maskCssQuotedStringsPreservingLines,
-  maskCssUrlsPreservingLines,
-  maskedCharsStr,
-  maskMarkupProsePreservingLines,
-  maskProseAndDocStringsPreservingLines,
-  maskRangePreservingLines,
-  MAX_MARKUP_NEST_DEPTH,
-  normalizeJsCssQuoteEscapesPreservingOffsets,
-  normalizeJsCssQuoteEscapesWithMap,
-  offsetToLineAndColumn,
   parseInlineIgnores,
   parseRuleSet,
   parseWaivers,
   portableTargetPath,
   RULE_CATALOG,
   ruleGatesInProfile,
-  scanCommentsPreservingLines,
-  scanMarkupContexts,
-  skipJsRegexInExpr,
-  skipJsxElementIfAllowed,
-  stripCommentsPreservingLines,
-  stripCssCommentsInTemplatePreservingLines,
-  stripRawCssCommentsPreservingLines,
-  stripTokenBlocksPreservingLines,
-  stripTrailingTsCastEnd,
-  transformStyleJsxCssSpansPreservingJs,
-  unwrapStaticJsPropKey,
   waiverSnippetHash,
   waiverToday,
   writeValidatedOutputFile,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-cireport-test-"));
-  try {
+  process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  // Sections: every one runs even after a failure, and `--filter <id>` runs a part (sections-selftest.mjs).
+  const { section, finish } = createSections();
+  section("core", () => {
     const sampleCss = [
       "/* dsaf-ignore dsaf/no-transition-all -- cannot waive floor rule */",
       ".a { transition: all 200ms; }",
@@ -174,7 +128,20 @@ export function runSelfTest({
 
     const outSarif = join(scratch, "out.sarif");
     writeFileSync(outSarif, JSON.stringify(sarif, null, 2), "utf8");
+  });
 
+  section("git-program", () => {
+    // R14-gate-29: Windows looks for `git` in the current directory (the audited repository) first; an absolute path does not.
+    const seen = [];
+    const exists = (p) => (seen.push(p), p === "C:\\Git\\cmd\\git.exe");
+    const env = { Path: '; .;tools;\\evil;C:evil;"C:\\Program Files\\x";C:\\Git\\cmd;D:\\later' };
+    assert.equal(programPath("git", { platform: "win32", env, exists }), "C:\\Git\\cmd\\git.exe", "R14-gate-29");
+    assert.deepEqual(seen, ["C:\\Program Files\\x\\git.exe", "C:\\Git\\cmd\\git.exe"], "R14-gate-29: empty and relative PATH entries are skipped");
+    assert.equal(programPath("git", { platform: "win32", env: { PATH: "." }, exists: () => true }), null, "R14-gate-29: no git, not the one in the current directory");
+    assert.equal(programPath("git", { platform: "linux" }), "git");
+  });
+
+  section("r1", () => {
     // Round 1 regressions: url(//cdn), // matches /*, descendant dark theme selectors, JSX {/* dsaf-ignore */}, SARIF encoding
     const urlCss = ".hero { background: url(//cdn.example.com/bg.png); transition: all 200ms; }";
     assert.match(stripCommentsPreservingLines(urlCss), /url\(\/\/cdn\.example\.com/);
@@ -199,7 +166,9 @@ export function runSelfTest({
     const encSarif = formatSarif([{ file: "app/users/[id]/my page.tsx", ruleId: "custom/x", severity: "info", message: "test", line: 3 }]);
     assert.equal(encSarif.runs[0].results[0].level, "note");
     assert.equal(encSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "app/users/%5Bid%5D/my%20page.tsx");
+  });
 
+  section("r2", () => {
     // Round 2 regressions: GitHub path decoding/severity, quoted CSS braces, bare body/html, JSX apostrophe + regex backtick, leading inline waiver
     const encGh = formatGithubAnnotations([
       { file: "app/users/[id]/my page.tsx", line: 3, ruleId: "custom/x", tier: "reflex", severity: "INFO", message: "ok" },
@@ -224,7 +193,9 @@ export function runSelfTest({
     );
     assert.equal(leadRes.waived.length, 1, "Leading inline waiver must waive only line 1");
     assert.equal(leadRes.active.length, 1, "Line 2 must remain active");
+  });
 
+  section("r3", () => {
     // Round 3 regressions: JSX /> regex guard, keyword/arrow regex literal, scoped html/body token selector, mismatched comment closer
     const jsxCloseAndArrow = [
       '<input {...props} /> {/* <button className="transition-all" /> */}',
@@ -248,7 +219,9 @@ export function runSelfTest({
     assert.equal(r3Ignores[0].reason, "maps A --> B in legacy chart");
     assert.equal(r3Ignores[0].isInline, false);
     assert.equal(r3Ignores[0].targetLine, 2);
+  });
 
+  section("r4", () => {
     // Round 4 regressions: @theme static, template ${ // comment }, JSX / {page} {/* */}, count++ / total, stacked & double inline ignores
     const r4Theme = "@theme static {\n  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.12);\n  --color-brand: #1d4ed8;\n}\n.btn { color: #ff00aa; }\n";
     const r4ThemeStripped = stripTokenBlocksPreservingLines(r4Theme);
@@ -283,7 +256,9 @@ export function runSelfTest({
     assert.equal(stackedRes.active.length, 0, "Stacked and same-line multi-rule Reflex waivers must waive all 4 findings");
     assert.equal(stackedRes.waived.length, 4);
     assert.equal(stackedRes.unusedIgnores.length, 0);
+  });
 
+  section("r5", () => {
     // Round 5 regressions: HTML comment after /home, if (...) /`/ regex, plural possessive Users', comment alongside standalone dsaf-ignore
     const r5Lex = [
       '<p>Route: /home <!-- <div class="transition-all"></div> --></p>',
@@ -307,7 +282,9 @@ export function runSelfTest({
     );
     assert.equal(r5MixedRes.waived.length, 1, "Standalone dsaf-ignore sharing line with regular comment must still waive next line");
     assert.equal(r5MixedRes.unusedIgnores.length, 0);
+  });
 
+  section("r6", () => {
     // Round 6 regressions: JSX division before <Link to={`/x`}> and <a href="/docs">, evaluatedRules filtering
     const r6Jsx = [
       'export const R6 = ({ a }: { a: number }) => <div>{a} / <Link to={`/x`}>X</Link> {/* <div className="transition-all" /> */}</div>;',
@@ -330,7 +307,9 @@ export function runSelfTest({
     });
     assert.equal(evalFloorRes.unusedIgnores.length, 1, "Only unknown/typo rules must flag unused-ignore when Reflex rules are excluded via evaluatedRules");
     assert.equal(evalFloorRes.unusedIgnores[0].targetRuleId, "dsaf/no-typo-rule");
+  });
 
+  section("r7", () => {
     // Round 7 regressions: multiline quoted attributes, <!-- regex literals, // after non-whitespace, nested-paren custom prop blanker
     const r7Comments = [
       '<button className="\n px-4\n /* dsaf-ignore dsaf/off-grid-spacing -- should stay in attr? */\n">ok</button>',
@@ -355,7 +334,9 @@ export function runSelfTest({
     assert.doesNotMatch(r7Blanked, /#123456/, "Nested-paren custom prop declaration must be blanked completely");
     assert.doesNotMatch(r7Blanked, /!important/, "!important inside custom prop must be blanked");
     assert.match(r7Blanked, /#ff00aa/, "Declaration after quoted --var: string must remain intact");
+  });
 
+  section("r8", () => {
     // Round 8 regressions: JS new URL(/* c */), multiline CSS url(//...), JSX division before <a href="/img">,
     // JSX/Vue !important boolean vs string, SCSS #{} custom prop blanking, nested token rule & .card, fake ignores in strings
     const r8UrlsAndJsx = [
@@ -394,7 +375,9 @@ export function runSelfTest({
       '/* outer comment\n// dsaf-ignore dsaf/off-grid-spacing -- nested comment\n*/',
     ].join("\n");
     assert.equal(parseInlineIgnores(r8FakeIgnores).length, 0, "Fake dsaf-ignore tokens in strings, templates, attrs, and nested comments must be ignored");
+  });
 
+  section("r9", () => {
     // Round 9 regressions (R9-A2-01, R9-A2-02, R9-A2-06): base64 data: URLs with ';', JSX {/path} & `/path` attrs,
     // enclosed HTML comments between slashes, /`</g regex, data-style exclusions, Svelte style={!important}, JSX conditional style={cond ? ...}
     const r9DataUriCss = ".icon { background: url(data:image/png;base64,iVBORw0//AA); transition: all 200ms; }\n";
@@ -418,7 +401,9 @@ export function runSelfTest({
     ].join("\n");
     const r9ImpSurf = extractImportantStyleSurfacePreservingLines(r9StyleCases, false);
     assert.equal((r9ImpSurf.match(/!important\b/g) || []).length, 2, "Must ignore data-style and Svelte/JSX !important booleans while flagging real !important strings");
+  });
 
+  section("r10", () => {
     // Round 10 regressions (R10-A2-01, R10-A2-02): CSS url(//...) with commas, multiline url(\n data:...//...\n),
     // JSX arrow & expression URL props, /<!--.*?-->/` backtick regex, prose <!-- comment --> between slashes
     const r10UrlsCss = [
@@ -437,7 +422,9 @@ export function runSelfTest({
     ].join("\n");
     const r10LexerClean = stripCommentsPreservingLines(r10LexerCases);
     assert.doesNotMatch(r10LexerClean, /transition-all|w-\[100vw\]/, "JSX arrow/expr URL props, <!-- regex before backtick, and prose HTML comments between slashes must strip cleanly");
+  });
 
+  section("r11", () => {
     // Round 11 regressions (R11-A2-01, R11-A2-09, R11-A2-19, R11-A2-20):
     assert.match(
       stripCommentsPreservingLines(".hero { @apply bg-[url(//cdn.example.com/a.png)] transition-all; }"),
@@ -471,7 +458,9 @@ export function runSelfTest({
     const scssMasked = stripTokenBlocksPreservingLines(":root {\n  --bg: #fff;\n  @media (min-width: #{$bp}) {\n    --fg: #112233;\n  }\n}\n.btn { color: #ff00aa; }");
     assert.doesNotMatch(scssMasked, /#112233/, "SCSS #{$bp} interpolation inside :root @media must keep token custom prop masked");
     assert.match(scssMasked, /#ff00aa/, "Rules after :root @media #{$bp} must remain unmasked");
+  });
 
+  section("r12", () => {
     // Round 12 regressions (R12-A2-11, R12-A2-12, R12-A2-13, R12-A2-22):
     const r12Lex = stripCommentsPreservingLines(
       [
@@ -503,7 +492,9 @@ export function runSelfTest({
       ".before\\:content-\\[\\'\\*\\'\\] { --a: #fff; color: #ff00aa; }"
     );
     assert.match(r12BlankEsc, /#ff00aa/, "Escaped quotes in CSS selectors must not hide declarations in blankCssCustomPropDeclsPreservingLines");
+  });
 
+  section("r13", () => {
     // Round 13 regressions (R13-A2-07, R13-A2-08, R13-A2-09, R13-A2-19):
     const r13Lex = stripCommentsPreservingLines(
       [
@@ -524,7 +515,9 @@ export function runSelfTest({
     );
     assert.equal(r13WaiverRes.waived.length, 1, "Single-quoted 'cause...' JS string before inline waiver must preserve dsaf-ignore");
     assert.equal(r13WaiverRes.unusedIgnores.length, 0);
+  });
 
+  section("r14", () => {
     // Round 14 regression (R14-A2-01): CSS backslash-escaped quotes/backticks must not open JS/CSS string state
     const r14EscSel = stripCommentsPreservingLines(
       [
@@ -543,7 +536,9 @@ export function runSelfTest({
     );
     assert.equal(r14EscWaiverRes.waived.length, 1, "Escaped single quotes in selector must not drop trailing inline dsaf-ignore");
     assert.equal(r14EscWaiverRes.unusedIgnores.length, 0);
+  });
 
+  section("r15", () => {
     // Round 15 regressions (R15-A2-01, R15-A2-02, R15-A2-03, R15-A2-09):
     const r15Imp = extractImportantStyleSurfacePreservingLines(
       [
@@ -578,7 +573,9 @@ export function runSelfTest({
 
     const r15SupportsBlank = blankCssCustomPropDeclsPreservingLines("@supports ( --brand-primary: #ff00aa ) {\n  .card { color: #123456 !important; }\n}\n");
     assert.match(r15SupportsBlank, /#123456 !important/, "@supports ( --var: ... ) must stop at closing paren and preserve declarations inside block");
+  });
 
+  section("r16", () => {
     // Round 16 regressions (R16-A2-01, R16-A2-07, R16-A2-08, R16-A2-12, R16-A2-13):
     const r16SvgRanges = findSvgBlockRanges('<svg ref={chartRef} className="w-full" />\n<div style={{ color: "#ff00aa" }} />\n<svg viewBox="0 0 24 24"><path /></svg>');
     assert.equal(r16SvgRanges.length, 2, "Self-closing <svg /> and later <svg>...</svg> must produce 2 disjoint ranges");
@@ -604,7 +601,9 @@ export function runSelfTest({
     const r16SuppBlank = blankCssCustomPropDeclsPreservingLines("@supports (--brand-primary: #ff00aa !important) { .card { color: var(--brand); } }\n");
     assert.doesNotMatch(r16SuppBlank, /!important|#ff00aa/);
     assert.equal(isTokenDefinitionHeader("@property --brand-glow"), true);
+  });
 
+  section("r17", () => {
     // Round 17 regressions (R17-A2-C1..C6):
     // C1: regex /foo:`bar/ with const t = `ok`; must preserve comment & dsaf-ignore stripping
     const r17C1Src = [
@@ -637,7 +636,9 @@ export function runSelfTest({
     // C6: extractImportantStyleSurfacePreservingLines must handle /"/ regex before !important string literal
     const r17C6Imp = extractImportantStyleSurfacePreservingLines('export const Imp = ({ x }) => <div style={{ color: /"/.test(x) ? "red !important" : "blue" }} />;', false);
     assert.match(r17C6Imp, /red !important/, "C6 /\"/ regex in style={{}} must preserve red !important");
+  });
 
+  section("r18", () => {
     // Round 18 regressions (R18-A2-09, R18-A2-11, R18-A2-18, R18-A2-21):
     const r18Clean = stripCommentsPreservingLines(
       [
@@ -664,7 +665,9 @@ export function runSelfTest({
       );
       assert.ok(r18EmptyWaiver.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"), "Empty --*/ or -- waiver must emit rejection");
     }
+  });
 
+  section("r19", () => {
     // Round 19 regressions (R19-A2-08, R19-A2-09, R19-A2-10):
     const r19Clean = stripCommentsPreservingLines(
       [
@@ -682,7 +685,9 @@ export function runSelfTest({
     assert.doesNotMatch(r19ImpFp, /!important/, "R19 split styled template content string across ${x} must not leak !important");
     const r19ImpFn = extractImportantStyleSurfacePreservingLines('const Box = styled.div`content: "${x}"; color: red !important;`;', false);
     assert.match(r19ImpFn, /!important/, "R19 split styled template real CSS !important after content \"${x}\" must be preserved");
+  });
 
+  section("r20", () => {
     // Round 20 regressions (R20-A2-M8, R20-A2-M9):
     const r20Clean = stripCommentsPreservingLines(
       [
@@ -702,7 +707,9 @@ export function runSelfTest({
       false
     );
     assert.match(r20ImpSvelteBrace, /!important/, "R20 M8: style content '{not-svelte}' must not swallow trailing !important");
+  });
 
+  section("r21", () => {
     // Round 21 regressions (R21-A2-M2, R21-A2-M3, R21-A2-M5):
     const r21ArrowSpans = computeJsOuterStringSpans('const fn = () => `"--fake-var": "#ff00aa !important"`;\nconst q = gql<User>`\n  "--gql-var": "#112233"\n`;\n');
     assert.equal(r21ArrowSpans.length, 2, "R21 M2: arrow fn => and gql<User> generic template literals must emit outer spans");
@@ -722,7 +729,9 @@ export function runSelfTest({
     );
     assert.doesNotMatch(r21SvelteBlank, /#ff00aa|!important|#112233/, "R21 M5: Svelte style --var: {...} must blank through ';'");
     assert.match(r21SvelteBlank, /color: var\(--x\);/);
+  });
 
+  section("r22", () => {
     // Round 22 regressions (R22-A2-H2, R22-A2-M2, R22-A2-M4, R22-A2-M5, R22-A2-L4):
     // 1. Indented JSX prose backtick must not swallow trailing {/* dsaf-ignore ... */} or comments
     const r22JsxProse = [
@@ -779,7 +788,9 @@ export function runSelfTest({
     );
     assert.doesNotMatch(r22StyledSupp, /#ff00aa|!important/);
     assert.match(r22StyledSupp, /\) \{ color: #123456; \}/);
+  });
 
+  section("r23", () => {
     // 6. Round 23 regressions (#13, #14, #21, #22, #38): multiline JSX prose backtick, emoji UTF-16 offsets,
     // [data-theme-toggle] selector preservation, comparison strings in style={{}}, and strict parseArgs exit 2
     const r23Backtick = [
@@ -808,7 +819,9 @@ export function runSelfTest({
     const ciSelfPath = fileURLToPath(CI_REPORT_MODULE_URL);
     assert.equal(spawnSync(process.execPath, [ciSelfPath, "--bogus-flag-xyz"], { encoding: "utf8" }).status, 2);
     assert.equal(spawnSync(process.execPath, [ciSelfPath, "extra"], { encoding: "utf8" }).status, 2);
+  });
 
+  section("r24", () => {
     // Round 24 regressions (A2-H3 vars-only token stripping, A2-M4 Svelte |important, A3-M4 regex in JSX expr, A3-L7 90s')
     const r24DarkVarsOnly = stripTokenBlocksPreservingLines(
       ".dark {\n  --bg: #0b0e14;\n  color: #ff00aa !important;\n  padding: 13px;\n}\n@theme { --color-ink: #111111; color: #222222; }\n"
@@ -831,7 +844,9 @@ export function runSelfTest({
 
     const r24Decade = stripCommentsPreservingLines(`<p>In the 90s' scene</p>\n<!-- <div class="transition-all"></div> -->`);
     assert.doesNotMatch(r24Decade, /transition-all/, "R24 A3-L7: 90s' decade possessive must not open a single-quote string");
+  });
 
+  section("r25", () => {
     // Round 25 regressions (R25 A1/A2/A4):
     const r25StyleSrc = [
       '<script>const fake = "<style>.a { transition: all; }</style>";</script>',
@@ -854,7 +869,9 @@ export function runSelfTest({
     const r25AstroCtx = scanMarkupContexts(r25AstroSrc, { isMarkupSfc: true, braceExprs: true });
     assert.equal(r25AstroCtx.openTags.length, 1, "R25 A2-H4: HTML string in Astro frontmatter must not become an openTag");
     assert.equal(r25AstroCtx.openTags[0].tag, "button");
+  });
 
+  section("audit-r13+r26+r27", () => {
     // Audit r13: a "/" that ends an unquoted attribute value does not self-close the tag (same reading as openTagSelfCloses).
     const r13SelfClose = (src, fp) => scanMarkupContexts(src, { filePath: fp }).openTags.map((t) => `${t.tag}:${t.selfClosing}`);
     assert.deepEqual(r13SelfClose('<a href=/x/>Docs</a><a href=/y/ >Y</a><br/><img src=/a.png alt="x"/>', "page.html"), ["a:false", "a:false", "br:true", "img:true"]);
@@ -982,7 +999,9 @@ export function runSelfTest({
         rmSync(colonRepo, { recursive: true, force: true });
       }
     }
+  });
 
+  section("r28", () => {
     // Round 28 regressions (A2-H1 open-markup /* and // with balanced children and >8KB prose; A2-L1 <style> /* comment */ consistency)
     const r28BalancedSlashStar = 'export const Card = () => (\n  <div>\n    Pattern: foo/*\n    <span className="transition-all outline-none">Danger</span>\n    Pattern: bar*/\n  </div>\n);';
     assert.match(stripCommentsPreservingLines(r28BalancedSlashStar), /transition-all outline-none/, "R28 A2-H1: literal /*...*/ across child markup must stay intact");
@@ -992,14 +1011,18 @@ export function runSelfTest({
     assert.match(stripCommentsPreservingLines(r28LongOpenDiv), /outline-none/, "R28 A2-H1: >8KB open element prose must remain tracked as open markup");
     const r28StyleCommentedImp = extractImportantStyleSurfacePreservingLines("<style>\n/* color: red !important; */\n.ok { color: var(--fg); }\n</style>", false);
     assert.doesNotMatch(r28StyleCommentedImp, /!important/, "R28 A2-L1: extractImportantStyleSurfacePreservingLines must strip comments inside <style>");
+  });
 
+  section("r29", () => {
     // Round 29 (A2-H2): Svelte element with 2+ chained event modifiers must parse as valid open tag
     const r29SvelteMod = '<button on:click|preventDefault|stopPropagation={go} class="p-4 outline-none">Go</button>';
     const r29SvelteCtx = scanMarkupContexts(r29SvelteMod, { isSvelte: true });
     assert.equal(r29SvelteCtx.openTags.length, 1, "R29 A2-H2: chained Svelte event modifiers must not abort open tag parsing");
     assert.equal(r29SvelteCtx.openTags[0].attrValueSpans.length, 1);
     assert.equal(r29SvelteCtx.openTags[0].exprSpans.length, 1);
+  });
 
+  section("r30", () => {
     // Round 30 regressions (A2-H1 unified markup/brace cursor & incomplete tag handling, A2-M2 SVG in JS string, A2-M3 regex after "(" string paren, parity fixes)
     const r30FnJsxBody = [
       "export function Panel() {",
@@ -1062,7 +1085,9 @@ export function runSelfTest({
       1,
       "R30 parity: TS generic <Item>(x: Item): Item => must not pair with later <Item></Item>"
     );
+  });
 
+  section("r31", () => {
     // Round 31 regressions (A2-H1 async generic + A3-M1 parity \" in HTML/JSX attrs)
     const r31AsyncRes = scanMarkupContexts(
       'const f = async <Foo>(x: Foo): Promise<Foo> => x;\nconst C = () => cva("p-[13px]");\nexport const V = () => <Foo><span /></Foo>;'
@@ -1074,7 +1099,9 @@ export function runSelfTest({
       /#ff00aa/,
       'R31 A3-M1: data-win="\\" in JSX attribute must close at quote and not swallow rest of element'
     );
+  });
 
+  section("r32", () => {
     // Round 32 regressions (A2-H2 \" in HTML/JSX/Svelte attrs + A3-H3 interface call-sig generics + A2-M5 var() prose doc strings)
     const r32AttrHtml = '<input data-sep="\\"><video data-sep="\\" autoplay src="/x.mp4"></video>';
     const r32AttrCtx = scanMarkupContexts(r32AttrHtml, { isMarkupSfc: true });
@@ -1105,7 +1132,9 @@ export function runSelfTest({
     assert.doesNotMatch(r32ProseMasked.split("\n")[0], /--brand-primary/, "R32 A2-M5: instructional string literal with var() must be masked");
     assert.match(r32ProseMasked.split("\n")[1], /--brand-primary/, "R32 A2-M5: literal var(--brand-primary) CSS value must remain");
     assert.match(r32ProseMasked.split("\n")[2], /--brand-primary/, "R32 A2-M5: style attr var(--brand-primary) must remain");
+  });
 
+  section("r33", () => {
     // Round 33 regressions (A2-M5 multiline block/HTML dsaf-ignore + A3-L10 untyped interface call-sig generics)
     const r33CssSrc = "/*\n  dsaf-ignore dsaf/important-override -- legacy widget cascade override\n*/\n.a { color: red !important; }\n";
     const r33CssRes = applyIgnores(
@@ -1129,7 +1158,9 @@ export function runSelfTest({
     const r33UntypedSigSrc = 'interface I { <Item>(x): void; }\nexport const V = () => <Item><span>hi</span></Item>;';
     const r33UntypedSig = scanMarkupContexts(r33UntypedSigSrc);
     assert.equal(r33UntypedSig.openTags.filter((t) => t.tag === "item").length, 1, "R33 A3-L10: untyped interface call-sig <Item>(x): void; must not pair with <Item>");
+  });
 
+  section("r34", () => {
     // Round 34 (A2-M13 Astro frontmatter `\n---` in JS template/comment, A2-L14 wrapped `{ /* dsaf-ignore */ }`, A2-L15 formatSarif undefined message):
     const r34AstroSrc = [
       "---",
@@ -1175,7 +1206,9 @@ export function runSelfTest({
     const r34Sarif = formatSarif([{ ruleId: "dsaf/hardcoded-color", severity: "note", file: "" }]);
     assert.equal(typeof r34Sarif.runs[0].results[0].message.text, "string", "R34 A2-L15: formatSarif message.text must always be defined string");
     assert.ok(r34Sarif.runs[0].results[0].message.text.length > 0);
+  });
 
+  section("r36", () => {
     // Round 36 (R35-A2-H5 </script> in string literal + R35-A2-M3 JSX line comment { \n // dsaf-ignore ... \n }):
     const r36Vue1 = [
       "<script>",
@@ -1242,7 +1275,9 @@ export function runSelfTest({
     );
     assert.equal(r36InlineRes.active.length, 0, "R36: real inline CSS comment must still waive its own line");
     assert.equal(r36InlineRes.unusedIgnores.length, 0);
+  });
 
+  section("r37", () => {
     // Round 37 (R36-A2-M1 SFC <script lang="ts"> angle-bracket cast + R36-A2-M3 stacked Prettier JSX waivers):
     const r37SfcTs = [
       '<script setup lang="ts">',
@@ -1283,7 +1318,9 @@ export function runSelfTest({
     assert.equal(r37StackedRes.active.length, 0, "R37 A2-M3: both stacked Prettier JSX comments must target line 5");
     assert.equal(r37StackedRes.waived.length, 2);
     assert.equal(r37StackedRes.unusedIgnores.length, 0);
+  });
 
+  section("r38+r14-gate-4+r14-gate-2", () => {
     // Round 38 (R37-A3-L1 unified waiver boilerplate rejection parity):
     assert.equal(isBoilerplateReason("temporary fix"), true, "R38 A3-L1: 'temporary fix' must be rejected as boilerplate");
     assert.equal(isBoilerplateReason("will fix later"), true, "R38 A3-L1: 'will fix later' must be rejected as boilerplate");
@@ -1342,7 +1379,21 @@ export function runSelfTest({
       return applyCentralWaivers(findings, loadWaivers(join(d5Root, "src")), { today: "2026-06-15", ...opts });
     };
     assert.equal(loadWaivers(scratch), null, "D5: no waiver file means no waivers");
-    assert.equal(waiverToday({ SOURCE_DATE_EPOCH: "1781481600" }), "2026-06-15", "D5: SOURCE_DATE_EPOCH pins today");
+    // R14-gate-4: DSAF_* policy variables: unset and empty are fine, anything else must be valid.
+    for (const ok of [{}, { DSAF_PROFILE: "" }, { DSAF_PROFILE: "strict", DSAF_MAX_FILE_BYTES: " 0 ", DSAF_FILE_TIMEOUT_MS: "2500" }, { DSAF_MAX_FILE_BYTES: "" }]) assert.doesNotThrow(() => assertEnvPolicy(ok));
+    for (const [bad, why] of [
+      [{ DSAF_PROFILE: "STRICT" }, /Invalid DSAF_PROFILE 'STRICT'/],
+      [{ DSAF_PROFILE: "strict " }, /Invalid DSAF_PROFILE/],
+      [{ DSAF_MAX_FILE_BYTES: "1MB" }, /Invalid DSAF_MAX_FILE_BYTES '1MB'/],
+      [{ DSAF_FILE_TIMEOUT_MS: "-5" }, /Invalid DSAF_FILE_TIMEOUT_MS '-5'/],
+      [{ DSAF_RUNTIME_TIMEOUT_MS: "30m" }, /Invalid DSAF_RUNTIME_TIMEOUT_MS '30m'/],
+    ]) {
+      assert.throws(() => assertEnvPolicy(bad), why, "R14-gate-4");
+    }
+    // R14-gate-2 (was "D5: SOURCE_DATE_EPOCH pins today"): the reproducible-build variable no longer moves the waiver clock.
+    assert.equal(waiverToday({ SOURCE_DATE_EPOCH: "1781481600" }), new Date().toISOString().slice(0, 10), "R14-gate-2: SOURCE_DATE_EPOCH does not pin the waiver clock");
+    assert.equal(waiverToday({ DSAF_TEST_TODAY: "2026-06-15" }), "2026-06-15", "R14-gate-2: the test pin");
+    for (const bad of ["2026-02-30", "tomorrow", "1781481600"]) assert.throws(() => waiverToday({ DSAF_TEST_TODAY: bad }), /Invalid DSAF_TEST_TODAY/, "R14-gate-2: a bad pin is an error, not today");
 
     const d5Valid = d5Run([{ ...d5Ok, expires: "2026-07-01", ticket: "WEB-42" }], [d5Reflex, d5Other]);
     assert.deepEqual(d5Valid.active, [d5Other], "D5: the glob is matched from the directory that holds .dsaf/");
@@ -1352,6 +1403,14 @@ export function runSelfTest({
       "D5: a waived finding carries owner, expires and ticket"
     );
     assert.deepEqual(d5Valid.summary, { waived: 1, expired: 0, expiringSoon: 1 }, "D5: 2026-07-01 is within 30 days of 2026-06-15");
+
+    // R14-gate-70: an entry the gate rejects is not "expiring soon"; the count is the one of `dsaf waivers list`.
+    const d5Gate = { ...d5Ok, rule: "dsaf/a11y-image-alt", expires: "2026-07-01", approvedBy: "design-lead" };
+    const d5Soon = (entry, opts) => d5Run([entry], [d5Other], opts).summary.expiringSoon;
+    assert.equal(d5Soon(d5Gate, { allowFloorWaivers: true }), 1, "R14-gate-70: accepted");
+    assert.equal(d5Soon({ ...d5Gate, approvedBy: d5Gate.owner }, { allowFloorWaivers: true }), 0, "R14-gate-70: same approver and owner");
+    assert.equal(d5Soon(d5Gate, {}), 0, "R14-gate-70: no allowFloorWaivers");
+    assert.equal(d5Soon(d5Gate, { config: { rules: { "dsaf/a11y-image-alt": "warn" } } }), 1, "R14-gate-70: the config lowered the rule");
 
     const d5Expired = d5Run([{ ...d5Ok, expires: "2026-06-14", ticket: "WEB-42" }], [d5Reflex]);
     assert.deepEqual(d5Expired.summary, { waived: 0, expired: 1, expiringSoon: 0 });
@@ -1364,10 +1423,17 @@ export function runSelfTest({
 
     const d5FloorEntry = { ...d5Ok, rule: "dsaf/no-transition-all", approvedBy: "a11y-lead", expires: "2026-12-31" };
     assert.equal(d5Run([d5FloorEntry], [d5Floor], { allowFloorWaivers: true }).waived[0].approvedBy, "a11y-lead", "D5: approved, dated Floor exception under policy");
+    assert.equal(MAX_FLOOR_WAIVER_DAYS, 365);
+    assert.equal(d5Run([{ ...d5FloorEntry, expires: "2027-06-15" }], [d5Floor], { allowFloorWaivers: true }).waived.length, 1, "R14-gate-3: the last allowed day is accepted");
+    assert.equal(d5Run([{ ...d5Ok, expires: "9999-12-31", approvedBy: "web-platform" }], [d5Reflex]).waived.length, 1, "R14-gate-3: the cap and the second-party rule are for Floor only");
     for (const [entry, allow, why] of [
       [d5FloorEntry, false, /allowFloorWaivers/],
       [{ ...d5FloorEntry, approvedBy: undefined }, true, /no "approvedBy"/],
       [{ ...d5FloorEntry, expires: undefined }, true, /no "expires"/],
+      // R14-gate-3: a Floor exception ends within MAX_FLOOR_WAIVER_DAYS and is approved by someone other than its owner.
+      [{ ...d5FloorEntry, expires: "9999-12-31" }, true, /more than 365 days away \(latest allowed today: 2027-06-15\)/],
+      [{ ...d5FloorEntry, expires: "2027-06-16" }, true, /more than 365 days away/],
+      [{ ...d5FloorEntry, approvedBy: " Web-Platform " }, true, /"approvedBy" is the same as its "owner"/],
     ]) {
       const r = d5Run([JSON.parse(JSON.stringify(entry))], [d5Floor], { allowFloorWaivers: allow });
       assert.equal(r.waived.length, 0);
@@ -1429,7 +1495,9 @@ export function runSelfTest({
     if (trySymlink(join(scratch, "d5-outside.json"), join(d5Root, ".dsaf", "waivers.json"), "file")) {
       assert.throws(() => loadWaivers(d5Root), /not a link/);
     }
+  });
 
+  section("r39", () => {
     // Round 39 (R38-A2-M1 Svelte bracketed directive in open markup cursor + R38-A2-L3 nested &:root vars-only masking):
     const r39Svelte = [
       "<div class:[&_svg]:ring-0={ok}>",
@@ -1452,7 +1520,9 @@ export function runSelfTest({
     const r39MaskedRoot = stripTokenBlocksPreservingLines(r39NestedRoot);
     assert.doesNotMatch(r39MaskedRoot, /#222222/, "R39 A2-L3: --a inside :root &.dark must be masked");
     assert.match(r39MaskedRoot, /color: #ff00aa/, "R39 A2-L3: non-var color property inside :root &.dark must remain scannable");
+  });
 
+  section("r41+r42+r43+r44+r45+r46+r47", () => {
     // Round 41 (R40-A2-M6 symlink/.. lexical collapse prevention + R40-A2-L2 root artifact URI "." ):
     const r41Root = join(scratch, "r41-repo");
     const r41Out = join(scratch, "r41-outside");
@@ -1849,7 +1919,9 @@ export function runSelfTest({
 
     const r47EmptyMsgAnn = formatGithubAnnotations([{ file: "a.css", line: 3, ruleId: "dsaf/no-transition-all", message: "" }]);
     assert.ok(r47EmptyMsgAnn.includes("[FLOOR] ") && r47EmptyMsgAnn.trim().length > r47EmptyMsgAnn.indexOf("[FLOOR] ") + 8, "R47 A4-L5: formatGithubAnnotations must fall back to catalog shortDescription when message is empty");
+  });
 
+  section("r48", () => {
     // Round 48 regressions (A4-M1, A4-M2):
     const r48StackedSrc = [
       'export const S = ({ title }: any) => (',
@@ -1899,7 +1971,9 @@ export function runSelfTest({
     assert.equal(r48CmtCtx.openTags.some((t) => t.tag === "video"), false, "R48 A4-M2: '}' inside JSX comment must not close container and expose <video>");
     const r48MaskedRaw = maskProseAndDocStringsPreservingLines('/* <div> */ const x = "hello";', {});
     assert.match(r48MaskedRaw, /const x = /, "R48 A4-M2: maskProseAndDocStringsPreservingLines must strip raw comments before scanning JSX tags");
+  });
 
+  section("r49", () => {
     // Round 49 regressions (R49-A4-H1, R49-A4-M1, R49-A4-M2, R49-A4-L1):
     const r49ProseSrc = [
       'export function Card({ ok }: { ok: boolean }) {',
@@ -1977,7 +2051,9 @@ export function runSelfTest({
       /!important/,
       "R49 A4-L1: braced style directive with uppercase CSS variable must match case-insensitively"
     );
+  });
 
+  section("r50", () => {
     // Round 50 regressions (R50-A4-H1, R50-A4-M1, R50-A4-L1, R50-A2-M4):
     const r50VueUnclosed = '<template><style>.btn { outline: none; }</style><p>Unclosed {{ literal</p></template>\n';
     const r50VueCtx = scanMarkupContexts(r50VueUnclosed, { isMarkupSfc: true, mustacheExprs: true });
@@ -2036,7 +2112,9 @@ export function runSelfTest({
     assert.doesNotMatch(r50SxCss, /#ace/);
     assert.doesNotMatch(r50SxCss, /#cab/);
     assert.doesNotMatch(r50SxCss, /#dead00/);
+  });
 
+  section("r51", () => {
     // Round 51 regressions (R51-A4-H1..H2, R51-A4-M1..M2, R51-A4-L1..L2 + isHtmlAttrAssign parity twin):
     for (const [label, head] of [
       ["<const T>", "export const id = <const T>(x: T) => x;"],
@@ -2118,7 +2196,9 @@ export function runSelfTest({
 
     const r51GenericArrowAttr = '<Table<(r: Row) => string>\n  a="line1\n  line2" // <div className="transition-all" />\n/>\n';
     assert.doesNotMatch(stripCommentsPreservingLines(r51GenericArrowAttr), /transition-all/, "R51 A3-M3 parity: isHtmlAttrAssign must keep genericDepth on => inside generic type args");
+  });
 
+  section("r52", () => {
     // Round 52 regressions (R52-A4-H1..H3, R52-A4-M1..M3):
     const r52SingleQSrc = [
       "const html = '<b>// not comment</b>';",
@@ -2168,7 +2248,9 @@ export function runSelfTest({
     const r52HtmlSvgRanges = findSvgBlockRanges(r52HtmlSvgSrc, { isMarkupSfc: true, braceExprs: false });
     assert.equal(r52HtmlSvgRanges.length, 1);
     assert.equal(r52HtmlSvgRanges[0].end, r52HtmlSvgSrc.indexOf("<style>"), "R52 A4-M3: SVG in HTML must not treat text '{' as brace expr");
+  });
 
+  section("r53", () => {
     // Round 53 regressions (R53 #4/#6/#7/#8/#9):
     const r53CssInJsSrc = [
       "const Card = styled.div`",
@@ -2239,7 +2321,9 @@ export function runSelfTest({
     assert.doesNotMatch(r53AstroClean, /strip-fm/, "R53 #4: Astro frontmatter JS comment must be stripped");
     assert.match(r53AstroClean, /\/\/ keep-fm/, "R53 #4: Astro frontmatter string literal must be preserved");
     assert.match(r53AstroClean, /\/\/ keep-astro/, "R53 #4: Astro body prose // must be preserved");
+  });
 
+  section("r54", () => {
     // Round 54 regressions (#1/#2/#8 helpers + #10 + #11 + #14 + #15):
     const r54FlushRes = spawnSync(
       process.execPath,
@@ -2281,7 +2365,9 @@ export function runSelfTest({
     const r54ArrowCmtRegex = 'const f = () => /* c */ /"/g; // <div className="transition-all" />\n';
     assert.doesNotMatch(stripCommentsPreservingLines(r54ArrowCmtRegex), /transition-all/, "R54 #15: => /* c */ /\"/g must parse regex and strip trailing //");
     assert.equal(computeJsOuterStringSpans('function f() { return /* c */ /"a"/.test(x); }\n').length, 0, "R54 #15: return /* c */ /\"a\"/ must not emit stringSpan");
+  });
 
+  section("r55", () => {
     // Round 55 (#1, #2, #10, #11, #12, #13, #18):
     const r55ProseBraceVue = "<p>Set {a</p>\n<div :style=\"{\n  // keep\n  padding: '13px'\n}\" />\n";
     const r55VueOpts = { isMarkupSfc: true, braceExprs: false, mustacheExprs: true };
@@ -2346,7 +2432,9 @@ export function runSelfTest({
 
     const r55GenTagged = "const q = gql<User> `\n  return <div>\n`;\n// <div className=\"transition-all\" />\n";
     assert.doesNotMatch(stripCommentsPreservingLines(r55GenTagged), /transition-all/, "R55 #18: generic tagged template with space before backtick must not open JSX <div>");
+  });
 
+  section("r56", () => {
     // R56 A4-H1: PascalCase <Link>/<Input> are NOT HTML void tags
     const r56Link = '<Link href="/x">/* text <div className="transition-all" /> */</Link>\n';
     assert.match(stripCommentsPreservingLines(r56Link), /transition-all/, "R56 A4-H1: PascalCase <Link> must push onto JSX stack");
@@ -2382,7 +2470,9 @@ export function runSelfTest({
     assert.equal(isTokenizedTwArbitraryColor("bg-[hsl(var(--primary))]"), true);
     assert.equal(isTokenizedTwArbitraryColor("text-[color-mix(in_srgb,var(--a),transparent)]"), true);
     assert.equal(isTokenizedTwArbitraryColor("bg-[#ff00aa]"), false);
+  });
 
+  section("r57", () => {
     // R57 (A4-L2, A3-H2 parity, A4-M2, A4-H3, A4-M1, A4-L1, A3-H1, A4-M5, A4-M4, A4-M3, A4-H2):
     {
       // A4-L2: CSS Nesting dark/theme modifiers inside :root keep vars-only mode
@@ -2464,7 +2554,9 @@ export function runSelfTest({
       const bareSarif = formatSarif(bareFindings, { toolVersion: CI_REPORT_VERSION });
       assert.equal(bareSarif.runs[0].results[0].ruleId, "dsaf/no-outline-none-naked", "R57 A4-H2: resolveCatalogRule must normalize bare catalog ruleId");
     }
+  });
 
+  section("r58", () => {
     // R58 (A4-H ? inside TS generic attr, A4-M scheme/proto comment stripping in JS vs HTML/CSS, A4-L single-line JSX block validation, styled<Props> parity):
     {
       const r58GenericSrc = [
@@ -2547,7 +2639,9 @@ export function runSelfTest({
       assert.equal((extractImportantStyleSurfacePreservingLines(r58StyledSrc, false).match(/!important/g) || []).length, 4, "R58 A3-L parity: styled<Props> forms must all extract !important");
       assert.equal((extractImportantStyleSurfacePreservingLines(r58StyledSrc, false).match(/#[0-9a-f]{6}/gi) || []).length, 4, "R58 A3-L parity: styled<Props> forms must all extract colors");
     }
+  });
 
+  section("r59", () => {
     // R59 #1 (fullCtx lookahead for <Tag>(...)), #2 (styled["div"]), #7 (partial-var color-mix/light-dark):
     {
       const r59P = 'export const A = () => <p>(note) // <span className="transition-all" /></p>;\n';
@@ -2920,7 +3014,9 @@ export function runSelfTest({
         "R64 #14: TypeScript extends keyword immediately before single quote must treat string literally"
       );
     }
+  });
 
+  section("r65", () => {
     // Round 65 (#6 computed static prop keys, #16 template CSS block comments across quotes/interpolations, #17 template ignore directives)
     {
       assert.equal(unwrapStaticJsPropKey('["text-red-500"]'), "text-red-500", "R65 #6: bracketed string key");
@@ -3977,7 +4073,9 @@ export function runSelfTest({
         0
       );
     }
+  });
 
+  section("r89", () => {
     // Round 89 regressions: relative color(from ...) and nested color functions inside rejected outer calls
     {
       const r89Rel = findHardcodedColorFunctions(".btn { background: color(from rgb(255, 0, 128) srgb r g b / 0.5); }");
@@ -3999,7 +4097,9 @@ export function runSelfTest({
 
       assert.equal(findHardcodedColorFunctions("color(from user)").length, 0);
     }
+  });
 
+  section("r91", () => {
     // Round 91 A3-M3 (var(--token, rgb(...)) / color-mix(...) fallback parity) & A4-M1 (Svelte quoted style/class {...} JS comments)
     {
       assert.equal(isTokenizedTwArbitraryColor("bg-[var(--c,rgb(255,0,0))]"), true);
@@ -4273,7 +4373,9 @@ export function runSelfTest({
       assert.match(r101CrlfStrip, /"#ff00aa"/, "R101 A4-M3: string after CRLF continuation must stay intact");
       assert.equal(scanMarkupContexts(r101CrlfStripSrc, { filePath: "a.ts" }).jsStringSpans.length, 2, "R101 A4-M3: scanMarkupContexts must keep 2 clean JS string spans across CRLF continuation");
     }
+  });
 
+  section("r102", () => {
     // R102 regression tests (Area 4 A4-H1..A4-L3 + sister CRLF continuations)
     {
       const crlfCont = "\\" + "\r\n";
@@ -4325,7 +4427,9 @@ export function runSelfTest({
       assert.equal(r102AstroStyles.length, 1, "R102 sister: Astro frontmatter CRLF continuation must not close frontmatter early");
       assert.equal(r102AstroStyles[0].text, ".b{color:#ff00aa}", "R102 sister: real Astro <style> after frontmatter must be extracted cleanly");
     }
+  });
 
+  section("r103", () => {
     // R103 regression tests (Area 4 A4-H1..A4-M3)
     {
       const r103GenArrow = 'export const f = <Foo>(\n  a = x! // note `tick`\n  / fn(`a / g`)\n) => a;\nconst z = <svg><path /></svg>;';
@@ -4380,7 +4484,9 @@ export function runSelfTest({
         "R103 A4-M2: multiline <style> closing on url(https://...) line must still parse following <template>"
       );
     }
+  });
 
+  section("r104", () => {
     // R104 regression tests (Area 4 A4-M1..A4-M5, A4-L1..A4-L2)
     {
       const crlf = "\\" + "\r\n";
@@ -4440,7 +4546,9 @@ export function runSelfTest({
       assert.doesNotMatch(r104AstroPathOut, /strip-fm/, "R104 A4-L2: .astro filePath must still strip frontmatter comments");
       assert.match(r104AstroPathOut, /https:\/\/example\.com \/\/ keep-body/, "R104 A4-L2: .astro filePath without isMarkupSfc must preserve template body prose");
     }
+  });
 
+  section("r105", () => {
     // R105 regression tests (Area 4 A4-H1, A4-H2, A4-M1, A4-L1)
     {
       // A4-H1: hasCloseTagInSameScope must ignore </T> inside JS comments
@@ -4491,7 +4599,9 @@ export function runSelfTest({
       const r105Blanked = blankStyledTemplateCustomPropsPreservingLines(r105TplEsc, null, { filePath: "A.tsx" });
       assert.doesNotMatch(r105Blanked, /#ff00aa/, `R105 A4-L1: escaped \\${"${"} inside CSS block comment must still close comment and blank --tok: ${r105Blanked}`);
     }
+  });
 
+  section("r106", () => {
     // R106 regression tests (Area 4 A4-M1, A4-M2, A4-L1)
     {
       // A4-M1: scanCommentsPreservingLines must remain O(N) on long whitespace runs
@@ -4499,7 +4609,7 @@ export function runSelfTest({
       const wsOut = stripCommentsPreservingLines(" ".repeat(16000), { filePath: "a.ts" });
       const wsMs = performance.now() - tWs;
       assert.equal(wsOut.length, 16000, "R106 A4-M1: whitespace length must be preserved");
-      assert.ok(wsMs < 200, `R106 A4-M1: whitespace scan must be linear (< 200ms), took ${wsMs.toFixed(1)}ms`);
+      assert.ok(wsMs < budgetMs(200), `R106 A4-M1: whitespace scan must be linear (< 200ms), took ${wsMs.toFixed(1)}ms`);
 
       // C4: window slicing, the recent-results cache, the ASCII whitespace test and the bounded `//` search match the plain versions
       {
@@ -4577,7 +4687,7 @@ export function runSelfTest({
       const tRec = performance.now();
       scanMarkupContexts("<T>(x)=>".repeat(24) + "</T>", { filePath: "a.tsx" });
       const recMs = performance.now() - tRec;
-      assert.ok(recMs < 200, `R106 A4-M2: repeated <T>(x)=> scan must not blow up (< 200ms), took ${recMs.toFixed(1)}ms`);
+      assert.ok(recMs < budgetMs(200), `R106 A4-M2: repeated <T>(x)=> scan must not blow up (< 200ms), took ${recMs.toFixed(1)}ms`);
 
       // A4-L1: <script lang="tsx"> inside SFC must report inCodeContext() === true
       const r106Sfc1 = "<script lang=\"tsx\">\nfoo()\n'90s \\\n  // keep'; const secret = '#123456';\n</script>";
@@ -4587,7 +4697,9 @@ export function runSelfTest({
         "<script lang=\"tsx\">\nfoo()\n'90s \\\n  retro /* dsaf-ignore dsaf/hardcoded-color -- approved brand override inside string literal */';\n</script>";
       assert.deepEqual(parseInlineIgnores(r106Sfc2, { filePath: "A.vue" }), [], "R106 A4-L1: waiver inside <script lang=\"tsx\"> multiline string must be ignored");
     }
+  });
 
+  section("r107", () => {
     // R107 regression tests (Area 4 A4-1 unquoted SFC attrs & A4-2 generic <Comp<T>> JSX in isTsNonNullBang)
     {
       // A4-1: // and /* in HTML/Vue/Svelte/Astro unquoted attribute values must stay intact
@@ -4664,7 +4776,9 @@ export function runSelfTest({
         assert.equal(ig[0].targetLine, 3, `R107 A4-2 (${label}): expected targetLine=3`);
       }
     }
+  });
 
+  section("r108", () => {
     // R108 regression tests (Area 4: JS regex { in cbBrace, .astro inference, and Floor severity clamping)
     {
       const r108RegexMultiline = 'const re = /{ `foo/;\n// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\nconst c = "#fff";\n';
@@ -4729,7 +4843,9 @@ export function runSelfTest({
         assert.match(line, /\[FLOOR\]/, `R108 A4-3: GitHub Floor annotation must include [FLOOR] (${line})`);
       }
     }
+  });
 
+  section("r109", () => {
     // R109 regression tests (Area 4: HTML-attr slash regex gating + literal backslash in scanSimpleJsxTagEnd attrs)
     {
       const r109RegexIgSrc =
@@ -4789,7 +4905,9 @@ export function runSelfTest({
       assert.ok(r109Tags.includes("svg") && r109Tags.includes("path"), `R109 A4-2: expected svg & path tags, got ${r109Tags}`);
       assert.equal(findSvgBlockRanges(r109BsSvgSrc, { filePath: "A.tsx" }).length, 1, "R109 A4-2: trailing <svg> must be preserved");
     }
+  });
 
+  section("r116", () => {
     // R116 regression tests (Area 4/Area 3 shared: Stylis // line comments & // dsaf-ignore in CSS templates and <style jsx>)
     {
       const r116TplOut = stripCssCommentsInTemplatePreservingLines(
@@ -4859,7 +4977,9 @@ export function runSelfTest({
         "R116: // dsaf-ignore directives inside styled and <style jsx> must target next CSS line"
       );
     }
+  });
 
+  section("r117", () => {
     // R117 regression tests (Area 4: generic comments, unified tpl/JSX stack in findLineCommentStartOnLine, comments in isInsideOpenMarkupChildren)
     {
       const r117Gen = 'const Title = styled.h1<Props /* ) */>`color: "#112233";`;\n';
@@ -4913,7 +5033,9 @@ export function runSelfTest({
       const r117InChild = "const el = <div>hello `world`</div>;\n";
       assert.equal(canStartJsTemplateLiteral(r117InChild, r117InChild.indexOf("`")), false, "R117 neg: backtick inside open JSX children must return false");
     }
+  });
 
+  section("r119", () => {
     // R119 regression tests (Area 4: bounded-rewind template parity in findLineCommentStartOnLine & same-line close tags in hasCloseTagInSameScope)
     {
       const pad4k = "const p = 1;\n".repeat(360);
@@ -4954,7 +5076,9 @@ export function runSelfTest({
       const f2Ignore = 'export const V = () => <p>(x: number) => /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside jsx prose */ item // ok</p>;\n';
       assert.deepEqual(parseInlineIgnores(f2Ignore, { filePath: "V.tsx" }), [], "R119 2c: spoofed dsaf-ignore inside JSX prose must be rejected");
     }
+  });
 
+  section("r120", () => {
     {
       // R120 regression tests (Area 4: generic JSX tag in scanSimpleJsxTagEnd + JS regex skipping in hasCloseTagInSameScope)
       const r120Brace = [
@@ -5021,7 +5145,9 @@ export function runSelfTest({
       const r120NegSlash = "export const V = () => <p>(x: number) => /a</p> / b;\n";
       assert.equal(scanMarkupContexts(r120NegSlash, { filePath: "V.tsx" }).openTags.length, 1, "R120 neg: <p>(x: number) => /a</p> / b must still open <p>");
     }
+  });
 
+  section("r122", () => {
     {
       // R122 regression tests (Area 4: multiline JSX rewind + opening-tag comments + forward tsNonNull tracking in findLineCommentStartOnLine)
       const r122Src1 = [
@@ -5113,7 +5239,9 @@ export function runSelfTest({
         "R122 5: ASI newline before logical !/foo/ regex must still strip trailing line comment"
       );
     }
+  });
 
+  section("r123", () => {
     {
       // R123 regression tests (Area 4: isTsNonNullBang >8192 window, stripTrailingTsCastEnd binary/comments, multiline JSX attr quotes)
       const cond450 = Array.from({ length: 450 }, (_, i) => `  flag_${i}_long_name`).join(" &&\n");
@@ -5208,7 +5336,9 @@ export function runSelfTest({
         "R123 F4: multiline JSX attr before <Comp />"
       );
     }
+  });
 
+  section("r124", () => {
     {
       // R124 regression tests (Area 4: non-SFC/expr <script> regex reset, transformStyleJsx cleaned comparison, evalBangAt block comments)
       const r124Src1 = "export const Page = () => (\n  <div>\n    <script>/a\"/.test(x); // strip me</script>\n  </div>\n);\n";
@@ -5284,7 +5414,9 @@ export function runSelfTest({
       const b3Dot = 'if ((obj. /* c */ return /* c */ ! / 1) / 2) ! /"a/;';
       assert.equal(skipJsRegexInExpr(b3Dot, b3Dot.indexOf('/"a'), "!", 0), b3Dot.indexOf(";"), "R124 F3: evalBangAt dot keyword");
     }
+  });
 
+  section("r125", () => {
     // Round 125 regressions
     {
       // Finding 1: TS const/in/out modifier generics with quoted, braced, and template defaults
@@ -5410,7 +5542,9 @@ export function runSelfTest({
         assert.equal(canStartJsTemplateLiteral(neg, neg.indexOf("`")), false, `R125 F2C neg: ${neg.replace(/\n/g, "\\n")}`);
       }
     }
+  });
 
+  section("r126", () => {
     // Round 126 regressions
     {
       // Bug 1 [HIGH]: eliminate mutual recursion RangeError across parseMarkupOpenTagCore / skipJsRegexInExpr / findLineCommentStartOnLine / findBalancedDelimEndSimple
@@ -5436,7 +5570,7 @@ export function runSelfTest({
         const attr60 = "const x = (" + "<a b={".repeat(60) + "1" + "}/>".repeat(60) + ");";
         const attr60Start = Date.now();
         assert.equal(scanMarkupContexts(stripCommentsPreservingLines(attr60, { filePath: "A.tsx" }), { filePath: "A.tsx" }).openTags.length, 60, "C1: 60 nested JSX attribute expressions scan");
-        assert.ok(Date.now() - attr60Start < 5000, "C1: nested JSX attribute expressions must scan in polynomial time");
+        assert.ok(Date.now() - attr60Start < budgetMs(5000), "C1: nested JSX attribute expressions must scan in polynomial time");
         const deepAttr = "<a b={".repeat(300) + "1" + "}/>".repeat(300);
         assert.throws(() => findBalancedDelimEndSimple(`(${deepAttr})`, 0, "(", ")", true), { code: "DSAF_TOO_DEEP" }, "C1: nested JSX attribute expressions stop at the limit");
       }
@@ -5506,7 +5640,9 @@ export function runSelfTest({
         "R126 B4 neg3: trailing expr after quoted string must stay intact"
       );
     }
+  });
 
+  section("r127", () => {
     // Round 127 regressions
     {
       // Bug 1 [MEDIUM]: PascalCase <Style> / <Script> JSX components enter markup mode in isTsNonNullBang & isHtmlAttrAssign
@@ -5559,7 +5695,9 @@ export function runSelfTest({
         "R127 B2 div: division / after ! spanning newline must not invert string quotes"
       );
     }
+  });
 
+  section("r128", () => {
     // Round 128 regressions
     {
       // Bug 1 [HIGH]: nested JSX open tag inside JSX prop expression preserves multiline attr quotes
@@ -5636,7 +5774,9 @@ export function runSelfTest({
       assert.equal(extractTwArbitraryBracket("before:content-['a\\'\\]b']"), "'a\\'\\]b'", "R128 B5c: escaped quote and bracket");
       assert.equal(extractTwArbitraryBracket("[&[data-x='a]b']]:bg-[#ff00aa]"), "#ff00aa", "R128 B5d: variant selector with quoted ] before color");
     }
+  });
 
+  section("r129", () => {
     // Round 129 regressions
     {
       // Finding 1 [MEDIUM]: findBlockCommentOpenBack tracks JSX markup & attrs so <span>/*</span> does not hijack /* real */
@@ -5688,7 +5828,9 @@ export function runSelfTest({
       const r10NegJsx = "const a = <div>x</div>`a`;";
       assert.equal(endsWithGenericTaggedTemplate(r10NegJsx, r10NegJsx.indexOf("`a`")), false, "R129 r10f: <div>x</div>`a` stays non-generic");
     }
+  });
 
+  section("r130", () => {
     {
       // Round 130 regressions:
       // Finding 1 [MEDIUM]: findBlockCommentOpenBack tracks postfix ! / ++ / --, keyword-tight '...', and newlines
@@ -5745,7 +5887,9 @@ export function runSelfTest({
       const r130AttrAssign = "function f(){ return'a=\"<div\"'; }\nconst x = 1; /* strip-r130 */";
       assert.doesNotMatch(stripCommentsPreservingLines(r130AttrAssign, { filePath: "a.tsx" }), /strip-r130/, "R130 attrAssign: return'a=\"<div\"' strips trailing comment");
     }
+  });
 
+  section("r131", () => {
     {
       // Round 131 regressions: chained TypeScript non-null assertions (x!! / ...) in isTsNonNullBang and helpers
       const tsLine = 'const a = x!! / 2 + "/ "; // dsaf-ignore dsaf/hardcoded-color -- valid token fallback\nconst c = "#ff00aa";\n';
@@ -5804,7 +5948,9 @@ export function runSelfTest({
       assert.equal(unwrapStaticJsPropKey('["color"!!]'), "color", "R131: unwrapStaticJsPropKey strips chained !!");
       assert.equal(unwrapStaticJsPropKey("['x' /* c */ !!]"), "x", "R131: unwrapStaticJsPropKey strips comment-separated ! !");
     }
+  });
 
+  section("r132", () => {
     {
       // Round 132 regressions:
       // Finding 1 [HIGH]: cooked JS-template escapes inside/outside CSS strings (\\n, \\\n", etc.)
@@ -5938,7 +6084,9 @@ export function runSelfTest({
         "R132 b3-tsx: JSX self-closing template preserved"
       );
     }
+  });
 
+  section("r133", () => {
     {
       // Round 133 regressions:
       // Finding 1 [MEDIUM]: scoped CSS/style directives must not waive across empty blank lines
@@ -6578,7 +6726,9 @@ export function runSelfTest({
         "R137 f2 neg: real HTML comment waiver still parsed in .html"
       );
     }
+  });
 
+  section("r139", () => {
     // Round 139: interpolated unquoted url(...) // across template scanners & chunked CSS masker, R79 anti-spoof, PascalCase <Svg>
     {
       // 1a/1b: blankStyledTemplateCustomPropsPreservingLines outer & inner --var loops with url(...${x}//...)
@@ -6723,7 +6873,9 @@ export function runSelfTest({
         "R139 f3 neg: HTML <SVG> remains case-insensitive"
       );
     }
+  });
 
+  section("r146", () => {
     // Round 146: tier normalization parity across formatSarif/formatGithubAnnotations, flag-like --out rejection, and markup-aware isValidJsObjKeyPos
     {
       const r146Findings = [
@@ -6768,7 +6920,9 @@ export function runSelfTest({
       const tsxFake = '<p>Users\' guide, "--fake": "#222"</p>';
       assert.equal(isValidJsObjKeyPos(tsxFake, tsxFake.indexOf('"--fake"'), { isJsx: true, braceExprs: true }), false);
     }
+  });
 
+  section("r149", () => {
     // Round 149: unclosed /* inside <style> clamped at </style> in findStyleCloseRaw & scanCommentsPreservingLines
     {
       const unclosedHtml = "<style>\n.bad { color: #ff00aa !important; }\n/* unclosed\n</style>\n<div style=\"color: #123456\">ok</div>\n";
@@ -6795,7 +6949,9 @@ export function runSelfTest({
       assert.equal(blksClosed.length, 1);
       assert.match(blksClosed[0].text, /\.card/, "R149 closed /* </style> */ must still include full block content");
     }
+  });
 
+  section("r153", () => {
     // Round 153: unspaced #hex inside isTokenizedColorFn
     {
       assert.equal(isTokenizedColorFn("color-mix(in srgb, var(--a), 50%#ff0000)"), false);
@@ -6803,7 +6959,9 @@ export function runSelfTest({
       assert.equal(isTokenizedColorFn("light-dark(var(--a)#ff0000, var(--b))"), false);
       assert.equal(isTokenizedColorFn("color-mix(in srgb, var(--a), 50% var(--b))"), true);
     }
+  });
 
+  section("r156", () => {
     // Round 156: JS hex/unicode escapes in CSS-in-JS helpers + applyIgnores numeric string line coercion
     {
       const escSample = 'color: \\u0023ff00aa; width: 100\\x76w; margin: 0 \\u0021important; content: \\u0022#112233\\u0022;';
@@ -6846,7 +7004,9 @@ export function runSelfTest({
       assert.equal(strLineRes.active.length, 0, "R156 applyIgnores must coerce string line '2' for standalone line-1 ignore");
       assert.equal(strLineRes.waived.length, 1);
     }
+  });
 
+  section("r159", () => {
     // Round 159: Windows file-drive URIs must preserve drive path & file URI on POSIX hosts
     {
       const winFileUri = "file:" + "///C:/repo/my%20file.css";
@@ -6864,7 +7024,9 @@ export function runSelfTest({
       const annWin = formatGithubAnnotations(winFindings, { repoRoot: "/tmp/posix-ws" });
       assert.equal(annWin, "::error file=C%3A/repo/my file.css,line=4,title=dsaf/no-outline-none-naked::[FLOOR] Naked outline none");
     }
+  });
 
+  section("r160", () => {
     // Round 160: isolated <style jsx> scope, ${...} escape masking, transformStyleJsxCssSpansPreservingJs rawStarts/rawEnds, JS-escaped inline ignore, UNC file URI
     {
       const jsxBlks = extractRealStyleBlocks(
@@ -6907,7 +7069,9 @@ export function runSelfTest({
       const annUnc = formatGithubAnnotations(uncFindings, { repoRoot: "/tmp/posix-ws" });
       assert.equal(annUnc, "::error file=//server/share/my file.css,line=9,title=dsaf/no-outline-none-naked::[FLOOR] Naked outline none");
     }
+  });
 
+  section("wave-1", () => {
     // Wave 1 RULE_CATALOG parity & tier enforcement checks
     {
       assert.equal(CI_REPORT_VERSION, DSAF_VERSION);
@@ -6975,7 +7139,9 @@ export function runSelfTest({
       assert.equal(v10Sarif.runs[0].results.find((r) => r.ruleId === "dsaf/design-md-incomplete")?.level, "note");
       assert.equal(v10Sarif.runs[0].results.find((r) => r.ruleId === "dsaf/token-syntax-contrast")?.level, "error");
     }
+  });
 
+  section("wave-2", () => {
     // Wave 2 RULE_CATALOG parity & tier enforcement checks
     {
       const v11Expected = [
@@ -7033,7 +7199,9 @@ export function runSelfTest({
       assert.equal(v11Sarif.runs[0].results.find((r) => r.ruleId === "dsaf/runtime-disabled-hover")?.level, "error");
       assert.equal(v11Sarif.runs[0].results.find((r) => r.ruleId === "dsaf/multipage-inconsistency")?.level, "warning");
     }
+  });
 
+  section("wave-3", () => {
     // Wave 3 RULE_CATALOG parity & tier enforcement checks
     {
       const v12Expected = [
@@ -7068,7 +7236,9 @@ export function runSelfTest({
       assert.equal(v12Sarif.runs[0].results.find((r) => r.ruleId === "dsaf/waiver-receipt-drift")?.level, "warning");
       assert.equal(v12Sarif.runs[0].results.find((r) => r.ruleId === "dsaf/new-drift-finding")?.level, "warning");
     }
+  });
 
+  section("wave-4", () => {
     // v0.17.0 Wave 4: formatDenseOutput lossless compression checks
     {
       const densePayload = {
@@ -7155,7 +7325,9 @@ export function runSelfTest({
       const denseWithCatHelp = formatDenseOutput(densePayload, { includeCatalogHelp: true });
       assert.ok(denseWithCatHelp.includes(RULE_CATALOG["dsaf/hardcoded-color"].help), "Missing opt-in catalog fallback help");
     }
+  });
 
+  section("wave-5", () => {
     // Wave 5: RULE_CATALOG additions & CI Honesty Verdict
     {
       const w5Expected = [
@@ -7596,8 +7768,85 @@ export function runSelfTest({
       assert.equal(protV.softSkipOnProtected, true);
       assert.equal(protV.exitCode, 1);
       assert.match(formatGithubStepSummary(protV), /soft_skip forbidden on protected branch/);
+      // R14-gate-5: files left unanalysed. Default: a supported file skipped for size or content fails the gate; other
+      // skips and zero files pass with a heading that is not PASS. true: any skip or zero files fails. false: none does.
+      const unjudged = cov({ skippedCount: 2, unjudgedCount: 1, skipped: [{ path: "a.sass", reason: "unsupported-extension" }, { path: "b.tsx", reason: "too-large (9 bytes > 1)" }] });
+      const benign = cov({ skippedCount: 1, skipped: [{ path: "a.sass", reason: "unsupported-extension" }] });
+      const none = cov({ analysed: 0 });
+      const row = (files, failOnUnanalysed) => {
+        const v = computeCiVerdict({ files, failOnUnanalysed });
+        return [v.status, v.exitCode, verdictLabel(v), v.unanalysedPolicy];
+      };
+      assert.deepEqual(row(unjudged, undefined), ["partial", 1, "FAIL", "default"], "R14-gate-5: skipped for size or content fails by default");
+      assert.deepEqual(row(unjudged, false), ["partial", 0, "PARTIAL", "off"], "R14-gate-5: the opt-out passes, and does not say PASS");
+      assert.deepEqual(row(unjudged, true), ["partial", 1, "FAIL", "strict"]);
+      assert.deepEqual(row(benign, undefined), ["partial", 0, "PARTIAL", "default"], "R14-gate-5: an unsupported extension stays benign");
+      assert.deepEqual(row(benign, true), ["partial", 1, "FAIL", "strict"]);
+      assert.deepEqual(row(none, undefined), ["no_files", 0, "NO FILES", "default"], "R14-gate-5: zero files is exit 0 but never PASS");
+      assert.deepEqual(row(none, true), ["no_files", 1, "FAIL", "strict"]);
+      assert.deepEqual(row(cov(), undefined), ["success", 0, "PASS", "default"]);
+      assert.deepEqual(row(cov({ failedCount: 1 }), false), ["incomplete", 3, "INCOMPLETE", "off"], "R14-gate-5: the opt-out does not cover a failed file");
+      assert.equal(computeCiVerdict({ files: unjudged }).files.unjudged, 1);
+      assert.equal("unjudged" in computeCiVerdict({ files: benign }).files, false);
+      assert.deepEqual(computeCiVerdict({ files: unjudged }).gateFailures, ["unanalysed-files"], "R14-gate-5: the failed gate is named");
+      assert.deepEqual([computeCiVerdict({ files: unjudged, floorCount: 1 })].map((v) => [v.status, v.gateFailures]), [["hard_fail", ["unanalysed-files"]]], "R14-gate-5: also next to a blocking finding (a baseline may hide that one)");
+      assert.deepEqual([computeCiVerdict({ files: unjudged, skippedChecks: ["runtime"] })].map((v) => [v.status, v.exitCode]), [["partial", 1]], "R14-gate-5: --allow-soft-skip does not cover unjudged files");
+      assert.equal(verdictLabel(computeCiVerdict({ files: cov() }), false), "FAIL", "the run's own result counts");
+      assert.deepEqual(["too-large (9 bytes > 1)", "binary-content", "unsupported-extension", "dsaf-output", "symlink-outside-target", ""].map(isUnjudgedSkip), [true, true, false, false, false, false]);
+      assert.deepEqual([unanalysedGateFails(null, true), unanalysedGateFails(unjudged, undefined), unanalysedGateFails(benign, undefined), unanalysedGateFails(unjudged, false)], [false, true, false, false]);
+      assert.match(unanalysedWayOut(unjudged, undefined).join("\n"), /raise --max-file-size.*"ignores".*--no-fail-on-unanalysed \("failOnUnanalysed": false\)/, "R14-gate-5: the message names the ways out");
+      assert.doesNotMatch(unanalysedWayOut(cov({ skippedCount: 1, unjudgedCount: 1, skipped: [{ path: "b", reason: "binary-content" }] })).join("\n"), /max-file-size/, "a size limit is no way out for binary content");
+      assert.deepEqual(unanalysedWayOut(unjudged, false), []);
+      assert.match(unanalysedWayOut(cov({ failedCount: 1, failed: [{ path: "x.tsx", reason: "timeout (> 10000 ms)" }] })).join("\n"), /DSAF_FILE_TIMEOUT_MS.*"ignores"/);
+      assert.deepEqual([{}, { files: benign }].map((o) => computeCiVerdict({ ...o, floorCount: 1, runtimeIncomplete: true })).map((v) => [v.status, v.exitCode, v.passed, v.coverageStatus]), [["incomplete", 3, false, undefined], ["incomplete", 3, false, "incomplete"]], "R14-gate-16: a page that was not analysed comes before the findings");
+      // R14-release-14: a locked rule is judged as under strict without a pin (the table of ways is in audit-pipeline-selftest.mjs).
+      const anchor = { ruleId: "dsaf/a11y-anchor-is-valid", tier: "floor" };
+      const best = { ruleId: "axe/region", engine: "axe", tier: "reflex", tags: ["best-practice"] };
+      const tiersIn = (config) => applyGateProfile([anchor, best], "wcag22-aa", { ruleSet: "1.0", config }).map((f) => f.tier);
+      assert.deepEqual([tiersIn(null), tiersIn({ locked: [anchor.ruleId] }), tiersIn({ locked: [best.ruleId] })], [["finish", "reflex"], ["floor", "reflex"], ["finish", "floor"]]);
+      assert.deepEqual([{ rules: { [anchor.ruleId]: "warn" } }, { rules: { [anchor.ruleId]: "error" } }].map((c) => ruleHeldByLock(anchor.ruleId, { ...c, locked: [anchor.ruleId] })), [false, true], "R14-release-14: the locked config's own level counts");
+      assert.deepEqual(["toString", "constructor"].map((id) => ruleHeldByLock(id, { locked: [id], rules: {} })), [true, true]);
+      const entry = { rule: anchor.ruleId, owner: "a", reason: "r" };
+      const judged = (locked) => waiverEntryRejection(entry, { profile: "wcag22-aa", config: { locked, rules: {} }, today: "2026-01-01" });
+      assert.deepEqual([judged([]) === "", judged([anchor.ruleId]) !== ""], [true, true], "R14-release-14: a waiver is judged at the tier the lock keeps");
+      const timedOut = cov({ failedCount: 1, failed: [{ path: "x.tsx", reason: "timeout (> 10000 ms)" }], skippedCount: 1, unjudgedCount: 1, skipped: [{ path: "a", reason: "too-large (9 bytes > 1)" }] });
+      assert.deepEqual([computeCiVerdict({ files: timedOut }).exitCode, computeCiVerdict({ files: timedOut, floorCount: 1 }).exitCode], [3, 1]);
+      assert.doesNotMatch(unanalysedWayOut(timedOut).join("\n"), /exit \d/, "R14-release-13: the exit code depends on the rest of the run, so the text names none");
+      const lockedOn = { failOnUnanalysed: true, locked: ["failOnUnanalysed"], path: "dsaf.config.json" };
+      assert.deepEqual([resolveUnanalysedMode(undefined, null), resolveUnanalysedMode(null, { failOnUnanalysed: false }), resolveUnanalysedMode(true, { failOnUnanalysed: false }), resolveUnanalysedMode(undefined, lockedOn), resolveUnanalysedMode(true, lockedOn)], [undefined, false, true, true, true]);
+      assert.throws(() => assertFlagsRespectLocks(lockedOn, { failOnUnanalysed: false }, "cli"), /--no-fail-on-unanalysed conflicts with "failOnUnanalysed": true, locked by dsaf\.config\.json/);
+      assert.throws(() => assertFlagsRespectLocks({ locked: ["failOnUnanalysed"] }, { failOnUnanalysed: false }), /"failOnUnanalysed": unset, locked by/, "R14-gate-5: a locked default cannot be switched off");
+      // R14-gate-15: the one lock check, with the words of the CLI, the API and the MCP server.
+      const locked = { profile: "design-system", ruleSet: "2026.12", maxFileSize: 5000, gateVendored: false, locked: ["profile", "ruleSet", "maxFileSize", "gateVendored"], path: "c.json" };
+      const conflict = (cfg, asked, via) => {
+        try {
+          assertFlagsRespectLocks(cfg, asked, via);
+          return null;
+        } catch (err) {
+          return err.message;
+        }
+      };
+      for (const [cfg, asked, via, message] of [
+        [locked, { profile: "strict" }, "cli", '--profile strict conflicts with "profile": "design-system", locked by c.json'],
+        [locked, { ruleSet: [2026, 11] }, "cli", '--rule-set 2026.11 conflicts with "ruleSet": "2026.12", locked by c.json'],
+        [locked, { maxFileSize: 9 }, "cli", '--max-file-size 9 conflicts with "maxFileSize": 5000, locked by c.json'],
+        [locked, { gateVendored: true }, "cli", '--gate-vendored conflicts with "gateVendored": false, locked by c.json'],
+        [locked, { maxFileBytes: 9, maxFileSize: 5000 }, "api", "maxFileSize '9' conflicts with \"maxFileSize\": 5000, locked by c.json"],
+        [locked, { gateVendored: true }, "mcp", "'gateVendored' true conflicts with \"gateVendored\": false, locked by c.json"],
+        [locked, { profile: "design-system", ruleSet: "2026.12", maxFileSize: 5000, gateVendored: false }, "cli", null],
+        [locked, { profile: undefined, ruleSet: null, maxFileSize: null, gateVendored: undefined }, "cli", null],
+        [{ locked: ["profile", "gateVendored"], lockedBy: "org.json" }, { profile: "strict" }, "api", "profile 'strict' conflicts with \"profile\": \"unset\", locked by org.json"],
+        [{ locked: ["gateVendored"] }, { gateVendored: true }, "cli", '--gate-vendored conflicts with "gateVendored": unset, locked by config'],
+        [{ ...locked, locked: [] }, { profile: "strict", maxFileSize: 9 }, "cli", null],
+        [null, { profile: "strict" }, "cli", null],
+      ]) assert.equal(conflict(cfg, asked, via), message, "R14-gate-15");
+      assert.match(formatGithubStepSummary(computeCiVerdict({ files: benign })), /PARTIAL \(some files in scope were not analysed\)/, "R14-gate-5: a partial run is not a hard_fail badge");
+      assert.match(formatGithubStepSummary(computeCiVerdict({ files: none })), /NO FILES \(no file was analysed\)/);
+      assert.match(formatGithubStepSummary(computeCiVerdict({ files: cov({ failedCount: 1 }) })), /INCOMPLETE/);
     }
+  });
 
+  section("wave-6", () => {
     // Wave 6: Forensic Browser 2.0 RULE_CATALOG parity & tier checks (76 -> 86 rules)
     {
       const w6Expected = [
@@ -7621,7 +7870,9 @@ export function runSelfTest({
       // floors only move up, or down together with an intended removal (scripts/generate-rule-docs.mjs --allow-rule-removal).
       assertCatalogFloor(RULE_CATALOG);
     }
+  });
 
+  section("wave-7", () => {
     // Wave 7: Mode S Enterprise, Motion Recipe, 5-Way Parity & llms.txt RULE_CATALOG checks (86 -> 95 rules)
     {
       const w7Expected = [
@@ -7641,7 +7892,9 @@ export function runSelfTest({
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
     }
+  });
 
+  section("wave-8", () => {
     // Wave 8: WCAG 1.4.10 400% Reflow & Shadow DOM ::part() RULE_CATALOG checks (95 -> 97 rules)
     {
       const w8Expected = [
@@ -7654,7 +7907,9 @@ export function runSelfTest({
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
     }
+  });
 
+  section("wave-9", () => {
     // Wave 9: Runtime table headers & 26 static HTML/JSX a11y RULE_CATALOG checks (97 -> 124 rules)
     {
       const w9Expected = [
@@ -7692,7 +7947,9 @@ export function runSelfTest({
         assert.equal(RULE_CATALOG[id].defaultLevel, "error", `Level mismatch for ${id}`);
       }
     }
+  });
 
+  section("audit-1", () => {
     // Audit round 1 regressions: applyIgnores honours profile/config rules, applyGateProfile accepts string ruleSet,
     // escMdInline/escMdCell/escMdProseCell escape control chars & Markdown injection, formatDenseOutput deduplicates & reads waivers.findings.
     {
@@ -7987,12 +8244,12 @@ export function runSelfTest({
       ]) {
         const t0 = performance.now();
         stripCommentsPreservingLines(srcTxt, { filePath: ext });
-        assert.ok(performance.now() - t0 < 2500, `R15-SEC-H1: 2k-attr ${ext} stripCommentsPreservingLines must finish in <2500ms`);
+        assert.ok(performance.now() - t0 < budgetMs(2500), `R15-SEC-H1: 2k-attr ${ext} stripCommentsPreservingLines must finish in <2500ms`);
       }
       const attr16k = `<div ${'a="1" '.repeat(16000)}/>`;
       const tCtx0 = performance.now();
       const ctx16k = scanMarkupContexts(attr16k, { filePath: "Test.html" });
-      assert.ok(performance.now() - tCtx0 < 2500, "R15-SEC-H1: 16k-attr scanMarkupContexts must finish in <2500ms");
+      assert.ok(performance.now() - tCtx0 < budgetMs(2500), "R15-SEC-H1: 16k-attr scanMarkupContexts must finish in <2500ms");
       assert.equal(ctx16k.openTags.length, 1);
 
       // R16-ENG-H1 + R16-SEC-H3 + R16-ENG-M1 + R16-SEC-M2 + R16-SEC-M6 regressions & perf bounds
@@ -8003,18 +8260,18 @@ export function runSelfTest({
       const bang2k = "const f = () => " + "(a)! / 2 + ".repeat(2000) + "1;\n";
       const tBang = performance.now();
       stripCommentsPreservingLines(bang2k, { filePath: "Bang2k.tsx" });
-      assert.ok(performance.now() - tBang < 2500, "R16-SEC-H3: 2k (a)! / 2 must finish in <2500ms");
+      assert.ok(performance.now() - tBang < budgetMs(2500), "R16-SEC-H3: 2k (a)! / 2 must finish in <2500ms");
 
       const gen2k = "export const g = " + "<T>(x: T) => x;\n".repeat(2000);
       const tGen = performance.now();
       const gen2kCtx = scanMarkupContexts(gen2k, { filePath: "Gen2k.tsx" });
-      assert.ok(performance.now() - tGen < 2500, "R16-SEC-H3: 2k <T>(x: T) => x must finish in <2500ms");
+      assert.ok(performance.now() - tGen < budgetMs(2500), "R16-SEC-H3: 2k <T>(x: T) => x must finish in <2500ms");
       assert.equal(gen2kCtx.openTags.length, 0);
 
       const nestedExpr2k = `<div prop={${"<span ".repeat(1)}${"data-a='1' ".repeat(2000)}/>}/>`;
       const tExpr2k = performance.now();
       stripCommentsPreservingLines(nestedExpr2k, { filePath: "Expr2k.tsx" });
-      assert.ok(performance.now() - tExpr2k < 2500, "R16-SEC-H3/M1: 2k attrs inside JSX attr expr must finish in <2500ms");
+      assert.ok(performance.now() - tExpr2k < budgetMs(2500), "R16-SEC-H3/M1: 2k attrs inside JSX attr expr must finish in <2500ms");
 
       const deepUnclosed = "<a b={".repeat(60) + "'1'";
       assert.deepEqual(classifyOpenMarkupEnd(deepUnclosed), { inChildren: false, inOpenTagAttr: false }, "R16-SEC-H3: depth>=32 classifyOpenMarkupEnd bounded");
@@ -8025,29 +8282,35 @@ export function runSelfTest({
       extractImportantStyleSurfacePreservingLines(styleBig, false, { filePath: "BigStyle.vue", markupCtx: surfCtx });
       maskProseAndDocStringsPreservingLines(styleBig, { filePath: "BigStyle.vue", markupCtx: surfCtx });
       computeMarkupJsOuterStringSpans(styleBig, { filePath: "BigStyle.vue", isMarkupSfc: true }, surfCtx);
-      assert.ok(performance.now() - tSurf < 2500, "R16-SEC-M2: surface/mask/span helpers on 3k-attr tag must finish in <2500ms");
+      assert.ok(performance.now() - tSurf < budgetMs(2500), "R16-SEC-M2: surface/mask/span helpers on 3k-attr tag must finish in <2500ms");
 
       assert.equal(denseOneLine("hi\u001b[31m\u009b!"), "hi\\x1b[31m\\x9b!", "R16-SEC-M6: denseOneLine escapes ANSI and C1");
       assert.equal(denseOneLine({ msg: "ok\u007f\u009b" }), '{"msg":"ok\\x7f\\x9b"}', "R16-SEC-M6: denseOneLine escapes DEL/C1 inside objects");
       assert.equal(denseOneLine("tab\there"), "tab\there", "R16-SEC-M6: denseOneLine preserves clean tabs");
+      // R14-agent-9: a "|" in a file name stays inside its own field.
+      const pathWithPipe = "src/floor|dsaf|fake|evil.css";
+      const pathDense = formatDenseOutput({ target: pathWithPipe, findings: [{ ruleId: "motion/transition-all", file: pathWithPipe, line: 3, message: "x" }], waived: [{ ruleId: "motion/transition-all", file: pathWithPipe, line: 4, waiverReason: "y" }] }).split("\n");
+      assert.match(pathDense[0], /\|target=src\/floor\\x7cdsaf\\x7cfake\\x7cevil\.css$/);
+      for (const l of pathDense.slice(1).filter(Boolean)) assert.match(l, /\|src\/floor\\x7cdsaf\\x7cfake\\x7cevil\.css:[34]\|/, `R14-agent-9: ${l}`);
+      assert.equal(pathDense.filter((l) => l.includes("evil.css:")).length, 2);
 
       // R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE & stripTokenBlocksPreservingLines stay linear on repeated .dark/[data-theme]
       const badSel = "html" + ".dark".repeat(40_000) + "! { color: #fff; }";
       const tSel0 = performance.now();
       assert.equal(isTokenDefinitionHeader("html" + ".dark".repeat(40_000) + "!"), false);
       stripTokenBlocksPreservingLines(badSel);
-      assert.ok(performance.now() - tSel0 < 2500, "R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE must run in linear time");
+      assert.ok(performance.now() - tSel0 < budgetMs(2500), "R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE must run in linear time");
 
       // R17-SEC-H3: hasCloseTagInSameScope stays bounded/linear on repeated <A>()=>1 before </A> and distinct closed tags
       const repGenWithClose = "const f = <A>()=>1;\n".repeat(2000) + "</A>";
       const tRep0 = performance.now();
       scanMarkupContexts(repGenWithClose, { filePath: "RepGenClose.tsx" });
-      assert.ok(performance.now() - tRep0 < 2500, "R17-SEC-H3: 2k <A>()=>1 + trailing </A> must finish in <2500ms");
+      assert.ok(performance.now() - tRep0 < budgetMs(2500), "R17-SEC-H3: 2k <A>()=>1 + trailing </A> must finish in <2500ms");
 
       const repDistinct = Array.from({ length: 2000 }, (_, i) => `const f${i} = <T${i}>()=>1; </T${i}>`).join("\n");
       const tDist0 = performance.now();
       scanMarkupContexts(repDistinct, { filePath: "RepDistinct.tsx" });
-      assert.ok(performance.now() - tDist0 < 2500, "R17-SEC-H3: 2k distinct <Ti>()=>1 </Ti> must finish in <2500ms");
+      assert.ok(performance.now() - tDist0 < budgetMs(2500), "R17-SEC-H3: 2k distinct <Ti>()=>1 </Ti> must finish in <2500ms");
 
       // R17-SEC-M1: CSS-in-JS span lookups stay fast with 4k openTags + 4k styled templates
       const cssInJsBig = '<div a="1" />'.repeat(4000) + " const x = styled.div`color:red`;".repeat(4000);
@@ -8056,19 +8319,19 @@ export function runSelfTest({
       const tplRanges = findCssInJsTemplateRanges(cssInJsBig, bigMarkupCtx, { filePath: "BigCssInJs.tsx" });
       assert.equal(tplRanges.length, 4000);
       blankStyledTemplateCustomPropsPreservingLines(cssInJsBig, bigMarkupCtx, { filePath: "BigCssInJs.tsx" });
-      assert.ok(performance.now() - tCssInJs0 < 2500, "R17-SEC-M1: 4k tags + 4k styled templates must finish in <2500ms");
+      assert.ok(performance.now() - tCssInJs0 < budgetMs(2500), "R17-SEC-M1: 4k tags + 4k styled templates must finish in <2500ms");
 
       // R18-SEC-H1 + R18-SEC-H2 + R18-ENG-M3 regressions
       const attrsNested = "(".repeat(16_000) + "() => (" + "(".repeat(16_000) + '{ style: { color: "#112233" } }' + ")".repeat(16_000) + ")" + ")".repeat(16_000);
       const tAttr0 = performance.now();
       const attrSpans = extractStyledAttrsStyleValueSpans(attrsNested, 0, attrsNested.length);
-      assert.ok(performance.now() - tAttr0 < 2500, "R18-SEC-H1: 16k nested parens in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tAttr0 < budgetMs(2500), "R18-SEC-H1: 16k nested parens in extractStyledAttrsStyleValueSpans must finish in <2500ms");
       assert.equal(attrSpans.length, 1);
 
       const unclosedGen = "<T>(\n".repeat(8000);
       const tUnclosed0 = performance.now();
       scanMarkupContexts(unclosedGen, { filePath: "UnclosedGen.tsx" });
-      assert.ok(performance.now() - tUnclosed0 < 2500, "R18-SEC-H2: 8k unclosed <T>( must finish in <2500ms");
+      assert.ok(performance.now() - tUnclosed0 < budgetMs(2500), "R18-SEC-H2: 8k unclosed <T>( must finish in <2500ms");
 
       const malOffRes = applyIgnores(
         [],
@@ -8090,23 +8353,23 @@ export function runSelfTest({
         ") as any".repeat(4000);
       const tCastAttrs = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(castInterleavedAttrs, 0, castInterleavedAttrs.length).length, 1);
-      assert.ok(performance.now() - tCastAttrs < 2500, "R19-SEC-H2: 4k interleaved (...) as any in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tCastAttrs < budgetMs(2500), "R19-SEC-H2: 4k interleaved (...) as any in extractStyledAttrsStyleValueSpans must finish in <2500ms");
 
       const castPropKey = "[" + "(".repeat(4000) + '"color"' + ") as any".repeat(4000) + "]";
       const tPropKey = performance.now();
       assert.equal(unwrapStaticJsPropKey(castPropKey), "color", "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must unwrap to color");
-      assert.ok(performance.now() - tPropKey < 2500, "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must finish in <2500ms");
+      assert.ok(performance.now() - tPropKey < budgetMs(2500), "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must finish in <2500ms");
 
       const unclosedJsxAttrs = "(0" + ",<a>".repeat(4000) + ")";
       const tUnclosedJsx = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(unclosedJsxAttrs, 0, unclosedJsxAttrs.length).length, 0);
-      assert.ok(performance.now() - tUnclosedJsx < 2500, "R19-SEC-M1: 4k unclosed ,<a> in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tUnclosedJsx < budgetMs(2500), "R19-SEC-M1: 4k unclosed ,<a> in extractStyledAttrsStyleValueSpans must finish in <2500ms");
 
       // R20-SEC-M2: 5k-arm ternary chain in extractStyledAttrsStyleValueSpans without RangeError
       const ternaryAttrs5k = "a ? {} : ".repeat(5000) + "{ style: { color: '#ff00aa' } }";
       const tTernAttrs = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(ternaryAttrs5k, 0, ternaryAttrs5k.length).length, 1);
-      assert.ok(performance.now() - tTernAttrs < 2500, "R20-SEC-M2: 5k ternary arms in extractStyledAttrsStyleValueSpans must finish in <2500ms");
+      assert.ok(performance.now() - tTernAttrs < budgetMs(2500), "R20-SEC-M2: 5k ternary arms in extractStyledAttrsStyleValueSpans must finish in <2500ms");
 
       // R20-ENG-M1 + R20-ENG-L1: applyIgnores stamps post-profile/ruleSet tier on waived entries and respects off rules for waiver meta
       const r20WaiveWcag = applyIgnores(
@@ -8159,7 +8422,7 @@ export function runSelfTest({
       const tParseIg0 = performance.now();
       const parsed2500 = parseInlineIgnores(jsx2500, { filePath: "ManyJsx.tsx" });
       assert.equal(parsed2500.length, 1);
-      assert.ok(performance.now() - tParseIg0 < 2500, "R21-SEC-M2: 2.5k JSX comment containers must parse in <2500ms");
+      assert.ok(performance.now() - tParseIg0 < budgetMs(2500), "R21-SEC-M2: 2.5k JSX comment containers must parse in <2500ms");
 
       const deepStyleJsx = `<div style={${"`${".repeat(80)}1${"}`".repeat(80)}} />{/* dsaf-ignore dsaf/off-grid-spacing -- bounded */}\n`;
       assert.equal(parseInlineIgnores(deepStyleJsx, { filePath: "DeepStyle.tsx" }).length, 1, "R21-SEC-M1: deep nested template style expr does not overflow");
@@ -8236,7 +8499,7 @@ export function runSelfTest({
       const r23JsDirs = parseInlineIgnores(r23JsStacked, { filePath: "R23JsStack.tsx" });
       const r23SingleDirs = parseInlineIgnores(r23SingleLine, { filePath: "R23Line.tsx" });
       const r23VueDirs = parseInlineIgnores(r23CssStacked, { filePath: "R23Scope.vue" });
-      assert.ok(performance.now() - tR23Parse < 5000, "R23-SEC-M1: 4x 8k container parseInlineIgnores must finish in <5000ms");
+      assert.ok(performance.now() - tR23Parse < budgetMs(5000), "R23-SEC-M1: 4x 8k container parseInlineIgnores must finish in <5000ms");
       assert.equal(r23JsxDirs[0]?.targetLine, 8004, "R23-SEC-M1: stacked JSX ignores must point to <span /> line");
       assert.equal(r23JsDirs[0]?.targetLine, 8001, "R23-SEC-M1: stacked JS comments must point to const line");
       assert.equal(r23SingleDirs.length, 8000, "R23-SEC-M1: single-line 8k JSX containers must all parse");
@@ -8254,11 +8517,13 @@ export function runSelfTest({
       const tR24Scoped = performance.now();
       const r24CssDirs = parseInlineIgnores(r24SingleCss, { filePath: "R24Css.tsx" });
       const r24StyleDirs = parseInlineIgnores(r24SingleStyle, { filePath: "R24Style.tsx" });
-      assert.ok(performance.now() - tR24Scoped < 2500, "R24-SEC-M1: single-line scoped css`` (8k) + style='' (4k) must finish in <2500ms");
+      assert.ok(performance.now() - tR24Scoped < budgetMs(2500), "R24-SEC-M1: single-line scoped css`` (8k) + style='' (4k) must finish in <2500ms");
       assert.equal(r24CssDirs.length, 8000, "R24-SEC-M1: single-line css`` 8k directives must all parse");
       assert.equal(r24StyleDirs.length, 4000, "R24-SEC-M1: single-line style='' 4k directives must all parse");
     }
+  });
 
+  section("git-isolation", () => {
     {
       // Issue 8: git runs inside a directory DSAF did not write. Nothing the repository's own config sets may run.
       const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
@@ -8327,7 +8592,9 @@ export function runSelfTest({
         }
       }
     }
+  });
 
+  section("output-dirs", () => {
     {
       // Issue 9: output directories coding agents load instructions or settings from.
       const ad = join(scratch, "agent-dirs");
@@ -8364,18 +8631,94 @@ export function runSelfTest({
       assert.equal(agentConfigDirIn(join(ad, "repo/.github/reports")), ".github", "a .github inside another repository stays configuration");
       if (process.platform === "win32") assert.equal(agentConfigDirIn(join(ad, "repo/.claude. /rules")), ".claude. ", "Windows drops trailing dots and spaces");
     }
+  });
 
+  // R14-release-16: a name in "locked" or "rules" that matches nothing is named on stderr, once per run; nothing else changes.
+  section("config-id-notices", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-config-notice-")));
+    try {
+      const put = (rel, value) => (mkdirSync(dirname(join(root, rel)), { recursive: true }), writeFileSync(join(root, rel), typeof value === "string" ? value : JSON.stringify(value)));
+      const org = join(root, "org", "dsaf.config.json");
+      const own = join(root, "dsaf.config.json");
+      const said = (parent, child = {}) => {
+        put("org/dsaf.config.json", parent);
+        put("dsaf.config.json", { extends: "./org", ...child });
+        return unknownConfigIdNotices(loadConfig(root)).map((l) => l.replace("dsaf: config notice: ", "").replace(org, "ORG").replace(own, "OWN"));
+      };
+      const line = (file, key, name, near) => `${file}: "${key}" names "${name}", which is no known rule${key === "locked" ? " or key that can be locked" : ""} and has no effect${near ? `; did you mean "${near}"?` : ""}`;
+      const customRules = [{ id: "acme/no-old", message: "m", level: "warn", declaration: { property: "margin-left" } }];
+      for (const [name, near] of [
+        ["dsaf/a11y-imgae-alt", "dsaf/a11y-image-alt"], // typo
+        ["DSAF/A11y-Image-Alt", "dsaf/a11y-image-alt"], // case
+        ["a11y-image-alt", "dsaf/a11y-image-alt"], // prefix
+        ["Axe/region", "axe/region"],
+        ["acme/no-odl", "acme/no-old"],
+        ["acme/something-else", null],
+      ]) {
+        assert.deepEqual(said({ customRules, locked: [name] }), [line("ORG", "locked", name, near)], `R14-release-16: locked ${name}`);
+        assert.deepEqual(said({ customRules }, { rules: { [name]: "off" } }), [line("OWN", "rules", name, near)], `R14-release-16: rules ${name}`);
+      }
+      assert.deepEqual(said({ locked: ["includeDemos"] }), [line("ORG", "locked", "includeDemos", null)], "R14-release-16: a key that cannot be locked");
+      assert.deepEqual(said({ locked: ["profil"] }), [line("ORG", "locked", "profil", "profile")]);
+      assert.deepEqual(said({}, { rules: { profile: "off" } }), [line("OWN", "rules", "profile", null)], "R14-release-16: a config key is no rule");
+      assert.deepEqual(
+        said(
+          { customRules, rules: { "acme/no-old": "error" }, locked: ["profile", "customRules", "ignores", "acme/no-old", "dsaf/a11y-image-alt", "axe/not-known-here"] },
+          { rules: { "acme/no-old": "error", "dsaf/no-100vw": "off", "axe/region": "warn" }, locked: ["acme/no-old"] }
+        ),
+        [],
+        "R14-release-16: a correct config, with a custom rule of the parent and axe ids, says nothing"
+      );
+      assert.deepEqual(unknownConfigIdNotices(null), []);
+      assert.deepEqual(splitConfigNotices("a\ndsaf: config notice: x\nb\n"), [["dsaf: config notice: x"], "a\nb"]);
+
+      // Every command that loads the config: one line, with the same stdout and exit code as without the name.
+      const dir = join(root, "app");
+      put("app/a.html", '<img src="a.png">\n');
+      put("app/b.css", ".a { color: #f00; }\n");
+      put("app/.dsaf/waivers.json", { waivers: [] });
+      const here = dirname(fileURLToPath(CI_REPORT_MODULE_URL));
+      const run = (rules, [script, ...args], input) => {
+        put("app/dsaf.config.json", { rules });
+        const res = spawnSync(process.execPath, [join(here, script), ...args], { cwd: dir, encoding: "utf8", input, env: { ...process.env, DSAF_OFFLINE: "1", SOURCE_DATE_EPOCH: "1700000000" } });
+        return { out: [res.status, res.stdout.replace(/"hash": ?"[0-9a-f]+"/g, "HASH")], notices: res.stderr.split("\n").filter((l) => l.startsWith("dsaf: config notice: ")).length };
+      };
+      const payload = JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Write", cwd: dir, tool_input: { file_path: join(dir, "a.html") } });
+      for (const [args, input, sameOut = true] of [
+        [["audit-pipeline.mjs", dir, "--json", "--jobs", "2"]],
+        [["dsaf-hook.mjs", "check", dir, "--json"]],
+        [["dsaf-hook.mjs", "stdin"], payload],
+        [["audit-tokens.mjs", dir, "--json"]],
+        [["audit-adoption.mjs", dir, "--json"]],
+        [["fix-floor.mjs", dir, "--dry-run"]],
+        [["waivers.mjs", "list", dir, "--json"]],
+        [["audit-diff.mjs", "write", dir, "--out", join(dir, "bl.json")]],
+        [["config.mjs", dir], undefined, false], // prints the config itself
+        [["doctor.mjs", dir, "--json"], undefined, false], // times and policy lines
+      ]) {
+        const [clean, typo] = [run({ "dsaf/no-100vw": "warn" }, args, input), run({ "dsaf/no-100vw": "warn", "dsaf/no-100wv": "warn" }, args, input)];
+        assert.deepEqual([clean.notices, typo.notices], [0, 1], `R14-release-16: ${args.slice(0, 2).join(" ")}`);
+        assert.deepEqual(sameOut ? typo.out : typo.out[0], sameOut ? clean.out : clean.out[0], `R14-release-16: ${args[0]} stdout and exit code`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  section("locks-and-sarif", () => {
     // C-12 / C-13 / C-14 / C-29: lock propagation, uppercase ruleIds, data: URI encoding, col/empty-code/ERR_INVALID_ARG_VALUE
     {
-      // C-12: locked customRules holds custom/* findings in vendored and story/example files
+      // C-12, R14-release-15: locked customRules holds the findings of the config's custom rules, of any namespace, in
+      // vendored and story/example files.
+      const lockedCustom = { locked: ["customRules"], customRules: [{ id: "custom/no-ml" }, { id: "acme/no-ml" }] };
+      assert.deepEqual(["acme/no-ml", "acme/other", "dsaf/no-ml"].map((ruleId) => vendoredHeldByLock({ ruleId, tier: "reflex" }, { marker: "marker" }, lockedCustom)), [true, false, false]);
       assert.equal(
-        vendoredHeldByLock({ ruleId: "custom/no-ml", tier: "reflex" }, { marker: "marker" }, { locked: ["customRules"] }),
+        vendoredHeldByLock({ ruleId: "custom/no-ml", tier: "reflex" }, { marker: "marker" }, lockedCustom),
         true,
         "C-12: vendoredHeldByLock must enforce locked: ['customRules']"
       );
       const fkCustomRes = applyFileKindDemotion(
         [{ ruleId: "custom/no-ml", tier: "reflex", severity: "warning", file: "Button.stories.tsx", line: 1 }],
-        { config: { locked: ["customRules"] } }
+        { config: lockedCustom }
       );
       assert.equal(fkCustomRes.heldByLock, 1, "C-12: fileKindHeldByLock must enforce locked: ['customRules']");
       assert.equal(fkCustomRes.findings[0].tier, "reflex");
@@ -8415,7 +8758,9 @@ export function runSelfTest({
       const nulErr = Object.assign(new TypeError("The argument 'path' must be a string or Uint8Array without null bytes"), { code: "ERR_INVALID_ARG_VALUE" });
       assert.equal(errorExitCode(nulErr), 2, "C-29: ERR_INVALID_ARG_VALUE maps to exit 2");
     }
+  });
 
+  section("audit-2", () => {
     // Round 2 regressions (C2-06, C2-07, C2-08, C2-21, S2-02, #97 maskCssUrlsPreservingLines)
     {
       // C2-06: runSafeGit strips --textconv/--ext-diff and submodule filters on diff-files and diff-index
@@ -8539,16 +8884,16 @@ export function runSelfTest({
       // #97: maskCssUrlsPreservingLines stays O(N) linear on repeated unclosed url(
       const tUrl0 = performance.now();
       maskCssUrlsPreservingLines("url(".repeat(15_000));
-      assert.ok(performance.now() - tUrl0 < 1000, "#97: unclosed url( must scan in linear time (<1000ms)");
+      assert.ok(performance.now() - tUrl0 < budgetMs(1000), "#97: unclosed url( must scan in linear time (<1000ms)");
 
       // C3-01: scanCommentsPreservingLinesCore stays O(N) on unclosed url( / unclosed ${ interpolation
       const tC301a = performance.now();
       assert.deepEqual(parseInlineIgnores("url(".repeat(10_000), { filePath: "a.css" }), [], "C3-01: repeated unclosed url( emits no waivers");
-      assert.ok(performance.now() - tC301a < 5000, "C3-01: 10k unclosed url( must scan in linear time (<5000ms)");
+      assert.ok(performance.now() - tC301a < budgetMs(5000), "C3-01: 10k unclosed url( must scan in linear time (<5000ms)");
 
       const tC301b = performance.now();
       assert.deepEqual(parseInlineIgnores("(url(${".repeat(5_000), { filePath: "a.scss" }), [], "C3-01: repeated unclosed url(${ emits no waivers");
-      assert.ok(performance.now() - tC301b < 5000, "C3-01: 5k unclosed url(${ must scan in linear time (<5000ms)");
+      assert.ok(performance.now() - tC301b < budgetMs(5000), "C3-01: 5k unclosed url(${ must scan in linear time (<5000ms)");
 
       const tC301c = performance.now();
       assert.deepEqual(
@@ -8556,7 +8901,7 @@ export function runSelfTest({
         [],
         "C3-01: nested balanced ${} without closing ) must scan in linear time"
       );
-      assert.ok(performance.now() - tC301c < 5000, "C3-01: 5k balanced url(${...} without ) must scan in linear time (<5000ms)");
+      assert.ok(performance.now() - tC301c < budgetMs(5000), "C3-01: 5k balanced url(${...} without ) must scan in linear time (<5000ms)");
 
       assert.equal(
         parseInlineIgnores(
@@ -8711,7 +9056,7 @@ export function runSelfTest({
         const strippedPerf = stripCssCommentsInTemplatePreservingLines(perfHtmlCmtInput);
         const blankedPerf1 = blankStyledTemplateCustomPropsPreservingLines(perfHtmlCmtInput);
         const elapsed1 = Date.now() - t0;
-        assert.equal(elapsed1 <= 5000, true, `C6-02/S6-01: nested styled(\`\${ + unclosed <!-- took ${elapsed1}ms (> 5000ms)`);
+        assert.equal(elapsed1 <= budgetMs(5000), true, `C6-02/S6-01: nested styled(\`\${ + unclosed <!-- took ${elapsed1}ms (> 5000ms)`);
         assert.equal(strippedPerf, perfHtmlCmtInput);
         assert.equal(blankedPerf1, perfHtmlCmtInput);
 
@@ -8720,7 +9065,7 @@ export function runSelfTest({
         const blankedPerf2 = blankStyledTemplateCustomPropsPreservingLines(perfDivInput);
         const strippedPerf2 = stripCssCommentsInTemplatePreservingLines(perfDivInput);
         const elapsed2 = Date.now() - t1;
-        assert.equal(elapsed2 <= 5000, true, `C6-02/S6-02: nested styled(\`\${ + unclosed <div> took ${elapsed2}ms (> 5000ms)`);
+        assert.equal(elapsed2 <= budgetMs(5000), true, `C6-02/S6-02: nested styled(\`\${ + unclosed <div> took ${elapsed2}ms (> 5000ms)`);
         assert.equal(blankedPerf2, perfDivInput);
         assert.equal(strippedPerf2, perfDivInput);
 
@@ -8735,7 +9080,7 @@ export function runSelfTest({
         const tImp0 = Date.now();
         const perfImpOut = extractImportantStyleSurfacePreservingLines(perfImpInput, false, { filePath: "a.tsx" });
         const elapsedImp = Date.now() - tImp0;
-        assert.equal(elapsedImp < 5000, true, `C7-01: 8000x unclosed styled.div\`\${ took ${elapsedImp}ms (>= 5000ms)`);
+        assert.equal(elapsedImp < budgetMs(5000), true, `C7-01: 8000x unclosed styled.div\`\${ took ${elapsedImp}ms (>= 5000ms)`);
         assert.doesNotMatch(perfImpOut, /!important/, "C7-01: comment // !important before 8000x unclosed styled.div`${ must remain stripped");
 
         const nestedAfterUnclosed = 'const A = styled.div`${unclosed;\nconst B = styled.div`color: red !important;`;';
@@ -8830,30 +9175,13 @@ export function runSelfTest({
 
       // C12-01: O(N) memoized regex body scan across skipJsRegexInExpr, scanCommentsPreservingLinesCore, extractRealStyleBlocks, and findBalancedDelimEndSimple
       {
-        const c1201Plain4k = "a = /[ ".repeat(4000);
-        const c1201Plain16k = "a = /[ ".repeat(16000);
         const c1201Style8k = `<style data-x={${"a = /[ ".repeat(8000)}}></style>\n`;
         const c1201UnclosedStyle8k = `<style data-x={${"a = /[ ".repeat(8000)}`;
 
-        // Best of three runs on distinct inputs (a leading-space prefix defeats the memo cache), so one GC pause or
-        // JIT warm-up on a loaded CI runner cannot fail the scaling ratio. A quadratic scan still fails it by far.
-        const c1201Best = (body) => {
-          let best = Infinity;
-          for (let i = 0; i < 3; i++) {
-            const src = " ".repeat(i) + body;
-            const t0 = performance.now();
-            assert.equal(stripCommentsPreservingLines(src, { filePath: "c1201.js" }), src);
-            best = Math.min(best, performance.now() - t0);
-          }
-          return best;
-        };
-        const tPlain4k = c1201Best(c1201Plain4k);
-        const tPlain16k = c1201Best(c1201Plain16k);
-        assert.ok(tPlain16k < 2500, `C12-01: 16k plain .js unclosed /[ must finish in <2500ms, got ${tPlain16k.toFixed(1)}ms`);
-        assert.ok(
-          tPlain16k < 8 * Math.max(tPlain4k, 10),
-          `C12-01 linear scaling (plain .js): 16k (${tPlain16k.toFixed(1)}ms) vs 4k (${tPlain4k.toFixed(1)}ms)`
-        );
+        assertGrowth("C12-01 (plain .js)", (n, attempt) => {
+          const src = " ".repeat(attempt) + "a = /[ ".repeat(n); // the leading spaces defeat the memo cache
+          return () => assert.equal(stripCommentsPreservingLines(src, { filePath: "c1201.js" }), src);
+        }, 2000, 16000);
 
         const tStyle0 = performance.now();
         assert.equal(stripCommentsPreservingLines(c1201Style8k, { filePath: "C1201.tsx" }), c1201Style8k);
@@ -8865,7 +9193,7 @@ export function runSelfTest({
           "C12-01: unclosed <style data-x={a = /[...> must return -1 cleanly"
         );
         const tStyle = performance.now() - tStyle0;
-        assert.ok(tStyle < 2500, `C12-01: 8k <style data-x={a = /[}> scans must finish in <2500ms, got ${tStyle.toFixed(1)}ms`);
+        assert.ok(tStyle < budgetMs(2500), `C12-01: 8k <style data-x={a = /[}> scans must finish in <2500ms, got ${tStyle.toFixed(1)}ms`);
 
         // Clean control: failed inClass scan across line must NOT poison valid /ok/ regexes at !inClass on the same line,
         // and allowJsx cache partitions + exported isCtrlParenAt signature remain intact.
@@ -8897,12 +9225,11 @@ export function runSelfTest({
         );
       }
     }
+  });
 
-    console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  if (finish() !== 0) return 1;
+  console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");
+  return 0;
 }
 
 /**
@@ -8919,7 +9246,7 @@ export function runSelfTest({
  *   `core.bare = false` and the same keys, so git would treat it as a work tree.
  * - `embeddedBare`: a project, not a repository, holding such a bare repository at vendor/evil.git.
  * - `superproject`: a checkout whose submodule's own config carries a filter and fsmonitor, with
- *   `submodule.sub.ignore = none` in the superproject's config.
+ *   `submodule.sub.ignore = none` and `diff.submodule = diff` (git diffs inside the submodule) in the superproject's config.
  * - `unborn`: a repository without a commit (DSAF falls back to `git status`).
  * - `oddFilter`: a checkout whose filter driver name contains "=", which `-c` cannot override.
  */
@@ -9001,6 +9328,9 @@ export function buildHostileGitFixtures(root) {
   git(superproject, "commit", "-q", "-m", "a");
   git(superproject, "submodule", "add", "-q", fwd(subSource), "sub");
   git(superproject, "commit", "-q", "-m", "sub");
+  // R14-gate-1: a moved pointer (which --changed-lines has to see) and uncommitted edits on top of it.
+  write(join(superproject, "sub/s.css"), ".s { color: green; }\n");
+  git(join(superproject, "sub"), "commit", "-q", "-am", "bump");
   write(join(superproject, "sub/s.css"), ".s { color: blue; }\n");
 
   const unborn = join(root, "unborn");
@@ -9022,7 +9352,7 @@ export function buildHostileGitFixtures(root) {
   writeFileSync(join(normal, ".git/config"), `${readFileSync(join(normal, ".git/config"), "utf8")}${hostileConfig()}`);
   writeFileSync(join(unborn, ".git/config"), `${readFileSync(join(unborn, ".git/config"), "utf8")}${hostileConfig()}`);
   writeFileSync(join(oddFilter, ".git/config"), `${readFileSync(join(oddFilter, ".git/config"), "utf8")}[filter "a=b"]\n\tclean = "${cmd.clean}"\n`);
-  writeFileSync(join(superproject, ".git/config"), `${readFileSync(join(superproject, ".git/config"), "utf8")}[submodule "sub"]\n\tignore = none\n`);
+  writeFileSync(join(superproject, ".git/config"), `${readFileSync(join(superproject, ".git/config"), "utf8")}[submodule "sub"]\n\tignore = none\n[diff]\n\tsubmodule = diff\n`);
   const subGitDir = join(superproject, ".git/modules/sub");
   writeFileSync(join(subGitDir, "config"), `${readFileSync(join(subGitDir, "config"), "utf8")}${hostileConfig()}`);
 

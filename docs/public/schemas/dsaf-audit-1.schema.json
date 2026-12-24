@@ -69,6 +69,11 @@
         "waived": {
           "type": "number"
         },
+        "waivedFloor": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. Floor findings among the waived ones."
+        },
         "waiversExpired": {
           "type": "number"
         },
@@ -99,7 +104,7 @@
       }
     },
     "changedLines": {
-      "description": "Present only with --changed-lines <git-ref>: findings are compared with the lines added or modified since the merge base of the ref and HEAD (working tree and untracked files included).",
+      "description": "Present only with --changed-lines <git-ref>: findings are compared with the changes since the merge base of the ref and HEAD (working tree and untracked files included).",
       "type": "object",
       "required": [
         "baseRef",
@@ -242,6 +247,11 @@
         "gateFailures": {
           "type": "array"
         },
+        "unanalysedPolicy": {
+          "type": "string",
+          "enum": ["default", "strict", "off"],
+          "description": "Optional. What files left unanalysed do to the gate: strict (--fail-on-unanalysed: any skipped file or zero files fails), off (--no-fail-on-unanalysed: none does), default (supported files skipped for size or content fail)."
+        },
         "coverageStatus": {
           "type": "string",
           "enum": [
@@ -275,6 +285,11 @@
             "skipped": {
               "type": "number"
             },
+            "unjudged": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Optional. files.unjudgedCount of the run."
+            },
             "failed": {
               "type": "number"
             }
@@ -301,7 +316,31 @@
       "required": ["path", "hash"],
       "properties": {
         "path": { "type": "string" },
-        "hash": { "type": "string" }
+        "hash": { "type": "string" },
+        "rulesOff": { "type": "array", "items": { "type": "string" }, "description": "Optional. Rule ids the config sets to \"off\"." },
+        "offFindingsCount": { "type": "integer", "minimum": 0, "description": "Optional, with rulesOff. Findings removed because their rule is off. Each is counted once." },
+        "ignoreGlobs": { "type": "integer", "minimum": 1, "description": "Optional. Number of \"ignores\" globs in force; files.ignoredCount says how many paths they left out." },
+        "customRules": { "type": "array", "items": { "type": "string" }, "description": "Optional. Ids of the custom rules that the config declares." }
+      }
+    },
+    "scope": {
+      "type": "string",
+      "description": "Optional. Present with --scope <dir>: the audited directory, relative to `target`. The paths in `files` are relative to it."
+    },
+    "waivedFindings": {
+      "type": "array",
+      "description": "Optional. Present when findings were waived (inline or centrally): the rule and place of each. `dsaf baseline` uses them, because a waived finding still holds its baseline entry.",
+      "items": {
+        "type": "object",
+        "required": ["ruleId", "file"],
+        "properties": {
+          "ruleId": { "type": "string" },
+          "tier": { "type": "string" },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "column": { "type": "integer" },
+          "message": { "type": "string" }
+        }
       }
     },
     "waivers": {
@@ -387,6 +426,16 @@
         },
         "skipped": {
           "type": "array"
+        },
+        "ignoredCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the excluded paths the config's \"ignores\" took out; the others are default exclusions."
+        },
+        "unjudgedCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the skipped files have a supported extension and were left out for their size (too-large) or bytes (binary-content). They fail the gate unless failOnUnanalysed is false. Present only when there are some."
         },
         "failedCount": {
           "type": "integer",
@@ -500,6 +549,11 @@
             "P"
           ]
         },
+        "projectMode": {
+          "type": "string",
+          "enum": ["S", "C", "P"],
+          "description": "Optional. Only with --scope: the mode of the whole project. recommendedMode is that of the scope."
+        },
         "topologyLabel": {
           "type": "string"
         },
@@ -573,6 +627,18 @@
         "dtcgTokenCount": {
           "type": "integer",
           "minimum": 0
+        },
+        "leftOutCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional. How many files and directories of the target the token scan did not read."
+        },
+        "leftOut": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional. These files and directories, for a comparison with a finding baseline. Absent when there are more than 200 and --max-findings-in-summary is not 0."
         },
         "drift": {
           "type": "object",
@@ -773,7 +839,27 @@
         }
       }
     },
-    "runtime": {},
+    "runtime": {
+      "type": ["object", "null"],
+      "description": "The browser audit; null when it did not run.",
+      "properties": {
+        "pages": { "type": "array", "items": { "type": "string" }, "description": "The pages that were opened, as the findings name them in `file`." },
+        "options": { "type": "array", "items": { "type": "string" }, "description": "The browser (`chromium`, `firefox`, `webkit`, or `cdp` for an attached tab), then the checks made only on request, such as `zero-js`." }
+      }
+    },
+    "findingBaselineDiff": {
+      "type": "object",
+      "description": "Optional. Present with --finding-baseline: the comparison, as in dsaf-baseline-diff/1.",
+      "properties": {
+        "notJudgedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries this run cannot judge. They are neither resolved nor matched to a finding elsewhere." },
+        "waivedCount": { "type": "integer", "minimum": 1, "description": "Optional. Baseline entries whose finding is waived now." }
+      }
+    },
+    "optionalChecks": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["report-unused-ignores", "rtl"] },
+      "description": "The checks made only on request that this run made, apart from those with a section of their own (`designMd`, `runtime`, `regressionDiff`, `changedLines`)."
+    },
     "figmaDiff": {},
     "designMd": {
       "type": [
@@ -1056,8 +1142,13 @@
             "type": "integer",
             "minimum": 0
           },
+          "defectCount": {
+            "description": "Optional. For how many things with the defect this one finding stands, such as the selectors of a list, when they are counted. A finding baseline keeps the number, and a finding with more than its entry accepted is new.",
+            "type": "integer",
+            "minimum": 1
+          },
           "column": {
-            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's identity.",
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: a finding about a JSON token, a whole file or a project, and a runtime finding have none. Not part of a finding's identity; a finding baseline uses it to find the declaration or element that the finding stands on.",
             "type": "integer",
             "minimum": 1
           },
@@ -1114,7 +1205,7 @@
             "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
-            "description": "Present only with --changed-lines. changed: on an added or modified line (or a file-level finding in a new or edited file); pre-existing: elsewhere, reported but not gated; project: not tied to a source line, gates as without the flag.",
+            "description": "Present only with --changed-lines. changed: on an added or modified line, or in a changed file and not there at the merge base; pre-existing: the merge base had it too, reported but not gated; project: not tied to a source line, gates as without the flag.",
             "type": "string",
             "enum": [
               "changed",
@@ -1153,7 +1244,7 @@
             "type": "number"
           },
           "tokenFix": {
-            "description": "Present on dsaf/hardcoded-color and dsaf/named-color findings with an exact or near token match. safe is true when dsaf fix replaces the literal with replacement (near matches only with --allow-near); otherwise reason says why it is skipped.",
+            "description": "Present on dsaf/hardcoded-color and dsaf/named-color findings with an exact or near token match. safe is true when dsaf fix with --rule for this finding replaces the literal with replacement (near matches only with --allow-near); otherwise reason says why it is skipped.",
             "type": "object",
             "required": [
               "match",

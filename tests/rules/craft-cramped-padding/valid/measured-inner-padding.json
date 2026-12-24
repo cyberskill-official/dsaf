@@ -1,0 +1,16 @@
+{
+  "$description": "No padding of its own, but the text was measured 16px and more from the edges: a wrapper pads it.",
+  "containers": [
+    {
+      "label": "article.media",
+      "selector": ".media",
+      "padding": 0,
+      "textInset": [
+        216,
+        40,
+        16,
+        16
+      ]
+    }
+  ]
+}

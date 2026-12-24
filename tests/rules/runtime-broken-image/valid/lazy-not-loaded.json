@@ -1,0 +1,10 @@
+{
+  "$description": "A lazy image that the browser has not asked for yet.",
+  "images": [
+    {
+      "src": "/team.png",
+      "naturalWidth": 0,
+      "isBroken": false
+    }
+  ]
+}

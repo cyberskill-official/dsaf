@@ -4,6 +4,7 @@
   "tier": "all",
   "passed": false,
   "profile": "wcag22-aa",
+  "optionalChecks": [],
   "coverageStatus": "complete",
   "files": {
     "discovered": 1,
@@ -54,7 +55,8 @@
       "tier": "floor",
       "severity": "error",
       "message": "Focus `outline: none` on `.tiny-btn:focus` without visible focus ring/border replacement.",
-      "column": 3
+      "column": 3,
+      "defectCount": 1
     },
     {
       "file": "styles.css",
@@ -111,7 +113,8 @@
       "tier": "floor",
       "severity": "error",
       "message": "Focus `outline: none` on `.tiny-btn:focus` without visible focus ring/border replacement.",
-      "column": 3
+      "column": 3,
+      "defectCount": 1
     },
     {
       "file": "styles.css",

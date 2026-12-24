@@ -32,7 +32,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
+import { CLI_COMMANDS, emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -42,6 +42,8 @@ export { shouldSuppressUpdateCheck };
 export const UPDATE_CHECK_VERSION = DSAF_VERSION;
 export const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org/%40cyberskill%2Fdsaf/latest";
 export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+// After a failed lookup the registry is left alone this long, so an unreachable one does not slow every command down.
+const FAILURE_TTL_MS = 10 * 60 * 1000;
 
 export function parseSemver(raw) {
   const clean = String(raw || "").trim().replace(/^v/i, "");
@@ -276,6 +278,65 @@ export function readCachedUpdate(
   }
 }
 
+/** A registry URL can carry a user name and password: neither may reach the cache file or a printed reason. */
+const withoutUrlCredentials = (text) => String(text).replace(/(https?:\/\/)[^\s/]*@/gi, "$1");
+
+/** Replaces the cache file atomically. Best effort: an unwritable or unsafe path is skipped. */
+function writeUpdateCache(cachePath, entry) {
+  if (!cachePath) return;
+  let tmpCachePath = null;
+  let tmpFd = null;
+  try {
+    mkdirSync(dirname(cachePath), { recursive: true });
+    const realParent = (realpathSync.native || realpathSync)(dirname(cachePath));
+    const dest = join(realParent, basename(cachePath));
+    let existingLst = null;
+    try {
+      existingLst = lstatSync(dest);
+    } catch (e) {
+      if (e?.code !== "ENOENT") throw e;
+    }
+    if (existingLst && (existingLst.isSymbolicLink() || !existingLst.isFile() || existingLst.nlink > 1)) {
+      throw new Error(`Refusing unsafe update cache target: ${dest}`);
+    }
+    tmpCachePath = join(realParent, `.${basename(cachePath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+    tmpFd = openSync(tmpCachePath, flags, 0o600);
+    const buf = Buffer.from(JSON.stringify({ schema: "dsaf-update-cache/1", ...entry }, null, 2) + "\n", "utf8");
+    let off = 0;
+    while (off < buf.length) off += writeSync(tmpFd, buf, off, buf.length - off);
+    try {
+      fsyncSync(tmpFd);
+    } catch {}
+    closeSync(tmpFd);
+    tmpFd = null;
+    renameSync(tmpCachePath, dest);
+  } catch {
+    if (tmpFd !== null) {
+      try {
+        closeSync(tmpFd);
+      } catch {}
+    }
+    if (tmpCachePath) {
+      try {
+        unlinkSync(tmpCachePath);
+      } catch {}
+    }
+  }
+}
+
+function failedRecently(cachePath, registryUrl, nowMs = Date.now()) {
+  try {
+    const st = statSync(cachePath);
+    if (!st.isFile() || st.size > 1_000_000) return false;
+    const raw = JSON.parse(readFileSync(cachePath, "utf8"));
+    const age = nowMs - Date.parse(raw.failedAt);
+    return raw.registryUrl === withoutUrlCredentials(registryUrl) && age >= 0 && age < FAILURE_TTL_MS;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkLatestVersion(opts = {}) {
   const currentVersion = opts.currentVersion || UPDATE_CHECK_VERSION;
   const cachePath = opts.cachePath !== undefined ? opts.cachePath : getDefaultCachePath();
@@ -347,6 +408,18 @@ export async function checkLatestVersion(opts = {}) {
     };
   }
 
+  if (!forceRefresh && !opts.retryFailed && failedRecently(cachePath, registryUrl)) {
+    return {
+      ok: false,
+      currentVersion,
+      latestVersion: cached.latestVersion,
+      outdated: cached.outdated,
+      fromCache: Boolean(cached.ok),
+      checkedAt: cached.checkedAt,
+      reason: "recent_lookup_failed",
+    };
+  }
+
   const MAX_REGISTRY_BYTES = 262_144;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -403,47 +476,7 @@ export async function checkLatestVersion(opts = {}) {
       throw new Error("Invalid version in npm registry response");
     }
     const checkedAt = new Date().toISOString();
-    if (cachePath) {
-      let tmpCachePath = null;
-      let tmpFd = null;
-      try {
-        mkdirSync(dirname(cachePath), { recursive: true });
-        const realParent = (realpathSync.native || realpathSync)(dirname(cachePath));
-        const dest = join(realParent, basename(cachePath));
-        let existingLst = null;
-        try {
-          existingLst = lstatSync(dest);
-        } catch (e) {
-          if (e?.code !== "ENOENT") throw e;
-        }
-        if (existingLst && (existingLst.isSymbolicLink() || !existingLst.isFile() || existingLst.nlink > 1)) {
-          throw new Error(`Refusing unsafe update cache target: ${dest}`);
-        }
-        tmpCachePath = join(realParent, `.${basename(cachePath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-        const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
-        tmpFd = openSync(tmpCachePath, flags, 0o600);
-        const buf = Buffer.from(JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion, checkedAt, registryUrl }, null, 2) + "\n", "utf8");
-        let off = 0;
-        while (off < buf.length) off += writeSync(tmpFd, buf, off, buf.length - off);
-        try {
-          fsyncSync(tmpFd);
-        } catch {}
-        closeSync(tmpFd);
-        tmpFd = null;
-        renameSync(tmpCachePath, dest);
-      } catch {
-        if (tmpFd !== null) {
-          try {
-            closeSync(tmpFd);
-          } catch {}
-        }
-        if (tmpCachePath) {
-          try {
-            unlinkSync(tmpCachePath);
-          } catch {}
-        }
-      }
-    }
+    writeUpdateCache(cachePath, { latestVersion, checkedAt, registryUrl: withoutUrlCredentials(registryUrl) });
     const cmp = compareSemver(currentVersion, latestVersion);
     return {
       ok: true,
@@ -454,6 +487,7 @@ export async function checkLatestVersion(opts = {}) {
       checkedAt,
     };
   } catch (err) {
+    writeUpdateCache(cachePath, { latestVersion: cached.latestVersion, checkedAt: cached.checkedAt, registryUrl: withoutUrlCredentials(registryUrl), failedAt: new Date().toISOString() });
     return {
       ok: false,
       currentVersion,
@@ -461,7 +495,7 @@ export async function checkLatestVersion(opts = {}) {
       outdated: cached.outdated,
       fromCache: Boolean(cached.ok),
       checkedAt: cached.checkedAt,
-      reason: err?.name === "AbortError" ? "timeout" : err?.message || "network_error",
+      reason: err?.name === "AbortError" ? "timeout" : withoutUrlCredentials(err?.message || "network_error"),
     };
   } finally {
     clearTimeout(timer);
@@ -512,6 +546,16 @@ async function runSelfTest() {
   assert.equal(registryUrlFromEnv({ npm_config_registry: "https://npm.corp.example/repo/" }), "https://npm.corp.example/repo/%40cyberskill%2Fdsaf/latest");
   assert.equal(registryUrlFromEnv({ npm_config_registry: "ftp://x" }), DEFAULT_REGISTRY_URL);
   assert.equal(shouldSuppressUpdateCheck({ command: "check", argv: ["."], env: {} }), false);
+  // R14-agent-16: the documented lists of commands that trigger and skip the lookup are the ones the code uses (repository only).
+  const privacyDoc = fileURLToPath(new URL("../../docs/network-and-privacy.md", import.meta.url));
+  if (existsSync(privacyDoc)) {
+    const [, runs, skips] = /^\| Post-command update notice .*? Runs after (.*?), with every subcommand.*? Skipped for (.*?);/m.exec(readFileSync(privacyDoc, "utf8"));
+    const names = (list) => [...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    const suppressed = (command) => shouldSuppressUpdateCheck({ command, argv: [], env: {} });
+    assert.deepEqual(names(runs), Object.keys(CLI_COMMANDS).filter((c) => !suppressed(c)));
+    assert.deepEqual(names(skips).filter((c) => !suppressed(c)), []);
+    assert.deepEqual(Object.keys(CLI_COMMANDS).filter((c) => suppressed(c) && c !== "figma-diff" && !names(skips).includes(c)), []);
+  }
 
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-update-check-"));
   try {
@@ -579,6 +623,32 @@ async function runSelfTest() {
     });
     assert.equal(networkErr.ok, false);
     assert.equal(networkErr.outdated, false);
+
+    // R14-agent-3: a failed lookup is remembered for 10 minutes, per registry; the last known version is kept.
+    const failCache = join(scratch, "failure-cache.json");
+    let failCalls = 0;
+    const failFetch = async () => {
+      failCalls++;
+      throw new Error("ECONNREFUSED");
+    };
+    const failOpts = { currentVersion: "0.9.3", cachePath: failCache, fetchImpl: failFetch, env: {} };
+    const staleAt = new Date(Date.now() - 2 * DEFAULT_TTL_MS).toISOString();
+    writeFileSync(failCache, JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion: "0.9.9", checkedAt: staleAt }));
+    assert.equal((await checkLatestVersion(failOpts)).reason, "ECONNREFUSED");
+    const remembered = await checkLatestVersion(failOpts);
+    assert.deepEqual([remembered.reason, remembered.latestVersion, remembered.outdated, remembered.checkedAt, failCalls], ["recent_lookup_failed", "0.9.9", true, staleAt, 1]);
+    await checkLatestVersion({ ...failOpts, env: { npm_config_registry: "https://npm.corp.example" } });
+    assert.equal(failCalls, 2, "R14-agent-3: another registry is asked");
+    await checkLatestVersion({ ...failOpts, env: { npm_config_registry: "https://npm.corp.example" }, retryFailed: true });
+    assert.equal(failCalls, 3, "R14-agent-3: an explicit `dsaf update` asks again");
+    writeFileSync(failCache, JSON.stringify({ ...JSON.parse(readFileSync(failCache, "utf8")), registryUrl: DEFAULT_REGISTRY_URL, failedAt: new Date(Date.now() - FAILURE_TTL_MS - 1000).toISOString() }));
+    assert.equal((await checkLatestVersion({ ...failOpts, fetchImpl: mockFetch })).latestVersion, "9999.9.9", "R14-agent-3: asked again after 10 minutes");
+    assert.equal("failedAt" in JSON.parse(readFileSync(failCache, "utf8")), false, "R14-agent-3: a good answer clears the failure");
+
+    // The real fetch refuses a URL with credentials and quotes it in the error: no request is made here.
+    const credRes = await checkLatestVersion({ currentVersion: "0.9.3", cachePath: failCache, forceRefresh: true, env: { npm_config_registry: "https://user:s3cret@example.com" } });
+    assert.equal(credRes.ok, false);
+    assert.equal(`${credRes.reason}${readFileSync(failCache, "utf8")}`.includes("s3cret"), false, "R14-agent-3: registry credentials are neither stored nor printed");
 
     // Future-skewed cache timestamp must be treated as stale
     const futureCache = join(scratch, "future-cache.json");

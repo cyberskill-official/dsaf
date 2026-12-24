@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{# <button></button> in a template comment is not rendered #}
+{% comment %}<button></button>{% endcomment %}
+<button {{ attrs }}></button>
+<button>{% trans "Save" %}</button>

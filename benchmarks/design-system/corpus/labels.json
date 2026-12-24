@@ -1531,6 +1531,17 @@
       "note": "DTCG 2025.10 object syntax for color and dimension values"
     },
     {
+      "id": "t4-c05",
+      "task": "T4",
+      "set": "core",
+      "kind": "clean",
+      "category": "dtcg",
+      "file": "t4-dtcg/c05/tokens.json",
+      "line": null,
+      "contested": false,
+      "note": "page text next to brand, danger and tooltip surfaces it is not used on; every used pair passes 4.5:1"
+    },
+    {
       "id": "t7-c01",
       "task": "T7",
       "set": "core",

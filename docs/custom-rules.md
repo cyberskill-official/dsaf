@@ -48,7 +48,7 @@ Custom rules are not listed in the [Rule Reference](rules-reference.md) and do n
 | `warn` | Reflex | `warning` |
 | `note` | Finish | `note` |
 
-Custom rules are design-system rules. Under `--profile design-system` and `--profile strict`, an `error` rule is reported at Floor and fails the gate. Under the WCAG profiles (`wcag22-aa`, the default, and `wcag21-aa`) it is reported at Reflex with `demotedBy: "profile:wcag22-aa"`, like the built-in design-system rules, so it does not fail the default gate. To make a custom rule gate under every profile, raise it in `rules`: `"rules": { "custom/no-margin-left": "error" }`.
+Custom rules are design-system rules. Under `--profile design-system` and `--profile strict`, an `error` rule is reported at Floor and fails the gate. Under the WCAG profiles (`wcag22-aa`, the default, and `wcag21-aa`) it is reported at Reflex with `demotedBy: "profile:wcag22-aa"`, like the built-in design-system rules, so it does not fail the default gate. To make a custom rule gate under every profile, raise it in `rules` (`"rules": { "custom/no-margin-left": "error" }`) or [lock it](#merging-with-extends-and-locked).
 
 `maturity: "experimental"` marks a rule that is still being tuned: it fails a gate only under `--profile strict`. A `ruleSet` pin never demotes a custom rule.
 
@@ -78,12 +78,35 @@ Property, value, element, attribute and token patterns are literal text in which
 | Key | Type | Description |
 |---|---|---|
 | `property` | pattern(s), required | CSS property name in kebab-case, such as `z-index` or `margin-*`. JS style object keys are matched in their CSS form, so `zIndex` matches `z-index`. |
-| `value` | pattern(s) | Report only when the value matches, such as `*px`. |
+| `value` | pattern(s) | Report only when the value matches, such as `*px`. A number in a JS style object is matched as written, with no unit: `marginLeft: 11` has the value `11`, not `11px`. |
 | `valueNot` | pattern(s) | Do not report when the value matches, such as `auto`. |
 | `requireToken` | boolean | Report only values that use no token: no `var(--x)`, no Sass or Less variable, no `theme()` or `token()`. |
-| `sources` | array | Where to look: `"stylesheet"` (CSS, SCSS, Less, Sass and Stylus files), `"style-block"` (`<style>` in HTML, Vue, Svelte and Astro) and `"js-object"` (plain JS/TS style objects). Default: all three. |
+| `sources` | array | Where to look: `"stylesheet"` (CSS, SCSS, Less and PostCSS files), `"style-block"` (`<style>` in HTML, Vue, Svelte and Astro) and `"js-object"` (style objects in `.js`, `.jsx`, `.ts` and `.tsx` files, see [What a declaration rule reads](#what-a-declaration-rule-reads)). Default: all three. |
 
 Custom property definitions (`--x: ...`), Sass and Less variable definitions, at-rule headers and the bodies of `@keyframes`, `@font-face`, `@property` and `@theme` are not declarations and never match. In stylesheets and style blocks, CSS-wide keywords (`inherit`, `initial`, `unset`, `revert`, `revert-layer`) are not reported.
+
+#### What a declaration rule reads
+
+| Source | Read |
+|---|---|
+| `stylesheet` | Every declaration of a `.css`, `.scss`, `.less`, `.pcss` or `.postcss` file. Indented Sass (`.sass`) and Stylus (`.styl`) files are not analysed. |
+| `style-block` | Every declaration of a `<style>` block in an HTML, Vue, Svelte or Astro file, `lang="sass"` and `lang="stylus"` included. |
+| `js-object` | In `.js`, `.jsx`, `.ts` and `.tsx` files: the object of an inline JSX `style={{ ... }}`, `sx={{ ... }}` or `css={{ ... }}` attribute, and any other object literal that looks like a style object. |
+
+An object literal outside those three attributes counts as a style object only when every key is a CSS property, a nested selector (`"&:hover"`, `"@media ..."`) or a named group whose value is another object, and it has at least two CSS properties, or one CSS property next to a nested selector. `{ position: "fixed", zIndex: 9999 }` is read; `{ zIndex: 9999 }` on its own is not, and neither is `{ label: "Save", color: "red" }`, because one property, or a key that is not CSS, is what a data object looks like. The objects inside `StyleSheet.create({ box: { ... } })` or `{ root: { ... } }` are each judged on their own. An inline `style`, `sx` or `css` object is a style object whatever it holds, so one property is enough there, and keys that are not CSS properties (`"--gap"`, `sx` shorthands such as `p`) are passed over. An object nested in it (`"&:hover": { ... }`) is judged like any other object literal.
+
+In a style object, a rule sees only values written as a literal:
+
+- A string: `zIndex: "9999"`, `marginLeft: '11px'`, or a template literal without `${}`.
+- A decimal number: `zIndex: 9999`, `marginLeft: -4`, `opacity: 0.5`. The value is the number as written. DSAF does not add `px`, because the unit depends on the property (`marginLeft: 11` is 11 pixels in React, `zIndex: 11` and `lineHeight: 1.5` are plain numbers). A `value` pattern of `*px` therefore does not match `marginLeft: 11`; leave `value` out, or exclude the values you allow with `valueNot`, to cover both spellings.
+
+A declaration rule does not read:
+
+- Computed values in a style object: a variable or a function call (`zIndex: theme.z.modal`, `zIndex: z("modal")`), a template literal with `${}`, a conditional or arithmetic expression, or a number written as `1e3`, `0x10` or `1_000`.
+- Vue `:style="{ ... }"`, Svelte `style:` directives and the HTML `style="..."` attribute.
+- Style objects in MDX files and in the `<script>` of an HTML, Vue, Svelte or Astro file.
+- CSS-in-JS tagged templates (`` styled.div`...` ``, `` css`...` ``).
+- Style objects in token and theme modules (such as `tokens.ts`, `theme/index.ts`, `colors.js` or `button.theme.ts`) and in `.d.ts` files, in the expected value of `expect(...).toHaveStyle({ ... })`, in a parameter default, and in a JSX attribute other than `style`, `sx` and `css`.
 
 ### Element matcher
 
@@ -103,13 +126,13 @@ Attribute names are compared without regard to case; `equals` and `oneOf` compar
 | `name` | pattern(s), required | A CSS custom property (`--color-brand-old`, `--legacy-*`) or a Sass or Less variable (`$brand-old`, `@brand-old`). `$` and `@` match each other. |
 | `replacement` | string | The token to use instead. Shown in the message. |
 
-The token matcher finds `var(--x)` in declarations and style blocks, Tailwind arbitrary values (`bg-[var(--x)]`, `bg-(--x)`) and attribute values in markup, and `$x` / `@x` in SCSS and Less. It does not look inside custom property definitions or CSS-in-JS template strings.
+The token matcher finds `var(--x)` in declarations and style blocks, Tailwind arbitrary values (`bg-[var(--x)]`, `bg-(--x)`) and attribute values in markup, and `$x` / `@x` in SCSS and Less. A value that uses several of the named tokens gets one finding for each. It does not look inside custom property definitions or CSS-in-JS template strings.
 
 ## Merging with extends and locked
 
 Custom rules from `extends` parents are merged before the child's own rules. A child rule with the same `id` replaces the parent's rule; any other rule is added. Order follows first definition.
 
-An organisation config can protect its rules with `locked`. `"locked": ["customRules"]` locks every custom rule the config defines; `"locked": ["acme/icon-name"]` locks one. A child that redefines a locked rule with a different definition fails with exit code `2` (`custom rule "acme/icon-name" is locked by ... and cannot be redefined`); repeating the identical definition is allowed. A rule id in `locked` also keeps children from lowering the rule in `rules` (`"off"` or `"warn"`); raising it to `"error"` stays allowed, as for built-in rules. An explicit `--config` or MCP `config` that drops or redefines a locked custom rule is rejected too.
+An organisation config can protect its rules with `locked`. `"locked": ["customRules"]` locks every custom rule the config defines; `"locked": ["acme/icon-name"]` locks one. A child that redefines a locked rule with a different definition fails with exit code `2` (`custom rule "acme/icon-name" is locked by ... and cannot be redefined`); repeating the identical definition is allowed. A rule id in `locked` also keeps children from lowering the rule in `rules` (`"off"` or `"warn"`); raising it to `"error"` stays allowed, as for built-in rules. Both locks also hold the tier of the rule's findings against a profile, vendored files and story files ([what a rule lock covers](configuration.md#what-a-rule-lock-covers)), so a locked rule with the level `"error"` blocks under every profile. An explicit `--config` or MCP `config` that drops or redefines a locked custom rule is rejected too.
 
 ## Examples
 
@@ -136,6 +159,8 @@ z-index only from the token scale, in stylesheets and JS style objects:
   "declaration": { "property": "z-index", "valueNot": ["auto", "0", "-1"], "requireToken": true }
 }
 ```
+
+This reports `z-index: 9999` in a stylesheet, `{ position: "fixed", zIndex: 9999 }` and `{ position: "fixed", zIndex: "9999" }` in a TS module, and `<div style={{ zIndex: 9999 }} />`. It does not report `zIndex: 0`, `zIndex: -1` or `zIndex: "var(--z-modal)"`, and it does not see `const layer = { zIndex: 9999 }`, an object with a single property (see [What a declaration rule reads](#what-a-declaration-rule-reads)).
 
 Every icon is labelled or hidden from assistive technology:
 

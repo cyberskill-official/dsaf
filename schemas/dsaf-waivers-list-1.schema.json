@@ -49,6 +49,9 @@
         },
         "expired": {
           "type": "integer"
+        },
+        "rejected": {
+          "type": "integer"
         }
       }
     },
@@ -76,8 +79,12 @@
             "enum": [
               "active",
               "expiring",
-              "expired"
+              "expired",
+              "rejected"
             ]
+          },
+          "rejectedReason": {
+            "type": "string"
           }
         }
       }
