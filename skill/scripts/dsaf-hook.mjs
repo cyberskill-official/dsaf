@@ -19696,7 +19696,7 @@ function a11yInTransientSurface(nd, local) {
 
 // A handler that asks which element was clicked: `e.target === e.currentTarget`, `e.target.closest("button")`, `e.target instanceof X`.
 const A11Y_ASKS_TARGET_RE =
-  /\b(?:target|currentTarget)\b\s*[!)]*\s*(?:[!=]==?|instanceof\b)|[!=]==?\s*(?:[\w$]+\s*\??\.\s*)*(?:target|currentTarget|this)\b(?!\s*\??\.)|\btarget\b[^;{}&|]{0,60}?\.\s*(?:closest|matches|tagName|nodeName|localName|nodeType|classList|className)\b|\bcontains\(\s*(?:[\w$]+\s*\??\.\s*)?target\b|\b(?:eventPhase|composedPath)\b/;
+  /\b(?:target|currentTarget)\b[\s!)]*(?:[!=]==?|instanceof\b)|[!=]==?\s*(?:[\w$]+\s*\??\.\s*)*(?:target|currentTarget|this)\b(?!\s*\??\.)|\btarget\b[^;{}&|]{0,60}?\.\s*(?:closest|matches|tagName|nodeName|localName|nodeType|classList|className)\b|\bcontains\(\s*(?:[\w$]+\s*\??\.\s*)?target\b|\b(?:eventPhase|composedPath)\b/;
 /** Does the code of a handler ask which element was clicked, also as `const el = e.target; if (el !== box) return;` or by the `id` of the container? */
 function a11yAsksTarget(code, id) {
   const alias = /([A-Za-z_$][\w$]*)\s*(?::[^=;{}]*)?=\s*\(*\s*[\w$]+\s*\??\.\s*target\b(?!\s*\??\.)/.exec(code)?.[1];
@@ -19808,7 +19808,8 @@ function a11yClickCode(nd, src, functionOf) {
 }
 
 /** The field of a handler that does nothing but `a.focus()`, also as `a && a.focus()` or `if (a) a.focus()`; see fieldRead. */
-function focusedField(body) {
+function focusedField(source) {
+  const body = source.replace(/\s+/g, " "); // several `\s*` in a row below: a blanked comment would take seconds
   if (body.length > 400) return null;
   const m = /^(?:if\s*\((?<cond>[^;{}]+?)\)\s*(?<open>\{)?|(?<and>[^;{}&|]+?)\s*&&)?\s*(?<field>[^;{}&|]+?)[?!]*\s*\.\s*focus\((?:[^(){}]|\{[^(){}]*\})*\)\s*;?\s*(?<close>\}?)\s*;?$/.exec(body)?.groups;
   if (!m || Boolean(m.open) !== Boolean(m.close)) return null;
@@ -19870,7 +19871,7 @@ function a11yDelegatesClick(nd, src, functionOf) {
     let text = operand.trim();
     const tag = new RegExp(`^${target()}\\s*\\??\\.\\s*(?:tagName|nodeName|localName)(?:\\??\\.to(?:Low|Upp)erCase\\(\\))?\\s*([!=])==?\\s*(["'])(\\w+)\\2$`).exec(text);
     if (tag) return { sel: `"${tag[3]}"`, is: tag[1] === "=" };
-    const toNull = /\s*([!=])(?:==?\s*null|=\s*undefined)$/.exec(text);
+    const toNull = /(?<!\s)\s*([!=])(?:==?\s*null|=\s*undefined)$/.exec(text);
     const isNot = !toNull && text[0] === "!";
     text = (toNull ? text.slice(0, toNull.index) : text.slice(isNot ? 1 : 0)).trim();
     const inClass = toNull ? null : new RegExp(`^${call("classList\\??\\.contains")}$`).exec(text)?.[1].slice(1, -1);
