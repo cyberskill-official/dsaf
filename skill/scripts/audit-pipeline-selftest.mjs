@@ -4616,6 +4616,7 @@ function selfTestBaselineSameThing({ root, put, runAuditPipeline }) {
   const md = (names, more = "") => `---\nname: Acme\ncolors:\n${Object.entries(names).map(([k, v]) => (typeof v === "string" ? `  ${k}: "${v}"\n` : `  ${k}:\n${Object.entries(v).map(([a, b]) => `    ${a}: "${b}"\n`).join("")}`)).join("")}---\n# Acme\n${more}`;
   const light = { primary: "#112233", ink: "#111111", paper: "#ffffff" };
   const color = (...names) => names.map((n) => `.${n} { color: #f00100; }\n`).join("");
+  const weak = (margin, reason = "", note = "/* note */") => `.a { color: #f00100; /* dsaf-ignore dsaf/hardcoded-color ${reason} */ margin: ${margin}; ${note} }\n`;
   const why = { reason: "legacy partner colour kept until the contract ends", owner: "design" };
   const expired = (...files) => ({ waivers: files.map((file) => ({ rule: "dsaf/hardcoded-color", files: [file], ...why, expires: "2024-01-01" })) });
   const receipt = (path) => ({ tier: "reflex", reason: why.reason, ...(path ? { evidence: { [path]: `sha256:${"0".repeat(64)}` } } : {}) });
@@ -4670,6 +4671,12 @@ function selfTestBaselineSameThing({ root, put, runAuditPipeline }) {
     ["registry: one more", ui({}, noType("a")), ui({}, noType("a"), noType("b")), 1],
     ["registry: another error", ui({}, noType("a")), ui({}, outside("a")), 1],
     ["animation: one of three goes", ui({ ...gsap, ...anime, ...framer }), ui({ ...gsap, ...anime }), 0],
+    // R14-gate-91: a waiver comment is known by itself, not by the rest of its line.
+    ["a weak waiver: the code beside it", { "a.css": weak("4px") }, { "a.css": weak("8px") }, 0],
+    ["a weak waiver: another comment on the line", { "a.css": weak("4px") }, { "a.css": weak("4px", "", "/* new */") }, 0],
+    ["a weak waiver: one for another rule on the line", { "a.css": weak("4px") }, { "a.css": weak("4px", "", "/* dsaf-ignore dsaf/important-override */") }, 0],
+    ["a weak waiver: the same one again on the line", { "a.css": weak("4px") }, { "a.css": weak("4px").trim() + weak("4px") }, 2],
+    ["a weak waiver: another reason", { "a.css": weak("4px", "-- x") }, { "a.css": weak("4px", "-- y") }, 1],
     ["animation: one more", ui({ ...gsap, ...anime }), ui({ ...gsap, ...anime, ...framer }), 1],
   ];
   const dir = join(root, "same-thing");
@@ -4717,11 +4724,12 @@ function selfTestBaselineSameThing({ root, put, runAuditPipeline }) {
       ...ui({ ...gsap, ...anime }, okItem("a"), outside("b")),
       ...t("colors", colors(bad)), ...t("dark", { ...colors({ x: "#12345" }), ...border() }), ...t("type", type(1200, "{s.none}")),
       "DESIGN.md": md({ light, dark: { primary: "#aabbcc" } }),
-      "a.css": color("a", "b"), ".dsaf/waivers.json": expired("*.css"), "scores.json": { waivers: [receipt("a.css")] },
+      "a.css": color("a", "b"), "w.css": weak("4px"), ".dsaf/waivers.json": expired("*.css"), "scores.json": { waivers: [receipt("a.css")] },
     };
     save(project);
     const written = [
-      ["waiver-expired", "reflex", ".dsaf/waivers.json", "021fb596db81e6d0", "a4d896a13d4635a3"],
+      ["waiver-expired", "reflex", ".dsaf/waivers.json", "021fb596db81e6d0", "0ac9bb06d1d95740"],
+      ["waiver-reason-weak", "reflex", "w.css", "eaeeef86deb64e5d", "cd2b80733d01a453"],
       ["design-md-incomplete", "finish", "DESIGN.md", "cb3f91d54eee30e5", "03698627d082293a 5c96636c3fbcbb58 5d08115f9f308b71 68b4576956acfc7d 891bbe16aad90a32 9bebd0dc1d9ad14a b0e92e646836882a b9f9e609ac6beb1a c2858f50b6329063 d0b9d1af1c419037 d4bcf5443dd29373 dbe703a59c35c486"],
       ["duplicate-animation-lib", "reflex", "package.json", "021fb596db81e6d0", "ecd124438610c070"],
       ["registry-schema-invalid", "floor", "registry.json", "021fb596db81e6d0", "3f65c587879a18a8"],

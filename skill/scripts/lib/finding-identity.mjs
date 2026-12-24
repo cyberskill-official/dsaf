@@ -634,12 +634,35 @@ function lineAt(src, line) {
   return start === undefined ? null : { start, end: line < src.lineStarts.length ? src.lineStarts[line] - 1 : src.raw.length };
 }
 
-/** The comments on a line, from the first to the last. */
-function commentOn(src, { start, end }) {
+/**
+ * The waiver comments on a line, by the rule that they name ("" for one that names none or several), and `all` comments, for a
+ * finding that names no rule of these. The same text counts once. `former`: the line from its first to its last comment.
+ */
+function commentsOn(src, { start, end }) {
+  src.comments ??= new Map(); // one line can hold all findings of a minified file
+  if (src.comments.has(start)) return src.comments.get(start);
   const isComment = (i) => src.raw[i] !== src.clean[i];
-  while (start < end && !isComment(start)) start++;
-  while (end > start && !isComment(end - 1)) end--;
-  return src.raw.slice(start, end).replace(/\/\*|\*\//g, " ");
+  const textOf = (raw) => normalizeUnit(raw.replace(/\/\*|\*\//g, " "));
+  const [all, byRule, abouts] = [new Set(), new Map(), new Map()];
+  let [first, last] = [-1, start];
+  for (let i = start; i < end; i++) {
+    if (!isComment(i)) continue;
+    const from = i;
+    for (; i < end && (isComment(i) || /\s/.test(src.raw[i])); i++) if (isComment(i)) last = i + 1;
+    if (first < 0) first = from;
+    for (const raw of src.raw.slice(from, last).split(/(?<=\*\/|-->)/)) {
+      const text = textOf(raw);
+      if (!text) continue;
+      all.add(text);
+      if (!/dsaf-ignore/i.test(raw)) continue;
+      const rule = (/dsaf-ignore\s+(?:dsaf\/)?([a-z0-9/_-]+)(?=\s*(?:--|\*\/|$))/i.exec(raw)?.[1] ?? "").toLowerCase();
+      if (!byRule.has(rule)) byRule.set(rule, new Set());
+      byRule.get(rule).add(text);
+    }
+  }
+  const comments = { all, byRule, abouts, former: first < 0 ? "" : textOf(src.raw.slice(first, last)) };
+  src.comments.set(start, comments);
+  return comments;
 }
 
 /**
@@ -724,7 +747,7 @@ function tokenAbout(src, finding, message, line) {
  * What a finding is about: `text`, and `unit`, the part of its file that it stands on (normalised), when it has one. null
  * when that is not certain, so that the finding is known by its message and file alone. `part`: the entry of `src.units` for
  * `unit`. `former`: the `text` that a baseline can have from before a `${mixin}` in front of it, or a tag with
- * template code in it, was a part of its own, or from before a token was told from its theme. `worse`: the `text` of what the
+ * template code in it, was a part of its own, or from before a token was told from its theme, or a comment from the others. `worse`: the `text` of what the
  * finding was when it was worse; that entry answers for it, and not the other way round.
  * `src`: its file, or null.
  */
@@ -742,8 +765,14 @@ export function aboutOf(src, finding, { kind, subject, worse, former: wasSubject
   const line = src && Number.isInteger(finding.line) ? lineAt(src, finding.line) : null;
   if (!line) return null;
   if (kind === "comment") {
-    const comment = normalizeUnit(commentOn(src, line));
-    return comment ? { text: [kind, comment, namesIn(message).all[0] ?? ""].join("\0") } : null;
+    const { all, byRule, abouts, former } = commentsOn(src, line);
+    if (!former) return null;
+    const name = namesIn(message).all[0] ?? "";
+    if (!abouts.has(name)) {
+      const comment = [...(byRule.get(name.replace(/^dsaf\//, "").toLowerCase()) ?? all)].join(" ");
+      abouts.set(name, { text: [kind, comment, name].join("\0"), former: [kind, former, name].join("\0") });
+    }
+    return abouts.get(name);
   }
   if (kind === "token") {
     const { all, names, mode, sub } = namesIn(message);
