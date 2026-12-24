@@ -42,7 +42,9 @@ import { basename, dirname, extname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { boundary } from "./a11y-boundary.mjs";
-import { assignedTable, docsTable, fieldTable, given, takenBeyondTable } from "./a11y-given.mjs";
+import { assignedTable, docsTable, fieldTable, given, takenBeyondTable, timesOfPatterns } from "./a11y-given.mjs";
+import { oracleCases, truthOf } from "./a11y-pages.mjs";
+import { budgetMs } from "../../skill/scripts/timing-budget-selftest.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
 import "./baseline-scope.mjs";
 import { PUBLISHED, docsTables, publishedPairs } from "./contrast-pairs.mjs";
@@ -225,6 +227,28 @@ test("a11y-given.mjs: the forms in the code are the table of docs/concepts.md, a
   }
   assert.ok(given.length > 4000);
   assert.deepEqual(wrongCases(given), []);
+});
+
+test("a11y-given.mjs: every pattern reads long lists, indents and unclosed code in linear time", () => {
+  const [[ms, head, piece]] = timesOfPatterns(8000);
+  assert.ok(ms < budgetMs(500), `${ms} ms for ${JSON.stringify(head)} and 8000 times ${JSON.stringify(piece)}`);
+});
+
+test("a11y-pages.mjs: headings, ids and landmarks in branches and loops are judged as on the pages that the template can give", () => {
+  const wrong = [];
+  for (const page of oracleCases(3000)) {
+    const { can, must, shown } = truthOf(page);
+    const lines = page.source.split("\n");
+    const active = scanUiContent(page.source, page.file, { tier: "all" }).active;
+    for (const [kind, rule] of [["h", "a11y-heading-order"], ["id", "a11y-no-duplicate-id"]]) {
+      const got = active.filter((f) => f.ruleId === `dsaf/${rule}`).map((f) => Number(/>t(\d+)</.exec(lines[f.line - 1])[1]));
+      for (const n of got) if (shown.has(n) && !can[kind].has(n)) wrong.push(`${rule} for t${n} on no page:\n${page.source}`);
+      for (const n of must[kind]) if (!got.includes(n)) wrong.push(`no ${rule} for t${n}:\n${page.source}`);
+    }
+    const hasNav = active.some((f) => f.ruleId === "dsaf/a11y-landmark-unique");
+    if (hasNav ? can.nav.size === 0 : must.nav.size > 0) wrong.push(`a11y-landmark-unique, ${hasNav ? "on no page" : "missing"}:\n${page.source}`);
+  }
+  assert.deepEqual(wrong, []);
 });
 
 test("contrast-pairs.mjs: the data in the code are the tables of docs/design-system-auditing.md", () => {

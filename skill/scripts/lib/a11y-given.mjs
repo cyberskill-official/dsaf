@@ -150,9 +150,28 @@ function loadsItself(nd) {
 const PATH = /([$@]{0,2}[A-Za-z_]\w*)(?:(?:\??\.|->|::)\$?\w+|\[[^\][]*\])*/.source;
 const SIGN = /\s*(?:(?:\|\||&&|\?\?|\*\*|<<|>>|[-+*/%.&|^])?=(?![=>~])|\+\+|--)/.source;
 const CODE_ASSIGN_RE = new RegExp(
-  `(?<![\\w$@.>:])${PATH}${SIGN}|(?:\\+\\+|--)${PATH}|(?<![$@\\w]|,\\s{0,9})((?:[$@\\w]+\\s*,\\s*)+[$@\\w]+)\\s*=(?![=>~])|(?:\\blist\\s*|(?<![\\w)\\]]))[[({]((?:[^\\][(){}=;]|=>)*)[\\])}]\\s*=(?![=>~])|\\bunset\\s*\\(([^()]*)\\)`,
+  `(?<![\\w$@.>:])${PATH}${SIGN}|(?:\\+\\+|--)${PATH}|(?:\\blist\\s*|(?<![\\w)\\]]))[[({]((?:[^\\][(){}=;]|=>)*)[\\])}]\\s*=(?![=>~])|\\bunset\\s*\\(([^()]*)\\)`,
   "g"
 );
+/** The names in front of the one at `at`, in a list that is assigned: `a, b, c = 1`. Read backwards, so each part is read once. */
+function namesBefore(code, at) {
+  const names = [];
+  let i = at;
+  const back = (re) => {
+    const end = i;
+    while (i > 0 && re.test(code[i - 1])) i--;
+    return code.slice(i, end);
+  };
+  for (;;) {
+    back(/\s/);
+    if (code[i - 1] !== ",") return names;
+    i--;
+    back(/\s/);
+    const name = back(/[$@\w]/);
+    if (!name) return names;
+    names.push(name);
+  }
+}
 export const ASSIGNED = [
   { where: "PHP", forms: ["<?php $NAME = 1; ?>", "<?php $NAME++; ?>", "<?php [$NAME, $z] = f(); ?>", "<?php unset($NAME); ?>"], isCode: true, find: /<\?(?!xml)(?:php\b|=)?([\s\S]*?)(?:\?>|$)/g },
   { where: "ERB, EJS, JSP", forms: ["<% NAME = 1 %>", "<% NAME += 1 %>"], isCode: true, find: /<%(?![@%])([\s\S]*?)%>/g },
@@ -164,7 +183,7 @@ export const ASSIGNED = [
   { where: "Django", forms: ['{% url "a" as NAME %}'], find: /\{%\s*(?!with\b|include\b|for\b)\w+(?:\s(?:(?!%\}|\{%)[\s\S])*?)?\sas(?:var)?\s+(\w+)(?:\s+silent)?\s*%\}/g },
   { where: "Go, Hugo", forms: ["{{ $NAME = 1 }}", "{{ $NAME := 1 }}"], find: /\{\{-?\s*(\$\w+)\s*:?=/g },
   { where: "Smarty", forms: ["{$NAME = 1}", "{assign var=NAME value=1}", '{include file="a" assign=NAME}'], find: /(?<!\{)\{(?:(\$\w+)[\w.[\]>$-]*\s*(?:[-+*/.]?=(?!=)|\+\+|--)|(?:assign|append)\s+(?:[^{}\n]*\bvar\s*=\s*)?["']?(\w+)|\w+\b[^{}\n]*\sassign\s*=\s*["']?(\w+))/g },
-  { where: "FreeMarker", forms: ["<#assign NAME = 1>", "<#global NAME = 1>", "<#local NAME = 1>"], isCode: true, find: /<#(?:assign|global|local)\s+([^<>]*)>/g },
+  { where: "FreeMarker", forms: ["<#assign NAME = 1>", "<#global NAME = 1>", "<#local NAME = 1>"], isCode: true, find: /<#(?:assign|global|local)\s([^<>]*)>/g },
   { where: "JSTL, Struts", forms: ['<c:set var="NAME" value="1"/>', '<c:remove var="NAME"/>', '<fmt:message key="a" var="NAME"/>', '<s:set name="NAME">1</s:set>'], find: /<(?!\w+:(?:forEach|forTokens|iterator)\b)\w+:(?:set\s(?:[^<>"']|"[^"]*"|'[^']*')*?\b(?:var|name)|\w+\s(?:[^<>"']|"[^"]*"|'[^']*')*?\bvar)\s*=\s*["']([\w.]+)/g },
 ];
 /** The assignments of a server template: name -> [{ at }] in order. `isInTag(pos)`: the place is in a tag or a script of the page. */
@@ -187,7 +206,11 @@ export function assignedNames(src, isInTag) {
       else {
         const code = text.replace(CODE_PART_RE, (part) => " ".repeat(part.length));
         if (m[0][1] === "#") add(/^\s*\w+/.exec(code)?.[0], m.index); // `<#assign a>x</#assign>`
-        for (const c of code.matchAll(CODE_ASSIGN_RE)) add(c.slice(1).find((g) => g !== undefined), m.index + m[0].indexOf(text) + c.index);
+        const from = m.index + m[0].indexOf(text);
+        for (const c of code.matchAll(CODE_ASSIGN_RE)) {
+          add(c.slice(1).find((g) => g !== undefined), from + c.index);
+          if (c[1] && c[0].endsWith("=")) add(namesBefore(code, c.index).join(" "), from + c.index);
+        }
       }
     }
   }

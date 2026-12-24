@@ -4,7 +4,7 @@
  * `node tests/rules/a11y-given.mjs` prints it. `given` runs every name of every form: [file name, expectation, source], in the
  * place where the form counts and in the one where it does not.
  */
-import { ASSIGNED, FIELD_NAMES, GIVEN } from "../../skill/scripts/lib/a11y-given.mjs";
+import { ASSIGNED, FIELD_NAMES, GIVEN, assignedNames } from "../../skill/scripts/lib/a11y-given.mjs";
 
 const GIVES = {
   part: "A part of the page",
@@ -30,11 +30,11 @@ const fileOf = ({ where, form, value }) =>
 const ROWS = "<tr><td>1</td><td>2</td></tr>";
 const HEADERS = "a11y-table-headers";
 /** What a rule says when the form stands in a place: [name, sign, rule, markup]. */
-function placesOf({ gives: brings, attr }, form) {
+function placesOf({ gives: brings, attr }, form, isSelfClosed) {
   const isInclude = /^\{% include/.test(form); // `{% include "label.html" %}` is a label and a part of the page
   const gives = isInclude ? "part" : brings;
   // An attribute is on the element that it fills; every other form is in it.
-  const el = (tag, own = "") => (attr ? form.replace("<div", `<${tag}${own}`).replace(/>$/, `></${tag}>`) : `<${tag}${own}>${form}</${tag}>`);
+  const el = (tag, own = "") => (attr ? form.replace("<div", `<${tag}${own}`).replace(/>$/, isSelfClosed ? "/>" : `></${tag}>`) : `<${tag}${own}>${form}</${tag}>`);
   const isPart = gives === "part" ? "-" : "+";
   const isElements = /^(?:part|html)$/.test(gives) ? "-" : "+";
   return [
@@ -63,7 +63,8 @@ for (const row of GIVEN) {
       given.push([file, "+a11y-heading-order", `${around(`<h1>a</h1>${form}<h4>b</h4>`)}\n`]);
       continue;
     }
-    for (const [place, sign, rule, markup] of placesOf(row, form)) {
+    // `<div th:insert="a"/>` is `<div th:insert="a"></div>`.
+    for (const [place, sign, rule, markup] of [...placesOf(row, form), ...(row.attr ? placesOf(row, form, true) : [])]) {
       if (row.value && place === "beside") continue; // `{children}` beside a control is not a label, and `{…}` in `<label>` is any value
       given.push([file, `${sign}${rule}`, `${around(file.endsWith("x") ? markup.replaceAll("'a.mp4'", '"a.mp4"').replace("<input type=\"text\" id=\"a\" name=\"a\">", "<input id=\"a\" />") : markup)}\n`]);
     }
@@ -201,4 +202,22 @@ export function takenBeyondTable(scan, sources) {
     }
   }
 }
+/** Every pattern of the tables on a long run of one piece of code: [milliseconds, head, piece], the slowest first. */
+export function timesOfPatterns(n) {
+  const LONG = " ".repeat(40);
+  const PIECES = ["a, ", "$a, ", "a.", "a[", "(", "[", "{", "{{ ", "{% ", "<", "<% ", "<c:set a='b' ", "a = ", "a\n", ";\n", '"', "\t"].concat(["", "$a,", "10001,", "a = 1;", "'a' => 1,", "a", ", a", "{% set a"].map((text) => `${LONG}${text}\n`), `a${LONG}=${LONG}1;`);
+  const patterns = GIVEN.flatMap((row) => ["call", "comment", "value"].filter((key) => row[key] instanceof RegExp).map((key) => new RegExp(row[key].source.replaceAll("NAME", "(?:include|render)"), `${row[key].flags.replace("g", "")}g`)));
+  const times = [];
+  for (const head of ["", "@if (a) { ", "<?php $b = array(", "<% ", "{% set ", "{{ ", "<c:set ", "@php ", "<#assign "]) {
+    for (const piece of PIECES) {
+      const text = `${head}${piece.repeat(n)}\nend`;
+      const from = performance.now();
+      assignedNames(text, () => false);
+      for (const re of patterns) text.match(re);
+      times.push([Math.round(performance.now() - from), head, piece]);
+    }
+  }
+  return times.sort((a, b) => b[0] - a[0]);
+}
+
 if (process.argv[1]?.endsWith("a11y-given.mjs")) console.log([docsTable(), assignedTable(), fieldTable()].join("\n\n"));

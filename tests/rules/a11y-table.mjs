@@ -10,6 +10,7 @@
  * Part 6: another element has the focus, reads the keys or gives the label.
  * Part 7: the clean side of a11y-still-reported.mjs, and defects that 6a797cd did not report.
  * Part 8: every form that the rules take as given; a11y-boundary.mjs: random forms next to them, which are defects.
+ * Part 9: a control in a label without text, clicks that a container reads, headings in branches and loops.
  * a11y-patterns.mjs: public UI patterns that no rule may report. a11y-still-reported.mjs: real defects that a rule must report.
  */
 import { patterns } from "./a11y-patterns.mjs";
@@ -1391,4 +1392,56 @@ tsx("heading-id", "+a11y-heading-has-content", 'return <h2 id="a" />;');
   add("component-scope.tsx", "-a11y-heading-order", `${NOTE}export const A = ({ Note }) => <main><h1>a</h1><Note /><h4>b</h4></main>;`);
   add("component-other-scope.tsx", "+a11y-heading-order", `${NOTE}export const B = ({ Note }) => <Note />;\nexport const A = () => <main><h1>a</h1><Note /><h4>b</h4></main>;`);
   add("component-module.tsx", "+a11y-heading-order", `${NOTE}export const A = () => <main><h1>a</h1><Note /><h4>b</h4></main>;`);
+}
+
+// ---- Part 9: a control in a label without text, clicks that a container reads, and headings in branches and loops ----
+{
+  const PAGE = (body, head = "<title>T</title>") => `<!DOCTYPE html>\n<html lang="en"><head>${head}</head><body>${body}</body></html>`;
+  const BOX = '<input type="checkbox"/>';
+  const JSX = (s) => `export const A = ({ l, a, t, children, props, go, compact }) => (${s});`;
+  const label = (file, wrap, list) => list.forEach(([sign, s], i) => add(`label-silent-${i}.${file}`, `${sign}${LABEL}`, wrap(s)));
+  label("tsx", JSX, [
+    ...['<label className="s">BOX<span className="slider"/></label>', "<label>BOX</label>", '<label>BOX<svg viewBox="0 0 1 1"><path d="M0"/></svg></label>', '<label>BOX<b aria-hidden="true">x</b></label>', '<label>BOX<img src="a.png" alt=""/></label>', '<div><label htmlFor="a"></label><input id="a" type="checkbox"/></div>', '<div><label htmlFor="a"/><input id="a"/></div>', '<Label htmlFor="a"><i className="x"/></Label>'].map((s) => ["+", s.startsWith("<Label") ? `<p>${s}<input id="a"/></p>` : s]),
+    ...["<label>BOX{t}</label>", "<label>BOX<Text/></label>", "<label>BOX{children}</label>", "<label>BOX{a && <b>x</b>}</label>", "<label {...props}>BOX</label>", '<label aria-label="x">BOX</label>', '<label title="x">BOX</label>', '<label>BOX<img src="a.png" alt={t}/></label>', "<label>BOX<svg><title>x</title></svg></label>", "<label>BOX<span dangerouslySetInnerHTML={{ __html: t }}/></label>", "<label>BOX<span ref={a}/></label>", '<label>BOX<span data-label="x"/></label>', "<label>BOX<span><b>x</b></span></label>", '<Field label="x"><label>BOX</label></Field>', "<Label>x<label>BOX</label></Label>", "<label><input type=\"checkbox\" aria-label=\"x\"/><span/></label>", '<label><input type="checkbox" {...props}/><span/></label>', '<label><input type="file" className="hidden"/><span/></label>', '<div><label htmlFor="a">x</label><label htmlFor="a"/><input id="a" type="checkbox"/></div>'].map((s) => ["-", s]),
+  ].map(([sign, s]) => [sign, s.replace("BOX", BOX)]));
+  label("html", (s) => s, [
+    ["+", PAGE(`<main><label class="switch">${BOX}<span class="slider"></span></label></main>`)], ["-", PAGE(`<main><label>${BOX}<span id="k"></span></label></main><script src="a.js"></script>`)], ["-", `<label>${BOX}<span></span></label>`], ["-", PAGE(`<main><label>${BOX}{{ x }}</label></main>`)],
+    // A hidden label still names its control.
+    ["-", PAGE(`<main><label for="a" style="display:none">Name</label><input id="a"></main>`)], ["-", PAGE(`<main><label for="a" aria-hidden="true">Name</label><input id="a"></main>`)], ["+", PAGE('<main><label for="a"></label><input id="a"></main>')], ["+", PAGE('<main><label for="a"><i class="x"></i></label><input id="a"></main>')],
+  ]);
+  label("vue", (s) => `<template><div><label class="s"><input type="checkbox" v-model="a">${s}</label></div></template>`, [["+", '<span class="slider"/>'], ["-", "<slot/>"], ["-", "{{ a }}"], ["-", '<span v-text="a"/>']]);
+  label("svelte", (s) => `<label class="s"><input type="checkbox" bind:checked={a}>${s}</label>`, [["+", '<span class="slider"></span>'], ["-", "{@render children()}"], ["-", "{a}"]]);
+
+  // A handler that reads which element was clicked can leave out the buttons in the container.
+  const bar = (on) => `<div id="box" onClick={${on}}><button type="button">Bold</button><button type="button">Italic</button></div>`;
+  ["(e) => { if (e.target === e.currentTarget) go(); }", "(e) => { if (e.target !== e.currentTarget) return; go(); }", "(e) => e.currentTarget === e.target && go()", '(e) => { if (e.target.closest("button")) return; go(); }', "(e) => { if ((e.target as HTMLElement).tagName === 'BUTTON') return; go(); }", "({ target, currentTarget }) => { if (target === currentTarget) go(); }", "(e) => { if (e.target instanceof HTMLButtonElement) return; go(); }", "(e) => { if (a.current === e.target) go(); }", "(e) => { const el = e.target as Node; if (el !== a.current) return; go(); }", '(e) => { if (e.target.id !== "box") return; go(); }', "(e) => { if (a.current.contains(e.target)) return; go(); }"].forEach((on, i) => {
+    add(`click-asks-target-${i}.tsx`, `+${CLICK}`, JSX(bar(on)));
+    add(`click-asks-target-${i}-named.tsx`, `+${CLICK}`, `const on = ${on};\n${JSX(bar("on"))}`);
+  });
+  ["go", "() => go()", "(e) => go(e)", "(e) => go(e.target.dataset.id)", "(e) => { e.stopPropagation(); go(); }", "(e) => { if (e.target.value === 'a') go(); }", "(e) => { const b = e.target; go(b.value === 'a'); }", "(e) => { e.currentTarget.classList.toggle('open'); }", "() => { if (a.contains(b)) go(); }"].forEach((on, i) => add(`click-of-buttons-${i}.tsx`, `-${CLICK}`, JSX(bar(on))));
+  [["+", "a.vue", '<template><div @click.self="go"><button>a</button></div></template>'], ["-", "a.vue", '<template><div @click="go"><button>a</button></div></template>'], ["+", "a.svelte", "<div on:click|self={go}><button>a</button></div>"], ["-", "a.svelte", "<div on:click={go}><button>a</button></div>"], ["+", "a.html", PAGE('<main><div onclick="if (event.target === this) go()"><button>a</button></div></main>')], ["-", "a.html", PAGE('<main><div onclick="go(this)"><button>a</button></div></main>')]].forEach(([sign, file, source]) => add(`click-self-${sign === "+" ? "only" : "all"}-${file}`, `${sign}${CLICK}`, source));
+
+  // The props of a library have the role, the keys and the active item of the list that they are on.
+  const ITEM = '<li role="option" aria-selected={a} onClick={go}>t</li>';
+  [["-", `<ul {...getMenuProps()}>${ITEM}</ul>`], ["-", `<ul role="listbox" {...getMenuProps()}>${ITEM}</ul>`], ["-", `<ul {...combo.getListboxProps({ a })}>${ITEM}</ul>`], ["+", `<ul {...props}>${ITEM}</ul>`], ["+", `<div {...getMenuProps()}><ul role="listbox">${ITEM}</ul></div>`], ["+", `<ul {...getMenuItemProps()}>${ITEM}</ul>`]].forEach(([sign, s], i) => add(`list-props-${i}.tsx`, `${sign}${CLICK} ${sign}a11y-interactive-supports-focus`, JSX(s)));
+
+  add("list-props-no-item.tsx", `+${CLICK}`, JSX("<ul {...getMenuProps()}><li onClick={go}>t</li></ul>"));
+
+  // a11y-pages.mjs compares generated templates with all their pages; these are what it does not generate.
+  const LOOPS = { tsx: (c, x, y) => JSX(`<main><h1>a</h1><h2>b</h2><h3>c</h3>{l.map((i) => <div key={i}>{${c} ? ${x} : ${y}}</div>)}</main>`), html: (c, x, y) => PAGE(`<main><h1>a</h1><h2>b</h2><h3>c</h3>{% for i in l %}{% if ${c} %}${x}{% else %}${y}{% endif %}{% endfor %}</main>`) };
+  [["-", "tsx", "compact"], ["+", "tsx", "i.a"], ["+", "tsx", "f(i)"], ["-", "html", "compact"], ["+", "html", "i.a"], ["+", "html", "loop.first"]].forEach(([sign, ext, c], i) => add(`heading-turns-${i}.${ext}`, `${sign}${HEADING}`, LOOPS[ext](c, "<h2>x</h2>", "<h4>y</h4>")));
+  add("heading-turns-set.tsx", `+${HEADING}`, 'export function A({ l }) {\nlet first = true;\nreturn <main><h1>a</h1><h2>b</h2><h3>c</h3>{l.map((i) => { const x = first ? <h2>x</h2> : <h4>y</h4>; first = false; return x; })}</main>;\n}');
+  // The levels of a text that comes in blocks: each has the one above it in another branch.
+  const LEVELS = [2, 3, 4];
+  add("heading-blocks.tsx", `-${HEADING}`, JSX(`<main><h1>a</h1>{l.map((i) => <div key={i}>${LEVELS.map((n) => `{i.t === ${n} && <h${n}>x</h${n}>}`).join("")}</div>)}</main>`));
+  add("heading-blocks-ternary.tsx", `-${HEADING}`, JSX("<main><h1>a</h1>{l.map((i) => <div key={i}>{i.a ? <h2>x</h2> : i.b ? <h3>y</h3> : <h4>z</h4>}</div>)}</main>"));
+  add("heading-blocks.html", `-${HEADING}`, PAGE(`<main><h1>a</h1>{% for i in l %}${LEVELS.map((n, k) => `{% ${k ? "elif" : "if"} i.t == ${n} %}<h${n}>x</h${n}>`).join("")}{% endif %}{% endfor %}</main>`));
+  add("heading-blocks-gap.html", `+${HEADING}`, PAGE('<main><h1>a</h1>{% for i in l %}{% if i.t == 2 %}<h2>x</h2>{% elif i.t == 4 %}<h4>x</h4>{% endif %}{% endfor %}</main>'));
+  add("heading-other-arm.tsx", `+${HEADING}`, JSX("<main><h1>a</h1>{l.length > 0 ? <section><h2>x</h2></section> : <section><h3>y</h3></section>}</main>"));
+  add("heading-other-arm-component.tsx", `+${HEADING}`, JSX("<main><h1>a</h1>{a ? <Foo/> : <h3>y</h3>}</main>"));
+  add("heading-component-before.tsx", `-${HEADING}`, JSX("<main><h1>a</h1>{a && <Foo/>}<h3>y</h3></main>"));
+
+  // The server puts something else in the place of the tag, also of one without an end tag.
+  const PART = '<th:block th:replace="~{f :: x}"/>';
+  [["-", TITLE, PAGE("<main>x</main>", PART)], ["-", TITLE, PAGE("<main>x</main>", '<meta th:replace="~{f :: x}">')], ["-", TITLE, PAGE("<main>x</main>", '<link data-th-replace="~{f :: x}"/>')], ["+", TITLE, PAGE("<main>x</main>", '<meta th:content="a">')], ["-", MAIN, PAGE(PART)], ["-", MAIN, PAGE('<div layout:fragment="x"/>')], ["+", MAIN, PAGE('<div th:text="a"/>')], ["-", HEADING, PAGE(`<main><h1>a</h1>${PART}<h3>b</h3></main>`)], ["+", HEADING, PAGE("<main><h1>a</h1><hr/><h3>b</h3></main>")]].forEach(([sign, rule, source], i) => add(`self-closed-${i}.html`, `${sign}${rule}`, source));
 }

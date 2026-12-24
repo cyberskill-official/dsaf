@@ -19011,6 +19011,26 @@ function a11yNeverOnOnePage(a, b) {
   const outside = (nd) => (nd.guardsOutsideLoop ??= a11yGuardChain(nd).filter((g) => g.pos <= nd.outerLoop));
   return guardsExclude(outside(a), outside(b));
 }
+/** Two elements in one loop that are not even there in two turns of it: `compact` in `items.map((item) => compact ? a : b)` stays the same. */
+function a11yNeverInTwoTurns(a, b) {
+  const inAllTurns = (nd) => (nd.guardsOfAllTurns ??= a11yGuardChain(nd).map((g) => (g.pos <= nd.outerLoop ? g : { ...g, at: undefined, ways: undefined, conds: (g.conds || []).filter(([text]) => isSameInEachTurn(text, g, nd)) })));
+  return a.outerLoop === undefined || a.outerLoop !== b.outerLoop || guardsExclude(inAllTurns(a), inAllTurns(b));
+}
+/** Is this a plain condition on names from outside the loop, that nothing in it changes? */
+function isSameInEachTurn(text, guard, nd) {
+  if (!text || /[\w$]\s*\(|(?:^|[^\w$\])?])\.|[@`]|\b(?:\w*loop|foreach|index|first|last|odd|even|key|this|self|cycle|random)\b/i.test(text)) return false;
+  const names = wordsOf(text.replace(/"[^"]*"|'[^']*'|\.\s*[\w$]+/g, " "));
+  return [...names].every((name) => !nd.isSetInLoop?.(name) && (guard.scopeOf?.(name) ?? "") === (nd.scopeOutsideLoop?.(name) ?? ""));
+}
+/** Is `a` there each time that `b` is? Every branch around it is around `b` too, or its conditions hold where `b` is. */
+function a11yIsThereWith(a, b) {
+  const chain = a11yGuardChain(b);
+  const armOf = (g) => (g.at === undefined ? undefined : a11yGuardSet(chain).arms.get(g.at));
+  const opposites = (g) => (g.opposites ??= (g.conds || []).filter(([text]) => text).map(([text, is]) => [{ ...g, at: undefined, ways: undefined, conds: [[text, !is]] }]));
+  const holds = (g) => armOf(g) === undefined && opposites(g).length > 0 && opposites(g).every((not) => guardsExclude(not, chain));
+  // The arm of a `a ? b : c` in code comes with the conditions as guards of their own.
+  return a11yGuardChain(a).every((g) => (g.at !== undefined && armOf(g) === g.arm) || (/^\? /.test(g.at) && armOf(g) === undefined) || holds(g));
+}
 function guardsExclude(ga, gb) {
   if (ga.length === 0 || gb.length === 0) return false;
   const [x, y] = [a11yGuardSet(ga), a11yGuardSet(gb)];
@@ -19674,12 +19694,28 @@ function a11yInTransientSurface(nd, local) {
   return false;
 }
 
+// A handler that asks which element was clicked: `e.target === e.currentTarget`, `e.target.closest("button")`, `e.target instanceof X`.
+const A11Y_ASKS_TARGET_RE =
+  /\b(?:target|currentTarget)\b\s*[!)]*\s*(?:[!=]==?|instanceof\b)|[!=]==?\s*(?:[\w$]+\s*\??\.\s*)*(?:target|currentTarget|this)\b(?!\s*\??\.)|\btarget\b[^;{}&|]{0,60}?\.\s*(?:closest|matches|tagName|nodeName|localName|nodeType|classList|className)\b|\bcontains\(\s*(?:[\w$]+\s*\??\.\s*)?target\b|\b(?:eventPhase|composedPath)\b/;
+/** Does the code of a handler ask which element was clicked, also as `const el = e.target; if (el !== box) return;` or by the `id` of the container? */
+function a11yAsksTarget(code, id) {
+  const alias = /([A-Za-z_$][\w$]*)\s*(?::[^=;{}]*)?=\s*\(*\s*[\w$]+\s*\??\.\s*target\b(?!\s*\??\.)/.exec(code)?.[1];
+  const text = alias ? code.replace(new RegExp(`(?<![\\w$.])${escapeRegExpA11y(alias)}(?![\\w$])`, "g"), "target") : code;
+  return A11Y_ASKS_TARGET_RE.test(text) || Boolean(id && new RegExp(`["'\`]#?${escapeRegExpA11y(id)}["'\`]`).test(code));
+}
 /**
  * A click handler that a container only receives from its controls: every bit of its content is in a native control that
- * fires `click` on Enter or Space and has no click handler of its own, so the keyboard reaches the same handler.
+ * fires `click` on Enter or Space and has no click handler of its own, so the keyboard reaches the same handler. Not when
+ * the handler asks which element was clicked, since it can then leave out the controls (`@click.self` always does).
  */
-function a11yOnlyBubbledClicks(nd, src) {
-  if (nd.children.length === 0) return false;
+function a11yOnlyBubbledClicks(nd, src, functionOf) {
+  const click = nd.byBase.get("onclick");
+  if (nd.children.length === 0 || /[.|]self\b/.test(click.lowerName)) return false;
+  const written = String(getStaticStringAttr(click) ?? click.expr ?? "");
+  // Also `const on = (e) => e.target === e.currentTarget && go()`, which has no block that a11yClickCode reads.
+  const name = /^\s*(?:this\.)?([\w$]+)\s*;?\s*$/.exec(written)?.[1];
+  const short = name ? [...src.matchAll(new RegExp(`(?<![\\w$])${escapeRegExpA11y(name)}\\s*=[^;\\n]*?=>([^;\\n]*)`, "g"))].map((m) => m[1]) : [];
+  if ([a11yClickCode(nd, src, functionOf)?.body ?? written, ...short].some((code) => a11yAsksTarget(code, getStaticStringAttr(nd.byBase.get("id"))))) return false;
   let at = nd.end;
   for (const ch of nd.children) {
     const type = (getStaticStringAttr(ch.byBase.get("type")) || "").trim().toLowerCase();
@@ -20080,7 +20116,7 @@ function checkA11yNodes(a11yScan) {
     const list = functionsOf().get(name)?.filter((decl) => (!isScript || decl.isMember === isOfThis) && isSameName(isOfThis ? "this" : name, nd.start, decl.at));
     return list?.length === 1 ? list[0] : null;
   };
-  const { isSameName, allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasOpenContent, isOpenElement, hasAccessibleChildName, isEmptyLabel, idTextOf, isCodeId, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement, vueFallthroughRoots, docNames, isHtmlDocFile, isServerHtml, local, noCodeSpans } = a11yScan;
+  const { isSameName, allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasOpenContent, isOpenElement, hasAccessibleChildName, isEmptyLabel, isSilentLabel, idTextOf, isCodeId, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement, vueFallthroughRoots, docNames, isHtmlDocFile, isServerHtml, local, noCodeSpans } = a11yScan;
   // `<input type="file" class="hidden">` (display: none in every utility framework) is opened by a visible button. Other
   // hidden fields are shown by a script later, so they are judged.
   const isHiddenFile = (ch) =>
@@ -20126,13 +20162,24 @@ function checkA11yNodes(a11yScan) {
     }
     return (isChoice && labelForWords.ids.has(path)) || labelForWords.words.has(last);
   };
+  /** Is the control in a label that can have a text? */
+  const isInLabel = (ch) => {
+    if (!ch.inLabel) return false;
+    let known = false; // `inLabel` knows more labels than the ones below
+    for (let p = ch.parent; p; p = p.parent) {
+      if (p.isNative ? p.tag !== "label" : !A11Y_LABEL_COMPONENT_RE.test(p.rawTag)) continue;
+      if (!p.isNative || !isSilentLabel(p)) return true;
+      known = true;
+    }
+    return !known;
+  };
   const isUnnamedControl = (ch) =>
     ch.isNative &&
     /^(?:input|select|textarea)$/.test(ch.tag) &&
     !/^(?:hidden|submit|reset|button|image)$/i.test((getStaticStringAttr(ch.byBase.get("type")) || "").trim()) &&
     !isHiddenFile(ch) &&
     !ch.isHidden &&
-    !ch.inLabel &&
+    !isInLabel(ch) &&
     !ch.hasSpread &&
     !ch.notRendered &&
     !["aria-label", "aria-labelledby", "title"].some((a) => hasNonEmptyOrDynamicAttr(ch.byBase.get(a))) &&
@@ -20296,10 +20343,11 @@ function checkA11yNodes(a11yScan) {
     for (let p = nd.parent; p; p = p.parent) {
       if (!p.isNative) continue;
       if (p.byBase.has("aria-activedescendant")) return true;
-      if (!container && A11Y_COMPOSITE_ROLE_RE.test(getStaticStringAttr(p.byBase.get("role")) || "")) container = p;
+      if (container) continue;
+      // `<ul {...getMenuProps()}>` of Downshift, React Aria and others: the props have the role, the keys and the active item.
+      if (p.hasSpread && /\.\.\.\s*[\w$.]*get\w*(?:Menu|List|Tree|Grid)(?!\w*Item)\w*Props\s*\(/i.test(nonStyleClean.slice(p.start, p.end))) return true;
+      if (A11Y_COMPOSITE_ROLE_RE.test(getStaticStringAttr(p.byBase.get("role")) || "")) container = p;
     }
-    // `<ul role="listbox" {...getMenuProps()}>` of Downshift, React Aria and others: the props have the keys and the active item.
-    if (container?.hasSpread && /\.\.\.\s*[\w$.]*get\w*(?:Menu|List|Tree|Grid|Tab)\w*Props\s*\(/i.test(nonStyleClean.slice(container.start, container.end))) return true;
     const isMenu = /^menuitem/.test(role) || /^\s*(?:menu|menubar|tablist)\b/i.test(getStaticStringAttr(container?.byBase.get("role")) || "");
     if (!managed) readManaged();
     if (!container) return managed.any && !isMenu; // the list is in another component
@@ -20312,6 +20360,29 @@ function checkA11yNodes(a11yScan) {
     return (managed.lists.get(container) || []).some((m) => !(m.ids && id) && !(m.name && name) && !(m.target && !idAttr));
   };
   const headings = []; // the headings before this one in the same scope: { level, nd, end }
+  let loopHeadings = null; // the outermost loop -> the headings in it
+  /** The nearest heading that can be right before `nd` on a page: in the same turn of a loop, or in another arm in the turn before. */
+  const headingBefore = (nd) => {
+    for (const h of headings.slice(-50).reverse()) {
+      if (!a11yNeverTogether(h.nd, nd)) return h;
+      if (a11yNeverInTwoTurns(h.nd, nd)) continue;
+      // Not when another one always stands between the two: later in the turn before, or earlier in this one.
+      if (!loopHeadings) {
+        loopHeadings = new Map();
+        for (const el of nodes) {
+          if (el.outerLoop === undefined || !/^h[1-6]$/.test(el.tag)) continue;
+          if (!loopHeadings.has(el.outerLoop)) loopHeadings.set(el.outerLoop, []);
+          loopHeadings.get(el.outerLoop).push({ at: el.start, el });
+        }
+      }
+      const inLoop = loopHeadings.get(nd.outerLoop) || [];
+      const [i, k] = [lowerBound(inLoop, nd.start), lowerBound(inLoop, h.nd.start + 1)];
+      nd.hasHeadingBefore ??= inLoop.slice(Math.max(0, i - 50), i).some(({ el }) => a11yIsThereWith(el, nd));
+      h.hasHeadingAfter ??= inLoop.slice(k, k + 50).some(({ el }) => a11yIsThereWith(el, h.nd));
+      if (!nd.hasHeadingBefore && !h.hasHeadingAfter) return { ...h, isTurnBefore: true };
+    }
+    return undefined;
+  };
   for (const nd of nodes) {
     if (nd.inRawScript || nd.tag === "" || nd.inOgTemplate) continue;
     const { tag, byBase, hasSpread, isNative } = nd;
@@ -20366,10 +20437,9 @@ function checkA11yNodes(a11yScan) {
             (unresolved ? ` \`<${unresolved.rawTag}>\` is a component whose source DSAF could not read, so this is a duplicate DOM id if it renders \`id\` on an element.` : ""),
           idAttr.offset
         );
-      } else {
-        prevIdNodes.push(nd);
-        seenIds.set(idKey, prevIdNodes);
       }
+      prevIdNodes.push(nd);
+      seenIds.set(idKey, prevIdNodes);
     }
 
     // 8. dsaf/a11y-positive-tabindex
@@ -20565,12 +20635,12 @@ function checkA11yNodes(a11yScan) {
       // A submit or reset button without `value` has a default name; an empty `value` takes it away.
       const isEmptySubmit = docNames && tag === "input" && /^(?:submit|reset)$/.test(staticType) && byBase.has("value") && !docNames.scripted(nd);
       if (tag === "input" && !typeUnknown && (staticType === "button" || isEmptySubmit)) {
-        if (!hasAriaName && !hasNonEmptyOrDynamicAttr(byBase.get("value")) && !nd.inLabel && !hasIdMatch) {
+        if (!hasAriaName && !hasNonEmptyOrDynamicAttr(byBase.get("value")) && !isInLabel(nd) && !hasIdMatch) {
           pushA11y(nd, "dsaf/a11y-button-name", `\`<input type="${staticType}">\` element has no accessible name (add \`value\`, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
         }
       } else {
         const isExemptInputType = tag === "input" && (typeUnknown || isHiddenFile(nd) || /^(?:hidden|submit|reset)$/.test(staticType));
-        if (!isExemptInputType && !hasAriaName && !nd.inLabel && !hasIdMatch && !inLabelledField() && !isShownInLabel(nd) && !hasLabelOutput(nd)) {
+        if (!isExemptInputType && !hasAriaName && !isInLabel(nd) && !hasIdMatch && !inLabelledField() && !isShownInLabel(nd) && !hasLabelOutput(nd)) {
           if (tag === "select") {
             pushA11y(nd, "dsaf/a11y-select-name", `\`<select>\` element is missing an accessible label (\`<label>\`, \`aria-label\`, or \`aria-labelledby\`).${refNote}`);
           } else {
@@ -20612,7 +20682,7 @@ function checkA11yNodes(a11yScan) {
       // A handler that only cancels navigation or propagation (`e => { if (...) e.preventDefault() }`) activates nothing.
       // So does a directive with modifiers and no expression (Vue `@click.stop`, `@click.prevent`): it runs no code.
       const hasClick = byBase.has("onclick") && runsHandler(byBase.get("onclick")) && !a11yClickOnlyCancels(byBase.get("onclick"));
-      if (hasClick && !a11yOnlyBubbledClicks(nd, nonStyleClean)) {
+      if (hasClick && !a11yOnlyBubbledClicks(nd, nonStyleClean, functionOf)) {
         const hasKey = Boolean(byBase.get("onkeydown") || byBase.get("onkeyup") || byBase.get("onkeypress"));
         if (!hasKey && (hasFocusElsewhere(nd, primaryRole) || a11yIsBackdrop(nd, nonStyleClean) || a11yDelegatesClick(nd, nonStyleClean, functionOf))) {
           // The mouse needs this element, the keyboard may have a way of its own (Escape, a focusable child): not judged.
@@ -20871,11 +20941,10 @@ function checkA11yNodes(a11yScan) {
           a11yScan.prevHeadingScope = scopeKey;
           headings.length = 0;
         }
-        let prev = headings[headings.length - 1];
-        // The heading of another branch is not on the page together with this one: the one before it counts.
-        if (prev && headingLevel - prev.level > 1) prev = headings.slice(-50).findLast((h) => !a11yNeverTogether(h.nd, nd));
+        const prev = headingBefore(nd);
         // A component around this heading adds one above it only when it gets a title (`<Card title="x"><h3>`).
-        const canHoldHeading = (w) => w.at >= prev.end && w.at < nd.start && !(w.self?.isCustomComponent && w.self.closeStart > nd.start && !a11yHasTitleProp(w.self));
+        const isBetween = (w) => (w.at >= prev.end && w.at < nd.start) || (prev.isTurnBefore && w.self?.outerLoop === nd.outerLoop);
+        const canHoldHeading = (w) => isBetween(w) && !(w.self && !prev.isTurnBefore && a11yNeverTogether(w.self, nd)) && !(w.self?.isCustomComponent && w.self.closeStart > nd.start && !a11yHasTitleProp(w.self));
         if (prev && headingLevel - prev.level > 1 && !a11yScan.contentFromElsewhere().some(canHoldHeading)) {
           pushA11y(
             nd,
@@ -21014,7 +21083,9 @@ function a11yContentFromElsewhere({ nodes, local, src, isServerHtml, includeAt }
   const out = [];
   for (const nd of nodes) {
     if (nd.inRawScript || nd.inSvg) continue;
-    const isPlace = isServerHtml && !nd.isVoid && !A11Y_LEAF_RE.test(nd.tag) && !A11Y_PHRASING_PARENT_RE.test(nd.tag) && !/^t(?:able|body|head|foot|r)$/.test(nd.tag) && isFilled(nd, "part");
+    // `<meta th:replace="…">`: the server puts something else in the place of the tag. `<div th:insert="…"/>` has the content of the long form.
+    const hasPlace = !A11Y_VOID_HTML_TAGS.has(nd.tag) || nd.attrs.some((a) => /^(?:data-)?th[:-]replace$/.test(a.lowerName));
+    const isPlace = isServerHtml && hasPlace && !A11Y_LEAF_RE.test(nd.tag) && !A11Y_PHRASING_PARENT_RE.test(nd.tag) && !/^t(?:able|body|head|foot|r)$/.test(nd.tag) && isFilled(nd, "part");
     const isInclude = isServerHtml && (nd.rawTag.includes(":") || nd.tag === "partial") ? isGivenElement("part", nd.rawTag) : a11yIsOpaqueComponent(nd, local);
     if (isPlace || isInclude || nd.tag === "slot") out.push({ at: nd.start, parent: nd.parent, self: nd });
   }
@@ -21355,6 +21426,8 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
   }
   const setGuard = (nd, guard) => (nd.branchGuard = guard && { ...guard, scopeOf: scopeIn(nd, nd.templateLoops) });
   let noCodeSpans = []; // tags without the code of their attributes, strings and text
+  let setInLoop = null; // `let first = true` before a `.map()`, Svelte's `{@const a = item.b}`
+  const isSetInLoop = (name) => (setInLoop ??= new Set([...nonStyleClean.matchAll(hasScopes ? /\b(?:let|var)\s+([\w$]+)/g : /\{@const\s+([\w$]+)/g)].map((m) => m[1]))).has(name);
   const setVueGuard = (nd) => setGuard(nd, vueBranchGuard(nd, nonStyleClean));
   if (braceExprs || allowJsxForFile || mustacheExprs) {
     const braces = readCode();
@@ -21362,6 +21435,8 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
     for (const nd of nodes) {
       if (nd.inRawScript) continue;
       nd.outerLoop = sortedSpanAt(nd.start, braces?.loops || [])?.[0] ?? nd.outerLoop;
+      if (nd.outerLoop !== undefined) nd.isSetInLoop = isSetInLoop;
+      if (nd.outerLoop !== undefined && hasScopes) nd.scopeOutsideLoop = jsScopeIn(braces, nd.outerLoop);
       if (mustacheExprs) setVueGuard(nd);
       const guards = hasScopes && jsxBranchGuards(nd, braces);
       if (guards) nd.branchGuards = [...(nd.branchGuards || []), ...guards];
@@ -21371,7 +21446,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
   if (isHtmlDocFile) {
     const skipSpans = [...openTags.map((t) => [t.start, t.end]), ...nodes.filter((n) => n.isRawScriptTag).map((n) => [n.end, n.closeStart])].sort((a, b) => a[0] - b[0]);
     const changes = assignedNames(nonStyleClean, (at) => isOffsetInSortedSpans(at, skipSpans));
-    const versioned = (pos, scopeOf) => (changes.size === 0 ? scopeOf : (name) => `${scopeOf?.(name) ?? ""}#${lowerBound(changes.get(name) || [], pos)}`);
+    const versioned = (pos, scopeOf) => (changes.size === 0 ? scopeOf : (name) => `${scopeOf?.(name) ?? ""}${changes.has(name) ? `#${lowerBound(changes.get(name), pos)}` : ""}`);
     const setServerGuard = (nd, guard) => (setGuard(nd, guard).scopeOf = versioned(nd.start, nd.branchGuard.scopeOf));
     markTemplateBranches(nodes, nonStyleClean, skipSpans, versioned);
     // Angular's `*ngIf="a; else b"`: the element is one arm, `<ng-template #b>` the other.
@@ -21561,6 +21636,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   };
   const isSvelte = /\.svelte$/i.test(filePath);
   const isAngular = isHtmlDocFile && isAngularTemplate(filePath, nonStyleClean);
+  const isServerHtml = isHtmlDocFile && !isAngular;
   const withoutControls = (text) => {
     if (isSvelte ? text.includes("{") : isAngular && text.includes("}")) text = withoutBlocks(text);
     if (braceExprs || allowJsxForFile) return text.includes("{") ? blankEmptyExprs(text) : text;
@@ -21844,6 +21920,45 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 
   // `<Label></Label>`, `<Label htmlFor="a" />` with no property that can be its text. `<EmailLabel htmlFor="a" />` can have a text of its own.
   const isEmptyLabel = (ch) => (ch.closeEnd > ch.end || /^(?:\w+\.)?(?:Form|Field|Input)?Label(?:\.Root)?$/.test(ch.rawTag)) && !ch.hasSpread && ch.attrs.every((a) => /^(?:class(?:name)?|style|key|for|htmlfor|id)$/.test(a.baseName)) && !hasNonEmptyTextOrExpr(ch) && !hasAccessibleChildName(ch);
+  /**
+   * Proof that a `<label>` has no text for its control: `<label class="switch"><input type="checkbox"><span class="slider"></span></label>`.
+   * Everything in it is an element without text, a name or an attribute that can bring one. Not judged with two controls,
+   * and in a page only when the page is complete (readDocumentNameRefs): else a script can fill it. A label that is hidden
+   * itself still gives its name (accname 1.2, step 2A).
+   */
+  const silentLabels = new Map();
+  const isSilentLabel = (label) => {
+    if (!silentLabels.has(label)) silentLabels.set(label, readSilentLabel(label));
+    return silentLabels.get(label);
+  };
+  const readSilentLabel = (label) => {
+    if ((isHtmlDocFile && !docNames && !/\.component\.html$/i.test(filePath)) || (label.closeEnd <= label.end && (isHtmlDocFile || !label.isVoid))) return false;
+    let controls = 0;
+    const stack = [label];
+    while (stack.length > 0) {
+      const el = stack.pop();
+      if (el !== label && el.isNative && /^(?:input|select|textarea)$/.test(el.tag)) {
+        if (++controls > 1) return false;
+        continue;
+      }
+      if (!el.isNative || el.hasSpread) return false;
+      if (isAttrAriaTrue(el.byBase.get("aria-hidden")) || el.notRendered) {
+        if (el === label) return false;
+        continue;
+      }
+      if (el.tag === "svg" || (el.tag === "img" && getStaticStringAttr(el.byBase.get("alt"))?.trim() === "")) continue; // a `<title>` and `aria-label`: hasAccessibleChildName
+      if (docNames?.scripted(el) || !el.attrs.every((a) => /^(?:class(?:name)?|style|key|for|htmlfor|id|on[a-z]+)$/.test(a.baseName))) return false;
+      let at = el.end;
+      let own = "";
+      for (const ch of el.children) {
+        own += nonStyleClean.slice(at, ch.start);
+        at = Math.max(ch.end, ch.closeEnd);
+      }
+      if (checkStrippedTextOrExpr(withoutControls(own + nonStyleClean.slice(at, Math.max(at, el.closeStart))))) return false;
+      stack.push(...el.children);
+    }
+    return !hasAccessibleChildName(label);
+  };
   // Every `<label for>` of the file: the elements that name an id, and the expressions of the ones that are not static.
   const labelForStaticIds = new Map();
   const labelForDynamicExprs = new Set();
@@ -21864,7 +21979,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   for (const nd of nodes) {
     if (nd.inRawScript || nd.tag === "") continue;
     // A component gives the label too: `<Label for>`, or `htmlFor` on any component (`<Text as="label" htmlFor>`).
-    if (nd.isNative ? nd.tag === "label" : (A11Y_LABEL_COMPONENT_RE.test(nd.rawTag) || nd.byBase.has("htmlfor")) && !local.hasNoLabel(nd.moduleTag) && !isEmptyLabel(nd)) {
+    if (nd.isNative ? nd.tag === "label" && !isSilentLabel(nd) : (A11Y_LABEL_COMPONENT_RE.test(nd.rawTag) || nd.byBase.has("htmlfor")) && !local.hasNoLabel(nd.moduleTag) && !isEmptyLabel(nd)) {
       const fAttr = nd.byBase.get("for") || nd.byBase.get("htmlfor");
       if (fAttr) addLabelFor(nd, fAttr);
     }
@@ -21914,7 +22029,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   const navNodes = [];
   let elsewhere = null;
   // In an Angular template `{{ }}` is text and `@if` a condition, so only its components count.
-  const isServerHtml = isHtmlDocFile && !isAngular;
   const contentFromElsewhere = () => (elsewhere ||= a11yContentFromElsewhere({ nodes, local, src: nonStyleClean, isServerHtml, includeAt }));
   // Vue attribute fallthrough: a component passes the attributes written on it on to its root, unless it sets
   // `inheritAttrs: false`. A page has no caller that writes attributes on it.
@@ -21931,6 +22045,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     isOpenElement,
     hasAccessibleChildName,
     isEmptyLabel,
+    isSilentLabel,
     idTextOf,
     isCodeId,
     isSameName,
