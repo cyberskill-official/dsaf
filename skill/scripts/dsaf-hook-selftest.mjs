@@ -27,6 +27,7 @@ import { registeredRules } from "./rule-api.mjs";
 import { namedColorsInValue } from "./rules/named-color.mjs";
 import { colorLiteralIn } from "./rules/style-object-color.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
+import { focusFixDisagreements } from "./fix-floor-selftest.mjs";
 import { createSections } from "./sections-selftest.mjs";
 import { assertGrowth, budgetMs, cpuMs } from "./timing-budget-selftest.mjs";
 
@@ -16739,7 +16740,10 @@ export function runSelfTest({
         // `.x:focus` shows the focus of `.x.on`, although it shows none on `.x.other`.
         ["the variant of another reset", [".x.on { outline: none; } .x:focus { border-color: navy; } .x.other { border-color: navy; }"], outline, 0],
         ["the border of a wrapper", [".w { border: 1px solid red; } .w:focus-within { border-color: red; } .w .x:focus { outline: none; }"], outline, 1],
-      ]) assert.equal(count(source, rule), expected, `R14-checker-65 ${name}: ${source[0]}`);
+      ]) {
+        assert.equal(count(source, rule), expected, `R14-checker-65 ${name}: ${source[0]}`);
+        if (rule === outline) assert.deepEqual(focusFixDisagreements(...source), [], `R14-checker-65 ${name}: \`dsaf fix\` and the scan agree`);
+      }
       assert.match(scanUiContent(".btn { @apply border border-red-500 focus:outline-none focus:border-red-500; }", "a.css").active[0].message, /without paired/, "R14-checker-65 the message names no CSS declaration that the file does not have");
     }
   });

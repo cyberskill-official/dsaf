@@ -20,6 +20,45 @@ import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { findingFixPlannable, isTokenFixPlannable } from "./token-fix.mjs";
 import { createSections } from "./sections-selftest.mjs";
+import { applyFloorFixes as applyFixes } from "./fix-floor.mjs";
+
+const FOCUS_RULES = ["no-outline-none-naked", "focus-outline-keyboard-only"];
+/**
+ * Where `dsaf fix` and the scan do not agree about the focus of a style sheet (or a component), [] when they do: each finding is edited or
+ * listed, no finding that is not listed is left after the edit, a second run changes nothing, and a line without a finding stays.
+ */
+export function focusFixDisagreements(text, file = "a.css") {
+  const dir = mkdtempSync(join(tmpdir(), "dsaf-fix-agree-"));
+  try {
+    mkdirSync(join(dir, ".git"));
+    const fix = (source) => {
+      writeFileSync(join(dir, file), source);
+      const { manualSkipped } = applyFixes(dir, { dryRun: false, dsCss: false, rules: FOCUS_RULES });
+      return { after: readFileSync(join(dir, file), "utf8"), listed: manualSkipped.length };
+    };
+    const scan = (source) => scanUiContent(source, file, { tier: "all" }).active.filter((f) => FOCUS_RULES.includes(f.ruleId.slice(5)));
+    const found = scan(text);
+    const { after, listed } = fix(text);
+    const out = [];
+    if (after === text && listed !== found.length) out.push(`${found.length} findings, ${listed} listed, no edit`);
+    if (scan(after).length > listed) out.push(`${scan(after).length} findings left, ${listed} listed`);
+    if (fix(after).after !== after) out.push("a second run edits");
+    const lines = after.split("\n");
+    let at = 0;
+    text.split("\n").forEach((line, i) => {
+      if (found.some((f) => f.line === i + 1)) return;
+      const next = lines.indexOf(line, at);
+      if (next === -1) out.push(`line ${i + 1} has no finding and is changed`);
+      else at = next + 1;
+    });
+    // The same on one line, where only the column tells the rules apart.
+    const flat = (source) => source.replace(/\s+/g, "");
+    if (file.endsWith(".css") && flat(fix(text.replaceAll("\n", "")).after) !== flat(after)) out.push("another result on one line");
+    return out.map((reason) => `${reason}:\n${text}\n=>\n${after}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 export function runSelfTest({
   FIX_MODULE_URL,
@@ -5622,6 +5661,34 @@ export function runSelfTest({
         assert.equal(ctrlPlan.patchesPlanned, 1, "C12-03 clean control: unrelated unfixable .other must not block .btn");
       }
     }
+  });
+
+  section("r14-tokens-82", () => {
+    // R14-tokens-82: `dsaf fix` and the scan agree on random sheets, see focusFixDisagreements().
+    let seed = 79;
+    const random = (n) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const pick = (list) => list[random(list.length)];
+    const some = (max, make) => [...new Set(Array.from({ length: 1 + random(max) }, make))];
+    const names = [".btn", ".btn", "button", ".btn.on", ".btn[aria-selected=true]", ".tab", ".w .btn", ".w .btn.on"];
+    const states = ["", "", ":hover", ":focus", ":focus", ":focus-visible", ":focus-visible", ":disabled", ":active", ":focus:not(:focus-visible)", ":focus-within"];
+    const decls = ["border-color: var(--a)", "border-color: var(--b)", "border: 1px solid var(--a)", "box-shadow: 0 0 0 2px var(--a)", "box-shadow: none", "background: navy", "background: white", "outline: 0", "outline: none", "outline: none !important", "outline: 2px solid red"];
+    const utilities = ["outline-none", "focus:outline-none", "focus:ring-2", "ring-2", "border", "focus:border-red-500", "bg-white", "focus:bg-white", "focus:bg-gray-100", "focus-visible:ring-2"];
+    const rule = () => `${some(2, () => pick(names) + pick(states)).join(", ")} { ${random(5) ? some(3, () => pick(decls)).join("; ") : `@apply ${some(4, () => pick(utilities)).join(" ")}`}; }`;
+    for (let i = 0; i < 120; i++) {
+      const within = random(4) ? [] : [`${pick(["@media (max-width: 600px)", "@layer a"])} {`, rule(), "}"];
+      assert.deepEqual(focusFixDisagreements([rule(), ...some(4, rule), ...within, ""].join("\n")), [], "R14-tokens-82");
+    }
+    // On one line, a rule that the scan does not report stays.
+    const { after } = applyTo("r14-tokens-82", { "a.css": ".a:focus { outline: 0; background: #eee; }.b:focus { outline: 0; }.c, .d:focus { @apply focus:ring-2; }.e { @apply focus:ring-2; }\n" }, { rules: FOCUS_RULES });
+    assert.equal(after["a.css"], ".a:focus { outline: 0; background: #eee; }.b:focus:where(:not(:focus-visible)) { outline: 0; }\n.b:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }.c, .d:focus { @apply focus:ring-2; }.e { @apply focus-visible:ring-2; }\n", "R14-tokens-82");
+    // A ring that another reset takes away again is named.
+    const left = applyTo("r14-tokens-82", { "a.css": ".btn { outline: 0; }\n.btn.on:focus-within { outline: 0; }\n" }, { rules: FOCUS_RULES });
+    assert.match(left.reasons.join("\n"), /a\.css:1 the ring is added, but another focus rule/, "R14-tokens-82");
   });
 
   section("r14-checker-59", () => {

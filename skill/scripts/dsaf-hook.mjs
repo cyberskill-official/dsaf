@@ -4943,9 +4943,7 @@ export function findAtApplyOutlineRemovals(body) {
 
 // dsaf/no-outline-none-naked: visible focus indicators other than a ring, outline or border. A focused (or
 // roving-focus highlighted) state that changes the background, adds an underline or a box shadow is a visible
-// indicator; a text color change alone is not. Plain CSS follows the same rule for the background through
-// hasFocusBackgroundIndicator (a `:focus` / `:focus-visible` rule whose background draws a colour that differs from the
-// element's own background).
+// indicator; a text color change alone is not. Plain CSS follows the same rule for the background (createStateLooks).
 const TW_ALT_FOCUS_STATE_COND_RE =
   /^data-(?:\[\s*(?:highlighted|focus|focused|focus-visible)(?:\s*=\s*["']?true["']?)?\s*\]|highlighted|focus|focused|focus-visible)$/i;
 const TW_ALT_FOCUS_SHADOW_CORE_RE = new RegExp(`^shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner))?${TW_SHADOW_ALPHA_MOD}$`, "i");
@@ -11868,69 +11866,6 @@ export function focusBackgroundColorKey(val) {
   };
   return key(hue(hDeg + 1 / 3) * 255, hue(hDeg) * 255, hue(hDeg - 1 / 3) * 255, alphaOf(parts[3]));
 }
-// Per sibling-array index for hasFocusBackgroundIndicator (rebuilt when the array changes length): the blocks by their
-// sorted branch list and by each normalised branch, so N focus rules do not each rescan and renormalise N blocks.
-const focusBgSiblingIndexCache = new WeakMap();
-function getFocusBgSiblingIndex(siblings) {
-  let idx = focusBgSiblingIndexCache.get(siblings);
-  if (idx && idx.len === siblings.length) return idx;
-  idx = { len: siblings.length, has: new Set(siblings), bySelKey: new Map(), byBranch: new Map() };
-  const add = (map, key, v) => {
-    const list = map.get(key);
-    if (list) list.push(v);
-    else map.set(key, [v]);
-  };
-  siblings.forEach((o, i) => {
-    if (!o || o.inKeyframes || o.inStartingStyle) return;
-    const norm = splitTopLevelCommas(String(o.resolvedSelector || o.selector || "")).map((s) => normalizeCssSelectorCase(s.trim()));
-    for (const b of new Set(norm)) add(idx.byBranch, b, i);
-    add(idx.bySelKey, norm.filter(Boolean).sort().join(","), o);
-  });
-  focusBgSiblingIndexCache.set(siblings, idx);
-  return idx;
-}
-export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks = [], blk = null) {
-  const FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/gi;
-  const branches = splitTopLevelCommas(String(selector || "")).map((s) => s.trim()).filter(Boolean);
-  if (branches.length === 0) return false;
-  if (!branches.every((b) => new RegExp(FOCUS_RE.source, "i").test(stripNotPseudo(extractSubjectSelector(b))))) return false;
-  const focusConds = new Set(Array.isArray(blk?.conditions) ? blk.conditions : []);
-  const siblings = Array.isArray(siblingBlocks) ? siblingBlocks : [];
-  // Rules with the same focus selector cascade together: the winning background over all of them (in document order)
-  // is what shows on focus, and one of them that sets a background drawing nothing (under any condition) defeats it.
-  const selKey = (sel) => splitTopLevelCommas(String(sel || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean).sort().join(",");
-  const ownKey = selKey(selector);
-  const sibIdx = siblings.length > 0 ? getFocusBgSiblingIndex(siblings) : null;
-  const sameSel = blk && sibIdx?.has.has(blk) ? sibIdx.bySelKey.get(ownKey) || [] : [];
-  let decl = null;
-  for (const o of sameSel.length > 0 ? sameSel : [null]) {
-    const oConds = Array.isArray(o?.conditions) ? o.conditions : [];
-    const d = lastTopLevelBackgroundDecl(o === null || o === blk ? body : o.body);
-    if (!d && o === blk && lastTopLevelBackgroundDecl(blk?.body)) return false; // blank in `body`: it shows no focus
-    if (!d) continue;
-    if (!oConds.every((c) => focusConds.has(c))) {
-      if (!backgroundDeclDrawsColor(d)) return false;
-      continue;
-    }
-    if (!decl || d.imp || !decl.imp) decl = d;
-  }
-  if (!decl || !backgroundDeclDrawsColor(decl)) return false;
-  const baseKeys = new Set(branches.map((b) => normalizeCssSelectorCase(b.replace(FOCUS_RE, "").trim())).filter(Boolean));
-  let baseVal = null;
-  // Only blocks with a branch equal to a base key, in document order.
-  const basePositions = new Set();
-  for (const k of baseKeys) for (const i of sibIdx?.byBranch.get(k) || []) basePositions.add(i);
-  for (const i of [...basePositions].sort((a, b) => a - b)) {
-    const other = siblings[i];
-    if (other === blk) continue;
-    const otherConds = Array.isArray(other.conditions) ? other.conditions : [];
-    if (!otherConds.every((c) => focusConds.has(c))) continue;
-    const od = lastTopLevelBackgroundDecl(other.body);
-    if (od) baseVal = od.val;
-  }
-  // The same colour in another notation (#fff and #FFFFFF, white and rgb(255 255 255)) is no change.
-  return baseVal === null || focusBackgroundColorKey(baseVal) !== focusBackgroundColorKey(decl.val);
-}
 
 // dsaf/no-outline-none-naked companion classes: a class whose stylesheet definition draws the focus indicator of the
 // element that drops its outline. A definition is an unconditional `@utility name`, `.name` or `.theme .name` block
@@ -12001,11 +11936,12 @@ function companionTargetText(txt) {
  * removal, `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1
  * when a `.name:focus(-visible)` rule draws an indicator, and `targetTexts` holds one companionTargetText per `@apply`
  * definition (sorted, so the index does not depend on file order). One pass over the blocks, one anchored match per
- * selector. A `.name:focus(-visible)` rule that sets a background is compared with the `.name` rules of the same block
- * list (hasFocusBackgroundIndicator): a focus background equal to the base one is no indicator. A base background set
- * only in another stylesheet stays unknown, and the focus background then counts.
+ * selector. A `.name:focus(-visible)` rule is judged as a rule that removes the outline would be, by the rules of the same
+ * block list: a focus background equal to the base one is no indicator. A base background set only in another stylesheet
+ * stays unknown, and the focus background then counts.
  */
 export function addCompanionClassDefs(blocks, acc) {
+  let checker = null;
   for (const b of blocks || []) {
     if (!b || b.inKeyframes || b.inStartingStyle || (Array.isArray(b.conditions) && b.conditions.length > 0)) continue;
     const sel = String(b.resolvedSelector || b.selector || "").trim().replace(/\s+/g, " ");
@@ -12024,7 +11960,8 @@ export function addCompanionClassDefs(blocks, acc) {
     }
     let entry = acc.get(name);
     if (isFocus) {
-      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel, blocks, b)) {
+      checker ||= createFocusSafetyChecker(blocks);
+      if (hasVisibleFocusIndicator(checker.bodyOf(b, sel), sel) || checker(sel, b)) {
         if (!entry) acc.set(name, (entry = [0, 0, 0, 0, []]));
         entry[3] = 1;
       }
