@@ -17052,6 +17052,124 @@ export function runSelfTest({
       assert.ok(count > 60 && count < 340, `R14-checker-68: the templates hold both results (${count})`);
     }
   });
+  section("r14-checker-69", () => {
+    const has = (rule, text, file = "a.css") => scanUiContent(text, file, { tier: "all", profile: "strict" }).active.some((f) => f.ruleId === `dsaf/${rule}`);
+    const [off, ring, line] = ["outline: none;", "box-shadow: 0 0 0 2px navy;", "outline: 2px solid navy;"];
+    const naked = (text, isFound, file) => assert.equal(has("no-outline-none-naked", text, file), isFound, `R14-checker-69 ${text}`);
+
+    // `[a=b]`, `[a='b']` and `[a="b"]` are one selector.
+    for (const list of [['[aria-pressed="true"]', "[aria-pressed='true']", "[aria-pressed=true]"], ['[type="text"]', "[type='text']", "[type=text]"]]) {
+      for (const one of list) for (const two of list) {
+        naked(`.x${one} { ${off} } .x${two}:focus-visible { ${line} }`, false);
+        naked(`.x${one} { ${off} } .x${two}:focus-visible { ${ring} }`, false);
+        naked(`.p${one} .x:focus { ${off} } .p${two} .x:focus-visible { ${line} }`, false);
+        naked(`.x:not(${one}) { ${off} } .x:not(${two}):focus-visible { ${line} }`, false);
+        assert.equal(has("focus-outline-keyboard-only", `.x${one}:focus { ${line} } .x${two}:focus-visible { ${line} }`), false, `R14-checker-69 ${one} ${two}`);
+      }
+      naked(`.x${list[0]} { ${off} } .x${list[1].replace(/'(.)/, "'no$1")}:focus-visible { ${line} }`, true);
+    }
+
+    // A focus rule behind `:not(:active)` counts with its own declarations.
+    for (const state of [":focus:not(:active)", ":focus:not(:hover)", ":not(:active):focus-visible"]) {
+      for (const look of ["background: navy;", "background-color: var(--focus);", ring, "border: 1px solid navy;"]) naked(`.x { background: white; } .x${state} { ${off} ${look} }`, false);
+      for (const look of ["", "background: white;", "background: none;"]) naked(`.x { background: white; } .x${state} { ${off} ${look} }`, true);
+    }
+
+    // A disabled control cannot take the focus. An element with `.disabled` or `aria-disabled` can.
+    for (const guard of [":not(:disabled)", ":not([disabled])", ":enabled"]) {
+      for (const look of [line, ring, "border: 2px solid navy;"]) naked(`.x { ${off} } .x${guard}:focus-visible { ${look} }`, false);
+      naked(`.x { ${off} } .x:focus-visible${guard}::after { content: ""; ${ring} }`, false);
+      naked(`.x${guard}:focus { ${off} } .x${guard}:focus::after { content: ""; ${ring} }`, false);
+      naked(`.x${guard}:focus-visible { ${line} } .x:focus { ${off} }`, false); // the guard has a specificity
+      naked(`.x${guard}:focus { ${off} } .x:focus-visible { ${line} }`, true);
+      const inOtherFile = [{ selector: `.x${guard}:focus-visible`, body: line, conditions: [] }];
+      assert.equal(scanUiContent(`.x { ${off} }`, "a.css", { externalCssBlocks: inOtherFile }).counts.floor, 0, `R14-checker-69 ${guard} in another file`);
+    }
+    for (const guard of [":not(.disabled)", ':not([aria-disabled="true"])', ":not(:disabled):not(.y)"]) naked(`.x { ${off} } .x${guard}:focus-visible { ${line} }`, true);
+    for (const [variant, isFound] of [["enabled:focus-visible", false], ["focus-visible:not-disabled", false], ["not-aria-disabled:focus-visible", true], ["hover:focus-visible", true]]) {
+      naked(`<button class="outline-none ${variant}:ring-2">x</button>`, isFound, "a.html");
+      naked(`.x { @apply outline-none ${variant}:ring-2; }`, isFound);
+    }
+
+    // Only `:where(*)` is the reset of every element, which any focus style takes back.
+    for (const [list, isFound] of [["*", false], [" * ", false], [".card, button", true], [".link, button", true], [".link", false]]) naked(`:where(${list}) { ${off} } .link:focus-visible { ${line} }`, isFound);
+
+    // What minifiers write for one value, in both directions.
+    for (const [one, two, another] of [
+      ["background: none", "background: 0 0", "background: #eee"],
+      ["background: transparent", "background: 0 0", "background: #eee"],
+      ["background-color: transparent", "background: #0000", "background: #eee"],
+      ["background: #fff none", "background: white", "background: #eee"],
+      ["border: 0", "border: none", "border: 3px solid green"],
+      ["outline: 0", "outline: none", "outline: 3px solid green"],
+      ["padding: 0px", "padding: 0", "padding: 9px"],
+      ["color: rgb(18, 52, 86)", "color: #123456", "color: green"],
+      ["color: tan", "color: #d2b48c", "color: green"],
+      ["font-weight: bold", "font-weight: 700", "font-weight: 300"],
+      ["font-weight: normal", "font-weight: 400", "font-weight: 300"],
+    ]) {
+      for (const [rest, reset] of [[one, two], [two, one]]) {
+        const sheet = (last) => `button { ${rest}; } button:hover { ${another}; } button:disabled:hover { ${last}; }`;
+        assert.equal(has("no-hover-on-disabled", sheet(reset)), false, `R14-checker-69 ${sheet(reset)}`);
+        assert.equal(has("no-hover-on-disabled", sheet(another)), true, `R14-checker-69 ${sheet(another)}`);
+        if (!/^(?:background|border)/.test(rest)) continue;
+        naked(`.x { ${rest}; } .x:focus { ${off} ${reset}; }`, true);
+        naked(`.x { ${rest}; } .x:focus { ${off} ${another}; }`, false);
+      }
+    }
+    naked("input{border:1px solid #ccc}input:focus{outline:0;background:0 0;border-color:#ccc}", true);
+    naked(`.x { border: none; } .x:focus { ${off} border-style: solid; }`, false);
+    assert.equal(has("no-hover-on-disabled", "button { background: url(a.png) 0 0; } button:hover { color: red; background: red; } button:disabled:hover { color: inherit; background: url(a.png) 5px 5px; }"), true, "R14-checker-69 a position of an image");
+  });
+  section("r14-checker-70", () => {
+    // R14-checker-70: a focus style on a child, a sibling or a pseudo-element counts in templates and style objects as in a stylesheet.
+    const count = (text, file) => {
+      const found = scanUiContent(text, file, { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      countBadBranches(found);
+      return found.reduce((n, f) => n + (f.defectCount ?? 1), 0);
+    };
+    let seed = 70;
+    const random = (n) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const pick = (list) => list[random(list.length)];
+    const [states, places] = [["", "", ":focus", ":focus-visible", ":focus-visible", ":hover", ":focus:not(:active)", ":enabled:focus"], ["", "", "", "", "", "", "", " .i", " > .i", " + .i", " ~ .i", "::after", "::before"]];
+    const looks = [["box-shadow", "0 0 0 2px red"], ["box-shadow", "none"], ["border", "1px solid red"], ["border-color", "navy"], ["background", "navy"], ["background", "none"], ["outline", "2px solid red"]];
+    const camel = (name) => name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+    let found = 0;
+    for (let i = 0; i < 300; i++) {
+      const rules = Array.from({ length: 2 + random(3) }, () => {
+        const place = pick(places);
+        const decls = [...(!place && random(3) ? [["outline", "none"]] : []), ...(place.startsWith("::") && random(4) ? [["content", '""']] : []), pick(looks)];
+        return { key: `&${pick(states)}${place}`, decls: [...new Map(decls)] };
+      });
+      const css = (of = (key) => key) => rules.map(({ key, decls }) => `${of(key)} { ${decls.map((d) => `${d.join(": ")};`).join(" ")} }`).join("\n");
+      const plain = css((key) => key.replace("&", ".x"));
+      const expected = count(plain, "a.css");
+      if (expected > 0) found++;
+      const inTemplate = css((key) => key.replace(".i", "${Icon}"));
+      const isObject = new Set(rules.map(({ key }) => key)).size === rules.length;
+      const object = JSON.stringify(Object.fromEntries(rules.map(({ key, decls }) => [key, Object.fromEntries(decls.map(([name, value]) => [camel(name), value]))])));
+      for (const [text, file] of [
+        [`.x { ${css()} }`, "a.scss"],
+        [`<template><i /></template>\n<style>\n${plain}\n</style>`, "a.vue"],
+        [`const T = styled.button\`${inTemplate}\`;`, "a.tsx"],
+        [`const t = css\`${inTemplate}\`;`, "a.tsx"],
+        [`const T = createGlobalStyle\`${plain}\`;`, "a.tsx"],
+        ...(isObject ? [[`const T = styled.button(${object});`, "a.tsx"], [`const t = css(${object});`, "a.tsx"]] : []),
+      ]) assert.equal(count(text, file), expected, `R14-checker-70 ${text}\n-- as\n${plain}`);
+    }
+    assert.ok(found > 60 && found < 240, `R14-checker-70: the sheets hold both results (${found})`);
+    for (const [text, expected] of [
+      ["const T = styled.button`outline: ${none}; &:focus-visible .i { box-shadow: 0 0 0 2px red; }`;", 0],
+      ['const T = styled.button`${(p) => p.a && "outline: none;"} &:focus-visible .i { box-shadow: 0 0 0 2px red; }`;', 0],
+      ["const T = styled.button`outline: none; .i { box-shadow: 0 0 0 2px red; }`;", 1],
+      ["const T = styled.button`${A}:focus { outline: none; } ${B}:focus .i { box-shadow: 0 0 0 2px red; }`;", 1],
+    ]) assert.equal(count(text, "a.tsx"), expected, `R14-checker-70 ${text}`);
+  });
   section("r14-checker-58", () => {
     // R14-checker-58: the time to compare the states grows with the sheet.
     {
