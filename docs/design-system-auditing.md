@@ -53,6 +53,7 @@ How to read the table:
 - X and Y stand for one or more words, the same in the text and in the fill. X is never empty. Words in capitals are sets, listed in the second table.
 - A name that a row matches as the text of another token is no fill: `card-color` with `card-bg`.
 - States count apart: `button-text-hover` is text on `button-bg-hover` only, and a text without a state is also text on the hover, active, pressed and focus fill, unless this state has a text of its own.
+- **No pair** means that the two never fail the gate. DSAF can still list them as a possible pair at Finish.
 - When both `X` and `X-bg` exist, `X-foreground` belongs to `X`, and `X-foreground` on `X-bg` is a possible pair. If your file means the other one, declare it.
 - `color` is left out as the first word and after a word for text or fill (`bg-color`). A mode (`light`, `dark`) is left out; at the end of a name it is a mode when both exist and the name says text, fill, border, icon or theme. `on-dark` still finds `bg.dark`.
 - A first word that all names of a file share is their prefix and left out, unless it is a component (`alert.bg`, `alert.danger.text`) or a word for text or fill.
