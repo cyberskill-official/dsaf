@@ -5190,7 +5190,7 @@ function selfTestBaselineLeft({ root, run, project, put, color, filler, inkToken
   assert.equal(siteGate(site, ownBase).status, 0, "R14-gate-77: none of the names is left");
   const stopped = siteGate(site, movedBase);
   assert.equal(stopped.status, 2, "R14-gate-77: kept elsewhere, and every entry fits the directory above");
-  assert.match(stopped.text, /use its own baseline, with '--finding-baseline \S*site\/\.dsaf\/baseline\.json'; or run 'dsaf audit \S+ --scope site --finding-baseline \S+site-baseline\.json'/, "R14-gate-77: two ways out");
+  assert.match(stopped.text, /use its own baseline, with '--finding-baseline \S*site\/\.dsaf\/baseline\.json"?'; or run 'dsaf audit \S+ --scope site --finding-baseline \S+site-baseline\.json"?'/, "R14-gate-77: two ways out");
   writeFileSync(movedBase, JSON.stringify({ ...unrecorded, root: recorded }));
   assert.equal(siteGate(site, movedBase).status, 0, "R14-gate-77: kept elsewhere, and the baseline says that it is for the package");
   for (const command of [["prune", site, "--finding-baseline", ownBase], ["write", site, "--out", ownBase]]) {

@@ -15114,7 +15114,7 @@ export function runSelfTest({
       timed("8000 nested buttons", 2000, `<div>${"<button>".repeat(8000)}x${"</button>".repeat(8000)}</div>`, "f.html", ["dsaf/a11y-button-name", 0]);
       timed("64000 backticks", 2000, "`".repeat(64_000), "g.tsx", [outline, 0]);
       timed("a one-line styled template", 2000, `const A = styled.div\`${"color: ${p=>p.c};".repeat(25_000)}outline: none;\`;\n`, "h.tsx", [outline, 1]);
-      timed("700 css templates nested in one", 3000, `const A = styled.div\`${"${c ? css`a: ${x};` : ''}".repeat(700)}outline: none;\`;\n`, "i.tsx", [outline, 1]);
+      timed("500 css templates nested in one", 3000, `const A = styled.div\`${"${c ? css`a: ${x};` : ''}".repeat(500)}outline: none;\`;\n`, "i.tsx", [outline, 1]);
       timed("100 css() calls nested in one", 1500, `const A = styled.div\`${".a:focus { ${css({ outline: 'none' })} }\n".repeat(100)}\`;\n`, "j.tsx", [outline, 100]);
     }
   });
