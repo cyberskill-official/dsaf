@@ -18,6 +18,7 @@ import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { fileScanRuleIds } from "./rule-api.mjs";
 import { MODULE_RULES, legacyRuleIds } from "./rule-registry.mjs";
+import { assertUtf8ForRewrite } from "./lib/config-files.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { aboutOf, identityKindOf, normalizeSnippet, normalizeUnit, normalizeValuePart, messageText, placeText, readSource, unitsByText, unitsIn } from "./lib/finding-identity.mjs";
 
@@ -855,6 +856,8 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     opts.outLabel || "--write-baseline",
     guardRoots.length > 0 ? { rootDirs: guardRoots } : {}
   );
+  // The entries and the waived findings that this run did not judge go into the new file.
+  if (existsSync(absOut) && statSync(absOut).isFile()) assertUtf8ForRewrite(readFileSync(absOut), absOut);
   const list = extractFindingsList(findings);
   const run = opts.run ?? findings;
   const againstOld = (doc) => diffFindingsAgainstBaseline(list, doc, { repoRoot: opts.repoRoot, warnMismatch: false, run, whole: opts.whole, baselinePath: absOut });

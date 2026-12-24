@@ -27,7 +27,7 @@ import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHas
 import { badBranches, countBadBranches, CSS_NAMED_COLORS, keepBadBranches, replaceCssVarCallsWithTokenMarker, selectorBranches } from "./lib/css-core.mjs";
 import { assignedNames, callForms, endsAsSmallComponent, fieldRead, isFilled, isGivenComment, isGivenElement, isGivenValue, tagForms } from "./lib/a11y-given.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
-import { clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
+import { assertUtf8ForRewrite, clientFile, HOOK_FILES, jsonTextLike, stableInstallPath, utf8Bom } from "./lib/config-files.mjs";
 import { openTagSelfCloses } from "./lib/markup-core.mjs";
 import { allOf, neverBoth, readCondition } from "./lib/render-conditions.mjs";
 import { readTemplate, readWays, stepsOfTag } from "./lib/template-branches.mjs";
@@ -32406,6 +32406,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   const wantPre = cleanGate === "pre-edit" || cleanGate === "both";
   mkdirSync(dirname(targetFile), { recursive: true });
   let cfg = {};
+  let bytes = null;
   let rawText = null;
   let before = null;
   if (existsSync(targetFile)) {
@@ -32416,7 +32417,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     if (tSt.size > 2_000_000) {
       throw new Error(`Existing ${relTarget} exceeds 2 MB safety limit (${tSt.size} bytes).`);
     }
-    const bytes = readFileSync(targetFile);
+    bytes = readFileSync(targetFile);
     const decodedCfg = decodeSourceBytes(bytes);
     if (decodedCfg === null) {
       throw new Error(`Existing ${relTarget} is not valid JSON.`);
@@ -32474,6 +32475,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   }
 
   if (JSON.stringify(cfg) !== before) {
+    if (bytes) assertUtf8ForRewrite(bytes, relTarget);
     writeValidatedOutputFile(targetFile, jsonTextLike(rawText, cfg, relTarget), { label: relTarget, rootDir });
   }
   return {

@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
-import { isPnpmStorePath, jsonTextLike, stableInstallPath, userScopePath, utf8Bom } from "./lib/config-files.mjs";
+import { assertUtf8ForRewrite, isPnpmStorePath, jsonTextLike, stableInstallPath, userScopePath, utf8Bom } from "./lib/config-files.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const MCP_SERVER_VERSION = DSAF_VERSION;
@@ -3578,6 +3578,7 @@ export function installMcpConfig(opts = {}) {
         ];
         throw Object.assign(new Error(lines.join("\n")), { lines });
       }
+      if (bytes && edit.changed) assertUtf8ForRewrite(bytes, t.path);
       return { t, bytes, text: edit.changed ? (bytes ? utf8Bom(bytes) : "") + edit.text : null };
     }
     if (existingRaw !== null) {
@@ -3614,6 +3615,7 @@ export function installMcpConfig(opts = {}) {
       },
     };
     const unchanged = existingRaw !== null && JSON.stringify(merged) === JSON.stringify(existing);
+    if (bytes && !unchanged) assertUtf8ForRewrite(bytes, t.path);
     return { t, bytes, text: unchanged ? null : jsonTextLike(bytes && utf8Bom(bytes) + existingRaw, merged, t.path) };
   };
   const planned = targets.map(planTarget);

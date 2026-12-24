@@ -1297,6 +1297,71 @@ export function runSelfTest({
     }
   });
 
+  section("r14-agent-72", () => {
+    // R14-agent-72: a file that is not valid UTF-8 is not written back, by any command, and no other file is written first.
+    const [home, app] = ["home", "app"].map((name) => join(scratch, "latin1", name));
+    const dsaf = (...args) => spawnSync(process.execPath, [fileURLToPath(new URL("../../bin/dsaf.mjs", SETUP_MODULE_URL)), ...args], { cwd: app, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), DSAF_OFFLINE: "1" } });
+    const tree = () => [home, app].flatMap((dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((file) => `${file} ${readFileSync(file, "latin1")}`));
+    const latin1 = (files) => {
+      for (const dir of [home, app]) {
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(dir, { recursive: true });
+      }
+      for (const [path, text] of Object.entries(files)) {
+        const file = join(scratch, "latin1", path);
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, text, "latin1");
+      }
+    };
+    const allow = '{ "permissions": { "allow": ["Read(/srv/jos\u00e9/**)"] } }\n';
+    const servers = '{ "projects": { "/srv/jos\u00e9": {} } }\n';
+    const old = "npx -y @cyberskill/dsaf@2026.1.1";
+    const oldServer = `{ "mcpServers": { "dsaf": { "command": "npx", "args": ["-y", "@cyberskill/dsaf@2026.1.1", "mcp"], "note": "jos\u00e9" } } }\n`;
+    const oldHook = `{ "hooks": { "PostToolUse": [{ "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "${old} hook stdin", "statusMessage": "\u00e9" }] }] } }\n`;
+    const workflow = "# jos\u00e9\nsteps:\n  - uses: cyberskill-official/dsaf@v2026.1.1\n";
+    const page = '<!doctype html>\n<html lang="en"><head><title>t</title></head><body><main><h1>\u00e9</h1><img src="a.png"></main></body></html>\n';
+    const design = "---\nname: \u00e9\n---\n## Colors\n\nRed.\n\n## Overview\n\nText.\n";
+    const baseline = '{ "schema": "dsaf-finding-baseline/2", "version": 2, "entries": [{ "ruleId": "dsaf/a11y-image-alt", "tier": "floor", "file": "jos\u00e9.html", "snippetHash": "a", "occurrence": 0 }] }\n';
+    const table = [
+      [{ "home/.codex/config.toml": '[projects."/srv/jos\u00e9/app"]\ntrust_level = "trusted"\n' }, "setup", "--agent", "codex"],
+      [{ "home/.claude.json": servers }, "setup", "--agent", "claude", "--with-hook"],
+      [{ "app/.claude/settings.json": allow }, "setup", ".", "--agent", "claude", "--with-hook", "--with-ci"],
+      [{ "home/.claude.json": servers }, "mcp", "install", "--agent", "claude", "--scope", "user"],
+      [{ "home/.codex/config.toml": "# jos\u00e9\n" }, "mcp", "install", "--agent", "claude,codex", "--scope", "user"],
+      [{ "app/.claude/settings.json": allow }, "hook", "install"],
+      [{ "home/.claude/settings.json": allow }, "hook", "install", "--dir", home],
+      [{ "app/.cursor/hooks.json": '{ "version": 1, "hooks": {}, "note": "\u00e9" }\n' }, "hook", "install", "--agent", "cursor"],
+      [{ "app/.claude/settings.json": oldHook, "app/.github/workflows/dsaf-gate.yml": workflow.replace("\u00e9", "e") }, "update", "."],
+      [{ "app/.mcp.json": oldServer }, "update", "."],
+      [{ "app/.github/workflows/dsaf-gate.yml": workflow, "app/.mcp.json": oldServer.replace("\u00e9", "e") }, "update", "."],
+      [{ "app/DESIGN.md": design }, "design-md", ".", "--fix-order"],
+      [{ "app/a.html": page, "app/.dsaf/baseline.json": baseline }, "baseline", "write", ".", "--out", ".dsaf/baseline.json", "--allow-increase"],
+      [{ "app/a.html": page, "app/.dsaf/baseline.json": baseline }, "baseline", "prune", ".", "--finding-baseline", ".dsaf/baseline.json"],
+      [{ "app/a.css": "/* \u00e9 */\n.a:focus {\n  outline: none;\n}\n" }, "fix", ".", "--apply"], // names the file and goes on with the others
+    ];
+    const wrong = [];
+    for (const [files, ...args] of table) {
+      latin1(files);
+      const before = tree();
+      const { status, stdout, stderr } = dsaf(...args);
+      const isSaid = args[0] === "fix" ? /non-UTF-8 byte sequence/.test(stdout) : status === 2 && /not valid UTF-8.*UTF-8, /.test(stderr);
+      if (!isSaid || JSON.stringify(tree()) !== JSON.stringify(before)) wrong.push(`${args.join(" ")} ${Object.keys(files)}: exit ${status} ${stderr || stdout}`);
+      // The same with the letter in UTF-8 is written.
+      if (["design-md", "baseline", "fix"].includes(args[0])) continue;
+      for (const file of Object.keys(files)) writeFileSync(join(scratch, "latin1", file), files[file]);
+      const good = dsaf(...args);
+      if (good.status !== 0 || Object.entries(files).some(([file, text]) => { const now = readFileSync(join(scratch, "latin1", file), "utf8"); return now === text || (text.includes("\u00e9") && !now.includes("\u00e9")); })) wrong.push(`${args.join(" ")}: UTF-8: exit ${good.status} ${good.stderr}`);
+    }
+    // A file that needs no change is not written, so its bytes do not matter.
+    latin1({ "home/.claude.json": servers });
+    writeFileSync(join(home, ".claude.json"), servers);
+    dsaf("mcp", "install", "--agent", "claude", "--scope", "user");
+    writeFileSync(join(home, ".claude.json"), readFileSync(join(home, ".claude.json"), "utf8"), "latin1");
+    const same = tree();
+    if (dsaf("mcp", "install", "--agent", "claude", "--scope", "user").status !== 0 || JSON.stringify(tree()) !== JSON.stringify(same)) wrong.push("mcp install: a file that needs no change");
+    assert.deepEqual(wrong, [], "R14-agent-72");
+  });
+
   if (finish() !== 0) return 1;
   console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
   return 0;

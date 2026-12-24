@@ -88,6 +88,19 @@ function dirEntries(dir) {
 /** The UTF-8 byte order mark of a file, or "": the decoders drop it. */
 export const utf8Bom = (bytes) => (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? "\uFEFF" : "");
 
+/**
+ * Throws for a file that DSAF is about to change and cannot decode: its text would be written back with U+FFFD in it. For UTF-16
+ * (a byte order mark, or NUL bytes) decodeSourceBytes decides.
+ */
+export function assertUtf8ForRewrite(bytes, label) {
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff) || bytes.includes(0)) return;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`Refusing to rewrite ${label}: it is not valid UTF-8. Save it as UTF-8, then run again.`);
+  }
+}
+
 /** The decimal value of a JSON number, written one way only: `1.0`, `1` and `10e-1` give the same text. */
 function decimalOf(number) {
   const [, sign, int, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(number);

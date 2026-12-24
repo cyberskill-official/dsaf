@@ -323,10 +323,9 @@ export async function runMcpSelfTest({
         assert.doesNotMatch(stderr, /\u001b|\\x0a/, `R14-agent-70: ${script}`);
         const added = stderr.slice(stderr.indexOf("\n[mcp_servers.dsaf]\n") + 1);
         assert.equal(upsertMcpServerEntry(added, { command: "npx", args: JSON.parse(/^args = (.*)$/m.exec(added)[1]) }, "dsaf").changed, false, `R14-agent-70: ${script}: ${added}`);
+        assert.match(JSON.parse(askTable(script, [...more, "--json"], oddProj).stdout).error.message, /then re-run:\n\[mcp_servers\.dsaf\]\ncommand = .*\nargs = \[/, `R14-agent-73: ${script} --json`);
         assert.doesNotMatch(askTable(script, [...more.filter((arg) => arg === "install"), "--agent", "--scope"]).stderr, /\\x0a/, `R14-agent-70: ${script}: a flag without a value`);
       }
-      const { error } = JSON.parse(askTable("./mcp-server.mjs", ["install", "--agent", "codex", "--scope", "project", "--json"], oddProj).stdout);
-      assert.match(error.message, /then re-run:\n\[mcp_servers\.dsaf\]\ncommand = /, "R14-agent-70: --json");
       // [mcp_servers] as a plain table with other servers is fine: the new table goes after it.
       writeFileSync(projToml, '[mcp_servers]\n\n[mcp_servers.github]\ncommand = "gh"\n');
       installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });

@@ -22,7 +22,7 @@ import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
-import { clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
+import { assertUtf8ForRewrite, clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
 import { findDsafHookPinMatches, hookCommandNodes } from "./dsaf-hook.mjs";
 import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
@@ -36,6 +36,7 @@ function relPath(base, target) {
   return slashPath(relative(base, target)) || ".";
 }
 
+/** `stripBom: false` is for a file that is written back: one that is not valid UTF-8 is refused. */
 function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { stripBom = true } = {}) {
   let st;
   try {
@@ -57,6 +58,7 @@ function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { str
   if (text === null) {
     throw new Error(`Refusing to read binary file containing NUL bytes: ${label}`);
   }
+  if (!stripBom) assertUtf8ForRewrite(rawBytes, label);
   return !stripBom && rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf
     ? `\uFEFF${text}`
     : text;
@@ -820,6 +822,7 @@ function assertWorkflowWritable(wf, absTarget) {
   if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
     throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
   }
+  readBoundedUtf8(wf.fullPath, wf.file, 2_000_000, { stripBom: false }); // throws when it cannot be rewritten
 }
 
 /** Floating annual Action tags (`@v2026`) behind `annualLine` move forward; any other floating major tag is left alone. */

@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode, writeValidatedOutputFile } from "./ci-report.mjs";
 import { assertHookConfig, CODEX_TRUST_NOTE, decodeSourceBytes, inspectDsafHookState, installAgentHook, stuckHookNote } from "./dsaf-hook.mjs";
+import { emitErrorJsonAndExit } from "./command-manifest.mjs";
 import { WORKFLOW_ACTIONS, generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig, safeHomedir } from "./mcp-server.mjs";
@@ -20,7 +21,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 import { canonPathSimple } from "./lib/fs-safe.mjs";
-import { clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
+import { assertUtf8ForRewrite, clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
 
 export const SETUP_VERSION = DSAF_VERSION;
 
@@ -53,7 +54,8 @@ function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
     if (cfgSt.size > 2_000_000) {
       throw new Error(`Existing hook config '${rel}' exceeds 2 MB safety limit: ${cfgPath}`);
     }
-    const raw = decodeSourceBytes(readFileSync(cfgPath));
+    const bytes = readFileSync(cfgPath);
+    const raw = decodeSourceBytes(bytes);
     if (raw === null) {
       throw new Error(`Invalid JSON in existing ${rel}: binary or unsupported encoding`);
     }
@@ -65,7 +67,11 @@ function validateHookConfigFiles(absTarget, agents = [], trackLatest = false) {
       throw new Error(`Invalid JSON in existing ${rel}: ${safeErr(err)}`);
     }
     assertHookConfig(parsed, ag, rel);
-    if (!inspectDsafHookState(cfgPath, ag, { trackLatest, dir: absTarget }).configured) jsonTextLike(raw, {}, rel); // throws when it cannot be rewritten
+    if (!inspectDsafHookState(cfgPath, ag, { trackLatest, dir: absTarget }).configured) {
+      // Both throw when it cannot be rewritten.
+      assertUtf8ForRewrite(bytes, rel);
+      jsonTextLike(raw, {}, rel);
+    }
   }
 }
 
@@ -579,8 +585,7 @@ async function runCli() {
       console.log("Next: run `npx @cyberskill/dsaf check` inside your project directory.");
     }
   } catch (err) {
-    console.error("ERROR:", safeErr(err));
-    process.exit(errorExitCode(err));
+    emitErrorJsonAndExit(errorExitCode(err), safeErr(err), process.argv.slice(2), { isMultiLine: Array.isArray(err?.lines) });
   }
 }
 
